@@ -1,4 +1,8 @@
 import { describe, expect, it, vi } from 'vitest'
+import {
+  PR1_MIGRATION_VERSIONS,
+  PR2_MIGRATION_VERSIONS,
+} from '../src/migrations/migrationRunner.js'
 
 // Mock pg exactly like the other db.*.test.ts specs so importing ../src/db.js
 // does not spin up a real Pool as a module side effect.
@@ -54,6 +58,68 @@ describe('CONTROL_API_MIGRATIONS ordering invariant', () => {
     const duplicates = slots.filter((slot, index) => slots.indexOf(slot) !== index)
 
     expect(duplicates, `duplicate migration slot(s):\n${duplicates.join('\n')}`).toEqual([])
+  })
+
+  it('keeps current-dev password migrations before the relocated Task 106 sequence', async () => {
+    const { CONTROL_API_MIGRATIONS } = await import('../src/db.js')
+    const versions = CONTROL_API_MIGRATIONS.map(migration => migration.version)
+    const parentDev = [
+      '0126_bug192_password_admission',
+      '0127_password_evaluation_retention',
+      '0128_password_work_ownership',
+    ]
+    const incomingDev = '0129_workflow_schedules_concurrency_policy'
+    const passwordAdmission = '0130_password_login_success_admission'
+    const lastDev = '0136_llm_catalog_dismissed_backfill'
+    // The runner's post-dev versions (PR1's two, then dev's catalog-prune and
+    // GFS watch versions, then dev's OIDC versions), then PR2's in consecutive
+    // slots after dev's last.
+    const task106 = [...PR1_MIGRATION_VERSIONS, ...PR2_MIGRATION_VERSIONS]
+    expect(task106.slice(0, 4)).toEqual([
+      '0137_user_access_foundation',
+      '0138_legacy_password_security_epoch_backfill',
+      '0139_llm_catalog_prune_columns',
+      '0140_llm_catalog_prune_episodes',
+    ])
+    const oidc = [
+      '0148_oidc_protocol_attempts',
+      '0149_oidc_protocol_attempt_expiry_index',
+      '0150_oidc_protocol_attempt_browser_binding',
+    ]
+
+    expect(
+      versions.slice(versions.indexOf(parentDev[0]!), versions.indexOf(parentDev[0]!) + 3)
+    ).toEqual(parentDev)
+    expect(versions[versions.indexOf(parentDev.at(-1)!) + 1]).toBe(incomingDev)
+    expect(versions[versions.indexOf(incomingDev) + 1]).toBe(passwordAdmission)
+    expect(versions[versions.indexOf(lastDev) + 1]).toBe(task106[0])
+    expect(
+      versions.slice(versions.indexOf(task106[0]!), versions.indexOf(task106[0]!) + task106.length)
+    ).toEqual(task106)
+    expect(versions.indexOf(parentDev.at(-1)!)).toBeLessThan(versions.indexOf(task106[0]!))
+    // Dev's GFS watch migrations follow its catalog-prune pair, its OIDC
+    // migrations follow the watch triggers, and PR2 follows dev's last OIDC
+    // migration.
+    expect(versions[versions.indexOf('0140_llm_catalog_prune_episodes') + 1]).toBe(
+      '0141_gfs_resource_changed_notify'
+    )
+    const watchTriggers = [
+      '0142_gfs_authz_grants_notify',
+      '0143_gfs_authz_shares_notify',
+      '0144_gfs_authz_operator_links_notify',
+      '0145_gfs_authz_control_admins_notify',
+      '0146_gfs_authz_team_members_notify',
+      '0147_gfs_watch_session_users_notify',
+    ]
+    const afterResourceNotify = versions.indexOf('0141_gfs_resource_changed_notify') + 1
+    expect(versions.slice(afterResourceNotify)).toEqual([
+      ...watchTriggers,
+      ...oidc,
+      ...PR2_MIGRATION_VERSIONS,
+      '0157_governed_trace_retention_indexed',
+      '0158_governed_trace_retention_hardening',
+      '0159_oidc_member_links',
+    ])
   })
 
   it('keeps legacy aliases unique and distinct from current versions', async () => {
@@ -219,11 +285,31 @@ describe('CONTROL_API_MIGRATIONS ordering invariant', () => {
       sql.includes("SET LOCAL app.password_admission_rollout_migration = 'v2'")
     )
 
+    const fenceLockWait = statements.indexOf("SET LOCAL lock_timeout = '60s'")
+    const fenceStatementWait = statements.indexOf("SET LOCAL statement_timeout = '60s'")
+    const passwordReceipt = query.mock.calls.findIndex(
+      ([sql, values]: unknown[]) =>
+        String(sql).includes('INSERT INTO schema_migrations(version)') &&
+        Array.isArray(values) &&
+        values[0] === migration.version
+    )
+    const schemaCommit = statements.findIndex(
+      (sql, index) => index > schemaBegin && sql === 'COMMIT'
+    )
+
     expect(fenceIndex).toBeGreaterThan(-1)
+    // Dev's 60-second fence wait is not cut short by the migration session's
+    // ordinary statement bound.
+    expect(fenceLockWait).toBeGreaterThan(-1)
+    expect(fenceStatementWait).toBeGreaterThan(fenceLockWait)
+    expect(fenceIndex).toBeGreaterThan(fenceStatementWait)
     expect(firstCommit).toBeGreaterThan(fenceIndex)
     expect(drainRead).toBeGreaterThan(firstCommit)
     expect(schemaBegin).toBeGreaterThan(drainRead)
     expect(migrationGuc).toBeGreaterThan(schemaBegin)
+    // 0130 is applied in the dev batch, under the rollout GUC, before its COMMIT.
+    expect(passwordReceipt).toBeGreaterThan(migrationGuc)
+    expect(schemaCommit).toBeGreaterThan(passwordReceipt)
     expect(release).toHaveBeenCalledOnce()
   })
 
@@ -282,6 +368,10 @@ describe('CONTROL_API_MIGRATIONS ordering invariant', () => {
 
     expect(migration).toBeDefined()
     if (!migration) return
+    expect(migration.legacyVersions).toEqual([
+      '0101_mcp_secret_rollback_permits',
+      '0109_mcp_secret_rollback_permits',
+    ])
 
     const query = vi.fn().mockResolvedValue({ rows: [], rowCount: 0 })
     await migration.apply({ query } as never)

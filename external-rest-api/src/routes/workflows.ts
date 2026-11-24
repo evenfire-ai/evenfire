@@ -1,27 +1,28 @@
 import type { NextFunction, Response } from 'express'
 import { Router } from 'express'
 import {
-  ControlApiError,
   controlApiBinaryRequestWithStatus,
   controlApiRequest,
   controlApiRequestWithStatus,
 } from '../controlApiClient.js'
 import { type AuthedRequest, extractAuthToken, requireAuth } from '../middleware/auth.js'
-
-const PROPAGATED_STATUSES = new Set([400, 403, 404, 409, 410, 422])
+import {
+  sendWorkflowActionDelegationTransportError,
+  workflowActionDelegationHeaders,
+} from '../workflowActionDelegation.js'
 
 function forwardControlApiError(error: unknown, res: Response, next: NextFunction): void {
-  if (error instanceof ControlApiError && PROPAGATED_STATUSES.has(error.status)) {
-    const body =
-      error.body && typeof error.body === 'object' ? error.body : { error: String(error.message) }
-    res.status(error.status).json(body)
-    return
-  }
+  if (sendWorkflowActionDelegationTransportError(error, res)) return
   next(error)
 }
 
 export function createExternalWorkflowsRouter(): Router {
   const router = Router()
+
+  const delegationOptions = (req: AuthedRequest) => {
+    const extraHeaders = workflowActionDelegationHeaders(req)
+    return Object.keys(extraHeaders).length > 0 ? { extraHeaders } : {}
+  }
 
   router.get(
     '/workflows',
@@ -56,6 +57,7 @@ export function createExternalWorkflowsRouter(): Router {
           `/external/workflows/${encodeURIComponent(ns)}/${encodeURIComponent(name)}`,
           {
             userSessionToken: sessionToken,
+            ...delegationOptions(req),
           }
         )
         res.status(200).json(result)
@@ -82,6 +84,7 @@ export function createExternalWorkflowsRouter(): Router {
           `/external/workflows/${encodeURIComponent(ns)}/${encodeURIComponent(name)}/health`,
           {
             userSessionToken: sessionToken,
+            ...delegationOptions(req),
           }
         )
         res.status(200).json(result)
@@ -114,7 +117,10 @@ export function createExternalWorkflowsRouter(): Router {
           {
             userSessionToken: sessionToken,
             body: req.body,
-            extraHeaders: { 'idempotency-key': idempotencyKey },
+            extraHeaders: {
+              'idempotency-key': idempotencyKey,
+              ...workflowActionDelegationHeaders(req),
+            },
           }
         )
         res.status(status).json(data)
@@ -144,6 +150,7 @@ export function createExternalWorkflowsRouter(): Router {
           {
             userSessionToken: sessionToken,
             query: { limit: String(limit) },
+            ...delegationOptions(req),
           }
         )
         res.status(200).json(result)
@@ -171,6 +178,7 @@ export function createExternalWorkflowsRouter(): Router {
           `/external/workflows/${encodeURIComponent(ns)}/${encodeURIComponent(name)}/runs/${encodeURIComponent(runId)}/artifacts`,
           {
             userSessionToken: sessionToken,
+            ...delegationOptions(req),
           }
         )
         res.status(200).json(result)
@@ -199,6 +207,7 @@ export function createExternalWorkflowsRouter(): Router {
           `/external/workflows/${encodeURIComponent(ns)}/${encodeURIComponent(name)}/runs/${encodeURIComponent(runId)}/artifacts/${encodeURIComponent(artifactName)}/download`,
           {
             userSessionToken: sessionToken,
+            ...delegationOptions(req),
           }
         )
         res.status(result.status)

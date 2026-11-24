@@ -1,19 +1,18 @@
 import type { NextFunction, Response } from 'express'
 import { Router } from 'express'
-import { ControlApiError } from '../controlApiClient.js'
 import { type AuthedRequest, extractAuthToken, requireAuth } from '../middleware/auth.js'
 import {
   decideUserApprovalDecision,
   listPendingUserApprovalDecisions,
 } from '../services/userApprovalDecisionsService.js'
-
-const PROPAGATED_STATUSES = new Set([400, 403, 404, 409, 410, 422])
+import {
+  WorkflowActionDelegationTransportError,
+  workflowActionDelegationForRequest,
+} from '../workflowActionDelegation.js'
 
 function forwardControlApiError(error: unknown, res: Response, next: NextFunction): void {
-  if (error instanceof ControlApiError && PROPAGATED_STATUSES.has(error.status)) {
-    const body =
-      error.body && typeof error.body === 'object' ? error.body : { error: String(error.message) }
-    res.status(error.status).json(body)
+  if (error instanceof WorkflowActionDelegationTransportError) {
+    res.status(400).json({ error: 'invalid_action_delegation' })
     return
   }
   next(error)
@@ -59,9 +58,17 @@ export function createUserApprovalDecisionsRouter(): Router {
         }
 
         const sessionToken = extractAuthToken(req)
-        res
-          .status(200)
-          .json(await decideUserApprovalDecision(sessionToken, approvalId, decision, note))
+        const actionDelegation = workflowActionDelegationForRequest(req)
+        const result = actionDelegation
+          ? await decideUserApprovalDecision(
+              sessionToken,
+              approvalId,
+              decision,
+              note,
+              actionDelegation
+            )
+          : await decideUserApprovalDecision(sessionToken, approvalId, decision, note)
+        res.status(200).json(result)
       } catch (error) {
         forwardControlApiError(error, res, next)
       }

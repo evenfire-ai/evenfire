@@ -13,8 +13,9 @@ import {
 } from '@testing-library/react'
 import { buildGfsResourceWebLink } from '@clerum/desktop-app-links'
 import { desktopQueryKeys } from '@hooks/domain/queryKeys'
-import { EntityChangeRegistry } from '@lib/entityChangeRegistry'
+import { useGfsWatchSubscription } from '@hooks/domain/useGfsWatchSubscription'
 import { resolveDeniedMessage, resolveResource } from '@/gfs/__fixtures__/gfsProducerFixtures'
+import { GfsWatchEventSource } from '@/gfs/__fixtures__/gfsWatchEvents'
 import { delegationAffordances } from '../../../../src/gfs/delegation.js'
 import { FilePreviewPage } from '../FilePreviewPage'
 
@@ -110,31 +111,20 @@ function stubGfs(opts: {
 }
 
 function openPreviewActions(fileName: string) {
-  screen.getByRole('heading', { name: fileName, level: 2 })
-  const actionsButton = screen.getByRole('button', { name: `Options for ${fileName}` })
-  const menuName = `Actions for ${fileName}`
-  const existingMenu = screen.queryByRole('menu', { name: menuName })
-  if (existingMenu) return existingMenu
-  fireEvent.click(actionsButton)
-  return screen.getByRole('menu', { name: menuName })
+  const heading = screen.getByRole('heading', { name: fileName, level: 2 })
+  const titleRow = heading.closest('.da-gfs-preview-title-row')
+  if (!titleRow) throw new Error(`Preview title actions are unavailable for ${fileName}`)
+  fireEvent.click(
+    within(titleRow as HTMLElement).getByRole('button', { name: `Options for ${fileName}` })
+  )
+  return screen.getByRole('menu', { name: `Actions for ${fileName}` })
 }
 
-async function openPreviewShareMenu(menu: HTMLElement) {
-  fireEvent.mouseEnter(within(menu).getByRole('menuitem', { name: 'Share' }))
-  const copyLink = await screen.findByRole('menuitem', { name: 'Copy link' })
-  const submenu = copyLink.closest<HTMLElement>('[role="menu"]')
-  if (!submenu) throw new Error('Share submenu was not rendered')
-  return submenu
-}
-
-function submitRenameForm(dialog: HTMLElement) {
-  fireEvent.submit(within(dialog).getByRole('form', { name: 'Rename file' }))
-}
-
-async function clickPreviewAction(fileName: string, actionName: string) {
+function clickPreviewAction(fileName: string, actionName: string) {
   const menu = openPreviewActions(fileName)
   if (actionName === 'Copy link' || actionName === 'Copy file ID') {
-    const shareMenu = await openPreviewShareMenu(menu)
+    fireEvent.click(within(menu).getByRole('menuitem', { name: /^Share$/ }))
+    const shareMenu = screen.getByRole('menu', { name: `Share options for ${fileName}` })
     fireEvent.click(within(shareMenu).getByRole('menuitem', { name: actionName }))
     return
   }
@@ -176,9 +166,11 @@ describe('FilePreviewPage', () => {
     // The preview page title is a page-level h2 (not a dialog h3).
     const title = screen.getByRole('heading', { name: 'diagram.png', level: 2 })
     expect(title).toBeTruthy()
-    const actionsButton = screen.getByRole('button', { name: 'Options for diagram.png' })
-    expect(title.parentElement?.contains(actionsButton)).toBe(true)
-    fireEvent.click(actionsButton)
+    const titleRow = title.closest('.da-gfs-preview-title-row')
+    expect(titleRow).toBeTruthy()
+    fireEvent.click(
+      within(titleRow as HTMLElement).getByRole('button', { name: 'Options for diagram.png' })
+    )
     expect(screen.getAllByRole('menuitem').map(item => item.textContent)).toEqual([
       'Share',
       'Rename',
@@ -193,7 +185,7 @@ describe('FilePreviewPage', () => {
     expect(within(menu).queryByRole('menuitem', { name: 'Open file from ID' })).toBeNull()
     expect(within(menu).getByRole('menuitem', { name: 'Copy content' })).toBeTruthy()
     fireEvent.click(within(menu).getByRole('menuitem', { name: /^Share$/ }))
-    const shareMenu = await openPreviewShareMenu(menu)
+    const shareMenu = screen.getByRole('menu', { name: 'Share options for diagram.png' })
     expect(within(shareMenu).getByRole('menuitem', { name: 'Copy link' })).toBeTruthy()
     expect(within(shareMenu).getByRole('menuitem', { name: 'Copy file ID' })).toBeTruthy()
   })
@@ -227,7 +219,10 @@ describe('FilePreviewPage', () => {
       const menu = openPreviewActions('diagram.png')
       fireEvent.click(within(menu).getByRole('menuitem', { name: /^Share$/ }))
       expect(
-        within(await openPreviewShareMenu(menu)).getByRole('menuitem', { name: 'Copy link' })
+        within(screen.getByRole('menu', { name: 'Share options for diagram.png' })).getByRole(
+          'menuitem',
+          { name: 'Copy link' }
+        )
       ).toBeTruthy()
     } finally {
       view.unmount()
@@ -278,15 +273,15 @@ describe('FilePreviewPage', () => {
 
     expect(await screen.findByAltText('Preview of diagram.png')).toBeTruthy()
     await waitFor(() => expect(window.clerum.gfs.affordances).toHaveBeenCalled())
-    await clickPreviewAction('diagram.png', 'Rename')
-    const dialog = await screen.findByRole('dialog', { name: /Rename/ })
+    clickPreviewAction('diagram.png', 'Rename')
+    const dialog = await screen.findByRole('dialog', { name: 'Rename file' })
     fireEvent.change(within(dialog).getByLabelText('New name'), {
       target: { value: 'renamed.png' },
     })
 
     act(() => {
-      submitRenameForm(dialog)
-      submitRenameForm(dialog)
+      fireEvent.submit(dialog)
+      fireEvent.submit(dialog)
     })
 
     await waitFor(() => expect(renameResource).toHaveBeenCalled())
@@ -297,11 +292,11 @@ describe('FilePreviewPage', () => {
       'main',
       7
     )
-    expect(screen.getByRole('dialog', { name: /Rename/ })).toBeTruthy()
+    expect(screen.getByRole('dialog', { name: 'Rename file' })).toBeTruthy()
     fireEvent.change(within(dialog).getByLabelText('New name'), {
       target: { value: 'renamed-again.png' },
     })
-    submitRenameForm(dialog)
+    fireEvent.submit(dialog)
     await waitFor(() => expect(renameResource).toHaveBeenCalledTimes(2))
     expect(renameResource).toHaveBeenLastCalledWith(
       '0123456789abcdef0123456789abcdef',
@@ -356,16 +351,16 @@ describe('FilePreviewPage', () => {
 
     expect(await screen.findByAltText('Preview of diagram.png')).toBeTruthy()
     await waitFor(() => expect(window.clerum.gfs.affordances).toHaveBeenCalled())
-    await clickPreviewAction('diagram.png', 'Rename')
-    const dialog = await screen.findByRole('dialog', { name: /Rename/ })
+    clickPreviewAction('diagram.png', 'Rename')
+    const dialog = await screen.findByRole('dialog', { name: 'Rename file' })
     const submit = () =>
-      within(screen.getByRole('dialog', { name: /Rename/ })).getByRole('button', {
-        name: /Save/,
+      within(screen.getByRole('dialog', { name: 'Rename file' })).getByRole('button', {
+        name: 'Save',
       }) as HTMLButtonElement
     fireEvent.change(within(dialog).getByLabelText('New name'), {
       target: { value: 'renamed.png' },
     })
-    submitRenameForm(dialog)
+    fireEvent.submit(dialog)
     await waitFor(() => expect(renameResource).toHaveBeenCalledTimes(1))
     expect(submit().disabled).toBe(true)
 
@@ -373,7 +368,7 @@ describe('FilePreviewPage', () => {
     view.rerender(<FilePreviewPage {...props} />)
     await waitFor(() => expect(submit().disabled).toBe(false))
     fireEvent.change(
-      within(screen.getByRole('dialog', { name: /Rename/ })).getByLabelText('New name'),
+      within(screen.getByRole('dialog', { name: 'Rename file' })).getByLabelText('New name'),
       {
         target: { value: 'renamed-again.png' },
       }
@@ -434,12 +429,12 @@ describe('FilePreviewPage', () => {
     const view = render(<FilePreviewPage {...props} />)
     expect(await screen.findByAltText('Preview of diagram.png')).toBeTruthy()
     await waitFor(() => expect(window.clerum.gfs.affordances).toHaveBeenCalled())
-    await clickPreviewAction('diagram.png', 'Rename')
-    const dialog = await screen.findByRole('dialog', { name: /Rename/ })
+    clickPreviewAction('diagram.png', 'Rename')
+    const dialog = await screen.findByRole('dialog', { name: 'Rename file' })
     fireEvent.change(within(dialog).getByLabelText('New name'), {
       target: { value: 'renamed.png' },
     })
-    submitRenameForm(dialog)
+    fireEvent.submit(dialog)
     await waitFor(() => expect(renameResource).toHaveBeenCalledTimes(1))
     await waitFor(() => expect(resolve).toHaveBeenCalledTimes(2))
 
@@ -510,9 +505,14 @@ describe('FilePreviewPage', () => {
     )
     expect(await screen.findByAltText('Preview of diagram.png')).toBeTruthy()
     await waitFor(() => expect(window.clerum.gfs.affordances).toHaveBeenCalled())
-    const shareMenu = await openPreviewShareMenu(openPreviewActions('diagram.png'))
-    fireEvent.click(within(shareMenu).getByRole('menuitem', { name: 'Share' }))
-    await screen.findByRole('dialog', { name: /Share/ })
+    clickPreviewAction('diagram.png', 'Share')
+    fireEvent.click(
+      within(screen.getByRole('menu', { name: 'Share options for diagram.png' })).getByRole(
+        'menuitem',
+        { name: 'Share' }
+      )
+    )
+    await screen.findByRole('dialog', { name: 'Share file diagram.png' })
     await waitFor(() => expect(listGrants).toHaveBeenCalledTimes(1))
     fireEvent.click(await screen.findByRole('button', { name: 'Actions for chatllm' }))
     fireEvent.click(screen.getByRole('menuitem', { name: 'Remove access' }))
@@ -588,9 +588,14 @@ describe('FilePreviewPage', () => {
     )
     expect(await screen.findByAltText('Preview of diagram.png')).toBeTruthy()
     await waitFor(() => expect(window.clerum.gfs.affordances).toHaveBeenCalled())
-    const shareMenu = await openPreviewShareMenu(openPreviewActions('diagram.png'))
-    fireEvent.click(within(shareMenu).getByRole('menuitem', { name: 'Share' }))
-    await screen.findByRole('dialog', { name: /Share/ })
+    clickPreviewAction('diagram.png', 'Share')
+    fireEvent.click(
+      within(screen.getByRole('menu', { name: 'Share options for diagram.png' })).getByRole(
+        'menuitem',
+        { name: 'Share' }
+      )
+    )
+    await screen.findByRole('dialog', { name: 'Share file diagram.png' })
     await waitFor(() => expect(listShares).toHaveBeenCalledTimes(1))
     fireEvent.click(await screen.findByRole('button', { name: 'Actions for chatllm' }))
     fireEvent.click(screen.getByRole('menuitem', { name: 'Remove access' }))
@@ -610,6 +615,7 @@ describe('FilePreviewPage', () => {
     const nativeDigest = globalThis.crypto.subtle.digest.bind(globalThis.crypto.subtle)
     let digestCompleted!: () => void
     let releaseDigest!: (value: ArrayBuffer) => void
+    let digestDelivered = false
     const digestFinished = new Promise<void>(resolve => {
       digestCompleted = resolve
     })
@@ -621,7 +627,10 @@ describe('FilePreviewPage', () => {
       .mockImplementation(async (algorithm, data) => {
         const actualDigest = await nativeDigest(algorithm, data)
         digestCompleted()
-        return digestResult.then(() => actualDigest)
+        return digestResult.then(() => {
+          digestDelivered = true
+          return actualDigest
+        })
       })
     const renameResource = vi.fn(async () => undefined)
     const affordances = vi.fn(async () => activeAffordances)
@@ -637,12 +646,25 @@ describe('FilePreviewPage', () => {
         version: 7,
         bytes: 1,
       })
+    // Generation 2 re-resolves its resource before it may read its own
+    // authority. Holding that read keeps the generation-2 page from reading
+    // permissions, so a permission read while it is held can only come from the
+    // generation-1 rename.
+    let holdReplacementResolve = false
+    let releaseReplacementResolve!: () => void
+    const replacementResolveHeld = new Promise<void>(resolve => {
+      releaseReplacementResolve = resolve
+    })
+    const resolve = vi.fn(async () => {
+      if (holdReplacementResolve) await replacementResolveHeld
+      return producerResource()
+    })
     Object.defineProperty(window, 'clerum', {
       configurable: true,
       value: {
         gfs: {
           downloadPreview: vi.fn(async () => ({ bytes: new Uint8Array([1]).buffer })),
-          resolve: vi.fn(producerResource),
+          resolve,
           affordances,
           renameResource,
         },
@@ -661,40 +683,52 @@ describe('FilePreviewPage', () => {
     try {
       expect(await screen.findByAltText('Preview of diagram.png')).toBeTruthy()
       await waitFor(() => expect(affordances).toHaveBeenCalled())
-      await clickPreviewAction('diagram.png', 'Rename')
-      const dialog = await screen.findByRole('dialog', { name: /Rename/ })
+      clickPreviewAction('diagram.png', 'Rename')
+      const dialog = await screen.findByRole('dialog', { name: 'Rename file' })
       fireEvent.change(within(dialog).getByLabelText('New name'), {
         target: { value: 'a'.repeat(260) + '.txt' },
       })
-      submitRenameForm(dialog)
+      fireEvent.submit(dialog)
       await digestFinished
+      const resolveReadsBeforeReplacement = resolve.mock.calls.length
+      const permissionReadsBeforeReplacement = affordances.mock.calls.length
+
+      holdReplacementResolve = true
       controllerState.sessionGeneration = 2
       view.rerender(<FilePreviewPage {...props} />)
+      await waitFor(() => expect(resolve).toHaveBeenCalledTimes(resolveReadsBeforeReplacement + 1))
+      await act(async () => releaseDigest(new ArrayBuffer(0)))
+      // Microtasks drain before a macrotask, so every continuation of the
+      // released digest has run once this resolves.
+      await act(() => new Promise<void>(resolveTask => setTimeout(resolveTask, 0)))
+
+      expect(digestDelivered).toBe(true)
+      expect(renameResource).not.toHaveBeenCalled()
+      expect(affordances).toHaveBeenCalledTimes(permissionReadsBeforeReplacement)
+
+      // Liveness: once generation 2 owns its resource, the page reads its own
+      // resource and source-folder authority through the counted producer.
+      await act(async () => releaseReplacementResolve())
+      await waitFor(() =>
+        expect(affordances).toHaveBeenCalledTimes(permissionReadsBeforeReplacement + 2)
+      )
+      // The call count does not say which key the authority was cached under:
+      // generation 2's reads must land under generation 2's keys.
       const queryClient = queryClients.at(-1)
       if (!queryClient) throw new Error('Preview query client is unavailable')
-      // The replacement generation owns fresh file and source-parent reads.
-      // Settle both while the old digest is blocked so only that old operation
-      // can cause additional permission reads after the baseline below.
       await waitFor(() => {
         for (const resourceId of ['0123456789abcdef0123456789abcdef', 'preview-parent']) {
-          const state = queryClient.getQueryState(
-            desktopQueryKeys.gfsAffordances(controllerState.sessionScope, resourceId, 'main', 2)
-          )
-          expect(state?.status).toBe('success')
-          expect(state?.fetchStatus).toBe('idle')
+          expect(
+            queryClient.getQueryState(
+              desktopQueryKeys.gfsAffordances(controllerState.sessionScope, resourceId, 'main', 2)
+            )?.status
+          ).toBe('success')
         }
       })
-      const permissionReadsBeforeDigestRelease = affordances.mock.calls.length
-      await act(async () => releaseDigest(new ArrayBuffer(0)))
-      await act(async () => {
-        await Promise.resolve()
-        await Promise.resolve()
-      })
-
       expect(renameResource).not.toHaveBeenCalled()
-      expect(affordances.mock.calls.length).toBe(permissionReadsBeforeDigestRelease)
     } finally {
       releaseDigest(new ArrayBuffer(0))
+      releaseReplacementResolve()
       digestSpy.mockRestore()
       view.unmount()
     }
@@ -746,12 +780,15 @@ describe('FilePreviewPage', () => {
 
     expect(await screen.findByAltText('Preview of diagram.png')).toBeTruthy()
     await waitFor(() => expect(window.clerum.gfs.affordances).toHaveBeenCalled())
-    await clickPreviewAction('diagram.png', 'Delete')
+    clickPreviewAction('diagram.png', 'Delete')
     const dialog = await screen.findByRole('dialog', { name: 'Delete diagram.png?' })
     const cancel = within(dialog).getByRole('button', { name: 'Cancel' }) as HTMLButtonElement
     const confirm = within(dialog).getByRole('button', { name: 'Delete' }) as HTMLButtonElement
-    const cancelFocus = vi.spyOn(cancel, 'focus')
+    // The dialog opens after an awaited permission check, outside act(), so its
+    // mount-time focus effect may still be pending here. Observe re-focus only
+    // after that initial focus has landed.
     await waitFor(() => expect(document.activeElement).toBe(cancel))
+    const cancelFocus = vi.spyOn(cancel, 'focus')
 
     fireEvent.click(confirm)
 
@@ -830,7 +867,7 @@ describe('FilePreviewPage', () => {
     const view = render(<FilePreviewPage {...props} />)
     expect(await screen.findByAltText('Preview of diagram.png')).toBeTruthy()
     await waitFor(() => expect(affordances).toHaveBeenCalled())
-    await clickPreviewAction('diagram.png', 'Delete')
+    clickPreviewAction('diagram.png', 'Delete')
     const dialog = await screen.findByRole('dialog', { name: 'Delete diagram.png?' })
     const now = Date.now()
     const advanceAuthorityAge = vi.spyOn(Date, 'now').mockReturnValue(now + 16_000)
@@ -898,7 +935,7 @@ describe('FilePreviewPage', () => {
 
     expect(await screen.findByAltText('Preview of diagram.png')).toBeTruthy()
     await waitFor(() => expect(window.clerum.gfs.affordances).toHaveBeenCalled())
-    await clickPreviewAction('diagram.png', 'Delete')
+    clickPreviewAction('diagram.png', 'Delete')
     const dialog = await screen.findByRole('dialog', { name: 'Delete diagram.png?' })
     const confirm = within(dialog).getByRole('button', { name: 'Delete' }) as HTMLButtonElement
 
@@ -992,11 +1029,11 @@ describe('FilePreviewPage', () => {
     )
 
     await screen.findByRole('heading', { name: 'Hello' })
-    await clickPreviewAction('Résumé # ? %.md', 'Copy link')
-    await clickPreviewAction('Résumé # ? %.md', 'Copy file ID')
+    clickPreviewAction('Résumé # ? %.md', 'Copy link')
+    clickPreviewAction('Résumé # ? %.md', 'Copy file ID')
     const menu = openPreviewActions('Résumé # ? %.md')
     const copyContent = within(menu).getByRole('menuitem', { name: 'Copy content' })
-    await waitFor(() => expect(copyContent.getAttribute('aria-disabled')).toBe('false'))
+    await waitFor(() => expect((copyContent as HTMLButtonElement).disabled).toBe(false))
     fireEvent.click(copyContent)
 
     await waitFor(() => expect(copyDeepLink).toHaveBeenCalledWith(uri))
@@ -1029,7 +1066,7 @@ describe('FilePreviewPage', () => {
     expect(await screen.findByAltText('Preview of diagram.png')).toBeTruthy()
     const menu = openPreviewActions('diagram.png')
     const copyContent = within(menu).getByRole('menuitem', { name: 'Copy content' })
-    await waitFor(() => expect(copyContent.getAttribute('aria-disabled')).toBe('false'))
+    await waitFor(() => expect((copyContent as HTMLButtonElement).disabled).toBe(false))
     fireEvent.click(copyContent)
 
     await waitFor(() => expect(writeText).toHaveBeenCalledWith('data:image/png;base64,AQID'))
@@ -1093,7 +1130,6 @@ describe('FilePreviewPage', () => {
           refreshResolvers.push(resolve)
         })
     )
-    let resolveCount = 0
     Object.defineProperty(window, 'clerum', {
       configurable: true,
       value: {
@@ -1191,7 +1227,7 @@ describe('FilePreviewPage', () => {
     titlebarLeadingRoot.remove()
   })
 
-  it('keeps the canonical file ID action available without exposing an unavailable filename', async () => {
+  it('keeps the canonical file ID action available without exposing an unavailable filename', () => {
     const uri = 'gfs://main/0123456789abcdef0123456789abcdef'
     const writeText = vi.fn(async () => undefined)
     Object.defineProperty(navigator, 'clipboard', {
@@ -1214,9 +1250,8 @@ describe('FilePreviewPage', () => {
     expect(screen.queryByText('secret.png')).toBeNull()
     expect(screen.getByRole('button', { name: 'Options for unavailable file' })).toBeTruthy()
     fireEvent.click(screen.getByRole('button', { name: 'Options for unavailable file' }))
-    const menu = await screen.findByRole('menu', { name: 'Actions for unavailable file' })
-    const shareMenu = await openPreviewShareMenu(menu)
-    fireEvent.click(within(shareMenu).getByRole('menuitem', { name: 'Copy file ID' }))
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Share' }))
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Copy file ID' }))
 
     expect(writeText).toHaveBeenCalledWith(uri)
   })
@@ -1257,14 +1292,23 @@ describe('FilePreviewPage', () => {
     expect(downloadPreview).toHaveBeenCalledTimes(1)
   })
 
-  it('purges image bytes and its object URL on session expiry through the entity registry', async () => {
+  it('purges image bytes and its object URL on a watch session expiry', async () => {
     hookMock.useGfsBrowserController.mockReturnValue(controller())
     stubDownload(async () => ({ bytes: new Uint8Array([1, 2, 3]).buffer }))
-    const registry = new EntityChangeRegistry()
+    const source = await new GfsWatchEventSource().start()
+    const watch = source.connectRenderer()
+    Object.assign(window.clerum, { gfsWatch: watch.bridge })
 
     function SessionAwarePreview() {
       const [unavailable, setUnavailable] = useState(false)
-      useEffect(() => registry.subscribe(['gfs', 'authorization'], () => setUnavailable(true)), [])
+      useGfsWatchSubscription({
+        keys: [],
+        userId: null,
+        sessionKey: 'session',
+        onEvent: event => {
+          if (event.type === 'sessionExpired') setUnavailable(true)
+        },
+      })
       return (
         <FilePreviewPage
           gfsUri="gfs://main/session-expired"
@@ -1280,18 +1324,15 @@ describe('FilePreviewPage', () => {
     render(<SessionAwarePreview />)
     expect(await screen.findByAltText('Preview of session-secret.png')).toBeTruthy()
 
-    act(() =>
-      registry.dispatch({
-        type: 'stream.closing',
-        schemaVersion: 1,
-        cursor: '00000000-0000-0000-0000-000000000001',
-        reason: 'session_expired',
-      })
-    )
+    await waitFor(() => expect(watch.opens).toBe(1))
+    await act(async () => {
+      await source.sessionExpired()
+    })
 
     expect(await screen.findByRole('heading', { name: 'File unavailable', level: 3 })).toBeTruthy()
     expect(screen.queryByAltText('Preview of session-secret.png')).toBeNull()
     expect(URL.revokeObjectURL).toHaveBeenCalledWith('blob:gfs-preview')
+    await source.stop()
   })
 
   // R1-H6: a persistent preview tab outlives the grant that opened it. A
@@ -1330,7 +1371,7 @@ describe('FilePreviewPage', () => {
     expect(await screen.findByAltText('Preview of secret.png')).toBeTruthy()
     const menuBefore = openPreviewActions('secret.png')
     const copyBefore = within(menuBefore).getByRole('menuitem', { name: 'Copy content' })
-    await waitFor(() => expect(copyBefore.getAttribute('aria-disabled')).toBe('false'))
+    await waitFor(() => expect((copyBefore as HTMLButtonElement).disabled).toBe(false))
 
     // The file is unshared out-of-band → the next focus re-check 403s.
     fireEvent.focus(window)

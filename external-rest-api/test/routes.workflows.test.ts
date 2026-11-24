@@ -1,17 +1,15 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import express from 'express'
 import request from 'supertest'
+import { externalRestPublicErrorHandler } from '../src/app.js'
 import { createExternalWorkflowsRouter } from '../src/routes/workflows.js'
 
 const authTokenMock = vi.hoisted(() => ({
   verifyToken: vi.fn(),
 }))
 
-const controlApiClientMock = vi.hoisted(() => ({
-  controlApiRequest: vi.fn(),
-  controlApiRequestWithStatus: vi.fn(),
-  controlApiBinaryRequestWithStatus: vi.fn(),
-  ControlApiError: class ControlApiError extends Error {
+const controlApiClientMock = vi.hoisted(() => {
+  class ControlApiError extends Error {
     status: number
     body: unknown
     constructor(message: string, status: number, body: unknown) {
@@ -19,8 +17,20 @@ const controlApiClientMock = vi.hoisted(() => ({
       this.status = status
       this.body = body
     }
-  },
-}))
+  }
+  class ControlApiPathError extends ControlApiError {
+    constructor() {
+      super('Control API request path is not allowed', 400, { error: 'invalid_request' })
+    }
+  }
+  return {
+    controlApiRequest: vi.fn(),
+    controlApiRequestWithStatus: vi.fn(),
+    controlApiBinaryRequestWithStatus: vi.fn(),
+    ControlApiError,
+    ControlApiPathError,
+  }
+})
 
 vi.mock('../src/authToken.js', () => authTokenMock)
 vi.mock('../src/controlApiClient.js', () => controlApiClientMock)
@@ -45,8 +55,50 @@ describe('routes/workflows', () => {
     const app = express()
     app.use(express.json())
     app.use('/api/v1', createExternalWorkflowsRouter())
+    app.use(externalRestPublicErrorHandler)
     return app
   }
+
+  it('forwards one exact action delegation for a v2 workflow trigger', async () => {
+    authTokenMock.verifyToken.mockReturnValueOnce({ ...claims, sessionContract: 'v2' })
+    controlApiClientMock.controlApiRequestWithStatus.mockResolvedValueOnce({
+      status: 201,
+      data: { runId: 'run-1' },
+    })
+
+    await request(makeApp())
+      .post('/api/v1/workflows/sandbox-recipes/recipe-a/trigger')
+      .set('authorization', 'Bearer user-session-token')
+      .set('idempotency-key', 'trigger-1')
+      .set('x-evenfire-action-delegation', 'opaque-v2-delegation')
+      .send({ inputs: {} })
+      .expect(201)
+
+    expect(controlApiClientMock.controlApiRequestWithStatus).toHaveBeenCalledWith(
+      'POST',
+      '/external/workflows/sandbox-recipes/recipe-a/trigger',
+      {
+        userSessionToken: 'user-session-token',
+        body: { inputs: {} },
+        extraHeaders: {
+          'idempotency-key': 'trigger-1',
+          'x-evenfire-action-delegation': 'opaque-v2-delegation',
+        },
+      }
+    )
+  })
+
+  it('fails a v2 workflow request closed when the action delegation is absent', async () => {
+    authTokenMock.verifyToken.mockReturnValueOnce({ ...claims, sessionContract: 'v2' })
+
+    const response = await request(makeApp())
+      .get('/api/v1/workflows/sandbox-recipes/recipe-a')
+      .set('authorization', 'Bearer user-session-token')
+      .expect(400)
+
+    expect(response.body).toEqual({ error: 'invalid_action_delegation' })
+    expect(controlApiClientMock.controlApiRequest).not.toHaveBeenCalled()
+  })
 
   it('lists run-scoped workflow artifacts through Control API with the user session token', async () => {
     authTokenMock.verifyToken.mockReturnValueOnce(claims)
@@ -61,6 +113,26 @@ describe('routes/workflows', () => {
       .expect(200)
 
     expect(res.body).toEqual({ artifacts: [{ name: 'custom-sdk-result.json' }] })
+    expect(controlApiClientMock.controlApiRequest).toHaveBeenCalledWith(
+      'GET',
+      '/external/workflows/sandbox-recipes/recipe-a/runs/run-123/artifacts',
+      { userSessionToken: 'user-session-token' }
+    )
+  })
+
+  it('forwards a route-local upstream error body verbatim', async () => {
+    authTokenMock.verifyToken.mockReturnValueOnce(claims)
+    controlApiClientMock.controlApiRequest.mockRejectedValueOnce(
+      new controlApiClientMock.ControlApiError('private', 404, { error: { code: 'not_found' } })
+    )
+
+    const res = await request(makeApp())
+      .get('/api/v1/workflows/sandbox-recipes/recipe-a/runs/run-123/artifacts')
+      .set('authorization', 'Bearer user-session-token')
+      .set('x-correlation-id', 'workflow_ID-42')
+
+    expect(res.status).toBe(404)
+    expect(res.body).toEqual({ error: { code: 'not_found' } })
     expect(controlApiClientMock.controlApiRequest).toHaveBeenCalledWith(
       'GET',
       '/external/workflows/sandbox-recipes/recipe-a/runs/run-123/artifacts',

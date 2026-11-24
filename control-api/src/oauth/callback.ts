@@ -23,6 +23,7 @@ import {
   isKnownOAuthProvider,
   parseRemoteTokenResponse,
 } from './providers.js'
+import { resolveExactRecipeOAuthClient } from './recipeOAuthClient.js'
 import {
   InvalidRemoteRedirectUriInputError,
   REMOTE_CALLBACK_CLIENT_SEGMENT,
@@ -501,7 +502,7 @@ export async function handleOAuthCallback(
   }
   if (!recipe) return { kind: 'recipe_not_found' }
 
-  const clientDecl = recipe.spec?.oauthClients?.find(c => c.id === oauthClientId)
+  const clientDecl = resolveExactRecipeOAuthClient(recipe, oauthClientId)
   if (!clientDecl) return { kind: 'unknown_oauth_client' }
 
   // ─── 3-4. Read secrets + exchange code ────────────────────────────────
@@ -1125,8 +1126,7 @@ export interface RemoteClientCredential {
 }
 
 export type RemoteCredentialResult =
-  | { ok: true; cred: RemoteClientCredential }
-  | { ok: false; secret: string }
+  { ok: true; cred: RemoteClientCredential } | { ok: false; secret: string }
 
 /** The McpServer whose `dynamic_clients` row holds a DCR client's credentials. */
 export interface RemoteCredentialOwner {
@@ -1200,8 +1200,7 @@ export async function resolveRemoteClientCredential(
 }
 
 export type RemotePostResult =
-  | { ok: true; bodyText: string }
-  | { ok: false; status?: number; detail: string }
+  { ok: true; bodyText: string } | { ok: false; status?: number; detail: string }
 
 /**
  * POST a token/refresh request to a discovery-derived (remote) or operator-pinned

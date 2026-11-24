@@ -48,16 +48,20 @@ parse → normalize → dispatch. Normalized payloads become one of:
   are handed off to `channel-reader-{host}:8099/internal/slack/handoff` with a
   bearer handoff token. Slack `url_verification` challenges are echoed.
 
-Slack button decisions are acknowledged with `200` immediately and submitted in
-the background; the original Slack message is then updated (or a threaded
-failure reply sent) through control-api's slack-target proxy endpoints.
+Slack and Teams button decisions are acknowledged with `200` immediately and
+submitted in the background, once. The original message is updated when the
+decision is recorded, or when the click finds the approval no longer pending.
+Any other result is sent as a separate message, placed per the channel's
+reply-in-threads setting (Slack and Teams), through control-api's target proxy
+endpoints, and the original message keeps its buttons. A decision is submitted
+once; the reader does not send it again.
 
 ## Configuration
 
 | Variable                                                     | Explanation                                                                                                                                                               | Default                             |
 | ------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------- |
 | `WORKFLOW_APPROVAL_READER_PORT`                              | HTTP listen port.                                                                                                                                                         | `8098`                              |
-| `WORKFLOW_APPROVAL_READER_ENABLED_MEDIA`                     | Comma-separated media; only `telegram` and `slack` are accepted.                                                                                                          | `telegram,slack`                    |
+| `WORKFLOW_APPROVAL_READER_ENABLED_MEDIA`                     | Comma-separated media; `telegram`, `slack` and `teams` are accepted.                                                                                                      | `telegram,slack,teams`              |
 | `WORKFLOW_APPROVAL_READER_TELEGRAM_SECRET`                   | Expected `x-telegram-bot-api-secret-token` value; unset means all Telegram requests 401.                                                                                  | —                                   |
 | `WORKFLOW_APPROVAL_READER_MCP_HOST_TARGETS`                  | Semicolon list of `hostRef=baseUrl` workflow-runtime targets.                                                                                                             | —                                   |
 | `WORKFLOW_APPROVAL_READER_MCP_HOST_TARGETS_FILE`             | File with the same `hostRef=baseUrl` format (mounted ConfigMap in-cluster).                                                                                               | —                                   |

@@ -58,7 +58,7 @@ What the host-context-controller (HCC) creates for **each agent (Host)**:
 
 | Resource                                     | Namespace  | Default                                                                                 |
 | -------------------------------------------- | ---------- | --------------------------------------------------------------------------------------- |
-| `mcp-host` Deployment                        | `mcp-host` | 100m CPU / 128Mi requested, 500m / 512Mi limit (`CONTEXT_MAPPER_HOST_RESOURCES_*`)      |
+| `mcp-host` Deployment                        | `mcp-host` | 100m CPU / 128Mi requested, 500m / 2Gi limit (`CONTEXT_MAPPER_HOST_RESOURCES_*`)        |
 | Service                                      | `mcp-host` |                                                                                         |
 | Workspace PVC                                | `mcp-host` | RWO, 10Gi (`CONTEXT_MAPPER_HOST_WORKSPACE_SIZE`)                                        |
 | `channel-reader-<host>` Deployment + Service | `channels` | Always created. `replicas: 0` until a CommunicationChannel references the Host, then 1. |
@@ -139,6 +139,15 @@ connectors, also set `MCP_OAUTH_BROKER_ENABLED: "true"` in `control-api-config`.
 Base leaves it off, and without it the agent asks for consent forever even after
 the user authorizes. See [OAuth connectors](../how-to/connect-oauth-connector.md).
 
+`RPC_PROXY_MCP_SERVER_NAMESPACE` (base Deployment `env`, default `mcp-server`
+when unset) names the namespace of the MCP servers for rpc-proxy. If you move the
+MCP servers, set it to the same value as control-api's
+`CONTROL_API_MCP_SERVERS_NAMESPACE`.
+
+`MCP_HOST_ACTIVITY_MAX_EVENT_BYTES` (default `2048`) caps one Host activity
+event. rpc-proxy reads the same variable to size the activity frames it relays,
+so if you change it, set the same value on the Host and on rpc-proxy.
+
 ## Outbound destinations
 
 The NetworkPolicies are port and CIDR rules, not hostname rules. Agent pods
@@ -188,7 +197,10 @@ agent pod with `envFrom`, and `rpc-proxy` reads `rpc-proxy-config`. Neither is
 in base; without them those pods fail to start. Copy the minikube versions
 ([`mcp-host-config.yaml`](../../deploy/overlays/minikube/configmaps/mcp-host-config.yaml),
 [`rpc-proxy-config.yaml`](../../deploy/overlays/minikube/configmaps/rpc-proxy-config.yaml))
-and replace their values: the minikube `rpc-proxy-config` contains fixed
+and replace their values. In `mcp-host-config`, `HCC_AUTHORITY_MAX_STALENESS_MS`
+must satisfy the
+[mcp-host authority staleness floor](releases-and-upgrades.md#mcp-host-authority-staleness-floor)
+or every Host refuses to start. The minikube `rpc-proxy-config` contains fixed
 development secrets (`RPC_PROXY_DESKTOP_COOKIE_SECRET`,
 `RPC_PROXY_DESKTOP_API_TOKEN`, `RPC_PROXY_SANDBOX_UI_COOKIE_SECRET`) and
 localhost URLs. Many features are off in base and on in minikube; decide each
@@ -197,20 +209,33 @@ of copying minikube's choices.
 
 **Environment-specific values base hard-codes or leaves unset.**
 
-| Setting                                                                             | Base value                | What to do                                                                                                                                                                                                                                   |
-| ----------------------------------------------------------------------------------- | ------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| API server `cidr` in `allow-k8s-api-egress-control-plane`, `-mcp-host`, `-channels` | `10.109.0.1/32`           | Patch to your API server endpoint IP (`kubectl --context "$KCTX" get endpoints kubernetes -n default`). The minikube template [`k8s-api-ip.yaml.template`](../../deploy/overlays/minikube/patches/k8s-api-ip.yaml.template) explains why this is an `ipBlock`. |
-| `CONTEXT_MAPPER_HOST_WORKSPACE_STORAGE_CLASS` (HCC)                                 | `do-block-storage-retain` | Set to a block StorageClass in your cluster.                                                                                                                                                                                                 |
-| `storageClassName` on `control-postgres-data` and `clerum-workflow-output`          | unset                     | Patch, or rely on your default StorageClass.                                                                                                                                                                                                 |
-| `CONTEXT_MAPPER_HOST_IMAGE_PULL_SECRET` (HCC)                                       | `clerum`                  | Name your pull Secret in `mcp-host`, or set `""` if none is needed (minikube sets `""`).                                                                                                                                                     |
-| `CONTEXT_MAPPER_ENFORCE_IMAGE_ALLOWLIST` (HCC)                                      | `"false"` (audit)         | Set `"true"`, and narrow `CONTEXT_MAPPER_ALLOWED_IMAGE_PREFIXES` (base includes `clerum/`).                                                                                                                                                  |
-| `CONTROL_API_ENFORCE_IMAGE_ALLOWLIST` (control-api) | `"false"` (audit) | Set `"true"` so control-api refuses non-allowlisted connector images up front, not only HCC at reconcile. |
+| Setting                                                                             | Base value        | What to do                                                                                                                                                                                                                                                     |
+| ----------------------------------------------------------------------------------- | ----------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| API server `cidr` in `allow-k8s-api-egress-control-plane`, `-mcp-host`, `-channels` | `10.109.0.1/32`   | Patch to your API server endpoint IP (`kubectl --context "$KCTX" get endpoints kubernetes -n default`). The minikube template [`k8s-api-ip.yaml.template`](../../deploy/overlays/minikube/patches/k8s-api-ip.yaml.template) explains why this is an `ipBlock`. |
+| `CONTEXT_MAPPER_HOST_WORKSPACE_STORAGE_CLASS` (HCC)                                 | unset             | Unset uses your cluster's default StorageClass. Set a block StorageClass to choose another one, for example `do-block-storage-retain` on DigitalOcean to keep `Retain`.                                                                                        |
+| `storageClassName` on `control-postgres-data` and `clerum-workflow-output`          | unset             | Patch, or rely on your default StorageClass.                                                                                                                                                                                                                   |
+| `CONTEXT_MAPPER_HOST_IMAGE_PULL_SECRET` (HCC)                                       | unset (no Secret) | Name your pull Secret in `mcp-host` if your Host images need one.                                                                                                                                                                                              |
+| `CONTEXT_MAPPER_WFC_IMAGE_PULL_SECRET` (HCC)                                        | unset (no Secret) | Name your pull Secret in `mcp-host` if your workspace-files-controller image needs one; without it that Deployment ends in `ImagePullBackOff` on a private registry.                                                                                           |
+| `CONTEXT_MAPPER_ENFORCE_IMAGE_ALLOWLIST` (HCC)                                      | `"false"` (audit) | Set `"true"`, and narrow `CONTEXT_MAPPER_ALLOWED_IMAGE_PREFIXES` (base includes `clerum/`).                                                                                                                                                                    |
+| `CONTROL_API_ENFORCE_IMAGE_ALLOWLIST` (control-api)                                 | `"false"` (audit) | Set `"true"` so control-api refuses non-allowlisted connector images up front, not only HCC at reconcile.                                                                                                                                                      |
 
 For a read-only check of API-server and DNS egress before you rely on
 enforcement, see [`deploy/scripts/np-enforce-preflight.sh`](../../deploy/scripts/np-enforce-preflight.sh).
 It was written for GKE; read it before you run it elsewhere.
 
 ## Install order
+
+For the authenticated RPC Proxy → MCP Host protocol, production must upgrade
+compatible RPC Proxy replicas before strict HCC/Host behavior and roll HCC/Hosts
+back before rolling Proxy back. The in-repository executable barrier currently
+covers the supported Minikube path. Production GCP rollout/rollback orchestration
+is owned by `keyper-labs/evenfire-infra`; this OSS repository does not publish its
+exact workflow path. Do not enable the strict production Host protocol until that
+orchestrator enforces both directions of the barrier.
+The strict protocol also needs the dedicated edge credential
+(`RPC_PROXY_MCP_HOST_EDGE_TOKEN` in `rpc-proxy-secrets` and in the `mcp-host`
+Secret `rpc-proxy-edge-credentials`). No script in this repository creates it,
+and the default `legacy-headers` protocol does not use it.
 
 [minikube.md](minikube.md) and `scripts/minikube/full-setup.sh` show the full
 dependency graph. The minikube scripts are bound to a minikube profile; the
@@ -254,7 +279,11 @@ kubectl --context "$KCTX" cluster-info   # confirm this is the cluster you mean
    Control UI CSRF secret, the prompt-history encryption key, and the
    Secrets and public-key ConfigMaps that carry them. Then run
    [`deploy/scripts/apply-inter-service-tokens.sh`](../../deploy/scripts/apply-inter-service-tokens.sh)
-   for the service-to-service tokens. Know these before you run them:
+   for the service-to-service tokens with the same explicit context:
+   ```bash
+   CONTEXT="$KCTX" bash deploy/scripts/apply-inter-service-tokens.sh
+   ```
+   Know these before you run them:
    - `gen-jwt-keys.sh` generates **new** keys on every run. Running it again
      rotates every key, including the OAuth encryption key. Run it once and
      keep the output.
@@ -291,6 +320,11 @@ kubectl --context "$KCTX" cluster-info   # confirm this is the cluster you mean
    If you use the Global File System, follow
    [GFS permission-store credential lifecycle](gfs-permission-store.md)
    (`provision-gfs-db.sh`, `provision-gfs-runtime.sh`).
+   The instance-provisioning path in `provision-gfs-runtime.sh` requires `jq`.
+   When it applies the overlay's instances directory, it preserves the live
+   connector associations of `mcp-server/context1`; removing a connector from
+   that directory does not remove the association. Remove it through Control UI
+   or an explicit administrative update instead.
    `provision-gfs-runtime.sh` refuses a non-dev context unless it is listed in
    `ALLOWED_CONTEXTS` or you pass `--allow-prod`. `provision-gfs-db.sh` has no
    such guard: it runs against whatever `CONTEXT` you give it, so check that

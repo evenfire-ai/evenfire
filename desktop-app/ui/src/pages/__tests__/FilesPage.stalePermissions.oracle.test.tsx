@@ -1,10 +1,10 @@
 // @vitest-environment jsdom
 import type { ReactNode } from 'react'
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { AuthContext, type AuthContextValue } from '@contexts/AuthContext'
 import { QueryClient, QueryClientProvider, focusManager } from '@tanstack/react-query'
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
-import userEvent from '@testing-library/user-event'
+import { schedulerFor } from 'fast-check'
 import { desktopQueryKeys } from '@hooks/domain/queryKeys'
 import { desktopQueryDefaults } from '@lib/queryClient'
 import {
@@ -22,7 +22,6 @@ import {
   heldPermissionResponse,
 } from '@/gfs/__fixtures__/permissionProducerFixtures'
 import { delegationAffordances } from '../../../../src/gfs/delegation.js'
-import { installAntdDomEnvironment } from '../../test/antdDomEnvironment'
 import { FilesPage } from '../FilesPage'
 
 vi.mock('electron', () => ({
@@ -77,21 +76,7 @@ function wrapper(client: QueryClient) {
   }
 }
 
-async function selectAntdOption(name: string | RegExp) {
-  const option = await screen.findByRole('option', { name })
-  const dropdown = option.closest('.ant-select-dropdown')
-  const visibleOption = Array.from(
-    dropdown?.querySelectorAll<HTMLElement>('.ant-select-item-option') ?? []
-  ).find(item =>
-    name instanceof RegExp ? name.test(item.textContent ?? '') : item.textContent?.includes(name)
-  )
-  if (!visibleOption) throw new Error(`Visible AntD option ${String(name)} is missing`)
-  await userEvent.setup().click(visibleOption)
-}
-
 describe('FilesPage stale permission action oracle', () => {
-  beforeEach(installAntdDomEnvironment)
-
   afterEach(() => {
     cleanup()
     vi.useRealTimers()
@@ -288,7 +273,7 @@ describe('FilesPage stale permission action oracle', () => {
     })
     await waitFor(() => expect(reportPermissionReads).toBe(2))
     expect(screen.queryByRole('form', { name: 'Rename resource' })).toBeNull()
-    expect(screen.getByText('Checking permissions for report.txt…')).toBeTruthy()
+    expect(screen.queryByText('Checking permissions for report.txt…')).toBeNull()
     expect(renameResource).not.toHaveBeenCalled()
 
     await act(async () => {
@@ -504,13 +489,15 @@ describe('FilesPage stale permission action oracle', () => {
       fireEvent.click(screen.getByRole('button', { name: 'Options for report-0.txt' }))
     })
     const menu = screen.getByRole('menu', { name: 'Actions for report-0.txt' })
+    await act(async () => {
+      fireEvent.click(within(menu).getByRole('menuitem', { name: 'Rename' }))
+    })
     await waitFor(() => expect(rowReads.get('child-0')).toBe(2))
     expect([...rowReads.values()].reduce((sum, reads) => sum + reads, 0)).toBe(21)
-    expect(within(menu).queryByRole('menuitem', { name: 'Rename' })).toBeNull()
     expect(screen.queryByRole('form', { name: 'Rename resource' })).toBeNull()
     expect(renameResource).not.toHaveBeenCalled()
     client.clear()
-  }, 120_000)
+  })
 
   it('keeps current-folder actions presented during a background permission refetch', async () => {
     const folder = await resolveResource(
@@ -857,22 +844,18 @@ describe('FilesPage stale permission action oracle', () => {
       })
       await screen.findByRole('button', { name: 'Options for Reports' })
       fireEvent.click(screen.getByRole('button', { name: 'Options for Reports' }))
-      fireEvent.mouseEnter(await screen.findByRole('menuitem', { name: /^Share$/ }))
-      await screen.findByRole('menuitem', { name: 'Copy link' })
-      const shareMenu = screen.getAllByRole('menu')[1]!
+      fireEvent.click(await screen.findByRole('menuitem', { name: /^Share$/ }))
+      const shareMenu = await screen.findByRole('menu', { name: 'Share options for Reports' })
       fireEvent.click(within(shareMenu).getByRole('menuitem', { name: 'Share' }))
       await screen.findByRole('dialog', { name: 'Share folder Reports' })
 
       const picker = await screen.findByRole('combobox', {
         name: 'Add people, teams, or agents',
       })
-      fireEvent.mouseDown(picker)
-      await selectAntdOption(/chatllm/)
-      const rolePicker = screen.getByRole('combobox', {
-        name: 'Access role for selected recipients',
-      })
-      fireEvent.mouseDown(rolePicker)
-      await selectAntdOption('Editor')
+      fireEvent.focus(picker)
+      fireEvent.click(await screen.findByRole('option', { name: /chatllm/ }))
+      fireEvent.click(screen.getByRole('button', { name: 'Access role for selected recipients' }))
+      fireEvent.click(screen.getByRole('option', { name: 'Editor' }))
       await waitFor(() => expect(listGrants).toHaveBeenCalledTimes(1))
 
       const permissionKey = desktopQueryKeys.gfsAffordances(
@@ -945,7 +928,7 @@ describe('FilesPage stale permission action oracle', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Options for Reports' }))
     fireEvent.click(screen.getByRole('menuitem', { name: 'Move to' }))
     const dialog = await screen.findByRole('dialog', { name: 'Move folder Reports' })
-    await fireEvent.click(await within(dialog).findByRole('treeitem', { name: 'Archive' }))
+    await fireEvent.click(await within(dialog).findByRole('button', { name: 'Archive' }))
     await fireEvent.click(within(dialog).getByRole('button', { name: 'Move here (Archive)' }))
 
     expect(
@@ -1075,10 +1058,7 @@ describe('FilesPage stale permission action oracle', () => {
     if (moveItem) fireEvent.click(moveItem)
     expect
       .soft(pushToast)
-      .toHaveBeenCalledWith(
-        expect.stringMatching(/^Too many file requests — try again in [1-7]s\.$/),
-        'error'
-      )
+      .toHaveBeenCalledWith('Too many file requests — try again in 7s.', 'error')
     expect(moveResource).not.toHaveBeenCalled()
     expect(sourceParentReads).toBe(2)
 
@@ -1167,10 +1147,7 @@ describe('FilesPage stale permission action oracle', () => {
       expect(moveItem).toBeTruthy()
       fireEvent.click(moveItem)
       await waitFor(() =>
-        expect(pushToast).toHaveBeenCalledWith(
-          expect.stringMatching(/^Too many file requests — try again in [1-7]s\.$/),
-          'error'
-        )
+        expect(pushToast).toHaveBeenCalledWith('Too many file requests — try again in 7s.', 'error')
       )
       expect(screen.queryByRole('dialog', { name: 'Move file report.txt' })).toBeNull()
       expect(moveResource).not.toHaveBeenCalled()
@@ -1374,16 +1351,14 @@ describe('FilesPage stale permission action oracle', () => {
 
       const menu = screen.getByRole('menu', { name: 'Actions for Reports' })
       const identityActions = () =>
-        within(screen.getAllByRole('menu')[1]!)
+        within(screen.getByRole('menu', { name: 'Share options for Reports' }))
           .getAllByRole('menuitem')
           .map(item => item.textContent?.trim())
           .filter(label => label === 'Copy link' || label === 'Copy folder ID')
-      const shareItem = within(menu).getByRole('menuitem', { name: 'Share' })
-      await userEvent.setup().hover(shareItem)
-      await screen.findByRole('menuitem', { name: 'Copy link' })
+      fireEvent.click(within(menu).getByRole('menuitem', { name: 'Share' }))
       const identityActionsBefore = identityActions()
       expect(identityActionsBefore).toEqual(['Copy link', 'Copy folder ID'])
-      fireEvent.mouseEnter(within(menu).getByRole('menuitem', { name: 'Share' }))
+      fireEvent.click(within(menu).getByRole('menuitem', { name: 'Share' }))
       expect(within(menu).getByRole('menuitem', { name: 'Rename' })).toBeTruthy()
 
       vi.setSystemTime(Date.now() + 16_000)
@@ -1409,10 +1384,8 @@ describe('FilesPage stale permission action oracle', () => {
       expect(actionsAfterDenial).not.toContain('New folder')
       expect(actionsAfterDenial).not.toContain('Upload file')
       expect(actionsAfterDenial).not.toContain('Delete')
-      const shareItemAfterDenial = within(currentMenu).getByRole('menuitem', { name: 'Share' })
-      await userEvent.setup().hover(shareItemAfterDenial)
-      await screen.findByRole('menuitem', { name: 'Copy link' })
-      const shareMenu = screen.getAllByRole('menu')[1]!
+      fireEvent.click(within(currentMenu).getByRole('menuitem', { name: 'Share' }))
+      const shareMenu = screen.getByRole('menu', { name: 'Share options for Reports' })
       expect(within(shareMenu).queryByRole('menuitem', { name: 'Share' })).toBeNull()
       expect(identityActions()).toEqual(identityActionsBefore)
       client.clear()
@@ -1553,3 +1526,105 @@ describe('FilesPage stale permission action oracle', () => {
     }
   })
 })
+
+it.each([true, false])(
+  'R87 Rename presentation: F→R→C with an observed pending commit=%s',
+  async observePending => {
+    const folder = await resolveResource(
+      resolvedDirectory('folder-active', 'Reports', { gfsUri: FOLDER_URI })
+    )
+    const row = childView('row-folder', 'Financial', 'directory', {
+      gfsUri: 'gfs://main/row-folder',
+      parentResourceId: 'folder-active',
+    })
+    const child = childView('child-folder', 'Quarterly', 'directory', {
+      gfsUri: 'gfs://main/child-folder',
+      parentResourceId: 'row-folder',
+    })
+    const rootPage = await listChildrenPage([row])
+    const rowPage = await listChildrenPage([child])
+    const childPage = await listChildrenPage([])
+    const renameResource = vi.fn()
+    const scheduler = schedulerFor([1])
+    const produce = appServiceAffordanceProducer(async id => {
+      if (id === child.resourceId && scheduler.report().length === 0) {
+        await scheduler.schedule(Promise.resolve())
+      }
+      return heldPermissionResponse(['read', 'write', 'delete'])
+    })
+    const listChildren = vi.fn(async (id: string) => {
+      if (id === row.resourceId) return rowPage
+      if (id === child.resourceId) return childPage
+      return rootPage
+    })
+    Object.defineProperty(window, 'clerum', {
+      configurable: true,
+      value: {
+        gfs: {
+          listAccessible: vi.fn(async () => listAccessiblePage([])),
+          resolve: vi.fn(async () => folder),
+          listChildren,
+          affordances: vi.fn((id: string) => produce(id)),
+          renameResource,
+        },
+      },
+    })
+    const client = new QueryClient({ defaultOptions: desktopQueryDefaults })
+    try {
+      render(<FilesPage pendingGfsUri={FOLDER_URI} />, { wrapper: wrapper(client) })
+      const breadcrumb = await screen.findByRole('navigation', { name: 'File location' })
+      const rowMenu = await screen.findByRole('button', { name: 'Options for Financial' })
+      fireEvent.click(rowMenu)
+      fireEvent.click(await screen.findByRole('menuitem', { name: 'Rename' }))
+      const rowEditor = await screen.findByRole('textbox', { name: 'New name' })
+      expect(rowEditor.closest('.da-gfs-list__identity')).toBeTruthy()
+      expect(within(breadcrumb).queryByRole('textbox')).toBeNull()
+      expect(screen.getByRole('button', { name: 'Options for Reports' })).toBeTruthy()
+
+      fireEvent.click(screen.getByRole('button', { name: 'Options for Financial' }))
+      fireEvent.click(screen.getByRole('menuitem', { name: 'Open folder' }))
+      await waitFor(() =>
+        expect(within(breadcrumb).getByRole('textbox', { name: 'New name' })).toBeTruthy()
+      )
+      fireEvent.click(await screen.findByRole('button', { name: 'Quarterly' }))
+      await waitFor(() => expect(scheduler.count()).toBe(1))
+      if (!observePending) await act(async () => scheduler.waitAll())
+      const currentMenu = await screen.findByRole('button', { name: 'Options for Quarterly' })
+      const ancestorEditor = within(breadcrumb).getByRole('textbox', { name: 'New name' })
+      expect((ancestorEditor as HTMLInputElement).value).toBe('Financial')
+      expect(
+        ancestorEditor.compareDocumentPosition(currentMenu) & Node.DOCUMENT_POSITION_FOLLOWING
+      ).toBeTruthy()
+      if (observePending) {
+        const progress = await screen.findByRole('status', {
+          name: 'Checking permissions for Quarterly',
+        })
+        const slot = progress.closest('.da-permission-status-slot')
+        expect(slot?.previousElementSibling?.contains(currentMenu)).toBe(true)
+        expect(breadcrumb.contains(progress)).toBe(false)
+        await act(async () => scheduler.waitAll())
+      }
+      await waitFor(() => expect(client.isFetching()).toBe(0))
+      fireEvent.keyDown(ancestorEditor, { key: 'Escape' })
+      expect(within(breadcrumb).queryByRole('textbox')).toBeNull()
+      fireEvent.click(currentMenu)
+      fireEvent.click(await screen.findByRole('menuitem', { name: 'Rename' }))
+      const currentEditor = await within(breadcrumb).findByRole('textbox', { name: 'New name' })
+      expect((currentEditor as HTMLInputElement).value).toBe('Quarterly')
+      expect(screen.queryByRole('button', { name: 'Options for Quarterly' })).toBeNull()
+      expect(breadcrumb.nextElementSibling?.matches('.da-permission-status-slot')).toBe(true)
+      expect(renameResource).not.toHaveBeenCalled()
+      expect(listChildren.mock.calls.map(([id]) => id)).toEqual([
+        'folder-active',
+        'row-folder',
+        'row-folder',
+        'child-folder',
+        'child-folder',
+      ])
+    } finally {
+      cleanup()
+      client.clear()
+      delete (window as { clerum?: unknown }).clerum
+    }
+  }
+)

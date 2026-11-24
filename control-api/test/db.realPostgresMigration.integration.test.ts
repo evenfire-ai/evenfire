@@ -2,7 +2,9 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import express, { type Request as ExpressRequest } from 'express'
 import { execFileSync } from 'node:child_process'
 import { randomBytes, randomUUID } from 'node:crypto'
-import { readFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { Pool, type PoolClient } from 'pg'
 import request from 'supertest'
@@ -40,11 +42,6 @@ type PrivilegeExpectation = Record<string, Set<string>>
 
 const adminUrl = process.env.CONTROL_API_REAL_PG_ADMIN_URL
 const describeRealPostgres = adminUrl ? describe : describe.skip
-const runtimeRoles = [
-  'control_api_runtime',
-  'trace_maintenance_runtime',
-  'workflow_recipes_runtime',
-] as const
 
 function databaseUrl(baseUrl: string, database: string): string {
   const url = new URL(baseUrl)
@@ -148,6 +145,126 @@ verify_trace_maintenance_access_contract`,
   expect(queries).toHaveLength(3)
   return queries
 }
+
+type WorkflowRecipesVerifierResult = { passed: true } | { passed: false; stderr: string }
+
+function runWorkflowRecipesRuntimeVerifier(
+  databaseConnectionString: string,
+  columnProfilePath?: string,
+  relationProfilePath?: string
+): WorkflowRecipesVerifierResult {
+  const script = readFileSync(
+    new URL('../../deploy/scripts/run-control-api-db-migration.sh', import.meta.url),
+    'utf8'
+  )
+  const start = script.indexOf('\nworkflow_recipes_access_contract_values() {')
+  const end = script.indexOf('\nverify_db_migration_state() {', start)
+  if (start < 0 || end < 0) throw new Error('Workflow Recipes deployment verifier is missing')
+
+  // Execute the exact production parser and verifier function. Only its database
+  // assertion adapter is replaced so each emitted production query runs against
+  // this test's real PostgreSQL database without entering Kubernetes operations.
+  const productionFunctions = script.slice(start, end)
+  try {
+    execFileSync(
+      'bash',
+      [
+        '-c',
+        `set -euo pipefail
+WORKFLOW_RECIPES_ACCESS_PROFILES_FILE="$1"
+WORKFLOW_RECIPES_COLUMN_ACCESS_PROFILES_FILE="$2"
+die() { printf '%s\\n' "$*" >&2; exit 1; }
+assert_db_query_equals() {
+  local description="$1" expected="$2" sql="$3" actual
+  actual="$(psql "$CONTROL_API_REAL_PG_ADMIN_URL" -v ON_ERROR_STOP=1 -At -c "$sql")" \\
+    || die "\${description} (production verifier query failed)"
+  if [[ "$actual" != "$expected" ]]; then
+    die "\${description} (expected \${expected}, got '\${actual:-<empty>}')"
+  fi
+}
+${productionFunctions}
+verify_workflow_recipes_runtime_boundary`,
+        'workflow-recipes-production-verifier',
+        relationProfilePath ??
+          fileURLToPath(
+            new URL(
+              '../../deploy/scripts/workflow-recipes-runtime-access-profiles.tsv',
+              import.meta.url
+            )
+          ),
+        columnProfilePath ??
+          fileURLToPath(
+            new URL(
+              '../../deploy/scripts/workflow-recipes-runtime-column-access-profiles.tsv',
+              import.meta.url
+            )
+          ),
+      ],
+      {
+        encoding: 'utf8',
+        timeout: 20_000,
+        env: { ...process.env, CONTROL_API_REAL_PG_ADMIN_URL: databaseConnectionString },
+      }
+    )
+    return { passed: true }
+  } catch (error) {
+    const failure = error as NodeJS.ErrnoException & {
+      status?: number | null
+      stderr?: Buffer | string
+    }
+    if (failure.code === 'ETIMEDOUT' || failure.status === null || failure.status === undefined) {
+      throw new Error('Workflow Recipes production verifier did not complete', { cause: error })
+    }
+    return {
+      passed: false,
+      stderr: Buffer.isBuffer(failure.stderr)
+        ? failure.stderr.toString('utf8')
+        : String(failure.stderr ?? ''),
+    }
+  }
+}
+
+function expectWorkflowRecipesVerifierRejects(
+  databaseConnectionString: string,
+  message: string,
+  columnProfilePath?: string,
+  relationProfilePath?: string
+): void {
+  const result = runWorkflowRecipesRuntimeVerifier(
+    databaseConnectionString,
+    columnProfilePath,
+    relationProfilePath
+  )
+  expect(result.passed).toBe(false)
+  if (!result.passed) expect(result.stderr).toContain(message)
+}
+
+const workflowRecipesCleanupRelations = [
+  'team_workflow_triggers',
+  'user_workflow_triggers',
+  'workflow_recipe_allowed_teams',
+] as const
+const workflowRecipesCleanupColumns = workflowRecipesCleanupRelations.flatMap(relation =>
+  (['recipe_namespace', 'recipe_name'] as const).map(column => ({ relation, column }))
+)
+const workflowRecipesColumnPrincipals = ['direct', 'inherited', 'public'] as const
+const workflowRecipesUnexpectedSelectFixtures = workflowRecipesCleanupRelations.flatMap(relation =>
+  workflowRecipesColumnPrincipals.map(principal => ({
+    relation,
+    column: relation === 'user_workflow_triggers' ? 'user_id' : 'team_id',
+    principal,
+  }))
+)
+const workflowRecipesUnexpectedPrivilegeFixtures = (
+  ['INSERT', 'UPDATE', 'REFERENCES'] as const
+).flatMap(privilege =>
+  workflowRecipesColumnPrincipals.map(principal => ({
+    relation: 'team_workflow_triggers',
+    column: 'team_id',
+    privilege,
+    principal,
+  }))
+)
 
 const deniedRuntimeColumnPrivileges = [
   { privilege: 'SELECT', relation: 'gfs_blob_manifests', column: 'blob_key' },
@@ -303,22 +420,389 @@ describeRealPostgres('control-api real Postgres migrations', () => {
     }
   })
 
+  const workflowRecipesColumnVerifierMessage =
+    'workflow_recipes_runtime effective column privileges differ from the explicit access contract'
+
+  async function ensureMigratedSchema(): Promise<void> {
+    const { initDb } = await import('../src/db.js')
+    await initDb({ connect: () => dbPool.connect() })
+  }
+
+  it('executes the production Workflow Recipes verifier on the clean migrated schema', async () => {
+    await ensureMigratedSchema()
+
+    const tableAccess = await dbPool.query<{ select_allowed: boolean; column_select: boolean }>(`
+      SELECT has_table_privilege(
+               'workflow_recipes_runtime', 'public.workflow_runs', 'SELECT'
+             ) AS select_allowed,
+             has_column_privilege(
+               'workflow_recipes_runtime', 'public.workflow_runs', 'run_id', 'SELECT'
+             ) AS column_select
+    `)
+    expect(tableAccess.rows).toEqual([{ select_allowed: true, column_select: true }])
+    expect(runWorkflowRecipesRuntimeVerifier(connectionString)).toEqual({ passed: true })
+  }, 60_000)
+
+  it.each(workflowRecipesCleanupColumns)(
+    'rejects missing required SELECT on $relation column $column',
+    async ({ relation, column }) => {
+      await ensureMigratedSchema()
+      const relationName = quoteIdent(relation)
+      const columnName = quoteIdent(column)
+      const revoke = `REVOKE SELECT (${columnName}) ON TABLE ${relationName} FROM workflow_recipes_runtime`
+      const grant = `GRANT SELECT (${columnName}) ON TABLE ${relationName} TO workflow_recipes_runtime`
+
+      await dbPool.query(revoke)
+      try {
+        const effective = await dbPool.query<{ allowed: boolean }>(
+          `SELECT has_column_privilege('workflow_recipes_runtime', $1, $2, 'SELECT') AS allowed`,
+          [relation, column]
+        )
+        expect(effective.rows).toEqual([{ allowed: false }])
+        expectWorkflowRecipesVerifierRejects(connectionString, workflowRecipesColumnVerifierMessage)
+      } finally {
+        await dbPool.query(grant)
+      }
+      expect(runWorkflowRecipesRuntimeVerifier(connectionString)).toEqual({ passed: true })
+    }
+  )
+
+  it.each(workflowRecipesUnexpectedSelectFixtures)(
+    'rejects effective $principal SELECT($column) on $relation',
+    async ({ relation, column, principal }) => {
+      await ensureMigratedSchema()
+      const relationName = quoteIdent(relation)
+      const columnName = quoteIdent(column)
+      const inheritedRole = `wrc_column_acl_probe_${randomBytes(6).toString('hex')}`
+      const inherited = principal === 'inherited'
+      const grantee = principal === 'public' ? 'PUBLIC' : 'workflow_recipes_runtime'
+      let roleCreated = false
+      let privilegeGranted = false
+      let membershipGranted = false
+
+      try {
+        if (inherited) {
+          await dbPool.query(`CREATE ROLE ${quoteIdent(inheritedRole)} NOLOGIN INHERIT`)
+          roleCreated = true
+        }
+        const grantTarget = inherited ? quoteIdent(inheritedRole) : grantee
+        await dbPool.query(
+          `GRANT SELECT (${columnName}) ON TABLE ${relationName} TO ${grantTarget}`
+        )
+        privilegeGranted = true
+        if (inherited) {
+          await dbPool.query(`GRANT ${quoteIdent(inheritedRole)} TO workflow_recipes_runtime`)
+          membershipGranted = true
+        }
+
+        const effective = await dbPool.query<{
+          table_access: boolean
+          column_access: boolean
+        }>(
+          `SELECT has_table_privilege('workflow_recipes_runtime', $1, 'SELECT') AS table_access,
+                  has_column_privilege('workflow_recipes_runtime', $1, $2, 'SELECT') AS column_access`,
+          [relation, column]
+        )
+        expect(effective.rows).toEqual([{ table_access: false, column_access: true }])
+        expectWorkflowRecipesVerifierRejects(connectionString, workflowRecipesColumnVerifierMessage)
+      } finally {
+        if (membershipGranted) {
+          await dbPool.query(`REVOKE ${quoteIdent(inheritedRole)} FROM workflow_recipes_runtime`)
+        }
+        if (privilegeGranted) {
+          const grantTarget = inherited ? quoteIdent(inheritedRole) : grantee
+          await dbPool.query(
+            `REVOKE SELECT (${columnName}) ON TABLE ${relationName} FROM ${grantTarget}`
+          )
+        }
+        if (roleCreated) await dbPool.query(`DROP ROLE ${quoteIdent(inheritedRole)}`)
+      }
+      expect(runWorkflowRecipesRuntimeVerifier(connectionString)).toEqual({ passed: true })
+    }
+  )
+
+  it.each(workflowRecipesUnexpectedPrivilegeFixtures)(
+    'rejects effective $principal column-level $privilege on $relation column $column',
+    async ({ relation, column, privilege, principal }) => {
+      await ensureMigratedSchema()
+      const relationName = quoteIdent(relation)
+      const columnName = quoteIdent(column)
+      const inheritedRole = `wrc_column_acl_probe_${randomBytes(6).toString('hex')}`
+      const inherited = principal === 'inherited'
+      const grantee = principal === 'public' ? 'PUBLIC' : 'workflow_recipes_runtime'
+      let roleCreated = false
+      let privilegeGranted = false
+      let membershipGranted = false
+
+      try {
+        if (inherited) {
+          await dbPool.query(`CREATE ROLE ${quoteIdent(inheritedRole)} NOLOGIN INHERIT`)
+          roleCreated = true
+        }
+        const grantTarget = inherited ? quoteIdent(inheritedRole) : grantee
+        await dbPool.query(
+          `GRANT ${privilege} (${columnName}) ON TABLE ${relationName} TO ${grantTarget}`
+        )
+        privilegeGranted = true
+        if (inherited) {
+          await dbPool.query(`GRANT ${quoteIdent(inheritedRole)} TO workflow_recipes_runtime`)
+          membershipGranted = true
+        }
+
+        const effective = await dbPool.query<{ allowed: boolean }>(
+          `SELECT has_column_privilege('workflow_recipes_runtime', $1, $2, $3) AS allowed`,
+          [relation, column, privilege]
+        )
+        expect(effective.rows).toEqual([{ allowed: true }])
+        expectWorkflowRecipesVerifierRejects(connectionString, workflowRecipesColumnVerifierMessage)
+      } finally {
+        if (membershipGranted) {
+          await dbPool.query(`REVOKE ${quoteIdent(inheritedRole)} FROM workflow_recipes_runtime`)
+        }
+        if (privilegeGranted) {
+          const grantTarget = inherited ? quoteIdent(inheritedRole) : grantee
+          await dbPool.query(
+            `REVOKE ${privilege} (${columnName}) ON TABLE ${relationName} FROM ${grantTarget}`
+          )
+        }
+        if (roleCreated) await dbPool.query(`DROP ROLE ${quoteIdent(inheritedRole)}`)
+      }
+      expect(runWorkflowRecipesRuntimeVerifier(connectionString)).toEqual({ passed: true })
+    }
+  )
+
+  it.each(workflowRecipesColumnPrincipals)(
+    'rejects unexpected $principal whole-table access and retains approved table profiles',
+    async principal => {
+      await ensureMigratedSchema()
+      expect(runWorkflowRecipesRuntimeVerifier(connectionString)).toEqual({ passed: true })
+
+      const inheritedRole = `wrc_table_acl_probe_${randomBytes(6).toString('hex')}`
+      const inherited = principal === 'inherited'
+      const grantee = principal === 'public' ? 'PUBLIC' : 'workflow_recipes_runtime'
+      let roleCreated = false
+      let privilegeGranted = false
+      let membershipGranted = false
+
+      try {
+        if (inherited) {
+          await dbPool.query(`CREATE ROLE ${quoteIdent(inheritedRole)} NOLOGIN INHERIT`)
+          roleCreated = true
+        }
+        const grantTarget = inherited ? quoteIdent(inheritedRole) : grantee
+        await dbPool.query(`GRANT SELECT ON team_workflow_triggers TO ${grantTarget}`)
+        privilegeGranted = true
+        if (inherited) {
+          await dbPool.query(`GRANT ${quoteIdent(inheritedRole)} TO workflow_recipes_runtime`)
+          membershipGranted = true
+        }
+        expectWorkflowRecipesVerifierRejects(
+          connectionString,
+          'workflow_recipes_runtime relation privileges differ from the explicit access contract'
+        )
+      } finally {
+        if (membershipGranted) {
+          await dbPool.query(`REVOKE ${quoteIdent(inheritedRole)} FROM workflow_recipes_runtime`)
+        }
+        if (privilegeGranted) {
+          const grantTarget = inherited ? quoteIdent(inheritedRole) : grantee
+          await dbPool.query(`REVOKE SELECT ON team_workflow_triggers FROM ${grantTarget}`)
+        }
+        if (roleCreated) await dbPool.query(`DROP ROLE ${quoteIdent(inheritedRole)}`)
+        await dbPool.query(
+          'GRANT SELECT (recipe_namespace, recipe_name) ON team_workflow_triggers TO workflow_recipes_runtime'
+        )
+      }
+      expect(runWorkflowRecipesRuntimeVerifier(connectionString)).toEqual({ passed: true })
+    }
+  )
+
+  it('rejects a newly created public relation absent from the explicit access inventory', async () => {
+    await ensureMigratedSchema()
+    const relation = `wrc_unclassified_probe_${randomBytes(6).toString('hex')}`
+    const relationName = quoteIdent(relation)
+    await dbPool.query(`CREATE TABLE ${relationName} (probe_id integer)`)
+    try {
+      expectWorkflowRecipesVerifierRejects(
+        connectionString,
+        'workflow_recipes_runtime relation privileges differ from the explicit access contract'
+      )
+    } finally {
+      await dbPool.query(`DROP TABLE ${relationName}`)
+    }
+    expect(runWorkflowRecipesRuntimeVerifier(connectionString)).toEqual({ passed: true })
+  })
+
+  it('rejects access to a newly added column absent from the exception manifest', async () => {
+    await ensureMigratedSchema()
+    const column = `wrc_unclassified_probe_${randomBytes(6).toString('hex')}`
+    const columnName = quoteIdent(column)
+    await dbPool.query(`ALTER TABLE team_workflow_triggers ADD COLUMN ${columnName} text`)
+    try {
+      await dbPool.query(
+        `GRANT SELECT (${columnName}) ON team_workflow_triggers TO workflow_recipes_runtime`
+      )
+      try {
+        expectWorkflowRecipesVerifierRejects(connectionString, workflowRecipesColumnVerifierMessage)
+      } finally {
+        await dbPool.query(
+          `REVOKE SELECT (${columnName}) ON team_workflow_triggers FROM workflow_recipes_runtime`
+        )
+      }
+    } finally {
+      await dbPool.query(`ALTER TABLE team_workflow_triggers DROP COLUMN ${columnName}`)
+    }
+    expect(runWorkflowRecipesRuntimeVerifier(connectionString)).toEqual({ passed: true })
+  })
+
+  it.each([
+    {
+      label: 'unknown relation',
+      contents:
+        '# relation<TAB>column<TAB>effective column privilege\nunknown_relation\tteam_id\tSELECT\n',
+      expected: workflowRecipesColumnVerifierMessage,
+    },
+    {
+      label: 'unknown column',
+      contents:
+        '# relation<TAB>column<TAB>effective column privilege\nteam_workflow_triggers\tunknown_column\tSELECT\n',
+      expected: workflowRecipesColumnVerifierMessage,
+    },
+    {
+      label: 'table-wide privilege exception',
+      contents:
+        '# relation<TAB>column<TAB>effective column privilege\nworkflow_runs\trun_id\tSELECT\n',
+      expected: workflowRecipesColumnVerifierMessage,
+    },
+    {
+      label: 'malformed privilege',
+      contents:
+        '# relation<TAB>column<TAB>effective column privilege\nteam_workflow_triggers\tteam_id\tALL\n',
+      expected: 'workflow-recipes column access profile file is malformed',
+    },
+    {
+      label: 'duplicate policy row',
+      contents:
+        '# relation<TAB>column<TAB>effective column privilege\nteam_workflow_triggers\trecipe_name\tSELECT\nteam_workflow_triggers\trecipe_name\tSELECT\n',
+      expected: 'workflow-recipes column access profile file is malformed',
+    },
+  ])('fails closed for $label in the column policy manifest', async ({ contents, expected }) => {
+    await ensureMigratedSchema()
+    const temporaryDirectory = mkdtempSync(join(tmpdir(), 'workflow-recipes-column-policy-'))
+    const temporaryManifest = join(temporaryDirectory, 'column-access.tsv')
+    try {
+      writeFileSync(temporaryManifest, contents, 'utf8')
+      expectWorkflowRecipesVerifierRejects(connectionString, expected, temporaryManifest)
+    } finally {
+      rmSync(temporaryDirectory, { recursive: true, force: true })
+    }
+    expect(runWorkflowRecipesRuntimeVerifier(connectionString)).toEqual({ passed: true })
+  })
+
+  it.each(['INSERT', 'UPDATE', 'REFERENCES'] as const)(
+    'rejects an unapproved %s column exception even when PostgreSQL grants it',
+    async privilege => {
+      await ensureMigratedSchema()
+      const temporaryDirectory = mkdtempSync(join(tmpdir(), 'workflow-recipes-column-policy-'))
+      const temporaryManifest = join(temporaryDirectory, 'column-access.tsv')
+      const relationName = quoteIdent('team_workflow_triggers')
+      const columnName = quoteIdent('team_id')
+      const productionManifest = readFileSync(
+        new URL(
+          '../../deploy/scripts/workflow-recipes-runtime-column-access-profiles.tsv',
+          import.meta.url
+        ),
+        'utf8'
+      )
+
+      try {
+        writeFileSync(
+          temporaryManifest,
+          `${productionManifest}team_workflow_triggers\tteam_id\t${privilege}\n`,
+          'utf8'
+        )
+        await dbPool.query(
+          `GRANT ${privilege} (${columnName}) ON TABLE ${relationName} TO workflow_recipes_runtime`
+        )
+        expectWorkflowRecipesVerifierRejects(
+          connectionString,
+          'workflow-recipes column access profile file is malformed',
+          temporaryManifest
+        )
+      } finally {
+        await dbPool.query(
+          `REVOKE ${privilege} (${columnName}) ON TABLE ${relationName} FROM workflow_recipes_runtime`
+        )
+        rmSync(temporaryDirectory, { recursive: true, force: true })
+      }
+
+      expect(runWorkflowRecipesRuntimeVerifier(connectionString)).toEqual({ passed: true })
+    }
+  )
+
+  it.each([
+    {
+      label: 'malformed relation profile',
+      contents: '# public relation<TAB>access profile\nnot-a-valid-profile\n',
+    },
+    {
+      label: 'duplicate relation profile',
+      contents:
+        '# public relation<TAB>access profile\nteam_workflow_triggers\tdelete\nteam_workflow_triggers\tnone\n',
+    },
+  ])('fails closed for $label declarations', async ({ contents }) => {
+    await ensureMigratedSchema()
+    const temporaryDirectory = mkdtempSync(join(tmpdir(), 'workflow-recipes-relation-policy-'))
+    const temporaryManifest = join(temporaryDirectory, 'relation-access.tsv')
+    try {
+      writeFileSync(temporaryManifest, contents, 'utf8')
+      expectWorkflowRecipesVerifierRejects(
+        connectionString,
+        'workflow-recipes access profile file is malformed',
+        undefined,
+        temporaryManifest
+      )
+    } finally {
+      rmSync(temporaryDirectory, { recursive: true, force: true })
+    }
+    expect(runWorkflowRecipesRuntimeVerifier(connectionString)).toEqual({ passed: true })
+  })
+
   it('verifies the deployment access contract against migrated schema and rejects drift', async () => {
     const { initDb } = await import('../src/db.js')
     await initDb({ connect: () => dbPool.connect() })
     const [relationQuery, sequenceQuery] = deploymentRuntimeAccessQueries()
+    const traceMaintenanceQueries = traceMaintenanceRuntimeAccessQueries()
     const violations = async (sql: string) =>
       Number((await dbPool.query({ text: sql, rowMode: 'array' })).rows[0][0])
 
     expect(await violations(relationQuery)).toBe(0)
     expect(await violations(sequenceQuery)).toBe(0)
+    for (const query of traceMaintenanceQueries) expect(await violations(query)).toBe(0)
+    expect(runWorkflowRecipesRuntimeVerifier(connectionString)).toEqual({ passed: true })
     const privileges = await relationPrivileges(dbPool, 'control_api_runtime')
     for (const relation of ['password_identifier_state', 'password_verification_pace']) {
       expectPrivileges([...privileges[relation]], ['SELECT', 'INSERT', 'UPDATE', 'DELETE'])
     }
     expectPrivileges([...privileges.password_admission_rollout_state], [])
     expectPrivileges([...privileges.password_verification_work], ['SELECT', 'INSERT', 'DELETE'])
-
+    // P-14: the GFS subject bump function had no trigger and no caller.
+    const obsoleteGfsSubjectRevision = await dbPool.query<{ function_name: string | null }>(
+      `SELECT to_regprocedure('public.authorization_bump_gfs_subject_revision()')::text
+         AS function_name`
+    )
+    expect(obsoleteGfsSubjectRevision.rows).toEqual([{ function_name: null }])
+    // RP-12: the session-revocation ledger is append-only for the runtime.
+    expectPrivileges([...privileges.external_v1_session_revocations], ['SELECT', 'INSERT'])
+    // The runtime never deletes an epoch: the user-deletion cascade runs as the owner.
+    expectPrivileges(
+      [...privileges.external_user_session_security_epochs],
+      ['SELECT', 'INSERT', 'UPDATE']
+    )
+    expectPrivileges(
+      [...privileges.external_user_sessions],
+      ['SELECT', 'INSERT', 'UPDATE', 'DELETE']
+    )
     try {
       await dbPool.query('GRANT UPDATE ON password_verification_work TO control_api_runtime')
       expect(await violations(relationQuery)).toBe(1)
@@ -338,6 +822,53 @@ describeRealPostgres('control-api real Postgres migrations', () => {
       await dbPool.query('DROP TABLE IF EXISTS runtime_access_contract_probe')
     }
     expect(await violations(relationQuery)).toBe(0)
+  }, 60_000)
+
+  it('lets the runtime append session revocations but never rewrite them', async () => {
+    const { initDb } = await import('../src/db.js')
+    await initDb({ connect: () => dbPool.connect() })
+    const user = randomUUID()
+    const tokenHash = randomBytes(32).toString('hex')
+    await dbPool.query('INSERT INTO users(id, email) VALUES ($1, $2)', [
+      user,
+      `session-revocation-${user}@example.test`,
+    ])
+    const runtime = await dbPool.connect()
+    try {
+      await runtime.query('BEGIN')
+      await runtime.query('SET LOCAL ROLE control_api_runtime')
+      // Liveness witness: the runtime's only writer is this append
+      // (userSessionService), and it needs INSERT plus SELECT.
+      const appended = await runtime.query(
+        `INSERT INTO external_v1_session_revocations(
+           token_hash, user_id, expires_at, revoked_at, reason
+         )
+         VALUES ($1, $2, NOW() + INTERVAL '1 hour', NOW(), 'access_contract_witness')
+         ON CONFLICT (token_hash) DO NOTHING
+         RETURNING token_hash`,
+        [tokenHash, user]
+      )
+      expect(appended.rows).toEqual([{ token_hash: tokenHash }])
+      // Each refusal aborts the transaction, so fence them with savepoints.
+      await runtime.query('SAVEPOINT rp12_update')
+      await expect(
+        runtime.query(
+          `UPDATE external_v1_session_revocations SET reason = 'rewritten' WHERE token_hash = $1`,
+          [tokenHash]
+        )
+      ).rejects.toMatchObject({ code: '42501' })
+      await runtime.query('ROLLBACK TO SAVEPOINT rp12_update')
+      await runtime.query('SAVEPOINT rp12_delete')
+      await expect(
+        runtime.query('DELETE FROM external_v1_session_revocations WHERE token_hash = $1', [
+          tokenHash,
+        ])
+      ).rejects.toMatchObject({ code: '42501' })
+      await runtime.query('ROLLBACK TO SAVEPOINT rp12_delete')
+      await runtime.query('ROLLBACK')
+    } finally {
+      runtime.release()
+    }
   }, 60_000)
 
   it('requires the owner stage and preserves history through a staged legacy admission upgrade', async () => {
@@ -1180,6 +1711,12 @@ describeRealPostgres('control-api real Postgres migrations', () => {
     const connector = { connect: () => dbPool.connect() }
 
     await initDb(connector)
+    const obsoleteCatalogRevision = await dbPool.query<{ function_name: string | null }>(
+      `SELECT to_regprocedure('public.authorization_bump_catalog_revision()')::text
+         AS function_name`
+    )
+    expect(obsoleteCatalogRevision.rows).toEqual([{ function_name: null }])
+
     const firstVersions = await dbPool.query<{ version: string }>(
       'SELECT version FROM schema_migrations ORDER BY version'
     )
@@ -1192,6 +1729,21 @@ describeRealPostgres('control-api real Postgres migrations', () => {
     expect(secondVersions.rows.map(row => row.version)).toEqual(
       firstVersions.rows.map(row => row.version)
     )
+    await dbPool.query(`
+      REVOKE ALL ON TABLE workflow_authority_bindings FROM control_api_runtime;
+      REVOKE ALL ON TABLE pr2_readiness_activations FROM control_api_runtime;
+      REVOKE ALL ON TABLE pr2_readiness_evidence FROM control_api_runtime;
+      DELETE FROM schema_migrations
+       WHERE version = '0154_pr2_runtime_privileges';
+    `)
+    await initDb(connector)
+    const upgradedPr2Corrections = await dbPool.query<{ version: string }>(
+      `SELECT version FROM schema_migrations
+        WHERE version = '0154_pr2_runtime_privileges'`
+    )
+    expect(upgradedPr2Corrections.rows.map(row => row.version)).toEqual([
+      '0154_pr2_runtime_privileges',
+    ])
     expect(secondVersions.rows.map(row => row.version)).toContain(
       '0063_workflow_approval_trace_binding'
     )
@@ -1475,6 +2027,7 @@ describeRealPostgres('control-api real Postgres migrations', () => {
       'llm_allowed_models',
       'llm_allowed_models_audit',
       'llm_catalog_sync_runs',
+      'llm_catalog_prune_runs',
       'llm_provider_attempt_tickets',
       'llm_provider_attempts',
       'codex_subscription_connections',
@@ -1482,6 +2035,9 @@ describeRealPostgres('control-api real Postgres migrations', () => {
       'gfs_desktop_operator_links',
       'desktop_user_retirement_operations',
       'dynamic_clients',
+      'workflow_authority_bindings',
+      'pr2_readiness_activations',
+      'pr2_readiness_evidence',
     ] as const
     const controlApiRelations = await relationPrivileges(dbPool, 'control_api_runtime')
     const expectedControlApiRelations: Record<string, string[]> = {
@@ -1498,6 +2054,7 @@ describeRealPostgres('control-api real Postgres migrations', () => {
       llm_allowed_models: ['DELETE', 'INSERT', 'SELECT', 'UPDATE'],
       llm_allowed_models_audit: ['INSERT', 'SELECT'],
       llm_catalog_sync_runs: ['INSERT', 'SELECT'],
+      llm_catalog_prune_runs: ['INSERT', 'SELECT'],
       llm_provider_attempt_tickets: ['INSERT', 'SELECT', 'UPDATE'],
       llm_provider_attempts: ['INSERT', 'SELECT', 'UPDATE'],
       codex_subscription_connections: ['INSERT', 'SELECT', 'UPDATE'],
@@ -1507,6 +2064,9 @@ describeRealPostgres('control-api real Postgres migrations', () => {
       // dynamicClientStore does INSERT ... ON CONFLICT DO UPDATE, SELECT and
       // DELETE, so the runtime role needs the full legacy_dml envelope.
       dynamic_clients: ['DELETE', 'INSERT', 'SELECT', 'UPDATE'],
+      workflow_authority_bindings: ['INSERT', 'SELECT'],
+      pr2_readiness_activations: ['INSERT', 'SELECT', 'UPDATE'],
+      pr2_readiness_evidence: ['INSERT', 'SELECT', 'UPDATE'],
     }
     for (const relation of exactControlApiRelations) {
       expectPrivileges(
@@ -1525,6 +2085,91 @@ describeRealPostgres('control-api real Postgres migrations', () => {
       [...(controlApiSequences.dynamic_clients_id_seq ?? new Set())],
       ['SELECT', 'UPDATE', 'USAGE']
     )
+    const pr2RuntimeClient = await dbPool.connect()
+    try {
+      const bindingId = randomUUID()
+      const environmentId = `runtime-role-${randomUUID()}`
+      const revision = 'd'.repeat(40)
+      await pr2RuntimeClient.query('BEGIN')
+      await pr2RuntimeClient.query('SET LOCAL ROLE control_api_runtime')
+      const insertBinding = (id: string, bindingKind: string, entityType: string) =>
+        pr2RuntimeClient.query(
+          `INSERT INTO workflow_authority_bindings (
+             id, binding_kind, entity_type, entity_id, binding_version, binding_hash,
+             user_id, session_id, session_version, delegation_jti, operation_id,
+             resource, target, target_hash, access_path_id, authorization_revision,
+             path_kind, effective_team_id, behavior_binding_hash,
+             source_issued_at, source_expires_at
+           ) VALUES (
+             $1, $12, $13, 'sandbox-recipes/runtime-role', 2, $2,
+             $3, $4, 1, $5, 'workflow.trigger',
+             $6::jsonb, $7::jsonb, $8, $9, $10,
+             'direct', NULL, $11, NOW(), NOW() + interval '1 minute'
+           )`,
+          [
+            id,
+            'a'.repeat(64),
+            randomUUID(),
+            randomUUID(),
+            randomUUID(),
+            JSON.stringify({ type: 'workflow_recipe', logicalId: 'sandbox-recipes/runtime-role' }),
+            JSON.stringify({ recipeNamespace: 'sandbox-recipes', recipeName: 'runtime-role' }),
+            `ath2_${'b'.repeat(43)}`,
+            `ap1_${'c'.repeat(43)}`,
+            `ar1_${'d'.repeat(43)}`,
+            `bh2_${'e'.repeat(43)}`,
+            bindingKind,
+            entityType,
+          ]
+        )
+      await insertBinding(bindingId, 'trigger', 'workflow_trigger')
+      // WF-14 (A6 E1): reads persist no binding, so the read kinds and the
+      // workflow_recipe entity are outside the closed vocabulary.
+      for (const [bindingKind, entityType] of [
+        ['workflow_read', 'workflow_trigger'],
+        ['artifact_list', 'workflow_run'],
+        ['artifact_read', 'workflow_artifact'],
+        ['trigger', 'workflow_recipe'],
+      ] as const) {
+        await pr2RuntimeClient.query('SAVEPOINT removed_read_vocabulary')
+        await expect(insertBinding(randomUUID(), bindingKind, entityType)).rejects.toMatchObject({
+          code: '23514',
+        })
+        await pr2RuntimeClient.query('ROLLBACK TO SAVEPOINT removed_read_vocabulary')
+      }
+      await pr2RuntimeClient.query(
+        `INSERT INTO pr2_readiness_activations (
+           environment_id, source_revision, accepted_by, accepted_at,
+           max_runtime_evidence_age_seconds
+         ) VALUES ($1, $2, 'test:runtime-role', NOW(), 60)`,
+        [environmentId, revision]
+      )
+      await pr2RuntimeClient.query(
+        `INSERT INTO pr2_readiness_evidence (
+           environment_id, source_revision, hop, evidence_class, evidence_kind,
+           writer_principal, evidence_reference, outcome, service_version,
+           contract_version, deployment_revision, image_revision, observed_at
+         ) VALUES (
+           $1, $2, 'action_contracts', 'build', 'exact_head_ci',
+           'operator-build-importer', 'ci:runtime-role', 'passed', '1.0.0',
+           'pr2-readiness-v1', NULL, $2, NOW()
+         )`,
+        [environmentId, revision]
+      )
+      await expect(
+        pr2RuntimeClient.query('SELECT id FROM workflow_authority_bindings WHERE id = $1', [
+          bindingId,
+        ])
+      ).resolves.toMatchObject({ rowCount: 1 })
+      await pr2RuntimeClient.query('SAVEPOINT prohibited_delete')
+      await expect(
+        pr2RuntimeClient.query('DELETE FROM workflow_authority_bindings WHERE id = $1', [bindingId])
+      ).rejects.toMatchObject({ code: '42501' })
+      await pr2RuntimeClient.query('ROLLBACK TO SAVEPOINT prohibited_delete')
+    } finally {
+      await pr2RuntimeClient.query('ROLLBACK').catch(() => undefined)
+      pr2RuntimeClient.release()
+    }
 
     const linkUserId = randomUUID()
     const linkAdminId = randomUUID()
@@ -1636,7 +2281,7 @@ describeRealPostgres('control-api real Postgres migrations', () => {
       await linkRuntimeClient.query('SAVEPOINT deny_link_truncate')
       await expect(
         linkRuntimeClient.query('TRUNCATE TABLE gfs_desktop_operator_links')
-      ).rejects.toThrow(/permission denied/)
+      ).rejects.toMatchObject({ code: '42501' })
       await linkRuntimeClient.query('ROLLBACK TO SAVEPOINT deny_link_truncate')
 
       await linkRuntimeClient.query('SAVEPOINT deny_link_delete')
@@ -1644,7 +2289,7 @@ describeRealPostgres('control-api real Postgres migrations', () => {
         linkRuntimeClient.query(`DELETE FROM gfs_desktop_operator_links WHERE user_id = $1`, [
           linkUserId,
         ])
-      ).rejects.toThrow(/permission denied/)
+      ).rejects.toMatchObject({ code: '42501' })
       await linkRuntimeClient.query('ROLLBACK TO SAVEPOINT deny_link_delete')
     } finally {
       await linkRuntimeClient.query('ROLLBACK')
@@ -1790,7 +2435,7 @@ describeRealPostgres('control-api real Postgres migrations', () => {
       await promptPrivilegeClient.query('SET LOCAL ROLE trace_maintenance_runtime')
       await expect(
         promptPrivilegeClient.query('SELECT * FROM governed_approval_prompt_history')
-      ).rejects.toThrow(/permission denied/)
+      ).rejects.toMatchObject({ code: '42501' })
     } finally {
       await promptPrivilegeClient.query('ROLLBACK')
       promptPrivilegeClient.release()
@@ -2247,6 +2892,7 @@ describeRealPostgres('control-api real Postgres migrations', () => {
     const expectedWrcRelations: Record<string, string[]> = {
       team_workflow_triggers: ['DELETE'],
       user_workflow_triggers: ['DELETE'],
+      workflow_authority_bindings: ['SELECT'],
       workflow_approval_requests: ['SELECT', 'UPDATE'],
       workflow_recipe_allowed_teams: ['DELETE'],
       workflow_run_steps: ['INSERT', 'SELECT', 'UPDATE'],
@@ -3211,12 +3857,15 @@ describeRealPostgres('control-api real Postgres migrations', () => {
              'entity_change_capture_resource',
              'entity_change_capture_scope',
              'entity_change_dispatch_batch',
-             'entity_change_read_checkpoint'
+             'entity_change_read_checkpoint',
+             'gfs_resource_changed_notify'
            )
       `)
-      expect(functionPaths.rows).toHaveLength(4)
+      // The watch trigger runs with the writer's rights, but the probe INSERT
+      // above also fires it: its casts must not resolve to the temp domain.
+      expect(functionPaths.rows).toHaveLength(5)
       for (const { config } of functionPaths.rows) {
-        expect(config).toContain('search_path=pg_catalog, public, pg_temp')
+        expect(config).toEqual(['search_path=pg_catalog, public, pg_temp'])
       }
     } finally {
       await endPoolAndWaitForClients(attackerPool)

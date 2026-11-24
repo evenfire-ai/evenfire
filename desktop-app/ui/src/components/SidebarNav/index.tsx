@@ -7,17 +7,9 @@ import { makeTaskKey } from '@contexts/AgentTaskTrackerContext/types'
 import { useAuthContext } from '@contexts/AuthContext'
 import { useChatListContext } from '@contexts/ChatListContext'
 import { useNavigationContext } from '@contexts/NavigationContext'
-import {
-  Avatar,
-  Button,
-  Dropdown,
-  Flex,
-  Input,
-  type InputRef,
-  type MenuProps,
-  Modal,
-  Typography,
-} from 'antd'
+import { Button, IconButton, MenuItem, NavItem as NavItemControl } from '@components/Common'
+import { ConfirmDialog } from '@components/ConfirmDialog'
+import { useGfsActionHost } from '@components/GfsActionHost/context'
 import { ChatStateBadge } from '@components/agents/ChatStateBadge'
 import { DESKTOP_ROUTES, SIDEBAR_SESSION_PREVIEW_LIMIT } from '@constants/navigation'
 import { useClickOutside } from '@hooks/useClickOutside'
@@ -56,6 +48,8 @@ export function SidebarNav({
   onSettingsMenuOpenChange,
   onSelect,
   onOpenFilesSection,
+  onVisibleExpandedFoldersChange,
+  onGfsMenuOpenChange,
   onOpenPreviewSection,
   pushToast,
   toggleRequestId = 0,
@@ -70,6 +64,7 @@ export function SidebarNav({
     handleDeleteChatForAgent: onDeleteChatForAgent,
   } = useAgentChatActionsContext()
   const { selectedAgent, handleSelectChatAgent: onSelectChatAgent } = useNavigationContext()
+  const gfsDialogShown = useGfsActionHost()?.dialogShown ?? false
   const [settingsMenuOpen, setSettingsMenuOpen] = useState(false)
   const [chatSessionsOpen, setChatSessionsOpen] = useState(true)
   const [appsOpen, setAppsOpen] = useState(true)
@@ -85,7 +80,6 @@ export function SidebarNav({
     title: string
     deletion: QueuedChatDelete
   } | null>(null)
-  const settingsMenuOpenRef = useRef(false)
   const lastToggleRequestIdRef = useRef(0)
   const desktopAppInfo = useDesktopAppInfo()
   const desktopVersionTooltip = formatDesktopAppVersionTooltip(desktopAppInfo)
@@ -93,11 +87,9 @@ export function SidebarNav({
   const settingsMenuRef = useRef<HTMLDivElement | null>(null)
   const settingsTriggerRef = useRef<HTMLButtonElement | null>(null)
   const sessionsRef = useRef<HTMLDivElement | null>(null)
-  const renameInputRef = useRef<InputRef | null>(null)
+  const renameInputRef = useRef<HTMLInputElement | null>(null)
   const updateSettingsMenuOpen = React.useCallback(
     (open: boolean) => {
-      if (settingsMenuOpenRef.current === open) return
-      settingsMenuOpenRef.current = open
       setSettingsMenuOpen(open)
       onSettingsMenuOpenChange?.(open)
     },
@@ -196,7 +188,9 @@ export function SidebarNav({
   }, [compactMenuOpen])
 
   useEffect(() => {
-    if (!compactMenuOpen) return undefined
+    // The host's dialogs listen on window, after this document listener: while
+    // one is shown, or its action runs, the drawer must not take Escape from it.
+    if (!compactMenuOpen || gfsDialogShown) return undefined
     const handleEscape = (event: KeyboardEvent) => {
       if (event.key !== 'Escape') return
       event.preventDefault()
@@ -205,7 +199,7 @@ export function SidebarNav({
     }
     document.addEventListener('keydown', handleEscape)
     return () => document.removeEventListener('keydown', handleEscape)
-  }, [closeCompactMenu, compactMenuOpen])
+  }, [closeCompactMenu, compactMenuOpen, gfsDialogShown])
 
   const primaryItems: Array<{ id: NavItem; label: string; testId: string; icon: React.ReactNode }> =
     useMemo(
@@ -214,21 +208,13 @@ export function SidebarNav({
           id: DESKTOP_ROUTES.chat,
           label: 'Chat',
           testId: 'nav-chat',
-          icon: (
-            <span className="nav-icon">
-              <IconChat aria-hidden="true" width={16} height={16} />
-            </span>
-          ),
+          icon: <IconChat />,
         },
         {
           id: DESKTOP_ROUTES.apps,
           label: 'Apps',
           testId: 'nav-sandbox-ui',
-          icon: (
-            <span className="nav-icon">
-              <IconSandboxUi aria-hidden="true" width={16} height={16} />
-            </span>
-          ),
+          icon: <IconSandboxUi />,
         },
       ],
       []
@@ -245,31 +231,19 @@ export function SidebarNav({
         id: DESKTOP_ROUTES.agents,
         label: 'Agents',
         testId: 'nav-agents',
-        icon: (
-          <span className="nav-icon">
-            <IconAgents aria-hidden="true" width={16} height={16} />
-          </span>
-        ),
+        icon: <IconAgents />,
       },
       {
         id: DESKTOP_ROUTES.connectors,
         label: 'Connectors',
         testId: 'nav-mcp-servers',
-        icon: (
-          <span className="nav-icon">
-            <IconConnectors aria-hidden="true" width={16} height={16} />
-          </span>
-        ),
+        icon: <IconConnectors />,
       },
       {
         id: DESKTOP_ROUTES.plugins,
         label: 'Plugins',
         testId: 'nav-workflows',
-        icon: (
-          <span className="nav-icon">
-            <IconWorkflows aria-hidden="true" width={16} height={16} />
-          </span>
-        ),
+        icon: <IconWorkflows />,
       },
     ],
     []
@@ -345,68 +319,6 @@ export function SidebarNav({
     closeSettingsMenuWithFocus()
   }
 
-  const settingsMenuItems: MenuProps['items'] = [
-    ...dataRouteItems.map(item => ({
-      key: item.id,
-      label: item.label,
-      icon: item.icon,
-      'data-testid': item.testId,
-    })),
-    {
-      key: DESKTOP_ROUTES.settings,
-      label: 'Settings',
-      icon: (
-        <span className="nav-icon">
-          <IconSettings aria-hidden="true" width={16} height={16} />
-        </span>
-      ),
-      'data-testid': 'nav-settings',
-    },
-    { type: 'divider', key: 'account-actions-divider' },
-    {
-      key: 'logout',
-      label: 'Logout',
-      icon: (
-        <svg
-          className="logout-icon"
-          width="16"
-          height="16"
-          viewBox="0 0 16 16"
-          fill="none"
-          aria-hidden="true"
-        >
-          <path
-            d="M5.5 3H10.5C11.3284 3 12 3.67157 12 4.5V11.5C12 12.3284 11.3284 13 10.5 13H5.5"
-            stroke="currentColor"
-            strokeWidth="1.5"
-            strokeLinecap="round"
-            strokeLinejoin="round"
-          />
-          <path d="M8 8L12 8" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
-          <path
-            d="M6.5 6L4 8L6.5 10"
-            stroke="currentColor"
-            strokeWidth="1.5"
-            strokeLinecap="round"
-            strokeLinejoin="round"
-          />
-        </svg>
-      ),
-      danger: true,
-      disabled: busy,
-      'data-testid': 'logout-btn',
-    },
-  ]
-
-  const handleSettingsMenuClick: NonNullable<MenuProps['onClick']> = ({ key }) => {
-    if (key === 'logout') {
-      closeCompactMenu()
-      onLogout()
-      return
-    }
-    handleSelect(key as NavItem)
-  }
-
   return (
     <>
       <aside
@@ -418,9 +330,8 @@ export function SidebarNav({
           compactMenuOpen ? ' compact-open' : ''
         }`}
       >
-        <Button
-          htmlType="button"
-          type="text"
+        <button
+          type="button"
           className="sidebar-mobile-backdrop"
           aria-label="Close navigation menu"
           onClick={() => {
@@ -428,9 +339,8 @@ export function SidebarNav({
           }}
         />
         <div className="sidebar-logo">
-          <Button
-            htmlType="button"
-            type="text"
+          <button
+            type="button"
             className="sidebar-logo-link"
             onClick={handleLogoClick}
             aria-label="Go to Chat"
@@ -448,40 +358,35 @@ export function SidebarNav({
               src="./logotype-dark.svg"
               alt="Evenfire"
             />
-          </Button>
-          <Button
-            htmlType="button"
-            type="text"
-            shape="circle"
+          </button>
+          <IconButton
+            type="button"
             className="sidebar-compact-close"
-            aria-label="Close navigation menu"
+            label="Close navigation menu"
             title="Close navigation menu"
             onClick={() => closeCompactMenu()}
-            icon={
-              <svg viewBox="0 0 16 16" aria-hidden="true">
-                <path d="m4 4 8 8M12 4l-8 8" />
-              </svg>
-            }
-          />
-          <Button
-            htmlType="button"
-            type="text"
-            size="small"
-            shape="circle"
+            variant="ghost"
+          >
+            <svg viewBox="0 0 16 16" aria-hidden="true">
+              <path d="m4 4 8 8M12 4l-8 8" />
+            </svg>
+          </IconButton>
+          <IconButton
+            type="button"
             className="sidebar-collapse-toggle"
-            aria-label={isCollapsed ? 'Expand sidebar' : 'Collapse sidebar'}
+            label={isCollapsed ? 'Expand sidebar' : 'Collapse sidebar'}
             title={isCollapsed ? 'Expand sidebar' : 'Collapse sidebar'}
-            icon={
-              <svg
-                className={`sidebar-collapse-icon${isCollapsed ? ' expanded' : ''}`}
-                viewBox="0 0 16 16"
-                aria-hidden="true"
-              >
-                <path d="m10 3-5 5 5 5" />
-              </svg>
-            }
             onClick={() => onCollapsedChange(!collapsed)}
-          />
+            variant="ghost"
+          >
+            <svg
+              className={`sidebar-collapse-icon${isCollapsed ? ' expanded' : ''}`}
+              viewBox="0 0 16 16"
+              aria-hidden="true"
+            >
+              <path d="m10 3-5 5 5 5" />
+            </svg>
+          </IconButton>
         </div>
 
         {!isCollapsed && !compactMode && resize ? (
@@ -516,45 +421,39 @@ export function SidebarNav({
                   title={isCollapsed ? item.label : undefined}
                   data-tooltip={item.label}
                 >
-                  <Button
-                    htmlType="button"
-                    type="text"
-                    block
+                  <NavItemControl
                     data-testid={item.testId}
                     className="nav-link-main"
                     onClick={() => handleSelect(item.id)}
                     aria-label={item.label}
-                    aria-current={navItem === item.id ? 'page' : undefined}
-                    title={isCollapsed ? item.label : undefined}
-                    icon={item.icon}
+                    leadingIcon={item.icon}
+                    trailingIcon={
+                      <span className="nav-tooltip" role="tooltip">
+                        {item.label}
+                      </span>
+                    }
                   >
-                    {isCollapsed ? null : item.label}
-                  </Button>
+                    {item.label}
+                  </NavItemControl>
                   {item.id === DESKTOP_ROUTES.chat && !isCollapsed && (
-                    <Button
-                      htmlType="button"
-                      type="text"
-                      size="small"
-                      shape="circle"
+                    <IconButton
                       className="nav-link-new-chat"
-                      aria-label="New chat"
+                      label="New chat"
                       title="New chat"
                       data-testid="nav-new-chat"
-                      icon={<IconNewChat aria-hidden="true" width={16} height={16} />}
                       onClick={event => {
                         event.stopPropagation()
                         onNewChat()
                         closeCompactMenu('preserve-destination-focus')
                       }}
-                    />
+                      variant="ghost"
+                    >
+                      <IconNewChat />
+                    </IconButton>
                   )}
-                  <Button
-                    htmlType="button"
-                    type="text"
-                    size="small"
-                    shape="circle"
+                  <IconButton
                     className="nav-link-session-toggle"
-                    aria-label={
+                    label={
                       item.id === DESKTOP_ROUTES.chat
                         ? chatSessionsOpen
                           ? 'Collapse chat sessions'
@@ -564,25 +463,6 @@ export function SidebarNav({
                           : 'Expand apps'
                     }
                     aria-expanded={item.id === DESKTOP_ROUTES.chat ? chatSessionsOpen : appsOpen}
-                    title={
-                      item.id === DESKTOP_ROUTES.chat
-                        ? chatSessionsOpen
-                          ? 'Collapse chat sessions'
-                          : 'Expand chat sessions'
-                        : appsOpen
-                          ? 'Collapse apps'
-                          : 'Expand apps'
-                    }
-                    icon={
-                      <IconChevronRight
-                        aria-hidden="true"
-                        className={
-                          (item.id === DESKTOP_ROUTES.chat ? chatSessionsOpen : appsOpen)
-                            ? 'expanded'
-                            : ''
-                        }
-                      />
-                    }
                     onClick={event => {
                       event.stopPropagation()
                       if (item.id === DESKTOP_ROUTES.chat) {
@@ -592,7 +472,16 @@ export function SidebarNav({
                         setAppsOpen(open => !open)
                       }
                     }}
-                  />
+                    variant="ghost"
+                  >
+                    <IconChevronRight
+                      className={
+                        (item.id === DESKTOP_ROUTES.chat ? chatSessionsOpen : appsOpen)
+                          ? 'expanded'
+                          : ''
+                      }
+                    />
+                  </IconButton>
                 </div>
 
                 {item.id === DESKTOP_ROUTES.chat && chatSessionsOpen && (
@@ -622,7 +511,7 @@ export function SidebarNav({
                               >
                                 {isRenaming ? (
                                   <div className="nav-latest-session__main nav-latest-session__main--editing">
-                                    <Input
+                                    <input
                                       ref={renameInputRef}
                                       className="nav-latest-session__rename-input"
                                       aria-label="Rename session"
@@ -632,11 +521,11 @@ export function SidebarNav({
                                       onBlur={() => {
                                         void commitSessionRename()
                                       }}
-                                      onPressEnter={event => {
-                                        event.preventDefault()
-                                        void commitSessionRename()
-                                      }}
                                       onKeyDown={event => {
+                                        if (event.key === 'Enter') {
+                                          event.preventDefault()
+                                          void commitSessionRename()
+                                        }
                                         if (event.key === 'Escape') {
                                           event.preventDefault()
                                           cancelSessionRename()
@@ -645,10 +534,8 @@ export function SidebarNav({
                                     />
                                   </div>
                                 ) : (
-                                  <Button
-                                    htmlType="button"
-                                    type="text"
-                                    block
+                                  <button
+                                    type="button"
                                     className="nav-latest-session__main"
                                     aria-label={`Open ${session.title}`}
                                     onClick={() => {
@@ -663,17 +550,14 @@ export function SidebarNav({
                                     }}
                                   >
                                     <span className="nav-latest-session__copy">
-                                      <Typography.Text className="nav-latest-session__title">
+                                      <span className="nav-latest-session__title">
                                         {session.title}
-                                      </Typography.Text>
-                                      <Typography.Text
-                                        className="nav-latest-session__agent"
-                                        type="secondary"
-                                      >
+                                      </span>
+                                      <span className="nav-latest-session__agent">
                                         {session.agentRef}
-                                      </Typography.Text>
+                                      </span>
                                     </span>
-                                  </Button>
+                                  </button>
                                 )}
                                 {/* Badge cell always holds grid column 3. */}
                                 <span className="nav-latest-session__badge">
@@ -688,51 +572,48 @@ export function SidebarNav({
                                     />
                                   )}
                                 </span>
-                                <Dropdown
-                                  destroyOnHidden
-                                  getPopupContainer={trigger =>
-                                    trigger.parentElement ?? document.body
-                                  }
-                                  menu={{
-                                    items: [
-                                      { key: 'rename', label: 'Rename' },
-                                      { key: 'delete', label: 'Delete', danger: true },
-                                    ],
-                                    onClick: ({ key }) => {
-                                      if (key === 'rename') startSessionRename(session)
-                                      if (key === 'delete') void requestDeleteSession(session)
-                                    },
+                                <IconButton
+                                  className="nav-latest-session__menu-button"
+                                  label={`Session options for ${session.title}`}
+                                  aria-haspopup="menu"
+                                  aria-expanded={isMenuOpen}
+                                  onClick={event => {
+                                    event.stopPropagation()
+                                    setSessionMenuId(isMenuOpen ? null : sessionKey)
                                   }}
-                                  onOpenChange={open => setSessionMenuId(open ? sessionKey : null)}
-                                  open={isMenuOpen}
-                                  placement="bottomRight"
-                                  trigger={['click']}
+                                  variant="ghost"
                                 >
-                                  <Button
-                                    htmlType="button"
-                                    type="text"
-                                    size="small"
-                                    shape="circle"
-                                    className="nav-latest-session__menu-button"
-                                    aria-label={`Session options for ${session.title}`}
-                                    aria-haspopup="menu"
-                                    aria-expanded={isMenuOpen}
-                                    title={`Session options for ${session.title}`}
-                                    icon={<IconMoreHorizontal aria-hidden="true" />}
-                                    onClick={event => event.stopPropagation()}
-                                  />
-                                </Dropdown>
+                                  <IconMoreHorizontal />
+                                </IconButton>
+                                {isMenuOpen && (
+                                  <div className="nav-latest-session__menu" role="menu">
+                                    <MenuItem
+                                      role="menuitem"
+                                      onClick={() => startSessionRename(session)}
+                                    >
+                                      Rename
+                                    </MenuItem>
+                                    <MenuItem
+                                      role="menuitem"
+                                      color="danger"
+                                      className="danger"
+                                      onClick={() => void requestDeleteSession(session)}
+                                    >
+                                      Delete
+                                    </MenuItem>
+                                  </div>
+                                )}
                               </div>
                             )
                           })}
                         </div>
                         {latestSessionsToggleVisible && (
                           <Button
-                            htmlType="button"
                             className="nav-latest-sessions__toggle"
                             onClick={() => handleSelect(DESKTOP_ROUTES.chat)}
-                            size="small"
-                            type="link"
+                            color="neutral"
+                            size="xs"
+                            variant="text"
                           >
                             Show all
                           </Button>
@@ -750,21 +631,18 @@ export function SidebarNav({
                       {availableSandboxUiApps.map(app => {
                         const isActive = activeSandboxUiApp?.appRef === app.appRef
                         return (
-                          <Button
+                          <button
                             key={app.appRef}
-                            htmlType="button"
-                            type="text"
-                            block
+                            type="button"
                             className={`nav-available-app${isActive ? ' active' : ''}`}
                             aria-label={`Open ${app.label}`}
-                            aria-current={isActive ? 'page' : undefined}
                             onClick={() => {
                               onOpenSandboxUiApp(app)
                               closeCompactMenu()
                             }}
                           >
                             <span className="nav-available-app__label">{app.label}</span>
-                          </Button>
+                          </button>
                         )
                       })}
                     </div>
@@ -779,45 +657,33 @@ export function SidebarNav({
               title={isCollapsed ? 'Files' : undefined}
               data-tooltip="Files"
             >
-              <Button
-                htmlType="button"
-                type="text"
-                block
+              <NavItemControl
                 data-testid="nav-files"
                 className="nav-link-main"
                 onClick={handleFilesNavSelect}
                 aria-label="Files"
-                aria-current={navItem === DESKTOP_ROUTES.files ? 'page' : undefined}
-                title={collapsed ? 'EvenDrive' : undefined}
-                icon={
-                  <span className="nav-icon">
-                    <IconHardDrive aria-hidden="true" width={16} height={16} />
+                leadingIcon={<IconHardDrive />}
+                trailingIcon={
+                  <span className="nav-tooltip" role="tooltip">
+                    EvenDrive
                   </span>
                 }
               >
-                {collapsed ? null : 'EvenDrive'}
-              </Button>
-              <Button
-                htmlType="button"
-                type="text"
-                size="small"
-                shape="circle"
+                EvenDrive
+              </NavItemControl>
+              <IconButton
                 className="nav-link-session-toggle"
-                aria-label={filesExplorerOpen ? 'Collapse file explorer' : 'Expand file explorer'}
+                label={filesExplorerOpen ? 'Collapse file explorer' : 'Expand file explorer'}
                 aria-expanded={filesExplorerOpen}
-                title={filesExplorerOpen ? 'Collapse file explorer' : 'Expand file explorer'}
                 data-testid="nav-files-explorer-toggle"
-                icon={
-                  <IconChevronRight
-                    aria-hidden="true"
-                    className={filesExplorerOpen ? 'expanded' : ''}
-                  />
-                }
                 onClick={event => {
                   event.stopPropagation()
                   setFilesExplorerOpen(open => !open)
                 }}
-              />
+                variant="ghost"
+              >
+                <IconChevronRight className={filesExplorerOpen ? 'expanded' : ''} />
+              </IconButton>
             </div>
 
             {!isCollapsed && filesExplorerOpen && (
@@ -832,6 +698,8 @@ export function SidebarNav({
                     closeCompactMenu()
                   }}
                   pushToast={pushToast}
+                  onVisibleExpandedFoldersChange={onVisibleExpandedFoldersChange}
+                  onGfsMenuOpenChange={onGfsMenuOpenChange}
                 />
               </div>
             )}
@@ -841,91 +709,140 @@ export function SidebarNav({
             <div
               className="sidebar-settings-menu-wrapper"
               ref={settingsMenuRef}
-              onKeyDownCapture={handleSettingsMenuKeyDown}
+              onKeyDown={handleSettingsMenuKeyDown}
             >
-              <Dropdown
-                destroyOnHidden
-                getPopupContainer={() => settingsMenuRef.current ?? document.body}
-                menu={{
-                  items: settingsMenuItems,
-                  className: 'sidebar-settings-antd-menu',
-                  onClick: handleSettingsMenuClick,
-                  selectable: true,
-                  selectedKeys: [navItem],
+              <NavItemControl
+                ref={settingsTriggerRef}
+                data-testid="nav-settings-menu"
+                active={settingsMenuActive}
+                className={`nav-link sidebar-settings-trigger${settingsMenuOpen ? ' open' : ''}`}
+                onClick={() => {
+                  updateSettingsMenuOpen(!settingsMenuOpen)
                 }}
-                onOpenChange={updateSettingsMenuOpen}
-                open={settingsMenuOpen}
-                placement={compactMode ? 'bottomLeft' : 'topLeft'}
-                popupRender={menu => (
-                  <Flex vertical gap="small">
-                    <div className="sidebar-settings-profile" aria-label="Signed in account">
-                      <Avatar className="sidebar-settings-profile-avatar" size="small">
-                        {initials}
-                      </Avatar>
-                      <Flex vertical className="sidebar-settings-profile-copy">
-                        <Typography.Text
-                          className="sidebar-settings-profile-name"
-                          data-testid="user-display-name"
-                          strong
-                        >
-                          {displayName}
-                        </Typography.Text>
-                        <Typography.Text
-                          className="sidebar-settings-profile-email"
-                          type="secondary"
-                        >
-                          {email || 'No email'}
-                        </Typography.Text>
-                      </Flex>
-                    </div>
-                    {menu}
-                  </Flex>
-                )}
-                trigger={['click']}
-              >
-                <Button
-                  ref={settingsTriggerRef}
-                  htmlType="button"
-                  type="text"
-                  block
-                  data-testid="nav-settings-menu"
-                  className={`nav-link sidebar-settings-trigger${settingsMenuOpen ? ' open' : ''}${
-                    settingsMenuActive ? ' active' : ''
-                  }`}
-                  onClick={event => event.stopPropagation()}
-                  aria-current={settingsMenuActive ? 'page' : undefined}
-                  aria-haspopup="menu"
-                  aria-expanded={settingsMenuOpen}
-                  title={collapsed ? 'Settings' : undefined}
-                  data-tooltip="Settings"
-                  icon={
-                    <span className="nav-icon">
-                      <IconSettings aria-hidden="true" width={16} height={16} />
+                aria-haspopup="menu"
+                aria-expanded={settingsMenuOpen}
+                title={isCollapsed ? 'Settings' : undefined}
+                data-tooltip="Settings"
+                leadingIcon={<IconSettings />}
+                trailingIcon={
+                  <>
+                    <span className="sidebar-settings-chevron" aria-hidden="true">
+                      <svg viewBox="0 0 16 16">
+                        <path d="m4.5 6 3.5 3.5L11.5 6" />
+                      </svg>
                     </span>
-                  }
-                >
-                  <span className="nav-link-label">Settings</span>
-                  <span className="sidebar-settings-chevron" aria-hidden="true">
-                    <svg viewBox="0 0 16 16">
-                      <path d="m4.5 6 3.5 3.5L11.5 6" />
-                    </svg>
-                  </span>
-                </Button>
-              </Dropdown>
+                    <span className="nav-tooltip" role="tooltip">
+                      Settings
+                    </span>
+                  </>
+                }
+              >
+                Settings
+              </NavItemControl>
+
+              {settingsMenuOpen && (
+                <div className="sidebar-settings-menu" role="menu">
+                  <div className="sidebar-settings-profile" aria-label="Signed in account">
+                    <div className="sidebar-settings-profile-avatar" aria-hidden="true">
+                      <span>{initials}</span>
+                    </div>
+                    <div className="sidebar-settings-profile-copy">
+                      <p className="sidebar-settings-profile-name" data-testid="user-display-name">
+                        {displayName}
+                      </p>
+                      <p className="sidebar-settings-profile-email">{email || 'No email'}</p>
+                    </div>
+                  </div>
+
+                  {dataRouteItems.map(item => (
+                    <MenuItem
+                      key={item.id}
+                      data-testid={item.testId}
+                      active={navItem === item.id}
+                      className="sidebar-settings-menu-item sidebar-settings-route"
+                      onClick={() => handleSelect(item.id)}
+                      role="menuitem"
+                      leadingIcon={item.icon}
+                    >
+                      {item.label}
+                    </MenuItem>
+                  ))}
+
+                  <MenuItem
+                    data-testid="nav-settings"
+                    active={navItem === DESKTOP_ROUTES.settings}
+                    className="sidebar-settings-menu-item sidebar-settings-route"
+                    onClick={() => handleSelect(DESKTOP_ROUTES.settings)}
+                    role="menuitem"
+                    leadingIcon={<IconSettings />}
+                  >
+                    Settings
+                  </MenuItem>
+
+                  <MenuItem
+                    data-testid="logout-btn"
+                    className="sidebar-settings-menu-item sidebar-settings-route logout-link"
+                    color="danger"
+                    onClick={() => {
+                      closeCompactMenu()
+                      onLogout()
+                    }}
+                    disabled={busy}
+                    role="menuitem"
+                    leadingIcon={
+                      <svg
+                        className="logout-icon"
+                        width="16"
+                        height="16"
+                        viewBox="0 0 16 16"
+                        fill="none"
+                        xmlns="http://www.w3.org/2000/svg"
+                        aria-hidden="true"
+                      >
+                        <path
+                          d="M5.5 3H10.5C11.3284 3 12 3.67157 12 4.5V11.5C12 12.3284 11.3284 13 10.5 13H5.5"
+                          stroke="currentColor"
+                          strokeWidth="1.5"
+                          strokeLinecap="round"
+                          strokeLinejoin="round"
+                        />
+                        <path
+                          d="M8 8L12 8"
+                          stroke="currentColor"
+                          strokeWidth="1.5"
+                          strokeLinecap="round"
+                          strokeLinejoin="round"
+                        />
+                        <path
+                          d="M6.5 6L4 8L6.5 10"
+                          stroke="currentColor"
+                          strokeWidth="1.5"
+                          strokeLinecap="round"
+                          strokeLinejoin="round"
+                        />
+                      </svg>
+                    }
+                  >
+                    Logout
+                  </MenuItem>
+                </div>
+              )}
             </div>
           </div>
         </div>
       </aside>
       {pendingDeleteSession ? (
-        <Modal
-          open
+        <ConfirmDialog
           title="Delete session?"
-          okText="Delete"
-          cancelText="Cancel"
-          okButtonProps={{ danger: true }}
-          cancelButtonProps={{ autoFocus: true }}
+          body={
+            <>
+              Delete <strong>{pendingDeleteSession.title}</strong>? Messages cannot be recovered.
+            </>
+          }
+          confirmLabel="Delete"
+          tone="danger"
           onCancel={() => setPendingDeleteSession(null)}
-          onOk={() => {
+          onConfirm={() => {
             void onDeleteChatForAgent(
               pendingDeleteSession.agentRef,
               pendingDeleteSession.chatId,
@@ -933,12 +850,7 @@ export function SidebarNav({
             )
             setPendingDeleteSession(null)
           }}
-        >
-          <Typography.Text>
-            Delete <Typography.Text strong>{pendingDeleteSession.title}</Typography.Text>? Messages
-            cannot be recovered.
-          </Typography.Text>
-        </Modal>
+        />
       ) : null}
     </>
   )

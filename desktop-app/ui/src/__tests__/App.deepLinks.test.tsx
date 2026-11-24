@@ -26,7 +26,6 @@ import {
   resetComposerDraftStore,
   setComposerDraft,
 } from '@lib/composerDraftStore'
-import type { EmbedOwnershipMachine } from '@lib/embedOwnershipMachine.types'
 import { readGfsOpenLocations } from '@lib/gfsOpenLocations'
 import {
   type GfsResourceNavigationRequest,
@@ -50,9 +49,9 @@ import {
 } from '@lib/workspaceTabs'
 import { mapKindToRoute, settingsSectionForRoute } from '@lib/workspaceTabsRoute'
 import type { FilesPageProps } from '@pages/FilesPage.types'
+import type { SandboxUiPageProps } from '@pages/SandboxUiPage.types'
 import { App } from '@/App'
 import type { GfsResourceDeepLinkEnvelope, SandboxUiDeepLinkEnvelope } from '@/App.types'
-import { USER_SCOPE_INVALIDATED } from '@/gfs/__fixtures__/entityChangeFixtures'
 import {
   accessibleResource,
   childView,
@@ -61,6 +60,7 @@ import {
   resolvedDirectory,
   resolvedFile,
 } from '@/gfs/__fixtures__/gfsProducerFixtures'
+import { GfsWatchEventSource, mainDriveKey } from '@/gfs/__fixtures__/gfsWatchEvents'
 import type { DesktopCommandId } from '../../../src/desktopCommands'
 import { GfsClient, type GfsTransport } from '../../../src/gfs/uriHandler'
 import {
@@ -143,6 +143,7 @@ function useReactiveController(controller: AppController): AppController {
 
 const confirmDialogHarness = vi.hoisted(() => ({
   rendered: vi.fn(),
+  renderActual: false,
   // Counts how many ConfirmDialogs are actually on screen right now,
   // independently of the overlay signal, so the signal<->dialog invariant can
   // be asserted without reading a stale `props` snapshot after unmount. A count
@@ -190,13 +191,8 @@ const sidebarHarness = vi.hoisted(() => ({
 }))
 
 const sandboxUiPageHarness = vi.hoisted(() => ({
-  props: null as null | {
-    embed: EmbedOwnershipMachine
-    activeAppRef?: string | null
-    headerShellOverlayOpen?: boolean
-    deepLinkShellOverlayOpen?: boolean
-    localSearchRequestId?: number
-  },
+  renderActual: false,
+  props: null as null | SandboxUiPageProps,
 }))
 const filesPageHarness = vi.hoisted(() => ({
   showAuthorityProbe: false,
@@ -290,24 +286,32 @@ vi.mock('@components/WorkspaceTabStrip', () => ({
     )
   },
 }))
-vi.mock('@components/ConfirmDialog', () => ({
-  ConfirmDialog: (props: {
-    title: string
-    body?: ReactNode
-    onCancel: () => void
-    onConfirm: () => void
-  }) => {
-    confirmDialogHarness.rendered(props)
-    confirmDialogHarness.props = props
-    useEffect(() => {
-      confirmDialogHarness.mountedCount += 1
-      return () => {
-        confirmDialogHarness.mountedCount -= 1
-      }
-    }, [])
-    return null
-  },
-}))
+vi.mock('@components/ConfirmDialog', async () => {
+  const actual = await vi.importActual<typeof import('@components/ConfirmDialog')>(
+    '@components/ConfirmDialog'
+  )
+  return {
+    ConfirmDialog: (props: {
+      title: string
+      body: ReactNode
+      cancelLabel?: string
+      confirmLabel?: string
+      onCancel: () => void
+      onConfirm: () => void
+      tone?: 'danger' | 'primary'
+    }) => {
+      confirmDialogHarness.rendered(props)
+      confirmDialogHarness.props = props
+      useEffect(() => {
+        confirmDialogHarness.mountedCount += 1
+        return () => {
+          confirmDialogHarness.mountedCount -= 1
+        }
+      }, [])
+      return confirmDialogHarness.renderActual ? createElement(actual.ConfirmDialog, props) : null
+    },
+  }
+})
 vi.mock('@components/SidebarNav', () => ({
   SidebarNav: (props: NonNullable<typeof sidebarHarness.props>) => {
     sidebarHarness.props = props
@@ -365,14 +369,23 @@ vi.mock('@pages/FilesPage', async () => {
 vi.mock('@pages/McpServersPage', () => ({ McpServersPage: () => null }))
 // The page is stubbed, but like the real one it measures the slot for every
 // launch while it is mounted, so launches reach main.
-vi.mock('@pages/SandboxUiPage', () => ({
-  SandboxUiPage: (props: NonNullable<typeof sandboxUiPageHarness.props>) => {
-    sandboxUiPageHarness.props = props
+vi.mock('@pages/SandboxUiPage', async () => {
+  const actual =
+    await vi.importActual<typeof import('@pages/SandboxUiPage')>('@pages/SandboxUiPage')
+  function SandboxUiPageStub(props: SandboxUiPageProps) {
     const { embed } = props
     useLayoutEffect(() => embed.registerMeasurer(async () => SLOT_BOUNDS), [embed])
     return null
-  },
-}))
+  }
+  return {
+    SandboxUiPage: (props: SandboxUiPageProps) => {
+      sandboxUiPageHarness.props = props
+      return sandboxUiPageHarness.renderActual
+        ? createElement(actual.SandboxUiPage, props)
+        : createElement(SandboxUiPageStub, props)
+    },
+  }
+})
 const settingsPageHarness = vi.hoisted(() => ({
   props: null as null | { shortcutsFocusRequestId?: number },
 }))
@@ -465,12 +478,29 @@ function makeController(overrides: Partial<AppController> = {}): AppController {
       }
     }
   )
+  const beginConfirmedGfsResourceNavigation = vi.fn(
+    (id: number, uri: string, principalGeneration: number): GfsResourceNavigationRequest | null => {
+      const intentSequence = beginNavigationIntent()
+      const userNavigationGenerationAtActivation =
+        window.clerum.gfs.advanceUserNavigationGeneration?.() ?? 0
+      const owner = assignGfsResourceNavigationOwner(controller.workspaceTabs, uri)
+      return {
+        id,
+        uri,
+        ownerTabId: owner.createDestination ? nextWorkspaceTabId() : owner.ownerTabId,
+        createDestination: owner.createDestination,
+        intentSequence,
+        principalGeneration,
+        userNavigationGenerationAtActivation,
+      }
+    }
+  )
   const isGfsResourceNavigationCurrent = vi.fn(
     (request: GfsResourceNavigationRequest, principalGeneration: number) =>
       canCompleteGfsResourceNavigation(request, {
         intentSequence: navigationIntentSequence,
         principalGeneration,
-        userNavigationGeneration: 0,
+        userNavigationGeneration: window.clerum.gfs.getUserNavigationGeneration?.() ?? 0,
         activeTabId: controller.workspaceTabs.activeTabId,
         tabs: controller.workspaceTabs.tabs,
       })
@@ -480,7 +510,8 @@ function makeController(overrides: Partial<AppController> = {}): AppController {
       if (
         request.intentSequence !== navigationIntentSequence ||
         request.principalGeneration !== principalGeneration ||
-        request.userNavigationGenerationAtActivation !== 0
+        request.userNavigationGenerationAtActivation !==
+          (window.clerum.gfs.getUserNavigationGeneration?.() ?? 0)
       ) {
         return false
       }
@@ -667,6 +698,7 @@ function makeController(overrides: Partial<AppController> = {}): AppController {
     setPendingDesktopEnvironmentSetup: noop,
     setDesktopEnvironmentSetupComplete: noop,
     beginGfsResourceNavigation,
+    beginConfirmedGfsResourceNavigation,
     isGfsResourceNavigationCurrent,
     activateGfsResourceNavigation,
     completeGfsResourceNavigationPreview,
@@ -738,6 +770,7 @@ describe('App deep-link orchestration', () => {
       return accepted
     }
   )
+  let restoreActualSandboxUiEnvironment: (() => void) | null = null
   function expectNoAppAcknowledgment(id: number): void {
     expect(acknowledgeDeepLink.mock.calls.some(([calledId]) => calledId === id)).toBe(false)
     expect(acknowledgeHeldAppDeepLink.mock.calls.some(([calledId]) => calledId === id)).toBe(false)
@@ -813,11 +846,13 @@ describe('App deep-link orchestration', () => {
     vi.clearAllMocks()
     confirmDialogHarness.props = null
     confirmDialogHarness.mountedCount = 0
+    confirmDialogHarness.renderActual = false
     appHeaderHarness.props = null
     chatLocalSearchHarness.rendered.mockReset()
     commandPaletteHarness.props = null
     settingsPageHarness.props = null
     sandboxUiPageHarness.props = null
+    sandboxUiPageHarness.renderActual = false
     filesPageHarness.props = null
     filesPageHarness.renderActual = false
     filesPageHarness.showAuthorityProbe = false
@@ -924,7 +959,7 @@ describe('App deep-link orchestration', () => {
     const controllerBridge = window.clerum
     Object.assign(window.clerum, {
       shortcuts: rendererBridge.shortcuts,
-      entityChanges: rendererBridge.entityChanges,
+      gfsWatch: rendererBridge.gfsWatch,
       app: rendererBridge.app,
       sandboxUi: { ...(controllerBridge.sandboxUi ?? {}), ...rendererBridge.sandboxUi },
       gfs: { ...(controllerBridge.gfs ?? {}), ...rendererBridge.gfs },
@@ -969,8 +1004,6 @@ describe('App deep-link orchestration', () => {
       bindCurrentChatStore: () => Promise<void>
       updateDesktopGfsUploadState: () => Promise<void>
       migrateLegacyDesktopGfsUploadScopes: () => Promise<void>
-      updateEntityChangeSessionToken: () => void
-      restartEntityChangeStreamForSessionReplacement: () => void
     }
     transportBoundaries.authClient.googleLogin = vi
       .fn()
@@ -980,8 +1013,6 @@ describe('App deep-link orchestration', () => {
     transportBoundaries.bindCurrentChatStore = vi.fn(async () => undefined)
     transportBoundaries.updateDesktopGfsUploadState = vi.fn(async () => undefined)
     transportBoundaries.migrateLegacyDesktopGfsUploadScopes = vi.fn(async () => undefined)
-    transportBoundaries.updateEntityChangeSessionToken = vi.fn()
-    transportBoundaries.restartEntityChangeStreamForSessionReplacement = vi.fn()
     return { userA, service, transportBoundaries }
   }
 
@@ -1323,13 +1354,51 @@ describe('App deep-link orchestration', () => {
     })
   })
 
+  // A mounted real controller defers its menu data to a post-paint task
+  // (refreshAuthenticatedData → scheduleAfterFirstPaintForSession). Unmounting does
+  // not retire it: it later resolves `window.clerum` and reaches the next test's
+  // bridge. End the session the way main does, so the controller's own identity
+  // guard drops every post-paint task this test scheduled.
+  function retireRealControllerSession(): void {
+    if (!realController) return
+    // A bridge without auth reaches the throw below, not a bare TypeError.
+    const onExternalLogout = window.clerum.auth?.onExternalLogout
+    const listeners = onExternalLogout
+      ? vi.mocked(onExternalLogout).mock.calls.map(([listener]) => listener)
+      : []
+    if (listeners.length === 0) {
+      throw new Error('a real App controller mounted without an external-logout listener')
+    }
+    act(() => {
+      for (const listener of listeners) listener()
+    })
+  }
+
   async function cleanupAppDeepLinkSuite(): Promise<void> {
-    cleanup()
-    unmountRealApp = null
-    const bodyChildElementCount = document.body.childElementCount
-    vi.useRealTimers()
-    resetComposerDraftStore()
-    await main.dispose()
+    let bodyChildElementCount = 0
+    try {
+      try {
+        retireRealControllerSession()
+      } finally {
+        // Unmount even when retirement throws, so its error is the one reported.
+        cleanup()
+      }
+    } finally {
+      // Reset even when unmounting or retirement throws, so the next test starts clean.
+      unmountRealApp = null
+      try {
+        bodyChildElementCount = document.body.childElementCount
+        vi.useRealTimers()
+        resetComposerDraftStore()
+        await main.dispose()
+      } finally {
+        try {
+          restoreActualSandboxUiEnvironment?.()
+        } finally {
+          restoreActualSandboxUiEnvironment = null
+        }
+      }
+    }
     expect(bodyChildElementCount, 'App deep-link suite body-empty postcondition').toBe(0)
   }
 
@@ -1343,6 +1412,14 @@ describe('App deep-link orchestration', () => {
 
   async function confirmPendingAppLink(): Promise<void> {
     await waitFor(() => expect(confirmDialogHarness.props?.title).toBe('Open app link?'))
+    await act(async () => {
+      confirmDialogHarness.props?.onConfirm()
+      await Promise.resolve()
+    })
+  }
+
+  async function confirmPendingGfsLink(): Promise<void> {
+    await waitFor(() => expect(confirmDialogHarness.props?.title).toBe('Open EvenDrive link?'))
     await act(async () => {
       confirmDialogHarness.props?.onConfirm()
       await Promise.resolve()
@@ -1397,16 +1474,14 @@ describe('App deep-link orchestration', () => {
       releaseTeamDRollback = resolve
     })
     const switchTeamProducer = handle.switchTeam.getMockImplementation() as
-      | ((teamId: string) => Promise<unknown>)
-      | undefined
+      ((teamId: string) => Promise<unknown>) | undefined
     if (!switchTeamProducer) throw new Error('the real team-switch producer was not installed')
     handle.teamDirectory.mockImplementation(async () => ({
       items: [],
       currentTeamId: activeTeamId,
     }))
     const refreshCatalogProducer = handle.refreshCatalog.getMockImplementation() as
-      | (() => Promise<Record<string, unknown>>)
-      | undefined
+      (() => Promise<Record<string, unknown>>) | undefined
     if (!refreshCatalogProducer) throw new Error('the real catalog producer was not installed')
     handle.refreshCatalog.mockImplementation(async () => ({
       ...(await refreshCatalogProducer()),
@@ -1786,16 +1861,14 @@ describe('App deep-link orchestration', () => {
       releaseOriginRollback = resolve
     })
     const switchTeamProducer = handle.switchTeam.getMockImplementation() as
-      | ((teamId: string) => Promise<unknown>)
-      | undefined
+      ((teamId: string) => Promise<unknown>) | undefined
     if (!switchTeamProducer) throw new Error('the real team-switch producer was not installed')
     handle.teamDirectory.mockImplementation(async () => ({
       items: [],
       currentTeamId: activeTeamId,
     }))
     const refreshCatalogProducer = handle.refreshCatalog.getMockImplementation() as
-      | (() => Promise<Record<string, unknown>>)
-      | undefined
+      (() => Promise<Record<string, unknown>>) | undefined
     if (!refreshCatalogProducer) throw new Error('the real catalog producer was not installed')
     handle.refreshCatalog.mockImplementation(async () => ({
       ...(await refreshCatalogProducer()),
@@ -2153,16 +2226,14 @@ describe('App deep-link orchestration', () => {
       releaseOriginRollback = resolve
     })
     const switchTeamProducer = handle.switchTeam.getMockImplementation() as
-      | ((teamId: string) => Promise<unknown>)
-      | undefined
+      ((teamId: string) => Promise<unknown>) | undefined
     if (!switchTeamProducer) throw new Error('the real team-switch producer was not installed')
     handle.teamDirectory.mockImplementation(async () => ({
       items: [],
       currentTeamId: activeTeamId,
     }))
     const refreshCatalogProducer = handle.refreshCatalog.getMockImplementation() as
-      | (() => Promise<Record<string, unknown>>)
-      | undefined
+      (() => Promise<Record<string, unknown>>) | undefined
     if (!refreshCatalogProducer) throw new Error('the real catalog producer was not installed')
     handle.refreshCatalog.mockImplementation(async () => ({
       ...(await refreshCatalogProducer()),
@@ -2384,8 +2455,7 @@ describe('App deep-link orchestration', () => {
       releaseOriginRollback = resolve
     })
     const switchTeamProducer = handle.switchTeam.getMockImplementation() as
-      | ((teamId: string) => Promise<unknown>)
-      | undefined
+      ((teamId: string) => Promise<unknown>) | undefined
     if (!switchTeamProducer) throw new Error('the real team-switch producer was not installed')
     handle.teamDirectory.mockImplementation(async () => ({
       items: resetSessionWhilePending
@@ -2397,8 +2467,7 @@ describe('App deep-link orchestration', () => {
       currentTeamId: activeTeamId,
     }))
     const refreshCatalogProducer = handle.refreshCatalog.getMockImplementation() as
-      | (() => Promise<Record<string, unknown>>)
-      | undefined
+      (() => Promise<Record<string, unknown>>) | undefined
     if (!refreshCatalogProducer) throw new Error('the real catalog producer was not installed')
     handle.refreshCatalog.mockImplementation(async () => ({
       ...(await refreshCatalogProducer()),
@@ -2795,16 +2864,14 @@ describe('App deep-link orchestration', () => {
       currentTeamId: activeTeamId,
     }))
     const refreshCatalogProducer = handle.refreshCatalog.getMockImplementation() as
-      | (() => Promise<Record<string, unknown>>)
-      | undefined
+      (() => Promise<Record<string, unknown>>) | undefined
     if (!refreshCatalogProducer) throw new Error('the real catalog producer was not installed')
     handle.refreshCatalog.mockImplementation(async () => ({
       ...(await refreshCatalogProducer()),
       teamId: activeTeamId,
     }))
     const switchTeamProducer = handle.switchTeam.getMockImplementation() as
-      | ((teamId: string) => Promise<unknown>)
-      | undefined
+      ((teamId: string) => Promise<unknown>) | undefined
     if (!switchTeamProducer) throw new Error('the real team-switch producer was not installed')
     handle.switchTeam.mockImplementation(async teamId => {
       activeTeamId = teamId
@@ -3421,6 +3488,258 @@ describe('App deep-link orchestration', () => {
     return gfsQueue.enqueue(target, 0)
   }
 
+  it('deduplicates a GFS protocol link delivered by event and initial listing', async () => {
+    currentController = makeController({ initialExperienceLoading: false })
+    const uri = 'gfs://main/0123456789abcdef0123456789abcdef'
+    const link = produceGfsResourceDeepLink(uri)
+    main.useDeepLinkQueues(new SandboxUiDeepLinkQueue(), gfsQueue, mainNavigationGeneration)
+    let releaseInitialListing!: (value: { links: ReturnType<typeof gfsQueue.list> }) => void
+    const initialListing = new Promise<{ links: ReturnType<typeof gfsQueue.list> }>(resolve => {
+      releaseInitialListing = resolve
+    })
+    listPendingGfsDeepLinks.mockImplementationOnce(async () => initialListing)
+    renderApp(<App />)
+
+    await waitFor(() => expect(emitGfsDeepLink).not.toBeNull())
+    await waitFor(() => expect(listPendingGfsDeepLinks).toHaveBeenCalled())
+    act(() => emitGfsDeepLink?.(link))
+    releaseInitialListing({ links: gfsQueue.list() })
+    await waitFor(() => expect(confirmDialogHarness.props?.title).toBe('Open EvenDrive link?'))
+    expectNoResourceAcknowledgment(link.id)
+    expect(currentController.activateGfsResourceNavigation).not.toHaveBeenCalled()
+    await confirmPendingGfsLink()
+    await waitFor(() =>
+      expect(filesPageHarness.props?.pendingGfsDeepLink).toEqual({ id: link.id, uri })
+    )
+    expect(activeWorkspaceTab(currentController.workspaceTabs)).toMatchObject({
+      kind: 'files',
+      files: { path: null },
+    })
+    expectNoResourceAcknowledgment(link.id)
+
+    act(() => {
+      filesPageHarness.props?.onLocationChange?.(uri, 'Shared document.md')
+      filesPageHarness.props?.onPendingGfsDeepLinkOutcome?.(link.id, 'opened')
+    })
+    await waitFor(() => expect(acknowledgeGfsDeepLink).toHaveBeenCalledWith(link.id))
+    expect(acknowledgeGfsDeepLink.mock.calls.filter(([id]) => id === link.id)).toHaveLength(1)
+    expect(activeWorkspaceTab(currentController.workspaceTabs)).toMatchObject({
+      kind: 'files',
+      files: { path: uri },
+    })
+    expect(gfsQueue.list()).toEqual([])
+  })
+
+  it('deduplicates an app protocol link delivered by event and initial listing', async () => {
+    const userA: NonNullable<AppController['me']> = {
+      id: 'user-a',
+      email: 'a@example.test',
+      name: 'User A',
+      picture: null,
+      teamId: 'team-a',
+      teamName: 'Team A',
+      role: 'member',
+    }
+    const sessionAuthority = main.service as unknown as {
+      sessionGeneration: number
+      sessionToken: string | null
+      me: typeof userA | null
+    }
+    sessionAuthority.sessionGeneration = 1
+    sessionAuthority.sessionToken = 'session-a'
+    sessionAuthority.me = userA
+    listApps.mockResolvedValue({
+      apps: [
+        {
+          appRef: 'ns/cold-start',
+          title: 'Cold Start',
+          defaultPath: '/',
+          ready: true,
+          phase: 'active',
+        },
+      ],
+    })
+    const target = parseSandboxUiDeepLink(
+      buildSandboxUiDeepLink({
+        recipeNs: 'ns',
+        recipeName: 'cold-start',
+        path: '/requested-resource',
+        teamId: 'team-a',
+      })
+    )
+    if (!target) throw new Error('The shared App producer rejected the cold-start fixture')
+
+    const appQueue = new SandboxUiDeepLinkQueue()
+    main.useDeepLinkQueues(appQueue, gfsQueue, mainNavigationGeneration)
+    let releaseInitialListing!: (value: { links: ReturnType<typeof appQueue.list> }) => void
+    let markInitialListingStarted!: () => void
+    const initialListingStarted = new Promise<void>(resolve => {
+      markInitialListingStarted = resolve
+    })
+    const initialListing = new Promise<{ links: ReturnType<typeof appQueue.list> }>(resolve => {
+      releaseInitialListing = resolve
+    })
+    listPendingDeepLinks.mockImplementationOnce(async () => {
+      markInitialListingStarted()
+      return initialListing
+    })
+    listPendingDeepLinks.mockImplementation(async () => ({ links: appQueue.list() }))
+    acknowledgeDeepLink.mockImplementation(async id => appQueue.acknowledge(id))
+    const link = appQueue.enqueue(target, mainNavigationGeneration.current())
+    const { getController, queryClient } = await mountSessionBackedApp(userA)
+
+    await initialListingStarted
+    releaseInitialListing({ links: appQueue.list() })
+    await waitFor(() => expect(listPendingDeepLinks).toHaveBeenCalled())
+    await waitFor(() => expect(confirmDialogHarness.props?.title).toBe('Open app link?'))
+    act(() => emitDeepLink?.(link))
+    await confirmPendingAppLink()
+    await waitFor(() => expect(listApps).toHaveBeenCalled())
+    await waitForAppOpen()
+    await main.settle()
+    expect(main.live()).toMatchObject({
+      appRef: 'ns/cold-start',
+      routePath: '/requested-resource',
+    })
+    await waitFor(() => expect(acknowledgeDeepLink).toHaveBeenCalledWith(link.id))
+    expect(acknowledgeDeepLink.mock.calls.filter(([id]) => id === link.id)).toHaveLength(1)
+    expect(appQueue.list()).toEqual([])
+    expect(getController().workspaceTabs.tabs.some(tab => tab.kind === 'app')).toBe(true)
+    queryClient.clear()
+  })
+
+  it('delivers a queued GFS protocol link using only the initial renderer listing', async () => {
+    const userA: NonNullable<AppController['me']> = {
+      id: 'user-a',
+      email: 'a@example.test',
+      name: 'User A',
+      picture: null,
+      teamId: 'team-a',
+      teamName: 'Team A',
+      role: 'member',
+    }
+    const sessionAuthority = main.service as unknown as {
+      sessionGeneration: number
+      sessionToken: string | null
+      me: typeof userA | null
+    }
+    sessionAuthority.sessionGeneration = 1
+    sessionAuthority.sessionToken = 'session-a'
+    sessionAuthority.me = userA
+    const uri = 'gfs://main/0123456789abcdef0123456789abcdef'
+    const appQueue = new SandboxUiDeepLinkQueue()
+    main.useDeepLinkQueues(appQueue, gfsQueue, mainNavigationGeneration)
+    main.setSessionInvalidationCleanup(() => ({
+      appDeepLinkMinimumId: appQueue.clear(),
+      gfsDeepLinkMinimumId: gfsQueue.clear(),
+    }))
+    let releaseInitialGfsListing!: (value: { links: ReturnType<typeof gfsQueue.list> }) => void
+    listPendingGfsDeepLinks.mockImplementationOnce(
+      () =>
+        new Promise(resolve => {
+          releaseInitialGfsListing = resolve
+        })
+    )
+    const resource = {
+      ...resolvedFile('0123456789abcdef0123456789abcdef', 'Shared document.md', {
+        gfsUri: uri,
+      }),
+      pathCache: '/Shared document.md',
+    }
+    window.clerum.gfs.resolve = vi.fn(async () => resource)
+    window.clerum.gfs.listAccessible = vi.fn(async () => ({ items: [], nextCursor: null }))
+    window.clerum.gfs.listChildren = vi.fn(async () => ({ items: [], nextCursor: null }))
+    window.clerum.gfs.affordances = vi.fn(async () => ({
+      held: [],
+      canDelegate: false,
+      grantableBits: [],
+      canCreateShare: false,
+    }))
+    const link = produceGfsResourceDeepLink(uri)
+    const { getController, queryClient } = await mountSessionBackedApp(userA)
+    filesPageHarness.renderActual = true
+
+    await waitFor(() => expect(listPendingGfsDeepLinks).toHaveBeenCalled())
+    releaseInitialGfsListing({ links: gfsQueue.list() })
+    await waitFor(() => expect(confirmDialogHarness.props?.title).toBe('Open EvenDrive link?'))
+    expect(window.clerum.gfs.resolve).not.toHaveBeenCalled()
+    await confirmPendingGfsLink()
+    await waitFor(() => expect(window.clerum.gfs.resolve).toHaveBeenCalledWith(uri))
+    await waitFor(() =>
+      expect(activeWorkspaceTab(getController().workspaceTabs)).toMatchObject({
+        kind: 'preview',
+        preview: { gfsUri: uri },
+      })
+    )
+    await waitFor(() => expect(acknowledgeGfsDeepLink).toHaveBeenCalledWith(link.id))
+    expect(acknowledgeGfsDeepLink.mock.calls.filter(([id]) => id === link.id)).toHaveLength(1)
+    expect(gfsQueue.list()).toEqual([])
+    queryClient.clear()
+  })
+
+  it('opens an app protocol link using only the initial renderer listing', async () => {
+    const userA: NonNullable<AppController['me']> = {
+      id: 'user-a',
+      email: 'a@example.test',
+      name: 'User A',
+      picture: null,
+      teamId: 'team-a',
+      teamName: 'Team A',
+      role: 'member',
+    }
+    const sessionAuthority = main.service as unknown as {
+      sessionGeneration: number
+      sessionToken: string | null
+      me: typeof userA | null
+    }
+    sessionAuthority.sessionGeneration = 1
+    sessionAuthority.sessionToken = 'session-a'
+    sessionAuthority.me = userA
+    listApps.mockResolvedValue({
+      apps: [
+        {
+          appRef: 'ns/cold-start',
+          title: 'Cold Start',
+          defaultPath: '/',
+          ready: true,
+          phase: 'active',
+        },
+      ],
+    })
+    const target = parseSandboxUiDeepLink(
+      buildSandboxUiDeepLink({
+        recipeNs: 'ns',
+        recipeName: 'cold-start',
+        path: '/requested-resource',
+        teamId: 'team-a',
+      })
+    )
+    if (!target) throw new Error('The shared App producer rejected the cold-start fixture')
+
+    const appQueue = new SandboxUiDeepLinkQueue()
+    main.useDeepLinkQueues(appQueue, gfsQueue, mainNavigationGeneration)
+    listPendingDeepLinks.mockImplementationOnce(async () => ({ links: appQueue.list() }))
+    listPendingDeepLinks.mockImplementation(async () => ({ links: appQueue.list() }))
+    acknowledgeDeepLink.mockImplementation(async id => appQueue.acknowledge(id))
+    const link = appQueue.enqueue(target, mainNavigationGeneration.current())
+    const { getController, queryClient } = await mountSessionBackedApp(userA)
+
+    await waitFor(() => expect(listPendingDeepLinks).toHaveBeenCalled())
+    await confirmPendingAppLink()
+    await waitFor(() => expect(listApps).toHaveBeenCalled())
+    await waitForAppOpen()
+    await main.settle()
+    expect(main.live()).toMatchObject({
+      appRef: 'ns/cold-start',
+      routePath: '/requested-resource',
+    })
+    await waitFor(() => expect(acknowledgeDeepLink).toHaveBeenCalledWith(link.id))
+    expect(acknowledgeDeepLink.mock.calls.filter(([id]) => id === link.id)).toHaveLength(1)
+    expect(appQueue.list()).toEqual([])
+    expect(getController().workspaceTabs.tabs.some(tab => tab.kind === 'app')).toBe(true)
+    queryClient.clear()
+  })
+
   it('routes a shared GFS producer link to Files and acknowledges its resolved owner', async () => {
     currentController = makeController({ initialExperienceLoading: false })
     renderApp(<App />)
@@ -3431,6 +3750,11 @@ describe('App deep-link orchestration', () => {
     const link = produceGfsResourceDeepLink(uri)
     act(() => emitGfsDeepLink?.(link))
 
+    await waitFor(() => expect(confirmDialogHarness.props?.title).toBe('Open EvenDrive link?'))
+    expect(filesPageHarness.props?.pendingGfsDeepLink ?? null).toBeNull()
+    expect(currentController.activateGfsResourceNavigation).not.toHaveBeenCalled()
+    expectNoResourceAcknowledgment(link.id)
+    await confirmPendingGfsLink()
     await waitFor(() =>
       expect(filesPageHarness.props?.pendingGfsDeepLink).toEqual({ id: link.id, uri })
     )
@@ -3498,6 +3822,7 @@ describe('App deep-link orchestration', () => {
 
     const link = produceGfsResourceDeepLink(uri)
     act(() => emitGfsDeepLink?.(link))
+    await confirmPendingGfsLink()
     await waitFor(() => expect(resolveGfs).toHaveBeenCalledTimes(1))
 
     const ownerTabId = currentController.workspaceTabs.activeTabId
@@ -3715,6 +4040,90 @@ describe('App deep-link orchestration', () => {
     await waitForAppOpen()
     await waitFor(() => expect(acknowledgeDeepLink).toHaveBeenCalledWith(1))
     await waitFor(() => expect(sandboxUiPageHarness.props?.deepLinkShellOverlayOpen).toBe(false))
+  })
+
+  it('hides the live App embed behind the external GFS confirmation dialog', async () => {
+    const resizeObserverBefore = Object.getOwnPropertyDescriptor(globalThis, 'ResizeObserver')
+    const requestAnimationFrameBefore = globalThis.requestAnimationFrame
+    Object.defineProperty(globalThis, 'ResizeObserver', {
+      configurable: true,
+      value: class {
+        observe = vi.fn()
+        unobserve = vi.fn()
+        disconnect = vi.fn()
+      },
+    })
+    Object.defineProperty(globalThis, 'requestAnimationFrame', {
+      configurable: true,
+      value: (callback: FrameRequestCallback) => {
+        callback(0)
+        return 1
+      },
+    })
+    const rectSpy = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockReturnValue({
+      x: 0,
+      y: 0,
+      top: 12,
+      left: 16,
+      right: 416,
+      bottom: 312,
+      width: 400,
+      height: 300,
+      toJSON: () => ({}),
+    } as DOMRect)
+    restoreActualSandboxUiEnvironment = () => {
+      if (resizeObserverBefore) {
+        Object.defineProperty(globalThis, 'ResizeObserver', resizeObserverBefore)
+      } else {
+        Reflect.deleteProperty(globalThis, 'ResizeObserver')
+      }
+      Object.defineProperty(globalThis, 'requestAnimationFrame', {
+        configurable: true,
+        writable: true,
+        value: requestAnimationFrameBefore,
+      })
+      rectSpy.mockRestore()
+    }
+    sandboxUiPageHarness.renderActual = true
+    confirmDialogHarness.renderActual = true
+    currentController = makeController({
+      initialExperienceLoading: false,
+      navItem: DESKTOP_ROUTES.apps,
+    })
+    listApps.mockResolvedValue({ apps: [READY_APP] })
+    renderApp(<App />)
+    await launchAppFromSidebar()
+    expect(sandboxUiPageHarness.props?.deepLinkShellOverlayOpen).toBe(false)
+    await waitFor(() => expect(main.live()).not.toBeNull())
+    await waitFor(() => expect(main.liveVisibilityCalls()).toContain(true))
+    const visibilityCallsBeforeOverlay = main.liveVisibilityCalls().length
+
+    const uri = 'gfs://main/0123456789abcdef0123456789abcdef'
+    const target = parseGfsResourceDeepLink(buildGfsResourceDeepLink(uri))
+    if (!target) throw new Error('the shared GFS producer rejected the overlay fixture')
+    const link = gfsQueue.enqueue(target, mainNavigationGeneration.current())
+    act(() => emitGfsDeepLink?.(link))
+
+    await waitFor(() => expect(confirmDialogHarness.props?.title).toBe('Open EvenDrive link?'))
+    expect(confirmDialogHarness.mountedCount).toBe(1)
+    expect(
+      within(document.body)
+        .getByRole('dialog', { name: 'Open EvenDrive link?' })
+        .getAttribute('aria-modal')
+    ).toBe('true')
+    await waitFor(() =>
+      expect(main.liveVisibilityCalls().slice(visibilityCallsBeforeOverlay)).toEqual([false])
+    )
+    expect(sandboxUiPageHarness.props?.deepLinkShellOverlayOpen).toBe(true)
+    expectNoResourceAcknowledgment(link.id)
+
+    fireEvent.keyDown(window, { key: 'Escape' })
+    await waitFor(() => expect(acknowledgeGfsDeepLink).toHaveBeenCalledWith(link.id))
+    await waitFor(() => expect(confirmDialogHarness.mountedCount).toBe(0))
+    await waitFor(() => expect(sandboxUiPageHarness.props?.deepLinkShellOverlayOpen).toBe(false))
+    await waitFor(() =>
+      expect(main.liveVisibilityCalls().slice(visibilityCallsBeforeOverlay)).toEqual([false, true])
+    )
   })
 
   it('keeps the deep-link overlay signal raised while the failure dialog is open', async () => {
@@ -5278,8 +5687,6 @@ describe('App deep-link orchestration', () => {
         bindCurrentChatStore: () => Promise<void>
         updateDesktopGfsUploadState: () => Promise<void>
         migrateLegacyDesktopGfsUploadScopes: () => Promise<void>
-        updateEntityChangeSessionToken: () => void
-        restartEntityChangeStreamForSessionReplacement: () => void
       }
       transports.authClient.googleLogin = vi
         .fn()
@@ -5288,8 +5695,6 @@ describe('App deep-link orchestration', () => {
       transports.bindCurrentChatStore = vi.fn(async () => undefined)
       transports.updateDesktopGfsUploadState = vi.fn(async () => undefined)
       transports.migrateLegacyDesktopGfsUploadScopes = vi.fn(async () => undefined)
-      transports.updateEntityChangeSessionToken = vi.fn()
-      transports.restartEntityChangeStreamForSessionReplacement = vi.fn()
       const rootId = 'a'.repeat(32)
       const sourceId = 'b'.repeat(32)
       const destinationId = 'c'.repeat(32)
@@ -5401,7 +5806,12 @@ describe('App deep-link orchestration', () => {
       }
       const gesture = async (expectAdmission: boolean) => {
         if (surface === 'sidebar-dialog') {
+          // Shift+F10 opens the row's menu; Move is one of its actions.
           fireEvent.keyDown(sourceButton(), { key: 'F10', shiftKey: true })
+          const menu = await view.findByRole('menu', { name: `Actions for ${sourceName}` })
+          const moveItem = await within(menu).findByRole('menuitem', { name: 'Move to' })
+          await waitFor(() => expect((moveItem as HTMLButtonElement).disabled).toBe(false))
+          fireEvent.click(moveItem)
           const dialog = await view.findByRole('dialog', { name: `Move file ${sourceName}` })
           fireEvent.click(await within(dialog).findByRole('treeitem', { name: 'Target' }))
           fireEvent.click(within(dialog).getByRole('button', { name: 'Move here (Target)' }))
@@ -5463,15 +5873,20 @@ describe('App deep-link orchestration', () => {
   it('R6-M4 ignores an outgoing preview refresh 401 after replacement publication', async () => {
     const { userA, service } = installSameIdentityLoginFixture()
     await service.googleLogin('fixture-google-A')
-    let dispatch: ((event: unknown) => void) | null = null
-    window.clerum.entityChanges = {
-      subscribe: vi.fn(async handler => {
-        dispatch = handler as (event: unknown) => void
-        return vi.fn(async () => undefined)
-      }),
-    }
-    const { getController, queryClient } = await mountSessionBackedApp(userA, desktopQueryClient)
     const uri = 'gfs://main/' + 'c'.repeat(32)
+    const fileKey = mainDriveKey('file', 'c'.repeat(32))
+    // This suite stubs `fetch`; the watch client behind the events talks to its
+    // own loopback server through the real one.
+    const watchEvents = new GfsWatchEventSource()
+    const suiteFetch = globalThis.fetch
+    globalThis.fetch = (input, init) =>
+      watchEvents.baseUrl && String(input).startsWith(watchEvents.baseUrl)
+        ? producerHttpFetch(input, init)
+        : suiteFetch(input, init)
+    await watchEvents.start([fileKey])
+    const watch = watchEvents.connectRenderer()
+    window.clerum.gfsWatch = watch.bridge
+    const { getController, queryClient } = await mountSessionBackedApp(userA, desktopQueryClient)
     let rejectResolve!: (error: Error) => void
     const pending = new Promise<never>((_resolve, reject) => {
       rejectResolve = reject
@@ -5484,7 +5899,6 @@ describe('App deep-link orchestration', () => {
     const resolve = vi
       .fn()
       .mockResolvedValue(resource)
-      .mockResolvedValueOnce(resource)
       .mockResolvedValueOnce(resource)
       .mockImplementationOnce(() => pending)
     window.clerum.gfs.resolve = resolve
@@ -5500,15 +5914,17 @@ describe('App deep-link orchestration', () => {
     )
     await waitFor(() => expect(resolve).toHaveBeenCalledTimes(1))
     await waitFor(() => expect(queryClient.isFetching()).toBe(0))
-    await waitFor(() => expect(dispatch).toBeTypeOf('function'))
-    act(() => dispatch?.({ ...USER_SCOPE_INVALIDATED }))
-    await waitFor(() => expect(resolve).toHaveBeenCalledTimes(3))
+    await waitFor(() => expect(watch.opens).toBe(1))
+    await act(async () => {
+      await watchEvents.changed([fileKey])
+    })
+    await waitFor(() => expect(resolve).toHaveBeenCalledTimes(2))
     expect(queryClient.isFetching()).toBe(0)
     await service.googleLogin('fixture-google-B')
     await act(async () => {
       await getController().loadSession({ preserveNav: true })
     })
-    await waitFor(() => expect(resolve).toHaveBeenCalledTimes(4))
+    await waitFor(() => expect(resolve).toHaveBeenCalledTimes(3))
     const generation = service.getSessionGeneration()
     const scope = getController().runtimeConfigState!.envKey + ':user-a:team-a'
     const key = desktopQueryKeys.gfsAffordances(scope, 'c'.repeat(32), 'main', generation)
@@ -5532,6 +5948,8 @@ describe('App deep-link orchestration', () => {
     expect(preview?.preview?.unavailable).not.toBe(true)
     expect(preview?.title).toBe('Captured.png')
     queryClient.clear()
+    await watchEvents.stop()
+    globalThis.fetch = suiteFetch
   })
 
   it.each([false, true])(
@@ -5714,8 +6132,6 @@ describe('App deep-link orchestration', () => {
       tokenStore: { setSessionToken: (token: string, envKey: string) => Promise<void> }
       switchTeam: (teamId: string) => ReturnType<typeof main.service.switchTeam>
       suspendDesktopGfsUploadsForAuthBoundary: () => Promise<void>
-      updateEntityChangeSessionToken: (token: string | null) => void
-      restartEntityChangeStreamForSessionReplacement: () => void
     }
     sessionAuthority.sessionGeneration = 7
     sessionAuthority.sessionToken = 'session-a'
@@ -5726,8 +6142,6 @@ describe('App deep-link orchestration', () => {
     sessionAuthority.authClient.getMe = vi.fn(async () => userInTeamB)
     sessionAuthority.tokenStore.setSessionToken = vi.fn(async () => undefined)
     sessionAuthority.suspendDesktopGfsUploadsForAuthBoundary = vi.fn(async () => undefined)
-    sessionAuthority.updateEntityChangeSessionToken = vi.fn()
-    sessionAuthority.restartEntityChangeStreamForSessionReplacement = vi.fn()
     const appQueue = new SandboxUiDeepLinkQueue()
     main.useDeepLinkQueues(appQueue, gfsQueue, mainNavigationGeneration)
     main.setSessionInvalidationCleanup(() => ({
@@ -5854,8 +6268,6 @@ describe('App deep-link orchestration', () => {
       tokenStore: { setSessionToken: (token: string, envKey: string) => Promise<void> }
       switchTeam: (teamId: string) => ReturnType<typeof main.service.switchTeam>
       suspendDesktopGfsUploadsForAuthBoundary: () => Promise<void>
-      updateEntityChangeSessionToken: (token: string | null) => void
-      restartEntityChangeStreamForSessionReplacement: () => void
     }
     sessionAuthority.sessionGeneration = 7
     sessionAuthority.sessionToken = 'session-a'
@@ -5866,8 +6278,6 @@ describe('App deep-link orchestration', () => {
     sessionAuthority.authClient.getMe = vi.fn(async () => userInTeamB)
     sessionAuthority.tokenStore.setSessionToken = vi.fn(async () => undefined)
     sessionAuthority.suspendDesktopGfsUploadsForAuthBoundary = vi.fn(async () => undefined)
-    sessionAuthority.updateEntityChangeSessionToken = vi.fn()
-    sessionAuthority.restartEntityChangeStreamForSessionReplacement = vi.fn()
     const appQueue = new SandboxUiDeepLinkQueue()
     main.useDeepLinkQueues(appQueue, gfsQueue, mainNavigationGeneration)
     main.setSessionInvalidationCleanup(() => ({
@@ -6086,7 +6496,11 @@ describe('App deep-link orchestration', () => {
     sessionAuthority.sessionGeneration = 7
     sessionAuthority.sessionToken = 'session-a'
     sessionAuthority.me = userA
-    sessionAuthority.restoreSavedSession = async () => ({ authenticated: false, me: null })
+    sessionAuthority.restoreSavedSession = async () => ({
+      authenticated: false,
+      me: null,
+      sessionGeneration: sessionAuthority.sessionGeneration,
+    })
 
     const appQueue = new SandboxUiDeepLinkQueue()
     main.useDeepLinkQueues(appQueue, gfsQueue, mainNavigationGeneration)
@@ -6441,6 +6855,9 @@ describe('App deep-link orchestration', () => {
     await act(async () => {
       await getController().loadSession()
     })
+    await waitFor(() => expect(confirmDialogHarness.props?.title).toBe('Open EvenDrive link?'))
+    expect(resolveUri).not.toHaveBeenCalled()
+    await confirmPendingGfsLink()
     await waitFor(() => expect(resolveUri.mock.calls.length).toBeGreaterThanOrEqual(1))
     expect(resolveUri).toHaveBeenCalledWith(uri, 'session-b')
     await waitFor(() => expect(acknowledgeGfsDeepLink).toHaveBeenCalledWith(link.id))
@@ -6450,7 +6867,7 @@ describe('App deep-link orchestration', () => {
     queryClient.clear()
   })
 
-  it('drains resource links added while replacement-team authorization is pending', async () => {
+  it('retains a GFS request during replacement-session directory hydration until Open', async () => {
     const userA: NonNullable<AppController['me']> = {
       id: 'user-a',
       email: 'a@example.test',
@@ -6539,8 +6956,13 @@ describe('App deep-link orchestration', () => {
     expect(gfsQueue.list()).toEqual([resourceLink])
     expect(resolveUri).not.toHaveBeenCalled()
     expectNoResourceAcknowledgment(resourceLink.id)
+    expect(within(document.body).queryByRole('dialog', { name: 'Open EvenDrive link?' })).toBeNull()
 
     releaseDirectory()
+    await waitFor(() => expect(confirmDialogHarness.props?.title).toBe('Open EvenDrive link?'))
+    expect(resolveUri).not.toHaveBeenCalled()
+    expectNoResourceAcknowledgment(resourceLink.id)
+    await confirmPendingGfsLink()
     await waitFor(() => expect(resolveUri).toHaveBeenCalledWith(uri, 'session-b'))
     await waitFor(() => expect(acceptedHeldAppIds).toContain(appLink.id))
     await waitFor(() => expect(acknowledgeGfsDeepLink).toHaveBeenCalledWith(resourceLink.id))
@@ -6551,6 +6973,110 @@ describe('App deep-link orchestration', () => {
       1
     )
     expect(resolveUri.mock.calls.every(([, token]) => token === 'session-b')).toBe(true)
+    expect(getController().activeWorkspaceTab?.kind).toBe('preview')
+    expect(gfsQueue.list()).toEqual([])
+    queryClient.clear()
+  })
+  it('waits to offer a GFS link until the confirmed App link settles', async () => {
+    const userA: NonNullable<AppController['me']> = {
+      id: 'user-a',
+      email: 'a@example.test',
+      name: 'User A',
+      picture: null,
+      teamId: 'team-a',
+      teamName: 'Team A',
+      role: 'member',
+    }
+    const sessionAuthority = main.service as unknown as {
+      sessionGeneration: number
+      sessionToken: string | null
+      me: typeof userA | null
+      resolveGfsUri(uri: string): Promise<Awaited<ReturnType<typeof window.clerum.gfs.resolve>>>
+      gfsClient: { resolveUri: (uri: string, token: string) => Promise<unknown> }
+    }
+    sessionAuthority.sessionGeneration = 7
+    sessionAuthority.sessionToken = 'session-a'
+    sessionAuthority.me = userA
+    const uri = 'gfs://main/0123456789abcdef0123456789abcdef'
+    const resolvedResource: Awaited<ReturnType<typeof window.clerum.gfs.resolve>> = {
+      drive: 'main',
+      resourceId: '0123456789abcdef0123456789abcdef',
+      parentResourceId: null,
+      gfsUri: uri,
+      name: 'Late shared document.md',
+      kind: 'file',
+      pathCache: '/Late shared document.md',
+      version: 5,
+    }
+    const resolveUri = vi.fn(async (_uri: string, _token: string) => resolvedResource)
+    sessionAuthority.gfsClient.resolveUri = resolveUri
+    const appQueue = new SandboxUiDeepLinkQueue()
+    main.useDeepLinkQueues(appQueue, gfsQueue, mainNavigationGeneration)
+    main.setSessionInvalidationCleanup(() => ({
+      appDeepLinkMinimumId: appQueue.clear(),
+      gfsDeepLinkMinimumId: gfsQueue.clear(),
+    }))
+    listPendingDeepLinks.mockImplementation(async () => ({ links: appQueue.list() }))
+    clearPendingDeepLinks.mockImplementation(async () => appQueue.clear())
+    acknowledgeDeepLink.mockImplementation(async id => appQueue.acknowledge(id))
+
+    const { getController, queryClient } = await mountSessionBackedApp(userA)
+    filesPageHarness.renderActual = true
+    window.clerum.gfs.resolve = vi.fn(uri => sessionAuthority.resolveGfsUri(uri))
+    listApps.mockClear()
+    let releaseAppListing!: (value: { apps: [] }) => void
+    let markAppListingStarted!: () => void
+    const appListingStarted = new Promise<void>(resolve => (markAppListingStarted = resolve))
+    const appListing = new Promise<{ apps: [] }>(resolve => (releaseAppListing = resolve))
+    listApps.mockImplementationOnce(() => {
+      markAppListingStarted()
+      return appListing
+    })
+    const appTarget = parseSandboxUiDeepLink(
+      buildSandboxUiDeepLink({
+        recipeNs: 'ns',
+        recipeName: 'app',
+        path: '/requested-resource',
+        teamId: 'team-a',
+      })
+    )
+    const resourceTarget = parseGfsResourceDeepLink(buildGfsResourceDeepLink(uri))
+    if (!appTarget || !resourceTarget) throw new Error('a production parser rejected the fixture')
+
+    const appNavigationGeneration = window.clerum.gfs.getUserNavigationGeneration?.() ?? 0
+    const appLink = appQueue.enqueue(appTarget, appNavigationGeneration)
+    expect(emitDeepLink).not.toBeNull()
+    act(() => emitDeepLink?.(appLink))
+    await waitFor(() => expect(confirmDialogHarness.props?.title).toBe('Open app link?'))
+
+    const resourceNavigationGeneration = window.clerum.gfs.getUserNavigationGeneration?.() ?? 0
+    const resourceLink = gfsQueue.enqueue(resourceTarget, resourceNavigationGeneration)
+    act(() => emitGfsDeepLink?.(resourceLink))
+    await waitFor(() => expect(gfsQueue.list()).toEqual([resourceLink]))
+    expect(confirmDialogHarness.props?.title).toBe('Open app link?')
+    expect(confirmDialogHarness.mountedCount).toBe(1)
+    expect(resolveUri).not.toHaveBeenCalled()
+    expectNoResourceAcknowledgment(resourceLink.id)
+
+    await confirmPendingAppLink()
+    await appListingStarted
+    expect(gfsQueue.list()).toEqual([resourceLink])
+    expect(resolveUri).not.toHaveBeenCalled()
+    expectNoResourceAcknowledgment(resourceLink.id)
+    expect(confirmDialogHarness.mountedCount).toBe(0)
+
+    releaseAppListing({ apps: [] })
+    await waitFor(() => expect(acknowledgeDeepLink).toHaveBeenCalledWith(appLink.id))
+    expect(acknowledgeDeepLink.mock.calls.filter(([id]) => id === appLink.id)).toHaveLength(1)
+    await waitFor(() => expect(confirmDialogHarness.props?.title).toBe('Open EvenDrive link?'))
+    expect(resolveUri).not.toHaveBeenCalled()
+    await confirmPendingGfsLink()
+    await waitFor(() => expect(resolveUri).toHaveBeenCalledWith(uri, 'session-a'))
+    await waitFor(() => expect(acknowledgeGfsDeepLink).toHaveBeenCalledWith(resourceLink.id))
+    expect(acknowledgeGfsDeepLink.mock.calls.filter(([id]) => id === resourceLink.id)).toHaveLength(
+      1
+    )
+    expect(resolveUri.mock.calls.every(([, token]) => token === 'session-a')).toBe(true)
     expect(getController().activeWorkspaceTab?.kind).toBe('preview')
     expect(gfsQueue.list()).toEqual([])
     queryClient.clear()
@@ -6619,7 +7145,10 @@ describe('App deep-link orchestration', () => {
     await waitFor(() => expect(getController().isAuthenticated).toBe(true))
     await waitFor(() => expect(getController().initialExperienceLoading).toBe(false))
     await waitFor(() => expect(handle.refreshCatalog.mock.calls.length).toBeGreaterThanOrEqual(2))
-    await waitFor(() => expect(handle.teamDirectory).toHaveBeenCalledOnce())
+    // The post-paint bootstrap has published this App's directory; by then it
+    // has read the bridge exactly once.
+    await waitFor(() => expect(getController().teamDirectoryHydrated).toBe(true))
+    expect(handle.teamDirectory).toHaveBeenCalledOnce()
 
     act(() => {
       getController().handleSelectChatAgent('agent-x', {
@@ -7774,6 +8303,31 @@ describe('App deep-link orchestration', () => {
       expect(dispose).toHaveBeenCalledOnce()
     } finally {
       leakedChild.remove()
+      if (vi.isFakeTimers()) vi.useRealTimers()
+      resetComposerDraftStore()
+      if (dispose.mock.calls.length === 0) await main.dispose()
+    }
+  })
+
+  it('resets suite state even when retiring the real controller session fails', async () => {
+    const dispose = vi.spyOn(main, 'dispose')
+    const chatId = 'teardown-retire-failure-chat'
+    const agentRef = 'teardown-retire-failure-agent'
+    setComposerDraft(chatId, 'draft that teardown must clear', agentRef)
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    // The harness bridge has no auth and no real controller mounted its listener.
+    realController = currentController
+
+    try {
+      await expect(cleanupAppDeepLinkSuite()).rejects.toThrow(
+        'a real App controller mounted without an external-logout listener'
+      )
+      expect(vi.isFakeTimers()).toBe(false)
+      expect(getComposerDraft(chatId, agentRef)).toBe('')
+      expect(dispose).toHaveBeenCalledOnce()
+    } finally {
+      // Otherwise the afterEach teardown retires it again and reports the same error.
+      realController = null
       if (vi.isFakeTimers()) vi.useRealTimers()
       resetComposerDraftStore()
       if (dispose.mock.calls.length === 0) await main.dispose()

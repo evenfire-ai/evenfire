@@ -3,6 +3,11 @@ import { asyncHandler } from '../../../http/asyncHandler.js'
 import type { K8sGateway } from '../../../k8s.js'
 import { rootLogger } from '../../../observability/logger.js'
 import type { TriggerBody } from '../../../services/workflows/types.js'
+import {
+  WorkflowAuthorityError,
+  requireCurrentWorkflowTriggerAuthority,
+  requireWorkflowActionAuthority,
+} from '../../../services/workflows/workflowAuthorityBindingService.js'
 import { getCallerDisplayId } from '../../../services/workflows/workflowCallerService.js'
 import { asRecord } from '../../../services/workflows/workflowRecipeAccessService.js'
 import { mapDbRun } from '../../../services/workflows/workflowRunReadService.js'
@@ -10,8 +15,8 @@ import {
   WorkflowTriggerHttpError,
   triggerWorkflow,
 } from '../../../services/workflows/workflowTriggerService.js'
-import { requireExternalWorkflowCaller } from '../../workflows/shared/auth.js'
-import { workflowTriggerRateLimit } from '../../workflows/shared/rateLimit.js'
+import { requireBoundExternalWorkflowCaller } from '../../workflows/shared/auth.js'
+import { externalWorkflowTriggerAdmission } from './admission.js'
 
 const BASE = '/external/workflows'
 const logger = rootLogger.child({ module: 'external-workflows' })
@@ -21,9 +26,9 @@ export function createExternalWorkflowTriggerRoutes(gateway: K8sGateway): Router
 
   router.post(
     `${BASE}/:ns/:name/trigger`,
-    workflowTriggerRateLimit(),
+    ...externalWorkflowTriggerAdmission,
     asyncHandler(async (req: Request, res: Response) => {
-      const caller = await requireExternalWorkflowCaller(req, res)
+      const caller = requireBoundExternalWorkflowCaller(req, res)
       if (!caller) return
 
       const { ns, name } = req.params
@@ -31,6 +36,18 @@ export function createExternalWorkflowTriggerRoutes(gateway: K8sGateway): Router
       const idempotencyKey = String(req.headers['idempotency-key'] || '').trim()
 
       try {
+        const authorityInput = {
+          req,
+          caller,
+          operationId: 'workflow.trigger',
+          resourceType: 'workflow_recipe',
+          resourceLogicalId: `${ns}/${name}`,
+          target: Object.freeze({ recipeNamespace: ns, recipeName: name }),
+          gateway,
+        } as const
+        // One authority checkpoint per request (WF-10/15); the insert
+        // transaction then re-checks only the bound rows.
+        const authority = await requireWorkflowActionAuthority(authorityInput)
         const result = await triggerWorkflow({
           gateway,
           caller,
@@ -39,6 +56,9 @@ export function createExternalWorkflowTriggerRoutes(gateway: K8sGateway): Router
           body,
           idempotencyKey,
           correlationId: req.correlationId,
+          authority,
+          validateCurrentInTransaction: (db, boundAuthority) =>
+            requireCurrentWorkflowTriggerAuthority({ db, authority: boundAuthority }),
         })
 
         if (result.kind === 'approval') {
@@ -79,6 +99,10 @@ export function createExternalWorkflowTriggerRoutes(gateway: K8sGateway): Router
 
         res.status(created ? 201 : 200).json(mapDbRun(row))
       } catch (err) {
+        if (err instanceof WorkflowAuthorityError) {
+          res.status(err.status).json({ error: err.code })
+          return
+        }
         if (err instanceof WorkflowTriggerHttpError) {
           res.status(err.status).json(err.body)
           return

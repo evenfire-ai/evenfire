@@ -2,7 +2,10 @@
  * Configuration settings loaded from environment variables.
  */
 import { DEFAULT_ALLOWED_PLUGIN_IMAGE_PREFIXES } from '@clerum/image-policy'
+import { NETPOL_PASS_OVERRUN_WARN_MS } from './constants'
 import { parseK8sApiCidrs, parseNodeLocalDnsCidr } from './k8sApiCidrs'
+import { kubernetesQuantitiesEqual } from './kubernetesQuantity'
+import { hccLogger } from './logger'
 import { ContextCRD, McpServerCRD } from './types'
 
 export const DEFAULT_EGRESS_PROXY_IMAGE = 'clerum/nginx-egress-proxy:0.1.0'
@@ -28,6 +31,10 @@ export interface Config {
 
   // Kubernetes namespace where rpc-proxy runs (for L2 egress NetworkPolicy generation)
   rpcProxyNamespace: string
+
+  // Protocol implemented by the Host image HCC reconciles. Production
+  // rollback sets legacy-headers before Proxy rollback.
+  hostRpcProxyEdgeProtocol: 'legacy-headers' | 'dedicated-header-v1'
 
   // Kubernetes namespace where per-Host channel-reader Deployments live
   channelsNamespace: string
@@ -104,7 +111,8 @@ export interface Config {
   hostPort: number
   hostConfigMapName: string
   hostServiceAccountName: string
-  hostWorkspaceStorageClassName: string
+  // Unset: the PVC omits storageClassName and the cluster default class applies.
+  hostWorkspaceStorageClassName: string | undefined
   hostWorkspaceStorageSize: string
   hostWorkspacePath: string
   hostResources: {
@@ -201,6 +209,22 @@ export interface Config {
   // convergence path. Watches keep their independent long-lived lifecycle.
   hostK8sRequestTimeoutMs: number
 
+  // Per-request deadline for finite Kubernetes calls made by the NetworkPolicy,
+  // McpServer runtime and binding reconcilers and by the watcher's shared
+  // McpServer/Context and Secret clients. Their work shares the keyed effect
+  // queues with the authoritative NetworkPolicy pass, so one request that never
+  // settles would hold that pass forever (#1338). Host work, including the Host
+  // convergence queued on the Context identity queue and the watcher's Host
+  // client, uses hostK8sRequestTimeoutMs instead. Watches keep their
+  // independent long-lived lifecycle.
+  k8sRequestTimeoutMs: number
+
+  // Hard bound for one NetworkPolicy convergence pass. A pass that exceeds it
+  // is logged with its phase and pending effect and the process exits so the
+  // container restarts; a pass that never settles otherwise blocks every later
+  // pass and keeps the provider inventory non-authoritative (#1338).
+  netPolPassHardLimitMs: number
+
   // Bounded cross-Host concurrency for a full/lifecycle Host fleet pass. Urgent
   // per-Host events (ADDED/MODIFIED/DELETED/wake) are admitted outside this
   // budget. Integer 1..8, default 2 (see parseHostFullReconcileConcurrency).
@@ -287,6 +311,22 @@ function getEnv(key: string, defaultValue?: string): string | undefined {
   return process.env[key] ?? defaultValue
 }
 
+/**
+ * A Host resource quantity is read on every reconcile. An empty or invalid
+ * value used to pass config load and throw only when a Host was reconciled.
+ */
+function requireQuantity(name: string, value: string): string {
+  try {
+    kubernetesQuantitiesEqual(value, value)
+  } catch (error) {
+    if (error instanceof Error && error.message === 'Invalid Kubernetes quantity') {
+      throw new Error(`${name} must be a Kubernetes quantity, got '${value}'`)
+    }
+    throw error
+  }
+  return value
+}
+
 function getEnvInt(key: string, defaultValue: number): number {
   const value = process.env[key]
   if (!value) return defaultValue
@@ -317,11 +357,10 @@ function requireCanonicalNonNegativeEnvInt(key: string, defaultValue: number): n
 }
 
 export function parseExternalEgressDnsTimeoutMs(raw: string | undefined): number {
-  if (raw === undefined || raw.trim() === '') return 5_000
-  const parsed = Number(raw)
+  const parsed = plainPositiveIntegerOrDefault(raw, 5_000)
   if (!Number.isSafeInteger(parsed) || parsed <= 0 || parsed > 2_147_483_647) {
     throw new Error(
-      `HCC_EXTERNAL_EGRESS_DNS_TIMEOUT_MS must be a positive integer no greater than 2147483647, got '${raw}'`
+      `HCC_EXTERNAL_EGRESS_DNS_TIMEOUT_MS must be a positive integer no greater than 2147483647, in plain digits, got '${raw}'`
     )
   }
   return parsed
@@ -349,45 +388,102 @@ function getExternalEgressEnvInt(key: string, defaultValue: number): number {
 
 /**
  * CONTEXT_MAPPER_HEARTBEAT_POLL_MS — cadence of HCC's control-api heartbeat
- * poll. Fails config load loudly on a non-positive-integer value: a silent
- * default over garbage would hide a typo'd cadence in production.
+ * poll. Unset or "" means the default; anything else must be plain digits and
+ * at most MAX_TIMER_DELAY_MS, the largest delay setTimeout holds.
+ * Fails config load loudly on any other value: a silent default over garbage
+ * would hide a typo'd cadence in production, and a clamped value would make
+ * the poll fire continuously.
  */
 export function parseHeartbeatPollMs(raw: string | undefined): number {
-  if (raw === undefined || raw.trim() === '') return 10_000
-  const parsed = Number(raw)
-  if (!Number.isInteger(parsed) || parsed <= 0) {
+  const parsed = plainPositiveIntegerOrDefault(raw, 10_000)
+  if (!Number.isSafeInteger(parsed) || parsed <= 0 || parsed > MAX_TIMER_DELAY_MS) {
     throw new Error(
-      `CONTEXT_MAPPER_HEARTBEAT_POLL_MS must be a positive integer (milliseconds), got '${raw}'`
+      `CONTEXT_MAPPER_HEARTBEAT_POLL_MS must be a positive integer of at most ${MAX_TIMER_DELAY_MS} milliseconds in plain digits, got '${raw}'`
     )
   }
   return parsed
 }
 
+// Node clamps a larger setTimeout delay to 1 ms, which would fire a deadline
+// or a hard limit immediately instead of never.
+const MAX_TIMER_DELAY_MS = 2_147_483_647
+
+// Unset or "" means "not configured". Anything else must be plain decimal
+// digits: Number() also reads '3e4', '0x7530', '+30000', '30000.0' and a value
+// with surrounding white space, which the range checks cannot see.
+function plainPositiveIntegerOrDefault(raw: string | undefined, defaultValue: number): number {
+  if (raw === undefined || raw === '') return defaultValue
+  return /^[1-9]\d*$/.test(raw) ? Number(raw) : Number.NaN
+}
+
 export function parseHostK8sRequestTimeoutMs(raw: string | undefined): number {
-  if (raw === undefined) return 30_000
-  const parsed = Number(raw)
-  if (!Number.isSafeInteger(parsed) || parsed <= 0) {
+  const parsed = plainPositiveIntegerOrDefault(raw, 30_000)
+  if (!Number.isSafeInteger(parsed) || parsed <= 0 || parsed > MAX_TIMER_DELAY_MS) {
     throw new Error(
-      `HCC_HOST_K8S_REQUEST_TIMEOUT_MS must be a positive integer (milliseconds), got '${raw}'`
+      `HCC_HOST_K8S_REQUEST_TIMEOUT_MS must be a positive integer of at most ${MAX_TIMER_DELAY_MS} milliseconds in plain digits, got '${raw}'`
+    )
+  }
+  return parsed
+}
+
+export function parseK8sRequestTimeoutMs(raw: string | undefined): number {
+  const parsed = plainPositiveIntegerOrDefault(raw, 30_000)
+  if (!Number.isSafeInteger(parsed) || parsed <= 0 || parsed > MAX_TIMER_DELAY_MS) {
+    throw new Error(
+      `HCC_K8S_REQUEST_TIMEOUT_MS must be a positive integer of at most ${MAX_TIMER_DELAY_MS} milliseconds in plain digits, got '${raw}'`
+    )
+  }
+  return parsed
+}
+
+export function parseNetPolPassHardLimitMs(raw: string | undefined): number {
+  const parsed = plainPositiveIntegerOrDefault(raw, 30 * 60_000)
+  if (
+    !Number.isSafeInteger(parsed) ||
+    parsed <= NETPOL_PASS_OVERRUN_WARN_MS ||
+    parsed > MAX_TIMER_DELAY_MS
+  ) {
+    throw new Error(
+      `HCC_NETPOL_PASS_HARD_LIMIT_MS must be an integer number of milliseconds above the ${NETPOL_PASS_OVERRUN_WARN_MS}ms overrun warning and at most ${MAX_TIMER_DELAY_MS}, in plain digits, got '${raw}'`
     )
   }
   return parsed
 }
 
 /**
+ * A request timeout at or above the pass hard limit can never fail the pass
+ * before the hard limit exits the process, so this refuses it at startup. It
+ * does not guarantee the converse: a request that starts late in a pass can
+ * still be running when the hard limit fires. Both deadlines can hold the pass:
+ * Host convergence queued on a Context identity uses the Host deadline.
+ */
+export function assertRequestTimeoutsBelowPassHardLimit(
+  timeouts: { name: string; valueMs: number }[],
+  netPolPassHardLimitMs: number
+): void {
+  for (const { name, valueMs } of timeouts) {
+    if (valueMs >= netPolPassHardLimitMs) {
+      throw new Error(
+        `${name} (${valueMs}ms) must be below HCC_NETPOL_PASS_HARD_LIMIT_MS (${netPolPassHardLimitMs}ms): a request that runs to its deadline would otherwise hold the pass to the hard limit and exit the process instead of failing the pass`
+      )
+    }
+  }
+}
+
+/**
  * HCC_HOST_FULL_RECONCILE_CONCURRENCY — bounded cross-Host concurrency for a
  * full/lifecycle Host fleet pass. Urgent per-Host events are admitted OUTSIDE
  * this budget, so a low default optimizes for Kubernetes API stability rather
- * than convergence speed. Integer 1..8 (1 = diagnostic serial mode), default 2.
+ * than convergence speed. Integer 1..8 (1 = diagnostic serial mode), default 2;
+ * unset or "" means the default, anything else must be plain digits.
  * Fails config load loudly on garbage: a silent default over a typo'd value
  * would mask an operator's intended concurrency in production.
  */
 export function parseHostFullReconcileConcurrency(raw: string | undefined): number {
-  if (raw === undefined || raw.trim() === '') return 2
-  const parsed = Number(raw)
-  if (!Number.isInteger(parsed) || parsed < 1 || parsed > 8) {
+  const parsed = plainPositiveIntegerOrDefault(raw, 2)
+  if (!Number.isSafeInteger(parsed) || parsed < 1 || parsed > 8) {
     throw new Error(
-      `HCC_HOST_FULL_RECONCILE_CONCURRENCY must be an integer from 1 through 8, got '${raw}'`
+      `HCC_HOST_FULL_RECONCILE_CONCURRENCY must be an integer from 1 through 8 in plain digits, got '${raw}'`
     )
   }
   return parsed
@@ -436,13 +532,19 @@ function parseDevMcpServers(): McpServerCRD[] {
 
   try {
     const parsed = JSON.parse(serversJson) as McpServerCRD[]
-    console.log(`[Config] Parsed ${parsed.length} dev MCP server(s) from CLERUM_MCP_SERVERS`)
+    hccLogger.info(`[Config] Parsed ${parsed.length} dev MCP server(s) from CLERUM_MCP_SERVERS`)
     for (const server of parsed) {
-      console.log(`[Config]   - ${server.name}: ${server.spec.transport?.url || 'no url'}`)
+      // The URL itself is not logged (repository logging standard).
+      hccLogger.info(`[Config]   - ${server.name}`, {
+        hasUrl: Boolean(server.spec.transport?.url),
+      })
     }
     return parsed
   } catch (error) {
-    console.error('[Config] Failed to parse CLERUM_MCP_SERVERS:', error)
+    // A JSON.parse message can quote the input, so only the error's name is logged.
+    hccLogger.error('[Config] Failed to parse CLERUM_MCP_SERVERS:', {
+      errorName: error instanceof Error ? error.name : typeof error,
+    })
     return []
   }
 }
@@ -459,13 +561,16 @@ function parseDevContexts(): ContextCRD[] {
 
   try {
     const parsed = JSON.parse(contextsJson) as ContextCRD[]
-    console.log(`[Config] Parsed ${parsed.length} dev Context(s) from CLERUM_CONTEXTS`)
+    hccLogger.info(`[Config] Parsed ${parsed.length} dev Context(s) from CLERUM_CONTEXTS`)
     for (const ctx of parsed) {
-      console.log(`[Config]   - ${ctx.name}: mcpServers=[${ctx.spec.mcpServers.join(', ')}]`)
+      hccLogger.info(`[Config]   - ${ctx.name}: mcpServers=[${ctx.spec.mcpServers.join(', ')}]`)
     }
     return parsed
   } catch (error) {
-    console.error('[Config] Failed to parse CLERUM_CONTEXTS:', error)
+    // A JSON.parse message can quote the input, so only the error's name is logged.
+    hccLogger.error('[Config] Failed to parse CLERUM_CONTEXTS:', {
+      errorName: error instanceof Error ? error.name : typeof error,
+    })
     return []
   }
 }
@@ -485,11 +590,15 @@ function parseDevAuthTokens(): Map<string, string> {
     const tokens = new Map<string, string>()
     for (const [name, token] of Object.entries(parsed)) {
       tokens.set(name, token)
-      console.log(`[Config]   - Auth token configured for: ${name}`)
+      hccLogger.info(`[Config]   - Auth token configured for: ${name}`)
     }
     return tokens
   } catch (error) {
-    console.error('[Config] Failed to parse CLERUM_MCP_AUTH:', error)
+    // A JSON.parse message can quote the input, which holds tokens: only the
+    // error's name is logged.
+    hccLogger.error('[Config] Failed to parse CLERUM_MCP_AUTH:', {
+      errorName: error instanceof Error ? error.name : typeof error,
+    })
     return new Map()
   }
 }
@@ -579,6 +688,19 @@ export function validateExternalEgressResyncInvariant(cfg: {
   }
 }
 
+const hostK8sRequestTimeoutMs = parseHostK8sRequestTimeoutMs(
+  getEnv('HCC_HOST_K8S_REQUEST_TIMEOUT_MS')
+)
+const k8sRequestTimeoutMs = parseK8sRequestTimeoutMs(getEnv('HCC_K8S_REQUEST_TIMEOUT_MS'))
+const netPolPassHardLimitMs = parseNetPolPassHardLimitMs(getEnv('HCC_NETPOL_PASS_HARD_LIMIT_MS'))
+assertRequestTimeoutsBelowPassHardLimit(
+  [
+    { name: 'HCC_K8S_REQUEST_TIMEOUT_MS', valueMs: k8sRequestTimeoutMs },
+    { name: 'HCC_HOST_K8S_REQUEST_TIMEOUT_MS', valueMs: hostK8sRequestTimeoutMs },
+  ],
+  netPolPassHardLimitMs
+)
+
 export const config: Config = {
   devMode,
 
@@ -600,6 +722,15 @@ export const config: Config = {
 
   // rpc-proxy namespace
   rpcProxyNamespace: getEnv('CONTEXT_MAPPER_RPC_PROXY_NAMESPACE', 'rpc-proxy')!,
+  hostRpcProxyEdgeProtocol: (() => {
+    const protocol = getEnv('CONTEXT_MAPPER_HOST_RPC_PROXY_EDGE_PROTOCOL', 'legacy-headers')
+    if (protocol !== 'legacy-headers' && protocol !== 'dedicated-header-v1') {
+      throw new Error(
+        'CONTEXT_MAPPER_HOST_RPC_PROXY_EDGE_PROTOCOL must be legacy-headers or dedicated-header-v1'
+      )
+    }
+    return protocol
+  })(),
 
   // Per-Host channel-reader Deployments namespace
   channelsNamespace: getEnv('CONTEXT_MAPPER_CHANNELS_NAMESPACE', 'channels')!,
@@ -653,9 +784,15 @@ export const config: Config = {
   // (deploy/base/llm-hooks/networkpolicies.yaml: deny-all ingress + egress),
   // with per-pod-key ingress and scoped CoreDNS emitted by LlmHookReconciler
   // only for hooks that declare egressBindings.
+  //
+  // mcp-host is not listed either: it keeps static policies
+  // (deploy/base/mcp-host/networkpolicies.yaml) under the names HCC would
+  // write; they carry no HCC ownership label, so listing mcp-host makes HCC's
+  // startup NetworkPolicy pass fail on conflicting ownership. The default
+  // equals the deploy/base value.
   runtimeNamespaces: getEnv(
     'CONTEXT_MAPPER_RUNTIME_NAMESPACES',
-    'mcp-server,mcp-host,sandbox-recipes,rpc-proxy'
+    'mcp-server,sandbox-recipes,rpc-proxy,sandbox-ui'
   )!.split(','),
 
   // DNS infrastructure CIDR for GKE NodeLocal DNSCache / kube-dns. Empty
@@ -668,8 +805,9 @@ export const config: Config = {
   // allow-k8s-api. Use this for namespaces whose pods are not K8s clients
   // and don't consume the HCC discovery API (e.g. third-party UI workloads
   // that only need to serve HTTP back to a single ingress source).
-  // Empty by default → all runtime namespaces get the full infra set.
-  minimalInfraNamespaces: getEnv('CONTEXT_MAPPER_MINIMAL_INFRA_NAMESPACES', '')!
+  // Defaults to sandbox-ui, matching deploy/base. Set "" to give every runtime
+  // namespace the full infra set.
+  minimalInfraNamespaces: getEnv('CONTEXT_MAPPER_MINIMAL_INFRA_NAMESPACES', 'sandbox-ui')!
     .split(',')
     .map(s => s.trim())
     .filter(s => s.length > 0),
@@ -693,36 +831,42 @@ export const config: Config = {
     'us-central1-docker.pkg.dev/your-gcp-project/clerum/mcp-host:0.6.0'
   )!,
   hostImagePullPolicy: getEnv('CONTEXT_MAPPER_HOST_IMAGE_PULL_POLICY', 'Always') as
-    | 'Always'
-    | 'IfNotPresent'
-    | 'Never',
+    'Always' | 'IfNotPresent' | 'Never',
   statelessImagePullPolicy: getEnv('CONTEXT_MAPPER_STATELESS_IMAGE_PULL_POLICY', '') as
-    | ''
-    | 'Always'
-    | 'IfNotPresent'
-    | 'Never',
+    '' | 'Always' | 'IfNotPresent' | 'Never',
   mcpServerImagePullPolicy: getEnv('CONTEXT_MAPPER_MCPSERVER_IMAGE_PULL_POLICY', 'IfNotPresent') as
-    | 'Always'
-    | 'IfNotPresent'
-    | 'Never',
-  hostImagePullSecretName: getEnv('CONTEXT_MAPPER_HOST_IMAGE_PULL_SECRET', 'clerum')!,
+    'Always' | 'IfNotPresent' | 'Never',
+  hostImagePullSecretName: getEnv('CONTEXT_MAPPER_HOST_IMAGE_PULL_SECRET', '')!,
   hostPort: getEnvInt('CONTEXT_MAPPER_HOST_PORT', 8080),
   hostConfigMapName: getEnv('CONTEXT_MAPPER_HOST_CONFIGMAP_NAME', 'mcp-host-config')!,
   hostServiceAccountName: getEnv('CONTEXT_MAPPER_HOST_SERVICE_ACCOUNT', 'mcp-host')!,
-  hostWorkspaceStorageClassName: getEnv(
-    'CONTEXT_MAPPER_HOST_WORKSPACE_STORAGE_CLASS',
-    'do-block-storage-retain'
-  )!,
+  hostWorkspaceStorageClassName: getEnv('CONTEXT_MAPPER_HOST_WORKSPACE_STORAGE_CLASS'),
   hostWorkspaceStorageSize: getEnv('CONTEXT_MAPPER_HOST_WORKSPACE_SIZE', '10Gi')!,
   hostWorkspacePath: getEnv('CONTEXT_MAPPER_HOST_WORKSPACE_PATH', '/workspace')!,
   hostResources: {
     requests: {
-      memory: getEnv('CONTEXT_MAPPER_HOST_RESOURCES_REQUEST_MEMORY', '128Mi')!,
-      cpu: getEnv('CONTEXT_MAPPER_HOST_RESOURCES_REQUEST_CPU', '100m')!,
+      memory: requireQuantity(
+        'CONTEXT_MAPPER_HOST_RESOURCES_REQUEST_MEMORY',
+        getEnv('CONTEXT_MAPPER_HOST_RESOURCES_REQUEST_MEMORY', '128Mi')!
+      ),
+      cpu: requireQuantity(
+        'CONTEXT_MAPPER_HOST_RESOURCES_REQUEST_CPU',
+        getEnv('CONTEXT_MAPPER_HOST_RESOURCES_REQUEST_CPU', '100m')!
+      ),
     },
     limits: {
-      memory: getEnv('CONTEXT_MAPPER_HOST_RESOURCES_LIMIT_MEMORY', '512Mi')!,
-      cpu: getEnv('CONTEXT_MAPPER_HOST_RESOURCES_LIMIT_CPU', '500m')!,
+      // 2Gi leaves mcp-host's document reader room beside the Host's working
+      // set (documentRead/MEMORY_MODEL.md); at 512Mi every read was refused.
+      // v0.12.0 and v0.12.1 still default this to 512Mi. The request stays
+      // 128Mi, so the limit/request ratio is 16 rather than the old 4.
+      memory: requireQuantity(
+        'CONTEXT_MAPPER_HOST_RESOURCES_LIMIT_MEMORY',
+        getEnv('CONTEXT_MAPPER_HOST_RESOURCES_LIMIT_MEMORY', '2Gi')!
+      ),
+      cpu: requireQuantity(
+        'CONTEXT_MAPPER_HOST_RESOURCES_LIMIT_CPU',
+        getEnv('CONTEXT_MAPPER_HOST_RESOURCES_LIMIT_CPU', '500m')!
+      ),
     },
   },
 
@@ -731,12 +875,24 @@ export const config: Config = {
   desktopPort: getEnvInt('CONTEXT_MAPPER_DESKTOP_PORT', 3000),
   desktopResources: {
     requests: {
-      memory: getEnv('CONTEXT_MAPPER_DESKTOP_RESOURCES_REQUEST_MEMORY', '256Mi')!,
-      cpu: getEnv('CONTEXT_MAPPER_DESKTOP_RESOURCES_REQUEST_CPU', '250m')!,
+      memory: requireQuantity(
+        'CONTEXT_MAPPER_DESKTOP_RESOURCES_REQUEST_MEMORY',
+        getEnv('CONTEXT_MAPPER_DESKTOP_RESOURCES_REQUEST_MEMORY', '256Mi')!
+      ),
+      cpu: requireQuantity(
+        'CONTEXT_MAPPER_DESKTOP_RESOURCES_REQUEST_CPU',
+        getEnv('CONTEXT_MAPPER_DESKTOP_RESOURCES_REQUEST_CPU', '250m')!
+      ),
     },
     limits: {
-      memory: getEnv('CONTEXT_MAPPER_DESKTOP_RESOURCES_LIMIT_MEMORY', '4Gi')!,
-      cpu: getEnv('CONTEXT_MAPPER_DESKTOP_RESOURCES_LIMIT_CPU', '1')!,
+      memory: requireQuantity(
+        'CONTEXT_MAPPER_DESKTOP_RESOURCES_LIMIT_MEMORY',
+        getEnv('CONTEXT_MAPPER_DESKTOP_RESOURCES_LIMIT_MEMORY', '4Gi')!
+      ),
+      cpu: requireQuantity(
+        'CONTEXT_MAPPER_DESKTOP_RESOURCES_LIMIT_CPU',
+        getEnv('CONTEXT_MAPPER_DESKTOP_RESOURCES_LIMIT_CPU', '1')!
+      ),
     },
   },
 
@@ -749,10 +905,8 @@ export const config: Config = {
     'us-central1-docker.pkg.dev/your-gcp-project/clerum/workspace-files-controller:0.1.0'
   )!,
   wfcImagePullPolicy: getEnv('CONTEXT_MAPPER_WFC_IMAGE_PULL_POLICY', 'IfNotPresent') as
-    | 'Always'
-    | 'IfNotPresent'
-    | 'Never',
-  wfcImagePullSecretName: getEnv('CONTEXT_MAPPER_WFC_IMAGE_PULL_SECRET', 'clerum')!,
+    'Always' | 'IfNotPresent' | 'Never',
+  wfcImagePullSecretName: getEnv('CONTEXT_MAPPER_WFC_IMAGE_PULL_SECRET', '')!,
   wfcPort: getEnvInt('CONTEXT_MAPPER_WFC_PORT', 8086),
   wfcInitImage: getEnv('CONTEXT_MAPPER_WFC_INIT_IMAGE', 'busybox:1.36')!,
   wfcResources: {
@@ -832,7 +986,9 @@ export const config: Config = {
 
   // Every finite Kubernetes request that can hold Host convergence gets its
   // own deadline. Watch streams are intentionally excluded.
-  hostK8sRequestTimeoutMs: parseHostK8sRequestTimeoutMs(getEnv('HCC_HOST_K8S_REQUEST_TIMEOUT_MS')),
+  hostK8sRequestTimeoutMs,
+  k8sRequestTimeoutMs,
+  netPolPassHardLimitMs,
   hostFullReconcileConcurrency: parseHostFullReconcileConcurrency(
     getEnv('HCC_HOST_FULL_RECONCILE_CONCURRENCY')
   ),
@@ -857,22 +1013,24 @@ export const config: Config = {
   runtimeTokenRotateBeforeSec: getEnvInt('CONTEXT_MAPPER_RUNTIME_TOKEN_ROTATE_BEFORE_S', 86_400),
 
   // Periodic external-egress DNS resync. Lowered from the legacy 5 min to 60s so
-  // it sits below the 300s overlap window: accumulated IPs are refreshed before
-  // they expire, closing the #299 rotation gap. 0 disables (reintroduces the
-  // stale-snapshot risk; only for operators who explicitly opt out).
+  // it sits at or below half the overlap window (default 3600s): accumulated IPs
+  // are refreshed before they expire, closing the #299 rotation gap. 0 disables
+  // (reintroduces the stale-snapshot risk; only for operators who explicitly
+  // opt out).
   externalEgressResyncIntervalSec: getExternalEgressEnvInt('HCC_EXTERNAL_EGRESS_RESYNC_SEC', 60),
   externalEgressDnsResolveTimeoutMs: parseExternalEgressDnsTimeoutMs(
     getEnv('HCC_EXTERNAL_EGRESS_DNS_TIMEOUT_MS')
   ),
-  externalEgressOverlapSec: getExternalEgressEnvInt('HCC_EXTERNAL_EGRESS_OVERLAP_SEC', 300),
+  externalEgressOverlapSec: getExternalEgressEnvInt('HCC_EXTERNAL_EGRESS_OVERLAP_SEC', 3600),
   externalEgressRefreshFloorSec: getExternalEgressEnvInt(
     'HCC_EXTERNAL_EGRESS_REFRESH_FLOOR_SEC',
     5
   ),
   externalEgressMaxEntries: getExternalEgressEnvInt('HCC_EXTERNAL_EGRESS_MAX_ENTRIES', 128),
 
-  // Plugin image-host allowlist (Phase 2.3). Permissive default = current
-  // fleet hosts + registry.evenfire.ai; enforce defaults to false (audit mode).
+  // Plugin image-host allowlist (Phase 2.3). Default from @clerum/image-policy:
+  // the deploy/base list plus registry.evenfire.ai/; enforce defaults to false
+  // (audit mode).
   allowedPluginImagePrefixes: getEnv(
     'CONTEXT_MAPPER_ALLOWED_IMAGE_PREFIXES',
     [...DEFAULT_ALLOWED_PLUGIN_IMAGE_PREFIXES].join(',')

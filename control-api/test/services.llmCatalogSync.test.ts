@@ -118,8 +118,7 @@ const CALL_FOR = (calls: Array<{ sql: string; params: unknown[] }>, re: RegExp) 
 async function configMapWriteFailures(phase: string): Promise<number> {
   const metric = registry.getSingleMetric('clerum_llm_allowlist_configmap_write_failures_total')
   const collected = (await metric?.get()) as
-    | { values: Array<{ labels: Record<string, unknown>; value: number }> }
-    | undefined
+    { values: Array<{ labels: Record<string, unknown>; value: number }> } | undefined
   return collected?.values.find(v => v.labels.phase === phase)?.value ?? 0
 }
 
@@ -324,7 +323,10 @@ describe('syncDiscoveredModels — source-guarded reconciliation', () => {
     const sql = updates[0].sql
     expect(sql).toMatch(/COALESCE\(t\.context_window_tokens/)
     expect(sql).toMatch(/COALESCE\(t\.display_name/)
-    expect(sql).toMatch(/stale = false/)
+    // `stale` is cleared only by a live run, and never on a row the prune disabled.
+    expect(sql).toMatch(
+      /stale = CASE\s+WHEN NOT \$6::boolean THEN t\.stale\s+WHEN t\.auto_disabled_at IS NOT NULL THEN t\.stale\s+ELSE false\s+END/
+    )
     // The serialized columns are CASE-guarded to disabled rows only, so an
     // ENABLED discovery row (already in the CM) is never mutated → no CM drift.
     expect(sql).toMatch(/CASE\s+WHEN t\.enabled THEN t\.context_window_tokens/)

@@ -1,6 +1,6 @@
 import React from 'react'
 import { createPortal } from 'react-dom'
-import { Button, Flex } from 'antd'
+import { joinClasses } from '@lib/classNames'
 import type {
   TitlebarActionsPortalProps,
   WindowControlAction,
@@ -30,6 +30,10 @@ function controlLabel(action: WindowControlAction, state: WindowControlsState): 
   return state.fullscreen || state.maximized ? 'Restore window' : 'Maximize window'
 }
 
+function controlClassName(action: WindowControlAction): string {
+  return joinClasses('window-control-button', `window-control-button--${action}`)
+}
+
 function getWindowControlsApi() {
   return window.clerum?.window
 }
@@ -41,7 +45,8 @@ function targetOwnsPointerGesture(target: EventTarget | null): boolean {
       [
         '.window-titlebar__controls',
         '.window-titlebar__leading',
-        '[data-titlebar-pointer-owner]',
+        '.global-search',
+        '.notification-bell-wrapper',
         'button',
         'a',
         'input',
@@ -107,45 +112,45 @@ export function WindowTitleBar({ actions, actionsRef, leadingRef }: WindowTitleB
   }, [])
 
   return (
-    <Flex
-      component="header"
-      align="center"
+    <header
       className={`window-titlebar window-titlebar--platform-${platform}`}
       data-platform={platform}
       onDoubleClick={handleTitlebarDoubleClick}
     >
-      <Flex
-        className="window-titlebar__controls"
-        align="center"
-        role="group"
-        aria-label="Window controls"
-      >
+      <div className="window-titlebar__controls" role="group" aria-label="Window controls">
         {controlOrder.map(action => (
-          <Button
+          <button
             key={action}
+            type="button"
             aria-label={controlLabel(action, controlsState)}
-            className={`window-control-button window-control-button--${action}`}
-            htmlType="button"
+            className={controlClassName(action)}
             onClick={() => runControl(action)}
-            size="small"
-            type="text"
           >
             <span
               aria-hidden="true"
-              className={`window-control-icon window-control-icon--${action}${
-                action === 'toggleMaximize' && (controlsState.fullscreen || controlsState.maximized)
-                  ? ' window-control-icon--restore'
-                  : ''
-              }`}
+              className={joinClasses(
+                'window-control-icon',
+                `window-control-icon--${action}`,
+                action === 'toggleMaximize' &&
+                  (controlsState.fullscreen || controlsState.maximized) &&
+                  'window-control-icon--restore'
+              )}
             />
-          </Button>
+          </button>
         ))}
-      </Flex>
-      <Flex className="window-titlebar__leading" ref={leadingRef} />
-      <Flex className="window-titlebar__actions" ref={actionsRef} align="center" justify="end">
+      </div>
+      <div className="window-titlebar__actions" ref={actionsRef}>
         {actions}
-      </Flex>
-    </Flex>
+      </div>
+      {/* Keep the leading slot after the actions. Chromium resolves overlapping
+          app-region boxes in document order (last wins), and the actions box
+          inherits `drag` from the title bar while spanning almost the full
+          width. Rendered earlier, its drag band would re-cover the leading
+          buttons and the OS would treat their clicks as window drags. The cost
+          is DOM order: Tab and screen readers reach these buttons after the
+          search, drawer toggle and bell, even though they sit further left. */}
+      <div className="window-titlebar__leading" ref={leadingRef} />
+    </header>
   )
 }
 

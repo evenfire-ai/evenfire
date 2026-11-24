@@ -6,7 +6,31 @@ import {
 } from './boundedPgPool.js'
 import { config } from './config.js'
 import { SEEDED_ALLOWED_MODELS_LISTED_BY_CATALOG } from './data/llmCatalogLegacySeeds.js'
+import {
+  GOVERNED_TRACE_RETENTION_MIGRATION,
+  applyGovernedTraceRetention,
+} from './migrations/governedTraceRetention.js'
+import {
+  GOVERNED_TRACE_RETENTION_HARDENING_MIGRATION,
+  applyGovernedTraceRetentionHardening,
+} from './migrations/governedTraceRetentionHardening.js'
+import { migrationSessionBoundsSql } from './migrations/migrationExecutionPolicy.js'
+import {
+  LAST_DEV_MIGRATION_VERSION,
+  applyPendingPr1Migrations,
+} from './migrations/migrationRunner.js'
 import { rootLogger } from './observability/logger.js'
+import { OIDC_MEMBER_LINK_MIGRATION, applyOidcMemberLinkSchema } from './oidc/memberLinkSchema.js'
+import {
+  applyOidcProtocolAttemptBrowserBindingSchema,
+  applyOidcProtocolAttemptExpiryIndexMigration,
+  applyOidcProtocolAttemptSchema,
+} from './oidc/protocolAttemptStore.js'
+import { applyPr2ReadinessEvidenceSchema } from './services/access/pr2ReadinessEvidenceSchema.js'
+import {
+  applyUserAccessFoundationSchema,
+  backfillLegacyPasswordSecurityEpochs,
+} from './services/access/userAccessFoundationSchema.js'
 import { applyAdminSubscriptionRateLimitNamespace } from './services/adminSubscriptionRateLimitMigration.js'
 import {
   applyPasswordAdmissionSchema,
@@ -32,10 +56,20 @@ import {
   applyEntityChangeSchema,
 } from './services/entityChangeSchema.js'
 import {
+  applyGfsUploadAuthorityBindingSchema,
   applyGfsUploadCleanupSchema,
   applyGfsUploadFinalizingSchema,
   applyGfsUploadSessionSchema,
 } from './services/gfsUploadSchema.js'
+import {
+  applyGfsAuthzControlAdminsSchema,
+  applyGfsAuthzGrantsSchema,
+  applyGfsAuthzOperatorLinksSchema,
+  applyGfsAuthzSharesSchema,
+  applyGfsAuthzTeamMembersSchema,
+  applyGfsWatchSessionUsersSchema,
+} from './services/gfsWatch/authzChangedSchema.js'
+import { applyGfsResourceChangedSchema } from './services/gfsWatch/resourceChangedSchema.js'
 import {
   applyGrokCatalogModelsSchema,
   applyGrokSubscriptionConnectionSchema,
@@ -43,6 +77,10 @@ import {
   applyGrokSubscriptionTerminalConnectionKeySchema,
   applyLlmProviderAttemptsGrokBrokerSchema,
 } from './services/grokSubscriptionSchema.js'
+import {
+  applyLlmCatalogPruneColumnsSchema,
+  applyLlmCatalogPruneStateSchema,
+} from './services/llmCatalogPruneStateSchema.js'
 import {
   applyLlmProviderAttemptConnectionIdSchema,
   applyLlmProviderAttemptConnectionIntegritySchema,
@@ -91,8 +129,31 @@ export type DbTransactionClient = DbClient & {
   readonly [dbTransactionClientBrand]: 'transaction'
 }
 
+export type DbTransactionOptions = {
+  signal?: AbortSignal
+  onDatabaseFailure?: (error: unknown) => unknown
+  /** Called only after PostgreSQL acknowledges COMMIT. Must be synchronous and non-throwing. */
+  onCommitAcknowledged?: () => void
+  /** Called when COMMIT was sent but PostgreSQL did not acknowledge its outcome. */
+  onCommitOutcomeUnknown?: () => void
+}
+
+const UNKNOWN_COMMIT_OUTCOME_SQLSTATES = new Set(['08007', '40003'])
+
+function isDefinitivePostgresCommitErrorResponse(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false
+  const response = error as { name?: unknown; code?: unknown; severity?: unknown }
+  return (
+    response.name === 'error' &&
+    typeof response.code === 'string' &&
+    /^[0-9A-Z]{5}$/.test(response.code) &&
+    response.severity === 'ERROR' &&
+    !UNKNOWN_COMMIT_OUTCOME_SQLSTATES.has(response.code)
+  )
+}
+
 type DbSessionClient = DbClient & {
-  release: () => void
+  release: (destroy?: boolean | Error) => void
 }
 
 type DbConnector = {
@@ -100,6 +161,7 @@ type DbConnector = {
 }
 
 const INIT_DB_LOCK_KEY_SQL = "hashtext('control-api-init-db-v1')::bigint"
+const migrationLogger = rootLogger.child({ module: 'database-migration' })
 const PASSWORD_SUCCESS_ADMISSION_MIGRATION = '0130_password_login_success_admission'
 
 type DbMigration = {
@@ -107,6 +169,8 @@ type DbMigration = {
   // Equivalent names used before a branch merge renumbered the same migration body.
   legacyVersions?: readonly string[]
   apply: (db: DbClient) => Promise<void>
+  // Extra attempts when the transaction loses a lock wait (runner versions only).
+  lockRetries?: number
 }
 
 export type { BoundedPoolBudget, PoolConstructor } from './boundedPgPool.js'
@@ -3141,6 +3205,223 @@ async function applyControlAdminSessionVersionDefaultSchema(db: DbClient): Promi
   `)
 }
 
+async function applyWorkflowAuthorityBindingsSchema(db: DbClient): Promise<void> {
+  await db.query(`
+    CREATE TABLE IF NOT EXISTS workflow_authority_bindings (
+      id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+      binding_kind TEXT NOT NULL CHECK (binding_kind IN (
+        'trigger', 'approval_decision', 'approval_consume', 'run_management',
+        'artifact_delete'
+      )),
+      entity_type TEXT NOT NULL CHECK (entity_type IN (
+        'workflow_trigger', 'workflow_run', 'workflow_approval', 'workflow_artifact'
+      )),
+      entity_id TEXT NOT NULL CHECK (
+        NULLIF(BTRIM(entity_id), '') IS NOT NULL AND char_length(entity_id) <= 1024
+      ),
+      binding_version SMALLINT NOT NULL CHECK (binding_version = 2),
+      binding_hash TEXT NOT NULL CHECK (binding_hash ~ '^[0-9a-f]{64}$'),
+      parent_binding_id UUID NULL REFERENCES workflow_authority_bindings(id) ON DELETE RESTRICT,
+      transition_id TEXT NULL CHECK (
+        transition_id IS NULL OR transition_id = 'workflow.approval.decide->workflow.approval.consume'
+      ),
+      user_id UUID NOT NULL,
+      session_id UUID NOT NULL,
+      session_version INTEGER NOT NULL CHECK (session_version >= 1),
+      delegation_jti UUID NOT NULL,
+      operation_id TEXT NOT NULL,
+      resource JSONB NOT NULL CHECK (jsonb_typeof(resource) = 'object'),
+      target JSONB NULL CHECK (target IS NULL OR jsonb_typeof(target) = 'object'),
+      target_hash TEXT NOT NULL,
+      access_path_id TEXT NOT NULL,
+      authorization_revision TEXT NOT NULL,
+      path_kind TEXT NOT NULL CHECK (path_kind IN ('direct', 'team')),
+      effective_team_id UUID NULL,
+      behavior_binding_hash TEXT NOT NULL,
+      source_issued_at TIMESTAMPTZ NOT NULL,
+      source_expires_at TIMESTAMPTZ NOT NULL,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      CHECK (source_expires_at > source_issued_at),
+      CHECK (
+        (path_kind = 'direct' AND effective_team_id IS NULL)
+        OR (path_kind = 'team' AND effective_team_id IS NOT NULL)
+      ),
+      CHECK (
+        (parent_binding_id IS NULL AND transition_id IS NULL)
+        OR (
+          parent_binding_id IS NOT NULL
+          AND transition_id = 'workflow.approval.decide->workflow.approval.consume'
+          AND binding_kind = 'approval_consume'
+          AND entity_type = 'workflow_approval'
+          AND operation_id = 'workflow.approval.consume'
+        )
+      ),
+      UNIQUE (binding_kind, entity_type, entity_id, binding_hash)
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS workflow_authority_bindings_delegation_kind_unique
+      ON workflow_authority_bindings (delegation_jti, binding_kind);
+    CREATE INDEX IF NOT EXISTS workflow_authority_bindings_entity
+      ON workflow_authority_bindings (entity_type, entity_id, created_at DESC);
+
+    CREATE OR REPLACE FUNCTION enforce_workflow_authority_binding_parent()
+    RETURNS trigger LANGUAGE plpgsql AS $$
+    DECLARE
+      parent_kind TEXT;
+      parent_entity_type TEXT;
+      parent_entity_id TEXT;
+      parent_operation TEXT;
+    BEGIN
+      IF NEW.parent_binding_id IS NULL THEN
+        RETURN NEW;
+      END IF;
+      SELECT binding_kind, entity_type, entity_id, operation_id
+        INTO parent_kind, parent_entity_type, parent_entity_id, parent_operation
+        FROM workflow_authority_bindings
+       WHERE id = NEW.parent_binding_id;
+      IF parent_kind IS DISTINCT FROM 'approval_decision'
+         OR parent_entity_type IS DISTINCT FROM 'workflow_approval'
+         OR parent_entity_id IS DISTINCT FROM NEW.entity_id
+         OR parent_operation IS DISTINCT FROM 'workflow.approval.decide' THEN
+        RAISE EXCEPTION 'invalid workflow authority transition parent'
+          USING ERRCODE = '23514';
+      END IF;
+      RETURN NEW;
+    END $$;
+    DROP TRIGGER IF EXISTS workflow_authority_binding_parent_guard
+      ON workflow_authority_bindings;
+    CREATE TRIGGER workflow_authority_binding_parent_guard
+      BEFORE INSERT OR UPDATE OF parent_binding_id, transition_id, binding_kind,
+        entity_type, entity_id, operation_id
+      ON workflow_authority_bindings
+      FOR EACH ROW EXECUTE FUNCTION enforce_workflow_authority_binding_parent();
+
+    -- Readers already use these two tables, so each column is added without a
+    -- default (metadata only) and its foreign key NOT VALID (no scan). The
+    -- runner validates the keys after this transaction commits
+    -- (PR2_POST_SCHEMA_CONSTRAINT_VALIDATIONS).
+    ALTER TABLE workflow_runs
+      ADD COLUMN IF NOT EXISTS initiating_authority_binding_id UUID NULL;
+    ALTER TABLE workflow_approval_requests
+      ADD COLUMN IF NOT EXISTS trigger_authority_binding_id UUID NULL;
+    ALTER TABLE workflow_approval_requests
+      ADD COLUMN IF NOT EXISTS decision_authority_binding_id UUID NULL;
+    ALTER TABLE workflow_approval_requests
+      ADD COLUMN IF NOT EXISTS consume_authority_binding_id UUID NULL;
+    DO $$
+    BEGIN
+      IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint
+         WHERE conname = 'workflow_runs_initiating_authority_binding_id_fkey'
+           AND conrelid = 'workflow_runs'::regclass
+      ) THEN
+        ALTER TABLE workflow_runs
+          ADD CONSTRAINT workflow_runs_initiating_authority_binding_id_fkey
+          FOREIGN KEY (initiating_authority_binding_id)
+          REFERENCES workflow_authority_bindings(id) ON DELETE RESTRICT NOT VALID;
+      END IF;
+      IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint
+         WHERE conname = 'workflow_approval_requests_trigger_authority_binding_id_fkey'
+           AND conrelid = 'workflow_approval_requests'::regclass
+      ) THEN
+        ALTER TABLE workflow_approval_requests
+          ADD CONSTRAINT workflow_approval_requests_trigger_authority_binding_id_fkey
+          FOREIGN KEY (trigger_authority_binding_id)
+          REFERENCES workflow_authority_bindings(id) ON DELETE RESTRICT NOT VALID;
+      END IF;
+      IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint
+         WHERE conname = 'workflow_approval_requests_decision_authority_binding_id_fkey'
+           AND conrelid = 'workflow_approval_requests'::regclass
+      ) THEN
+        ALTER TABLE workflow_approval_requests
+          ADD CONSTRAINT workflow_approval_requests_decision_authority_binding_id_fkey
+          FOREIGN KEY (decision_authority_binding_id)
+          REFERENCES workflow_authority_bindings(id) ON DELETE RESTRICT NOT VALID;
+      END IF;
+      IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint
+         WHERE conname = 'workflow_approval_requests_consume_authority_binding_id_fkey'
+           AND conrelid = 'workflow_approval_requests'::regclass
+      ) THEN
+        ALTER TABLE workflow_approval_requests
+          ADD CONSTRAINT workflow_approval_requests_consume_authority_binding_id_fkey
+          FOREIGN KEY (consume_authority_binding_id)
+          REFERENCES workflow_authority_bindings(id) ON DELETE RESTRICT NOT VALID;
+      END IF;
+    END $$;
+    DO $$
+    BEGIN
+      IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'workflow_recipes_runtime') THEN
+        GRANT SELECT ON TABLE workflow_authority_bindings TO workflow_recipes_runtime;
+        GRANT SELECT (initiating_authority_binding_id) ON TABLE workflow_runs
+          TO workflow_recipes_runtime;
+      END IF;
+    END $$;
+  `)
+}
+
+async function applyPr2RuntimePrivilegesSchema(db: DbClient): Promise<void> {
+  await db.query(`
+    DO $$
+    BEGIN
+      IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'control_api_runtime') THEN
+        GRANT SELECT, INSERT ON TABLE workflow_authority_bindings TO control_api_runtime;
+        GRANT SELECT, INSERT, UPDATE ON TABLE pr2_readiness_activations TO control_api_runtime;
+        GRANT SELECT, INSERT, UPDATE ON TABLE pr2_readiness_evidence TO control_api_runtime;
+      END IF;
+    END $$;
+  `)
+}
+
+// The CHECK is added NOT VALID (no scan under ACCESS EXCLUSIVE); the runner
+// validates it after this transaction commits (PR2_POST_SCHEMA_CONSTRAINT_VALIDATIONS).
+async function applyWorkflowRunFailureReasonSchema(db: DbClient): Promise<void> {
+  await db.query(`
+    ALTER TABLE workflow_runs
+      ADD COLUMN IF NOT EXISTS failure_reason TEXT NULL;
+    ALTER TABLE workflow_runs
+      DROP CONSTRAINT IF EXISTS workflow_runs_failure_reason_check;
+    ALTER TABLE workflow_runs
+      ADD CONSTRAINT workflow_runs_failure_reason_check CHECK (
+        failure_reason IS NULL OR failure_reason IN (
+          'workflow_authority_denied',
+          'workflow_authority_not_found',
+          'workflow_authority_access_path_stale',
+          'workflow_authority_invalid_binding'
+        )
+      ) NOT VALID;
+  `)
+}
+
+// Both CHECKs are added NOT VALID and validated after this transaction commits
+// (PR2_POST_SCHEMA_CONSTRAINT_VALIDATIONS). The phase indexes that admit
+// AuthorizationPaused are built online, after the commit, as idx_wr_phase_v2
+// and idx_wr_owner_v2, which replace idx_wr_phase and idx_wr_owner
+// (PR2_ONLINE_INDEX_PLAN).
+async function applyWorkflowRunAuthorizationPauseSchema(db: DbClient): Promise<void> {
+  await db.query(`
+    ALTER TABLE workflow_runs
+      DROP CONSTRAINT IF EXISTS workflow_runs_phase_check;
+    ALTER TABLE workflow_runs
+      ADD CONSTRAINT workflow_runs_phase_check CHECK (
+        phase IN ('Pending', 'Running', 'AuthorizationPaused', 'Succeeded', 'Failed', 'Canceled')
+      ) NOT VALID;
+    ALTER TABLE workflow_runs
+      DROP CONSTRAINT IF EXISTS workflow_runs_failure_reason_check;
+    ALTER TABLE workflow_runs
+      ADD CONSTRAINT workflow_runs_failure_reason_check CHECK (
+        failure_reason IS NULL OR failure_reason IN (
+          'workflow_authority_denied',
+          'workflow_authority_not_found',
+          'workflow_authority_access_path_stale',
+          'workflow_authority_invalid_binding',
+          'workflow_authority_unavailable'
+        )
+      ) NOT VALID;
+  `)
+}
+
 async function applyMcpSecretRollbackPermitSchema(db: DbClient): Promise<void> {
   await db.query(`
     CREATE TABLE IF NOT EXISTS mcp_secret_rollback_permits (
@@ -3215,10 +3496,14 @@ async function applyControlAdminReplaceInviterAcceptGuard(db: DbClient): Promise
   `)
 }
 
-// Exported (read-only) so the migration-order invariant test can assert the
-// array is monotonic by version-string. Applied strictly in array order and
-// tracked by full version-string in `schema_migrations`, so a non-monotonic
-// array is a latent footgun — the test guards it going forward.
+// Exported (read-only) as the canonical migration registry, and so the
+// migration-order invariant test can assert the array is monotonic by
+// version-string. initDb applies every version up to and including
+// LAST_DEV_MIGRATION_VERSION (migrations/migrationRunner.ts) in array order in
+// one dev batch; migrationRunner.ts applies the PR1 and PR2 versions after it.
+// Every applied migration is tracked by its full version-string in
+// `schema_migrations`, so a non-monotonic array is a latent footgun — the test
+// guards it going forward.
 export const CONTROL_API_MIGRATIONS: DbMigration[] = [
   {
     // Keep auto-migrations strictly additive / non-destructive. If we ever
@@ -6381,6 +6666,133 @@ export const CONTROL_API_MIGRATIONS: DbMigration[] = [
       `)
     },
   },
+  {
+    version: '0137_user_access_foundation',
+    apply: applyUserAccessFoundationSchema,
+  },
+  {
+    version: '0138_legacy_password_security_epoch_backfill',
+    apply: backfillLegacyPasswordSecurityEpochs,
+  },
+  {
+    version: '0139_llm_catalog_prune_columns',
+    // The alias is the version an earlier head of this change applied both
+    // parts under, in one migration; such a database already has the columns
+    // and the CHECK, and the next migration is idempotent over it.
+    legacyVersions: ['0139_llm_catalog_prune_state'],
+    apply: applyLlmCatalogPruneColumnsSchema,
+  },
+  {
+    version: '0140_llm_catalog_prune_episodes',
+    apply: applyLlmCatalogPruneStateSchema,
+  },
+  {
+    version: '0141_gfs_resource_changed_notify',
+    apply: applyGfsResourceChangedSchema,
+  },
+  {
+    version: '0142_gfs_authz_grants_notify',
+    apply: applyGfsAuthzGrantsSchema,
+  },
+  {
+    version: '0143_gfs_authz_shares_notify',
+    apply: applyGfsAuthzSharesSchema,
+  },
+  {
+    version: '0144_gfs_authz_operator_links_notify',
+    apply: applyGfsAuthzOperatorLinksSchema,
+  },
+  {
+    version: '0145_gfs_authz_control_admins_notify',
+    apply: applyGfsAuthzControlAdminsSchema,
+  },
+  {
+    version: '0146_gfs_authz_team_members_notify',
+    apply: applyGfsAuthzTeamMembersSchema,
+    // Every login writes users and team_members: CREATE TRIGGER on them can
+    // lose its lock wait at a busy moment, which should not fail the Job.
+    lockRetries: 2,
+  },
+  {
+    version: '0147_gfs_watch_session_users_notify',
+    apply: applyGfsWatchSessionUsersSchema,
+    lockRetries: 2,
+  },
+  {
+    version: '0148_oidc_protocol_attempts',
+    // Full version strings from earlier OIDC slots. They do not match the
+    // GFS notify migrations that now own 0141–0147.
+    legacyVersions: [
+      '0130_oidc_protocol_attempts',
+      '0131_oidc_protocol_attempts',
+      '0139_oidc_protocol_attempts',
+      '0141_oidc_protocol_attempts',
+      '0145_oidc_protocol_attempts',
+    ],
+    apply: applyOidcProtocolAttemptSchema,
+  },
+  {
+    version: '0149_oidc_protocol_attempt_expiry_index',
+    legacyVersions: [
+      '0132_oidc_protocol_attempt_expiry_index',
+      '0140_oidc_protocol_attempt_expiry_index',
+      '0142_oidc_protocol_attempt_expiry_index',
+      '0146_oidc_protocol_attempt_expiry_index',
+    ],
+    apply: applyOidcProtocolAttemptExpiryIndexMigration,
+  },
+  {
+    version: '0150_oidc_protocol_attempt_browser_binding',
+    legacyVersions: [
+      '0133_oidc_protocol_attempt_browser_binding',
+      '0141_oidc_protocol_attempt_browser_binding',
+      '0143_oidc_protocol_attempt_browser_binding',
+      '0147_oidc_protocol_attempt_browser_binding',
+    ],
+    apply: applyOidcProtocolAttemptBrowserBindingSchema,
+  },
+  {
+    // PR2 follows dev's last migration, 0150_oidc_protocol_attempt_browser_binding,
+    // in consecutive slots. No shared database recorded an earlier PR2 name,
+    // so none is carried as an alias.
+    version: '0151_workflow_authority_bindings',
+    apply: applyWorkflowAuthorityBindingsSchema,
+  },
+  {
+    version: '0152_gfs_upload_authority_bindings',
+    apply: applyGfsUploadAuthorityBindingSchema,
+  },
+  {
+    version: '0153_pr2_readiness_evidence',
+    apply: applyPr2ReadinessEvidenceSchema,
+  },
+  {
+    version: '0154_pr2_runtime_privileges',
+    apply: applyPr2RuntimePrivilegesSchema,
+  },
+  {
+    version: '0155_workflow_run_failure_reason',
+    apply: applyWorkflowRunFailureReasonSchema,
+  },
+  {
+    version: '0156_workflow_authorization_pause',
+    apply: applyWorkflowRunAuthorizationPauseSchema,
+  },
+  {
+    version: GOVERNED_TRACE_RETENTION_MIGRATION,
+    legacyVersions: ['0151_governed_trace_retention_indexed'],
+    apply: applyGovernedTraceRetention,
+  },
+  {
+    version: GOVERNED_TRACE_RETENTION_HARDENING_MIGRATION,
+    legacyVersions: ['0153_governed_trace_retention_hardening'],
+    apply: applyGovernedTraceRetentionHardening,
+  },
+  {
+    version: OIDC_MEMBER_LINK_MIGRATION,
+    apply: applyOidcMemberLinkSchema,
+    lockRetries: 2,
+  },
 ]
 
 /**
@@ -6393,9 +6805,11 @@ export const CONTROL_API_MIGRATIONS: DbMigration[] = [
  *   pairs an operator added by hand (Azure deployments, Bedrock inference
  *   profiles), which the sync would then mark stale. Pairs models.dev does not
  *   list stay `manual` for the same reason. `enabled`, display name and context
- *   window are not written here. The sync never changes `enabled` on an
- *   existing row, and never the display name or context window of an enabled
- *   one; on a disabled one it only fills them while they are NULL.
+ *   window are not written here. The sync changes `enabled` on an existing
+ *   row only through the catalog prune and its re-enable, and only on rows it
+ *   manages (`enabled_managed_by = 'catalog'`), which these pairs are not. It
+ *   never changes the display name or context window of an enabled row; on a
+ *   disabled one it only fills them while they are NULL.
  * - 0044's placeholder prices are left in place. The sync loads a catalog
  *   price only when it inserts the model, and never over an existing price
  *   row. Half of these pairs are seeded allowlist rows the sync will never
@@ -6742,11 +7156,14 @@ async function recordMigration(db: DbClient, version: string): Promise<void> {
   )
 }
 
-async function applyPendingMigrations(db: DbClient): Promise<void> {
+async function applyPendingLegacyMigrations(db: DbClient): Promise<Set<string>> {
   await ensureSchemaMigrationsTable(db)
   const appliedVersions = await loadAppliedMigrationVersions(db)
 
   for (const migration of CONTROL_API_MIGRATIONS) {
+    // Everything through this bound runs in this single transaction; the versions
+    // after it belong to the PR1 runner (migrations/migrationRunner.ts).
+    if (migration.version > LAST_DEV_MIGRATION_VERSION) break
     if (appliedVersions.has(migration.version)) continue
     if (migration.legacyVersions?.some(version => appliedVersions.has(version))) {
       await recordMigration(db, migration.version)
@@ -6757,6 +7174,7 @@ async function applyPendingMigrations(db: DbClient): Promise<void> {
     await recordMigration(db, migration.version)
     appliedVersions.add(migration.version)
   }
+  return appliedVersions
 }
 
 async function preparePasswordAdmissionMigrationFence(
@@ -6771,8 +7189,7 @@ async function preparePasswordAdmissionMigrationFence(
            to_regclass('public.users') AS users
   `)
   const tables = result.rows[0] as
-    | { identifier_state: string | null; work_owner: string | null; users: string | null }
-    | undefined
+    { identifier_state: string | null; work_owner: string | null; users: string | null } | undefined
   if (!tables?.identifier_state) {
     if (appliedVersions.size > 0 || tables?.users) {
       throw new Error(
@@ -6824,7 +7241,11 @@ async function preparePasswordAdmissionMigrationFence(
     )
   }
 
+  // dev set only a 60 s lock timeout here and inherited the pool's 15 s
+  // statement timeout. The migration session sets its own 15 s statement
+  // bound, so this transaction raises both to 60 s for the fence wait.
   await db.query("SET LOCAL lock_timeout = '60s'")
+  await db.query("SET LOCAL statement_timeout = '60s'")
   await preparePasswordAdmissionRolloutFence(db)
   return true
 }
@@ -6842,8 +7263,12 @@ export async function initDb(db: DbConnector = pool): Promise<void> {
   const client = await db.connect()
   let locked = false
   let inTransaction = false
+  let destroySession = false
 
   try {
+    for (const sql of migrationSessionBoundsSql(false)) {
+      await client.query(sql)
+    }
     await client.query(`SELECT pg_advisory_lock(${INIT_DB_LOCK_KEY_SQL})`)
     locked = true
 
@@ -6868,8 +7293,7 @@ export async function initDb(db: DbConnector = pool): Promise<void> {
     inTransaction = true
     await client.query('SET LOCAL synchronous_commit = on')
     await client.query("SET LOCAL app.password_admission_rollout_migration = 'v2'")
-
-    await applyPendingMigrations(client)
+    const appliedVersions = await applyPendingLegacyMigrations(client)
     // The explicit readiness probe is meaningful after the migration row is
     // visible in PostgreSQL. Lightweight migration fakes do not persist rows;
     // startup still performs this probe through assertDbReady().
@@ -6880,15 +7304,22 @@ export async function initDb(db: DbConnector = pool): Promise<void> {
     ) {
       await assertPasswordAdmissionRolloutReady(client)
     }
-
     await client.query('COMMIT')
     inTransaction = false
+
+    await applyPendingPr1Migrations({
+      db: client,
+      migrations: CONTROL_API_MIGRATIONS,
+      appliedVersions,
+      recordMigration,
+    })
   } catch (error) {
+    destroySession = true
     if (inTransaction) {
       try {
         await client.query('ROLLBACK')
       } catch (rollbackError) {
-        rootLogger.warn({ err: rollbackError }, 'Control API migration rollback failed')
+        migrationLogger.warn({ err: rollbackError }, 'Database migration rollback failed')
       }
     }
     throw error
@@ -6897,10 +7328,11 @@ export async function initDb(db: DbConnector = pool): Promise<void> {
       try {
         await client.query(`SELECT pg_advisory_unlock(${INIT_DB_LOCK_KEY_SQL})`)
       } catch (unlockError) {
-        rootLogger.warn({ err: unlockError }, 'Control API migration advisory unlock failed')
+        destroySession = true
+        migrationLogger.warn({ err: unlockError }, 'Database migration advisory unlock failed')
       }
     }
-    client.release()
+    client.release(destroySession)
   }
 }
 
@@ -6921,28 +7353,6 @@ export async function assertDbReady(db: DbClient = pool): Promise<void> {
   }
 }
 
-export type DbTransactionOptions = {
-  signal?: AbortSignal
-  /** Called only after PostgreSQL acknowledges COMMIT. Must be synchronous and non-throwing. */
-  onCommitAcknowledged?: () => void
-  /** Called when COMMIT was sent but PostgreSQL did not acknowledge its outcome. */
-  onCommitOutcomeUnknown?: () => void
-}
-
-const UNKNOWN_COMMIT_OUTCOME_SQLSTATES = new Set(['08007', '40003'])
-
-function isDefinitivePostgresCommitErrorResponse(error: unknown): boolean {
-  if (!error || typeof error !== 'object') return false
-  const response = error as { name?: unknown; code?: unknown; severity?: unknown }
-  return (
-    response.name === 'error' &&
-    typeof response.code === 'string' &&
-    /^[0-9A-Z]{5}$/.test(response.code) &&
-    response.severity === 'ERROR' &&
-    !UNKNOWN_COMMIT_OUTCOME_SQLSTATES.has(response.code)
-  )
-}
-
 export async function withTransaction<T>(
   work: (db: DbTransactionClient) => Promise<T>,
   // Injectable only so the carrier's client lifecycle can be unit-tested against
@@ -6951,16 +7361,15 @@ export async function withTransaction<T>(
   options: DbTransactionOptions = {}
 ): Promise<T> {
   const signal = options.signal
+  const mapDatabaseFailure = (error: unknown): unknown =>
+    options.onDatabaseFailure ? options.onDatabaseFailure(error) : error
   signal?.throwIfAborted()
-  // The pool's existing finite connection timeout owns a pending borrow. An
-  // abort cannot release its caller until acquisition has settled, including
-  // disposal of a client delivered after the signal fired.
   let client: PoolClient & Pick<Client, 'end' | 'connection'>
   try {
     client = (await txPool.connect()) as typeof client
   } catch (error) {
     signal?.throwIfAborted()
-    throw error
+    throw mapDatabaseFailure(error)
   }
   let transactionStarted = false
   let commitSent = false
@@ -6968,16 +7377,10 @@ export async function withTransaction<T>(
   let originalIdleTimeout: string | undefined
   let releaseError: Error | boolean | undefined
 
-  // pg-pool detaches its own idle 'error' listener from a client while it is
-  // checked out, so an out-of-band backend error on the borrowed client (e.g.
-  // Postgres terminating the backend on idle_in_transaction_session_timeout,
-  // 25P03, while the transaction awaits an external POST with no query running)
-  // arrives with NO 'error' listener. Node's EventEmitter then THROWS in that
-  // tick — an async event outside any await stack, so no try/catch here or in a
-  // caller can catch it — and with no process-level handler it exits the process.
-  // The carrier owns the client for the whole checkout, so it holds the listener:
-  // capture the async error and fold it into releaseError so pg-pool DESTROYS the
-  // poisoned connection instead of returning it to the pool.
+  // pg-pool removes its idle 'error' listener while a client is checked out.
+  // Hold one for the transaction lifetime so out-of-band backend termination
+  // cannot become an uncaught EventEmitter error, and destroy the poisoned
+  // connection on release.
   let asyncClientError: Error | undefined
   const onClientError = (err: unknown): void => {
     asyncClientError ??= err instanceof Error ? err : new Error(String(err))
@@ -6989,14 +7392,8 @@ export async function withTransaction<T>(
     releaseError ??= reason
     if (termination) return
     termination = client.end().catch(error => {
-      releaseError = error instanceof Error ? error : true
+      releaseError ??= error instanceof Error ? error : true
     })
-    // pg Client.end() destroys an active query's socket, but an idle client
-    // waits for the peer's EOF. Explicit cancellation must also end a half-open
-    // idle checkout. Client.connection.stream is the pinned driver's typed
-    // transport; Duplex.destroy() is idempotent and its socket close drives the
-    // driver's connection end event awaited by Client.end(). Do not evict or
-    // finish the caller ahead of that event.
     client.connection.stream.destroy()
   }
   const onAbort = (): void => {
@@ -7005,11 +7402,39 @@ export async function withTransaction<T>(
   signal?.addEventListener('abort', onAbort, { once: true })
   if (signal?.aborted) onAbort()
 
+  const executeQuery = async (
+    text: string,
+    values?: unknown[],
+    checkSignalAfter = true
+  ): Promise<{ rows: unknown[]; rowCount: number | null }> => {
+    signal?.throwIfAborted()
+    try {
+      const result = await client.query(text, values)
+      if (checkSignalAfter) signal?.throwIfAborted()
+      return result
+    } catch (error) {
+      if (
+        text === 'COMMIT' &&
+        commitSent &&
+        !transactionFinished &&
+        !isDefinitivePostgresCommitErrorResponse(error)
+      ) {
+        options.onCommitOutcomeUnknown?.()
+      }
+      signal?.throwIfAborted()
+      throw mapDatabaseFailure(error)
+    }
+  }
+
+  const transactionClient: DbClient =
+    signal || options.onDatabaseFailure
+      ? Object.assign(Object.create(client) as DbClient, {
+          query: (text: string, values?: unknown[]) => executeQuery(text, values),
+        })
+      : (client as DbClient)
   try {
     signal?.throwIfAborted()
     if (signal) {
-      // Read normalized milliseconds from this backend, not from client startup
-      // options: a role/database default or a reused session can be different.
       const settings = await client.query<{
         statement_timeout_ms: string | null
         idle_timeout_ms: string | null
@@ -7017,14 +7442,10 @@ export async function withTransaction<T>(
         (SELECT setting FROM pg_settings WHERE name = 'statement_timeout') AS statement_timeout_ms,
         (SELECT setting FROM pg_settings WHERE name = 'idle_in_transaction_session_timeout') AS idle_timeout_ms`)
       signal.throwIfAborted()
-      const setting = settings.rows[0]
-      const statementTimeout = setting?.statement_timeout_ms
-      const idleTimeout = setting?.idle_timeout_ms
+      const statementTimeout = settings.rows[0]?.statement_timeout_ms
+      const idleTimeout = settings.rows[0]?.idle_timeout_ms
       const statementMs = Number(statementTimeout)
       const idleMs = Number(idleTimeout)
-      // These are the existing createBoundedPgPoolForConnection startup bounds.
-      // An unbounded or invalid effective server setting cannot supply a finite
-      // remote cleanup backstop, so this cancellable transaction must fail loud.
       if (
         typeof statementTimeout !== 'string' ||
         !/^\d+$/.test(statementTimeout) ||
@@ -7038,11 +7459,6 @@ export async function withTransaction<T>(
         throw new Error('Invalid effective PostgreSQL cancellation timeout bounds')
       }
       if (idleMs === 0 || idleMs > statementMs) {
-        // This must be SESSION scope before BEGIN. AbortTransaction restores a
-        // SET LOCAL value before entering idle-in-transaction (aborted), which
-        // would remove the very backstop needed when a blackhole hides our FIN.
-        // Record the original before sending: a missing set_config reply is also
-        // uncertain, and that checkout must be ended rather than returned healthy.
         originalIdleTimeout = idleTimeout
         await client.query('SELECT set_config($1, $2, false)', [
           'idle_in_transaction_session_timeout',
@@ -7051,39 +7467,23 @@ export async function withTransaction<T>(
         signal.throwIfAborted()
       }
     }
-    await client.query('BEGIN')
+    await executeQuery('BEGIN', undefined, false)
     transactionStarted = true
+    signal?.throwIfAborted()
     if (signal) {
       signal.throwIfAborted()
-      // PostgreSQL 16 on the service's Linux runtime supports socket polling
-      // during queries. Its default (0) can leave a disconnected writer running
-      // until statement_timeout; this scoped setting detects our transport stop
-      // promptly. Unsupported servers fail this transaction instead of silently
-      // omitting cancellation. The existing statement_timeout stays in force.
       await client.query("SET LOCAL client_connection_check_interval = '100ms'")
     }
     // The brand is nominal-only (a declared unique symbol); the checked-out
     // client IS the transaction session, so this cast is the single blessed
     // point where the brand is minted (issue #375 M3).
     signal?.throwIfAborted()
-    const transaction = signal
-      ? ({
-          query: async (text: string, values?: unknown[]) => {
-            signal.throwIfAborted()
-            const result = await client.query(text, values)
-            signal.throwIfAborted()
-            return result
-          },
-        } as unknown as DbTransactionClient)
-      : (client as unknown as DbTransactionClient)
-    const result = await work(transaction)
+    const result = await work(transactionClient as unknown as DbTransactionClient)
     signal?.throwIfAborted()
     commitSent = true
-    await client.query('COMMIT')
+    await executeQuery('COMMIT', undefined, false)
     transactionFinished = true
     options.onCommitAcknowledged?.()
-    // An acknowledged COMMIT is the outcome, even if the signal aborted
-    // meanwhile: the finally still evicts the session instead of restoring it.
     return result
   } catch (error) {
     if (commitSent || !transactionStarted) {
@@ -7093,22 +7493,14 @@ export async function withTransaction<T>(
         await client.query('ROLLBACK')
         transactionFinished = true
       } catch (rollbackError) {
-        releaseError = rollbackError instanceof Error ? rollbackError : true
+        if (!signal?.aborted) {
+          releaseError = rollbackError instanceof Error ? rollbackError : true
+        }
       }
-    }
-    // Only an ERROR-severity PostgreSQL response proves COMMIT was rejected.
-    // FATAL/PANIC may terminate a backend after COMMIT succeeded while its
-    // acknowledgement is withheld, so those and SQLSTATE 08007/40003 stay unknown.
-    if (commitSent && !transactionFinished && !isDefinitivePostgresCommitErrorResponse(error)) {
-      options.onCommitOutcomeUnknown?.()
     }
     signal?.throwIfAborted()
     throw error
   } finally {
-    // Work (including its own finally) and any rollback have already unwound.
-    // Only an acknowledged, healthy transaction may restore session state and
-    // return to the pool. Lost COMMIT/ROLLBACK replies leave the server backstop
-    // installed; local transport completion is not remote cleanup observation.
     if (
       originalIdleTimeout !== undefined &&
       transactionFinished &&
@@ -7122,8 +7514,6 @@ export async function withTransaction<T>(
           originalIdleTimeout,
         ])
       } catch (restoreError) {
-        // Do not replace the work outcome or relabel an acknowledged COMMIT as
-        // a rollback. A session that failed restoration is physically ended.
         releaseError = restoreError instanceof Error ? restoreError : true
       }
     }
@@ -7136,7 +7526,6 @@ export async function withTransaction<T>(
           : (releaseError ?? asyncClientError ?? true)
       )
     }
-    // Keep both listeners and the checkout until physical termination completes.
     if (termination) await termination
     signal?.removeEventListener('abort', onAbort)
     client.removeListener('error', onClientError)
@@ -7146,9 +7535,6 @@ export async function withTransaction<T>(
     // always reaches release() and pg-pool never recycles the bad connection.
     if (asyncClientError && !releaseError) {
       releaseError = asyncClientError
-    }
-    if (signal?.aborted) {
-      releaseError = signal.reason instanceof Error ? signal.reason : true
     }
     client.release(releaseError)
   }

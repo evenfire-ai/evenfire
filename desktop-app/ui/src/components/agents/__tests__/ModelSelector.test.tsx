@@ -1,8 +1,12 @@
 // @vitest-environment jsdom
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import type { HostModelsResult } from '@hooks/useChatStore'
-import { installAntdDomEnvironment } from '../../../test/antdDomEnvironment'
+import {
+  getHostModelSelectionSnapshot,
+  loadHostModels,
+  resetHostModelSelectionStore,
+} from '@lib/hostModelSelectionStore'
 import { ModelSelector } from '../ModelSelector'
 
 ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
@@ -71,6 +75,23 @@ function setHook(overrides: Partial<HookState>) {
   hookState = makeHookState(overrides)
 }
 
+/**
+ * The hook is mocked, so the effective model would otherwise be whatever this
+ * file computes. Resolving the view through the REAL selection store keeps the
+ * store's fallback rules under test here too.
+ */
+async function setHookFromStore(data: HostModelsResult) {
+  resetHostModelSelectionStore()
+  await loadHostModels(
+    { getHostModels: async () => data, setHostModel: vi.fn() },
+    'chatllm',
+    'chat-1'
+  )
+  hookState = makeHookState(
+    getHostModelSelectionSnapshot('chatllm', 'chat-1') as Partial<HookState>
+  )
+}
+
 function baseData(overrides: Partial<HostModelsResult> = {}): HostModelsResult {
   return {
     provider: 'claude',
@@ -92,29 +113,9 @@ function renderSelector() {
 afterEach(() => {
   cleanup()
   hookState = makeHookState()
+  resetHostModelSelectionStore()
   vi.clearAllMocks()
 })
-
-beforeEach(installAntdDomEnvironment)
-
-function selector() {
-  return screen.getByRole('combobox', { name: /Model/ })
-}
-
-function openSelector() {
-  fireEvent.mouseDown(selector())
-}
-
-function option(name: RegExp) {
-  const label = screen
-    .getAllByText(name)
-    .find(candidate => candidate.closest('.ant-select-item-option'))
-  const visibleOption = label?.closest('.ant-select-item-option')
-  if (!(visibleOption instanceof HTMLElement)) {
-    throw new Error(`Expected a visible Ant Design option matching ${name}`)
-  }
-  return visibleOption
-}
 
 describe('ModelSelector', () => {
   it('renders nothing while data is loading (undefined) — no flash', () => {
@@ -156,7 +157,7 @@ describe('ModelSelector', () => {
       imageInput: { state: 'unsupported', reason: 'model_unsupported' },
     })
     renderSelector()
-    const chip = screen.getByRole('combobox', { name: /Model — Haiku 4.5/ })
+    const chip = screen.getByRole('button', { name: /Model — Haiku 4.5/ })
     const describedBy = chip.getAttribute('aria-describedby')
     expect(describedBy).toBeTruthy()
     expect(document.getElementById(describedBy as string)?.textContent).toBe(
@@ -168,7 +169,7 @@ describe('ModelSelector', () => {
     setHook({ data: baseData(), imageInput: { state: 'supported', reason: 'supported' } })
     renderSelector()
     // Witness: the chip rendered.
-    const chip = screen.getByRole('combobox', { name: /Model — Haiku 4.5/ })
+    const chip = screen.getByRole('button', { name: /Model — Haiku 4.5/ })
     expect(chip.hasAttribute('aria-describedby')).toBe(false)
     expect(chip.hasAttribute('title')).toBe(false)
   })
@@ -192,38 +193,41 @@ describe('ModelSelector', () => {
       }),
     })
     renderSelector()
-    openSelector()
+    fireEvent.click(screen.getByRole('button', { name: /Model —/ }))
 
-    // Liveness witness: all three options really rendered, so the content
-    // assertions below cannot be satisfied by an empty or unopened list.
-    const optionOf = option
+    // Liveness witness: all three rows really rendered, so the tag assertions
+    // below cannot be satisfied by an empty or unopened list.
+    const optionOf = (name: RegExp) => screen.getByRole('menuitemradio', { name })
     expect(optionOf(/Opus 4\.8/).textContent).toBe('Opus 4.8')
     expect(optionOf(/Haiku 4\.5/).textContent).toBe('Haiku 4.5')
     expect(optionOf(/Sonnet 5/).textContent).toBe('Sonnet 5')
 
     // hostDefault is claude-opus-4-8 and the three models cover supported /
-    // unsupported / unverified image input — none of them may render a tag.
-    expect(document.querySelectorAll('.model-selector-item-tag').length).toBe(0)
+    // unsupported / unverified image input — none of them may render a default
+    // or image-input label.
     expect(screen.queryByText('default')).toBeNull()
     expect(screen.queryByText('images')).toBeNull()
     expect(screen.queryByText('no images')).toBeNull()
     expect(screen.queryByText('images not verified')).toBeNull()
 
-    expect(optionOf(/Opus 4\.8/).textContent).toBe('Opus 4.8')
-    expect(optionOf(/Haiku 4\.5/).textContent).toBe('Haiku 4.5')
-    expect(optionOf(/Sonnet 5/).textContent).toBe('Sonnet 5')
+    // Structural premise the Playwright image-capability spec asserts on the
+    // live app: a row is one span (the label) plus, on the active row, the
+    // check svg. Pinned here because this suite can actually run it.
+    expect(optionOf(/Opus 4\.8/).querySelectorAll('span')).toHaveLength(1)
+    expect(optionOf(/Haiku 4\.5/).querySelectorAll('span')).toHaveLength(1)
+    expect(optionOf(/Sonnet 5/).querySelectorAll('span')).toHaveLength(1)
   })
 
   it('shows the effective model (sessionModel over hostDefault)', () => {
     setHook({ data: baseData() })
     renderSelector()
-    expect(screen.getByRole('combobox', { name: /Model — Haiku 4.5/ })).toBeTruthy()
+    expect(screen.getByRole('button', { name: /Model — Haiku 4.5/ })).toBeTruthy()
   })
 
   it('falls back to the host default label when no session model is selected', () => {
     setHook({ data: baseData({ sessionModel: null }) })
     renderSelector()
-    expect(screen.getByRole('combobox', { name: /Model — Opus 4.8/ })).toBeTruthy()
+    expect(screen.getByRole('button', { name: /Model — Opus 4.8/ })).toBeTruthy()
   })
 
   it('lists the allowed models and applies the badge on a successful switch', async () => {
@@ -231,8 +235,8 @@ describe('ModelSelector', () => {
     setHook({ data: baseData(), selectModel })
     renderSelector()
 
-    openSelector()
-    fireEvent.click(option(/Opus 4.8/))
+    fireEvent.click(screen.getByRole('button', { name: /Model —/ }))
+    fireEvent.click(screen.getByRole('menuitemradio', { name: /Opus 4.8/ }))
 
     await waitFor(() => expect(selectModel).toHaveBeenCalledWith('claude-opus-4-8'))
     await waitFor(() => expect(screen.getByRole('status').textContent).toMatch(/next message/i))
@@ -243,8 +247,8 @@ describe('ModelSelector', () => {
     setHook({ data: baseData(), selectModel })
     renderSelector()
 
-    openSelector()
-    fireEvent.click(option(/Haiku 4.5/))
+    fireEvent.click(screen.getByRole('button', { name: /Model —/ }))
+    fireEvent.click(screen.getByRole('menuitemradio', { name: /Haiku 4.5/ }))
 
     expect(selectModel).not.toHaveBeenCalled()
   })
@@ -252,25 +256,25 @@ describe('ModelSelector', () => {
   it('renders a disabled, non-interactive chip with a tooltip when degraded', () => {
     setHook({ data: baseData({ degraded: true }) })
     renderSelector()
-    const control = screen.getByRole('combobox', { name: /selection unavailable/i })
-    expect((control as HTMLInputElement).disabled).toBe(true)
-    const descriptionId = control.getAttribute('aria-describedby')
-    expect(document.getElementById(descriptionId as string)?.textContent).toMatch(
-      /using the host default/i
-    )
+    // No menu trigger — the chip is static.
+    expect(screen.queryByRole('button')).toBeNull()
+    const chip = screen.getByLabelText(/selection unavailable/i)
+    expect(chip.getAttribute('title')).toMatch(/host default/i)
   })
 
   it('warns when the previously selected model fell out of the allowlist', () => {
     setHook({ data: baseData({ sessionModelBlocked: 'claude-sonnet-4-5' }) })
     renderSelector()
-    openSelector()
+    fireEvent.click(screen.getByRole('button', { name: /Model —/ }))
     expect(screen.getByText(/no longer allowed/i).textContent).toContain('claude-sonnet-4-5')
   })
 
   it('defaults to downward placement (no --up modifier)', () => {
     setHook({ data: baseData() })
     const { container } = renderSelector()
-    expect(container.querySelector('[data-testid="model-selector-down"]')).toBeTruthy()
+    const root = container.querySelector('.model-selector')
+    expect(root).toBeTruthy()
+    expect(root?.classList.contains('model-selector--up')).toBe(false)
   })
 
   it('applies the upward placement modifier when placement="up" (composer)', () => {
@@ -278,58 +282,110 @@ describe('ModelSelector', () => {
     const { container } = render(
       <ModelSelector agentRef="chatllm" chatId="chat-1" placement="up" />
     )
-    expect(container.querySelector('[data-testid="model-selector-up"]')).toBeTruthy()
+    const root = container.querySelector('.model-selector')
+    expect(root?.classList.contains('model-selector--up')).toBe(true)
   })
 
-  it('does not invent a Grok default when the session has no selected model', () => {
-    setHook({
-      data: baseData({
+  it('shows the Grok Host default when the session has no selected model', async () => {
+    await setHookFromStore(
+      baseData({
         provider: 'grok-subscription',
-        hostDefault: '',
+        hostDefault: 'grok-4.6',
         sessionModel: null,
+        // The default is not the first row: the chip must not seed `models[0]`.
         models: [
-          { name: 'grok-4.6', displayName: 'Grok 4.6' },
           { name: 'grok-4.5', displayName: 'Grok 4.5' },
+          { name: 'grok-4.6', displayName: 'Grok 4.6' },
         ],
-      }),
-    })
+      })
+    )
     renderSelector()
-    expect(screen.getByRole('combobox', { name: /Model — Select model/ })).toBeTruthy()
-    expect(
-      screen.queryByText('Grok 4.6', { selector: '.ant-select-item-option-content' })
-    ).toBeNull()
+    expect(screen.getByRole('button', { name: /Model — Grok 4\.6/ })).toBeTruthy()
+    expect(screen.queryByRole('button', { name: /Select model|Grok 4\.5/ })).toBeNull()
   })
 
-  it('does not invent a Codex default when the session has no selected model', () => {
-    const selectModel = vi.fn(async () => true)
-    setHook({
-      selectModel,
-      data: baseData({
+  it('shows the Codex Host default and marks it, never the first catalog row', async () => {
+    await setHookFromStore(
+      baseData({
         provider: 'codex-subscription',
-        hostDefault: '',
+        hostDefault: 'gpt-5.5',
         sessionModel: null,
         models: [
           { name: 'gpt-5.3', displayName: 'GPT-5.3' },
-          { name: 'gpt-5.2', displayName: 'GPT-5.2' },
+          { name: 'gpt-5.5', displayName: 'GPT-5.5' },
         ],
-      }),
-    })
+      })
+    )
     renderSelector()
-    expect(screen.getByRole('combobox', { name: /Model — Select model/ })).toBeTruthy()
+    expect(screen.getByRole('button', { name: /Model — GPT-5\.5/ })).toBeTruthy()
+    expect(screen.queryByRole('button', { name: /Select model/ })).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: /Model —/ }))
     expect(
-      screen.queryByText('GPT-5.3', { selector: '.ant-select-item-option-content' })
-    ).toBeNull()
-    openSelector()
-    expect(option(/GPT-5\.3/).getAttribute('aria-selected')).not.toBe('true')
-    expect(selectModel).not.toHaveBeenCalled()
+      screen.getByRole('menuitemradio', { name: /GPT-5\.5/ }).getAttribute('aria-checked')
+    ).toBe('true')
+    expect(
+      screen.getByRole('menuitemradio', { name: /GPT-5\.3/ }).getAttribute('aria-checked')
+    ).toBe('false')
+    // The check mark is the only marker: the default row carries no label of
+    // any kind. The exact text catches a tag reintroduced under any class or
+    // wording, which a `queryByText('default')` alone would miss.
     expect(screen.queryByText('default')).toBeNull()
+    expect(screen.getByRole('menuitemradio', { name: /GPT-5\.5/ }).textContent).toBe('GPT-5.5')
   })
+
+  it('names a broker Host default that the catalog does not list', async () => {
+    // The runtime dispatches `spec.model.name` even when the allowlist omits
+    // it, so the chip must name that model rather than ask for a pick.
+    await setHookFromStore(
+      baseData({
+        provider: 'codex-subscription',
+        hostDefault: 'gpt-5.6-codex',
+        sessionModel: null,
+        models: [
+          { name: 'gpt-5.3', displayName: 'GPT-5.3' },
+          { name: 'gpt-5.5', displayName: 'GPT-5.5' },
+        ],
+      })
+    )
+    renderSelector()
+    const chip = screen.getByRole('button', { name: /^Model — / })
+    expect(chip.getAttribute('aria-label')).toBe('Model — gpt-5.6-codex')
+    expect(chip.textContent).toBe('gpt-5.6-codex')
+  })
+
+  it('shows the Host default on the static chip of a degraded broker-backed Host', async () => {
+    // Without an allowlist the Host projects only its default, with unknown
+    // image input.
+    await setHookFromStore(
+      baseData({
+        provider: 'codex-subscription',
+        hostDefault: 'gpt-5.5',
+        sessionModel: null,
+        degraded: true,
+        models: [{ name: 'gpt-5.5', imageInput: { state: 'unknown', reason: 'model_unknown' } }],
+      })
+    )
+    renderSelector()
+    const chip = screen.getByLabelText('Model gpt-5.5 (selection unavailable)')
+    expect(chip.textContent).toBe('gpt-5.5')
+  })
+
+  it.each(['codex-subscription', 'grok-subscription'])(
+    'defensive guard: shows "Select model" if a %s Host reports an empty model',
+    async provider => {
+      // Only reachable for a Host written outside control-api with an empty
+      // `spec.model.name`: the Host forwards it as `hostDefault: ''`.
+      await setHookFromStore(baseData({ provider, hostDefault: '', sessionModel: null }))
+      renderSelector()
+      expect(screen.getByRole('button', { name: /Model — Select model/ })).toBeTruthy()
+    }
+  )
 
   it('hides stale and disabled Codex models from new picks, keeping a saved selection', () => {
     setHook({
       data: baseData({
         provider: 'codex-subscription',
-        hostDefault: '',
+        hostDefault: 'gpt-5.3',
         sessionModel: 'gpt-5.2-stale',
         models: [
           { name: 'gpt-5.3', displayName: 'GPT-5.3' },
@@ -339,12 +395,10 @@ describe('ModelSelector', () => {
       }),
     })
     renderSelector()
-    openSelector()
-    expect(option(/GPT-5\.3/)).toBeTruthy()
-    expect(option(/GPT-5\.2/)).toBeTruthy()
-    expect(
-      screen.queryByText('GPT-5.1', { selector: '.ant-select-item-option-content' })
-    ).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: /Model — GPT-5\.2/ }))
+    expect(screen.getByRole('menuitemradio', { name: /GPT-5\.3/ })).toBeTruthy()
+    expect(screen.getByRole('menuitemradio', { name: /GPT-5\.2/ })).toBeTruthy()
+    expect(screen.queryByRole('menuitemradio', { name: /GPT-5\.1/ })).toBeNull()
   })
 
   it('surfaces the inline error from a rejected switch without changing selection', () => {
@@ -353,7 +407,7 @@ describe('ModelSelector', () => {
       error: 'That model is no longer allowed — selection unchanged.',
     })
     renderSelector()
-    openSelector()
+    fireEvent.click(screen.getByRole('button', { name: /Model —/ }))
     expect(screen.getByRole('alert').textContent).toMatch(/no longer allowed/i)
   })
 })

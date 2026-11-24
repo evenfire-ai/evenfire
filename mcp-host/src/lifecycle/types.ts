@@ -12,12 +12,7 @@ import type { Attachment, TraceContextV1 } from '../core/types'
 import type { TaskError } from '../queue/types'
 
 export type TaskStatus =
-  | 'pending'
-  | 'processing'
-  | 'waiting_approval'
-  | 'completed'
-  | 'failed'
-  | 'cancelled'
+  'pending' | 'processing' | 'waiting_approval' | 'completed' | 'failed' | 'cancelled'
 
 export type CanonicalReason =
   | 'created'
@@ -79,6 +74,8 @@ export interface TaskRecord {
   acceptedAttachmentIds: readonly string[]
   /** Ids of the structured file references resolved for this task (#666). */
   acceptedFileReferenceIds: readonly string[]
+  /** Ids of the location (folder) references resolved for this task. */
+  acceptedLocationReferenceIds: readonly string[]
   traceContext: TraceContextV1 | null
   createdAt: Date
   dispatchedAt?: Date

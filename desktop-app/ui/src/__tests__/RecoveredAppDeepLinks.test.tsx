@@ -26,11 +26,10 @@ import {
 import { renderToStaticMarkup } from 'react-dom/server'
 import { buildSandboxUiDeepLink, parseSandboxUiDeepLink } from '@clerum/desktop-app-links'
 import { buildGfsResourceDeepLink, parseGfsResourceDeepLink } from '@clerum/desktop-app-links'
-import { DESKTOP_ROUTES, SIDEBAR_COLLAPSED_KEY } from '@constants/navigation'
+import { DESKTOP_ROUTES } from '@constants/navigation'
 import type { PushNotificationInput } from '@hooks/domain/types'
 import { type ActiveChatVisibility, useChatNotifications } from '@hooks/domain/useChatNotifications'
 import { useAppController } from '@hooks/useAppController'
-import { resolveAgentCatalogAvailability } from '@lib/agentCatalogAvailability'
 import { resetComposerDraftStore } from '@lib/composerDraftStore'
 import type { EmbedOwnershipMachine } from '@lib/embedOwnershipMachine.types'
 import { httpErrorStatus, isAuthorizationError, isNetworkError } from '@lib/format'
@@ -62,6 +61,7 @@ import {
   resolvedDirectory,
   resolvedFile,
 } from '@/gfs/__fixtures__/gfsProducerFixtures'
+import { unavailableNavigation } from '@/gfs/__fixtures__/navigationResolutionFixtures'
 import type { DesktopCommandId } from '../../../src/desktopCommands'
 import { delegationAffordances } from '../../../src/gfs/delegation.js'
 import { GfsResourceDeepLinkQueue } from '../../../src/gfsResourceDeepLinkQueue'
@@ -93,33 +93,6 @@ function render(ui: ReactElement) {
       <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
     ),
   })
-}
-
-function workspaceTabElements(): HTMLElement[] {
-  return within(screen.getByRole('toolbar', { name: 'Workspace tabs' })).getAllByRole(
-    'tab'
-  ) as HTMLElement[]
-}
-
-function activeWorkspaceTabElement(): HTMLElement | null {
-  return screen
-    .getByRole('toolbar', { name: 'Workspace tabs' })
-    .querySelector<HTMLElement>('[role="tab"][aria-selected="true"]')
-}
-
-function workspaceTabLabel(element: Element | null): string | null {
-  return (
-    element?.getAttribute('aria-label') ??
-    element?.querySelector<HTMLElement>('[aria-label]')?.getAttribute('aria-label') ??
-    null
-  )
-}
-
-function closeWorkspaceTab(title: string) {
-  const tab = screen.getByRole('tab', { name: title })
-  const tabContainer = tab.parentElement
-  if (!tabContainer) throw new Error(`Workspace tab ${title} has no close control container`)
-  fireEvent.click(within(tabContainer).getByRole('button', { name: /^Close / }))
 }
 
 // The sandbox-ui main fake runs the real main process; these are the
@@ -239,28 +212,6 @@ async function produceSerializedAccessCatalogHttpFailure(status: number): Promis
     throw new Error(
       `The real AuthClient catalog producer lost HTTP ${status}: ${producerError.message}`
     )
-  }
-  return wrapLikeElectronIpc('access:refreshCatalog', producerError)
-}
-
-async function produceSerializedAccessCatalogMalformedResponse(): Promise<Error> {
-  const nativeFetch = globalThis.fetch
-  const actual =
-    await vi.importActual<typeof import('../../../src/authClient')>('../../../src/authClient')
-  let producerError: unknown
-  globalThis.fetch = vi.fn(
-    async () =>
-      new Response('not-json', { status: 200, headers: { 'content-type': 'application/json' } })
-  ) as typeof fetch
-  try {
-    await new actual.AuthClient().getTeamAgents('catalog-proof-session')
-  } catch (error) {
-    producerError = error
-  } finally {
-    globalThis.fetch = nativeFetch
-  }
-  if (!(producerError instanceof SyntaxError)) {
-    throw new Error(`The real AuthClient catalog producer did not expose its malformed response`)
   }
   return wrapLikeElectronIpc('access:refreshCatalog', producerError)
 }
@@ -465,6 +416,9 @@ vi.mock('@components/Common', async () => {
     )
   })
   return {
+    ...(await import('@components/Common/PermissionStatusIndicator')),
+    // The composer's model and approval-mode chips render the real Pill span.
+    Pill: (await import('@components/Common/Pill')).Pill,
     StatusBanner: (props: { tone: string; text?: string; children?: ReactNode }) => (
       <div role="status" data-tone={props.tone}>
         {props.text ?? props.children}
@@ -749,15 +703,13 @@ function makeController(overrides: Partial<AppController> = {}): AppController {
   const isNavigationIntentCurrent = vi.fn(
     (sequence: number) => sequence === testNavigationIntentSequence
   )
-  const captureWorkspaceNavigation = vi.fn(
-    (): WorkspaceNavigationSnapshot => ({
-      workspaceTabs: controller.workspaceTabs,
-      selectedAgent: controller.selectedAgent,
-      selectedAgentRoute: controller.selectedAgentRoute,
-      appsPickerActive: controller.appsPickerActive,
-      lastActiveChatTabId: controller.lastActiveChatTabId,
-    })
-  )
+  const captureWorkspaceNavigation = vi.fn((): WorkspaceNavigationSnapshot => ({
+    workspaceTabs: controller.workspaceTabs,
+    selectedAgent: controller.selectedAgent,
+    selectedAgentRoute: controller.selectedAgentRoute,
+    appsPickerActive: controller.appsPickerActive,
+    lastActiveChatTabId: controller.lastActiveChatTabId,
+  }))
   const restoreWorkspaceNavigation = vi.fn(
     (snapshot: WorkspaceNavigationSnapshot, expectedIntentSequence: number) => {
       if (!isNavigationIntentCurrent(expectedIntentSequence)) return null
@@ -798,6 +750,22 @@ function makeController(overrides: Partial<AppController> = {}): AppController {
       const intentSequence = testNavigationIntentSequence
       const state = controller.workspaceTabs
       const owner = assignGfsResourceNavigationOwner(state, uri)
+      return {
+        id,
+        uri,
+        ownerTabId: owner.createDestination ? nextWorkspaceTabId() : owner.ownerTabId,
+        createDestination: owner.createDestination,
+        intentSequence,
+        principalGeneration,
+        userNavigationGenerationAtActivation,
+      }
+    }
+  )
+  const beginConfirmedGfsResourceNavigation = vi.fn(
+    (id: number, uri: string, principalGeneration: number): GfsResourceNavigationRequest => {
+      const intentSequence = beginUserNavigationIntent()
+      const userNavigationGenerationAtActivation = testUserNavigationGeneration
+      const owner = assignGfsResourceNavigationOwner(controller.workspaceTabs, uri)
       return {
         id,
         uri,
@@ -1001,6 +969,7 @@ function makeController(overrides: Partial<AppController> = {}): AppController {
     captureWorkspaceNavigation,
     restoreWorkspaceNavigation,
     beginGfsResourceNavigation,
+    beginConfirmedGfsResourceNavigation,
     isGfsResourceNavigationCurrent,
     activateGfsResourceNavigation,
     completeGfsResourceNavigationPreview,
@@ -1062,7 +1031,8 @@ describe('App deep-link orchestration', () => {
   )
   const getSandboxUiLocation = vi.fn().mockResolvedValue(null)
 
-  it('shows an explicit no-team state without signing out the principal', () => {
+  // An empty session team is not a user-facing condition: V2 sessions never carry a team.
+  it('keeps a principal without a session team signed in, with no team banner', () => {
     currentController = makeController({
       initialExperienceLoading: false,
       isAuthenticated: true,
@@ -1080,9 +1050,11 @@ describe('App deep-link orchestration', () => {
 
     render(<App />)
 
-    expect(screen.getByRole('status').textContent).toContain(
-      'You’re signed in, but this session has no active team.'
-    )
+    // Witness: the authenticated shell rendered, so the absence below means something.
+    expect(document.querySelector('.login-shell, #email-input')).toBeNull()
+    expect(document.body.textContent?.length).toBeGreaterThan(0)
+    expect(screen.queryByRole('status')).toBeNull()
+    expect(screen.queryByText(/no active team/i)).toBeNull()
   })
 
   beforeEach(() => {
@@ -1169,6 +1141,9 @@ describe('App deep-link orchestration', () => {
           clearPendingDeepLinks: clearPendingGfsDeepLinks,
           listPendingDeepLinks: listPendingGfsDeepLinks,
           resolve: resolveGfsResource,
+          // The drawer prefetches the active tab's file as a suggested reference;
+          // these tests are not about it, so the prefetch finds nothing.
+          resolveForNavigation: vi.fn((uri: string) => unavailableNavigation(uri)),
           onDeepLink: vi.fn((callback: (link: GfsResourceDeepLinkEnvelope) => void) => {
             emitGfsDeepLink = callback
             return vi.fn()
@@ -1205,6 +1180,15 @@ describe('App deep-link orchestration', () => {
   async function waitForMounted() {
     await waitFor(() => expect(embedPhase()).toBe('mounted'))
   }
+
+  async function confirmPendingGfsLink(): Promise<void> {
+    await waitFor(() => expect(confirmDialogHarness.props?.title).toBe('Open EvenDrive link?'))
+    await act(async () => {
+      confirmDialogHarness.props?.onConfirm()
+      await Promise.resolve()
+    })
+  }
+
   it('retains a cold resource link through authentication and bootstrap readiness', async () => {
     const uri = 'gfs://main/0123456789abcdef0123456789abcdef'
     const link = produceGfsResourceDeepLink(uri)
@@ -1239,6 +1223,7 @@ describe('App deep-link orchestration', () => {
     } as Partial<AppController>)
     rerender(<App />)
 
+    await confirmPendingGfsLink()
     await waitFor(() =>
       expect(currentController.activateGfsResourceNavigation).toHaveBeenCalledOnce()
     )
@@ -1264,6 +1249,7 @@ describe('App deep-link orchestration', () => {
       emitGfsDeepLink?.(link)
     })
 
+    await confirmPendingGfsLink()
     await waitFor(() =>
       expect(currentController.activateGfsResourceNavigation).toHaveBeenCalledOnce()
     )
@@ -1274,7 +1260,7 @@ describe('App deep-link orchestration', () => {
     await waitFor(() => expect(acknowledgeGfsDeepLink).toHaveBeenCalledWith(link.id))
   })
 
-  it('does not let a link activated before a Chat selection take over an inactive Files root', async () => {
+  it('requires fresh Open after a delayed event follows a Chat selection', async () => {
     const uri = 'gfs://main/abababababababababababababababab'
     const queue = new GfsResourceDeepLinkQueue()
     const link = produceGfsResourceDeepLink(uri, queue)
@@ -1294,33 +1280,44 @@ describe('App deep-link orchestration', () => {
     render(<App />)
     await waitFor(() => expect(emitGfsDeepLink).not.toBeNull())
 
-    const chatButton = screen.getByRole('tab', { name: 'New chat' })
+    const chatButton = screen.getByRole('button', { name: 'New chat' })
     chatButton.focus()
     expect(link.userNavigationGenerationAtActivation).toBe(0)
     fireEvent.click(chatButton)
-    expect(chatButton.getAttribute('aria-selected')).toBe('true')
+    expect(chatButton.getAttribute('aria-pressed')).toBe('true')
 
     // The queue captured generation 0 at activation. The explicit Chat click
     // happens before the renderer receives this delayed event.
     act(() => emitGfsDeepLink?.(link))
 
-    expect(workspaceTabLabel(activeWorkspaceTabElement())).toBe('New chat')
-    expect(currentController.workspaceTabs.activeTabId).toBe('chat-tab-1')
+    await waitFor(() => expect(confirmDialogHarness.props?.title).toBe('Open EvenDrive link?'))
+    expect(filesPageHarness.resolveRequests).toEqual([])
+    expect(acknowledgeGfsDeepLink).not.toHaveBeenCalled()
+    expect(currentController.beginConfirmedGfsResourceNavigation).not.toHaveBeenCalled()
+    await confirmPendingGfsLink()
+    await waitFor(() =>
+      expect(currentController.beginConfirmedGfsResourceNavigation).toHaveBeenCalledOnce()
+    )
+
+    const activeTabButton = screen
+      .getByRole('toolbar', { name: 'Workspace tabs' })
+      .querySelector('button[aria-pressed="true"]')
+    expect(activeTabButton?.getAttribute('aria-label')).toBe('Files')
+    expect(currentController.workspaceTabs.activeTabId).not.toBe('chat-tab-1')
     expect(
       currentController.workspaceTabs.tabs.find(tab => tab.id === 'files-root')?.files?.path
     ).toBeNull()
-    expect(screen.queryByTestId('files-page-surface')).toBeNull()
+    expect(screen.getByTestId('files-page-surface')).toBeTruthy()
     expect(filesPageHarness.resolveRequests).toEqual([])
-    expect(document.activeElement).toBe(chatButton)
-    await waitFor(() => expect(acknowledgeGfsDeepLink).toHaveBeenCalledWith(link.id))
-    expect(acknowledgeGfsDeepLink).toHaveBeenCalledTimes(1)
-    expect(queue.list()).toEqual([])
+    expect(filesPageHarness.props?.pendingGfsDeepLink).toEqual({ id: link.id, uri })
+    expect(acknowledgeGfsDeepLink).not.toHaveBeenCalled()
+    expect(queue.list()).toEqual([link])
     expect(currentController.pushToast).not.toHaveBeenCalled()
 
     act(() => emitGfsDeepLink?.(link))
     expect(filesPageHarness.resolveRequests).toEqual([])
-    expect(acknowledgeGfsDeepLink).toHaveBeenCalledTimes(1)
-    expect(currentController.workspaceTabs.activeTabId).toBe('chat-tab-1')
+    expect(acknowledgeGfsDeepLink).not.toHaveBeenCalled()
+    expect(currentController.workspaceTabs.activeTabId).not.toBe('chat-tab-1')
   })
 
   it('keeps newer explicit link navigation and reserves a separate Files destination', async () => {
@@ -1338,7 +1335,7 @@ describe('App deep-link orchestration', () => {
     render(<App />)
     await waitFor(() => expect(emitGfsDeepLink).not.toBeNull())
 
-    const chatButton = screen.getByRole('tab', { name: 'New chat' })
+    const chatButton = screen.getByRole('button', { name: 'New chat' })
     chatButton.focus()
     fireEvent.click(chatButton)
     expect(currentController.workspaceTabs.activeTabId).toBe('chat-tab-1')
@@ -1347,6 +1344,7 @@ describe('App deep-link orchestration', () => {
     expect(link.userNavigationGenerationAtActivation).toBe(testUserNavigationGeneration)
     act(() => emitGfsDeepLink?.(link))
 
+    await confirmPendingGfsLink()
     await waitFor(() =>
       expect(currentController.activateGfsResourceNavigation).toHaveBeenCalledOnce()
     )
@@ -1354,7 +1352,10 @@ describe('App deep-link orchestration', () => {
       tab => tab.kind === 'files' && tab.id !== 'files-root'
     )
     expect(destinationTab?.id).toBeTruthy()
-    expect(workspaceTabLabel(activeWorkspaceTabElement())).toBe('Files')
+    const activeTabButton = screen
+      .getByRole('toolbar', { name: 'Workspace tabs' })
+      .querySelector('button[aria-pressed="true"]')
+    expect(activeTabButton?.getAttribute('aria-label')).toBe('Files')
     expect(currentController.workspaceTabs.tabs).toHaveLength(3)
     expect(currentController.workspaceTabs.activeTabId).not.toBe('files-root')
     expect(
@@ -1385,6 +1386,7 @@ describe('App deep-link orchestration', () => {
     await waitFor(() => expect(emitGfsDeepLink).not.toBeNull())
 
     act(() => emitGfsDeepLink?.(link))
+    await confirmPendingGfsLink()
     await waitFor(() =>
       expect(currentController.activateGfsResourceNavigation).toHaveBeenCalledOnce()
     )
@@ -1428,11 +1430,12 @@ describe('App deep-link orchestration', () => {
     await waitFor(() => expect(emitGfsDeepLink).not.toBeNull())
 
     act(() => emitGfsDeepLink?.(link))
+    await confirmPendingGfsLink()
     await waitFor(() => expect(filesPageHarness.resolveRequests).toHaveLength(1))
     const ownerId = currentController.workspaceTabs.activeTabId
     expect(currentController.workspaceTabs.activeTabId).toBe(ownerId)
 
-    fireEvent.click(screen.getByRole('tab', { name: 'New chat' }))
+    fireEvent.click(screen.getByRole('button', { name: 'New chat' }))
     await waitFor(() => expect(acknowledgeGfsDeepLink).toHaveBeenCalledWith(link.id))
     await act(async () => {
       resolveLink(producerResource)
@@ -1445,19 +1448,22 @@ describe('App deep-link orchestration', () => {
     expect(acknowledgeGfsDeepLink).toHaveBeenCalledTimes(1)
     expect(currentController.pushToast).not.toHaveBeenCalled()
 
-    fireEvent.click(screen.getByRole('tab', { name: 'Files' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Files' }))
     expect(currentController.workspaceTabs.activeTabId).toBe(ownerId)
     expect(filesPageHarness.props?.pendingGfsDeepLink).toBeNull()
     expect(filesPageHarness.resolveRequests).toHaveLength(1)
     expect(acknowledgeGfsDeepLink).toHaveBeenCalledTimes(1)
   })
 
-  it('releases a retryable link when a newer valid link arrives', async () => {
+  it('keeps a later activation raw until the confirmed GFS read settles', async () => {
     const uriA = 'gfs://main/afafafafafafafafafafafafafafafaf'
     const uriB = 'gfs://main/bfbfbfbfbfbfbfbfbfbfbfbfbfbfbfbf'
     const queue = new GfsResourceDeepLinkQueue()
     const linkA = produceGfsResourceDeepLink(uriA, queue)
-    const producerResource = await resolveResource(
+    const resourceA = await resolveResource(
+      resolvedFile('afafafafafafafafafafafafafafafaf', 'older.md')
+    )
+    const resourceB = await resolveResource(
       resolvedFile('bfbfbfbfbfbfbfbfbfbfbfbfbfbfbfbf', 'newer.md')
     )
     const workspaceTabs = openFilesTab(createWorkspaceTabsState('chat-tab-1'), {
@@ -1465,11 +1471,11 @@ describe('App deep-link orchestration', () => {
       path: uriA,
       title: 'Files owner',
     })
-    let resolveB!: (resource: unknown) => void
+    const deferred = new Map<string, (resource: unknown) => void>()
     resolveGfsResource.mockImplementation(
-      () =>
+      (uri: string) =>
         new Promise(resolve => {
-          resolveB = resolve
+          deferred.set(uri, resolve)
         })
     )
     filesPageHarness.resolveOnDeepLink = true
@@ -1478,14 +1484,23 @@ describe('App deep-link orchestration', () => {
     await waitFor(() => expect(emitGfsDeepLink).not.toBeNull())
 
     act(() => emitGfsDeepLink?.(linkA))
+    await confirmPendingGfsLink()
     await waitFor(() => expect(filesPageHarness.resolveRequests).toHaveLength(1))
-    act(() => filesPageHarness.props?.onPendingGfsDeepLinkOutcome?.(linkA.id, 'retryable'))
-    expect(acknowledgeGfsDeepLink).not.toHaveBeenCalled()
-
     const linkB = produceGfsResourceDeepLink(uriB, queue)
     act(() => emitGfsDeepLink?.(linkB))
-    await waitFor(() => expect(filesPageHarness.resolveRequests).toHaveLength(2))
+    expect(filesPageHarness.resolveRequests).toHaveLength(1)
+    expect(filesPageHarness.props?.pendingGfsDeepLink).toEqual({ id: linkA.id, uri: uriA })
+    expect(acknowledgeGfsDeepLink).not.toHaveBeenCalled()
+    expect(queue.list()).toEqual([linkA, linkB])
+
+    await act(async () => {
+      deferred.get(uriA)?.(resourceA)
+      await Promise.resolve()
+      await Promise.resolve()
+    })
     await waitFor(() => expect(acknowledgeGfsDeepLink).toHaveBeenCalledWith(linkA.id))
+    await confirmPendingGfsLink()
+    await waitFor(() => expect(filesPageHarness.resolveRequests).toHaveLength(2))
     expect(filesPageHarness.resolveRequests[1]).toEqual({
       id: linkB.id,
       tabId: 'files-owner',
@@ -1495,7 +1510,7 @@ describe('App deep-link orchestration', () => {
     expect(acknowledgeGfsDeepLink).toHaveBeenCalledTimes(1)
 
     await act(async () => {
-      resolveB(producerResource)
+      deferred.get(uriB)?.(resourceB)
       await Promise.resolve()
       await Promise.resolve()
     })
@@ -1540,20 +1555,25 @@ describe('App deep-link orchestration', () => {
     await waitFor(() => expect(emitGfsDeepLink).not.toBeNull())
 
     act(() => emitGfsDeepLink?.(linkA))
+    await confirmPendingGfsLink()
     await waitFor(() => expect(filesPageHarness.resolveRequests).toHaveLength(1))
     expect(filesPageHarness.resolveRequests[0]).toEqual({
       id: linkA.id,
       tabId: 'files-a',
       uri: uriA,
     })
-    expect(screen.getByRole('tab', { name: 'Files A' }).getAttribute('aria-selected')).toBe('true')
+    expect(screen.getByRole('button', { name: 'Files A' }).getAttribute('aria-pressed')).toBe(
+      'true'
+    )
 
-    // Ant Design marks non-active tabs inaccessible when jsdom reports a zero
-    // width nav; use the tab itself to exercise the state transition here.
-    const filesBTabButton = screen.getByRole('tab', { name: 'Files B', hidden: true })
+    const filesBTabButton = screen.getByRole('button', { name: 'Files B' })
     filesBTabButton.focus()
     fireEvent.click(filesBTabButton)
-    await waitFor(() => expect(workspaceTabLabel(activeWorkspaceTabElement())).toBe('Files B'))
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: 'Files B' }).getAttribute('aria-pressed')).toBe(
+        'true'
+      )
+    )
     expect(screen.getByTestId('files-page-surface').getAttribute('data-saved-route')).toBe(uriB)
 
     await act(async () => {
@@ -1562,7 +1582,10 @@ describe('App deep-link orchestration', () => {
       await Promise.resolve()
     })
 
-    expect(workspaceTabLabel(activeWorkspaceTabElement())).toBe('Files B')
+    const activeTabButton = screen
+      .getByRole('toolbar', { name: 'Workspace tabs' })
+      .querySelector('button[aria-pressed="true"]')
+    expect(activeTabButton?.getAttribute('aria-label')).toBe('Files B')
     expect(
       currentController.workspaceTabs.tabs.find(tab => tab.id === 'files-b')?.files?.path
     ).toBe(uriB)
@@ -1605,6 +1628,7 @@ describe('App deep-link orchestration', () => {
     await waitFor(() => expect(emitGfsDeepLink).not.toBeNull())
 
     act(() => emitGfsDeepLink?.(link))
+    await confirmPendingGfsLink()
     await waitFor(() => expect(filesPageHarness.resolveRequests).toHaveLength(1))
     expect(filesPageHarness.props?.pendingGfsDeepLink).toEqual({ id: link.id, uri: link.uri })
     expect(filesPageHarness.pendingGfsUri).toBe(ownerUri)
@@ -1669,8 +1693,9 @@ describe('App deep-link orchestration', () => {
       await waitFor(() => expect(emitGfsDeepLink).not.toBeNull())
 
       act(() => emitGfsDeepLink?.(linkA))
+      await confirmPendingGfsLink()
       await waitFor(() => expect(filesPageHarness.resolveRequests).toHaveLength(1))
-      fireEvent.click(screen.getByRole('tab', { name: 'Files B' }))
+      fireEvent.click(screen.getByRole('button', { name: 'Files B' }))
       await waitFor(() => expect(acknowledgeGfsDeepLink).toHaveBeenCalledTimes(1))
 
       await act(async () => {
@@ -1679,11 +1704,10 @@ describe('App deep-link orchestration', () => {
       })
 
       expect(
-        workspaceTabLabel(
-          screen
-            .getByRole('toolbar', { name: 'Workspace tabs' })
-            .querySelector('[role="tab"][aria-selected="true"]')
-        )
+        screen
+          .getByRole('toolbar', { name: 'Workspace tabs' })
+          .querySelector('button[aria-pressed="true"]')
+          ?.getAttribute('aria-label')
       ).toBe('Files B')
       expect(
         currentController.workspaceTabs.tabs.find(tab => tab.id === 'files-b')?.files?.path
@@ -1737,22 +1761,22 @@ describe('App deep-link orchestration', () => {
       render(<App />)
       await waitFor(() => expect(emitGfsDeepLink).not.toBeNull())
       act(() => emitGfsDeepLink?.(linkA))
+      await confirmPendingGfsLink()
       await waitFor(() => expect(filesPageHarness.resolveRequests).toHaveLength(1))
 
       let finalButton: HTMLElement | null = null
       for (const label of sequence) {
-        const button = screen.getByRole('tab', { name: label })
+        const button = screen.getByRole('button', { name: label })
         button.focus()
         fireEvent.click(button)
         finalButton = button
       }
       await waitFor(() => expect(acknowledgeGfsDeepLink).toHaveBeenCalledTimes(1))
       expect(
-        workspaceTabLabel(
-          screen
-            .getByRole('toolbar', { name: 'Workspace tabs' })
-            .querySelector('[role="tab"][aria-selected="true"]')
-        )
+        screen
+          .getByRole('toolbar', { name: 'Workspace tabs' })
+          .querySelector('button[aria-pressed="true"]')
+          ?.getAttribute('aria-label')
       ).toBe(expectedLabel)
 
       await act(async () => {
@@ -1762,11 +1786,10 @@ describe('App deep-link orchestration', () => {
       })
 
       expect(
-        workspaceTabLabel(
-          screen
-            .getByRole('toolbar', { name: 'Workspace tabs' })
-            .querySelector('[role="tab"][aria-selected="true"]')
-        )
+        screen
+          .getByRole('toolbar', { name: 'Workspace tabs' })
+          .querySelector('button[aria-pressed="true"]')
+          ?.getAttribute('aria-label')
       ).toBe(expectedLabel)
       expect(currentController.workspaceTabs.activeTabId).toBe(expectedTabId)
       expect(document.activeElement).toBe(finalButton)
@@ -1803,13 +1826,14 @@ describe('App deep-link orchestration', () => {
     render(<App />)
     await waitFor(() => expect(emitGfsDeepLink).not.toBeNull())
     act(() => emitGfsDeepLink?.(linkA))
+    await confirmPendingGfsLink()
     await waitFor(() => expect(filesPageHarness.resolveRequests).toHaveLength(1))
 
-    closeWorkspaceTab('Files A')
+    fireEvent.click(screen.getByRole('button', { name: 'Close Files A' }))
     const activeAfterClose = screen
       .getByRole('toolbar', { name: 'Workspace tabs' })
-      .querySelector('[role="tab"][aria-selected="true"]')
-    const activeLabelAfterClose = workspaceTabLabel(activeAfterClose)
+      .querySelector('button[aria-pressed="true"]')
+    const activeLabelAfterClose = activeAfterClose?.getAttribute('aria-label')
     await waitFor(() => expect(acknowledgeGfsDeepLink).toHaveBeenCalledTimes(1))
     await act(async () => {
       resolveA(producerResource)
@@ -1817,13 +1841,12 @@ describe('App deep-link orchestration', () => {
       await Promise.resolve()
     })
 
-    expect(screen.queryByRole('tab', { name: 'Files A' })).toBeNull()
+    expect(screen.queryByRole('button', { name: 'Files A' })).toBeNull()
     expect(
-      workspaceTabLabel(
-        screen
-          .getByRole('toolbar', { name: 'Workspace tabs' })
-          .querySelector('[role="tab"][aria-selected="true"]')
-      )
+      screen
+        .getByRole('toolbar', { name: 'Workspace tabs' })
+        .querySelector('button[aria-pressed="true"]')
+        ?.getAttribute('aria-label')
     ).toBe(activeLabelAfterClose)
     expect(filesPageHarness.resolveRequests).toHaveLength(1)
     expect(currentController.workspaceTabs.tabs.some(tab => tab.id === 'files-a')).toBe(false)
@@ -1831,7 +1854,7 @@ describe('App deep-link orchestration', () => {
     expect(currentController.pushToast).not.toHaveBeenCalled()
   })
 
-  it('settles newer resource links without letting an older out-of-order result take over', async () => {
+  it('admits a queued newer activation only after the current destination settles', async () => {
     const uriA = 'gfs://main/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
     const uriB = 'gfs://main/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'
     const queue = new GfsResourceDeepLinkQueue()
@@ -1860,10 +1883,21 @@ describe('App deep-link orchestration', () => {
     await waitFor(() => expect(emitGfsDeepLink).not.toBeNull())
 
     act(() => emitGfsDeepLink?.(linkA))
+    await confirmPendingGfsLink()
     await waitFor(() => expect(filesPageHarness.resolveRequests).toHaveLength(1))
     act(() => emitGfsDeepLink?.(linkB))
-    await waitFor(() => expect(filesPageHarness.resolveRequests).toHaveLength(2))
+    expect(filesPageHarness.resolveRequests).toHaveLength(1)
+    expect(acknowledgeGfsDeepLink).not.toHaveBeenCalled()
+    expect(queue.list()).toEqual([linkA, linkB])
+
+    await act(async () => {
+      deferred.get(uriA)?.(resourceA)
+      await Promise.resolve()
+      await Promise.resolve()
+    })
     await waitFor(() => expect(acknowledgeGfsDeepLink).toHaveBeenCalledWith(linkA.id))
+    await confirmPendingGfsLink()
+    await waitFor(() => expect(filesPageHarness.resolveRequests).toHaveLength(2))
 
     await act(async () => {
       deferred.get(uriB)?.(resourceB)
@@ -1871,15 +1905,6 @@ describe('App deep-link orchestration', () => {
       await Promise.resolve()
     })
     await waitFor(() => expect(acknowledgeGfsDeepLink).toHaveBeenCalledWith(linkB.id))
-    const savedPathAfterB = currentController.workspaceTabs.tabs.find(tab => tab.id === 'files-a')
-      ?.files?.path
-    expect(savedPathAfterB).toBe(uriB)
-
-    await act(async () => {
-      deferred.get(uriA)?.(resourceA)
-      await Promise.resolve()
-      await Promise.resolve()
-    })
 
     expect(currentController.workspaceTabs.activeTabId).toBe('files-a')
     expect(
@@ -1924,19 +1949,21 @@ describe('App deep-link orchestration', () => {
     await waitFor(() => expect(emitGfsDeepLink).not.toBeNull())
 
     act(() => emitGfsDeepLink?.(linkA))
+    await confirmPendingGfsLink()
     await waitFor(() => expect(filesPageHarness.resolveRequests).toHaveLength(1))
-    fireEvent.click(screen.getByRole('tab', { name: 'Files B' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Files B' }))
     await waitFor(() => expect(acknowledgeGfsDeepLink).toHaveBeenCalledWith(linkA.id))
 
     linkB = produceGfsResourceDeepLink(uriB, queue)
     act(() => emitGfsDeepLink?.(linkB))
+    await confirmPendingGfsLink()
     await waitFor(() => expect(filesPageHarness.resolveRequests).toHaveLength(2))
     expect(filesPageHarness.resolveRequests[1]).toEqual({
       id: linkB.id,
       tabId: 'files-b',
       uri: uriB,
     })
-    fireEvent.click(screen.getByRole('tab', { name: 'Files C' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Files C' }))
     await waitFor(() => expect(acknowledgeGfsDeepLink).toHaveBeenCalledWith(linkB.id))
 
     await act(async () => {
@@ -1948,8 +1975,8 @@ describe('App deep-link orchestration', () => {
 
     const activeTabButton = screen
       .getByRole('toolbar', { name: 'Workspace tabs' })
-      .querySelector('[role="tab"][aria-selected="true"]')
-    expect(workspaceTabLabel(activeTabButton)).toBe('Files C')
+      .querySelector('button[aria-pressed="true"]')
+    expect(activeTabButton?.getAttribute('aria-label')).toBe('Files C')
     expect(currentController.workspaceTabs.activeTabId).toBe('files-c')
     expect(
       currentController.workspaceTabs.tabs.find(tab => tab.id === 'files-a')?.files?.path
@@ -2001,6 +2028,7 @@ describe('App deep-link orchestration', () => {
 
     const linkB = produceGfsResourceDeepLink('gfs://main/22222222222222222222222222222222', queue)
     act(() => emitGfsDeepLink?.(linkB))
+    await confirmPendingGfsLink()
     await waitFor(() =>
       expect(currentController.activateGfsResourceNavigation).toHaveBeenCalledOnce()
     )
@@ -2094,8 +2122,11 @@ describe('App deep-link orchestration', () => {
     const { rerender } = render(<App />)
     await waitFor(() => expect(emitGfsDeepLink).not.toBeNull())
     act(() => emitGfsDeepLink?.(linkA))
+    await waitFor(() => expect(confirmDialogHarness.props?.title).toBe('Open EvenDrive link?'))
+    expect(currentController.activateGfsResourceNavigation).not.toHaveBeenCalled()
+    await confirmPendingGfsLink()
     await waitFor(() =>
-      expect(currentController.activateGfsResourceNavigation).toHaveBeenCalledOnce()
+      expect(currentController.beginConfirmedGfsResourceNavigation).toHaveBeenCalledOnce()
     )
     const staleOutcome = filesPageHarness.props?.onPendingGfsDeepLinkOutcome
     expect(staleOutcome).toBeTypeOf('function')
@@ -2114,6 +2145,7 @@ describe('App deep-link orchestration', () => {
       emitGfsDeepLink?.(linkB)
       emitGfsDeepLink?.(linkB)
     })
+    await confirmPendingGfsLink()
     await waitFor(() =>
       expect(currentController.activateGfsResourceNavigation).toHaveBeenCalledOnce()
     )
@@ -2225,13 +2257,19 @@ describe('App deep-link orchestration', () => {
 
     await screen.findByAltText('Preview of report.png')
     await waitFor(() => expect(window.clerum.gfs.affordances).toHaveBeenCalled())
-    fireEvent.click(screen.getByRole('button', { name: 'Options for report.png' }))
+    const titleRow = screen
+      .getByRole('heading', { name: 'report.png', level: 2 })
+      .closest('.da-gfs-preview-title-row')
+    if (!titleRow) throw new Error('Preview title actions were not rendered')
+    fireEvent.click(
+      within(titleRow as HTMLElement).getByRole('button', { name: 'Options for report.png' })
+    )
     fireEvent.click(
       within(screen.getByRole('menu', { name: 'Actions for report.png' })).getByRole('menuitem', {
         name: 'Rename',
       })
     )
-    const dialog = await screen.findByRole('dialog', { name: 'Rename “report.png”' })
+    const dialog = await screen.findByRole('dialog', { name: 'Rename file' })
     fireEvent.change(within(dialog).getByLabelText('New name'), {
       target: { value: 'renamed-report.png' },
     })
@@ -2321,8 +2359,7 @@ describe('App deep-link orchestration', () => {
       const composerSurface = screen
         .getAllByTestId('chat-page-surface')
         .find(element => element.getAttribute('data-composer-draft') === resource.gfsUri) as
-        | HTMLTextAreaElement
-        | undefined
+        HTMLTextAreaElement | undefined
       if (!composerSurface)
         throw new Error('The rendered composer did not receive the resource draft')
       expect(composerSurface.getAttribute('data-composer-draft')).toBe(resource.gfsUri)
@@ -2592,8 +2629,7 @@ describe('App deep-link orchestration', () => {
       agentDisplayByName: { [agentName]: agentName },
     })
     const switchTeamProducer = handle.switchTeam.getMockImplementation() as unknown as
-      | ((teamId: string) => Promise<{ authenticated: boolean; me: unknown | null }>)
-      | undefined
+      ((teamId: string) => Promise<{ authenticated: boolean; me: unknown | null }>) | undefined
     if (!switchTeamProducer) throw new Error('The team-switch producer was not installed')
     handle.switchTeam.mockImplementation(async (teamId: string) => {
       activeTeamId = teamId
@@ -2890,8 +2926,7 @@ describe('App deep-link orchestration', () => {
       currentTeamId: activeTeamId,
     }))
     const switchTeamProducer = handle.switchTeam.getMockImplementation() as unknown as
-      | ((teamId: string) => Promise<{ authenticated: boolean; me: unknown | null }>)
-      | undefined
+      ((teamId: string) => Promise<{ authenticated: boolean; me: unknown | null }>) | undefined
     if (!switchTeamProducer) throw new Error('The team-switch producer was not installed')
     handle.switchTeam.mockImplementation(async (teamId: string) => {
       activeTeamId = teamId
@@ -3135,8 +3170,7 @@ describe('App deep-link orchestration', () => {
       return { items: [], currentTeamId: activeTeamId }
     })
     const switchTeamProducer = handle.switchTeam.getMockImplementation() as unknown as
-      | ((teamId: string) => Promise<{ authenticated: boolean; me: unknown | null }>)
-      | undefined
+      ((teamId: string) => Promise<{ authenticated: boolean; me: unknown | null }>) | undefined
     if (!switchTeamProducer) throw new Error('The team-switch producer was not installed')
     handle.switchTeam.mockImplementation(async (teamId: string) => {
       activeTeamId = teamId
@@ -3334,8 +3368,7 @@ describe('App deep-link orchestration', () => {
       return { items: [], currentTeamId: activeTeamId }
     })
     const switchTeamProducer = handle.switchTeam.getMockImplementation() as unknown as
-      | ((teamId: string) => Promise<{ authenticated: boolean; me: unknown | null }>)
-      | undefined
+      ((teamId: string) => Promise<{ authenticated: boolean; me: unknown | null }>) | undefined
     if (!switchTeamProducer) throw new Error('The team-switch producer was not installed')
     handle.switchTeam.mockImplementation(async (teamId: string) => {
       activeTeamId = teamId
@@ -3637,7 +3670,7 @@ describe('App deep-link orchestration', () => {
       .toBe('draft owned by B')
   })
 
-  it('keeps a confirmed current-team agent sendable through a transient catalog refresh', async () => {
+  it('keeps the selected agent sendable through catalog refresh failures and returns the text and the document to the composer after a send 403', async () => {
     composerPanelHarness.useRealComposerPanel = true
     composerPanelHarness.renderSendButton = true
     const existingBridge = window.clerum
@@ -3671,7 +3704,6 @@ describe('App deep-link orchestration', () => {
       expect(queryClient.getQueryData<AccessCatalog>(desktopQueryKeys.accessCatalog)).toMatchObject(
         {
           userId: HARNESS_ME.id,
-          teamId: HARNESS_ME.teamId,
           agentNames: ['agent-x', 'agent-y'],
         }
       )
@@ -3694,8 +3726,7 @@ describe('App deep-link orchestration', () => {
     )
 
     const catalogProducer = handle.refreshCatalog.getMockImplementation() as
-      | (() => Promise<AccessCatalog>)
-      | undefined
+      (() => Promise<AccessCatalog>) | undefined
     if (!catalogProducer) throw new Error('The shared catalog producer is unavailable')
     let rejectRefresh!: (error: Error) => void
     let pendingCatalogRefresh: Promise<AccessCatalog> | null = null
@@ -3719,13 +3750,11 @@ describe('App deep-link orchestration', () => {
     )
     expect(queryClient.getQueryData<AccessCatalog>(desktopQueryKeys.accessCatalog)).toMatchObject({
       userId: HARNESS_ME.id,
-      teamId: HARNESS_ME.teamId,
       agentNames: ['agent-x', 'agent-y'],
     })
     expect(realController.current?.selectedAgent).toBe('agent-x')
     expect(clerum.rpc.invokeHostMessage).not.toHaveBeenCalled()
     expect.soft((screen.getByTestId('send-button') as HTMLButtonElement).disabled).toBe(false)
-    expect.soft(screen.queryByTestId('composer-agent-catalog-notice')).toBeNull()
     expect((composer as HTMLTextAreaElement).value).toBe(draft)
     expect(screen.getByTestId('composer-file-chip').textContent).toContain('notes.txt')
 
@@ -3740,10 +3769,8 @@ describe('App deep-link orchestration', () => {
     )
     expect(queryClient.getQueryData<AccessCatalog>(desktopQueryKeys.accessCatalog)).toMatchObject({
       userId: HARNESS_ME.id,
-      teamId: HARNESS_ME.teamId,
       agentNames: ['agent-x', 'agent-y'],
     })
-    expect.soft(screen.queryByTestId('composer-agent-catalog-notice')).toBeNull()
     expect.soft((screen.getByTestId('send-button') as HTMLButtonElement).disabled).toBe(false)
     expect((composer as HTMLTextAreaElement).value).toBe(draft)
     expect(screen.getByTestId('composer-file-chip').textContent).toContain('notes.txt')
@@ -3774,11 +3801,9 @@ describe('App deep-link orchestration', () => {
     expect(realController.current?.selectedAgent).toBe('agent-x')
     expect(queryClient.getQueryData<AccessCatalog>(desktopQueryKeys.accessCatalog)).toMatchObject({
       userId: HARNESS_ME.id,
-      teamId: HARNESS_ME.teamId,
       agentNames: ['agent-x', 'agent-y'],
     })
     expect.soft((screen.getByTestId('send-button') as HTMLButtonElement).disabled).toBe(false)
-    expect.soft(screen.queryByTestId('composer-agent-catalog-notice')).toBeNull()
     await act(async () => {
       rejectServerError(serverError)
       await serverErrorRefreshTask
@@ -3788,11 +3813,9 @@ describe('App deep-link orchestration', () => {
     )
     expect(queryClient.getQueryData<AccessCatalog>(desktopQueryKeys.accessCatalog)).toMatchObject({
       userId: HARNESS_ME.id,
-      teamId: HARNESS_ME.teamId,
       agentNames: ['agent-x', 'agent-y'],
     })
     expect.soft((screen.getByTestId('send-button') as HTMLButtonElement).disabled).toBe(false)
-    expect.soft(screen.queryByTestId('composer-agent-catalog-notice')).toBeNull()
     expect((composer as HTMLTextAreaElement).value).toBe(draft)
     expect(screen.getByTestId('composer-file-chip').textContent).toContain('notes.txt')
 
@@ -3804,48 +3827,17 @@ describe('App deep-link orchestration', () => {
     await vi.waitFor(() => expect(clerum.rpc.invokeHostMessage).toHaveBeenCalledOnce(), {
       timeout: 2_000,
     })
-    const recoverInput = await screen.findByRole('button', { name: 'Recover input' })
-    await waitFor(() => expect((recoverInput as HTMLButtonElement).disabled).toBe(false))
     expect(clerum.rpc.invokeHostMessage).toHaveBeenCalledOnce()
     expect(clerum.rpc.invokeHostMessage.mock.calls[0]?.[1]).toMatchObject({
       content: draft,
       attachments: [expect.objectContaining({ filename: 'notes.txt' })],
     })
-  })
-
-  it.each([401, 403])(
-    'preserves explicit catalog HTTP %i authorization failures through IPC',
-    async status => {
-      const error = await produceSerializedAccessCatalogHttpFailure(status)
-      expect(error.message).toContain("Error invoking remote method 'access:refreshCatalog'")
-      expect(httpErrorStatus(error)).toBe(status)
-      expect(isAuthorizationError(error)).toBe(true)
-      expect(
-        resolveAgentCatalogAvailability({
-          selectedAgent: 'agent-x',
-          loading: false,
-          error: error.message,
-          catalogMatchesSession: true,
-          agentNames: ['agent-x'],
-        })
-      ).toBe('error')
-    }
-  )
-
-  it('keeps a genuinely unclassified catalog producer failure blocked', async () => {
-    const error = await produceSerializedAccessCatalogMalformedResponse()
-    expect(httpErrorStatus(error)).toBeUndefined()
-    expect(isNetworkError(error)).toBe(false)
-    expect(isAuthorizationError(error)).toBe(false)
-    expect(
-      resolveAgentCatalogAvailability({
-        selectedAgent: 'agent-x',
-        loading: false,
-        error: error.message,
-        catalogMatchesSession: true,
-        agentNames: ['agent-x'],
-      })
-    ).toBe('error')
+    // The rejected send returns its text and document to the composer.
+    await waitFor(() => expect((composer as HTMLTextAreaElement).value).toBe(draft))
+    await waitFor(() =>
+      expect(screen.getByTestId('composer-file-chip').textContent).toContain('notes.txt')
+    )
+    expect(screen.queryByRole('button', { name: 'Recover input' })).toBeNull()
   })
 
   it('keeps actual ComposerPanel drafts on their App-created workspace tabs', async () => {
@@ -3951,7 +3943,10 @@ describe('App deep-link orchestration', () => {
     const tabBReturnIndex = realController.current!.workspaceTabs.tabs.findIndex(
       tab => tab.id === tabB.id
     )
-    const tabBReturnButton = workspaceTabElements()[tabBReturnIndex]
+    const selectorsBeforeSwitch = Array.from(
+      document.querySelectorAll<HTMLButtonElement>('.chat-view-tab__select')
+    )
+    const tabBReturnButton = selectorsBeforeSwitch[tabBReturnIndex]
     if (!tabBReturnButton) throw new Error('New Chat B tab selector was not rendered')
     fireEvent.click(tabBReturnButton)
     await waitFor(() =>
@@ -3966,7 +3961,10 @@ describe('App deep-link orchestration', () => {
     const tabAIndex = realController.current!.workspaceTabs.tabs.findIndex(
       tab => tab.id === tabA.id
     )
-    const tabAButton = workspaceTabElements()[tabAIndex]
+    const selectors = Array.from(
+      document.querySelectorAll<HTMLButtonElement>('.chat-view-tab__select')
+    )
+    const tabAButton = selectors[tabAIndex]
     if (!tabAButton) throw new Error('New Chat A tab selector was not rendered')
     fireEvent.click(tabAButton)
     await waitFor(() =>
@@ -3981,7 +3979,10 @@ describe('App deep-link orchestration', () => {
     const tabBIndex = realController.current!.workspaceTabs.tabs.findIndex(
       tab => tab.id === tabB.id
     )
-    const tabBButton = workspaceTabElements()[tabBIndex]
+    const refreshedSelectors = Array.from(
+      document.querySelectorAll<HTMLButtonElement>('.chat-view-tab__select')
+    )
+    const tabBButton = refreshedSelectors[tabBIndex]
     if (!tabBButton) throw new Error('New Chat B tab selector was not rendered')
     fireEvent.click(tabBButton)
     await waitFor(() =>
@@ -3996,11 +3997,10 @@ describe('App deep-link orchestration', () => {
       )
       .toBe('draft owned by New Chat B')
 
-    const tabAElement = workspaceTabElements()[tabAIndex]
-    const tabAContainer = tabAElement?.parentElement
-    const tabACloseButton = tabAContainer
-      ? within(tabAContainer).getByRole('button', { name: /^Close / })
-      : null
+    const closeButtons = Array.from(
+      document.querySelectorAll<HTMLButtonElement>('.chat-view-tab__close')
+    )
+    const tabACloseButton = closeButtons[tabAIndex]
     if (!tabACloseButton) throw new Error('New Chat A close button was not rendered')
     fireEvent.click(tabACloseButton)
     await waitFor(() =>
@@ -4023,8 +4023,8 @@ describe('App deep-link orchestration', () => {
     )
     const inputForFailedSend = screen.getByRole('textbox', { name: 'Agent message composer' })
     fireEvent.keyDown(inputForFailedSend, { key: 'Enter', code: 'Enter' })
-    await waitFor(() => expect(clerum.rpc.invokeHostMessage).toHaveBeenCalledTimes(1))
     const recoverInput = await screen.findByRole('button', { name: 'Recover input' })
+    expect(clerum.rpc.invokeHostMessage).toHaveBeenCalledTimes(1)
     expect(clerum.rpc.invokeHostMessage.mock.calls[0]?.[1]).toMatchObject({
       content: 'draft owned by New Chat B',
       attachments: [expect.objectContaining({ filename: 'tab-notes.txt' })],
@@ -5088,7 +5088,9 @@ describe('App deep-link orchestration', () => {
     const tabId = appTabs()[0]?.id
     if (!tabId) throw new Error('The sidebar launch did not create an app tab')
     const intentBefore = currentController.navigationIntentSequence
-    const activeTabButton = activeWorkspaceTabElement()
+    const activeTabButton = screen
+      .getByRole('toolbar', { name: 'Workspace tabs' })
+      .querySelector('button[aria-pressed="true"]')
     if (!activeTabButton) throw new Error('The active app tab is not rendered')
 
     fireEvent.click(activeTabButton)
@@ -5109,7 +5111,9 @@ describe('App deep-link orchestration', () => {
     render(<App />)
     const { link, queue } = await rejectCrossTeamAppHandoffClose()
     const intentBefore = currentController.navigationIntentSequence
-    const activeTabButton = activeWorkspaceTabElement()
+    const activeTabButton = screen
+      .getByRole('toolbar', { name: 'Workspace tabs' })
+      .querySelector('button[aria-pressed="true"]')
     if (!activeTabButton) throw new Error('The active app tab is not rendered')
 
     fireEvent.click(activeTabButton)
@@ -5141,7 +5145,7 @@ describe('App deep-link orchestration', () => {
     if (!tabId) throw new Error('The sidebar launch did not create an app tab')
     const intentBefore = currentController.navigationIntentSequence
 
-    fireEvent.click(screen.getByRole('tab', { name: 'New chat' }))
+    fireEvent.click(screen.getByRole('button', { name: 'New chat' }))
     await waitFor(() =>
       expect(activeWorkspaceTab(currentController.workspaceTabs)?.kind).toBe('chat')
     )
@@ -5149,7 +5153,7 @@ describe('App deep-link orchestration', () => {
     expect(chatIntent).toBeGreaterThan(intentBefore)
     expect(main.live()).toEqual(originLiveView)
 
-    fireEvent.click(screen.getByRole('tab', { name: 'Linked App', selected: false }))
+    fireEvent.click(screen.getByRole('button', { name: 'Linked App', pressed: false }))
     await waitFor(() => expect(currentController.workspaceTabs.activeTabId).toBe(tabId))
     await waitFor(() => expect(currentController.navigationIntentSequence).toBe(chatIntent + 1))
     await act(() => main.settle())

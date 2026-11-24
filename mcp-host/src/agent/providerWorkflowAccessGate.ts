@@ -3,8 +3,7 @@ import type { IncomingMessage } from '../server/types'
 export type ProviderWorkflowChannel = 'telegram' | 'slack' | 'teams'
 
 export type ProviderWorkflowAccessDenialReason =
-  | 'missing_provider_identity'
-  | 'unverified_provider_identity'
+  'missing_provider_identity' | 'unverified_provider_identity'
 
 export function isProviderWorkflowChannel(
   channelType: string | undefined
@@ -43,7 +42,7 @@ export function looksLikeWorkflowTriggerRequest(content: string): boolean {
     /\b(run|trigger|start|execute)\s+(?:the\s+)?(?:workflow\s+)?(?:recipe\s+)?named\s+[a-z0-9][a-z0-9._-]*\b/.test(
       normalized
     ) ||
-    /\b(run|trigger|start|execute)\s+(?:the\s+)?(?:workflow\s+)?(?:recipe\s+)?[a-z0-9][a-z0-9._-]*-[a-z0-9._-]*\b/.test(
+    /\b(run|trigger|start|execute)\s+(?:the\s+)?(?:workflow\s+)?(?:recipe\s+)?[a-z0-9][a-z0-9._]*-[a-z0-9._-]*\b/.test(
       normalized
     )
 

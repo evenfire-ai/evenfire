@@ -267,10 +267,7 @@ export interface RecipeDependency {
  * One per webhook entry. Spec §7.
  */
 export type WebhookVerificationScheme =
-  | 'hmac-sha256-body'
-  | 'hmac-sha256-timestamp-body'
-  | 'jwt-bearer-jwks'
-  | 'static-bearer'
+  'hmac-sha256-body' | 'hmac-sha256-timestamp-body' | 'jwt-bearer-jwks' | 'static-bearer'
 
 /** Type guard for WebhookVerificationScheme. */
 export function isWebhookVerificationScheme(value: string): value is WebhookVerificationScheme {
@@ -326,9 +323,7 @@ export interface WebhookVerification {
  * to the normal verifier. See spec §7.5.
  */
 export type WebhookSetupHandshakeStrategy =
-  | 'meta-hub-challenge'
-  | 'slack-url-verification'
-  | 'stripe-verify'
+  'meta-hub-challenge' | 'slack-url-verification' | 'stripe-verify'
 
 /** Type guard for WebhookSetupHandshakeStrategy. */
 export function isWebhookSetupHandshakeStrategy(
@@ -439,14 +434,7 @@ export interface SandboxUiSpec {
  * authoritative gate for recipe OAuth clients.
  */
 export type OAuthProvider =
-  | 'salesforce'
-  | 'slack'
-  | 'notion'
-  | 'microsoft-graph'
-  | 'google'
-  | 'monday'
-  | 'clickup'
-  | 'vercel'
+  'salesforce' | 'slack' | 'notion' | 'microsoft-graph' | 'google' | 'monday' | 'clickup' | 'vercel'
 
 export function isOAuthProvider(value: string): value is OAuthProvider {
   return [
@@ -586,11 +574,7 @@ export interface PluginWorkloadSdkCapabilityStatus {
 // ─── WorkflowRecipe CRD ─────────────────────────────────────────────────
 
 export type WorkflowRecipeGfsScope =
-  | 'gfs.read'
-  | 'gfs.write'
-  | 'gfs.delete'
-  | 'gfs.manage_acl'
-  | 'gfs.share'
+  'gfs.read' | 'gfs.write' | 'gfs.delete' | 'gfs.manage_acl' | 'gfs.share'
 
 export interface WorkflowRecipeGfsIntentSpec {
   publishTargets?: Array<{ drive: string; target: string }>
@@ -784,6 +768,22 @@ export interface WorkflowRecipeStatus {
    * recipes in a shared namespace. See issue #571.
    */
   resourceInstances?: Record<string, string>
+
+  // ─── Run-scoped teardown and revocation records (issue #1349) ───────
+  /**
+   * Written when a run-scoped recipe's terminal compute teardown completed.
+   * Removed (whole object) before the run is deployed again.
+   * `noSecretBearingWorkloads` is set by the terminal pass when no workload that
+   * names a Secret remained deployed with it.
+   */
+  terminalRunTeardown?: { completedAt: string; noSecretBearingWorkloads?: boolean }
+  /**
+   * Workload id → digest of the denied Secret versions the workload was torn down
+   * for. An entry is removed before its workload is rendered with the denied refs
+   * again. A denied StatefulSet is kept and still follows the spec, without the
+   * denied refs.
+   */
+  secretOwnershipRevocations?: Record<string, string>
 
   // ─── Plugin Workload SDK ────────────────────────────────────────────
   /** Validated SDK capability projection — read by control-api at runtime. */

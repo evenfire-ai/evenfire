@@ -10,6 +10,7 @@ export type WorkflowPhase =
   | 'initializing'
   | 'running'
   | 'recovering'
+  | 'authorization_paused'
   | 'completed'
   | 'failed'
   | 'cancelled'
@@ -233,7 +234,4 @@ export interface WorkflowConfig {
 // ─── Recipe Classification ──────────────────────────────────────────────
 
 export type RecipeClassification =
-  | 'only-workloads'
-  | 'workflow-agentic'
-  | 'workflow-snippet'
-  | 'workflow-custom'
+  'only-workloads' | 'workflow-agentic' | 'workflow-snippet' | 'workflow-custom'

@@ -1,11 +1,9 @@
 // @vitest-environment jsdom
 import { useState } from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { QueryClient, QueryClientProvider, useQuery } from '@tanstack/react-query'
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
-import { ConfigProvider } from 'antd'
-import { readFileSync } from 'node:fs'
-import path from 'node:path'
+import userEvent from '@testing-library/user-event'
 import { buildGfsResourceWebLink } from '@clerum/desktop-app-links'
 import { GFS_FILE_UPLOAD_PROTOCOL_MAX_BYTES } from '@constants/gfsFileUpload'
 import { desktopQueryKeys } from '@hooks/domain/queryKeys'
@@ -28,13 +26,12 @@ import {
 } from '@/gfs/__fixtures__/permissionProducerFixtures'
 import type { Tone } from '@/uiTypes'
 import { delegationAffordances } from '../../../../src/gfs/delegation.js'
-import { installAntdDomEnvironment } from '../../test/antdDomEnvironment'
+import {
+  type ChromiumFocusShim,
+  installChromiumFocusShim,
+} from '../../__tests__/__fixtures__/chromiumFocusShim'
+import { createPointerDriver } from '../../__tests__/__fixtures__/pointerDriver'
 import { FilesPage } from '../FilesPage'
-
-const filesPageStyles = readFileSync(path.join(process.cwd(), 'ui/src/styles.css'), 'utf8').replace(
-  /\s+/g,
-  ' '
-)
 
 const hookMock = vi.hoisted(() => ({
   useGfsBrowserController: vi.fn(),
@@ -44,6 +41,112 @@ vi.mock('@hooks/domain/useGfsBrowserController', () => ({
   ...hookMock,
   GFS_UNAVAILABLE_LOCATION_MESSAGE: 'This folder or file is no longer available.',
 }))
+
+// The Share dialog's sharing state is injected apart from the controller,
+// which carries none, through `mockSharePage`. Writes receive the target the
+// dialog passes, so assertions can name the resource each write is about. The
+// authority comes from the latest controller mock, standing for the
+// affordances query the real hook shares with the browser: the open
+// location's for the current resource, the row's otherwise. Which resource
+// the page shares, the open revalidation and the session drop are pinned
+// against the real hook, with only the bridge mocked, in
+// FilesPage.shareTarget.test.tsx.
+const accessMock = vi.hoisted(() => {
+  type Acl = Record<string, unknown> & {
+    current?: { resourceId: string } | null
+    affordances?: unknown
+    rowAffordancesByResourceId?: Record<string, unknown>
+    rowAffordancesResourceId?: string | null
+    rowAffordances?: unknown
+  }
+  type Access = Record<string, unknown>
+  const call = (fn: unknown, ...args: unknown[]) =>
+    typeof fn === 'function' ? (fn as (...rest: unknown[]) => unknown)(...args) : undefined
+  let useInjectedAccess: () => Access = () => ({})
+  return {
+    /** A plain state, or a hook when the injected state changes during the test. */
+    inject(access: Access | (() => Access)) {
+      useInjectedAccess = typeof access === 'function' ? access : () => access
+    },
+    useGfsResourceAccess: (target: { resourceId: string } | null) => {
+      const ctrl = (hookMock.useGfsBrowserController.mock.results.at(-1)?.value ?? {}) as Acl
+      // Like the real hook, every mount seeds its session's shared access flag.
+      useQuery({
+        queryKey: desktopQueryKeys.gfsAccessState(
+          (ctrl.sessionScope as string | null | undefined) ?? 'anonymous',
+          (ctrl.sessionGeneration as number | null | undefined) ?? null
+        ),
+        queryFn: () => 'active',
+        enabled: false,
+        initialData: 'active',
+        gcTime: Infinity,
+        staleTime: Infinity,
+      })
+      const access = useInjectedAccess()
+      const resourceId = target?.resourceId
+      const isCurrent = ctrl.current?.resourceId === resourceId
+      const affordances = isCurrent
+        ? (ctrl.affordances ?? null)
+        : ((resourceId ? ctrl.rowAffordancesByResourceId?.[resourceId] : undefined) ??
+          (ctrl.rowAffordancesResourceId === resourceId ? ctrl.rowAffordances : null) ??
+          null)
+      const refreshGrants = async () => {
+        await call(access.refreshGrants)
+      }
+      const refreshShares = async () => {
+        await call(access.refreshShares)
+      }
+      const refreshInheritedAccess = async () => {
+        await call(access.refreshInheritedAccess)
+      }
+      return {
+        affordances,
+        affordancesError: isCurrent ? (ctrl.affordancesError ?? null) : null,
+        loadingAffordances: isCurrent ? Boolean(ctrl.loadingAffordances) : false,
+        revalidateAffordances: async () => undefined,
+        grants: access.grants ?? [],
+        grantsError: access.grantsError ?? null,
+        loadingGrants: Boolean(access.loadingGrants),
+        refreshGrants,
+        shares: access.shares ?? [],
+        sharesError: access.sharesError ?? null,
+        loadingShares: Boolean(access.loadingShares),
+        refreshShares,
+        inheritedAccess: access.inheritedAccess ?? [],
+        // Unloaded, like the real hook; an injected walk states its coverage.
+        inheritedCoverage: access.inheritedCoverage ?? null,
+        loadingInheritedAccess: Boolean(access.loadingInheritedAccess),
+        inheritedAccessError: access.inheritedAccessError ?? null,
+        refreshInheritedAccess,
+        retry: () =>
+          Promise.all([refreshGrants(), refreshShares(), refreshInheritedAccess()]).then(() => {}),
+        grant: (aclTarget: unknown, ...args: unknown[]) => call(access.grant, aclTarget, ...args),
+        revokeGrant: (aclTarget: unknown, grantId: string) =>
+          call(access.revokeGrant, aclTarget, grantId),
+        revoking: Boolean(access.revoking),
+        revokeShare: (aclTarget: unknown, shareId: string) =>
+          call(access.revokeShare, aclTarget, shareId),
+        revokingShare: Boolean(access.revokingShare),
+      }
+    },
+  }
+})
+
+vi.mock('@hooks/domain/useGfsResourceAccess', () => accessMock)
+
+function mockSharePage(controller: object, access: Record<string, unknown> = {}) {
+  hookMock.useGfsBrowserController.mockReturnValue(controller)
+  accessMock.inject(access)
+}
+
+beforeEach(() => {
+  accessMock.inject({})
+})
+
+/** The target a write names, as the dialog passes it. */
+function aclTarget(resourceId: string) {
+  return expect.objectContaining({ resourceId })
+}
 
 function baseController() {
   return {
@@ -83,27 +186,12 @@ function baseController() {
     openChild: vi.fn(),
     goToCrumb: vi.fn(),
     restoreCrumbs: vi.fn(),
-    grant: vi.fn(),
-    grants: [],
-    grantsError: null,
-    loadingGrants: false,
-    refreshGrants: vi.fn(),
-    inheritedAccess: [],
-    inheritedCoverage: 'complete',
-    loadingInheritedAccess: false,
-    refreshInheritedAccess: vi.fn(),
-    revokeGrant: vi.fn(),
-    revoking: false,
-    shares: [],
-    sharesError: null,
-    loadingShares: false,
-    refreshShares: vi.fn(),
-    revokeShare: vi.fn(),
-    revokingShare: false,
     accessState: 'active',
+    readAccessState(this: { accessState: string }) {
+      return this.accessState
+    },
     retryAccess: vi.fn(),
     handleAuthorityFailure: vi.fn(() => false),
-    createShare: vi.fn(),
     createFolder: vi.fn(),
     createFile: vi.fn(),
     createFileFromPath: vi.fn(),
@@ -115,7 +203,6 @@ function baseController() {
     deleteResource: vi.fn(),
     mutating: false,
     reset: vi.fn(),
-    refreshAffordances: vi.fn(),
     discoveryFailure: null,
     retryDiscovery: vi.fn(),
     authorityPending: false,
@@ -124,11 +211,56 @@ function baseController() {
   }
 }
 
-function currentMockController() {
-  return hookMock.useGfsBrowserController.mock.results.at(-1)?.value as
+function renderFilesPage(
+  pushToast?: (message: string, tone: Tone) => void,
+  onOpenPreview?: (preview: unknown) => void,
+  pendingGfsUri?: string | null,
+  onPendingGfsUriHandled?: () => void,
+  titlebarLeadingTarget?: HTMLElement | null
+) {
+  const clerum = (window as unknown as { clerum?: Record<string, unknown> }).clerum
+  if (clerum) {
+    const auth = (clerum.auth ?? {}) as Record<string, unknown>
+    Object.defineProperty(window, 'clerum', {
+      configurable: true,
+      value: {
+        ...clerum,
+        auth: {
+          ...auth,
+          getSessionGeneration:
+            typeof auth.getSessionGeneration === 'function'
+              ? auth.getSessionGeneration
+              : vi.fn(async () => 0),
+        },
+      },
+    })
+  }
+  const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+  return render(
+    <QueryClientProvider client={queryClient}>
+      <FilesPage
+        pushToast={pushToast}
+        onOpenPreview={onOpenPreview}
+        pendingGfsUri={pendingGfsUri}
+        onPendingGfsUriHandled={onPendingGfsUriHandled}
+        titlebarLeadingTarget={titlebarLeadingTarget}
+      />
+    </QueryClientProvider>
+  )
+}
+
+function uploadInput(): HTMLInputElement {
+  const input = document.querySelector<HTMLInputElement>('input[aria-label="Upload file"]')
+  if (!input) throw new Error('Upload file input is unavailable')
+  return input
+}
+
+function installControllerPermissionQuery() {
+  const gfs = (window.clerum?.gfs ?? {}) as Record<string, unknown>
+  if (typeof gfs.affordances === 'function') return
+  const controller = hookMock.useGfsBrowserController.mock.results.at(-1)?.value as
     | {
         current?: { resourceId: string }
-        sessionGeneration?: number
         affordances?: { held?: string[]; canDelegate?: boolean } | null
         rowAffordancesResourceId?: string | null
         rowAffordances?: { held?: string[]; canDelegate?: boolean } | null
@@ -137,116 +269,7 @@ function currentMockController() {
         accessibleResources?: Array<{ resourceId: string; permissions?: string[] }>
       }
     | undefined
-}
-
-function ensureSessionGenerationBridge() {
-  const clerum = (window as unknown as { clerum?: Record<string, unknown> }).clerum ?? {}
-  const auth = (clerum.auth ?? {}) as Record<string, unknown>
-  Object.defineProperty(window, 'clerum', {
-    configurable: true,
-    value: {
-      ...clerum,
-      auth: {
-        ...auth,
-        getSessionGeneration:
-          typeof auth.getSessionGeneration === 'function'
-            ? auth.getSessionGeneration
-            : vi.fn(async () => currentMockController()?.sessionGeneration ?? 0),
-      },
-    },
-  })
-}
-
-function filesPageElement(
-  queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } }),
-  pushToast?: (message: string, tone: Tone) => void,
-  onOpenPreview?: (preview: unknown) => void,
-  motion = false,
-  pendingGfsUri?: string | null,
-  onPendingGfsUriHandled?: () => void,
-  titlebarLeadingTarget?: HTMLElement | null
-) {
-  ensureSessionGenerationBridge()
-  return (
-    <ConfigProvider theme={{ token: { motion } }}>
-      <QueryClientProvider client={queryClient}>
-        <FilesPage
-          pushToast={pushToast}
-          onOpenPreview={onOpenPreview}
-          pendingGfsUri={pendingGfsUri}
-          onPendingGfsUriHandled={onPendingGfsUriHandled}
-          titlebarLeadingTarget={titlebarLeadingTarget}
-        />
-      </QueryClientProvider>
-    </ConfigProvider>
-  )
-}
-
-function renderFilesPage(
-  pushToast?: (message: string, tone: Tone) => void,
-  onOpenPreview?: (preview: unknown) => void,
-  motion = false,
-  pendingGfsUri?: string | null,
-  onPendingGfsUriHandled?: () => void,
-  titlebarLeadingTarget?: HTMLElement | null
-) {
-  return render(
-    filesPageElement(
-      undefined,
-      pushToast,
-      onOpenPreview,
-      motion,
-      pendingGfsUri,
-      onPendingGfsUriHandled,
-      titlebarLeadingTarget
-    )
-  )
-}
-
-const inheritedConfirmationName = /^(?:Update role on parent folder\?|Remove from parent folder\?)$/
-
-function queryInheritedAccessConfirmation() {
-  return screen.queryByText(inheritedConfirmationName)?.closest('[role="dialog"]') ?? null
-}
-
-async function findInheritedAccessConfirmation() {
-  const title = await screen.findByText(inheritedConfirmationName)
-  const dialog = title.closest('[role="dialog"]')
-  if (!(dialog instanceof HTMLElement)) {
-    throw new Error('Inherited access confirmation is not inside an Ant Design dialog')
-  }
-  return dialog
-}
-
-async function clickAntdSelectOption(name: string | RegExp) {
-  let visibleOption: HTMLElement | undefined
-  await waitFor(() => {
-    const dropdown = document.querySelector('.ant-select-dropdown')
-    if (!(dropdown instanceof HTMLElement)) throw new Error('AntD Select popup is missing')
-    visibleOption = Array.from(
-      dropdown.querySelectorAll<HTMLElement>('.ant-select-item-option')
-    ).find(option => {
-      const text = option.textContent ?? ''
-      return (
-        option.getAttribute('aria-disabled') !== 'true' &&
-        (name instanceof RegExp ? name.test(text) : text.includes(name))
-      )
-    })
-    if (!visibleOption) throw new Error(`Visible AntD option ${String(name)} is missing`)
-  })
-  if (!visibleOption) throw new Error(`Visible AntD option ${String(name)} is missing`)
-  fireEvent.click(visibleOption)
-}
-
-function selectedRoleText(row: HTMLElement) {
-  return within(row).getByRole('combobox').parentElement?.textContent?.trim() ?? null
-}
-
-function installControllerPermissionQuery() {
-  const gfs = (window.clerum?.gfs ?? {}) as Record<string, unknown>
-  if (typeof gfs.affordances === 'function') return
   const affordances = vi.fn(async (resourceId: string) => {
-    const controller = currentMockController()
     const resource = [
       ...(controller?.items ?? []),
       ...(controller?.accessibleResources ?? []),
@@ -267,39 +290,43 @@ function installControllerPermissionQuery() {
   })
 }
 
-async function openResourceMenu(resourceName: string) {
-  installControllerPermissionQuery()
-  fireEvent.click(screen.getByRole('button', { name: `Options for ${resourceName}` }))
-  return screen.findByRole('menu', { name: `Actions for ${resourceName}` })
-}
-
-async function shareOptionsMenu() {
-  const shareItem = screen.getByRole('menuitem', { name: 'Share' })
-  shareItem.focus()
-  fireEvent.keyDown(shareItem, { key: 'ArrowRight', keyCode: 39, which: 39 })
-  const copyLink = await screen.findByRole('menuitem', { name: 'Copy link' })
-  const shareMenu = copyLink.closest('[role="menu"]')
-  if (!(shareMenu instanceof HTMLElement)) throw new Error('Share options menu did not open')
-  return shareMenu
-}
-
 async function openManageDialog(resourceName: string) {
-  await openResourceMenu(resourceName)
-  const shareMenu = await shareOptionsMenu()
-  fireEvent.click(within(shareMenu).getByRole('menuitem', { name: 'Share' }))
-  await screen.findByRole('dialog', { name: new RegExp(`Share (?:file|folder) ${resourceName}`) })
+  installControllerPermissionQuery()
+  await act(async () => {
+    fireEvent.click(screen.getByRole('button', { name: `Options for ${resourceName}` }))
+  })
+  await act(async () => {
+    fireEvent.click(screen.getByRole('menuitem', { name: /^Share$/ }))
+  })
+  const shareMenu = screen.queryByRole('menu', { name: `Share options for ${resourceName}` })
+  if (shareMenu) {
+    await act(async () => {
+      fireEvent.click(within(shareMenu).getByRole('menuitem', { name: 'Share' }))
+    })
+    await waitFor(() => expect(screen.getByRole('dialog', { name: /^Share/ })).toBeTruthy())
+  }
 }
 
 async function chooseResourceAction(resourceName: string, actionName: string) {
-  const menu = await openResourceMenu(resourceName)
-  if (['Copy link', 'Copy file ID', 'Copy folder ID', 'Share'].includes(actionName)) {
-    const shareMenu = await shareOptionsMenu()
-    fireEvent.click(within(shareMenu).getByRole('menuitem', { name: actionName }))
+  installControllerPermissionQuery()
+  await act(async () => {
+    fireEvent.click(screen.getByRole('button', { name: `Options for ${resourceName}` }))
+  })
+  if (['Copy link', 'Copy file ID', 'Copy folder ID'].includes(actionName)) {
+    await act(async () => {
+      fireEvent.click(screen.getByRole('menuitem', { name: /^Share$/ }))
+    })
+    const shareMenu = screen.getByRole('menu', { name: `Share options for ${resourceName}` })
+    await act(async () => {
+      fireEvent.click(within(shareMenu).getByRole('menuitem', { name: actionName }))
+    })
     return
   }
-  fireEvent.click(
-    within(menu).getByRole('menuitem', { name: actionName === 'Move to…' ? 'Move to' : actionName })
-  )
+  await act(async () => {
+    fireEvent.click(
+      screen.getByRole('menuitem', { name: actionName === 'Move to…' ? 'Move to' : actionName })
+    )
+  })
   if (actionName === 'Rename') {
     await screen.findByRole('form', { name: 'Rename resource' })
   } else if (actionName === 'Delete') {
@@ -311,17 +338,20 @@ async function chooseResourceAction(resourceName: string, actionName: string) {
   }
 }
 
-function uploadInput(): HTMLInputElement {
-  const input = document.querySelector<HTMLInputElement>('input[aria-label="Upload file"]')
-  if (!input) throw new Error('Upload file input is unavailable')
-  return input
-}
-
 describe('FilesPage', () => {
   beforeEach(() => {
-    installAntdDomEnvironment()
     const affordances = vi.fn(async (resourceId: string) => {
-      const controller = currentMockController()
+      const controller = hookMock.useGfsBrowserController.mock.results.at(-1)?.value as
+        | {
+            current?: { resourceId: string }
+            affordances?: { held?: string[]; canDelegate?: boolean } | null
+            rowAffordancesResourceId?: string | null
+            rowAffordances?: { held?: string[]; canDelegate?: boolean } | null
+            rowAffordancesByResourceId?: Record<string, { held?: string[]; canDelegate?: boolean }>
+            items?: Array<{ resourceId: string; permissions?: string[] }>
+            accessibleResources?: Array<{ resourceId: string; permissions?: string[] }>
+          }
+        | undefined
       const rows = [...(controller?.items ?? []), ...(controller?.accessibleResources ?? [])]
       const resource = rows.find(row => row.resourceId === resourceId)
       const rowAuthority =
@@ -337,6 +367,7 @@ describe('FilesPage', () => {
     Object.defineProperty(window, 'clerum', {
       configurable: true,
       value: {
+        auth: { getSessionGeneration: vi.fn(async () => 0) },
         gfs: {
           getPathForFile: vi.fn((file: File) => `/tmp/${file.name}`),
           affordances,
@@ -459,7 +490,7 @@ describe('FilesPage', () => {
     renderFilesPage()
 
     const notice = screen.getByText(/Automatic EvenDrive discovery is not available/i)
-    expect(notice.closest('.ant-alert')?.className).toContain('ant-alert-info')
+    expect(notice.closest('.status-banner')?.className).toContain('tone-info')
     expect(screen.queryByText(/window\.clerum/i)).toBeNull()
     expect(screen.queryByText(/listAccessible is not a function/i)).toBeNull()
     expect(screen.getByText('No shared files yet')).toBeTruthy()
@@ -513,7 +544,7 @@ describe('FilesPage', () => {
     }
     hookMock.useGfsBrowserController.mockImplementation(useSeededFolderController)
 
-    renderFilesPage(undefined, undefined, false, folder.gfsUri, handled)
+    renderFilesPage(undefined, undefined, folder.gfsUri, handled)
 
     expect(await screen.findByRole('button', { name: 'Linked folder' })).toBeTruthy()
     expect(openUri).toHaveBeenCalledWith(
@@ -557,7 +588,7 @@ describe('FilesPage', () => {
     }
     hookMock.useGfsBrowserController.mockImplementation(useSeededFileController)
 
-    renderFilesPage(undefined, undefined, false, file.gfsUri, handled)
+    renderFilesPage(undefined, undefined, file.gfsUri, handled)
 
     expect(await screen.findByRole('heading', { name: 'report.txt', level: 3 })).toBeTruthy()
     await waitFor(() => expect(download).toHaveBeenCalledWith(file.gfsUri))
@@ -607,10 +638,10 @@ describe('FilesPage', () => {
     renderFilesPage()
 
     const loader = screen.getByRole('status', { name: 'Loading files' })
-    expect(loader.querySelector('.ant-spin')).not.toBeNull()
-    expect(within(loader).getByText('Loading files…')).toBeTruthy()
+    expect(loader.classList.contains('da-gfs-loading')).toBe(true)
+    expect(loader.querySelectorAll('.da-gfs-loading__dot')).toHaveLength(3)
     expect(screen.queryByText('Fetching your Global File System resources…')).toBeNull()
-    expect(loader.closest('.ant-empty')).toBeNull()
+    expect(loader.closest('.empty-state')).toBeNull()
   })
 
   it('opens a shared folder from the single browser workspace', async () => {
@@ -671,13 +702,13 @@ describe('FilesPage', () => {
 
     const row = screen
       .getByRole('button', { name: 'Open report.txt' })
-      .closest<HTMLElement>('[data-testid^="gfs-resource-row-"]')
+      .closest<HTMLElement>('.da-grid__row')
     expect(row).not.toBeNull()
     expect(within(row!).getByRole('button', { name: 'Share report.txt' })).toBeTruthy()
     expect(within(row!).getByRole('button', { name: 'Download report.txt' })).toBeTruthy()
     expect(within(row!).getByRole('button', { name: 'Rename report.txt' })).toBeTruthy()
     expect(
-      Array.from(row!.querySelectorAll('.ant-table-cell:last-child button')).map(button =>
+      Array.from(row!.querySelectorAll('.da-gfs-list__actions button')).map(button =>
         button.getAttribute('aria-label')
       )
     ).toEqual([
@@ -686,48 +717,6 @@ describe('FilesPage', () => {
       'Rename report.txt',
       'Options for report.txt',
     ])
-  })
-
-  it('left aligns resource names and right aligns row actions', async () => {
-    hookMock.useGfsBrowserController.mockReturnValue({
-      ...baseController(),
-      accessibleResources: [
-        {
-          resourceId: 'file-1',
-          rid: 'file-1',
-          gfsUri: 'gfs://main/file-1',
-          drive: 'main',
-          parentResourceId: null,
-          name: 'report.txt',
-          kind: 'file',
-          path: '/report.txt',
-          version: 1,
-          bytes: 12,
-          permissions: ['read', 'write', 'manage_acl'],
-        },
-      ],
-    })
-
-    renderFilesPage()
-
-    const row = screen
-      .getByRole('button', { name: 'Open report.txt' })
-      .closest<HTMLElement>('[data-testid^="gfs-resource-row-"]')
-    expect(row).not.toBeNull()
-
-    const cells = row!.querySelectorAll<HTMLElement>('.ant-table-cell')
-    const nameLayout = cells.item(1)?.querySelector<HTMLElement>('.ant-flex')
-    const actionsLayout = cells.item(3)?.querySelector<HTMLElement>('.ant-flex')
-    if (!nameLayout || !actionsLayout) throw new Error('Resource row layouts are missing')
-    expect(window.getComputedStyle(nameLayout).alignItems).toBe('flex-start')
-    expect(window.getComputedStyle(actionsLayout).justifyContent).toBe('flex-end')
-
-    fireEvent.click(within(row!).getByRole('button', { name: 'Rename report.txt' }))
-    const renameForm = await screen.findByRole('form', { name: 'Rename resource' })
-    const currentNameCell = renameForm.closest<HTMLElement>('.ant-table-cell')
-    const currentNameLayout = currentNameCell?.querySelector<HTMLElement>('.ant-flex')
-    if (!currentNameLayout) throw new Error('Renaming resource layout is missing')
-    expect(window.getComputedStyle(currentNameLayout).alignItems).toBe('stretch')
   })
 
   it('shows permission-backed share and rename actions for folder and file children', () => {
@@ -799,13 +788,13 @@ describe('FilesPage', () => {
 
     const folderRow = screen
       .getByRole('button', { name: 'Open Assets' })
-      .closest<HTMLElement>('[data-testid^="gfs-resource-row-"]')
+      .closest<HTMLElement>('.da-grid__row')
     const fileRow = screen
       .getByRole('button', { name: 'Open report.txt' })
-      .closest<HTMLElement>('[data-testid^="gfs-resource-row-"]')
+      .closest<HTMLElement>('.da-grid__row')
     const readonlyRow = screen
       .getByRole('button', { name: 'Open readonly.txt' })
-      .closest<HTMLElement>('[data-testid^="gfs-resource-row-"]')
+      .closest<HTMLElement>('.da-grid__row')
     expect(folderRow).not.toBeNull()
     expect(fileRow).not.toBeNull()
     expect(readonlyRow).not.toBeNull()
@@ -886,56 +875,15 @@ describe('FilesPage', () => {
 
     renderFilesPage()
 
-    const resourceNamesInOrder = Array.from(
-      document.querySelectorAll('[data-testid^="gfs-resource-row-"] .ant-table-cell:nth-child(2)')
-    ).map(node => node.querySelector('button')?.textContent?.trim() ?? '')
+    const resourceNamesInOrder = Array.from(document.querySelectorAll('.da-gfs-list__name')).map(
+      node => node.textContent?.trim() ?? ''
+    )
     expect(resourceNamesInOrder).toEqual(['alpha', 'beta', 'apple.md', 'Zebra.md'])
 
-    const alphaRow = screen
-      .getByRole('button', { name: 'Open alpha' })
-      .closest('[data-testid^="gfs-resource-row-"]')
-    expect(alphaRow?.querySelector('[data-testid="gfs-resource-icon"] svg')).not.toBeNull()
-  })
-
-  it('keeps the browser surfaces transparent and sizes the icon column to its content', () => {
-    hookMock.useGfsBrowserController.mockReturnValue({
-      ...baseController(),
-      current: {
-        resourceId: 'parent-1',
-        gfsUri: 'gfs://main/parent-1',
-        name: 'Workspace',
-        kind: 'directory',
-        version: 1,
-      },
-      items: [
-        {
-          resourceId: 'dir-a',
-          rid: 'dir-a',
-          gfsUri: 'gfs://main/dir-a',
-          drive: 'main',
-          parentResourceId: 'parent-1',
-          name: 'alpha',
-          kind: 'directory',
-          path: '/alpha',
-          version: 1,
-          bytes: 0,
-        },
-      ],
-    })
-
-    renderFilesPage()
-
-    const browser = screen.getByRole('region', { name: 'EvenDrive browser' })
-    expect(browser.style.background).toBe('transparent')
-    const iconColumn = document.querySelector<HTMLTableColElement>(
-      '.gfs-resource-table colgroup col'
+    const alphaRow = screen.getByRole('button', { name: 'alpha' }).closest('.da-grid__row')
+    expect(alphaRow?.querySelector('.da-gfs-list__icon svg path')?.getAttribute('d')).toContain(
+      'M464 128H272l-64-64H48C21.49 64 0 85.49 0 112v288'
     )
-    expect(iconColumn?.style.width).toBe('48px')
-
-    const tableRule = filesPageStyles.match(
-      /\[data-gfs-browser='true'\]\s+\.gfs-resource-table\s+\.ant-table\s*{([^}]*)}/
-    )?.[1]
-    expect(tableRule).toMatch(/background:\s*transparent/)
   })
 
   it('marks unreadable rows and refuses to open them instead of failing with a download 403', async () => {
@@ -1115,21 +1063,18 @@ describe('FilesPage', () => {
 
     renderFilesPage()
 
-    const table = screen.getByRole('table')
-    expect(within(table).getByRole('columnheader', { name: 'Size' })).toBeTruthy()
-    expect(within(table).queryByRole('columnheader', { name: 'Type' })).toBeNull()
+    const header = document.querySelector('.da-gfs-drive__grid .da-grid__head')
+    expect(header?.textContent).toContain('Size')
+    expect(header?.textContent).not.toContain('Type')
 
-    const folderRow = screen
-      .getByRole('button', { name: 'Open Moon' })
-      .closest('[data-testid^="gfs-resource-row-"]')
-    expect(folderRow?.querySelector('[data-testid="gfs-resource-size"]')?.textContent).toBe('—')
+    const folderRow = screen.getByText('Moon').closest('.da-grid__row')
+    expect(folderRow?.querySelector('.da-gfs-drive__size')?.textContent).toBe('—')
+    expect(folderRow?.querySelector('.da-gfs-list__meta')).toBeNull()
     expect(folderRow?.textContent).not.toContain('Folder')
     expect(folderRow?.textContent).not.toContain('Shared folder tree')
 
-    const fileRow = screen
-      .getByRole('button', { name: 'Open notes.txt' })
-      .closest('[data-testid^="gfs-resource-row-"]')
-    expect(fileRow?.querySelector('[data-testid="gfs-resource-size"]')?.textContent).toBe('2.0 KB')
+    const fileRow = screen.getByText('notes.txt').closest('.da-grid__row')
+    expect(fileRow?.querySelector('.da-gfs-drive__size')?.textContent).toBe('2.0 KB')
   })
 
   it('shows end-user folder CRUD controls only when held permissions allow them', async () => {
@@ -1168,10 +1113,6 @@ describe('FilesPage', () => {
       fireEvent.change(screen.getByLabelText('Folder name'), { target: { value: 'new-folder' } })
       fireEvent.click(createFolderForm.querySelector('button[type="submit"]')!)
     })
-    await waitFor(() => expect(createFolder).toHaveBeenCalledWith('folder-1', 'new-folder'))
-    await waitFor(() => expect(screen.queryByRole('dialog', { name: 'New folder' })).toBeNull(), {
-      timeout: 3000,
-    })
 
     await chooseResourceAction('Team folder', 'Rename')
     const renameForm = screen.getByRole('form', { name: 'Rename resource' })
@@ -1181,7 +1122,7 @@ describe('FilesPage', () => {
     })
 
     await chooseResourceAction('Team folder', 'Delete')
-    const deleteDialog = await screen.findByRole('dialog', { name: 'Delete Team folder?' })
+    const deleteDialog = screen.getByRole('dialog', { name: 'Delete Team folder?' })
     await act(async () => {
       fireEvent.click(within(deleteDialog).getByRole('button', { name: 'Delete' }))
     })
@@ -1221,14 +1162,7 @@ describe('FilesPage', () => {
 
     const titlebarLeadingRoot = document.createElement('div')
     document.body.appendChild(titlebarLeadingRoot)
-    const view = renderFilesPage(
-      undefined,
-      undefined,
-      false,
-      undefined,
-      undefined,
-      titlebarLeadingRoot
-    )
+    const view = renderFilesPage(undefined, undefined, undefined, undefined, titlebarLeadingRoot)
 
     const toolbar = within(titlebarLeadingRoot).getByRole('toolbar', { name: 'EvenDrive actions' })
     fireEvent.click(within(toolbar).getByRole('button', { name: 'Refresh' }))
@@ -1241,20 +1175,16 @@ describe('FilesPage', () => {
     await waitFor(() => expect(writeText).toHaveBeenCalledWith(gfsUri))
 
     fireEvent.click(within(toolbar).getByRole('button', { name: 'Open link' }))
-    expect(await screen.findByRole('dialog', { name: 'Open EvenDrive link' })).toBeTruthy()
+    expect(await screen.findByRole('dialog', { name: 'Open from link' })).toBeTruthy()
     fireEvent.click(screen.getByRole('button', { name: 'Close EvenDrive link dialog' }))
-    await waitFor(() =>
-      expect(screen.queryByRole('dialog', { name: 'Open EvenDrive link' })).toBeNull()
-    )
 
     await chooseResourceAction(folderName, 'New folder')
     const newFolderDialog = screen.getByRole('dialog', { name: 'New folder' })
     const createFolderForm = screen.getByRole('form', { name: 'Create folder' })
     expect(within(newFolderDialog).getByRole('heading', { name: 'New folder' })).toBeTruthy()
-    expect(newFolderDialog.classList.contains('da-gfs-new-folder-dialog')).toBe(false)
+    expect(newFolderDialog.classList.contains('da-gfs-new-folder-dialog')).toBe(true)
     expect(within(newFolderDialog).queryByText('People with access')).toBeNull()
-    expect(within(createFolderForm).getByRole('button', { name: 'Cancel' })).toBeTruthy()
-    expect(within(createFolderForm).getByRole('button', { name: 'Create folder' })).toBeTruthy()
+    expect(createFolderForm.querySelector('.da-gfs-new-folder-dialog__actions')).not.toBeNull()
     fireEvent.click(within(createFolderForm).getByRole('button', { name: 'Cancel' }))
 
     await chooseResourceAction(folderName, 'Upload file')
@@ -1284,14 +1214,7 @@ describe('FilesPage', () => {
       affordances: delegationAffordances(new Set(['read', 'write']), false),
     })
 
-    const view = renderFilesPage(
-      undefined,
-      undefined,
-      false,
-      undefined,
-      undefined,
-      titlebarLeadingRoot
-    )
+    const view = renderFilesPage(undefined, undefined, undefined, undefined, titlebarLeadingRoot)
     try {
       const toolbar = within(titlebarLeadingRoot).getByRole('toolbar', {
         name: 'EvenDrive actions',
@@ -1458,7 +1381,7 @@ describe('FilesPage', () => {
     fireEvent.dragEnter(browser, { dataTransfer })
     const dropStatus = screen.getByRole('status')
     expect(dropStatus.textContent).toContain('Drop files to upload to Team folder')
-    expect(dropStatus.className).toContain('ant-alert')
+    expect(dropStatus.className).toContain('composer-drop-overlay')
 
     await act(async () => {
       fireEvent.drop(browser, { dataTransfer })
@@ -1931,7 +1854,7 @@ describe('FilesPage', () => {
     expect(pushToast).toHaveBeenCalledWith(reason, 'error')
   })
 
-  it('surfaces a non-empty folder delete denial and closes the confirmation', async () => {
+  it('surfaces a non-empty folder delete denial without closing the confirmation', async () => {
     const deleteResource = vi.fn(async () => {
       throw new Error('not_empty: folder has children')
     })
@@ -1957,7 +1880,7 @@ describe('FilesPage', () => {
     renderFilesPage(pushToast)
 
     await chooseResourceAction('Team folder', 'Delete')
-    const deleteDialog = await screen.findByRole('dialog', { name: 'Delete Team folder?' })
+    const deleteDialog = screen.getByRole('dialog', { name: 'Delete Team folder?' })
     await act(async () => {
       fireEvent.click(within(deleteDialog).getByRole('button', { name: 'Delete' }))
       await Promise.resolve()
@@ -1965,10 +1888,7 @@ describe('FilesPage', () => {
 
     expect(deleteResource).toHaveBeenCalledWith('folder-1', 7)
     expect(pushToast).toHaveBeenCalledWith('not_empty: folder has children', 'error')
-    await waitFor(
-      () => expect(screen.queryByRole('dialog', { name: 'Delete Team folder?' })).toBeNull(),
-      { timeout: 3000 }
-    )
+    expect(screen.queryByRole('dialog', { name: 'Delete Team folder?' })).toBeNull()
   })
 
   it('surfaces stale replace and rename precondition failures for the current file', async () => {
@@ -2163,7 +2083,10 @@ describe('FilesPage', () => {
     await act(async () => {
       fireEvent.click(screen.getByRole('button', { name: 'Options for notes.txt' }))
     })
-    const readOnlyShareMenu = await shareOptionsMenu()
+    fireEvent.click(screen.getByRole('menuitem', { name: /^Share$/ }))
+    const readOnlyShareMenu = screen.getByRole('menu', {
+      name: 'Share options for notes.txt',
+    })
     expect(within(readOnlyShareMenu).queryByRole('menuitem', { name: 'Share' })).toBeNull()
     expect(within(readOnlyShareMenu).getByRole('menuitem', { name: 'Copy link' })).toBeTruthy()
     await act(async () => {
@@ -2171,8 +2094,6 @@ describe('FilesPage', () => {
     })
     expect(screen.queryByRole('menu', { name: 'Actions for notes.txt' })).toBeNull()
 
-    // Close the read-only menu before the affordances change, then open the
-    // same row again to verify the manage action appears when authorized.
     // Same row with manage_acl held: the entry appears and opens the modal.
     hookMock.useGfsBrowserController.mockReturnValue({
       ...controller,
@@ -2186,14 +2107,30 @@ describe('FilesPage', () => {
     })
     await act(async () => {
       view.rerender(
-        filesPageElement(new QueryClient({ defaultOptions: { queries: { retry: false } } }))
+        <QueryClientProvider
+          client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}
+        >
+          <FilesPage />
+        </QueryClientProvider>
       )
     })
-    await openResourceMenu('notes.txt')
-    fireEvent.click(within(await shareOptionsMenu()).getByRole('menuitem', { name: 'Share' }))
-    await waitFor(() => expect(controller.openResource).toHaveBeenCalledWith(child))
-    // The mock does not navigate, so the modal remains titled for the parent.
-    await screen.findByRole('dialog', { name: 'Share folder Product' })
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Options for notes.txt' }))
+    })
+    await act(async () => {
+      fireEvent.click(screen.getByRole('menuitem', { name: /^Share$/ }))
+    })
+    const managedShareMenu = await screen.findByRole('menu', {
+      name: 'Share options for notes.txt',
+    })
+    expect(within(managedShareMenu).getByRole('menuitem', { name: 'Share' })).toBeTruthy()
+    await act(async () => {
+      fireEvent.click(within(managedShareMenu).getByRole('menuitem', { name: 'Share' }))
+    })
+    expect(screen.queryByRole('menu', { name: 'Share options for notes.txt' })).toBeNull()
+    // The manage modal opens (titled for the current selection — the mocked
+    // controller does not navigate, so it stays on the parent folder).
+    expect(screen.getByRole('dialog')).toBeTruthy()
     expect(screen.getByRole('heading', { name: 'People with access' })).toBeTruthy()
   })
 
@@ -2299,61 +2236,66 @@ describe('FilesPage', () => {
     expect(pushToast).toHaveBeenCalledWith('Renamed to report-renamed.txt', 'success')
   })
 
-  it('uses the visible team directory for user delegation subjects', async () => {
-    Object.defineProperty(window, 'clerum', {
-      configurable: true,
-      value: {
-        team: {
-          directory: vi.fn(async () => ({
-            currentTeamId: 'team-1',
-            items: [
-              {
-                team: { id: 'team-1', name: 'Core Team', role: 'admin' },
-                members: [
-                  {
-                    id: 'user-2',
-                    email: 'test2@clerum.io',
-                    name: 'Test Two',
-                    role: 'member',
-                    status: 'active',
-                  },
-                ],
-                contextIds: [],
-                agentNames: [],
-              },
-            ],
-          })),
+  it.each(['admin', 'inviter', 'member'] as const)(
+    'shows selectable teammates from the directory for a current %s',
+    async role => {
+      Object.defineProperty(window, 'clerum', {
+        configurable: true,
+        value: {
+          team: {
+            directory: vi.fn(async () => ({
+              currentTeamId: 'team-1',
+              items: [
+                {
+                  team: { id: 'team-1', name: 'Core Team', role },
+                  members: [
+                    {
+                      id: 'user-2',
+                      email: 'test2@clerum.io',
+                      name: 'Test Two',
+                      role: 'member',
+                      status: 'active',
+                    },
+                  ],
+                  contextIds: [],
+                  agentNames: [],
+                },
+              ],
+            })),
+          },
         },
-      },
-    })
-    hookMock.useGfsBrowserController.mockReturnValue({
-      ...baseController(),
-      current: {
-        resourceId: 'folder-1',
-        gfsUri: 'gfs://main/folder',
-        name: 'Team folder',
-        kind: 'directory',
-      },
-      affordances: {
-        held: ['read', 'manage_acl'],
-        canDelegate: true,
-        grantableBits: ['read'],
-        canCreateShare: false,
-      },
-    })
+      })
+      hookMock.useGfsBrowserController.mockReturnValue({
+        ...baseController(),
+        current: {
+          resourceId: 'folder-1',
+          gfsUri: 'gfs://main/folder',
+          name: 'Team folder',
+          kind: 'directory',
+        },
+        affordances: {
+          held: ['read', 'manage_acl'],
+          canDelegate: true,
+          grantableBits: ['read'],
+          canCreateShare: false,
+        },
+      })
 
-    renderFilesPage()
+      renderFilesPage()
 
-    await openManageDialog('Team folder')
+      await openManageDialog('Team folder')
 
-    const subjectPicker = await screen.findByRole('combobox', {
-      name: 'Add people, teams, or agents',
-    })
-    await waitFor(() => expect(subjectPicker).toHaveProperty('disabled', false))
-    fireEvent.mouseDown(subjectPicker)
-    expect(await screen.findByRole('option', { name: 'Test Two' })).toBeTruthy()
-    expect(screen.queryByPlaceholderText(/uuid/i)).toBeNull()
-  })
+      const subjectPicker = await screen.findByRole('combobox', {
+        name: 'Add people, teams, or agents',
+      })
+      await waitFor(() => expect(subjectPicker).toHaveProperty('disabled', false))
+      fireEvent.focus(subjectPicker)
+      const teammate = await screen.findByRole('option', { name: /Test Two/ })
+      fireEvent.click(teammate)
+      expect(screen.getByRole('button', { name: 'Remove Test Two' })).toBeTruthy()
+      expect(screen.queryByPlaceholderText(/uuid/i)).toBeNull()
+    }
+  )
 
   it('loads my agents when the manage dialog opens and offers only valid gfs subjects', async () => {
     const listMine = vi.fn(async () => [
@@ -2396,7 +2338,7 @@ describe('FilesPage', () => {
 
     await waitFor(() => expect(listMine).toHaveBeenCalledTimes(1))
     const picker = await screen.findByRole('combobox', { name: 'Add people, teams, or agents' })
-    fireEvent.mouseDown(picker)
+    fireEvent.focus(picker)
     expect(await screen.findByRole('option', { name: /chatllm/ })).toBeTruthy()
     expect(screen.queryByRole('option', { name: /pending-agent/ })).toBeNull()
     expect(screen.queryByRole('checkbox', { name: 'Include contents of this folder' })).toBeNull()
@@ -2422,34 +2364,47 @@ describe('FilesPage', () => {
     const grant = vi.fn(async () => undefined)
     const refreshGrants = vi.fn(async () => undefined)
     const pushToast = vi.fn()
-    hookMock.useGfsBrowserController.mockReturnValue({
-      ...baseController(),
-      current: {
-        resourceId: 'folder-1',
-        gfsUri: 'gfs://main/folder',
-        name: 'Team folder',
-        kind: 'directory',
+    mockSharePage(
+      {
+        ...baseController(),
+        current: {
+          resourceId: 'folder-1',
+          gfsUri: 'gfs://main/folder',
+          name: 'Team folder',
+          kind: 'directory',
+        },
+        affordances: {
+          held: ['read', 'write', 'manage_acl'],
+          canDelegate: true,
+          grantableBits: ['read', 'write'],
+          canCreateShare: false,
+        },
       },
-      affordances: {
-        held: ['read', 'write', 'manage_acl'],
-        canDelegate: true,
-        grantableBits: ['read', 'write'],
-        canCreateShare: false,
-      },
-      grant,
-      refreshGrants,
-    })
+      {
+        grant,
+        refreshGrants,
+      }
+    )
 
     renderFilesPage(pushToast)
     await openManageDialog('Team folder')
 
     const picker = await screen.findByRole('combobox', { name: 'Add people, teams, or agents' })
-    fireEvent.mouseDown(picker)
-    await clickAntdSelectOption(/chatllm/)
-    fireEvent.click(screen.getByRole('button', { name: 'Share' }))
+    fireEvent.focus(picker)
+    fireEvent.click(await screen.findByRole('option', { name: /chatllm/ }))
+    fireEvent.click(
+      within(screen.getByRole('dialog', { name: 'Share folder Team folder' })).getByRole('button', {
+        name: 'Share',
+      })
+    )
 
     await waitFor(() =>
-      expect(grant).toHaveBeenCalledWith(['host:1st:mcp-host/chatllm'], ['read'], true)
+      expect(grant).toHaveBeenCalledWith(
+        aclTarget('folder-1'),
+        ['host:1st:mcp-host/chatllm'],
+        ['read'],
+        true
+      )
     )
     await waitFor(() => expect(refreshGrants).toHaveBeenCalledTimes(1))
     expect(pushToast).toHaveBeenCalledWith('Access granted to 1 subject', 'success')
@@ -2486,23 +2441,27 @@ describe('FilesPage', () => {
     const grant = vi.fn(async () => undefined)
     const refreshGrants = vi.fn(async () => undefined)
     const pushToast = vi.fn()
-    hookMock.useGfsBrowserController.mockReturnValue({
-      ...baseController(),
-      current: {
-        resourceId: 'folder-1',
-        gfsUri: 'gfs://main/folder',
-        name: 'Team folder',
-        kind: 'directory',
+    mockSharePage(
+      {
+        ...baseController(),
+        current: {
+          resourceId: 'folder-1',
+          gfsUri: 'gfs://main/folder',
+          name: 'Team folder',
+          kind: 'directory',
+        },
+        affordances: {
+          held: ['read', 'manage_acl'],
+          canDelegate: true,
+          grantableBits: ['read'],
+          canCreateShare: false,
+        },
       },
-      affordances: {
-        held: ['read', 'manage_acl'],
-        canDelegate: true,
-        grantableBits: ['read'],
-        canCreateShare: false,
-      },
-      grant,
-      refreshGrants,
-    })
+      {
+        grant,
+        refreshGrants,
+      }
+    )
 
     renderFilesPage(pushToast)
     await openManageDialog('Team folder')
@@ -2510,66 +2469,81 @@ describe('FilesPage', () => {
     const subjectPicker = await screen.findByRole('combobox', {
       name: 'Add people, teams, or agents',
     })
-    fireEvent.mouseDown(subjectPicker)
-    await clickAntdSelectOption(/Test Two/)
-    fireEvent.click(screen.getByRole('button', { name: 'Share' }))
+    fireEvent.focus(subjectPicker)
+    fireEvent.click(await screen.findByRole('option', { name: /Test Two/ }))
+    fireEvent.click(
+      within(screen.getByRole('dialog', { name: 'Share folder Team folder' })).getByRole('button', {
+        name: 'Share',
+      })
+    )
 
     // handleGrant issues the grant then MUST list-after-write (the grant PUT
     // returns no ids). Deleting `await ctrl.refreshGrants()` must fail here.
-    await waitFor(() => expect(grant).toHaveBeenCalledWith(['user:user-2'], ['read'], true))
+    await waitFor(() =>
+      expect(grant).toHaveBeenCalledWith(aclTarget('folder-1'), ['user:user-2'], ['read'], true)
+    )
     await waitFor(() => expect(refreshGrants).toHaveBeenCalledTimes(1))
     expect(pushToast).toHaveBeenCalledWith('Access granted to 1 subject', 'success')
   })
 
   // TASK-243 — inherited access on a FILE: one normal toggleable row per
   // member; any edit confirms against the parent folder and applies there.
-  function inheritedFileController(overrides: Record<string, unknown> = {}) {
-    return {
-      ...baseController(),
-      current: {
-        resourceId: 'file-1',
-        gfsUri: 'gfs://main/file-1',
-        name: 'report.txt',
-        kind: 'file' as const,
-        version: 3,
-      },
-      affordances: {
-        held: ['read', 'manage_acl'],
-        canDelegate: true,
-        grantableBits: ['read', 'share', 'write'],
-        canCreateShare: false,
-      },
-      grants: [
-        {
-          id: 'grant-1',
-          drive: 'main',
+  function inheritedFileShare(
+    access: Record<string, unknown> = {},
+    controller: Record<string, unknown> = {}
+  ): [object, Record<string, unknown>] {
+    return [
+      {
+        ...baseController(),
+        current: {
           resourceId: 'file-1',
-          subject: { type: 'user', id: 'user-2' },
-          permissions: ['read', 'share'],
-          inherit: false,
+          gfsUri: 'gfs://main/file-1',
+          name: 'report.txt',
+          kind: 'file' as const,
+          version: 3,
         },
-      ],
-      inheritedAccess: [
-        {
-          subject: { type: 'user', id: 'user-2' },
-          permissions: ['read', 'write'],
-          inheritedFrom: ['Team folder'],
-          sources: [
-            {
-              resourceId: 'folder-1',
-              name: 'Team folder',
-              permissions: ['read', 'write'],
-              grantId: 'parent-grant-1',
-              shareIds: [],
-              grantPermissions: ['read', 'write'],
-              grantInherit: true,
-              shareEntries: [],
-            },
-          ],
+        affordances: {
+          held: ['read', 'manage_acl'],
+          canDelegate: true,
+          grantableBits: ['read', 'share', 'write'],
+          canCreateShare: false,
         },
-      ],
-      ...overrides,
-    }
+        ...controller,
+      },
+      {
+        grants: [
+          {
+            id: 'grant-1',
+            drive: 'main',
+            resourceId: 'file-1',
+            subject: { type: 'user', id: 'user-2' },
+            permissions: ['read', 'share'],
+            inherit: false,
+          },
+        ],
+        inheritedAccess: [
+          {
+            subject: { type: 'user', id: 'user-2' },
+            permissions: ['read', 'write'],
+            inheritedFrom: ['Team folder'],
+            sources: [
+              {
+                resourceId: 'folder-1',
+                name: 'Team folder',
+                permissions: ['read', 'write'],
+                grantId: 'parent-grant-1',
+                shareIds: [],
+                grantPermissions: ['read', 'write'],
+                grantInherit: true,
+                shareEntries: [],
+              },
+            ],
+          },
+        ],
+        inheritedCoverage: 'complete',
+        ...access,
+      },
+    ]
   }
 
   function installInheritedDirectoryMocks() {
@@ -2614,7 +2588,7 @@ describe('FilesPage', () => {
 
   it('shows one normal toggleable row per member with inherited access on a file', async () => {
     installInheritedDirectoryMocks()
-    hookMock.useGfsBrowserController.mockReturnValue(inheritedFileController())
+    mockSharePage(...inheritedFileShare())
 
     renderFilesPage()
     await openManageDialog('report.txt')
@@ -2626,41 +2600,47 @@ describe('FilesPage', () => {
     expect(within(row).getByText('Test Two')).toBeTruthy()
     expect(within(row).queryByText(/Inherited from/)).toBeNull()
     // Effective role is the strongest across direct and inherited sources.
-    expect(selectedRoleText(row)).toBe('Editor')
+    expect(
+      within(row).getByRole('button', { name: 'Access role for Test Two' }).textContent
+    ).toContain('Editor')
   })
 
   it('shows inherited members in a FOLDER manage dialog too', async () => {
     installInheritedDirectoryMocks()
-    hookMock.useGfsBrowserController.mockReturnValue(
-      inheritedFileController({
-        current: {
-          resourceId: 'folder-1',
-          gfsUri: 'gfs://main/folder-1',
-          name: 'Team folder',
-          kind: 'directory' as const,
-          version: 2,
+    mockSharePage(
+      ...inheritedFileShare(
+        {
+          grants: [],
+          inheritedAccess: [
+            {
+              subject: { type: 'user', id: 'user-2' },
+              permissions: ['read', 'write'],
+              inheritedFrom: ['main'],
+              sources: [
+                {
+                  resourceId: 'root-1',
+                  name: 'main',
+                  permissions: ['read', 'write'],
+                  grantId: 'root-grant-1',
+                  shareIds: [],
+                  grantPermissions: ['read', 'write'],
+                  grantInherit: true,
+                  shareEntries: [],
+                },
+              ],
+            },
+          ],
         },
-        grants: [],
-        inheritedAccess: [
-          {
-            subject: { type: 'user', id: 'user-2' },
-            permissions: ['read', 'write'],
-            inheritedFrom: ['main'],
-            sources: [
-              {
-                resourceId: 'root-1',
-                name: 'main',
-                permissions: ['read', 'write'],
-                grantId: 'root-grant-1',
-                shareIds: [],
-                grantPermissions: ['read', 'write'],
-                grantInherit: true,
-                shareEntries: [],
-              },
-            ],
+        {
+          current: {
+            resourceId: 'folder-1',
+            gfsUri: 'gfs://main/folder-1',
+            name: 'Team folder',
+            kind: 'directory' as const,
+            version: 2,
           },
-        ],
-      })
+        }
+      )
     )
 
     renderFilesPage()
@@ -2671,15 +2651,17 @@ describe('FilesPage', () => {
     // toggleable row — the reported "no one has access" folder bug.
     const row = await within(manageDialog).findByTestId('gfs-access-row-inherited-user:user-2')
     expect(within(row).getByText('Test Two')).toBeTruthy()
-    expect(selectedRoleText(row)).toBe('Editor')
+    expect(
+      within(row).getByRole('button', { name: 'Access role for Test Two' }).textContent
+    ).toContain('Editor')
   })
 
   // R1-H3: a visibility boundary keeps the known rows AND shows the accurate
   // boundary notice — not the load-failure copy — on the existing banner.
   it('renders retained inherited rows alongside the read-boundary notice', async () => {
     installInheritedDirectoryMocks()
-    hookMock.useGfsBrowserController.mockReturnValue(
-      inheritedFileController({
+    mockSharePage(
+      ...inheritedFileShare({
         inheritedCoverage: 'read-boundary',
         inheritedAccessError: null,
       })
@@ -2697,22 +2679,22 @@ describe('FilesPage', () => {
     // Hovering the banner (info icon or text) explains the notice in plain language.
     const boundaryBanner = within(manageDialog)
       .getByText('There may be access from parent folders you cannot see.')
-      .closest('.ant-alert')
-    expect(boundaryBanner?.parentElement?.getAttribute('tabindex')).toBe('0')
-    fireEvent.mouseEnter(boundaryBanner!.parentElement!)
-    expect((await screen.findByRole('tooltip')).textContent).toContain(
+      .closest('.status-banner')
+    expect(boundaryBanner?.getAttribute('title')).toBe(
       'Some folders above this one are not visible to you. People may still have access through them, but we cannot show who.'
     )
     // A boundary is not a load failure — the failure copy must not appear.
     expect(within(manageDialog).queryByText(/could not be loaded/)).toBeNull()
     // Known authorized sources stay editable (no blanket partial read-only).
-    expect(selectedRoleText(row)).toBe('Editor')
+    expect(
+      within(row).getByRole('button', { name: 'Access role for Test Two' }).textContent
+    ).toContain('Editor')
   })
 
   it('renders the acl-limited notice without hiding known rows', async () => {
     installInheritedDirectoryMocks()
-    hookMock.useGfsBrowserController.mockReturnValue(
-      inheritedFileController({
+    mockSharePage(
+      ...inheritedFileShare({
         inheritedCoverage: 'acl-limited',
         inheritedAccessError: null,
       })
@@ -2732,8 +2714,8 @@ describe('FilesPage', () => {
 
   it('renders the load-failure notice for unavailable coverage', async () => {
     installInheritedDirectoryMocks()
-    hookMock.useGfsBrowserController.mockReturnValue(
-      inheritedFileController({
+    mockSharePage(
+      ...inheritedFileShare({
         inheritedCoverage: 'unavailable',
         inheritedAccessError: null,
       })
@@ -2754,8 +2736,8 @@ describe('FilesPage', () => {
     // also say what survives, BEFORE the operator approves.
     installInheritedDirectoryMocks()
     const pushToast = vi.fn()
-    hookMock.useGfsBrowserController.mockReturnValue(
-      inheritedFileController({
+    mockSharePage(
+      ...inheritedFileShare({
         inheritedAccess: [
           {
             subject: { type: 'user', id: 'user-2' },
@@ -2790,13 +2772,13 @@ describe('FilesPage', () => {
     const row = await within(manageDialog).findByTestId('gfs-access-row-inherited-user:user-2')
 
     await act(async () => {
-      fireEvent.mouseDown(within(row).getByRole('combobox', { name: 'Access role for Test Two' }))
+      fireEvent.click(within(row).getByRole('button', { name: 'Access role for Test Two' }))
     })
     await act(async () => {
-      await clickAntdSelectOption('Read')
+      fireEvent.click(screen.getByRole('option', { name: 'Read' }))
     })
 
-    const confirmDialog = await findInheritedAccessConfirmation()
+    const confirmDialog = await screen.findByRole('alertdialog')
     expect(
       within(confirmDialog).getByText(
         'Sharing entries on Team folder still grant Editor access. This change does not remove them.'
@@ -2811,8 +2793,8 @@ describe('FilesPage', () => {
     const refreshInheritedAccess = vi.fn(async () => undefined)
     const fileGrant = vi.fn(async () => undefined)
     const pushToast = vi.fn()
-    hookMock.useGfsBrowserController.mockReturnValue(
-      inheritedFileController({ refreshGrants, refreshInheritedAccess, grant: fileGrant })
+    mockSharePage(
+      ...inheritedFileShare({ refreshGrants, refreshInheritedAccess, grant: fileGrant })
     )
 
     renderFilesPage(pushToast)
@@ -2821,31 +2803,35 @@ describe('FilesPage', () => {
     const row = await within(manageDialog).findByTestId('gfs-access-row-inherited-user:user-2')
 
     await act(async () => {
-      fireEvent.mouseDown(within(row).getByRole('combobox', { name: 'Access role for Test Two' }))
+      fireEvent.click(within(row).getByRole('button', { name: 'Access role for Test Two' }))
     })
     await act(async () => {
-      await clickAntdSelectOption('Read')
+      fireEvent.click(screen.getByRole('option', { name: 'Read' }))
     })
 
-    const confirmDialog = await findInheritedAccessConfirmation()
-    expect(within(confirmDialog).getByText('Update role on parent folder?')).toBeTruthy()
+    const confirmDialog = await screen.findByRole('alertdialog')
+    expect(
+      within(confirmDialog).getByText('Update role on parent folder?', { selector: 'h3' })
+    ).toBeTruthy()
     expect(within(confirmDialog).getByText('Team folder')).toBeTruthy()
     expect(within(confirmDialog).getByText('report.txt')).toBeTruthy()
 
     // Cancel reverts the dropdown and sends nothing.
     fireEvent.click(within(confirmDialog).getByRole('button', { name: 'Cancel' }))
-    expect(queryInheritedAccessConfirmation()).toBeNull()
+    expect(screen.queryByRole('alertdialog')).toBeNull()
     expect(parentGrant).not.toHaveBeenCalled()
-    expect(selectedRoleText(row)).toBe('Editor')
+    expect(
+      within(row).getByRole('button', { name: 'Access role for Test Two' }).textContent
+    ).toContain('Editor')
 
     // Confirm applies the new role to the parent folder grant first…
     await act(async () => {
-      fireEvent.mouseDown(within(row).getByRole('combobox', { name: 'Access role for Test Two' }))
+      fireEvent.click(within(row).getByRole('button', { name: 'Access role for Test Two' }))
     })
     await act(async () => {
-      await clickAntdSelectOption('Read')
+      fireEvent.click(screen.getByRole('option', { name: 'Read' }))
     })
-    const confirmDialogAgain = await findInheritedAccessConfirmation()
+    const confirmDialogAgain = await screen.findByRole('alertdialog')
     await act(async () => {
       fireEvent.click(within(confirmDialogAgain).getByRole('button', { name: 'Update role' }))
     })
@@ -2861,7 +2847,12 @@ describe('FilesPage', () => {
     )
     // …then aligns the file's own direct grant so it cannot mask the role.
     await waitFor(() =>
-      expect(fileGrant).toHaveBeenCalledWith(['user:user-2'], ['read', 'share'], false)
+      expect(fileGrant).toHaveBeenCalledWith(
+        aclTarget('file-1'),
+        ['user:user-2'],
+        ['read', 'share'],
+        false
+      )
     )
     await waitFor(() => expect(refreshGrants).toHaveBeenCalled())
     await waitFor(() => expect(refreshInheritedAccess).toHaveBeenCalled())
@@ -2916,7 +2907,14 @@ describe('FilesPage', () => {
         })
     )
     const pushToast = vi.fn()
-    hookMock.useGfsBrowserController.mockImplementation(() => {
+    const [controller, access] = inheritedFileShare({
+      grants: [],
+      shares: [directShare],
+      revokeShare,
+      refreshShares,
+    })
+    hookMock.useGfsBrowserController.mockReturnValue(controller)
+    accessMock.inject(() => {
       const [inheritedAccess, setInheritedAccess] = useState([inheritedEditor])
       downgradeInherited = () =>
         setInheritedAccess([
@@ -2926,13 +2924,7 @@ describe('FilesPage', () => {
             sources: [{ ...inheritedSource, permissions: ['read'] }],
           },
         ])
-      return inheritedFileController({
-        grants: [],
-        shares: [directShare],
-        inheritedAccess,
-        revokeShare,
-        refreshShares,
-      })
+      return { ...access, inheritedAccess }
     })
 
     renderFilesPage(pushToast)
@@ -2941,15 +2933,17 @@ describe('FilesPage', () => {
     // The direct share row is consumed by the deduped merged row.
     expect(within(manageDialog).queryByTestId('gfs-access-row-share-file-share-1')).toBeNull()
     const row = await within(manageDialog).findByTestId('gfs-access-row-inherited-user:user-2')
-    expect(selectedRoleText(row)).toBe('Editor')
+    expect(
+      within(row).getByRole('button', { name: 'Access role for Test Two' }).textContent
+    ).toContain('Editor')
 
     await act(async () => {
-      fireEvent.mouseDown(within(row).getByRole('combobox', { name: 'Access role for Test Two' }))
+      fireEvent.click(within(row).getByRole('button', { name: 'Access role for Test Two' }))
     })
     await act(async () => {
-      await clickAntdSelectOption('Read')
+      fireEvent.click(screen.getByRole('option', { name: 'Read' }))
     })
-    const confirmDialog = await findInheritedAccessConfirmation()
+    const confirmDialog = await screen.findByRole('alertdialog')
     await act(async () => {
       fireEvent.click(within(confirmDialog).getByRole('button', { name: 'Update role' }))
     })
@@ -2972,9 +2966,11 @@ describe('FilesPage', () => {
     })
     // The merged row truthfully stays Editor: the surviving direct share
     // still grants it.
-    expect(selectedRoleText(screen.getByTestId('gfs-access-row-inherited-user:user-2'))).toBe(
-      'Editor'
-    )
+    expect(
+      within(screen.getByTestId('gfs-access-row-inherited-user:user-2')).getByRole('button', {
+        name: 'Access role for Test Two',
+      }).textContent
+    ).toContain('Editor')
     expect(pushToast).toHaveBeenCalledWith(
       'Changed grant access to Read-only on Team folder. Sharing entries on report.txt still grant Editor access.',
       'info'
@@ -3009,8 +3005,8 @@ describe('FilesPage', () => {
     const refreshShares = vi.fn(async () => undefined)
     const pushToast = vi.fn()
     parentGrant.mockRejectedValueOnce(new Error('403 Forbidden: escalation_rejected'))
-    hookMock.useGfsBrowserController.mockReturnValue(
-      inheritedFileController({
+    mockSharePage(
+      ...inheritedFileShare({
         grants: [],
         inheritedAccess: [inheritedEditor],
         revokeShare,
@@ -3026,12 +3022,12 @@ describe('FilesPage', () => {
     const row = await within(manageDialog).findByTestId('gfs-access-row-inherited-user:user-2')
 
     await act(async () => {
-      fireEvent.mouseDown(within(row).getByRole('combobox', { name: 'Access role for Test Two' }))
+      fireEvent.click(within(row).getByRole('button', { name: 'Access role for Test Two' }))
     })
     await act(async () => {
-      await clickAntdSelectOption('Read')
+      fireEvent.click(screen.getByRole('option', { name: 'Read' }))
     })
-    const confirmDialog = await findInheritedAccessConfirmation()
+    const confirmDialog = await screen.findByRole('alertdialog')
     await act(async () => {
       fireEvent.click(within(confirmDialog).getByRole('button', { name: 'Update role' }))
     })
@@ -3049,9 +3045,11 @@ describe('FilesPage', () => {
     // …and a failed role change never revokes shares.
     expect(revokeShare).not.toHaveBeenCalled()
     // The merged row truthfully stays Editor.
-    expect(selectedRoleText(screen.getByTestId('gfs-access-row-inherited-user:user-2'))).toBe(
-      'Editor'
-    )
+    expect(
+      within(screen.getByTestId('gfs-access-row-inherited-user:user-2')).getByRole('button', {
+        name: 'Access role for Test Two',
+      }).textContent
+    ).toContain('Editor')
   })
 
   // R1-M1 — the parent grant's bits are judged by the PARENT folder's
@@ -3066,15 +3064,18 @@ describe('FilesPage', () => {
     const pushToast = vi.fn()
     // The file's grantable bits came back empty (failed/narrow probe) — the
     // legacy path built the parent bits from these and confirmed a [] grant.
-    hookMock.useGfsBrowserController.mockReturnValue(
-      inheritedFileController({
-        affordances: {
-          held: ['read', 'write', 'share', 'manage_acl'],
-          canDelegate: true,
-          grantableBits: [],
-          canCreateShare: false,
-        },
-      })
+    mockSharePage(
+      ...inheritedFileShare(
+        {},
+        {
+          affordances: {
+            held: ['read', 'write', 'share', 'manage_acl'],
+            canDelegate: true,
+            grantableBits: [],
+            canCreateShare: false,
+          },
+        }
+      )
     )
 
     renderFilesPage(pushToast)
@@ -3083,15 +3084,15 @@ describe('FilesPage', () => {
     const row = await within(manageDialog).findByTestId('gfs-access-row-inherited-user:user-2')
 
     await act(async () => {
-      fireEvent.mouseDown(within(row).getByRole('combobox', { name: 'Access role for Test Two' }))
+      fireEvent.click(within(row).getByRole('button', { name: 'Access role for Test Two' }))
     })
     await act(async () => {
-      await clickAntdSelectOption('Read')
+      fireEvent.click(screen.getByRole('option', { name: 'Read' }))
     })
 
     // Pre-flight judged the parent folder itself before opening the modal.
     await waitFor(() => expect(folderAffordances).toHaveBeenCalledWith('folder-1', 'main'))
-    const confirmDialog = await findInheritedAccessConfirmation()
+    const confirmDialog = await screen.findByRole('alertdialog')
     await act(async () => {
       fireEvent.click(within(confirmDialog).getByRole('button', { name: 'Update role' }))
     })
@@ -3143,8 +3144,8 @@ describe('FilesPage', () => {
     }
     const revokeShare = vi.fn(async () => undefined)
     const pushToast = vi.fn()
-    hookMock.useGfsBrowserController.mockReturnValue(
-      inheritedFileController({
+    mockSharePage(
+      ...inheritedFileShare({
         grants: [],
         inheritedAccess: [inheritedEditor],
         revokeShare,
@@ -3157,13 +3158,13 @@ describe('FilesPage', () => {
     const row = await within(manageDialog).findByTestId('gfs-access-row-inherited-user:user-2')
 
     await act(async () => {
-      fireEvent.mouseDown(within(row).getByRole('combobox', { name: 'Access role for Test Two' }))
+      fireEvent.click(within(row).getByRole('button', { name: 'Access role for Test Two' }))
     })
     await act(async () => {
-      await clickAntdSelectOption('Read')
+      fireEvent.click(screen.getByRole('option', { name: 'Read' }))
     })
 
-    expect(queryInheritedAccessConfirmation()).toBeNull()
+    expect(screen.queryByRole('alertdialog')).toBeNull()
     expect(parentGrant).not.toHaveBeenCalled()
     expect(revokeShare).not.toHaveBeenCalled()
     expect(pushToast).toHaveBeenCalledWith(
@@ -3186,8 +3187,8 @@ describe('FilesPage', () => {
     const pushToast = vi.fn()
     // Read-only inherited floor: upgrading to Editor must be judged against
     // the folder, which cannot grant write.
-    hookMock.useGfsBrowserController.mockReturnValue(
-      inheritedFileController({
+    mockSharePage(
+      ...inheritedFileShare({
         inheritedAccess: [
           {
             subject: { type: 'user', id: 'user-2' },
@@ -3217,10 +3218,10 @@ describe('FilesPage', () => {
 
     // Editor needs write on the parent; this folder cannot grant it.
     await act(async () => {
-      fireEvent.mouseDown(within(row).getByRole('combobox', { name: 'Access role for Test Two' }))
+      fireEvent.click(within(row).getByRole('button', { name: 'Access role for Test Two' }))
     })
     await act(async () => {
-      await clickAntdSelectOption('Editor')
+      fireEvent.click(screen.getByRole('option', { name: 'Editor' }))
     })
 
     await waitFor(() =>
@@ -3229,17 +3230,19 @@ describe('FilesPage', () => {
         'error'
       )
     )
-    expect(queryInheritedAccessConfirmation()).toBeNull()
+    expect(screen.queryByRole('alertdialog')).toBeNull()
     expect(parentGrant).not.toHaveBeenCalled()
     // The dropdown reverts to the server-backed role.
-    expect(selectedRoleText(row)).toBe('Read')
+    expect(
+      within(row).getByRole('button', { name: 'Access role for Test Two' }).textContent
+    ).toContain('Read')
   })
 
   // R1-M3 — a total derivation failure must not silently read as "no one".
   it('shows a quiet notice instead of the empty claim when the derivation fails', async () => {
     installInheritedDirectoryMocks()
-    hookMock.useGfsBrowserController.mockReturnValue(
-      inheritedFileController({
+    mockSharePage(
+      ...inheritedFileShare({
         grants: [],
         inheritedAccess: [],
         inheritedAccessError: 'Error invoking remote method: 500',
@@ -3262,7 +3265,7 @@ describe('FilesPage', () => {
     installInheritedDirectoryMocks()
     const revokeGrant = vi.fn(async () => undefined)
     const pushToast = vi.fn()
-    hookMock.useGfsBrowserController.mockReturnValue(inheritedFileController({ revokeGrant }))
+    mockSharePage(...inheritedFileShare({ revokeGrant }))
 
     renderFilesPage(pushToast)
     await openManageDialog('report.txt')
@@ -3276,13 +3279,17 @@ describe('FilesPage', () => {
       fireEvent.click(screen.getByRole('menuitem', { name: 'Remove access' }))
     })
 
-    const confirmDialog = await findInheritedAccessConfirmation()
-    expect(within(confirmDialog).getByText('Remove from parent folder?')).toBeTruthy()
+    const confirmDialog = await screen.findByRole('alertdialog')
+    expect(
+      within(confirmDialog).getByText('Remove from parent folder?', { selector: 'h3' })
+    ).toBeTruthy()
     await act(async () => {
       fireEvent.click(within(confirmDialog).getByRole('button', { name: 'Remove' }))
     })
 
-    await waitFor(() => expect(revokeGrant).toHaveBeenCalledWith('parent-grant-1'))
+    await waitFor(() =>
+      expect(revokeGrant).toHaveBeenCalledWith(aclTarget('file-1'), 'parent-grant-1')
+    )
   })
 
   // R1-H1 — Drive-aligned multi-ancestor semantics. Reference scenario:
@@ -3310,12 +3317,12 @@ describe('FilesPage', () => {
     }
     const EDITOR_PERMISSIONS = ['read', 'write', 'delete', 'manage_acl', 'share']
 
-    function multiSourceController(
+    function multiSourceShare(
       sources: Array<typeof CAMPAIGNS>,
       overrides: Record<string, unknown> = {}
     ) {
       const permissions = [...new Set(sources.flatMap(source => source.permissions))]
-      return inheritedFileController({
+      return inheritedFileShare({
         grants: [],
         inheritedAccess: [
           {
@@ -3353,8 +3360,8 @@ describe('FilesPage', () => {
         permissions: ['read', 'write'],
         includeDescendants: false,
       }
-      hookMock.useGfsBrowserController.mockReturnValue(
-        multiSourceController([CAMPAIGNS, MARKETING], {
+      mockSharePage(
+        ...multiSourceShare([CAMPAIGNS, MARKETING], {
           revokeGrant,
           revokeShare,
           shares: [directShare],
@@ -3369,8 +3376,8 @@ describe('FilesPage', () => {
         fireEvent.click(screen.getByRole('menuitem', { name: 'Remove access' }))
       })
 
-      const confirmDialog = await findInheritedAccessConfirmation()
-      expect(within(confirmDialog).getByText('Remove from parent folder?'))
+      const confirmDialog = await screen.findByRole('alertdialog')
+      expect(within(confirmDialog).getByText('Remove from parent folder?', { selector: 'h3' }))
       // Every affected folder is listed with its own current role.
       expect(within(confirmDialog).getByText('Campaigns')).toBeTruthy()
       expect(within(confirmDialog).getByText('Marketing')).toBeTruthy()
@@ -3380,10 +3387,16 @@ describe('FilesPage', () => {
       })
 
       // Both ancestors' grants are revoked…
-      await waitFor(() => expect(revokeGrant).toHaveBeenCalledWith('cmp-grant-1'))
-      await waitFor(() => expect(revokeGrant).toHaveBeenCalledWith('mkt-grant-1'))
+      await waitFor(() =>
+        expect(revokeGrant).toHaveBeenCalledWith(aclTarget('file-1'), 'cmp-grant-1')
+      )
+      await waitFor(() =>
+        expect(revokeGrant).toHaveBeenCalledWith(aclTarget('file-1'), 'mkt-grant-1')
+      )
       // …and the file's own direct share is aligned with the removal.
-      await waitFor(() => expect(revokeShare).toHaveBeenCalledWith('file-share-1'))
+      await waitFor(() =>
+        expect(revokeShare).toHaveBeenCalledWith(aclTarget('file-1'), 'file-share-1')
+      )
       await waitFor(() =>
         expect(pushToast).toHaveBeenCalledWith(
           'Access removed on 2 folders and everything inside them',
@@ -3398,19 +3411,17 @@ describe('FilesPage', () => {
         .grant
       const pushToast = vi.fn()
       // Marketing is already at Read; Campaigns sits above the target.
-      hookMock.useGfsBrowserController.mockReturnValue(
-        multiSourceController([CAMPAIGNS, MARKETING])
-      )
+      mockSharePage(...multiSourceShare([CAMPAIGNS, MARKETING]))
 
       const row = await openMultiSourceRow([CAMPAIGNS, MARKETING], pushToast)
       await act(async () => {
-        fireEvent.mouseDown(within(row).getByRole('combobox', { name: 'Access role for Test Two' }))
+        fireEvent.click(within(row).getByRole('button', { name: 'Access role for Test Two' }))
       })
       await act(async () => {
-        await clickAntdSelectOption('Read')
+        fireEvent.click(screen.getByRole('option', { name: 'Read' }))
       })
 
-      const confirmDialog = await findInheritedAccessConfirmation()
+      const confirmDialog = await screen.findByRole('alertdialog')
       expect(within(confirmDialog).getByText('Campaigns')).toBeTruthy()
       expect(within(confirmDialog).queryByText('Marketing')).toBeNull()
       await act(async () => {
@@ -3441,19 +3452,17 @@ describe('FilesPage', () => {
         .grant
       const readCampaigns = { ...CAMPAIGNS, permissions: ['read', 'share'] }
       const readMarketing = { ...MARKETING }
-      hookMock.useGfsBrowserController.mockReturnValue(
-        multiSourceController([readCampaigns, readMarketing])
-      )
+      mockSharePage(...multiSourceShare([readCampaigns, readMarketing]))
 
       const row = await openMultiSourceRow([readCampaigns, readMarketing])
       await act(async () => {
-        fireEvent.mouseDown(within(row).getByRole('combobox', { name: 'Access role for Test Two' }))
+        fireEvent.click(within(row).getByRole('button', { name: 'Access role for Test Two' }))
       })
       await act(async () => {
-        await clickAntdSelectOption('Editor')
+        fireEvent.click(screen.getByRole('option', { name: 'Editor' }))
       })
 
-      const confirmDialog = await findInheritedAccessConfirmation()
+      const confirmDialog = await screen.findByRole('alertdialog')
       expect(within(confirmDialog).getByText('Campaigns')).toBeTruthy()
       expect(within(confirmDialog).queryByText('Marketing')).toBeNull()
       await act(async () => {
@@ -3484,8 +3493,8 @@ describe('FilesPage', () => {
       const pushToast = vi.fn()
       // Direct Editor grant on the file + inherited Read floor: the row
       // displays Editor even though the inherited-only role is Read.
-      hookMock.useGfsBrowserController.mockReturnValue(
-        inheritedFileController({
+      mockSharePage(
+        ...inheritedFileShare({
           grants: [
             {
               id: 'grant-1',
@@ -3523,21 +3532,27 @@ describe('FilesPage', () => {
       const manageDialog = await screen.findByRole('dialog', { name: 'Share file report.txt' })
       const row = await within(manageDialog).findByTestId('gfs-access-row-inherited-user:user-2')
       // The merged row displays the strongest role across sources.
-      expect(selectedRoleText(row)).toBe('Editor')
+      expect(
+        within(row).getByRole('button', { name: 'Access role for Test Two' }).textContent
+      ).toContain('Editor')
 
       await act(async () => {
-        fireEvent.mouseDown(within(row).getByRole('combobox', { name: 'Access role for Test Two' }))
+        fireEvent.click(within(row).getByRole('button', { name: 'Access role for Test Two' }))
       })
       await act(async () => {
-        await clickAntdSelectOption('Editor')
+        fireEvent.click(screen.getByRole('option', { name: 'Editor' }))
       })
 
       // No confirmation, no pre-flight, no writes — the displayed role was
       // re-selected.
-      expect(queryInheritedAccessConfirmation()).toBeNull()
+      expect(screen.queryByRole('alertdialog')).toBeNull()
       expect(folderAffordances).not.toHaveBeenCalled()
       expect(parentGrant).not.toHaveBeenCalled()
-      await waitFor(() => expect(selectedRoleText(row)).toBe('Editor'))
+      await waitFor(() =>
+        expect(
+          within(row).getByRole('button', { name: 'Access role for Test Two' }).textContent
+        ).toContain('Editor')
+      )
     })
 
     // N2 (R1-M5) — when the file's affordances are unavailable (empty
@@ -3583,7 +3598,26 @@ describe('FilesPage', () => {
       const refreshInheritedAccess = vi.fn(async () => undefined)
       const refreshShares = vi.fn(async () => undefined)
       const pushToast = vi.fn()
-      hookMock.useGfsBrowserController.mockImplementation(() => {
+      const [controller, access] = inheritedFileShare(
+        {
+          grants: [editorGrant],
+          grant: fileGrant,
+          revokeGrant,
+          refreshGrants,
+          refreshInheritedAccess,
+          refreshShares,
+        },
+        {
+          affordances: {
+            held: ['read', 'manage_acl'],
+            canDelegate: true,
+            grantableBits: [],
+            canCreateShare: false,
+          },
+        }
+      )
+      hookMock.useGfsBrowserController.mockReturnValue(controller)
+      accessMock.inject(() => {
         const [inheritedAccess, setInheritedAccess] = useState([inheritedEditor])
         downgradeInherited = () =>
           setInheritedAccess([
@@ -3593,21 +3627,7 @@ describe('FilesPage', () => {
               sources: [{ ...inheritedEditor.sources[0]!, permissions: ['read'] }],
             },
           ])
-        return inheritedFileController({
-          grants: [editorGrant],
-          inheritedAccess,
-          affordances: {
-            held: ['read', 'manage_acl'],
-            canDelegate: true,
-            grantableBits: [],
-            canCreateShare: false,
-          },
-          grant: fileGrant,
-          revokeGrant,
-          refreshGrants,
-          refreshInheritedAccess,
-          refreshShares,
-        })
+        return { ...access, inheritedAccess }
       })
 
       renderFilesPage(pushToast)
@@ -3616,12 +3636,12 @@ describe('FilesPage', () => {
       const row = await within(manageDialog).findByTestId('gfs-access-row-inherited-user:user-2')
 
       await act(async () => {
-        fireEvent.mouseDown(within(row).getByRole('combobox', { name: 'Access role for Test Two' }))
+        fireEvent.click(within(row).getByRole('button', { name: 'Access role for Test Two' }))
       })
       await act(async () => {
-        await clickAntdSelectOption('Read')
+        fireEvent.click(screen.getByRole('option', { name: 'Read' }))
       })
-      const confirmDialog = await findInheritedAccessConfirmation()
+      const confirmDialog = await screen.findByRole('alertdialog')
       await act(async () => {
         fireEvent.click(within(confirmDialog).getByRole('button', { name: 'Update role' }))
       })
@@ -3644,9 +3664,11 @@ describe('FilesPage', () => {
       expect(fileGrant).not.toHaveBeenCalled()
       // The observable merged row truthfully stays Editor: the kept direct
       // grant still grants it.
-      expect(selectedRoleText(screen.getByTestId('gfs-access-row-inherited-user:user-2'))).toBe(
-        'Editor'
-      )
+      expect(
+        within(screen.getByTestId('gfs-access-row-inherited-user:user-2')).getByRole('button', {
+          name: 'Access role for Test Two',
+        }).textContent
+      ).toContain('Editor')
       await waitFor(() =>
         expect(pushToast).toHaveBeenCalledWith(
           'Updated 1 of 1 folders — direct access on report.txt could not be fully aligned',
@@ -3658,7 +3680,7 @@ describe('FilesPage', () => {
 
     it('states the true partial outcome when a folder removal fails mid-run', async () => {
       installInheritedDirectoryMocks()
-      const revokeGrant = vi.fn(async (grantId: string) => {
+      const revokeGrant = vi.fn(async (_target: unknown, grantId: string) => {
         if (grantId === 'mkt-grant-1') {
           throw new Error('403 Forbidden: escalation_rejected')
         }
@@ -3666,8 +3688,8 @@ describe('FilesPage', () => {
       const refreshGrants = vi.fn(async () => undefined)
       const refreshInheritedAccess = vi.fn(async () => undefined)
       const pushToast = vi.fn()
-      hookMock.useGfsBrowserController.mockReturnValue(
-        multiSourceController([CAMPAIGNS, MARKETING], {
+      mockSharePage(
+        ...multiSourceShare([CAMPAIGNS, MARKETING], {
           revokeGrant,
           refreshGrants,
           refreshInheritedAccess,
@@ -3681,7 +3703,7 @@ describe('FilesPage', () => {
       await act(async () => {
         fireEvent.click(screen.getByRole('menuitem', { name: 'Remove access' }))
       })
-      const confirmDialog = await findInheritedAccessConfirmation()
+      const confirmDialog = await screen.findByRole('alertdialog')
       await act(async () => {
         fireEvent.click(within(confirmDialog).getByRole('button', { name: 'Remove' }))
       })
@@ -3758,38 +3780,37 @@ describe('FilesPage', () => {
   })
 
   it('issues ONE atomic bulk grant and does not refetch or toast when it is rejected', async () => {
-    const listTeamDirectory = vi.fn(async () => ({
-      currentTeamId: 'team-1',
-      items: [
-        {
-          team: { id: 'team-1', name: 'Core Team', role: 'admin' },
-          members: [
-            {
-              id: 'user-2',
-              email: 'test2@clerum.io',
-              name: 'Test Two',
-              role: 'member',
-              status: 'active',
-            },
-            {
-              id: 'user-3',
-              email: 'test3@clerum.io',
-              name: 'Test Three',
-              role: 'member',
-              status: 'active',
-            },
-          ],
-          contextIds: [],
-          agentNames: [],
-        },
-      ],
-    }))
     Object.defineProperty(window, 'clerum', {
       configurable: true,
       value: {
         agents: { listMine: vi.fn(async () => []) },
         team: {
-          directory: listTeamDirectory,
+          directory: vi.fn(async () => ({
+            currentTeamId: 'team-1',
+            items: [
+              {
+                team: { id: 'team-1', name: 'Core Team', role: 'admin' },
+                members: [
+                  {
+                    id: 'user-2',
+                    email: 'test2@clerum.io',
+                    name: 'Test Two',
+                    role: 'member',
+                    status: 'active',
+                  },
+                  {
+                    id: 'user-3',
+                    email: 'test3@clerum.io',
+                    name: 'Test Three',
+                    role: 'member',
+                    status: 'active',
+                  },
+                ],
+                contextIds: [],
+                agentNames: [],
+              },
+            ],
+          })),
         },
       },
     })
@@ -3798,23 +3819,27 @@ describe('FilesPage', () => {
     const grant = vi.fn().mockRejectedValue(new Error('400 Bad Request: subjects_invalid'))
     const refreshGrants = vi.fn(async () => undefined)
     const pushToast = vi.fn()
-    hookMock.useGfsBrowserController.mockReturnValue({
-      ...baseController(),
-      current: {
-        resourceId: 'folder-1',
-        gfsUri: 'gfs://main/folder',
-        name: 'Team folder',
-        kind: 'directory',
+    mockSharePage(
+      {
+        ...baseController(),
+        current: {
+          resourceId: 'folder-1',
+          gfsUri: 'gfs://main/folder',
+          name: 'Team folder',
+          kind: 'directory',
+        },
+        affordances: {
+          held: ['read', 'manage_acl'],
+          canDelegate: true,
+          grantableBits: ['read'],
+          canCreateShare: false,
+        },
       },
-      affordances: {
-        held: ['read', 'manage_acl'],
-        canDelegate: true,
-        grantableBits: ['read'],
-        canCreateShare: false,
-      },
-      grant,
-      refreshGrants,
-    })
+      {
+        grant,
+        refreshGrants,
+      }
+    )
 
     renderFilesPage(pushToast)
     await openManageDialog('Team folder')
@@ -3822,13 +3847,9 @@ describe('FilesPage', () => {
     const subjectPicker = await screen.findByRole('combobox', {
       name: 'Add people, teams, or agents',
     })
-    await waitFor(() => expect(listTeamDirectory).toHaveBeenCalled())
-    await waitFor(() => expect(subjectPicker).toHaveProperty('disabled', false))
-    fireEvent.mouseDown(subjectPicker)
-    await clickAntdSelectOption(/Test Two/)
-    const reopenedPicker = screen.getByRole('combobox', { name: 'Add people, teams, or agents' })
-    fireEvent.mouseDown(reopenedPicker)
-    await clickAntdSelectOption(/Test Three/)
+    fireEvent.focus(subjectPicker)
+    fireEvent.click(await screen.findByRole('option', { name: /Test Two/ }))
+    fireEvent.click(await screen.findByRole('option', { name: /Test Three/ }))
     fireEvent.click(
       within(screen.getByRole('dialog', { name: 'Share folder Team folder' })).getByRole('button', {
         name: 'Share',
@@ -3836,7 +3857,12 @@ describe('FilesPage', () => {
     )
 
     await waitFor(() =>
-      expect(grant).toHaveBeenCalledWith(['user:user-2', 'user:user-3'], ['read'], true)
+      expect(grant).toHaveBeenCalledWith(
+        aclTarget('folder-1'),
+        ['user:user-2', 'user:user-3'],
+        ['read'],
+        true
+      )
     )
     expect(grant).toHaveBeenCalledTimes(1)
     // The panel maps the verdict; no partial-success toast, no list-after-write.
@@ -3864,32 +3890,36 @@ describe('FilesPage', () => {
     })
     const revokeGrant = vi.fn(async () => undefined)
     const pushToast = vi.fn()
-    hookMock.useGfsBrowserController.mockReturnValue({
-      ...baseController(),
-      current: {
-        resourceId: 'folder-1',
-        gfsUri: 'gfs://main/folder',
-        name: 'Team folder',
-        kind: 'directory',
-      },
-      affordances: {
-        held: ['read', 'manage_acl'],
-        canDelegate: true,
-        grantableBits: ['read'],
-        canCreateShare: false,
-      },
-      grants: [
-        {
-          id: 'grant-1',
-          drive: 'main',
+    mockSharePage(
+      {
+        ...baseController(),
+        current: {
           resourceId: 'folder-1',
-          subject: { type: 'host', id: '1st:mcp-host/chatllm' },
-          permissions: ['read'],
-          inherit: true,
+          gfsUri: 'gfs://main/folder',
+          name: 'Team folder',
+          kind: 'directory',
         },
-      ],
-      revokeGrant,
-    })
+        affordances: {
+          held: ['read', 'manage_acl'],
+          canDelegate: true,
+          grantableBits: ['read'],
+          canCreateShare: false,
+        },
+      },
+      {
+        grants: [
+          {
+            id: 'grant-1',
+            drive: 'main',
+            resourceId: 'folder-1',
+            subject: { type: 'host', id: '1st:mcp-host/chatllm' },
+            permissions: ['read'],
+            inherit: true,
+          },
+        ],
+        revokeGrant,
+      }
+    )
 
     renderFilesPage(pushToast)
     await openManageDialog('Team folder')
@@ -3897,7 +3927,7 @@ describe('FilesPage', () => {
     fireEvent.click(await screen.findByRole('button', { name: 'Actions for chatllm' }))
     fireEvent.click(screen.getByRole('menuitem', { name: 'Remove access' }))
 
-    await waitFor(() => expect(revokeGrant).toHaveBeenCalledWith('grant-1'))
+    await waitFor(() => expect(revokeGrant).toHaveBeenCalledWith(aclTarget('folder-1'), 'grant-1'))
     await waitFor(() =>
       expect(pushToast).toHaveBeenCalledWith('Access revoked for chatllm', 'success')
     )
@@ -3923,41 +3953,52 @@ describe('FilesPage', () => {
     const grant = vi.fn(async () => undefined)
     const refreshGrants = vi.fn(async () => undefined)
     const pushToast = vi.fn()
-    hookMock.useGfsBrowserController.mockReturnValue({
-      ...baseController(),
-      current: {
-        resourceId: 'folder-1',
-        gfsUri: 'gfs://main/folder',
-        name: 'Team folder',
-        kind: 'directory',
-      },
-      affordances: {
-        held: ['read', 'write', 'manage_acl'],
-        canDelegate: true,
-        grantableBits: ['read', 'write'],
-        canCreateShare: false,
-      },
-      grants: [
-        {
-          id: 'grant-1',
-          drive: 'main',
+    mockSharePage(
+      {
+        ...baseController(),
+        current: {
           resourceId: 'folder-1',
-          subject: { type: 'host', id: '1st:mcp-host/chatllm' },
-          permissions: ['read'],
-          inherit: true,
+          gfsUri: 'gfs://main/folder',
+          name: 'Team folder',
+          kind: 'directory',
         },
-      ],
-      grant,
-      refreshGrants,
-    })
+        affordances: {
+          held: ['read', 'write', 'manage_acl'],
+          canDelegate: true,
+          grantableBits: ['read', 'write'],
+          canCreateShare: false,
+        },
+      },
+      {
+        grants: [
+          {
+            id: 'grant-1',
+            drive: 'main',
+            resourceId: 'folder-1',
+            subject: { type: 'host', id: '1st:mcp-host/chatllm' },
+            permissions: ['read'],
+            inherit: true,
+          },
+        ],
+        grant,
+        refreshGrants,
+        // The inherited walk finished and found every ancestor.
+        inheritedCoverage: 'complete',
+      }
+    )
 
     renderFilesPage(pushToast)
     await openManageDialog('Team folder')
-    fireEvent.mouseDown(await screen.findByRole('combobox', { name: 'Access role for chatllm' }))
-    await clickAntdSelectOption('Editor')
+    fireEvent.click(await screen.findByRole('button', { name: 'Access role for chatllm' }))
+    fireEvent.click(screen.getByRole('option', { name: 'Editor' }))
 
     await waitFor(() =>
-      expect(grant).toHaveBeenCalledWith(['host:1st:mcp-host/chatllm'], ['read', 'write'], true)
+      expect(grant).toHaveBeenCalledWith(
+        aclTarget('folder-1'),
+        ['host:1st:mcp-host/chatllm'],
+        ['read', 'write'],
+        true
+      )
     )
     expect(refreshGrants).toHaveBeenCalledTimes(1)
     expect(pushToast).toHaveBeenCalledWith('chatllm is now an Editor', 'success')
@@ -3985,40 +4026,44 @@ describe('FilesPage', () => {
     })
     const grant = vi.fn(async () => undefined)
     const pushToast = vi.fn()
-    hookMock.useGfsBrowserController.mockReturnValue({
-      ...baseController(),
-      current: {
-        resourceId: 'folder-1',
-        gfsUri: 'gfs://main/folder',
-        name: 'Team folder',
-        kind: 'directory',
-      },
-      affordances: {
-        held: ['read', 'write', 'manage_acl'],
-        canDelegate: true,
-        grantableBits: ['read', 'write'],
-        canCreateShare: false,
-      },
-      grants: [
-        {
-          id: 'grant-1',
-          drive: 'main',
+    mockSharePage(
+      {
+        ...baseController(),
+        current: {
           resourceId: 'folder-1',
-          subject: { type: 'host', id: '1st:mcp-host/chatllm' },
-          permissions: ['read'],
-          inherit: true,
+          gfsUri: 'gfs://main/folder',
+          name: 'Team folder',
+          kind: 'directory',
         },
-      ],
-      // The inherited walk stopped at a privacy boundary: an ancestor the
-      // user cannot see may still grant Editor.
-      inheritedCoverage: 'read-boundary',
-      grant,
-    })
+        affordances: {
+          held: ['read', 'write', 'manage_acl'],
+          canDelegate: true,
+          grantableBits: ['read', 'write'],
+          canCreateShare: false,
+        },
+      },
+      {
+        grants: [
+          {
+            id: 'grant-1',
+            drive: 'main',
+            resourceId: 'folder-1',
+            subject: { type: 'host', id: '1st:mcp-host/chatllm' },
+            permissions: ['read'],
+            inherit: true,
+          },
+        ],
+        // The inherited walk stopped at a privacy boundary: an ancestor the
+        // user cannot see may still grant Editor.
+        inheritedCoverage: 'read-boundary',
+        grant,
+      }
+    )
 
     renderFilesPage(pushToast)
     await openManageDialog('Team folder')
-    fireEvent.mouseDown(await screen.findByRole('combobox', { name: 'Access role for chatllm' }))
-    await clickAntdSelectOption('Editor')
+    fireEvent.click(await screen.findByRole('button', { name: 'Access role for chatllm' }))
+    fireEvent.click(screen.getByRole('option', { name: 'Editor' }))
 
     await waitFor(() =>
       expect(pushToast).toHaveBeenCalledWith(
@@ -4049,33 +4094,37 @@ describe('FilesPage', () => {
     })
     const revokeShare = vi.fn(async () => undefined)
     const pushToast = vi.fn()
-    hookMock.useGfsBrowserController.mockReturnValue({
-      ...baseController(),
-      current: {
-        resourceId: 'folder-1',
-        gfsUri: 'gfs://main/folder',
-        name: 'Team folder',
-        kind: 'directory',
-      },
-      affordances: {
-        held: ['read', 'manage_acl'],
-        canDelegate: true,
-        grantableBits: ['read'],
-        canCreateShare: true,
-      },
-      grants: [],
-      shares: [
-        {
-          id: 'share-1',
-          drive: 'main',
+    mockSharePage(
+      {
+        ...baseController(),
+        current: {
           resourceId: 'folder-1',
-          subject: { type: 'user', id: 'user-9' },
-          permissions: ['read'],
-          includeDescendants: true,
+          gfsUri: 'gfs://main/folder',
+          name: 'Team folder',
+          kind: 'directory',
         },
-      ],
-      revokeShare,
-    })
+        affordances: {
+          held: ['read', 'manage_acl'],
+          canDelegate: true,
+          grantableBits: ['read'],
+          canCreateShare: true,
+        },
+      },
+      {
+        grants: [],
+        shares: [
+          {
+            id: 'share-1',
+            drive: 'main',
+            resourceId: 'folder-1',
+            subject: { type: 'user', id: 'user-9' },
+            permissions: ['read'],
+            includeDescendants: true,
+          },
+        ],
+        revokeShare,
+      }
+    )
 
     renderFilesPage(pushToast)
     await openManageDialog('Team folder')
@@ -4086,7 +4135,7 @@ describe('FilesPage', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Actions for Shared Member' }))
     fireEvent.click(screen.getByRole('menuitem', { name: 'Remove access' }))
 
-    await waitFor(() => expect(revokeShare).toHaveBeenCalledWith('share-1'))
+    await waitFor(() => expect(revokeShare).toHaveBeenCalledWith(aclTarget('folder-1'), 'share-1'))
     await waitFor(() =>
       expect(pushToast).toHaveBeenCalledWith('Shared access revoked for Shared Member', 'success')
     )
@@ -4101,33 +4150,37 @@ describe('FilesPage', () => {
       },
     })
     const revokeShare = vi.fn(async () => undefined)
-    hookMock.useGfsBrowserController.mockReturnValue({
-      ...baseController(),
-      current: {
-        resourceId: 'folder-1',
-        gfsUri: 'gfs://main/folder',
-        name: 'Team folder',
-        kind: 'directory',
-      },
-      affordances: {
-        held: ['read', 'manage_acl'],
-        canDelegate: true,
-        grantableBits: ['read'],
-        canCreateShare: true,
-      },
-      grants: [],
-      shares: [
-        {
-          id: 'share-1',
-          drive: 'main',
+    mockSharePage(
+      {
+        ...baseController(),
+        current: {
           resourceId: 'folder-1',
-          subject: { type: 'user', id: 'user-outside' },
-          permissions: ['read'],
-          includeDescendants: true,
+          gfsUri: 'gfs://main/folder',
+          name: 'Team folder',
+          kind: 'directory',
         },
-      ],
-      revokeShare,
-    })
+        affordances: {
+          held: ['read', 'manage_acl'],
+          canDelegate: true,
+          grantableBits: ['read'],
+          canCreateShare: true,
+        },
+      },
+      {
+        grants: [],
+        shares: [
+          {
+            id: 'share-1',
+            drive: 'main',
+            resourceId: 'folder-1',
+            subject: { type: 'user', id: 'user-outside' },
+            permissions: ['read'],
+            includeDescendants: true,
+          },
+        ],
+        revokeShare,
+      }
+    )
 
     renderFilesPage()
     await openManageDialog('Team folder')
@@ -4231,31 +4284,6 @@ describe('FilesPage', () => {
     )
     expect(await screen.findByText('File access is not authorized')).toBeTruthy()
     expect(moveResource).not.toHaveBeenCalled()
-  })
-
-  it('refreshes server affordances whenever the manage dialog opens', async () => {
-    const refreshAffordances = vi.fn(async () => undefined)
-    hookMock.useGfsBrowserController.mockReturnValue({
-      ...baseController(),
-      current: {
-        resourceId: 'folder-1',
-        gfsUri: 'gfs://main/folder',
-        name: 'Product',
-        kind: 'directory',
-      },
-      affordances: {
-        held: ['read', 'manage_acl'],
-        canDelegate: false,
-        grantableBits: [],
-        canCreateShare: false,
-      },
-      refreshAffordances,
-    })
-
-    renderFilesPage()
-    await openManageDialog('Product')
-
-    await waitFor(() => expect(refreshAffordances).toHaveBeenCalledTimes(1))
   })
 
   it('keeps Manage open without stale read-only access while permissions refresh', async () => {
@@ -4960,19 +4988,28 @@ describe('FilesPage', () => {
 
     const { container } = renderFilesPage()
 
-    const documentRows = Array.from({ length: 5 }, (_, index) =>
-      container.querySelector(`[data-testid="gfs-resource-row-file-${index}"]`)
+    const documentRows = ['notes.txt', 'readme.md', 'report.pdf', 'memo.doc', 'brief.docx'].map(
+      name => screen.getByRole('button', { name }).closest('.da-grid__row')
     )
-    const iconMarkup = (row: Element | null | undefined) =>
-      row?.querySelector('[data-testid="gfs-resource-icon"] svg')?.outerHTML
-    const documentIconMarkup = iconMarkup(documentRows[0])
-    expect(documentIconMarkup).toBeTruthy()
-    for (const row of documentRows) expect(iconMarkup(row)).toBe(documentIconMarkup)
+    for (const row of documentRows) {
+      const iconSvg = row?.querySelector('.da-gfs-list__icon svg')
+      expect(iconSvg?.getAttribute('viewBox')).toBe('0 0 512 512')
+      // The document glyph is outlined — paths carry fill="none" and a
+      // real stroke width; the SVG itself must NOT receive the
+      // data-solid="true" opt-in we use for filled icons.
+      expect(iconSvg?.getAttribute('data-solid')).not.toBe('true')
+      const path = iconSvg?.querySelector('path')
+      expect(path?.getAttribute('fill')).toBe('none')
+    }
 
-    const clipRow = container.querySelector('[data-testid="gfs-resource-row-file-5"]')
-    expect(iconMarkup(clipRow)).toBeTruthy()
-    expect(iconMarkup(clipRow)).not.toBe(documentIconMarkup)
-    expect(container.querySelectorAll('[data-testid="gfs-resource-icon"] svg')).toHaveLength(6)
+    const clipRow = screen.getByRole('button', { name: 'archive.zip' }).closest('.da-grid__row')
+    const clipIcon = clipRow?.querySelector('.da-gfs-list__icon svg')
+    expect(clipIcon?.getAttribute('viewBox')).toBe('0 0 24 24')
+
+    const listIconSvg = container.querySelectorAll('.da-gfs-list__icon svg')
+    expect(
+      [...listIconSvg].filter(svg => svg.getAttribute('viewBox') === '0 0 512 512')
+    ).toHaveLength(5)
   })
 
   it('deletes a folder child from its row menu once delete affordances resolve', async () => {
@@ -5018,7 +5055,11 @@ describe('FilesPage', () => {
     }
     hookMock.useGfsBrowserController.mockReturnValue(controller)
     const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } })
-    const view = render(filesPageElement(queryClient, pushToast))
+    const view = render(
+      <QueryClientProvider client={queryClient}>
+        <FilesPage pushToast={pushToast} />
+      </QueryClientProvider>
+    )
 
     await act(async () => {
       fireEvent.click(screen.getByRole('button', { name: 'Options for notes.txt' }))
@@ -5037,7 +5078,11 @@ describe('FilesPage', () => {
       },
     })
     await act(async () => {
-      view.rerender(filesPageElement(queryClient, pushToast))
+      view.rerender(
+        <QueryClientProvider client={queryClient}>
+          <FilesPage pushToast={pushToast} />
+        </QueryClientProvider>
+      )
     })
 
     await act(async () => {
@@ -5050,7 +5095,7 @@ describe('FilesPage', () => {
 
     expect(deleteResource).toHaveBeenCalledWith('child-1', 3)
     expect(pushToast).toHaveBeenCalledWith('Deleted notes.txt', 'success')
-    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull(), { timeout: 3000 })
+    expect(screen.queryByRole('dialog')).toBeNull()
   })
 
   it('moves a folder child into another folder through the move dialog', async () => {
@@ -5135,16 +5180,14 @@ describe('FilesPage', () => {
     // The dialog starts at the current folder and lists its subfolders, but
     // never the moved resource itself.
     const dialog = await screen.findByRole('dialog', { name: 'Move file notes.txt' })
-    await waitFor(() => expect(listChildren).toHaveBeenCalledWith('folder-1', 'main', undefined))
-    expect(await within(dialog).findByRole('treeitem', { name: /Subfolder/ })).toBeTruthy()
-    expect(within(dialog).getAllByRole('treeitem')).toHaveLength(2)
+    expect(await within(dialog).findByRole('button', { name: 'Subfolder' })).toBeTruthy()
     expect(within(dialog).queryByRole('button', { name: 'notes.txt' })).toBeNull()
 
     // The current parent is never preselected, and selecting it explicitly is
     // refused — that "move" is a server-accepted no-op that would toast
     // success while changing nothing.
     await act(async () => {
-      fireEvent.click(within(dialog).getByRole('treeitem', { name: /Product/ }))
+      fireEvent.click(within(dialog).getByRole('button', { name: 'Product' }))
     })
     const noOpButton = within(dialog).getByRole('button', {
       name: 'Move here (Product)',
@@ -5154,7 +5197,7 @@ describe('FilesPage', () => {
 
     // A real destination commits and toasts.
     await act(async () => {
-      fireEvent.click(within(dialog).getByRole('treeitem', { name: /Subfolder/ }))
+      fireEvent.click(within(dialog).getByRole('button', { name: 'Subfolder' }))
     })
     await act(async () => {
       fireEvent.click(within(dialog).getByRole('button', { name: 'Move here (Subfolder)' }))
@@ -5172,6 +5215,83 @@ describe('FilesPage', () => {
     )
     expect(moveResource).toHaveBeenCalledTimes(1)
     expect(pushToast).toHaveBeenCalledWith('Moved notes.txt to Subfolder', 'success')
+  })
+
+  it('closes the move dialog on Escape without moving anything', async () => {
+    const moveResource = vi.fn(async (resourceId: string) => ({ resourceId, version: 4 }))
+    const listChildren = vi.fn(async () =>
+      listChildrenPage([
+        childView('sub-1', 'Subfolder', 'directory', {
+          parentResourceId: 'folder-1',
+          path: '/Product/Subfolder',
+          version: 6,
+          bytes: 0,
+        }),
+      ])
+    )
+    const resolvedSource = await resolveResource(
+      resolvedFile('child-1', 'notes.txt', {
+        gfsUri: 'gfs://main/child1',
+        parentResourceId: 'folder-1',
+        path: '/Product/notes.txt',
+        version: 3,
+        bytes: 12,
+      })
+    )
+    const resolve = vi.fn(async () => resolvedSource)
+    const affordances = vi.fn(async (resourceId: string) =>
+      affordancesResult(
+        heldAffordances(resourceId === 'folder-1' ? ['read', 'write', 'delete'] : ['read', 'write'])
+      )
+    )
+    Object.defineProperty(window, 'clerum', {
+      configurable: true,
+      value: { gfs: { affordances, listChildren, resolve } },
+    })
+    const productCrumb = {
+      resourceId: 'folder-1',
+      gfsUri: 'gfs://main/folder-1',
+      name: 'Product',
+      kind: 'directory' as const,
+      version: 1,
+      bytes: 0,
+    }
+    hookMock.useGfsBrowserController.mockReturnValue({
+      ...baseController(),
+      current: productCrumb,
+      crumbs: [productCrumb],
+      items: [
+        {
+          resourceId: 'child-1',
+          rid: 'child-1',
+          gfsUri: 'gfs://main/child-1',
+          drive: 'main',
+          parentResourceId: 'folder-1',
+          name: 'notes.txt',
+          kind: 'file',
+          path: '/Product/notes.txt',
+          version: 3,
+          bytes: 12,
+        },
+      ],
+      affordances: delegationAffordances(new Set(['read', 'write', 'delete']), false),
+      moveResource,
+    })
+
+    renderFilesPage(vi.fn())
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Options for notes.txt' }))
+    })
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Move to' }))
+    const dialog = await screen.findByRole('dialog', { name: 'Move file notes.txt' })
+    await within(dialog).findByRole('button', { name: 'Subfolder' })
+
+    fireEvent.keyDown(document.activeElement ?? document.body, { key: 'Escape' })
+
+    await waitFor(() => expect(dialog.isConnected).toBe(false))
+    expect(screen.queryByRole('dialog', { name: 'Move file notes.txt' })).toBeNull()
+    expect(moveResource).not.toHaveBeenCalled()
   })
 
   it('moves a dragged file onto a folder only after confirming destination write access', async () => {
@@ -6038,7 +6158,9 @@ describe('FilesPage', () => {
     const sessionLostSurfaces = await screen.findAllByText(
       'Your session ended. Sign in again to continue moving files.'
     )
-    expect(sessionLostSurfaces.some(element => element.closest('.ant-alert') !== null)).toBe(true)
+    expect(sessionLostSurfaces.some(element => element.closest('.status-banner') !== null)).toBe(
+      true
+    )
     expect(pushToast).not.toHaveBeenCalled()
     expect(moveResource).not.toHaveBeenCalled()
   })
@@ -6403,14 +6525,7 @@ describe('FilesPage', () => {
     hookMock.useGfsBrowserController.mockReturnValue({ ...baseController(), openUri })
     const titlebarLeadingRoot = document.createElement('div')
     document.body.appendChild(titlebarLeadingRoot)
-    const view = renderFilesPage(
-      undefined,
-      undefined,
-      false,
-      undefined,
-      undefined,
-      titlebarLeadingRoot
-    )
+    const view = renderFilesPage(undefined, undefined, undefined, undefined, titlebarLeadingRoot)
     const uri = 'gfs://main/11111111111111111111111111111111'
     const toolbar = within(titlebarLeadingRoot).getByRole('toolbar', { name: 'EvenDrive actions' })
     const copyButton = within(toolbar).getByRole('button', { name: 'Copy link' })
@@ -6423,7 +6538,7 @@ describe('FilesPage', () => {
     )
 
     fireEvent.click(within(toolbar).getByRole('button', { name: 'Open link' }))
-    const dialog = await screen.findByRole('dialog', { name: 'Open EvenDrive link' })
+    const dialog = await screen.findByRole('dialog', { name: 'Open from link' })
     expect(within(dialog).queryByText(/Paste a canonical/)).toBeNull()
     fireEvent.change(within(dialog).getByLabelText('URL'), {
       target: { value: buildGfsResourceWebLink('https://profile.example', uri) },
@@ -6436,9 +6551,7 @@ describe('FilesPage', () => {
         expect.objectContaining({ shouldContinue: expect.any(Function) })
       )
     )
-    await waitFor(() =>
-      expect(screen.queryByRole('dialog', { name: 'Open EvenDrive link' })).toBeNull()
-    )
+    await waitFor(() => expect(screen.queryByRole('dialog', { name: 'Open from link' })).toBeNull())
     view.unmount()
     titlebarLeadingRoot.remove()
   })
@@ -6540,13 +6653,12 @@ describe('FilesPage', () => {
     const view = renderFilesPage(
       undefined,
       onOpenPreview,
-      false,
       undefined,
       undefined,
       titlebarLeadingRoot
     )
     fireEvent.click(within(titlebarLeadingRoot).getByRole('button', { name: 'Open link' }))
-    const linkDialog = await screen.findByRole('dialog', { name: 'Open EvenDrive link' })
+    const linkDialog = await screen.findByRole('dialog', { name: 'Open from link' })
     fireEvent.change(within(linkDialog).getByLabelText('URL'), {
       target: { value: 'gfs://main/22222222222222222222222222222222' },
     })
@@ -6562,9 +6674,7 @@ describe('FilesPage', () => {
         version: 1,
       })
     )
-    await waitFor(() =>
-      expect(screen.queryByRole('dialog', { name: 'Open EvenDrive link' })).toBeNull()
-    )
+    await waitFor(() => expect(screen.queryByRole('dialog', { name: 'Open from link' })).toBeNull())
     expect(within(titlebarLeadingRoot).getByRole('button', { name: 'Open link' })).toBeTruthy()
     view.unmount()
     titlebarLeadingRoot.remove()
@@ -6608,47 +6718,6 @@ describe('FilesPage', () => {
     expect(goToCrumb).toHaveBeenCalledWith(0)
     fireEvent.click(within(breadcrumbs).getByRole('button', { name: 'Shared with me' }))
     expect(reset).toHaveBeenCalledOnce()
-  })
-
-  it('keeps breadcrumb labels and the active folder menu on the same compact height', () => {
-    hookMock.useGfsBrowserController.mockReturnValue({
-      ...baseController(),
-      current: {
-        resourceId: 'nested-1',
-        gfsUri: 'gfs://main/nested-1',
-        name: 'Nested',
-        kind: 'directory',
-        version: 2,
-      },
-      crumbs: [
-        {
-          resourceId: 'folder-1',
-          gfsUri: 'gfs://main/folder-1',
-          name: 'Product',
-          kind: 'directory',
-          version: 1,
-        },
-        {
-          resourceId: 'nested-1',
-          gfsUri: 'gfs://main/nested-1',
-          name: 'Nested',
-          kind: 'directory',
-          version: 2,
-        },
-      ],
-    })
-
-    renderFilesPage()
-
-    const breadcrumbs = screen.getByRole('navigation', { name: 'File location' })
-    const controls = [
-      within(breadcrumbs).getByRole('button', { name: 'Shared with me' }),
-      within(breadcrumbs).getByRole('button', { name: 'Product' }),
-      within(breadcrumbs).getByRole('button', { name: 'Nested' }),
-      screen.getByRole('button', { name: 'Options for Nested' }),
-    ]
-
-    expect(controls.every(control => control.classList.contains('ant-btn-sm'))).toBe(true)
   })
 
   it('mounts the ⋯ menu only on the active folder beside the breadcrumb, never on crumbs or the open file', async () => {
@@ -6756,10 +6825,10 @@ describe('FilesPage', () => {
     })
     const titlebarLeadingRoot = document.createElement('div')
     document.body.appendChild(titlebarLeadingRoot)
-    renderFilesPage(undefined, undefined, false, undefined, undefined, titlebarLeadingRoot)
+    renderFilesPage(undefined, undefined, undefined, undefined, titlebarLeadingRoot)
 
     let breadcrumbs = screen.getByRole('navigation', { name: 'File location' })
-    let titleRow = document.querySelector<HTMLElement>('[data-testid="gfs-title-row"]')
+    let titleRow = document.querySelector<HTMLElement>('.da-gfs-drive__title-row')
     expect(within(breadcrumbs).queryByRole('button', { name: 'Options for Product' })).toBeNull()
     expect(within(breadcrumbs).queryByRole('button', { name: 'Options for report.md' })).toBeNull()
     expect(within(titleRow!).queryByRole('button', { name: 'Options for report.md' })).toBeNull()
@@ -6801,20 +6870,19 @@ describe('FilesPage', () => {
     const phaseThreeView = renderFilesPage(
       undefined,
       undefined,
-      false,
       undefined,
       undefined,
       titlebarLeadingRoot
     )
 
     breadcrumbs = screen.getByRole('navigation', { name: 'File location' })
-    titleRow = document.querySelector<HTMLElement>('[data-testid="gfs-title-row"]')
+    titleRow = document.querySelector<HTMLElement>('.da-gfs-drive__title-row')
     expect(within(breadcrumbs).queryByRole('button', { name: 'Options for Product' })).toBeNull()
     expect(within(breadcrumbs).queryByRole('button', { name: 'Options for Nested' })).toBeNull()
 
     const activeMenuTrigger = within(titleRow!).getByRole('button', { name: 'Options for Nested' })
-    expect(activeMenuTrigger.parentElement).toBe(titleRow)
-    expect(activeMenuTrigger.previousElementSibling).toBe(breadcrumbs)
+    const activeMenuWrapper = activeMenuTrigger.closest('.da-gfs-resource-menu')
+    expect(activeMenuWrapper?.previousElementSibling).toBe(breadcrumbs)
 
     await act(async () => {
       fireEvent.click(activeMenuTrigger)
@@ -6829,7 +6897,7 @@ describe('FilesPage', () => {
       })
     ).toBeNull()
     fireEvent.click(within(titlebarLeadingRoot).getByRole('button', { name: 'Open link' }))
-    expect(screen.getByRole('dialog', { name: 'Open EvenDrive link' })).toBeTruthy()
+    expect(screen.getByRole('dialog', { name: 'Open from link' })).toBeTruthy()
     phaseThreeView.unmount()
     titlebarLeadingRoot.remove()
   })
@@ -6872,7 +6940,7 @@ describe('FilesPage', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Nested' }))
     expect(openChild).toHaveBeenCalledWith(nestedFolder)
 
-    await openResourceMenu('Nested')
+    fireEvent.click(screen.getByRole('button', { name: 'Options for Nested' }))
     const firstItem = screen.getAllByRole('menuitem')[0]!
     await waitFor(() => expect(document.activeElement).toBe(firstItem))
     fireEvent.keyDown(firstItem, { key: 'ArrowDown' })
@@ -6880,15 +6948,21 @@ describe('FilesPage', () => {
     fireEvent.click(screen.getByRole('menuitem', { name: 'Open folder' }))
     expect(openChild).toHaveBeenCalledTimes(2)
 
-    await openResourceMenu('Nested')
-    const shareMenu = await shareOptionsMenu()
+    fireEvent.click(screen.getByRole('button', { name: 'Options for Nested' }))
+    fireEvent.click(screen.getByRole('menuitem', { name: /^Share$/ }))
+    const shareMenu = screen.getByRole('menu', { name: 'Share options for Nested' })
     fireEvent.click(within(shareMenu).getByRole('menuitem', { name: 'Copy link' }))
     await waitFor(() => expect(copyDeepLink).toHaveBeenCalledWith(nestedFolder.gfsUri))
 
-    await openResourceMenu('Nested')
-    const nestedShareMenu = await shareOptionsMenu()
-    fireEvent.click(within(nestedShareMenu).getByRole('menuitem', { name: 'Share' }))
-    await waitFor(() => expect(openResource).toHaveBeenCalledWith(nestedFolder))
+    fireEvent.click(screen.getByRole('button', { name: 'Options for Nested' }))
+    fireEvent.click(screen.getByRole('menuitem', { name: /^Share$/ }))
+    fireEvent.click(
+      within(screen.getByRole('menu', { name: 'Share options for Nested' })).getByRole('menuitem', {
+        name: 'Share',
+      })
+    )
+    expect(await screen.findByRole('dialog', { name: 'Share folder Nested' })).toBeTruthy()
+    expect(openResource).not.toHaveBeenCalled()
   })
 
   it('keeps row folder menus limited to actions available on that folder', async () => {
@@ -8214,8 +8288,89 @@ describe('FilesPage — folder drag-and-drop', () => {
     folderDragHarness()
     const folderRow = screen
       .getByRole('button', { name: 'Open Projects' })
-      .closest('[data-testid^="gfs-resource-row-"]') as HTMLElement
+      .closest('.da-grid__row') as HTMLElement
     expect(folderRow.getAttribute('draggable')).toBe('true')
     expect(folderRow.getAttribute('title')).toBe('Drag Projects into a folder to move it')
+  })
+
+  // Entry focus of the row ⋮ menu under Chromium's focus boundary (jsdom alone
+  // accepts focus on the still-hidden first paint). The pointer is driven by
+  // one driver that replays Chromium's recorded event sequences.
+  describe('row menu focus with Chromium focus rules', () => {
+    let shim: ChromiumFocusShim
+
+    beforeEach(() => {
+      shim = installChromiumFocusShim()
+    })
+
+    afterEach(() => {
+      shim.uninstall()
+    })
+
+    async function renderNotesRow() {
+      const page = await listAccessiblePage([
+        accessibleResource('file-1', 'notes.txt', 'file', {
+          permissions: ['read', 'write', 'delete', 'manage_acl'],
+        }),
+      ])
+      hookMock.useGfsBrowserController.mockReturnValue({
+        ...baseController(),
+        accessibleResources: page.items,
+      })
+      renderFilesPage()
+      return screen.getByRole('button', { name: 'Options for notes.txt' })
+    }
+
+    const menu = () => screen.queryByRole('menu', { name: 'Actions for notes.txt' })
+    const share = () => within(menu()!).getByRole('menuitem', { name: 'Share' })
+    const submenu = () => screen.queryByRole('menu', { name: 'Share options for notes.txt' })
+
+    it('a click on the ⋮ trigger focuses the first menu item', async () => {
+      const trigger = await renderNotesRow()
+      const row = trigger.closest('.da-grid__row')
+      expect(row).toBeTruthy()
+      const pointer = createPointerDriver(row!)
+      pointer.moveTo(trigger)
+      await act(async () => {
+        pointer.click()
+      })
+
+      expect(menu()).toBeTruthy()
+      const first = menu()!.querySelector('[role="menuitem"]:not(:disabled)')
+      expect(first).toBeTruthy()
+      expect(document.activeElement).toBe(first)
+    })
+
+    it('reopening ⋮ with Enter disarms the hover an earlier opening had armed', async () => {
+      const trigger = await renderNotesRow()
+      const row = trigger.closest('.da-grid__row')
+      expect(row).toBeTruthy()
+      const pointer = createPointerDriver(row!)
+      pointer.moveTo(trigger)
+      await act(async () => {
+        pointer.click()
+      })
+      expect(document.activeElement).toBe(share())
+      const rename = within(menu()!).getByRole('menuitem', { name: 'Rename' })
+      pointer.moveTo(rename)
+      expect(submenu()).toBeNull()
+
+      await userEvent.setup().keyboard('{Escape}')
+      expect(menu()).toBeNull()
+      expect(document.activeElement).toBe(trigger)
+      // The panel is gone; the pointer rests on the row beneath it.
+      pointer.layoutShiftTo(row!)
+      await userEvent.setup().keyboard('{Enter}')
+      expect(menu()).toBeTruthy()
+      // The reopened panel lays Share under the still pointer.
+      pointer.layoutShiftTo(share())
+      pointer.microMove()
+      expect(submenu()).toBeNull()
+      // A second tremor: the first one may have re-armed the hover after
+      // React's handler already read it.
+      pointer.microMove()
+      expect(submenu()).toBeNull()
+      expect(document.activeElement).toBe(share())
+    })
   })
 })

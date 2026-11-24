@@ -1,29 +1,41 @@
-import { useEffect, useRef, useState } from 'react'
-import { Alert, Button, Card, Divider, Flex, Spin, Steps, Tag, Tooltip, Typography } from 'antd'
-import type { StepsProps } from 'antd'
+import React, { useEffect, useId, useRef, useState } from 'react'
+import { Button, IconButton } from '@components/Common'
 import { extractArtifactNames } from '@lib/artifacts'
 import { formatTokenBreakdown, formatTokenCount } from '@lib/format'
 import { formatToolApprovalLabel } from '@lib/toolLabels'
+import type { ShellAction } from '../../../src/types'
+import type { ApprovalDecisionSettlement } from '../hooks/domain/approvalDecision'
+import { desktopShellCommandOffered } from '../hooks/domain/trackerToProgress'
 import type { ProgressStep, TaskProgress } from '../uiTypes'
 import { ArtifactsBadge } from './ArtifactsBadge'
 
 interface ProgressStepperProps {
   progress: TaskProgress | undefined
   hostRef?: string
-  onApprove?: () => void
-  onDeny?: () => void
+  // A decision handler may resolve to its outcome; `'failed'` (or a rejection)
+  // re-enables the same request for a retry (see `ApprovalDecisionSettlement`).
+  onApprove?: () => void | Promise<ApprovalDecisionSettlement>
+  onAlwaysApprove?: () => void | Promise<ApprovalDecisionSettlement>
+  onShellAction?: (action: ShellAction) => void | Promise<ApprovalDecisionSettlement>
+  onDeny?: () => void | Promise<ApprovalDecisionSettlement>
   onCancel?: () => void
   // U5 (mcp-oauth reactive consent): fired for a `connect_required` suspension —
   // opens the provider "Connect <server>" OAuth flow instead of Approve/Deny.
   onConnect?: () => void
 }
 
+type ApprovalAction = 'approve' | 'always' | 'deny' | ShellAction
+
 function ThinkingIndicator({ label }: { label: string }) {
   return (
-    <Flex align="center" gap="small" role="status" aria-live="polite">
-      <Spin size="small" />
-      <Typography.Text>{label}</Typography.Text>
-    </Flex>
+    <span className="stepper-thinking" aria-live="polite">
+      <span className="stepper-thinking-dots" aria-hidden="true">
+        <span />
+        <span />
+        <span />
+      </span>
+      <span>{label}</span>
+    </span>
   )
 }
 
@@ -41,6 +53,12 @@ function extractProgressArtifactNames(steps: ProgressStep[]): string[] {
   return extractArtifactNames(text)
 }
 
+function stepIcon(state: 'running' | 'completed' | 'error'): string {
+  if (state === 'completed') return '\u2713'
+  if (state === 'running') return '\u25CF'
+  return '\u2717'
+}
+
 function formatDuration(ms: number): string {
   if (ms < 1000) return `${ms}ms`
   return `${(ms / 1000).toFixed(1)}s`
@@ -52,12 +70,6 @@ function formatElapsed(ms: number): string {
   const minutes = Math.floor(totalSec / 60)
   const seconds = totalSec % 60
   return `${minutes}m${seconds}s`
-}
-
-function stepIcon(state: 'running' | 'completed' | 'error'): string {
-  if (state === 'completed') return '\u2713'
-  if (state === 'running') return '\u25CF'
-  return '\u2717'
 }
 
 function toolFunctionName(step: { displayName: string; toolName: string }): string | null {
@@ -126,19 +138,14 @@ function OutputPanel({
   toolCallId: string
 }) {
   const latestLines = preview.tailLines.length > 0 ? preview.tailLines : preview.headLines
-  const content = <pre>{latestLines.join('\n')}</pre>
-  return isError ? (
-    <Alert
-      type="error"
-      showIcon
-      title={content}
+  return (
+    <div
       data-testid="step-output-panel"
       data-tool-call-id={toolCallId}
-    />
-  ) : (
-    <Card size="small" data-testid="step-output-panel" data-tool-call-id={toolCallId}>
-      {content}
-    </Card>
+      className={`stepper-step-output${isError ? ' stepper-step-output--error' : ''}`}
+    >
+      <pre className="stepper-step-output-code">{latestLines.join('\n')}</pre>
+    </div>
   )
 }
 
@@ -177,111 +184,113 @@ function StepList({ steps }: { steps: TaskProgress['steps'] }) {
   }
 
   let previousIteration: number | undefined
-  const items: NonNullable<StepsProps['items']> = steps.map(step => {
-    const showDivider = previousIteration !== undefined && step.iteration !== previousIteration
-    previousIteration = step.iteration
-    const fnName = toolFunctionName(step)
-    const isExpanded = expandedIds.has(step.toolCallId)
-    const preview = step.state === 'running' ? step.liveOutputPreview : step.outputPreview
-    const canExpand = Boolean(preview)
-    const tokenDescription = step.tokens ? formatTokenBreakdown(step.tokens) : undefined
-    const title = canExpand ? (
-      <Button
-        type="text"
-        size="small"
-        data-testid={`step-row-${step.toolCallId}`}
-        aria-expanded={isExpanded}
-        onClick={() => toggleExpand(step.toolCallId)}
-      >
-        {step.displayName}
-        {fnName ? <Typography.Text type="secondary"> {fnName}</Typography.Text> : null}
-        {canExpand ? (
-          <span
-            className={`stepper-step-chevron${isExpanded ? ' stepper-step-chevron--open' : ''}`}
-            aria-hidden="true"
-          >
-            {'\u25B8'}
-          </span>
-        ) : null}
-      </Button>
-    ) : (
-      <Flex align="center" gap="small" data-testid={`step-row-${step.toolCallId}`}>
-        <Typography.Text>{step.displayName}</Typography.Text>
-        {fnName ? <Typography.Text type="secondary">{fnName}</Typography.Text> : null}
-      </Flex>
-    )
-    const duration =
-      step.state === 'completed' && step.durationMs != null ? (
-        <Tooltip title={tokenDescription}>
-          <Typography.Text
-            aria-label={tokenDescription}
-            tabIndex={0}
-            title={tokenDescription}
-            type="secondary"
-          >
-            {formatDuration(step.durationMs)}
-            {step.tokens && ` · ${formatTokenCount(step.tokens.input + step.tokens.output)}`}
-          </Typography.Text>
-        </Tooltip>
-      ) : step.state === 'running' ? (
-        <Typography.Text type="secondary">
-          {step.elapsedMs != null ? `running · ${formatElapsed(step.elapsedMs)}` : 'running...'}
-        </Typography.Text>
-      ) : step.state === 'error' ? (
-        <Typography.Text type="danger" title={step.errorSummary || 'error'}>
-          {step.errorSummary
-            ? step.errorSummary.length > 60
-              ? `${step.errorSummary.slice(0, 57)}...`
-              : step.errorSummary
-            : 'error'}
-        </Typography.Text>
-      ) : null
-    const description = (
-      <Flex vertical gap="small">
-        {showDivider ? <Divider>Thinking further...</Divider> : null}
-        {duration}
-        {step.inputPreview ? (
-          <Typography.Paragraph data-testid="step-input-preview">
-            {step.inputPreview}
-          </Typography.Paragraph>
-        ) : null}
-        {step.state === 'error' && step.errorSummary && step.errorSummary.length > 60 ? (
-          <Alert type="error" title={step.errorSummary} />
-        ) : null}
-        {isExpanded && preview ? (
-          <OutputPanel
-            preview={preview}
-            isError={step.state === 'error'}
-            toolCallId={step.toolCallId}
-          />
-        ) : null}
-      </Flex>
-    )
-    return {
-      key: step.toolCallId,
-      status: step.state === 'completed' ? 'finish' : step.state === 'error' ? 'error' : 'process',
-      icon: <span className={`stepper-step-icon state-${step.state}`}>{stepIcon(step.state)}</span>,
-      title,
-      description,
-    }
-  })
-
-  return <Steps direction="vertical" size="small" items={items} />
+  return (
+    <div className="stepper-step-list">
+      {steps.map(step => {
+        const showDivider = previousIteration !== undefined && step.iteration !== previousIteration
+        previousIteration = step.iteration
+        const fnName = toolFunctionName(step)
+        const isExpanded = expandedIds.has(step.toolCallId)
+        const canExpand =
+          (step.state !== 'running' && !!step.outputPreview) ||
+          (step.state === 'running' && !!step.liveOutputPreview)
+        return (
+          <React.Fragment key={step.toolCallId}>
+            {showDivider && <div className="stepper-iteration-divider">Thinking further...</div>}
+            <div
+              data-testid={`step-row-${step.toolCallId}`}
+              className={`stepper-step${canExpand ? ' stepper-step-expandable' : ''}`}
+              onClick={canExpand ? () => toggleExpand(step.toolCallId) : undefined}
+            >
+              <span className={`stepper-step-icon state-${step.state}`}>
+                {stepIcon(step.state)}
+              </span>
+              <span className="stepper-step-name">
+                {step.displayName}
+                {fnName && <span className="stepper-step-fn">{fnName}</span>}
+              </span>
+              {step.state === 'completed' && step.durationMs != null && (
+                <span
+                  className="stepper-step-duration state-completed"
+                  title={step.tokens ? formatTokenBreakdown(step.tokens) : undefined}
+                >
+                  {formatDuration(step.durationMs)}
+                  {step.tokens && ` · ${formatTokenCount(step.tokens.input + step.tokens.output)}`}
+                </span>
+              )}
+              {step.state === 'running' && (
+                <span className="stepper-step-duration state-running">
+                  {step.elapsedMs != null
+                    ? `running · ${formatElapsed(step.elapsedMs)}`
+                    : 'running...'}
+                </span>
+              )}
+              {step.state === 'error' && (
+                <span
+                  className="stepper-step-duration state-error"
+                  title={step.errorSummary || 'error'}
+                >
+                  {step.errorSummary
+                    ? step.errorSummary.length > 60
+                      ? step.errorSummary.slice(0, 57) + '...'
+                      : step.errorSummary
+                    : 'error'}
+                </span>
+              )}
+              {canExpand && (
+                <span
+                  className={`stepper-step-chevron${isExpanded ? ' stepper-step-chevron--open' : ''}`}
+                  aria-hidden="true"
+                >
+                  {'\u25B8'}
+                </span>
+              )}
+            </div>
+            {step.inputPreview && (
+              <div data-testid="step-input-preview" className="stepper-step-input-preview">
+                {step.inputPreview}
+              </div>
+            )}
+            {step.state === 'error' && step.errorSummary && step.errorSummary.length > 60 && (
+              <div className="stepper-step-error-detail">{step.errorSummary}</div>
+            )}
+            {isExpanded && step.state !== 'running' && step.outputPreview && (
+              <OutputPanel
+                preview={step.outputPreview}
+                isError={step.state === 'error'}
+                toolCallId={step.toolCallId}
+              />
+            )}
+            {isExpanded && step.state === 'running' && step.liveOutputPreview && (
+              <OutputPanel preview={step.liveOutputPreview} toolCallId={step.toolCallId} />
+            )}
+          </React.Fragment>
+        )
+      })}
+    </div>
+  )
 }
 
 export function ProgressStepper({
   progress,
   hostRef,
   onApprove,
+  onAlwaysApprove,
+  onShellAction,
   onDeny,
   onCancel,
   onConnect,
 }: ProgressStepperProps) {
   const [expanded, setExpanded] = useState(false)
-  // The request id of the suspension the user already decided. A later suspension in
-  // the same task (another tool asking after an approval) has a new id, so its card
-  // starts with enabled buttons instead of inheriting the previous decision.
-  const [decidedRequestId, setDecidedRequestId] = useState<string | null>(null)
+  // The decision latch belongs to one approval request, not to the mounted card:
+  // the same card stays mounted while a resumed task suspends on a new request,
+  // which must start with active controls. Only a failed (or rejected) decision
+  // releases it. `action` scopes the pending label to the clicked button.
+  const [deciding, setDeciding] = useState<{
+    requestId: string
+    action: ApprovalAction
+  } | null>(null)
+  const alwaysApproveScopeId = useId()
   const [connectPending, setConnectPending] = useState(false)
   const [isCancelling, setIsCancelling] = useState(false)
 
@@ -319,116 +328,109 @@ export function ProgressStepper({
 
   if (status === 'completed' && steps.length === 0) return null
 
+  // Completed — subtle "More details" toggle (same pattern as running state)
   if (status === 'completed' && steps.length > 0) {
     const totalDuration = steps.reduce((sum, s) => sum + (s.durationMs ?? 0), 0)
     const errorCount = steps.filter(s => s.state === 'error').length
     const toolNames = [...new Set(steps.map(s => s.displayName))].join(', ')
     const artifactNames = extractProgressArtifactNames(steps)
     return (
-      <Flex vertical gap="small" data-testid="progress-stepper">
-        <Flex align="center" justify="space-between" wrap gap="small">
-          <Flex align="center" gap="small" wrap>
-            <Tag
-              icon={
-                <span className="stepper-completed-icon stepper-details-toggle-icon">
-                  {errorCount > 0 ? '\u26A0' : '\u2713'}
-                </span>
-              }
-              color={errorCount > 0 ? 'error' : 'success'}
+      <div data-testid="progress-stepper" className="progress-stepper status-completed">
+        <Button
+          type="button"
+          data-testid="progress-expand-btn"
+          className="stepper-details-toggle"
+          onClick={() => setExpanded(prev => !prev)}
+          aria-expanded={expanded}
+          variant="text"
+        >
+          <span className="stepper-completed-icon stepper-details-toggle-icon">
+            {errorCount > 0 ? '\u26A0' : '\u2713'}
+          </span>
+          <span>
+            {expanded
+              ? 'Hide details'
+              : `More details · ${steps.length} tool${steps.length > 1 ? 's' : ''}`}
+          </span>
+          <span
+            className={`stepper-details-chevron${expanded ? ' stepper-details-chevron--open' : ''}`}
+            aria-hidden="true"
+          >
+            ›
+          </span>
+        </Button>
+        {expanded && <StepList steps={steps} />}
+        {expanded && hostRef && artifactNames.length > 0 && (
+          <ArtifactsBadge hostRef={hostRef} artifactNames={artifactNames} />
+        )}
+      </div>
+    )
+  }
+
+  if (status === 'cancelled') {
+    return (
+      <div data-testid="progress-stepper" className="progress-stepper status-cancelled">
+        <div className="stepper-cancelled-row">
+          <span className="stepper-cancelled-badge">Cancelled</span>
+          {progress.cancelReason && (
+            <span className="stepper-cancelled-reason">{progress.cancelReason}</span>
+          )}
+        </div>
+        {steps.length > 0 && (
+          <>
+            <Button
+              type="button"
+              className="stepper-details-toggle"
+              onClick={() => setExpanded(prev => !prev)}
+              aria-expanded={expanded}
+              variant="text"
             >
-              {errorCount > 0 ? 'Completed with errors' : 'Completed'}
-            </Tag>
-            <Typography.Text type="secondary">
-              {steps.length} {steps.length === 1 ? 'tool' : 'tools'} ·{' '}
-              {formatDuration(totalDuration)}
-              {toolNames ? ` · ${toolNames}` : ''}
-            </Typography.Text>
-          </Flex>
-          <Button
-            type="text"
-            data-testid="progress-expand-btn"
-            onClick={() => setExpanded(previous => !previous)}
-            aria-expanded={expanded}
-            icon={
+              <span>{expanded ? 'Hide details' : 'More details'}</span>
               <span
                 className={`stepper-details-chevron${expanded ? ' stepper-details-chevron--open' : ''}`}
                 aria-hidden="true"
               >
                 ›
               </span>
-            }
-          >
-            {expanded ? 'Hide details' : 'More details'}
-          </Button>
-        </Flex>
-        {expanded && <StepList steps={steps} />}
-        {expanded && hostRef && artifactNames.length > 0 && (
-          <ArtifactsBadge hostRef={hostRef} artifactNames={artifactNames} />
-        )}
-      </Flex>
-    )
-  }
-
-  if (status === 'cancelled') {
-    return (
-      <Flex vertical gap="small" data-testid="progress-stepper">
-        <Alert
-          type="warning"
-          showIcon
-          title="Cancelled"
-          description={progress.cancelReason || undefined}
-        />
-        {steps.length > 0 && (
-          <>
-            <Button
-              type="text"
-              onClick={() => setExpanded(prev => !prev)}
-              aria-expanded={expanded}
-              icon={
-                <span
-                  className={`stepper-details-chevron${expanded ? ' stepper-details-chevron--open' : ''}`}
-                  aria-hidden="true"
-                >
-                  ›
-                </span>
-              }
-            >
-              <span>{expanded ? 'Hide details' : 'More details'}</span>
             </Button>
             {expanded && <StepList steps={steps} />}
           </>
         )}
-      </Flex>
+      </div>
     )
   }
 
   if (status === 'connecting') {
     return (
-      <Flex align="center" justify="space-between" gap="small" data-testid="progress-stepper">
-        <ThinkingIndicator label="Connecting" />
-        {onCancel ? (
-          <Button
-            data-testid="progress-cancel-btn"
-            onClick={handleCancelClick}
-            disabled={isCancelling}
-            aria-label={stopAgentAriaLabel}
-            size="small"
-            title={stopAgentAriaLabel}
-            type="text"
-            icon={
+      <div data-testid="progress-stepper" className="progress-stepper">
+        <div className="stepper-connecting-row">
+          <ThinkingIndicator label="Connecting" />
+          {onCancel && (
+            <IconButton
+              data-testid="progress-cancel-btn"
+              className="stepper-btn progress-cancel-btn"
+              onClick={handleCancelClick}
+              disabled={isCancelling}
+              label={stopAgentAriaLabel}
+              size="sm"
+              title={stopAgentAriaLabel}
+              variant="soft"
+            >
               <span className="stepper-stop-symbol" aria-hidden="true">
                 ■
               </span>
-            }
-          />
-        ) : null}
-      </Flex>
+            </IconButton>
+          )}
+        </div>
+      </div>
     )
   }
 
   if (status === 'error') {
     return (
-      <Alert data-testid="progress-stepper" type="error" showIcon title="Progress stream error" />
+      <div data-testid="progress-stepper" className="progress-stepper">
+        <span className="stepper-error-status">Progress stream error</span>
+      </div>
     )
   }
 
@@ -445,173 +447,273 @@ export function ProgressStepper({
     const isConnect = info?.reason === 'connect_required'
     const connectServer = info?.mcpServerName || 'the connector'
     const canConnect = isConnect && !!onConnect
-    const approvalPending = !!info && decidedRequestId === info.requestId
-    const statusLabel = (
-      <Typography.Text role="status" aria-live="polite" aria-atomic="true">
-        {canConnect
-          ? `Connect ${connectServer} to continue`
-          : isConnect
-            ? 'A connector must be reconnected to continue. Cancel and retry if this persists.'
-            : info
-              ? `${formatToolApprovalLabel({
-                  displayName: info.displayName,
-                  toolName: info.toolName,
-                })} requires approval`
-              : 'Waiting for approval...'}
-      </Typography.Text>
-    )
+    const pendingAction = info && deciding?.requestId === info.requestId ? deciding.action : null
+    const approvalPending = pendingAction !== null
+    // The host refuses to allowlist some suspensions (`alwaysApproveAllowed: false`).
+    const canAlwaysApprove = !!onAlwaysApprove && info?.alwaysApproveAllowed !== false
+    const showShellCard = !!info?.shellCard && !!onShellAction
+    const offerShellCommand = info
+      ? desktopShellCommandOffered(info.shellCard, info.inputPreview)
+      : false
+    // The host keeps this grant in memory only: a Host restart or a reload of
+    // the chat from storage asks again (docs/architecture/overview.md).
+    const alwaysApproveScope = info
+      ? `Allow later ${formatToolApprovalLabel({
+          displayName: info.displayName,
+          toolName: info.toolName,
+        })} calls in this conversation. Asks again if the Host restarts or reloads the chat.`
+      : undefined
+    const decide = (action: ApprovalAction, handler: () => void | Promise<unknown>) => {
+      if (!info) return
+      const requestId = info.requestId
+      setDeciding({ requestId, action })
+      // Release only this request's latch: a late settlement for an earlier
+      // request must not unlock the request the card shows now.
+      const release = () =>
+        setDeciding(current => (current?.requestId === requestId ? null : current))
+      // The executor runs `handler` synchronously; a sync throw becomes a rejection.
+      void new Promise(resolve => resolve(handler())).then(outcome => {
+        if (outcome === 'failed') release()
+      }, release)
+    }
     return (
-      <Flex vertical gap="small" data-testid="progress-stepper">
-        <Alert
-          type="warning"
-          showIcon
-          icon={
-            <span className="stepper-suspended-icon" aria-hidden="true">
-              &#9888;
-            </span>
-          }
-          title={statusLabel}
-        />
-        {onCancel ? (
-          <Button
-            data-testid="progress-cancel-btn"
-            onClick={handleCancelClick}
-            disabled={isCancelling}
-            aria-label={stopAgentAriaLabel}
-            size="small"
-            title={stopAgentAriaLabel}
-            type="text"
-            icon={
+      <div data-testid="progress-stepper" className="progress-stepper status-suspended">
+        <div className="stepper-suspended-row">
+          <span className="stepper-suspended-icon">&#9888;</span>
+          <span
+            className="stepper-suspended-label"
+            role="status"
+            aria-live="polite"
+            aria-atomic="true"
+          >
+            {canConnect
+              ? `Connect ${connectServer} to continue`
+              : isConnect
+                ? 'A connector must be reconnected to continue. Cancel and retry if this persists.'
+                : info
+                  ? `${formatToolApprovalLabel({
+                      displayName: info.displayName,
+                      toolName: info.toolName,
+                    })} requires approval`
+                  : 'Waiting for approval...'}
+          </span>
+          {onCancel && (
+            <IconButton
+              data-testid="progress-cancel-btn"
+              className="stepper-btn progress-cancel-btn"
+              onClick={handleCancelClick}
+              disabled={isCancelling}
+              label={stopAgentAriaLabel}
+              size="sm"
+              title={stopAgentAriaLabel}
+              variant="soft"
+            >
               <span className="stepper-stop-symbol" aria-hidden="true">
                 ■
               </span>
-            }
-          />
-        ) : null}
+            </IconButton>
+          )}
+        </div>
         {info?.inputPreview && !isConnect && (
-          <Card size="small" data-testid="approval-input-preview">
-            <pre>{info.inputPreview.text}</pre>
+          <div data-testid="approval-input-preview" className="stepper-step-output">
+            <pre className="stepper-step-output-code">{info.inputPreview.text}</pre>
             {info.inputPreview.truncated && (
               <p role="note">This preview is incomplete or changed by redaction.</p>
             )}
-          </Card>
+          </div>
         )}
         {info && canConnect && (
-          <Flex gap="small">
+          <div className="stepper-approval-actions">
             <Button
               data-testid="connect-mcp-btn"
-              type="primary"
+              className="stepper-btn stepper-btn-approve"
+              color="success"
               disabled={connectPending}
               onClick={() => {
                 setConnectPending(true)
                 onConnect()
               }}
-              size="small"
+              size="sm"
+              variant="soft"
             >
               {connectPending ? 'Connecting...' : `Connect ${connectServer}`}
             </Button>
-          </Flex>
+          </div>
         )}
-        {info && !canConnect && !isConnect && (onApprove || onDeny) && (
-          <Flex gap="small">
-            {onApprove && (
+        {info && !canConnect && !isConnect && showShellCard && (
+          <div className="stepper-approval-actions">
+            <Button
+              data-testid="approval-shell-once-btn"
+              className="stepper-btn stepper-btn-approve"
+              color="success"
+              disabled={approvalPending}
+              onClick={() => decide('once', () => onShellAction!('once'))}
+              size="sm"
+              variant="soft"
+            >
+              {pendingAction === 'once' ? 'Allowing...' : 'Allow once'}
+            </Button>
+            {offerShellCommand && (
               <Button
-                data-testid="approval-approve-btn"
-                type="primary"
+                data-testid="approval-shell-command-btn"
+                className="stepper-btn stepper-btn-approve"
+                color="success"
                 disabled={approvalPending}
-                onClick={() => {
-                  setDecidedRequestId(info.requestId)
-                  onApprove()
-                }}
-                size="small"
+                onClick={() => decide('command', () => onShellAction!('command'))}
+                size="sm"
+                variant="soft"
               >
-                {approvalPending ? 'Approving...' : 'Approve'}
+                {pendingAction === 'command' ? 'Allowing...' : 'Allow this command'}
               </Button>
             )}
+            <Button
+              data-testid="approval-shell-always-btn"
+              className="stepper-btn stepper-btn-always-approve"
+              color="success"
+              disabled={approvalPending}
+              onClick={() => decide('shell', () => onShellAction!('shell'))}
+              size="sm"
+              title="Allow later shell commands in this chat until the mode changes or the Host restarts."
+              variant="soft"
+            >
+              {pendingAction === 'shell' ? 'Allowing...' : 'Always allow shell'}
+            </Button>
             {onDeny && (
               <Button
                 data-testid="approval-deny-btn"
-                type="primary"
-                danger
+                className="stepper-btn stepper-btn-deny"
+                color="danger"
                 disabled={approvalPending}
-                onClick={() => {
-                  setDecidedRequestId(info.requestId)
-                  onDeny()
-                }}
-                size="small"
+                onClick={() => decide('deny', onDeny)}
+                size="sm"
+                variant="soft"
               >
-                Deny
+                {pendingAction === 'deny' ? 'Denying...' : 'Deny'}
               </Button>
             )}
-          </Flex>
+          </div>
         )}
+        {info &&
+          !canConnect &&
+          !isConnect &&
+          !showShellCard &&
+          (onApprove || canAlwaysApprove || onDeny) && (
+            <div className="stepper-approval-actions">
+              {onApprove && (
+                <Button
+                  data-testid="approval-approve-btn"
+                  className="stepper-btn stepper-btn-approve"
+                  color="success"
+                  disabled={approvalPending}
+                  onClick={() => decide('approve', onApprove)}
+                  size="sm"
+                  variant="soft"
+                >
+                  {pendingAction === 'approve' ? 'Approving...' : 'Approve'}
+                </Button>
+              )}
+              {canAlwaysApprove && (
+                <>
+                  <Button
+                    data-testid="approval-always-approve-btn"
+                    className="stepper-btn stepper-btn-always-approve"
+                    color="success"
+                    disabled={approvalPending}
+                    onClick={() => decide('always', onAlwaysApprove!)}
+                    size="sm"
+                    title={alwaysApproveScope}
+                    aria-describedby={alwaysApproveScopeId}
+                    variant="soft"
+                  >
+                    {pendingAction === 'always' ? 'Approving...' : 'Always approve'}
+                  </Button>
+                  <span id={alwaysApproveScopeId} hidden>
+                    {alwaysApproveScope}
+                  </span>
+                </>
+              )}
+              {onDeny && (
+                <Button
+                  data-testid="approval-deny-btn"
+                  className="stepper-btn stepper-btn-deny"
+                  color="danger"
+                  disabled={approvalPending}
+                  onClick={() => decide('deny', onDeny)}
+                  size="sm"
+                  variant="soft"
+                >
+                  {pendingAction === 'deny' ? 'Denying...' : 'Deny'}
+                </Button>
+              )}
+            </div>
+          )}
         {steps.length > 0 && (
           <>
             <Button
-              type="text"
+              type="button"
+              className="stepper-details-toggle"
               onClick={() => setExpanded(prev => !prev)}
               aria-expanded={expanded}
-              icon={
-                <span
-                  className={`stepper-details-chevron${expanded ? ' stepper-details-chevron--open' : ''}`}
-                  aria-hidden="true"
-                >
-                  ›
-                </span>
-              }
+              variant="text"
             >
               <span>{expanded ? 'Hide details' : 'More details'}</span>
-            </Button>
-            {expanded && <StepList steps={steps} />}
-          </>
-        )}
-      </Flex>
-    )
-  }
-
-  const hasActiveSteps = steps.length > 0
-
-  return (
-    <Flex vertical gap="small" data-testid="progress-stepper">
-      <Flex align="center" justify="space-between" gap="small">
-        <ThinkingIndicator label={activeProgressLabel(progress)} />
-        {onCancel ? (
-          <Button
-            data-testid="progress-cancel-btn"
-            onClick={handleCancelClick}
-            disabled={isCancelling}
-            aria-label={stopAgentAriaLabel}
-            size="small"
-            title={stopAgentAriaLabel}
-            type="text"
-            icon={
-              <span className="stepper-stop-symbol" aria-hidden="true">
-                ■
-              </span>
-            }
-          />
-        ) : null}
-      </Flex>
-      {hasActiveSteps && (
-        <>
-          <Button
-            type="text"
-            onClick={() => setExpanded(prev => !prev)}
-            aria-expanded={expanded}
-            icon={
               <span
                 className={`stepper-details-chevron${expanded ? ' stepper-details-chevron--open' : ''}`}
                 aria-hidden="true"
               >
                 ›
               </span>
-            }
+            </Button>
+            {expanded && <StepList steps={steps} />}
+          </>
+        )}
+      </div>
+    )
+  }
+
+  const hasActiveSteps = steps.length > 0
+
+  return (
+    <div data-testid="progress-stepper" className="progress-stepper">
+      <div className="stepper-running-row">
+        <ThinkingIndicator label={activeProgressLabel(progress)} />
+        {onCancel && (
+          <IconButton
+            data-testid="progress-cancel-btn"
+            className="stepper-btn progress-cancel-btn"
+            onClick={handleCancelClick}
+            disabled={isCancelling}
+            label={stopAgentAriaLabel}
+            size="sm"
+            title={stopAgentAriaLabel}
+            variant="soft"
+          >
+            <span className="stepper-stop-symbol" aria-hidden="true">
+              ■
+            </span>
+          </IconButton>
+        )}
+      </div>
+      {hasActiveSteps && (
+        <>
+          <Button
+            type="button"
+            className="stepper-details-toggle"
+            onClick={() => setExpanded(prev => !prev)}
+            aria-expanded={expanded}
+            variant="text"
           >
             <span>{expanded ? 'Hide details' : 'More details'}</span>
+            <span
+              className={`stepper-details-chevron${expanded ? ' stepper-details-chevron--open' : ''}`}
+              aria-hidden="true"
+            >
+              ›
+            </span>
           </Button>
           {expanded && <StepList steps={steps} />}
         </>
       )}
-    </Flex>
+    </div>
   )
 }

@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
 import type { AddressInfo } from 'net'
 import type { StatusResponse } from '../server/types'
+import { withRpcProxyEdgeTestAuthentication } from './rpcProxyEdgeTestHeaders'
 
 type StartResult = { server: any; baseUrl: string }
 
@@ -16,11 +17,11 @@ async function startServer(configure?: (server: any) => void): Promise<StartResu
   return { server, baseUrl: `http://127.0.0.1:${address.port}` }
 }
 
-const rpcEdgeHeaders = {
+const rpcEdgeHeaders = withRpcProxyEdgeTestAuthentication({
   'x-clerum-edge-caller': 'rpc-proxy',
   'x-clerum-edge-host-ref': 'chatllm',
   'x-clerum-edge-user-id': 'user-1',
-}
+})
 
 describe('GET /v1/runtime/status — mcpServers contract', () => {
   it('echoes the mcpServers payload verbatim', async () => {
@@ -46,21 +47,19 @@ describe('GET /v1/runtime/status — mcpServers contract', () => {
       },
     ]
 
-    const onStatus = vi.fn(
-      async (): Promise<StatusResponse> => ({
-        agent: {
-          state: 'idle',
-          currentTaskId: null,
-          tasksProcessed: 0,
-          tasksSucceeded: 0,
-          tasksFailed: 0,
-          uptime: 1,
-        },
-        queue: { pending: 0, processing: 0, completed: 0, failed: 0 },
-        cronJobs: 0,
-        mcpServers,
-      })
-    )
+    const onStatus = vi.fn(async (): Promise<StatusResponse> => ({
+      agent: {
+        state: 'idle',
+        currentTaskId: null,
+        tasksProcessed: 0,
+        tasksSucceeded: 0,
+        tasksFailed: 0,
+        uptime: 1,
+      },
+      queue: { pending: 0, processing: 0, completed: 0, failed: 0 },
+      cronJobs: 0,
+      mcpServers,
+    }))
 
     const { server, baseUrl } = await startServer(rpcServer => {
       rpcServer.onStatus(onStatus)
@@ -77,20 +76,18 @@ describe('GET /v1/runtime/status — mcpServers contract', () => {
   })
 
   it('accepts status responses that omit mcpServers (backward compat)', async () => {
-    const onStatus = vi.fn(
-      async (): Promise<StatusResponse> => ({
-        agent: {
-          state: 'idle',
-          currentTaskId: null,
-          tasksProcessed: 0,
-          tasksSucceeded: 0,
-          tasksFailed: 0,
-          uptime: 1,
-        },
-        queue: { pending: 0, processing: 0, completed: 0, failed: 0 },
-        cronJobs: 0,
-      })
-    )
+    const onStatus = vi.fn(async (): Promise<StatusResponse> => ({
+      agent: {
+        state: 'idle',
+        currentTaskId: null,
+        tasksProcessed: 0,
+        tasksSucceeded: 0,
+        tasksFailed: 0,
+        uptime: 1,
+      },
+      queue: { pending: 0, processing: 0, completed: 0, failed: 0 },
+      cronJobs: 0,
+    }))
 
     const { server, baseUrl } = await startServer(rpcServer => {
       rpcServer.onStatus(onStatus)

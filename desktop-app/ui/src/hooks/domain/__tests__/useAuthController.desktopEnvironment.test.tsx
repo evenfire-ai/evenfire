@@ -19,6 +19,7 @@ const mocks = vi.hoisted(() => ({
   onDesktopEnvironmentSetup: vi.fn(),
   onDesktopSetupToken: vi.fn(),
   onExternalLogout: vi.fn(),
+  onSessionCleared: vi.fn(),
   onSessionEnded: vi.fn(),
   saveRuntimeConfig: vi.fn(),
   selectRuntimeConfig: vi.fn(),
@@ -50,11 +51,9 @@ type DesktopEnvironmentSetupPayload = {
 type DesktopSetupTokenPayload = { email: string; authorizationToken: string }
 
 let desktopEnvironmentSetupListener:
-  | ((payload: DesktopEnvironmentSetupPayload) => void | Promise<void>)
-  | null = null
+  ((payload: DesktopEnvironmentSetupPayload) => void | Promise<void>) | null = null
 let desktopSetupTokenListener:
-  | ((payload: DesktopSetupTokenPayload) => void | Promise<void>)
-  | null = null
+  ((payload: DesktopSetupTokenPayload) => void | Promise<void>) | null = null
 let confirmDesktopEnvironmentSetupForTest: (() => Promise<void>) | null = null
 let confirmDesktopEnvironmentSwitchForTest: (() => void) | null = null
 let cancelDesktopEnvironmentSwitchForTest: (() => void) | null = null
@@ -207,6 +206,7 @@ beforeEach(async () => {
     return () => undefined
   })
   mocks.onExternalLogout.mockReturnValue(() => undefined)
+  mocks.onSessionCleared.mockReturnValue(() => undefined)
   mocks.onDesktopEnvironmentSetup.mockImplementation(
     (listener: (payload: DesktopEnvironmentSetupPayload) => void | Promise<void>) => {
       desktopEnvironmentSetupListener = listener
@@ -226,6 +226,7 @@ beforeEach(async () => {
       onDesktopSetupToken: mocks.onDesktopSetupToken,
       completeDesktopSetup: mocks.completeDesktopSetup,
       onExternalLogout: mocks.onExternalLogout,
+      onSessionCleared: mocks.onSessionCleared,
     },
   }
 })

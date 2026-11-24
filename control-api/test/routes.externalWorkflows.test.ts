@@ -1,7 +1,12 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import express from 'express'
 import request from 'supertest'
+import { hashActionTarget } from '@clerum/action-context-contracts'
 import { createExternalWorkflowsRouter } from '../src/routes/external/workflows/index.js'
+import { workflowReadAuditLogger } from '../src/routes/external/workflows/readAudit.js'
+import { AccessExecutionBudget } from '../src/services/access/accessExecutionBudget.js'
+import { canonicalEnvironmentId } from '../src/services/access/operationalAccessProjection.js'
+import { canonicalResourceIdentity } from '../src/services/access/resourceIdentity.js'
 import { MockGateway } from './mockGateway.js'
 
 const RECIPE_NS = 'sandbox-recipes'
@@ -12,9 +17,13 @@ const mockIssueWorkflowControlToken = vi.fn()
 const mockVerifyWorkflowControlToken = vi.fn()
 const mockIsHostRefAuthorized = vi.fn()
 const mockVerifyAdminToken = vi.fn()
-const mockVerifyExternalSessionToken = vi.fn()
+const mockAuthenticateExternalUserSession = vi.fn()
+const mockRateLimitCheck = vi.fn()
 const mockVerifyInternalControlJwt = vi.fn()
 const mockIsAdminTokenRevoked = vi.fn()
+const mockVerifyUserDelegationV2 = vi.fn()
+const mockCheckpointActionAuthority = vi.fn()
+const mockRequireCurrentWorkflowTriggerAuthority = vi.fn()
 
 vi.mock('../src/db.js', () => ({
   pool: {
@@ -39,8 +48,21 @@ vi.mock('../src/utils/auth/adminAuthToken.js', () => ({
   verifyAdminToken: (...args: unknown[]) => mockVerifyAdminToken(...args),
 }))
 
-vi.mock('../src/utils/auth/externalSessionAuthToken.js', () => ({
-  verifyExternalSessionToken: (...args: unknown[]) => mockVerifyExternalSessionToken(...args),
+vi.mock('../src/services/auth/externalSessionAuthentication.js', () => ({
+  authenticateExternalUserSession: (...args: unknown[]) =>
+    mockAuthenticateExternalUserSession(...args),
+  externalSessionUserIdForRateLimit: (token: string) =>
+    token === 'user-session-token'
+      ? 'user-123'
+      : token === 'user-session-token-b'
+        ? 'user-456'
+        : token === 'user-session-token-rotated'
+          ? 'user-123'
+          : null,
+}))
+
+vi.mock('../src/services/rateLimiterService.js', () => ({
+  checkAndIncrement: (...args: unknown[]) => mockRateLimitCheck(...args),
 }))
 
 vi.mock('../src/utils/auth/internalControlToken.js', () => ({
@@ -49,6 +71,22 @@ vi.mock('../src/utils/auth/internalControlToken.js', () => ({
 
 vi.mock('../src/services/adminAuthService.js', () => ({
   isAdminTokenRevoked: (...args: unknown[]) => mockIsAdminTokenRevoked(...args),
+}))
+
+vi.mock('../src/utils/auth/userDelegationV2Token.js', () => ({
+  verifyUserDelegationV2: (...args: unknown[]) => mockVerifyUserDelegationV2(...args),
+}))
+
+vi.mock('../src/services/access/actionAuthorityCheckpoint.js', () => ({
+  checkpointActionAuthority: (...args: unknown[]) => mockCheckpointActionAuthority(...args),
+}))
+
+vi.mock('../src/services/workflows/workflowAuthorityBindingService.js', async importOriginal => ({
+  ...(await importOriginal<
+    typeof import('../src/services/workflows/workflowAuthorityBindingService.js')
+  >()),
+  requireCurrentWorkflowTriggerAuthority: (...args: unknown[]) =>
+    mockRequireCurrentWorkflowTriggerAuthority(...args),
 }))
 
 vi.mock('../src/utils/auth/delegationToken.js', () => ({
@@ -117,6 +155,53 @@ function makeApp(gateway: MockGateway) {
   return app
 }
 
+const RECIPE_READ_TARGET = Object.freeze({ recipeNamespace: RECIPE_NS, recipeName: 'test-recipe' })
+
+function mockRecipeReadDelegation(): void {
+  mockVerifyUserDelegationV2.mockReturnValue({
+    sub: '11111111-1111-4111-8111-111111111111',
+    sid: '22222222-2222-4222-8222-222222222222',
+    sv: 2,
+    jti: '33333333-3333-4333-8333-333333333333',
+    iat: 1_700_000_000,
+    exp: 1_700_000_300,
+    operationIds: ['workflow.read'],
+    resource: canonicalResourceIdentity({
+      environmentId: canonicalEnvironmentId(),
+      type: 'workflow_recipe',
+      logicalId: `${RECIPE_NS}/test-recipe`,
+    }),
+    targets: { 'workflow.read': RECIPE_READ_TARGET },
+    targetHashes: { 'workflow.read': hashActionTarget(RECIPE_READ_TARGET) },
+    accessPathId: `ap1_${'a'.repeat(43)}`,
+    authorizationRevision: `ar1_${'b'.repeat(43)}`,
+    behaviorBindingHash: 'bh2_workflow',
+    pathKind: 'direct',
+    effectiveTeamId: null,
+  })
+}
+
+function authorityBindingInserts(): number {
+  return mockPoolQuery.mock.calls.filter(([sql]) =>
+    String(sql).includes('INSERT INTO workflow_authority_bindings')
+  ).length
+}
+
+const EXPECTED_RECIPE_READ_AUDIT = {
+  event: 'workflow_authorized_read',
+  operationId: 'workflow.read',
+  entityType: 'workflow_recipe',
+  entityId: `${RECIPE_NS}/test-recipe`,
+  userId: '11111111-1111-4111-8111-111111111111',
+  sid: '22222222-2222-4222-8222-222222222222',
+  sessionVersion: 2,
+  delegationJti: '33333333-3333-4333-8333-333333333333',
+  accessPathId: `ap1_${'a'.repeat(43)}`,
+  authorizationRevision: `ar1_${'b'.repeat(43)}`,
+  pathKind: 'direct',
+  effectiveTeamId: null,
+}
+
 describe('routes/external/workflows', () => {
   let gateway: MockGateway
 
@@ -127,9 +212,13 @@ describe('routes/external/workflows', () => {
     mockVerifyWorkflowControlToken.mockReset()
     mockIsHostRefAuthorized.mockReset()
     mockVerifyAdminToken.mockReset()
-    mockVerifyExternalSessionToken.mockReset()
+    mockAuthenticateExternalUserSession.mockReset()
+    mockRateLimitCheck.mockReset()
     mockVerifyInternalControlJwt.mockReset()
     mockIsAdminTokenRevoked.mockReset()
+    mockVerifyUserDelegationV2.mockReset()
+    mockCheckpointActionAuthority.mockReset()
+    mockRequireCurrentWorkflowTriggerAuthority.mockReset()
     gateway = new MockGateway(RECIPE_NS)
 
     mockIssueWorkflowControlToken.mockReturnValue({
@@ -137,9 +226,58 @@ describe('routes/external/workflows', () => {
       expiresInSeconds: 600,
     })
     mockIsAdminTokenRevoked.mockResolvedValue(false)
-    mockVerifyExternalSessionToken.mockImplementation(token =>
-      token === 'user-session-token' ? USER_SESSION_CLAIMS : null
-    )
+    mockRateLimitCheck.mockResolvedValue({
+      allowed: true,
+      remaining: 29,
+      resetMs: Date.now() + 60_000,
+      windowStartMs: Date.now(),
+      backendAvailable: true,
+      count: 1,
+    })
+    mockAuthenticateExternalUserSession.mockImplementation(token => {
+      if (token === 'user-session-token' || token === 'user-session-token-rotated') {
+        return Promise.resolve({
+          status: 'authenticated',
+          contract: 'v1',
+          claims: USER_SESSION_CLAIMS,
+          authorityContext: {
+            contract: 'v1',
+            userId: USER_SESSION_CLAIMS.userId,
+            tokenHash: `${token}-hash`,
+            issuedAt: USER_SESSION_CLAIMS.iat,
+            authGeneration: USER_SESSION_CLAIMS.authGeneration,
+          },
+        })
+      }
+      if (token === 'user-session-token-b') {
+        return Promise.resolve({
+          status: 'authenticated',
+          contract: 'v1',
+          claims: { ...USER_SESSION_CLAIMS, userId: 'user-456' },
+          authorityContext: {
+            contract: 'v1',
+            userId: 'user-456',
+            tokenHash: `${token}-hash`,
+            issuedAt: USER_SESSION_CLAIMS.iat,
+            authGeneration: USER_SESSION_CLAIMS.authGeneration,
+          },
+        })
+      }
+      if (token === 'user-session-token-v2') {
+        return Promise.resolve({
+          status: 'authenticated',
+          contract: 'v2',
+          claims: { ...USER_SESSION_CLAIMS, userId: '11111111-1111-4111-8111-111111111111' },
+          authorityContext: {
+            contract: 'v2',
+            userId: '11111111-1111-4111-8111-111111111111',
+            sid: '22222222-2222-4222-8222-222222222222',
+            sessionVersion: 2,
+          },
+        })
+      }
+      return Promise.resolve({ status: 'invalid', reason: 'invalid_representation' })
+    })
     mockVerifyAdminToken.mockImplementation(token =>
       token === 'admin-token' ? ADMIN_CLAIMS : null
     )
@@ -163,6 +301,35 @@ describe('routes/external/workflows', () => {
     mockWithTransaction.mockImplementation(
       async (work: (db: { query: typeof mockPoolQuery }) => unknown) =>
         work({ query: mockPoolQuery })
+    )
+    mockCheckpointActionAuthority.mockResolvedValue({
+      version: 2,
+      status: 'allowed',
+      authorizationRevision: `ar1_${'b'.repeat(43)}`,
+      behaviorBindingHash: 'bh2_workflow',
+      behavior: {
+        budget: { state: 'known', value: null },
+        credentialPolicy: { state: 'known', value: null },
+        approvalPolicy: { state: 'known', value: null },
+        filesystemScope: { state: 'known', value: null },
+        runtime: { state: 'known', value: null },
+        providerModelPolicy: { state: 'known', value: null },
+        audit: { state: 'known', value: 'user:11111111-1111-4111-8111-111111111111' },
+      },
+      checkedAt: new Date().toISOString(),
+      validUntil: new Date(Date.now() + 30_000).toISOString(),
+      attribution: {
+        userId: '11111111-1111-4111-8111-111111111111',
+        sid: '22222222-2222-4222-8222-222222222222',
+        sessionVersion: 2,
+        accessPathId: `ap1_${'a'.repeat(43)}`,
+        pathKind: 'direct',
+        effectiveTeamId: null,
+      },
+      destination: null,
+    })
+    mockRequireCurrentWorkflowTriggerAuthority.mockImplementation(
+      async ({ authority }: { authority: unknown }) => authority
     )
   })
 
@@ -210,7 +377,8 @@ describe('routes/external/workflows', () => {
 
     it('returns 401 when no credentials are supplied', async () => {
       const app = makeApp(gateway)
-      await request(app).get('/external/workflows').expect(401)
+      const response = await request(app).get('/external/workflows').expect(401)
+      expect(response.body).toEqual({ error: 'Unauthorized' })
     })
   })
 
@@ -235,6 +403,72 @@ describe('routes/external/workflows', () => {
         .post(`/external/workflows/${RECIPE_NS}/test-recipe/auth/issue`)
         .set('x-user-session-token', 'user-session-token')
         .expect(404)
+    })
+  })
+
+  describe('authenticated workflow admission ordering', () => {
+    it.each([['POST', `/external/workflows/${RECIPE_NS}/test-recipe/trigger`, 10]] as const)(
+      'limits %s %s before any session work, as dev does',
+      async (method, path, limit) => {
+        mockRateLimitCheck.mockResolvedValue({
+          allowed: false,
+          remaining: 0,
+          resetMs: Date.now() + 60_000,
+          windowStartMs: Date.now(),
+          backendAvailable: true,
+          count: limit + 1,
+        })
+
+        const response = await request(makeApp(gateway))
+          [method === 'GET' ? 'get' : 'post'](path)
+          .set('x-user-session-token', 'user-session-token')
+          .send(method === 'POST' ? {} : undefined)
+
+        expect(response.status).toBe(429)
+        expect(response.body).toMatchObject(
+          method === 'POST' ? { error: 'Too Many Requests' } : { error: { code: 'rate_limited' } }
+        )
+        expect(mockRateLimitCheck).toHaveBeenCalledOnce()
+        expect(mockAuthenticateExternalUserSession).not.toHaveBeenCalled()
+        expect(mockPoolQuery).not.toHaveBeenCalled()
+      }
+    )
+
+    it('charges the trigger bucket even when the session is then rejected', async () => {
+      const response = await request(makeApp(gateway))
+        .post(`/external/workflows/${RECIPE_NS}/test-recipe/trigger`)
+        .set('x-user-session-token', 'rejected-session-token')
+        .send({})
+
+      expect(response.status).toBe(401)
+      expect(response.body).toEqual({ error: 'Unauthorized' })
+      // Witness: the session was evaluated and rejected after the limiter ran.
+      expect(mockAuthenticateExternalUserSession).toHaveBeenCalledWith(
+        'rejected-session-token',
+        expect.anything()
+      )
+      expect(mockRateLimitCheck).toHaveBeenCalledOnce()
+      expect(String(mockRateLimitCheck.mock.calls[0][0])).toMatch(/^workflow_trigger:/)
+      expect(mockPoolQuery).not.toHaveBeenCalled()
+    })
+
+    it.each([
+      ['/external/workflows', 200],
+      [`/external/workflows/${RECIPE_NS}/test-recipe`, 403],
+      [`/external/workflows/${RECIPE_NS}/test-recipe/health`, 403],
+      [`/external/workflows/${RECIPE_NS}/test-recipe/runs`, 403],
+      [`/external/workflows/${RECIPE_NS}/test-recipe/runs/run-1/artifacts`, 403],
+      [`/external/workflows/${RECIPE_NS}/test-recipe/runs/run-1/artifacts/output/download`, 403],
+    ] as const)('authorizes read %s without a PG charge', async (path, status) => {
+      mockPoolQuery.mockResolvedValue({ rows: [], rowCount: 0 })
+      await request(makeApp(gateway))
+        .get(path)
+        .set('x-user-session-token', 'user-session-token')
+        .expect(status)
+      // One live session validation per request, as in dev (P-7).
+      expect(mockAuthenticateExternalUserSession).toHaveBeenCalledOnce()
+      expect(mockPoolQuery).toHaveBeenCalled()
+      expect(mockRateLimitCheck).not.toHaveBeenCalled()
     })
   })
 
@@ -265,14 +499,37 @@ describe('routes/external/workflows', () => {
 
       expect(res.body.metadata.name).toBe('test-recipe')
     })
+
+    it('WF-14: records an audit line instead of a binding for a v2 recipe read', async () => {
+      await gateway.createResource('workflowrecipes', VALID_RECIPE as never, RECIPE_NS)
+      mockRecipeReadDelegation()
+      mockPoolQuery.mockResolvedValueOnce({ rows: [{ '1': 1 }], rowCount: 1 })
+      const auditInfo = vi.spyOn(workflowReadAuditLogger, 'info')
+
+      let res
+      try {
+        res = await request(makeApp(gateway))
+          .get(`/external/workflows/${RECIPE_NS}/test-recipe`)
+          .set('x-user-session-token', 'user-session-token-v2')
+          .set('x-evenfire-action-delegation', 'opaque-v2-delegation')
+        expect(auditInfo).toHaveBeenCalledTimes(1)
+        expect(auditInfo).toHaveBeenCalledWith(
+          expect.objectContaining(EXPECTED_RECIPE_READ_AUDIT),
+          'Workflow delegated read authorized'
+        )
+      } finally {
+        auditInfo.mockRestore()
+      }
+
+      expect(res.status, JSON.stringify(res.body)).toBe(200)
+      expect(res.body.metadata.name).toBe('test-recipe')
+      expect(mockCheckpointActionAuthority).toHaveBeenCalledTimes(1)
+      expect(authorityBindingInserts()).toBe(0)
+    })
   })
 
   describe('POST /external/workflows/:ns/:name/trigger', () => {
-    // Rate limiter (10 req/min per token) consumes the first mockPoolQuery call
-    // — see matching helper in adminWorkflows.test.ts.
-    function mockRateLimiterAllowed() {
-      mockPoolQuery.mockResolvedValueOnce({ rows: [{ count: 1 }], rowCount: 1 })
-    }
+    function mockRateLimiterAllowed() {}
 
     function makeTransportRecipe(overrides: Record<string, unknown> = {}) {
       return {
@@ -355,6 +612,96 @@ describe('routes/external/workflows', () => {
       expect(res.body.executionRef).toBeNull()
     })
 
+    it('persists exact v2 trigger authority before creating protected work', async () => {
+      await gateway.createResource('workflowrecipes', VALID_RECIPE as never, RECIPE_NS)
+      const target = Object.freeze({ recipeNamespace: RECIPE_NS, recipeName: 'test-recipe' })
+      const resource = canonicalResourceIdentity({
+        environmentId: canonicalEnvironmentId(),
+        type: 'workflow_recipe',
+        logicalId: `${RECIPE_NS}/test-recipe`,
+      })
+      mockVerifyUserDelegationV2.mockReturnValue({
+        sub: '11111111-1111-4111-8111-111111111111',
+        sid: '22222222-2222-4222-8222-222222222222',
+        sv: 2,
+        jti: '33333333-3333-4333-8333-333333333333',
+        iat: 1_700_000_000,
+        exp: 1_700_000_300,
+        operationIds: ['workflow.trigger'],
+        resource,
+        targets: { 'workflow.trigger': target },
+        targetHashes: { 'workflow.trigger': hashActionTarget(target) },
+        accessPathId: `ap1_${'a'.repeat(43)}`,
+        authorizationRevision: `ar1_${'b'.repeat(43)}`,
+        behaviorBindingHash: 'bh2_workflow',
+        pathKind: 'direct',
+        effectiveTeamId: null,
+      })
+      const dbRow = {
+        run_id: 'external-v2-run',
+        recipe_namespace: RECIPE_NS,
+        recipe_name: 'test-recipe',
+        phase: 'Pending',
+        actor_type: 'user',
+        actor_id: '11111111-1111-4111-8111-111111111111',
+        initiating_authority_binding_id: 'binding-1',
+      }
+      mockPoolQuery
+        // V2 grant attribution comes from the already-validated selected binding;
+        // unlike legacy sessions, it performs no second grant-resolver query.
+        .mockResolvedValueOnce({ rows: [], rowCount: 1 })
+        .mockResolvedValueOnce({ rows: [], rowCount: 0 })
+        .mockResolvedValueOnce({ rows: [{ id: 'binding-1' }], rowCount: 1 })
+        .mockResolvedValueOnce({ rows: [dbRow], rowCount: 1 })
+
+      const createBudget = vi.spyOn(AccessExecutionBudget, 'create')
+      const closeBudget = vi.spyOn(AccessExecutionBudget.prototype, 'close')
+      let response
+      try {
+        response = await request(makeApp(gateway))
+          .post(`/external/workflows/${RECIPE_NS}/test-recipe/trigger`)
+          .set('x-user-session-token', 'user-session-token-v2')
+          .set('x-evenfire-action-delegation', 'opaque-v2-delegation')
+          .set('Idempotency-Key', 'external-v2-key')
+          .send({ inputs: {} })
+
+        // X5: the one V2 checkpoint owns one action budget and closes it.
+        expect(createBudget).toHaveBeenCalledTimes(1)
+        expect(createBudget).toHaveBeenCalledWith('action')
+        const budget = createBudget.mock.results[0]?.value
+        expect(budget).toBeInstanceOf(AccessExecutionBudget)
+        expect(mockCheckpointActionAuthority).toHaveBeenCalledWith(
+          expect.objectContaining({ budget })
+        )
+        expect(closeBudget).toHaveBeenCalledTimes(1)
+        expect(closeBudget.mock.contexts[0]).toBe(budget)
+      } finally {
+        createBudget.mockRestore()
+        closeBudget.mockRestore()
+      }
+
+      expect(response.status, JSON.stringify(response.body)).toBe(201)
+      expect(response.body.id).toBe('external-v2-run')
+      // WF-10/15: one authority checkpoint per request, then the bound-row
+      // check inside the insert transaction, with no captured fence.
+      expect(mockVerifyUserDelegationV2).toHaveBeenCalledTimes(1)
+      expect(mockCheckpointActionAuthority).toHaveBeenCalledTimes(1)
+      expect(mockRequireCurrentWorkflowTriggerAuthority).toHaveBeenCalledTimes(1)
+      const [rowCheckInput] = mockRequireCurrentWorkflowTriggerAuthority.mock.calls[0] as [
+        Record<string, unknown>,
+      ]
+      expect(Object.keys(rowCheckInput).sort()).toEqual(['authority', 'db'])
+      expect(rowCheckInput.authority).toMatchObject({
+        binding: { operationId: 'workflow.trigger', target },
+      })
+      expect(mockWithTransaction).toHaveBeenCalledTimes(1)
+      expect(
+        mockPoolQuery.mock.calls.some(([sql]) =>
+          String(sql).includes('INSERT INTO workflow_authority_bindings')
+        )
+      ).toBe(true)
+    })
+
     it('creates a pre-run approval instead of a run when onDemand approval is required', async () => {
       await gateway.createResource(
         'workflowrecipes',
@@ -405,7 +752,7 @@ describe('routes/external/workflows', () => {
       expect(
         mockPoolQuery.mock.calls.some(call => String(call[0]).includes('INSERT INTO workflow_runs'))
       ).toBe(false)
-      expect(mockPoolQuery).toHaveBeenCalledTimes(6)
+      expect(mockPoolQuery).toHaveBeenCalledTimes(5)
     })
 
     it('rejects approval-gated user triggers before transport MCP runtime is ready', async () => {
@@ -553,7 +900,7 @@ describe('routes/external/workflows', () => {
         .expect(400)
 
       expect(res.body.error).toBe('Workflow does not declare an onDemand trigger')
-      expect(mockPoolQuery).toHaveBeenCalledTimes(2)
+      expect(mockPoolQuery).toHaveBeenCalledTimes(1)
     })
 
     it('returns 403 when user lacks recipe grant — prevents cross-user trigger', async () => {
@@ -574,20 +921,10 @@ describe('routes/external/workflows', () => {
     })
 
     function rateLimitBucketKeys(): string[] {
-      return mockPoolQuery.mock.calls
-        .filter(call => String(call[0]).includes('INSERT INTO rate_limit_buckets'))
-        .map(call => String((call[1] as unknown[] | undefined)?.[0] ?? ''))
+      return mockRateLimitCheck.mock.calls.map(call => String(call[0] ?? ''))
     }
 
     it('keys independent trigger buckets for two user sessions behind the same service bearer', async () => {
-      mockVerifyExternalSessionToken.mockImplementation(token => {
-        if (token === 'user-session-token') return USER_SESSION_CLAIMS
-        if (token === 'user-session-token-b') {
-          return { ...USER_SESSION_CLAIMS, userId: 'user-456' }
-        }
-        return null
-      })
-
       await gateway.createResource('workflowrecipes', VALID_RECIPE as never, RECIPE_NS)
       mockRateLimiterAllowed()
       mockPoolQuery.mockResolvedValueOnce({ rows: [], rowCount: 0 }).mockResolvedValueOnce({
@@ -624,13 +961,6 @@ describe('routes/external/workflows', () => {
     })
 
     it('reuses one trigger bucket for two session tokens of the same verified user', async () => {
-      mockVerifyExternalSessionToken.mockImplementation(token => {
-        if (token === 'user-session-token' || token === 'user-session-token-rotated') {
-          return USER_SESSION_CLAIMS
-        }
-        return null
-      })
-
       await gateway.createResource('workflowrecipes', VALID_RECIPE as never, RECIPE_NS)
       mockRateLimiterAllowed()
       mockPoolQuery.mockResolvedValueOnce({ rows: [], rowCount: 0 }).mockResolvedValueOnce({
@@ -850,6 +1180,72 @@ describe('routes/external/workflows', () => {
   })
 
   describe('GET /external/workflows/:ns/:name/runs', () => {
+    it('leaves no read audit line and no binding when run retrieval fails', async () => {
+      mockRecipeReadDelegation()
+      mockPoolQuery
+        .mockResolvedValueOnce({ rows: [{ '1': 1 }], rowCount: 1 })
+        .mockRejectedValueOnce(new Error('run read failed'))
+      const auditInfo = vi.spyOn(workflowReadAuditLogger, 'info')
+
+      let response
+      try {
+        response = await request(makeApp(gateway))
+          .get(`/external/workflows/${RECIPE_NS}/test-recipe/runs?limit=10`)
+          .set('x-user-session-token', 'user-session-token-v2')
+          .set('x-evenfire-action-delegation', 'opaque-v2-delegation')
+        expect(auditInfo).not.toHaveBeenCalled()
+      } finally {
+        auditInfo.mockRestore()
+      }
+
+      expect(response.status).toBe(500)
+      // Liveness witness: the V2 read was authorized and the run read was attempted.
+      expect(mockCheckpointActionAuthority).toHaveBeenCalledTimes(1)
+      expect(mockPoolQuery).toHaveBeenCalledTimes(2)
+      expect(authorityBindingInserts()).toBe(0)
+    })
+
+    it('WF-14: records an audit line instead of a binding for a successful v2 run list', async () => {
+      mockRecipeReadDelegation()
+      mockPoolQuery
+        // 1. ensureRecipeAuthorized → granted
+        .mockResolvedValueOnce({ rows: [{ '1': 1 }], rowCount: 1 })
+        // 2. live runs → empty
+        .mockResolvedValueOnce({ rows: [], rowCount: 0 })
+        // 3. workflow_runs_audit → empty
+        .mockResolvedValueOnce({ rows: [], rowCount: 0 })
+      const auditInfo = vi.spyOn(workflowReadAuditLogger, 'info')
+
+      let response
+      try {
+        response = await request(makeApp(gateway))
+          .get(`/external/workflows/${RECIPE_NS}/test-recipe/runs?limit=10`)
+          .set('x-user-session-token', 'user-session-token-v2')
+          .set('x-evenfire-action-delegation', 'opaque-v2-delegation')
+        // Witness: the one structured audit line through the service logger.
+        expect(auditInfo).toHaveBeenCalledTimes(1)
+        expect(auditInfo).toHaveBeenCalledWith(
+          expect.objectContaining(EXPECTED_RECIPE_READ_AUDIT),
+          'Workflow delegated read authorized'
+        )
+      } finally {
+        auditInfo.mockRestore()
+      }
+
+      expect(response.status, JSON.stringify(response.body)).toBe(200)
+      expect(response.body).toEqual({ items: [], count: 0 })
+      expect(mockCheckpointActionAuthority).toHaveBeenCalledTimes(1)
+      expect(mockCheckpointActionAuthority).toHaveBeenCalledWith(
+        expect.objectContaining({
+          request: expect.objectContaining({
+            operationId: 'workflow.read',
+            target: RECIPE_READ_TARGET,
+          }),
+        })
+      )
+      expect(authorityBindingInserts()).toBe(0)
+    })
+
     it('returns empty list when user has grant but no runs exist', async () => {
       await gateway.createResource('workflowrecipes', VALID_RECIPE as never, RECIPE_NS)
       mockPoolQuery
@@ -1052,7 +1448,8 @@ describe('routes/external/workflows', () => {
         'approved-target-run-id',
       ])
       expect(String(mockPoolQuery.mock.calls[1][0])).toContain('workflow_approval_requests')
-      expect(String(mockPoolQuery.mock.calls[1][0])).not.toContain('team_workflow_triggers')
+      expect(String(mockPoolQuery.mock.calls[1][0])).toContain('team_workflow_triggers')
+      expect(String(mockPoolQuery.mock.calls[1][0])).toContain("tm.status = 'active'")
     })
 
     it('returns 403 when user-session caller is not granted to the recipe', async () => {
@@ -1066,6 +1463,59 @@ describe('routes/external/workflows', () => {
         .get(`/external/workflows/${RECIPE_NS}/test-recipe/runs?limit=10`)
         .set('x-user-session-token', 'user-session-token')
         .expect(403)
+    })
+  })
+
+  describe('GET /external/workflows/:ns/:name/runs/:runId/artifacts', () => {
+    it('requires the exact run-scoped workflow.artifact.list operation for v2 metadata', async () => {
+      const runId = '22222222-2222-4222-8222-222222222222'
+      const target = Object.freeze({ runId })
+      const resource = canonicalResourceIdentity({
+        environmentId: canonicalEnvironmentId(),
+        type: 'workflow_run',
+        logicalId: runId,
+      })
+      mockVerifyUserDelegationV2.mockReturnValue({
+        sub: '11111111-1111-4111-8111-111111111111',
+        sid: '22222222-2222-4222-8222-222222222222',
+        sv: 2,
+        jti: '33333333-3333-4333-8333-333333333333',
+        iat: 1_700_000_000,
+        exp: 1_700_000_300,
+        operationIds: ['workflow.artifact.list'],
+        resource,
+        targets: { 'workflow.artifact.list': target },
+        targetHashes: { 'workflow.artifact.list': hashActionTarget(target) },
+        accessPathId: `ap1_${'a'.repeat(43)}`,
+        authorizationRevision: `ar1_${'b'.repeat(43)}`,
+        behaviorBindingHash: 'bh2_workflow',
+        pathKind: 'direct',
+        effectiveTeamId: null,
+      })
+      mockPoolQuery
+        .mockResolvedValueOnce({ rows: [{ '1': 1 }], rowCount: 1 })
+        .mockResolvedValueOnce({ rows: [{ '1': 1 }], rowCount: 1 })
+        .mockResolvedValueOnce({ rows: [], rowCount: 0 })
+
+      const response = await request(makeApp(gateway))
+        .get(`/external/workflows/${RECIPE_NS}/test-recipe/runs/${runId}/artifacts`)
+        .set('x-user-session-token', 'user-session-token-v2')
+        .set('x-evenfire-action-delegation', 'opaque-v2-delegation')
+
+      expect(response.status).toBe(404)
+      expect(mockCheckpointActionAuthority).toHaveBeenCalledWith(
+        expect.objectContaining({
+          request: expect.objectContaining({
+            operationId: 'workflow.artifact.list',
+            target,
+          }),
+        })
+      )
+      expect(
+        mockPoolQuery.mock.calls.some(([sql]) =>
+          String(sql).includes('INSERT INTO workflow_authority_bindings')
+        )
+      ).toBe(false)
     })
   })
 

@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useId, useRef, useState } from 'react'
-import { Alert, Button, Flex, Typography } from 'antd'
-import { IconCopy } from '@components/SidebarNav/icons'
+import { StatusBanner } from '@components/Common'
 import { GFS_IMAGE_PREVIEW_MAX_BYTES } from '@constants/gfsImagePreview'
+import { GFS_PREVIEW_UPDATE_FAILED_MESSAGE } from '@constants/gfsPreview'
+import { useInPlaceObjectUrl } from '@hooks/useInPlaceObjectUrl'
 import { estimateBase64DecodedLength } from '@lib/base64Size'
-import { describeGfsReadError } from '@lib/gfsGrantErrors'
+import { describeGfsReadError, isGfsSessionAuthorityFailure } from '@lib/gfsGrantErrors'
 import { assertGfsImagePreviewSize } from '@lib/gfsImagePreview'
 import { copyImageBlobToClipboard } from '@lib/imageClipboard'
 import type { GfsImagePreviewBodyProps } from './types'
@@ -17,6 +18,7 @@ import type { GfsImagePreviewBodyProps } from './types'
  */
 export function GfsImagePreviewBody({
   byteLength,
+  contentVersion,
   fileName,
   gfsUri,
   dataBase64,
@@ -24,20 +26,26 @@ export function GfsImagePreviewBody({
   onDownloadError,
   onCopyContentReady,
   titleId,
-  hideTitle = false,
   titleActions,
+  permissionProgress,
   headerActions,
   headingLevel = 3,
 }: GfsImagePreviewBodyProps) {
   const generatedTitleId = useId()
   const headingId = titleId ?? generatedTitleId
-  const [previewUrl, setPreviewUrl] = useState<string | null>(null)
-  const [sourceBlob, setSourceBlob] = useState<Blob | null>(null)
   const [previewError, setPreviewError] = useState<string | null>(null)
-  const [copyState, setCopyState] = useState<'idle' | 'copied' | 'error'>('idle')
-  const copyResetTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const [updateError, setUpdateError] = useState<string | null>(null)
   const mountedRef = useRef(true)
+  const source = gfsUri ?? dataBase64 ?? null
+  const {
+    url: previewUrl,
+    blob: sourceBlob,
+    publish,
+    discard,
+    hasContentFor,
+  } = useInPlaceObjectUrl(source)
   const onDownloadErrorRef = useRef(onDownloadError)
+  const HeadingTag = `h${headingLevel}` as const
 
   useEffect(() => {
     onDownloadErrorRef.current = onDownloadError
@@ -45,7 +53,6 @@ export function GfsImagePreviewBody({
 
   useEffect(() => {
     let active = true
-    let objectUrl: string | null = null
 
     const loadPreview = async () => {
       try {
@@ -78,10 +85,10 @@ export function GfsImagePreviewBody({
           assertGfsImagePreviewSize(bytes.byteLength)
         }
         if (!active) return
-        const blob = new Blob([bytes], { type: mimeType })
-        setSourceBlob(blob)
-        objectUrl = URL.createObjectURL(blob)
-        setPreviewUrl(objectUrl)
+        // Non-null by the source guard above.
+        publish(source!, new Blob([bytes], { type: mimeType }))
+        setPreviewError(null)
+        setUpdateError(null)
       } catch (error) {
         if (!active) return
         onDownloadErrorRef.current?.(error)
@@ -93,48 +100,43 @@ export function GfsImagePreviewBody({
         // limit the same words the Files page uses; the size guards above and
         // the download ceiling keep theirs, because it passes every other
         // verdict through untouched.
-        setPreviewError(
+        const message =
           error instanceof Error
             ? describeGfsReadError(error).message
             : 'Could not load the image preview'
-        )
+        const rawMessage = error instanceof Error ? error.message : String(error)
+        // A rejected session fails closed even mid-reload: bytes fetched under it
+        // must not stay on screen. A per-resource 403/404 instead keeps the
+        // version already shown — losing access to this one file is decided by
+        // the authoritative resolve, which remounts this body.
+        if (isGfsSessionAuthorityFailure(rawMessage, 'operation')) {
+          discard()
+          setUpdateError(null)
+          setPreviewError(message)
+        } else if (hasContentFor(source)) setUpdateError(message)
+        else setPreviewError(message)
       }
     }
 
     void loadPreview()
     return () => {
       active = false
-      if (objectUrl) URL.revokeObjectURL(objectUrl)
     }
-  }, [byteLength, gfsUri, dataBase64, mimeType])
+  }, [byteLength, contentVersion, gfsUri, dataBase64, mimeType, discard, hasContentFor, publish])
 
   useEffect(() => {
     mountedRef.current = true
     return () => {
       mountedRef.current = false
-      if (copyResetTimeoutRef.current) clearTimeout(copyResetTimeoutRef.current)
     }
   }, [])
-
-  function markCopyState(state: 'copied' | 'error'): boolean {
-    if (!mountedRef.current) return false
-    setCopyState(state)
-    if (copyResetTimeoutRef.current) clearTimeout(copyResetTimeoutRef.current)
-    copyResetTimeoutRef.current = setTimeout(() => {
-      if (mountedRef.current) setCopyState('idle')
-    }, 2000)
-    return true
-  }
 
   const copyImageToClipboard = useCallback(async (): Promise<boolean> => {
     if (!sourceBlob || !mountedRef.current || previewError) return false
     try {
       const copied = await copyImageBlobToClipboard(sourceBlob, () => mountedRef.current)
-      if (copied && mountedRef.current) markCopyState('copied')
-      else if (mountedRef.current) markCopyState('error')
       return copied && mountedRef.current
     } catch {
-      if (mountedRef.current) markCopyState('error')
       return false
     }
   }, [previewError, sourceBlob])
@@ -146,35 +148,26 @@ export function GfsImagePreviewBody({
 
   return (
     <>
-      <Flex align="center" justify="space-between" wrap>
-        <Flex align="center" gap="small">
-          {!hideTitle ? (
-            <Typography.Title id={headingId} level={headingLevel}>
-              {fileName}
-            </Typography.Title>
-          ) : null}
+      <header className="da-gfs-image-preview-dialog__header">
+        <div className="da-gfs-image-preview-dialog__header-main da-gfs-preview-title-row">
+          <HeadingTag className="da-gfs-preview-title" id={headingId}>
+            {fileName}
+          </HeadingTag>
           {titleActions}
-        </Flex>
-        <Flex align="center" gap="small">
-          {!onCopyContentReady ? (
-            <Button
-              aria-label={
-                copyState === 'copied' ? 'Copied image to clipboard' : 'Copy image to clipboard'
-              }
-              disabled={!sourceBlob}
-              icon={<IconCopy aria-hidden="true" width={18} height={18} />}
-              onClick={() => void copyImageToClipboard()}
-              size="small"
-              type="text"
-            >
-              {copyState === 'copied' ? 'Copied' : 'Copy'}
-            </Button>
-          ) : null}
-          {headerActions}
-        </Flex>
-      </Flex>
+          {permissionProgress}
+        </div>
+        <div className="da-gfs-image-preview-dialog__header-actions">{headerActions}</div>
+      </header>
       <div className="da-gfs-image-preview-dialog__body">
-        {previewError ? <Alert showIcon title={previewError} type="error" /> : null}
+        {previewError ? <StatusBanner tone="error" text={previewError} /> : null}
+        {updateError && previewUrl && !previewError ? (
+          <div role="status">
+            <StatusBanner
+              tone="warn"
+              text={`${GFS_PREVIEW_UPDATE_FAILED_MESSAGE} ${updateError}`}
+            />
+          </div>
+        ) : null}
         {!previewError && !previewUrl ? (
           <div className="da-gfs-image-preview-dialog__loading" role="status">
             Loading image preview…

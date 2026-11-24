@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
-import { useEffect, useRef, useState } from 'react'
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { useCallback, useEffect, useRef, useState } from 'react'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { AuthContext, type AuthContextValue } from '@contexts/AuthContext'
 import { QueryClient, QueryClientProvider, useQueryClient } from '@tanstack/react-query'
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
@@ -28,7 +28,6 @@ import {
   resolvedFile,
 } from '@/gfs/__fixtures__/gfsProducerFixtures'
 import { delegationAffordances } from '../../../../src/gfs/delegation.js'
-import { installAntdDomEnvironment } from '../../test/antdDomEnvironment'
 import { FilesPage } from '../FilesPage'
 
 // This suite mounts the REAL FilesPage on the REAL useGfsBrowserController (T1:
@@ -108,7 +107,7 @@ const INACTIVE_URI = 'gfs://main/inactive-files-tab'
 
 /** App's files render seam, reduced to the tab-persistence contract under test. */
 function FilesTabHarness({
-  remoteGfsChangeEpoch = 0,
+  currentFolderChange = 0,
   pendingGfsDeepLink,
   pendingGfsUri,
   isPendingGfsDeepLinkCurrent,
@@ -118,7 +117,8 @@ function FilesTabHarness({
   onOpenPendingGfsPreview,
   includeInactiveTab = false,
 }: {
-  remoteGfsChangeEpoch?: number
+  /** Bumped when the watch reports a change of the open folder. */
+  currentFolderChange?: number
   pendingGfsDeepLink?: { id: number; uri: string } | null
   pendingGfsUri?: string | null
   isPendingGfsDeepLinkCurrent?: () => boolean
@@ -157,13 +157,23 @@ function FilesTabHarness({
   // Seed captured once per active tab id (App uses a ref; here the id is stable).
   const seedPath = activeFilesTab?.files?.path ?? null
 
+  // App's reaction to a watched change of the open folder: re-read its
+  // listings and re-resolve the location through the page's registered refresh.
+  const locationRefreshRef = useRef<(() => Promise<unknown>) | null>(null)
+  const registerLocationRefresh = useCallback((refresh: () => Promise<unknown>) => {
+    locationRefreshRef.current = refresh
+    return () => {
+      if (locationRefreshRef.current === refresh) locationRefreshRef.current = null
+    }
+  }, [])
   useEffect(() => {
-    if (remoteGfsChangeEpoch === 0) return
+    if (currentFolderChange === 0) return
     void queryClient.invalidateQueries({
       queryKey: desktopQueryKeys.gfsRoot,
       refetchType: 'active',
     })
-  }, [queryClient, remoteGfsChangeEpoch])
+    void locationRefreshRef.current?.()
+  }, [queryClient, currentFolderChange])
 
   const handleLocationChange = (gfsUri: string | null, name: string | null) => {
     const id = activeIdRef.current
@@ -191,7 +201,7 @@ function FilesTabHarness({
           onOpenPreview={onOpenPreview}
           onOpenPendingGfsPreview={onOpenPendingGfsPreview}
           onLocationChange={handleLocationChange}
-          {...({ remoteGfsChangeEpoch } as Record<string, number>)}
+          registerLocationRefresh={registerLocationRefresh}
         />
       )}
     </>
@@ -247,44 +257,28 @@ function renderHarness(
   }
 }
 
-async function clickAntdSelectOption(name: string | RegExp) {
-  let visibleOption: HTMLElement | undefined
-  await waitFor(() => {
-    const dropdowns = Array.from(
-      document.querySelectorAll<HTMLElement>('.ant-select-dropdown')
-    ).filter(
-      dropdown =>
-        !dropdown.classList.contains('ant-select-dropdown-hidden') &&
-        dropdown.getAttribute('aria-hidden') !== 'true'
-    )
-    visibleOption = dropdowns
-      .flatMap(dropdown =>
-        Array.from(dropdown.querySelectorAll<HTMLElement>('.ant-select-item-option'))
-      )
-      .find(option => {
-        const text = option.textContent ?? ''
-        return (
-          option.getAttribute('aria-disabled') !== 'true' &&
-          (name instanceof RegExp ? name.test(text) : text.includes(name))
-        )
-      })
-    if (!visibleOption) throw new Error(`Visible AntD option ${String(name)} is missing`)
-  })
-  if (!visibleOption) throw new Error(`Visible AntD option ${String(name)} is missing`)
-  fireEvent.click(visibleOption)
-}
-
-async function openShareSubmenu(resourceName: string) {
+function expectFolderRowMutationMenu(resourceName: string, available: boolean) {
   const menu = screen.getByRole('menu', { name: `Actions for ${resourceName}` })
+  for (const action of ['New folder', 'Upload file', 'Rename', 'Delete']) {
+    const menuItem = within(menu).queryByRole('menuitem', { name: action })
+    if (available) expect(menuItem).toBeTruthy()
+    else expect(menuItem).toBeNull()
+  }
   const shareTrigger = within(menu).getByRole('menuitem', { name: 'Share' })
-  fireEvent.mouseEnter(shareTrigger)
-  await screen.findByRole('menuitem', { name: 'Copy link' })
-  return screen.getAllByRole('menu')[1]!
+  if (screen.queryByRole('menu', { name: `Share options for ${resourceName}` })) {
+    fireEvent.keyDown(window, { key: 'Escape' })
+  }
+  fireEvent.click(shareTrigger)
+  const shareMenu = screen.getByRole('menu', { name: `Share options for ${resourceName}` })
+  const manageAction = within(shareMenu).queryByRole('menuitem', {
+    name: 'Share',
+  })
+  if (available) expect(manageAction).toBeTruthy()
+  else expect(manageAction).toBeNull()
+  fireEvent.keyDown(window, { key: 'Escape' })
 }
 
 describe('FilesPage seed → onLocationChange round-trip (mini-spec 06 §3)', () => {
-  beforeEach(installAntdDomEnvironment)
-
   afterEach(() => {
     cleanup()
     vi.useRealTimers()
@@ -406,13 +400,14 @@ describe('FilesPage seed → onLocationChange round-trip (mini-spec 06 §3)', ()
 
     renderHarness()
     await waitFor(() => expect(sourceCalls).toBe(1))
+    const options = await screen.findByRole('button', { name: 'Options for notes.txt' })
     await act(async () => {
-      fireEvent.click(await screen.findByRole('button', { name: 'Options for notes.txt' }))
+      fireEvent.click(options)
     })
-    fireEvent.click(screen.getByRole('menuitem', { name: 'Move to' }))
+    fireEvent.click(await screen.findByRole('menuitem', { name: 'Move to' }))
     const dialog = await screen.findByRole('dialog', { name: 'Move file notes.txt' })
     await act(async () => {
-      fireEvent.click(await within(dialog).findByRole('treeitem', { name: 'Archive' }))
+      fireEvent.click(await within(dialog).findByRole('button', { name: 'Archive' }))
     })
     await act(async () => {
       fireEvent.click(within(dialog).getByRole('button', { name: 'Move here (Archive)' }))
@@ -511,7 +506,7 @@ describe('FilesPage seed → onLocationChange round-trip (mini-spec 06 §3)', ()
       fireEvent.click(screen.getByRole('menuitem', { name: 'Move to' }))
       const dialog = await screen.findByRole('dialog', { name: 'Move file notes.txt' })
       await act(async () => {
-        fireEvent.click(await within(dialog).findByRole('treeitem', { name: 'Archive' }))
+        fireEvent.click(await within(dialog).findByRole('button', { name: 'Archive' }))
       })
       await act(async () => {
         fireEvent.click(within(dialog).getByRole('button', { name: 'Move here (Archive)' }))
@@ -573,8 +568,7 @@ describe('FilesPage seed → onLocationChange round-trip (mini-spec 06 §3)', ()
     client.clear()
   })
 
-  it('keeps child-row actions visible and waits for fresh authority before delete confirmation', async () => {
-    vi.useFakeTimers({ toFake: ['Date'] })
+  it('keeps cached child-row actions visible but requires fresh authority before mutation', async () => {
     const folder = await resolveResource(
       resolvedDirectory('folder-active', 'Reports', { gfsUri: SEED_URI })
     )
@@ -591,10 +585,18 @@ describe('FilesPage seed → onLocationChange round-trip (mini-spec 06 §3)', ()
     )
     let reportCalls = 0
     let childFolderCalls = 0
-    let resolveReportRefresh!: (value: ReturnType<typeof delegationAffordances>) => void
-    const pendingReportRefresh = new Promise<ReturnType<typeof delegationAffordances>>(resolve => {
-      resolveReportRefresh = resolve
-    })
+    let rejectReportRefresh!: (error: Error) => void
+    let rejectFolderRefresh!: (error: Error) => void
+    const pendingReportRefresh = new Promise<ReturnType<typeof delegationAffordances>>(
+      (_, reject) => {
+        rejectReportRefresh = reject
+      }
+    )
+    const pendingFolderRefresh = new Promise<ReturnType<typeof delegationAffordances>>(
+      (_, reject) => {
+        rejectFolderRefresh = reject
+      }
+    )
     const affordances = vi.fn((resourceId: string) => {
       if (resourceId === 'child-report') {
         reportCalls += 1
@@ -602,6 +604,7 @@ describe('FilesPage seed → onLocationChange round-trip (mini-spec 06 §3)', ()
       }
       if (resourceId === 'child-folder') {
         childFolderCalls += 1
+        if (childFolderCalls === 2) return pendingFolderRefresh
       }
       return Promise.resolve(fullAccess)
     })
@@ -628,44 +631,86 @@ describe('FilesPage seed → onLocationChange round-trip (mini-spec 06 §3)', ()
     const { client } = renderHarness()
     await screen.findByText('report.txt')
     await waitFor(() => expect(reportCalls).toBe(1))
-    expect(childFolderCalls).toBe(1)
-    const reportRow = document.querySelector<HTMLElement>(
-      '[data-testid="gfs-resource-row-child-report"]'
-    )
-    expect(reportRow).not.toBeNull()
-    expect(within(reportRow!).getByRole('button', { name: 'Share report.txt' })).toBeTruthy()
-    expect(within(reportRow!).getByRole('button', { name: 'Rename report.txt' })).toBeTruthy()
-
-    vi.setSystemTime(Date.now() + 16_000)
+    await waitFor(() => expect(childFolderCalls).toBe(1))
+    expect(screen.getByRole('button', { name: 'Share report.txt' })).toBeTruthy()
+    expect(screen.getByRole('button', { name: 'Rename report.txt' })).toBeTruthy()
+    expect(screen.getByRole('button', { name: 'Share Child folder' })).toBeTruthy()
+    expect(screen.getByRole('button', { name: 'Rename Child folder' })).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: 'Options for Child folder' }))
+    expectFolderRowMutationMenu('Child folder', true)
+    const reportKey = desktopQueryKeys.gfsAffordances(':user-1:team-1', 'child-report', 'main', 0)
+    const folderKey = desktopQueryKeys.gfsAffordances(':user-1:team-1', 'child-folder', 'main', 0)
 
     await act(async () => {
       fireEvent.click(screen.getByRole('button', { name: 'Options for report.txt' }))
     })
-    await waitFor(() => expect(reportCalls).toBe(2))
     fireEvent.click(
       within(screen.getByRole('menu', { name: 'Actions for report.txt' })).getByRole('menuitem', {
         name: 'Delete',
       })
     )
-    expect(
-      client.getQueryState(
-        desktopQueryKeys.gfsAffordances(':user-1:team-1', 'child-report', 'main', 0)
-      )?.fetchStatus
-    ).toBe('fetching')
-    expect(document.querySelector('.ant-modal-title')).toBeNull()
-    expect(deleteResource).not.toHaveBeenCalled()
-    expect(childFolderCalls).toBe(1)
-    expect(within(reportRow!).getByRole('button', { name: 'Share report.txt' })).toBeTruthy()
-    expect(within(reportRow!).getByRole('button', { name: 'Rename report.txt' })).toBeTruthy()
+    const deleteDialog = await screen.findByRole('dialog', { name: 'Delete report.txt?' })
 
     await act(async () => {
-      resolveReportRefresh(fullAccess)
-      await pendingReportRefresh
+      await client.invalidateQueries({ exact: true, queryKey: reportKey, refetchType: 'none' })
+      await client.invalidateQueries({ exact: true, queryKey: folderKey, refetchType: 'none' })
     })
-    await waitFor(() =>
-      expect(document.querySelector('.ant-modal-title')?.textContent).toBe('Delete report.txt?')
-    )
+    expect(client.getQueryState(reportKey)?.isInvalidated).toBe(true)
+    expect(reportCalls).toBe(1)
+    expect(childFolderCalls).toBe(1)
+    expect(screen.getByRole('button', { name: 'Share report.txt' })).toBeTruthy()
+    expect(screen.getByRole('button', { name: 'Rename report.txt' })).toBeTruthy()
+    expect(screen.getByRole('button', { name: 'Share Child folder' })).toBeTruthy()
+    expect(screen.getByRole('button', { name: 'Rename Child folder' })).toBeTruthy()
+    expectFolderRowMutationMenu('Child folder', true)
+    await act(async () => {
+      fireEvent.click(within(deleteDialog).getByRole('button', { name: 'Delete' }))
+    })
     expect(deleteResource).not.toHaveBeenCalled()
+
+    await act(async () => {
+      void client.invalidateQueries({ exact: true, queryKey: reportKey, refetchType: 'active' })
+      void client.invalidateQueries({ exact: true, queryKey: folderKey, refetchType: 'active' })
+    })
+    await waitFor(() => expect(reportCalls).toBe(2))
+    await waitFor(() => expect(childFolderCalls).toBe(2))
+    await waitFor(() => {
+      expect(client.getQueryState(reportKey)?.fetchStatus).toBe('fetching')
+      expect(client.getQueryState(folderKey)?.fetchStatus).toBe('fetching')
+      expect(screen.queryByText('Checking permissions for report.txt…')).toBeNull()
+      expect(screen.queryByText('Checking permissions for Child folder…')).toBeNull()
+      expect(document.querySelector('.da-gfs-drive__grid .da-permission-status-slot')).toBeNull()
+    })
+    expectFolderRowMutationMenu('Child folder', true)
+
+    await act(async () => {
+      rejectReportRefresh(new Error('429 Too Many Requests'))
+      rejectFolderRefresh(new Error('429 Too Many Requests'))
+      await Promise.resolve()
+    })
+    await waitFor(() => {
+      expect(
+        screen.getByText(/Could not verify permissions for report\.txt.*Too many file requests/i)
+      ).toBeTruthy()
+      expect(
+        screen.getByText(/Could not verify permissions for Child folder.*Too many file requests/i)
+      ).toBeTruthy()
+    })
+    expect(screen.getByRole('button', { name: 'Share report.txt' })).toBeTruthy()
+    expect(screen.getByRole('button', { name: 'Rename report.txt' })).toBeTruthy()
+    expectFolderRowMutationMenu('Child folder', true)
+    for (const queryKey of [reportKey, folderKey]) {
+      await act(async () => {
+        void client.invalidateQueries({ exact: true, queryKey, refetchType: 'active' })
+      })
+    }
+    await waitFor(() => expect(reportCalls).toBe(3))
+    await waitFor(() => expect(childFolderCalls).toBe(3))
+    expect(await screen.findByRole('button', { name: 'Share report.txt' })).toBeTruthy()
+    expect(screen.getByRole('button', { name: 'Rename report.txt' })).toBeTruthy()
+    expect(screen.getByRole('button', { name: 'Share Child folder' })).toBeTruthy()
+    expect(screen.getByRole('button', { name: 'Rename Child folder' })).toBeTruthy()
+    expectFolderRowMutationMenu('Child folder', true)
     expect(renameResource).not.toHaveBeenCalled()
     expect(createFolder).not.toHaveBeenCalled()
     expect(createFileFromPath).not.toHaveBeenCalled()
@@ -717,51 +762,70 @@ describe('FilesPage seed → onLocationChange round-trip (mini-spec 06 §3)', ()
       },
     })
 
-    const { client, container } = renderHarness({ pendingGfsUri: null })
-    const actionButton = (label: string) =>
-      container.querySelector<HTMLButtonElement>(`button[aria-label="${label}"]`)
-    await waitFor(() => expect(actionButton('Share shared.txt')).toBeTruthy())
+    const { client } = renderHarness({ pendingGfsUri: null })
+    await screen.findByText('shared.txt')
     await waitFor(() => expect(listCalls).toBe(1))
-    expect(actionButton('Share shared.txt')).toBeTruthy()
-    expect(actionButton('Rename shared.txt')).toBeTruthy()
-    expect(actionButton('Share Shared folder')).toBeTruthy()
-    expect(actionButton('Rename Shared folder')).toBeTruthy()
+    expect(screen.getByRole('button', { name: 'Share shared.txt' })).toBeTruthy()
+    expect(screen.getByRole('button', { name: 'Rename shared.txt' })).toBeTruthy()
+    expect(screen.getByRole('button', { name: 'Share Shared folder' })).toBeTruthy()
+    expect(screen.getByRole('button', { name: 'Rename Shared folder' })).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: 'Options for Shared folder' }))
+    expectFolderRowMutationMenu('Shared folder', true)
     const accessibleKey = desktopQueryKeys.gfsAccessible(':user-1:team-1', 'main', 0)
     const cachedPage = client.getQueryData(accessibleKey)
     expect(cachedPage).toBeDefined()
 
-    const refreshPromise = client.invalidateQueries({
-      exact: true,
-      queryKey: accessibleKey,
-      refetchType: 'active',
+    await act(async () => {
+      await client.invalidateQueries({
+        exact: true,
+        queryKey: accessibleKey,
+        refetchType: 'none',
+      })
+    })
+    expect(client.getQueryState(accessibleKey)?.isInvalidated).toBe(true)
+    expect(listCalls).toBe(1)
+    expect(screen.getByRole('button', { name: 'Share shared.txt' })).toBeTruthy()
+    expect(screen.getByRole('button', { name: 'Rename shared.txt' })).toBeTruthy()
+    expect(screen.getByRole('button', { name: 'Share Shared folder' })).toBeTruthy()
+    expect(screen.getByRole('button', { name: 'Rename Shared folder' })).toBeTruthy()
+    expectFolderRowMutationMenu('Shared folder', true)
+
+    await act(async () => {
+      void client.invalidateQueries({
+        exact: true,
+        queryKey: accessibleKey,
+        refetchType: 'active',
+      })
     })
     await waitFor(() => expect(listCalls).toBe(2))
-    expect(client.getQueryData(accessibleKey)).toEqual(cachedPage)
-    expect(actionButton('Share shared.txt')).toBeTruthy()
-    expect(actionButton('Rename shared.txt')).toBeTruthy()
-    expect(actionButton('Share Shared folder')).toBeTruthy()
-    expect(actionButton('Rename Shared folder')).toBeTruthy()
+    await waitFor(() => {
+      expect(screen.queryByText('Checking permissions for shared.txt…')).toBeNull()
+      expect(screen.queryByText('Checking permissions for Shared folder…')).toBeNull()
+    })
+    expectFolderRowMutationMenu('Shared folder', true)
+    await act(async () => {
+      rejectRefresh(new Error('429 Too Many Requests'))
+      await Promise.resolve()
+    })
+    await waitFor(() => expect(listCalls).toBe(2))
+    await screen.findByText(/Too many file requests/i)
+    expect(screen.getByRole('button', { name: 'Share shared.txt' })).toBeTruthy()
+    expect(screen.getByRole('button', { name: 'Rename shared.txt' })).toBeTruthy()
+    expectFolderRowMutationMenu('Shared folder', true)
 
-    rejectRefresh(new Error('429 Too Many Requests'))
-    await pendingRefresh.catch(() => undefined)
-    await refreshPromise
-    await waitFor(() => expect(client.getQueryState(accessibleKey)?.status).toBe('error'))
-    expect(container.textContent).toContain('Too many file requests')
-    expect(actionButton('Share shared.txt')).toBeTruthy()
-    expect(actionButton('Rename shared.txt')).toBeTruthy()
-
-    const retryPromise = client.invalidateQueries({
-      exact: true,
-      queryKey: accessibleKey,
-      refetchType: 'active',
+    await act(async () => {
+      void client.invalidateQueries({
+        exact: true,
+        queryKey: accessibleKey,
+        refetchType: 'active',
+      })
     })
     await waitFor(() => expect(listCalls).toBe(3))
-    await retryPromise
-    expect(actionButton('Share shared.txt')).toBeTruthy()
-    expect(actionButton('Rename shared.txt')).toBeTruthy()
-    expect(actionButton('Share Shared folder')).toBeTruthy()
-    expect(actionButton('Rename Shared folder')).toBeTruthy()
-    expect(container.textContent).not.toContain('Too many file requests')
+    expect(await screen.findByRole('button', { name: 'Share shared.txt' })).toBeTruthy()
+    expect(screen.getByRole('button', { name: 'Rename shared.txt' })).toBeTruthy()
+    expect(screen.getByRole('button', { name: 'Share Shared folder' })).toBeTruthy()
+    expect(screen.getByRole('button', { name: 'Rename Shared folder' })).toBeTruthy()
+    expectFolderRowMutationMenu('Shared folder', true)
     expect(renameResource).not.toHaveBeenCalled()
     expect(deleteResource).not.toHaveBeenCalled()
     expect(createFolder).not.toHaveBeenCalled()
@@ -839,9 +903,14 @@ describe('FilesPage seed → onLocationChange round-trip (mini-spec 06 §3)', ()
     expect(screen.getByRole('menuitem', { name: 'New folder' })).toBeTruthy()
     expect(screen.getByRole('menuitem', { name: 'Upload file' })).toBeTruthy()
     expect(screen.getByRole('menuitem', { name: 'Delete' })).toBeTruthy()
-    const folderShareOptions = within(await openShareSubmenu('Reports'))
+    fireEvent.click(folderActions.getByRole('menuitem', { name: 'Share' }))
+    const folderShareOptions = within(
+      screen.getByRole('menu', { name: 'Share options for Reports' })
+    )
     expect(folderShareOptions.getByRole('menuitem', { name: 'Share' })).toBeTruthy()
-    expect(screen.getByText('Checking permissions for Reports…')).toBeTruthy()
+    const status = screen.getByRole('status', { name: 'Checking permissions for Reports' })
+    expect(status.closest('.da-permission-status-slot')).toBeTruthy()
+    expect(screen.queryByText('Checking permissions for Reports…')).toBeNull()
 
     await act(async () => {
       rejectRefresh(new Error(rateLimitMessage))
@@ -945,9 +1014,18 @@ describe('FilesPage seed → onLocationChange round-trip (mini-spec 06 §3)', ()
     if (!screen.queryByRole('menu', { name: 'Actions for notes.bin' })) {
       fireEvent.click(screen.getByRole('button', { name: 'Options for notes.bin' }))
     }
-    const fileShareOptions = within(await openShareSubmenu('notes.bin'))
+    fireEvent.click(
+      within(screen.getByRole('menu', { name: 'Actions for notes.bin' })).getByRole('menuitem', {
+        name: 'Share',
+      })
+    )
+    const fileShareOptions = within(
+      screen.getByRole('menu', { name: 'Share options for notes.bin' })
+    )
     expect(fileShareOptions.getByRole('menuitem', { name: 'Share' })).toBeTruthy()
-    expect(screen.getByText('Checking permissions for notes.bin…')).toBeTruthy()
+    const status = screen.getByRole('status', { name: 'Checking permissions for notes.bin' })
+    expect(status.closest('.da-permission-status-slot')).toBeTruthy()
+    expect(screen.queryByText('Checking permissions for notes.bin…')).toBeNull()
 
     await act(async () => {
       rejectRefresh(new Error(rateLimitMessage))
@@ -1468,7 +1546,7 @@ describe('FilesPage seed → onLocationChange round-trip (mini-spec 06 §3)', ()
       rerender(
         <AuthContext.Provider value={authValue()}>
           <QueryClientProvider client={client}>
-            <FilesTabHarness remoteGfsChangeEpoch={1} />
+            <FilesTabHarness currentFolderChange={1} />
           </QueryClientProvider>
         </AuthContext.Provider>
       )
@@ -1542,7 +1620,7 @@ describe('FilesPage seed → onLocationChange round-trip (mini-spec 06 §3)', ()
       rerender(
         <AuthContext.Provider value={authValue()}>
           <QueryClientProvider client={client}>
-            <FilesTabHarness remoteGfsChangeEpoch={1} />
+            <FilesTabHarness currentFolderChange={1} />
           </QueryClientProvider>
         </AuthContext.Provider>
       )
@@ -1630,13 +1708,12 @@ describe('FilesPage seed → onLocationChange round-trip (mini-spec 06 §3)', ()
     const picker = within(dialog).getByRole('combobox', {
       name: 'Add people, teams, or agents',
     })
-    fireEvent.mouseDown(picker)
-    await clickAntdSelectOption(/Team Two/)
-    const accessRolePicker = within(dialog).getByRole('combobox', {
-      name: 'Access role for selected recipients',
-    })
-    fireEvent.mouseDown(accessRolePicker)
-    await clickAntdSelectOption('Editor')
+    fireEvent.focus(picker)
+    fireEvent.click(await within(dialog).findByRole('option', { name: /Team Two/ }))
+    fireEvent.click(
+      within(dialog).getByRole('button', { name: 'Access role for selected recipients' })
+    )
+    fireEvent.click(within(dialog).getByRole('option', { name: 'Editor' }))
 
     deferNextFileCheck = true
     void client.invalidateQueries({
@@ -1648,9 +1725,8 @@ describe('FilesPage seed → onLocationChange round-trip (mini-spec 06 §3)', ()
     const recipientRetained = Boolean(within(dialog).queryByText('Team Two'))
     const roleRetained =
       within(dialog)
-        .getByRole('combobox', { name: 'Access role for selected recipients' })
-        .closest('.ant-select')
-        ?.querySelector('.ant-select-content')?.textContent === 'Editor'
+        .queryByRole('button', { name: 'Access role for selected recipients' })
+        ?.textContent?.includes('Editor') ?? false
     const checkingVisible = Boolean(within(dialog).queryByRole('status'))
     const shareDisabled = within(dialog)
       .queryByRole('button', { name: 'Share' })
@@ -1669,10 +1745,9 @@ describe('FilesPage seed → onLocationChange round-trip (mini-spec 06 §3)', ()
     expect(within(dialog).getByText('Team Two')).toBeTruthy()
     expect(
       within(dialog)
-        .getByRole('combobox', { name: 'Access role for selected recipients' })
-        .closest('.ant-select')
-        ?.querySelector('.ant-select-content')?.textContent
-    ).toBe('Editor')
+        .getByRole('button', { name: 'Access role for selected recipients' })
+        .textContent?.includes('Editor')
+    ).toBe(true)
 
     const readOnly = delegationAffordances(new Set(['read']), false)
     finishFileCheck = undefined
@@ -1691,11 +1766,8 @@ describe('FilesPage seed → onLocationChange round-trip (mini-spec 06 §3)', ()
     )
     expect(within(dialog).queryByText('Team Two')).toBeNull()
     expect(
-      within(dialog)
-        .queryByRole('combobox', { name: 'Access role for selected recipients' })
-        ?.closest('.ant-select')
-        ?.querySelector('.ant-select-content')
-    ).toBeFalsy()
+      within(dialog).queryByRole('button', { name: 'Access role for selected recipients' })
+    ).toBeNull()
     expect(within(dialog).getByText('Read-only access')).toBeTruthy()
   })
 })

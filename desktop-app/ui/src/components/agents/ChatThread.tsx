@@ -1,45 +1,31 @@
 import {
   Fragment,
   type ReactElement,
+  type MouseEvent as ReactMouseEvent,
   useCallback,
   useEffect,
   useMemo,
   useRef,
   useState,
 } from 'react'
-import { Bubble, Conversations } from '@ant-design/x'
 import {
   type QueuedChatDelete,
   useAgentChatActionsContext,
 } from '@contexts/AgentChatActionsContext'
 import { useChatComposerStateContext } from '@contexts/ChatComposerStateContext'
+import { useChatLinkActivation } from '@contexts/ChatLinkActivationContext'
 import { useChatListContext } from '@contexts/ChatListContext'
 import { useChatThreadStateContext } from '@contexts/ChatThreadStateContext'
 import { useMcpRuntimeContext } from '@contexts/McpRuntimeContext'
 import { useNavigationContext } from '@contexts/NavigationContext'
 import { useNotificationsContext } from '@contexts/NotificationsContext'
-import {
-  Alert,
-  Button,
-  Collapse,
-  Dropdown,
-  Flex,
-  Input,
-  type InputRef,
-  Modal,
-  Skeleton,
-  Typography,
-} from 'antd'
+import { Button, IconButton, MenuItem } from '@components/Common'
+import { ConfirmDialog } from '@components/ConfirmDialog'
 import { GfsFileIcon } from '@components/GfsFileIcon'
 import { GfsImagePreview } from '@components/GfsImagePreview'
 import { MessageArtifactActions } from '@components/MessageArtifactActions'
 import { SecureHtmlPreview } from '@components/SecureHtmlPreview'
-import {
-  IconConnectors,
-  IconContexts,
-  IconMoreVertical,
-  IconWorkflows,
-} from '@components/SidebarNav/icons'
+import { IconConnectors, IconContexts, IconWorkflows } from '@components/SidebarNav/icons'
 import { WorkflowRunArtifactActions } from '@components/WorkflowRunArtifactActions'
 import {
   AGENT_ERROR_CODE_LABELS,
@@ -156,9 +142,11 @@ function extractWorkflowArtifactScopeFromProgress(
 }
 
 function getChatMessageAttachmentIcon(attachment: ChatMessageAttachment) {
-  if (attachment.type === 'plugin') return <IconWorkflows aria-hidden="true" />
-  if (attachment.type === 'connector') return <IconConnectors aria-hidden="true" />
-  if (attachment.type === 'agent_file') return <IconContexts aria-hidden="true" />
+  if (attachment.type === 'plugin') return <IconWorkflows />
+  if (attachment.type === 'connector') return <IconConnectors />
+  if (attachment.type === 'agent_file' || attachment.type === 'global_folder') {
+    return <IconContexts />
+  }
   return <GfsFileIcon name={attachment.filename || attachment.label} />
 }
 
@@ -245,26 +233,24 @@ function MessageAttachmentList({ attachments }: { attachments: ChatMessageAttach
             title={typeLabel}
           >
             {previewable ? (
-              <Button
-                htmlType="button"
-                type="link"
-                size="small"
+              <button
+                type="button"
                 className="message-attachment-preview-trigger"
                 onClick={() => setPreviewAttachmentId(attachment.id)}
                 title={typeLabel}
               >
                 {chipBody}
-              </Button>
+              </button>
             ) : (
               chipBody
             )}
             {downloadable ? (
               <Button
-                htmlType="button"
                 className="message-attachment-download-button"
+                color="neutral"
                 onClick={() => downloadResponseFileAttachment(attachment)}
-                size="small"
-                type="text"
+                size="xs"
+                variant="text"
               >
                 Download
               </Button>
@@ -298,6 +284,21 @@ export function ChatThread({
 }: ChatThreadProps) {
   const { selectedAgent, handleSelectChatAgent: onStartNewChat } = useNavigationContext()
   const { decideApproval, pushToast } = useNotificationsContext()
+  const activateChatLink = useChatLinkActivation()
+  const handleAssistantMarkdownClick = useCallback(
+    (event: ReactMouseEvent<HTMLDivElement>) => {
+      // React already retargets a click on a Text node to its parent element.
+      const anchor = (event.target as Element).closest('a')
+      if (!anchor || !event.currentTarget.contains(anchor)) return
+      // Any default navigation of the main document reloads the app and drops every tab.
+      event.preventDefault()
+      // The second click of a double click would open the external target again.
+      // Keyboard activation (Enter) dispatches a click with detail 0.
+      if (event.detail > 1) return
+      void activateChatLink(anchor.getAttribute('href') ?? '')
+    },
+    [activateChatLink]
+  )
   const {
     composerImageAttachments,
     composerReferenceAttachments,
@@ -339,7 +340,7 @@ export function ChatThread({
 
   const [copiedMessageKey, setCopiedMessageKey] = useState<string | null>(null)
   const [showAllSessions, setShowAllSessions] = useState(false)
-  const [openSessionActionId, setOpenSessionActionId] = useState<string | null>(null)
+  const [sessionMenuChatId, setSessionMenuChatId] = useState<string | null>(null)
   const [renamingSessionId, setRenamingSessionId] = useState<string | null>(null)
   const [sessionRenameValue, setSessionRenameValue] = useState('')
   const [pendingDeleteSession, setPendingDeleteSession] = useState<{
@@ -348,7 +349,8 @@ export function ChatThread({
     title: string
     deletion: QueuedChatDelete
   } | null>(null)
-  const sessionRenameInputRef = useRef<InputRef | null>(null)
+  const dedicatedSessionsRef = useRef<HTMLDivElement | null>(null)
+  const sessionRenameInputRef = useRef<HTMLInputElement | null>(null)
   const chatThreadRef = useRef<HTMLDivElement | null>(null)
   const sessionRenameClosedRef = useRef(false)
   const chatListRef = useRef(chatList)
@@ -440,25 +442,46 @@ export function ChatThread({
     ) {
       setShowAllSessions(false)
     }
+    if (sessionMenuChatId && !chatList.some(chat => chat.id === sessionMenuChatId)) {
+      setSessionMenuChatId(null)
+    }
     if (renamingSessionId && !chatList.some(chat => chat.id === renamingSessionId)) {
       setRenamingSessionId(null)
       setSessionRenameValue('')
     }
-    if (openSessionActionId && !chatList.some(chat => chat.id === openSessionActionId)) {
-      setOpenSessionActionId(null)
-    }
   }, [
     chatList,
     chatListHasMoreRemoteSessions,
-    openSessionActionId,
     renamingSessionId,
+    sessionMenuChatId,
     showAllSessions,
   ])
+
+  useEffect(() => {
+    if (!sessionMenuChatId) return
+    const handleOutside = (event: MouseEvent) => {
+      const target = event.target as Node
+      if (dedicatedSessionsRef.current?.contains(target)) return
+      setSessionMenuChatId(null)
+    }
+    const handleEscape = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setSessionMenuChatId(null)
+      }
+    }
+    window.addEventListener('mousedown', handleOutside)
+    window.addEventListener('keydown', handleEscape)
+    return () => {
+      window.removeEventListener('mousedown', handleOutside)
+      window.removeEventListener('keydown', handleEscape)
+    }
+  }, [sessionMenuChatId])
 
   const startSessionRename = useCallback((chatId: string, currentTitle: string) => {
     sessionRenameClosedRef.current = false
     setRenamingSessionId(chatId)
     setSessionRenameValue(currentTitle)
+    setSessionMenuChatId(null)
   }, [])
 
   const cancelSessionRename = useCallback(() => {
@@ -482,6 +505,7 @@ export function ChatThread({
 
   const deleteSession = useCallback(
     async (chatId: string, chatTitle: string) => {
+      setSessionMenuChatId(null)
       if (!selectedAgent) return
       try {
         const deletion = await captureChatDeleteFence(selectedAgent)
@@ -601,7 +625,7 @@ export function ChatThread({
               ? () => {
                   // Surface (c), §4.7.4: the in-chat gate funnels through the
                   // central decider (optimistic FSM dispatch + RPC + resolve/toast).
-                  void decideApproval({
+                  return decideApproval({
                     agentRef: selectedAgent,
                     chatId: activeChatId,
                     taskId: taskId!,
@@ -612,10 +636,47 @@ export function ChatThread({
                 }
               : undefined
           }
+          onAlwaysApprove={
+            // The host may refuse to allowlist this call (`alwaysApproveAllowed: false`).
+            // A shell card replaces Always with the shell actions below.
+            canAct &&
+            si &&
+            !si.shellCard &&
+            si.alwaysApproveAllowed !== false &&
+            selectedAgent &&
+            activeChatId
+              ? () => {
+                  return decideApproval({
+                    agentRef: selectedAgent,
+                    chatId: activeChatId,
+                    taskId: taskId!,
+                    requestId: si.requestId,
+                    decision: 'approve',
+                    alwaysApprove: true,
+                    source: 'in_chat',
+                  })
+                }
+              : undefined
+          }
+          onShellAction={
+            canAct && si?.shellCard && selectedAgent && activeChatId
+              ? action => {
+                  return decideApproval({
+                    agentRef: selectedAgent,
+                    chatId: activeChatId,
+                    taskId: taskId!,
+                    requestId: si.requestId,
+                    decision: 'approve',
+                    shellAction: action,
+                    source: 'in_chat',
+                  })
+                }
+              : undefined
+          }
           onDeny={
             canAct && si && selectedAgent && activeChatId
               ? () => {
-                  void decideApproval({
+                  return decideApproval({
                     agentRef: selectedAgent,
                     chatId: activeChatId,
                     taskId: taskId!,
@@ -716,11 +777,10 @@ export function ChatThread({
       {activeChatId && hasOlderMessages && (
         <div className="chat-history-page-control">
           <Button
-            htmlType="button"
-            size="small"
+            type="button"
+            variant="outline"
+            size="sm"
             disabled={olderMessagesLoading}
-            loading={olderMessagesLoading}
-            type="default"
             onClick={() => void handleLoadOlderMessages()}
           >
             {olderMessagesLoading ? 'Loading older messages…' : 'Load older messages'}
@@ -794,10 +854,7 @@ export function ChatThread({
                             null)
                           : null
                       return (
-                        <Flex
-                          component="article"
-                          vertical
-                          align={message.role === 'user' ? 'flex-end' : 'flex-start'}
+                        <article
                           key={message.messageKey}
                           id={chatMessageDomId(message.id)}
                           data-chat-message-id={message.id}
@@ -808,197 +865,161 @@ export function ChatThread({
                                 ? 'user-message'
                                 : undefined
                           }
-                          className="chat-message-entry"
+                          className={`chat-bubble ${message.role}${message.isError ? ' chat-bubble--error' : ''}${
+                            htmlPreview || hasHtmlArtifactMention ? ' chat-bubble--wide' : ''
+                          }`}
                         >
-                          <Bubble
-                            placement={message.role === 'user' ? 'end' : 'start'}
-                            variant={message.isError ? 'borderless' : 'filled'}
-                            rootClassName={`chat-message-bubble chat-message-bubble--${message.role}${
-                              htmlPreview || hasHtmlArtifactMention
-                                ? ' chat-message-bubble--wide'
-                                : ''
-                            }`}
-                            content={
-                              <>
-                                {message.isError ? (
-                                  <Alert
-                                    type="error"
-                                    showIcon
-                                    title={
-                                      <>
-                                        {AGENT_ERROR_CODE_LABELS[message.errorCode ?? ''] ??
-                                          'Error'}
-                                        {message.errorProvider
-                                          ? ` · ${message.errorProvider.toUpperCase()}`
-                                          : ''}
-                                      </>
-                                    }
-                                    description={
-                                      <>
-                                        <div className="error-bubble-message">
-                                          {localSearchQuery ? (
-                                            <ChatMarkdownContent
-                                              model={semanticModel}
-                                              query={localSearchQuery}
-                                              activeOccurrence={activeSearchOccurrence}
-                                            />
-                                          ) : message.content.length <= 180 ? (
-                                            message.content
-                                          ) : (
-                                            `${message.content.slice(0, 177)}...`
-                                          )}
-                                        </div>
-                                        <Collapse
-                                          className="error-bubble-details"
-                                          size="small"
-                                          items={[
-                                            {
-                                              key: 'details',
-                                              label: 'Details',
-                                              forceRender: true,
-                                              children: (
-                                                <pre className="error-bubble-details-text">
-                                                  {message.content}
-                                                </pre>
-                                              ),
-                                            },
-                                          ]}
-                                        />
-                                      </>
-                                    }
+                          {message.isError ? (
+                            <div className="error-bubble-content">
+                              <div className="error-bubble-icon">✕</div>
+                              <div className="error-bubble-body">
+                                <div className="error-bubble-label">
+                                  {AGENT_ERROR_CODE_LABELS[message.errorCode ?? ''] ?? 'Error'}
+                                  {message.errorProvider
+                                    ? ` · ${message.errorProvider.toUpperCase()}`
+                                    : ''}
+                                </div>
+                                <div className="error-bubble-message">
+                                  {localSearchQuery ? (
+                                    <ChatMarkdownContent
+                                      model={semanticModel}
+                                      query={localSearchQuery}
+                                      activeOccurrence={activeSearchOccurrence}
+                                    />
+                                  ) : message.content.length <= 180 ? (
+                                    message.content
+                                  ) : (
+                                    `${message.content.slice(0, 177)}...`
+                                  )}
+                                </div>
+                                <details className="error-bubble-details">
+                                  <summary>Details</summary>
+                                  <pre className="error-bubble-details-text">{message.content}</pre>
+                                </details>
+                              </div>
+                            </div>
+                          ) : (
+                            <>
+                              {htmlPreview && (
+                                <SecureHtmlPreview
+                                  html={htmlPreview}
+                                  previewId={message.messageKey}
+                                  title="HTML visualization"
+                                  maxBytes={HTML_PREVIEW_INLINE_MAX_BYTES}
+                                />
+                              )}
+                              {isJson ? (
+                                <pre className="message-block json-content">
+                                  <ChatMarkdownContent
+                                    model={semanticModel}
+                                    query={localSearchQuery}
+                                    activeOccurrence={activeSearchOccurrence}
                                   />
-                                ) : (
-                                  <>
-                                    {htmlPreview && (
-                                      <SecureHtmlPreview
-                                        html={htmlPreview}
-                                        previewId={message.messageKey}
-                                        title="HTML visualization"
-                                        maxBytes={HTML_PREVIEW_INLINE_MAX_BYTES}
-                                      />
-                                    )}
-                                    {isJson ? (
-                                      <pre className="message-block json-content">
-                                        <ChatMarkdownContent
-                                          model={semanticModel}
-                                          query={localSearchQuery}
-                                          activeOccurrence={activeSearchOccurrence}
-                                        />
-                                      </pre>
-                                    ) : message.role === 'assistant' ? (
-                                      <div className="message-block markdown-content">
-                                        <ChatMarkdownContent
-                                          model={semanticModel}
-                                          query={localSearchQuery}
-                                          activeOccurrence={activeSearchOccurrence}
-                                        />
-                                        {selectedAgent && !hasResponseFileAttachment && (
-                                          <MessageArtifactActions
-                                            hostRef={selectedAgent}
-                                            content={displayContent}
-                                          />
-                                        )}
-                                        {workflowArtifactScopeForAssistant ? (
-                                          <WorkflowRunArtifactActions
-                                            workflow={workflowArtifactScopeForAssistant}
-                                          />
-                                        ) : null}
-                                      </div>
-                                    ) : displayContent ? (
-                                      <p className="message-block">
-                                        <ChatMarkdownContent
-                                          model={semanticModel}
-                                          query={localSearchQuery}
-                                          activeOccurrence={activeSearchOccurrence}
-                                        />
-                                      </p>
-                                    ) : null}
-                                  </>
-                                )}
-                                <MessageAttachmentList attachments={displayAttachments} />
-                                {isLastAssistantMessage &&
-                                  prevGroup?.role === 'user' &&
-                                  (() => {
-                                    // Prefer the live progress (keyed by the user message);
-                                    // fall back to the assistant's persisted toolSteps after
-                                    // a reload, when the live map is empty (#582).
-                                    const liveNodes = prevGroup.items
-                                      .map(msg => renderProgressStepper(msg, 'completed'))
-                                      .filter((node): node is ReactElement => node != null)
-                                    if (liveNodes.length > 0) return liveNodes
-                                    return renderHydratedToolSteps(message)
-                                  })()}
-                              </>
-                            }
-                            footer={
-                              showMetaRow ? (
-                                <footer
-                                  className={`chat-message-meta-row ${metaRowRoleClass}`.trim()}
-                                >
-                                  <div className="chat-message-meta-main">
-                                    <span className="chat-time-label">
-                                      {formatChatTimestamp(message.timestamp || Date.now())}
-                                    </span>
-                                    {message.role === 'assistant' && message.tokens && (
-                                      <MessageTokens tokens={message.tokens} />
-                                    )}
+                                </pre>
+                              ) : message.role === 'assistant' ? (
+                                <div className="message-block markdown-content">
+                                  <div
+                                    className="chat-md-root"
+                                    onClick={handleAssistantMarkdownClick}
+                                  >
+                                    <ChatMarkdownContent
+                                      model={semanticModel}
+                                      query={localSearchQuery}
+                                      activeOccurrence={activeSearchOccurrence}
+                                    />
                                   </div>
-                                  {resendSource ? (
-                                    <Button
-                                      htmlType="button"
-                                      type="text"
-                                      size="small"
-                                      shape="circle"
-                                      className="message-resend-button message-copy-button message-copy-button--inline"
-                                      onClick={() => handleResendMessage(resendSource)}
-                                      aria-label={
-                                        message.role === 'user' ? 'Resend message' : 'Resend prompt'
-                                      }
-                                      title={
-                                        message.role === 'user' ? 'Resend message' : 'Resend prompt'
-                                      }
-                                      icon={
-                                        <svg viewBox="0 0 24 24" aria-hidden="true">
-                                          <path fill="none" d="M0 0h24v24H0V0z" />
-                                          <path d="M2.01 21 23 12 2.01 3 2 10l15 2-15 2z" />
-                                        </svg>
-                                      }
+                                  {selectedAgent && !hasResponseFileAttachment && (
+                                    <MessageArtifactActions
+                                      hostRef={selectedAgent}
+                                      content={displayContent}
+                                    />
+                                  )}
+                                  {workflowArtifactScopeForAssistant ? (
+                                    <WorkflowRunArtifactActions
+                                      workflow={workflowArtifactScopeForAssistant}
                                     />
                                   ) : null}
-                                  <Button
-                                    htmlType="button"
-                                    type="text"
-                                    size="small"
-                                    shape="circle"
-                                    className={`message-copy-button message-copy-button--inline${
-                                      copiedMessageKey === message.messageKey ? ' copied' : ''
-                                    }`}
-                                    onClick={() =>
-                                      void handleCopyMessage(message.messageKey, copyContent)
-                                    }
-                                    aria-label={
-                                      copiedMessageKey === message.messageKey
-                                        ? 'Copied'
-                                        : 'Copy text'
-                                    }
-                                    title={
-                                      copiedMessageKey === message.messageKey
-                                        ? 'Copied!'
-                                        : 'Copy text'
-                                    }
-                                    icon={
-                                      <svg viewBox="0 0 24 24" aria-hidden="true">
-                                        <path fill="none" d="M0 0h24v24H0V0z" />
-                                        <path d="M16 1H4c-1.1 0-2 .9-2 2v14h2V3h12V1zm3 4H8c-1.1 0-2 .9-2 2v14c0 1.1.9 2 2 2h11c1.1 0 2-.9 2-2V7c0-1.1-.9-2-2-2zm0 16H8V7h11v14z" />
-                                      </svg>
-                                    }
+                                </div>
+                              ) : displayContent ? (
+                                <p className="message-block">
+                                  <ChatMarkdownContent
+                                    model={semanticModel}
+                                    query={localSearchQuery}
+                                    activeOccurrence={activeSearchOccurrence}
                                   />
-                                </footer>
-                              ) : null
-                            }
-                            footerPlacement="outer-start"
-                          />
-                        </Flex>
+                                </p>
+                              ) : null}
+                            </>
+                          )}
+                          <MessageAttachmentList attachments={displayAttachments} />
+                          {isLastAssistantMessage &&
+                            prevGroup?.role === 'user' &&
+                            (() => {
+                              // Prefer the live progress (keyed by the user message);
+                              // fall back to the assistant's persisted toolSteps after
+                              // a reload, when the live map is empty (#582).
+                              const liveNodes = prevGroup.items
+                                .map(msg => renderProgressStepper(msg, 'completed'))
+                                .filter((node): node is ReactElement => node != null)
+                              if (liveNodes.length > 0) return liveNodes
+                              return renderHydratedToolSteps(message)
+                            })()}
+                          {showMetaRow && (
+                            <footer className={`chat-message-meta-row ${metaRowRoleClass}`.trim()}>
+                              <div className="chat-message-meta-main">
+                                <span className="chat-time-label">
+                                  {formatChatTimestamp(message.timestamp || Date.now())}
+                                </span>
+                                {message.role === 'assistant' && message.tokens && (
+                                  <MessageTokens tokens={message.tokens} />
+                                )}
+                              </div>
+                              {resendSource ? (
+                                <IconButton
+                                  className="message-resend-button message-copy-button message-copy-button--inline"
+                                  onClick={() => handleResendMessage(resendSource)}
+                                  aria-label={
+                                    message.role === 'user' ? 'Resend message' : 'Resend prompt'
+                                  }
+                                  label={
+                                    message.role === 'user' ? 'Resend message' : 'Resend prompt'
+                                  }
+                                  size="xs"
+                                  variant="ghost"
+                                >
+                                  <svg viewBox="0 0 24 24" aria-hidden="true">
+                                    <path fill="none" d="M0 0h24v24H0V0z" />
+                                    <path d="M2.01 21 23 12 2.01 3 2 10l15 2-15 2z" />
+                                  </svg>
+                                </IconButton>
+                              ) : null}
+                              <IconButton
+                                className={`message-copy-button message-copy-button--inline${
+                                  copiedMessageKey === message.messageKey ? ' copied' : ''
+                                }`}
+                                onClick={() =>
+                                  void handleCopyMessage(message.messageKey, copyContent)
+                                }
+                                aria-label={
+                                  copiedMessageKey === message.messageKey ? 'Copied' : 'Copy text'
+                                }
+                                label={
+                                  copiedMessageKey === message.messageKey ? 'Copied' : 'Copy text'
+                                }
+                                size="xs"
+                                variant="ghost"
+                              >
+                                <svg viewBox="0 0 24 24" aria-hidden="true">
+                                  <path fill="none" d="M0 0h24v24H0V0z" />
+                                  <path d="M16 1H4c-1.1 0-2 .9-2 2v14h2V3h12V1zm3 4H8c-1.1 0-2 .9-2 2v14c0 1.1.9 2 2 2h11c1.1 0 2-.9 2-2V7c0-1.1-.9-2-2-2zm0 16H8V7h11v14z" />
+                                </svg>
+                                {copiedMessageKey === message.messageKey && (
+                                  <span className="copy-tooltip">Copied!</span>
+                                )}
+                              </IconButton>
+                            </footer>
+                          )}
+                        </article>
                       )
                     })}
                   </section>
@@ -1022,8 +1043,12 @@ export function ChatThread({
         ))}
       {activeChatId && chatMessagesLoading && groupedWithKeys.length === 0 && (
         <section className="chat-group assistant" aria-label="Loading conversation">
-          <div className="chat-bubble assistant chat-loading-bubble" role="status">
-            <Skeleton active title paragraph={{ rows: 2 }} />
+          <div className="chat-bubble assistant chat-loading-bubble">
+            <div className="chat-loading-skeleton">
+              <div className="chat-loading-skeleton-row chat-loading-skeleton-row-title" />
+              <div className="chat-loading-skeleton-row" />
+              <div className="chat-loading-skeleton-row chat-loading-skeleton-row-short" />
+            </div>
           </div>
         </section>
       )}
@@ -1062,156 +1087,158 @@ export function ChatThread({
               No sessions yet. Start a message below to create your first one.
             </p>
           ) : (
-            <div className="agent-dedicated-sessions-list">
-              <Conversations
-                activeKey={activeChatId ?? undefined}
-                className="agent-dedicated-conversations"
-                items={visibleChats.map(chat => {
-                  const isRenaming = renamingSessionId === chat.id
-                  const icon =
-                    chat.title.trim() === '?' ? (
-                      '?'
-                    ) : /html|code|dev/i.test(chat.title) ? (
-                      '</>'
-                    ) : (
-                      <svg viewBox="0 0 24 24" aria-hidden="true">
-                        <path fill="none" d="M0 0h24v24H0V0z" />
-                        <path d="M4 4h16v12H5.17L4 17.17V4m0-2c-1.1 0-1.99.9-1.99 2L2 22l4-4h14c1.1 0 2-.9 2-2V4c0-1.1-.9-2-2-2H4z" />
-                      </svg>
-                    )
-
-                  return {
-                    key: chat.id,
-                    title: chat.title,
-                    className: `agent-dedicated-session-row${openSessionActionId === chat.id ? ' menu-open' : ''}`,
-                    'data-testid': 'agent-chat-row',
-                    'data-agent-ref': selectedAgent ?? undefined,
-                    'data-chat-id': chat.id,
-                    'aria-current': chat.id === activeChatId ? 'true' : undefined,
-                    icon: <span className="agent-dedicated-session-icon">{icon}</span>,
-                    label: isRenaming ? (
-                      <Input
-                        ref={sessionRenameInputRef}
-                        className="agent-dedicated-session-rename-input"
-                        aria-label="Rename session"
-                        value={sessionRenameValue}
-                        onClick={event => event.stopPropagation()}
-                        onChange={event => setSessionRenameValue(event.target.value)}
-                        onKeyDown={event => {
-                          if (event.key === 'Escape') {
-                            event.preventDefault()
-                            cancelSessionRename()
-                          }
-                        }}
-                        onPressEnter={event => {
-                          event.preventDefault()
-                          commitSessionRename()
-                        }}
-                        onBlur={commitSessionRename}
-                        maxLength={100}
-                      />
-                    ) : (
-                      <span className="agent-dedicated-session-main">
+            <div className="agent-dedicated-sessions-list" ref={dedicatedSessionsRef}>
+              {visibleChats.map(chat => {
+                const isMenuOpen = sessionMenuChatId === chat.id
+                const isRenaming = renamingSessionId === chat.id
+                return (
+                  <div
+                    key={chat.id}
+                    data-testid="agent-chat-row"
+                    data-agent-ref={selectedAgent}
+                    data-chat-id={chat.id}
+                    aria-current={chat.id === activeChatId ? 'true' : undefined}
+                    className={`agent-dedicated-session-row${isMenuOpen ? ' menu-open' : ''}`}
+                  >
+                    <span className="agent-dedicated-session-main">
+                      <span className="agent-dedicated-session-icon" aria-hidden="true">
+                        {chat.title.trim() === '?' ? (
+                          '?'
+                        ) : /html|code|dev/i.test(chat.title) ? (
+                          '</>'
+                        ) : (
+                          <svg viewBox="0 0 24 24">
+                            <path fill="none" d="M0 0h24v24H0V0z" />
+                            <path d="M4 4h16v12H5.17L4 17.17V4m0-2c-1.1 0-1.99.9-1.99 2L2 22l4-4h14c1.1 0 2-.9 2-2V4c0-1.1-.9-2-2-2H4z" />
+                          </svg>
+                        )}
+                      </span>
+                      {isRenaming ? (
+                        <input
+                          ref={sessionRenameInputRef}
+                          className="agent-dedicated-session-rename-input"
+                          aria-label="Rename session"
+                          value={sessionRenameValue}
+                          onChange={event => setSessionRenameValue(event.target.value)}
+                          onKeyDown={event => {
+                            if (event.key === 'Enter') {
+                              event.preventDefault()
+                              commitSessionRename()
+                            }
+                            if (event.key === 'Escape') {
+                              event.preventDefault()
+                              cancelSessionRename()
+                            }
+                          }}
+                          onBlur={commitSessionRename}
+                          maxLength={100}
+                        />
+                      ) : (
                         <Button
-                          htmlType="button"
+                          align="start"
                           block
                           className="agent-dedicated-session-title-btn"
-                          type="text"
+                          color="transparent"
+                          onClick={() => onSelectChat(chat.id)}
+                          size="sm"
+                          title={chat.title}
+                          variant="text"
+                        >
+                          <span className="agent-dedicated-session-title">{chat.title}</span>
+                        </Button>
+                      )}
+                    </span>
+                    <span className="agent-dedicated-session-side">
+                      {showAgentLabel && selectedAgent && (
+                        <span className="agent-dedicated-session-agent">{selectedAgent}</span>
+                      )}
+                      <ChatStateBadge
+                        sessionState={sessionStateByChatId[chat.id]}
+                        unreadTerminal={chat.unreadTerminal === true}
+                      />
+                      <span className="agent-dedicated-session-time">
+                        {formatRelativeTime(chat.updatedAt)}
+                      </span>
+                      {!isRenaming && (
+                        <IconButton
+                          className="agent-dedicated-session-menu-btn"
+                          aria-label={`Session actions for ${chat.title}`}
+                          aria-haspopup="true"
+                          aria-expanded={isMenuOpen}
+                          label={`Session actions for ${chat.title}`}
                           onClick={event => {
                             event.stopPropagation()
-                            onSelectChat(chat.id)
+                            setSessionMenuChatId(previous =>
+                              previous === chat.id ? null : chat.id
+                            )
                           }}
-                          title={chat.title}
+                          size="xs"
+                          variant="ghost"
                         >
-                          <Typography.Text className="agent-dedicated-session-title" ellipsis>
-                            {chat.title}
-                          </Typography.Text>
-                        </Button>
-                        <span className="agent-dedicated-session-side">
-                          {showAgentLabel && selectedAgent && (
-                            <span className="agent-dedicated-session-agent">{selectedAgent}</span>
-                          )}
-                          <ChatStateBadge
-                            sessionState={sessionStateByChatId[chat.id]}
-                            unreadTerminal={chat.unreadTerminal === true}
-                          />
-                          <span className="agent-dedicated-session-time">
-                            {formatRelativeTime(chat.updatedAt)}
-                          </span>
-                          {!isRenaming && (
-                            <Dropdown
-                              trigger={['click']}
-                              placement="bottomRight"
-                              open={openSessionActionId === chat.id}
-                              onOpenChange={open => setOpenSessionActionId(open ? chat.id : null)}
-                              menu={{
-                                items: [
-                                  { key: 'rename', label: 'Rename' },
-                                  { key: 'delete', label: 'Delete', danger: true },
-                                ],
-                                onClick: ({ key }) => {
-                                  if (key === 'rename') startSessionRename(chat.id, chat.title)
-                                  if (key === 'delete') void deleteSession(chat.id, chat.title)
-                                },
-                              }}
-                            >
-                              <Button
-                                htmlType="button"
-                                type="text"
-                                size="small"
-                                shape="circle"
-                                className="agent-dedicated-session-menu-btn"
-                                aria-label={`Session actions for ${chat.title}`}
-                                aria-haspopup="menu"
-                                aria-expanded={openSessionActionId === chat.id}
-                                title={`Session actions for ${chat.title}`}
-                                icon={<IconMoreVertical />}
-                                onClick={event => event.stopPropagation()}
-                              />
-                            </Dropdown>
-                          )}
-                        </span>
+                          &#8230;
+                        </IconButton>
+                      )}
+                      <span className="agent-dedicated-session-chevron" aria-hidden="true">
+                        ›
                       </span>
-                    ),
-                  }
-                })}
-                onActiveChange={chatId => {
-                  if (chatId) onSelectChat(chatId)
-                }}
-              />
+                    </span>
+                    {isMenuOpen && !isRenaming && (
+                      <div
+                        className="agent-dedicated-session-menu"
+                        role="group"
+                        aria-label={`Session actions for ${chat.title}`}
+                      >
+                        <MenuItem
+                          className="agent-dedicated-session-menu-item"
+                          onClick={() => startSessionRename(chat.id, chat.title)}
+                        >
+                          Rename
+                        </MenuItem>
+                        <MenuItem
+                          className="agent-dedicated-session-menu-item danger"
+                          color="danger"
+                          onClick={() => deleteSession(chat.id, chat.title)}
+                        >
+                          Delete
+                        </MenuItem>
+                      </div>
+                    )}
+                  </div>
+                )
+              })}
               <div className="agent-dedicated-sessions-footer">
                 <span className="agent-dedicated-sessions-meta">
                   {sortedChats.length} {sortedChats.length === 1 ? 'session' : 'sessions'}
                 </span>
                 {hasMoreSessions && !showAllSessions && (
                   <Button
-                    htmlType="button"
+                    color="neutral"
                     onClick={() => setShowAllSessions(true)}
-                    size="small"
-                    type="text"
+                    size="xs"
+                    variant="text"
                   >
                     Show more
                   </Button>
                 )}
                 {showAllSessions && sortedChats.length > SESSION_PREVIEW_LIMIT && (
                   <Button
-                    htmlType="button"
+                    color="neutral"
                     onClick={() => setShowAllSessions(false)}
-                    size="small"
-                    type="text"
+                    size="xs"
+                    variant="text"
                   >
                     Show less
                   </Button>
                 )}
                 {showAllSessions && chatListHasMoreRemoteSessions && loadMoreChatSessions && (
                   <Button
-                    htmlType="button"
+                    color="neutral"
                     disabled={chatListMoreLoading}
                     onClick={() => {
                       void loadMoreChatSessions()
                     }}
-                    size="small"
-                    type="text"
+                    size="xs"
+                    variant="text"
                   >
                     {chatListMoreLoading ? 'Loading…' : 'Load more'}
                   </Button>
@@ -1222,21 +1249,18 @@ export function ChatThread({
         </section>
       )}
       {pendingDeleteSession ? (
-        <Modal
-          open
+        <ConfirmDialog
           title="Delete session?"
-          okText="Delete"
-          cancelText="Cancel"
-          okButtonProps={{ danger: true }}
-          cancelButtonProps={{ autoFocus: true }}
+          body={
+            <p>
+              Delete <strong>{pendingDeleteSession.title}</strong>? Messages cannot be recovered.
+            </p>
+          }
+          confirmLabel="Delete"
+          tone="danger"
           onCancel={() => setPendingDeleteSession(null)}
-          onOk={confirmDeleteSession}
-        >
-          <Typography.Text>
-            Delete <Typography.Text strong>{pendingDeleteSession.title}</Typography.Text>? Messages
-            cannot be recovered.
-          </Typography.Text>
-        </Modal>
+          onConfirm={confirmDeleteSession}
+        />
       ) : null}
       <div ref={chatEndRef} />
     </div>
