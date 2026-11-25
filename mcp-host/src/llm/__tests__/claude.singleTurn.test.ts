@@ -431,3 +431,46 @@ describe('Claude token usage mapping', () => {
     })
   })
 })
+
+describe('Claude max_tokens default', () => {
+  const parts = { stable: 'stable', context: 'ctx', stableHash: 'h1', contextHash: 'h2' }
+  const messages: ChatMessage[] = [{ role: 'user', content: 'Write the file.' }]
+  const tools = [{ name: 'write', description: 'write a file', parameters: { type: 'object' } }]
+
+  type EntryPoint = (
+    provider: ClaudeProvider,
+    options?: { max_tokens?: number }
+  ) => Promise<unknown>
+  const entryPoints: Array<[string, EntryPoint]> = [
+    ['completeSingleTurn', (p, o) => p.completeSingleTurn(messages, o)],
+    ['completeSingleTurnAndCache', (p, o) => p.completeSingleTurnAndCache(parts, messages, o)],
+    ['completeSingleTurnWithTools', (p, o) => p.completeSingleTurnWithTools(messages, tools, o)],
+    [
+      'completeSingleTurnWithToolsAndCache',
+      (p, o) => p.completeSingleTurnWithToolsAndCache(parts, messages, tools, o),
+    ],
+  ]
+
+  function setup() {
+    const mockClient = createMockClaudeClient()
+    mockClient.messages.create.mockResolvedValue({
+      content: [{ type: 'text', text: 'ok' }],
+      stop_reason: 'end_turn',
+      usage: { input_tokens: 1, output_tokens: 1 },
+    })
+    return { mockClient, provider: new ClaudeProvider(mockClient as never, 'claude-sonnet-4-6') }
+  }
+
+  it.each(entryPoints)('%s sends 16384 when the caller passes no max_tokens', async (_, call) => {
+    const { mockClient, provider } = setup()
+    await call(provider)
+    expect(mockClient.messages.create).toHaveBeenCalledTimes(1)
+    expect(mockClient.messages.create.mock.calls[0][0].max_tokens).toBe(16384)
+  })
+
+  it.each(entryPoints)('%s honours an explicit max_tokens', async (_, call) => {
+    const { mockClient, provider } = setup()
+    await call(provider, { max_tokens: 777 })
+    expect(mockClient.messages.create.mock.calls[0][0].max_tokens).toBe(777)
+  })
+})

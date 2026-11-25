@@ -26,6 +26,12 @@ import type { LlmProvider } from './registryCore'
 import { type ToolNameEnvelopeKey, fromWireResponse, toWireRequest } from './toolWireNames'
 import type { ClassifiedError, SingleTurnProvider } from './types'
 
+// Tool-call arguments (e.g. inline file content for a workspace write) are
+// generated as output tokens, so a low ceiling truncates them mid-JSON with
+// stop_reason=max_tokens. Requests are non-streaming, so the ceiling also has
+// to keep worst-case generation under the SDK's 10-minute request timeout.
+const DEFAULT_MAX_OUTPUT_TOKENS = 16384
+
 export class ClaudeProvider implements SingleTurnProvider {
   private client: Anthropic
   private defaultModel: string
@@ -174,7 +180,7 @@ export class ClaudeProvider implements SingleTurnProvider {
             content: m.content,
           }
         }),
-        max_tokens: options?.max_tokens ?? 4096,
+        max_tokens: options?.max_tokens ?? DEFAULT_MAX_OUTPUT_TOKENS,
         temperature: options?.temperature,
       },
       { signal: options?.signal }
@@ -230,7 +236,7 @@ export class ClaudeProvider implements SingleTurnProvider {
       system: systemPrompt || undefined,
       messages: formattedMessages,
       tools: claudeTools.length > 0 ? claudeTools : undefined,
-      max_tokens: options?.max_tokens ?? 4096,
+      max_tokens: options?.max_tokens ?? DEFAULT_MAX_OUTPUT_TOKENS,
       temperature: options?.temperature,
     }
     assertVisualRequestFits(
@@ -331,7 +337,7 @@ export class ClaudeProvider implements SingleTurnProvider {
       system: systemBlocks.length > 0 ? systemBlocks : undefined,
       messages: formattedMessages,
       tools: claudeTools.length > 0 ? claudeTools : undefined,
-      max_tokens: options?.max_tokens ?? 4096,
+      max_tokens: options?.max_tokens ?? DEFAULT_MAX_OUTPUT_TOKENS,
       temperature: options?.temperature,
     }
     assertVisualRequestFits(
@@ -414,7 +420,7 @@ export class ClaudeProvider implements SingleTurnProvider {
       model: this.defaultModel,
       system: systemBlocks.length > 0 ? systemBlocks : undefined,
       messages: claudeMessages,
-      max_tokens: options?.max_tokens ?? 4096,
+      max_tokens: options?.max_tokens ?? DEFAULT_MAX_OUTPUT_TOKENS,
       temperature: options?.temperature,
     }
     assertVisualRequestFits(
