@@ -45,12 +45,14 @@ const PROVIDER_EVENT_RECEIPT_AUDIENCE = 'evenfire-provider-event'
 const PROVIDER_EVENT_RECEIPT_HEADER_TYPE = 'provider-event-receipt+jwt'
 const PROVIDER_EVENT_RECEIPT_TTL_SECONDS = 600
 
-const PAUSE_ACTION_DECISIONS = Object.freeze(['approve', 'approve_always', 'deny', 'connect'])
+const PAUSE_ACTION_DECISIONS = Object.freeze(['approve', 'approve_always', 'approve_command', 'approve_shell', 'deny', 'connect'])
 
-// a approve, l approve always, d deny (also Cancel on a Connect card), c connect
-const PAUSE_ACTION_VALUE_PATTERN = /^tool:([aldc]):([A-Za-z0-9_-]{16,64})$/
+// a approve once, l approve always, c approve this shell command, s approve shell, d deny: the codes
+// channel-reader mints (channel-reader/src/main.ts TOOL_APPROVAL_ACTION_RE). n connect is a code
+// channel-reader does not mint; on a Connect card d is Cancel.
+const PAUSE_ACTION_VALUE_PATTERN = /^tool:([alcsdn]):([A-Za-z0-9_-]{16,64})$/
 const PAUSE_ACTION_TOKEN_PATTERN = /^[A-Za-z0-9_-]{16,64}$/
-const DECISION_BY_CODE = Object.freeze({ a: 'approve', l: 'approve_always', d: 'deny', c: 'connect' })
+const DECISION_BY_CODE = Object.freeze({ a: 'approve', l: 'approve_always', c: 'approve_command', s: 'approve_shell', d: 'deny', n: 'connect' })
 
 const EXECUTION_PRINCIPAL_KINDS = Object.freeze(['member', 'bot'])
 

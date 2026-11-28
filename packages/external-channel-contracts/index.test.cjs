@@ -43,6 +43,8 @@ const FIXTURE_CASES = {
   'receipt.slack.message.json': [validateProviderEventReceiptClaims, VALID],
   'receipt.slack.action.approve.json': [validateProviderEventReceiptClaims, VALID],
   'receipt.slack.action.approve_always.json': [validateProviderEventReceiptClaims, VALID],
+  'receipt.slack.action.approve_command.json': [validateProviderEventReceiptClaims, VALID],
+  'receipt.slack.action.approve_shell.json': [validateProviderEventReceiptClaims, VALID],
   'receipt.slack.action.deny.json': [validateProviderEventReceiptClaims, VALID],
   'receipt.slack.action.connect.json': [validateProviderEventReceiptClaims, VALID],
   'receipt.slack.action.other.json': [validateProviderEventReceiptClaims, VALID],
@@ -211,7 +213,7 @@ describe('constants', () => {
       'expired', 'not_admitted', 'not_responder', 'wrong_conversation',
     ])
     assert.deepEqual(CONVERSATION_KINDS, ['direct', 'group', 'channel'])
-    assert.deepEqual(PAUSE_ACTION_DECISIONS, ['approve', 'approve_always', 'deny', 'connect'])
+    assert.deepEqual(PAUSE_ACTION_DECISIONS, ['approve', 'approve_always', 'approve_command', 'approve_shell', 'deny', 'connect'])
     assert.deepEqual(EXECUTION_PRINCIPAL_KINDS, ['member', 'bot'])
     for (const list of [
       ADMISSION_REFUSAL_REASONS, PAUSE_OUTCOMES, CALLBACK_REFUSALS, CONVERSATION_KINDS,
@@ -225,7 +227,7 @@ describe('constants', () => {
     assert.equal(PROVIDER_EVENT_RECEIPT_AUDIENCE, 'evenfire-provider-event')
     assert.equal(PROVIDER_EVENT_RECEIPT_HEADER_TYPE, 'provider-event-receipt+jwt')
     assert.equal(PROVIDER_EVENT_RECEIPT_TTL_SECONDS, 600)
-    assert.equal(PAUSE_ACTION_VALUE_PATTERN.source, '^tool:([aldc]):([A-Za-z0-9_-]{16,64})$')
+    assert.equal(PAUSE_ACTION_VALUE_PATTERN.source, '^tool:([alcsdn]):([A-Za-z0-9_-]{16,64})$')
     assert.equal(PAUSE_ACTION_VALUE_PATTERN.flags, '')
   })
 })
@@ -255,7 +257,7 @@ describe('fixtures', () => {
 
   // 0-U2: exactly one refusal fixture per reason, compared as sets from the directory listing.
   it('resolves every fixture and package.json through the package name', () => {
-    assert.equal(fixtureNames.length, 30)
+    assert.equal(fixtureNames.length, 32)
     for (const name of fixtureNames) {
       assert.deepEqual(require(`@clerum/external-channel-contracts/fixtures/${name}`), load(name), name)
     }
@@ -323,7 +325,7 @@ describe('fixtures', () => {
       .map(match => match[1])
       .sort()
     assert.deepEqual(decisions, [...PAUSE_ACTION_DECISIONS].sort())
-    const codes = { approve: 'a', approve_always: 'l', deny: 'd', connect: 'c' }
+    const codes = { approve: 'a', approve_always: 'l', approve_command: 'c', approve_shell: 's', deny: 'd', connect: 'n' }
     for (const decision of decisions) {
       const claims = assertAccepts(validateProviderEventReceiptClaims, load(`receipt.slack.action.${decision}.json`))
       assert.equal(claims.action.decision, decision)
@@ -472,9 +474,9 @@ describe('provider event receipt claims', () => {
 
 describe('parsePauseActionValue', () => {
   const token16 = 'fixture-pause-01'
-  const codes = { a: 'approve', l: 'approve_always', d: 'deny', c: 'connect' }
+  const codes = { a: 'approve', l: 'approve_always', c: 'approve_command', s: 'approve_shell', d: 'deny', n: 'connect' }
 
-  it('0-U3 accepts the four codes with a 16-character token and with a UUID', () => {
+  it('0-U3 accepts the six codes with a 16-character token and with a UUID', () => {
     assert.equal(token16.length, 16)
     const uuid = randomUUID()
     for (const [code, decision] of Object.entries(codes)) {
@@ -484,10 +486,42 @@ describe('parsePauseActionValue', () => {
     assert.ok(Object.isFrozen(parsePauseActionValue(`tool:a:${token16}`)))
   })
 
-  it('0-U3 returns null for a fifth code, a 15-character token and surrounding text', () => {
+  it('0-U3 parses every value channel-reader mints and keeps connect off its codes', () => {
+    // The codes channel-reader mints: TOOL_APPROVAL_ACTION_RE = /^tool:([alcsd]):([A-Za-z0-9_-]{16})$/
+    // (channel-reader/src/main.ts:172@origin/dev). The package cannot import channel-reader.
+    const minted = { a: 'approve', l: 'approve_always', c: 'approve_command', s: 'approve_shell', d: 'deny' }
+    const receipt = load('receipt.slack.action.approve.json')
+    const refused = load('admission.refused.missing_channel_grant.json')
+    let checked = 0
+    let token
+    for (const [code, decision] of Object.entries(minted)) {
+      // Built the way channel-reader builds a button token (main.ts:191-197@origin/dev).
+      token = crypto.randomBytes(12).toString('base64url')
+      assert.equal(token.length, 16)
+      const action = parsePauseActionValue(`tool:${code}:${token}`)
+      assert.deepEqual(action, { decision, token }, code)
+      assert.ok(Object.isFrozen(action), code)
+      assert.notEqual(action.decision, 'connect', code)
+      assert.deepEqual(
+        assertAccepts(validateProviderEventReceiptClaims, { ...receipt, action: { ...action } }).action,
+        action,
+        code
+      )
+      assertAccepts(validateChannelAdmission, { ...refused, event: { ...refused.event, action: { ...action } } })
+      checked++
+    }
+    assert.equal(checked, 5)
+    assert.equal(parsePauseActionValue(`tool:n:${token}`).decision, 'connect')
+  })
+
+  it('0-U3 returns null for an unknown code, a 15-character token and surrounding text', () => {
     assert.deepEqual(parsePauseActionValue(`tool:a:${token16}`), { decision: 'approve', token: token16 })
     for (const value of [
       `tool:x:${token16}`,
+      `tool:C:${token16}`,
+      `tool:S:${token16}`,
+      `tool:N:${token16}`,
+      `tool:ac:${token16}`,
       `tool:a:${token16.slice(0, 15)}`,
       `tool:a:${'t'.repeat(65)}`,
       ` tool:a:${token16}`,

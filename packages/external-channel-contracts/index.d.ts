@@ -27,7 +27,8 @@ export type CallbackRefusal =
   | 'wrong_conversation'
 
 export type ConversationKind = 'direct' | 'group' | 'channel'
-export type PauseActionDecision = 'approve' | 'approve_always' | 'deny' | 'connect'
+/** Button code: a approve, l approve_always, c approve_command, s approve_shell, d deny, n connect. */
+export type PauseActionDecision = 'approve' | 'approve_always' | 'approve_command' | 'approve_shell' | 'deny' | 'connect'
 export type ExecutionPrincipalKind = 'member' | 'bot'
 export type ChannelMedium = 'slack' | 'teams'
 
