@@ -41,17 +41,23 @@ vi.mock('../src/middleware/externalSessionAuth.js', async importOriginal => {
 })
 
 // The users table as the route's account read sees it, keyed by user id. Only
-// the transaction is replaced: the route's read is the real lockUserById.
-const accounts = vi.hoisted(() => ({
-  rows: new Map<string, Record<string, unknown>>(),
-  query: vi.fn(),
-}))
+// the pool's query is replaced: the route's own SQL runs against this table.
+// A transaction would run against the same table; it is a spy, so a test can
+// show the read takes none.
+const accounts = vi.hoisted(() => {
+  const query = vi.fn()
+  return {
+    rows: new Map<string, Record<string, unknown>>(),
+    query,
+    transaction: vi.fn(async (work: (db: { query: typeof query }) => unknown) => work({ query })),
+  }
+})
 vi.mock('../src/db.js', async importOriginal => {
   const actual = await importOriginal<typeof import('../src/db.js')>()
   return {
     ...actual,
-    withTransaction: async (work: (db: { query: typeof accounts.query }) => unknown) =>
-      work({ query: accounts.query }),
+    pool: { query: accounts.query },
+    withTransaction: accounts.transaction,
   }
 })
 
@@ -148,6 +154,21 @@ describe('POST /external/invitations/desktop-authorization', () => {
     )
   })
 
+  it('reads the live account with one plain query, outside any transaction', async () => {
+    const response = await request(app())
+      .post('/external/invitations/desktop-authorization')
+      .send({})
+
+    expect(response.status).toBe(200)
+    expect(accounts.query).toHaveBeenCalledOnce()
+    const [sql, params] = accounts.query.mock.calls[0]! as [string, unknown[]]
+    expect(sql).toMatch(/FROM users\s+WHERE id = \$1/)
+    expect(params).toEqual([SESSION_CLAIMS.userId])
+    // A row lock taken here would be released before the email is used.
+    expect(sql).not.toMatch(/\bFOR\s+(NO\s+KEY\s+UPDATE|UPDATE|SHARE|KEY\s+SHARE)\b/i)
+    expect(accounts.transaction).not.toHaveBeenCalled()
+  })
+
   it('authorizes without a password', async () => {
     const response = await request(app())
       .post('/external/invitations/desktop-authorization')
@@ -240,6 +261,18 @@ describe('GET /external/invitations/pending', () => {
     expect(directory.listPendingInvitations).toHaveBeenCalledOnce()
     expect(directory.listPendingInvitations).toHaveBeenCalledWith('new-address@example.invalid')
     expect(directory.listPendingInvitations).not.toHaveBeenCalledWith('old-address@example.invalid')
+  })
+
+  it('reads the live account with one plain query, outside any transaction', async () => {
+    const response = await request(app()).get('/external/invitations/pending')
+
+    expect(response.status).toBe(200)
+    expect(accounts.query).toHaveBeenCalledOnce()
+    const [sql, params] = accounts.query.mock.calls[0]! as [string, unknown[]]
+    expect(sql).toMatch(/FROM users\s+WHERE id = \$1/)
+    expect(params).toEqual([SESSION_CLAIMS.userId])
+    expect(sql).not.toMatch(/\bFOR\s+(NO\s+KEY\s+UPDATE|UPDATE|SHARE|KEY\s+SHARE)\b/i)
+    expect(accounts.transaction).not.toHaveBeenCalled()
   })
 
   it.each([
