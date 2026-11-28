@@ -50,6 +50,19 @@
     "setCookie": [],
     "status": 200
   },
+  "POST /api/v1/oidc/desktop-sign-in/redeem browser-guard-refused": {
+    "body": {
+      "error": {
+        "code": "forbidden",
+        "correlationId": "fixture-correlation-id",
+        "message": "The browser request origin is not allowed.",
+        "retryable": false
+      }
+    },
+    "retryAfter": null,
+    "setCookie": [],
+    "status": 403
+  },
   "POST /api/v1/oidc/desktop-sign-in/redeem invalid": {
     "body": {
       "error": "invalid_desktop_sign_in_code"
@@ -79,6 +92,14 @@
     "body": {
       "error": "desktop_sign_in_refused",
       "reason": "account_disabled"
+    },
+    "retryAfter": null,
+    "setCookie": [],
+    "status": 403
+  },
+  "POST /api/v1/oidc/desktop-sign-in/redeem route-refused": {
+    "body": {
+      "error": "forbidden"
     },
     "retryAfter": null,
     "setCookie": [],

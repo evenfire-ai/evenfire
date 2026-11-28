@@ -499,7 +499,51 @@ describe('edge contract fixtures for Desktop sign-in', () => {
       add(key, res)
     }
 
-    expect(Object.keys(records)).toHaveLength(names.length + 2)
+    // Edge-only: redeem answers 403 in two shapes, and Desktop reads both. Neither reaches
+    // control-api.
+    {
+      // The global browser guard: an unconfigured Origin, with no bearer header. Its envelope
+      // carries the request's correlation id, so the recording sends a fixed one.
+      const fetchMock = controlApiAnswers(
+        controlApiRecord('POST /external/oidc/desktop-sign-in/redeem signed-in')
+      )
+      const key = edgeKey(routes.redeem, 'browser-guard-refused')
+      const res = await routes.redeem
+        .send(request(createApp()))
+        .set('Origin', 'https://other-fixture.example.test')
+        .set('Sec-Fetch-Site', 'cross-site')
+        .set('X-Correlation-Id', 'fixture-correlation-id')
+      expectRow(key, res, {
+        status: 403,
+        body: {
+          error: {
+            code: 'forbidden',
+            message: 'The browser request origin is not allowed.',
+            correlationId: 'fixture-correlation-id',
+            retryable: false,
+          },
+        },
+      })
+      expect(fetchMock, key).toHaveBeenCalledTimes(0)
+      add(key, res)
+    }
+    {
+      // The route's own refusal: a bearer header exempts the request from the global guard, so
+      // the route sees Sec-Fetch-Site and answers its flat body.
+      const fetchMock = controlApiAnswers(
+        controlApiRecord('POST /external/oidc/desktop-sign-in/redeem signed-in')
+      )
+      const key = edgeKey(routes.redeem, 'route-refused')
+      const res = await routes.redeem
+        .send(request(createApp()))
+        .set('Authorization', 'Bearer fixture-bearer')
+        .set('Sec-Fetch-Site', 'same-origin')
+      expectRow(key, res, { status: 403, body: { error: 'forbidden' } })
+      expect(fetchMock, key).toHaveBeenCalledTimes(0)
+      add(key, res)
+    }
+
+    expect(Object.keys(records)).toHaveLength(names.length + 4)
     // Every relayed expiry went back to the sentinel; no run-dependent instant is recorded.
     expect(JSON.stringify(records)).not.toContain(STAMPED_EXPIRES_AT)
 
