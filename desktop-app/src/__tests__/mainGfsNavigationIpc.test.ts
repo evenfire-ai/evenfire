@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
 import {
+  buildDesktopSetupDeepLink,
   buildGfsResourceDeepLink,
   buildSandboxUiDeepLink,
   parseSandboxUiDeepLink,
@@ -647,6 +648,38 @@ describe('main.ts GFS navigation-generation composition', () => {
     } finally {
       process.argv = originalArgv
       harness.parseSandboxUiDeepLink.mockReturnValue(null)
+    }
+  })
+
+  it('warns with only the host when a pre-ready deep link overflows the pending queue', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    try {
+      await importMainWithFreshHarness()
+      const openUrl = harness.appListeners.get('open-url')
+      if (!openUrl) throw new Error('main.ts did not register the OS deep-link route')
+      // main.ts relies on the router's default capacity of 20 pending links; one more evicts one.
+      const links = Array.from({ length: 21 }, (_, index) =>
+        buildDesktopSetupDeepLink({
+          email: `user${index}@example.com`,
+          authorizationToken: `SECRET123-${index}`,
+        })
+      )
+      warn.mockClear()
+
+      for (const link of links) openUrl({ preventDefault: vi.fn() }, link)
+
+      const dropWarnings = warn.mock.calls.filter(
+        ([message]) =>
+          typeof message === 'string' && message.startsWith('[Desktop] Dropped a pending deep link')
+      )
+      expect(dropWarnings).toEqual([
+        ['[Desktop] Dropped a pending deep link (queue full):', 'desktop-setup'],
+      ])
+      const loggedText = warn.mock.calls.flat().map(String).join('\n')
+      expect(loggedText).not.toContain('SECRET123')
+      for (const link of links) expect(loggedText).not.toContain(link)
+    } finally {
+      warn.mockRestore()
     }
   })
 
