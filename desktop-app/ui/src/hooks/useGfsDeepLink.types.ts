@@ -28,7 +28,11 @@ export interface GfsDeepLinkRefs {
 }
 
 export interface GfsDeepLinkInboxOptions {
-  /** The controller object itself, never a copy: its fields are read live after each await. */
+  /**
+   * The controller object of this render, never a destructured copy, so reads happen at the
+   * same points as before the extraction. These are render-snapshot values, not live ones:
+   * anything that must be current after an await is read from a ref.
+   */
   vm: Pick<AppController, 'authenticatedPrincipalIdentity' | 'pushToast'>
   refs: GfsDeepLinkRefs
   setPendingGfsDeepLinkState: (next: PendingGfsDeepLink[]) => void
@@ -41,7 +45,11 @@ export interface GfsDeepLinkInbox {
 }
 
 export interface GfsDeepLinkActivationOptions {
-  /** The controller object itself, never a copy: its fields are read live. */
+  /**
+   * The controller object of this render, never a destructured copy, so reads happen at the
+   * same points as before the extraction. These are render-snapshot values, not live ones:
+   * anything that must be current after an await is read from a ref.
+   */
   vm: Pick<
     AppController,
     | 'activateGfsResourceNavigation'

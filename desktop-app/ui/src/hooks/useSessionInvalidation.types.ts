@@ -31,7 +31,11 @@ export interface SessionInvalidationRefs {
 }
 
 export interface SessionInvalidationSubscriptionOptions {
-  /** The controller object itself, never a copy: its fields are read live. */
+  /**
+   * The controller object of this render, never a destructured copy, so reads happen at the
+   * same points as before the extraction. These are render-snapshot values, not live ones:
+   * anything that must be current after an await is read from a ref.
+   */
   vm: Pick<AppController, 'sessionGeneration'>
   refs: SessionInvalidationRefs
   setSessionInvalidation: Dispatch<SetStateAction<SandboxUiSessionInvalidation | null>>
@@ -42,7 +46,11 @@ export interface SessionInvalidationSubscriptionOptions {
 }
 
 export interface SessionInvalidationReplayOptions {
-  /** The controller object itself, never a copy: its fields are read live after each await. */
+  /**
+   * The controller object of this render, never a destructured copy, so reads happen at the
+   * same points as before the extraction. These are render-snapshot values, not live ones:
+   * anything that must be current after an await is read from a ref.
+   */
   vm: Pick<
     AppController,
     | 'authenticatedPrincipalIdentity'
