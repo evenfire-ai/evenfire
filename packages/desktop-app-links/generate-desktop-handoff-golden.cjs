@@ -13,7 +13,7 @@ const fs = require('node:fs')
 const Module = require('node:module')
 const path = require('node:path')
 
-const BASE_SHA = process.argv[2] || '2c6e52409'
+const BASE_SHA = process.argv[2] || '2c6e524097d9f8041fff04535bdf943c39740bea'
 const REPO_ROOT = path.resolve(__dirname, '..', '..')
 const PACKAGE_GOLDEN = path.join(__dirname, 'desktop-handoff-links.golden.json')
 const PROFILE_GOLDEN = path.join(
