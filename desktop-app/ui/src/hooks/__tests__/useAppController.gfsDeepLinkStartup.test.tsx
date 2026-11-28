@@ -125,10 +125,10 @@ describe('useAppController GFS deep-link startup', () => {
     await waitFor(() => expect(app.result.current.booting).toBe(false))
     expect(activeWorkspaceTab(app.result.current.workspaceTabs)?.kind).toBe('settings')
     expect(main.generation.current()).toBe(1)
-    expect(main.queue.list()).toEqual([queued])
 
-    // The link survives startup: the user can still confirm it, and beginning
-    // that confirmation does not by itself move off the tab the user chose.
+    // Confirming the link queued before startup begins a navigation for it
+    // without, by itself, moving off the tab the user chose. This does not
+    // prove the renderer kept the link: that lives in App's deep-link hooks.
     let request: ReturnType<typeof app.result.current.beginConfirmedGfsResourceNavigation> = null
     act(() => {
       request = app.result.current.beginConfirmedGfsResourceNavigation(queued.id, queued.uri, 1)
