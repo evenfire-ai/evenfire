@@ -9,9 +9,13 @@ import {
 } from './gfsDeepLinkState'
 import type { GfsResourceNavigationRequest } from './gfsResourceNavigationIntent'
 
-// Each `old*` function below wraps, verbatim, the expression App.tsx evaluated
-// inline before the extraction. They are the oracle: do not edit them to match
-// the module.
+// Each `old*` function below wraps, verbatim, the decision App.tsx evaluated
+// inline in the commit just before this extraction; side effects (ack, toast,
+// activation) are recorded as tokens instead of performed. That App.tsx already
+// read `activeGfsDeepLink` state, not `activeGfsDeepLinkRef.current`, in the
+// dialog derivation; the two are equal there because the render-time mirror
+// assigns the ref first. They are the oracle: do not edit them to match the
+// module.
 
 type PendingGfsDeepLink = {
   envelope: { id: number; uri: string }
