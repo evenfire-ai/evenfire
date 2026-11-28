@@ -34,7 +34,8 @@ export interface SessionInvalidationSubscriptionOptions {
   /**
    * The controller object of this render, never a destructured copy, so reads happen at the
    * same points as before the extraction. These are render-snapshot values, not live ones:
-   * anything that must be current after an await is read from a ref.
+   * a field that must still be current after an await has to be in the effect's dependencies
+   * (a change cancels the stale run) or be read from a ref.
    */
   vm: Pick<AppController, 'sessionGeneration'>
   refs: SessionInvalidationRefs
@@ -49,7 +50,8 @@ export interface SessionInvalidationReplayOptions {
   /**
    * The controller object of this render, never a destructured copy, so reads happen at the
    * same points as before the extraction. These are render-snapshot values, not live ones:
-   * anything that must be current after an await is read from a ref.
+   * a field that must still be current after an await has to be in the effect's dependencies
+   * (a change cancels the stale run) or be read from a ref.
    */
   vm: Pick<
     AppController,
