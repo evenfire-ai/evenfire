@@ -112,7 +112,7 @@ describe('useAppController GFS deep-link startup', () => {
 
   it('keeps a tab selected by the user while authenticated startup is still loading', async () => {
     const main = makeMainLinkQueue()
-    main.enqueue()
+    const queued = main.enqueue()
     const { clerum, handle } = installAppControllerClerum({ delayAuthenticatedLoad: true })
     main.connectRendererBridge(clerum)
     const app = renderAppController()
@@ -125,6 +125,16 @@ describe('useAppController GFS deep-link startup', () => {
     await waitFor(() => expect(app.result.current.booting).toBe(false))
     expect(activeWorkspaceTab(app.result.current.workspaceTabs)?.kind).toBe('settings')
     expect(main.generation.current()).toBe(1)
+    expect(main.queue.list()).toEqual([queued])
+
+    // The link survives startup: the user can still confirm it, and beginning
+    // that confirmation does not by itself move off the tab the user chose.
+    let request: ReturnType<typeof app.result.current.beginConfirmedGfsResourceNavigation> = null
+    act(() => {
+      request = app.result.current.beginConfirmedGfsResourceNavigation(queued.id, queued.uri, 1)
+    })
+    expect(request).toMatchObject({ id: queued.id, uri: queued.uri })
+    expect(activeWorkspaceTab(app.result.current.workspaceTabs)?.kind).toBe('settings')
   })
 
   it('preserves a queued link through signed-out boot and the later sign-in', async () => {
