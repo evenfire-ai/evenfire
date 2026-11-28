@@ -1,7 +1,12 @@
 import { type MutableRefObject, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import type { ChatDeleteOutcome } from '@contexts/AgentChatActionsContext'
 import { makeTaskKey } from '@contexts/AgentTaskTrackerContext'
 import { byUpdatedDesc, mergeByUpdatedDesc, mergeCatalogPage } from '@lib/catalogMerge'
 import { agentChatPlaceholder, remotePlaceholder } from '@lib/chatTitle'
+import {
+  noteHostApprovalModeFromSession,
+  snapshotFromSessionRead,
+} from '@lib/hostApprovalModeStore'
 import type { PendingRename } from '@lib/resolveSessionTitle'
 import type {
   ChatAuthorityScope,
@@ -24,6 +29,24 @@ import { nextCatalogSequence, type useChatStore } from '../useChatStore'
 import { type SessionFsmEvent, type SessionFsmStore, seedSessionSnapshots } from './sessionFsm'
 
 const SESSION_CATALOG_PAGE_LIMIT = 50
+
+function noteCatalogApprovalModes(
+  agentRef: string,
+  sessions: readonly {
+    chatId: string
+    approvalMode?: unknown
+    modeCeiling?: unknown
+    channelCap?: unknown
+    effectiveApprovalMode?: unknown
+    shellClassifierAvailable?: unknown
+  }[],
+  readEpoch: number
+): void {
+  for (const session of sessions) {
+    const approval = snapshotFromSessionRead(session)
+    if (approval) noteHostApprovalModeFromSession(agentRef, session.chatId, approval, readEpoch)
+  }
+}
 
 /** A catalog page and the sequence number of the request that produced it. */
 type IssuedCatalogPage = Awaited<ReturnType<ReturnType<typeof useChatStore>['listSessions']>>
@@ -670,6 +693,7 @@ export function useChatListController({
         // for badges via SERVER_SNAPSHOT (D4 / §4.1 R2 owns "never degrade a live
         // task").
         seedSessionSnapshots(fsm, agentRef, serverSessions)
+        noteCatalogApprovalModes(agentRef, serverSessions, serverResult.approvalReadEpoch)
 
         // Chats the server knows but the local cache doesn't (e.g. created on
         // another device). Post-§7.1 wipe these are normal entries — no
@@ -848,6 +872,7 @@ export function useChatListController({
       chatListNextCursorByAgentRef.current[agentRef] = serverResult.nextCursor ?? null
       setChatListHasMoreRemoteSessions(Boolean(serverResult.nextCursor))
       seedSessionSnapshots(fsm, agentRef, serverSessions)
+      noteCatalogApprovalModes(agentRef, serverSessions, serverResult.approvalReadEpoch)
       setChatList(previous => {
         // The hold is a read-time mask; keep the prior catalog for recovery.
         if (isHostAccessBlocked(agentRef)) return previous
@@ -1082,6 +1107,12 @@ export function useChatListController({
     },
     []
   )
+  const dropTeamScopedPendingSelections = useCallback(() => {
+    const pending = pendingChatSelectionByAgentRef.current
+    for (const agentName of Object.keys(pending)) {
+      if (pending[agentName]?.mode === 'specific') delete pending[agentName]
+    }
+  }, [])
   const isChatDeleted = useCallback(
     (agentRef: string, chatId: string) =>
       deletedChatIdsByAgentRef.current.get(agentRef)?.has(chatId) ?? false,
@@ -1503,8 +1534,8 @@ export function useChatListController({
       agentRef: string,
       chatId: string,
       deletion: { agentRef: string; fence: ChatDeleteFence; hostAuthorityEpoch: number }
-    ) => {
-      if (!agentRef) return
+    ): Promise<ChatDeleteOutcome> => {
+      if (!agentRef || !chatId) return 'stale-authority'
       if (
         deletion.agentRef !== agentRef ||
         !sameAuthorityScope(deletion.fence.authorityScope, authorityScope) ||
@@ -1517,14 +1548,16 @@ export function useChatListController({
           'Delete cancelled because chat access changed. Please try again.',
           'error'
         )
-        return
+        return 'stale-authority'
       }
       const requestGeneration = requestGenerationRef.current
       const authorityScopeGeneration = authorityScopeGenerationRef.current
       const authorityScopeAtDelete = currentAuthorityScopeRef.current
       const stillOwned = () =>
         authorityScopeGenerationRef.current === authorityScopeGeneration &&
-        currentAuthorityScopeRef.current === authorityScopeAtDelete
+        currentAuthorityScopeRef.current === authorityScopeAtDelete &&
+        deletion.hostAuthorityEpoch === getHostAuthorityEpoch(agentRef) &&
+        !isHostAccessBlocked(agentRef)
       // Stop following any in-flight task for this chat first: ack tears down the
       // SSE + connect/watchdog timers, so a later terminal can't fire onTerminal
       // and resurrect the just-deleted chat file via appendAssistantMessage.
@@ -1538,12 +1571,34 @@ export function useChatListController({
       try {
         result = await chatStore.deleteChat(agentRef, chatId, deletion.fence)
       } catch {
-        if (stillOwned()) {
-          host.current?.pushToast('Could not delete the chat. Please try again.', 'error')
+        if (!stillOwned()) return 'stale-authority'
+        // A storage/IPC rejection can also mean the main-process binding or
+        // session fence changed without a renderer scope change. Verify the
+        // original fence; never refresh the pending deletion onto new authority.
+        let retryable = false
+        try {
+          const liveFence = await chatStore.captureDeleteFence(authorityScope)
+          retryable =
+            stillOwned() &&
+            deletion.hostAuthorityEpoch === getHostAuthorityEpoch(agentRef) &&
+            !isHostAccessBlocked(agentRef) &&
+            sameAuthorityScope(liveFence.authorityScope, deletion.fence.authorityScope) &&
+            liveFence.version === deletion.fence.version &&
+            liveFence.bindingGeneration === deletion.fence.bindingGeneration &&
+            liveFence.sessionGeneration === deletion.fence.sessionGeneration
+        } catch {
+          // An unverifiable fence is ineligible for retry; require a new request.
         }
-        return
+        if (!stillOwned()) return 'stale-authority'
+        host.current?.pushToast(
+          retryable
+            ? 'Could not delete the chat. Please try again.'
+            : 'Delete cancelled because chat access changed. Please try again.',
+          'error'
+        )
+        return retryable ? 'retryable-failure' : 'stale-authority'
       }
-      if (!stillOwned()) return
+      if (!stillOwned()) return 'stale-authority'
       const deleted = deletedChatIdsByAgentRef.current.get(agentRef) ?? new Set<string>()
       deleted.add(chatId)
       deletedChatIdsByAgentRef.current.set(agentRef, deleted)
@@ -1557,11 +1612,11 @@ export function useChatListController({
           'info'
         )
       }
-      if (requestGenerationRef.current !== requestGeneration) return
+      if (requestGenerationRef.current !== requestGeneration) return 'deleted'
       // Post-await guards read the LIVE committed values (selectedAgentRef /
       // getActiveChatId), intentionally — if the user switched agent during the
       // delete IPC we must not yank a reselection into the agent they just left.
-      if (selectedAgentRef.current !== agentRef) return
+      if (selectedAgentRef.current !== agentRef) return 'deleted'
 
       // Functional updater: a concurrent chatList update during the delete IPC
       // await (e.g. a fresh cross-agent sessions load) must not be clobbered by a
@@ -1588,6 +1643,7 @@ export function useChatListController({
           await handleCreateChat()
         }
       }
+      return 'deleted'
     },
     [
       authorityScope,
@@ -1717,6 +1773,8 @@ export function useChatListController({
             let serverSessions: SessionsListResult['items'] = []
             // Undefined when the read failed: no page, so no request time.
             let issueSeq: number | undefined
+            // Undefined when the read failed; there are no sessions to note then.
+            let approvalReadEpoch: number | undefined
             try {
               const serverResult = await readSessionCatalog(chatStore, agentRef, {
                 agent: agentRef,
@@ -1726,6 +1784,7 @@ export function useChatListController({
               reportCatalogOnline(agentRef, authorityScopeGeneration)
               serverSessions = serverResult.items
               issueSeq = serverResult.issueSeq
+              approvalReadEpoch = serverResult.approvalReadEpoch
             } catch (error) {
               if (requestStillCurrent()) {
                 if (isConfirmedHostAccessRevoked(error)) onHostAccessRevoked(agentRef)
@@ -1748,6 +1807,9 @@ export function useChatListController({
               )
               .map(session => ({ ...session, agentRef }))
             seedSessionSnapshots(fsm, agentRef, sessions)
+            if (approvalReadEpoch !== undefined) {
+              noteCatalogApprovalModes(agentRef, sessions, approvalReadEpoch)
+            }
             // Hardening: tombstones are read again inside the updater. The filter
             // above already dropped them from `sessions`, and no test deletes a
             // chat between that filter and this updater.
@@ -1877,6 +1939,7 @@ export function useChatListController({
     readPendingSelection,
     writePendingSelection,
     clearPendingSelection,
+    dropTeamScopedPendingSelections,
     isChatDeleted,
   }
 }

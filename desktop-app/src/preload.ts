@@ -232,6 +232,7 @@ const clerum = Object.freeze({
     },
     copyDeepLink: (uri: string) => ipcRenderer.invoke('gfs:copyDeepLink', { uri }),
     resolve: (uri: string) => ipcRenderer.invoke('gfs:resolve', { uri }),
+    resolveForNavigation: (uri: string) => ipcRenderer.invoke('gfs:resolveForNavigation', { uri }),
     download: (uri: string, options?: { maxBytes?: number; signal?: AbortSignal }) =>
       cancellableGfsInvoke('gfs:download', { uri, maxBytes: options?.maxBytes }, options?.signal),
     downloadPreview: (uri: string, maxBytes: number) =>
@@ -590,7 +591,11 @@ const clerum = Object.freeze({
       taskId: string,
       toolCallId: string,
       hostRefs?: string[],
-      options?: { teamId?: string | null; alwaysApprove?: boolean }
+      options?: {
+        teamId?: string | null
+        alwaysApprove?: boolean
+        shellAction?: 'once' | 'command' | 'shell'
+      }
     ) =>
       ipcRenderer.invoke('rpc:approveToolCall', {
         hostRef,
@@ -653,6 +658,12 @@ const clerum = Object.freeze({
     // process scopes the write token to this single host.
     renameSession: (hostRef: string, agent: string, chatId: string, title: string) =>
       ipcRenderer.invoke('rpc:renameSession', { hostRef, agent, chatId, title }),
+    setApprovalMode: (
+      hostRef: string,
+      agent: string,
+      chatId: string,
+      mode: 'manual' | 'auto' | 'allow_all'
+    ) => ipcRenderer.invoke('rpc:setApprovalMode', { hostRef, agent, chatId, mode }),
     getTokenMetadata: () => ipcRenderer.invoke('rpc:getTokenMetadata'),
     // U5 (mcp-oauth reactive consent): "Connect <server>" — open the provider
     // authorize-URL for a task that suspended with `connect_required`. Host-bound
