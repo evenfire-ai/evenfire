@@ -51,15 +51,21 @@ function usableOidc(value: unknown): OidcMethod | undefined {
   return { label, signInUrl }
 }
 
-/** The answer rebuilt from control-api's 200, or nothing when `methods` is not a list. */
+/**
+ * The answer rebuilt from control-api's 200, or nothing when `methods` is not a list. Each known
+ * name appears once, in first-seen order. The `oidc` block is kept only when `oidc` is listed,
+ * so the answer never carries a provider it does not offer.
+ */
 function rebuildMethods(data: unknown): MethodsAnswer | undefined {
   if (typeof data !== 'object' || data === null) return undefined
   const { methods, oidc } = data as { methods?: unknown; oidc?: unknown }
   if (!Array.isArray(methods)) return undefined
-  const known = methods.filter(
-    (name): name is string => typeof name === 'string' && METHOD_NAMES.has(name)
-  )
-  const usable = usableOidc(oidc)
+  const known = [
+    ...new Set(
+      methods.filter((name): name is string => typeof name === 'string' && METHOD_NAMES.has(name))
+    ),
+  ]
+  const usable = known.includes('oidc') ? usableOidc(oidc) : undefined
   return { methods: known, ...(usable ? { oidc: usable } : {}) }
 }
 
