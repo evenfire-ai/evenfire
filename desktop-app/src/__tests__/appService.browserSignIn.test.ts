@@ -33,6 +33,7 @@ import {
   buildDesktopLoginErrorLink,
   parseDesktopLoginPageUrl,
 } from '../browserSignInModel.js'
+import { createEvenfireDeepLinkRouter } from '../evenfireDeepLinkRouter.js'
 import type { BrowserSignInEnd, BrowserSignInSnapshot, LoginMethodsModel } from '../types.js'
 
 // Bodies outside the feature contract (G-5) come from the harness. The discovery answer is the
@@ -2007,6 +2008,91 @@ describe('browser sign-in link acceptance, redeem and install', () => {
       { attemptId, phase: 'ended', outcome: 'cancelled' },
     ])
   })
+
+  // zach88 R1-L8 (#1646): the router hands a `desktop-login` host to main in any letter case and
+  // with any path (G2-8a), so a link in another form never waits in the launch queue (A3-31).
+  // PR 2's parser accepts only the form its builder writes. A link that differs from the waiting
+  // attempt's own only by host case or a trailing slash therefore reaches acceptance and is
+  // refused there. The parser's own refusals are pinned in
+  // `packages/desktop-app-links/index.test.cjs`; this pins Desktop's path from the router.
+  it.each([
+    {
+      label: 'an upper-case host',
+      variant: (link: string) =>
+        link.replace('evenfire://desktop-login?', 'evenfire://DESKTOP-LOGIN?'),
+      premise: (url: URL) => expect(url.hostname).toBe('DESKTOP-LOGIN'),
+    },
+    {
+      label: 'a trailing slash',
+      variant: (link: string) =>
+        link.replace('evenfire://desktop-login?', 'evenfire://desktop-login/?'),
+      premise: (url: URL) => expect(url.pathname).toBe('/'),
+    },
+  ])(
+    'refuses a link for the waiting state that differs only by $label, from the router on',
+    async ({ variant, premise }) => {
+      const harness = await createBrowserSignInHarness({ linksAvailable: true })
+      const { service, envs } = harness
+      const { attemptId, state } = await startAttempt(harness)
+      await harness.drain()
+      const requestMainWindow = vi.fn<() => void>()
+      const routerWindowRequests = vi.fn<() => void>()
+      const accepted: boolean[] = []
+      const router = createEvenfireDeepLinkRouter({
+        appProtocol: 'evenfire',
+        focusMainWindow: () => undefined,
+        getWindow: () => null,
+        handleSandboxUiDeepLink: () => false,
+        handleGfsResourceDeepLink: () => false,
+        handleDesktopLoginLink: createDesktopLoginLinkHandler({
+          accept: rawUrl => {
+            const result = service.acceptDesktopLoginLink(rawUrl)
+            accepted.push(result)
+            return result
+          },
+          requestMainWindow,
+        }),
+        isRendererReady: () => true,
+        logout: () => service.logout(),
+        gfsResourceDeepLinkHost: 'files',
+        requestMainWindow: routerWindowRequests,
+        sandboxUiDeepLinkHost: 'app',
+        shouldAcceptSandboxUiProtocolLink: () => false,
+        shouldAcceptGfsResourceProtocolLink: () => false,
+      })
+      const link = codeLink(state, envs.A.restBaseUrl)
+      const variantLink = variant(link)
+      // The variant carries the waiting attempt's own state, so a refusal is not a state mismatch.
+      expect(variantLink).not.toBe(link)
+      premise(new URL(variantLink))
+      expect(new URL(variantLink).searchParams.get('state')).toBe(state)
+      // The harness's own spies, which record every console line.
+      const consoleSpies = CONSOLE_LEVELS.map(level => vi.spyOn(console, level))
+      const consoleCalls = () => consoleSpies.map(spy => spy.mock.calls.length)
+      const callsBefore = consoleCalls()
+      const pushesBefore = harness.pushes.length
+
+      router.handle(variantLink)
+      await harness.drain()
+
+      // The router handed it over, and acceptance refused it without a log, so not by its catch.
+      expect(accepted).toEqual([false])
+      expect(consoleCalls()).toEqual(callsBefore)
+      expect(requestMainWindow).not.toHaveBeenCalled()
+      expect(routerWindowRequests).not.toHaveBeenCalled()
+      expect(harness.pushes).toHaveLength(pushesBefore)
+      expect(redeemFetches(harness)).toHaveLength(0)
+      expect(service.getBrowserSignInState()).toEqual({ attemptId, phase: 'waiting' })
+
+      // The attempt's own link, by the same router, is then accepted and signs in.
+      router.handle(link)
+      await harness.drain()
+      expect(accepted).toEqual([false, true])
+      expect(requestMainWindow).toHaveBeenCalledOnce()
+      expect(redeemFetches(harness)).toHaveLength(1)
+      expect(endStatesOf(harness, attemptId)).toEqual(['signed_in'])
+    }
+  )
 
   it('pins that Node fetch sends no Origin or Sec-Fetch-Site on the redeem request', async () => {
     // G-7, a pin and not a G2 test: the edge's redeem has no browser-origin check to pass, and
