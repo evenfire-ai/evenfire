@@ -684,7 +684,7 @@ describe('CreateCommunicationChannelPage — provider setup', () => {
 /**
  * The cold start: a Slack channel cannot be created without a bot token, and the
  * bot token does not exist until a Slack app has been installed — but installing
- * one needs the scopes, the five events, and both Request URLs, none of which the
+ * one needs the scopes, the six events, and both Request URLs, none of which the
  * create page offered. The manifest carries all of it, and the Request URL is
  * derivable from the channel name alone, so it can be handed over here rather
  * than only after the channel exists.

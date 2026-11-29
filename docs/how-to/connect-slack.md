@@ -29,23 +29,30 @@ send to link your account.
    | `files:write`                                                      | delivering workflow result documents (`files.uploadV2`)             |
    | `channels:read`, `groups:read`, `im:read`, `mpim:read`             | reading conversation metadata at link time (`conversations.info`)   |
    | `users:read`                                                       | naming DM conversations at link time (`users.info`)                 |
+   | `assistant:write`                                                  | labelling the app as an agent in Slack                              |
 
    Drop the `im` / `mpim` entries if the agent will only live in channels, and
    the `groups` entries if only public channels are in play.
 
-3. Under **Event Subscriptions**, enable events and subscribe to these bot
+3. Under **Agents** in the sidebar, switch the agent toggle on. New Slack apps
+   for this platform are agent apps; the generated manifest does this through
+   `features.agent_view`. Slack says some AI features need a paid plan without
+   saying which.
+4. Under **Event Subscriptions**, enable events and subscribe to these bot
    events: `app_mention`, `message.channels`, `message.groups`, `message.im`,
-   `message.mpim`, and set the Request URL from the channel's edit page.
-4. Under **Interactivity & Shortcuts**, set the **same** Request URL. Separate
+   `message.mpim`, `app_home_opened`, and set the Request URL from the channel's
+   edit page. Slack asks agent apps to subscribe to `app_home_opened`; the
+   reader acknowledges it and does nothing with it.
+5. Under **Interactivity & Shortcuts**, set the **same** Request URL. Separate
    page, separate Save button. Skipping it leaves approval buttons dead.
-5. Under **Features → App Home → Show Tabs**, enable the **Messages Tab** and
+6. Under **Features → App Home → Show Tabs**, enable the **Messages Tab** and
    tick "Allow users to send Slash commands and messages from the messages tab",
    or the app refuses DMs and `verify <code>` cannot be sent.
-6. **Install to Workspace**, then copy the **Bot User OAuth Token** (`xoxb-…`)
+7. **Install to Workspace**, then copy the **Bot User OAuth Token** (`xoxb-…`)
    from **Features → OAuth & Permissions**.
-7. Copy the **Signing Secret** from **Settings → Basic Information → App
+8. Copy the **Signing Secret** from **Settings → Basic Information → App
    Credentials**.
-8. In Slack, invite the app to the channel you want it in (`/invite @YourApp`),
+9. In Slack, invite the app to the channel you want it in (`/invite @YourApp`),
    or open a DM with it.
 
 For reference, the manifest the Control UI generates looks like this:
@@ -61,6 +68,8 @@ features:
   bot_user:
     display_name: 'Evenfire'
     always_online: false
+  agent_view:
+    agent_description: 'Answers messages and requests workflow approvals in Slack.'
 oauth_config:
   scopes:
     bot:
@@ -76,6 +85,7 @@ oauth_config:
       - chat:write
       - files:write
       - users:read
+      - assistant:write
 settings:
   org_deploy_enabled: false
   socket_mode_enabled: false
@@ -84,8 +94,8 @@ settings:
 
 The generated manifest also sets `settings.event_subscriptions.request_url` and
 `settings.interactivity.request_url` to this channel's URL, which the block above
-omits because it depends on the channel. Those two are the reason to use the
-generated one: Slack keeps them on separate pages with separate Save buttons, and
+omits because it depends on the channel, and it subscribes to the six bot events
+of step 4. The two URLs are the reason to use the generated one: Slack keeps them on separate pages with separate Save buttons, and
 setting only Event Subscriptions leaves approval buttons dead with nothing in the
 logs.
 
@@ -131,8 +141,8 @@ Do not go to Slack first. The manifest is here, and it needs nothing from Slack:
    - **Reply in threads**: replies go in a thread on the triggering message.
 5. **The Slack App Manifest appears.** Copy it, follow the link to Slack, and
    build the app from it — **Create New App** → **From an app manifest** → pick
-   the workspace → paste. It sets the scopes, the five bot events and both
-   Request URLs. Then **Install to Workspace** and collect the two credentials.
+   the workspace → paste. It makes the app an agent app and sets the scopes,
+   the six bot events and both Request URLs. Then **Install to Workspace** and collect the two credentials.
 6. Back in the still-open form, paste the **Slack signing secret** and the
    **Slack Bot User OAuth token** as write-only credentials. This writes a Secret
    in the `channels` namespace and points `spec.credentialsSecretRef` at it.

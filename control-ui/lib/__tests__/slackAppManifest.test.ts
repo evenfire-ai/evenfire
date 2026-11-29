@@ -54,10 +54,11 @@ describe('slackAppManifest', () => {
       'message.groups',
       'message.im',
       'message.mpim',
+      'app_home_opened',
     ]) {
       expect(events).toContain(event)
     }
-    expect(events).toHaveLength(5)
+    expect(events).toHaveLength(6)
   })
 
   it('requests every scope the platform calls', () => {
@@ -75,10 +76,25 @@ describe('slackAppManifest', () => {
       'chat:write',
       'files:write',
       'users:read',
+      'assistant:write',
     ]) {
       expect(scopes).toContain(scope)
     }
-    expect(scopes).toHaveLength(12)
+    expect(scopes).toHaveLength(13)
+  })
+
+  it('creates the app as an agent app', () => {
+    const lines = yaml.split('\n')
+    const agentView = lines.indexOf('  agent_view:')
+    expect(agentView).toBeGreaterThan(lines.indexOf('features:'))
+    expect(agentView).toBeLessThan(lines.indexOf('oauth_config:'))
+    const description = /^ {4}agent_description: "(.+)"$/.exec(lines[agentView + 1] ?? '')
+    // Slack refuses a manifest whose agent_view has no description or one over 300 characters.
+    expect(description).not.toBeNull()
+    expect(description![1].length).toBeGreaterThan(0)
+    expect(description![1].length).toBeLessThanOrEqual(300)
+    // "New apps can only use agent_view": the legacy key must not come back.
+    expect(yaml).not.toContain('assistant_view')
   })
 
   it('disables socket mode, which this platform does not use', () => {
