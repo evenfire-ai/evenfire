@@ -872,8 +872,7 @@ export class WorkflowService {
     // Capture provider into local const — eliminates non-null assertions inside async loop
     // and prevents concurrent configure() from nullifying mid-execution.
     const provider = this.currentProvider!
-    // Likewise capture the soul: a stale attempt of this step that finishes later (e.g. one held
-    // at approval past the coordinator timeout) clears the stored soul, not this one.
+    // Per attempt: a stale attempt that ends later clears the stored soul, not this one.
     const soulContent = this.soulOverrideActive ? this.stepSoulContent : this.globalSoulContent
     if (this.soulOverrideActive && this.stepSoulContent) {
       logger.info(
@@ -1622,7 +1621,7 @@ export class WorkflowService {
 
   // ─── SOUL Management ──────────────────────────────────────────────
 
-  /** Stores the step soul, or clears a stale one when the configure carries none. */
+  /** A configure without a soul clears one no attempt used. */
   private applyStepSoul(soul: string | undefined): void {
     this.stepSoulContent = soul ?? null
     this.soulOverrideActive = soul !== undefined

@@ -41,8 +41,7 @@ const SNIPPET_RUNNER_NOT_READY = 'snippet_runner not ready'
 const SOUL_INJECTION_RETRY_DELAYS_MS = [1_000, 2_000, 4_000]
 /** Must match MAX_STEP_SOUL_BYTES in restEndpoints.ts. */
 const MAX_STEP_SOUL_BYTES = 65_536
-// A 4xx other than 408/429, or a refused grant, is final. WRC reports mcp-host refusals as
-// 502, which is retried like any 5xx.
+// Final: a 4xx other than 408/429, or a refused grant. Anything else is retried.
 const DEFINITE_INJECTION_FAILURE = /^Model injection (?:failed: 4(?!08|29)\d\d|refused)/
 
 interface RuntimeAgentSpec {
@@ -95,7 +94,7 @@ export interface RuntimeDependencies {
   mcpHost?: McpHostClient | null
   snippetRunner?: SnippetRunnerClient | null
   modelInjection?: typeof requestModelInjection
-  /** Backoff (ms) between retries of a transiently failed soul injection. */
+  /** Waits (ms) before each retry of a soul injection. */
   soulInjectionRetryDelaysMs?: readonly number[]
   waitForMcpHost?: boolean
   mcpHostReadyAttempts?: number
@@ -236,8 +235,7 @@ export async function runWorkflowRuntime(deps: RuntimeDependencies): Promise<Run
       return { exitCode: 0, workflowPhase: 'completed' }
     }
 
-    // Fail before the first step with a clear reason; WRC would only answer a bare 422 at that
-    // step. A resumed run checks only the steps it still has to run.
+    // Fail before the first step with the reason, not a bare 422 later. Skip completed steps.
     for (const step of spec.steps) {
       if (completedStepIds.has(step.id)) continue
       if (isSnippetRuntimeStep(step) || step.agent?.soul === undefined) continue
@@ -340,9 +338,8 @@ export async function runWorkflowRuntime(deps: RuntimeDependencies): Promise<Run
           currentAgent = { provider: stepAgent.provider, model: stepAgent.model }
           needsInitialModelInjection = false
         }
-        // mcp-host clears the soul when each attempt ends, so soul steps are injected per attempt.
-        // WRC configures only a declared provider/model: a step that inherits its model runs
-        // without its soul.
+        // mcp-host clears the soul after each attempt, so soul steps inject per attempt. WRC
+        // configures only a declared model: a step that inherits one runs without its soul.
         const injectSoulPerAttempt =
           stepAgent.soul !== undefined && declaresStepModel(runtimeStep, spec.agent)
         if (stepAgent.soul !== undefined && !injectSoulPerAttempt) {
@@ -700,17 +697,12 @@ function resolveLastCompletedAgent(
   return current
 }
 
-/** True when the step or the recipe declares provider and model, as WRC requires. */
 function declaresStepModel(step: RuntimeStepSpec, defaultAgent: RuntimeAgentSpec | undefined) {
   return Boolean(
     (step.agent?.provider || defaultAgent?.provider) && (step.agent?.model || defaultAgent?.model)
   )
 }
 
-/**
- * Soul steps inject on every attempt, so a transient failure (network, timeout, 5xx, 408, 429)
- * is retried with backoff instead of failing the step; a definite failure is rethrown.
- */
 async function injectWithTransientRetry(
   stepId: string,
   inject: () => Promise<void>,
@@ -757,7 +749,7 @@ async function executeAgenticStepWithRetry(
 
   let lastError: Error | undefined
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-    // Outside the try: an injection failure fails the step instead of consuming an attempt.
+    // Outside the try: a failed injection fails the step, not just this attempt.
     if (beforeAttempt) {
       try {
         await beforeAttempt()

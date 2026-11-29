@@ -47,7 +47,7 @@ export interface ConfigureModelRequest {
   stepId: string
   provider: string
   model: string
-  /** The step's `agent.soul`, read by WRC from the recipe. Wins over `soulStorageRef`. */
+  /** Read by WRC from the recipe; wins over `soulStorageRef`. */
   soulContent?: string
   soulStorageRef?: {
     bucket: string
@@ -685,7 +685,6 @@ export class ModelConfigHandler {
     }
   }
 
-  /** The inline step soul, else the `soulStorageRef` download; a failed download is non-blocking. */
   private async resolveStepSoul(req: ConfigureModelRequest): Promise<string | undefined> {
     if (req.soulContent) return req.soulContent
     if (!req.soulStorageRef || !this.objectStorage) return undefined

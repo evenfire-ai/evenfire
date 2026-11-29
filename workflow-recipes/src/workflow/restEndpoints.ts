@@ -565,7 +565,6 @@ function validateDeclaredModelInjection(
 /** Must match MAX_SOUL_BYTES in mcp-host's workflowService.ts. */
 const MAX_STEP_SOUL_BYTES = 65536
 
-/** The recipe's `spec.steps[stepId].agent.soul`, when it is a non-blank string. */
 function declaredStepSoul(recipe: unknown, stepId: string): string | undefined {
   if (!isRecord(recipe) || !isRecord(recipe.spec) || !Array.isArray(recipe.spec.steps)) {
     return undefined
@@ -774,8 +773,7 @@ export function createWorkflowEndpointHandlers(
       return { status: 500, body: { error: 'Token factory not configured' } }
     }
 
-    // The soul comes from the recipe, never the request. Fail if the recipe is unreadable
-    // rather than configure the step without it.
+    // The soul comes only from the recipe; without the recipe, refuse rather than drop it.
     const recipe = (await readRecipe(recipeName, recipeNamespaceClaim)) as {
       metadata?: { annotations?: Record<string, string> }
     } | null

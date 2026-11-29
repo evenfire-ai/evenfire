@@ -669,7 +669,7 @@ spec:
                               ]
                           soul:
                             type: string
-                            # Counts characters; WRC also refuses more than 65,536 bytes of UTF-8.
+                            # Characters; WRC also caps it at 65,536 bytes.
                             maxLength: 65536
                             description: >-
                               This step's system prompt. It replaces any global SOUL for
