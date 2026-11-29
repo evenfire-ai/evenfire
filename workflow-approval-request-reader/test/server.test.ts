@@ -1242,9 +1242,10 @@ describe('workflow approval request reader server', () => {
     expect(handoffSlackMessageToChannelReader).not.toHaveBeenCalled()
   })
 
-  // Shapes copied from real Slack deliveries: a bot's own post comes back with `bot_id`
-  // and no `subtype`, an edit arrives as a hidden `message_changed`, and an agent app
-  // gets `app_home_opened` when a member opens its Messages tab.
+  // The bot post and the edit keep the fields of deliveries captured from real Slack,
+  // trimmed to what the reader reads: a bot's own post comes back to every app with
+  // `bot_id` and no `subtype`, and an edit arrives as a hidden `message_changed`.
+  // `app_home_opened` was not captured; it follows Slack's event reference.
   it.each([
     [
       'a bot post',
