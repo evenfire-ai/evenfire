@@ -870,8 +870,8 @@ export class WorkflowService {
     return (
       /<tool_call[\s>]|<arg_key>|<arg_value>|<function=|<parameter=/.test(outsideCode) ||
       // `Tool call:` lines, unless enough prose surrounds them.
-      (/^Tool call:\s/im.test(outsideCode) &&
-        outsideCode.replace(/^Tool call:\s.*$/gim, '').trim().length < 100) ||
+      (/^Tool call:[ \t]/im.test(outsideCode) &&
+        outsideCode.replace(/^Tool call:[ \t].*$/gim, '').trim().length < 100) ||
       WorkflowService.isToolCallJson(content.replace(/<\/tool_call>/g, ''))
     )
   }
@@ -880,7 +880,7 @@ export class WorkflowService {
   private static isRealAnswer(content: string, toolCallCount: number): boolean {
     const plain = content
       .replace(/<\/?(?:tool_call|arg_key|arg_value)>/g, '')
-      .replace(/^Tool call:\s.*$/gim, '')
+      .replace(/^Tool call:[ \t].*$/gim, '')
     return (
       !WorkflowService.isToolCallText(content) &&
       plain.trim() !== '' &&
