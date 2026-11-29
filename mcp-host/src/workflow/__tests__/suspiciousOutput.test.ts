@@ -12,7 +12,7 @@
 import { describe, expect, it, vi } from 'vitest'
 import { WorkflowService } from '../workflowService'
 
-// Access private static method via bracket notation for testing; it returns the rule or null.
+// Access private static method via bracket notation for testing
 const isSuspicious = (content: string, toolCallCount: number): boolean => {
   return (WorkflowService as any).isSuspiciousOutput(content, toolCallCount) !== null
 }

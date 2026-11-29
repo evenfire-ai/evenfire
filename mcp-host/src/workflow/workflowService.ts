@@ -831,8 +831,7 @@ export class WorkflowService {
 
   /**
    * Detect suspicious LLM outputs that look like malformed tool calls or
-   * truncated responses rather than genuine analysis content, and name the
-   * rule that matched (null when none did).
+   * truncated responses rather than genuine analysis content.
    *
    * Patterns detected:
    * 1. Contains XML-like tool call fragments (model tried to call tool as text)
@@ -864,26 +863,20 @@ export class WorkflowService {
     return null
   }
 
-  /**
-   * A tool call written as text: call markup outside quoted code, bare `Tool call:` lines, or a
-   * JSON call left after a server stripped the opening tag.
-   */
+  /** Call markup outside quoted code, bare `Tool call:` lines, or a JSON call. */
   private static isToolCallText(content: string): boolean {
-    // Markup inside code spans or blocks is quoted, not a call.
+    // Markup in code spans or blocks is quoted, not a call.
     const outsideCode = content.replace(/```[\s\S]*?```|`[^`\n]*`/g, ' ')
     return (
       /<tool_call[\s>]|<arg_key>|<arg_value>|<function=|<parameter=/.test(outsideCode) ||
-      // History-style `Tool call:` lines, unless real prose surrounds them.
+      // `Tool call:` lines, unless enough prose surrounds them.
       (/^Tool call:\s/im.test(outsideCode) &&
         outsideCode.replace(/^Tool call:\s.*$/gim, '').trim().length < 100) ||
       WorkflowService.isToolCallJson(content.replace(/<\/tool_call>/g, ''))
     )
   }
 
-  /**
-   * Not a tool call, and unflagged when judged whole without stray or quoted tool-call markup and
-   * without `Tool call:` lines copied from the step history.
-   */
+  /** Not a call, and unflagged once stray tags and copied `Tool call:` lines are removed. */
   private static isRealAnswer(content: string, toolCallCount: number): boolean {
     const plain = content
       .replace(/<\/?(?:tool_call|arg_key|arg_value)>/g, '')
@@ -895,7 +888,6 @@ export class WorkflowService {
     )
   }
 
-  /** A tool call written as JSON: an object, or a list of them, with a `name` and its arguments. */
   private static isToolCallJson(text: string): boolean {
     const trimmed = text.trim()
     if (!trimmed.startsWith('{') && !trimmed.startsWith('[')) return false
@@ -914,7 +906,6 @@ export class WorkflowService {
     )
   }
 
-  /** The one corrective a flagged answer gets. Tools stay offered while iterations remain. */
   private static suspiciousOutputCorrective(rule: SuspiciousOutputRule): string {
     if (rule === 'tool-call-fragment') {
       return (
@@ -1016,7 +1007,7 @@ export class WorkflowService {
     let lengthContinuationAttempted = false
     let lengthPartialOutput = ''
     let providerOutputLengthExceeded = false
-    // One corrective per step; the flagged answer is kept as a fallback (see the precedence below).
+    // One corrective per step; the flagged answer is kept as a fallback.
     let correctiveRule: SuspiciousOutputRule | null = null
     let keptOutput: string | null = null
     let keptIsRealAnswer = false
@@ -1026,9 +1017,8 @@ export class WorkflowService {
     let iterationsUsed = 0
 
     /**
-     * A step that fails after the corrective, for any reason (a timeout, a provider or tool error,
-     * the output limit), returns a real kept answer instead and logs the reason, unless the caller
-     * left or a required tool call never succeeded.
+     * After the corrective, any failure returns a real kept answer, unless the caller left or a
+     * required tool call never succeeded.
      */
     const keptAnswerOnFailure = (reason: string): ExecuteStepResponse | null => {
       const rule = correctiveRule
@@ -1536,11 +1526,10 @@ export class WorkflowService {
             continue // Retry with corrective prompt
           }
 
-          // After the corrective, a blank answer or a flagged textual tool call is no answer, and a
-          // kept tool call is never the output. A later real answer beats a kept non-answer. A real
-          // kept answer yields only to a clean, non-call answer of 100+ characters or to a real
-          // answer written after more tool use. Once tools resume, a non-real kept answer gives
-          // way; no answer on the last iteration means they ran out (note first).
+          // After the corrective, a blank answer or flagged call is no answer, and a kept call
+          // never wins. A real kept answer yields only to a clean non-call answer of 100+
+          // characters or to a real one written after more tool use. Once tools resume, other
+          // kept answers give way, and no answer on the last iteration means they ran out.
           const blank = answer.trim() === ''
           const shieldsKept =
             correctiveRule !== null && keptIsRealAnswer && suspiciousRule === null && !blank
@@ -1661,8 +1650,7 @@ export class WorkflowService {
       // than failing the entire workflow — the collected tool results are still valuable.
       if (!finalOutput) {
         const toolSummary = toolsCalled.map(t => `${t.serverName}__${t.toolName}`).join(', ')
-        // Only the corrective can end the loop early without an answer; any other empty end
-        // keeps the iteration-limit note.
+        // Only the corrective ends the loop early without an answer.
         const endedEarly = correctiveRule !== null && iterationsUsed < MAX_ITERATIONS
         const ranOut = !endedEarly
         finalOutput =
@@ -1670,8 +1658,7 @@ export class WorkflowService {
             ? `[Note: Research reached the iteration limit (${MAX_ITERATIONS} iterations, ${toolsCalled.length} tool calls: ${toolSummary}). `
             : `[Note: The model returned no final answer (${iterationsUsed} of ${MAX_ITERATIONS} iterations, ${toolsCalled.length} tool calls: ${toolSummary}). `) +
           `The information gathered above represents partial results. A follow-up step can synthesize these findings.]`
-        // The note stays first so consumers still treat the output as incomplete. A kept tool
-        // call is never appended, and an early end never has a real kept answer.
+        // Note first so consumers see an incomplete output; a kept call is never appended.
         const appendKept =
           correctiveRule !== null && keptOutput !== null && ranOut && !keptIsToolCall
         if (appendKept) finalOutput += `\n\n${keptOutput}`

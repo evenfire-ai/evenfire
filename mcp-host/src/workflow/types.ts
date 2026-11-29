@@ -57,7 +57,6 @@ export interface ExecuteStepRequest {
   requiresApproval?: ApprovalRequest
 }
 
-/** The rule that flagged a step's final answer as suspicious. */
 export type SuspiciousOutputRule = 'tool-call-fragment' | 'short-after-tools' | 'bare-url' | 'empty'
 
 export interface ExecuteStepResponse {
@@ -69,10 +68,7 @@ export interface ExecuteStepResponse {
   tokensUsed?: TokenUsage
   completedAt?: string
   durationMs: number
-  /**
-   * Set only when a suspicious answer got the corrective: keptOriginal says the
-   * output is (or ends with) that first answer rather than a later one.
-   */
+  /** Set when the corrective fired; keptOriginal: the output is, or ends with, the first answer. */
   outputRecovery?: { rule: SuspiciousOutputRule; keptOriginal: boolean }
 }
 
