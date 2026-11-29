@@ -1545,8 +1545,8 @@ export class WorkflowService {
 
           // After the corrective, a blank answer or flagged call is no answer, and a kept call
           // never wins. A real kept answer yields only to a clean non-call answer of 100+
-          // characters or to a real one written after more tool use. Once tools resume, other
-          // kept answers give way, and no answer on the last iteration means they ran out.
+          // characters or, after more tool use, to a flagged answer that is still real. Once
+          // tools resume, other kept answers give way; an empty last iteration hits the limit.
           const blank = answer.trim() === ''
           const shieldsKept =
             correctiveRule !== null && keptIsRealAnswer && suspiciousRule === null && !blank
@@ -1667,7 +1667,7 @@ export class WorkflowService {
       // than failing the entire workflow — the collected tool results are still valuable.
       if (!finalOutput) {
         const toolSummary = toolsCalled.map(t => `${t.serverName}__${t.toolName}`).join(', ')
-        // Only the corrective ends the loop early without an answer.
+        // Only an early end after the corrective gets the no-answer note.
         const endedEarly = correctiveRule !== null && iterationsUsed < MAX_ITERATIONS
         const ranOut = !endedEarly
         finalOutput =

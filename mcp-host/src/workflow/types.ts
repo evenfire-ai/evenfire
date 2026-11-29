@@ -68,7 +68,7 @@ export interface ExecuteStepResponse {
   tokensUsed?: TokenUsage
   completedAt?: string
   durationMs: number
-  /** Set when the corrective fired; keptOriginal: the output is, or ends with, the first answer. */
+  /** On completed steps the corrective touched; keptOriginal: the output has the first answer. */
   outputRecovery?: { rule: SuspiciousOutputRule; keptOriginal: boolean }
 }
 
