@@ -837,7 +837,7 @@ export class WorkflowService {
    * Patterns detected:
    * 1. Contains XML-like tool call fragments (model tried to call tool as text)
    * 2. Very short output after many tool calls (model lost context)
-   * 3. Output is just a URL or code fragment
+   * 3. Output is just a URL
    */
   private static isSuspiciousOutput(
     content: string,
@@ -1026,8 +1026,9 @@ export class WorkflowService {
     let iterationsUsed = 0
 
     /**
-     * A failed retry (timeout, provider error, output limit) returns a real kept answer instead,
-     * unless the caller left or a required tool call never succeeded.
+     * A step that fails after the corrective, for any reason (a timeout, a provider or tool error,
+     * the output limit), returns a real kept answer instead and logs the reason, unless the caller
+     * left or a required tool call never succeeded.
      */
     const keptAnswerOnFailure = (reason: string): ExecuteStepResponse | null => {
       const rule = correctiveRule
