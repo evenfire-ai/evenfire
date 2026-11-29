@@ -926,6 +926,15 @@ export function createServer(cfg = config): http.Server {
           return
         }
       }
+      // Every Slack event subscription arrives as an `event_callback`, and none of them
+      // carries a decision: Slack sends button clicks as `block_actions`. An event that
+      // is neither enrolment nor a usable message (a bot's own post, an edit,
+      // `app_home_opened`) is acknowledged. Answering 400 makes Slack retry it up to
+      // three times.
+      if (medium === 'slack' && isSlackEventCallback(payload)) {
+        writeJson(res, 200, { ok: true, ignored: true })
+        return
+      }
       if (medium === 'teams' && auth.teamsTarget) {
         const isWorkflowApprovalAction = teamsIsWorkflowApprovalAction(payload)
         const message = isWorkflowApprovalAction ? null : normalizeProviderMessage(medium, payload)

@@ -1242,6 +1242,79 @@ describe('workflow approval request reader server', () => {
     expect(handoffSlackMessageToChannelReader).not.toHaveBeenCalled()
   })
 
+  // Shapes copied from real Slack deliveries: a bot's own post comes back with `bot_id`
+  // and no `subtype`, an edit arrives as a hidden `message_changed`, and an agent app
+  // gets `app_home_opened` when a member opens its Messages tab.
+  it.each([
+    [
+      'a bot post',
+      {
+        type: 'message',
+        bot_id: 'B123',
+        user: 'UAPP',
+        team: 'T123',
+        channel: 'C123',
+        text: 'Workflow finished.',
+        ts: '1710001000.000001',
+      },
+    ],
+    [
+      'an edit',
+      {
+        type: 'message',
+        subtype: 'message_changed',
+        hidden: true,
+        channel: 'C123',
+        ts: '1710001000.000002',
+        message: { type: 'message', user: 'U123', text: 'hola again', ts: '1710001000.000003' },
+      },
+    ],
+    [
+      'app_home_opened',
+      {
+        type: 'app_home_opened',
+        user: 'U123',
+        channel: 'D123',
+        tab: 'messages',
+        event_ts: '1710001000.000004',
+      },
+    ],
+  ])('acknowledges a Slack event it does not handle (%s) instead of answering 400', async (_name, event) => {
+    vi.mocked(verifySlackTargetSignature).mockResolvedValueOnce({
+      ok: true,
+      hostRef: 'sandbox-recipes/figure-d-recipe',
+      communicationChannelRef: 'channels/slack-app',
+      providerWorkspaceId: 'T123',
+      replyInThreads: false,
+      replyOnlyWhenMentioned: true,
+      channelName: 'slack-app',
+      channelNamespace: 'channels',
+    })
+    const body = JSON.stringify({
+      type: 'event_callback',
+      team_id: 'T123',
+      event_id: 'Ev-unhandled-event',
+      event,
+    })
+    const timestamp = `${Math.floor(Date.now() / 1000)}`
+
+    const response = await postWebhook(
+      baseConfig,
+      'slack',
+      body,
+      {
+        'x-slack-request-timestamp': timestamp,
+        'x-slack-signature': 'v0=signature',
+      },
+      SLACK_TARGET_ID
+    )
+
+    expect(response).toEqual({ status: 200, body: { ok: true, ignored: true } })
+    expect(verifySlackTargetSignature).toHaveBeenCalledTimes(1)
+    expect(handoffSlackMessageToChannelReader).not.toHaveBeenCalled()
+    expect(submitMcpHostDecision).not.toHaveBeenCalled()
+  })
+
   it('dedupes Slack message and app_mention envelopes for the same message', async () => {
     vi.mocked(verifySlackTargetSignature).mockResolvedValue({
       ok: true,
