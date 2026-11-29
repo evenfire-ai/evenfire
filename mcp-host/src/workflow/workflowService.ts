@@ -865,10 +865,9 @@ export class WorkflowService {
 
   /** Call markup outside quoted code, `Tool call:` lines and their arguments, or a JSON call. */
   private static isToolCallText(content: string): boolean {
-    // A text that is a single fenced block is judged by what the fence holds.
+    // Markup quoted in code is not a call, unless the whole text is one fenced block.
     const fence = /^```\w*\n([\s\S]*)\n```$/.exec(content.trim())
     const body = fence && !fence[1].includes('\n```') ? fence[1] : content
-    // Markup in code spans or blocks is quoted, not a call.
     const outsideCode = body.replace(/```[\s\S]*?```|`[^`\n]*`/g, ' ')
     return (
       /<tool_call[\s>]|<arg_key>|<arg_value>|<function=|<parameter=/.test(outsideCode) ||
@@ -914,13 +913,12 @@ export class WorkflowService {
     return candidates.some(WorkflowService.parsesAsToolCall)
   }
 
-  /** A JSON object or array, parsed; undefined for any other text. */
   private static parseJsonValue(text: string): unknown {
     if (!text.startsWith('{') && !text.startsWith('[')) return undefined
     try {
       return JSON.parse(text)
     } catch {
-      return undefined // not JSON, so not a JSON value
+      return undefined // model text that is not JSON is expected, not an error
     }
   }
 
@@ -1558,10 +1556,11 @@ export class WorkflowService {
             continue // Retry with corrective prompt
           }
 
-          // After the corrective, a blank answer or flagged call is no answer, and a kept call
-          // never wins. A real kept answer yields only to a clean non-call answer of 100+
-          // characters or, after more tool use, to a flagged answer that is still real. Once
-          // tools resume, other kept answers give way; an empty last iteration hits the limit.
+          // After the corrective, a blank answer, or a call that is flagged or competes with a
+          // real kept answer, is no answer, and a kept call never wins. A real kept answer
+          // yields only to a clean answer of 100+ characters or, after more tool use, to a
+          // flagged answer that is still real. Once tools resume, other kept answers give way,
+          // and no answer on the last iteration hits the iteration limit.
           const blank = answer.trim() === ''
           const shieldsKept =
             correctiveRule !== null && keptIsRealAnswer && suspiciousRule === null && !blank
