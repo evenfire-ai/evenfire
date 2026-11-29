@@ -94,7 +94,6 @@ export interface RuntimeDependencies {
   mcpHost?: McpHostClient | null
   snippetRunner?: SnippetRunnerClient | null
   modelInjection?: typeof requestModelInjection
-  /** Waits (ms) before each retry of a soul injection. */
   soulInjectionRetryDelaysMs?: readonly number[]
   waitForMcpHost?: boolean
   mcpHostReadyAttempts?: number
@@ -235,7 +234,7 @@ export async function runWorkflowRuntime(deps: RuntimeDependencies): Promise<Run
       return { exitCode: 0, workflowPhase: 'completed' }
     }
 
-    // Fail before the first step with the reason, not a bare 422 later. Skip completed steps.
+    // Fail before the first step with the reason, not a bare 422 later.
     for (const step of spec.steps) {
       if (completedStepIds.has(step.id)) continue
       if (isSnippetRuntimeStep(step) || step.agent?.soul === undefined) continue

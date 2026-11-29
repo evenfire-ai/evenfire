@@ -673,7 +673,7 @@ spec:
                             maxLength: 65536
                             description: >-
                               This step's system prompt. It replaces any global SOUL for
-                              the step and is cleared when the step ends. It needs provider
+                              the step and is cleared after each attempt. It needs provider
                               and model on the step or in spec.agent; a step that inherits
                               its model from the previous step runs without it.
                       requiresApproval:
