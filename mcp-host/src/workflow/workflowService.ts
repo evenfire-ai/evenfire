@@ -863,17 +863,23 @@ export class WorkflowService {
     return null
   }
 
-  /** Call markup outside quoted code, bare `Tool call:` lines, or a JSON call. */
+  /** Call markup outside quoted code, `Tool call:` lines and their arguments, or a JSON call. */
   private static isToolCallText(content: string): boolean {
     // Markup in code spans or blocks is quoted, not a call.
     const outsideCode = content.replace(/```[\s\S]*?```|`[^`\n]*`/g, ' ')
     return (
       /<tool_call[\s>]|<arg_key>|<arg_value>|<function=|<parameter=/.test(outsideCode) ||
-      // `Tool call:` lines, unless enough prose surrounds them.
-      (/^Tool call:[ \t]/im.test(outsideCode) &&
-        outsideCode.replace(/^Tool call:[ \t].*$/gim, '').trim().length < 100) ||
+      WorkflowService.isToolCallLines(outsideCode) ||
       WorkflowService.isToolCallJson(content.replace(/<\/tool_call>/g, ''))
     )
+  }
+
+  /** `Tool call:` lines, each alone or with its JSON arguments, and under 100 other characters. */
+  private static isToolCallLines(text: string): boolean {
+    const parts = text.split(/^Tool call:[ \t].*$/im)
+    if (parts.length < 2) return false
+    const other = parts.filter(part => WorkflowService.parseJsonValue(part.trim()) === undefined)
+    return other.join('').trim().length < 100
   }
 
   /** Not a call, and unflagged once stray tags and copied `Tool call:` lines are removed. */
@@ -904,14 +910,19 @@ export class WorkflowService {
     return candidates.some(WorkflowService.parsesAsToolCall)
   }
 
-  private static parsesAsToolCall(candidate: string): boolean {
-    if (!candidate.startsWith('{') && !candidate.startsWith('[')) return false
-    let parsed: unknown
+  /** A JSON object or array, parsed; undefined for any other text. */
+  private static parseJsonValue(text: string): unknown {
+    if (!text.startsWith('{') && !text.startsWith('[')) return undefined
     try {
-      parsed = JSON.parse(candidate)
+      return JSON.parse(text)
     } catch {
-      return false // not JSON, so not a JSON call
+      return undefined // not JSON, so not a JSON value
     }
+  }
+
+  private static parsesAsToolCall(candidate: string): boolean {
+    const parsed = WorkflowService.parseJsonValue(candidate)
+    if (parsed === undefined) return false
     return (Array.isArray(parsed) ? parsed : [parsed]).some(call => {
       if (typeof call !== 'object' || call === null) return false
       const fn = (call as { function?: unknown }).function
