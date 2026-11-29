@@ -865,8 +865,11 @@ export class WorkflowService {
 
   /** Call markup outside quoted code, `Tool call:` lines and their arguments, or a JSON call. */
   private static isToolCallText(content: string): boolean {
+    // A text that is a single fenced block is judged by what the fence holds.
+    const fence = /^```\w*\n([\s\S]*)\n```$/.exec(content.trim())
+    const body = fence && !fence[1].includes('\n```') ? fence[1] : content
     // Markup in code spans or blocks is quoted, not a call.
-    const outsideCode = content.replace(/```[\s\S]*?```|`[^`\n]*`/g, ' ')
+    const outsideCode = body.replace(/```[\s\S]*?```|`[^`\n]*`/g, ' ')
     return (
       /<tool_call[\s>]|<arg_key>|<arg_value>|<function=|<parameter=/.test(outsideCode) ||
       WorkflowService.isToolCallLines(outsideCode) ||
