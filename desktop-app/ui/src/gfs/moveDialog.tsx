@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useInfiniteQuery, useQueryClient } from '@tanstack/react-query'
-import { Button, IconButton, StatusBanner } from '@components/Common'
+import { Button } from 'antd'
+import { StatusBanner } from '@components/Common'
 import { IconCheck, IconChevronRight, IconClose, IconContexts } from '@components/SidebarNav/icons'
 import { GFS_DRIVE_MAIN } from '@constants/gfsBrowser'
 import {
@@ -137,27 +138,27 @@ function GfsMoveTreeFolder({
     >
       <div className="da-gfs-move-dialog__tree-row">
         {canExpand ? (
-          <IconButton
+          <Button
             aria-expanded={isExpanded}
             className={`da-gfs-move-dialog__tree-toggle${isExpanded ? ' is-expanded' : ''}`}
-            label={`${isExpanded ? 'Collapse' : 'Expand'} ${folder.name}`}
+            aria-label={`${isExpanded ? 'Collapse' : 'Expand'} ${folder.name}`}
+            htmlType="button"
+            icon={<IconChevronRight />}
             onClick={() => onToggle(folder.resourceId)}
-            size="sm"
-            variant="ghost"
-          >
-            <IconChevronRight />
-          </IconButton>
+            size="small"
+            type="text"
+          />
         ) : (
           <span className="da-gfs-move-dialog__tree-toggle-placeholder" aria-hidden="true" />
         )}
         <Button
-          align="start"
           aria-selected={selectedDestination?.resourceId === folder.resourceId}
           block
           className="da-gfs-move-dialog__tree-select"
-          color="neutral"
+          htmlType="button"
           onClick={() => onSelect(folder)}
-          variant="text"
+          size="small"
+          type="text"
         >
           <span className="da-gfs-move-dialog__tree-folder-icon" aria-hidden="true">
             <IconContexts />
@@ -197,8 +198,8 @@ function GfsMoveTreeFolder({
               <Button
                 loading={childQuery.isFetchingNextPage}
                 onClick={() => void childQuery.fetchNextPage()}
-                size="sm"
-                variant="outline"
+                size="small"
+                type="default"
               >
                 Load more
               </Button>
@@ -527,15 +528,15 @@ export function GfsMoveDialog({
             <h3>Move “{target.name}”</h3>
           </span>
           <span className="da-gfs-manage-dialog__top-actions">
-            <IconButton
+            <Button
               disabled={closeLocked}
-              label="Close move dialog"
+              aria-label="Close move dialog"
+              htmlType="button"
+              icon={<IconClose />}
               onClick={closeDialog}
-              size="sm"
-              variant="ghost"
-            >
-              <IconClose />
-            </IconButton>
+              size="small"
+              type="text"
+            />
           </span>
         </header>
         <div className="da-gfs-manage-dialog__body">
@@ -554,8 +555,8 @@ export function GfsMoveDialog({
             <Button
               disabled={busy || !selectedDestination || !isAuthorityCurrent()}
               onClick={() => void retryPermissionCheck()}
-              size="sm"
-              variant="outline"
+              size="small"
+              type="default"
             >
               Retry permission check
             </Button>
@@ -571,13 +572,13 @@ export function GfsMoveDialog({
                 <strong>{numberedNameProposal}</strong>?
               </p>
               <div className="da-gfs-move-dialog__action-buttons">
-                <Button onClick={() => settleNumberedNameConsent(true)} type="button">
+                <Button htmlType="button" onClick={() => settleNumberedNameConsent(true)}>
                   Move as {numberedNameProposal}
                 </Button>
                 <Button
+                  htmlType="button"
                   onClick={() => settleNumberedNameConsent(false)}
-                  type="button"
-                  variant="outline"
+                  type="default"
                 >
                   Keep current name
                 </Button>
@@ -641,8 +642,8 @@ export function GfsMoveDialog({
                     <Button
                       loading={accessibleQuery.isFetchingNextPage}
                       onClick={() => void accessibleQuery.fetchNextPage()}
-                      size="sm"
-                      variant="outline"
+                      size="small"
+                      type="default"
                     >
                       Load more
                     </Button>
@@ -662,7 +663,7 @@ export function GfsMoveDialog({
               )}
             </span>
             <span className="da-gfs-move-dialog__action-buttons">
-              <Button disabled={closeLocked} onClick={closeDialog} type="button" variant="ghost">
+              <Button disabled={closeLocked} htmlType="button" onClick={closeDialog} type="text">
                 Cancel
               </Button>
               <Button
@@ -679,7 +680,8 @@ export function GfsMoveDialog({
                 }
                 loading={busy}
                 onClick={() => void commit()}
-                type="button"
+                htmlType="button"
+                type="primary"
               >
                 Move
               </Button>

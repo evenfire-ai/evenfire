@@ -1,9 +1,8 @@
-import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useId, useMemo, useState } from 'react'
+import { Alert, Button, Select, Space } from 'antd'
 import type { HostModelOption } from '@hooks/useChatStore'
-import { useClickOutside } from '@hooks/useClickOutside'
 import { useHostModels } from '@hooks/useHostModels'
 import { isBrokerBackedProvider } from '@lib/hostModelSelectionStore'
-import { Pill } from '../Common'
 
 export interface ModelSelectorProps {
   /** The agent IS the hostRef for desktop chats (mirrors ContextWindowIndicator). */
@@ -82,9 +81,6 @@ export function ModelSelector({ agentRef, chatId, placement = 'down' }: ModelSel
   } = useHostModels(agentRef, chatId)
   const [open, setOpen] = useState(false)
   const [applied, setApplied] = useState(false)
-  const containerRef = useRef<HTMLDivElement | null>(null)
-
-  useClickOutside(containerRef, open, () => setOpen(false))
 
   // Reset transient popover UI when the chat/agent changes — the hook is mounted
   // un-keyed, so without this a lingering "applies to your next message" badge or
@@ -93,16 +89,6 @@ export function ModelSelector({ agentRef, chatId, placement = 'down' }: ModelSel
     setOpen(false)
     setApplied(false)
   }, [agentRef, chatId])
-
-  // ESC closes the popover, matching AgentTitleSelector's keyboard UX.
-  useEffect(() => {
-    if (!open) return
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') setOpen(false)
-    }
-    window.addEventListener('keydown', onKeyDown)
-    return () => window.removeEventListener('keydown', onKeyDown)
-  }, [open])
 
   // Auto-dismiss the confirmation badge.
   useEffect(() => {
@@ -155,18 +141,15 @@ export function ModelSelector({ agentRef, chatId, placement = 'down' }: ModelSel
   if (!data && state === 'error') {
     return (
       <div className={rootClassName}>
-        <Pill
-          tone="warning"
-          size="sm"
-          interactive
-          className="model-selector-chip"
+        <Button
           aria-label="Models unavailable — retry loading the model list"
           title={loadError ?? 'The model list could not be loaded. Retry.'}
           onClick={() => void refresh()}
+          size="small"
+          type="text"
         >
-          <span className="model-selector-chip-glyph" aria-hidden="true" />
-          <span className="model-selector-chip-label">Models unavailable</span>
-        </Pill>
+          Models unavailable
+        </Button>
       </div>
     )
   }
@@ -186,16 +169,13 @@ export function ModelSelector({ agentRef, chatId, placement = 'down' }: ModelSel
         data-provider={data.provider}
         data-model={effectiveModel}
       >
-        <Pill
-          tone="neutral"
-          size="sm"
+        <span
           className="model-selector-chip model-selector-chip--disabled"
           aria-label={`Model ${effectiveLabel} (selection unavailable)`}
           title="Model selection is unavailable right now — using the host default."
         >
-          <span className="model-selector-chip-glyph" aria-hidden="true" />
-          <span className="model-selector-chip-label">{effectiveLabel}</span>
-        </Pill>
+          {effectiveLabel}
+        </span>
       </div>
     )
   }
@@ -203,41 +183,80 @@ export function ModelSelector({ agentRef, chatId, placement = 'down' }: ModelSel
   return (
     <div
       className={rootClassName}
-      ref={containerRef}
       data-testid={`model-selector-${placement}`}
       data-host-ref={agentRef}
       data-provider={data.provider}
       data-model={effectiveModel}
     >
-      <Pill
-        tone={data.sessionModelBlocked ? 'warning' : 'neutral'}
-        size="sm"
-        interactive
+      <Select
+        allowClear={false}
         className="model-selector-chip"
-        aria-haspopup="menu"
-        aria-expanded={open}
         aria-label={`Model — ${effectiveLabel}`}
         data-testid="selected-chat-model"
-        data-model-id={effectiveModel}
-        title={imageHint}
         aria-describedby={imageHint ? imageHintId : undefined}
-        onClick={() => {
-          clearError()
-          if (!open) void refresh()
-          setOpen(prev => !prev)
+        value={effectiveModel || undefined}
+        placeholder={SELECT_MODEL_LABEL}
+        status={error ? 'error' : data.sessionModelBlocked ? 'warning' : undefined}
+        disabled={saving}
+        options={[
+          ...(effectiveModel && !offeredModels.some(option => option.name === effectiveModel)
+            ? [{ value: effectiveModel, label: effectiveLabel, disabled: true }]
+            : []),
+          ...offeredModels.map(option => ({
+            value: option.name,
+            label: option.displayName?.trim() || option.name,
+            disabled: saving,
+          })),
+        ]}
+        labelRender={({ label, value }) =>
+          label || modelLabel(String(value), data.models) || effectiveLabel
+        }
+        showSearch={false}
+        open={open}
+        placement={placement === 'up' ? 'topLeft' : 'bottomLeft'}
+        onOpenChange={nextOpen => {
+          if (nextOpen && !open) {
+            clearError()
+            void refresh()
+          }
+          setOpen(nextOpen)
         }}
-      >
-        <span className="model-selector-chip-glyph" aria-hidden="true" />
-        <span className="model-selector-chip-label">{effectiveLabel}</span>
-        <svg
-          className="model-selector-chip-caret"
-          viewBox="0 0 16 16"
-          aria-hidden="true"
-          focusable="false"
-        >
-          <path d={caretPath} />
-        </svg>
-      </Pill>
+        onChange={model => void handleSelect(model)}
+        onClear={undefined}
+        popupRender={menu => (
+          <div className="model-selector-popup-content">
+            <Space orientation="vertical" size={4}>
+              {data.sessionModelBlocked ? (
+                <Alert
+                  message={
+                    <>
+                      Your previous model <strong>{data.sessionModelBlocked}</strong> is no longer
+                      allowed — using the default.
+                    </>
+                  }
+                  type="warning"
+                />
+              ) : null}
+              {conflicted ? (
+                <Alert
+                  message="This chat’s model changed elsewhere — re-checking the current selection."
+                  type="warning"
+                />
+              ) : null}
+              {error ? <Alert title={error} type="error" /> : null}
+            </Space>
+            {menu}
+            {offeredModels.length === 0 ? (
+              <span className="model-selector-notice">No models are available for this agent.</span>
+            ) : null}
+          </div>
+        )}
+        getPopupContainer={() => document.body}
+        optionRender={option => (
+          <span data-testid={`model-option-${String(option.value)}`}>{option.label}</span>
+        )}
+        title={imageHint}
+      />
       {imageHint && (
         <span id={imageHintId} className="visually-hidden">
           {imageHint}
@@ -248,63 +267,6 @@ export function ModelSelector({ agentRef, chatId, placement = 'down' }: ModelSel
         <span className="model-selector-applied" role="status" aria-live="polite">
           Applies to your next message
         </span>
-      )}
-
-      {open && (
-        <div className="model-selector-popover" role="menu" aria-label="Select model">
-          {data.sessionModelBlocked && (
-            <p className="model-selector-notice model-selector-notice--warning">
-              Your previous model <strong>{data.sessionModelBlocked}</strong> is no longer allowed —
-              using the default.
-            </p>
-          )}
-          {conflicted && (
-            <p className="model-selector-notice model-selector-notice--warning" role="status">
-              This chat’s model changed elsewhere — re-checking the current selection.
-            </p>
-          )}
-          {error && (
-            <p className="model-selector-notice model-selector-notice--error" role="alert">
-              {error}
-            </p>
-          )}
-          {offeredModels.length ? (
-            <ul className="model-selector-list">
-              {offeredModels.map(option => {
-                const isActive = option.name === effectiveModel
-                return (
-                  <li key={option.name}>
-                    <button
-                      type="button"
-                      role="menuitemradio"
-                      data-testid={`model-option-${option.name}`}
-                      aria-checked={isActive}
-                      className={`model-selector-item${isActive ? ' model-selector-item--active' : ''}`}
-                      disabled={saving}
-                      onClick={() => void handleSelect(option.name)}
-                    >
-                      <span className="model-selector-item-label">
-                        {option.displayName?.trim() || option.name}
-                      </span>
-                      {isActive && (
-                        <svg
-                          className="model-selector-item-check"
-                          viewBox="0 0 16 16"
-                          aria-hidden="true"
-                          focusable="false"
-                        >
-                          <path d="m3.5 8.5 3 3 6-6" />
-                        </svg>
-                      )}
-                    </button>
-                  </li>
-                )
-              })}
-            </ul>
-          ) : (
-            <p className="model-selector-notice">No models are available for this agent.</p>
-          )}
-        </div>
       )}
     </div>
   )

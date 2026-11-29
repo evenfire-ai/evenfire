@@ -1,4 +1,6 @@
 import type { NextFunction, Request, Response } from 'express'
+import { respondAuthenticationFailure } from './routes/rpc.js'
+import { respondControlApiAuthorityUnavailable } from './services/hostAccessDenial.js'
 import { UpstreamBodyReadError } from './services/upstreamBody.js'
 import { isUpstreamTimeoutError } from './services/wakeAndHold.js'
 
@@ -27,6 +29,9 @@ export function apiErrorHandler(
   res: Response,
   _next: NextFunction
 ): void {
+  if (respondControlApiAuthorityUnavailable(res, err)) return
+  if (respondAuthenticationFailure(res, err)) return
+
   if (isUpstreamTimeoutError(err)) {
     res.status(504).json({ error: 'Gateway Timeout' })
     return
@@ -44,8 +49,7 @@ export function apiErrorHandler(
     return
   }
 
-  res.status(500).json({
-    error: 'Internal Server Error',
-    message: err instanceof Error ? err.message : 'Unknown error',
-  })
+  // Host route callers log sanitized descriptions before forwarding errors here;
+  // never echo upstream response or request body text to the client.
+  res.status(500).json({ error: 'Internal Server Error' })
 }

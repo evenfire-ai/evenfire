@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import type { ReactNode } from 'react'
+import type { ReactNode, RefObject } from 'react'
 import { flushSync } from 'react-dom'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { AgentChatActionsProvider } from '@contexts/AgentChatActionsContext'
@@ -133,10 +133,12 @@ function WorkspaceHarness({
   activeChatId,
   messages = baseMessages,
   chatMessagesLoading = false,
+  scrollContainerRef = { current: null },
 }: {
   activeChatId: string
   messages?: AgentChatMessage[]
   chatMessagesLoading?: boolean
+  scrollContainerRef?: RefObject<HTMLElement | null>
 }) {
   const groupedMessages = messages.reduce<
     Array<{ role: 'user' | 'assistant' | 'system'; items: AgentChatMessage[] }>
@@ -233,7 +235,7 @@ function WorkspaceHarness({
                 messages={messages}
                 chatMessagesLoading={chatMessagesLoading}
               >
-                <AgentWorkspace mode="chat" />
+                <AgentWorkspace mode="chat" scrollContainerRef={scrollContainerRef} />
               </ChatActionsProvider>
             </ChatThreadStateProvider>
           </ChatListProvider>
@@ -283,22 +285,38 @@ beforeEach(() => {
   })
 })
 
-describe('AgentWorkspace chat header scroll behavior', () => {
-  it('keeps the chat header visible while the active thread scrolls', () => {
+describe('AgentWorkspace chat scroll control', () => {
+  it('hides the chat header while scrolling down and reveals it while scrolling up', () => {
     const container = document.createElement('div')
+    const scrollContainer = document.createElement('div')
+    let scrollTop = 0
+    Object.defineProperty(scrollContainer, 'scrollTop', {
+      configurable: true,
+      get: () => scrollTop,
+      set: (value: number) => {
+        scrollTop = value
+      },
+    })
     document.body.append(container)
-    const view = render(<WorkspaceHarness activeChatId="chat-a" />, { container })
-    const { thread, setScrollTop } = setScrollableThread()
+    const view = render(
+      <WorkspaceHarness activeChatId="chat-a" scrollContainerRef={{ current: scrollContainer }} />,
+      { container }
+    )
     const workspace = container.querySelector('.agent-page')
-    expect(workspace?.classList.contains('agent-page--chat-header-sticky')).toBe(true)
+    expect(workspace?.classList.contains('agent-page--chat-scroll-nav')).toBe(true)
+    expect(workspace?.classList.contains('chat-scroll-nav-visible')).toBe(true)
 
-    setScrollTop(50)
-    fireEvent.scroll(thread, { bubbles: false })
-    expect(workspace?.classList.contains('agent-page--chat-header-sticky')).toBe(true)
+    scrollTop = 50
+    fireEvent.scroll(scrollContainer)
+    expect(workspace?.classList.contains('chat-scroll-nav-visible')).toBe(false)
 
-    setScrollTop(35)
-    fireEvent.scroll(thread, { bubbles: false })
-    expect(workspace?.classList.contains('agent-page--chat-header-sticky')).toBe(true)
+    scrollTop = 35
+    fireEvent.scroll(scrollContainer)
+    expect(workspace?.classList.contains('chat-scroll-nav-visible')).toBe(true)
+
+    scrollTop = 15
+    fireEvent.scroll(scrollContainer)
+    expect(workspace?.classList.contains('chat-scroll-nav-visible')).toBe(true)
 
     view.unmount()
     container.remove()

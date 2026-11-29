@@ -890,6 +890,7 @@ describe('FileExplorerTree — unreadable rows refuse activation (R1-H1)', () =>
     const { onOpenPreview, pushToast, download } = await renderExpandedVault()
 
     const fileButton = screen.getByRole('button', { name: /secret\.pdf.*No access/ })
+    expect(fileButton.classList.contains('da-file-explorer__label--no-access')).toBe(true)
 
     fireEvent.click(fileButton)
     fireEvent.keyDown(fileButton, { key: 'Enter' })

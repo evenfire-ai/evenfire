@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useId, useRef, useState } from 'react'
 import { Alert, Button, Descriptions, Flex, Modal, Tag, Typography } from 'antd'
 import type { GfsInheritedAccessDialogProps, GfsInheritedAccessRole } from './types'
 
@@ -27,7 +27,15 @@ export function GfsInheritedAccessDialog({
   onConfirm,
   onCancel,
 }: GfsInheritedAccessDialogProps) {
+  const bodyId = useId()
   const cancelButtonRef = useRef<HTMLButtonElement | null>(null)
+  const panelRef = useCallback(
+    (panel: HTMLDivElement | null) => {
+      panel?.setAttribute('role', 'alertdialog')
+      panel?.setAttribute('aria-describedby', bodyId)
+    },
+    [bodyId]
+  )
   const previousActiveElementRef = useRef<HTMLElement | null>(null)
   const [showHelp, setShowHelp] = useState(false)
   // Keyed on open/close transitions, not the request object identity: the
@@ -74,7 +82,12 @@ export function GfsInheritedAccessDialog({
   return (
     <Modal
       open={open}
-      title={showHelp ? 'How sharing works in EvenDrive' : title}
+      title={
+        <h3 className="da-gfs-inherited-access-dialog__title">
+          {showHelp ? 'How sharing works in EvenDrive' : title}
+        </h3>
+      }
+      panelRef={panelRef}
       onCancel={() => {
         if (!busy) onCancel()
       }}
@@ -100,7 +113,9 @@ export function GfsInheritedAccessDialog({
                 Cancel
               </Button>
               <Button
+                aria-label={isRemove ? 'Remove' : 'Update role'}
                 danger={isRemove}
+                disabled={busy}
                 htmlType="button"
                 loading={busy}
                 onClick={onConfirm}
@@ -115,17 +130,17 @@ export function GfsInheritedAccessDialog({
       }
       closable={false}
       destroyOnHidden
-      keyboard={!busy}
+      keyboard={false}
       mask={{ closable: !busy }}
     >
       {showHelp ? (
-        <ul>
+        <ul id={bodyId}>
           {HELP_POINTS.map(point => (
             <li key={point}>{point}</li>
           ))}
         </ul>
       ) : (
-        <Flex vertical gap="middle">
+        <Flex id={bodyId} vertical gap="middle">
           <Typography.Paragraph>
             {lead} Alternatively, create a folder with limited access.{' '}
             <Button htmlType="button" onClick={() => setShowHelp(true)} size="small" type="link">

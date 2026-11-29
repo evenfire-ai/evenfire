@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { useState } from 'react'
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { AuthContext, type AuthContextValue } from '@contexts/AuthContext'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
@@ -28,10 +28,12 @@ import {
 import { GfsWatchEventSource, mainDriveKey } from '@/gfs/__fixtures__/gfsWatchEvents'
 import { GfsActionHost } from '..'
 import { delegationAffordances } from '../../../../../src/gfs/delegation.js'
+import { installAntdDomEnvironment } from '../../../test/antdDomEnvironment'
 import { useGfsActionHost } from '../context'
 import type { GfsActionHostContextValue, GfsHostActionTarget } from '../types'
 
 const SCOPE = ':user-a:team-a'
+beforeEach(installAntdDomEnvironment)
 const me = {
   id: 'user-a',
   email: 'a@example.test',

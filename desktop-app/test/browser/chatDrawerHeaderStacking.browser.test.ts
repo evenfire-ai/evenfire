@@ -97,7 +97,7 @@ describe('chat drawer titlebar overlay paint order', () => {
       ;(element as HTMLElement).style.zIndex = '200'
     })
 
-    expect(await topmostAtOverlap(page)).toBe('content-panel')
+    expect(await topmostAtOverlap(page)).toBe('chat-drawer')
     await page.close()
   })
 

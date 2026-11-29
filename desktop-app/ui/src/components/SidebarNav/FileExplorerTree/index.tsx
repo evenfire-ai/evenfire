@@ -1,10 +1,12 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useInfiniteQuery, useQueryClient } from '@tanstack/react-query'
-import { Badge, Button, IconButton, StatusBanner } from '@components/Common'
+import { Button as AntButton } from 'antd'
+import { Badge, StatusBanner } from '@components/Common'
 import { useGfsActionHost } from '@components/GfsActionHost/context'
 import type { GfsHostActionId, GfsHostActionTarget } from '@components/GfsActionHost/types'
 import { GfsFileIcon } from '@components/GfsFileIcon'
 import { GfsResourceMenu } from '@components/GfsResourceMenu'
+import { IconCheck } from '@components/SidebarNav/icons'
 import {
   FOLDER_HOVER_EXPAND_DELAY_MS,
   GFS_DRIVE_MAIN,
@@ -468,29 +470,26 @@ function FileExplorerNode({
         onDrop={isDirectory ? handleRowDrop : undefined}
       >
         {isDirectory ? (
-          <IconButton
+          <AntButton
             aria-expanded={isExpanded}
             className={`da-file-explorer__toggle${isExpanded ? ' is-expanded' : ''}`}
-            label={`${isExpanded ? 'Collapse' : 'Expand'} ${label}`}
+            aria-label={`${isExpanded ? 'Collapse' : 'Expand'} ${label}`}
+            htmlType="button"
+            icon={<IconChevronRight />}
             onClick={() => onToggle(node.resourceId)}
             onContextMenu={handleRowContextMenu}
             onMouseDown={disarmKeyboardOpen}
-            size="sm"
-            variant="ghost"
-          >
-            <IconChevronRight />
-          </IconButton>
+            size="small"
+            type="text"
+          />
         ) : (
           <span className="da-file-explorer__toggle-placeholder" aria-hidden="true" />
         )}
-        <Button
-          align="start"
+        <AntButton
           block
-          className={`da-file-explorer__label${isSelected ? ' is-selected' : ''}${
-            isUnreadable ? ' da-file-explorer__label--no-access' : ''
-          }`}
-          color="neutral"
+          className={`da-file-explorer__label${isUnreadable ? ' da-file-explorer__label--no-access' : ''}`}
           draggable={canDrag}
+          htmlType="button"
           onClick={handleRowClick}
           onContextMenu={handleRowContextMenu}
           onDoubleClick={handleRowDoubleClick}
@@ -499,7 +498,7 @@ function FileExplorerNode({
           onDragEnd={canDrag ? onNodeDragEnd : undefined}
           onKeyDown={handleRowKeyDown}
           title={canDrag ? `Drag ${label} into a folder to move it` : undefined}
-          variant="text"
+          type="text"
         >
           <span className="da-file-explorer__icon" aria-hidden="true">
             {isDirectory ? <IconContexts /> : <GfsFileIcon name={node.name} />}
@@ -512,7 +511,10 @@ function FileExplorerNode({
               No access
             </Badge>
           ) : null}
-        </Button>
+          <span className="da-file-explorer__selected-icon" aria-hidden="true">
+            {isSelected ? <IconCheck /> : null}
+          </span>
+        </AntButton>
       </div>
       {isExpanded ? (
         <div className="da-file-explorer__group" role="group">
@@ -555,14 +557,15 @@ function FileExplorerNode({
           ))}
           {hasMoreChildren ? (
             <div className="da-file-explorer__more">
-              <Button
+              <AntButton
                 loading={childQuery.isFetchingNextPage}
                 onClick={() => void childQuery.fetchNextPage()}
-                size="xs"
-                variant="text"
+                size="small"
+                htmlType="button"
+                type="text"
               >
                 Load more
-              </Button>
+              </AntButton>
             </div>
           ) : null}
           {!loadingChildren && !childError && childItems.length === 0 && !hasMoreChildren ? (
@@ -1347,9 +1350,9 @@ export function FileExplorerTree({
             Your current session cannot access these files. Sign in again or contact an
             administrator.
           </p>
-          <Button onClick={() => ctrl.retryAccess()} size="xs" variant="text">
+          <AntButton onClick={() => ctrl.retryAccess()} size="small" htmlType="button" type="text">
             Retry file access
-          </Button>
+          </AntButton>
         </div>
       ) : ctrl.accessibleNotice ? (
         <p className="da-file-explorer__message muted">{ctrl.accessibleNotice}</p>
@@ -1399,14 +1402,15 @@ export function FileExplorerTree({
           ))}
           {ctrl.hasMoreAccessible ? (
             <div className="da-file-explorer__more">
-              <Button
+              <AntButton
                 loading={ctrl.isFetchingMoreAccessible}
                 onClick={() => ctrl.loadMoreAccessible()}
-                size="xs"
-                variant="text"
+                size="small"
+                htmlType="button"
+                type="text"
               >
                 Load more
-              </Button>
+              </AntButton>
             </div>
           ) : null}
         </div>

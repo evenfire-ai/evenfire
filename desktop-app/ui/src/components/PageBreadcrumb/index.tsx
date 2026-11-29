@@ -14,6 +14,7 @@ export function PageBreadcrumb({ ariaLabel, items }: PageBreadcrumbProps) {
           title: item.onClick ? (
             <Button
               aria-current={isCurrent ? 'page' : undefined}
+              className={item.className}
               htmlType="button"
               onClick={item.onClick}
               size="small"
@@ -22,7 +23,10 @@ export function PageBreadcrumb({ ariaLabel, items }: PageBreadcrumbProps) {
               {item.label}
             </Button>
           ) : (
-            <Typography.Text aria-current={isCurrent ? 'page' : undefined}>
+            <Typography.Text
+              aria-current={isCurrent ? 'page' : undefined}
+              className={item.className}
+            >
               {item.label}
             </Typography.Text>
           ),

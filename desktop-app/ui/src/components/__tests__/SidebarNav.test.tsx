@@ -213,7 +213,7 @@ describe('SidebarNav logo', () => {
   it('uses the restored hard-drive icon inside the EvenDrive nav item', () => {
     const { container } = render(<SidebarNav {...baseProps()} />)
     const filesLink = container.querySelector('[data-testid="nav-files"]')
-    const icon = filesLink?.querySelector('.nav-icon svg')
+    const icon = filesLink?.querySelector('.ui-nav-item__icon svg')
     expect(icon?.getAttribute('viewBox')).toBe('0 0 24 24')
     expect(icon?.getAttribute('aria-hidden')).toBe('true')
     expect(icon?.querySelectorAll('line').length).toBe(3)

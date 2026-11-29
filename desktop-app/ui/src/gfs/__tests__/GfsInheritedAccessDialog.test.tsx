@@ -25,7 +25,11 @@ describe('GfsInheritedAccessDialog', () => {
       <GfsInheritedAccessDialog request={changeRequest} onCancel={vi.fn()} onConfirm={vi.fn()} />
     )
 
-    const dialog = screen.getByRole('dialog', { name: 'Update role on parent folder?' })
+    const dialog = screen.getByRole('alertdialog', { name: 'Update role on parent folder?' })
+    expect(
+      within(dialog).getByRole('heading', { name: 'Update role on parent folder?', level: 3 })
+    ).toBeTruthy()
+    expect(document.getElementById(dialog.getAttribute('aria-describedby')!)).toBeTruthy()
     expect(within(dialog).getByText('Update role on parent folder?')).toBeTruthy()
     expect(
       within(dialog).getByText(
@@ -58,7 +62,7 @@ describe('GfsInheritedAccessDialog', () => {
       />
     )
 
-    const dialog = screen.getByRole('dialog', { name: 'Remove from parent folder?' })
+    const dialog = screen.getByRole('alertdialog', { name: 'Remove from parent folder?' })
     expect(within(dialog).getByText('Remove from parent folder?')).toBeTruthy()
     expect(
       within(dialog).getByText(
@@ -83,17 +87,23 @@ describe('GfsInheritedAccessDialog', () => {
       <GfsInheritedAccessDialog request={changeRequest} onCancel={vi.fn()} onConfirm={vi.fn()} />
     )
 
-    const dialog = screen.getByRole('dialog', { name: 'Update role on parent folder?' })
+    const dialog = screen.getByRole('alertdialog', { name: 'Update role on parent folder?' })
     fireEvent.click(within(dialog).getByRole('button', { name: 'Learn more' }))
-    expect(within(dialog).getByText('How sharing works in EvenDrive')).toBeTruthy()
+    const helpDialog = screen.getByRole('alertdialog', {
+      name: 'How sharing works in EvenDrive',
+    })
     expect(
-      within(dialog).getByText(
+      within(helpDialog).getByRole('heading', { name: 'How sharing works in EvenDrive', level: 3 })
+    ).toBeTruthy()
+    expect(document.getElementById(helpDialog.getAttribute('aria-describedby')!)).toBeTruthy()
+    expect(
+      within(helpDialog).getByText(
         "You can't give someone less access on a single file than they have on its parent folder."
       )
     ).toBeTruthy()
-    expect(within(dialog).getByText(/create a folder with limited access/)).toBeTruthy()
+    expect(within(helpDialog).getByText(/create a folder with limited access/)).toBeTruthy()
 
-    fireEvent.click(within(dialog).getByRole('button', { name: 'Back' }))
+    fireEvent.click(within(helpDialog).getByRole('button', { name: 'Back' }))
     expect(within(dialog).getByText('Update role on parent folder?')).toBeTruthy()
   })
 
@@ -112,6 +122,18 @@ describe('GfsInheritedAccessDialog', () => {
     )
     fireEvent.click(screen.getByRole('button', { name: 'Update role' }))
     expect(onConfirm).toHaveBeenCalledTimes(1)
+  })
+
+  it('leaves Escape cancellation to the owning Share dialog', () => {
+    const onCancel = vi.fn()
+    render(
+      <GfsInheritedAccessDialog request={changeRequest} onCancel={onCancel} onConfirm={vi.fn()} />
+    )
+
+    fireEvent.keyDown(screen.getByRole('alertdialog'), { key: 'Escape', keyCode: 27 })
+
+    expect(onCancel).not.toHaveBeenCalled()
+    expect(screen.getByRole('alertdialog', { name: 'Update role on parent folder?' })).toBeTruthy()
   })
 
   it('renders nothing without a request', () => {
@@ -144,7 +166,10 @@ describe('GfsInheritedAccessDialog', () => {
     expect(document.activeElement).toBe(opener)
 
     rerender(<Harness request={changeRequest} />)
-    const dialog = screen.getByRole('dialog', { name: 'Update role on parent folder?' })
+    const dialog = screen.getByRole('alertdialog', { name: 'Update role on parent folder?' })
+    expect(dialog.getAttribute('aria-describedby')).toBeTruthy()
+    expect(document.getElementById(dialog.getAttribute('aria-describedby')!)).toBeTruthy()
+    expect(document.querySelectorAll('[role="dialog"], [role="alertdialog"]')).toHaveLength(1)
     expect(within(dialog).getByText(/will also change permissions on a parent folder/)).toBeTruthy()
     // Focus lands on the safe cancel action while open…
     await waitFor(() => expect(document.activeElement?.textContent).toBe('Cancel'))

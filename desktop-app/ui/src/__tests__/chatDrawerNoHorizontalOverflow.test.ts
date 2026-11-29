@@ -88,11 +88,10 @@ describe('chat drawer — no horizontal overflow', () => {
   // Ant Design owns the composer submenu's portal placement; the app stylesheet
   // only bounds its dimensions. The title selector still uses its own fixed
   // geometry because it is not an Ant Design popup.
-  it('bounds the portaled composer submenu and title selector without drawer overrides', () => {
-    const composerSubmenu = ruleBody('.composer-reference-submenu')
-    expect(composerSubmenu).toMatch(/width:\s*min\(/)
-    expect(composerSubmenu).toMatch(/max-height:/)
+  it('keeps composer menu sizing global and the title selector fixed', () => {
+    expect(ruleBody('.composer-reference-menu-panel')).toMatch(/min-width:\s*210px/)
     expect(ruleBody('.agent-title-selector-menu')).toMatch(/position:\s*fixed/)
+    expect(styles).not.toContain('.chat-drawer .composer-reference-menu-panel')
     expect(styles).not.toContain('.chat-drawer .composer-reference-submenu')
   })
 })

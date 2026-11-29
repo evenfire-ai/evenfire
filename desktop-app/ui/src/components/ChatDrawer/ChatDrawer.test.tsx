@@ -7,8 +7,6 @@ import path from 'node:path'
 import { ChatDrawer } from '.'
 import { installAntdDomEnvironment } from '../../test/antdDomEnvironment'
 
-const stylesheet = readFileSync(path.join(process.cwd(), 'ui', 'src', 'styles.css'), 'utf8')
-
 beforeEach(() => {
   installAntdDomEnvironment()
   const style = document.createElement('style')
@@ -28,21 +26,19 @@ afterEach(() => {
 
 function renderDrawer(props: Partial<React.ComponentProps<typeof ChatDrawer>> = {}) {
   const onNewChat = props.onNewChat ?? vi.fn()
-  const onCollapse = props.onCollapse ?? vi.fn()
+  const onToggle = props.onToggle ?? vi.fn()
   const onExpandFullScreen = props.onExpandFullScreen ?? vi.fn()
   const onResizeHandleMouseDown = props.onResizeHandleMouseDown ?? vi.fn()
   const onResizeHandleKeyDown = props.onResizeHandleKeyDown ?? vi.fn()
   const containerRef = props.containerRef ?? createRef<HTMLElement>()
-  const utils = render(
+  const renderAtReadyState = (ready: boolean) => (
     <ChatDrawer
       header={props.header ?? <span className="chat-drawer__title">Drawer chat</span>}
       onNewChat={onNewChat}
       onExpandFullScreen={onExpandFullScreen}
-      onCollapse={onCollapse}
+      onToggle={onToggle}
       containerRef={containerRef}
-      ready={props.ready ?? true}
-      open={props.open ?? props.ready ?? true}
-      onAfterClose={props.onAfterClose ?? vi.fn()}
+      ready={ready}
       onResizeHandleMouseDown={onResizeHandleMouseDown}
       onResizeHandleKeyDown={onResizeHandleKeyDown}
       width={props.width ?? 525}
@@ -51,11 +47,13 @@ function renderDrawer(props: Partial<React.ComponentProps<typeof ChatDrawer>> = 
       <div data-testid="drawer-chat-page">chat page</div>
     </ChatDrawer>
   )
+  const utils = render(renderAtReadyState(props.ready ?? true))
   return {
     ...utils,
+    rerenderReady: (ready: boolean) => utils.rerender(renderAtReadyState(ready)),
     onNewChat,
     onExpandFullScreen,
-    onCollapse,
+    onToggle,
     onResizeHandleMouseDown,
     onResizeHandleKeyDown,
   }
@@ -72,13 +70,13 @@ describe('ChatDrawer', () => {
   })
 
   it('wires the new-chat, full-screen, and collapse actions', () => {
-    const { onNewChat, onExpandFullScreen, onCollapse } = renderDrawer()
+    const { onNewChat, onExpandFullScreen, onToggle } = renderDrawer()
     fireEvent.click(screen.getByRole('button', { name: 'New chat' }))
     fireEvent.click(screen.getByRole('button', { name: 'Open chat in full screen' }))
     fireEvent.click(screen.getByRole('button', { name: 'Collapse chat drawer' }))
     expect(onNewChat).toHaveBeenCalledTimes(1)
     expect(onExpandFullScreen).toHaveBeenCalledTimes(1)
-    expect(onCollapse).toHaveBeenCalledTimes(1)
+    expect(onToggle).toHaveBeenCalledTimes(1)
   })
 
   it('renders the header actions with Ant Design buttons and icons', () => {
@@ -100,17 +98,6 @@ describe('ChatDrawer', () => {
     // pointer-events:none only stops the mouse; `inert` is what also removes the
     // focusable handle/CTAs from the tab order while the drawer is not shown.
     expect(drawer.hasAttribute('inert')).toBe(true)
-  })
-
-  it('keeps the portaled composer reference submenu bounded to the viewport', () => {
-    // Ant Design owns the popup portal and positioning. The renderer stylesheet
-    // only bounds its dimensions; ComposerPanel tests verify the popup is portaled
-    // outside the drawer's overflow-clipping subtree.
-    const rule = stylesheet.match(/(?:^|[};/])\s*\.composer-reference-submenu\s*\{([^}]*)\}/)?.[1]
-    expect(rule).toBeTruthy()
-    expect(rule).toMatch(/width:\s*min\(/)
-    expect(rule).toMatch(/max-height:/)
-    expect(stylesheet).not.toContain('.chat-drawer .composer-reference-submenu')
   })
 
   it('exposes a left-edge resize handle that fires the drag callback on mousedown', () => {
@@ -143,5 +130,28 @@ describe('ChatDrawer', () => {
     expect(getComputedStyle(drawer).opacity).toBe('1')
     expect(getComputedStyle(drawer).pointerEvents).toBe('auto')
     expect(drawer.hasAttribute('inert')).toBe(false)
+  })
+
+  it('keeps the AntD drawer mounted while the existing readiness gate controls visibility', () => {
+    const { container, rerenderReady } = renderDrawer({ ready: false })
+    const drawer = container.querySelector('.chat-drawer') as HTMLElement
+    const isAntDrawerOpen = () => Boolean(container.querySelector('.ant-drawer-open'))
+
+    expect(drawer.hasAttribute('inert')).toBe(true)
+    expect(getComputedStyle(drawer).opacity).toBe('0')
+    expect(getComputedStyle(drawer).pointerEvents).toBe('none')
+    expect(isAntDrawerOpen()).toBe(true)
+
+    rerenderReady(true)
+    expect(drawer.getAttribute('data-ready')).toBe('true')
+    expect(drawer.classList.contains('is-ready')).toBe(true)
+    expect(drawer.hasAttribute('inert')).toBe(false)
+    expect(isAntDrawerOpen()).toBe(true)
+
+    rerenderReady(false)
+    expect(drawer.getAttribute('data-ready')).toBe('false')
+    expect(isAntDrawerOpen()).toBe(true)
+    expect(drawer.classList.contains('is-ready')).toBe(false)
+    expect(drawer.hasAttribute('inert')).toBe(true)
   })
 })

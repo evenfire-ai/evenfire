@@ -62,7 +62,7 @@ app.whenReady().then(async () => {
     await window.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(html)}`)
     await window.webContents.executeJavaScript(`(() => {
       document.querySelector('.window-titlebar__leading').innerHTML =
-        '<button class="ui-icon-button compact-navigation-toggle" type="button">Menu</button>'
+        '<button class="ant-btn compact-navigation-toggle" type="button">Menu</button>'
     })()`)
     const closed = await layout(window)
     assert.equal(closed.compact, true, '700px window uses the compact navigation breakpoint')

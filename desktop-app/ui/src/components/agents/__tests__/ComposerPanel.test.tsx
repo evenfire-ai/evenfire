@@ -231,66 +231,32 @@ describe.each([
   ['inline new-chat', true],
   ['docked conversation', false],
 ])('ComposerPanel %s', (_name, inline) => {
-  it('closes a submenu 400ms after hover moves to another action', async () => {
-    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
-    try {
-      render(<ComposerPanel inline={inline} />)
-      fireEvent.click(screen.getByRole('button', { name: 'Add context' }))
+  it('closes a submenu immediately when hover moves to another action', async () => {
+    render(<ComposerPanel inline={inline} />)
+    fireEvent.click(screen.getByRole('button', { name: 'Add context' }))
 
-      const submenu = () => document.querySelector('.composer-reference-submenu')
-      const pluginsItem = screen.getByRole('menuitem', { name: /Plugins/ })
-      const connectorsItem = screen.getByRole('menuitem', { name: /Connectors/ })
-      const uploadItem = screen.getByRole('menuitem', { name: 'Upload Files' })
+    const pluginsItem = screen.getByRole('menuitem', { name: /Plugins/ })
+    const uploadItem = screen.getByRole('menuitem', { name: 'Upload Files' })
+    fireEvent.mouseEnter(pluginsItem)
+    expect(await screen.findByRole('menuitem', { name: 'Loading plugins...' })).toBeTruthy()
+    expect(pluginsItem.getAttribute('aria-expanded')).toBe('true')
 
-      fireEvent.mouseEnter(pluginsItem)
-      await act(async () => {
-        await vi.advanceTimersByTimeAsync(16)
-      })
-      const pluginsSubmenu = submenu()
-      expect(pluginsSubmenu).toBeTruthy()
-      expect(pluginsItem.getAttribute('aria-expanded')).toBe('true')
-      fireEvent.mouseLeave(pluginsItem)
-      fireEvent.mouseEnter(pluginsSubmenu as HTMLElement)
-      await act(async () => {
-        await vi.advanceTimersByTimeAsync(400)
-      })
-      expect(screen.getByRole('menuitem', { name: 'No plugins available' })).toBeTruthy()
+    fireEvent.mouseEnter(uploadItem)
+    expect(screen.queryByRole('menuitem', { name: 'Loading plugins...' })).toBeNull()
+    expect(pluginsItem.getAttribute('aria-expanded')).toBe('false')
+  })
 
-      fireEvent.mouseLeave(pluginsSubmenu as HTMLElement)
-      fireEvent.mouseEnter(uploadItem)
-      await act(async () => {
-        await vi.advanceTimersByTimeAsync(399)
-      })
-      expect(screen.getByRole('menuitem', { name: 'No plugins available' })).toBeTruthy()
-      expect(pluginsItem.getAttribute('aria-expanded')).toBe('true')
+  it('positions the portaled submenu in the viewport', async () => {
+    render(<ComposerPanel inline={inline} />)
+    fireEvent.click(screen.getByRole('button', { name: 'Add context' }))
+    fireEvent.mouseEnter(screen.getByRole('menuitem', { name: /Plugins/ }))
+    await screen.findByRole('menuitem', { name: 'Loading plugins...' })
 
-      fireEvent.mouseEnter(connectorsItem)
-      await act(async () => {
-        await vi.advanceTimersByTimeAsync(16)
-      })
-      expect(screen.getByRole('menuitem', { name: 'No connectors available' })).toBeTruthy()
-      expect(connectorsItem.getAttribute('aria-expanded')).toBe('true')
-      await act(async () => {
-        await vi.advanceTimersByTimeAsync(400)
-      })
-      expect(screen.getByRole('menuitem', { name: 'No connectors available' })).toBeTruthy()
-      expect(connectorsItem.getAttribute('aria-expanded')).toBe('true')
-
-      fireEvent.mouseLeave(connectorsItem)
-      fireEvent.mouseEnter(uploadItem)
-      await act(async () => {
-        await vi.advanceTimersByTimeAsync(399)
-      })
-      expect(screen.getByRole('menuitem', { name: 'No connectors available' })).toBeTruthy()
-      expect(connectorsItem.getAttribute('aria-expanded')).toBe('true')
-      await act(async () => {
-        await vi.advanceTimersByTimeAsync(1)
-      })
-      expect(connectorsItem.getAttribute('aria-expanded')).toBe('false')
-    } finally {
-      vi.clearAllTimers()
-      vi.useRealTimers()
-    }
+    const submenu = document.querySelector('.composer-reference-submenu') as HTMLElement
+    expect(submenu.parentElement).toBe(document.body)
+    expect(submenu.style.position).toBe('fixed')
+    expect(submenu.style.maxHeight).toBe('min(420px, 65vh)')
+    expect(submenu.style.overflowY).toBe('auto')
   })
 
   it('renders add-context labels through Ant Design menu slots', () => {
@@ -299,7 +265,7 @@ describe.each([
 
     for (const label of ['Plugins', 'Connectors']) {
       const item = screen.getByRole('menuitem', { name: new RegExp(label) })
-      const title = item.querySelector('.ant-dropdown-menu-title-content')
+      const title = item.querySelector('.ant-menu-title-content')
 
       expect(title).toBeTruthy()
       expect(title?.textContent).toContain(label)
@@ -308,7 +274,7 @@ describe.each([
 
     const agentFilesItem = screen.queryByRole('menuitem', { name: 'Agent Files' })
     if (agentFilesItem) {
-      const title = agentFilesItem.querySelector('.ant-dropdown-menu-title-content')
+      const title = agentFilesItem.querySelector('.ant-menu-title-content')
       expect(title).toBeTruthy()
       expect(title?.textContent).toContain('Agent Files')
       expect(title?.querySelector('div')).toBeNull()

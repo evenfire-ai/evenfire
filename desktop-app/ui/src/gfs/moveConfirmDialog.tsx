@@ -41,6 +41,16 @@ export function GfsMoveConfirmDialog({
   }, [])
 
   useEffect(() => {
+    const handleBackdropMouseDown = (event: MouseEvent) => {
+      const modalRoot = cancelButtonRef.current?.closest('.ant-modal-root')
+      const mask = modalRoot?.querySelector('.ant-modal-mask')
+      if (event.target === mask && !busy) onCancel()
+    }
+    document.addEventListener('mousedown', handleBackdropMouseDown)
+    return () => document.removeEventListener('mousedown', handleBackdropMouseDown)
+  }, [busy, onCancel])
+
+  useEffect(() => {
     const keepTabInsideDialog = (event: KeyboardEvent) => {
       if (event.key !== 'Tab') return
       const panel = dialogRef.current?.closest<HTMLElement>('[role="dialog"]')
@@ -78,9 +88,13 @@ export function GfsMoveConfirmDialog({
     <Modal
       open
       title={
-        <span aria-label={`Move folder ${request.sourceName} to ${request.destinationName}`}>
+        <Typography.Title
+          aria-label={`Move folder ${request.sourceName} to ${request.destinationName}`}
+          className="da-gfs-move-confirm-dialog__title"
+          level={3}
+        >
           Move “{request.sourceName}” to “{request.destinationName}”?
-        </span>
+        </Typography.Title>
       }
       onCancel={() => {
         if (!busy) onCancel()
@@ -113,7 +127,7 @@ export function GfsMoveConfirmDialog({
       closable={false}
       destroyOnHidden
       keyboard={!busy}
-      mask={{ closable: !busy }}
+      mask={{ closable: false }}
       panelRef={dialogRef}
     >
       <Flex vertical gap="middle">

@@ -1,4 +1,5 @@
 import { useEffect, useRef } from 'react'
+import type { RefObject } from 'react'
 import { useAgentActivityContext } from '@contexts/AgentActivityContext'
 import { useNavigationContext } from '@contexts/NavigationContext'
 import { Alert, Card, Empty, Flex, Skeleton, Spin, Typography } from 'antd'
@@ -6,7 +7,11 @@ import { AgentWorkspace } from '@components/agents/AgentWorkspace'
 import { useAgentsDataController } from '@hooks/domain/useAgentsDataController'
 import { pickLatestAgent } from '@lib/agents'
 
-export function ChatPage() {
+type ChatPageProps = {
+  scrollContainerRef: RefObject<HTMLElement | null>
+}
+
+export function ChatPage({ scrollContainerRef }: ChatPageProps) {
   const { agentNames, loading, error } = useAgentsDataController()
   const { selectedAgent, handleSelectChatAgent: onSelectAgent } = useNavigationContext()
   const { agentLastActiveByAgent } = useAgentActivityContext()
@@ -43,19 +48,22 @@ export function ChatPage() {
           ) : error ? (
             <Alert showIcon title={error} type="error" />
           ) : (
-            <Empty description="You do not currently have authorized agents in this team." />
+            <Flex vertical gap="middle">
+              <Typography.Title level={4}>No agents available</Typography.Title>
+              <Empty description="You do not currently have authorized agents in this team." />
+            </Flex>
           )}
         </Card>
       </section>
     )
   }
 
-  return <AgentWorkspace mode="chat" />
+  return <AgentWorkspace mode="chat" scrollContainerRef={scrollContainerRef} />
 }
 
 function ChatPageSkeleton() {
   return (
-    <section aria-busy="true" aria-label="Loading chat">
+    <section className="agent-page chat-page-skeleton" aria-busy="true" aria-label="Loading chat">
       <Flex vertical gap="large">
         <Skeleton active paragraph={{ rows: 1 }} />
         <Skeleton active paragraph={{ rows: 3 }} />

@@ -502,22 +502,28 @@ describe('App activates app tabs only through its activation seam', () => {
     await renderApp()
     const storeSelectedId = controller.workspaceTabs.activeTabId
     expect(storeSelectedId).toBeTruthy()
-    expect(screen.getByRole('tab', { selected: true }).getAttribute('data-workspace-tab-id')).toBe(
-      storeSelectedId
-    )
+    expect(
+      screen
+        .getByRole('button', { pressed: true })
+        .closest('[data-workspace-tab-id]')
+        ?.getAttribute('data-workspace-tab-id')
+    ).toBe(storeSelectedId)
     const appLaunchCount = sandboxUi.open.mock.calls.length
 
     act(() => sidebarHarness.props?.onSelect?.(DESKTOP_ROUTES.apps))
     await waitFor(() => expect(controller.appsPickerActive).toBe(true))
     expect(controller.workspaceTabs.activeTabId).toBe(storeSelectedId)
-    expect(screen.queryAllByRole('tab', { selected: true })).toHaveLength(0)
+    expect(screen.queryAllByRole('button', { pressed: true })).toHaveLength(0)
 
     act(() => sidebarHarness.props?.onSelect?.(DESKTOP_ROUTES.chat))
     await waitFor(() => expect(controller.appsPickerActive).toBe(false))
     expect(controller.workspaceTabs.activeTabId).toBe(storeSelectedId)
-    expect(screen.getByRole('tab', { selected: true }).getAttribute('data-workspace-tab-id')).toBe(
-      storeSelectedId
-    )
+    expect(
+      screen
+        .getByRole('button', { pressed: true })
+        .closest('[data-workspace-tab-id]')
+        ?.getAttribute('data-workspace-tab-id')
+    ).toBe(storeSelectedId)
     expect(sandboxUi.open).toHaveBeenCalledTimes(appLaunchCount)
   })
 
@@ -525,14 +531,14 @@ describe('App activates app tabs only through its activation seam', () => {
     await renderApp()
     await openFromSidebar(ALPHA, 1)
 
-    fireEvent.click(screen.getByRole('tab', { name: 'New chat', selected: false }))
+    fireEvent.click(screen.getByRole('button', { name: 'New chat', pressed: false }))
     await flushMacrotask()
-    fireEvent.click(screen.getByRole('tab', { name: 'Alpha', selected: false }))
+    fireEvent.click(screen.getByRole('button', { name: 'Alpha', pressed: false }))
     await waitFor(() => expect(sandboxUi.open).toHaveBeenCalledTimes(2))
     await flushMacrotask()
 
     // Closing the active chat tab activates its right neighbor, the Alpha tab.
-    fireEvent.click(screen.getByRole('tab', { name: 'New chat', selected: false }))
+    fireEvent.click(screen.getByRole('button', { name: 'New chat', pressed: false }))
     await flushMacrotask()
     fireEvent.click(screen.getByRole('button', { name: 'Close New chat' }))
     await waitFor(() => expect(sandboxUi.open).toHaveBeenCalledTimes(3))
@@ -645,8 +651,8 @@ describe('App activates app tabs only through its activation seam', () => {
   it('keeps a pending store update when a tab shortcut activates another tab', async () => {
     await renderWithRetitledLiveAlpha(() => shortcutCommandCb?.('tabs.select1', 'host'))
 
-    expect(screen.getByRole('tab', { name: 'New chat', selected: true })).toBeTruthy()
-    expect(screen.getByRole('tab', { name: 'Alpha Inbox', selected: false })).toBeTruthy()
+    expect(screen.getByRole('button', { name: 'New chat', pressed: true })).toBeTruthy()
+    expect(screen.getByRole('button', { name: 'Alpha Inbox', pressed: false })).toBeTruthy()
     expectActivationsOnlyThroughSeam(1)
   })
 
@@ -655,8 +661,8 @@ describe('App activates app tabs only through its activation seam', () => {
       fireEvent.click(screen.getByRole('button', { name: 'Close New chat' }))
     )
 
-    expect(screen.queryByRole('tab', { name: 'New chat' })).toBeNull()
-    expect(screen.getByRole('tab', { name: 'Alpha Inbox', selected: true })).toBeTruthy()
+    expect(screen.queryByRole('button', { name: 'New chat' })).toBeNull()
+    expect(screen.getByRole('button', { name: 'Alpha Inbox', pressed: true })).toBeTruthy()
     expectActivationsOnlyThroughSeam(1)
   })
 })

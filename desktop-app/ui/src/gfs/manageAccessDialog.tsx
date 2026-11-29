@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
+import { Button as AntButton } from 'antd'
 import { isEditorGfsPermissions, planGfsInheritedRoleChange } from '@clerum/gfs-interaction-policy'
-import { Button, IconButton, StatusBanner } from '@components/Common'
+import { StatusBanner } from '@components/Common'
 import { GfsFileIcon } from '@components/GfsFileIcon'
 import { IconClose, IconContexts } from '@components/SidebarNav/icons'
 import { GFS_DRIVE_MAIN } from '@constants/gfsBrowser'
@@ -811,18 +812,18 @@ export function GfsManageAccessDialog({
               <h3>Share “{target.name}”</h3>
             </span>
             <span className="da-gfs-manage-dialog__top-actions">
-              <IconButton
+              <AntButton
                 autoFocus
                 disabled={confirmRunning}
-                label="Close share dialog"
+                aria-label="Close share dialog"
+                htmlType="button"
+                icon={<IconClose />}
                 onClick={() => {
                   if (!confirmRunningRef.current) onClose()
                 }}
-                size="sm"
-                variant="ghost"
-              >
-                <IconClose />
-              </IconButton>
+                size="small"
+                type="text"
+              />
             </span>
           </header>
 
@@ -864,15 +865,15 @@ export function GfsManageAccessDialog({
                     <h4>People with access</h4>
                   </div>
                   {listLoadFailed ? (
-                    <Button
+                    <AntButton
                       loading={access.loadingGrants || access.loadingShares}
+                      htmlType="button"
                       onClick={() => void access.retry()}
-                      size="sm"
-                      type="button"
-                      variant="outline"
+                      size="small"
+                      type="default"
                     >
                       Retry
-                    </Button>
+                    </AntButton>
                   ) : null}
                 </div>
                 <GfsGrantList

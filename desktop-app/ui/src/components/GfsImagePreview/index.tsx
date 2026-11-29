@@ -1,16 +1,14 @@
 import { useCallback, useEffect, useId, useRef, useState } from 'react'
-import { createPortal } from 'react-dom'
-import { Button } from '@components/Common'
-import { IconClose, IconCopy } from '@components/SidebarNav/icons'
+import { Button, Modal } from 'antd'
+import { IconClose } from '@components/SidebarNav/icons'
 import { useWorkspaceModalStyle } from '@hooks/useWorkspaceModalStyle'
 import { GfsImagePreviewBody } from './Body'
 import type { GfsImagePreviewProps } from './types'
 
 /**
- * Modal chrome around {@link GfsImagePreviewBody} (spec 18 §3.B.2): portal,
- * backdrop, `role="dialog"`, focus-on-open, Escape-to-close, and the workspace
- * backdrop positioning. The body owns the fetch/copy/size-guard so both this
- * modal and `FilePreviewPage` share one implementation.
+ * Ant Design modal chrome around {@link GfsImagePreviewBody}. The body owns the
+ * fetch/copy/size-guard so this modal and `FilePreviewPage` share one
+ * implementation.
  */
 export function GfsImagePreview({
   byteLength,
@@ -24,7 +22,12 @@ export function GfsImagePreview({
   onDownloadError,
 }: GfsImagePreviewProps) {
   const titleId = useId()
-  const closeButtonRef = useRef<HTMLButtonElement | null>(null)
+  const panelRef = useCallback(
+    (panel: HTMLDivElement | null) => {
+      panel?.setAttribute('aria-labelledby', titleId)
+    },
+    [titleId]
+  )
   const copyContentRef = useRef<(() => Promise<boolean>) | null>(null)
   const copiedResetTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const [copyContentReady, setCopyContentReady] = useState(false)
@@ -70,66 +73,49 @@ export function GfsImagePreview({
 
   useEffect(() => clearCopiedResetTimeout, [clearCopiedResetTimeout])
 
-  useEffect(() => {
-    closeButtonRef.current?.focus()
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') onClose()
-    }
-    window.addEventListener('keydown', handleKeyDown)
-    return () => window.removeEventListener('keydown', handleKeyDown)
-  }, [onClose])
-
-  const closeButton = (
-    <Button
-      className="da-gfs-image-preview-dialog__close"
-      data-preview-close
-      ref={closeButtonRef}
-      aria-label="Close image preview"
-      color="neutral"
-      onClick={onClose}
-      variant="ghost"
-    >
-      <IconClose width={18} height={18} />
-    </Button>
-  )
-
   // This modal is also used by plugin-provided GFS resources, which do not mount
   // FilePreviewPage's shared toolbar. Keep Copy beside Close for both sources.
   const copyButton =
     dataBase64 !== undefined || gfsUri !== undefined ? (
       <Button
         className="da-gfs-image-preview-dialog__copy"
+        htmlType="button"
         aria-label={copied ? 'Copied image to clipboard' : 'Copy image to clipboard'}
-        color="neutral"
         disabled={!copyContentReady}
         onClick={() => void handleCopy()}
-        variant="ghost"
+        size="small"
+        type="text"
       >
-        <IconCopy width={18} height={18} />
         <span className="da-gfs-preview-button__label">{copied ? 'Copied' : 'Copy'}</span>
       </Button>
     ) : null
 
-  return createPortal(
-    <div
-      className="da-gfs-image-preview-modal"
-      role="presentation"
-      style={backdropStyle}
-      onMouseDown={event => {
-        if (event.target === event.currentTarget) onClose()
+  return (
+    <Modal
+      aria-labelledby={titleId}
+      classNames={{ root: 'da-gfs-image-preview-modal' }}
+      closable={{
+        closeIcon: <IconClose width={18} height={18} />,
+        'aria-label': 'Close image preview',
       }}
+      footer={null}
+      mask={{ closable: true }}
+      onCancel={onClose}
+      open
+      panelRef={panelRef}
+      styles={{
+        root: backdropStyle,
+        body: { padding: 0 },
+        container: { padding: 0, background: 'transparent', boxShadow: 'none' },
+      }}
+      title={null}
+      width="min(960px, 100%)"
     >
-      <section
-        className="da-gfs-image-preview-dialog"
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby={titleId}
-      >
+      <section className="da-gfs-image-preview-dialog">
         {unavailable ? (
           <>
             <header className="da-gfs-image-preview-dialog__header">
               <h3 id={titleId}>File unavailable</h3>
-              {closeButton}
             </header>
             <div className="da-gfs-image-preview-dialog__body">
               <div className="empty-state">
@@ -149,17 +135,11 @@ export function GfsImagePreview({
             onDownloadError={onDownloadError}
             onCopyContentReady={handleCopyContentReady}
             titleId={titleId}
-            headerActions={
-              <>
-                {copyButton}
-                {closeButton}
-              </>
-            }
+            headerActions={copyButton}
           />
         )}
       </section>
-    </div>,
-    document.body
+    </Modal>
   )
 }
 

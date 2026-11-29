@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
-import { IconButton, MenuItem } from '@components/Common'
+import { Button as AntButton, Card as AntCard } from 'antd'
 import { IconMoreVertical } from '@components/SidebarNav/icons'
 import { fixedContainingBlockOrigin } from '@lib/fixedContainingBlockOrigin'
 
@@ -95,39 +95,52 @@ export function AccessRowMenu({
 
   return (
     <span className="da-gfs-access-row-menu">
-      <IconButton
+      <AntButton
         aria-expanded={open}
         aria-haspopup="menu"
+        aria-label={`Actions for ${label}`}
         className="da-gfs-resource-menu__trigger"
         disabled={disabled}
-        label={`Actions for ${label}`}
+        htmlType="button"
+        icon={<IconMoreVertical />}
         onClick={() => setOpen(value => !value)}
         ref={triggerRef}
-        size="sm"
-        variant="ghost"
-      >
-        <IconMoreVertical />
-      </IconButton>
+        size="small"
+        type="text"
+      />
       {open
         ? createPortal(
-            <div
+            <AntCard
               aria-label={`Actions for ${label}`}
               className="da-gfs-resource-menu__panel da-gfs-access-row-menu__panel"
               ref={menuRef}
               role="menu"
+              size="small"
+              styles={{
+                body: {
+                  display: 'grid',
+                  gap: 0,
+                  maxHeight: 'calc(100vh - (var(--space-4) * 2))',
+                  overflowY: 'auto',
+                },
+              }}
               style={position ?? { left: 0, top: 0, visibility: 'hidden' }}
             >
-              <MenuItem
-                color="danger"
+              <AntButton
+                className="da-gfs-access-row-menu__remove"
+                htmlType="button"
                 onClick={() => {
                   close(true)
                   void onRemove()
                 }}
                 role="menuitem"
+                size="small"
+                danger
+                type="text"
               >
                 Remove access
-              </MenuItem>
-            </div>,
+              </AntButton>
+            </AntCard>,
             portalContainer ?? document.body
           )
         : null}

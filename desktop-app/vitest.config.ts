@@ -36,6 +36,7 @@ export default defineConfig({
       // Keeps every AppService that a test builds from opening a real GFS watch.
       path.resolve(__dirname, 'testSupport/gfsWatch/inertWatchTransport.ts'),
       path.resolve(__dirname, 'testSupport/testingLibraryAsyncTimeout.ts'),
+      path.resolve(__dirname, 'testSupport/antdBrowserApiMocks.ts'),
     ],
     // Owns the temporary root of the renderer chat fixture's real ChatStore
     // directories and removes it once every test file has finished.

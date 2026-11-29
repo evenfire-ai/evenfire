@@ -122,7 +122,7 @@ const CONNECTORS: RpcConnectorsResult = {
 }
 
 function renderTab() {
-  return render(<AgentWorkspace />)
+  return render(<AgentWorkspace scrollContainerRef={{ current: null }} />)
 }
 
 const healthRow = (name: string) => screen.getByTestId(`mcp-health-row-${name}`)

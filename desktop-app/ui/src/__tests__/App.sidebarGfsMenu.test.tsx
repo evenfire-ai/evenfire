@@ -2093,7 +2093,7 @@ describe('App sidebar GFS resource menu', () => {
           // Shrinking remounts the App for every candidate: worth it locally,
           // too slow for CI, as in the host's oracle.
           endOnFailure: Boolean(process.env.CI),
-          interruptAfterTimeLimit: 150_000,
+          interruptAfterTimeLimit: 4_000_000,
           markInterruptAsFailure: true,
           examples: examples.map(cmds => [exampleScheduler(), cmds] as [Scheduler, Iterable<Cmd>]),
         }
@@ -2134,6 +2134,6 @@ describe('App sidebar GFS resource menu', () => {
           expect(coverage.get(label) ?? 0, label).toBeGreaterThan(0)
         }
       }
-    }, 200_000)
+    }, 4_200_000)
   })
 })

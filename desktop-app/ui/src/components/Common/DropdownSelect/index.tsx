@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import type { KeyboardEvent } from 'react'
 import { createPortal } from 'react-dom'
-import { Button } from '@components/Common/Button'
-import { MenuItem } from '@components/Common/MenuItem'
+import { DownOutlined } from '@ant-design/icons'
+import { Button as AntButton, Card as AntCard } from 'antd'
 import { fixedContainingBlockOrigin } from '@lib/fixedContainingBlockOrigin'
 import type { DropdownSelectProps } from './types'
 
@@ -27,7 +27,7 @@ export function DropdownSelect({
   const rootRef = useRef<HTMLDivElement | null>(null)
   const triggerRef = useRef<HTMLButtonElement | null>(null)
   const menuRef = useRef<HTMLDivElement | null>(null)
-  const optionRefs = useRef<Array<HTMLButtonElement | null>>([])
+  const optionRefs = useRef<Array<HTMLElement | null>>([])
   const selectedIndex = options.findIndex(option => option.value === value)
   const selectedOption = selectedIndex >= 0 ? options[selectedIndex] : null
   const close = useCallback(() => setOpen(false), [])
@@ -125,11 +125,20 @@ export function DropdownSelect({
   }
 
   const menu = open ? (
-    <div
+    <AntCard
       className={`ui-dropdown-select__menu${portal ? ' ui-dropdown-select__menu--portal' : ''}`}
       ref={menuRef}
       role="listbox"
       aria-label={ariaLabel}
+      size="small"
+      styles={{
+        body: {
+          display: 'grid',
+          gap: 'var(--space-0-5)',
+          maxHeight: 260,
+          overflowY: 'auto',
+        },
+      }}
       style={
         portal
           ? portalPosition
@@ -143,8 +152,8 @@ export function DropdownSelect({
       }
     >
       {options.map((option, index) => (
-        <MenuItem
-          active={option.value === value}
+        <AntButton
+          htmlType="button"
           aria-selected={option.value === value}
           className="ui-dropdown-select__option"
           key={option.value}
@@ -153,11 +162,13 @@ export function DropdownSelect({
             optionRefs.current[index] = element
           }}
           role="option"
+          size="small"
+          type={option.value === value ? 'primary' : 'text'}
         >
           {option.label}
-        </MenuItem>
+        </AntButton>
       ))}
-    </div>
+    </AntCard>
   ) : null
 
   return (
@@ -166,24 +177,22 @@ export function DropdownSelect({
       onKeyDown={handleKeyDown}
       ref={rootRef}
     >
-      <Button
-        align="between"
+      <AntButton
         aria-expanded={open}
         aria-haspopup="listbox"
         aria-label={ariaLabel}
         block
         className="ui-dropdown-select__trigger"
         disabled={disabled}
+        htmlType="button"
         id={id}
         onClick={() => setOpen(current => !current)}
         ref={triggerRef}
-        variant="outline"
+        type="default"
       >
-        <span className={selectedOption ? undefined : 'ui-dropdown-select__placeholder'}>
-          {selectedOption?.label ?? placeholder}
-        </span>
-        <span className="ui-dropdown-select__chevron" aria-hidden="true" />
-      </Button>
+        <span>{selectedOption?.label ?? placeholder}</span>
+        <DownOutlined aria-hidden="true" />
+      </AntButton>
       {portal && menu ? createPortal(menu, portalContainer ?? document.body) : menu}
     </div>
   )

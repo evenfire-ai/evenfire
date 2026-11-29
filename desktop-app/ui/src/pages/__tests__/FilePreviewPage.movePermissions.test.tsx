@@ -689,7 +689,7 @@ describe('FilePreviewPage move permission contract', () => {
     const menu = await openPreviewActions()
     fireEvent.click(within(menu).getByRole('menuitem', { name: 'Move to' }))
     const dialog = await screen.findByRole('dialog', { name: 'Move file diagram.png' })
-    await fireEvent.click(await within(dialog).findByRole('treeitem', { name: 'Archive' }))
+    await fireEvent.click(await within(dialog).findByRole('button', { name: 'Archive' }))
     await fireEvent.click(within(dialog).getByRole('button', { name: 'Move here (Archive)' }))
 
     expect(
@@ -721,7 +721,7 @@ describe('FilePreviewPage move permission contract', () => {
     const menu = await openPreviewActions()
     fireEvent.click(within(menu).getByRole('menuitem', { name: 'Move to' }))
     const dialog = await screen.findByRole('dialog', { name: 'Move file diagram.png' })
-    await fireEvent.click(await within(dialog).findByRole('treeitem', { name: 'Archive' }))
+    await fireEvent.click(await within(dialog).findByRole('button', { name: 'Archive' }))
     await fireEvent.click(within(dialog).getByRole('button', { name: 'Move here (Archive)' }))
 
     expect(
@@ -760,7 +760,7 @@ describe('FilePreviewPage move permission contract', () => {
     const menu = await openPreviewActions()
     fireEvent.click(within(menu).getByRole('menuitem', { name: 'Move to' }))
     const dialog = await screen.findByRole('dialog', { name: 'Move file diagram.png' })
-    await fireEvent.click(await within(dialog).findByRole('treeitem', { name: 'Archive' }))
+    await fireEvent.click(await within(dialog).findByRole('button', { name: 'Archive' }))
     await waitFor(() =>
       expect(screen.getByRole('button', { name: 'Move here (Archive)' })).toBeTruthy()
     )
@@ -813,7 +813,7 @@ describe('FilePreviewPage move permission contract', () => {
     const menu = await openPreviewActions()
     fireEvent.click(within(menu).getByRole('menuitem', { name: 'Move to' }))
     const dialog = await screen.findByRole('dialog', { name: 'Move file diagram.png' })
-    await fireEvent.click(await within(dialog).findByRole('treeitem', { name: 'Archive' }))
+    await fireEvent.click(await within(dialog).findByRole('button', { name: 'Archive' }))
     fireEvent.click(within(dialog).getByRole('button', { name: 'Move here (Archive)' }))
 
     expect(
@@ -880,7 +880,7 @@ describe('FilePreviewPage move permission contract', () => {
     const menu = await openPreviewActions()
     fireEvent.click(within(menu).getByRole('menuitem', { name: 'Move to' }))
     const dialog = await screen.findByRole('dialog', { name: 'Move file diagram.png' })
-    await fireEvent.click(await within(dialog).findByRole('treeitem', { name: 'Archive' }))
+    await fireEvent.click(await within(dialog).findByRole('button', { name: 'Archive' }))
     await fireEvent.click(within(dialog).getByRole('button', { name: 'Move here (Archive)' }))
 
     expect(
@@ -945,7 +945,7 @@ describe('FilePreviewPage move permission contract', () => {
     const menu = await openPreviewActions()
     fireEvent.click(within(menu).getByRole('menuitem', { name: 'Move to' }))
     const dialog = await screen.findByRole('dialog', { name: 'Move file diagram.png' })
-    await fireEvent.click(await within(dialog).findByRole('treeitem', { name: 'Archive' }))
+    await fireEvent.click(await within(dialog).findByRole('button', { name: 'Archive' }))
     await waitFor(() =>
       expect(screen.getByRole('button', { name: 'Move here (Archive)' })).toBeTruthy()
     )
@@ -1001,7 +1001,7 @@ describe('FilePreviewPage move permission contract', () => {
     const menu = await openPreviewActions()
     fireEvent.click(within(menu).getByRole('menuitem', { name: 'Move to' }))
     const dialog = await screen.findByRole('dialog', { name: 'Move file diagram.png' })
-    await fireEvent.click(await within(dialog).findByRole('treeitem', { name: 'Archive' }))
+    await fireEvent.click(await within(dialog).findByRole('button', { name: 'Archive' }))
     await fireEvent.click(within(dialog).getByRole('button', { name: 'Move here (Archive)' }))
 
     await waitFor(() =>
@@ -1072,7 +1072,7 @@ describe('FilePreviewPage move permission contract', () => {
     const menu = await openPreviewActions()
     fireEvent.click(within(menu).getByRole('menuitem', { name: 'Move to' }))
     const dialog = await screen.findByRole('dialog', { name: 'Move file diagram.png' })
-    await fireEvent.click(await within(dialog).findByRole('treeitem', { name: 'Archive' }))
+    await fireEvent.click(await within(dialog).findByRole('button', { name: 'Archive' }))
     fireEvent.click(within(dialog).getByRole('button', { name: 'Move here (Archive)' }))
     expect(
       await within(dialog).findByText(
@@ -1118,7 +1118,7 @@ describe('FilePreviewPage dispatched Move outcome ownership', () => {
     const menu = await openPreviewActions()
     fireEvent.click(within(menu).getByRole('menuitem', { name: 'Move to' }))
     const dialog = await screen.findByRole('dialog', { name: 'Move file diagram.png' })
-    await fireEvent.click(await within(dialog).findByRole('treeitem', { name: 'Archive' }))
+    await fireEvent.click(await within(dialog).findByRole('button', { name: 'Archive' }))
     await fireEvent.click(within(dialog).getByRole('button', { name: 'Move here (Archive)' }))
     await waitFor(() => expect(window.clerum.gfs.moveResource).toHaveBeenCalledTimes(1))
     return dialog
@@ -1166,7 +1166,7 @@ describe('FilePreviewPage dispatched Move outcome ownership', () => {
       const menu = await openPreviewActions()
       fireEvent.click(within(menu).getByRole('menuitem', { name: 'Move to' }))
       const dialog = await screen.findByRole('dialog', { name: 'Move file diagram.png' })
-      await fireEvent.click(await within(dialog).findByRole('treeitem', { name: 'Archive' }))
+      await fireEvent.click(await within(dialog).findByRole('button', { name: 'Archive' }))
 
       resolve.mockClear()
       resolve
@@ -1753,7 +1753,7 @@ describe('FilePreviewPage dispatched Move outcome ownership', () => {
       const menu = await openPreviewActions()
       fireEvent.click(within(menu).getByRole('menuitem', { name: 'Move to' }))
       const dialog = await screen.findByRole('dialog', { name: 'Move file diagram.png' })
-      await fireEvent.click(await within(dialog).findByRole('treeitem', { name: 'Archive' }))
+      await fireEvent.click(await within(dialog).findByRole('button', { name: 'Archive' }))
       await fireEvent.click(within(dialog).getByRole('button', { name: 'Move here (Archive)' }))
       await waitFor(() => expect(sourceReads).toBe(2))
 
@@ -2055,7 +2055,7 @@ describe('FilePreviewPage dispatched Move outcome ownership', () => {
       const menu = await openPreviewActions()
       fireEvent.click(within(menu).getByRole('menuitem', { name: 'Move to' }))
       const dialog = await screen.findByRole('dialog', { name: 'Move file diagram.png' })
-      await fireEvent.click(await within(dialog).findByRole('treeitem', { name: 'Archive' }))
+      await fireEvent.click(await within(dialog).findByRole('button', { name: 'Archive' }))
       fireEvent.click(within(dialog).getByRole('button', { name: 'Move here (Archive)' }))
       await waitFor(() => expect(sourceReads).toBe(2))
       expect(moveResource).not.toHaveBeenCalled()
@@ -2109,7 +2109,7 @@ describe('FilePreviewPage dispatched Move outcome ownership', () => {
       const firstMenu = await openPreviewActions()
       fireEvent.click(within(firstMenu).getByRole('menuitem', { name: 'Move to' }))
       const firstDialog = await screen.findByRole('dialog', { name: 'Move file diagram.png' })
-      await fireEvent.click(await within(firstDialog).findByRole('treeitem', { name: 'Archive' }))
+      await fireEvent.click(await within(firstDialog).findByRole('button', { name: 'Archive' }))
       await fireEvent.click(
         within(firstDialog).getByRole('button', { name: 'Move here (Archive)' })
       )
@@ -2119,7 +2119,7 @@ describe('FilePreviewPage dispatched Move outcome ownership', () => {
       const secondMenu = await openPreviewActions()
       fireEvent.click(within(secondMenu).getByRole('menuitem', { name: 'Move to' }))
       const secondDialog = await screen.findByRole('dialog', { name: 'Move file diagram.png' })
-      await fireEvent.click(await within(secondDialog).findByRole('treeitem', { name: 'Work' }))
+      await fireEvent.click(await within(secondDialog).findByRole('button', { name: 'Work' }))
       await fireEvent.click(within(secondDialog).getByRole('button', { name: 'Move here (Work)' }))
       await waitFor(() => expect(moveResource).toHaveBeenCalledTimes(2))
       expect(moveResource.mock.calls[0]).toEqual([
@@ -2216,7 +2216,7 @@ describe('FilePreviewPage dispatched Move outcome ownership', () => {
       const workMenu = await openPreviewActions()
       fireEvent.click(within(workMenu).getByRole('menuitem', { name: 'Move to' }))
       const workDialog = await screen.findByRole('dialog', { name: 'Move file diagram.png' })
-      await fireEvent.click(await within(workDialog).findByRole('treeitem', { name: 'Work' }))
+      await fireEvent.click(await within(workDialog).findByRole('button', { name: 'Work' }))
       await fireEvent.click(within(workDialog).getByRole('button', { name: 'Move here (Work)' }))
       await waitFor(() => expect(moveResource).toHaveBeenCalledTimes(2))
       expect(moveResource.mock.calls).toEqual([
@@ -2309,7 +2309,7 @@ describe('FilePreviewPage dispatched Move outcome ownership', () => {
       const workMenu = await openPreviewActions()
       fireEvent.click(within(workMenu).getByRole('menuitem', { name: 'Move to' }))
       const workDialog = await screen.findByRole('dialog', { name: 'Move file diagram.png' })
-      await fireEvent.click(await within(workDialog).findByRole('treeitem', { name: 'Work' }))
+      await fireEvent.click(await within(workDialog).findByRole('button', { name: 'Work' }))
       await fireEvent.click(within(workDialog).getByRole('button', { name: 'Move here (Work)' }))
       await waitFor(() => expect(moveResource).toHaveBeenCalledTimes(2))
       expect(moveResource.mock.calls).toEqual([
@@ -2397,7 +2397,7 @@ describe('FilePreviewPage dispatched Move outcome ownership', () => {
       const archiveMenu = await openPreviewActions()
       fireEvent.click(within(archiveMenu).getByRole('menuitem', { name: 'Move to' }))
       const archiveDialog = await screen.findByRole('dialog', { name: 'Move file diagram.png' })
-      await fireEvent.click(await within(archiveDialog).findByRole('treeitem', { name: 'Archive' }))
+      await fireEvent.click(await within(archiveDialog).findByRole('button', { name: 'Archive' }))
       await fireEvent.click(
         within(archiveDialog).getByRole('button', { name: 'Move here (Archive)' })
       )
@@ -2407,7 +2407,7 @@ describe('FilePreviewPage dispatched Move outcome ownership', () => {
       const workMenu = await openPreviewActions()
       fireEvent.click(within(workMenu).getByRole('menuitem', { name: 'Move to' }))
       const workDialog = await screen.findByRole('dialog', { name: 'Move file diagram.png' })
-      await fireEvent.click(await within(workDialog).findByRole('treeitem', { name: 'Work' }))
+      await fireEvent.click(await within(workDialog).findByRole('button', { name: 'Work' }))
       await fireEvent.click(within(workDialog).getByRole('button', { name: 'Move here (Work)' }))
       await waitFor(() => expect(moveResource).toHaveBeenCalledTimes(2))
       expect(moveResource.mock.calls[0]).toEqual([

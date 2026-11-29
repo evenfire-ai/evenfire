@@ -195,6 +195,18 @@ describe('GfsActionHost — parent-folder pre-flight', () => {
 })
 
 describe('GfsActionHost — parent-folder confirmation run', () => {
+  it('Escape cancels an idle parent confirmation and leaves Share open', async () => {
+    const page = await mount()
+    await modes[0].open(page)
+    await screen.findByRole('alertdialog')
+
+    fireEvent.keyDown(window, { key: 'Escape' })
+
+    await waitFor(() => expect(screen.queryByRole('alertdialog')).toBeNull())
+    expect(page.shareDialog()).not.toBeNull()
+    expect(page.writes).toEqual([])
+  })
+
   for (const mode of modes) {
     it(`writes nothing when main switched before the ${mode.name} confirmation`, async () => {
       const page = await mount()

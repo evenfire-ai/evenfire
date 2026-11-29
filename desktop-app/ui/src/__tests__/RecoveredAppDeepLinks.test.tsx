@@ -1574,6 +1574,8 @@ describe('App deep-link orchestration', () => {
         'true'
       )
     )
+    expect(screen.getByRole('button', { name: 'Files B' })).toBe(filesBTabButton)
+    expect(document.activeElement).toBe(filesBTabButton)
     expect(screen.getByTestId('files-page-surface').getAttribute('data-saved-route')).toBe(uriB)
 
     await act(async () => {
@@ -4023,6 +4025,7 @@ describe('App deep-link orchestration', () => {
     )
     const inputForFailedSend = screen.getByRole('textbox', { name: 'Agent message composer' })
     fireEvent.keyDown(inputForFailedSend, { key: 'Enter', code: 'Enter' })
+    await waitFor(() => expect(clerum.rpc.invokeHostMessage).toHaveBeenCalledTimes(1))
     const recoverInput = await screen.findByRole('button', { name: 'Recover input' })
     expect(clerum.rpc.invokeHostMessage).toHaveBeenCalledTimes(1)
     expect(clerum.rpc.invokeHostMessage.mock.calls[0]?.[1]).toMatchObject({

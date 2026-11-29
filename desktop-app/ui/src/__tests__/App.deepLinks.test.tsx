@@ -4056,7 +4056,7 @@ describe('App deep-link orchestration', () => {
     Object.defineProperty(globalThis, 'requestAnimationFrame', {
       configurable: true,
       value: (callback: FrameRequestCallback) => {
-        callback(0)
+        queueMicrotask(() => callback(0))
         return 1
       },
     })
@@ -5784,19 +5784,15 @@ describe('App deep-link orchestration', () => {
       act(() => getController().openFilesSection(root.gfsUri))
       const sidebar = surface.startsWith('sidebar')
       let panel = sidebar ? within(await view.findByTestId('lag-sidebar')) : within(view.container)
-      if (sidebar) fireEvent.click(await panel.findByRole('treeitem', { name: 'Lag root' }))
-      await panel.findByRole(sidebar ? 'treeitem' : 'button', {
-        name: sidebar ? sourceName : `Open ${sourceName}`,
-      })
+      if (sidebar) fireEvent.click(await panel.findByRole('button', { name: 'Lag root' }))
+      await panel.findByRole('button', { name: sidebar ? sourceName : `Open ${sourceName}` })
       const sourceButton = () =>
-        panel.getByRole(sidebar ? 'treeitem' : 'button', {
-          name: sidebar ? sourceName : `Open ${sourceName}`,
-        })
+        panel.getByRole('button', { name: sidebar ? sourceName : `Open ${sourceName}` })
       const destinationRow = () => {
-        const destination = panel.getByRole(sidebar ? 'treeitem' : 'button', {
-          name: sidebar ? 'Target' : 'Open Target',
-        })
-        return destination
+        const button = panel.getByRole('button', { name: sidebar ? 'Target' : 'Open Target' })
+        return sidebar
+          ? button.closest('[role="treeitem"]')!.querySelector('.da-file-explorer__row')!
+          : button
       }
       const settleBridge = async () => {
         await act(async () => {
@@ -5813,7 +5809,7 @@ describe('App deep-link orchestration', () => {
           await waitFor(() => expect((moveItem as HTMLButtonElement).disabled).toBe(false))
           fireEvent.click(moveItem)
           const dialog = await view.findByRole('dialog', { name: `Move file ${sourceName}` })
-          fireEvent.click(await within(dialog).findByRole('treeitem', { name: 'Target' }))
+          fireEvent.click(await within(dialog).findByRole('button', { name: 'Target' }))
           fireEvent.click(within(dialog).getByRole('button', { name: 'Move here (Target)' }))
         } else {
           const dataTransfer = {

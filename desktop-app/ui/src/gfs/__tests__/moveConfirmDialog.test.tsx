@@ -18,8 +18,23 @@ function request() {
 }
 
 describe('GfsMoveConfirmDialog — keyboard containment (RP-020)', () => {
+  it('cancels on backdrop mousedown without requiring a mask click', () => {
+    const onCancel = vi.fn()
+    render(<GfsMoveConfirmDialog request={request()} onCancel={onCancel} onConfirm={vi.fn()} />)
+
+    const mask = document.querySelector('.ant-modal-mask')
+    expect(mask).toBeTruthy()
+    fireEvent.mouseDown(mask!)
+    expect(onCancel).toHaveBeenCalledOnce()
+
+    fireEvent.mouseUp(document.body)
+    fireEvent.click(document.body)
+    expect(onCancel).toHaveBeenCalledOnce()
+  })
+
   it('focuses the cancel action when it opens', () => {
     render(<GfsMoveConfirmDialog request={request()} onCancel={vi.fn()} onConfirm={vi.fn()} />)
+    expect(screen.getByRole('heading', { level: 3 })).toBeTruthy()
     expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Cancel' }))
   })
 

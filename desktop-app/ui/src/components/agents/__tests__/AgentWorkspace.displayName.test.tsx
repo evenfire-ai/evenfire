@@ -116,7 +116,7 @@ describe('AgentWorkspace hero + breadcrumb — visible agent name (R1-M3)', () =
     navMock.selectedAgentRoute = 'members'
     mcpMock.agentDisplayByName = { alpha: 'Alpha Host' }
 
-    render(<AgentWorkspace />)
+    render(<AgentWorkspace scrollContainerRef={{ current: null }} />)
 
     // Hero title uses .agent-details-name; it must carry the display, not the id.
     const hero = document.querySelector('.agent-details-name')
@@ -135,7 +135,7 @@ describe('AgentWorkspace hero + breadcrumb — visible agent name (R1-M3)', () =
     navMock.selectedAgentRoute = 'members'
     mcpMock.agentDisplayByName = {}
 
-    render(<AgentWorkspace />)
+    render(<AgentWorkspace scrollContainerRef={{ current: null }} />)
 
     const hero = document.querySelector('.agent-details-name')
     expect(hero?.textContent).toBe('alpha')
@@ -161,7 +161,7 @@ describe('AgentWorkspace title selector — visible agent name (R1-M3)', () => {
     navMock.selectedAgent = 'alpha'
     agentsMock.agentNames = ['alpha']
 
-    render(<AgentWorkspace mode="chat" />)
+    render(<AgentWorkspace mode="chat" scrollContainerRef={{ current: null }} />)
 
     expect(document.querySelector('.agent-workspace-new-chat')).toBeTruthy()
     expect(document.querySelector('.agent-workspace-greeting-row')).toBeTruthy()
@@ -174,7 +174,7 @@ describe('AgentWorkspace title selector — visible agent name (R1-M3)', () => {
     mcpMock.agentDisplayByName = { alpha: 'Alpha Host' }
 
     // Chat mode with no active chat renders the new-chat landing selector.
-    render(<AgentWorkspace mode="chat" />)
+    render(<AgentWorkspace mode="chat" scrollContainerRef={{ current: null }} />)
 
     // Collapsed trigger label = the display.
     const trigger = screen.getByRole('button', { name: 'Switch chat agent' })
@@ -182,9 +182,9 @@ describe('AgentWorkspace title selector — visible agent name (R1-M3)', () => {
 
     // Open the dropdown and assert the option row renders the display, not the id.
     fireEvent.click(trigger)
-    expect(screen.getByRole('button', { name: 'Alpha Host' })).toBeTruthy()
+    expect(screen.getByRole('menuitem', { name: 'Alpha Host' })).toBeTruthy()
     // The 3-dots aria-label is derived from the visible label too.
-    expect(screen.getByRole('button', { name: 'Open Alpha Host sections' })).toBeTruthy()
+    expect(screen.getByRole('menuitem', { name: 'Open Alpha Host sections' })).toBeTruthy()
   })
 
   it('falls back to the identifier in the trigger when no display exists', () => {
@@ -192,12 +192,12 @@ describe('AgentWorkspace title selector — visible agent name (R1-M3)', () => {
     agentsMock.agentNames = ['alpha']
     mcpMock.agentDisplayByName = {}
 
-    render(<AgentWorkspace mode="chat" />)
+    render(<AgentWorkspace mode="chat" scrollContainerRef={{ current: null }} />)
 
     const trigger = screen.getByRole('button', { name: 'Switch chat agent' })
     expect(trigger.textContent).toContain('alpha')
 
     fireEvent.click(trigger)
-    expect(screen.getByRole('button', { name: 'alpha' })).toBeTruthy()
+    expect(screen.getByRole('menuitem', { name: 'alpha' })).toBeTruthy()
   })
 })

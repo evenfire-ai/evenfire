@@ -3,6 +3,7 @@ import express from 'express'
 import request from 'supertest'
 import { createApp } from '../app.js'
 import { apiErrorHandler } from '../errorHandler.js'
+import { ControlApiHostEdgeAssertionMissingError } from '../services/controlApiRestService.js'
 
 function appThrowing(error: unknown) {
   const app = express()
@@ -37,10 +38,19 @@ describe('apiErrorHandler', () => {
     expect(res.body).toEqual({ error: 'Payload Too Large' })
   })
 
-  it('maps anything else to 500 with the message', async () => {
-    const res = await request(appThrowing(new Error('kaput'))).get('/boom')
+  it('maps a control-api answer without an edge assertion to 503 without the message', async () => {
+    const res = await request(appThrowing(new ControlApiHostEdgeAssertionMissingError())).get(
+      '/boom'
+    )
+    expect(res.status).toBe(503)
+    expect(res.body).toEqual({ error: 'authority_unavailable' })
+  })
+
+  it('maps unclassified errors to 500 without exposing their message', async () => {
+    const res = await request(appThrowing(new Error('upstream-body-private-detail'))).get('/boom')
     expect(res.status).toBe(500)
-    expect(res.body).toEqual({ error: 'Internal Server Error', message: 'kaput' })
+    expect(res.body).toEqual({ error: 'Internal Server Error' })
+    expect(res.text).not.toContain('upstream-body-private-detail')
   })
 
   it('is the terminal handler of the real app (tests and production share it)', () => {

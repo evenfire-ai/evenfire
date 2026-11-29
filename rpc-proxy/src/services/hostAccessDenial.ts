@@ -76,6 +76,45 @@ export function withoutReservedHostAccessCode(status: number, body: string): str
   return JSON.stringify(rest)
 }
 
+/**
+ * `name` of the error control-api's Host-access client throws when control-api
+ * authorizes a Host (200) without issuing an edge assertion: control-api is
+ * older than rpc-proxy. Declared here so the responder below can recognise the
+ * error without importing the client (which imports this module).
+ */
+export const CONTROL_API_HOST_EDGE_ASSERTION_MISSING_ERROR =
+  'ControlApiHostEdgeAssertionMissingError'
+export const CONTROL_API_SERVICE_CREDENTIAL_REJECTED_ERROR =
+  'ControlApiServiceCredentialRejectedError'
+
+/**
+ * Answers when control-api could not complete Host authority: either its
+ * service credential was refused or an authorized Host lacked an edge
+ * assertion. Both map to 503 `authority_unavailable`, never the error message.
+ * Called by terminal error paths and stream catches. The error is matched by
+ * `name`. Returns false for every other error and does not write after commit.
+ */
+export function respondControlApiAuthorityUnavailable(
+  res: ExpressResponse,
+  error: unknown
+): boolean {
+  if (
+    !(error instanceof Error) ||
+    (error.name !== CONTROL_API_HOST_EDGE_ASSERTION_MISSING_ERROR &&
+      error.name !== CONTROL_API_SERVICE_CREDENTIAL_REJECTED_ERROR)
+  ) {
+    return false
+  }
+  if (res.headersSent) {
+    console.warn(
+      '[RPC_PROXY] suppressing duplicate terminal response (control-api authority unavailable)'
+    )
+    return true
+  }
+  res.status(503).json({ error: 'authority_unavailable' })
+  return true
+}
+
 /** The single writer of rpc-proxy's own Host authorization 403. */
 export function respondHostAccessDenied(
   res: ExpressResponse,

@@ -988,14 +988,7 @@ describe('FilesPage against the real GFS browser controller', () => {
     })
     fireEvent.mouseDown(subjectInput)
     fireEvent.change(subjectInput, { target: { value: 'chatllm' } })
-    const option = await screen.findByRole('option', { name: /chatllm/ })
-    const dropdown = option.closest('.ant-select-dropdown')
-    if (!(dropdown instanceof HTMLElement)) throw new Error('AntD recipient popup is missing')
-    const visibleOption = Array.from(
-      dropdown.querySelectorAll<HTMLElement>('.ant-select-item-option')
-    ).find(item => (item.textContent ?? '').toLowerCase().includes('chatllm'))
-    if (!visibleOption) throw new Error('Visible chatllm recipient is missing')
-    fireEvent.click(visibleOption)
+    fireEvent.click(await within(dialog).findByRole('option', { name: /chatllm/ }))
     const selectedSubject = await within(dialog).findByText('chatllm')
     expect(subjectInput.isConnected).toBe(true)
 
@@ -1052,31 +1045,18 @@ describe('FilesPage against the real GFS browser controller', () => {
         })
       fireEvent.mouseDown(subjectInput)
       fireEvent.change(subjectInput, { target: { value: 'chatllm' } })
-      const option = await screen.findByRole('option', { name: /chatllm/ })
-      const dropdown = option.closest('.ant-select-dropdown')
-      if (!(dropdown instanceof HTMLElement)) throw new Error('AntD recipient popup is missing')
-      const visibleOption = Array.from(
-        dropdown.querySelectorAll<HTMLElement>('.ant-select-item-option')
-      ).find(item => (item.textContent ?? '').toLowerCase().includes('chatllm'))
-      if (!visibleOption) throw new Error('Visible chatllm recipient is missing')
-      fireEvent.click(visibleOption)
+      fireEvent.click(await within(dialog).findByRole('option', { name: /chatllm/ }))
       return await within(dialog).findByText('chatllm')
     }
 
     const selectedAgain = await selectAgent()
-    const roleSelect = within(dialog).getByRole('combobox', {
+    const roleSelect = within(dialog).getByRole('button', {
       name: 'Access role for selected recipients',
     })
-    const roleControl = roleSelect.closest('.ant-select')
-    if (!roleControl) throw new Error('AntD role selector is missing')
     const user = userEvent.setup()
-    await user.click(roleControl)
-    await user.click(await screen.findByTitle('Editor'))
-    await waitFor(() => {
-      expect(roleControl.querySelector('.ant-select-content')?.textContent ?? '').toContain(
-        'Editor'
-      )
-    })
+    await user.click(roleSelect)
+    await user.click(await within(dialog).findByRole('option', { name: 'Editor' }))
+    await waitFor(() => expect(roleSelect.textContent).toContain('Editor'))
     const inheritanceCheckbox = within(dialog).getByRole('checkbox', {
       name: 'Include contents of this folder',
     }) as HTMLInputElement
@@ -1127,7 +1107,7 @@ describe('FilesPage against the real GFS browser controller', () => {
     })
     expect(subjectInput.isConnected).toBe(true)
     expect(selectedAgain.isConnected).toBe(true)
-    expect(roleControl.querySelector('.ant-select-content')?.textContent ?? '').toContain('Editor')
+    expect(roleSelect.textContent).toContain('Editor')
     expect(inheritanceCheckbox.checked).toBe(false)
     expect(within(dialog).getByText(/share attempt failed/)).toBeTruthy()
     expect(shareButtonAgain.disabled).toBe(true)
@@ -1138,7 +1118,7 @@ describe('FilesPage against the real GFS browser controller', () => {
     expect(await screen.findByText(/gfs controller failed/)).toBeTruthy()
     expect(subjectInput.isConnected).toBe(true)
     expect(selectedAgain.isConnected).toBe(true)
-    expect(roleControl.querySelector('.ant-select-content')?.textContent ?? '').toContain('Editor')
+    expect(roleSelect.textContent).toContain('Editor')
     expect(inheritanceCheckbox.checked).toBe(false)
     expect(within(dialog).getByText(/share attempt failed/)).toBeTruthy()
     expect(shareButtonAgain.disabled).toBe(true)
@@ -1156,7 +1136,7 @@ describe('FilesPage against the real GFS browser controller', () => {
     })
     expect(subjectInput.isConnected).toBe(true)
     expect(selectedAgain.isConnected).toBe(true)
-    expect(roleControl.querySelector('.ant-select-content')?.textContent ?? '').toContain('Editor')
+    expect(roleSelect.textContent).toContain('Editor')
     expect(inheritanceCheckbox.checked).toBe(false)
     expect(within(dialog).getByText(/share attempt failed/)).toBeTruthy()
     expect(shareButtonAgain.disabled).toBe(true)
@@ -1191,12 +1171,10 @@ describe('FilesPage against the real GFS browser controller', () => {
     expect(within(dialog).queryByText(/share attempt failed/)).toBeNull()
     expect(await within(dialog).findByText('People with access')).toBeTruthy()
     await selectAgent(restoredInput)
-    const restoredRole = within(dialog).getByRole('combobox', {
+    const restoredRole = within(dialog).getByRole('button', {
       name: 'Access role for selected recipients',
     })
-    expect(
-      restoredRole.closest('.ant-select')?.querySelector('.ant-select-content')?.textContent
-    ).toContain('Read')
+    expect(restoredRole.textContent).toContain('Read')
     expect(
       (
         within(dialog).getByRole('checkbox', {

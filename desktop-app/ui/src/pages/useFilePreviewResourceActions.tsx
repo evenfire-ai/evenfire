@@ -1569,7 +1569,9 @@ export function useFilePreviewResourceActions({
           title={
             <Flex align="center" gap="small">
               <IconShare aria-hidden="true" />
-              <Typography.Title level={4}>Share “{resource.name}”</Typography.Title>
+              <Typography.Title aria-label={`Share file ${resource.name}`} level={3}>
+                Share “{resource.name}”
+              </Typography.Title>
             </Flex>
           }
         >
@@ -1626,13 +1628,17 @@ export function useFilePreviewResourceActions({
           onCancel={() => {
             if (!mutationPending) setRenameOpen(false)
           }}
-          aria-label={`Rename file ${resource.name}`}
+          aria-label="Rename file"
           closable={mutationPending ? false : { 'aria-label': 'Close rename dialog' }}
           destroyOnHidden
           footer={null}
           keyboard={!mutationPending}
           mask={{ closable: !mutationPending }}
-          title={`Rename “${resource.name}”`}
+          title={
+            <Typography.Title aria-label="Rename file" level={3}>
+              Rename “{resource.name}”
+            </Typography.Title>
+          }
         >
           <form
             aria-label="Rename file"

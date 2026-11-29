@@ -12,18 +12,14 @@ export type ChatDrawerProps = {
    */
   header: ReactNode
   onNewChat: () => void
-  /** Collapses the drawer; its title-bar toggle owns reopening it. */
-  onCollapse: () => void
+  /** Toggles the drawer; in this header it only collapses it. */
+  onToggle: () => void
   /** Ejects the visible conversation into the full-screen chat route. */
   onExpandFullScreen: () => void
   /** Scroll container the embedded <ChatPage> anchors to. */
   containerRef: RefObject<HTMLElement | null>
   /** Anti-flash gate: false keeps an unready drawer hidden until the embed acks its bounds. */
   ready: boolean
-  /** Whether the drawer is open; false allows Ant Design to play its exit motion. */
-  open: boolean
-  /** Called after Ant Design finishes the exit motion. */
-  onAfterClose: () => void
   /**
    * mousedown handler for the left-edge drag handle that resizes the drawer.
    * Wired from `useChatDrawerResize`.

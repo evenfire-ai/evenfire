@@ -4,6 +4,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest
 import { AuthContext, type AuthContextValue } from '@contexts/AuthContext'
 import { QueryClient, QueryClientProvider, useQueryClient } from '@tanstack/react-query'
 import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react'
+import { ConfigProvider } from 'antd'
 import fc, { type AsyncCommand, type Scheduler } from 'fast-check'
 import { mkdtempSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -2796,7 +2797,9 @@ async function mountWorld(s: Scheduler): Promise<World> {
   vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => undefined)
   render(
     <QueryClientProvider client={queryClient}>
-      <Shell world={w} />
+      <ConfigProvider wave={{ disabled: true }}>
+        <Shell world={w} />
+      </ConfigProvider>
     </QueryClientProvider>
   )
   for (
@@ -2902,7 +2905,7 @@ beforeAll(() => {
   URL.revokeObjectURL = () => undefined
   // jsdom paints no frames and observes no resizes.
   vi.stubGlobal('requestAnimationFrame', (cb: FrameRequestCallback) => {
-    cb(0)
+    queueMicrotask(() => cb(0))
     return 1
   })
   vi.stubGlobal(

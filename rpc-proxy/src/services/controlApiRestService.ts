@@ -3,6 +3,8 @@ import { type AuthorizedActionV2, actionAuthorityCheckpointRequest } from '../ac
 import { config } from '../config.js'
 import { ResolvedServerConnection } from '../types.js'
 import {
+  CONTROL_API_HOST_EDGE_ASSERTION_MISSING_ERROR,
+  CONTROL_API_SERVICE_CREDENTIAL_REJECTED_ERROR,
   type HostAccessDenial,
   type HostAccessDenialCode,
   hostAccessDenialCodeForReason,
@@ -20,6 +22,24 @@ type UserAllowedHost = {
   hostRef: string
   url: string
   bindingStatus?: 'recorded' | 'unavailable'
+  edgeAssertion: string
+}
+
+/**
+ * A V1 Host connection together with the edge assertion control-api signed for
+ * this user, Host and RPC token. The resolver moves the assertion into the
+ * Host request headers; it is never part of the connection the routes see.
+ */
+export type ResolvedHostConnection = ResolvedServerConnection & { edgeAssertion: string }
+
+const INTERNAL_SERVICE_AUTH_REFUSAL_HEADER = 'x-internal-service-auth-refusal'
+const INTERNAL_SERVICE_CREDENTIAL_REJECTED = 'service_credential_rejected'
+
+export class ControlApiServiceCredentialRejectedError extends Error {
+  constructor() {
+    super('Control API rejected the rpc-proxy service credential')
+    this.name = CONTROL_API_SERVICE_CREDENTIAL_REJECTED_ERROR
+  }
 }
 
 function controlApiHeaders(rpcAccessToken: string): Record<string, string> {
@@ -63,6 +83,19 @@ export class ControlApiHostAccessRejectedError extends Error {
     super(`Control API rejected host access (${status})`)
     this.name = 'ControlApiHostAccessRejectedError'
     this.denialCode = denialCode
+  }
+}
+
+/**
+ * control-api authorized the Host (200) but issued no edge assertion: control-api
+ * is older than rpc-proxy. The Host refuses rpc-proxy traffic without one, so the
+ * request cannot proceed; routes answer it as 503 `authority_unavailable`
+ * (`respondControlApiAuthorityUnavailable`), never with this message.
+ */
+export class ControlApiHostEdgeAssertionMissingError extends Error {
+  constructor() {
+    super('Control API MCP host response has no edge assertion')
+    this.name = CONTROL_API_HOST_EDGE_ASSERTION_MISSING_ERROR
   }
 }
 
@@ -225,7 +258,7 @@ export async function fetchHostConnectionFromControlApi(
     directRunBinding?: DirectRunBindingRequest
     fetchImpl?: typeof fetch
   } = {}
-): Promise<ResolvedServerConnection | HostAccessDenial> {
+): Promise<ResolvedHostConnection | HostAccessDenial> {
   const directRunBinding = options.directRunBinding
   const response = await (options.fetchImpl ?? fetch)(
     `${controlApiBaseUrl()}/rpc/access/users/${encodeURIComponent(userId)}/mcp-hosts/${encodeURIComponent(hostRef)}`,
@@ -250,9 +283,17 @@ export async function fetchHostConnectionFromControlApi(
   if (response.status === 403) {
     throw new ControlApiHostAccessRejectedError(403, await readHostAccessDenialCode(response))
   }
-  if (response.status === 401 || response.status === 409) {
+  if (response.status === 401) {
+    const refusedServiceCredential =
+      response.headers.get(INTERNAL_SERVICE_AUTH_REFUSAL_HEADER) ===
+      INTERNAL_SERVICE_CREDENTIAL_REJECTED
     await drainBody(response)
-    throw new ControlApiHostAccessRejectedError(response.status)
+    if (refusedServiceCredential) throw new ControlApiServiceCredentialRejectedError()
+    throw new ControlApiHostAccessRejectedError(401)
+  }
+  if (response.status === 409) {
+    await drainBody(response)
+    throw new ControlApiHostAccessRejectedError(409)
   }
   if (!response.ok) {
     await drainBody(response)
@@ -276,12 +317,19 @@ export async function fetchHostConnectionFromControlApi(
   ) {
     throw new Error('Control API MCP host binding response was invalid')
   }
+  // The Host accepts rpc-proxy traffic only with this assertion: a control-api
+  // that does not issue one cannot authorize a Host request.
+  const edgeAssertion = parsed.edgeAssertion
+  if (typeof edgeAssertion !== 'string' || edgeAssertion === '') {
+    throw new ControlApiHostEdgeAssertionMissingError()
+  }
 
   return {
     name: resolvedHostRef,
     url,
     headers: {},
     ...(attributionBindingStatus ? { attributionBindingStatus } : {}),
+    edgeAssertion,
   }
 }
 

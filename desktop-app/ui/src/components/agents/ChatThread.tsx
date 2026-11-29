@@ -19,7 +19,8 @@ import { useChatThreadStateContext } from '@contexts/ChatThreadStateContext'
 import { useMcpRuntimeContext } from '@contexts/McpRuntimeContext'
 import { useNavigationContext } from '@contexts/NavigationContext'
 import { useNotificationsContext } from '@contexts/NotificationsContext'
-import { Button, IconButton, MenuItem } from '@components/Common'
+import { Button as AntButton, Dropdown } from 'antd'
+import { Button, IconButton } from '@components/Common'
 import { ConfirmDialog } from '@components/ConfirmDialog'
 import { GfsFileIcon } from '@components/GfsFileIcon'
 import { GfsImagePreview } from '@components/GfsImagePreview'
@@ -1160,49 +1161,51 @@ export function ChatThread({
                         {formatRelativeTime(chat.updatedAt)}
                       </span>
                       {!isRenaming && (
-                        <IconButton
-                          className="agent-dedicated-session-menu-btn"
-                          aria-label={`Session actions for ${chat.title}`}
-                          aria-haspopup="true"
-                          aria-expanded={isMenuOpen}
-                          label={`Session actions for ${chat.title}`}
-                          onClick={event => {
-                            event.stopPropagation()
-                            setSessionMenuChatId(previous =>
-                              previous === chat.id ? null : chat.id
-                            )
+                        <Dropdown
+                          classNames={{ root: 'agent-dedicated-session-dropdown' }}
+                          menu={{
+                            items: [
+                              {
+                                key: 'rename',
+                                label: 'Rename',
+                                onClick: () => startSessionRename(chat.id, chat.title),
+                              },
+                              {
+                                key: 'delete',
+                                label: 'Delete',
+                                danger: true,
+                                onClick: () => deleteSession(chat.id, chat.title),
+                              },
+                            ],
                           }}
-                          size="xs"
-                          variant="ghost"
+                          open={isMenuOpen}
+                          trigger={[]}
+                          getPopupContainer={trigger => trigger.parentElement ?? document.body}
+                          placement="bottomRight"
                         >
-                          &#8230;
-                        </IconButton>
+                          <AntButton
+                            aria-label={`Session actions for ${chat.title}`}
+                            aria-haspopup="menu"
+                            aria-expanded={isMenuOpen}
+                            className="agent-dedicated-session-menu-btn"
+                            htmlType="button"
+                            onClick={event => {
+                              event.stopPropagation()
+                              setSessionMenuChatId(previous =>
+                                previous === chat.id ? null : chat.id
+                              )
+                            }}
+                            size="small"
+                            type="text"
+                          >
+                            …
+                          </AntButton>
+                        </Dropdown>
                       )}
                       <span className="agent-dedicated-session-chevron" aria-hidden="true">
                         ›
                       </span>
                     </span>
-                    {isMenuOpen && !isRenaming && (
-                      <div
-                        className="agent-dedicated-session-menu"
-                        role="group"
-                        aria-label={`Session actions for ${chat.title}`}
-                      >
-                        <MenuItem
-                          className="agent-dedicated-session-menu-item"
-                          onClick={() => startSessionRename(chat.id, chat.title)}
-                        >
-                          Rename
-                        </MenuItem>
-                        <MenuItem
-                          className="agent-dedicated-session-menu-item danger"
-                          color="danger"
-                          onClick={() => deleteSession(chat.id, chat.title)}
-                        >
-                          Delete
-                        </MenuItem>
-                      </div>
-                    )}
                   </div>
                 )
               })}

@@ -2035,32 +2035,12 @@ body.sidebar-resizing {
 .da-file-explorer__row {
   min-width: 0;
   display: grid;
-  grid-template-columns: 22px minmax(0, 1fr);
+  grid-template-columns: 24px minmax(0, 1fr);
   align-items: center;
   gap: var(--space-0-5);
 }
 
-.da-file-explorer__toggle.ui-icon-button {
-  width: 22px;
-  min-width: 22px;
-  height: 26px;
-  min-height: 26px;
-  padding: 0;
-  border-color: transparent;
-  background: transparent;
-  color: var(--text-dim);
-}
-
-.da-file-explorer__toggle.ui-icon-button:hover:enabled,
-.da-file-explorer__toggle.ui-icon-button:focus-visible {
-  border-color: rgba(var(--accent-rgb), 0.28);
-  background: rgba(var(--accent-rgb), 0.1);
-  color: var(--accent-strong);
-}
-
 .da-file-explorer__toggle svg {
-  width: 14px;
-  height: 14px;
   transition: transform var(--motion-fast);
 }
 
@@ -2069,44 +2049,22 @@ body.sidebar-resizing {
 }
 
 .da-file-explorer__toggle-placeholder {
-  width: 22px;
-  height: 26px;
+  width: 24px;
+  height: 24px;
 }
 
-.da-file-explorer__label.ui-button {
+.da-file-explorer__label.ant-btn {
   min-width: 0;
-  min-height: 26px;
   display: flex;
   align-items: center;
   gap: var(--space-1);
-  padding: var(--space-0-5) var(--space-1);
-  border: 1px solid transparent;
-  border-radius: var(--radius-sm);
-  background: transparent;
-  color: var(--text-muted);
   text-align: left;
 }
 
-.da-file-explorer__label.ui-button:hover:enabled,
-.da-file-explorer__label.ui-button:focus-visible {
-  border-color: rgba(var(--accent-rgb), 0.38);
-  background: var(--list-item-hover-bg);
-  box-shadow: none;
-  color: var(--text);
-}
-
-.da-file-explorer__label.is-selected {
-  background: rgba(var(--accent-rgb), 0.12);
-  color: var(--text);
-}
-
-/* An unreadable row (folder grant without inheritance / non-inheriting parent)
-   stays focusable so its activation can toast, but reads as non-actionable:
-   muted text/icon even on hover and focus. The focus-visible frame/background
-   from the base rule is kept for keyboard accessibility. */
-.da-file-explorer__label--no-access.ui-button,
-.da-file-explorer__label--no-access.ui-button:hover:enabled,
-.da-file-explorer__label--no-access.ui-button:focus-visible {
+/* Keep unreadable rows muted while preserving their focusable action surface. */
+.da-file-explorer__label--no-access.ant-btn,
+.da-file-explorer__label--no-access.ant-btn:hover:not(:disabled),
+.da-file-explorer__label--no-access.ant-btn:focus-visible {
   color: var(--text-dim);
 }
 
@@ -2116,6 +2074,18 @@ body.sidebar-resizing {
 
 .da-file-explorer__no-access-badge {
   flex: 0 0 auto;
+}
+
+.da-file-explorer__selected-icon {
+  width: 16px;
+  height: 16px;
+  flex: 0 0 16px;
+  color: var(--accent-strong);
+}
+
+.da-file-explorer__selected-icon svg {
+  width: 16px;
+  height: 16px;
 }
 
 /* ── Drag-and-drop states (rev-2 D1; refusal UX matrix §5) ────────────────
@@ -2133,10 +2103,6 @@ body.sidebar-resizing {
 
 .da-file-explorer__row[data-drop-state='allowed'] {
   background: rgba(var(--accent-rgb), 0.12);
-}
-
-.da-file-explorer__row[data-drop-state='allowed'] .da-file-explorer__label.ui-button {
-  background: transparent;
 }
 
 /* Deny = error inset + tint (UX matrix A1–A8). */
@@ -2161,7 +2127,7 @@ body.sidebar-resizing {
 }
 
 /* Draggable tree labels and grid rows show the grab affordance. */
-.da-file-explorer__label.ui-button[draggable='true'] {
+.da-file-explorer__label.ant-btn[draggable='true'] {
   cursor: grab;
 }
 
@@ -4318,7 +4284,7 @@ body.sidebar-resizing {
   gap: var(--space-1);
 }
 
-.model-selector-chip {
+.ui-pill.model-selector-chip {
   display: inline-flex;
   align-items: center;
   gap: var(--space-1);
@@ -4350,7 +4316,7 @@ body.sidebar-resizing {
   opacity: 0.7;
 }
 
-.model-selector-chip--disabled {
+.model-selector > span.model-selector-chip--disabled {
   color: var(--text-dim);
   cursor: default;
 }
@@ -4489,7 +4455,7 @@ body.sidebar-resizing {
  * flat status pill. Height 34px lines it up with the ghost reference trigger
  * (34px) and stays under the 36px send button; align-items:center (inherited
  * from .ui-pill) vertically centers it with both. */
-.composer-actions-right .model-selector-chip {
+.composer-actions-right .ui-pill.model-selector-chip {
   height: 34px;
   max-width: 160px;
   padding-inline: var(--space-2);
@@ -4798,7 +4764,7 @@ body.sidebar-resizing {
   background: inherit;
 }
 
-.agent-page--chat-header-sticky .agent-chat-nav-stack {
+.agent-page--chat-scroll-nav .agent-chat-nav-stack {
   position: sticky;
   top: -16px;
   z-index: calc(var(--layer-header) - 1);
@@ -4806,6 +4772,18 @@ body.sidebar-resizing {
   max-height: none;
   background: var(--panel);
   padding-bottom: var(--space-1);
+  transform: translateY(0);
+  opacity: 1;
+  pointer-events: auto;
+  transition:
+    transform 220ms ease,
+    opacity 180ms ease;
+}
+
+.agent-page--chat-scroll-nav:not(.chat-scroll-nav-visible) .agent-chat-nav-stack {
+  opacity: 0;
+  transform: translateY(-100%);
+  pointer-events: none;
 }
 
 .agent-workspace-body-slot {
@@ -6684,7 +6662,7 @@ body.sidebar-resizing {
     background var(--motion-fast);
 }
 
-.agent-dedicated-session-menu-btn.ui-icon-button {
+.agent-dedicated-session-menu-btn.ant-btn {
   border-radius: var(--radius-sm);
 }
 
@@ -6694,7 +6672,7 @@ body.sidebar-resizing {
   opacity: 1;
 }
 
-.agent-dedicated-session-menu-btn.ui-icon-button:hover:enabled {
+.agent-dedicated-session-menu-btn.ant-btn:hover:enabled {
   transform: none;
   filter: none;
   border-color: transparent;
@@ -6714,11 +6692,7 @@ body.sidebar-resizing {
   line-height: 1;
 }
 
-.agent-dedicated-session-menu {
-  position: absolute;
-  right: var(--space-2);
-  top: calc(100% - var(--space-1));
-  z-index: var(--layer-dropdown);
+.agent-dedicated-session-dropdown .ant-dropdown-menu {
   min-width: 104px;
   padding: 4px;
   border-radius: var(--radius-sm);
@@ -6727,49 +6701,18 @@ body.sidebar-resizing {
   box-shadow: var(--shadow-hard);
 }
 
-.agent-dedicated-session-menu-item {
-  display: block;
-  width: 100%;
-  text-align: left;
-  padding: var(--space-1) var(--space-2);
-  border-radius: 6px;
-  border: 1px solid transparent;
-  background: transparent;
+.agent-dedicated-session-dropdown .ant-dropdown-menu-item {
   color: var(--text);
   font-size: var(--font-size-sm);
   line-height: 1.25;
-  cursor: pointer;
 }
 
-.agent-dedicated-session-menu-item:hover:enabled {
-  transform: none;
-  filter: none;
+.agent-dedicated-session-dropdown .ant-dropdown-menu-item:hover {
   background: rgba(var(--accent-rgb), 0.18);
 }
 
-.agent-dedicated-session-menu-item:focus-visible {
-  border-color: rgba(var(--focus-rgb), 0.68);
-  box-shadow: 0 0 0 2px rgba(var(--focus-rgb), 0.22);
-}
-
-.agent-dedicated-session-menu-item.danger {
-  color: var(--danger);
-}
-
-.agent-dedicated-session-menu-item.danger:hover:enabled {
+.agent-dedicated-session-dropdown .ant-dropdown-menu-item-danger:hover {
   background: rgba(var(--danger-rgb), 0.18);
-}
-
-.confirm-dialog-backdrop {
-  position: fixed;
-  inset: 0;
-  /* Above the sidebar's --sidebar-flyout-layer (layer-dropdown + 1000 = 1120)
-     so the dialog dims the navbar too. Matches .message-html-preview-fullscreen-overlay. */
-  z-index: 2300;
-  display: grid;
-  place-items: center;
-  padding: var(--space-4);
-  background: rgba(var(--overlay-rgb), 0.42);
 }
 
 .command-palette-backdrop {
@@ -6879,25 +6822,13 @@ body.sidebar-resizing {
   max-width: 760px;
 }
 
-.confirm-dialog {
-  width: min(360px, 100%);
-  border-radius: var(--radius-md);
-  border: 1px solid rgba(var(--edge-rgb), 0.42);
-  background: var(--surface-strong);
-  box-shadow: var(--shadow-hard);
-  padding: var(--space-3);
-}
-
-.confirm-dialog h3 {
-  margin: 0 0 var(--space-1);
-  font-size: var(--font-size-lg);
-}
-
 .confirm-dialog-body {
   margin: 0;
-  color: var(--text-muted);
-  font-size: var(--font-size-sm);
-  line-height: var(--line-height-normal);
+}
+
+.confirm-dialog__title.ant-typography,
+.da-gfs-move-confirm-dialog__title.ant-typography {
+  margin: 0;
 }
 
 .confirm-dialog-body p {
@@ -6923,11 +6854,6 @@ body.sidebar-resizing {
   align-items: center;
   justify-content: flex-end;
   gap: var(--space-2);
-  margin-top: var(--space-3);
-}
-
-.confirm-dialog-confirm--danger {
-  background: var(--danger);
 }
 
 .desktop-update-dialog-backdrop {
@@ -8391,7 +8317,7 @@ body.sidebar-resizing {
   outline-offset: 1px;
 }
 
-.composer-attachment-chip {
+span.composer-attachment-chip {
   display: inline-flex;
   align-items: center;
   gap: var(--space-1);
@@ -8433,7 +8359,7 @@ body.sidebar-resizing {
 /* Match the Settings menu hover across both themes. Highlight the chip frame
    only while its preview button is hovered, leaving the remove action alone. */
 .message-attachment-chip:has(> .message-attachment-preview-trigger:hover),
-.composer-attachment-chip:has(> .composer-attachment-preview-trigger:hover) {
+span.composer-attachment-chip:has(> .composer-attachment-preview-trigger:hover) {
   background: var(--list-item-hover-bg);
   border-color: rgba(var(--accent-rgb), 0.34);
   color: var(--text);
@@ -10286,79 +10212,36 @@ button.page-breadcrumb-link--plain-action:hover:enabled {
   min-width: 0;
 }
 
-.ui-dropdown-select__trigger.ui-button {
+.ui-dropdown-select__trigger.ant-btn {
   min-width: 0;
-  min-height: var(--control-height);
-  padding-inline: var(--space-2-5);
-  border-color: var(--control-border);
-  border-radius: var(--radius-control);
-  background: var(--control-bg-strong);
-  color: var(--text);
-  font-size: var(--font-size-md);
-  font-weight: var(--font-weight-regular);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
 }
 
-.ui-dropdown-select__trigger.ui-button > span:first-child {
+.ui-dropdown-select__trigger.ant-btn > span:first-child {
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-.ui-dropdown-select__trigger.ui-button:hover:enabled,
-.ui-dropdown-select__trigger.ui-button[aria-expanded='true'] {
-  border-color: var(--control-border-hover);
-  background: var(--surface-hover);
-}
-
-.ui-dropdown-select__placeholder {
-  color: var(--text-dim);
-}
-
-.ui-dropdown-select__chevron {
-  width: var(--space-1-5);
-  height: var(--space-1-5);
-  flex: 0 0 var(--space-1-5);
-  margin: 0 var(--space-0-5) var(--space-0-5) 0;
-  border-right: 2px solid currentColor;
-  border-bottom: 2px solid currentColor;
-  color: var(--text-muted);
-  transform: rotate(45deg);
-}
-
-.ui-dropdown-select__menu {
+.ui-dropdown-select__menu.ant-card {
   position: absolute;
   top: calc(100% + var(--space-1));
   left: 0;
   z-index: calc(var(--layer-dropdown) + 40);
   width: 100%;
-  max-height: 260px;
-  display: grid;
-  gap: var(--space-0-5);
-  overflow-y: auto;
-  padding: var(--space-1);
-  border: 1px solid rgba(var(--edge-rgb), 0.46);
-  border-radius: var(--radius-md);
-  background: var(--bg-elev-2);
-  box-shadow: var(--shadow-hard);
-  scrollbar-width: thin;
 }
 
-.ui-dropdown-select__menu--portal {
+.ui-dropdown-select__menu--portal.ant-card {
   position: fixed;
   z-index: calc(var(--layer-dropdown) + 40);
 }
 
-.ui-dropdown-select__option.ui-menu-item {
-  min-height: 38px;
-  padding-inline: var(--space-2);
-  color: var(--text-muted);
-}
-
-.ui-dropdown-select__option.ui-menu-item.active {
-  border-color: rgba(var(--accent-rgb), 0.38);
-  background: rgba(var(--accent-rgb), 0.16);
-  color: var(--text);
+.ui-dropdown-select__menu .ant-card-body,
+.da-gfs-subject-picker__menu .ant-card-body {
+  scrollbar-width: thin;
 }
 
 .ui-button,
@@ -11762,7 +11645,7 @@ label {
 input,
 textarea,
 select,
-button:not([class*='ant-']) {
+button:not([class*='ant-']):not(.window-control-button) {
   width: 100%;
   border: 1px solid var(--control-border);
   border-radius: var(--radius-control);
@@ -11786,7 +11669,7 @@ textarea {
   background: var(--control-bg-strong);
 }
 
-button:not([class*='ant-']) {
+button:not([class*='ant-']):not(.window-control-button) {
   width: auto;
   background: var(--accent);
   border-color: transparent;
@@ -11798,7 +11681,7 @@ button:not([class*='ant-']) {
   color: var(--accent-contrast);
 }
 
-button:not([class*='ant-']):hover:enabled {
+button:not([class*='ant-']):not(.window-control-button):hover:enabled {
   background: var(--accent-strong);
   transform: none;
   filter: none;
@@ -11836,7 +11719,7 @@ button:not([class*='ant-']):hover:enabled {
   filter: none;
 }
 
-button:not([class*='ant-']):disabled {
+button:not([class*='ant-']):not(.window-control-button):disabled {
   opacity: 0.5;
   cursor: not-allowed;
 }
@@ -11844,7 +11727,7 @@ button:not([class*='ant-']):disabled {
 input:focus-visible,
 textarea:focus-visible,
 select:focus-visible,
-button:not([class*='ant-']):focus-visible {
+button:not([class*='ant-']):not(.window-control-button):focus-visible {
   outline: 1px solid var(--accent);
   outline-offset: 1px;
 }
@@ -13784,10 +13667,6 @@ pre {
   pointer-events: auto;
 }
 
-.chat-drawer.is-ready:not(.is-open) {
-  pointer-events: none;
-}
-
 /* Drag handle on the drawer's LEFT edge. A comfortable ~8px grab strip (the
    hit-area) whose ::after paints the docked seam: a persistent 1px rule at rest
    that thickens to a 2px accent on hover / during a drag. Sits inside the drawer
@@ -13945,11 +13824,14 @@ pre {
   flex: 0 0 auto;
 }
 
-/* The base .ui-icon-button sizes the button but never the glyph — each call
-   site sets its own svg size. Match the app's standard 16px icon inside a 30px
-   (sm) icon button so the new-chat / close controls line up with the rest of
-   the app instead of rendering the raw 24-viewbox artwork oversized. */
-.chat-drawer__header-actions .ui-icon-button svg {
+.chat-drawer__header-actions .ant-btn {
+  width: 30px;
+  min-width: 30px;
+  height: 30px;
+  padding: 0;
+}
+
+.chat-drawer__header-actions .ant-btn-icon svg {
   width: 16px;
   height: 16px;
 }
@@ -13976,25 +13858,25 @@ pre {
   flex-direction: column;
 }
 
-/* Ant Design's Drawer section and body both default to overflow:auto. In this
-   inline chat rail that creates nested scrollbars around the conversation.
-   Keep the structural containers clipped so `.chat-thread` is the sole scroll
-   owner for a session; the workspace's own non-chat panels retain their local
-   scrolling behavior. The extra ancestor selector gives this scoped override
-   higher specificity than Ant Design's generated Drawer defaults. */
 .chat-drawer .ant-drawer .ant-drawer-section,
 .chat-drawer .ant-drawer .ant-drawer-body {
+  display: flex;
   min-width: 0;
   min-height: 0;
   overflow: hidden;
 }
 
-/* Keep the conversation rail's motion to a direct horizontal slide. Ant
-   Drawer defaults to transitioning every property, including opacity and size. */
-.chat-drawer .ant-drawer-content-wrapper.ant-drawer-panel-motion-right-enter-active,
-.chat-drawer .ant-drawer-content-wrapper.ant-drawer-panel-motion-right-appear-active,
-.chat-drawer .ant-drawer-content-wrapper.ant-drawer-panel-motion-right-leave-active {
-  transition: transform var(--motion-medium);
+.chat-drawer .ant-drawer .ant-drawer-section {
+  flex-direction: column;
+  border: 0;
+  background: var(--surface-3);
+  box-shadow: none;
+}
+
+.chat-drawer .ant-drawer .ant-drawer-body {
+  flex: 1 1 auto;
+  flex-direction: column;
+  padding: 0;
 }
 
 /* Open-chats selector in the drawer header — a thin dropdown over chatViewTabs.
@@ -14428,56 +14310,8 @@ pre {
   z-index: calc(var(--layer-dropdown) + 60);
 }
 
-.composer-reference-trigger {
-  width: 34px;
-  min-width: 34px;
-  height: 34px;
-  border-radius: var(--radius-control);
-  line-height: 0;
-}
-
-.composer-reference-trigger svg {
-  display: block;
-  width: 16px;
-  height: 16px;
-}
-
 .composer-reference-menu-panel {
   min-width: 210px;
-}
-
-.composer-reference-submenu {
-  z-index: calc(var(--layer-dropdown) + 1101);
-  width: min(210px, calc(100vw - (var(--space-4) * 2)));
-  min-width: min(210px, calc(100vw - (var(--space-4) * 2)));
-  max-height: min(420px, 65vh);
-  overflow-y: auto;
-}
-
-.composer-reference-menu-primary {
-  display: grid;
-  gap: var(--space-0-5);
-}
-
-.composer-reference-menu-primary .ui-menu-item__icon {
-  width: 16px;
-  height: 16px;
-}
-
-.composer-reference-menu-primary .ui-menu-item__icon svg {
-  width: 16px;
-  height: 16px;
-}
-
-.composer-reference-menu-empty {
-  color: var(--text-dim);
-  font-size: var(--font-size-sm);
-  padding: var(--space-1-5) var(--space-2);
-}
-
-.composer-reference-menu-item-disabled {
-  color: var(--text-dim);
-  cursor: not-allowed;
 }
 
 .composer-reference-icon {
@@ -15362,60 +15196,21 @@ pre {
   white-space: nowrap;
 }
 
-.da-gfs-subject-picker__chip-remove.ui-icon-button {
-  width: 22px;
-  height: 22px;
-  min-width: 22px;
-  min-height: 22px;
-  padding: var(--space-0-5);
-}
-
-.da-gfs-subject-picker__chip-remove svg {
-  width: var(--space-3);
-  height: var(--space-3);
-}
-
-.da-gfs-subject-picker__input.ui-control {
+.da-gfs-subject-picker__input.ant-input {
   min-width: 140px;
-  min-height: 34px;
   flex: 1 1 140px;
-  padding: 0 var(--space-1);
-  border: 0;
-  background: transparent;
-  box-shadow: none;
 }
 
-.da-gfs-subject-picker__input.ui-control:focus {
-  border: 0;
-  outline: 0;
-  box-shadow: none;
-}
-
-.da-gfs-subject-picker__menu,
+.da-gfs-subject-picker__menu.ant-card,
 .da-gfs-permission-dropdown__menu {
   position: absolute;
   top: calc(100% + var(--space-1));
   z-index: calc(var(--layer-dropdown) + 40);
-  display: grid;
-  gap: var(--space-0-5);
-  padding: var(--space-1);
-  border: 1px solid rgba(var(--edge-rgb), 0.46);
-  border-radius: var(--radius-md);
-  background: var(--bg-elev-2);
-  box-shadow: var(--shadow-hard);
 }
 
-.da-gfs-subject-picker__menu {
+.da-gfs-subject-picker__menu.ant-card {
   left: 0;
   width: 100%;
-  max-height: min(300px, 42vh);
-  overflow-y: auto;
-  scrollbar-width: thin;
-}
-
-.da-gfs-subject-picker__option.ui-menu-item {
-  min-height: 50px;
-  padding: var(--space-1) var(--space-2);
 }
 
 .da-gfs-subject-picker__option-copy {
@@ -15999,29 +15794,6 @@ pre {
   z-index: calc(var(--layer-dropdown) + 20);
 }
 
-.da-gfs-resource-menu__trigger.ui-icon-button,
-.da-gfs-resource-menu__trigger.ant-btn {
-  width: 32px;
-  height: 32px;
-  min-width: 32px;
-  min-height: 32px;
-  color: var(--text-muted);
-}
-
-.da-gfs-resource-menu__trigger.ui-icon-button:hover:enabled,
-.da-gfs-resource-menu__trigger.ui-icon-button:focus-visible,
-.da-gfs-resource-menu__trigger.ant-btn:hover:enabled,
-.da-gfs-resource-menu__trigger.ant-btn:focus-visible {
-  background: rgba(var(--accent-rgb), 0.12);
-  color: var(--text);
-}
-
-.da-gfs-resource-menu__trigger.ui-icon-button svg,
-.da-gfs-resource-menu__trigger.ant-btn svg {
-  width: var(--space-4);
-  height: var(--space-4);
-}
-
 .da-gfs-resource-menu__panel {
   position: fixed;
   /* The persistent sidebar owns dropdown + 1000. Resource menus are portaled
@@ -16029,68 +15801,27 @@ pre {
      Access-row menus inside a Share dialog mount in the dialog instead: at
      body they would tie the window-level Share modal's layer. */
   z-index: calc(var(--layer-dropdown) + 1100);
-  width: min(360px, calc(100vw - (var(--space-4) * 2)));
   max-height: calc(100vh - (var(--space-4) * 2));
   display: grid;
   gap: 0;
   overflow-y: auto;
-  padding: var(--space-1-5);
-  border: 1px solid rgba(var(--edge-rgb), 0.46);
+  border: 1px solid rgba(var(--edge-rgb), 0.4);
   border-radius: var(--radius-md);
-  background: var(--bg-elev-2);
+  background: var(--bg-elev);
   box-shadow: var(--shadow-hard);
-  scrollbar-width: thin;
 }
 
 .da-gfs-resource-menu__submenu {
   position: fixed;
   z-index: calc(var(--layer-dropdown) + 1101);
-  width: min(240px, calc(100vw - (var(--space-4) * 2)));
   max-height: calc(100vh - (var(--space-4) * 2));
   display: grid;
   gap: 0;
   overflow-y: auto;
-  padding: var(--space-1-5);
-  border: 1px solid rgba(var(--edge-rgb), 0.46);
+  border: 1px solid rgba(var(--edge-rgb), 0.4);
   border-radius: var(--radius-md);
-  background: var(--bg-elev-2);
+  background: var(--bg-elev);
   box-shadow: var(--shadow-hard);
-  scrollbar-width: thin;
-}
-
-.da-gfs-resource-menu__panel .ui-menu-item,
-.da-gfs-resource-menu__submenu .ui-menu-item {
-  min-height: 44px;
-  padding: 0 var(--space-2-5);
-  gap: var(--space-2);
-  border-radius: calc(var(--radius-sm) - 2px);
-  color: var(--text);
-  font-size: var(--font-size-lg);
-  font-weight: var(--font-weight-medium);
-  line-height: var(--line-height-normal);
-}
-
-.da-gfs-resource-menu__panel .ui-menu-item:hover:enabled,
-.da-gfs-resource-menu__panel .ui-menu-item:focus-visible,
-.da-gfs-resource-menu__submenu .ui-menu-item:hover:enabled,
-.da-gfs-resource-menu__submenu .ui-menu-item:focus-visible {
-  border-color: transparent;
-  background: var(--surface-hover);
-  color: var(--text);
-}
-
-.da-gfs-resource-menu__panel .ui-menu-item__icon,
-.da-gfs-resource-menu__submenu .ui-menu-item__icon {
-  width: 24px;
-  height: 24px;
-  flex: 0 0 24px;
-  color: var(--text-dim);
-}
-
-.da-gfs-resource-menu__panel .ui-menu-item__icon svg,
-.da-gfs-resource-menu__submenu .ui-menu-item__icon svg {
-  width: 18px;
-  height: 18px;
 }
 
 .gfs-resource-menu-antd .ant-menu-item-icon {
@@ -16106,29 +15837,8 @@ pre {
   color: var(--danger);
 }
 
-.da-gfs-resource-menu__panel .ui-menu-item__trailing {
-  width: 18px;
-  height: 18px;
+.da-gfs-resource-menu__action-trailing {
   margin-left: auto;
-  color: var(--text-dim);
-}
-
-.da-gfs-resource-menu__panel .ui-menu-item__trailing svg {
-  width: 18px;
-  height: 18px;
-}
-
-.da-gfs-resource-menu__panel .ui-menu-item--danger,
-.da-gfs-resource-menu__submenu .ui-menu-item--danger {
-  color: var(--danger);
-}
-
-.da-gfs-resource-menu__panel .ui-menu-item--danger:hover:enabled,
-.da-gfs-resource-menu__panel .ui-menu-item--danger:focus-visible,
-.da-gfs-resource-menu__submenu .ui-menu-item--danger:hover:enabled,
-.da-gfs-resource-menu__submenu .ui-menu-item--danger:focus-visible {
-  background: rgba(var(--danger-rgb), 0.12);
-  color: var(--danger);
 }
 
 .da-gfs-resource-menu__separator {
@@ -16336,7 +16046,6 @@ pre {
   flex: 0 0 auto;
 }
 
-.da-gfs-image-preview-dialog__close.ui-button,
 .da-gfs-markdown-preview-dialog__close.ui-button,
 .da-gfs-video-preview-dialog__close.ui-button {
   width: 2.25rem;
@@ -16346,7 +16055,16 @@ pre {
   border-radius: 999px;
 }
 
-.da-gfs-image-preview-dialog__copy.ui-button,
+.da-gfs-image-preview-modal .ant-modal-close {
+  width: 2.25rem;
+  min-width: 2.25rem;
+  height: 2.25rem;
+  padding: 0;
+  border-radius: 999px;
+  color: var(--text-muted);
+}
+
+.da-gfs-image-preview-dialog__copy.ant-btn,
 .da-gfs-markdown-preview-dialog__copy.ui-button {
   height: 2.25rem;
   padding-inline: var(--space-3);
@@ -16354,7 +16072,7 @@ pre {
   color: var(--text-muted);
 }
 
-.da-gfs-image-preview-dialog__copy.ui-button:hover:enabled,
+.da-gfs-image-preview-dialog__copy.ant-btn:hover:enabled,
 .da-gfs-markdown-preview-dialog__copy.ui-button:hover:enabled {
   color: color-mix(in srgb, var(--accent-strong) 62%, var(--text-muted) 38%);
 }
@@ -17029,27 +16747,7 @@ pre {
   gap: var(--space-1);
 }
 
-.da-gfs-move-dialog__tree-toggle.ui-icon-button {
-  width: 28px;
-  min-width: 28px;
-  height: 34px;
-  min-height: 34px;
-  padding: 0;
-  border-color: transparent;
-  background: transparent;
-  color: var(--text-dim);
-}
-
-.da-gfs-move-dialog__tree-toggle.ui-icon-button:hover:enabled,
-.da-gfs-move-dialog__tree-toggle.ui-icon-button:focus-visible {
-  border-color: rgba(var(--accent-rgb), 0.28);
-  background: rgba(var(--accent-rgb), 0.1);
-  color: var(--accent-strong);
-}
-
 .da-gfs-move-dialog__tree-toggle svg {
-  width: 16px;
-  height: 16px;
   transition: transform var(--motion-fast);
 }
 
@@ -17062,35 +16760,12 @@ pre {
   height: 34px;
 }
 
-.da-gfs-move-dialog__tree-select.ui-button {
+.da-gfs-move-dialog__tree-select.ant-btn {
   min-width: 0;
-  min-height: 34px;
   display: flex;
   align-items: center;
   gap: var(--space-2);
-  padding: var(--space-0-5) var(--space-2);
-  border: 1px solid transparent;
-  border-radius: var(--radius-sm);
-  background: transparent;
-  color: var(--text);
   text-align: left;
-  transition:
-    background var(--motion-fast),
-    border-color var(--motion-fast),
-    box-shadow var(--motion-fast);
-}
-
-.da-gfs-move-dialog__tree-select.ui-button:hover:enabled,
-.da-gfs-move-dialog__tree-select.ui-button:focus-visible {
-  border-color: rgba(var(--accent-rgb), 0.38);
-  background: rgba(var(--accent-rgb), 0.1);
-  box-shadow: none;
-}
-
-.da-gfs-move-dialog__tree-select.ui-button[aria-selected='true'] {
-  border-color: rgba(var(--accent-rgb), 0.52);
-  background: rgba(var(--accent-rgb), 0.14);
-  box-shadow: none;
 }
 
 .da-gfs-move-dialog__tree-folder-icon {
@@ -17177,10 +16852,6 @@ pre {
   gap: var(--space-2);
 }
 
-.da-gfs-move-dialog__action-buttons .ui-button {
-  border-radius: 999px;
-}
-
 .da-gfs-manage-section--access .da-gfs-delegation__empty {
   border-color: rgba(var(--accent-rgb), 0.22);
   border-radius: var(--radius-md);
@@ -17205,28 +16876,6 @@ pre {
   font-size: var(--font-size-sm);
   cursor: pointer;
   transition: box-shadow var(--motion-fast);
-}
-
-.da-gfs-delegation__inherit:has(input:focus-visible) {
-  box-shadow: 0 0 0 2px rgba(var(--focus-rgb), 0.24);
-}
-
-.da-gfs-delegation__inherit input[type='checkbox'] {
-  width: var(--space-3);
-  min-width: var(--space-3);
-  height: var(--space-3);
-  min-height: var(--space-3);
-  flex: 0 0 var(--space-3);
-  margin: 0;
-  padding: 0;
-  border-radius: var(--radius-sm);
-  accent-color: var(--accent);
-}
-
-.da-gfs-delegation__inherit input[type='checkbox']:focus,
-.da-gfs-delegation__inherit input[type='checkbox']:focus-visible {
-  box-shadow: none;
-  outline: none;
 }
 
 .da-gfs-grant-list {
@@ -17304,21 +16953,6 @@ pre {
 .da-gfs-grant-list__role {
   width: 112px;
   flex: 0 0 112px;
-}
-
-.da-gfs-grant-list__role .ui-dropdown-select__trigger.ui-button {
-  min-height: 32px;
-  padding-inline: var(--space-2);
-  border-color: transparent;
-  background: transparent;
-  color: var(--text);
-  font-weight: var(--font-weight-medium);
-}
-
-.da-gfs-grant-list__role .ui-dropdown-select__trigger.ui-button:hover:enabled,
-.da-gfs-grant-list__role .ui-dropdown-select__trigger.ui-button[aria-expanded='true'] {
-  border-color: var(--control-border);
-  background: var(--control-bg-strong);
 }
 
 .da-gfs-grant-list__role-label {
@@ -17456,10 +17090,6 @@ pre {
 .da-gfs-access-row-menu {
   display: inline-flex;
   flex: 0 0 auto;
-}
-
-.da-gfs-access-row-menu__panel.da-gfs-resource-menu__panel {
-  width: min(184px, calc(100vw - (var(--space-4) * 2)));
 }
 
 @media (max-width: 940px) {
@@ -17706,95 +17336,6 @@ pre {
   margin-bottom: var(--space-0-5);
 }
 
-.chat-view-tabs__scroll-button[aria-disabled='true'] {
-  cursor: not-allowed;
-  opacity: 0.5;
-}
-
-.chat-view-tabs__scroll-button[aria-disabled='true']:hover {
-  background: transparent;
-  border-color: transparent;
-  color: var(--text-muted);
-}
-
-.chat-view-tabs__scroll-button svg {
-  height: 14px;
-  width: 14px;
-}
-
-/* Structural hooks for the Ant Design workspace tab bar. AntD Buttons own
-   the visible control treatment; these rules only establish native scrolling
-   and the keyed tab layout required by useWorkspaceTabOverflow. */
-.ant-tabs .chat-view-tabs {
-  padding: 0;
-  z-index: auto;
-}
-
-.ant-tabs .chat-view-tabs__scroller {
-  flex: 1 1 0;
-  min-width: 0;
-  overflow-x: auto;
-  overflow-y: hidden;
-  scrollbar-width: none;
-}
-
-.ant-tabs .chat-view-tabs__list {
-  display: flex;
-  gap: var(--space-1);
-  min-width: 100%;
-  position: relative;
-  width: max-content;
-}
-
-.ant-tabs .chat-view-tab {
-  align-items: center;
-  background: transparent;
-  border: 0;
-  box-shadow: none;
-  display: flex;
-  flex: 0 0 auto;
-  max-width: none;
-  min-width: 0;
-  position: static;
-  transition: none;
-}
-
-.ant-tabs .chat-view-tab:not(.is-active) {
-  background: transparent;
-  border: 0;
-  box-shadow: none;
-}
-
-.ant-tabs .chat-view-tab.is-active,
-.ant-tabs .chat-view-tab.is-active:hover {
-  background: transparent;
-  border: 0;
-  box-shadow: none;
-  flex-shrink: 0;
-}
-
-.ant-tabs .chat-view-tab:has([data-workspace-dragging='true']) {
-  opacity: 0.55;
-}
-
-.ant-tabs .chat-view-tab:has([data-workspace-drop-side='before']) {
-  box-shadow: inset 2px 0 0 rgba(var(--accent-rgb), 0.72);
-}
-
-.ant-tabs .chat-view-tab:has([data-workspace-drop-side='after']) {
-  box-shadow: inset -2px 0 0 rgba(var(--accent-rgb), 0.72);
-}
-
-.ant-tabs .chat-view-tab__select {
-  flex: 0 1 auto;
-  max-width: var(--chat-tab-max);
-  min-width: var(--chat-tab-min);
-}
-
-.ant-tabs .chat-view-tab__label {
-  max-width: var(--chat-tab-max);
-}
-
 .chat-view-tabs__list {
   display: flex;
   gap: var(--space-1);
@@ -17845,16 +17386,12 @@ pre {
   background: var(--surface-strong);
 }
 
-.chat-view-tab .chat-view-tab__select.ui-button:hover:enabled,
-.chat-view-tab .chat-view-tab__close.ui-button:hover:enabled {
-  background: transparent;
-  border-color: transparent;
-}
-
 .chat-view-tab__select {
   flex: 1 1 auto;
+  justify-content: flex-start;
   min-width: 0;
   max-width: 100%;
+  text-align: start;
 }
 
 .chat-view-tab__label {

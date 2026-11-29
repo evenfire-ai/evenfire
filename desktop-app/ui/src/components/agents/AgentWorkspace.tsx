@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import type { RefObject } from 'react'
 import { useAgentChatActionsContext } from '@contexts/AgentChatActionsContext'
 import { useAuthContext } from '@contexts/AuthContext'
 import { useChatListContext } from '@contexts/ChatListContext'
 import { useMcpRuntimeContext } from '@contexts/McpRuntimeContext'
 import { useNavigationContext } from '@contexts/NavigationContext'
-import { Alert, Button, Dropdown, Empty, Spin, Table } from 'antd'
+import { Alert, Button, Empty, Spin, Table } from 'antd'
 import { PageBreadcrumb } from '@components/PageBreadcrumb'
 import type { PageBreadcrumbItem } from '@components/PageBreadcrumb/types'
 import { ResourceBreadcrumbSwitcher } from '@components/ResourceBreadcrumbSwitcher'
@@ -18,6 +19,7 @@ import {
 import { useContextsDataController } from '@hooks/domain/useContextsDataController'
 import { useMcpServersDataController } from '@hooks/domain/useMcpServersDataController'
 import { useTeamsDataController } from '@hooks/domain/useTeamsDataController'
+import { useClickOutside } from '@hooks/useClickOutside'
 import { deriveConnectorRows } from '@lib/connectorRows'
 import { deriveScopedMembers } from '@lib/scopedMembers'
 import type { ScopedMemberContextDetails, ScopedMemberTeamRow } from '@lib/scopedMembers.types'
@@ -40,6 +42,7 @@ type AgentWorkspaceMode = 'agents' | 'chat'
 
 type AgentWorkspaceProps = {
   mode?: AgentWorkspaceMode
+  scrollContainerRef: RefObject<HTMLElement | null>
 }
 
 function AgentHero({
@@ -70,7 +73,7 @@ function AgentHero({
   )
 }
 
-export function AgentWorkspace({ mode = 'agents' }: AgentWorkspaceProps) {
+export function AgentWorkspace({ mode = 'agents', scrollContainerRef }: AgentWorkspaceProps) {
   const {
     selectedAgent,
     selectedAgentRoute,
@@ -114,11 +117,13 @@ export function AgentWorkspace({ mode = 'agents' }: AgentWorkspaceProps) {
     disconnect: disconnectConnector,
   } = useConnectorsController()
 
+  const [chatScrollNavVisible, setChatScrollNavVisible] = useState(true)
   const [scrollToBottomChatId, setScrollToBottomChatId] = useState<string | null>(null)
   const [delayedScrollToBottomChatId, setDelayedScrollToBottomChatId] = useState<string | null>(
     null
   )
   const [chatAgentRouteMenuOpen, setChatAgentRouteMenuOpen] = useState(false)
+  const chatAgentRouteMenuRef = useRef<HTMLSpanElement | null>(null)
 
   const mcpHealthNow = undefined
 
@@ -146,6 +151,10 @@ export function AgentWorkspace({ mode = 'agents' }: AgentWorkspaceProps) {
     )
     return () => window.clearTimeout(timeoutId)
   }, [activeChatId, showScrollToBottom])
+
+  useClickOutside(chatAgentRouteMenuRef, chatAgentRouteMenuOpen, () =>
+    setChatAgentRouteMenuOpen(false)
+  )
 
   const selectedAgentMcpServerNames = selectedAgent
     ? selectedAgentMcpServers.map(server => server.name)
@@ -252,13 +261,14 @@ export function AgentWorkspace({ mode = 'agents' }: AgentWorkspaceProps) {
   )
 
   const isChatMode = mode === 'chat'
-  const shouldKeepChatHeaderVisible = isChatMode && Boolean(activeChatId)
+  const isChatScrollNavMode = isChatMode && Boolean(activeChatId)
   const rootBreadcrumbLabel = mode === 'chat' ? 'Chat' : 'Agents'
   const rootBreadcrumbItem: PageBreadcrumbItem =
     mode === 'chat' && selectedAgent
       ? {
           label: rootBreadcrumbLabel,
           onClick: () => onSelectChatAgent(selectedAgent, { selectLatest: false }),
+          className: 'page-breadcrumb-link--plain-action',
         }
       : { label: rootBreadcrumbLabel }
   const routeSubtitle =
@@ -326,23 +336,7 @@ export function AgentWorkspace({ mode = 'agents' }: AgentWorkspaceProps) {
   )
 
   const chatAgentRouteMenu = isChatMode && selectedAgent && (
-    <Dropdown
-      trigger={['click']}
-      placement="bottomRight"
-      autoFocus
-      open={chatAgentRouteMenuOpen}
-      onOpenChange={setChatAgentRouteMenuOpen}
-      menu={{
-        items: AGENT_ROUTE_OPTIONS.map(route => ({
-          key: route,
-          label: AGENT_ROUTE_LABELS[route],
-          onClick: () => {
-            setChatAgentRouteMenuOpen(false)
-            onOpenAgentWorkspace(selectedAgent, route)
-          },
-        })),
-      }}
-    >
+    <span className="agent-workspace-agent-route-menu" ref={chatAgentRouteMenuRef}>
       <Button
         className="agent-workspace-agent-route-trigger"
         type="text"
@@ -350,6 +344,7 @@ export function AgentWorkspace({ mode = 'agents' }: AgentWorkspaceProps) {
         aria-label={`Open ${selectedAgent} options`}
         aria-haspopup="menu"
         aria-expanded={chatAgentRouteMenuOpen}
+        onClick={() => setChatAgentRouteMenuOpen(open => !open)}
         icon={
           <svg
             viewBox="0 0 16 16"
@@ -365,7 +360,27 @@ export function AgentWorkspace({ mode = 'agents' }: AgentWorkspaceProps) {
           </svg>
         }
       />
-    </Dropdown>
+      {chatAgentRouteMenuOpen && (
+        <div className="agent-workspace-agent-route-menu-panel" role="menu">
+          {AGENT_ROUTE_OPTIONS.map(route => (
+            <Button
+              className="agent-workspace-agent-route-menu-item"
+              htmlType="button"
+              key={route}
+              onClick={() => {
+                setChatAgentRouteMenuOpen(false)
+                onOpenAgentWorkspace(selectedAgent, route)
+              }}
+              role="menuitem"
+              size="small"
+              type="text"
+            >
+              {AGENT_ROUTE_LABELS[route]}
+            </Button>
+          ))}
+        </div>
+      )}
+    </span>
   )
 
   // Chat-mode breadcrumb agent label. The agent NAME always shows. The route
@@ -391,6 +406,7 @@ export function AgentWorkspace({ mode = 'agents' }: AgentWorkspaceProps) {
         }
 
   useEffect(() => {
+    setChatScrollNavVisible(true)
     setChatAgentRouteMenuOpen(false)
   }, [selectedAgent])
 
@@ -403,10 +419,40 @@ export function AgentWorkspace({ mode = 'agents' }: AgentWorkspaceProps) {
     }
   }, [ensureTeamsHydrated, isChatMode, selectedAgentRoute])
 
+  useEffect(() => {
+    if (!isChatScrollNavMode) {
+      setChatScrollNavVisible(true)
+      return
+    }
+
+    const contentPanel = scrollContainerRef.current
+    if (!contentPanel) return
+
+    let lastScrollTop = contentPanel.scrollTop
+    const onScroll = () => {
+      const nextScrollTop = contentPanel.scrollTop
+      const scrollDelta = nextScrollTop - lastScrollTop
+      const nearTop = nextScrollTop <= 24
+
+      if (nearTop) {
+        setChatScrollNavVisible(true)
+      } else if (scrollDelta > 4) {
+        setChatScrollNavVisible(false)
+      } else if (scrollDelta < -2) {
+        setChatScrollNavVisible(true)
+      }
+
+      lastScrollTop = nextScrollTop
+    }
+
+    contentPanel.addEventListener('scroll', onScroll, { passive: true })
+    return () => contentPanel.removeEventListener('scroll', onScroll)
+  }, [isChatScrollNavMode, scrollContainerRef])
+
   return (
     <section
-      className={`agent-page${
-        shouldKeepChatHeaderVisible ? ' agent-page--chat-header-sticky' : ''
+      className={`agent-page${isChatScrollNavMode ? ' agent-page--chat-scroll-nav' : ''}${
+        chatScrollNavVisible ? ' chat-scroll-nav-visible' : ''
       }`}
     >
       <div className="agent-workspace-shell page-card">

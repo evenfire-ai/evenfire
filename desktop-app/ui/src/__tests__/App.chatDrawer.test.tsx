@@ -1003,7 +1003,7 @@ describe('App chat drawer — reopen preserves the last-viewed chat', () => {
     expect(currentController.navItem).toBe(DESKTOP_ROUTES.apps)
   })
 
-  it('keeps the tray over the chat drawer through its exit animation', () => {
+  it('reverts the notification tray to overlay form while the chat drawer is visible', () => {
     currentController = makeController({
       selectedAgent: 'alpha',
       activeChatId: 'chat-1',
@@ -1020,21 +1020,16 @@ describe('App chat drawer — reopen preserves the last-viewed chat', () => {
         defaultPath: '/',
       })
     })
-    act(() => sandboxUiPageHarness.props?.onEmbedBoundsApplied?.())
     expect(appHeaderHarness.props?.chatDrawerOpen).toBe(true)
     // Both drawers share the same fixed right-rail rect, so the notification tray
     // must NOT use its drawer form while the chat drawer is up — it reverts to the
     // overlay/popover form (handled by the existing shell-overlay freeze).
     expect(appHeaderHarness.props?.notificationTrayMode).toBe('overlay')
 
-    // Keep the tray in overlay mode until the chat drawer has completed its exit;
-    // both drawers use the same right rail and must not overlap during motion.
+    // Closing the chat drawer (app still mounted) restores the tray's drawer form.
     act(() => appHeaderHarness.props?.onToggleChatDrawer?.())
     expect(appHeaderHarness.props?.chatDrawerOpen).toBe(false)
-    expect(appHeaderHarness.props?.notificationTrayMode).toBe('overlay')
-    // ChatDrawer remains mounted for Ant Design's exit motion; it notifies App
-    // when that motion finishes, at which point the tray can reclaim the rail.
-    expect(document.querySelector('.chat-drawer')).toBeTruthy()
+    expect(appHeaderHarness.props?.notificationTrayMode).toBe('drawer')
   })
 
   it('passes the measured embed edge to the notification drawer while chat is closed', () => {
@@ -2373,7 +2368,11 @@ describe('App chat drawer — universal availability (mini-spec 04a)', () => {
     expect(document.querySelector('.chat-drawer')).not.toBeNull()
 
     // Select the chat tab from the strip (full-screen chat).
-    act(() => fireEvent.click(screen.getByRole('tab', { name: /First chat/ })))
+    const firstChatTab = document.querySelector<HTMLElement>(
+      '[data-workspace-tab-id="chat-tab-1"] .chat-view-tab__select'
+    )
+    expect(firstChatTab).not.toBeNull()
+    act(() => fireEvent.click(firstChatTab!))
     expect(currentController.navItem).toBe(DESKTOP_ROUTES.chat)
     expect(document.querySelector('.chat-drawer')).toBeNull()
     expect(appHeaderHarness.props?.chatDrawerOpen).toBe(false)
@@ -2381,7 +2380,7 @@ describe('App chat drawer — universal availability (mini-spec 04a)', () => {
 
     // Return to the app tab: the drawer stays closed (intent cleared by R4). Were
     // the intent left set, `drawerAvailable && chatDrawerOpen` would re-open it.
-    act(() => fireEvent.click(screen.getByRole('tab', { name: 'App' })))
+    act(() => fireEvent.click(screen.getByRole('button', { name: 'App' })))
     expect(currentController.navItem).toBe(DESKTOP_ROUTES.apps)
     expect(appHeaderHarness.props?.drawerAvailable).toBe(true)
     expect(appHeaderHarness.props?.chatDrawerOpen).toBe(false)

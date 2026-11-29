@@ -232,24 +232,20 @@ for (const surface of ['sidebar', 'files'] as const) {
       )
       const rendered = render(view())
       if (surface === 'sidebar') {
-        const grand = await screen.findByRole('treeitem', { name: 'Grand' })
-        fireEvent.click(grand.querySelector('.ant-tree-switcher')!)
-        await screen.findByRole('treeitem', { name: 'Source' })
+        fireEvent.click(screen.getByRole('button', { name: 'Expand Grand' }))
+        await screen.findByRole('button', { name: 'Source' })
       }
       const row = (name: string) => {
-        if (surface === 'sidebar') {
-          const treeItem = screen.getByRole('treeitem', { name })
-          const content = treeItem.querySelector<HTMLElement>('[data-resource-id]')
-          if (!content) throw new Error(`File explorer row did not render: ${name}`)
-          return content
-        }
-        return screen.getByRole('button', { name: `Open ${name}` })
+        const button = screen.getByRole('button', {
+          name: surface === 'sidebar' ? name : `Open ${name}`,
+        })
+        return surface === 'sidebar'
+          ? button.closest('[role="treeitem"]')!.querySelector('.da-file-explorer__row')!
+          : button
       }
       const dataTransfer = transfer()
       const sourceElement = () =>
-        surface === 'sidebar'
-          ? screen.getByRole('treeitem', { name: 'Source' })
-          : screen.getByRole('button', { name: 'Open Source' })
+        screen.getByRole('button', { name: surface === 'sidebar' ? 'Source' : 'Open Source' })
       const start = () => fireEvent.dragStart(sourceElement(), { dataTransfer })
       const drop = () => fireEvent.drop(row('Target'), { dataTransfer })
       const dropState = (name: string) => row(name).getAttribute('data-drop-state')

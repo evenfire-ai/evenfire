@@ -1,5 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
-import { Alert, Button, Checkbox, Select } from 'antd'
+import { Alert, Button, Checkbox } from 'antd'
+import { DropdownSelect } from '@components/Common'
 import { describeGfsGrantError } from '@lib/gfsGrantErrors'
 import { GfsSubjectPicker } from '@/gfs/GfsSubjectPicker'
 import type { GfsDelegationPanelProps } from './delegation.types'
@@ -44,8 +45,8 @@ function permissionsForRole(
  * when a host is part of the selection the whole grant is capped to the host
  * permission set (read/write) and stripped of anything else.
  *
- * Ant Design owns this panel's controls while these local state and callbacks
- * continue to own the grant behavior.
+ * Composes the shared Common primitives through the GFS picker controls per the
+ * desktop-app/ui frontend rules — no raw inputs/buttons.
  */
 
 export function GfsDelegationPanel({
@@ -173,13 +174,10 @@ export function GfsDelegationPanel({
   // A Leader without manage_acl (canDelegate=false) sees no controls.
   if (permissionDenied) {
     return (
-      <Alert
-        role="note"
-        showIcon
-        title="Read-only access"
-        description="You do not have delegation rights on this folder."
-        type="info"
-      />
+      <div className="da-gfs-delegation__empty" role="note">
+        <strong>Read-only access</strong>
+        <span>You do not have delegation rights on this folder.</span>
+      </div>
     )
   }
 
@@ -196,8 +194,8 @@ export function GfsDelegationPanel({
           value={subjectKeys}
         />
         {subjectKeys.length > 0 ? (
-          <Select
-            aria-label="Access role for selected recipients"
+          <DropdownSelect
+            ariaLabel="Access role for selected recipients"
             disabled={busy}
             onChange={value => {
               setRole(value as AccessRole)
@@ -205,7 +203,6 @@ export function GfsDelegationPanel({
             }}
             options={roleOptions}
             placeholder="Role"
-            size="small"
             value={role ?? ''}
           />
         ) : null}
@@ -220,19 +217,20 @@ export function GfsDelegationPanel({
           Agents, workflows, and plugins use read/write access only.
         </p>
       ) : null}
-      {subjectOptionsError ? (
-        <Alert role="alert" showIcon type="error" title={subjectOptionsError} />
-      ) : null}
+      {subjectOptionsError ? <Alert title={subjectOptionsError} type="error" /> : null}
       {checkPending ? (
-        <Alert role="status" showIcon type="info" title={permissionMessage} />
+        <p className="muted" role="status">
+          {permissionMessage}
+        </p>
       ) : permissionMessage ? (
-        <Alert role="alert" showIcon type="error" title={permissionMessage} />
+        <Alert title={permissionMessage} type="error" />
       ) : null}
       {subjectKeys.length > 0 ? (
         <div className="da-gfs-delegation__scope-actions">
           {isDirectory ? (
             <Checkbox
               checked={inherit}
+              className="da-gfs-delegation__inherit"
               disabled={busy}
               onChange={event => setInherit(event.target.checked)}
             >
@@ -248,8 +246,7 @@ export function GfsDelegationPanel({
                 setRoleNeedsSelection(false)
               }}
               htmlType="button"
-              type="default"
-              variant="text"
+              type="text"
             >
               Back
             </Button>
@@ -269,13 +266,14 @@ export function GfsDelegationPanel({
                   onGrant(subjectKeys, bits, isDirectory ? inherit : false, isDraftCurrent)
                 )
               }}
+              type="primary"
             >
               Share
             </Button>
           </div>
         </div>
       ) : null}
-      {error !== null ? <Alert role="alert" showIcon type="error" title={error} /> : null}
+      {error !== null && <Alert title={error} type="error" />}
     </div>
   )
 }

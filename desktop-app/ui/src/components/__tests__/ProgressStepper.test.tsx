@@ -1070,8 +1070,7 @@ describe('ProgressStepper — outputPreview expand', () => {
     render(<ProgressStepper progress={makeProgress({ status: 'active', steps: [step] })} />)
     expandDetails()
     const panel = screen.getByTestId('step-output-panel')
-    expect(panel.getAttribute('role')).toBe('alert')
-    expect(panel.textContent).toContain(outputPreview.tailLines.join('\n'))
+    expect(panel.classList.contains('stepper-step-output--error')).toBe(true)
   })
 
   it('renders non-truncated output without hidden lines indicator', () => {

@@ -1,5 +1,6 @@
 import { useEffect, useId, useRef, useState } from 'react'
-import { Button, StatusBanner, TextInput } from '@components/Common'
+import { Button, Input } from 'antd'
+import { StatusBanner } from '@components/Common'
 import type { GfsNameDialogProps } from './nameDialog.types'
 
 /** Modal that edits one GFS resource name (new folder, rename). */
@@ -65,7 +66,7 @@ export function GfsNameDialog({
         >
           <label className="da-gfs-new-folder-dialog__field" htmlFor={inputId}>
             <span>{fieldLabel}</span>
-            <TextInput
+            <Input
               aria-label={fieldLabel}
               autoComplete="off"
               autoFocus
@@ -79,10 +80,15 @@ export function GfsNameDialog({
           </label>
           {error ? <StatusBanner tone="error" text={error} /> : null}
           <footer className="da-gfs-new-folder-dialog__actions">
-            <Button disabled={busy} onClick={onCancel} type="button" variant="ghost">
+            <Button disabled={busy} htmlType="button" onClick={onCancel} type="text">
               Cancel
             </Button>
-            <Button disabled={!trimmed || trimmed === initialValue} loading={busy} type="submit">
+            <Button
+              disabled={!trimmed || trimmed === initialValue}
+              htmlType="submit"
+              loading={busy}
+              type="primary"
+            >
               {submitLabel}
             </Button>
           </footer>

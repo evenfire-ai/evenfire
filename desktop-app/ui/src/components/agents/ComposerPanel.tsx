@@ -5,11 +5,12 @@ import { useChatComposerStateContext } from '@contexts/ChatComposerStateContext'
 import { useMcpRuntimeContext } from '@contexts/McpRuntimeContext'
 import { useNavigationContext } from '@contexts/NavigationContext'
 import { useTabReferenceSuggestionContext } from '@contexts/TabReferenceSuggestionContext'
+import { Button as AntButton, Flex, Menu, Tag, theme as antdTheme } from 'antd'
 import {
   FILE_REFERENCE_MAX_COUNT,
   LOCATION_REFERENCE_MAX_COUNT,
 } from '@clerum/gfs-interaction-policy'
-import { Button, IconButton, MenuItem } from '@components/Common'
+import { Button, IconButton } from '@components/Common'
 import { GfsFileIcon } from '@components/GfsFileIcon'
 import {
   IconAttachFile,
@@ -171,6 +172,7 @@ function getComposerFileNotice(file: ComposerFileAttachment): string | null {
 }
 
 export function ComposerPanel({ inline = false, agentSelector }: ComposerPanelProps) {
+  const { token } = antdTheme.useToken()
   const { selectedAgent } = useNavigationContext()
   const {
     composerImageAttachments,
@@ -244,15 +246,22 @@ export function ComposerPanel({ inline = false, agentSelector }: ComposerPanelPr
   // overflow-clipping ancestors would otherwise crop it), so it needs an anchor
   // ref per primary item and its own ref for click-outside + positioning.
   const composerSubmenuRef = useRef<HTMLSpanElement | null>(null)
-  const pluginsItemRef = useRef<HTMLButtonElement | null>(null)
-  const connectorsItemRef = useRef<HTMLButtonElement | null>(null)
-  const agentFilesItemRef = useRef<HTMLButtonElement | null>(null)
+  const pluginsItemRef = useRef<HTMLLIElement | null>(null)
+  const connectorsItemRef = useRef<HTMLLIElement | null>(null)
+  const agentFilesItemRef = useRef<HTMLLIElement | null>(null)
   const composerSubmenuAnchorRef =
     composerSubmenu === 'connectors'
       ? connectorsItemRef
       : composerSubmenu === 'agent-files'
         ? agentFilesItemRef
         : pluginsItemRef
+
+  const openComposerSubmenu = useCallback((submenu: 'plugins' | 'connectors' | 'agent-files') => {
+    setComposerSubmenu(submenu)
+  }, [])
+  const closeComposerSubmenu = useCallback(() => {
+    setComposerSubmenu(null)
+  }, [])
   const submenuFlyoutPosition = useFlyoutPosition({
     anchorRef: composerSubmenuAnchorRef,
     flyoutRef: composerSubmenuRef,
@@ -290,7 +299,7 @@ export function ComposerPanel({ inline = false, agentSelector }: ComposerPanelPr
   // the item's click fires.
   useClickOutside([composerMenuRef, composerSubmenuRef], composerMenuOpen, () => {
     setComposerMenuOpen(false)
-    setComposerSubmenu(null)
+    closeComposerSubmenu()
   })
 
   const resizeComposerInput = useCallback(() => {
@@ -329,12 +338,12 @@ export function ComposerPanel({ inline = false, agentSelector }: ComposerPanelPr
   useEffect(() => {
     setComposerAttachmentError(null)
     setComposerMenuOpen(false)
-    setComposerSubmenu(null)
+    closeComposerSubmenu()
     setPluginsLoaded(false)
     setPluginsLoading(false)
     setPluginOptions([])
     setPluginsError(null)
-  }, [selectedAgent])
+  }, [closeComposerSubmenu, selectedAgent])
 
   useEffect(() => {
     if (!selectedAgent || pluginsLoaded) {
@@ -504,17 +513,17 @@ export function ComposerPanel({ inline = false, agentSelector }: ComposerPanelPr
     (attachment: ComposerReferenceAttachment) => {
       onAddComposerReferenceAttachments([attachment])
       setComposerMenuOpen(false)
-      setComposerSubmenu(null)
+      closeComposerSubmenu()
       setComposerAttachmentError(null)
     },
-    [onAddComposerReferenceAttachments]
+    [closeComposerSubmenu, onAddComposerReferenceAttachments]
   )
 
   const openUploadPicker = useCallback(() => {
     setComposerMenuOpen(false)
-    setComposerSubmenu(null)
+    closeComposerSubmenu()
     composerFileInputRef.current?.click()
-  }, [])
+  }, [closeComposerSubmenu])
 
   const openAgentFilesModal = useCallback(() => {
     if (agentFilesLoading) {
@@ -524,20 +533,20 @@ export function ComposerPanel({ inline = false, agentSelector }: ComposerPanelPr
     if (!selectedAgentContext || !agentFilesAvailable) {
       setComposerAttachmentError('No Agent Files Available')
       setComposerMenuOpen(false)
-      setComposerSubmenu(null)
+      closeComposerSubmenu()
       return
     }
     setComposerMenuOpen(false)
-    setComposerSubmenu(null)
+    closeComposerSubmenu()
     setAgentFilesModalOpen(true)
-  }, [agentFilesAvailable, agentFilesLoading, selectedAgentContext])
+  }, [agentFilesAvailable, agentFilesLoading, selectedAgentContext, closeComposerSubmenu])
 
   const openGlobalFilesModal = useCallback(() => {
     setComposerMenuOpen(false)
-    setComposerSubmenu(null)
+    closeComposerSubmenu()
     setComposerAttachmentError(null)
     setGlobalFilesModalOpen(true)
-  }, [])
+  }, [closeComposerSubmenu])
 
   const readFileAsDataUrl = useCallback(
     (file: File) =>
@@ -1025,94 +1034,114 @@ export function ComposerPanel({ inline = false, agentSelector }: ComposerPanelPr
           {agentSelector && <span className="composer-agent-selector-slot">{agentSelector}</span>}
           <span className="composer-reference-toolbar">
             <span className="composer-reference-menu" ref={composerMenuRef}>
-              <IconButton
-                className="composer-reference-trigger"
-                color="neutral"
+              <AntButton
                 disabled={agentSending}
-                label="Add context"
-                size="sm"
-                variant="ghost"
+                aria-label="Add context"
+                icon={<IconPlus />}
+                size="small"
+                type="text"
                 aria-haspopup="menu"
                 aria-expanded={composerMenuOpen}
                 onClick={() => {
                   setComposerMenuOpen(open => !open)
-                  setComposerSubmenu(null)
+                  closeComposerSubmenu()
                 }}
-              >
-                <IconPlus />
-              </IconButton>
+              />
               {composerMenuOpen ? (
-                <span className="composer-reference-menu-panel" role="menu">
-                  <span className="composer-reference-menu-primary">
-                    <MenuItem
-                      ref={pluginsItemRef}
-                      aria-haspopup="menu"
-                      aria-expanded={composerSubmenu === 'plugins'}
-                      leadingIcon={<IconWorkflows />}
-                      onMouseEnter={() => setComposerSubmenu('plugins')}
-                      onFocus={() => setComposerSubmenu('plugins')}
-                      role="menuitem"
-                      trailingIcon={<span aria-hidden="true">&gt;</span>}
+                <Menu className="composer-reference-menu-panel" selectable={false} mode="vertical">
+                  <Menu.Item
+                    key="plugins"
+                    aria-haspopup="menu"
+                    aria-expanded={composerSubmenu === 'plugins'}
+                    icon={<IconWorkflows />}
+                    onMouseEnter={event => {
+                      pluginsItemRef.current = event.domEvent.currentTarget as HTMLLIElement
+                      openComposerSubmenu('plugins')
+                    }}
+                    onFocus={event => {
+                      pluginsItemRef.current = event.currentTarget
+                      openComposerSubmenu('plugins')
+                    }}
+                  >
+                    <span className="composer-reference-menu-label">Plugins</span>
+                    <span className="composer-reference-menu-chevron" aria-hidden="true">
+                      &gt;
+                    </span>
+                  </Menu.Item>
+                  <Menu.Item
+                    key="connectors"
+                    aria-haspopup="menu"
+                    aria-expanded={composerSubmenu === 'connectors'}
+                    icon={<IconConnectors />}
+                    onMouseEnter={event => {
+                      connectorsItemRef.current = event.domEvent.currentTarget as HTMLLIElement
+                      openComposerSubmenu('connectors')
+                    }}
+                    onFocus={event => {
+                      connectorsItemRef.current = event.currentTarget
+                      openComposerSubmenu('connectors')
+                    }}
+                  >
+                    <span className="composer-reference-menu-label">Connectors</span>
+                    <span className="composer-reference-menu-chevron" aria-hidden="true">
+                      &gt;
+                    </span>
+                  </Menu.Item>
+                  {SHOW_AGENT_FILES_UI ? (
+                    <Menu.Item
+                      key="agent-files"
+                      aria-disabled={agentFilesDisabled}
+                      aria-haspopup={agentFilesDisabled ? 'menu' : undefined}
+                      aria-expanded={
+                        agentFilesDisabled ? composerSubmenu === 'agent-files' : undefined
+                      }
+                      icon={<IconContexts />}
+                      style={
+                        agentFilesDisabled
+                          ? { color: token.colorTextDisabled, cursor: 'not-allowed' }
+                          : undefined
+                      }
+                      onClick={agentFilesDisabled ? undefined : openAgentFilesModal}
+                      onFocus={event => {
+                        if (agentFilesDisabled) {
+                          agentFilesItemRef.current = event.currentTarget
+                          openComposerSubmenu('agent-files')
+                        } else closeComposerSubmenu()
+                      }}
+                      onMouseEnter={event => {
+                        if (agentFilesDisabled) {
+                          agentFilesItemRef.current = event.domEvent.currentTarget as HTMLLIElement
+                          openComposerSubmenu('agent-files')
+                        } else closeComposerSubmenu()
+                      }}
                     >
-                      Plugins
-                    </MenuItem>
-                    <MenuItem
-                      ref={connectorsItemRef}
-                      aria-haspopup="menu"
-                      aria-expanded={composerSubmenu === 'connectors'}
-                      leadingIcon={<IconConnectors />}
-                      onMouseEnter={() => setComposerSubmenu('connectors')}
-                      onFocus={() => setComposerSubmenu('connectors')}
-                      role="menuitem"
-                      trailingIcon={<span aria-hidden="true">&gt;</span>}
+                      <span className="composer-reference-menu-label">Agent Files</span>
+                      {agentFilesDisabled ? (
+                        <span className="composer-reference-menu-chevron" aria-hidden="true">
+                          &gt;
+                        </span>
+                      ) : null}
+                    </Menu.Item>
+                  ) : null}
+                  {SHOW_GLOBAL_FILE_SYSTEM_COMPOSER_ITEM ? (
+                    <Menu.Item
+                      key="evendrive"
+                      icon={<IconAttachFile />}
+                      onClick={openGlobalFilesModal}
+                      onMouseEnter={closeComposerSubmenu}
                     >
-                      Connectors
-                    </MenuItem>
-                    {SHOW_AGENT_FILES_UI ? (
-                      <MenuItem
-                        ref={agentFilesItemRef}
-                        aria-disabled={agentFilesDisabled}
-                        aria-haspopup={agentFilesDisabled ? 'menu' : undefined}
-                        aria-expanded={
-                          agentFilesDisabled ? composerSubmenu === 'agent-files' : undefined
-                        }
-                        className={
-                          agentFilesDisabled ? 'composer-reference-menu-item-disabled' : undefined
-                        }
-                        leadingIcon={<IconContexts />}
-                        onClick={agentFilesDisabled ? undefined : openAgentFilesModal}
-                        onFocus={() =>
-                          setComposerSubmenu(agentFilesDisabled ? 'agent-files' : null)
-                        }
-                        onMouseEnter={() =>
-                          setComposerSubmenu(agentFilesDisabled ? 'agent-files' : null)
-                        }
-                        role="menuitem"
-                        trailingIcon={
-                          agentFilesDisabled ? <span aria-hidden="true">&gt;</span> : undefined
-                        }
-                      >
-                        Agent Files
-                      </MenuItem>
-                    ) : null}
-                    {SHOW_GLOBAL_FILE_SYSTEM_COMPOSER_ITEM ? (
-                      <MenuItem
-                        leadingIcon={<IconAttachFile />}
-                        onClick={openGlobalFilesModal}
-                        role="menuitem"
-                      >
-                        EvenDrive
-                      </MenuItem>
-                    ) : null}
-                    <MenuItem
-                      leadingIcon={<IconUpload />}
-                      onClick={openUploadPicker}
-                      role="menuitem"
-                    >
-                      Upload Files
-                    </MenuItem>
-                  </span>
-                </span>
+                      EvenDrive
+                    </Menu.Item>
+                  ) : null}
+                  <Menu.Item
+                    key="upload-files"
+                    icon={<IconUpload />}
+                    onClick={openUploadPicker}
+                    onMouseEnter={closeComposerSubmenu}
+                  >
+                    Upload Files
+                  </Menu.Item>
+                </Menu>
               ) : null}
               {/* The submenu is portaled to document.body and positioned with a
                   fixed rect confined to the chat drawer. In-flow it was cropped
@@ -1123,80 +1152,92 @@ export function ComposerPanel({ inline = false, agentSelector }: ComposerPanelPr
                     <span
                       className="composer-reference-submenu"
                       ref={composerSubmenuRef}
-                      role="menu"
                       style={{
+                        position: 'fixed',
                         left: submenuFlyoutPosition?.left ?? 0,
                         top: submenuFlyoutPosition?.top ?? 0,
+                        zIndex: 1101,
+                        width: 'min(210px, calc(100vw - 32px))',
+                        maxHeight: 'min(420px, 65vh)',
+                        overflowY: 'auto',
                         // Hidden at the origin until the first layout pass sets a
                         // real rect, so it never flashes in the top-left corner.
                         visibility: submenuFlyoutPosition ? undefined : 'hidden',
                       }}
+                      onMouseLeave={closeComposerSubmenu}
                     >
-                      {composerSubmenu === 'plugins' ? (
-                        pluginsLoading ? (
-                          <span className="composer-reference-menu-empty">Loading plugins...</span>
-                        ) : pluginsError ? (
-                          <span className="composer-reference-menu-empty">{pluginsError}</span>
-                        ) : pluginOptions.length ? (
-                          pluginOptions.map(plugin => (
-                            <MenuItem
-                              key={plugin.id}
-                              onClick={() =>
-                                addComposerReference({
-                                  id: plugin.id,
-                                  type: 'plugin',
-                                  namespace: plugin.namespace,
-                                  name: plugin.name,
-                                  label: plugin.label,
-                                })
-                              }
-                              role="menuitem"
-                            >
-                              {plugin.label}
-                            </MenuItem>
-                          ))
-                        ) : (
-                          <span className="composer-reference-menu-empty">
-                            No plugins available
-                          </span>
-                        )
-                      ) : composerSubmenu === 'connectors' ? (
-                        connectorOptions.length ? (
-                          connectorOptions.map(connector => (
-                            <MenuItem
-                              key={connector.id}
-                              onClick={() =>
-                                addComposerReference({
-                                  id: connector.id,
-                                  type: 'connector',
-                                  name: connector.name,
-                                  label: connector.label,
-                                })
-                              }
-                              role="menuitem"
-                            >
-                              {connector.label}
-                            </MenuItem>
-                          ))
-                        ) : (
-                          <span className="composer-reference-menu-empty">
-                            No connectors available
-                          </span>
-                        )
-                      ) : SHOW_AGENT_FILES_UI && composerSubmenu === 'agent-files' ? (
-                        <span className="composer-reference-menu-empty">
-                          {agentFilesLoading
-                            ? 'Loading Agent Files...'
-                            : 'No Agent Files Available'}
-                        </span>
-                      ) : null}
+                      <Menu selectable={false} mode="vertical">
+                        {composerSubmenu === 'plugins' ? (
+                          pluginsLoading ? (
+                            <Menu.Item key="loading" disabled>
+                              Loading plugins...
+                            </Menu.Item>
+                          ) : pluginsError ? (
+                            <Menu.Item key="error" disabled>
+                              {pluginsError}
+                            </Menu.Item>
+                          ) : pluginOptions.length ? (
+                            pluginOptions.map(plugin => (
+                              <Menu.Item
+                                key={plugin.id}
+                                onClick={() =>
+                                  addComposerReference({
+                                    id: plugin.id,
+                                    type: 'plugin',
+                                    namespace: plugin.namespace,
+                                    name: plugin.name,
+                                    label: plugin.label,
+                                  })
+                                }
+                              >
+                                {plugin.label}
+                              </Menu.Item>
+                            ))
+                          ) : (
+                            <Menu.Item key="empty" disabled>
+                              No plugins available
+                            </Menu.Item>
+                          )
+                        ) : composerSubmenu === 'connectors' ? (
+                          connectorOptions.length ? (
+                            connectorOptions.map(connector => (
+                              <Menu.Item
+                                key={connector.id}
+                                onClick={() =>
+                                  addComposerReference({
+                                    id: connector.id,
+                                    type: 'connector',
+                                    name: connector.name,
+                                    label: connector.label,
+                                  })
+                                }
+                              >
+                                {connector.label}
+                              </Menu.Item>
+                            ))
+                          ) : (
+                            <Menu.Item key="empty" disabled>
+                              No connectors available
+                            </Menu.Item>
+                          )
+                        ) : SHOW_AGENT_FILES_UI && composerSubmenu === 'agent-files' ? (
+                          <Menu.Item key="empty" disabled>
+                            {agentFilesLoading
+                              ? 'Loading Agent Files...'
+                              : 'No Agent Files Available'}
+                          </Menu.Item>
+                        ) : null}
+                      </Menu>
                     </span>,
                     document.body
                   )
                 : null}
             </span>
             {hasComposerAttachments ? (
-              <span className="composer-attachments-list composer-attachments-list--inline">
+              <span
+                className="composer-attachments-list composer-attachments-list--inline"
+                data-testid="composer-attachments-list"
+              >
                 <span
                   className="composer-attachments-count"
                   data-testid="composer-attachments-count"
@@ -1236,34 +1277,37 @@ export function ComposerPanel({ inline = false, agentSelector }: ComposerPanelPr
                     const attachment = item.attachment
                     const meta = getComposerFileMeta(attachment)
                     return (
-                      <span
+                      <Tag
                         key={item.id}
                         className="composer-attachment-chip"
                         title={`${attachment.filename} - ${meta}`}
                         data-testid="composer-file-chip"
                         data-file-status={attachment.status}
                       >
-                        <span
-                          className="composer-reference-icon composer-reference-icon--uploaded-file"
-                          aria-hidden="true"
+                        <Flex
+                          align="center"
+                          className="composer-attachment-tag-content"
+                          gap="small"
                         >
-                          <IconAttachFile />
-                        </span>
-                        <span className="composer-attachment-chip-body">
-                          <strong>{attachment.filename}</strong>
-                          <span className="composer-attachment-chip-meta">{meta}</span>
-                        </span>
-                        <IconButton
-                          className="composer-attachment-remove"
-                          onClick={() => onRemoveComposerFileAttachment(attachment.id)}
-                          aria-label={`Remove ${attachment.filename}`}
-                          label={`Remove ${attachment.filename}`}
-                          size="xs"
-                          variant="ghost"
-                        >
-                          <IconClose />
-                        </IconButton>
-                      </span>
+                          <span aria-hidden="true">
+                            <IconAttachFile />
+                          </span>
+                          <span className="composer-attachment-chip-body">
+                            <strong>{attachment.filename}</strong>
+                            <span className="composer-attachment-chip-meta">{meta}</span>
+                          </span>
+                          <IconButton
+                            className="composer-attachment-remove"
+                            onClick={() => onRemoveComposerFileAttachment(attachment.id)}
+                            aria-label={`Remove ${attachment.filename}`}
+                            label={`Remove ${attachment.filename}`}
+                            size="xs"
+                            variant="ghost"
+                          >
+                            <IconClose />
+                          </IconButton>
+                        </Flex>
+                      </Tag>
                     )
                   }
                   const attachment = item.attachment

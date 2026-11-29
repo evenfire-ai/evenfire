@@ -170,10 +170,10 @@ describe('ChatThread error code labels', () => {
     ]
     const { container } = render(<ChatThread />)
     const response = screen.getByTestId('agent-response')
-    // Liveness witness: Ant Design Alert renders the error with alert semantics.
-    expect(screen.getByRole('alert')).toBeTruthy()
+    // Liveness witness: the message rendered as an error bubble.
+    expect(response.classList.contains('chat-bubble--error')).toBe(true)
     return {
-      label: container.querySelector('.ant-alert-title')?.textContent,
+      label: container.querySelector('.error-bubble-label')?.textContent,
       text: response.textContent,
     }
   }
@@ -291,12 +291,12 @@ it('keeps generated files visible and downloadable on an interrupted error messa
   })
   render(<ChatThread />)
   expect(screen.getByText('Task interrupted', { selector: '.error-bubble-message' })).toBeTruthy()
-  expect(screen.getByRole('alert')).toBeTruthy()
+  expect(screen.getByTestId('agent-response').classList.contains('chat-bubble--error')).toBe(true)
   fireEvent.click(screen.getByRole('button', { name: 'Download' }))
   expect(clicked).toEqual(['report.md'])
   expect(createObjectURL).toHaveBeenCalledWith(
     expect.objectContaining({ size: 8, type: 'text/markdown' })
   )
   expect(revokeObjectURL).toHaveBeenCalledWith('blob:unit-download')
-  expect(screen.getByRole('alert')).toBeTruthy()
+  expect(screen.getByTestId('agent-response').classList.contains('chat-bubble--error')).toBe(true)
 })

@@ -275,13 +275,14 @@ describe('FilePreviewPage', () => {
     await waitFor(() => expect(window.clerum.gfs.affordances).toHaveBeenCalled())
     clickPreviewAction('diagram.png', 'Rename')
     const dialog = await screen.findByRole('dialog', { name: 'Rename file' })
+    expect(within(dialog).getByRole('heading', { name: 'Rename file', level: 3 })).toBeTruthy()
     fireEvent.change(within(dialog).getByLabelText('New name'), {
       target: { value: 'renamed.png' },
     })
 
     act(() => {
-      fireEvent.submit(dialog)
-      fireEvent.submit(dialog)
+      fireEvent.submit(within(dialog).getByRole('form', { name: 'Rename file' }))
+      fireEvent.submit(within(dialog).getByRole('form', { name: 'Rename file' }))
     })
 
     await waitFor(() => expect(renameResource).toHaveBeenCalled())
@@ -296,7 +297,7 @@ describe('FilePreviewPage', () => {
     fireEvent.change(within(dialog).getByLabelText('New name'), {
       target: { value: 'renamed-again.png' },
     })
-    fireEvent.submit(dialog)
+    fireEvent.submit(within(dialog).getByRole('form', { name: 'Rename file' }))
     await waitFor(() => expect(renameResource).toHaveBeenCalledTimes(2))
     expect(renameResource).toHaveBeenLastCalledWith(
       '0123456789abcdef0123456789abcdef',
@@ -355,12 +356,12 @@ describe('FilePreviewPage', () => {
     const dialog = await screen.findByRole('dialog', { name: 'Rename file' })
     const submit = () =>
       within(screen.getByRole('dialog', { name: 'Rename file' })).getByRole('button', {
-        name: 'Save',
+        name: /Save/,
       }) as HTMLButtonElement
     fireEvent.change(within(dialog).getByLabelText('New name'), {
       target: { value: 'renamed.png' },
     })
-    fireEvent.submit(dialog)
+    fireEvent.submit(within(dialog).getByRole('form', { name: 'Rename file' }))
     await waitFor(() => expect(renameResource).toHaveBeenCalledTimes(1))
     expect(submit().disabled).toBe(true)
 
@@ -434,7 +435,7 @@ describe('FilePreviewPage', () => {
     fireEvent.change(within(dialog).getByLabelText('New name'), {
       target: { value: 'renamed.png' },
     })
-    fireEvent.submit(dialog)
+    fireEvent.submit(within(dialog).getByRole('form', { name: 'Rename file' }))
     await waitFor(() => expect(renameResource).toHaveBeenCalledTimes(1))
     await waitFor(() => expect(resolve).toHaveBeenCalledTimes(2))
 
@@ -512,7 +513,10 @@ describe('FilePreviewPage', () => {
         { name: 'Share' }
       )
     )
-    await screen.findByRole('dialog', { name: 'Share file diagram.png' })
+    const shareDialog = await screen.findByRole('dialog', { name: 'Share file diagram.png' })
+    expect(
+      within(shareDialog).getByRole('heading', { name: 'Share file diagram.png', level: 3 })
+    ).toBeTruthy()
     await waitFor(() => expect(listGrants).toHaveBeenCalledTimes(1))
     fireEvent.click(await screen.findByRole('button', { name: 'Actions for chatllm' }))
     fireEvent.click(screen.getByRole('menuitem', { name: 'Remove access' }))
@@ -688,7 +692,7 @@ describe('FilePreviewPage', () => {
       fireEvent.change(within(dialog).getByLabelText('New name'), {
         target: { value: 'a'.repeat(260) + '.txt' },
       })
-      fireEvent.submit(dialog)
+      fireEvent.submit(within(dialog).getByRole('form', { name: 'Rename file' }))
       await digestFinished
       const resolveReadsBeforeReplacement = resolve.mock.calls.length
       const permissionReadsBeforeReplacement = affordances.mock.calls.length

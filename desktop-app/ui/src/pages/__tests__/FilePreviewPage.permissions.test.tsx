@@ -102,7 +102,7 @@ function openMenu() {
 
 async function openShareSubmenu(menu: HTMLElement): Promise<HTMLElement> {
   const shareTrigger = within(menu).getByRole('menuitem', { name: 'Share' })
-  fireEvent.mouseEnter(shareTrigger)
+  fireEvent.click(shareTrigger)
   await waitFor(() => expect(screen.getAllByRole('menu')).toHaveLength(2))
   return screen.getAllByRole('menu')[1] as HTMLElement
 }
@@ -164,7 +164,7 @@ async function openShareDialogWithInheritedAccess(producers: InheritedAccessProd
   const menu = openMenu()
   const shareMenu = await openShareSubmenu(menu)
   fireEvent.click(within(shareMenu).getByRole('menuitem', { name: 'Share' }))
-  const dialog = await screen.findByRole('dialog', { name: 'Share “diagram.png”' })
+  const dialog = await screen.findByRole('dialog', { name: 'Share file diagram.png' })
   return { controllerState, dialog, grant, listGrants, listShares, queryClient, resolve }
 }
 
@@ -237,14 +237,7 @@ describe('FilePreviewPage permission-derived actions', () => {
     })
     fireEvent.focus(picker)
     fireEvent.change(picker, { target: { value: 'chatllm' } })
-    const option = await screen.findByRole('option', { name: /chatllm/ })
-    const dropdown = option.closest('.ant-select-dropdown')
-    if (!dropdown) throw new Error('Ant Design subject picker popup is missing')
-    const visibleOption = Array.from(
-      dropdown.querySelectorAll<HTMLElement>('.ant-select-item-option')
-    ).find(candidate => /chatllm/.test(candidate.textContent ?? ''))
-    if (!visibleOption) throw new Error('Ant Design chatllm option is missing')
-    fireEvent.click(visibleOption)
+    fireEvent.click(await within(dialog).findByRole('option', { name: /chatllm/ }))
     await within(dialog).findByRole('button', { name: 'Share' })
     fireEvent.click(within(dialog).getByRole('button', { name: 'Share' }))
     await waitFor(() => expect(grant).toHaveBeenCalledOnce())
@@ -361,10 +354,10 @@ describe('FilePreviewPage permission-derived actions', () => {
       listShares,
     })
 
-    const notice = await within(dialog).findByRole('alert')
-    expect(notice.textContent).toContain('There may be access from parent folders you cannot see.')
-    fireEvent.mouseEnter(notice.parentElement as HTMLElement)
-    expect((await screen.findByRole('tooltip')).textContent).toContain(
+    const notice = await within(dialog).findByText(
+      'There may be access from parent folders you cannot see.'
+    )
+    expect(notice.closest('.status-banner')?.getAttribute('title')).toBe(
       'Some folders above this one are not visible to you. People may still have access through them, but we cannot show who.'
     )
     expect(within(dialog).queryByText('No one has access yet.')).toBeNull()

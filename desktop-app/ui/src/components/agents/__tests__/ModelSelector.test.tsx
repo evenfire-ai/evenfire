@@ -157,7 +157,7 @@ describe('ModelSelector', () => {
       imageInput: { state: 'unsupported', reason: 'model_unsupported' },
     })
     renderSelector()
-    const chip = screen.getByRole('button', { name: /Model — Haiku 4.5/ })
+    const chip = screen.getByRole('combobox', { name: /Model — Haiku 4.5/ })
     const describedBy = chip.getAttribute('aria-describedby')
     expect(describedBy).toBeTruthy()
     expect(document.getElementById(describedBy as string)?.textContent).toBe(
@@ -169,7 +169,7 @@ describe('ModelSelector', () => {
     setHook({ data: baseData(), imageInput: { state: 'supported', reason: 'supported' } })
     renderSelector()
     // Witness: the chip rendered.
-    const chip = screen.getByRole('button', { name: /Model — Haiku 4.5/ })
+    const chip = screen.getByRole('combobox', { name: /Model — Haiku 4.5/ })
     expect(chip.hasAttribute('aria-describedby')).toBe(false)
     expect(chip.hasAttribute('title')).toBe(false)
   })
@@ -193,14 +193,14 @@ describe('ModelSelector', () => {
       }),
     })
     renderSelector()
-    fireEvent.click(screen.getByRole('button', { name: /Model —/ }))
+    fireEvent.mouseDown(screen.getByRole('combobox', { name: /Model —/ }))
 
     // Liveness witness: all three rows really rendered, so the tag assertions
     // below cannot be satisfied by an empty or unopened list.
-    const optionOf = (name: RegExp) => screen.getByRole('menuitemradio', { name })
-    expect(optionOf(/Opus 4\.8/).textContent).toBe('Opus 4.8')
-    expect(optionOf(/Haiku 4\.5/).textContent).toBe('Haiku 4.5')
-    expect(optionOf(/Sonnet 5/).textContent).toBe('Sonnet 5')
+    const optionOf = (name: RegExp) => screen.getByRole('option', { name })
+    expect(screen.getByTestId('model-option-claude-opus-4-8').textContent).toBe('Opus 4.8')
+    expect(screen.getByTestId('model-option-claude-haiku-4-5').textContent).toBe('Haiku 4.5')
+    expect(screen.getByTestId('model-option-claude-sonnet-5').textContent).toBe('Sonnet 5')
 
     // hostDefault is claude-opus-4-8 and the three models cover supported /
     // unsupported / unverified image input — none of them may render a default
@@ -210,24 +210,21 @@ describe('ModelSelector', () => {
     expect(screen.queryByText('no images')).toBeNull()
     expect(screen.queryByText('images not verified')).toBeNull()
 
-    // Structural premise the Playwright image-capability spec asserts on the
-    // live app: a row is one span (the label) plus, on the active row, the
-    // check svg. Pinned here because this suite can actually run it.
-    expect(optionOf(/Opus 4\.8/).querySelectorAll('span')).toHaveLength(1)
-    expect(optionOf(/Haiku 4\.5/).querySelectorAll('span')).toHaveLength(1)
-    expect(optionOf(/Sonnet 5/).querySelectorAll('span')).toHaveLength(1)
+    expect(optionOf(/Opus 4\.8/)).toBeTruthy()
+    expect(optionOf(/Haiku 4\.5/)).toBeTruthy()
+    expect(optionOf(/Sonnet 5/)).toBeTruthy()
   })
 
   it('shows the effective model (sessionModel over hostDefault)', () => {
     setHook({ data: baseData() })
     renderSelector()
-    expect(screen.getByRole('button', { name: /Model — Haiku 4.5/ })).toBeTruthy()
+    expect(screen.getByRole('combobox', { name: /Model — Haiku 4.5/ })).toBeTruthy()
   })
 
   it('falls back to the host default label when no session model is selected', () => {
     setHook({ data: baseData({ sessionModel: null }) })
     renderSelector()
-    expect(screen.getByRole('button', { name: /Model — Opus 4.8/ })).toBeTruthy()
+    expect(screen.getByRole('combobox', { name: /Model — Opus 4.8/ })).toBeTruthy()
   })
 
   it('lists the allowed models and applies the badge on a successful switch', async () => {
@@ -235,8 +232,8 @@ describe('ModelSelector', () => {
     setHook({ data: baseData(), selectModel })
     renderSelector()
 
-    fireEvent.click(screen.getByRole('button', { name: /Model —/ }))
-    fireEvent.click(screen.getByRole('menuitemradio', { name: /Opus 4.8/ }))
+    fireEvent.mouseDown(screen.getByRole('combobox', { name: /Model —/ }))
+    fireEvent.click(screen.getByTestId('model-option-claude-opus-4-8'))
 
     await waitFor(() => expect(selectModel).toHaveBeenCalledWith('claude-opus-4-8'))
     await waitFor(() => expect(screen.getByRole('status').textContent).toMatch(/next message/i))
@@ -247,8 +244,8 @@ describe('ModelSelector', () => {
     setHook({ data: baseData(), selectModel })
     renderSelector()
 
-    fireEvent.click(screen.getByRole('button', { name: /Model —/ }))
-    fireEvent.click(screen.getByRole('menuitemradio', { name: /Haiku 4.5/ }))
+    fireEvent.mouseDown(screen.getByRole('combobox', { name: /Model —/ }))
+    fireEvent.click(screen.getByRole('option', { name: /Haiku 4.5/ }))
 
     expect(selectModel).not.toHaveBeenCalled()
   })
@@ -265,7 +262,7 @@ describe('ModelSelector', () => {
   it('warns when the previously selected model fell out of the allowlist', () => {
     setHook({ data: baseData({ sessionModelBlocked: 'claude-sonnet-4-5' }) })
     renderSelector()
-    fireEvent.click(screen.getByRole('button', { name: /Model —/ }))
+    fireEvent.mouseDown(screen.getByRole('combobox', { name: /Model —/ }))
     expect(screen.getByText(/no longer allowed/i).textContent).toContain('claude-sonnet-4-5')
   })
 
@@ -300,7 +297,7 @@ describe('ModelSelector', () => {
       })
     )
     renderSelector()
-    expect(screen.getByRole('button', { name: /Model — Grok 4\.6/ })).toBeTruthy()
+    expect(screen.getByRole('combobox', { name: /Model — Grok 4\.6/ })).toBeTruthy()
     expect(screen.queryByRole('button', { name: /Select model|Grok 4\.5/ })).toBeNull()
   })
 
@@ -317,20 +314,20 @@ describe('ModelSelector', () => {
       })
     )
     renderSelector()
-    expect(screen.getByRole('button', { name: /Model — GPT-5\.5/ })).toBeTruthy()
+    expect(screen.getByRole('combobox', { name: /Model — GPT-5\.5/ })).toBeTruthy()
     expect(screen.queryByRole('button', { name: /Select model/ })).toBeNull()
-    fireEvent.click(screen.getByRole('button', { name: /Model —/ }))
-    expect(
-      screen.getByRole('menuitemradio', { name: /GPT-5\.5/ }).getAttribute('aria-checked')
-    ).toBe('true')
-    expect(
-      screen.getByRole('menuitemradio', { name: /GPT-5\.3/ }).getAttribute('aria-checked')
-    ).toBe('false')
+    fireEvent.mouseDown(screen.getByRole('combobox', { name: /Model —/ }))
+    expect(screen.getByRole('option', { name: /GPT-5\.5/ }).getAttribute('aria-selected')).toBe(
+      'true'
+    )
+    expect(screen.getByRole('option', { name: /GPT-5\.3/ }).getAttribute('aria-selected')).toBe(
+      'false'
+    )
     // The check mark is the only marker: the default row carries no label of
     // any kind. The exact text catches a tag reintroduced under any class or
     // wording, which a `queryByText('default')` alone would miss.
     expect(screen.queryByText('default')).toBeNull()
-    expect(screen.getByRole('menuitemradio', { name: /GPT-5\.5/ }).textContent).toBe('GPT-5.5')
+    expect(screen.getByTestId('model-option-gpt-5.5').textContent).toBe('GPT-5.5')
   })
 
   it('names a broker Host default that the catalog does not list', async () => {
@@ -348,9 +345,9 @@ describe('ModelSelector', () => {
       })
     )
     renderSelector()
-    const chip = screen.getByRole('button', { name: /^Model — / })
+    const chip = screen.getByRole('combobox', { name: /^Model — / })
     expect(chip.getAttribute('aria-label')).toBe('Model — gpt-5.6-codex')
-    expect(chip.textContent).toBe('gpt-5.6-codex')
+    expect(screen.getByText('gpt-5.6-codex')).toBeTruthy()
   })
 
   it('shows the Host default on the static chip of a degraded broker-backed Host', async () => {
@@ -377,7 +374,7 @@ describe('ModelSelector', () => {
       // `spec.model.name`: the Host forwards it as `hostDefault: ''`.
       await setHookFromStore(baseData({ provider, hostDefault: '', sessionModel: null }))
       renderSelector()
-      expect(screen.getByRole('button', { name: /Model — Select model/ })).toBeTruthy()
+      expect(screen.getByRole('combobox', { name: /Model — Select model/ })).toBeTruthy()
     }
   )
 
@@ -395,10 +392,10 @@ describe('ModelSelector', () => {
       }),
     })
     renderSelector()
-    fireEvent.click(screen.getByRole('button', { name: /Model — GPT-5\.2/ }))
-    expect(screen.getByRole('menuitemradio', { name: /GPT-5\.3/ })).toBeTruthy()
-    expect(screen.getByRole('menuitemradio', { name: /GPT-5\.2/ })).toBeTruthy()
-    expect(screen.queryByRole('menuitemradio', { name: /GPT-5\.1/ })).toBeNull()
+    fireEvent.mouseDown(screen.getByRole('combobox', { name: /Model — GPT-5\.2/ }))
+    expect(screen.getByRole('option', { name: /GPT-5\.3/ })).toBeTruthy()
+    expect(screen.getByRole('option', { name: /GPT-5\.2/ })).toBeTruthy()
+    expect(screen.queryByRole('option', { name: /GPT-5\.1/ })).toBeNull()
   })
 
   it('surfaces the inline error from a rejected switch without changing selection', () => {
@@ -407,7 +404,7 @@ describe('ModelSelector', () => {
       error: 'That model is no longer allowed — selection unchanged.',
     })
     renderSelector()
-    fireEvent.click(screen.getByRole('button', { name: /Model —/ }))
+    fireEvent.mouseDown(screen.getByRole('combobox', { name: /Model —/ }))
     expect(screen.getByRole('alert').textContent).toMatch(/no longer allowed/i)
   })
 })

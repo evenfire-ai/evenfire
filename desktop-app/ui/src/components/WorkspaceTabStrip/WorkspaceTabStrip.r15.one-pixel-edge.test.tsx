@@ -81,7 +81,7 @@ describe('WorkspaceTabStrip r15 one-pixel edge', () => {
     expect(hiddenA.getBoundingClientRect().left).toBeLessThan(scroller.getBoundingClientRect().left)
 
     view.rerender(<WorkspaceTabStrip {...props} activeTabId={null} />)
-    expect(view.container.querySelectorAll('[role="tab"][aria-selected="true"]')).toHaveLength(0)
+    expect(view.container.querySelectorAll('button[aria-pressed="true"]')).toHaveLength(0)
     expect(storeState.activeTabId).toBe(selectedId)
 
     view.rerender(<WorkspaceTabStrip {...props} activeTabId={selectedId} />)
@@ -117,7 +117,7 @@ describe('WorkspaceTabStrip r15 one-pixel edge', () => {
 
     // Apps Picker projects null while the producer-owned store selection remains A.
     expect(storeState.activeTabId).toBe(selectedId)
-    expect(view.container.querySelectorAll('[role="tab"][aria-selected="true"]')).toHaveLength(0)
+    expect(view.container.querySelectorAll('button[aria-pressed="true"]')).toHaveLength(0)
     layout.setScrollLeft(1)
 
     // Returning to Chat commits A. At scrollLeft=1, A's left edge is exactly one
@@ -140,7 +140,7 @@ describe('WorkspaceTabStrip r15 one-pixel edge', () => {
     const activeBounds = activeTab.getBoundingClientRect()
     expect(
       view.container
-        .querySelector('[role="tab"][aria-selected="true"]')
+        .querySelector('.chat-view-tab.is-active')
         ?.getAttribute('data-workspace-tab-id')
     ).toBe(selectedId)
     expect(activeBounds.left - viewport.left).toBe(-1)
