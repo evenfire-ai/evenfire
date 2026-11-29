@@ -1428,8 +1428,8 @@ export function createWorkflowEndpointHandlers(
 
       // Degraded-mode guard (R3.5): when the allowlist ConfigMap is absent, the
       // broker permits ONLY the declared step model. Unlike the SDK injection
-      // path, this endpoint does not otherwise load the recipe — so we resolve
-      // the declared model lazily and hand the check to the broker, which runs
+      // path, this endpoint does not check the declared model up front, so we
+      // resolve it lazily and hand the check to the broker, which runs
       // it only when the allowlist is missing (with the allowlist present, the
       // allowlist rules and the declared model is not required).
       const validateDegraded = async (): Promise<{
