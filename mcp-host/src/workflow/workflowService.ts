@@ -872,7 +872,7 @@ export class WorkflowService {
     // Capture provider into local const — eliminates non-null assertions inside async loop
     // and prevents concurrent configure() from nullifying mid-execution.
     const provider = this.currentProvider!
-    // Per attempt: a stale attempt that ends later clears the stored soul, not this one.
+    // Read at attempt start: a stale attempt that ends later clears only the stored soul.
     const soulContent = this.soulOverrideActive ? this.stepSoulContent : this.globalSoulContent
     if (this.soulOverrideActive && this.stepSoulContent) {
       logger.info(
