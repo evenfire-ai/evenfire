@@ -902,7 +902,11 @@ Current SDK runtimes, including custom coordinator images, use
 `/api/v1/workflow/{name}/injections/model`. That route requires
 `model_injection_request`, validates `stepId/provider/model` against the
 declared `WorkflowRecipe`, and then WRC brokers the provider secret to the child
-`mcp_host`. The custom coordinator never receives provider secrets and still
+`mcp_host`. When the step declares `agent.soul`, WRC reads it from the recipe
+and sends it with that configure; `mcp_host` uses it as the step's system
+prompt and clears it when each attempt ends, so a coordinator injects before
+every attempt of such a step, retries included. The request itself never
+carries a soul. The custom coordinator never receives provider secrets and still
 cannot call `/configure-model` or `/trigger`. Snippet workflows remain the
 platform-owned runtime path; custom coordinator images add third-party custom
 code while keeping model/provider injection brokered by WRC.
