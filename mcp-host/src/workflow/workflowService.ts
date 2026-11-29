@@ -897,16 +897,17 @@ export class WorkflowService {
     )
   }
 
-  /** A JSON call alone, alone in a fence, or as the last block of the text. */
+  /** A JSON call alone, alone in a fence, or as a block that ends the text, fenced or not. */
   private static isToolCallJson(text: string): boolean {
     const trimmed = text.trim()
     const fenced = /^```(?:json)?\n([\s\S]*)\n```$/.exec(trimmed)
     const candidates = [fenced ? fenced[1] : trimmed]
-    // The last three lines that open a JSON value; each must run to the end of the text.
-    for (let end = trimmed.length; candidates.length < 4 && end > 0; ) {
-      const lineStart = trimmed.lastIndexOf('\n', end - 1) + 1
-      if (lineStart > 0 && (trimmed[lineStart] === '{' || trimmed[lineStart] === '[')) {
-        candidates.push(trimmed.slice(lineStart))
+    const body = trimmed.endsWith('\n```') ? trimmed.slice(0, -4) : trimmed
+    // A block starts a line with { or [; only the last three such lines are tried.
+    for (let end = body.length; candidates.length < 4 && end > 0; ) {
+      const lineStart = body.lastIndexOf('\n', end - 1) + 1
+      if (lineStart > 0 && (body[lineStart] === '{' || body[lineStart] === '[')) {
+        candidates.push(body.slice(lineStart))
       }
       end = lineStart - 1
     }
