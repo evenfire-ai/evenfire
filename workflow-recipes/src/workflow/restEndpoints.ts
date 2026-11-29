@@ -780,15 +780,13 @@ export function createWorkflowEndpointHandlers(
     if (!recipe) return { status: 404, body: { error: `Recipe '${recipeName}' not found` } }
     const soulContent = declaredStepSoul(recipe, body.stepId)
     const soulBytes = soulContent === undefined ? 0 : Buffer.byteLength(soulContent, 'utf8')
-    if (soulContent !== undefined) {
-      if (soulBytes > MAX_STEP_SOUL_BYTES) {
-        log.warn('Refusing the step soul: it exceeds the size limit', {
-          stepId: body.stepId,
-          soulBytes,
-          limitBytes: MAX_STEP_SOUL_BYTES,
-        })
-        return { status: 422, body: { error: `step soul exceeds ${MAX_STEP_SOUL_BYTES} bytes` } }
-      }
+    if (soulBytes > MAX_STEP_SOUL_BYTES) {
+      log.warn('Refusing the step soul: it exceeds the size limit', {
+        stepId: body.stepId,
+        soulBytes,
+        limitBytes: MAX_STEP_SOUL_BYTES,
+      })
+      return { status: 422, body: { error: `step soul exceeds ${MAX_STEP_SOUL_BYTES} bytes` } }
     }
 
     // WRC stays the exclusive broker: it signs the configure token and reads the
