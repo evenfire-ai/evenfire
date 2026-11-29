@@ -205,17 +205,6 @@ export async function runWorkflowRuntime(deps: RuntimeDependencies): Promise<Run
   const needsSnippetRunner = spec.steps.some(step => workflowStepUsesSnippetRunner(step))
 
   try {
-    // Fail fast with a clear reason; WRC would only answer a bare 422 at that step.
-    for (const step of spec.steps) {
-      if (isSnippetRuntimeStep(step) || step.agent?.soul === undefined) continue
-      if (!declaresStepModel(step, spec.agent)) continue
-      const soulBytes = Buffer.byteLength(step.agent.soul, 'utf8')
-      if (soulBytes > MAX_STEP_SOUL_BYTES) {
-        throw new Error(
-          `step '${step.id}' soul exceeds ${MAX_STEP_SOUL_BYTES} bytes of UTF-8 (${soulBytes} bytes)`
-        )
-      }
-    }
     if (needsMcpHost) {
       if (!mcpHost) {
         throw new Error('mcp_host endpoint and token are required for agentic workflow steps')
@@ -245,6 +234,20 @@ export async function runWorkflowRuntime(deps: RuntimeDependencies): Promise<Run
     if (orderedSteps.every(step => completedStepIds.has(step.id))) {
       await status.reportWorkflowStatus('completed', { completedAt: new Date().toISOString() })
       return { exitCode: 0, workflowPhase: 'completed' }
+    }
+
+    // Fail before the first step with a clear reason; WRC would only answer a bare 422 at that
+    // step. A resumed run checks only the steps it still has to run.
+    for (const step of spec.steps) {
+      if (completedStepIds.has(step.id)) continue
+      if (isSnippetRuntimeStep(step) || step.agent?.soul === undefined) continue
+      if (!declaresStepModel(step, spec.agent)) continue
+      const soulBytes = Buffer.byteLength(step.agent.soul, 'utf8')
+      if (soulBytes > MAX_STEP_SOUL_BYTES) {
+        throw new Error(
+          `step '${step.id}' soul exceeds ${MAX_STEP_SOUL_BYTES} bytes of UTF-8 (${soulBytes} bytes)`
+        )
+      }
     }
 
     // Wait for the runner only when a step that still has to run uses it: a resumed run whose
