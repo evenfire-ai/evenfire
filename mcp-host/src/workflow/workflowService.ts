@@ -888,22 +888,39 @@ export class WorkflowService {
     )
   }
 
+  /** A JSON call alone, alone in a fence, or as the last block of the text. */
   private static isToolCallJson(text: string): boolean {
     const trimmed = text.trim()
-    if (!trimmed.startsWith('{') && !trimmed.startsWith('[')) return false
+    const fenced = /^```(?:json)?\n([\s\S]*)\n```$/.exec(trimmed)
+    const candidates = [fenced ? fenced[1] : trimmed]
+    // The last three lines that open a JSON value; each must run to the end of the text.
+    for (let end = trimmed.length; candidates.length < 4 && end > 0; ) {
+      const lineStart = trimmed.lastIndexOf('\n', end - 1) + 1
+      if (lineStart > 0 && (trimmed[lineStart] === '{' || trimmed[lineStart] === '[')) {
+        candidates.push(trimmed.slice(lineStart))
+      }
+      end = lineStart - 1
+    }
+    return candidates.some(WorkflowService.parsesAsToolCall)
+  }
+
+  private static parsesAsToolCall(candidate: string): boolean {
+    if (!candidate.startsWith('{') && !candidate.startsWith('[')) return false
     let parsed: unknown
     try {
-      parsed = JSON.parse(trimmed)
+      parsed = JSON.parse(candidate)
     } catch {
-      return false
+      return false // not JSON, so not a JSON call
     }
-    return (Array.isArray(parsed) ? parsed : [parsed]).some(
-      call =>
-        typeof call === 'object' &&
-        call !== null &&
-        typeof (call as { name?: unknown }).name === 'string' &&
-        ('arguments' in call || 'parameters' in call)
-    )
+    return (Array.isArray(parsed) ? parsed : [parsed]).some(call => {
+      if (typeof call !== 'object' || call === null) return false
+      const fn = (call as { function?: unknown }).function
+      const target = typeof fn === 'object' && fn !== null ? fn : call
+      return (
+        typeof (target as { name?: unknown }).name === 'string' &&
+        ('arguments' in target || 'parameters' in target)
+      )
+    })
   }
 
   private static suspiciousOutputCorrective(rule: SuspiciousOutputRule): string {
