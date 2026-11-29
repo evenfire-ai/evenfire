@@ -5,6 +5,8 @@ import {
   SignalPoller,
   StatusReporter,
   StepCoordinator,
+  WorkflowAuthorizationPausedError,
+  WorkflowRunStateUnavailableError,
   createStaticRuntimeTokenProvider,
 } from '@clerum/workflow-runtime-core'
 import { registry, workflowStepDurationSeconds, workflowStepTotal } from '../../../src/metrics'
@@ -26,6 +28,7 @@ function runtimeConfig() {
     snippetRunnerUrl: 'http://snippet-runner.test',
     snippetRunnerTokenFile: '/var/run/clerum/workflow-tokens/snippet-runner-token',
     correlationId: 'corr-1',
+    traceContext: { origin: 'workflow_runtime' as const, runId: null, correlationId: 'corr-1' },
     signalPollIntervalMs: 5000,
     restPort: 8090,
   }
@@ -78,6 +81,7 @@ function makeSnippetRunner(
 ) {
   return {
     execute: vi.fn().mockImplementation(impl),
+    healthCheck: vi.fn().mockResolvedValue({ status: 'healthy' }),
   }
 }
 
@@ -163,6 +167,416 @@ describe('sdk workflow runtime', () => {
       'workflow_step_total',
       { executor: 'snippet', stepKind: 'snippet.typescript', status: 'succeeded' },
       2
+    )
+  })
+
+  it('waits for the snippet runner to become healthy before dispatching snippet steps', async () => {
+    const { status } = makeStatus()
+    const snippetRunner = makeSnippetRunner(async () => ({
+      status: 'completed',
+      output: { ok: true },
+    }))
+    let healthy = false
+    snippetRunner.healthCheck
+      .mockResolvedValueOnce({ status: 'unhealthy' })
+      .mockResolvedValueOnce({ status: 'unhealthy' })
+      .mockImplementationOnce(async () => {
+        healthy = true
+        return { status: 'healthy' }
+      })
+    snippetRunner.execute.mockImplementation(async () => {
+      expect(healthy).toBe(true)
+      return { status: 'completed', output: { ok: true } }
+    })
+
+    const result = await runWorkflowRuntime({
+      config: runtimeConfig(),
+      spec: {
+        name: 'runtime-test',
+        namespace: 'sandbox-recipes',
+        steps: [{ id: 'emit', run: snippetRun() }],
+      },
+      coordinator: new StepCoordinator(),
+      status,
+      signals: makeSignals(),
+      mcpHost: null,
+      snippetRunner: snippetRunner as never,
+      modelInjection: vi.fn(),
+      snippetRunnerReadyDelayMs: 0,
+    })
+
+    expect(result).toEqual({ exitCode: 0, workflowPhase: 'completed' })
+    expect(snippetRunner.healthCheck).toHaveBeenCalledTimes(3)
+    expect(snippetRunner.execute).toHaveBeenCalledTimes(1)
+  })
+
+  it('reports recovering when the snippet runner never becomes ready', async () => {
+    const { status } = makeStatus()
+    const statusMock = status as unknown as {
+      reportWorkflowStatus: ReturnType<typeof vi.fn>
+    }
+    const snippetRunner = makeSnippetRunner(async () => ({
+      status: 'completed',
+      output: { ok: true },
+    }))
+    snippetRunner.healthCheck.mockResolvedValue({ status: 'unhealthy' })
+
+    const result = await runWorkflowRuntime({
+      config: runtimeConfig(),
+      spec: {
+        name: 'runtime-test',
+        namespace: 'sandbox-recipes',
+        steps: [{ id: 'emit', run: snippetRun() }],
+      },
+      coordinator: new StepCoordinator(),
+      status,
+      signals: makeSignals(),
+      mcpHost: null,
+      snippetRunner: snippetRunner as never,
+      modelInjection: vi.fn(),
+      snippetRunnerReadyAttempts: 2,
+      snippetRunnerReadyDelayMs: 0,
+    })
+
+    expect(result).toEqual({
+      exitCode: 1,
+      workflowPhase: 'recovering',
+      failureReason: 'snippet_runner not ready',
+    })
+    expect(snippetRunner.healthCheck).toHaveBeenCalledTimes(2)
+    expect(snippetRunner.execute).not.toHaveBeenCalled()
+    expect(statusMock.reportWorkflowStatus).toHaveBeenCalledWith('recovering', {
+      failureReason: 'snippet_runner not ready',
+    })
+  })
+
+  it('does not probe the snippet runner for workflows without snippet steps', async () => {
+    const { status } = makeStatus()
+    const mcpHost = makeMcpHost('agent-output')
+    const snippetRunner = makeSnippetRunner(async () => ({ status: 'completed', output: {} }))
+
+    const result = await runWorkflowRuntime({
+      config: runtimeConfig(),
+      spec: {
+        name: 'runtime-test',
+        namespace: 'sandbox-recipes',
+        agent: { provider: 'openai', model: 'gpt-4o' },
+        steps: [{ id: 'agent', instruction: 'Summarize the input' }],
+      },
+      coordinator: new StepCoordinator(),
+      status,
+      signals: makeSignals(),
+      mcpHost,
+      snippetRunner: snippetRunner as never,
+      modelInjection: vi.fn(),
+    })
+
+    expect(result).toEqual({ exitCode: 0, workflowPhase: 'completed' })
+    expect(snippetRunner.healthCheck).not.toHaveBeenCalled()
+    expect(snippetRunner.execute).not.toHaveBeenCalled()
+  })
+
+  it('skips the snippet runner readiness probe when waitForSnippetRunner is false', async () => {
+    const { status } = makeStatus()
+    const snippetRunner = makeSnippetRunner(async () => ({
+      status: 'completed',
+      output: { ok: true },
+    }))
+
+    const result = await runWorkflowRuntime({
+      config: runtimeConfig(),
+      spec: {
+        name: 'runtime-test',
+        namespace: 'sandbox-recipes',
+        steps: [{ id: 'emit', run: snippetRun() }],
+      },
+      coordinator: new StepCoordinator(),
+      status,
+      signals: makeSignals(),
+      mcpHost: null,
+      snippetRunner: snippetRunner as never,
+      modelInjection: vi.fn(),
+      waitForSnippetRunner: false,
+    })
+
+    expect(result).toEqual({ exitCode: 0, workflowPhase: 'completed' })
+    expect(snippetRunner.healthCheck).not.toHaveBeenCalled()
+    expect(snippetRunner.execute).toHaveBeenCalledTimes(1)
+  })
+
+  it('waits 120 probes 2 s apart before reporting the snippet runner not ready', async () => {
+    vi.useFakeTimers()
+    const { status } = makeStatus()
+    const snippetRunner = makeSnippetRunner(async () => ({ status: 'completed', output: {} }))
+    snippetRunner.healthCheck.mockResolvedValue({ status: 'unhealthy' })
+
+    let settled = false
+    const pending = runWorkflowRuntime({
+      config: runtimeConfig(),
+      spec: {
+        name: 'runtime-test',
+        namespace: 'sandbox-recipes',
+        steps: [{ id: 'emit', run: snippetRun() }],
+      },
+      coordinator: new StepCoordinator(),
+      status,
+      signals: makeSignals(),
+      mcpHost: null,
+      snippetRunner: snippetRunner as never,
+      modelInjection: vi.fn(),
+    }).then(result => {
+      settled = true
+      return result
+    })
+
+    await vi.advanceTimersByTimeAsync(119 * 2000 - 1)
+    expect(settled).toBe(false)
+    expect(snippetRunner.healthCheck).toHaveBeenCalledTimes(119)
+
+    await vi.advanceTimersByTimeAsync(1)
+    expect(settled).toBe(true)
+    expect(snippetRunner.healthCheck).toHaveBeenCalledTimes(120)
+    await expect(pending).resolves.toEqual({
+      exitCode: 1,
+      workflowPhase: 'recovering',
+      failureReason: 'snippet_runner not ready',
+    })
+    expect(snippetRunner.execute).not.toHaveBeenCalled()
+  })
+
+  it('completes a resumed workflow without probing the snippet runner when every step is already completed', async () => {
+    const { status } = makeStatus({
+      workflowPhase: 'recovering',
+      steps: [
+        { id: 'seed', phase: 'completed', output: '{"value":"a"}' },
+        { id: 'render', phase: 'completed', output: '{"value":"b"}' },
+      ],
+    })
+    const statusMock = status as unknown as {
+      getWorkflowStatus: ReturnType<typeof vi.fn>
+      reportWorkflowStatus: ReturnType<typeof vi.fn>
+    }
+    const snippetRunner = makeSnippetRunner(async () => ({ status: 'completed', output: {} }))
+    snippetRunner.healthCheck.mockResolvedValue({ status: 'unhealthy' })
+
+    const result = await runWorkflowRuntime({
+      config: runtimeConfig(),
+      spec: {
+        name: 'runtime-test',
+        namespace: 'sandbox-recipes',
+        steps: [
+          { id: 'seed', run: snippetRun() },
+          { id: 'render', dependsOn: ['seed'], run: snippetRun() },
+        ],
+      },
+      coordinator: new StepCoordinator(),
+      status,
+      signals: makeSignals(),
+      mcpHost: null,
+      snippetRunner: snippetRunner as never,
+      modelInjection: vi.fn(),
+      snippetRunnerReadyAttempts: 2,
+      snippetRunnerReadyDelayMs: 0,
+    })
+
+    expect(result).toEqual({ exitCode: 0, workflowPhase: 'completed' })
+    // Liveness witness: the status was read and the all-completed exit reported completion.
+    expect(statusMock.getWorkflowStatus).toHaveBeenCalledTimes(1)
+    expect(statusMock.reportWorkflowStatus).toHaveBeenCalledWith('completed', {
+      completedAt: expect.any(String),
+    })
+    expect(snippetRunner.healthCheck).not.toHaveBeenCalled()
+    expect(snippetRunner.execute).not.toHaveBeenCalled()
+  })
+
+  it('does not probe the snippet runner on resume when only agentic steps remain', async () => {
+    const { status } = makeStatus({
+      workflowPhase: 'recovering',
+      steps: [{ id: 'seed', phase: 'completed', output: '{"value":"a"}' }],
+    })
+    const mcpHost = makeMcpHost('agent-output')
+    const mcpHostMock = mcpHost as unknown as {
+      healthCheck: ReturnType<typeof vi.fn>
+      executeAgentStep: ReturnType<typeof vi.fn>
+    }
+    const snippetRunner = makeSnippetRunner(async () => ({ status: 'completed', output: {} }))
+    snippetRunner.healthCheck.mockResolvedValue({ status: 'unhealthy' })
+
+    const result = await runWorkflowRuntime({
+      config: runtimeConfig(),
+      spec: {
+        name: 'runtime-test',
+        namespace: 'sandbox-recipes',
+        agent: { provider: 'openai', model: 'gpt-4o' },
+        steps: [
+          { id: 'seed', run: snippetRun() },
+          { id: 'agent', instruction: 'Summarize seed output', dependsOn: ['seed'] },
+        ],
+      },
+      coordinator: new StepCoordinator(),
+      status,
+      signals: makeSignals(),
+      mcpHost,
+      snippetRunner: snippetRunner as never,
+      modelInjection: vi.fn(),
+      snippetRunnerReadyAttempts: 2,
+      snippetRunnerReadyDelayMs: 0,
+    })
+
+    expect(result).toEqual({ exitCode: 0, workflowPhase: 'completed' })
+    // Liveness witness: the remaining agentic step ran after the mcp-host wait.
+    expect(mcpHostMock.healthCheck).toHaveBeenCalled()
+    expect(mcpHostMock.executeAgentStep).toHaveBeenCalledTimes(1)
+    expect(mcpHostMock.executeAgentStep).toHaveBeenCalledWith(
+      expect.objectContaining({ stepId: 'agent' })
+    )
+    expect(snippetRunner.healthCheck).not.toHaveBeenCalled()
+    expect(snippetRunner.execute).not.toHaveBeenCalled()
+  })
+
+  it('waits for the snippet runner on resume when a snippet step is still pending', async () => {
+    const { status } = makeStatus({
+      workflowPhase: 'recovering',
+      steps: [{ id: 'seed', phase: 'completed', output: '{"value":"a"}' }],
+    })
+    const snippetRunner = makeSnippetRunner(async () => ({ status: 'completed', output: {} }))
+    snippetRunner.healthCheck
+      .mockResolvedValueOnce({ status: 'unhealthy' })
+      .mockResolvedValueOnce({ status: 'healthy' })
+
+    const result = await runWorkflowRuntime({
+      config: runtimeConfig(),
+      spec: {
+        name: 'runtime-test',
+        namespace: 'sandbox-recipes',
+        steps: [
+          { id: 'seed', run: snippetRun() },
+          { id: 'after', dependsOn: ['seed'], run: snippetRun() },
+        ],
+      },
+      coordinator: new StepCoordinator(),
+      status,
+      signals: makeSignals(),
+      mcpHost: null,
+      snippetRunner: snippetRunner as never,
+      modelInjection: vi.fn(),
+      snippetRunnerReadyAttempts: 2,
+      snippetRunnerReadyDelayMs: 0,
+    })
+
+    expect(result).toEqual({ exitCode: 0, workflowPhase: 'completed' })
+    expect(snippetRunner.healthCheck).toHaveBeenCalledTimes(2)
+    expect(snippetRunner.execute).toHaveBeenCalledTimes(1)
+    expect(snippetRunner.execute).toHaveBeenCalledWith(expect.objectContaining({ stepId: 'after' }))
+    expect(snippetRunner.healthCheck.mock.invocationCallOrder[1]).toBeLessThan(
+      snippetRunner.execute.mock.invocationCallOrder[0]
+    )
+  })
+
+  it('waits for the snippet runner on resume when a snippet step was left running by a replaced coordinator', async () => {
+    // A coordinator that crashes mid-step leaves that step persisted as `running`: the executor
+    // reports `running` before it calls the runner, and coordinator replacement patches only
+    // status.workflowExecution. The step still has to run, so the runner must be ready first.
+    const { status } = makeStatus({
+      workflowPhase: 'recovering',
+      steps: [
+        { id: 'seed', phase: 'completed', output: '{"value":"a"}' },
+        {
+          id: 'after',
+          phase: 'running',
+          executor: 'snippet',
+          startedAt: '2026-11-13T10:00:00.000Z',
+        },
+      ],
+    })
+    const statusMock = status as unknown as {
+      getWorkflowStatus: ReturnType<typeof vi.fn>
+      reportWorkflowStatus: ReturnType<typeof vi.fn>
+    }
+    const snippetRunner = makeSnippetRunner(async () => ({ status: 'completed', output: {} }))
+    snippetRunner.healthCheck
+      .mockResolvedValueOnce({ status: 'unhealthy' })
+      .mockResolvedValueOnce({ status: 'healthy' })
+
+    const result = await runWorkflowRuntime({
+      config: runtimeConfig(),
+      spec: {
+        name: 'runtime-test',
+        namespace: 'sandbox-recipes',
+        steps: [
+          { id: 'seed', run: snippetRun() },
+          { id: 'after', dependsOn: ['seed'], run: snippetRun() },
+        ],
+      },
+      coordinator: new StepCoordinator(),
+      status,
+      signals: makeSignals(),
+      mcpHost: null,
+      snippetRunner: snippetRunner as never,
+      modelInjection: vi.fn(),
+      snippetRunnerReadyAttempts: 2,
+      snippetRunnerReadyDelayMs: 0,
+    })
+
+    expect(result).toEqual({ exitCode: 0, workflowPhase: 'completed' })
+    expect(statusMock.getWorkflowStatus).toHaveBeenCalledTimes(1)
+    // Liveness witness: the step persisted as running runs again; the completed one does not.
+    expect(snippetRunner.execute).toHaveBeenCalledTimes(1)
+    expect(snippetRunner.execute).toHaveBeenCalledWith(
+      expect.objectContaining({ stepId: 'after', previousOutputs: { seed: '{"value":"a"}' } })
+    )
+    expect(snippetRunner.healthCheck).toHaveBeenCalledTimes(2)
+    expect(snippetRunner.healthCheck.mock.invocationCallOrder[1]).toBeLessThan(
+      snippetRunner.execute.mock.invocationCallOrder[0]
+    )
+    const runningCall = statusMock.reportWorkflowStatus.mock.calls.findIndex(
+      call => call[0] === 'running'
+    )
+    expect(runningCall).toBeGreaterThanOrEqual(0)
+    expect(snippetRunner.healthCheck.mock.invocationCallOrder[1]).toBeLessThan(
+      statusMock.reportWorkflowStatus.mock.invocationCallOrder[runningCall]
+    )
+  })
+
+  it('reads the workflow status before waiting for the snippet runner and reports running after it', async () => {
+    const { status } = makeStatus()
+    const statusMock = status as unknown as {
+      getWorkflowStatus: ReturnType<typeof vi.fn>
+      reportWorkflowStatus: ReturnType<typeof vi.fn>
+    }
+    const snippetRunner = makeSnippetRunner(async () => ({ status: 'completed', output: {} }))
+    snippetRunner.healthCheck
+      .mockResolvedValueOnce({ status: 'unhealthy' })
+      .mockResolvedValueOnce({ status: 'healthy' })
+
+    const result = await runWorkflowRuntime({
+      config: runtimeConfig(),
+      spec: {
+        name: 'runtime-test',
+        namespace: 'sandbox-recipes',
+        steps: [{ id: 'emit', run: snippetRun() }],
+      },
+      coordinator: new StepCoordinator(),
+      status,
+      signals: makeSignals(),
+      mcpHost: null,
+      snippetRunner: snippetRunner as never,
+      modelInjection: vi.fn(),
+      snippetRunnerReadyAttempts: 2,
+      snippetRunnerReadyDelayMs: 0,
+    })
+
+    expect(result).toEqual({ exitCode: 0, workflowPhase: 'completed' })
+    expect(snippetRunner.healthCheck).toHaveBeenCalledTimes(2)
+    expect(statusMock.getWorkflowStatus.mock.invocationCallOrder[0]).toBeLessThan(
+      snippetRunner.healthCheck.mock.invocationCallOrder[0]
+    )
+    const runningCall = statusMock.reportWorkflowStatus.mock.calls.findIndex(
+      call => call[0] === 'running'
+    )
+    expect(runningCall).toBeGreaterThanOrEqual(0)
+    expect(snippetRunner.healthCheck.mock.invocationCallOrder[1]).toBeLessThan(
+      statusMock.reportWorkflowStatus.mock.invocationCallOrder[runningCall]
     )
   })
 
@@ -669,5 +1083,325 @@ describe('sdk workflow runtime', () => {
         previousOutputs: { seed: '{"value":"cached"}' },
       })
     )
+  })
+})
+
+// ─── Run-store wait at running boundaries (C13 spec §4.3) ───────────────────
+
+describe('sdk workflow runtime: run store unavailable at a running boundary', () => {
+  const STORE_MESSAGE = 'Failed to report step status after 3 attempts: HTTP 503'
+  const WAIT_LINE = 'Workflow run state unavailable at a running boundary; waiting before retry'
+  const BOUND_LINE = 'Workflow run state unavailable beyond the wait bound'
+
+  type Harness = {
+    status: StatusReporter
+    statusMock: {
+      getWorkflowStatus: ReturnType<typeof vi.fn>
+      reportWorkflowStatus: ReturnType<typeof vi.fn>
+      reportStepStatus: ReturnType<typeof vi.fn>
+    }
+    signals: SignalPoller
+    order: string[]
+    snippetRunner: ReturnType<typeof makeSnippetRunner>
+    state: { cancel: boolean }
+  }
+
+  function harness(snapshot = { workflowPhase: 'pending', steps: [] as unknown[] }): Harness {
+    const order: string[] = []
+    const state = { cancel: false }
+    const statusMock = {
+      getWorkflowStatus: vi.fn().mockResolvedValue(snapshot),
+      reportWorkflowStatus: vi.fn().mockImplementation(async (phase: string) => {
+        order.push(`workflow:${phase}`)
+      }),
+      reportStepStatus: vi.fn().mockImplementation(async (stepId: string, phase: string) => {
+        order.push(`step:${stepId}:${phase}`)
+      }),
+    }
+    const signals = {
+      pollSignals: vi.fn().mockReturnValue(vi.fn()),
+      hasSignal: vi.fn((signal: string) => signal === 'cancel' && state.cancel),
+    }
+    const snippetRunner = makeSnippetRunner(async () => {
+      order.push('snippet')
+      return { status: 'completed', output: { ok: true } }
+    })
+    return {
+      status: statusMock as unknown as StatusReporter,
+      statusMock,
+      signals: signals as unknown as SignalPoller,
+      order,
+      snippetRunner,
+      state,
+    }
+  }
+
+  function run(h: Harness, overrides: { signalPollIntervalMs?: number; runStateWaitMs?: number }) {
+    return runWorkflowRuntime({
+      config: { ...runtimeConfig(), signalPollIntervalMs: overrides.signalPollIntervalMs ?? 1 },
+      spec: {
+        name: 'runtime-test',
+        namespace: 'sandbox-recipes',
+        steps: [{ id: 'emit', run: snippetRun() }],
+      },
+      coordinator: new StepCoordinator(),
+      status: h.status,
+      signals: h.signals,
+      mcpHost: null,
+      snippetRunner: h.snippetRunner as never,
+      modelInjection: vi.fn(),
+      ...(overrides.runStateWaitMs === undefined
+        ? {}
+        : { runStateWaitMs: overrides.runStateWaitMs }),
+    })
+  }
+
+  async function withDeadline<T>(promise: Promise<T>, ms = 5_000): Promise<T | 'deadline'> {
+    let timer: ReturnType<typeof setTimeout> | undefined
+    try {
+      return await Promise.race([
+        promise,
+        new Promise<'deadline'>(resolve => {
+          timer = setTimeout(() => resolve('deadline'), ms)
+        }),
+      ])
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+
+  function runtimeLogLines(write: { mock: { calls: unknown[][] } }, message: string): unknown[] {
+    return write.mock.calls
+      .map(call => String(call[0]))
+      .filter(line => line.includes(`"message":"${message}"`))
+      .map(line => JSON.parse(line))
+  }
+
+  function storeUnavailable(): WorkflowRunStateUnavailableError {
+    return new WorkflowRunStateUnavailableError(STORE_MESSAGE)
+  }
+
+  it('T-4f: waits and retries the step running report, then runs the step once', async () => {
+    const h = harness()
+    let runningCalls = 0
+    h.statusMock.reportStepStatus.mockImplementation(async (stepId: string, phase: string) => {
+      h.order.push(`step:${stepId}:${phase}`)
+      if (phase === 'running') {
+        runningCalls += 1
+        if (runningCalls <= 2) throw storeUnavailable()
+      }
+    })
+
+    const result = await run(h, {})
+
+    expect(result).toEqual({ exitCode: 0, workflowPhase: 'completed' })
+    expect(h.order).toEqual([
+      'workflow:running',
+      'step:emit:running',
+      'step:emit:running',
+      'step:emit:running',
+      'snippet',
+      'step:emit:completed',
+      'workflow:completed',
+    ])
+    expect(h.snippetRunner.execute).toHaveBeenCalledOnce()
+    expect(h.statusMock.reportWorkflowStatus).not.toHaveBeenCalledWith('failed', expect.anything())
+    // Only readCurrentStatus read the status: the store wait never consults it.
+    expect(h.statusMock.getWorkflowStatus).toHaveBeenCalledOnce()
+  })
+
+  it('T-4g: waits at the workflow-level boundary of a run still initializing', async () => {
+    const h = harness({ workflowPhase: 'initializing', steps: [] })
+    let workflowRunningCalls = 0
+    h.statusMock.reportWorkflowStatus.mockImplementation(async (phase: string) => {
+      h.order.push(`workflow:${phase}`)
+      if (phase === 'running') {
+        workflowRunningCalls += 1
+        if (workflowRunningCalls === 1) throw storeUnavailable()
+      }
+    })
+
+    const runtime = run(h, {})
+    try {
+      const outcome = await withDeadline(runtime)
+      expect(outcome).toEqual({ exitCode: 0, workflowPhase: 'completed' })
+      expect(workflowRunningCalls).toBe(2)
+    } finally {
+      h.state.cancel = true
+      await withDeadline(runtime)
+    }
+  })
+
+  it('T-4h: honours cancel while waiting for the run store', async () => {
+    const h = harness()
+    let runningCalls = 0
+    h.statusMock.reportStepStatus.mockImplementation(async (stepId: string, phase: string) => {
+      h.order.push(`step:${stepId}:${phase}`)
+      if (phase !== 'running') return
+      runningCalls += 1
+      if (h.state.cancel && runningCalls > 50) throw new Error('stop the mutated wait loop')
+      // The cancel arrives after the first wait.
+      if (runningCalls === 2) h.state.cancel = true
+      throw storeUnavailable()
+    })
+
+    const runtime = run(h, {})
+    try {
+      const outcome = await withDeadline(runtime)
+      expect(outcome).toEqual({ exitCode: 1, workflowPhase: 'cancelled' })
+      expect(runningCalls).toBeGreaterThanOrEqual(1)
+      expect(
+        h.statusMock.reportWorkflowStatus.mock.calls.filter(c => c[0] === 'cancelled')
+      ).toHaveLength(1)
+      expect(h.snippetRunner.execute).not.toHaveBeenCalled()
+    } finally {
+      runningCalls = 1_000
+      await withDeadline(runtime)
+    }
+  })
+
+  it('T-4i: fails the run on a plain Error from the step running report, as before', async () => {
+    const h = harness()
+    h.statusMock.reportStepStatus.mockImplementation(async (stepId: string, phase: string) => {
+      h.order.push(`step:${stepId}:${phase}`)
+      if (phase === 'running')
+        throw new Error('Failed to report step status after 3 attempts: HTTP 500')
+    })
+
+    const runtime = run(h, {})
+    try {
+      const outcome = await withDeadline(runtime)
+      expect(outcome).toMatchObject({ exitCode: 1, workflowPhase: 'failed' })
+      expect(h.statusMock.reportStepStatus.mock.calls.filter(c => c[1] === 'running')).toHaveLength(
+        1
+      )
+      expect(h.statusMock.reportWorkflowStatus).toHaveBeenCalledWith('failed', {
+        failureReason: 'Failed to report step status after 3 attempts: HTTP 500',
+      })
+      expect(h.snippetRunner.execute).not.toHaveBeenCalled()
+    } finally {
+      h.state.cancel = true
+      await withDeadline(runtime)
+    }
+  })
+
+  it('T-4k: fails the run once the consecutive wait passes runStateWaitMs', async () => {
+    const write = vi.spyOn(process.stdout, 'write')
+    const h = harness()
+    h.statusMock.reportStepStatus.mockImplementation(async (stepId: string, phase: string) => {
+      h.order.push(`step:${stepId}:${phase}`)
+      if (phase === 'running') throw storeUnavailable()
+    })
+
+    const runtime = run(h, { runStateWaitMs: 600 })
+    try {
+      const outcome = await withDeadline(runtime)
+      expect(outcome).toEqual({
+        exitCode: 1,
+        workflowPhase: 'failed',
+        failureReason: STORE_MESSAGE,
+      })
+      expect(
+        h.statusMock.reportStepStatus.mock.calls.filter(c => c[1] === 'running').length
+      ).toBeGreaterThanOrEqual(2)
+      expect(runtimeLogLines(write, BOUND_LINE)).toEqual([
+        expect.objectContaining({
+          level: 'error',
+          context: { boundary: 'emit', waitedMs: expect.any(Number) },
+        }),
+      ])
+      expect(runtimeLogLines(write, WAIT_LINE).length).toBeGreaterThanOrEqual(1)
+      expect(h.snippetRunner.execute).not.toHaveBeenCalled()
+    } finally {
+      h.state.cancel = true
+      await withDeadline(runtime)
+      write.mockRestore()
+    }
+  })
+
+  it('T-4l: a 423 between two store outages starts a new wait window', async () => {
+    const h = harness()
+    const startedAt = Date.now()
+    h.statusMock.getWorkflowStatus.mockImplementation(async () =>
+      h.statusMock.getWorkflowStatus.mock.calls.length === 1
+        ? { workflowPhase: 'pending', steps: [] }
+        : {
+            workflowPhase: Date.now() - startedAt < 800 ? 'authorization_paused' : 'running',
+            steps: [],
+          }
+    )
+    const answers: Array<() => void> = [
+      () => {
+        throw storeUnavailable()
+      },
+      () => {
+        throw new WorkflowAuthorizationPausedError()
+      },
+      () => {
+        throw storeUnavailable()
+      },
+      () => undefined,
+    ]
+    let runningCalls = 0
+    h.statusMock.reportStepStatus.mockImplementation(async (stepId: string, phase: string) => {
+      h.order.push(`step:${stepId}:${phase}`)
+      if (phase !== 'running') return
+      runningCalls += 1
+      const answer = answers[runningCalls - 1]
+      if (!answer) throw new Error(`unexpected running report ${runningCalls}`)
+      answer()
+    })
+
+    const runtime = run(h, { runStateWaitMs: 600 })
+    try {
+      const outcome = await withDeadline(runtime)
+      expect(outcome).toEqual({ exitCode: 0, workflowPhase: 'completed' })
+      expect(runningCalls).toBe(4)
+      expect(h.order.slice(h.order.lastIndexOf('step:emit:running'))).toEqual([
+        'step:emit:running',
+        'snippet',
+        'step:emit:completed',
+        'workflow:completed',
+      ])
+      expect(h.snippetRunner.execute).toHaveBeenCalledOnce()
+    } finally {
+      h.state.cancel = true
+      await withDeadline(runtime)
+    }
+  })
+
+  it('T-4m: the production bound is 150 000 ms of consecutive unavailability', async () => {
+    vi.useFakeTimers()
+    const write = vi.spyOn(process.stdout, 'write').mockImplementation(() => true)
+    const h = harness()
+    h.statusMock.reportStepStatus.mockImplementation(async (stepId: string, phase: string) => {
+      h.order.push(`step:${stepId}:${phase}`)
+      if (phase === 'running') throw storeUnavailable()
+    })
+    let settled: unknown = 'pending'
+    const runtime = run(h, { signalPollIntervalMs: 5_000 }).then(result => {
+      settled = result
+      return result
+    })
+    try {
+      await vi.advanceTimersByTimeAsync(149_000)
+      expect(settled).toBe('pending')
+      expect(
+        h.statusMock.reportStepStatus.mock.calls.filter(c => c[1] === 'running').length
+      ).toBeGreaterThan(1)
+
+      await vi.advanceTimersByTimeAsync(1_500)
+      expect(settled).toEqual({
+        exitCode: 1,
+        workflowPhase: 'failed',
+        failureReason: STORE_MESSAGE,
+      })
+    } finally {
+      h.state.cancel = true
+      await vi.advanceTimersByTimeAsync(10_000)
+      await runtime
+      write.mockRestore()
+      vi.useRealTimers()
+    }
   })
 })
