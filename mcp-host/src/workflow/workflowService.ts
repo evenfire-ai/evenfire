@@ -880,9 +880,14 @@ export class WorkflowService {
     )
   }
 
-  /** Not a tool call, and unflagged when judged whole without stray or quoted tool-call markup. */
+  /**
+   * Not a tool call, and unflagged when judged whole without stray or quoted tool-call markup and
+   * without `Tool call:` lines copied from the step history.
+   */
   private static isRealAnswer(content: string, toolCallCount: number): boolean {
-    const plain = content.replace(/<\/?(?:tool_call|arg_key|arg_value)>/g, '')
+    const plain = content
+      .replace(/<\/?(?:tool_call|arg_key|arg_value)>/g, '')
+      .replace(/^Tool call:\s.*$/gim, '')
     return (
       !WorkflowService.isToolCallText(content) &&
       plain.trim() !== '' &&
