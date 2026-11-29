@@ -12,7 +12,7 @@ afterEach(() => {
   document.body.innerHTML = ''
 })
 
-describe('AgentTitleSelector nested Ant Design menu', () => {
+describe('AgentTitleSelector sections menu', () => {
   it('keeps route actions available after the host window resizes', async () => {
     installAntdDomEnvironment()
     const onSelectAgent = vi.fn()
@@ -33,7 +33,7 @@ describe('AgentTitleSelector nested Ant Design menu', () => {
     )
 
     fireEvent.click(screen.getByRole('button', { name: 'Switch chat agent' }))
-    fireEvent.click(screen.getByRole('button', { name: 'Open Beta sections' }))
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Open Beta sections' }))
     fireEvent(window, new Event('resize'))
     fireEvent.click(screen.getByRole('menuitem', { name: 'Connectors' }))
 

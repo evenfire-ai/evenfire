@@ -136,7 +136,10 @@ describe('WorkflowsPage', () => {
 
     const dialog = await screen.findByRole('dialog')
     expect(
-      within(dialog).getByRole('heading', { name: /Trigger e2e-ondemand-simple/ })
+      within(dialog).getByRole('heading', {
+        name: /Trigger e2e-ondemand-simple/,
+        level: 3,
+      })
     ).toBeTruthy()
     expect(within(dialog).getByRole('heading', { name: 'Inputs' })).toBeTruthy()
     // Not fired until the user confirms.

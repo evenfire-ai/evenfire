@@ -237,8 +237,7 @@ describe('rpc-proxy parses request bodies only after authentication (M4)', () =>
     // The parser is mounted on the route: its SyntaxError reaches the app's
     // error handler (mapped to 500), and the handler never runs.
     expect(res.status).toBe(500)
-    expect(res.body.error).toBe('Internal Server Error')
-    expect(res.body.message).toMatch(/JSON/)
+    expect(res.body).toEqual({ error: 'Internal Server Error' })
     expect(authTokenMock.verifyRpcToken).toHaveBeenCalledWith('token')
     expect(serviceMock.forwardHostMessageToHost).not.toHaveBeenCalled()
   })
@@ -264,7 +263,6 @@ describe('rpc-proxy parses request bodies only after authentication (M4)', () =>
       .send(MALFORMED_JSON_BODY)
 
     expect(res.status).toBe(500)
-    expect(res.body.error).toBe('Internal Server Error')
-    expect(res.body.message).toMatch(/JSON/)
+    expect(res.body).toEqual({ error: 'Internal Server Error' })
   })
 })

@@ -294,7 +294,7 @@ export function WorkflowsPage() {
 
       {triggerModalWorkflow && selectedWorkflowInputContract ? (
         <Modal
-          title={<Typography.Title level={4}>Trigger {triggerModalWorkflow.name}</Typography.Title>}
+          title={<Typography.Title level={3}>Trigger {triggerModalWorkflow.name}</Typography.Title>}
           open
           okText={workflowTriggerLoading ? 'Triggering…' : 'Trigger'}
           cancelText="Cancel"

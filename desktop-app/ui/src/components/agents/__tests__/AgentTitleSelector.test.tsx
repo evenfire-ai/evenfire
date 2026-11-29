@@ -53,12 +53,12 @@ function menuAt(index: number) {
 
 // Returns the name menuitem (role=menuitem) whose label matches, or null.
 function findNameItem(label: string) {
-  return within(menu()).getByRole('button', { name: label })
+  return within(menu()).getByRole('menuitem', { name: label })
 }
 
 // Returns the dots menuitem for a given agent label.
 function findDotsItem(label: string) {
-  return screen.getByRole('button', { name: `Open ${label} sections` })
+  return screen.getByRole('menuitem', { name: `Open ${label} sections` })
 }
 
 afterEach(() => {
@@ -164,7 +164,7 @@ describe('AgentTitleSelector', () => {
     expect(document.body.contains(menuEl)).toBe(true)
   })
 
-  it('renders the sections menu in its own Ant Design popup', () => {
+  it('renders the sections menu in its own portal', () => {
     renderSelector()
     openMenu()
     fireEvent.click(findDotsItem('Beta'))
@@ -203,7 +203,7 @@ describe('AgentTitleSelector', () => {
     })
   })
 
-  it('moves keyboard focus into the Ant Design menu when it opens', async () => {
+  it('moves keyboard focus into the menu when it opens', async () => {
     renderSelector()
     openMenu()
     await waitFor(() => expect(menu().contains(document.activeElement)).toBe(true))

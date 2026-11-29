@@ -20,6 +20,14 @@ vi.mock('../src/config.js', () => ({
 // Late import: must come AFTER vi.mock so the module reads the mocked config.
 const { requireInternalToken } = await import('../src/middleware/internalServiceAuth.js')
 
+const REFUSAL_HEADER = 'x-internal-service-auth-refusal'
+
+function expectMarkedRefusal(res: request.Response): void {
+  expect(res.status).toBe(401)
+  expect(res.body).toEqual({ error: 'Unauthorized' })
+  expect(res.headers[REFUSAL_HEADER]).toBe('service_credential_rejected')
+}
+
 function buildApp() {
   const app = express()
   app.use(express.json())
@@ -56,7 +64,7 @@ describe('requireInternalToken — cluster-wide bootstrap', () => {
       .set('Authorization', 'Bearer any-token-1234567890')
       .set('x-service-token', 'external-rest-api')
       .send({})
-    expect(res.status).toBe(401)
+    expectMarkedRefusal(res)
   })
 
   it('rejects a known service with the wrong token', async () => {
@@ -68,7 +76,7 @@ describe('requireInternalToken — cluster-wide bootstrap', () => {
       .set('Authorization', 'Bearer wrong-token-1234567890')
       .set('x-service-token', 'rpc-proxy')
       .send({})
-    expect(res.status).toBe(401)
+    expectMarkedRefusal(res)
   })
 
   it('rejects requests with no Authorization header', async () => {
@@ -77,7 +85,7 @@ describe('requireInternalToken — cluster-wide bootstrap', () => {
       .post('/test')
       .set('x-service-token', 'external-rest-api')
       .send({})
-    expect(res.status).toBe(401)
+    expectMarkedRefusal(res)
   })
 
   it('rejects requests with no x-service-token header', async () => {
@@ -88,7 +96,7 @@ describe('requireInternalToken — cluster-wide bootstrap', () => {
       .post('/test')
       .set('Authorization', 'Bearer some-token-1234567890')
       .send({})
-    expect(res.status).toBe(401)
+    expectMarkedRefusal(res)
   })
 
   it('rejects tokens that are too short (< 16 chars)', async () => {
@@ -100,7 +108,7 @@ describe('requireInternalToken — cluster-wide bootstrap', () => {
       .set('Authorization', 'Bearer short')
       .set('x-service-token', 'external-rest-api')
       .send({})
-    expect(res.status).toBe(401)
+    expectMarkedRefusal(res)
   })
 
   it('rejects workflow-approval-reader because Figure D does not use control-api service auth', async () => {
@@ -113,6 +121,6 @@ describe('requireInternalToken — cluster-wide bootstrap', () => {
       .set('Authorization', `Bearer ${staleReaderToken}`)
       .set('x-service-token', 'workflow-approval-reader')
       .send({})
-    expect(res.status).toBe(401)
+    expectMarkedRefusal(res)
   })
 })
