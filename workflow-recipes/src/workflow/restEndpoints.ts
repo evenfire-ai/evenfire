@@ -817,7 +817,7 @@ export function createWorkflowEndpointHandlers(
         : CODEX_UNASSIGNED_CONNECTION_KEY,
     }
     // R5 F6 stop-point: `fallbacks`/`cooldownSeconds`/`triggerOn` are NOT
-    // forwarded yet — the broker request carries only the declared step tuple, so
+    // forwarded yet — the broker request carries only the declared step tuple and soul, so
     // the mcp-host handler's fallback path is never reached from the coordinator.
     // End-to-end wiring lands here: needs a workflowrecipe CRD field + coordinator
     // plumbing to source and pass the policy.
