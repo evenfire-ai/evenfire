@@ -6,6 +6,7 @@ import * as path from 'node:path'
 import { buildAttachmentFileReference, classifyBytes } from '@clerum/gfs-interaction-policy'
 import { createIncomingAdmission } from '../agent/incomingAdmission'
 import { AgentStateMachine } from '../agent/stateMachine'
+import { CHANNEL_RETAINED_PRIOR_IMAGE_PIXELS } from '../agent/taskExecutor'
 import { config } from '../config'
 import { maybeWrapFailover } from '../core/adapters/failoverLlmPort'
 import { LlmPortAdapter } from '../core/adapters/llmPortAdapter'
@@ -97,6 +98,197 @@ function makeProviderMock(
     })),
   }
   return { provider, completeSingleTurnWithTools }
+}
+
+const HARNESS_LINKED_USER = 'linked-user-a'
+const HARNESS_SENDER = 'u-vision'
+const HARNESS_CHANNEL_ID = '19:room@thread.tacv2'
+
+/**
+ * Channel vision harness on the real producer path (the T-BR20 shape): a temp
+ * sqlite `ConversationStore` + `ChannelAttachmentStore`, images stored with
+ * `putStream` and recorded with `insertChannelAttachment` (the call the ingest
+ * route makes, `main.ts` `insertAttachment`), turns sent through
+ * `IncomingMessageHandler` -> `TaskExecutor`, provider request captured at the
+ * LLM boundary.
+ */
+async function createChannelVisionHarness(provider: {
+  type: 'codex-subscription' | 'openai'
+  limits: ReturnType<typeof resolveVisualDeliveryLimits>
+  model: string
+}) {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'clerum-vision-'))
+  const origEnableApproval = config.enableApproval
+  config.enableApproval = false
+  const storeHandle = makeSqliteStore({ dbPath: path.join(tmpDir, 'state.db') })
+  const attachmentStore = new ChannelAttachmentStore({
+    hostWorkspaceRoot: tmpDir,
+    sessionStoreMode: 'sqlite',
+    statfsFn: async () => ({
+      bsize: 4096n,
+      blocks: (100n * 1024n * 1024n * 1024n) / 4096n,
+      bavail: (50n * 1024n * 1024n * 1024n) / 4096n,
+    }),
+  })
+  const queue = new MessageQueue()
+  const lifecycle = new TaskLifecycle()
+  queue.setLifecycle(lifecycle)
+  const pendingTaskResults = new ResultStore<PendingTaskEntry>(10 * 60 * 1000, e => e.storedAt)
+  const agent = new AgentStateMachine(queue, lifecycle, {
+    autoStart: false,
+    channelCallerContextResolver: async msg => ({
+      targetUserId: HARNESS_LINKED_USER,
+      conversationId: msg.channelId,
+    }),
+  })
+  agent.setConversationStore(storeHandle.store)
+  agent.setChannelAttachmentStore(attachmentStore)
+  agent.setPendingTaskResults(pendingTaskResults)
+  const capturedMessages: ChatMessage[][] = []
+  agent.setLLMProvider(
+    {
+      completeSingleTurn: vi.fn(),
+      completeSingleTurnWithTools: vi.fn(async (msgs: ChatMessage[]) => {
+        capturedMessages.push(msgs)
+        return {
+          content: 'vision ok',
+          tool_calls: null,
+          usage: { input_tokens: 10, output_tokens: 5, total_tokens: 15 },
+          finish_reason: FinishReason.Stop,
+        }
+      }),
+      getProviderType: () => provider.type,
+      getVisualDeliveryLimits: () => provider.limits,
+    } as never,
+    provider.model
+  )
+  agent.setImageInputResolver(VISION_SUPPORTED)
+  agent.setMcpManager({ getAllTools: () => [], callTool: vi.fn() } as never)
+  const sessionProcessor = new SessionProcessor({
+    maxConcurrent: 4,
+    lifecycle,
+    executor: task => agent.executeTask(task),
+  })
+  agent.setSessionProcessor(sessionProcessor)
+  const sessionKey = resolveCanonicalSessionKey({
+    sender: HARNESS_SENDER,
+    channelType: 'teams',
+    channelId: HARNESS_CHANNEL_ID,
+  })
+
+  /** Store one image the way the ingest route does; returns its attachment id. */
+  const seedImage = async (input: {
+    bytes: Buffer
+    filename: string
+    mediaType: 'image/png' | 'image/jpeg'
+    createdAt: number
+  }): Promise<string> => {
+    const put = await putTestBuffer(attachmentStore, {
+      bytes: input.bytes,
+      linkedUserId: HARNESS_LINKED_USER,
+    })
+    const classification = classifyBytes({
+      bytes: input.bytes,
+      totalByteLength: input.bytes.length,
+      declaredMediaType: input.mediaType,
+      filename: input.filename,
+    })
+    const name = normalizeChannelFilename(input.filename, classification.class, 'vision')
+    const ref = buildAttachmentFileReference({
+      attachmentId: put.attachmentId,
+      messageId: `seed-${put.attachmentId}`,
+      name,
+      declaredMediaType: input.mediaType,
+      byteLength: put.byteLength,
+      digestHex: put.sha256,
+      classification,
+    })
+    if (!ref.ok) throw new Error(ref.message)
+    const framing = validateStrictChannelImageContainer(
+      input.bytes,
+      input.mediaType === 'image/png' ? 'png' : 'jpeg'
+    )
+    await storeHandle.store.insertChannelAttachment!({
+      attachment_id: put.attachmentId,
+      session_key: sessionKey,
+      linked_user_id: HARNESS_LINKED_USER,
+      provider_event_id: `evt-${randomUUID().slice(0, 8)}`,
+      provider_attachment_id: `patt-${randomUUID().slice(0, 8)}`,
+      storage_rel_path: put.storageRelPath,
+      sha256: put.sha256,
+      byte_length: put.byteLength,
+      file_reference_json: JSON.stringify(ref.value),
+      width: framing.width,
+      height: framing.height,
+      visual_valid: framing.visualValid ? 1 : 0,
+      created_at: input.createdAt,
+      expires_at: input.createdAt + 3600,
+      status: 'ready',
+    })
+    return put.attachmentId
+  }
+
+  /** Send one channel turn; returns the last user message of the captured provider request. */
+  const runTurn = async (input: {
+    messageId: string
+    content?: string
+    channelAttachmentIds?: string[]
+  }): Promise<ChatMessage> => {
+    const handler = new IncomingMessageHandler(
+      {
+        content: input.content ?? 'Inspect screenshot',
+        channelType: 'teams',
+        channelId: HARNESS_CHANNEL_ID,
+        sender: HARNESS_SENDER,
+        timestamp: new Date().toISOString(),
+        messageId: input.messageId,
+        hostRef: 'ns/host',
+        admittedLinkedUserId: HARNESS_LINKED_USER,
+        providerIdentity: {
+          medium: 'teams',
+          providerUserId: HARNESS_SENDER,
+          providerWorkspaceId: 'tenant-1',
+          providerChannelId: HARNESS_CHANNEL_ID,
+          providerChannelType: 'channel',
+        },
+        ...(input.channelAttachmentIds ? { channelAttachmentIds: input.channelAttachmentIds } : {}),
+      },
+      {
+        messageQueue: queue,
+        agent,
+        pendingTaskResults,
+        getModel: () => provider.model,
+        sanitizeAttachments: a => a,
+        sessionProcessor,
+        taskLifecycle: lifecycle,
+      }
+    )
+    const res = await handler.execute()
+    expect(res.success).toBe(true)
+    const lastMsgs = capturedMessages[capturedMessages.length - 1]!
+    return [...lastMsgs].reverse().find(m => m.role === 'user')!
+  }
+
+  const shutdown = async () => {
+    config.enableApproval = origEnableApproval
+    await agent.stop()
+    await storeHandle.shutdown()
+    await fs.rm(tmpDir, { recursive: true, force: true })
+  }
+
+  return { attachmentStore, capturedMessages, seedImage, runTurn, shutdown }
+}
+
+function imageParts(msg: ChatMessage): Array<Extract<MessageContentPart, { type: 'image' }>> {
+  return (msg.contentParts ?? []).filter(
+    (p): p is Extract<MessageContentPart, { type: 'image' }> => p.type === 'image'
+  )
+}
+
+function attachmentSourceId(part: Extract<MessageContentPart, { type: 'image' }>): string {
+  const source = part.source as { kind: 'attachment'; attachmentId: string; messageId: string }
+  expect(source.kind).toBe('attachment')
+  return source.attachmentId
 }
 
 describe('X12 & projectGfsApproval — channel_retained vision projection, limits, and suspension strip', () => {
@@ -946,6 +1138,102 @@ describe('X12 & projectGfsApproval — channel_retained vision projection, limit
       await agent.stop()
       await storeHandle.shutdown()
       await fs.rm(tmpDir, { recursive: true, force: true })
+    }
+  })
+
+  /** Seed `count` distinct prior-turn PNGs, one second apart, oldest first. */
+  async function seedPriorPngs(
+    harness: Awaited<ReturnType<typeof createChannelVisionHarness>>,
+    count: number,
+    firstCreatedAt: number
+  ): Promise<string[]> {
+    const ids: string[] = []
+    for (let i = 0; i < count; i += 1) {
+      ids.push(
+        await harness.seedImage({
+          bytes: Buffer.from(realPngOfDecodedBytesBase64(1024 + i), 'base64'),
+          filename: `prior-${i}.png`,
+          mediaType: 'image/png',
+          createdAt: firstCreatedAt + i,
+        })
+      )
+    }
+    return ids
+  }
+
+  it('H2-T1 (R1-H2): a text-only turn sends only the newest CHANNEL_RETAINED_PRIOR_IMAGE_PIXELS retained images as pixels and reads only their bytes', async () => {
+    const harness = await createChannelVisionHarness({
+      type: 'codex-subscription',
+      limits: resolveVisualDeliveryLimits('codex-subscription'),
+      model: 'gpt-5.3-codex',
+    })
+    try {
+      const now = Math.floor(Date.now() / 1000)
+      const priorIds = await seedPriorPngs(harness, 6, now - 100)
+      const readForOwner = vi.spyOn(harness.attachmentStore, 'readForOwner')
+
+      const userMsg = await harness.runTurn({ messageId: '1700000100.000100' })
+
+      const images = imageParts(userMsg)
+      expect(images).toHaveLength(CHANNEL_RETAINED_PRIOR_IMAGE_PIXELS)
+      // Newest prior images, in hydration order (oldest of the kept ones first).
+      expect(images.map(attachmentSourceId)).toEqual(
+        priorIds.slice(-CHANNEL_RETAINED_PRIOR_IMAGE_PIXELS)
+      )
+      expect(userMsg.imageOrigin).toBe('channel_retained')
+      // Older images get no part and no notice; <turn-context> still lists all six.
+      expect(userMsg.content.match(/retained_image:/g)).toHaveLength(6)
+      for (let i = 0; i < 6 - CHANNEL_RETAINED_PRIOR_IMAGE_PIXELS; i += 1) {
+        expect(
+          (userMsg.contentParts ?? []).some(
+            p => p.type === 'text' && p.text.includes(`Channel image "prior-${i}.png"`)
+          )
+        ).toBe(false)
+      }
+      // Cost and liveness witness: bytes are loaded for the selected images only.
+      expect(readForOwner).toHaveBeenCalledTimes(CHANNEL_RETAINED_PRIOR_IMAGE_PIXELS)
+    } finally {
+      await harness.shutdown()
+    }
+  })
+
+  it('H2-T2 (R1-H2): a turn with 2 current images sends both plus the newest CHANNEL_RETAINED_PRIOR_IMAGE_PIXELS retained images', async () => {
+    const harness = await createChannelVisionHarness({
+      type: 'codex-subscription',
+      limits: resolveVisualDeliveryLimits('codex-subscription'),
+      model: 'gpt-5.3-codex',
+    })
+    try {
+      const now = Math.floor(Date.now() / 1000)
+      const priorIds = await seedPriorPngs(harness, 6, now - 100)
+      const currentIds: string[] = []
+      for (let i = 0; i < 2; i += 1) {
+        currentIds.push(
+          await harness.seedImage({
+            bytes: Buffer.from(realPngOfDecodedBytesBase64(2048 + i), 'base64'),
+            filename: `current-${i}.png`,
+            mediaType: 'image/png',
+            createdAt: now - 10 + i,
+          })
+        )
+      }
+      const readForOwner = vi.spyOn(harness.attachmentStore, 'readForOwner')
+
+      const userMsg = await harness.runTurn({
+        messageId: '1700000200.000200',
+        content: 'Compare these with the earlier ones',
+        channelAttachmentIds: currentIds,
+      })
+
+      const images = imageParts(userMsg)
+      expect(images).toHaveLength(2 + CHANNEL_RETAINED_PRIOR_IMAGE_PIXELS)
+      expect(images.map(attachmentSourceId)).toEqual([
+        ...priorIds.slice(-CHANNEL_RETAINED_PRIOR_IMAGE_PIXELS),
+        ...currentIds,
+      ])
+      expect(readForOwner).toHaveBeenCalledTimes(2 + CHANNEL_RETAINED_PRIOR_IMAGE_PIXELS)
+    } finally {
+      await harness.shutdown()
     }
   })
 })

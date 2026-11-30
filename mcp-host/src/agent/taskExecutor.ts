@@ -222,6 +222,13 @@ const GFS_LIST_TOOL = 'clerum__gfs_list'
 export type ExecutorState = 'processing' | 'waiting_approval' | 'completed' | 'failed'
 
 /**
+ * Issue #1640 (R1-H2, owner decision D9) — how many retained channel images
+ * from earlier turns a turn sends as pixels, newest first, besides the images
+ * of the current message. Older ones stay listed as `retained_image` lines.
+ */
+export const CHANNEL_RETAINED_PRIOR_IMAGE_PIXELS = 2
+
+/**
  * R2 — the serialized session key a task runs under. Extracted so the agent's
  * per-task model resolver (`executeTask`) reads the SAME key the executor's
  * `run()` uses for `getOrCreate`. INVARIANT: for `source==='cron'` this MUST
@@ -3295,17 +3302,28 @@ export class TaskExecutor {
   }
 
   /**
-   * Issue #1640 (X10/X12) — project retained PNG/JPEG channel images into the
-   * last user message as `imageOrigin: 'channel_retained'`. Only `visual_valid === 1`
-   * images whose PVC bytes pass SHA-256 verification become `type: 'image'` parts;
-   * framing-invalid (`visual_valid === 0`) or integrity-failed images degrade to
-   * deterministic text notices before reaching provider dispatch.
+   * Issue #1640 (X10/X12, R1-H2) — project the current-turn PNG/JPEG channel
+   * images plus the `CHANNEL_RETAINED_PRIOR_IMAGE_PIXELS` most recent retained
+   * images into the last user message as `imageOrigin: 'channel_retained'`.
+   * Older retained images are not loaded and get no part or notice; their
+   * `retained_image` line in `<turn-context>` still names them. Only
+   * `visual_valid === 1` images whose PVC bytes pass SHA-256 verification become
+   * `type: 'image'` parts; framing-invalid (`visual_valid === 0`) or
+   * integrity-failed images degrade to deterministic text notices before
+   * reaching provider dispatch.
    */
   private async buildChannelRetainedImageContentParts(
     messageContent: string
   ): Promise<{ parts: MessageContentPart[]; hasImageParts: boolean } | null> {
-    const imageItems = this.hydratedChannelAttachments.filter(item => item.isImage)
-    if (imageItems.length === 0) return null
+    const allImageItems = this.hydratedChannelAttachments.filter(item => item.isImage)
+    if (allImageItems.length === 0) return null
+    // Hydration order is `created_at ASC, attachment_id ASC`, so the tail of the
+    // prior images is the newest. Filtering in place keeps that order, so the
+    // provider trim (oldest first) still demotes the oldest prior image first.
+    const keptPriorImages = new Set(
+      allImageItems.filter(item => !item.isCurrentTurn).slice(-CHANNEL_RETAINED_PRIOR_IMAGE_PIXELS)
+    )
+    const imageItems = allImageItems.filter(item => item.isCurrentTurn || keptPriorImages.has(item))
 
     const rawMessageId = this.task.sourceMessage?.messageId?.trim() ?? ''
     const V2_IMAGE_SOURCE_ID_RE = /^[A-Za-z0-9._:/-]{1,128}$/
