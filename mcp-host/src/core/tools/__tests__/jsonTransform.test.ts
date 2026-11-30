@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { execFileSync } from 'node:child_process'
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, truncateSync, writeFileSync } from 'node:fs'
+import { open } from 'node:fs/promises'
 import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -438,6 +439,34 @@ describe('JsonTransformTool with file', () => {
       content: 'Error: the file is not valid JSON.',
       is_error: true,
     })
+  })
+
+  it('a file that grew after its size check is read whole up to 5 MiB, and refused past it', async () => {
+    // The size check passes on a stat taken before the file grew to its real size.
+    const probe = await open(join(root, 'data', 'a.json'))
+    const fileHandlePrototype = Object.getPrototypeOf(probe) as { stat: () => Promise<unknown> }
+    await probe.close()
+    const stat = vi
+      .spyOn(fileHandlePrototype, 'stat')
+      .mockImplementation(async () => ({ isFile: () => true, size: 10 }))
+    const tool = new JsonTransformTool(root)
+    // A JSON string of `bytes` bytes in all.
+    const jsonString = (bytes: number) => `"${'a'.repeat(bytes - 2)}"`
+    try {
+      writeFileSync(join(root, 'data', 'grew.json'), jsonString(JSON_TRANSFORM_MAX_FILE_BYTES + 1))
+      expect(strip(await tool.execute({ file: 'data/grew.json', operation: 'length' }))).toEqual({
+        content: 'Error: the file is larger than 5 MiB.',
+        is_error: true,
+      })
+      // Control: at the cap the whole file is read, beyond the 10 bytes stat gave.
+      writeFileSync(join(root, 'data', 'grew.json'), jsonString(JSON_TRANSFORM_MAX_FILE_BYTES))
+      expect(
+        strip(await tool.execute({ file: 'data/grew.json', operation: 'get', path: 'length' }))
+      ).toEqual({ content: String(JSON_TRANSFORM_MAX_FILE_BYTES - 2), is_error: false })
+      expect(stat).toHaveBeenCalledTimes(2)
+    } finally {
+      stat.mockRestore()
+    }
   })
 })
 
