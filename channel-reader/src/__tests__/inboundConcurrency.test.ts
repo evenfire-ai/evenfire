@@ -492,6 +492,156 @@ describe('ChannelReader inbound concurrency, auth ordering, retries & revocation
     })
   })
 
+  function slackAttachmentMessage(sender: string, fileId: string): Message {
+    return {
+      channelType: 'slack',
+      channelId: `C-${sender}`,
+      sender,
+      content: `file from ${sender}`,
+      timestamp: new Date(),
+      messageId: `m-${fileId}`,
+      attachments: [sampleDescriptor(fileId)],
+      providerIdentity: {
+        medium: 'slack',
+        providerUserId: sender,
+        providerWorkspaceId: 'T1',
+        providerChannelId: `C-${sender}`,
+        providerEventId: `slack:T1:C-${sender}:m-${fileId}`,
+      },
+    }
+  }
+
+  it('T-M5-a · at most 2 attachment transfers run at once across conversations (R1-M5)', async () => {
+    let inFlight = 0
+    let maxInFlight = 0
+    const releases = new Map<string, () => void>()
+    const adapter = makeStubAdapter('slack', {
+      downloadAttachment: vi.fn(async d => {
+        inFlight += 1
+        maxInFlight = Math.max(maxInFlight, inFlight)
+        await new Promise<void>(resolve => {
+          releases.set(d.providerAttachmentId, resolve)
+        })
+        inFlight -= 1
+        return {
+          ok: true as const,
+          bytes: Buffer.from(`bytes-${d.providerAttachmentId}`),
+          filename: d.filename,
+          declaredMediaType: d.declaredMediaType,
+        }
+      }),
+    })
+    const rpc = makeRpc()
+    const reader = new ChannelReader({
+      rpcClient: rpc,
+      notificationDeliveryClient: null,
+      adapters: new Map([['slack', adapter]]),
+    })
+
+    // Three conversations, as three queue workers would run them.
+    const runs = [
+      reader.handleMessages([slackAttachmentMessage('U1', 'F1')]),
+      reader.handleMessages([slackAttachmentMessage('U2', 'F2')]),
+      reader.handleMessages([slackAttachmentMessage('U3', 'F3')]),
+    ]
+    await vi.waitFor(() => expect(adapter.downloadAttachment).toHaveBeenCalledTimes(2))
+    // Give the third conversation every chance to start a third transfer.
+    await new Promise(resolve => setTimeout(resolve, 20))
+    expect(adapter.downloadAttachment).toHaveBeenCalledTimes(2)
+    expect(maxInFlight).toBe(2)
+
+    releases.get('F1')!()
+    await vi.waitFor(() => expect(adapter.downloadAttachment).toHaveBeenCalledTimes(3))
+    releases.get('F2')!()
+    await vi.waitFor(() => expect(releases.has('F3')).toBe(true))
+    releases.get('F3')!()
+    await Promise.all(runs)
+
+    expect(maxInFlight).toBe(2)
+    // Liveness: every transfer completed and was ingested.
+    expect(rpc.ingestChannelAttachment).toHaveBeenCalledTimes(3)
+    expect(rpc.sendMessage).toHaveBeenCalledTimes(3)
+  })
+
+  it('T-M5-b · host_draining and a failed download each give their transfer slot back (R1-M5)', async () => {
+    const blocked = new Map<string, () => void>()
+    const adapter = makeStubAdapter('slack', {
+      downloadAttachment: vi.fn(async d => {
+        if (d.providerAttachmentId === 'FX') {
+          return {
+            ok: false as const,
+            code: 'provider_download_failed',
+            message: 'Download timed out',
+            retryable: true,
+          }
+        }
+        if (d.providerAttachmentId.startsWith('FZ')) {
+          await new Promise<void>(resolve => {
+            blocked.set(d.providerAttachmentId, resolve)
+          })
+        }
+        return {
+          ok: true as const,
+          bytes: Buffer.from(`bytes-${d.providerAttachmentId}`),
+          filename: d.filename,
+          declaredMediaType: d.declaredMediaType,
+        }
+      }),
+    })
+    const rpc = makeRpc({
+      ingestChannelAttachment: vi.fn(async meta => {
+        if (meta.providerAttachmentId === 'FY') {
+          return {
+            ok: false as const,
+            error: {
+              code: 'host_draining',
+              message: 'The assistant host is restarting. Please resend your attachment shortly.',
+              retryable: true,
+            },
+          }
+        }
+        return {
+          ok: true as const,
+          attachmentId: `att-${meta.providerAttachmentId}`,
+          fileReference: { name: meta.filename ?? 'file.bin' },
+          expiresAt: '2026-12-01T00:00:00.000Z',
+        }
+      }),
+    })
+    const reader = new ChannelReader({
+      rpcClient: rpc,
+      notificationDeliveryClient: null,
+      adapters: new Map([['slack', adapter]]),
+    })
+
+    // Download failure: per-file error, the caption is still dispatched.
+    await reader.handleMessages([slackAttachmentMessage('UX', 'FX')])
+    // host_draining: the user gets the restart notice and the turn is aborted.
+    await reader.handleMessages([slackAttachmentMessage('UY', 'FY')])
+    expect(adapter.sendMessage).toHaveBeenCalledWith(
+      'C-UY',
+      expect.stringContaining('The assistant host is restarting'),
+      undefined,
+      undefined,
+      undefined
+    )
+    expect(rpc.sendMessage).toHaveBeenCalledTimes(1)
+
+    // Both slots must be free again: two more conversations start their downloads at once.
+    const runs = [
+      reader.handleMessages([slackAttachmentMessage('UZ1', 'FZ1')]),
+      reader.handleMessages([slackAttachmentMessage('UZ2', 'FZ2')]),
+    ]
+    await vi.waitFor(() => expect(blocked.size).toBe(2))
+    expect(adapter.downloadAttachment).toHaveBeenCalledWith(
+      expect.objectContaining({ providerAttachmentId: 'FZ2' }),
+      expect.anything()
+    )
+    for (const release of blocked.values()) release()
+    await Promise.all(runs)
+    expect(rpc.ingestChannelAttachment).toHaveBeenCalledTimes(3)
+  })
+
   it('S33 · enforces_max_count_and_surfaces_partial_ingest_errors', async () => {
     const adapter = makeStubAdapter('slack', {
       downloadAttachment: vi.fn(async d => {

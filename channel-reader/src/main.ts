@@ -32,6 +32,7 @@ import {
   ChannelAdapter,
   type ChannelAttachmentIngestError,
   type ChannelAttachmentIngestMetadataV1,
+  type ChannelAttachmentReceiptV1,
   CommunicationChannelCRD,
   CommunicationChannelSpec,
   Message,
@@ -185,6 +186,41 @@ const SHELL_CARD_ONCE_NOTICE = '/approve allows this command once.'
 export const CHANNEL_RESYNC_INTERVAL_MS = 60_000 // 60 seconds
 /** Queue drain bound for restart and stop (10 s, below the pod's 30 s grace period). */
 export const RESTART_QUEUE_DRAIN_TIMEOUT_MS = 10_000 // 10 seconds
+/**
+ * Attachment transfers (download + ingest) allowed at once across every
+ * conversation (R1-M5). A transfer holds up to about twice the file in memory,
+ * so 2 slots at the 20 MiB maximum stay near 80 MiB under the 256 Mi pod limit.
+ */
+export const CHANNEL_ATTACHMENT_CONCURRENT_TRANSFERS = 2
+
+/** FIFO counting semaphore: `release()` hands the slot to the oldest waiter. */
+class TransferSlots {
+  private available: number
+  private readonly waiters: Array<() => void> = []
+
+  constructor(capacity: number) {
+    this.available = capacity
+  }
+
+  async acquire(): Promise<void> {
+    if (this.available > 0) {
+      this.available -= 1
+      return
+    }
+    await new Promise<void>(resolve => {
+      this.waiters.push(resolve)
+    })
+  }
+
+  release(): void {
+    const next = this.waiters.shift()
+    if (next) {
+      next()
+      return
+    }
+    this.available += 1
+  }
+}
 
 type ToolApprovalDecision = '/approve' | '/approve always' | '/deny'
 type ParsedToolApproval =
@@ -540,6 +576,14 @@ export class ChannelReader {
       idleResolvers: Array<() => void>
     }
   > = new Map()
+  /**
+   * Process-wide bound on attachment transfers (download + ingest) running at
+   * once, across all conversations (R1-M5). Each transfer holds the file in
+   * memory, so the number of transfers bounds the transient memory.
+   */
+  private readonly attachmentTransferSlots = new TransferSlots(
+    CHANNEL_ATTACHMENT_CONCURRENT_TRANSFERS
+  )
   /** Unresolved-sender notices already sent, keyed by workspace + user + channel. */
   private unresolvedNoticesSent: Map<string, { seenAt: number }> = new Map()
   /**
@@ -2042,33 +2086,38 @@ export class ChannelReader {
             }
           } else {
             for (const descriptor of descriptors) {
-              const downloaded = await adapter.downloadAttachment(descriptor, {
-                maxBytes: config.channelAttachmentMaxBytes,
-              })
-              if (!downloaded.ok) {
-                attachmentIngestErrors.push({
-                  filename: descriptor.filename,
-                  code: downloaded.code,
-                  message: downloaded.message,
+              // One transfer slot covers the download and the ingest (with its drain
+              // retries), and is released before any reply below (R1-M5).
+              await this.attachmentTransferSlots.acquire()
+              let receipt: ChannelAttachmentReceiptV1
+              try {
+                const downloaded = await adapter.downloadAttachment(descriptor, {
+                  maxBytes: config.channelAttachmentMaxBytes,
                 })
-                continue
-              }
+                if (!downloaded.ok) {
+                  attachmentIngestErrors.push({
+                    filename: descriptor.filename,
+                    code: downloaded.code,
+                    message: downloaded.message,
+                  })
+                  continue
+                }
 
-              const ingestMeta: ChannelAttachmentIngestMetadataV1 = {
-                channelType: msg.channelType,
-                channelId: msg.channelId,
-                sender: msg.sender,
-                ...(msg.threadId ? { sessionThreadId: msg.threadId } : {}),
-                messageId: msg.messageId,
-                providerIdentity: msg.providerIdentity,
-                providerAttachmentId: descriptor.providerAttachmentId,
-                filename: downloaded.filename ?? descriptor.filename,
-                declaredMediaType: downloaded.declaredMediaType ?? descriptor.declaredMediaType,
+                const ingestMeta: ChannelAttachmentIngestMetadataV1 = {
+                  channelType: msg.channelType,
+                  channelId: msg.channelId,
+                  sender: msg.sender,
+                  ...(msg.threadId ? { sessionThreadId: msg.threadId } : {}),
+                  messageId: msg.messageId,
+                  providerIdentity: msg.providerIdentity,
+                  providerAttachmentId: descriptor.providerAttachmentId,
+                  filename: downloaded.filename ?? descriptor.filename,
+                  declaredMediaType: downloaded.declaredMediaType ?? descriptor.declaredMediaType,
+                }
+                receipt = await this.rpcClient.ingestChannelAttachment(ingestMeta, downloaded.bytes)
+              } finally {
+                this.attachmentTransferSlots.release()
               }
-              const receipt = await this.rpcClient.ingestChannelAttachment(
-                ingestMeta,
-                downloaded.bytes
-              )
               if (receipt.ok) {
                 channelAttachmentIds.push(receipt.attachmentId)
                 continue
