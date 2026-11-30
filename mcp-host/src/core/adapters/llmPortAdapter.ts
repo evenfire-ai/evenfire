@@ -481,11 +481,15 @@ export class LlmPortAdapter implements LlmPort {
       )
     }
 
-    // Phase 2 — aggregate trimming:
-    // When `channel_retained` candidates are present, trim oldest-first (`shift()`)
-    // so newer valid channel images survive (`X12`, `S57`, `S67`). For pure
-    // GFS-only requests, preserve the existing `#650/#670` LIFO (`pop()`) order.
-    const hasChannelCandidates = candidates.some(c => c.kind === 'channel_retained')
+    // Phase 2 — aggregate trimming from two queues. Channel-retained images are
+    // mostly retained context, so they go first, oldest first (`shift()`):
+    // candidates follow hydration order, prior turns before the current turn, so
+    // current-turn images go last (`X12`, `S67`). GFS images were fetched by a
+    // tool in this turn for the task at hand, so they go only after every
+    // channel image, in the `#650/#670` LIFO (`pop()`) order a GFS-only request
+    // has always had.
+    const channelRemaining = remaining.filter(c => c.kind === 'channel_retained')
+    const gfsRemaining = remaining.filter(c => c.kind === 'gfs')
     for (;;) {
       if (!exceeds(messages)) {
         if (demoted > 0)
@@ -495,7 +499,7 @@ export class LlmPortAdapter implements LlmPort {
           )
         return messages
       }
-      const selected = hasChannelCandidates ? remaining.shift() : remaining.pop()
+      const selected = channelRemaining.shift() ?? gfsRemaining.pop()
       if (!selected) throw new VisualInputError('limit_exceeded')
       demoteCandidates([selected], 'image_input_limit_exceeded')
       demoted++
