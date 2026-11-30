@@ -286,8 +286,16 @@ function slackEventText(payload: unknown): string {
   return asString(asRecord(asRecord(payload).event).text)
 }
 
-function slackEventStartsWithMention(payload: unknown): boolean {
-  return /^<@[A-Z0-9]+>(?:\s|$)/i.test(slackEventText(payload))
+function slackOwnMention(botUserId: string): string {
+  return `<@${botUserId}>`
+}
+
+/** True when the event text starts with the target's own mention, then whitespace or the end. */
+function slackEventStartsWithMention(payload: unknown, botUserId: string): boolean {
+  const text = slackEventText(payload)
+  const ownMention = slackOwnMention(botUserId)
+  if (!text.startsWith(ownMention)) return false
+  return text.length === ownMention.length || /\s/.test(text.charAt(ownMention.length))
 }
 
 function slackEventIsInlineApprovalCommand(payload: unknown): boolean {
@@ -316,7 +324,7 @@ function slackCanUseEvent(
   if (channelId.startsWith('D')) return eventType === 'message' || eventType === 'app_mention'
   if (eventType === 'message' && slackEventIsInlineApprovalCommand(payload)) return true
   if (eventType === 'app_mention') return true
-  return eventType === 'message' && slackEventStartsWithMention(payload)
+  return eventType === 'message' && slackEventStartsWithMention(payload, target.botUserId)
 }
 
 function slackCanUseMessage(
@@ -339,7 +347,7 @@ function slackMessageShouldStripAcceptedMention(
     !channelId.startsWith('D') &&
     slackEventType(payload) === 'message' &&
     !slackEventIsInlineApprovalCommand(payload) &&
-    slackEventStartsWithMention(payload)
+    slackEventStartsWithMention(payload, target.botUserId)
   )
 }
 
@@ -351,7 +359,8 @@ function slackCanUseEnrollmentEvent(
   if (slackCanUseEvent(target, payload, channelId)) return true
   const eventType = slackEventType(payload)
   return (
-    eventType === 'app_mention' || (eventType === 'message' && slackEventStartsWithMention(payload))
+    eventType === 'app_mention' ||
+    (eventType === 'message' && slackEventStartsWithMention(payload, target.botUserId))
   )
 }
 
@@ -799,7 +808,11 @@ export function createServer(cfg = config): http.Server {
           return
         }
       }
-      const enrollment = normalizeProviderEnrollment(medium, payload)
+      const enrollment = normalizeProviderEnrollment(
+        medium,
+        payload,
+        auth.slackTarget ? { botUserId: auth.slackTarget.botUserId } : undefined
+      )
       if (enrollment) {
         if (
           medium === 'slack' &&
@@ -896,7 +909,9 @@ export function createServer(cfg = config): http.Server {
         return
       }
       if (medium === 'slack' && auth.slackTarget) {
-        const message = normalizeProviderMessage(medium, payload)
+        const message = normalizeProviderMessage(medium, payload, {
+          botUserId: auth.slackTarget.botUserId,
+        })
         if (message) {
           if (!slackCanUseMessage(auth.slackTarget, payload, message.providerChannelId)) {
             writeJson(res, 200, { ok: true, ignored: true })
@@ -907,7 +922,10 @@ export function createServer(cfg = config): http.Server {
             payload,
             message.providerChannelId
           )
-            ? normalizeProviderMessage(medium, payload, { stripLeadingMention: true })
+            ? normalizeProviderMessage(medium, payload, {
+                botUserId: auth.slackTarget.botUserId,
+                stripLeadingMention: true,
+              })
             : message
           if (!handoffMessage) {
             writeJson(res, 200, { ok: true, ignored: true })

@@ -195,7 +195,7 @@ describe('workflow approval request reader enrollment callbacks', () => {
       providerWorkspaceId: 'T123',
       channelName: 'slack-app',
       channelNamespace: 'channels',
-      botUserId: 'UAPP',
+      botUserId: 'UBOT888',
       replyOnlyWhenMentioned: true,
     })
     const body = JSON.stringify({

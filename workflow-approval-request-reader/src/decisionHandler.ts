@@ -79,7 +79,14 @@ export type ReaderTeamsFileConsentCommand = {
 }
 
 export type SlackMessageNormalizeOptions = {
+  /** The receiving target's bot user id: only its own mention is ever removed. */
+  botUserId: string
   stripLeadingMention?: boolean
+}
+
+export type SlackEnrollmentNormalizeOptions = {
+  /** The receiving target's bot user id: only its own mention may lead a verify command. */
+  botUserId: string
 }
 
 const APPROVAL_COMMAND_RE =
@@ -395,17 +402,19 @@ function slackToolApprovalActionIdentity(payload: unknown): ReaderMessageCommand
   }
 }
 
-function stripLeadingSlackMention(text: string): string {
-  return text.replace(/^<@[A-Z0-9]+>\s*/i, '').trim()
+/** Removes a leading mention of the target's own bot; any other leading mention stays. */
+function stripLeadingSlackMention(text: string, botUserId: string): string {
+  const ownMention = `<@${botUserId}>`
+  return text.startsWith(ownMention) ? text.slice(ownMention.length).trim() : text.trim()
 }
 
 function slackMessageContent(
   payload: unknown,
   text: string,
-  options: SlackMessageNormalizeOptions = {}
+  options: SlackMessageNormalizeOptions
 ): string {
   return asString(slackEvent(payload).type) === 'app_mention' || options.stripLeadingMention
-    ? stripLeadingSlackMention(text)
+    ? stripLeadingSlackMention(text, options.botUserId)
     : text.trim()
 }
 
@@ -565,11 +574,19 @@ export function normalizeTelegramEnrollment(payload: unknown): ReaderEnrollmentC
   }
 }
 
-export function normalizeSlackEnrollment(payload: unknown): ReaderEnrollmentCommand | null {
+export function normalizeSlackEnrollment(
+  payload: unknown,
+  options: SlackEnrollmentNormalizeOptions
+): ReaderEnrollmentCommand | null {
   const body = asRecord(payload)
   const message = slackMessageIdentity(payload)
   if (message) {
-    const match = message.text.match(/^(?:<@[A-Z0-9]+>\s*)?\/?verify\s+(\d{6})$/i)
+    // A verify command may start with the target's own mention, never another one's.
+    const ownMention = `<@${options.botUserId}>`
+    const command = message.text.startsWith(ownMention)
+      ? message.text.slice(ownMention.length).trimStart()
+      : message.text
+    const match = command.match(/^\/?verify\s+(\d{6})$/i)
     if (!match) return null
     return {
       medium: 'slack',
@@ -635,7 +652,7 @@ export function normalizeSlackUrlVerification(payload: unknown): string | null {
 
 export function normalizeSlackMessage(
   payload: unknown,
-  options: SlackMessageNormalizeOptions = {}
+  options: SlackMessageNormalizeOptions
 ): ReaderMessageCommand | null {
   const toolApprovalAction = slackToolApprovalActionIdentity(payload)
   if (toolApprovalAction) return toolApprovalAction
@@ -768,13 +785,17 @@ export function normalizeTeamsFileConsent(payload: unknown): ReaderTeamsFileCons
 
 export function normalizeProviderEnrollment(
   medium: string,
-  payload: unknown
+  payload: unknown,
+  slackOptions?: SlackEnrollmentNormalizeOptions
 ): ReaderEnrollmentCommand | null {
   switch (medium.toLowerCase()) {
     case 'telegram':
       return normalizeTelegramEnrollment(payload)
     case 'slack':
-      return normalizeSlackEnrollment(payload)
+      if (!slackOptions) {
+        throw new Error('Slack enrolment is normalized with the target bot user id')
+      }
+      return normalizeSlackEnrollment(payload, slackOptions)
     case 'teams':
       return normalizeTeamsEnrollment(payload)
     default:
@@ -801,11 +822,14 @@ export function normalizeProviderDecision(
 export function normalizeProviderMessage(
   medium: string,
   payload: unknown,
-  options: SlackMessageNormalizeOptions = {}
+  slackOptions?: SlackMessageNormalizeOptions
 ): ReaderMessageCommand | null {
   switch (medium.toLowerCase()) {
     case 'slack':
-      return normalizeSlackMessage(payload, options)
+      if (!slackOptions) {
+        throw new Error('Slack messages are normalized with the target bot user id')
+      }
+      return normalizeSlackMessage(payload, slackOptions)
     case 'teams':
       return normalizeTeamsMessage(payload)
     default:

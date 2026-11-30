@@ -2287,4 +2287,241 @@ describe('Slack bot identity, mentions and per-target dedupe', () => {
       TEAMS_ONE.targetId,
     ])
   })
+
+  it.each([
+    ['A first', 'A', 'B'],
+    ['B first', 'B', 'A'],
+  ])('two targets receive one message that mentions A (%s)', async (_name, first, second) => {
+    const ts = nextTs()
+    const text = `${mention(BOT_A_USER_ID)} hi`
+    const targets: Record<string, FakeSlackTarget> = { A: TARGET_A, B: TARGET_B }
+    const responses: Record<string, { status: number; body: unknown }> = {}
+    responses[first] = await deliverHuman(targets[first]!, 'message', text, ts)
+    responses[second] = await deliverHuman(targets[second]!, 'message', text, ts)
+
+    expect(responses.A).toEqual({ status: 200, body: { ok: true } })
+    expect(responses.B).toEqual({ status: 200, body: { ok: true, ignored: true } })
+    expect(controlApi.slackVerifyCalls).toHaveLength(2)
+    const handoffs = await waitForHandoffs(channelReader, 1)
+    expect(handoffs).toHaveLength(1)
+    expect(handoffs[0]!.body).toMatchObject({
+      kind: 'slack.message',
+      content: 'hi',
+      providerTarget: {
+        hostRef: TARGET_A.hostRef,
+        communicationChannelNamespace: 'channels',
+        communicationChannelName: 'slack-a',
+      },
+    })
+  })
+
+  it('a mention of another bot is ignored', async () => {
+    const ignored = await deliverHuman(TARGET_B, 'message', `${mention(BOT_A_USER_ID)} hi`, nextTs())
+    expect(ignored).toEqual({ status: 200, body: { ok: true, ignored: true } })
+    expect(verifyCallsFor(TARGET_B)).toBe(1)
+
+    // Positive control: B's own mention is handed off by the same target.
+    const control = await deliverHuman(TARGET_B, 'message', `${mention(BOT_B_USER_ID)} hi`, nextTs())
+    expect(control).toEqual({ status: 200, body: { ok: true } })
+    const handoffs = await waitForHandoffs(channelReader, 1)
+    expect(handoffs).toHaveLength(1)
+    expect(handoffs[0]!.host).toBe(TARGET_B.hostRef)
+    expect(handoffs[0]!.body.content).toBe('hi')
+  })
+
+  it('a leading human mention is not addressed to the bot', async () => {
+    const ts = nextTs()
+    const text = `${mention(HUMAN_USER_ID)} ${mention(BOT_A_USER_ID)} hi`
+    const message = await deliverHuman(TARGET_A, 'message', text, ts)
+    expect(message).toEqual({ status: 200, body: { ok: true, ignored: true } })
+
+    // The app_mention of the same text carries it, with nothing removed.
+    const appMention = await deliverHuman(TARGET_A, 'app_mention', text, ts)
+    expect(appMention).toEqual({ status: 200, body: { ok: true } })
+    const handoffs = await waitForHandoffs(channelReader, 1)
+    expect(handoffs).toHaveLength(1)
+    expect(handoffs[0]!.body.content).toBe(text)
+    expect(verifyCallsFor(TARGET_A)).toBe(2)
+  })
+
+  it.each([
+    ['message first', 'message', 'app_mention'],
+    ['app_mention first', 'app_mention', 'message'],
+  ] as const)(
+    'message and app_mention of one event at one target (%s)',
+    async (_name, firstType, secondType) => {
+      const ts = nextTs()
+      const text = `${mention(BOT_A_USER_ID)} hi`
+      const first = await deliverHuman(TARGET_A, firstType, text, ts)
+      const second = await deliverHuman(TARGET_A, secondType, text, ts)
+
+      expect(first).toEqual({ status: 200, body: { ok: true } })
+      expect(second).toEqual({ status: 200, body: { ok: true, ignored: true } })
+      const handoffs = await waitForHandoffs(channelReader, 1)
+      expect(handoffs).toHaveLength(1)
+      expect(handoffs[0]!.body.content).toBe('hi')
+      expect(verifyCallsFor(TARGET_A)).toBe(2)
+    }
+  )
+
+  it('a message that mentions two bots', async () => {
+    const ts = nextTs()
+    const text = `${mention(BOT_A_USER_ID)} ${mention(BOT_B_USER_ID)} hi`
+    const results = [
+      await deliverHuman(TARGET_A, 'message', text, ts),
+      await deliverHuman(TARGET_B, 'message', text, ts),
+      await deliverHuman(TARGET_A, 'app_mention', text, ts),
+      await deliverHuman(TARGET_B, 'app_mention', text, ts),
+    ]
+
+    expect(results).toEqual([
+      { status: 200, body: { ok: true } },
+      { status: 200, body: { ok: true, ignored: true } },
+      { status: 200, body: { ok: true, ignored: true } },
+      { status: 200, body: { ok: true } },
+    ])
+    await waitForHandoffs(channelReader, 2)
+    expect(channelReader.handoffs).toHaveLength(2)
+    expect(handoffsTo(TARGET_A).map(handoff => handoff.body.content)).toEqual([
+      `${mention(BOT_B_USER_ID)} hi`,
+    ])
+    expect(handoffsTo(TARGET_B).map(handoff => handoff.body.content)).toEqual([text])
+  })
+
+  it('a flag-false target answers a message that mentions another bot', async () => {
+    const text = `${mention(BOT_B_USER_ID)} hi`
+    const response = await deliverHuman(TARGET_A_OPEN, 'message', text, nextTs())
+
+    expect(response).toEqual({ status: 200, body: { ok: true } })
+    const handoffs = await waitForHandoffs(channelReader, 1)
+    expect(handoffs).toHaveLength(1)
+    expect(handoffs[0]!.host).toBe(TARGET_A_OPEN.hostRef)
+    expect(handoffs[0]!.body.content).toBe(text)
+  })
+
+  it('verify with another bot\'s mention is not an enrolment', async () => {
+    const ignored = await deliverHuman(
+      TARGET_A,
+      'message',
+      `${mention(BOT_B_USER_ID)} verify 123456`,
+      nextTs()
+    )
+    expect(ignored).toEqual({ status: 200, body: { ok: true, ignored: true } })
+    expect(verifyCallsFor(TARGET_A)).toBe(1)
+
+    const enrolled = await deliverHuman(
+      TARGET_A,
+      'message',
+      `${mention(BOT_A_USER_ID)} verify 123456`,
+      nextTs()
+    )
+    expect(enrolled).toEqual({ status: 200, body: { ok: true } })
+    const handoffs = await waitForHandoffs(channelReader, 1)
+    expect(handoffs).toHaveLength(1)
+    expect(handoffs[0]!.body).toMatchObject({
+      kind: 'slack.enrollment',
+      nonce: '123456',
+      providerChannelId: SLACK_CHANNEL_ID,
+    })
+  })
+
+  it('a retry to the same target is ignored', async () => {
+    const payload = slackHumanEvent({
+      eventType: 'message',
+      text: `${mention(BOT_A_USER_ID)} hi`,
+      ts: nextTs(),
+    })
+    const first = await deliverSlack(TARGET_A, payload)
+    const retry = await deliverSlack(TARGET_A, payload)
+
+    expect(first).toEqual({ status: 200, body: { ok: true } })
+    expect(retry).toEqual({ status: 200, body: { ok: true, ignored: true } })
+    const handoffs = await waitForHandoffs(channelReader, 1)
+    expect(handoffs).toHaveLength(1)
+    expect(verifyCallsFor(TARGET_A)).toBe(2)
+  })
+
+  it('a button click is not treated as an unhandled event', async () => {
+    const payload = {
+      type: 'block_actions',
+      trigger_id: 'trigger-tool-wire-1',
+      user: { id: HUMAN_USER_ID },
+      team: { id: SLACK_TEAM_ID },
+      channel: { id: SLACK_CHANNEL_ID },
+      message: { ts: '1800000000.000200' },
+      actions: [{ value: 'tool:a:abcdefghijklmnop' }],
+    }
+    const response = await postWebhook(
+      cfg,
+      'slack',
+      new URLSearchParams({ payload: JSON.stringify(payload) }).toString(),
+      {
+        'content-type': 'application/x-www-form-urlencoded',
+        'x-slack-request-timestamp': `${Math.floor(Date.now() / 1000)}`,
+        'x-slack-signature': 'v0=fake-signature',
+      },
+      TARGET_A.targetId
+    )
+
+    expect(response).toEqual({ status: 200, body: { ok: true } })
+    const handoffs = await waitForHandoffs(channelReader, 1)
+    expect(handoffs).toHaveLength(1)
+    expect(handoffs[0]!.body).toMatchObject({
+      kind: 'slack.message',
+      content: 'tool:a:abcdefghijklmnop',
+    })
+  })
+
+  it.each([
+    ['url_verification', { type: 'url_verification', challenge: 'challenge-fixture' }, 'json'],
+    [
+      'block_actions',
+      {
+        type: 'block_actions',
+        trigger_id: 'trigger-tool-wire-2',
+        user: { id: HUMAN_USER_ID },
+        team: { id: SLACK_TEAM_ID },
+        channel: { id: SLACK_CHANNEL_ID },
+        message: { ts: '1800000000.000300' },
+        actions: [{ value: 'tool:a:abcdefghijklmnop' }],
+      },
+      'form',
+    ],
+  ] as const)(
+    'a challenge and a click fail loudly when the identity cannot be read (%s)',
+    async (_name, payload, encoding) => {
+      const NO_TOKEN = { ...TARGET_A, targetId: 'slack:bot-no-token' }
+      controlApi.setSlackVerifyResponse(NO_TOKEN.targetId, {
+        status: 409,
+        body: { error: 'slack_bot_token_missing' },
+      })
+      const post = (target: FakeSlackTarget) =>
+        postWebhook(
+          cfg,
+          'slack',
+          encoding === 'form'
+            ? new URLSearchParams({ payload: JSON.stringify(payload) }).toString()
+            : JSON.stringify(payload),
+          {
+            ...(encoding === 'form' ? { 'content-type': 'application/x-www-form-urlencoded' } : {}),
+            'x-slack-request-timestamp': `${Math.floor(Date.now() / 1000)}`,
+            'x-slack-signature': 'v0=fake-signature',
+          },
+          target.targetId
+        )
+
+      expect(await post(TARGET_NO_ID)).toEqual({
+        status: 502,
+        body: { error: 'slack_bot_user_id_missing' },
+      })
+      expect(await post(NO_TOKEN)).toEqual({
+        status: 409,
+        body: { error: 'slack_bot_token_missing' },
+      })
+      expect(verifyCallsFor(TARGET_NO_ID)).toBe(1)
+      expect(verifyCallsFor(NO_TOKEN)).toBe(1)
+      await new Promise(resolve => setTimeout(resolve, 30))
+      expect(channelReader.handoffs).toHaveLength(0)
+    }
+  )
 })
