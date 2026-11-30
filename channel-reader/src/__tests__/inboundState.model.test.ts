@@ -32,7 +32,10 @@ import fc from 'fast-check'
 import type { SlackMessageHandoff } from '../handoffServer'
 import { ChannelReader, type ChannelReaderOptions } from '../main'
 import type { SuspendedEventData } from '../progressClient'
+import { type TerminalEventData, createProgressStream } from '../progressClient'
 import type { MessageResponse } from '../rpcClient'
+import { TaskResultHttpError } from '../rpcClient'
+import { TASK_NO_LONGER_AVAILABLE_TEXT } from '../sendErrorText'
 import type { ChannelAdapter, Message, ProviderAttachmentDescriptorV1 } from '../types'
 
 const streams = vi.hoisted(() => ({
@@ -1107,5 +1110,744 @@ describe('channel-reader inbound state model (X301, X302, X305, X306, X724)', ()
     expect(witnesses.telegramCyclesWithPendingTransfer).toBeGreaterThan(0)
     expect(witnesses.decisionsInsideWaitingPoll).toBeGreaterThan(0)
     expect(witnesses.waitingPolls).toBeGreaterThan(0)
+  }, 300_000)
+})
+
+/*
+ * D22-T8 (LB-14; spec C6 revision 13): the final outcomes of one Slack task
+ * across every await of its flow. `fc.scheduler()` wraps `getTaskResult` (gaps
+ * G-a, G-b), `adapter.editMessage` (G-c, G-d) and the decision RPCs (G-e), so
+ * the poll flight, an `onTerminal` joining it, `onSuspended`'s fetch, the X715
+ * and X716 edits and a decision land in every order. The Host answers a read
+ * with the state it has when the read is issued, drawn per run from
+ * `completed` with a response, `approval_identity_revoked`, `cancelled`,
+ * `waiting_approval`, `pending`, 404 and 500; a final answer is sticky.
+ *
+ * The reference model is replayed at rest from one sequence log of reads,
+ * stream events, decision RPCs and edit invocations. Every text names its
+ * cause: a response carries its read number, a Host prompt its read number, a
+ * fallback prompt its suspended event (the tool name). Edits are logged when
+ * the adapter is invoked; the status edit queue is FIFO, so invocation order
+ * is the order in which `editStatus` was called.
+ *
+ * Runs that meet a row handed to Stage 1 PR2 are recorded as excluded from
+ * S726 only: R794 (a decision ack invoked after a final text: the decision RPC
+ * resolved after the final edit was queued, the spec's detection rule), R802
+ * (T-GONE after an answer or error text), R803 (a prompt after a final text,
+ * read before it) and R807 (two answer or error texts). R804 and R805 need no
+ * exclusion: both orders end on a final text. S727, S728, S730, S731 and S743
+ * hold on every run.
+ */
+
+type D22Answer = 'completed' | 'revoked' | 'cancelled' | 'waiting' | 'pending' | 'gone' | 'error500'
+type D22HostFinal = 'completed' | 'revoked' | 'cancelled' | 'gone' | 'failed'
+type D22TerminalStatus = Extract<TerminalEventData['status'], 'completed' | 'failed' | 'cancelled'>
+
+const D22_SENDER = 'UD0'
+const D22_ACKS: ReadonlySet<string> = new Set([
+  'Approved. Processing...',
+  'Denied. The tool will not be executed.',
+])
+const D22_FAILED_ERROR = {
+  code: 'task_failed',
+  message: 'Failed',
+  retryable: false,
+  provider: 'mcp-host',
+}
+
+interface D22Read {
+  n: number
+  kind: 'poll' | 'suspended'
+  /** The suspended event whose callback issued the read. */
+  event?: number
+  answer: D22Answer | 'failed'
+  issuedSeq: number
+  resolvedSeq?: number
+}
+
+interface D22Decision {
+  command: '/approve' | '/deny'
+  issuedSeq: number
+  resolvedSeq?: number
+}
+
+interface D22World {
+  reader: ChannelReader
+  s: fc.Scheduler
+  seq: number
+  taskId: string
+  answers: D22Answer[]
+  nextAnswer: number
+  hostFinal: D22HostFinal | null
+  endAll: boolean
+  reads: D22Read[]
+  edits: Array<{ text: string; seq: number }>
+  decisions: D22Decision[]
+  decisionInFlight: boolean
+  suspendedEvents: number
+  suspendedCallFor: number | null
+  terminal: { status: D22TerminalStatus; seq: number } | null
+  callbackRejections: number
+  fifoWorkerErrors: number
+  commandsRun: number
+}
+
+interface D22Model {
+  clockMs: number
+  terminalFired: boolean
+}
+
+type D22Exclusion = 'R794' | 'R802' | 'R803' | 'R807'
+
+/** Aggregate liveness witnesses of D22-T8, separate from LB-11's. */
+const d22Witnesses = {
+  runs: 0,
+  nonExcludedRuns: 0,
+  commandsRun: 0,
+  finalEdits: 0,
+  terminalsFired: 0,
+  decisionsResolved: 0,
+  cancelledReadsAfterFinal: 0,
+  goneReadsAfterFinal: 0,
+  heldFinalsAtSuspended: 0,
+  goneAtSuspended: 0,
+  staleWaitingReadsAcrossDecision: 0,
+}
+/** Runs recorded as excluded from S726 (rows handed to Stage 1 PR2). */
+const d22Excluded: Record<D22Exclusion, number> = { R794: 0, R802: 0, R803: 0, R807: 0 }
+
+function buildD22World(s: fc.Scheduler, answers: D22Answer[]): D22World {
+  const w = {} as D22World
+  Object.assign(w, {
+    s,
+    seq: 0,
+    taskId: '',
+    answers,
+    nextAnswer: 0,
+    hostFinal: null,
+    endAll: false,
+    reads: [],
+    edits: [],
+    decisions: [],
+    decisionInFlight: false,
+    suspendedEvents: 0,
+    suspendedCallFor: null,
+    terminal: null,
+    callbackRejections: 0,
+    fifoWorkerErrors: 0,
+    commandsRun: 0,
+  } satisfies Omit<D22World, 'reader'>)
+
+  const scheduled = <T>(label: string, produce: () => T): Promise<T> =>
+    s.schedule(Promise.resolve(label), label).then(() => produce())
+
+  // The Host's state when a read is issued; a final answer is sticky.
+  const hostAnswer = (): D22Answer | 'failed' => {
+    if (w.hostFinal !== null) return w.hostFinal
+    if (w.endAll) {
+      w.hostFinal = 'completed'
+      return 'completed'
+    }
+    const drawn: D22Answer = w.nextAnswer < w.answers.length ? w.answers[w.nextAnswer] : 'pending'
+    w.nextAnswer += 1
+    if (drawn === 'completed' || drawn === 'revoked' || drawn === 'cancelled' || drawn === 'gone') {
+      w.hostFinal = drawn
+    }
+    return drawn
+  }
+
+  const respond = (read: D22Read): MessageResponse => {
+    switch (read.answer) {
+      case 'completed':
+        return {
+          success: true,
+          status: 'completed',
+          response: `answer ${read.n}`,
+        } as MessageResponse
+      case 'revoked':
+        return {
+          success: false,
+          status: 'completed',
+          error: {
+            code: 'approval_identity_revoked',
+            message: `Revoked ${read.n}`,
+            retryable: false,
+            provider: 'mcp-host',
+          },
+        } as MessageResponse
+      case 'failed':
+        return { success: false, status: 'failed', error: D22_FAILED_ERROR } as MessageResponse
+      case 'cancelled':
+        return { success: false, status: 'cancelled' } as MessageResponse
+      case 'waiting':
+        return {
+          success: true,
+          status: 'waiting_approval',
+          approval: {
+            taskId: w.taskId,
+            requestId: `req-${w.taskId}`,
+            userId: 'approver',
+            notification: `Approval needed (read ${read.n}).`,
+          },
+        } as MessageResponse
+      case 'pending':
+        return { success: true, status: 'pending', taskId: w.taskId } as MessageResponse
+      case 'gone':
+        throw new TaskResultHttpError(404, 'task not found')
+      case 'error500':
+        throw new TaskResultHttpError(500, 'host error')
+    }
+  }
+
+  const slackAdapter: ChannelAdapter = {
+    channelType: 'slack',
+    connect: vi.fn(async () => undefined),
+    disconnect: vi.fn(async () => undefined),
+    fetchMessages: vi.fn(async () => []),
+    sendMessage: vi.fn(async () => 'slack-status-ts'),
+    editMessage: vi.fn((_channelId: string, _messageId: string, content: string) => {
+      w.seq += 1
+      w.edits.push({ text: content, seq: w.seq })
+      return scheduled(`edit ${w.seq}`, () => undefined)
+    }),
+    sendEphemeral: vi.fn(async () => undefined),
+  }
+
+  const decision = (command: D22Decision['command']) =>
+    vi.fn(async () => {
+      w.seq += 1
+      const entry: D22Decision = { command, issuedSeq: w.seq }
+      w.decisions.push(entry)
+      return scheduled(`decision ${command}`, () => {
+        w.seq += 1
+        entry.resolvedSeq = w.seq
+        w.decisionInFlight = false
+        return { success: true }
+      })
+    })
+
+  const rpc = {
+    healthCheck: vi.fn(async () => true),
+    sendMessage: vi.fn(
+      async (msg: Message): Promise<MessageResponse> => ({
+        success: true,
+        status: 'pending',
+        taskId: `task-${msg.messageId}`,
+      })
+    ),
+    getBaseUrl: vi.fn(() => 'http://mcp-host.test'),
+    getTaskResult: vi.fn(async () => {
+      w.seq += 1
+      const event = w.suspendedCallFor
+      const read: D22Read = {
+        n: w.reads.length,
+        kind: event === null ? 'poll' : 'suspended',
+        ...(event === null ? {} : { event }),
+        answer: hostAnswer(),
+        issuedSeq: w.seq,
+      }
+      w.reads.push(read)
+      return scheduled(`getTaskResult ${read.n}`, () => {
+        w.seq += 1
+        read.resolvedSeq = w.seq
+        return respond(read)
+      })
+    }),
+    sendApproval: decision('/approve'),
+    sendDenial: decision('/deny'),
+    sendWorkflowApprovalDecision: vi.fn(async () => ({ success: true })),
+    resolveWorkflowApproval: vi.fn(async () => null),
+    fetchDeliveries: vi.fn(async () => []),
+    acknowledge: vi.fn(async () => undefined),
+    fail: vi.fn(async () => undefined),
+    getCronResults: vi.fn(async () => []),
+    acknowledgeCronResult: vi.fn(async () => undefined),
+    authorizeProviderMessage: vi.fn(async () => ({ authorized: true as const })),
+  } as unknown as NonNullable<ChannelReaderOptions['rpcClient']>
+
+  w.reader = new ChannelReader({
+    rpcClient: rpc,
+    notificationDeliveryClient: null,
+    adapters: new Map<string, ChannelAdapter>([['slack', slackAdapter]]),
+    channels: [],
+  } as unknown as ChannelReaderOptions)
+  return w
+}
+
+/** The progress stream opened for a task: its callbacks and its handle. */
+function d22Stream(taskId: string) {
+  const mocked = vi.mocked(createProgressStream)
+  for (let i = mocked.mock.calls.length - 1; i >= 0; i -= 1) {
+    if (mocked.mock.calls[i][0].taskId === taskId) {
+      return { options: mocked.mock.calls[i][0], handle: mocked.mock.results[i].value }
+    }
+  }
+  return null
+}
+
+/** `progressClient.ts` delivers no event once the reader closed the stream. */
+function d22OpenStream(w: D22World) {
+  const stream = d22Stream(w.taskId)
+  if (!stream) throw new Error(`no progress stream for ${w.taskId}`)
+  return vi.mocked(stream.handle.close).mock.calls.length > 0 ? null : stream.options
+}
+
+async function startD22Task(w: D22World, run: number): Promise<void> {
+  const ts = `1764900000.${String(run).padStart(6, '0')}`
+  w.taskId = `task-${ts}`
+  expect(
+    await w.reader.handleSlackHandoff(
+      textHandoff(D22_SENDER, ts, 'tool: send the report', `d22-start-${ts}`)
+    )
+  ).toEqual({ ok: true })
+  for (let i = 0; i < 20 && d22Stream(w.taskId) === null; i += 1) await flushMicrotasks()
+  if (d22Stream(w.taskId) === null) throw new Error(`the task ${w.taskId} opened no stream`)
+}
+
+type D22Cmd = fc.AsyncCommand<D22Model, D22World>
+
+/** The clock moves: the result poll's 2 s or 30 s wait ends and it reads. */
+class D22PollTickCmd implements D22Cmd {
+  constructor(readonly ms: number) {}
+  check(m: Readonly<D22Model>) {
+    return m.clockMs + this.ms <= MAX_MODEL_CLOCK_MS
+  }
+  async run(m: D22Model, w: D22World) {
+    w.commandsRun += 1
+    m.clockMs += this.ms
+    await flushMicrotasks()
+    await vi.advanceTimersByTimeAsync(this.ms)
+    await flushMicrotasks()
+  }
+  toString() {
+    return `PollTick(${this.ms})`
+  }
+}
+
+/** The SSE `suspended` event, called without `await` as `progressClient.ts` does. */
+class D22SuspendedCmd implements D22Cmd {
+  check(m: Readonly<D22Model>) {
+    return !m.terminalFired
+  }
+  async run(_m: D22Model, w: D22World) {
+    w.commandsRun += 1
+    const options = d22OpenStream(w)
+    if (!options) return
+    w.suspendedEvents += 1
+    const event = w.suspendedEvents
+    w.suspendedCallFor = event
+    const done = Promise.resolve(
+      options.onSuspended({
+        taskId: w.taskId,
+        requestId: `req-${w.taskId}`,
+        toolName: `tool_${event}`,
+        displayName: `Tool ${event}`,
+      })
+    )
+    w.suspendedCallFor = null
+    done.catch(() => {
+      w.callbackRejections += 1
+    })
+    await flushMicrotasks()
+  }
+  toString() {
+    return 'Suspended()'
+  }
+}
+
+/**
+ * The SSE `terminal` event, at most once per stream. Its status agrees with the
+ * Host: the identity revocation and a gone task end the stream as `cancelled`.
+ */
+class D22TerminalCmd implements D22Cmd {
+  constructor(readonly status: D22TerminalStatus) {}
+  check(m: Readonly<D22Model>) {
+    return !m.terminalFired
+  }
+  async run(m: D22Model, w: D22World) {
+    w.commandsRun += 1
+    m.terminalFired = true
+    const options = d22OpenStream(w)
+    if (!options) return
+    const compatible =
+      w.hostFinal === null ||
+      (this.status === 'completed' && w.hostFinal === 'completed') ||
+      (this.status === 'failed' && w.hostFinal === 'failed') ||
+      (this.status === 'cancelled' &&
+        (w.hostFinal === 'cancelled' || w.hostFinal === 'revoked' || w.hostFinal === 'gone'))
+    if (!compatible) return
+    if (w.hostFinal === null) w.hostFinal = this.status
+    w.seq += 1
+    w.terminal = { status: this.status, seq: w.seq }
+    const done = Promise.resolve(
+      options.onTerminal({
+        taskId: w.taskId,
+        status: this.status,
+        ...(this.status === 'failed' ? { error: D22_FAILED_ERROR } : {}),
+      })
+    )
+    done.catch(() => {
+      w.callbackRejections += 1
+    })
+    await flushMicrotasks()
+  }
+  toString() {
+    return `Terminal(${this.status})`
+  }
+}
+
+/** `/approve` or `/deny` through `handleApprovalCommand`, on a task whose prompt is shown. */
+class D22DecideCmd implements D22Cmd {
+  constructor(readonly command: D22Decision['command']) {}
+  check() {
+    return true
+  }
+  async run(_m: D22Model, w: D22World) {
+    w.commandsRun += 1
+    const pending = (w.reader as unknown as { pendingApprovals: Map<string, { taskId: string }> })
+      .pendingApprovals
+    const shown = [...pending.values()].some(entry => entry.taskId === w.taskId)
+    if (!shown || w.decisionInFlight) return
+    w.decisionInFlight = true
+    w.seq += 1
+    const ts = `1764950000.${String(w.seq).padStart(6, '0')}`
+    expect(
+      await w.reader.handleSlackHandoff(
+        textHandoff(D22_SENDER, ts, this.command, `d22-decide-${ts}`)
+      )
+    ).toEqual({ ok: true })
+    await flushMicrotasks()
+  }
+  toString() {
+    return `Decide(${this.command})`
+  }
+}
+
+class D22StepCmd implements D22Cmd {
+  constructor(readonly count: number) {}
+  check() {
+    return true
+  }
+  async run(_m: D22Model, w: D22World) {
+    w.commandsRun += 1
+    for (let i = 0; i < this.count && w.s.count() > 0; i += 1) {
+      await w.s.waitOne()
+      await flushMicrotasks()
+    }
+  }
+  toString() {
+    return `Step(${this.count})`
+  }
+}
+
+const d22CommandArb: fc.Arbitrary<D22Cmd> = fc.oneof(
+  { arbitrary: fc.constantFrom(2_000, 30_000).map(ms => new D22PollTickCmd(ms)), weight: 5 },
+  { arbitrary: fc.constant(null).map(() => new D22SuspendedCmd()), weight: 3 },
+  {
+    arbitrary: fc
+      .constantFrom<D22TerminalStatus>('completed', 'failed', 'cancelled')
+      .map(status => new D22TerminalCmd(status)),
+    weight: 2,
+  },
+  {
+    arbitrary: fc
+      .constantFrom('/approve' as const, '/deny' as const)
+      .map(command => new D22DecideCmd(command)),
+    weight: 4,
+  },
+  { arbitrary: fc.integer({ min: 1, max: 4 }).map(n => new D22StepCmd(n)), weight: 6 }
+)
+
+const d22AnswersArb: fc.Arbitrary<D22Answer[]> = fc.array(
+  fc.oneof(
+    { arbitrary: fc.constant<D22Answer>('waiting'), weight: 4 },
+    { arbitrary: fc.constant<D22Answer>('pending'), weight: 3 },
+    { arbitrary: fc.constant<D22Answer>('completed'), weight: 2 },
+    { arbitrary: fc.constant<D22Answer>('revoked'), weight: 1 },
+    { arbitrary: fc.constant<D22Answer>('cancelled'), weight: 2 },
+    { arbitrary: fc.constant<D22Answer>('gone'), weight: 2 },
+    { arbitrary: fc.constant<D22Answer>('error500'), weight: 1 }
+  ),
+  { minLength: 1, maxLength: 6 }
+)
+
+/** Release every scheduled promise and fire every timer; the Host then completes. */
+async function drainD22ToRest(w: D22World): Promise<void> {
+  w.endAll = true
+  for (let i = 0; i < 5_000; i += 1) {
+    await flushMicrotasks()
+    if (w.s.count() > 0) {
+      await w.s.waitOne()
+      continue
+    }
+    if (vi.getTimerCount() > 0) {
+      await vi.advanceTimersToNextTimerAsync()
+      continue
+    }
+    return
+  }
+  throw new Error('the reader did not come to rest within 5000 steps')
+}
+
+type D22Edit =
+  | { kind: 'final'; cause: 'answer' | 'error' | 'cancelled' | 'gone'; read?: number }
+  | { kind: 'prompt'; read?: number; event?: number }
+  | { kind: 'ack' }
+  | { kind: 'other' }
+type D22LoggedEdit = { text: string; seq: number } & D22Edit
+
+function classifyD22Edit(text: string): D22Edit {
+  let match = /^answer (\d+)$/.exec(text)
+  if (match) return { kind: 'final', cause: 'answer', read: Number(match[1]) }
+  match = /^Error: Revoked (\d+)$/.exec(text)
+  if (match) return { kind: 'final', cause: 'error', read: Number(match[1]) }
+  if (text === `Error: ${D22_FAILED_ERROR.message}`) return { kind: 'final', cause: 'error' }
+  if (text === 'Request cancelled.') return { kind: 'final', cause: 'cancelled' }
+  if (text === TASK_NO_LONGER_AVAILABLE_TEXT) return { kind: 'final', cause: 'gone' }
+  match = /Approval needed \(read (\d+)\)/.exec(text)
+  if (match) return { kind: 'prompt', read: Number(match[1]) }
+  match = /`tool_(\d+)` requires approval/.exec(text)
+  if (match) return { kind: 'prompt', event: Number(match[1]) }
+  if (D22_ACKS.has(text)) return { kind: 'ack' }
+  return { kind: 'other' }
+}
+
+function checkD22AtRest(w: D22World): Set<D22Exclusion> {
+  expect(w.s.count()).toBe(0)
+  expect(vi.getTimerCount()).toBe(0)
+  expect(w.fifoWorkerErrors).toBe(0)
+  // S730: neither stream callback rejects.
+  expect(w.callbackRejections).toBe(0)
+
+  const edits: D22LoggedEdit[] = w.edits.map(edit => ({ ...edit, ...classifyD22Edit(edit.text) }))
+  const finals = edits.filter(
+    (edit): edit is D22LoggedEdit & { kind: 'final' } => edit.kind === 'final'
+  ) as Array<{ text: string; seq: number } & Extract<D22Edit, { kind: 'final' }>>
+  const prompts = edits.filter(edit => edit.kind === 'prompt') as Array<
+    { text: string; seq: number } & Extract<D22Edit, { kind: 'prompt' }>
+  >
+  const resolvedBefore = (read: D22Read | undefined, seq: number) =>
+    read?.resolvedSeq !== undefined && read.resolvedSeq < seq
+  const readOfPrompt = (prompt: { read?: number; event?: number }) =>
+    prompt.read !== undefined ? w.reads[prompt.read] : w.reads.find(r => r.event === prompt.event)
+
+  // Every final text has its cause earlier in the log: the read that answered
+  // it, or the stream's terminal event. T-GONE needs a 403/404 (X716).
+  for (const edit of finals) {
+    const terminalBefore = (status: D22TerminalStatus) =>
+      w.terminal?.status === status && w.terminal.seq < edit.seq
+    const someRead = (answer: D22Read['answer']) =>
+      w.reads.some(r => r.answer === answer && resolvedBefore(r, edit.seq))
+    let caused: boolean
+    if (edit.cause === 'answer') {
+      const read = w.reads[edit.read!]
+      caused = read?.answer === 'completed' && resolvedBefore(read, edit.seq)
+    } else if (edit.cause === 'error') {
+      caused =
+        edit.read !== undefined
+          ? w.reads[edit.read]?.answer === 'revoked' && resolvedBefore(w.reads[edit.read], edit.seq)
+          : terminalBefore('failed') || someRead('failed')
+    } else if (edit.cause === 'cancelled') {
+      caused = terminalBefore('cancelled') || someRead('cancelled')
+    } else {
+      caused = someRead('gone')
+    }
+    expect({ edit: edit.text, seq: edit.seq, caused }).toEqual({
+      edit: edit.text,
+      seq: edit.seq,
+      caused: true,
+    })
+  }
+
+  // S727: X715 and X716 add at most one final edit each, and none once a final
+  // outcome was set: 'Request cancelled.' and T-GONE set the token before their
+  // edit, so neither follows the other.
+  const ofCause = (cause: string) => finals.filter(edit => edit.cause === cause)
+  expect(ofCause('cancelled').length, 'S727: two cancelled edits').toBeLessThanOrEqual(1)
+  expect(ofCause('gone').length, 'S727: two T-GONE edits').toBeLessThanOrEqual(1)
+  const cancelledEdit = ofCause('cancelled')[0]
+  const goneEdit = ofCause('gone')[0]
+  expect(
+    { cancelled: cancelledEdit !== undefined, gone: goneEdit !== undefined },
+    'S727: a cancelled edit and a T-GONE edit on one task'
+  ).not.toEqual({ cancelled: true, gone: true })
+
+  // S728: a fallback prompt (the suspended tool name) only follows a transient
+  // read (`pending` or 500): a final answer or a 403/404 read by `onSuspended`
+  // shows no prompt.
+  for (const prompt of prompts.filter(p => p.event !== undefined)) {
+    const answer = readOfPrompt(prompt)?.answer
+    expect({ event: prompt.event, answer }).toEqual({
+      event: prompt.event,
+      answer: answer === 'error500' ? 'error500' : 'pending',
+    })
+  }
+
+  // S731: one read per `suspended` event; the poll and `onTerminal` share one
+  // flight, so their reads never overlap.
+  const suspendedReads = w.reads.filter(r => r.kind === 'suspended')
+  expect(new Set(suspendedReads.map(r => r.event)).size).toBe(suspendedReads.length)
+  expect(suspendedReads.length).toBeLessThanOrEqual(w.suspendedEvents)
+  const flightReads = w.reads.filter(r => r.kind === 'poll')
+  for (let i = 1; i < flightReads.length; i += 1) {
+    expect(
+      flightReads[i].issuedSeq,
+      `S731: read ${flightReads[i].n} issued while read ${flightReads[i - 1].n} was in flight`
+    ).toBeGreaterThan(flightReads[i - 1].resolvedSeq ?? Number.POSITIVE_INFINITY)
+  }
+
+  // S743 (X724): no prompt rendered after a decision from a read issued before
+  // it. The ack is queued right after the decision is recorded, so a prompt
+  // rendered after the decision is invoked after the ack.
+  for (const decision of w.decisions) {
+    expect(decision.resolvedSeq).toBeDefined()
+    const decidedAt = decision.resolvedSeq!
+    const ack = edits.find(edit => edit.kind === 'ack' && edit.seq > decidedAt)
+    expect({ decidedAt, ack: ack !== undefined }).toEqual({ decidedAt, ack: true })
+    const stale = prompts
+      .filter(prompt => prompt.seq > ack!.seq)
+      .filter(prompt => (readOfPrompt(prompt)?.issuedSeq ?? Number.POSITIVE_INFINITY) < decidedAt)
+      .map(prompt => prompt.text)
+    expect({ decidedAt, stale }).toEqual({ decidedAt, stale: [] })
+    d22Witnesses.staleWaitingReadsAcrossDecision += w.reads.filter(
+      r =>
+        r.answer === 'waiting' &&
+        r.issuedSeq < decidedAt &&
+        r.resolvedSeq !== undefined &&
+        r.resolvedSeq > decidedAt
+    ).length
+    d22Witnesses.decisionsResolved += 1
+  }
+
+  // Rows handed to Stage 1 PR2, detected from the log.
+  const excluded = new Set<D22Exclusion>()
+  const firstFinal = finals[0]
+  expect(firstFinal, 'S726: the run ended without a final text').toBeDefined()
+  const afterFinal = edits.filter(edit => edit.seq > firstFinal.seq)
+  if (afterFinal.some(edit => edit.kind === 'ack')) excluded.add('R794')
+  if (
+    goneEdit &&
+    finals.some(
+      edit => (edit.cause === 'answer' || edit.cause === 'error') && edit.seq < goneEdit.seq
+    )
+  ) {
+    excluded.add('R802')
+  }
+  for (const prompt of prompts.filter(p => p.seq > firstFinal.seq)) {
+    // R803: the prompt's read was issued before the final text; a read issued
+    // after it would be a defect, not the filed row.
+    const issuedSeq = readOfPrompt(prompt)?.issuedSeq ?? Number.POSITIVE_INFINITY
+    expect({ prompt: prompt.text, readBeforeFinal: issuedSeq < firstFinal.seq }).toEqual({
+      prompt: prompt.text,
+      readBeforeFinal: true,
+    })
+    excluded.add('R803')
+  }
+  if (finals.filter(edit => edit.cause === 'answer' || edit.cause === 'error').length > 1) {
+    excluded.add('R807')
+  }
+
+  // S726, outside the excluded rows: once a final text was edited, only final
+  // texts follow it, so the bubble ends on one. Which final text lands when two
+  // final outcomes race is not fixed (R804, R805: the stream's 'Request
+  // cancelled.' and the Host's identity error, in either order).
+  if (excluded.size === 0) {
+    expect({
+      notFinalAfterFinal: afterFinal.filter(e => e.kind !== 'final').map(e => e.text),
+    }).toEqual({
+      notFinalAfterFinal: [],
+    })
+    expect(edits[edits.length - 1].kind, 'S726: the last edit is not a final text').toBe('final')
+  }
+
+  for (const read of w.reads) {
+    if (read.resolvedSeq === undefined) continue
+    const finalBefore = finals.some(edit => edit.seq < read.resolvedSeq!)
+    if (finalBefore && read.answer === 'cancelled') d22Witnesses.cancelledReadsAfterFinal += 1
+    if (finalBefore && read.answer === 'gone') d22Witnesses.goneReadsAfterFinal += 1
+    if (read.kind === 'suspended' && read.answer === 'gone') d22Witnesses.goneAtSuspended += 1
+    if (
+      read.kind === 'suspended' &&
+      (read.answer === 'completed' || read.answer === 'revoked' || read.answer === 'cancelled')
+    ) {
+      d22Witnesses.heldFinalsAtSuspended += 1
+    }
+  }
+  d22Witnesses.finalEdits += finals.length
+  if (w.terminal) d22Witnesses.terminalsFired += 1
+  return excluded
+}
+
+describe('channel-reader final outcomes model (D22-T8: X715, X716, X717, X724)', () => {
+  beforeEach(() => {
+    vi.spyOn(console, 'log').mockImplementation(() => undefined)
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+  })
+
+  afterEach(() => {
+    vi.useRealTimers()
+    vi.restoreAllMocks()
+  })
+
+  it('keeps S726, S727, S728, S730, S731 and S743 at rest for any interleaving of reads, stream events, decisions and edits', async () => {
+    vi.useFakeTimers()
+    const seed = Number(process.env.INBOUND_MODEL_SEED ?? 20261640)
+    const numRuns = Number(process.env.INBOUND_MODEL_RUNS ?? 100)
+    let currentWorld: D22World | null = null
+    vi.spyOn(console, 'error').mockImplementation((...args: unknown[]) => {
+      if (
+        currentWorld &&
+        typeof args[0] === 'string' &&
+        args[0].includes('Unhandled error in conversation FIFO worker')
+      ) {
+        currentWorld.fifoWorkerErrors += 1
+      }
+    })
+    let run = 0
+
+    await fc.assert(
+      fc.asyncProperty(
+        fc.scheduler(),
+        d22AnswersArb,
+        fc.commands([d22CommandArb], { maxCommands: 30, size: 'max' }),
+        async (s, answers, cmds) => {
+          run += 1
+          const world = buildD22World(s, answers)
+          currentWorld = world
+          try {
+            await startD22Task(world, run)
+            const model: D22Model = { clockMs: 0, terminalFired: false }
+            await fc.asyncModelRun(() => ({ model, real: world }), cmds)
+            await drainD22ToRest(world)
+            const excluded = checkD22AtRest(world)
+            for (const row of excluded) d22Excluded[row] += 1
+            d22Witnesses.runs += 1
+            if (excluded.size === 0) d22Witnesses.nonExcludedRuns += 1
+            d22Witnesses.commandsRun += world.commandsRun
+          } finally {
+            vi.clearAllTimers()
+            currentWorld = null
+          }
+        }
+      ),
+      { numRuns, seed }
+    )
+
+    // Aggregate liveness witnesses and the runs recorded as excluded.
+    console.info(
+      `[inboundState.model D22-T8] seed=${seed} runs=${numRuns} witnesses=${JSON.stringify(
+        d22Witnesses
+      )} excluded=${JSON.stringify(d22Excluded)}`
+    )
+    expect(d22Witnesses.runs).toBeGreaterThanOrEqual(numRuns)
+    expect(d22Witnesses.nonExcludedRuns).toBeGreaterThan(0)
+    expect(d22Witnesses.finalEdits).toBeGreaterThan(0)
+    expect(d22Witnesses.terminalsFired).toBeGreaterThan(0)
+    expect(d22Witnesses.decisionsResolved).toBeGreaterThan(0)
+    expect(d22Witnesses.cancelledReadsAfterFinal).toBeGreaterThan(0)
+    expect(d22Witnesses.goneReadsAfterFinal).toBeGreaterThan(0)
+    expect(d22Witnesses.heldFinalsAtSuspended).toBeGreaterThan(0)
+    expect(d22Witnesses.goneAtSuspended).toBeGreaterThan(0)
+    expect(d22Witnesses.staleWaitingReadsAcrossDecision).toBeGreaterThan(0)
   }, 300_000)
 })
