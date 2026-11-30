@@ -163,8 +163,8 @@ function canMatchInside(p: ArgumentPredicate, base: string): boolean {
 }
 
 /**
- * What the rule set gives `file_read {path}` for each declared read, so a read
- * through another native tool is never looser than `file_read` itself.
+ * What the Host's `file_read` rules give each read a native tool declares
+ * (`Tool.fileReads`). A read the tool does not declare is not covered.
  *
  * - Each declared path P gets `file_read {path: P}`'s contributions, allow rules
  *   included, or the unmatched default when none matches.
@@ -173,8 +173,9 @@ function canMatchInside(p: ArgumentPredicate, base: string): boolean {
  * - A whole-workspace read takes every ask/deny `file_read` rule with a `/path`
  *   predicate, whatever its value: some file in the workspace may match it.
  *
- * Hooks are not consulted: they see the real tool call under its own name.
- * Empty when the Host has no rules.
+ * Hooks are not consulted: they see the real tool call under its own name, so
+ * a hook's `file_read` policy does not reach these reads. Empty when the Host
+ * has no rules.
  */
 export function evaluateDerivedFileReads(
   compiled: CompiledRules,
