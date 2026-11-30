@@ -298,8 +298,35 @@ function slackEventStartsWithMention(payload: unknown, botUserId: string): boole
   return text.length === ownMention.length || /\s/.test(text.charAt(ownMention.length))
 }
 
-function slackEventIsInlineApprovalCommand(payload: unknown): boolean {
-  const text = slackEventText(payload).trim().toLowerCase()
+const SLACK_APPROVAL_COMMAND_WITH_TARGET_RE =
+  /^[\\/](?:approve|deny)\s+([a-z0-9](?:[a-z0-9.-]*[a-z0-9])?)$/i
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+
+/**
+ * The text a command is read from: the event text with every mention of the
+ * target's own bot removed, whitespace runs collapsed and the ends trimmed. A
+ * mention of another id stays, so it never turns into a command here.
+ */
+function slackCommandText(payload: unknown, botUserId: string): string {
+  return slackEventText(payload)
+    .split(slackOwnMention(botUserId))
+    .join(' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+}
+
+/** True when the event text contains the target's own mention, in any position. */
+function slackEventMentionsTargetBot(payload: unknown, botUserId: string): boolean {
+  return slackEventText(payload).includes(slackOwnMention(botUserId))
+}
+
+/**
+ * The text approval commands channel-reader acts on, read from the command text:
+ * the six fixed commands, and `/approve <workflow>` or `/deny <workflow>` (with
+ * `\` in place of `/`) where the workflow name is neither `always` nor a UUID.
+ */
+export function slackEventIsInlineApprovalCommand(payload: unknown, botUserId: string): boolean {
+  const text = slackCommandText(payload, botUserId).toLowerCase()
   if (
     text === '/approve' ||
     text === '/approve always' ||
@@ -310,7 +337,8 @@ function slackEventIsInlineApprovalCommand(payload: unknown): boolean {
   ) {
     return true
   }
-  return /^[\\/](?:approve|deny)\s+[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$/i.test(text)
+  const target = SLACK_APPROVAL_COMMAND_WITH_TARGET_RE.exec(text)?.[1]
+  return !!target && target !== 'always' && !UUID_RE.test(target)
 }
 
 function slackCanUseEvent(
@@ -320,9 +348,17 @@ function slackCanUseEvent(
 ): boolean {
   if (!channelId) return false
   const eventType = slackEventType(payload)
+  // A text approval command is always handed off, whatever the flag and the
+  // conversation: channel-reader acts on a mentioned one and answers a bare one
+  // with a notice, so no command is dropped without a reply.
+  if (
+    (eventType === 'message' || eventType === 'app_mention') &&
+    slackEventIsInlineApprovalCommand(payload, target.botUserId)
+  ) {
+    return true
+  }
   if (!target.replyOnlyWhenMentioned) return eventType === 'message'
   if (channelId.startsWith('D')) return eventType === 'message' || eventType === 'app_mention'
-  if (eventType === 'message' && slackEventIsInlineApprovalCommand(payload)) return true
   if (eventType === 'app_mention') return true
   return eventType === 'message' && slackEventStartsWithMention(payload, target.botUserId)
 }
@@ -346,7 +382,7 @@ function slackMessageShouldStripAcceptedMention(
     !!channelId &&
     !channelId.startsWith('D') &&
     slackEventType(payload) === 'message' &&
-    !slackEventIsInlineApprovalCommand(payload) &&
+    !slackEventIsInlineApprovalCommand(payload, target.botUserId) &&
     slackEventStartsWithMention(payload, target.botUserId)
   )
 }
@@ -917,12 +953,15 @@ export function createServer(cfg = config): http.Server {
             writeJson(res, 200, { ok: true, ignored: true })
             return
           }
-          const handoffMessage = slackMessageShouldStripAcceptedMention(
-            auth.slackTarget,
-            payload,
-            message.providerChannelId
-          )
-            ? normalizeProviderMessage(medium, payload, {
+          const botUserId = auth.slackTarget.botUserId
+          const handoffMessage = slackEventIsInlineApprovalCommand(payload, botUserId)
+            ? { ...message, content: slackCommandText(payload, botUserId) }
+            : slackMessageShouldStripAcceptedMention(
+                  auth.slackTarget,
+                  payload,
+                  message.providerChannelId
+                )
+              ? normalizeProviderMessage(medium, payload, {
                 botUserId: auth.slackTarget.botUserId,
                 stripLeadingMention: true,
               })
@@ -936,7 +975,12 @@ export function createServer(cfg = config): http.Server {
             return
           }
           stage = 'background_message'
-          void handoffSlackMessageToChannelReader(cfg, auth.slackTarget, handoffMessage)
+          void handoffSlackMessageToChannelReader(
+            cfg,
+            auth.slackTarget,
+            handoffMessage,
+            slackEventMentionsTargetBot(payload, botUserId)
+          )
             .then(result => {
               if (!result.ok) {
                 log.warn('slack message handoff failed', {

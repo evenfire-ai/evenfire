@@ -894,7 +894,8 @@ describe('workflow approval request reader server', () => {
           providerChannelId: 'C123',
           providerEventId: 'slack:T123:C123:1710000000.000001',
           providerMessageTs: '1710000000.000001',
-        })
+        }),
+        true
       )
     })
   })
@@ -1114,7 +1115,8 @@ describe('workflow approval request reader server', () => {
           providerChannelId: 'C123',
           providerMessageTs: '1710000000.000002',
           threadTs: '1710000000.000001',
-        })
+        }),
+        false
       )
     })
   })
@@ -1169,7 +1171,8 @@ describe('workflow approval request reader server', () => {
           providerUserId: 'U123',
           providerChannelId: 'C123',
           providerEventId: 'slack:T123:C123:1710000000.000004',
-        })
+        }),
+        false
       )
     })
   })
@@ -1223,7 +1226,8 @@ describe('workflow approval request reader server', () => {
           content: '\\approve research-summary-workflow',
           providerChannelId: 'C123',
           providerEventId: 'slack:T123:C123:1710000000.000003',
-        })
+        }),
+        false
       )
     })
   })
@@ -1445,7 +1449,8 @@ describe('workflow approval request reader server', () => {
         expect.objectContaining({
           content: 'hello',
           providerEventId: 'slack:T123:C123:1710000999.000002',
-        })
+        }),
+        true
       )
     })
     const second = await postWebhook(
@@ -1515,7 +1520,8 @@ describe('workflow approval request reader server', () => {
           providerEventId: 'slack:T123:C123:1710000001.000001',
           providerMessageTs: '1710000001.000001',
           threadTs: null,
-        })
+        }),
+        true
       )
     })
   })
@@ -2307,6 +2313,7 @@ describe('Slack bot identity, mentions and per-target dedupe', () => {
     expect(handoffs[0]!.body).toMatchObject({
       kind: 'slack.message',
       content: 'hi',
+      mentionedTargetBot: true,
       providerTarget: {
         hostRef: TARGET_A.hostRef,
         communicationChannelNamespace: 'channels',
@@ -2469,6 +2476,7 @@ describe('Slack bot identity, mentions and per-target dedupe', () => {
     expect(handoffs[0]!.body).toMatchObject({
       kind: 'slack.message',
       content: 'tool:a:abcdefghijklmnop',
+      mentionedTargetBot: false,
     })
   })
 
@@ -2524,4 +2532,243 @@ describe('Slack bot identity, mentions and per-target dedupe', () => {
       expect(channelReader.handoffs).toHaveLength(0)
     }
   )
+
+  it('a mentioned command is handed off stripped in a channel, with the flag off, and in a DM', async () => {
+    const contexts: Array<{ name: string; target: FakeSlackTarget; channel: string }> = [
+      { name: 'channel, flag on', target: TARGET_A, channel: SLACK_CHANNEL_ID },
+      { name: 'channel, flag off', target: TARGET_A_OPEN, channel: SLACK_CHANNEL_ID },
+      { name: 'DM', target: TARGET_A, channel: SLACK_DM_CHANNEL_ID },
+    ]
+    let ran = 0
+    for (const context of contexts) {
+      const response = await deliverHuman(
+        context.target,
+        'message',
+        `${mention(BOT_A_USER_ID)} /approve`,
+        nextTs(),
+        context.channel
+      )
+      expect(response, context.name).toEqual({ status: 200, body: { ok: true } })
+      ran += 1
+    }
+    expect(ran).toBe(contexts.length)
+    const handoffs = await waitForHandoffs(channelReader, contexts.length)
+    expect(handoffs).toHaveLength(contexts.length)
+    for (const [index, context] of contexts.entries()) {
+      expect(handoffs[index]!.host, context.name).toBe(context.target.hostRef)
+      expect(handoffs[index]!.body, context.name).toMatchObject({
+        kind: 'slack.message',
+        content: '/approve',
+        mentionedTargetBot: true,
+        providerChannelId: context.channel,
+      })
+    }
+  })
+
+  it('a bare command is handed off unmentioned at every target', async () => {
+    const commands: Array<{ text: string; content: string }> = [
+      { text: '/approve', content: '/approve' },
+      { text: '/approve always', content: '/approve always' },
+      { text: '/deny', content: '/deny' },
+      { text: '\\approve', content: '\\approve' },
+      { text: '\\approve always', content: '\\approve always' },
+      { text: '\\deny', content: '\\deny' },
+      { text: '/APPROVE', content: '/APPROVE' },
+      { text: '  /deny  ', content: '/deny' },
+      { text: '/approve   always', content: '/approve always' },
+      { text: '/approve my-workflow', content: '/approve my-workflow' },
+    ]
+    let ran = 0
+    for (const command of commands) {
+      const ts = nextTs()
+      expect(await deliverHuman(TARGET_A, 'message', command.text, ts), command.text).toEqual({
+        status: 200,
+        body: { ok: true },
+      })
+      expect(await deliverHuman(TARGET_B, 'message', command.text, ts), command.text).toEqual({
+        status: 200,
+        body: { ok: true },
+      })
+      ran += 1
+    }
+    expect(ran).toBe(commands.length)
+    await waitForHandoffs(channelReader, commands.length * 2)
+    expect(channelReader.handoffs).toHaveLength(commands.length * 2)
+    for (const target of [TARGET_A, TARGET_B]) {
+      expect(
+        handoffsTo(target).map(handoff => [handoff.body.content, handoff.body.mentionedTargetBot])
+      ).toEqual(commands.map(command => [command.content, false]))
+    }
+  })
+
+  it('another bot\'s mention before a command', async () => {
+    const text = `${mention(BOT_B_USER_ID)} /approve`
+    const ignored = await deliverHuman(TARGET_A, 'message', text, nextTs())
+    expect(ignored).toEqual({ status: 200, body: { ok: true, ignored: true } })
+    expect(verifyCallsFor(TARGET_A)).toBe(1)
+
+    const flagOff = await deliverHuman(TARGET_A_OPEN, 'message', text, nextTs())
+    const dm = await deliverHuman(TARGET_A, 'message', text, nextTs(), SLACK_DM_CHANNEL_ID)
+    expect(flagOff).toEqual({ status: 200, body: { ok: true } })
+    expect(dm).toEqual({ status: 200, body: { ok: true } })
+    const handoffs = await waitForHandoffs(channelReader, 2)
+    expect(handoffs).toHaveLength(2)
+    expect(handoffs.map(handoff => [handoff.host, handoff.body.content, handoff.body.mentionedTargetBot])).toEqual([
+      [TARGET_A_OPEN.hostRef, text, false],
+      [TARGET_A.hostRef, text, false],
+    ])
+  })
+
+  it('the own mention counts in any position', async () => {
+    const rows: Array<{
+      name: string
+      text: string
+      deliveries: Array<{
+        target: FakeSlackTarget
+        eventType: SlackEventType
+        channel?: string
+        accepted: boolean
+      }>
+      expected: Array<{ host: string; content: string; mentionedTargetBot: boolean }>
+    }> = [
+      {
+        name: 'own mention after the command',
+        text: `/approve ${mention(BOT_A_USER_ID)}`,
+        deliveries: [
+          { target: TARGET_A, eventType: 'message', accepted: true },
+          { target: TARGET_A, eventType: 'app_mention', accepted: false },
+          { target: TARGET_B, eventType: 'message', accepted: false },
+        ],
+        expected: [{ host: TARGET_A.hostRef, content: '/approve', mentionedTargetBot: true }],
+      },
+      {
+        name: 'own mention between the command words',
+        text: `/approve ${mention(BOT_A_USER_ID)} always`,
+        deliveries: [{ target: TARGET_A, eventType: 'app_mention', accepted: true }],
+        expected: [{ host: TARGET_A.hostRef, content: '/approve always', mentionedTargetBot: true }],
+      },
+      {
+        name: 'own mention before a workflow name',
+        text: `/approve ${mention(BOT_A_USER_ID)} my-workflow`,
+        deliveries: [{ target: TARGET_A, eventType: 'message', accepted: true }],
+        expected: [
+          { host: TARGET_A.hostRef, content: '/approve my-workflow', mentionedTargetBot: true },
+        ],
+      },
+      {
+        name: 'own mention with extra whitespace',
+        text: `${mention(BOT_A_USER_ID)}  /deny `,
+        deliveries: [{ target: TARGET_A, eventType: 'message', accepted: true }],
+        expected: [{ host: TARGET_A.hostRef, content: '/deny', mentionedTargetBot: true }],
+      },
+      {
+        name: 'a command that mentions both bots',
+        text: `${mention(BOT_A_USER_ID)} ${mention(BOT_B_USER_ID)} /approve`,
+        deliveries: [
+          { target: TARGET_A, eventType: 'message', accepted: true },
+          { target: TARGET_B, eventType: 'message', accepted: false },
+          { target: TARGET_B, eventType: 'app_mention', accepted: true },
+        ],
+        expected: [
+          {
+            host: TARGET_A.hostRef,
+            content: `${mention(BOT_B_USER_ID)} /approve`,
+            mentionedTargetBot: true,
+          },
+          {
+            host: TARGET_B.hostRef,
+            content: `${mention(BOT_A_USER_ID)} ${mention(BOT_B_USER_ID)} /approve`,
+            mentionedTargetBot: true,
+          },
+        ],
+      },
+      {
+        name: 'the other bot mentioned after the command',
+        text: `/approve ${mention(BOT_B_USER_ID)}`,
+        deliveries: [
+          { target: TARGET_A, eventType: 'message', accepted: false },
+          { target: TARGET_B, eventType: 'message', accepted: true },
+        ],
+        expected: [{ host: TARGET_B.hostRef, content: '/approve', mentionedTargetBot: true }],
+      },
+      {
+        name: 'own mention after the command in a DM',
+        text: `/approve ${mention(BOT_A_USER_ID)}`,
+        deliveries: [
+          { target: TARGET_A, eventType: 'message', channel: SLACK_DM_CHANNEL_ID, accepted: true },
+        ],
+        expected: [{ host: TARGET_A.hostRef, content: '/approve', mentionedTargetBot: true }],
+      },
+    ]
+    let ran = 0
+    for (const row of rows) {
+      channelReader.handoffs.length = 0
+      controlApi.slackVerifyCalls.length = 0
+      const ts = nextTs()
+      for (const delivery of row.deliveries) {
+        const response = await deliverHuman(
+          delivery.target,
+          delivery.eventType,
+          row.text,
+          ts,
+          delivery.channel
+        )
+        expect(response, `${row.name}: ${delivery.target.targetId} ${delivery.eventType}`).toEqual(
+          delivery.accepted
+            ? { status: 200, body: { ok: true } }
+            : { status: 200, body: { ok: true, ignored: true } }
+        )
+      }
+      expect(controlApi.slackVerifyCalls, row.name).toHaveLength(row.deliveries.length)
+      await waitForHandoffs(channelReader, row.expected.length)
+      expect(
+        channelReader.handoffs.map(handoff => ({
+          host: handoff.host,
+          content: handoff.body.content,
+          mentionedTargetBot: handoff.body.mentionedTargetBot,
+        })),
+        row.name
+      ).toEqual(row.expected)
+      ran += 1
+    }
+    expect(ran).toBe(rows.length)
+  })
+
+  it('commands channel-reader does not act on are not approval commands', async () => {
+    const bare = ['/deny always', '\\deny always', '/approve 123e4567-e89b-12d3-a456-426614174000']
+    let bareRan = 0
+    for (const text of bare) {
+      const ts = nextTs()
+      for (const target of [TARGET_A, TARGET_B]) {
+        expect(await deliverHuman(target, 'message', text, ts), `${text} at ${target.targetId}`).toEqual({
+          status: 200,
+          body: { ok: true, ignored: true },
+        })
+      }
+      bareRan += 1
+    }
+    expect(bareRan).toBe(bare.length)
+    expect(controlApi.slackVerifyCalls).toHaveLength(bare.length * 2)
+
+    // Mentioned, they are chat wherever the gate accepts the message. The content
+    // loses the own mention only where a leading mention is stripped: an accepted
+    // channel message with the flag on.
+    const mentioned = `${mention(BOT_A_USER_ID)} /deny always`
+    const contexts: Array<{ name: string; target: FakeSlackTarget; channel: string; content: string }> = [
+      { name: 'channel, flag on', target: TARGET_A, channel: SLACK_CHANNEL_ID, content: '/deny always' },
+      { name: 'channel, flag off', target: TARGET_A_OPEN, channel: SLACK_CHANNEL_ID, content: mentioned },
+      { name: 'DM', target: TARGET_A, channel: SLACK_DM_CHANNEL_ID, content: mentioned },
+    ]
+    for (const context of contexts) {
+      expect(
+        await deliverHuman(context.target, 'message', mentioned, nextTs(), context.channel),
+        context.name
+      ).toEqual({ status: 200, body: { ok: true } })
+    }
+    const handoffs = await waitForHandoffs(channelReader, contexts.length)
+    expect(handoffs).toHaveLength(contexts.length)
+    expect(
+      handoffs.map(handoff => [handoff.host, handoff.body.content, handoff.body.mentionedTargetBot])
+    ).toEqual(contexts.map(context => [context.target.hostRef, context.content, true]))
+  })
 })
