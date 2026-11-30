@@ -1,10 +1,11 @@
 import { describe, expect, it, vi } from 'vitest'
 import { randomUUID } from 'node:crypto'
 import * as fs from 'node:fs/promises'
+import { createRequire } from 'node:module'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import { buildAttachmentFileReference, classifyBytes } from '@clerum/gfs-interaction-policy'
-import { parseCodexCompletionRequest } from '@clerum/llm-provider-attempt-contract'
+import { VISUAL_LIMITS, parseCodexCompletionRequest } from '@clerum/llm-provider-attempt-contract'
 import { createIncomingAdmission } from '../agent/incomingAdmission'
 import { AgentStateMachine } from '../agent/stateMachine'
 import { CHANNEL_RETAINED_PRIOR_IMAGE_PIXELS } from '../agent/taskExecutor'
@@ -44,6 +45,12 @@ import { SessionProcessor, resolveCanonicalSessionKey } from '../session'
 import { resolveVisualDeliveryLimits } from '../visualInput/deliveryLimits'
 import { projectGfsApproval } from '../visualInput/suspension'
 import { putTestBuffer } from './channelAttachmentTestHelpers'
+
+// Shared contract fixture: a PNG whose IHDR declares the given dimensions
+// (strict channel framing reads them from these bytes, as on ingest).
+const { declaredHeaderPng } = createRequire(__filename)(
+  '../../../packages/llm-provider-attempt-contract/testImageFixtures.cjs'
+) as { declaredHeaderPng: (width: number, height: number) => Buffer }
 
 const VISION_SUPPORTED: ImageInputResolver = () => ({
   capability: {
@@ -529,90 +536,73 @@ describe('X12 & projectGfsApproval — channel_retained vision projection, limit
     expect(grokSent[0]!.content).toContain('bad-motion.jpg')
   })
 
-  it('S51 & S67: two-phase fitGfsImages demotes per-image oversized Turn-1 4032x3024 photo first while preserving valid Turn-2 diagram, and trims aggregate overflow oldest-first', async () => {
-    const { provider, completeSingleTurnWithTools } = makeProviderMock(
-      'codex-subscription',
-      resolveVisualDeliveryLimits('codex-subscription')
-    )
-    const adapter = new LlmPortAdapter(
-      provider as never,
-      'codex-vision',
-      'codex-subscription',
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      VISION_SUPPORTED
-    )
-
-    // Phase 1 test: Turn 1 has oversized 4032x3024 JPEG; Turn 2 has valid 800x600 diagram.png.
-    const twoTurnMsgs: ChatMessage[] = [
-      channelImageMessage(
-        [
-          {
-            type: 'image',
-            mimeType: 'image/jpeg',
-            data: JPEG_2X2_BASE64,
-            width: 4032,
-            height: 3024,
-            filename: 'photo.jpg',
-            visualValid: true,
-            source: { kind: 'attachment', attachmentId: 'att-old-big', messageId: 'm-1' },
-          },
-        ],
-        'Turn 1 photo'
-      ),
-      channelImageMessage(
-        [
-          {
-            type: 'image',
-            mimeType: 'image/png',
-            data: PNG_2X2_BASE64,
-            width: 800,
-            height: 600,
-            filename: 'diagram.png',
-            visualValid: true,
-            source: { kind: 'attachment', attachmentId: 'att-new-good', messageId: 'm-2' },
-          },
-        ],
-        'Turn 2 diagram'
-      ),
-    ]
-
-    await adapter.completeWithTools({ messages: twoTurnMsgs, tools: [] })
-    const sent = completeSingleTurnWithTools.mock.calls[0]![0]!
-    // Turn 1 oversized JPEG demoted to text notice; Turn 2 diagram.png preserved!
-    expect(sent[0]!.contentParts).toBeUndefined()
-    expect(sent[0]!.content).toContain('photo.jpg')
-    expect(sent[0]!.content).toContain('visual delivery limits')
-    const turn2Images = sent[1]!.contentParts?.filter(p => p.type === 'image') ?? []
-    expect(turn2Images).toHaveLength(1)
-    expect(turn2Images[0]!.filename).toBe('diagram.png')
-
-    // Phase 2 oldest-first test: 22 valid images on Codex (maxImages=20) -> oldest 2 demoted, newest 20 kept.
-    completeSingleTurnWithTools.mockClear()
-    const manyParts = Array.from({ length: 22 }, (_, i) => ({
-      type: 'image' as const,
-      mimeType: 'image/png' as const,
-      data: PNG_2X2_BASE64,
-      width: 100,
-      height: 100,
-      filename: `img-${i}.png`,
-      visualValid: true,
-      source: { kind: 'attachment' as const, attachmentId: `att-${i}`, messageId: `m-${i}` },
-    }))
-    await adapter.completeWithTools({
-      messages: [channelImageMessage(manyParts, 'Compare all')],
-      tools: [],
+  it('S51 & S67 (R1-M14): through the producer, one user message carries the retained and current images; an oversized 4032x3024 photo is demoted per image and aggregate overflow is trimmed oldest-first', async () => {
+    const harness = await createChannelVisionHarness({
+      type: 'codex-subscription',
+      limits: resolveVisualDeliveryLimits('codex-subscription'),
+      model: 'gpt-5.3-codex',
     })
-    const sentMany = completeSingleTurnWithTools.mock.calls[0]![0]!
-    const keptImages = sentMany[0]!.contentParts!.filter(p => p.type === 'image')
-    expect(keptImages).toHaveLength(20)
-    expect(keptImages[0]!.filename).toBe('img-2.png')
-    expect(keptImages[19]!.filename).toBe('img-21.png')
-    expect(sentMany[0]!.content).toContain('img-0.png')
-    expect(sentMany[0]!.content).toContain('img-1.png')
+    try {
+      const now = Math.floor(Date.now() / 1000)
+      const pngOf = (bytes: number) => Buffer.from(realPngOfDecodedBytesBase64(bytes), 'base64')
+      // The valid diagram is older than the oversized photo, so only the
+      // per-image phase (not the oldest-first aggregate trim) can keep it.
+      const diagramId = await harness.seedImage({
+        bytes: pngOf(4096),
+        filename: 'diagram.png',
+        mediaType: 'image/png',
+        createdAt: now - 60,
+      })
+      await harness.seedImage({
+        bytes: declaredHeaderPng(4032, 3024),
+        filename: 'photo.png',
+        mediaType: 'image/png',
+        createdAt: now - 50,
+      })
+
+      // S51: per-image disqualification demotes the photo and keeps the diagram.
+      const turn1 = await harness.runTurn({
+        messageId: '1700000300.000100',
+        content: 'Compare the photo with the diagram',
+      })
+      expect(imageParts(turn1).map(attachmentSourceId)).toEqual([diagramId])
+      expect(turn1.content).toContain('photo.png')
+      expect(turn1.content).toContain('visual delivery limits')
+
+      // S67: three current-turn PNGs whose decoded sizes sum above Codex
+      // maxTotalImageBytes; any two fit.
+      const perImage = Math.floor(VISUAL_LIMITS.maxTotalImageBytes / 2) - 1024
+      expect(3 * perImage).toBeGreaterThan(VISUAL_LIMITS.maxTotalImageBytes)
+      expect(2 * perImage).toBeLessThanOrEqual(VISUAL_LIMITS.maxTotalImageBytes)
+      const bigIds: string[] = []
+      for (let i = 0; i < 3; i += 1) {
+        bigIds.push(
+          await harness.seedImage({
+            bytes: pngOf(perImage + i),
+            filename: `big-${i}.png`,
+            mediaType: 'image/png',
+            createdAt: now - 20 + i,
+          })
+        )
+      }
+      const turn2 = await harness.runTurn({
+        messageId: '1700000300.000200',
+        content: 'Compare all three',
+        channelAttachmentIds: bigIds,
+      })
+      const request = harness.capturedMessages[harness.capturedMessages.length - 1]!
+      // One user message carries every image part of the request.
+      expect(request.filter(m => (m.contentParts ?? []).some(p => p.type === 'image'))).toEqual([
+        turn2,
+      ])
+      // Oldest first: the retained diagram, then big-0, leave; the two newest fit.
+      expect(imageParts(turn2).map(attachmentSourceId)).toEqual(bigIds.slice(1))
+      expect(turn2.content).toContain('photo.png')
+      expect(turn2.content).toContain('diagram.png')
+      expect(turn2.content).toContain('big-0.png')
+    } finally {
+      await harness.shutdown()
+    }
   })
 
   it('S57: resolves Grok visual delivery limits (demoting 3x8MiB PNGs down to 2 fitting <=20MiB)', async () => {
