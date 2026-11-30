@@ -33,27 +33,12 @@ function ruleBody(selector: string): string {
 }
 
 describe('chat drawer — no horizontal overflow', () => {
-  it('clips the drawer surface so it cannot create a second scrollbar', () => {
+  it('gives the drawer scroll host a 0 width-floor and clips overflow-x', () => {
     const body = ruleBody('.chat-drawer__surface')
     expect(body).toMatch(/min-width:\s*0/)
-    expect(body).toMatch(/overflow:\s*hidden/)
-    expect(body).not.toMatch(/overflow-[xy]:\s*(auto|scroll)/)
-  })
-
-  it('leaves the active conversation as the drawer’s only scroll owner', () => {
-    const drawerBody = ruleBody(
-      '.chat-drawer .ant-drawer .ant-drawer-section,\n.chat-drawer .ant-drawer .ant-drawer-body'
-    )
-    expect(drawerBody).toMatch(/min-width:\s*0/)
-    expect(drawerBody).toMatch(/min-height:\s*0/)
-    expect(drawerBody).toMatch(/overflow:\s*hidden/)
-
-    const sessionSlot = ruleBody('.agent-workspace-body-slot--session')
-    expect(sessionSlot).toMatch(/overflow:\s*hidden/)
-
-    const thread = ruleBody('.agent-workspace-shell .chat-thread')
-    expect(thread).toMatch(/overflow-y:\s*auto/)
-    expect(thread).toMatch(/overflow-x:\s*hidden/)
+    expect(body).toMatch(/overflow-x:\s*hidden/)
+    // overflow-y stays scrollable — only the horizontal axis is clipped.
+    expect(body).toMatch(/overflow-y:\s*auto/)
   })
 
   it('propagates the width-floor down the drawer chat body chain', () => {
@@ -85,13 +70,16 @@ describe('chat drawer — no horizontal overflow', () => {
     expect(right).toMatch(/flex:\s*0 1 auto/)
   })
 
-  // Ant Design owns the composer submenu's portal placement; the app stylesheet
-  // only bounds its dimensions. The title selector still uses its own fixed
-  // geometry because it is not an Ant Design popup.
-  it('keeps composer menu sizing global and the title selector fixed', () => {
-    expect(ruleBody('.composer-reference-menu-panel')).toMatch(/min-width:\s*210px/)
+  // The composer reference submenu and the agent selector menu are portaled to
+  // document.body and positioned with a fixed rect confined to the drawer in JS,
+  // so they can no longer be cropped by the drawer's overflow-clipping ancestors
+  // (or occluded by the native embed). Pin `position: fixed` and prove the old
+  // in-flow drawer override is gone so nobody reintroduces the clipped in-flow
+  // layout.
+  it('portals the composer submenu and agent selector menu with a fixed rect', () => {
+    expect(ruleBody('.composer-reference-submenu')).toMatch(/position:\s*fixed/)
     expect(ruleBody('.agent-title-selector-menu')).toMatch(/position:\s*fixed/)
-    expect(styles).not.toContain('.chat-drawer .composer-reference-menu-panel')
+    // The dead in-flow confinement override must not come back.
     expect(styles).not.toContain('.chat-drawer .composer-reference-submenu')
   })
 })
