@@ -301,8 +301,10 @@ describe('approval display name regression', () => {
     const writer = makeSqliteStore({ dbPath })
     sqliteStores.add(writer)
     const manager = new ConversationManager(writer.store)
-    const { executor, taskId } = await runApproval({ manager })
-    const sessionKey = executor.conversation!.key
+    const { executor, conversation, taskId } = await runApproval({ manager })
+    const sessionKey = conversation.session_key
+    if (!sessionKey) throw new Error('expected a session key')
+    expect(manager.getSessionByKey(sessionKey)).toBe(conversation)
     const requestId = executor.pendingApproval!.request_id
 
     await writer.shutdown()
