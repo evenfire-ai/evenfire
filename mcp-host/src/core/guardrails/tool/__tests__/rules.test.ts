@@ -281,6 +281,36 @@ describe('evaluateDerivedFileReads (file_read rules over another tool’s reads)
     expect(decisionOf(allowOutside, { paths: ['src'], subtrees: true })).toBe('allow')
   })
 
+  it('a rule matches every file only through a shape that holds for any path', () => {
+    const wholeWorkspace = { paths: [], wholeWorkspace: true as const }
+    const allowWith = (predicate: Record<string, unknown>): GuardrailRule[] => [
+      allowReader,
+      {
+        id: 'allow-reads',
+        action: 'allow',
+        match: {
+          tool: { provenance: 'native', name: 'file_read' },
+          arguments: [predicate as never],
+        },
+      },
+    ]
+    // `exists` on /path holds for every path.
+    expect(
+      decisionOf(allowWith({ type: 'json', pointer: '/path', op: 'exists' }), wholeWorkspace)
+    ).toBe('allow')
+    // A predicate on another argument never holds for `file_read {path}`.
+    expect(
+      decisionOf(allowWith({ type: 'json', pointer: '/offset', op: 'exists' }), wholeWorkspace)
+    ).toBe('ask')
+    // The whole arguments, or a part of the path, are not proven for every path.
+    for (const pointer of ['', '/path/0']) {
+      expect(
+        decisionOf(allowWith({ type: 'json', pointer, op: 'exists' }), wholeWorkspace),
+        pointer
+      ).toBe('ask')
+    }
+  })
+
   it('a subtree at the workspace root is read as the whole workspace', () => {
     const rules = [allowNative, fileReadRule('deny-secrets', 'deny', 'under', 'secrets')]
     for (const root of ['.', './', 'src/..']) {

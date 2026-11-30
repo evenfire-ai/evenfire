@@ -2698,5 +2698,9 @@
   {
     "suite": "toolLaneAdapter.test.ts",
     "fullName": "derivedFileReadDecision reports the unmatched default with the source file_read itself reports"
+  },
+  {
+    "suite": "rules.test.ts",
+    "fullName": "evaluateDerivedFileReads (file_read rules over another tool’s reads) a rule matches every file only through a shape that holds for any path"
   }
 ]
