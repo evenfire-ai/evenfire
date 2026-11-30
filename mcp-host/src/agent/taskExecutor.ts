@@ -184,8 +184,6 @@ import {
   workspaceOrTargetKeyForIdentity,
 } from '../workflow/channelIdentity'
 import { resolveProviderWorkflowCallerContext } from '../workflow/providerWorkflowCallerContextClient'
-import { resolveLinkedUserCallerRootBinding } from '../workspace/callerRootBinding'
-import type { ScopedWorkspaceProvider } from '../workspace/scopedWorkspace'
 import type { Workspace } from '../workspace/service'
 import { attachmentContextWindow } from './attachmentContextWindow'
 import type { CronScheduler } from './cronScheduler'
@@ -196,7 +194,6 @@ import {
 import {
   gfsManagedWorkspaceExecution,
   gfsStoreCallerIdentity,
-  gfsStoreCallerIdentityForLinkedUser,
   gfsWorkspaceExecutionEnabled,
 } from './gfsExecutionCapability'
 import { hasLargeAvailableGfsReferences, prepareGfsFiles } from './gfsFilePreparation'
@@ -273,10 +270,6 @@ export interface TaskExecutorDeps {
   llmProvider: SingleTurnProvider
   mcpManager: McpManager | null
   workspaceService: Workspace | undefined
-  /** Issue #1640 (R73) — provider for binding `linkedUserId`-scoped workspaces on external channels. */
-  workspaceProvider?: ScopedWorkspaceProvider
-  /** Issue #1640 (R73) — provider for binding `linkedUserId`-scoped GFS caller roots. */
-  gfsWorkspaceProvider?: ScopedWorkspaceProvider
   /** Host-owned store shared across tasks; task registries receive caller-bound handles. */
   gfsDownloadStore?: GfsDownloadStore
   /** Trusted caller workspace root, separate from memory-tool availability. */
@@ -472,9 +465,6 @@ export class TaskExecutor {
   private workflowCallerContextOverride: WorkflowCallerContext | null | undefined
   private workflowAccessDeniedResponse: string | null = null
   private workflowAccessDeniedReason: ProviderWorkflowAccessDenialReason | null = null
-  private linkedWorkspaceService: Workspace | undefined
-  private hasLinkedGfsCallerRoot = false
-  private linkedGfsCallerWorkspacePath: string | undefined
   private resolvedLinkedUserId: string | undefined
   private hydratedChannelAttachments: HydratedChannelAttachment[] = []
   private identityAbortReason: 'identity_revoked' | 'identity_changed' | null = null
@@ -595,9 +585,9 @@ export class TaskExecutor {
   }
 
   /**
-   * Issue #1640 (X11, R47/R48/R73) — clear cached caller context & tool
-   * registry on warm/cold approval resume and bind workspace/GFS root to the
-   * freshly verified `liveLinkedUserId`.
+   * Issue #1640 (X11, R47/R48) — clear cached caller context & tool registry
+   * on warm/cold approval resume and record the freshly verified
+   * `liveLinkedUserId`. Workspace and GFS caller root stay keyed by sender.
    */
   resetCachedIdentityForResume(liveContext: WorkflowCallerContext): void {
     this.toolRegistryPromise = null
@@ -606,43 +596,7 @@ export class TaskExecutor {
     this.workflowAccessDeniedReason = null
     const liveLinkedUserId = liveContext.targetUserId?.trim()
     if (liveLinkedUserId) {
-      this.bindLinkedUserIdentity(liveLinkedUserId)
-    }
-  }
-
-  private get workspaceService(): Workspace | undefined {
-    return this.linkedWorkspaceService ?? this.deps.workspaceService
-  }
-
-  private get gfsCallerWorkspacePath(): string | undefined {
-    return this.hasLinkedGfsCallerRoot
-      ? this.linkedGfsCallerWorkspacePath
-      : this.deps.gfsCallerWorkspacePath
-  }
-
-  private bindLinkedUserIdentity(linkedUserId: string): void {
-    this.resolvedLinkedUserId = linkedUserId
-    if (this.deps.workspaceProvider) {
-      this.linkedWorkspaceService = this.deps.workspaceProvider.forLinkedUser(linkedUserId)
-    }
-    if (this.deps.gfsWorkspaceProvider) {
-      const binding = resolveLinkedUserCallerRootBinding(
-        this.deps.gfsWorkspaceProvider,
-        linkedUserId
-      )
-      if (binding.failureCode) {
-        logger.warn(
-          {
-            component: 'TaskExecutor',
-            event: 'gfs_linked_caller_root_unavailable',
-            code: binding.failureCode,
-            taskId: this.taskId,
-          },
-          'Linked-user GFS caller root unavailable; managed file and shell tools fail closed'
-        )
-      }
-      this.hasLinkedGfsCallerRoot = true
-      this.linkedGfsCallerWorkspacePath = binding.root
+      this.resolvedLinkedUserId = liveLinkedUserId
     }
   }
 
@@ -659,7 +613,7 @@ export class TaskExecutor {
       message?.admittedLinkedUserId?.trim() ||
       undefined
     if (persistedLinkedUserId) {
-      this.bindLinkedUserIdentity(persistedLinkedUserId)
+      this.resolvedLinkedUserId = persistedLinkedUserId
     }
     this.conversation = await this.deps.conversationManager.getOrCreate(sessionKey, {
       userId: message?.sender,
@@ -706,8 +660,9 @@ export class TaskExecutor {
       this.executionBudget.start(this.abortController)
       this.turnTiming = new TurnTimingRecorder(this.task.createdAt)
 
-      // 1. Resolve session key, run pre-session channel identity gate & rotation
-      // BEFORE `getOrCreate` / `startTurn` (`X10`: R71, R73, R76, R78, R83, R88).
+      // 1. Resolve session key and run the pre-session channel identity gate
+      // BEFORE `getOrCreate` / `startTurn` (`X10`: R76, R88). The gate never
+      // rotates the session (owner decision D1).
       // INVARIANT: for source==='cron' this MUST produce the same session key that
       // cronDispatch.ts enqueued the task under (both call resolveCronTaskSessionKey).
       const msg = this.task.sourceMessage
@@ -1470,18 +1425,12 @@ export class TaskExecutor {
    * `expiresAt`, whichever comes first: expiry is absolute and a pin never
    * protects an expired copy.
    */
-  private resolveGfsStoreCallerIdentity(): string {
-    return this.resolvedLinkedUserId
-      ? gfsStoreCallerIdentityForLinkedUser(this.resolvedLinkedUserId)
-      : gfsStoreCallerIdentity(this.task.sourceMessage)
-  }
-
   private settleGfsRetentionOwner(): Promise<void> {
     if (this.state === 'waiting_approval' && !this.abortController.signal.aborted)
       return Promise.resolve()
     if (this.gfsRetentionOwnerSettlement) return this.gfsRetentionOwnerSettlement
     this.gfsRetentionOwnerSettlement = (async () => {
-      const callerIdentity = this.resolveGfsStoreCallerIdentity()
+      const callerIdentity = gfsStoreCallerIdentity(this.task.sourceMessage)
       const store = this.deps.gfsDownloadStore
       if (!store?.isAvailable()) return
       try {
@@ -2052,26 +2001,10 @@ export class TaskExecutor {
       }
     }
 
-    // R71/R78/R83: rotate active external-channel session (including legacy
-    // pre-migration-020 rows with `linked_user_id IS NULL`) BEFORE `getOrCreate`/`startTurn`.
-    const store = this.deps.conversationManager.getStore()
-    if (store.rotateSessionOnIdentityChange) {
-      const rotation = await store.rotateSessionOnIdentityChange({
-        sessionKey,
-        expectedLinkedUserId: liveLinkedUserId,
-        endReason: 'identity_changed',
-      })
-      if (rotation.rotated) {
-        this.deps.promptCache?.drop(sessionKey)
-        logger.info(
-          { taskId: this.taskId, sessionKey, endedSessionId: rotation.endedSessionId },
-          'Rotated active channel session on identity change before session load'
-        )
-      }
-    }
-
-    // R73: bind per-linkedUserId workspace and GFS caller root before session/loop setup.
-    this.bindLinkedUserIdentity(liveLinkedUserId)
+    // The session, workspace and GFS caller root stay keyed by sender (owner
+    // decision D1): a linked-id change neither rotates the session nor moves
+    // the workspace. The verified id scopes linked data (attachments, search).
+    this.resolvedLinkedUserId = liveLinkedUserId
     return { kind: 'proceed' }
   }
 
@@ -2315,7 +2248,7 @@ export class TaskExecutor {
 
     const unguardedContextManager = new PressureContextManager(
       this.contextMaxTokens(),
-      this.workspaceService,
+      this.deps.workspaceService,
       hookedLlmPort,
       tokenCounter,
       {
@@ -2715,7 +2648,7 @@ export class TaskExecutor {
     tools: ToolDefinition[]
   ): Promise<SystemPromptParts | undefined> {
     if (!appConfig.promptCacheEnabled) return undefined
-    if (!this.deps.promptCache || !this.workspaceService) return undefined
+    if (!this.deps.promptCache || !this.deps.workspaceService) return undefined
     const sessionKey = this.sessionKey
     if (!sessionKey) return undefined
 
@@ -2737,15 +2670,8 @@ export class TaskExecutor {
     // R2 — the system prompt embeds the model name, so a cache entry built for a
     // different (e.g. just-swapped) model is a miss: rebuild, but keep the frozen
     // dailyLogSnapshot so the daily-freeze invariant holds.
-    // BR-11 — external-channel prompt cache entries are scoped by linkedUserId
-    // so a relinked user never inherits the prior user's cached prompt or
-    // dailyLogSnapshot.
-    const linkedUserMatches =
-      cached !== undefined &&
-      (cached.linkedUserId ?? undefined) === (this.resolvedLinkedUserId ?? undefined)
     if (
-      linkedUserMatches &&
-      cached.parts &&
+      cached?.parts &&
       cached.model === this.deps.modelName &&
       cached.provider === provider &&
       cached.toolGuidanceKey === toolGuidanceKey
@@ -2753,9 +2679,8 @@ export class TaskExecutor {
       return cached.parts
 
     const dailyLogSnapshot =
-      (linkedUserMatches ? cached?.dailyLogSnapshot : undefined) ??
-      (await this.workspaceService.snapshotDailyLogs(2))
-    const identityFiles = await this.workspaceService.readIdentityFiles()
+      cached?.dailyLogSnapshot ?? (await this.deps.workspaceService.snapshotDailyLogs(2))
+    const identityFiles = await this.deps.workspaceService.readIdentityFiles()
     const builder = new DefaultPromptBuilder({
       nativeToolPresentation: appConfig.nativeToolPresentation,
     })
@@ -2810,9 +2735,6 @@ export class TaskExecutor {
       model: this.deps.modelName,
       provider,
       toolGuidanceKey,
-      ...(this.resolvedLinkedUserId !== undefined
-        ? { linkedUserId: this.resolvedLinkedUserId }
-        : {}),
     })
     // P1-005: persist the stable_hash for auditability and so post-eviction
     // rebuilds in the same session can verify identity-files didn't drift.
@@ -2832,8 +2754,8 @@ export class TaskExecutor {
       `You are an AI assistant powered by the ${this.deps.modelName} model (provider: ${providerType}). ` +
       'Use the available tools when needed to help the user.'
 
-    if (this.workspaceService) {
-      const workspaceIdentity = await this.workspaceService.assembleSystemPrompt()
+    if (this.deps.workspaceService) {
+      const workspaceIdentity = await this.deps.workspaceService.assembleSystemPrompt()
       return workspaceIdentity ? `${workspaceIdentity}\n\n---\n\n${modelLine}` : modelLine
     }
     return modelLine
@@ -2985,13 +2907,13 @@ export class TaskExecutor {
     // it never depends on the MCP presentation resolved above.
     const nativeAuto = appConfig.nativeToolPresentation === 'auto'
     // The store is keyed like the caller root, never by the raw sender.
-    const gfsCallerIdentity = this.resolveGfsStoreCallerIdentity()
+    const gfsCallerIdentity = gfsStoreCallerIdentity(this.task.sourceMessage)
     const gfsWorkspace = gfsManagedWorkspaceExecution({
       approvalEnabled: appConfig.enableApproval,
       source: this.task.source,
       callerIdentity: gfsCallerIdentity,
       store: this.deps.gfsDownloadStore,
-      callerWorkspacePath: this.gfsCallerWorkspacePath,
+      callerWorkspacePath: this.deps.gfsCallerWorkspacePath,
       approvalConfig: this.deps.approvalConfig,
       retentionOwnerId: this.taskId,
     })
@@ -2999,7 +2921,7 @@ export class TaskExecutor {
       ? gfsWorkspaceExecutionEnabled({
           approvalEnabled: appConfig.enableApproval,
           source: this.task.source,
-          callerIdentity: this.resolvedLinkedUserId ?? this.task.sourceMessage?.sender,
+          callerIdentity: this.task.sourceMessage?.sender,
           store: gfsWorkspace.store,
           callerWorkspacePath: gfsWorkspace.callerWorkspacePath,
           approvalConfig: this.deps.approvalConfig,
@@ -3026,7 +2948,7 @@ export class TaskExecutor {
       this.conversation!.id,
       this.deps.cronScheduler ?? undefined,
       this.task.sourceMessage,
-      this.workspaceService,
+      this.deps.workspaceService,
       this.deps.dynamicEnvProvider,
       workflowCallerContext,
       {
@@ -3064,7 +2986,7 @@ export class TaskExecutor {
       // only one that survives into shell_exec's child env.
       this.deps.llmProvider.getProviderType(),
       gfsWorkspace ? { ...gfsWorkspace, deliveryAvailable: gfsDeliveryEligible } : undefined,
-      generatedOutputsRoot(this.task.sourceMessage, this.gfsCallerWorkspacePath)
+      generatedOutputsRoot(this.task.sourceMessage, this.deps.gfsCallerWorkspacePath)
     )
     await registerDesktopTools(nativeRegistry)
     // Eagerly open this caller's remote OAuth partitions before the catalog is

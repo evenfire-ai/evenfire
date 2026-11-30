@@ -81,10 +81,7 @@ import {
   workspaceOrTargetKeyForIdentity,
 } from '../workflow/channelIdentity'
 import { resolveProviderWorkflowCallerContext } from '../workflow/providerWorkflowCallerContextClient'
-import {
-  resolveCallerRootBinding,
-  resolveLinkedUserCallerRootBinding,
-} from '../workspace/callerRootBinding'
+import { resolveCallerRootBinding } from '../workspace/callerRootBinding'
 import type { ScopedWorkspaceProvider } from '../workspace/scopedWorkspace'
 import { APPROVAL_NOTIFICATION_PARAMETER_LIMIT } from './approvalNotificationLimit'
 import { CronScheduler } from './cronScheduler'
@@ -944,11 +941,38 @@ export class AgentStateMachine extends EventEmitter {
           : undefined
       const persistedIdentity = allowlistProviderIdentity(sourceMessage?.providerIdentity)
 
-      // Issue #1640 (X9/R86): legacy pre-migration-020 external channel approvals
-      // lack `linkedUserId` or `providerIdentity` and cannot be live-verified on
-      // approve/deny. Fail closed on boot by atomically reaping the session and
-      // pending_approvals row, leaving Desktop `rpc` approvals untouched.
+      // Issue #1640 (X9, X103): an external-channel approval is rehydrated only
+      // when it carries both `linkedUserId` and `providerIdentity`, because
+      // approve/deny is live-verified against them. Desktop `rpc` approvals are
+      // untouched. The other external shapes:
+      // - a pre-migration-020 row (source message present, neither field, as
+      //   MB's `sourceMessageForResume` wrote it): the approval is discarded and
+      //   the session kept idle under the same id (owner decision D4);
+      // - no source message, or exactly one of the two fields (written by no
+      //   released version): the session and the approval are reaped.
       if (isExternalChannelType(effectiveChannelType)) {
+        const hasLinkedUserIdField =
+          sourceMessage?.linkedUserId !== undefined && sourceMessage.linkedUserId !== null
+        const hasProviderIdentityField =
+          sourceMessage?.providerIdentity !== undefined && sourceMessage.providerIdentity !== null
+        if (sourceMessage && !hasLinkedUserIdField && !hasProviderIdentityField) {
+          const conv = await this.conversationManager.getSessionByKeyAsync(entry.session_key)
+          if (!conv || conv.pending_approval?.request_id !== entry.request_id) {
+            throw new Error(
+              `pre-020 pending approval ${entry.request_id} is not held by session ${entry.session_key}`
+            )
+          }
+          await this.conversationManager.clearPendingApproval(entry.session_key)
+          logger.warn(
+            {
+              requestId: entry.request_id,
+              sessionKey: entry.session_key,
+              channelType: effectiveChannelType,
+            },
+            'Discarded pre-migration-020 external-channel pending approval on boot; session kept'
+          )
+          continue
+        }
         if (!persistedLinkedUserId || !persistedIdentity) {
           const store = this.conversationManager.getStore()
           if (store.endObsoleteApprovalSession) {
@@ -1136,9 +1160,7 @@ export class AgentStateMachine extends EventEmitter {
           compactContextWindow,
           appConfig.contextMaxTokens
         ).contextWindowTokens,
-        conv.linked_user_id
-          ? this.workspaceProvider?.forLinkedUser(conv.linked_user_id)
-          : this.workspaceProvider?.forSessionKey(opts.sessionKey),
+        this.workspaceProvider?.forSessionKey(opts.sessionKey),
         compactPort,
         tokenCounter,
         {
@@ -1652,13 +1674,9 @@ export class AgentStateMachine extends EventEmitter {
           sessionId: obsoleteSessionId,
           endReason,
         })
-      } else if (filter.liveLinkedUserId !== null && store.rotateSessionOnIdentityChange) {
-        await store.rotateSessionOnIdentityChange({
-          sessionKey,
-          expectedLinkedUserId: filter.liveLinkedUserId,
-          endReason,
-        })
-      } else if (store.endObsoleteApprovalSession) {
+      } else if (filter.liveLinkedUserId === null && store.endObsoleteApprovalSession) {
+        // Revocation only: an `identity_changed` reconcile with no session id
+        // ends nothing, because the session is keyed by sender (owner decision D1).
         await store.endObsoleteApprovalSession({
           sessionKey,
           endReason,
@@ -2209,17 +2227,8 @@ export class AgentStateMachine extends EventEmitter {
   ): TaskExecutor {
     if (!this.llmProvider) throw new Error('LLM provider not initialized')
 
-    const admittedLinkedUserId =
-      task.admittedLinkedUserId?.trim() ||
-      task.sourceMessage?.admittedLinkedUserId?.trim() ||
-      undefined
-    const useLinkedUserBinding =
-      Boolean(admittedLinkedUserId) && isExternalChannelType(task.sourceMessage?.channelType)
-
     const gfsCallerRoot = this.gfsDownloadStore
-      ? useLinkedUserBinding && admittedLinkedUserId
-        ? resolveLinkedUserCallerRootBinding(this.gfsWorkspaceProvider, admittedLinkedUserId)
-        : resolveCallerRootBinding(this.gfsWorkspaceProvider, task.sourceMessage)
+      ? resolveCallerRootBinding(this.gfsWorkspaceProvider, task.sourceMessage)
       : {}
     if (gfsCallerRoot.failureCode) {
       logger.warn(
@@ -2237,12 +2246,7 @@ export class AgentStateMachine extends EventEmitter {
       conversationManager: this.conversationManager,
       llmProvider: effective?.provider ?? this.llmProvider,
       mcpManager: this.mcpManager,
-      workspaceService:
-        useLinkedUserBinding && admittedLinkedUserId
-          ? this.workspaceProvider?.forLinkedUser(admittedLinkedUserId)
-          : this.workspaceProvider?.forSource(task.sourceMessage),
-      workspaceProvider: this.workspaceProvider,
-      gfsWorkspaceProvider: this.gfsWorkspaceProvider,
+      workspaceService: this.workspaceProvider?.forSource(task.sourceMessage),
       gfsDownloadStore: this.gfsDownloadStore,
       gfsCallerWorkspacePath: gfsCallerRoot.root,
       channelAttachmentStore: this.channelAttachmentStore,

@@ -29,11 +29,7 @@ import type { IncomingMessage } from '../server/types'
 import type { Workspace } from './service'
 import { WorkspaceService } from './service'
 import type { SearchResult, WorkspaceEntry } from './types'
-import {
-  deriveLinkedUserKey,
-  deriveUserKeyFromSessionKey,
-  deriveUserKeyFromSource,
-} from './userKey'
+import { deriveUserKeyFromSessionKey, deriveUserKeyFromSource } from './userKey'
 
 const USERS_DIR = 'users'
 
@@ -285,9 +281,5 @@ export class ScopedWorkspaceProvider {
     sourceMessage?: Pick<IncomingMessage, 'sender' | 'channelType'> | null
   ): ScopedWorkspace {
     return this.forUser(deriveUserKeyFromSource(sourceMessage))
-  }
-
-  forLinkedUser(linkedUserId: string): ScopedWorkspace {
-    return this.forUser(deriveLinkedUserKey(linkedUserId))
   }
 }

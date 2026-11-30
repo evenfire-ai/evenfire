@@ -17,7 +17,6 @@ import type {
   PersistedSession,
   PersistedSessionSummary,
   RetainedChannelAttachmentRow,
-  RotateSessionOnIdentityChangeResult,
   SearchMessageRow,
   SessionRow,
   SweptChannelAttachmentRef,
@@ -563,9 +562,9 @@ describe('X2 & X3 — ChannelAttachmentStore, SQLite migration 020, and worker o
     expect(readGood.equals(goodBytes)).toBe(true)
   })
 
-  it('S71 & S77: rotates ended session under partial unique index without crash while preserving cancelled-approval idle sessions and linked_user_id FTS isolation', async () => {
+  it('S71 & S77: a session ended on revocation stays as an ended row under the partial unique index while a fresh session takes the key, cancelled-approval idle sessions stay visible, and linked_user_id FTS isolation holds', async () => {
     const deps = createDispatcher(db)
-    const sessionKey = 'u-prov:telegram:chat-rotate'
+    const sessionKey = 'u-prov:telegram:chat-revoke'
     const sessionA = makeSessionRow({
       id: 'sess-user-a',
       session_key: sessionKey,
@@ -597,20 +596,19 @@ describe('X2 & X3 — ChannelAttachmentStore, SQLite migration 020, and worker o
       deps
     )
 
-    // Rotate session A -> state='ended', ended_at=now.
-    const rotated = (await dispatch(
+    // Revocation ends session A atomically -> state='ended', ended_at set.
+    const revoked = (await dispatch(
       {
-        kind: 'rotate_session_on_identity_change',
+        kind: 'end_obsolete_approval_session',
         sessionKey,
-        expectedLinkedUserId: 'linked-user-b',
         endedAt: 1_700_000_050,
-        endReason: 'identity_changed',
+        endReason: 'identity_revoked',
       },
       deps
-    )) as RotateSessionOnIdentityChangeResult
-    expect(rotated).toEqual({ rotated: true, endedSessionId: sessionA.id })
+    )) as EndObsoleteApprovalSessionResult
+    expect(revoked).toEqual({ ended: true, sessionId: sessionA.id })
 
-    // Insert User B's fresh active session under identical session_key (partial unique index allows this!).
+    // A later session under the identical session_key (the partial unique index allows it).
     const sessionB = makeSessionRow({
       id: 'sess-user-b',
       session_key: sessionKey,

@@ -44,7 +44,7 @@ function insertSessionRow(
 }
 
 describe('Migration 020 — conversation_attachments & partial unique session index (BR-T8 / V6)', () => {
-  it('up() is idempotent, creates conversation_attachments and partial unique index, and allows rotated rows while blocking duplicate active rows', () => {
+  it('up() is idempotent, creates conversation_attachments and partial unique index, and allows an ended row plus an active row under one key while blocking duplicate active rows', () => {
     const db = openDbUpTo019()
     try {
       migration020.up(db)
@@ -74,7 +74,7 @@ describe('Migration 020 — conversation_attachments & partial unique session in
       )
       expect(cols).toContain('linked_user_id')
 
-      // Rotated ended + active session under the same session_key succeeds.
+      // An ended session (e.g. ended on revocation) + an active session under the same session_key succeeds.
       insertSessionRow(db, {
         id: 'sess-ended-1',
         session_key: 'U1:slack:C1:default',
@@ -105,7 +105,7 @@ describe('Migration 020 — conversation_attachments & partial unique session in
     }
   })
 
-  it('down() succeeds cleanly under PRAGMA foreign_keys = ON with rotated sessions, parent_session_id FK chain, and multi-ended rows', () => {
+  it('down() succeeds cleanly under PRAGMA foreign_keys = ON with ended-and-active sessions under one key, parent_session_id FK chain, and multi-ended rows', () => {
     const db = openDbUpTo019()
     try {
       migration020.up(db)

@@ -148,17 +148,18 @@ export class SpilloverReadTool implements Tool {
     linked_user_id?: string | null
     session_key?: string | null
   }): boolean {
+    // A blob without a linked id is unbound (or written by an older version),
+    // never another user's: only a bound blob is refused on a linked-id or
+    // session mismatch.
     const scopeLinked = this.scope?.linkedUserId ?? null
     const blobLinked = blob.linked_user_id ?? null
-    if (scopeLinked !== null || blobLinked !== null) {
-      if (scopeLinked !== blobLinked) return false
-    }
+    if (blobLinked !== null && blobLinked !== scopeLinked) return false
     const scopeSession = this.scope?.sessionKey ?? null
     const blobSession = blob.session_key ?? null
     if (scopeSession !== null && blobSession !== null && scopeSession !== blobSession) {
       return false
     }
-    if (scopeLinked !== null && scopeSession !== null && blobSession !== scopeSession) {
+    if (blobLinked !== null && scopeSession !== null && blobSession !== scopeSession) {
       return false
     }
     return true

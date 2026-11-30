@@ -100,8 +100,6 @@ export interface IncomingAdmissionDeps {
   }
   /** Live session store for the first-message mode and the messaging command. */
   getConversationManager?: () => ConversationManager
-  /** Called after an external-channel session rotates on linked-identity change (BR-03). */
-  onSessionRotated?: (sessionKey: string) => void
   /**
    * Live ceiling, channel switch and approver policy. Read when a writer runs,
    * not at wiring time.
@@ -356,16 +354,6 @@ export function createIncomingAdmission(deps: IncomingAdmissionDeps): IncomingAd
           const admittedLinkedUserId = isExternalChannel
             ? normalizedMessage.admittedLinkedUserId?.trim() || undefined
             : undefined
-          if (admittedLinkedUserId) {
-            const rotated = await manager.getStore().rotateSessionOnIdentityChange?.({
-              sessionKey: key,
-              expectedLinkedUserId: admittedLinkedUserId,
-              endReason: 'identity_changed',
-            })
-            if (rotated?.rotated) {
-              deps.onSessionRotated?.(key)
-            }
-          }
           const { conversation } = await manager.getOrCreateDetailed(key, {
             userId: normalizedMessage.sender,
             channelType: normalizedMessage.channelType,

@@ -8,11 +8,13 @@
  *   under `PRAGMA foreign_keys = ON` before any `sessions` row exists (`S24`).
  * - Replaces unconditional `idx_sessions_session_key` with partial unique index
  *   `idx_sessions_active_session_key ON sessions(session_key) WHERE state != 'ended'`
- *   so identity-change session rotation can end User A's session and insert
- *   User B's fresh active session under the same `session_key` (`S71`), while
- *   preserving live `state = 'idle'` chats after cancel-during-approval (`S77`).
+ *   so a session ended on identity revocation (`endSessionAtomic`) stays as an
+ *   `'ended'` row while the next message inserts a fresh active session under the
+ *   same `session_key` (`S71`), and live `state = 'idle'` chats survive
+ *   cancel-during-approval (`S77`).
  * - Adds nullable `sessions.linked_user_id TEXT` + partial index for external
- *   channel session ownership and linked-user FTS isolation (`S68`, `S83`).
+ *   channel session ownership and linked-user FTS isolation (`S68`). A NULL
+ *   `linked_user_id` means unbound or written by an older version.
  */
 import type { Database } from 'better-sqlite3'
 
@@ -69,7 +71,8 @@ export function down(db: Database): void {
     DROP INDEX IF EXISTS idx_sessions_linked_user_id;
     DROP INDEX IF EXISTS idx_sessions_active_session_key;
 
-    -- Deduplicate rotated rows sharing a session_key before restoring the
+    -- Deduplicate rows sharing a session_key (an ended row and the active row
+    -- that replaced it) before restoring the
     -- unconditional unique index, clearing parent_session_id references first
     -- so PRAGMA foreign_keys = ON cannot fail with a FK violation.
     WITH ranked_sessions AS (

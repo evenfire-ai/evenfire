@@ -1409,7 +1409,7 @@ describe('Channel attachment approval resume, revocation, CAS races, scoping & l
     }
   })
 
-  it('S86: AgentStateMachine.bootstrap reaps legacy pre-migration-020 external-channel pending_approvals while keeping Desktop rpc approvals intact', async () => {
+  it('S86 (S101 rpc half): AgentStateMachine.bootstrap discards a pre-migration-020 external-channel pending approval and keeps its session idle, while Desktop rpc approvals rehydrate intact', async () => {
     const pod = buildPod({
       dbPath,
       tmpDir,
@@ -1491,14 +1491,17 @@ describe('Channel attachment approval resume, revocation, CAS races, scoping & l
 
       await pod.agent.bootstrap()
 
-      // Legacy Telegram approval was reaped; Desktop rpc approval rehydrated!
+      // The pre-020 Telegram approval was discarded and its session kept idle
+      // under the same id (owner decision D4); Desktop rpc approval rehydrated!
       const pending = pod.agent.getPendingApprovals()
       expect(pending.map(p => p.requestId)).toEqual(['req-rpc-86'])
 
       const tgSession = db
         .prepare('SELECT state, end_reason FROM sessions WHERE id = ?')
-        .get('sess-tg-86') as { state: string; end_reason: string }
-      expect(tgSession).toEqual({ state: 'ended', end_reason: 'legacy_approval_reaped' })
+        .get('sess-tg-86') as { state: string; end_reason: string | null }
+      // The discard resolves the approval as a cancel: state idle, as for a
+      // cancel during approval (S77), never `ended`.
+      expect(tgSession).toEqual({ state: 'idle', end_reason: 'cancelled' })
 
       const tgPendingCount = (
         db
@@ -1509,9 +1512,9 @@ describe('Channel attachment approval resume, revocation, CAS races, scoping & l
       ).cnt
       expect(tgPendingCount).toBe(0)
 
-      // User B's m2 on chat-86 runs immediately without deadlock!
+      // User B's m2 on chat-86 runs immediately without deadlock, on the kept session.
       const m2 = await pod.send({
-        content: 'User B turn after legacy reap',
+        content: 'User B turn after the pre-020 approval was discarded',
         channelType: 'telegram',
         channelId: 'chat-86',
         sender: 'u-legacy-tg',
@@ -1523,6 +1526,10 @@ describe('Channel attachment approval resume, revocation, CAS races, scoping & l
       })
       expect(m2.success).toBe(true)
       expect(m2.response).toBe('User B m2 ran immediately')
+      const tgRows = db
+        .prepare('SELECT id, state FROM sessions WHERE session_key = ? ORDER BY rowid ASC')
+        .all(tgKey) as Array<{ id: string; state: string }>
+      expect(tgRows).toEqual([{ id: 'sess-tg-86', state: 'idle' }])
     } finally {
       // Desktop rpc approval req-rpc-86 is intentionally left rehydrated in this test.
       await pod.coldCrash()

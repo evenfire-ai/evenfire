@@ -311,7 +311,7 @@ describe('DualConversationStore — dual-write parity', () => {
     }
   })
 
-  it('BR-T8: delegates all 6 channel attachment and identity rotation methods cleanly across DualConversationStore', async () => {
+  it('BR-T8: delegates all 5 channel attachment and obsolete-session methods cleanly across DualConversationStore', async () => {
     const sqlite = makeSqliteStore({ cacheSize: 8 })
     try {
       const memory = new InMemoryConversationStore()
@@ -381,23 +381,7 @@ describe('DualConversationStore — dual-write parity', () => {
         },
       ])
 
-      // 5) rotateSessionOnIdentityChange (rotates both memory and sqlite)
-      const convA = await manager.getOrCreate(sessionKey, {
-        userId: 'U_DUAL',
-        channelType: 'slack',
-        channelId: 'C_DUAL',
-        source: 'slack',
-        linkedUserId: 'linked-dual-a',
-      })
-      const rotated = await dual.rotateSessionOnIdentityChange({
-        sessionKey,
-        expectedLinkedUserId: 'linked-dual-b',
-        endReason: 'identity_changed',
-      })
-      expect(rotated).toEqual({ rotated: true, endedSessionId: convA.id })
-      expect(memory.get(sessionKey)).toBeUndefined()
-
-      // 6) endObsoleteApprovalSession (ends active session & clears pending approval in both stores)
+      // 5) endObsoleteApprovalSession (ends active session & clears pending approval in both stores)
       const convB = await manager.getOrCreate(sessionKey, {
         userId: 'U_DUAL',
         channelType: 'slack',
@@ -425,6 +409,7 @@ describe('DualConversationStore — dual-write parity', () => {
         channelId: 'C_DUAL',
       })
 
+      expect(memory.get(sessionKey)?.id).toBe(convB.id)
       const ended = await dual.endObsoleteApprovalSession({
         sessionKey,
         requestId: 'req-dual-b',

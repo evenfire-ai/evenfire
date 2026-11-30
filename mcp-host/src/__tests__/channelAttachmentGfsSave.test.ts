@@ -5,7 +5,7 @@ import * as http from 'node:http'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import { buildAttachmentFileReference, classifyBytes } from '@clerum/gfs-interaction-policy'
-import { gfsStoreCallerIdentityForLinkedUser } from '../agent/gfsExecutionCapability'
+import { gfsStoreCallerIdentity } from '../agent/gfsExecutionCapability'
 import { AgentStateMachine } from '../agent/stateMachine'
 import { config } from '../config'
 import {
@@ -680,7 +680,7 @@ describe('S44 & E9 — Explicit EvenDrive save (clerum__gfs_save_attachment) for
     }
   })
 
-  it('T-BR04: settleGfsRetentionOwner releases external-channel GFS pins using gfsStoreCallerIdentityForLinkedUser on completion and preserves pins while waiting_approval', async () => {
+  it('T-BR04: settleGfsRetentionOwner releases external-channel GFS pins under the sender caller identity (owner decision D1) on completion and preserves pins while waiting_approval', async () => {
     config.enableApproval = true
     const releaseReceiptOwner = vi.fn(async () => undefined)
     const mockGfsStore = {
@@ -732,7 +732,7 @@ describe('S44 & E9 — Explicit EvenDrive save (clerum__gfs_save_attachment) for
       })
       expect(releaseReceiptOwner).toHaveBeenCalledWith(
         suspended.approval!.taskId,
-        gfsStoreCallerIdentityForLinkedUser('linked-user-a')
+        gfsStoreCallerIdentity({ sender: 'tg-user-1', channelType: 'telegram' })
       )
     } finally {
       await runtime.shutdown()
