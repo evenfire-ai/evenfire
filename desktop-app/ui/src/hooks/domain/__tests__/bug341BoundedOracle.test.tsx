@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import React from 'react'
 import { afterEach, expect, it, vi } from 'vitest'
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { act, cleanup, fireEvent, render, waitFor, within } from '@testing-library/react'
 import fc from 'fast-check'
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
@@ -30,7 +31,7 @@ vi.mock('react', async importOriginal => {
     useState(initial: unknown) {
       const [value, dispatch] = react.useState(initial)
       const location = new Error().stack?.split('\n')[2] ?? ''
-      const stateLines = (process.env.BUG341_STATE_LINES ?? '429,436').split(',')
+      const stateLines = (process.env.BUG341_STATE_LINES ?? '430,437').split(',')
       if (!stateLines.some(line => location.includes(`useChatListController.ts:${line}:`))) {
         return [value, dispatch]
       }
@@ -39,13 +40,13 @@ vi.mock('react', async importOriginal => {
           const caller = new Error().stack?.split('\n')[2] ?? ''
           if (
             commitTrace.active &&
-            caller.includes(`useChatListController.ts:${process.env.BUG341_SETTLE_LINE ?? '2332'}:`)
+            caller.includes(`useChatListController.ts:${process.env.BUG341_SETTLE_LINE ?? '2364'}:`)
           ) {
             commitTrace.aggregateSettles++
           }
           const catalogEnqueue =
             commitTrace.active &&
-            caller.includes(`useChatListController.ts:${process.env.BUG341_CATALOG_LINE ?? '508'}:`)
+            caller.includes(`useChatListController.ts:${process.env.BUG341_CATALOG_LINE ?? '509'}:`)
           if (!catalogEnqueue || typeof action !== 'function') {
             return dispatch(action)
           }
@@ -555,7 +556,12 @@ async function observe(
         switchWork = current().switchToChat(agent, item.chatId)
       },
     })
-    nav = render(<SidebarNav {...props} />)
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    nav = render(<SidebarNav {...props} />, {
+      wrapper: ({ children }) => (
+        <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
+      ),
+    })
     const repaint = () => nav!.rerender(<SidebarNav {...props} />)
     const open = async (chat = key) => {
       repaint()

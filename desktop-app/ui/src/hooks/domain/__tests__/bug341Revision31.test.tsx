@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import React from 'react'
 import { expect, it, vi } from 'vitest'
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { act, cleanup, fireEvent, render, waitFor, within } from '@testing-library/react'
 import fc from 'fast-check'
 import { promises as fs, mkdtempSync, readFileSync, rmSync } from 'node:fs'
@@ -23,7 +24,7 @@ vi.mock('react', async load => {
     useState(initial: unknown) {
       const [value, dispatch] = real.useState(initial)
       const loc = new Error().stack?.split('\n')[2] ?? ''
-      const sites = (process.env.BUG341_STATE_LINES ?? '429,436').split(',')
+      const sites = (process.env.BUG341_STATE_LINES ?? '430,437').split(',')
       if (!sites.some(n => loc.includes('useChatListController.ts:' + n + ':')))
         return [value, dispatch]
       if (!wrapped.has(dispatch))
@@ -32,14 +33,14 @@ vi.mock('react', async load => {
           if (
             trace.active &&
             caller.includes(
-              'useChatListController.ts:' + (process.env.BUG341_SETTLE_LINE ?? '2332') + ':'
+              'useChatListController.ts:' + (process.env.BUG341_SETTLE_LINE ?? '2364') + ':'
             )
           )
             trace.settled++
           if (
             !trace.active ||
             !caller.includes(
-              'useChatListController.ts:' + (process.env.BUG341_CATALOG_LINE ?? '508') + ':'
+              'useChatListController.ts:' + (process.env.BUG341_CATALOG_LINE ?? '509') + ':'
             )
           )
             return dispatch(action)
@@ -274,7 +275,12 @@ async function run(plan: Plan, scheduler: fc.Scheduler) {
         selection = current().switchToChat(agent, item.chatId)
       },
     })
-    nav = render(<SidebarNav {...props} />)
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    nav = render(<SidebarNav {...props} />, {
+      wrapper: ({ children }) => (
+        <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
+      ),
+    })
     const row = (host: string, id: string) =>
       nav!.container.querySelector<HTMLElement>(
         '[data-testid="latest-session-row"][data-agent-ref="' +
