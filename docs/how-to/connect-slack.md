@@ -137,8 +137,8 @@ Do not go to Slack first. The manifest is here, and it needs nothing from Slack:
 4. Toggles:
    - **Only reply when mentioned** (on by default). In a channel the app then
      only acts on `app_mention` events and messages that start with a mention
-     of this app; a message that starts with a mention of another app or a
-     person does not count. DMs always work. Approval commands must mention
+     of this app; a leading mention of another app or a person does not by
+     itself address this app. DMs always work. Approval commands must mention
      the app either way: see [Approvals over Slack](#approvals-over-slack).
      If another Slack channel's app is in the same workspace, this must stay
      on: see [Several Slack apps in one workspace](#several-slack-apps-in-one-workspace).
@@ -447,9 +447,10 @@ Slack is enabled as an approval medium by default
 ### Typed approval commands
 
 A typed approval command counts only when the message mentions this app,
-anywhere in it: `@YourApp /approve`, `/approve @YourApp` and
-`@YourApp /deny` all work, in channels and in DMs, whatever **Only reply when
-mentioned** says. The commands are `/approve`, `/approve always`, `/deny`, the
+anywhere in it. Start the message with the mention, as in `@YourApp /approve`
+or `@YourApp /deny`, so that Slack does not take it for a slash command, as
+it does with `/verify`. This holds in channels and in DMs, whatever **Only
+reply when mentioned** says. The commands are `/approve`, `/approve always`, `/deny`, the
 same three with a backslash (`\approve`, `\approve always`, `\deny`), and
 `/approve <workflow>` / `/deny <workflow>`. Case and extra spaces do not matter.
 Once the mentions of this app are removed, the message must hold nothing but
