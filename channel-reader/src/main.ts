@@ -172,6 +172,17 @@ const SLACK_VERIFICATION_SCAN_INTERVAL_MS = 60 * 1000
 const TOOL_APPROVAL_ACTION_RE = /^tool:([alcsd]):([A-Za-z0-9_-]{16})$/
 const UNKNOWN_TOOL_APPROVAL_RE = /^tool:[A-Za-z]+:[A-Za-z0-9_-]{16}$/
 const SHELL_CARD_ONCE_NOTICE = '/approve allows this command once.'
+/** Text commands that decide the pending tool approval, compared trimmed and lower-cased. */
+const TOOL_APPROVAL_TEXT_COMMANDS: ReadonlySet<string> = new Set([
+  '/approve',
+  '/approve always',
+  '/deny',
+  '\\approve',
+  '\\approve always',
+  '\\deny',
+])
+const SLACK_APPROVAL_COMMAND_MENTION_NOTICE =
+  'Approval commands must mention this bot. Send it again starting with a mention of me, for example: @bot /approve'
 /**
  * Periodic CommunicationChannel resync interval (production mode only).
  * Even when no watch event fires, a re-list every 60 s self-heals missed
@@ -1054,6 +1065,9 @@ export class ChannelReader {
         providerTarget,
       },
       rawData: handoff.rawData ?? {},
+      // The hand-off body is not validated, so a reader that predates the field
+      // omits it; anything but an explicit true counts as not mentioned.
+      mentionedTargetBot: handoff.mentionedTargetBot === true,
     }
   }
 
@@ -1627,7 +1641,9 @@ export class ChannelReader {
 
   /**
    * Handle received messages by forwarding them to mcp-host and replying with LLM response.
-   * Intercepts /approve and /deny commands when an approval is pending.
+   * Intercepts /approve and /deny commands when an approval is pending. On Slack,
+   * a text approval command that does not mention the receiving bot gets a notice
+   * and decides nothing.
    */
   async handleMessages(messages: Message[]): Promise<void> {
     for (const msg of messages) {
@@ -1692,18 +1708,27 @@ export class ChannelReader {
         continue
       }
       const workflowApprovalDecision = parseWorkflowApprovalDecisionCommand(msg)
+      const isToolApprovalTextCommand = TOOL_APPROVAL_TEXT_COMMANDS.has(trimmed)
+      // A Slack text approval command decides only when it mentions the bot of
+      // the receiving channel: several of our bots can share one conversation,
+      // and a bare command would otherwise be acted on by each of them. The
+      // command is answered with a notice instead of being dropped silently.
+      if (
+        msg.channelType === 'slack' &&
+        (workflowApprovalDecision || isToolApprovalTextCommand) &&
+        msg.mentionedTargetBot !== true
+      ) {
+        console.warn(
+          `[Main] Slack approval command from ${msg.sender} in ${msg.channelId} does not mention this bot; replying with the mention notice`
+        )
+        await this.sendReply(msg, SLACK_APPROVAL_COMMAND_MENTION_NOTICE)
+        continue
+      }
       if (workflowApprovalDecision) {
         await this.workflowApprovalCoordinator.handleDecisionCommand(msg, workflowApprovalDecision)
         continue
       }
-      if (
-        trimmed === '/approve' ||
-        trimmed === '/approve always' ||
-        trimmed === '/deny' ||
-        trimmed === '\\approve' ||
-        trimmed === '\\approve always' ||
-        trimmed === '\\deny'
-      ) {
+      if (isToolApprovalTextCommand) {
         await this.handleApprovalCommand(msg, trimmed.replace(/^\\/, '/') as ToolApprovalDecision)
         continue
       }

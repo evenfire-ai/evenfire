@@ -63,6 +63,7 @@ function slackHandoff(channelName: string): SlackMessageHandoff {
     providerMessageTs: '1764500000.000100',
     responseThreadTs: null,
     providerTarget: target(channelName),
+    mentionedTargetBot: false,
   }
 }
 
