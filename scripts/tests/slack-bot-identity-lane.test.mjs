@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict'
+import { execFileSync, spawn } from 'node:child_process'
 import crypto from 'node:crypto'
 import fs from 'node:fs'
 import { createRequire } from 'node:module'
+import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
@@ -342,4 +344,357 @@ test('zero Provider Event lines is a harness failure, not a red scenario', async
   assert.equal(verdict.exitCode, 2)
   assert.ok(verdict.lines.some(line => /no Provider Event line/.test(line)))
   assert.equal(verdict.lines.some(line => line.startsWith('SCENARIO')), false)
+})
+
+// ---------------------------------------------------------------------------
+// Signals during the lane's exit trap (S22, S22t, S22b, S22p). The lane runs in
+// its own process group against the stateful kubectl stub
+// (fixtures/slack-lane-kubectl-stub.pl), first on PATH, so no case can reach a
+// cluster. A case blocks the stub in one call, waits for the stub's marker and
+// signals the whole group, as T2's runner does. The verdict each signal gets
+// comes from the probe table (fixtures/kubectl-signal-probe.txt).
+// ---------------------------------------------------------------------------
+
+const repoRoot = path.resolve(here, '../..')
+const lanePath = path.join(repoRoot, 'scripts/e2e/e2e-slack-bot-identity.sh')
+const laneRealDir = fs.realpathSync(laneDir)
+const stubSource = path.join(here, 'fixtures/slack-lane-kubectl-stub.pl')
+const probeTablePath = path.join(here, 'fixtures/kubectl-signal-probe.txt')
+const LANE_CONTEXT = 'clerum-slack-lane-0123abcd'
+const ROOT_ENV = 'WORKFLOW_APPROVAL_SLACK_API_ROOT'
+const FAIL_LINE = 'FAIL: cleanup did not restore the profile; inspect it before the next run'
+const RESTORING = 'cleanup: restoring the profile'
+const AGAIN = 'ended while a signal arrived; running it again'
+const EMPTY_STATE = { env: '', objects: {}, revision: 'rev-before', counters: {} }
+const EXIT_BY_SIGNAL = { SIGHUP: 129, SIGINT: 130, SIGQUIT: 131, SIGTERM: 143 }
+const LANE_RUN_LIMIT_MS = 90_000
+
+const fakeImage = /^\s*image:\s*(\S+)/m.exec(fs.readFileSync(path.join(laneDir, 'manifests.yaml'), 'utf8'))[1]
+
+function laneShells() {
+  const shells = ['/bin/bash']
+  const onPath = execFileSync('/bin/sh', ['-c', 'command -v bash'], { encoding: 'utf8' }).trim()
+  if (fs.realpathSync(onPath) !== fs.realpathSync('/bin/bash')) shells.push(onPath)
+  return shells
+}
+
+function readProbeTable() {
+  const rows = new Map()
+  for (const line of fs.readFileSync(probeTablePath, 'utf8').split('\n')) {
+    if (!line.trim() || line.startsWith('#')) continue
+    const [verb, signal, shape, verdict] = line.trim().split(/\s+/)
+    rows.set(`${verb} ${signal} ${shape}`, verdict)
+  }
+  return rows
+}
+
+const LINES = {
+  rootRead: `-n control-plane get deployment control-api -o jsonpath={.spec.template.spec.containers[?(@.name=="control-api")].env[?(@.name=="${ROOT_ENV}")].value}`,
+  unset: `-n control-plane set env deployment/control-api -c control-api ${ROOT_ENV}-`,
+  capiRollout: '-n control-plane rollout status deployment/control-api --timeout=90s',
+  crRollout: '-n channels rollout status deployment/channel-reader-chatllm --timeout=90s',
+  fakeRollout: '-n channels rollout status deployment/fake-slack-provider --timeout=120s',
+}
+
+// The 11 calls of cleanup in stub mode A: name, verb class, command line
+// (without the context) and its occurrence in the run. The root read also runs
+// once in the preconditions; every other line runs only in cleanup.
+const CLEANUP_CALLS = [
+  ['delete channel lane-slack-a', 'delete', '-n channels delete communicationchannel lane-slack-a --ignore-not-found --timeout=20s', 1],
+  ['delete secret cc-lane-slack-a-credentials', 'delete', '-n channels delete secret cc-lane-slack-a-credentials --ignore-not-found', 1],
+  ['delete channel lane-slack-b', 'delete', '-n channels delete communicationchannel lane-slack-b --ignore-not-found --timeout=20s', 1],
+  ['delete secret cc-lane-slack-b-credentials', 'delete', '-n channels delete secret cc-lane-slack-b-credentials --ignore-not-found', 1],
+  ['delete secret fake-slack-provider-apps', 'delete', '-n channels delete secret fake-slack-provider-apps --ignore-not-found', 1],
+  ['unset', 'set-env', LINES.unset, 1],
+  ['control-api rollout', 'rollout-status', LINES.capiRollout, 1],
+  ['root read', 'get', LINES.rootRead, 2],
+  ['delete -f', 'delete', `delete -f ${path.join(laneRealDir, 'manifests.yaml')} --ignore-not-found --timeout=20s`, 1],
+  ['delete configmap', 'delete', '-n channels delete configmap fake-slack-provider --ignore-not-found', 1],
+  ['channel-reader rollout', 'rollout-status', LINES.crRollout, 1],
+].map(([name, verbClass, line, occurrence]) => ({ name, verbClass, line, occurrence }))
+
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
+
+function processAlive(pid) {
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (error) {
+    if (error.code === 'ESRCH') return false
+    throw error
+  }
+}
+
+// runLane: one lane run in stub mode A. `during(run)` drives the case while the
+// lane runs: run.waitMarker(n), run.signal(name), run.closeOutput(), run.exited().
+async function runLane({ shell, actions = [], state = EMPTY_STATE, pipes = false, during }) {
+  const work = fs.mkdtempSync(path.join(os.tmpdir(), 'slack-lane-signal-'))
+  const bin = path.join(work, 'bin')
+  const stubDir = path.join(work, 'stub')
+  const evidence = path.join(work, 'evidence')
+  for (const dir of [bin, stubDir, evidence]) fs.mkdirSync(dir)
+  fs.copyFileSync(stubSource, path.join(bin, 'kubectl'))
+  fs.chmodSync(path.join(bin, 'kubectl'), 0o755)
+  fs.writeFileSync(path.join(stubDir, 'state.json'), JSON.stringify(state))
+  fs.writeFileSync(path.join(stubDir, 'actions'), actions.map(line => `${line}\n`).join(''))
+  const env = {
+    HOME: process.env.HOME,
+    PATH: `${bin}:${process.env.PATH}`,
+    SLACK_LANE_STUB_DIR: stubDir,
+    SLACK_LANE_STUB_TABLE: probeTablePath,
+    SLACK_LANE_STUB_MODE: 'A',
+    SLACK_LANE_STUB_IMAGE: fakeImage,
+    KUBECONTEXT: LANE_CONTEXT,
+    MINIKUBE_PROFILE: LANE_CONTEXT,
+    T2_HEALTHCHECK_KILL_GRACE_SECONDS: '300',
+    SLACK_LANE_EVIDENCE_DIR: evidence,
+  }
+  const outFd = fs.openSync(path.join(work, 'out.txt'), 'w')
+  const child = spawn(shell, [lanePath], {
+    detached: true,
+    env,
+    stdio: pipes ? ['ignore', 'pipe', 'pipe'] : ['ignore', outFd, outFd],
+  })
+  if (pipes) {
+    child.stdout.on('data', chunk => fs.writeSync(outFd, chunk))
+    child.stderr.on('data', chunk => fs.writeSync(outFd, chunk))
+  }
+  let exit = null
+  const exited = new Promise((resolve, reject) => {
+    child.on('error', reject)
+    child.on('exit', (code, signal) => {
+      exit = { code, signal }
+      resolve(exit)
+    })
+  })
+  const run = {
+    pid: child.pid,
+    exited: () => exit !== null,
+    signal: name => process.kill(-child.pid, name),
+    closeOutput: () => {
+      child.stdout.destroy()
+      child.stderr.destroy()
+    },
+    async waitMarker(n) {
+      const marker = path.join(stubDir, `marker-${n}`)
+      for (let waited = 0; waited < 30_000; waited += 50) {
+        if (fs.existsSync(marker)) {
+          const pid = Number(fs.readFileSync(marker, 'utf8').trim())
+          if (pid > 0) return pid
+        }
+        if (exit !== null) throw new Error(`the lane exited before marker-${n}`)
+        await sleep(50)
+      }
+      throw new Error(`no marker-${n} after 30 s`)
+    },
+  }
+  let timer
+  try {
+    const watchdog = new Promise((resolve, reject) => {
+      timer = setTimeout(() => reject(new Error(`the lane did not exit within ${LANE_RUN_LIMIT_MS} ms`)), LANE_RUN_LIMIT_MS)
+    })
+    const [, result] = await Promise.all([
+      during ? during(run) : Promise.resolve(),
+      Promise.race([exited, watchdog]),
+    ])
+    clearTimeout(timer)
+    const calls = fs
+      .readFileSync(path.join(stubDir, 'calls.log'), 'utf8')
+      .split('\n')
+      .filter(Boolean)
+      .map(line => line.replace(new RegExp(`^(\\w+) --context ${LANE_CONTEXT} `), '$1 '))
+    const runs = fs.readdirSync(evidence).filter(name => name.startsWith('run-'))
+    assert.equal(runs.length, 1, 'one run directory')
+    const cleanupLogPath = path.join(evidence, runs[0], 'cleanup.log')
+    const cleanupLog = fs.existsSync(cleanupLogPath) ? fs.readFileSync(cleanupLogPath, 'utf8') : null
+    const finalState = JSON.parse(fs.readFileSync(path.join(stubDir, 'state.json'), 'utf8'))
+    fs.closeSync(outFd)
+    const output = fs.readFileSync(path.join(work, 'out.txt'), 'utf8')
+    fs.rmSync(work, { recursive: true, force: true })
+    return { ...result, calls, cleanupLog, state: finalState, output }
+  } catch (error) {
+    clearTimeout(timer)
+    if (exit === null) process.kill(-child.pid, 'SIGKILL')
+    error.message += `\n(work directory kept: ${work})`
+    throw error
+  }
+}
+
+const count = (calls, entry) => calls.filter(line => line === entry).length
+const againLines = cleanupLog => cleanupLog.split('\n').filter(line => line.endsWith(AGAIN)).length
+
+function explain(result) {
+  return `exit ${result.code} signal ${result.signal}\n--- stub log:\n${result.calls.join('\n')}\n--- cleanup.log:\n${result.cleanupLog}\n--- output:\n${result.output}`
+}
+
+// RESTORED for a mode A run, whose three run flags are all true.
+function assertRestored(result) {
+  const why = explain(result)
+  assert.equal(result.state.env, '', `the env value is removed\n${why}`)
+  assert.deepEqual(result.state.objects, {}, `no lane object is left\n${why}`)
+  assert.ok(result.calls.includes(`done ${LINES.capiRollout}`), `the control-api rollout completed\n${why}`)
+  assert.ok(result.calls.includes(`done ${LINES.crRollout}`), `the channel-reader rollout completed\n${why}`)
+}
+
+function assertNoFailLine(result) {
+  assert.ok(result.cleanupLog !== null, `cleanup.log exists\n${explain(result)}`)
+  assert.equal(result.cleanupLog.includes(FAIL_LINE), false, `no FAIL line\n${explain(result)}`)
+}
+
+function assertEndedByCode(result, code) {
+  assert.equal(result.signal, null, `the lane ends by an exit code, not by a signal\n${explain(result)}`)
+  assert.equal(result.code, code, `exit code ${code}\n${explain(result)}`)
+}
+
+const probeRows = readProbeTable()
+const shells = laneShells()
+
+test('the probe table has the 32 rows the stub and these cases read', () => {
+  assert.equal(probeRows.size, 32)
+  for (const call of CLEANUP_CALLS) {
+    for (const signal of ['HUP', 'INT', 'QUIT', 'TERM']) {
+      assert.ok(probeRows.has(`${call.verbClass} ${signal} B`), `${call.verbClass} ${signal} B`)
+    }
+  }
+})
+
+function s22Cases() {
+  const cases = []
+  for (const call of CLEANUP_CALLS) cases.push({ call, signal: 'TERM' })
+  for (const name of ['unset', 'root read', 'control-api rollout']) {
+    const call = CLEANUP_CALLS.find(candidate => candidate.name === name)
+    for (const signal of ['HUP', 'INT', 'QUIT']) cases.push({ call, signal })
+  }
+  return cases
+}
+
+test('S22: one graceful signal inside a cleanup call does not stop the restore', { concurrency: 6 }, async t => {
+  const cases = s22Cases()
+  assert.equal(cases.length, 20)
+  await Promise.all(
+    shells.flatMap(shell =>
+      cases.map(({ call, signal }) => {
+        const verdict = probeRows.get(`${call.verbClass} ${signal} B`)
+        const survives = verdict === 'running'
+        return t.test(`${shell}: ${signal} during ${call.name} (probe: ${verdict})`, async () => {
+          let markerSeen = false
+          let aliveAfterSignal = null
+          const result = await runLane({
+            shell,
+            actions: [`block=3 ${call.occurrence} ${call.line}`],
+            async during(run) {
+              const stubPid = await run.waitMarker(1)
+              markerSeen = true
+              run.signal(`SIG${signal}`)
+              if (survives) {
+                await sleep(1000)
+                aliveAfterSignal = !run.exited() && processAlive(stubPid)
+              }
+            },
+          })
+          const why = explain(result)
+          assert.equal(markerSeen, true, 'witness: the marker existed before the signal')
+          const starts = count(result.calls, `start ${call.line}`) - (call.occurrence - 1)
+          const dones = count(result.calls, `done ${call.line}`) - (call.occurrence - 1)
+          if (survives) {
+            assert.equal(aliveAfterSignal, true, `witness: the lane and the call still run 1 s after the signal\n${why}`)
+            assert.equal(starts, 1, `one start\n${why}`)
+            assert.equal(dones, 1, `one done\n${why}`)
+            assert.equal(againLines(result.cleanupLog), 0, `no second attempt\n${why}`)
+          } else {
+            assert.equal(starts, 2, `two starts\n${why}`)
+            assert.equal(dones, 1, `one done\n${why}`)
+            assert.equal(againLines(result.cleanupLog), 1, `one "running it again" line\n${why}`)
+          }
+          assertRestored(result)
+          const unsetDone = result.calls.lastIndexOf(`done ${LINES.unset}`)
+          assert.ok(unsetDone >= 0, `the unset is done\n${why}`)
+          assert.ok(result.calls.lastIndexOf(`done ${LINES.rootRead}`) > unsetDone, `the root read is done after the unset\n${why}`)
+          assertNoFailLine(result)
+          assertEndedByCode(result, 2)
+        })
+      }),
+    ),
+  )
+})
+
+test('S22t, S22b, S22p: signals in both attempts, during setup, and with closed output', { concurrency: 6 }, async t => {
+  const subtests = []
+  for (const shell of shells) {
+    subtests.push(
+      t.test(`${shell}: S22t TERM in both attempts of the unset`, async () => {
+        const markers = []
+        const result = await runLane({
+          shell,
+          actions: [`block=3 1 ${LINES.unset}`, `block=3 2 ${LINES.unset}`],
+          async during(run) {
+            markers.push(await run.waitMarker(1))
+            run.signal('SIGTERM')
+            markers.push(await run.waitMarker(2))
+            run.signal('SIGTERM')
+          },
+        })
+        const why = explain(result)
+        assert.equal(markers.length, 2, 'witness: two markers')
+        assertEndedByCode(result, 2)
+        assert.ok(result.cleanupLog.includes(FAIL_LINE), `FAIL line\n${why}`)
+        assert.notEqual(result.state.env, '', `the env value is still set\n${why}`)
+        assert.equal(count(result.calls, `start ${LINES.unset}`), 2, `two starts for the unset\n${why}`)
+        assert.equal(count(result.calls, `done ${LINES.unset}`), 0, `no done for the unset\n${why}`)
+      }),
+    )
+    for (const signal of ['SIGHUP', 'SIGINT', 'SIGQUIT', 'SIGTERM']) {
+      subtests.push(
+        t.test(`${shell}: S22b ${signal} during the setup rollout`, async () => {
+          let markerSeen = false
+          const result = await runLane({
+            shell,
+            actions: [`block=3 1 ${LINES.fakeRollout}`],
+            async during(run) {
+              await run.waitMarker(1)
+              markerSeen = true
+              run.signal(signal)
+            },
+          })
+          assert.equal(markerSeen, true, 'witness: the marker')
+          assertEndedByCode(result, EXIT_BY_SIGNAL[signal])
+          assertRestored(result)
+          assertNoFailLine(result)
+        }),
+      )
+    }
+    for (const withTerm of [true, false]) {
+      subtests.push(
+        t.test(`${shell}: S22p closed stdout and stderr, ${withTerm ? 'then TERM' : 'no signal'}`, async () => {
+          let markerSeen = false
+          const result = await runLane({
+            shell,
+            pipes: true,
+            actions: [`block=3 1 ${LINES.fakeRollout}`],
+            async during(run) {
+              await run.waitMarker(1)
+              markerSeen = true
+              run.closeOutput()
+              if (withTerm) run.signal('SIGTERM')
+            },
+          })
+          const why = explain(result)
+          assert.equal(markerSeen, true, 'witness: the marker')
+          assert.ok(result.cleanupLog !== null && result.cleanupLog.length > 0, `witness: cleanup.log is not empty\n${why}`)
+          // With stdout and stderr closed, bash reports the TERM-killed child on
+          // the closed stderr, which raises SIGPIPE; bash runs the pending PIPE
+          // trap (13) before the TERM trap (15), so both cases end with 141
+          // under /bin/bash and bash 5.
+          assertEndedByCode(result, 141)
+          assertRestored(result)
+          if (withTerm) {
+            assert.ok(result.cleanupLog.includes(RESTORING), `cleanup.log holds the restoring line\n${why}`)
+            assertNoFailLine(result)
+          }
+        }),
+      )
+    }
+  }
+  assert.equal(subtests.length, shells.length * 7)
+  await Promise.all(subtests)
 })

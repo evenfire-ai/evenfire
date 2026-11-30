@@ -1,0 +1,52 @@
+# kubectl signal probe for the Slack bot identity lane's cleanup.
+# Read by scripts/tests/fixtures/slack-lane-kubectl-stub.pl (its signal handling)
+# and by the lane tests (the verdict each signal case expects).
+#
+# kubectl: v1.36.2 (Homebrew kubernetes-cli 1.36.2), measured 2026-11-30.
+# Shells: /bin/bash 3.2.57 and bash 5.3.15 gave identical rows.
+# Method: no cluster and no network. The kubeconfig's server was a local listener
+# that accepts connections and never answers, so every row was taken while
+# kubectl was blocked on its first API request (discovery). The watch phase of
+# `rollout status` was not measured; the source read says it exits 1 there
+# (kubectl pkg/cmd/rollout/rollout_status.go:200-201, pkg/util/interrupt).
+# The signal was sent to the kubectl process only, 1 s after it started.
+#   shape A: foreground child of a shell whose handlers are the lane's main-body
+#            handlers (exit 129/130/131/141/143).
+#   shape B: background child of a shell in cleanup's trap state
+#            (trap 'cleanup_signal=1' HUP INT QUIT TERM; trap '' PIPE).
+# Verdict: status=<n> (kubectl ended with that status within 1 s of the signal)
+# or running (kubectl was still running 1 s after the signal).
+#
+# verb-class signal shape verdict
+rollout-status HUP A status=129
+rollout-status HUP B status=129
+rollout-status INT A status=130
+rollout-status INT B running
+rollout-status QUIT A status=2
+rollout-status QUIT B status=2
+rollout-status TERM A status=143
+rollout-status TERM B status=143
+get HUP A status=129
+get HUP B status=129
+get INT A status=130
+get INT B running
+get QUIT A status=2
+get QUIT B status=2
+get TERM A status=143
+get TERM B status=143
+delete HUP A status=129
+delete HUP B status=129
+delete INT A status=130
+delete INT B running
+delete QUIT A status=2
+delete QUIT B status=2
+delete TERM A status=143
+delete TERM B status=143
+set-env HUP A status=129
+set-env HUP B status=129
+set-env INT A status=130
+set-env INT B running
+set-env QUIT A status=2
+set-env QUIT B status=2
+set-env TERM A status=143
+set-env TERM B status=143

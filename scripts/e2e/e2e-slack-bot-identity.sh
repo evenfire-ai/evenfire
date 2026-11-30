@@ -14,6 +14,8 @@
 #   make minikube-t2-slack-bot-identity
 # Everything the lane creates or changes is restored by its exit trap, and the
 # control-api and channel-reader rollouts are Ready again before it returns.
+# The trap's own lines and its kubectl output are kept in
+# <run dir>/cleanup.log, so they survive a closed stdout or stderr.
 #
 # Exit codes: 0 every scenario green; 1 a scenario is red; 2 harness or
 # precondition failure (including a failed cleanup).
@@ -38,9 +40,14 @@ FAKE_APPS_SECRET=fake-slack-provider-apps
 LANE_CHANNELS="lane-slack-a lane-slack-b"
 SLACK_ROOT_ENV=WORKFLOW_APPROVAL_SLACK_API_ROOT
 ROLLOUT_TIMEOUT=120s
-# The exit trap must finish inside T2's 300-second kill grace: two channel
-# deletes (30 s each), two rollouts and the revision wait stay under 270 s.
+# The exit trap must finish inside T2's 300-second kill grace. Every kubectl
+# call of cleanup runs through cleanup_step, under a cap that ends it with KILL,
+# and no attempt starts once the 265-second budget is spent. An attempt ends at
+# most 1 s after its limit and the revision wait sleeps at most 3 s past the
+# budget, so cleanup ends at most 270 s after it starts, whatever signals arrive.
+CLEANUP_BUDGET_SECONDS=265
 CLEANUP_ROLLOUT_TIMEOUT=90s
+CLEANUP_DELETE_TIMEOUT=20s
 CLEANUP_REVISION_SECONDS=30
 HANDOFF_READY_SECONDS=120
 LOG_WAIT_SECONDS=90
@@ -143,69 +150,207 @@ CREATED_OBJECTS=false
 CREATED_MANIFESTS=false
 CONTROL_API_PATCHED=false
 LANE_REVISION=''
+cleanup_signal=0
+cleanup_deadline=0
+pipe_exit=''
+CLEANUP_LABEL=''
+CONTROL_API_ROOT_JSONPATH="jsonpath={.spec.template.spec.containers[?(@.name==\"$CONTROL_API\")].env[?(@.name==\"$SLACK_ROOT_ENV\")].value}"
+CHANNEL_READER_REVISION_JSONPATH='jsonpath={.spec.template.metadata.annotations.clerum\.io/credentials-revision}'
 
 control_api_slack_root() {
-  kctl -n "$CONTROL_PLANE_NS" get deployment "$CONTROL_API" \
-    -o "jsonpath={.spec.template.spec.containers[?(@.name==\"$CONTROL_API\")].env[?(@.name==\"$SLACK_ROOT_ENV\")].value}"
+  kctl -n "$CONTROL_PLANE_NS" get deployment "$CONTROL_API" -o "$CONTROL_API_ROOT_JSONPATH"
 }
 
+# cleanup_say <text>: one line of cleanup output. It is appended to cleanup.log
+# and written to stderr; a failed write to stderr (its reader is gone) is
+# ignored, because cleanup.log keeps the line.
+cleanup_say() {
+  printf '%s\n' "$*" >>"$RUN_DIR/cleanup.log"
+  printf '%s\n' "$*" >&2 2>/dev/null || :
+}
+
+# cleanup_label <kubectl args...>: sets CLEANUP_LABEL to "kubectl <verb> <kind>"
+# without a subshell, which would run without cleanup's signal handlers.
+cleanup_label() {
+  local verb kind
+  if [ "$1" = -n ]; then
+    shift 2
+  fi
+  case "$1" in
+    set | rollout)
+      verb="$1 $2"
+      kind=$3
+      ;;
+    *)
+      verb=$1
+      kind=$2
+      ;;
+  esac
+  if [ "$kind" = -f ]; then
+    kind="-f ${3##*/}"
+  fi
+  CLEANUP_LABEL="kubectl $verb $kind"
+}
+
+# cleanup_step <cap seconds> <out> <kubectl args...>: runs one kubectl call of
+# cleanup, at most twice, and returns its status.
+#   - Each attempt is limited to min(cap, seconds left of cleanup's budget); an
+#     attempt that would get no time is not started (status 124).
+#   - The call is kctl's command line, exec'd in a background subshell so its pid
+#     is kubectl's. It is polled once a second and measured with SECONDS; at the
+#     limit it is ended with KILL (status 124).
+#   - <out> is `log` (both streams appended to cleanup.log) or a file that
+#     receives stdout (stderr is appended to cleanup.log).
+#   - A call that ends with a status other than 0 while cleanup's handler noted
+#     a signal is run once more. The exit status alone never decides that: the
+#     runner sends one graceful signal, which ends some calls with their own
+#     status (a rollout) and is ignored by others.
+# shellcheck disable=SC2329 # Invoked by cleanup.
+cleanup_step() {
+  local cap=$1 out=$2 attempt=0 limit start pid status
+  shift 2
+  local cmd=("$KUBECTL_BIN")
+  if [ -n "$E2E_KUBECONTEXT" ]; then
+    cmd+=(--context "$E2E_KUBECONTEXT")
+  fi
+  cmd+=("$@")
+  cleanup_label "$@"
+  while :; do
+    attempt=$((attempt + 1))
+    limit=$((cleanup_deadline - SECONDS))
+    if [ "$cap" -lt "$limit" ]; then
+      limit=$cap
+    fi
+    if [ "$limit" -le 0 ]; then
+      cleanup_say "cleanup: no budget left for $CLEANUP_LABEL"
+      return 124
+    fi
+    cleanup_signal=0
+    if [ "$out" = log ]; then
+      (exec "${cmd[@]}") >>"$RUN_DIR/cleanup.log" 2>&1 &
+    else
+      (exec "${cmd[@]}") >"$out" 2>>"$RUN_DIR/cleanup.log" &
+    fi
+    pid=$!
+    start=$SECONDS
+    # A trapped signal makes `wait` return early while the call still runs, so
+    # the call's status is read only once its pid is gone.
+    while kill -0 "$pid" 2>/dev/null; do
+      if [ $((SECONDS - start)) -ge "$limit" ]; then
+        kill -KILL "$pid" 2>/dev/null
+        wait "$pid" 2>/dev/null
+        cleanup_say "cleanup: $CLEANUP_LABEL exceeded ${limit}s"
+        return 124
+      fi
+      sleep 1
+    done
+    wait "$pid"
+    status=$?
+    if [ "$status" -eq 0 ]; then
+      return 0
+    fi
+    if [ "$cleanup_signal" -eq 1 ] && [ "$attempt" -eq 1 ]; then
+      cleanup_say "cleanup: $CLEANUP_LABEL ended while a signal arrived; running it again"
+      continue
+    fi
+    return "$status"
+  done
+}
+
+# The EXIT trap. It restores only what this run changed: every step is gated on
+# the run flag set just before the change it undoes. It survives HUP, INT, QUIT
+# and TERM (noted for cleanup_step) and ignores PIPE, so a closed stdout or
+# stderr cannot end it.
 # shellcheck disable=SC2329 # Invoked by the EXIT trap.
 cleanup() {
-  local rc=$? failed=0 name
-  trap - EXIT INT TERM
+  local rc=$? failed=0 name root_file revision_file current loop_end
+  trap 'cleanup_signal=1' HUP INT QUIT TERM
+  trap '' PIPE
+  trap - EXIT
   set +e
-  log 'cleanup: restoring the profile'
+  cleanup_deadline=$((SECONDS + CLEANUP_BUDGET_SECONDS))
+  cleanup_say 'cleanup: restoring the profile'
   if [ "$CREATED_OBJECTS" = true ]; then
     for name in $LANE_CHANNELS; do
-      kctl -n "$CHANNELS_NS" delete communicationchannel "$name" --ignore-not-found --timeout=30s || failed=1
-      kctl -n "$CHANNELS_NS" delete secret "cc-${name}-credentials" --ignore-not-found || failed=1
+      cleanup_step 25 log -n "$CHANNELS_NS" delete communicationchannel "$name" \
+        --ignore-not-found --timeout="$CLEANUP_DELETE_TIMEOUT" || failed=1
+      cleanup_step 10 log -n "$CHANNELS_NS" delete secret "cc-${name}-credentials" --ignore-not-found || failed=1
     done
-    kctl -n "$CHANNELS_NS" delete secret "$FAKE_APPS_SECRET" --ignore-not-found || failed=1
+    cleanup_step 10 log -n "$CHANNELS_NS" delete secret "$FAKE_APPS_SECRET" --ignore-not-found || failed=1
   fi
   if [ "$CONTROL_API_PATCHED" = true ]; then
-    kctl -n "$CONTROL_PLANE_NS" set env "deployment/$CONTROL_API" -c "$CONTROL_API" "${SLACK_ROOT_ENV}-" || failed=1
-    kctl -n "$CONTROL_PLANE_NS" rollout status "deployment/$CONTROL_API" --timeout="$CLEANUP_ROLLOUT_TIMEOUT" || failed=1
-    if ! restored_root="$(control_api_slack_root)" || [ -n "$restored_root" ]; then
-      echo "cleanup: cannot confirm that $SLACK_ROOT_ENV was removed from $CONTROL_API" >&2
+    cleanup_step 10 log -n "$CONTROL_PLANE_NS" set env "deployment/$CONTROL_API" -c "$CONTROL_API" \
+      "${SLACK_ROOT_ENV}-" || failed=1
+    cleanup_step 95 log -n "$CONTROL_PLANE_NS" rollout status "deployment/$CONTROL_API" \
+      --timeout="$CLEANUP_ROLLOUT_TIMEOUT" || failed=1
+    # The read goes to a file, not through $(...): a command substitution runs
+    # without cleanup's handlers. Only a read that ends with status 0 and an
+    # empty value confirms the removal.
+    root_file="$RUN_DIR/cleanup-control-api-root.txt"
+    if ! cleanup_step 10 "$root_file" -n "$CONTROL_PLANE_NS" get deployment "$CONTROL_API" \
+      -o "$CONTROL_API_ROOT_JSONPATH" || [ -s "$root_file" ]; then
+      cleanup_say "cleanup: cannot confirm that $SLACK_ROOT_ENV was removed from $CONTROL_API"
       failed=1
     fi
   fi
   if [ "$CREATED_MANIFESTS" = true ]; then
-    kctl delete -f "$LANE_DIR/manifests.yaml" --ignore-not-found || failed=1
-    kctl -n "$CHANNELS_NS" delete configmap "$FAKE" --ignore-not-found || failed=1
+    cleanup_step 25 log delete -f "$LANE_DIR/manifests.yaml" --ignore-not-found \
+      --timeout="$CLEANUP_DELETE_TIMEOUT" || failed=1
+    cleanup_step 10 log -n "$CHANNELS_NS" delete configmap "$FAKE" --ignore-not-found || failed=1
   fi
   if [ "$CREATED_OBJECTS" = true ]; then
     # HCC patches channel-reader's credentials revision asynchronously after the
     # channels are deleted; wait for that patch before waiting for the rollout,
-    # or the rollout check can pass on the lane's own revision.
+    # or the rollout check can pass on the lane's own revision. The wait is
+    # measured with SECONDS, so a sleep that a signal ends early does not
+    # shorten it, and it never runs past cleanup's budget.
     if [ -n "$LANE_REVISION" ]; then
-      local waited=0 current
+      revision_file="$RUN_DIR/cleanup-channel-reader-revision.txt"
+      loop_end=$((SECONDS + CLEANUP_REVISION_SECONDS))
+      if [ "$loop_end" -gt "$cleanup_deadline" ]; then
+        loop_end=$cleanup_deadline
+      fi
       while :; do
-        current="$(kctl -n "$CHANNELS_NS" get deployment "$CHANNEL_READER" -o jsonpath='{.spec.template.metadata.annotations.clerum\.io/credentials-revision}')" || {
+        cleanup_step 5 "$revision_file" -n "$CHANNELS_NS" get deployment "$CHANNEL_READER" \
+          -o "$CHANNEL_READER_REVISION_JSONPATH" || {
           failed=1
           break
         }
+        current=''
+        IFS= read -r current <"$revision_file"
         [ "$current" != "$LANE_REVISION" ] && break
-        if [ "$waited" -ge "$CLEANUP_REVISION_SECONDS" ]; then
-          echo "cleanup: $CHANNEL_READER still carries the lane's credentials revision" >&2
+        if [ "$SECONDS" -ge "$loop_end" ]; then
+          cleanup_say "cleanup: $CHANNEL_READER still carries the lane's credentials revision"
           failed=1
           break
         fi
         sleep 3
-        waited=$((waited + 3))
       done
     fi
-    kctl -n "$CHANNELS_NS" rollout status "deployment/$CHANNEL_READER" --timeout="$CLEANUP_ROLLOUT_TIMEOUT" || failed=1
+    cleanup_step 95 log -n "$CHANNELS_NS" rollout status "deployment/$CHANNEL_READER" \
+      --timeout="$CLEANUP_ROLLOUT_TIMEOUT" || failed=1
   fi
   if [ "$failed" -ne 0 ]; then
-    echo 'FAIL: cleanup did not restore the profile; inspect it before the next run' >&2
+    cleanup_say 'FAIL: cleanup did not restore the profile; inspect it before the next run'
     [ "$rc" -eq 0 ] || [ "$rc" -eq 1 ] && rc=2
   fi
   exit "$rc"
 }
+# Each graceful signal and SIGPIPE end the main body through a handler, so the
+# EXIT trap runs and its exit code stands. The PIPE handler ignores later
+# SIGPIPEs first: with stderr closed, bash 5 writes its own message there on the
+# way out, and a second SIGPIPE running the handler again would skip cleanup.
+# It does not exit inside its own trap: it records 141 and sends TERM to the
+# shell, whose handler exits with that code. When a TERM is already pending (the
+# runner closed the output and sent TERM), bash runs PIPE first; a cleanup run
+# from inside the PIPE trap would leave that TERM pending, and bash 5 then makes
+# every `wait` in cleanup_step return 143 for calls that ended with 0.
 trap cleanup EXIT
+trap 'exit 129' HUP
 trap 'exit 130' INT
-trap 'exit 143' TERM
+trap 'exit 131' QUIT
+trap 'trap "" PIPE; pipe_exit=141; kill -s TERM $$' PIPE
+trap 'exit "${pipe_exit:-143}"' TERM
 
 header 'Preconditions'
 current_root="$(control_api_slack_root)" || die "cannot read deployment/$CONTROL_API"
