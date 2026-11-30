@@ -183,7 +183,13 @@ const DEFAULT_DRAIN_RETRY_MAX_MS = 30_000
 export const CHANNEL_ATTACHMENT_INGEST_ATTEMPT_TIMEOUT_MS = 60_000
 const DEFAULT_DRAIN_RETRY_BASE_DELAY_MS = 500
 const DEFAULT_DRAIN_RETRY_MAX_DELAY_MS = 5_000
-const MAX_ATTACHMENT_META_HEADER_BYTES = 16 * 1024
+/**
+ * Bound of the encoded `x-clerum-attachment-meta` header. mcp-host keeps Node's
+ * default 16 KiB limit for all request headers together, so the metadata header
+ * gets 8 KiB and the other headers keep room (R1-L19). Matches mcp-host's
+ * `CHANNEL_ATTACHMENT_META_MAX_ENCODED_BYTES`.
+ */
+const MAX_ATTACHMENT_META_HEADER_BYTES = 8 * 1024
 
 export class TaskResultHttpError extends Error {
   readonly status: number
@@ -279,7 +285,7 @@ export class RPCClient {
         ok: false,
         error: {
           code: 'attachment_metadata_too_large',
-          message: 'Attachment metadata header exceeded the 16 KiB limit.',
+          message: 'Attachment metadata header exceeded the 8 KiB limit.',
           retryable: false,
         },
       }

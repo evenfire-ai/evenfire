@@ -60,6 +60,16 @@ function makeMeta(
   }
 }
 
+/**
+ * Valid metadata whose filename brings the encoded header to about 9 KB: above
+ * the 8 KiB bound, below Node's 16 KiB limit for all headers (R1-L19).
+ */
+function oversizedValidMeta(
+  base: ChannelAttachmentIngestMetadataV1
+): ChannelAttachmentIngestMetadataV1 {
+  return { ...base, filename: `${'r'.repeat(6_400)}.pdf` }
+}
+
 function channelReaderHeaders(
   meta: ChannelAttachmentIngestMetadataV1,
   overrides: Record<string, string> = {}
@@ -191,7 +201,19 @@ describe('X4 — POST /v1/runtime/channel-attachments/ingest & handleMessageRout
     expect(activityCount).toBe(1)
   })
 
-  it('S22: rejects wrong caller, edge source mismatch, and >16 KiB metadata header with 403/400 and 0 writes', async () => {
+  it('T-L19-b: parseChannelAttachmentMetaHeader refuses valid metadata whose encoded header exceeds 8 KiB', () => {
+    const encoded = encodeMeta(oversizedValidMeta(makeMeta()))
+    expect(Buffer.byteLength(encoded)).toBeGreaterThan(8_192)
+    expect(Buffer.byteLength(encoded)).toBeLessThan(10_000)
+
+    const parsed = parseChannelAttachmentMetaHeader(encoded)
+
+    expect(parsed).toEqual({ ok: false, message: 'x-clerum-attachment-meta exceeds 8192 bytes' })
+    // Liveness: the same metadata with a short filename parses.
+    expect(parseChannelAttachmentMetaHeader(encodeMeta(makeMeta()))).toMatchObject({ ok: true })
+  })
+
+  it('S22: rejects wrong caller, edge source mismatch, and >8 KiB metadata header with 403/400 and 0 writes', async () => {
     const meta = makeMeta()
 
     // Wrong edge caller (rpc-proxy) -> blocked by runtimeEdgeGuard(['channel-reader']) (401/403).
@@ -210,15 +232,26 @@ describe('X4 — POST /v1/runtime/channel-attachments/ingest & handleMessageRout
     })
     expect(mismatchSender.status).toBe(403)
 
-    // Oversized x-clerum-attachment-meta (> 16 KiB): rejected by Node HTTP parser (431)
-    // and independently rejected by parseChannelAttachmentMetaHeader (400).
+    // Oversized x-clerum-attachment-meta (> 8 KiB, R1-L19): a valid metadata object whose
+    // encoded header is about 9 KB. It stays under Node's 16 KiB total header limit, so
+    // the parser's own bound answers with a JSON 400, not a body-less 431.
+    const oversizedEncoded = encodeMeta(oversizedValidMeta(meta))
+    expect(Buffer.byteLength(oversizedEncoded)).toBeGreaterThan(8_192)
+    expect(Buffer.byteLength(oversizedEncoded)).toBeLessThan(10_000)
     const oversizedMeta = await fetch(`${baseUrl}/v1/runtime/channel-attachments/ingest`, {
       method: 'POST',
-      headers: channelReaderHeaders(meta, { 'x-clerum-attachment-meta': 'a'.repeat(16_385) }),
+      headers: channelReaderHeaders(meta, { 'x-clerum-attachment-meta': oversizedEncoded }),
       body: Buffer.from('hello'),
     })
-    expect([400, 431]).toContain(oversizedMeta.status)
-    expect(parseChannelAttachmentMetaHeader('a'.repeat(16_385))).toMatchObject({ ok: false })
+    expect(oversizedMeta.status).toBe(400)
+    expect(await oversizedMeta.json()).toEqual({
+      ok: false,
+      error: {
+        code: 'invalid_attachment_metadata',
+        message: 'x-clerum-attachment-meta exceeds 8192 bytes',
+        retryable: false,
+      },
+    })
 
     // Malformed x-clerum-attachment-meta over HTTP -> 400.
     const malformedMeta = await fetch(`${baseUrl}/v1/runtime/channel-attachments/ingest`, {

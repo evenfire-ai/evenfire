@@ -450,6 +450,46 @@ describe('ChannelReader inbound concurrency, auth ordering, retries & revocation
     expect(receipt).toMatchObject({ ok: true, attachmentId: 'att-after-drain' })
   })
 
+  it('T-L19-a · metadata whose encoded header exceeds 8 KiB is refused before any request (R1-L19)', async () => {
+    const fetchMock = vi.fn(async () => new Response('{}', { status: 200 }))
+    vi.stubGlobal('fetch', fetchMock)
+    const metadata = {
+      channelType: 'slack' as const,
+      channelId: 'C1',
+      sender: 'U1',
+      messageId: '1700.1',
+      providerIdentity: {
+        medium: 'slack' as const,
+        providerUserId: 'U1',
+        providerWorkspaceId: 'T1',
+        providerChannelId: 'C1',
+        providerEventId: 'slack:T1:C1:1700.1',
+      },
+      providerAttachmentId: 'F1',
+      // A long provider filename brings the encoded header to about 9 KB.
+      filename: `${'r'.repeat(6_400)}.pdf`,
+      declaredMediaType: 'application/pdf',
+    }
+    const encodedBytes = Buffer.from(JSON.stringify(metadata), 'utf8').toString('base64url').length
+    expect(encodedBytes).toBeGreaterThan(8 * 1024)
+    expect(encodedBytes).toBeLessThan(10_000)
+
+    const receipt = await new RPCClient('http://mcp-host.test').ingestChannelAttachment(
+      metadata,
+      Buffer.from('%PDF-1.7')
+    )
+
+    expect(receipt).toEqual({
+      ok: false,
+      error: {
+        code: 'attachment_metadata_too_large',
+        message: 'Attachment metadata header exceeded the 8 KiB limit.',
+        retryable: false,
+      },
+    })
+    expect(fetchMock).not.toHaveBeenCalled()
+  })
+
   it('T-M4-a · ingest attempt that the host never answers returns ingest_timeout (R1-M4)', async () => {
     // The mock honours init.signal: without a signal the promise never settles, and
     // the race below turns that into an assertion failure instead of a hang.
