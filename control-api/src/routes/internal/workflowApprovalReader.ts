@@ -7,6 +7,7 @@ import {
   requireInternalService,
   requireInternalToken,
 } from '../../middleware/internalServiceAuth.js'
+import { slackAuthTest } from '../../services/slackSharedWorkspaceCheck.js'
 import { tryDecodeSlackTargetId } from '../../utils/slackTargetId.js'
 import { tryDecodeTeamsTargetId } from '../../utils/teamsTargetId.js'
 
@@ -676,6 +677,23 @@ export function createInternalWorkflowApprovalReaderRouter(gateway: K8sGateway):
         }
         const providerWorkspaceId = configuredWorkspaceId ?? requestWorkspaceId
 
+        // The reader accepts only a mention of this target's own bot, so every
+        // request needs the bot's user id. A target whose identity cannot be
+        // read is refused; there is no fallback identity.
+        const botToken = decodeSecretString(resolved.secret, 'slack-bot-token')
+        if (!botToken) {
+          res.status(409).json({ error: 'slack_bot_token_missing' })
+          return
+        }
+        const identity = await slackAuthTest(botToken)
+        if (!identity.ok || !identity.userId) {
+          res.status(502).json({
+            error: 'slack_auth_test_failed',
+            providerError: identity.ok ? 'missing_user_id' : identity.providerError,
+          })
+          return
+        }
+
         res.status(200).json({
           ok: true,
           hostRef: resolved.hostRef,
@@ -686,6 +704,7 @@ export function createInternalWorkflowApprovalReaderRouter(gateway: K8sGateway):
           replyInThreads: resolved.channel.spec?.slackSettings?.replyInThreads === true,
           channelName: resolved.channelName,
           channelNamespace: resolved.channelNamespace,
+          botUserId: identity.userId,
         })
       } catch (err) {
         next(err)
