@@ -1342,7 +1342,9 @@ describe('inbound attachments webhook normalization & handoff (X7 / X8)', () => 
       if (body.kind === 'slack.message' || body.kind === 'teams.message') {
         return { status: 200, body: { ok: true } }
       }
-      return { status: 400, body: { ok: false, error: 'unsupported_handoff_version' } }
+      // The answer the real old channel-reader gives for an unknown handoff kind
+      // (origin/dev:channel-reader/src/main.ts:1186,1214).
+      return { status: 400, body: { ok: false, error: 'unsupported_handoff_kind' } }
     })
 
     const cfg = makeConfig(oldChannelReader.urlTemplate)
@@ -1437,13 +1439,13 @@ describe('inbound attachments webhook normalization & handoff (X7 / X8)', () => 
       expect(slackAttachRes).toEqual({
         ok: false,
         status: 400,
-        error: 'unsupported_handoff_version',
+        error: 'unsupported_handoff_kind',
       })
       expect(teamsTextRes).toEqual({ ok: true })
       expect(teamsAttachRes).toEqual({
         ok: false,
         status: 400,
-        error: 'unsupported_handoff_version',
+        error: 'unsupported_handoff_kind',
       })
       expect(oldChannelReader.received.map(r => r.body.kind)).toEqual([
         'slack.message',
