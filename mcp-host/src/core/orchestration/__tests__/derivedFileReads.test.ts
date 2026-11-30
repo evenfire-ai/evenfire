@@ -168,12 +168,24 @@ describe('guardrail file_read rules over a native tool’s declared reads', () =
         tool_name: 'reader_tool',
         authorization_scope: 'exact_invocation',
         parameters: { file: 'secrets/a.json' },
-        description: 'Guardrail requires approval (unmatched_ask)',
+        description:
+          'Guardrail requires approval (unmatched_ask): file_read rules apply to the files this call reads',
       },
     })
 
     const allowed = await admitToolCall(read('pub/a.json', 'c2'), config, 0)
     expect(allowed.kind).toBe('execute')
+  })
+
+  it('an ask from the call’s own rule keeps the plain card text', async () => {
+    const askReaderTool: GuardrailRule = { ...allowReaderTool, id: 'ask-reader', action: 'ask' }
+    const config = makeConfig(new ReaderTool(), [askReaderTool, allowPubReads])
+
+    // The file_read rules allow pub/a.json, so the card is the tool's own ask.
+    expect(await admitToolCall(read('pub/a.json'), config, 0)).toMatchObject({
+      kind: 'suspend',
+      approval: { description: 'Guardrail requires approval (rule:ask-reader)' },
+    })
   })
 
   it('an unattended run refuses a derived ask', async () => {

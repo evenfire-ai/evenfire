@@ -228,7 +228,8 @@ describe('json_transform file reads follow file_read', () => {
     expect(asked.approval).toMatchObject({
       tool_name: 'json_transform',
       authorization_scope: 'exact_invocation',
-      description: 'Guardrail requires approval (unmatched_ask)',
+      description:
+        'Guardrail requires approval (unmatched_ask): file_read rules apply to the files this call reads',
     })
     expect(asked.toolMessage).toBeUndefined()
 
@@ -256,7 +257,8 @@ describe('json_transform file reads follow file_read', () => {
     expect(asked.approval).toMatchObject({
       tool_name: 'json_transform',
       authorization_scope: 'exact_invocation',
-      description: 'Guardrail requires approval (rule:ask-file-read)',
+      description:
+        'Guardrail requires approval (rule:ask-file-read): file_read rules apply to the files this call reads',
     })
 
     const ran = await run({ mode: 'auto', call: readInput, guardrails })
