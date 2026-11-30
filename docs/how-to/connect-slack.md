@@ -403,7 +403,9 @@ app, and typed approval commands, which then still need the mention (see
 [Typed approval commands](#typed-approval-commands)). Thread identity is used to decide where to post a reply,
 never whether to accept one. If threaded back-and-forth without tagging is what
 you want, turn **Only reply when mentioned** off, and accept that the agent then
-sees every message in that conversation. DMs never need a mention either way.
+sees every message in that conversation. In a DM an ordinary message never
+needs a mention. A typed approval command still does, in a DM too (see
+[Typed approval commands](#typed-approval-commands)).
 
 ## Approvals over Slack
 
