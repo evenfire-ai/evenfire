@@ -3,6 +3,7 @@ import {
   canApprove,
   resolveCommunicationChannelRef,
   sendTeamsTargetMessage,
+  verifySlackTargetSignature,
 } from '../src/controlApiClient.js'
 import type { ReaderConfig } from '../src/config.js'
 
@@ -125,6 +126,92 @@ describe('resolveCommunicationChannelRef', () => {
         providerChannelId: 'D123',
       })
     ).resolves.toEqual({ ok: false, error: 'communication_channel_ambiguous' })
+  })
+})
+
+describe('verifySlackTargetSignature', () => {
+  const request = {
+    targetId: 'slack:target-a',
+    timestamp: '1710000000',
+    signature: 'v0=fake-signature',
+    rawBody: Buffer.from('{"type":"event_callback"}'),
+  }
+  // The field list of control-api's verify-signature 200 body, plus the bot user id.
+  const successBody = {
+    ok: true,
+    hostRef: 'host-a',
+    communicationChannelRef: 'channels/slack-a',
+    providerWorkspaceId: 'T123',
+    replyOnlyWhenMentioned: true,
+    replyInThreads: false,
+    channelName: 'slack-a',
+    channelNamespace: 'channels',
+    botUserId: 'UBOTA',
+  }
+
+  it('returns the bot user id with the verified target', async () => {
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: async () => successBody,
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    await expect(verifySlackTargetSignature(cfg(), request)).resolves.toEqual({
+      ok: true,
+      hostRef: 'host-a',
+      communicationChannelRef: 'channels/slack-a',
+      providerWorkspaceId: 'T123',
+      replyOnlyWhenMentioned: true,
+      replyInThreads: false,
+      channelName: 'slack-a',
+      channelNamespace: 'channels',
+      botUserId: 'UBOTA',
+    })
+    expect(fetchMock).toHaveBeenCalledOnce()
+    expect(String(fetchMock.mock.calls[0]![0])).toBe(
+      `http://control-api:8090/api/v1/internal/workflow-approval-reader/slack-targets/${encodeURIComponent(
+        request.targetId
+      )}/verify-signature`
+    )
+  })
+
+  it.each([
+    ['absent', (({ botUserId: _omitted, ...rest }) => rest)(successBody)],
+    ['empty', { ...successBody, botUserId: '' }],
+    ['blank', { ...successBody, botUserId: '   ' }],
+    ['not a string', { ...successBody, botUserId: 42 }],
+  ])('a response without botUserId is refused (%s)', async (_name, body) => {
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: async () => body,
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    await expect(verifySlackTargetSignature(cfg(), request)).resolves.toEqual({
+      ok: false,
+      status: 502,
+      error: 'slack_bot_user_id_missing',
+    })
+    expect(fetchMock).toHaveBeenCalledOnce()
+  })
+
+  it('forwards control-api refusals unchanged', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue({
+        ok: false,
+        status: 502,
+        json: async () => ({ error: 'slack_auth_test_failed', providerError: 'invalid_auth' }),
+      })
+    )
+
+    await expect(verifySlackTargetSignature(cfg(), request)).resolves.toEqual({
+      ok: false,
+      status: 502,
+      error: 'slack_auth_test_failed',
+    })
   })
 })
 

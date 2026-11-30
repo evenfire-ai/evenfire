@@ -227,12 +227,16 @@ describe('decisionHandler', () => {
 
   it('normalizes Slack link enrollment interactions', () => {
     expect(
-      normalizeProviderEnrollment('slack', {
-        actions: [{ value: 'workflow_approval_link:123456' }],
-        user: { id: 'U123' },
-        team: { id: 'T123' },
-        channel: { id: 'D123' },
-      })
+      normalizeProviderEnrollment(
+        'slack',
+        {
+          actions: [{ value: 'workflow_approval_link:123456' }],
+          user: { id: 'U123' },
+          team: { id: 'T123' },
+          channel: { id: 'D123' },
+        },
+        { botUserId: 'UAPP' }
+      )
     ).toMatchObject({
       medium: 'slack',
       nonce: '123456',
@@ -387,7 +391,7 @@ describe('decisionHandler', () => {
       },
     }
 
-    expect(normalizeProviderMessage('slack', payload)).toMatchObject({
+    expect(normalizeProviderMessage('slack', payload, { botUserId: 'UAPP' })).toMatchObject({
       medium: 'slack',
       providerEventId: 'slack:T123:C123:1710000000.000001',
       providerMessageTs: '1710000000.000001',
@@ -405,7 +409,7 @@ describe('decisionHandler', () => {
         channel: { id: 'C123' },
         container: { message_ts: '171.0001' },
         message: { ts: '171.0001', thread_ts: '170.9999' },
-      })
+      }, { botUserId: 'UAPP' })
     ).toMatchObject({
       medium: 'slack',
       content: 'Download the completed workflow result',
@@ -467,7 +471,7 @@ describe('decisionHandler', () => {
         channel: { id: 'C123' },
         message: { ts: '1710000000.000002', thread_ts: '1710000000.000001' },
         actions: [{ value: 'tool:l:abcdefghijklmnop' }],
-      })
+      }, { botUserId: 'UAPP' })
     ).toMatchObject({
       medium: 'slack',
       content: 'tool:l:abcdefghijklmnop',
@@ -492,7 +496,7 @@ describe('decisionHandler', () => {
           channel: { id: 'C123' },
           message: { ts: '1710000000.000002', thread_ts: '1710000000.000001' },
           actions: [{ value }],
-        })
+        }, { botUserId: 'UAPP' })
       ).toMatchObject({
         medium: 'slack',
         content: value,
@@ -515,7 +519,7 @@ describe('decisionHandler', () => {
         channel: { id: 'C123' },
         message: { ts: '1710000000.000002' },
         actions: [{ value: 'tool:q:abcdefghijklmnop' }],
-      })
+      }, { botUserId: 'UAPP' })
     ).toBeNull()
   })
 
@@ -585,5 +589,91 @@ describe('decisionHandler', () => {
         channel_id: 'CH123',
       })
     ).toBeNull()
+  })
+  describe('strips only the target\'s own leading mention', () => {
+    const OWN = '<@UBOTA>'
+    const OTHER_BOT = '<@UBOTB>'
+    const HUMAN = '<@U123>'
+    const rows: Array<{
+      name: string
+      eventType: 'message' | 'app_mention'
+      stripLeadingMention: boolean
+      text: string
+      content: string
+    }> = [
+      {
+        name: 'app_mention led by a human mention',
+        eventType: 'app_mention',
+        stripLeadingMention: false,
+        text: `${HUMAN} ${OWN} hi`,
+        content: `${HUMAN} ${OWN} hi`,
+      },
+      {
+        name: 'app_mention led by the own mention',
+        eventType: 'app_mention',
+        stripLeadingMention: false,
+        text: `${OWN} hi`,
+        content: 'hi',
+      },
+      {
+        name: 'app_mention led by the own mention, then another bot',
+        eventType: 'app_mention',
+        stripLeadingMention: false,
+        text: `${OWN} ${OTHER_BOT} hi`,
+        content: `${OTHER_BOT} hi`,
+      },
+      {
+        name: 'app_mention led by another bot, then the own mention',
+        eventType: 'app_mention',
+        stripLeadingMention: false,
+        text: `${OTHER_BOT} ${OWN} hi`,
+        content: `${OTHER_BOT} ${OWN} hi`,
+      },
+      {
+        name: 'accepted message led by the own mention',
+        eventType: 'message',
+        stripLeadingMention: true,
+        text: `${OWN} hi`,
+        content: 'hi',
+      },
+      {
+        name: 'message led by another bot with the strip option',
+        eventType: 'message',
+        stripLeadingMention: true,
+        text: `${OTHER_BOT} hi`,
+        content: `${OTHER_BOT} hi`,
+      },
+      {
+        name: 'message without the strip option',
+        eventType: 'message',
+        stripLeadingMention: false,
+        text: `${OWN} hi`,
+        content: `${OWN} hi`,
+      },
+    ]
+
+    it('every row keeps or removes the leading mention as the table says', () => {
+      let ran = 0
+      for (const row of rows) {
+        const result = normalizeSlackMessage(
+          {
+            type: 'event_callback',
+            team_id: 'T123',
+            event: {
+              type: row.eventType,
+              user: 'U123',
+              channel: 'C123',
+              text: row.text,
+              ts: `1710000100.00000${ran}`,
+            },
+          },
+          { botUserId: 'UBOTA', stripLeadingMention: row.stripLeadingMention }
+        )
+        expect(result?.content, row.name).toBe(row.content)
+        ran += 1
+      }
+      expect(rows.length).toBeGreaterThan(0)
+      expect(ran).toBe(rows.length)
+    })
   })
 })

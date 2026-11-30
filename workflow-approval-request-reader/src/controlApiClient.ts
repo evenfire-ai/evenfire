@@ -23,6 +23,8 @@ export type SlackTargetVerificationResult =
       replyInThreads?: boolean
       channelName: string
       channelNamespace: string
+      /** The target bot's Slack user id, the id inside its `<@…>` mentions. */
+      botUserId: string
     }
   | { ok: false; status?: number; error: string }
 
@@ -238,8 +240,19 @@ export async function verifySlackTargetSignature(
     }
   }
 
+  // The mention checks compare against this id. Without it the reader cannot tell
+  // which mentions address this target, so it refuses instead of guessing.
+  const botUserId = typeof body.botUserId === 'string' ? body.botUserId.trim() : ''
+  if (!botUserId) {
+    log.error('control-api slack target signature verify returned no bot user id', {
+      targetId: params.targetId,
+    })
+    return { ok: false, status: 502, error: 'slack_bot_user_id_missing' }
+  }
+
   return {
     ok: true,
+    botUserId,
     hostRef: String(body.hostRef || ''),
     communicationChannelRef: String(body.communicationChannelRef || ''),
     providerWorkspaceId: String(body.providerWorkspaceId || ''),

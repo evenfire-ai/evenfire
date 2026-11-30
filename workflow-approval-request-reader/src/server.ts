@@ -286,12 +286,47 @@ function slackEventText(payload: unknown): string {
   return asString(asRecord(asRecord(payload).event).text)
 }
 
-function slackEventStartsWithMention(payload: unknown): boolean {
-  return /^<@[A-Z0-9]+>(?:\s|$)/i.test(slackEventText(payload))
+function slackOwnMention(botUserId: string): string {
+  return `<@${botUserId}>`
 }
 
-function slackEventIsInlineApprovalCommand(payload: unknown): boolean {
-  const text = slackEventText(payload).trim().toLowerCase()
+/** True when the event text starts with the target's own mention, then whitespace or the end. */
+function slackEventStartsWithMention(payload: unknown, botUserId: string): boolean {
+  const text = slackEventText(payload)
+  const ownMention = slackOwnMention(botUserId)
+  if (!text.startsWith(ownMention)) return false
+  return text.length === ownMention.length || /\s/.test(text.charAt(ownMention.length))
+}
+
+const SLACK_APPROVAL_COMMAND_WITH_TARGET_RE =
+  /^[\\/](?:approve|deny)\s+([a-z0-9](?:[a-z0-9.-]*[a-z0-9])?)$/i
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+
+/**
+ * The text a command is read from: the event text with every mention of the
+ * target's own bot removed, whitespace runs collapsed and the ends trimmed. A
+ * mention of another id stays, so it never turns into a command here.
+ */
+function slackCommandText(payload: unknown, botUserId: string): string {
+  return slackEventText(payload)
+    .split(slackOwnMention(botUserId))
+    .join(' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+}
+
+/** True when the event text contains the target's own mention, in any position. */
+function slackEventMentionsTargetBot(payload: unknown, botUserId: string): boolean {
+  return slackEventText(payload).includes(slackOwnMention(botUserId))
+}
+
+/**
+ * The text approval commands channel-reader acts on, read from the command text:
+ * the six fixed commands, and `/approve <workflow>` or `/deny <workflow>` (with
+ * `\` in place of `/`) where the workflow name is neither `always` nor a UUID.
+ */
+export function slackEventIsInlineApprovalCommand(payload: unknown, botUserId: string): boolean {
+  const text = slackCommandText(payload, botUserId).toLowerCase()
   if (
     text === '/approve' ||
     text === '/approve always' ||
@@ -302,7 +337,8 @@ function slackEventIsInlineApprovalCommand(payload: unknown): boolean {
   ) {
     return true
   }
-  return /^[\\/](?:approve|deny)\s+[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$/i.test(text)
+  const target = SLACK_APPROVAL_COMMAND_WITH_TARGET_RE.exec(text)?.[1]
+  return !!target && target !== 'always' && !UUID_RE.test(target)
 }
 
 function slackCanUseEvent(
@@ -312,11 +348,19 @@ function slackCanUseEvent(
 ): boolean {
   if (!channelId) return false
   const eventType = slackEventType(payload)
+  // A text approval command is always handed off, whatever the flag and the
+  // conversation: channel-reader acts on a mentioned one and answers a bare one
+  // with a notice, so no command is dropped without a reply.
+  if (
+    (eventType === 'message' || eventType === 'app_mention') &&
+    slackEventIsInlineApprovalCommand(payload, target.botUserId)
+  ) {
+    return true
+  }
   if (!target.replyOnlyWhenMentioned) return eventType === 'message'
   if (channelId.startsWith('D')) return eventType === 'message' || eventType === 'app_mention'
-  if (eventType === 'message' && slackEventIsInlineApprovalCommand(payload)) return true
   if (eventType === 'app_mention') return true
-  return eventType === 'message' && slackEventStartsWithMention(payload)
+  return eventType === 'message' && slackEventStartsWithMention(payload, target.botUserId)
 }
 
 function slackCanUseMessage(
@@ -338,8 +382,8 @@ function slackMessageShouldStripAcceptedMention(
     !!channelId &&
     !channelId.startsWith('D') &&
     slackEventType(payload) === 'message' &&
-    !slackEventIsInlineApprovalCommand(payload) &&
-    slackEventStartsWithMention(payload)
+    !slackEventIsInlineApprovalCommand(payload, target.botUserId) &&
+    slackEventStartsWithMention(payload, target.botUserId)
   )
 }
 
@@ -351,18 +395,25 @@ function slackCanUseEnrollmentEvent(
   if (slackCanUseEvent(target, payload, channelId)) return true
   const eventType = slackEventType(payload)
   return (
-    eventType === 'app_mention' || (eventType === 'message' && slackEventStartsWithMention(payload))
+    eventType === 'app_mention' ||
+    (eventType === 'message' && slackEventStartsWithMention(payload, target.botUserId))
   )
 }
 
-function markProviderEventSeen(providerEventId: string): boolean {
+/**
+ * Marks one provider event as seen by one target. The key carries the target because
+ * one message in a shared conversation reaches every bot in it with the same event
+ * id: a delivery to one target must never suppress the delivery to another.
+ */
+function markProviderEventSeen(targetId: string, providerEventId: string): boolean {
   const now = Date.now()
   for (const [key, expiresAt] of processedProviderEvents) {
     if (expiresAt <= now) processedProviderEvents.delete(key)
   }
-  const expiresAt = processedProviderEvents.get(providerEventId)
+  const key = `${targetId}\n${providerEventId}`
+  const expiresAt = processedProviderEvents.get(key)
   if (expiresAt && expiresAt > now) return false
-  processedProviderEvents.set(providerEventId, now + PROVIDER_EVENT_DEDUPE_TTL_MS)
+  processedProviderEvents.set(key, now + PROVIDER_EVENT_DEDUPE_TTL_MS)
   return true
 }
 
@@ -595,6 +646,7 @@ async function providerAuthorized(
         providerWorkspaceId: result.providerWorkspaceId,
         replyInThreads: result.replyInThreads === true,
         replyOnlyWhenMentioned: result.replyOnlyWhenMentioned === true,
+        botUserId: result.botUserId,
       },
     }
   }
@@ -768,7 +820,7 @@ export function createServer(cfg = config): http.Server {
       if (medium === 'teams' && auth.teamsTarget) {
         const fileConsent = normalizeTeamsFileConsent(payload)
         if (fileConsent) {
-          if (!markProviderEventSeen(fileConsent.providerEventId)) {
+          if (!markProviderEventSeen(auth.teamsTarget.targetId, fileConsent.providerEventId)) {
             writeJson(res, 200, { ok: true, ignored: true })
             return
           }
@@ -792,7 +844,11 @@ export function createServer(cfg = config): http.Server {
           return
         }
       }
-      const enrollment = normalizeProviderEnrollment(medium, payload)
+      const enrollment = normalizeProviderEnrollment(
+        medium,
+        payload,
+        auth.slackTarget ? { botUserId: auth.slackTarget.botUserId } : undefined
+      )
       if (enrollment) {
         if (
           medium === 'slack' &&
@@ -805,8 +861,9 @@ export function createServer(cfg = config): http.Server {
         }
         if (
           medium === 'slack' &&
+          auth.slackTarget &&
           enrollment.providerEventId &&
-          !markProviderEventSeen(enrollment.providerEventId)
+          !markProviderEventSeen(auth.slackTarget.targetId, enrollment.providerEventId)
         ) {
           writeJson(res, 200, { ok: true, ignored: true })
           return
@@ -842,7 +899,10 @@ export function createServer(cfg = config): http.Server {
             writeJson(res, 200, { ok: true, ignored: true })
             return
           }
-          if (enrollment.providerEventId && !markProviderEventSeen(enrollment.providerEventId)) {
+          if (
+            enrollment.providerEventId &&
+            !markProviderEventSeen(auth.teamsTarget.targetId, enrollment.providerEventId)
+          ) {
             writeJson(res, 200, { ok: true, ignored: true })
             return
           }
@@ -885,29 +945,42 @@ export function createServer(cfg = config): http.Server {
         return
       }
       if (medium === 'slack' && auth.slackTarget) {
-        const message = normalizeProviderMessage(medium, payload)
+        const message = normalizeProviderMessage(medium, payload, {
+          botUserId: auth.slackTarget.botUserId,
+        })
         if (message) {
           if (!slackCanUseMessage(auth.slackTarget, payload, message.providerChannelId)) {
             writeJson(res, 200, { ok: true, ignored: true })
             return
           }
-          const handoffMessage = slackMessageShouldStripAcceptedMention(
-            auth.slackTarget,
-            payload,
-            message.providerChannelId
-          )
-            ? normalizeProviderMessage(medium, payload, { stripLeadingMention: true })
+          const botUserId = auth.slackTarget.botUserId
+          const handoffMessage = slackEventIsInlineApprovalCommand(payload, botUserId)
+            ? { ...message, content: slackCommandText(payload, botUserId) }
+            : slackMessageShouldStripAcceptedMention(
+                  auth.slackTarget,
+                  payload,
+                  message.providerChannelId
+                )
+              ? normalizeProviderMessage(medium, payload, {
+                botUserId: auth.slackTarget.botUserId,
+                stripLeadingMention: true,
+              })
             : message
           if (!handoffMessage) {
             writeJson(res, 200, { ok: true, ignored: true })
             return
           }
-          if (!markProviderEventSeen(handoffMessage.providerEventId)) {
+          if (!markProviderEventSeen(auth.slackTarget.targetId, handoffMessage.providerEventId)) {
             writeJson(res, 200, { ok: true, ignored: true })
             return
           }
           stage = 'background_message'
-          void handoffSlackMessageToChannelReader(cfg, auth.slackTarget, handoffMessage)
+          void handoffSlackMessageToChannelReader(
+            cfg,
+            auth.slackTarget,
+            handoffMessage,
+            slackEventMentionsTargetBot(payload, botUserId)
+          )
             .then(result => {
               if (!result.ok) {
                 log.warn('slack message handoff failed', {
@@ -947,7 +1020,7 @@ export function createServer(cfg = config): http.Server {
             writeJson(res, 200, { ok: true, ignored: true })
             return
           }
-          if (!markProviderEventSeen(message.providerEventId)) {
+          if (!markProviderEventSeen(auth.teamsTarget.targetId, message.providerEventId)) {
             writeJson(res, 200, { ok: true, ignored: true })
             return
           }
