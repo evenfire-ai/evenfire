@@ -5,9 +5,11 @@
  * Unlike Desktop `rpc` inline images (which retain `#654/#669` hard-refusal),
  * channel-retained PNG/JPEG images degrade deterministically to text capability /
  * framing / limit notices on non-vision models, failover, framing defects,
- * provider delivery limit overflow, and approval suspension (`projectGfsApproval`)
- * without mutating the caller's input array.
+ * provider delivery limit overflow, providers with no verified visual delivery
+ * profile, and approval suspension (`projectGfsApproval`) without mutating the
+ * caller's input array.
  */
+import { quotePromptValue } from '@clerum/gfs-interaction-policy'
 import { type ChatMessage, type MessageContentPart, textContentFromParts } from '../core/types'
 
 export type ChannelImageDemotionReason =
@@ -15,6 +17,7 @@ export type ChannelImageDemotionReason =
   | 'image_framing_invalid'
   | 'image_input_limit_exceeded'
   | 'geometry_unknown'
+  | 'provider_visual_profile_unavailable'
   | 'suspended_for_approval'
 
 export type ChannelRetainedImagePart = Extract<MessageContentPart, { type: 'image' }>
@@ -61,6 +64,8 @@ export function buildChannelImageDemotionNotice(
       return `[Channel image "${label}" retained in storage was not sent to this model attempt because it exceeds provider visual delivery limits.]`
     case 'geometry_unknown':
       return `[Channel image "${label}" retained in storage was not sent to this model attempt because its image dimensions could not be verified.]`
+    case 'provider_visual_profile_unavailable':
+      return `[Channel image ${quotePromptValue(label)} retained in storage was not sent to this model attempt because the provider has no verified visual delivery profile.]`
     case 'suspended_for_approval':
       return `[Channel image "${label}" omitted from suspended approval snapshot; retained in storage.]`
   }

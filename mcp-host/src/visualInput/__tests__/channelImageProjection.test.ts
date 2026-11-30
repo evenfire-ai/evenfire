@@ -1,0 +1,63 @@
+/**
+ * D6-T4 (R1-M12): the wording of every channel image demotion notice. The
+ * turn-context save offer applies to a notice that says the image "was not
+ * sent"; a notice that says the image was "omitted" (the approval snapshot)
+ * must not read as a withheld image.
+ */
+import { describe, expect, it } from 'vitest'
+import {
+  type ChannelImageDemotionReason,
+  type ChannelRetainedImagePart,
+  buildChannelImageDemotionNotice,
+} from '../channelImageProjection'
+
+const part: ChannelRetainedImagePart = {
+  type: 'image',
+  mimeType: 'image/png',
+  data: 'iVBORw0KGgo=',
+  width: 2,
+  height: 2,
+  filename: 'compat.png',
+  visualValid: true,
+}
+
+// Every member of ChannelImageDemotionReason. The Record type makes the
+// compiler reject this table when a reason is added or removed.
+const offerEligible: Record<ChannelImageDemotionReason, boolean> = {
+  model_image_input_unavailable: true,
+  image_framing_invalid: true,
+  image_input_limit_exceeded: true,
+  geometry_unknown: true,
+  provider_visual_profile_unavailable: true,
+  suspended_for_approval: false,
+}
+const reasons = Object.keys(offerEligible) as ChannelImageDemotionReason[]
+
+describe('D6-T4 · channel image demotion notices', () => {
+  it.each(reasons.filter(reason => offerEligible[reason]))(
+    '%s says the image was not sent',
+    reason => {
+      const notice = buildChannelImageDemotionNotice(part, reason)
+      expect(notice).toContain('"compat.png"')
+      expect(notice).toContain('was not sent')
+      expect(notice).not.toContain('omitted')
+    }
+  )
+
+  it.each(reasons.filter(reason => !offerEligible[reason]))(
+    '%s says the image was omitted, not that it was not sent',
+    reason => {
+      const notice = buildChannelImageDemotionNotice(part, reason)
+      // Witness: the notice was built for this image and says what happened.
+      expect(notice).toContain('"compat.png"')
+      expect(notice).toContain('omitted')
+      expect(notice).not.toContain('was not sent')
+    }
+  )
+
+  it('states that the provider has no verified visual delivery profile', () => {
+    expect(buildChannelImageDemotionNotice(part, 'provider_visual_profile_unavailable')).toBe(
+      '[Channel image "compat.png" retained in storage was not sent to this model attempt because the provider has no verified visual delivery profile.]'
+    )
+  })
+})
