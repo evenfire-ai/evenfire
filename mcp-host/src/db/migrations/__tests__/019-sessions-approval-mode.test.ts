@@ -91,10 +91,12 @@ async function evict(
 }
 
 describe('migration 019 — sessions.approval_mode', () => {
-  it('sorts last, after 018', () => {
-    expect(migrations.at(-1)?.name).toBe(migration.name)
+  it('sorts between 018 and 020', () => {
+    const names = migrations.map(m => m.name)
+    const index = names.indexOf(migration.name)
     expect(migration.name).toBe('019-sessions-approval-mode')
-    expect(migrations.at(-2)?.name).toBe('018-session-denied-tools')
+    expect(names[index - 1]).toBe('018-session-denied-tools')
+    expect(names[index + 1]).toBe('020-clear-cancelled-approval-end-stamp')
   })
 
   it('adds a manual default, is idempotent, and drops the column', () => {

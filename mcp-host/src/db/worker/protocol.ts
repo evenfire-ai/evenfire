@@ -225,7 +225,9 @@ export type WorkerOp =
       kind: 'update_session_state'
       sessionId: string
       state: string
+      /** undefined = keep, number = set, null = clear both ended_at and end_reason. */
       endedAt?: number | null
+      /** undefined = keep, string = set, null = clear both ended_at and end_reason. */
       endReason?: string | null
       /**
        * D.1 — undefined = keep current active_task_id (COALESCE),
@@ -342,7 +344,6 @@ export type WorkerOp =
       agentScoped?: boolean
     }
   | { kind: 'load_all_pending_approvals' }
-  | { kind: 'sweep_expired'; nowEpoch: number; ttlSeconds: number }
   | { kind: 'fts_search'; query: string; limit: number; userId?: string }
   | {
       kind: 'fts_search_messages'
@@ -413,7 +414,6 @@ export function isWriteOp(op: WorkerOp): boolean {
     case 'delete_pending_approval':
     case 'reap_processing_sessions':
     case 'reap_awaiting_approval_sessions':
-    case 'sweep_expired':
     case 'sweep_closed_sessions':
       return true
     default:

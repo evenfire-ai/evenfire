@@ -47,9 +47,6 @@ export interface PreparedStatements {
   selectPendingApprovalsAll: Statement
   selectPendingApprovalBySession: Statement
 
-  sweepExpiredApprovals: Statement
-  sweepEndedSessions: Statement
-
   ftsSearch: Statement
   ftsSearchByUser: Statement
   /** T3.1 — scoped to (userId [, channelType] [, since]) with hard JOIN on `s.id = m.session_id`. */
@@ -94,8 +91,14 @@ export function prepareStatements(db: Database): PreparedStatements {
     updateSessionState: db.prepare(`
       UPDATE sessions
          SET state = @state,
-             ended_at = COALESCE(@ended_at, ended_at),
-             end_reason = COALESCE(@end_reason, end_reason),
+             ended_at = CASE
+               WHEN @clear_ended = 1 THEN NULL
+               ELSE COALESCE(@ended_at, ended_at)
+             END,
+             end_reason = CASE
+               WHEN @clear_ended = 1 THEN NULL
+               ELSE COALESCE(@end_reason, end_reason)
+             END,
              active_task_id = COALESCE(@active_task_id, active_task_id),
              active_trace_context = CASE
                WHEN @clear_active_trace_context = 1 THEN NULL
@@ -485,15 +488,6 @@ export function prepareStatements(db: Database): PreparedStatements {
        LIMIT 1
     `),
 
-    sweepExpiredApprovals: db.prepare(`
-      DELETE FROM pending_approvals WHERE expires_at < ?
-    `),
-    sweepEndedSessions: db.prepare(`
-      DELETE FROM sessions
-       WHERE ended_at IS NOT NULL
-         AND ended_at < ?
-    `),
-
     ftsSearch: db.prepare(`
       SELECT m.session_id AS session_id,
              m.id AS message_id,
@@ -539,8 +533,9 @@ export function prepareStatements(db: Database): PreparedStatements {
       ORDER BY rank
       LIMIT @limit
     `),
-    // T3.1 — retention sweep. Only touches sessions that are properly closed
-    // (`end_reason IS NOT NULL`) AND aged past the cutoff. In-flight sessions
+    // T3.1 — retention sweep. Only touches idle sessions that are properly
+    // closed (`state = 'idle'`, `end_reason IS NOT NULL`) AND aged past the
+    // cutoff. In-flight sessions (`state <> 'idle'` or `end_reason IS NULL`)
     // never get pruned, regardless of `started_at`. Each statement deletes at
     // most `@limit` rows so one worker operation stays bounded however large
     // the backlog is: messages go first (FTS triggers update the index), and
@@ -551,7 +546,8 @@ export function prepareStatements(db: Database): PreparedStatements {
        WHERE id IN (
          SELECT m.id FROM messages m
            JOIN sessions s ON s.id = m.session_id
-          WHERE s.end_reason IS NOT NULL
+          WHERE s.state = 'idle'
+            AND s.end_reason IS NOT NULL
             AND s.ended_at IS NOT NULL
             AND s.ended_at < @cutoff
           LIMIT @limit)
@@ -560,7 +556,8 @@ export function prepareStatements(db: Database): PreparedStatements {
       DELETE FROM sessions
        WHERE id IN (
          SELECT id FROM sessions
-          WHERE end_reason IS NOT NULL
+          WHERE state = 'idle'
+            AND end_reason IS NOT NULL
             AND ended_at IS NOT NULL
             AND ended_at < @cutoff
           LIMIT @limit)
