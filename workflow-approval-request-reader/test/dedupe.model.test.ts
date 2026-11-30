@@ -1,5 +1,7 @@
-// Model-based test of provider event dedupe across targets. fast-check drives sequences
-// of Slack and Teams deliveries to two Slack targets and a Teams pair, and its scheduler
+// Model-based test of provider event dedupe across channels. fast-check drives sequences
+// of Slack and Teams deliveries to two Slack targets and a Teams pair; every Slack target
+// and the first Teams target are also reachable through a second target id of the same
+// channel (an alias URL). Its scheduler
 // decides the order in which the control-api signature checks answer, which is the gap
 // between a delivery's arrival and its dedupe mark. Every request runs through the real
 // reader server and the real control-api and channel-reader clients; only the two HTTP
@@ -430,7 +432,7 @@ async function waitUntil(condition: () => boolean, what: string): Promise<void> 
   throw new Error(`Timed out waiting for ${what}`)
 }
 
-describe('provider event dedupe across targets, under any verification order', () => {
+describe('provider event dedupe across channels, under any verification order', () => {
   let controlApi: FakeControlApi
   let channelReader: FakeChannelReader
   let reader: http.Server
