@@ -63,7 +63,7 @@ describe('OIDC evidence claim names', () => {
     }
     expect('roles\u0085'.trim()).toBe('roles\u0085')
     // Positive control: U+00A0, the first character after C1, is not a control.
-    expect(hasDisallowedClaimCharacters('Platform Admins')).toBe(false)
+    expect(hasDisallowedClaimCharacters('Platform\u00a0Admins')).toBe(false)
     expect(isAcceptableEvidenceClaimName('roles')).toBe(true)
   })
 
