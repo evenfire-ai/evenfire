@@ -663,12 +663,10 @@ export class InMemoryConversationStore implements ConversationStore {
     endReason: string
     endedAt?: number
   }): Promise<EndObsoleteApprovalSessionResult> {
-    if (params.sessionKey) {
-      const existing = this.map.get(params.sessionKey)
-      if (!existing) return { ended: false, sessionId: null }
-      this.map.delete(params.sessionKey)
-      return { ended: true, sessionId: existing.id }
-    }
+    // X112: a session id names the target, as the SQLite store resolves it
+    // (`selectSessionById` first, dispatcher `end_obsolete_approval_session`).
+    // An end addressed to an older id never removes the newer session now under
+    // the same key; only a key-only call ends whatever is under the key.
     if (params.sessionId) {
       for (const [key, conv] of this.map) {
         if (conv.id === params.sessionId) {
@@ -676,6 +674,13 @@ export class InMemoryConversationStore implements ConversationStore {
           return { ended: true, sessionId: conv.id }
         }
       }
+      return { ended: false, sessionId: null }
+    }
+    if (params.sessionKey) {
+      const existing = this.map.get(params.sessionKey)
+      if (!existing) return { ended: false, sessionId: null }
+      this.map.delete(params.sessionKey)
+      return { ended: true, sessionId: existing.id }
     }
     return { ended: false, sessionId: null }
   }
