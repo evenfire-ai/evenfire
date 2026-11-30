@@ -8,6 +8,7 @@ import {
   normalizeSlackActionEnrollment,
   normalizeSlackActionMessage,
   normalizeSlackDecision,
+  normalizeSlackEventEnrollment,
   normalizeSlackEventMessage,
   normalizeTeamsDecision,
   normalizeTeamsFileConsent,
@@ -373,6 +374,19 @@ describe('decisionHandler', () => {
     expect(result?.providerChannelId).toBe('personal-conversation-1')
     expect(result?.providerConversationId).toBe('personal-conversation-1')
     expect(result?.providerReplyToMessageId).toBe('activity-1')
+  })
+
+  // S25: only the target's own mention may lead a verify command.
+  it('a verify command led by another bot\'s mention is not an enrolment', () => {
+    const event = (text: string) => ({
+      type: 'event_callback',
+      team_id: 'T123',
+      event: { type: 'message', user: 'U123', channel: 'C123', text, ts: '1710000300.000001' },
+    })
+    expect(normalizeSlackEventEnrollment(event('<@UB> verify 123456'), { botUserId: 'UA' })).toBeNull()
+    expect(
+      normalizeSlackEventEnrollment(event('<@UA> verify 123456'), { botUserId: 'UA' })
+    ).toMatchObject({ medium: 'slack', nonce: '123456', providerChannelId: 'C123' })
   })
 
   it('refuses a Slack payload sent through the generic enrolment and message dispatchers', () => {

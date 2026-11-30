@@ -2632,6 +2632,33 @@ describe('Slack bot identity, mentions and per-channel dedupe', () => {
     })
   })
 
+  // S24: with the flag off every message passes the gate, so only the enrolment rule
+  // keeps another bot's verify command from enrolling at this target.
+  it('verify with another bot\'s mention is not an enrolment at a target with the flag off', async () => {
+    const ignored = await deliverHuman(
+      TARGET_A_OPEN,
+      'message',
+      `${mention(BOT_B_USER_ID)} verify 123456`,
+      nextTs()
+    )
+    expect(ignored).toEqual({ status: 200, body: { ok: true, ignored: true } })
+    expect(verifyCallsFor(TARGET_A_OPEN)).toBe(1)
+    await new Promise(resolve => setTimeout(resolve, 30))
+    expect(channelReader.handoffs).toHaveLength(0)
+
+    const enrolled = await deliverHuman(
+      TARGET_A_OPEN,
+      'message',
+      `${mention(BOT_A_USER_ID)} verify 123456`,
+      nextTs()
+    )
+    expect(enrolled).toEqual({ status: 200, body: { ok: true } })
+    const handoffs = await waitForHandoffs(channelReader, 1)
+    expect(handoffs).toHaveLength(1)
+    expect(handoffs[0]!.host).toBe(TARGET_A_OPEN.hostRef)
+    expect(handoffs[0]!.body).toMatchObject({ kind: 'slack.enrollment', nonce: '123456' })
+  })
+
   it('a retry to the same target is ignored', async () => {
     const payload = slackHumanEvent({
       eventType: 'message',
