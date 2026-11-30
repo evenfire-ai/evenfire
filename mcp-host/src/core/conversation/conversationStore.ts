@@ -426,7 +426,9 @@ export interface ConversationStore {
     nowEpoch?: number,
     limit?: number
   ): Promise<SweptChannelAttachmentRef[]>
-  endObsoleteApprovalSession?(params: {
+  /** Required (X115): every store ends an obsolete approval session atomically;
+   *  callers never substitute a pending-approval clear for it. */
+  endObsoleteApprovalSession(params: {
     sessionId?: string
     sessionKey?: string
     requestId?: string

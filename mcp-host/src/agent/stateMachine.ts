@@ -969,16 +969,11 @@ export class AgentStateMachine extends EventEmitter {
           continue
         }
         if (!persistedLinkedUserId || !persistedIdentity) {
-          const store = this.conversationManager.getStore()
-          if (store.endObsoleteApprovalSession) {
-            await store.endObsoleteApprovalSession({
-              sessionKey: entry.session_key,
-              requestId: entry.request_id,
-              endReason: 'legacy_approval_reaped',
-            })
-          } else {
-            await this.conversationManager.clearPendingApproval(entry.session_key)
-          }
+          await this.conversationManager.getStore().endObsoleteApprovalSession({
+            sessionKey: entry.session_key,
+            requestId: entry.request_id,
+            endReason: 'legacy_approval_reaped',
+          })
           this.promptCache?.drop(entry.session_key)
           logger.warn(
             {
@@ -1468,16 +1463,11 @@ export class AgentStateMachine extends EventEmitter {
     this.activeExecutors.delete(entry.taskId)
     const sessionKey =
       entry.binding.sessionKey ?? resolveCanonicalSessionKey(executor.sourceTask.sourceMessage)
-    const store = this.conversationManager.getStore()
-    if (store.endObsoleteApprovalSession) {
-      await store.endObsoleteApprovalSession({
-        sessionKey,
-        requestId,
-        endReason,
-      })
-    } else {
-      await this.conversationManager.clearPendingApproval(sessionKey)
-    }
+    await this.conversationManager.getStore().endObsoleteApprovalSession({
+      sessionKey,
+      requestId,
+      endReason,
+    })
     this.promptCache?.drop(sessionKey)
     this.pendingTaskResults?.delete(entry.taskId)
     this.emitEvent('tool:approval_revoked', {
@@ -1663,13 +1653,13 @@ export class AgentStateMachine extends EventEmitter {
       this.queue.purgeTask(taskId)
       this.promptCache?.drop(sessionKey)
       const store = this.conversationManager.getStore()
-      if (obsoleteSessionId && store.endObsoleteApprovalSession) {
+      if (obsoleteSessionId) {
         await store.endObsoleteApprovalSession({
           sessionKey,
           sessionId: obsoleteSessionId,
           endReason,
         })
-      } else if (filter.liveLinkedUserId === null && store.endObsoleteApprovalSession) {
+      } else if (filter.liveLinkedUserId === null) {
         // Revocation only: an `identity_changed` reconcile with no session id
         // ends nothing, because the session is keyed by sender (owner decision D1).
         await store.endObsoleteApprovalSession({

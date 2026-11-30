@@ -426,11 +426,8 @@ export class DualConversationStore implements ConversationStore {
     endReason: string
     endedAt?: number
   }) {
-    await this.memory.endObsoleteApprovalSession?.(params)
-    if (this.sqlite.endObsoleteApprovalSession) {
-      return this.sqlite.endObsoleteApprovalSession(params)
-    }
-    return { ended: false, sessionId: null }
+    await this.memory.endObsoleteApprovalSession(params)
+    return this.sqlite.endObsoleteApprovalSession(params)
   }
 
   async shutdown(): Promise<void> {
