@@ -23,6 +23,7 @@ import type { RetainedChannelAttachmentRow } from '../db/worker/protocol'
 import {
   ChannelAttachmentStore,
   normalizeChannelFilename,
+  prepareChannelAttachmentStoreAtBoot,
   validateStrictChannelImageContainer,
 } from '../internalTools/channelAttachmentStore'
 import { TaskLifecycle } from '../lifecycle/taskLifecycle'
@@ -152,6 +153,9 @@ async function createRealSystem(scheduler: fc.Scheduler): Promise<RealSystem> {
       hostWorkspaceRoot: tmpDir,
       sessionStoreMode: 'sqlite',
       statfsFn: HEALTHY_STATFS,
+    })
+    void prepareChannelAttachmentStoreAtBoot(attachmentStore, {
+      listChannelAttachmentInventory: () => storeHandle.store.listChannelAttachmentInventory!(),
     })
     const promptCache = new PromptCache()
     const queue = new MessageQueue()

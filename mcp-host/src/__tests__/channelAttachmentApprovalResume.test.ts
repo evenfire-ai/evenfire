@@ -20,6 +20,7 @@ import type { RetainedChannelAttachmentRow } from '../db/worker/protocol'
 import {
   ChannelAttachmentStore,
   normalizeChannelFilename,
+  prepareChannelAttachmentStoreAtBoot,
   validateStrictChannelImageContainer,
 } from '../internalTools/channelAttachmentStore'
 import { TaskLifecycle } from '../lifecycle/taskLifecycle'
@@ -184,6 +185,9 @@ describe('Channel attachment approval resume, revocation, CAS races, scoping & l
       hostWorkspaceRoot: opts.tmpDir,
       sessionStoreMode: 'sqlite',
       statfsFn: HEALTHY_STATFS,
+    })
+    void prepareChannelAttachmentStoreAtBoot(attachmentStore, {
+      listChannelAttachmentInventory: () => storeHandle.store.listChannelAttachmentInventory!(),
     })
     const promptCache = new PromptCache()
     const queue = new MessageQueue()

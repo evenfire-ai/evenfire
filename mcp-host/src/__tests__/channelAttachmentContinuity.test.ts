@@ -131,6 +131,9 @@ async function createHarness(opts: {
     maxFileBytes: opts.maxFileBytes ?? 20_971_520,
     statfsFn: HEALTHY_STATFS,
   })
+  await attachmentStore.initialize({
+    listChannelAttachmentInventory: () => storeHandle.store.listChannelAttachmentInventory!(),
+  })
   const queue = new MessageQueue()
   const lifecycle = new TaskLifecycle()
   queue.setLifecycle(lifecycle)

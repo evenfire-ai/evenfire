@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import Database from 'better-sqlite3'
 import { createHash, randomUUID } from 'node:crypto'
 import * as fs from 'node:fs/promises'
@@ -12,6 +12,7 @@ import {
 import { runMigrations } from '../db/migrate'
 import { createDispatcher, dispatch } from '../db/worker/dispatcher'
 import type {
+  ChannelAttachmentInventoryRow,
   EndObsoleteApprovalSessionResult,
   InsertChannelAttachmentResult,
   PersistedSession,
@@ -23,14 +24,61 @@ import type {
 } from '../db/worker/protocol'
 import { CHANNEL_ATTACHMENT_HYDRATION_LIMIT } from '../internalTools/channelAttachmentHydration'
 import {
+  type ChannelAttachmentInventoryReader,
   ChannelAttachmentStore,
   ChannelAttachmentStoreError,
   normalizeChannelFilename,
+  prepareChannelAttachmentStoreAtBoot,
   validateStrictChannelImageContainer,
 } from '../internalTools/channelAttachmentStore'
 import { PrivateStoreUntrustedError } from '../internalTools/gfsStorePrivateFiles'
 import { JPEG_2X2_BASE64, PNG_2X2_BASE64 } from '../llm/__tests__/codexImageFixtures'
+import { logger } from '../logger'
 import { channelAttachmentStoreDir, putTestBuffer } from './channelAttachmentTestHelpers'
+
+// `readdir` and `unlink` are the boundaries the initialization tests observe:
+// both call the real implementation unless a test injects an unlink failure.
+const fsHooks = vi.hoisted(() => ({
+  unlinkFailure: null as null | ((target: string) => NodeJS.ErrnoException | null),
+}))
+vi.mock('node:fs/promises', async original => {
+  const actual = await original<typeof import('node:fs/promises')>()
+  return {
+    ...actual,
+    readdir: vi.fn(actual.readdir),
+    unlink: vi.fn(async (target: Parameters<typeof actual.unlink>[0]) => {
+      const failure = fsHooks.unlinkFailure?.(String(target))
+      if (failure) throw failure
+      return actual.unlink(target)
+    }),
+  }
+})
+
+const EMPTY_INVENTORY: ChannelAttachmentInventoryReader = {
+  listChannelAttachmentInventory: async () => [],
+}
+
+function dbInventory(deps: ReturnType<typeof createDispatcher>): ChannelAttachmentInventoryReader {
+  return {
+    listChannelAttachmentInventory: () =>
+      dispatch({ kind: 'list_channel_attachment_inventory' }, deps) as Promise<
+        ChannelAttachmentInventoryRow[]
+      >,
+  }
+}
+
+function fixedInventory(
+  rows: ChannelAttachmentInventoryRow[]
+): ChannelAttachmentInventoryReader & { calls: number } {
+  const reader = {
+    calls: 0,
+    listChannelAttachmentInventory: async () => {
+      reader.calls += 1
+      return rows
+    },
+  }
+  return reader
+}
 
 const HEALTHY_STATFS = async () => ({
   bsize: 4096n,
@@ -167,6 +215,7 @@ describe('X2 & X3 — ChannelAttachmentStore, SQLite migration 020, and worker o
       sessionStoreMode: 'sqlite',
       statfsFn: HEALTHY_STATFS,
     })
+    await store1.initialize(dbInventory(deps))
     const payloadBytes = Buffer.from('%PDF-1.4 idempotent content')
     const put1 = await putTestBuffer(store1, {
       bytes: payloadBytes,
@@ -190,6 +239,7 @@ describe('X2 & X3 — ChannelAttachmentStore, SQLite migration 020, and worker o
       sessionStoreMode: 'sqlite',
       statfsFn: HEALTHY_STATFS,
     })
+    await store2.initialize(dbInventory(deps))
     const put2 = await putTestBuffer(store2, {
       bytes: payloadBytes,
       linkedUserId: 'linked-user-a',
@@ -235,6 +285,7 @@ describe('X2 & X3 — ChannelAttachmentStore, SQLite migration 020, and worker o
       maxFileBytes: 2 * 1024 * 1024,
       statfsFn: async () => ({ bsize: blockSize, blocks: totalBlocks, bavail: availBlocks }),
     })
+    await store.initialize(EMPTY_INVENTORY)
 
     // 1) Oversized stream aborts with file_too_large and leaves 0 partials.
     async function* oversizedStream() {
@@ -303,6 +354,7 @@ describe('X2 & X3 — ChannelAttachmentStore, SQLite migration 020, and worker o
       hostWorkspaceRoot: memoryRoot,
       sessionStoreMode: 'memory',
     })
+    await store.initialize(EMPTY_INVENTORY)
     expect(store.isAvailable()).toBe(false)
     await expect(
       putTestBuffer(store, {
@@ -318,6 +370,7 @@ describe('X2 & X3 — ChannelAttachmentStore, SQLite migration 020, and worker o
       sessionStoreMode: 'sqlite',
       statfsFn: HEALTHY_STATFS,
     })
+    await sqliteStore.initialize(EMPTY_INVENTORY)
     const put = await putTestBuffer(sqliteStore, {
       bytes: Buffer.from('ok'),
       linkedUserId: 'linked-user-a',
@@ -333,6 +386,7 @@ describe('X2 & X3 — ChannelAttachmentStore, SQLite migration 020, and worker o
       sessionStoreMode: 'sqlite',
       statfsFn: HEALTHY_STATFS,
     })
+    await storeBefore.initialize(dbInventory(deps))
     const put = await putTestBuffer(storeBefore, {
       bytes: originalBytes,
       linkedUserId: 'linked-user-a',
@@ -351,6 +405,7 @@ describe('X2 & X3 — ChannelAttachmentStore, SQLite migration 020, and worker o
       sessionStoreMode: 'sqlite',
       statfsFn: HEALTHY_STATFS,
     })
+    await storeAfter.initialize(dbInventory(deps))
     const read = await storeAfter.readForOwner(
       {
         getChannelAttachmentForOwner: (attachmentId, sessionKey, linkedUserId, nowEpoch) =>
@@ -407,6 +462,7 @@ describe('X2 & X3 — ChannelAttachmentStore, SQLite migration 020, and worker o
       sessionStoreMode: 'sqlite',
       statfsFn: HEALTHY_STATFS,
     })
+    await store.initialize(dbInventory(deps))
     const payload = Buffer.from('pinned attachment bytes')
     const put = await putTestBuffer(store, {
       bytes: payload,
@@ -527,6 +583,7 @@ describe('X2 & X3 — ChannelAttachmentStore, SQLite migration 020, and worker o
       sessionStoreMode: 'sqlite',
       statfsFn: HEALTHY_STATFS,
     })
+    await store.initialize(EMPTY_INVENTORY)
     const goodBytes = Buffer.from('untampered-sibling-bytes')
     const corruptBytes = Buffer.from('original-bytes-before-tamper')
     const symlinkVictim = Buffer.from('symlink-target-victim')
@@ -798,14 +855,14 @@ describe('X2 & X3 — ChannelAttachmentStore, SQLite migration 020, and worker o
     expect(validateStrictChannelImageContainer(idatlessPng, 'png').visualValid).toBe(false)
   })
 
-  it('T-BR12: concurrent first putStream calls await single-flight scanHostUsageOnce so hostQuotaBytes cannot be bypassed', async () => {
+  it('T-BR12: concurrent first putStream calls await the single-flight initialization so hostQuotaBytes cannot be bypassed', async () => {
     const storeDir = channelAttachmentStoreDir(tmpDir)
     await fs.mkdir(storeDir, { recursive: true, mode: 0o700 })
     await fs.chmod(storeDir, 0o700)
-    // Pre-populate 900 bytes on disk with hostQuotaBytes = 1000 (100 bytes remaining).
-    await fs.writeFile(path.join(storeDir, `${randomUUID()}.bin`), Buffer.alloc(900, 0x41), {
-      mode: 0o600,
-    })
+    // Pre-populate 900 bytes on disk, named by a row, with hostQuotaBytes = 1000
+    // (100 bytes remaining).
+    const seededBlob = `${randomUUID()}.bin`
+    await fs.writeFile(path.join(storeDir, seededBlob), Buffer.alloc(900, 0x41), { mode: 0o600 })
 
     const freshStore = new ChannelAttachmentStore({
       hostWorkspaceRoot: tmpDir,
@@ -814,6 +871,11 @@ describe('X2 & X3 — ChannelAttachmentStore, SQLite migration 020, and worker o
       userQuotaBytes: 1000,
       statfsFn: HEALTHY_STATFS,
     })
+    const initialization = freshStore.initialize(
+      fixedInventory([
+        { storage_rel_path: seededBlob, linked_user_id: 'linked-user-seed', byte_length: 900 },
+      ])
+    )
 
     const makeStream = (len: number) =>
       (async function* () {
@@ -832,6 +894,7 @@ describe('X2 & X3 — ChannelAttachmentStore, SQLite migration 020, and worker o
         declaredBytes: 200,
       }),
     ])
+    await initialization
     for (const r of results) {
       expect(r.status).toBe('rejected')
       expect((r as PromiseRejectedResult).reason).toMatchObject({ code: 'quota_exceeded' })
@@ -853,6 +916,7 @@ describe('X2 & X3 — ChannelAttachmentStore, SQLite migration 020, and worker o
       userQuotaBytes: 400,
       statfsFn: HEALTHY_STATFS,
     })
+    await store.initialize(EMPTY_INVENTORY)
 
     // User A fills 300/400 userQuotaBytes.
     const a1 = await putTestBuffer(store, {
@@ -929,14 +993,17 @@ describe('X2 & X3 — ChannelAttachmentStore, SQLite migration 020, and worker o
   describe('R1-L22 (X408): putStream compares received bytes with declaredBytes', () => {
     const LINKED = 'linked-user-l22'
     const USER_QUOTA = 1000
-    const makeStore = () =>
-      new ChannelAttachmentStore({
+    const makeStore = async () => {
+      const store = new ChannelAttachmentStore({
         hostWorkspaceRoot: tmpDir,
         sessionStoreMode: 'sqlite',
         hostQuotaBytes: 10_000,
         userQuotaBytes: USER_QUOTA,
         statfsFn: HEALTHY_STATFS,
       })
+      await store.initialize(EMPTY_INVENTORY)
+      return store
+    }
 
     it.each([
       { id: 'L22-T1 (R422)', streamed: 1000 },
@@ -944,7 +1011,7 @@ describe('X2 & X3 — ChannelAttachmentStore, SQLite migration 020, and worker o
     ])(
       '$id: declared 10, streamed $streamed -> storage_write_failed, nothing stored or counted',
       async ({ streamed }) => {
-        const store = makeStore()
+        const store = await makeStore()
         let streamRead = false
         await expect(
           store.putStream({
@@ -970,7 +1037,7 @@ describe('X2 & X3 — ChannelAttachmentStore, SQLite migration 020, and worker o
     )
 
     it('L22-T3: declared equals streamed -> stored and counted', async () => {
-      const store = makeStore()
+      const store = await makeStore()
       const put = await store.putStream({
         linkedUserId: LINKED,
         declaredBytes: 10,
@@ -987,6 +1054,325 @@ describe('X2 & X3 — ChannelAttachmentStore, SQLite migration 020, and worker o
       await expect(
         putTestBuffer(store, { bytes: Buffer.alloc(USER_QUOTA - 9, 0x65), linkedUserId: LINKED })
       ).rejects.toMatchObject({ code: 'quota_exceeded' })
+    })
+  })
+
+  describe('R1-L12 and R1-L23 (X700-X702, X704): store initialization from the attachment inventory', () => {
+    const U = 'linked-user-u'
+    const V = 'linked-user-v'
+    const USER_QUOTA = 1000
+    const makeStore = (overrides: { hostQuotaBytes?: number } = {}) =>
+      new ChannelAttachmentStore({
+        hostWorkspaceRoot: tmpDir,
+        sessionStoreMode: 'sqlite',
+        hostQuotaBytes: overrides.hostQuotaBytes ?? 10_000,
+        userQuotaBytes: USER_QUOTA,
+        statfsFn: HEALTHY_STATFS,
+      })
+    const put = (store: ChannelAttachmentStore, linkedUserId: string, bytes: number) =>
+      putTestBuffer(store, { bytes: Buffer.alloc(bytes, 0x5a), linkedUserId })
+    const rowOf = (
+      stored: { storageRelPath: string; byteLength: number },
+      linkedUserId: string
+    ): ChannelAttachmentInventoryRow => ({
+      storage_rel_path: stored.storageRelPath,
+      linked_user_id: linkedUserId,
+      byte_length: stored.byteLength,
+    })
+    const held = <T>() => {
+      let resolve!: (value: T) => void
+      const promise = new Promise<T>(r => {
+        resolve = r
+      })
+      return { promise, resolve }
+    }
+    const settle = () => new Promise(resolve => setTimeout(resolve, 20))
+    const blobsOnDisk = async () =>
+      (await fs.readdir(channelAttachmentStoreDir(tmpDir))).filter(
+        e => e.endsWith('.bin') || e.endsWith('.partial')
+      )
+
+    /** Process 1: U holds 3 blobs totalling USER_QUOTA - 10 bytes, V holds 100 bytes. */
+    async function seedProcessOne() {
+      const storeA = makeStore()
+      await storeA.initialize(EMPTY_INVENTORY)
+      const uPuts = [
+        await put(storeA, U, 330),
+        await put(storeA, U, 330),
+        await put(storeA, U, 330),
+      ]
+      const vPut = await put(storeA, V, 100)
+      return { uPuts, rows: [...uPuts.map(p => rowOf(p, U)), rowOf(vPut, V)] }
+    }
+
+    async function seedBlobs(sizes: number[]): Promise<string[]> {
+      const storeDir = channelAttachmentStoreDir(tmpDir)
+      await fs.mkdir(storeDir, { recursive: true, mode: 0o700 })
+      await fs.chmod(storeDir, 0o700)
+      const names: string[] = []
+      for (const size of sizes) {
+        const name = `${randomUUID()}.bin`
+        await fs.writeFile(path.join(storeDir, name), Buffer.alloc(size, 0x41), { mode: 0o600 })
+        names.push(name)
+      }
+      return names
+    }
+
+    afterEach(() => {
+      fsHooks.unlinkFailure = null
+    })
+
+    it('L12-T1 (R700, R701): after a restart the per-user total is seeded from the inventory', async () => {
+      const { rows } = await seedProcessOne()
+      const storeB = makeStore()
+      await storeB.initialize(fixedInventory(rows))
+      // (a) U already holds USER_QUOTA - 10 bytes from before the restart.
+      await expect(put(storeB, U, 64)).rejects.toMatchObject({ code: 'quota_exceeded' })
+      // (b) Witness: V's 64 bytes and U's 5 bytes still fit.
+      expect((await put(storeB, V, 64)).byteLength).toBe(64)
+      expect((await put(storeB, U, 5)).byteLength).toBe(5)
+    })
+
+    it('L12-T1 (c) (R708): concurrent puts issued during initialization wait for it, and exactly one fits', async () => {
+      const { rows } = await seedProcessOne()
+      const storeC = makeStore()
+      const inventory = held<ChannelAttachmentInventoryRow[]>()
+      let inventoryCalls = 0
+      const initialization = storeC.initialize({
+        listChannelAttachmentInventory: () => {
+          inventoryCalls += 1
+          return inventory.promise
+        },
+      })
+      const puts = Promise.allSettled([put(storeC, U, 6), put(storeC, U, 6)])
+      await settle()
+      // Witness: initialization is pending on the inventory read, and no put has opened a partial.
+      expect(inventoryCalls).toBe(1)
+      expect((await blobsOnDisk()).filter(e => e.endsWith('.partial'))).toEqual([])
+      inventory.resolve(rows)
+      await initialization
+      const results = await puts
+      expect(results.filter(r => r.status === 'fulfilled')).toHaveLength(1)
+      expect(results.find(r => r.status === 'rejected')).toMatchObject({
+        reason: { code: 'quota_exceeded' },
+      })
+    })
+
+    it('L12-T2 (R702, R703): removing a blob counted at initialization frees its owner and the host', async () => {
+      const { rows, uPuts } = await seedProcessOne()
+      // Host total after initialization: 3 * 330 + 100 = 1090; the quota leaves 330 bytes.
+      const storeB = makeStore({ hostQuotaBytes: 1420 })
+      await storeB.initialize(fixedInventory(rows))
+      await expect(put(storeB, U, 330)).rejects.toMatchObject({ code: 'quota_exceeded' })
+      await expect(put(storeB, V, 331)).rejects.toMatchObject({ code: 'quota_exceeded' })
+      await storeB.removeBlob(uPuts[0]!.storageRelPath)
+      expect((await put(storeB, U, 330)).byteLength).toBe(330)
+      // Witness: the host total moved by exactly the blob size (1090 - 330 + 330 + 330 = 1420).
+      expect((await put(storeB, V, 330)).byteLength).toBe(330)
+      await expect(put(storeB, V, 1)).rejects.toMatchObject({ code: 'quota_exceeded' })
+    })
+
+    it('L12-T3 (a) (R707): a store that was never initialized refuses puts and sweeps and writes nothing', async () => {
+      const store = makeStore()
+      // Witness: the store is available, so the refusal comes from the initialization gate.
+      expect(store.isAvailable()).toBe(true)
+      await expect(put(store, U, 10)).rejects.toMatchObject({
+        code: 'channel_attachment_store_unavailable',
+      })
+      let sweeps = 0
+      await expect(
+        store.sweepExpired({
+          sweepExpiredChannelAttachments: async () => {
+            sweeps += 1
+            return []
+          },
+        })
+      ).rejects.toMatchObject({ code: 'channel_attachment_store_unavailable' })
+      expect(sweeps).toBe(0)
+      expect(await blobsOnDisk()).toEqual([])
+    })
+
+    it('L12-T3 (b) (R706, R736): a failed inventory read unlinks nothing, and the next put retries initialization', async () => {
+      const [orphan] = await seedBlobs([50])
+      const store = makeStore()
+      let calls = 0
+      const reader: ChannelAttachmentInventoryReader = {
+        listChannelAttachmentInventory: async () => {
+          calls += 1
+          if (calls === 1) throw new Error('inventory read failed')
+          return []
+        },
+      }
+      await expect(store.initialize(reader)).rejects.toThrow('inventory read failed')
+      expect(calls).toBe(1)
+      expect(await blobsOnDisk()).toEqual([orphan])
+      const stored = await put(store, U, 10)
+      expect(calls).toBe(2)
+      expect(await blobsOnDisk()).toEqual([stored.storageRelPath])
+    })
+
+    it('L12-T4 (R709): a sweep tick waits for a pending initialization before its DB sweep', async () => {
+      const store = makeStore()
+      const inventory = held<ChannelAttachmentInventoryRow[]>()
+      let inventoryCalls = 0
+      const initialization = store.initialize({
+        listChannelAttachmentInventory: () => {
+          inventoryCalls += 1
+          return inventory.promise
+        },
+      })
+      let sweeps = 0
+      const sweep = store.sweepExpired({
+        sweepExpiredChannelAttachments: async () => {
+          sweeps += 1
+          return []
+        },
+      })
+      await settle()
+      expect(inventoryCalls).toBe(1)
+      expect(sweeps).toBe(0)
+      inventory.resolve([])
+      await initialization
+      await sweep
+      expect(sweeps).toBe(1)
+    })
+
+    it('L12-T5 (X704): the boot helper initializes before the partial cleanup, and a failed initialization still cleans up', async () => {
+      const storeDir = channelAttachmentStoreDir(tmpDir)
+      const order: string[] = []
+      const store = makeStore()
+      const realInitialize = store.initialize.bind(store)
+      const realCleanup = store.cleanupOrphanPartials.bind(store)
+      vi.spyOn(store, 'initialize').mockImplementation(async inventory => {
+        order.push('initialize')
+        await realInitialize(inventory)
+        order.push('initialized')
+      })
+      vi.spyOn(store, 'cleanupOrphanPartials').mockImplementation(async grace => {
+        order.push('cleanupOrphanPartials')
+        return realCleanup(grace)
+      })
+      await prepareChannelAttachmentStoreAtBoot(store, EMPTY_INVENTORY)
+      expect(order).toEqual(['initialize', 'initialized', 'cleanupOrphanPartials'])
+      expect((await put(store, U, 10)).byteLength).toBe(10)
+
+      const failing = makeStore()
+      const stalePartial = `${randomUUID()}.partial`
+      await fs.writeFile(path.join(storeDir, stalePartial), Buffer.from('stale'), { mode: 0o600 })
+      const errorLog = vi.spyOn(logger, 'error')
+      try {
+        await expect(
+          prepareChannelAttachmentStoreAtBoot(failing, {
+            listChannelAttachmentInventory: async () => {
+              throw new Error('inventory read failed')
+            },
+          })
+        ).resolves.toBeUndefined()
+        expect(errorLog).toHaveBeenCalledTimes(1)
+        expect(errorLog.mock.calls[0]![1]).toMatch(/initialization failed at boot/)
+      } finally {
+        errorLog.mockRestore()
+      }
+      // Witness: the partial cleanup still ran.
+      expect(await fs.readdir(storeDir)).not.toContain(stalePartial)
+    })
+
+    it('L23-T1 (R704): blobs no row names are unlinked at initialization and never counted', async () => {
+      const [a, b] = await seedBlobs([40, 50])
+      const storeDir = channelAttachmentStoreDir(tmpDir)
+      const store = makeStore({ hostQuotaBytes: 100 })
+      const reader = fixedInventory([{ storage_rel_path: a!, linked_user_id: U, byte_length: 40 }])
+      const readdirMock = vi.mocked(fs.readdir)
+      readdirMock.mockClear()
+      const infoLog = vi.spyOn(logger, 'info')
+      try {
+        await store.initialize(reader)
+        expect(infoLog).toHaveBeenCalledWith(
+          expect.objectContaining({
+            removedOrphanBlobs: 1,
+            rowsWithoutBlob: 0,
+            orphanUnlinkFailures: 0,
+          }),
+          expect.any(String)
+        )
+      } finally {
+        infoLog.mockRestore()
+      }
+      // Host probe: only a's 40 bytes count, so 60 more fit and 1 more does not.
+      expect((await put(store, V, 60)).byteLength).toBe(60)
+      await expect(put(store, V, 1)).rejects.toMatchObject({ code: 'quota_exceeded' })
+      // Cost: one inventory read and one directory read, also after two puts.
+      expect(reader.calls).toBe(1)
+      expect(readdirMock.mock.calls.filter(call => call[0] === storeDir)).toHaveLength(1)
+      const entries = await fs.readdir(storeDir)
+      expect(entries).toContain(a)
+      expect(entries).not.toContain(b)
+    })
+
+    it('L23-T1 empty inventory (R734): every blob is an orphan and the host total is 0', async () => {
+      await seedBlobs([30, 30])
+      const store = makeStore({ hostQuotaBytes: 100 })
+      await store.initialize(fixedInventory([]))
+      expect(await blobsOnDisk()).toEqual([])
+      expect((await put(store, U, 100)).byteLength).toBe(100)
+    })
+
+    it('L23-T1 unlink failure (R735): the orphan stays, is not counted, and the failure is logged with its code', async () => {
+      const [a, b] = await seedBlobs([40, 50])
+      fsHooks.unlinkFailure = target =>
+        target.endsWith(b!) ? Object.assign(new Error('denied'), { code: 'EACCES' }) : null
+      const store = makeStore({ hostQuotaBytes: 100 })
+      const warnLog = vi.spyOn(logger, 'warn')
+      try {
+        await store.initialize(
+          fixedInventory([{ storage_rel_path: a!, linked_user_id: U, byte_length: 40 }])
+        )
+        expect(warnLog).toHaveBeenCalledWith(
+          expect.objectContaining({
+            removedOrphanBlobs: 0,
+            orphanUnlinkFailures: 1,
+            orphanUnlinkFailureCodes: ['EACCES'],
+          }),
+          expect.any(String)
+        )
+      } finally {
+        warnLog.mockRestore()
+      }
+      expect((await blobsOnDisk()).sort()).toEqual([a, b].sort())
+      expect((await put(store, V, 60)).byteLength).toBe(60)
+    })
+
+    it('L23-T2 (R705, R714): rows whose blob is absent or whose path is not a blob name are not counted', async () => {
+      const store = makeStore()
+      const infoLog = vi.spyOn(logger, 'info')
+      try {
+        await store.initialize(
+          fixedInventory([
+            { storage_rel_path: `${randomUUID()}.bin`, linked_user_id: U, byte_length: 600 },
+            { storage_rel_path: '../x', linked_user_id: U, byte_length: 600 },
+          ])
+        )
+        expect(infoLog).toHaveBeenCalledWith(
+          expect.objectContaining({ removedOrphanBlobs: 0, rowsWithoutBlob: 2 }),
+          expect.any(String)
+        )
+      } finally {
+        infoLog.mockRestore()
+      }
+      expect((await put(store, U, USER_QUOTA)).byteLength).toBe(USER_QUOTA)
+    })
+
+    it('L23-T3 (S703): a later initialize call reuses the resolved initialization and keeps a blob not yet in the DB', async () => {
+      const store = makeStore()
+      const first = fixedInventory([])
+      await store.initialize(first)
+      // The put renamed its blob; its row is not inserted yet.
+      const stored = await put(store, U, 10)
+      const second = fixedInventory([])
+      await store.initialize(second)
+      expect(first.calls).toBe(1)
+      expect(second.calls).toBe(0)
+      expect(await blobsOnDisk()).toEqual([stored.storageRelPath])
     })
   })
 })

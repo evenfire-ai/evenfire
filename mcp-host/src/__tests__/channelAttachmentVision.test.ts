@@ -140,6 +140,9 @@ async function createChannelVisionHarness(provider: {
       bavail: (50n * 1024n * 1024n * 1024n) / 4096n,
     }),
   })
+  await attachmentStore.initialize({
+    listChannelAttachmentInventory: () => storeHandle.store.listChannelAttachmentInventory!(),
+  })
   const queue = new MessageQueue()
   const lifecycle = new TaskLifecycle()
   queue.setLifecycle(lifecycle)
@@ -984,6 +987,9 @@ describe('X12 & projectGfsApproval — channel_retained vision projection, limit
         blocks: (100n * 1024n * 1024n * 1024n) / 4096n,
         bavail: (50n * 1024n * 1024n * 1024n) / 4096n,
       }),
+    })
+    await attachmentStore.initialize({
+      listChannelAttachmentInventory: () => storeHandle.store.listChannelAttachmentInventory!(),
     })
     const queue = new MessageQueue()
     const lifecycle = new TaskLifecycle()

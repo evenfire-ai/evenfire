@@ -25,6 +25,7 @@ import {
 import {
   ChannelAttachmentStore,
   normalizeChannelFilename,
+  prepareChannelAttachmentStoreAtBoot,
   validateStrictChannelImageContainer,
 } from '../internalTools/channelAttachmentStore'
 import { type GfscWriteClient, buildGfsAttachmentSaveTools } from '../internalTools/gfs'
@@ -239,6 +240,9 @@ describe('S44 & E9 — Explicit EvenDrive save (clerum__gfs_save_attachment) for
       sessionStoreMode: 'sqlite',
       maxFileBytes: 20_971_520,
       statfsFn: HEALTHY_STATFS,
+    })
+    void prepareChannelAttachmentStoreAtBoot(attachmentStore, {
+      listChannelAttachmentInventory: () => storeHandle.store.listChannelAttachmentInventory!(),
     })
     const queue = new MessageQueue()
     const lifecycle = new TaskLifecycle()
@@ -531,6 +535,9 @@ describe('S44 & E9 — Explicit EvenDrive save (clerum__gfs_save_attachment) for
       hostWorkspaceRoot: tmpDir,
       sessionStoreMode: 'sqlite',
       statfsFn: HEALTHY_STATFS,
+    })
+    await attachmentStore.initialize({
+      listChannelAttachmentInventory: () => storeHandle.store.listChannelAttachmentInventory!(),
     })
 
     const createFileFromBytes = vi.fn(async (args: RecordedGfscSave) => ({

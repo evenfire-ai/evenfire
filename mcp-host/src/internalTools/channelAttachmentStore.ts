@@ -22,7 +22,11 @@ import { constants } from 'node:fs'
 import * as fs from 'node:fs/promises'
 import * as path from 'node:path'
 import { type FileClass, resourceNameProblem } from '@clerum/gfs-interaction-policy'
-import type { RetainedChannelAttachmentRow, SweptChannelAttachmentRef } from '../db/worker/protocol'
+import type {
+  ChannelAttachmentInventoryRow,
+  RetainedChannelAttachmentRow,
+  SweptChannelAttachmentRef,
+} from '../db/worker/protocol'
 import { logger } from '../logger'
 import { freeSpaceFloor } from './gfsDownloadStore'
 import {
@@ -309,6 +313,11 @@ export interface ChannelAttachmentDbSweeper {
   ): Promise<SweptChannelAttachmentRef[]>
 }
 
+/** X700: every stored attachment row, read once when the store initializes. */
+export interface ChannelAttachmentInventoryReader {
+  listChannelAttachmentInventory(): Promise<ChannelAttachmentInventoryRow[]>
+}
+
 export class ChannelAttachmentStore {
   private readonly storeDir: string | null
   private readonly sessionStoreMode: 'memory' | 'sqlite' | 'dual'
@@ -324,7 +333,8 @@ export class ChannelAttachmentStore {
   private readonly blobOwnerAndSize = new Map<string, { linkedUserId?: string; bytes: bigint }>()
   private readonly activePartials = new Set<string>()
   private committedHostBytes = 0n
-  private hostUsageScanPromise: Promise<void> | null = null
+  private inventoryReader: ChannelAttachmentInventoryReader | null = null
+  private initializationPromise: Promise<void> | null = null
 
   constructor(options: ChannelAttachmentStoreOptions) {
     this.sessionStoreMode = options.sessionStoreMode
@@ -367,7 +377,7 @@ export class ChannelAttachmentStore {
     return this.storeDir
   }
 
-  private async ensureStoreDirectory(): Promise<string> {
+  private async prepareStoreDirectory(): Promise<string> {
     const storeDir = this.assertAvailable()
     const stateDir = path.dirname(storeDir)
     await fs.mkdir(stateDir, { recursive: true })
@@ -384,41 +394,105 @@ export class ChannelAttachmentStore {
       }
     }
     await verifyPrivateStoreDirectory(storeDir)
-    await this.scanHostUsageOnce(storeDir)
     return storeDir
   }
 
-  private async scanHostUsageOnce(storeDir: string): Promise<void> {
-    if (!this.hostUsageScanPromise) {
-      this.hostUsageScanPromise = (async () => {
-        let total = 0n
-        try {
-          const entries = await fs.readdir(storeDir)
-          for (const entry of entries) {
-            if (!ATTACHMENT_BLOB_RE.test(entry)) continue
-            try {
-              const stat = await fs.lstat(path.join(storeDir, entry))
-              if (stat.isFile()) {
-                const size = BigInt(stat.size)
-                total += size
-                this.blobOwnerAndSize.set(entry, { bytes: size })
-              }
-            } catch {
-              // Ignore disappeared entries during initial scan.
-            }
-          }
-        } catch (err) {
-          if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {
-            throw err
-          }
-        }
-        this.committedHostBytes = total
-      })().catch(err => {
-        this.hostUsageScanPromise = null
+  private async ensureStoreDirectory(): Promise<string> {
+    const storeDir = await this.prepareStoreDirectory()
+    // X702: no quota check or reservation before initialization resolves.
+    await this.awaitInitialization()
+    return storeDir
+  }
+
+  /**
+   * X700 / X701: seed the host total, the per-user totals and each blob's
+   * owner from the attachment rows and the blobs on disk, and unlink every
+   * `.bin` that no row names. Runs once per process when it succeeds; a failed
+   * run assigns nothing, and the next `putStream` or `sweepExpired` retries it.
+   */
+  async initialize(inventory: ChannelAttachmentInventoryReader): Promise<void> {
+    if (!this.isAvailable()) return
+    this.inventoryReader = inventory
+    await this.awaitInitialization()
+  }
+
+  private awaitInitialization(): Promise<void> {
+    const reader = this.inventoryReader
+    if (!reader) {
+      return Promise.reject(
+        new ChannelAttachmentStoreError(
+          'channel_attachment_store_unavailable',
+          'Channel attachment store was not initialized'
+        )
+      )
+    }
+    if (!this.initializationPromise) {
+      this.initializationPromise = this.runInitialization(reader).catch(err => {
+        this.initializationPromise = null
         throw err
       })
     }
-    await this.hostUsageScanPromise
+    return this.initializationPromise
+  }
+
+  private async runInitialization(reader: ChannelAttachmentInventoryReader): Promise<void> {
+    const storeDir = await this.prepareStoreDirectory()
+    const rows = await reader.listChannelAttachmentInventory()
+    const entries = await fs.readdir(storeDir)
+
+    const ownerByBlob = new Map<string, string>()
+    for (const row of rows) ownerByBlob.set(row.storage_rel_path, row.linked_user_id)
+
+    let hostBytes = 0n
+    const bytesByUser = new Map<string, bigint>()
+    const ownedBlobs = new Map<string, { linkedUserId: string; bytes: bigint }>()
+    let removedOrphanBlobs = 0
+    const orphanUnlinkFailureCodes: string[] = []
+    for (const entry of entries) {
+      if (!ATTACHMENT_BLOB_RE.test(entry)) continue
+      const fullPath = path.join(storeDir, entry)
+      const stat = await fs.lstat(fullPath)
+      if (!stat.isFile()) continue
+      const owner = ownerByBlob.get(entry)
+      if (owner === undefined) {
+        // X701: no row names this blob, so no reader can reach it.
+        try {
+          await fs.unlink(fullPath)
+          removedOrphanBlobs += 1
+        } catch (err) {
+          const code = (err as NodeJS.ErrnoException)?.code
+          if (code !== 'ENOENT') orphanUnlinkFailureCodes.push(code ?? 'unknown')
+        }
+        continue
+      }
+      const size = BigInt(stat.size)
+      hostBytes += size
+      bytesByUser.set(owner, (bytesByUser.get(owner) ?? 0n) + size)
+      ownedBlobs.set(entry, { linkedUserId: owner, bytes: size })
+    }
+    const rowsWithoutBlob = rows.filter(row => !ownedBlobs.has(row.storage_rel_path)).length
+
+    // All counted state is assigned together, after the last `await`.
+    this.committedHostBytes = hostBytes
+    for (const [linkedUserId, bytes] of bytesByUser)
+      this.committedBytesByUser.set(linkedUserId, bytes)
+    for (const [blob, owned] of ownedBlobs) this.blobOwnerAndSize.set(blob, owned)
+
+    const summary = {
+      component: 'ChannelAttachmentStore',
+      removedOrphanBlobs,
+      rowsWithoutBlob,
+      orphanUnlinkFailures: orphanUnlinkFailureCodes.length,
+      orphanUnlinkFailureCodes,
+    }
+    if (orphanUnlinkFailureCodes.length > 0) {
+      logger.warn(
+        summary,
+        'Channel attachment store initialized; some orphan blobs were not removed'
+      )
+    } else {
+      logger.info(summary, 'Channel attachment store initialized from the attachment inventory')
+    }
   }
 
   private async measureVolume(storeDir: string): Promise<{
@@ -785,6 +859,8 @@ export class ChannelAttachmentStore {
     if (!this.isAvailable()) {
       return { sweptRows: 0, removedBlobs: 0, removedPartials: 0 }
     }
+    // X702: the DB sweep never overlaps initialization.
+    await this.awaitInitialization()
     const nowEpoch = opts?.nowEpoch ?? this.now() / 1000
     const swept = await dbSweeper.sweepExpiredChannelAttachments(nowEpoch, opts?.limit)
     let removedBlobs = 0
@@ -798,4 +874,29 @@ export class ChannelAttachmentStore {
     )
     return { sweptRows: swept.length, removedBlobs, removedPartials }
   }
+}
+
+/**
+ * X704: boot wiring. Initializes the store from the attachment inventory and
+ * then removes orphan `.partial` files. A failed initialization is logged and
+ * boot continues; every `putStream` and sweep then retries it (X702).
+ */
+export async function prepareChannelAttachmentStoreAtBoot(
+  store: ChannelAttachmentStore,
+  inventory: ChannelAttachmentInventoryReader
+): Promise<void> {
+  try {
+    await store.initialize(inventory)
+  } catch (err) {
+    logger.error(
+      { component: 'ChannelAttachmentStore', err },
+      'Channel attachment store initialization failed at boot; ingest and the sweep retry it'
+    )
+  }
+  await store.cleanupOrphanPartials().catch(err => {
+    logger.warn(
+      { err },
+      '[Main] Channel attachment boot orphan-partial cleanup failed (non-fatal):'
+    )
+  })
 }
