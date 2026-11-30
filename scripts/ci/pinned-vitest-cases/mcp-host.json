@@ -2634,5 +2634,29 @@
   {
     "suite": "toolLaneAdapter.test.ts",
     "fullName": "ToolLaneGuardrail contract a guardrail without derivedFileReadDecision does not type-check"
+  },
+  {
+    "suite": "jsonTransform.test.ts",
+    "fullName": "JsonTransformTool result bound (indented size and depth) a 5 MiB file that would indent to about 530 MB is refused before any indented text is built"
+  },
+  {
+    "suite": "admitToolCall.arguments.test.ts",
+    "fullName": "executeSingleTool with arguments that are not a JSON object null is refused as a validation result, for every tool"
+  },
+  {
+    "suite": "admitToolCall.arguments.test.ts",
+    "fullName": "executeSingleTool with arguments that are not a JSON object an array is refused as a validation result, for every tool"
+  },
+  {
+    "suite": "admitToolCall.arguments.test.ts",
+    "fullName": "executeSingleTool with arguments that are not a JSON object a string is refused as a validation result, for every tool"
+  },
+  {
+    "suite": "admitToolCall.arguments.test.ts",
+    "fullName": "executeSingleTool with arguments that are not a JSON object a number is refused as a validation result, for every tool"
+  },
+  {
+    "suite": "admitToolCall.arguments.test.ts",
+    "fullName": "executeSingleTool with arguments that are not a JSON object an object still reaches the tool"
   }
 ]
