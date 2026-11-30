@@ -2441,17 +2441,28 @@ export class AppService {
     return this.openProfileDesktopSetup(normalizedEmail)
   }
 
-  private assertProfileOriginBinding(binding: ProfileOriginBinding): void {
+  private assertProfileOriginBinding(
+    binding: ProfileOriginBinding,
+    allowVerifiedRpcEnrichment = false,
+    requireSameWitness = false
+  ): void {
     const current = captureProfileOriginBinding()
     const sameRpc =
       current.rpcBaseUrl === binding.rpcBaseUrl ||
       (Boolean(current.rpcBaseUrl && binding.rpcBaseUrl) &&
         sameDesktopRestEndpoint(current.rpcBaseUrl, binding.rpcBaseUrl))
+    const verifiedRpcEnrichment =
+      allowVerifiedRpcEnrichment &&
+      binding.witness !== null &&
+      current.witness === binding.witness &&
+      !binding.rpcBaseUrl.trim() &&
+      Boolean(current.rpcBaseUrl.trim())
     if (
       current.profileId !== binding.profileId ||
       current.filePath !== binding.filePath ||
       !sameDesktopRestEndpoint(current.restBaseUrl, binding.restBaseUrl) ||
-      !sameRpc
+      (!sameRpc && !verifiedRpcEnrichment) ||
+      (requireSameWitness && current.witness !== binding.witness)
     ) {
       throw new Error('Profile UI deployment changed')
     }
@@ -2465,11 +2476,7 @@ export class AppService {
     const dispatch = await prepareExternalDataUrl(url)
     let launch: Promise<void> | undefined
     await this.withNativeAuthEnvironmentCommit(async () => {
-      this.assertProfileOriginBinding(binding)
-      const current = captureProfileOriginBinding()
-      if (current.witness !== binding.witness) {
-        throw new Error('Profile UI deployment changed')
-      }
+      this.assertProfileOriginBinding(binding, true, true)
       this.assertSessionGeneration(sessionGeneration)
       launch = dispatch()
     })
@@ -2482,7 +2489,7 @@ export class AppService {
     binding = captureProfileOriginBinding(),
     forBrowser = false
   ): Promise<string | undefined> {
-    this.assertProfileOriginBinding(binding)
+    this.assertProfileOriginBinding(binding, forBrowser, forBrowser)
     const pairedOverride = getPairedProfileUiOverride(forBrowser)
     if (pairedOverride)
       return forBrowser ? requireProfileUiBaseUrlForBrowserAction() : pairedOverride
@@ -2495,7 +2502,7 @@ export class AppService {
     try {
       discovery = await this.authClient.getDesktopEnvironmentForEndpoint(binding.restBaseUrl)
     } catch (error) {
-      this.assertProfileOriginBinding(binding)
+      this.assertProfileOriginBinding(binding, forBrowser, forBrowser)
       if (
         error instanceof Error &&
         (error.message === 'desktop_environment_redirect_rejected' ||
@@ -2505,7 +2512,7 @@ export class AppService {
       }
       return undefined
     }
-    this.assertProfileOriginBinding(binding)
+    this.assertProfileOriginBinding(binding, forBrowser, forBrowser)
     if (
       !sameDesktopRestEndpoint(
         discovery.responseUrl,
@@ -2521,20 +2528,18 @@ export class AppService {
     const origin = validateProfileUiOrigin(discovery.profileUiBaseUrl, binding.restBaseUrl)
     await this.withNativeAuthEnvironmentCommit(async () => {
       if (binding.profileId) {
+        this.assertProfileOriginBinding(binding, forBrowser, forBrowser)
+        const currentBinding = captureProfileOriginBinding()
         const cachedProfile = getDesktopRuntimeConfigState().options.find(
-          option => option.id === binding.profileId
+          option => option.id === currentBinding.profileId
         )
-        const cachedRpc = cachedProfile?.rpcProxyBaseUrl?.trim() || ''
-        const boundRpc = binding.rpcBaseUrl.trim()
         const cachedBindingMatches =
           cachedProfile !== undefined &&
-          sameDesktopRestEndpoint(cachedProfile.externalRestApiBaseUrl, binding.restBaseUrl) &&
-          (cachedRpc === boundRpc ||
-            (Boolean(cachedRpc && boundRpc) && sameDesktopRestEndpoint(cachedRpc, boundRpc)))
-        if (cachedBindingMatches) await persistProfileOriginForBinding(binding, origin)
+          sameDesktopRestEndpoint(cachedProfile.externalRestApiBaseUrl, currentBinding.restBaseUrl)
+        if (cachedBindingMatches) await persistProfileOriginForBinding(currentBinding, origin)
       } else this.assertProfileOriginBinding(binding)
     })
-    this.assertProfileOriginBinding(binding)
+    this.assertProfileOriginBinding(binding, forBrowser, forBrowser)
     return origin
   }
 

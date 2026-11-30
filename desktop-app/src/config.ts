@@ -906,8 +906,7 @@ export function isDesktopRuntimeConfigured(): boolean {
 
 function carrySameProfileOrigin(
   existing: StoredRuntimeProfile | undefined,
-  next: DesktopRuntimeConfig,
-  trustedRpcEnrichment: boolean
+  next: DesktopRuntimeConfig
 ): void {
   if (!existing || typeof existing.config.profileUiBaseUrl !== 'string') return
   if (
@@ -915,17 +914,6 @@ function carrySameProfileOrigin(
   ) {
     return
   }
-  const previousRpc = existing.config.rpcProxyBaseUrl?.trim() || ''
-  const nextRpc = next.rpcProxyBaseUrl?.trim() || ''
-  const sameRpc =
-    previousRpc === nextRpc ||
-    (Boolean(previousRpc && nextRpc) && sameDesktopRestEndpoint(previousRpc, nextRpc))
-  const verifiedEnrichment =
-    trustedRpcEnrichment &&
-    existing.id === activeRuntimeOptionId &&
-    !previousRpc &&
-    Boolean(nextRpc)
-  if (!sameRpc && !verifiedEnrichment) return
   try {
     next.profileUiBaseUrl = validateProfileUiOrigin(
       existing.config.profileUiBaseUrl,
@@ -934,6 +922,29 @@ function carrySameProfileOrigin(
   } catch {
     // Invalid saved metadata is never carried into a newly written profile.
   }
+}
+
+function shouldKeepProfileOriginWitness(
+  existing: StoredRuntimeProfile,
+  next: DesktopRuntimeConfig,
+  trustedRpcEnrichment: boolean
+): boolean {
+  if (
+    !sameDesktopRestEndpoint(existing.config.externalRestApiBaseUrl, next.externalRestApiBaseUrl)
+  ) {
+    return false
+  }
+  const previousRpc = existing.config.rpcProxyBaseUrl?.trim() || ''
+  const nextRpc = next.rpcProxyBaseUrl?.trim() || ''
+  const verifiedEnrichment =
+    trustedRpcEnrichment &&
+    existing.id === activeRuntimeOptionId &&
+    !previousRpc &&
+    Boolean(nextRpc)
+  return (
+    resolveEnvKey(existing.config.externalRestApiBaseUrl, previousRpc) ===
+      resolveEnvKey(next.externalRestApiBaseUrl, nextRpc) || verifiedEnrichment
+  )
 }
 
 export async function saveDesktopRuntimeConfig(
@@ -949,7 +960,7 @@ export async function saveDesktopRuntimeConfig(
   if (explicitPath) {
     const timestamp = new Date().toISOString()
     const existing = storedProfiles.find(profile => profile.id === 'custom-file')
-    carrySameProfileOrigin(existing, validated, options.trustedRpcEnrichment === true)
+    carrySameProfileOrigin(existing, validated)
     await writeRuntimeConfig(explicitPath, validated)
     const replacement: StoredRuntimeProfile = {
       id: 'custom-file',
@@ -959,7 +970,14 @@ export async function saveDesktopRuntimeConfig(
       updatedAt: timestamp,
       config: validated,
     }
-    if (existing) originRecordWitnesses.set(replacement, originRecordWitness(existing))
+    if (existing) {
+      originRecordWitnesses.set(
+        replacement,
+        shouldKeepProfileOriginWitness(existing, validated, options.trustedRpcEnrichment === true)
+          ? originRecordWitness(existing)
+          : {}
+      )
+    }
     storedProfiles = [replacement]
     activeRuntimeOptionId = 'custom-file'
     applyRuntimeConfig(validated, true)
@@ -970,7 +988,12 @@ export async function saveDesktopRuntimeConfig(
     sameDesktopRestEndpoint(profile.config.externalRestApiBaseUrl, validated.externalRestApiBaseUrl)
   )
   if (existing) {
-    carrySameProfileOrigin(existing, validated, options.trustedRpcEnrichment === true)
+    carrySameProfileOrigin(existing, validated)
+    const keepWitness = shouldKeepProfileOriginWitness(
+      existing,
+      validated,
+      options.trustedRpcEnrichment === true
+    )
     existing.updatedAt = new Date().toISOString()
     existing.appName = validated.appName?.trim() || DEFAULT_APP_NAME
     existing.config = {
@@ -982,6 +1005,7 @@ export async function saveDesktopRuntimeConfig(
         : {}),
     }
     await writeRuntimeConfig(existing.filePath, existing.config)
+    if (!keepWitness) originRecordWitnesses.set(existing, {})
     activeRuntimeOptionId = existing.id
     applyRuntimeConfig(existing.config, true)
     await persistProfilesIndex(storedProfiles, activeRuntimeOptionId)

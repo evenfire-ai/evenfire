@@ -19,8 +19,8 @@ afterEach(async () => {
 it.each([
   ['same binding', 'https://rpc.example.test', 'https://rpc.example.test', false, true],
   ['trusted RPC enrichment', '', 'https://rpc.example.test', true, true],
-  ['untrusted RPC change', '', 'https://rpc.example.test', false, false],
-  ['RPC rebind', 'https://rpc.example.test', 'https://rpc-other.example.test', true, false],
+  ['ordinary same-record RPC change', '', 'https://rpc.example.test', false, true],
+  ['RPC rebind', 'https://rpc.example.test', 'https://rpc-other.example.test', true, true],
 ])(
   '%s carries only the same deployment origin',
   async (_name, oldRpc, newRpc, trusted, retained) => {
@@ -57,7 +57,7 @@ it.each([
 
 it.each([
   ['same binding', 'https://rpc.example.test', true],
-  ['RPC rebind', 'https://rpc-other.example.test', false],
+  ['RPC rebind', 'https://rpc-other.example.test', true],
 ])(
   'preserves explicit-file semantics after a failed save and %s retry',
   async (_name, nextRpc, retained) => {
@@ -114,7 +114,11 @@ it.each([
     if (retained) expect(saved.profileUiBaseUrl).toBe(profile.profileUiBaseUrl)
     else expect(saved).not.toHaveProperty('profileUiBaseUrl')
     expect(runtime.getDesktopRuntimeConfigState().activeOptionId).toBe('custom-file')
-    expect(runtime.captureProfileOriginBinding().witness).toBe(before.witness)
+    if (nextRpc === profile.rpcProxyBaseUrl) {
+      expect(runtime.captureProfileOriginBinding().witness).toBe(before.witness)
+    } else {
+      expect(runtime.captureProfileOriginBinding().witness).not.toBe(before.witness)
+    }
   }
 )
 
