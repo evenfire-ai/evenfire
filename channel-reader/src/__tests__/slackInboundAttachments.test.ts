@@ -235,7 +235,7 @@ describe('Slack inbound attachments (X7)', () => {
       providerMessageTs: '1700001001.000100',
       threadTs: null,
       responseThreadTs: null,
-      eventKind: 'event_callback',
+      slackEventKind: 'event_callback',
       slackEventType: 'app_mention',
       providerTarget: PROVIDER_TARGET,
     }
@@ -250,7 +250,7 @@ describe('Slack inbound attachments (X7)', () => {
       providerMessageTs: '1700001001.000100',
       threadTs: null,
       responseThreadTs: null,
-      eventKind: 'event_callback',
+      slackEventKind: 'event_callback',
       attachments: [
         {
           providerAttachmentId: 'F_REPORT',
@@ -419,7 +419,7 @@ describe('Slack inbound attachments (X7)', () => {
       providerChannelId: 'C123',
       providerEventId: 'slack:T123:C123:EvScope',
       providerMessageTs: '1700001100.000100',
-      eventKind: 'event_callback',
+      slackEventKind: 'event_callback',
       attachments: descriptors,
       providerTarget: PROVIDER_TARGET,
     })
@@ -582,7 +582,7 @@ describe('Slack inbound attachments (X7)', () => {
       providerMessageTs: '1001',
       threadTs: null,
       responseThreadTs: '1001',
-      eventKind: 'event_callback',
+      slackEventKind: 'event_callback',
       attachments: [
         {
           providerAttachmentId: 'F1',
@@ -608,7 +608,7 @@ describe('Slack inbound attachments (X7)', () => {
       providerMessageTs: '1002',
       threadTs: null,
       responseThreadTs: '1002',
-      eventKind: 'event_callback',
+      slackEventKind: 'event_callback',
       rawData: { eventType: 'message' },
       providerTarget: PROVIDER_TARGET,
     })
@@ -634,7 +634,7 @@ describe('Slack inbound attachments (X7)', () => {
       providerMessageTs: '2001',
       threadTs: null,
       responseThreadTs: '2001',
-      eventKind: 'event_callback',
+      slackEventKind: 'event_callback',
       attachments: [
         {
           providerAttachmentId: 'F2',
@@ -660,7 +660,7 @@ describe('Slack inbound attachments (X7)', () => {
       providerMessageTs: '2003',
       threadTs: '2001',
       responseThreadTs: '2001',
-      eventKind: 'event_callback',
+      slackEventKind: 'event_callback',
       rawData: { eventType: 'message' },
       providerTarget: PROVIDER_TARGET,
     })
@@ -745,7 +745,7 @@ describe('Slack inbound attachments (X7)', () => {
       providerMessageTs: '1700005002.000100',
       threadTs: 'T1',
       responseThreadTs: null,
-      eventKind: 'event_callback',
+      slackEventKind: 'event_callback',
       slackEventType: 'app_mention',
       providerTarget: PROVIDER_TARGET,
     })
@@ -826,7 +826,7 @@ describe('Slack inbound attachments (X7)', () => {
       providerMessageTs: '1700009000.000100',
       threadTs: null,
       responseThreadTs: '1700009000.000100',
-      eventKind: 'event_callback',
+      slackEventKind: 'event_callback',
       slackEventType: 'message',
       providerTarget: PROVIDER_TARGET,
     })
@@ -853,7 +853,7 @@ describe('Slack inbound attachments (X7)', () => {
       providerMessageTs: 'T_bubble',
       threadTs: null,
       responseThreadTs: '1700009000.000100',
-      eventKind: 'block_actions',
+      slackEventKind: 'block_actions',
       providerTarget: PROVIDER_TARGET,
     })
     await reader.flushConversationQueues()
@@ -881,7 +881,7 @@ describe('Slack inbound attachments (X7)', () => {
       providerMessageTs: 'T_bubble',
       threadTs: null,
       responseThreadTs: '1700009000.000100',
-      eventKind: 'block_actions',
+      slackEventKind: 'block_actions',
       providerTarget: PROVIDER_TARGET,
     })
     await reader.flushConversationQueues()
@@ -915,7 +915,7 @@ describe('Slack inbound attachments (X7)', () => {
       providerMessageTs: '1700010001.000100',
       threadTs: null,
       responseThreadTs: null,
-      eventKind: 'event_callback',
+      slackEventKind: 'event_callback',
       slackEventType: 'message',
       providerTarget: PROVIDER_TARGET,
     })
@@ -931,7 +931,7 @@ describe('Slack inbound attachments (X7)', () => {
       providerMessageTs: '1700010002.000100',
       threadTs: null,
       responseThreadTs: null,
-      eventKind: 'event_callback',
+      slackEventKind: 'event_callback',
       providerTarget: PROVIDER_TARGET,
     })
 
@@ -957,7 +957,7 @@ describe('Slack inbound attachments (X7)', () => {
       providerMessageTs: '1700010003.000100',
       threadTs: null,
       responseThreadTs: null,
-      eventKind: 'event_callback',
+      slackEventKind: 'event_callback',
       slackEventType: 'app_mention',
       providerTarget: PROVIDER_TARGET,
     })
@@ -1017,7 +1017,7 @@ describe('Slack inbound attachments (X7)', () => {
         providerMessageTs: '1700020001.000100',
         threadTs: null,
         responseThreadTs: null,
-        eventKind: 'event_callback',
+        slackEventKind: 'event_callback',
         slackEventType: 'app_mention',
         providerTarget: PROVIDER_TARGET,
       })
@@ -1047,7 +1047,7 @@ describe('Slack inbound attachments (X7)', () => {
         providerMessageTs: '1700020002.000100',
         threadTs: null,
         responseThreadTs: null,
-        eventKind: 'event_callback',
+        slackEventKind: 'event_callback',
         slackEventType: 'app_mention',
         providerTarget: PROVIDER_TARGET,
       })
@@ -1069,7 +1069,7 @@ describe('Slack inbound attachments (X7)', () => {
         providerMessageTs: '1700020002.000100',
         threadTs: null,
         responseThreadTs: null,
-        eventKind: 'event_callback',
+        slackEventKind: 'event_callback',
         slackEventType: 'message',
         attachments: [
           {
@@ -1191,7 +1191,7 @@ describe('R1-M1 · fail-fast Slack hydration keeps the sibling file_share', () =
       providerMessageTs: MENTION_TS,
       threadTs: null,
       responseThreadTs: null,
-      eventKind: 'event_callback',
+      slackEventKind: 'event_callback',
       slackEventType: 'app_mention',
       providerTarget: PROVIDER_TARGET,
     }
@@ -1208,7 +1208,7 @@ describe('R1-M1 · fail-fast Slack hydration keeps the sibling file_share', () =
       providerMessageTs: MENTION_TS,
       threadTs: null,
       responseThreadTs: null,
-      eventKind: 'event_callback',
+      slackEventKind: 'event_callback',
       slackEventType: 'message',
       attachments: [
         {
@@ -1279,7 +1279,7 @@ describe('R1-M1 · fail-fast Slack hydration keeps the sibling file_share', () =
       providerMessageTs: MENTION_TS,
       threadTs: null,
       responseThreadTs: null,
-      eventKind: 'event_callback',
+      slackEventKind: 'event_callback',
       slackEventType: 'message',
       providerTarget: PROVIDER_TARGET,
     }
@@ -1601,7 +1601,7 @@ describe('R1-L7 · an invalid handoff descriptor becomes a per-file error', () =
       providerMessageTs: '1700040001.000100',
       threadTs: null,
       responseThreadTs: null,
-      eventKind: 'event_callback',
+      slackEventKind: 'event_callback',
       slackEventType: 'message',
       // The handoff body is JSON from WARR, so an entry can break the declared type.
       attachments: [validDescriptor(bytes), invalidEntry as ProviderAttachmentDescriptorV1],
@@ -1726,5 +1726,56 @@ describe('R1-L4 · the missing files:read text addresses the end user', () => {
       expect(result.ok === false ? result.message : '').not.toContain('Reinstall')
     }
     expect(fetchMock).not.toHaveBeenCalled()
+  })
+})
+
+describe('D17 · the Slack handoff field slackEventKind', () => {
+  function plainTextHandoff(
+    providerEventId: string,
+    slackEventKind?: 'event_callback' | 'block_actions'
+  ): SlackMessageHandoff {
+    return {
+      kind: 'slack.message',
+      content: 'plain text, not a tool approval action',
+      providerUserId: 'U123',
+      providerWorkspaceId: 'T123',
+      providerChannelId: 'C123',
+      providerEventId,
+      providerMessageTs: '1700007001.000100',
+      threadTs: null,
+      responseThreadTs: null,
+      ...(slackEventKind ? { slackEventKind } : {}),
+      providerTarget: PROVIDER_TARGET,
+    }
+  }
+
+  it('D17-T3 · Message.slackEventKind comes from the handoff key, and from the fallback without it', async () => {
+    const reader = new ChannelReader({
+      rpcClient: makeRpc(),
+      notificationDeliveryClient: null,
+      adapters: new Map([['slack', new SlackAdapter(null)]]),
+    })
+    const enqueue = vi
+      .spyOn(
+        reader as unknown as { enqueueConversationMessage(msg: Message): { ok: true } },
+        'enqueueConversationMessage'
+      )
+      .mockReturnValue({ ok: true })
+
+    expect(
+      await reader.handleSlackHandoff(
+        plainTextHandoff('slack:T123:C123:d17-keyed', 'block_actions')
+      )
+    ).toEqual({ ok: true })
+    expect(
+      await reader.handleSlackHandoff(plainTextHandoff('slack:T123:C123:d17-unkeyed'))
+    ).toEqual({ ok: true })
+
+    expect(enqueue).toHaveBeenCalledTimes(2)
+    const [keyed, unkeyed] = enqueue.mock.calls.map(call => call[0])
+    expect(keyed?.providerIdentity?.providerEventId).toBe('slack:T123:C123:d17-keyed')
+    expect(keyed?.slackEventKind).toBe('block_actions')
+    expect(unkeyed?.providerIdentity?.providerEventId).toBe('slack:T123:C123:d17-unkeyed')
+    expect(unkeyed?.slackEventKind).toBe('event_callback')
   })
 })

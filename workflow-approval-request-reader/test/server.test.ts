@@ -1346,7 +1346,7 @@ describe('workflow approval request reader server', () => {
         expect.any(Object),
         expect.objectContaining({
           content: 'hello',
-          eventKind: 'event_callback',
+          slackEventKind: 'event_callback',
           providerEventId: 'slack:T123:C123:1710000999.000002',
         })
       )

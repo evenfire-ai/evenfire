@@ -1232,8 +1232,8 @@ export class ChannelReader {
           : []),
       ...invalidDescriptorErrors,
     ]
-    const eventKind: 'event_callback' | 'block_actions' =
-      handoff.eventKind ??
+    const slackEventKind: 'event_callback' | 'block_actions' =
+      handoff.slackEventKind ??
       (parseToolApprovalAction(handoff.content || '') || handoff.workflowRunId
         ? 'block_actions'
         : 'event_callback')
@@ -1245,7 +1245,7 @@ export class ChannelReader {
       Boolean(handoff.content?.trim()) ||
       attachments.length > 0 ||
       handoffErrors.length > 0 ||
-      (slackEventType === 'app_mention' && eventKind === 'event_callback')
+      (slackEventType === 'app_mention' && slackEventKind === 'event_callback')
     if (
       !hasContentOrAttachments ||
       !handoff.providerUserId?.trim() ||
@@ -1288,7 +1288,7 @@ export class ChannelReader {
       ...(sessionThreadId ? { threadId: sessionThreadId } : {}),
       replyToMessageId: responseThreadTs,
       slackThreadTs: inboundThreadTs,
-      slackEventKind: eventKind,
+      slackEventKind,
       ...(slackEventType ? { slackEventType } : {}),
       ...(attachments.length > 0 ? { attachments } : {}),
       ...(handoffErrors.length > 0 ? { attachmentIngestErrors: handoffErrors } : {}),
