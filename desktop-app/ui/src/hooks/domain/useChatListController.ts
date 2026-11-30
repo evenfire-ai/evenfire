@@ -154,6 +154,12 @@ type LatestBatchAcknowledgment = {
 }
 
 type LatestPublicationWindow = {
+  // A window belongs to one authority scope and Host epoch. Event order makes
+  // acknowledgments precede or follow actual unread marks; publication positions
+  // order queued projections and their commits. Suppress a sampled stale unread
+  // value after a successful clear unless a newer actual mark supersedes it.
+  // Preserve that newer mark, and retire the window only after async work settles
+  // and its last accepted position commits; cancellation discards it immediately.
   id: number
   ownerScope: string
   ownerGeneration: number
