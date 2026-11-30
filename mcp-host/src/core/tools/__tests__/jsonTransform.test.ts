@@ -330,6 +330,25 @@ describe('JsonTransformTool with file', () => {
     ).toEqual({ content: '2', is_error: false })
   })
 
+  it('a file that starts with a UTF-8 byte order mark is read; an input keeps its old result', async () => {
+    writeFileSync(join(root, 'data', 'bom.json'), Buffer.from('﻿{"k":"v"}', 'utf-8'))
+    const tool = new JsonTransformTool(root)
+    expect(
+      strip(await tool.execute({ file: 'data/bom.json', operation: 'get', path: 'k' }))
+    ).toEqual({ content: 'v', is_error: false })
+    // Only one mark is stripped.
+    writeFileSync(join(root, 'data', 'bom2.json'), Buffer.from('﻿﻿{}', 'utf-8'))
+    expect(strip(await tool.execute({ file: 'data/bom2.json', operation: 'parse' }))).toEqual({
+      content: 'Error: the file is not valid JSON.',
+      is_error: true,
+    })
+    // Control: the same text as input is parsed exactly as the old tool parsed it.
+    const params = { input: '﻿{"k":"v"}', operation: 'get', path: 'k' }
+    const now = strip(await tool.execute(params))
+    expect(now.is_error).toBe(true)
+    expect(now).toEqual(strip(await new PreviousJsonTransform().execute(params)))
+  })
+
   it('a file with no root is refused', async () => {
     const tool = new JsonTransformTool()
     expect(strip(await tool.execute({ file: 'data/a.json', operation: 'get' }))).toEqual({

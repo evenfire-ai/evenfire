@@ -217,6 +217,10 @@ export class JsonTransformTool implements Tool {
       return { ok: false, error: 'Error: the file could not be read.' }
     }
 
+    // Editors on Windows often save JSON with a UTF-8 byte order mark, which
+    // `toString('utf-8')` keeps and `JSON.parse` rejects. Only `file` strips it:
+    // `input` is parsed exactly as before.
+    if (text.charCodeAt(0) === 0xfeff) text = text.slice(1)
     try {
       return { ok: true, value: JSON.parse(text) }
     } catch {
