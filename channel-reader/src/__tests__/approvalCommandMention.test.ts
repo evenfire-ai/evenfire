@@ -269,6 +269,34 @@ describe('Slack text approval commands need a mention of the receiving bot', () 
     expect(rpc.sendApproval).not.toHaveBeenCalled()
   })
 
+  it('an unresolved sender gets the unresolved-sender notice, not the command notice', async () => {
+    const rpc = rpcClient()
+    rpc.authorizeProviderMessage = vi.fn(async () => ({
+      authorized: false,
+      reason: 'unresolved' as const,
+    }))
+    const { adapter, sent } = fakeAdapter('slack')
+    const sendEphemeral = vi.fn(async () => undefined)
+    adapter.sendEphemeral = sendEphemeral
+    const reader = new ChannelReader({
+      rpcClient: rpc,
+      notificationDeliveryClient: null,
+      adapters: new Map([['slack', adapter]]),
+    })
+
+    await reader.handleSlackHandoff(slackHandoff('unresolved', '/approve', false))
+
+    expect(rpc.authorizeProviderMessage).toHaveBeenCalledOnce()
+    expect(sendEphemeral).toHaveBeenCalledOnce()
+    expect(sendEphemeral).toHaveBeenCalledWith(
+      'C0FIXTURE',
+      'U0FIXTUREUSER',
+      expect.stringContaining("I can't accept messages from this Slack account.")
+    )
+    expect(notices(sent)).toEqual([])
+    expect(rpc.sendApproval).not.toHaveBeenCalled()
+  })
+
   it('a hand-off without the field counts as unmentioned', async () => {
     const { reader, rpc, sent } = slackReader()
     await primePendingToolApproval(reader, rpc, 'prime-old-reader')

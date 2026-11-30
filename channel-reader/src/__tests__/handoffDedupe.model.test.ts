@@ -64,6 +64,8 @@ function seqFromTs(ts: string | undefined): number {
 class Real {
   readonly sent: Array<{ threadTs: string | undefined; content: string }> = []
   readonly authorizeCalls: ProviderIdentity[] = []
+  /** Most authorizations waiting at once, to show that the scheduler reordered them. */
+  maxPendingAuthorizations = 0
   readonly inFlight: Array<Promise<unknown>> = []
   readonly handlerSeqs: number[] = []
   readonly forwardedSeqs: number[] = []
@@ -97,10 +99,12 @@ class Real {
       // await between the dedupe check and the dedupe mark.
       authorizeProviderMessage: vi.fn((identity: ProviderIdentity) => {
         this.authorizeCalls.push(identity)
-        return scheduler.schedule(
+        const answer = scheduler.schedule(
           Promise.resolve({ authorized: this.nextAuthorized }),
           `authorize ${identity.providerTarget?.communicationChannelName} ${identity.providerEventId}`
         )
+        this.maxPendingAuthorizations = Math.max(this.maxPendingAuthorizations, scheduler.count())
+        return answer
       }),
     }
     const adapter: ChannelAdapter = {
@@ -299,6 +303,16 @@ describe('channel-reader hand-off dedupe and mention model', () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
     let runs = 0
     let deliveriesChecked = 0
+    // Volume witnesses: every invariant above must have been exercised.
+    const coverage = {
+      runsWithConcurrentAuthorizations: 0,
+      droppedRepeats: 0,
+      eventIdsDeliveredToBothTargets: 0,
+      notices: 0,
+      handlerEntries: 0,
+      forwards: 0,
+      unauthorizedDeliveries: 0,
+    }
     try {
       await fc.assert(
         fc.asyncProperty(
@@ -327,6 +341,17 @@ describe('channel-reader hand-off dedupe and mention model', () => {
             expect(violationsAtRest(model, real)).toEqual([])
             runs += 1
             deliveriesChecked += model.deliveries.length
+            if (real.maxPendingAuthorizations >= 2) coverage.runsWithConcurrentAuthorizations += 1
+            coverage.droppedRepeats += model.deliveries.filter(d => !d.processed).length
+            coverage.eventIdsDeliveredToBothTargets += EVENT_IDS.filter(id =>
+              TARGETS.every(target => model.delivered.has(deliveryKey(target, id)))
+            ).length
+            coverage.notices += real.sent.filter(reply => reply.content === MENTION_NOTICE).length
+            coverage.handlerEntries += real.handlerSeqs.length
+            coverage.forwards += real.forwardedSeqs.length
+            coverage.unauthorizedDeliveries += model.deliveries.filter(
+              d => d.processed && !d.authorized
+            ).length
           }
         ),
         { numRuns: 200 }
@@ -337,5 +362,8 @@ describe('channel-reader hand-off dedupe and mention model', () => {
     }
     expect(runs).toBe(200)
     expect(deliveriesChecked).toBeGreaterThan(0)
+    for (const [name, value] of Object.entries(coverage)) {
+      expect(value, name).toBeGreaterThan(0)
+    }
   })
 })
