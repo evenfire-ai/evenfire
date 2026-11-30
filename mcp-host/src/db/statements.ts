@@ -67,6 +67,7 @@ export interface PreparedStatements {
   getChannelAttachmentForOwner: Statement
   selectExpiredUnpinnedChannelAttachments: Statement
   deleteChannelAttachmentById: Statement
+  listChannelAttachmentInventory: Statement
   selectSessionById: Statement
   endSessionAtomic: Statement
 
@@ -705,6 +706,13 @@ export function prepareStatements(db: Database): PreparedStatements {
     `),
     deleteChannelAttachmentById: db.prepare(`
       DELETE FROM conversation_attachments WHERE attachment_id = ?
+    `),
+    // X703: every row, with no expiry or status filter. A row keeps its blob
+    // until the sweep deletes the row, so the store's boot inventory counts
+    // every row whose blob is on disk.
+    listChannelAttachmentInventory: db.prepare(`
+      SELECT storage_rel_path, linked_user_id, byte_length
+       FROM conversation_attachments
     `),
     selectSessionById: db.prepare(`
       SELECT * FROM sessions WHERE id = ?

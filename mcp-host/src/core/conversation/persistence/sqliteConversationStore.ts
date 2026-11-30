@@ -15,6 +15,7 @@
  */
 import { Counter, Gauge, Histogram } from 'prom-client'
 import type {
+  ChannelAttachmentInventoryRow,
   EndObsoleteApprovalSessionResult,
   InsertChannelAttachmentResult,
   LoadAllPendingApprovalsRow,
@@ -1268,6 +1269,12 @@ export class SqliteConversationStore implements ConversationStore {
       kind: 'sweep_expired_channel_attachments',
       nowEpoch,
       ...(limit !== undefined ? { limit } : {}),
+    })
+  }
+
+  async listChannelAttachmentInventory(): Promise<ChannelAttachmentInventoryRow[]> {
+    return this.persistQueue.enqueueSync<ChannelAttachmentInventoryRow[]>({
+      kind: 'list_channel_attachment_inventory',
     })
   }
 

@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import { buildAttachmentFileReference, classifyBytes } from '@clerum/gfs-interaction-policy'
+import type { RetainedChannelAttachmentRow } from '../../../../db/worker/protocol'
 import {
   CHANNEL_ATTACHMENT_HYDRATION_LIMIT,
   hydrateActiveChannelAttachments,
@@ -525,6 +526,81 @@ describe('DualConversationStore — dual-write parity', () => {
       expect(CHANNEL_ATTACHMENT_HYDRATION_LIMIT).toBe(limit)
     } finally {
       await sqlite.shutdown()
+    }
+  })
+
+  it('L12-T6 (X703): the inventory lists every stored row, with a replaced row under its new path', async () => {
+    for (const target of ['sqlite', 'dual'] as const) {
+      const sqlite = makeSqliteStore({ cacheSize: 8 })
+      try {
+        const store =
+          target === 'sqlite'
+            ? sqlite.store
+            : new DualConversationStore(new InMemoryConversationStore(), sqlite.store)
+        expect(typeof store.listChannelAttachmentInventory).toBe('function')
+
+        const sessionKey = 'U_L12:slack:C_L12:default'
+        const nowEpoch = 1_700_000_000
+        const pathFor = (n: number) => `00000000-0000-4000-8000-${String(n).padStart(12, '0')}.bin`
+        const rowFor = (
+          n: number,
+          linkedUserId: string,
+          providerEventId: string,
+          byteLength: number,
+          createdAt: number
+        ): RetainedChannelAttachmentRow => ({
+          attachment_id: `att-l12-${n}`,
+          session_key: sessionKey,
+          linked_user_id: linkedUserId,
+          provider_event_id: providerEventId,
+          provider_attachment_id: `patt-${providerEventId}`,
+          storage_rel_path: pathFor(n),
+          sha256: 'c'.repeat(64),
+          byte_length: byteLength,
+          file_reference_json: '{}',
+          width: null,
+          height: null,
+          visual_valid: 0,
+          created_at: createdAt,
+          expires_at: createdAt + 3600,
+          status: 'ready',
+        })
+
+        // Two rows for U, one for V.
+        for (const row of [
+          rowFor(1, 'linked-l12-u', 'evt-l12-u1', 11, nowEpoch),
+          rowFor(2, 'linked-l12-u', 'evt-l12-u2', 22, nowEpoch),
+          rowFor(3, 'linked-l12-v', 'evt-l12-v1', 33, nowEpoch),
+        ]) {
+          const inserted = await store.insertChannelAttachment!(row)
+          expect(inserted.deduplicated).toBe(false)
+        }
+        // Replace U's first row: same idempotency key, a new path, created
+        // after the old row expired, so the insert replaces instead of
+        // deduplicating.
+        const replaced = await store.insertChannelAttachment!(
+          rowFor(4, 'linked-l12-u', 'evt-l12-u1', 44, nowEpoch + 3600)
+        )
+        expect(replaced.deduplicated).toBe(false)
+        expect(replaced.replacedStorageRelPath).toBe(pathFor(1))
+        // Witness: three rows are stored.
+        expect(
+          sqlite.worker.db.prepare('SELECT COUNT(*) AS n FROM conversation_attachments').get()
+        ).toEqual({ n: 3 })
+
+        const inventory = await store.listChannelAttachmentInventory!()
+        const byPath = [...inventory].sort((a, b) =>
+          a.storage_rel_path.localeCompare(b.storage_rel_path)
+        )
+        expect(byPath).toEqual([
+          { storage_rel_path: pathFor(2), linked_user_id: 'linked-l12-u', byte_length: 22 },
+          { storage_rel_path: pathFor(3), linked_user_id: 'linked-l12-v', byte_length: 33 },
+          { storage_rel_path: pathFor(4), linked_user_id: 'linked-l12-u', byte_length: 44 },
+        ])
+        expect(inventory.map(r => r.storage_rel_path)).not.toContain(pathFor(1))
+      } finally {
+        await sqlite.shutdown()
+      }
     }
   })
 })

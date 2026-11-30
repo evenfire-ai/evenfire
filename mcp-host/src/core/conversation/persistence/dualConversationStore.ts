@@ -429,6 +429,16 @@ export class DualConversationStore implements ConversationStore {
     return (await this.sqlite.sweepExpiredChannelAttachments?.(nowEpoch, limit)) ?? []
   }
 
+  // X703: delegates to SQLite and fails loud when SQLite lacks the method, as
+  // insertChannelAttachment does. An empty inventory would count no stored
+  // blob, so it is never substituted for a missing reader.
+  async listChannelAttachmentInventory() {
+    if (!this.sqlite.listChannelAttachmentInventory) {
+      throw new Error('SQLite store does not support listChannelAttachmentInventory')
+    }
+    return this.sqlite.listChannelAttachmentInventory()
+  }
+
   async endObsoleteApprovalSession(params: {
     sessionId?: string
     sessionKey?: string

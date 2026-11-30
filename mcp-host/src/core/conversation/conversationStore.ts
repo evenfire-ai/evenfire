@@ -1,4 +1,5 @@
 import type {
+  ChannelAttachmentInventoryRow,
   EndObsoleteApprovalSessionResult,
   InsertChannelAttachmentResult,
   ModelSelectionWriteOutcome,
@@ -428,6 +429,8 @@ export interface ConversationStore {
     nowEpoch?: number,
     limit?: number
   ): Promise<SweptChannelAttachmentRef[]>
+  /** X703: every stored channel attachment row (path, owner, size), unfiltered. */
+  listChannelAttachmentInventory?(): Promise<ChannelAttachmentInventoryRow[]>
   /** Required (X115): every store ends an obsolete approval session atomically;
    *  callers never substitute a pending-approval clear for it. */
   endObsoleteApprovalSession(params: {

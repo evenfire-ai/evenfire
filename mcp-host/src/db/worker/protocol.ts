@@ -237,6 +237,13 @@ export interface SweptChannelAttachmentRef {
   storage_rel_path: string
 }
 
+/** X703: one stored channel attachment row, as the boot inventory reads it. */
+export interface ChannelAttachmentInventoryRow {
+  storage_rel_path: string
+  linked_user_id: string
+  byte_length: number
+}
+
 export interface EndObsoleteApprovalSessionResult {
   ended: boolean
   sessionId: string | null
@@ -409,6 +416,9 @@ export type WorkerOp =
       kind: 'sweep_expired_channel_attachments'
       nowEpoch: number
       limit?: number
+    }
+  | {
+      kind: 'list_channel_attachment_inventory'
     }
   | {
       kind: 'end_obsolete_approval_session'
