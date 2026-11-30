@@ -1,0 +1,200 @@
+# MINIKUBE ONLY: the fake Slack provider of the Slack bot identity lane
+# (scripts/e2e/e2e-slack-bot-identity.sh). The lane applies these objects,
+# creates the ConfigMap (server.cjs, envelopes.json) and the per-run Secret
+# (apps.json) itself, and deletes everything on exit. Never apply this file
+# to any shared cluster: no fake provider runs there.
+#
+# The image is the one the minikube fake-telegram Deployment already runs
+# (deploy/overlays/minikube/fake-telegram/deployment.yaml), so the lane
+# builds and pulls nothing new; scripts/tests/test-slack-bot-identity-lane.sh
+# checks that both stay equal.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: fake-slack-provider
+  namespace: channels
+  labels:
+    app: fake-slack-provider
+    clerum.io/minikube-only: "true"
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: fake-slack-provider
+  template:
+    metadata:
+      labels:
+        app: fake-slack-provider
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsUser: 1000
+        runAsGroup: 1000
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: server
+          image: node:24.22.3-alpine
+          imagePullPolicy: IfNotPresent
+          command: ["node", "/app/server.cjs", "serve"]
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          env:
+            - name: PORT
+              value: "8080"
+            - name: TMPDIR
+              value: /tmp
+            - name: FIXTURE_PATH
+              value: /app/envelopes.json
+            - name: APPS_PATH
+              value: /config/apps.json
+          ports:
+            - containerPort: 8080
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 8080
+            periodSeconds: 2
+          volumeMounts:
+            - name: app
+              mountPath: /app
+              readOnly: true
+            - name: apps
+              mountPath: /config
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: app
+          configMap:
+            name: fake-slack-provider
+        - name: apps
+          secret:
+            secretName: fake-slack-provider-apps
+        - name: tmp
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: fake-slack-provider
+  namespace: channels
+  labels:
+    app: fake-slack-provider
+    clerum.io/minikube-only: "true"
+spec:
+  selector:
+    app: fake-slack-provider
+  ports:
+    - port: 8080
+      targetPort: 8080
+# `channels` and `control-plane` deny all traffic by default, so each hop needs
+# an egress allow on the source and an ingress allow on the target. The four
+# policies follow the fake-telegram ones and are additive.
+---
+# A. control-api (control-plane) -> fake-slack-provider (channels):8080, egress
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-control-api-to-fake-slack-provider-egress
+  namespace: control-plane
+  labels:
+    app: fake-slack-provider
+    clerum.io/minikube-only: "true"
+spec:
+  podSelector:
+    matchLabels:
+      app: control-api
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: channels
+          podSelector:
+            matchLabels:
+              app: fake-slack-provider
+      ports:
+        - port: 8080
+          protocol: TCP
+---
+# B. fake-slack-provider (channels) <- control-api (control-plane):8080, ingress
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-fake-slack-provider-ingress-from-control-api
+  namespace: channels
+  labels:
+    app: fake-slack-provider
+    clerum.io/minikube-only: "true"
+spec:
+  podSelector:
+    matchLabels:
+      app: fake-slack-provider
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: control-plane
+          podSelector:
+            matchLabels:
+              app: control-api
+      ports:
+        - port: 8080
+          protocol: TCP
+---
+# C. fake-slack-provider (channels) -> reader (channels):8098, egress. DNS
+# egress is already granted to every pod by allow-dns-egress-channels.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-fake-slack-provider-to-reader-egress
+  namespace: channels
+  labels:
+    app: fake-slack-provider
+    clerum.io/minikube-only: "true"
+spec:
+  podSelector:
+    matchLabels:
+      app: fake-slack-provider
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: workflow-approval-request-reader
+      ports:
+        - port: 8098
+          protocol: TCP
+---
+# D. reader (channels) <- fake-slack-provider (channels):8098, ingress
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-reader-ingress-from-fake-slack-provider
+  namespace: channels
+  labels:
+    app: fake-slack-provider
+    clerum.io/minikube-only: "true"
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: workflow-approval-request-reader
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app: fake-slack-provider
+      ports:
+        - port: 8098
+          protocol: TCP
