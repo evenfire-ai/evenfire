@@ -209,6 +209,26 @@ describe('sourceMessageForResume (#666 R4-M2)', () => {
     expect(readBack.threadId).toBe('1700000000.000100')
   })
 
+  it('S118 (D16): persists a Teams chat reply target and reads it back from the stored row', () => {
+    const message: IncomingMessage = {
+      content: 'run the report',
+      channelType: 'teams',
+      channelId: 'personal-conversation-1',
+      sender: 'teams-user-1',
+      timestamp: '2026-11-30T10:00:00.000Z',
+      messageId: 'activity-1',
+      hostRef: 'test-host',
+      replyThreadId: 'chat-reply-1',
+    }
+    // The pending-approval row stores the JSON text and the cold resume parses it.
+    const row = JSON.stringify(sourceMessageForResume(message))
+    const readBack = JSON.parse(row) as Record<string, unknown>
+
+    expect(readBack).toHaveProperty('replyThreadId', 'chat-reply-1')
+    expect(readBack).not.toHaveProperty('threadId')
+    expect(readBack.channelId).toBe('personal-conversation-1')
+  })
+
   it('returns undefined without a source message', () => {
     expect(sourceMessageForResume(undefined)).toBeUndefined()
   })

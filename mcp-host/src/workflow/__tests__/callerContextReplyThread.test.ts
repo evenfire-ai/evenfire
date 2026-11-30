@@ -2,7 +2,8 @@
  * Issue #1640 R1-M3, X110 (S115, S116; C3 rows R132-R134, R136, R137): the
  * caller context takes the reply thread from `replyThreadId` when channel-reader
  * sends the key, and from `threadId` when it does not. The workflow trigger tool
- * then binds the approval and completion notices to that thread.
+ * then binds the approval and completion notices to that thread. D16, X707
+ * (D16-T2): a Teams personal chat sends its reply target the same way.
  *
  * The channel-reader bodies come from the real channel-reader payload builder
  * (fixture file header names the producing tests), not from hand-written shapes.
@@ -17,6 +18,8 @@ import {
   SLACK_CHANNEL_THREADED_REPLY,
   SLACK_CHANNEL_THREAD_TOP_LEVEL_REPLY,
   SLACK_DM_THREADED_REPLY,
+  TEAMS_CHANNEL_THREAD,
+  TEAMS_PERSONAL_CHAT_REPLY,
 } from './fixtures/channelReaderReplyThreadPayloads'
 
 vi.mock('../userApprovalRequester', () => ({
@@ -65,8 +68,10 @@ async function callerContext(message: IncomingMessage): Promise<WorkflowCallerCo
   return context
 }
 
-/** Runs the trigger tool with the context and returns the provider binding it sent. */
-async function triggerBinding(context: WorkflowCallerContext): Promise<unknown> {
+/** Runs the trigger tool with the context and returns the workflow trigger it sent. */
+async function triggerWorkflowTrigger(
+  context: WorkflowCallerContext
+): Promise<{ providerBinding?: unknown } & Record<string, unknown>> {
   mockedGateStep.mockResolvedValueOnce({
     approvalRequestId: '00000000-0000-4000-8000-000000000123',
     status: 'approved',
@@ -96,9 +101,14 @@ async function triggerBinding(context: WorkflowCallerContext): Promise<unknown> 
   )
   expect(mockedGateStep).toHaveBeenCalledTimes(1)
   const gateArgs = mockedGateStep.mock.calls[0][0] as {
-    payloadMetadata: { workflowTrigger: { providerBinding?: unknown } }
+    payloadMetadata: { workflowTrigger: { providerBinding?: unknown } & Record<string, unknown> }
   }
-  return gateArgs.payloadMetadata.workflowTrigger.providerBinding
+  return gateArgs.payloadMetadata.workflowTrigger
+}
+
+/** Runs the trigger tool with the context and returns the provider binding it sent. */
+async function triggerBinding(context: WorkflowCallerContext): Promise<unknown> {
+  return (await triggerWorkflowTrigger(context)).providerBinding
 }
 
 describe('caller context reply thread (X110)', () => {
@@ -150,7 +160,26 @@ describe('caller context reply thread (X110)', () => {
     })
   })
 
+  it('D16-T2: a Teams personal chat reply id reaches sourceThreadId and the trigger binding', async () => {
+    vi.stubGlobal('fetch', fetchMock)
+    const message = asIncoming(TEAMS_PERSONAL_CHAT_REPLY)
+    expect(message).not.toHaveProperty('threadId')
+    const context = await callerContext(message)
+
+    expect(context.sourceThreadId).toBe('chat-reply-1')
+    expect(context.conversationId).toBe('personal-conversation-1')
+    const workflowTrigger = await triggerWorkflowTrigger(context)
+    expect(workflowTrigger.conversationId).toBe('personal-conversation-1')
+    expect(workflowTrigger.providerBinding).toEqual({
+      medium: 'teams',
+      providerChannelId: 'personal-conversation-1',
+      providerWorkspaceId: 'tenant-1',
+      providerThreadId: 'chat-reply-1',
+    })
+  })
+
   it.each([
+    ['a Teams channel thread', TEAMS_CHANNEL_THREAD, 'root-post-1'],
     [
       'an old channel-reader (Slack body without the key)',
       (() => {
