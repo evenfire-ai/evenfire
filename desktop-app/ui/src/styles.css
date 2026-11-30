@@ -13893,8 +13893,10 @@ pre {
    lists chats vertically with their status badge. */
 .chat-switcher {
   position: relative;
+  display: flex;
   flex: 1 1 auto;
   min-width: 0;
+  width: 100%;
 }
 
 .chat-switcher__trigger {
@@ -17875,6 +17877,8 @@ pre {
   flex: 1 1 auto;
   min-width: 0;
   max-width: 100%;
+  justify-content: flex-start;
+  text-align: start;
 }
 
 .chat-view-tab__label {

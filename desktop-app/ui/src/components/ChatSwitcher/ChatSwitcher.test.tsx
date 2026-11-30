@@ -41,7 +41,7 @@ describe('ChatSwitcher', () => {
 
     const selector = screen.getByRole('combobox', { name: 'Open chats' }).closest('.ant-select')
     expect(selector?.classList.contains('chat-switcher')).toBe(true)
-    const css = stylesheet.match(/\.chat-drawer__header-main \.chat-switcher\s*\{([^}]*)\}/)?.[1]
+    const css = stylesheet.match(/\.chat-switcher\s*\{([^}]*)\}/)?.[1]
     expect(css).toMatch(/display:\s*flex/)
     expect(css).toMatch(/min-width:\s*0/)
     expect(css).toMatch(/width:\s*100%/)
