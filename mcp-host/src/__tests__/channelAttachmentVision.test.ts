@@ -4,6 +4,7 @@ import * as fs from 'node:fs/promises'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import { buildAttachmentFileReference, classifyBytes } from '@clerum/gfs-interaction-policy'
+import { parseCodexCompletionRequest } from '@clerum/llm-provider-attempt-contract'
 import { createIncomingAdmission } from '../agent/incomingAdmission'
 import { AgentStateMachine } from '../agent/stateMachine'
 import { CHANNEL_RETAINED_PRIOR_IMAGE_PIXELS } from '../agent/taskExecutor'
@@ -29,10 +30,12 @@ import {
   PNG_2X2_BASE64,
   realPngOfDecodedBytesBase64,
 } from '../llm/__tests__/codexImageFixtures'
+import { CodexSubscriptionProvider } from '../llm/codexSubscription'
 import { FailoverEngine } from '../llm/failover/engine'
 import type { LlmPolicy } from '../llm/failover/types'
 import { GrokSubscriptionProvider } from '../llm/grokSubscription'
 import type { ImageInputResolver } from '../llm/imageInput'
+import { canonicalRefusalCode } from '../llm/imageSource'
 import { IncomingMessageHandler, type PendingTaskEntry } from '../messageHandler'
 import { MessageQueue } from '../queue/messageQueue'
 import { ResultStore } from '../resultStore'
@@ -977,7 +980,7 @@ describe('X12 & projectGfsApproval — channel_retained vision projection, limit
     expect(dispatchSpy).toHaveBeenCalledTimes(1)
   })
 
-  it('T-BR20 (V4): buildChannelRetainedImageContentParts validates source.messageId against strict V2 ID_PATTERN (no @) and falls back to task.id while preserving valid Slack ts', async () => {
+  it('L16-T1 (R1-L16, was T-BR20 V4): buildChannelRetainedImageContentParts emits the channel source.messageId unchanged, and the contract parser refuses an out-of-alphabet id as invalid_request', async () => {
     const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'clerum-br20-'))
     const dbPath = path.join(tmpDir, 'state.db')
     const origEnableApproval = config.enableApproval
@@ -1033,8 +1036,6 @@ describe('X12 & projectGfsApproval — channel_retained vision projection, limit
       executor: task => agent.executeTask(task),
     })
     agent.setSessionProcessor(sessionProcessor)
-
-    const V2_ID_PATTERN = /^[A-Za-z0-9._:/-]{1,128}$/
 
     try {
       const pngBytes = Buffer.from(PNG_2X2_BASE64, 'base64')
@@ -1123,21 +1124,58 @@ describe('X12 & projectGfsApproval — channel_retained vision projection, limit
           .messageId
       }
 
-      // Invalid @-bearing Teams messageId, spaces/semicolons, and >128 chars MUST fall back to valid task.id!
+      // (b) The Codex request is built from the captured messages by the real
+      // provider builder, then parsed by the contract parser control-api's
+      // authorize uses (`parseCodexCompletionRequest`).
+      const codexBuilder = new CodexSubscriptionProvider(
+        'gpt-5.3-codex',
+        {} as never
+      ) as unknown as { buildRequest(messages: ChatMessage[], tools: undefined): unknown }
+      const parseLastRequest = () =>
+        parseCodexCompletionRequest(
+          codexBuilder.buildRequest(capturedMessages[capturedMessages.length - 1]!, undefined)
+        )
+
+      // (a) An @-bearing Teams id, spaces/semicolons and >128 chars are emitted
+      // unchanged, as on the Desktop path: no task-id substitution.
       for (const badId of ['19:abc@thread.tacv2', 'bad; id with space', 'x'.repeat(129)]) {
-        const emittedId = await runWithMessageId(badId)
-        expect(emittedId).not.toBe(badId)
-        expect(V2_ID_PATTERN.test(emittedId)).toBe(true)
+        expect(await runWithMessageId(badId)).toBe(badId)
+        // (b) The contract refuses it; the host maps the refusal to invalid_request.
+        const parsed = parseLastRequest()
+        expect(parsed.ok).toBe(false)
+        if (parsed.ok) throw new Error('expected a contract refusal')
+        expect(parsed.message).toMatch(/source\.messageId is invalid$/)
+        expect(canonicalRefusalCode(parsed)).toBe('invalid_request')
       }
 
-      // Liveness witness: valid Slack ts '1700000001.000200' is preserved verbatim!
+      // Liveness witness: a valid Slack ts is emitted with that id and parses.
       const validTs = '1700000001.000200'
       expect(await runWithMessageId(validTs)).toBe(validTs)
+      expect(parseLastRequest().ok).toBe(true)
     } finally {
       config.enableApproval = origEnableApproval
       await agent.stop()
       await storeHandle.shutdown()
       await fs.rm(tmpDir, { recursive: true, force: true })
+    }
+  })
+
+  it('L16-T1 (R1-L16, R439): on a provider chain that does not bind image sources an out-of-alphabet messageId attaches no source and the turn completes', async () => {
+    // OpenAI limits as `deliveryLimits.ts` resolves them for the official API origin.
+    const harness = await createChannelVisionHarness({
+      type: 'openai',
+      limits: { maxImages: 1500, maxVisualRequestBytes: 512_000_000 },
+      model: 'gpt-5.4',
+    })
+    try {
+      await seedPriorPngs(harness, 1, Math.floor(Date.now() / 1000) - 10)
+      const userMsg = await harness.runTurn({ messageId: '19:abc@thread.tacv2' })
+      // Witness: the retained image reached the provider as pixels.
+      const images = imageParts(userMsg)
+      expect(images).toHaveLength(1)
+      expect(images[0]!.source).toBeUndefined()
+    } finally {
+      await harness.shutdown()
     }
   })
 

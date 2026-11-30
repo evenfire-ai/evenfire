@@ -3325,9 +3325,11 @@ export class TaskExecutor {
     )
     const imageItems = allImageItems.filter(item => item.isCurrentTurn || keptPriorImages.has(item))
 
-    const rawMessageId = this.task.sourceMessage?.messageId?.trim() ?? ''
-    const V2_IMAGE_SOURCE_ID_RE = /^[A-Za-z0-9._:/-]{1,128}$/
-    const messageId = V2_IMAGE_SOURCE_ID_RE.test(rawMessageId) ? rawMessageId : this.task.id
+    // Same provenance identity as the Desktop path (`buildSourceMessageContentParts`):
+    // the channel's delivery id, or the task id when the source carries none. An id
+    // the shared contract does not accept fails its projection check; it is not
+    // rewritten here.
+    const messageId = this.task.sourceMessage?.messageId?.trim() || this.task.id
     const bindSource = this.providerChainRequiresImageSourceIdentity()
     const loader =
       this.deps.channelAttachmentStore && this.resolvedLinkedUserId && this.sessionKey
