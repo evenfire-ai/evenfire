@@ -105,9 +105,17 @@ interface PendingApprovalState {
   /**
    * Cuts the task's current 30 s result-poll wait back to 2 s after the user
    * decides, so the next poll comes no later than it did before R1-M7. A no-op
-   * when the poll is not running or is already in a 2 s wait.
+   * when the poll is not running or is already in a 2 s wait. A read already in
+   * flight at the decision cannot re-show the prompt (`recordApprovalDecision`),
+   * so the poll it belongs to returns to the 2 s cadence after it (R855).
    */
   wakeResultPolling?: () => void
+  /**
+   * Marks that the user's decision on this task was recorded. A result read
+   * issued before it must not re-show the prompt (R855). Set only by the
+   * per-task progress flow, which owns the decision epoch.
+   */
+  recordApprovalDecision?: () => void
   updateStatusAfterDecision?: (content: string) => Promise<void>
 }
 
@@ -138,7 +146,8 @@ const RESULT_POLL_FALLBACK_INTERVAL_MS = 2 * 1000
  * Result-poll interval while the task waits on the user's approval decision.
  * Each poll of a waiting task makes mcp-host re-resolve the sender's identity
  * against the shared per-host bucket, so a 2 s cadence per waiting approval
- * would exhaust it (R1-M7). A decision wakes the poll.
+ * would exhaust it (R1-M7). A decision wakes the poll, and a read in flight at
+ * the decision does not re-show the prompt (R855), so the poll goes back to 2 s.
  */
 const RESULT_POLL_WAITING_APPROVAL_INTERVAL_MS = 30 * 1000
 const RESULT_POLL_FALLBACK_TIMEOUT_MS = 30 * 60 * 1000
@@ -2671,7 +2680,8 @@ export class ChannelReader {
    * - On `suspended`: register pending approval, edit bubble with the
    *   notification (fetched once from getTaskResult; falls back to a generic
    *   message if the cache hasn't been written yet — the sub-millisecond
-   *   micro-race in mcp-host's taskExecutor.ts:472-485).
+   *   micro-race in mcp-host's taskExecutor.ts:472-485), unless the user
+   *   decided on this task while that read was in flight (R855).
    * - On `tool_start`/`tool_complete` after approval: keeps editing the
    *   bubble with progress.
    * - On `terminal`: fetch final response via getTaskResult, edit bubble.
@@ -2787,6 +2797,13 @@ export class ChannelReader {
       let resultPollingCancelled = false
       let approvalPromptDelivered = false
       let endResultPollWait: (() => void) | null = null
+      let approvalDecisionEpoch = 0
+      // Bumped synchronously by handleApprovalCommand when a decision on this
+      // task is recorded. A read captures the epoch before it is issued, and an
+      // answer read under an older epoch does not render the prompt (R855).
+      const recordApprovalDecision = () => {
+        approvalDecisionEpoch += 1
+      }
 
       const stopResultPollingFallback = () => {
         resultPollingCancelled = true
@@ -2803,7 +2820,17 @@ export class ChannelReader {
         alwaysApproveAllowed?: false
         shellCard?: ShellCardDescriptor
         notificationRendered: boolean
+        /** `approvalDecisionEpoch` as captured before the read being rendered was issued. */
+        readEpoch: number
       }): Promise<void> => {
+        // A read issued before the user's decision reports the approval that
+        // decision consumed (R855).
+        if (params.readEpoch !== approvalDecisionEpoch) {
+          console.log(
+            `[Main] Ignoring an approval prompt read before the decision (task: ${taskId}, request: ${params.requestId})`
+          )
+          return
+        }
         const approvalKey = this.pendingApprovalKey(msg)
         const existing = this.pendingApprovals.get(approvalKey)
         if (approvalPromptDelivered && existing?.requestId === params.requestId) return
@@ -2829,6 +2856,7 @@ export class ChannelReader {
           startResultPollingFallback,
           stopResultPollingFallback,
           wakeResultPolling,
+          recordApprovalDecision,
           updateStatusAfterDecision: content => {
             acceptProgressUpdates = true
             return editStatus(content)
@@ -2854,6 +2882,8 @@ export class ChannelReader {
         if (finalDeliveryInFlight) return finalDeliveryInFlight
 
         finalDeliveryInFlight = (async () => {
+          // Captured before the read is issued (R855).
+          const readEpoch = approvalDecisionEpoch
           const result = await this.rpcClient.getTaskResult(taskId, msg)
           if (result.status === 'waiting_approval' && result.approval) {
             await deliverApprovalPrompt({
@@ -2863,6 +2893,7 @@ export class ChannelReader {
               notificationRendered: Boolean(result.approval.notification),
               shellCard: readShellCard(result.approval.shellCard),
               ...lastingGrantState(result.approval),
+              readEpoch,
             })
             return false
           }
@@ -2959,6 +2990,8 @@ export class ChannelReader {
           const deadline = Date.now() + RESULT_POLL_FALLBACK_TIMEOUT_MS
           while (!finalDelivered && !resultPollingCancelled && Date.now() < deadline) {
             // While this task waits on the user, poll every 30 s instead of 2 s (R1-M7).
+            // A read in flight at a decision does not re-show the prompt (R855), so
+            // the wait after it is 2 s again.
             const waitingOnUser =
               approvalPromptDelivered &&
               this.pendingApprovals.get(this.pendingApprovalKey(msg))?.taskId === taskId
@@ -2968,7 +3001,8 @@ export class ChannelReader {
             await new Promise<void>(resolve => {
               const timer = setTimeout(resolve, intervalMs)
               if (!waitingOnUser) return
-              // A decision cuts the 30 s wait back to the 2 s cadence (R320).
+              // A decision cuts the 30 s wait back to the 2 s cadence (R320). A
+              // decision during a read is handled by the epoch check instead (R855).
               endResultPollWait = () => {
                 endResultPollWait = null
                 clearTimeout(timer)
@@ -3030,6 +3064,8 @@ export class ChannelReader {
           let grantState: { alwaysApproveAllowed?: false } = {}
           let shellCard = readShellCard(suspended.shellCard)
           let abortWithoutPrompt = false
+          // Captured before the read is issued; the fallback render uses it too (R855).
+          const readEpoch = approvalDecisionEpoch
           try {
             const result = await this.rpcClient.getTaskResult(taskId, msg)
             if (finalDelivered) {
@@ -3082,6 +3118,7 @@ export class ChannelReader {
             notificationRendered,
             shellCard,
             ...grantState,
+            readEpoch,
           })
           // Release handleMessages's for loop. The stream stays open; the next
           // tool_start/tool_complete/suspended/terminal events keep firing.
@@ -3236,10 +3273,14 @@ export class ChannelReader {
         pending.channelId
       )
       if (result.success) {
+        // Right after the RPC succeeds, before any further await: a read in flight
+        // must not re-show the prompt (R855).
+        pending.recordApprovalDecision?.()
         this.pendingApprovals.delete(approvalKey)
         await pending.updateStatusAfterDecision?.('Denied. The tool will not be executed.')
         await this.sendReply(msg, 'Denied. The tool will not be executed.')
-        // A decision cuts a running poll's 30 s wait back to 2 s (R1-M7).
+        // A decision cuts a running poll's 30 s wait back to 2 s (R1-M7). A read
+        // in flight cannot be cut short; its answer is dropped by the epoch above.
         pending.wakeResultPolling?.()
       } else {
         if (result.cancelled === true) {
@@ -3280,6 +3321,9 @@ export class ChannelReader {
       return
     }
 
+    // Right after the RPC succeeds, before any further await: a read in flight
+    // must not re-show the prompt (R855).
+    pending.recordApprovalDecision?.()
     this.pendingApprovals.delete(approvalKey)
     // The Host ignores a lasting grant on an exact-invocation card. Do not tell
     // the user one was stored when this card was marked unable to store it.
@@ -3293,7 +3337,9 @@ export class ChannelReader {
     // The SSE stream opened by handleMessageWithProgress remains the primary
     // delivery path. Slack and Teams poll from task creation: the wake cuts the
     // 30 s wait their poll uses while the prompt was showing back to 2 s
-    // (R1-M7), and the start below is a no-op. A Telegram task usually has no
+    // (R1-M7), and the start below is a no-op. A read already in flight is not
+    // cut short; the decision epoch drops its stale prompt, so the loop goes
+    // back to 2 s after it (R855). A Telegram task usually has no
     // poll running here, so the wake is a no-op and its poll starts now, so a
     // stream that closes before terminal cannot strand a completed task result.
     pending.wakeResultPolling?.()
