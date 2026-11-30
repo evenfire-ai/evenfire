@@ -151,6 +151,12 @@ it.each(['app', 'gfs'] as const)(
       path: '/tasks/42',
     })
     const service = new AppService() as any
+    vi.spyOn(service.authClient, 'getDesktopEnvironment').mockResolvedValue({
+      externalRestApiBaseUrl: rest,
+      rpcProxyBaseUrl: rpc,
+      appName: 'A',
+      responseUrl: `${rest}/api/v1/desktop/environment`,
+    })
     service.sessionToken = 'synthetic-session'
     service.me = { id: 'user-1', email: 'user@example.test' }
     service.tokenStore = {

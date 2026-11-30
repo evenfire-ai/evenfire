@@ -86,11 +86,13 @@ it.each(['R1-first', 'R2-first'] as const)(
     })
     delete process.env.CLERUM_DEV_MODE
     const routers = []
-    for (const [origin, rpc] of [
-      [origin1, rpc1],
-      [origin2, rpc2],
+    for (const { origin, rpc } of [
+      { origin: origin1, rpc: rpc1 },
+      { origin: undefined, rpc: rpc2 },
+      { origin: origin2, rpc: rpc2 },
     ]) {
-      process.env.CONTROL_API_DESKTOP_PROFILE_UI_BASE_URL = origin
+      if (origin) process.env.CONTROL_API_DESKTOP_PROFILE_UI_BASE_URL = origin
+      else delete process.env.CONTROL_API_DESKTOP_PROFILE_UI_BASE_URL
       process.env.EXTERNAL_REST_API_DESKTOP_RPC_PROXY_BASE_URL = rpc
       vi.resetModules()
       const { createDesktopRouter } =
@@ -129,22 +131,30 @@ it.each(['R1-first', 'R2-first'] as const)(
     })
     try {
       await Promise.race([vi.waitFor(() => expect(releases[0]).toBeDefined()), deadline])
-      await service.saveRuntimeConfig({
+      const save = service.saveRuntimeConfig({
         externalRestApiBaseUrl: rest,
         rpcProxyBaseUrl: rpc2,
         appName: 'Environment A',
       })
+      await Promise.race([vi.waitFor(() => expect(releases[1]).toBeDefined()), deadline])
+      releases[1]!()
+      releases[1] = undefined
+      await save
       action2 = service.openForgotPassword('user@example.test')
       void action2.catch(() => undefined)
-      await Promise.race([vi.waitFor(() => expect(releases[1]).toBeDefined()), deadline])
-      expect(paths).toEqual(['/api/v1/desktop/environment', '/api/v1/desktop/environment'])
+      await Promise.race([vi.waitFor(() => expect(releases[2]).toBeDefined()), deadline])
+      expect(paths).toEqual([
+        '/api/v1/desktop/environment',
+        '/api/v1/desktop/environment',
+        '/api/v1/desktop/environment',
+      ])
       expect(JSON.parse(await fs.readFile(h.optionA.configPath!, 'utf8')).rpcProxyBaseUrl).toBe(
         rpc2
       )
       expect(JSON.parse(await fs.readFile(h.optionA.configPath!, 'utf8'))).not.toHaveProperty(
         'profileUiBaseUrl'
       )
-      const first = order === 'R1-first' ? 0 : 1
+      const first = order === 'R1-first' ? 0 : 2
       releases[first]!()
       releases[first] = undefined
       if (order === 'R1-first') {
@@ -162,7 +172,7 @@ it.each(['R1-first', 'R2-first'] as const)(
           origin2
         )
       }
-      const second = first === 0 ? 1 : 0
+      const second = first === 0 ? 2 : 0
       releases[second]!()
       releases[second] = undefined
       await expect(Promise.race([action1, deadline])).rejects.toThrow(
@@ -175,7 +185,7 @@ it.each(['R1-first', 'R2-first'] as const)(
       expect(finalProfile.rpcProxyBaseUrl).toBe(rpc2)
       expect(finalProfile.profileUiBaseUrl).toBe(origin2)
       expect(h.runtimeConfig.getDesktopRuntimeConfigState().activeOptionId).toBe(h.optionA.id)
-      expect(paths).toHaveLength(2)
+      expect(paths).toHaveLength(3)
       expect(shell.openExternal).not.toHaveBeenCalledWith(expect.stringContaining(origin1))
       expect(shell.openExternal).toHaveBeenCalledWith(
         `${origin2}/forgot-password?email=user%40example.test`

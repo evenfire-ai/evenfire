@@ -132,6 +132,37 @@ type RuntimeConfigDiscovery = {
   externalRestApiBaseUrl: string
   rpcProxyBaseUrl: string
   appName: string
+  profileUiBaseUrl?: string
+  profileOriginBinding?: ProfileOriginBinding
+}
+
+type RuntimeConfigEnvironmentBinding = {
+  environmentKey: string
+  profileId: string | null
+  profileRecordWitness: object | null
+  restBaseUrl: string
+}
+
+type RuntimeConfigFollowupContext = {
+  profileOriginBinding: ProfileOriginBinding
+  sessionGeneration: number
+}
+
+type RuntimeConfigDiscoveryRequest = {
+  purpose: 'rpc-required' | 'profile-ui-origin'
+  externalRestApiBaseUrl: string
+  appName: string
+  environmentBinding: RuntimeConfigEnvironmentBinding
+  profileOriginBinding: ProfileOriginBinding
+}
+
+function canonicalRuntimeRpcKey(value: string): string {
+  if (!value.trim()) return ''
+  try {
+    return canonicalizeDesktopRestEndpoint(value)
+  } catch {
+    return value
+  }
 }
 
 function normalizeExplicitProfileUiBaseUrl(rawValue: string): string | null {
@@ -1172,12 +1203,7 @@ export class AppService {
     return result
   }
 
-  private captureAuthEnvironmentBinding(): {
-    environmentKey: string
-    profileId: string | null
-    profileRecordWitness: object | null
-    restBaseUrl: string
-  } {
+  private captureAuthEnvironmentBinding(): RuntimeConfigEnvironmentBinding {
     const profileBinding = captureProfileOriginBinding()
     return {
       environmentKey: getActiveEnvKey(),
@@ -1187,12 +1213,7 @@ export class AppService {
     }
   }
 
-  private assertAuthEnvironmentBinding(binding: {
-    environmentKey: string
-    profileId: string | null
-    profileRecordWitness: object | null
-    restBaseUrl: string
-  }): void {
+  private assertAuthEnvironmentBinding(binding: RuntimeConfigEnvironmentBinding): void {
     const current = this.captureAuthEnvironmentBinding()
     if (
       current.profileId !== binding.profileId ||
@@ -2304,6 +2325,7 @@ export class AppService {
   }
 
   async saveRuntimeConfig(next: DesktopRuntimeConfig, expectedSessionGeneration?: number) {
+    let followupContext: RuntimeConfigFollowupContext | undefined
     await this.withNativeAuthEnvironmentCommit(async () => {
       if (expectedSessionGeneration !== undefined) {
         if (!Number.isSafeInteger(expectedSessionGeneration) || expectedSessionGeneration < 0) {
@@ -2323,8 +2345,12 @@ export class AppService {
       } else {
         await this.applyRuntimeEnvironmentChange(() => saveDesktopRuntimeConfig(next))
       }
+      followupContext = {
+        profileOriginBinding: captureProfileOriginBinding(),
+        sessionGeneration: this.sessionGeneration,
+      }
     })
-    await this.resolveRuntimeConfigIfNeeded().catch(() => undefined)
+    await this.resolveRuntimeConfigIfNeeded(followupContext).catch(() => undefined)
     return getDesktopRuntimeConfigState()
   }
 
@@ -2446,6 +2472,18 @@ export class AppService {
     allowVerifiedRpcEnrichment = false,
     requireSameWitness = false
   ): void {
+    if (
+      !this.profileOriginBindingMatches(binding, allowVerifiedRpcEnrichment, requireSameWitness)
+    ) {
+      throw new Error('Profile UI deployment changed')
+    }
+  }
+
+  private profileOriginBindingMatches(
+    binding: ProfileOriginBinding,
+    allowVerifiedRpcEnrichment = false,
+    requireSameWitness = false
+  ): boolean {
     const current = captureProfileOriginBinding()
     const sameRpc =
       current.rpcBaseUrl === binding.rpcBaseUrl ||
@@ -2457,15 +2495,13 @@ export class AppService {
       current.witness === binding.witness &&
       !binding.rpcBaseUrl.trim() &&
       Boolean(current.rpcBaseUrl.trim())
-    if (
+    return !(
       current.profileId !== binding.profileId ||
       current.filePath !== binding.filePath ||
       !sameDesktopRestEndpoint(current.restBaseUrl, binding.restBaseUrl) ||
       (!sameRpc && !verifiedRpcEnrichment) ||
       (requireSameWitness && current.witness !== binding.witness)
-    ) {
-      throw new Error('Profile UI deployment changed')
-    }
+    )
   }
 
   private async dispatchProfileOriginUrl(
@@ -2664,17 +2700,15 @@ export class AppService {
         this.sessionGeneration += 1
         return this.sessionGeneration
       })
-      const shouldResolve = await this.withNativeAuthEnvironmentCommit(
-        async () => this.sessionGeneration === committedGeneration
-      )
-      if (shouldResolve) {
-        await this.resolveRuntimeConfigIfNeeded().catch(() => undefined)
-        const profileBinding = captureProfileOriginBinding()
-        if (profileBinding.profileId && profileBinding.profileUiBaseUrl === undefined) {
-          // Profile UI metadata is optional and must not block invitation setup.
-          await this.resolveAuthoritativeProfileOrigin(profileBinding).catch(() => undefined)
+      const followupContext = await this.withNativeAuthEnvironmentCommit(async () => {
+        if (this.sessionGeneration !== committedGeneration) return undefined
+        return {
+          profileOriginBinding: captureProfileOriginBinding(),
+          sessionGeneration: this.sessionGeneration,
         }
-      }
+      })
+      if (followupContext)
+        await this.resolveRuntimeConfigIfNeeded(followupContext).catch(() => undefined)
       return getDesktopRuntimeConfigState()
     } catch (error) {
       if (error instanceof ApiError && error.status === 404) {
@@ -2808,39 +2842,96 @@ export class AppService {
     }
   }
 
-  private async resolveRuntimeConfigIfNeeded(): Promise<void> {
+  private async resolveRuntimeConfigIfNeeded(
+    followupContext?: RuntimeConfigFollowupContext
+  ): Promise<void> {
     const request = await this.withNativeAuthEnvironmentCommit(async () => {
       hydrateDesktopRuntimeConfig()
-      if (!isDesktopRuntimeConfigured() || config.rpcProxyBaseUrl?.trim()) return null
+      if (!isDesktopRuntimeConfigured()) return null
+      let appliedPending: RuntimeConfigDiscovery | null = null
       if (
         this.pendingRuntimeConfigDiscovery &&
         this.interactiveLoginAttempts > 0 &&
         !this.sessionToken &&
         !this.me
       ) {
-        await this.applyRuntimeConfigDiscovery(this.pendingRuntimeConfigDiscovery)
+        appliedPending = this.pendingRuntimeConfigDiscovery
+        await this.applyRuntimeConfigDiscovery(appliedPending)
       }
-      if (config.rpcProxyBaseUrl?.trim()) return null
-      if (
+
+      const environmentBinding = this.captureAuthEnvironmentBinding()
+      const profileOriginBinding = captureProfileOriginBinding()
+      const externalRestApiBaseUrl = canonicalizeDesktopRestEndpoint(config.externalRestApiBaseUrl)
+      const hasConfiguredRpc = Boolean(config.rpcProxyBaseUrl?.trim())
+      const hasEffectiveRpc = Boolean(
         this.effectiveRuntimeRpcEndpoint &&
         this.runtimeConfigDiscoveryMatchesCurrentBinding(this.effectiveRuntimeRpcEndpoint)
+      )
+      if (!hasConfiguredRpc && !hasEffectiveRpc) {
+        return {
+          purpose: 'rpc-required' as const,
+          externalRestApiBaseUrl,
+          appName: config.appName,
+          environmentBinding,
+          profileOriginBinding,
+        }
+      }
+
+      if (!followupContext || this.sessionGeneration !== followupContext.sessionGeneration) {
+        return null
+      }
+      const captured = followupContext.profileOriginBinding
+      const sameRecord =
+        Boolean(captured.profileId && captured.filePath && captured.witness) &&
+        profileOriginBinding.profileId === captured.profileId &&
+        profileOriginBinding.filePath === captured.filePath &&
+        profileOriginBinding.witness === captured.witness &&
+        sameDesktopRestEndpoint(profileOriginBinding.restBaseUrl, captured.restBaseUrl)
+      const capturedRpc = canonicalRuntimeRpcKey(captured.rpcBaseUrl)
+      const currentRpc = canonicalRuntimeRpcKey(profileOriginBinding.rpcBaseUrl)
+      const sameRpc =
+        captured.rpcBaseUrl === profileOriginBinding.rpcBaseUrl ||
+        (Boolean(captured.rpcBaseUrl && profileOriginBinding.rpcBaseUrl) &&
+          sameDesktopRestEndpoint(captured.rpcBaseUrl, profileOriginBinding.rpcBaseUrl))
+      const verifiedRpcFill =
+        !captured.rpcBaseUrl.trim() &&
+        Boolean(profileOriginBinding.rpcBaseUrl.trim()) &&
+        appliedPending?.profileId === captured.profileId &&
+        appliedPending.profileRecordWitness === captured.witness &&
+        sameDesktopRestEndpoint(appliedPending.externalRestApiBaseUrl, captured.restBaseUrl) &&
+        canonicalRuntimeRpcKey(appliedPending.rpcProxyBaseUrl) === currentRpc
+      if (
+        !sameRecord ||
+        (capturedRpc !== currentRpc && !sameRpc && !verifiedRpcFill) ||
+        profileOriginBinding.profileUiBaseUrl !== undefined
       ) {
         return null
       }
       return {
-        externalRestApiBaseUrl: canonicalizeDesktopRestEndpoint(config.externalRestApiBaseUrl),
+        purpose: 'profile-ui-origin' as const,
+        externalRestApiBaseUrl,
         appName: config.appName,
-        environmentBinding: this.captureAuthEnvironmentBinding(),
+        environmentBinding,
+        profileOriginBinding,
       }
     })
     if (!request) return
 
     const { environmentBinding } = request
-    const resolutionKey = JSON.stringify([
-      environmentBinding.environmentKey,
-      environmentBinding.profileId,
-      request.externalRestApiBaseUrl,
-    ])
+    const resolutionKey =
+      request.purpose === 'profile-ui-origin'
+        ? JSON.stringify([
+            'profile-ui-origin',
+            environmentBinding.environmentKey,
+            environmentBinding.profileId,
+            request.externalRestApiBaseUrl,
+            canonicalRuntimeRpcKey(request.profileOriginBinding.rpcBaseUrl),
+          ])
+        : JSON.stringify([
+            environmentBinding.environmentKey,
+            environmentBinding.profileId,
+            request.externalRestApiBaseUrl,
+          ])
     const witness = environmentBinding.profileRecordWitness
     let bindingRequests = this.runtimeConfigResolutionInFlight.get(witness)
     if (!bindingRequests) {
@@ -2870,23 +2961,37 @@ export class AppService {
     }
   }
 
-  private async resolveRuntimeConfigRequest(request: {
-    externalRestApiBaseUrl: string
-    appName: string
-    environmentBinding: {
-      environmentKey: string
-      profileId: string | null
-      profileRecordWitness: object | null
-      restBaseUrl: string
-    }
-  }): Promise<void> {
+  private async resolveRuntimeConfigRequest(request: RuntimeConfigDiscoveryRequest): Promise<void> {
     const discovered = await this.authClient.getDesktopEnvironment(request.externalRestApiBaseUrl)
-    const rpcProxyBaseUrl = validateRpcProxyBaseUrl(discovered.rpcProxyBaseUrl)
     if (
       !sameDesktopRestEndpoint(discovered.externalRestApiBaseUrl, request.externalRestApiBaseUrl)
     ) {
       throw new Error('Desktop environment discovery returned a different REST endpoint')
     }
+    let profileUiBaseUrl: string | undefined
+    if (Object.prototype.hasOwnProperty.call(discovered, 'profileUiBaseUrl')) {
+      try {
+        profileUiBaseUrl = validateProfileUiOrigin(
+          discovered.profileUiBaseUrl,
+          request.externalRestApiBaseUrl
+        )
+      } catch {
+        // Optional metadata cannot invalidate a successful required RPC response.
+        profileUiBaseUrl = undefined
+      }
+    }
+    if (request.purpose === 'profile-ui-origin') {
+      if (profileUiBaseUrl === undefined) return
+      await this.withNativeAuthEnvironmentCommit(async () => {
+        this.assertAuthEnvironmentBinding(request.environmentBinding)
+        this.assertProfileOriginBinding(request.profileOriginBinding, true, true)
+        const currentBinding = captureProfileOriginBinding()
+        await persistProfileOriginForBinding(currentBinding, profileUiBaseUrl)
+      })
+      return
+    }
+
+    const rpcProxyBaseUrl = validateRpcProxyBaseUrl(discovered.rpcProxyBaseUrl)
     await this.withNativeAuthEnvironmentCommit(async () => {
       this.assertAuthEnvironmentBinding(request.environmentBinding)
       await this.applyRuntimeConfigDiscovery({
@@ -2895,22 +3000,45 @@ export class AppService {
         externalRestApiBaseUrl: request.externalRestApiBaseUrl,
         rpcProxyBaseUrl,
         appName: discovered.appName || request.appName,
+        ...(profileUiBaseUrl === undefined
+          ? {}
+          : { profileUiBaseUrl, profileOriginBinding: request.profileOriginBinding }),
       })
     })
   }
 
   /** Caller must hold the native auth/environment commit owner. */
   private async applyRuntimeConfigDiscovery(discovery: RuntimeConfigDiscovery): Promise<void> {
-    this.pendingRuntimeConfigDiscovery = discovery
+    const rpcDiscovery: RuntimeConfigDiscovery = {
+      profileId: discovery.profileId,
+      profileRecordWitness: discovery.profileRecordWitness,
+      externalRestApiBaseUrl: discovery.externalRestApiBaseUrl,
+      rpcProxyBaseUrl: discovery.rpcProxyBaseUrl,
+      appName: discovery.appName,
+    }
+    this.pendingRuntimeConfigDiscovery = rpcDiscovery
     hydrateDesktopRuntimeConfig()
-    if (!this.runtimeConfigDiscoveryMatchesCurrentBinding(discovery)) {
-      if (this.pendingRuntimeConfigDiscovery === discovery) {
+    if (!this.runtimeConfigDiscoveryMatchesCurrentBinding(rpcDiscovery)) {
+      if (this.pendingRuntimeConfigDiscovery === rpcDiscovery) {
         this.pendingRuntimeConfigDiscovery = null
       }
       return
     }
+    if (
+      discovery.profileUiBaseUrl !== undefined &&
+      discovery.profileOriginBinding &&
+      discovery.profileOriginBinding.profileId &&
+      discovery.profileOriginBinding.filePath &&
+      discovery.profileOriginBinding.witness &&
+      this.profileOriginBindingMatches(discovery.profileOriginBinding, true, true)
+    ) {
+      const currentBinding = captureProfileOriginBinding()
+      if (currentBinding.profileUiBaseUrl === undefined) {
+        await persistProfileOriginForBinding(currentBinding, discovery.profileUiBaseUrl)
+      }
+    }
     if (!isDesktopRuntimeConfigured() || config.rpcProxyBaseUrl?.trim()) {
-      if (this.pendingRuntimeConfigDiscovery === discovery) {
+      if (this.pendingRuntimeConfigDiscovery === rpcDiscovery) {
         this.pendingRuntimeConfigDiscovery = null
       }
       this.clearEffectiveRuntimeRpcEndpoint()
@@ -2920,7 +3048,7 @@ export class AppService {
     const restoreHasReservedEnvironment =
       this.restoreSavedSessionInFlight !== null && this.restoreSavedSessionReservationStarted
     if (this.sessionToken || this.me) {
-      this.setEffectiveRuntimeRpcEndpoint(discovery)
+      this.setEffectiveRuntimeRpcEndpoint(rpcDiscovery)
       return
     }
     if (restoreHasReservedEnvironment && this.interactiveLoginAttempts === 0) {
@@ -2933,13 +3061,13 @@ export class AppService {
         // Discovery only enriches the selected profile. Commit it while signed
         // out so the next auth boundary owns token and chat migration.
         externalRestApiBaseUrl: discovery.externalRestApiBaseUrl,
-        rpcProxyBaseUrl: discovery.rpcProxyBaseUrl,
-        appName: discovery.appName,
+        rpcProxyBaseUrl: rpcDiscovery.rpcProxyBaseUrl,
+        appName: rpcDiscovery.appName,
       },
       { trustedRpcEnrichment: true }
     )
     if (getActiveEnvKey() !== previousEnvKey) this.rpcTokenManager.clear()
-    if (this.pendingRuntimeConfigDiscovery === discovery) {
+    if (this.pendingRuntimeConfigDiscovery === rpcDiscovery) {
       this.pendingRuntimeConfigDiscovery = null
     }
     this.clearEffectiveRuntimeRpcEndpoint()

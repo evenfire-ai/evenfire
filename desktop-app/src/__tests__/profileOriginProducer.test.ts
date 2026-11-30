@@ -724,7 +724,7 @@ it('uses a real upgraded REST origin without creating a saved profile', async ()
   })
 }, 15000)
 
-it('clears the producer-persisted origin on a true RPC rebind before any refetch', async () => {
+it('retains the producer-persisted origin through an RPC rebind without refetching', async () => {
   directory = await fs.mkdtemp(path.join(os.tmpdir(), 'profile-origin-rpc-rebind-'))
   const file = path.join(directory, 'profile.json')
   const origin = 'https://profile-authoritative.example.test'
@@ -813,5 +813,5 @@ it('clears the producer-persisted origin on a true RPC rebind before any refetch
   expect(saved.rpcProxyBaseUrl).toBe(rpc2)
   expect(runtime.getDesktopRuntimeConfigState().activeOptionId).toBe('custom-file')
   expect(requests).toBe(1)
-  expect(saved).not.toHaveProperty('profileUiBaseUrl')
+  expect(saved.profileUiBaseUrl).toBe(origin)
 }, 15000)
