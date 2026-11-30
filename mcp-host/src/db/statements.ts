@@ -622,6 +622,9 @@ export function prepareStatements(db: Database): PreparedStatements {
          AND provider_event_id = @provider_event_id
          AND provider_attachment_id = @provider_attachment_id
     `),
+    // X113: in the three pin statements below, `s.state != 'ended'` in the
+    // direct sessions subquery is implied by the IN list but lets SQLite use the
+    // partial index idx_sessions_active_session_key instead of scanning sessions.
     listActiveChannelAttachments: db.prepare(`
       SELECT ca.*
         FROM conversation_attachments ca
@@ -634,6 +637,7 @@ export function prepareStatements(db: Database): PreparedStatements {
              SELECT 1
                FROM sessions s
               WHERE s.session_key = ca.session_key
+                AND s.state != 'ended'
                 AND s.state IN ('processing', 'awaiting_approval')
            )
            OR EXISTS (
@@ -659,6 +663,7 @@ export function prepareStatements(db: Database): PreparedStatements {
              SELECT 1
                FROM sessions s
               WHERE s.session_key = ca.session_key
+                AND s.state != 'ended'
                 AND s.state IN ('processing', 'awaiting_approval')
            )
            OR EXISTS (
@@ -682,6 +687,7 @@ export function prepareStatements(db: Database): PreparedStatements {
            SELECT 1
              FROM sessions s
             WHERE s.session_key = ca.session_key
+              AND s.state != 'ended'
               AND s.state IN ('processing', 'awaiting_approval')
          )
          AND NOT EXISTS (
