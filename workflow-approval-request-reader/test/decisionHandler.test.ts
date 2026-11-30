@@ -587,3 +587,59 @@ describe('decisionHandler', () => {
     ).toBeNull()
   })
 })
+
+describe('Slack bot mention strip (R1-H1)', () => {
+  function slackPayload(type: string, channel: string, text: string): unknown {
+    return {
+      type: 'event_callback',
+      team_id: 'T123',
+      event_id: 'Ev-r1h1-unit',
+      authorizations: [{ team_id: 'T123', user_id: 'UBOTID', is_bot: true }],
+      event: { type, user: 'U123', channel, text, ts: '1710000970.000001' },
+    }
+  }
+
+  const STRIP = { stripLeadingMention: true, stripBotUserId: 'UBOTID' }
+
+  it.each([
+    ['R200', '<@UBOTID> hello', 'hello'],
+    ['R201', '<@UBOTID>', ''],
+    ['R202', 'please <@UBOTID> do it', 'please do it'],
+    ['R203', 'please analyze <@UBOTID>', 'please analyze'],
+    ['R204', '<@UBOTID> a  b', 'a  b'],
+    [
+      'R205',
+      '<@UBOTID> fix:\n    if x:\n        return  1',
+      'fix:\n    if x:\n        return  1',
+    ],
+    ['R206', 'x <@UBOTID> y:\nall:\n\tgo build  ./...', 'x y:\nall:\n\tgo build  ./...'],
+    ['R207', '<@UBOTID|evenfire> hi', 'hi'],
+    ['R208', '<@UOTHER> hi <@UBOTID>', '<@UOTHER> hi'],
+    ['R209', '<@UBOTID>\n\nhello', 'hello'],
+    ['R210', '<@UBOTID><@UBOTID> hi', 'hi'],
+    ['R211', 'hi<@UBOTID>there', 'hi there'],
+    ['R212', 'fix <@UBOTID>\nnext', 'fix\nnext'],
+  ])('%s strips only the bot mention from %j', (_row, text, expected) => {
+    expect(normalizeSlackMessage(slackPayload('app_mention', 'C123', text), STRIP)).toMatchObject({
+      content: expected,
+    })
+  })
+
+  it('R213 leaves a DM message without strip options to the plain trim', () => {
+    expect(normalizeSlackMessage(slackPayload('message', 'D123', '  a  b '))).toMatchObject({
+      content: 'a  b',
+    })
+  })
+
+  it('S203 strips a mention before a 200_000-blank run in linear time and keeps the run', () => {
+    const text = '<@UBOTID> a' + ' '.repeat(200_000) + 'b'
+    const started = performance.now()
+    const message = normalizeSlackMessage(slackPayload('app_mention', 'C123', text), STRIP)
+    const elapsedMs = performance.now() - started
+    // Measured figure for the evidence log (G2-X200-cost records both variants).
+    console.info(`S203 elapsed ${elapsedMs.toFixed(1)} ms`)
+    expect(message?.content).toEqual('a' + ' '.repeat(200_000) + 'b')
+    expect(message?.content).toHaveLength(200_002)
+    expect(elapsedMs).toBeLessThan(1000)
+  })
+})

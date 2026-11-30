@@ -27,6 +27,7 @@ import {
   normalizeProviderMessage,
   normalizeProviderUrlVerification,
   normalizeTeamsFileConsent,
+  slackTextMentionsBot,
 } from './decisionHandler.js'
 import { readerLogger } from './logger.js'
 import {
@@ -290,10 +291,6 @@ function slackEventText(payload: unknown): string {
   return asString(asRecord(asRecord(payload).event).text)
 }
 
-function escapeRegExp(value: string): string {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-}
-
 function slackAuthorizedBotUserId(target: SlackTargetContext, payload: unknown): string | null {
   const body = asRecord(payload)
   if (Array.isArray(body.authorizations)) {
@@ -317,11 +314,7 @@ function slackEventStartsWithMention(payload: unknown): boolean {
 
 function slackEventMentionsBot(target: SlackTargetContext, payload: unknown): boolean {
   const botUserId = slackAuthorizedBotUserId(target, payload)
-  if (botUserId) {
-    return new RegExp(`<@${escapeRegExp(botUserId)}(?:\\|[^>]*)?>`, 'i').test(
-      slackEventText(payload)
-    )
-  }
+  if (botUserId) return slackTextMentionsBot(slackEventText(payload), botUserId)
   return slackEventStartsWithMention(payload)
 }
 

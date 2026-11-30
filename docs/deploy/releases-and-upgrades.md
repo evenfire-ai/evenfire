@@ -340,6 +340,7 @@ Read the notes for every release you skip over, not only the target release.
 | [HCC McpServer verdict changes](#hcc-mcpserver-verdict-changes)                    | You alert, filter or report on HCC's McpServer conditions, NetworkPolicy pass results, Secret informer metrics or log lines.                                                                                                                                                                                                  |
 | [Numeric settings in plain digits](#numeric-settings-in-plain-digits)              | You set one of twelve HCC or mcp-host numeric variables to anything but plain digits, or `CLERUM_DYNAMIC_TOOLS_THRESHOLD` to an invalid value. The pod no longer starts.                                                                                                                                                      |
 | [Desktop floor for the GFS watch](#desktop-floor-for-the-gfs-watch)                | You cut the first release that serves the GFS watch. Pass `--minimum-desktop-version` equal to that release, or older Desktop Apps lose live updates.                                                                                                                                                                         |
+| [Channel attachments rollout order](#channel-attachments-rollout-order)            | You upgrade to the release with channel attachments. Roll mcp-host, then channel-reader, then workflow-approval-request-reader, and give `clerum-channel-reader-config` its two queue keys before or with the channel-reader image.                                                                                           |
 
 #### Snippet runner Node permissions
 
@@ -724,3 +725,25 @@ greater than the Desktop App version already committed.
 Before that release is cut, only a cluster deployed from `dev` serves the new
 routes. Older Desktop Apps pointed at such a cluster lose live updates in the
 same way.
+
+### Channel attachments rollout order
+
+Roll the images in this order:
+
+1. mcp-host (`CONTEXT_MAPPER_HOST_IMAGE` on host-context-controller), and wait
+   until every Host pod runs it.
+2. channel-reader (`CONTEXT_MAPPER_CHANNEL_READER_IMAGE`), and wait until every
+   `channel-reader-<host>` Deployment has rolled.
+3. workflow-approval-request-reader.
+
+Out of order, file messages degrade only during the window. With a new
+workflow-approval-request-reader and an old channel-reader, Slack and Teams file
+messages get the "attachments are temporarily unavailable" notice, and Slack can
+post it more than once for one message. With a new channel-reader and an old
+mcp-host, a message whose files all fail before upload loses the per-file
+failure notice. Text-only messages are unaffected by the image order.
+
+`clerum-channel-reader-config` gets `CLERUM_CONVERSATION_QUEUE_MAX_DEPTH` and
+`CLERUM_CONVERSATION_QUEUE_MAX_TOTAL` before, or together with, the new
+channel-reader image. A channel-reader pod that starts without them exits at
+config load and restarts until they arrive.

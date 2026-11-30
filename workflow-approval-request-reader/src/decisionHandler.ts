@@ -605,6 +605,19 @@ function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 }
 
+/**
+ * The one Slack bot-mention pattern (`<@ID>` or `<@ID|label>`). The server's mention gate
+ * and the content strip both build on it, so a mention the gate accepts is the mention the
+ * strip removes.
+ */
+export function slackBotMentionPattern(botUserId: string): string {
+  return `<@${escapeRegExp(botUserId)}(?:\\|[^>]*)?>`
+}
+
+export function slackTextMentionsBot(text: string, botUserId: string): boolean {
+  return new RegExp(slackBotMentionPattern(botUserId), 'i').test(text)
+}
+
 function slackPayloadAuthorizedBotUserId(payload: unknown): string | null {
   const body = asRecord(payload)
   const teamId = asString(body.team_id) || asString(slackEvent(payload).team)
@@ -628,11 +641,19 @@ function stripLeadingSlackMention(text: string): string {
   return text.replace(/^<@[A-Z0-9]+(?:\|[^>]*)?>\s*/i, '').trim()
 }
 
+// Removes only the bot mention tokens and the spaces or tabs next to them; every other
+// line, indentation and inner space of the message is kept as the user wrote it.
 function stripSlackBotMention(text: string, botUserId: string): string {
+  // (?<![ \t]) starts every attempt at the beginning of a whitespace run, so a long run of
+  // spaces with no mention is scanned once (linear), not once per position (quadratic).
+  const mention = new RegExp(`(?<![ \\t])[ \\t]*${slackBotMentionPattern(botUserId)}[ \\t]*`, 'gi')
   return text
-    .replace(new RegExp(`<@${escapeRegExp(botUserId)}(?:\\|[^>]*)?>`, 'gi'), ' ')
-    .replace(/[ \t]{2,}/g, ' ')
-    .replace(/^[ \t]+|[ \t]+$/gm, '')
+    .replace(mention, (match: string, offset: number, source: string) => {
+      const before = offset === 0 ? '\n' : source[offset - 1]
+      const after = offset + match.length >= source.length ? '\n' : source[offset + match.length]
+      // Between two words on one line keep one separating space; at a line edge drop it.
+      return before === '\n' || after === '\n' || after === '\r' ? '' : ' '
+    })
     .trim()
 }
 
