@@ -152,6 +152,7 @@ CONTROL_API_PATCHED=false
 LANE_REVISION=''
 cleanup_signal=0
 cleanup_deadline=0
+pipe_exit=''
 CLEANUP_LABEL=''
 CONTROL_API_ROOT_JSONPATH="jsonpath={.spec.template.spec.containers[?(@.name==\"$CONTROL_API\")].env[?(@.name==\"$SLACK_ROOT_ENV\")].value}"
 CHANNEL_READER_REVISION_JSONPATH='jsonpath={.spec.template.metadata.annotations.clerum\.io/credentials-revision}'
@@ -338,13 +339,18 @@ cleanup() {
 # Each graceful signal and SIGPIPE end the main body through a handler, so the
 # EXIT trap runs and its exit code stands. The PIPE handler ignores later
 # SIGPIPEs first: with stderr closed, bash 5 writes its own message there on the
-# way out, and a second SIGPIPE running 'exit 141' again would skip cleanup.
+# way out, and a second SIGPIPE running the handler again would skip cleanup.
+# It does not exit inside its own trap: it records 141 and sends TERM to the
+# shell, whose handler exits with that code. When a TERM is already pending (the
+# runner closed the output and sent TERM), bash runs PIPE first; a cleanup run
+# from inside the PIPE trap would leave that TERM pending, and bash 5 then makes
+# every `wait` in cleanup_step return 143 for calls that ended with 0.
 trap cleanup EXIT
 trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 131' QUIT
-trap 'trap "" PIPE; exit 141' PIPE
-trap 'exit 143' TERM
+trap 'trap "" PIPE; pipe_exit=141; kill -s TERM $$' PIPE
+trap 'exit "${pipe_exit:-143}"' TERM
 
 header 'Preconditions'
 current_root="$(control_api_slack_root)" || die "cannot read deployment/$CONTROL_API"
