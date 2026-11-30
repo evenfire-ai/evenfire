@@ -320,6 +320,62 @@ describe('evaluateDerivedFileReads (file_read rules over another tool’s reads)
     }
   })
 
+  it('an ask or deny rule on the whole arguments applies to subtree and whole-workspace reads', () => {
+    const denyWith = (predicate: Record<string, unknown>): GuardrailRule[] => [
+      allowNative,
+      {
+        id: 'deny-reads',
+        action: 'deny',
+        match: {
+          tool: { provenance: 'native', name: 'file_read' },
+          arguments: [predicate as never],
+        },
+      },
+    ]
+    // Review R3-F1, subtree: the rule names a file inside the directory.
+    const exact = denyWith({
+      type: 'json',
+      pointer: '',
+      op: 'equals',
+      value: { path: 'secrets/a' },
+    })
+    expect(decisionOf(exact, { paths: ['secrets/a'] })).toBe('deny')
+    expect(decisionOf(exact, { paths: ['secrets'] })).toBe('allow')
+    expect(decisionOf(exact, { paths: ['secrets'], subtrees: true })).toBe('deny')
+    // Other direction: no file inside pub is named by the rule.
+    expect(decisionOf(exact, { paths: ['pub'], subtrees: true })).toBe('allow')
+    const oneOf = denyWith({
+      type: 'json',
+      pointer: '',
+      op: 'one_of',
+      value: [{ path: 'x' }, { path: 'secrets/a' }],
+    })
+    expect(decisionOf(oneOf, { paths: ['secrets'], subtrees: true })).toBe('deny')
+    expect(decisionOf(oneOf, { paths: ['pub'], subtrees: true })).toBe('allow')
+    // Review R3-F1, whole workspace: the rule matches every file_read.
+    const all = denyWith({ type: 'json', pointer: '', op: 'exists' })
+    expect(decisionOf(all, { paths: ['pub/a'] })).toBe('deny')
+    expect(decisionOf(all, { paths: [], wholeWorkspace: true })).toBe('deny')
+  })
+
+  it('a url rule on the path applies to a subtree whose files parse as URLs', () => {
+    const rules = [
+      allowNative,
+      {
+        id: 'deny-url',
+        action: 'deny',
+        match: {
+          tool: { provenance: 'native', name: 'file_read' },
+          arguments: [{ type: 'url', pointer: '/path', op: 'path_under', value: '/x' }],
+        },
+      } satisfies GuardrailRule,
+    ]
+    // `c:/x/y` parses as a URL with pathname /x/y; `c:` has an empty pathname.
+    expect(decisionOf(rules, { paths: ['c:/x/y'] })).toBe('deny')
+    expect(decisionOf(rules, { paths: ['c:'] })).toBe('allow')
+    expect(decisionOf(rules, { paths: ['c:'], subtrees: true })).toBe('deny')
+  })
+
   it('rules for other tools never contribute', () => {
     const rules: GuardrailRule[] = [
       allowNative,

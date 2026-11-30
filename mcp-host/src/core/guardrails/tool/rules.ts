@@ -138,9 +138,13 @@ const UNMATCHED_FILE_READ: Contributor<Record<string, unknown>, string> = {
   reasonCode: 'unmatched_ask',
 }
 
+/**
+ * The predicates that read the path: at `/path`, or on the whole arguments
+ * (pointer `''`), which for `file_read` are `{path}`.
+ */
 function pathPredicates(rule: GuardrailRule): ArgumentPredicate[] {
   return ((rule.match.arguments ?? []) as ArgumentPredicate[]).filter(
-    p => p.pointer === FILE_READ_PATH_POINTER
+    p => p.pointer === FILE_READ_PATH_POINTER || p.pointer === ''
   )
 }
 
@@ -149,13 +153,29 @@ function isStrictFileReadRule(rule: GuardrailRule): boolean {
 }
 
 /**
- * Whether a `/path` predicate can match some path strictly inside `base`, which
- * `file_read {path: base}` alone does not test. `outside` and `exists` need no
- * clause: when they match a path inside `base`, they match `base` itself.
+ * Whether a predicate that reads the path can match some path strictly inside
+ * `base`, which `file_read {path: base}` alone does not test. `outside` and
+ * `exists` need no clause: when they match a path inside `base`, they match
+ * `base` itself. A `command` predicate never matches a path string.
  */
 function canMatchInside(p: ArgumentPredicate, base: string): boolean {
   const inside = (v: unknown): boolean => typeof v === 'string' && isUnder(v, base)
+  if (p.pointer === '') {
+    // The whole arguments, `{path}`: an `equals` or `one_of` value matches only
+    // through its `path`. Any other shape is assumed to match some path inside.
+    const pathOf = (v: unknown): unknown =>
+      v !== null && typeof v === 'object' && !Array.isArray(v)
+        ? (v as Record<string, unknown>).path
+        : undefined
+    if (p.type === 'json' && p.op === 'equals') return inside(pathOf(p.value))
+    if (p.type === 'json' && p.op === 'one_of') {
+      return Array.isArray(p.value) && p.value.some(v => inside(pathOf(v)))
+    }
+    return true
+  }
   if (p.type === 'path') return (p.op === 'equals' || p.op === 'under') && inside(p.value)
+  // A path can parse as a URL (`c:/x/y`, while `c:` has an empty pathname).
+  if (p.type === 'url') return true
   if (p.type !== 'json') return false
   if (p.op === 'equals') return inside(p.value)
   if (p.op === 'one_of') return Array.isArray(p.value) && p.value.some(inside)
@@ -204,10 +224,11 @@ function matchesEveryFile(rule: GuardrailRule, base: string | undefined): boolea
  *   so every ask/deny `file_read` rule naming a path inside P also contributes,
  *   and the unmatched default too unless one rule matches every file in P. A
  *   subtree at the workspace root is read as the whole workspace.
- * - A whole-workspace read takes every ask/deny `file_read` rule with a `/path`
- *   predicate, whatever its value: some file in the workspace may match it.
- *   It also takes every rule that matches every file, and the unmatched
- *   default when there is none.
+ * - A whole-workspace read takes every ask/deny `file_read` rule with a
+ *   predicate on the path (`/path`, or the whole arguments `''`), whatever its
+ *   value: some file in the workspace may match it. It also takes every rule
+ *   it can prove matches every file, and the unmatched default when there is
+ *   none.
  *
  * Hooks are not consulted: they see the real tool call under its own name, so
  * a hook's `file_read` policy does not reach these reads. Empty when the Host
