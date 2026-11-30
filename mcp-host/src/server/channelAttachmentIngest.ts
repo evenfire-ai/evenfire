@@ -37,7 +37,12 @@ import type {
   ProviderIdentity,
 } from './types'
 
-export const CHANNEL_ATTACHMENT_META_MAX_ENCODED_BYTES = 16_384 // 16 KiB
+/**
+ * 8 KiB: the server keeps Node's default 16 KiB limit for all request headers
+ * together, so a 16 KiB metadata header alone would hit a body-less 431 (R1-L19).
+ * channel-reader's client refuses larger metadata with the same bound.
+ */
+export const CHANNEL_ATTACHMENT_META_MAX_ENCODED_BYTES = 8_192 // 8 KiB
 const BASE64URL_RE = /^[A-Za-z0-9_-]+={0,2}$/
 const EXTERNAL_CHANNELS = new Set(['telegram', 'slack', 'teams'])
 

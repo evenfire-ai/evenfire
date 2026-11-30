@@ -422,13 +422,22 @@ export interface ChannelAdapter {
 
   /**
    * Slack only: hydrate `files[]` descriptors for a single `app_mention` event
-   * that arrived without embedded file metadata.
+   * that arrived without embedded file metadata. A failed Slack call is
+   * returned as `ok: false` (never as an empty list), so the caller can tell
+   * "no files" from "hydration failed".
    */
   hydrateMessageAttachments?(params: {
     channelId: string
     messageTs: string
     threadTs?: string | null
-  }): Promise<ProviderAttachmentDescriptorV1[]>
+  }): Promise<
+    | { ok: true; attachments: ProviderAttachmentDescriptorV1[] }
+    | {
+        ok: false
+        code: 'slack_hydration_rate_limited' | 'slack_hydration_failed'
+        message: string
+      }
+  >
 }
 
 export interface AdapterCredentials {

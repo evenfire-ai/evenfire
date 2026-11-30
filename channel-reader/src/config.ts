@@ -52,7 +52,10 @@ export interface Config {
   // Inbound channel attachment ingest limits (issue #1640)
   channelAttachmentMaxBytes: number
   channelAttachmentMaxCount: number
+  // Per-conversation FIFO queue bound and the total bound across conversations
+  // (required keys CLERUM_CONVERSATION_QUEUE_MAX_DEPTH and CLERUM_CONVERSATION_QUEUE_MAX_TOTAL)
   perConversationQueueMaxDepth: number
+  conversationQueueMaxTotal: number
 
   // Internal handoff endpoint used by workflow-approval-request-reader after
   // provider signature verification. Empty token disables the listener.
@@ -88,6 +91,35 @@ function getEnvInt(key: string, defaultValue: number): number {
   if (!value) return defaultValue
   const parsed = parseInt(value, 10)
   return isNaN(parsed) ? defaultValue : parsed
+}
+
+/**
+ * Read a required positive integer. Only plain decimal digits without a leading
+ * zero or sign are accepted (no prefix parse, no exponent, no surrounding
+ * spaces), and the value must be a safe integer; anything else, or a missing
+ * key, throws at module load naming the key.
+ */
+function getRequiredPositiveInt(key: string): number {
+  const value = process.env[key]
+  if (value === undefined || !/^[1-9][0-9]*$/.test(value)) {
+    throw new Error(
+      `[Config] ${key} must be set to a positive integer (got ${value === undefined ? 'nothing' : JSON.stringify(value)})`
+    )
+  }
+  const parsed = Number(value)
+  if (!Number.isSafeInteger(parsed)) {
+    throw new Error(`[Config] ${key} must be a safe integer (got ${JSON.stringify(value)})`)
+  }
+  return parsed
+}
+
+const perConversationQueueMaxDepth = getRequiredPositiveInt('CLERUM_CONVERSATION_QUEUE_MAX_DEPTH')
+const conversationQueueMaxTotal = getRequiredPositiveInt('CLERUM_CONVERSATION_QUEUE_MAX_TOTAL')
+if (conversationQueueMaxTotal < perConversationQueueMaxDepth) {
+  throw new Error(
+    `[Config] CLERUM_CONVERSATION_QUEUE_MAX_TOTAL (${conversationQueueMaxTotal}) must be at least ` +
+      `CLERUM_CONVERSATION_QUEUE_MAX_DEPTH (${perConversationQueueMaxDepth})`
+  )
 }
 
 /**
@@ -203,7 +235,8 @@ export const config: Config = {
   channelAttachmentMaxCount: clampChannelAttachmentMaxCount(
     getEnvInt('CLERUM_CHANNEL_ATTACHMENT_MAX_COUNT', DEFAULT_CHANNEL_ATTACHMENT_MAX_COUNT)
   ),
-  perConversationQueueMaxDepth: getEnvInt('CLERUM_CONVERSATION_QUEUE_MAX_DEPTH', 64),
+  perConversationQueueMaxDepth,
+  conversationQueueMaxTotal,
   channelReaderHandoffPort: getEnvInt('CLERUM_CHANNEL_READER_HANDOFF_PORT', 8099),
   channelReaderHandoffToken: getEnv('CLERUM_CHANNEL_READER_HANDOFF_TOKEN', '')!,
 }

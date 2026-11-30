@@ -2,10 +2,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { SlackAdapter } from '../channels/slack'
 import type { SlackMessageHandoff } from '../handoffServer'
 import { ChannelReader, type ChannelReaderOptions } from '../main'
+import type { MessageResponse } from '../rpcClient'
 import type { Message, ProviderAttachmentDescriptorV1 } from '../types'
 
 const slackState = vi.hoisted(() => ({
   instances: [] as Array<{
+    options: Record<string, unknown> | undefined
     auth: { test: ReturnType<typeof vi.fn> }
     conversations: {
       history: ReturnType<typeof vi.fn>
@@ -26,9 +28,15 @@ const slackState = vi.hoisted(() => ({
   }>,
 }))
 
-vi.mock('@slack/web-api', () => ({
-  WebClient: vi.fn().mockImplementation(function () {
+vi.mock('@slack/web-api', async importOriginal => ({
+  // The adapter maps the SDK's real rate-limit error code (R1-M1).
+  ErrorCode: (await importOriginal<typeof import('@slack/web-api')>()).ErrorCode,
+  WebClient: vi.fn().mockImplementation(function (
+    _token?: string,
+    options?: Record<string, unknown>
+  ) {
     const instance = {
+      options,
       auth: {
         test: vi.fn().mockResolvedValue({
           user: 'clerum_bot',
@@ -149,6 +157,23 @@ function makeRpc(overrides: Partial<NonNullable<ChannelReaderOptions['rpcClient'
   }
 }
 
+/**
+ * The adapter builds two clients in `connect()`: the reply client (default
+ * options) and the fail-fast hydration client (R1-M1). Hydration stubs and
+ * assertions go to the hydration client.
+ */
+function hydrationClientInstance() {
+  const matches = slackState.instances.filter(
+    instance => instance.options?.rejectRateLimitedCalls === true
+  )
+  if (matches.length !== 1) {
+    throw new Error(
+      `expected exactly one fail-fast Slack hydration client, found ${matches.length}`
+    )
+  }
+  return matches[0]!
+}
+
 beforeEach(() => {
   slackState.instances.length = 0
   slackStreamControl.calls.length = 0
@@ -163,7 +188,7 @@ describe('Slack inbound attachments (X7)', () => {
   it('S9 · dedupes_app_mention_and_file_share_across_replicas_and_hydrates_files', async () => {
     const adapter = new SlackAdapter(null)
     await adapter.connect({ slackBotToken: SLACK_TOKEN })
-    const client = slackState.instances[0]!
+    const client = hydrationClientInstance()
 
     const pdfBytes = Buffer.from('%PDF-1.7 quarterly report')
     client.conversations.history.mockResolvedValueOnce({
@@ -648,7 +673,7 @@ describe('Slack inbound attachments (X7)', () => {
   it('S56 · hydrates_thread_files_via_conversations_replies_when_replyInThreads_false', async () => {
     const adapter = new SlackAdapter(null)
     await adapter.connect({ slackBotToken: SLACK_TOKEN })
-    const client = slackState.instances[0]!
+    const client = hydrationClientInstance()
 
     const reportBytes = Buffer.from('%PDF-1.7 thread report')
     // Slack conversations.replies always returns thread parent at [0] and the target reply at [1]
@@ -870,7 +895,7 @@ describe('Slack inbound attachments (X7)', () => {
   it('T-BR02-b · gates Slack attachment hydration positively on slackEventType === app_mention', async () => {
     const adapter = new SlackAdapter(null)
     await adapter.connect({ slackBotToken: SLACK_TOKEN })
-    const client = slackState.instances[0]!
+    const client = hydrationClientInstance()
 
     const rpc = makeRpc()
     const reader = new ChannelReader({
@@ -944,7 +969,7 @@ describe('Slack inbound attachments (X7)', () => {
   it('T-BR14-b · accepts empty app_mention for hydration and does not poison processedProviderEvents on 0-file drop', async () => {
     const adapter = new SlackAdapter(null)
     await adapter.connect({ slackBotToken: SLACK_TOKEN })
-    const client = slackState.instances[0]!
+    const client = hydrationClientInstance()
 
     const pdfBytes = Buffer.from('%PDF-1.7 mention-only')
     vi.stubGlobal(
@@ -1149,5 +1174,557 @@ describe('Slack inbound attachments (X7)', () => {
       },
     })
     expect(signinTokenRes).toMatchObject({ ok: false, code: 'slack_files_read_scope_missing' })
+  })
+})
+
+describe('R1-M1 · fail-fast Slack hydration keeps the sibling file_share', () => {
+  const MENTION_TS = '1700030001.000100'
+
+  function appMentionHandoff(eventId: string): SlackMessageHandoff {
+    return {
+      kind: 'slack.message',
+      content: 'hi',
+      providerUserId: 'U123',
+      providerWorkspaceId: 'T123',
+      providerChannelId: 'C123',
+      providerEventId: eventId,
+      providerMessageTs: MENTION_TS,
+      threadTs: null,
+      responseThreadTs: null,
+      eventKind: 'event_callback',
+      slackEventType: 'app_mention',
+      providerTarget: PROVIDER_TARGET,
+    }
+  }
+
+  function fileShareHandoff(byteLength: number): SlackMessageHandoff {
+    return {
+      kind: 'slack.attachment-message.v1',
+      content: 'hi',
+      providerUserId: 'U123',
+      providerWorkspaceId: 'T123',
+      providerChannelId: 'C123',
+      providerEventId: 'slack:T123:C123:EvM1FileShare',
+      providerMessageTs: MENTION_TS,
+      threadTs: null,
+      responseThreadTs: null,
+      eventKind: 'event_callback',
+      slackEventType: 'message',
+      attachments: [
+        {
+          providerAttachmentId: 'F_M1_SIBLING',
+          filename: 'sibling.pdf',
+          declaredMediaType: 'application/pdf',
+          reportedSizeBytes: byteLength,
+          downloadRef: {
+            provider: 'slack',
+            fileId: 'F_M1_SIBLING',
+            urlPrivateDownload: 'https://files.slack.com/files-pri/T123-F_M1_SIBLING/sibling.pdf',
+          },
+        },
+      ],
+      providerTarget: PROVIDER_TARGET,
+    }
+  }
+
+  it('T-M1-a · hydration failure does not suppress the sibling file_share', async () => {
+    const adapter = new SlackAdapter(null)
+    await adapter.connect({ slackBotToken: SLACK_TOKEN })
+    const hydrate = vi.spyOn(adapter, 'hydrateMessageAttachments').mockResolvedValue({
+      ok: false,
+      code: 'slack_hydration_rate_limited',
+      message: 'A rate-limit has been reached, you may retry this request in 30 seconds',
+    })
+    const pdfBytes = Buffer.from('%PDF-1.7 sibling after failed hydration')
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => new Response(new Uint8Array(pdfBytes), { status: 200 }))
+    )
+
+    const rpc = makeRpc()
+    const reader = new ChannelReader({
+      rpcClient: rpc,
+      notificationDeliveryClient: null,
+      adapters: new Map([['slack', adapter]]),
+    })
+
+    expect(
+      await reader.handleSlackHandoff(appMentionHandoff('slack:T123:C123:EvM1Mention'))
+    ).toEqual({ ok: true })
+    expect(await reader.handleSlackHandoff(fileShareHandoff(pdfBytes.byteLength))).toEqual({
+      ok: true,
+    })
+    await reader.flushConversationQueues()
+
+    // Liveness witness: the app_mention job ran its hydration once.
+    expect(hydrate).toHaveBeenCalledTimes(1)
+    // The text turn ran, then the sibling ran with its file (owner decision D7: two turns).
+    expect(rpc.ingestChannelAttachment).toHaveBeenCalledTimes(1)
+    expect(rpc.sendMessage).toHaveBeenCalledTimes(2)
+    const sent = vi.mocked(rpc.sendMessage).mock.calls as unknown as Array<[Message]>
+    expect(sent[0]![0].channelAttachmentIds).toBeUndefined()
+    expect(sent[1]![0].channelAttachmentIds).toEqual(['att-F_M1_SIBLING'])
+    // The sibling reaches the Host under its own delivery id (G1R7-01).
+    expect(sent[1]![0].messageId).toBe(MENTION_TS + ':file_share')
+  })
+
+  function plainMessageHandoff(): SlackMessageHandoff {
+    return {
+      kind: 'slack.message',
+      content: 'hi',
+      providerUserId: 'U123',
+      providerWorkspaceId: 'T123',
+      providerChannelId: 'C123',
+      providerEventId: 'slack:T123:C123:EvM1Plain',
+      providerMessageTs: MENTION_TS,
+      threadTs: null,
+      responseThreadTs: null,
+      eventKind: 'event_callback',
+      slackEventType: 'message',
+      providerTarget: PROVIDER_TARGET,
+    }
+  }
+
+  /**
+   * Host fake for `sendMessage`, copied from the Host contract: the delivery key
+   * is `channelType:channelId:sender:messageId` (mcp-host/src/queue/messageQueue.ts:217),
+   * and a repeat of that key answers with the prior task while it lives
+   * (mcp-host/src/messageHandler.ts:466-472). A new key becomes `task-<n>`.
+   */
+  function hostAdmission() {
+    const admitted = new Map<string, string>()
+    return (message: Message): MessageResponse => {
+      const key = `${message.channelType}:${message.channelId}:${message.sender}:${message.messageId}`
+      const prior = admitted.get(key)
+      if (prior) return { success: true, status: 'pending', taskId: prior }
+      const taskId = `task-${admitted.size + 1}`
+      admitted.set(key, taskId)
+      return { success: true, status: 'pending', taskId }
+    }
+  }
+
+  async function failedHydrationReader(
+    sendMessage: (message: Message) => Promise<MessageResponse>
+  ) {
+    const adapter = new SlackAdapter(null)
+    await adapter.connect({ slackBotToken: SLACK_TOKEN })
+    const hydrate = vi.spyOn(adapter, 'hydrateMessageAttachments').mockResolvedValue({
+      ok: false,
+      code: 'slack_hydration_rate_limited',
+      message: 'A rate-limit has been reached, you may retry this request in 30 seconds',
+    })
+    const pdfBytes = Buffer.from('%PDF-1.7 sibling turn after failed hydration')
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => new Response(new Uint8Array(pdfBytes), { status: 200 }))
+    )
+    const rpc = makeRpc({ sendMessage: vi.fn(sendMessage) })
+    const reader = new ChannelReader({
+      rpcClient: rpc,
+      notificationDeliveryClient: null,
+      adapters: new Map([['slack', adapter]]),
+    })
+    const sent = () =>
+      (vi.mocked(rpc.sendMessage).mock.calls as unknown as Array<[Message]>).map(call => call[0])
+    return { adapter, hydrate, rpc, reader, sent, byteLength: pdfBytes.byteLength }
+  }
+
+  it('T-X301b-1 · the sibling runs as its own task under the derived delivery id', async () => {
+    const admit = hostAdmission()
+    const { hydrate, rpc, reader, sent, byteLength } = await failedHydrationReader(async m =>
+      admit(m)
+    )
+
+    await reader.handleSlackHandoff(appMentionHandoff('slack:T123:C123:EvX301b1'))
+    await reader.flushConversationQueues()
+    await reader.handleSlackHandoff(fileShareHandoff(byteLength))
+    await reader.flushConversationQueues()
+
+    // Witnesses: the mention hydrated once, the sibling ingested its file, two sends.
+    expect(hydrate).toHaveBeenCalledTimes(1)
+    expect(rpc.ingestChannelAttachment).toHaveBeenCalledTimes(1)
+    expect(rpc.sendMessage).toHaveBeenCalledTimes(2)
+    expect(sent()[0]!.messageId).toBe(MENTION_TS)
+    expect(sent()[0]!.channelAttachmentIds).toBeUndefined()
+    expect(sent()[1]!.messageId).toBe(MENTION_TS + ':file_share')
+    expect(sent()[1]!.channelAttachmentIds).toEqual(['att-F_M1_SIBLING'])
+    // The ingested file keeps the Slack `ts` as its message id.
+    const ingestMeta = vi.mocked(rpc.ingestChannelAttachment).mock.calls[0]![0]
+    expect(ingestMeta.messageId).toBe(MENTION_TS)
+    // Two tasks, each with its own bubble and progress stream.
+    expect(slackStreamControl.calls.map(call => call.taskId)).toEqual(['task-1', 'task-2'])
+  })
+
+  it('T-X301b-2 · every other event for the key is dropped, and the sibling runs once', async () => {
+    const admit = hostAdmission()
+    const { hydrate, rpc, reader, sent, byteLength } = await failedHydrationReader(async m =>
+      admit(m)
+    )
+    const warn = vi.spyOn(console, 'warn')
+    const duplicateWarnings = () =>
+      warn.mock.calls.filter(call => String(call[0]).includes('Duplicate provider message ignored'))
+        .length
+
+    await reader.handleSlackHandoff(appMentionHandoff('slack:T123:C123:EvX301b2'))
+    await reader.flushConversationQueues()
+    expect(rpc.sendMessage).toHaveBeenCalledTimes(1)
+
+    // (a) the same mention redelivered, (b) the plain `message` event for the same `ts`.
+    await reader.handleSlackHandoff(appMentionHandoff('slack:T123:C123:EvX301b2Again'))
+    await reader.flushConversationQueues()
+    await reader.handleSlackHandoff(plainMessageHandoff())
+    await reader.flushConversationQueues()
+    expect(rpc.sendMessage).toHaveBeenCalledTimes(1)
+    expect(hydrate).toHaveBeenCalledTimes(1)
+    expect(duplicateWarnings()).toBe(2)
+
+    // (c) the file_share sibling runs under the derived id.
+    await reader.handleSlackHandoff(fileShareHandoff(byteLength))
+    await reader.flushConversationQueues()
+    expect(rpc.sendMessage).toHaveBeenCalledTimes(2)
+    expect(sent()[1]!.messageId).toBe(MENTION_TS + ':file_share')
+
+    // (d) the sibling again, after its job ended on a non-retryable path.
+    await reader.handleSlackHandoff(fileShareHandoff(byteLength))
+    await reader.flushConversationQueues()
+    expect(rpc.sendMessage).toHaveBeenCalledTimes(2)
+    expect(duplicateWarnings()).toBe(3)
+  })
+
+  it('T-X301b-3 · the sync fallback after a status-post failure sends the derived id', async () => {
+    const admit = hostAdmission()
+    const { rpc, reader, sent, byteLength } = await failedHydrationReader(async m => admit(m))
+    // The reply client: the first instance, built with default options.
+    const replyClient = slackState.instances[0]!
+    let processingPosts = 0
+    let rejectedPosts = 0
+    replyClient.chat.postMessage.mockImplementation(async (args: { text?: string }) => {
+      if (String(args?.text).includes('Processing your request')) {
+        processingPosts += 1
+        // The sibling's status bubble (the second one) fails to post.
+        if (processingPosts === 2) {
+          rejectedPosts += 1
+          throw new Error('slack chat.postMessage failed')
+        }
+      }
+      return { ts: `1700000000.00010${processingPosts}`, ok: true }
+    })
+    vi.spyOn(console, 'error').mockImplementation(() => undefined)
+
+    await reader.handleSlackHandoff(appMentionHandoff('slack:T123:C123:EvX301b3'))
+    await reader.flushConversationQueues()
+    await reader.handleSlackHandoff(fileShareHandoff(byteLength))
+    await reader.flushConversationQueues()
+
+    // Witness: exactly the sibling's status post was rejected.
+    expect(rejectedPosts).toBe(1)
+    expect(rpc.sendMessage).toHaveBeenCalledTimes(3)
+    expect(sent()[1]!.messageId).toBe(MENTION_TS + ':file_share')
+    expect(sent()[2]!.messageId).toBe(MENTION_TS + ':file_share')
+    // The fallback reached the sibling's own task, not the text task.
+    await expect(vi.mocked(rpc.sendMessage).mock.results[2]!.value).resolves.toEqual({
+      success: true,
+      status: 'pending',
+      taskId: 'task-2',
+    })
+  })
+
+  it('T-X301b-4 · a retryable ending of the sibling job keeps the state for one redelivery', async () => {
+    const admit = hostAdmission()
+    let calls = 0
+    const { hydrate, rpc, reader, sent, byteLength } = await failedHydrationReader(async m => {
+      calls += 1
+      // The first sibling job (the second send) ends retryable, with no task.
+      if (calls === 2) {
+        return {
+          success: false,
+          error: {
+            code: 'LLM_API_CALL_FAILED',
+            message: 'x',
+            retryable: true,
+            provider: 'unknown',
+          },
+        }
+      }
+      return admit(m)
+    })
+
+    await reader.handleSlackHandoff(appMentionHandoff('slack:T123:C123:EvX301b4'))
+    await reader.flushConversationQueues()
+    await reader.handleSlackHandoff(fileShareHandoff(byteLength))
+    await reader.flushConversationQueues()
+    await reader.handleSlackHandoff(fileShareHandoff(byteLength))
+    await reader.flushConversationQueues()
+
+    expect(hydrate).toHaveBeenCalledTimes(1)
+    expect(rpc.ingestChannelAttachment).toHaveBeenCalledTimes(2)
+    expect(rpc.sendMessage).toHaveBeenCalledTimes(3)
+    expect(sent()[1]!.messageId).toBe(MENTION_TS + ':file_share')
+    expect(sent()[2]!.messageId).toBe(MENTION_TS + ':file_share')
+  })
+
+  it('T-M1-b · hydration uses the fail-fast client and returns ok:false on a rate limit', async () => {
+    const { ErrorCode } = await vi.importActual<typeof import('@slack/web-api')>('@slack/web-api')
+    const adapter = new SlackAdapter(null)
+    await adapter.connect({ slackBotToken: SLACK_TOKEN })
+
+    const hydrationClient = hydrationClientInstance()
+    expect(hydrationClient.options).toEqual({
+      rejectRateLimitedCalls: true,
+      retryConfig: { retries: 0 },
+    })
+    // Replies keep the default client.
+    const replyClient = slackState.instances[0]!
+    expect(replyClient).not.toBe(hydrationClient)
+    expect(replyClient.options).toBeUndefined()
+
+    // The error shape the SDK throws under `rejectRateLimitedCalls`
+    // (`rateLimitedErrorWithDelay` in @slack/web-api dist/errors.js).
+    hydrationClient.conversations.history.mockRejectedValueOnce(
+      Object.assign(
+        new Error('A rate-limit has been reached, you may retry this request in 30 seconds'),
+        { code: ErrorCode.RateLimitedError, retryAfter: 30 }
+      )
+    )
+    const result = await adapter.hydrateMessageAttachments({
+      channelId: 'C123',
+      messageTs: MENTION_TS,
+      threadTs: null,
+    })
+
+    expect(hydrationClient.conversations.history).toHaveBeenCalledTimes(1)
+    expect(replyClient.conversations.history).not.toHaveBeenCalled()
+    expect(result).toEqual({
+      ok: false,
+      code: 'slack_hydration_rate_limited',
+      message: 'A rate-limit has been reached, you may retry this request in 30 seconds',
+    })
+
+    hydrationClient.conversations.history.mockRejectedValueOnce(
+      Object.assign(new Error('An API error occurred: channel_not_found'), {
+        code: ErrorCode.PlatformError,
+      })
+    )
+    expect(
+      await adapter.hydrateMessageAttachments({
+        channelId: 'C123',
+        messageTs: MENTION_TS,
+        threadTs: null,
+      })
+    ).toEqual({
+      ok: false,
+      code: 'slack_hydration_failed',
+      message: 'An API error occurred: channel_not_found',
+    })
+  })
+
+  it('T-M1-c · successful hydration ingests the file and records the dedupe key', async () => {
+    const adapter = new SlackAdapter(null)
+    await adapter.connect({ slackBotToken: SLACK_TOKEN })
+    const client = hydrationClientInstance()
+    const pdfBytes = Buffer.from('%PDF-1.7 hydrated mention')
+    client.conversations.history.mockResolvedValueOnce({
+      ok: true,
+      messages: [
+        {
+          ts: MENTION_TS,
+          user: 'U123',
+          text: '<@U_BOT> hi',
+          files: [
+            {
+              id: 'F_M1_HYDRATED',
+              name: 'hydrated.pdf',
+              mimetype: 'application/pdf',
+              size: pdfBytes.byteLength,
+              url_private_download:
+                'https://files.slack.com/files-pri/T123-F_M1_HYDRATED/hydrated.pdf',
+            },
+          ],
+        },
+      ],
+    })
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => new Response(new Uint8Array(pdfBytes), { status: 200 }))
+    )
+    const warn = vi.spyOn(console, 'warn')
+
+    const rpc = makeRpc()
+    const reader = new ChannelReader({
+      rpcClient: rpc,
+      notificationDeliveryClient: null,
+      adapters: new Map([['slack', adapter]]),
+    })
+
+    expect(await reader.handleSlackHandoff(appMentionHandoff('slack:T123:C123:EvM1Ok1'))).toEqual({
+      ok: true,
+    })
+    await reader.flushConversationQueues()
+    expect(rpc.ingestChannelAttachment).toHaveBeenCalledTimes(1)
+    expect(rpc.sendMessage).toHaveBeenCalledTimes(1)
+
+    // A redelivery of the same message is ignored: the dedupe key was recorded.
+    expect(await reader.handleSlackHandoff(appMentionHandoff('slack:T123:C123:EvM1Ok2'))).toEqual({
+      ok: true,
+    })
+    await reader.flushConversationQueues()
+    expect(warn).toHaveBeenCalledWith(
+      `[Main] Duplicate provider message ignored: provider:slack:T123:C123:${MENTION_TS}`
+    )
+    expect(client.conversations.history).toHaveBeenCalledTimes(1)
+    expect(rpc.ingestChannelAttachment).toHaveBeenCalledTimes(1)
+    expect(rpc.sendMessage).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('R1-L7 · an invalid handoff descriptor becomes a per-file error', () => {
+  const validDescriptor = (bytes: number): ProviderAttachmentDescriptorV1 => ({
+    providerAttachmentId: 'F_L7_VALID',
+    filename: 'valid.pdf',
+    declaredMediaType: 'application/pdf',
+    reportedSizeBytes: bytes,
+    downloadRef: {
+      provider: 'slack',
+      fileId: 'F_L7_VALID',
+      urlPrivateDownload: 'https://files.slack.com/files-pri/T123-F_L7_VALID/valid.pdf',
+    },
+  })
+
+  function handoffWith(invalidEntry: unknown, bytes: number): SlackMessageHandoff {
+    return {
+      kind: 'slack.attachment-message.v1',
+      content: 'read these',
+      providerUserId: 'U123',
+      providerWorkspaceId: 'T123',
+      providerChannelId: 'C123',
+      providerEventId: 'slack:T123:C123:EvL7',
+      providerMessageTs: '1700040001.000100',
+      threadTs: null,
+      responseThreadTs: null,
+      eventKind: 'event_callback',
+      slackEventType: 'message',
+      // The handoff body is JSON from WARR, so an entry can break the declared type.
+      attachments: [validDescriptor(bytes), invalidEntry as ProviderAttachmentDescriptorV1],
+      providerTarget: PROVIDER_TARGET,
+    }
+  }
+
+  async function runHandoff(invalidEntry: unknown) {
+    const adapter = new SlackAdapter(null)
+    await adapter.connect({ slackBotToken: SLACK_TOKEN })
+    const pdfBytes = Buffer.from('%PDF-1.7 valid sibling')
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => new Response(new Uint8Array(pdfBytes), { status: 200 }))
+    )
+    const rpc = makeRpc()
+    const reader = new ChannelReader({
+      rpcClient: rpc,
+      notificationDeliveryClient: null,
+      adapters: new Map([['slack', adapter]]),
+    })
+    expect(await reader.handleSlackHandoff(handoffWith(invalidEntry, pdfBytes.byteLength))).toEqual(
+      { ok: true }
+    )
+    await reader.flushConversationQueues()
+    return rpc
+  }
+
+  it('T-L7-a · a descriptor without downloadRef is reported and the valid file and text still go through', async () => {
+    const rpc = await runHandoff({
+      providerAttachmentId: 'F_L7_BROKEN',
+      filename: 'broken.pdf',
+      declaredMediaType: 'application/pdf',
+      reportedSizeBytes: 10,
+    })
+
+    expect(rpc.ingestChannelAttachment).toHaveBeenCalledTimes(1)
+    expect(vi.mocked(rpc.ingestChannelAttachment).mock.calls[0]?.[0].providerAttachmentId).toBe(
+      'F_L7_VALID'
+    )
+    expect(rpc.sendMessage).toHaveBeenCalledTimes(1)
+    const sentMsg = (vi.mocked(rpc.sendMessage).mock.calls[0] as unknown as [Message])[0]
+    expect(sentMsg.content).toBe('read these')
+    expect(sentMsg.channelAttachmentIds).toEqual(['att-F_L7_VALID'])
+    expect(sentMsg.attachmentIngestErrors).toEqual([
+      {
+        filename: 'broken.pdf',
+        code: 'invalid_attachment_descriptor',
+        message: 'The attachment could not be read from the provider event.',
+      },
+    ])
+  })
+
+  it('T-L7-b · a descriptor whose downloadRef names another provider is rejected at the boundary', async () => {
+    const rpc = await runHandoff({
+      providerAttachmentId: 'F_L7_TEAMS',
+      filename: 'other.pdf',
+      declaredMediaType: 'application/pdf',
+      reportedSizeBytes: 10,
+      downloadRef: {
+        provider: 'teams',
+        mode: 'inline_content',
+        contentUrl: 'https://example.com/other.pdf',
+        serviceUrl: 'https://smba.trafficmanager.net/amer/',
+      },
+    })
+
+    expect(rpc.ingestChannelAttachment).toHaveBeenCalledTimes(1)
+    expect(rpc.sendMessage).toHaveBeenCalledTimes(1)
+    const sentMsg = (vi.mocked(rpc.sendMessage).mock.calls[0] as unknown as [Message])[0]
+    expect(sentMsg.channelAttachmentIds).toEqual(['att-F_L7_VALID'])
+    expect(sentMsg.attachmentIngestErrors).toEqual([
+      {
+        filename: 'other.pdf',
+        code: 'invalid_attachment_descriptor',
+        message: 'The attachment could not be read from the provider event.',
+      },
+    ])
+  })
+})
+
+describe('R1-L4 · the missing files:read text addresses the end user', () => {
+  const SCOPE_MISSING_MESSAGE =
+    'Slack app is missing the files:read scope. Ask your Slack workspace admin to add the files:read scope to this Slack app.'
+
+  const scopeDescriptor = (fileId: string): ProviderAttachmentDescriptorV1 => ({
+    providerAttachmentId: fileId,
+    filename: 'scope.pdf',
+    declaredMediaType: 'application/pdf',
+    reportedSizeBytes: 100,
+    downloadRef: { provider: 'slack', fileId, fileAccess: 'check_file_info' },
+  })
+
+  it('T-L4-a · both files.info paths give the user-facing text and never ask for a reinstall', async () => {
+    const adapter = new SlackAdapter(null)
+    await adapter.connect({ slackBotToken: SLACK_TOKEN })
+    const client = slackState.instances[0]!
+    const fetchMock = vi.fn()
+    vi.stubGlobal('fetch', fetchMock)
+
+    // Path 1: files.info answers with error 'missing_scope'.
+    client.files.info.mockResolvedValueOnce({ ok: false, error: 'missing_scope' })
+    // Path 2: files.info throws the SDK's missing_scope platform error.
+    client.files.info.mockRejectedValueOnce(
+      Object.assign(new Error('An API error occurred: missing_scope'), {
+        data: { error: 'missing_scope' },
+      })
+    )
+
+    const answered = await adapter.downloadAttachment(scopeDescriptor('F_L4_ANSWERED'))
+    const thrown = await adapter.downloadAttachment(scopeDescriptor('F_L4_THROWN'))
+
+    // Liveness: both lookups ran, and each result is the exact missing-scope error.
+    expect(client.files.info).toHaveBeenCalledTimes(2)
+    for (const result of [answered, thrown]) {
+      expect(result).toEqual({
+        ok: false,
+        code: 'slack_files_read_scope_missing',
+        message: SCOPE_MISSING_MESSAGE,
+        retryable: false,
+      })
+      expect(result.ok === false ? result.message : '').not.toContain('Reinstall')
+    }
+    expect(fetchMock).not.toHaveBeenCalled()
   })
 })

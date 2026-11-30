@@ -1,10 +1,16 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { TeamsAdapter } from '../channels/teams'
 import type { TeamsMessageHandoff } from '../handoffServer'
-import { ChannelReader, type ChannelReaderOptions, profileSocialChannelUrl } from '../main'
-import { createProgressStream } from '../progressClient'
-import type { MessageResponse } from '../rpcClient'
-import type { ChannelAdapter, Message } from '../types'
+import {
+  ChannelReader,
+  type ChannelReaderOptions,
+  RESTART_QUEUE_DRAIN_TIMEOUT_MS,
+  profileSocialChannelUrl,
+} from '../main'
+import { type ProgressStreamOptions, createProgressStream } from '../progressClient'
+import { formatProgressUpdate } from '../progressFormatter'
+import { type MessageResponse, TaskResultHttpError } from '../rpcClient'
+import type { ChannelAdapter, Message, ProgressStep } from '../types'
 
 vi.mock('../progressClient', () => ({
   createProgressStream: vi.fn(),
@@ -1671,4 +1677,557 @@ describe('ChannelReader progress-flow failure after an accepted POST', () => {
     expect(vi.mocked(rpc.sendMessage).mock.calls[1]?.[1]).not.toMatchObject({ async: true })
     errorLog.mockRestore()
   })
+})
+
+describe('ChannelReader stop with a stuck queue job', () => {
+  it('T-M4-b · stop() bounds the queue drain, warns timed_out and still shuts the adapters down (R1-M4)', async () => {
+    vi.useFakeTimers()
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    const rpc = rpcClient()
+    // The queue job enters authorization and never comes back.
+    const authorize = vi.fn(() => new Promise<{ authorized: boolean }>(() => undefined))
+    rpc.authorizeProviderMessage = authorize as NonNullable<typeof rpc.authorizeProviderMessage>
+    const teamsAdapter = {
+      sendMessage: vi.fn(async () => undefined),
+      disconnect: vi.fn(async () => undefined),
+    }
+    const reader = new ChannelReader({
+      rpcClient: rpc,
+      notificationDeliveryClient: null,
+      adapters: new Map([['teams', teamsAdapter as unknown as ChannelAdapter]]),
+    })
+    const shutdownAdapters = vi.spyOn(reader, 'shutdownAdapters')
+
+    const handoff: TeamsMessageHandoff = {
+      kind: 'teams.message',
+      content: 'stuck work',
+      providerUserId: 'teams-user-1',
+      providerWorkspaceId: 'tenant-1',
+      providerChannelId: '19:channel-1@thread.tacv2',
+      providerConversationId: '19:channel-1@thread.tacv2;messageid=post-9',
+      providerReplyToMessageId: 'post-9',
+      providerChannelType: 'channel',
+      providerEventId: 'teams:tenant-1:post-9:activity-9',
+      providerMessageId: 'activity-9',
+      serviceUrl: 'https://smba.trafficmanager.net/amer/',
+      providerTarget: {
+        hostRef: 'chatllm',
+        communicationChannelNamespace: 'channels',
+        communicationChannelName: 'teams-channel',
+      },
+    }
+    expect(await reader.handleTeamsHandoff(handoff)).toEqual({ ok: true })
+    await vi.waitFor(() => expect(authorize).toHaveBeenCalledTimes(1))
+
+    let stopped = false
+    const stopPromise = reader.stop().then(() => {
+      stopped = true
+    })
+
+    await vi.advanceTimersByTimeAsync(RESTART_QUEUE_DRAIN_TIMEOUT_MS - 100)
+    expect(stopped).toBe(false)
+    expect(shutdownAdapters).not.toHaveBeenCalled()
+
+    await vi.advanceTimersByTimeAsync(100)
+    // Assert before awaiting, so an unbounded drain fails here instead of hanging.
+    expect(stopped).toBe(true)
+    await stopPromise
+    expect(shutdownAdapters).toHaveBeenCalledTimes(1)
+    expect(teamsAdapter.disconnect).toHaveBeenCalledTimes(1)
+    expect(
+      warn.mock.calls.some(
+        call =>
+          typeof call[0] === 'string' &&
+          call[0].includes('timed_out') &&
+          call[0].includes('1 queue(s)')
+      )
+    ).toBe(true)
+    warn.mockRestore()
+  })
+})
+
+describe('ChannelReader result poll while an approval waits on the user (R1-M7)', () => {
+  const waitingApproval: MessageResponse = {
+    success: true,
+    status: 'waiting_approval',
+    approval: {
+      taskId: 'slack-task-1',
+      requestId: 'req-1',
+      userId: 'U1',
+      notification: 'Tool `send_email` requires approval.',
+    },
+  }
+
+  function slackMessage(): Message {
+    return {
+      channelType: 'slack',
+      channelId: 'C1',
+      sender: 'U1',
+      content: 'send the report',
+      timestamp: new Date('2026-11-30T10:00:00.000Z'),
+      messageId: '1764496800.000100',
+      threadId: '1764496800.000100',
+    }
+  }
+
+  /**
+   * Starts a Slack task whose SSE stream delivers the approval prompt through
+   * `onSuspended`, then stays silent (no terminal event), as when the stream is
+   * lost. Returns once the prompt is showing. With `suspendAtSetup: false` the
+   * stream does not fire `onSuspended`; the test drives the prompt itself.
+   */
+  async function slackTaskWaitingOnUser(
+    opts: { suspendAtSetup: boolean } = { suspendAtSetup: true }
+  ) {
+    vi.useFakeTimers()
+    let streamOptions: ProgressStreamOptions | undefined
+    vi.mocked(createProgressStream).mockImplementation(options => {
+      streamOptions = options
+      return {
+        close: vi.fn(),
+        get steps() {
+          return []
+        },
+      }
+    })
+    const rpc = rpcClient()
+    rpc.sendMessage = vi.fn(async () => ({
+      success: true,
+      status: 'pending' as const,
+      taskId: 'slack-task-1',
+    }))
+    const getTaskResult = vi.fn<NonNullable<ChannelReaderOptions['rpcClient']>['getTaskResult']>(
+      async () => waitingApproval
+    )
+    rpc.getTaskResult = getTaskResult
+    const editMessage = vi.fn<ChannelAdapter['editMessage']>(async () => undefined)
+    const adapter: ChannelAdapter = {
+      channelType: 'slack',
+      connect: vi.fn(async () => undefined),
+      disconnect: vi.fn(async () => undefined),
+      fetchMessages: vi.fn(async () => []),
+      sendMessage: vi.fn(async () => 'slack-status-ts'),
+      editMessage,
+    }
+    const reader = new ChannelReader({
+      rpcClient: rpc,
+      notificationDeliveryClient: null,
+      adapters: new Map([['slack', adapter]]),
+    })
+    const internals = reader as unknown as {
+      handleMessageWithProgress(message: Message, channelAdapter: ChannelAdapter): Promise<unknown>
+      handleApprovalCommand(message: Message, command: '/approve' | '/deny'): Promise<void>
+    }
+    const msg = slackMessage()
+    await internals.handleMessageWithProgress(msg, adapter)
+    if (!streamOptions) throw new Error('progress stream was not opened')
+    if (opts.suspendAtSetup) {
+      await streamOptions.onSuspended({
+        taskId: 'slack-task-1',
+        requestId: 'req-1',
+        toolName: 'send_email',
+        displayName: 'Send email',
+      })
+      // Liveness witness for the setup: the prompt is showing.
+      expect(editMessage).toHaveBeenCalledWith(
+        'C1',
+        'slack-status-ts',
+        expect.stringContaining('requires approval'),
+        expect.anything()
+      )
+    }
+    expect(streamOptions).not.toBeNull()
+    return { rpc, getTaskResult, editMessage, internals, msg, reader, streamOptions }
+  }
+
+  function finalEdits(editMessage: ReturnType<typeof vi.fn<ChannelAdapter['editMessage']>>) {
+    return editMessage.mock.calls.map(call => call[2])
+  }
+
+  it('T-M7-a · polls at most twice a minute while the prompt waits on the user', async () => {
+    const { getTaskResult } = await slackTaskWaitingOnUser()
+    const callsAtPrompt = getTaskResult.mock.calls.length
+
+    await vi.advanceTimersByTimeAsync(60_000)
+
+    const pollsAfterPrompt = getTaskResult.mock.calls.length - callsAtPrompt
+    // Liveness: the poll is still running.
+    expect(pollsAfterPrompt).toBeGreaterThanOrEqual(1)
+    // At 2 s this would be about 30 calls, each one an identity resolve on the host.
+    expect(pollsAfterPrompt).toBeLessThanOrEqual(2)
+  })
+
+  it('T-M7-b · /approve wakes the poll, so the result arrives within 2 s of the decision', async () => {
+    const { getTaskResult, editMessage, internals, msg } = await slackTaskWaitingOnUser()
+    // Let the first 2 s poll pass, so the loop is inside its 30 s wait.
+    await vi.advanceTimersByTimeAsync(3_000)
+    getTaskResult.mockResolvedValue({ success: true, status: 'completed', response: 'Report sent' })
+    const callsBeforeDecision = getTaskResult.mock.calls.length
+
+    await internals.handleApprovalCommand(msg, '/approve')
+    await vi.advanceTimersByTimeAsync(2_000)
+
+    expect(getTaskResult.mock.calls.length).toBeGreaterThan(callsBeforeDecision)
+    expect(finalEdits(editMessage)).toContain('Report sent')
+  })
+
+  it('T-M7-b2 · /deny wakes the poll, so the denial result arrives within 2 s of the decision', async () => {
+    const { rpc, getTaskResult, editMessage, internals, msg } = await slackTaskWaitingOnUser()
+    await vi.advanceTimersByTimeAsync(3_000)
+    const denial = 'Tool `send_email` was denied by the user. The operation was not performed.'
+    getTaskResult.mockResolvedValue({ success: true, status: 'completed', response: denial })
+    const callsBeforeDecision = getTaskResult.mock.calls.length
+
+    await internals.handleApprovalCommand(msg, '/deny')
+    await vi.advanceTimersByTimeAsync(2_000)
+
+    expect(rpc.sendDenial).toHaveBeenCalledTimes(1)
+    expect(getTaskResult.mock.calls.length).toBeGreaterThan(callsBeforeDecision)
+    expect(finalEdits(editMessage)).toContain(denial)
+  })
+
+  it('T-M7-c · a host-side expiry with the stream lost is delivered within 30 s', async () => {
+    const { getTaskResult, editMessage } = await slackTaskWaitingOnUser()
+    await vi.advanceTimersByTimeAsync(3_000)
+    // On approval timeout mcp-host auto-denies the executor and the task completes
+    // with the denial text (mcp-host/src/agent/stateMachine.ts handleApprovalTimeout,
+    // mcp-host/src/agent/taskExecutor.ts denialMessage).
+    const denial = 'Tool `send_email` was denied by the user. The operation was not performed.'
+    getTaskResult.mockResolvedValue({ success: true, status: 'completed', response: denial })
+
+    await vi.advanceTimersByTimeAsync(30_000)
+
+    expect(finalEdits(editMessage)).toContain(denial)
+  })
+
+  // R855 / X724: a result read in flight across an approval decision must not
+  // re-show the prompt, and a read issued after the decision still renders.
+  type EditMessageMock = ReturnType<typeof vi.fn<ChannelAdapter['editMessage']>>
+  type GetTaskResultMock = ReturnType<
+    typeof vi.fn<NonNullable<ChannelReaderOptions['rpcClient']>['getTaskResult']>
+  >
+
+  const DROP_LOG = 'Ignoring an approval prompt read before the decision'
+  const PENDING: MessageResponse = { success: true, status: 'pending' }
+
+  function deferred<T>() {
+    let resolve!: (value: T) => void
+    let reject!: (reason: unknown) => void
+    const promise = new Promise<T>((res, rej) => {
+      resolve = res
+      reject = rej
+    })
+    return { promise, resolve, reject }
+  }
+
+  function dropLogCalls(dropLog: { mock: { calls: unknown[][] } }): number {
+    return dropLog.mock.calls.filter(call => String(call[0]).includes(DROP_LOG)).length
+  }
+
+  function promptEdits(editMessage: EditMessageMock): number {
+    return editMessage.mock.calls.filter(call => call[2].includes('requires approval')).length
+  }
+
+  function entriesFor(reader: ChannelReader, task: string) {
+    const pending = (
+      reader as unknown as {
+        pendingApprovals: Map<string, { taskId: string; requestId: string; actionToken: string }>
+      }
+    ).pendingApprovals
+    return [...pending.values()].filter(entry => entry.taskId === task)
+  }
+
+  function rePause(requestId: string): MessageResponse {
+    return { ...waitingApproval, approval: { ...waitingApproval.approval!, requestId } }
+  }
+
+  /** Leaves the poll's next read in flight, issued inside the 30 s wait. */
+  async function armStalePollRead(getTaskResult: GetTaskResultMock) {
+    await vi.advanceTimersByTimeAsync(3_000)
+    const stale = deferred<MessageResponse>()
+    getTaskResult.mockImplementationOnce(() => stale.promise)
+    const callsBefore = getTaskResult.mock.calls.length
+    await vi.advanceTimersByTimeAsync(29_000)
+    // Witness: the poll issued the read, and it is in flight.
+    expect(getTaskResult.mock.calls.length).toBe(callsBefore + 1)
+    return stale
+  }
+
+  /** Three 2 s poll steps, each issuing one read, ending with `last`. */
+  async function pollsAtTwoSeconds(getTaskResult: GetTaskResultMock, last: MessageResponse) {
+    getTaskResult
+      .mockResolvedValueOnce(PENDING)
+      .mockResolvedValueOnce(PENDING)
+      .mockResolvedValueOnce(last)
+    for (let step = 0; step < 3; step++) {
+      const calls = getTaskResult.mock.calls.length
+      await vi.advanceTimersByTimeAsync(2_000)
+      expect(getTaskResult.mock.calls.length).toBe(calls + 1)
+    }
+  }
+
+  it('T-X724-a · /approve with a poll read in flight does not re-show the prompt (R855 a)', async () => {
+    const dropLog = vi.spyOn(console, 'log').mockImplementation(() => undefined)
+    try {
+      const { getTaskResult, editMessage, internals, msg, reader, streamOptions } =
+        await slackTaskWaitingOnUser()
+      const stale = await armStalePollRead(getTaskResult)
+      // Witness for the entry assertions below.
+      expect(entriesFor(reader, 'slack-task-1')).toHaveLength(1)
+
+      await internals.handleApprovalCommand(msg, '/approve')
+      expect(finalEdits(editMessage)).toContain('Approved. Processing...')
+      stale.resolve(waitingApproval)
+      await vi.advanceTimersByTimeAsync(0)
+
+      expect(promptEdits(editMessage)).toBe(1)
+      expect(entriesFor(reader, 'slack-task-1')).toHaveLength(0)
+      expect(dropLogCalls(dropLog)).toBe(1)
+
+      // Progress is not frozen by the dropped read (V1-01).
+      const steps: ProgressStep[] = [
+        {
+          toolCallId: 'call-1',
+          toolName: 'send_email',
+          displayName: 'Send email',
+          intentSummary: 'Sending the report',
+          iteration: 1,
+          stepIndex: 1,
+          totalSteps: 1,
+          state: 'running',
+        },
+      ]
+      streamOptions.onProgress(steps)
+      await vi.advanceTimersByTimeAsync(0)
+      expect(finalEdits(editMessage)).toContain(formatProgressUpdate(steps))
+
+      // The poll is back on 2 s; the first of these reads also shows the stale flight returned.
+      await pollsAtTwoSeconds(getTaskResult, {
+        success: true,
+        status: 'completed',
+        response: 'Report sent',
+      })
+      expect(finalEdits(editMessage)).toContain('Report sent')
+    } finally {
+      dropLog.mockRestore()
+    }
+  })
+
+  it('T-X724-b · /deny with a poll read in flight does not re-show the prompt (R855 b)', async () => {
+    const dropLog = vi.spyOn(console, 'log').mockImplementation(() => undefined)
+    try {
+      const { rpc, getTaskResult, editMessage, internals, msg, reader } =
+        await slackTaskWaitingOnUser()
+      const stale = await armStalePollRead(getTaskResult)
+      expect(entriesFor(reader, 'slack-task-1')).toHaveLength(1)
+
+      await internals.handleApprovalCommand(msg, '/deny')
+      expect(rpc.sendDenial).toHaveBeenCalledTimes(1)
+      stale.resolve(waitingApproval)
+      await vi.advanceTimersByTimeAsync(0)
+
+      expect(promptEdits(editMessage)).toBe(1)
+      expect(entriesFor(reader, 'slack-task-1')).toHaveLength(0)
+      expect(dropLogCalls(dropLog)).toBe(1)
+
+      const denial = 'Tool `send_email` was denied by the user. The operation was not performed.'
+      await pollsAtTwoSeconds(getTaskResult, {
+        success: true,
+        status: 'completed',
+        response: denial,
+      })
+      const edits = finalEdits(editMessage)
+      expect(edits[edits.length - 1]).toBe(denial)
+    } finally {
+      dropLog.mockRestore()
+    }
+  })
+
+  it.each([
+    ['c1', 'req-1'],
+    ['c2', 'req-2'],
+  ])(
+    'T-X724-%s · a re-pause read issued after /approve shows the prompt (R855 c, %s)',
+    async (_id, requestId) => {
+      const dropLog = vi.spyOn(console, 'log').mockImplementation(() => undefined)
+      try {
+        const { getTaskResult, editMessage, internals, msg, reader } =
+          await slackTaskWaitingOnUser()
+        await vi.advanceTimersByTimeAsync(3_000)
+        const before = entriesFor(reader, 'slack-task-1')
+        expect(before).toHaveLength(1)
+        getTaskResult.mockResolvedValue(rePause(requestId))
+        const calls = getTaskResult.mock.calls.length
+
+        await internals.handleApprovalCommand(msg, '/approve')
+        await vi.advanceTimersByTimeAsync(2_000)
+
+        expect(getTaskResult.mock.calls.length).toBe(calls + 1)
+        // Witness for the negative assertion below: the re-pause was rendered.
+        expect(promptEdits(editMessage)).toBe(2)
+        const after = entriesFor(reader, 'slack-task-1')
+        expect(after).toHaveLength(1)
+        expect(after[0]!.requestId).toBe(requestId)
+        expect(after[0]!.actionToken).not.toBe(before[0]!.actionToken)
+        expect(dropLogCalls(dropLog)).toBe(0)
+      } finally {
+        dropLog.mockRestore()
+      }
+    }
+  )
+
+  it('T-X724-d · a poll read in flight that answers a real re-pause is shown by the next read (R855 d)', async () => {
+    const dropLog = vi.spyOn(console, 'log').mockImplementation(() => undefined)
+    try {
+      const { getTaskResult, editMessage, internals, msg, reader } = await slackTaskWaitingOnUser()
+      const stale = await armStalePollRead(getTaskResult)
+      expect(entriesFor(reader, 'slack-task-1')).toHaveLength(1)
+
+      await internals.handleApprovalCommand(msg, '/approve')
+      // The Host re-paused on the same id (mcp-host taskExecutor.ts:1293-1301),
+      // so the next read answers it too.
+      getTaskResult.mockResolvedValue(rePause('req-1'))
+      stale.resolve(rePause('req-1'))
+      await vi.advanceTimersByTimeAsync(0)
+      expect(dropLogCalls(dropLog)).toBe(1)
+
+      const calls = getTaskResult.mock.calls.length
+      await vi.advanceTimersByTimeAsync(2_000)
+
+      expect(getTaskResult.mock.calls.length).toBe(calls + 1)
+      expect(promptEdits(editMessage)).toBe(2)
+      const entries = entriesFor(reader, 'slack-task-1')
+      expect(entries).toHaveLength(1)
+      expect(entries[0]!.requestId).toBe('req-1')
+    } finally {
+      dropLog.mockRestore()
+    }
+  })
+
+  it("T-X724-d′ · onSuspended's read of a new id across /approve is shown by the next poll (R855 e3)", async () => {
+    const dropLog = vi.spyOn(console, 'log').mockImplementation(() => undefined)
+    try {
+      const { getTaskResult, editMessage, internals, msg, reader, streamOptions } =
+        await slackTaskWaitingOnUser({ suspendAtSetup: false })
+      await vi.advanceTimersByTimeAsync(2_000)
+      expect(promptEdits(editMessage)).toBe(1)
+      expect(entriesFor(reader, 'slack-task-1')[0]?.requestId).toBe('req-1')
+
+      const stale = deferred<MessageResponse>()
+      getTaskResult.mockImplementationOnce(() => stale.promise)
+      const callsBefore = getTaskResult.mock.calls.length
+      const suspended = streamOptions.onSuspended({
+        taskId: 'slack-task-1',
+        requestId: 'req-2',
+        toolName: 'send_email',
+        displayName: 'Send email',
+      })
+      expect(getTaskResult.mock.calls.length).toBe(callsBefore + 1)
+
+      await internals.handleApprovalCommand(msg, '/approve')
+      getTaskResult.mockResolvedValue(rePause('req-2'))
+      stale.resolve(rePause('req-2'))
+      await suspended
+      expect(dropLogCalls(dropLog)).toBe(1)
+
+      await vi.advanceTimersByTimeAsync(2_000)
+
+      expect(promptEdits(editMessage)).toBe(2)
+      const entries = entriesFor(reader, 'slack-task-1')
+      expect(entries).toHaveLength(1)
+      expect(entries[0]!.requestId).toBe('req-2')
+    } finally {
+      dropLog.mockRestore()
+    }
+  })
+
+  it.each([
+    ['/approve', 'Approved. Processing...'],
+    ['/deny', 'Denied. The tool will not be executed.'],
+  ] as const)(
+    'T-X724-e · %s records the decision before its first await after the RPC',
+    async (command, ack) => {
+      const dropLog = vi.spyOn(console, 'log').mockImplementation(() => undefined)
+      try {
+        const { getTaskResult, editMessage, internals, msg, reader } =
+          await slackTaskWaitingOnUser()
+        const stale = await armStalePollRead(getTaskResult)
+        expect(entriesFor(reader, 'slack-task-1')).toHaveLength(1)
+
+        const ackGate = deferred<void>()
+        editMessage.mockImplementationOnce(() => ackGate.promise)
+        const decision = internals.handleApprovalCommand(msg, command)
+        await vi.advanceTimersByTimeAsync(0)
+        // Witness: the acknowledgement edit has started and is held open.
+        expect(finalEdits(editMessage)).toContain(ack)
+
+        getTaskResult.mockResolvedValue(PENDING)
+        stale.resolve(waitingApproval)
+        await vi.advanceTimersByTimeAsync(0)
+        ackGate.resolve()
+        await decision
+
+        expect(promptEdits(editMessage)).toBe(1)
+        expect(entriesFor(reader, 'slack-task-1')).toHaveLength(0)
+        expect(dropLogCalls(dropLog)).toBe(1)
+        // The loop cannot issue a read while the flight is open: this one shows it returned.
+        const calls = getTaskResult.mock.calls.length
+        await vi.advanceTimersByTimeAsync(2_000)
+        expect(getTaskResult.mock.calls.length).toBe(calls + 1)
+      } finally {
+        dropLog.mockRestore()
+      }
+    }
+  )
+
+  type StaleRead = ReturnType<typeof deferred<MessageResponse>>
+
+  it.each([
+    ['f', (stale: StaleRead) => stale.resolve(waitingApproval)],
+    ['f′1', (stale: StaleRead) => stale.resolve(PENDING)],
+    ['f′2', (stale: StaleRead) => stale.reject(new TaskResultHttpError(500, 'Host unavailable'))],
+  ])(
+    "T-X724-%s · onSuspended's read across /approve does not re-show the decided prompt (R855 e)",
+    async (_id, settle) => {
+      const dropLog = vi.spyOn(console, 'log').mockImplementation(() => undefined)
+      const errorLog = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+      try {
+        const { getTaskResult, editMessage, internals, msg, reader, streamOptions } =
+          await slackTaskWaitingOnUser({ suspendAtSetup: false })
+        await vi.advanceTimersByTimeAsync(2_000)
+        expect(promptEdits(editMessage)).toBe(1)
+        expect(entriesFor(reader, 'slack-task-1')).toHaveLength(1)
+
+        const stale = deferred<MessageResponse>()
+        getTaskResult.mockImplementationOnce(() => stale.promise)
+        const callsBefore = getTaskResult.mock.calls.length
+        const suspended = streamOptions.onSuspended({
+          taskId: 'slack-task-1',
+          requestId: 'req-1',
+          toolName: 'send_email',
+          displayName: 'Send email',
+        })
+        expect(getTaskResult.mock.calls.length).toBe(callsBefore + 1)
+
+        await internals.handleApprovalCommand(msg, '/approve')
+        getTaskResult.mockResolvedValue({
+          success: true,
+          status: 'completed',
+          response: 'Report sent',
+        })
+        settle(stale)
+        await suspended
+
+        expect(promptEdits(editMessage)).toBe(1)
+        expect(entriesFor(reader, 'slack-task-1')).toHaveLength(0)
+        expect(dropLogCalls(dropLog)).toBe(1)
+
+        await vi.advanceTimersByTimeAsync(2_000)
+        expect(finalEdits(editMessage)).toContain('Report sent')
+      } finally {
+        errorLog.mockRestore()
+        dropLog.mockRestore()
+      }
+    }
+  )
 })

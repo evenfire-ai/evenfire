@@ -447,6 +447,13 @@ export class TelegramAdapter implements ChannelAdapter {
   }
 
   private resetConnectionState(): void {
+    // Album items were already fetched from Telegram, so a dropped buffer is never
+    // redelivered. Flush every buffered album first, while botId/botUsernameLower
+    // still hold the identity the mention gate needs (same verdict as a timer flush).
+    // The flush only pushes into pendingMessages and makes no network call.
+    for (const key of [...this.pendingMediaGroups.keys()]) {
+      this.flushMediaGroup(key)
+    }
     this.bot = null
     this.botToken = null
     this.apiRoot = TELEGRAM_DEFAULT_API_ROOT
@@ -457,10 +464,6 @@ export class TelegramAdapter implements ChannelAdapter {
     this.defaultProviderTarget = null
     this.defaultProviderTargets = []
     this.recentCallbackActions.clear()
-    for (const entry of this.pendingMediaGroups.values()) {
-      clearTimeout(entry.timer)
-    }
-    this.pendingMediaGroups.clear()
   }
 
   private async waitForStartupStability(
