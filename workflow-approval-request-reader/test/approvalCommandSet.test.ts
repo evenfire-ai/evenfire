@@ -2,10 +2,17 @@ import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
 import { slackEventIsInlineApprovalCommand } from '../src/server.js'
 
-// The same list lives in channel-reader, with the verdict its recogniser gives each
-// text. Both recognisers must agree on every case.
+// The case list is channel-reader's own file, with the verdict its recogniser gives each
+// text; the reader keeps no copy, so a command channel-reader adds is checked here too.
+// Both recognisers must agree on every case.
 const cases = JSON.parse(
-  readFileSync(new URL('./fixtures/approval-command-cases.json', import.meta.url), 'utf8')
+  readFileSync(
+    new URL(
+      '../../channel-reader/src/__tests__/fixtures/approval-command-cases.json',
+      import.meta.url
+    ),
+    'utf8'
+  )
 ) as Array<{ text: string; isCommand: boolean }>
 
 const BOT_USER_ID = 'UBOTA'
