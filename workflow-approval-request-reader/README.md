@@ -43,10 +43,21 @@ parse → normalize → dispatch. Normalized payloads become one of:
   handed off to the per-host channel-reader.
 - **Slack message** — ordinary channel messages for the bot (mention-gated
   only when the target's `replyOnlyWhenMentioned` flag is set — default false —
-  and DMs bypass the gate; inline `/approve <target>` / `/deny <target>`
-  commands pass the mention gate)
+  and DMs bypass the gate; with the flag set, a channel message passes as an
+  `app_mention` event or when its text starts with a mention of the target's
+  own bot, the `botUserId` that control-api's verify-signature reads with Slack
+  `auth.test`; a leading mention of anyone else does not count)
   are handed off to `channel-reader-{host}:8099/internal/slack/handoff` with a
-  bearer handoff token. Slack `url_verification` challenges are echoed.
+  bearer handoff token. A typed approval command (`/approve`, `/approve always`,
+  `/deny`, their `\` forms, and `/approve <target>` / `/deny <target>`) is
+  recognised on the text left after every mention of the own bot is removed,
+  and is handed off as that command text in every conversation, whatever the
+  flag; the hand-off's `mentionedTargetBot` says whether the text mentioned the
+  own bot, and channel-reader answers a command without it with a notice
+  instead of a decision. A verify-signature response without `botUserId` is
+  refused with `502 slack_bot_user_id_missing`. Slack `url_verification`
+  challenges are echoed once verify-signature succeeds, which needs the bot
+  token and a working `auth.test`.
 
 Slack and Teams button decisions are acknowledged with `200` immediately and
 submitted in the background, once. The original message is updated when the
@@ -97,9 +108,11 @@ once; the reader does not send it again.
   binding is enforced again by control-api at transmission time.
 - **Abuse controls**: fixed-window in-memory rate limit (`429`, keyed per Slack
   target or per peer IP), 1 MB body cap (`413`), and a 10-minute provider-event
-  dedupe — applied to Slack enrollment events and Slack messages only; decision
-  callbacks (Telegram `callback_query`, Slack `block_actions`) are not deduped
-  by the reader. All three are in-memory and best-effort: they reset on restart, so
+  dedupe — applied to Slack enrollment events and messages, and to Teams
+  enrollment, message and file-consent events, keyed by the target and the
+  provider event id, so one event delivered to two targets is processed once at
+  each; decision callbacks (Telegram `callback_query`, Slack `block_actions`)
+  are not deduped by the reader. All three are in-memory and best-effort: they reset on restart, so
   downstream approval handling must stay idempotent and authorization-backed.
 - **Network**: NetworkPolicy restricts ingress on 8098 to `webhook-proxy` pods
   and the `ingress-nginx` namespace; dedicated egress policies cover mcp-host,

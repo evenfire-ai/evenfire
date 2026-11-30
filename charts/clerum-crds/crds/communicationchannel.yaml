@@ -208,8 +208,8 @@ spec:
                         type: boolean
                         description: >
                           If true, only process messages that include an app mention of this bot (<@USER_ID>).
-                          Non-approval messages are dropped until Slack auth.test returns a bot user_id.
-                          /approve and /deny are always accepted from allowed senders.
+                          Typed approval commands (/approve, /deny) always need a mention of this bot,
+                          whatever this flag says.
                 slackSettings:
                   type: object
                   description: >

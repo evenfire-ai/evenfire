@@ -267,7 +267,7 @@ export function CommunicationChannelProviderSetup({
       ) : activeProvider === 'slack' ? (
         <ProviderPanel
           provider="slack"
-          description="Install your Slack app in the workspace, then paste the Signing Secret and Bot User OAuth token. The workspace is detected when a user verifies a Slack conversation."
+          description="Install your Slack app in the workspace, then paste the Signing Secret and Bot User OAuth token."
           checked={draft.slackReplyOnlyWhenMentioned}
           disabled={saving}
           onCheckedChange={checked =>
@@ -640,7 +640,12 @@ function ProviderPanel({
               Replies inside a thread still require a mention: even in a thread the app started, a
               follow-up that does not mention the app is ignored.
             </p>
-          ) : null}
+          ) : (
+            <p className="cu-field__hint">
+              Slack apps that share a workspace must all reply only when mentioned. With this off,
+              saving is refused while another Slack channel&apos;s app is in the same workspace.
+            </p>
+          )}
           <Field
             htmlFor="slack-reply-location"
             label={

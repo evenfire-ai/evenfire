@@ -136,8 +136,12 @@ Do not go to Slack first. The manifest is here, and it needs nothing from Slack:
    `display_information.name`, and it is what users are told to message.
 4. Toggles:
    - **Only reply when mentioned** (on by default). In a channel the app then
-     only acts on `app_mention` events and messages that start with a mention.
-     DMs always work, and `/approve` and `/deny` are always accepted.
+     only acts on `app_mention` events and messages that start with a mention
+     of this app; a leading mention of another app or a person does not by
+     itself address this app. DMs always work. Approval commands must mention
+     the app either way: see [Approvals over Slack](#approvals-over-slack).
+     If another Slack channel's app is in the same workspace, this must stay
+     on: see [Several Slack apps in one workspace](#several-slack-apps-in-one-workspace).
    - **Reply in threads**: replies go in a thread on the triggering message.
 5. **The Slack App Manifest appears.** Copy it, follow the link to Slack, and
    build the app from it — **Create New App** → **From an app manifest** → pick
@@ -158,6 +162,39 @@ Finally, invite the app to the channel you want it in (`/invite @YourApp`).
 not by hand — which is why an unlinked sender gets the notice described in
 [Confirm your Slack identity](#confirm-your-slack-identity) rather than silence.
 
+### Several Slack apps in one workspace
+
+Slack delivers every message in a channel to every app in that channel, so an
+app that replies to all messages also answers messages meant for another app.
+When two or more Slack channels, in any namespace, have apps in the same Slack
+workspace, every one of them must have **Only reply when mentioned** on. The
+workspace is the `team_id` that Slack's `auth.test` returns for each channel's
+bot token, not `slackSettings.workspaceId`.
+
+control-api checks this when a channel is created and when its settings are
+saved, and refuses a save that would break it. Nothing is written:
+
+```text
+409 { "error": "slack_shared_workspace_requires_mentions", "message": "…", "channels": […] }
+```
+
+The `message`, which the Control UI shows under the form, names the conflicting
+channels. The check is strict: while a channel in the workspace replies to all
+messages next to another app, every save in that workspace is refused and names
+it, until that channel is switched to **Only reply when mentioned**. That
+channel itself can only be saved with the option on.
+
+A save is also refused when control-api cannot read a workspace it needs: `409
+slack_bot_token_missing` or `502 slack_auth_test_failed` for the saved channel's
+own bot token, and `slack_peer_workspace_unreadable` with `channel` naming
+another channel (`409` when that channel has no bot token, `502` when Slack
+refuses it). An unreadable workspace is never treated as a different one.
+
+A change of credentials alone is not checked: a new bot token saved on a channel
+is accepted even when it moves the channel into a workspace where the rule
+breaks. control-api logs an error for every channel that breaks the rule each
+time it starts, and the next settings save in that workspace is refused.
+
 ### If you are pasting a Request URL by hand
 
 You should not have to. The manifest carries both Request URLs, and an app built
@@ -168,8 +205,14 @@ The **Slack Request URL** is on the channel's edit page. It goes in **two**
 places in Slack, each with its own Save button: **Event Subscriptions** and
 **Interactivity & Shortcuts**. Setting only the first is the classic failure —
 messages work, approval buttons are dead, and nothing appears in the logs.
-Slack's `url_verification` handshake is answered for you, so a reachable URL
-verifies on its own.
+Slack's `url_verification` handshake is answered for you once the channel is
+complete: the reader has control-api verify every Slack request, the handshake
+included, and control-api then reads the app's bot user with Slack's
+`auth.test`. A reachable URL therefore verifies on its own only when the
+channel's Secret holds the bot token and `auth.test` accepts it. Otherwise the
+handshake is answered `409 slack_bot_token_missing` or
+`502 slack_auth_test_failed`, and Slack reports that the URL did not respond
+with the challenge.
 
 The URL is per channel, and the page renders the URL of whichever channel you
 are looking at. Copying from the wrong channel's page is the single easiest
@@ -322,9 +365,10 @@ posts the reply back with the bot token.
 **Threads are not exempt from the mention rule.** With **Reply in threads** on,
 the agent answers inside a thread, but a reply you write in that thread still
 needs a mention while **Only reply when mentioned** is set. The gate
-(`workflow-approval-request-reader/src/server.ts:307-319`) accepts only
-`app_mention` events, messages whose text starts with a mention, and
-`/approve` / `/deny`. Thread identity is used to decide where to post a reply,
+(`slackCanUseEvent` in `workflow-approval-request-reader/src/server.ts`) accepts
+only `app_mention` events, messages whose text starts with a mention of this
+app, and typed approval commands, which then still need the mention (see
+[Typed approval commands](#typed-approval-commands)). Thread identity is used to decide where to post a reply,
 never whether to accept one. If threaded back-and-forth without tagging is what
 you want, turn **Only reply when mentioned** off, and accept that the agent then
 sees every message in that conversation. DMs never need a mention either way.
@@ -373,7 +417,8 @@ matches it with `TOOL_APPROVAL_ACTION_RE` in `channel-reader/src/main.ts`.
 `workflow-approval-request-reader` treats a Slack click as a tool approval only
 when its value passes `isToolApprovalActionValue` (`src/toolApprovalAction.ts`,
 called from `slackToolApprovalActionIdentity` in `decisionHandler.ts`). Typing `/approve`,
-`/approve always`, or `/deny` works too. A denial re-ask, a forced cron card, a
+`/approve always`, or `/deny` works too, in a message that mentions the app
+(see [Typed approval commands](#typed-approval-commands)). A denial re-ask, a forced cron card, a
 guardrail ask, a live-tool card, and an OAuth connect card cannot store a
 grant. Their Host payload
 sets `alwaysApproveAllowed` to false, the **Always approve** button is left
@@ -398,6 +443,28 @@ Three properties of that token that produce confusing failures:
 Slack is enabled as an approval medium by default
 (`WORKFLOW_APPROVAL_READER_ENABLED_MEDIA` is `telegram,slack,teams`). See
 [Configure approvals](configure-approvals.md).
+
+### Typed approval commands
+
+A typed approval command counts only when the message mentions this app,
+anywhere in it. Start the message with the mention, as in `@YourApp /approve`
+or `@YourApp /deny`, so that Slack does not take it for a slash command, as
+it does with `/verify`. This holds in channels and in DMs, whatever **Only
+reply when mentioned** says. The commands are `/approve`, `/approve always`, `/deny`, the
+same three with a backslash (`\approve`, `\approve always`, `\deny`), and
+`/approve <workflow>` / `/deny <workflow>`. Case and extra spaces do not matter.
+Once the mentions of this app are removed, the message must hold nothing but
+the command: a mention of another app or of a person makes it an ordinary
+message, not a command.
+
+Without the mention, even in a DM, the app approves or denies nothing and
+replies to a confirmed sender:
+
+> Approval commands must mention this bot. Send it again starting with a mention of me, for example: @bot /approve
+
+Every app in the channel receives the message, so when several apps share it,
+a command without a mention gets that reply from each app the sender has
+confirmed, and no app acts on a command meant for another one.
 
 ### An unanswered approval stalls that conversation
 
@@ -454,6 +521,9 @@ decodes to the channel that was hit, which is how you catch a wrong Request URL.
 | ------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Slack: "didn't respond with the challenge value" | Read the reader log. The `targetId` tells you which channel Slack actually hit, and the status tells you why it failed                                                                 |
 | `409 slack_signing_secret_missing`               | The URL points at a channel whose Secret has no `slack-signing-secret`, almost always the wrong channel's Request URL                                                                  |
+| `409 slack_bot_token_missing` | The channel's Secret has no `slack-bot-token`. Every Slack request to the channel is refused, the `url_verification` handshake and button clicks included, until the Bot User OAuth token is saved on the channel |
+| `502 slack_auth_test_failed` | Slack's `auth.test` refused the bot token or did not answer within 3 seconds. `providerError` says which: Slack's own error (for example `invalid_auth`), `http_<status>`, `timeout`, or `missing_user_id`. Re-copy the Bot User OAuth token; a reinstall can issue a new one |
+| `502 slack_bot_user_id_missing` | The reader runs a newer release than control-api, whose verify response lacks the bot user id. Seen only while control-api is rolled back across this change and before the reader follows; deploy both at the same release |
 | `401 invalid_provider_signature`                 | Right channel, wrong secret. Re-copy the Signing Secret from **Basic Information**, not the Client Secret                                                                              |
 | `404` / `400 invalid_target_id`                  | Malformed or truncated URL, usually a partial paste                                                                                                                                    |
 | Retrying in Slack changes nothing                | Retry re-sends to the stored URL. Clear the field and paste the new one                                                                                                                |
