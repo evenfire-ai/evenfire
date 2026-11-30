@@ -2702,5 +2702,29 @@
   {
     "suite": "rules.test.ts",
     "fullName": "evaluateDerivedFileReads (file_read rules over another tool’s reads) a rule matches every file only through a shape that holds for any path"
+  },
+  {
+    "suite": "approvedNullArguments.integration.test.ts",
+    "fullName": "resuming an approval whose arguments are null ends at the validation refusal, with the progress reporter registered"
+  },
+  {
+    "suite": "toolUseLoop.test.ts",
+    "fullName": "extractInputPreview returns undefined, without throwing, when the arguments are null"
+  },
+  {
+    "suite": "toolUseLoop.test.ts",
+    "fullName": "extractInputPreview returns undefined, without throwing, when the arguments are an array"
+  },
+  {
+    "suite": "toolUseLoop.test.ts",
+    "fullName": "extractInputPreview returns undefined, without throwing, when the arguments are a string"
+  },
+  {
+    "suite": "rules.test.ts",
+    "fullName": "evaluateDerivedFileReads (file_read rules over another tool’s reads) an ask or deny rule on the whole arguments applies to subtree and whole-workspace reads"
+  },
+  {
+    "suite": "rules.test.ts",
+    "fullName": "evaluateDerivedFileReads (file_read rules over another tool’s reads) a url rule on the path applies to a subtree whose files parse as URLs"
   }
 ]
