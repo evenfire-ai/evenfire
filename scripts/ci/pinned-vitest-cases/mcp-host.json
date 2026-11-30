@@ -2726,5 +2726,9 @@
   {
     "suite": "rules.test.ts",
     "fullName": "evaluateDerivedFileReads (file_read rules over another tool’s reads) a url rule on the path applies to a subtree whose files parse as URLs"
+  },
+  {
+    "suite": "admitToolCall.arguments.test.ts",
+    "fullName": "approvedToolResultTransform with arguments that are not a JSON object resolves the identity without reading fields of them"
   }
 ]
