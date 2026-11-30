@@ -62,7 +62,7 @@ Channel users — people talking to an agent over Telegram, Slack, or email —
 never touch any of these UIs. Their messages reach the platform through
 `channel-reader`, and when a tool call needs a human decision, the approval
 arrives right in that same conversation: a reply command (`/approve` /
-`/deny`) on any channel, plus inline Approve/Deny buttons on Telegram and
+`/deny`) on any channel (on Slack the command must mention the bot), plus inline Approve/Deny buttons on Telegram and
 Slack. See [Configure approvals](../how-to/configure-approvals.md).
 
 ## Next
