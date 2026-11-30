@@ -26,6 +26,7 @@ import {
   type ShellCardDescriptor,
   TaskResultHttpError,
 } from './rpcClient'
+import { TASK_NO_LONGER_AVAILABLE_TEXT } from './sendErrorText'
 import { type TraceContextV1, mintChannelTraceContext } from './traceContext'
 import {
   Attachment,
@@ -2877,6 +2878,91 @@ export class ChannelReader {
         )
       }
 
+      // Renders one task-result answer. `readEpoch` is `approvalDecisionEpoch` as
+      // captured before the read that produced `result` was issued (R855).
+      // Returns true once the task has a final outcome.
+      const deliverTaskOutcome = async (
+        result: MessageResponse,
+        readEpoch: number
+      ): Promise<boolean> => {
+        if (result.status === 'waiting_approval' && result.approval) {
+          await deliverApprovalPrompt({
+            requestId: result.approval.requestId,
+            userId: result.approval.userId,
+            notification: result.approval.notification,
+            notificationRendered: Boolean(result.approval.notification),
+            shellCard: readShellCard(result.approval.shellCard),
+            ...lastingGrantState(result.approval),
+            readEpoch,
+          })
+          return false
+        }
+        if (result.status === 'pending' || result.status === 'waiting_approval') {
+          return false
+        }
+        if (result.status === 'cancelled') {
+          // Read once on entry: a caller that already delivered a final outcome
+          // (for example the stream's `cancelled` terminal) is not edited over.
+          const wasFinal = finalDelivered
+          acceptProgressUpdates = false
+          finalDelivered = true
+          stopResultPollingFallback()
+          this.clearPendingApprovalForTask(msg, taskId)
+          stream.close()
+          if (!wasFinal) await editStatus('Request cancelled.')
+          return true
+        }
+        if (result.success === false && !result.error) {
+          acceptProgressUpdates = false
+          finalDelivered = true
+          stopResultPollingFallback()
+          this.clearPendingApprovalForTask(msg, taskId)
+          return true
+        }
+        acceptProgressUpdates = false
+
+        if (result.success && result.response) {
+          const finalText = formatFinalMessage(stream.steps, result.response)
+          try {
+            await editStatus(finalText, true)
+          } catch {
+            await adapter.sendMessage(responseChannelId, finalText, this.replyTargetMessageId(msg))
+          }
+          finalDelivered = true
+          this.clearPendingApprovalForTask(msg, taskId)
+          console.log(`[Main] Final result delivered for task ${taskId} via ${msg.channelType}`)
+          if (result.attachments && result.attachments.length > 0) {
+            await adapter.sendMessage(
+              responseChannelId,
+              '',
+              this.replyTargetMessageId(msg),
+              result.attachments
+            )
+          }
+        } else if (result.error) {
+          const errorText = `Error: ${result.error.message ?? 'Unknown error'}`
+          try {
+            await editStatus(errorText, true)
+          } catch {
+            await adapter.sendMessage(responseChannelId, errorText, this.replyTargetMessageId(msg))
+          }
+          finalDelivered = true
+          this.clearPendingApprovalForTask(msg, taskId)
+          console.log(`[Main] Final error delivered for task ${taskId} via ${msg.channelType}`)
+        } else {
+          const finalText = formatFinalMessage(stream.steps, 'Done.')
+          try {
+            await editStatus(finalText, true)
+          } catch {
+            await adapter.sendMessage(responseChannelId, finalText, this.replyTargetMessageId(msg))
+          }
+          finalDelivered = true
+          this.clearPendingApprovalForTask(msg, taskId)
+          console.log(`[Main] Final result delivered for task ${taskId} via ${msg.channelType}`)
+        }
+        return true
+      }
+
       const deliverFinalResult = async (): Promise<boolean> => {
         if (finalDelivered) return true
         if (finalDeliveryInFlight) return finalDeliveryInFlight
@@ -2885,82 +2971,7 @@ export class ChannelReader {
           // Captured before the read is issued (R855).
           const readEpoch = approvalDecisionEpoch
           const result = await this.rpcClient.getTaskResult(taskId, msg)
-          if (result.status === 'waiting_approval' && result.approval) {
-            await deliverApprovalPrompt({
-              requestId: result.approval.requestId,
-              userId: result.approval.userId,
-              notification: result.approval.notification,
-              notificationRendered: Boolean(result.approval.notification),
-              shellCard: readShellCard(result.approval.shellCard),
-              ...lastingGrantState(result.approval),
-              readEpoch,
-            })
-            return false
-          }
-          if (result.status === 'pending' || result.status === 'waiting_approval') {
-            return false
-          }
-          if (result.status === 'cancelled' || (result.success === false && !result.error)) {
-            acceptProgressUpdates = false
-            finalDelivered = true
-            stopResultPollingFallback()
-            this.clearPendingApprovalForTask(msg, taskId)
-            return true
-          }
-          acceptProgressUpdates = false
-
-          if (result.success && result.response) {
-            const finalText = formatFinalMessage(stream.steps, result.response)
-            try {
-              await editStatus(finalText, true)
-            } catch {
-              await adapter.sendMessage(
-                responseChannelId,
-                finalText,
-                this.replyTargetMessageId(msg)
-              )
-            }
-            finalDelivered = true
-            this.clearPendingApprovalForTask(msg, taskId)
-            console.log(`[Main] Final result delivered for task ${taskId} via ${msg.channelType}`)
-            if (result.attachments && result.attachments.length > 0) {
-              await adapter.sendMessage(
-                responseChannelId,
-                '',
-                this.replyTargetMessageId(msg),
-                result.attachments
-              )
-            }
-          } else if (result.error) {
-            const errorText = `Error: ${result.error.message ?? 'Unknown error'}`
-            try {
-              await editStatus(errorText, true)
-            } catch {
-              await adapter.sendMessage(
-                responseChannelId,
-                errorText,
-                this.replyTargetMessageId(msg)
-              )
-            }
-            finalDelivered = true
-            this.clearPendingApprovalForTask(msg, taskId)
-            console.log(`[Main] Final error delivered for task ${taskId} via ${msg.channelType}`)
-          } else {
-            const finalText = formatFinalMessage(stream.steps, 'Done.')
-            try {
-              await editStatus(finalText, true)
-            } catch {
-              await adapter.sendMessage(
-                responseChannelId,
-                finalText,
-                this.replyTargetMessageId(msg)
-              )
-            }
-            finalDelivered = true
-            this.clearPendingApprovalForTask(msg, taskId)
-            console.log(`[Main] Final result delivered for task ${taskId} via ${msg.channelType}`)
-          }
-          return true
+          return deliverTaskOutcome(result, readEpoch)
         })()
 
         try {
@@ -2973,12 +2984,17 @@ export class ChannelReader {
       const isRevokedOrMissingTaskError = (err: unknown): boolean =>
         err instanceof TaskResultHttpError && (err.status === 403 || err.status === 404)
 
-      const abortRevokedTask = (): void => {
+      // HTTP 403/404 on a result read: the task is gone or no longer readable by
+      // this caller. The bubble gets a final text that names no cause, unless a
+      // final outcome was already delivered.
+      const abortRevokedTask = async (): Promise<void> => {
+        const wasFinal = finalDelivered
         acceptProgressUpdates = false
         finalDelivered = true
         stopResultPollingFallback()
         this.clearPendingApprovalForTask(msg, taskId)
         stream.close()
+        if (!wasFinal) await editStatus(TASK_NO_LONGER_AVAILABLE_TEXT)
         resolveOnce()
       }
 
@@ -3020,7 +3036,7 @@ export class ChannelReader {
               }
             } catch (err) {
               if (isRevokedOrMissingTaskError(err)) {
-                abortRevokedTask()
+                await abortRevokedTask()
                 return
               }
               console.error(`[Main] result polling fallback failed for task ${taskId}:`, err)
@@ -3048,9 +3064,10 @@ export class ChannelReader {
           }
           // Approval needed. Fetch the server-formatted notification once.
           // If getTaskResult reports `success === false` (e.g. approval_identity_revoked
-          // or approval_identity_mismatch), any terminal status (completed/failed/cancelled),
-          // or HTTP 403/404 (`TaskResultHttpError`), abort immediately without disclosing
-          // suspended.toolName or populating pendingApprovals (R84 / BR-01).
+          // or approval_identity_mismatch) or any terminal status (completed/failed/cancelled),
+          // render that answer instead of the prompt. Only HTTP 403/404 (`TaskResultHttpError`)
+          // aborts, with the no-longer-available text. Neither shows suspended.toolName
+          // or populates pendingApprovals (R84 / BR-01).
           // Preserve fallback prompt delivery ONLY for `{ success: true, status: 'pending' }`
           // micro-races or transient network/5xx errors while `!finalDelivered`.
           let notification =
@@ -3064,6 +3081,8 @@ export class ChannelReader {
           let grantState: { alwaysApproveAllowed?: false } = {}
           let shellCard = readShellCard(suspended.shellCard)
           let abortWithoutPrompt = false
+          // A final answer read here is rendered below instead of the prompt.
+          let heldOutcome: MessageResponse | null = null
           // Captured before the read is issued; the fallback render uses it too (R855).
           const readEpoch = approvalDecisionEpoch
           try {
@@ -3079,7 +3098,7 @@ export class ChannelReader {
               result.status === 'failed' ||
               result.status === 'cancelled'
             ) {
-              abortWithoutPrompt = true
+              heldOutcome = result
             } else if (
               result.success &&
               result.status === 'waiting_approval' &&
@@ -3108,7 +3127,23 @@ export class ChannelReader {
             return
           }
           if (abortWithoutPrompt) {
-            abortRevokedTask()
+            await abortRevokedTask()
+            return
+          }
+          if (heldOutcome) {
+            // Close before the render so the progress reader cannot call
+            // onError while it runs.
+            stopResultPollingFallback()
+            stream.close()
+            try {
+              await deliverTaskOutcome(heldOutcome, readEpoch)
+            } catch (err) {
+              console.error(
+                `[Main] Failed to deliver the result read at approval time for task ${taskId}:`,
+                err
+              )
+            }
+            resolveOnce()
             return
           }
           await deliverApprovalPrompt({
@@ -3152,7 +3187,7 @@ export class ChannelReader {
               }
             } catch (err) {
               if (isRevokedOrMissingTaskError(err)) {
-                abortRevokedTask()
+                await abortRevokedTask()
                 return
               }
               console.error(`[Main] terminal(completed) result fetch failed:`, err)
@@ -3191,7 +3226,7 @@ export class ChannelReader {
               }
             } catch (err) {
               if (isRevokedOrMissingTaskError(err)) {
-                abortRevokedTask()
+                await abortRevokedTask()
                 return
               }
               console.error(

@@ -1137,7 +1137,7 @@ describe('ChannelReader inbound concurrency, auth ordering, retries & revocation
     expect(rpc.authorizeProviderMessage).toHaveBeenCalledTimes(3)
   })
 
-  it('S84 · aborts_onSuspended_without_fallback_prompt_when_task_result_revoked', async () => {
+  it('S84 · renders_the_revoked_task_result_at_onSuspended_without_fallback_prompt', async () => {
     const runCase = async (
       taskId: string,
       taskResult: Awaited<
@@ -1194,10 +1194,12 @@ describe('ChannelReader inbound concurrency, auth ordering, retries & revocation
         editCalls: vi.mocked(adapter.editMessage).mock.calls,
         pendingSize: pendingApprovals.size,
         streamClosed: stream.close.mock.calls.length,
+        fetches: vi.mocked(rpc.getTaskResult).mock.calls.length,
       }
     }
 
-    // Case A: approval_identity_revoked -> aborts, closes stream, 0 prompt edits, 0 pendingApprovals
+    // D22-T3 (a). Case A: approval_identity_revoked -> the Host's error is rendered once,
+    // the stream is closed, no prompt, 0 pendingApprovals. Witness: one read.
     const caseA = await runCase('t-revoked', {
       success: false,
       status: 'completed',
@@ -1208,11 +1210,13 @@ describe('ChannelReader inbound concurrency, auth ordering, retries & revocation
         provider: 'mcp-host',
       },
     })
-    expect(caseA.editCalls).toHaveLength(0)
+    expect(caseA.fetches).toBe(1)
+    expect(caseA.editCalls).toHaveLength(1)
+    expect(caseA.editCalls[0]?.[2]).toBe('Error: Revoked')
     expect(caseA.pendingSize).toBe(0)
     expect(caseA.streamClosed).toBe(1)
 
-    // Case B: approval_identity_mismatch -> aborts, closes stream, 0 prompt edits, 0 pendingApprovals
+    // Case B: approval_identity_mismatch -> the same, with the mismatch error.
     const caseB = await runCase('t-mismatch', {
       success: false,
       error: {
@@ -1222,7 +1226,9 @@ describe('ChannelReader inbound concurrency, auth ordering, retries & revocation
         provider: 'mcp-host',
       },
     })
-    expect(caseB.editCalls).toHaveLength(0)
+    expect(caseB.fetches).toBe(1)
+    expect(caseB.editCalls).toHaveLength(1)
+    expect(caseB.editCalls[0]?.[2]).toBe('Error: Mismatch')
     expect(caseB.pendingSize).toBe(0)
     expect(caseB.streamClosed).toBe(1)
 
