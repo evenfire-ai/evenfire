@@ -2658,5 +2658,45 @@
   {
     "suite": "admitToolCall.arguments.test.ts",
     "fullName": "executeSingleTool with arguments that are not a JSON object an object still reaches the tool"
+  },
+  {
+    "suite": "derivedFileReads.test.ts",
+    "fullName": "guardrail file_read rules over a native tool’s declared reads an ask from the call’s own rule keeps the plain card text"
+  },
+  {
+    "suite": "derivedFileReads.test.ts",
+    "fullName": "guardrail file_read rules over a native tool’s declared reads a derived unmatched ask is reported with the source current, as file_read reports it"
+  },
+  {
+    "suite": "jsonTransform.test.ts",
+    "fullName": "JsonTransformTool with input a null or non-string input with no file is refused, where the old tool parsed its text"
+  },
+  {
+    "suite": "jsonTransform.test.ts",
+    "fullName": "JsonTransformTool with file allocates a read buffer sized to the file, not to the 5 MiB cap"
+  },
+  {
+    "suite": "jsonTransform.test.ts",
+    "fullName": "JsonTransformTool with file a file that starts with a UTF-8 byte order mark is read; an input keeps its old result"
+  },
+  {
+    "suite": "jsonTransform.test.ts",
+    "fullName": "JsonTransformTool with file a file that grew after its size check is read whole up to 5 MiB, and refused past it"
+  },
+  {
+    "suite": "rules.test.ts",
+    "fullName": "evaluateDerivedFileReads (file_read rules over another tool’s reads) a whole-workspace read takes the unmatched ask unless a rule matches every file"
+  },
+  {
+    "suite": "rules.test.ts",
+    "fullName": "evaluateDerivedFileReads (file_read rules over another tool’s reads) a subtree read takes the unmatched ask unless a rule matches every file inside it"
+  },
+  {
+    "suite": "rules.test.ts",
+    "fullName": "evaluateDerivedFileReads (file_read rules over another tool’s reads) a subtree at the workspace root is read as the whole workspace"
+  },
+  {
+    "suite": "toolLaneAdapter.test.ts",
+    "fullName": "derivedFileReadDecision reports the unmatched default with the source file_read itself reports"
   }
 ]
