@@ -38,6 +38,10 @@ FAKE_APPS_SECRET=fake-slack-provider-apps
 LANE_CHANNELS="lane-slack-a lane-slack-b"
 SLACK_ROOT_ENV=WORKFLOW_APPROVAL_SLACK_API_ROOT
 ROLLOUT_TIMEOUT=120s
+# The exit trap must finish inside T2's 300-second kill grace: two channel
+# deletes (30 s each), two rollouts and the revision wait stay under 270 s.
+CLEANUP_ROLLOUT_TIMEOUT=90s
+CLEANUP_REVISION_SECONDS=30
 HANDOFF_READY_SECONDS=120
 LOG_WAIT_SECONDS=90
 LOG_SETTLE_SECONDS=10
@@ -138,6 +142,7 @@ READER_ORIGIN="http://${READER_SERVICE}.${CHANNELS_NS}.svc.cluster.local:${READE
 CREATED_OBJECTS=false
 CREATED_MANIFESTS=false
 CONTROL_API_PATCHED=false
+LANE_REVISION=''
 
 control_api_slack_root() {
   kctl -n "$CONTROL_PLANE_NS" get deployment "$CONTROL_API" \
@@ -159,7 +164,7 @@ cleanup() {
   fi
   if [ "$CONTROL_API_PATCHED" = true ]; then
     kctl -n "$CONTROL_PLANE_NS" set env "deployment/$CONTROL_API" -c "$CONTROL_API" "${SLACK_ROOT_ENV}-" || failed=1
-    kctl -n "$CONTROL_PLANE_NS" rollout status "deployment/$CONTROL_API" --timeout="$ROLLOUT_TIMEOUT" || failed=1
+    kctl -n "$CONTROL_PLANE_NS" rollout status "deployment/$CONTROL_API" --timeout="$CLEANUP_ROLLOUT_TIMEOUT" || failed=1
     if ! restored_root="$(control_api_slack_root)" || [ -n "$restored_root" ]; then
       echo "cleanup: cannot confirm that $SLACK_ROOT_ENV was removed from $CONTROL_API" >&2
       failed=1
@@ -170,7 +175,27 @@ cleanup() {
     kctl -n "$CHANNELS_NS" delete configmap "$FAKE" --ignore-not-found || failed=1
   fi
   if [ "$CREATED_OBJECTS" = true ]; then
-    kctl -n "$CHANNELS_NS" rollout status "deployment/$CHANNEL_READER" --timeout="$ROLLOUT_TIMEOUT" || failed=1
+    # HCC patches channel-reader's credentials revision asynchronously after the
+    # channels are deleted; wait for that patch before waiting for the rollout,
+    # or the rollout check can pass on the lane's own revision.
+    if [ -n "$LANE_REVISION" ]; then
+      local waited=0 current
+      while :; do
+        current="$(kctl -n "$CHANNELS_NS" get deployment "$CHANNEL_READER" -o jsonpath='{.spec.template.metadata.annotations.clerum\.io/credentials-revision}')" || {
+          failed=1
+          break
+        }
+        [ "$current" != "$LANE_REVISION" ] && break
+        if [ "$waited" -ge "$CLEANUP_REVISION_SECONDS" ]; then
+          echo "cleanup: $CHANNEL_READER still carries the lane's credentials revision" >&2
+          failed=1
+          break
+        fi
+        sleep 3
+        waited=$((waited + 3))
+      done
+    fi
+    kctl -n "$CHANNELS_NS" rollout status "deployment/$CHANNEL_READER" --timeout="$CLEANUP_ROLLOUT_TIMEOUT" || failed=1
   fi
   if [ "$failed" -ne 0 ]; then
     echo 'FAIL: cleanup did not restore the profile; inspect it before the next run' >&2
@@ -199,7 +224,7 @@ revision_before="$(kctl -n "$CHANNELS_NS" get deployment "$CHANNEL_READER" -o js
 fake_image="$(awk '$1 == "image:" { print $2; exit }' "$LANE_DIR/manifests.yaml")"
 [ -n "$fake_image" ] || die 'manifests.yaml names no image'
 running_images="$(kctl get pods -A -o jsonpath='{range .items[*]}{range .spec.containers[*]}{.image}{"\n"}{end}{end}')"
-printf '%s\n' "$running_images" | grep -Fqx "$fake_image" ||
+printf '%s\n' "$running_images" | grep -Fx "$fake_image" >/dev/null ||
   die "no pod in the cluster runs $fake_image; the lane does not pull new images"
 ok "preconditions hold on $KUBECONTEXT"
 
@@ -231,9 +256,13 @@ while [ "$elapsed" -lt "$HANDOFF_READY_SECONDS" ]; do
   if kctl -n "$CHANNELS_NS" rollout status "deployment/$CHANNEL_READER" --timeout=10s >/dev/null 2>&1; then
     pod="$(ready_pod_name "$CHANNELS_NS" "$CHANNEL_READER_SELECTOR" || true)"
     revision="$(kctl -n "$CHANNELS_NS" get deployment "$CHANNEL_READER" -o jsonpath='{.spec.template.metadata.annotations.clerum\.io/credentials-revision}')"
-    if [ -n "$pod" ] && [ -n "$revision" ] && [ "$revision" != "$revision_before" ] &&
+    if [ -n "$revision" ] && [ "$revision" != "$revision_before" ]; then
+      LANE_REVISION="$revision"
+    fi
+    # grep reads the whole log (no -q), so pipefail never sees a SIGPIPE writer.
+    if [ -n "$pod" ] && [ -n "$LANE_REVISION" ] && [ "$revision" = "$LANE_REVISION" ] &&
       [ "$(kctl -n "$CHANNELS_NS" get pod "$pod" -o jsonpath='{.metadata.annotations.clerum\.io/credentials-revision}')" = "$revision" ] &&
-      kctl -n "$CHANNELS_NS" logs "$pod" | grep -q 'Channel-reader handoff server listening'; then
+      kctl -n "$CHANNELS_NS" logs "$pod" | grep 'Channel-reader handoff server listening' >/dev/null; then
       channel_reader_pod="$pod"
       break
     fi
@@ -270,7 +299,7 @@ sleep "$LOG_SETTLE_SECONDS"
 collect_logs || die "cannot read $CHANNEL_READER logs"
 kctl -n "$CHANNELS_NS" logs "$fake_pod" -c server >"$RUN_DIR/fake-slack-provider.log" ||
   die "cannot read $FAKE logs"
-kctl -n "$CHANNELS_NS" logs -l "app.kubernetes.io/name=$READER_SERVICE" --since-time="$window_start" \
+kctl -n "$CHANNELS_NS" logs -l "app.kubernetes.io/name=$READER_SERVICE" --tail=-1 --since-time="$window_start" \
   >"$RUN_DIR/reader.log" || die "cannot read $READER_SERVICE logs"
 
 pod_after="$(ready_pod_name "$CHANNELS_NS" "$CHANNEL_READER_SELECTOR" || true)"
