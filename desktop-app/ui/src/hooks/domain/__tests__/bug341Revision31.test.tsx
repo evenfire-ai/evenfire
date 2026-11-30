@@ -18,31 +18,61 @@ import { installMockClerum, uninstallMockClerum } from './__fixtures__/mockCleru
 const trace = vi.hoisted(() => ({ active: false, enqueues: 0, discarded: 0, settled: 0 }))
 vi.mock('react', async load => {
   const real = await load<typeof React>()
+  const { readFileSync } = await import('node:fs')
+  const { resolve } = await import('node:path')
+  const source = readFileSync(
+    resolve(process.cwd(), 'ui/src/hooks/domain/useChatListController.ts'),
+    'utf8'
+  )
+  const lineOf = (anchor: string, sectionStart = 0, sectionEnd = source.length) => {
+    const section = source.slice(sectionStart, sectionEnd)
+    const matches = [...section.matchAll(new RegExp(anchor, 'g'))]
+    if (matches.length !== 1)
+      throw new Error(
+        `Expected one BUG-341 instrumentation anchor (${anchor}); found ${matches.length}`
+      )
+    return source.slice(0, sectionStart + matches[0].index!).split('\n').length
+  }
+  const enqueueStart = source.indexOf('const enqueueLatestPublication = useCallback(')
+  const settleStart = source.indexOf('window.asyncSettled = true')
+  if (enqueueStart < 0 || settleStart < 0)
+    throw new Error('Missing BUG-341 publication instrumentation scope')
+  const stateLines = (
+    process.env.BUG341_STATE_LINES ??
+    [
+      lineOf('const \\[latestChatState, setLatestChatState\\] = useState'),
+      lineOf('const \\[latestChatSessionsLoading, setLatestChatSessionsLoading\\] = useState'),
+    ].join(',')
+  ).split(',')
+  const settleLine =
+    process.env.BUG341_SETTLE_LINE ??
+    String(
+      lineOf(
+        'setLatestChatSessionsLoading\\(false\\)',
+        settleStart - 200,
+        Math.min(source.length, settleStart + 300)
+      )
+    )
+  const enqueueEnd = source.indexOf('  const cleanupLatestAcknowledgment', enqueueStart)
+  if (enqueueEnd < 0) throw new Error('Missing BUG-341 enqueue callback boundary')
+  const catalogLine =
+    process.env.BUG341_CATALOG_LINE ??
+    String(lineOf('setLatestChatState\\(previous => \\{', enqueueStart, enqueueEnd))
   const wrapped = new WeakMap()
   return {
     ...real,
     useState(initial: unknown) {
       const [value, dispatch] = real.useState(initial)
       const loc = new Error().stack?.split('\n')[2] ?? ''
-      const sites = (process.env.BUG341_STATE_LINES ?? '430,437').split(',')
+      const sites = stateLines
       if (!sites.some(n => loc.includes('useChatListController.ts:' + n + ':')))
         return [value, dispatch]
       if (!wrapped.has(dispatch))
         wrapped.set(dispatch, (action: any) => {
           const caller = new Error().stack?.split('\n')[2] ?? ''
-          if (
-            trace.active &&
-            caller.includes(
-              'useChatListController.ts:' + (process.env.BUG341_SETTLE_LINE ?? '2364') + ':'
-            )
-          )
+          if (trace.active && caller.includes('useChatListController.ts:' + settleLine + ':'))
             trace.settled++
-          if (
-            !trace.active ||
-            !caller.includes(
-              'useChatListController.ts:' + (process.env.BUG341_CATALOG_LINE ?? '509') + ':'
-            )
-          )
+          if (!trace.active || !caller.includes('useChatListController.ts:' + catalogLine + ':'))
             return dispatch(action)
           trace.enqueues++
           return dispatch((previous: unknown) => {

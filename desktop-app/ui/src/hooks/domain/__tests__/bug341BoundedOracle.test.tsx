@@ -25,28 +25,63 @@ const commitTrace = vi.hoisted(() => ({
 }))
 vi.mock('react', async importOriginal => {
   const react = await importOriginal<typeof React>()
+  const { readFileSync } = await import('node:fs')
+  const { resolve } = await import('node:path')
+  const source = readFileSync(
+    resolve(process.cwd(), 'ui/src/hooks/domain/useChatListController.ts'),
+    'utf8'
+  )
+  const lineOf = (anchor: string, sectionStart = 0, sectionEnd = source.length) => {
+    const section = source.slice(sectionStart, sectionEnd)
+    const matches = [...section.matchAll(new RegExp(anchor, 'g'))]
+    if (matches.length !== 1)
+      throw new Error(
+        `Expected one BUG-341 instrumentation anchor (${anchor}); found ${matches.length}`
+      )
+    return source.slice(0, sectionStart + matches[0].index!).split('\n').length
+  }
+  const enqueueStart = source.indexOf('const enqueueLatestPublication = useCallback(')
+  const settleStart = source.indexOf('window.asyncSettled = true')
+  if (enqueueStart < 0 || settleStart < 0)
+    throw new Error('Missing BUG-341 publication instrumentation scope')
+  const stateLines = (
+    process.env.BUG341_STATE_LINES ??
+    [
+      lineOf('const \\[latestChatState, setLatestChatState\\] = useState'),
+      lineOf('const \\[latestChatSessionsLoading, setLatestChatSessionsLoading\\] = useState'),
+    ].join(',')
+  ).split(',')
+  const settleLine =
+    process.env.BUG341_SETTLE_LINE ??
+    String(
+      lineOf(
+        'setLatestChatSessionsLoading\\(false\\)',
+        settleStart - 200,
+        Math.min(source.length, settleStart + 300)
+      )
+    )
+  const enqueueEnd = source.indexOf('  const cleanupLatestAcknowledgment', enqueueStart)
+  if (enqueueEnd < 0) throw new Error('Missing BUG-341 enqueue callback boundary')
+  const catalogLine =
+    process.env.BUG341_CATALOG_LINE ??
+    String(lineOf('setLatestChatState\\(previous => \\{', enqueueStart, enqueueEnd))
   const writers = new WeakMap()
   return {
     ...react,
     useState(initial: unknown) {
       const [value, dispatch] = react.useState(initial)
       const location = new Error().stack?.split('\n')[2] ?? ''
-      const stateLines = (process.env.BUG341_STATE_LINES ?? '430,437').split(',')
       if (!stateLines.some(line => location.includes(`useChatListController.ts:${line}:`))) {
         return [value, dispatch]
       }
       if (!writers.has(dispatch)) {
         writers.set(dispatch, (action: unknown) => {
           const caller = new Error().stack?.split('\n')[2] ?? ''
-          if (
-            commitTrace.active &&
-            caller.includes(`useChatListController.ts:${process.env.BUG341_SETTLE_LINE ?? '2364'}:`)
-          ) {
+          if (commitTrace.active && caller.includes(`useChatListController.ts:${settleLine}:`)) {
             commitTrace.aggregateSettles++
           }
           const catalogEnqueue =
-            commitTrace.active &&
-            caller.includes(`useChatListController.ts:${process.env.BUG341_CATALOG_LINE ?? '509'}:`)
+            commitTrace.active && caller.includes(`useChatListController.ts:${catalogLine}:`)
           if (!catalogEnqueue || typeof action !== 'function') {
             return dispatch(action)
           }
