@@ -1,0 +1,191 @@
+/**
+ * Issue #1640 R1-M3, X110 (S115, S116; C3 rows R132-R134, R136, R137): the
+ * caller context takes the reply thread from `replyThreadId` when channel-reader
+ * sends the key, and from `threadId` when it does not. The workflow trigger tool
+ * then binds the approval and completion notices to that thread.
+ *
+ * The channel-reader bodies come from the real channel-reader payload builder
+ * (fixture file header names the producing tests), not from hand-written shapes.
+ */
+import { type Mock, afterEach, describe, expect, it, vi } from 'vitest'
+import { WorkflowTriggerTool } from '../../core/tools/workflow'
+import type { WorkflowCallerContext } from '../../core/tools/workflowShared'
+import type { IncomingMessage } from '../../server'
+import { resolveProviderWorkflowCallerContext } from '../providerWorkflowCallerContextClient'
+import { gateStep } from '../userApprovalRequester'
+import {
+  SLACK_CHANNEL_THREADED_REPLY,
+  SLACK_CHANNEL_THREAD_TOP_LEVEL_REPLY,
+  SLACK_DM_THREADED_REPLY,
+} from './fixtures/channelReaderReplyThreadPayloads'
+
+vi.mock('../userApprovalRequester', () => ({
+  gateStep: vi.fn(),
+}))
+
+const mockedGateStep = vi.mocked(gateStep)
+const fetchMock = vi.fn() as Mock
+const USER_ID = '00000000-0000-4000-8000-000000000001'
+
+function jwtWithSub(sub: string): string {
+  const [recipeNamespace, recipeName] = sub.split('/')
+  const header = Buffer.from(JSON.stringify({ alg: 'none' })).toString('base64url')
+  const payload = Buffer.from(
+    JSON.stringify({ sub, recipeNamespace, recipeName, hostRefs: [sub] })
+  ).toString('base64url')
+  return `${header}.${payload}.sig`
+}
+
+function getEnv(key: string): string | undefined {
+  const token = jwtWithSub('sandbox-recipes/source-recipe')
+  const values: Record<string, string> = {
+    MCP_HOST_GATEWAY_URL: 'http://gateway:8092',
+    MCP_HOST_WORKFLOW_CONTROL_TOKEN: token,
+    MCP_HOST_RUNTIME_ACCESS_TOKEN: token,
+    MCP_HOST_RUNTIME_REFRESH_TOKEN: 'runtime-refresh',
+    CLERUM_WORKFLOW_APPROVAL_RECIPE_NAMESPACE: 'sandbox-recipes',
+    CLERUM_WORKFLOW_APPROVAL_RECIPE: 'source-recipe',
+  }
+  return values[key]
+}
+
+function asIncoming(body: Record<string, unknown>): IncomingMessage {
+  // The route hands the parsed JSON body to the caller-context resolver as is.
+  return JSON.parse(JSON.stringify(body)) as IncomingMessage
+}
+
+async function callerContext(message: IncomingMessage): Promise<WorkflowCallerContext> {
+  fetchMock.mockResolvedValueOnce({
+    ok: true,
+    status: 200,
+    json: async () => ({ userId: USER_ID }),
+  })
+  const context = await resolveProviderWorkflowCallerContext(message, getEnv)
+  if (!context) throw new Error('caller context was not resolved')
+  return context
+}
+
+/** Runs the trigger tool with the context and returns the provider binding it sent. */
+async function triggerBinding(context: WorkflowCallerContext): Promise<unknown> {
+  mockedGateStep.mockResolvedValueOnce({
+    approvalRequestId: '00000000-0000-4000-8000-000000000123',
+    status: 'approved',
+  })
+  fetchMock
+    .mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({
+        status: 'unique',
+        target: { kind: 'user', label: 'Personal', userId: USER_ID },
+      }),
+    } as Response)
+    .mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({
+        id: '9409e908-0000-4000-8000-000000000123',
+        phase: 'Pending',
+        triggeredAt: '2026-11-30T10:00:00.000Z',
+      }),
+    } as Response)
+  const tool = new WorkflowTriggerTool({ getEnv, workflowCallerContext: context })
+  const result = await tool.execute({ name: 'due-diligence', inputs: {} })
+  expect(result.is_error).toBe(false)
+  // Witness: the trigger tool call reached the broker stub and the approval gate.
+  expect(fetchMock.mock.calls.map(call => call[0])).toContain(
+    'http://gateway:8092/api/v1/workflows/effective-targets/resolve'
+  )
+  expect(mockedGateStep).toHaveBeenCalledTimes(1)
+  const gateArgs = mockedGateStep.mock.calls[0][0] as {
+    payloadMetadata: { workflowTrigger: { providerBinding?: unknown } }
+  }
+  return gateArgs.payloadMetadata.workflowTrigger.providerBinding
+}
+
+describe('caller context reply thread (X110)', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals()
+    fetchMock.mockReset()
+    mockedGateStep.mockReset()
+  })
+
+  it('S115: a Slack DM reply thread reaches sourceThreadId and the trigger binding', async () => {
+    vi.stubGlobal('fetch', fetchMock)
+    const context = await callerContext(asIncoming(SLACK_DM_THREADED_REPLY))
+
+    expect(context.sourceThreadId).toBe('1700000000.000200')
+    expect(await triggerBinding(context)).toEqual({
+      medium: 'slack',
+      providerChannelId: 'D123',
+      providerWorkspaceId: 'T123',
+      providerThreadId: '1700000000.000200',
+    })
+  })
+
+  it('S115: a Slack channel thread with replyInThreads:true binds the thread', async () => {
+    vi.stubGlobal('fetch', fetchMock)
+    const context = await callerContext(asIncoming(SLACK_CHANNEL_THREADED_REPLY))
+
+    expect(context.sourceThreadId).toBe('1700000000.000100')
+    expect(await triggerBinding(context)).toEqual({
+      medium: 'slack',
+      providerChannelId: 'C123',
+      providerWorkspaceId: 'T123',
+      providerThreadId: '1700000000.000100',
+    })
+  })
+
+  it('S115: a null reply thread binds no thread even though the session thread is set', async () => {
+    vi.stubGlobal('fetch', fetchMock)
+    const message = asIncoming(SLACK_CHANNEL_THREAD_TOP_LEVEL_REPLY)
+    expect(message.threadId).toBe('1700000000.000100')
+    const context = await callerContext(message)
+
+    expect(context).not.toHaveProperty('sourceThreadId')
+    // Witness: the context resolved and the trigger reached the broker with a binding.
+    expect(context.targetUserId).toBe(USER_ID)
+    expect(await triggerBinding(context)).toEqual({
+      medium: 'slack',
+      providerChannelId: 'C123',
+      providerWorkspaceId: 'T123',
+    })
+  })
+
+  it.each([
+    [
+      'an old channel-reader (Slack body without the key)',
+      (() => {
+        const body: Record<string, unknown> = { ...SLACK_CHANNEL_THREADED_REPLY }
+        delete body.replyThreadId
+        return body
+      })(),
+      '1700000000.000100',
+    ],
+    [
+      'Telegram',
+      {
+        content: 'run the report',
+        channelType: 'telegram',
+        channelId: 'tg-chat-1',
+        sender: '123456',
+        timestamp: '2026-11-30T10:00:00.000Z',
+        messageId: '42',
+        hostRef: 'test-host',
+        threadId: 'tg-topic-7',
+        providerIdentity: {
+          medium: 'telegram',
+          providerUserId: '123456',
+          providerChannelId: 'tg-chat-1',
+          providerEventId: 'telegram:tg-chat-1:42',
+        },
+      },
+      'tg-topic-7',
+    ],
+  ])('S116: %s keeps sourceThreadId = threadId', async (_label, body, threadId) => {
+    vi.stubGlobal('fetch', fetchMock)
+    const message = asIncoming(body)
+    expect(message).not.toHaveProperty('replyThreadId')
+    const context = await callerContext(message)
+
+    expect(context.sourceThreadId).toBe(threadId)
+  })
+})

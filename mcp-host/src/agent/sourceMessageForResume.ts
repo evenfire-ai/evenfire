@@ -9,6 +9,8 @@ import { allowlistProviderIdentity, isExternalChannelType } from '../workflow/ch
  *
  * - `sender`, `channelType`, `channelId`, `threadId`: the approval binding, the
  *   workspace root, `session_search`, `cron_manage` ownership and the rpc scope.
+ * - `replyThreadId` (`null` included): the workflow caller context's reply
+ *   thread, rebuilt on a cold resume (#1640 R1-M3).
  * - `metadata.teamId`: rpc team scope and budget attribution.
  * - `content`: the provider-workflow access gate and the tool registry.
  * - `hostRef`, `messageId`, `timestamp`: Host attribution and the pins' identity.
@@ -67,6 +69,7 @@ export function sourceMessageForResume(
     messageId: message.messageId,
     hostRef: message.hostRef,
     ...(message.threadId !== undefined ? { threadId: message.threadId } : {}),
+    ...(message.replyThreadId !== undefined ? { replyThreadId: message.replyThreadId } : {}),
     ...(typeof teamId === 'string' ? { metadata: { teamId } } : {}),
     ...(message.imageModel ? { imageModel: message.imageModel } : {}),
     ...(files.length ? { attachments: files.map(fileWithoutBytes) } : {}),

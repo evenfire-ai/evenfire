@@ -186,6 +186,29 @@ describe('sourceMessageForResume (#666 R4-M2)', () => {
     expect(JSON.stringify(resumed)).not.toContain('SENTINEL')
   })
 
+  it.each([
+    ['a Slack reply thread', '1700000000.000200'],
+    ['a Slack top-level reply (null)', null],
+  ])('S118: persists %s and reads it back from the stored row', (_label, replyThreadId) => {
+    const message: IncomingMessage = {
+      content: 'run the report',
+      channelType: 'slack',
+      channelId: 'C123',
+      sender: 'U123',
+      timestamp: '2026-11-30T10:00:00.000Z',
+      messageId: '1700000000.000200',
+      hostRef: 'test-host',
+      threadId: '1700000000.000100',
+      replyThreadId,
+    }
+    // The pending-approval row stores the JSON text and the cold resume parses it.
+    const row = JSON.stringify(sourceMessageForResume(message))
+    const readBack = JSON.parse(row) as Record<string, unknown>
+
+    expect(readBack).toHaveProperty('replyThreadId', replyThreadId)
+    expect(readBack.threadId).toBe('1700000000.000100')
+  })
+
   it('returns undefined without a source message', () => {
     expect(sourceMessageForResume(undefined)).toBeUndefined()
   })

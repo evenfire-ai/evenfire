@@ -499,6 +499,15 @@ export async function handleMessageRoute(
       return
     }
 
+    if (
+      message.replyThreadId !== undefined &&
+      message.replyThreadId !== null &&
+      typeof message.replyThreadId !== 'string'
+    ) {
+      badRequest(res, 'replyThreadId must be a string or null')
+      return
+    }
+
     // Server-owned identity binding — never trust client-supplied value. The
     // persisted-row spelling `linkedUserId` (`ResumeSourceMessage`) is not a
     // request field either: only admission (`admittedLinkedUserId`) and the
