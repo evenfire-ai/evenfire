@@ -6,7 +6,7 @@ import { useAuthContext } from '@contexts/AuthContext'
 import { useChatListContext } from '@contexts/ChatListContext'
 import { useMcpRuntimeContext } from '@contexts/McpRuntimeContext'
 import { useNavigationContext } from '@contexts/NavigationContext'
-import { DataTable, EmptyState, IconButton, StatusBanner } from '@components/Common'
+import { Alert, Button, Empty, Spin, Table } from 'antd'
 import { PageBreadcrumb } from '@components/PageBreadcrumb'
 import type { PageBreadcrumbItem } from '@components/PageBreadcrumb/types'
 import { ResourceBreadcrumbSwitcher } from '@components/ResourceBreadcrumbSwitcher'
@@ -23,7 +23,11 @@ import { useTeamsDataController } from '@hooks/domain/useTeamsDataController'
 import { deriveConnectorRows } from '@lib/connectorRows'
 import { openConversationTitle } from '@lib/conversationEntry'
 import { deriveScopedMembers } from '@lib/scopedMembers'
-import type { ScopedMemberContextDetails, ScopedMemberTeamRow } from '@lib/scopedMembers.types'
+import type {
+  ScopedMember,
+  ScopedMemberContextDetails,
+  ScopedMemberTeamRow,
+} from '@lib/scopedMembers.types'
 import type { AgentWorkspaceRoute } from '../../uiTypes'
 import { McpServerHealthTable } from '../McpServerHealthTable'
 import type { McpServerConnectorAction } from '../McpServerHealthTable.types'
@@ -487,7 +491,7 @@ export function AgentWorkspace({ mode = 'agents', scrollContainerRef }: AgentWor
                   it must surface that error — otherwise a failed
                   authorize/disconnect from this panel is silent (R1-B1). */}
               {connectorActionError ? (
-                <StatusBanner tone="error">{connectorActionError}</StatusBanner>
+                <Alert type="error" showIcon title={connectorActionError} />
               ) : null}
 
               <McpServerHealthTable
@@ -516,39 +520,27 @@ export function AgentWorkspace({ mode = 'agents', scrollContainerRef }: AgentWor
               {(contextsError || teamsError) && !scopedMembers.length ? (
                 // Error before loading/content: a failed access-catalog or team
                 // directory read otherwise rendered a permanent "No members".
-                <StatusBanner tone="error">{contextsError ?? teamsError}</StatusBanner>
+                <Alert type="error" showIcon title={contextsError ?? teamsError} />
               ) : (contextsLoading || teamsLoading) && !scopedMembers.length ? (
-                <EmptyState title="Loading" body="Fetching members…" />
+                <Spin description="Fetching members…" />
               ) : scopedMembers.length ? (
-                <DataTable className="agent-members-data-table">
-                  <thead>
-                    <tr>
-                      <th className="da-table__col-header" scope="col">
-                        Member
-                      </th>
-                      <th className="da-table__col-header" scope="col">
-                        Email
-                      </th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {scopedMembers.map(member => (
-                      <tr key={member.id}>
-                        <td className="da-table__cell">
-                          <span className="context-members-name">{member.label}</span>
-                        </td>
-                        <td className="da-table__cell">
-                          <span className="context-members-email">{member.secondary || '-'}</span>
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </DataTable>
-              ) : (
-                <EmptyState
-                  title="No members"
-                  body="No members are available for this agent in the current API scope."
+                <Table<ScopedMember>
+                  size="small"
+                  pagination={false}
+                  rowKey="id"
+                  dataSource={scopedMembers}
+                  columns={[
+                    { title: 'Member', dataIndex: 'label', key: 'member' },
+                    {
+                      title: 'Email',
+                      dataIndex: 'secondary',
+                      key: 'email',
+                      render: (email: string | undefined) => email || '-',
+                    },
+                  ]}
                 />
+              ) : (
+                <Empty description="No members are available for this agent in the current API scope." />
               )}
             </section>
           )}
@@ -560,10 +552,7 @@ export function AgentWorkspace({ mode = 'agents', scrollContainerRef }: AgentWor
               {selectedAgentContext ? (
                 <SharedFilesTab contextId={selectedAgentContext} />
               ) : (
-                <EmptyState
-                  title="No agent files"
-                  body="No context is currently mapped to this agent."
-                />
+                <Empty description="No context is currently mapped to this agent." />
               )}
             </section>
           )}
@@ -593,19 +582,19 @@ export function AgentWorkspace({ mode = 'agents', scrollContainerRef }: AgentWor
               />
               {showDelayedScrollToBottom && (
                 <div className="chat-scroll-to-bottom">
-                  <IconButton
+                  <Button
+                    type="text"
                     className="chat-scroll-to-bottom-button"
-                    color="neutral"
-                    label="Scroll to latest messages"
+                    aria-label="Scroll to latest messages"
+                    title="Scroll to latest messages"
                     onClick={scrollChatToBottom}
-                    size="sm"
-                    variant="solid"
-                  >
-                    <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">
-                      <path d="M12 4v14" />
-                      <path d="m6 12 6 6 6-6" />
-                    </svg>
-                  </IconButton>
+                    icon={
+                      <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+                        <path d="M12 4v14" />
+                        <path d="m6 12 6 6 6-6" />
+                      </svg>
+                    }
+                  ></Button>
                 </div>
               )}
             </div>

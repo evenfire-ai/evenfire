@@ -147,7 +147,7 @@ describe('GfsResourceMenu: unavailable actions', () => {
     expect(isMenuItemEnabled(item(menu, 'Open folder'))).toBe(true)
     expect(isMenuItemEnabled(item(menu, 'Download as zip'))).toBe(true)
     // Delete keeps its danger colour, only dimmed.
-    expect(item(menu, 'Delete').classList.contains('ui-menu-item--danger')).toBe(true)
+    expect(item(menu, 'Delete').classList.contains('ant-btn-dangerous')).toBe(true)
 
     // The keyboard walks the greyed-out items too.
     const share = item(menu, 'Share')

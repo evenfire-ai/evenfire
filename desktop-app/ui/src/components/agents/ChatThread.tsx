@@ -16,6 +16,7 @@ import { useChatThreadStateContext } from '@contexts/ChatThreadStateContext'
 import { useMcpRuntimeContext } from '@contexts/McpRuntimeContext'
 import { useNavigationContext } from '@contexts/NavigationContext'
 import { useNotificationsContext } from '@contexts/NotificationsContext'
+import { Button as AntButton } from 'antd'
 import { ChatDeleteConfirmation } from '@components/ChatDeleteConfirmation'
 import { Button, IconButton, MenuItem } from '@components/Common'
 import { GfsFileIcon } from '@components/GfsFileIcon'
@@ -1109,28 +1110,31 @@ export function ChatThread({
                         {formatRelativeTime(chat.updatedAt)}
                       </span>
                       {!isRenaming && (
-                        <IconButton
+                        <AntButton
+                          htmlType="button"
+                          type="text"
                           ref={element => {
                             if (renameChatIdRef.current === chat.id)
-                              renameTriggerRef.current = element
+                              renameTriggerRef.current =
+                                element instanceof HTMLButtonElement ? element : null
                           }}
                           className="agent-dedicated-session-menu-btn"
                           aria-label={`Session actions for ${chat.title}`}
                           aria-haspopup="true"
                           aria-expanded={isMenuOpen}
-                          label={`Session actions for ${chat.title}`}
                           onClick={event => {
                             event.stopPropagation()
-                            sessionOptionsTriggerRef.current = event.currentTarget
+                            sessionOptionsTriggerRef.current =
+                              event.currentTarget instanceof HTMLButtonElement
+                                ? event.currentTarget
+                                : null
                             setSessionMenuChatId(previous =>
                               previous === chat.id ? null : chat.id
                             )
                           }}
-                          size="xs"
-                          variant="ghost"
                         >
                           &#8230;
-                        </IconButton>
+                        </AntButton>
                       )}
                       <span className="agent-dedicated-session-chevron" aria-hidden="true">
                         ›
@@ -1142,19 +1146,25 @@ export function ChatThread({
                         role="group"
                         aria-label={`Session actions for ${chat.title}`}
                       >
-                        <MenuItem
+                        <AntButton
+                          htmlType="button"
+                          type="text"
+                          role="menuitem"
                           className="agent-dedicated-session-menu-item"
                           onClick={() => startSessionRename(chat.id, chat.title)}
                         >
                           Rename
-                        </MenuItem>
-                        <MenuItem
+                        </AntButton>
+                        <AntButton
+                          htmlType="button"
+                          type="text"
+                          role="menuitem"
+                          danger
                           className="agent-dedicated-session-menu-item danger"
-                          color="danger"
                           onClick={() => deleteSession(chat.id, chat.title)}
                         >
                           Delete
-                        </MenuItem>
+                        </AntButton>
                       </div>
                     )}
                   </div>

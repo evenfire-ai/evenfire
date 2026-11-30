@@ -3890,6 +3890,27 @@ body.sidebar-resizing {
   background: rgba(var(--accent-rgb), 0.18);
 }
 
+.agent-fleet-row-menu .agent-fleet-row-menu-item.ant-btn {
+  width: 100%;
+  min-height: 30px;
+  display: flex;
+  justify-content: flex-start;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text);
+  font-size: var(--font-size-sm);
+  text-align: left;
+  padding: 0 8px;
+  box-shadow: none;
+}
+
+.agent-fleet-row-menu .agent-fleet-row-menu-item.ant-btn:hover,
+.agent-fleet-row-menu .agent-fleet-row-menu-item.ant-btn:focus-visible {
+  background: rgba(var(--accent-rgb), 0.18);
+  color: var(--text);
+}
+
 .agent-fleet-row-menu-divider {
   height: 1px;
   margin: var(--space-1) 4px;
@@ -15984,6 +16005,131 @@ pre {
   background: var(--bg-elev-2);
   box-shadow: var(--shadow-hard);
   scrollbar-width: thin;
+}
+
+.da-gfs-resource-menu__panel .da-gfs-resource-menu__action.ant-btn,
+.da-gfs-resource-menu__submenu .da-gfs-resource-menu__action.ant-btn {
+  width: 100%;
+  min-width: 0;
+  min-height: 32px;
+  height: auto;
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: var(--space-2);
+  padding: var(--space-1) var(--space-2);
+  border: 1px solid transparent;
+  border-radius: calc(var(--radius-sm) - 2px);
+  box-shadow: none;
+  color: var(--text-muted);
+  font-size: var(--font-size-sm);
+  text-align: left;
+}
+
+.da-gfs-resource-menu__panel .da-gfs-resource-menu__action.ant-btn .ant-btn-icon,
+.da-gfs-resource-menu__submenu .da-gfs-resource-menu__action.ant-btn .ant-btn-icon {
+  width: 16px;
+  height: 16px;
+  flex: 0 0 16px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  margin-inline-end: 0;
+  color: var(--text-dim);
+}
+
+.da-gfs-resource-menu__panel .da-gfs-resource-menu__action.ant-btn .ant-btn-icon svg,
+.da-gfs-resource-menu__submenu .da-gfs-resource-menu__action.ant-btn .ant-btn-icon svg {
+  width: 16px;
+  height: 16px;
+}
+
+.da-gfs-resource-menu__action-label {
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.da-gfs-resource-menu__action-trailing {
+  width: 16px;
+  height: 16px;
+  flex: 0 0 16px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  margin-left: auto;
+  color: var(--text-dim);
+}
+
+.da-gfs-resource-menu__action-trailing svg {
+  width: 16px;
+  height: 16px;
+}
+
+.da-gfs-resource-menu__panel .da-gfs-resource-menu__action.ant-btn[aria-disabled='true'],
+.da-gfs-resource-menu__submenu .da-gfs-resource-menu__action.ant-btn[aria-disabled='true'] {
+  cursor: not-allowed;
+}
+
+.da-gfs-resource-menu__panel .da-gfs-resource-menu__action.ant-btn-dangerous[aria-disabled='true'],
+.da-gfs-resource-menu__submenu
+  .da-gfs-resource-menu__action.ant-btn-dangerous[aria-disabled='true'] {
+  color: var(--danger);
+}
+
+.da-gfs-resource-menu__panel
+  .da-gfs-resource-menu__action.ant-btn[aria-disabled='true']
+  > :is(.ant-btn-icon, .da-gfs-resource-menu__action-label, .da-gfs-resource-menu__action-trailing),
+.da-gfs-resource-menu__submenu
+  .da-gfs-resource-menu__action.ant-btn[aria-disabled='true']
+  > :is(
+    .ant-btn-icon,
+    .da-gfs-resource-menu__action-label,
+    .da-gfs-resource-menu__action-trailing
+  ) {
+  opacity: 0.5;
+}
+
+.da-gfs-resource-menu__panel
+  .da-gfs-resource-menu__action.ant-btn[aria-disabled='true']:hover:not(:focus-visible),
+.da-gfs-resource-menu__submenu
+  .da-gfs-resource-menu__action.ant-btn[aria-disabled='true']:hover:not(:focus-visible) {
+  border-color: transparent;
+  background: transparent;
+  color: var(--text-muted);
+}
+
+.da-gfs-resource-menu__panel
+  .da-gfs-resource-menu__action.ant-btn:hover:not(:disabled):not([aria-disabled='true']),
+.da-gfs-resource-menu__panel .da-gfs-resource-menu__action.ant-btn:focus-visible,
+.da-gfs-resource-menu__submenu
+  .da-gfs-resource-menu__action.ant-btn:hover:not(:disabled):not([aria-disabled='true']),
+.da-gfs-resource-menu__submenu .da-gfs-resource-menu__action.ant-btn:focus-visible {
+  border-color: transparent;
+  background: var(--surface-hover);
+  color: var(--text);
+}
+
+.da-gfs-resource-menu__panel
+  .da-gfs-resource-menu__action.ant-btn-dangerous[aria-disabled='true']:hover:not(:focus-visible),
+.da-gfs-resource-menu__panel
+  .da-gfs-resource-menu__action.ant-btn-dangerous[aria-disabled='true']:focus-visible,
+.da-gfs-resource-menu__submenu
+  .da-gfs-resource-menu__action.ant-btn-dangerous[aria-disabled='true']:hover:not(:focus-visible),
+.da-gfs-resource-menu__submenu
+  .da-gfs-resource-menu__action.ant-btn-dangerous[aria-disabled='true']:focus-visible {
+  color: var(--danger);
+}
+
+.da-gfs-resource-menu__panel
+  .da-gfs-resource-menu__action.ant-btn-dangerous:hover:not(:disabled):not([aria-disabled='true']),
+.da-gfs-resource-menu__panel
+  .da-gfs-resource-menu__action.ant-btn-dangerous:focus-visible:not([aria-disabled='true']),
+.da-gfs-resource-menu__submenu
+  .da-gfs-resource-menu__action.ant-btn-dangerous:hover:not(:disabled):not([aria-disabled='true']),
+.da-gfs-resource-menu__submenu
+  .da-gfs-resource-menu__action.ant-btn-dangerous:focus-visible:not([aria-disabled='true']) {
+  background: rgba(var(--danger-rgb), 0.12);
+  color: var(--danger);
 }
 
 .da-gfs-resource-menu__panel .ui-menu-item,

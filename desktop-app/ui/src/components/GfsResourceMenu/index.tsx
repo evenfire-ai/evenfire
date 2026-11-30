@@ -5,7 +5,7 @@ import type {
   ReactNode,
 } from 'react'
 import { createPortal } from 'react-dom'
-import { IconButton, MenuItem } from '@components/Common'
+import { Button as AntButton } from 'antd'
 import {
   IconChevronRight,
   IconContexts,
@@ -561,11 +561,13 @@ export function GfsResourceMenu({
       onKeyDown={handleMenuKeyDown}
     >
       {anchorMode ? null : (
-        <IconButton
+        <AntButton
           className="da-gfs-resource-menu__trigger"
-          label={`Options for ${resourceName}`}
+          aria-label={`Options for ${resourceName}`}
           aria-haspopup="menu"
           aria-expanded={open}
+          htmlType="button"
+          icon={<IconMoreVertical />}
           onClick={event => {
             event.stopPropagation()
             if (open) {
@@ -576,11 +578,9 @@ export function GfsResourceMenu({
             }
           }}
           ref={triggerRef}
-          size="sm"
-          variant="ghost"
-        >
-          <IconMoreVertical />
-        </IconButton>
+          size="small"
+          type="text"
+        />
       )}
       {open
         ? createPortal(
@@ -604,17 +604,20 @@ export function GfsResourceMenu({
                       <div className="da-gfs-resource-menu__separator" role="separator" />
                     ) : null}
                     {group.map(action => (
-                      <MenuItem
+                      <AntButton
                         aria-expanded={action.submenu ? shareOpen : undefined}
                         aria-haspopup={action.submenu ? 'menu' : undefined}
-                        color={action.color}
+                        danger={action.color === 'danger'}
                         data-gfs-action={action.key}
                         {...disabledItemProps(action)}
+                        htmlType="button"
                         key={action.key}
-                        leadingIcon={action.icon}
+                        icon={action.icon}
+                        className="da-gfs-resource-menu__action"
                         role="menuitem"
                         ref={action.submenu ? shareTriggerRef : undefined}
-                        trailingIcon={action.submenu ? <IconChevronRight /> : undefined}
+                        size="small"
+                        type="text"
                         onPointerMove={action.submenu ? openShareOnHover : undefined}
                         onClick={() => {
                           if (action.disabled) return
@@ -626,8 +629,13 @@ export function GfsResourceMenu({
                           }
                         }}
                       >
-                        {action.label}
-                      </MenuItem>
+                        <span className="da-gfs-resource-menu__action-label">{action.label}</span>
+                        {action.submenu ? (
+                          <span className="da-gfs-resource-menu__action-trailing">
+                            <IconChevronRight />
+                          </span>
+                        ) : null}
+                      </AntButton>
                     ))}
                   </Fragment>
                 ))}
@@ -647,19 +655,24 @@ export function GfsResourceMenu({
                   onContextMenu={preventNativeContextMenu}
                 >
                   {shareMenuChildren.map(action => (
-                    <MenuItem
+                    <AntButton
                       data-gfs-action={action.key}
                       {...disabledItemProps(action)}
+                      danger={action.color === 'danger'}
+                      htmlType="button"
                       key={action.key}
-                      leadingIcon={action.icon}
+                      icon={action.icon}
+                      className="da-gfs-resource-menu__action"
                       role="menuitem"
+                      size="small"
+                      type="text"
                       onClick={() => {
                         if (action.disabled) return
                         runAction(action)
                       }}
                     >
-                      {action.label}
-                    </MenuItem>
+                      <span className="da-gfs-resource-menu__action-label">{action.label}</span>
+                    </AntButton>
                   ))}
                 </div>
               ) : null}

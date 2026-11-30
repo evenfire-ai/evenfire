@@ -31,7 +31,7 @@ describe('ConfirmDialog', () => {
     expect(onCancel).toHaveBeenCalledOnce()
   })
 
-  it('does not trap focus inside the dialog', () => {
+  it('keeps focus contained in the dialog', async () => {
     const outsideButton = document.createElement('button')
     outsideButton.id = 'confirm-dialog-focus-outside'
     outsideButton.textContent = 'Outside action'
@@ -48,7 +48,11 @@ describe('ConfirmDialog', () => {
 
     outsideButton.focus()
 
-    expect(document.activeElement).toBe(outsideButton)
+    await waitFor(() =>
+      expect(
+        screen.getByRole('dialog', { name: 'Delete file?' }).contains(document.activeElement)
+      ).toBe(true)
+    )
     outsideButton.remove()
   })
 

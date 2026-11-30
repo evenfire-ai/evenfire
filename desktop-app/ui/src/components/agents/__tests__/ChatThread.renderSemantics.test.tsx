@@ -258,7 +258,7 @@ describe('session rename focus', () => {
     ]
     render(<ChatThread />)
     fireEvent.click(screen.getByRole('button', { name: 'Session actions for First' }))
-    fireEvent.click(screen.getByRole('button', { name: 'Rename' }))
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Rename' }))
     const input = screen.getByRole('textbox', { name: 'Rename session' })
     expect(document.activeElement).toBe(input)
     fireEvent.keyDown(input, { key })

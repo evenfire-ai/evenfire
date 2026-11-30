@@ -4,8 +4,9 @@ import { createPortal } from 'react-dom'
 import { useAgentChatActionsContext } from '@contexts/AgentChatActionsContext'
 import { useNavigationContext } from '@contexts/NavigationContext'
 import { useNotificationsContext } from '@contexts/NotificationsContext'
+import { Button as AntButton, Input } from 'antd'
+import type { InputRef } from 'antd'
 import { ChatDeleteConfirmation } from '@components/ChatDeleteConfirmation'
-import { IconButton, MenuItem, TextInput } from '@components/Common'
 import { DESKTOP_ROUTES } from '@constants/navigation'
 import { useClickOutside } from '@hooks/useClickOutside'
 import { useConfirmedChatDelete } from '@hooks/useConfirmedChatDelete'
@@ -38,6 +39,7 @@ export function ConversationActions({ agentRef, chatId, title }: ConversationAct
   // Set when the menu was opened from the keyboard, to move focus into it once
   // it is on screen.
   const focusMenuItemRef = useRef<'first' | 'last' | null>(null)
+  const restoreTriggerFocusRef = useRef(false)
   // Portaled and confined to the chat drawer (to the viewport outside it), the
   // way the agent selector's menu is: the drawer clips whatever passes its edge.
   const menuFlyoutPosition = useFlyoutPosition({
@@ -53,6 +55,12 @@ export function ConversationActions({ agentRef, chatId, title }: ConversationAct
     returnFocusToRef: menuTriggerRef,
   })
   const editing = rename.editingKey !== null
+
+  useEffect(() => {
+    if (editing || !restoreTriggerFocusRef.current) return
+    restoreTriggerFocusRef.current = false
+    menuTriggerRef.current?.focus()
+  }, [editing])
 
   // The menu is portaled: a press on the trigger or inside the panel is inside.
   useClickOutside([menuTriggerRef, menuRef], menuOpen, () => setMenuOpen(false))
@@ -107,13 +115,20 @@ export function ConversationActions({ agentRef, chatId, title }: ConversationAct
     <>
       <span className="agent-workspace-conversation-actions">
         {editing ? (
-          <TextInput
+          <Input
             aria-label="Rename conversation"
             className="agent-workspace-conversation-rename-input"
             onBlur={rename.onBlur}
             onChange={rename.onChange}
-            onKeyDown={rename.onKeyDown}
-            ref={rename.inputRef}
+            onKeyDown={event => {
+              if (event.key === 'Enter' || event.key === 'Escape') {
+                restoreTriggerFocusRef.current = true
+              }
+              rename.onKeyDown(event)
+            }}
+            ref={(input: InputRef | null) => {
+              rename.inputRef.current = input?.input ?? null
+            }}
             value={rename.value}
           />
         ) : (
@@ -123,23 +138,22 @@ export function ConversationActions({ agentRef, chatId, title }: ConversationAct
         )}
         <span className="agent-workspace-conversation-menu" onKeyDown={handleMenuKeyDown}>
           {!editing && (
-            <IconButton
+            <AntButton
+              htmlType="button"
+              type="text"
               aria-expanded={menuOpen}
               aria-haspopup="menu"
               className="agent-workspace-conversation-menu-trigger"
-              color="neutral"
-              label={`Conversation actions for ${title}`}
+              aria-label={`Conversation actions for ${title}`}
               onClick={() => setMenuOpen(open => !open)}
               ref={menuTriggerRef}
-              size="xs"
-              variant="ghost"
             >
               <svg viewBox="0 0 16 16" aria-hidden="true" focusable="false">
                 <circle cx="3.5" cy="8" r="1.2" />
                 <circle cx="8" cy="8" r="1.2" />
                 <circle cx="12.5" cy="8" r="1.2" />
               </svg>
-            </IconButton>
+            </AntButton>
           )}
           {menuOpen &&
             createPortal(
@@ -156,14 +170,18 @@ export function ConversationActions({ agentRef, chatId, title }: ConversationAct
                   visibility: menuFlyoutPosition ? undefined : 'hidden',
                 }}
               >
-                <MenuItem
+                <AntButton
+                  htmlType="button"
+                  type="text"
                   className="agent-workspace-conversation-menu-item"
                   onClick={startRename}
                   role="menuitem"
                 >
                   Rename
-                </MenuItem>
-                <MenuItem
+                </AntButton>
+                <AntButton
+                  htmlType="button"
+                  type="text"
                   className="agent-workspace-conversation-menu-item"
                   onClick={() => {
                     setMenuOpen(false)
@@ -172,10 +190,12 @@ export function ConversationActions({ agentRef, chatId, title }: ConversationAct
                   role="menuitem"
                 >
                   Agent details
-                </MenuItem>
-                <MenuItem
+                </AntButton>
+                <AntButton
+                  htmlType="button"
+                  type="text"
+                  danger
                   className="agent-workspace-conversation-menu-item"
-                  color="danger"
                   onClick={() =>
                     void deleteConfirmation.request({
                       agentRef,
@@ -189,7 +209,7 @@ export function ConversationActions({ agentRef, chatId, title }: ConversationAct
                   role="menuitem"
                 >
                   Delete conversation
-                </MenuItem>
+                </AntButton>
               </span>,
               document.body
             )}

@@ -1,5 +1,5 @@
 import { useEffect, useId, useRef, useState } from 'react'
-import { Button } from '@components/Common'
+import { Button, Modal, Typography } from 'antd'
 import type { ConfirmDialogProps } from './types'
 
 export function ConfirmDialog({
@@ -21,6 +21,11 @@ export function ConfirmDialog({
   const [pending, setPending] = useState(false)
   const pendingRef = useRef(false)
   onCancelRef.current = onCancel
+  focusTargetsRef.current = { returnFocusTo, fallbackFocusWithin }
+
+  useEffect(() => {
+    dialogRef.current?.setAttribute('aria-busy', String(pending))
+  }, [pending])
 
   const handleConfirm = () => {
     if (pendingRef.current) return
@@ -46,7 +51,7 @@ export function ConfirmDialog({
         target.focus()
       }
     }
-    const handleEscape = (event: KeyboardEvent) => {
+    const handleKeyboard = (event: KeyboardEvent) => {
       const dialog = dialogRef.current
       if (!dialog) return
       if (event.key === 'Escape') {
@@ -74,11 +79,18 @@ export function ConfirmDialog({
         first.focus()
       }
     }
-    window.addEventListener('keydown', handleEscape)
+    const handleBackdropMouseDown = (event: MouseEvent) => {
+      const modalRoot = cancelButtonRef.current?.closest('.ant-modal-root')
+      const mask = modalRoot?.querySelector('.ant-modal-mask')
+      if (event.target === mask && !pendingRef.current) onCancelRef.current()
+    }
+    window.addEventListener('keydown', handleKeyboard)
     document.addEventListener('focusin', keepFocusInside)
+    document.addEventListener('mousedown', handleBackdropMouseDown)
     return () => {
-      window.removeEventListener('keydown', handleEscape)
+      window.removeEventListener('keydown', handleKeyboard)
       document.removeEventListener('focusin', keepFocusInside)
+      document.removeEventListener('mousedown', handleBackdropMouseDown)
       const { returnFocusTo: opener, fallbackFocusWithin: region } = focusTargetsRef.current
       const target = opener?.isConnected
         ? opener
@@ -94,48 +106,66 @@ export function ConfirmDialog({
   }, [])
 
   return (
-    <div
-      className="confirm-dialog-backdrop"
-      role="presentation"
-      onMouseDown={event => {
-        if (event.target === event.currentTarget && !pendingRef.current) onCancelRef.current()
+    <Modal
+      aria-busy={pending}
+      centered
+      closable={false}
+      classNames={{ body: 'confirm-dialog-body' }}
+      focusable={{
+        focusTriggerAfterClose: false,
+        trap: false,
       }}
-    >
-      <div
-        ref={dialogRef}
-        tabIndex={-1}
-        className="confirm-dialog"
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby={titleId}
-        aria-busy={pending}
-      >
-        <h3 id={titleId}>{title}</h3>
-        <div className="confirm-dialog-body">{body}</div>
+      afterOpenChange={open => {
+        if (open) cancelButtonRef.current?.focus()
+      }}
+      keyboard={false}
+      mask={{ closable: false }}
+      onCancel={() => {
+        if (!pendingRef.current) onCancelRef.current()
+      }}
+      open
+      scrollLock={false}
+      title={
+        <Typography.Title className="confirm-dialog__title" id={titleId} level={3}>
+          {title}
+        </Typography.Title>
+      }
+      panelRef={dialog => {
+        dialogRef.current = dialog
+        dialog?.setAttribute('aria-labelledby', titleId)
+      }}
+      zIndex={2300}
+      footer={
         <div className="confirm-dialog-actions">
           <Button
-            ref={cancelButtonRef}
-            color="neutral"
+            autoFocus
             disabled={pending}
+            htmlType="button"
             onClick={() => {
               if (!pendingRef.current) onCancelRef.current()
             }}
-            size="sm"
-            variant="ghost"
+            ref={cancelButtonRef}
+            size="small"
+            type="text"
           >
             {cancelLabel}
           </Button>
           <Button
-            className={`composer-send-button composer-send-button-compact confirm-dialog-confirm confirm-dialog-confirm--${tone}`}
-            color={tone === 'danger' ? 'danger' : 'primary'}
+            aria-busy={pending}
+            danger={tone === 'danger'}
+            disabled={pending}
             loading={pending}
+            htmlType="button"
             onClick={handleConfirm}
-            size="sm"
+            size="small"
+            type="primary"
           >
             {confirmLabel}
           </Button>
         </div>
-      </div>
-    </div>
+      }
+    >
+      {body}
+    </Modal>
   )
 }

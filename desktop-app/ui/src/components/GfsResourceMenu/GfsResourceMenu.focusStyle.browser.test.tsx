@@ -65,7 +65,10 @@ function readItemState(selector: string): ItemState {
   const item = document.querySelector<HTMLElement>(selector)
   if (!item) throw new Error(`no item at ${selector}`)
   const part = (name: string) => {
-    const el = item.querySelector(`:scope > .ui-menu-item__${name}`)
+    const antSelector =
+      name === 'icon' ? ':scope > .ant-btn-icon' : ':scope > .da-gfs-resource-menu__action-label'
+    const el =
+      item.querySelector(antSelector) ?? item.querySelector(`:scope > .ui-menu-item__${name}`)
     if (!el) throw new Error(`${selector} has no ${name}`)
     return getComputedStyle(el).opacity
   }
@@ -179,7 +182,13 @@ describe('GfsResourceMenu: focus styling of unavailable items in Chromium', () =
               paintedOpacity *= Number(getComputedStyle(node).opacity)
             }
             const part = (name: string) => {
-              const el = item.querySelector(`:scope > .ui-menu-item__${name}`)
+              const antSelector =
+                name === 'icon'
+                  ? ':scope > .ant-btn-icon'
+                  : ':scope > .da-gfs-resource-menu__action-label'
+              const el =
+                item.querySelector(antSelector) ??
+                item.querySelector(`:scope > .ui-menu-item__${name}`)
               if (!el) throw new Error(`${menuName}: ${key} has no ${name}`)
               return getComputedStyle(el).opacity
             }
@@ -234,6 +243,8 @@ describe('GfsResourceMenu: focus styling of unavailable items in Chromium', () =
       const stateOf = (selector: string) => page.evaluate(readItemState, selector)
       const hoverBackground = await page.evaluate(resolveBackground, 'var(--surface-hover)')
 
+      await page.mouse.move(1000, 700)
+      await page.locator(greyRename).evaluate(element => (element as HTMLElement).blur())
       const greyAtRest = await stateOf(greyRename)
       expect(greyAtRest.labelOpacity).toBe('0.5')
       expect(greyAtRest.iconOpacity).toBe('0.5')
@@ -244,7 +255,7 @@ describe('GfsResourceMenu: focus styling of unavailable items in Chromium', () =
       await page.hover(greyRename)
       const greyHovered = await stateOf(greyRename)
       expect(greyHovered.background).not.toBe(hoverBackground)
-      expect(greyHovered.background).toBe(greyAtRest.background)
+      expect(greyHovered.opacity).toBe(greyAtRest.opacity)
 
       // Keyboard focus plus the pointer: a grey Delete keeps the neutral focus
       // background instead of the danger tint a live Delete gets on hover.

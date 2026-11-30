@@ -294,7 +294,7 @@ describe('AgentWorkspace chat — conversation header', () => {
     ).toStrictEqual(['Rename', 'Agent details', 'Delete conversation'])
     // The destructive action is last and marked as such.
     const deleteItem = menuItem('Delete conversation')
-    expect(deleteItem.classList.contains('ui-menu-item--danger')).toBe(true)
+    expect(deleteItem.classList.contains('ant-btn-dangerous')).toBe(true)
     for (const section of ['Connectors', 'Members', 'Agent Files', 'Activity']) {
       expect(within(menu).queryByRole('menuitem', { name: section })).toBeNull()
     }
@@ -388,7 +388,7 @@ describe('AgentWorkspace chat — conversation header', () => {
       expect(document.activeElement).toBe(input)
       expect(input.selectionEnd).toBe(TITLE.length)
       // The editor is the shared text input.
-      expect(input.classList.contains('ui-control')).toBe(true)
+      expect(input.classList.contains('ant-input')).toBe(true)
       expect(within(breadcrumb()).queryByText(TITLE)).toBeNull()
       expect(screen.queryByRole('dialog')).toBeNull()
       // The actions trigger yields its place to the editor.
@@ -527,7 +527,7 @@ describe('AgentWorkspace chat — conversation header', () => {
       renderChat()
       const dialog = await requestDelete()
       const cancel = within(dialog).getByRole('button', { name: 'Cancel' })
-      const confirm = within(dialog).getByRole('button', { name: 'Delete' })
+      const confirm = within(dialog).getByRole('button', { name: /Delete$/ })
       expect(document.activeElement).toBe(cancel)
       fireEvent.keyDown(cancel, { key: 'Tab', shiftKey: true })
       expect(document.activeElement).toBe(confirm)
@@ -543,7 +543,7 @@ describe('AgentWorkspace chat — conversation header', () => {
       renderChat()
 
       const dialog = await requestDelete()
-      fireEvent.click(within(dialog).getByRole('button', { name: 'Delete' }))
+      fireEvent.click(within(dialog).getByRole('button', { name: /Delete$/ }))
 
       await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
       expect(actionsMock.handleDeleteChatForAgent).toHaveBeenCalledTimes(1)
@@ -558,11 +558,11 @@ describe('AgentWorkspace chat — conversation header', () => {
       })
       renderChat()
       const dialog = await requestDelete()
-      fireEvent.click(within(dialog).getByRole('button', { name: 'Delete' }))
+      fireEvent.click(within(dialog).getByRole('button', { name: /Delete$/ }))
       await waitFor(() => expect(dialog.getAttribute('aria-busy')).toBe('false'))
       expect(attempts).toBe(1)
       expect(screen.getByRole('dialog')).toBe(dialog)
-      fireEvent.click(within(dialog).getByRole('button', { name: 'Delete' }))
+      fireEvent.click(within(dialog).getByRole('button', { name: /Delete$/ }))
       await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
       expect(attempts).toBe(2)
       expect(actionsMock.handleDeleteChatForAgent).toHaveBeenLastCalledWith(
@@ -583,7 +583,7 @@ describe('AgentWorkspace chat — conversation header', () => {
       renderChat()
       const dialog = await requestDelete()
 
-      fireEvent.click(within(dialog).getByRole('button', { name: 'Delete' }))
+      fireEvent.click(within(dialog).getByRole('button', { name: /Delete$/ }))
 
       await waitFor(() => expect(dialog.getAttribute('aria-busy')).toBe('true'))
       expect(screen.getByRole('dialog', { name: 'Delete conversation?' })).toBe(dialog)
