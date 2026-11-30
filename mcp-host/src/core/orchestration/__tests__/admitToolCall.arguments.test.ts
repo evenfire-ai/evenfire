@@ -1,7 +1,8 @@
 /**
- * Tool arguments that are not a JSON object are refused once, at admission,
- * as a validation result. Before, a validator that read a field of `null`
- * threw out of admission and failed the whole task.
+ * Tool arguments that are not a JSON object are refused as a validation
+ * result, at admission and again at the execution boundary. Before, a
+ * validator that read a field of `null` threw out of admission and failed the
+ * whole task.
  */
 import { describe, expect, it } from 'vitest'
 import type { AgentEventEmitter, Safety, Tool, ToolRegistry } from '../../interfaces'
@@ -10,6 +11,7 @@ import { JsonTransformTool } from '../../tools/jsonTransform'
 import type { AgentEvent, Conversation, ToolCall, ToolDefinition } from '../../types'
 import type { LoopConfig } from '../loopConfig'
 import { admitToolCall } from '../toolCallPolicy'
+import { executeSingleTool } from '../toolUseLoopSingleTool'
 
 const passSafety: Safety = {
   validateInput: () => ({ is_valid: true, errors: [] }),
@@ -121,5 +123,33 @@ describe('admitToolCall with arguments that are not a JSON object', () => {
     ] as const) {
       expect((await admitToolCall(callWith(name, args), config, 0)).kind).toBe('execute')
     }
+  })
+})
+
+// An approved call resumes through executeSingleTool with its frozen
+// arguments, which admission checked only if it ran on this version. A hook
+// rewrite also reaches it. The same rule applies there.
+describe('executeSingleTool with arguments that are not a JSON object', () => {
+  it.each([
+    ['null', null],
+    ['an array', [{ input: '{}', operation: 'parse' }]],
+    ['a string', '{"input":"{}","operation":"parse"}'],
+    ['a number', 5],
+  ])('%s is refused as a validation result, for every tool', async (_label, args) => {
+    for (const name of ['json_transform', 'plain_tool']) {
+      const events: AgentEvent[] = []
+      const result = await executeSingleTool(callWith(name, args), makeConfig(events))
+      expect(result).toEqual({ ...REFUSED.toolResult, name })
+      expect(events.map(e => e.type)).toEqual(['safety:input_blocked'])
+    }
+  })
+
+  it('an object still reaches the tool', async () => {
+    const events: AgentEvent[] = []
+    const ran = await executeSingleTool(callWith('plain_tool', {}), makeConfig(events))
+    expect(ran).toMatchObject({ tool_call_id: 'c1', name: 'plain_tool', is_error: false })
+    expect(ran.content).toContain('ran')
+    expect(events.map(e => e.type)).toContain('tool:called')
+    expect(events.map(e => e.type)).not.toContain('safety:input_blocked')
   })
 })

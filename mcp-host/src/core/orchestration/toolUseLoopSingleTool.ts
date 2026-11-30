@@ -10,6 +10,7 @@ import type { ExecutionContext, RequestImageUsage } from '../interfaces'
 import { RingBuffer } from '../tools/ringBuffer'
 import type { TokenUsage, ToolCall, ToolResult } from '../types'
 import type { LoopConfig } from './loopConfig'
+import { nonObjectArgumentsRefusal } from './toolArguments'
 import { executeWithTimeout } from './toolExecutionTimeout'
 import { buildOutputPreview, extractInputPreview } from './toolUseLoopPreviews'
 
@@ -52,7 +53,11 @@ export async function executeSingleTool(
   }
 
   const tool = toolRegistry.get(call.name)
-  let validation = toolOutputProcessor.beforeExecution(call.name, call.arguments)
+  // A frozen approved call, persisted before admission refused non-object
+  // arguments, and a hook rewrite both reach this point: refuse them here too.
+  let validation =
+    nonObjectArgumentsRefusal(call.arguments) ??
+    toolOutputProcessor.beforeExecution(call.name, call.arguments)
   if (validation.is_valid) {
     // The execution boundary also receives transformed parameters and frozen
     // approved calls. Validate the effective values, not only pre-policy input.
