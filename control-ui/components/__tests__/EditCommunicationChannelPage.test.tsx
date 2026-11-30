@@ -1390,7 +1390,7 @@ describe('EditCommunicationChannelPage Slack shared-workspace refusal', () => {
     channels: [{ namespace: 'channels', name: 'support-bot-b' }],
   }
   const SHARED_WORKSPACE_HINT =
-    "Every Slack app in one workspace must reply only when mentioned. With this off, saving is refused while another Slack channel's app is in the same workspace."
+    "Slack apps that share a workspace must all reply only when mentioned. With this off, saving is refused while another Slack channel's app is in the same workspace."
   const OLD_WORKSPACE_SENTENCE =
     'The workspace is detected when a user verifies a Slack conversation.'
 

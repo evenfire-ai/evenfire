@@ -642,8 +642,8 @@ function ProviderPanel({
             </p>
           ) : (
             <p className="cu-field__hint">
-              Every Slack app in one workspace must reply only when mentioned. With this off, saving
-              is refused while another Slack channel&apos;s app is in the same workspace.
+              Slack apps that share a workspace must all reply only when mentioned. With this off,
+              saving is refused while another Slack channel&apos;s app is in the same workspace.
             </p>
           )}
           <Field

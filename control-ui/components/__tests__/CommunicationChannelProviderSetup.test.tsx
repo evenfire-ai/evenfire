@@ -13,10 +13,10 @@ afterEach(() => {
 /** The hint and the panel copy are written out, not imported: the copy is the
  *  change, so a reworded component has to fail here. */
 const SHARED_WORKSPACE_HINT =
-  "Every Slack app in one workspace must reply only when mentioned. With this off, saving is refused while another Slack channel's app is in the same workspace."
+  "Slack apps that share a workspace must all reply only when mentioned. With this off, saving is refused while another Slack channel's app is in the same workspace."
 const SLACK_PANEL_DESCRIPTION =
   'Install your Slack app in the workspace, then paste the Signing Secret and Bot User OAuth token.'
-/** control-api now reads the workspace from the bot token when a channel is saved,
+/** control-api now checks a save against the workspace of the bot token,
  *  so the panel must no longer claim it is learned at verification. */
 const OLD_WORKSPACE_SENTENCE =
   'The workspace is detected when a user verifies a Slack conversation.'
