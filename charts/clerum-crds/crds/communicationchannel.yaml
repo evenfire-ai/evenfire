@@ -208,8 +208,8 @@ spec:
                         type: boolean
                         description: >
                           If true, only process messages that include an app mention of this bot (<@USER_ID>).
-                          Typed approval commands (/approve, /deny) always need a mention of this bot,
-                          whatever this flag says.
+                          Typed approval commands (/approve, /deny) need a mention of this bot in channels
+                          and group DMs, whatever this flag says; in a 1:1 DM they do not.
                 slackSettings:
                   type: object
                   description: >

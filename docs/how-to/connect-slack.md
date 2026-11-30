@@ -138,8 +138,9 @@ Do not go to Slack first. The manifest is here, and it needs nothing from Slack:
    - **Only reply when mentioned** (on by default). In a channel the app then
      only acts on `app_mention` events and messages that start with a mention
      of this app; a leading mention of another app or a person does not by
-     itself address this app. DMs always work. Approval commands must mention
-     the app either way: see [Approvals over Slack](#approvals-over-slack).
+     itself address this app. In a channel or group DM, approval commands must
+     mention the app. In a 1:1 DM they need no mention; type them with a
+     backslash (`\approve`): see [Approvals over Slack](#approvals-over-slack).
      If another Slack channel's app is in the same workspace, this must stay
      on: see [Several Slack apps in one workspace](#several-slack-apps-in-one-workspace).
    - **Reply in threads**: replies go in a thread on the triggering message.
@@ -391,7 +392,7 @@ allowlist and are rejected as approval identity.
 
 ## Talk to the agent
 
-Message the app in a confirmed conversation. In a DM any message reaches the
+Message the app in a confirmed conversation. In a 1:1 DM any message reaches the
 agent. In a channel, with the default **Only reply when mentioned**, mention the
 app. `workflow-approval-request-reader` verifies the Slack signature, hands the
 message to `channel-reader`, and `channel-reader` forwards it to `mcp-host` and
@@ -402,12 +403,14 @@ the agent answers inside a thread, but a reply you write in that thread still
 needs a mention while **Only reply when mentioned** is set. The gate
 (`slackCanUseEvent` in `workflow-approval-request-reader/src/server.ts`) accepts
 only `app_mention` events, messages whose text starts with a mention of this
-app, and typed approval commands, which then still need the mention (see
+app, and typed approval commands; in a channel or group DM, typed approval
+commands still need the mention (see
 [Typed approval commands](#typed-approval-commands)). Thread identity is used to decide where to post a reply,
 never whether to accept one. If threaded back-and-forth without tagging is what
 you want, turn **Only reply when mentioned** off, and accept that the agent then
-sees every message in that conversation. In a DM an ordinary message never
-needs a mention. A typed approval command still does, in a DM too (see
+sees every message in that conversation. In a 1:1 DM an ordinary message never
+needs a mention. In a 1:1 DM a typed approval command needs no mention either;
+use the backslash form (`\approve`) (see
 [Typed approval commands](#typed-approval-commands)).
 
 ## Approvals over Slack
@@ -454,8 +457,8 @@ matches it with `TOOL_APPROVAL_ACTION_RE` in `channel-reader/src/main.ts`.
 `workflow-approval-request-reader` treats a Slack click as a tool approval only
 when its value passes `isToolApprovalActionValue` (`src/toolApprovalAction.ts`,
 called from `slackToolApprovalActionIdentity` in `decisionHandler.ts`). Typing `/approve`,
-`/approve always`, or `/deny` works too, in a message that mentions the app
-(see [Typed approval commands](#typed-approval-commands)). A denial re-ask, a forced cron card, a
+`/approve always`, or `/deny` works too, in a message that mentions the app;
+in a 1:1 DM, `\approve`, `\approve always` or `\deny` with no mention (see [Typed approval commands](#typed-approval-commands)). A denial re-ask, a forced cron card, a
 guardrail ask, a live-tool card, and an OAuth connect card cannot store a
 grant. Their Host payload
 sets `alwaysApproveAllowed` to false, the **Always approve** button is left
@@ -483,10 +486,12 @@ Slack is enabled as an approval medium by default
 
 ### Typed approval commands
 
-A typed approval command counts only when the message mentions this app,
-anywhere in it. Start the message with the mention, as in `@YourApp /approve`
-or `@YourApp /deny`, so that Slack does not take it for a slash command, as
-it does with `/verify`. This holds in channels and in DMs, whatever **Only
+In channels and group DMs, a typed approval command counts only when the
+message mentions this app, anywhere in it. Start the message with the mention,
+as in `@YourApp /approve` or `@YourApp /deny`, so that Slack does not take it
+for a slash command, as it does with `/verify`. In a 1:1 DM it counts without a
+mention; type it with a backslash (`\approve`, `\deny`), because Slack takes a
+message that starts with `/` for a slash command. Both hold whatever **Only
 reply when mentioned** says. The commands are `/approve`, `/approve always`, `/deny`, the
 same three with a backslash (`\approve`, `\approve always`, `\deny`), and
 `/approve <workflow>` / `/deny <workflow>`. Case and extra spaces do not matter.
@@ -494,7 +499,7 @@ Once the mentions of this app are removed, the message must hold nothing but
 the command: a mention of another app or of a person makes it an ordinary
 message, not a command.
 
-Without the mention, even in a DM, the app approves or denies nothing and
+Without the mention, in a channel or group DM, the app approves or denies nothing and
 replies to a confirmed sender:
 
 > Approval commands must mention this bot. Send it again starting with a mention of me, for example: @bot /approve
