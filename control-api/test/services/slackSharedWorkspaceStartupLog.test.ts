@@ -1,5 +1,7 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
+import { ApiException } from '@kubernetes/client-node'
 import { config } from '../../src/config.js'
+import { safeErrorLogMessage } from '../../src/http/errorHandler.js'
 import type { K8sGateway } from '../../src/k8s.js'
 import {
   runSlackSharedWorkspaceStartupCheck,
@@ -80,6 +82,40 @@ function errorEvents(): Array<Record<string, unknown>> {
 
 function infoEvents(): Array<Record<string, unknown>> {
   return info.mock.calls.map(call => call[0] as Record<string, unknown>)
+}
+
+const HEADER_MARKER = 'fixture-audit-id-header-marker'
+const BODY_MARKER = 'fixture-status-body-marker'
+
+/**
+ * A real @kubernetes/client-node ApiException: its `.message` embeds the whole
+ * Status body and every response header. The body's own `message` is the text
+ * `safeErrorLogMessage` may keep, so the body marker sits in another field.
+ */
+function apiException(code: number, reason: string): ApiException<unknown> {
+  return new ApiException(
+    code,
+    reason,
+    {
+      kind: 'Status',
+      apiVersion: 'v1',
+      status: 'Failure',
+      message: `fixture ${reason}`,
+      reason,
+      details: { causes: [{ message: BODY_MARKER }] },
+      code,
+    },
+    { 'audit-id': HEADER_MARKER, 'content-type': 'application/json' }
+  )
+}
+
+function expectNoApiserverDetail(err: ApiException<unknown>, calls: unknown[][]) {
+  // Sanity: the real producer embeds both markers in its message.
+  expect(err.message).toContain(HEADER_MARKER)
+  expect(err.message).toContain(BODY_MARKER)
+  const logged = JSON.stringify(calls)
+  expect(logged).not.toContain(HEADER_MARKER)
+  expect(logged).not.toContain(BODY_MARKER)
 }
 
 function expectNoToken(tokens: string[]) {
@@ -173,7 +209,8 @@ describe('startup report of the shared-workspace mention rule', () => {
 
   it('a failed peer list: one error and no info line', async () => {
     const { gateway } = cluster([{ name: 'a', flag: false, workspace: T1 }])
-    gateway.listResource.mockRejectedValueOnce(new Error('apiserver unavailable'))
+    const err = apiException(500, 'InternalError')
+    gateway.listResource.mockRejectedValueOnce(err)
 
     await expect(
       runSlackSharedWorkspaceStartupCheck(gateway as unknown as K8sGateway)
@@ -181,10 +218,42 @@ describe('startup report of the shared-workspace mention rule', () => {
 
     expect(gateway.listResource).toHaveBeenCalledWith('communicationchannels', '*')
     expect(errorEvents()).toEqual([
-      expect.objectContaining({ event: 'slack_shared_workspace_startup_list_failed' }),
+      { event: 'slack_shared_workspace_startup_list_failed', err: safeErrorLogMessage(err) },
     ])
+    expect(typeof errorEvents()[0]!.err).toBe('string')
+    expectNoApiserverDetail(err, error.mock.calls)
     expect(info).not.toHaveBeenCalled()
     expect(fake.requests).toHaveLength(0)
+  })
+
+  it('an unreadable Secret: one error without apiserver detail, and the counts', async () => {
+    const { gateway, tokens } = cluster([{ name: 'a', flag: false, workspace: T1 }])
+    const err = apiException(403, 'Forbidden')
+    gateway.getSecret.mockRejectedValueOnce(err)
+
+    await runSlackSharedWorkspaceStartupCheck(gateway as unknown as K8sGateway)
+
+    expect(gateway.getSecret).toHaveBeenCalledWith('a-credentials', 'channels')
+    expect(errorEvents()).toEqual([
+      {
+        event: 'slack_shared_workspace_startup_channel_unreadable',
+        channel: 'channels/a',
+        err: safeErrorLogMessage(err),
+      },
+    ])
+    expect(typeof errorEvents()[0]!.err).toBe('string')
+    expectNoApiserverDetail(err, error.mock.calls)
+    expect(infoEvents()).toEqual([
+      {
+        event: 'slack_shared_workspace_startup_check',
+        slackChannels: 1,
+        unreadableChannels: 1,
+        violatingChannels: 0,
+        workspaceMismatches: 0,
+      },
+    ])
+    expect(fake.requests).toHaveLength(0)
+    expectNoToken(tokens)
   })
 
   it('a channel with only the reply flags is reported when it breaks the rule', async () => {
