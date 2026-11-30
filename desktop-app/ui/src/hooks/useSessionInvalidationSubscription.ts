@@ -5,7 +5,8 @@ import type { SessionInvalidationSubscriptionOptions } from './useSessionInvalid
 /**
  * Applies a main-process session invalidation: raises the deep-link barrier,
  * lifts the queue floors and drops every renderer-held link. The replay hook
- * lowers the barrier again once the replacement session is confirmed.
+ * lowers the barrier again once it confirms either the replacement session or
+ * a signed-out state.
  */
 export function useSessionInvalidationSubscription({
   vm,
