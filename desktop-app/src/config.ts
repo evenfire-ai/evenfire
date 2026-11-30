@@ -908,12 +908,19 @@ function carrySameProfileOrigin(
   existing: StoredRuntimeProfile | undefined,
   next: DesktopRuntimeConfig
 ): void {
-  if (!existing || typeof existing.config.profileUiBaseUrl !== 'string') return
+  if (!existing || !Object.prototype.hasOwnProperty.call(existing.config, 'profileUiBaseUrl')) {
+    return
+  }
   if (
     !sameDesktopRestEndpoint(existing.config.externalRestApiBaseUrl, next.externalRestApiBaseUrl)
   ) {
     return
   }
+  if (existing.config.profileUiBaseUrl === null) {
+    next.profileUiBaseUrl = null
+    return
+  }
+  if (typeof existing.config.profileUiBaseUrl !== 'string') return
   try {
     next.profileUiBaseUrl = validateProfileUiOrigin(
       existing.config.profileUiBaseUrl,
