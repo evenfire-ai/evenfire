@@ -1374,3 +1374,69 @@ describe('prevent removing the last supported channel provider', () => {
     expect(body.spec).toEqual(expect.objectContaining({ ...spec, hostRef: 'agent-a' }))
   })
 })
+
+/**
+ * Slack apps that share a workspace must all reply only when mentioned. control-api
+ * refuses a spec save that would break that with a 409 whose `message` names the
+ * conflicting channels; the page shows that message and the Slack panel explains
+ * the rule while replies to all messages are selected.
+ */
+describe('EditCommunicationChannelPage Slack shared-workspace refusal', () => {
+  /** The refusal body control-api sends; the page shows only `message`. */
+  const SHARED_WORKSPACE_REFUSAL = {
+    error: 'slack_shared_workspace_requires_mentions',
+    message:
+      'Slack channels in one workspace must all reply only when mentioned. Conflicting channels: channels/support-bot-b.',
+    channels: [{ namespace: 'channels', name: 'support-bot-b' }],
+  }
+  const SHARED_WORKSPACE_HINT =
+    "Every Slack app in one workspace must reply only when mentioned. With this off, saving is refused while another Slack channel's app is in the same workspace."
+  const OLD_WORKSPACE_SENTENCE =
+    'The workspace is detected when a user verifies a Slack conversation.'
+
+  it('explains the rule and shows the refusal message when the spec save is refused', async () => {
+    const refusalText = JSON.stringify(SHARED_WORKSPACE_REFUSAL)
+    vi.mocked(api.apiSend).mockRejectedValue(
+      api.formatApiError(
+        new Response(refusalText, { status: 409, statusText: 'Conflict' }),
+        refusalText
+      )
+    )
+    mockChannel('slack-channel', SLACK_CHANNEL_SPEC)
+    await renderLoadedPage()
+
+    expect(screen.getByRole('button', { name: 'Slack reply behavior' })).toHaveTextContent(
+      'Only when mentioned'
+    )
+    expect(screen.queryByText(SHARED_WORKSPACE_HINT)).not.toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Slack reply behavior' }))
+    fireEvent.click(screen.getByRole('option', { name: 'All messages' }))
+    expect(screen.getByRole('button', { name: 'Slack reply behavior' })).toHaveTextContent(
+      'All messages'
+    )
+    expect(screen.getByText(SHARED_WORKSPACE_HINT)).toBeInTheDocument()
+    expect(
+      screen.getByText(
+        'Install your Slack app in the workspace, then paste the Signing Secret and Bot User OAuth token.'
+      )
+    ).toBeInTheDocument()
+    expect(screen.queryByText(OLD_WORKSPACE_SENTENCE, { exact: false })).not.toBeInTheDocument()
+
+    fireEvent.click(screen.getByRole('button', { name: 'Save changes' }))
+
+    // The credentials panel renders its own alert, so the save banner is found by its text.
+    const banner = await screen.findByText(SHARED_WORKSPACE_REFUSAL.message, { exact: false })
+    expect(banner).toHaveAttribute('role', 'alert')
+    expect(banner).toHaveTextContent(`409 Conflict - ${SHARED_WORKSPACE_REFUSAL.message}`)
+    expect(api.apiSend).toHaveBeenCalledTimes(1)
+    const [method, path, body] = vi.mocked(api.apiSend).mock.calls[0] as [
+      string,
+      string,
+      { spec: { slackSettings?: { replyOnlyWhenMentioned?: boolean } } },
+    ]
+    expect(method).toBe('PUT')
+    expect(path).toBe('/api/v1/admin/communication-channels/slack-channel')
+    expect(body.spec.slackSettings?.replyOnlyWhenMentioned).toBe(false)
+    expect(navigation.push).not.toHaveBeenCalled()
+  })
+})

@@ -1053,3 +1053,78 @@ it('keeps access in step three and preserves provider credentials when going bac
   fireEvent.click(screen.getByRole('button', { name: 'Create channel' }))
   await waitFor(() => expect(api.apiSend).toHaveBeenCalled())
 })
+
+/**
+ * Slack apps that share a workspace must all reply only when mentioned, and
+ * control-api refuses a create that would break that with a 409 whose `message`
+ * names the conflicting channels. The page has to show that message, and the
+ * Slack panel has to explain the rule before the save.
+ */
+describe('CreateCommunicationChannelPage — Slack shared-workspace refusal', () => {
+  /** The refusal body control-api sends; the page shows only `message`. */
+  const SHARED_WORKSPACE_REFUSAL = {
+    error: 'slack_shared_workspace_requires_mentions',
+    message:
+      'Slack channels in one workspace must all reply only when mentioned. Conflicting channels: channels/support-bot-b.',
+    channels: [{ namespace: 'channels', name: 'support-bot-b' }],
+  }
+  const SHARED_WORKSPACE_HINT =
+    "Every Slack app in one workspace must reply only when mentioned. With this off, saving is refused while another Slack channel's app is in the same workspace."
+  const OLD_WORKSPACE_SENTENCE =
+    'The workspace is detected when a user verifies a Slack conversation.'
+
+  it('explains the rule and shows the refusal message when the create is refused', async () => {
+    const refusalText = JSON.stringify(SHARED_WORKSPACE_REFUSAL)
+    vi.mocked(api.apiSend).mockRejectedValue(
+      api.formatApiError(
+        new Response(refusalText, { status: 409, statusText: 'Conflict' }),
+        refusalText
+      )
+    )
+    render(
+      <ToastProvider>
+        <CreateCommunicationChannelPage />
+      </ToastProvider>
+    )
+    await fillStep1AndContinue()
+    selectProvider('Slack')
+
+    fireEvent.click(screen.getByRole('button', { name: 'Slack reply behavior' }))
+    fireEvent.click(screen.getByRole('option', { name: 'All messages' }))
+    expect(screen.getByRole('button', { name: 'Slack reply behavior' })).toHaveTextContent(
+      'All messages'
+    )
+    expect(screen.getByText(SHARED_WORKSPACE_HINT)).toBeInTheDocument()
+    expect(
+      screen.getByText(
+        'Install your Slack app in the workspace, then paste the Signing Secret and Bot User OAuth token.'
+      )
+    ).toBeInTheDocument()
+    expect(screen.queryByText(OLD_WORKSPACE_SENTENCE, { exact: false })).not.toBeInTheDocument()
+
+    fireEvent.change(screen.getByPlaceholderText('Your Slack App'), {
+      target: { value: 'Support Bot' },
+    })
+    fireEvent.change(screen.getByLabelText('Slack Signing Secret'), {
+      target: { value: 'fake-signing-secret' },
+    })
+    fireEvent.change(screen.getByLabelText('Slack Bot User OAuth Token'), {
+      target: { value: 'xoxb-fake-test-token' },
+    })
+    submitFromProviderStep()
+
+    expect(
+      await screen.findByText(SHARED_WORKSPACE_REFUSAL.message, { exact: false })
+    ).toBeInTheDocument()
+    expect(api.apiSend).toHaveBeenCalledTimes(1)
+    const [method, path, body] = vi.mocked(api.apiSend).mock.calls[0] as [
+      string,
+      string,
+      { spec: { slackSettings?: { replyOnlyWhenMentioned?: boolean } } },
+    ]
+    expect(method).toBe('POST')
+    expect(path).toBe('/api/v1/admin/communication-channels')
+    expect(body.spec.slackSettings?.replyOnlyWhenMentioned).toBe(false)
+    expect(mockPush).not.toHaveBeenCalled()
+  })
+})
