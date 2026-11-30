@@ -112,7 +112,7 @@ async function mountStorageDelete(
 function confirmStorageDelete() {
   fireEvent.click(
     within(screen.getByRole('dialog', { name: 'Delete session?' })).getByRole('button', {
-      name: 'Delete',
+      name: /Delete/,
     })
   )
 }

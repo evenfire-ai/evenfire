@@ -99,11 +99,7 @@ async function mountDelete(origin: 'thread' | 'sidebar', chatIds = ['chat-1', 'c
       screen.getAllByRole('button', { name: `Session actions for ${chats[row]!.title}` })[row]!
     )
   }
-  fireEvent.click(
-    origin === 'thread'
-      ? screen.getByRole('button', { name: 'Delete' })
-      : screen.getByRole('menuitem', { name: 'Delete' })
-  )
+  fireEvent.click(screen.getByRole('menuitem', { name: 'Delete' }))
   await screen.findByRole('dialog', { name: 'Delete session?' })
   // The session list is the blank dedicated view. A real navigation while its
   // confirmation is open makes the captured chat active, as an app notification
