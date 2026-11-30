@@ -32,7 +32,8 @@ export interface OutgoingMessage {
   threadId?: string
   /**
    * Reply target for workflow notifications (`Message.replyToMessageId`); `null`
-   * means top-level. Sent for Slack only; absent means mcp-host uses `threadId`.
+   * means top-level. Sent for Slack and for Teams personal and group chats
+   * (`replyThreadIdField`); absent means mcp-host uses `threadId`.
    */
   replyThreadId?: string | null
   channelAttachmentIds?: string[]
@@ -222,6 +223,25 @@ function isHostDrainingResponseBody(body: unknown): boolean {
     if (nested.code === 'host_draining') return true
   }
   return false
+}
+
+/**
+ * The `replyThreadId` field of the mcp-host payloads: the reply target of
+ * workflow notifications (`Message.replyToMessageId`, `null` = top-level). Sent
+ * for Slack and for Teams personal and group chats, which have no session
+ * thread. A Teams channel replies in its session thread, so mcp-host uses
+ * `threadId` there; Telegram and email send no key either.
+ */
+export function replyThreadIdField(
+  message: Message
+): { replyThreadId: string | null } | Record<string, never> {
+  if (
+    message.channelType === 'slack' ||
+    (message.channelType === 'teams' && message.providerIdentity?.providerChannelType !== 'channel')
+  ) {
+    return { replyThreadId: message.replyToMessageId ?? null }
+  }
+  return {}
 }
 
 function isStructuredErrorMessageResponse(body: unknown): body is MessageResponse {
@@ -453,9 +473,7 @@ export class RPCClient {
       messageId: message.messageId,
       hostRef: config.hostRef,
       threadId: message.threadId,
-      ...(message.channelType === 'slack'
-        ? { replyThreadId: message.replyToMessageId ?? null }
-        : {}),
+      ...replyThreadIdField(message),
       ...(message.channelAttachmentIds && message.channelAttachmentIds.length > 0
         ? { channelAttachmentIds: message.channelAttachmentIds }
         : {}),
@@ -790,9 +808,7 @@ export class RPCClient {
         messageId: message.messageId,
         timestamp: message.timestamp.toISOString(),
         threadId: message.threadId,
-        ...(message.channelType === 'slack'
-          ? { replyThreadId: message.replyToMessageId ?? null }
-          : {}),
+        ...replyThreadIdField(message),
       },
     }
 

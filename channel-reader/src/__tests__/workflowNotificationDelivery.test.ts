@@ -380,6 +380,89 @@ describe('WorkflowApprovalCoordinator notification delivery', () => {
     )
   })
 
+  /**
+   * D16-T3 (X707; R135, R741): the `workflowTrigger` that mcp-host's trigger tool
+   * emits for a Teams personal chat, copied from the D16-T2 run of
+   * `mcp-host/src/workflow/__tests__/callerContextReplyThread.test.ts`.
+   */
+  const TEAMS_PERSONAL_CHAT_WORKFLOW_TRIGGER = {
+    namespace: 'sandbox-recipes',
+    name: 'due-diligence',
+    caller: 'sandbox-recipes/source-recipe',
+    requesterUserId: '00000000-0000-4000-8000-000000000001',
+    conversationId: 'personal-conversation-1',
+    providerBinding: {
+      medium: 'teams',
+      providerChannelId: 'personal-conversation-1',
+      providerWorkspaceId: 'tenant-1',
+      providerThreadId: 'chat-reply-1',
+    },
+  } as const
+
+  it('D16-T3: replies to the source message of a Teams personal chat approval', async () => {
+    const teams = adapter('teams')
+    const { coordinator, notificationDeliveryClient } = coordinatorFor({
+      delivery: approvalDelivery({
+        medium: 'teams',
+        providerUserId: 'teams-user-1',
+        providerWorkspaceId: 'tenant-1',
+        providerChannelId: 'personal-conversation-1',
+        payload: { metadata: { workflowTrigger: TEAMS_PERSONAL_CHAT_WORKFLOW_TRIGGER } },
+      }),
+      medium: 'teams',
+      adapter: teams,
+    })
+
+    await coordinator.pollNotifications()
+
+    expect(teams.sendMessage).toHaveBeenCalledTimes(1)
+    expect(teams.sendMessage).toHaveBeenCalledWith(
+      'personal-conversation-1',
+      'Approve workflow due-diligence-package?',
+      'chat-reply-1',
+      undefined,
+      expect.any(Object)
+    )
+    // Witness: the delivery completed.
+    expect(notificationDeliveryClient.acknowledge).toHaveBeenCalledTimes(1)
+  })
+
+  it('D16-T3: replies to the source message of a Teams personal chat completion', async () => {
+    const teams = adapter('teams')
+    const workflowTrigger = TEAMS_PERSONAL_CHAT_WORKFLOW_TRIGGER
+    const { coordinator, notificationDeliveryClient } = coordinatorFor({
+      delivery: completedDelivery({
+        medium: 'teams',
+        providerUserId: 'teams-user-1',
+        providerWorkspaceId: 'tenant-1',
+        providerChannelId: 'personal-conversation-1',
+        // Built as control-api/src/db.ts builds it from the approval's workflowTrigger.
+        payload: {
+          providerMedium: workflowTrigger.providerBinding.medium,
+          providerChannelId: workflowTrigger.providerBinding.providerChannelId,
+          providerWorkspaceId: workflowTrigger.providerBinding.providerWorkspaceId,
+          providerConversationId: workflowTrigger.conversationId,
+          providerThreadId: workflowTrigger.providerBinding.providerThreadId,
+        },
+      }),
+      medium: 'teams',
+      adapter: teams,
+    })
+
+    await coordinator.pollNotifications()
+
+    expect(teams.sendMessage).toHaveBeenCalledTimes(1)
+    expect(teams.sendMessage).toHaveBeenCalledWith(
+      'personal-conversation-1',
+      expect.any(String),
+      'chat-reply-1',
+      undefined,
+      expect.any(Object)
+    )
+    // Witness: the delivery completed.
+    expect(notificationDeliveryClient.acknowledge).toHaveBeenCalledTimes(1)
+  })
+
   it('posts Teams workflow approvals at the root when thread replies are disabled', async () => {
     const teams = adapter('teams')
     const providerChannelId = '19:channel-1@thread.tacv2'
