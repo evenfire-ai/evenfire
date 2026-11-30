@@ -231,6 +231,65 @@ describe('evaluateDerivedFileReads (file_read rules over another tool’s reads)
     expect(decisionOf(allowOnly, { paths: ['.'], wholeWorkspace: true })).toBe('allow')
   })
 
+  // A tool allow that is not a file_read rule, as on an allowlist Host.
+  const allowReader: GuardrailRule = {
+    id: 'allow-reader',
+    action: 'allow',
+    match: { tool: { provenance: 'native', name: 'reader_tool' } },
+  }
+
+  it('a whole-workspace read takes the unmatched ask unless a rule matches every file', () => {
+    // `outside secrets` matches the root, but not secrets/a: file_read asks for that file.
+    const outside = [allowReader, fileReadRule('allow-outside', 'allow', 'outside', 'secrets')]
+    expect(decisionOf(outside, { paths: ['secrets/a'] })).toBe('ask')
+    expect(decisionOf(outside, { paths: ['.'] })).toBe('allow')
+    expect(decisionOf(outside, { paths: ['.'], wholeWorkspace: true })).toBe('ask')
+    // Without the root among the paths, the read still takes the default.
+    const allowlist = [allowReader, fileReadRule('allow-pub', 'allow', 'under', 'pub')]
+    expect(decisionOf(allowlist, { paths: [], wholeWorkspace: true })).toBe('ask')
+    // A rule with no /path predicate matches every file, and contributes.
+    expect(decisionOf([allowNative], { paths: [], wholeWorkspace: true })).toBe('allow')
+    const askAll: GuardrailRule = {
+      id: 'ask-all',
+      action: 'ask',
+      match: { tool: { provenance: 'native', name: 'file_read' } },
+    }
+    expect(
+      evaluateDerivedFileReads(compileRules([askAll]), { paths: [], wholeWorkspace: true })
+    ).toEqual([
+      {
+        phase: 'pre',
+        source: 'host_rule',
+        sourceId: 'ask-all',
+        decision: 'ask',
+        reasonCode: 'rule:ask-all',
+      },
+    ])
+  })
+
+  it('a subtree read takes the unmatched ask unless a rule matches every file inside it', () => {
+    const allowEquals = [allowReader, fileReadRule('allow-pub', 'allow', 'equals', 'pub')]
+    expect(decisionOf(allowEquals, { paths: ['pub'] })).toBe('allow')
+    expect(decisionOf(allowEquals, { paths: ['pub'], subtrees: true })).toBe('ask')
+    const allowUnder = [allowReader, fileReadRule('allow-pub', 'allow', 'under', 'pub')]
+    expect(decisionOf(allowUnder, { paths: ['pub/docs'], subtrees: true })).toBe('allow')
+    const allowOutside = [allowReader, fileReadRule('allow-out', 'allow', 'outside', 'pub/secret')]
+    // pub/secret is inside pub, so some file in pub is not outside it.
+    expect(decisionOf(allowOutside, { paths: ['pub'] })).toBe('allow')
+    expect(decisionOf(allowOutside, { paths: ['pub'], subtrees: true })).toBe('ask')
+    // Disjoint trees: every file in src is outside pub/secret.
+    expect(decisionOf(allowOutside, { paths: ['src'], subtrees: true })).toBe('allow')
+  })
+
+  it('a subtree at the workspace root is read as the whole workspace', () => {
+    const rules = [allowNative, fileReadRule('deny-secrets', 'deny', 'under', 'secrets')]
+    for (const root of ['.', './', 'src/..']) {
+      // Control: file_read on the root itself is allowed.
+      expect(decisionOf(rules, { paths: [root] }), root).toBe('allow')
+      expect(decisionOf(rules, { paths: [root], subtrees: true }), root).toBe('deny')
+    }
+  })
+
   it('rules for other tools never contribute', () => {
     const rules: GuardrailRule[] = [
       allowNative,

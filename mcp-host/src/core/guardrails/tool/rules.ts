@@ -9,6 +9,7 @@
  * NOTE (spec §6.1): an `allow` is an affirmative grant over the WHOLE call — a
  * rule that pins only some arguments still permits arbitrary values in the rest.
  */
+import { posix as pathPosix } from 'path'
 import type { FileReads } from '../../interfaces'
 import type { GuardrailRule } from '../config'
 import type { Contributor } from '../types'
@@ -163,15 +164,50 @@ function canMatchInside(p: ArgumentPredicate, base: string): boolean {
 }
 
 /**
+ * Whether `path` names the workspace root. Path predicates are lexical, so no
+ * workspace path is "under" `.`: a subtree there is the whole workspace.
+ */
+function isWorkspaceRoot(path: string): boolean {
+  const normalized = pathPosix.normalize(path)
+  return normalized === '.' || normalized === './'
+}
+
+/**
+ * Whether `rule` matches `file_read {path}` for every file under `base`, or
+ * for every workspace file when `base` is undefined. Only shapes that provably
+ * hold count, so any other rule leaves room for a file no rule matches.
+ */
+function matchesEveryFile(rule: GuardrailRule, base: string | undefined): boolean {
+  if (!toolMatches(rule, FILE_READ_IDENTITY)) return false
+  return ((rule.match.arguments ?? []) as ArgumentPredicate[]).every(p => {
+    if (p.pointer !== FILE_READ_PATH_POINTER) {
+      // The whole arguments, or a part of the path, depend on the path.
+      if (p.pointer === '' || p.pointer.startsWith(`${FILE_READ_PATH_POINTER}/`)) return false
+      return evaluatePredicate({ path: base ?? '.' }, p)
+    }
+    if (p.type === 'json') return p.op === 'exists'
+    if (p.type !== 'path' || base === undefined || typeof p.value !== 'string') return false
+    if (p.op === 'under') return isUnder(base, p.value)
+    // Disjoint trees: no file under `base` is under the value.
+    if (p.op === 'outside') return !isUnder(base, p.value) && !isUnder(p.value, base)
+    return false
+  })
+}
+
+/**
  * What the Host's `file_read` rules give each read a native tool declares
  * (`Tool.fileReads`). A read the tool does not declare is not covered.
  *
  * - Each declared path P gets `file_read {path: P}`'s contributions, allow rules
  *   included, or the unmatched default when none matches.
  * - With `subtrees`, P may be a directory whose whole subtree the tool reads,
- *   so every ask/deny `file_read` rule naming a path inside P also contributes.
+ *   so every ask/deny `file_read` rule naming a path inside P also contributes,
+ *   and the unmatched default too unless one rule matches every file in P. A
+ *   subtree at the workspace root is read as the whole workspace.
  * - A whole-workspace read takes every ask/deny `file_read` rule with a `/path`
  *   predicate, whatever its value: some file in the workspace may match it.
+ *   It also takes every rule that matches every file, and the unmatched
+ *   default when there is none.
  *
  * Hooks are not consulted: they see the real tool call under its own name, so
  * a hook's `file_read` policy does not reach these reads. Empty when the Host
@@ -183,21 +219,31 @@ export function evaluateDerivedFileReads(
 ): Array<Contributor<Record<string, unknown>, string>> {
   if (!compiled.hasRules) return []
   const out: Array<Contributor<Record<string, unknown>, string>> = []
+  let wholeWorkspace = reads.wholeWorkspace === true
   for (const path of reads.paths) {
     const direct = evaluateRules(compiled, FILE_READ_IDENTITY, { path })
     out.push(...(direct.length > 0 ? direct : [UNMATCHED_FILE_READ]))
     if (!reads.subtrees) continue
+    if (isWorkspaceRoot(path)) {
+      wholeWorkspace = true
+      continue
+    }
     for (const rule of compiled.rules) {
       if (!isStrictFileReadRule(rule)) continue
       if (pathPredicates(rule).some(p => canMatchInside(p, path))) out.push(ruleContribution(rule))
     }
+    if (!compiled.rules.some(rule => matchesEveryFile(rule, path))) out.push(UNMATCHED_FILE_READ)
   }
-  if (reads.wholeWorkspace) {
+  if (wholeWorkspace) {
+    let everyFileMatched = false
     for (const rule of compiled.rules) {
-      if (isStrictFileReadRule(rule) && pathPredicates(rule).length > 0) {
+      const everyFile = matchesEveryFile(rule, undefined)
+      everyFileMatched ||= everyFile
+      if (everyFile || (isStrictFileReadRule(rule) && pathPredicates(rule).length > 0)) {
         out.push(ruleContribution(rule))
       }
     }
+    if (!everyFileMatched) out.push(UNMATCHED_FILE_READ)
   }
   return out
 }
