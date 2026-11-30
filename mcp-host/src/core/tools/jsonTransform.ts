@@ -193,10 +193,17 @@ export class JsonTransformTool implements Tool {
           return { ok: false, error: 'Error: the file is larger than 5 MiB.' }
         }
         // Read at most one byte past the cap, so a file that grew after the
-        // size check is refused rather than read whole.
-        const buffer = Buffer.alloc(JSON_TRANSFORM_MAX_FILE_BYTES + 1)
+        // size check is refused rather than read whole. The buffer starts one
+        // byte past the size stat gave, and grows only when the file did.
+        let buffer = Buffer.alloc(stat.size + 1)
         let length = 0
-        while (length < buffer.length) {
+        for (;;) {
+          if (length === buffer.length) {
+            if (length > JSON_TRANSFORM_MAX_FILE_BYTES) break
+            const grown = Buffer.alloc(Math.min(2 * length, JSON_TRANSFORM_MAX_FILE_BYTES + 1))
+            buffer.copy(grown, 0, 0, length)
+            buffer = grown
+          }
           const { bytesRead } = await handle.read(buffer, length, buffer.length - length, length)
           if (bytesRead === 0) break
           length += bytesRead

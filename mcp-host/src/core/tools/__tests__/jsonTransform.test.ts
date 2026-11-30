@@ -1,6 +1,14 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { execFileSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, truncateSync, writeFileSync } from 'node:fs'
+import {
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  truncateSync,
+  writeFileSync,
+} from 'node:fs'
 import { open } from 'node:fs/promises'
 import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
@@ -329,6 +337,25 @@ describe('JsonTransformTool with file', () => {
     expect(
       strip(await tool.execute({ file: 'data/a.json', operation: 'length', path: 'items' }))
     ).toEqual({ content: '2', is_error: false })
+  })
+
+  it('allocates a read buffer sized to the file, not to the 5 MiB cap', async () => {
+    const fileBytes = statSync(join(root, 'data', 'a.json')).size
+    const alloc = vi.spyOn(Buffer, 'alloc')
+    try {
+      const result = await new JsonTransformTool(root).execute({
+        file: 'data/a.json',
+        operation: 'length',
+        path: 'items',
+      })
+      expect(strip(result)).toEqual({ content: '2', is_error: false })
+      const sizes = alloc.mock.calls.map(([size]) => size)
+      // The read buffer: one byte past the file's size, so growth shows as EOF.
+      expect(sizes).toContain(fileBytes + 1)
+      expect(Math.max(...sizes)).toBe(fileBytes + 1)
+    } finally {
+      alloc.mockRestore()
+    }
   })
 
   it('a file that starts with a UTF-8 byte order mark is read; an input keeps its old result', async () => {
