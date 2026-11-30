@@ -1,9 +1,11 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createHash, createHmac } from 'node:crypto'
 import request from 'supertest'
 import { createApp } from '../src/app.js'
+import { config } from '../src/config.js'
 import { encodeSlackTargetId } from '../src/utils/slackTargetId.js'
 import { encodeTeamsTargetId } from '../src/utils/teamsTargetId.js'
+import { type FakeSlackAuthTest, startFakeSlackAuthTest } from './helpers/fakeSlackAuthTest.js'
 import { MockGateway } from './mockGateway.js'
 
 const READER_TOKEN = 'dev-wa-reader-token'
@@ -326,9 +328,26 @@ describe('Slack target proxy routes', () => {
   let app: ReturnType<typeof createApp>
   let gateway: MockGateway
   let targetId: string
+  // verify-signature reads the target bot's identity from Slack auth.test.
+  // Tests that stub `fetch` never reach this fake.
+  let slackApi: FakeSlackAuthTest
+  let previousSlackApiRoot: string
+
+  beforeAll(async () => {
+    slackApi = await startFakeSlackAuthTest()
+    previousSlackApiRoot = config.workflowApprovalSlackApiRoot
+    config.workflowApprovalSlackApiRoot = slackApi.baseUrl
+  })
+
+  afterAll(async () => {
+    config.workflowApprovalSlackApiRoot = previousSlackApiRoot
+    await slackApi.close()
+  })
 
   beforeEach(async () => {
     mockPoolQuery.mockReset()
+    slackApi.reset()
+    slackApi.identity('xoxb-test-token', 'T123', 'U0BOTFIXTURE')
     gateway = new MockGateway('channels')
     targetId = await seedSlackTarget(gateway)
     app = createApp(gateway as never)
@@ -357,7 +376,9 @@ describe('Slack target proxy routes', () => {
       providerWorkspaceId: 'T123',
       replyInThreads: true,
       replyOnlyWhenMentioned: true,
+      botUserId: 'U0BOTFIXTURE',
     })
+    expect(slackApi.requests).toEqual([{ path: '/api/auth.test', token: 'xoxb-test-token' }])
   })
 
   it('infers the Slack workspace from a signed event when the target has none configured', async () => {
@@ -386,7 +407,9 @@ describe('Slack target proxy routes', () => {
       ok: true,
       communicationChannelRef: 'channels/slack-app-unbound',
       providerWorkspaceId: 'T-INFERRED',
+      botUserId: 'U0BOTFIXTURE',
     })
+    expect(slackApi.requests).toEqual([{ path: '/api/auth.test', token: 'xoxb-test-token' }])
   })
 
   it('updates Slack messages through the stored bot token', async () => {
