@@ -47,6 +47,7 @@ const original = {
   approval: appConfig.enableApproval,
   stateless: appConfig.statelessLifecycle,
   nativeStateless: appConfig.nativeTool.statelessLifecycle,
+  nativeToolPresentation: appConfig.nativeToolPresentation,
   token: process.env.MCP_HOST_GFS_TOKEN,
 }
 const taskIds = new Set<string>()
@@ -75,6 +76,7 @@ afterEach(async () => {
   appConfig.enableApproval = original.approval
   appConfig.statelessLifecycle = original.stateless
   appConfig.nativeTool.statelessLifecycle = original.nativeStateless
+  appConfig.nativeToolPresentation = original.nativeToolPresentation
   if (original.token === undefined) delete process.env.MCP_HOST_GFS_TOKEN
   else process.env.MCP_HOST_GFS_TOKEN = original.token
   vi.unstubAllEnvs()
@@ -102,6 +104,7 @@ async function runApproval(options: {
   native?: boolean
   manager?: ConversationManager
   mcp?: McpManager
+  toolTurns?: ToolCall[][]
   observe?: (taskId: string) => void
 }) {
   process.env.MCP_HOST_GFS_TOKEN =
@@ -137,6 +140,10 @@ async function runApproval(options: {
     channelType,
     approvalMode: 'manual',
   })
+  let toolTurn = 0
+  const initialCalls = options.toolTurns?.[0] ?? [
+    { id: 'call-approval-display', name: TOOL_NAME, arguments: TOOL_ARGS },
+  ]
   const provider: SingleTurnProvider = {
     getProviderType: () => 'claude',
     classifyError: () => {
@@ -149,9 +156,18 @@ async function runApproval(options: {
     })),
     completeSingleTurnWithTools: vi.fn(async () => {
       options.observe?.(task.id)
+      const calls = options.toolTurns ? (options.toolTurns[toolTurn++] ?? []) : initialCalls
+      if (calls.length === 0) {
+        return {
+          content: 'Done.',
+          tool_calls: null,
+          usage,
+          finish_reason: FinishReason.Stop,
+        }
+      }
       return {
         content: null,
-        tool_calls: [{ id: 'call-approval-display', name: TOOL_NAME, arguments: TOOL_ARGS }],
+        tool_calls: calls,
         usage,
         finish_reason: FinishReason.ToolUse,
       }
@@ -191,9 +207,10 @@ async function runApproval(options: {
     scheduler.stop()
   }
   taskIds.add(task.id)
+  const approvalCallId = initialCalls[0]?.id
   expect(executor.pendingApproval).toMatchObject({
     tool_name: TOOL_NAME,
-    tool_call_id: 'call-approval-display',
+    tool_call_id: approvalCallId,
   })
   expect(conversation.state).toBe('awaiting_approval')
   return { executor, manager, conversation, taskId: task.id }
@@ -318,5 +335,136 @@ describe('approval display name regression', () => {
     const projected = await observeApproval(coldManager, 'approval-display-chat')
     expect(projected.listed).toMatchObject({ requestId, displayName: 'Clerum' })
     expect(projected.message).toMatchObject({ requestId, displayName: 'Clerum' })
+  })
+})
+
+describe('approval display name classification paths', () => {
+  it('classifies the real native target after an auto-mode bridge rewrite', async () => {
+    appConfig.nativeToolPresentation = 'auto'
+    const events: ProgressEvent[] = []
+    const result = await runApproval({
+      toolTurns: [
+        [
+          {
+            id: 'bridge-native-call',
+            name: 'clerum__tool_call',
+            arguments: { name: TOOL_NAME, arguments: TOOL_ARGS },
+          },
+        ],
+      ],
+      observe: taskId => {
+        const reporter = progressReporterRegistry.get(taskId)
+        expect(reporter).toBeDefined()
+        progressSubscriptions.add(reporter!.subscribe(event => events.push(event)))
+      },
+    })
+
+    expect(result.executor.pendingApproval).toMatchObject({
+      tool_name: TOOL_NAME,
+      tool_call_id: 'bridge-native-call',
+      tool_kind: 'internal_tool',
+    })
+    expect(events.find(event => event.type === 'suspended')).toMatchObject({
+      data: {
+        taskId: result.taskId,
+        requestId: result.executor.pendingApproval!.request_id,
+        displayName: 'Evenfire',
+      },
+    })
+    expect((await observeApproval(result.manager, 'approval-display-chat')).message).toMatchObject({
+      requestId: result.executor.pendingApproval!.request_id,
+      displayName: 'Evenfire',
+    })
+    expect(result.executor.executorState).toBe('waiting_approval')
+  })
+
+  it('keeps the native winner and label when an MCP tool has the same name', async () => {
+    const mcp = await externalCatalog()
+    const externalCall = vi.spyOn(mcp, 'callTool')
+    const nativeRequest = vi.fn(
+      async () =>
+        new Response(JSON.stringify({ name: 'fixture' }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        })
+    )
+    vi.stubGlobal('fetch', nativeRequest)
+    const events: ProgressEvent[] = []
+    const result = await runApproval({
+      mcp,
+      toolTurns: [[{ id: 'native-collision-call', name: TOOL_NAME, arguments: TOOL_ARGS }], []],
+      observe: taskId => {
+        const reporter = progressReporterRegistry.get(taskId)
+        expect(reporter).toBeDefined()
+        if (events.length === 0)
+          progressSubscriptions.add(reporter!.subscribe(event => events.push(event)))
+      },
+    })
+
+    expect(result.executor.pendingApproval).toMatchObject({
+      tool_name: TOOL_NAME,
+      tool_call_id: 'native-collision-call',
+      tool_kind: 'internal_tool',
+    })
+    expect(events.find(event => event.type === 'suspended')).toMatchObject({
+      data: { displayName: 'Evenfire' },
+    })
+    await result.executor.resumeAfterApproval(false, 'approval-display-user')
+    expect(result.executor.executorState).toBe('completed')
+    expect(nativeRequest).toHaveBeenCalledTimes(1)
+    expect(externalCall).not.toHaveBeenCalled()
+  })
+
+  it('re-gates a second native call after approval resumption with a new label binding', async () => {
+    const nativeRequest = vi.fn(
+      async () =>
+        new Response(JSON.stringify({ name: 'fixture' }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        })
+    )
+    vi.stubGlobal('fetch', nativeRequest)
+    const events: ProgressEvent[] = []
+    let subscribed = false
+    const result = await runApproval({
+      toolTurns: [
+        [{ id: 'native-first-call', name: TOOL_NAME, arguments: TOOL_ARGS }],
+        [{ id: 'native-second-call', name: TOOL_NAME, arguments: TOOL_ARGS }],
+      ],
+      observe: taskId => {
+        if (subscribed) return
+        subscribed = true
+        const reporter = progressReporterRegistry.get(taskId)
+        expect(reporter).toBeDefined()
+        progressSubscriptions.add(reporter!.subscribe(event => events.push(event)))
+      },
+    })
+    const firstRequestId = result.executor.pendingApproval!.request_id
+
+    await result.executor.resumeAfterApproval(false, 'approval-display-user')
+
+    expect(result.executor.pendingApproval).toMatchObject({
+      tool_name: TOOL_NAME,
+      tool_call_id: 'native-second-call',
+      tool_kind: 'internal_tool',
+    })
+    expect(result.executor.pendingApproval!.request_id).not.toBe(firstRequestId)
+    expect(nativeRequest).toHaveBeenCalledTimes(1)
+    expect(events.filter(event => event.type === 'suspended').map(event => event.data)).toEqual([
+      expect.objectContaining({
+        taskId: result.taskId,
+        requestId: firstRequestId,
+        displayName: 'Evenfire',
+      }),
+      expect.objectContaining({
+        taskId: result.taskId,
+        requestId: result.executor.pendingApproval!.request_id,
+        displayName: 'Evenfire',
+      }),
+    ])
+    expect((await observeApproval(result.manager, 'approval-display-chat')).message).toMatchObject({
+      requestId: result.executor.pendingApproval!.request_id,
+      displayName: 'Evenfire',
+    })
   })
 })
