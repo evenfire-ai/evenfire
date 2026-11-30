@@ -454,6 +454,56 @@ describe('JsonTransformTool result bound (indented size and depth)', () => {
     }
   })
 
+  it('a 5 MiB file that would indent to about 530 MB is refused before any indented text is built', async () => {
+    // The round-1 shape: 100 nested arrays around about 2.6M zeros, just under the file cap.
+    const depth = 100
+    const count = Math.floor((JSON_TRANSFORM_MAX_FILE_BYTES - 2 * depth + 1) / 2)
+    const text = '['.repeat(depth) + new Array(count).fill('0').join(',') + ']'.repeat(depth)
+    expect(Buffer.byteLength(text)).toBeLessThanOrEqual(JSON_TRANSFORM_MAX_FILE_BYTES)
+    expect(Buffer.byteLength(text)).toBeGreaterThan(JSON_TRANSFORM_MAX_FILE_BYTES - 2)
+    writeFileSync(join(root, 'wide.json'), text)
+    const tool = new JsonTransformTool(root)
+    // Any indenting stringify call is recorded and fails at once, so a bound
+    // checked after the text is built fails here instead of allocating it.
+    const stringify = JSON.stringify
+    const indentCalls: unknown[] = []
+    const spy = vi
+      .spyOn(JSON, 'stringify')
+      .mockImplementation((...args: Parameters<typeof JSON.stringify>) => {
+        if (args[2] !== undefined) {
+          indentCalls.push(args[2])
+          throw new Error('indented text was built')
+        }
+        return stringify(...args)
+      })
+    const results: Array<ReturnType<typeof strip>> = []
+    let wideIndentCalls: number
+    let control: ReturnType<typeof strip>
+    try {
+      // One call per indenting site: the result, stringify at the root, stringify at a path.
+      for (const call of [
+        { operation: 'get' },
+        { operation: 'stringify' },
+        { operation: 'stringify', path: '0' },
+      ]) {
+        results.push(strip(await tool.execute({ file: 'wide.json', ...call })))
+      }
+      wideIndentCalls = indentCalls.length
+      // Control: a small result does reach the indenting stringify, so the spy
+      // sees the calls the tool makes.
+      control = strip(await tool.execute({ input: '{"a":1}', operation: 'parse' }))
+    } finally {
+      spy.mockRestore()
+    }
+    expect(results).toEqual([TOO_LARGE, TOO_LARGE, TOO_LARGE])
+    expect(wideIndentCalls).toBe(0)
+    expect(control).toEqual({
+      content: 'Transform error: indented text was built',
+      is_error: true,
+    })
+    expect(indentCalls).toEqual([2])
+  })
+
   it.each([
     ['a flat object', (pad: string) => ({ k: pad, n: 1, e: [], o: {} })],
     [
