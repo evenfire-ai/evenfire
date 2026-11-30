@@ -21,6 +21,7 @@ import type {
   SessionRow,
   SweptChannelAttachmentRef,
 } from '../db/worker/protocol'
+import { CHANNEL_ATTACHMENT_HYDRATION_LIMIT } from '../internalTools/channelAttachmentHydration'
 import {
   ChannelAttachmentStore,
   ChannelAttachmentStoreError,
@@ -489,6 +490,7 @@ describe('X2 & X3 — ChannelAttachmentStore, SQLite migration 020, and worker o
         kind: 'list_active_channel_attachments',
         sessionKey: session.session_key,
         linkedUserId: 'linked-user-a',
+        limit: CHANNEL_ATTACHMENT_HYDRATION_LIMIT,
         nowEpoch: pastTtl,
       },
       deps
@@ -922,5 +924,69 @@ describe('X2 & X3 — ChannelAttachmentStore, SQLite migration 020, and worker o
     releaseActive()
     const activeRes = await activePut
     expect(activeRes.byteLength).toBe(50)
+  })
+
+  describe('R1-L22 (X408): putStream compares received bytes with declaredBytes', () => {
+    const LINKED = 'linked-user-l22'
+    const USER_QUOTA = 1000
+    const makeStore = () =>
+      new ChannelAttachmentStore({
+        hostWorkspaceRoot: tmpDir,
+        sessionStoreMode: 'sqlite',
+        hostQuotaBytes: 10_000,
+        userQuotaBytes: USER_QUOTA,
+        statfsFn: HEALTHY_STATFS,
+      })
+
+    it.each([
+      { id: 'L22-T1 (R422)', streamed: 1000 },
+      { id: 'L22-T2 (R423)', streamed: 5 },
+    ])(
+      '$id: declared 10, streamed $streamed -> storage_write_failed, nothing stored or counted',
+      async ({ streamed }) => {
+        const store = makeStore()
+        let streamRead = false
+        await expect(
+          store.putStream({
+            linkedUserId: LINKED,
+            declaredBytes: 10,
+            stream: (async function* () {
+              streamRead = true
+              yield Buffer.alloc(streamed, 0x61)
+            })(),
+          })
+        ).rejects.toMatchObject({ code: 'storage_write_failed' })
+        // Witness: the store opened its partial and consumed the stream.
+        expect(streamRead).toBe(true)
+        const entries = await fs.readdir(channelAttachmentStoreDir(tmpDir))
+        expect(entries.filter(e => e.endsWith('.bin') || e.endsWith('.partial'))).toEqual([])
+        // Nothing was counted: the user's whole quota is still available.
+        const full = await putTestBuffer(store, {
+          bytes: Buffer.alloc(USER_QUOTA, 0x62),
+          linkedUserId: LINKED,
+        })
+        expect(full.byteLength).toBe(USER_QUOTA)
+      }
+    )
+
+    it('L22-T3: declared equals streamed -> stored and counted', async () => {
+      const store = makeStore()
+      const put = await store.putStream({
+        linkedUserId: LINKED,
+        declaredBytes: 10,
+        stream: (async function* () {
+          yield Buffer.alloc(4, 0x63)
+          yield Buffer.alloc(6, 0x64)
+        })(),
+      })
+      expect(put.byteLength).toBe(10)
+      expect(await fs.readdir(channelAttachmentStoreDir(tmpDir))).toEqual([
+        `${put.attachmentId}.bin`,
+      ])
+      // The 10 bytes count against the user quota.
+      await expect(
+        putTestBuffer(store, { bytes: Buffer.alloc(USER_QUOTA - 9, 0x65), linkedUserId: LINKED })
+      ).rejects.toMatchObject({ code: 'quota_exceeded' })
+    })
   })
 })

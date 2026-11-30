@@ -53,8 +53,17 @@ export function attachmentOnlyUserInputMarker(attachmentCount: number): string {
 }
 
 /**
- * Hydrate all active retained `conversation_attachments` rows for
- * `(sessionKey, linkedUserId)` from the durable store (`X10`, `R34`, `R37`, `R87`).
+ * Maximum retained rows hydrated per turn (X402, owner decision D9). It is at
+ * least `FILE_REFERENCE_MAX_COUNT` (10), so the current turn's rows, the
+ * newest, are always inside the window.
+ */
+export const CHANNEL_ATTACHMENT_HYDRATION_LIMIT = 50
+
+/**
+ * Hydrate the newest `CHANNEL_ATTACHMENT_HYDRATION_LIMIT` active retained
+ * `conversation_attachments` rows for `(sessionKey, linkedUserId)` from the
+ * durable store, in ascending creation order (`X10`, `X402`, `R34`, `R37`,
+ * `R87`). Older active rows stay out of turn-context and tool metadata.
  */
 export async function hydrateActiveChannelAttachments(params: {
   conversationStore: ConversationStore
@@ -64,11 +73,15 @@ export async function hydrateActiveChannelAttachments(params: {
   nowEpoch?: number
 }): Promise<HydratedChannelAttachment[]> {
   if (!params.conversationStore.listActiveChannelAttachments) return []
-  const rows = await params.conversationStore.listActiveChannelAttachments(
-    params.sessionKey,
-    params.linkedUserId,
-    params.nowEpoch ?? Date.now() / 1000
-  )
+  // The store returns the newest rows first; reverse to ascending for callers.
+  const rows = (
+    await params.conversationStore.listActiveChannelAttachments(
+      params.sessionKey,
+      params.linkedUserId,
+      CHANNEL_ATTACHMENT_HYDRATION_LIMIT,
+      params.nowEpoch ?? Date.now() / 1000
+    )
+  ).reverse()
   const currentSet = new Set(params.currentTurnAttachmentIds ?? [])
   const hydrated: HydratedChannelAttachment[] = []
   for (const row of rows) {

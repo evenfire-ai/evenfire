@@ -393,9 +393,19 @@ export class DualConversationStore implements ConversationStore {
     return this.sqlite.insertChannelAttachment(row)
   }
 
-  async listActiveChannelAttachments(sessionKey: string, linkedUserId: string, nowEpoch?: number) {
+  async listActiveChannelAttachments(
+    sessionKey: string,
+    linkedUserId: string,
+    limit: number,
+    nowEpoch?: number
+  ) {
     return (
-      (await this.sqlite.listActiveChannelAttachments?.(sessionKey, linkedUserId, nowEpoch)) ?? []
+      (await this.sqlite.listActiveChannelAttachments?.(
+        sessionKey,
+        linkedUserId,
+        limit,
+        nowEpoch
+      )) ?? []
     )
   }
 
@@ -419,6 +429,16 @@ export class DualConversationStore implements ConversationStore {
     return (await this.sqlite.sweepExpiredChannelAttachments?.(nowEpoch, limit)) ?? []
   }
 
+  // X703: delegates to SQLite and fails loud when SQLite lacks the method, as
+  // insertChannelAttachment does. An empty inventory would count no stored
+  // blob, so it is never substituted for a missing reader.
+  async listChannelAttachmentInventory() {
+    if (!this.sqlite.listChannelAttachmentInventory) {
+      throw new Error('SQLite store does not support listChannelAttachmentInventory')
+    }
+    return this.sqlite.listChannelAttachmentInventory()
+  }
+
   async endObsoleteApprovalSession(params: {
     sessionId?: string
     sessionKey?: string
@@ -426,11 +446,8 @@ export class DualConversationStore implements ConversationStore {
     endReason: string
     endedAt?: number
   }) {
-    await this.memory.endObsoleteApprovalSession?.(params)
-    if (this.sqlite.endObsoleteApprovalSession) {
-      return this.sqlite.endObsoleteApprovalSession(params)
-    }
-    return { ended: false, sessionId: null }
+    await this.memory.endObsoleteApprovalSession(params)
+    return this.sqlite.endObsoleteApprovalSession(params)
   }
 
   async shutdown(): Promise<void> {

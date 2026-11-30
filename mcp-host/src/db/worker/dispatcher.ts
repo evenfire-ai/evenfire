@@ -9,6 +9,7 @@ import type { Database } from 'better-sqlite3'
 import { PreparedStatements, prepareStatements } from '../statements'
 import { withBusyRetry } from './busyRetry'
 import type {
+  ChannelAttachmentInventoryRow,
   EndObsoleteApprovalSessionResult,
   InsertChannelAttachmentResult,
   LoadAllPendingApprovalsRow,
@@ -989,6 +990,7 @@ export async function dispatch(op: WorkerOp, deps: DispatcherDeps): Promise<unkn
       return s.listActiveChannelAttachments.all({
         session_key: op.sessionKey,
         linked_user_id: op.linkedUserId,
+        limit: op.limit,
         now_epoch: op.nowEpoch,
       }) as RetainedChannelAttachmentRow[]
     }
@@ -1022,6 +1024,9 @@ export async function dispatch(op: WorkerOp, deps: DispatcherDeps): Promise<unkn
         return tx.immediate()
       })
     }
+
+    case 'list_channel_attachment_inventory':
+      return s.listChannelAttachmentInventory.all() as ChannelAttachmentInventoryRow[]
 
     case 'end_obsolete_approval_session':
       return withBusyRetry(() => {

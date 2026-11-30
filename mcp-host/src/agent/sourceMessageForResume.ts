@@ -37,10 +37,7 @@ export function sourceMessageForResume(
   const teamId = message.metadata?.teamId
   const isExternalChannel = isExternalChannelType(message.channelType)
   const linkedUserId = isExternalChannel
-    ? opts?.linkedUserId?.trim() ||
-      message.admittedLinkedUserId?.trim() ||
-      (message as ResumeSourceMessage).linkedUserId?.trim() ||
-      undefined
+    ? opts?.linkedUserId?.trim() || message.admittedLinkedUserId?.trim() || undefined
     : undefined
   const rawAllowlistedIdentity = isExternalChannel
     ? allowlistProviderIdentity(message.providerIdentity)

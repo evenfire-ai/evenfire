@@ -488,7 +488,6 @@ export class TaskExecutor {
     const initialLinkedUserId =
       task.admittedLinkedUserId?.trim() ||
       task.sourceMessage?.admittedLinkedUserId?.trim() ||
-      (task.sourceMessage as ResumeSourceMessage | undefined)?.linkedUserId?.trim() ||
       undefined
     if (initialLinkedUserId) {
       this.resolvedLinkedUserId = initialLinkedUserId
@@ -566,7 +565,6 @@ export class TaskExecutor {
         this.resolvedLinkedUserId ??
         this.task.admittedLinkedUserId ??
         msg?.admittedLinkedUserId ??
-        (msg as ResumeSourceMessage | undefined)?.linkedUserId ??
         null,
     }
   }
@@ -607,11 +605,11 @@ export class TaskExecutor {
 
   async rehydrateWaitingApproval(sessionKey: string, approval: PendingApproval): Promise<void> {
     const message = this.task.sourceMessage
+    // `AgentStateMachine.bootstrap` converts the persisted row's `linkedUserId`
+    // into `admittedLinkedUserId` on the task and the message; it is the only
+    // reader of the persisted spelling (X111).
     const persistedLinkedUserId =
-      (message as ResumeSourceMessage | undefined)?.linkedUserId?.trim() ||
-      this.task.admittedLinkedUserId?.trim() ||
-      message?.admittedLinkedUserId?.trim() ||
-      undefined
+      this.task.admittedLinkedUserId?.trim() || message?.admittedLinkedUserId?.trim() || undefined
     if (persistedLinkedUserId) {
       this.resolvedLinkedUserId = persistedLinkedUserId
     }
@@ -748,13 +746,15 @@ export class TaskExecutor {
         ? attachmentOnlyUserInputMarker(currentReceived.length)
         : rawUserInput
 
-      // Auto-title (spec 15 / #1640 R32): skip on attachment-only turns and
-      // allow deriving the title on the first subsequent non-empty user text
-      // turn when `conversation.title == null`.
+      // Auto-title (spec 15): derive the title from the first turn's non-empty
+      // text. #1640 R32 / X114: on external channels only, where attachment-only
+      // turns exist, a later non-empty text turn titles a session whose
+      // `conversation.title == null`. Attachment-only turns never derive a title.
       const shouldDeriveTitle =
         !isChannelAttachmentOnly &&
-        this.conversation.title == null &&
-        rawUserInput.trim().length > 0
+        rawUserInput.trim().length > 0 &&
+        (this.conversation.turns.length === 0 ||
+          (isExternalChannelMsg && this.conversation.title == null))
       const derivedTitle = shouldDeriveTitle
         ? deriveAutoTitle(
             this.responseSafety.sanitizeFreeformContent(rawUserInput, {

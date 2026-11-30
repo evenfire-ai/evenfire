@@ -219,7 +219,12 @@ describe('External turn workspace and GFS root keyed by sender (S106, S107)', ()
         channelType: 'telegram',
         channelId: CHAT,
       })
-      expect(listing).toHaveBeenCalledWith(sessionKey, LINKED, expect.any(Number))
+      expect(listing).toHaveBeenCalledWith(
+        sessionKey,
+        LINKED,
+        expect.any(Number),
+        expect.any(Number)
+      )
       expect(rt.resolver).toHaveBeenCalledTimes(1)
       expect(rt.llm).toHaveBeenCalledTimes(2)
 

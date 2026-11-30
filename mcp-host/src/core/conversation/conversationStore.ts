@@ -1,4 +1,5 @@
 import type {
+  ChannelAttachmentInventoryRow,
   EndObsoleteApprovalSessionResult,
   InsertChannelAttachmentResult,
   ModelSelectionWriteOutcome,
@@ -411,9 +412,11 @@ export interface ConversationStore {
   insertChannelAttachment?(
     row: RetainedChannelAttachmentRow
   ): Promise<InsertChannelAttachmentResult>
+  /** X402: the newest `limit` active rows, newest first. */
   listActiveChannelAttachments?(
     sessionKey: string,
     linkedUserId: string,
+    limit: number,
     nowEpoch?: number
   ): Promise<RetainedChannelAttachmentRow[]>
   getChannelAttachmentForOwner?(
@@ -426,7 +429,11 @@ export interface ConversationStore {
     nowEpoch?: number,
     limit?: number
   ): Promise<SweptChannelAttachmentRef[]>
-  endObsoleteApprovalSession?(params: {
+  /** X703: every stored channel attachment row (path, owner, size), unfiltered. */
+  listChannelAttachmentInventory?(): Promise<ChannelAttachmentInventoryRow[]>
+  /** Required (X115): every store ends an obsolete approval session atomically;
+   *  callers never substitute a pending-approval clear for it. */
+  endObsoleteApprovalSession(params: {
     sessionId?: string
     sessionKey?: string
     requestId?: string
@@ -663,12 +670,10 @@ export class InMemoryConversationStore implements ConversationStore {
     endReason: string
     endedAt?: number
   }): Promise<EndObsoleteApprovalSessionResult> {
-    if (params.sessionKey) {
-      const existing = this.map.get(params.sessionKey)
-      if (!existing) return { ended: false, sessionId: null }
-      this.map.delete(params.sessionKey)
-      return { ended: true, sessionId: existing.id }
-    }
+    // X112: a session id names the target, as the SQLite store resolves it
+    // (`selectSessionById` first, dispatcher `end_obsolete_approval_session`).
+    // An end addressed to an older id never removes the newer session now under
+    // the same key; only a key-only call ends whatever is under the key.
     if (params.sessionId) {
       for (const [key, conv] of this.map) {
         if (conv.id === params.sessionId) {
@@ -676,6 +681,13 @@ export class InMemoryConversationStore implements ConversationStore {
           return { ended: true, sessionId: conv.id }
         }
       }
+      return { ended: false, sessionId: null }
+    }
+    if (params.sessionKey) {
+      const existing = this.map.get(params.sessionKey)
+      if (!existing) return { ended: false, sessionId: null }
+      this.map.delete(params.sessionKey)
+      return { ended: true, sessionId: existing.id }
     }
     return { ended: false, sessionId: null }
   }

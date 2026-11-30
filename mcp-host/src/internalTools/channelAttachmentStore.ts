@@ -545,10 +545,24 @@ export class ChannelAttachmentStore {
             `Attachment exceeds maximum size of ${limitBytes} bytes`
           )
         }
+        // X408: the reservation covers only `declaredBytes`; a stream that
+        // differs from its declared length is refused, never committed.
+        if (input.declaredBytes !== undefined && byteLength + chunk.length > input.declaredBytes) {
+          throw new ChannelAttachmentStoreError(
+            'storage_write_failed',
+            'Received bytes exceed declared length'
+          )
+        }
         byteLength += chunk.length
         hash.update(chunk)
         chunks.push(chunk)
         await handle.write(chunk)
+      }
+      if (input.declaredBytes !== undefined && byteLength !== input.declaredBytes) {
+        throw new ChannelAttachmentStoreError(
+          'storage_write_failed',
+          'Received bytes do not match declared length'
+        )
       }
 
       await handle.sync()
