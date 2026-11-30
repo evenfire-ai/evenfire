@@ -184,6 +184,16 @@ const TOOL_APPROVAL_TEXT_COMMANDS: ReadonlySet<string> = new Set([
 const SLACK_APPROVAL_COMMAND_MENTION_NOTICE =
   'Approval commands must mention this bot. Send it again starting with a mention of me, for example: @bot /approve'
 /**
+ * Slack gives a 1:1 direct message a conversation id that starts with `D`; the
+ * approval reader tells DMs apart the same way (`slackCanUseEvent` in
+ * `workflow-approval-request-reader/src/server.ts`). A 1:1 DM holds one of our
+ * bots only, so a bare approval command there cannot be acted on by another bot
+ * and needs no mention.
+ */
+function isSlackDirectMessageChannel(channelId: string): boolean {
+  return channelId.startsWith('D')
+}
+/**
  * Periodic CommunicationChannel resync interval (production mode only).
  * Even when no watch event fires, a re-list every 60 s self-heals missed
  * events from earlier reconnect gaps.
@@ -1642,8 +1652,8 @@ export class ChannelReader {
   /**
    * Handle received messages by forwarding them to mcp-host and replying with LLM response.
    * Intercepts /approve and /deny commands when an approval is pending. On Slack,
-   * a text approval command that does not mention the receiving bot gets a notice
-   * and decides nothing.
+   * outside a 1:1 DM, a text approval command that does not mention the receiving
+   * bot gets a notice and decides nothing.
    */
   async handleMessages(messages: Message[]): Promise<void> {
     for (const msg of messages) {
@@ -1709,14 +1719,16 @@ export class ChannelReader {
       }
       const workflowApprovalDecision = parseWorkflowApprovalDecisionCommand(msg)
       const isToolApprovalTextCommand = TOOL_APPROVAL_TEXT_COMMANDS.has(trimmed)
-      // A Slack text approval command decides only when it mentions the bot of
-      // the receiving channel: several of our bots can share one conversation,
-      // and a bare command would otherwise be acted on by each of them. The
-      // command is answered with a notice instead of being dropped silently.
+      // Outside a 1:1 DM, a Slack text approval command decides only when it
+      // mentions the bot of the receiving channel: several of our bots can share
+      // one conversation, and a bare command would otherwise be acted on by each
+      // of them. The command is answered with a notice instead of being dropped
+      // silently. A 1:1 DM holds one of our bots only, so a bare command decides.
       if (
         msg.channelType === 'slack' &&
         (workflowApprovalDecision || isToolApprovalTextCommand) &&
-        msg.mentionedTargetBot !== true
+        msg.mentionedTargetBot !== true &&
+        !isSlackDirectMessageChannel(msg.channelId)
       ) {
         console.warn(
           `[Main] Slack approval command from ${msg.sender} in ${msg.channelId} does not mention this bot; replying with the mention notice`

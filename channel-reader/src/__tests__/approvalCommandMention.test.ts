@@ -110,15 +110,16 @@ const SLACK_TARGET: ProviderTargetIdentity = {
 function slackHandoff(
   eventSuffix: string,
   content: string,
-  mentionedTargetBot: boolean
+  mentionedTargetBot: boolean,
+  providerChannelId = 'C0FIXTURE'
 ): SlackMessageHandoff {
   return {
     kind: 'slack.message',
     content,
     providerUserId: 'U0FIXTUREUSER',
     providerWorkspaceId: 'T0FIXTURE',
-    providerChannelId: 'C0FIXTURE',
-    providerEventId: `slack:T0FIXTURE:C0FIXTURE:${eventSuffix}`,
+    providerChannelId,
+    providerEventId: `slack:T0FIXTURE:${providerChannelId}:${eventSuffix}`,
     providerMessageTs: '1764500000.000100',
     responseThreadTs: '1764500000.000001',
     providerTarget: SLACK_TARGET,
@@ -142,11 +143,14 @@ function buttonValues(options: SentReply['options']): string[] {
 async function primePendingToolApproval(
   reader: ChannelReader,
   rpc: ReturnType<typeof rpcClient>,
-  eventSuffix: string
+  eventSuffix: string,
+  providerChannelId = 'C0FIXTURE'
 ): Promise<void> {
   vi.mocked(rpc.sendMessage).mockResolvedValueOnce(waitingApproval)
   await expect(
-    reader.handleSlackHandoff(slackHandoff(eventSuffix, '<@U0OTHERUSER> run the tool', true))
+    reader.handleSlackHandoff(
+      slackHandoff(eventSuffix, '<@U0OTHERUSER> run the tool', true, providerChannelId)
+    )
   ).resolves.toEqual({ ok: true })
 }
 
@@ -347,6 +351,115 @@ describe('Slack text approval commands need a mention of the receiving bot', () 
 
     await reader.handleSlackHandoff(slackHandoff('bare-after-chat', '/deny', false))
     expect(notices(sent)).toHaveLength(1)
+  })
+})
+
+describe('Slack text approval commands in a 1:1 DM need no mention', () => {
+  const DM_CHANNEL = 'D0FIXTURE'
+  const GROUP_DM_CHANNEL = 'G0FIXTURE'
+
+  const toolCommands = [
+    { content: '/approve', decision: 'approve' },
+    { content: '/approve always', decision: 'approve' },
+    { content: '/deny', decision: 'deny' },
+    { content: '\\approve', decision: 'approve' },
+    { content: '\\approve always', decision: 'approve' },
+    { content: '\\deny', decision: 'deny' },
+    { content: '/APPROVE', decision: 'approve' },
+    { content: '  \\Deny  ', decision: 'deny' },
+  ] as const
+
+  it('a bare command in a 1:1 DM decides without a mention', async () => {
+    let casesRun = 0
+    for (const [index, { content, decision }] of toolCommands.entries()) {
+      const { reader, rpc, sent } = slackReader()
+      await primePendingToolApproval(reader, rpc, `dm-prime-${index}`, DM_CHANNEL)
+
+      await reader.handleSlackHandoff(slackHandoff(`dm-bare-${index}`, content, false, DM_CHANNEL))
+
+      expect(rpc.authorizeProviderMessage).toHaveBeenCalledTimes(2)
+      expect(notices(sent)).toEqual([])
+      if (decision === 'approve') {
+        expect(rpc.sendApproval).toHaveBeenCalledOnce()
+        expect(rpc.sendDenial).not.toHaveBeenCalled()
+      } else {
+        expect(rpc.sendDenial).toHaveBeenCalledOnce()
+        expect(rpc.sendApproval).not.toHaveBeenCalled()
+      }
+      casesRun += 1
+    }
+    expect(casesRun).toBe(toolCommands.length)
+    expect(casesRun).toBeGreaterThan(0)
+  })
+
+  it('a bare workflow command in a 1:1 DM decides without a mention', async () => {
+    const workflowCommands = [
+      { content: '\\approve my-workflow', decision: 'approve' },
+      { content: '/deny my-workflow', decision: 'deny' },
+      { content: '\\deny my-workflow', decision: 'deny' },
+    ] as const
+    let casesRun = 0
+    for (const [index, { content, decision }] of workflowCommands.entries()) {
+      const { reader, rpc, sent } = slackReader()
+
+      await reader.handleSlackHandoff(
+        slackHandoff(`dm-bare-wf-${index}`, content, false, DM_CHANNEL)
+      )
+
+      expect(rpc.authorizeProviderMessage).toHaveBeenCalledOnce()
+      expect(notices(sent)).toEqual([])
+      expect(rpc.resolveWorkflowApproval).toHaveBeenCalledWith(
+        expect.objectContaining({ recipeName: 'my-workflow' })
+      )
+      expect(rpc.sendWorkflowApprovalDecision).toHaveBeenCalledOnce()
+      expect(rpc.sendWorkflowApprovalDecision).toHaveBeenCalledWith(
+        expect.objectContaining({ approvalRequestId: WORKFLOW_APPROVAL_REQUEST_ID, decision })
+      )
+      casesRun += 1
+    }
+    expect(casesRun).toBe(workflowCommands.length)
+    expect(casesRun).toBeGreaterThan(0)
+  })
+
+  it('a group DM still needs the mention', async () => {
+    const { reader, rpc, sent } = slackReader()
+    await primePendingToolApproval(reader, rpc, 'group-dm-prime', GROUP_DM_CHANNEL)
+
+    await reader.handleSlackHandoff(
+      slackHandoff('group-dm-bare', '\\approve', false, GROUP_DM_CHANNEL)
+    )
+
+    expect(rpc.authorizeProviderMessage).toHaveBeenCalledTimes(2)
+    expect(notices(sent)).toHaveLength(1)
+    expect(rpc.sendApproval).not.toHaveBeenCalled()
+    expect(rpc.sendDenial).not.toHaveBeenCalled()
+
+    await reader.handleSlackHandoff(
+      slackHandoff('group-dm-mentioned', '\\approve', true, GROUP_DM_CHANNEL)
+    )
+
+    expect(rpc.authorizeProviderMessage).toHaveBeenCalledTimes(3)
+    expect(notices(sent)).toHaveLength(1)
+    expect(rpc.sendApproval).toHaveBeenCalledOnce()
+  })
+
+  it("an old reader's DM hand-off without the field decides", async () => {
+    const { reader, rpc, sent } = slackReader()
+    await primePendingToolApproval(reader, rpc, 'dm-prime-old-reader', DM_CHANNEL)
+    // A reader that predates the field posts the body without it.
+    const { mentionedTargetBot: _omitted, ...oldReaderBody } = slackHandoff(
+      'dm-old-reader',
+      '/approve',
+      true,
+      DM_CHANNEL
+    )
+
+    await reader.handleSlackHandoff(oldReaderBody as unknown as SlackMessageHandoff)
+
+    expect(rpc.authorizeProviderMessage).toHaveBeenCalledTimes(2)
+    expect(notices(sent)).toEqual([])
+    expect(rpc.sendApproval).toHaveBeenCalledOnce()
+    expect(rpc.sendDenial).not.toHaveBeenCalled()
   })
 })
 
