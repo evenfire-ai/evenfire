@@ -55,6 +55,18 @@ describe('OIDC evidence claim names', () => {
     expect(isAcceptableEvidenceClaimName('roles')).toBe(true)
   })
 
+  it('refuses a name or value with a C1 control character', () => {
+    // U+0080 and U+009F bound the C1 range. U+0085 (next line) survives trim().
+    for (const name of ['roles\u0085', '\u0080roles', 'ro\u009fles']) {
+      expect(isAcceptableEvidenceClaimName(name)).toBe(false)
+      expect(hasDisallowedClaimCharacters(name)).toBe(true)
+    }
+    expect('roles\u0085'.trim()).toBe('roles\u0085')
+    // Positive control: U+00A0, the first character after C1, is not a control.
+    expect(hasDisallowedClaimCharacters('Platform\u00a0Admins')).toBe(false)
+    expect(isAcceptableEvidenceClaimName('roles')).toBe(true)
+  })
+
   it('refuses a name with a format character', () => {
     // U+200B zero width space, U+200C zero width non-joiner, U+2060 word joiner, U+FEFF byte order mark.
     for (const name of [
