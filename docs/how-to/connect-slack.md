@@ -26,6 +26,7 @@ send to link your account.
    | `app_mentions:read`                                                | receiving `app_mention` events                                      |
    | `channels:history`, `groups:history`, `im:history`, `mpim:history` | receiving `message` events from channels, private channels, and DMs |
    | `chat:write`                                                       | posting and editing replies (`chat.postMessage`, `chat.update`)     |
+   | `files:read`                                                       | downloading files users share with the bot (`url_private_download`) |
    | `files:write`                                                      | delivering workflow result documents (`files.uploadV2`)             |
    | `channels:read`, `groups:read`, `im:read`, `mpim:read`             | reading conversation metadata at link time (`conversations.info`)   |
    | `users:read`                                                       | naming DM conversations at link time (`users.info`)                 |
@@ -74,6 +75,7 @@ oauth_config:
       - im:read
       - mpim:read
       - chat:write
+      - files:read
       - files:write
       - users:read
 settings:
@@ -189,6 +191,13 @@ granted, and without a reinstall the subscription is accepted while no message
 event ever arrives. If you are repairing such an app, reinstall deliberately
 rather than waiting to be asked: **Settings → Install App → Reinstall to
 Workspace**, then re-check the bot token, since a reinstall can issue a new one.
+
+**Upgrading to file attachments.** Apps installed before this release lack
+`files:read`. Add it under **OAuth & Permissions → Bot Token Scopes** (or
+re-apply the generated manifest), then **Settings → Install App → Reinstall to
+Workspace**, and re-check the bot token, since a reinstall can issue a new one.
+Until then text messages work and every shared file is reported to the user as
+not readable.
 
 ## On minikube (quickstart stack)
 
