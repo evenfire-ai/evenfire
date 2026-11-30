@@ -126,8 +126,7 @@ describe('main.ts persist-failure exit wiring (real entrypoint)', () => {
   }, 30_000)
 
   it('finishes the boot retention sweep before bootstrap reads the database', async () => {
-    // One chat whose approval was cancelled 100 days ago, with one message:
-    // the values the only producer writes (approval cancel). The sweep needs
+    // One closed session ended 100 days ago, with one message. The sweep needs
     // a batch for the message, one for the session and an empty one.
     const seed = (dbPath: string) => {
       const db = new Database(dbPath)
@@ -136,7 +135,7 @@ describe('main.ts persist-failure exit wiring (real entrypoint)', () => {
         const endedAt = Date.now() / 1000 - 100 * 86400
         db.prepare(
           `INSERT INTO sessions (id, session_key, source, started_at, ended_at, end_reason)
-           VALUES ('s-expired', 'u-1:rpc:agent:chat-1', 'rpc', ?, ?, 'cancelled')`
+           VALUES ('s-expired', 'u-1:rpc:agent:chat-1', 'rpc', ?, ?, 'closed')`
         ).run(endedAt - 60, endedAt)
         db.prepare(
           `INSERT INTO messages (session_id, ordinal, role, content, timestamp)

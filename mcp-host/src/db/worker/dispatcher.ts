@@ -147,6 +147,7 @@ export async function dispatch(op: WorkerOp, deps: DispatcherDeps): Promise<unkn
             state: op.state,
             ended_at: op.endedAt ?? null,
             end_reason: op.endReason ?? null,
+            clear_ended: op.endedAt === null || op.endReason === null ? 1 : 0,
             active_task_id: op.activeTaskId ?? null,
             active_trace_context: op.activeTraceContext ?? null,
             clear_active_trace_context: op.activeTraceContext === null ? 1 : 0,
@@ -242,6 +243,7 @@ export async function dispatch(op: WorkerOp, deps: DispatcherDeps): Promise<unkn
                 state: 'idle',
                 ended_at: null,
                 end_reason: null,
+                clear_ended: 0,
                 active_task_id: null,
                 active_trace_context: null,
                 clear_active_trace_context: 1,
@@ -368,6 +370,7 @@ export async function dispatch(op: WorkerOp, deps: DispatcherDeps): Promise<unkn
                 state: 'idle',
                 ended_at: null,
                 end_reason: null,
+                clear_ended: 0,
                 active_task_id: null,
                 active_trace_context: null,
                 clear_active_trace_context: 1,
@@ -600,11 +603,14 @@ export async function dispatch(op: WorkerOp, deps: DispatcherDeps): Promise<unkn
             cache_write_tokens_delta: 0,
             cache_reported: 0,
           })
+          // A session persisting a turn boundary is active, so clear any stale
+          // end stamp atomically with the message.
           s.updateSessionState.run({
             id: op.sessionId,
             state: op.state,
             ended_at: null,
             end_reason: null,
+            clear_ended: 1,
             active_task_id: op.activeTaskId ?? null,
             active_trace_context: op.activeTraceContext ?? null,
             clear_active_trace_context: op.activeTraceContext === null ? 1 : 0,
@@ -878,19 +884,6 @@ export async function dispatch(op: WorkerOp, deps: DispatcherDeps): Promise<unkn
       }
       return out
     }
-
-    case 'sweep_expired':
-      return withBusyRetry(() => {
-        const tx = db.transaction(() => {
-          const expiredApprovals = s.sweepExpiredApprovals.run(op.nowEpoch)
-          const expiredSessions = s.sweepEndedSessions.run(op.nowEpoch - op.ttlSeconds)
-          return {
-            approvals_removed: expiredApprovals.changes,
-            sessions_removed: expiredSessions.changes,
-          }
-        })
-        return tx.immediate()
-      })
 
     case 'fts_search': {
       const rows = op.userId

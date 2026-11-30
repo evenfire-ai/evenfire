@@ -145,9 +145,10 @@ export class SessionSearchService {
   }
 
   /**
-   * Boot-time retention sweep. Drops sessions with `end_reason IS NOT NULL`
-   * whose `ended_at` is older than `retentionDays`. In-flight sessions
-   * (`end_reason IS NULL`) are always preserved.
+   * Boot-time retention sweep. Drops idle sessions (`state = 'idle'`) with
+   * `end_reason IS NOT NULL` whose `ended_at` is older than `retentionDays`.
+   * Active and in-flight sessions (`state <> 'idle'` or `end_reason IS NULL`)
+   * are always preserved.
    *
    * The sweep runs as a sequence of worker operations of at most
    * `RETENTION_SWEEP_BATCH_ROWS` rows each, so the worker acknowledges every
