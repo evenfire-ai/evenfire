@@ -57,17 +57,17 @@ export function buildChannelImageDemotionNotice(
   const label = labelForChannelImage(part)
   switch (reason) {
     case 'model_image_input_unavailable':
-      return `[Channel image "${label}" retained in storage was not sent to this model because it does not support image input${detail ? `: ${detail}` : ''}.]`
+      return `[Channel image ${quotePromptValue(label)} retained in storage was not sent to this model because it does not support image input${detail ? `: ${detail}` : ''}.]`
     case 'image_framing_invalid':
-      return `[Channel image "${label}" retained in storage was not sent to the vision model because its image container framing is unsupported or malformed.]`
+      return `[Channel image ${quotePromptValue(label)} retained in storage was not sent to the vision model because its image container framing is unsupported or malformed.]`
     case 'image_input_limit_exceeded':
-      return `[Channel image "${label}" retained in storage was not sent to this model attempt because it exceeds provider visual delivery limits.]`
+      return `[Channel image ${quotePromptValue(label)} retained in storage was not sent to this model attempt because it exceeds provider visual delivery limits.]`
     case 'geometry_unknown':
-      return `[Channel image "${label}" retained in storage was not sent to this model attempt because its image dimensions could not be verified.]`
+      return `[Channel image ${quotePromptValue(label)} retained in storage was not sent to this model attempt because its image dimensions could not be verified.]`
     case 'provider_visual_profile_unavailable':
       return `[Channel image ${quotePromptValue(label)} retained in storage was not sent to this model attempt because the provider has no verified visual delivery profile.]`
     case 'suspended_for_approval':
-      return `[Channel image "${label}" omitted from suspended approval snapshot; retained in storage.]`
+      return `[Channel image ${quotePromptValue(label)} omitted from suspended approval snapshot; retained in storage.]`
   }
 }
 

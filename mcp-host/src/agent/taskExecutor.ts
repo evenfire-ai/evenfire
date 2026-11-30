@@ -6,6 +6,7 @@
  * singleton on the AgentStateMachine.
  */
 import { randomUUID } from 'node:crypto'
+import { quotePromptValue } from '@clerum/gfs-interaction-policy'
 import { snapshotTaskTokenBaseline } from '../budget/taskBrake'
 import type { TaskTokenBaseline } from '../budget/taskBrake'
 import { BRIDGE_TOOL_NAMES } from '../capabilities/toolCatalogTools'
@@ -3370,7 +3371,7 @@ export class TaskExecutor {
       if (!loader) {
         parts.push({
           type: 'text',
-          text: `[Channel image "${item.fileReference.name}" retained in storage could not be loaded because the channel attachment store is unavailable.]`,
+          text: `[Channel image ${quotePromptValue(item.fileReference.name)} retained in storage could not be loaded because the channel attachment store is unavailable.]`,
         })
         continue
       }
@@ -3378,7 +3379,7 @@ export class TaskExecutor {
       if (!loaded.ok) {
         parts.push({
           type: 'text',
-          text: `[Channel image "${item.fileReference.name}" could not be loaded from storage (${loaded.code}).]`,
+          text: `[Channel image ${quotePromptValue(item.fileReference.name)} could not be loaded from storage (${loaded.code}).]`,
         })
         continue
       }
