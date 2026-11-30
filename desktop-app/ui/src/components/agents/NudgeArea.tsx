@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useState } from 'react'
 import { type TaskState, makeTaskKey, useAgentTaskTracker } from '@contexts/AgentTaskTrackerContext'
-import { Alert, Button, Flex, Typography } from 'antd'
+import { Button, IconButton, StatusBanner } from '@components/Common'
 import { IconClose } from '@components/SidebarNav/icons'
 import { useBrowserWindowState } from '@hooks/useBrowserWindowState'
 import { useTaskTier } from '@hooks/useTaskTier'
+import { formatToolDisplayName } from '@lib/toolLabels'
 import type { ProgressStep } from '../../uiTypes'
 
 interface Props {
@@ -18,10 +19,10 @@ interface Props {
 function MiniSummary({ steps }: { steps: ProgressStep[] }) {
   const lastTool = steps[steps.length - 1]
   return (
-    <Flex gap="middle" wrap>
-      <Typography.Text>Iteration {lastTool?.iteration ?? 0}</Typography.Text>
-      {lastTool ? <Typography.Text>Last tool: {lastTool.displayName}</Typography.Text> : null}
-    </Flex>
+    <div className="nudge-mini-summary">
+      <span>Iteration {lastTool?.iteration ?? 0}</span>
+      {lastTool ? <span>Last tool: {formatToolDisplayName(lastTool)}</span> : null}
+    </div>
   )
 }
 
@@ -92,30 +93,40 @@ export function NudgeArea({ agentRef, chatId, onStartNewChat, onRefreshState }: 
   if (dismissedTaskIds.has(taskIdentity)) return null
 
   const dismissButton = (
-    <Button
-      type="text"
+    <IconButton
+      className="nudge-area__dismiss"
       aria-label="Dismiss this suggestion"
-      title="Dismiss this suggestion"
-      icon={<IconClose aria-hidden="true" width={16} height={16} />}
+      label="Dismiss this suggestion"
+      size="xs"
+      variant="ghost"
       onClick={() => dismissNudge(taskIdentity)}
-    />
+    >
+      <IconClose width={14} height={14} />
+    </IconButton>
   )
 
   if (tier === 'T3') {
     return (
-      <Flex vertical gap="small" data-tier="T3">
-        <Flex align="start" gap="small">
-          <Alert
-            type="info"
-            showIcon
-            title="This task is taking longer than usual. You can keep working in another chat — we'll let you know here when it's done."
-          />
+      <div className="nudge-area" data-tier="T3">
+        <div className="nudge-area__header">
+          <StatusBanner tone="info" compact>
+            This task is taking longer than usual. You can keep working in another chat — we'll let
+            you know here when it's done.
+          </StatusBanner>
           {dismissButton}
-        </Flex>
-        <Button type="primary" onClick={onStartNewChat}>
-          Start a new chat
-        </Button>
-      </Flex>
+        </div>
+        <div className="nudge-area__footer">
+          <Button
+            className="nudge-area-action"
+            variant="soft"
+            color="primary"
+            size="sm"
+            onClick={onStartNewChat}
+          >
+            Start a new chat
+          </Button>
+        </div>
+      </div>
     )
   }
 
@@ -124,29 +135,41 @@ export function NudgeArea({ agentRef, chatId, onStartNewChat, onRefreshState }: 
       ? "Your agent is still working. It's safe to close this window — you'll see the result when you reopen."
       : 'Your agent is still working. Your system will notify you when it finishes.'
     return (
-      <Flex vertical gap="small" data-tier="T4">
-        <Flex align="start" gap="small">
-          <Alert type="info" showIcon title={text} />
+      <div className="nudge-area" data-tier="T4">
+        <div className="nudge-area__header">
+          <StatusBanner tone="info" compact>
+            {text}
+          </StatusBanner>
           {dismissButton}
-        </Flex>
-        <MiniSummary steps={state.steps} />
-      </Flex>
+        </div>
+        <div className="nudge-area__footer">
+          <MiniSummary steps={state.steps} />
+        </div>
+      </div>
     )
   }
 
   // T5
   return (
-    <Flex vertical gap="small" data-tier="T5">
-      <Flex align="start" gap="small">
-        <Alert
-          type="warning"
-          showIcon
-          title="Your agent is still working. If you think something might be stuck, you can refresh the state."
-        />
+    <div className="nudge-area" data-tier="T5">
+      <div className="nudge-area__header">
+        <StatusBanner tone="warn" compact>
+          Your agent is still working. If you think something might be stuck, you can refresh the
+          state.
+        </StatusBanner>
         {dismissButton}
-      </Flex>
-      <MiniSummary steps={state.steps} />
-      <Button onClick={() => void onRefreshState()}>Refresh state</Button>
-    </Flex>
+      </div>
+      <div className="nudge-area__footer">
+        <MiniSummary steps={state.steps} />
+        <Button
+          className="nudge-area-action"
+          variant="soft"
+          size="sm"
+          onClick={() => void onRefreshState()}
+        >
+          Refresh state
+        </Button>
+      </div>
+    </div>
   )
 }

@@ -191,10 +191,12 @@ async function main(): Promise<void> {
   }
   const path = `/rpc/access/users/${input.userId}/mcp-hosts/${input.hostRef}`
   const plan: Array<[CaseRequest, 'GET' | 'POST']> = [
-    ...refusals.flatMap((entry): Array<[CaseRequest, 'GET' | 'POST']> => [
-      [entry, 'GET'],
-      [entry, 'POST'],
-    ]),
+    ...refusals.flatMap(
+      (entry): Array<[CaseRequest, 'GET' | 'POST']> => [
+        [entry, 'GET'],
+        [entry, 'POST'],
+      ]
+    ),
     [authorized, 'GET'],
   ]
 

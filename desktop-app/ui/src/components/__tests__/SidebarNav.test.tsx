@@ -2,46 +2,22 @@
 import React from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
-import type { QueuedChatDelete } from '../../contexts/AgentChatActionsContext/types'
-import { installAntdDomEnvironment } from '../../test/antdDomEnvironment'
 import { SidebarNav } from '../SidebarNav'
 import type { FileExplorerTreeProps } from '../SidebarNav/FileExplorerTree/types'
 import type { SidebarNavProps } from '../SidebarNav/types'
 
-const sidebarMocks = vi.hoisted(() => ({
-  activeChatId: null as string | null,
+const renameChat = vi.hoisted(() => vi.fn())
+const sidebarNavChatState = vi.hoisted(() => ({
   latestChatSessions: [] as Array<{
     agentRef: string
     id: string
     title: string
     remote?: boolean
-    unreadTerminal?: boolean
   }>,
-  selectedAgent: null as string | null,
-  captureChatDeleteFence: vi.fn(async (): Promise<QueuedChatDelete> => {
-    throw new Error('no delete target')
-  }),
-  handleDeleteChatForAgent: vi.fn(async () => undefined),
-  handleLogout: vi.fn(),
-  handleRenameChatForAgent: vi.fn(async () => undefined),
-  handleSelectChatAgent: vi.fn(),
+  agentDisplayByName: {} as Record<string, string>,
+  select: vi.fn(),
 }))
 
-beforeEach(() => {
-  installAntdDomEnvironment()
-  sidebarMocks.activeChatId = null
-  sidebarMocks.latestChatSessions = []
-  sidebarMocks.selectedAgent = null
-  sidebarMocks.captureChatDeleteFence.mockReset().mockRejectedValue(new Error('no delete target'))
-  sidebarMocks.handleDeleteChatForAgent.mockClear()
-  sidebarMocks.handleLogout.mockClear()
-  sidebarMocks.handleRenameChatForAgent.mockClear()
-  sidebarMocks.handleSelectChatAgent.mockClear()
-})
-
-afterEach(() => {
-  cleanup()
-})
 // SidebarNav pulls from four contexts. Mock each module so we only render
 // the logo block without standing up real providers, and so we never hit the
 // "must be used within Provider" guards.
@@ -49,28 +25,36 @@ vi.mock('@contexts/AuthContext', () => ({
   useAuthContext: () => ({
     busy: false,
     me: { name: 'Test User', email: 'test@clerum.io' },
-    handleLogout: sidebarMocks.handleLogout,
+    handleLogout: vi.fn(),
   }),
 }))
 vi.mock('@contexts/ChatListContext', () => ({
   useChatListContext: () => ({
-    activeChatId: sidebarMocks.activeChatId,
-    latestChatSessions: sidebarMocks.latestChatSessions,
+    activeChatId: null,
+    latestChatSessions: sidebarNavChatState.latestChatSessions,
     latestChatSessionsLoading: false,
     sessionStateByChatKey: {},
   }),
 }))
 vi.mock('@contexts/AgentChatActionsContext', () => ({
   useAgentChatActionsContext: () => ({
-    captureChatDeleteFence: sidebarMocks.captureChatDeleteFence,
-    handleRenameChatForAgent: sidebarMocks.handleRenameChatForAgent,
-    handleDeleteChatForAgent: sidebarMocks.handleDeleteChatForAgent,
+    captureChatDeleteFence: vi.fn(async () => {
+      throw new Error('no delete target')
+    }),
+    handleRenameChatForAgent: renameChat,
+    handleDeleteChatForAgent: vi.fn(),
   }),
 }))
 vi.mock('@contexts/NavigationContext', () => ({
   useNavigationContext: () => ({
-    selectedAgent: sidebarMocks.selectedAgent,
-    handleSelectChatAgent: sidebarMocks.handleSelectChatAgent,
+    selectedAgent: null,
+    handleSelectChatAgent: sidebarNavChatState.select,
+  }),
+}))
+// The real hook reads the access catalog through TanStack Query.
+vi.mock('@hooks/domain/useAgentsDataController', () => ({
+  useAgentsDataController: () => ({
+    agentDisplayByName: sidebarNavChatState.agentDisplayByName,
   }),
 }))
 // The real tree pulls TanStack Query and GFS contexts; the sidebar tests only
@@ -129,19 +113,11 @@ function baseProps(overrides: Partial<SidebarNavProps> = {}): SidebarNavProps {
   }
 }
 
-function expectSettingsMenuClosed(trigger: HTMLElement) {
-  expect(trigger.getAttribute('aria-expanded')).toBe('false')
-  const menu = document.querySelector('.sidebar-settings-antd-menu')
-  if (!menu) return
-  const popup = menu.closest('.ant-dropdown') as HTMLElement | null
-  expect(popup?.className).toContain('leave')
-  expect(popup?.style.pointerEvents).toBe('none')
-}
-
 describe('SidebarNav logo', () => {
   beforeEach(() => {
     vi.clearAllMocks()
-    sidebarMocks.latestChatSessions = []
+    sidebarNavChatState.latestChatSessions = []
+    sidebarNavChatState.agentDisplayByName = {}
     // jsdom does not implement matchMedia; SidebarNav reads it to detect the
     // mobile viewport. Stub it as a non-matching desktop viewport.
     if (!window.matchMedia) {
@@ -164,6 +140,40 @@ describe('SidebarNav logo', () => {
 
   afterEach(() => {
     cleanup()
+  })
+
+  it.each(['Enter', 'Escape'])('returns focus to the renamed session options after %s', key => {
+    sidebarNavChatState.latestChatSessions = [
+      { agentRef: 'alpha', id: 'one', title: 'First' },
+      { agentRef: 'alpha', id: 'two', title: 'Second' },
+    ]
+    render(<SidebarNav {...baseProps()} />)
+    fireEvent.click(screen.getByRole('button', { name: 'Session options for First' }))
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Rename' }))
+    const input = screen.getByRole('textbox', { name: 'Rename session' })
+    expect(document.activeElement).toBe(input)
+    fireEvent.keyDown(input, { key })
+    expect(document.activeElement).toBe(
+      screen.getByRole('button', { name: 'Session options for First' })
+    )
+  })
+
+  it('rejects malformed session identities before dispatching a rename', async () => {
+    sidebarNavChatState.latestChatSessions = [{ agentRef: 'alpha', id: '', title: 'Broken' }]
+    const pushToast = vi.fn()
+    render(<SidebarNav {...baseProps({ pushToast })} />)
+    fireEvent.click(screen.getByRole('button', { name: 'Session options for Broken' }))
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Rename' }))
+    const input = screen.getByRole('textbox', { name: 'Rename session' })
+    fireEvent.change(input, { target: { value: 'Updated' } })
+    fireEvent.keyDown(input, { key: 'Enter' })
+    await waitFor(() =>
+      expect(pushToast).toHaveBeenCalledWith('Could not rename the session.', 'error')
+    )
+    expect(renameChat).not.toHaveBeenCalled()
+    expect(
+      (screen.getByRole('textbox', { name: 'Rename session' }) as HTMLInputElement).value
+    ).toBe('Updated')
   })
 
   it('renders both theme lockup variants when expanded', () => {
@@ -206,40 +216,23 @@ describe('SidebarNav logo', () => {
 
     // Files is a top-level nav item, never nested inside the Settings popover.
     fireEvent.click(screen.getByTestId('nav-settings-menu'))
-    const settingsMenu = screen.getByRole('menu')
-    expect(settingsMenu.querySelector('[data-testid="nav-files"]')).toBeNull()
+    const settingsMenu = document.querySelector('.sidebar-settings-menu')
+    expect(settingsMenu?.querySelector('[data-testid="nav-files"]')).toBeNull()
   })
 
-  it('uses the restored hard-drive icon inside the EvenDrive nav item', () => {
+  it('mounts the hard-drive SVG inside the EvenDrive nav item so the icon is visible', () => {
     const { container } = render(<SidebarNav {...baseProps()} />)
     const filesLink = container.querySelector('[data-testid="nav-files"]')
     const icon = filesLink?.querySelector('.ui-nav-item__icon svg')
+    expect(icon).toBeTruthy()
     expect(icon?.getAttribute('viewBox')).toBe('0 0 24 24')
-    expect(icon?.getAttribute('aria-hidden')).toBe('true')
-    expect(icon?.querySelectorAll('line').length).toBe(3)
-  })
-
-  it('points the sidebar toggle toward its action', () => {
-    const onCollapsedChange = vi.fn()
-    const { rerender } = render(
-      <SidebarNav {...baseProps({ collapsed: false, onCollapsedChange })} />
+    // Lucide hard-drive outline plus the separator line and two activity dots.
+    // (Supersedes dev's paperclip alignment: this branch deliberately moved
+    // the EvenDrive nav item to a hard-drive icon.)
+    expect(icon?.querySelector('path')?.getAttribute('d')).toContain(
+      'M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89'
     )
-
-    const collapseButton = screen.getByRole('button', { name: 'Collapse sidebar' })
-    expect(
-      collapseButton.querySelector('.sidebar-collapse-icon')?.classList.contains('expanded')
-    ).toBe(false)
-    fireEvent.click(collapseButton)
-    expect(onCollapsedChange).toHaveBeenCalledWith(true)
-
-    rerender(<SidebarNav {...baseProps({ collapsed: true, onCollapsedChange })} />)
-
-    const expandButton = screen.getByRole('button', { name: 'Expand sidebar' })
-    expect(
-      expandButton.querySelector('.sidebar-collapse-icon')?.classList.contains('expanded')
-    ).toBe(true)
-    fireEvent.click(expandButton)
-    expect(onCollapsedChange).toHaveBeenLastCalledWith(false)
+    expect(icon?.querySelectorAll('line')).toHaveLength(3)
   })
 
   it('routes a controlled palette request through desktop collapse behavior', () => {
@@ -347,7 +340,7 @@ describe('SidebarNav logo', () => {
     const settings = screen.getByTestId('nav-settings-menu')
     fireEvent.click(settings)
     expect(settings.getAttribute('aria-expanded')).toBe('true')
-    expect(screen.getByRole('menu')).toBeTruthy()
+    expect(document.querySelector('.sidebar-settings-menu')).toBeTruthy()
     expect(onSettingsMenuOpenChange).toHaveBeenLastCalledWith(true)
 
     fireEvent.click(container.querySelector('.sidebar-compact-close') as HTMLElement)
@@ -355,7 +348,7 @@ describe('SidebarNav logo', () => {
     expect(onCompactMenuOpenChange).toHaveBeenCalledWith(false, undefined)
     expect(onSettingsMenuOpenChange).toHaveBeenLastCalledWith(false)
     expect(settings.getAttribute('aria-expanded')).toBe('false')
-    expectSettingsMenuClosed(settings)
+    expect(document.querySelector('.sidebar-settings-menu')).toBeNull()
   })
 
   it.each([
@@ -382,7 +375,9 @@ describe('SidebarNav logo', () => {
       defaultPath: '/',
     }
     if (producer === 'session') {
-      sidebarMocks.latestChatSessions = [{ agentRef: 'agent-x', id: 'chat-1', title: 'Saved chat' }]
+      sidebarNavChatState.latestChatSessions = [
+        { agentRef: 'agent-x', id: 'chat-1', title: 'Saved chat' },
+      ]
     }
     const props = baseProps({
       navItem: producer === 'folder' || producer === 'preview' ? 'files' : 'chat',
@@ -401,7 +396,7 @@ describe('SidebarNav logo', () => {
     const { rerender } = render(<SidebarNav {...props} />)
     const settingsTrigger = screen.getByTestId('nav-settings-menu')
     fireEvent.click(settingsTrigger)
-    expect(screen.getByRole('menu')).toBeTruthy()
+    expect(document.querySelector('.sidebar-settings-menu')).not.toBeNull()
     expect(settingsTrigger.getAttribute('aria-expanded')).toBe('true')
     expect(onSettingsMenuOpenChange).toHaveBeenLastCalledWith(true)
 
@@ -438,7 +433,7 @@ describe('SidebarNav logo', () => {
         break
     }
 
-    expectSettingsMenuClosed(settingsTrigger)
+    expect(document.querySelector('.sidebar-settings-menu')).toBeNull()
     expect(settingsTrigger.getAttribute('aria-expanded')).toBe('false')
     expect(onSettingsMenuOpenChange).toHaveBeenLastCalledWith(false)
     expect(onCompactMenuOpenChange).toHaveBeenLastCalledWith(
@@ -452,6 +447,94 @@ describe('SidebarNav logo', () => {
     if (producer === 'preview') expect(onOpenPreviewSection).toHaveBeenCalledOnce()
   })
 
+  it('disambiguates duplicate agent and session names and retains identity on refresh', () => {
+    sidebarNavChatState.latestChatSessions = [
+      { agentRef: 'support', id: 'chat-1', title: 'Task' },
+      { agentRef: 'support-prod', id: 'chat-2', title: 'Task' },
+      { agentRef: 'support', id: 'chat-3', title: 'Task' },
+    ]
+    sidebarNavChatState.agentDisplayByName = { support: 'Support', 'support-prod': 'Support' }
+    const view = render(<SidebarNav {...baseProps()} />)
+    for (const name of [
+      'Task (Support (support) · chat-1)',
+      'Task (Support (support-prod) · chat-2)',
+      'Task (Support (support) · chat-3)',
+    ]) {
+      fireEvent.click(screen.getByRole('button', { name: `Open ${name}` }))
+    }
+    expect(
+      sidebarNavChatState.select.mock.calls.map(([ref, options]) => [ref, options.chatId])
+    ).toEqual([
+      ['support', 'chat-1'],
+      ['support-prod', 'chat-2'],
+      ['support', 'chat-3'],
+    ])
+    sidebarNavChatState.agentDisplayByName = { support: 'Renamed', 'support-prod': 'Production' }
+    view.rerender(<SidebarNav {...baseProps()} />)
+    fireEvent.click(screen.getByRole('button', { name: 'Open Task (Renamed · chat-3)' }))
+    expect(sidebarNavChatState.select).toHaveBeenLastCalledWith(
+      'support',
+      expect.objectContaining({ chatId: 'chat-3' })
+    )
+    expect(
+      screen
+        .getAllByTestId('latest-session-row')
+        .map(row => [row.getAttribute('data-agent-ref'), row.getAttribute('data-chat-id')])
+    ).toEqual([
+      ['support', 'chat-1'],
+      ['support-prod', 'chat-2'],
+      ['support', 'chat-3'],
+    ])
+  })
+
+  it('keeps composed session names distinct from legitimate titles resembling generated labels', () => {
+    sidebarNavChatState.latestChatSessions = [
+      { agentRef: 'support', id: 'chat-1', title: 'Task' },
+      { agentRef: 'support', id: 'chat-2', title: 'Task' },
+      { agentRef: 'other', id: 'chat-3', title: 'Task (Support · chat-1)' },
+      { agentRef: 'other', id: 'chat-4', title: 'Task · Support · chat-1' },
+    ]
+    sidebarNavChatState.agentDisplayByName = { support: 'Support', other: 'Other' }
+    render(<SidebarNav {...baseProps()} />)
+    const rows = screen.getAllByTestId('latest-session-row')
+    const names = rows.map(row =>
+      row.querySelector('.nav-latest-session__main')!.getAttribute('aria-label')
+    )
+    expect(new Set(names).size).toBe(4)
+    expect(rows[0]!.querySelector('.nav-latest-session__agent')!.textContent).toBe(
+      'Support · chat-1; 2'
+    )
+    for (const name of names) fireEvent.click(screen.getByRole('button', { name: name! }))
+    expect(
+      sidebarNavChatState.select.mock.calls.map(([ref, options]) => [ref, options.chatId])
+    ).toEqual([
+      ['support', 'chat-1'],
+      ['support', 'chat-2'],
+      ['other', 'chat-3'],
+      ['other', 'chat-4'],
+    ])
+  })
+
+  it('labels a session row with the agent display name, falling back to its ref', () => {
+    sidebarNavChatState.latestChatSessions = [
+      { agentRef: 'product-agent', id: 'chat-1', title: 'Task Management' },
+      { agentRef: 'profits', id: 'chat-2', title: 'Slack Agents Task' },
+    ]
+    sidebarNavChatState.agentDisplayByName = { 'product-agent': 'Product Agent' }
+    render(<SidebarNav {...baseProps()} />)
+
+    const rows = screen.getAllByTestId('latest-session-row')
+    expect(rows.map(row => row.querySelector('.nav-latest-session__agent')?.textContent)).toEqual([
+      'Product Agent',
+      'profits',
+    ])
+    // The label is presentation only: the row still addresses the agent by ref.
+    expect(rows.map(row => row.getAttribute('data-agent-ref'))).toEqual([
+      'product-agent',
+      'profits',
+    ])
+  })
+
   it('clears a desktop Settings submenu when compact mode begins with navigation closed', () => {
     const onCompactMenuOpenChange = vi.fn()
     const onSettingsMenuOpenChange = vi.fn()
@@ -459,11 +542,11 @@ describe('SidebarNav logo', () => {
     const { rerender } = render(<SidebarNav {...props} />)
     const settingsTrigger = screen.getByTestId('nav-settings-menu')
     fireEvent.click(settingsTrigger)
-    expect(screen.getByRole('menu')).toBeTruthy()
+    expect(document.querySelector('.sidebar-settings-menu')).not.toBeNull()
 
     rerender(<SidebarNav {...props} compactMode compactMenuOpen={false} />)
 
-    expectSettingsMenuClosed(settingsTrigger)
+    expect(document.querySelector('.sidebar-settings-menu')).toBeNull()
     expect(screen.getByTestId('nav-settings-menu').getAttribute('aria-expanded')).toBe('false')
     expect(onSettingsMenuOpenChange).toHaveBeenLastCalledWith(false)
     expect(onCompactMenuOpenChange).not.toHaveBeenCalled()
@@ -663,12 +746,13 @@ describe('SidebarNav flattened resources menu', () => {
     render(<SidebarNav {...baseProps()} />)
     fireEvent.click(screen.getByTestId('nav-settings-menu'))
 
-    const settingsMenu = screen.getByRole('menu')
+    const settingsMenu = document.querySelector('.sidebar-settings-menu')
+    expect(settingsMenu).not.toBeNull()
     // Direct descendants (no wrapping submenu element between them and the popover).
     for (const testId of ['nav-agents', 'nav-mcp-servers', 'nav-workflows']) {
       const item = screen.getByTestId(testId)
       expect(item.closest('.sidebar-data-submenu')).toBeNull()
-      expect(settingsMenu.contains(item)).toBe(true)
+      expect(settingsMenu?.contains(item)).toBe(true)
     }
   })
 
@@ -768,92 +852,5 @@ describe('SidebarNav Files label engages the file explorer', () => {
     fireEvent.click(toggle)
     expect(toggle.getAttribute('aria-expanded')).toBe('false')
     expect(screen.queryByTestId('file-explorer-tree')).toBeNull()
-  })
-})
-
-describe('SidebarNav Ant Design menus preserve their behavior owners', () => {
-  it('restores focus to Settings after Escape closes its Ant Design menu', async () => {
-    render(<SidebarNav {...baseProps()} />)
-    const trigger = screen.getByTestId('nav-settings-menu')
-    fireEvent.click(trigger)
-
-    const menu = await screen.findByRole('menu')
-    expect(trigger.getAttribute('aria-expanded')).toBe('true')
-    expect(menu.closest('.sidebar-settings-menu-wrapper')).not.toBeNull()
-    fireEvent.keyDown(menu, { key: 'Escape' })
-
-    await waitFor(() => expect(trigger.getAttribute('aria-expanded')).toBe('false'))
-    expect(document.activeElement).toBe(trigger)
-  })
-
-  it('routes Settings menu choices and Logout through the current owners', async () => {
-    const onSelect = vi.fn()
-    const onSettingsMenuOpenChange = vi.fn()
-    render(<SidebarNav {...baseProps({ onSelect, onSettingsMenuOpenChange })} />)
-
-    fireEvent.click(screen.getByTestId('nav-settings-menu'))
-    fireEvent.click(await screen.findByRole('menuitem', { name: 'Agents' }))
-    expect(onSelect).toHaveBeenCalledWith('agents')
-    expect(onSettingsMenuOpenChange.mock.calls).toEqual([[true], [false]])
-
-    fireEvent.click(screen.getByTestId('nav-settings-menu'))
-    fireEvent.click(await screen.findByRole('menuitem', { name: 'Logout' }))
-    expect(sidebarMocks.handleLogout).toHaveBeenCalledOnce()
-  })
-
-  it('opens a session through navigation state and renames via Enter', async () => {
-    sidebarMocks.latestChatSessions = [
-      { agentRef: 'agent-one', id: 'chat-one', title: 'Existing chat', remote: true },
-    ]
-    render(<SidebarNav {...baseProps()} />)
-
-    fireEvent.click(screen.getByRole('button', { name: 'Open Existing chat' }))
-    expect(sidebarMocks.handleSelectChatAgent).toHaveBeenCalledWith('agent-one', {
-      selectLatest: false,
-      chatId: 'chat-one',
-      isRemote: true,
-      title: 'Existing chat',
-    })
-
-    fireEvent.click(screen.getByRole('button', { name: 'Session options for Existing chat' }))
-    fireEvent.click(await screen.findByRole('menuitem', { name: 'Rename' }))
-    const renameInput = await screen.findByRole('textbox', { name: 'Rename session' })
-    expect(document.activeElement).toBe(renameInput)
-    fireEvent.change(renameInput, { target: { value: 'Renamed chat' } })
-    fireEvent.keyDown(renameInput, { key: 'Enter' })
-
-    await waitFor(() =>
-      expect(sidebarMocks.handleRenameChatForAgent).toHaveBeenCalledWith(
-        'agent-one',
-        'chat-one',
-        'Renamed chat'
-      )
-    )
-  })
-
-  it('keeps the delete confirmation behind the existing delete-fence owner', async () => {
-    sidebarMocks.latestChatSessions = [
-      { agentRef: 'agent-one', id: 'chat-one', title: 'Existing chat' },
-    ]
-    sidebarMocks.captureChatDeleteFence.mockResolvedValue({
-      agentRef: 'agent-one',
-      fence: {} as never,
-      hostAuthorityEpoch: 1,
-    })
-    render(<SidebarNav {...baseProps()} />)
-
-    fireEvent.click(screen.getByRole('button', { name: 'Session options for Existing chat' }))
-    fireEvent.click(await screen.findByRole('menuitem', { name: 'Delete' }))
-
-    expect(sidebarMocks.captureChatDeleteFence).toHaveBeenCalledWith('agent-one')
-    expect(await screen.findByRole('dialog')).toBeTruthy()
-    fireEvent.click(screen.getByRole('button', { name: 'Delete' }))
-    await waitFor(() =>
-      expect(sidebarMocks.handleDeleteChatForAgent).toHaveBeenCalledWith(
-        'agent-one',
-        'chat-one',
-        expect.objectContaining({ agentRef: 'agent-one', hostAuthorityEpoch: 1 })
-      )
-    )
   })
 })

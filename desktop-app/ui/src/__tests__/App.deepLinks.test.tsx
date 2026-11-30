@@ -71,6 +71,7 @@ import { SandboxUiDeepLinkQueue } from '../../../src/sandboxUiDeepLinkQueue'
 import { buildSandboxUiDeepLink, parseSandboxUiDeepLink } from '../../../src/sandboxUiDeepLinks'
 import type { DeepLinkAcknowledgmentAuthority } from '../../../src/types'
 import { installAppControllerClerum } from '../hooks/domain/__tests__/__fixtures__/appControllerHarness'
+import { isMenuItemEnabled } from '../test/gfsMenuItemState'
 import { type SandboxUiMainFake, createSandboxUiMainFake } from './__fixtures__/sandboxUiMainFake'
 
 // The sandbox-ui main fake runs the real main process; these are the
@@ -1474,14 +1475,16 @@ describe('App deep-link orchestration', () => {
       releaseTeamDRollback = resolve
     })
     const switchTeamProducer = handle.switchTeam.getMockImplementation() as
-      ((teamId: string) => Promise<unknown>) | undefined
+      | ((teamId: string) => Promise<unknown>)
+      | undefined
     if (!switchTeamProducer) throw new Error('the real team-switch producer was not installed')
     handle.teamDirectory.mockImplementation(async () => ({
       items: [],
       currentTeamId: activeTeamId,
     }))
     const refreshCatalogProducer = handle.refreshCatalog.getMockImplementation() as
-      (() => Promise<Record<string, unknown>>) | undefined
+      | (() => Promise<Record<string, unknown>>)
+      | undefined
     if (!refreshCatalogProducer) throw new Error('the real catalog producer was not installed')
     handle.refreshCatalog.mockImplementation(async () => ({
       ...(await refreshCatalogProducer()),
@@ -1861,14 +1864,16 @@ describe('App deep-link orchestration', () => {
       releaseOriginRollback = resolve
     })
     const switchTeamProducer = handle.switchTeam.getMockImplementation() as
-      ((teamId: string) => Promise<unknown>) | undefined
+      | ((teamId: string) => Promise<unknown>)
+      | undefined
     if (!switchTeamProducer) throw new Error('the real team-switch producer was not installed')
     handle.teamDirectory.mockImplementation(async () => ({
       items: [],
       currentTeamId: activeTeamId,
     }))
     const refreshCatalogProducer = handle.refreshCatalog.getMockImplementation() as
-      (() => Promise<Record<string, unknown>>) | undefined
+      | (() => Promise<Record<string, unknown>>)
+      | undefined
     if (!refreshCatalogProducer) throw new Error('the real catalog producer was not installed')
     handle.refreshCatalog.mockImplementation(async () => ({
       ...(await refreshCatalogProducer()),
@@ -2226,14 +2231,16 @@ describe('App deep-link orchestration', () => {
       releaseOriginRollback = resolve
     })
     const switchTeamProducer = handle.switchTeam.getMockImplementation() as
-      ((teamId: string) => Promise<unknown>) | undefined
+      | ((teamId: string) => Promise<unknown>)
+      | undefined
     if (!switchTeamProducer) throw new Error('the real team-switch producer was not installed')
     handle.teamDirectory.mockImplementation(async () => ({
       items: [],
       currentTeamId: activeTeamId,
     }))
     const refreshCatalogProducer = handle.refreshCatalog.getMockImplementation() as
-      (() => Promise<Record<string, unknown>>) | undefined
+      | (() => Promise<Record<string, unknown>>)
+      | undefined
     if (!refreshCatalogProducer) throw new Error('the real catalog producer was not installed')
     handle.refreshCatalog.mockImplementation(async () => ({
       ...(await refreshCatalogProducer()),
@@ -2455,7 +2462,8 @@ describe('App deep-link orchestration', () => {
       releaseOriginRollback = resolve
     })
     const switchTeamProducer = handle.switchTeam.getMockImplementation() as
-      ((teamId: string) => Promise<unknown>) | undefined
+      | ((teamId: string) => Promise<unknown>)
+      | undefined
     if (!switchTeamProducer) throw new Error('the real team-switch producer was not installed')
     handle.teamDirectory.mockImplementation(async () => ({
       items: resetSessionWhilePending
@@ -2467,7 +2475,8 @@ describe('App deep-link orchestration', () => {
       currentTeamId: activeTeamId,
     }))
     const refreshCatalogProducer = handle.refreshCatalog.getMockImplementation() as
-      (() => Promise<Record<string, unknown>>) | undefined
+      | (() => Promise<Record<string, unknown>>)
+      | undefined
     if (!refreshCatalogProducer) throw new Error('the real catalog producer was not installed')
     handle.refreshCatalog.mockImplementation(async () => ({
       ...(await refreshCatalogProducer()),
@@ -2864,14 +2873,16 @@ describe('App deep-link orchestration', () => {
       currentTeamId: activeTeamId,
     }))
     const refreshCatalogProducer = handle.refreshCatalog.getMockImplementation() as
-      (() => Promise<Record<string, unknown>>) | undefined
+      | (() => Promise<Record<string, unknown>>)
+      | undefined
     if (!refreshCatalogProducer) throw new Error('the real catalog producer was not installed')
     handle.refreshCatalog.mockImplementation(async () => ({
       ...(await refreshCatalogProducer()),
       teamId: activeTeamId,
     }))
     const switchTeamProducer = handle.switchTeam.getMockImplementation() as
-      ((teamId: string) => Promise<unknown>) | undefined
+      | ((teamId: string) => Promise<unknown>)
+      | undefined
     if (!switchTeamProducer) throw new Error('the real team-switch producer was not installed')
     handle.switchTeam.mockImplementation(async teamId => {
       activeTeamId = teamId
@@ -5806,7 +5817,7 @@ describe('App deep-link orchestration', () => {
           fireEvent.keyDown(sourceButton(), { key: 'F10', shiftKey: true })
           const menu = await view.findByRole('menu', { name: `Actions for ${sourceName}` })
           const moveItem = await within(menu).findByRole('menuitem', { name: 'Move to' })
-          await waitFor(() => expect((moveItem as HTMLButtonElement).disabled).toBe(false))
+          await waitFor(() => expect(isMenuItemEnabled(moveItem)).toBe(true))
           fireEvent.click(moveItem)
           const dialog = await view.findByRole('dialog', { name: `Move file ${sourceName}` })
           fireEvent.click(await within(dialog).findByRole('button', { name: 'Target' }))

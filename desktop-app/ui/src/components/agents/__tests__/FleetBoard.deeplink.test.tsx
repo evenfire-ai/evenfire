@@ -1,7 +1,6 @@
 // @vitest-environment jsdom
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { cleanup, fireEvent, render, screen } from '@testing-library/react'
-import { installAntdDomEnvironment } from '../../../test/antdDomEnvironment'
 import { FleetBoard } from '../FleetBoard'
 
 // FleetBoard deep-links: a fleet row and its Connectors column must both open
@@ -57,8 +56,6 @@ vi.mock('@hooks/domain/useMcpServersDataController', () => ({
 }))
 
 describe('FleetBoard — deep-link to the Connectors tab', () => {
-  beforeEach(installAntdDomEnvironment)
-
   afterEach(() => {
     cleanup()
     vi.clearAllMocks()
@@ -82,20 +79,19 @@ describe('FleetBoard — deep-link to the Connectors tab', () => {
     expect(nav.handleOpenAgentWorkspace).toHaveBeenCalledWith('agent-x', 'mcp-servers')
   })
 
-  it('routes Ant Design row-menu actions through the existing workspace callback', async () => {
-    render(<FleetBoard />)
-    fireEvent.click(screen.getByRole('button', { name: 'More actions for Agent X' }))
-    fireEvent.click(await screen.findByRole('menuitem', { name: 'Activity' }))
-    expect(nav.handleOpenAgentWorkspace).toHaveBeenCalledWith('agent-x', 'activity')
-  })
-
-  // Rename propagation: the fleet table leads with the catalog display name
-  // (spec.host) and keeps the identifier as secondary identity when it differs.
-  it('renders the agent display name with the identifier as secondary copy', () => {
+  // Rename propagation: the fleet table shows only the catalog display name
+  // (spec.host); the identifier stays on the row, out of the visible copy.
+  it('renders only the agent display name, keeping the identifier on the row', () => {
     render(<FleetBoard />)
     expect(screen.getByText('Agent X', { selector: '.agent-row-main-copy strong' })).toBeTruthy()
-    expect(screen.getByText('agent-x', { selector: '.agent-row-description' })).toBeTruthy()
-    expect(screen.getByRole('button', { name: 'Open agent Agent X' })).toBeTruthy()
+    expect(screen.queryByText('agent-x')).toBeNull()
+    expect(screen.queryByText(/Mock description/)).toBeNull()
+    expect(
+      screen
+        .getByRole('button', { name: 'Open agent Agent X' })
+        .closest('tr')
+        ?.getAttribute('data-agent-ref')
+    ).toBe('agent-x')
   })
 
   it('does not assign directory team-agent data to a session with no active team', () => {

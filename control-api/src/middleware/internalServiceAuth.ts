@@ -16,10 +16,18 @@ declare global {
 // entries with trivially short values.
 const MIN_INTERNAL_TOKEN_LENGTH = 16
 
-/** Fixed discriminator: callers can distinguish a rejected service credential from user auth. */
+/**
+ * Every refusal of these gates carries this header with this value, beside the
+ * unchanged `401 {"error":"Unauthorized"}`. It tells a caller that the gate
+ * refused the caller's own service credential, not a token the caller relays
+ * (rpc-proxy's `controlApiRestService.ts` answers such a Host resolve as an
+ * unavailable authority). The value is a fixed constant and names no service,
+ * token or reason.
+ */
 export const INTERNAL_SERVICE_AUTH_REFUSAL_HEADER = 'x-internal-service-auth-refusal'
 export const INTERNAL_SERVICE_CREDENTIAL_REJECTED = 'service_credential_rejected'
 
+/** The one writer of a service gate refusal. */
 function refuseServiceCredential(res: Response): void {
   res.setHeader(INTERNAL_SERVICE_AUTH_REFUSAL_HEADER, INTERNAL_SERVICE_CREDENTIAL_REJECTED)
   res.status(401).json({ error: 'Unauthorized' })
