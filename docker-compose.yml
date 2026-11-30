@@ -44,6 +44,8 @@ services:
       CLERUM_DEV_MODE: 'true'
       CLERUM_HOST_REF: dev-host
       CLERUM_MCP_HOST_URL: http://mcp-host:8080
+      CLERUM_CONVERSATION_QUEUE_MAX_DEPTH: '64'
+      CLERUM_CONVERSATION_QUEUE_MAX_TOTAL: '256'
       # Replace telegram channel/user IDs to match your bot setup.
       # "userIds" is the list of Telegram user IDs allowed to send messages.
       CLERUM_CHANNEL: >-
