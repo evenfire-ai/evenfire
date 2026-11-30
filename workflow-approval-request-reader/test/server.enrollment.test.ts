@@ -21,6 +21,7 @@ vi.mock('../src/controlApiClient.js', () => ({
     providerWorkspaceId: 'T123',
     channelName: 'slack-app',
     channelNamespace: 'channels',
+    botUserId: 'UAPP',
   }),
 }))
 
@@ -101,6 +102,7 @@ describe('workflow approval request reader enrollment callbacks', () => {
       providerWorkspaceId: 'T123',
       channelName: 'slack-app',
       channelNamespace: 'channels',
+      botUserId: 'UAPP',
     })
   })
 
@@ -193,6 +195,7 @@ describe('workflow approval request reader enrollment callbacks', () => {
       providerWorkspaceId: 'T123',
       channelName: 'slack-app',
       channelNamespace: 'channels',
+      botUserId: 'UAPP',
       replyOnlyWhenMentioned: true,
     })
     const body = JSON.stringify({

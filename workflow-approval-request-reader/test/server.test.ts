@@ -39,6 +39,7 @@ vi.mock('../src/controlApiClient.js', () => ({
     providerWorkspaceId: 'T123',
     channelName: 'slack-app',
     channelNamespace: 'channels',
+    botUserId: 'UAPP',
   }),
 }))
 
@@ -172,6 +173,7 @@ describe('workflow approval request reader server', () => {
       providerWorkspaceId: 'T123',
       channelName: 'slack-app',
       channelNamespace: 'channels',
+      botUserId: 'UAPP',
     })
     vi.mocked(verifyTeamsAuthorization).mockResolvedValue({ ok: true })
   })
@@ -686,6 +688,7 @@ describe('workflow approval request reader server', () => {
       providerWorkspaceId: 'T123',
       channelName: 'slack-app',
       channelNamespace: 'channels',
+      botUserId: 'UAPP',
     })
     const channelAlias = '0123456789abcdef'
     const body = JSON.stringify({
@@ -824,6 +827,7 @@ describe('workflow approval request reader server', () => {
       replyOnlyWhenMentioned: true,
       channelName: 'slack-app',
       channelNamespace: 'channels',
+      botUserId: 'UAPP',
     })
     const body = JSON.stringify({
       type: 'event_callback',
@@ -1051,6 +1055,7 @@ describe('workflow approval request reader server', () => {
       replyOnlyWhenMentioned: true,
       channelName: 'slack-app',
       channelNamespace: 'channels',
+      botUserId: 'UAPP',
     })
     const payload = {
       type: 'block_actions',
@@ -1102,6 +1107,7 @@ describe('workflow approval request reader server', () => {
       replyOnlyWhenMentioned: false,
       channelName: 'slack-app',
       channelNamespace: 'channels',
+      botUserId: 'UAPP',
     })
     const body = JSON.stringify({
       type: 'event_callback',
@@ -1156,6 +1162,7 @@ describe('workflow approval request reader server', () => {
       replyOnlyWhenMentioned: true,
       channelName: 'slack-app',
       channelNamespace: 'channels',
+      botUserId: 'UAPP',
     })
     const body = JSON.stringify({
       type: 'event_callback',
@@ -1209,6 +1216,7 @@ describe('workflow approval request reader server', () => {
       replyOnlyWhenMentioned: false,
       channelName: 'slack-app',
       channelNamespace: 'channels',
+      botUserId: 'UAPP',
     })
     const body = JSON.stringify({
       type: 'event_callback',
@@ -1290,6 +1298,7 @@ describe('workflow approval request reader server', () => {
       replyOnlyWhenMentioned: true,
       channelName: 'slack-app',
       channelNamespace: 'channels',
+      botUserId: 'UAPP',
     })
     const body = JSON.stringify({
       type: 'event_callback',
@@ -1326,6 +1335,7 @@ describe('workflow approval request reader server', () => {
       replyOnlyWhenMentioned: true,
       channelName: 'slack-app',
       channelNamespace: 'channels',
+      botUserId: 'UAPP',
     })
     const slackBody = (eventType: 'app_mention' | 'message', eventId: string) =>
       JSON.stringify({
@@ -1379,6 +1389,7 @@ describe('workflow approval request reader server', () => {
       replyOnlyWhenMentioned: true,
       channelName: 'slack-app',
       channelNamespace: 'channels',
+      botUserId: 'UAPP',
     })
     const slackBody = (eventType: 'app_mention' | 'message', eventId: string) =>
       JSON.stringify({
@@ -1439,6 +1450,7 @@ describe('workflow approval request reader server', () => {
       replyOnlyWhenMentioned: true,
       channelName: 'slack-app',
       channelNamespace: 'channels',
+      botUserId: 'UAPP',
     })
     const body = JSON.stringify({
       type: 'event_callback',
@@ -1523,6 +1535,7 @@ describe('workflow approval request reader server', () => {
         providerWorkspaceId: 'T123',
         channelName: 'slack-app',
         channelNamespace: 'channels',
+        botUserId: 'UAPP',
         ...(replyInThreads === undefined ? {} : { replyInThreads }),
       })
     }

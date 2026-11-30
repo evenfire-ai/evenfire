@@ -595,6 +595,7 @@ async function providerAuthorized(
         providerWorkspaceId: result.providerWorkspaceId,
         replyInThreads: result.replyInThreads === true,
         replyOnlyWhenMentioned: result.replyOnlyWhenMentioned === true,
+        botUserId: result.botUserId,
       },
     }
   }

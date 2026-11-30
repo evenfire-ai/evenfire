@@ -17,6 +17,8 @@ export type SlackTargetHandoffContext = {
   providerWorkspaceId: string
   replyInThreads: boolean
   replyOnlyWhenMentioned: boolean
+  /** The target bot's Slack user id, read by control-api on every request. */
+  botUserId: string
 }
 
 export type TeamsTargetHandoffContext = {
