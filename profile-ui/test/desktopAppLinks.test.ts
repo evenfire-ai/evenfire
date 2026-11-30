@@ -12,8 +12,8 @@ import {
   buildEvenfireDesktopGfsResourceRedirectDocument,
   navigateToDesktopApp,
 } from '../lib/desktopAppLinks'
-import handoffGolden from './fixtures/desktop-handoff-links.golden.json'
 import { edgeRecord } from './edgeFixtures'
+import handoffGolden from './fixtures/desktop-handoff-links.golden.json'
 
 function withDesktopHandoffEnabled<T>(run: () => T): T {
   const original = process.env.NEXT_PUBLIC_PROFILE_DESKTOP_HANDOFF_ENABLED
