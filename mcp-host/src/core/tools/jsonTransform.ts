@@ -23,8 +23,10 @@ export const JSON_TRANSFORM_MAX_FILE_BYTES = 5 * 1024 * 1024
 export const JSON_TRANSFORM_MAX_RESULT_BYTES = 10 * 1024 * 1024
 
 /**
- * The deepest result indented. Parsing is iterative, but `JSON.stringify`
- * recurses, so a deeper value would end in a stack overflow.
+ * The most levels an indented result may nest. A level is one array or object;
+ * the scalars inside the innermost one are not a level, so 256 arrays around a
+ * number are indented and 257 are refused. Parsing is iterative, but
+ * `JSON.stringify` recurses, so a deeper value would end in a stack overflow.
  */
 export const JSON_TRANSFORM_MAX_RESULT_DEPTH = 256
 

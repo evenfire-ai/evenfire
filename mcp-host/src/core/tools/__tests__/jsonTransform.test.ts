@@ -421,15 +421,18 @@ describe('JsonTransformTool result bound (indented size and depth)', () => {
     is_error: true,
   }
   const indentedBytes = (v: unknown) => Buffer.byteLength(JSON.stringify(v, null, 2))
-  const nested = (depth: number, leaf: unknown): unknown => {
-    let v = leaf
-    for (let i = 1; i < depth; i++) v = [v]
+  // A level is one array or object, as the tool counts it; a scalar is not a level.
+  /** `value` inside `count` arrays. */
+  const inArrays = (count: number, value: unknown): unknown => {
+    let v = value
+    for (let i = 0; i < count; i++) v = [v]
     return v
   }
 
   it('a small file whose indented result is just over 10 MiB is refused at every indenting site', async () => {
-    // 30 levels of arrays around 170,000 zeros: about 340 KB compact, about 11 MB indented.
-    const value = { data: nested(30, new Array(170_000).fill(0)) }
+    // 30 levels of arrays (29 around the array of 170,000 zeros): about 340 KB
+    // compact, about 11 MB indented.
+    const value = { data: inArrays(29, new Array(170_000).fill(0)) }
     const text = JSON.stringify(value)
     expect(Buffer.byteLength(text)).toBeLessThan(JSON_TRANSFORM_MAX_FILE_BYTES)
     expect(indentedBytes(value)).toBeGreaterThan(JSON_TRANSFORM_MAX_RESULT_BYTES)
@@ -511,7 +514,7 @@ describe('JsonTransformTool result bound (indented size and depth)', () => {
       (pad: string) => ({ a: [[1, [2, { b: pad }]], {}], c: { d: [] } }),
     ],
     ['multi-byte text and escapes', (pad: string) => ({ 'clé\n': ['é\t"', pad, null, true] })],
-    ['a deep chain', (pad: string) => nested(200, { pad })],
+    ['a deep chain', (pad: string) => inArrays(199, { pad })],
   ])(
     '%s: exactly 10 MiB indented is returned whole, one byte more is refused',
     async (_l, shape) => {
@@ -531,9 +534,19 @@ describe('JsonTransformTool result bound (indented size and depth)', () => {
 
   it('256 levels are indented; 257 levels, and a stack-deep chain, are refused with fixed text', async () => {
     const tool = new JsonTransformTool(root)
-    const atLimit = nested(JSON_TRANSFORM_MAX_RESULT_DEPTH, 0)
-    const ok = await tool.execute({ input: JSON.stringify(atLimit), operation: 'parse' })
-    expect(strip(ok)).toEqual({ content: JSON.stringify(atLimit, null, 2), is_error: false })
+    for (const atLimit of [
+      // 256 arrays around a scalar.
+      inArrays(JSON_TRANSFORM_MAX_RESULT_DEPTH, 0),
+      // 255 arrays around an empty object: the object is level 256.
+      inArrays(JSON_TRANSFORM_MAX_RESULT_DEPTH - 1, {}),
+    ]) {
+      const ok = await tool.execute({ input: JSON.stringify(atLimit), operation: 'parse' })
+      expect(strip(ok)).toEqual({ content: JSON.stringify(atLimit, null, 2), is_error: false })
+    }
+    // 257 arrays around a scalar.
+    const overLimit = JSON.stringify(inArrays(JSON_TRANSFORM_MAX_RESULT_DEPTH + 1, 0))
+    expect(strip(await tool.execute({ input: overLimit, operation: 'parse' }))).toEqual(TOO_DEEP)
+    // 257 and 20,000 empty arrays, nested.
     for (const depth of [JSON_TRANSFORM_MAX_RESULT_DEPTH + 1, 20_000]) {
       const deep = '['.repeat(depth) + ']'.repeat(depth)
       writeFileSync(join(root, 'deep.json'), deep)
