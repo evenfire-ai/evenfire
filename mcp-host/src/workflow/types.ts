@@ -57,6 +57,8 @@ export interface ExecuteStepRequest {
   requiresApproval?: ApprovalRequest
 }
 
+export type SuspiciousOutputRule = 'tool-call-fragment' | 'short-after-tools' | 'bare-url' | 'empty'
+
 export interface ExecuteStepResponse {
   stepId: string
   status: 'completed' | 'failed'
@@ -66,6 +68,8 @@ export interface ExecuteStepResponse {
   tokensUsed?: TokenUsage
   completedAt?: string
   durationMs: number
+  /** On completed steps the corrective touched; keptOriginal: the output has the first answer. */
+  outputRecovery?: { rule: SuspiciousOutputRule; keptOriginal: boolean }
 }
 
 export interface ToolCallRecord {
