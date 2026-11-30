@@ -519,11 +519,11 @@ describe('provider event dedupe across targets, under any verification order', (
           )
           await new Promise(resolve => setTimeout(resolve, 30))
 
-          // L4: every delivery, used or not, is acknowledged with a 2xx.
+          // Every delivery, used or not, is acknowledged with a 2xx.
           expect(responses.map(response => response.status)).toEqual(
             real.pending.map(() => 200)
           )
-          // K1: one signature check per Slack delivery, at the delivery's own target.
+          // One signature check per Slack delivery, at the delivery's own target.
           expect([...controlApi.slackVerifyCalls].sort()).toEqual(
             model.slackDeliveries.map(delivery => delivery.target.targetId).sort()
           )
@@ -536,7 +536,7 @@ describe('provider event dedupe across targets, under any verification order', (
           )
           expect(slackHandoffs.length + teamsHandoffs.length).toBe(channelReader.handoffs.length)
 
-          // L1 and F3: exactly one hand-off per (target, event) the gate admits, whatever
+          // Exactly one hand-off per (target, event) the gate admits, whatever
           // the other target received and in whatever order the checks answered.
           const actualKeys = slackHandoffs.map(
             handoff => `${handoff.host} ${String(handoff.body.providerEventId)}`
@@ -550,7 +550,7 @@ describe('provider event dedupe across targets, under any verification order', (
           for (const handoff of slackHandoffs) {
             const entry = expected.get(`${handoff.host} ${String(handoff.body.providerEventId)}`)!
             const { target, message } = entry
-            // F1: at a mention-only target outside a DM, a hand-off needs an app_mention,
+            // At a mention-only target outside a DM, a hand-off needs an app_mention,
             // a leading own mention or a text approval command.
             if (target.replyOnlyWhenMentioned && !message.dm) {
               expect(
@@ -562,7 +562,7 @@ describe('provider event dedupe across targets, under any verification order', (
                 )
               ).toBe(true)
             }
-            // F4: the hand-off carries its own target and its own bot's mention flag.
+            // The hand-off carries its own target and its own bot's mention flag.
             expect(handoff.body.providerTarget).toEqual({
               hostRef: target.hostRef,
               communicationChannelNamespace: target.namespace,
@@ -571,7 +571,7 @@ describe('provider event dedupe across targets, under any verification order', (
             expect(handoff.body.mentionedTargetBot).toBe(
               message.text.includes(mention(target.botUserId))
             )
-            // F5: the event id is the unchanged provider string for this payload.
+            // The event id is the unchanged provider string for this payload.
             expect(handoff.body.providerEventId).toBe(modelProviderEventId(entry.gateAllowedBy[0]!))
             expect(entry.contents.has(String(handoff.body.content))).toBe(true)
             handoffsChecked += 1
