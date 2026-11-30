@@ -2082,6 +2082,16 @@ describe('Slack bot identity, mentions and per-target dedupe', () => {
     providerWorkspaceId: SLACK_TEAM_ID,
     replyOnlyWhenMentioned: false,
   }
+  // Bot B's app on a channel that answers every message.
+  const TARGET_B_OPEN: FakeSlackTarget = {
+    targetId: 'slack:bot-b-open',
+    hostRef: 'host-b-open',
+    namespace: 'channels',
+    name: 'slack-b-open',
+    botUserId: BOT_B_USER_ID,
+    providerWorkspaceId: SLACK_TEAM_ID,
+    replyOnlyWhenMentioned: false,
+  }
   // A target whose control-api answers without a bot user id (an older control-api).
   const TARGET_NO_ID: FakeSlackTarget = {
     targetId: 'slack:bot-no-id',
@@ -2165,7 +2175,7 @@ describe('Slack bot identity, mentions and per-target dedupe', () => {
     ))
     ;({ verifyTeamsAuthorization } = await import('../src/teamsAuth.js'))
     controlApi = await startFakeControlApi({
-      slackTargets: [TARGET_A, TARGET_B, TARGET_A_OPEN, TARGET_NO_ID],
+      slackTargets: [TARGET_A, TARGET_B, TARGET_A_OPEN, TARGET_B_OPEN, TARGET_NO_ID],
       teamsTargets: [TEAMS_ONE, TEAMS_TWO],
     })
     channelReader = await startFakeChannelReader()
@@ -2321,6 +2331,54 @@ describe('Slack bot identity, mentions and per-target dedupe', () => {
       },
     })
   })
+
+  it.each([
+    ['A first', 'A', 'B'],
+    ['B first', 'B', 'A'],
+  ])(
+    'two targets that both admit one message each hand it off (%s)',
+    async (_name, first, second) => {
+      const ts = nextTs()
+      const text = `${mention(BOT_A_USER_ID)} hi`
+      // B answers every message, so the same event passes both gates.
+      const targets: Record<string, FakeSlackTarget> = { A: TARGET_A, B: TARGET_B_OPEN }
+      const responses: Record<string, { status: number; body: unknown }> = {}
+      responses[first] = await deliverHuman(targets[first]!, 'message', text, ts)
+      responses[second] = await deliverHuman(targets[second]!, 'message', text, ts)
+
+      expect(responses.A).toEqual({ status: 200, body: { ok: true } })
+      expect(responses.B).toEqual({ status: 200, body: { ok: true } })
+      expect(verifyCallsFor(TARGET_A)).toBe(1)
+      expect(verifyCallsFor(TARGET_B_OPEN)).toBe(1)
+      expect(controlApi.slackVerifyCalls).toHaveLength(2)
+      const handoffs = await waitForHandoffs(channelReader, 2)
+      expect(handoffs).toHaveLength(2)
+      expect(handoffsTo(TARGET_A).map(handoff => handoff.body)).toEqual([
+        expect.objectContaining({
+          kind: 'slack.message',
+          content: 'hi',
+          mentionedTargetBot: true,
+          providerTarget: {
+            hostRef: TARGET_A.hostRef,
+            communicationChannelNamespace: 'channels',
+            communicationChannelName: 'slack-a',
+          },
+        }),
+      ])
+      expect(handoffsTo(TARGET_B_OPEN).map(handoff => handoff.body)).toEqual([
+        expect.objectContaining({
+          kind: 'slack.message',
+          content: text,
+          mentionedTargetBot: false,
+          providerTarget: {
+            hostRef: TARGET_B_OPEN.hostRef,
+            communicationChannelNamespace: 'channels',
+            communicationChannelName: 'slack-b-open',
+          },
+        }),
+      ])
+    }
+  )
 
   it('a mention of another bot is ignored', async () => {
     const ignored = await deliverHuman(TARGET_B, 'message', `${mention(BOT_A_USER_ID)} hi`, nextTs())
