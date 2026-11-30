@@ -149,7 +149,23 @@ describe('verifySlackTargetSignature', () => {
     botUserId: 'UBOTA',
   }
 
-  it('returns the bot user id with the verified target', async () => {
+  const verifiedTarget = {
+    ok: true,
+    hostRef: 'host-a',
+    communicationChannelRef: 'channels/slack-a',
+    providerWorkspaceId: 'T123',
+    replyOnlyWhenMentioned: true,
+    replyInThreads: false,
+    channelName: 'slack-a',
+    channelNamespace: 'channels',
+  }
+
+  function sentBody(fetchMock: ReturnType<typeof vi.fn>): Record<string, unknown> {
+    const init = fetchMock.mock.calls[0]![1] as RequestInit
+    return JSON.parse(String(init.body)) as Record<string, unknown>
+  }
+
+  it('returns the bot user id with the verified target when the request asks for it', async () => {
     const fetchMock = vi.fn().mockResolvedValue({
       ok: true,
       status: 200,
@@ -157,23 +173,21 @@ describe('verifySlackTargetSignature', () => {
     })
     vi.stubGlobal('fetch', fetchMock)
 
-    await expect(verifySlackTargetSignature(cfg(), request)).resolves.toEqual({
-      ok: true,
-      hostRef: 'host-a',
-      communicationChannelRef: 'channels/slack-a',
-      providerWorkspaceId: 'T123',
-      replyOnlyWhenMentioned: true,
-      replyInThreads: false,
-      channelName: 'slack-a',
-      channelNamespace: 'channels',
-      botUserId: 'UBOTA',
-    })
+    await expect(
+      verifySlackTargetSignature(cfg(), { ...request, botIdentity: 'required' })
+    ).resolves.toEqual({ ...verifiedTarget, botUserId: 'UBOTA' })
     expect(fetchMock).toHaveBeenCalledOnce()
     expect(String(fetchMock.mock.calls[0]![0])).toBe(
       `http://control-api:8090/api/v1/internal/workflow-approval-reader/slack-targets/${encodeURIComponent(
         request.targetId
       )}/verify-signature`
     )
+    expect(sentBody(fetchMock)).toEqual({
+      timestamp: request.timestamp,
+      signature: request.signature,
+      rawBodyBase64: request.rawBody.toString('base64'),
+      botIdentity: 'required',
+    })
   })
 
   it.each([
@@ -181,7 +195,7 @@ describe('verifySlackTargetSignature', () => {
     ['empty', { ...successBody, botUserId: '' }],
     ['blank', { ...successBody, botUserId: '   ' }],
     ['not a string', { ...successBody, botUserId: 42 }],
-  ])('a response without botUserId is refused (%s)', async (_name, body) => {
+  ])('a required identity missing from the response is refused (%s)', async (_name, body) => {
     const fetchMock = vi.fn().mockResolvedValue({
       ok: true,
       status: 200,
@@ -189,13 +203,41 @@ describe('verifySlackTargetSignature', () => {
     })
     vi.stubGlobal('fetch', fetchMock)
 
-    await expect(verifySlackTargetSignature(cfg(), request)).resolves.toEqual({
+    await expect(
+      verifySlackTargetSignature(cfg(), { ...request, botIdentity: 'required' })
+    ).resolves.toEqual({
       ok: false,
       status: 502,
       error: 'slack_bot_user_id_missing',
     })
     expect(fetchMock).toHaveBeenCalledOnce()
   })
+
+  it.each([
+    ['without an identity', (({ botUserId: _omitted, ...rest }) => rest)(successBody)],
+    ['with an identity it does not read', successBody],
+  ])(
+    'the result follows the identity request: not_required gives no bot user id (%s)',
+    async (_name, body) => {
+      const fetchMock = vi.fn().mockResolvedValue({
+        ok: true,
+        status: 200,
+        json: async () => body,
+      })
+      vi.stubGlobal('fetch', fetchMock)
+
+      await expect(
+        verifySlackTargetSignature(cfg(), { ...request, botIdentity: 'not_required' })
+      ).resolves.toEqual({ ...verifiedTarget, botUserId: null })
+      expect(fetchMock).toHaveBeenCalledOnce()
+      expect(sentBody(fetchMock)).toEqual({
+        timestamp: request.timestamp,
+        signature: request.signature,
+        rawBodyBase64: request.rawBody.toString('base64'),
+        botIdentity: 'not_required',
+      })
+    }
+  )
 
   it('forwards control-api refusals unchanged', async () => {
     vi.stubGlobal(
@@ -207,7 +249,9 @@ describe('verifySlackTargetSignature', () => {
       })
     )
 
-    await expect(verifySlackTargetSignature(cfg(), request)).resolves.toEqual({
+    await expect(
+      verifySlackTargetSignature(cfg(), { ...request, botIdentity: 'required' })
+    ).resolves.toEqual({
       ok: false,
       status: 502,
       error: 'slack_auth_test_failed',

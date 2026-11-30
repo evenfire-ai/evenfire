@@ -12,6 +12,7 @@ import {
   SLACK_TEAM_ID,
   type SlackEventType,
   mention,
+  slackBotPostEvent,
   slackHumanEvent,
 } from './fixtures/slackCapture.js'
 import {
@@ -20,6 +21,7 @@ import {
   type FakeSlackTarget,
   type FakeTeamsTarget,
   type RecordedHandoff,
+  type RecordedSlackVerify,
   startFakeChannelReader,
   startFakeControlApi,
   waitForHandoffs,
@@ -53,15 +55,7 @@ vi.mock('../src/controlApiClient.js', () => ({
   sendTeamsTargetMessage: vi.fn().mockResolvedValue({ ok: true }),
   updateSlackTargetMessage: vi.fn().mockResolvedValue({ ok: true }),
   updateTeamsTargetMessage: vi.fn().mockResolvedValue({ ok: true }),
-  verifySlackTargetSignature: vi.fn().mockResolvedValue({
-    ok: true,
-    hostRef: 'sandbox-recipes/figure-d-recipe',
-    communicationChannelRef: 'channels/slack-app',
-    providerWorkspaceId: 'T123',
-    channelName: 'slack-app',
-    channelNamespace: 'channels',
-    botUserId: 'UAPP',
-  }),
+  verifySlackTargetSignature: vi.fn(),
 }))
 
 vi.mock('../src/teamsAuth.js', () => ({
@@ -70,6 +64,17 @@ vi.mock('../src/teamsAuth.js', () => ({
 
 const APPROVAL_ID = '99999999-8888-7777-6666-555555555555'
 const SLACK_TARGET_ID = 'slack:test-target'
+
+/**
+ * The mocked verify-signature answer for a target. Like control-api, it carries the bot
+ * user id ('UAPP') only when the reader asks for it with `botIdentity: 'required'`.
+ */
+function slackTargetAnswer(target: Record<string, unknown>) {
+  return async (_cfg: unknown, params: { botIdentity: string }) => ({
+    ...target,
+    botUserId: params.botIdentity === 'required' ? 'UAPP' : null,
+  })
+}
 const TEAMS_TARGET_ID = 'teams:test-target'
 const WORKFLOW_RUN_ID = '11111111-2222-3333-4444-555555555555'
 
@@ -188,15 +193,16 @@ describe('workflow approval request reader server', () => {
     vi.mocked(sendTeamsTargetMessage).mockResolvedValue({ ok: true })
     vi.mocked(updateSlackTargetMessage).mockResolvedValue({ ok: true })
     vi.mocked(updateTeamsTargetMessage).mockResolvedValue({ ok: true })
-    vi.mocked(verifySlackTargetSignature).mockResolvedValue({
-      ok: true,
-      hostRef: 'sandbox-recipes/figure-d-recipe',
-      communicationChannelRef: 'channels/slack-app',
-      providerWorkspaceId: 'T123',
-      channelName: 'slack-app',
-      channelNamespace: 'channels',
-      botUserId: 'UAPP',
-    })
+    vi.mocked(verifySlackTargetSignature).mockImplementation(
+      slackTargetAnswer({
+        ok: true,
+        hostRef: 'sandbox-recipes/figure-d-recipe',
+        communicationChannelRef: 'channels/slack-app',
+        providerWorkspaceId: 'T123',
+        channelName: 'slack-app',
+        channelNamespace: 'channels',
+      })
+    )
     vi.mocked(verifyTeamsAuthorization).mockResolvedValue({ ok: true })
   })
 
@@ -703,15 +709,16 @@ describe('workflow approval request reader server', () => {
   })
 
   it('routes Slack block action decisions through the verified channel target host', async () => {
-    vi.mocked(verifySlackTargetSignature).mockResolvedValueOnce({
-      ok: true,
-      hostRef: 'llm',
-      communicationChannelRef: 'channels/slack-app',
-      providerWorkspaceId: 'T123',
-      channelName: 'slack-app',
-      channelNamespace: 'channels',
-      botUserId: 'UAPP',
-    })
+    vi.mocked(verifySlackTargetSignature).mockImplementationOnce(
+      slackTargetAnswer({
+        ok: true,
+        hostRef: 'llm',
+        communicationChannelRef: 'channels/slack-app',
+        providerWorkspaceId: 'T123',
+        channelName: 'slack-app',
+        channelNamespace: 'channels',
+      })
+    )
     const channelAlias = '0123456789abcdef'
     const body = JSON.stringify({
       type: 'block_actions',
@@ -840,17 +847,18 @@ describe('workflow approval request reader server', () => {
   })
 
   it('hands Slack threaded messages to channel-reader when configured', async () => {
-    vi.mocked(verifySlackTargetSignature).mockResolvedValueOnce({
-      ok: true,
-      hostRef: 'sandbox-recipes/figure-d-recipe',
-      communicationChannelRef: 'channels/slack-app',
-      providerWorkspaceId: 'T123',
-      replyInThreads: true,
-      replyOnlyWhenMentioned: true,
-      channelName: 'slack-app',
-      channelNamespace: 'channels',
-      botUserId: 'UAPP',
-    })
+    vi.mocked(verifySlackTargetSignature).mockImplementationOnce(
+      slackTargetAnswer({
+        ok: true,
+        hostRef: 'sandbox-recipes/figure-d-recipe',
+        communicationChannelRef: 'channels/slack-app',
+        providerWorkspaceId: 'T123',
+        replyInThreads: true,
+        replyOnlyWhenMentioned: true,
+        channelName: 'slack-app',
+        channelNamespace: 'channels',
+      })
+    )
     const body = JSON.stringify({
       type: 'event_callback',
       team_id: 'T123',
@@ -1069,17 +1077,18 @@ describe('workflow approval request reader server', () => {
   )
 
   it('hands Slack tool approval actions to channel-reader without a required mention', async () => {
-    vi.mocked(verifySlackTargetSignature).mockResolvedValueOnce({
-      ok: true,
-      hostRef: 'sandbox-recipes/figure-d-recipe',
-      communicationChannelRef: 'channels/slack-app',
-      providerWorkspaceId: 'T123',
-      replyInThreads: true,
-      replyOnlyWhenMentioned: true,
-      channelName: 'slack-app',
-      channelNamespace: 'channels',
-      botUserId: 'UAPP',
-    })
+    vi.mocked(verifySlackTargetSignature).mockImplementationOnce(
+      slackTargetAnswer({
+        ok: true,
+        hostRef: 'sandbox-recipes/figure-d-recipe',
+        communicationChannelRef: 'channels/slack-app',
+        providerWorkspaceId: 'T123',
+        replyInThreads: true,
+        replyOnlyWhenMentioned: true,
+        channelName: 'slack-app',
+        channelNamespace: 'channels',
+      })
+    )
     const payload = {
       type: 'block_actions',
       trigger_id: 'trigger-tool-1',
@@ -1122,17 +1131,18 @@ describe('workflow approval request reader server', () => {
   })
 
   it('preserves leading user mentions in Slack message events', async () => {
-    vi.mocked(verifySlackTargetSignature).mockResolvedValueOnce({
-      ok: true,
-      hostRef: 'sandbox-recipes/figure-d-recipe',
-      communicationChannelRef: 'channels/slack-app',
-      providerWorkspaceId: 'T123',
-      replyInThreads: false,
-      replyOnlyWhenMentioned: false,
-      channelName: 'slack-app',
-      channelNamespace: 'channels',
-      botUserId: 'UAPP',
-    })
+    vi.mocked(verifySlackTargetSignature).mockImplementationOnce(
+      slackTargetAnswer({
+        ok: true,
+        hostRef: 'sandbox-recipes/figure-d-recipe',
+        communicationChannelRef: 'channels/slack-app',
+        providerWorkspaceId: 'T123',
+        replyInThreads: false,
+        replyOnlyWhenMentioned: false,
+        channelName: 'slack-app',
+        channelNamespace: 'channels',
+      })
+    )
     const body = JSON.stringify({
       type: 'event_callback',
       team_id: 'T123',
@@ -1178,17 +1188,18 @@ describe('workflow approval request reader server', () => {
   })
 
   it('hands Slack inline approval commands to channel-reader without requiring app mentions', async () => {
-    vi.mocked(verifySlackTargetSignature).mockResolvedValueOnce({
-      ok: true,
-      hostRef: 'sandbox-recipes/figure-d-recipe',
-      communicationChannelRef: 'channels/slack-app',
-      providerWorkspaceId: 'T123',
-      replyInThreads: true,
-      replyOnlyWhenMentioned: true,
-      channelName: 'slack-app',
-      channelNamespace: 'channels',
-      botUserId: 'UAPP',
-    })
+    vi.mocked(verifySlackTargetSignature).mockImplementationOnce(
+      slackTargetAnswer({
+        ok: true,
+        hostRef: 'sandbox-recipes/figure-d-recipe',
+        communicationChannelRef: 'channels/slack-app',
+        providerWorkspaceId: 'T123',
+        replyInThreads: true,
+        replyOnlyWhenMentioned: true,
+        channelName: 'slack-app',
+        channelNamespace: 'channels',
+      })
+    )
     const body = JSON.stringify({
       type: 'event_callback',
       team_id: 'T123',
@@ -1233,17 +1244,18 @@ describe('workflow approval request reader server', () => {
   })
 
   it('ignores Slack app_mention envelopes when mention is not required', async () => {
-    vi.mocked(verifySlackTargetSignature).mockResolvedValueOnce({
-      ok: true,
-      hostRef: 'sandbox-recipes/figure-d-recipe',
-      communicationChannelRef: 'channels/slack-app',
-      providerWorkspaceId: 'T123',
-      replyInThreads: false,
-      replyOnlyWhenMentioned: false,
-      channelName: 'slack-app',
-      channelNamespace: 'channels',
-      botUserId: 'UAPP',
-    })
+    vi.mocked(verifySlackTargetSignature).mockImplementationOnce(
+      slackTargetAnswer({
+        ok: true,
+        hostRef: 'sandbox-recipes/figure-d-recipe',
+        communicationChannelRef: 'channels/slack-app',
+        providerWorkspaceId: 'T123',
+        replyInThreads: false,
+        replyOnlyWhenMentioned: false,
+        channelName: 'slack-app',
+        channelNamespace: 'channels',
+      })
+    )
     const body = JSON.stringify({
       type: 'event_callback',
       team_id: 'T123',
@@ -1315,7 +1327,7 @@ describe('workflow approval request reader server', () => {
       },
     ],
   ])('acknowledges a Slack event it does not handle (%s) instead of answering 400', async (_name, event) => {
-    vi.mocked(verifySlackTargetSignature).mockResolvedValueOnce({
+    vi.mocked(verifySlackTargetSignature).mockImplementationOnce(slackTargetAnswer({
       ok: true,
       hostRef: 'sandbox-recipes/figure-d-recipe',
       communicationChannelRef: 'channels/slack-app',
@@ -1324,8 +1336,7 @@ describe('workflow approval request reader server', () => {
       replyOnlyWhenMentioned: true,
       channelName: 'slack-app',
       channelNamespace: 'channels',
-      botUserId: 'UAPP',
-    })
+    }))
     const body = JSON.stringify({
       type: 'event_callback',
       team_id: 'T123',
@@ -1352,17 +1363,18 @@ describe('workflow approval request reader server', () => {
   })
 
   it('dedupes Slack message and app_mention envelopes for the same message', async () => {
-    vi.mocked(verifySlackTargetSignature).mockResolvedValue({
-      ok: true,
-      hostRef: 'sandbox-recipes/figure-d-recipe',
-      communicationChannelRef: 'channels/slack-app',
-      providerWorkspaceId: 'T123',
-      replyInThreads: false,
-      replyOnlyWhenMentioned: true,
-      channelName: 'slack-app',
-      channelNamespace: 'channels',
-      botUserId: 'UAPP',
-    })
+    vi.mocked(verifySlackTargetSignature).mockImplementation(
+      slackTargetAnswer({
+        ok: true,
+        hostRef: 'sandbox-recipes/figure-d-recipe',
+        communicationChannelRef: 'channels/slack-app',
+        providerWorkspaceId: 'T123',
+        replyInThreads: false,
+        replyOnlyWhenMentioned: true,
+        channelName: 'slack-app',
+        channelNamespace: 'channels',
+      })
+    )
     const slackBody = (eventType: 'app_mention' | 'message', eventId: string) =>
       JSON.stringify({
         type: 'event_callback',
@@ -1406,17 +1418,18 @@ describe('workflow approval request reader server', () => {
   })
 
   it('strips Slack mentions when a message envelope wins app_mention dedupe', async () => {
-    vi.mocked(verifySlackTargetSignature).mockResolvedValue({
-      ok: true,
-      hostRef: 'sandbox-recipes/figure-d-recipe',
-      communicationChannelRef: 'channels/slack-app',
-      providerWorkspaceId: 'T123',
-      replyInThreads: false,
-      replyOnlyWhenMentioned: true,
-      channelName: 'slack-app',
-      channelNamespace: 'channels',
-      botUserId: 'UAPP',
-    })
+    vi.mocked(verifySlackTargetSignature).mockImplementation(
+      slackTargetAnswer({
+        ok: true,
+        hostRef: 'sandbox-recipes/figure-d-recipe',
+        communicationChannelRef: 'channels/slack-app',
+        providerWorkspaceId: 'T123',
+        replyInThreads: false,
+        replyOnlyWhenMentioned: true,
+        channelName: 'slack-app',
+        channelNamespace: 'channels',
+      })
+    )
     const slackBody = (eventType: 'app_mention' | 'message', eventId: string) =>
       JSON.stringify({
         type: 'event_callback',
@@ -1468,17 +1481,18 @@ describe('workflow approval request reader server', () => {
   })
 
   it('passes Slack thread context to channel-reader for app mentions', async () => {
-    vi.mocked(verifySlackTargetSignature).mockResolvedValueOnce({
-      ok: true,
-      hostRef: 'sandbox-recipes/figure-d-recipe',
-      communicationChannelRef: 'channels/slack-app',
-      providerWorkspaceId: 'T123',
-      replyInThreads: true,
-      replyOnlyWhenMentioned: true,
-      channelName: 'slack-app',
-      channelNamespace: 'channels',
-      botUserId: 'UAPP',
-    })
+    vi.mocked(verifySlackTargetSignature).mockImplementationOnce(
+      slackTargetAnswer({
+        ok: true,
+        hostRef: 'sandbox-recipes/figure-d-recipe',
+        communicationChannelRef: 'channels/slack-app',
+        providerWorkspaceId: 'T123',
+        replyInThreads: true,
+        replyOnlyWhenMentioned: true,
+        channelName: 'slack-app',
+        channelNamespace: 'channels',
+      })
+    )
     const body = JSON.stringify({
       type: 'event_callback',
       team_id: 'T123',
@@ -1556,16 +1570,17 @@ describe('workflow approval request reader server', () => {
 
     /** The Slack target verification answer, with or without `replyInThreads`. */
     function slackTargetReplies(replyInThreads: boolean | undefined): void {
-      vi.mocked(verifySlackTargetSignature).mockResolvedValue({
-        ok: true,
-        hostRef: 'sandbox-recipes/figure-d-recipe',
-        communicationChannelRef: 'channels/slack-app',
-        providerWorkspaceId: 'T123',
-        channelName: 'slack-app',
-        channelNamespace: 'channels',
-        botUserId: 'UAPP',
-        ...(replyInThreads === undefined ? {} : { replyInThreads }),
-      })
+      vi.mocked(verifySlackTargetSignature).mockImplementation(
+        slackTargetAnswer({
+          ok: true,
+          hostRef: 'sandbox-recipes/figure-d-recipe',
+          communicationChannelRef: 'channels/slack-app',
+          providerWorkspaceId: 'T123',
+          channelName: 'slack-app',
+          channelNamespace: 'channels',
+          ...(replyInThreads === undefined ? {} : { replyInThreads }),
+        })
+      )
     }
 
     function slackSendThreads(): Array<string | null | undefined> {
@@ -2053,7 +2068,7 @@ describe('workflow approval request reader server', () => {
 
 // These tests run the real control-api and channel-reader clients against fake
 // servers, so they see the verify-signature answer and the hand-off body on the wire.
-describe('Slack bot identity, mentions and per-target dedupe', () => {
+describe('Slack bot identity, mentions and per-channel dedupe', () => {
   const TARGET_A: FakeSlackTarget = {
     targetId: 'slack:bot-a',
     hostRef: 'host-a',
@@ -2082,6 +2097,12 @@ describe('Slack bot identity, mentions and per-target dedupe', () => {
     providerWorkspaceId: SLACK_TEAM_ID,
     replyOnlyWhenMentioned: false,
   }
+  // A second target id that control-api resolves to TARGET_A_OPEN's channel: another URL
+  // spelling of the same channel.
+  const TARGET_A_OPEN_ALIAS: FakeSlackTarget = {
+    ...TARGET_A_OPEN,
+    targetId: 'slack:bot-a-open-alias',
+  }
   // Bot B's app on a channel that answers every message.
   const TARGET_B_OPEN: FakeSlackTarget = {
     targetId: 'slack:bot-b-open',
@@ -2102,6 +2123,21 @@ describe('Slack bot identity, mentions and per-target dedupe', () => {
     providerWorkspaceId: SLACK_TEAM_ID,
     replyOnlyWhenMentioned: true,
   }
+  // Bot A's app on a target whose bot token is missing: control-api answers 409 to a
+  // request that asks for the bot identity, and 200 to one that does not.
+  const TARGET_A_NO_TOKEN: FakeSlackTarget = {
+    ...TARGET_A,
+    targetId: 'slack:bot-a-no-token',
+    hostRef: 'host-a-no-token',
+    name: 'slack-a-no-token',
+  }
+  // A target whose signing secret does not match: control-api answers 401.
+  const TARGET_A_BAD_SIGNATURE: FakeSlackTarget = {
+    ...TARGET_A,
+    targetId: 'slack:bot-a-bad-signature',
+    hostRef: 'host-a-bad-signature',
+    name: 'slack-a-bad-signature',
+  }
   const TEAMS_ONE: FakeTeamsTarget = {
     targetId: 'teams:bot-one',
     hostRef: 'host-teams-one',
@@ -2110,6 +2146,11 @@ describe('Slack bot identity, mentions and per-target dedupe', () => {
     providerWorkspaceId: 'tenant-1',
     replyOnlyWhenMentioned: true,
     appId: 'teams-app-one',
+  }
+  // A second target id that control-api resolves to TEAMS_ONE's channel.
+  const TEAMS_ONE_ALIAS: FakeTeamsTarget = {
+    ...TEAMS_ONE,
+    targetId: 'teams:bot-one-alias',
   }
   const TEAMS_TWO: FakeTeamsTarget = {
     ...TEAMS_ONE,
@@ -2163,6 +2204,28 @@ describe('Slack bot identity, mentions and per-target dedupe', () => {
     return controlApi.slackVerifyCalls.filter(targetId => targetId === target.targetId).length
   }
 
+  function verifyRequestsFor(target: { targetId: string }): RecordedSlackVerify[] {
+    return controlApi.slackVerifyRequests.filter(request => request.targetId === target.targetId)
+  }
+
+  /** A signed interactive callback, form-encoded as Slack sends it. */
+  async function postSlackForm(
+    target: FakeSlackTarget,
+    payload: Record<string, unknown>
+  ): Promise<{ status: number; body: unknown }> {
+    return postWebhook(
+      cfg,
+      'slack',
+      new URLSearchParams({ payload: JSON.stringify(payload) }).toString(),
+      {
+        'content-type': 'application/x-www-form-urlencoded',
+        'x-slack-request-timestamp': `${Math.floor(Date.now() / 1000)}`,
+        'x-slack-signature': 'v0=fake-signature',
+      },
+      target.targetId
+    )
+  }
+
   beforeAll(async () => {
     ;({ createServer } = await import('../src/server.js'))
     ;({
@@ -2170,13 +2233,34 @@ describe('Slack bot identity, mentions and per-target dedupe', () => {
       handoffSlackMessageToChannelReader,
       handoffTeamsMessageToChannelReader,
     } = await import('../src/channelReaderClient.js'))
-    ;({ resolveTeamsTarget, verifySlackTargetSignature } = await import(
-      '../src/controlApiClient.js'
-    ))
+    ;({
+      resolveTeamsTarget,
+      sendSlackTargetMessage,
+      updateSlackTargetMessage,
+      verifySlackTargetSignature,
+    } = await import('../src/controlApiClient.js'))
+    ;({ submitMcpHostDecision } = await import('../src/mcpHostClient.js'))
     ;({ verifyTeamsAuthorization } = await import('../src/teamsAuth.js'))
     controlApi = await startFakeControlApi({
-      slackTargets: [TARGET_A, TARGET_B, TARGET_A_OPEN, TARGET_B_OPEN, TARGET_NO_ID],
-      teamsTargets: [TEAMS_ONE, TEAMS_TWO],
+      slackTargets: [
+        TARGET_A,
+        TARGET_B,
+        TARGET_A_OPEN,
+        TARGET_B_OPEN,
+        TARGET_NO_ID,
+        TARGET_A_NO_TOKEN,
+        TARGET_A_BAD_SIGNATURE,
+        TARGET_A_OPEN_ALIAS,
+      ],
+      teamsTargets: [TEAMS_ONE, TEAMS_TWO, TEAMS_ONE_ALIAS],
+    })
+    controlApi.setSlackIdentityResponse(TARGET_A_NO_TOKEN.targetId, {
+      status: 409,
+      body: { error: 'slack_bot_token_missing' },
+    })
+    controlApi.setSlackVerifyResponse(TARGET_A_BAD_SIGNATURE.targetId, {
+      status: 401,
+      body: { error: 'invalid_provider_signature' },
     })
     channelReader = await startFakeChannelReader()
     cfg = {
@@ -2217,6 +2301,7 @@ describe('Slack bot identity, mentions and per-target dedupe', () => {
     )
     vi.mocked(verifyTeamsAuthorization).mockResolvedValue({ ok: true })
     controlApi.slackVerifyCalls.length = 0
+    controlApi.slackVerifyRequests.length = 0
     controlApi.teamsResolveCalls.length = 0
     channelReader.handoffs.length = 0
     controlApi.setSlackVerifyResponse(TARGET_NO_ID.targetId, {
@@ -2302,6 +2387,63 @@ describe('Slack bot identity, mentions and per-target dedupe', () => {
       TEAMS_TWO.targetId,
       TEAMS_ONE.targetId,
     ])
+  })
+
+  // S19: the dedupe key is the channel control-api resolved, not the target id in the URL.
+  it('an event delivered again through another URL of the same channel is ignored', async () => {
+    const payload = slackHumanEvent({
+      eventType: 'message',
+      text: 'status of the alias build please',
+      ts: nextTs(),
+    })
+
+    const first = await deliverSlack(TARGET_A_OPEN, payload)
+    const alias = await deliverSlack(TARGET_A_OPEN_ALIAS, payload)
+    const otherChannel = await deliverSlack(TARGET_B_OPEN, payload)
+
+    expect(first).toEqual({ status: 200, body: { ok: true } })
+    expect(alias).toEqual({ status: 200, body: { ok: true, ignored: true } })
+    expect(otherChannel).toEqual({ status: 200, body: { ok: true } })
+    expect(verifyCallsFor(TARGET_A_OPEN_ALIAS)).toBe(1)
+    await waitForHandoffs(channelReader, 2)
+    await new Promise(resolve => setTimeout(resolve, 30))
+    expect(channelReader.handoffs.map(handoff => handoff.host)).toEqual([
+      TARGET_A_OPEN.hostRef,
+      TARGET_B_OPEN.hostRef,
+    ])
+  })
+
+  // S19b: the same rule for a Teams activity.
+  it('a Teams activity delivered again through another URL of the same channel is ignored', async () => {
+    const body = JSON.stringify({
+      type: 'message',
+      id: 'teams-activity-alias-1',
+      text: '<at>one</at> status please',
+      serviceUrl: 'https://smba.trafficmanager.net/amer/',
+      from: { id: 'teams-user-1' },
+      conversation: {
+        id: '19:channel-1@thread.tacv2',
+        conversationType: 'channel',
+        tenantId: 'tenant-1',
+      },
+      replyToId: 'root-post-1',
+      channelData: {
+        tenant: { id: 'tenant-1' },
+        channel: { id: '19:channel-1@thread.tacv2' },
+      },
+    })
+    const headers = { authorization: 'Bearer teams-fake-token' }
+
+    const first = await postWebhook(cfg, 'teams', body, headers, TEAMS_ONE.targetId)
+    const alias = await postWebhook(cfg, 'teams', body, headers, TEAMS_ONE_ALIAS.targetId)
+
+    expect(first).toEqual({ status: 200, body: { ok: true } })
+    expect(alias).toEqual({ status: 200, body: { ok: true, ignored: true } })
+    expect(controlApi.teamsResolveCalls).toEqual([TEAMS_ONE.targetId, TEAMS_ONE_ALIAS.targetId])
+    await waitForHandoffs(channelReader, 1)
+    await new Promise(resolve => setTimeout(resolve, 30))
+    expect(channelReader.handoffs).toHaveLength(1)
+    expect(channelReader.handoffs[0]!.host).toBe(TEAMS_ONE.hostRef)
   })
 
   it.each([
@@ -2490,6 +2632,33 @@ describe('Slack bot identity, mentions and per-target dedupe', () => {
     })
   })
 
+  // S24: with the flag off every message passes the gate, so only the enrolment rule
+  // keeps another bot's verify command from enrolling at this target.
+  it('verify with another bot\'s mention is not an enrolment at a target with the flag off', async () => {
+    const ignored = await deliverHuman(
+      TARGET_A_OPEN,
+      'message',
+      `${mention(BOT_B_USER_ID)} verify 123456`,
+      nextTs()
+    )
+    expect(ignored).toEqual({ status: 200, body: { ok: true, ignored: true } })
+    expect(verifyCallsFor(TARGET_A_OPEN)).toBe(1)
+    await new Promise(resolve => setTimeout(resolve, 30))
+    expect(channelReader.handoffs).toHaveLength(0)
+
+    const enrolled = await deliverHuman(
+      TARGET_A_OPEN,
+      'message',
+      `${mention(BOT_A_USER_ID)} verify 123456`,
+      nextTs()
+    )
+    expect(enrolled).toEqual({ status: 200, body: { ok: true } })
+    const handoffs = await waitForHandoffs(channelReader, 1)
+    expect(handoffs).toHaveLength(1)
+    expect(handoffs[0]!.host).toBe(TARGET_A_OPEN.hostRef)
+    expect(handoffs[0]!.body).toMatchObject({ kind: 'slack.enrollment', nonce: '123456' })
+  })
+
   it('a retry to the same target is ignored', async () => {
     const payload = slackHumanEvent({
       eventType: 'message',
@@ -2538,58 +2707,238 @@ describe('Slack bot identity, mentions and per-target dedupe', () => {
     })
   })
 
-  it.each([
-    ['url_verification', { type: 'url_verification', challenge: 'challenge-fixture' }, 'json'],
-    [
-      'block_actions',
-      {
+  // S5: a challenge does not read the bot identity, so a target whose bot token is
+  // missing still answers it.
+  it('a url_verification challenge is answered at a target whose bot identity cannot be read', async () => {
+    const response = await deliverSlack(TARGET_A_NO_TOKEN, {
+      type: 'url_verification',
+      challenge: 'challenge-fixture',
+    })
+
+    expect(response).toEqual({ status: 200, body: { challenge: 'challenge-fixture' } })
+    expect(verifyRequestsFor(TARGET_A_NO_TOKEN).map(request => request.botIdentity)).toEqual([
+      'not_required',
+    ])
+  })
+
+  // S6: a decision click, a tool click and a link click never read the bot identity, so
+  // each one is processed at a target whose bot token is missing.
+  it('decision, tool and link clicks are processed at a target whose bot identity cannot be read', async () => {
+    vi.mocked(submitMcpHostDecision).mockResolvedValue({ ok: true })
+    vi.mocked(updateSlackTargetMessage).mockResolvedValue({ ok: true })
+    vi.mocked(sendSlackTargetMessage).mockResolvedValue({ ok: true })
+    const click = (triggerId: string, value: string, channel: string) =>
+      postSlackForm(TARGET_A_NO_TOKEN, {
         type: 'block_actions',
-        trigger_id: 'trigger-tool-wire-2',
+        trigger_id: triggerId,
+        user: { id: HUMAN_USER_ID },
+        team: { id: SLACK_TEAM_ID },
+        channel: { id: channel },
+        message: { ts: '1800000000.000300' },
+        actions: [{ value }],
+      })
+
+    const decision = await click(
+      'trigger-no-token-decision',
+      `approve:${APPROVAL_ID}`,
+      SLACK_CHANNEL_ID
+    )
+    expect(decision).toEqual({ status: 200, body: { ok: true } })
+    await waitForMockCall(submitMcpHostDecision)
+    expect(submitMcpHostDecision).toHaveBeenCalledTimes(1)
+    expect(submitMcpHostDecision).toHaveBeenCalledWith(
+      expect.any(Object),
+      expect.objectContaining({
+        medium: 'slack',
+        approvalRequestId: APPROVAL_ID,
+        mcpHostRef: TARGET_A_NO_TOKEN.hostRef,
+        decision: 'approve',
+      })
+    )
+
+    const tool = await click('trigger-no-token-tool', 'tool:a:abcdefghijklmnop', SLACK_CHANNEL_ID)
+    expect(tool).toEqual({ status: 200, body: { ok: true } })
+    await waitForHandoffs(channelReader, 1)
+    expect(handoffsTo(TARGET_A_NO_TOKEN)[0]!.body).toMatchObject({
+      kind: 'slack.message',
+      content: 'tool:a:abcdefghijklmnop',
+      mentionedTargetBot: false,
+    })
+
+    const link = await click(
+      'trigger-no-token-link',
+      'workflow_approval_link:123456',
+      SLACK_DM_CHANNEL_ID
+    )
+    expect(link).toEqual({ status: 200, body: { ok: true } })
+    await waitForHandoffs(channelReader, 2)
+    expect(handoffsTo(TARGET_A_NO_TOKEN)[1]!.body).toMatchObject({ kind: 'slack.enrollment' })
+    expect(handoffsTo(TARGET_A_NO_TOKEN)).toHaveLength(2)
+
+    expect(verifyRequestsFor(TARGET_A_NO_TOKEN).map(request => request.botIdentity)).toEqual([
+      'not_required',
+      'not_required',
+      'not_required',
+    ])
+  })
+
+  // S7: events that carry no human message are acknowledged without reading the bot
+  // identity. The human message to the same target is the witness that this target
+  // refuses a delivery that needs the identity.
+  it.each([
+    [
+      'app_home_opened',
+      {
+        type: 'event_callback',
+        team_id: SLACK_TEAM_ID,
+        event_id: 'Ev-no-token-home',
+        event: {
+          type: 'app_home_opened',
+          user: HUMAN_USER_ID,
+          channel: SLACK_DM_CHANNEL_ID,
+          tab: 'messages',
+          event_ts: '1800000000.000400',
+        },
+      },
+    ],
+    ['a bot post', slackBotPostEvent({ ts: '1800000000.000500', botUserId: BOT_A_USER_ID })],
+    [
+      'an edit',
+      {
+        type: 'event_callback',
+        team_id: SLACK_TEAM_ID,
+        event_id: 'Ev-no-token-edit',
+        event: {
+          type: 'message',
+          subtype: 'message_changed',
+          hidden: true,
+          channel: SLACK_CHANNEL_ID,
+          ts: '1800000000.000600',
+          message: {
+            type: 'message',
+            user: HUMAN_USER_ID,
+            text: 'edited',
+            ts: '1800000000.000601',
+          },
+        },
+      },
+    ],
+    [
+      'an event_callback with top-level actions',
+      {
+        type: 'event_callback',
+        team_id: SLACK_TEAM_ID,
+        event_id: 'Ev-no-token-actions',
         user: { id: HUMAN_USER_ID },
         team: { id: SLACK_TEAM_ID },
         channel: { id: SLACK_CHANNEL_ID },
-        message: { ts: '1800000000.000300' },
         actions: [{ value: 'tool:a:abcdefghijklmnop' }],
+        event: { type: 'app_home_opened', user: HUMAN_USER_ID, event_ts: '1800000000.000700' },
       },
-      'form',
     ],
   ] as const)(
-    'a challenge and a click fail loudly when the identity cannot be read (%s)',
-    async (_name, payload, encoding) => {
-      const NO_TOKEN = { ...TARGET_A, targetId: 'slack:bot-no-token' }
-      controlApi.setSlackVerifyResponse(NO_TOKEN.targetId, {
-        status: 409,
-        body: { error: 'slack_bot_token_missing' },
-      })
-      const post = (target: FakeSlackTarget) =>
-        postWebhook(
-          cfg,
-          'slack',
-          encoding === 'form'
-            ? new URLSearchParams({ payload: JSON.stringify(payload) }).toString()
-            : JSON.stringify(payload),
-          {
-            ...(encoding === 'form' ? { 'content-type': 'application/x-www-form-urlencoded' } : {}),
-            'x-slack-request-timestamp': `${Math.floor(Date.now() / 1000)}`,
-            'x-slack-signature': 'v0=fake-signature',
-          },
-          target.targetId
-        )
+    'an event with no human message is acknowledged at a target whose bot identity cannot be read (%s)',
+    async (_name, payload) => {
+      const response = await deliverSlack(TARGET_A_NO_TOKEN, payload)
 
-      expect(await post(TARGET_NO_ID)).toEqual({
-        status: 502,
-        body: { error: 'slack_bot_user_id_missing' },
-      })
-      expect(await post(NO_TOKEN)).toEqual({
-        status: 409,
-        body: { error: 'slack_bot_token_missing' },
-      })
-      expect(verifyCallsFor(TARGET_NO_ID)).toBe(1)
-      expect(verifyCallsFor(NO_TOKEN)).toBe(1)
+      expect(response).toEqual({ status: 200, body: { ok: true, ignored: true } })
+      expect(verifyRequestsFor(TARGET_A_NO_TOKEN).map(request => request.botIdentity)).toEqual([
+        'not_required',
+      ])
+
+      const human = await deliverHuman(
+        TARGET_A_NO_TOKEN,
+        'message',
+        `${mention(BOT_A_USER_ID)} hi`,
+        nextTs()
+      )
+      expect(human).toEqual({ status: 409, body: { error: 'slack_bot_token_missing' } })
+      expect(verifyRequestsFor(TARGET_A_NO_TOKEN).map(request => request.botIdentity)).toEqual([
+        'not_required',
+        'required',
+      ])
       await new Promise(resolve => setTimeout(resolve, 30))
       expect(channelReader.handoffs).toHaveLength(0)
     }
   )
+
+  // S8: a human message is the delivery that reads the bot identity.
+  it('a human message asks control-api for the bot identity', async () => {
+    const response = await deliverHuman(
+      TARGET_A,
+      'message',
+      `${mention(BOT_A_USER_ID)} hi`,
+      nextTs()
+    )
+
+    expect(response).toEqual({ status: 200, body: { ok: true } })
+    expect(verifyRequestsFor(TARGET_A).map(request => request.botIdentity)).toEqual(['required'])
+    await waitForHandoffs(channelReader, 1)
+    expect(handoffsTo(TARGET_A)).toHaveLength(1)
+  })
+
+  // S12: a body that does not parse is authenticated first, without the bot identity,
+  // and only a signed one is answered invalid_json.
+  it('a body that does not parse is answered after the signature check', async () => {
+    const badJson = '{"type":"event_callback",'
+    const slackHeaders = {
+      'x-slack-request-timestamp': `${Math.floor(Date.now() / 1000)}`,
+      'x-slack-signature': 'v0=fake-signature',
+    }
+
+    const unsigned = await postWebhook(cfg, 'slack', badJson, {}, TARGET_A_NO_TOKEN.targetId)
+    expect(unsigned).toEqual({ status: 400, body: { error: 'invalid_signature_payload' } })
+    expect(verifyRequestsFor(TARGET_A_NO_TOKEN)).toEqual([
+      {
+        targetId: TARGET_A_NO_TOKEN.targetId,
+        botIdentity: 'not_required',
+        timestamp: '',
+        signature: '',
+      },
+    ])
+
+    const forged = await postWebhook(
+      cfg,
+      'slack',
+      badJson,
+      slackHeaders,
+      TARGET_A_BAD_SIGNATURE.targetId
+    )
+    expect(forged).toEqual({ status: 401, body: { error: 'invalid_provider_signature' } })
+    expect(verifyRequestsFor(TARGET_A_BAD_SIGNATURE).map(request => request.botIdentity)).toEqual([
+      'not_required',
+    ])
+
+    const signed = await postWebhook(
+      cfg,
+      'slack',
+      badJson,
+      slackHeaders,
+      TARGET_A_NO_TOKEN.targetId
+    )
+    expect(signed).toEqual({ status: 400, body: { error: 'invalid_json' } })
+    expect(verifyRequestsFor(TARGET_A_NO_TOKEN).map(request => request.botIdentity)).toEqual([
+      'not_required',
+      'not_required',
+    ])
+    expect(channelReader.handoffs).toHaveLength(0)
+  })
+
+  // S37: a signed payload that is neither an event nor a click is still refused as a
+  // decision payload, after a check that does not read the bot identity.
+  it('a signed app_rate_limited payload is refused as an invalid decision payload', async () => {
+    const response = await deliverSlack(TARGET_A_NO_TOKEN, {
+      type: 'app_rate_limited',
+      team_id: SLACK_TEAM_ID,
+      minute_rate_limited: 1800000000,
+      api_app_id: 'A123',
+    })
+
+    expect(response).toEqual({ status: 400, body: { error: 'invalid_decision_payload' } })
+    expect(verifyRequestsFor(TARGET_A_NO_TOKEN).map(request => request.botIdentity)).toEqual([
+      'not_required',
+    ])
+  })
 
   it('a mentioned command is handed off stripped in a channel, with the flag off, and in a DM', async () => {
     const contexts: Array<{ name: string; target: FakeSlackTarget; channel: string }> = [

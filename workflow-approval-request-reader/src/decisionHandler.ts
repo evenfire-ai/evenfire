@@ -323,6 +323,14 @@ function slackMessageIdentity(payload: unknown): {
   }
 }
 
+/**
+ * True when the payload is a Slack message the reader matches against the target
+ * bot's mentions: the only payloads for which control-api must read the bot's user id.
+ */
+export function slackEventReadsBotUserId(payload: unknown): boolean {
+  return slackMessageIdentity(payload) !== null
+}
+
 function slackDownloadActionIdentity(payload: unknown): ReaderMessageCommand | null {
   const body = asRecord(payload)
   if (asString(body.type) !== 'block_actions') return null
@@ -574,30 +582,39 @@ export function normalizeTelegramEnrollment(payload: unknown): ReaderEnrollmentC
   }
 }
 
-export function normalizeSlackEnrollment(
+/**
+ * A `verify <code>` command in a Slack message (a payload with message identity,
+ * see `slackEventReadsBotUserId`). Null for every other payload.
+ */
+export function normalizeSlackEventEnrollment(
   payload: unknown,
   options: SlackEnrollmentNormalizeOptions
 ): ReaderEnrollmentCommand | null {
-  const body = asRecord(payload)
   const message = slackMessageIdentity(payload)
-  if (message) {
-    // A verify command may start with the target's own mention, never another one's.
-    const ownMention = `<@${options.botUserId}>`
-    const command = message.text.startsWith(ownMention)
-      ? message.text.slice(ownMention.length).trimStart()
-      : message.text
-    const match = command.match(/^\/?verify\s+(\d{6})$/i)
-    if (!match) return null
-    return {
-      medium: 'slack',
-      nonce: match[1],
-      providerUserId: message.userId,
-      providerWorkspaceId: message.teamId,
-      providerChannelId: message.channelId,
-      providerEventId: `slack:${message.teamId}:${message.channelId}:${message.eventId}`,
-    }
+  if (!message) return null
+  // A verify command may start with the target's own mention, never another one's.
+  const ownMention = `<@${options.botUserId}>`
+  const command = message.text.startsWith(ownMention)
+    ? message.text.slice(ownMention.length).trimStart()
+    : message.text
+  const match = command.match(/^\/?verify\s+(\d{6})$/i)
+  if (!match) return null
+  return {
+    medium: 'slack',
+    nonce: match[1],
+    providerUserId: message.userId,
+    providerWorkspaceId: message.teamId,
+    providerChannelId: message.channelId,
+    providerEventId: `slack:${message.teamId}:${message.channelId}:${message.eventId}`,
   }
+}
 
+/**
+ * A click on a `workflow_approval_link:<code>` action. It reads no mention, so it needs
+ * no bot user id. The server calls it only for payloads without message identity.
+ */
+export function normalizeSlackActionEnrollment(payload: unknown): ReaderEnrollmentCommand | null {
+  const body = asRecord(payload)
   const actions = Array.isArray(body.actions) ? body.actions : []
   const action = asRecord(actions[0])
   const raw = asString(action.value ?? action.action_id)
@@ -650,15 +667,24 @@ export function normalizeSlackUrlVerification(payload: unknown): string | null {
   return asString(body.challenge) || null
 }
 
-export function normalizeSlackMessage(
+/**
+ * A tool approval or download click (`block_actions`). It reads no mention, so it
+ * needs no bot user id.
+ */
+export function normalizeSlackActionMessage(payload: unknown): ReaderMessageCommand | null {
+  const toolApprovalAction = slackToolApprovalActionIdentity(payload)
+  if (toolApprovalAction) return toolApprovalAction
+  return slackDownloadActionIdentity(payload)
+}
+
+/**
+ * A Slack message (a payload with message identity, see `slackEventReadsBotUserId`)
+ * that is not a `verify <code>` command. Null for every other payload.
+ */
+export function normalizeSlackEventMessage(
   payload: unknown,
   options: SlackMessageNormalizeOptions
 ): ReaderMessageCommand | null {
-  const toolApprovalAction = slackToolApprovalActionIdentity(payload)
-  if (toolApprovalAction) return toolApprovalAction
-  const downloadAction = slackDownloadActionIdentity(payload)
-  if (downloadAction) return downloadAction
-
   const message = slackMessageIdentity(payload)
   if (!message) return null
   if (/^(?:<@[A-Z0-9]+>\s*)?\/?verify\s+\d{6}$/i.test(message.text)) return null
@@ -785,17 +811,13 @@ export function normalizeTeamsFileConsent(payload: unknown): ReaderTeamsFileCons
 
 export function normalizeProviderEnrollment(
   medium: string,
-  payload: unknown,
-  slackOptions?: SlackEnrollmentNormalizeOptions
+  payload: unknown
 ): ReaderEnrollmentCommand | null {
   switch (medium.toLowerCase()) {
     case 'telegram':
       return normalizeTelegramEnrollment(payload)
     case 'slack':
-      if (!slackOptions) {
-        throw new Error('Slack enrolment is normalized with the target bot user id')
-      }
-      return normalizeSlackEnrollment(payload, slackOptions)
+      throw new Error('Slack payloads are normalized by the event and action functions')
     case 'teams':
       return normalizeTeamsEnrollment(payload)
     default:
@@ -821,15 +843,11 @@ export function normalizeProviderDecision(
 
 export function normalizeProviderMessage(
   medium: string,
-  payload: unknown,
-  slackOptions?: SlackMessageNormalizeOptions
+  payload: unknown
 ): ReaderMessageCommand | null {
   switch (medium.toLowerCase()) {
     case 'slack':
-      if (!slackOptions) {
-        throw new Error('Slack messages are normalized with the target bot user id')
-      }
-      return normalizeSlackMessage(payload, slackOptions)
+      throw new Error('Slack payloads are normalized by the event and action functions')
     case 'teams':
       return normalizeTeamsMessage(payload)
     default:

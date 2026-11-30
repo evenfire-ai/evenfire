@@ -1,5 +1,7 @@
-// Model-based test of provider event dedupe across targets. fast-check drives sequences
-// of Slack and Teams deliveries to two Slack targets and a Teams pair, and its scheduler
+// Model-based test of provider event dedupe across channels. fast-check drives sequences
+// of Slack and Teams deliveries to two Slack targets and a Teams pair; every Slack target
+// and the first Teams target are also reachable through a second target id of the same
+// channel (an alias URL). Its scheduler
 // decides the order in which the control-api signature checks answer, which is the gap
 // between a delivery's arrival and its dedupe mark. Every request runs through the real
 // reader server and the real control-api and channel-reader clients; only the two HTTP
@@ -57,6 +59,32 @@ const SLACK_TARGETS = {
   B: { gated: slackTarget('B', true), open: slackTarget('B', false) },
 }
 
+/**
+ * A second target id for a target's channel: control-api resolves it to the same
+ * channel ref, so it is another URL spelling of the same channel.
+ */
+function aliasOf<T extends { targetId: string }>(target: T): T {
+  return { ...target, targetId: `${target.targetId}-alias` }
+}
+
+const SLACK_ALIASES = new Map(
+  [SLACK_TARGETS.A.gated, SLACK_TARGETS.A.open, SLACK_TARGETS.B.gated, SLACK_TARGETS.B.open].map(
+    target => [target.targetId, aliasOf(target)]
+  )
+)
+/** The other URL of a delivery's channel: the alias of a target, the target of an alias. */
+const SLACK_OTHER_URL = new Map<string, FakeSlackTarget>(
+  [SLACK_TARGETS.A.gated, SLACK_TARGETS.A.open, SLACK_TARGETS.B.gated, SLACK_TARGETS.B.open].flatMap(
+    target => {
+      const alias = SLACK_ALIASES.get(target.targetId)!
+      return [
+        [target.targetId, alias],
+        [alias.targetId, target],
+      ] as Array<[string, FakeSlackTarget]>
+    }
+  )
+)
+
 const TEAMS_TARGETS: FakeTeamsTarget[] = [
   {
     targetId: 'teams:model-one',
@@ -78,6 +106,13 @@ const TEAMS_TARGETS: FakeTeamsTarget[] = [
   },
 ]
 const TEAMS_CONVERSATION_ID = '19:model-channel@thread.tacv2'
+/** The Teams targets a delivery can name: the two targets and an alias of the first. */
+const TEAMS_DELIVERY_TARGETS: FakeTeamsTarget[] = [...TEAMS_TARGETS, aliasOf(TEAMS_TARGETS[0]!)]
+
+/** The channel ref control-api resolves for a target: one per channel, whatever the URL. */
+function channelRef(target: { namespace: string; name: string }): string {
+  return `${target.namespace}/${target.name}`
+}
 
 // ---------------------------------------------------------------------------
 // Reference model, from the definitions: the own mention is `<@botUserId>`; the command
@@ -295,6 +330,22 @@ class RetrySlackDelivery implements fc.AsyncCommand<Model, Real> {
   }
 }
 
+class RedeliverToOtherUrl implements fc.AsyncCommand<Model, Real> {
+  constructor(readonly deliveryIndex: number) {}
+  check(model: Readonly<Model>): boolean {
+    return model.slackDeliveries.length > 0
+  }
+  async run(model: Model, real: Real): Promise<void> {
+    const original = model.slackDeliveries[this.deliveryIndex % model.slackDeliveries.length]!
+    const target = SLACK_OTHER_URL.get(original.target.targetId)!
+    model.slackDeliveries.push({ ...original, target })
+    real.pending.push(postToReader('slack', target.targetId, original.payload, slackHeaders(false)))
+  }
+  toString(): string {
+    return `otherUrl(delivery ${this.deliveryIndex})`
+  }
+}
+
 class DeliverBotPost implements fc.AsyncCommand<Model, Real> {
   constructor(
     readonly receiver: BotKey,
@@ -327,7 +378,7 @@ class DeliverTeamsActivity implements fc.AsyncCommand<Model, Real> {
     return true
   }
   async run(model: Model, real: Real): Promise<void> {
-    const target = TEAMS_TARGETS[this.targetIndex]!
+    const target = TEAMS_DELIVERY_TARGETS[this.targetIndex]!
     const activityId = model.teamsActivityIds[this.activityIndex]!
     model.teamsDeliveries.push({ target, activityId })
     real.pending.push(
@@ -364,9 +415,10 @@ const commandsArb = fc.commands(
       .tuple(fc.nat(), botArb, fc.constantFrom<SlackEventType>('message', 'app_mention'))
       .map(([index, bot, eventType]) => new DeliverSlackMessage(index, bot, eventType)),
     fc.nat().map(index => new RetrySlackDelivery(index)),
+    fc.nat().map(index => new RedeliverToOtherUrl(index)),
     fc.tuple(botArb, botArb).map(([receiver, author]) => new DeliverBotPost(receiver, author)),
     fc
-      .tuple(fc.nat({ max: 1 }), fc.nat({ max: 1 }))
+      .tuple(fc.nat({ max: 1 }), fc.nat({ max: 2 }))
       .map(([activity, target]) => new DeliverTeamsActivity(activity, target)),
   ],
   { maxCommands: 14 }
@@ -380,7 +432,7 @@ async function waitUntil(condition: () => boolean, what: string): Promise<void> 
   throw new Error(`Timed out waiting for ${what}`)
 }
 
-describe('provider event dedupe across targets, under any verification order', () => {
+describe('provider event dedupe across channels, under any verification order', () => {
   let controlApi: FakeControlApi
   let channelReader: FakeChannelReader
   let reader: http.Server
@@ -395,8 +447,9 @@ describe('provider event dedupe across targets, under any verification order', (
         SLACK_TARGETS.A.open,
         SLACK_TARGETS.B.gated,
         SLACK_TARGETS.B.open,
+        ...SLACK_ALIASES.values(),
       ],
-      teamsTargets: TEAMS_TARGETS,
+      teamsTargets: TEAMS_DELIVERY_TARGETS,
     })
     channelReader = await startFakeChannelReader()
     const cfg: ReaderConfig = {
@@ -430,9 +483,12 @@ describe('provider event dedupe across targets, under any verification order', (
     await channelReader.close()
   })
 
-  it('hands off each delivery once per target, never blocks another target and keeps ids', async () => {
+  it('hands off each delivery once per channel, never blocks another channel and keeps ids', async () => {
     let runs = 0
     let handoffsChecked = 0
+    let identityRequestsChecked = 0
+    let plainRequestsChecked = 0
+    let admittedAliasDeliveries = 0
     await fc.assert(
       fc.asyncProperty(
         fc.record({
@@ -445,6 +501,7 @@ describe('provider event dedupe across targets, under any verification order', (
         async ({ gatedA, gatedB, messages, commands, scheduler }) => {
           runs += 1
           controlApi.slackVerifyCalls.length = 0
+          controlApi.slackVerifyRequests.length = 0
           controlApi.teamsResolveCalls.length = 0
           channelReader.handoffs.length = 0
           controlApi.setSlackVerifyGate(targetId =>
@@ -493,7 +550,8 @@ describe('provider event dedupe across targets, under any verification order', (
           for (const delivery of model.slackDeliveries) {
             if (!modelPassesGate(delivery)) continue
             const message = delivery.message!
-            const key = `${delivery.target.hostRef} ${modelProviderEventId(delivery)}`
+            const key = `${channelRef(delivery.target)} ${modelProviderEventId(delivery)}`
+            if (delivery.target.targetId.endsWith('-alias')) admittedAliasDeliveries += 1
             const entry = expected.get(key) ?? {
               target: delivery.target,
               message,
@@ -507,7 +565,7 @@ describe('provider event dedupe across targets, under any verification order', (
           const expectedTeams = new Set(
             model.teamsDeliveries.map(
               ({ target, activityId }) =>
-                `${target.hostRef} teams:tenant-1:${TEAMS_CONVERSATION_ID}:${activityId}`
+                `${channelRef(target)} teams:tenant-1:${TEAMS_CONVERSATION_ID}:${activityId}`
             )
           )
           const expectedCount = expected.size + expectedTeams.size
@@ -527,6 +585,22 @@ describe('provider event dedupe across targets, under any verification order', (
           expect([...controlApi.slackVerifyCalls].sort()).toEqual(
             model.slackDeliveries.map(delivery => delivery.target.targetId).sort()
           )
+          // Each check asks for the bot identity exactly when the delivery carries a human
+          // message, the only payload the reader matches against the bot's mentions.
+          const verifiedTargets = (botIdentity: string) =>
+            controlApi.slackVerifyRequests
+              .filter(request => request.botIdentity === botIdentity)
+              .map(request => request.targetId)
+              .sort()
+          const modelTargets = (withMessage: boolean) =>
+            model.slackDeliveries
+              .filter(delivery => (delivery.message !== undefined) === withMessage)
+              .map(delivery => delivery.target.targetId)
+              .sort()
+          expect(verifiedTargets('required')).toEqual(modelTargets(true))
+          expect(verifiedTargets('not_required')).toEqual(modelTargets(false))
+          identityRequestsChecked += verifiedTargets('required').length
+          plainRequestsChecked += verifiedTargets('not_required').length
 
           const slackHandoffs = channelReader.handoffs.filter(
             handoff => handoff.body.kind === 'slack.message'
@@ -536,19 +610,31 @@ describe('provider event dedupe across targets, under any verification order', (
           )
           expect(slackHandoffs.length + teamsHandoffs.length).toBe(channelReader.handoffs.length)
 
-          // Exactly one hand-off per (target, event) the gate admits, whatever
-          // the other target received and in whatever order the checks answered.
+          // Exactly one hand-off per (channel, event) the gate admits, whatever the
+          // other channel received, whichever URL of the channel delivered it, and in
+          // whatever order the checks answered.
+          const handoffChannelRef = (handoff: (typeof channelReader.handoffs)[number]) => {
+            const providerTarget = handoff.body.providerTarget as {
+              communicationChannelNamespace: string
+              communicationChannelName: string
+            }
+            return `${providerTarget.communicationChannelNamespace}/${providerTarget.communicationChannelName}`
+          }
           const actualKeys = slackHandoffs.map(
-            handoff => `${handoff.host} ${String(handoff.body.providerEventId)}`
+            handoff => `${handoffChannelRef(handoff)} ${String(handoff.body.providerEventId)}`
           )
+          expect(new Set(actualKeys).size).toBe(actualKeys.length)
           expect([...actualKeys].sort()).toEqual([...expected.keys()].sort())
           const actualTeamsKeys = teamsHandoffs.map(
-            handoff => `${handoff.host} ${String(handoff.body.providerEventId)}`
+            handoff => `${handoffChannelRef(handoff)} ${String(handoff.body.providerEventId)}`
           )
+          expect(new Set(actualTeamsKeys).size).toBe(actualTeamsKeys.length)
           expect([...actualTeamsKeys].sort()).toEqual([...expectedTeams].sort())
 
           for (const handoff of slackHandoffs) {
-            const entry = expected.get(`${handoff.host} ${String(handoff.body.providerEventId)}`)!
+            const entry = expected.get(
+              `${handoffChannelRef(handoff)} ${String(handoff.body.providerEventId)}`
+            )!
             const { target, message } = entry
             // At a mention-only target outside a DM, a hand-off needs an app_mention,
             // a leading own mention or a text approval command.
@@ -592,5 +678,10 @@ describe('provider event dedupe across targets, under any verification order', (
     expect(runs).toBeGreaterThanOrEqual(60)
     // Liveness witness: the property saw real hand-offs, not only ignored deliveries.
     expect(handoffsChecked).toBeGreaterThan(0)
+    // Liveness witness: both kinds of signature check were compared with the model.
+    expect(identityRequestsChecked).toBeGreaterThan(0)
+    expect(plainRequestsChecked).toBeGreaterThan(0)
+    // Liveness witness: some event the gate admits reached a channel through its alias URL.
+    expect(admittedAliasDeliveries).toBeGreaterThan(0)
   }, 120_000)
 })

@@ -5,8 +5,11 @@ import {
   normalizeProviderDecision,
   normalizeProviderEnrollment,
   normalizeProviderMessage,
+  normalizeSlackActionEnrollment,
+  normalizeSlackActionMessage,
   normalizeSlackDecision,
-  normalizeSlackMessage,
+  normalizeSlackEventEnrollment,
+  normalizeSlackEventMessage,
   normalizeTeamsDecision,
   normalizeTeamsFileConsent,
   normalizeTeamsMessage,
@@ -227,16 +230,12 @@ describe('decisionHandler', () => {
 
   it('normalizes Slack link enrollment interactions', () => {
     expect(
-      normalizeProviderEnrollment(
-        'slack',
-        {
-          actions: [{ value: 'workflow_approval_link:123456' }],
-          user: { id: 'U123' },
-          team: { id: 'T123' },
-          channel: { id: 'D123' },
-        },
-        { botUserId: 'UAPP' }
-      )
+      normalizeSlackActionEnrollment({
+        actions: [{ value: 'workflow_approval_link:123456' }],
+        user: { id: 'U123' },
+        team: { id: 'T123' },
+        channel: { id: 'D123' },
+      })
     ).toMatchObject({
       medium: 'slack',
       nonce: '123456',
@@ -377,6 +376,36 @@ describe('decisionHandler', () => {
     expect(result?.providerReplyToMessageId).toBe('activity-1')
   })
 
+  // S25: only the target's own mention may lead a verify command.
+  it('a verify command led by another bot\'s mention is not an enrolment', () => {
+    const event = (text: string) => ({
+      type: 'event_callback',
+      team_id: 'T123',
+      event: { type: 'message', user: 'U123', channel: 'C123', text, ts: '1710000300.000001' },
+    })
+    expect(normalizeSlackEventEnrollment(event('<@UB> verify 123456'), { botUserId: 'UA' })).toBeNull()
+    expect(
+      normalizeSlackEventEnrollment(event('<@UA> verify 123456'), { botUserId: 'UA' })
+    ).toMatchObject({ medium: 'slack', nonce: '123456', providerChannelId: 'C123' })
+  })
+
+  it('refuses a Slack payload sent through the generic enrolment and message dispatchers', () => {
+    const payload = {
+      actions: [{ value: 'workflow_approval_link:123456' }],
+      user: { id: 'U123' },
+      team: { id: 'T123' },
+      channel: { id: 'D123' },
+    }
+    // Witness: the same payload is an enrolment for the action function.
+    expect(normalizeSlackActionEnrollment(payload)).toMatchObject({ nonce: '123456' })
+    expect(() => normalizeProviderEnrollment('slack', payload)).toThrow(
+      'Slack payloads are normalized by the event and action functions'
+    )
+    expect(() => normalizeProviderMessage('slack', payload)).toThrow(
+      'Slack payloads are normalized by the event and action functions'
+    )
+  })
+
   it('normalizes Slack message envelopes by message timestamp instead of envelope id', () => {
     const payload = {
       type: 'event_callback',
@@ -391,7 +420,7 @@ describe('decisionHandler', () => {
       },
     }
 
-    expect(normalizeProviderMessage('slack', payload, { botUserId: 'UAPP' })).toMatchObject({
+    expect(normalizeSlackEventMessage(payload, { botUserId: 'UAPP' })).toMatchObject({
       medium: 'slack',
       providerEventId: 'slack:T123:C123:1710000000.000001',
       providerMessageTs: '1710000000.000001',
@@ -400,7 +429,7 @@ describe('decisionHandler', () => {
 
   it('normalizes Slack workflow result button clicks as download messages', () => {
     expect(
-      normalizeProviderMessage('slack', {
+      normalizeSlackActionMessage({
         type: 'block_actions',
         trigger_id: 'trigger-1',
         actions: [{ value: `workflow_result_run:${WORKFLOW_RUN_ID}`, action_ts: '171.0002' }],
@@ -409,7 +438,7 @@ describe('decisionHandler', () => {
         channel: { id: 'C123' },
         container: { message_ts: '171.0001' },
         message: { ts: '171.0001', thread_ts: '170.9999' },
-      }, { botUserId: 'UAPP' })
+      })
     ).toMatchObject({
       medium: 'slack',
       content: 'Download the completed workflow result',
@@ -463,7 +492,7 @@ describe('decisionHandler', () => {
 
   it('normalizes Slack tool approval buttons as threaded channel messages', () => {
     expect(
-      normalizeProviderMessage('slack', {
+      normalizeSlackActionMessage({
         type: 'block_actions',
         trigger_id: 'trigger-tool-1',
         user: { id: 'U123' },
@@ -471,7 +500,7 @@ describe('decisionHandler', () => {
         channel: { id: 'C123' },
         message: { ts: '1710000000.000002', thread_ts: '1710000000.000001' },
         actions: [{ value: 'tool:l:abcdefghijklmnop' }],
-      }, { botUserId: 'UAPP' })
+      })
     ).toMatchObject({
       medium: 'slack',
       content: 'tool:l:abcdefghijklmnop',
@@ -488,7 +517,7 @@ describe('decisionHandler', () => {
     code => {
       const value = `tool:${code}:abcdefghijklmnop`
       expect(
-        normalizeSlackMessage({
+        normalizeSlackActionMessage({
           type: 'block_actions',
           trigger_id: `trigger-tool-${code}`,
           user: { id: 'U123' },
@@ -496,7 +525,7 @@ describe('decisionHandler', () => {
           channel: { id: 'C123' },
           message: { ts: '1710000000.000002', thread_ts: '1710000000.000001' },
           actions: [{ value }],
-        }, { botUserId: 'UAPP' })
+        })
       ).toMatchObject({
         medium: 'slack',
         content: value,
@@ -511,7 +540,7 @@ describe('decisionHandler', () => {
 
   it('does not normalize or hand off an unknown Slack tool action', () => {
     expect(
-      normalizeSlackMessage({
+      normalizeSlackActionMessage({
         type: 'block_actions',
         trigger_id: 'trigger-tool-unknown',
         user: { id: 'U123' },
@@ -519,7 +548,7 @@ describe('decisionHandler', () => {
         channel: { id: 'C123' },
         message: { ts: '1710000000.000002' },
         actions: [{ value: 'tool:q:abcdefghijklmnop' }],
-      }, { botUserId: 'UAPP' })
+      })
     ).toBeNull()
   })
 
@@ -655,7 +684,7 @@ describe('decisionHandler', () => {
     it('every row keeps or removes the leading mention as the table says', () => {
       let ran = 0
       for (const row of rows) {
-        const result = normalizeSlackMessage(
+        const result = normalizeSlackEventMessage(
           {
             type: 'event_callback',
             team_id: 'T123',

@@ -54,10 +54,13 @@ parse → normalize → dispatch. Normalized payloads become one of:
   and is handed off as that command text in every conversation, whatever the
   flag; the hand-off's `mentionedTargetBot` says whether the text mentioned the
   own bot, and channel-reader answers a command without it with a notice
-  instead of a decision. A verify-signature response without `botUserId` is
-  refused with `502 slack_bot_user_id_missing`. Slack `url_verification`
-  challenges are echoed once verify-signature succeeds, which needs the bot
-  token and a working `auth.test`.
+  instead of a decision. The reader asks verify-signature for the bot identity
+  (`botIdentity: 'required'`) only for a human message, the only payload it
+  matches against the bot's mentions; an answer to that request without
+  `botUserId` is refused with `502 slack_bot_user_id_missing`. Every other
+  payload (`url_verification` challenges, button clicks, other events, a body
+  that does not parse) is verified with `botIdentity: 'not_required'`, so it
+  needs neither the bot token nor `auth.test`.
 
 Slack and Teams button decisions are acknowledged with `200` immediately and
 submitted in the background, once. The original message is updated when the
@@ -109,9 +112,10 @@ once; the reader does not send it again.
 - **Abuse controls**: fixed-window in-memory rate limit (`429`, keyed per Slack
   target or per peer IP), 1 MB body cap (`413`), and a 10-minute provider-event
   dedupe — applied to Slack enrollment events and messages, and to Teams
-  enrollment, message and file-consent events, keyed by the target and the
-  provider event id, so one event delivered to two targets is processed once at
-  each; decision callbacks (Telegram `callback_query`, Slack `block_actions`)
+  enrollment, message and file-consent events, keyed by the channel that
+  control-api resolved and the provider event id, so one event delivered to two
+  channels is processed once at each, and two URL spellings of one channel count
+  as one; decision callbacks (Telegram `callback_query`, Slack `block_actions`)
   are not deduped by the reader. All three are in-memory and best-effort: they reset on restart, so
   downstream approval handling must stay idempotent and authorization-backed.
 - **Network**: NetworkPolicy restricts ingress on 8098 to `webhook-proxy` pods

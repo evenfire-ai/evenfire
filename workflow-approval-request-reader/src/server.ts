@@ -11,6 +11,7 @@ import {
 } from './channelReaderClient.js'
 import { config } from './config.js'
 import {
+  type SlackBotIdentityRequest,
   type SlackTargetMessageResult,
   type TeamsTargetMessageResult,
   resolveTeamsTarget,
@@ -22,11 +23,18 @@ import {
 } from './controlApiClient.js'
 import { planDecisionFeedback } from './decisionFeedback.js'
 import {
+  type ReaderEnrollmentCommand,
+  type ReaderMessageCommand,
   normalizeProviderDecision,
   normalizeProviderEnrollment,
   normalizeProviderMessage,
   normalizeProviderUrlVerification,
+  normalizeSlackActionEnrollment,
+  normalizeSlackActionMessage,
+  normalizeSlackEventEnrollment,
+  normalizeSlackEventMessage,
   normalizeTeamsFileConsent,
+  slackEventReadsBotUserId,
 } from './decisionHandler.js'
 import { readerLogger } from './logger.js'
 import {
@@ -83,8 +91,22 @@ type TeamsDecisionFeedbackContext = {
 }
 
 type ProviderAuthResult =
-  | { ok: true; slackTarget?: SlackTargetContext; teamsTarget?: TeamsTargetContext }
+  | {
+      ok: true
+      slackTarget: SlackTargetContext
+      /**
+       * The target bot's Slack user id: a string when the request asked control-api
+       * for it (a payload with message identity), null otherwise. The Slack handler
+       * branches on it.
+       */
+      slackBotUserId: string | null
+      teamsTarget?: undefined
+    }
+  | { ok: true; slackTarget?: undefined; teamsTarget?: TeamsTargetContext }
   | { ok: false; status: number; error: string }
+
+/** A Slack body parsed once, before the signature check; a parse error is kept for later. */
+type SlackPayloadParse = { ok: true; payload: unknown } | { ok: false; error: unknown }
 
 class RequestBodyError extends Error {
   constructor(
@@ -125,6 +147,20 @@ function parseProviderPayload(medium: string, req: http.IncomingMessage, body: B
     return JSON.parse(payload)
   }
   return parseJson(body)
+}
+
+/**
+ * Parses a Slack body before the signature check, so the reader can tell control-api
+ * whether it must read the bot's identity. The parse error is not answered here: the
+ * handler rethrows it after a successful signature check, so a body that does not
+ * parse still gets the signature check's answer first.
+ */
+function parseSlackPayloadBeforeAuth(req: http.IncomingMessage, body: Buffer): SlackPayloadParse {
+  try {
+    return { ok: true, payload: parseProviderPayload('slack', req, body) }
+  } catch (error) {
+    return { ok: false, error }
+  }
 }
 
 function asRecord(value: unknown): Record<string, unknown> {
@@ -343,6 +379,7 @@ export function slackEventIsInlineApprovalCommand(payload: unknown, botUserId: s
 
 function slackCanUseEvent(
   target: SlackTargetContext,
+  botUserId: string,
   payload: unknown,
   channelId?: string | null
 ): boolean {
@@ -353,27 +390,19 @@ function slackCanUseEvent(
   // with a notice, so no command is dropped without a reply.
   if (
     (eventType === 'message' || eventType === 'app_mention') &&
-    slackEventIsInlineApprovalCommand(payload, target.botUserId)
+    slackEventIsInlineApprovalCommand(payload, botUserId)
   ) {
     return true
   }
   if (!target.replyOnlyWhenMentioned) return eventType === 'message'
   if (channelId.startsWith('D')) return eventType === 'message' || eventType === 'app_mention'
   if (eventType === 'app_mention') return true
-  return eventType === 'message' && slackEventStartsWithMention(payload, target.botUserId)
-}
-
-function slackCanUseMessage(
-  target: SlackTargetContext,
-  payload: unknown,
-  channelId?: string | null
-): boolean {
-  if (isSlackBlockActions(payload)) return !!channelId
-  return slackCanUseEvent(target, payload, channelId)
+  return eventType === 'message' && slackEventStartsWithMention(payload, botUserId)
 }
 
 function slackMessageShouldStripAcceptedMention(
   target: SlackTargetContext,
+  botUserId: string,
   payload: unknown,
   channelId?: string | null
 ): boolean {
@@ -382,35 +411,39 @@ function slackMessageShouldStripAcceptedMention(
     !!channelId &&
     !channelId.startsWith('D') &&
     slackEventType(payload) === 'message' &&
-    !slackEventIsInlineApprovalCommand(payload, target.botUserId) &&
-    slackEventStartsWithMention(payload, target.botUserId)
+    !slackEventIsInlineApprovalCommand(payload, botUserId) &&
+    slackEventStartsWithMention(payload, botUserId)
   )
 }
 
 function slackCanUseEnrollmentEvent(
   target: SlackTargetContext,
+  botUserId: string,
   payload: unknown,
   channelId?: string | null
 ): boolean {
-  if (slackCanUseEvent(target, payload, channelId)) return true
+  if (slackCanUseEvent(target, botUserId, payload, channelId)) return true
   const eventType = slackEventType(payload)
   return (
     eventType === 'app_mention' ||
-    (eventType === 'message' && slackEventStartsWithMention(payload, target.botUserId))
+    (eventType === 'message' && slackEventStartsWithMention(payload, botUserId))
   )
 }
 
 /**
- * Marks one provider event as seen by one target. The key carries the target because
- * one message in a shared conversation reaches every bot in it with the same event
- * id: a delivery to one target must never suppress the delivery to another.
+ * Marks one provider event as seen by one channel. The key is the channel that
+ * control-api resolved for the delivery's target, not the target id in the URL: two URL
+ * spellings of one channel count as one, so an event delivered to both is handed off
+ * once. The key still carries the channel because one message in a shared conversation
+ * reaches every bot in it with the same event id: a delivery to one channel must never
+ * suppress the delivery to another.
  */
-function markProviderEventSeen(targetId: string, providerEventId: string): boolean {
+function markProviderEventSeen(communicationChannelRef: string, providerEventId: string): boolean {
   const now = Date.now()
   for (const [key, expiresAt] of processedProviderEvents) {
     if (expiresAt <= now) processedProviderEvents.delete(key)
   }
-  const key = `${targetId}\n${providerEventId}`
+  const key = `${communicationChannelRef}\n${providerEventId}`
   const expiresAt = processedProviderEvents.get(key)
   if (expiresAt && expiresAt > now) return false
   processedProviderEvents.set(key, now + PROVIDER_EVENT_DEDUPE_TTL_MS)
@@ -606,7 +639,8 @@ async function providerAuthorized(
   medium: string,
   targetId: string | null,
   req: http.IncomingMessage,
-  rawBody: Buffer
+  rawBody: Buffer,
+  slackBotIdentity: SlackBotIdentityRequest
 ): Promise<ProviderAuthResult> {
   if (medium === 'telegram') {
     if (!cfg.telegramWebhookSecret) {
@@ -624,12 +658,11 @@ async function providerAuthorized(
     if (!targetId) {
       return { ok: false, status: 400, error: 'slack_target_required' }
     }
-    const result = await verifySlackTargetSignature(cfg, {
-      targetId,
-      timestamp,
-      signature,
-      rawBody,
-    })
+    const request = { targetId, timestamp, signature, rawBody }
+    const result =
+      slackBotIdentity === 'required'
+        ? await verifySlackTargetSignature(cfg, { ...request, botIdentity: 'required' })
+        : await verifySlackTargetSignature(cfg, { ...request, botIdentity: 'not_required' })
     if (!result.ok) {
       return {
         ok: false,
@@ -646,8 +679,8 @@ async function providerAuthorized(
         providerWorkspaceId: result.providerWorkspaceId,
         replyInThreads: result.replyInThreads === true,
         replyOnlyWhenMentioned: result.replyOnlyWhenMentioned === true,
-        botUserId: result.botUserId,
       },
+      slackBotUserId: result.botUserId,
     }
   }
   if (medium === 'teams') {
@@ -790,13 +823,27 @@ export function createServer(cfg = config): http.Server {
       stage = 'body'
       const rawBody = await readBody(req)
       stage = 'provider_auth'
-      const auth = await providerAuthorized(cfg, medium, targetId, req, rawBody)
+      // The reader alone decides whether control-api reads the Slack bot's identity:
+      // only a payload with message identity is matched against the bot's mentions.
+      const slackParse = medium === 'slack' ? parseSlackPayloadBeforeAuth(req, rawBody) : null
+      const needsBotIdentity =
+        slackParse !== null && slackParse.ok && slackEventReadsBotUserId(slackParse.payload)
+      const auth = await providerAuthorized(
+        cfg,
+        medium,
+        targetId,
+        req,
+        rawBody,
+        needsBotIdentity ? 'required' : 'not_required'
+      )
       if (!auth.ok) {
         writeJson(res, auth.status, { error: auth.error })
         return
       }
       stage = 'parse'
-      const payload = parseProviderPayload(medium, req, rawBody)
+      if (slackParse !== null && !slackParse.ok) throw slackParse.error
+      const payload =
+        slackParse !== null ? slackParse.payload : parseProviderPayload(medium, req, rawBody)
       const challenge = normalizeProviderUrlVerification(medium, payload)
       if (challenge) {
         writeJson(res, 200, { challenge })
@@ -820,7 +867,7 @@ export function createServer(cfg = config): http.Server {
       if (medium === 'teams' && auth.teamsTarget) {
         const fileConsent = normalizeTeamsFileConsent(payload)
         if (fileConsent) {
-          if (!markProviderEventSeen(auth.teamsTarget.targetId, fileConsent.providerEventId)) {
+          if (!markProviderEventSeen(auth.teamsTarget.communicationChannelRef, fileConsent.providerEventId)) {
             writeJson(res, 200, { ok: true, ignored: true })
             return
           }
@@ -844,35 +891,13 @@ export function createServer(cfg = config): http.Server {
           return
         }
       }
-      const enrollment = normalizeProviderEnrollment(
-        medium,
-        payload,
-        auth.slackTarget ? { botUserId: auth.slackTarget.botUserId } : undefined
-      )
-      if (enrollment) {
-        if (
-          medium === 'slack' &&
-          auth.slackTarget &&
-          isSlackEventCallback(payload) &&
-          !slackCanUseEnrollmentEvent(auth.slackTarget, payload, enrollment.providerChannelId)
-        ) {
-          writeJson(res, 200, { ok: true, ignored: true })
-          return
-        }
-        if (
-          medium === 'slack' &&
-          auth.slackTarget &&
-          enrollment.providerEventId &&
-          !markProviderEventSeen(auth.slackTarget.targetId, enrollment.providerEventId)
-        ) {
-          writeJson(res, 200, { ok: true, ignored: true })
-          return
-        }
-        if (medium === 'slack' && auth.slackTarget) {
+      if (medium === 'slack' && auth.slackTarget) {
+        const slackTarget = auth.slackTarget
+        const handoffSlackEnrollment = (enrollment: ReaderEnrollmentCommand): void => {
           stage = 'background_message'
           void handoffSlackEnrollmentToChannelReader(
             cfg,
-            auth.slackTarget,
+            slackTarget,
             enrollment,
             slackEventMessageTs(payload),
             slackEventThreadTs(payload)
@@ -892,101 +917,19 @@ export function createServer(cfg = config): http.Server {
               })
             })
           writeJson(res, 200, { ok: true })
-          return
         }
-        if (medium === 'teams' && auth.teamsTarget) {
-          if (!teamsCanUseMessage(auth.teamsTarget, payload)) {
-            writeJson(res, 200, { ok: true, ignored: true })
-            return
-          }
-          if (
-            enrollment.providerEventId &&
-            !markProviderEventSeen(auth.teamsTarget.targetId, enrollment.providerEventId)
-          ) {
-            writeJson(res, 200, { ok: true, ignored: true })
-            return
-          }
+        const handoffSlackMessage = (
+          message: ReaderMessageCommand,
+          mentionedTargetBot: boolean
+        ): void => {
           stage = 'background_message'
-          void handoffTeamsEnrollmentToChannelReader(
-            cfg,
-            auth.teamsTarget,
-            enrollment,
-            teamsActivityId(payload)
-          )
-            .then(result => {
-              if (!result.ok) {
-                log.warn('teams enrollment handoff failed', {
-                  status: result.status,
-                  error: result.error,
-                  providerChannelId: enrollment.providerChannelId,
-                })
-              }
-            })
-            .catch(err => {
-              log.error('teams enrollment handoff crashed', {
-                error: err instanceof Error ? err.name : 'unknown_error',
-              })
-            })
-          writeJson(res, 200, { ok: true })
-          return
-        }
-        stage = 'mcp_host'
-        const result = await submitMcpHostEnrollment(cfg, {
-          ...enrollment,
-          ...(auth.slackTarget
-            ? {
-                mcpHostRef: auth.slackTarget.hostRef,
-                communicationChannelRef: auth.slackTarget.communicationChannelRef,
-              }
-            : {}),
-        })
-        const { status, ...body } = result
-        writeJson(res, result.ok ? 200 : (status ?? 409), body)
-        return
-      }
-      if (medium === 'slack' && auth.slackTarget) {
-        const message = normalizeProviderMessage(medium, payload, {
-          botUserId: auth.slackTarget.botUserId,
-        })
-        if (message) {
-          if (!slackCanUseMessage(auth.slackTarget, payload, message.providerChannelId)) {
-            writeJson(res, 200, { ok: true, ignored: true })
-            return
-          }
-          const botUserId = auth.slackTarget.botUserId
-          const handoffMessage = slackEventIsInlineApprovalCommand(payload, botUserId)
-            ? { ...message, content: slackCommandText(payload, botUserId) }
-            : slackMessageShouldStripAcceptedMention(
-                  auth.slackTarget,
-                  payload,
-                  message.providerChannelId
-                )
-              ? normalizeProviderMessage(medium, payload, {
-                botUserId: auth.slackTarget.botUserId,
-                stripLeadingMention: true,
-              })
-            : message
-          if (!handoffMessage) {
-            writeJson(res, 200, { ok: true, ignored: true })
-            return
-          }
-          if (!markProviderEventSeen(auth.slackTarget.targetId, handoffMessage.providerEventId)) {
-            writeJson(res, 200, { ok: true, ignored: true })
-            return
-          }
-          stage = 'background_message'
-          void handoffSlackMessageToChannelReader(
-            cfg,
-            auth.slackTarget,
-            handoffMessage,
-            slackEventMentionsTargetBot(payload, botUserId)
-          )
+          void handoffSlackMessageToChannelReader(cfg, slackTarget, message, mentionedTargetBot)
             .then(result => {
               if (!result.ok) {
                 log.warn('slack message handoff failed', {
                   status: result.status,
                   error: result.error,
-                  providerEventId: handoffMessage.providerEventId,
+                  providerEventId: message.providerEventId,
                 })
               }
             })
@@ -996,52 +939,172 @@ export function createServer(cfg = config): http.Server {
               })
             })
           writeJson(res, 200, { ok: true })
+        }
+
+        // Branch 1: a message (a payload with message identity). control-api read the
+        // bot's user id for it, and only this branch reads mentions.
+        if (auth.slackBotUserId !== null) {
+          const botUserId = auth.slackBotUserId
+          const enrollment = normalizeSlackEventEnrollment(payload, { botUserId })
+          if (enrollment) {
+            if (
+              !slackCanUseEnrollmentEvent(
+                slackTarget,
+                botUserId,
+                payload,
+                enrollment.providerChannelId
+              )
+            ) {
+              writeJson(res, 200, { ok: true, ignored: true })
+              return
+            }
+            if (
+              enrollment.providerEventId &&
+              !markProviderEventSeen(slackTarget.communicationChannelRef, enrollment.providerEventId)
+            ) {
+              writeJson(res, 200, { ok: true, ignored: true })
+              return
+            }
+            handoffSlackEnrollment(enrollment)
+            return
+          }
+          const message = normalizeSlackEventMessage(payload, { botUserId })
+          if (message) {
+            if (!slackCanUseEvent(slackTarget, botUserId, payload, message.providerChannelId)) {
+              writeJson(res, 200, { ok: true, ignored: true })
+              return
+            }
+            const handoffMessage = slackEventIsInlineApprovalCommand(payload, botUserId)
+              ? { ...message, content: slackCommandText(payload, botUserId) }
+              : slackMessageShouldStripAcceptedMention(
+                    slackTarget,
+                    botUserId,
+                    payload,
+                    message.providerChannelId
+                  )
+                ? normalizeSlackEventMessage(payload, { botUserId, stripLeadingMention: true })
+                : message
+            if (!handoffMessage) {
+              writeJson(res, 200, { ok: true, ignored: true })
+              return
+            }
+            if (!markProviderEventSeen(slackTarget.communicationChannelRef, handoffMessage.providerEventId)) {
+              writeJson(res, 200, { ok: true, ignored: true })
+              return
+            }
+            handoffSlackMessage(handoffMessage, slackEventMentionsTargetBot(payload, botUserId))
+            return
+          }
+          writeJson(res, 200, { ok: true, ignored: true })
           return
         }
-      }
-      // Every Slack event subscription arrives as an `event_callback`, and none of them
-      // carries a decision: Slack sends button clicks as `block_actions`. An event that
-      // is neither enrolment nor a usable message (a bot's own post, an edit,
-      // `app_home_opened`) is acknowledged. Answering 400 makes Slack retry it up to
-      // three times.
-      if (medium === 'slack' && isSlackEventCallback(payload)) {
-        writeJson(res, 200, { ok: true, ignored: true })
-        return
-      }
-      if (medium === 'teams' && auth.teamsTarget) {
-        const isWorkflowApprovalAction = teamsIsWorkflowApprovalAction(payload)
-        const message = isWorkflowApprovalAction ? null : normalizeProviderMessage(medium, payload)
-        if (message) {
-          if (
-            !teamsCanUseMessage(auth.teamsTarget, payload) &&
-            !teamsIsWorkflowResultAction(payload) &&
-            !teamsIsToolApprovalAction(payload)
-          ) {
-            writeJson(res, 200, { ok: true, ignored: true })
-            return
-          }
-          if (!markProviderEventSeen(auth.teamsTarget.targetId, message.providerEventId)) {
-            writeJson(res, 200, { ok: true, ignored: true })
-            return
-          }
-          stage = 'background_message'
-          void handoffTeamsMessageToChannelReader(cfg, auth.teamsTarget, message)
-            .then(result => {
-              if (!result.ok) {
-                log.warn('teams message handoff failed', {
-                  status: result.status,
-                  error: result.error,
-                  providerEventId: message.providerEventId,
-                })
-              }
-            })
-            .catch(err => {
-              log.error('teams message handoff crashed', {
-                error: err instanceof Error ? err.name : 'unknown_error',
-              })
-            })
-          writeJson(res, 200, { ok: true })
+        // Branch 2: every other Slack event subscription arrives as an `event_callback`,
+        // and none of them carries a decision: Slack sends button clicks as
+        // `block_actions`. An event that is not a usable message (a bot's own post, an
+        // edit, `app_home_opened`) is acknowledged. Answering 400 makes Slack retry it up
+        // to three times.
+        if (isSlackEventCallback(payload)) {
+          writeJson(res, 200, { ok: true, ignored: true })
           return
+        }
+        // Branch 3: every other payload type (`block_actions` clicks, and any other type,
+        // which keeps the decision path's answer). None of these reads a mention.
+        const actionEnrollment = normalizeSlackActionEnrollment(payload)
+        if (actionEnrollment) {
+          handoffSlackEnrollment(actionEnrollment)
+          return
+        }
+        const actionMessage = normalizeSlackActionMessage(payload)
+        if (actionMessage) {
+          if (!markProviderEventSeen(slackTarget.communicationChannelRef, actionMessage.providerEventId)) {
+            writeJson(res, 200, { ok: true, ignored: true })
+            return
+          }
+          handoffSlackMessage(actionMessage, false)
+          return
+        }
+      } else {
+        const enrollment = normalizeProviderEnrollment(medium, payload)
+        if (enrollment) {
+          if (medium === 'teams' && auth.teamsTarget) {
+            if (!teamsCanUseMessage(auth.teamsTarget, payload)) {
+              writeJson(res, 200, { ok: true, ignored: true })
+              return
+            }
+            if (
+              enrollment.providerEventId &&
+              !markProviderEventSeen(auth.teamsTarget.communicationChannelRef, enrollment.providerEventId)
+            ) {
+              writeJson(res, 200, { ok: true, ignored: true })
+              return
+            }
+            stage = 'background_message'
+            void handoffTeamsEnrollmentToChannelReader(
+              cfg,
+              auth.teamsTarget,
+              enrollment,
+              teamsActivityId(payload)
+            )
+              .then(result => {
+                if (!result.ok) {
+                  log.warn('teams enrollment handoff failed', {
+                    status: result.status,
+                    error: result.error,
+                    providerChannelId: enrollment.providerChannelId,
+                  })
+                }
+              })
+              .catch(err => {
+                log.error('teams enrollment handoff crashed', {
+                  error: err instanceof Error ? err.name : 'unknown_error',
+                })
+              })
+            writeJson(res, 200, { ok: true })
+            return
+          }
+          stage = 'mcp_host'
+          const result = await submitMcpHostEnrollment(cfg, enrollment)
+          const { status, ...body } = result
+          writeJson(res, result.ok ? 200 : (status ?? 409), body)
+          return
+        }
+        if (medium === 'teams' && auth.teamsTarget) {
+          const isWorkflowApprovalAction = teamsIsWorkflowApprovalAction(payload)
+          const message = isWorkflowApprovalAction
+            ? null
+            : normalizeProviderMessage(medium, payload)
+          if (message) {
+            if (
+              !teamsCanUseMessage(auth.teamsTarget, payload) &&
+              !teamsIsWorkflowResultAction(payload) &&
+              !teamsIsToolApprovalAction(payload)
+            ) {
+              writeJson(res, 200, { ok: true, ignored: true })
+              return
+            }
+            if (!markProviderEventSeen(auth.teamsTarget.communicationChannelRef, message.providerEventId)) {
+              writeJson(res, 200, { ok: true, ignored: true })
+              return
+            }
+            stage = 'background_message'
+            void handoffTeamsMessageToChannelReader(cfg, auth.teamsTarget, message)
+              .then(result => {
+                if (!result.ok) {
+                  log.warn('teams message handoff failed', {
+                    status: result.status,
+                    error: result.error,
+                    providerEventId: message.providerEventId,
+                  })
+                }
+              })
+              .catch(err => {
+                log.error('teams message handoff crashed', {
+                  error: err instanceof Error ? err.name : 'unknown_error',
+                })
+              })
+            writeJson(res, 200, { ok: true })
+            return
+          }
         }
       }
       const command = normalizeProviderDecision(medium, payload)
