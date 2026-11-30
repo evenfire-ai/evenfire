@@ -629,6 +629,7 @@ async function providerAuthorized(
       timestamp,
       signature,
       rawBody,
+      botIdentity: 'required',
     })
     if (!result.ok) {
       return {
