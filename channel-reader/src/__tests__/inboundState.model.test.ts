@@ -29,8 +29,10 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import fc from 'fast-check'
+import { config } from '../config'
 import type { SlackMessageHandoff } from '../handoffServer'
 import { ChannelReader, type ChannelReaderOptions } from '../main'
+import { CONVERSATION_QUEUE_FULL_NOTICE } from '../main'
 import type { SuspendedEventData } from '../progressClient'
 import { type TerminalEventData, createProgressStream } from '../progressClient'
 import type { MessageResponse } from '../rpcClient'
@@ -1849,5 +1851,508 @@ describe('channel-reader final outcomes model (D22-T8: X715, X716, X717, X724)',
     expect(d22Witnesses.heldFinalsAtSuspended).toBeGreaterThan(0)
     expect(d22Witnesses.goneAtSuspended).toBeGreaterThan(0)
     expect(d22Witnesses.staleWaitingReadsAcrossDecision).toBeGreaterThan(0)
+  }, 300_000)
+})
+
+/*
+ * Q-T8 (spec C6 block "QS"; X723, S734-S739): model of the per-conversation
+ * queue saturation notices. Four conversation keys share the per-key depth
+ * bound and the total bound: two Slack keys, driven through
+ * `handleSlackHandoff`, and two Telegram keys, driven through `pollCycle`.
+ * Every job is held at `authorizeProviderMessage` by a gate that
+ * `fc.scheduler()` wraps. `Release(key)` waits for the gate of the key's
+ * running job with `s.waitFor`, so the scheduler may open other keys' gates
+ * first; `Drain` opens every gate until `flushConversationQueues()` resolves.
+ * Job completions therefore land between enqueues in every order. The model
+ * reads which gates opened from the world's log (the scheduler's choice, an
+ * input from the environment) and applies the X723 rule to every enqueue: the
+ * depth path reads only the state's flag; the total path reads the flag and
+ * the episode set, and a total notice sets the flag of an existing state.
+ */
+const QS_KEYS = [
+  { medium: 'slack', channelId: 'CQ1', sender: 'UQ1' },
+  { medium: 'slack', channelId: 'CQ2', sender: 'UQ1' },
+  { medium: 'telegram', channelId: TELEGRAM_CHATS[0].chatId, sender: TELEGRAM_CHATS[0].userId },
+  { medium: 'telegram', channelId: TELEGRAM_CHATS[1].chatId, sender: TELEGRAM_CHATS[1].userId },
+] as const
+const QS_SATURATED = { ok: false, status: 429, error: 'conversation_queue_saturated' }
+
+const qsRealKey = (k: number) => `${QS_KEYS[k].medium}:${QS_KEYS[k].channelId}:${QS_KEYS[k].sender}`
+
+type QsModel = {
+  depth: number
+  total: number
+  /** Per key: queued jobs plus the running one; zero means the key has no queue state. */
+  count: number[]
+  /** Per key: the queue state's `saturationNoticeSent` (false while the key has no state). */
+  notified: boolean[]
+  /** The keys notified by the total path in the current total episode. */
+  notifiedTotal: Set<number>
+  /** Keys that got a total notice in a total episode that has ended. */
+  endedEpisodeKeys: Set<number>
+  /** Per key: notices expected so far. */
+  notices: number[]
+  /** Total refusals that found the notice set full (R842). */
+  exhausted: number
+}
+
+type QsWorld = {
+  s: fc.Scheduler
+  reader: ChannelReader
+  slackAdapter: ChannelAdapter
+  telegramAdapter: ChannelAdapter
+  telegramInbox: Map<string, Message[]>
+  /** The gate of each key's running job, while it is held. */
+  gates: Map<number, Promise<{ authorized: true }>>
+  /** Keys whose gate the scheduler opened, in order, not yet applied to the model. */
+  opened: number[]
+  eventKey: Map<string, number>
+  seq: number
+  exhaustionWarns: number
+  fifoWorkerErrors: number
+  unexpectedRpcCalls: number
+}
+
+const qsWitnesses = {
+  runs: 0,
+  slackRefusals: 0,
+  telegramRefusals: 0,
+  depthNotices: 0,
+  depthSuppressedByFlag: 0,
+  depthNoticesWhileInTotalSet: 0,
+  totalNotices: 0,
+  totalNoticesSettingFlag: 0,
+  totalNoticesInLaterEpisode: 0,
+  totalSuppressedBySet: 0,
+  totalSuppressedByFlag: 0,
+  exhaustions: 0,
+  acceptsDuringTotalEpisode: 0,
+  totalEpisodesEnded: 0,
+  gatesOpenedBeforeTarget: 0,
+}
+
+function buildQsWorld(s: fc.Scheduler): QsWorld {
+  const w = {
+    s,
+    telegramInbox: new Map(),
+    gates: new Map(),
+    opened: [],
+    eventKey: new Map(),
+    seq: 0,
+    exhaustionWarns: 0,
+    fifoWorkerErrors: 0,
+    unexpectedRpcCalls: 0,
+  } as unknown as QsWorld
+  const unexpected = vi.fn(async () => {
+    w.unexpectedRpcCalls += 1
+    throw new Error('Q-T8 jobs complete at their first reply; no other RPC is expected')
+  })
+
+  w.slackAdapter = {
+    channelType: 'slack',
+    connect: vi.fn(async () => undefined),
+    disconnect: vi.fn(async () => undefined),
+    fetchMessages: vi.fn(async () => []),
+    sendMessage: vi.fn(async () => 'slack-reply-ts'),
+    editMessage: vi.fn(async () => undefined),
+    sendEphemeral: vi.fn(async () => undefined),
+  }
+  w.telegramAdapter = {
+    channelType: 'telegram',
+    connect: vi.fn(async () => undefined),
+    disconnect: vi.fn(async () => undefined),
+    fetchMessages: vi.fn(async (channelId: string) => {
+      const inbox = w.telegramInbox.get(channelId) ?? []
+      w.telegramInbox.set(channelId, [])
+      return inbox
+    }),
+    sendMessage: vi.fn(async () => 'tg-reply-id'),
+    editMessage: vi.fn(async () => undefined),
+  }
+
+  const rpc = {
+    healthCheck: vi.fn(async () => true),
+    sendMessage: vi.fn(async (msg: Message) => ({
+      success: true,
+      status: 'completed',
+      response: `reply to ${msg.messageId}`,
+    })),
+    getBaseUrl: vi.fn(() => 'http://mcp-host.test'),
+    getTaskResult: unexpected,
+    sendApproval: unexpected,
+    sendDenial: unexpected,
+    sendWorkflowApprovalDecision: unexpected,
+    resolveWorkflowApproval: vi.fn(async () => null),
+    fetchDeliveries: vi.fn(async () => []),
+    acknowledge: vi.fn(async () => undefined),
+    fail: vi.fn(async () => undefined),
+    confirmTelegramChallenge: unexpected,
+    getCronResults: vi.fn(async () => []),
+    acknowledgeCronResult: vi.fn(async () => undefined),
+    authorizeProviderMessage: vi.fn(async (identity: { providerEventId?: string }) => {
+      const eventId = identity.providerEventId ?? ''
+      const k = w.eventKey.get(eventId)
+      if (k === undefined) throw new Error(`authorization for an unknown event ${eventId}`)
+      // One running job per key (FIFO), so one held gate per key.
+      if (w.gates.has(k)) throw new Error(`a second job of ${qsRealKey(k)} reached its gate`)
+      const gate = s.schedule(Promise.resolve(eventId), `gate ${eventId}`).then(() => {
+        w.gates.delete(k)
+        w.opened.push(k)
+        return { authorized: true as const }
+      })
+      w.gates.set(k, gate)
+      return gate
+    }),
+    ingestChannelAttachment: unexpected,
+  } as unknown as NonNullable<ChannelReaderOptions['rpcClient']>
+
+  w.reader = new ChannelReader({
+    rpcClient: rpc,
+    notificationDeliveryClient: null,
+    adapters: new Map<string, ChannelAdapter>([
+      ['slack', w.slackAdapter],
+      ['telegram', w.telegramAdapter],
+    ]),
+    channels: [
+      {
+        name: 'telegram-cc',
+        namespace: 'channels',
+        spec: {
+          hostRef: 'test-host',
+          telegram: TELEGRAM_CHATS.map(chat => ({
+            channelId: chat.chatId,
+            chatType: 'private' as const,
+            userIds: [chat.userId],
+          })),
+        },
+      },
+    ],
+  } as ChannelReaderOptions)
+  return w
+}
+
+/** The X723 rule for one enqueue of key `k`, as `enqueueConversationMessage` must apply it. */
+function qsApplyEnqueue(m: QsModel, k: number): 'accepted' | 'refused' {
+  const count = m.count[k]
+  if (count > 0 && count >= m.depth) {
+    // Depth path: gated by the state's flag alone (S737).
+    if (m.notified[k]) {
+      qsWitnesses.depthSuppressedByFlag += 1
+    } else {
+      m.notified[k] = true
+      m.notices[k] += 1
+      qsWitnesses.depthNotices += 1
+      if (m.notifiedTotal.has(k)) qsWitnesses.depthNoticesWhileInTotalSet += 1
+    }
+    return 'refused'
+  }
+  const sum = m.count.reduce((acc, c) => acc + c, 0)
+  if (sum >= m.total) {
+    // Total path: gated by the state's flag and the episode set, capped at `total` keys.
+    if (count > 0 && m.notified[k]) {
+      qsWitnesses.totalSuppressedByFlag += 1
+    } else if (m.notifiedTotal.has(k)) {
+      qsWitnesses.totalSuppressedBySet += 1
+    } else if (m.notifiedTotal.size < m.total) {
+      m.notifiedTotal.add(k)
+      if (count > 0) {
+        m.notified[k] = true
+        qsWitnesses.totalNoticesSettingFlag += 1
+      }
+      m.notices[k] += 1
+      qsWitnesses.totalNotices += 1
+      if (m.endedEpisodeKeys.has(k)) qsWitnesses.totalNoticesInLaterEpisode += 1
+    } else {
+      m.exhausted += 1
+      qsWitnesses.exhaustions += 1
+    }
+    return 'refused'
+  }
+  if (m.notifiedTotal.size > 0) qsWitnesses.acceptsDuringTotalEpisode += 1
+  if (count === 0) m.notified[k] = false
+  m.count[k] = count + 1
+  return 'accepted'
+}
+
+/**
+ * Apply the gates the scheduler opened: each opened gate is one finished job.
+ * A key whose count reaches zero loses its state (and its flag); the total
+ * episode ends when every queue has drained. No enqueue runs while gates open,
+ * so the counts only fall and the order of completions does not change the end
+ * state.
+ */
+function qsApplyOpened(m: QsModel, w: QsWorld): void {
+  for (const k of w.opened.splice(0, w.opened.length)) {
+    if (m.count[k] <= 0)
+      throw new Error(`a gate of ${qsRealKey(k)} opened with no job in the model`)
+    m.count[k] -= 1
+    if (m.count[k] === 0) m.notified[k] = false
+  }
+  if (m.count.every(c => c === 0) && m.notifiedTotal.size > 0) {
+    for (const k of m.notifiedTotal) m.endedEpisodeKeys.add(k)
+    m.notifiedTotal.clear()
+    qsWitnesses.totalEpisodesEnded += 1
+  }
+}
+
+function qsInternals(w: QsWorld) {
+  return w.reader as unknown as {
+    conversationQueues: Map<string, { queue: unknown[]; running: boolean }>
+    totalSaturationNotifiedKeys: Set<string>
+  }
+}
+
+/** After every command: the real queues follow the model, within the bounds (S738, S739). */
+function qsCheckQueues(m: QsModel, w: QsWorld): void {
+  const internals = qsInternals(w)
+  let sum = 0
+  for (let k = 0; k < QS_KEYS.length; k += 1) {
+    const state = internals.conversationQueues.get(qsRealKey(k))
+    const count = state ? state.queue.length + (state.running ? 1 : 0) : 0
+    expect(count, `queue count of ${qsRealKey(k)}`).toBe(m.count[k])
+    expect(count).toBeLessThanOrEqual(m.depth)
+    // A key with jobs has its running job held at the gate.
+    expect(w.gates.has(k), `held gate of ${qsRealKey(k)}`).toBe(count > 0)
+    sum += count
+  }
+  expect(internals.conversationQueues.size).toBe(m.count.filter(c => c > 0).length)
+  expect(sum).toBeLessThanOrEqual(m.total)
+  expect(internals.totalSaturationNotifiedKeys.size).toBeLessThanOrEqual(m.total)
+}
+
+function qsNoticesTo(w: QsWorld, k: number): number {
+  const adapter = QS_KEYS[k].medium === 'slack' ? w.slackAdapter : w.telegramAdapter
+  return vi
+    .mocked(adapter.sendMessage)
+    .mock.calls.filter(
+      call => call[1] === CONVERSATION_QUEUE_FULL_NOTICE && call[0] === QS_KEYS[k].channelId
+    ).length
+}
+
+/** At rest: S734-S737 (no key gets a notice the model does not expect), S736, S739. */
+function qsCheckAtRest(m: QsModel, w: QsWorld): void {
+  const internals = qsInternals(w)
+  expect(w.s.count()).toBe(0)
+  expect(vi.getTimerCount()).toBe(0)
+  expect(w.gates.size).toBe(0)
+  expect(internals.conversationQueues.size).toBe(0)
+  expect(internals.totalSaturationNotifiedKeys.size).toBe(0)
+  expect(w.fifoWorkerErrors).toBe(0)
+  expect(w.unexpectedRpcCalls).toBe(0)
+  for (let k = 0; k < QS_KEYS.length; k += 1) {
+    expect(qsNoticesTo(w, k), `saturation notices to ${qsRealKey(k)}`).toBe(m.notices[k])
+  }
+  expect(w.exhaustionWarns).toBe(m.exhausted)
+}
+
+/** Open every gate, in the scheduler's order, until every queue has drained. */
+async function qsDrain(w: QsWorld): Promise<void> {
+  await w.s.waitFor(w.reader.flushConversationQueues())
+  await flushMicrotasks()
+}
+
+type QsCmd = fc.AsyncCommand<QsModel, QsWorld>
+
+class QsHandoffCmd implements QsCmd {
+  constructor(readonly k: number) {}
+  check() {
+    return true
+  }
+  async run(m: QsModel, w: QsWorld) {
+    const expected = qsApplyEnqueue(m, this.k)
+    const key = QS_KEYS[this.k]
+    w.seq += 1
+    const eventId = `qs-${this.k}-${w.seq}`
+    w.eventKey.set(eventId, this.k)
+    if (key.medium === 'slack') {
+      const handoff: SlackMessageHandoff = {
+        kind: 'slack.message',
+        content: `message ${w.seq}`,
+        providerUserId: key.sender,
+        providerWorkspaceId: 'T1',
+        providerChannelId: key.channelId,
+        providerEventId: eventId,
+        providerMessageTs: `1765000000.${String(w.seq).padStart(6, '0')}`,
+        eventKind: 'event_callback',
+        slackEventType: 'app_mention',
+        providerTarget: PROVIDER_TARGET,
+      }
+      const result = await w.reader.handleSlackHandoff(handoff)
+      expect(result).toEqual(expected === 'accepted' ? { ok: true } : QS_SATURATED)
+      if (expected === 'refused') qsWitnesses.slackRefusals += 1
+    } else {
+      const messageId = `tgq-${w.seq}`
+      w.telegramInbox.set(key.channelId, [
+        {
+          channelType: 'telegram',
+          channelId: key.channelId,
+          sender: key.sender,
+          content: `message ${messageId}`,
+          timestamp: new Date(),
+          messageId,
+          providerIdentity: {
+            medium: 'telegram',
+            providerUserId: key.sender,
+            providerChannelId: key.channelId,
+            providerEventId: eventId,
+          },
+        },
+      ])
+      await w.reader.pollCycle()
+      if (expected === 'refused') qsWitnesses.telegramRefusals += 1
+    }
+    await flushMicrotasks()
+    // No gate opens during a handoff: nothing waits on the scheduler.
+    expect(w.opened).toEqual([])
+    qsCheckQueues(m, w)
+  }
+  toString() {
+    return `Handoff(${qsRealKey(this.k)})`
+  }
+}
+
+class QsReleaseCmd implements QsCmd {
+  constructor(readonly k: number) {}
+  check(m: Readonly<QsModel>) {
+    return m.count[this.k] > 0
+  }
+  async run(m: QsModel, w: QsWorld) {
+    const gate = w.gates.get(this.k)
+    if (!gate) throw new Error(`no held gate for ${qsRealKey(this.k)}`)
+    await w.s.waitFor(gate)
+    await flushMicrotasks()
+    if (w.opened.indexOf(this.k) > 0) qsWitnesses.gatesOpenedBeforeTarget += 1
+    qsApplyOpened(m, w)
+    qsCheckQueues(m, w)
+  }
+  toString() {
+    return `Release(${qsRealKey(this.k)})`
+  }
+}
+
+class QsDrainCmd implements QsCmd {
+  check() {
+    return true
+  }
+  async run(m: QsModel, w: QsWorld) {
+    await qsDrain(w)
+    qsApplyOpened(m, w)
+    expect(m.count).toEqual(QS_KEYS.map(() => 0))
+    qsCheckQueues(m, w)
+  }
+  toString() {
+    return 'Drain'
+  }
+}
+
+const qsKeyArb = fc.integer({ min: 0, max: QS_KEYS.length - 1 })
+const qsCommandArb: fc.Arbitrary<QsCmd> = fc.oneof(
+  { arbitrary: qsKeyArb.map(k => new QsHandoffCmd(k)), weight: 6 },
+  { arbitrary: qsKeyArb.map(k => new QsReleaseCmd(k)), weight: 3 },
+  { arbitrary: fc.constant(new QsDrainCmd()), weight: 1 }
+)
+const qsBoundsArb = fc
+  .integer({ min: 1, max: 2 })
+  .chain(depth =>
+    fc.record({ depth: fc.constant(depth), total: fc.constantFrom(depth, depth + 1, 2 * depth) })
+  )
+
+describe('channel-reader queue saturation notice model (Q-T8: X723)', () => {
+  beforeEach(() => {
+    vi.spyOn(console, 'log').mockImplementation(() => undefined)
+  })
+
+  afterEach(() => {
+    vi.useRealTimers()
+    vi.restoreAllMocks()
+  })
+
+  it('keeps S734-S739 at rest for any interleaving of handoffs, gate releases and drains', async () => {
+    vi.useFakeTimers()
+    const seed = Number(process.env.INBOUND_MODEL_SEED ?? 20261640)
+    const numRuns = Number(process.env.INBOUND_MODEL_RUNS ?? 100)
+    const saved = {
+      depth: config.perConversationQueueMaxDepth,
+      total: config.conversationQueueMaxTotal,
+    }
+    let currentWorld: QsWorld | null = null
+    vi.spyOn(console, 'warn').mockImplementation((...args: unknown[]) => {
+      if (
+        currentWorld &&
+        typeof args[0] === 'string' &&
+        args[0].includes('saturation notices exhausted')
+      ) {
+        currentWorld.exhaustionWarns += 1
+      }
+    })
+    vi.spyOn(console, 'error').mockImplementation((...args: unknown[]) => {
+      if (
+        currentWorld &&
+        typeof args[0] === 'string' &&
+        args[0].includes('Unhandled error in conversation FIFO worker')
+      ) {
+        currentWorld.fifoWorkerErrors += 1
+      }
+    })
+
+    try {
+      await fc.assert(
+        fc.asyncProperty(
+          fc.scheduler(),
+          qsBoundsArb,
+          fc.commands([qsCommandArb], { maxCommands: 40, size: 'max' }),
+          async (s, bounds, cmds) => {
+            config.perConversationQueueMaxDepth = bounds.depth
+            config.conversationQueueMaxTotal = bounds.total
+            const world = buildQsWorld(s)
+            currentWorld = world
+            const model: QsModel = {
+              depth: bounds.depth,
+              total: bounds.total,
+              count: QS_KEYS.map(() => 0),
+              notified: QS_KEYS.map(() => false),
+              notifiedTotal: new Set(),
+              endedEpisodeKeys: new Set(),
+              notices: QS_KEYS.map(() => 0),
+              exhausted: 0,
+            }
+            try {
+              await fc.asyncModelRun(() => ({ model, real: world }), cmds)
+              await qsDrain(world)
+              qsApplyOpened(model, world)
+              qsCheckAtRest(model, world)
+              qsWitnesses.runs += 1
+            } finally {
+              vi.clearAllTimers()
+              currentWorld = null
+            }
+          }
+        ),
+        { numRuns, seed }
+      )
+    } finally {
+      config.perConversationQueueMaxDepth = saved.depth
+      config.conversationQueueMaxTotal = saved.total
+    }
+
+    // Aggregate liveness witnesses: the runs reached every branch of the X723 rule.
+    console.info(
+      `[inboundState.model Q-T8] seed=${seed} runs=${numRuns} witnesses=${JSON.stringify(qsWitnesses)}`
+    )
+    expect(qsWitnesses.runs).toBeGreaterThanOrEqual(numRuns)
+    expect(qsWitnesses.slackRefusals).toBeGreaterThan(0)
+    expect(qsWitnesses.telegramRefusals).toBeGreaterThan(0)
+    expect(qsWitnesses.depthNotices).toBeGreaterThan(0)
+    expect(qsWitnesses.depthSuppressedByFlag).toBeGreaterThan(0)
+    expect(qsWitnesses.depthNoticesWhileInTotalSet).toBeGreaterThan(0)
+    expect(qsWitnesses.totalNotices).toBeGreaterThan(0)
+    expect(qsWitnesses.totalNoticesSettingFlag).toBeGreaterThan(0)
+    expect(qsWitnesses.totalNoticesInLaterEpisode).toBeGreaterThan(0)
+    expect(qsWitnesses.totalSuppressedBySet).toBeGreaterThan(0)
+    expect(qsWitnesses.totalSuppressedByFlag).toBeGreaterThan(0)
+    expect(qsWitnesses.exhaustions).toBeGreaterThan(0)
+    expect(qsWitnesses.acceptsDuringTotalEpisode).toBeGreaterThan(0)
+    expect(qsWitnesses.totalEpisodesEnded).toBeGreaterThan(0)
+    expect(qsWitnesses.gatesOpenedBeforeTarget).toBeGreaterThan(0)
   }, 300_000)
 })
