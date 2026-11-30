@@ -391,7 +391,18 @@ describe('ChannelReader inbound concurrency, auth ordering, retries & revocation
     const fetchMock = vi
       .fn()
       .mockResolvedValueOnce(
-        new Response(JSON.stringify({ code: 'host_draining', retryable: true }), { status: 503 })
+        // shape from mcp-host/src/server/routes.ts handleChannelAttachmentIngestRoute
+        new Response(
+          JSON.stringify({
+            ok: false,
+            error: {
+              code: 'host_draining',
+              message: 'Host is draining',
+              retryable: true,
+            },
+          }),
+          { status: 503 }
+        )
       )
       .mockResolvedValueOnce(
         new Response(
