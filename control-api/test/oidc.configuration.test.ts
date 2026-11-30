@@ -712,6 +712,29 @@ describe('OIDC member sign-in configuration', () => {
     }
   })
 
+  // U+0085 (next line) is a C1 control that trim() keeps, so only the
+  // character rule can refuse it. U+0080 and U+009F bound the C1 range.
+  it('refuses a claim name or value that contains a C1 control character', () => {
+    for (const name of ['groups\u0085', '\u0080groups', 'gro\u009fups']) {
+      const message = refusal({ ...OIDC_ENV, ...requiredClaim(CLAIM_VALUE, name) })
+      expect(message).toBe(CLAIM_NAME_REFUSED)
+      expect(message).not.toContain(CLAIM_VALUE)
+      expect(message).not.toContain('groups')
+    }
+    for (const value of [`${CLAIM_VALUE}\u0085`, `\u0080${CLAIM_VALUE}`, `Evenfire\u009fMembers`]) {
+      const message = refusal({ ...OIDC_ENV, ...requiredClaim(value) })
+      expect(message).toBe(CLAIM_VALUE_REFUSED)
+      expect(message).not.toContain('Evenfire')
+    }
+    // Positive control: the same name and value without the control load.
+    expect(
+      loadOidcProviderConfiguration(
+        { ...OIDC_ENV, ...requiredClaim(CLAIM_VALUE, 'groups') },
+        GENERATION_KEY
+      )!.memberEligibility.requiredClaim
+    ).toEqual({ name: 'groups', value: CLAIM_VALUE })
+  })
+
   it('refuses a claim name or value that contains a format character', () => {
     for (const name of ['groups\u200b', 'gro\u200cups', 'groups\u2060']) {
       const message = refusal({ ...OIDC_ENV, ...requiredClaim(CLAIM_VALUE, name) })
