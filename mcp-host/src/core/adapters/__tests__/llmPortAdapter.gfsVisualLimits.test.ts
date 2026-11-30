@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import { PNG_2X2_BASE64 } from '../../../llm/__tests__/codexImageFixtures'
+import { type GrokSubscriptionDeps, GrokSubscriptionProvider } from '../../../llm/grokSubscription'
 import type { ImageInputResolver } from '../../../llm/imageInput'
 import { deepFreeze } from '../../../llm/openaiFamily/__tests__/responsesFixtures'
 import { resolveVisualDeliveryLimits } from '../../../visualInput/deliveryLimits'
@@ -96,6 +97,34 @@ describe('LlmPortAdapter effective GFS visual limits', () => {
       'codex-subscription'
     )
     expect(fittedImageCount(adapter, 1)).toBe(0)
+  })
+})
+
+describe('L14-T1 · GFS images on Grok use the grok-subscription visual profile', () => {
+  function grokAdapter(): LlmPortAdapter {
+    // A real GrokSubscriptionProvider, so the profile comes from its own
+    // getVisualDeliveryLimits. The authorize gateway and the proxy stream are
+    // never reached: fitGfsImages runs before dispatch.
+    const provider = new GrokSubscriptionProvider('grok-4.5', {
+      authorizer: { authorize: vi.fn() },
+      proxy: { stream: vi.fn() },
+      attemptContext: () => ({
+        policyRevision: 1,
+        policyHash: 'b'.repeat(64),
+        hostRef: 'chatllm',
+      }),
+    } as unknown as GrokSubscriptionDeps)
+    return new LlmPortAdapter(provider, 'grok-4.5', 'grok-subscription')
+  }
+
+  it('keeps a GFS image as pixels instead of a provider_visual_profile_unavailable receipt', () => {
+    expect(fittedImageCount(grokAdapter(), 1)).toBe(1)
+  })
+
+  it('demotes only the 21st GFS image (20-image Grok profile)', () => {
+    expect(resolveVisualDeliveryLimits('grok-subscription')?.maxImages).toBe(20)
+    expect(fittedImageCount(grokAdapter(), 20)).toBe(20)
+    expect(fittedImageCount(grokAdapter(), 21)).toBe(20)
   })
 })
 
