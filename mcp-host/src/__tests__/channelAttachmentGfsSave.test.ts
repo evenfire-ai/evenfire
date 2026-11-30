@@ -7,6 +7,7 @@ import * as path from 'node:path'
 import { buildAttachmentFileReference, classifyBytes } from '@clerum/gfs-interaction-policy'
 import { gfsStoreCallerIdentity } from '../agent/gfsExecutionCapability'
 import { AgentStateMachine } from '../agent/stateMachine'
+import { CHANNEL_RETAINED_PRIOR_IMAGE_PIXELS } from '../agent/taskExecutor'
 import { config } from '../config'
 import {
   type StoreHandle,
@@ -782,7 +783,11 @@ describe('S44 & E9 — Explicit EvenDrive save (clerum__gfs_save_attachment) for
         // Witness: the turn context lists every retained image and the model
         // received a "was not sent" notice for each one.
         expect(text.match(/^retained_image: /gm)).toHaveLength(imageCount)
-        expect(text.match(/no verified visual delivery profile/g)).toHaveLength(imageCount)
+        // X401 (R406): only the newest CHANNEL_RETAINED_PRIOR_IMAGE_PIXELS prior
+        // images are loaded and sent, so only those get a "was not sent" notice.
+        expect(text.match(/no verified visual delivery profile/g)).toHaveLength(
+          Math.min(imageCount, CHANNEL_RETAINED_PRIOR_IMAGE_PIXELS)
+        )
         expect(text.split(CHANNEL_IMAGE_SAVE_OFFER_INSTRUCTION.list).length - 1).toBe(1)
         expect(gfsc.saves).toHaveLength(0)
       } finally {
