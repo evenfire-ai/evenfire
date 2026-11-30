@@ -219,3 +219,80 @@ test('the fixture carries only generic Slack ids', () => {
   const sources = new Set(allDeliveries().map(delivery => delivery.source))
   assert.deepEqual([...sources].sort(), ['capture', 'synthetic'])
 })
+
+const evaluator = require(path.join(laneDir, 'evaluate.cjs'))
+
+// Replays with a reader stand-in that answers each delivery as the fixture
+// expects, and builds the channel-reader log of one Provider Event line per
+// expected hand-off.
+async function headRun() {
+  const answers = { handoff: { ok: true }, ignored: { ok: true, ignored: true } }
+  let i = 0
+  const deliveries = allDeliveries()
+  const post = async () => ({ status: 200, body: answers[deliveries[i++].expect] })
+  const results = await server.replay(fixture, fakeAppsConfig(), RUN_EPOCH, post)
+  const log = results.deliveries
+    .filter(delivery => delivery.expect === 'handoff')
+    .map(delivery => `[Main]   Provider Event: ${delivery.providerEventId}`)
+  return { results, log }
+}
+
+test('a run that matches every expectation is green', async () => {
+  const { results, log } = await headRun()
+  const expected = fixture.scenarios.reduce((sum, s) => sum + s.expectProviderEvents, 0)
+  assert.ok(expected > 0)
+  assert.equal(log.length, expected)
+  const otherRun = '[Main]   Provider Event: slack:T00000001:C00000001:not-this-run'
+  const verdict = evaluator.evaluate(results, [otherRun, ...log].join('\n'))
+  assert.equal(verdict.exitCode, 0, verdict.lines.join('\n'))
+  const passes = verdict.lines.filter(line => line.startsWith('SCENARIO PASS'))
+  assert.equal(passes.length, fixture.scenarios.length)
+  assert.equal(evaluator.countProviderEvents(results, [otherRun, ...log].join('\n')), expected)
+})
+
+test('a shared dedupe key that drops one bot is a red scenario', async () => {
+  const { results, log } = await headRun()
+  const bare = results.deliveries.filter(d => d.scenario === 'a bare /approve reaches both apps')
+  assert.equal(bare.length, 2)
+  bare[1].verdict = 'ignored'
+  const dropped = `[Main]   Provider Event: ${bare[1].providerEventId}`
+  const withoutOne = [...log]
+  withoutOne.splice(withoutOne.lastIndexOf(dropped), 1)
+  const verdict = evaluator.evaluate(results, withoutOne.join('\n'))
+  assert.equal(verdict.exitCode, 1)
+  const red = verdict.lines.filter(line => line.startsWith('SCENARIO FAIL'))
+  assert.equal(red.length, 1)
+  assert.match(red[0], /bare \/approve.*expected handoff, reader answered ignored.*saw 1/)
+})
+
+test('a Duplicate line for a run id is red, whatever the key prefix', async () => {
+  for (const prefix of ['provider:', 'provider:channels/lane-slack-b:']) {
+    const { results, log } = await headRun()
+    const id = results.deliveries.find(d => d.expect === 'handoff').providerEventId
+    const line = `[Main] Duplicate provider message ignored: ${prefix}${id}`
+    const verdict = evaluator.evaluate(results, [...log, line].join('\n'))
+    assert.equal(verdict.exitCode, 1, prefix)
+    assert.ok(verdict.lines.some(l => /no Duplicate provider message line, saw 1/.test(l)))
+    assert.ok(verdict.lines.some(l => /^Provider Event lines for this run: [1-9]/.test(l)))
+  }
+})
+
+test('the known 400 is a red scenario, any other error status is a harness failure', async () => {
+  const { results, log } = await headRun()
+  const edit = results.deliveries.find(d => d.scenario === 'an edit reaches both apps')
+  Object.assign(edit, { status: 400, body: { error: 'invalid_decision_payload' }, verdict: 'rejected' })
+  const red = evaluator.evaluate(results, log.join('\n'))
+  assert.equal(red.exitCode, 1)
+  Object.assign(edit, { status: 401, body: { error: 'invalid_provider_signature' }, verdict: 'unexpected' })
+  const harness = evaluator.evaluate(results, log.join('\n'))
+  assert.equal(harness.exitCode, 2)
+  assert.ok(harness.lines.some(line => /HARNESS FAIL: .*status 401/.test(line)))
+})
+
+test('zero Provider Event lines is a harness failure, not a red scenario', async () => {
+  const { results } = await headRun()
+  const verdict = evaluator.evaluate(results, '[Main] Channel-reader handoff server listening on 8099\n')
+  assert.equal(verdict.exitCode, 2)
+  assert.ok(verdict.lines.some(line => /no Provider Event line/.test(line)))
+  assert.equal(verdict.lines.some(line => line.startsWith('SCENARIO')), false)
+})
