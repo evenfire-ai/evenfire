@@ -112,4 +112,41 @@ describe('POST /api/v1/invitations/desktop-authorization', () => {
       expect(fetchMock).toHaveBeenCalledOnce()
     })
   })
+
+  describe("an older Profile UI's password field", () => {
+    afterEach(() => {
+      vi.unstubAllGlobals()
+    })
+
+    it('is not read: the route forwards an empty body and relays the authorization', async () => {
+      // The real client builds control-api's request from what the route passes it.
+      const actual = await vi.importActual<typeof import('../src/controlApiClient.js')>(
+        '../src/controlApiClient.js'
+      )
+      clientMock.controlApiRequest.mockImplementation(actual.controlApiRequest)
+      const fetchMock = vi.fn(async () =>
+        Response.json(
+          { authorizationToken: 'fixture-authorization-token', expiresInSeconds: 120 },
+          { status: 200 }
+        )
+      )
+      vi.stubGlobal('fetch', fetchMock)
+
+      const response = await request(createApp())
+        .post('/api/v1/invitations/desktop-authorization')
+        .set('authorization', 'Bearer fixture-token')
+        .send({ password: 'fixture-old-profile-ui-password' })
+
+      expect(response.status).toBe(200)
+      expect(response.body).toEqual({
+        authorizationToken: 'fixture-authorization-token',
+        expiresInSeconds: 120,
+      })
+      expect(fetchMock).toHaveBeenCalledOnce()
+      const [url, init] = fetchMock.mock.calls[0]! as [string, RequestInit]
+      expect(new URL(url).pathname).toMatch(/\/external\/invitations\/desktop-authorization$/)
+      expect(init.method).toBe('POST')
+      expect(JSON.parse(String(init.body))).toEqual({})
+    })
+  })
 })

@@ -26,7 +26,10 @@ const database = vi.hoisted(() => ({
   query: vi.fn(),
   withTransaction: vi.fn(),
 }))
-vi.mock('../src/db.js', () => ({ withTransaction: database.withTransaction }))
+vi.mock('../src/db.js', () => ({
+  pool: { query: database.query },
+  withTransaction: database.withTransaction,
+}))
 
 const rateLimiter = vi.hoisted(() => ({ checkAndIncrement: vi.fn() }))
 vi.mock('../src/services/rateLimiterService.js', () => rateLimiter)

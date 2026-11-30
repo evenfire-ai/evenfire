@@ -40,6 +40,7 @@ import { createSilentPasswordResetInvitation } from '../src/services/directory/p
 import type { InviteRole } from '../src/services/directory/types.js'
 import { createAdminUser, listUsers, retireDesktopUser } from '../src/services/directory/users.js'
 import { verifyExternalSessionToken } from '../src/utils/auth/externalSessionAuthToken.js'
+import { DESKTOP_CODE_ISSUED_RESULT, fieldPaths } from './helpers/oidcDesktopCodeIssuedResult.js'
 import {
   OIDC_MEMBER_SIGN_IN_FAKE_PUBLIC_IP,
   type OidcMemberSignInFakeProvider,
@@ -2228,6 +2229,10 @@ describeRealPostgres('OIDC member sign-in on real PostgreSQL', () => {
         await mintCode(defaultFake, await memberProof('desktop-hash', email))
       )
 
+      // Route tests give the shared fixture in place of this result, and control-api's tests are
+      // not type-checked: a real mint must answer exactly the fixture's field paths, so a rename
+      // on either side goes red here.
+      expect(fieldPaths(minted)).toEqual(fieldPaths(DESKTOP_CODE_ISSUED_RESULT))
       expect(minted).toMatchObject({
         status: 'desktop_code_issued',
         userId,
