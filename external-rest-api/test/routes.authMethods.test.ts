@@ -90,8 +90,9 @@ afterEach(() => {
 })
 
 describe('edge GET /auth/methods: the rebuilt answer', () => {
-  // `methods` is filtered by name only. An `oidc` name left without a usable block is what
-  // Desktop already treats as absent: it offers a provider only with a usable `oidc` block.
+  // `methods` is filtered by name and each name kept once; the `oidc` block rides only with the
+  // `oidc` name. An `oidc` name left without a usable block is what Desktop already treats as
+  // absent: it offers a provider only with a usable `oidc` block.
   const methodsRows: Array<[string, ControlApiRecord, number, unknown]> = [
     ['the recorded password answer', password, 200, { methods: ['password'] }],
     [
@@ -105,6 +106,18 @@ describe('edge GET /auth/methods: the rebuilt answer', () => {
       derived(passwordAndOidc, { methods: ['passkey', 'password', 42, 'oidc', null] }),
       200,
       { methods: BOTH, oidc },
+    ],
+    [
+      'repeated method names, once each in first-seen order',
+      derived(passwordAndOidc, { methods: ['password', 'oidc', 'password', 'oidc'] }),
+      200,
+      { methods: BOTH, oidc },
+    ],
+    [
+      'an oidc block without the oidc name, dropped',
+      derived(passwordAndOidc, { methods: ['password'] }),
+      200,
+      { methods: ['password'] },
     ],
     [
       'unknown method names only, to an empty list',

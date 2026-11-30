@@ -4,6 +4,7 @@ import request from 'supertest'
 import type { VerifiedOidcIdentityProof } from '../src/oidc/protocol.js'
 import { createExternalOidcProfileFlowRouter } from '../src/routes/external/oidcProfileFlow.js'
 import type { EffectiveUserAccessPolicy } from '../src/services/access/userAccessPolicy.js'
+import { DESKTOP_CODE_ISSUED_RESULT } from './helpers/oidcDesktopCodeIssuedResult.js'
 import { createOidcMemberSignInFakeProvider } from './helpers/oidcMemberSignInFakeProvider.js'
 
 /**
@@ -51,7 +52,7 @@ vi.mock('../src/services/access/userAccessRuntimePolicy.js', async importOrigina
 
 const COMPLETE_PATH = '/external/oidc/profile-flow/complete'
 const CODE_CHALLENGE = 'fixture-desktop-challenge-'.padEnd(43, 'c')
-const DESKTOP_CODE = 'fixture-desktop-code-'.padEnd(43, 'd')
+const DESKTOP_CODE = DESKTOP_CODE_ISSUED_RESULT.code
 const SESSION_TOKEN = 'session-token-fixture'
 
 const fake = createOidcMemberSignInFakeProvider()
@@ -112,15 +113,14 @@ function appCompleting(proof: object) {
   return app
 }
 
+/**
+ * signInOidcMember's `desktop_code_issued` result, from the shared fixture whose field paths the
+ * real-PostgreSQL suite checks against a real mint.
+ */
 function desktopCodeIssued(overrides: Record<string, unknown> = {}) {
   return {
-    status: 'desktop_code_issued',
-    userId: 'user-desktop-1',
-    code: DESKTOP_CODE,
-    expiresInSeconds: 90,
-    teamless: false,
-    created: { account: false, link: false },
-    invitationsApplied: 0,
+    ...DESKTOP_CODE_ISSUED_RESULT,
+    created: { ...DESKTOP_CODE_ISSUED_RESULT.created },
     ...overrides,
   }
 }

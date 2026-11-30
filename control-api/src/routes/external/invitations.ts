@@ -1,7 +1,7 @@
 import { type Request, Router } from 'express'
 import { randomBytes } from 'node:crypto'
 import { config } from '../../config.js'
-import { withTransaction } from '../../db.js'
+import { pool, withTransaction } from '../../db.js'
 import {
   createExternalClientRateLimiters,
   externalClientIpRateLimitKey,
@@ -19,7 +19,6 @@ import {
   issueExternalUserSession,
   selectExternalSessionRepresentation,
 } from '../../services/auth/externalSessionIssuance.js'
-import { lockUserById } from '../../services/auth/oidcAccountResolution.js'
 import {
   acceptInvitationForEmailInTransaction,
   getInvitationByToken,
@@ -58,11 +57,18 @@ function withoutSessionResponseFields<T extends object>(
  * lowercased, or '' when the session names no user or the row is missing or
  * not active. The claim is not read: a v1 session keeps the email it was
  * issued with after an admin changes the account's address.
+ *
+ * A plain read, with no row lock: the email is used after the statement ends,
+ * so a lock would be released before it protected anything, and the latest
+ * committed row is the answer either way.
  */
 async function liveSessionAccountEmail(req: ExternalAuthedRequest): Promise<string> {
   const userId = String(req.externalAuth?.userId || '').trim()
   if (!userId) return ''
-  const account = await withTransaction(db => lockUserById(db, userId))
+  const result = await pool.query(`SELECT email, lifecycle_state FROM users WHERE id = $1`, [
+    userId,
+  ])
+  const account = result.rows[0] as { email?: unknown; lifecycle_state?: unknown } | undefined
   return account?.lifecycle_state === 'active'
     ? String(account.email || '')
         .trim()

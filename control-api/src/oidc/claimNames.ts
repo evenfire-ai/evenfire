@@ -7,11 +7,12 @@
 const MAX_CLAIM_NAME_LENGTH = 128
 
 /**
- * C0 controls, DEL, and Unicode format characters. A format character such as
- * U+200B is invisible. Accepting it in a configured name or value would load
- * a setting that matches no token, and every sign-in would be refused.
+ * Control characters (C0, DEL and C1) and Unicode format characters. A format
+ * character such as U+200B is invisible, and `trim()` keeps a C1 control such
+ * as U+0085. Accepting either in a configured name or value would load a
+ * setting that matches no token, and every sign-in would be refused.
  */
-const DISALLOWED_CLAIM_CHARACTERS = /[\u0000-\u001f\u007f\p{Cf}]/u
+const DISALLOWED_CLAIM_CHARACTERS = /[\p{Cc}\p{Cf}]/u
 
 /** True when `value` contains a control or format character. */
 export function hasDisallowedClaimCharacters(value: string): boolean {
