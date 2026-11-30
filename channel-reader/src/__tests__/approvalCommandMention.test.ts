@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
 import type { SlackMessageHandoff } from '../handoffServer'
 import { ChannelReader, type ChannelReaderOptions } from '../main'
 import { type MessageResponse, RPCClient } from '../rpcClient'
@@ -418,9 +419,9 @@ describe('Teams and Telegram text approval commands', () => {
 
 // The slack.message body the approval reader posts; the reader's own test asserts
 // that its hand-off client produces exactly this file.
-const READER_SLACK_MESSAGE_HANDOFF_BODY = new URL(
-  '../../../workflow-approval-request-reader/test/fixtures/slack-message-handoff-body.json',
-  import.meta.url
+const READER_SLACK_MESSAGE_HANDOFF_BODY = resolve(
+  __dirname,
+  '../../../workflow-approval-request-reader/test/fixtures/slack-message-handoff-body.json'
 )
 
 describe('the hand-off body the approval reader produces', () => {
