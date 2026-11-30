@@ -4,9 +4,8 @@ import { readFileSync } from 'node:fs'
 import path from 'node:path'
 
 // channel-reader refuses to start without the queue bounds, and HCC's per-Host
-// Deployment reads this ConfigMap through envFrom. scripts/minikube/setup.sh
-// applies the minikube overlay's copy on its own, so both files must carry
-// both keys.
+// Deployment reads this ConfigMap through envFrom. The minikube overlay patch
+// repeats both keys, so this test keeps its values equal to the base's.
 const repoRoot = path.resolve(__dirname, '..', '..')
 const configMapFiles = [
   'deploy/base/channels/channel-reader.yaml',

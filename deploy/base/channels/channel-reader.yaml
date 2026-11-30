@@ -28,9 +28,8 @@ data:
   # refuses to start unless both are positive integers and the total is at
   # least the depth. Depth: messages waiting or running in one conversation.
   # Total: the same count summed over every conversation of the pod
-  # (4 active conversations x 64). The minikube overlay's copy of this
-  # ConfigMap is also applied on its own (scripts/minikube/setup.sh), so it
-  # carries both keys too.
+  # (4 active conversations x 64). The minikube overlay patch repeats both
+  # keys with the same values.
   CLERUM_CONVERSATION_QUEUE_MAX_DEPTH: "64"
   CLERUM_CONVERSATION_QUEUE_MAX_TOTAL: "256"
   # OPTIONAL. Base URL of the Profile UI. When set, the notice sent to an
