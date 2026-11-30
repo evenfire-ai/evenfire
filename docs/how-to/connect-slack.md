@@ -235,14 +235,16 @@ The **Slack Request URL** is on the channel's edit page. It goes in **two**
 places in Slack, each with its own Save button: **Event Subscriptions** and
 **Interactivity & Shortcuts**. Setting only the first is the classic failure —
 messages work, approval buttons are dead, and nothing appears in the logs.
-Slack's `url_verification` handshake is answered for you once the channel is
-complete: the reader has control-api verify every Slack request, the handshake
-included, and control-api then reads the app's bot user with Slack's
-`auth.test`. A reachable URL therefore verifies on its own only when the
-channel's Secret holds the bot token and `auth.test` accepts it. Otherwise the
-handshake is answered `409 slack_bot_token_missing` or
-`502 slack_auth_test_failed`, and Slack reports that the URL did not respond
-with the challenge.
+Slack's `url_verification` handshake is answered for you once the channel's
+Secret holds the signing secret: the reader has control-api verify the
+signature of every Slack request, the handshake included. The handshake does
+not need the bot token. control-api reads the app's bot user with Slack's
+`auth.test` only for a message or an `app_mention` that a person sent, because
+the reader needs the bot user id to tell whether that message mentions this
+app. Button clicks and other Slack events do not need it either. A reachable
+URL therefore verifies on its own when the signing secret is right. A missing
+or refused bot token shows up later, when such a message arrives: it is
+answered `409 slack_bot_token_missing` or `502 slack_auth_test_failed`.
 
 The URL is per channel, and the page renders the URL of whichever channel you
 are looking at. Copying from the wrong channel's page is the single easiest
@@ -551,7 +553,7 @@ decodes to the channel that was hit, which is how you catch a wrong Request URL.
 | ------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Slack: "didn't respond with the challenge value" | Read the reader log. The `targetId` tells you which channel Slack actually hit, and the status tells you why it failed                                                                 |
 | `409 slack_signing_secret_missing`               | The URL points at a channel whose Secret has no `slack-signing-secret`, almost always the wrong channel's Request URL                                                                  |
-| `409 slack_bot_token_missing` | The channel's Secret has no `slack-bot-token`. Every Slack request to the channel is refused, the `url_verification` handshake and button clicks included, until the Bot User OAuth token is saved on the channel |
+| `409 slack_bot_token_missing` | The channel's Secret has no `slack-bot-token`. Messages and mentions sent to the app are refused until the Bot User OAuth token is saved on the channel. control-api reads the bot token only for those, so the `url_verification` handshake and button clicks are not refused with this error |
 | `502 slack_auth_test_failed` | Slack's `auth.test` refused the bot token or did not answer within 3 seconds. `providerError` says which: Slack's own error (for example `invalid_auth`), `http_<status>`, `timeout`, or `missing_user_id`. Re-copy the Bot User OAuth token; a reinstall can issue a new one |
 | `502 slack_bot_user_id_missing` | The reader runs a newer release than control-api, whose verify response lacks the bot user id. Seen only while control-api is rolled back across this change and before the reader follows; deploy both at the same release |
 | `401 invalid_provider_signature`                 | Right channel, wrong secret. Re-copy the Signing Secret from **Basic Information**, not the Client Secret                                                                              |
