@@ -1484,3 +1484,49 @@ describe('R1-L7 · an invalid handoff descriptor becomes a per-file error', () =
     ])
   })
 })
+
+describe('R1-L4 · the missing files:read text addresses the end user', () => {
+  const SCOPE_MISSING_MESSAGE =
+    'Slack app is missing the files:read scope. Ask your Slack workspace admin to add the files:read scope to this Slack app.'
+
+  const scopeDescriptor = (fileId: string): ProviderAttachmentDescriptorV1 => ({
+    providerAttachmentId: fileId,
+    filename: 'scope.pdf',
+    declaredMediaType: 'application/pdf',
+    reportedSizeBytes: 100,
+    downloadRef: { provider: 'slack', fileId, fileAccess: 'check_file_info' },
+  })
+
+  it('T-L4-a · both files.info paths give the user-facing text and never ask for a reinstall', async () => {
+    const adapter = new SlackAdapter(null)
+    await adapter.connect({ slackBotToken: SLACK_TOKEN })
+    const client = slackState.instances[0]!
+    const fetchMock = vi.fn()
+    vi.stubGlobal('fetch', fetchMock)
+
+    // Path 1: files.info answers with error 'missing_scope'.
+    client.files.info.mockResolvedValueOnce({ ok: false, error: 'missing_scope' })
+    // Path 2: files.info throws the SDK's missing_scope platform error.
+    client.files.info.mockRejectedValueOnce(
+      Object.assign(new Error('An API error occurred: missing_scope'), {
+        data: { error: 'missing_scope' },
+      })
+    )
+
+    const answered = await adapter.downloadAttachment(scopeDescriptor('F_L4_ANSWERED'))
+    const thrown = await adapter.downloadAttachment(scopeDescriptor('F_L4_THROWN'))
+
+    // Liveness: both lookups ran, and each result is the exact missing-scope error.
+    expect(client.files.info).toHaveBeenCalledTimes(2)
+    for (const result of [answered, thrown]) {
+      expect(result).toEqual({
+        ok: false,
+        code: 'slack_files_read_scope_missing',
+        message: SCOPE_MISSING_MESSAGE,
+        retryable: false,
+      })
+      expect(result.ok === false ? result.message : '').not.toContain('Reinstall')
+    }
+    expect(fetchMock).not.toHaveBeenCalled()
+  })
+})

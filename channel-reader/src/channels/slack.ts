@@ -1023,7 +1023,7 @@ export class SlackAdapter implements ChannelAdapter {
             ok: false,
             code: 'slack_files_read_scope_missing',
             message:
-              'Slack app is missing the files:read scope. Reinstall the Slack app with files:read permission.',
+              'Slack app is missing the files:read scope. Ask your Slack workspace admin to add the files:read scope to this Slack app.',
             retryable: false,
           }
         }
@@ -1068,7 +1068,7 @@ export class SlackAdapter implements ChannelAdapter {
             ok: false,
             code: 'slack_files_read_scope_missing',
             message:
-              'Slack app is missing the files:read scope. Reinstall the Slack app with files:read permission.',
+              'Slack app is missing the files:read scope. Ask your Slack workspace admin to add the files:read scope to this Slack app.',
             retryable: false,
           }
         }
