@@ -220,6 +220,53 @@ test('the fixture carries only generic Slack ids', () => {
   assert.deepEqual([...sources].sort(), ['capture', 'synthetic'])
 })
 
+const laneObjects = require(path.join(laneDir, 'lane-objects.cjs'))
+
+test('the lane objects give the fake provider and each channel the same per-run credentials', () => {
+  const list = laneObjects.buildLaneObjects(fixture, {
+    namespace: 'channels',
+    hostRef: 'chatllm',
+    readerOrigin: 'http://reader.example.test:8098',
+  })
+  assert.equal(list.kind, 'List')
+  assert.equal(list.items.length, 1 + 2 * laneObjects.APPS.length)
+  const appsSecret = list.items.find(item => item.metadata.name === 'fake-slack-provider-apps')
+  const apps = server.validateAppsConfig(JSON.parse(appsSecret.stringData['apps.json']))
+  assert.equal(laneObjects.APPS.length, 2)
+  for (const { key, channel } of laneObjects.APPS) {
+    const secret = list.items.find(
+      item => item.kind === 'Secret' && item.metadata.name === laneObjects.credentialsSecretName(channel)
+    )
+    assert.equal(secret.stringData['slack-bot-token'], apps.apps[key].token)
+    assert.equal(secret.stringData['slack-signing-secret'], apps.apps[key].signingSecret)
+    assert.ok(apps.apps[key].token.startsWith(`xoxb-fake-${key.toLowerCase()}-`))
+    const cc = list.items.find(item => item.kind === 'CommunicationChannel' && item.metadata.name === channel)
+    assert.equal(apps.apps[key].name, channel)
+    assert.equal(cc.spec.hostRef, 'chatllm')
+    assert.equal(cc.spec.credentialsSecretRef.name, secret.metadata.name)
+    assert.equal(cc.spec.slackSettings.replyOnlyWhenMentioned, true)
+    assert.equal(cc.spec.slackSettings.workspaceId, 'T00000001')
+    assert.deepEqual(cc.spec.slack, [
+      { channelId: 'C00000001', workspaceId: 'T00000001', userIds: ['U00000001'] },
+    ])
+    // auth.test resolves the token this channel will hold to its own bot.
+    assert.equal(server.authTestAnswer(fixture, apps, secret.stringData['slack-bot-token']).app, key)
+  }
+  const other = laneObjects.buildLaneObjects(fixture, {
+    namespace: 'channels',
+    hostRef: 'chatllm',
+    readerOrigin: 'http://reader.example.test:8098',
+  })
+  assert.notEqual(
+    JSON.parse(other.items[0].stringData['apps.json']).apps.A.token,
+    apps.apps.A.token
+  )
+  assert.throws(
+    () => laneObjects.buildLaneObjects(fixture, { namespace: 'channels', hostRef: '', readerOrigin: 'x' }),
+    /hostRef is required/
+  )
+})
+
 const evaluator = require(path.join(laneDir, 'evaluate.cjs'))
 
 // Replays with a reader stand-in that answers each delivery as the fixture
