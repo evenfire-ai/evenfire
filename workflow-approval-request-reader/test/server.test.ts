@@ -2068,7 +2068,7 @@ describe('workflow approval request reader server', () => {
 
 // These tests run the real control-api and channel-reader clients against fake
 // servers, so they see the verify-signature answer and the hand-off body on the wire.
-describe('Slack bot identity, mentions and per-target dedupe', () => {
+describe('Slack bot identity, mentions and per-channel dedupe', () => {
   const TARGET_A: FakeSlackTarget = {
     targetId: 'slack:bot-a',
     hostRef: 'host-a',
@@ -2096,6 +2096,12 @@ describe('Slack bot identity, mentions and per-target dedupe', () => {
     botUserId: BOT_A_USER_ID,
     providerWorkspaceId: SLACK_TEAM_ID,
     replyOnlyWhenMentioned: false,
+  }
+  // A second target id that control-api resolves to TARGET_A_OPEN's channel: another URL
+  // spelling of the same channel.
+  const TARGET_A_OPEN_ALIAS: FakeSlackTarget = {
+    ...TARGET_A_OPEN,
+    targetId: 'slack:bot-a-open-alias',
   }
   // Bot B's app on a channel that answers every message.
   const TARGET_B_OPEN: FakeSlackTarget = {
@@ -2140,6 +2146,11 @@ describe('Slack bot identity, mentions and per-target dedupe', () => {
     providerWorkspaceId: 'tenant-1',
     replyOnlyWhenMentioned: true,
     appId: 'teams-app-one',
+  }
+  // A second target id that control-api resolves to TEAMS_ONE's channel.
+  const TEAMS_ONE_ALIAS: FakeTeamsTarget = {
+    ...TEAMS_ONE,
+    targetId: 'teams:bot-one-alias',
   }
   const TEAMS_TWO: FakeTeamsTarget = {
     ...TEAMS_ONE,
@@ -2239,8 +2250,9 @@ describe('Slack bot identity, mentions and per-target dedupe', () => {
         TARGET_NO_ID,
         TARGET_A_NO_TOKEN,
         TARGET_A_BAD_SIGNATURE,
+        TARGET_A_OPEN_ALIAS,
       ],
-      teamsTargets: [TEAMS_ONE, TEAMS_TWO],
+      teamsTargets: [TEAMS_ONE, TEAMS_TWO, TEAMS_ONE_ALIAS],
     })
     controlApi.setSlackIdentityResponse(TARGET_A_NO_TOKEN.targetId, {
       status: 409,
@@ -2375,6 +2387,63 @@ describe('Slack bot identity, mentions and per-target dedupe', () => {
       TEAMS_TWO.targetId,
       TEAMS_ONE.targetId,
     ])
+  })
+
+  // S19: the dedupe key is the channel control-api resolved, not the target id in the URL.
+  it('an event delivered again through another URL of the same channel is ignored', async () => {
+    const payload = slackHumanEvent({
+      eventType: 'message',
+      text: 'status of the alias build please',
+      ts: nextTs(),
+    })
+
+    const first = await deliverSlack(TARGET_A_OPEN, payload)
+    const alias = await deliverSlack(TARGET_A_OPEN_ALIAS, payload)
+    const otherChannel = await deliverSlack(TARGET_B_OPEN, payload)
+
+    expect(first).toEqual({ status: 200, body: { ok: true } })
+    expect(alias).toEqual({ status: 200, body: { ok: true, ignored: true } })
+    expect(otherChannel).toEqual({ status: 200, body: { ok: true } })
+    expect(verifyCallsFor(TARGET_A_OPEN_ALIAS)).toBe(1)
+    await waitForHandoffs(channelReader, 2)
+    await new Promise(resolve => setTimeout(resolve, 30))
+    expect(channelReader.handoffs.map(handoff => handoff.host)).toEqual([
+      TARGET_A_OPEN.hostRef,
+      TARGET_B_OPEN.hostRef,
+    ])
+  })
+
+  // S19b: the same rule for a Teams activity.
+  it('a Teams activity delivered again through another URL of the same channel is ignored', async () => {
+    const body = JSON.stringify({
+      type: 'message',
+      id: 'teams-activity-alias-1',
+      text: '<at>one</at> status please',
+      serviceUrl: 'https://smba.trafficmanager.net/amer/',
+      from: { id: 'teams-user-1' },
+      conversation: {
+        id: '19:channel-1@thread.tacv2',
+        conversationType: 'channel',
+        tenantId: 'tenant-1',
+      },
+      replyToId: 'root-post-1',
+      channelData: {
+        tenant: { id: 'tenant-1' },
+        channel: { id: '19:channel-1@thread.tacv2' },
+      },
+    })
+    const headers = { authorization: 'Bearer teams-fake-token' }
+
+    const first = await postWebhook(cfg, 'teams', body, headers, TEAMS_ONE.targetId)
+    const alias = await postWebhook(cfg, 'teams', body, headers, TEAMS_ONE_ALIAS.targetId)
+
+    expect(first).toEqual({ status: 200, body: { ok: true } })
+    expect(alias).toEqual({ status: 200, body: { ok: true, ignored: true } })
+    expect(controlApi.teamsResolveCalls).toEqual([TEAMS_ONE.targetId, TEAMS_ONE_ALIAS.targetId])
+    await waitForHandoffs(channelReader, 1)
+    await new Promise(resolve => setTimeout(resolve, 30))
+    expect(channelReader.handoffs).toHaveLength(1)
+    expect(channelReader.handoffs[0]!.host).toBe(TEAMS_ONE.hostRef)
   })
 
   it.each([

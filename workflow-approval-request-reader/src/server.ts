@@ -431,16 +431,19 @@ function slackCanUseEnrollmentEvent(
 }
 
 /**
- * Marks one provider event as seen by one target. The key carries the target because
- * one message in a shared conversation reaches every bot in it with the same event
- * id: a delivery to one target must never suppress the delivery to another.
+ * Marks one provider event as seen by one channel. The key is the channel that
+ * control-api resolved for the delivery's target, not the target id in the URL: two URL
+ * spellings of one channel count as one, so an event delivered to both is handed off
+ * once. The key still carries the channel because one message in a shared conversation
+ * reaches every bot in it with the same event id: a delivery to one channel must never
+ * suppress the delivery to another.
  */
-function markProviderEventSeen(targetId: string, providerEventId: string): boolean {
+function markProviderEventSeen(communicationChannelRef: string, providerEventId: string): boolean {
   const now = Date.now()
   for (const [key, expiresAt] of processedProviderEvents) {
     if (expiresAt <= now) processedProviderEvents.delete(key)
   }
-  const key = `${targetId}\n${providerEventId}`
+  const key = `${communicationChannelRef}\n${providerEventId}`
   const expiresAt = processedProviderEvents.get(key)
   if (expiresAt && expiresAt > now) return false
   processedProviderEvents.set(key, now + PROVIDER_EVENT_DEDUPE_TTL_MS)
@@ -864,7 +867,7 @@ export function createServer(cfg = config): http.Server {
       if (medium === 'teams' && auth.teamsTarget) {
         const fileConsent = normalizeTeamsFileConsent(payload)
         if (fileConsent) {
-          if (!markProviderEventSeen(auth.teamsTarget.targetId, fileConsent.providerEventId)) {
+          if (!markProviderEventSeen(auth.teamsTarget.communicationChannelRef, fileConsent.providerEventId)) {
             writeJson(res, 200, { ok: true, ignored: true })
             return
           }
@@ -957,7 +960,7 @@ export function createServer(cfg = config): http.Server {
             }
             if (
               enrollment.providerEventId &&
-              !markProviderEventSeen(slackTarget.targetId, enrollment.providerEventId)
+              !markProviderEventSeen(slackTarget.communicationChannelRef, enrollment.providerEventId)
             ) {
               writeJson(res, 200, { ok: true, ignored: true })
               return
@@ -985,7 +988,7 @@ export function createServer(cfg = config): http.Server {
               writeJson(res, 200, { ok: true, ignored: true })
               return
             }
-            if (!markProviderEventSeen(slackTarget.targetId, handoffMessage.providerEventId)) {
+            if (!markProviderEventSeen(slackTarget.communicationChannelRef, handoffMessage.providerEventId)) {
               writeJson(res, 200, { ok: true, ignored: true })
               return
             }
@@ -1013,7 +1016,7 @@ export function createServer(cfg = config): http.Server {
         }
         const actionMessage = normalizeSlackActionMessage(payload)
         if (actionMessage) {
-          if (!markProviderEventSeen(slackTarget.targetId, actionMessage.providerEventId)) {
+          if (!markProviderEventSeen(slackTarget.communicationChannelRef, actionMessage.providerEventId)) {
             writeJson(res, 200, { ok: true, ignored: true })
             return
           }
@@ -1030,7 +1033,7 @@ export function createServer(cfg = config): http.Server {
             }
             if (
               enrollment.providerEventId &&
-              !markProviderEventSeen(auth.teamsTarget.targetId, enrollment.providerEventId)
+              !markProviderEventSeen(auth.teamsTarget.communicationChannelRef, enrollment.providerEventId)
             ) {
               writeJson(res, 200, { ok: true, ignored: true })
               return
@@ -1079,7 +1082,7 @@ export function createServer(cfg = config): http.Server {
               writeJson(res, 200, { ok: true, ignored: true })
               return
             }
-            if (!markProviderEventSeen(auth.teamsTarget.targetId, message.providerEventId)) {
+            if (!markProviderEventSeen(auth.teamsTarget.communicationChannelRef, message.providerEventId)) {
               writeJson(res, 200, { ok: true, ignored: true })
               return
             }

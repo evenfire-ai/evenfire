@@ -109,9 +109,10 @@ once; the reader does not send it again.
 - **Abuse controls**: fixed-window in-memory rate limit (`429`, keyed per Slack
   target or per peer IP), 1 MB body cap (`413`), and a 10-minute provider-event
   dedupe — applied to Slack enrollment events and messages, and to Teams
-  enrollment, message and file-consent events, keyed by the target and the
-  provider event id, so one event delivered to two targets is processed once at
-  each; decision callbacks (Telegram `callback_query`, Slack `block_actions`)
+  enrollment, message and file-consent events, keyed by the channel that
+  control-api resolved and the provider event id, so one event delivered to two
+  channels is processed once at each, and two URL spellings of one channel count
+  as one; decision callbacks (Telegram `callback_query`, Slack `block_actions`)
   are not deduped by the reader. All three are in-memory and best-effort: they reset on restart, so
   downstream approval handling must stay idempotent and authorization-backed.
 - **Network**: NetworkPolicy restricts ingress on 8098 to `webhook-proxy` pods
