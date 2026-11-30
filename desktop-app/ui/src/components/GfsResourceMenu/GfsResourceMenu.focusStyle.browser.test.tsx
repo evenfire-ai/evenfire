@@ -242,12 +242,10 @@ describe('GfsResourceMenu: focus styling of unavailable items in Chromium', () =
       const liveDelete = item('Actions for allowed.txt', 'delete')
       const stateOf = (selector: string) => page.evaluate(readItemState, selector)
       const hoverBackground = await page.evaluate(resolveBackground, 'var(--surface-hover)')
-
+      const transparent = await page.evaluate(resolveBackground, 'transparent')
       await page.mouse.move(1000, 700)
-      await page.locator(greyRename).evaluate(element => (element as HTMLElement).blur())
-      const greyAtRest = await stateOf(greyRename)
-      expect(greyAtRest.labelOpacity).toBe('0.5')
-      expect(greyAtRest.iconOpacity).toBe('0.5')
+      expect((await stateOf(greyRename)).labelOpacity).toBe('0.5')
+      expect((await stateOf(greyRename)).iconOpacity).toBe('0.5')
       expect((await stateOf(liveRename)).labelOpacity).toBe('1')
 
       await page.hover(liveRename)
@@ -255,7 +253,7 @@ describe('GfsResourceMenu: focus styling of unavailable items in Chromium', () =
       await page.hover(greyRename)
       const greyHovered = await stateOf(greyRename)
       expect(greyHovered.background).not.toBe(hoverBackground)
-      expect(greyHovered.opacity).toBe(greyAtRest.opacity)
+      expect(greyHovered.background).toBe(transparent)
 
       // Keyboard focus plus the pointer: a grey Delete keeps the neutral focus
       // background instead of the danger tint a live Delete gets on hover.
