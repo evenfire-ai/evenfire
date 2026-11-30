@@ -1,0 +1,10 @@
+{
+  "ok": true,
+  "hostRef": "sandbox-recipes/agent-a",
+  "communicationChannelRef": "channels/slack-app",
+  "providerWorkspaceId": "T0FIXTURE1",
+  "replyOnlyWhenMentioned": true,
+  "replyInThreads": true,
+  "channelName": "slack-app",
+  "channelNamespace": "channels"
+}
