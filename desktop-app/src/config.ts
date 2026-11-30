@@ -70,6 +70,10 @@ export type ProfileOriginBinding = {
   profileUiBaseUrl?: string | null
 }
 
+export type ProfileOriginPersistenceOutcome =
+  | { kind: 'existing'; profileUiBaseUrl: string | null }
+  | { kind: 'persisted'; profileUiBaseUrl: string }
+
 const DEFAULT_APP_NAME = 'Evenfire'
 const LOCALHOST_OPTION_ID = '__localhost__'
 const LOCALHOST_EXTERNAL_REST_API_BASE_URL = 'http://127.0.0.1:8091'
@@ -1101,7 +1105,7 @@ function sameOptionalEndpoint(left: string, right: string): boolean {
 export async function persistProfileOriginForBinding(
   binding: ProfileOriginBinding,
   origin: string
-): Promise<void> {
+): Promise<ProfileOriginPersistenceOutcome> {
   const profile = storedProfiles.find(item => item.id === binding.profileId)
   if (
     !profile ||
@@ -1125,12 +1129,24 @@ export async function persistProfileOriginForBinding(
   ) {
     throw new Error('Saved desktop profile binding changed')
   }
+  if (Object.prototype.hasOwnProperty.call(fields, 'profileUiBaseUrl')) {
+    let profileUiBaseUrl: string | null
+    try {
+      profileUiBaseUrl = validateProfileUiOrigin(fields.profileUiBaseUrl, binding.restBaseUrl)
+    } catch {
+      // A present but invalid disk value remains an explicit fail-closed marker.
+      profileUiBaseUrl = null
+    }
+    profile.config = { ...profile.config, profileUiBaseUrl }
+    return { kind: 'existing', profileUiBaseUrl }
+  }
   await fsp.writeFile(
     profile.filePath,
     JSON.stringify({ ...fields, profileUiBaseUrl: origin }, null, 2),
     { encoding: 'utf8', mode: 0o600 }
   )
   profile.config = { ...profile.config, profileUiBaseUrl: origin }
+  return { kind: 'persisted', profileUiBaseUrl: origin }
 }
 
 /** Env key for the CURRENTLY active runtime config (main-process surfaces). */

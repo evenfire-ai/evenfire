@@ -2526,6 +2526,7 @@ export class AppService {
       throw new Error('Desktop environment discovery binding mismatch')
     }
     const origin = validateProfileUiOrigin(discovery.profileUiBaseUrl, binding.restBaseUrl)
+    let resolvedOrigin = origin
     await this.withNativeAuthEnvironmentCommit(async () => {
       if (binding.profileId) {
         this.assertProfileOriginBinding(binding, forBrowser, forBrowser)
@@ -2536,11 +2537,15 @@ export class AppService {
         const cachedBindingMatches =
           cachedProfile !== undefined &&
           sameDesktopRestEndpoint(cachedProfile.externalRestApiBaseUrl, currentBinding.restBaseUrl)
-        if (cachedBindingMatches) await persistProfileOriginForBinding(currentBinding, origin)
+        if (cachedBindingMatches) {
+          const outcome = await persistProfileOriginForBinding(currentBinding, origin)
+          if (outcome.profileUiBaseUrl === null) throw new Error('Invalid Profile UI origin')
+          resolvedOrigin = outcome.profileUiBaseUrl
+        }
       } else this.assertProfileOriginBinding(binding)
     })
     this.assertProfileOriginBinding(binding, forBrowser, forBrowser)
-    return origin
+    return resolvedOrigin
   }
 
   async openForgotPassword(email: string): Promise<{ profileUiUrl: string }> {
