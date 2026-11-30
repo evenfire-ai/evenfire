@@ -433,6 +433,8 @@ describe('provider event dedupe across targets, under any verification order', (
   it('hands off each delivery once per target, never blocks another target and keeps ids', async () => {
     let runs = 0
     let handoffsChecked = 0
+    let identityRequestsChecked = 0
+    let plainRequestsChecked = 0
     await fc.assert(
       fc.asyncProperty(
         fc.record({
@@ -445,6 +447,7 @@ describe('provider event dedupe across targets, under any verification order', (
         async ({ gatedA, gatedB, messages, commands, scheduler }) => {
           runs += 1
           controlApi.slackVerifyCalls.length = 0
+          controlApi.slackVerifyRequests.length = 0
           controlApi.teamsResolveCalls.length = 0
           channelReader.handoffs.length = 0
           controlApi.setSlackVerifyGate(targetId =>
@@ -527,6 +530,22 @@ describe('provider event dedupe across targets, under any verification order', (
           expect([...controlApi.slackVerifyCalls].sort()).toEqual(
             model.slackDeliveries.map(delivery => delivery.target.targetId).sort()
           )
+          // Each check asks for the bot identity exactly when the delivery carries a human
+          // message, the only payload the reader matches against the bot's mentions.
+          const verifiedTargets = (botIdentity: string) =>
+            controlApi.slackVerifyRequests
+              .filter(request => request.botIdentity === botIdentity)
+              .map(request => request.targetId)
+              .sort()
+          const modelTargets = (withMessage: boolean) =>
+            model.slackDeliveries
+              .filter(delivery => (delivery.message !== undefined) === withMessage)
+              .map(delivery => delivery.target.targetId)
+              .sort()
+          expect(verifiedTargets('required')).toEqual(modelTargets(true))
+          expect(verifiedTargets('not_required')).toEqual(modelTargets(false))
+          identityRequestsChecked += verifiedTargets('required').length
+          plainRequestsChecked += verifiedTargets('not_required').length
 
           const slackHandoffs = channelReader.handoffs.filter(
             handoff => handoff.body.kind === 'slack.message'
@@ -592,5 +611,8 @@ describe('provider event dedupe across targets, under any verification order', (
     expect(runs).toBeGreaterThanOrEqual(60)
     // Liveness witness: the property saw real hand-offs, not only ignored deliveries.
     expect(handoffsChecked).toBeGreaterThan(0)
+    // Liveness witness: both kinds of signature check were compared with the model.
+    expect(identityRequestsChecked).toBeGreaterThan(0)
+    expect(plainRequestsChecked).toBeGreaterThan(0)
   }, 120_000)
 })

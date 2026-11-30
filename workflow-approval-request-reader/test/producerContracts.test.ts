@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { handoffSlackMessageToChannelReader } from '../src/channelReaderClient.js'
 import type { ReaderConfig } from '../src/config.js'
 import { verifySlackTargetSignature } from '../src/controlApiClient.js'
-import { normalizeProviderMessage } from '../src/decisionHandler.js'
+import { normalizeSlackEventMessage } from '../src/decisionHandler.js'
 
 // The 200 bodies control-api's verify-signature route returns, for a request with
 // `botIdentity: 'required'` and for one with `not_required`; its own route tests
@@ -109,7 +109,7 @@ describe('bodies exchanged with the real producers and consumers', () => {
         ts: '1764500000.000100',
       },
     }
-    const command = normalizeProviderMessage('slack', payload, {
+    const command = normalizeSlackEventMessage(payload, {
       botUserId: 'U0FIXTUREA',
       stripLeadingMention: true,
     })
@@ -127,7 +127,6 @@ describe('bodies exchanged with the real producers and consumers', () => {
           providerWorkspaceId: 'T0FIXTURE1',
           replyInThreads: true,
           replyOnlyWhenMentioned: true,
-          botUserId: 'U0FIXTUREA',
         },
         command!,
         true
