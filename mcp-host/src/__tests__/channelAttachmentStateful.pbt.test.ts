@@ -29,6 +29,7 @@ import {
 import { TaskLifecycle } from '../lifecycle/taskLifecycle'
 import { JPEG_2X2_BASE64, PNG_2X2_BASE64 } from '../llm/__tests__/codexImageFixtures'
 import { PromptCache } from '../llm/promptCache'
+import { logger } from '../logger'
 import { IncomingMessageHandler, type PendingTaskEntry } from '../messageHandler'
 import { MessageQueue } from '../queue/messageQueue'
 import { ResultStore } from '../resultStore'
@@ -36,6 +37,36 @@ import type { IncomingMessage, ProviderIdentity } from '../server/types'
 import { SessionProcessor, resolveCanonicalSessionKey } from '../session'
 import { resolveVisualDeliveryLimits } from '../visualInput/deliveryLimits'
 import { channelAttachmentStoreDir, putTestBuffer } from './channelAttachmentTestHelpers'
+
+// D13 store model: `readdir` is the directory read of the store
+// initialization, which `fc.scheduler()` must order against concurrent puts
+// and sweeps. It calls the real implementation unless a D13 `Restart` arms a
+// one-shot gate on the store directory; the gate only delays the real read.
+const d13FsHooks = vi.hoisted(() => ({
+  readdirGate: null as null | {
+    dir: string
+    beforeRead: () => Promise<void>
+    afterRead: () => void
+  },
+}))
+vi.mock('node:fs/promises', async original => {
+  const actual = await original<typeof import('node:fs/promises')>()
+  const realReaddir = actual.readdir as (...args: unknown[]) => Promise<unknown>
+  return {
+    ...actual,
+    readdir: async (...args: unknown[]) => {
+      const gate = d13FsHooks.readdirGate
+      if (gate && String(args[0]) === gate.dir) {
+        d13FsHooks.readdirGate = null
+        await gate.beforeRead()
+        const entries = await realReaddir(...args)
+        gate.afterRead()
+        return entries
+      }
+      return realReaddir(...args)
+    },
+  }
+})
 
 const HEALTHY_STATFS = async () => ({
   bsize: 4096n,
@@ -1053,6 +1084,729 @@ describe('Stateful fast-check PBT — Channel attachments, identity isolation, a
         }),
         { numRuns: 30, seed: 20261640 }
       )
+    }
+  )
+})
+
+// ---------------------------------------------------------------------------
+// D13 store model (X700-X702, X704; S700, S701, S702, S704, S705, S707).
+//
+// A real `ChannelAttachmentStore` on a `mkdtemp` root and the real SQLite
+// conversation store (its `listChannelAttachmentInventory` op). The only mock
+// is the clock (the store's `now` option); the `readdir` gate above and the
+// inventory wrapper only delay real reads so `fc.scheduler()` decides where
+// puts and sweeps issued during initialization land: before the inventory
+// read resolves, between the inventory and the directory read, or after the
+// directory read.
+//
+// Quotas are sized so ordinary puts never reach them: the model's per-user
+// total stays below D13_USER_QUOTA and its host total below
+// D13_HOST_QUOTA - D13_USER_QUOTA, so every concurrent put must succeed. The
+// totals are read at rest through boundary puts: the host check runs before
+// the user check (`putStream`), so the refusal message says which total was
+// exceeded.
+// ---------------------------------------------------------------------------
+
+const D13_USER_QUOTA = 10_000
+const D13_HOST_QUOTA = 20_000
+const D13_MAX_PUT_BYTES = 200
+const D13_USERS = ['d13-user-1', 'd13-user-2'] as const
+const D13_HOST_PROBE_USER = 'd13-host-probe'
+const D13_SESSION_KEY = 'd13-session'
+const D13_CLOCK_START_MS = 1_800_000_000_000
+/** Real time given to the I/O of a task the scheduler just released. */
+const D13_SETTLE_MS = 3
+const D13_WAIT_DEADLINE_MS = 10_000
+
+type D13User = (typeof D13_USERS)[number]
+type D13Land = 'start' | 'inventory' | 'directory'
+type D13RestartOp =
+  | { kind: 'put'; user: D13User; bytes: number; ttlSec: number; landAfter: D13Land }
+  | { kind: 'sweep'; landAfter: D13Land }
+type D13CrashPhase =
+  | { phase: 'put-before-insert'; user: D13User; bytes: number }
+  | { phase: 'stray-bin'; bytes: number }
+  | { phase: 'blob-unlinked'; pick: number }
+
+interface D13Model {
+  /** Attachment rows by blob name. */
+  rows: Map<string, { user: string; bytes: number; expiresAt: number }>
+  /** `.bin` files on disk. */
+  files: Set<string>
+  /**
+   * What the live process counts (S700): the rows whose blob was present at
+   * its initialization, plus its commits, minus its removals. A Restart resets
+   * it to rows ∩ files.
+   */
+  counted: Map<string, { user: string; bytes: number }>
+  /** Blobs counted by the current process's initialization (S705 witness). */
+  seeded: Set<string>
+}
+
+interface D13World {
+  root: string
+  dbPath: string
+  storeDir: string
+  scheduler: fc.Scheduler
+  clock: { ms: number }
+  sqlite: StoreHandle | null
+  store: ChannelAttachmentStore | null
+  /** True from the boot helper's call until the store logs its init summary. */
+  initPending: boolean
+  /** S707 violations: a reservation or a sweep DB transaction while initialization was pending. */
+  pendingViolations: string[]
+  /** Blobs returned by every DB sweep of the current process, in order. */
+  sweptBlobs: string[]
+}
+
+const d13Witnesses = {
+  runs: 0,
+  commands: 0,
+  restarts: 0,
+  putsIssuedWhileInitPending: 0,
+  sweepsIssuedWhileInitPending: 0,
+  opsIssuedBeforeInventory: 0,
+  opsIssuedBetweenReads: 0,
+  opsIssuedAfterDirectoryRead: 0,
+  orphanBlobsRemovedAtRestart: 0,
+  rowsWithoutBlobAtRestart: 0,
+  seededBlobsRemoved: 0,
+  sweptRows: 0,
+  userQuotaRefusals: 0,
+  hostQuotaRefusals: 0,
+}
+
+/** The world whose store is live; the logger spy reports its init summary to it. */
+let d13CurrentWorld: D13World | null = null
+
+const d13Delay = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms))
+
+async function d13WaitUntil(predicate: () => boolean, what: string): Promise<void> {
+  const deadline = Date.now() + D13_WAIT_DEADLINE_MS
+  while (!predicate()) {
+    if (Date.now() > deadline) throw new Error(`D13 model: timed out waiting for ${what}`)
+    await d13Delay(1)
+  }
+}
+
+function d13Live(w: D13World): { sqlite: StoreHandle; store: ChannelAttachmentStore } {
+  if (!w.sqlite || !w.store) throw new Error('D13 model: no live process')
+  return { sqlite: w.sqlite, store: w.store }
+}
+
+function d13NewStore(w: D13World): ChannelAttachmentStore {
+  return new ChannelAttachmentStore({
+    hostWorkspaceRoot: w.root,
+    sessionStoreMode: 'sqlite',
+    maxFileBytes: D13_HOST_QUOTA + 1,
+    hostQuotaBytes: D13_HOST_QUOTA,
+    userQuotaBytes: D13_USER_QUOTA,
+    // `statfs` runs right before the quota check and the reservation.
+    statfsFn: async () => {
+      if (w.initPending) w.pendingViolations.push('reservation (statfs) before init resolved')
+      return HEALTHY_STATFS()
+    },
+    now: () => w.clock.ms,
+  })
+}
+
+function d13Sweeper(w: D13World, sqlite: StoreHandle) {
+  return {
+    sweepExpiredChannelAttachments: async (nowEpoch?: number, limit?: number) => {
+      if (w.initPending) w.pendingViolations.push('sweep DB transaction before init resolved')
+      const refs = await sqlite.store.sweepExpiredChannelAttachments(nowEpoch, limit)
+      w.sweptBlobs.push(...refs.map(ref => ref.storage_rel_path))
+      return refs
+    },
+  }
+}
+
+/** Ingest order: store the blob, then insert its row. */
+async function d13PutAndInsert(
+  w: D13World,
+  sqlite: StoreHandle,
+  store: ChannelAttachmentStore,
+  user: string,
+  bytes: number,
+  ttlSec: number
+): Promise<{ blob: string; expiresAt: number }> {
+  const put = await putTestBuffer(store, { bytes: Buffer.alloc(bytes, 0x44), linkedUserId: user })
+  const nowEpoch = w.clock.ms / 1000
+  const expiresAt = nowEpoch + ttlSec
+  await sqlite.store.insertChannelAttachment({
+    attachment_id: put.attachmentId,
+    session_key: D13_SESSION_KEY,
+    linked_user_id: user,
+    provider_event_id: `d13-evt-${put.attachmentId}`,
+    provider_attachment_id: 'd13-file',
+    storage_rel_path: put.storageRelPath,
+    sha256: put.sha256,
+    byte_length: put.byteLength,
+    file_reference_json: '{}',
+    width: null,
+    height: null,
+    visual_valid: 0,
+    created_at: nowEpoch,
+    expires_at: expiresAt,
+    status: 'ready',
+  })
+  return { blob: put.storageRelPath, expiresAt }
+}
+
+function d13Sum(m: D13Model, user?: string): number {
+  let total = 0
+  for (const entry of m.counted.values()) {
+    if (user === undefined || entry.user === user) total += entry.bytes
+  }
+  return total
+}
+
+/** One boundary put; a stored probe blob is removed again so the totals are unchanged. */
+async function d13Probe(
+  store: ChannelAttachmentStore,
+  storeDir: string,
+  user: string,
+  bytes: number
+): Promise<'ok' | 'host' | 'user'> {
+  let stored: string
+  try {
+    stored = (await putTestBuffer(store, { bytes: Buffer.alloc(bytes, 0x50), linkedUserId: user }))
+      .storageRelPath
+  } catch (err) {
+    const e = err as { code?: string; message?: string }
+    if (e.code === 'quota_exceeded' && e.message?.startsWith('Host ')) {
+      d13Witnesses.hostQuotaRefusals += 1
+      return 'host'
+    }
+    if (e.code === 'quota_exceeded' && e.message?.startsWith('User ')) {
+      d13Witnesses.userQuotaRefusals += 1
+      return 'user'
+    }
+    throw err
+  }
+  await store.removeBlob(stored)
+  await expect(fs.lstat(path.join(storeDir, stored))).rejects.toMatchObject({ code: 'ENOENT' })
+  return 'ok'
+}
+
+/** At rest (scheduler drained, no stream open): S700, S701, S702, S704, S705, S707. */
+async function d13CheckAtRest(m: D13Model, w: D13World): Promise<void> {
+  const { sqlite, store } = d13Live(w)
+  expect(w.initPending).toBe(false)
+  expect(w.scheduler.count()).toBe(0)
+  // S707: no reservation and no sweep DB transaction while initialization was pending.
+  expect(w.pendingViolations).toEqual([])
+
+  // Disk: exactly the model's `.bin` files, and no `.partial` (S704 after a Restart).
+  const entries = await fs.readdir(w.storeDir)
+  expect(entries.filter(e => e.endsWith('.partial'))).toEqual([])
+  expect(entries.filter(e => e.endsWith('.bin')).sort()).toEqual([...m.files].sort())
+
+  // DB: exactly the model's rows.
+  const dbRows = sqlite.worker.db
+    .prepare(
+      'SELECT storage_rel_path, linked_user_id, byte_length, expires_at FROM conversation_attachments'
+    )
+    .all() as Array<{
+    storage_rel_path: string
+    linked_user_id: string
+    byte_length: number
+    expires_at: number
+  }>
+  expect(
+    dbRows
+      .map(r => ({
+        blob: r.storage_rel_path,
+        user: r.linked_user_id,
+        bytes: r.byte_length,
+        expiresAt: r.expires_at,
+      }))
+      .sort((a, b) => a.blob.localeCompare(b.blob))
+  ).toEqual(
+    [...m.rows.entries()]
+      .map(([blob, row]) => ({ blob, ...row }))
+      .sort((a, b) => a.blob.localeCompare(b.blob))
+  )
+
+  // Sizing precondition: ordinary puts stay far from both quotas.
+  const hostRemaining = D13_HOST_QUOTA - d13Sum(m)
+  expect(hostRemaining).toBeGreaterThan(D13_USER_QUOTA)
+
+  // S702: the host total equals the model's sum. The probe user holds nothing, so one byte
+  // more is refused by the host check and an exact fit passes it and fails the user check.
+  expect(await d13Probe(store, w.storeDir, D13_HOST_PROBE_USER, hostRemaining + 1)).toBe('host')
+  expect(await d13Probe(store, w.storeDir, D13_HOST_PROBE_USER, hostRemaining)).toBe('user')
+
+  // S700 / S701 / S705: each user's total equals the model's sum: an exact fit is stored
+  // (and removed), one byte more is refused by the user check.
+  for (const user of D13_USERS) {
+    const userRemaining = D13_USER_QUOTA - d13Sum(m, user)
+    expect(userRemaining).toBeGreaterThan(0)
+    expect(await d13Probe(store, w.storeDir, user, userRemaining + 1)).toBe('user')
+    expect(await d13Probe(store, w.storeDir, user, userRemaining)).toBe('ok')
+  }
+}
+
+function d13ForgetBlob(m: D13Model, blob: string): void {
+  if (m.seeded.has(blob) && m.counted.has(blob)) d13Witnesses.seededBlobsRemoved += 1
+  m.rows.delete(blob)
+  m.files.delete(blob)
+  m.counted.delete(blob)
+  m.seeded.delete(blob)
+}
+
+function d13RecordPut(m: D13Model, user: string, bytes: number, blob: string, expiresAt: number) {
+  m.rows.set(blob, { user, bytes, expiresAt })
+  m.files.add(blob)
+  m.counted.set(blob, { user, bytes })
+}
+
+/**
+ * Restart: a new process (new SQLite handle and store on the same DB and
+ * root) runs the boot helper (`initialize`, then the partial cleanup). The
+ * puts and sweeps of `ops` are issued while initialization is pending, each
+ * released by the scheduler once its landing point is reached.
+ */
+async function d13Restart(m: D13Model, w: D13World, ops: readonly D13RestartOp[]): Promise<void> {
+  if (w.sqlite) {
+    await w.sqlite.shutdown()
+    w.sqlite.worker.db.close()
+  }
+  const sqlite = makeSqliteStore({ dbPath: w.dbPath })
+  const store = d13NewStore(w)
+  w.sqlite = sqlite
+  w.store = store
+  w.sweptBlobs = []
+  const s = w.scheduler
+  const phase = {
+    inventoryCalled: false,
+    inventoryReleased: false,
+    readdirCalled: false,
+    readdirReleased: false,
+    readdirDone: false,
+  }
+  type Outcome = {
+    op: D13RestartOp
+    ok: boolean
+    error?: unknown
+    blob?: string
+    expiresAt?: number
+  }
+  const issued: Array<Promise<Outcome>> = []
+  const sweeper = d13Sweeper(w, sqlite)
+
+  const issue = (op: D13RestartOp) => {
+    if (w.initPending) {
+      if (op.kind === 'put') d13Witnesses.putsIssuedWhileInitPending += 1
+      else d13Witnesses.sweepsIssuedWhileInitPending += 1
+    }
+    if (!phase.inventoryReleased) d13Witnesses.opsIssuedBeforeInventory += 1
+    else if (!phase.readdirDone) d13Witnesses.opsIssuedBetweenReads += 1
+    else d13Witnesses.opsIssuedAfterDirectoryRead += 1
+    const run: Promise<{ blob?: string; expiresAt?: number }> =
+      op.kind === 'put'
+        ? d13PutAndInsert(w, sqlite, store, op.user, op.bytes, op.ttlSec)
+        : store.sweepExpired(sweeper).then(() => ({}))
+    issued.push(
+      run.then(
+        value => ({ op, ok: true, ...value }),
+        error => ({ op, ok: false, error })
+      )
+    )
+  }
+  const scheduleIssue = (op: D13RestartOp) => {
+    const label = op.kind === 'put' ? `issue put ${op.user} ${op.bytes}` : 'issue sweep'
+    void s.schedule(Promise.resolve(label), label).then(() => issue(op))
+  }
+
+  d13FsHooks.readdirGate = {
+    dir: w.storeDir,
+    beforeRead: async () => {
+      phase.readdirCalled = true
+      await s.schedule(Promise.resolve('directory read'), 'directory read')
+      phase.readdirReleased = true
+    },
+    afterRead: () => {
+      phase.readdirDone = true
+      for (const op of ops) if (op.landAfter === 'directory') scheduleIssue(op)
+    },
+  }
+  const inventory = {
+    listChannelAttachmentInventory: async () => {
+      const read = sqlite.store.listChannelAttachmentInventory()
+      phase.inventoryCalled = true
+      const rows = await s.schedule(read, 'inventory read')
+      phase.inventoryReleased = true
+      for (const op of ops) if (op.landAfter === 'inventory') scheduleIssue(op)
+      return rows
+    },
+  }
+
+  const filesBefore = new Set(m.files)
+  w.initPending = true
+  let bootSettled = false
+  const boot = prepareChannelAttachmentStoreAtBoot(store, inventory).finally(() => {
+    bootSettled = true
+  })
+  for (const op of ops) if (op.landAfter === 'start') scheduleIssue(op)
+
+  // Release scheduled tasks one at a time. Before each release, wait for the
+  // task the initialization is about to schedule, so the scheduler chooses
+  // among a stable set; after it, give the released task's real I/O time to
+  // run (a put that skipped the initialization gate reaches `statfs` here).
+  const deadline = Date.now() + D13_WAIT_DEADLINE_MS
+  while (true) {
+    if (Date.now() > deadline) {
+      throw new Error(`D13 model: restart did not drain (${JSON.stringify(phase)})`)
+    }
+    if (!phase.inventoryCalled) await d13WaitUntil(() => phase.inventoryCalled, 'inventory read')
+    if (phase.inventoryReleased && !phase.readdirCalled) {
+      await d13WaitUntil(() => phase.readdirCalled, 'directory read')
+    }
+    if (phase.readdirReleased && !phase.readdirDone) {
+      await d13WaitUntil(() => phase.readdirDone, 'directory read result')
+    }
+    if (s.count() > 0) {
+      await s.waitNext(1)
+      await d13Delay(D13_SETTLE_MS)
+      continue
+    }
+    if (bootSettled && issued.length === ops.length) {
+      await Promise.all(issued)
+      if (s.count() === 0) break
+      continue
+    }
+    await d13Delay(1)
+  }
+  await boot
+  d13FsHooks.readdirGate = null
+  expect(phase.readdirDone).toBe(true)
+  const outcomes = await Promise.all(issued)
+
+  // Initialization (X700 / X701): rows ∩ files are counted, every other `.bin` is gone.
+  d13Witnesses.restarts += 1
+  for (const blob of filesBefore) {
+    if (!m.rows.has(blob)) {
+      d13Witnesses.orphanBlobsRemovedAtRestart += 1
+      m.files.delete(blob)
+    }
+  }
+  for (const blob of m.rows.keys()) {
+    if (!filesBefore.has(blob)) d13Witnesses.rowsWithoutBlobAtRestart += 1
+  }
+  m.counted = new Map()
+  m.seeded = new Set()
+  for (const [blob, row] of m.rows) {
+    if (m.files.has(blob)) {
+      m.counted.set(blob, { user: row.user, bytes: row.bytes })
+      m.seeded.add(blob)
+    }
+  }
+
+  // Concurrent sweeps remove every row expired before this restart (new rows expire later).
+  const nowEpoch = w.clock.ms / 1000
+  if (ops.some(op => op.kind === 'sweep')) {
+    const expired = [...m.rows.entries()]
+      .filter(([, row]) => row.expiresAt < nowEpoch)
+      .map(([blob]) => blob)
+    expect([...w.sweptBlobs].sort()).toEqual([...expired].sort())
+    d13Witnesses.sweptRows += expired.length
+    for (const blob of expired) d13ForgetBlob(m, blob)
+  } else {
+    expect(w.sweptBlobs).toEqual([])
+  }
+
+  // Concurrent puts are far from every quota, so each one is stored.
+  for (const outcome of outcomes) {
+    if (!outcome.ok) {
+      const reason = outcome.error as { code?: string; message?: string }
+      throw new Error(
+        `D13 model: concurrent ${outcome.op.kind} failed: ${reason?.code ?? ''} ${reason?.message ?? String(outcome.error)}`
+      )
+    }
+    if (outcome.op.kind === 'put') {
+      d13RecordPut(m, outcome.op.user, outcome.op.bytes, outcome.blob!, outcome.expiresAt!)
+    }
+  }
+}
+
+type D13Cmd = fc.AsyncCommand<D13Model, D13World>
+
+class D13PutCmd implements D13Cmd {
+  constructor(
+    readonly user: D13User,
+    readonly bytes: number,
+    readonly ttlSec: number
+  ) {}
+  check(): boolean {
+    return true
+  }
+  async run(m: D13Model, w: D13World): Promise<void> {
+    const { sqlite, store } = d13Live(w)
+    const { blob, expiresAt } = await d13PutAndInsert(
+      w,
+      sqlite,
+      store,
+      this.user,
+      this.bytes,
+      this.ttlSec
+    )
+    d13RecordPut(m, this.user, this.bytes, blob, expiresAt)
+    d13Witnesses.commands += 1
+    await d13CheckAtRest(m, w)
+  }
+  toString(): string {
+    return `Put(${this.user}, ${this.bytes}, ttl=${this.ttlSec})`
+  }
+}
+
+/** The sweep and the dedupe/replace paths delete the row, then call `removeBlob`. */
+class D13RemoveCmd implements D13Cmd {
+  constructor(readonly pick: number) {}
+  check(m: Readonly<D13Model>): boolean {
+    return m.rows.size > 0
+  }
+  async run(m: D13Model, w: D13World): Promise<void> {
+    const { sqlite, store } = d13Live(w)
+    const blobs = [...m.rows.keys()]
+    const blob = blobs[this.pick % blobs.length]!
+    sqlite.worker.db
+      .prepare('DELETE FROM conversation_attachments WHERE storage_rel_path = ?')
+      .run(blob)
+    await store.removeBlob(blob)
+    d13ForgetBlob(m, blob)
+    d13Witnesses.commands += 1
+    await d13CheckAtRest(m, w)
+  }
+  toString(): string {
+    return `Remove(#${this.pick})`
+  }
+}
+
+class D13SweepCmd implements D13Cmd {
+  check(): boolean {
+    return true
+  }
+  async run(m: D13Model, w: D13World): Promise<void> {
+    const { sqlite, store } = d13Live(w)
+    const nowEpoch = w.clock.ms / 1000
+    const expired = [...m.rows.entries()]
+      .filter(([, row]) => row.expiresAt < nowEpoch)
+      .map(([blob]) => blob)
+    const before = w.sweptBlobs.length
+    const result = await store.sweepExpired(d13Sweeper(w, sqlite))
+    expect(result.sweptRows).toBe(expired.length)
+    expect(w.sweptBlobs.slice(before).sort()).toEqual([...expired].sort())
+    d13Witnesses.sweptRows += expired.length
+    for (const blob of expired) d13ForgetBlob(m, blob)
+    d13Witnesses.commands += 1
+    await d13CheckAtRest(m, w)
+  }
+  toString(): string {
+    return 'Sweep()'
+  }
+}
+
+class D13AdvanceClockCmd implements D13Cmd {
+  constructor(readonly deltaSec: number) {}
+  check(): boolean {
+    return true
+  }
+  async run(m: D13Model, w: D13World): Promise<void> {
+    w.clock.ms += this.deltaSec * 1000
+    d13Witnesses.commands += 1
+    await d13CheckAtRest(m, w)
+  }
+  toString(): string {
+    return `AdvanceClock(${this.deltaSec}s)`
+  }
+}
+
+/**
+ * Crash debris: a blob this process stored whose row insert never happened,
+ * a `.bin` an earlier process left with no row, or a row whose blob was
+ * unlinked outside the store.
+ */
+class D13CrashCmd implements D13Cmd {
+  constructor(readonly crash: D13CrashPhase) {}
+  check(m: Readonly<D13Model>): boolean {
+    return this.crash.phase !== 'blob-unlinked' || [...m.rows.keys()].some(b => m.files.has(b))
+  }
+  async run(m: D13Model, w: D13World): Promise<void> {
+    const { store } = d13Live(w)
+    const crash = this.crash
+    if (crash.phase === 'put-before-insert') {
+      const put = await putTestBuffer(store, {
+        bytes: Buffer.alloc(crash.bytes, 0x43),
+        linkedUserId: crash.user,
+      })
+      m.files.add(put.storageRelPath)
+      m.counted.set(put.storageRelPath, { user: crash.user, bytes: crash.bytes })
+    } else if (crash.phase === 'stray-bin') {
+      const blob = `${randomUUID()}.bin`
+      await fs.writeFile(path.join(w.storeDir, blob), Buffer.alloc(crash.bytes, 0x53), {
+        mode: 0o600,
+      })
+      m.files.add(blob)
+    } else {
+      const present = [...m.rows.keys()].filter(b => m.files.has(b))
+      const blob = present[crash.pick % present.length]!
+      await fs.unlink(path.join(w.storeDir, blob))
+      // The live process still counts it until `removeBlob` or the next Restart (S700).
+      m.files.delete(blob)
+    }
+    d13Witnesses.commands += 1
+    await d13CheckAtRest(m, w)
+  }
+  toString(): string {
+    return `Crash(${JSON.stringify(this.crash)})`
+  }
+}
+
+class D13RestartCmd implements D13Cmd {
+  constructor(readonly ops: readonly D13RestartOp[]) {}
+  check(): boolean {
+    return true
+  }
+  async run(m: D13Model, w: D13World): Promise<void> {
+    await d13Restart(m, w, this.ops)
+    d13Witnesses.commands += 1
+    await d13CheckAtRest(m, w)
+  }
+  toString(): string {
+    return `Restart(${JSON.stringify(this.ops)})`
+  }
+}
+
+describe('D13 store model (X700-X702, X704): restarts, crash debris and initialization interleavings', () => {
+  const spies: Array<{ mockRestore: () => void }> = []
+
+  beforeEach(() => {
+    // The init summary is logged right after the counted state is assigned,
+    // after the last `await` of the pass: it ends the pending window of S707.
+    for (const level of ['info', 'warn'] as const) {
+      const real = logger[level].bind(logger) as (...args: unknown[]) => void
+      spies.push(
+        vi.spyOn(logger, level).mockImplementation(((...args: unknown[]) => {
+          if (
+            d13CurrentWorld &&
+            typeof args[1] === 'string' &&
+            args[1].startsWith('Channel attachment store initialized')
+          ) {
+            d13CurrentWorld.initPending = false
+            return
+          }
+          real(...args)
+        }) as never)
+      )
+    }
+  })
+
+  afterEach(() => {
+    for (const spy of spies.splice(0)) spy.mockRestore()
+    d13FsHooks.readdirGate = null
+    d13CurrentWorld = null
+  })
+
+  it(
+    'keeps S700, S701, S702, S704, S705 and S707 at rest for any order of puts, removes, sweeps, crashes and restarts',
+    { timeout: 120_000 },
+    async () => {
+      const seed = Number(process.env.D13_MODEL_SEED ?? 20261640)
+      const numRuns = Number(process.env.D13_MODEL_RUNS ?? 100)
+      const userArb = fc.constantFrom(...D13_USERS)
+      const bytesArb = fc.integer({ min: 1, max: D13_MAX_PUT_BYTES })
+      const ttlArb = fc.constantFrom(60, 3600)
+      const landArb = fc.constantFrom<D13Land>('start', 'inventory', 'directory')
+      const restartOpArb: fc.Arbitrary<D13RestartOp> = fc.oneof(
+        fc
+          .record({ user: userArb, bytes: bytesArb, ttlSec: ttlArb, landAfter: landArb })
+          .map(op => ({ kind: 'put' as const, ...op })),
+        landArb.map(landAfter => ({ kind: 'sweep' as const, landAfter }))
+      )
+      const restartArb = fc.array(restartOpArb, { maxLength: 3 }).map(ops => new D13RestartCmd(ops))
+      const commandArb = fc.commands(
+        [
+          fc.tuple(userArb, bytesArb, ttlArb).map(([u, b, t]) => new D13PutCmd(u, b, t)),
+          fc.nat().map(pick => new D13RemoveCmd(pick)),
+          fc.constant(new D13SweepCmd()),
+          fc.constantFrom(30, 120, 7200).map(delta => new D13AdvanceClockCmd(delta)),
+          fc.oneof(
+            fc
+              .tuple(userArb, bytesArb)
+              .map(([user, bytes]) => new D13CrashCmd({ phase: 'put-before-insert', user, bytes })),
+            bytesArb.map(bytes => new D13CrashCmd({ phase: 'stray-bin', bytes })),
+            fc.nat().map(pick => new D13CrashCmd({ phase: 'blob-unlinked', pick }))
+          ),
+          restartArb,
+          restartArb,
+        ],
+        { maxCommands: 12 }
+      )
+
+      const startedAt = Date.now()
+      await fc.assert(
+        fc.asyncProperty(fc.scheduler(), commandArb, async (scheduler, cmds) => {
+          const root = await fs.mkdtemp(path.join(os.tmpdir(), 'clerum-ch-d13-'))
+          const world: D13World = {
+            root,
+            dbPath: path.join(root, 'state.db'),
+            storeDir: channelAttachmentStoreDir(root),
+            scheduler,
+            clock: { ms: D13_CLOCK_START_MS },
+            sqlite: null,
+            store: null,
+            initPending: false,
+            pendingViolations: [],
+            sweptBlobs: [],
+          }
+          d13CurrentWorld = world
+          const model: D13Model = {
+            rows: new Map(),
+            files: new Set(),
+            counted: new Map(),
+            seeded: new Set(),
+          }
+          try {
+            // First process: boot on an empty root, then the commands.
+            await d13Restart(model, world, [])
+            await d13CheckAtRest(model, world)
+            await fc.asyncModelRun(() => ({ model, real: world }), cmds)
+            d13Witnesses.runs += 1
+          } finally {
+            d13FsHooks.readdirGate = null
+            if (world.sqlite) {
+              await world.sqlite.shutdown()
+              world.sqlite.worker.db.close()
+            }
+            d13CurrentWorld = null
+            await fs.rm(root, { recursive: true, force: true })
+          }
+        }),
+        { numRuns, seed }
+      )
+      const elapsedMs = Date.now() - startedAt
+
+      // Aggregate liveness witnesses: the runs reached the states the invariants guard.
+      // Written to stdout directly so the witness line reaches the run log.
+      process.stdout.write(
+        `[channelAttachment D13 model] seed=${seed} runs=${numRuns} elapsedMs=${elapsedMs} witnesses=${JSON.stringify(d13Witnesses)}\n`
+      )
+      expect(d13Witnesses.runs).toBeGreaterThanOrEqual(numRuns)
+      expect(d13Witnesses.commands).toBeGreaterThan(0)
+      // Every run's first boot counts as a restart; require restarts beyond those.
+      expect(d13Witnesses.restarts).toBeGreaterThan(d13Witnesses.runs)
+      expect(d13Witnesses.putsIssuedWhileInitPending).toBeGreaterThan(0)
+      expect(d13Witnesses.sweepsIssuedWhileInitPending).toBeGreaterThan(0)
+      expect(d13Witnesses.opsIssuedBeforeInventory).toBeGreaterThan(0)
+      expect(d13Witnesses.opsIssuedBetweenReads).toBeGreaterThan(0)
+      expect(d13Witnesses.opsIssuedAfterDirectoryRead).toBeGreaterThan(0)
+      expect(d13Witnesses.orphanBlobsRemovedAtRestart).toBeGreaterThan(0)
+      expect(d13Witnesses.rowsWithoutBlobAtRestart).toBeGreaterThan(0)
+      expect(d13Witnesses.seededBlobsRemoved).toBeGreaterThan(0)
+      expect(d13Witnesses.sweptRows).toBeGreaterThan(0)
+      expect(d13Witnesses.userQuotaRefusals).toBeGreaterThan(0)
+      expect(d13Witnesses.hostQuotaRefusals).toBeGreaterThan(0)
     }
   )
 })
