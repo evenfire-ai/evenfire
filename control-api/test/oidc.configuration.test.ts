@@ -418,6 +418,15 @@ describe('OIDC member sign-in configuration', () => {
     expect(loadOidcProviderConfiguration({}, GENERATION_KEY)).toBeUndefined()
   })
 
+  // An empty value is still a leftover: a Deployment can keep the name with ''.
+  it.each(['CONTROL_API_OIDC_ALLOWED_EMAIL_DOMAINS', 'CONTROL_API_OIDC_REQUIRED_ROLE'])(
+    'fails to load a leftover %s set to an empty string when no registration is set',
+    name => {
+      expect(refusal({ [name]: '' })).toBe(`Unsupported OIDC configuration field: ${name}`)
+      expect(loadOidcProviderConfiguration({}, GENERATION_KEY)).toBeUndefined()
+    }
+  )
+
   it('refuses a bad ACCOUNT_CREATION value and a bad team id', () => {
     expect(refusal({ ...OIDC_ENV, CONTROL_API_OIDC_ACCOUNT_CREATION: 'true' })).toBe(
       'Invalid OIDC provider configuration field(s): CONTROL_API_OIDC_ACCOUNT_CREATION'

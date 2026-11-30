@@ -742,5 +742,39 @@ describe('Control API OIDC member sign-in completion', () => {
       expect(absent.body).toEqual({ error: 'oidc_not_configured' })
       expect(flowLog.error).not.toHaveBeenCalled()
     })
+
+    // An empty value still names the removed setting, so it is refused too.
+    it.each(['CONTROL_API_OIDC_ALLOWED_EMAIL_DOMAINS', 'CONTROL_API_OIDC_REQUIRED_ROLE'])(
+      'answers 503 for a leftover %s set to an empty string when no registration is set',
+      async setting => {
+        for (const key of Object.keys(process.env)) {
+          if (key.startsWith('CONTROL_API_OIDC_')) vi.stubEnv(key, undefined)
+        }
+        vi.stubEnv(setting, '')
+        expect(process.env[setting]).toBe('')
+        const app = express()
+        app.use(express.json())
+        app.use(createExternalOidcProfileFlowRouter())
+
+        const configuration = await request(app).get('/external/oidc/profile-flow/configuration')
+
+        expect(configuration.status).toBe(503)
+        expect(configuration.body).toEqual({ error: 'oidc_configuration_unavailable' })
+        expect(flowLog.error).toHaveBeenCalledTimes(1)
+        expect(flowLog.error.mock.calls[0]?.[0]).toEqual({
+          event: 'oidc_configuration_unavailable',
+          errorClass: 'Error',
+          fields: [setting],
+        })
+
+        // With the leftover removed, the same empty registration is not configured.
+        flowLog.error.mockReset()
+        vi.stubEnv(setting, undefined)
+        const absent = await request(app).get('/external/oidc/profile-flow/configuration')
+        expect(absent.status).toBe(404)
+        expect(absent.body).toEqual({ error: 'oidc_not_configured' })
+        expect(flowLog.error).not.toHaveBeenCalled()
+      }
+    )
   })
 })
