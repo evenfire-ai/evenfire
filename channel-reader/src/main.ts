@@ -567,6 +567,7 @@ export class ChannelReader {
    * Bounded per-conversation FIFO queues keyed by
    * `(channelType, normalizeSessionChannelId(channelType, channelId), sender)`
    * so rapid follow-up text cannot overtake an in-flight attachment download+ingest (R19, R45, R55, R61).
+   * Slack and Teams handoffs and polled Telegram messages (R1-M2) all run through them.
    */
   private conversationQueues: Map<
     string,
@@ -1880,7 +1881,22 @@ export class ChannelReader {
 
     if (allMessages.length > 0) {
       console.log(`[Main] Received ${allMessages.length} message(s)`)
-      await this.handleMessages(allMessages)
+      // Telegram messages go through the per-conversation FIFO queues, like Slack
+      // and Teams handoffs, so a slow attachment download or ingest cannot hold the
+      // other chats, cron delivery or approval notifications of this cycle (R1-M2).
+      // A message the full queue refuses is logged by enqueueConversationMessage.
+      // Email stays inline: it has no attachment path.
+      const inlineMessages: Message[] = []
+      for (const msg of allMessages) {
+        if (msg.channelType === 'telegram') {
+          this.enqueueConversationMessage(msg)
+        } else {
+          inlineMessages.push(msg)
+        }
+      }
+      if (inlineMessages.length > 0) {
+        await this.handleMessages(inlineMessages)
+      }
     }
 
     // Deliver any pending cron task results

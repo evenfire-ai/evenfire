@@ -642,6 +642,109 @@ describe('ChannelReader inbound concurrency, auth ordering, retries & revocation
     expect(rpc.ingestChannelAttachment).toHaveBeenCalledTimes(3)
   })
 
+  it('T-M2-a · a slow Telegram download does not block another chat or cron delivery (R1-M2)', async () => {
+    function telegramMessage(
+      chatId: string,
+      sender: string,
+      messageId: string,
+      attachments?: ProviderAttachmentDescriptorV1[]
+    ): Message {
+      return {
+        channelType: 'telegram',
+        channelId: chatId,
+        sender,
+        content: `message ${messageId}`,
+        timestamp: new Date(),
+        messageId,
+        ...(attachments ? { attachments } : {}),
+        providerIdentity: {
+          medium: 'telegram',
+          providerUserId: sender,
+          providerChannelId: chatId,
+          providerEventId: `telegram:${chatId}:${messageId}`,
+        },
+      }
+    }
+    const albumDescriptor: ProviderAttachmentDescriptorV1 = {
+      providerAttachmentId: 'TG-FILE-A',
+      filename: 'scan.pdf',
+      declaredMediaType: 'application/pdf',
+      reportedSizeBytes: 16,
+      downloadRef: { provider: 'telegram', fileId: 'TG-FILE-A', kindHint: 'document' },
+    }
+    const messageA = telegramMessage('chat-A', '111', '501', [albumDescriptor])
+    const messageB = telegramMessage('chat-B', '222', '502')
+
+    let releaseA!: () => void
+    const gateA = new Promise<void>(resolve => {
+      releaseA = resolve
+    })
+    const adapter = makeStubAdapter('telegram', {
+      fetchMessages: vi.fn(async (channelId: string) => {
+        if (channelId === 'chat-A') return [messageA]
+        if (channelId === 'chat-B') return [messageB]
+        return []
+      }),
+      downloadAttachment: vi.fn(async d => {
+        await gateA
+        return {
+          ok: true as const,
+          bytes: Buffer.from(`bytes-${d.providerAttachmentId}`),
+          filename: d.filename,
+          declaredMediaType: d.declaredMediaType,
+        }
+      }),
+    })
+    const rpc = makeRpc()
+    const reader = new ChannelReader({
+      rpcClient: rpc,
+      notificationDeliveryClient: null,
+      adapters: new Map([['telegram', adapter]]),
+      channels: [
+        {
+          name: 'telegram-cc',
+          namespace: 'channels',
+          spec: {
+            hostRef: 'test-host',
+            telegram: [
+              { channelId: 'chat-A', chatType: 'private', userIds: ['111'] },
+              { channelId: 'chat-B', chatType: 'private', userIds: ['222'] },
+            ],
+          },
+        },
+      ],
+    })
+
+    let unboundedTimer: ReturnType<typeof setTimeout> | undefined
+    const outcome = await Promise.race([
+      reader.pollCycle().then(() => 'poll_resolved' as const),
+      new Promise<'still_pending_after_1s'>(resolve => {
+        unboundedTimer = setTimeout(() => resolve('still_pending_after_1s'), 1_000)
+      }),
+    ])
+    clearTimeout(unboundedTimer)
+
+    // The cycle finished while chat A's download is still held.
+    expect(outcome).toBe('poll_resolved')
+    expect(adapter.downloadAttachment).toHaveBeenCalledTimes(1)
+    expect(rpc.ingestChannelAttachment).not.toHaveBeenCalled()
+    // Witness: cron delivery of the same cycle ran.
+    expect(rpc.getCronResults).toHaveBeenCalledTimes(1)
+    // Chat B was answered without waiting for chat A.
+    await vi.waitFor(() => expect(rpc.sendMessage).toHaveBeenCalledTimes(1))
+    expect((vi.mocked(rpc.sendMessage).mock.calls[0] as unknown as [Message])[0].channelId).toBe(
+      'chat-B'
+    )
+
+    releaseA()
+    await reader.flushConversationQueues()
+    expect(rpc.ingestChannelAttachment).toHaveBeenCalledTimes(1)
+    expect(rpc.sendMessage).toHaveBeenCalledTimes(2)
+    expect((vi.mocked(rpc.sendMessage).mock.calls[1] as unknown as [Message])[0].channelId).toBe(
+      'chat-A'
+    )
+  })
+
   it('S33 · enforces_max_count_and_surfaces_partial_ingest_errors', async () => {
     const adapter = makeStubAdapter('slack', {
       downloadAttachment: vi.fn(async d => {
