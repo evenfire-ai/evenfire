@@ -492,6 +492,44 @@ describe('ChannelReader inbound concurrency, auth ordering, retries & revocation
     })
   })
 
+  it('T-M4-a caller · an ingest_timeout is forwarded as a per-file error, not an abort (R1-M4, R312)', async () => {
+    const adapter = makeStubAdapter('slack')
+    const rpc = makeRpc({
+      ingestChannelAttachment: vi.fn(async () => ({
+        ok: false as const,
+        error: {
+          code: 'ingest_timeout',
+          message: 'The assistant host did not accept the attachment in time.',
+          retryable: true,
+        },
+      })),
+    })
+    const reader = new ChannelReader({
+      rpcClient: rpc,
+      notificationDeliveryClient: null,
+      adapters: new Map([['slack', adapter]]),
+    })
+
+    await reader.handleMessages([slackAttachmentMessage('U1', 'F1')])
+
+    expect(rpc.ingestChannelAttachment).toHaveBeenCalledTimes(1)
+    // The caption is dispatched with the per-file error.
+    expect(rpc.sendMessage).toHaveBeenCalledTimes(1)
+    const dispatched = (vi.mocked(rpc.sendMessage).mock.calls[0] as unknown as [Message])[0]
+    expect(dispatched.attachmentIngestErrors).toEqual([
+      {
+        filename: 'F1.pdf',
+        code: 'ingest_timeout',
+        message: 'The assistant host did not accept the attachment in time.',
+      },
+    ])
+    // Not handled like host_draining / host_attachment_ingest_unsupported.
+    const replies = vi.mocked(adapter.sendMessage).mock.calls.map(call => String(call[1]))
+    expect(replies.some(text => text.includes('restarting') || text.includes('upgrading'))).toBe(
+      false
+    )
+  })
+
   function slackAttachmentMessage(sender: string, fileId: string): Message {
     return {
       channelType: 'slack',
@@ -1315,6 +1353,57 @@ describe('ChannelReader inbound concurrency, auth ordering, retries & revocation
       expect(wedgedAdapter.disconnect).toHaveBeenCalledTimes(1)
       vi.useRealTimers()
     } finally {
+      config.devMode = savedDevMode
+    }
+  })
+
+  it('T-M4-b restart variant · restart() warns timed_out when a queue job is stuck (R1-M4, R314)', async () => {
+    const savedDevMode = config.devMode
+    config.devMode = false
+    vi.useFakeTimers()
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    try {
+      const adapter = makeStubAdapter('slack')
+      const authorize = vi.fn(() => new Promise<{ authorized: boolean }>(() => undefined))
+      const reader = new ChannelReader({
+        rpcClient: makeRpc({ authorizeProviderMessage: authorize }),
+        notificationDeliveryClient: null,
+        adapters: new Map([['slack', adapter]]),
+      })
+      ;(reader as unknown as { watcher: { getChannels: () => unknown[] } }).watcher = {
+        getChannels: vi.fn(() => []),
+      }
+      expect(
+        await reader.handleSlackHandoff({
+          kind: 'slack.message',
+          content: 'stuck work',
+          providerUserId: 'U1',
+          providerWorkspaceId: 'T1',
+          providerChannelId: 'C1',
+          providerEventId: 'slack:T1:C1:EvRestartWarn',
+          providerMessageTs: '1700.3',
+          eventKind: 'event_callback',
+          slackEventType: 'message',
+          providerTarget: PROVIDER_TARGET,
+        })
+      ).toEqual({ ok: true })
+      await vi.waitFor(() => expect(authorize).toHaveBeenCalledTimes(1))
+
+      const restart = reader.restart()
+      await vi.advanceTimersByTimeAsync(RESTART_QUEUE_DRAIN_TIMEOUT_MS)
+      await restart
+
+      expect(adapter.disconnect).toHaveBeenCalledTimes(1)
+      expect(
+        warn.mock.calls.some(
+          call =>
+            typeof call[0] === 'string' &&
+            call[0].includes('timed_out') &&
+            call[0].includes('1 queue(s)')
+        )
+      ).toBe(true)
+    } finally {
+      vi.useRealTimers()
       config.devMode = savedDevMode
     }
   })
