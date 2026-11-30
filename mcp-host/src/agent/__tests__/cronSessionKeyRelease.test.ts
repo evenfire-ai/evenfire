@@ -156,7 +156,6 @@ describe('M8-T2 · Teams-thread cron origin releases its session after a connect
     expect(pending).toMatchObject({ reason: 'connect_required', mcpServerName: 'monday' })
     // Liveness witness: the processor suspended key K, the key the job is queued under.
     const sessionKey = suspendedKeys[0]!
-    expect(sessionKey).toBe(CANONICAL_KEY)
     expect([...suspended()]).toEqual([sessionKey])
     expect(callTool).toHaveBeenCalledTimes(1)
 
@@ -165,17 +164,20 @@ describe('M8-T2 · Teams-thread cron origin releases its session after a connect
     expect(decision).toEqual({ success: true })
     await waitFor(() => lifecycle.getStatus(first.id) === 'completed', 'the first fire to complete')
     expect(callTool).toHaveBeenCalledTimes(2)
-    await waitFor(() => suspended().size === 0, 'the session to be released')
-    expect(suspended().size).toBe(0)
+    // Release ran (the first fire completed), and it released key K.
+    await expect.poll(() => [...suspended()], { timeout: 2000 }).toEqual([])
 
     // Second fire of the same job runs under the same key.
     const second = scheduler.triggerJob(job!.id)!
-    await waitFor(() => started.has(second.id), 'the second fire to be dispatched')
-    expect(started.get(second.id)).toEqual({ sessionKey, status: 'processing' })
+    await expect
+      .poll(() => started.get(second.id), { timeout: 2000 })
+      .toEqual({ sessionKey, status: 'processing' })
     await waitFor(
       () => lifecycle.getStatus(second.id) === 'completed',
       'the second fire to complete'
     )
     expect(callTool).toHaveBeenCalledTimes(3)
+    // K is the canonical key of the origin (the Teams `messageid=` suffix stripped).
+    expect(sessionKey).toBe(CANONICAL_KEY)
   })
 })
