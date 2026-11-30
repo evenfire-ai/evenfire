@@ -302,7 +302,9 @@ describe('evaluateDerivedFileReads (file_read rules over another tool’s reads)
     expect(
       decisionOf(allowWith({ type: 'json', pointer: '/offset', op: 'exists' }), wholeWorkspace)
     ).toBe('ask')
-    // The whole arguments, or a part of the path, are not proven for every path.
+    // Pointers '' and '/path/0' are treated as unproven. For `exists` on ''
+    // that is stricter than needed (it holds for every file_read {path}); it
+    // fails closed. '/path/0' never resolves inside a path string.
     for (const pointer of ['', '/path/0']) {
       expect(
         decisionOf(allowWith({ type: 'json', pointer, op: 'exists' }), wholeWorkspace),
