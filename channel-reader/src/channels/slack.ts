@@ -1,7 +1,7 @@
 /**
  * Slack channel adapter using @slack/web-api.
  */
-import { WebClient } from '@slack/web-api'
+import { ErrorCode as SlackErrorCode, WebClient } from '@slack/web-api'
 import { config } from '../config'
 import { RPCClient } from '../rpcClient'
 import {
@@ -31,6 +31,10 @@ const SLACK_CHANNEL_NAME_CACHE_MAX = 1000
 const SLACK_USER_CACHE_MAX = 5000
 const SLACK_DOWNLOAD_TIMEOUT_MS = 30_000
 const SLACK_MAX_REDIRECTS = 3
+
+type SlackHydrationResult = Awaited<
+  ReturnType<NonNullable<ChannelAdapter['hydrateMessageAttachments']>>
+>
 
 export function isAllowedSlackDownloadHost(url: URL): boolean {
   if (url.protocol !== 'https:' || url.username || url.password) return false
@@ -232,6 +236,13 @@ export class SlackAdapter implements ChannelAdapter {
   readonly channelType = 'slack' as const
 
   private client: WebClient | null = null
+  /**
+   * Fail-fast client used only for `app_mention` file hydration: a rate limit
+   * rejects at once instead of sleeping on `Retry-After` and retrying, so one
+   * conversation queue never waits out the SDK's retry window (R1-M1).
+   * Replies keep the default `client`.
+   */
+  private hydrationClient: WebClient | null = null
   private botToken: string | null = null
   private lastTimestamps: Map<string, string> = new Map()
   private userCache: Map<string, string> = new Map()
@@ -254,6 +265,7 @@ export class SlackAdapter implements ChannelAdapter {
 
   private resetConnectionState(): void {
     this.client = null
+    this.hydrationClient = null
     this.botToken = null
     this.botUserId = null
     this.teamId = null
@@ -298,6 +310,10 @@ export class SlackAdapter implements ChannelAdapter {
 
     this.defaultProviderTarget = credentials?.providerTarget ?? null
     this.client = new WebClient(token)
+    this.hydrationClient = new WebClient(token, {
+      rejectRateLimitedCalls: true,
+      retryConfig: { retries: 0 },
+    })
     this.botToken = token
 
     try {
@@ -308,6 +324,7 @@ export class SlackAdapter implements ChannelAdapter {
     } catch (error) {
       console.error('[Slack] Failed to connect:', error)
       this.client = null
+      this.hydrationClient = null
       this.botToken = null
       this.botUserId = null
       this.teamId = null
@@ -865,15 +882,17 @@ export class SlackAdapter implements ChannelAdapter {
    * without embedded attachments. Uses `conversations.replies` (limit 10,
    * matching `m.ts === messageTs`) when `threadTs` is present, or
    * `conversations.history` (limit 1) for top-level messages (R9/R56).
+   * Calls go through the fail-fast `hydrationClient`; a failed call returns
+   * `ok: false` with the Slack error logged once, never an empty list (R1-M1).
    */
   async hydrateMessageAttachments(params: {
     channelId: string
     messageTs: string
     threadTs?: string | null
-  }): Promise<ProviderAttachmentDescriptorV1[]> {
-    const client = this.client
+  }): Promise<SlackHydrationResult> {
+    const client = this.hydrationClient
     if (!client || !params.channelId?.trim() || !params.messageTs?.trim()) {
-      return []
+      return { ok: true, attachments: [] }
     }
     const channel = params.channelId.trim()
     const messageTs = params.messageTs.trim()
@@ -892,7 +911,7 @@ export class SlackAdapter implements ChannelAdapter {
         const matched = (response.messages || []).find(
           item => (item as Record<string, unknown>).ts === messageTs
         ) as Record<string, unknown> | undefined
-        return extractSlackFileDescriptors(matched?.files)
+        return { ok: true, attachments: extractSlackFileDescriptors(matched?.files) }
       }
 
       const response = await client.conversations.history({
@@ -905,14 +924,24 @@ export class SlackAdapter implements ChannelAdapter {
       const matched = (response.messages || []).find(
         item => (item as Record<string, unknown>).ts === messageTs
       ) as Record<string, unknown> | undefined
-      return extractSlackFileDescriptors(matched?.files)
+      return { ok: true, attachments: extractSlackFileDescriptors(matched?.files) }
     } catch (error) {
+      const slackCode =
+        error && typeof error === 'object' && typeof (error as { code?: unknown }).code === 'string'
+          ? (error as { code: string }).code
+          : 'unknown'
+      const message = error instanceof Error ? error.message : String(error)
       console.warn(
-        `[Slack] Failed to hydrate message attachments for ${channel}:${messageTs}: ${
-          error instanceof Error ? error.message : String(error)
-        }`
+        `[Slack] Failed to hydrate message attachments for ${channel}:${messageTs} (${slackCode}): ${message}`
       )
-      return []
+      return {
+        ok: false,
+        code:
+          slackCode === SlackErrorCode.RateLimitedError
+            ? 'slack_hydration_rate_limited'
+            : 'slack_hydration_failed',
+        message,
+      }
     }
   }
 

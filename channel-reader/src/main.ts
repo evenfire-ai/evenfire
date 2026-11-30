@@ -1952,14 +1952,20 @@ export class ChannelReader {
           (!runtimeMsg.attachments || runtimeMsg.attachments.length === 0) &&
           slackEventType === 'app_mention' &&
           Boolean(adapter?.hydrateMessageAttachments)
+        // A failed hydration (rate limit or Slack error) keeps the text but must
+        // not record the permanent dedupe key: the sibling `message(file_share)`
+        // for the same `ts` then runs with its files (R1-M1, owner decision D7).
+        let hydrationFailed = false
         if (shouldHydrateSlackAttachments && adapter?.hydrateMessageAttachments) {
           const hydrated = await adapter.hydrateMessageAttachments({
             channelId: msg.channelId,
             messageTs: msg.messageId,
             threadTs: msg.slackThreadTs ?? null,
           })
-          if (hydrated.length > 0) {
-            runtimeMsg = { ...runtimeMsg, attachments: hydrated }
+          if (!hydrated.ok) {
+            hydrationFailed = true
+          } else if (hydrated.attachments.length > 0) {
+            runtimeMsg = { ...runtimeMsg, attachments: hydrated.attachments }
           }
         }
 
@@ -1976,7 +1982,7 @@ export class ChannelReader {
         )
         const totalAttachmentCount = descriptors.length + attachmentIngestErrors.length
         if (totalAttachmentCount > maxCount) {
-          if (providerEventKey) {
+          if (providerEventKey && !hydrationFailed) {
             this.processedProviderEvents.set(providerEventKey, { seenAt: Date.now() })
           }
           await this.sendReply(
@@ -2196,7 +2202,7 @@ export class ChannelReader {
           }
         }
 
-        if (providerEventKey && !suppressPermanentDedupe) {
+        if (providerEventKey && !suppressPermanentDedupe && !hydrationFailed) {
           this.processedProviderEvents.set(providerEventKey, { seenAt: Date.now() })
         }
       } finally {
