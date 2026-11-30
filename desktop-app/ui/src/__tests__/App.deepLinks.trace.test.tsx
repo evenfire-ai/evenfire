@@ -324,7 +324,7 @@ const ALL_CHANNELS_ZERO = {
 }
 
 describe('App deep-link scenario oracle', () => {
-  // --- Montaje y listeners -------------------------------------------------
+  // --- Mount and listeners -------------------------------------------------
 
   scenario('S-M1', {}, async h => {
     const at = (prefix: string) => h.indexOf(prefix)
@@ -383,7 +383,7 @@ describe('App deep-link scenario oracle', () => {
     expect(subscribe).toBeGreaterThan(clear)
   })
 
-  // --- Identidad, barrera y purga -------------------------------------------
+  // --- Identity, barrier and purge ------------------------------------------
 
   async function retainedConfirmation(
     h: TraceHarness,
@@ -702,7 +702,7 @@ describe('App deep-link scenario oracle', () => {
     expect(h.entries('vm.activateGfsResourceNavigation [')[0]).toContain(`"id":${link.id}`)
   })
 
-  // --- Diálogo GFS y gating L1 ------------------------------------------------
+  // --- GFS dialog and L1 gating -----------------------------------------------
 
   scenario('S-D1', { apps: READY_APPS }, async h => {
     await h.produceApp({ appName: 'app', teamId: 'team-a' })
@@ -804,7 +804,7 @@ describe('App deep-link scenario oracle', () => {
     expect(gfsDialogs(h)).toBe(1)
   })
 
-  // --- Confirmar, descartar y activar ----------------------------------------
+  // --- Confirm, dismiss and activate -----------------------------------------
 
   scenario('S-C1', {}, async h => {
     const link = await linkWithDialog(h)
@@ -953,7 +953,7 @@ describe('App deep-link scenario oracle', () => {
     expect(capture).toBeGreaterThan(ack)
   })
 
-  // --- Replay de invalidación -------------------------------------------------
+  // --- Invalidation replay ----------------------------------------------------
 
   async function signedOutInvalidation(h: TraceHarness) {
     h.gate('auth.getSessionState')
@@ -1253,7 +1253,7 @@ describe('App deep-link scenario oracle', () => {
     expect(await dismissAllGfs(h)).toEqual([11])
   })
 
-  // --- Reloj ---------------------------------------------------------------
+  // --- Clock ---------------------------------------------------------------
 
   scenario(
     'S-T1',
