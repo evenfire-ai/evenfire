@@ -33,7 +33,7 @@ export interface GfsDeepLinkInboxOptions {
    * same points as before the extraction. These are render-snapshot values, not live ones.
    * The subscription effect's cleanup cancels a stale run when a dependency changes; the purge
    * effect has no cleanup, so a stale purge run is discarded only by the generation compare
-   * after each await. Anything else that must be current after an await is read from a ref.
+   * after each await.
    */
   vm: Pick<AppController, 'authenticatedPrincipalIdentity' | 'pushToast'>
   refs: GfsDeepLinkRefs
