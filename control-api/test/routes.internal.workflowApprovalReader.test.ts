@@ -328,8 +328,8 @@ describe('Slack target proxy routes', () => {
   let app: ReturnType<typeof createApp>
   let gateway: MockGateway
   let targetId: string
-  // verify-signature reads the target bot's identity from Slack auth.test.
-  // Tests that stub `fetch` never reach this fake.
+  // verify-signature with `botIdentity: 'required'` reads the target bot's
+  // identity from Slack auth.test. Tests that stub `fetch` never reach this fake.
   let slackApi: FakeSlackAuthTest
   let previousSlackApiRoot: string
 
@@ -365,6 +365,7 @@ describe('Slack target proxy routes', () => {
         rawBodyBase64: rawBody.toString('base64'),
         signature: slackSignature('signing-secret', timestamp, rawBody),
         timestamp,
+        botIdentity: 'required',
       }
     )
 
@@ -399,6 +400,7 @@ describe('Slack target proxy routes', () => {
         rawBodyBase64: rawBody.toString('base64'),
         signature: slackSignature('signing-secret', timestamp, rawBody),
         timestamp,
+        botIdentity: 'required',
       }
     )
 
