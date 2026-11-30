@@ -13,6 +13,7 @@ import { WorkflowBrokerRequestError } from '../core/tools/workflowBrokerClient'
 import { runMigrations } from '../db/migrate'
 import { createDispatcher, dispatch } from '../db/worker/dispatcher'
 import type {
+  ChannelAttachmentInventoryRow,
   InsertChannelAttachmentResult,
   RetainedChannelAttachmentRow,
 } from '../db/worker/protocol'
@@ -114,6 +115,12 @@ describe('X4 — POST /v1/runtime/channel-attachments/ingest & handleMessageRout
         blocks: (100n * 1024n * 1024n * 1024n) / 4096n,
         bavail: (50n * 1024n * 1024n * 1024n) / 4096n,
       }),
+    })
+    await store.initialize({
+      listChannelAttachmentInventory: () =>
+        dispatch({ kind: 'list_channel_attachment_inventory' }, deps) as Promise<
+          ChannelAttachmentInventoryRow[]
+        >,
     })
     tracker = new ChannelAttachmentIngestTracker()
     fenced = false
@@ -840,6 +847,7 @@ describe('X4 — POST /v1/runtime/channel-attachments/ingest & handleMessageRout
           bavail: (50n * 1024n * 1024n * 1024n) / 4096n,
         }),
       })
+      await tightStore.initialize({ listChannelAttachmentInventory: async () => [] })
       let failDbInsert = false
       let mode: 'sqlite' | 'memory' = 'sqlite'
       const localDeps = createDispatcher(db)

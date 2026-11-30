@@ -18,7 +18,10 @@ import { SessionSearchTool } from '../core/tools/sessionSearch'
 import { SpilloverReadTool } from '../core/tools/spilloverRead'
 import { WorkflowBrokerRequestError } from '../core/tools/workflowBrokerClient'
 import { type ChatMessage, ConversationState, FinishReason } from '../core/types'
-import { ChannelAttachmentStore } from '../internalTools/channelAttachmentStore'
+import {
+  ChannelAttachmentStore,
+  prepareChannelAttachmentStoreAtBoot,
+} from '../internalTools/channelAttachmentStore'
 import { TaskLifecycle } from '../lifecycle/taskLifecycle'
 import { PromptCache } from '../llm/promptCache'
 import { mainRpcTestSeams } from '../main'
@@ -98,6 +101,9 @@ describe('Channel attachment & identity isolation (S68, S72, S77, S78, S82, S88)
       hostWorkspaceRoot: opts.tmpDir,
       sessionStoreMode: 'sqlite',
       statfsFn: HEALTHY_STATFS,
+    })
+    void prepareChannelAttachmentStoreAtBoot(attachmentStore, {
+      listChannelAttachmentInventory: () => storeHandle.store.listChannelAttachmentInventory!(),
     })
     const spilloverStorage = new SpilloverStorage({
       workspacePath: opts.tmpDir,

@@ -78,6 +78,7 @@ import {
 import {
   ChannelAttachmentStore,
   ChannelAttachmentStoreError,
+  prepareChannelAttachmentStoreAtBoot,
 } from './internalTools/channelAttachmentStore'
 import { createGfscClient, inspectGfsToolScopes } from './internalTools/gfsClient'
 import { GfsDownloadStore } from './internalTools/gfsDownloadStore'
@@ -2182,8 +2183,10 @@ async function initializeAgent(): Promise<void> {
   conversationStoreHandle = await initializeConversationStore()
 
   // Issue #1640 (X3/X4) — Construct Host-owned PVC channel attachment store,
-  // clean up orphan `.partial` files from any previous crash, and schedule
-  // periodic expiry sweeps. Fails closed in `memory` sessionStoreMode.
+  // initialize it from the attachment inventory (X704: quota totals and blob
+  // owners, orphan `.bin` removal), clean up orphan `.partial` files from any
+  // previous crash, and schedule periodic expiry sweeps. Fails closed in
+  // `memory` sessionStoreMode.
   const attachmentWorkspaceRoot =
     memoryCfg?.workspacePath ?? config.memory.workspacePath ?? config.nativeTool.workspacePath
   channelAttachmentStore = new ChannelAttachmentStore({
@@ -2196,12 +2199,12 @@ async function initializeAgent(): Promise<void> {
   if (channelAttachmentStore.isAvailable() && conversationStoreHandle) {
     const activeAttachmentStore = channelAttachmentStore
     const activeConversationStore = conversationStoreHandle.store
-    await activeAttachmentStore.cleanupOrphanPartials().catch(err => {
-      logger.warn(
-        { err },
-        '[Main] Channel attachment boot orphan-partial cleanup failed (non-fatal):'
-      )
-    })
+    if (activeConversationStore.listChannelAttachmentInventory) {
+      await prepareChannelAttachmentStoreAtBoot(activeAttachmentStore, {
+        listChannelAttachmentInventory:
+          activeConversationStore.listChannelAttachmentInventory.bind(activeConversationStore),
+      })
+    }
     if (activeConversationStore.sweepExpiredChannelAttachments) {
       const sweeper = {
         sweepExpiredChannelAttachments:
