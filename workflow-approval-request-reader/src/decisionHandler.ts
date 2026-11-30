@@ -605,6 +605,19 @@ function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 }
 
+/**
+ * The one Slack bot-mention pattern (`<@ID>` or `<@ID|label>`). The server's mention gate
+ * and the content strip both build on it, so a mention the gate accepts is the mention the
+ * strip removes.
+ */
+export function slackBotMentionPattern(botUserId: string): string {
+  return `<@${escapeRegExp(botUserId)}(?:\\|[^>]*)?>`
+}
+
+export function slackTextMentionsBot(text: string, botUserId: string): boolean {
+  return new RegExp(slackBotMentionPattern(botUserId), 'i').test(text)
+}
+
 function slackPayloadAuthorizedBotUserId(payload: unknown): string | null {
   const body = asRecord(payload)
   const teamId = asString(body.team_id) || asString(slackEvent(payload).team)
@@ -630,7 +643,7 @@ function stripLeadingSlackMention(text: string): string {
 
 function stripSlackBotMention(text: string, botUserId: string): string {
   return text
-    .replace(new RegExp(`<@${escapeRegExp(botUserId)}(?:\\|[^>]*)?>`, 'gi'), ' ')
+    .replace(new RegExp(slackBotMentionPattern(botUserId), 'gi'), ' ')
     .replace(/[ \t]{2,}/g, ' ')
     .replace(/^[ \t]+|[ \t]+$/gm, '')
     .trim()
