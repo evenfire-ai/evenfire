@@ -690,6 +690,91 @@ describe('inbound attachments webhook normalization & handoff (X7 / X8)', () => 
     }
   })
 
+  it('preserves_indentation_and_inner_whitespace_when_stripping_slack_bot_mention_R1_H1', async () => {
+    verifySlackTargetSignature.mockResolvedValue({
+      ok: true,
+      hostRef: 'host-1',
+      communicationChannelRef: 'channels/slack-app',
+      providerWorkspaceId: 'T123',
+      replyInThreads: false,
+      replyOnlyWhenMentioned: true,
+      channelName: 'slack-app',
+      channelNamespace: 'channels',
+    })
+    const handoff = await startHandoffReceiver()
+    const server = createServer(makeConfig(handoff.urlTemplate))
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+
+    function slackEvent(eventId: string, type: string, text: string, ts: string): string {
+      return JSON.stringify({
+        type: 'event_callback',
+        team_id: 'T123',
+        event_id: eventId,
+        authorizations: [{ team_id: 'T123', user_id: 'UBOTID', is_bot: true }],
+        event: { type, user: 'U123', channel: 'C123', text, ts },
+      })
+    }
+
+    try {
+      // Case A: app_mention with a code block (indentation and an inner double space).
+      const caseA = await postWebhook(
+        server,
+        'slack',
+        SLACK_TARGET_ID,
+        slackEvent(
+          'Ev-r1h1-a',
+          'app_mention',
+          '<@UBOTID> fix this:\n```\ndef f(x):\n    if x:\n        return  1\n```',
+          '1710000960.000001'
+        ),
+        SLACK_HEADERS
+      )
+      expect(caseA).toEqual({ status: 200, body: { ok: true } })
+      await waitForCount(handoff.received, 1)
+
+      // Case B: channel message with an accepted mention (replyOnlyWhenMentioned: true).
+      const caseB = await postWebhook(
+        server,
+        'slack',
+        SLACK_TARGET_ID,
+        slackEvent(
+          'Ev-r1h1-b',
+          'message',
+          'build this <@UBOTID> please:\nall:\n\tgo build  ./...\n',
+          '1710000960.000002'
+        ),
+        SLACK_HEADERS
+      )
+      expect(caseB).toEqual({ status: 200, body: { ok: true } })
+      await waitForCount(handoff.received, 2)
+
+      // Case C: a mention alone on a middle line leaves that line empty, neighbours untouched.
+      const caseC = await postWebhook(
+        server,
+        'slack',
+        SLACK_TARGET_ID,
+        slackEvent('Ev-r1h1-c', 'app_mention', 'see table\n<@UBOTID>\n| a  | b |', '1710000960.000003'),
+        SLACK_HEADERS
+      )
+      expect(caseC).toEqual({ status: 200, body: { ok: true } })
+      await waitForCount(handoff.received, 3)
+
+      expect(handoff.received).toHaveLength(3)
+      // One assertion over the three cases, so a regression reports every case it breaks.
+      const contentByTs = Object.fromEntries(
+        handoff.received.map(r => [String(r.body.providerMessageTs), r.body.content])
+      )
+      expect(contentByTs).toEqual({
+        '1710000960.000001': 'fix this:\n```\ndef f(x):\n    if x:\n        return  1\n```',
+        '1710000960.000002': 'build this please:\nall:\n\tgo build  ./...',
+        '1710000960.000003': 'see table\n\n| a  | b |',
+      })
+    } finally {
+      await new Promise<void>(resolve => server.close(() => resolve()))
+      await handoff.close()
+    }
+  })
+
   it('keys_slack_webhook_dedupe_on_event_id_so_app_mention_and_file_share_do_not_suppress_each_other', async () => {
     verifySlackTargetSignature.mockResolvedValue({
       ok: true,
