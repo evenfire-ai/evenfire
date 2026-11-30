@@ -1378,3 +1378,109 @@ describe('R1-M1 · fail-fast Slack hydration keeps the sibling file_share', () =
     expect(rpc.sendMessage).toHaveBeenCalledTimes(1)
   })
 })
+
+describe('R1-L7 · an invalid handoff descriptor becomes a per-file error', () => {
+  const validDescriptor = (bytes: number): ProviderAttachmentDescriptorV1 => ({
+    providerAttachmentId: 'F_L7_VALID',
+    filename: 'valid.pdf',
+    declaredMediaType: 'application/pdf',
+    reportedSizeBytes: bytes,
+    downloadRef: {
+      provider: 'slack',
+      fileId: 'F_L7_VALID',
+      urlPrivateDownload: 'https://files.slack.com/files-pri/T123-F_L7_VALID/valid.pdf',
+    },
+  })
+
+  function handoffWith(invalidEntry: unknown, bytes: number): SlackMessageHandoff {
+    return {
+      kind: 'slack.attachment-message.v1',
+      content: 'read these',
+      providerUserId: 'U123',
+      providerWorkspaceId: 'T123',
+      providerChannelId: 'C123',
+      providerEventId: 'slack:T123:C123:EvL7',
+      providerMessageTs: '1700040001.000100',
+      threadTs: null,
+      responseThreadTs: null,
+      eventKind: 'event_callback',
+      slackEventType: 'message',
+      // The handoff body is JSON from WARR, so an entry can break the declared type.
+      attachments: [validDescriptor(bytes), invalidEntry as ProviderAttachmentDescriptorV1],
+      providerTarget: PROVIDER_TARGET,
+    }
+  }
+
+  async function runHandoff(invalidEntry: unknown) {
+    const adapter = new SlackAdapter(null)
+    await adapter.connect({ slackBotToken: SLACK_TOKEN })
+    const pdfBytes = Buffer.from('%PDF-1.7 valid sibling')
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => new Response(new Uint8Array(pdfBytes), { status: 200 }))
+    )
+    const rpc = makeRpc()
+    const reader = new ChannelReader({
+      rpcClient: rpc,
+      notificationDeliveryClient: null,
+      adapters: new Map([['slack', adapter]]),
+    })
+    expect(await reader.handleSlackHandoff(handoffWith(invalidEntry, pdfBytes.byteLength))).toEqual(
+      { ok: true }
+    )
+    await reader.flushConversationQueues()
+    return rpc
+  }
+
+  it('T-L7-a · a descriptor without downloadRef is reported and the valid file and text still go through', async () => {
+    const rpc = await runHandoff({
+      providerAttachmentId: 'F_L7_BROKEN',
+      filename: 'broken.pdf',
+      declaredMediaType: 'application/pdf',
+      reportedSizeBytes: 10,
+    })
+
+    expect(rpc.ingestChannelAttachment).toHaveBeenCalledTimes(1)
+    expect(vi.mocked(rpc.ingestChannelAttachment).mock.calls[0]?.[0].providerAttachmentId).toBe(
+      'F_L7_VALID'
+    )
+    expect(rpc.sendMessage).toHaveBeenCalledTimes(1)
+    const sentMsg = (vi.mocked(rpc.sendMessage).mock.calls[0] as unknown as [Message])[0]
+    expect(sentMsg.content).toBe('read these')
+    expect(sentMsg.channelAttachmentIds).toEqual(['att-F_L7_VALID'])
+    expect(sentMsg.attachmentIngestErrors).toEqual([
+      {
+        filename: 'broken.pdf',
+        code: 'invalid_attachment_descriptor',
+        message: 'The attachment could not be read from the provider event.',
+      },
+    ])
+  })
+
+  it('T-L7-b · a descriptor whose downloadRef names another provider is rejected at the boundary', async () => {
+    const rpc = await runHandoff({
+      providerAttachmentId: 'F_L7_TEAMS',
+      filename: 'other.pdf',
+      declaredMediaType: 'application/pdf',
+      reportedSizeBytes: 10,
+      downloadRef: {
+        provider: 'teams',
+        mode: 'inline_content',
+        contentUrl: 'https://example.com/other.pdf',
+        serviceUrl: 'https://smba.trafficmanager.net/amer/',
+      },
+    })
+
+    expect(rpc.ingestChannelAttachment).toHaveBeenCalledTimes(1)
+    expect(rpc.sendMessage).toHaveBeenCalledTimes(1)
+    const sentMsg = (vi.mocked(rpc.sendMessage).mock.calls[0] as unknown as [Message])[0]
+    expect(sentMsg.channelAttachmentIds).toEqual(['att-F_L7_VALID'])
+    expect(sentMsg.attachmentIngestErrors).toEqual([
+      {
+        filename: 'other.pdf',
+        code: 'invalid_attachment_descriptor',
+        message: 'The attachment could not be read from the provider event.',
+      },
+    ])
+  })
+})

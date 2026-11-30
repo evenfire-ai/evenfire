@@ -37,6 +37,7 @@ import {
   CommunicationChannelSpec,
   Message,
   ProgressStep,
+  type ProviderAttachmentDescriptorV1,
   ProviderTargetIdentity,
   SendMessageOptions,
   TelegramProviderChatType,
@@ -233,6 +234,65 @@ class TransferSlots {
     }
     this.available += 1
   }
+}
+
+/**
+ * Whether a handoff attachment is a complete descriptor for `provider` (R1-L7).
+ * The adapters read `downloadRef.provider` without a check, so an entry that
+ * fails here would otherwise throw and lose the whole message.
+ */
+function isProviderAttachmentDescriptorV1(
+  value: unknown,
+  provider: 'slack' | 'teams'
+): value is ProviderAttachmentDescriptorV1 {
+  if (typeof value !== 'object' || value === null) return false
+  const entry = value as Record<string, unknown>
+  const isStringOrNull = (field: unknown): boolean => field === null || typeof field === 'string'
+  const size = entry.reportedSizeBytes
+  const downloadRef = entry.downloadRef
+  return (
+    typeof entry.providerAttachmentId === 'string' &&
+    entry.providerAttachmentId.length > 0 &&
+    isStringOrNull(entry.filename) &&
+    isStringOrNull(entry.declaredMediaType) &&
+    (size === null || (typeof size === 'number' && Number.isFinite(size) && size >= 0)) &&
+    typeof downloadRef === 'object' &&
+    downloadRef !== null &&
+    (downloadRef as { provider?: unknown }).provider === provider
+  )
+}
+
+/**
+ * Splits a handoff's attachments into valid descriptors and one per-file
+ * `invalid_attachment_descriptor` error for each invalid entry, so the text and
+ * the valid files still go through (R1-L7).
+ */
+function partitionHandoffAttachments(
+  attachments: unknown,
+  provider: 'slack' | 'teams'
+): { descriptors: ProviderAttachmentDescriptorV1[]; errors: ChannelAttachmentIngestError[] } {
+  const descriptors: ProviderAttachmentDescriptorV1[] = []
+  const errors: ChannelAttachmentIngestError[] = []
+  if (!Array.isArray(attachments)) return { descriptors, errors }
+  for (const entry of attachments as unknown[]) {
+    if (isProviderAttachmentDescriptorV1(entry, provider)) {
+      descriptors.push(entry)
+      continue
+    }
+    const filename =
+      typeof entry === 'object' &&
+      entry !== null &&
+      typeof (entry as { filename?: unknown }).filename === 'string'
+        ? (entry as { filename: string }).filename
+        : null
+    console.warn(`[Main] Dropping an invalid ${provider} handoff attachment descriptor`)
+    errors.push({
+      filename,
+      code: 'invalid_attachment_descriptor',
+      message: 'The attachment could not be read from the provider event.',
+    })
+  }
+  return { descriptors, errors }
 }
 
 type ToolApprovalDecision = '/approve' | '/approve always' | '/deny'
@@ -1118,12 +1178,16 @@ export class ChannelReader {
 
   private slackMessageFromHandoff(handoff: SlackMessageHandoff): Message | null {
     const providerTarget = handoff.providerTarget
-    const attachments = Array.isArray(handoff.attachments) ? handoff.attachments : []
-    const handoffErrors = Array.isArray(handoff.attachmentIngestErrors)
-      ? handoff.attachmentIngestErrors
-      : Array.isArray(handoff.rawData?.attachmentIngestErrors)
-        ? (handoff.rawData?.attachmentIngestErrors as ChannelAttachmentIngestError[])
-        : []
+    const { descriptors: attachments, errors: invalidDescriptorErrors } =
+      partitionHandoffAttachments(handoff.attachments, 'slack')
+    const handoffErrors = [
+      ...(Array.isArray(handoff.attachmentIngestErrors)
+        ? handoff.attachmentIngestErrors
+        : Array.isArray(handoff.rawData?.attachmentIngestErrors)
+          ? (handoff.rawData?.attachmentIngestErrors as ChannelAttachmentIngestError[])
+          : []),
+      ...invalidDescriptorErrors,
+    ]
     const eventKind: 'event_callback' | 'block_actions' =
       handoff.eventKind ??
       (parseToolApprovalAction(handoff.content || '') || handoff.workflowRunId
@@ -1198,12 +1262,16 @@ export class ChannelReader {
 
   private teamsMessageFromHandoff(handoff: TeamsMessageHandoff): Message | null {
     const providerTarget = handoff.providerTarget
-    const attachments = Array.isArray(handoff.attachments) ? handoff.attachments : []
-    const handoffErrors = Array.isArray(handoff.attachmentIngestErrors)
-      ? handoff.attachmentIngestErrors
-      : Array.isArray(handoff.rawData?.attachmentIngestErrors)
-        ? (handoff.rawData?.attachmentIngestErrors as ChannelAttachmentIngestError[])
-        : []
+    const { descriptors: attachments, errors: invalidDescriptorErrors } =
+      partitionHandoffAttachments(handoff.attachments, 'teams')
+    const handoffErrors = [
+      ...(Array.isArray(handoff.attachmentIngestErrors)
+        ? handoff.attachmentIngestErrors
+        : Array.isArray(handoff.rawData?.attachmentIngestErrors)
+          ? (handoff.rawData?.attachmentIngestErrors as ChannelAttachmentIngestError[])
+          : []),
+      ...invalidDescriptorErrors,
+    ]
     const hasContentOrAttachments =
       Boolean(handoff.content?.trim()) || attachments.length > 0 || handoffErrors.length > 0
     if (
