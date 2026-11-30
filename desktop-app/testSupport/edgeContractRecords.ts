@@ -33,6 +33,9 @@ export const DESKTOP_EDGE_RECORD_KEYS = [
   'POST /api/v1/oidc/desktop-sign-in/redeem upgrade-required',
   'POST /api/v1/oidc/desktop-sign-in/redeem issuance-unavailable',
   'POST /api/v1/oidc/desktop-sign-in/redeem rate-limited',
+  // Two 403s that name no refusal reason: the browser-request guard's answer and the route's own.
+  'POST /api/v1/oidc/desktop-sign-in/redeem browser-guard-refused',
+  'POST /api/v1/oidc/desktop-sign-in/redeem route-refused',
   // Read only: its `body.environment` is environment A's REST URL in the browser sign-in harness.
   'POST /api/v1/oidc/profile-flow/complete desktop-code-issued',
 ] as const
@@ -85,6 +88,14 @@ export function readEdgeRecord(key: EdgeRecordKey): EdgeContractRecord {
     throw new Error(`edge.json has no record "${key}" of the recorded shape`)
   }
   return record
+}
+
+/**
+ * Every key in the file, including keys outside `DESKTOP_EDGE_RECORD_KEYS`, so a check can see a
+ * record PR 1 adds later.
+ */
+export function readEdgeRecordFileKeys(): ReadonlyArray<string> {
+  return Object.keys(readEdgeRecordFile())
 }
 
 /**

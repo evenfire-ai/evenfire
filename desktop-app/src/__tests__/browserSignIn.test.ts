@@ -10,6 +10,7 @@ import {
   deriveEdgeRecordStatus,
   edgeResponse,
   readEdgeRecord,
+  readEdgeRecordFileKeys,
   readEdgeRecordsWithStatus,
 } from '../../testSupport/edgeContractRecords.js'
 import {
@@ -65,11 +66,22 @@ describe('edge records', () => {
     'POST /api/v1/oidc/desktop-sign-in/redeem upgrade-required': 426,
     'POST /api/v1/oidc/desktop-sign-in/redeem issuance-unavailable': 503,
     'POST /api/v1/oidc/desktop-sign-in/redeem rate-limited': 429,
+    'POST /api/v1/oidc/desktop-sign-in/redeem browser-guard-refused': 403,
+    'POST /api/v1/oidc/desktop-sign-in/redeem route-refused': 403,
     'POST /api/v1/oidc/profile-flow/complete desktop-code-issued': 200,
   }
 
   it.each(DESKTOP_EDGE_RECORD_KEYS)('reads %s with its recorded status', key => {
     expect(readEdgeRecord(key).status).toBe(RECORDED_STATUS[key])
+  })
+
+  // Every redeem answer the edge records reaches the redeem rows below, so a record PR 1 adds
+  // later fails here until Desktop maps it.
+  it('reads every redeem record in edge.json', () => {
+    const isRedeem = (key: string) => key.startsWith('POST /api/v1/oidc/desktop-sign-in/redeem ')
+    expect(new Set(DESKTOP_EDGE_RECORD_KEYS.filter(isRedeem))).toEqual(
+      new Set(readEdgeRecordFileKeys().filter(isRedeem))
+    )
   })
 
   it('refuses a key outside the table', () => {
@@ -362,6 +374,9 @@ describe('end-state mapping', () => {
     ['POST /api/v1/oidc/desktop-sign-in/redeem upgrade-required', { outcome: 'failed' }],
     ['POST /api/v1/oidc/desktop-sign-in/redeem rate-limited', { outcome: 'failed' }],
     ['POST /api/v1/oidc/desktop-sign-in/redeem issuance-unavailable', { outcome: 'failed' }],
+    // 403s that name no reason in the set: the browser-request guard's and the route's own.
+    ['POST /api/v1/oidc/desktop-sign-in/redeem browser-guard-refused', { outcome: 'failed' }],
+    ['POST /api/v1/oidc/desktop-sign-in/redeem route-refused', { outcome: 'failed' }],
   ]
 
   const REDEEM_ROWS: ReadonlyArray<

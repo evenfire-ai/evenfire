@@ -1548,6 +1548,13 @@ const REDEEM_RECORDS: ReadonlyArray<RedeemRecordRow> = [
   recordedRedeemRow('POST /api/v1/oidc/desktop-sign-in/redeem rate-limited', {
     outcome: 'failed',
   }),
+  // 403s that name no reason in the set: the browser-request guard's and the route's own.
+  recordedRedeemRow('POST /api/v1/oidc/desktop-sign-in/redeem browser-guard-refused', {
+    outcome: 'failed',
+  }),
+  recordedRedeemRow('POST /api/v1/oidc/desktop-sign-in/redeem route-refused', {
+    outcome: 'failed',
+  }),
   { label: SIGNED_IN_WITHOUT_ME_ID, record: signedInWithoutMeId, end: { outcome: 'failed' } },
 ]
 
