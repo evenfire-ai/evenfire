@@ -175,8 +175,10 @@ control-api does not enforce this rule. It saves any reply setting and any bot
 token, when a channel is created and on every later save, even when the result
 breaks the rule. It reports the rule instead, and you fix the channels it names.
 
-While a channel is set to reply to all messages, its create and edit pages in
-the Control UI show this warning, with a link to this section:
+The Control UI shows this warning, with a link to this section, when a channel
+is set to reply to all messages: on the edit page of a channel that has Slack
+set up, at the top of the form on every step, and on the create page inside the Slack panel once
+**Reply behavior** is **All messages** and the Slack App Name is filled in.
 
 > This app replies to every message in its conversations. Slack apps that share a workspace must all reply only when mentioned; otherwise one message is answered by several apps.
 
@@ -209,7 +211,8 @@ To find and fix the channels that break the rule:
      Slack data is its reply settings. It names a channel only
      when another channel whose workspace it could read is in the same
      workspace. A channel whose workspace it cannot read is skipped: no bot
-     token or a refused `auth.test` logs
+     token or a failed `auth.test` (refused, timed out or without a `team_id`)
+     logs
      `slack_shared_workspace_startup_auth_test_failed`, any other failure to read
      the channel's Secret logs `slack_shared_workspace_startup_channel_unreadable`,
      and both count in `unreadableChannels`. The log is complete only when the
