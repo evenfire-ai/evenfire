@@ -22,6 +22,7 @@ import { useConfirmDialog } from './ConfirmDialog'
 import { RowActionsMenu } from './RowActionsMenu'
 import { SectionSearchInput } from './SectionSearchInput'
 import { IconBroadcast } from './Sidebar/icons'
+import { SlackReplyToAllWarning } from './SlackReplyToAllWarning'
 import { TableHeaderRow } from './TableHeaderRow'
 import type { TableHeaderColumn } from './TableHeaderRow/types'
 import { TablePanelHeader } from './TablePanelHeader'
@@ -122,10 +123,22 @@ export function CommunicationChannelsTable({
     [items]
   )
   const normalizedSearch = searchQuery.trim().toLowerCase()
+  const providerRows = useMemo(
+    () => (provider ? rows.filter(({ item }) => configuredProviders(item).has(provider)) : rows),
+    [rows, provider]
+  )
+  // Read before the search filter, so a search never hides a channel from the
+  // warning. A row without a name is named '-', as its table cell shows it.
+  const slackReplyToAllNames = useMemo(
+    () =>
+      provider === 'slack'
+        ? providerRows
+            .filter(({ item }) => item.spec?.slackSettings?.replyOnlyWhenMentioned !== true)
+            .map(({ item }) => item.metadata?.name || '-')
+        : [],
+    [providerRows, provider]
+  )
   const filteredRows = useMemo(() => {
-    const providerRows = provider
-      ? rows.filter(({ item }) => configuredProviders(item).has(provider))
-      : rows
     if (!normalizedSearch) return providerRows
     return providerRows.filter(({ item, key }) => {
       const spec = item.spec || {}
@@ -140,7 +153,7 @@ export function CommunicationChannelsTable({
         .toLowerCase()
         .includes(normalizedSearch)
     })
-  }, [normalizedSearch, rows, provider])
+  }, [normalizedSearch, providerRows])
   const channelSort = useTableSort<(typeof filteredRows)[number], 'name' | 'agent'>({
     rows: filteredRows,
     defaultKey: 'name',
@@ -267,6 +280,9 @@ export function CommunicationChannelsTable({
           <div className="cu-banner cu-banner--error" role="alert">
             {error}
           </div>
+        ) : null}
+        {slackReplyToAllNames.length > 0 ? (
+          <SlackReplyToAllWarning channelNames={slackReplyToAllNames} />
         ) : null}
         <TableViewport className="cu-table-wrap">
           <DataTable className="eft-table cu-table cu-table--header-band cu-external-channels-table">

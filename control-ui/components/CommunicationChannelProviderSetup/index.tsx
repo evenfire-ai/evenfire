@@ -3,6 +3,7 @@
 import React, { useEffect, useMemo, useState } from 'react'
 import Image from 'next/image'
 import { SelectionDropdown } from '@components/SelectionDropdown'
+import { SlackReplyToAllWarning } from '@components/SlackReplyToAllWarning'
 import { TeamsSetupPrerequisites } from '@components/TeamsSetupPrerequisites'
 import { useToast } from '@components/Toast'
 import { IconCopy } from '@components/icons'
@@ -51,6 +52,7 @@ export function CommunicationChannelProviderSetup({
   slackRequestUrlOverride,
   teamsRequestUrlOverride,
   showRequestUrls = false,
+  slackReplyWarning,
 }: ChannelProviderSetupProps) {
   const { showToast } = useToast()
   const [canUseBrowserWebhookOrigin, setCanUseBrowserWebhookOrigin] = useState(false)
@@ -223,6 +225,7 @@ export function CommunicationChannelProviderSetup({
           provider="telegram"
           checked={draft.telegramReplyOnlyWhenMentioned}
           disabled={saving}
+          slackReplyWarning={false}
           onCheckedChange={checked =>
             setDraft(current => ({
               ...current,
@@ -270,6 +273,7 @@ export function CommunicationChannelProviderSetup({
           description="Install your Slack app in the workspace, then paste the Signing Secret and Bot User OAuth token."
           checked={draft.slackReplyOnlyWhenMentioned}
           disabled={saving}
+          slackReplyWarning={slackReplyWarning}
           onCheckedChange={checked =>
             setDraft(current => ({
               ...current,
@@ -604,6 +608,7 @@ function ProviderPanel({
   provider,
   replyInThreads,
   description,
+  slackReplyWarning,
 }: ProviderPanelProps) {
   return (
     <section className="cu-channel-provider-panel">
@@ -640,12 +645,8 @@ function ProviderPanel({
               Replies inside a thread still require a mention: even in a thread the app started, a
               follow-up that does not mention the app is ignored.
             </p>
-          ) : (
-            <p className="cu-field__hint">
-              Slack apps that share a workspace must all reply only when mentioned. With this off,
-              saving is refused while another Slack channel&apos;s app is in the same workspace.
-            </p>
-          )}
+          ) : null}
+          {slackReplyWarning ? <SlackReplyToAllWarning /> : null}
           <Field
             htmlFor="slack-reply-location"
             label={

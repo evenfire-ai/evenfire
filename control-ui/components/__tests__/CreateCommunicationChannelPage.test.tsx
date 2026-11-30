@@ -1055,32 +1055,23 @@ it('keeps access in step three and preserves provider credentials when going bac
 })
 
 /**
- * Slack apps that share a workspace must all reply only when mentioned, and
- * control-api refuses a create that would break that with a 409 whose `message`
- * names the conflicting channels. The page has to show that message, and the
- * Slack panel has to explain the rule before the save.
+ * Slack apps that share a workspace must all reply only when mentioned.
+ * control-api saves either setting and reports the rule at start, so the page
+ * warns inside the Slack panel once the new channel would reply to all
+ * messages, and the create goes through.
  */
-describe('CreateCommunicationChannelPage — Slack shared-workspace refusal', () => {
-  /** The refusal body control-api sends; the page shows only `message`. */
-  const SHARED_WORKSPACE_REFUSAL = {
-    error: 'slack_shared_workspace_requires_mentions',
-    message:
-      'Slack channels in one workspace must all reply only when mentioned. Conflicting channels: channels/support-bot-b.',
-    channels: [{ namespace: 'channels', name: 'support-bot-b' }],
-  }
-  const SHARED_WORKSPACE_HINT =
+describe('CreateCommunicationChannelPage — Slack reply-to-all warning', () => {
+  /** Written out, not imported: the copy is the change. */
+  const REPLY_TO_ALL_WARNING =
+    'This app replies to every message in its conversations. Slack apps that share a workspace must all reply only when mentioned; otherwise one message is answered by several apps.'
+  const RUNBOOK_URL =
+    'https://github.com/evenfire-ai/evenfire/blob/main/docs/how-to/connect-slack.md#several-slack-apps-in-one-workspace'
+  const OLD_REFUSAL_HINT =
     "Slack apps that share a workspace must all reply only when mentioned. With this off, saving is refused while another Slack channel's app is in the same workspace."
   const OLD_WORKSPACE_SENTENCE =
     'The workspace is detected when a user verifies a Slack conversation.'
 
-  it('explains the rule and shows the refusal message when the create is refused', async () => {
-    const refusalText = JSON.stringify(SHARED_WORKSPACE_REFUSAL)
-    vi.mocked(api.apiSend).mockRejectedValue(
-      api.formatApiError(
-        new Response(refusalText, { status: 409, statusText: 'Conflict' }),
-        refusalText
-      )
-    )
+  it('create with replies to all messages', async () => {
     render(
       <ToastProvider>
         <CreateCommunicationChannelPage />
@@ -1089,12 +1080,30 @@ describe('CreateCommunicationChannelPage — Slack shared-workspace refusal', ()
     await fillStep1AndContinue()
     selectProvider('Slack')
 
+    // Default: only when mentioned, no warning.
+    expect(screen.getByRole('button', { name: 'Slack reply behavior' })).toHaveTextContent(
+      'Only when mentioned'
+    )
+    expect(screen.queryByText(REPLY_TO_ALL_WARNING)).not.toBeInTheDocument()
+
+    // All messages with an empty Slack App Name: no Slack config yet, no warning.
     fireEvent.click(screen.getByRole('button', { name: 'Slack reply behavior' }))
     fireEvent.click(screen.getByRole('option', { name: 'All messages' }))
     expect(screen.getByRole('button', { name: 'Slack reply behavior' })).toHaveTextContent(
       'All messages'
     )
-    expect(screen.getByText(SHARED_WORKSPACE_HINT)).toBeInTheDocument()
+    expect(screen.getByPlaceholderText('Your Slack App')).toHaveValue('')
+    expect(screen.queryByText(REPLY_TO_ALL_WARNING)).not.toBeInTheDocument()
+    expect(screen.queryByText(OLD_REFUSAL_HINT)).not.toBeInTheDocument()
+
+    fireEvent.change(screen.getByPlaceholderText('Your Slack App'), {
+      target: { value: 'Support Bot' },
+    })
+    expect(screen.getByText(REPLY_TO_ALL_WARNING)).toBeVisible()
+    expect(
+      screen.getByRole('link', { name: 'Several Slack apps in one workspace' })
+    ).toHaveAttribute('href', RUNBOOK_URL)
+    expect(screen.queryByText(OLD_REFUSAL_HINT)).not.toBeInTheDocument()
     expect(
       screen.getByText(
         'Install your Slack app in the workspace, then paste the Signing Secret and Bot User OAuth token.'
@@ -1102,9 +1111,6 @@ describe('CreateCommunicationChannelPage — Slack shared-workspace refusal', ()
     ).toBeInTheDocument()
     expect(screen.queryByText(OLD_WORKSPACE_SENTENCE, { exact: false })).not.toBeInTheDocument()
 
-    fireEvent.change(screen.getByPlaceholderText('Your Slack App'), {
-      target: { value: 'Support Bot' },
-    })
     fireEvent.change(screen.getByLabelText('Slack Signing Secret'), {
       target: { value: 'fake-signing-secret' },
     })
@@ -1113,9 +1119,7 @@ describe('CreateCommunicationChannelPage — Slack shared-workspace refusal', ()
     })
     submitFromProviderStep()
 
-    expect(
-      await screen.findByText(SHARED_WORKSPACE_REFUSAL.message, { exact: false })
-    ).toBeInTheDocument()
+    await waitFor(() => expect(mockPush).toHaveBeenCalledTimes(1))
     expect(api.apiSend).toHaveBeenCalledTimes(1)
     const [method, path, body] = vi.mocked(api.apiSend).mock.calls[0] as [
       string,
@@ -1125,6 +1129,5 @@ describe('CreateCommunicationChannelPage — Slack shared-workspace refusal', ()
     expect(method).toBe('POST')
     expect(path).toBe('/api/v1/admin/communication-channels')
     expect(body.spec.slackSettings?.replyOnlyWhenMentioned).toBe(false)
-    expect(mockPush).not.toHaveBeenCalled()
   })
 })
