@@ -439,6 +439,59 @@ describe('ChannelReader inbound concurrency, auth ordering, retries & revocation
     expect(receipt).toMatchObject({ ok: true, attachmentId: 'att-after-drain' })
   })
 
+  it('T-M4-a · ingest attempt that the host never answers returns ingest_timeout (R1-M4)', async () => {
+    // The mock honours init.signal: without a signal the promise never settles, and
+    // the race below turns that into an assertion failure instead of a hang.
+    const fetchMock = vi.fn(
+      (_url: string, init?: RequestInit) =>
+        new Promise<Response>((_resolve, reject) => {
+          const signal = init?.signal
+          if (!signal) return
+          signal.addEventListener('abort', () => reject(signal.reason), { once: true })
+        })
+    )
+    vi.stubGlobal('fetch', fetchMock)
+
+    const client = new RPCClient('http://mcp-host.test', { ingestAttemptTimeoutMs: 20 })
+    const ingest = client.ingestChannelAttachment(
+      {
+        channelType: 'slack',
+        channelId: 'C1',
+        sender: 'U1',
+        messageId: '1700.9',
+        providerIdentity: {
+          medium: 'slack',
+          providerUserId: 'U1',
+          providerWorkspaceId: 'T1',
+          providerChannelId: 'C1',
+          providerEventId: 'slack:T1:C1:1700.9',
+        },
+        providerAttachmentId: 'F9',
+        filename: 'stalled.pdf',
+        declaredMediaType: 'application/pdf',
+      },
+      Buffer.from('%PDF-1.7')
+    )
+    let unboundedTimer: ReturnType<typeof setTimeout> | undefined
+    const receipt = await Promise.race([
+      ingest,
+      new Promise<'still_pending_after_1s'>(resolve => {
+        unboundedTimer = setTimeout(() => resolve('still_pending_after_1s'), 1_000)
+      }),
+    ])
+    clearTimeout(unboundedTimer)
+
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(receipt).toEqual({
+      ok: false,
+      error: {
+        code: 'ingest_timeout',
+        message: 'The assistant host did not accept the attachment in time.',
+        retryable: true,
+      },
+    })
+  })
+
   it('S33 · enforces_max_count_and_surfaces_partial_ingest_errors', async () => {
     const adapter = makeStubAdapter('slack', {
       downloadAttachment: vi.fn(async d => {

@@ -170,9 +170,17 @@ export interface RPCClientOptions {
   drainRetryMaxMs?: number
   drainRetryBaseDelayMs?: number
   drainRetryMaxDelayMs?: number
+  /** Per-attempt bound on one attachment ingest POST (R1-M4). */
+  ingestAttemptTimeoutMs?: number
 }
 
 const DEFAULT_DRAIN_RETRY_MAX_MS = 30_000
+/**
+ * Per-attempt timeout of the attachment ingest POST. 60 s, not the 15 s of the
+ * other RPC calls: the body can be up to 20 MiB and mcp-host writes, hashes and
+ * inserts it before answering.
+ */
+export const CHANNEL_ATTACHMENT_INGEST_ATTEMPT_TIMEOUT_MS = 60_000
 const DEFAULT_DRAIN_RETRY_BASE_DELAY_MS = 500
 const DEFAULT_DRAIN_RETRY_MAX_DELAY_MS = 5_000
 const MAX_ATTACHMENT_META_HEADER_BYTES = 16 * 1024
@@ -220,6 +228,7 @@ export class RPCClient {
   private readonly drainRetryMaxMs: number
   private readonly drainRetryBaseDelayMs: number
   private readonly drainRetryMaxDelayMs: number
+  private readonly ingestAttemptTimeoutMs: number
 
   constructor(baseUrl: string, options: RPCClientOptions = {}) {
     this.baseUrl = baseUrl
@@ -227,6 +236,8 @@ export class RPCClient {
     this.drainRetryMaxMs = options.drainRetryMaxMs ?? DEFAULT_DRAIN_RETRY_MAX_MS
     this.drainRetryBaseDelayMs = options.drainRetryBaseDelayMs ?? DEFAULT_DRAIN_RETRY_BASE_DELAY_MS
     this.drainRetryMaxDelayMs = options.drainRetryMaxDelayMs ?? DEFAULT_DRAIN_RETRY_MAX_DELAY_MS
+    this.ingestAttemptTimeoutMs =
+      options.ingestAttemptTimeoutMs ?? CHANNEL_ATTACHMENT_INGEST_ATTEMPT_TIMEOUT_MS
     console.log(`[RPC] Client initialized with URL: ${this.baseUrl}`)
   }
 
@@ -254,6 +265,8 @@ export class RPCClient {
   /**
    * Stream raw attachment bytes to mcp-host's PVC-backed intake endpoint.
    * Retries HTTP 503 `host_draining` with bounded exponential backoff up to 30 s.
+   * Each attempt is bounded by `ingestAttemptTimeoutMs` (default 60 s); a timed-out
+   * attempt returns the retryable `ingest_timeout` code.
    * Fails closed on HTTP 404 (older mcp-host during rolling upgrade).
    */
   async ingestChannelAttachment(
@@ -295,6 +308,7 @@ export class RPCClient {
           method: 'POST',
           headers,
           body: body as RequestInit['body'],
+          signal: AbortSignal.timeout(this.ingestAttemptTimeoutMs),
           ...(isRetryableBody ? {} : { duplex: 'half' as const }),
         }
         const response = await fetch(
@@ -382,6 +396,19 @@ export class RPCClient {
           },
         }
       } catch (error) {
+        if (error instanceof Error && error.name === 'TimeoutError') {
+          console.error(
+            `[RPC] Attachment ingest timed out after ${this.ingestAttemptTimeoutMs}ms (attempt ${attempt})`
+          )
+          return {
+            ok: false,
+            error: {
+              code: 'ingest_timeout',
+              message: 'The assistant host did not accept the attachment in time.',
+              retryable: true,
+            },
+          }
+        }
         console.error('[RPC] Attachment ingest network error:', error)
         return {
           ok: false,

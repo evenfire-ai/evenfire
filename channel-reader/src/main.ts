@@ -183,6 +183,7 @@ const SHELL_CARD_ONCE_NOTICE = '/approve allows this command once.'
  * events from earlier reconnect gaps.
  */
 export const CHANNEL_RESYNC_INTERVAL_MS = 60_000 // 60 seconds
+/** Queue drain bound for restart and stop (10 s, below the pod's 30 s grace period). */
 export const RESTART_QUEUE_DRAIN_TIMEOUT_MS = 10_000 // 10 seconds
 
 type ToolApprovalDecision = '/approve' | '/approve always' | '/deny'
@@ -1365,6 +1366,38 @@ export class ChannelReader {
       if (waits.length === 0) break
       await Promise.all(waits)
     }
+  }
+
+  /**
+   * Wait for the per-conversation FIFO queues to drain, for at most `timeoutMs`.
+   * On timeout it warns with the number of queues still busy and returns, so the
+   * caller can tear down the adapters anyway (R1-M4).
+   */
+  private async drainConversationQueuesWithTimeout(
+    timeoutMs: number
+  ): Promise<'drained' | 'timed_out'> {
+    let drainTimeoutId: ReturnType<typeof setTimeout> | undefined
+    let outcome: 'drained' | 'timed_out'
+    try {
+      outcome = await Promise.race([
+        this.flushConversationQueues().then(() => 'drained' as const),
+        new Promise<'timed_out'>(resolve => {
+          drainTimeoutId = setTimeout(() => resolve('timed_out'), timeoutMs)
+        }),
+      ])
+    } finally {
+      if (drainTimeoutId !== undefined) clearTimeout(drainTimeoutId)
+    }
+    if (outcome === 'timed_out') {
+      let busyQueues = 0
+      for (const state of this.conversationQueues.values()) {
+        if (state.running || state.queue.length > 0) busyQueues += 1
+      }
+      console.warn(
+        `[Main] Conversation queue drain timed_out after ${timeoutMs}ms with ${busyQueues} queue(s) still busy`
+      )
+    }
+    return outcome
   }
 
   async handleSlackHandoff(request: SlackHandoffRequest): Promise<SlackHandoffResponse> {
@@ -3147,18 +3180,9 @@ export class ChannelReader {
 
     console.log('[Main] Restarting with new channel configurations...')
 
-    // Drain active per-conversation FIFO queues before tearing down adapters (BR-26 / V3).
-    let drainTimeoutId: ReturnType<typeof setTimeout> | undefined
-    try {
-      await Promise.race([
-        this.flushConversationQueues(),
-        new Promise<void>(resolve => {
-          drainTimeoutId = setTimeout(resolve, RESTART_QUEUE_DRAIN_TIMEOUT_MS)
-        }),
-      ])
-    } finally {
-      if (drainTimeoutId !== undefined) clearTimeout(drainTimeoutId)
-    }
+    // Drain active per-conversation FIFO queues before tearing down adapters (BR-26 / V3),
+    // bounded so a stuck job cannot block the restart (R1-M4).
+    await this.drainConversationQueuesWithTimeout(RESTART_QUEUE_DRAIN_TIMEOUT_MS)
 
     // Shutdown existing adapters
     await this.shutdownAdapters()
@@ -3290,7 +3314,8 @@ export class ChannelReader {
       this.watcher.stopWatch()
     }
     await this.stopHandoffServer()
-    await this.flushConversationQueues()
+    // Bounded like restart() so a stuck job cannot hold shutdown until SIGKILL (R1-M4).
+    await this.drainConversationQueuesWithTimeout(RESTART_QUEUE_DRAIN_TIMEOUT_MS)
     await this.shutdownAdapters()
     console.log('[Main] Stopped')
   }
