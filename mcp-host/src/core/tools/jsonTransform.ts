@@ -281,9 +281,12 @@ function getByPath(value: unknown, dotPath: string): unknown {
 /**
  * `JSON.stringify(value, null, 2)` when the indented text fits in
  * JSON_TRANSFORM_MAX_RESULT_BYTES and JSON_TRANSFORM_MAX_RESULT_DEPTH.
- * The indentation is measured before any text is built, and the walk stops as
- * soon as it passes the bound, so an oversized result costs no more than the
- * bound to refuse.
+ * Only the indentation is measured before any text is built. That walk stops
+ * as soon as it passes the bound, so a result that is too large because of its
+ * indentation is refused without building text. The compact text is built next
+ * and measured, so a result that is too large in compact form costs one compact
+ * `JSON.stringify` to refuse; that text is a small multiple of the input at
+ * most (`1e20` becomes 21 digits). The indented text is built only when it fits.
  */
 function indentedJson(value: unknown): string {
   const whitespace = indentationBytes(value, 0, JSON_TRANSFORM_MAX_RESULT_BYTES)
