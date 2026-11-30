@@ -227,6 +227,14 @@ export const CHANNEL_RESYNC_INTERVAL_MS = 60_000 // 60 seconds
 /** Queue drain bound for restart and stop (10 s, below the pod's 30 s grace period). */
 export const RESTART_QUEUE_DRAIN_TIMEOUT_MS = 10_000 // 10 seconds
 /**
+ * The one reply sent when a conversation queue refuses a message or a button
+ * click (per-conversation depth or total bound). It is conditional because the
+ * refused copy can be the twin of a Slack post that was accepted (app_mention
+ * and message for one post).
+ */
+export const CONVERSATION_QUEUE_FULL_NOTICE =
+  'Too many messages are waiting in this chat. If you get no reply to this message once the current replies arrive, resend it or click the button again.'
+/**
  * Attachment transfers (download + ingest) allowed at once across every
  * conversation (R1-M5). A transfer holds up to about twice the file in memory,
  * so 2 slots at the 20 MiB maximum stay near 80 MiB under the 256 Mi pod limit.
@@ -667,6 +675,9 @@ export class ChannelReader {
    * `(channelType, normalizeSessionChannelId(channelType, channelId), sender)`
    * so rapid follow-up text cannot overtake an in-flight attachment download+ingest (R19, R45, R55, R61).
    * Slack and Teams handoffs and polled Telegram messages (R1-M2) all run through them.
+   * A key's entries are bounded by `perConversationQueueMaxDepth` and the sum over
+   * every key by `conversationQueueMaxTotal`. `saturationNoticeSent` records that
+   * this queue state already got the refusal notice; it dies with the state.
    */
   private conversationQueues: Map<
     string,
@@ -674,8 +685,15 @@ export class ChannelReader {
       queue: Array<() => Promise<void>>
       running: boolean
       idleResolvers: Array<() => void>
+      saturationNoticeSent: boolean
     }
   > = new Map()
+  /**
+   * Keys that got the refusal notice from the total bound in the current total
+   * episode. Bounded by `conversationQueueMaxTotal`; cleared when the last queue
+   * drains (the map becomes empty).
+   */
+  private totalSaturationNotifiedKeys: Set<string> = new Set()
   /**
    * Process-wide bound on attachment transfers (download + ingest) running at
    * once, across all conversations (R1-M5). Each transfer holds the file in
@@ -1446,17 +1464,44 @@ export class ChannelReader {
 
   private enqueueConversationMessage(msg: Message): SlackHandoffResponse {
     const key = this.conversationQueueKey(msg)
-    const maxDepth = Math.max(1, config.perConversationQueueMaxDepth ?? 64)
+    const maxDepth = config.perConversationQueueMaxDepth
     let state = this.conversationQueues.get(key)
     const currentDepth = state ? state.queue.length + (state.running ? 1 : 0) : 0
-    if (currentDepth >= maxDepth) {
+    if (state && currentDepth >= maxDepth) {
       console.warn(
         `[Main] Per-conversation FIFO queue saturated for ${key} (${currentDepth}/${maxDepth})`
       )
+      // One notice per per-key episode: the flag dies with the queue state.
+      if (!state.saturationNoticeSent) {
+        state.saturationNoticeSent = true
+        void this.sendReply(msg, CONVERSATION_QUEUE_FULL_NOTICE)
+      }
+      return { ok: false, status: 429, error: 'conversation_queue_saturated' }
+    }
+    const maxTotal = config.conversationQueueMaxTotal
+    let total = 0
+    for (const entry of this.conversationQueues.values()) {
+      total += entry.queue.length + (entry.running ? 1 : 0)
+    }
+    if (total >= maxTotal) {
+      console.warn(`[Main] Conversation FIFO queues saturated in total (${total}/${maxTotal})`)
+      // One notice per key per total episode, at most maxTotal keys; a key whose
+      // current queue state was already told gets no second notice.
+      if (!(state?.saturationNoticeSent || this.totalSaturationNotifiedKeys.has(key))) {
+        if (this.totalSaturationNotifiedKeys.size < maxTotal) {
+          this.totalSaturationNotifiedKeys.add(key)
+          if (state) state.saturationNoticeSent = true
+          void this.sendReply(msg, CONVERSATION_QUEUE_FULL_NOTICE)
+        } else {
+          console.warn(
+            `[Main] Conversation FIFO saturation notices exhausted for this episode (${maxTotal})`
+          )
+        }
+      }
       return { ok: false, status: 429, error: 'conversation_queue_saturated' }
     }
     if (!state) {
-      state = { queue: [], running: false, idleResolvers: [] }
+      state = { queue: [], running: false, idleResolvers: [], saturationNoticeSent: false }
       this.conversationQueues.set(key, state)
     }
     state.queue.push(async () => {
@@ -1489,6 +1534,10 @@ export class ChannelReader {
       const resolvers = state.idleResolvers.splice(0, state.idleResolvers.length)
       if (state.queue.length === 0) {
         this.conversationQueues.delete(key)
+        // The total episode ends when every queue has drained.
+        if (this.conversationQueues.size === 0) {
+          this.totalSaturationNotifiedKeys.clear()
+        }
       }
       for (const resolve of resolvers) {
         resolve()
@@ -1991,7 +2040,9 @@ export class ChannelReader {
       // Telegram messages go through the per-conversation FIFO queues, like Slack
       // and Teams handoffs, so a slow attachment download or ingest cannot hold the
       // other chats, cron delivery or approval notifications of this cycle (R1-M2).
-      // A message the full queue refuses is logged by enqueueConversationMessage.
+      // A message a full queue refuses is logged by enqueueConversationMessage,
+      // which also sends the refusal notice once per saturation episode; this
+      // loop sends no reply of its own.
       // Email stays inline: it has no attachment path.
       const inlineMessages: Message[] = []
       for (const msg of allMessages) {

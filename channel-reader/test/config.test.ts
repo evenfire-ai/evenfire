@@ -254,3 +254,74 @@ describe('channel-reader config — devChannelConfig parsing', () => {
     expect(config.devChannelConfig).toBeUndefined()
   })
 })
+
+describe('channel-reader config — conversation queue bounds (T-A2-d, X721, X722)', () => {
+  const DEPTH = 'CLERUM_CONVERSATION_QUEUE_MAX_DEPTH'
+  const TOTAL = 'CLERUM_CONVERSATION_QUEUE_MAX_TOTAL'
+  const invalidValues: Array<string | undefined> = [
+    undefined,
+    '',
+    '0',
+    '-1',
+    '1.5',
+    '10abc',
+    '064',
+    ' 64',
+    '64 ',
+    '+64',
+    '1e2',
+    '9007199254740993',
+  ]
+  const label = (value: string | undefined) =>
+    value === undefined ? 'missing' : JSON.stringify(value)
+
+  function setKey(key: string, value: string | undefined) {
+    // Explicit delete: vitest.config.ts test.env injects both keys.
+    if (value === undefined) delete process.env[key]
+    else process.env[key] = value
+  }
+
+  for (const value of invalidValues) {
+    it(`T-A2-d · ${DEPTH} ${label(value)} fails config load naming the key`, async () => {
+      setKey(DEPTH, value)
+      process.env[TOTAL] = '256'
+      await expect(() => import('../src/config.js')).rejects.toThrow(
+        new RegExp(`\\[Config\\] ${DEPTH} must be`)
+      )
+    })
+
+    it(`T-A2-d · ${TOTAL} ${label(value)} fails config load naming the key`, async () => {
+      // Depth 1, so a total read from a prefix ('10abc' as 10) cannot fail the
+      // total-below-depth check in place of the parser.
+      process.env[DEPTH] = '1'
+      setKey(TOTAL, value)
+      await expect(() => import('../src/config.js')).rejects.toThrow(
+        new RegExp(`\\[Config\\] ${TOTAL} must be`)
+      )
+    })
+  }
+
+  it('T-A2-d · a total below the depth fails config load naming both keys', async () => {
+    process.env[DEPTH] = '64'
+    process.env[TOTAL] = '32'
+    await expect(() => import('../src/config.js')).rejects.toThrow(
+      `[Config] ${TOTAL} (32) must be at least ${DEPTH} (64)`
+    )
+  })
+
+  it('T-A2-d · depth 64 and total 256 are read', async () => {
+    process.env[DEPTH] = '64'
+    process.env[TOTAL] = '256'
+    const { config } = await import('../src/config.js')
+    expect(config.perConversationQueueMaxDepth).toBe(64)
+    expect(config.conversationQueueMaxTotal).toBe(256)
+  })
+
+  it('T-A2-d · a total equal to the depth is accepted', async () => {
+    process.env[DEPTH] = '2'
+    process.env[TOTAL] = '2'
+    const { config } = await import('../src/config.js')
+    expect(config.perConversationQueueMaxDepth).toBe(2)
+    expect(config.conversationQueueMaxTotal).toBe(2)
+  })
+})

@@ -12,7 +12,12 @@ import {
   type TeamsMessageHandoff,
   createChannelReaderHandoffServer,
 } from '../handoffServer'
-import { ChannelReader, type ChannelReaderOptions, RESTART_QUEUE_DRAIN_TIMEOUT_MS } from '../main'
+import {
+  CONVERSATION_QUEUE_FULL_NOTICE,
+  ChannelReader,
+  type ChannelReaderOptions,
+  RESTART_QUEUE_DRAIN_TIMEOUT_MS,
+} from '../main'
 import { createProgressStream } from '../progressClient'
 import { RPCClient } from '../rpcClient'
 import type { ChannelAdapter, Message, ProviderAttachmentDescriptorV1 } from '../types'
@@ -1692,5 +1697,520 @@ describe('ChannelReader inbound concurrency, auth ordering, retries & revocation
     } finally {
       await new Promise<void>(resolve => server.close(() => resolve()))
     }
+  })
+})
+
+describe('ChannelReader conversation queue saturation: notice, total bound, one notice per episode (X720-X723)', () => {
+  const SATURATED = { ok: false, status: 429, error: 'conversation_queue_saturated' }
+
+  async function withQueueBounds(depth: number, total: number, run: () => Promise<void>) {
+    const saved = {
+      depth: config.perConversationQueueMaxDepth,
+      total: config.conversationQueueMaxTotal,
+    }
+    config.perConversationQueueMaxDepth = depth
+    config.conversationQueueMaxTotal = total
+    try {
+      await run()
+    } finally {
+      config.perConversationQueueMaxDepth = saved.depth
+      config.conversationQueueMaxTotal = saved.total
+    }
+  }
+
+  /**
+   * authorizeProviderMessage that holds the events named in `hold` at a deferred
+   * gate, so a held job sends no status bubble or reply until it is released.
+   */
+  function gatedAuthorization() {
+    const held = new Set<string>()
+    const gates = new Map<string, () => void>()
+    const entered: string[] = []
+    const authorizeProviderMessage = vi.fn(async (identity: { providerEventId?: string }) => {
+      const eventId = identity.providerEventId ?? ''
+      entered.push(eventId)
+      if (held.has(eventId)) {
+        await new Promise<void>(resolve => gates.set(eventId, resolve))
+      }
+      return { authorized: true }
+    })
+    return {
+      authorizeProviderMessage,
+      entered,
+      hold(eventId: string) {
+        held.add(eventId)
+      },
+      async waitEntered(eventId: string) {
+        await vi.waitFor(() => expect(gates.has(eventId)).toBe(true))
+      },
+      release(eventId: string) {
+        const resolve = gates.get(eventId)
+        if (!resolve) throw new Error(`gate ${eventId} was never entered`)
+        gates.delete(eventId)
+        held.delete(eventId)
+        resolve()
+      },
+      /** Open every gate, and stop holding events whose jobs are still queued. */
+      releaseAll() {
+        held.clear()
+        for (const eventId of [...gates.keys()]) this.release(eventId)
+      },
+    }
+  }
+
+  function noticeCalls(adapter: ChannelAdapter) {
+    return vi
+      .mocked(adapter.sendMessage)
+      .mock.calls.filter(call => call[1] === CONVERSATION_QUEUE_FULL_NOTICE)
+  }
+
+  function noticeChannels(adapter: ChannelAdapter): string[] {
+    return noticeCalls(adapter).map(call => String(call[0]))
+  }
+
+  function queueInternals(reader: ChannelReader) {
+    return reader as unknown as {
+      conversationQueues: Map<string, { queue: unknown[]; running: boolean }>
+      totalSaturationNotifiedKeys: Set<string>
+    }
+  }
+
+  let slackSeq = 0
+  /** A Slack message handoff; one conversation key per channel (same sender). */
+  function slackHandoff(
+    channel: string,
+    overrides: Partial<SlackMessageHandoff> = {}
+  ): SlackMessageHandoff {
+    slackSeq += 1
+    return {
+      kind: 'slack.message',
+      content: `message ${slackSeq} in ${channel}`,
+      providerUserId: 'U1',
+      providerWorkspaceId: 'T1',
+      providerChannelId: channel,
+      providerEventId: `slack:T1:${channel}:EvQs${slackSeq}`,
+      providerMessageTs: `1700.${1000 + slackSeq}`,
+      eventKind: 'event_callback',
+      slackEventType: 'message',
+      providerTarget: PROVIDER_TARGET,
+      ...overrides,
+    }
+  }
+
+  function slackHarness(channels?: ChannelReaderOptions['channels']) {
+    const gate = gatedAuthorization()
+    const adapter = makeStubAdapter('slack')
+    const rpc = makeRpc({ authorizeProviderMessage: gate.authorizeProviderMessage })
+    const reader = new ChannelReader({
+      rpcClient: rpc,
+      notificationDeliveryClient: null,
+      adapters: new Map([['slack', adapter]]),
+      ...(channels ? { channels } : {}),
+    })
+    /** Enqueue a Slack handoff whose job is held at authorizeProviderMessage. */
+    async function enqueueHeld(handoff: SlackMessageHandoff) {
+      gate.hold(handoff.providerEventId)
+      const result = await reader.handleSlackHandoff(handoff)
+      return result
+    }
+    return { gate, adapter, rpc, reader, enqueueHeld }
+  }
+
+  async function finish(h: { gate: ReturnType<typeof gatedAuthorization>; reader: ChannelReader }) {
+    h.gate.releaseAll()
+    await h.reader.flushConversationQueues()
+    expect(queueInternals(h.reader).conversationQueues.size).toBe(0)
+  }
+
+  async function waitQueueCount(reader: ChannelReader, count: number) {
+    await vi.waitFor(() => expect(queueInternals(reader).conversationQueues.size).toBe(count))
+  }
+
+  function exhaustionWarns(warn: { mock: { calls: unknown[][] } }) {
+    return warn.mock.calls.filter(call =>
+      String(call[0]).includes('Conversation FIFO saturation notices exhausted for this episode')
+    ).length
+  }
+
+  it('T-A2-a · a Slack message refused by a full conversation queue gets the notice in the channel', async () => {
+    await withQueueBounds(1, 256, async () => {
+      const h = slackHarness()
+      const first = slackHandoff('C1')
+      expect(await h.enqueueHeld(first)).toEqual({ ok: true })
+      await h.gate.waitEntered(first.providerEventId)
+      expect(await h.reader.handleSlackHandoff(slackHandoff('C1'))).toEqual(SATURATED)
+      expect(noticeCalls(h.adapter)).toEqual([
+        ['C1', CONVERSATION_QUEUE_FULL_NOTICE, undefined, undefined, undefined],
+      ])
+      // Witness: the held first job entered authorization and sent nothing else.
+      expect(h.gate.entered).toEqual([first.providerEventId])
+      expect(h.adapter.sendMessage).toHaveBeenCalledTimes(1)
+      await finish(h)
+    })
+  })
+
+  it('T-A2-a · a Slack thread message refused by a full queue gets the notice in the thread', async () => {
+    await withQueueBounds(1, 256, async () => {
+      const h = slackHarness([
+        {
+          name: PROVIDER_TARGET.communicationChannelName,
+          namespace: PROVIDER_TARGET.communicationChannelNamespace,
+          spec: { hostRef: 'test-host', slackSettings: { replyInThreads: true } },
+        },
+      ] as unknown as ChannelReaderOptions['channels'])
+      const thread = { threadTs: '1700.500', responseThreadTs: '1700.500' }
+      const first = slackHandoff('C1', thread)
+      expect(await h.enqueueHeld(first)).toEqual({ ok: true })
+      await h.gate.waitEntered(first.providerEventId)
+      expect(await h.reader.handleSlackHandoff(slackHandoff('C1', thread))).toEqual(SATURATED)
+      expect(noticeCalls(h.adapter)).toEqual([
+        ['C1', CONVERSATION_QUEUE_FULL_NOTICE, '1700.500', undefined, undefined],
+      ])
+      expect(h.gate.entered).toEqual([first.providerEventId])
+      await finish(h)
+    })
+  })
+
+  it('T-A2-a · a Slack button click (block_actions) refused by a full queue gets the same notice', async () => {
+    await withQueueBounds(1, 256, async () => {
+      const h = slackHarness()
+      const first = slackHandoff('C1')
+      expect(await h.enqueueHeld(first)).toEqual({ ok: true })
+      await h.gate.waitEntered(first.providerEventId)
+      const click = slackHandoff('C1', {
+        content: 'tool:a:AAAAAAAAAAAAAAAA',
+        eventKind: 'block_actions',
+        slackEventType: undefined,
+        responseThreadTs: '1700.600',
+      })
+      expect(await h.reader.handleSlackHandoff(click)).toEqual(SATURATED)
+      expect(noticeCalls(h.adapter)).toHaveLength(1)
+      expect(noticeCalls(h.adapter)[0]?.[1]).toBe(CONVERSATION_QUEUE_FULL_NOTICE)
+      expect(h.gate.entered).toEqual([first.providerEventId])
+      await finish(h)
+    })
+  })
+
+  function teamsHandoff(activity: string, content: string): TeamsMessageHandoff {
+    return {
+      kind: 'teams.message',
+      content,
+      providerUserId: 'teams-user-1',
+      providerWorkspaceId: 'tenant-1',
+      providerChannelId: '19:chat-1@thread.v2',
+      providerConversationId: '19:chat-1@thread.v2',
+      providerChannelType: 'personal',
+      providerEventId: `teams:tenant-1:chat-1:${activity}`,
+      providerMessageId: activity,
+      serviceUrl: 'https://smba.trafficmanager.net/amer/',
+      providerTarget: {
+        hostRef: 'test-host',
+        communicationChannelNamespace: 'channels',
+        communicationChannelName: 'teams-cc',
+      },
+    }
+  }
+
+  for (const [label, content] of [
+    ['message', 'second message'],
+    ['tool-approval action', 'tool:a:BBBBBBBBBBBBBBBB'],
+  ] as const) {
+    it(`T-A2-b · a Teams ${label} refused by a full conversation queue gets the notice`, async () => {
+      await withQueueBounds(1, 256, async () => {
+        const gate = gatedAuthorization()
+        const adapter = makeStubAdapter('teams')
+        const rpc = makeRpc({ authorizeProviderMessage: gate.authorizeProviderMessage })
+        const reader = new ChannelReader({
+          rpcClient: rpc,
+          notificationDeliveryClient: null,
+          adapters: new Map([['teams', adapter]]),
+        })
+        const first = teamsHandoff('activity-1', 'first message')
+        gate.hold(first.providerEventId)
+        expect(await reader.handleTeamsHandoff(first)).toEqual({ ok: true })
+        await gate.waitEntered(first.providerEventId)
+        expect(await reader.handleTeamsHandoff(teamsHandoff('activity-2', content))).toEqual(
+          SATURATED
+        )
+        expect(noticeCalls(adapter)).toHaveLength(1)
+        expect(adapter.sendMessage).toHaveBeenCalledTimes(1)
+        // Witness: the held first job entered authorization.
+        expect(gate.entered).toEqual([first.providerEventId])
+        await finish({ gate, reader })
+      })
+    })
+  }
+
+  it('T-A2-c · a message accepted below both bounds gets no notice', async () => {
+    await withQueueBounds(2, 256, async () => {
+      const h = slackHarness()
+      expect(await h.reader.handleSlackHandoff(slackHandoff('C1'))).toEqual({ ok: true })
+      await h.reader.flushConversationQueues()
+      // Witness: the job ran to mcp-host and replied.
+      expect(h.rpc.sendMessage).toHaveBeenCalledTimes(1)
+      expect(h.adapter.sendMessage).toHaveBeenCalled()
+      expect(noticeCalls(h.adapter)).toHaveLength(0)
+    })
+  })
+
+  it('T-M2-b · a Telegram message refused by a full queue gets the notice once and no pollCycle reply', async () => {
+    await withQueueBounds(1, 256, async () => {
+      const telegramMessage = (messageId: string): Message => ({
+        channelType: 'telegram',
+        channelId: 'chat-A',
+        sender: '111',
+        content: `message ${messageId}`,
+        timestamp: new Date(),
+        messageId,
+        providerIdentity: {
+          medium: 'telegram',
+          providerUserId: '111',
+          providerChannelId: 'chat-A',
+          providerEventId: `telegram:chat-A:${messageId}`,
+        },
+      })
+      const first = telegramMessage('601')
+      const second = telegramMessage('602')
+      const gate = gatedAuthorization()
+      gate.hold('telegram:chat-A:601')
+      const adapter = makeStubAdapter('telegram', {
+        fetchMessages: vi.fn(async (channelId: string) =>
+          channelId === 'chat-A' ? [first, second] : []
+        ),
+      })
+      const rpc = makeRpc({ authorizeProviderMessage: gate.authorizeProviderMessage })
+      const reader = new ChannelReader({
+        rpcClient: rpc,
+        notificationDeliveryClient: null,
+        adapters: new Map([['telegram', adapter]]),
+        channels: [
+          {
+            name: 'telegram-cc',
+            namespace: 'channels',
+            spec: {
+              hostRef: 'test-host',
+              telegram: [{ channelId: 'chat-A', chatType: 'private', userIds: ['111'] }],
+            },
+          },
+        ],
+      })
+
+      await reader.pollCycle()
+      await gate.waitEntered('telegram:chat-A:601')
+
+      expect(noticeCalls(adapter)).toHaveLength(1)
+      expect(noticeCalls(adapter)[0]?.[0]).toBe('chat-A')
+      // pollCycle sends no other reply for the refused message.
+      expect(adapter.sendMessage).toHaveBeenCalledTimes(1)
+      // Witness: the cycle ran its cron delivery and the first job entered.
+      expect(rpc.getCronResults).toHaveBeenCalledTimes(1)
+      expect(gate.entered).toEqual(['telegram:chat-A:601'])
+      await finish({ gate, reader })
+      expect(rpc.sendMessage).toHaveBeenCalledTimes(1)
+    })
+  })
+
+  it('T-A4-a · one notice per conversation per episode; a new episode notifies again', async () => {
+    await withQueueBounds(1, 256, async () => {
+      const h = slackHarness()
+      const first = slackHandoff('C1')
+      expect(await h.enqueueHeld(first)).toEqual({ ok: true })
+      await h.gate.waitEntered(first.providerEventId)
+      const mention = slackHandoff('C1', { slackEventType: 'app_mention' })
+      const twin = slackHandoff('C1', {
+        slackEventType: 'message',
+        providerMessageTs: mention.providerMessageTs,
+      })
+      expect(await h.reader.handleSlackHandoff(mention)).toEqual(SATURATED)
+      expect(await h.reader.handleSlackHandoff(twin)).toEqual(SATURATED)
+      expect(noticeCalls(h.adapter)).toHaveLength(1)
+
+      h.gate.release(first.providerEventId)
+      await h.reader.flushConversationQueues()
+      expect(queueInternals(h.reader).conversationQueues.size).toBe(0)
+
+      const next = slackHandoff('C1')
+      expect(await h.enqueueHeld(next)).toEqual({ ok: true })
+      await h.gate.waitEntered(next.providerEventId)
+      expect(await h.reader.handleSlackHandoff(slackHandoff('C1'))).toEqual(SATURATED)
+      expect(noticeCalls(h.adapter)).toHaveLength(2)
+      // Witness: both held first jobs entered authorization.
+      expect(h.gate.entered).toContain(first.providerEventId)
+      expect(h.gate.entered).toContain(next.providerEventId)
+      await finish(h)
+    })
+  })
+
+  /** b1 setup: depth 1, total 2; A and B each hold a first job (sum 2). */
+  async function totalSaturatedByAandB() {
+    const h = slackHarness()
+    const a = slackHandoff('CA')
+    const b = slackHandoff('CB')
+    expect(await h.enqueueHeld(a)).toEqual({ ok: true })
+    expect(await h.enqueueHeld(b)).toEqual({ ok: true })
+    await h.gate.waitEntered(a.providerEventId)
+    await h.gate.waitEntered(b.providerEventId)
+    return { ...h, a, b }
+  }
+
+  /** b1 steps: C notified, C again silent, D notified, E silent with the exhaustion warn. */
+  async function runB1(h: Awaited<ReturnType<typeof totalSaturatedByAandB>>) {
+    const warn = vi.spyOn(console, 'warn')
+    expect(await h.reader.handleSlackHandoff(slackHandoff('CC'))).toEqual(SATURATED)
+    expect(noticeChannels(h.adapter)).toEqual(['CC'])
+    expect(await h.reader.handleSlackHandoff(slackHandoff('CC'))).toEqual(SATURATED)
+    expect(noticeChannels(h.adapter)).toEqual(['CC'])
+    expect(await h.reader.handleSlackHandoff(slackHandoff('CD'))).toEqual(SATURATED)
+    expect(noticeChannels(h.adapter)).toEqual(['CC', 'CD'])
+    expect(exhaustionWarns(warn)).toBe(0)
+    expect(await h.reader.handleSlackHandoff(slackHandoff('CE'))).toEqual(SATURATED)
+    expect(noticeChannels(h.adapter)).toEqual(['CC', 'CD'])
+    expect(exhaustionWarns(warn)).toBe(1)
+    return warn
+  }
+
+  it('T-A4-b b1 · total refusals notify each conversation once, at most total keys', async () => {
+    await withQueueBounds(1, 2, async () => {
+      const h = await totalSaturatedByAandB()
+      await runB1(h)
+      // Witness: both held jobs entered authorization; nothing else was enqueued.
+      expect(h.gate.entered).toEqual([h.a.providerEventId, h.b.providerEventId])
+      expect(queueInternals(h.reader).totalSaturationNotifiedKeys.size).toBe(2)
+      await finish(h)
+    })
+  })
+
+  it('T-A4-b b2 · a freed slot keeps the total episode: a notified key gets no second notice', async () => {
+    await withQueueBounds(1, 2, async () => {
+      const h = await totalSaturatedByAandB()
+      const warn = await runB1(h)
+      h.gate.release(h.a.providerEventId)
+      await waitQueueCount(h.reader, 1)
+      const x = slackHandoff('CX')
+      expect(await h.enqueueHeld(x)).toEqual({ ok: true })
+      await h.gate.waitEntered(x.providerEventId)
+      expect(await h.reader.handleSlackHandoff(slackHandoff('CC'))).toEqual(SATURATED)
+      expect(noticeChannels(h.adapter)).toEqual(['CC', 'CD'])
+      expect(exhaustionWarns(warn)).toBe(1)
+      await finish(h)
+    })
+  })
+
+  it('T-A4-b b3 · the total episode ends when every queue drains; a notified key is told again', async () => {
+    await withQueueBounds(1, 2, async () => {
+      const h = await totalSaturatedByAandB()
+      await runB1(h)
+      h.gate.releaseAll()
+      await h.reader.flushConversationQueues()
+      expect(queueInternals(h.reader).totalSaturationNotifiedKeys.size).toBe(0)
+      const a2 = slackHandoff('CA')
+      const b2 = slackHandoff('CB')
+      expect(await h.enqueueHeld(a2)).toEqual({ ok: true })
+      expect(await h.enqueueHeld(b2)).toEqual({ ok: true })
+      await h.gate.waitEntered(a2.providerEventId)
+      await h.gate.waitEntered(b2.providerEventId)
+      expect(await h.reader.handleSlackHandoff(slackHandoff('CC'))).toEqual(SATURATED)
+      expect(noticeChannels(h.adapter)).toEqual(['CC', 'CD', 'CC'])
+      await finish(h)
+    })
+  })
+
+  it('T-A4-b b4 · a depth-notified key refused by the total in the same per-key episode gets no notice', async () => {
+    await withQueueBounds(2, 2, async () => {
+      const h = slackHarness()
+      const a1 = slackHandoff('CA')
+      const a2 = slackHandoff('CA')
+      expect(await h.enqueueHeld(a1)).toEqual({ ok: true })
+      expect(await h.enqueueHeld(a2)).toEqual({ ok: true })
+      await h.gate.waitEntered(a1.providerEventId)
+      expect(await h.reader.handleSlackHandoff(slackHandoff('CA'))).toEqual(SATURATED)
+      // Witness: the depth notice was sent.
+      expect(noticeChannels(h.adapter)).toEqual(['CA'])
+
+      h.gate.release(a1.providerEventId)
+      await h.gate.waitEntered(a2.providerEventId)
+      const b = slackHandoff('CB')
+      expect(await h.enqueueHeld(b)).toEqual({ ok: true })
+      await h.gate.waitEntered(b.providerEventId)
+      expect(queueInternals(h.reader).totalSaturationNotifiedKeys.size).toBe(0)
+
+      expect(await h.reader.handleSlackHandoff(slackHandoff('CA'))).toEqual(SATURATED)
+      expect(noticeChannels(h.adapter)).toEqual(['CA'])
+      await finish(h)
+    })
+  })
+
+  it('T-A4-b b5 · a total-notified key later accepted gets a depth notice in its new per-key episode', async () => {
+    await withQueueBounds(1, 2, async () => {
+      const h = await totalSaturatedByAandB()
+      expect(await h.reader.handleSlackHandoff(slackHandoff('CC'))).toEqual(SATURATED)
+      expect(noticeChannels(h.adapter)).toEqual(['CC'])
+
+      h.gate.release(h.a.providerEventId)
+      await waitQueueCount(h.reader, 1)
+      const c = slackHandoff('CC')
+      expect(await h.enqueueHeld(c)).toEqual({ ok: true })
+      // Witness: C's job entered.
+      await h.gate.waitEntered(c.providerEventId)
+      expect(await h.reader.handleSlackHandoff(slackHandoff('CC'))).toEqual(SATURATED)
+      expect(noticeChannels(h.adapter)).toEqual(['CC', 'CC'])
+      expect(queueInternals(h.reader).totalSaturationNotifiedKeys.size).toBe(1)
+      await finish(h)
+    })
+  })
+
+  it('T-A4-b b6 · a key notified by the total while it had a state gets no depth notice in that episode', async () => {
+    await withQueueBounds(2, 2, async () => {
+      const h = slackHarness()
+      const a1 = slackHandoff('CA')
+      const b = slackHandoff('CB')
+      expect(await h.enqueueHeld(a1)).toEqual({ ok: true })
+      expect(await h.enqueueHeld(b)).toEqual({ ok: true })
+      await h.gate.waitEntered(a1.providerEventId)
+      await h.gate.waitEntered(b.providerEventId)
+      expect(await h.reader.handleSlackHandoff(slackHandoff('CA'))).toEqual(SATURATED)
+      // Witness: the total notice was sent.
+      expect(noticeChannels(h.adapter)).toEqual(['CA'])
+
+      h.gate.release(b.providerEventId)
+      await waitQueueCount(h.reader, 1)
+      const a3 = slackHandoff('CA')
+      expect(await h.enqueueHeld(a3)).toEqual({ ok: true })
+      // Witness: A's second job is queued behind the held first one.
+      const [stateA] = [...queueInternals(h.reader).conversationQueues.values()]
+      expect(stateA?.running).toBe(true)
+      expect(stateA?.queue).toHaveLength(1)
+
+      expect(await h.reader.handleSlackHandoff(slackHandoff('CA'))).toEqual(SATURATED)
+      expect(noticeChannels(h.adapter)).toEqual(['CA'])
+      await finish(h)
+    })
+  })
+
+  it('T-A4-e · the refused twin of an accepted Slack post gets the notice and the post runs once', async () => {
+    await withQueueBounds(2, 256, async () => {
+      const h = slackHarness()
+      const first = slackHandoff('C1')
+      expect(await h.enqueueHeld(first)).toEqual({ ok: true })
+      await h.gate.waitEntered(first.providerEventId)
+      const mention = slackHandoff('C1', { slackEventType: 'app_mention', content: 'post P' })
+      const twin = slackHandoff('C1', {
+        slackEventType: 'message',
+        content: 'post P',
+        providerMessageTs: mention.providerMessageTs,
+      })
+      expect(await h.reader.handleSlackHandoff(mention)).toEqual({ ok: true })
+      expect(await h.reader.handleSlackHandoff(twin)).toEqual(SATURATED)
+      expect(noticeCalls(h.adapter)).toHaveLength(1)
+      expect(noticeCalls(h.adapter)[0]?.[1]).toBe(CONVERSATION_QUEUE_FULL_NOTICE)
+
+      h.gate.release(first.providerEventId)
+      await h.reader.flushConversationQueues()
+      const authorizedEvents = h.gate.entered
+      expect(authorizedEvents.filter(id => id === mention.providerEventId)).toHaveLength(1)
+      expect(authorizedEvents.filter(id => id === twin.providerEventId)).toHaveLength(0)
+      // Witness: both accepted jobs reached mcp-host, P once.
+      expect(h.rpc.sendMessage).toHaveBeenCalledTimes(2)
+    })
   })
 })
