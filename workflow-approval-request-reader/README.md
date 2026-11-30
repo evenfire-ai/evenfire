@@ -54,10 +54,13 @@ parse → normalize → dispatch. Normalized payloads become one of:
   and is handed off as that command text in every conversation, whatever the
   flag; the hand-off's `mentionedTargetBot` says whether the text mentioned the
   own bot, and channel-reader answers a command without it with a notice
-  instead of a decision. A verify-signature response without `botUserId` is
-  refused with `502 slack_bot_user_id_missing`. Slack `url_verification`
-  challenges are echoed once verify-signature succeeds, which needs the bot
-  token and a working `auth.test`.
+  instead of a decision. The reader asks verify-signature for the bot identity
+  (`botIdentity: 'required'`) only for a human message, the only payload it
+  matches against the bot's mentions; an answer to that request without
+  `botUserId` is refused with `502 slack_bot_user_id_missing`. Every other
+  payload (`url_verification` challenges, button clicks, other events, a body
+  that does not parse) is verified with `botIdentity: 'not_required'`, so it
+  needs neither the bot token nor `auth.test`.
 
 Slack and Teams button decisions are acknowledged with `200` immediately and
 submitted in the background, once. The original message is updated when the
