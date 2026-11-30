@@ -171,29 +171,59 @@ workspace, every one of them must have **Only reply when mentioned** on. The
 workspace is the `team_id` that Slack's `auth.test` returns for each channel's
 bot token, not `slackSettings.workspaceId`.
 
-control-api checks this when a channel is created and when its settings are
-saved, and refuses a save that would break it. Nothing is written:
+control-api does not enforce this rule. It saves any reply setting and any bot
+token, when a channel is created and on every later save, even when the result
+breaks the rule. It reports the rule instead, and you fix the channels it names.
 
-```text
-409 { "error": "slack_shared_workspace_requires_mentions", "message": "…", "channels": […] }
-```
+While a channel is set to reply to all messages, its create and edit pages in
+the Control UI show this warning, with a link to this section:
 
-The `message`, which the Control UI shows under the form, names the conflicting
-channels. The check is strict: while a channel in the workspace replies to all
-messages next to another app, every save in that workspace is refused and names
-it, until that channel is switched to **Only reply when mentioned**. That
-channel itself can only be saved with the option on.
+> This app replies to every message in its conversations. Slack apps that share a workspace must all reply only when mentioned; otherwise one message is answered by several apps.
 
-A save is also refused when control-api cannot read a workspace it needs: `409
-slack_bot_token_missing` or `502 slack_auth_test_failed` for the saved channel's
-own bot token, and `slack_peer_workspace_unreadable` with `channel` naming
-another channel (`409` when that channel has no bot token, `502` when Slack
-refuses it). An unreadable workspace is never treated as a different one.
+The warning comes from the channel's own setting. It does not mean that
+another app was found in the same workspace.
 
-A change of credentials alone is not checked: a new bot token saved on a channel
-is accepted even when it moves the channel into a workspace where the rule
-breaks. control-api logs an error for every channel that breaks the rule each
-time it starts, and the next settings save in that workspace is refused.
+To find and fix the channels that break the rule:
+
+1. **Find the channels.** Use both sources:
+   - The Control UI channel list, **Slack** tab. A warning above the table
+     names every channel on that tab that replies to all messages.
+   - The control-api log. Each time control-api starts, it logs one error per
+     channel that breaks the rule, with `event: slack_shared_workspace_violation`
+     and the fields `name`, `namespace`, `workspace` (the `team_id`) and
+     `conflictingChannels` (the other channels in that workspace, as
+     `namespace/name`). It ends with one `slack_shared_workspace_startup_check`
+     line that counts `slackChannels`, `unreadableChannels`,
+     `violatingChannels` and `workspaceMismatches`.
+
+     ```bash
+     kubectl -n control-plane logs deploy/control-api | grep slack_shared_workspace
+     ```
+
+2. **Know what each source misses.**
+   - The list banner names every channel the list shows as Slack with replies to
+     all messages, in any workspace, whether or not another app shares it. It
+     does not show a channel whose only Slack data is its reply settings.
+   - When any Slack channel replies to all messages, the log reads every Slack
+     channel's workspace from Slack, so it also counts a channel whose only
+     Slack data is its reply settings. It names a channel only
+     when another channel whose workspace it could read is in the same
+     workspace. A channel whose workspace it cannot read is skipped: no bot
+     token or a refused `auth.test` logs
+     `slack_shared_workspace_startup_auth_test_failed`, any other failure to read
+     the channel's Secret logs `slack_shared_workspace_startup_channel_unreadable`,
+     and both count in `unreadableChannels`. The log is complete only when the
+     `slack_shared_workspace_startup_check` line shows `unreadableChannels: 0`.
+     When listing the channels fails, control-api logs
+     `slack_shared_workspace_startup_list_failed` and no
+     `slack_shared_workspace_startup_check` line: nothing was checked.
+
+3. **Fix each channel.** Open it in the Control UI, set **Reply behavior** to
+   **Only when mentioned**, and save.
+
+4. **Confirm.** The fix needs no restart of control-api. The next time
+   control-api starts, its `slack_shared_workspace_startup_check` line shows
+   `violatingChannels: 0` and `unreadableChannels: 0`.
 
 ### If you are pasting a Request URL by hand
 
