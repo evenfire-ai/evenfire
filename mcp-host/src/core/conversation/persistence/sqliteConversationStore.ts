@@ -1227,6 +1227,7 @@ export class SqliteConversationStore implements ConversationStore {
   async listActiveChannelAttachments(
     sessionKey: string,
     linkedUserId: string,
+    limit: number,
     nowEpoch: number = Date.now() / 1000
   ): Promise<RetainedChannelAttachmentRow[]> {
     return this.persistQueue.enqueueSync<RetainedChannelAttachmentRow[]>(
@@ -1234,6 +1235,7 @@ export class SqliteConversationStore implements ConversationStore {
         kind: 'list_active_channel_attachments',
         sessionKey,
         linkedUserId,
+        limit,
         nowEpoch,
       },
       sessionKey

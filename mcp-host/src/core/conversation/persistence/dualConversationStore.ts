@@ -393,9 +393,19 @@ export class DualConversationStore implements ConversationStore {
     return this.sqlite.insertChannelAttachment(row)
   }
 
-  async listActiveChannelAttachments(sessionKey: string, linkedUserId: string, nowEpoch?: number) {
+  async listActiveChannelAttachments(
+    sessionKey: string,
+    linkedUserId: string,
+    limit: number,
+    nowEpoch?: number
+  ) {
     return (
-      (await this.sqlite.listActiveChannelAttachments?.(sessionKey, linkedUserId, nowEpoch)) ?? []
+      (await this.sqlite.listActiveChannelAttachments?.(
+        sessionKey,
+        linkedUserId,
+        limit,
+        nowEpoch
+      )) ?? []
     )
   }
 

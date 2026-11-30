@@ -394,6 +394,8 @@ export type WorkerOp =
       kind: 'list_active_channel_attachments'
       sessionKey: string
       linkedUserId: string
+      /** X402: maximum rows returned, newest first. */
+      limit: number
       nowEpoch: number
     }
   | {

@@ -625,6 +625,8 @@ export function prepareStatements(db: Database): PreparedStatements {
     // X113: in the three pin statements below, `s.state != 'ended'` in the
     // direct sessions subquery is implied by the IN list but lets SQLite use the
     // partial index idx_sessions_active_session_key instead of scanning sessions.
+    // X402: listActiveChannelAttachments returns only the newest @limit rows,
+    // newest first; hydrateActiveChannelAttachments restores ascending order.
     listActiveChannelAttachments: db.prepare(`
       SELECT ca.*
         FROM conversation_attachments ca
@@ -648,7 +650,8 @@ export function prepareStatements(db: Database): PreparedStatements {
                 AND s.state != 'ended'
            )
          )
-       ORDER BY ca.created_at ASC, ca.attachment_id ASC
+       ORDER BY ca.created_at DESC, ca.attachment_id DESC
+       LIMIT @limit
     `),
     getChannelAttachmentForOwner: db.prepare(`
       SELECT ca.*

@@ -411,9 +411,11 @@ export interface ConversationStore {
   insertChannelAttachment?(
     row: RetainedChannelAttachmentRow
   ): Promise<InsertChannelAttachmentResult>
+  /** X402: the newest `limit` active rows, newest first. */
   listActiveChannelAttachments?(
     sessionKey: string,
     linkedUserId: string,
+    limit: number,
     nowEpoch?: number
   ): Promise<RetainedChannelAttachmentRow[]>
   getChannelAttachmentForOwner?(

@@ -989,6 +989,7 @@ export async function dispatch(op: WorkerOp, deps: DispatcherDeps): Promise<unkn
       return s.listActiveChannelAttachments.all({
         session_key: op.sessionKey,
         linked_user_id: op.linkedUserId,
+        limit: op.limit,
         now_epoch: op.nowEpoch,
       }) as RetainedChannelAttachmentRow[]
     }

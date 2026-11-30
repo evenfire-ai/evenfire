@@ -21,6 +21,7 @@ import type {
   SessionRow,
   SweptChannelAttachmentRef,
 } from '../db/worker/protocol'
+import { CHANNEL_ATTACHMENT_HYDRATION_LIMIT } from '../internalTools/channelAttachmentHydration'
 import {
   ChannelAttachmentStore,
   ChannelAttachmentStoreError,
@@ -489,6 +490,7 @@ describe('X2 & X3 — ChannelAttachmentStore, SQLite migration 020, and worker o
         kind: 'list_active_channel_attachments',
         sessionKey: session.session_key,
         linkedUserId: 'linked-user-a',
+        limit: CHANNEL_ATTACHMENT_HYDRATION_LIMIT,
         nowEpoch: pastTtl,
       },
       deps

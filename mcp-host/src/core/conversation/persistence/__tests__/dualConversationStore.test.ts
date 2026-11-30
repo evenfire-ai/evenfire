@@ -1,4 +1,9 @@
 import { describe, expect, it, vi } from 'vitest'
+import { buildAttachmentFileReference, classifyBytes } from '@clerum/gfs-interaction-policy'
+import {
+  CHANNEL_ATTACHMENT_HYDRATION_LIMIT,
+  hydrateActiveChannelAttachments,
+} from '../../../../internalTools/channelAttachmentHydration'
 import { ConversationManager } from '../../conversation'
 import { InMemoryConversationStore } from '../../conversationStore'
 import { DualConversationStore } from '../dualConversationStore'
@@ -346,12 +351,18 @@ describe('DualConversationStore — dual-write parity', () => {
       const active = await dual.listActiveChannelAttachments(
         sessionKey,
         'linked-dual-a',
+        CHANNEL_ATTACHMENT_HYDRATION_LIMIT,
         nowEpoch + 10
       )
       expect(active.map(r => r.attachment_id)).toEqual(['att-dual-1'])
       // Cross-user isolation witness: other user sees 0 rows.
       expect(
-        await dual.listActiveChannelAttachments(sessionKey, 'linked-dual-b', nowEpoch + 10)
+        await dual.listActiveChannelAttachments(
+          sessionKey,
+          'linked-dual-b',
+          CHANNEL_ATTACHMENT_HYDRATION_LIMIT,
+          nowEpoch + 10
+        )
       ).toEqual([])
 
       // 3) getChannelAttachmentForOwner
@@ -418,6 +429,100 @@ describe('DualConversationStore — dual-write parity', () => {
       expect(ended).toEqual({ ended: true, sessionId: convB.id })
       expect(memory.get(sessionKey)).toBeUndefined()
       expect(await dual.loadAllPendingApprovals()).toEqual([])
+    } finally {
+      await sqlite.shutdown()
+    }
+  })
+
+  it('L13-T1 (R410, R411): the active list returns the newest `limit` rows and hydration keeps them ascending', async () => {
+    const sqlite = makeSqliteStore({ cacheSize: 8 })
+    try {
+      const memory = new InMemoryConversationStore()
+      const dual = new DualConversationStore(memory, sqlite.store)
+      const sessionKey = 'U_L13:slack:C_L13:default'
+      const linkedUserId = 'linked-l13'
+      const nowEpoch = 1_700_000_000
+      // Owner decision D9: the hydration window is 50 rows.
+      const limit = 50
+      const total = limit + 5
+      const bytes = Buffer.from('l13 retained text attachment\n')
+      const classification = classifyBytes({
+        bytes,
+        totalByteLength: bytes.length,
+        declaredMediaType: 'text/plain',
+        filename: 'l13.txt',
+      })
+      const ids: string[] = []
+      for (let i = 0; i < total; i++) {
+        const attachmentId = `att-l13-${String(i).padStart(3, '0')}`
+        const ref = buildAttachmentFileReference({
+          attachmentId,
+          messageId: `msg-l13-${i}`,
+          name: `l13-${i}.txt`,
+          declaredMediaType: 'text/plain',
+          byteLength: bytes.length,
+          digestHex: 'b'.repeat(64),
+          classification,
+        })
+        if (!ref.ok) throw new Error(ref.message)
+        await sqlite.store.insertChannelAttachment({
+          attachment_id: attachmentId,
+          session_key: sessionKey,
+          linked_user_id: linkedUserId,
+          provider_event_id: `evt-l13-${i}`,
+          provider_attachment_id: `patt-l13-${i}`,
+          storage_rel_path: `00000000-0000-4000-8000-${String(i).padStart(12, '0')}.bin`,
+          sha256: 'b'.repeat(64),
+          byte_length: bytes.length,
+          file_reference_json: JSON.stringify(ref.value),
+          width: null,
+          height: null,
+          visual_valid: 0,
+          created_at: nowEpoch - total + i,
+          expires_at: nowEpoch + 3600,
+          status: 'ready',
+        })
+        ids.push(attachmentId)
+      }
+      // Witness: every seeded row is active and stored.
+      expect(
+        sqlite.worker.db.prepare('SELECT COUNT(*) AS n FROM conversation_attachments').get()
+      ).toEqual({
+        n: total,
+      })
+      const newestAscending = ids.slice(total - limit)
+      const newest = ids[total - 1]!
+
+      // R410 on sqlite and dual: the newest `limit` rows, newest first; the
+      // five oldest rows are outside the window.
+      for (const store of [sqlite.store, dual]) {
+        const rows = await store.listActiveChannelAttachments(
+          sessionKey,
+          linkedUserId,
+          limit,
+          nowEpoch
+        )
+        expect(rows.map(r => r.attachment_id)).toEqual([...newestAscending].reverse())
+      }
+      // R411: a limit at or above the active row count returns every row.
+      expect(
+        await sqlite.store.listActiveChannelAttachments(sessionKey, linkedUserId, total, nowEpoch)
+      ).toHaveLength(total)
+
+      // Hydration restores ascending order and keeps the newest (current-turn) row.
+      const hydrated = await hydrateActiveChannelAttachments({
+        conversationStore: sqlite.store,
+        sessionKey,
+        linkedUserId,
+        currentTurnAttachmentIds: [newest],
+        nowEpoch,
+      })
+      expect(hydrated.map(h => h.row.attachment_id)).toEqual(newestAscending)
+      expect(hydrated.at(-1)?.row.attachment_id).toBe(newest)
+      expect(hydrated.at(-1)?.isCurrentTurn).toBe(true)
+      expect(hydrated.filter(h => h.isCurrentTurn)).toHaveLength(1)
+      // Hydration uses the D9 window.
+      expect(CHANNEL_ATTACHMENT_HYDRATION_LIMIT).toBe(limit)
     } finally {
       await sqlite.shutdown()
     }
