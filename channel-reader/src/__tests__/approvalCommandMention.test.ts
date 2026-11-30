@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { readFileSync } from 'node:fs'
 import type { SlackMessageHandoff } from '../handoffServer'
 import { ChannelReader, type ChannelReaderOptions } from '../main'
 import { type MessageResponse, RPCClient } from '../rpcClient'
@@ -412,5 +413,37 @@ describe('Teams and Telegram text approval commands', () => {
     }
     expect(casesRun).toBe(cases.length)
     expect(casesRun).toBeGreaterThan(0)
+  })
+})
+
+// The slack.message body the approval reader posts; the reader's own test asserts
+// that its hand-off client produces exactly this file.
+const READER_SLACK_MESSAGE_HANDOFF_BODY = new URL(
+  '../../../workflow-approval-request-reader/test/fixtures/slack-message-handoff-body.json',
+  import.meta.url
+)
+
+describe('the hand-off body the approval reader produces', () => {
+  it('a mentioned approval command from the reader decides the pending approval', async () => {
+    const body = JSON.parse(
+      readFileSync(READER_SLACK_MESSAGE_HANDOFF_BODY, 'utf8')
+    ) as SlackMessageHandoff
+    expect(body.mentionedTargetBot).toBe(true)
+    const { reader, rpc, sent } = slackReader()
+    vi.mocked(rpc.sendMessage).mockResolvedValueOnce(waitingApproval)
+    await expect(
+      reader.handleSlackHandoff({
+        ...body,
+        content: '<@U0OTHERUSER> run the tool',
+        providerEventId: `${body.providerEventId}-prime`,
+        providerMessageTs: '1764500000.000050',
+      })
+    ).resolves.toEqual({ ok: true })
+
+    await expect(reader.handleSlackHandoff(body)).resolves.toEqual({ ok: true })
+
+    expect(rpc.authorizeProviderMessage).toHaveBeenCalledTimes(2)
+    expect(rpc.sendApproval).toHaveBeenCalledOnce()
+    expect(notices(sent)).toEqual([])
   })
 })

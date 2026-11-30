@@ -1,0 +1,16 @@
+{
+  "kind": "slack.message",
+  "content": "/approve",
+  "providerUserId": "U0FIXTUREUSER",
+  "providerWorkspaceId": "T0FIXTURE1",
+  "providerChannelId": "C0FIXTURE1",
+  "providerEventId": "slack:T0FIXTURE1:C0FIXTURE1:1764500000.000100",
+  "providerMessageTs": "1764500000.000100",
+  "responseThreadTs": "1764500000.000100",
+  "mentionedTargetBot": true,
+  "providerTarget": {
+    "hostRef": "agent-a",
+    "communicationChannelNamespace": "channels",
+    "communicationChannelName": "slack-app"
+  }
+}
