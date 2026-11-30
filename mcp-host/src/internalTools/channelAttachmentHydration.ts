@@ -4,7 +4,11 @@
  * per-read byte loader for native tools (`clerum__attachment_read`,
  * `clerum__document_read`, `clerum__gfs_save_attachment`).
  */
-import { type FileReferenceV1, parseFileReferenceV1 } from '@clerum/gfs-interaction-policy'
+import {
+  type FileReferenceV1,
+  parseFileReferenceV1,
+  quotePromptValue,
+} from '@clerum/gfs-interaction-policy'
 import type { ConversationStore } from '../core/conversation/conversationStore'
 import type {
   TurnContextAttachedFile,
@@ -277,6 +281,9 @@ function describeReadability(item: HydratedChannelAttachment): string {
 /**
  * Deterministic confirmation reply for attachment-only channel turns (`X9`,
  * `R2`, `R8`, `R13`, `R33`, `R53`). Zero LLM calls, zero tool executions.
+ * The reply is persisted as an assistant message and replays into later
+ * prompts, so every channel-supplied value in it (file name, ingest error
+ * file name, message and code) is quoted with `quotePromptValue` (R1-M13).
  */
 export function buildAttachmentOnlyConfirmationReply(params: {
   received: readonly HydratedChannelAttachment[]
@@ -289,7 +296,7 @@ export function buildAttachmentOnlyConfirmationReply(params: {
   if (received.length > 0) {
     lines.push(received.length === 1 ? 'Received 1 file:' : `Received ${received.length} files:`)
     for (const item of received) {
-      lines.push(`- ${item.fileReference.name} — ${describeReadability(item)}`)
+      lines.push(`- ${quotePromptValue(item.fileReference.name)} — ${describeReadability(item)}`)
     }
   }
 
@@ -302,7 +309,9 @@ export function buildAttachmentOnlyConfirmationReply(params: {
     )
     for (const err of errors) {
       const label = err.filename?.trim() || 'attachment'
-      lines.push(`- ${label}: ${err.message} (${err.code})`)
+      lines.push(
+        `- ${quotePromptValue(label)}: ${quotePromptValue(err.message)} (${quotePromptValue(err.code)})`
+      )
     }
   }
 
