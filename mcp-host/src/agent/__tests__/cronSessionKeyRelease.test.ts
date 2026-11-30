@@ -66,7 +66,7 @@ describe('M8-T2 · Teams-thread cron origin releases its session after a connect
             content: lastIsTool ? 'Boards: A, B' : null,
             tool_calls: lastIsTool ? null : [{ id: `tc_${llmCalls}`, name: TOOL, arguments: {} }],
             usage: { input_tokens: 10, output_tokens: 5, total_tokens: 15 },
-            finish_reason: lastIsTool ? FinishReason.Stop : FinishReason.ToolCalls,
+            finish_reason: lastIsTool ? FinishReason.Stop : FinishReason.ToolUse,
           }
         }),
         getProviderType: () => 'openai' as const,
