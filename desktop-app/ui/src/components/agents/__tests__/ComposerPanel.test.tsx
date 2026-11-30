@@ -347,10 +347,11 @@ describe.each([
   })
 
   it('uses the composer shell as the text area focus indicator', () => {
-    const textareaFocusRule = cssRule('\\.composer-input-shell textarea:focus-visible')
+    const textareaFocusRule = cssRule('\\.composer-input-shell textarea:focus')
     const shellFocusRule = cssRule('\\.composer-input-shell:focus-within')
 
-    expect(textareaFocusRule).toMatch(/outline\s*:\s*none/)
+    expect(textareaFocusRule).toMatch(/border-color\s*:\s*transparent/)
+    expect(textareaFocusRule).toMatch(/box-shadow\s*:\s*none/)
     expect(shellFocusRule).toMatch(/border-color\s*:/)
     expect(shellFocusRule).toMatch(/box-shadow\s*:/)
   })
@@ -481,10 +482,12 @@ describe('ComposerPanel reference submenu portaling', () => {
 
   it('keeps the menu mounted through a mousedown on a portaled submenu item so its click fires', async () => {
     // A clickable plugin so the submenu holds a real menuitem, not an empty state.
-    window.clerum.workflows.list = vi.fn(async (): Promise<WorkflowRecipeListResult> => ({
-      items: [{ metadata: { namespace: 'ns', name: 'plug-a' } }],
-      count: 1,
-    }))
+    window.clerum.workflows.list = vi.fn(
+      async (): Promise<WorkflowRecipeListResult> => ({
+        items: [{ metadata: { namespace: 'ns', name: 'plug-a' } }],
+        count: 1,
+      })
+    )
     render(<ComposerPanel inline={false} />)
 
     fireEvent.click(screen.getByRole('button', { name: 'Add context' }))
