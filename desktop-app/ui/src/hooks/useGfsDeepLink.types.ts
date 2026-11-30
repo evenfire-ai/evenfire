@@ -30,9 +30,10 @@ export interface GfsDeepLinkRefs {
 export interface GfsDeepLinkInboxOptions {
   /**
    * The controller object of this render, never a destructured copy, so reads happen at the
-   * same points as before the extraction. These are render-snapshot values, not live ones:
-   * a field that must still be current after an await has to be in the effect's dependencies
-   * (a change cancels the stale run) or be read from a ref.
+   * same points as before the extraction. These are render-snapshot values, not live ones.
+   * The subscription effect's cleanup cancels a stale run when a dependency changes; the purge
+   * effect has no cleanup, so a stale purge run is discarded only by the generation compare
+   * after each await. Anything else that must be current after an await is read from a ref.
    */
   vm: Pick<AppController, 'authenticatedPrincipalIdentity' | 'pushToast'>
   refs: GfsDeepLinkRefs
