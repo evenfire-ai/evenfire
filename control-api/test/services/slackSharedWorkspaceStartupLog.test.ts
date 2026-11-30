@@ -256,6 +256,39 @@ describe('startup report of the shared-workspace mention rule', () => {
     expectNoToken(tokens)
   })
 
+  it('a missing Secret is reported as no token', async () => {
+    // The fake's getSecret rejects with the real client's ApiException(404),
+    // whose status is on `.code`.
+    const c = fakeSlackChannelCluster()
+    c.addChannel('no-secret', slackSpec({ flag: false, secret: 'no-secret-credentials' }))
+    const gateway = c.gateway
+
+    await runSlackSharedWorkspaceStartupCheck(gateway as unknown as K8sGateway)
+
+    expect(gateway.getSecret).toHaveBeenCalledWith('no-secret-credentials', 'channels')
+    await expect(gateway.getSecret.mock.results[0]!.value).rejects.toBeInstanceOf(ApiException)
+    expect(errorEvents()).toEqual([
+      {
+        event: 'slack_shared_workspace_startup_auth_test_failed',
+        channel: 'channels/no-secret',
+        providerError: 'slack_bot_token_missing',
+      },
+    ])
+    expect(errorEvents().map(event => event.event)).not.toContain(
+      'slack_shared_workspace_startup_channel_unreadable'
+    )
+    expect(infoEvents()).toEqual([
+      {
+        event: 'slack_shared_workspace_startup_check',
+        slackChannels: 1,
+        unreadableChannels: 1,
+        violatingChannels: 0,
+        workspaceMismatches: 0,
+      },
+    ])
+    expect(fake.requests).toHaveLength(0)
+  })
+
   it('a channel with only the reply flags is reported when it breaks the rule', async () => {
     const { gateway, tokens } = cluster([
       { name: 'flags-only', flag: false, workspace: T1, onlyReplyFlags: true },

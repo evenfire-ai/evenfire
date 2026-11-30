@@ -1,5 +1,6 @@
 import { vi } from 'vitest'
 import express from 'express'
+import { ApiException } from '@kubernetes/client-node'
 import { randomUUID } from 'node:crypto'
 import { clerumErrorHandler } from '../../src/http/errorHandler.js'
 import type { K8sGateway } from '../../src/k8s.js'
@@ -17,8 +18,24 @@ type StoredChannel = {
   spec: Record<string, unknown>
 }
 
-function notFound(what: string): Error {
-  return Object.assign(new Error(`${what} not found`), { statusCode: 404 })
+/**
+ * The error the real client throws for a missing object: an ApiException whose
+ * status is on `.code`, with a metav1.Status body.
+ */
+function notFound(what: string): ApiException<unknown> {
+  return new ApiException(
+    404,
+    `${what} not found`,
+    {
+      kind: 'Status',
+      apiVersion: 'v1',
+      status: 'Failure',
+      message: `${what} not found`,
+      reason: 'NotFound',
+      code: 404,
+    },
+    { 'content-type': 'application/json' }
+  )
 }
 
 function b64(value: string): string {
