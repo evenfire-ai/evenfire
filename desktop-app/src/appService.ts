@@ -2526,7 +2526,7 @@ export class AppService {
       throw new Error('Desktop environment discovery binding mismatch')
     }
     const origin = validateProfileUiOrigin(discovery.profileUiBaseUrl, binding.restBaseUrl)
-    let resolvedOrigin = origin
+    let resolvedOrigin: string | undefined = origin
     await this.withNativeAuthEnvironmentCommit(async () => {
       if (binding.profileId) {
         this.assertProfileOriginBinding(binding, forBrowser, forBrowser)
@@ -2539,8 +2539,11 @@ export class AppService {
           sameDesktopRestEndpoint(cachedProfile.externalRestApiBaseUrl, currentBinding.restBaseUrl)
         if (cachedBindingMatches) {
           const outcome = await persistProfileOriginForBinding(currentBinding, origin)
-          if (outcome.profileUiBaseUrl === null) throw new Error('Invalid Profile UI origin')
-          resolvedOrigin = outcome.profileUiBaseUrl
+          if (outcome.kind !== 'unavailable') {
+            if (outcome.profileUiBaseUrl === null) throw new Error('Invalid Profile UI origin')
+            resolvedOrigin = outcome.profileUiBaseUrl
+          }
+          // A persistence failure does not demote this validated selected-server origin.
         }
       } else this.assertProfileOriginBinding(binding)
     })

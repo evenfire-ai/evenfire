@@ -73,6 +73,7 @@ export type ProfileOriginBinding = {
 export type ProfileOriginPersistenceOutcome =
   | { kind: 'existing'; profileUiBaseUrl: string | null }
   | { kind: 'persisted'; profileUiBaseUrl: string }
+  | { kind: 'unavailable'; reason: 'read' | 'parse' | 'binding' | 'write' }
 
 const DEFAULT_APP_NAME = 'Evenfire'
 const LOCALHOST_OPTION_ID = '__localhost__'
@@ -1117,9 +1118,22 @@ export async function persistProfileOriginForBinding(
   ) {
     throw new Error('Profile UI deployment changed')
   }
-  const disk = JSON.parse(await fsp.readFile(profile.filePath, 'utf8')) as unknown
+  let diskText: string
+  try {
+    diskText = await fsp.readFile(profile.filePath, 'utf8')
+  } catch {
+    // Optional origin persistence must not turn a valid discovery into failure.
+    return { kind: 'unavailable', reason: 'read' }
+  }
+  let disk: unknown
+  try {
+    disk = JSON.parse(diskText) as unknown
+  } catch {
+    // Keep the parse failure explicit while leaving cache and disk untouched.
+    return { kind: 'unavailable', reason: 'parse' }
+  }
   if (!disk || typeof disk !== 'object' || Array.isArray(disk)) {
-    throw new Error('Invalid saved desktop profile')
+    return { kind: 'unavailable', reason: 'parse' }
   }
   const fields = disk as Record<string, unknown>
   if (
@@ -1127,7 +1141,7 @@ export async function persistProfileOriginForBinding(
     !sameDesktopRestEndpoint(fields.externalRestApiBaseUrl, binding.restBaseUrl) ||
     !sameOptionalEndpoint(String(fields.rpcProxyBaseUrl || ''), binding.rpcBaseUrl)
   ) {
-    throw new Error('Saved desktop profile binding changed')
+    return { kind: 'unavailable', reason: 'binding' }
   }
   if (Object.prototype.hasOwnProperty.call(fields, 'profileUiBaseUrl')) {
     let profileUiBaseUrl: string | null
@@ -1140,11 +1154,16 @@ export async function persistProfileOriginForBinding(
     profile.config = { ...profile.config, profileUiBaseUrl }
     return { kind: 'existing', profileUiBaseUrl }
   }
-  await fsp.writeFile(
-    profile.filePath,
-    JSON.stringify({ ...fields, profileUiBaseUrl: origin }, null, 2),
-    { encoding: 'utf8', mode: 0o600 }
-  )
+  try {
+    await fsp.writeFile(
+      profile.filePath,
+      JSON.stringify({ ...fields, profileUiBaseUrl: origin }, null, 2),
+      { encoding: 'utf8', mode: 0o600 }
+    )
+  } catch {
+    // Report optional persistence failure without claiming or caching a save.
+    return { kind: 'unavailable', reason: 'write' }
+  }
   profile.config = { ...profile.config, profileUiBaseUrl: origin }
   return { kind: 'persisted', profileUiBaseUrl: origin }
 }

@@ -280,9 +280,10 @@ describe('desktop runtime config', () => {
       return write(...(args as Parameters<typeof fsp.writeFile>))
     })
     try {
-      await expect(runtime.persistProfileOriginForBinding(identity, profile)).rejects.toThrow(
-        'fixture profile write denied'
-      )
+      await expect(runtime.persistProfileOriginForBinding(identity, profile)).resolves.toEqual({
+        kind: 'unavailable',
+        reason: 'write',
+      })
     } finally {
       failure.mockRestore()
     }
