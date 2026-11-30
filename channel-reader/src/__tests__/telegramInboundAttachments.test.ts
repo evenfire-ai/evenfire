@@ -21,6 +21,14 @@ const grammy = vi.hoisted(() => ({
       getFile: ReturnType<typeof vi.fn>
     }
   }>,
+  // One-shot replacements for the next `bot.start` calls (R1-L8 tests): each entry
+  // receives the start options and the bot instance, and returns the start promise.
+  startOverrides: [] as Array<
+    (
+      opts: { onStart?: (info: { username: string; id: number }) => void } | undefined,
+      bot: { on: ReturnType<typeof vi.fn> }
+    ) => Promise<void>
+  >,
 }))
 
 const mockCfg = vi.hoisted(() => ({
@@ -53,6 +61,8 @@ vi.mock('grammy', () => ({
       start: vi.fn(function (opts?: {
         onStart?: (info: { username: string; id: number }) => void
       }) {
+        const override = grammy.startOverrides.shift()
+        if (override) return override(opts, instance)
         opts?.onStart?.({ username: 'test_bot', id: 888001 })
         return Promise.resolve()
       }),
@@ -94,6 +104,7 @@ function sha256Hex(buf: Buffer): string {
 
 beforeEach(() => {
   grammy.instances.length = 0
+  grammy.startOverrides.length = 0
   mockCfg.telegramApiRoot = 'https://api.telegram.org'
   mockCfg.channelAttachmentMaxBytes = 20_971_520
   mockCfg.channelAttachmentMaxCount = 10
@@ -1057,4 +1068,288 @@ describe('Telegram inbound attachments (X6)', () => {
       { type: 'italic', offset: 0, length: 4 },
     ])
   })
+})
+
+// R1-L8: a connection reset must not drop an album that is still buffered. Album items
+// were already fetched from Telegram, so a dropped buffer is never redelivered.
+describe('Telegram reset flushes buffered albums (R1-L8)', () => {
+  const ALLOWED = new Set(['123456'])
+  const PRIVATE_CHAT_ID = '111222'
+  const GROUP_CHAT_ID = '-100777'
+  const PRIVATE_OPTIONS = { telegramChatType: 'private' as const, providerTarget: PROVIDER_TARGET }
+  const GROUP_OPTIONS = {
+    telegramChatType: 'group' as const,
+    replyOnlyWhenMentioned: true,
+    providerTarget: PROVIDER_TARGET,
+  }
+
+  function albumCtx(params: {
+    chatId: number
+    chatType: 'private' | 'group'
+    senderId: number
+    messageId: number
+    mediaGroupId: string
+    fileUniqueId: string
+    caption?: string
+    captionEntities?: Array<{ type: string; offset: number; length: number }>
+  }) {
+    return {
+      from: { id: params.senderId, username: `user${params.senderId}` },
+      chat: { id: params.chatId, type: params.chatType },
+      message: {
+        message_id: params.messageId,
+        date: 1700000700,
+        media_group_id: params.mediaGroupId,
+        ...(params.caption === undefined ? {} : { caption: params.caption }),
+        ...(params.captionEntities ? { caption_entities: params.captionEntities } : {}),
+        photo: [
+          {
+            file_id: `file-${params.fileUniqueId}`,
+            file_unique_id: params.fileUniqueId,
+            width: 640,
+            height: 480,
+          },
+        ],
+      },
+    }
+  }
+
+  function privateAlbum(handler: (ctx: unknown) => void, mediaGroupId: string, ids: string[]) {
+    ids.forEach((fileUniqueId, index) =>
+      handler(
+        albumCtx({
+          chatId: Number(PRIVATE_CHAT_ID),
+          chatType: 'private',
+          senderId: 123456,
+          messageId: 700 + index,
+          mediaGroupId,
+          fileUniqueId,
+          ...(index === 0 ? { caption: 'album caption' } : {}),
+        })
+      )
+    )
+  }
+
+  async function flushMicrotasks(): Promise<void> {
+    for (let i = 0; i < 20; i += 1) await Promise.resolve()
+  }
+
+  function startThatFailsLater(): () => void {
+    let failPolling: ((err: Error) => void) | null = null
+    grammy.startOverrides.push(opts => {
+      opts?.onStart?.({ username: 'test_bot', id: 888001 })
+      return new Promise<void>((_resolve, reject) => {
+        failPolling = reject
+      })
+    })
+    return () => {
+      if (!failPolling) throw new Error('bot.start was not called')
+      failPolling(new Error('Call to getUpdates failed: Conflict'))
+    }
+  }
+
+  it('L8-T1 · polling failure after connect flushes the buffered album into the instance', async () => {
+    vi.useFakeTimers()
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+    const failPolling = startThatFailsLater()
+    const adapter = new TelegramAdapter(null)
+    await adapter.connect({ telegramBotToken: TEST_TOKEN })
+    const handler = getMessageHandler(grammy.instances[0]!)
+    expect(await adapter.fetchMessages(PRIVATE_CHAT_ID, ALLOWED, PRIVATE_OPTIONS)).toEqual([])
+
+    privateAlbum(handler, 'mg-poll-fail', ['ua1', 'ua2'])
+    vi.advanceTimersByTime(TELEGRAM_MEDIA_GROUP_DEBOUNCE_MS - 1)
+    // The album is still buffered: its debounce timer has not fired.
+    expect(vi.getTimerCount()).toBe(1)
+
+    failPolling()
+    await flushMicrotasks()
+    // Liveness witness: the start-failure handler (the reset caller after connect) ran.
+    expect(errorSpy).toHaveBeenCalledWith('[Telegram] Failed to start bot:', expect.anything())
+    expect(vi.getTimerCount()).toBe(0)
+
+    const fetched = await adapter.fetchMessages(PRIVATE_CHAT_ID, ALLOWED, PRIVATE_OPTIONS)
+    expect(fetched).toHaveLength(1)
+    expect(fetched[0]!.content).toBe('album caption')
+    expect(fetched[0]!.attachments?.map(a => a.providerAttachmentId)).toEqual(['ua1', 'ua2'])
+    expect(await adapter.fetchMessages(PRIVATE_CHAT_ID, ALLOWED, PRIVATE_OPTIONS)).toEqual([])
+  })
+
+  it('L8-T1 · a failed connect flushes the album buffered during start into the instance', async () => {
+    vi.useFakeTimers()
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+    const adapter = new TelegramAdapter(null)
+    expect(await adapter.fetchMessages(PRIVATE_CHAT_ID, ALLOWED, PRIVATE_OPTIONS)).toEqual([])
+    // Updates arrive while start runs, then start returns without reporting startup,
+    // so connect fails through its own catch (not through the start-failure handler).
+    grammy.startOverrides.push((_opts, bot) => {
+      const handler = getMessageHandler(bot)
+      privateAlbum(handler, 'mg-connect-fail', ['uc1', 'uc2'])
+      expect(vi.getTimerCount()).toBe(1)
+      return Promise.resolve()
+    })
+
+    await expect(adapter.connect({ telegramBotToken: TEST_TOKEN })).rejects.toThrow(
+      'Telegram bot did not report startup'
+    )
+    expect(errorSpy).toHaveBeenCalledWith('[Telegram] Failed to initialize bot:', expect.any(Error))
+    expect(errorSpy).not.toHaveBeenCalledWith('[Telegram] Failed to start bot:', expect.anything())
+    expect(vi.getTimerCount()).toBe(0)
+
+    const fetched = await adapter.fetchMessages(PRIVATE_CHAT_ID, ALLOWED, PRIVATE_OPTIONS)
+    expect(fetched).toHaveLength(1)
+    expect(fetched[0]!.attachments?.map(a => a.providerAttachmentId)).toEqual(['uc1', 'uc2'])
+  })
+
+  it('L8-T1 · a reset with no buffered album adds nothing and a single message is still returned', async () => {
+    vi.useFakeTimers()
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+
+    const failEmpty = startThatFailsLater()
+    const empty = new TelegramAdapter(null)
+    await empty.connect({ telegramBotToken: TEST_TOKEN })
+    expect(await empty.fetchMessages(PRIVATE_CHAT_ID, ALLOWED, PRIVATE_OPTIONS)).toEqual([])
+    failEmpty()
+    await flushMicrotasks()
+    expect(errorSpy).toHaveBeenCalledTimes(1)
+    expect(await empty.fetchMessages(PRIVATE_CHAT_ID, ALLOWED, PRIVATE_OPTIONS)).toEqual([])
+
+    const failSingle = startThatFailsLater()
+    const single = new TelegramAdapter(null)
+    await single.connect({ telegramBotToken: TEST_TOKEN })
+    const handler = getMessageHandler(grammy.instances[1]!)
+    expect(await single.fetchMessages(PRIVATE_CHAT_ID, ALLOWED, PRIVATE_OPTIONS)).toEqual([])
+    handler({
+      from: { id: 123456, username: 'alice' },
+      chat: { id: Number(PRIVATE_CHAT_ID), type: 'private' },
+      message: { message_id: 710, date: 1700000710, text: 'plain text' },
+    })
+    failSingle()
+    await flushMicrotasks()
+    expect(errorSpy).toHaveBeenCalledTimes(2)
+    expect(vi.getTimerCount()).toBe(0)
+
+    const fetched = await single.fetchMessages(PRIVATE_CHAT_ID, ALLOWED, PRIVATE_OPTIONS)
+    expect(fetched.map(m => m.messageId)).toEqual(['710'])
+    expect(fetched[0]!.attachments).toBeUndefined()
+  })
+
+  // shutdownAdapters (channel-reader/src/main.ts) disconnects every adapter and then clears
+  // the adapter map, so in a restart or stop the instance that holds the flushed album is
+  // discarded with every other undrained message. That loss is pre-existing and is tracked
+  // as the follow-up "R1-L8 residual"; this test pins the flush into the instance only.
+  it('L8-T2 · disconnect flushes a buffered album into the instance (shutdownAdapters then discards it: R1-L8 residual)', async () => {
+    vi.useFakeTimers()
+    const adapter = new TelegramAdapter(null)
+    await adapter.connect({ telegramBotToken: TEST_TOKEN })
+    const bot = grammy.instances[0]!
+    const handler = getMessageHandler(bot)
+    expect(await adapter.fetchMessages(PRIVATE_CHAT_ID, ALLOWED, PRIVATE_OPTIONS)).toEqual([])
+
+    privateAlbum(handler, 'mg-disconnect', ['ud1', 'ud2', 'ud3'])
+    expect(vi.getTimerCount()).toBe(1)
+
+    await adapter.disconnect()
+    expect(bot.stop).toHaveBeenCalledTimes(1)
+    expect(vi.getTimerCount()).toBe(0)
+
+    const fetched = await adapter.fetchMessages(PRIVATE_CHAT_ID, ALLOWED, PRIVATE_OPTIONS)
+    expect(fetched).toHaveLength(1)
+    expect(fetched[0]!.attachments?.map(a => a.providerAttachmentId)).toEqual(['ud1', 'ud2', 'ud3'])
+  })
+
+  const gateCases = [
+    {
+      name: 'caption mentions @test_bot',
+      senderId: 123456,
+      caption: '@test_bot look at these',
+      captionEntities: [{ type: 'mention', offset: 0, length: 9 }],
+      expectDelivered: true,
+      dropLog: null,
+    },
+    {
+      name: 'caption does not mention the bot',
+      senderId: 123456,
+      caption: 'look at these',
+      captionEntities: undefined,
+      expectDelivered: false,
+      dropLog: '[Telegram] Ignoring message (replyOnlyWhenMentioned',
+    },
+    {
+      name: 'sender outside allowedSenders',
+      senderId: 999999,
+      caption: '@test_bot look at these',
+      captionEntities: [{ type: 'mention', offset: 0, length: 9 }],
+      expectDelivered: false,
+      dropLog: '[Telegram] Ignoring message from unauthorized user 999999',
+    },
+  ] as const
+
+  for (const variant of ['reset', 'timer'] as const) {
+    for (const gateCase of gateCases) {
+      it(`L8-T3 · group with requireMention, ${gateCase.name}: ${variant} flush ${
+        gateCase.expectDelivered ? 'delivers the album' : 'pushes nothing'
+      }`, async () => {
+        vi.useFakeTimers()
+        const logSpy = vi.spyOn(console, 'log')
+        const warnSpy = vi.spyOn(console, 'warn')
+        const adapter = new TelegramAdapter(null)
+        await adapter.connect({ telegramBotToken: TEST_TOKEN })
+        const handler = getMessageHandler(grammy.instances[0]!)
+        expect(await adapter.fetchMessages(GROUP_CHAT_ID, ALLOWED, GROUP_OPTIONS)).toEqual([])
+        ;['ug1', 'ug2'].forEach((fileUniqueId, index) =>
+          handler(
+            albumCtx({
+              chatId: Number(GROUP_CHAT_ID),
+              chatType: 'group',
+              senderId: gateCase.senderId,
+              messageId: 720 + index,
+              mediaGroupId: 'mg-gate',
+              fileUniqueId,
+              ...(index === 0
+                ? {
+                    caption: gateCase.caption,
+                    ...(gateCase.captionEntities
+                      ? { captionEntities: [...gateCase.captionEntities] }
+                      : {}),
+                  }
+                : {}),
+            })
+          )
+        )
+        expect(vi.getTimerCount()).toBe(1)
+
+        if (variant === 'reset') {
+          await adapter.disconnect()
+        } else {
+          vi.advanceTimersByTime(TELEGRAM_MEDIA_GROUP_DEBOUNCE_MS)
+        }
+        expect(vi.getTimerCount()).toBe(0)
+
+        const fetched = await adapter.fetchMessages(GROUP_CHAT_ID, ALLOWED, GROUP_OPTIONS)
+        if (gateCase.expectDelivered) {
+          expect(fetched).toHaveLength(1)
+          expect(fetched[0]!.content).toBe(gateCase.caption)
+          expect(fetched[0]!.attachments?.map(a => a.providerAttachmentId)).toEqual(['ug1', 'ug2'])
+        } else {
+          expect(fetched).toEqual([])
+          // Liveness witness: the flush ran and the gate rejected the album.
+          expect(
+            logSpy.mock.calls.some(args => String(args[0]).startsWith(gateCase.dropLog!))
+          ).toBe(true)
+        }
+        // The identity was still set when the gate ran.
+        expect(
+          warnSpy.mock.calls.some(args => String(args[0]).includes('bot id not available yet'))
+        ).toBe(false)
+
+        // A second reset finds no buffered entry and adds nothing.
+        if (variant === 'reset') {
+          await adapter.connect({ telegramBotToken: TEST_TOKEN })
+        }
+        await adapter.disconnect()
+        expect(await adapter.fetchMessages(GROUP_CHAT_ID, ALLOWED, GROUP_OPTIONS)).toEqual([])
+      })
+    }
+  }
 })
