@@ -1,13 +1,14 @@
 import { expect, it } from 'vitest'
 import { readFileSync, writeFileSync } from 'node:fs'
+import { resolve } from 'node:path'
 import { ConversationManager } from '../../core/conversation/conversation'
 import { createSessionRouteHandlers } from '../sessionRouteHandlers'
 
 const producerFixture = JSON.parse(
   readFileSync(
-    new URL(
-      '../../../../desktop-app/ui/src/hooks/domain/__tests__/__fixtures__/bug341SessionProducer.json',
-      import.meta.url
+    resolve(
+      __dirname,
+      '../../../../desktop-app/ui/src/hooks/domain/__tests__/__fixtures__/bug341SessionProducer.json'
     ),
     'utf8'
   )
