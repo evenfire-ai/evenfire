@@ -375,8 +375,8 @@ function parseDesktopSetupDeepLink(rawUrl) {
 }
 
 // Desktop sign-in values cross from Desktop to Profile UI and back. Unlike the
-// app links above, every parser here is strict: an unknown, extra or duplicate
-// value makes the whole input invalid.
+// app, desktop-environment and desktop-setup links above, every parser here is
+// strict: an unknown, extra or duplicate value makes the whole input invalid.
 
 function isDesktopLoginValue(value) {
   return typeof value === 'string' && DESKTOP_LOGIN_VALUE_PATTERN.test(value)

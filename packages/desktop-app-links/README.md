@@ -83,8 +83,9 @@ with an `evenfire://desktop-login` link back to Desktop. This package holds the 
 one parser for each of these values. Profile UI and Desktop must use them rather than build or parse
 these values by hand.
 
-Unlike the app links' tolerate-unknown rule above, these values are parsed strictly. An unknown
-value, or an unknown, extra or duplicate parameter, makes the whole input invalid. The only
+Unlike the app, desktop-environment and desktop-setup links above, which tolerate unknown
+parameters, these values are parsed strictly. An unknown value, or an unknown, extra or duplicate
+parameter, makes the whole input invalid. The only
 forward-compatible case is an unknown refusal reason, which reads as `failed`.
 
 Challenge, state and code are 43 base64url characters (`/^[A-Za-z0-9_-]{43}$/`).
