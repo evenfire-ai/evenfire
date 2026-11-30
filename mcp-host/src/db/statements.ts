@@ -529,7 +529,7 @@ export function prepareStatements(db: Database): PreparedStatements {
         JOIN sessions s ON s.id = m.session_id
        WHERE messages_fts MATCH @query
          AND s.user_id = @user_id
-         AND (@linked_user_id IS NULL OR s.linked_user_id = @linked_user_id)
+         AND (@linked_user_id IS NULL OR s.linked_user_id IS NULL OR s.linked_user_id = @linked_user_id)
        ORDER BY rank
        LIMIT @limit
     `),
@@ -551,7 +551,7 @@ export function prepareStatements(db: Database): PreparedStatements {
         AND s.user_id = @user_id
         AND (@channel_type IS NULL OR s.channel_type = @channel_type)
         AND (@since IS NULL OR m.timestamp >= @since)
-        AND (@linked_user_id IS NULL OR s.linked_user_id = @linked_user_id)
+        AND (@linked_user_id IS NULL OR s.linked_user_id IS NULL OR s.linked_user_id = @linked_user_id)
       ORDER BY rank
       LIMIT @limit
     `),

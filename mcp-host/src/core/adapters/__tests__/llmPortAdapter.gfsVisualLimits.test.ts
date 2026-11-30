@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import { PNG_2X2_BASE64 } from '../../../llm/__tests__/codexImageFixtures'
+import { type GrokSubscriptionDeps, GrokSubscriptionProvider } from '../../../llm/grokSubscription'
 import type { ImageInputResolver } from '../../../llm/imageInput'
 import { deepFreeze } from '../../../llm/openaiFamily/__tests__/responsesFixtures'
 import { resolveVisualDeliveryLimits } from '../../../visualInput/deliveryLimits'
@@ -99,6 +100,34 @@ describe('LlmPortAdapter effective GFS visual limits', () => {
   })
 })
 
+describe('L14-T1 · GFS images on Grok use the grok-subscription visual profile', () => {
+  function grokAdapter(): LlmPortAdapter {
+    // A real GrokSubscriptionProvider, so the profile comes from its own
+    // getVisualDeliveryLimits. The authorize gateway and the proxy stream are
+    // never reached: fitGfsImages runs before dispatch.
+    const provider = new GrokSubscriptionProvider('grok-4.5', {
+      authorizer: { authorize: vi.fn() },
+      proxy: { stream: vi.fn() },
+      attemptContext: () => ({
+        policyRevision: 1,
+        policyHash: 'b'.repeat(64),
+        hostRef: 'chatllm',
+      }),
+    } as unknown as GrokSubscriptionDeps)
+    return new LlmPortAdapter(provider, 'grok-4.5', 'grok-subscription')
+  }
+
+  it('keeps a GFS image as pixels instead of a provider_visual_profile_unavailable receipt', () => {
+    expect(fittedImageCount(grokAdapter(), 1)).toBe(1)
+  })
+
+  it('demotes only the 21st GFS image (20-image Grok profile)', () => {
+    expect(resolveVisualDeliveryLimits('grok-subscription')?.maxImages).toBe(20)
+    expect(fittedImageCount(grokAdapter(), 20)).toBe(20)
+    expect(fittedImageCount(grokAdapter(), 21)).toBe(20)
+  })
+})
+
 describe('opaque provider continuity is not measured as visual request bytes', () => {
   const source = {
     kind: 'gfs' as const,
@@ -181,5 +210,92 @@ describe('opaque provider continuity is not measured as visual request bytes', (
     expect(sent.find(m => m.provider_continuation)?.provider_continuation).toEqual(
       history.find(m => m.provider_continuation)?.provider_continuation
     )
+  })
+})
+
+describe('L15-T1 · mixed GFS and channel overflow trims channel images first', () => {
+  // Shaped like TaskExecutor.buildChannelRetainedImageContentParts output:
+  // one user message, `imageOrigin: 'channel_retained'`, images oldest first.
+  function channelImageMessage(count: number): ChatMessage {
+    return {
+      role: 'user',
+      content: 'User attached image(s).',
+      imageOrigin: 'channel_retained',
+      contentParts: [
+        { type: 'text', text: 'User attached image(s).' },
+        ...Array.from(
+          { length: count },
+          (_, index): Extract<MessageContentPart, { type: 'image' }> => ({
+            type: 'image',
+            mimeType: 'image/png',
+            data: PNG_2X2_BASE64,
+            width: 1,
+            height: 1,
+            filename: `channel-${index}.png`,
+            visualValid: true,
+          })
+        ),
+      ],
+    }
+  }
+
+  function fit(messages: ChatMessage[]): ChatMessage[] {
+    const adapter = new LlmPortAdapter(
+      {
+        getProviderType: () => 'codex-subscription',
+        getVisualDeliveryLimits: () => resolveVisualDeliveryLimits('codex-subscription'),
+      } as never,
+      'fixture-model',
+      'codex-subscription'
+    )
+    return (
+      adapter as unknown as {
+        fitGfsImages(
+          request: { messages: ChatMessage[]; tools: unknown[] },
+          providerMessages: ChatMessage[]
+        ): ChatMessage[]
+      }
+    ).fitGfsImages({ messages, tools: [] }, messages)
+  }
+
+  const keptGfsNames = (messages: ChatMessage[]) =>
+    messages.flatMap(message =>
+      (message.contentParts ?? []).flatMap(part =>
+        part.type === 'image' && part.source?.kind === 'gfs' ? [part.source.name] : []
+      )
+    )
+  const keptChannelNames = (messages: ChatMessage[]) =>
+    messages.flatMap(message =>
+      message.imageOrigin === 'channel_retained'
+        ? (message.contentParts ?? []).flatMap(part =>
+            part.type === 'image' ? [part.filename] : []
+          )
+        : []
+    )
+  const channelRange = (from: number, to: number) =>
+    Array.from({ length: to - from }, (_, index) => `channel-${from + index}.png`)
+
+  it('3 GFS + 20 channel images under 20: the three oldest channel images go, every GFS image stays', () => {
+    expect(resolveVisualDeliveryLimits('codex-subscription')?.maxImages).toBe(20)
+    const fitted = fit([imageMessage(3), channelImageMessage(20)])
+
+    expect(keptGfsNames(fitted)).toEqual(keptGfsNames(fit([imageMessage(3)])))
+    expect(keptGfsNames(fitted)).toEqual(['image-0.png', 'image-1.png', 'image-2.png'])
+    expect(keptChannelNames(fitted)).toEqual(channelRange(3, 20))
+    const channelText = fitted[1]!.content
+    for (const name of channelRange(0, 3)) {
+      expect(channelText).toContain(
+        `[Channel image "${name}" retained in storage was not sent to this model attempt because it exceeds provider visual delivery limits.]`
+      )
+    }
+  })
+
+  it('23 GFS + 1 channel image under 20: the channel image goes first, then GFS images in the GFS-only order', () => {
+    const fitted = fit([imageMessage(23), channelImageMessage(1)])
+
+    expect(keptChannelNames(fitted)).toEqual([])
+    expect(fitted[1]!.content).toContain('[Channel image "channel-0.png"')
+    expect(keptGfsNames(fitted)).toHaveLength(20)
+    expect(keptGfsNames(fitted)).toEqual(keptGfsNames(fit([imageMessage(23)])))
   })
 })

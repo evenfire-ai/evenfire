@@ -25,7 +25,6 @@ import type {
   PersistedSessionSummary,
   ReapedSession,
   RetainedChannelAttachmentRow,
-  RotateSessionOnIdentityChangeResult,
   SessionRow,
   SweptChannelAttachmentRef,
 } from '../../../db/worker/protocol'
@@ -1310,35 +1309,6 @@ export class SqliteConversationStore implements ConversationStore {
       this.sessionKeyById.delete(evictedId)
     }
     pinnedCountGauge?.set(this.cache.pinnedCount())
-    return result
-  }
-
-  async rotateSessionOnIdentityChange(params: {
-    sessionKey: string
-    expectedLinkedUserId?: string | null
-    endReason?: string
-    endedAt?: number
-  }): Promise<RotateSessionOnIdentityChangeResult> {
-    const result = await this.persistQueue.enqueueSync<RotateSessionOnIdentityChangeResult>(
-      {
-        kind: 'rotate_session_on_identity_change',
-        sessionKey: params.sessionKey,
-        ...(params.expectedLinkedUserId !== undefined
-          ? { expectedLinkedUserId: params.expectedLinkedUserId }
-          : {}),
-        endReason: params.endReason ?? 'identity_changed',
-        endedAt: params.endedAt ?? Date.now() / 1000,
-      },
-      params.sessionKey
-    )
-    if (result.rotated) {
-      this.cache.delete(params.sessionKey)
-      if (result.endedSessionId) {
-        this.ordinals.delete(result.endedSessionId)
-        this.sessionKeyById.delete(result.endedSessionId)
-      }
-      pinnedCountGauge?.set(this.cache.pinnedCount())
-    }
     return result
   }
 

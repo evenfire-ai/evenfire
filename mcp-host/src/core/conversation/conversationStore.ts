@@ -4,7 +4,6 @@ import type {
   ModelSelectionWriteOutcome,
   ReapedSession,
   RetainedChannelAttachmentRow,
-  RotateSessionOnIdentityChangeResult,
   SweptChannelAttachmentRef,
 } from '../../db/worker/protocol'
 import { parseSessionKey } from '../../session/types'
@@ -408,7 +407,7 @@ export interface ConversationStore {
     decision: 'approve' | 'deny' | 'cancel'
   ): Promise<void>
 
-  /** Migration 020 — durable channel attachment and atomic identity rotation ops. */
+  /** Migration 020 — durable channel attachment ops and the atomic end of an obsolete session. */
   insertChannelAttachment?(
     row: RetainedChannelAttachmentRow
   ): Promise<InsertChannelAttachmentResult>
@@ -434,12 +433,6 @@ export interface ConversationStore {
     endReason: string
     endedAt?: number
   }): Promise<EndObsoleteApprovalSessionResult>
-  rotateSessionOnIdentityChange?(params: {
-    sessionKey: string
-    expectedLinkedUserId?: string | null
-    endReason?: string
-    endedAt?: number
-  }): Promise<RotateSessionOnIdentityChangeResult>
 
   /** Optional shutdown drain. Implementations without a worker may no-op. */
   shutdown?(): Promise<void>
@@ -685,23 +678,5 @@ export class InMemoryConversationStore implements ConversationStore {
       }
     }
     return { ended: false, sessionId: null }
-  }
-
-  async rotateSessionOnIdentityChange(params: {
-    sessionKey: string
-    expectedLinkedUserId?: string | null
-    endReason?: string
-    endedAt?: number
-  }): Promise<RotateSessionOnIdentityChangeResult> {
-    const existing = this.map.get(params.sessionKey)
-    if (!existing) return { rotated: false, endedSessionId: null }
-    if (
-      params.expectedLinkedUserId !== undefined &&
-      (existing.linked_user_id ?? null) === params.expectedLinkedUserId
-    ) {
-      return { rotated: false, endedSessionId: null }
-    }
-    this.map.delete(params.sessionKey)
-    return { rotated: true, endedSessionId: existing.id }
   }
 }

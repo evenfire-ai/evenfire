@@ -3,7 +3,7 @@ import * as path from 'node:path'
 import type { IncomingMessage } from '../server/types'
 import { isProtectedRealPath } from './protectedPaths'
 import type { ScopedWorkspaceProvider } from './scopedWorkspace'
-import { deriveLinkedUserKey, deriveUserKeyFromSource } from './userKey'
+import { deriveUserKeyFromSource } from './userKey'
 
 export interface CallerRootBinding {
   root?: string
@@ -62,10 +62,9 @@ function bindingFailureCode(error: unknown): CallerRootBinding['failureCode'] {
  * fake system identity or shared-root fallback. Unexpected programming errors
  * propagate; only concrete caller-root creation/access failures return undefined.
  */
-function resolveCallerRootBindingForKey(
+export function resolveCallerRootBinding(
   provider: ScopedWorkspaceProvider | null | undefined,
-  callerKey: string,
-  resolveWorkspace: (p: ScopedWorkspaceProvider) => { userRootPath: string }
+  sourceMessage?: Pick<IncomingMessage, 'sender' | 'channelType'> | null
 ): CallerRootBinding {
   if (!provider) return {}
   try {
@@ -74,9 +73,9 @@ function resolveCallerRootBindingForKey(
     const lexicalUsersRoot = path.join(lexicalHostBase, 'users')
     const canonicalUsersRoot = path.join(canonicalHostBase, 'users')
 
-    // Establish and verify the trusted parent before resolving the caller
-    // workspace (which get-or-creates the caller child). A redirected parent
-    // must never receive that child creation.
+    // Establish and verify the trusted parent before provider.forSource(),
+    // which get-or-creates the caller child. A redirected parent must never
+    // receive that child creation.
     let usersInfo: fs.Stats
     try {
       usersInfo = fs.lstatSync(lexicalUsersRoot)
@@ -93,8 +92,9 @@ function resolveCallerRootBindingForKey(
       return { failureCode: 'EEXIST' }
     }
 
+    const callerKey = deriveUserKeyFromSource(sourceMessage)
     const expectedLexicalCallerRoot = path.join(lexicalUsersRoot, callerKey)
-    const lexicalCallerRoot = path.resolve(resolveWorkspace(provider).userRootPath)
+    const lexicalCallerRoot = path.resolve(provider.forSource(sourceMessage).userRootPath)
     if (lexicalCallerRoot !== expectedLexicalCallerRoot) return { failureCode: 'EEXIST' }
 
     const canonicalCallerRoot = verifyManagedCallerRootPath(lexicalCallerRoot)
@@ -110,22 +110,4 @@ function resolveCallerRootBindingForKey(
     if (failureCode === undefined) throw error
     return { failureCode }
   }
-}
-
-export function resolveCallerRootBinding(
-  provider: ScopedWorkspaceProvider | null | undefined,
-  sourceMessage?: Pick<IncomingMessage, 'sender' | 'channelType'> | null
-): CallerRootBinding {
-  return resolveCallerRootBindingForKey(provider, deriveUserKeyFromSource(sourceMessage), p =>
-    p.forSource(sourceMessage)
-  )
-}
-
-export function resolveLinkedUserCallerRootBinding(
-  provider: ScopedWorkspaceProvider | null | undefined,
-  linkedUserId: string
-): CallerRootBinding {
-  return resolveCallerRootBindingForKey(provider, deriveLinkedUserKey(linkedUserId), p =>
-    p.forLinkedUser(linkedUserId)
-  )
 }

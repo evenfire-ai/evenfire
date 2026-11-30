@@ -433,19 +433,6 @@ export class DualConversationStore implements ConversationStore {
     return { ended: false, sessionId: null }
   }
 
-  async rotateSessionOnIdentityChange(params: {
-    sessionKey: string
-    expectedLinkedUserId?: string | null
-    endReason?: string
-    endedAt?: number
-  }) {
-    await this.memory.rotateSessionOnIdentityChange?.(params)
-    if (this.sqlite.rotateSessionOnIdentityChange) {
-      return this.sqlite.rotateSessionOnIdentityChange(params)
-    }
-    return { rotated: false, endedSessionId: null }
-  }
-
   async shutdown(): Promise<void> {
     await Promise.allSettled([this.memory.shutdown?.(), this.sqlite.shutdown?.()])
   }

@@ -28,9 +28,7 @@ import { ResultStore } from '../resultStore'
 import type { IncomingMessage, ProviderIdentity } from '../server/types'
 import { SessionProcessor, normalizeSessionChannelId, resolveCanonicalSessionKey } from '../session'
 import { resolveProviderWorkflowCallerContext } from '../workflow/providerWorkflowCallerContextClient'
-import { resolveLinkedUserCallerRootBinding } from '../workspace/callerRootBinding'
 import { ScopedWorkspaceProvider } from '../workspace/scopedWorkspace'
-import { deriveLinkedUserKey } from '../workspace/userKey'
 
 vi.mock('../workflow/providerWorkflowCallerContextClient', () => ({
   resolveProviderWorkflowCallerContext: vi.fn(),
@@ -61,7 +59,7 @@ function slackIdentity(
   }
 }
 
-describe('Channel attachment & identity isolation (S68, S71, S72, S73, S77, S78, S82, S83, S88)', () => {
+describe('Channel attachment & identity isolation (S68, S72, S77, S78, S82, S88)', () => {
   let tmpDir: string
   let dbPath: string
   const origEnableApproval = config.enableApproval
@@ -212,7 +210,7 @@ describe('Channel attachment & identity isolation (S68, S71, S72, S73, S77, S78,
     }
   }
 
-  it('S68 & S71 & S78: unlink->relink isolates messages, FTS, SpilloverBlob, PromptCache, rotates under partial unique index without crash/resurrection, prevents reverse FTS leak, and revoked sender makes 0 DB writes', async () => {
+  it('S68 & S78: unlink->relink keeps the sender-keyed session, hides A-bound FTS rows and SpilloverBlob from User B, and revoked sender makes 0 DB writes', async () => {
     const liveUser = { current: 'linked-user-a' as string | null }
     const stack = makeStack({
       dbPath,
@@ -250,17 +248,6 @@ describe('Channel attachment & identity isolation (S68, S71, S72, S73, S77, S78,
       expect(sessionA.state).toBe('idle')
       expect(sessionA.linked_user_id).toBe('linked-user-a')
 
-      // Seed PromptCache and SpilloverBlob for User A on sessionKey
-      stack.promptCache.set(sessionKey, {
-        stableHash: 'hash-user-a',
-        parts: {
-          staticPrefix: 'USERA-PROMPT',
-          dailyContext: 'USERA-DAILY',
-          stableHash: 'hash-user-a',
-        },
-      } as never)
-      expect(stack.promptCache.has(sessionKey)).toBe(true)
-
       const spill = await stack.spilloverStorage.maybePersist({
         taskId: 'task-a-1',
         toolCallId: 'tc-a-1',
@@ -275,7 +262,6 @@ describe('Channel attachment & identity isolation (S68, S71, S72, S73, S77, S78,
       // Admin unlinks U_PROV from User A and re-links to User B
       liveUser.current = 'linked-user-b'
 
-      // Turn 2 as User B carrying confidential USERB-SECRET-991 (S78 reverse-leak test)
       const t2 = await stack.send({
         content: 'Confidential USERB-SECRET-991',
         channelType: 'slack',
@@ -288,46 +274,21 @@ describe('Channel attachment & identity isolation (S68, S71, S72, S73, S77, S78,
         providerIdentity: slackIdentity('U_PROV', 'D_ISO_1'),
       })
       expect(t2.success).toBe(true)
+      // Liveness: User B's turn reached the LLM.
+      expect(stack.llmMock).toHaveBeenCalledTimes(2)
 
-      // S68: PromptCache entry from User A was dropped on rotation; User B LLM prompt has 0 occurrences of User A sentinel.
-      const cachedAfterRotate = stack.promptCache.get(sessionKey)
-      expect(cachedAfterRotate?.parts?.stableHash).not.toBe('hash-user-a')
-      expect(JSON.stringify(stack.capturedPrompts[1]!)).not.toContain('USERA-SENTINEL-6801')
-
-      // S71: SQLite has 2 rows for session_key (Session A 'ended', Session B 'idle') — zero UNIQUE constraint crash!
+      // The session is keyed by sender (owner decision D1): the relink keeps the
+      // same session row, and no second row is created under the key.
       const sessionRows = stack.storeHandle.worker.db
         .prepare(
           'SELECT id, state, linked_user_id FROM sessions WHERE session_key = ? ORDER BY rowid ASC'
         )
         .all(sessionKey) as Array<{ id: string; state: string; linked_user_id: string }>
-      expect(sessionRows).toHaveLength(2)
-      expect(sessionRows[0]).toMatchObject({
-        id: sessionA.id,
-        state: 'ended',
-        linked_user_id: 'linked-user-a',
-      })
-      expect(sessionRows[1]).toMatchObject({ state: 'idle', linked_user_id: 'linked-user-b' })
-      const sessionBId = sessionRows[1]!.id
+      expect(sessionRows).toEqual([
+        { id: sessionA.id, state: 'idle', linked_user_id: 'linked-user-a' },
+      ])
 
-      // S78: Reverse FTS leak check — User B's USERB-SECRET-991 is ONLY in S_B, 0 rows in S_A!
-      const leakInA = (
-        stack.storeHandle.worker.db
-          .prepare(
-            "SELECT count(*) AS cnt FROM messages WHERE session_id = ? AND content LIKE '%USERB-SECRET-991%'"
-          )
-          .get(sessionA.id) as { cnt: number }
-      ).cnt
-      expect(leakInA).toBe(0)
-      const presentInB = (
-        stack.storeHandle.worker.db
-          .prepare(
-            "SELECT count(*) AS cnt FROM messages WHERE session_id = ? AND content LIKE '%USERB-SECRET-991%'"
-          )
-          .get(sessionBId) as { cnt: number }
-      ).cnt
-      expect(presentInB).toBe(1)
-
-      // S68: FTS search via SessionSearchTool isolated by linkedUserId in BOTH directions!
+      // S68: FTS search via SessionSearchTool hides A-bound rows from User B.
       const msgForSearch: IncomingMessage = {
         content: 'search',
         channelType: 'slack',
@@ -352,15 +313,9 @@ describe('Channel attachment & identity isolation (S68, S71, S72, S73, S77, S78,
       expect(bSearchingA.is_error).toBe(false)
       expect(bSearchingA.content).not.toContain('USERA-SENTINEL-6801')
 
-      const aSearchingB = await userASearchTool.execute({ query: '991' })
-      expect(aSearchingB.is_error).toBe(false)
-      expect(aSearchingB.content).not.toContain('USERB-SECRET-991')
-
-      // Liveness witness: each user finds their OWN sentinel via FTS (strip <mark> highlights)!
+      // Liveness witness: the same query under User A's linked id finds the sentinel.
       const aSearchingA = await userASearchTool.execute({ query: '6801' })
       expect(aSearchingA.content.replace(/<\/?mark>/g, '')).toContain('USERA-SENTINEL-6801')
-      const bSearchingB = await userBSearchTool.execute({ query: '991' })
-      expect(bSearchingB.content.replace(/<\/?mark>/g, '')).toContain('USERB-SECRET-991')
 
       // S68: SpilloverReadTool blocks User B from reading User A's spillover_ref, while User A reads it!
       const spilloverB = new SpilloverReadTool(stack.spilloverStorage, {
@@ -384,6 +339,7 @@ describe('Channel attachment & identity isolation (S68, S71, S72, S73, S77, S78,
           cnt: number
         }
       ).cnt
+      expect(msgCountBeforeRevoked).toBeGreaterThan(0)
       const llmCountBeforeRevoked = stack.llmMock.mock.calls.length
       liveUser.current = null
       const revokedRes = await stack.send({
@@ -410,13 +366,15 @@ describe('Channel attachment & identity isolation (S68, S71, S72, S73, S77, S78,
       await stack.shutdown()
     }
 
-    // S71 cold-restart witness: recreating SQLite store returns ONLY User B's active session, never resurrecting ended S_A!
+    // Cold-restart witness: the reopened store returns the same session with both turns.
     const reopened = makeSqliteStore({ dbPath })
     try {
       const loaded = await reopened.store.getOrLoad(sessionKey)
       expect(loaded).toBeDefined()
-      expect(loaded!.linked_user_id).toBe('linked-user-b')
-      expect(loaded!.turns.map(t => t.user_input)).toEqual(['Confidential USERB-SECRET-991'])
+      expect(loaded!.turns.map(t => t.user_input)).toEqual([
+        'Analyze secret USERA-SENTINEL-6801',
+        'Confidential USERB-SECRET-991',
+      ])
     } finally {
       await reopened.shutdown()
     }
@@ -511,84 +469,6 @@ describe('Channel attachment & identity isolation (S68, S71, S72, S73, S77, S78,
     }
   })
 
-  it('S73: ScopedWorkspace.forLinkedUser and resolveLinkedUserCallerRootBinding isolate daily/ compaction logs, private MEMORY.md, and gfsCallerRoot across unlink->relink', async () => {
-    const wsBase = path.join(tmpDir, 'ws-73')
-    const gfsBase = path.join(tmpDir, 'gfs-73')
-    await fs.mkdir(wsBase, { recursive: true })
-    await fs.mkdir(gfsBase, { recursive: true })
-    const wsProvider = new ScopedWorkspaceProvider(wsBase)
-    const gfsProvider = new ScopedWorkspaceProvider(gfsBase)
-
-    const wsA = wsProvider.forLinkedUser('linked-user-a')
-    const wsB = wsProvider.forLinkedUser('linked-user-b')
-
-    await wsA.appendDailyLog('COMPACTION-SENTINEL-USER-A-7301')
-    await wsA.appendPrivateMemory('PRIVATE-MEMORY-USER-A-7302')
-    await wsB.appendDailyLog('COMPACTION-PUBLIC-USER-B-7303')
-
-    const promptA = await wsA.assembleSystemPrompt()
-    const promptB = await wsB.assembleSystemPrompt()
-    expect(promptA).toContain('COMPACTION-SENTINEL-USER-A-7301')
-    expect(promptB).not.toContain('COMPACTION-SENTINEL-USER-A-7301')
-    expect(promptB).toContain('COMPACTION-PUBLIC-USER-B-7303')
-
-    // memory_search (ScopedWorkspace.search) never crosses into User A's tree.
-    const searchB = await wsB.search('7302')
-    expect(searchB).toHaveLength(0)
-    const searchA = await wsA.search('7302')
-    expect(searchA.length).toBeGreaterThan(0)
-
-    // GFS caller roots are distinct verified directories keyed by deriveLinkedUserKey.
-    const rootA = resolveLinkedUserCallerRootBinding(gfsProvider, 'linked-user-a')
-    const rootB = resolveLinkedUserCallerRootBinding(gfsProvider, 'linked-user-b')
-    expect(rootA.root).toBeDefined()
-    expect(rootB.root).toBeDefined()
-    expect(rootA.root).not.toBe(rootB.root)
-    expect(rootA.root).toContain(deriveLinkedUserKey('linked-user-a'))
-    expect(rootB.root).toContain(deriveLinkedUserKey('linked-user-b'))
-
-    // End-to-end TaskExecutor witness: User B's Turn 2 system prompt contains 0 occurrences of User A's daily log!
-    const liveUser = { current: 'linked-user-a' as string | null }
-    const stack = makeStack({ dbPath, tmpDir, liveUserRef: liveUser })
-    try {
-      await stack.workspaceProvider
-        .forLinkedUser('linked-user-a')
-        .appendDailyLog('EXEC-DAILY-SECRET-A-7399')
-      liveUser.current = 'linked-user-b'
-      const resB = await stack.send({
-        content: 'Hello from User B',
-        channelType: 'slack',
-        channelId: 'D_73',
-        sender: 'U_SHARED',
-        timestamp: new Date().toISOString(),
-        messageId: 'm-73-b',
-        hostRef: 'ns/host-iso',
-        admittedLinkedUserId: 'linked-user-b',
-        providerIdentity: slackIdentity('U_SHARED', 'D_73'),
-      })
-      expect(resB.success).toBe(true)
-      expect(JSON.stringify(stack.capturedPrompts[0]!)).not.toContain('EXEC-DAILY-SECRET-A-7399')
-
-      // Liveness witness: User A's own turn DOES see User A's daily log!
-      liveUser.current = 'linked-user-a'
-      const resA = await stack.send({
-        content: 'Hello from User A',
-        channelType: 'slack',
-        channelId: 'D_73_A',
-        sender: 'U_A_OWN',
-        timestamp: new Date().toISOString(),
-        messageId: 'm-73-a',
-        hostRef: 'ns/host-iso',
-        admittedLinkedUserId: 'linked-user-a',
-        providerIdentity: slackIdentity('U_A_OWN', 'D_73_A'),
-      })
-      expect(resA.success).toBe(true)
-      expect(JSON.stringify(stack.capturedPrompts[1]!)).toContain('EXEC-DAILY-SECRET-A-7399')
-    } finally {
-      await stack.shutdown()
-    }
-  })
-
   it('S77: Desktop rpc & channel cancel-during-approval preserves state=idle visibility in selectSessionSummariesByPrefix & selectSessionBySessionKey across restart while excluding state=ended', async () => {
     const liveUser = { current: 'linked-user-a' as string | null }
     const pod1 = makeStack({ dbPath, tmpDir, liveUserRef: liveUser })
@@ -622,7 +502,7 @@ describe('Channel attachment & identity isolation (S68, S71, S72, S73, S77, S78,
       deskConv.activeTaskId = undefined
       await pod1.storeHandle.store.persistApprovalResolved(deskConv, 'req-d2', 'cancel')
 
-      // 2) Channel chat: same cancel-during-approval, plus an ended rotated session excluded from listing.
+      // 2) Channel chat: same cancel-during-approval, plus an ended session excluded from listing.
       const chConv = await cm.getOrCreate(channelKey, {
         userId: 'U_77',
         channelType: 'slack',
@@ -646,7 +526,7 @@ describe('Channel attachment & identity isolation (S68, S71, S72, S73, S77, S78,
       chConv.activeTaskId = undefined
       await pod1.storeHandle.store.persistApprovalResolved(chConv, 'req-c2', 'cancel')
 
-      // 3) Ended identity-rotated session for same desktop prefix must be excluded.
+      // 3) A session ended by endObsoleteApprovalSession for the same desktop prefix must be excluded.
       const endedConv = await cm.getOrCreate(endedKey, {
         userId: 'desktop-user-77',
         channelType: 'rpc',
@@ -658,7 +538,7 @@ describe('Channel attachment & identity isolation (S68, S71, S72, S73, S77, S78,
       await cm.completeTurn(endedConv, 'Done')
       await pod1.storeHandle.store.endObsoleteApprovalSession!({
         sessionKey: endedKey,
-        endReason: 'identity_changed',
+        endReason: 'identity_revoked',
       })
     } finally {
       await pod1.shutdown()
@@ -761,76 +641,6 @@ describe('Channel attachment & identity isolation (S68, S71, S72, S73, S77, S78,
       expect(
         MessageQueue.deliveryKeyOf({ ...baseMsg, admittedLinkedUserId: 'linked-user-a' })
       ).not.toBe(MessageQueue.deliveryKeyOf({ ...baseMsg, admittedLinkedUserId: 'linked-user-b' }))
-    } finally {
-      await stack.shutdown()
-    }
-  })
-
-  it('S83: pre-migration-020 active external-channel session with linked_user_id IS NULL rotates fail-closed on unlink->relink without backfilling User B', async () => {
-    const liveUser = { current: 'linked-user-b' as string | null }
-    const stack = makeStack({ dbPath, tmpDir, liveUserRef: liveUser })
-    const sessionKey = resolveCanonicalSessionKey({
-      sender: 'U_LEGACY',
-      channelType: 'slack',
-      channelId: 'D_LEGACY',
-    })
-
-    try {
-      // Seed pre-migration-020 active external-channel session with linked_user_id = NULL and legacy secret message.
-      const db = stack.storeHandle.worker.db
-      const now = Math.floor(Date.now() / 1000)
-      db.prepare(
-        `INSERT INTO sessions (
-          id, session_key, source, user_id, channel_type, channel_id, started_at, last_activity_at,
-          turn_count, message_count, tool_call_count, input_tokens, output_tokens,
-          cache_read_tokens, cache_write_tokens, cache_tokens_reported, state, approval_mode, linked_user_id
-        ) VALUES (?, ?, 'slack', 'U_LEGACY', 'slack', 'D_LEGACY', ?, ?, 1, 2, 0, 0, 0, 0, 0, 0, 'idle', 'manual', NULL)`
-      ).run('sess-legacy-83', sessionKey, now - 100, now - 50)
-      db.prepare(
-        `INSERT INTO messages (session_id, ordinal, role, content, timestamp, is_error, turn_number)
-         VALUES ('sess-legacy-83', 0, 'user', 'LEGACY-SECRET-404', ?, 0, 1)`
-      ).run(now - 100)
-      db.prepare(
-        `INSERT INTO messages (session_id, ordinal, role, content, timestamp, is_error, turn_number)
-         VALUES ('sess-legacy-83', 1, 'assistant', 'Legacy answer 404', ?, 0, 1)`
-      ).run(now - 99)
-
-      // User B sends Turn 2 -> S_legacy rotates to ('ended', NULL) BEFORE getOrCreate/startTurn!
-      const resB = await stack.send({
-        content: 'New User B turn',
-        channelType: 'slack',
-        channelId: 'D_LEGACY',
-        sender: 'U_LEGACY',
-        timestamp: new Date().toISOString(),
-        messageId: 'm-legacy-b',
-        hostRef: 'ns/host-iso',
-        admittedLinkedUserId: 'linked-user-b',
-        providerIdentity: slackIdentity('U_LEGACY', 'D_LEGACY'),
-      })
-      expect(resB.success).toBe(true)
-
-      const legacyRow = db
-        .prepare('SELECT state, linked_user_id, end_reason FROM sessions WHERE id = ?')
-        .get('sess-legacy-83') as {
-        state: string
-        linked_user_id: string | null
-        end_reason: string
-      }
-      expect(legacyRow).toEqual({
-        state: 'ended',
-        linked_user_id: null,
-        end_reason: 'identity_changed',
-      })
-
-      // LLM prompt for User B contains 0 occurrences of LEGACY-SECRET-404
-      expect(JSON.stringify(stack.capturedPrompts[0]!)).not.toContain('LEGACY-SECRET-404')
-
-      // User B FTS search returns 0 matches for LEGACY-SECRET-404
-      const ftsB = await stack.sessionSearchService.search(
-        { query: '404', userId: 'U_LEGACY', linkedUserId: 'linked-user-b', limit: 10 },
-        'llm'
-      )
-      expect(ftsB.total).toBe(0)
     } finally {
       await stack.shutdown()
     }
@@ -1004,10 +814,9 @@ describe('Channel attachment & identity isolation (S68, S71, S72, S73, S77, S78,
     }
   })
 
-  it('T-BR03: external-channel /mode command rotates User A idle session, fires onSessionRotated, and stamps linked_user_id on fresh sessions', async () => {
+  it('S111 (T-BR03): external-channel /mode on a session bound to another linked id stores the mode on the same session, and a fresh session is stamped with linked_user_id', async () => {
     const storeHandle = makeSqliteStore({ dbPath })
     const manager = new ConversationManager(storeHandle.store)
-    const onSessionRotated = vi.fn()
     const admit = createIncomingAdmission({
       limits: { maxCount: 10, maxBytes: 16 * 1024 * 1024, maxFileBytes: 11 * 1024 * 1024 },
       queueReady: () => true,
@@ -1025,7 +834,6 @@ describe('Channel attachment & identity isolation (S68, S71, S72, S73, S77, S78,
       dispatch: async () => ({ success: true, status: 'completed', response: 'dispatched' }),
       fileReferenceGfs: () => ({ status: 'unsupported' }),
       getConversationManager: () => manager,
-      onSessionRotated,
       approvalSnapshot: () => ({
         effective: {
           defaultPolicy: 'channel_users',
@@ -1061,8 +869,14 @@ describe('Channel attachment & identity isolation (S68, S71, S72, S73, S77, S78,
         { ceiling: 'allow_all', cap: 'allow_all', channelSwitch: 'allow_all' },
         'command'
       )
+      await storeHandle.persistQueue.drainSessionKey(keyA)
+      const before = storeHandle.worker.db
+        .prepare('SELECT approval_mode FROM sessions WHERE id = ?')
+        .get(convA.id) as { approval_mode: string }
+      expect(before.approval_mode).toBe('auto')
 
-      // Relinked User B sends approval-mode manual first.
+      // Relinked User B sends approval-mode manual: the session is keyed by
+      // sender (owner decision D1), so the mode lands on the same session.
       const resB = await admit({
         content: 'approval-mode manual',
         channelType: 'telegram',
@@ -1074,8 +888,7 @@ describe('Channel attachment & identity isolation (S68, S71, S72, S73, S77, S78,
         admittedLinkedUserId: 'user-b',
       })
       expect(resB.success).toBe(true)
-      expect(onSessionRotated).toHaveBeenCalledTimes(1)
-      expect(onSessionRotated).toHaveBeenCalledWith(keyA)
+      await storeHandle.persistQueue.drainSessionKey(keyA)
 
       const rowsA = storeHandle.worker.db
         .prepare(
@@ -1088,18 +901,15 @@ describe('Channel attachment & identity isolation (S68, S71, S72, S73, S77, S78,
         linked_user_id: string | null
         approval_mode: string
       }>
-      expect(rowsA).toHaveLength(2)
-      expect(rowsA[0]).toMatchObject({
-        id: convA.id,
-        state: 'ended',
-        end_reason: 'identity_changed',
-        linked_user_id: 'user-a',
-      })
-      expect(rowsA[1]).toMatchObject({
-        state: 'idle',
-        linked_user_id: 'user-b',
-        approval_mode: 'manual',
-      })
+      expect(rowsA).toEqual([
+        {
+          id: convA.id,
+          state: 'idle',
+          end_reason: null,
+          linked_user_id: 'user-a',
+          approval_mode: 'manual',
+        },
+      ])
 
       // (b) First message on a brand-new chat is approval-mode manual -> row stamped linked_user_id = 'user-b'.
       const freshKey = resolveCanonicalSessionKey({
@@ -1127,7 +937,7 @@ describe('Channel attachment & identity isolation (S68, S71, S72, S73, S77, S78,
     }
   })
 
-  it('T-BR05: same-millisecond session rotation generates distinct UUID Conversation.id and insertSession refuses to un-end ended sessions', async () => {
+  it('T-BR05: same-millisecond session after a revocation end generates a distinct UUID Conversation.id and insertSession refuses to un-end ended sessions', async () => {
     const storeHandle = makeSqliteStore({ dbPath })
     const manager = new ConversationManager(storeHandle.store)
     const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(1_700_000_000_123)
@@ -1141,11 +951,11 @@ describe('Channel attachment & identity isolation (S68, S71, S72, S73, S77, S78,
         source: 'slack',
         linkedUserId: 'user-a',
       })
-      await storeHandle.store.rotateSessionOnIdentityChange!({
+      const ended = await storeHandle.store.endObsoleteApprovalSession!({
         sessionKey,
-        expectedLinkedUserId: 'user-b',
-        endReason: 'identity_changed',
+        endReason: 'identity_revoked',
       })
+      expect(ended).toEqual({ ended: true, sessionId: convA.id })
       const convB = await manager.getOrCreate(sessionKey, {
         userId: 'U_BR05',
         channelType: 'slack',
@@ -1382,102 +1192,11 @@ describe('Channel attachment & identity isolation (S68, S71, S72, S73, S77, S78,
     }
   })
 
-  it('T-BR11: PromptCache scopes hits and dailyLogSnapshot by linkedUserId and skips promptCache.set on identity abort', async () => {
-    const liveUser = { current: 'linked-user-a' as string | null }
+  it('T-BR11: identity abort during the prompt build skips promptCache.set', async () => {
+    const liveUser = { current: 'linked-user-c' as string | null }
     const stack = makeStack({ dbPath, tmpDir, liveUserRef: liveUser })
-    const sessionKey = resolveCanonicalSessionKey({
-      sender: 'U_BR11',
-      channelType: 'slack',
-      channelId: 'D_BR11',
-    })
 
     try {
-      await stack.workspaceProvider.forLinkedUser('linked-user-a').appendDailyLog('DAILY-A-1101')
-      await stack.workspaceProvider.forLinkedUser('linked-user-b').appendDailyLog('DAILY-B-1102')
-
-      // 1) User A populates PromptCache with linkedUserId = 'linked-user-a'.
-      const rA = await stack.send({
-        content: 'Turn A',
-        channelType: 'slack',
-        channelId: 'D_BR11',
-        sender: 'U_BR11',
-        timestamp: new Date().toISOString(),
-        messageId: 'm-br11-a1',
-        hostRef: 'ns/host-iso',
-        admittedLinkedUserId: 'linked-user-a',
-        providerIdentity: slackIdentity('U_BR11', 'D_BR11'),
-      })
-      expect(rA.success).toBe(true)
-      const cachedA = stack.promptCache.get(sessionKey)
-      expect(cachedA?.linkedUserId).toBe('linked-user-a')
-      expect(cachedA?.dailyLogSnapshot).toContain('DAILY-A-1101')
-
-      // 2) Even if cache entry for User A is still present, User B MUST miss it and rebuild fresh dailyLogSnapshot!
-      liveUser.current = 'linked-user-b'
-      const wsB = stack.workspaceProvider.forLinkedUser('linked-user-b')
-      const snapSpy = vi.spyOn(wsB, 'snapshotDailyLogs')
-      const origForLinkedUser = stack.workspaceProvider.forLinkedUser.bind(stack.workspaceProvider)
-      vi.spyOn(stack.workspaceProvider, 'forLinkedUser').mockImplementation(id =>
-        id === 'linked-user-b' ? wsB : origForLinkedUser(id)
-      )
-
-      // Re-seed User A's entry right before User B executes (simulating race where drop was missed)
-      stack.promptCache.set(sessionKey, cachedA!)
-      const rB1 = await stack.send({
-        content: 'Turn B1',
-        channelType: 'slack',
-        channelId: 'D_BR11',
-        sender: 'U_BR11',
-        timestamp: new Date().toISOString(),
-        messageId: 'm-br11-b1',
-        hostRef: 'ns/host-iso',
-        admittedLinkedUserId: 'linked-user-b',
-        providerIdentity: slackIdentity('U_BR11', 'D_BR11'),
-      })
-      expect(rB1.success).toBe(true)
-      expect(snapSpy).toHaveBeenCalledTimes(1)
-      const cachedB = stack.promptCache.get(sessionKey)
-      expect(cachedB?.linkedUserId).toBe('linked-user-b')
-      expect(cachedB?.dailyLogSnapshot).toContain('DAILY-B-1102')
-      expect(cachedB?.dailyLogSnapshot).not.toContain('DAILY-A-1101')
-
-      // Liveness witness: second turn for User B hits cache (snapshotDailyLogs still called once!).
-      const rB2 = await stack.send({
-        content: 'Turn B2',
-        channelType: 'slack',
-        channelId: 'D_BR11',
-        sender: 'U_BR11',
-        timestamp: new Date().toISOString(),
-        messageId: 'm-br11-b2',
-        hostRef: 'ns/host-iso',
-        admittedLinkedUserId: 'linked-user-b',
-        providerIdentity: slackIdentity('U_BR11', 'D_BR11'),
-      })
-      expect(rB2.success).toBe(true)
-      expect(snapSpy).toHaveBeenCalledTimes(1)
-
-      // 2b) Inject stale User A entry while User B already owns the active session (no rotation drop).
-      // maybeGetOrBuildParts MUST detect linkedUserId mismatch, miss cache, and re-snapshot User B's daily logs.
-      stack.promptCache.set(sessionKey, cachedA!)
-      const rB3 = await stack.send({
-        content: 'Turn B3 with stale User A cache entry',
-        channelType: 'slack',
-        channelId: 'D_BR11',
-        sender: 'U_BR11',
-        timestamp: new Date().toISOString(),
-        messageId: 'm-br11-b3',
-        hostRef: 'ns/host-iso',
-        admittedLinkedUserId: 'linked-user-b',
-        providerIdentity: slackIdentity('U_BR11', 'D_BR11'),
-      })
-      expect(rB3.success).toBe(true)
-      expect(snapSpy).toHaveBeenCalledTimes(2)
-      const cachedB3 = stack.promptCache.get(sessionKey)
-      expect(cachedB3?.linkedUserId).toBe('linked-user-b')
-      expect(cachedB3?.dailyLogSnapshot).toContain('DAILY-B-1102')
-      expect(cachedB3?.dailyLogSnapshot).not.toContain('DAILY-A-1101')
-
-      // 3) Identity abort during readIdentityFiles() MUST skip promptCache.set!
       const abortKey = resolveCanonicalSessionKey({
         sender: 'U_BR11_ABORT',
         channelType: 'slack',
@@ -1492,18 +1211,19 @@ describe('Channel attachment & identity isolation (S68, S71, S72, S73, S77, S78,
       const readGate = new Promise<void>(resolve => {
         releaseRead = resolve
       })
-      const wsAbort = origForLinkedUser('linked-user-c')
+      // The workspace is keyed by sender (owner decision D1).
+      const origForSource = stack.workspaceProvider.forSource.bind(stack.workspaceProvider)
+      const wsAbort = origForSource({ sender: 'U_BR11_ABORT', channelType: 'slack' })
       const origReadIdentity = wsAbort.readIdentityFiles.bind(wsAbort)
       const readSpy = vi.spyOn(wsAbort, 'readIdentityFiles').mockImplementation(async () => {
         enteredRead()
         await readGate
         return origReadIdentity()
       })
-      vi.spyOn(stack.workspaceProvider, 'forLinkedUser').mockImplementation(id =>
-        id === 'linked-user-c' ? wsAbort : origForLinkedUser(id)
+      vi.spyOn(stack.workspaceProvider, 'forSource').mockImplementation(src =>
+        src?.sender === 'U_BR11_ABORT' ? wsAbort : origForSource(src)
       )
 
-      liveUser.current = 'linked-user-c'
       const abortTurn = stack.send({
         content: 'Turn C aborted mid prompt build',
         channelType: 'slack',

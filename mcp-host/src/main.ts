@@ -233,10 +233,7 @@ import {
 } from './workflow/runtimeAuthRefreshScheduler'
 import { type McpHostRuntimeAuth, refreshWithRecovery } from './workflow/userApprovalRequester'
 import { countSharedOutputs, resolveRpcCallerOutputDir } from './workspace/callerOutputs'
-import {
-  resolveCallerRootBinding,
-  resolveLinkedUserCallerRootBinding,
-} from './workspace/callerRootBinding'
+import { resolveCallerRootBinding } from './workspace/callerRootBinding'
 import { ScopedWorkspaceProvider } from './workspace/scopedWorkspace'
 
 // Global state
@@ -2522,14 +2519,10 @@ const prepareIncomingMessage = createIncomingAdmission({
   applySessionModelSelection,
   dispatch: dispatchIncomingMessage,
   getConversationManager: () => agent!.getConversationManager(),
-  onSessionRotated: sessionKey => promptCache?.drop(sessionKey),
   approvalSnapshot: () => agent!.approvalSnapshot(),
   fileReferenceGfs: fileReferenceGfsGate,
   gfsSurfaceRuntimeCapability: message => {
-    const callerRootBinding =
-      isExternalChannelType(message.channelType) && message.admittedLinkedUserId
-        ? resolveLinkedUserCallerRootBinding(gfsWorkspaceProvider, message.admittedLinkedUserId)
-        : resolveCallerRootBinding(gfsWorkspaceProvider, message)
+    const callerRootBinding = resolveCallerRootBinding(gfsWorkspaceProvider, message)
     if (callerRootBinding.failureCode) {
       logger.warn(
         {

@@ -5,7 +5,7 @@ import * as http from 'node:http'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import { buildAttachmentFileReference, classifyBytes } from '@clerum/gfs-interaction-policy'
-import { gfsStoreCallerIdentityForLinkedUser } from '../agent/gfsExecutionCapability'
+import { gfsStoreCallerIdentity } from '../agent/gfsExecutionCapability'
 import { AgentStateMachine } from '../agent/stateMachine'
 import { config } from '../config'
 import {
@@ -13,6 +13,7 @@ import {
   makeSqliteStore,
 } from '../core/conversation/persistence/__tests__/testHelpers'
 import { SqliteColdStartLoader } from '../core/conversation/persistence/sqliteColdStartLoader'
+import { CHANNEL_IMAGE_SAVE_OFFER_INSTRUCTION } from '../core/orchestration/turnContext'
 import { type ChatMessage, FinishReason } from '../core/types'
 import type { RetainedChannelAttachmentRow } from '../db/worker/protocol'
 import {
@@ -680,7 +681,7 @@ describe('S44 & E9 — Explicit EvenDrive save (clerum__gfs_save_attachment) for
     }
   })
 
-  it('T-BR04: settleGfsRetentionOwner releases external-channel GFS pins using gfsStoreCallerIdentityForLinkedUser on completion and preserves pins while waiting_approval', async () => {
+  it('T-BR04: settleGfsRetentionOwner releases external-channel GFS pins under the sender caller identity (owner decision D1) on completion and preserves pins while waiting_approval', async () => {
     config.enableApproval = true
     const releaseReceiptOwner = vi.fn(async () => undefined)
     const mockGfsStore = {
@@ -732,10 +733,62 @@ describe('S44 & E9 — Explicit EvenDrive save (clerum__gfs_save_attachment) for
       })
       expect(releaseReceiptOwner).toHaveBeenCalledWith(
         suspended.approval!.taskId,
-        gfsStoreCallerIdentityForLinkedUser('linked-user-a')
+        gfsStoreCallerIdentity({ sender: 'tg-user-1', channelType: 'telegram' })
       )
     } finally {
       await runtime.shutdown()
     }
   })
+
+  it.each([1, 3])(
+    'D6-T5: with gfs.write and gfs.read, %i retained channel image(s) the provider cannot take get one EvenDrive save offer',
+    async imageCount => {
+      const gfsc = await startMockGfscServer()
+      process.env.MCP_HOST_GFS_TOKEN = makeUnsignedGfsJwt(['gfs.read', 'gfs.write'])
+      process.env.MCP_HOST_GFSC_WRITER_BASE_URL = gfsc.baseUrl
+      process.env.MCP_HOST_GFSC_BASE_URL = gfsc.baseUrl
+      const sentToModel: ChatMessage[][] = []
+      // The runtime's provider has no visual delivery profile, so every
+      // channel image reaches the model as a "was not sent" notice.
+      const runtime = buildRuntime({
+        dbPath,
+        tmpDir,
+        llmResponder: async messages => {
+          sentToModel.push(messages)
+          return { content: 'I cannot see the photo in this turn.' }
+        },
+      })
+
+      try {
+        const ids: string[] = []
+        for (let index = 0; index < imageCount; index++) {
+          const seeded = await seedAttachment({
+            store: runtime.attachmentStore,
+            storeHandle: runtime.storeHandle,
+            bytes: Buffer.from(PNG_2X2_BASE64, 'base64'),
+            filename: `photo-${index}.png`,
+            declaredMediaType: 'image/png',
+          })
+          ids.push(seeded.attachmentId)
+        }
+        const turn1 = await runtime.send('', { channelAttachmentIds: ids })
+        expect(turn1.success).toBe(true)
+
+        const turn2 = await runtime.send('What is in the photo?')
+        expect(turn2.success).toBe(true)
+        expect(sentToModel).toHaveLength(1)
+        const user = [...sentToModel[0]!].reverse().find(message => message.role === 'user')
+        const text = user?.content ?? ''
+        // Witness: the turn context lists every retained image and the model
+        // received a "was not sent" notice for each one.
+        expect(text.match(/^retained_image: /gm)).toHaveLength(imageCount)
+        expect(text.match(/no verified visual delivery profile/g)).toHaveLength(imageCount)
+        expect(text.split(CHANNEL_IMAGE_SAVE_OFFER_INSTRUCTION.list).length - 1).toBe(1)
+        expect(gfsc.saves).toHaveLength(0)
+      } finally {
+        await runtime.shutdown()
+        await gfsc.close()
+      }
+    }
+  )
 })

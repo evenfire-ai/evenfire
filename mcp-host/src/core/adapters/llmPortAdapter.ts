@@ -1,6 +1,4 @@
-import { FILE_REFERENCE_MAX_COUNT } from '@clerum/gfs-interaction-policy'
 import type { ImageInputDecision } from '@clerum/llm-providers'
-import { config } from '../../config'
 import { SingleTurnProvider } from '../../llm'
 import {
   type ImageInputCapabilitySource,
@@ -323,7 +321,7 @@ export class LlmPortAdapter implements LlmPort {
       return out
     }
 
-    let candidates = collectCandidates(messages)
+    const candidates = collectCandidates(messages)
     if (candidates.length === 0) return messages
 
     const providerLimits =
@@ -331,12 +329,12 @@ export class LlmPortAdapter implements LlmPort {
         this.dispatchMethodFor(request, 'tools' in request)
       ) ?? null
 
-    let effectiveLimits: VisualDeliveryLimits
     if (!providerLimits) {
-      // A catalog vision capability does not establish a physical GFS contract:
-      // keep GFS receipts without pixels, while allowing valid `channel_retained`
-      // images on vision-capable OpenAI-compatible providers under conservative
-      // Host bounds (max 10 images / 20 MiB total, `X12`, `S57`).
+      // A catalog vision capability does not establish a physical delivery
+      // contract. Without a verified visual delivery profile the Host does not
+      // know which images the provider accepts, so no image is sent as pixels:
+      // GFS images become receipts and channel-retained images become text
+      // notices (R1-M12).
       const gfsOnly = candidates.filter(c => c.kind === 'gfs').map(c => c.part)
       if (gfsOnly.length > 0) {
         messages = projectGfsMessages(
@@ -344,18 +342,27 @@ export class LlmPortAdapter implements LlmPort {
           new Set(gfsOnly),
           'provider_visual_profile_unavailable'
         )
-        candidates = candidates.filter(c => c.kind !== 'gfs')
       }
-      if (candidates.length === 0) return messages
-      effectiveLimits = {
-        maxImages: FILE_REFERENCE_MAX_COUNT,
-        maxImageBytes: config.channelAttachmentMaxBytes,
-        maxTotalImageBytes: 20_971_520,
-        maxVisualRequestBytes: 32_000_000,
+      const channelParts = candidates.filter(c => c.kind === 'channel_retained').map(c => c.part)
+      if (channelParts.length > 0) {
+        logger.info(
+          {
+            component: 'LlmPortAdapter',
+            provider: this.providerName,
+            model: this.model,
+            demotedChannelImages: channelParts.length,
+          },
+          'channel-retained images demoted: provider has no visual delivery profile'
+        )
+        messages = projectChannelRetainedMessages(
+          messages,
+          new Set(channelParts),
+          'provider_visual_profile_unavailable'
+        )
       }
-    } else {
-      effectiveLimits = providerLimits
+      return messages
     }
+    const effectiveLimits: VisualDeliveryLimits = providerLimits
 
     const allImages = (current: ChatMessage[]) =>
       current.flatMap(message =>
@@ -481,11 +488,15 @@ export class LlmPortAdapter implements LlmPort {
       )
     }
 
-    // Phase 2 — aggregate trimming:
-    // When `channel_retained` candidates are present, trim oldest-first (`shift()`)
-    // so newer valid channel images survive (`X12`, `S57`, `S67`). For pure
-    // GFS-only requests, preserve the existing `#650/#670` LIFO (`pop()`) order.
-    const hasChannelCandidates = candidates.some(c => c.kind === 'channel_retained')
+    // Phase 2 — aggregate trimming from two queues. Channel-retained images are
+    // mostly retained context, so they go first, oldest first (`shift()`):
+    // candidates follow hydration order, prior turns before the current turn, so
+    // current-turn images go last (`X12`, `S67`). GFS images were fetched by a
+    // tool in this turn for the task at hand, so they go only after every
+    // channel image, in the `#650/#670` LIFO (`pop()`) order a GFS-only request
+    // has always had.
+    const channelRemaining = remaining.filter(c => c.kind === 'channel_retained')
+    const gfsRemaining = remaining.filter(c => c.kind === 'gfs')
     for (;;) {
       if (!exceeds(messages)) {
         if (demoted > 0)
@@ -495,7 +506,7 @@ export class LlmPortAdapter implements LlmPort {
           )
         return messages
       }
-      const selected = hasChannelCandidates ? remaining.shift() : remaining.pop()
+      const selected = channelRemaining.shift() ?? gfsRemaining.pop()
       if (!selected) throw new VisualInputError('limit_exceeded')
       demoteCandidates([selected], 'image_input_limit_exceeded')
       demoted++

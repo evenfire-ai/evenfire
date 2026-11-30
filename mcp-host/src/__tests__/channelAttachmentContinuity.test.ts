@@ -728,14 +728,18 @@ describe('Channel attachment continuity, formats, titles, cold restart & limits 
         expect(toolResultsSeen['tc-xlsx-t2']).toContain('XLSX-CELL-GAMMA-303')
         expect(toolResultsSeen['tc-txt-t2']).toContain('DELTA-404')
 
-        // Verify Turn 2 <turn-context> lists retained_file and retained_image and projects the PNG image part
+        // Verify Turn 2 <turn-context> lists retained_file and retained_image. The
+        // harness provider has no visual delivery profile, so the retained PNG
+        // reaches the model as a notice, not as an image part (R1-M12).
         const turn2UserMsg = [...harness.capturedMessages[2]!]
           .reverse()
           .find(m => m.role === 'user')!
         expect(turn2UserMsg.content).toContain('retained_file:')
         expect(turn2UserMsg.content).toContain('retained_image:')
-        expect(turn2UserMsg.imageOrigin).toBe('channel_retained')
-        expect(turn2UserMsg.contentParts?.some(p => p.type === 'image')).toBe(true)
+        expect(turn2UserMsg.content).toContain(
+          'retained in storage was not sent to this model attempt because the provider has no verified visual delivery profile.]'
+        )
+        expect(turn2UserMsg.contentParts?.some(p => p.type === 'image') ?? false).toBe(false)
       } finally {
         await harness.shutdown()
       }
@@ -1025,7 +1029,12 @@ describe('Channel attachment continuity, formats, titles, cold restart & limits 
         expect(toolOutputs['tc-cold-pdf']).toContain('COLD-RESTART-PDF-777')
         expect(toolOutputs['tc-cold-txt']).toContain('COLD-RESTART-TXT-888')
         const sentUser = [...pod2.capturedMessages[0]!].reverse().find(m => m.role === 'user')!
-        expect(sentUser.contentParts?.some(p => p.type === 'image')).toBe(true)
+        // The retained image survived the restart and was hydrated; the harness
+        // provider has no visual delivery profile, so it is sent as a notice (R1-M12).
+        expect(sentUser.content).toContain(
+          'retained in storage was not sent to this model attempt because the provider has no verified visual delivery profile.]'
+        )
+        expect(sentUser.contentParts?.some(p => p.type === 'image') ?? false).toBe(false)
       } finally {
         await pod2.shutdown()
       }

@@ -420,7 +420,7 @@ describe('X12 & projectGfsApproval — channel_retained vision projection, limit
     expect(sentMany[0]!.content).toContain('img-1.png')
   })
 
-  it('S57: resolves Grok visual delivery limits (demoting 3x8MiB PNGs down to 2 fitting <=20MiB) and projects valid channel images on vision-capable OpenAI-compatible (limits=null)', async () => {
+  it('S57: resolves Grok visual delivery limits (demoting 3x8MiB PNGs down to 2 fitting <=20MiB)', async () => {
     const grokLimits = resolveVisualDeliveryLimits('grok-subscription')
     expect(grokLimits).toMatchObject({
       maxImages: 20,
@@ -489,8 +489,9 @@ describe('X12 & projectGfsApproval — channel_retained vision projection, limit
     expect(grokImages).toHaveLength(2)
     expect(grokImages.map(p => p.filename)).toEqual(['two.png', 'three.png'])
     expect(grokSent[0]!.content).toContain('one.png')
+  })
 
-    // Vision-capable OpenAI-compatible provider (zai, limits === null): valid 200 KiB PNG is projected, NOT blanket-demoted!
+  it('D6-T1 (S57): a vision-capable provider with no visual delivery profile (zai, limits=null) gets a text notice instead of channel image pixels', async () => {
     const compatMock = makeProviderMock('zai', null)
     const compatAdapter = new LlmPortAdapter(
       compatMock.provider as never,
@@ -521,10 +522,109 @@ describe('X12 & projectGfsApproval — channel_retained vision projection, limit
       ],
       tools: [],
     })
+    // Liveness: the request reached the provider once, so the zero-image
+    // assertion below describes what was sent.
+    expect(compatMock.completeSingleTurnWithTools).toHaveBeenCalledTimes(1)
     const compatSent = compatMock.completeSingleTurnWithTools.mock.calls[0]![0]!
-    const compatImages = compatSent[0]!.contentParts!.filter(p => p.type === 'image')
-    expect(compatImages).toHaveLength(1)
-    expect(compatImages[0]!.filename).toBe('compat.png')
+    const compatImages = compatSent.flatMap(m =>
+      (m.contentParts ?? []).filter(p => p.type === 'image')
+    )
+    expect(compatImages).toHaveLength(0)
+    expect(compatSent[0]!.content).toContain(
+      '[Channel image "compat.png" retained in storage was not sent to this model attempt because the provider has no verified visual delivery profile.]'
+    )
+  })
+
+  it('D6-T2: a provider with no visual delivery profile gets the GFS receipt and the channel notice in one request', async () => {
+    const gfsSource = {
+      kind: 'gfs' as const,
+      drive: 'main',
+      resourceId: 'a'.repeat(32),
+      gfsUri: `gfs://main/${'a'.repeat(32)}`,
+      version: 7,
+      name: 'unit.png',
+      toolCallId: 'read-image',
+    }
+    const gfsReceipt = {
+      delivery: 'workspace_file',
+      id: 'unit-download',
+      source: gfsSource,
+      path: '.gfs-downloads/unit-download/source',
+      sizeBytes: 100,
+      sha256: 'b'.repeat(64),
+      expiresAt: '2026-10-09T00:00:00.000Z',
+      visualDelivery: 'included',
+      usage: { visualDelivery: 'included', wholeFileToContextAllowed: false },
+    }
+    const channelData = realPngOfDecodedBytesBase64(200 * 1024)
+    const mock = makeProviderMock('zai', null)
+    const adapter = new LlmPortAdapter(
+      mock.provider as never,
+      'glm-4v',
+      'zai',
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      VISION_SUPPORTED
+    )
+    await adapter.completeWithTools({
+      messages: [
+        {
+          role: 'tool',
+          name: 'clerum__gfs_read',
+          tool_call_id: 'read-image',
+          content: JSON.stringify(gfsReceipt),
+        },
+        {
+          role: 'user',
+          content: '',
+          imageOrigin: 'tool_result',
+          contentParts: [
+            {
+              type: 'image',
+              mimeType: 'image/png',
+              data: PNG_2X2_BASE64,
+              source: gfsSource,
+              width: 2,
+              height: 2,
+            },
+          ],
+        },
+        channelImageMessage([
+          {
+            type: 'image',
+            mimeType: 'image/png',
+            data: channelData,
+            width: 400,
+            height: 300,
+            filename: 'compat.png',
+            visualValid: true,
+            source: { kind: 'attachment', attachmentId: 'c-2', messageId: 'm-c' },
+          },
+        ]),
+      ],
+      tools: [],
+    })
+
+    expect(mock.completeSingleTurnWithTools).toHaveBeenCalledTimes(1)
+    const sent = mock.completeSingleTurnWithTools.mock.calls[0]![0]!
+    const serialized = JSON.stringify(sent)
+    expect(serialized).not.toContain(PNG_2X2_BASE64)
+    expect(serialized).not.toContain(channelData)
+    expect(JSON.parse(sent[0]!.content)).toMatchObject({
+      ...gfsReceipt,
+      visualDelivery: 'not_included',
+      usage: { visualDelivery: 'not_included' },
+      visualReason: 'provider_visual_profile_unavailable',
+    })
+    const channelSent = sent.find(
+      m => typeof m.content === 'string' && m.content.includes('[Channel image "compat.png"')
+    )
+    expect(channelSent?.content).toContain(
+      'was not sent to this model attempt because the provider has no verified visual delivery profile.'
+    )
   })
 
   it('S58: demotes visualValid=false channel_retained images before provider dispatch without throwing InvalidAttachment', async () => {

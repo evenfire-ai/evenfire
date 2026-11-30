@@ -19,7 +19,6 @@ import type {
   PersistedSessionSummary,
   ReapedSession,
   RetainedChannelAttachmentRow,
-  RotateSessionOnIdentityChangeResult,
   SessionRow,
   SweptChannelAttachmentRef,
   WorkerOp,
@@ -1045,30 +1044,6 @@ export async function dispatch(op: WorkerOp, deps: DispatcherDeps): Promise<unkn
             end_reason: op.endReason,
           })
           return { ended: true, sessionId: target.id }
-        })
-        return tx.immediate()
-      })
-
-    case 'rotate_session_on_identity_change':
-      return withBusyRetry(() => {
-        const tx = db.transaction((): RotateSessionOnIdentityChangeResult => {
-          const active = s.selectSessionBySessionKey.get(op.sessionKey) as SessionRow | undefined
-          if (!active) {
-            return { rotated: false, endedSessionId: null }
-          }
-          if (
-            op.expectedLinkedUserId !== undefined &&
-            active.linked_user_id === op.expectedLinkedUserId
-          ) {
-            return { rotated: false, endedSessionId: null }
-          }
-          s.deletePendingApprovalsBySession.run({ session_id: active.id })
-          s.endSessionAtomic.run({
-            id: active.id,
-            ended_at: op.endedAt,
-            end_reason: op.endReason,
-          })
-          return { rotated: true, endedSessionId: active.id }
         })
         return tx.immediate()
       })

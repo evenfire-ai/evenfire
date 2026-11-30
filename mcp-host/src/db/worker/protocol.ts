@@ -242,11 +242,6 @@ export interface EndObsoleteApprovalSessionResult {
   sessionId: string | null
 }
 
-export interface RotateSessionOnIdentityChangeResult {
-  rotated: boolean
-  endedSessionId: string | null
-}
-
 // ─── In-memory shape returned by reconstruct helpers ──────────────────
 
 export interface RehydratedSnapshot {
@@ -421,13 +416,6 @@ export type WorkerOp =
       endedAt: number
       endReason: string
     }
-  | {
-      kind: 'rotate_session_on_identity_change'
-      sessionKey: string
-      expectedLinkedUserId?: string | null
-      endedAt: number
-      endReason: string
-    }
   /** Deletes at most `limit` rows; the caller repeats until a batch deletes nothing. */
   | { kind: 'sweep_closed_sessions'; cutoffEpoch: number; limit: number }
   | { kind: 'integrity_check' }
@@ -494,7 +482,6 @@ export function isWriteOp(op: WorkerOp): boolean {
     case 'insert_channel_attachment':
     case 'sweep_expired_channel_attachments':
     case 'end_obsolete_approval_session':
-    case 'rotate_session_on_identity_change':
       return true
     default:
       return false
