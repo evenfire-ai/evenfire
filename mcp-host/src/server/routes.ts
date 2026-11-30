@@ -499,8 +499,12 @@ export async function handleMessageRoute(
       return
     }
 
-    // Server-owned identity binding — never trust client-supplied value.
+    // Server-owned identity binding — never trust client-supplied value. The
+    // persisted-row spelling `linkedUserId` (`ResumeSourceMessage`) is not a
+    // request field either: only admission (`admittedLinkedUserId`) and the
+    // boot rehydration of a persisted approval bind a turn's identity.
     delete message.admittedLinkedUserId
+    delete (message as IncomingMessage & { linkedUserId?: unknown }).linkedUserId
 
     // Identity invariant for the desktop / rpc channel: the sender MUST be the
     // trusted rpc-proxy edge user, regardless of what the body claims.

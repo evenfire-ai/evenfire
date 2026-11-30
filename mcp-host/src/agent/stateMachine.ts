@@ -804,13 +804,8 @@ export class AgentStateMachine extends EventEmitter {
   ): ApprovalDecisionBinding {
     const parsed = sessionKey ? parseSessionKey(sessionKey) : null
     const allowlistedIdentity = allowlistProviderIdentity(sourceMessage?.providerIdentity)
-    const rawPersistedLinkedUserId = (sourceMessage as { linkedUserId?: unknown } | undefined)
-      ?.linkedUserId
     const resolvedLinkedUserId =
-      linkedUserId?.trim() ||
-      (typeof rawPersistedLinkedUserId === 'string' ? rawPersistedLinkedUserId.trim() : '') ||
-      sourceMessage?.admittedLinkedUserId?.trim() ||
-      undefined
+      linkedUserId?.trim() || sourceMessage?.admittedLinkedUserId?.trim() || undefined
     return {
       userId: sourceMessage?.sender ?? fallback?.userId ?? parsed?.userId,
       channelType: sourceMessage?.channelType ?? fallback?.channelType ?? parsed?.channelType,

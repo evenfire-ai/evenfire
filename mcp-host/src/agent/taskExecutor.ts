@@ -488,7 +488,6 @@ export class TaskExecutor {
     const initialLinkedUserId =
       task.admittedLinkedUserId?.trim() ||
       task.sourceMessage?.admittedLinkedUserId?.trim() ||
-      (task.sourceMessage as ResumeSourceMessage | undefined)?.linkedUserId?.trim() ||
       undefined
     if (initialLinkedUserId) {
       this.resolvedLinkedUserId = initialLinkedUserId
@@ -566,7 +565,6 @@ export class TaskExecutor {
         this.resolvedLinkedUserId ??
         this.task.admittedLinkedUserId ??
         msg?.admittedLinkedUserId ??
-        (msg as ResumeSourceMessage | undefined)?.linkedUserId ??
         null,
     }
   }
@@ -607,11 +605,11 @@ export class TaskExecutor {
 
   async rehydrateWaitingApproval(sessionKey: string, approval: PendingApproval): Promise<void> {
     const message = this.task.sourceMessage
+    // `AgentStateMachine.bootstrap` converts the persisted row's `linkedUserId`
+    // into `admittedLinkedUserId` on the task and the message; it is the only
+    // reader of the persisted spelling (X111).
     const persistedLinkedUserId =
-      (message as ResumeSourceMessage | undefined)?.linkedUserId?.trim() ||
-      this.task.admittedLinkedUserId?.trim() ||
-      message?.admittedLinkedUserId?.trim() ||
-      undefined
+      this.task.admittedLinkedUserId?.trim() || message?.admittedLinkedUserId?.trim() || undefined
     if (persistedLinkedUserId) {
       this.resolvedLinkedUserId = persistedLinkedUserId
     }
