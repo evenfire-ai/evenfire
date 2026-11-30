@@ -494,7 +494,8 @@ mention; type it with a backslash (`\approve`, `\deny`), because Slack takes a
 message that starts with `/` for a slash command. Both hold whatever **Only
 reply when mentioned** says. The commands are `/approve`, `/approve always`, `/deny`, the
 same three with a backslash (`\approve`, `\approve always`, `\deny`), and
-`/approve <workflow>` / `/deny <workflow>`. Case and extra spaces do not matter.
+`/approve <workflow>` / `/deny <workflow>` (also `\approve <workflow>` /
+`\deny <workflow>`). Case and extra spaces do not matter.
 Once the mentions of this app are removed, the message must hold nothing but
 the command: a mention of another app or of a person makes it an ordinary
 message, not a command.
