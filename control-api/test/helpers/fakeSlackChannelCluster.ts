@@ -134,20 +134,6 @@ export function fakeSlackChannelCluster() {
         }
       }
     ),
-    mergeSecret: vi.fn(
-      async (req: { name: string; namespace?: string; stringData?: Record<string, string> }) => {
-        const namespace = req.namespace ?? 'channels'
-        const current = secrets.get(key(namespace, req.name)) ?? {}
-        for (const [k, v] of Object.entries(req.stringData ?? {})) current[k] = b64(v)
-        secrets.set(key(namespace, req.name), current)
-        return { metadata: { name: req.name, namespace } }
-      }
-    ),
-    removeSecretKey: vi.fn(async (req: { name: string; namespace?: string; key: string }) => {
-      const current = secrets.get(key(req.namespace ?? 'channels', req.name))
-      if (!current) throw notFound(`secrets/${req.name}`)
-      delete current[req.key]
-    }),
     deleteSecret: vi.fn(async (name: string, namespace = 'channels') => {
       secrets.delete(key(namespace, name))
     }),
@@ -170,9 +156,6 @@ export function fakeSlackChannelCluster() {
         'slack-signing-secret': b64(`fixture-signing-${randomUUID()}`),
         ...(botToken ? { 'slack-bot-token': b64(botToken) } : {}),
       })
-    },
-    secretData(name: string, namespace = 'channels') {
-      return secrets.get(key(namespace, name))
     },
     app() {
       const app = express()
