@@ -1,0 +1,229 @@
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
+import { config } from '../../src/config.js'
+import type { K8sGateway } from '../../src/k8s.js'
+import {
+  runSlackSharedWorkspaceStartupCheck,
+  slackSharedWorkspaceLogger,
+} from '../../src/services/slackSharedWorkspaceCheck.js'
+import { type FakeSlackAuthTest, startFakeSlackAuthTest } from '../helpers/fakeSlackAuthTest.js'
+import {
+  fakeSlackChannelCluster,
+  fixtureBotToken,
+  slackSpec,
+} from '../helpers/fakeSlackChannelCluster.js'
+
+const T1 = 'T0FIXTURE1'
+const T2 = 'T0FIXTURE2'
+
+let fake: FakeSlackAuthTest
+let previousSlackApiRoot: string
+let info: ReturnType<typeof vi.spyOn>
+let error: ReturnType<typeof vi.spyOn>
+
+beforeAll(async () => {
+  fake = await startFakeSlackAuthTest()
+  previousSlackApiRoot = config.workflowApprovalSlackApiRoot
+  config.workflowApprovalSlackApiRoot = fake.baseUrl
+})
+
+afterAll(async () => {
+  config.workflowApprovalSlackApiRoot = previousSlackApiRoot
+  await fake.close()
+})
+
+beforeEach(() => {
+  fake.reset()
+  info = vi.spyOn(slackSharedWorkspaceLogger, 'info')
+  error = vi.spyOn(slackSharedWorkspaceLogger, 'error')
+})
+
+afterEach(() => {
+  vi.restoreAllMocks()
+})
+
+type Channel = {
+  name: string
+  flag: boolean
+  workspace: string | null
+  onlyReplyFlags?: boolean
+  storedWorkspace?: string
+}
+
+function cluster(channels: Channel[]) {
+  const c = fakeSlackChannelCluster()
+  const tokens: string[] = []
+  for (const channel of channels) {
+    const token = fixtureBotToken(channel.name)
+    tokens.push(token)
+    c.addSlackSecret(`${channel.name}-credentials`, token)
+    const spec = slackSpec({
+      flag: channel.flag,
+      secret: `${channel.name}-credentials`,
+      onlyReplyFlags: channel.onlyReplyFlags,
+    })
+    if (channel.storedWorkspace) {
+      ;(spec.slackSettings as Record<string, unknown>).workspaceId = channel.storedWorkspace
+    }
+    c.addChannel(channel.name, spec)
+    if (channel.workspace) {
+      fake.identity(token, channel.workspace)
+    } else {
+      fake.answer(token, { kind: 'json', status: 200, body: { ok: false, error: 'invalid_auth' } })
+    }
+  }
+  return { gateway: c.gateway, tokens }
+}
+
+function errorEvents(): Array<Record<string, unknown>> {
+  return error.mock.calls.map(call => call[0] as Record<string, unknown>)
+}
+
+function infoEvents(): Array<Record<string, unknown>> {
+  return info.mock.calls.map(call => call[0] as Record<string, unknown>)
+}
+
+function expectNoToken(tokens: string[]) {
+  const logged = JSON.stringify([...info.mock.calls, ...error.mock.calls])
+  for (const token of tokens) expect(logged).not.toContain(token)
+}
+
+describe('startup report of the shared-workspace mention rule', () => {
+  it('no flag-false channel: no auth.test and one info line', async () => {
+    const { gateway, tokens } = cluster([
+      { name: 'a', flag: true, workspace: T1 },
+      { name: 'b', flag: true, workspace: T1 },
+    ])
+
+    await runSlackSharedWorkspaceStartupCheck(gateway as unknown as K8sGateway)
+
+    expect(fake.requests).toHaveLength(0)
+    expect(infoEvents()).toEqual([
+      {
+        event: 'slack_shared_workspace_startup_check',
+        slackChannels: 2,
+        unreadableChannels: 0,
+        violatingChannels: 0,
+        workspaceMismatches: 0,
+      },
+    ])
+    expect(error).not.toHaveBeenCalled()
+    expectNoToken(tokens)
+  })
+
+  it('a violation: one error per violating channel with the conflicting names', async () => {
+    const { gateway, tokens } = cluster([
+      { name: 'a', flag: false, workspace: T1 },
+      { name: 'b', flag: true, workspace: T1 },
+      { name: 'c', flag: false, workspace: T1 },
+      { name: 'd', flag: false, workspace: T2 },
+    ])
+
+    await runSlackSharedWorkspaceStartupCheck(gateway as unknown as K8sGateway)
+
+    expect(fake.requests).toHaveLength(4)
+    expect(errorEvents()).toEqual([
+      {
+        event: 'slack_shared_workspace_violation',
+        name: 'a',
+        namespace: 'channels',
+        workspace: T1,
+        conflictingChannels: ['channels/b', 'channels/c'],
+      },
+      {
+        event: 'slack_shared_workspace_violation',
+        name: 'c',
+        namespace: 'channels',
+        workspace: T1,
+        conflictingChannels: ['channels/a', 'channels/b'],
+      },
+    ])
+    expect(infoEvents()).toEqual([
+      expect.objectContaining({ slackChannels: 4, violatingChannels: 2 }),
+    ])
+    expectNoToken(tokens)
+  })
+
+  it('a failed auth.test: one error naming the channel, and the info line with the counts', async () => {
+    const { gateway, tokens } = cluster([
+      { name: 'a', flag: false, workspace: T1 },
+      { name: 'broken', flag: true, workspace: null },
+    ])
+
+    await runSlackSharedWorkspaceStartupCheck(gateway as unknown as K8sGateway)
+
+    expect(fake.requests).toHaveLength(2)
+    expect(errorEvents()).toEqual([
+      {
+        event: 'slack_shared_workspace_startup_auth_test_failed',
+        channel: 'channels/broken',
+        providerError: 'invalid_auth',
+      },
+    ])
+    expect(infoEvents()).toEqual([
+      {
+        event: 'slack_shared_workspace_startup_check',
+        slackChannels: 2,
+        unreadableChannels: 1,
+        violatingChannels: 0,
+        workspaceMismatches: 0,
+      },
+    ])
+    expectNoToken(tokens)
+  })
+
+  it('a failed peer list: one error and no info line', async () => {
+    const { gateway } = cluster([{ name: 'a', flag: false, workspace: T1 }])
+    gateway.listResource.mockRejectedValueOnce(new Error('apiserver unavailable'))
+
+    await expect(
+      runSlackSharedWorkspaceStartupCheck(gateway as unknown as K8sGateway)
+    ).resolves.toBeUndefined()
+
+    expect(gateway.listResource).toHaveBeenCalledWith('communicationchannels', '*')
+    expect(errorEvents()).toEqual([
+      expect.objectContaining({ event: 'slack_shared_workspace_startup_list_failed' }),
+    ])
+    expect(info).not.toHaveBeenCalled()
+    expect(fake.requests).toHaveLength(0)
+  })
+
+  it('a channel with only the reply flags is reported when it breaks the rule', async () => {
+    const { gateway, tokens } = cluster([
+      { name: 'flags-only', flag: false, workspace: T1, onlyReplyFlags: true },
+      { name: 'b', flag: true, workspace: T1 },
+    ])
+
+    await runSlackSharedWorkspaceStartupCheck(gateway as unknown as K8sGateway)
+
+    expect(errorEvents()).toEqual([
+      expect.objectContaining({
+        event: 'slack_shared_workspace_violation',
+        name: 'flags-only',
+        conflictingChannels: ['channels/b'],
+      }),
+    ])
+    expect(infoEvents()).toEqual([
+      expect.objectContaining({ slackChannels: 2, violatingChannels: 1 }),
+    ])
+    expectNoToken(tokens)
+  })
+
+  it('a stored workspace that differs from the token workspace is logged', async () => {
+    const { gateway, tokens } = cluster([
+      { name: 'a', flag: false, workspace: T1, storedWorkspace: T2 },
+    ])
+
+    await runSlackSharedWorkspaceStartupCheck(gateway as unknown as K8sGateway)
+
+    expect(errorEvents()).toEqual([
+      {
+        event: 'slack_shared_workspace_startup_workspace_mismatch',
+        channel: 'channels/a',
+        storedWorkspaceId: T2,
+        workspace: T1,
+      },
+    ])
+    expect(infoEvents()).toEqual([expect.objectContaining({ workspaceMismatches: 1 })])
+    expectNoToken(tokens)
+  })
+})
