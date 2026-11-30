@@ -511,7 +511,11 @@ export class ChannelReader {
   } | null
   /** Pending approvals keyed by provider conversation/thread and sender. */
   private pendingApprovals: Map<string, PendingApprovalState> = new Map()
-  /** Recently processed provider events keyed by stable provider or channel message identity. */
+  /**
+   * Recently processed provider events keyed by the stable provider event id
+   * (scoped to the receiving CommunicationChannel when the message names one),
+   * or by channel message identity.
+   */
   private processedProviderEvents: Map<string, ProcessedProviderEvent> = new Map()
   /** Unresolved-sender notices already sent, keyed by workspace + user + channel. */
   private unresolvedNoticesSent: Map<string, { seenAt: number }> = new Map()
@@ -1794,6 +1798,13 @@ export class ChannelReader {
   private providerEventDedupeKey(msg: Message): string | null {
     const providerEventId = msg.providerIdentity?.providerEventId?.trim()
     if (providerEventId) {
+      // Two CommunicationChannels on one Host can receive the same provider
+      // event (two bots in one Slack channel or Telegram group). Scope the key
+      // to the receiving channel so one delivery never suppresses the other.
+      const providerTarget = msg.providerIdentity?.providerTarget
+      if (providerTarget) {
+        return `provider:${providerTarget.communicationChannelNamespace}/${providerTarget.communicationChannelName}:${providerEventId}`
+      }
       return `provider:${providerEventId}`
     }
 
