@@ -1376,45 +1376,52 @@ describe('prevent removing the last supported channel provider', () => {
 })
 
 /**
- * Slack apps that share a workspace must all reply only when mentioned. control-api
- * refuses a spec save that would break that with a 409 whose `message` names the
- * conflicting channels; the page shows that message and the Slack panel explains
- * the rule while replies to all messages are selected.
+ * Slack apps that share a workspace must all reply only when mentioned.
+ * control-api saves either setting and reports the rule at start, so the page
+ * warns, above its steps, whenever the channel has Slack config and replies to
+ * all messages, and the save goes through.
  */
-describe('EditCommunicationChannelPage Slack shared-workspace refusal', () => {
-  /** The refusal body control-api sends; the page shows only `message`. */
-  const SHARED_WORKSPACE_REFUSAL = {
-    error: 'slack_shared_workspace_requires_mentions',
-    message:
-      'Slack channels in one workspace must all reply only when mentioned. Conflicting channels: channels/support-bot-b.',
-    channels: [{ namespace: 'channels', name: 'support-bot-b' }],
-  }
-  const SHARED_WORKSPACE_HINT =
+describe('EditCommunicationChannelPage Slack reply-to-all warning', () => {
+  /** Written out, not imported: the copy is the change. */
+  const REPLY_TO_ALL_WARNING =
+    'This app replies to every message in its conversations. Slack apps that share a workspace must all reply only when mentioned; otherwise one message is answered by several apps.'
+  const RUNBOOK_URL =
+    'https://github.com/evenfire-ai/evenfire/blob/main/docs/how-to/connect-slack.md#several-slack-apps-in-one-workspace'
+  const OLD_REFUSAL_HINT =
     "Slack apps that share a workspace must all reply only when mentioned. With this off, saving is refused while another Slack channel's app is in the same workspace."
   const OLD_WORKSPACE_SENTENCE =
     'The workspace is detected when a user verifies a Slack conversation.'
 
-  it('explains the rule and shows the refusal message when the spec save is refused', async () => {
-    const refusalText = JSON.stringify(SHARED_WORKSPACE_REFUSAL)
-    vi.mocked(api.apiSend).mockRejectedValue(
-      api.formatApiError(
-        new Response(refusalText, { status: 409, statusText: 'Conflict' }),
-        refusalText
-      )
+  /** Like renderLoadedPage, but stays on the first step. */
+  async function renderOnFirstStep() {
+    render(
+      <ToastProvider>
+        <EditCommunicationChannelPage />
+      </ToastProvider>
     )
-    mockChannel('slack-channel', SLACK_CHANNEL_SPEC)
-    await renderLoadedPage()
+    await screen.findByRole('button', { name: /Provider/ })
+  }
 
-    expect(screen.getByRole('button', { name: 'Slack reply behavior' })).toHaveTextContent(
-      'Only when mentioned'
-    )
-    expect(screen.queryByText(SHARED_WORKSPACE_HINT)).not.toBeInTheDocument()
-    fireEvent.click(screen.getByRole('button', { name: 'Slack reply behavior' }))
-    fireEvent.click(screen.getByRole('option', { name: 'All messages' }))
+  it('edit a Slack channel that replies to all messages', async () => {
+    mockChannel('slack-channel', {
+      ...SLACK_CHANNEL_SPEC,
+      slackSettings: { botHandle: 'Evenfire', replyOnlyWhenMentioned: false },
+    })
+    await renderOnFirstStep()
+
+    // First step: the warning is above the steps, not inside the Slack panel.
+    expect(screen.getByText(REPLY_TO_ALL_WARNING)).toBeVisible()
+    expect(
+      screen.getByRole('link', { name: 'Several Slack apps in one workspace' })
+    ).toHaveAttribute('href', RUNBOOK_URL)
+
+    // Provider step: still exactly one warning, so the panel does not add a second.
+    fireEvent.click(screen.getByRole('button', { name: /Provider/ }))
     expect(screen.getByRole('button', { name: 'Slack reply behavior' })).toHaveTextContent(
       'All messages'
     )
-    expect(screen.getByText(SHARED_WORKSPACE_HINT)).toBeInTheDocument()
+    expect(screen.getByText(REPLY_TO_ALL_WARNING)).toBeVisible()
+    expect(screen.queryByText(OLD_REFUSAL_HINT)).not.toBeInTheDocument()
     expect(
       screen.getByText(
         'Install your Slack app in the workspace, then paste the Signing Secret and Bot User OAuth token.'
@@ -1422,13 +1429,15 @@ describe('EditCommunicationChannelPage Slack shared-workspace refusal', () => {
     ).toBeInTheDocument()
     expect(screen.queryByText(OLD_WORKSPACE_SENTENCE, { exact: false })).not.toBeInTheDocument()
 
-    fireEvent.click(screen.getByRole('button', { name: 'Save changes' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Slack reply behavior' }))
+    fireEvent.click(screen.getByRole('option', { name: 'Only when mentioned' }))
+    expect(screen.getByRole('button', { name: 'Slack reply behavior' })).toHaveTextContent(
+      'Only when mentioned'
+    )
+    expect(screen.queryByText(REPLY_TO_ALL_WARNING)).not.toBeInTheDocument()
 
-    // The credentials panel renders its own alert, so the save banner is found by its text.
-    const banner = await screen.findByText(SHARED_WORKSPACE_REFUSAL.message, { exact: false })
-    expect(banner).toHaveAttribute('role', 'alert')
-    expect(banner).toHaveTextContent(`409 Conflict - ${SHARED_WORKSPACE_REFUSAL.message}`)
-    expect(api.apiSend).toHaveBeenCalledTimes(1)
+    fireEvent.click(screen.getByRole('button', { name: 'Save changes' }))
+    await waitFor(() => expect(api.apiSend).toHaveBeenCalledTimes(1))
     const [method, path, body] = vi.mocked(api.apiSend).mock.calls[0] as [
       string,
       string,
@@ -1436,7 +1445,53 @@ describe('EditCommunicationChannelPage Slack shared-workspace refusal', () => {
     ]
     expect(method).toBe('PUT')
     expect(path).toBe('/api/v1/admin/communication-channels/slack-channel')
-    expect(body.spec.slackSettings?.replyOnlyWhenMentioned).toBe(false)
-    expect(navigation.push).not.toHaveBeenCalled()
+    expect(body.spec.slackSettings?.replyOnlyWhenMentioned).toBe(true)
+  })
+
+  it('the warning follows Slack config, not the flag alone', async () => {
+    // (a) A Telegram-only channel: its draft's Slack flag is false, but it has no Slack config.
+    mockChannel('telegram-only', {
+      credentialsSecretRef: { name: 'cc-telegram-only-credentials' },
+      telegramSettings: { botHandle: '@ops_bot', replyOnlyWhenMentioned: true },
+    })
+    await renderLoadedPage()
+    selectProvider('Slack')
+    expect(screen.getByRole('button', { name: 'Slack reply behavior' })).toBeVisible()
+    expect(screen.getByRole('button', { name: 'Slack reply behavior' })).toHaveTextContent(
+      'All messages'
+    )
+    expect(screen.queryByText(REPLY_TO_ALL_WARNING)).not.toBeInTheDocument()
+    fireEvent.change(screen.getByPlaceholderText('Your Slack App'), {
+      target: { value: 'Support Bot' },
+    })
+    expect(screen.getByText(REPLY_TO_ALL_WARNING)).toBeVisible()
+    cleanup()
+
+    // (b) The only Slack trace is the stale label annotation: the next save would
+    // write slackSettings with that handle and the flag false, so it warns on load.
+    mockChannel(LABELLED_TELEGRAM_CHANNEL, LABELLED_TELEGRAM_SPEC, STALE_SLACK_LABEL)
+    await renderOnFirstStep()
+    expect(screen.getByText(REPLY_TO_ALL_WARNING)).toBeVisible()
+    fireEvent.click(screen.getByRole('button', { name: /Provider/ }))
+    selectProvider('Slack')
+    expect(screen.getByPlaceholderText('Your Slack App')).toHaveValue('Evenfire')
+  })
+
+  it('a Telegram and Slack channel warns on load', async () => {
+    mockChannel('telegram-and-slack', {
+      credentialsSecretRef: { name: 'cc-telegram-and-slack-credentials' },
+      telegramSettings: { botHandle: '@ops_bot', replyOnlyWhenMentioned: true },
+      slackSettings: { botHandle: 'Evenfire', replyOnlyWhenMentioned: false },
+    })
+    await renderOnFirstStep()
+
+    expect(screen.getByText(REPLY_TO_ALL_WARNING)).toBeVisible()
+    // The page opened on the Telegram tab: the Slack panel is not rendered at all.
+    expect(
+      screen.getByRole('button', { name: 'Telegram reply behavior', hidden: true })
+    ).toBeInTheDocument()
+    expect(
+      screen.queryByRole('button', { name: 'Slack reply behavior', hidden: true })
+    ).not.toBeInTheDocument()
   })
 })
