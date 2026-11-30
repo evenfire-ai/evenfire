@@ -386,8 +386,9 @@ function slackCanUseEvent(
   if (!channelId) return false
   const eventType = slackEventType(payload)
   // A text approval command is always handed off, whatever the flag and the
-  // conversation: channel-reader acts on a mentioned one and answers a bare one
-  // with a notice, so no command is dropped without a reply.
+  // conversation: channel-reader acts on a mentioned one, and on a bare one in a
+  // 1:1 DM; it answers a bare one elsewhere with a notice, so no command is
+  // dropped without a reply.
   if (
     (eventType === 'message' || eventType === 'app_mention') &&
     slackEventIsInlineApprovalCommand(payload, botUserId)

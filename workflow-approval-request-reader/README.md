@@ -53,8 +53,8 @@ parse → normalize → dispatch. Normalized payloads become one of:
   recognised on the text left after every mention of the own bot is removed,
   and is handed off as that command text in every conversation, whatever the
   flag; the hand-off's `mentionedTargetBot` says whether the text mentioned the
-  own bot, and channel-reader answers a command without it with a notice
-  instead of a decision. The reader asks verify-signature for the bot identity
+  own bot, and channel-reader answers a command without it with a notice,
+  except in a 1:1 DM, where it decides. The reader asks verify-signature for the bot identity
   (`botIdentity: 'required'`) only for a human message, the only payload it
   matches against the bot's mentions; an answer to that request without
   `botUserId` is refused with `502 slack_bot_user_id_missing`. Every other

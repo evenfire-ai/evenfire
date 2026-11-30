@@ -90,8 +90,8 @@ async function postHandoff(
 
 /**
  * `mentionedTargetBot` is true when the Slack event text contains the target's own
- * mention in any position. channel-reader acts on a text approval command only when
- * it is true, and answers the bare command with a notice otherwise.
+ * mention in any position. channel-reader acts on a mentioned text approval command,
+ * and on a bare one in a 1:1 DM; it answers a bare one elsewhere with a notice.
  */
 export async function handoffSlackMessageToChannelReader(
   cfg: ReaderConfig,
