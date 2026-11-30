@@ -2,6 +2,7 @@ import {
   GFS_RESOURCE_DEEP_LINK_HOST,
   SANDBOX_UI_DEEP_LINK_HOST,
   SANDBOX_UI_DEEP_LINK_PROTOCOL,
+  buildDesktopEnvironmentDeepLink,
   buildGfsResourceDeepLink,
   buildSandboxUiDeepLink,
   normalizeGfsResourceUri,
@@ -20,17 +21,10 @@ export function buildDesktopEnvironmentLink(
   environment: DesktopEnvironmentResponse | null | undefined
 ): string | null {
   if (!isDesktopEnvironmentHandoffEnabled() || !environment?.externalRestApiBaseUrl) return null
-  const params = new URLSearchParams({
+  return buildDesktopEnvironmentDeepLink({
     externalRestApiBaseUrl: environment.externalRestApiBaseUrl,
     tenantName: environment.appName || 'Evenfire',
   })
-  return `evenfire://desktop-environment?${params.toString()}`
-}
-
-/** Hands a Desktop setup authorization for `email` to the installed app. */
-export function buildDesktopSetupLink(email: string, authorizationToken: string): string {
-  const params = new URLSearchParams({ email, authorizationToken })
-  return `evenfire://desktop-setup?${params.toString()}`
 }
 
 export function navigateToDesktopApp(

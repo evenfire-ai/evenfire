@@ -33,8 +33,6 @@ export const PROFILE_ROUTES = {
   desktopSetup: '/desktop-setup',
   forgotPassword: (query?: ProfileRouteQuery) => withQuery('/forgot-password', query),
   invitation: (token: string) => `/invitations/${segment(token)}`,
-  openDesktopApp: (recipeNs: string, recipeName: string) =>
-    `/open/apps/${segment(recipeNs)}/${segment(recipeName)}`,
   oidcStart: '/api/oidc/start',
   oidcDesktopStart: '/api/oidc/desktop-start',
   oidcSignedIn: '/oidc/signed-in',

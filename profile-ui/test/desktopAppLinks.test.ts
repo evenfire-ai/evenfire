@@ -12,6 +12,7 @@ import {
   buildEvenfireDesktopGfsResourceRedirectDocument,
   navigateToDesktopApp,
 } from '../lib/desktopAppLinks'
+import handoffGolden from './fixtures/desktop-handoff-links.golden.json'
 import { edgeRecord } from './edgeFixtures'
 
 function withDesktopHandoffEnabled<T>(run: () => T): T {
@@ -59,6 +60,15 @@ test('buildDesktopEnvironmentLink defaults the tenant name to Evenfire', () => {
     assert.ok(link)
     const parsedLink = new URL(link)
     assert.equal(parsedLink.searchParams.get('tenantName'), 'Evenfire')
+  })
+})
+
+test('buildDesktopEnvironmentLink emits the exact desktop-environment link of the previous builder', () => {
+  withDesktopHandoffEnabled(() => {
+    assert.ok(handoffGolden.environment.length > 0)
+    for (const { environment, link } of handoffGolden.environment) {
+      assert.equal(buildDesktopEnvironmentLink(environment), link, JSON.stringify(environment))
+    }
   })
 })
 
