@@ -100,7 +100,9 @@ export class JsonTransformTool implements Tool {
 
   validateParams(params: Record<string, unknown>): ValidationResult {
     const errors: string[] = []
-    // An explicit null is an absent field, as the previous tool treated it.
+    // An explicit null is an absent field, so {input: null, file} reads the
+    // file. Without `file`, a null or non-string `input` is therefore refused;
+    // the previous tool parsed its text instead (`null` gave `null`, 5 gave 5).
     const hasInput = params.input !== undefined && params.input !== null
     const hasFile = params.file !== undefined && params.file !== null
     if (

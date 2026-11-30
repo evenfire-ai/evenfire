@@ -214,6 +214,25 @@ describe('JsonTransformTool with input', () => {
     })
   })
 
+  // A deliberate change: null now means an absent field, so {input: null, file}
+  // reads the file, and the schema's string type is enforced.
+  it('a null or non-string input with no file is refused, where the old tool parsed its text', async () => {
+    for (const [input, oldContent] of [
+      [null, 'null'],
+      [5, '5'],
+      [true, 'true'],
+    ] as const) {
+      expect(strip(await previous.execute({ input, operation: 'parse' }))).toEqual({
+        content: oldContent,
+        is_error: false,
+      })
+      expect(strip(await tool.execute({ input, operation: 'parse' }))).toEqual({
+        content: 'Provide exactly one of input and file.',
+        is_error: true,
+      })
+    }
+  })
+
   it('get with a path that exists is unchanged', async () => {
     const input = '{"data":{"items":[{"name":"first"}]}}'
     for (const path of ['data.items.0.name', 'data.items', 'data']) {
