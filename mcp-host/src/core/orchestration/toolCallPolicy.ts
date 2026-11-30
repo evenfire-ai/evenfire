@@ -242,7 +242,12 @@ function withDerivedFileReads(
   if (derived.decision === own.decision || !atLeastAsStrict(derived.decision, own.decision)) {
     return own
   }
-  return { ...own, decision: derived.decision, reasonCode: derived.reasonCode, source: 'host_rule' }
+  return {
+    ...own,
+    decision: derived.decision,
+    reasonCode: derived.reasonCode,
+    source: derived.source,
+  }
 }
 
 function skipped(call: ToolCall): ToolCallAdmission {

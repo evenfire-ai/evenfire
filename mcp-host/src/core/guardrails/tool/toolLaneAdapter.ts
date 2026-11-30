@@ -11,11 +11,11 @@
 import type { FileReads } from '../../interfaces'
 import { type CoreBoundaryDeps, evaluateBoundary } from '../boundary'
 import type { GuardrailsConfig } from '../config'
-import { aggregateDecision, pickPresentationReason } from '../decision'
+import { aggregateDecision, pickPresentation } from '../decision'
 import { type FetchLike, createHookFetcher } from '../hooks/hookFetcher'
 import { RemoteToolHook, type ToolResultView } from '../hooks/remoteToolHook'
 import type { HookDescriptor } from '../hooks/types'
-import type { Contributor, Decision } from '../types'
+import type { Contributor, ContributorSource, Decision } from '../types'
 import type { ToolIdentity } from './provenance'
 import { compileRules, evaluateDerivedFileReads, evaluateRules } from './rules'
 
@@ -70,9 +70,13 @@ export interface ToolLaneGuardrail {
   /**
    * The rule decision `file_read` would get for the files another native tool
    * call reads (`Tool.fileReads`). Synchronous, rules only: hooks are not called.
-   * `undefined` when the Host has no rules.
+   * `source` is the source of the contribution whose reason is shown: `current`
+   * for the unmatched default, as `file_read` itself reports it. `undefined`
+   * when the Host has no rules.
    */
-  derivedFileReadDecision(reads: FileReads): { decision: Decision; reasonCode: string } | undefined
+  derivedFileReadDecision(
+    reads: FileReads
+  ): { decision: Decision; reasonCode: string; source: ContributorSource } | undefined
   /**
    * PostToolUse redaction (spec §6.2 / §10 #3): transform the model-visible tool
    * result through the installed `post_tool_use` hooks, in order. Optional — a
@@ -143,9 +147,9 @@ export function buildToolLaneGuardrail(
       const contributions = evaluateDerivedFileReads(compiled, reads)
       if (contributions.length === 0) return undefined
       const decision = aggregateDecision(contributions)
-      const reasonCode = pickPresentationReason(contributions, decision)
-      if (reasonCode === undefined) throw new Error('derived file_read decision has no reason')
-      return { decision, reasonCode }
+      const shown = pickPresentation(contributions, decision)
+      if (shown === undefined) throw new Error('derived file_read decision has no reason')
+      return { decision, reasonCode: shown.reasonCode, source: shown.source }
     },
   }
 
