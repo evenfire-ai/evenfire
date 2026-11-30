@@ -26,6 +26,7 @@ const harness = vi.hoisted(() => {
     invalidateSandboxUiSession: null as null | (() => void),
     sessionCleared: null as null | (() => void),
     parseSandboxUiDeepLink: vi.fn(() => null),
+    parseGfsResourceDeepLink: vi.fn(),
     registeredLogout: null as null | (() => Promise<unknown>),
     createWindow: null as null | ((options?: Record<string, unknown>) => Record<string, any>),
   }
@@ -158,6 +159,13 @@ vi.mock('../pluginSdkRuntime.js', () => ({ initPluginSdkRuntime: vi.fn() }))
 vi.mock('../protocolLaunchArgs.js', async importOriginal => {
   const original = await importOriginal<typeof import('../protocolLaunchArgs.js')>()
   return { ...original, shouldRegisterOsProtocols: vi.fn(() => false) }
+})
+// Passthrough spy: every test keeps the real resource parser; the spy only witnesses which raw
+// URLs main routed to the resource handler.
+vi.mock('@clerum/desktop-app-links', async importOriginal => {
+  const actual = await importOriginal<typeof import('@clerum/desktop-app-links')>()
+  harness.parseGfsResourceDeepLink.mockImplementation(actual.parseGfsResourceDeepLink)
+  return { ...actual, parseGfsResourceDeepLink: harness.parseGfsResourceDeepLink }
 })
 vi.mock('../sandboxUiDeepLinks.js', async importOriginal => {
   const actual = await importOriginal<typeof import('../sandboxUiDeepLinks.js')>()
@@ -382,6 +390,7 @@ describe('main.ts GFS navigation-generation composition', () => {
     mainWindow.show.mockClear()
     harness.parseSandboxUiDeepLink.mockClear()
     harness.parseSandboxUiDeepLink.mockImplementation(parseSandboxUiDeepLink)
+    harness.parseGfsResourceDeepLink.mockClear()
 
     try {
       for (const rawUrl of [...invalidAppLinks, ...invalidResourceLinks]) {
@@ -390,6 +399,9 @@ describe('main.ts GFS navigation-generation composition', () => {
 
       expect(harness.parseSandboxUiDeepLink.mock.calls.map(([rawUrl]) => rawUrl)).toEqual(
         invalidAppLinks
+      )
+      expect(harness.parseGfsResourceDeepLink.mock.calls.map(([rawUrl]) => rawUrl)).toEqual(
+        invalidResourceLinks
       )
       const deepLinkSends = ownContents.send.mock.calls.filter(
         ([channel]) => channel === 'sandboxUi:deepLink' || channel === 'gfs:deepLink'
