@@ -28,7 +28,13 @@ export interface OutgoingMessage {
   timestamp: string
   messageId: string
   hostRef: string
+  /** Session partition (`Message.threadId`). */
   threadId?: string
+  /**
+   * Reply target for workflow notifications (`Message.replyToMessageId`); `null`
+   * means top-level. Sent for Slack only; absent means mcp-host uses `threadId`.
+   */
+  replyThreadId?: string | null
   channelAttachmentIds?: string[]
   attachmentIngestErrors?: ChannelAttachmentIngestError[]
   metadata?: Record<string, unknown>
@@ -124,6 +130,8 @@ export interface WorkflowResultRequestPayload {
     messageId: string
     timestamp: string
     threadId?: string
+    /** Same rule as `OutgoingMessage.replyThreadId`. */
+    replyThreadId?: string | null
   }
 }
 
@@ -445,6 +453,9 @@ export class RPCClient {
       messageId: message.messageId,
       hostRef: config.hostRef,
       threadId: message.threadId,
+      ...(message.channelType === 'slack'
+        ? { replyThreadId: message.replyToMessageId ?? null }
+        : {}),
       ...(message.channelAttachmentIds && message.channelAttachmentIds.length > 0
         ? { channelAttachmentIds: message.channelAttachmentIds }
         : {}),
@@ -779,6 +790,9 @@ export class RPCClient {
         messageId: message.messageId,
         timestamp: message.timestamp.toISOString(),
         threadId: message.threadId,
+        ...(message.channelType === 'slack'
+          ? { replyThreadId: message.replyToMessageId ?? null }
+          : {}),
       },
     }
 

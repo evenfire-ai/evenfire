@@ -89,6 +89,12 @@ export interface IncomingMessage {
   messageId: string
   hostRef: string
   threadId?: string
+  /**
+   * Issue #1640 R1-M3 — reply target of workflow notifications, sent by
+   * channel-reader apart from the session partition `threadId`. `null` means
+   * top-level; an absent key means the reply target is `threadId`.
+   */
+  replyThreadId?: string | null
   attachments?: Attachment[]
   /**
    * Issue #1640 — Host-issued opaque IDs of inbound channel attachments

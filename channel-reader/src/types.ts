@@ -285,7 +285,8 @@ export interface Message {
   /**
    * Explicit provider delivery reply target (e.g. Slack `responseThreadTs`,
    * Teams `providerReplyToMessageId`). `null` explicitly means top-level reply;
-   * `undefined` falls back to legacy `threadId`/`messageId` behavior.
+   * `undefined` falls back to legacy `threadId`/`messageId` behavior. For Slack,
+   * `RPCClient` sends it to mcp-host as `replyThreadId` (`undefined` as `null`).
    */
   replyToMessageId?: string | null
   /** Inbound Slack `event.thread_ts` (even when `replyInThreads` is false). */

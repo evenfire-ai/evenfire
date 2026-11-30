@@ -217,6 +217,7 @@ export type ResumeSourceMessage = Pick<
   | 'messageId'
   | 'hostRef'
   | 'threadId'
+  | 'replyThreadId'
   | 'imageModel'
   | 'fileReferenceResolutions'
   | 'locationReferenceResolutions'
