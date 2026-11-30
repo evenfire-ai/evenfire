@@ -1,18 +1,21 @@
 import { config } from '../config.js'
+import { safeErrorLogMessage } from '../http/errorHandler.js'
 import type { K8sGateway } from '../k8s.js'
 import { rootLogger } from '../observability/logger.js'
 import { hasSlackProviderEnabled } from './workflowApprovalMediumSlackVerificationService.js'
 
 /**
- * Slack bot identity and the shared-workspace mention rule.
+ * Slack bot identity and the startup report of the shared-workspace mention
+ * rule.
  *
  * Several of our Slack apps can sit in one Slack workspace. When they do, each
  * of them receives every message of a channel they share, so every one of them
  * must reply only when it is mentioned; otherwise one human message is answered
- * by several bots. The workspace of a channel is the `team_id` Slack's
- * `auth.test` returns for the channel's bot token. The stored
- * `slackSettings.workspaceId` is not used for this rule: it is filled in only
- * after a conversation is verified, and it can be absent or stale.
+ * by several bots. control-api does not refuse a save that breaks the rule: it
+ * reports the violations once at start, in the log. The workspace of a channel
+ * is the `team_id` Slack's `auth.test` returns for the channel's bot token. The
+ * stored `slackSettings.workspaceId` is not used for this rule: it is filled in
+ * only after a conversation is verified, and it can be absent or stale.
  */
 
 export const slackSharedWorkspaceLogger = rootLogger.child({ module: 'slack-shared-workspace' })
@@ -103,11 +106,12 @@ function isNotFound(err: unknown): boolean {
 }
 
 /**
- * The `slack-bot-token` of a credentials Secret, or null when there is no
- * Secret name, the Secret does not exist, or it holds no token. Any other read
- * failure is thrown.
+ * The `slack-bot-token` of a stored channel's credentials Secret, for the
+ * startup report. Null when there is no Secret name, the Secret does not
+ * exist, or it holds no token; the report then counts the channel as
+ * unreadable with `slack_bot_token_missing`. Any other read failure is thrown.
  */
-export async function readSlackBotToken(
+async function readSlackBotToken(
   gateway: K8sGateway,
   secretName: string | null,
   namespace: string
@@ -125,7 +129,7 @@ export async function readSlackBotToken(
   return nonEmptyString(Buffer.from(encoded, 'base64').toString('utf8'))
 }
 
-export function credentialsSecretRefName(spec: Record<string, unknown> | undefined): string | null {
+function credentialsSecretRefName(spec: Record<string, unknown> | undefined): string | null {
   return nonEmptyString(recordValue(spec?.credentialsSecretRef)?.name)
 }
 
@@ -174,92 +178,6 @@ async function workspaceOfStoredChannel(
   return workspaceOfToken(token)
 }
 
-export type SlackSharedWorkspaceRefusal = {
-  status: 409 | 502
-  body: Record<string, unknown>
-}
-
-function requiresMentionsMessage(savedRef: string, savedFlag: boolean, channels: string[]): string {
-  const list = channels.join(', ')
-  return savedFlag
-    ? `Slack channels that share a workspace must all reply only when mentioned. ${list} ` +
-        `in the same workspace as ${savedRef} does not; turn on "Only reply when mentioned" ` +
-        'there first.'
-    : `Slack channels that share a workspace must all reply only when mentioned. ${savedRef} ` +
-        `shares its workspace with ${list}; turn on "Only reply when mentioned" for it.`
-}
-
-/**
- * Evaluates the shared-workspace mention rule on the state a POST or a spec PUT
- * of a CommunicationChannel would produce, for the saved channel's workspace
- * only. Returns the refusal to answer, or null when the write may proceed.
- *
- * `readSavedBotToken` returns the token the saved channel will use after the
- * write; it is read only when a workspace has to be compared. `auth.test` is
- * called for the saved channel and for the peers that decide the result: the
- * flag-false peers when the saved channel replies only when mentioned, every
- * peer otherwise. A peer whose workspace cannot be read refuses the write: it
- * is never taken to be in another workspace. A failed peer listing is thrown.
- */
-export async function checkSlackSharedWorkspace(params: {
-  gateway: K8sGateway
-  channel: { name: string; namespace: string; spec: Record<string, unknown> }
-  readSavedBotToken: () => Promise<string | null>
-}): Promise<SlackSharedWorkspaceRefusal | null> {
-  const { gateway, channel } = params
-  if (!isSlackChannel(channel.spec)) return null
-  const savedRef = `${channel.namespace}/${channel.name}`
-  const savedFlag = repliesOnlyWhenMentioned(channel.spec)
-
-  const channels = await gateway.listResource('communicationchannels', '*')
-  const peers = slackChannelsOf(channels).filter(
-    peer => peer.name !== channel.name || peer.namespace !== channel.namespace
-  )
-  const decisive = savedFlag ? peers.filter(peer => !repliesOnlyWhenMentioned(peer.spec)) : peers
-  if (decisive.length === 0) return null
-
-  const savedToken = await params.readSavedBotToken()
-  if (!savedToken) {
-    return { status: 409, body: { error: 'slack_bot_token_missing', channel: savedRef } }
-  }
-  const saved = await workspaceOfToken(savedToken)
-  if (!saved.ok) {
-    return {
-      status: 502,
-      body: {
-        error: 'slack_auth_test_failed',
-        channel: savedRef,
-        providerError: saved.providerError,
-      },
-    }
-  }
-
-  const conflicting: string[] = []
-  for (const peer of decisive) {
-    const workspace = await workspaceOfStoredChannel(gateway, peer)
-    if (!workspace.ok) {
-      return {
-        status: workspace.providerError === 'slack_bot_token_missing' ? 409 : 502,
-        body: {
-          error: 'slack_peer_workspace_unreadable',
-          channel: peer.ref,
-          providerError: workspace.providerError,
-        },
-      }
-    }
-    if (workspace.teamId === saved.teamId) conflicting.push(peer.ref)
-  }
-  if (conflicting.length === 0) return null
-  return {
-    status: 409,
-    body: {
-      error: 'slack_shared_workspace_requires_mentions',
-      message: requiresMentionsMessage(savedRef, savedFlag, conflicting),
-      channels: conflicting,
-    },
-  }
-}
-
 function storedWorkspaceId(spec: Record<string, unknown>): string | null {
   const settingsWorkspace = nonEmptyString(recordValue(spec.slackSettings)?.workspaceId)
   if (settingsWorkspace) return settingsWorkspace
@@ -282,7 +200,7 @@ export async function runSlackSharedWorkspaceStartupCheck(gateway: K8sGateway): 
     channels = await gateway.listResource('communicationchannels', '*')
   } catch (err) {
     log.error(
-      { event: 'slack_shared_workspace_startup_list_failed', err },
+      { event: 'slack_shared_workspace_startup_list_failed', err: safeErrorLogMessage(err) },
       'Slack shared-workspace check skipped: listing CommunicationChannels failed'
     )
     return
@@ -301,7 +219,11 @@ export async function runSlackSharedWorkspaceStartupCheck(gateway: K8sGateway): 
       } catch (err) {
         unreadableChannels += 1
         log.error(
-          { event: 'slack_shared_workspace_startup_channel_unreadable', channel: channel.ref, err },
+          {
+            event: 'slack_shared_workspace_startup_channel_unreadable',
+            channel: channel.ref,
+            err: safeErrorLogMessage(err),
+          },
           'Slack shared-workspace check could not read the workspace of a channel'
         )
         continue

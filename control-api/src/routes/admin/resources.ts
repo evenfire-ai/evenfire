@@ -29,11 +29,6 @@ import {
 import { captureSecretForCleanup } from '../../services/secretCleanup.js'
 import { secretKeyNames } from '../../services/secretKeyNames.js'
 import {
-  checkSlackSharedWorkspace,
-  credentialsSecretRefName,
-  readSlackBotToken,
-} from '../../services/slackSharedWorkspaceCheck.js'
-import {
   ClerumResourceType,
   type ResourcePreconditions,
   type SecretPreconditions,
@@ -686,7 +681,6 @@ export function createAdminResourcesRouter(
         }
       }
 
-      let createCredentials: { ccName: string; values: Record<string, string> } | null = null
       if (plural === 'communicationchannels' && body.credentials) {
         const credentialValidation = validateCommunicationChannelCredentials(body.credentials)
         if (!credentialValidation.ok) {
@@ -705,37 +699,13 @@ export function createAdminResourcesRouter(
           res.status(400).json({ error: 'metadata.name is required' })
           return
         }
-        createCredentials = { ccName, values: credentialValidation.values }
-      }
-
-      // Slack channels that share a workspace must all reply only when
-      // mentioned. Checked after every validation and before any write, so a
-      // refused create leaves neither a Secret nor a channel behind.
-      if (plural === 'communicationchannels' && body.spec) {
-        const inlineValues = createCredentials?.values ?? null
-        const refusal = await checkSlackSharedWorkspace({
-          gateway,
-          channel: { name: body.metadata.name, namespace: ns, spec: body.spec },
-          readSavedBotToken: async () =>
-            inlineValues
-              ? (inlineValues['slack-bot-token'] ?? null)
-              : readSlackBotToken(gateway, credentialsSecretRefName(body.spec), ns),
-        })
-        if (refusal) {
-          res.status(refusal.status).json(refusal.body)
-          return
-        }
-      }
-
-      if (plural === 'communicationchannels' && createCredentials) {
-        const { ccName } = createCredentials
         const secretName = ccCredentialsSecretName(ccName)
         let createdCredentialPreconditions: SecretPreconditions | undefined
         const createdCredential = await gateway.createSecret({
           name: secretName,
           namespace: ns,
           type: 'Opaque',
-          stringData: createCredentials.values,
+          stringData: credentialValidation.values,
         })
         createdCredentialPreconditions = credentialPreconditionsFromObject(createdCredential)
         // Inject credentialsSecretRef into the CC spec; strip the
@@ -1118,23 +1088,6 @@ export function createAdminResourcesRouter(
         )
         if (transitionError) {
           res.status(400).json({ error: transitionError })
-          return
-        }
-      }
-      // Slack channels that share a workspace must all reply only when
-      // mentioned. Skipped on a null snapshot for the same reason as the guard
-      // above. The token is read through the preserved ref, the one the write
-      // will store.
-      if (isCommunicationChannelUpdate && previousCommunicationChannelSpec) {
-        const savedSpec = updateBody.spec
-        const refusal = await checkSlackSharedWorkspace({
-          gateway,
-          channel: { name: req.params.name, namespace: ns, spec: savedSpec },
-          readSavedBotToken: () =>
-            readSlackBotToken(gateway, credentialsSecretRefName(savedSpec), ns),
-        })
-        if (refusal) {
-          res.status(refusal.status).json(refusal.body)
           return
         }
       }

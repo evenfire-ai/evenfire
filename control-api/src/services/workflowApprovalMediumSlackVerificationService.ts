@@ -130,8 +130,9 @@ function workspaceIdForChannel(channel: CommunicationChannelResource): string | 
 /**
  * Whether a channel serves Slack: a non-empty `spec.slack`, or any Slack
  * setting present. Wider than the admin route's provider test, which ignores a
- * channel holding only Slack settings. The shared-workspace mention rule uses
- * this test, so a channel that verification accepts is always counted.
+ * channel holding only Slack settings. The startup report of the
+ * shared-workspace mention rule uses this test, so a channel that verification
+ * accepts is always counted.
  */
 export function hasSlackProviderEnabled(channel: CommunicationChannelResource): boolean {
   if (normalizeSlackGroups(channel.spec?.slack).length > 0) return true

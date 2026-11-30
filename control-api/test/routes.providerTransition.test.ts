@@ -17,8 +17,6 @@ const gatewayMock = {
   removeSecretKey: vi.fn(),
   deleteSecret: vi.fn(),
   getSecret: vi.fn(),
-  // Slack saves list every channel for the shared-workspace mention rule.
-  listResource: vi.fn(),
 }
 
 function makeApp(): express.Express {
@@ -65,8 +63,6 @@ describe('admin communicationchannels — provider transition validation (#312)'
       })
     )
     gatewayMock.createSecret.mockResolvedValue({})
-    // No other Slack channel exists, so the shared-workspace rule allows the save.
-    gatewayMock.listResource.mockResolvedValue([])
   })
 
   // ── BLOCKING ─────────────────────────────────────────────────────────────
@@ -172,7 +168,6 @@ describe('admin communicationchannels — provider transition validation (#312)'
     // so the keys can only have come from the preserved ref being read.
     expect(gatewayMock.getSecret).toHaveBeenCalledWith('cc-jose-tg-credentials', 'channels')
     expect(gatewayMock.updateResource).toHaveBeenCalled()
-    expect(gatewayMock.listResource).toHaveBeenCalledWith('communicationchannels', '*')
   })
 
   it('POST declaring Slack with both keys in the credentials envelope → 201', async () => {
@@ -186,7 +181,6 @@ describe('admin communicationchannels — provider transition validation (#312)'
 
     expect(res.status).toBe(201)
     expect(gatewayMock.createResource).toHaveBeenCalled()
-    expect(gatewayMock.listResource).toHaveBeenCalledWith('communicationchannels', '*')
     // Envelope-supplied keys need no Secret read at all.
     expect(gatewayMock.getSecret).not.toHaveBeenCalled()
   })
@@ -204,7 +198,6 @@ describe('admin communicationchannels — provider transition validation (#312)'
 
     expect(res.status).toBe(200)
     expect(gatewayMock.updateResource).toHaveBeenCalled()
-    expect(gatewayMock.listResource).toHaveBeenCalledWith('communicationchannels', '*')
   })
 
   it('PUT REMOVING a provider from a channel with an empty Secret → 200', async () => {

@@ -1,5 +1,6 @@
 import { vi } from 'vitest'
 import express from 'express'
+import { ApiException } from '@kubernetes/client-node'
 import { randomUUID } from 'node:crypto'
 import { clerumErrorHandler } from '../../src/http/errorHandler.js'
 import type { K8sGateway } from '../../src/k8s.js'
@@ -17,8 +18,24 @@ type StoredChannel = {
   spec: Record<string, unknown>
 }
 
-function notFound(what: string): Error {
-  return Object.assign(new Error(`${what} not found`), { statusCode: 404 })
+/**
+ * The error the real client throws for a missing object: an ApiException whose
+ * status is on `.code`, with a metav1.Status body.
+ */
+function notFound(what: string): ApiException<unknown> {
+  return new ApiException(
+    404,
+    `${what} not found`,
+    {
+      kind: 'Status',
+      apiVersion: 'v1',
+      status: 'Failure',
+      message: `${what} not found`,
+      reason: 'NotFound',
+      code: 404,
+    },
+    { 'content-type': 'application/json' }
+  )
 }
 
 function b64(value: string): string {
@@ -117,20 +134,6 @@ export function fakeSlackChannelCluster() {
         }
       }
     ),
-    mergeSecret: vi.fn(
-      async (req: { name: string; namespace?: string; stringData?: Record<string, string> }) => {
-        const namespace = req.namespace ?? 'channels'
-        const current = secrets.get(key(namespace, req.name)) ?? {}
-        for (const [k, v] of Object.entries(req.stringData ?? {})) current[k] = b64(v)
-        secrets.set(key(namespace, req.name), current)
-        return { metadata: { name: req.name, namespace } }
-      }
-    ),
-    removeSecretKey: vi.fn(async (req: { name: string; namespace?: string; key: string }) => {
-      const current = secrets.get(key(req.namespace ?? 'channels', req.name))
-      if (!current) throw notFound(`secrets/${req.name}`)
-      delete current[req.key]
-    }),
     deleteSecret: vi.fn(async (name: string, namespace = 'channels') => {
       secrets.delete(key(namespace, name))
     }),
@@ -153,9 +156,6 @@ export function fakeSlackChannelCluster() {
         'slack-signing-secret': b64(`fixture-signing-${randomUUID()}`),
         ...(botToken ? { 'slack-bot-token': b64(botToken) } : {}),
       })
-    },
-    secretData(name: string, namespace = 'channels') {
-      return secrets.get(key(namespace, name))
     },
     app() {
       const app = express()

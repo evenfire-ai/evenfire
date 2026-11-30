@@ -21,6 +21,10 @@ const SUCCESS_BODY_FIXTURE = new URL(
   '../../fixtures/verify-signature-slack-success-body.json',
   import.meta.url
 )
+const NO_IDENTITY_BODY_FIXTURE = new URL(
+  '../../fixtures/verify-signature-slack-success-body-no-identity.json',
+  import.meta.url
+)
 
 let fake: FakeSlackAuthTest
 let previousSlackApiRoot: string
@@ -78,12 +82,19 @@ async function seedSlackTarget(
 function verifySignature(
   app: ReturnType<typeof createApp>,
   targetId: string,
-  options: { signingSecret?: string; payload?: unknown } = {}
+  options: {
+    signingSecret?: string
+    signature?: string
+    payload?: unknown
+    /** `'omit'` sends no field, as the reader at `origin/dev` does. */
+    botIdentity?: unknown
+  } = {}
 ) {
   const rawBody = Buffer.from(
     JSON.stringify(options.payload ?? { type: 'event_callback', team_id: WORKSPACE_ID })
   )
   const timestamp = `${Math.floor(Date.now() / 1000)}`
+  const botIdentity = 'botIdentity' in options ? options.botIdentity : 'required'
   return request(app)
     .post(
       `/api/v1/internal/workflow-approval-reader/slack-targets/${encodeURIComponent(
@@ -94,16 +105,23 @@ function verifySignature(
     .set('x-service-token', 'workflow-approval-reader')
     .send({
       rawBodyBase64: rawBody.toString('base64'),
-      signature: slackSignature(options.signingSecret ?? SIGNING_SECRET, timestamp, rawBody),
+      signature:
+        options.signature ??
+        slackSignature(options.signingSecret ?? SIGNING_SECRET, timestamp, rawBody),
       timestamp,
+      ...(botIdentity === 'omit' ? {} : { botIdentity }),
     })
+}
+
+function noIdentityFixture(): unknown {
+  return JSON.parse(readFileSync(NO_IDENTITY_BODY_FIXTURE, 'utf8'))
 }
 
 function authTestRequests(): Array<{ path: string; token: string }> {
   return fake.requests.filter(entry => entry.path.endsWith('/auth.test'))
 }
 
-describe('verify-signature reads the target bot identity with auth.test', () => {
+describe('verify-signature reads the target bot identity with auth.test when required', () => {
   let gateway: MockGateway
   let app: ReturnType<typeof createApp>
 
@@ -236,5 +254,95 @@ describe('verify-signature reads the target bot identity with auth.test', () => 
     const matching = await verifySignature(app, targetId)
     expect(matching.status).toBe(200)
     expect(authTestRequests()).toHaveLength(1)
+  })
+
+  it('not_required answers without reading the identity', async () => {
+    // (a) A Secret without a bot token: not_required still answers 200.
+    const noTokenTarget = await seedSlackTarget(gateway, {
+      secretData: { 'slack-signing-secret': b64(SIGNING_SECRET) },
+    })
+    const noToken = await verifySignature(app, noTokenTarget, { botIdentity: 'not_required' })
+    expect(noToken.status).toBe(200)
+    expect(noToken.body).toEqual(noIdentityFixture())
+    expect(authTestRequests()).toHaveLength(0)
+    const noTokenRequired = await verifySignature(app, noTokenTarget)
+    expect(noTokenRequired.status).toBe(409)
+    expect(noTokenRequired.body).toEqual({ error: 'slack_bot_token_missing' })
+
+    // (b) A bot token whose auth.test fails: not_required makes no call.
+    gateway = new MockGateway('channels')
+    app = createApp(gateway as never)
+    const failingTarget = await seedSlackTarget(gateway)
+    fake.answer(BOT_TOKEN, {
+      kind: 'json',
+      status: 200,
+      body: { ok: false, error: 'invalid_auth' },
+    })
+    const failing = await verifySignature(app, failingTarget, { botIdentity: 'not_required' })
+    expect(failing.status).toBe(200)
+    expect(failing.body).toEqual(noIdentityFixture())
+    expect(authTestRequests()).toHaveLength(0)
+    const failingRequired = await verifySignature(app, failingTarget)
+    expect(failingRequired.status).toBe(502)
+    expect(failingRequired.body).toEqual({
+      error: 'slack_auth_test_failed',
+      providerError: 'invalid_auth',
+    })
+    expect(authTestRequests()).toEqual([{ path: '/api/auth.test', token: BOT_TOKEN }])
+  })
+
+  it('a request without a signature, and one with a wrong signature, never reach Slack', async () => {
+    const targetId = await seedSlackTarget(gateway)
+    fake.identity(BOT_TOKEN, WORKSPACE_ID, BOT_USER_ID)
+    let ran = 0
+    for (const botIdentity of ['required', 'not_required']) {
+      const missing = await verifySignature(app, targetId, { botIdentity, signature: '' })
+      expect(missing.status, botIdentity).toBe(400)
+      expect(missing.body, botIdentity).toEqual({ error: 'invalid_signature_payload' })
+
+      const wrong = await verifySignature(app, targetId, {
+        botIdentity,
+        signingSecret: `fixture-other-signing-${randomUUID()}`,
+      })
+      expect(wrong.status, botIdentity).toBe(401)
+      expect(wrong.body, botIdentity).toEqual({ error: 'invalid_provider_signature' })
+      ran += 1
+    }
+    expect(ran).toBe(2)
+    expect(authTestRequests()).toHaveLength(0)
+
+    const signed = await verifySignature(app, targetId, { botIdentity: 'required' })
+    expect(signed.status).toBe(200)
+    expect(authTestRequests()).toEqual([{ path: '/api/auth.test', token: BOT_TOKEN }])
+  })
+
+  it("a request without botIdentity is the dev reader's", async () => {
+    const targetId = await seedSlackTarget(gateway)
+    fake.identity(BOT_TOKEN, WORKSPACE_ID, BOT_USER_ID)
+
+    const res = await verifySignature(app, targetId, { botIdentity: 'omit' })
+
+    expect(res.status).toBe(200)
+    expect(res.body.communicationChannelRef).toBe('channels/slack-app')
+    expect(res.body).toEqual(noIdentityFixture())
+    expect(authTestRequests()).toHaveLength(0)
+  })
+
+  it('an unknown botIdentity is refused', async () => {
+    const targetId = await seedSlackTarget(gateway)
+    fake.identity(BOT_TOKEN, WORKSPACE_ID, BOT_USER_ID)
+    let ran = 0
+    for (const botIdentity of ['optional', '', null, true]) {
+      const res = await verifySignature(app, targetId, { botIdentity })
+      expect(res.status, String(botIdentity)).toBe(400)
+      expect(res.body, String(botIdentity)).toEqual({ error: 'invalid_signature_payload' })
+      ran += 1
+    }
+    expect(ran).toBe(4)
+    expect(authTestRequests()).toHaveLength(0)
+
+    const required = await verifySignature(app, targetId, { botIdentity: 'required' })
+    expect(required.status).toBe(200)
+    expect(required.body.botUserId).toBe(BOT_USER_ID)
   })
 })
