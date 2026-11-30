@@ -1,8 +1,29 @@
-import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import type http from 'node:http'
 import { createServer as createHttpServer } from 'node:http'
 import { AddressInfo } from 'node:net'
 import type { ReaderConfig } from '../src/config.js'
+import {
+  BOT_A_USER_ID,
+  BOT_B_USER_ID,
+  HUMAN_USER_ID,
+  SLACK_CHANNEL_ID,
+  SLACK_DM_CHANNEL_ID,
+  SLACK_TEAM_ID,
+  type SlackEventType,
+  mention,
+  slackHumanEvent,
+} from './fixtures/slackCapture.js'
+import {
+  type FakeChannelReader,
+  type FakeControlApi,
+  type FakeSlackTarget,
+  type FakeTeamsTarget,
+  type RecordedHandoff,
+  startFakeChannelReader,
+  startFakeControlApi,
+  waitForHandoffs,
+} from './helpers/fakeBoundaries.js'
 
 vi.mock('../src/mcpHostClient.js', () => ({
   submitMcpHostDecision: vi.fn().mockResolvedValue({ ok: true }),
@@ -53,6 +74,7 @@ const TEAMS_TARGET_ID = 'teams:test-target'
 const WORKFLOW_RUN_ID = '11111111-2222-3333-4444-555555555555'
 
 let createServer: (cfg: ReaderConfig) => http.Server
+let handoffSlackEnrollmentToChannelReader: ReturnType<typeof vi.fn>
 let handoffSlackMessageToChannelReader: ReturnType<typeof vi.fn>
 let handoffTeamsMessageToChannelReader: ReturnType<typeof vi.fn>
 let handoffTeamsFileConsentToChannelReader: ReturnType<typeof vi.fn>
@@ -2020,5 +2042,249 @@ describe('workflow approval request reader server', () => {
         ])
       })
     })
+  })
+})
+
+// These tests run the real control-api and channel-reader clients against fake
+// servers, so they see the verify-signature answer and the hand-off body on the wire.
+describe('Slack bot identity, mentions and per-target dedupe', () => {
+  const TARGET_A: FakeSlackTarget = {
+    targetId: 'slack:bot-a',
+    hostRef: 'host-a',
+    namespace: 'channels',
+    name: 'slack-a',
+    botUserId: BOT_A_USER_ID,
+    providerWorkspaceId: SLACK_TEAM_ID,
+    replyOnlyWhenMentioned: true,
+  }
+  const TARGET_B: FakeSlackTarget = {
+    targetId: 'slack:bot-b',
+    hostRef: 'host-b',
+    namespace: 'channels',
+    name: 'slack-b',
+    botUserId: BOT_B_USER_ID,
+    providerWorkspaceId: SLACK_TEAM_ID,
+    replyOnlyWhenMentioned: true,
+  }
+  // Bot A's app on a channel that answers every message.
+  const TARGET_A_OPEN: FakeSlackTarget = {
+    targetId: 'slack:bot-a-open',
+    hostRef: 'host-a-open',
+    namespace: 'channels',
+    name: 'slack-a-open',
+    botUserId: BOT_A_USER_ID,
+    providerWorkspaceId: SLACK_TEAM_ID,
+    replyOnlyWhenMentioned: false,
+  }
+  // A target whose control-api answers without a bot user id (an older control-api).
+  const TARGET_NO_ID: FakeSlackTarget = {
+    targetId: 'slack:bot-no-id',
+    hostRef: 'host-no-id',
+    namespace: 'channels',
+    name: 'slack-no-id',
+    botUserId: 'UNUSED',
+    providerWorkspaceId: SLACK_TEAM_ID,
+    replyOnlyWhenMentioned: true,
+  }
+  const TEAMS_ONE: FakeTeamsTarget = {
+    targetId: 'teams:bot-one',
+    hostRef: 'host-teams-one',
+    namespace: 'channels',
+    name: 'teams-one',
+    providerWorkspaceId: 'tenant-1',
+    replyOnlyWhenMentioned: true,
+    appId: 'teams-app-one',
+  }
+  const TEAMS_TWO: FakeTeamsTarget = {
+    ...TEAMS_ONE,
+    targetId: 'teams:bot-two',
+    hostRef: 'host-teams-two',
+    name: 'teams-two',
+    appId: 'teams-app-two',
+  }
+
+  let controlApi: FakeControlApi
+  let channelReader: FakeChannelReader
+  let cfg: ReaderConfig
+  let tsSequence = 0
+
+  function nextTs(): string {
+    tsSequence += 1
+    return `1800000${String(tsSequence).padStart(3, '0')}.000100`
+  }
+
+  async function deliverSlack(
+    target: FakeSlackTarget,
+    payload: Record<string, unknown>
+  ): Promise<{ status: number; body: unknown }> {
+    return postWebhook(
+      cfg,
+      'slack',
+      JSON.stringify(payload),
+      {
+        'x-slack-request-timestamp': `${Math.floor(Date.now() / 1000)}`,
+        'x-slack-signature': 'v0=fake-signature',
+      },
+      target.targetId
+    )
+  }
+
+  async function deliverHuman(
+    target: FakeSlackTarget,
+    eventType: SlackEventType,
+    text: string,
+    ts: string,
+    channel?: string
+  ): Promise<{ status: number; body: unknown }> {
+    return deliverSlack(target, slackHumanEvent({ eventType, text, ts, channel }))
+  }
+
+  function handoffsTo(target: { hostRef: string }): RecordedHandoff[] {
+    return channelReader.handoffs.filter(handoff => handoff.host === target.hostRef)
+  }
+
+  function verifyCallsFor(target: { targetId: string }): number {
+    return controlApi.slackVerifyCalls.filter(targetId => targetId === target.targetId).length
+  }
+
+  beforeAll(async () => {
+    ;({ createServer } = await import('../src/server.js'))
+    ;({
+      handoffSlackEnrollmentToChannelReader,
+      handoffSlackMessageToChannelReader,
+      handoffTeamsMessageToChannelReader,
+    } = await import('../src/channelReaderClient.js'))
+    ;({ resolveTeamsTarget, verifySlackTargetSignature } = await import(
+      '../src/controlApiClient.js'
+    ))
+    ;({ verifyTeamsAuthorization } = await import('../src/teamsAuth.js'))
+    controlApi = await startFakeControlApi({
+      slackTargets: [TARGET_A, TARGET_B, TARGET_A_OPEN, TARGET_NO_ID],
+      teamsTargets: [TEAMS_ONE, TEAMS_TWO],
+    })
+    channelReader = await startFakeChannelReader()
+    cfg = {
+      ...baseConfig,
+      enabledMedia: new Set(['slack', 'teams']),
+      controlApiBaseUrl: controlApi.baseUrl,
+      controlApiToken: 'control-api-test-token',
+      channelReaderUrlTemplate: channelReader.urlTemplate,
+      channelReaderHandoffToken: 'handoff-test-token',
+    }
+  })
+
+  afterAll(async () => {
+    await controlApi.close()
+    await channelReader.close()
+  })
+
+  beforeEach(async () => {
+    vi.clearAllMocks()
+    const actualControlApi = await vi.importActual<typeof import('../src/controlApiClient.js')>(
+      '../src/controlApiClient.js'
+    )
+    const actualChannelReader = await vi.importActual<
+      typeof import('../src/channelReaderClient.js')
+    >('../src/channelReaderClient.js')
+    vi.mocked(verifySlackTargetSignature).mockImplementation(
+      actualControlApi.verifySlackTargetSignature
+    )
+    vi.mocked(resolveTeamsTarget).mockImplementation(actualControlApi.resolveTeamsTarget)
+    vi.mocked(handoffSlackMessageToChannelReader).mockImplementation(
+      actualChannelReader.handoffSlackMessageToChannelReader
+    )
+    vi.mocked(handoffSlackEnrollmentToChannelReader).mockImplementation(
+      actualChannelReader.handoffSlackEnrollmentToChannelReader
+    )
+    vi.mocked(handoffTeamsMessageToChannelReader).mockImplementation(
+      actualChannelReader.handoffTeamsMessageToChannelReader
+    )
+    vi.mocked(verifyTeamsAuthorization).mockResolvedValue({ ok: true })
+    controlApi.slackVerifyCalls.length = 0
+    controlApi.teamsResolveCalls.length = 0
+    channelReader.handoffs.length = 0
+    controlApi.setSlackVerifyResponse(TARGET_NO_ID.targetId, {
+      status: 200,
+      body: (({ botUserId: _omitted, ...rest }) => rest)({
+        ok: true,
+        hostRef: TARGET_NO_ID.hostRef,
+        communicationChannelRef: `${TARGET_NO_ID.namespace}/${TARGET_NO_ID.name}`,
+        providerWorkspaceId: SLACK_TEAM_ID,
+        replyOnlyWhenMentioned: true,
+        replyInThreads: false,
+        channelName: TARGET_NO_ID.name,
+        channelNamespace: TARGET_NO_ID.namespace,
+        botUserId: '',
+      }),
+    })
+  })
+
+  it('a verify-signature answer without botUserId is a 502 to Slack and nothing is handed off', async () => {
+    const ts = nextTs()
+    const refused = await deliverHuman(TARGET_NO_ID, 'message', `${mention(BOT_A_USER_ID)} hi`, ts)
+    expect(refused).toEqual({ status: 502, body: { error: 'slack_bot_user_id_missing' } })
+    expect(verifyCallsFor(TARGET_NO_ID)).toBe(1)
+
+    // Positive control: the same message at a target whose answer carries the id.
+    const accepted = await deliverHuman(TARGET_A, 'message', `${mention(BOT_A_USER_ID)} hi`, ts)
+    expect(accepted).toEqual({ status: 200, body: { ok: true } })
+    await waitForHandoffs(channelReader, 1)
+    expect(channelReader.handoffs).toHaveLength(1)
+    expect(channelReader.handoffs[0]!.host).toBe(TARGET_A.hostRef)
+  })
+
+  it('two Teams targets receive one activity id', async () => {
+    const activity = (text: string) =>
+      JSON.stringify({
+        type: 'message',
+        id: 'teams-activity-shared-1',
+        text,
+        serviceUrl: 'https://smba.trafficmanager.net/amer/',
+        from: { id: 'teams-user-1' },
+        conversation: {
+          id: '19:channel-1@thread.tacv2',
+          conversationType: 'channel',
+          tenantId: 'tenant-1',
+        },
+        replyToId: 'root-post-1',
+        channelData: {
+          tenant: { id: 'tenant-1' },
+          channel: { id: '19:channel-1@thread.tacv2' },
+        },
+      })
+    const body = activity('<at>one</at> <at>two</at> status please')
+    const headers = { authorization: 'Bearer teams-fake-token' }
+
+    const first = await postWebhook(cfg, 'teams', body, headers, TEAMS_ONE.targetId)
+    const second = await postWebhook(cfg, 'teams', body, headers, TEAMS_TWO.targetId)
+    // A retry to the first target is still dropped as a duplicate.
+    const retry = await postWebhook(cfg, 'teams', body, headers, TEAMS_ONE.targetId)
+
+    expect(first).toEqual({ status: 200, body: { ok: true } })
+    expect(second).toEqual({ status: 200, body: { ok: true } })
+    expect(retry).toEqual({ status: 200, body: { ok: true, ignored: true } })
+    const handoffs = await waitForHandoffs(channelReader, 2)
+    expect(handoffs).toHaveLength(2)
+    expect(handoffs.map(handoff => handoff.body.providerTarget)).toEqual([
+      {
+        hostRef: TEAMS_ONE.hostRef,
+        communicationChannelNamespace: 'channels',
+        communicationChannelName: 'teams-one',
+      },
+      {
+        hostRef: TEAMS_TWO.hostRef,
+        communicationChannelNamespace: 'channels',
+        communicationChannelName: 'teams-two',
+      },
+    ])
+    expect(handoffs.map(handoff => handoff.body.providerEventId)).toEqual([
+      'teams:tenant-1:19:channel-1@thread.tacv2:teams-activity-shared-1',
+      'teams:tenant-1:19:channel-1@thread.tacv2:teams-activity-shared-1',
+    ])
+    expect(controlApi.teamsResolveCalls).toEqual([
+      TEAMS_ONE.targetId,
+      TEAMS_TWO.targetId,
+      TEAMS_ONE.targetId,
+    ])
   })
 })

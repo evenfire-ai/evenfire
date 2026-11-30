@@ -355,14 +355,20 @@ function slackCanUseEnrollmentEvent(
   )
 }
 
-function markProviderEventSeen(providerEventId: string): boolean {
+/**
+ * Marks one provider event as seen by one target. The key carries the target because
+ * one message in a shared conversation reaches every bot in it with the same event
+ * id: a delivery to one target must never suppress the delivery to another.
+ */
+function markProviderEventSeen(targetId: string, providerEventId: string): boolean {
   const now = Date.now()
   for (const [key, expiresAt] of processedProviderEvents) {
     if (expiresAt <= now) processedProviderEvents.delete(key)
   }
-  const expiresAt = processedProviderEvents.get(providerEventId)
+  const key = `${targetId}\n${providerEventId}`
+  const expiresAt = processedProviderEvents.get(key)
   if (expiresAt && expiresAt > now) return false
-  processedProviderEvents.set(providerEventId, now + PROVIDER_EVENT_DEDUPE_TTL_MS)
+  processedProviderEvents.set(key, now + PROVIDER_EVENT_DEDUPE_TTL_MS)
   return true
 }
 
@@ -769,7 +775,7 @@ export function createServer(cfg = config): http.Server {
       if (medium === 'teams' && auth.teamsTarget) {
         const fileConsent = normalizeTeamsFileConsent(payload)
         if (fileConsent) {
-          if (!markProviderEventSeen(fileConsent.providerEventId)) {
+          if (!markProviderEventSeen(auth.teamsTarget.targetId, fileConsent.providerEventId)) {
             writeJson(res, 200, { ok: true, ignored: true })
             return
           }
@@ -806,8 +812,9 @@ export function createServer(cfg = config): http.Server {
         }
         if (
           medium === 'slack' &&
+          auth.slackTarget &&
           enrollment.providerEventId &&
-          !markProviderEventSeen(enrollment.providerEventId)
+          !markProviderEventSeen(auth.slackTarget.targetId, enrollment.providerEventId)
         ) {
           writeJson(res, 200, { ok: true, ignored: true })
           return
@@ -843,7 +850,10 @@ export function createServer(cfg = config): http.Server {
             writeJson(res, 200, { ok: true, ignored: true })
             return
           }
-          if (enrollment.providerEventId && !markProviderEventSeen(enrollment.providerEventId)) {
+          if (
+            enrollment.providerEventId &&
+            !markProviderEventSeen(auth.teamsTarget.targetId, enrollment.providerEventId)
+          ) {
             writeJson(res, 200, { ok: true, ignored: true })
             return
           }
@@ -903,7 +913,7 @@ export function createServer(cfg = config): http.Server {
             writeJson(res, 200, { ok: true, ignored: true })
             return
           }
-          if (!markProviderEventSeen(handoffMessage.providerEventId)) {
+          if (!markProviderEventSeen(auth.slackTarget.targetId, handoffMessage.providerEventId)) {
             writeJson(res, 200, { ok: true, ignored: true })
             return
           }
@@ -948,7 +958,7 @@ export function createServer(cfg = config): http.Server {
             writeJson(res, 200, { ok: true, ignored: true })
             return
           }
-          if (!markProviderEventSeen(message.providerEventId)) {
+          if (!markProviderEventSeen(auth.teamsTarget.targetId, message.providerEventId)) {
             writeJson(res, 200, { ok: true, ignored: true })
             return
           }
