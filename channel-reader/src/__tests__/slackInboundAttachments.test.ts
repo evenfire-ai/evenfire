@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { SlackAdapter } from '../channels/slack'
 import type { SlackMessageHandoff } from '../handoffServer'
 import { ChannelReader, type ChannelReaderOptions } from '../main'
+import type { MessageResponse } from '../rpcClient'
 import type { Message, ProviderAttachmentDescriptorV1 } from '../types'
 
 const slackState = vi.hoisted(() => ({
@@ -1263,6 +1264,203 @@ describe('R1-M1 · fail-fast Slack hydration keeps the sibling file_share', () =
     const sent = vi.mocked(rpc.sendMessage).mock.calls as unknown as Array<[Message]>
     expect(sent[0]![0].channelAttachmentIds).toBeUndefined()
     expect(sent[1]![0].channelAttachmentIds).toEqual(['att-F_M1_SIBLING'])
+    // The sibling reaches the Host under its own delivery id (G1R7-01).
+    expect(sent[1]![0].messageId).toBe(MENTION_TS + ':file_share')
+  })
+
+  function plainMessageHandoff(): SlackMessageHandoff {
+    return {
+      kind: 'slack.message',
+      content: 'hi',
+      providerUserId: 'U123',
+      providerWorkspaceId: 'T123',
+      providerChannelId: 'C123',
+      providerEventId: 'slack:T123:C123:EvM1Plain',
+      providerMessageTs: MENTION_TS,
+      threadTs: null,
+      responseThreadTs: null,
+      eventKind: 'event_callback',
+      slackEventType: 'message',
+      providerTarget: PROVIDER_TARGET,
+    }
+  }
+
+  /**
+   * Host fake for `sendMessage`, copied from the Host contract: the delivery key
+   * is `channelType:channelId:sender:messageId` (mcp-host/src/queue/messageQueue.ts:217),
+   * and a repeat of that key answers with the prior task while it lives
+   * (mcp-host/src/messageHandler.ts:466-472). A new key becomes `task-<n>`.
+   */
+  function hostAdmission() {
+    const admitted = new Map<string, string>()
+    return (message: Message): MessageResponse => {
+      const key = `${message.channelType}:${message.channelId}:${message.sender}:${message.messageId}`
+      const prior = admitted.get(key)
+      if (prior) return { success: true, status: 'pending', taskId: prior }
+      const taskId = `task-${admitted.size + 1}`
+      admitted.set(key, taskId)
+      return { success: true, status: 'pending', taskId }
+    }
+  }
+
+  async function failedHydrationReader(
+    sendMessage: (message: Message) => Promise<MessageResponse>
+  ) {
+    const adapter = new SlackAdapter(null)
+    await adapter.connect({ slackBotToken: SLACK_TOKEN })
+    const hydrate = vi.spyOn(adapter, 'hydrateMessageAttachments').mockResolvedValue({
+      ok: false,
+      code: 'slack_hydration_rate_limited',
+      message: 'A rate-limit has been reached, you may retry this request in 30 seconds',
+    })
+    const pdfBytes = Buffer.from('%PDF-1.7 sibling turn after failed hydration')
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => new Response(new Uint8Array(pdfBytes), { status: 200 }))
+    )
+    const rpc = makeRpc({ sendMessage: vi.fn(sendMessage) })
+    const reader = new ChannelReader({
+      rpcClient: rpc,
+      notificationDeliveryClient: null,
+      adapters: new Map([['slack', adapter]]),
+    })
+    const sent = () =>
+      (vi.mocked(rpc.sendMessage).mock.calls as unknown as Array<[Message]>).map(call => call[0])
+    return { adapter, hydrate, rpc, reader, sent, byteLength: pdfBytes.byteLength }
+  }
+
+  it('T-X301b-1 · the sibling runs as its own task under the derived delivery id', async () => {
+    const admit = hostAdmission()
+    const { hydrate, rpc, reader, sent, byteLength } = await failedHydrationReader(async m =>
+      admit(m)
+    )
+
+    await reader.handleSlackHandoff(appMentionHandoff('slack:T123:C123:EvX301b1'))
+    await reader.flushConversationQueues()
+    await reader.handleSlackHandoff(fileShareHandoff(byteLength))
+    await reader.flushConversationQueues()
+
+    // Witnesses: the mention hydrated once, the sibling ingested its file, two sends.
+    expect(hydrate).toHaveBeenCalledTimes(1)
+    expect(rpc.ingestChannelAttachment).toHaveBeenCalledTimes(1)
+    expect(rpc.sendMessage).toHaveBeenCalledTimes(2)
+    expect(sent()[0]!.messageId).toBe(MENTION_TS)
+    expect(sent()[0]!.channelAttachmentIds).toBeUndefined()
+    expect(sent()[1]!.messageId).toBe(MENTION_TS + ':file_share')
+    expect(sent()[1]!.channelAttachmentIds).toEqual(['att-F_M1_SIBLING'])
+    // The ingested file keeps the Slack `ts` as its message id.
+    const ingestMeta = vi.mocked(rpc.ingestChannelAttachment).mock.calls[0]![0]
+    expect(ingestMeta.messageId).toBe(MENTION_TS)
+    // Two tasks, each with its own bubble and progress stream.
+    expect(slackStreamControl.calls.map(call => call.taskId)).toEqual(['task-1', 'task-2'])
+  })
+
+  it('T-X301b-2 · every other event for the key is dropped, and the sibling runs once', async () => {
+    const admit = hostAdmission()
+    const { hydrate, rpc, reader, sent, byteLength } = await failedHydrationReader(async m =>
+      admit(m)
+    )
+    const warn = vi.spyOn(console, 'warn')
+    const duplicateWarnings = () =>
+      warn.mock.calls.filter(call => String(call[0]).includes('Duplicate provider message ignored'))
+        .length
+
+    await reader.handleSlackHandoff(appMentionHandoff('slack:T123:C123:EvX301b2'))
+    await reader.flushConversationQueues()
+    expect(rpc.sendMessage).toHaveBeenCalledTimes(1)
+
+    // (a) the same mention redelivered, (b) the plain `message` event for the same `ts`.
+    await reader.handleSlackHandoff(appMentionHandoff('slack:T123:C123:EvX301b2Again'))
+    await reader.flushConversationQueues()
+    await reader.handleSlackHandoff(plainMessageHandoff())
+    await reader.flushConversationQueues()
+    expect(rpc.sendMessage).toHaveBeenCalledTimes(1)
+    expect(hydrate).toHaveBeenCalledTimes(1)
+    expect(duplicateWarnings()).toBe(2)
+
+    // (c) the file_share sibling runs under the derived id.
+    await reader.handleSlackHandoff(fileShareHandoff(byteLength))
+    await reader.flushConversationQueues()
+    expect(rpc.sendMessage).toHaveBeenCalledTimes(2)
+    expect(sent()[1]!.messageId).toBe(MENTION_TS + ':file_share')
+
+    // (d) the sibling again, after its job ended on a non-retryable path.
+    await reader.handleSlackHandoff(fileShareHandoff(byteLength))
+    await reader.flushConversationQueues()
+    expect(rpc.sendMessage).toHaveBeenCalledTimes(2)
+    expect(duplicateWarnings()).toBe(3)
+  })
+
+  it('T-X301b-3 · the sync fallback after a status-post failure sends the derived id', async () => {
+    const admit = hostAdmission()
+    const { rpc, reader, sent, byteLength } = await failedHydrationReader(async m => admit(m))
+    // The reply client: the first instance, built with default options.
+    const replyClient = slackState.instances[0]!
+    let processingPosts = 0
+    let rejectedPosts = 0
+    replyClient.chat.postMessage.mockImplementation(async (args: { text?: string }) => {
+      if (String(args?.text).includes('Processing your request')) {
+        processingPosts += 1
+        // The sibling's status bubble (the second one) fails to post.
+        if (processingPosts === 2) {
+          rejectedPosts += 1
+          throw new Error('slack chat.postMessage failed')
+        }
+      }
+      return { ts: `1700000000.00010${processingPosts}`, ok: true }
+    })
+    vi.spyOn(console, 'error').mockImplementation(() => undefined)
+
+    await reader.handleSlackHandoff(appMentionHandoff('slack:T123:C123:EvX301b3'))
+    await reader.flushConversationQueues()
+    await reader.handleSlackHandoff(fileShareHandoff(byteLength))
+    await reader.flushConversationQueues()
+
+    // Witness: exactly the sibling's status post was rejected.
+    expect(rejectedPosts).toBe(1)
+    expect(rpc.sendMessage).toHaveBeenCalledTimes(3)
+    expect(sent()[1]!.messageId).toBe(MENTION_TS + ':file_share')
+    expect(sent()[2]!.messageId).toBe(MENTION_TS + ':file_share')
+    // The fallback reached the sibling's own task, not the text task.
+    await expect(vi.mocked(rpc.sendMessage).mock.results[2]!.value).resolves.toEqual({
+      success: true,
+      status: 'pending',
+      taskId: 'task-2',
+    })
+  })
+
+  it('T-X301b-4 · a retryable ending of the sibling job keeps the state for one redelivery', async () => {
+    const admit = hostAdmission()
+    let calls = 0
+    const { hydrate, rpc, reader, sent, byteLength } = await failedHydrationReader(async m => {
+      calls += 1
+      // The first sibling job (the second send) ends retryable, with no task.
+      if (calls === 2) {
+        return {
+          success: false,
+          error: {
+            code: 'LLM_API_CALL_FAILED',
+            message: 'x',
+            retryable: true,
+            provider: 'unknown',
+          },
+        }
+      }
+      return admit(m)
+    })
+
+    await reader.handleSlackHandoff(appMentionHandoff('slack:T123:C123:EvX301b4'))
+    await reader.flushConversationQueues()
+    await reader.handleSlackHandoff(fileShareHandoff(byteLength))
+    await reader.flushConversationQueues()
+    await reader.handleSlackHandoff(fileShareHandoff(byteLength))
+    await reader.flushConversationQueues()
+
+    expect(hydrate).toHaveBeenCalledTimes(1)
+    expect(rpc.ingestChannelAttachment).toHaveBeenCalledTimes(2)
+    expect(rpc.sendMessage).toHaveBeenCalledTimes(3)
+    expect(sent()[1]!.messageId).toBe(MENTION_TS + ':file_share')
+    expect(sent()[2]!.messageId).toBe(MENTION_TS + ':file_share')
   })
 
   it('T-M1-b · hydration uses the fail-fast client and returns ok:false on a rate limit', async () => {

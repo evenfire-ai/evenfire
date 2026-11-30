@@ -111,8 +111,24 @@ interface PendingApprovalState {
   updateStatusAfterDecision?: (content: string) => Promise<void>
 }
 
-interface ProcessedProviderEvent {
-  seenAt: number
+type ProcessedProviderEvent =
+  | { seenAt: number }
+  /**
+   * A Slack `app_mention` was forwarded as text only because its file
+   * hydration failed. A later event for the same key that carries file
+   * descriptors runs as its own turn (R1-M1, owner decision D7) until one such
+   * job ends on a non-retryable path, which writes the plain record.
+   */
+  | { seenAt: number; fileShareSiblingMayRun: true }
+
+/**
+ * Host delivery id of the Slack `message(file_share)` that runs as its own turn
+ * after the `app_mention` for the same `ts` was forwarded without its files
+ * (R1-M1). The Host keys deliveries on `messageId`, so the sibling needs an id
+ * of its own to become a second task.
+ */
+function slackFileShareSiblingDeliveryId(messageTs: string): string {
+  return `${messageTs}:file_share`
 }
 
 /** Stale approval entries are cleaned up after this interval. */
@@ -2011,10 +2027,21 @@ export class ChannelReader {
       console.log('-'.repeat(50))
 
       const providerEventKey = this.providerEventDedupeKey(msg)
+      const priorProviderEvent = providerEventKey
+        ? this.processedProviderEvents.get(providerEventKey)
+        : undefined
+      // After a failed hydration of the `app_mention`, an event for the same key
+      // that carries file descriptors runs as the sibling turn (R1-M1, D7). The
+      // state is replaced by the plain record when that job ends on a
+      // non-retryable path, so a redelivery after a retryable ending still runs.
+      const runsAsFileShareSibling =
+        priorProviderEvent !== undefined &&
+        'fileShareSiblingMayRun' in priorProviderEvent &&
+        (msg.attachments?.length ?? 0) > 0
       if (
         providerEventKey &&
-        (this.processedProviderEvents.has(providerEventKey) ||
-          this.inFlightProviderEvents.has(providerEventKey))
+        (this.inFlightProviderEvents.has(providerEventKey) ||
+          (priorProviderEvent !== undefined && !runsAsFileShareSibling))
       ) {
         console.warn(`[Main] Duplicate provider message ignored: ${providerEventKey}`)
         continue
@@ -2126,9 +2153,11 @@ export class ChannelReader {
           (!runtimeMsg.attachments || runtimeMsg.attachments.length === 0) &&
           slackEventType === 'app_mention' &&
           Boolean(adapter?.hydrateMessageAttachments)
-        // A failed hydration (rate limit or Slack error) keeps the text but must
-        // not record the permanent dedupe key: the sibling `message(file_share)`
-        // for the same `ts` then runs with its files (R1-M1, owner decision D7).
+        // A failed hydration (rate limit or Slack error) keeps the text. The end
+        // of the job records the dedupe key with `fileShareSiblingMayRun`, so the
+        // sibling `message(file_share)` for the same `ts` then runs as its own
+        // turn with its files, and every other event for that key is dropped
+        // (R1-M1, owner decision D7).
         let hydrationFailed = false
         if (shouldHydrateSlackAttachments && adapter?.hydrateMessageAttachments) {
           const hydrated = await adapter.hydrateMessageAttachments({
@@ -2283,6 +2312,12 @@ export class ChannelReader {
           continue
         }
 
+        // The sibling turn goes to the Host under its own delivery id; the text
+        // turn already used the Slack `ts` (R1-M1, D7).
+        const forwardMsg: Message = runsAsFileShareSibling
+          ? { ...runtimeMsg, messageId: slackFileShareSiblingDeliveryId(msg.messageId) }
+          : runtimeMsg
+
         // Forward to mcp-host
         console.log('[Main] Forwarding message to mcp-host...')
 
@@ -2290,14 +2325,14 @@ export class ChannelReader {
         if (adapter && msg.channelType !== 'email') {
           // Telegram, Slack, and Teams: use async progress flow with edit-in-place
           try {
-            const outcome = await this.handleMessageWithProgress(runtimeMsg, adapter, traceContext)
+            const outcome = await this.handleMessageWithProgress(forwardMsg, adapter, traceContext)
             if (outcome === 'retryable_error') {
               suppressPermanentDedupe = true
             }
           } catch (err) {
             console.error(`[Main] Progress flow failed, falling back:`, err)
             // Fall back to synchronous
-            const response = await this.rpcClient.sendMessage(runtimeMsg, { traceContext })
+            const response = await this.rpcClient.sendMessage(forwardMsg, { traceContext })
             if (response.success && response.status === 'waiting_approval' && response.approval) {
               const { taskId, requestId, userId } = response.approval
               console.log(`[Main] Tool approval needed (task: ${taskId}, request: ${requestId})`)
@@ -2381,8 +2416,13 @@ export class ChannelReader {
           }
         }
 
-        if (providerEventKey && !suppressPermanentDedupe && !hydrationFailed) {
-          this.processedProviderEvents.set(providerEventKey, { seenAt: Date.now() })
+        if (providerEventKey && !suppressPermanentDedupe) {
+          this.processedProviderEvents.set(
+            providerEventKey,
+            hydrationFailed
+              ? { seenAt: Date.now(), fileShareSiblingMayRun: true }
+              : { seenAt: Date.now() }
+          )
         }
       } finally {
         if (providerEventKey) {
@@ -2396,6 +2436,9 @@ export class ChannelReader {
     // Canonical Slack `event_callback` identity deduplicates `app_mention` and
     // `message(file_share)` for the same message `ts` across webhook replicas,
     // while keeping per-click `providerEventId` for `block_actions` (R9, R59).
+    // Exception: after a failed hydration of the `app_mention`, the record
+    // carries `fileShareSiblingMayRun` and the `message(file_share)` runs as its
+    // own turn (R1-M1, owner decision D7; see `handleMessages`).
     if (
       msg.channelType === 'slack' &&
       msg.slackEventKind === 'event_callback' &&
