@@ -254,7 +254,7 @@ describe('inbound attachments webhook normalization & handoff (X7 / X8)', () => 
         providerMessageTs: '1710000100.000001',
         threadTs: '1710000099.000001',
         responseThreadTs: null,
-        eventKind: 'event_callback',
+        slackEventKind: 'event_callback',
         slackEventType: 'message',
         attachments: [
           {
@@ -445,14 +445,14 @@ describe('inbound attachments webhook normalization & handoff (X7 / X8)', () => 
         kind: 'slack.attachment-message.v1',
         content: '',
         providerChannelId: 'D123',
-        eventKind: 'event_callback',
+        slackEventKind: 'event_callback',
         attachments: [expect.objectContaining({ providerAttachmentId: 'F_DM_1' })],
       })
       expect(handoff.received[1]!.body).toMatchObject({
         kind: 'slack.attachment-message.v1',
         content: '',
         providerChannelId: 'C123',
-        eventKind: 'event_callback',
+        slackEventKind: 'event_callback',
         attachments: [expect.objectContaining({ providerAttachmentId: 'F_CH_1' })],
       })
     } finally {
@@ -858,13 +858,13 @@ describe('inbound attachments webhook normalization & handoff (X7 / X8)', () => 
       expect(handoff.received).toHaveLength(2)
       expect(handoff.received[0]!.body).toMatchObject({
         kind: 'slack.message',
-        eventKind: 'event_callback',
+        slackEventKind: 'event_callback',
         providerMessageTs: '1710000400.000001',
         content: 'summarize this',
       })
       expect(handoff.received[1]!.body).toMatchObject({
         kind: 'slack.attachment-message.v1',
-        eventKind: 'event_callback',
+        slackEventKind: 'event_callback',
         providerMessageTs: '1710000400.000001',
         content: 'summarize this',
         attachments: [expect.objectContaining({ providerAttachmentId: 'F_S9_1' })],
@@ -914,7 +914,7 @@ describe('inbound attachments webhook normalization & handoff (X7 / X8)', () => 
         SLACK_HEADERS
       )
 
-      // S59: two consecutive block_actions on the same reused status bubble carry eventKind='block_actions'
+      // S59: two consecutive block_actions on the same reused status bubble carry slackEventKind='block_actions'
       const makeBlockAction = (triggerId: string, actionValue: string) =>
         JSON.stringify({
           type: 'block_actions',
@@ -944,14 +944,14 @@ describe('inbound attachments webhook normalization & handoff (X7 / X8)', () => 
       await waitForCount(handoff.received, 3)
       expect(handoff.received[0]!.body).toMatchObject({
         kind: 'slack.message',
-        eventKind: 'event_callback',
+        slackEventKind: 'event_callback',
         threadTs: '1710000500.000001',
         responseThreadTs: null,
         providerMessageTs: '1710000500.000002',
       })
       expect(handoff.received[1]!.body).toMatchObject({
         kind: 'slack.message',
-        eventKind: 'block_actions',
+        slackEventKind: 'block_actions',
         providerEventId: 'slack:T123:C123:trigger-s59-1',
         providerMessageTs: '1710000500.000010',
         threadTs: '1710000500.000001',
@@ -959,12 +959,21 @@ describe('inbound attachments webhook normalization & handoff (X7 / X8)', () => 
       })
       expect(handoff.received[2]!.body).toMatchObject({
         kind: 'slack.message',
-        eventKind: 'block_actions',
+        slackEventKind: 'block_actions',
         providerEventId: 'slack:T123:C123:trigger-s59-2',
         providerMessageTs: '1710000500.000010',
         threadTs: '1710000500.000001',
         responseThreadTs: null,
       })
+      // D17-T3: the block_actions payload names the field slackEventKind and carries no other
+      // key ending in "kind" (the pre-D17 name is gone from the wire).
+      for (const received of handoff.received.slice(1)) {
+        expect(
+          Object.keys(received.body as Record<string, unknown>)
+            .filter(key => /kind$/i.test(key))
+            .sort()
+        ).toEqual(['kind', 'slackEventKind'])
+      }
     } finally {
       await new Promise<void>(resolve => server.close(() => resolve()))
       await handoff.close()
@@ -1524,18 +1533,18 @@ describe('inbound attachments webhook normalization & handoff (X7 / X8)', () => 
       expect(handoff.received[0]!.body).toMatchObject({
         kind: 'slack.message',
         content: 'plain text message',
-        eventKind: 'event_callback',
+        slackEventKind: 'event_callback',
         slackEventType: 'message',
       })
       expect(handoff.received[1]!.body).toMatchObject({
         kind: 'slack.message',
         content: 'check this',
-        eventKind: 'event_callback',
+        slackEventKind: 'event_callback',
         slackEventType: 'app_mention',
       })
       expect(handoff.received[2]!.body).toMatchObject({
         kind: 'slack.message',
-        eventKind: 'block_actions',
+        slackEventKind: 'block_actions',
       })
       expect('slackEventType' in handoff.received[2]!.body).toBe(false)
     } finally {
@@ -1576,7 +1585,7 @@ describe('inbound attachments webhook normalization & handoff (X7 / X8)', () => 
     )
     expect(normalizedMentionOnly).toMatchObject({
       content: '',
-      eventKind: 'event_callback',
+      slackEventKind: 'event_callback',
       slackEventType: 'app_mention',
     })
     const normalizedEmptyMessage = normalizeSlackMessage({
@@ -1700,7 +1709,7 @@ describe('inbound attachments webhook normalization & handoff (X7 / X8)', () => 
       expect(handoff.received[0]!.body).toMatchObject({
         kind: 'slack.message',
         content: '',
-        eventKind: 'event_callback',
+        slackEventKind: 'event_callback',
         slackEventType: 'app_mention',
         providerChannelId: 'C123',
         providerMessageTs: '1710000800.000010',

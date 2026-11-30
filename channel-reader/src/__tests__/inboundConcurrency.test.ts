@@ -315,7 +315,7 @@ describe('ChannelReader inbound concurrency, auth ordering, retries & revocation
       providerChannelId: 'C1',
       providerEventId: 'slack:T1:C1:Ev1',
       providerMessageTs: '1',
-      eventKind: 'event_callback',
+      slackEventKind: 'event_callback',
       attachments: [sampleDescriptor('F1')],
       providerTarget: PROVIDER_TARGET,
     }
@@ -327,7 +327,7 @@ describe('ChannelReader inbound concurrency, auth ordering, retries & revocation
       providerChannelId: 'C1',
       providerEventId: 'slack:T1:C1:Ev2',
       providerMessageTs: '2',
-      eventKind: 'event_callback',
+      slackEventKind: 'event_callback',
       rawData: { eventType: 'message' },
       providerTarget: PROVIDER_TARGET,
     }
@@ -1358,7 +1358,7 @@ describe('ChannelReader inbound concurrency, auth ordering, retries & revocation
         providerChannelId: 'C1',
         providerEventId: 'slack:T1:C1:EvRestart1',
         providerMessageTs: '1700.1',
-        eventKind: 'event_callback',
+        slackEventKind: 'event_callback',
         slackEventType: 'message',
         providerTarget: PROVIDER_TARGET,
       }
@@ -1444,7 +1444,7 @@ describe('ChannelReader inbound concurrency, auth ordering, retries & revocation
           providerChannelId: 'C1',
           providerEventId: 'slack:T1:C1:EvRestartWarn',
           providerMessageTs: '1700.3',
-          eventKind: 'event_callback',
+          slackEventKind: 'event_callback',
           slackEventType: 'message',
           providerTarget: PROVIDER_TARGET,
         })
@@ -1552,7 +1552,7 @@ describe('ChannelReader inbound concurrency, auth ordering, retries & revocation
         providerChannelId: 'C1',
         providerEventId: `slack:T1:C1:EvSat${idx}`,
         providerMessageTs: `1700.${idx}`,
-        eventKind: 'event_callback',
+        slackEventKind: 'event_callback',
         slackEventType: 'message',
         providerTarget: PROVIDER_TARGET,
       })
@@ -1632,7 +1632,7 @@ describe('ChannelReader inbound concurrency, auth ordering, retries & revocation
         providerChannelId: 'C1',
         providerEventId: 'slack:T1:C1:EvHttpSlack',
         providerMessageTs: '1700.100',
-        eventKind: 'event_callback',
+        slackEventKind: 'event_callback',
         slackEventType: 'message',
         attachments: [sampleDescriptor('F_HTTP_SLACK')],
         providerTarget: PROVIDER_TARGET,
@@ -1790,7 +1790,7 @@ describe('ChannelReader conversation queue saturation: notice, total bound, one 
       providerChannelId: channel,
       providerEventId: `slack:T1:${channel}:EvQs${slackSeq}`,
       providerMessageTs: `1700.${1000 + slackSeq}`,
-      eventKind: 'event_callback',
+      slackEventKind: 'event_callback',
       slackEventType: 'message',
       providerTarget: PROVIDER_TARGET,
       ...overrides,
@@ -1879,7 +1879,7 @@ describe('ChannelReader conversation queue saturation: notice, total bound, one 
       await h.gate.waitEntered(first.providerEventId)
       const click = slackHandoff('C1', {
         content: 'tool:a:AAAAAAAAAAAAAAAA',
-        eventKind: 'block_actions',
+        slackEventKind: 'block_actions',
         slackEventType: undefined,
         responseThreadTs: '1700.600',
       })

@@ -89,7 +89,7 @@ export type ReaderMessageCommand = {
   providerEventId: string
   providerMessageTs: string
   threadTs?: string | null
-  eventKind?: 'event_callback' | 'block_actions'
+  slackEventKind?: 'event_callback' | 'block_actions'
   slackEventType?: 'message' | 'app_mention'
   attachments?: ProviderAttachmentDescriptorV1[]
   attachmentErrors?: ProviderAttachmentExtractionError[]
@@ -560,7 +560,7 @@ function slackDownloadActionIdentity(payload: unknown): ReaderMessageCommand | n
     providerEventId: `slack:${providerWorkspaceId}:${providerChannelId}:${providerEventPart}`,
     providerMessageTs,
     threadTs: asString(message.thread_ts) || asString(container.thread_ts) || null,
-    eventKind: 'block_actions',
+    slackEventKind: 'block_actions',
   }
 }
 
@@ -597,7 +597,7 @@ function slackToolApprovalActionIdentity(payload: unknown): ReaderMessageCommand
     providerEventId: `slack:${providerWorkspaceId}:${providerChannelId}:${providerEventPart}`,
     providerMessageTs,
     threadTs: asString(message.thread_ts) || asString(container.thread_ts) || null,
-    eventKind: 'block_actions',
+    slackEventKind: 'block_actions',
   }
 }
 
@@ -922,7 +922,7 @@ export function normalizeSlackMessage(
     providerEventId: `slack:${message.teamId}:${message.channelId}:${message.eventId}`,
     providerMessageTs: message.ts,
     threadTs: message.threadTs,
-    eventKind: 'event_callback',
+    slackEventKind: 'event_callback',
     slackEventType: message.eventType,
     ...(message.attachments.length > 0 ? { attachments: message.attachments } : {}),
   }
