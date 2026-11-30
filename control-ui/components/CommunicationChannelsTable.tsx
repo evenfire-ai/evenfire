@@ -128,7 +128,7 @@ export function CommunicationChannelsTable({
     [rows, provider]
   )
   // Read before the search filter, so a search never hides a channel from the
-  // warning.
+  // warning. A row without a name is named '-', as its table cell shows it.
   const slackReplyToAllNames = useMemo(
     () =>
       provider === 'slack'

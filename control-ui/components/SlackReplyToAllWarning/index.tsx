@@ -4,9 +4,8 @@ import { SLACK_REPLY_TO_ALL_WARNING, SLACK_SHARED_WORKSPACE_RUNBOOK_URL } from '
 /**
  * The fixed warning for a Slack channel that replies to all messages. It makes
  * no request: whoever renders it decides when it applies. `channelNames` lists
- * the channels it is about, when it speaks for more than the one being edited.
- * The names are one line of text so a channel name elsewhere on the page stays
- * a single exact match.
+ * the channels it is about, when it speaks for more than the one being edited;
+ * they render as one comma-separated line.
  */
 export function SlackReplyToAllWarning({ channelNames }: { channelNames?: string[] }) {
   return (

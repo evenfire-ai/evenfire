@@ -136,6 +136,9 @@ describe('CommunicationChannelProviderSetup Slack reply rule', () => {
     expect(screen.queryByText(THREAD_MENTION_HINT)).not.toBeInTheDocument()
 
     chooseReplyBehavior('Slack reply behavior', 'Only when mentioned')
+    expect(screen.getByRole('button', { name: 'Slack reply behavior' })).toHaveTextContent(
+      'Only when mentioned'
+    )
     expect(screen.getByText(THREAD_MENTION_HINT)).toBeInTheDocument()
   })
 
