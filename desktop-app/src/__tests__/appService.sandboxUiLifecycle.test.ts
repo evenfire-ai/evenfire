@@ -42,16 +42,19 @@ const authMocks = vi.hoisted(() => ({
 vi.mock('../config.js', async importOriginal => {
   const validatorDirectory = await mkdtemp(path.join(tmpdir(), 'sandbox-rpc-validator-'))
   const originalConfigPath = process.env.CLERUM_DESKTOP_CONFIG_PATH
+  let validateProfileUiOrigin: typeof import('../config.js').validateProfileUiOrigin
   let validateRpcProxyBaseUrl: typeof import('../config.js').validateRpcProxyBaseUrl
   try {
     process.env.CLERUM_DESKTOP_CONFIG_PATH = path.join(validatorDirectory, 'runtime-config.json')
-    ;({ validateRpcProxyBaseUrl } = await importOriginal<typeof import('../config.js')>())
+    ;({ validateProfileUiOrigin, validateRpcProxyBaseUrl } =
+      await importOriginal<typeof import('../config.js')>())
   } finally {
     if (originalConfigPath === undefined) delete process.env.CLERUM_DESKTOP_CONFIG_PATH
     else process.env.CLERUM_DESKTOP_CONFIG_PATH = originalConfigPath
     await rm(validatorDirectory, { recursive: true, force: true })
   }
   return {
+    validateProfileUiOrigin,
     validateRpcProxyBaseUrl,
     getActiveDeploymentProfileUiBaseUrl: () => 'https://profile.example.com',
     getPairedProfileUiOverride: () => undefined,
