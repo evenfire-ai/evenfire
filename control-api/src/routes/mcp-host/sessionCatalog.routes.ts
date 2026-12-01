@@ -39,7 +39,11 @@ function rejectBatch(
   hostRef?: string
 ): void {
   sessionCatalogIngestRejectedTotal.inc({ reason })
-  requestLog(req).warn({ event: 'session_catalog_batch_rejected', hostRef, reason, status })
+  // Shape checks run before the JWT, so any unauthenticated client can trigger
+  // them at will: at warn they would let it flood the logs. A rejection of an
+  // authenticated Host is a publisher bug worth surfacing.
+  const level = req.mcpHostJwt ? 'warn' : 'debug'
+  requestLog(req)[level]({ event: 'session_catalog_batch_rejected', hostRef, reason, status })
   res.status(status).json(body)
 }
 

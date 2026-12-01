@@ -650,6 +650,42 @@ describeRealPostgres('session catalog ingest (C3/C4) on real PostgreSQL', () => 
       expectNoSecrets(capture.lines, [...secretsOf([valid, invalidEvent]), rawSecret])
     })
 
+    it('a rejection before the JWT logs at debug; an authenticated one at warn', async () => {
+      const hostRef = newHostRef()
+      const id = dbId()
+      const valid = upsertEvent(1, secretSession(hostRef))
+      const mismatched = upsertEvent(2, secretSession(hostRef))
+      mismatched.fields.chatId = `chat-${randomBytes(6).toString('hex')}`
+      expect((await send(hostRef, `${id}.2`, [valid])).status).toBe(200)
+      const capture = await logsOf(async () => {
+        await postBatch(db.app(), { hostEpoch: 'short.1', events: [valid] })
+        await request(db.app())
+          .post(EVENTS_PATH)
+          .set('content-type', 'application/json')
+          .send('{"hostEpoch":')
+        await postBatch(db.app(), { hostEpoch: 'short.1', events: [valid] }, hostToken(hostRef))
+        await send(hostRef, `${id}.2`, [valid, mismatched])
+        await send(hostRef, `${id}.2`, [upsertEvent(3, secretSession('someone-else'))])
+        await send(hostRef, `${id}.1`, [upsertEvent(4, secretSession(hostRef))])
+      })
+      const DEBUG = 20
+      const WARN = 40
+      expect(
+        capture
+          .records()
+          .filter(r => r.event === 'session_catalog_batch_rejected')
+          .map(r => [r.status, r.reason, r.level])
+      ).toEqual([
+        // A token does not change the level: shape checks run before it is read.
+        [400, 'invalid_catalog_batch', DEBUG],
+        [400, 'invalid_catalog_batch', DEBUG],
+        [400, 'invalid_catalog_batch', DEBUG],
+        [400, 'fields_mismatch', WARN],
+        [403, 'host_binding_mismatch', WARN],
+        [409, 'stale_epoch', WARN],
+      ])
+    })
+
     it('400 fields_mismatch and 403 host_binding_mismatch after the JWT', async () => {
       const hostRef = newHostRef()
       const good = upsertEvent(1, secretSession(hostRef))
