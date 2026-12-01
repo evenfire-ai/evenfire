@@ -8,8 +8,10 @@
  * `fetch` is replaced, so the real `lib/api` client, the switch protocol and
  * the display state run (spec A6). The fake runs as control-api does since
  * spec §6.8 (`versionRule: true`). The protocol runs on a virtual clock that
- * no test advances, so a run a test leaves unfinished never wakes in a later
- * one. An answer that stands for another component's is that component's:
+ * only the test moves; each test makes a new one in `beforeEach`, so a run a
+ * test leaves unfinished never wakes in a later one. The tests of a failure
+ * after a PUT that may have landed move it (`runNextSwitchTimer`); the others
+ * do not. An answer that stands for another component's is that component's:
  * control-api's 403, 422 and 500 (control-api/test/fixtures/wire), and the
  * Hosts a manifest applied or the Control UI edited (test/fixtures/wire).
  * The expected copy is written out here, not imported from the component.
