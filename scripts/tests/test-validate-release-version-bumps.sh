@@ -527,16 +527,20 @@ else
   fail "cross-mode probes: $agreed_red agreed on a missing bump, $agreed_green on none; want both"
 fi
 
-# The CI steps: in the job the dev ruleset requires, with no filter that could skip them, exactly
-# these commands with no key that softens them, on the merge result, and with history enough to
-# read HEAD^1. Depth comes from the workflow, so the clone below proves it. The job's other steps
-# are not pinned: one inserted before these can still change what they see.
+# The CI steps: in the job the dev ruleset requires, on pull requests and on dev's merge queue,
+# with no filter that could skip them, exactly these commands with no key that softens them, on
+# the merge result, and with history enough to read HEAD^1. Depth comes from the workflow, so the
+# clone below proves it. The job's other steps are not pinned: one inserted before these can
+# still change what they see.
 # shellcheck disable=SC2016 # Ruby source.
 if depth="$(RUBYOPT=--disable=gems ruby -ryaml -e '
   doc = YAML.load_file(ARGV.fetch(0))
   # YAML 1.1 reads the bare key `on` as true.
   triggers = doc.fetch(true)
   abort("pull_request has a filter: #{triggers["pull_request"]}") unless triggers.key?("pull_request") && triggers["pull_request"].nil?
+  # The queue merges only when the required checks report on the queued merge result, the
+  # commit dev moves to. Without this trigger a collision between two queued entries goes unseen.
+  abort("merge_group is missing or has a filter: #{triggers["merge_group"]}") unless triggers.key?("merge_group") && triggers["merge_group"].nil?
   # These two reach every step from the top of the file: a shell or a BASH_ENV could soften them.
   %w[defaults env].each { |key| abort("the workflow sets #{key}: #{doc[key]}") if doc.key?(key) }
   check = "node scripts/release/validate-release-version-bumps.mjs --previous HEAD^1 --all-services"
@@ -558,7 +562,8 @@ if depth="$(RUBYOPT=--disable=gems ruby -ryaml -e '
   pin = steps.index { |s| s["run"] == own_test }
   node = steps.index { |s| s["uses"].to_s.start_with?("actions/setup-node@") }
   abort("setup-node must come before both steps") unless node && node < gate && node < pin
-  wanted = "github.event_name == \x27pull_request\x27 && github.base_ref == \x27dev\x27"
+  wanted = "(github.event_name == \x27pull_request\x27 && github.base_ref == \x27dev\x27) || " \
+    "(github.event_name == \x27merge_group\x27 && github.event.merge_group.base_ref == \x27refs/heads/dev\x27)"
   [gate, pin, node].each { |i| abort("step #{i} runs on: #{steps[i]["if"]}") unless steps[i]["if"] == wanted }
   # Exactly these keys: continue-on-error, shell, env or working-directory could soften them.
   [gate, pin].each { |i| abort("step #{i} has other keys: #{steps[i].keys}") unless steps[i].keys.sort == %w[if name run] }

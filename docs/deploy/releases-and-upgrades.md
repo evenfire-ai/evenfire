@@ -38,13 +38,16 @@ every pull request:
   package's version did not. It counts the same files for those two services as the
   required check below does. Bump that package's version to fix it.
 
-On pull requests into `dev`, the required check `Repo hygiene (no internal working
-artifacts)` runs the same script with `--all-services` against the merge result.
-`dev` requires branches to be up to date, so that result contains `dev`'s tip. A
+On pull requests into `dev` and in `dev`'s merge queue, the required check `Repo
+hygiene (no internal working artifacts)` runs the same script with `--all-services`
+against the merge result's first parent. In the merge queue that result is the commit
+`dev` moves to, built on `dev`'s tip or on the pull request queued ahead of it. A
 version line that merged cleanly into the same number on both sides fails, and so
 does a version below the base; the hook bumps only a version equal to `HEAD`, so
 set a lower one above the base by hand. A service the base does not have yet passes,
-so one pull request can add or rename a service and list it.
+so one pull request can add or rename a service and list it. When the queue removes a
+pull request for a version collision, merge `dev` into it, set the version above
+`dev`'s, and add it to the queue again.
 
 The check covers `channel-reader`, `control-api`, `control-ui`, `external-rest-api`,
 `host-context-controller`, `mcp-host`, `mcp-proxy`, `mcp-servers/doc-generator`,
