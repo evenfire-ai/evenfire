@@ -37,6 +37,7 @@ export type SandboxUiDeepLinkParts = {
 
 export function normalizeSandboxUiRoute(rawPath?: string): string | undefined | null
 export function buildSandboxUiDeepLink(parts: SandboxUiDeepLinkParts): string
+/** Accepts exactly the bases that `normalizeProfileUiOrigin` accepts, like `buildGfsResourceWebLink`. */
 export function buildSandboxUiWebLink(
   profileUiBaseUrl: string,
   parts: SandboxUiDeepLinkParts

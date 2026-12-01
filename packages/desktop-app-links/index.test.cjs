@@ -777,6 +777,83 @@ test('buildGfsResourceWebLink no longer stringifies a non-string base', () => {
   )
 })
 
+// Reference copy of buildSandboxUiWebLink as it was before it delegated base validation to
+// normalizeProfileUiOrigin: it dropped a fragment instead of rejecting the base.
+function previousSandboxUiWebLink(profileUiBaseUrl, parts) {
+  let baseUrl
+  try {
+    baseUrl = new URL(profileUiBaseUrl)
+  } catch {
+    throw new Error('Cannot create a shareable link for this desktop environment')
+  }
+  if (!['http:', 'https:'].includes(baseUrl.protocol) || baseUrl.username || baseUrl.password) {
+    throw new Error('Cannot create a shareable link for this desktop environment')
+  }
+  if (baseUrl.pathname !== '/' || baseUrl.search) {
+    throw new Error('Cannot create a shareable link for this desktop environment')
+  }
+  baseUrl.hash = ''
+  baseUrl.pathname = `${links.SANDBOX_UI_WEB_LINK_PATH}/${parts.recipeNs}/${parts.recipeName}`
+  const search = new URLSearchParams()
+  if (parts.path) search.set('path', parts.path)
+  if (parts.teamId) search.set('team', parts.teamId)
+  baseUrl.search = search.toString()
+  return baseUrl.toString()
+}
+
+const SANDBOX_UI_PARTS = {
+  recipeNs: 'sandbox-recipes',
+  recipeName: 'task-board',
+  path: '/tasks/42',
+  teamId: 'team-1',
+}
+
+test('both web-link builders accept exactly the bases normalizeProfileUiOrigin accepts', () => {
+  fc.assert(
+    fc.property(anyBaseArbitrary, base => {
+      const accepted = links.normalizeProfileUiOrigin(base) !== null
+      const sandbox = messageOutcome(() => links.buildSandboxUiWebLink(base, SANDBOX_UI_PARTS))
+      const gfs = messageOutcome(() => links.buildGfsResourceWebLink(base, CANONICAL_GFS_URI))
+      assert.equal('value' in sandbox, accepted, JSON.stringify(base))
+      assert.equal('value' in gfs, accepted, JSON.stringify(base))
+    }),
+    { numRuns: 20000 }
+  )
+})
+
+test('buildSandboxUiWebLink emits the same link as before for every base it still accepts', () => {
+  fc.assert(
+    fc.property(anyBaseArbitrary, base => {
+      const current = messageOutcome(() => links.buildSandboxUiWebLink(base, SANDBOX_UI_PARTS))
+      const previous = messageOutcome(() => previousSandboxUiWebLink(base, SANDBOX_UI_PARTS))
+      if ('throws' in current) {
+        assert.equal(
+          current.throws,
+          'Cannot create a shareable link for this desktop environment',
+          JSON.stringify(base)
+        )
+        return
+      }
+      assert.deepEqual(current, previous, JSON.stringify(base))
+    }),
+    { numRuns: 20000 }
+  )
+})
+
+test('buildSandboxUiWebLink rejects a base with a fragment instead of dropping it', () => {
+  for (const base of ['https://profile.example.com/#x', 'https://profile.example.com/#?']) {
+    assert.ok('value' in messageOutcome(() => previousSandboxUiWebLink(base, SANDBOX_UI_PARTS)))
+    assert.throws(
+      () => links.buildSandboxUiWebLink(base, SANDBOX_UI_PARTS),
+      /^Error: Cannot create a shareable link for this desktop environment$/
+    )
+  }
+  assert.throws(
+    () => links.buildSandboxUiWebLink(new URL('https://profile.example.com/'), SANDBOX_UI_PARTS),
+    /^Error: Cannot create a shareable link for this desktop environment$/
+  )
+})
+
 test('buildGfsResourceWebLink keeps rejecting an invalid URI before looking at the base', () => {
   for (const base of ['https://profile.example.com', 'not a url']) {
     assert.throws(

@@ -20,8 +20,9 @@ Queries and fragments are intentionally excluded because they can contain OAuth 
 tokens, or other ephemeral browser state. Apps that need durable shared state should encode a
 non-sensitive identifier in the pathname and fetch the corresponding data after opening.
 
-Browser handoff links require a root-mounted HTTP(S) Profile UI and use `/open/apps/...`. A Profile
-UI deployed below a path prefix is not compatible with this contract.
+Browser handoff links require a root-mounted HTTP(S) Profile UI (any base that
+`normalizeProfileUiOrigin` accepts) and use `/open/apps/...`. A Profile UI deployed below a path
+prefix is not compatible with this contract.
 
 ## EvenDrive resource links
 
@@ -47,8 +48,10 @@ consumer applies that policy to the returned origin and keeps only that value, n
 the parser rewrites hex or short IPv4 (`https://0x7f.1` becomes `https://127.0.0.1`), IPv4-mapped
 IPv6 and IDN hosts (to punycode). A trailing-dot host stays a distinct origin.
 
-`buildGfsResourceWebLink` delegates its base check to `normalizeProfileUiOrigin`, so it rejects a
-non-string base such as a `URL` instance, which earlier versions stringified.
+`buildGfsResourceWebLink` and `buildSandboxUiWebLink` both delegate their base check to
+`normalizeProfileUiOrigin`, so they accept the same bases. They reject a non-string base such as a
+`URL` instance, which earlier versions stringified, and `buildSandboxUiWebLink` rejects a base with
+a fragment, which earlier versions dropped.
 
 ## Desktop environment and setup handoffs
 

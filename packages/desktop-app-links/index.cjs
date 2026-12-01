@@ -131,28 +131,18 @@ function buildSandboxUiDeepLink(parts) {
 function buildSandboxUiWebLink(profileUiBaseUrl, parts) {
   const valid = validateParts(parts)
   if (!valid) throw new Error('Cannot create a deep link for this app route')
-  let baseUrl
-  try {
-    baseUrl = new URL(profileUiBaseUrl)
-  } catch {
-    throw new Error('Cannot create a shareable link for this desktop environment')
-  }
-  if (!['http:', 'https:'].includes(baseUrl.protocol) || baseUrl.username || baseUrl.password) {
-    throw new Error('Cannot create a shareable link for this desktop environment')
-  }
-  if (baseUrl.pathname !== '/' || baseUrl.search) {
-    throw new Error('Cannot create a shareable link for this desktop environment')
-  }
-
-  baseUrl.hash = ''
-  baseUrl.pathname =
+  const origin = normalizeProfileUiOrigin(profileUiBaseUrl)
+  if (!origin) throw new Error('Cannot create a shareable link for this desktop environment')
+  const webLink = new URL(
     `${SANDBOX_UI_WEB_LINK_PATH}/${encodeURIComponent(valid.recipeNs)}/` +
-    encodeURIComponent(valid.recipeName)
+      encodeURIComponent(valid.recipeName),
+    origin
+  )
   const search = new URLSearchParams()
   if (valid.path) search.set('path', valid.path)
   if (valid.teamId) search.set('team', valid.teamId)
-  baseUrl.search = search.toString()
-  return baseUrl.toString()
+  webLink.search = search.toString()
+  return webLink.toString()
 }
 
 function parseSandboxUiDeepLink(rawUrl) {
