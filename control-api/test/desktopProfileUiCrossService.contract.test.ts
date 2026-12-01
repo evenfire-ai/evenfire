@@ -21,6 +21,7 @@ const originalEnvironment = {
   profileUi: process.env.CONTROL_API_DESKTOP_PROFILE_UI_BASE_URL,
   controlRest: process.env.CONTROL_API_DESKTOP_EXTERNAL_REST_API_BASE_URL,
   desktopConfig: process.env.CLERUM_DESKTOP_CONFIG_PATH,
+  externalRestPublicBaseUrl: process.env.EXTERNAL_REST_API_PUBLIC_BASE_URL,
 }
 let externalRestProcess: Awaited<ReturnType<typeof startExternalRestHttpProcess>> | undefined
 let legacyServer: HttpServer | undefined
@@ -74,6 +75,7 @@ afterEach(async () => {
     CONTROL_API_DESKTOP_PROFILE_UI_BASE_URL: originalEnvironment.profileUi,
     CONTROL_API_DESKTOP_EXTERNAL_REST_API_BASE_URL: originalEnvironment.controlRest,
     CLERUM_DESKTOP_CONFIG_PATH: originalEnvironment.desktopConfig,
+    EXTERNAL_REST_API_PUBLIC_BASE_URL: originalEnvironment.externalRestPublicBaseUrl,
   })) {
     if (value === undefined) delete process.env[key]
     else process.env[key] = value
