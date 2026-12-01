@@ -251,6 +251,24 @@ describe('AppHeader notification tray presentation', () => {
     })
   })
 
+  it('renders the empty tray content on a single transparent card surface', async () => {
+    render(<AppHeader />)
+    fireEvent.click(screen.getByRole('button', { name: 'Notifications and approvals' }))
+
+    await waitFor(() => {
+      expect(screen.getByText('No notifications or pending approvals right now.')).toBeTruthy()
+    })
+
+    const tray = screen.getByRole('dialog', { name: 'Notifications and approvals' })
+    const card = tray.matches('.notification-tray-content')
+      ? tray
+      : tray.querySelector<HTMLElement>('.notification-tray-content')
+    expect(card).toBeTruthy()
+    expect(card?.classList.contains('ant-card-bordered')).toBe(false)
+    expect(card?.style.backgroundColor).toBe('transparent')
+    expect(card?.style.boxShadow).toBe('none')
+  })
+
   it('opens a clickable notification card with the keyboard', () => {
     const notification = {
       id: 'notification-1',
