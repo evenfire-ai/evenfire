@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { randomBytes, randomUUID } from 'node:crypto'
 import { Pool } from 'pg'
+import request from 'supertest'
 import {
   parseBindingMismatchError,
   parseIngestResponse,
@@ -8,10 +9,19 @@ import {
   parseStaleEpochError,
 } from '@clerum/session-catalog-contract'
 import { initDb } from '../src/db.js'
+import {
+  sessionCatalogEpochAdoptedTotal,
+  sessionCatalogIngestDroppedTotal,
+  sessionCatalogIngestEventsTotal,
+  sessionCatalogIngestRejectedTotal,
+  sessionCatalogTitleUnavailableTotal,
+} from '../src/observability/metrics.js'
 import { decryptTitle } from '../src/services/sessionCatalog/titleCrypto.js'
 import { issueMcpHostAccessJwt } from '../src/utils/auth/mcpHostJwtToken.js'
+import { capturePinoOutput } from './helpers/pinoOutputCapture.js'
 import { endPoolAndWaitForClients } from './helpers/realPostgresTeardown.js'
 import {
+  EVENTS_PATH,
   SessionCatalogDatabase,
   TEST_TITLE_KEY,
   databaseUrl,
@@ -31,6 +41,30 @@ const describeRealPostgres = adminUrl ? describe : describe.skip
 
 function newHostRef(): string {
   return `host-${randomBytes(5).toString('hex')}`
+}
+
+type CounterLike = {
+  get(): Promise<{ values: Array<{ value: number; labels: Record<string, unknown> }> }>
+}
+
+async function counterValue(counter: CounterLike, labels: Record<string, string> = {}) {
+  const { values } = await counter.get()
+  const match = values.find(v =>
+    Object.entries(labels).every(([key, value]) => v.labels[key] === value)
+  )
+  return match?.value ?? 0
+}
+
+// Reads every counter of `labels` before `run` and returns how much each grew.
+async function counterDeltas<K extends string>(
+  counters: Record<K, [CounterLike, Record<string, string>?]>,
+  run: () => Promise<unknown>
+): Promise<Record<K, number>> {
+  const keys = Object.keys(counters) as K[]
+  const before = await Promise.all(keys.map(k => counterValue(counters[k][0], counters[k][1])))
+  await run()
+  const after = await Promise.all(keys.map(k => counterValue(counters[k][0], counters[k][1])))
+  return Object.fromEntries(keys.map((k, i) => [k, after[i] - before[i]])) as Record<K, number>
 }
 
 describeRealPostgres('session catalog ingest (C3/C4) on real PostgreSQL', () => {
@@ -128,7 +162,17 @@ describeRealPostgres('session catalog ingest (C3/C4) on real PostgreSQL', () => 
       upsertEvent(1, session({ userId, hostRef, chatId: 'a', turnCount: 9 })),
       upsertEvent(2, session({ userId, hostRef, chatId: 'b', turnCount: 9 })),
     ]
-    const r2 = await send(hostRef, epoch, retry)
+    let r2!: Awaited<ReturnType<typeof send>>
+    const deltas = await counterDeltas(
+      {
+        ignoredVersion: [sessionCatalogIngestEventsTotal, { result: 'ignored_version' }],
+        applied: [sessionCatalogIngestEventsTotal, { result: 'applied' }],
+      },
+      async () => {
+        r2 = await send(hostRef, epoch, retry)
+      }
+    )
+    expect(deltas).toEqual({ ignoredVersion: 2, applied: 0 })
     expect(r2.status).toBe(200)
     expect(ok(r2.body)).toEqual(ok(r1.body))
     expect(ok(r2.body)).toEqual({ appliedThroughVersion: 2, lastAppliedVersion: 2 })
@@ -165,7 +209,14 @@ describeRealPostgres('session catalog ingest (C3/C4) on real PostgreSQL', () => 
       hostRef,
     ])
 
-    const res = await send(hostRef, epoch, [old])
+    let res!: Awaited<ReturnType<typeof send>>
+    const deltas = await counterDeltas(
+      { ignoredProcessed: [sessionCatalogIngestEventsTotal, { result: 'ignored_processed' }] },
+      async () => {
+        res = await send(hostRef, epoch, [old])
+      }
+    )
+    expect(deltas).toEqual({ ignoredProcessed: 1 })
     expect(res.status).toBe(200)
     expect(ok(res.body)).toEqual({ appliedThroughVersion: 2, lastAppliedVersion: 3 })
     expect((await db.rows(hostRef)).map(r => r.chatId)).toEqual(['kept'])
@@ -179,9 +230,13 @@ describeRealPostgres('session catalog ingest (C3/C4) on real PostgreSQL', () => 
     ])
 
     const fresh = `${dbId()}.1`
-    const res = await send(hostRef, fresh, [
-      upsertEvent(1, session({ userId, hostRef, chatId: 'a', turnCount: 1 })),
-    ])
+    let res!: Awaited<ReturnType<typeof send>>
+    const deltas = await counterDeltas({ adopted: [sessionCatalogEpochAdoptedTotal] }, async () => {
+      res = await send(hostRef, fresh, [
+        upsertEvent(1, session({ userId, hostRef, chatId: 'a', turnCount: 1 })),
+      ])
+    })
+    expect(deltas).toEqual({ adopted: 1 })
     expect(res.status).toBe(200)
     expect(ok(res.body)).toEqual({ appliedThroughVersion: 1, lastAppliedVersion: 1 })
     const [freshDbId] = fresh.split('.')
@@ -204,9 +259,20 @@ describeRealPostgres('session catalog ingest (C3/C4) on real PostgreSQL', () => 
     const before = await db.rows(hostRef)
     const hostBefore = await db.host(hostRef)
 
-    const res = await send(hostRef, `${id}.1`, [
-      upsertEvent(7, session({ userId, hostRef, chatId: 'b' })),
-    ])
+    let res!: Awaited<ReturnType<typeof send>>
+    const deltas = await counterDeltas(
+      {
+        rejected: [sessionCatalogIngestRejectedTotal, { reason: 'stale_epoch' }],
+        adopted: [sessionCatalogEpochAdoptedTotal],
+        applied: [sessionCatalogIngestEventsTotal, { result: 'applied' }],
+      },
+      async () => {
+        res = await send(hostRef, `${id}.1`, [
+          upsertEvent(7, session({ userId, hostRef, chatId: 'b' })),
+        ])
+      }
+    )
+    expect(deltas).toEqual({ rejected: 1, adopted: 0, applied: 0 })
     expect(res.status).toBe(409)
     expect(parseStaleEpochError(res.body)).toEqual({
       ok: true,
@@ -220,10 +286,21 @@ describeRealPostgres('session catalog ingest (C3/C4) on real PostgreSQL', () => 
   it('S-17 (H18): an event for a user that does not exist is dropped as processed', async () => {
     const hostRef = newHostRef()
     const ghost = randomUUID()
-    const res = await send(hostRef, `${dbId()}.1`, [
-      upsertEvent(1, session({ userId: ghost, hostRef, chatId: 'ghost' })),
-      upsertEvent(2, session({ userId, hostRef, chatId: 'real' })),
-    ])
+    let res!: Awaited<ReturnType<typeof send>>
+    const deltas = await counterDeltas(
+      {
+        droppedLive: [sessionCatalogIngestDroppedTotal, { reason: 'unknown_user', path: 'live' }],
+        dropped: [sessionCatalogIngestEventsTotal, { result: 'dropped' }],
+        applied: [sessionCatalogIngestEventsTotal, { result: 'applied' }],
+      },
+      async () => {
+        res = await send(hostRef, `${dbId()}.1`, [
+          upsertEvent(1, session({ userId: ghost, hostRef, chatId: 'ghost' })),
+          upsertEvent(2, session({ userId, hostRef, chatId: 'real' })),
+        ])
+      }
+    )
+    expect(deltas).toEqual({ droppedLive: 1, dropped: 1, applied: 1 })
     expect(res.status).toBe(200)
     expect(ok(res.body)).toEqual({ appliedThroughVersion: 2, lastAppliedVersion: 2 })
     expect((await db.rows(hostRef)).map(r => [r.userId, r.chatId])).toEqual([[userId, 'real']])
@@ -256,14 +333,21 @@ describeRealPostgres('session catalog ingest (C3/C4) on real PostgreSQL', () => 
 
   it('S-19 (C2): without a key the session is stored with an absent title', async () => {
     const hostRef = newHostRef()
-    const res = await postBatch(
-      db.app({ available: false }),
-      {
-        hostEpoch: `${dbId()}.1`,
-        events: [upsertEvent(1, session({ userId, hostRef, chatId: 't', title: 'secret' }))],
-      },
-      hostToken(hostRef)
+    let res!: Awaited<ReturnType<typeof postBatch>>
+    const deltas = await counterDeltas(
+      { titleUnavailable: [sessionCatalogTitleUnavailableTotal] },
+      async () => {
+        res = await postBatch(
+          db.app({ available: false }),
+          {
+            hostEpoch: `${dbId()}.1`,
+            events: [upsertEvent(1, session({ userId, hostRef, chatId: 't', title: 'secret' }))],
+          },
+          hostToken(hostRef)
+        )
+      }
     )
+    expect(deltas).toEqual({ titleUnavailable: 1 })
     expect(res.status).toBe(200)
     expect(await db.rows(hostRef)).toMatchObject([
       { chatId: 't', titleCt: null, titleNonce: null, titleKeyVersion: null, deleted: false },
@@ -272,11 +356,18 @@ describeRealPostgres('session catalog ingest (C3/C4) on real PostgreSQL', () => 
 
   it('S-22 (H26): one foreign event rejects the whole batch with 403 and its index', async () => {
     const hostRef = newHostRef()
-    const res = await send(hostRef, `${dbId()}.1`, [
-      upsertEvent(1, session({ userId, hostRef, chatId: 'mine' })),
-      upsertEvent(2, session({ userId, hostRef: 'someone-else', chatId: 'theirs' })),
-      upsertEvent(3, session({ userId, hostRef: 'third-host', chatId: 'more' })),
-    ])
+    let res!: Awaited<ReturnType<typeof send>>
+    const deltas = await counterDeltas(
+      { rejected: [sessionCatalogIngestRejectedTotal, { reason: 'host_binding_mismatch' }] },
+      async () => {
+        res = await send(hostRef, `${dbId()}.1`, [
+          upsertEvent(1, session({ userId, hostRef, chatId: 'mine' })),
+          upsertEvent(2, session({ userId, hostRef: 'someone-else', chatId: 'theirs' })),
+          upsertEvent(3, session({ userId, hostRef: 'third-host', chatId: 'more' })),
+        ])
+      }
+    )
+    expect(deltas).toEqual({ rejected: 1 })
     expect(res.status).toBe(403)
     expect(parseBindingMismatchError(res.body)).toEqual({
       ok: true,
@@ -400,13 +491,19 @@ describeRealPostgres('session catalog ingest (C3/C4) on real PostgreSQL', () => 
       { hostEpoch: `${dbId()}.1`, events: [valid, { ...valid, version: 1 }] },
       [valid],
     ]
-    for (const body of envelopes) {
-      const res = await postBatch(db.app(), body, hostToken(hostRef))
-      expect(res.status).toBe(400)
-      const parsed = parseInvalidBatchError(res.body)
-      expect(parsed).toMatchObject({ ok: true, error: 'invalid_catalog_batch' })
-      expect(res.body).not.toHaveProperty('eventIndex')
-    }
+    const deltas = await counterDeltas(
+      { rejected: [sessionCatalogIngestRejectedTotal, { reason: 'invalid_catalog_batch' }] },
+      async () => {
+        for (const body of envelopes) {
+          const res = await postBatch(db.app(), body, hostToken(hostRef))
+          expect(res.status).toBe(400)
+          const parsed = parseInvalidBatchError(res.body)
+          expect(parsed).toMatchObject({ ok: true, error: 'invalid_catalog_batch' })
+          expect(res.body).not.toHaveProperty('eventIndex')
+        }
+      }
+    )
+    expect(deltas).toEqual({ rejected: envelopes.length })
     expect(await db.host(hostRef)).toBeNull()
   })
 
@@ -415,7 +512,14 @@ describeRealPostgres('session catalog ingest (C3/C4) on real PostgreSQL', () => 
     const good = upsertEvent(1, session({ userId, hostRef, chatId: 'a' }))
     const bad = upsertEvent(2, session({ userId, hostRef, chatId: 'b' }))
     bad.fields.chatId = 'not-b'
-    const res = await send(hostRef, `${dbId()}.1`, [good, bad])
+    let res!: Awaited<ReturnType<typeof send>>
+    const deltas = await counterDeltas(
+      { rejected: [sessionCatalogIngestRejectedTotal, { reason: 'fields_mismatch' }] },
+      async () => {
+        res = await send(hostRef, `${dbId()}.1`, [good, bad])
+      }
+    )
+    expect(deltas).toEqual({ rejected: 1 })
     expect(res.status).toBe(400)
     expect(parseInvalidBatchError(res.body)).toEqual({
       ok: true,
@@ -478,5 +582,156 @@ describeRealPostgres('session catalog ingest (C3/C4) on real PostgreSQL', () => 
       ])
       expect(await db.host(hostRef)).toMatchObject({ lastAppliedVersion: 6 })
     }
+  })
+
+  describe('S8: logs never carry the chatId, title or sessionKey of a batch', () => {
+    // Each event gets its own random chatId and title, so a leaked value can
+    // only come from this batch.
+    function secretSession(hostRef: string, owner = userId) {
+      const tag = randomBytes(6).toString('hex')
+      return session({
+        userId: owner,
+        hostRef,
+        chatId: `chat-${tag}`,
+        title: `title-${tag}`,
+      })
+    }
+
+    function secretsOf(events: Array<{ sessionKey: string; fields: { chatId?: string } }>) {
+      return events.flatMap(event => {
+        const fields = event.fields as { chatId?: string; title?: string }
+        const chatId = event.sessionKey.slice(event.sessionKey.lastIndexOf(':') + 1)
+        return [event.sessionKey, chatId, fields.chatId, fields.title].filter(
+          (value): value is string => typeof value === 'string'
+        )
+      })
+    }
+
+    async function logsOf(run: () => Promise<unknown>) {
+      const capture = capturePinoOutput()
+      try {
+        await run()
+      } finally {
+        capture.restore()
+      }
+      return capture
+    }
+
+    function expectNoSecrets(lines: string[], secrets: string[]) {
+      expect(secrets.length).toBeGreaterThan(0)
+      for (const line of lines) {
+        for (const secret of secrets) expect(line).not.toContain(secret)
+      }
+    }
+
+    it('400 before the JWT: envelope, event and unparseable body', async () => {
+      const hostRef = newHostRef()
+      const valid = upsertEvent(1, secretSession(hostRef))
+      const invalidEvent = upsertEvent(2, secretSession(hostRef))
+      ;(invalidEvent.fields as { turnCount: unknown }).turnCount = 'many'
+      const rawSecret = `chat-${randomBytes(6).toString('hex')}`
+      const capture = await logsOf(async () => {
+        expect((await postBatch(db.app(), { hostEpoch: 'short.1', events: [valid] })).status).toBe(
+          400
+        )
+        expect(
+          (await postBatch(db.app(), { hostEpoch: `${dbId()}.1`, events: [valid, invalidEvent] }))
+            .status
+        ).toBe(400)
+        const raw = await request(db.app())
+          .post(EVENTS_PATH)
+          .set('content-type', 'application/json')
+          .send(`{"hostEpoch":"${rawSecret}`)
+        expect(raw.status).toBe(400)
+      })
+      expect(
+        capture.records().filter(r => r.event === 'session_catalog_batch_rejected')
+      ).toHaveLength(3)
+      expectNoSecrets(capture.lines, [...secretsOf([valid, invalidEvent]), rawSecret])
+    })
+
+    it('400 fields_mismatch and 403 host_binding_mismatch after the JWT', async () => {
+      const hostRef = newHostRef()
+      const good = upsertEvent(1, secretSession(hostRef))
+      const mismatched = upsertEvent(2, secretSession(hostRef))
+      mismatched.fields.chatId = `chat-${randomBytes(6).toString('hex')}`
+      const foreign = upsertEvent(2, secretSession('someone-else'))
+      const capture = await logsOf(async () => {
+        expect((await send(hostRef, `${dbId()}.1`, [good, mismatched])).status).toBe(400)
+        expect((await send(hostRef, `${dbId()}.1`, [good, foreign])).status).toBe(403)
+      })
+      expect(
+        capture
+          .records()
+          .filter(r => r.event === 'session_catalog_batch_rejected')
+          .map(r => [r.reason, r.hostRef])
+      ).toEqual([
+        ['fields_mismatch', hostRef],
+        ['host_binding_mismatch', hostRef],
+      ])
+      expectNoSecrets(capture.lines, secretsOf([good, mismatched, foreign]))
+    })
+
+    it('409 stale_epoch', async () => {
+      const hostRef = newHostRef()
+      const id = dbId()
+      expect(
+        (await send(hostRef, `${id}.2`, [upsertEvent(1, secretSession(hostRef))])).status
+      ).toBe(200)
+      const late = [upsertEvent(5, secretSession(hostRef)), upsertEvent(6, secretSession(hostRef))]
+      const capture = await logsOf(async () => {
+        expect((await send(hostRef, `${id}.1`, late)).status).toBe(409)
+      })
+      expect(capture.records()).toContainEqual(
+        expect.objectContaining({
+          event: 'session_catalog_batch_rejected',
+          reason: 'stale_epoch',
+          status: 409,
+        })
+      )
+      expectNoSecrets(capture.lines, secretsOf(late))
+    })
+
+    it('epoch adoption and the processed batch', async () => {
+      const hostRef = newHostRef()
+      const events = [
+        upsertEvent(1, secretSession(hostRef)),
+        deleteEvent(2, secretSession(hostRef)),
+        upsertEvent(3, secretSession(hostRef, randomUUID())),
+      ]
+      const capture = await logsOf(async () => {
+        expect((await send(hostRef, `${dbId()}.1`, events)).status).toBe(200)
+      })
+      const records = capture.records()
+      expect(records).toContainEqual(expect.objectContaining({ hostRef, reason: 'epoch_adopted' }))
+      expect(records).toContainEqual(
+        expect.objectContaining({
+          event: 'session_catalog_batch_processed',
+          applied: 2,
+          dropped: 1,
+        })
+      )
+      expectNoSecrets(capture.lines, secretsOf(events))
+    })
+
+    it('titles stored as absent without a key', async () => {
+      const hostRef = newHostRef()
+      const events = [
+        upsertEvent(1, secretSession(hostRef)),
+        upsertEvent(2, secretSession(hostRef)),
+      ]
+      const capture = await logsOf(async () => {
+        const res = await postBatch(
+          db.app({ available: false }),
+          { hostEpoch: `${dbId()}.1`, events },
+          hostToken(hostRef)
+        )
+        expect(res.status).toBe(200)
+      })
+      expect(capture.records()).toContainEqual(
+        expect.objectContaining({ hostRef, reason: 'title_key_unavailable', count: 2 })
+      )
+      expectNoSecrets(capture.lines, secretsOf(events))
+    })
   })
 })
