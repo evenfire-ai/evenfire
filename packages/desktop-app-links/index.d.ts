@@ -58,12 +58,14 @@ export type GfsResourceLinks = {
 
 /**
  * Returns the canonical origin (lower-case host, default port dropped, no trailing slash) of a
- * root-mounted HTTP(S) Profile UI, or `null` for anything else: non-strings, blank strings,
- * userinfo, a path, a query or a fragment. It does not judge loopback hosts or plain `http:`;
- * that trust policy belongs to the consumer, which must apply it to the returned origin and use
- * only that value, never `raw`: hex or short IPv4, IPv4-mapped IPv6 and IDN hosts are rewritten
- * (`https://0x7f.1` becomes `https://127.0.0.1`, IDN becomes punycode). A trailing-dot host stays
- * a distinct origin.
+ * root-mounted HTTP(S) Profile UI, or `null` for anything else: non-strings, blank strings, or a
+ * parsed URL with userinfo, a path other than `/`, a query or a fragment. Empty markers
+ * (`https://@p`, `https://p/?`, `https://p/#`) and dot segments that resolve to the root
+ * (`https://p/..`) parse to none of those, so they are accepted. It does not judge loopback hosts
+ * or plain `http:`; that trust policy belongs to the consumer, which must apply it to the returned
+ * origin and use only that value, never `raw`: hex or short IPv4, IPv4-mapped IPv6 and IDN hosts
+ * are rewritten (`https://0x7f.1` becomes `https://127.0.0.1`, IDN becomes punycode). A
+ * trailing-dot host stays a distinct origin.
  */
 export function normalizeProfileUiOrigin(raw: unknown): string | null
 /**
