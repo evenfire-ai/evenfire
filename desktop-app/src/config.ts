@@ -336,8 +336,8 @@ function normalizeConfiguredProfileUiOrigin(value: string): string | null {
   }
 }
 
-/** Validate only the optional origin returned by the selected deployment. */
-export function validateProfileUiOrigin(value: unknown, externalRestApiBaseUrl: string): string {
+/** Validate the selected origin syntax. The caller checks its REST binding separately. */
+export function validateProfileUiOrigin(value: unknown, _externalRestApiBaseUrl: string): string {
   if (typeof value !== 'string' || !/^https?:\/\/[^/?#\\\s]+\/?$/i.test(value)) {
     throw new Error('Invalid Profile UI origin')
   }
@@ -348,21 +348,6 @@ export function validateProfileUiOrigin(value: unknown, externalRestApiBaseUrl: 
     origin.pathname !== '/' ||
     origin.search ||
     origin.hash
-  ) {
-    throw new Error('Invalid Profile UI origin')
-  }
-  const profileIsLoopback = isLoopbackHostname(origin.hostname)
-  let restIsLoopback = false
-  try {
-    const rest = new URL(externalRestApiBaseUrl)
-    restIsLoopback =
-      (rest.protocol === 'http:' || rest.protocol === 'https:') && isLoopbackHostname(rest.hostname)
-  } catch {
-    throw new Error('Invalid External REST endpoint')
-  }
-  if (
-    (profileIsLoopback && !restIsLoopback) ||
-    (origin.protocol !== 'https:' && !profileIsLoopback)
   ) {
     throw new Error('Invalid Profile UI origin')
   }

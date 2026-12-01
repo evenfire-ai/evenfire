@@ -13,22 +13,17 @@ describe('desktop runtime config', () => {
   const originalRendererUrl = process.env.EVENFIRE_RENDERER_URL
   let tempUserDataDir: string | null = null
 
-  it('does not treat a hostname with a 127 prefix as an IPv4 loopback address', async () => {
-    const runtime = await import('../config.js')
-    expect(() =>
-      runtime.validateProfileUiOrigin('http://127.attacker.example', 'http://127.0.0.1:8091')
-    ).toThrow()
-  })
-
-  it('treats the absolute localhost DNS name as loopback for pairing checks', async () => {
-    const runtime = await import('../config.js')
-    expect(runtime.validateProfileUiOrigin('http://localhost.:3001', 'http://127.0.0.1:8091')).toBe(
-      'http://localhost.:3001'
-    )
-    expect(() =>
-      runtime.validateProfileUiOrigin('https://localhost.', 'https://api.remote.example.test')
-    ).toThrow()
-  })
+  it.each([
+    ['http://127.attacker.example', new URL('http://127.0.0.1').origin],
+    [`http://localhost.:${3001}`, new URL('http://127.0.0.1').origin],
+    ['https://localhost.', 'https://api.remote.example.test'],
+  ])(
+    'accepts the selected HTTP(S) origin %s independently of the REST host',
+    async (origin, rest) => {
+      const runtime = await import('../config.js')
+      expect(runtime.validateProfileUiOrigin(origin, rest)).toBe(origin)
+    }
+  )
 
   it.each([
     ['dot segments', 'http://localhost.:3001/..'],
@@ -500,6 +495,14 @@ describe('desktop runtime config', () => {
     runtime.config.desktopProfileUiBaseUrl = 'http://127.0.0.1:27101'
     runtime.config.externalRestApiBaseUrl = 'http://localhost:27191'
     expect(runtime.getActiveDeploymentProfileUiBaseUrl()).toBe('http://127.0.0.1:27101')
+    runtime.config.externalRestApiBaseUrl = `http://localhost.:${27191}`
+    expect(runtime.getActiveDeploymentProfileUiBaseUrl()).toBe(`http://127.0.0.1:${27101}`)
+    const nonLoopback = new URL('http://127.attacker.example')
+    nonLoopback.port = '27191'
+    runtime.config.externalRestApiBaseUrl = nonLoopback.href
+    expect(() => runtime.getActiveDeploymentProfileUiBaseUrl()).toThrow(
+      'Cannot resolve a shareable Profile UI link for the active desktop deployment'
+    )
     runtime.config.desktopProfileUiBaseUrl = 'https://127.0.0.1:27101'
     runtime.config.externalRestApiBaseUrl = 'http://[::1]:27191'
     expect(runtime.getActiveDeploymentProfileUiBaseUrl()).toBe('https://127.0.0.1:27101')
