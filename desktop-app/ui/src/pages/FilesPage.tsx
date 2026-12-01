@@ -17,6 +17,7 @@ import {
   PermissionStatusIndicator,
   StatusBanner,
   TextInput,
+  ToastStack,
 } from '@components/Common'
 import { ConfirmDialog } from '@components/ConfirmDialog'
 import { GfsFileIcon } from '@components/GfsFileIcon'
@@ -218,6 +219,7 @@ function GfsInlineRename({
  * exactly the same budget as sending them at once.
  */
 const PREFETCH_FOLDER_LIMIT = 10
+const GFS_FOLDER_ZIP_PROGRESS_TOAST_ID = -1
 
 export function FilesPage({
   pushToast,
@@ -284,7 +286,7 @@ export function FilesPage({
   } | null>(null)
   const [dragActive, setDragActive] = useState(false)
   const [droppedUploadCount, setDroppedUploadCount] = useState(0)
-  // BUG-175 — live folder-zip job for the progress strip; null when idle. One
+  // BUG-175 — live folder-zip job for the progress notification; null when idle. One
   // job at a time: the walk holds the shared GFS read budget.
   const [zipJob, setZipJob] = useState<{
     folderName: string
@@ -869,7 +871,7 @@ export function FilesPage({
    * BUG-175 — recursive folder export as one zip archive, assembled in the
    * renderer. The walk is throttled to the shared GFS read budget, refuses
    * over the size/entry ceilings with a clear message, can be stopped from the
-   * progress strip, and reports entries it had to skip (no access / permission
+   * progress notification, and reports entries it had to skip (no access / permission
    * denied) in a visible notice after the save so the archive's holes are
    * never silent.
    */
@@ -2597,23 +2599,26 @@ export function FilesPage({
             <StatusBanner tone="error" text={GFS_DROP_SESSION_LOST_MESSAGE} />
           ) : null}
           {zipJob ? (
-            <div className="da-gfs-zip-progress" role="status" data-testid="gfs-zip-progress">
-              <span className="da-gfs-zip-progress__label">
-                {zipJob.progress.phase === 'listing'
-                  ? `Preparing ${zipJob.folderName}.zip — reading folder contents…`
-                  : zipJob.progress.phase === 'downloading'
-                    ? `Preparing ${zipJob.folderName}.zip — downloading ${zipJob.progress.filesAdded} of ${zipJob.progress.filesFound} ${zipJob.progress.filesFound === 1 ? 'file' : 'files'}…`
-                    : `Preparing ${zipJob.folderName}.zip — assembling archive…`}
-              </span>
-              <button
-                type="button"
-                className="da-gfs-zip-progress__stop"
-                aria-label="Stop preparing zip"
-                onClick={() => zipAbortRef.current?.abort()}
-              >
-                Stop
-              </button>
-            </div>
+            <ToastStack
+              placement="bottom"
+              items={[
+                {
+                  id: GFS_FOLDER_ZIP_PROGRESS_TOAST_ID,
+                  tone: 'info',
+                  text:
+                    zipJob.progress.phase === 'listing'
+                      ? `Preparing ${zipJob.folderName}.zip — reading folder contents…`
+                      : zipJob.progress.phase === 'downloading'
+                        ? `Preparing ${zipJob.folderName}.zip — downloading ${zipJob.progress.filesAdded} of ${zipJob.progress.filesFound} ${zipJob.progress.filesFound === 1 ? 'file' : 'files'}…`
+                        : `Preparing ${zipJob.folderName}.zip — assembling archive…`,
+                  action: {
+                    label: 'Stop',
+                    ariaLabel: 'Stop preparing zip',
+                    onAction: () => zipAbortRef.current?.abort(),
+                  },
+                },
+              ]}
+            />
           ) : null}
 
           {accessibleNotice ? <StatusBanner tone="info" text={accessibleNotice} /> : null}
