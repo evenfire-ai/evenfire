@@ -1,6 +1,11 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { act, cleanup, waitFor } from '@testing-library/react'
+import type { AppService } from '../../../../src/appService.js'
+import {
+  cleanupNativeCommitTestHarness,
+  createNativeCommitTestHarness,
+} from '../../../../testSupport/appService.nativeCommitTestHarness.js'
 import {
   installAppControllerClerum,
   renderAppController,
@@ -50,84 +55,52 @@ describe('useAppController session-cleared notice', () => {
 })
 
 describe('useAppController retained environment behavior', () => {
+  afterEach(async () => {
+    vi.restoreAllMocks()
+    await cleanupNativeCommitTestHarness()
+  })
+
   it('keeps a committed environment selected when origin discovery rejects', async () => {
-    const stateA = {
-      configured: true,
-      isLocalhost: false,
-      selectorVisible: true,
-      activeOptionId: 'profile-a',
-      currentConfig: {
-        externalRestApiBaseUrl: 'https://api.a.example.test',
-        rpcProxyBaseUrl: 'https://rpc.a.example.test',
-        appName: 'Environment A',
-      },
-      envKey: 'environment-a',
-      storagePath: '/harness/runtime-configs',
-      options: [
-        {
-          id: 'profile-a',
-          label: 'Environment A',
-          source: 'file' as const,
-          configPath: '/harness/runtime-configs/environment-a.json',
-          externalRestApiBaseUrl: 'https://api.a.example.test',
-          rpcProxyBaseUrl: 'https://rpc.a.example.test',
-          appName: 'Environment A',
-          profileIncarnation: 'incarnation-a',
-        },
-      ],
-    }
-    const stateB = {
-      ...stateA,
-      activeOptionId: 'profile-b',
-      currentConfig: {
-        externalRestApiBaseUrl: 'https://api.b.example.test',
-        rpcProxyBaseUrl: 'https://rpc.b.example.test',
-        appName: 'Environment B',
-      },
-      envKey: 'environment-b',
-      options: [
-        ...stateA.options,
-        {
-          id: 'profile-b',
-          label: 'Environment B',
-          source: 'file' as const,
-          configPath: '/harness/runtime-configs/environment-b.json',
-          externalRestApiBaseUrl: 'https://api.b.example.test',
-          rpcProxyBaseUrl: 'https://rpc.b.example.test',
-          appName: 'Environment B',
-          profileIncarnation: 'incarnation-b',
-        },
-      ],
-    }
+    const native = await createNativeCommitTestHarness()
+    const { AuthClient } = await import('../../../../src/authClient.js')
+    const discovery = vi
+      .spyOn(AuthClient.prototype, 'getDesktopEnvironment')
+      .mockRejectedValue(new Error('Profile UI discovery fixture unavailable'))
+    const nativeService = native.service as unknown as AppService
     const { clerum, handle } = installAppControllerClerum({
       startAuthenticated: false,
-      runtimeConfigState: stateA,
+      runtimeConfigState: native.runtimeConfig.getDesktopRuntimeConfigState(),
     })
     const auth = (clerum as unknown as { auth: Record<string, ReturnType<typeof vi.fn>> }).auth
-    auth.saveRuntimeConfig.mockImplementation(async () => {
-      handle.setRuntimeConfigState(stateB)
-      throw new Error('Profile UI resolution is unavailable')
+    auth.saveRuntimeConfig.mockImplementation(async config => {
+      const state = await nativeService.saveRuntimeConfig(config)
+      handle.setRuntimeConfigState(state)
+      return state
     })
 
     const app = renderAppController()
     await waitFor(() =>
-      expect(app.result.current.runtimeConfigState?.activeOptionId).toBe('profile-a')
+      expect(app.result.current.runtimeConfigState?.activeOptionId).toBe(native.optionA.id)
     )
     await act(async () =>
       app.result.current.handleSaveRuntimeConfig({
-        externalRestApiBaseUrl: 'https://api.b.example.test',
-        rpcProxyBaseUrl: 'https://rpc.b.example.test',
+        externalRestApiBaseUrl: native.restB,
+        rpcProxyBaseUrl: native.optionB.rpcProxyBaseUrl,
         appName: 'Environment B',
       })
     )
 
+    expect(discovery).toHaveBeenCalledExactlyOnceWith(native.restB, 10_000)
     await waitFor(() =>
-      expect(app.result.current.runtimeConfigState?.activeOptionId).toBe('profile-b')
+      expect(app.result.current.runtimeConfigState?.activeOptionId).toBe(native.optionB.id)
     )
     expect(app.result.current.runtimeConfigState?.currentConfig).toMatchObject({
-      externalRestApiBaseUrl: 'https://api.b.example.test',
-      rpcProxyBaseUrl: 'https://rpc.b.example.test',
+      externalRestApiBaseUrl: native.restB,
+      rpcProxyBaseUrl: native.optionB.rpcProxyBaseUrl,
     })
+    expect(native.runtimeConfig.captureProfileOriginBinding()).not.toHaveProperty(
+      'profileUiBaseUrl'
+    )
     app.unmount()
   })
 })
