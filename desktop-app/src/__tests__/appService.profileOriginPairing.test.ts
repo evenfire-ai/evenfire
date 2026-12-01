@@ -60,7 +60,7 @@ describe('AppService active Profile origin pairing', () => {
     const service = harness.service as LinkService
     await useRealAppServiceLocation(service)
 
-    expect(harness.runtimeConfig.getActiveDeploymentProfileUiBaseUrl()).toBe(
+    expect(harness.runtimeConfig.getActiveDeploymentProfileUiBaseUrl(null)).toBe(
       'https://profile.dev.example.test'
     )
     authenticate(service, 'development')

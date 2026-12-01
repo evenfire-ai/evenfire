@@ -240,8 +240,15 @@ function sameProfileUiPairingRestEndpoint(left: string, right: string): boolean 
   }
 }
 
-/** Resolve the Profile origin paired with the currently active Desktop deployment. */
-export function getActiveDeploymentProfileUiBaseUrl(): string {
+/**
+ * Resolve the Profile origin for shareable links of the active Desktop deployment: an explicit
+ * PROFILE_UI_BASE_URL paired with the active REST, then the origin the active REST published, then
+ * the host heuristic. The published origin is passed in by the caller, so this module does not
+ * depend on the store that keeps it.
+ */
+export function getActiveDeploymentProfileUiBaseUrl(
+  discoveredProfileUiOrigin: string | null
+): string {
   const externalRestApiBaseUrl = config.externalRestApiBaseUrl
   const profileUiBaseUrl = profileUiBaseUrlFromExternalRestApi(externalRestApiBaseUrl)
   const explicitPairMatches =
@@ -269,6 +276,7 @@ export function getActiveDeploymentProfileUiBaseUrl(): string {
     return explicitProfileUiBaseUrl
   }
 
+  if (discoveredProfileUiOrigin) return discoveredProfileUiOrigin
   if (profileUiBaseUrl) return profileUiBaseUrl
 
   throw new Error('Cannot resolve a shareable Profile UI link for the active desktop deployment')
@@ -980,6 +988,20 @@ export function getDesktopRuntimeConfigState(): DesktopRuntimeConfigState {
     storagePath: explicitRuntimeConfigPath() || runtimeConfigDirectoryPath(),
     options,
   }
+}
+
+/**
+ * Every REST an environment of this app can point at: saved profiles, Localhost, the env-var
+ * environment and the active one. Side data keyed by REST may be pruned to this set.
+ */
+export function getKnownDesktopRestEndpoints(): string[] {
+  hydrateDesktopRuntimeConfig()
+  const rests = buildRuntimeConfigOptions(storedProfiles, localhostRuntimeConfig, true).map(
+    option => option.externalRestApiBaseUrl
+  )
+  if (envRuntimeConfigured) rests.push(envRuntimeConfig.externalRestApiBaseUrl)
+  if (desktopRuntimeConfigured) rests.push(config.externalRestApiBaseUrl)
+  return rests
 }
 
 export async function selectDesktopRuntimeConfigOption(optionId: string): Promise<void> {

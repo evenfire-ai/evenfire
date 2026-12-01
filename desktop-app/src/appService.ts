@@ -12,6 +12,7 @@ import {
   getActiveLegacyEnvKeys,
   getActiveRuntimeConfigOptionId,
   getDesktopRuntimeConfigState,
+  getKnownDesktopRestEndpoints,
   hydrateDesktopRuntimeConfig,
   isDesktopRuntimeConfigured,
   resolveEnvKey,
@@ -48,6 +49,11 @@ import { ApiError, requestJson, withTimeout } from './httpClient.js'
 import { MemberRegistrationServiceClient } from './memberRegistrationServiceClient.js'
 import { tryGetPluginSdkRuntime } from './pluginSdkRuntime.js'
 import { type PinnedPluginSurface, resolvePluginSurface } from './pluginSurfaceRegistry.js'
+import {
+  getDiscoveredProfileUiOrigin,
+  refreshProfileOrigin,
+  retainProfileOriginsForRestUrls,
+} from './profileOriginDiscovery.js'
 import { RpcProxyClient } from './rpcProxyClient.js'
 import { RpcTokenManager } from './rpcTokenManager.js'
 import {
@@ -145,7 +151,7 @@ function normalizeExplicitProfileUiBaseUrl(rawValue: string): string | null {
 
 function requireProfileUiBaseUrlForBrowserAction(): string {
   if (!config.desktopProfileUiBaseUrlExplicit) {
-    return config.desktopProfileUiBaseUrl
+    return getDiscoveredProfileUiOrigin() ?? config.desktopProfileUiBaseUrl
   }
   const explicitBaseUrl = normalizeExplicitProfileUiBaseUrl(config.desktopProfileUiBaseUrl)
   if (!explicitBaseUrl) {
@@ -1977,7 +1983,24 @@ export class AppService {
   }
 
   async initialize(): Promise<SessionState> {
+    hydrateDesktopRuntimeConfig()
+    this.refreshActiveProfileOrigin({ retain: true })
     return this.restoreSavedSession({ runLaunchMaintenance: true })
+  }
+
+  /**
+   * Asks the active REST, as it stands after the caller's commit, for its Profile UI origin. Not
+   * awaited: login and restore must not wait for it, and it never throws.
+   */
+  private refreshActiveProfileOrigin(options: { retain?: boolean } = {}): void {
+    try {
+      if (options.retain) retainProfileOriginsForRestUrls(getKnownDesktopRestEndpoints())
+    } catch (error) {
+      console.debug('[profile-origin] could not list known environments', {
+        reason: error instanceof Error ? error.name : 'unknown',
+      })
+    }
+    void refreshProfileOrigin(config.externalRestApiBaseUrl, { client: this.authClient })
   }
 
   private async runSandboxUiPartitionGcSafely(): Promise<void> {
@@ -2077,7 +2100,9 @@ export class AppService {
     return this.withNativeAuthEnvironmentCommit(async () => {
       this.assertSessionGeneration(expectedSessionGeneration)
       this.assertAuthEnvironmentBinding(binding)
-      return this.installAuthenticatedLogin(result, expectedSessionGeneration)
+      const session = await this.installAuthenticatedLogin(result, expectedSessionGeneration)
+      this.refreshActiveProfileOrigin()
+      return session
     })
   }
 
@@ -2252,6 +2277,7 @@ export class AppService {
           expectedSessionGeneration
         )
       }
+      this.refreshActiveProfileOrigin()
       return {
         runtimeConfigState: getDesktopRuntimeConfigState(),
         sessionGeneration: this.sessionGeneration,
@@ -2284,6 +2310,7 @@ export class AppService {
         await saveDesktopRuntimeConfig(next)
         this.discardRuntimeConfigDiscoveryOutsideCurrentBinding()
       } else await this.applyRuntimeEnvironmentChange(() => saveDesktopRuntimeConfig(next))
+      this.refreshActiveProfileOrigin()
     })
     await this.resolveRuntimeConfigIfNeeded().catch(() => undefined)
     return getDesktopRuntimeConfigState()
@@ -2295,6 +2322,7 @@ export class AppService {
       if (state.activeOptionId === String(optionId || '').trim())
         await this.applyRuntimeEnvironmentChange(() => deleteDesktopRuntimeConfigOption(optionId))
       else await deleteDesktopRuntimeConfigOption(optionId)
+      this.refreshActiveProfileOrigin({ retain: true })
       return getDesktopRuntimeConfigState()
     })
   }
@@ -2326,7 +2354,9 @@ export class AppService {
       return await this.withNativeAuthEnvironmentCommit(async () => {
         this.assertSessionGeneration(sessionGeneration)
         this.assertAuthEnvironmentBinding(binding)
-        return this.installAuthenticatedLogin(result, sessionGeneration)
+        const session = await this.installAuthenticatedLogin(result, sessionGeneration)
+        this.refreshActiveProfileOrigin()
+        return session
       })
     } finally {
       if (registered) {
@@ -2421,6 +2451,10 @@ export class AppService {
       }
       return explicitBaseUrl
     }
+    // The active server is the authority for its own Profile UI, so its answer goes before the
+    // invitation hub, and before the no-email exit so that no hub request is made at all.
+    const discoveredBaseUrl = getDiscoveredProfileUiOrigin()
+    if (discoveredBaseUrl) return discoveredBaseUrl
     const normalizedEmail = String(email || this.me?.email || '')
       .trim()
       .toLowerCase()
@@ -2488,6 +2522,7 @@ export class AppService {
         this.discardRuntimeConfigDiscoveryOutsideCurrentBinding()
         this.assertSessionGeneration(setupGeneration)
         this.sessionGeneration += 1
+        this.refreshActiveProfileOrigin()
         return this.sessionGeneration
       })
       const shouldResolve = await this.withNativeAuthEnvironmentCommit(
@@ -6294,7 +6329,7 @@ export class AppService {
       const { buildSandboxUiWebLink } = await import('./sandboxUiDeepLinks.js')
       const location = driver.getActiveSandboxUiLocation()
       if (!location) throw new Error('No app is currently open')
-      const profileUiBaseUrl = getActiveDeploymentProfileUiBaseUrl()
+      const profileUiBaseUrl = getActiveDeploymentProfileUiBaseUrl(getDiscoveredProfileUiOrigin())
       this.assertAuthEnvironmentBinding(environmentBinding)
       return {
         url: buildSandboxUiWebLink(profileUiBaseUrl, {
@@ -6314,7 +6349,7 @@ export class AppService {
         await import('@clerum/desktop-app-links')
       const canonicalUri = normalizeGfsResourceUri(uri)
       if (!canonicalUri) throw new Error('Cannot create a deep link for this resource')
-      const profileUiBaseUrl = getActiveDeploymentProfileUiBaseUrl()
+      const profileUiBaseUrl = getActiveDeploymentProfileUiBaseUrl(getDiscoveredProfileUiOrigin())
       this.assertAuthEnvironmentBinding(environmentBinding)
       return { url: buildGfsResourceWebLink(profileUiBaseUrl, canonicalUri) }
     })

@@ -76,10 +76,14 @@ describe('desktop runtime config', () => {
 
     runtime.config.externalRestApiBaseUrl = 'https://api.dev.evenfire.test'
     expect(runtime.config.desktopProfileUiBaseUrl).toBe('https://profile.prod.evenfire.test')
-    expect(runtime.getActiveDeploymentProfileUiBaseUrl()).toBe('https://profile.dev.evenfire.test')
+    expect(runtime.getActiveDeploymentProfileUiBaseUrl(null)).toBe(
+      'https://profile.dev.evenfire.test'
+    )
 
     runtime.config.externalRestApiBaseUrl = 'https://api.prod.evenfire.test'
-    expect(runtime.getActiveDeploymentProfileUiBaseUrl()).toBe('https://profile.prod.evenfire.test')
+    expect(runtime.getActiveDeploymentProfileUiBaseUrl(null)).toBe(
+      'https://profile.prod.evenfire.test'
+    )
   })
 
   it('uses the explicit Profile origin for its matching custom REST binding', async () => {
@@ -97,7 +101,7 @@ describe('desktop runtime config', () => {
     }))
     const runtime = await import('../config.js')
 
-    expect(runtime.getActiveDeploymentProfileUiBaseUrl()).toBe(
+    expect(runtime.getActiveDeploymentProfileUiBaseUrl(null)).toBe(
       'https://profile.customer.example.test:9444'
     )
   })
@@ -117,7 +121,7 @@ describe('desktop runtime config', () => {
     const runtime = await import('../config.js')
     runtime.config.externalRestApiBaseUrl = 'https://active-customer.example'
 
-    expect(() => runtime.getActiveDeploymentProfileUiBaseUrl()).toThrow(
+    expect(() => runtime.getActiveDeploymentProfileUiBaseUrl(null)).toThrow(
       'Cannot resolve a shareable Profile UI link for the active desktop deployment'
     )
   })
@@ -203,7 +207,7 @@ describe('desktop runtime config', () => {
       app: 'https://127.0.0.1:27101/open/apps/sandbox-recipes/task-board?path=%2Ftasks%2F42',
       gfs: 'https://127.0.0.1:27101/open/files?uri=' + encodeURIComponent(resourceUri),
     })
-    expect(runtime.getActiveDeploymentProfileUiBaseUrl()).toBe('https://127.0.0.1:27101')
+    expect(runtime.getActiveDeploymentProfileUiBaseUrl(null)).toBe('https://127.0.0.1:27101')
 
     for (const invalidOrigin of [
       'https://unrelated.example.test',
@@ -213,25 +217,25 @@ describe('desktop runtime config', () => {
       'http://127.0.0.1:27101#fragment',
     ]) {
       runtime.config.desktopProfileUiBaseUrl = invalidOrigin
-      expect(() => runtime.getActiveDeploymentProfileUiBaseUrl()).toThrow(
+      expect(() => runtime.getActiveDeploymentProfileUiBaseUrl(null)).toThrow(
         'Cannot resolve a shareable Profile UI link for the active desktop deployment'
       )
     }
 
     runtime.config.desktopProfileUiBaseUrl = 'http://127.0.0.1:27101'
     runtime.config.externalRestApiBaseUrl = 'http://localhost:27191'
-    expect(runtime.getActiveDeploymentProfileUiBaseUrl()).toBe('http://127.0.0.1:27101')
+    expect(runtime.getActiveDeploymentProfileUiBaseUrl(null)).toBe('http://127.0.0.1:27101')
     runtime.config.desktopProfileUiBaseUrl = 'https://127.0.0.1:27101'
     runtime.config.externalRestApiBaseUrl = 'http://[::1]:27191'
-    expect(runtime.getActiveDeploymentProfileUiBaseUrl()).toBe('https://127.0.0.1:27101')
+    expect(runtime.getActiveDeploymentProfileUiBaseUrl(null)).toBe('https://127.0.0.1:27101')
     runtime.config.externalRestApiBaseUrl = 'http://[::1]:27192'
-    expect(runtime.getActiveDeploymentProfileUiBaseUrl()).toBe('http://[::1]:3001')
+    expect(runtime.getActiveDeploymentProfileUiBaseUrl(null)).toBe('http://[::1]:3001')
     runtime.config.externalRestApiBaseUrl = 'https://api.customer.example.test:8443/base'
-    expect(runtime.getActiveDeploymentProfileUiBaseUrl()).toBe(
+    expect(runtime.getActiveDeploymentProfileUiBaseUrl(null)).toBe(
       'https://profile.customer.example.test:8443'
     )
     runtime.config.externalRestApiBaseUrl = 'https://customer.example.test'
-    expect(() => runtime.getActiveDeploymentProfileUiBaseUrl()).toThrow(
+    expect(() => runtime.getActiveDeploymentProfileUiBaseUrl(null)).toThrow(
       'Cannot resolve a shareable Profile UI link for the active desktop deployment'
     )
   })
