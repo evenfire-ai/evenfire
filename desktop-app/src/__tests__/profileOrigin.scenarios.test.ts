@@ -329,6 +329,44 @@ describe('discovered Profile UI origin: what a response may change (ESC-5, ESC-9
     }
   })
 
+  it('ESC-5d: a body over 64 KB from a real server changes nothing; one under it is used', async () => {
+    vi.unstubAllGlobals()
+    const firstOrigin = `http://${LOOPBACK_HOST}:4997`
+    const bigOrigin = `http://${LOOPBACK_HOST}:4998`
+    const limit = 64 * 1024
+    let answer: { origin: string; bodyBytes: number } = { origin: firstOrigin, bodyBytes: 0 }
+    const server = await startServer((_req, res, rest) => {
+      const body = desktopEnvironmentBody(rest, answer.origin)
+      const bare = JSON.stringify({ ...body, padding: '' })
+      const padding = 'x'.repeat(Math.max(0, answer.bodyBytes - Buffer.byteLength(bare)))
+      const json = Buffer.from(JSON.stringify({ ...body, padding }))
+      // Chunked, without content-length: the cap cannot lean on a declared size.
+      res.writeHead(200, { 'content-type': 'application/json' })
+      for (let offset = 0; offset < json.length; offset += 8 * 1024) {
+        res.write(json.subarray(offset, offset + 8 * 1024))
+      }
+      res.end()
+    })
+    try {
+      await useProfile(server.rest)
+      await refresh(server.rest)
+      expect(modules.discovery.getDiscoveredProfileUiOrigin()).toBe(firstOrigin)
+      const stored = fs.readFileSync(storeFile(), 'utf8')
+
+      answer = { origin: bigOrigin, bodyBytes: limit + 1 }
+      await refresh(server.rest)
+      expect(modules.discovery.getDiscoveredProfileUiOrigin()).toBe(firstOrigin)
+      expect(fs.readFileSync(storeFile(), 'utf8')).toBe(stored)
+
+      answer = { origin: bigOrigin, bodyBytes: limit - 1024 }
+      await refresh(server.rest)
+      expect(modules.discovery.getDiscoveredProfileUiOrigin()).toBe(bigOrigin)
+      expect(server.requests).toHaveLength(3)
+    } finally {
+      await server.close()
+    }
+  })
+
   it('ESC-5b: a body that names another REST changes nothing', async () => {
     await useProfile(REST_A)
     handler = async () => jsonResponse(desktopEnvironmentBody(REST_B, ORIGIN_B))

@@ -31,6 +31,33 @@ function url(path: string): string {
   return `${config.externalRestApiBaseUrl.replace(/\/+$/, '')}${path}`
 }
 
+/** Ceiling for the `/desktop/environment` body: a few hundred bytes of JSON in practice. */
+export const DESKTOP_ENVIRONMENT_MAX_BODY_BYTES = 64 * 1024
+
+/**
+ * Reads a body as UTF-8, failing once it passes `maxBytes`. It counts the bytes as they stream in
+ * instead of trusting `content-length`, which a chunked response leaves out.
+ */
+async function readTextWithinLimit(response: Response, maxBytes: number): Promise<string> {
+  if (!response.body) return ''
+  const reader = response.body.getReader()
+  const chunks: Uint8Array[] = []
+  let total = 0
+  for (;;) {
+    const { done, value } = await reader.read()
+    if (done) break
+    total += value.byteLength
+    if (total > maxBytes) {
+      await reader.cancel().catch(() => undefined)
+      const error = new Error(`response body exceeds ${maxBytes} bytes`)
+      error.name = 'ResponseTooLargeError'
+      throw error
+    }
+    chunks.push(value)
+  }
+  return Buffer.concat(chunks).toString('utf8')
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value && typeof value === 'object' && !Array.isArray(value))
 }
@@ -330,7 +357,8 @@ export class AuthClient {
    * Reads `/desktop/environment` from an explicit REST base instead of the active one, so a caller
    * can attribute the answer to the REST it asked. Redirects are refused, because the body must come
    * from that REST. The timeout signal also bounds reading the body: a server that sends headers and
-   * then stalls cannot hold the request past it.
+   * then stalls cannot hold the request past it. The body is capped at
+   * `DESKTOP_ENVIRONMENT_MAX_BODY_BYTES`, because the caller has no session with that REST yet.
    */
   async getDesktopEnvironmentAt(
     restBaseUrl: string,
@@ -343,7 +371,7 @@ export class AuthClient {
       redirect: 'error',
       signal,
     })
-    const raw = await response.text()
+    const raw = await readTextWithinLimit(response, DESKTOP_ENVIRONMENT_MAX_BODY_BYTES)
     if (!response.ok) {
       throw new ApiError(`desktop environment returned ${response.status}`, response.status, '')
     }
