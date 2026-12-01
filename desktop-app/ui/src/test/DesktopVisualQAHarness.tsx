@@ -1,8 +1,10 @@
 import { useState } from 'react'
-import { RightOutlined } from '@ant-design/icons'
 import { AuthContext } from '@contexts/AuthContext'
 import type { AuthContextValue } from '@contexts/AuthContext'
 import { ChatListProvider } from '@contexts/ChatListContext'
+import { NavigationContext } from '@contexts/NavigationContext'
+import type { NavigationContextValue } from '@contexts/NavigationContext'
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import {
   Badge,
   Button,
@@ -18,16 +20,82 @@ import { createRoot } from 'react-dom/client'
 import { ChatDrawer } from '@components/ChatDrawer'
 import { ChatSwitcher } from '@components/ChatSwitcher'
 import { CompactNavigationToggle } from '@components/CompactNavigationToggle'
+import { GfsResourceMenu } from '@components/GfsResourceMenu'
 import { RightRailShell } from '@components/RightRailShell'
 import { RuntimeConfigDock } from '@components/RuntimeConfigDock'
+import { IconChevronRight, IconConnectors, IconWorkflows } from '@components/SidebarNav/icons'
 import { AgentTitleSelector } from '@components/agents/AgentTitleSelector'
+import { ApprovalModePicker } from '@components/agents/ApprovalModePicker'
 import { ChatStateBadge } from '@components/agents/ChatStateBadge'
 import { ModelSelector } from '@components/agents/ModelSelector'
+import { desktopQueryKeys } from '@hooks/domain/queryKeys'
 import { createWorkspaceTabsState, newChatTab, openChatTab } from '@lib/workspaceTabs'
+import { McpServersPage } from '@pages/McpServersPage'
 import { WorkflowActionsGroup } from '@pages/WorkflowsPage'
 import '@styles/tokens.css'
+import type { RpcConnectorsResult } from '../../../src/types'
 import '../styles.css'
 import type { WorkflowSummary } from '../workflows.types'
+
+const qaUnavailableConnectors: RpcConnectorsResult = {
+  userId: 'qa-user',
+  agents: [
+    {
+      name: 'qa-agent',
+      contextRef: null,
+      connectors: [
+        { name: 'filesystem', authKind: 'static', status: 'no_oauth' },
+        { name: 'catalog', status: 'no_oauth' },
+      ],
+    },
+  ],
+}
+
+const qaMixedConnectors: RpcConnectorsResult = {
+  userId: 'qa-user',
+  agents: [
+    {
+      name: 'qa-agent',
+      contextRef: 'qa-context',
+      connectors: [
+        {
+          name: 'requires-setup',
+          authKind: 'oauth-user',
+          grantScope: 'user',
+          status: 'requires_setup',
+        },
+        { name: 'filesystem', authKind: 'static', status: 'no_oauth' },
+      ],
+    },
+  ],
+}
+
+const qaNavigationValue = {
+  navItem: 'connectors',
+  selectedAgent: null,
+  selectedAgentRoute: 'mcp-servers',
+  handleNavSelect: () => undefined,
+  handleOpenAgentWorkspace: () => undefined,
+  handleSelectChatAgent: () => undefined,
+  handleBackToAgents: () => undefined,
+} as unknown as NavigationContextValue
+
+function ConnectorPageProbe({ result, testId }: { result: RpcConnectorsResult; testId: string }) {
+  const [queryClient] = useState(() => {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    client.setQueryData(desktopQueryKeys.connectors, result)
+    return client
+  })
+  return (
+    <NavigationContext.Provider value={qaNavigationValue}>
+      <QueryClientProvider client={queryClient}>
+        <div data-testid={testId}>
+          <McpServersPage />
+        </div>
+      </QueryClientProvider>
+    </NavigationContext.Provider>
+  )
+}
 
 const chats = newChatTab(
   openChatTab(
@@ -113,7 +181,10 @@ const qaAuthValue = {
 
 export function DesktopVisualQAHarness() {
   const dark = new URLSearchParams(location.search).get('theme') === 'dark'
-  const [activeTabId, setActiveTabId] = useState<string | null>('one')
+  const [activeTabId, setActiveTabId] = useState<string | null>(() => {
+    qaModelState.sessionModel = 'claude-haiku-4-5'
+    return 'one'
+  })
   const [notificationOpen, setNotificationOpen] = useState(false)
 
   document.documentElement.dataset.theme = dark ? 'dark' : 'light'
@@ -131,6 +202,8 @@ export function DesktopVisualQAHarness() {
         .desktop-qa-menu-probe { position: absolute; left: 20px; top: 260px; z-index: 10; }
         .desktop-qa-submenu-probe { position: fixed; left: 200px; top: 110px; z-index: 1300; }
         .desktop-qa-workflows-probe { position: absolute; left: 12px; top: 80px; width: min(720px, calc(100vw - 24px)); }
+        .desktop-qa-gfs-reference { position: absolute; left: 270px; top: 260px; z-index: 20; }
+        .desktop-qa-connectors-probes { position: absolute; left: 12px; top: 900px; width: min(320px, calc(100vw - 24px)); overflow: hidden; display: grid; gap: 16px; }
       `}</style>
       <AuthContext.Provider value={qaAuthValue}>
         <ChatListProvider
@@ -241,11 +314,21 @@ export function DesktopVisualQAHarness() {
                 type="default"
               />
               <Menu className="composer-reference-menu-panel" selectable={false} mode="vertical">
-                <Menu.Item key="plugins" icon={<span aria-hidden="true">⌘</span>}>
-                  Plugins <RightOutlined className="composer-reference-menu-chevron" />
+                <Menu.Item key="plugins" icon={<IconWorkflows />}>
+                  <span className="da-gfs-resource-menu__action-label composer-reference-menu-label">
+                    Plugins
+                  </span>
+                  <span className="da-gfs-resource-menu__action-trailing composer-reference-menu-chevron">
+                    <IconChevronRight />
+                  </span>
                 </Menu.Item>
-                <Menu.Item key="connectors" icon={<span aria-hidden="true">⌕</span>}>
-                  Connectors <RightOutlined className="composer-reference-menu-chevron" />
+                <Menu.Item key="connectors" icon={<IconConnectors />}>
+                  <span className="da-gfs-resource-menu__action-label composer-reference-menu-label">
+                    Connectors
+                  </span>
+                  <span className="da-gfs-resource-menu__action-trailing composer-reference-menu-chevron">
+                    <IconChevronRight />
+                  </span>
                 </Menu.Item>
                 <Menu.Item key="upload" icon={<span aria-hidden="true">↑</span>}>
                   Upload Files
@@ -257,6 +340,13 @@ export function DesktopVisualQAHarness() {
                 <Menu.Item key="long-plugin">Long integration plugin option</Menu.Item>
                 <Menu.Item key="second-plugin">Another plugin option</Menu.Item>
               </Menu>
+            </div>
+            <div className="desktop-qa-gfs-reference">
+              <GfsResourceMenu
+                resourceName="QA reference file"
+                onManage={() => undefined}
+                onCopyLink={() => undefined}
+              />
             </div>
             <div className="desktop-qa-sidebar">
               <div className="nav-file-explorer">
@@ -380,6 +470,7 @@ export function DesktopVisualQAHarness() {
                                 </div>
                                 <div className="composer-actions-right">
                                   <ModelSelector agentRef="alpha" chatId="chat-1" placement="up" />
+                                  <ApprovalModePicker agentRef="alpha" chatId="chat-1" />
                                   <Button
                                     className="composer-send-button"
                                     type="primary"
@@ -405,6 +496,13 @@ export function DesktopVisualQAHarness() {
               />
             </div>
             <output data-testid="selected-conversation">{activeTabId ?? 'new chat'}</output>
+            <div className="desktop-qa-connectors-probes">
+              <ConnectorPageProbe
+                result={qaUnavailableConnectors}
+                testId="connectors-all-unavailable"
+              />
+              <ConnectorPageProbe result={qaMixedConnectors} testId="connectors-mixed" />
+            </div>
           </div>
         </ChatListProvider>
       </AuthContext.Provider>

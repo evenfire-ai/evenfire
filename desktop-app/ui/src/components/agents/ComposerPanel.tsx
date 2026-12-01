@@ -1,6 +1,5 @@
 import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
-import { RightOutlined } from '@ant-design/icons'
 import { useAgentChatActionsContext } from '@contexts/AgentChatActionsContext'
 import { useChatComposerStateContext } from '@contexts/ChatComposerStateContext'
 import { useMcpRuntimeContext } from '@contexts/McpRuntimeContext'
@@ -15,6 +14,7 @@ import { Button, IconButton } from '@components/Common'
 import { GfsFileIcon } from '@components/GfsFileIcon'
 import {
   IconAttachFile,
+  IconChevronRight,
   IconClose,
   IconConnectors,
   IconContexts,
@@ -1065,8 +1065,15 @@ export function ComposerPanel({ inline = false, agentSelector }: ComposerPanelPr
                       openComposerSubmenu('plugins')
                     }}
                   >
-                    <span className="composer-reference-menu-label">Plugins</span>
-                    <RightOutlined className="composer-reference-menu-chevron" aria-hidden="true" />
+                    <span className="da-gfs-resource-menu__action-label composer-reference-menu-label">
+                      Plugins
+                    </span>
+                    <span
+                      className="da-gfs-resource-menu__action-trailing composer-reference-menu-chevron"
+                      aria-hidden="true"
+                    >
+                      <IconChevronRight />
+                    </span>
                   </Menu.Item>
                   <Menu.Item
                     key="connectors"
@@ -1082,8 +1089,15 @@ export function ComposerPanel({ inline = false, agentSelector }: ComposerPanelPr
                       openComposerSubmenu('connectors')
                     }}
                   >
-                    <span className="composer-reference-menu-label">Connectors</span>
-                    <RightOutlined className="composer-reference-menu-chevron" aria-hidden="true" />
+                    <span className="da-gfs-resource-menu__action-label composer-reference-menu-label">
+                      Connectors
+                    </span>
+                    <span
+                      className="da-gfs-resource-menu__action-trailing composer-reference-menu-chevron"
+                      aria-hidden="true"
+                    >
+                      <IconChevronRight />
+                    </span>
                   </Menu.Item>
                   {SHOW_AGENT_FILES_UI ? (
                     <Menu.Item
@@ -1113,12 +1127,16 @@ export function ComposerPanel({ inline = false, agentSelector }: ComposerPanelPr
                         } else closeComposerSubmenu()
                       }}
                     >
-                      <span className="composer-reference-menu-label">Agent Files</span>
+                      <span className="da-gfs-resource-menu__action-label composer-reference-menu-label">
+                        Agent Files
+                      </span>
                       {agentFilesDisabled ? (
-                        <RightOutlined
-                          className="composer-reference-menu-chevron"
+                        <span
+                          className="da-gfs-resource-menu__action-trailing composer-reference-menu-chevron"
                           aria-hidden="true"
-                        />
+                        >
+                          <IconChevronRight />
+                        </span>
                       ) : null}
                     </Menu.Item>
                   ) : null}
