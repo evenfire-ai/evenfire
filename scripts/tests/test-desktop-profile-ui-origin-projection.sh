@@ -755,7 +755,7 @@ YAML
       exit 1
     fi
   done
-  echo "PASS invalid $case_name rejected by External REST: $expected_error"
+  echo "PASS invalid $case_name rejected by the Ruby projection validator: $expected_error"
 }
 
 # A valid HTTPS IP origin is projected as the same canonical operator value

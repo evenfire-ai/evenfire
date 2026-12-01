@@ -2,7 +2,6 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 
 const originalProfileUrl = process.env.CONTROL_API_DESKTOP_PROFILE_UI_BASE_URL
 const originalExternalRestUrl = process.env.CONTROL_API_DESKTOP_EXTERNAL_REST_API_BASE_URL
-const originalAlias = process.env.DESKTOP_PROFILE_UI_PUBLIC_BASE_URL
 
 afterEach(() => {
   vi.doUnmock('../src/memberRegistrationServiceClient.js')
@@ -12,8 +11,6 @@ afterEach(() => {
   if (originalExternalRestUrl === undefined)
     delete process.env.CONTROL_API_DESKTOP_EXTERNAL_REST_API_BASE_URL
   else process.env.CONTROL_API_DESKTOP_EXTERNAL_REST_API_BASE_URL = originalExternalRestUrl
-  if (originalAlias === undefined) delete process.env.DESKTOP_PROFILE_UI_PUBLIC_BASE_URL
-  else process.env.DESKTOP_PROFILE_UI_PUBLIC_BASE_URL = originalAlias
 })
 
 describe('canonical Profile UI origin invitation consumer', () => {
@@ -21,8 +18,6 @@ describe('canonical Profile UI origin invitation consumer', () => {
     const canonicalOrigin = 'https://profile.legacy.example.test'
     process.env.CONTROL_API_DESKTOP_PROFILE_UI_BASE_URL = canonicalOrigin
     process.env.CONTROL_API_DESKTOP_EXTERNAL_REST_API_BASE_URL = 'https://api.example.test'
-    // This is the inherited feature-variable value from the pre-correction base.
-    process.env.DESKTOP_PROFILE_UI_PUBLIC_BASE_URL = 'http://127.0.0.1:3001'
 
     const request = vi.fn().mockResolvedValue({ sent: true, registered: true })
     vi.doMock('../src/memberRegistrationServiceClient.js', () => ({
