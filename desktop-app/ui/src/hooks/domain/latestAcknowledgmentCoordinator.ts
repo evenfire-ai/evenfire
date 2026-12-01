@@ -596,7 +596,16 @@ export function useLatestAcknowledgmentCoordinator({
             ),
           { agentRef, chatId },
           [...window.acknowledgments.values()]
-            .filter(acknowledgment => acknowledgment.issueOrder < order)
+            .filter(
+              acknowledgment =>
+                acknowledgment.issueOrder < order &&
+                acknowledgment.key === key &&
+                acknowledgment.ownerScope === window.ownerScope &&
+                acknowledgment.ownerGeneration === window.ownerGeneration &&
+                acknowledgment.hostEpoch === window.hostEpochByAgent.get(agentRef) &&
+                acknowledgment.agentRef === agentRef &&
+                acknowledgment.chatId === chatId
+            )
             .map(acknowledgment => acknowledgment.id)
         )
       }
