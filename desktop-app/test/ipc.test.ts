@@ -129,13 +129,6 @@ describe('ipc host status stream handlers', () => {
     deleteRuntimeConfig: vi.fn(),
     googleLogin: vi.fn(),
     openProfileSettings: vi.fn(),
-    getProfileUiDispatchBinding: vi.fn(() => ({
-      sessionGeneration: 7,
-      profileId: 'profile-a',
-      profileIncarnation: 'incarnation-a',
-      restBaseUrl: 'https://api.example.test',
-    })),
-    isProfileUiDispatchBindingCurrent: vi.fn(() => true),
     logout: vi.fn(),
     listTeams: vi.fn(),
     listTeamMembers: vi.fn(),

@@ -136,7 +136,6 @@ const harness = vi.hoisted(() => {
     windows: [] as Array<Record<string, any>>,
     readyResolver: null as null | (() => void),
     initialize: vi.fn().mockResolvedValue(undefined),
-    beginShutdown: vi.fn(),
     logout: vi.fn(async () => 7),
     nativeSet: vi.fn(),
     nativeGet: vi.fn(),
@@ -249,7 +248,6 @@ vi.mock('../appService.js', () => ({
       harness.sessionCleared = options?.onSessionCleared ?? null
     }
     initialize = harness.initialize
-    beginShutdown = harness.beginShutdown
     logout = harness.logout
     getSessionGeneration = () => harness.sessionGeneration
   },
@@ -317,7 +315,6 @@ describe('macOS Quit drain', () => {
     harness.windows.length = 0
     harness.readyResolver = null
     harness.initialize.mockReset().mockResolvedValue(undefined)
-    harness.beginShutdown.mockReset()
     harness.nativeSet.mockReset().mockResolvedValue(undefined)
     harness.nativeGet.mockReset().mockResolvedValue(null)
     harness.nativeDelete.mockReset().mockResolvedValue(true)
@@ -353,7 +350,6 @@ describe('macOS Quit drain', () => {
       harness.windows.length = 0
       harness.readyResolver = null
       harness.initialize.mockReset().mockResolvedValue(undefined)
-      harness.beginShutdown.mockReset()
       harness.logout.mockReset().mockResolvedValue(7)
       harness.nativeSet.mockReset().mockResolvedValue(undefined)
       harness.nativeGet.mockReset().mockResolvedValue(null)
@@ -629,10 +625,8 @@ describe('macOS Quit drain', () => {
     const { AppService } =
       await vi.importActual<typeof import('../appService.js')>('../appService.js')
     const service = new AppService() as unknown as {
-      beginShutdown(): void
       withNativeAuthEnvironmentCommit<T>(operation: () => Promise<T>): Promise<T>
     }
-    harness.beginShutdown.mockImplementation(() => service.beginShutdown())
 
     const { TokenStore } = await import('../tokenStore.ts')
     const firstNativeWrite = deferred<void>()
@@ -711,10 +705,8 @@ describe('macOS Quit drain', () => {
     const { AppService } =
       await vi.importActual<typeof import('../appService.js')>('../appService.js')
     const service = new AppService() as unknown as {
-      beginShutdown(): void
       withNativeAuthEnvironmentCommit<T>(operation: () => Promise<T>): Promise<T>
     }
-    harness.beginShutdown.mockImplementation(() => service.beginShutdown())
     const { TokenStore } = await import('../tokenStore.ts')
     const activeStarted = deferred<void>()
     const releaseActive = deferred<void>()
@@ -798,10 +790,8 @@ describe('macOS Quit drain', () => {
     const { AppService } =
       await vi.importActual<typeof import('../appService.js')>('../appService.js')
     const service = new AppService({ tokenStore: isolatedStore }) as unknown as {
-      beginShutdown(): void
       withNativeAuthEnvironmentCommit<T>(operation: () => Promise<T>): Promise<T>
     }
-    harness.beginShutdown.mockImplementation(() => service.beginShutdown())
     const recordKey = 'isolated-aaaaaaaaaaaa'
     try {
       const beforeQuit = harness.appListeners.get('before-quit')
