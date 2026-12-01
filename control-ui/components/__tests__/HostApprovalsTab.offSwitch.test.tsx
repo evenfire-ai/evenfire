@@ -159,6 +159,8 @@ const failedFor = (agent: string, message: string, command: string) =>
 // is the error, ending in its full stop.
 const mayHaveSavedText = (sentence: string) =>
   `Manual may have been saved. Reload to check. ${sentence}`
+const mayHaveSavedFor = (agent: string, message: string, command: string) =>
+  `Manual may have been saved for agent ${agent}. Reload to check. ${message}. To set Manual by hand, run: ${command}`
 
 // ── Helpers ─────────────────────────────────────────────────────────────────
 
@@ -944,6 +946,52 @@ describe('HostApprovalsTab — Set to Manual now', () => {
         tab.unmount()
       }
     )
+
+    it('after the tab was left, the root toast names the agent, says Manual may have been saved, and carries the fallback for 30 s', async () => {
+      const fake = tabFake({ modeCeiling: 'auto' })
+      const tab = renderApprovalsTab({ fake, host: 'foo' })
+      await approvalSettingsDriver()
+      const firstPut = fake.hold({ method: 'PUT', path: FOO })
+      const secondPut = fake.hold({ method: 'PUT', path: FOO, nth: 2 })
+      await clickSetToManual()
+      await act(async () => {
+        await firstPut.arrived
+      })
+      // Not applied yet, and never answered: its 8 s timer ends it.
+      firstPut.hang()
+      await runNextSwitchTimer(fake)
+      // The backoff, then a fresh read that answers, then the second PUT.
+      await runNextSwitchTimer(fake)
+      await act(async () => {
+        await secondPut.arrived
+      })
+      // What the root toast was asked to show, with its options.
+      const emitted: Array<[string, unknown]> = []
+      const unsubscribe = subscribeRootToast((message, options) => {
+        emitted.push([message, options])
+      })
+
+      try {
+        tab.leave()
+        await act(async () => {
+          secondPut.respondWith(PUT_403.status, PUT_403.body)
+        })
+        await waitFor(() => expect(tab.toasts('error')).toHaveLength(1))
+        await settle()
+      } finally {
+        unsubscribe()
+      }
+      const text = mayHaveSavedFor('foo', clientMessage(PUT_403), fallback('mcp-host', 'foo'))
+      expect(tab.toasts('error')).toEqual([text])
+      expect(emitted).toEqual([[text, { tone: 'error', durationMs: 30_000 }]])
+      // What the toast allows for: control-api still holds the first PUT,
+      // and its version is still the stored one.
+      firstPut.applyNow()
+      await waitFor(() =>
+        expect(fake.stored('foo').spec.approval).toEqual({ modeCeiling: 'manual' })
+      )
+      tab.unmount()
+    })
   })
 
   describe('every tab that shows the agent (R19) and continuations (C18)', () => {
