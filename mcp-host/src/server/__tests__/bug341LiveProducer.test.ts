@@ -69,7 +69,8 @@ it('generates a catalog from actual session producer', async () => {
   await manager.completeTurn(other, 'other reply')
   const idle = await handleSessionMessages('user-1', 'agent-x', 'chat-b', {})
   const producerPayload = { ...byAgent, history, empty, live, idle }
-  expect(normalizeTimestamps(producerPayload)).toEqual(producerFixture)
+  const normalizedPayload = normalizeTimestamps(producerPayload)
+  expect(normalizedPayload).toEqual(producerFixture)
   const outputPath = process.env.BUG341_PRODUCER_OUTPUT
-  if (outputPath) writeFileSync(outputPath, JSON.stringify(producerPayload))
+  if (outputPath) writeFileSync(outputPath, JSON.stringify(normalizedPayload))
 })
