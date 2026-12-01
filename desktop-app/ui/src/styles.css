@@ -5427,6 +5427,12 @@ body.sidebar-resizing {
   gap: var(--space-0-5);
 }
 
+.agent-title-selector-submenu .ant-btn {
+  justify-content: flex-start;
+  padding-inline: var(--space-2);
+  text-align: left;
+}
+
 .agent-title-selector-empty {
   color: var(--text-dim);
   font-size: var(--font-size-sm);
@@ -14489,10 +14495,16 @@ pre {
   padding-inline: var(--space-2);
   border-radius: calc(var(--radius-sm) - 2px);
   line-height: 32px;
+  font-size: var(--font-size-sm);
 }
 
 .composer-reference-menu-panel .ant-menu-title-content,
 .composer-reference-submenu .ant-menu-title-content {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  width: 100%;
+  flex: 1 1 auto;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -14517,9 +14529,12 @@ pre {
 }
 
 .composer-reference-menu-chevron {
-  margin-inline-start: auto;
   color: var(--text-dim);
-  font-size: var(--font-size-xs);
+}
+
+.composer-reference-menu-chevron svg {
+  width: 16px;
+  height: 16px;
 }
 
 /* Portaled to document.body and positioned by useFlyoutPosition with a fixed

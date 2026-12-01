@@ -181,6 +181,15 @@ describe('Desktop presentation geometry in Chromium', () => {
             menu: (() => {
               const element = document.querySelector<HTMLElement>('.composer-reference-menu-panel')!
               const bounds = element.getBoundingClientRect()
+              const firstRow = element.querySelector<HTMLElement>('.ant-menu-item')!
+              const title = firstRow.querySelector<HTMLElement>('.ant-menu-title-content')!
+              const label = firstRow.querySelector<HTMLElement>('.composer-reference-menu-label')!
+              const trailing = firstRow.querySelector<HTMLElement>(
+                '.composer-reference-menu-chevron'
+              )!
+              const rowBounds = firstRow.getBoundingClientRect()
+              const labelBounds = label.getBoundingClientRect()
+              const trailingBounds = trailing.getBoundingClientRect()
               return {
                 left: bounds.left,
                 right: bounds.right,
@@ -189,6 +198,11 @@ describe('Desktop presentation geometry in Chromium', () => {
                 clientWidth: element.clientWidth,
                 background: getComputedStyle(element).backgroundColor,
                 borderRightWidth: getComputedStyle(element).borderRightWidth,
+                titleDisplay: getComputedStyle(title).display,
+                labelRight: labelBounds.right,
+                trailingLeft: trailingBounds.left,
+                trailingRight: trailingBounds.right,
+                rowRight: rowBounds.right,
                 labels: [...element.querySelectorAll('.ant-menu-title-content')].map(
                   item => item.textContent
                 ),
@@ -279,6 +293,9 @@ describe('Desktop presentation geometry in Chromium', () => {
         expect.soft(geometry.menu.scrollWidth).toBeLessThanOrEqual(geometry.menu.clientWidth + 1)
         expect.soft(geometry.menu.borderRightWidth).toBe('0px')
         expect.soft(geometry.menu.background).not.toBe('rgba(0, 0, 0, 0)')
+        expect.soft(geometry.menu.titleDisplay).toBe('flex')
+        expect.soft(geometry.menu.trailingLeft).toBeGreaterThan(geometry.menu.labelRight)
+        expect.soft(geometry.menu.rowRight - geometry.menu.trailingRight).toBeLessThanOrEqual(8)
         expect.soft(geometry.plusButton.background).not.toBe('rgba(0, 0, 0, 0)')
         expect.soft(geometry.submenu.width).toBeGreaterThanOrEqual(200)
         expect.soft(geometry.submenu.labels).toContain('Long integration plugin option')
@@ -319,12 +336,85 @@ describe('Desktop presentation geometry in Chromium', () => {
             const parent = document
               .querySelector<HTMLElement>('.agent-title-selector-menu')!
               .getBoundingClientRect()
-            return { left: bounds.left, width: bounds.width, parentRight: parent.right }
+            const items = [...element.querySelectorAll<HTMLElement>('[role="menuitem"]')]
+            return {
+              left: bounds.left,
+              width: bounds.width,
+              parentRight: parent.right,
+              textAlignment: items.map(item => getComputedStyle(item).textAlign),
+              itemAlignment: items.map(item => getComputedStyle(item).justifyContent),
+              itemTextStarts: items.map(item => {
+                const range = document.createRange()
+                range.selectNodeContents(item)
+                return range.getBoundingClientRect().left
+              }),
+            }
           })
           expect.soft(headerSubmenuBounds.width).toBeLessThanOrEqual(200)
           expect
             .soft(headerSubmenuBounds.left)
             .toBeGreaterThanOrEqual(headerSubmenuBounds.parentRight)
+          expect.soft(headerSubmenuBounds.textAlignment.every(value => value === 'left')).toBe(true)
+          expect
+            .soft(headerSubmenuBounds.itemAlignment.every(value => value === 'flex-start'))
+            .toBe(true)
+          expect.soft(new Set(headerSubmenuBounds.itemTextStarts).size).toBe(1)
+          await page.keyboard.press('Escape')
+
+          await page.getByRole('button', { name: 'Options for QA reference file' }).click()
+          const referenceMenu = page.getByRole('menu', { name: 'Actions for QA reference file' })
+          await expect.poll(() => referenceMenu.isVisible()).toBe(true)
+          await referenceMenu.getByRole('menuitem', { name: 'Share' }).click()
+          const shareSubmenu = page.getByRole('menu', {
+            name: 'Share options for QA reference file',
+          })
+          await expect.poll(() => shareSubmenu.isVisible()).toBe(true)
+          const referenceRow = await shareSubmenu
+            .locator('.da-gfs-resource-menu__action')
+            .first()
+            .evaluate(element => {
+              const row = element.getBoundingClientRect()
+              const label = element
+                .querySelector<HTMLElement>('.da-gfs-resource-menu__action-label')!
+                .getBoundingClientRect()
+              return {
+                fontSize: getComputedStyle(element).fontSize,
+                height: row.height,
+                labelLeft: label.left,
+                rowLeft: row.left,
+                rowRight: row.right,
+                background: getComputedStyle(element.closest('.da-gfs-resource-menu__submenu')!)
+                  .backgroundColor,
+              }
+            })
+          const composerRow = await page
+            .locator('.composer-reference-menu-panel .ant-menu-item')
+            .first()
+            .evaluate(element => {
+              const row = element.getBoundingClientRect()
+              const label = element
+                .querySelector<HTMLElement>('.composer-reference-menu-label')!
+                .getBoundingClientRect()
+              const trailing = element
+                .querySelector<HTMLElement>('.composer-reference-menu-chevron')!
+                .getBoundingClientRect()
+              return {
+                fontSize: getComputedStyle(element).fontSize,
+                height: row.height,
+                labelLeft: label.left,
+                rowLeft: row.left,
+                rowRight: row.right,
+                trailingRight: trailing.right,
+                background: getComputedStyle(element.closest('.composer-reference-menu-panel')!)
+                  .backgroundColor,
+              }
+            })
+          expect.soft(composerRow.fontSize).toBe(referenceRow.fontSize)
+          expect.soft(composerRow.height).toBe(referenceRow.height)
+          expect.soft(composerRow.labelLeft - composerRow.rowLeft).toBeGreaterThanOrEqual(8)
+          expect.soft(composerRow.labelLeft - composerRow.rowLeft).toBeLessThanOrEqual(40)
+          expect.soft(composerRow.trailingRight).toBeGreaterThan(composerRow.rowRight - 10)
+          expect.soft(composerRow.background).toBe(referenceRow.background)
           await page.keyboard.press('Escape')
         }
 
@@ -399,9 +489,10 @@ describe('Desktop presentation geometry in Chromium', () => {
           .toBe(true)
         const environmentAlignment = await environmentButton.evaluate(element => {
           const button = element.getBoundingClientRect()
-          const text = element
-            .querySelector('.runtime-config-option-label, .ant-typography')!
-            .getBoundingClientRect()
+          const label = element.querySelector('.runtime-config-option-label, .ant-typography')!
+          const textRange = document.createRange()
+          textRange.selectNodeContents(label)
+          const text = textRange.getBoundingClientRect()
           const style = getComputedStyle(element)
           return {
             buttonLeft: button.left,
@@ -409,7 +500,9 @@ describe('Desktop presentation geometry in Chromium', () => {
             justifyContent: style.justifyContent,
           }
         })
-        expect.soft(environmentAlignment.textLeft).toBeGreaterThan(environmentAlignment.buttonLeft)
+        expect
+          .soft(environmentAlignment.textLeft)
+          .toBeGreaterThanOrEqual(environmentAlignment.buttonLeft)
         expect.soft(environmentAlignment.justifyContent).toBe('flex-start')
         await page.keyboard.press('Escape')
 
@@ -433,7 +526,9 @@ describe('Desktop presentation geometry in Chromium', () => {
         expect.soft(notificationSurface.boxShadow).toBe('none')
         await page.keyboard.press('Escape')
 
-        const modelSelector = page.locator('.chat-drawer .model-selector')
+        const modelSelector = page.locator(
+          '.chat-drawer .model-selector[data-testid="model-selector-up"]'
+        )
         const modelTrigger = modelSelector.getByRole('combobox', { name: /Model —/ })
         await modelTrigger.click()
         const modelDropdown = page.locator('.ant-select-dropdown:not(.ant-select-dropdown-hidden)')
@@ -446,24 +541,38 @@ describe('Desktop presentation geometry in Chromium', () => {
         await expect
           .poll(() => modelSelector.locator('.ant-select-content').textContent())
           .toContain('Opus 4.8')
-        await page.locator('.right-rail-shell').evaluate(element => {
-          element.style.setProperty('--rail-width', '280px')
+        await page.locator('.chat-drawer .ant-drawer-content-wrapper').evaluate(element => {
+          element.style.setProperty('width', '200px', 'important')
         })
         const composerControls = await page
           .locator('.chat-drawer .composer-input-actions')
           .evaluate(element => {
             const bounds = element.getBoundingClientRect()
+            const style = getComputedStyle(element)
             const send = element.querySelector<HTMLElement>('[aria-label="Send message"]')!
             const sendBounds = send.getBoundingClientRect()
             const model = element.querySelector<HTMLElement>('.model-selector-chip')!
+            const left = element.querySelector<HTMLElement>('.composer-reference-toolbar')!
+            const actionGroup = element.querySelector<HTMLElement>('.composer-actions-right')!
+            const leftBounds = left.getBoundingClientRect()
+            const actionBounds = actionGroup.getBoundingClientRect()
+            const modelBounds = model.getBoundingClientRect()
             return {
               left: bounds.left,
               right: bounds.right,
+              contentLeft: bounds.left + Number.parseFloat(style.paddingLeft),
+              contentRight: bounds.right - Number.parseFloat(style.paddingRight),
               scrollWidth: element.scrollWidth,
               clientWidth: element.clientWidth,
               sendLeft: sendBounds.left,
               sendRight: sendBounds.right,
               sendWidth: sendBounds.width,
+              leftLeft: leftBounds.left,
+              actionRight: actionBounds.right,
+              actionWidth: actionBounds.width,
+              modelTop: modelBounds.top,
+              sendTop: sendBounds.top,
+              groupPaddingRight: Number.parseFloat(getComputedStyle(actionGroup).paddingRight),
               modelFontSize: Number.parseFloat(getComputedStyle(model).fontSize),
             }
           })
@@ -474,6 +583,38 @@ describe('Desktop presentation geometry in Chromium', () => {
         expect.soft(composerControls.sendLeft).toBeGreaterThanOrEqual(composerControls.left)
         expect.soft(composerControls.sendRight).toBeLessThanOrEqual(composerControls.right + 1)
         expect.soft(composerControls.modelFontSize).toBeLessThanOrEqual(12)
+        expect.soft(composerControls.leftLeft - composerControls.contentLeft).toBeLessThanOrEqual(1)
+        expect.soft(composerControls.actionWidth).toBeGreaterThan(0)
+        expect
+          .soft(composerControls.contentRight - composerControls.actionRight)
+          .toBeLessThanOrEqual(1)
+        expect
+          .soft(composerControls.actionRight - composerControls.sendRight)
+          .toBeLessThanOrEqual(composerControls.groupPaddingRight + 1)
+        expect.soft(composerControls.sendTop).toBeGreaterThan(composerControls.modelTop)
+
+        const unavailableProbe = page.getByTestId('connectors-all-unavailable')
+        await unavailableProbe.scrollIntoViewIfNeeded()
+        await expect.poll(() => unavailableProbe.getByRole('table').isVisible()).toBe(true)
+        await expect
+          .poll(() => unavailableProbe.getByRole('columnheader', { name: 'Actions' }).count())
+          .toBe(0)
+        const unavailableRows = unavailableProbe.locator('tbody tr')
+        await expect.poll(() => unavailableRows.count()).toBe(2)
+        expect(
+          await unavailableRows.evaluateAll(rows =>
+            rows.every(row => row.querySelectorAll('td').length === 5)
+          )
+        ).toBe(true)
+
+        const mixedProbe = page.getByTestId('connectors-mixed')
+        await expect
+          .poll(() => mixedProbe.getByRole('columnheader', { name: 'Actions' }).isVisible())
+          .toBe(true)
+        await expect
+          .poll(() => mixedProbe.getByRole('button', { name: 'Authorize' }).isVisible())
+          .toBe(true)
+        await expect.poll(() => mixedProbe.locator('tbody tr').count()).toBe(2)
       })
     }
   )
