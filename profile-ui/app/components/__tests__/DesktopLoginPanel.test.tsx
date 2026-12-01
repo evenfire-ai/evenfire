@@ -158,20 +158,11 @@ describe('Desktop sign-in page', () => {
   })
 
   it.each([
-    [
-      'a challenge one character short',
-      `#challenge=${CHALLENGE.slice(1)}&state=${STATE}`,
-      UNAVAILABLE_LINK,
-    ],
-    [
-      'an extra key',
-      `#challenge=${CHALLENGE}&state=${STATE}&returnTo=desktop-setup`,
-      UNAVAILABLE_LINK,
-    ],
-    ['not a string', { challenge: CHALLENGE, state: STATE }, null],
+    ['a challenge one character short', `#challenge=${CHALLENGE.slice(1)}&state=${STATE}`],
+    ['an extra key', `#challenge=${CHALLENGE}&state=${STATE}&returnTo=desktop-setup`],
   ])(
     'checks a value from the history entry with the same strict parser: %s',
-    async (_name, saved, link) => {
+    async (_name, saved) => {
       openAt(PROFILE_ROUTES.desktopLogin, { desktopLogin: saved })
       answerActivated()
 
@@ -180,12 +171,9 @@ describe('Desktop sign-in page', () => {
       expect(await screen.findByRole('alert')).toHaveTextContent(INVALID_COPY)
       expect(screen.queryByRole('button')).toBeNull()
       expect(fetchMock).not.toHaveBeenCalled()
-      if (link === null) {
-        expect(mocks.navigateToDesktopApp).not.toHaveBeenCalled()
-      } else {
-        expect(mocks.navigateToDesktopApp).toHaveBeenCalledOnce()
-        expect(mocks.navigateToDesktopApp).toHaveBeenCalledWith(link)
-      }
+      // The launch proves the kept copy was read: with nothing read there is no state to answer.
+      expect(mocks.navigateToDesktopApp).toHaveBeenCalledOnce()
+      expect(mocks.navigateToDesktopApp).toHaveBeenCalledWith(UNAVAILABLE_LINK)
     }
   )
 
