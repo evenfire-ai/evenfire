@@ -412,13 +412,22 @@ check the ceiling.
   (off by default), any `spec.approval` change, the off switch included, makes an
   action check bound to the earlier policy come back `access_path_stale`, so it is
   checked again.
-- **Concurrent edits.** A Host PUT that changes `spec.approval` must carry
-  the `metadata.resourceVersion` it read. Without it control-api answers
-  `409 {"error":"conflict","reason":"approval_requires_version"}`. A PUT
-  that leaves `spec.approval` as stored needs no version. A PUT or create
+- **Concurrent edits.** A Host PUT whose approval block differs from the
+  stored block, compared literally (CRD defaults and pruning are not applied),
+  must carry the `metadata.resourceVersion` it read. Without it control-api
+  answers `409 {"error":"conflict","reason":"approval_requires_version"}`. A
+  PUT that sends the stored block exactly needs no version. A PUT or create
   with no `spec` is refused with 422. Scripts and clients that change
   approval through the Host API must read the Host first and send its version.
   `kubectl` is not affected.
+  - A version-less PUT must copy the stored block exactly, including the
+    values the CRD filled in by default (for example
+    `channels.<type>.allowModeChange`), or send `metadata.resourceVersion`. A
+    manifest that leaves those values out is refused without a version even
+    when it changes nothing.
+  - On a Host CRD that prunes `modeCeiling` (v0.12.1), a version-less PUT
+    that includes `modeCeiling` is always refused, because the stored block
+    never holds it. Send the version.
 
 ### The audit line and its retention
 
@@ -447,7 +456,10 @@ request, readable
 through the administrative event detail in control-api's tracing API. It is
 built from the request and, for an update, the read just before the write, not
 from what the cluster stored: under an older Host CRD it can record a field
-that the apiserver then prunes. It is capped at 4096 characters. If the change
+that the apiserver then prunes. It records the literal requested change: a
+field the request leaves out but the CRD fills in by default shows as
+`new: null` in the summary, while the `host_approval_changed` line follows what
+was stored and does not list it. It is capped at 4096 characters. If the change
 is larger, other tools are dropped first, then long string values become
 `(value too long)`, then the field values
 become counts (the changed `modeCeiling` and `defaultPolicy` keep their old and

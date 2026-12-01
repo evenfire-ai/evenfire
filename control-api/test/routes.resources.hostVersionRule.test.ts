@@ -1,7 +1,9 @@
 /**
  * Version rule for Host PUT (spec 2026-11-24-control-ui-approval-settings §6.8):
- * a PUT that changes `spec.approval` must carry the stored `resourceVersion`.
- * A version-less PUT that leaves `spec.approval` unchanged stays accepted.
+ * a PUT whose `spec.approval` differs from the stored block, compared literally
+ * (CRD defaults and pruning are not applied), must carry the stored
+ * `resourceVersion`. A version-less PUT that sends the stored block exactly
+ * stays accepted.
  *
  * Runs the real routes over the real `ResourceService` through
  * ./helpers/hostRouteHarness.ts. The refusal answers control-api's recorded
@@ -180,6 +182,66 @@ describe('Host PUT version rule', () => {
 
     expect(res.status).toBe(200)
     expect(storedSpec(harness).contextRef).toBe('ctx-b')
+  })
+
+  describe('the comparison is literal: CRD defaults and pruning are not applied', () => {
+    // Telegram's allowModeChange is left out; the Host CRD defaults it to true.
+    const OMITS_DEFAULT = {
+      defaultPolicy: 'channel_users',
+      channels: { telegram: { enabled: true } },
+    }
+
+    /** Writes OMITS_DEFAULT through the route, so the apiserver stores it defaulted. */
+    async function writeOmittingDefault(h: HostRouteHarness): Promise<Record<string, unknown>> {
+      const read = await request(h.app).get(HOST_PATH)
+      const spec = read.body.spec as Record<string, unknown>
+      const written = await request(h.app)
+        .put(HOST_PATH)
+        .send({
+          metadata: { resourceVersion: read.body.metadata.resourceVersion },
+          spec: { ...spec, approval: OMITS_DEFAULT },
+        })
+      expect(written.status).toBe(200)
+      expect(storedSpec(h).approval, 'stored with the CRD default').toEqual({
+        defaultPolicy: 'channel_users',
+        channels: { telegram: { enabled: true, allowModeChange: true } },
+      })
+      return spec
+    }
+
+    it('pins the intended behaviour: a version-less PUT resending a block without a defaulted field the store holds is refused', async () => {
+      harness = seededHarness()
+      const spec = await writeOmittingDefault(harness)
+
+      // The same approval block the client wrote, and only contextRef changed.
+      const res = await request(harness.app)
+        .put(HOST_PATH)
+        .send({ spec: { ...spec, approval: OMITS_DEFAULT, contextRef: 'ctx-b' } })
+
+      expect(res.status).toBe(409)
+      expect(res.body).toEqual({ error: 'conflict', reason: 'approval_requires_version' })
+      expect(storedSpec(harness).contextRef, 'nothing stored').toBe('ctx-a')
+    })
+
+    it('the same PUT with the stored resourceVersion is accepted', async () => {
+      harness = seededHarness()
+      const spec = await writeOmittingDefault(harness)
+      const read = await request(harness.app).get(HOST_PATH)
+
+      const res = await request(harness.app)
+        .put(HOST_PATH)
+        .send({
+          metadata: { resourceVersion: read.body.metadata.resourceVersion },
+          spec: { ...spec, approval: OMITS_DEFAULT, contextRef: 'ctx-b' },
+        })
+
+      expect(res.status).toBe(200)
+      expect(storedSpec(harness).contextRef).toBe('ctx-b')
+      expect(storedSpec(harness).approval, 'the default stays stored').toEqual({
+        defaultPolicy: 'channel_users',
+        channels: { telegram: { enabled: true, allowModeChange: true } },
+      })
+    })
   })
 
   describe('the summary comes from the write that changes approval (security m-3)', () => {

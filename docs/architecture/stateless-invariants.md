@@ -369,7 +369,8 @@ that replace whole metadata maps a projection writer co-owns. Callers that
 legitimately want last-write-wins (API-only automation) simply omit
 `metadata.resourceVersion` — that legacy path is pinned by
 `control-api/test/services.resourceService.test.ts`. One exception: a
-version-less Host PUT that changes `spec.approval` is refused with
+version-less Host PUT whose `spec.approval` differs from the stored block,
+compared literally (CRD defaults and pruning are not applied), is refused with
 `409 { error: 'conflict', reason: 'approval_requires_version' }`
 (`control-api/src/services/hostApprovalRules.ts`); a version-less Host PUT
-that leaves `spec.approval` unchanged is still accepted.
+that sends the stored block exactly is still accepted.

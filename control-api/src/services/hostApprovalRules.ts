@@ -1,8 +1,11 @@
 /**
  * Version rule for Host writes (spec 2026-11-24-control-ui-approval-settings
- * §6.8): a write that changes `spec.approval` must carry the stored
+ * §6.8): a write whose `spec.approval` differs from the stored block, compared
+ * literally (CRD defaults and pruning are not applied), must carry the stored
  * `metadata.resourceVersion`, because only a versioned write is fenced against
- * a stale client replaying an old approval block.
+ * a stale client replaying an old approval block. A block that leaves out a
+ * value the CRD defaulted on the stored block therefore differs, even though
+ * the apiserver would store the same block again.
  */
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -34,7 +37,11 @@ export function approvalBlocksEqual(a: unknown, b: unknown): boolean {
   return a === b
 }
 
-/** A version-less Host write changed `spec.approval`. The route answers 409 `approval_requires_version`. */
+/**
+ * A version-less Host write whose `spec.approval` differs from the stored
+ * block, compared literally (CRD defaults and pruning are not applied). The
+ * route answers 409 `approval_requires_version`.
+ */
 export class ApprovalRequiresVersionError extends Error {
   constructor(name: string) {
     super(`hosts/${name} spec.approval changes must carry the stored resourceVersion`)

@@ -123,6 +123,39 @@ describe('Host approval audit line', () => {
     expect(auditCalls()).toHaveLength(0)
   })
 
+  it('pins the literal summary: a field the request omits and the CRD defaults reads new: null there, while the line follows what was stored', async () => {
+    // One write settles the seed as the apiserver stores it, with telegram's
+    // allowModeChange defaulted to true.
+    const seeded = await readHost()
+    const settle = await request(harness!.app).put(HOST_PATH).send({ spec: seeded.spec })
+    expect(settle.status).toBe(200)
+    info.mockClear()
+    const { spec, resourceVersion } = await readHost()
+    const approval = spec.approval as { channels: { telegram: Record<string, unknown> } }
+    expect(approval.channels.telegram.allowModeChange).toBe(true)
+    const { allowModeChange: _omitted, ...telegram } = approval.channels.telegram
+
+    const res = await request(harness!.app)
+      .put(HOST_PATH)
+      .send({
+        metadata: { resourceVersion },
+        spec: { ...spec, approval: { ...approval, channels: { ...approval.channels, telegram } } },
+      })
+
+    expect(res.status).toBe(200)
+    const stored = harness!.store.get('hosts', 'foo')?.spec as {
+      approval: { channels: { telegram: Record<string, unknown> } }
+    }
+    expect(stored.approval.channels.telegram.allowModeChange, 'still stored').toBe(true)
+    const summary = harness!.adminOperations.filter(c => c.method === 'persistHostIntent').at(-1)
+      ?.input as { summary?: string } | undefined
+    expect(JSON.parse(summary?.summary ?? 'null')).toMatchObject({
+      fields: { 'channels.telegram.allowModeChange': { old: true, new: null } },
+    })
+    // Nothing stored changed, so no line.
+    expect(auditCalls()).toHaveLength(0)
+  })
+
   it('logs on create with an approval block', async () => {
     const res = await request(harness!.app)
       .post(HOSTS_PATH)

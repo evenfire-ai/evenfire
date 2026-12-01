@@ -569,8 +569,9 @@ export class ResourceService {
          * exists to prevent. When absent, legacy last-write-wins behavior is
          * preserved (server-version precondition + bounded retry) for
          * API-only callers that intentionally replace whatever is current,
-         * except that a Host write may not change `spec.approval` without it
-         * (`ApprovalRequiresVersionError`).
+         * except that a Host write needs it when its `spec.approval` differs
+         * from the stored block, compared literally (CRD defaults and pruning
+         * are not applied) (`ApprovalRequiresVersionError`).
          */
         resourceVersion?: string
       }
@@ -636,8 +637,9 @@ export class ResourceService {
       }
 
       // Version rule (spec §6.8): without a reader resourceVersion nothing
-      // fences this write against a stale client, so it may not change
-      // `spec.approval`. Checked on every attempt, against that attempt's read.
+      // fences this write against a stale client, so its `spec.approval` must
+      // equal the stored block, compared literally (CRD defaults and pruning
+      // are not applied). Checked on every attempt, against that attempt's read.
       if (
         isHostResource(plural) &&
         !readerResourceVersion &&

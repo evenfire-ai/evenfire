@@ -1071,7 +1071,8 @@ export function createAdminResourcesRouter(
             res.status(409).json({ error: 'conflict', reason: 'resource_changed' })
             return
           }
-          // Version rule (spec §6.8): a version-less PUT may not change spec.approval.
+          // Version rule (spec §6.8): a version-less PUT whose spec.approval differs
+          // from the stored block, compared literally, is refused.
           if (err instanceof ApprovalRequiresVersionError) {
             res.status(409).json({ error: 'conflict', reason: 'approval_requires_version' })
             return
