@@ -3,7 +3,8 @@
 # PATH, with a kubectl stub first on PATH, so no case can reach a cluster:
 #   - argument, environment and dry-run paths, with a stub that records each
 #     call and exits 99;
-#   - the exit trap's restore (cleanup), with the stateful stub
+#   - the exit trap's restore (cleanup) and the bound of the settle wait, with
+#     the stateful stub
 #     scripts/tests/fixtures/slack-lane-kubectl-stub.pl, which plays the profile
 #     in a state file and answers signals as the probed kubectl does
 #     (scripts/tests/fixtures/kubectl-signal-probe.txt).
@@ -26,9 +27,9 @@ pass() { passed=$((passed + 1)); echo "PASS: $*"; }
 fail() { failed=$((failed + 1)); echo "FAIL: $*" >&2; }
 
 # SLACK_LANE_TEST_CASES, when set, limits the stub cases to the named ones
-# (S20a S20 S21 S23 S38 S39a S39b S39c S39d S40); the other checks always run.
+# (S20a S20 S21 S23 S38 S39a S39b S39c S39d S40 S41); the other checks always run.
 # An unknown name is refused, so a mistyped selection cannot pass with no case.
-known_cases=' S20a S20 S21 S23 S38 S39a S39b S39c S39d S40 '
+known_cases=' S20a S20 S21 S23 S38 S39a S39b S39c S39d S40 S41 '
 for selected in ${SLACK_LANE_TEST_CASES:-}; do
   case "$known_cases" in
     *" $selected "*) ;;
@@ -260,7 +261,8 @@ ROWS
 done
 
 # ---------------------------------------------------------------------------
-# Cleanup cases with the stateful stub (S20, S21, S23, S38, S39, S40).
+# Cleanup cases with the stateful stub (S20, S21, S23, S38, S39, S40), and the
+# settle wait's bound (S41).
 # ---------------------------------------------------------------------------
 ROOT_ENV=WORKFLOW_APPROVAL_SLACK_API_ROOT
 L_ROOT_READ="-n control-plane get deployment control-api -o jsonpath={.spec.template.spec.containers[?(@.name==\"control-api\")].env[?(@.name==\"$ROOT_ENV\")].value}"
@@ -281,6 +283,8 @@ FAIL_LINE='FAIL: cleanup did not restore the profile; inspect it before the next
 RESTORING='cleanup: restoring the profile'
 STILL_CARRIES="cleanup: channel-reader-chatllm still carries the lane's credentials revision"
 EMPTY_STATE='{"env":"","objects":{},"revision":"rev-before","counters":{}}'
+# The bound of the lane's settle wait, a literal in the lane's source.
+HANDOFF_READY="$(awk -F= '$1 == "HANDOFF_READY_SECONDS" { print $2; exit }' "$LANE")"
 
 # stub_case <shell> <name> <mode> <state json> [action lines...]
 # Runs the lane once against the stateful stub. Sets CASE (its directory),
@@ -345,6 +349,7 @@ has() { grep -Fq -- "$2" "$1"; }
 lacks() { ! grep -Fq -- "$2" "$1"; }
 exit_is() { [ "$CASE_RC" -eq "$1" ]; }
 secs_below() { [ "$CASE_SECS" -lt "$1" ]; }
+secs_at_least() { [ "$CASE_SECS" -ge "$1" ]; }
 # count_is <n> <file> <exact line>
 count_is() { [ "$(grep -Fxc -- "$3" "$2" || true)" -eq "$1" ]; }
 count_at_least() { [ "$(grep -Fxc -- "$3" "$2" || true)" -ge "$1" ]; }
@@ -538,6 +543,21 @@ for shell in $shells; do
     check 'S40 witness: delete -f is done' count_is 1 "$CALLS" "done $L_DEL_F"
     check 'S40 witness: the ConfigMap delete is done' count_is 1 "$CALLS" "done $L_DEL_CM"
     check 'S40 witness: the channel-reader rollout is done' count_is 1 "$CALLS" "done $L_CR_ROLLOUT"
+    case_end
+  fi
+
+  # S41: mode B, HCC never patches the revision (the settle loop's first read,
+  # occurrence 2, puts rev-before back). The settle wait lasts its whole bound
+  # in real time before the lane gives up.
+  if want_case S41; then
+    stub_case "$shell" S41 B "$EMPTY_STATE" "revision=rev-before 2 $REV_READ_SUB"
+    check 'S41 exit 2' exit_is 2
+    check 'S41 die message' has "$CASE/out.txt" \
+      "channel-reader-chatllm did not settle with the lane channels in ${HANDOFF_READY}s"
+    check "S41 the run lasted at least ${HANDOFF_READY}s" secs_at_least "$HANDOFF_READY"
+    check 'S41 the state keeps the revision found before the run' state_is revision '"rev-before"'
+    check 'S41 witness: the settle loop read the revision more than once' count_at_least 3 "$CALLS" "done $L_REV_READ"
+    check 'S41 witness: cleanup ran' has "$CLEANUP_LOG" "$RESTORING"
     case_end
   fi
 done

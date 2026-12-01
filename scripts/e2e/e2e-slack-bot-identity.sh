@@ -394,10 +394,11 @@ ok "$FAKE is Ready and $CONTROL_API points at it"
 
 # The new channels change channel-reader's credentials revision, so HCC rolls
 # it. Wait until the Deployment carries a new revision and a Ready pod of that
-# revision logs that its hand-off server listens.
+# revision logs that its hand-off server listens. The wait is measured with
+# SECONDS, so the bound holds whatever each pass costs.
 channel_reader_pod=''
-elapsed=0
-while [ "$elapsed" -lt "$HANDOFF_READY_SECONDS" ]; do
+settle_end=$((SECONDS + HANDOFF_READY_SECONDS))
+while [ "$SECONDS" -lt "$settle_end" ]; do
   if kctl -n "$CHANNELS_NS" rollout status "deployment/$CHANNEL_READER" --timeout=10s >/dev/null 2>&1; then
     pod="$(ready_pod_name "$CHANNELS_NS" "$CHANNEL_READER_SELECTOR" || true)"
     revision="$(kctl -n "$CHANNELS_NS" get deployment "$CHANNEL_READER" -o jsonpath='{.spec.template.metadata.annotations.clerum\.io/credentials-revision}')"
@@ -413,7 +414,6 @@ while [ "$elapsed" -lt "$HANDOFF_READY_SECONDS" ]; do
     fi
   fi
   sleep 5
-  elapsed=$((elapsed + 15))
 done
 [ -n "$channel_reader_pod" ] || die "$CHANNEL_READER did not settle with the lane channels in ${HANDOFF_READY_SECONDS}s"
 restarts_before="$(kctl -n "$CHANNELS_NS" get pod "$channel_reader_pod" -o jsonpath='{.status.containerStatuses[0].restartCount}')"
@@ -430,14 +430,13 @@ log "replay results: $RUN_DIR/replay.json"
 collect_logs() {
   kctl -n "$CHANNELS_NS" logs "$channel_reader_pod" --since-time="$window_start" >"$RUN_DIR/channel-reader.log"
 }
-elapsed=0
+log_wait_end=$((SECONDS + LOG_WAIT_SECONDS))
 while :; do
   collect_logs || die "cannot read $CHANNEL_READER logs"
   seen="$(node "$LANE_DIR/evaluate.cjs" count "$RUN_DIR/replay.json" "$RUN_DIR/channel-reader.log")"
   [ "$seen" -ge "$EXPECTED_TOTAL" ] && break
-  [ "$elapsed" -ge "$LOG_WAIT_SECONDS" ] && break
+  [ "$SECONDS" -ge "$log_wait_end" ] && break
   sleep 5
-  elapsed=$((elapsed + 5))
 done
 # Late or extra hand-offs must still land in the window before the verdict.
 sleep "$LOG_SETTLE_SECONDS"
