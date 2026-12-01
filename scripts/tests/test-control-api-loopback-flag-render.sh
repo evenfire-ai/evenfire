@@ -9,8 +9,15 @@
 # The name "base" is the deploy/base render; every other name is a minikube
 # overlay. The deploy-manifest-check job renders them with `kubectl kustomize`.
 #
-# Two negative controls (flag dropped from an overlay render, flag added to the
-# base render) must be rejected, so the check cannot pass vacuously.
+# The ConfigMap is not the only way into the process: a container `env` entry,
+# or an `envFrom` of another ConfigMap/Secret, sets the same variable. The base
+# render is therefore also scanned for every workload container that would
+# receive the flag from anywhere other than control-api-config.
+#
+# Four negative controls (flag dropped from an overlay render; flag added to the
+# base ConfigMap, to a base container env, and to a base container through
+# envFrom of another ConfigMap with a prefix) must be rejected, so the check
+# cannot pass vacuously.
 set -u
 
 EXPECTED_OVERLAYS="minikube minikube-ghcr minikube-no-uis minikube-no-uis-ghcr"
@@ -49,6 +56,82 @@ loopback_flag() {
     else
       puts "FLAG=non-string:#{data[name].class}"
     end
+  ' "$@"
+}
+
+# base_flag_sources <rendered-yaml> [inject-env|inject-envfrom]
+# Prints SOURCES=none, or SOURCES=<kind/ns/name:container:via;...> for every
+# container that receives the flag other than through control-api-config (that
+# one is loopback_flag's job). Exits 1 if the control-api container is missing.
+# Matching is structural rather than a text grep: an envFrom prefix splits the
+# name across two fields, and an annotation mentioning the flag sets nothing.
+base_flag_sources() {
+  RUBYOPT=--disable=gems ruby -ryaml -e '
+    name = "CONTROL_API_ALLOW_LOOPBACK_PROFILE_UI"
+    docs = YAML.load_stream(File.read(ARGV.fetch(0))).select { |d| d.is_a?(Hash) }
+    dep = docs.find do |d|
+      d["kind"] == "Deployment" &&
+        d.dig("metadata", "name") == "control-api" &&
+        d.dig("metadata", "namespace") == "control-plane"
+    end
+    abort("missing control-plane/Deployment/control-api") unless dep
+    target = (dep.dig("spec", "template", "spec", "containers") || []).find { |c| c["name"] == "control-api" }
+    abort("missing container control-api") unless target
+    case ARGV[1]
+    when "inject-env"
+      (target["env"] ||= []) << { "name" => name, "value" => "true" }
+    when "inject-envfrom"
+      docs << { "apiVersion" => "v1", "kind" => "ConfigMap",
+                "metadata" => { "name" => "loopback-negative-control", "namespace" => "control-plane" },
+                "data" => { "ALLOW_LOOPBACK_PROFILE_UI" => "true" } }
+      (target["envFrom"] ||= []) << { "prefix" => "CONTROL_API_",
+                                      "configMapRef" => { "name" => "loopback-negative-control" } }
+    end
+
+    # Keys each ConfigMap/Secret would export, by [kind, namespace, name].
+    exported = {}
+    docs.each do |d|
+      next unless %w[ConfigMap Secret].include?(d["kind"])
+      keys = (d["data"] || {}).keys + (d["stringData"] || {}).keys + (d["binaryData"] || {}).keys
+      exported[[d["kind"], d.dig("metadata", "namespace"), d.dig("metadata", "name")]] = keys
+    end
+
+    pod_specs = lambda do |node, acc|
+      case node
+      when Hash
+        acc << node if node["containers"].is_a?(Array)
+        node.each_value { |v| pod_specs.call(v, acc) }
+      when Array
+        node.each { |v| pod_specs.call(v, acc) }
+      end
+      acc
+    end
+
+    found = []
+    docs.each do |d|
+      ns = d.dig("metadata", "namespace")
+      owner = "#{d["kind"]}/#{ns}/#{d.dig("metadata", "name")}"
+      pod_specs.call(d, []).each do |spec|
+        %w[initContainers containers ephemeralContainers].each do |field|
+          (spec[field] || []).each do |c|
+            (c["env"] || []).each do |e|
+              found << "#{owner}:#{c["name"]}:env" if e["name"] == name
+            end
+            (c["envFrom"] || []).each do |src|
+              prefix = src["prefix"].to_s
+              ref, kind = src["configMapRef"] ? [src["configMapRef"], "ConfigMap"] : [src["secretRef"], "Secret"]
+              next unless ref
+              next if kind == "ConfigMap" && ref["name"] == "control-api-config" && ns == "control-plane" && prefix.empty?
+              keys = exported[[kind, ns, ref["name"]]] || []
+              if keys.any? { |k| prefix + k == name }
+                found << "#{owner}:#{c["name"]}:envFrom #{kind}/#{ref["name"]}"
+              end
+            end
+          end
+        end
+      end
+    end
+    puts(found.empty? ? "SOURCES=none" : "SOURCES=#{found.join(";")}")
   ' "$@"
 }
 
@@ -94,6 +177,15 @@ for arg in "$@"; do
   else
     fail "$name renders $FLAG_NAME as $flag; minikube overlays must set exactly \"true\""
   fi
+  if [ "$role" = "base" ]; then
+    if ! sources="$(base_flag_sources "$rendered" 2>&1)"; then
+      fail "$name: $sources"
+    elif [ "$sources" = "SOURCES=none" ]; then
+      pass "base gives no container $FLAG_NAME outside control-api-config ($sources)"
+    else
+      fail "base gives containers $FLAG_NAME outside control-api-config ($sources); production would inherit it"
+    fi
+  fi
 done
 
 for expected in base $EXPECTED_OVERLAYS; do
@@ -122,6 +214,18 @@ elif flag_ok base "$control"; then
 else
   pass "negative control: a base render carrying the flag is rejected ($control)"
 fi
+
+for mutation in inject-env inject-envfrom; do
+  if [ -z "$base_render" ]; then
+    fail "negative control ($mutation) has no base render to mutate"
+  elif ! control="$(base_flag_sources "$base_render" "$mutation" 2>&1)"; then
+    fail "negative control ($mutation): $control"
+  elif [ "$control" = "SOURCES=none" ]; then
+    fail "negative control ($mutation) read $control; the check would not catch the flag reaching a base container"
+  else
+    pass "negative control: a base container receiving the flag via $mutation is rejected ($control)"
+  fi
+done
 
 echo "RENDERS_CHECKED=$CHECKED"
 exit "$FAIL"
