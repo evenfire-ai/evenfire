@@ -36,6 +36,7 @@ RUN npm run build
 
 FROM node:24.22.3-alpine
 # Alpine's minimum OpenSSL fix for CVE-2026-124709.
+# Remove this upgrade once the runtime base ships both OpenSSL packages at 3.5.9-r2 or newer.
 RUN apk add --no-cache 'libcrypto3>=3.5.9-r2' 'libssl3>=3.5.9-r2'
 RUN addgroup -S app && adduser -S app -G app
 WORKDIR /app
