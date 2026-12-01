@@ -137,7 +137,9 @@ function toolRule(
   if (from !== 'required' || to !== 'default') return null
   if (native.conditional !== undefined) return 'conditional_default_change'
   if (!asksByDefault) return 'required_to_default'
-  // A ceiling outside the three values reads as above Manual: the stricter side.
+  // Under an Auto or Allow all ceiling a chat can run in Auto, where an
+  // explicit Required on these tools asks and their default does not. Under a
+  // Manual ceiling both ask.
   if (EXPLICIT_REQUIRED_ASKS_IN_AUTO.has(name) && ceiling !== 'manual') {
     return 'explicit_required_to_default_above_manual'
   }
