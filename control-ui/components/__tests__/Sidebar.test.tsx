@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { cleanup, render, screen } from '@testing-library/react'
+import { cleanup, fireEvent, render, screen } from '@testing-library/react'
 import * as hook from '../../lib/hooks/usePublishScope'
 import { Sidebar } from '../Sidebar'
 import { activeSidebarChildHref } from '../Sidebar/activeChild'
@@ -76,13 +76,37 @@ describe('Sidebar publisher gating', () => {
     ])
   })
 
+  it('groups Settings above Logout and supports keyboard dismissal', () => {
+    const onLogout = vi.fn()
+    render(<Sidebar currentTab="hosts" onLogout={onLogout} />)
+    const trigger = screen.getByRole('button', { name: 'Settings' })
+    expect(screen.queryByText('Logout')).not.toBeInTheDocument()
+    fireEvent.click(trigger)
+    const items = screen.getAllByRole('menuitem')
+    expect(items.map(item => item.textContent)).toEqual(['Settings', 'Logout'])
+    expect(items[0]).toHaveFocus()
+    fireEvent.keyDown(items[0], { key: 'ArrowDown' })
+    expect(items[1]).toHaveFocus()
+    fireEvent.keyDown(items[1], { key: 'Escape' })
+    expect(screen.queryByRole('menu')).not.toBeInTheDocument()
+    expect(trigger).toHaveFocus()
+    fireEvent.click(trigger)
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Logout' }))
+    expect(onLogout).toHaveBeenCalledOnce()
+    expect(screen.queryByRole('menu')).not.toBeInTheDocument()
+  })
+
   it('keeps Settings in the footer on its canonical route', () => {
     vi.mocked(hook.usePublishScope).mockReturnValue(
       publishScopeState({ scope: null, loading: false, error: false })
     )
     render(<Sidebar currentTab="settings" />)
 
-    expect(screen.getByRole('link', { name: 'Settings' })).toHaveAttribute('href', '/settings/ui')
+    fireEvent.click(screen.getByRole('button', { name: 'Settings' }))
+    expect(screen.getByRole('menuitem', { name: 'Settings' })).toHaveAttribute(
+      'href',
+      '/settings/ui'
+    )
   })
 
   it.each(['/llm-models', '/llm-models/model-id/edit', '/llm-models/discovery'])(
