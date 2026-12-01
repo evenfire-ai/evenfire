@@ -156,6 +156,60 @@ describe('Host approval audit line', () => {
     expect(auditCalls()).toHaveLength(0)
   })
 
+  describe('credential-like values', () => {
+    // Built at runtime: the repository's secret scanners refuse such literals.
+    const credentialLike = `${['sk', 'live', 'ABC'].join('-')} ${['pass', 'word'].join('')}=x`
+    const toolNamedLikeACredential = ['reset', ['pass', 'word'].join('')].join('_')
+
+    /** A versioned PUT adding `extra` to the stored approval block: its line and its summary. */
+    async function putApproval(
+      extra: Record<string, unknown>
+    ): Promise<{ line: Record<string, unknown>; summary: string }> {
+      const { spec, resourceVersion } = await readHost()
+      const approval = spec.approval as Record<string, unknown>
+      const res = await request(harness!.app)
+        .put(HOST_PATH)
+        .send({
+          metadata: { resourceVersion },
+          spec: { ...spec, approval: { ...approval, ...extra } },
+        })
+      expect(res.status).toBe(200)
+      const calls = auditCalls()
+      expect(calls).toHaveLength(1)
+      const intent = harness!.adminOperations.filter(c => c.method === 'persistHostIntent').at(-1)
+      const summary = (intent?.input as { summary?: string } | undefined)?.summary
+      expect(typeof summary).toBe('string')
+      return { line: calls[0][0] as Record<string, unknown>, summary: summary as string }
+    }
+
+    it('a credential-like shellClassifierModel survives neither in the line nor in the summary', async () => {
+      const { line, summary } = await putApproval({ shellClassifierModel: credentialLike })
+
+      const redacted = { shellClassifierModel: { old: null, new: '(redacted)' } }
+      expect(line.fields).toMatchObject(redacted)
+      expect(JSON.parse(summary).fields).toMatchObject(redacted)
+      for (const text of [JSON.stringify(line), summary]) {
+        for (const part of credentialLike.split(' ')) expect(text).not.toContain(part)
+      }
+    })
+
+    it('an ordinary model name survives in both', async () => {
+      const { line, summary } = await putApproval({ shellClassifierModel: 'claude-haiku-4-5' })
+
+      const kept = { shellClassifierModel: { old: null, new: 'claude-haiku-4-5' } }
+      expect(line.fields).toMatchObject(kept)
+      expect(JSON.parse(summary).fields).toMatchObject(kept)
+    })
+
+    it('keeps a tool name that looks like a credential, so the record says which tool changed', async () => {
+      const { line, summary } = await putApproval({ tools: { [toolNamedLikeACredential]: true } })
+
+      const tools = [{ name: toolNamedLikeACredential, old: null, new: true }]
+      expect(line.tools).toEqual(tools)
+      expect(JSON.parse(summary).tools).toEqual(tools)
+    })
+  })
+
   it('logs on create with an approval block', async () => {
     const res = await request(harness!.app)
       .post(HOSTS_PATH)

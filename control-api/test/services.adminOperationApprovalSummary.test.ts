@@ -372,10 +372,12 @@ describe('the administrative trace read profile', () => {
       change({ tools: [{ name, old: null, new: true }] })
     )
     expect(summary).not.toContain(String.fromCharCode(127))
-    expect(projectTraceSafeFields({ status: 'attempted', summary }, 'administrative')).toEqual({
-      status: 'attempted',
-      summary,
-    })
+    expect(
+      projectTraceSafeFields(
+        { resource_class: 'Host', status: 'attempted', summary },
+        'administrative'
+      )
+    ).toEqual({ resource_class: 'Host', status: 'attempted', summary })
     expect((JSON.parse(summary) as HostApprovalChange).tools.map(entry => entry.name)).toEqual([
       name,
     ])
@@ -383,13 +385,42 @@ describe('the administrative trace read profile', () => {
 
   it('drops a summary that is not a string of at most the cap', () => {
     const tooLong = 'x'.repeat(MAX_APPROVAL_CHANGE_SUMMARY_LENGTH + 1)
-    expect(
-      projectTraceSafeFields({ status: 'attempted', summary: tooLong }, 'administrative')
-    ).toEqual({
-      status: 'attempted',
+    // On a Host event, so only the value decides.
+    const host = { resource_class: 'Host', status: 'attempted' }
+    expect(projectTraceSafeFields({ ...host, summary: tooLong }, 'administrative')).toEqual(host)
+    expect(projectTraceSafeFields({ ...host, summary: 7 }, 'administrative')).toEqual(host)
+    // Positive partner: the same event with a summary within the cap keeps it.
+    expect(projectTraceSafeFields({ ...host, summary: '{}' }, 'administrative')).toEqual({
+      ...host,
+      summary: '{}',
     })
-    expect(projectTraceSafeFields({ status: 'attempted', summary: 7 }, 'administrative')).toEqual({
-      status: 'attempted',
+  })
+
+  describe('discloses a summary on Host events only', () => {
+    // The probe from the review, built at runtime: the repository's secret
+    // scanners refuse such literals.
+    const probe = `${['sk', 'live', 'ABC'].join('-')} ${['pass', 'word'].join('')}=x`
+
+    it('drops a summary from an event with no resource_class', () => {
+      expect(projectTraceSafeFields({ summary: probe }, 'administrative')).toEqual({})
+      expect(
+        projectTraceSafeFields({ status: 'attempted', summary: probe }, 'administrative')
+      ).toEqual({ status: 'attempted' })
+    })
+
+    it('drops a summary from an event of another resource class', () => {
+      expect(
+        projectTraceSafeFields(
+          { resource_class: 'Context', status: 'attempted', summary: probe },
+          'administrative'
+        )
+      ).toEqual({ resource_class: 'Context', status: 'attempted' })
+    })
+
+    it('keeps the same summary on a Host event', () => {
+      expect(
+        projectTraceSafeFields({ resource_class: 'Host', summary: probe }, 'administrative')
+      ).toEqual({ resource_class: 'Host', summary: probe })
     })
   })
 

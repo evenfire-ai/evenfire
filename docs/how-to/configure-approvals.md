@@ -439,10 +439,14 @@ the control-api logger. It records the Host, namespace, the admin's `operatorSub
 
 - `fields`: old and new for `modeCeiling`, `defaultPolicy`, `shellClassifierModel`
   and each channel's `enabled` and `allowModeChange`. A `defaultPolicy` that
-  is not one of the three CRD values is recorded as `(not a policy value)`.
+  is not one of the three CRD values is recorded as `(not a policy value)`. A
+  value that looks like a credential (a key or token name, `password`,
+  `secret`, or a known key prefix) is recorded as `(redacted)`, in the line
+  and in the stored summary.
 - `tools`: a list of `{ name, old, new }`. Changed native tools of mcp-host come
   first, then at most 50 other changed keys, with `toolsTruncated` for the
-  rest. Names are cut to 64 characters and string values to 128.
+  rest. Names are cut to 64 characters and string values to 128. Tool names
+  are never redacted, so the line always says which tool changed.
 - `approvers`: counts added and removed per channel. Approver IDs and
   addresses are never logged.
 - `blockRemoved` and `inheritedBefore`.

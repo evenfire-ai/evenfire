@@ -10,16 +10,18 @@
  * tool name never meets an object member or a logger redaction path.
  *
  * Privacy: the line carries no approver identity, only how many approvers were
- * added and removed per channel. Every value is a primitive; a string is cut to
- * `MAX_VALUE_LENGTH` characters before the line escapes control, C1,
- * bidirectional and line-separator characters, so an escaped string can reach
- * six times that length in the line.
+ * added and removed per channel. A field value that looks like a credential is
+ * `REDACTED_VALUE` in the line and in the summary. Tool names are kept: they
+ * are identifiers, and hiding one would hide which tool changed. Every value
+ * is a primitive; a string is cut to `MAX_VALUE_LENGTH` characters before the
+ * line escapes control, C1, bidirectional and line-separator characters, so an
+ * escaped string can reach six times that length in the line.
  */
 import { rootLogger } from '../observability/logger.js'
 import { approvalBlocksEqual } from './hostApprovalRules.js'
 import { isMcpHostNativeToolName } from './mcpHostNativeToolNames.js'
 import { currentAdministrativeRequestContext } from './tracing/adminOperationContext.js'
-import { MAX_TRACE_SUMMARY_LENGTH } from './tracing/traceSafeFieldProjection.js'
+import { MAX_TRACE_SUMMARY_LENGTH, SENSITIVE_RE } from './tracing/traceSafeFieldProjection.js'
 
 /**
  * A per-tool override map may be large; the line lists every changed mcp-host
@@ -71,6 +73,26 @@ function toLeaf(value: unknown): Leaf {
   if (typeof value === 'string') return cut(value)
   if (typeof value === 'number' || typeof value === 'boolean') return value
   return cut(JSON.stringify(value) ?? String(value))
+}
+
+/**
+ * Stands for a field value that looks like a credential (the trace
+ * projection's `SENSITIVE_RE`). Free-text values (`shellClassifierModel`, a
+ * `modeCeiling` outside the enum) reach the change before the apiserver
+ * validates them.
+ */
+export const REDACTED_VALUE = '(redacted)'
+
+/**
+ * A field's leaf as the change records it: `REDACTED_VALUE` when the whole
+ * value, before it is cut, looks like a credential. Enum values and this
+ * audit's markers never do.
+ */
+function recordedLeaf(value: unknown): Leaf {
+  const leaf = toLeaf(value)
+  if (typeof leaf !== 'string') return leaf
+  const whole = typeof value === 'string' ? value : (JSON.stringify(value) ?? String(value))
+  return SENSITIVE_RE.test(whole) ? REDACTED_VALUE : leaf
 }
 
 type Walk = {
@@ -165,11 +187,18 @@ export function buildHostApprovalChange(input: {
   const before = flatten(beforeApproval)
   const after = flatten(afterApproval)
 
+  // Compared before any redaction, so a change between two redacted values is
+  // still recorded, as `REDACTED_VALUE` on both sides.
   const fields: HostApprovalChange['fields'] = {}
   for (const key of [...new Set([...before.leaves.keys(), ...after.leaves.keys()])].sort()) {
     const oldValue = toLeaf(before.leaves.get(key))
     const newValue = toLeaf(after.leaves.get(key))
-    if (oldValue !== newValue) fields[cut(key)] = { old: oldValue, new: newValue }
+    if (oldValue !== newValue) {
+      fields[cut(key)] = {
+        old: recordedLeaf(before.leaves.get(key)),
+        new: recordedLeaf(after.leaves.get(key)),
+      }
+    }
   }
 
   // Every changed key that is an mcp-host native tool name is listed first, in
@@ -348,7 +377,9 @@ export function serializeApprovalChangeSummary(
   let valuesShortened = false
   const shorten = (field: string, value: Leaf): Leaf => {
     if (typeof value !== 'string') return value
-    if (value === VALUE_TOO_LONG || value === NOT_A_POLICY_VALUE) return value
+    if (value === VALUE_TOO_LONG || value === NOT_A_POLICY_VALUE || value === REDACTED_VALUE) {
+      return value
+    }
     if (Object.hasOwn(FIELD_ENUMS, field) && FIELD_ENUMS[field].includes(value)) return value
     // Judged on the escaped form, the form the cap is checked on.
     if (encode(value).length <= TOO_LONG_ESCAPED_LENGTH) return value

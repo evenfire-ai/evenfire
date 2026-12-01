@@ -52,6 +52,29 @@ describe('buildHostApprovalChange', () => {
     expect(change?.tools[0]).toEqual({ name: 'tool_00', old: null, new: true })
   })
 
+  it('redacts credential-like field values, compared before redaction, and keeps ordinary ones', () => {
+    // Built at runtime: the repository's secret scanners refuse such literals.
+    const credentialLike = (suffix: string) =>
+      `${['sk', 'live', suffix].join('-')} ${['pass', 'word'].join('')}=x`
+    const change = buildHostApprovalChange({
+      before: block({ modeCeiling: 'manual', shellClassifierModel: credentialLike('A') }),
+      after: block({ modeCeiling: credentialLike('C'), shellClassifierModel: credentialLike('B') }),
+    })
+    // Two different credential-like values are still a change, shown redacted.
+    expect(change?.fields).toEqual({
+      modeCeiling: { old: 'manual', new: '(redacted)' },
+      shellClassifierModel: { old: '(redacted)', new: '(redacted)' },
+    })
+
+    const ordinary = buildHostApprovalChange({
+      before: block({ shellClassifierModel: 'gpt-5.5' }),
+      after: block({ shellClassifierModel: 'claude-haiku-4-5' }),
+    })
+    expect(ordinary?.fields).toEqual({
+      shellClassifierModel: { old: 'gpt-5.5', new: 'claude-haiku-4-5' },
+    })
+  })
+
   it('counts approvers and never serializes one', () => {
     const change = buildHostApprovalChange({
       before: block({ channels: { telegram: { approvers: ['secret-alice', 'secret-bob'] } } }),

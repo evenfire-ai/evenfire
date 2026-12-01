@@ -76,7 +76,12 @@ export const MAX_TRACE_SUMMARY_LENGTH = 4096
 // eslint-disable-next-line no-control-regex
 const CONTROL_CHARACTER_RE = /[\u0000-\u001f\u007f]/
 const SHA256_RE = /^[0-9a-f]{64}$/
-const SENSITIVE_RE =
+/**
+ * A value that looks like a credential: a key or token name, or a known secret
+ * prefix. Token fields that match are not disclosed; the Host approval audit
+ * redacts its free-text values with it (services/hostApprovalAudit.ts).
+ */
+export const SENSITIVE_RE =
   /(?:api[_-]?key|access[_-]?token|refresh[_-]?token|password|secret|authorization|bearer\s|basic\s|private[_ -]?key|^sk-|^ghp_|^xox[baprs]-|^eyJ[A-Za-z0-9_-]*\.)/i
 
 function disclosedValue(key: keyof SafeEventPayloadV1, value: unknown): string | number | null {
@@ -106,7 +111,9 @@ function disclosedValue(key: keyof SafeEventPayloadV1, value: unknown): string |
   }
   if (key === 'summary') {
     // The administrative profile only (spec §6.8): the intended Host approval
-    // change as JSON. Free text, so it is bounded, not token-checked.
+    // change as JSON. Free text, so it is bounded, not token-checked; the
+    // audit redacts credential-like values before it is stored, and
+    // `projectTraceSafeFields` discloses it on Host events only.
     return typeof value === 'string' &&
       value.length > 0 &&
       value.length <= MAX_TRACE_SUMMARY_LENGTH &&
@@ -150,6 +157,12 @@ export function projectTraceSafeFields(
   ) {
     delete projected.target_principal_kind
     delete projected.target_principal_ref
+  }
+  // Only the Host approval audit writes a summary, on Host intent events
+  // (adminOperationService.ts), and only it redacts the summary's values. A
+  // free-text summary from any other producer is not disclosed.
+  if (projected.summary !== undefined && projected.resource_class !== 'Host') {
+    delete projected.summary
   }
   return projected
 }
