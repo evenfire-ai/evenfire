@@ -54,6 +54,7 @@ import {
   boundedTurns,
 } from '../conversationStore'
 import { serializeDenials } from '../denialPolicy'
+import { copyPendingApprovalDisplayNameOverride } from '../pendingApprovalView'
 import { summarizePendingApproval, summarizePendingApprovalRow } from '../pendingApprovalView'
 import {
   sessionPartsFromPrefixedKey,
@@ -1093,7 +1094,7 @@ export class SqliteConversationStore implements ConversationStore {
   }
 
   async persistSuspend(conv: Conversation, approval: PendingApproval): Promise<void> {
-    approval = projectGfsApproval(approval)
+    approval = copyPendingApprovalDisplayNameOverride(approval, projectGfsApproval(approval))
     if (conv.pending_approval?.request_id === approval.request_id) {
       conv.pending_approval = approval
     }

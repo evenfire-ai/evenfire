@@ -341,6 +341,7 @@ Read the notes for every release you skip over, not only the target release.
 | [Numeric settings in plain digits](#numeric-settings-in-plain-digits)              | You set one of twelve HCC or mcp-host numeric variables to anything but plain digits, or `CLERUM_DYNAMIC_TOOLS_THRESHOLD` to an invalid value. The pod no longer starts.                                                                                                                                                      |
 | [Desktop floor for the GFS watch](#desktop-floor-for-the-gfs-watch)                | You cut the first release that serves the GFS watch. Pass `--minimum-desktop-version` equal to that release, or older Desktop Apps lose live updates.                                                                                                                                                                         |
 | [Channel attachments rollout order](#channel-attachments-rollout-order)            | You upgrade to the release with channel attachments. Roll mcp-host, then channel-reader, then workflow-approval-request-reader, and give `clerum-channel-reader-config` its two queue keys before or with the channel-reader image.                                                                                           |
+| [File-read hooks and `json_transform`](#file-read-hooks-and-json_transform)        | A `preToolUse` hook enforces your file-read policy by matching `file_read`. It does not see `json_transform {file}` reads.                                                                                                                                                                                                    |
 
 #### Snippet runner Node permissions
 
@@ -747,3 +748,13 @@ failure notice. Text-only messages are unaffected by the image order.
 `CLERUM_CONVERSATION_QUEUE_MAX_TOTAL` before, or together with, the new
 channel-reader image. A channel-reader pod that starts without them exits at
 config load and restarts until they arrive.
+
+### File-read hooks and `json_transform`
+
+`json_transform` can read a workspace JSON file through its `file` argument.
+Guardrail `file_read` rules apply to those reads, but hooks are not called for
+them: a `preToolUse` hook receives the real call, named `json_transform`. If a
+hook enforces your file-read policy by matching `file_read`, extend it to
+`json_transform` calls that carry a `file` argument, or express the policy as
+`file_read` rules before you upgrade. See
+[`file_read` rules cover `json_transform` file reads](../how-to/configure-guardrails.md#file_read-rules-cover-json_transform-file-reads).
