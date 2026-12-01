@@ -544,6 +544,28 @@ POST http://<host>.mcp-host.svc.cluster.local:8080/v1/runtime/approvals/deny
 The header and body channel triple must match (`mcp-host/src/server/routes.ts:66-81`).
 A `{"success":true}` moves the task to `completed` and drains the queue.
 
+## Upgrade order
+
+A release that changes the Slack path is deployed in this order: control-api,
+then `workflow-approval-request-reader`, then `channel-reader`. control-api
+goes first because it answers a reader that does not ask for the bot identity
+as before, without reading it.
+
+Each wrong order leaves a window until the missing service is deployed:
+
+- **New reader, old control-api.** The reader asks control-api for the bot's
+  user id for every message or mention from a person, and the old control-api
+  does not send it. The reader answers Slack with
+  `502 slack_bot_user_id_missing`, so those messages, `verify` codes included,
+  do not reach the agent. The `url_verification` challenge, button clicks and
+  other events do not ask for the bot identity and keep working.
+- **New `channel-reader`, old reader.** The old reader does not say whether a
+  message mentioned the bot, and `channel-reader` counts that as no mention.
+  A typed approval command in a channel or group DM then decides nothing, even
+  when it mentions the bot, and the commands `channel-reader` recognises get
+  the mention notice (see [Typed approval commands](#typed-approval-commands)).
+  Typed commands in a 1:1 DM and the Approve and Deny buttons keep working.
+
 ## Troubleshooting
 
 Diagnose from the two services in the path. Everything below is visible there
@@ -566,7 +588,9 @@ decodes to the channel that was hit, which is how you catch a wrong Request URL.
 | `409 slack_signing_secret_missing`               | The URL points at a channel whose Secret has no `slack-signing-secret`, almost always the wrong channel's Request URL                                                                  |
 | `409 slack_bot_token_missing` | The channel's Secret has no `slack-bot-token`. Messages and mentions sent to the app are refused until the Bot User OAuth token is saved on the channel. control-api reads the bot token only for those, so the `url_verification` handshake and button clicks are not refused with this error |
 | `502 slack_auth_test_failed` | Slack's `auth.test` refused the bot token or did not answer within 3 seconds. `providerError` says which: Slack's own error (for example `invalid_auth`), `http_<status>`, `timeout`, or `missing_user_id`. Re-copy the Bot User OAuth token; a reinstall can issue a new one |
-| `502 slack_bot_user_id_missing` | The reader runs a newer release than control-api, whose verify response lacks the bot user id. Seen only while control-api is rolled back across this change and before the reader follows; deploy both at the same release |
+| `502 slack_bot_user_id_missing` | control-api's verify response lacks the bot user id: the reader runs a newer release than control-api. That happens when the reader is deployed before control-api, or when control-api is rolled back and the reader is not. Only messages and mentions from people are refused, `verify` codes included; deploy control-api at the reader's release (see [Upgrade order](#upgrade-order)) |
+| `502 channel_ref_missing` | control-api answered the signature check with a 200 that has no `communicationChannelRef`. The reader refuses every request to that URL, including the `url_verification` challenge and button clicks, instead of passing on a message that no `channel-reader` would accept. control-api itself never sends such an answer: a channel without `hostRef` or `credentialsSecretRef` gets `409 slack_target_not_ready`. Check that `WORKFLOW_APPROVAL_READER_CONTROL_API_BASE_URL` points at control-api |
+| `502 control_api_target_incomplete` | As `channel_ref_missing`, for the other field the reader needs from that answer, `hostRef`. The reader log names the missing field; the response body does not |
 | `401 invalid_provider_signature`                 | Right channel, wrong secret. Re-copy the Signing Secret from **Basic Information**, not the Client Secret                                                                              |
 | `404` / `400 invalid_target_id`                  | Malformed or truncated URL, usually a partial paste                                                                                                                                    |
 | Retrying in Slack changes nothing                | Retry re-sends to the stored URL. Clear the field and paste the new one                                                                                                                |
