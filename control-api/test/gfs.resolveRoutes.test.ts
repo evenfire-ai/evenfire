@@ -132,21 +132,30 @@ function seededStore(): FakeStore {
 const BASES = ['https://profile.example.com', 'http://profile.example.com:8443/']
 const DRIVES = ['main', 'Main', 'team-x', 'a.b_c']
 const ridArb = fc.constantFrom(RID, RID.toUpperCase(), OTHER_RID, 'f'.repeat(32), 'abc')
+// Leading whitespace and scheme spellings the link parser tolerates, plus near
+// misses it does not, so the property sees both sides of the bare-URI boundary.
+const leadArb = fc.constantFrom('', '', ' ', '  ', '\t', '\n', '\u00a0', '\ufeff', '\u3000', 'x ')
+const schemeArb = fc.constantFrom('gfs://', 'gfs://', 'GFS://', 'Gfs://', 'gFs://', 'gfs:/', 'gfs:')
+const tailArb = fc.constantFrom('', ' ', '\t', '/')
 const gfsArb = fc.oneof(
-  fc.tuple(fc.constantFrom(...DRIVES), ridArb).map(([d, r]) => `gfs://${d}/${r}`),
-  fc.tuple(fc.constantFrom(...DRIVES), ridArb).map(([d, r]) => `gfs://${d}/docs/report-${r}`),
-  fc.constantFrom('gfs://main/docs/report', 'gfs://main', 'gfs://', `gfs://main/${RID} `),
-  fc.tuple(fc.constantFrom(...DRIVES), ridArb).map(([d, r]) => ` gfs://${d}/${r}`)
+  fc
+    .tuple(leadArb, schemeArb, fc.constantFrom(...DRIVES), ridArb, tailArb)
+    .map(([lead, scheme, d, r, tail]) => `${lead}${scheme}${d}/${r}${tail}`),
+  fc
+    .tuple(leadArb, schemeArb, fc.constantFrom(...DRIVES), ridArb)
+    .map(([lead, scheme, d, r]) => `${lead}${scheme}${d}/docs/report-${r}`),
+  fc.constantFrom('gfs://main/docs/report', 'gfs://main', 'gfs://', `gfs://main/${RID} `)
 )
 const canonicalArb = fc
   .tuple(fc.constantFrom('main', 'team-x'), fc.constantFrom(RID, OTHER_RID))
   .map(([d, r]) => `gfs://${d}/${r}`)
-const linkArb = fc
+const producedLinkArb = fc
   .tuple(fc.constantFrom(...BASES), canonicalArb, fc.boolean())
   .map(([base, uri, web]) => {
     const links = buildGfsResourceLinks(base, uri)
-    return web ? links.webLink : links.deepLink
+    return { uri, link: web ? links.webLink : links.deepLink }
   })
+const linkArb = producedLinkArb.map(({ link }) => link)
 const mutatedLinkArb = fc
   .tuple(linkArb, fc.constantFrom('&x=1', '#frag', '&uri=gfs%3A%2F%2Fmain%2Fabc', '/', ' ', ''))
   .map(([link, suffix]) =>
@@ -154,19 +163,35 @@ const mutatedLinkArb = fc
   )
 const inputArb = fc.oneof(gfsArb, linkArb, mutatedLinkArb, fc.string(), fc.webUrl())
 
+// Written apart from the route's own test on purpose: whatever the parser would
+// read as a bare gfs URI once trimmed, in any letter case.
+function looksLikeBareGfsUri(input: string): boolean {
+  return input.trim().toLowerCase().startsWith('gfs://')
+}
+
 describe('resolveUriToHttp — link formats (I-14)', () => {
-  it('keeps the old result for every input the old route handled, and resolves links to their gfs:// URI', async () => {
+  it('keeps the old result for every bare gfs URI and every input the link parser rejects', async () => {
     await fc.assert(
       fc.asyncProperty(inputArb, async input => {
+        if (!looksLikeBareGfsUri(input) && parseGfsResourceLink(input) !== null) return
         const store = seededStore()
-        const actual = await resolveUriToHttp(store, input)
-        const parsed = /^\s*gfs:\/\//i.test(input) ? null : parseGfsResourceLink(input)
-        const expected = parsed
-          ? await resolveUriToHttpBefore(store, parsed.uri)
-          : await resolveUriToHttpBefore(store, input)
-        expect(actual).toEqual(expected)
+        expect(await resolveUriToHttp(store, input)).toEqual(
+          await resolveUriToHttpBefore(store, input)
+        )
       }),
       { numRuns: 2000 }
+    )
+  })
+
+  it('resolves every link the real builder produces like its canonical gfs:// URI', async () => {
+    await fc.assert(
+      fc.asyncProperty(producedLinkArb, async ({ uri, link }) => {
+        const store = seededStore()
+        expect(await resolveUriToHttp(store, link)).toEqual(
+          await resolveUriToHttpBefore(store, uri)
+        )
+      }),
+      { numRuns: 500 }
     )
   })
 
