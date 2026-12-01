@@ -368,7 +368,12 @@ async function writeRuntimeConfig(filePath: string, next: DesktopRuntimeConfig):
   })
 }
 
-function readRuntimeConfigIndexSync(): RuntimeConfigIndex {
+/**
+ * `complete` is false when the index exists but some of it could not be used, so the profiles it
+ * lists may be fewer than the ones on disk. A missing index is complete: there are no profiles.
+ */
+function readRuntimeConfigIndexSync(): { index: RuntimeConfigIndex; complete: boolean } {
+  const empty: RuntimeConfigIndex = { version: 1, activeProfileId: null, profiles: [] }
   try {
     const filePath = runtimeConfigIndexPath()
     const raw = fs.readFileSync(filePath, 'utf8')
@@ -386,12 +391,18 @@ function readRuntimeConfigIndexSync(): RuntimeConfigIndex {
       })
       .filter((profile): profile is RuntimeConfigIndexEntry => profile !== null)
     return {
-      version: 1,
-      activeProfileId: toOptionalTrimmed(parsed.activeProfileId) || null,
-      profiles: normalizedProfiles,
+      index: {
+        version: 1,
+        activeProfileId: toOptionalTrimmed(parsed.activeProfileId) || null,
+        profiles: normalizedProfiles,
+      },
+      complete:
+        Array.isArray(parsed.profiles) && normalizedProfiles.length === parsed.profiles.length,
     }
-  } catch {
-    return { version: 1, activeProfileId: null, profiles: [] }
+  } catch (error) {
+    const missing =
+      Boolean(error && typeof error === 'object') && (error as { code?: unknown }).code === 'ENOENT'
+    return { index: empty, complete: missing }
   }
 }
 
@@ -422,9 +433,14 @@ function displayHost(value: string): string {
   }
 }
 
+/**
+ * `complete` is false when the index or a profile it lists could not be read, so `profiles` may miss
+ * environments that still exist on disk.
+ */
 function loadStoredProfilesSync(): {
   profiles: StoredRuntimeProfile[]
   activeProfileId: string | null
+  complete: boolean
 } {
   // The onboarding preview starts cold on EVERY launch. Selecting Localhost or
   // saving an environment writes to the preview directory, which would leave
@@ -432,12 +448,12 @@ function loadStoredProfilesSync(): {
   // then silently stop, which is exactly the confusion it exists to prevent.
   // Reads are dropped rather than the directory deleted: writes still work, so
   // the wizard can be completed and used for the rest of the session.
-  if (ONBOARDING_PREVIEW) return { profiles: [], activeProfileId: null }
+  if (ONBOARDING_PREVIEW) return { profiles: [], activeProfileId: null, complete: false }
 
   const explicitPath = explicitRuntimeConfigPath()
   if (explicitPath) {
     const configFromFile = readRuntimeConfigFileSync(explicitPath)
-    if (!configFromFile) return { profiles: [], activeProfileId: null }
+    if (!configFromFile) return { profiles: [], activeProfileId: null, complete: false }
     return {
       profiles: [
         {
@@ -450,16 +466,21 @@ function loadStoredProfilesSync(): {
         },
       ],
       activeProfileId: 'custom-file',
+      complete: true,
     }
   }
 
-  const index = readRuntimeConfigIndexSync()
+  const { index, complete: indexComplete } = readRuntimeConfigIndexSync()
+  let complete = indexComplete
   const directoryPath = runtimeConfigDirectoryPath()
   const loadedProfiles: StoredRuntimeProfile[] = []
   for (const profileEntry of index.profiles) {
     const filePath = path.join(directoryPath, profileEntry.fileName)
     const configFromFile = readRuntimeConfigFileSync(filePath)
-    if (!configFromFile) continue
+    if (!configFromFile) {
+      complete = false
+      continue
+    }
     loadedProfiles.push({
       id: profileEntry.id,
       appName: profileEntry.appName,
@@ -476,6 +497,7 @@ function loadStoredProfilesSync(): {
       return {
         profiles: loadedProfiles,
         activeProfileId: LOCALHOST_OPTION_ID,
+        complete,
       }
     }
     return {
@@ -483,12 +505,14 @@ function loadStoredProfilesSync(): {
       activeProfileId: hasActive
         ? index.activeProfileId
         : loadedProfiles[loadedProfiles.length - 1]?.id || null,
+      complete,
     }
   }
 
   return {
     profiles: [],
     activeProfileId: index.activeProfileId === LOCALHOST_OPTION_ID ? LOCALHOST_OPTION_ID : null,
+    complete,
   }
 }
 
@@ -668,6 +692,7 @@ function shouldPreferLocalhostByDefault(): boolean {
 }
 const loadedProfilesState = loadStoredProfilesSync()
 let storedProfiles = loadedProfilesState.profiles
+let storedProfilesReadComplete = loadedProfilesState.complete
 const preferLocalhostRuntimeByDefault = shouldPreferLocalhostByDefault()
 let activeRuntimeOptionId = preferLocalhostRuntimeByDefault
   ? LOCALHOST_OPTION_ID
@@ -777,6 +802,7 @@ export function hydrateDesktopRuntimeConfig(): void {
 function resolveHydratedRuntimeConfig(): void {
   const loaded = loadStoredProfilesSync()
   storedProfiles = loaded.profiles
+  storedProfilesReadComplete = loaded.complete
   const preserveLocalhostRuntime =
     // The onboarding preview must not be pulled back onto the Localhost
     // option here. `make local-app` satisfies every condition below — it
@@ -994,14 +1020,18 @@ export function getDesktopRuntimeConfigState(): DesktopRuntimeConfigState {
  * Every REST an environment of this app can point at: saved profiles, Localhost, the env-var
  * environment and the active one. Side data keyed by REST may be pruned to this set.
  */
-export function getKnownDesktopRestEndpoints(): string[] {
+/**
+ * REST endpoints of every environment the app knows. `complete` is false when the saved profiles
+ * could not all be read this session, so the list may miss environments that still exist on disk.
+ */
+export function getKnownDesktopRestEndpoints(): { restUrls: string[]; complete: boolean } {
   hydrateDesktopRuntimeConfig()
-  const rests = buildRuntimeConfigOptions(storedProfiles, localhostRuntimeConfig, true).map(
+  const restUrls = buildRuntimeConfigOptions(storedProfiles, localhostRuntimeConfig, true).map(
     option => option.externalRestApiBaseUrl
   )
-  if (envRuntimeConfigured) rests.push(envRuntimeConfig.externalRestApiBaseUrl)
-  if (desktopRuntimeConfigured) rests.push(config.externalRestApiBaseUrl)
-  return rests
+  if (envRuntimeConfigured) restUrls.push(envRuntimeConfig.externalRestApiBaseUrl)
+  if (desktopRuntimeConfigured) restUrls.push(config.externalRestApiBaseUrl)
+  return { restUrls, complete: storedProfilesReadComplete }
 }
 
 export async function selectDesktopRuntimeConfigOption(optionId: string): Promise<void> {

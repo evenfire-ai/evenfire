@@ -1994,7 +1994,13 @@ export class AppService {
    */
   private refreshActiveProfileOrigin(options: { retain?: boolean } = {}): void {
     try {
-      if (options.retain) retainProfileOriginsForRestUrls(getKnownDesktopRestEndpoints())
+      if (options.retain) {
+        // A partial read lists fewer environments than exist, and retain would delete the
+        // origins of the ones it missed.
+        const known = getKnownDesktopRestEndpoints()
+        if (known.complete) retainProfileOriginsForRestUrls(known.restUrls)
+        else console.debug('[profile-origin] saved profiles were not fully read; retain skipped')
+      }
     } catch (error) {
       console.debug('[profile-origin] could not list known environments', {
         reason: error instanceof Error ? error.name : 'unknown',

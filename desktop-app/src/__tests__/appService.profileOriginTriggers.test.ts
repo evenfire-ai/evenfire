@@ -370,3 +370,159 @@ describe('onboarding and unusable RESTs (ESC-10, ESC-13)', () => {
     }
   })
 })
+
+describe('retain only runs when every saved profile was read (K7, R-16b)', () => {
+  type RuntimeConfigModule = Harness['runtimeConfig']
+
+  /** A new process on the same userData: config, store and AppService are imported again. */
+  async function restart(): Promise<{ service: Service; runtimeConfig: RuntimeConfigModule }> {
+    vi.resetModules()
+    const [{ AppService }, runtimeConfig] = await Promise.all([
+      import('../appService.js'),
+      import('../config.js'),
+    ])
+    const service = new AppService({
+      tokenStore: {
+        getSessionToken: vi.fn().mockResolvedValue(null),
+        clearSessionToken: vi.fn().mockResolvedValue(undefined),
+        setSessionToken: vi.fn().mockResolvedValue(undefined),
+      } as never,
+    }) as unknown as Service
+    service.suspendDesktopGfsUploadsForAuthBoundary = vi.fn().mockResolvedValue(undefined)
+    service.stopAllStreams = vi.fn()
+    return { service, runtimeConfig: runtimeConfig as RuntimeConfigModule }
+  }
+
+  function optionFor(runtimeConfig: RuntimeConfigModule, rest: string) {
+    const option = runtimeConfig
+      .getDesktopRuntimeConfigState()
+      .options.find(candidate => candidate.externalRestApiBaseUrl === rest)
+    if (!option?.configPath) throw new Error(`no saved profile for ${rest}`)
+    return option as typeof option & { configPath: string }
+  }
+
+  /** Stores B's origin through a real refresh, then goes back to A. */
+  async function storeOriginOfB(harness: Harness, service: Service): Promise<void> {
+    const fetchStub = stubProfileOriginFetch({ [REST_B]: ORIGIN[REST_B] })
+    await service.selectRuntimeConfig(harness.optionB.id)
+    await expectCopiedLinkEventually(service, ORIGIN[REST_B])
+    fetchStub.answers[REST_B] = 'hang'
+    await service.selectRuntimeConfig(harness.optionA.id)
+  }
+
+  /** Settles a fire-and-forget refresh that the stub answers with a 404. */
+  async function settle(): Promise<void> {
+    await new Promise(resolve => setImmediate(resolve))
+  }
+
+  /** After the profiles are readable again, B's link must still use the origin B published. */
+  async function expectOriginOfBStillServes(): Promise<void> {
+    const { service, runtimeConfig } = await restart()
+    // The server does not answer, so only what is on disk can produce B's origin.
+    stubProfileOriginFetch({})
+    await service.selectRuntimeConfig(optionFor(runtimeConfig, REST_B).id)
+    expect(await copiedGfsLink(service)).toBe(gfsLink(ORIGIN[REST_B]))
+  }
+
+  it.each([
+    ['a saved profile', 'profile'],
+    ['index.json', 'index'],
+  ] as const)('E1: with %s unreadable, startup keeps the other REST origin', async (_, broken) => {
+    const { harness, service } = await harnessFor()
+    await storeOriginOfB(harness, service)
+    const target =
+      broken === 'profile'
+        ? optionFor(harness.runtimeConfig, REST_B).configPath
+        : path.join(harness.runtimeConfig.runtimeConfigDirectoryPath(), 'index.json')
+    const original = fs.readFileSync(target, 'utf8')
+    fs.writeFileSync(target, '{ not json')
+
+    const unreadable = await restart()
+    stubProfileOriginFetch({})
+    await unreadable.service.initialize()
+    await settle()
+
+    fs.writeFileSync(target, original)
+    await expectOriginOfBStillServes()
+  })
+
+  it('E6: deleting a profile while another is unreadable keeps that REST origin', async () => {
+    const { harness, service } = await harnessFor()
+    await storeOriginOfB(harness, service)
+    await harness.runtimeConfig.saveDesktopRuntimeConfig({
+      externalRestApiBaseUrl: REST_C,
+      rpcProxyBaseUrl: 'https://rpc-c.example.test',
+      appName: 'Charlie',
+    })
+    const profileB = optionFor(harness.runtimeConfig, REST_B).configPath
+    const original = fs.readFileSync(profileB, 'utf8')
+    fs.writeFileSync(profileB, '{ not json')
+
+    const unreadable = await restart()
+    stubProfileOriginFetch({})
+    await unreadable.service.deleteRuntimeConfig(optionFor(unreadable.runtimeConfig, REST_C).id)
+    await settle()
+
+    // Deleting rewrites index.json from the profiles read this session, so B is no longer listed.
+    // The origin is keyed by REST: adding B again, with its server silent, must find it.
+    fs.writeFileSync(profileB, original)
+    const { service: restarted, runtimeConfig } = await restart()
+    stubProfileOriginFetch({})
+    await restarted.saveRuntimeConfig({
+      externalRestApiBaseUrl: REST_B,
+      rpcProxyBaseUrl: 'https://rpc-b.example.test',
+      appName: 'Environment B',
+    })
+    await settle()
+    expect(runtimeConfig.config.externalRestApiBaseUrl).toBe(REST_B)
+    expect(await copiedGfsLink(restarted)).toBe(gfsLink(ORIGIN[REST_B]))
+  })
+
+  it('E6: with every profile read, deleting a profile drops its origin', async () => {
+    const { harness, service } = await harnessFor()
+    await storeOriginOfB(harness, service)
+    stubProfileOriginFetch({})
+    await service.deleteRuntimeConfig(harness.optionB.id)
+    await settle()
+
+    // B comes back as a new environment whose server does not answer: nothing on disk may
+    // still name an origin for it.
+    const { service: restarted, runtimeConfig } = await restart()
+    stubProfileOriginFetch({})
+    await restarted.saveRuntimeConfig({
+      externalRestApiBaseUrl: REST_B,
+      rpcProxyBaseUrl: 'https://rpc-b.example.test',
+      appName: 'Environment B',
+    })
+    await settle()
+    expect(runtimeConfig.config.externalRestApiBaseUrl).toBe(REST_B)
+    expect(await copiedGfsLink(restarted)).toBe(
+      gfsLink(runtimeConfig.config.desktopProfileUiBaseUrl)
+    )
+  })
+
+  it('E1: with every profile read, startup drops the origin of a REST no profile uses', async () => {
+    const { service } = await harnessFor()
+    stubProfileOriginFetch({ [REST_D]: ORIGIN[REST_D] })
+    const discovery = await import('../profileOriginDiscovery.js')
+    await discovery.refreshProfileOrigin(REST_D, { client: service.authClient as never })
+
+    const started = await restart()
+    stubProfileOriginFetch({})
+    await started.service.initialize()
+    await settle()
+
+    const { service: restarted, runtimeConfig } = await restart()
+    stubProfileOriginFetch({})
+    await restarted.saveRuntimeConfig({
+      externalRestApiBaseUrl: REST_D,
+      rpcProxyBaseUrl: 'https://rpc-d.example.test',
+      appName: 'Delta',
+    })
+    await settle()
+    expect(runtimeConfig.config.externalRestApiBaseUrl).toBe(REST_D)
+    expect(await copiedGfsLink(restarted)).toBe(
+      gfsLink(runtimeConfig.config.desktopProfileUiBaseUrl)
+    )
+  })
+})
