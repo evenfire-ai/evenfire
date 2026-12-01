@@ -689,14 +689,31 @@ for (const [label, attempts, message, status] of [
 }
 
 test('chooses the unavailable copy by the desktop_sign_in_unavailable code, not by 409', async () => {
-  // Derived variant of `attempts desktop-unavailable` with the code swapped. Only the code says
-  // that Desktop sign-in is off here: a 409 with any other code is answered as a 503.
-  const otherConflict = () =>
-    edgeVariant(EDGE_ATTEMPT_DESKTOP_UNAVAILABLE, { error: 'oidc_attempt_rejected' })
-  await withEdge({ configuration: EDGE_CONFIGURATION, attempts: otherConflict }, async () => {
-    const response = await desktopStart(desktopStartForm())
-    await assertUnavailablePage(response, DESKTOP_SIGN_IN_COPY.startFailed, 503, 'another 409')
-  })
+  // Derived variants with the code swapped. Only the code says that Desktop sign-in is off here.
+  // A 409 with any other code is answered as a 503, so it alone cannot tell a status-keyed choice
+  // from a code-keyed one; the code at a status Profile UI keeps (400) can.
+  for (const [label, record, code, message, status] of [
+    [
+      'another 409',
+      EDGE_ATTEMPT_DESKTOP_UNAVAILABLE,
+      'oidc_attempt_rejected',
+      DESKTOP_SIGN_IN_COPY.startFailed,
+      503,
+    ],
+    [
+      'desktop_sign_in_unavailable at 400',
+      EDGE_ATTEMPT_INVALID,
+      'desktop_sign_in_unavailable',
+      DESKTOP_SIGN_IN_COPY.unavailable,
+      409,
+    ],
+  ] as const) {
+    const answer = () => edgeVariant(record, { error: code })
+    await withEdge({ configuration: EDGE_CONFIGURATION, attempts: answer }, async () => {
+      const response = await desktopStart(desktopStartForm())
+      await assertUnavailablePage(response, message, status, label)
+    })
+  }
 })
 
 test('fires unavailable for a cross-origin post, a configuration failure or an unusable attempt', async () => {
