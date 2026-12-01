@@ -1,0 +1,32 @@
+# Minikube serves profile-ui on a loopback origin, and every producer of
+# EvenDrive web links treats a loopback base as unconfigured unless its own
+# flag is set: outside a developer machine such a link points nowhere. This
+# patch is the only place that sets the flags, one per producer Deployment.
+# Development only — never copy it into a shared or production overlay.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: host-context-controller
+  namespace: control-plane
+spec:
+  template:
+    spec:
+      containers:
+        - name: host-context-controller
+          env:
+            - name: HCC_MCP_HOST_ALLOW_LOOPBACK_PROFILE_UI
+              value: "true"
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: workflow-recipes
+  namespace: control-plane
+spec:
+  template:
+    spec:
+      containers:
+        - name: workflow-recipes
+          env:
+            - name: WRC_ALLOW_LOOPBACK_PROFILE_UI
+              value: "true"

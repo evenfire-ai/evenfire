@@ -58,6 +58,13 @@ export interface OperatorConfig {
    */
   pluginWorkloadSdkEnabled: boolean
   grokSubscriptionEnabled: boolean
+  /**
+   * profile-ui origin forwarded to workflow pods that build EvenDrive web
+   * links, and whether a loopback origin may be used. WRC only forwards: the
+   * pod validates the origin and refuses a loopback one without the flag.
+   */
+  profileUiBaseUrl: string | undefined
+  allowLoopbackProfileUi: boolean
   maxWorkflowSteps: number
   workflowMaxWorkloadsPerRecipe: number
   workflowUiEgressInternalMaxItems: number
@@ -369,6 +376,10 @@ export function loadConfig(): OperatorConfig {
     enableSnippetRuntime: getEnvBool('WRC_ENABLE_SNIPPET_RUNTIME', false),
     pluginWorkloadSdkEnabled: getEnvBool('PLUGIN_WORKLOAD_SDK_ENABLED', false),
     grokSubscriptionEnabled: getEnvBool('WRC_GROK_SUBSCRIPTION_ENABLED', false),
+    profileUiBaseUrl: process.env.WRC_PROFILE_UI_BASE_URL?.trim() || undefined,
+    // Exactly "true": the flag lets loopback links out of the cluster, so a
+    // looser spelling must not turn it on.
+    allowLoopbackProfileUi: process.env.WRC_ALLOW_LOOPBACK_PROFILE_UI?.trim() === 'true',
     maxWorkflowSteps: workflowMaxSteps,
     workflowMaxWorkloadsPerRecipe,
     workflowUiEgressInternalMaxItems,

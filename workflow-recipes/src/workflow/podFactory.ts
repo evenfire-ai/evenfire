@@ -189,6 +189,28 @@ export function buildPropagatedEnv(
   return out
 }
 
+export const MCP_HOST_PROFILE_UI_ENV = Object.freeze({
+  baseUrl: 'MCP_HOST_PROFILE_UI_BASE_URL',
+  allowLoopback: 'MCP_HOST_ALLOW_LOOPBACK_PROFILE_UI',
+})
+
+/**
+ * Without a base the pod spec carries no trace of it, so the eager SDK
+ * runtime contract hash matches a WRC that predates the variable.
+ * The flag only travels with a base: on its own it has nothing to unlock.
+ */
+export function buildProfileUiEnv(
+  config: Pick<WorkflowConfig, 'profileUiBaseUrl' | 'allowLoopbackProfileUi'>,
+  names: { baseUrl: string; allowLoopback: string }
+): k8s.V1EnvVar[] {
+  if (!config.profileUiBaseUrl) return []
+  const env: k8s.V1EnvVar[] = [{ name: names.baseUrl, value: config.profileUiBaseUrl }]
+  if (config.allowLoopbackProfileUi === true) {
+    env.push({ name: names.allowLoopback, value: 'true' })
+  }
+  return env
+}
+
 function defaultWorkflowOutputSubPath(recipeName: string): string {
   return `workflow-output/${recipeName}`
 }
@@ -763,6 +785,7 @@ export function buildMcpHostPod(
               name: 'MCP_HOST_GATEWAY_URL',
               value: 'http://nginx-workflow-approval-gateway.control-plane.svc.cluster.local:8092',
             },
+            ...buildProfileUiEnv(config, MCP_HOST_PROFILE_UI_ENV),
             // Recipe pods do not mount the Host mcp-host-config ConfigMap.
             // WRC keyless-configures oauth-broker against this process, so the
             // Codex factory kill-switch and proxy URL must be on the pod.

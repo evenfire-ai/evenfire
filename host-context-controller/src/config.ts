@@ -176,6 +176,13 @@ export interface Config {
   // diagram this is the "nginx (only /mcp-host)" allowlist-proxy.
   mcpHostGatewayUrl: string
 
+  // profile-ui origin forwarded to 1st-party mcp-host pods as
+  // MCP_HOST_PROFILE_UI_BASE_URL, and whether a loopback origin may be used.
+  // HCC only forwards: mcp-host validates the origin and refuses a loopback
+  // one unless the flag reaches it too.
+  mcpHostProfileUiBaseUrl: string | undefined
+  mcpHostAllowLoopbackProfileUi: boolean
+
   // Periodic Host fullReconcile interval (seconds). Guards against silent
   // event drops on long K8s watch disconnects. 0 disables.
   hostResyncIntervalSec: number
@@ -963,6 +970,11 @@ export const config: Config = {
     'MCP_HOST_GATEWAY_URL',
     'http://nginx-workflow-approval-gateway.control-plane.svc.cluster.local:8092'
   )!,
+  mcpHostProfileUiBaseUrl: getEnv('HCC_MCP_HOST_PROFILE_UI_BASE_URL')?.trim() || undefined,
+  // Exactly "true": the flag lets loopback links out of the cluster, so a
+  // looser spelling must not turn it on.
+  mcpHostAllowLoopbackProfileUi:
+    getEnv('HCC_MCP_HOST_ALLOW_LOOPBACK_PROFILE_UI')?.trim() === 'true',
 
   // Periodic Host resync (default 5 min). 0 disables watches-only self-heal
   // for runtime-auth degraded mcp-host pods; use only for diagnostic runs.
