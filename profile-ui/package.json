@@ -1,6 +1,6 @@
 {
   "name": "clerum-profile-ui",
-  "version": "0.1.257",
+  "version": "0.1.293",
   "private": true,
   "scripts": {
     "dev": "next dev",

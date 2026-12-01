@@ -52,9 +52,16 @@ export function resolveToolIdentity(
 export function resolveToolIdentityFromRegistry(
   name: string,
   registry: ToolRegistry,
-  args: Record<string, unknown> = {}
+  args: unknown = {}
 ): ToolIdentity {
   const tool = registry.get(name)
-  const descriptor = tool?.traceDescriptor?.(args)
+  // An approved call can resume with arguments that are not an object, before
+  // executeSingleTool refuses them. A descriptor may read their fields (the
+  // workflow tools do), and only the provenance is needed here.
+  const objectArgs =
+    args !== null && typeof args === 'object' && !Array.isArray(args)
+      ? (args as Record<string, unknown>)
+      : {}
+  const descriptor = tool?.traceDescriptor?.(objectArgs)
   return resolveToolIdentity(name, descriptor)
 }
