@@ -116,24 +116,27 @@ function RecentRunsCell({ wf }: { wf: WorkflowSummary }) {
   )
 }
 
-function WorkflowActionsCell({
+export function WorkflowActionsGroup({
   wf,
   pendingTriggerKey,
   triggerModalOpen,
   onTrigger,
+  refreshing,
+  onRefresh,
 }: {
   wf: WorkflowSummary
   pendingTriggerKey: string | null
   triggerModalOpen: boolean
   onTrigger: () => void
+  refreshing: boolean
+  onRefresh: () => void
 }) {
-  const recent = useWorkflowRecentRuns(wf)
   const rowKey = workflowKey(wf)
   const isTriggering = pendingTriggerKey === rowKey
   const anotherPending = pendingTriggerKey !== null && !isTriggering
 
   return (
-    <Flex gap="small" wrap>
+    <Flex data-testid="workflow-actions" gap="small" justify="flex-end" wrap>
       <AntButton
         htmlType="button"
         type="primary"
@@ -152,13 +155,37 @@ function WorkflowActionsCell({
       <AntButton
         htmlType="button"
         type="text"
-        loading={recent.refreshing}
-        onClick={() => void recent.refresh()}
+        loading={refreshing}
+        onClick={onRefresh}
         size="small"
       >
         Refresh
       </AntButton>
     </Flex>
+  )
+}
+
+function WorkflowActionsCell({
+  wf,
+  pendingTriggerKey,
+  triggerModalOpen,
+  onTrigger,
+}: {
+  wf: WorkflowSummary
+  pendingTriggerKey: string | null
+  triggerModalOpen: boolean
+  onTrigger: () => void
+}) {
+  const recent = useWorkflowRecentRuns(wf)
+  return (
+    <WorkflowActionsGroup
+      wf={wf}
+      pendingTriggerKey={pendingTriggerKey}
+      triggerModalOpen={triggerModalOpen}
+      onTrigger={onTrigger}
+      refreshing={recent.refreshing}
+      onRefresh={() => void recent.refresh()}
+    />
   )
 }
 

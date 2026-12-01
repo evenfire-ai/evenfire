@@ -3,7 +3,17 @@ import { RightOutlined } from '@ant-design/icons'
 import { AuthContext } from '@contexts/AuthContext'
 import type { AuthContextValue } from '@contexts/AuthContext'
 import { ChatListProvider } from '@contexts/ChatListContext'
-import { Badge, Button, Card, ConfigProvider, Empty, Menu, Popover, theme as antdTheme } from 'antd'
+import {
+  Badge,
+  Button,
+  Card,
+  ConfigProvider,
+  Empty,
+  Menu,
+  Popover,
+  Table,
+  theme as antdTheme,
+} from 'antd'
 import { createRoot } from 'react-dom/client'
 import { ChatDrawer } from '@components/ChatDrawer'
 import { ChatSwitcher } from '@components/ChatSwitcher'
@@ -14,8 +24,10 @@ import { AgentTitleSelector } from '@components/agents/AgentTitleSelector'
 import { ChatStateBadge } from '@components/agents/ChatStateBadge'
 import { ModelSelector } from '@components/agents/ModelSelector'
 import { createWorkspaceTabsState, newChatTab, openChatTab } from '@lib/workspaceTabs'
+import { WorkflowActionsGroup } from '@pages/WorkflowsPage'
 import '@styles/tokens.css'
 import '../styles.css'
+import type { WorkflowSummary } from '../workflows.types'
 
 const chats = newChatTab(
   openChatTab(
@@ -37,6 +49,14 @@ const sessionStateByChatKey = {
 
 const qaModelState = {
   sessionModel: 'claude-haiku-4-5',
+}
+
+const qaWorkflow: WorkflowSummary = {
+  namespace: 'sandbox-recipes',
+  name: 'qa-visual-alignment',
+  status: 'Active',
+  createdAt: '2026-11-30T12:00:00Z',
+  triggerableByUser: true,
 }
 
 Object.assign(window, {
@@ -110,6 +130,7 @@ export function DesktopVisualQAHarness() {
         .desktop-qa-popover-probe { position: fixed; left: 12px; top: 4px; z-index: 1400; }
         .desktop-qa-menu-probe { position: absolute; left: 20px; top: 260px; z-index: 10; }
         .desktop-qa-submenu-probe { position: fixed; left: 200px; top: 110px; z-index: 1300; }
+        .desktop-qa-workflows-probe { position: absolute; left: 12px; top: 80px; width: min(720px, calc(100vw - 24px)); }
       `}</style>
       <AuthContext.Provider value={qaAuthValue}>
         <ChatListProvider
@@ -156,6 +177,42 @@ export function DesktopVisualQAHarness() {
               </Badge>
             </header>
             <RuntimeConfigDock onAddEnvironment={() => undefined} />
+            <div className="desktop-qa-workflows-probe" data-testid="workflow-alignment-probe">
+              <Table
+                columns={[
+                  { title: 'Plugin', dataIndex: 'name', key: 'name', width: '34%' },
+                  { title: 'Status', dataIndex: 'status', key: 'status', width: '17%' },
+                  { title: 'Recent Runs', dataIndex: 'runs', key: 'runs', width: '20%' },
+                  {
+                    title: 'Actions',
+                    key: 'actions',
+                    align: 'right',
+                    width: '29%',
+                    render: () => (
+                      <WorkflowActionsGroup
+                        wf={qaWorkflow}
+                        pendingTriggerKey={null}
+                        triggerModalOpen={false}
+                        onTrigger={() => undefined}
+                        refreshing={false}
+                        onRefresh={() => undefined}
+                      />
+                    ),
+                  },
+                ]}
+                dataSource={[
+                  {
+                    key: qaWorkflow.name,
+                    name: 'QA recipe',
+                    status: 'Active',
+                    runs: 'No runs yet',
+                  },
+                ]}
+                pagination={false}
+                rowKey="key"
+                size="small"
+              />
+            </div>
             <Popover
               open={notificationOpen}
               zIndex={1400}
@@ -307,16 +364,30 @@ export function DesktopVisualQAHarness() {
                           </div>
                         </div>
                         <div className="agent-chat-composer-dock" data-testid="composer-dock">
-                          <ModelSelector agentRef="alpha" chatId="chat-1" placement="up" />
                           <div className="composer">
                             <div className="composer-input-shell">
                               <div className="composer-textarea-viewport">
                                 <textarea aria-label="Agent message composer" rows={3} />
                               </div>
                               <div className="composer-input-actions">
-                                <Button type="primary" aria-label="Send message">
-                                  Send
-                                </Button>
+                                <div className="composer-reference-toolbar">
+                                  <Button
+                                    className="composer-reference-trigger"
+                                    aria-label="Add context"
+                                  >
+                                    +
+                                  </Button>
+                                </div>
+                                <div className="composer-actions-right">
+                                  <ModelSelector agentRef="alpha" chatId="chat-1" placement="up" />
+                                  <Button
+                                    className="composer-send-button"
+                                    type="primary"
+                                    aria-label="Send message"
+                                  >
+                                    Send
+                                  </Button>
+                                </div>
                               </div>
                             </div>
                           </div>

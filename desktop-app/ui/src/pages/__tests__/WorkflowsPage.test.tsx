@@ -114,6 +114,11 @@ describe('WorkflowsPage', () => {
     expect(within(dataRow).getByText('e2e-ondemand-simple')).toBeTruthy()
     expect(dataRow.textContent).not.toContain('sandbox-recipes')
     expect(within(dataRow).getByText('Active')).toBeTruthy()
+    expect(
+      within(dataRow)
+        .getByTestId('workflow-actions')
+        .classList.contains('ant-flex-justify-flex-end')
+    ).toBe(true)
 
     // No accordion / detail panel survives.
     expect(container.querySelector('.workflows-detail-card')).toBeNull()
