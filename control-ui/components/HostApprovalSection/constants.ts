@@ -14,7 +14,7 @@ export interface NativeToolMeta {
    *     (see `conditional`) and are true in their usual case.
    *   - `'skip'` (false): every other registered tool.
    * Whether a change loosens approval is not read from this field alone:
-   * `lib/approvalLoosening` decides it (spec §6.6). Required → Default on a
+   * `lib/approvalLoosening` decides it. Required → Default on a
    * Skip-default tool loosens too, and so does any change toward Skip on a
    * tool that asks by default, conditional ones included.
    */
@@ -353,17 +353,17 @@ export const TOOL_PARITY_EXCLUSIONS: ReadonlyArray<{ name: string; reason: strin
   },
 ]
 
-/** Spec §6.4: shown while the draft differs from the base. */
+/** Shown while the draft differs from the base. */
 export const UNSAVED_CHANGES_TEXT = 'Unsaved changes'
 
-/** Spec §6.6: the per-tool rows of an agent that has no approval settings of its own. */
+/** The per-tool rows of an agent that has no approval settings of its own. */
 export const CLUSTER_DEFAULT_TEXT = 'Set by the cluster default (not shown here).'
 
 export const NO_OVERRIDES_TEXT =
   'No per-tool overrides configured. All tools use their built-in approval defaults.'
 
 /**
- * Spec §6.2: what an explicit Required adds over the tool's own default. In
+ * What an explicit Required adds over the tool's own default. In
  * Auto, an admin's Required shows a card for every call of these tools
  * (`decideApproval`'s `admin_forced` cause), where their default lets
  * http_request run and sends shell commands to the model check.
@@ -373,24 +373,24 @@ export const EXPLICIT_REQUIRED_NOTES: Readonly<Record<string, string>> = {
   http_request: 'Auto asks on every HTTP request',
 }
 
-/** Spec §6.6, decision 4: the first save on an agent with no approval settings of its own. */
+/** The first save on an agent with no approval settings of its own. */
 export const FIRST_SAVE_DIALOG_TITLE = 'Give this agent its own approval settings'
 export const FIRST_SAVE_DIALOG_DESCRIPTION =
   'This agent has no approval settings of its own. This save gives it its own, with the policy you choose here.'
-/** Spec §6.6's two sentences. */
+/** The first-save dialog's two warnings. */
 export const FIRST_SAVE_NOTES: readonly string[] = [
   'The cluster rules stop applying for this agent and may have been stricter than the values shown.',
   'Channel approval cards may change their wording (with no approval settings anywhere, cards tell people to approve through the CLI).',
 ]
 export const FIRST_SAVE_POLICY_LABEL = 'Who can approve from a channel'
-/** PR A offers two; "Listed approvers only" arrives with PR B, which can add approvers. */
+/** Two policies: "Listed approvers only" needs approvers, which this page cannot add yet. */
 export const FIRST_SAVE_POLICY_OPTIONS: ReadonlyArray<{ value: FirstSavePolicy; label: string }> = [
   { value: 'channel_users', label: 'Any channel user' },
   { value: 'cli_only', label: 'Nobody (Desktop only)' },
 ]
 
 /**
- * A save the write found looser than the admin confirmed (spec §6.4 step 6),
+ * A save the write found looser than the admin confirmed (`reconfirm`),
  * when the loosening dialog cannot ask again: the section has unmounted, shows
  * another agent, or the save's edit session is no longer the open one. Nothing
  * was written. The section shows it on the same agent; the tab's root toast
@@ -408,7 +408,7 @@ export const LOOSENING_CANCEL_LABEL = 'Back to editing'
 /** A loosening item's label when its path is the first save's policy. */
 export const POLICY_ITEM_LABEL = 'Policy'
 
-/** Spec §6.6: a custom row's tool has no known default here. */
+/** A custom row's tool has no known default here. */
 const UNKNOWN_DEFAULT_TEXT =
   'As for every custom row, its default is not known here: calls may run without an approval card.'
 

@@ -14,9 +14,9 @@ import {
 import type { LooseningDialogProps } from './types'
 
 /**
- * Spec §6.6: lists every loosening item of a save; the save is not sent until
- * the admin confirms. The save protocol computes the items again at the write
- * and asks again when a new one appears (spec §6.4 step 6).
+ * Lists every loosening item of a save; the save is not sent until the admin
+ * confirms. The save protocol computes the items again at the write and asks
+ * again when a new one appears.
  */
 export function LooseningDialog({ open, items, draft, onCancel, onConfirm }: LooseningDialogProps) {
   return (

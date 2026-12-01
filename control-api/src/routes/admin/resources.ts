@@ -1044,7 +1044,7 @@ export function createAdminResourcesRouter(
             const secretRefIssue = await validateHostSecretRef(gateway, hostSpec)
             if (secretRefIssue) throw new HostSpecInvalidError(secretRefIssue)
             return gateway.updateResource(plural, req.params.name, body, ns, {
-              // Spec §6.8: the summary is computed from the read the write is
+              // The summary is computed from the read the write is
               // based on. Only a versioned PUT can change spec.approval (the
               // version rule), and for it the pre-lock read above and the locked
               // read agree, or the write conflicts. A version-less PUT leaves
@@ -1071,7 +1071,7 @@ export function createAdminResourcesRouter(
             res.status(409).json({ error: 'conflict', reason: 'resource_changed' })
             return
           }
-          // Version rule (spec §6.8): a version-less PUT whose spec.approval differs
+          // Version rule: a version-less PUT whose spec.approval differs
           // from the stored block, compared literally, is refused.
           if (err instanceof ApprovalRequiresVersionError) {
             res.status(409).json({ error: 'conflict', reason: 'approval_requires_version' })

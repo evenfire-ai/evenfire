@@ -1,15 +1,16 @@
 /**
- * Loosening items for an Approvals save (spec §6.6).
+ * Loosening items for an Approvals save.
  *
  * A change loosens when, after it, some tool call can happen without a person
  * where it needed one before. The per-tool save lists every item in a dialog,
- * and computes the items again at the write (§6.4 step 6).
+ * and computes the items again at the write (`saveTools`, step 6).
  * `looseningItemsConfirmed` is that step's check: every item at the write must
  * be among the items the admin confirmed. `sameLooseningItems` compares two
  * lists as sets.
  *
- * PR A covers `tools` changes and the first save's policy. The ceiling,
- * channel switch, policy and approver rules arrive with PR B.
+ * The Approvals tab writes only `tools` and a first save's policy, so only
+ * those rules are here. Rules for the ceiling, the channel switches, the
+ * policy and the approvers come with the editors that write them.
  *
  * `__tests__/approvalLoosening.oracle.test.ts` pins the tool rules to
  * mcp-host's own answers (mcp-host/test/fixtures/wire/mcp-host-approval-asks.json).
@@ -87,7 +88,7 @@ type Override = 'required' | 'default' | 'skip'
  * A block's stored overrides by tool name. null and undefined values read as
  * absent, as the gate's `override ?? default` does. An absent block (an
  * inheriting Host, so the first save) or an absent `tools` has none: the code
- * defaults (spec §6.6). A `tools` that is not an object is outside the CRD
+ * defaults. A `tools` that is not an object is outside the CRD
  * schema, and it also reads as the code defaults. The gate reads an override
  * only through `Object.hasOwn(tools, toolName)` (mcpApprovalGateController.ts:196),
  * which finds no tool's override in such a value.
@@ -122,15 +123,16 @@ function toolRule(
   if (from === to) return null
   const native = NATIVE_BY_NAME.get(name)
   if (native === undefined) {
-    // A custom row (spec §6.6), clerum__tool_call included: its default is unknown.
+    // A custom row, clerum__tool_call included: its default is unknown.
     return from === 'required' || to === 'skip' ? 'custom_row_unknown_default' : null
   }
   const asksByDefault = native.codeDefault === 'required' || native.conditional !== undefined
   if (to === 'skip') {
-    // Ruling 32(a) narrows spec §6.6's "Required → Default on a tool whose
-    // default is Skip loosens, and so does any change toward Skip." to tools
-    // that can ask before the change. A tool that never asks by default runs
-    // without a card both before and after a Default → Skip change.
+    // A change toward Skip loosens only on a tool that can ask before the
+    // change: an explicit Required, or a default that asks. A tool that never
+    // asks by default runs without a card both before and after a Default →
+    // Skip change, and a dialog for a change that does nothing trains admins
+    // to click through.
     return from === 'required' || asksByDefault ? 'tool_to_skip' : null
   }
   // Toward Required, or Skip → Default, never loosens.
@@ -150,20 +152,20 @@ function toolRule(
  * The loosening items of a save, at most one per path, in path order.
  *
  * - `before` is the stored block the save is built on: `undefined` for an
- *   inheriting Host, which reads as the code defaults (spec §6.6).
+ *   inheriting Host, which reads as the code defaults.
  * - `after` is the block the save writes.
- * - `ceiling` is the stored ceiling at the write. In PR A a per-tool save never
+ * - `ceiling` is the stored ceiling at the write. A per-tool save never
  *   changes it.
  * - `firstSave` adds the first save's policy rule. The save protocol keeps it
  *   aligned with `before === undefined`: its inheritance check stops a save
- *   whose block appeared or disappeared since the section's base (spec §6.4
- *   step 3). The function does not check the pair.
+ *   whose block appeared or disappeared since the section's base
+ *   (`saveTools`, step 3). The function does not check the pair.
  *
  * Paths are independent. mcp-host's answer for one tool never depends on
  * another tool's override, so the items of a multi-path save are the union of
- * its single-path items (spec A6).
+ * its single-path items.
  *
- * One cross-tool effect is registration, not asking (Ruling 21):
+ * One cross-tool effect is registration, not asking:
  * - On a Host with a GFS download store, `tools.shell_exec: false` unregisters
  *   `clerum__gfs_download`. That tightens: a call that cannot happen neither
  *   asks nor runs.
@@ -195,7 +197,7 @@ export function looseningItems(input: {
     if (rule !== null) items.push({ path: `tools.${name}`, rule })
   }
   // The open policy counts on a first save even though it is the code default:
-  // the cluster default it replaces may have been stricter (spec §6.6).
+  // the cluster default it replaces may have been stricter.
   if (input.firstSave && effectiveApproval(input.after).policy === 'open') {
     items.push({ path: 'defaultPolicy', rule: 'policy_open_on_first_save' })
   }
@@ -208,8 +210,8 @@ function itemKey(item: LooseningItem): string {
 }
 
 /**
- * Whether every item at the write is among the items the admin confirmed (spec
- * §6.4 step 6). A confirmed item that is gone by the write does not count
+ * Whether every item at the write is among the items the admin confirmed
+ * (`saveTools`, step 6). A confirmed item that is gone by the write does not count
  * against it.
  */
 export function looseningItemsConfirmed(

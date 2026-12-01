@@ -12,7 +12,7 @@ export type CustomRowState = Exclude<RowState, 'default'>
 
 export type ApprovalCeiling = EffectiveApproval['modeCeiling']
 
-/** The policy a first save writes (spec §6.6; PR A offers these two). */
+/** The policy a first save writes: one of the two the first-save dialog offers. */
 export type FirstSavePolicy = NonNullable<ToolsSaveInput['firstSavePolicy']>
 
 export interface HostApprovalSectionProps {
@@ -22,8 +22,8 @@ export interface HostApprovalSectionProps {
    * The Host the tab shows for `host`, or null while it has none: the
    * Approvals tab renders the section only once it has shown an agent, and
    * passes null while a kept page moves to another agent, until that agent's
-   * first load. If that first load fails, the tab drops the section (no
-   * section after a failed first load, C13) and shows a new one later. A save
+   * first load. If that first load fails, the tab drops the section (it has
+   * no stored base to edit from) and shows a new one later. A save
    * the dropped section was running still reports through `onSettled`, and
    * the tab then sends its outcome to the root toast, naming the agent. The
    * section takes `stored` as described in `useApprovalToolsSection`.
@@ -31,7 +31,7 @@ export interface HostApprovalSectionProps {
   stored: HostResource | null
   /** Whether that Host has no `spec.approval` of its own: a save is a first save. */
   inherited: boolean
-  /** The stored ceiling, for the loosening dialog's items (spec §6.6). */
+  /** The stored ceiling, for the loosening dialog's items. */
   ceiling: ApprovalCeiling
   /**
    * Told the outcome of each save that ends: `saved`, or the outcome that
@@ -49,7 +49,7 @@ export interface HostApprovalSectionProps {
    */
   onSettled: (outcome: ToolsSaveOutcome) => void
   /**
-   * The Save release (spec §6.4 step 10, C10, A4 L2): true while the tab's
+   * The Save release: true while the tab's
    * newest load of this agent has not settled, applied or failed. Save stays
    * disabled while it is true; Cancel and the rows do not wait for it. A tab
    * that loads after a save sets it from inside `onSettled`, so no frame shows
@@ -91,12 +91,12 @@ export interface ApprovalToolsSection {
   edit(): void
   /** Ends the edit session and drops the draft. */
   cancel(): void
-  /** Ends the edit session only if `editSession` is still the current one (spec §6.4 step 10). */
+  /** Ends the edit session only if `editSession` is still the current one. */
   close(editSession: number): void
   setRow(name: string, state: RowState): void
   addCustom(name: string, state: CustomRowState): void
   removeCustom(name: string): void
-  /** Whether the draft differs from the base on effective values (spec §6.4). */
+  /** Whether the draft differs from the base on effective values. */
   isDirty: boolean
 }
 

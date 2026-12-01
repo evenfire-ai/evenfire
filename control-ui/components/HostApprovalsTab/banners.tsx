@@ -57,19 +57,20 @@ export function manifestValuesText(values: Record<string, unknown>): string {
 }
 
 /**
- * Spec §6.7: the manifest banner's text for the values `manifestSignal`
- * found, or for none (null).
+ * The manifest banner's text for the values `manifestSignal` found, or for
+ * none (null).
  */
 export function manifestWarningText(values: Record<string, unknown> | null): string {
   return manifestBannerText(values === null ? null : manifestValuesText(values))
 }
 
 /**
- * Spec §6.3 step 7 with §6.7: the manifest warning a switch's outcome adds,
+ * The manifest warning a switch's outcome adds,
  * or null when no manifest sets the agent's settings (and for a failure). The
  * answer's own signal comes first, since it can show values; otherwise the one
  * the switch's read showed before its write, which the write may have removed
- * (security m-4). The tab's result and the root toast both take it from here.
+ * (the apiserver moves a field to the manager whose write changed it). The
+ * tab's result and the root toast both take it from here.
  */
 export function switchManifestWarning(outcome: OffSwitchOutcome): string | null {
   if (outcome.kind === 'failed') return null
@@ -79,7 +80,7 @@ export function switchManifestWarning(outcome: OffSwitchOutcome): string | null 
   return manifest.managed ? manifestWarningText(manifest.values) : null
 }
 
-/** Spec §6.2: the agent has no `spec.approval` of its own (absent or null; `{}` is its own). */
+/** The agent has no `spec.approval` of its own (absent or null; `{}` is its own). */
 export function InheritingBanner() {
   return (
     <div className="cu-banner cu-banner--info cu-host-approvals-tab__banner">
@@ -89,7 +90,7 @@ export function InheritingBanner() {
   )
 }
 
-/** Spec §6.7: a manifest also sets the settings, so the next deploy puts them back. */
+/** A manifest also sets the settings, so the next deploy puts them back. */
 export function ManifestBanner({ values }: { values: Record<string, unknown> | null }) {
   return (
     <div className="cu-banner cu-banner--info cu-host-approvals-tab__banner">

@@ -1,9 +1,9 @@
 /**
- * What the Approvals tab shows, and the Host-changed notice (spec §6.5).
+ * What the Approvals tab shows, and the Host-changed notice.
  *
  * The tab shows one Host object, composed from its loads and its own writes,
  * so that it never shows stale or another agent's values when loads and
- * writes race (spec §7 A4 S5, S6, L1).
+ * writes race.
  *
  * **Loads.** Each load takes a new epoch and is tagged with the Host. A load
  * applies only if it is the newest load this state started and its data is
@@ -44,8 +44,8 @@ export type ApprovalTabState = {
   /**
    * Whether `token` is still the newest load this state started. A load
    * stays the newest after it lands, until another starts. The tab shows a
-   * failed load's error, and releases Save, only for the newest load (spec
-   * C10, A4 L2).
+   * failed load's error, and releases Save, only for the newest load: an
+   * older load's failure no longer says anything about what is shown.
    */
   isNewestLoad(token: ApprovalLoadToken): boolean
   /**
@@ -77,10 +77,9 @@ type Leaf = { present: true; value: unknown } | { present: false }
  * What a write stored for its group's keys.
  *
  * The tools group carries `defaultPolicy` and whether the block exists on
- * every tools write, not only on a first save. This is the controller's
- * reading of spec §6.5's "with `defaultPolicy` and the block's existence on
- * a first save" (Ruling 38). The reason: the write's answer holds what was
- * stored, and the Host-changed notice the write fires starts a fresh load.
+ * every tools write, not only on a first save. The reason: the write's
+ * answer holds what was stored, and the Host-changed notice the write fires
+ * starts a fresh load.
  */
 type GroupValues =
   | { group: 'ceiling'; modeCeiling: Leaf }
@@ -162,7 +161,7 @@ function overlay(target: HostResource, values: GroupValues): void {
  * It checks data only against its own Host. A continuation that still holds
  * the state of an agent the tab no longer shows gets `true` from it, so the
  * tab checks that the state is its current one before it writes component
- * state (spec §6.5 "After unmount").
+ * state.
  */
 export function createApprovalTabState(host: string): ApprovalTabState {
   /** The epoch of the newest load this state started. */

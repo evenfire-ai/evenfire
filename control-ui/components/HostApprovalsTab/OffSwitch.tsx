@@ -31,15 +31,14 @@ import {
 import type { FailedResultProps, OffSwitchProps, SavedResultProps } from './types'
 
 /**
- * Step 7's message, verbatim, for a run that stored Manual or found it. Its
+ * The switch's success message, for a run that stored Manual or found it. Its
  * Skip list comes from the switch's own read or write (`outcome.stored`),
- * never from the page, with every stored key set to Skip whatever its name
- * (spec §6.11). The cluster-default clause shows only when that Host has no
- * approval settings of its own, as the clause says (Ruling 48(a)): the test
- * the protocol's `inherited` makes, which also covers a `saved` run whose
- * last read found the block gone. The never-ask list, the producer fixture's
- * (spec §6.11), is "listed below", in the read view's disclosure (Ruling
- * 48(b)).
+ * never from the page, with every stored key set to Skip whatever its name.
+ * The cluster-default clause shows only when that Host has no approval
+ * settings of its own, as the clause says: the test the protocol's
+ * `inherited` makes, which also covers a `saved` run whose last read found
+ * the block gone. The never-ask list, the mcp-host producer fixture's, is
+ * "listed below", in the read view's disclosure.
  */
 function SavedMessage({ outcome }: SavedResultProps) {
   const block = approvalBlockOf(outcome.stored)
@@ -66,9 +65,9 @@ function SavedMessage({ outcome }: SavedResultProps) {
 }
 
 /**
- * Step 7's manifest addition, worded as the manifest banner (spec §6.7,
- * Ruling 47), from the switch's own read before its write, or its write's
- * answer (`switchManifestWarning`, which the root toast also uses).
+ * The success message's manifest addition, worded as the manifest banner,
+ * from the switch's own read before its write, or its write's answer
+ * (`switchManifestWarning`, which the root toast also uses).
  */
 function ManifestWarning({ outcome }: SavedResultProps) {
   const warning = switchManifestWarning(outcome)
@@ -91,20 +90,20 @@ function FailedResult({ outcome }: FailedResultProps) {
 }
 
 /**
- * "Set to Manual now" (spec §6.3), with PR A's static line and its link
- * (spec §6.2, §6.10), and the outcome of the last run this tab showed (steps
- * 6 and 7).
+ * "Set to Manual now", with its static line and link, and the outcome of the
+ * last run this tab showed.
  *
  * It needs no loaded data, so the tab renders it in every state, and it is
- * never disabled from the page's copy of the ceiling (C6). While a run goes
- * on for the agent, started in this tab or another, every tab that shows the
- * agent reads "Setting Manual…" and ignores a press (step 1, R19). The button
+ * never disabled from the page's copy of the ceiling, which can be older than
+ * the Host. While a run goes on for the agent, started in this tab or another,
+ * every tab that shows the agent reads "Setting Manual…" and ignores a press,
+ * since the switch is single-flight per agent. The button
  * then has `aria-disabled`, not `disabled`, so the admin who pressed it keeps
  * the focus, as with the tab's Retry.
  *
  * The message's polite live region is mounted with the switch and stays
- * empty until a run settles here, so the message is announced as it appears
- * (review finding 1): a polite region inserted with its text already in it is
+ * empty until a run settles here, so the message is announced as it appears:
+ * a polite region inserted with its text already in it is
  * not reliably announced. It holds the message only. The never-ask disclosure
  * and the manifest warning sit beside it, so opening the disclosure re-reads
  * nothing. Their box takes the result's style only while it shows one. A

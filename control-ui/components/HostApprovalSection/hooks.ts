@@ -18,7 +18,7 @@ function hostName(host: HostResource | null): string | null {
   return typeof name === 'string' && name.length > 0 ? name : null
 }
 
-/** The base a save builds on: the stored `tools` as the protocol compares them (spec §6.4 step 4). */
+/** The base a save builds on: the stored `tools` as the protocol compares them (`saveTools`, step 4). */
 function baseOf(stored: ApprovalToolsStored): ApprovalToolsBase {
   if (stored.inherited) return { tools: undefined, inherited: true }
   const tools = approvalBlockOf(stored.host)?.tools
@@ -49,9 +49,10 @@ function isDirty(state: ApprovalToolsSectionState): boolean {
 }
 
 /**
- * New data from the tab (spec §6.4): a clean section takes it as stored, base
- * and draft; a dirty one updates stored only, so the base stays what it was
- * when editing started (A4 S2). Another agent's data, or none, ends the edit
+ * New data from the tab: a clean section takes it as stored, base and draft;
+ * a dirty one updates stored only, so the base stays what it was when editing
+ * started, and a save writes only over that base. Another agent's data, or
+ * none, ends the edit
  * session: a draft never moves from one agent to another.
  */
 function take(
@@ -76,8 +77,8 @@ function withDraft(
 }
 
 /**
- * The per-tool section's state, `{ stored, base, draft, editing }` (spec
- * §6.4): `stored` is what the section last took from its props, `base` is
+ * The per-tool section's state, `{ stored, base, draft, editing }`: `stored`
+ * is what the section last took from its props, `base` is
  * `stored` when Edit was pressed, and `draft` is the edit. Each Edit starts a
  * new edit session with its own token; `close` ends only the session it names.
  *

@@ -148,9 +148,10 @@ function subscriptionInventoryMessage(error: unknown, brand: string): string {
 // The older saves read the Host with this signal. It is never aborted: its only
 // job is to keep that read out of the shared in-flight GET map in lib/api, so it
 // cannot join a read of the Host whose spec is older than the version the save
-// sends (spec R16). Aborting it, on an agent change or on unmount, would drop a
-// save the admin pressed (the PUT would not be sent) and land an AbortError in
-// the error state of a page that is gone.
+// sends: its PUT would then put back an older approval block. Aborting it, on
+// an agent change or on unmount, would drop a save the admin pressed (the PUT
+// would not be sent) and land an AbortError in the error state of a page that
+// is gone.
 const NEVER_ABORTED_SIGNAL = new AbortController().signal
 
 function AgentActionsMenu({ busy, onDelete }: { busy: boolean; onDelete: () => void }) {
@@ -978,7 +979,8 @@ export default function HostDetailsPage() {
 
     // The version comes first: it is the version the form was built from, taken
     // before this save's own read of the Host, so the PUT never carries a version
-    // newer than the read its spec came from (spec R16). With none, nothing is sent.
+    // newer than the read its spec came from, which would put back an older
+    // approval block. With none, nothing is sent.
     const formResourceVersion = formResourceVersionRef.current
     if (!formResourceVersion) {
       setError(HOST_RELOAD_TO_SAVE_MESSAGE)
@@ -1160,7 +1162,7 @@ export default function HostDetailsPage() {
       return false
     }
 
-    // Version first, as in saveHost (spec R16).
+    // Version first, as in saveHost.
     const formResourceVersion = formResourceVersionRef.current
     if (!formResourceVersion) {
       setError(HOST_RELOAD_TO_SAVE_MESSAGE)
@@ -1364,7 +1366,7 @@ export default function HostDetailsPage() {
   // overwritten (AP-6), surfacing the same reload guidance as the other saves.
   const persistGuardrails = useCallback(
     async (next: HostGuardrails) => {
-      // Version first, as in saveHost (spec R16). The section needs a rejection
+      // Version first, as in saveHost. The section needs a rejection
       // to skip its success toast, so the refusal throws.
       const formResourceVersion = formResourceVersionRef.current
       if (!formResourceVersion) {
@@ -1664,8 +1666,8 @@ export default function HostDetailsPage() {
           </>
         )}
 
-        {/* The Approvals tab owns its loads, states and saves (spec §6.5); it
-            reads nothing of the page's. */}
+        {/* The Approvals tab owns its loads, states and saves; it reads
+            nothing of the page's. */}
         {activeTab === 'approvals' && (
           <HostApprovalsTab
             host={routeName}

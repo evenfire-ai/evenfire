@@ -92,20 +92,21 @@ function ReadViewsSkeleton() {
 }
 
 /**
- * The Approvals tab of one agent (spec §6.2, §6.3, §6.5, §6.12). It owns its
+ * The Approvals tab of one agent. It owns its
  * loads, its error and loading state and its mounted flag, and reads nothing
  * of the page's. It shows "Set to Manual now", the read views of the approval
  * settings and the per-tool section.
  *
  * **Loads.** Each load reads `/detail` with its own signal, so it never joins an
- * older read (R9), and takes a new epoch in the agent's display state
+ * older read that could predate a write, and takes a new epoch in the agent's
+ * display state
  * (lib/hostApprovalDisplay). A load applies to the display state the tab shows
  * when it lands, only if it is that state's newest load and holds that agent's
  * Host. The newest load's settling, applied or failed, releases Save; its
  * failure shows in the tab's banner with Retry, and stays there while a newer
  * load runs, so Retry keeps the focus. A first load that fails shows
- * no section (C13); once the tab has shown an agent, the section stays mounted,
- * so a save in flight keeps its section (C10, R27).
+ * no section, as there is no stored base to edit from; once the tab has shown
+ * an agent, the section stays mounted, so a save in flight keeps its section.
  *
  * **Saves.** The per-tool section reports every save that ends through
  * `onSettled`, with the callback of the render where Save was pressed. While
@@ -113,20 +114,20 @@ function ReadViewsSkeleton() {
  * the save, a saved answer seeds the tools group of the display state it shows
  * now, and the tab shows the success toast; the section shows every other
  * outcome. Otherwise the save writes nothing to the tab and reports through
- * the root toast, naming the agent (spec §6.5 "After unmount"). That includes
+ * the root toast, naming the agent. That includes
  * a save whose section the tab dropped meanwhile (a kept page whose next
  * agent's first load failed): a section shown again is a new one, which knows
  * nothing of the save. Every save that ends fires the Host-changed notice,
  * which loads again every Approvals tab of that agent, this one included.
  *
  * **Set to Manual now.** The switch shows in every state of the tab, the
- * first load's skeleton and a failed first load included, always in one place
- * (C13). Only the press that starts a run for the agent reports it (spec
- * §6.3 step 1). While the tab is mounted and shows that agent, its outcome
+ * first load's skeleton and a failed first load included, always in one
+ * place. Only the press that starts a run for the agent reports it. While the
+ * tab is mounted and shows that agent, its outcome
  * shows in the tab, and the switch's own read or write seeds the ceiling
  * group of the display state it shows now; a failure also goes to the root
- * toast. Otherwise the outcome goes to the root toast, naming the agent (spec
- * §6.3 step 7). Every run that ends fires the Host-changed notice.
+ * toast. Otherwise the outcome goes to the root toast, naming the agent.
+ * Every run that ends fires the Host-changed notice.
  *
  * **Another agent.** A kept instance given another agent starts a new view in
  * the same render, so nothing of the previous agent shows; the section ends its
@@ -142,7 +143,7 @@ export function HostApprovalsTab({ host, onRetry }: HostApprovalsTabProps) {
   if (view.host !== host) setView(viewOf(host))
 
   // The tab drops the section while the agent it shows has nothing to show and
-  // its newest load failed (C13). Each time it shows the section again, the
+  // its newest load failed. Each time it shows the section again, the
   // section is a new instance, with a new generation.
   const failedWithNothingShown = view.snapshot === null && view.loadError !== null
   const showSection = shownOnce && !failedWithNothingShown
@@ -158,7 +159,7 @@ export function HostApprovalsTab({ host, onRetry }: HostApprovalsTabProps) {
   const controllersRef = useRef(new Set<AbortController>())
   // What continuations check: the view the tab shows, and the generation of
   // the section it shows (null while none). Written when a render commits, so
-  // a render React never commits does not move them (Ruling 41(1)).
+  // a render React never commits does not move them.
   const viewRef = useRef(view)
   const shownSectionRef = useRef<number | null>(null)
   useLayoutEffect(() => {
@@ -177,7 +178,7 @@ export function HostApprovalsTab({ host, onRetry }: HostApprovalsTabProps) {
     }
   }, [])
 
-  // Ruling 46: a Retry whose load applies removes the banner, and with it the
+  // A Retry whose load applies removes the banner, and with it the
   // Retry that had the focus. The focus then moves to the tab's first
   // heading, unless the admin has put it somewhere else since. `retriedRef`
   // holds the display state whose Retry started the newest load.
@@ -215,7 +216,8 @@ export function HostApprovalsTab({ host, onRetry }: HostApprovalsTabProps) {
       return
     }
     // The newest load failed, or answered with no Host of this agent: the
-    // banner says so, and Save is released all the same (C10, A4 L2).
+    // banner says so, and Save is released all the same, so the admin can
+    // save again once the newest load has settled.
     const message = result.kind === 'failed' ? messageOf(result.error) : NOT_THIS_AGENT_MESSAGE
     setView(shown =>
       shown.state === current.state ? { ...shown, loadPending: false, loadError: message } : shown
@@ -227,14 +229,14 @@ export function HostApprovalsTab({ host, onRetry }: HostApprovalsTabProps) {
       const token = target.state.startLoad()
       const controller = new AbortController()
       controllersRef.current.add(controller)
-      // The last failure stays shown until this load settles (review R45(6)).
+      // The last failure stays shown until this load settles, so Retry keeps the focus.
       setView(shown =>
         shown.state !== target.state || shown.loadPending ? shown : { ...shown, loadPending: true }
       )
       void (async () => {
         let result: LoadResult
         try {
-          // Spec §6.5: its own signal, so the read never joins an older one.
+          // Its own signal, so the read never joins an older one.
           const detail = await getHostDetailBundle(target.host, { signal: controller.signal })
           result = { kind: 'answered', host: detail?.host }
         } catch (error) {
@@ -255,8 +257,8 @@ export function HostApprovalsTab({ host, onRetry }: HostApprovalsTabProps) {
     // change, so one first load and one subscription serve it.
     const target = view
     load(target)
-    // Spec §6.5: an approval write for this agent that settles, in this
-    // document or another, loads the tab again.
+    // An approval write for this agent that settles, in this document or
+    // another, loads the tab again.
     return subscribeHostChanged(target.host, () => load(target))
     // The other fields of `view` change with every load.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -266,11 +268,10 @@ export function HostApprovalsTab({ host, onRetry }: HostApprovalsTabProps) {
     (savedHost: string, savedSection: number, outcome: ToolsSaveOutcome): void => {
       try {
         const current = viewRef.current
-        // Spec §6.5 "After unmount": a save whose tab is gone, or now shows
-        // another agent, writes nothing to the tab and reports through the
-        // root toast, naming the agent. So does a save whose section the tab
-        // dropped meanwhile (review I1): no section on screen can show its
-        // outcome.
+        // A save whose tab is gone, or now shows another agent, writes
+        // nothing to the tab and reports through the root toast, naming the
+        // agent. So does a save whose section the tab dropped meanwhile: no
+        // section on screen can show its outcome.
         if (
           !mountedRef.current ||
           current.host !== savedHost ||
@@ -293,8 +294,8 @@ export function HostApprovalsTab({ host, onRetry }: HostApprovalsTabProps) {
         }
         // The section that ran the save shows every other outcome itself.
       } catch (error) {
-        // Ruling 51 (review finding 4's sibling): showing the outcome threw,
-        // a bug (a root-toast listener that throws, say). It is reported with
+        // Showing the outcome threw, a bug (a root-toast listener that
+        // throws, say). It is reported with
         // console.warn, since control-ui has no client logger (lib/api.ts and
         // lib/hostApprovalSave.ts report caught errors so). It is not
         // rethrown: the section calls this from its own settle step, which
@@ -315,16 +316,17 @@ export function HostApprovalsTab({ host, onRetry }: HostApprovalsTabProps) {
     (ranHost: string, outcome: OffSwitchOutcome): void => {
       try {
         const current = viewRef.current
-        // Spec §6.3 step 7: an outcome shows in the tab that ran the switch
-        // while it is mounted and shows that agent. Otherwise it goes to the
-        // root toast, naming the agent, and writes nothing to the tab (C18).
+        // An outcome shows in the tab that ran the switch while it is mounted
+        // and shows that agent. Otherwise it goes to the root toast, naming
+        // the agent, and writes nothing to the tab, which shows something else
+        // now.
         if (!mountedRef.current || current.host !== ranHost) {
           const toast = offSwitchContinuationToast(ranHost, outcome, switchManifestWarning(outcome))
           emitRootToast(toast.message, toast.options)
           return
         }
         // The switch's own read or write seeds the ceiling group of the
-        // display state the tab shows now (spec §6.5), which a kept instance
+        // display state the tab shows now, which a kept instance
         // may have made since the run started; a load that started before it
         // does not undo it. Before any load has applied, the state records it
         // and the snapshot stays null.
@@ -343,9 +345,10 @@ export function HostApprovalsTab({ host, onRetry }: HostApprovalsTabProps) {
           showToast(toast.message, toast.options)
         }
       } finally {
-        // Ruling 43(b): every settled switch loads every Approvals tab of the
-        // agent again, this one included, even when showing its outcome threw
-        // (review finding 4). The caller reports that throw.
+        // Every settled switch loads every Approvals tab of the agent again,
+        // this one included, even when showing its outcome threw: an extra
+        // load is harmless, and it never misses a write that may have landed.
+        // The caller reports that throw.
         notifyHostChanged(ranHost)
       }
     },
@@ -354,11 +357,11 @@ export function HostApprovalsTab({ host, onRetry }: HostApprovalsTabProps) {
 
   const setManual = useCallback((): void => {
     const target = viewRef.current
-    // Spec §6.3 step 1: only the press that starts a run reports it. A press
+    // Only the press that starts a run reports it. A press
     // while a run goes on for this agent, from this tab or another, is
     // ignored: the protocol would hand back the running promise.
     if (isSettingManual(target.host)) return
-    // The decision is the switch's own read's (C6). Page data gives only the
+    // The decision is the switch's own fresh read's. Page data gives only the
     // namespace, which the fallback uses when no read of the run answers.
     const namespace = namespaceOf(target.snapshot)
     setView(shown => (shown.state === target.state ? { ...shown, switchResult: null } : shown))
@@ -383,7 +386,7 @@ export function HostApprovalsTab({ host, onRetry }: HostApprovalsTabProps) {
         }
       )
       .catch((error: unknown) => {
-        // Review finding 4: showing the outcome threw, a bug (a root-toast
+        // Showing the outcome threw, a bug (a root-toast
         // listener that throws, say). settleSwitch fired the notice all the
         // same. The error is reported with console.warn, as a run's own throw
         // is, rather than becoming an unhandled rejection.
@@ -420,7 +423,7 @@ export function HostApprovalsTab({ host, onRetry }: HostApprovalsTabProps) {
           {manifest.managed ? <ManifestBanner values={manifest.values} /> : null}
         </>
       ) : null}
-      {/* Spec §6.3: in every state of the tab, and always in this place, so a
+      {/* In every state of the tab, and always in this place, so a
           load that lands keeps its result and its focus. */}
       <OffSwitch host={view.host} result={view.switchResult} onSetManual={setManual} />
       {view.snapshot !== null ? (

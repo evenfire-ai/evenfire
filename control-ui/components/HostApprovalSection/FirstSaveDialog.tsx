@@ -17,8 +17,8 @@ function isFirstSavePolicy(value: string): value is FirstSavePolicy {
 }
 
 /**
- * The first per-tool save on an agent with no approval settings of its own
- * (spec §6.6, decision 4): a required policy, with Save disabled until the
+ * The first per-tool save on an agent with no approval settings of its own:
+ * a required policy, with Save disabled until the
  * admin chooses one. Nothing is chosen for them. The section mounts it for
  * each first save, so no earlier choice carries over.
  */

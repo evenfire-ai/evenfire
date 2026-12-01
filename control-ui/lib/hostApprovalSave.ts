@@ -1,7 +1,8 @@
 /**
  * The two approval writes of the Approvals tab, and the clock their requests
- * time out on: the per-tool save (spec §6.4 steps 2–14) and "Set to Manual
- * now" (spec §6.3 steps 1–6).
+ * time out on: the per-tool save and "Set to Manual now". Comments number each
+ * protocol's steps (the per-tool save's 2–14, the switch's 1–7); a number
+ * labels the code that takes that step, or names the caller's part.
  *
  * The store orders the writes, not the browser. Every PUT carries the version
  * of its own fresh read, so control-api answers 409 when anything wrote the
@@ -9,7 +10,7 @@
  * only its own leaves: the per-tool save the `tools.<name>` leaves the admin
  * changed (and `defaultPolicy` on a first save), the switch
  * `modeCeiling: manual`. Every other value is the fresh read's. Every
- * comparison is on effective values (spec decision 13, ./approvalEffective).
+ * comparison is on effective values (./approvalEffective).
  *
  * Requests go through the real `lib/api` client. Each carries its own signal,
  * so no read joins another read in flight, and that signal is aborted on the
@@ -19,8 +20,8 @@
  *
  * `saveTools` keeps no state between calls: its caller owns single-flight, the
  * draft, the dialogs and every message on screen. The switch is single-flight
- * per Host for the whole page, so it keeps the running switches here (spec
- * §6.3 step 1); its caller owns the report (step 7).
+ * per Host for the whole page, so it keeps the running switches here (step
+ * 1); its caller owns the report (step 7).
  */
 import { HOST_RELOAD_TO_SAVE_MESSAGE } from '@constants/hostDetails'
 import { type HostResource, REQUEST_TIMED_OUT_MESSAGE, apiSend, getHost } from './api'
@@ -50,7 +51,7 @@ export const realApprovalClock: ApprovalClock = {
 
 let approvalClock: ApprovalClock = realApprovalClock
 let approvalRandom: ApprovalRandom = Math.random
-/** Spec §6.3 step 1: the switch running for each Host in this page. */
+/** The switch's step 1: the switch running for each Host in this page. */
 const runningSwitches = new Map<string, Promise<OffSwitchOutcome>>()
 /** Told whenever a switch starts or ends, for any Host. */
 const settingManualListeners = new Set<() => void>()
@@ -79,21 +80,21 @@ export function __resetHostApprovalSaveForTests(): void {
   settingManualListeners.clear()
 }
 
-/** Spec §6.4 step 2, and A4 C1: each request of a per-tool save. */
+/** How long each request of a per-tool save may take before its timer aborts it. */
 const PER_TOOL_REQUEST_TIMEOUT_MS = 10_000
-/** Spec §6.4 step 8: read-and-PUT pairs before giving up. */
+/** Step 8: read-and-PUT pairs before giving up. */
 const PER_TOOL_MAX_ATTEMPTS = 3
 
-/** Spec §6.4 step 4, for `{ kind: 'conflict' }`. */
+/** Step 4, for `{ kind: 'conflict' }`. */
 export const TOOLS_CHANGED_MESSAGE =
   'These settings changed since you opened them. Reload to see the latest.'
-/** Spec §6.4 step 3, for `{ kind: 'created_elsewhere' }`. */
+/** Step 3, for `{ kind: 'created_elsewhere' }`. */
 export const APPROVAL_CREATED_ELSEWHERE_MESSAGE =
   "This agent's approval settings were just created elsewhere. Reload to see them."
 const MAYBE_MESSAGE = 'The save may not have applied. Reload to check.'
 const GAVE_UP_MESSAGE = 'The agent kept changing while saving. Try again.'
 
-/** Spec §6.4 step 9, for `{ kind: 'not_stored' }`; the caller shows what is live after it. */
+/** Step 9, for `{ kind: 'not_stored' }`; the caller shows what is live after it. */
 export function notStoredMessage(fields: readonly string[]): string {
   return `This cluster's Host schema is older than this Control UI and did not store: ${fields.join(', ')}. Ask your platform team to apply the current CRDs.`
 }
@@ -103,13 +104,16 @@ export type ToolsSaveInput = {
   host: string
   /**
    * The section's base `tools`, as stored: `spec.approval.tools` of the read
-   * or write response the section last took while clean, before Edit (spec A4
-   * S2). `undefined` when that block had no `tools`, or there was no block.
+   * or write response the section last took while clean, before Edit. The
+   * save writes only while the stored `tools` still equal it (or already hold
+   * the draft). `undefined` when that block had no `tools`, or there was no
+   * block.
    */
   base: Record<string, unknown> | undefined
   /**
    * Whether that same read had no `spec.approval` (absent or null): the save
-   * is the first save on an inheriting Host (spec decision 4).
+   * is the first save on an inheriting Host, which also writes the policy
+   * chosen in the first-save dialog.
    */
   baseInherited: boolean
   /** Every override the admin wants: true is Required, false is Skip, absent is Default. */
@@ -139,7 +143,7 @@ export type ToolsSaveInput = {
  *   of a 4xx PUT other than 409 and 422 (a 401 has already gone down the
  *   session path), or the refusal of a read that carried no version.
  * - `maybe`: the PUT got no answer or a 5xx, and the re-read did not show the
- *   draft stored (or failed). The write may still land (spec §6.4, known limit).
+ *   draft stored (or failed). The write may still land later: a known limit.
  * - `gave_up`: every attempt's PUT met a 409. Nothing was written.
  */
 export type ToolsSaveOutcome =
@@ -321,7 +325,7 @@ async function decideFromReread(
   return { kind: 'maybe', message: MAYBE_MESSAGE }
 }
 
-/** Saves the per-tool overrides of one agent (spec §6.4 steps 2–14). */
+/** Saves the per-tool overrides of one agent (steps 2–14). */
 export async function saveTools(input: ToolsSaveInput): Promise<ToolsSaveOutcome> {
   const { firstSavePolicy } = input
   if (input.baseInherited !== (firstSavePolicy !== undefined)) {
@@ -365,7 +369,8 @@ export async function saveTools(input: ToolsSaveInput): Promise<ToolsSaveOutcome
       : { ...freshBlock, tools }
 
     // Step 6: from the fresh block to the next one, at the fresh ceiling. A
-    // first save is measured against the code defaults (spec §6.6).
+    // first save is measured against the code defaults: the page cannot read
+    // the cluster default it replaces.
     const items = looseningItems({
       before: firstSave ? undefined : freshBlock,
       after: nextBlock,
@@ -421,14 +426,15 @@ export async function saveTools(input: ToolsSaveInput): Promise<ToolsSaveOutcome
   return { kind: 'gave_up', message: GAVE_UP_MESSAGE }
 }
 
-/** Spec §6.3 step 2, and A4 C1: each request of a switch run. */
+/** How long each request of a switch run may take before its timer aborts it. */
 const OFF_SWITCH_REQUEST_TIMEOUT_MS = 8_000
-/** Spec §6.3 step 4: no attempt starts later than this after the call. */
+/** Step 4: no attempt starts later than this after the call. */
 const OFF_SWITCH_BUDGET_MS = 20_000
 /**
- * Spec §6.3 step 4's jitter. Retry n waits a random time in [half, whole) of
+ * Step 4's jitter. Retry n waits a random time in [half, whole) of
  * min(cap, base · 2^(n−1)): never less than 125 ms, never more than 2 s, so six
- * retries take under 8 s whatever the random source draws (A4 L3).
+ * retries take under 8 s whatever the random source draws, well inside the
+ * 20 s budget.
  */
 const OFF_SWITCH_BACKOFF_BASE_MS = 250
 const OFF_SWITCH_BACKOFF_CAP_MS = 2_000
@@ -456,13 +462,13 @@ const NO_HOST_MESSAGE = 'Control API answered without a Host.'
  *   is that read. `inherited` is true when the Host has no `spec.approval`
  *   (absent or null). mcp-host reads the ceiling from the Host's own block
  *   only, so such a Host runs Manual, and the switch never creates the block
- *   (spec §6.3 step 3).
+ *   (step 3).
  * - `failed`: nothing this run sent is known to have stored Manual. `message`
  *   is the last error: the client's formatted error of the last request,
  *   `REQUEST_TIMED_OUT_MESSAGE` for one the 8 s timer ended, each
  *   `field: message` of a 422, the step-9 message for a PUT answer that does
- *   not hold Manual, or spec §6.5's "Reload the page to save" for a read with
- *   no version. `fallback` is the how-to's kubectl command (step 6).
+ *   not hold Manual, or "Reload the page to save" for a read with no
+ *   version. `fallback` is the how-to's kubectl command (step 6).
  *   `mayHaveSaved` is true when a PUT of this run may still have stored
  *   Manual: one was sent and its answer was lost, timed out, a 5xx or a 2xx
  *   with no Host, and no later answer of the run settled the ceiling. The run
@@ -473,7 +479,7 @@ export type OffSwitchOutcome =
   | { kind: 'already'; stored: HostResource; inherited: boolean }
   | { kind: 'failed'; message: string; fallback: string; mayHaveSaved: boolean }
 
-/** An attempt the run makes again (spec §6.3 step 4), after `retryAfterMs` and a backoff. */
+/** An attempt the run makes again (step 4), after `retryAfterMs` and a backoff. */
 type OffSwitchRetry = { kind: 'retry'; message: string; retryAfterMs: number }
 
 type OffSwitchRun = {
@@ -490,7 +496,7 @@ type OffSwitchRun = {
 }
 
 /**
- * "Set to Manual now" for agent `host` (spec §6.3 steps 1–6). It lowers the
+ * "Set to Manual now" for agent `host` (steps 1–6). It lowers the
  * ceiling to `manual` and changes nothing else in `spec`.
  *
  * Single-flight per Host in this page (step 1): a call while a switch runs
@@ -500,7 +506,8 @@ type OffSwitchRun = {
  *
  * `options.namespace` is the Host's namespace as the calling tab last loaded
  * it. Only the failure's kubectl fallback uses it, and only when no read of
- * this run succeeded: the switch decides nothing from page data (spec A5 C6).
+ * this run succeeded: the switch decides nothing from page data, which can be
+ * older than the Host.
  */
 export function setManualNow(
   host: string,
@@ -553,7 +560,7 @@ function notifySettingManual(): void {
   }
 }
 
-/** Spec §6.3 steps 2–6, on the clock and random source of the call. */
+/** Steps 2–6, on the clock and random source of the call. */
 async function runOffSwitch(
   host: string,
   callerNamespace: string | undefined
@@ -580,21 +587,23 @@ async function runOffSwitch(
   }
 }
 
-/** One attempt (spec §6.3 steps 2–5): a fresh read, and a PUT unless it is already Manual. */
+/** One attempt (steps 2–5): a fresh read, and a PUT unless it is already Manual. */
 async function offSwitchAttempt(run: OffSwitchRun): Promise<OffSwitchOutcome | OffSwitchRetry> {
   const { clock, host } = run
-  // Step 2: a read of its own; the signal keeps it out of the in-flight GET join (C9).
+  // Step 2: a read of its own; the signal keeps it out of the in-flight GET join.
   const read = await timed(clock, OFF_SWITCH_REQUEST_TIMEOUT_MS, signal =>
     getHost(host, { signal })
   )
   if (read.state === 'failed') {
     const status = read.timedOut ? undefined : statusOf(read.error)
     const message = read.timedOut ? REQUEST_TIMED_OUT_MESSAGE : messageOf(read.error)
-    // Step 6 (ruling 35): a 4xx other than 409 and 429 ends the run, as on the
-    // PUT. apiGet has already sent a 401 down the session path, once. A session
-    // change during the read raises the same 401 error, without calling the
-    // session handler (api.ts, assertNetworkCurrent), so that run ends too,
-    // with "Session expired". That is intended (ruling 36).
+    // Step 6: a 4xx other than 409 and 429 ends the run, as on the PUT: a
+    // 401, 403 or 404 does not change within 20 s, and a kill switch reports
+    // a failure at once. apiGet has already sent a 401 down the session path,
+    // once. A session change during the read raises the same 401 error,
+    // without calling the session handler (api.ts, assertNetworkCurrent), so
+    // that run ends too, with "Session expired". That is intended: a run under
+    // a changed identity should be started by the new identity.
     if (status !== undefined && status < 500 && status !== 409 && status !== 429) {
       return offSwitchFailed(run, message)
     }
@@ -669,7 +678,7 @@ async function offSwitchAttempt(run: OffSwitchRun): Promise<OffSwitchOutcome | O
 /**
  * Whether mcp-host runs this block's ceiling as Manual. It reads the ceiling
  * from the Host's own block only, so no block, and an absent or invalid
- * ceiling, are Manual (spec decision 13).
+ * ceiling, are Manual.
  */
 function ceilingIsManual(block: Record<string, unknown> | undefined): boolean {
   return effectiveApproval(block).modeCeiling === 'manual'
@@ -738,7 +747,7 @@ function offSwitchFailed(
 }
 
 /**
- * Spec §6.3 step 6: the how-to's command that lowers the ceiling by hand. The
+ * Step 6: the how-to's command that lowers the ceiling by hand. The
  * admin pastes it into a shell, so a name or namespace that is no Kubernetes
  * name (no Host can have one) stays a placeholder, as does a namespace nothing
  * gave. Exported for the tab, which shows it for a run that threw.

@@ -1,11 +1,11 @@
 /**
- * Version rule for Host writes (spec 2026-11-24-control-ui-approval-settings
- * §6.8): a write whose `spec.approval` differs from the stored block, compared
- * literally (CRD defaults and pruning are not applied), must carry the stored
- * `metadata.resourceVersion`, because only a versioned write is fenced against
- * a stale client replaying an old approval block. A block that leaves out a
- * value the CRD defaulted on the stored block therefore differs, even though
- * the apiserver would store the same block again.
+ * Version rule for Host writes: a write whose `spec.approval` differs from the
+ * stored block, compared literally (CRD defaults and pruning are not applied),
+ * must carry the stored `metadata.resourceVersion`, because only a versioned
+ * write is fenced against a stale client replaying an old approval block. A
+ * block that leaves out a value the CRD defaulted on the stored block
+ * therefore differs, even though the apiserver would store the same block
+ * again.
  */
 
 function isRecord(value: unknown): value is Record<string, unknown> {

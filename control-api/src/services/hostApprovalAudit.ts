@@ -1,8 +1,8 @@
 /**
- * Audit line for a Host's `spec.approval` (spec 2026-11-24-control-ui-approval-settings
- * §6.8). Every approval change made through control-api leaves one structured
- * log line that lists what changed field by field, so an operator can answer
- * "who widened this agent's approvals, and when" from the log alone.
+ * Audit line for a Host's `spec.approval`. Every approval change made through
+ * control-api leaves one structured log line that lists what changed field by
+ * field, so an operator can answer "who widened this agent's approvals, and
+ * when" from the log alone.
  *
  * Completeness: every changed mcp-host native tool is always listed; other
  * changed tools are capped (`MAX_TOOL_KEYS`) and the rest are counted in
@@ -102,7 +102,7 @@ type Walk = {
 }
 
 /**
- * The audited approval leaves (spec §6.8), an allowlist. Any other key, at any
+ * The audited approval leaves, an allowlist. Any other key, at any
  * level, is ignored: the request body is not pruned yet when the summary is
  * built, so a non-schema key could otherwise carry identities or crowd out the
  * real change. services.hostApprovalAudit.crdPin.test.ts pins them, with
@@ -309,7 +309,7 @@ function lineSafe(change: HostApprovalChange): HostApprovalChange {
   }
 }
 
-/** Stands for a string value too long to keep when the summary overflows (Ruling 73, tier 2). */
+/** Stands for a string value too long to keep when the summary overflows (tier 2 below). */
 export const VALUE_TOO_LONG = '(value too long)'
 
 /** The enum values of the audited fields that have one (the Host CRD's). */
@@ -328,11 +328,11 @@ export type SummaryOptions = {
 
 /**
  * The change as the JSON text kept on the administrative intent event
- * (`summary`, spec §6.8). The text is always valid JSON of at most
+ * (`summary`). The text is always valid JSON of at most
  * `MAX_APPROVAL_CHANGE_SUMMARY_LENGTH` characters, never a JSON string cut
  * mid-way. Native tool entries are kept ahead of everything else except the
- * changed `modeCeiling` and `defaultPolicy`, which rank above them (Ruling
- * 76), in four tiers:
+ * changed `modeCeiling` and `defaultPolicy`, which rank above them because
+ * they decide whether a person is asked, and who. In four tiers:
  *
  * 1. Entries of other tools are dropped one by one, from the end, and counted
  *    into `toolsTruncated`, until the text fits.

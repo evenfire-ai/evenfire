@@ -143,7 +143,7 @@ async function persistHostIntent(input: {
 }
 
 /**
- * Audit line for a stored Host write (spec §6.8). Called only after the write
+ * Audit line for a stored Host write. Called only after the write
  * succeeded, so it never throws: the replace or create is already stored, and
  * failing the request over a log line would tell the client the write failed
  * when it did not.
@@ -468,7 +468,7 @@ export class ResourceService {
     },
     namespace?: string,
     options?: {
-      /** The intended `spec.approval` change, kept on the intent event (spec §6.8). */
+      /** The intended `spec.approval` change, kept on the intent event. */
       approvalChangeSummary?: string
     }
   ): Promise<unknown> {
@@ -589,7 +589,7 @@ export class ResourceService {
        * attempt 1.
        */
       preReadCurrent?: MutableResourceSnapshot
-      /** The intended `spec.approval` change, kept on the intent event (spec §6.8). */
+      /** The intended `spec.approval` change, kept on the intent event. */
       approvalChangeSummary?: string
     }
   ): Promise<unknown> {
@@ -636,7 +636,7 @@ export class ResourceService {
         )
       }
 
-      // Version rule (spec §6.8): without a reader resourceVersion nothing
+      // Version rule: without a reader resourceVersion nothing
       // fences this write against a stale client, so its `spec.approval` must
       // equal the stored block, compared literally (CRD defaults and pruning
       // are not applied). Checked on every attempt, against that attempt's read.

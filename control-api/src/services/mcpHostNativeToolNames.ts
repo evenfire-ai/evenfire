@@ -3,7 +3,7 @@
  * `spec.approval.tools` that its approval gate can actually read). The Host
  * approval audit lists a change to one of these before any other tool key, so
  * a flood of unrelated keys cannot push a real loosening out of the audit line
- * or the durable summary (spec 2026-11-24-control-ui-approval-settings §6.8).
+ * or the durable summary.
  *
  * mcp-host is not importable from this package, so the truth is its producer
  * fixture, `mcp-host/test/fixtures/wire/mcp-host-tool-approval.json`

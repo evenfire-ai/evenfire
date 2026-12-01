@@ -110,7 +110,7 @@ function disclosedValue(key: keyof SafeEventPayloadV1, value: unknown): string |
     return value
   }
   if (key === 'summary') {
-    // The administrative profile only (spec §6.8): the intended Host approval
+    // The administrative profile only: the intended Host approval
     // change as JSON. Free text, so it is bounded, not token-checked; the
     // audit redacts credential-like values before it is stored, and
     // `projectTraceSafeFields` discloses it on Host events only.

@@ -35,7 +35,7 @@ import {
 } from './constants'
 import type { ApprovalModesViewProps, ReadRowProps, ReadViewProps } from './types'
 
-/** Every tool chat registers that runs without a card (the producer fixture, spec §6.11). */
+/** Every tool chat registers that runs without a card (mcp-host's producer fixture). */
 const NEVER_ASK_TOOLS = neverAskTools()
 
 function ReadRow({ label, value, notes = [], children }: ReadRowProps) {
@@ -56,7 +56,7 @@ function ReadRow({ label, value, notes = [], children }: ReadRowProps) {
 }
 
 /**
- * What the ceiling lets run (spec §6.2). Manual names the Skip overrides; an
+ * What the ceiling lets run. Manual names the Skip overrides; an
  * agent with no approval settings of its own takes its tools from the cluster
  * default, which the page cannot show.
  */
@@ -73,8 +73,8 @@ function modeDescription(
 
 /**
  * "Tools that never ask (N)": a disclosure, closed until opened, of every tool
- * with its conditions (Ruling 44(d)). The Manual row shows it, and so does the
- * off switch's result (Ruling 48(b)).
+ * with its conditions: about 50 tools do not read well inline. The Manual row
+ * shows it, and so does the off switch's result.
  */
 export function NeverAskList() {
   return (
@@ -95,8 +95,8 @@ export function NeverAskList() {
 }
 
 /**
- * The Host's chat provider and its stored judge model (spec §6.10, PR A: no
- * badge). An absent provider is OpenAI, as the Models & creds tab reads it.
+ * The Host's chat provider and its stored judge model, shown without a badge.
+ * An absent provider is OpenAI, as the Models & creds tab reads it.
  */
 function judgeText(host: HostResource, model: string | null): string {
   const provider = host.spec?.model?.provider
@@ -116,11 +116,12 @@ function channelSwitchesText(channels: EffectiveApproval['channels']): string {
 }
 
 /**
- * Spec §6.2 "Approval modes": the ceiling and what it lets run, the shell
+ * "Approval modes": the ceiling and what it lets run, the shell
  * judge in Auto and Allow all, and the channels whose chats may change their
  * mode. An agent with no approval settings of its own is Manual: mcp-host
  * reads the ceiling and the channel switches from the agent's own block only.
- * Its heading, the tab's first, takes the focus from code only (Ruling 46).
+ * Its heading, the tab's first, takes the focus from code only, after a
+ * Retry that loads, so keyboard users are not dropped to the page body.
  */
 export function ApprovalModesView({ host, headingRef }: ApprovalModesViewProps) {
   const titleId = useId()
@@ -154,11 +155,10 @@ export function ApprovalModesView({ host, headingRef }: ApprovalModesViewProps) 
 }
 
 /**
- * Spec §6.2 "Who can raise the mode from a channel": the policy, and each
- * channel's `enabled` (on or off) and approvers (approvers match by exact
- * string). An agent with no approval settings of its own takes the policy,
- * the approvers and `enabled` from the cluster default, one row each (spec
- * §6.6).
+ * "Who can raise the mode from a channel": the policy, and each channel's
+ * `enabled` (on or off) and approvers (approvers match by exact string). An
+ * agent with no approval settings of its own takes the policy, the approvers
+ * and `enabled` from the cluster default, one row each.
  */
 export function WhoCanRaiseView({ host }: ReadViewProps) {
   const titleId = useId()

@@ -25,7 +25,7 @@ export interface HostApprovalsTabProps {
  */
 export interface ApprovalsTabView {
   host: string
-  /** The agent's display state (spec §6.5): load epochs, write groups. */
+  /** The agent's display state (lib/hostApprovalDisplay): load epochs, write groups. */
   state: ApprovalTabState
   /**
    * `state.snapshot()` as of the last load or write the state applied: null
@@ -34,7 +34,8 @@ export interface ApprovalsTabView {
   snapshot: HostResource | null
   /**
    * Whether the newest load has not settled, applied or failed. It is the Save
-   * release the per-tool section waits for (spec §6.4 step 10, C10, A4 L2).
+   * release the per-tool section waits for, so Save re-enables once the
+   * newest load has settled, even a failed one.
    */
   loadPending: boolean
   /**
@@ -45,7 +46,7 @@ export interface ApprovalsTabView {
   loadError: string | null
   /**
    * The outcome of the last "Set to Manual now" this tab ran that settled
-   * while it showed this agent (spec §6.3 step 7). Null until one does, and
+   * while it showed this agent. Null until one does, and
    * from the next press until that run settles.
    */
   switchResult: OffSwitchOutcome | null
@@ -55,8 +56,8 @@ export interface ApprovalsTabView {
 export type LoadResult = { kind: 'answered'; host: unknown } | { kind: 'failed'; error: unknown }
 
 /**
- * A root toast: for an outcome the tab no longer shows (spec §6.5 "After
- * unmount"), or for a failed "Set to Manual now" (spec §6.3 step 7).
+ * A root toast: for an outcome the tab no longer shows (after it unmounted or
+ * moved to another agent), or for a failed "Set to Manual now".
  */
 export interface ContinuationToast {
   message: string
@@ -72,12 +73,12 @@ export interface OffSwitchProps {
   onSetManual: () => void
 }
 
-/** A run that stored Manual or found it (spec §6.3 step 7). */
+/** A run that stored Manual or found it. */
 export interface SavedResultProps {
   outcome: Extract<OffSwitchOutcome, { kind: 'saved' | 'already' }>
 }
 
-/** A run that failed (spec §6.3 step 6). */
+/** A run that failed. */
 export type FailedOffSwitch = Extract<OffSwitchOutcome, { kind: 'failed' }>
 
 export interface FailedResultProps {
@@ -90,7 +91,7 @@ export interface ReadViewProps {
 }
 
 export interface ApprovalModesViewProps extends ReadViewProps {
-  /** The view's heading, which the tab focuses after a Retry that loads (Ruling 46). */
+  /** The view's heading, which the tab focuses after a Retry that loads. */
   headingRef?: Ref<HTMLHeadingElement>
 }
 

@@ -88,8 +88,8 @@ function DesktopOnlyChip() {
 
 /**
  * The warning on an override that lets calls run without a card where the
- * tool's own default asks: the loosening function against the code defaults
- * (spec §6.6), so no tool that asks by default is missed. The read view marks
+ * tool's own default asks: the loosening function against the code
+ * defaults, so no tool that asks by default is missed. The read view marks
  * what is stored; the edit view marks the draft as the admin changes it. The
  * text is the tool's riskHint, or else its rule's text.
  */
@@ -111,12 +111,12 @@ function OverrideMark({ name, override, ceiling }: OverrideMarkProps) {
 }
 
 /**
- * The per-tool overrides of one agent (spec §6.4): a read view of what is
+ * The per-tool overrides of one agent: a read view of what is
  * stored, and an edit view that saves through the versioned protocol
  * (`lib/hostApprovalSave`). One save runs at a time per section instance;
  * while it runs, Save, Cancel and every row are disabled. The loosening
  * dialog, and on an agent with no approval settings of its own the policy
- * dialog, come before the save (spec §6.6). Every outcome that stops the save
+ * dialog, come before the save. Every outcome that stops the save
  * shows here, with the focus on it; the tab hears every save that ends through
  * `onSettled`, and owns loads, the success toast and the Host-changed notice.
  */
@@ -161,13 +161,13 @@ export function HostApprovalSection({
     }
   }, [])
 
-  // Spec §6.12: the focus goes to the message.
+  // The focus goes to the message, so a keyboard or screen reader user meets it first.
   useEffect(() => {
     if (message) messageRef.current?.focus()
   }, [message])
 
   function settle(outcome: ToolsSaveOutcome, run: SaveRun): void {
-    // Spec §6.5: only the instance that ran the save, still showing that agent,
+    // Only the instance that ran the save, still showing that agent,
     // shows its outcome.
     const shown = mountedRef.current && hostRef.current === run.input.host
     const current = stateRef.current
@@ -211,7 +211,7 @@ export function HostApprovalSection({
   }
 
   async function runSave(run: SaveRun): Promise<void> {
-    // Spec §6.4 step 1: a raced second activation is refused with no state change.
+    // One save at a time: a raced second activation is refused with no state change.
     if (savingRef.current) return
     savingRef.current = true
     setSaving(true)
