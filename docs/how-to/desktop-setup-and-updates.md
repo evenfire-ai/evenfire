@@ -48,16 +48,16 @@ a later health check retries discovery and persistence. A failed team switch
 that clears the session also clears its live RPC override.
 
 Profile UI origin persistence follows the saved environment's REST and RPC
-binding. If the same live environment changes from R1 to R2 and back to the
-identical R1 binding while an R1 discovery is in flight, that response may be
-used after the return if the existing checks still pass; it is not guaranteed
-to contain the server's newest configuration. It cannot be used as R2 while
-R2 remains current. In the accepted N31 sequence, a failed R2 save can leave
-the in-memory profile cache ahead of the file; a later same-profile R1 save may
-then omit the previously saved Profile UI origin. That origin does not become
-valid for R2. Discovery uses its existing fallback behavior when the origin is
-absent. Successful same-binding saves and trusted RPC enrichment retain their
-existing origin behavior.
+endpoints. If an environment changes endpoints and then returns to its original
+endpoints while discovery is in flight, the earlier response may be used after
+the return if the existing checks still pass; it may not contain the server's
+newest configuration. It cannot be used while the different endpoints remain
+current. A failed save of different endpoints can leave the in-memory profile
+cache ahead of the file; a later save of the original endpoints may then omit
+the previously saved Profile UI origin. That origin is not valid for the
+different endpoints. Discovery uses its existing fallback behavior when the
+origin is absent. Successful saves for the same REST endpoint and trusted RPC
+enrichment retain the existing origin behavior.
 
 ## Setup paths
 
