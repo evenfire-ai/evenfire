@@ -183,21 +183,28 @@ describe('GET /api/v1/gfs/links — unusable base warning', () => {
   // The route logs through `req.log`, a pino child the correlation middleware
   // builds per request. Pino gives each child its own level methods, so a spy
   // on `rootLogger.warn` would never see it: children are captured as they are
-  // created. `rootLogger.warn` is watched separately, because logging there
-  // drops the request's correlation id.
+  // created, with the bindings each was built with. Any logger other than the
+  // request's own child (rootLogger itself or a module child) drops the
+  // correlation id, so the warning must come from a child bound to the id the
+  // response echoes.
   const MESSAGE = 'profile ui base unusable for gfs share links'
   let warn: ReturnType<typeof vi.fn>
+  let warnBindings: unknown[]
   let childSpy: ReturnType<typeof vi.spyOn>
   let rootWarnSpy: ReturnType<typeof vi.spyOn>
 
   beforeEach(() => {
     warn = vi.fn()
+    warnBindings = []
     const originalChild = rootLogger.child.bind(rootLogger)
     childSpy = vi.spyOn(rootLogger, 'child').mockImplementation(((
       ...args: Parameters<typeof originalChild>
     ) => {
       const child = originalChild(...args)
-      child.warn = warn as never
+      child.warn = ((...warnArgs: unknown[]) => {
+        warnBindings.push(args[0])
+        return warn(...warnArgs)
+      }) as never
       return child
     }) as never)
     rootWarnSpy = vi.spyOn(rootLogger, 'warn').mockImplementation(() => undefined as never)
@@ -227,6 +234,7 @@ describe('GET /api/v1/gfs/links — unusable base warning', () => {
       expect(warn).toHaveBeenCalledTimes(1)
       expect(warn).toHaveBeenCalledWith({ reason }, MESSAGE)
       expect(rootWarnSpy).not.toHaveBeenCalled()
+      expect(warnBindings).toEqual([{ correlationId: res.headers['x-correlation-id'] }])
       const logged = JSON.stringify(warn.mock.calls)
       expect(logged).not.toContain(base)
       for (const fragment of leaks) expect(logged).not.toContain(fragment)
