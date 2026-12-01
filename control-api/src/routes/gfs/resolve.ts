@@ -1,4 +1,5 @@
 import type { Router } from 'express'
+import { parseGfsResourceLink } from '@clerum/desktop-app-links'
 import { pool } from '../../db.js'
 import {
   DbResolveStore,
@@ -45,14 +46,23 @@ export interface HttpResult {
   body: unknown
 }
 
-/** GET /api/v1/gfs/resolve?uri= — resolve a gfs:// URI to its canonical view. */
+/**
+ * GET /api/v1/gfs/resolve?uri= — resolve a gfs:// URI, or a share link that
+ * wraps one (Profile UI `/open/files?uri=` web link or `evenfire://files?uri=`
+ * deep link), to its canonical view. A link the parser rejects falls through
+ * unchanged, so it keeps answering `path_invalid` like any other non-URI input.
+ */
 export async function resolveUriToHttp(store: ResolveStore, uri: unknown): Promise<HttpResult> {
   if (typeof uri !== 'string' || uri.length === 0) {
     return { status: 400, body: { error: 'missing_uri' } }
   }
+  // Plain gfs:// input must keep resolving byte-for-byte as before: the link
+  // parser canonicalizes (lower-cases the rid, trims), which would turn a path
+  // lookup such as a file literally named after an upper-case rid into a rid miss.
+  const link = uri.startsWith('gfs://') ? null : parseGfsResourceLink(uri)
   let resolved: ResolvedResource | null
   try {
-    resolved = await resolveGfsUri(store, uri)
+    resolved = await resolveGfsUri(store, link ? link.uri : uri)
   } catch (err) {
     if (err instanceof GfsUriError) return { status: 400, body: { error: 'path_invalid' } }
     throw err

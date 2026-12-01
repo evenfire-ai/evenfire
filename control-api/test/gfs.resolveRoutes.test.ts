@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest'
-import { ResolveStore, ResolvedResource } from '../src/gfs/resolve.js'
+import fc from 'fast-check'
+import { buildGfsResourceLinks, parseGfsResourceLink } from '@clerum/desktop-app-links'
+import { GfsUriError, ResolveStore, ResolvedResource, resolveGfsUri } from '../src/gfs/resolve.js'
 import { byPathToHttp, resolveUriToHttp, toResolveView } from '../src/routes/gfs/resolve.js'
 
 const RID = '8f3c2e1a4b5d4c6a9e7f1a2b3c4d5e6f'
@@ -91,5 +93,123 @@ describe('byPathToHttp', () => {
     const out = await byPathToHttp(store, 'main', '/org/eng')
     expect(out.status).toBe(200)
     expect(out.body).toMatchObject({ name: 'eng', gfsUri: `gfs://main/${RID}` })
+  })
+})
+
+// The route before it learned link formats, kept verbatim as the oracle for
+// every input it already handled.
+async function resolveUriToHttpBefore(store: ResolveStore, uri: unknown) {
+  if (typeof uri !== 'string' || uri.length === 0) {
+    return { status: 400, body: { error: 'missing_uri' } }
+  }
+  let resolved: ResolvedResource | null
+  try {
+    resolved = await resolveGfsUri(store, uri)
+  } catch (err) {
+    if (err instanceof GfsUriError) return { status: 400, body: { error: 'path_invalid' } }
+    throw err
+  }
+  if (!resolved) return { status: 404, body: { error: 'not_found' } }
+  return { status: 200, body: toResolveView(resolved) }
+}
+
+const OTHER_RID = '0123456789abcdef0123456789abcdef'
+const OTHER_UUID = '01234567-89ab-cdef-0123-456789abcdef'
+
+function seededStore(): FakeStore {
+  const store = new FakeStore()
+  store.byRid.set(RID, res({ resourceId: UUID, name: 'org', pathCache: '/org' }))
+  // A file literally named after an upper-case rid only resolves by path; a
+  // link parser applied to plain gfs:// input would turn it into a rid miss.
+  store.byPath.set(
+    `/${RID.toUpperCase()}`,
+    res({ resourceId: OTHER_UUID, name: RID.toUpperCase(), pathCache: `/${RID.toUpperCase()}` })
+  )
+  store.byPath.set('/docs/report', res({ resourceId: OTHER_UUID, name: 'report' }))
+  return store
+}
+
+const BASES = ['https://profile.example.com', 'http://profile.example.com:8443/']
+const DRIVES = ['main', 'Main', 'team-x', 'a.b_c']
+const ridArb = fc.constantFrom(RID, RID.toUpperCase(), OTHER_RID, 'f'.repeat(32), 'abc')
+const gfsArb = fc.oneof(
+  fc.tuple(fc.constantFrom(...DRIVES), ridArb).map(([d, r]) => `gfs://${d}/${r}`),
+  fc.tuple(fc.constantFrom(...DRIVES), ridArb).map(([d, r]) => `gfs://${d}/docs/report-${r}`),
+  fc.constantFrom('gfs://main/docs/report', 'gfs://main', 'gfs://', `gfs://main/${RID} `),
+  fc.tuple(fc.constantFrom(...DRIVES), ridArb).map(([d, r]) => ` gfs://${d}/${r}`)
+)
+const canonicalArb = fc
+  .tuple(fc.constantFrom('main', 'team-x'), fc.constantFrom(RID, OTHER_RID))
+  .map(([d, r]) => `gfs://${d}/${r}`)
+const linkArb = fc
+  .tuple(fc.constantFrom(...BASES), canonicalArb, fc.boolean())
+  .map(([base, uri, web]) => {
+    const links = buildGfsResourceLinks(base, uri)
+    return web ? links.webLink : links.deepLink
+  })
+const mutatedLinkArb = fc
+  .tuple(linkArb, fc.constantFrom('&x=1', '#frag', '&uri=gfs%3A%2F%2Fmain%2Fabc', '/', ' ', ''))
+  .map(([link, suffix]) =>
+    suffix === '/' ? link.replace('/open/files', '/open/files/') : `${link}${suffix}`
+  )
+const inputArb = fc.oneof(gfsArb, linkArb, mutatedLinkArb, fc.string(), fc.webUrl())
+
+describe('resolveUriToHttp — link formats (I-14)', () => {
+  it('keeps the old result for every input the old route handled, and resolves links to their gfs:// URI', async () => {
+    await fc.assert(
+      fc.asyncProperty(inputArb, async input => {
+        const store = seededStore()
+        const actual = await resolveUriToHttp(store, input)
+        const parsed = input.startsWith('gfs://') ? null : parseGfsResourceLink(input)
+        const expected = parsed
+          ? await resolveUriToHttpBefore(store, parsed.uri)
+          : await resolveUriToHttpBefore(store, input)
+        expect(actual).toEqual(expected)
+      }),
+      { numRuns: 2000 }
+    )
+  })
+
+  it('a plain gfs:// URI never goes through the link parser', async () => {
+    const out = await resolveUriToHttp(seededStore(), `gfs://main/${RID.toUpperCase()}`)
+    expect(out.status).toBe(200)
+    expect(out.body).toMatchObject({ name: RID.toUpperCase() })
+  })
+
+  it.each([
+    ['web link', buildGfsResourceLinks('https://profile.example.com', `gfs://main/${RID}`).webLink],
+    [
+      'deep link',
+      buildGfsResourceLinks('https://profile.example.com', `gfs://main/${RID}`).deepLink,
+    ],
+    [
+      'web link with surrounding spaces',
+      `  ${buildGfsResourceLinks('https://p.example.com', `gfs://main/${RID}`).webLink} `,
+    ],
+    [
+      'web link with an upper-case rid',
+      `https://profile.example.com/open/files?uri=gfs%3A%2F%2Fmain%2F${RID.toUpperCase()}`,
+    ],
+  ])('200 + the canonical view for a %s', async (_label, link) => {
+    const out = await resolveUriToHttp(seededStore(), link)
+    expect(out.status).toBe(200)
+    expect(out.body).toMatchObject({ gfsUri: `gfs://main/${RID}`, name: 'org' })
+  })
+
+  it.each([
+    ['trailing slash', `https://profile.example.com/open/files/?uri=gfs%3A%2F%2Fmain%2F${RID}`],
+    ['extra key', `https://profile.example.com/open/files?uri=gfs%3A%2F%2Fmain%2F${RID}&x=1`],
+    [
+      'duplicated uri',
+      `https://profile.example.com/open/files?uri=gfs%3A%2F%2Fmain%2F${RID}&uri=gfs%3A%2F%2Fmain%2F${RID}`,
+    ],
+    ['userinfo', `https://u@profile.example.com/open/files?uri=gfs%3A%2F%2Fmain%2F${RID}`],
+    [
+      'human-form uri inside a web link',
+      `https://profile.example.com/open/files?uri=gfs%3A%2F%2Fmain%2Fdocs%2Freport-${RID}`,
+    ],
+  ])('a link the parser rejects (%s) stays 400 path_invalid, as before', async (_label, link) => {
+    const out = await resolveUriToHttp(seededStore(), link)
+    expect(out).toEqual({ status: 400, body: { error: 'path_invalid' } })
   })
 })
