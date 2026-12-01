@@ -40,11 +40,11 @@ function rejectBatch(
 ): void {
   sessionCatalogIngestRejectedTotal.inc({ reason })
   // Body and shape checks run before the JWT, so they cannot tell a legitimate
-  // Host from any other caller and log at debug: at warn, an unauthenticated
-  // client could flood the logs at will. A publisher bug that sends a malformed
-  // batch is therefore visible in the rejection counter, not in the logs. Only
-  // rejections after the JWT (binding, fields, epoch) come from a verified Host
-  // and log at warn.
+  // Host from any other caller: this line logs them at debug, and only
+  // rejections after the JWT (binding, fields, epoch), which come from a
+  // verified Host, log at warn. The route's mcpHostHttpMetrics still logs every
+  // non-401 4xx at warn with its status, so a malformed batch from a publisher
+  // shows there and in the rejection counter, without the reason.
   const level = req.mcpHostJwt ? 'warn' : 'debug'
   requestLog(req)[level]({ event: 'session_catalog_batch_rejected', hostRef, reason, status })
   res.status(status).json(body)
