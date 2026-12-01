@@ -36,7 +36,7 @@ function appliesApproval(entry: unknown): boolean {
 }
 
 /**
- * Spec §6.7: whether a deployment manifest manages this agent's approval
+ * Whether a deployment manifest manages this agent's approval
  * settings. Either signal counts: a `last-applied-configuration` annotation
  * that holds `spec.approval` (client-side apply; its values show), or a
  * managedFields entry of operation `Apply` that owns `f:spec.f:approval`

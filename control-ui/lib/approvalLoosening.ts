@@ -60,7 +60,7 @@ export const TOOL_LOOSENING_EXCEPTIONS: ReadonlyArray<ToolLooseningException> = 
       'The conditional rule lists two changes on every Host, so the function is stricter wherever the Host facts make a change harmless. ' +
       '(1) Required → Default loosens only on a stateless Host that forbids schedules; wherever the default asks, including every Host that is not stateless, it changes nothing but is listed. ' +
       '(2) Default → Skip changes nothing on a stateless Host that forbids schedules, where the default never asks, but is listed. ' +
-      'The spec\'s "cron_manage as Required on a stateless Host" is the stateless subset of this exception.',
+      'On a stateless Host, this exception includes cron_manage set to Required, whose move back to Default is case (1).',
   },
   {
     id: 'unresolved_mcp_skip_row',

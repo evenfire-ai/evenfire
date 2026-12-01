@@ -5600,7 +5600,8 @@ td.cu-registry-description {
   line-height: var(--cu-line-height-tight);
 }
 
-/* The Approval modes heading takes the focus after a Retry that loads (Ruling 46). */
+/* The Approval modes heading takes the focus after a Retry that loads, so keyboard users
+   are not dropped to the page body. */
 .cu-host-approvals-tab__title:focus-visible {
   outline: 2px solid var(--cu-focus);
   outline-offset: 2px;
@@ -5669,8 +5670,8 @@ td.cu-registry-description {
   color: var(--cu-text-soft);
 }
 
-/* "Set to Manual now" (spec §6.3): the button with PR A's static line beside
-   it, and the outcome of the last run the tab showed below them. No gap: the
+/* "Set to Manual now": the button with its static line beside it, and the
+   outcome of the last run the tab showed below them. No gap: the
    box of the message's live region is in the page before any result, and
    takes no space until it shows one; each result brings its own margin. */
 .cu-host-approvals-tab__switch {
