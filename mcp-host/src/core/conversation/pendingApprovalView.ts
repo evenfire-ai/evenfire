@@ -24,14 +24,55 @@ export type PendingApprovalSummary = Pick<
   'request_id' | 'tool_name' | 'reason' | 'mcpServerName' | 'authorization_scope'
 >
 
+const approvalDisplayNameOverride = Symbol('approvalDisplayNameOverride')
+type ApprovalWithDisplayNameOverride = PendingApproval & {
+  [approvalDisplayNameOverride]?: string
+}
+
+/** Attach a request-owned, in-memory display override without a wire or durable field. */
+export function setPendingApprovalDisplayNameOverride(
+  approval: PendingApproval,
+  displayName: string
+): void {
+  Object.defineProperty(approval, approvalDisplayNameOverride, {
+    value: displayName,
+    configurable: false,
+    enumerable: false,
+    writable: false,
+  })
+}
+
+export function pendingApprovalDisplayNameOverride(
+  approval: PendingApproval | PendingApprovalSummary | undefined
+): string | undefined {
+  return approval
+    ? (approval as ApprovalWithDisplayNameOverride)[approvalDisplayNameOverride]
+    : undefined
+}
+
+export function copyPendingApprovalDisplayNameOverride<
+  T extends PendingApproval | PendingApprovalSummary,
+>(source: PendingApproval | PendingApprovalSummary, target: T): T {
+  const displayName = pendingApprovalDisplayNameOverride(source)
+  if (displayName !== undefined) {
+    Object.defineProperty(target, approvalDisplayNameOverride, {
+      value: displayName,
+      configurable: false,
+      enumerable: false,
+      writable: false,
+    })
+  }
+  return target
+}
+
 export function summarizePendingApproval(approval: PendingApproval): PendingApprovalSummary {
-  return {
+  return copyPendingApprovalDisplayNameOverride(approval, {
     request_id: approval.request_id,
     tool_name: approval.tool_name,
     reason: approval.reason,
     mcpServerName: approval.mcpServerName,
     authorization_scope: approval.authorization_scope,
-  }
+  })
 }
 
 /** The cold (DB-direct) variant: snake→camel and narrowed values. */

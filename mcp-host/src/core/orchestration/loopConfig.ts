@@ -78,6 +78,9 @@ export interface LoopConfig {
    */
   approvalMode?: ApprovalModeInputs
 
+  /** Exact membership in the task's registered native-tool set. */
+  isVerifiedInternalTool?: (toolName: string) => boolean
+
   // Progress reporting
   progressReporter?: ProgressReporter
 
@@ -245,6 +248,7 @@ export function buildLoopConfig(params: {
   toolTimeout?: number
   toolProgressInterval?: number
   guardrails?: ToolLaneGuardrail
+  isVerifiedInternalTool?: (toolName: string) => boolean
 }): LoopConfig {
   const dc = new DefaultLoopController()
 
@@ -275,6 +279,7 @@ export function buildLoopConfig(params: {
     toolOutputProcessor:
       params.toolOutputProcessor ?? new DefaultToolOutputProcessor(params.safety),
     guardrails: params.guardrails,
+    isVerifiedInternalTool: params.isVerifiedInternalTool,
     progressReporter: params.progressReporter,
     maxIterations: params.maxIterations ?? 10,
     toolTimeout: params.toolTimeout ?? 60000,
