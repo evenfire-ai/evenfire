@@ -1,0 +1,166 @@
+import express, { type NextFunction, type Request, type Response, Router } from 'express'
+import {
+  MAX_INGEST_BODY_BYTES,
+  type ParsedIngestBatch,
+  buildBindingMismatchError,
+  buildIngestResponse,
+  buildInvalidBatchError,
+  buildStaleEpochError,
+  checkEventBinding,
+  parseIngestBatch,
+} from '@clerum/session-catalog-contract'
+import { mcpHostHttpMetrics } from '../../middleware/mcpHostHttpMetrics.js'
+import { requireMcpHostJwt } from '../../middleware/mcpHostJwtAuth.js'
+import { rootLogger } from '../../observability/logger.js'
+import { sessionCatalogIngestRejectedTotal } from '../../observability/metrics.js'
+import {
+  type SessionCatalogIngestDeps,
+  ingestSessionCatalogBatch,
+} from '../../services/sessionCatalog/ingestService.js'
+
+export const SESSION_CATALOG_EVENTS_PATH = '/mcp-host/session-catalog/events'
+
+const ROUTE_LABEL = 'mcp_host_session_catalog_events'
+const LOG_MODULE = 'session-catalog'
+const fallbackLog = rootLogger.child({ module: LOG_MODULE })
+
+// Logs carry hostRef, counts and bounded reason codes only: never the chatId,
+// title or sessionKey of an event.
+function requestLog(req: Request) {
+  return req.log?.child({ module: LOG_MODULE }) ?? fallbackLog
+}
+
+function rejectBatch(
+  req: Request,
+  res: Response,
+  status: 400 | 403 | 409,
+  reason: string,
+  body: object,
+  hostRef?: string
+): void {
+  sessionCatalogIngestRejectedTotal.inc({ reason })
+  requestLog(req).warn({ event: 'session_catalog_batch_rejected', hostRef, reason, status })
+  res.status(status).json(body)
+}
+
+/**
+ * Session catalog ingest on the /mcp-host facade. The order is the
+ * heartbeat's: the bounded body and its shape are checked before the RS256
+ * verification, then identity comes only from the token's `hostRefs[0]`.
+ * A batch is all or nothing: one invalid or foreign event rejects it without
+ * a write, so the publisher can bisect and quarantine.
+ */
+export function createMcpHostSessionCatalogRoutes(deps: SessionCatalogIngestDeps = {}): Router {
+  const router = Router()
+  // The app-wide parser skips this path (app.ts), so the cap counts the bytes
+  // actually read, chunked bodies included, before anything is authenticated.
+  const ingestBodyParser = express.json({ limit: MAX_INGEST_BODY_BYTES, inflate: false })
+
+  router.post(
+    SESSION_CATALOG_EVENTS_PATH,
+    mcpHostHttpMetrics(ROUTE_LABEL),
+    (req: Request, res: Response, next: NextFunction) => {
+      ingestBodyParser(req, res, (err?: unknown) => {
+        if (!err) {
+          next()
+          return
+        }
+        // body-parser attaches the raw body to its errors; only the fixed type
+        // is inspected and nothing of the error is logged or echoed.
+        const typed = err as { type?: string; status?: number }
+        if (typeof typed.status !== 'number' || typed.status >= 500) {
+          next(err)
+          return
+        }
+        const reason =
+          typed.type === 'entity.too.large' || typed.status === 413
+            ? 'body_too_large'
+            : 'invalid_json'
+        rejectBatch(req, res, 400, 'invalid_catalog_batch', buildInvalidBatchError({ reason }))
+      })
+    },
+    (req: Request, res: Response, next: NextFunction) => {
+      const parsed = parseIngestBatch(req.body)
+      if (!parsed.ok) {
+        rejectBatch(
+          req,
+          res,
+          400,
+          'invalid_catalog_batch',
+          buildInvalidBatchError({ eventIndex: parsed.eventIndex, reason: parsed.reason })
+        )
+        return
+      }
+      res.locals.sessionCatalogBatch = parsed.batch
+      next()
+    },
+    requireMcpHostJwt,
+    (req: Request, res: Response, next: NextFunction) => {
+      void (async () => {
+        try {
+          const batch = res.locals.sessionCatalogBatch as ParsedIngestBatch
+          const hostRef = req.mcpHostJwt!.hostRefs[0]
+          // A Host name is DNS-1123 and never carries '/'; a recipe binding
+          // (`namespace/name`) does. No event key can bind to such a claim,
+          // so the first event is the first one that does not bind.
+          if (!hostRef || hostRef.includes('/')) {
+            rejectBatch(req, res, 403, 'host_binding_mismatch', buildBindingMismatchError(0))
+            return
+          }
+          for (const [eventIndex, event] of batch.events.entries()) {
+            const binding = checkEventBinding(event, hostRef)
+            if (binding.ok) continue
+            if (binding.code === 'fields_mismatch') {
+              rejectBatch(
+                req,
+                res,
+                400,
+                'fields_mismatch',
+                buildInvalidBatchError({ eventIndex, reason: 'fields_mismatch' }),
+                hostRef
+              )
+            } else {
+              rejectBatch(
+                req,
+                res,
+                403,
+                'host_binding_mismatch',
+                buildBindingMismatchError(eventIndex),
+                hostRef
+              )
+            }
+            return
+          }
+
+          const outcome = await ingestSessionCatalogBatch(hostRef, batch, deps)
+          if (outcome.kind === 'stale_epoch') {
+            rejectBatch(
+              req,
+              res,
+              409,
+              'stale_epoch',
+              buildStaleEpochError(outcome.currentEpochSeq),
+              hostRef
+            )
+            return
+          }
+          requestLog(req).debug({
+            event: 'session_catalog_batch_processed',
+            hostRef,
+            ...outcome.counts,
+          })
+          res.status(200).json(
+            buildIngestResponse({
+              appliedThroughVersion: outcome.appliedThroughVersion,
+              lastAppliedVersion: outcome.lastAppliedVersion,
+            })
+          )
+        } catch (err) {
+          next(err)
+        }
+      })()
+    }
+  )
+
+  return router
+}

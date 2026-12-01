@@ -800,3 +800,40 @@ export const passwordAdmissionDenialsTotal = getOrCreateCounter({
   help: 'Password admission denials by bounded internal reason; never labelled by identity.',
   labelNames: ['reason'] as const as Array<'reason'>,
 })
+
+// ─── Session catalog (mcp-host ingest and rebuild) ─────────────────────────
+export type SessionCatalogIngestEventResult =
+  | 'applied'
+  | 'ignored_version'
+  | 'ignored_processed'
+  | 'dropped'
+
+export const sessionCatalogIngestEventsTotal = getOrCreateCounter({
+  name: 'session_catalog_ingest_events_total',
+  help: 'Session catalog ingest events by outcome; every event of an accepted batch is counted once.',
+  labelNames: ['result'] as const as Array<'result'>,
+})
+
+export const sessionCatalogIngestDroppedTotal = getOrCreateCounter({
+  name: 'session_catalog_ingest_dropped_total',
+  help: 'Session catalog events or snapshot rows processed without a write, by reason and path.',
+  labelNames: ['reason', 'path'] as const as Array<'reason' | 'path'>,
+})
+
+export const sessionCatalogIngestRejectedTotal = getOrCreateCounter({
+  name: 'session_catalog_ingest_rejected_total',
+  help: 'Session catalog ingest batches rejected as a whole, by bounded reason code.',
+  labelNames: ['reason'] as const as Array<'reason'>,
+})
+
+export const sessionCatalogEpochAdoptedTotal = getOrCreateCounter({
+  name: 'session_catalog_epoch_adopted_total',
+  help: 'Session catalog Host epochs adopted (new state.db or a higher sequence).',
+  labelNames: [] as string[],
+})
+
+export const sessionCatalogTitleUnavailableTotal = getOrCreateCounter({
+  name: 'session_catalog_title_unavailable_total',
+  help: 'Session catalog titles stored as absent because the title encryption key is unavailable.',
+  labelNames: [] as string[],
+})

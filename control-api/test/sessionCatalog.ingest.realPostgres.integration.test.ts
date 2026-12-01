@@ -1,0 +1,482 @@
+import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+import { randomBytes, randomUUID } from 'node:crypto'
+import { Pool } from 'pg'
+import {
+  parseBindingMismatchError,
+  parseIngestResponse,
+  parseInvalidBatchError,
+  parseStaleEpochError,
+} from '@clerum/session-catalog-contract'
+import { initDb } from '../src/db.js'
+import { decryptTitle } from '../src/services/sessionCatalog/titleCrypto.js'
+import { issueMcpHostAccessJwt } from '../src/utils/auth/mcpHostJwtToken.js'
+import { endPoolAndWaitForClients } from './helpers/realPostgresTeardown.js'
+import {
+  SessionCatalogDatabase,
+  TEST_TITLE_KEY,
+  databaseUrl,
+  dbId,
+  deleteEvent,
+  hostToken,
+  postBatch,
+  quoteIdent,
+  session,
+  upsertEvent,
+} from './helpers/sessionCatalogRealPostgres.js'
+import './realPostgres.requirement.js'
+import { waitForDatabaseConnectionsToClose } from './realPostgresCleanup.ts'
+
+const adminUrl = process.env.CONTROL_API_REAL_PG_ADMIN_URL
+const describeRealPostgres = adminUrl ? describe : describe.skip
+
+function newHostRef(): string {
+  return `host-${randomBytes(5).toString('hex')}`
+}
+
+describeRealPostgres('session catalog ingest (C3/C4) on real PostgreSQL', () => {
+  const database = `session_catalog_${randomBytes(6).toString('hex')}`
+  let adminPool: Pool | undefined
+  let pool: Pool | undefined
+  let runtimePool: Pool | undefined
+  let db!: SessionCatalogDatabase
+  let userId: string
+  beforeAll(async () => {
+    if (!adminUrl) throw new Error('CONTROL_API_REAL_PG_ADMIN_URL is required')
+    adminPool = new Pool({ connectionString: adminUrl })
+    await adminPool.query(`CREATE DATABASE ${quoteIdent(database)}`)
+    pool = new Pool({ connectionString: databaseUrl(adminUrl, database) })
+    await initDb({ connect: () => pool!.connect() })
+    // The role is a startup parameter, so it is set before the first query on
+    // each connection.
+    runtimePool = new Pool({
+      connectionString: databaseUrl(adminUrl, database),
+      options: '-c role=control_api_runtime',
+    })
+    db = new SessionCatalogDatabase(pool, runtimePool)
+    userId = await db.seedUser()
+  }, 60_000)
+
+  afterAll(async () => {
+    try {
+      await endPoolAndWaitForClients(runtimePool)
+      await endPoolAndWaitForClients(pool)
+      if (!adminPool) return
+      await waitForDatabaseConnectionsToClose(adminPool, database)
+      await adminPool.query(`DROP DATABASE IF EXISTS ${quoteIdent(database)}`)
+    } finally {
+      await adminPool?.end()
+    }
+  })
+
+  async function send(hostRef: string, hostEpoch: string, events: unknown[]) {
+    return postBatch(db.app(), { hostEpoch, events }, hostToken(hostRef))
+  }
+
+  function ok(body: unknown) {
+    const parsed = parseIngestResponse(body)
+    if (!parsed.ok) throw new Error(`not an ingest response: ${JSON.stringify(body)}`)
+    return {
+      appliedThroughVersion: parsed.appliedThroughVersion,
+      lastAppliedVersion: parsed.lastAppliedVersion,
+    }
+  }
+
+  describe('HTTP contract', () => {
+    it('answers 400 for an invalid batch before verifying any JWT', async () => {
+      const hostRef = newHostRef()
+      const res = await postBatch(db.app(), { hostEpoch: 'short.1', events: [] })
+      expect(res.status).toBe(400)
+      expect(parseInvalidBatchError(res.body)).toMatchObject({ ok: true })
+      expect(await db.host(hostRef)).toBeNull()
+    })
+
+    it('answers 401 for a valid batch without a token, without writing', async () => {
+      const hostRef = newHostRef()
+      const event = upsertEvent(1, session({ userId, hostRef, chatId: 'c1' }))
+      const res = await postBatch(db.app(), { hostEpoch: `${dbId()}.1`, events: [event] })
+      expect(res.status).toBe(401)
+      expect(await db.host(hostRef)).toBeNull()
+    })
+
+    it('rejects a recipe-shaped token binding with 403 at eventIndex 0', async () => {
+      const recipeToken = issueMcpHostAccessJwt('sandbox-recipes', 'some-recipe').token
+      const event = upsertEvent(1, session({ userId, hostRef: 'some-recipe', chatId: 'c1' }))
+      const res = await postBatch(
+        db.app(),
+        { hostEpoch: `${dbId()}.1`, events: [event] },
+        recipeToken
+      )
+      expect(res.status).toBe(403)
+      expect(parseBindingMismatchError(res.body)).toMatchObject({ ok: true, eventIndex: 0 })
+      expect(await db.rows('some-recipe')).toEqual([])
+    })
+  })
+
+  it('S-2 (H2): a retried batch over existing rows is ignored by version and answers the same', async () => {
+    const hostRef = newHostRef()
+    const epoch = `${dbId()}.1`
+    const first = [
+      upsertEvent(1, session({ userId, hostRef, chatId: 'a', turnCount: 1 })),
+      upsertEvent(2, session({ userId, hostRef, chatId: 'b', turnCount: 1 })),
+    ]
+    const r1 = await send(hostRef, epoch, first)
+    expect(r1.status).toBe(200)
+    const before = await db.rows(hostRef)
+
+    // Same versions, different content: a retry must not rewrite the rows.
+    const retry = [
+      upsertEvent(1, session({ userId, hostRef, chatId: 'a', turnCount: 9 })),
+      upsertEvent(2, session({ userId, hostRef, chatId: 'b', turnCount: 9 })),
+    ]
+    const r2 = await send(hostRef, epoch, retry)
+    expect(r2.status).toBe(200)
+    expect(ok(r2.body)).toEqual(ok(r1.body))
+    expect(ok(r2.body)).toEqual({ appliedThroughVersion: 2, lastAppliedVersion: 2 })
+    expect(await db.rows(hostRef)).toEqual(before)
+    expect((await db.rows(hostRef)).map(r => r.turnCount)).toEqual([1, 1])
+  })
+
+  it('S-3 (H3): an upsert v5 after a delete v6 leaves the v6 tombstone', async () => {
+    const hostRef = newHostRef()
+    const epoch = `${dbId()}.1`
+    const s = session({ userId, hostRef, chatId: 'x' })
+    expect((await send(hostRef, epoch, [deleteEvent(6, s)])).status).toBe(200)
+    expect((await send(hostRef, epoch, [upsertEvent(5, s)])).status).toBe(200)
+    const [row] = await db.rows(hostRef)
+    expect(row).toMatchObject({ chatId: 'x', deleted: true, version: 6 })
+  })
+
+  it('S-10 (H10/H23): a late duplicate of a processed event does not resurrect a removed row', async () => {
+    const hostRef = newHostRef()
+    const epoch = `${dbId()}.1`
+    const old = upsertEvent(2, session({ userId, hostRef, chatId: 'gone' }))
+    expect(
+      (
+        await send(hostRef, epoch, [
+          upsertEvent(1, session({ userId, hostRef, chatId: 'kept' })),
+          old,
+          upsertEvent(3, session({ userId, hostRef, chatId: 'kept', turnCount: 3 })),
+        ])
+      ).status
+    ).toBe(200)
+    // Stands in for the rebuild swap or the tombstone purge, which remove the
+    // row physically; both arrive with the rebuild in the next phase.
+    await db.admin.query(`DELETE FROM session_catalog WHERE host_ref = $1 AND chat_id = 'gone'`, [
+      hostRef,
+    ])
+
+    const res = await send(hostRef, epoch, [old])
+    expect(res.status).toBe(200)
+    expect(ok(res.body)).toEqual({ appliedThroughVersion: 2, lastAppliedVersion: 3 })
+    expect((await db.rows(hostRef)).map(r => r.chatId)).toEqual(['kept'])
+  })
+
+  it('S-11 (H11): a new epoch is adopted, resets the watermark and applies over older rows', async () => {
+    const hostRef = newHostRef()
+    const first = `${dbId()}.4`
+    await send(hostRef, first, [
+      upsertEvent(50, session({ userId, hostRef, chatId: 'a', turnCount: 50 })),
+    ])
+
+    const fresh = `${dbId()}.1`
+    const res = await send(hostRef, fresh, [
+      upsertEvent(1, session({ userId, hostRef, chatId: 'a', turnCount: 1 })),
+    ])
+    expect(res.status).toBe(200)
+    expect(ok(res.body)).toEqual({ appliedThroughVersion: 1, lastAppliedVersion: 1 })
+    const [freshDbId] = fresh.split('.')
+    expect(await db.host(hostRef)).toEqual({
+      currentDbId: freshDbId,
+      currentEpochSeq: 1,
+      lastAppliedVersion: 1,
+      maxKnownVersion: 1,
+      needsRebuild: true,
+    })
+    expect(await db.rows(hostRef)).toMatchObject([
+      { chatId: 'a', hostEpoch: fresh, version: 1, turnCount: 1, deleted: false },
+    ])
+  })
+
+  it('S-12 (H12): a batch of an earlier seq of the same dbId gets 409 without writing', async () => {
+    const hostRef = newHostRef()
+    const id = dbId()
+    await send(hostRef, `${id}.2`, [upsertEvent(1, session({ userId, hostRef, chatId: 'a' }))])
+    const before = await db.rows(hostRef)
+    const hostBefore = await db.host(hostRef)
+
+    const res = await send(hostRef, `${id}.1`, [
+      upsertEvent(7, session({ userId, hostRef, chatId: 'b' })),
+    ])
+    expect(res.status).toBe(409)
+    expect(parseStaleEpochError(res.body)).toEqual({
+      ok: true,
+      error: 'stale_epoch',
+      currentEpochSeq: 2,
+    })
+    expect(await db.rows(hostRef)).toEqual(before)
+    expect(await db.host(hostRef)).toEqual(hostBefore)
+  })
+
+  it('S-17 (H18): an event for a user that does not exist is dropped as processed', async () => {
+    const hostRef = newHostRef()
+    const ghost = randomUUID()
+    const res = await send(hostRef, `${dbId()}.1`, [
+      upsertEvent(1, session({ userId: ghost, hostRef, chatId: 'ghost' })),
+      upsertEvent(2, session({ userId, hostRef, chatId: 'real' })),
+    ])
+    expect(res.status).toBe(200)
+    expect(ok(res.body)).toEqual({ appliedThroughVersion: 2, lastAppliedVersion: 2 })
+    expect((await db.rows(hostRef)).map(r => [r.userId, r.chatId])).toEqual([[userId, 'real']])
+  })
+
+  it('S-19 (H21): titles are ciphertext bound to the key; another key reads no title', async () => {
+    const hostRef = newHostRef()
+    const title = 'Quarterly plan — draft'
+    await send(hostRef, `${dbId()}.1`, [
+      upsertEvent(1, session({ userId, hostRef, chatId: 't', title })),
+    ])
+    const [row] = await db.rows(hostRef)
+    expect(row.titleCt).not.toBeNull()
+    expect(row.titleCt!.includes(Buffer.from(title, 'utf8'))).toBe(false)
+    expect(row.titleKeyVersion).toBe('v1')
+    const identity = { hostRef, userId, chatId: 't' }
+    const stored = {
+      ciphertext: row.titleCt,
+      nonce: row.titleNonce,
+      keyVersion: row.titleKeyVersion,
+    }
+
+    expect(decryptTitle(TEST_TITLE_KEY, identity, stored)).toBe(title)
+    const rotatedKey = { ...TEST_TITLE_KEY, key: Buffer.from('cd'.repeat(32), 'hex') }
+    expect(decryptTitle(rotatedKey, identity, stored)).toBeNull()
+    expect(decryptTitle({ ...TEST_TITLE_KEY, keyVersion: 'v2' }, identity, stored)).toBeNull()
+    // The AAD binds the identity: the same ciphertext on another chat does not open.
+    expect(decryptTitle(TEST_TITLE_KEY, { ...identity, chatId: 'other' }, stored)).toBeNull()
+  })
+
+  it('S-19 (C2): without a key the session is stored with an absent title', async () => {
+    const hostRef = newHostRef()
+    const res = await postBatch(
+      db.app({ available: false }),
+      {
+        hostEpoch: `${dbId()}.1`,
+        events: [upsertEvent(1, session({ userId, hostRef, chatId: 't', title: 'secret' }))],
+      },
+      hostToken(hostRef)
+    )
+    expect(res.status).toBe(200)
+    expect(await db.rows(hostRef)).toMatchObject([
+      { chatId: 't', titleCt: null, titleNonce: null, titleKeyVersion: null, deleted: false },
+    ])
+  })
+
+  it('S-22 (H26): one foreign event rejects the whole batch with 403 and its index', async () => {
+    const hostRef = newHostRef()
+    const res = await send(hostRef, `${dbId()}.1`, [
+      upsertEvent(1, session({ userId, hostRef, chatId: 'mine' })),
+      upsertEvent(2, session({ userId, hostRef: 'someone-else', chatId: 'theirs' })),
+      upsertEvent(3, session({ userId, hostRef: 'third-host', chatId: 'more' })),
+    ])
+    expect(res.status).toBe(403)
+    expect(parseBindingMismatchError(res.body)).toEqual({
+      ok: true,
+      error: 'host_binding_mismatch',
+      eventIndex: 1,
+    })
+    expect(await db.host(hostRef)).toBeNull()
+    expect(await db.rows(hostRef)).toEqual([])
+    expect(await db.rows('someone-else')).toEqual([])
+  })
+
+  it('S-29 (H32): a batch in flight with the previous seq after a rotation gets 409, then the new seq converges', async () => {
+    const hostRef = newHostRef()
+    const id = dbId()
+    await send(hostRef, `${id}.3`, [upsertEvent(10, session({ userId, hostRef, chatId: 'a' }))])
+    // The rotated epoch reaches control-api first (here through a live batch).
+    await send(hostRef, `${id}.4`, [upsertEvent(1, session({ userId, hostRef, chatId: 'b' }))])
+
+    const late = upsertEvent(11, session({ userId, hostRef, chatId: 'a', turnCount: 11 }))
+    const stale = await send(hostRef, `${id}.3`, [late])
+    expect(stale.status).toBe(409)
+    expect(parseStaleEpochError(stale.body)).toMatchObject({ ok: true, currentEpochSeq: 4 })
+    expect((await db.rows(hostRef)).find(r => r.chatId === 'a')).toMatchObject({ version: 10 })
+
+    // The publisher re-sends with its new epoch: rule R applies it (other epoch).
+    const resent = upsertEvent(2, session({ userId, hostRef, chatId: 'a', turnCount: 11 }))
+    expect((await send(hostRef, `${id}.4`, [resent])).status).toBe(200)
+    expect((await db.rows(hostRef)).find(r => r.chatId === 'a')).toMatchObject({
+      hostEpoch: `${id}.4`,
+      version: 2,
+      turnCount: 11,
+    })
+  })
+
+  it('S-29b (H38): a seq seen after a higher one is never adopted', async () => {
+    const hostRef = newHostRef()
+    const id = dbId()
+    // seq k+1 is adopted before any batch of seq k arrives.
+    await send(hostRef, `${id}.8`, [upsertEvent(1, session({ userId, hostRef, chatId: 'a' }))])
+    const res = await send(hostRef, `${id}.7`, [
+      upsertEvent(5, session({ userId, hostRef, chatId: 'a', turnCount: 5 })),
+    ])
+    expect(res.status).toBe(409)
+    expect(parseStaleEpochError(res.body)).toMatchObject({ ok: true, currentEpochSeq: 8 })
+    expect(await db.host(hostRef)).toMatchObject({ currentDbId: id, currentEpochSeq: 8 })
+    expect(await db.rows(hostRef)).toMatchObject([{ hostEpoch: `${id}.8`, version: 1 }])
+  })
+
+  it('S-30 (H33): the 409 carries currentEpochSeq and the jump to S+1 is adopted and applies', async () => {
+    const hostRef = newHostRef()
+    const id = dbId()
+    await send(hostRef, `${id}.5`, [upsertEvent(40, session({ userId, hostRef, chatId: 'a' }))])
+    const restored = await send(hostRef, `${id}.2`, [
+      upsertEvent(3, session({ userId, hostRef, chatId: 'a', turnCount: 3 })),
+    ])
+    const stale = parseStaleEpochError(restored.body)
+    if (!stale.ok) throw new Error('expected stale_epoch')
+    expect(stale.currentEpochSeq).toBe(5)
+
+    const jumped = await send(hostRef, `${id}.${stale.currentEpochSeq + 1}`, [
+      upsertEvent(3, session({ userId, hostRef, chatId: 'a', turnCount: 3 })),
+    ])
+    expect(jumped.status).toBe(200)
+    expect(ok(jumped.body)).toEqual({ appliedThroughVersion: 3, lastAppliedVersion: 3 })
+    expect(await db.host(hostRef)).toMatchObject({
+      currentEpochSeq: 6,
+      lastAppliedVersion: 3,
+      needsRebuild: true,
+    })
+    expect(await db.rows(hostRef)).toMatchObject([
+      { chatId: 'a', hostEpoch: `${id}.6`, version: 3, turnCount: 3 },
+    ])
+  })
+
+  it('S-31 (H34): a delete without a row writes a minimal tombstone from the payload', async () => {
+    const hostRef = newHostRef()
+    const res = await send(hostRef, `${dbId()}.1`, [
+      deleteEvent(4, {
+        userId,
+        hostRef,
+        chatId: 'never-seen',
+        startedAtMs: 1_600_000_000_123,
+        lastActivityAtMs: 1_600_000_500_456,
+      }),
+    ])
+    expect(res.status).toBe(200)
+    expect(await db.rows(hostRef)).toEqual([
+      expect.objectContaining({
+        chatId: 'never-seen',
+        deleted: true,
+        version: 4,
+        startedAtMs: 1_600_000_000_123,
+        lastActivityAtMs: 1_600_000_500_456,
+        turnCount: 0,
+        messageCount: 0,
+        pendingApproval: false,
+        titleCt: null,
+      }),
+    ])
+  })
+
+  it('S-35 (H43): a batch with reused versions answers the higher lastAppliedVersion', async () => {
+    const hostRef = newHostRef()
+    const epoch = `${dbId()}.1`
+    await send(hostRef, epoch, [upsertEvent(150, session({ userId, hostRef, chatId: 'a' }))])
+    const res = await send(hostRef, epoch, [
+      upsertEvent(110, session({ userId, hostRef, chatId: 'b' })),
+      upsertEvent(120, session({ userId, hostRef, chatId: 'a', turnCount: 7 })),
+    ])
+    expect(res.status).toBe(200)
+    expect(ok(res.body)).toEqual({ appliedThroughVersion: 120, lastAppliedVersion: 150 })
+  })
+
+  it('S-38 (H46): an invalid envelope answers 400 without eventIndex', async () => {
+    const hostRef = newHostRef()
+    const valid = upsertEvent(2, session({ userId, hostRef, chatId: 'a' }))
+    const envelopes: unknown[] = [
+      { hostEpoch: 'too-short.1', events: [valid] },
+      { hostEpoch: `${dbId()}.01`, events: [valid] },
+      { hostEpoch: `${dbId()}.1`, events: [] },
+      { hostEpoch: `${dbId()}.1`, events: [valid, { ...valid, version: 1 }] },
+      [valid],
+    ]
+    for (const body of envelopes) {
+      const res = await postBatch(db.app(), body, hostToken(hostRef))
+      expect(res.status).toBe(400)
+      const parsed = parseInvalidBatchError(res.body)
+      expect(parsed).toMatchObject({ ok: true, error: 'invalid_catalog_batch' })
+      expect(res.body).not.toHaveProperty('eventIndex')
+    }
+    expect(await db.host(hostRef)).toBeNull()
+  })
+
+  it('S-39 (H47): fields that disagree with the sessionKey answer 400 with the event index', async () => {
+    const hostRef = newHostRef()
+    const good = upsertEvent(1, session({ userId, hostRef, chatId: 'a' }))
+    const bad = upsertEvent(2, session({ userId, hostRef, chatId: 'b' }))
+    bad.fields.chatId = 'not-b'
+    const res = await send(hostRef, `${dbId()}.1`, [good, bad])
+    expect(res.status).toBe(400)
+    expect(parseInvalidBatchError(res.body)).toEqual({
+      ok: true,
+      error: 'invalid_catalog_batch',
+      eventIndex: 1,
+      reason: 'fields_mismatch',
+    })
+    expect(await db.rows(hostRef)).toEqual([])
+  })
+
+  it('P-1 (H1, S10): concurrent epoch adoptions of one Host never leave a lower seq', async () => {
+    for (let round = 0; round < 20; round += 1) {
+      const hostRef = newHostRef()
+      const id = dbId()
+      const app = db.app()
+      const token = hostToken(hostRef)
+      await postBatch(
+        app,
+        {
+          hostEpoch: `${id}.1`,
+          events: [upsertEvent(1, session({ userId, hostRef, chatId: 'a' }))],
+        },
+        token
+      )
+      const batches = [2, 3, 4, 5].map(seq => ({
+        hostEpoch: `${id}.${seq}`,
+        events: [upsertEvent(seq, session({ userId, hostRef, chatId: `s${seq}` }))],
+      }))
+      const responses = await Promise.all(batches.map(body => postBatch(app, body, token)))
+      expect(responses.every(r => r.status === 200 || r.status === 409)).toBe(true)
+      expect(await db.host(hostRef)).toMatchObject({ currentDbId: id, currentEpochSeq: 5 })
+      // Every 409 told its sender the epoch that was current when it was refused.
+      for (const r of responses.filter(r => r.status === 409)) {
+        expect(parseStaleEpochError(r.body)).toMatchObject({ ok: true })
+      }
+    }
+  })
+
+  it('P-1 (H1): concurrent batches of one Host converge to the highest version per key', async () => {
+    for (let round = 0; round < 8; round += 1) {
+      const hostRef = newHostRef()
+      const epoch = `${dbId()}.1`
+      const app = db.app()
+      const token = hostToken(hostRef)
+      const low = [1, 2, 3].map(v =>
+        upsertEvent(v, session({ userId, hostRef, chatId: `k${v}`, turnCount: v }))
+      )
+      const high = [4, 5, 6].map(v =>
+        upsertEvent(v, session({ userId, hostRef, chatId: `k${v - 3}`, turnCount: v }))
+      )
+      const [a, b] = await Promise.all([
+        postBatch(app, { hostEpoch: epoch, events: round % 2 ? low : high }, token),
+        postBatch(app, { hostEpoch: epoch, events: round % 2 ? high : low }, token),
+      ])
+      expect([a.status, b.status]).toEqual([200, 200])
+      expect((await db.rows(hostRef)).map(r => [r.chatId, r.version, r.turnCount])).toEqual([
+        ['k1', 4, 4],
+        ['k2', 5, 5],
+        ['k3', 6, 6],
+      ])
+      expect(await db.host(hostRef)).toMatchObject({ lastAppliedVersion: 6 })
+    }
+  })
+})
