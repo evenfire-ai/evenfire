@@ -1,13 +1,29 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import fc from 'fast-check'
+import { generateKeyPairSync } from 'node:crypto'
 import fs from 'node:fs/promises'
+import http from 'node:http'
+import { createRequire } from 'node:module'
+import path from 'node:path'
 import {
   cleanupNativeCommitTestHarness,
   createNativeCommitTestHarness,
 } from '../../testSupport/appService.nativeCommitTestHarness.js'
 import { desktopEnvironmentDiscoveryUrl } from '../desktopEnvironmentUrl.js'
 
+let redirectServer: http.Server | undefined
+let restoreProducerEnvironment: (() => void) | undefined
+
 afterEach(async () => {
+  if (redirectServer) {
+    redirectServer.closeAllConnections()
+    await new Promise<void>((resolve, reject) =>
+      redirectServer!.close(error => (error ? reject(error) : resolve()))
+    )
+  }
+  redirectServer = undefined
+  restoreProducerEnvironment?.()
+  restoreProducerEnvironment = undefined
   await cleanupNativeCommitTestHarness()
   vi.restoreAllMocks()
 })
@@ -437,10 +453,14 @@ describe('AppService active Profile origin pairing', () => {
     fetchSpy.mockRestore()
   })
 
-  it('does not persist an unsafe Profile origin returned by discovery', async () => {
-    const { service, runtimeConfig, restA } = await createNativeCommitTestHarness()
+  it('uses the configured fallback without persisting an invalid discovered Profile origin', async () => {
+    const fallbackOrigin = 'https://profile.fallback.example.test'
+    const { service, runtimeConfig, restA } = await createNativeCommitTestHarness({
+      profileUiBaseUrl: fallbackOrigin,
+    })
     const identity = runtimeConfig.captureProfileOriginBinding()
-    if (!identity) throw new Error('active profile identity is unavailable')
+    if (!identity.filePath) throw new Error('active profile file is unavailable')
+    const profileBytes = await fs.readFile(identity.filePath)
     const discovery = vi.fn().mockResolvedValue({
       externalRestApiBaseUrl: restA,
       responseUrl: new URL(`${restA}/api/v1/desktop/environment`).href,
@@ -453,10 +473,14 @@ describe('AppService active Profile origin pairing', () => {
     ).authClient = { getDesktopEnvironmentForEndpoint: discovery }
     const { shell } = await import('electron')
 
-    await expect(service.openForgotPassword('user@example.test')).rejects.toThrow()
+    const expectedUrl = `${fallbackOrigin}/forgot-password?email=user%40example.test`
+    await expect(service.openForgotPassword('user@example.test')).resolves.toEqual({
+      profileUiUrl: expectedUrl,
+    })
     expect(discovery).toHaveBeenCalledOnce()
     expect(runtimeConfig.captureProfileOriginBinding()).not.toHaveProperty('profileUiBaseUrl')
-    expect(shell.openExternal).not.toHaveBeenCalled()
+    expect(await fs.readFile(identity.filePath)).toEqual(profileBytes)
+    expect(shell.openExternal).toHaveBeenCalledExactlyOnceWith(expectedUrl)
   })
 
   it('does not persist an origin from a discovery response for another REST endpoint', async () => {
@@ -476,7 +500,7 @@ describe('AppService active Profile origin pairing', () => {
     await expect(service.openForgotPassword('user@example.test')).rejects.toThrow(
       'Desktop environment discovery binding mismatch'
     )
-    expect(discovery).toHaveBeenCalledWith(restA)
+    expect(discovery).toHaveBeenCalledWith(restA, undefined, 10_000)
     expect(runtimeConfig.captureProfileOriginBinding()).not.toHaveProperty('profileUiBaseUrl')
     expect(shell.openExternal).not.toHaveBeenCalled()
   })
@@ -607,38 +631,111 @@ describe('AppService active Profile origin pairing', () => {
     await expect(service.createGfsResourceDeepLink(gfsUri)).rejects.toThrow()
   })
 
-  it('rejects a real-client discovery response bound to a different URL', async () => {
-    const rest = 'https://api.binding.example.test'
-    const harness = await createNativeCommitTestHarness({ restA: rest })
-    const service = harness.service as LinkService
-    await useRealAppServiceLocation(service)
-    authenticate(service, 'response-url-mismatch')
-
-    const response = new Response(
-      JSON.stringify({
-        externalRestApiBaseUrl: rest,
-        rpcProxyBaseUrl: 'https://rpc.binding.example.test',
-        profileUiBaseUrl: 'https://profile.binding.example.test',
-        appName: 'Binding test',
-      }),
-      { status: 200, headers: { 'content-type': 'application/json' } }
+  it('follows the producer redirect and dispatches the selected REST response', async () => {
+    redirectServer = http.createServer()
+    await new Promise<void>(resolve => redirectServer!.listen(0, '127.0.0.1', resolve))
+    const address = redirectServer.address()
+    if (!address || typeof address === 'string') throw new Error('test server did not bind TCP')
+    const rest = `http://127.0.0.1:${address.port}`
+    const profileOrigin = 'https://profile.redirect-fixture.example.test'
+    const rpc = 'https://rpc.redirect-fixture.example.test'
+    const producerEnvironmentNames = [
+      'NODE_ENV',
+      'CLERUM_DEV_MODE',
+      'CONTROL_API_DESKTOP_PROFILE_UI_BASE_URL',
+      'EXTERNAL_REST_API_CORS_ORIGIN',
+      'EXTERNAL_REST_API_GOOGLE_CLIENT_ID',
+      'EXTERNAL_REST_API_CONTROL_API_BASE_URL',
+      'EXTERNAL_REST_API_CONTROL_API_SERVICE_TOKEN',
+      'EXTERNAL_REST_API_JWT_PUBLIC_KEY',
+      'EXTERNAL_REST_API_JWT_ISSUER',
+      'EXTERNAL_REST_API_JWT_AUDIENCE',
+      'EXTERNAL_REST_API_PUBLIC_BASE_URL',
+      'EXTERNAL_REST_API_DESKTOP_RPC_PROXY_BASE_URL',
+      'EXTERNAL_REST_API_DESKTOP_APP_NAME',
+    ] as const
+    const previousProducerEnvironment = Object.fromEntries(
+      producerEnvironmentNames.map(name => [name, process.env[name]])
     )
-    Object.defineProperty(response, 'url', {
-      value: 'https://other-rest.example.test/api/v1/desktop/environment',
+    const publicKey = generateKeyPairSync('rsa', {
+      modulusLength: 2048,
+      publicKeyEncoding: { type: 'spki', format: 'pem' },
+      privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
+    }).publicKey
+    Object.assign(process.env, {
+      NODE_ENV: 'production',
+      EXTERNAL_REST_API_CORS_ORIGIN: profileOrigin,
+      EXTERNAL_REST_API_GOOGLE_CLIENT_ID: 'synthetic-client',
+      EXTERNAL_REST_API_CONTROL_API_BASE_URL: 'https://control.example.test/api/v1',
+      EXTERNAL_REST_API_CONTROL_API_SERVICE_TOKEN: 'synthetic-test-service-token',
+      EXTERNAL_REST_API_JWT_PUBLIC_KEY: publicKey,
+      EXTERNAL_REST_API_JWT_ISSUER: 'control-api',
+      EXTERNAL_REST_API_JWT_AUDIENCE: 'profile-ui',
+      EXTERNAL_REST_API_PUBLIC_BASE_URL: rest,
+      EXTERNAL_REST_API_DESKTOP_RPC_PROXY_BASE_URL: rpc,
+      EXTERNAL_REST_API_DESKTOP_APP_NAME: 'Redirect fixture tenant',
+      CONTROL_API_DESKTOP_PROFILE_UI_BASE_URL: profileOrigin,
     })
-    const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue(response)
+    delete process.env.CLERUM_DEV_MODE
+    restoreProducerEnvironment = () => {
+      for (const name of producerEnvironmentNames) {
+        const previous = previousProducerEnvironment[name]
+        if (previous === undefined) delete process.env[name]
+        else process.env[name] = previous
+      }
+    }
+    vi.resetModules()
+    const { createDesktopRouter } = await import('../../../external-rest-api/src/routes/desktop.js')
+    const express = createRequire(path.resolve(process.cwd(), '../external-rest-api/package.json'))(
+      'express'
+    )
+    const app = express()
+    let redirects = 0
+    let producerCalls = 0
+    app.get('/api/v1/desktop/environment', (_request: unknown, response: any) => {
+      redirects++
+      response.redirect(302, '/actual/api/v1/desktop/environment')
+    })
+    app.use(
+      '/actual/api/v1',
+      (_request: unknown, _response: unknown, next: () => void) => {
+        producerCalls++
+        next()
+      },
+      createDesktopRouter()
+    )
+    redirectServer.on('request', app)
+
+    const harness = await createNativeCommitTestHarness({ restA: rest, configuredRest: rest })
+    const service = harness.service as LinkService
+    const fetchSpy = vi.spyOn(globalThis, 'fetch')
+    const timeoutSpy = vi.spyOn(AbortSignal, 'timeout')
     const { shell } = await import('electron')
 
-    await expect(service.openForgotPassword('user@example.test')).rejects.toThrow(
-      'Desktop environment discovery response URL mismatch'
-    )
-    expect(fetchMock).toHaveBeenCalledWith(
+    const result = await service.openForgotPassword('user@example.test')
+    const expectedUrl = `${profileOrigin}/forgot-password?email=user%40example.test`
+    expect(result.profileUiUrl).toBe(expectedUrl)
+    expect(fetchSpy).toHaveBeenCalledWith(
       desktopEnvironmentDiscoveryUrl(rest),
-      expect.objectContaining({ redirect: 'manual' })
+      expect.objectContaining({ method: 'GET' })
     )
-    expect(shell.openExternal).not.toHaveBeenCalled()
-    expect(harness.runtimeConfig.captureProfileOriginBinding()).not.toHaveProperty(
-      'profileUiBaseUrl'
-    )
+    expect(fetchSpy.mock.calls[0]?.[1]).not.toHaveProperty('redirect')
+    expect(timeoutSpy).toHaveBeenCalledWith(10_000)
+    expect(redirects).toBe(1)
+    expect(producerCalls).toBe(1)
+    expect(shell.openExternal).toHaveBeenCalledExactlyOnceWith(expectedUrl)
+    const binding = harness.runtimeConfig.captureProfileOriginBinding()
+    expect(binding.profileUiBaseUrl).toBe(profileOrigin)
+    if (!binding.filePath) throw new Error('selected profile has no persisted file')
+    const persistedBytes = await fs.readFile(binding.filePath)
+    expect(JSON.parse(persistedBytes.toString('utf8')).profileUiBaseUrl).toBe(profileOrigin)
+
+    await expect(service.openForgotPassword('user@example.test')).resolves.toEqual({
+      profileUiUrl: expectedUrl,
+    })
+    expect(fetchSpy).toHaveBeenCalledTimes(1)
+    expect(shell.openExternal).toHaveBeenCalledTimes(2)
+    expect(shell.openExternal).toHaveBeenNthCalledWith(2, expectedUrl)
+    expect(await fs.readFile(binding.filePath)).toEqual(persistedBytes)
   })
 })

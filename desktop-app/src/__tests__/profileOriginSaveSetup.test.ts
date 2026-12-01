@@ -97,7 +97,7 @@ it('uses URL-only discovery after a public save with configured RPC', async () =
   })
 
   expect(discovery).toHaveBeenCalledOnce()
-  expect(discovery).toHaveBeenCalledWith(harness.restA)
+  expect(discovery).toHaveBeenCalledWith(harness.restA, 10_000)
   expect(actionLookup).not.toHaveBeenCalled()
   expect(harness.runtimeConfig.config).toMatchObject({
     rpcProxyBaseUrl: 'https://rpc-a.example.test',

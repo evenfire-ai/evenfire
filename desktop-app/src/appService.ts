@@ -1,8 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import fs from 'node:fs'
-import { isIP } from 'node:net'
 import path from 'node:path'
-import { AuthClient } from './authClient.js'
+import { AuthClient, OPTIONAL_DESKTOP_ENVIRONMENT_DISCOVERY_TIMEOUT_MS } from './authClient.js'
 import { bindChatStoreForUser, unbindChatStore } from './chatStoreBinding.js'
 import {
   type ProfileOriginBinding,
@@ -26,7 +25,6 @@ import {
 } from './config.js'
 import {
   canonicalizeDesktopRestEndpoint,
-  desktopEnvironmentDiscoveryUrl,
   sameDesktopRestEndpoint,
 } from './desktopEnvironmentUrl.js'
 import { fetchBoundedBytes, streamBoundedBytes } from './gfs/boundedDownload.js'
@@ -192,24 +190,6 @@ function requireProfileUiBaseUrlForBrowserAction(): string {
   return explicitBaseUrl
 }
 
-function canTrustProfileOriginFromRestEndpoint(restBaseUrl: string): boolean {
-  try {
-    const endpoint = new URL(restBaseUrl)
-    if (endpoint.protocol === 'https:') return true
-    if (endpoint.protocol !== 'http:') return false
-    const hostname = endpoint.hostname
-      .toLowerCase()
-      .replace(/^\[|\]$/g, '')
-      .replace(/\.$/, '')
-    return (
-      hostname === 'localhost' ||
-      hostname === '::1' ||
-      (isIP(hostname) === 4 && hostname.startsWith('127.'))
-    )
-  } catch {
-    return false
-  }
-}
 /**
  * Guarded wrapper around `shell.openExternal` for URLs that originate in data
  * (server responses, config, deep-links) rather than fixed constants. Electron
@@ -2529,39 +2509,35 @@ export class AppService {
   ): Promise<string | undefined> {
     this.assertProfileOriginBinding(binding, forBrowser, forBrowser)
     if (!binding.profileId) return undefined
-    if (!canTrustProfileOriginFromRestEndpoint(binding.restBaseUrl)) return undefined
     if (binding.profileUiBaseUrl !== undefined) {
       return validateProfileUiOrigin(binding.profileUiBaseUrl, binding.restBaseUrl)
     }
 
     let discovery: Awaited<ReturnType<AuthClient['getDesktopEnvironmentForEndpoint']>>
     try {
-      discovery = await this.authClient.getDesktopEnvironmentForEndpoint(binding.restBaseUrl)
-    } catch (error) {
+      discovery = await this.authClient.getDesktopEnvironmentForEndpoint(
+        binding.restBaseUrl,
+        undefined,
+        OPTIONAL_DESKTOP_ENVIRONMENT_DISCOVERY_TIMEOUT_MS
+      )
+    } catch {
       this.assertProfileOriginBinding(binding, forBrowser, forBrowser)
-      if (
-        error instanceof Error &&
-        (error.message === 'desktop_environment_redirect_rejected' ||
-          error.message === 'Desktop environment discovery response URL mismatch')
-      ) {
-        throw error
-      }
+      // Link discovery is optional; the caller's approved fallback handles unavailable results.
       return undefined
     }
     this.assertProfileOriginBinding(binding, forBrowser, forBrowser)
-    if (
-      !sameDesktopRestEndpoint(
-        discovery.responseUrl,
-        desktopEnvironmentDiscoveryUrl(binding.restBaseUrl)
-      )
-    ) {
-      throw new Error('Desktop environment discovery response URL mismatch')
-    }
+    if (!discovery || typeof discovery !== 'object' || Array.isArray(discovery)) return undefined
     if (!Object.prototype.hasOwnProperty.call(discovery, 'profileUiBaseUrl')) return undefined
     if (!sameDesktopRestEndpoint(discovery.externalRestApiBaseUrl, binding.restBaseUrl)) {
       throw new Error('Desktop environment discovery binding mismatch')
     }
-    const origin = validateProfileUiOrigin(discovery.profileUiBaseUrl, binding.restBaseUrl)
+    let origin: string
+    try {
+      origin = validateProfileUiOrigin(discovery.profileUiBaseUrl, binding.restBaseUrl)
+    } catch {
+      // Invalid newly discovered metadata leaves the caller's fallback available.
+      return undefined
+    }
     const resolvedOrigin = await this.withNativeAuthEnvironmentCommit(async () => {
       this.assertProfileOriginBinding(binding, forBrowser, forBrowser)
       const currentBinding = captureProfileOriginBinding()
@@ -2958,7 +2934,17 @@ export class AppService {
   }
 
   private async resolveRuntimeConfigRequest(request: RuntimeConfigDiscoveryRequest): Promise<void> {
-    const discovered = await this.authClient.getDesktopEnvironment(request.externalRestApiBaseUrl)
+    const discovered =
+      request.purpose === 'profile-ui-origin'
+        ? await this.authClient.getDesktopEnvironment(
+            request.externalRestApiBaseUrl,
+            OPTIONAL_DESKTOP_ENVIRONMENT_DISCOVERY_TIMEOUT_MS
+          )
+        : await this.authClient.getDesktopEnvironment(request.externalRestApiBaseUrl)
+    if (!discovered || typeof discovered !== 'object' || Array.isArray(discovered)) {
+      if (request.purpose === 'profile-ui-origin') return
+      throw new Error('Desktop environment discovery returned an invalid response')
+    }
     if (
       !sameDesktopRestEndpoint(discovered.externalRestApiBaseUrl, request.externalRestApiBaseUrl)
     ) {

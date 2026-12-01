@@ -28,10 +28,9 @@ describe('Desktop environment discovery request URL', () => {
 
     expect(fetchMock.mock.calls[0]?.[0]).toBe(expectedUrl)
     expect(response.profileUiBaseUrl).toBe('https://profile.customer.example.test')
-    expect(response.responseUrl).toBe(expectedUrl)
   })
 
-  it('rejects a discovery response whose final URL differs from the selected REST endpoint', async () => {
+  it('returns the ordinary parsed discovery response regardless of its final URL', async () => {
     const restEndpoint = 'https://rest.customer.example.test'
     const responseMock = new Response('{}', { status: 200 })
     Object.defineProperty(responseMock, 'url', {
@@ -39,32 +38,23 @@ describe('Desktop environment discovery request URL', () => {
     })
     vi.spyOn(globalThis, 'fetch').mockResolvedValue(responseMock)
 
-    await expect(new AuthClient().getDesktopEnvironmentForEndpoint(restEndpoint)).rejects.toThrow(
-      'response URL mismatch'
+    await expect(new AuthClient().getDesktopEnvironmentForEndpoint(restEndpoint)).resolves.toEqual(
+      {}
     )
   })
 
-  it('cancels discovery response reading when the 64 KiB bound is exceeded', async () => {
-    const cancel = vi.fn().mockResolvedValue(undefined)
-    const reader = {
-      read: vi.fn().mockResolvedValue({ done: false, value: new Uint8Array(64 * 1024 + 1) }),
-      cancel,
-    }
-    const responseMock = new Response('{}', { status: 200 })
-    Object.defineProperty(responseMock, 'body', { value: { getReader: () => reader } })
-    Object.defineProperty(responseMock, 'text', { value: vi.fn().mockResolvedValue('{}') })
-    Object.defineProperty(responseMock, 'url', {
-      value: 'https://rest.customer.example.test/api/v1/desktop/environment',
-    })
-    vi.spyOn(globalThis, 'fetch').mockResolvedValue(responseMock)
+  it('uses the ordinary JSON response path without a discovery-specific size bound', async () => {
+    const appName = 'x'.repeat(70 * 1024)
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(JSON.stringify({ appName }), { status: 200 })
+    )
 
     await expect(
       new AuthClient().getDesktopEnvironmentForEndpoint('https://rest.customer.example.test')
-    ).rejects.toThrow('response exceeded the size limit')
-    expect(cancel).toHaveBeenCalledOnce()
+    ).resolves.toEqual({ appName })
   })
 
-  it('rejects a redirect from the actual discovery endpoint', async () => {
+  it('follows redirects through the ordinary fetch path', async () => {
     let discoveryRequests = 0
     let redirectedRequests = 0
     const server = createServer((request, response) => {
@@ -88,9 +78,9 @@ describe('Desktop environment discovery request URL', () => {
     try {
       await expect(
         new AuthClient().getDesktopEnvironmentForEndpoint(`http://127.0.0.1:${address.port}`)
-      ).rejects.toThrow()
+      ).resolves.toEqual({})
       expect(discoveryRequests).toBe(1)
-      expect(redirectedRequests).toBe(0)
+      expect(redirectedRequests).toBe(1)
     } finally {
       await new Promise<void>((resolve, reject) =>
         server.close(error => (error ? reject(error) : resolve()))

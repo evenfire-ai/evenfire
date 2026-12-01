@@ -137,7 +137,7 @@ it.each([
   {
     transport: 'remote HTTP',
     configuredRest: 'http://rest.example.test',
-    expectedOrigin: 'https://legacy-profile.example.test',
+    expectedOrigin: 'https://profile.example.test',
   },
   {
     transport: 'remote HTTPS',
@@ -145,7 +145,7 @@ it.each([
     expectedOrigin: 'https://profile.example.test',
   },
 ])(
-  'applies source transport trust to $transport discovery',
+  'uses the real producer URL from $transport discovery',
   async ({ configuredRest, expectedOrigin }) => {
     directory = await fs.mkdtemp(path.join(os.tmpdir(), 'profile-origin-insecure-source-'))
     const file = path.join(directory, 'profile.json')
@@ -242,11 +242,20 @@ it.each([
   15000
 )
 
-it('does not dispatch or persist when discovery redirects', async () => {
+it('follows an ordinary redirect and uses the caller fallback when its response is unavailable', async () => {
   directory = await fs.mkdtemp(path.join(os.tmpdir(), 'profile-origin-redirect-'))
   const file = path.join(directory, 'profile.json')
-  server = http.createServer((_request, response) => {
-    response.writeHead(302, { location: 'https://redirected.example.test/environment' })
+  let discoveryRequests = 0
+  let redirectedRequests = 0
+  server = http.createServer((request, response) => {
+    if (request.url === '/api/v1/desktop/environment') {
+      discoveryRequests++
+      response.writeHead(302, { location: '/redirected-environment' })
+      response.end()
+      return
+    }
+    redirectedRequests++
+    response.writeHead(404)
     response.end()
   })
   await new Promise<void>(resolve => server!.listen(0, '127.0.0.1', resolve))
@@ -276,16 +285,22 @@ it('does not dispatch or persist when discovery redirects', async () => {
     },
     shell: { openExternal },
   }))
-  const { AppService } = await import('../appService.js')
-  await expect(new AppService().openForgotPassword('user@example.test')).rejects.toThrow(
-    'desktop_environment_redirect_rejected'
+  const [{ AppService }, runtime] = await Promise.all([
+    import('../appService.js'),
+    import('../config.js'),
+  ])
+  const result = await new AppService().openForgotPassword('user@example.test')
+  expect(result.profileUiUrl).toBe(
+    `${runtime.config.desktopProfileUiBaseUrl}/forgot-password?email=user%40example.test`
   )
-  expect(openExternal).not.toHaveBeenCalled()
+  expect(discoveryRequests).toBe(1)
+  expect(redirectedRequests).toBe(1)
+  expect(openExternal).toHaveBeenCalledExactlyOnceWith(result.profileUiUrl)
   expect(JSON.parse(await fs.readFile(file, 'utf8'))).not.toHaveProperty('profileUiBaseUrl')
 }, 15000)
 
 it.each(['different REST endpoint', 'invalid Profile origin'] as const)(
-  'rejects a discovery response with %s',
+  'leaves the profile unchanged after discovery with %s',
   async kind => {
     directory = await fs.mkdtemp(path.join(os.tmpdir(), 'profile-origin-invalid-'))
     const file = path.join(directory, 'profile.json')
@@ -331,8 +346,15 @@ it.each(['different REST endpoint', 'invalid Profile origin'] as const)(
       shell: { openExternal },
     }))
     const { AppService } = await import('../appService.js')
-    await expect(new AppService().openForgotPassword('user@example.test')).rejects.toThrow()
-    expect(openExternal).not.toHaveBeenCalled()
+    const action = new AppService().openForgotPassword('user@example.test')
+    if (kind === 'different REST endpoint') {
+      await expect(action).rejects.toThrow('Desktop environment discovery binding mismatch')
+      expect(openExternal).not.toHaveBeenCalled()
+    } else {
+      const expectedUrl = `${loopbackOrigin(3001)}/forgot-password?email=user%40example.test`
+      await expect(action).resolves.toEqual({ profileUiUrl: expectedUrl })
+      expect(openExternal).toHaveBeenCalledExactlyOnceWith(expectedUrl)
+    }
     expect(JSON.parse(await fs.readFile(file, 'utf8'))).not.toHaveProperty('profileUiBaseUrl')
   },
   15000

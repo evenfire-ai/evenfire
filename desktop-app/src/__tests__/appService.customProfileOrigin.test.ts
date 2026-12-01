@@ -258,7 +258,7 @@ describe('AppService configured custom Profile origin', () => {
     await expect(service.createSandboxUiDeepLink()).resolves.toMatchObject({
       url: `${profileOrigin}/open/apps/sandbox-recipes/task-board?path=%2Ftasks%2F42`,
     })
-    expect(discovery).toHaveBeenCalledWith(rest)
+    expect(discovery).toHaveBeenCalledWith(rest, undefined, 10_000)
     expect(harness.runtimeConfig.captureProfileOriginBinding()).toMatchObject({
       restBaseUrl: rest,
       profileUiBaseUrl: profileOrigin,

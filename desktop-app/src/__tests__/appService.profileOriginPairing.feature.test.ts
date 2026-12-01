@@ -49,22 +49,25 @@ function expectedGfsLink(profileOrigin: string): string {
 }
 
 describe('AppService active Profile origin pairing', () => {
-  it('rejects discovery response URL mismatch without dispatching the configured fallback', async () => {
+  it('uses the configured caller fallback when optional origin discovery fails', async () => {
     const harness = await createNativeCommitTestHarness({
       configuredRest: 'https://api.customer.example.test',
     })
     const service = harness.service as LinkService
     service.authClient.getDesktopEnvironmentForEndpoint = vi
       .fn()
-      .mockRejectedValue(new Error('Desktop environment discovery response URL mismatch'))
+      .mockRejectedValue(new Error('discovery unavailable'))
     const electron = (await import('electron')) as unknown as {
       shell: { openExternal: ReturnType<typeof vi.fn> }
     }
 
-    await expect(service.openForgotPassword('user@example.test')).rejects.toThrow(
-      'Desktop environment discovery response URL mismatch'
+    const fallback = harness.runtimeConfig.config.desktopProfileUiBaseUrl
+    await expect(service.openForgotPassword('user@example.test')).resolves.toEqual({
+      profileUiUrl: `${fallback}/forgot-password?email=user%40example.test`,
+    })
+    expect(electron.shell.openExternal).toHaveBeenCalledExactlyOnceWith(
+      `${fallback}/forgot-password?email=user%40example.test`
     )
-    expect(electron.shell.openExternal).not.toHaveBeenCalled()
   })
 
   it('uses real App and GFS producers through development-to-custom-production and reverse switches', async () => {

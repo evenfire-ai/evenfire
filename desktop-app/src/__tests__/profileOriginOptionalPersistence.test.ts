@@ -169,7 +169,7 @@ it('uses producer discovery before a paired fallback and keeps the first saved o
   await expect(app.openForgotPassword('user@example.test')).resolves.toEqual({
     profileUiUrl: expectedUrl,
   })
-  expect(discovery).toHaveBeenCalledExactlyOnceWith(rest)
+  expect(discovery).toHaveBeenCalledExactlyOnceWith(rest, undefined, 10_000)
   expect(harness.runtimeConfig.captureProfileOriginBinding().profileUiBaseUrl).toBe(
     producer.profileUiBaseUrl
   )

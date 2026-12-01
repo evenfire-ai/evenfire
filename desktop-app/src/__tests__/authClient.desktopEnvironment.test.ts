@@ -27,11 +27,10 @@ describe('Desktop environment discovery request URL', () => {
     const response = await new AuthClient().getDesktopEnvironmentForEndpoint(restEndpoint)
 
     expect(fetchMock.mock.calls[0]?.[0]).toBe(expectedUrl)
-    expect(response.responseUrl).toBe(expectedUrl)
     expect(response.profileUiBaseUrl).toBe('https://profile.customer.example.test')
   })
 
-  it('rejects a discovery response larger than the bounded contract', async () => {
+  it('accepts a discovery response through the ordinary JSON path without a special size bound', async () => {
     const restEndpoint = 'https://rest.customer.example.test'
     const expectedUrl = `${restEndpoint}/api/v1/desktop/environment`
     const oversizedResponse = new Response(
@@ -47,18 +46,22 @@ describe('Desktop environment discovery request URL', () => {
     const fetchMock = vi.fn().mockResolvedValue(oversizedResponse)
     vi.spyOn(globalThis, 'fetch').mockImplementation(fetchMock)
 
-    await expect(new AuthClient().getDesktopEnvironmentForEndpoint(restEndpoint)).rejects.toThrow(
-      'Desktop environment discovery response exceeded the size limit'
-    )
+    await expect(
+      new AuthClient().getDesktopEnvironmentForEndpoint(restEndpoint)
+    ).resolves.toMatchObject({
+      appName: 'x'.repeat(70 * 1024),
+    })
   })
 
-  it('rejects a redirect from the actual discovery endpoint', async () => {
+  it('follows redirects through the ordinary fetch path', async () => {
+    let redirectedRequests = 0
     const server = createServer((request, response) => {
       if (request.url === '/api/v1/desktop/environment') {
         response.writeHead(302, { location: '/redirected-environment' })
         response.end()
         return
       }
+      redirectedRequests++
       response.writeHead(200, { 'content-type': 'application/json' })
       response.end('{}')
     })
@@ -72,7 +75,8 @@ describe('Desktop environment discovery request URL', () => {
     try {
       await expect(
         new AuthClient().getDesktopEnvironmentForEndpoint(`http://127.0.0.1:${address.port}`)
-      ).rejects.toThrow()
+      ).resolves.toEqual({})
+      expect(redirectedRequests).toBe(1)
     } finally {
       await new Promise<void>((resolve, reject) =>
         server.close(error => (error ? reject(error) : resolve()))

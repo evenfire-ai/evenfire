@@ -44,7 +44,7 @@ afterEach(async () => {
   await cleanupNativeCommitTestHarness()
 })
 
-it('rejects redirected RPC discovery during an ordinary environment save', async () => {
+it('follows redirected RPC discovery during an ordinary environment save', async () => {
   server = http.createServer()
   await new Promise<void>(resolve => server!.listen(0, '127.0.0.1', resolve))
   const address = server.address()
@@ -109,6 +109,9 @@ it('rejects redirected RPC discovery during an ordinary environment save', async
 
   expect(redirects).toBe(1)
   expect(runtimeConfig.getDesktopRuntimeConfigState().activeOptionId).toBe(optionA.id)
-  expect(runtimeConfig.config.rpcProxyBaseUrl).toBe('')
-  expect(producerCalls).toBe(0)
+  expect(producerCalls).toBe(1)
+  expect(runtimeConfig.config.rpcProxyBaseUrl).toBe(rpc)
+  expect(runtimeConfig.captureProfileOriginBinding().profileUiBaseUrl).toBe(
+    'https://profile.example.test'
+  )
 })

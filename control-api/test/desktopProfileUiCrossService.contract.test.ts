@@ -196,7 +196,7 @@ describe('Profile UI origin cross-service compatibility', () => {
     const received = await new AuthClient().getDesktopEnvironmentForEndpoint(legacyBaseUrl)
     expect(received.externalRestApiBaseUrl).toBe(legacyBaseUrl)
     expect(received.profileUiBaseUrl).toBeUndefined()
-    expect(received.responseUrl).toBe(`${legacyBaseUrl}/api/v1/desktop/environment`)
+    expect(received).not.toHaveProperty('responseUrl')
 
     const { AppService } = await import('../../desktop-app/src/appService.js')
     const driver = await import('../../desktop-app/src/sandboxUiDriver.js')
