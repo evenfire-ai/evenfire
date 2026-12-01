@@ -367,6 +367,23 @@ describe('discovered Profile UI origin: what a response may change (ESC-5, ESC-9
     }
   })
 
+  it('ESC-5e: a body led by a UTF-8 BOM from a real server is used, as response.text() did', async () => {
+    vi.unstubAllGlobals()
+    const origin = `http://${LOOPBACK_HOST}:4996`
+    const server = await startServer((_req, res, rest) => {
+      const json = Buffer.from(JSON.stringify(desktopEnvironmentBody(rest, origin)))
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), json]))
+    })
+    try {
+      await useProfile(server.rest)
+      await refresh(server.rest)
+      expect(modules.discovery.getDiscoveredProfileUiOrigin()).toBe(origin)
+    } finally {
+      await server.close()
+    }
+  })
+
   it('ESC-5b: a body that names another REST changes nothing', async () => {
     await useProfile(REST_A)
     handler = async () => jsonResponse(desktopEnvironmentBody(REST_B, ORIGIN_B))

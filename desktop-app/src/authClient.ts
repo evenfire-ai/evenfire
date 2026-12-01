@@ -55,7 +55,9 @@ async function readTextWithinLimit(response: Response, maxBytes: number): Promis
     }
     chunks.push(value)
   }
-  return Buffer.concat(chunks).toString('utf8')
+  // TextDecoder strips a leading BOM like response.text() does; Buffer#toString would keep it and
+  // make JSON.parse reject an otherwise valid body.
+  return new TextDecoder().decode(Buffer.concat(chunks))
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
