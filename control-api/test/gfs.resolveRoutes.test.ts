@@ -156,6 +156,19 @@ const producedLinkArb = fc
     return { uri, link: web ? links.webLink : links.deepLink }
   })
 const linkArb = producedLinkArb.map(({ link }) => link)
+// Spellings of a produced link the parser is meant to tolerate: surrounding
+// whitespace that trim strips, and an upper-cased scheme/host (deep link
+// `EVENFIRE://FILES`, web `HTTPS://HOST`).
+const trimmableArb = fc.constantFrom('', ' ', '  ', '\t', '\n', '\u00a0', '\ufeff')
+const tolerantLinkArb = fc
+  .tuple(producedLinkArb, trimmableArb, trimmableArb, fc.boolean())
+  .map(([{ uri, link }, lead, tail, upper]) => {
+    const authorityEnd = link.startsWith('evenfire:') ? link.indexOf('?') : link.indexOf('/', 8)
+    const spelled = upper
+      ? link.slice(0, authorityEnd).toUpperCase() + link.slice(authorityEnd)
+      : link
+    return { uri, link: `${lead}${spelled}${tail}` }
+  })
 const mutatedLinkArb = fc
   .tuple(linkArb, fc.constantFrom('&x=1', '#frag', '&uri=gfs%3A%2F%2Fmain%2Fabc', '/', ' ', ''))
   .map(([link, suffix]) =>
@@ -185,7 +198,7 @@ describe('resolveUriToHttp — link formats (I-14)', () => {
 
   it('resolves every link the real builder produces like its canonical gfs:// URI', async () => {
     await fc.assert(
-      fc.asyncProperty(producedLinkArb, async ({ uri, link }) => {
+      fc.asyncProperty(tolerantLinkArb, async ({ uri, link }) => {
         const store = seededStore()
         expect(await resolveUriToHttp(store, link)).toEqual(
           await resolveUriToHttpBefore(store, uri)
