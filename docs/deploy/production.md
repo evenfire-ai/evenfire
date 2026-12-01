@@ -193,12 +193,6 @@ Applying a ConfigMap does not update environment variables in existing Pods.
 After changing the operator value, apply the complete overlay, then restart and
 wait for both backend Deployments:
 
-Existing Desktop installations retain the Profile UI origin saved for each
-environment. Changing the Profile UI hostname does not update those saved
-values; users must remove and re-add the environment in Desktop to discover the
-new origin. The Control API Deployment uses the existing `Recreate` strategy,
-so restarting it can briefly interrupt service while its replacement Pod starts.
-
 ```sh
 KCTX=<your-context>
 OVERLAY=<path-to-your-overlay>
@@ -209,6 +203,12 @@ kubectl --context "$KCTX" -n profiles rollout restart deploy/external-rest-api
 kubectl --context "$KCTX" -n control-plane rollout status deploy/control-api
 kubectl --context "$KCTX" -n profiles rollout status deploy/external-rest-api
 ```
+
+Existing Desktop installations retain the Profile UI origin saved for each
+environment. Changing the Profile UI hostname does not update those saved
+values; users must remove and re-add the environment in Desktop to discover the
+new origin. The Control API Deployment uses the existing `Recreate` strategy,
+so restarting it can briefly interrupt service while its replacement Pod starts.
 
 **Images.** Base refers to images by local `clerum/<name>` names. Add the
 [`deploy/components/ghcr-images`](../../deploy/components/ghcr-images/kustomization.yaml)
