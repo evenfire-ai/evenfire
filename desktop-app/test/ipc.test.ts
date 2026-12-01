@@ -13,7 +13,6 @@ import type { HostStatusStreamEvent } from '../src/types.js'
 
 const testState = vi.hoisted(() => {
   const handlers = new Map<string, (...args: unknown[]) => unknown>()
-  const listeners = new Map<string, (...args: unknown[]) => unknown>()
   const downloadsDir = '/tmp/clerum-test'
   const ipcMainMock = {
     handle: vi.fn((channel: string, handler: (...args: unknown[]) => unknown) => {
@@ -21,58 +20,33 @@ const testState = vi.hoisted(() => {
     }),
     // The real ipcMain also carries event listeners (gfs:abort); registration
     // must not depend on them being exercised.
-    on: vi.fn((channel: string, listener: (...args: unknown[]) => unknown) => {
-      listeners.set(channel, listener)
-    }),
+    on: vi.fn(),
   }
-  return { handlers, listeners, ipcMainMock, downloadsDir }
+  return { handlers, ipcMainMock, downloadsDir }
 })
 
 vi.mock('electron', () => ({
   ipcMain: testState.ipcMainMock,
-  app: { getPath: () => testState.downloadsDir, isReady: () => true },
+  app: { getPath: () => testState.downloadsDir },
 }))
 
 function makeTrustedEvent(senderId = 77) {
   const destroyedCallbacks: Array<() => void> = []
-  const listeners = new Map<string, Set<(...args: unknown[]) => void>>()
-  const frame = {
-    url: 'file:///index.html',
-    isDestroyed: vi.fn(() => false),
-  }
   const sender = {
     id: senderId,
     isDestroyed: vi.fn(() => false),
-    mainFrame: frame,
     send: vi.fn(),
-    on: vi.fn((eventName: string, callback: (...args: unknown[]) => void) => {
-      const callbacks = listeners.get(eventName) ?? new Set()
-      callbacks.add(callback)
-      listeners.set(eventName, callbacks)
-    }),
     once: vi.fn((eventName: string, callback: () => void) => {
-      if (eventName === 'destroyed') {
-        destroyedCallbacks.push(callback)
-        const callbacks = listeners.get(eventName) ?? new Set()
-        callbacks.add(callback)
-        listeners.set(eventName, callbacks)
-      }
+      if (eventName === 'destroyed') destroyedCallbacks.push(callback)
     }),
-    removeListener: vi.fn((eventName: string, callback: (...args: unknown[]) => void) => {
-      listeners.get(eventName)?.delete(callback)
-    }),
-    emit: (eventName: string, ...args: unknown[]) => {
-      for (const callback of [...(listeners.get(eventName) ?? [])]) callback(...args)
-    },
   }
   return {
     event: {
-      senderFrame: frame,
+      senderFrame: { url: 'file:///index.html' },
       sender,
     },
     sender,
     destroy: () => destroyedCallbacks.forEach(callback => callback()),
-    emit: sender.emit,
   }
 }
 
@@ -189,7 +163,6 @@ describe('ipc host status stream handlers', () => {
 
   beforeEach(async () => {
     testState.handlers.clear()
-    testState.listeners.clear()
     vi.clearAllMocks()
     await fs.rm(testState.downloadsDir, { recursive: true, force: true })
     await fs.mkdir(testState.downloadsDir, { recursive: true })
