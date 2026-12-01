@@ -263,10 +263,9 @@ export function AgentWorkspace({ mode = 'agents', scrollContainerRef }: AgentWor
   const isChatMode = mode === 'chat'
   const isChatScrollNavMode = isChatMode && Boolean(activeChatId)
   const rootBreadcrumbLabel = mode === 'chat' ? 'Chat' : 'Agents'
-  // The leading crumb of the chat route always goes to a fresh conversation with
-  // the selected agent: the plain "Chat" root on the new-chat landing, and the
-  // agent itself inside an open conversation — the agent is what the user goes
-  // back to.
+  // In an open conversation, the leading crumb goes to a fresh conversation
+  // with the selected agent. The new-chat landing uses its greeting as the page
+  // title and does not render a separate breadcrumb label.
   const backToNewConversation = () => {
     if (selectedAgent) onSelectChatAgent(selectedAgent, { selectLatest: false })
   }
@@ -427,14 +426,11 @@ export function AgentWorkspace({ mode = 'agents', scrollContainerRef }: AgentWor
                   items={[
                     ...(mode === 'agents'
                       ? [{ label: rootBreadcrumbLabel, onClick: onBackToAgents }]
-                      : [rootBreadcrumbItem]),
-                    // Chat-mode breadcrumb rules:
-                    //  - New-chat landing (no active chat): the agent selector
-                    //    lives in the title row, so the breadcrumb shows ONLY the
-                    //    root "Chat" item.
-                    //  - Open conversation: the agent crumb (back to a fresh
-                    //    conversation with it) + the conversation title with its
-                    //    actions (see ConversationActions).
+                      : isChatScrollNavMode
+                        ? [rootBreadcrumbItem]
+                        : []),
+                    // Open conversations show the selected agent crumb and the
+                    // conversation title with its actions.
                     ...(mode === 'agents'
                       ? [agentBreadcrumbItem, { label: routeSwitcherLabel }]
                       : openConversation

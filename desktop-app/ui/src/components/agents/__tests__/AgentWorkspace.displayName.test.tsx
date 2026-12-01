@@ -166,6 +166,7 @@ describe('AgentWorkspace title selector — visible agent name (R1-M3)', () => {
     expect(document.querySelector('.agent-workspace-new-chat')).toBeTruthy()
     expect(document.querySelector('.agent-workspace-greeting-row')).toBeTruthy()
     expect(screen.getByRole('heading', { name: 'Start a new conversation with:' })).toBeTruthy()
+    expect(screen.queryByRole('navigation', { name: 'Chat breadcrumb' })).toBeNull()
   })
 
   it('shows the display in the collapsed trigger and in the dropdown option row', () => {
