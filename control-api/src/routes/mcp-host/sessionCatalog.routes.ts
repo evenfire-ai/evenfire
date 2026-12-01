@@ -33,7 +33,7 @@ function requestLog(req: Request) {
 function rejectBatch(
   req: Request,
   res: Response,
-  status: 400 | 403 | 409,
+  status: 400 | 403 | 409 | 413,
   reason: string,
   body: object,
   hostRef?: string
@@ -47,9 +47,11 @@ function rejectBatch(
   res.status(status).json(body)
 }
 
-// The contract answers every envelope failure with 400 invalid_catalog_batch,
-// so body-parser's 413/415 keep that status and only the reason tells them
-// apart. Aborted or truncated reads are not JSON errors either.
+// Every envelope failure is invalid_catalog_batch without eventIndex and only
+// the reason tells them apart. Past the cap the status is 413, not 400: the
+// publisher splits a batch on 413 (as it does on a gateway's 413) but treats a
+// 400 without eventIndex as a retry of the same batch, which for an oversized
+// one would never end. Aborted or truncated reads are not JSON errors either.
 function bodyParserRejectionReason(err: { type?: string; status?: number }): string {
   if (err.type === 'entity.too.large' || err.status === 413) return 'body_too_large'
   if (err.type === 'encoding.unsupported') return 'unsupported_content_encoding'
@@ -88,7 +90,8 @@ export function createMcpHostSessionCatalogRoutes(deps: SessionCatalogIngestDeps
           return
         }
         const reason = bodyParserRejectionReason(typed)
-        rejectBatch(req, res, 400, 'invalid_catalog_batch', buildInvalidBatchError({ reason }))
+        const status = reason === 'body_too_large' ? 413 : 400
+        rejectBatch(req, res, status, 'invalid_catalog_batch', buildInvalidBatchError({ reason }))
       })
     },
     (req: Request, res: Response, next: NextFunction) => {

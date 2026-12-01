@@ -108,7 +108,7 @@ function postChunked(
 
 describe('createApp POST /api/v1/mcp-host/session-catalog/events body cap', () => {
   for (const path of PATHS) {
-    it(`answers 400 body_too_large past ${MAX_INGEST_BODY_BYTES} bytes before the JWT (${path})`, async () => {
+    it(`answers 413 body_too_large past ${MAX_INGEST_BODY_BYTES} bytes before the JWT (${path})`, async () => {
       await withApp(async port => {
         const url = `http://127.0.0.1:${port}${path}`
         const atLimit = await fetch(url, {
@@ -124,7 +124,7 @@ describe('createApp POST /api/v1/mcp-host/session-catalog/events body cap', () =
           headers: { 'content-type': 'application/json' },
           body: paddedBatch(MAX_INGEST_BODY_BYTES + 1),
         })
-        expect(over.status).toBe(400)
+        expect(over.status).toBe(413)
         expect(parseInvalidBatchError(await over.json())).toEqual({
           ok: true,
           error: 'invalid_catalog_batch',
@@ -132,9 +132,10 @@ describe('createApp POST /api/v1/mcp-host/session-catalog/events body cap', () =
         })
 
         const chunked = await postChunked(port, path, paddedBatch(MAX_INGEST_BODY_BYTES + 1))
-        expect(chunked.status).toBe(400)
-        expect(parseInvalidBatchError(chunked.body)).toMatchObject({
+        expect(chunked.status).toBe(413)
+        expect(parseInvalidBatchError(chunked.body)).toEqual({
           ok: true,
+          error: 'invalid_catalog_batch',
           reason: 'body_too_large',
         })
       })
