@@ -397,16 +397,16 @@ function cookieRequest(cookie: string): Request {
   return new Request(edgeCallbackUri, { headers: { cookie } })
 }
 
-test('a frozen copy of PR2 binding rule rejects the Desktop cookie value, as the live reader does', () => {
+test('a frozen copy of the binding rule from before Desktop sign-in rejects the Desktop cookie value, as the live reader does', () => {
   // profile-ui/app/api/oidc/_flow.ts:17 at 85ca44ca5: the binding rule of a callback without
   // Desktop sign-in.
-  const FROZEN_PR2_BINDING_RE = /^[A-Za-z0-9_-]{43}$/
+  const FROZEN_PRE_DESKTOP_BINDING_RE = /^[A-Za-z0-9_-]{43}$/
   const name = browserCookieName(edgeState)
   const value = desktopBindingCookieValue(BINDING, DESKTOP_STATE)
 
   assert.equal(value, `desktop.${BINDING}.${DESKTOP_STATE}`)
   assert.match(value, DESKTOP_BINDING_COOKIE_RE)
-  assert.doesNotMatch(value, FROZEN_PR2_BINDING_RE)
+  assert.doesNotMatch(value, FROZEN_PRE_DESKTOP_BINDING_RE)
   assert.equal(readSingleCookie(cookieRequest(`${name}=${value}`), name), undefined)
   assert.deepEqual(readDesktopBindingCookie(cookieRequest(`${name}=${value}`), name), {
     binding: BINDING,
@@ -906,7 +906,7 @@ test('forwards a well-formed invitationToken with the binding', async () => {
 
 test('forwards a 2048-character invitationToken exactly when its form is over 1 KiB', async () => {
   // Every character after the prefix is one a form percent-encodes, so the token alone takes
-  // 6128 bytes: past PR 1's 1 KiB form cap, inside the 8 KiB one with returnTo beside it.
+  // 6128 bytes: past the earlier 1 KiB form cap, inside the 8 KiB one with returnTo beside it.
   const token = `fixture-${'%&+=/?#!'.repeat(255)}`
   const fields = [
     ['invitationToken', token],
