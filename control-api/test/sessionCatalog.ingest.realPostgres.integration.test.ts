@@ -354,6 +354,34 @@ describeRealPostgres('session catalog ingest (C3/C4) on real PostgreSQL', () => 
     ])
   })
 
+  it('S-19 (C2): only titles actually stored as absent are counted, not dropped or retried ones', async () => {
+    const hostRef = newHostRef()
+    const app = db.app({ available: false })
+    const body = {
+      hostEpoch: `${dbId()}.1`,
+      events: [
+        upsertEvent(1, session({ userId: randomUUID(), hostRef, chatId: 'ghost', title: 'g' })),
+        upsertEvent(2, session({ userId, hostRef, chatId: 'titled', title: 't' })),
+        upsertEvent(3, session({ userId, hostRef, chatId: 'untitled' })),
+      ],
+    }
+    const titleUnavailable: [CounterLike] = [sessionCatalogTitleUnavailableTotal]
+    const first = await counterDeltas({ titleUnavailable }, async () => {
+      expect((await postBatch(app, body, hostToken(hostRef))).status).toBe(200)
+    })
+    expect(first).toEqual({ titleUnavailable: 1 })
+    expect((await db.rows(hostRef)).map(r => [r.chatId, r.titleCt])).toEqual([
+      ['titled', null],
+      ['untitled', null],
+    ])
+
+    // The publisher's retry is ignored by version and stores nothing new.
+    const retry = await counterDeltas({ titleUnavailable }, async () => {
+      expect((await postBatch(app, body, hostToken(hostRef))).status).toBe(200)
+    })
+    expect(retry).toEqual({ titleUnavailable: 0 })
+  })
+
   it('S-22 (H26): one foreign event rejects the whole batch with 403 and its index', async () => {
     const hostRef = newHostRef()
     let res!: Awaited<ReturnType<typeof send>>

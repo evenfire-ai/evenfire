@@ -32,6 +32,7 @@ export type SessionCatalogIngestOutcome =
       lastAppliedVersion: number
       epochAdopted: boolean
       counts: Record<SessionCatalogIngestEventResult, number>
+      titlesStoredAbsent: number
     }
   | { kind: 'stale_epoch'; currentEpochSeq: number }
 
@@ -194,13 +195,11 @@ export async function ingestSessionCatalogBatch(
   deps: SessionCatalogIngestDeps = {}
 ): Promise<SessionCatalogIngestOutcome> {
   const titleCrypto = resolveTitleCrypto(deps)
-  let titlesUnavailable = 0
+  const titleWithheld = batch.events.map(
+    event => event.kind === 'upsert' && event.title !== null && !titleCrypto.available
+  )
   const titles = batch.events.map(event => {
-    if (event.kind !== 'upsert' || event.title === null) return null
-    if (!titleCrypto.available) {
-      titlesUnavailable += 1
-      return null
-    }
+    if (event.kind !== 'upsert' || event.title === null || !titleCrypto.available) return null
     return encryptTitle(titleCrypto, event, event.title)
   })
 
@@ -247,6 +246,9 @@ export async function ingestSessionCatalogBatch(
       ignored_processed: 0,
       dropped: 0,
     }
+    // Only a written row stores its title as absent: a dropped or ignored event
+    // writes nothing, and a retried batch must not count its titles again.
+    let titlesStoredAbsent = 0
     for (const [index, event] of batch.events.entries()) {
       if (!knownUsers.has(event.userId)) {
         counts.dropped += 1
@@ -260,6 +262,7 @@ export async function ingestSessionCatalogBatch(
         titles[index] ?? null
       )
       counts[result] += 1
+      if (result === 'applied' && titleWithheld[index]) titlesStoredAbsent += 1
     }
 
     const maxVersion = batch.events[batch.events.length - 1].version
@@ -278,6 +281,7 @@ export async function ingestSessionCatalogBatch(
       lastAppliedVersion: Number((watermark.rows[0] as { reported: string }).reported),
       epochAdopted: decision === 'adopt',
       counts,
+      titlesStoredAbsent,
     } satisfies SessionCatalogIngestOutcome
   }, deps.pool ?? corePool)
 
@@ -298,10 +302,10 @@ export async function ingestSessionCatalogBatch(
       sessionCatalogEpochAdoptedTotal.inc()
       log.info({ hostRef, reason: 'epoch_adopted' }, 'session catalog adopted a Host epoch')
     }
-    if (titlesUnavailable > 0) {
-      sessionCatalogTitleUnavailableTotal.inc(titlesUnavailable)
+    if (outcome.titlesStoredAbsent > 0) {
+      sessionCatalogTitleUnavailableTotal.inc(outcome.titlesStoredAbsent)
       log.warn(
-        { hostRef, reason: 'title_key_unavailable', count: titlesUnavailable },
+        { hostRef, reason: 'title_key_unavailable', count: outcome.titlesStoredAbsent },
         'session catalog stored titles as absent'
       )
     }
