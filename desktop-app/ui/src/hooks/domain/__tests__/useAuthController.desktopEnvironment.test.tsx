@@ -12,6 +12,8 @@ import { wrapLikeElectronIpc } from './__fixtures__/ipcErrors'
 
 const mocks = vi.hoisted(() => ({
   clearQueryCache: vi.fn(),
+  clearRuntimeConfigSelection: vi.fn(),
+  deleteRuntimeConfig: vi.fn(),
   completeDesktopSetup: vi.fn(),
   getRuntimeConfigState: vi.fn(),
   getSessionGeneration: vi.fn(),
@@ -61,6 +63,10 @@ let confirmDesktopEnvironmentSwitchForTest: (() => void) | null = null
 let cancelDesktopEnvironmentSwitchForTest: (() => void) | null = null
 let selectRuntimeConfigForTest: ((id: string) => Promise<DesktopRuntimeConfigState | null>) | null =
   null
+let environmentActionsForTest: Pick<
+  ReturnType<typeof useAuthController>,
+  'handleSaveRuntimeConfig' | 'handleDeleteRuntimeConfig' | 'handleClearRuntimeConfigSelection'
+> | null = null
 let setBootingForTest: ((value: boolean) => void) | null = null
 let setAuthenticatedForTest: ((value: boolean) => void) | null = null
 let runtimeConfigModule: typeof import('../../../../../src/config') | null = null
@@ -83,6 +89,7 @@ function Probe() {
   confirmDesktopEnvironmentSwitchForTest = auth.handleConfirmDesktopEnvironmentSwitchConfirmation
   cancelDesktopEnvironmentSwitchForTest = auth.handleCancelDesktopEnvironmentSwitchConfirmation
   selectRuntimeConfigForTest = auth.handleSelectRuntimeConfig
+  environmentActionsForTest = auth
 
   return (
     <>
@@ -222,6 +229,8 @@ beforeEach(async () => {
       getRuntimeConfigState: mocks.getRuntimeConfigState,
       getSessionGeneration: mocks.getSessionGeneration,
       saveRuntimeConfig: mocks.saveRuntimeConfig,
+      deleteRuntimeConfig: mocks.deleteRuntimeConfig,
+      clearRuntimeConfigSelection: mocks.clearRuntimeConfigSelection,
       selectRuntimeConfig: mocks.selectRuntimeConfig,
       selectRuntimeConfigForHandoff: mocks.selectRuntimeConfigForHandoff,
       onDesktopEnvironmentSetup: mocks.onDesktopEnvironmentSetup,
@@ -1225,6 +1234,58 @@ describe('Desktop environment handoff', () => {
     )
     expect(screen.getByTestId('setup-complete')).toHaveTextContent('no')
   })
+
+  it.each([
+    ['saveRuntimeConfig', 'Environment setup failed'],
+    ['deleteRuntimeConfig', 'Failed to delete environment'],
+    ['selectRuntimeConfig', 'Failed to switch environment'],
+    ['selectRuntimeConfigForHandoff', 'Failed to switch environment'],
+    ['clearRuntimeConfigSelection', 'Failed to unselect environment'],
+  ] as const)(
+    'reports %s failure without refreshing the environment',
+    async (operation, status) => {
+      const optionId = await savedTargetOptionId()
+      render(<Probe />)
+      await waitFor(() =>
+        expect(screen.getByTestId('configuration-loaded')).toHaveTextContent('yes')
+      )
+
+      const action = environmentActionsForTest
+      if (!action) throw new Error('The environment actions were not rendered')
+      let lookupsAtFailure = -1
+      mocks[operation].mockImplementationOnce(async () => {
+        lookupsAtFailure = mocks.getRuntimeConfigState.mock.calls.length
+        throw new Error('fixture operation failed')
+      })
+
+      if (operation === 'selectRuntimeConfigForHandoff') {
+        await dispatchDesktopEnvironmentLink({
+          ...targetEnvironment,
+          externalRestApiBaseUrl: `${targetEnvironment.externalRestApiBaseUrl}/api/v1`,
+        })
+      } else {
+        await act(async () => {
+          if (operation === 'saveRuntimeConfig')
+            await action.handleSaveRuntimeConfig({
+              appName: 'Fixture new environment',
+              externalRestApiBaseUrl: 'https://new-api.example.test',
+              rpcProxyBaseUrl: '',
+            })
+          else if (operation === 'deleteRuntimeConfig')
+            await action.handleDeleteRuntimeConfig(optionId)
+          else if (operation === 'selectRuntimeConfig') await selectRuntimeConfigForTest?.(optionId)
+          else await action.handleClearRuntimeConfigSelection()
+        })
+      }
+
+      expect(mocks[operation]).toHaveBeenCalledOnce()
+      expect(mocks.setStatus).toHaveBeenLastCalledWith(
+        `${status}: fixture operation failed`,
+        'error'
+      )
+      expect(mocks.getRuntimeConfigState).toHaveBeenCalledTimes(lookupsAtFailure)
+    }
+  )
 
   it('clears linked setup confirmation when saving hits an auth transition', async () => {
     mocks.saveRuntimeConfig.mockRejectedValueOnce(

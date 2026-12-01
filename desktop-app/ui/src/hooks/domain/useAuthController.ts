@@ -382,7 +382,6 @@ export function useAuthController({
       }
       return state
     } catch (error) {
-      await refreshRuntimeConfigState().catch(() => undefined)
       const message = error instanceof Error ? error.message : String(error)
       if (
         expectedSessionGeneration !== undefined &&
@@ -429,7 +428,6 @@ export function useAuthController({
       setRuntimeConfigState(state)
       setStatus('Environment deleted.', 'success', undefined, { global: false, toast: true })
     } catch (error) {
-      await refreshRuntimeConfigState().catch(() => undefined)
       setStatus(
         `Failed to delete environment: ${error instanceof Error ? error.message : String(error)}`,
         'error'
@@ -459,7 +457,6 @@ export function useAuthController({
         reportDesktopEnvironmentSelected(state, setStatus)
         return state
       } catch (error) {
-        await refreshRuntimeConfigState().catch(() => undefined)
         setStatus(
           `Failed to switch environment: ${error instanceof Error ? error.message : String(error)}`,
           'error'
@@ -469,7 +466,7 @@ export function useAuthController({
         setBusy(false)
       }
     },
-    [applySelectedRuntimeConfigState, refreshRuntimeConfigState, setStatus]
+    [applySelectedRuntimeConfigState, setStatus]
   )
 
   const handleSelectRuntimeConfigForHandoff = useCallback(
@@ -492,7 +489,6 @@ export function useAuthController({
         }
         return selection
       } catch (error) {
-        await refreshRuntimeConfigState().catch(() => undefined)
         const message = error instanceof Error ? error.message : String(error)
         if (message.includes('stale_session_generation')) {
           setStatus(
@@ -521,7 +517,7 @@ export function useAuthController({
         setBusy(false)
       }
     },
-    [applySelectedRuntimeConfigState, refreshRuntimeConfigState, setStatus]
+    [applySelectedRuntimeConfigState, setStatus]
   )
 
   useEffect(() => {
@@ -567,7 +563,6 @@ export function useAuthController({
       })
       return state
     } catch (error) {
-      await refreshRuntimeConfigState().catch(() => undefined)
       setStatus(
         `Failed to unselect environment: ${error instanceof Error ? error.message : String(error)}`,
         'error'
