@@ -32,6 +32,7 @@ const notificationMocks = vi.hoisted(() => ({
   clear: vi.fn(),
   markRead: vi.fn(),
   notifications: [] as AppNotification[],
+  unreadCount: 0,
   open: vi.fn(),
   remove: vi.fn(),
   // Mirrors `handleRefreshPendingApprovals` in NotificationsContext, which
@@ -100,7 +101,7 @@ vi.mock('@contexts/NavigationContext', () => ({
 vi.mock('@contexts/NotificationsContext', () => ({
   useNotificationsContext: () => ({
     notifications: notificationMocks.notifications,
-    unreadNotificationCount: 0,
+    unreadNotificationCount: notificationMocks.unreadCount,
     notificationActionById: {},
     pendingApprovals: [],
     pendingApprovalsLoading: false,
@@ -122,10 +123,22 @@ describe('AppHeader notification tray presentation', () => {
   afterEach(() => {
     cleanup()
     notificationMocks.notifications.length = 0
+    notificationMocks.unreadCount = 0
     agentsCatalogMock.catalog = null
     agentsCatalogMock.loading = false
     vi.clearAllMocks()
     vi.unstubAllGlobals()
+  })
+
+  it('keeps the unread indicator as a dot inside the notification control', () => {
+    notificationMocks.unreadCount = 4
+    render(<AppHeader />)
+
+    const badge = screen.getByTestId('notification-bell-badge')
+    const bell = screen.getByTestId('notification-bell')
+    expect(badge.querySelector('.ant-badge-dot')).toBeTruthy()
+    expect(badge.querySelector('.ant-badge-count')).toBeNull()
+    expect(badge.contains(bell)).toBe(true)
   })
 
   // Rename propagation: the tray header shows the catalog display name

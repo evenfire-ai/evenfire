@@ -270,6 +270,8 @@ describe.each([
       expect(title).toBeTruthy()
       expect(title?.textContent).toContain(label)
       expect(title?.querySelector('div')).toBeNull()
+      expect(item.querySelector('.composer-reference-menu-chevron')).toBeTruthy()
+      expect(title?.textContent).not.toContain('>')
     }
 
     const agentFilesItem = screen.queryByRole('menuitem', { name: 'Agent Files' })
@@ -279,6 +281,14 @@ describe.each([
       expect(title?.textContent).toContain('Agent Files')
       expect(title?.querySelector('div')).toBeNull()
     }
+  })
+
+  it('keeps send as the primary filled composer action', () => {
+    render(<ComposerPanel inline={inline} />)
+    const send = screen.getByTestId('send-button')
+    expect(send.className).toContain('ui-icon-button--primary')
+    expect(send.className).toContain('ui-icon-button--solid')
+    expect(send.hasAttribute('disabled')).toBe(true)
   })
 
   it('grows, caps scrolling, and shrinks its text viewport without covering it with actions', () => {

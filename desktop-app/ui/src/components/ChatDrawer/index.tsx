@@ -83,6 +83,7 @@ export function ChatDrawer({
         getContainer={false}
         keyboard={false}
         mask={false}
+        motion={{ motionAppear: false, motionEnter: false, motionLeave: false }}
         open
         placement="right"
         rootStyle={{ position: 'absolute', inset: 0 }}

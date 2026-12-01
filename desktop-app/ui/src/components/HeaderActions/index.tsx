@@ -652,9 +652,9 @@ export const HeaderActions = React.memo(function HeaderActions({
 
   const notificationBell = (
     <Badge
-      count={totalAttentionCount}
+      dot={totalAttentionCount > 0}
+      className="notification-bell-badge"
       data-testid={totalAttentionCount > 0 ? 'notification-bell-badge' : undefined}
-      overflowCount={9}
       title={null}
     >
       <Button

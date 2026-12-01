@@ -17,6 +17,7 @@ type AgentTitleSelectorProps = {
   options: AgentTitleSelectorOption[]
   selectedId: string
   selectedLabel: string
+  headingStyle?: boolean
 }
 
 // Agent selector for the new-chat greeting title row. Each row exposes TWO targets:
@@ -34,6 +35,7 @@ export function AgentTitleSelector({
   options,
   selectedId,
   selectedLabel,
+  headingStyle = false,
 }: AgentTitleSelectorProps) {
   const { token } = theme.useToken()
   const [open, setOpen] = useState(false)
@@ -151,9 +153,19 @@ export function AgentTitleSelector({
     <span ref={wrapperRef}>
       <Button
         ref={triggerRef}
-        type="text"
+        className={headingStyle ? 'agent-title-selector-trigger--heading' : undefined}
+        type={headingStyle ? 'link' : 'text'}
         htmlType="button"
-        size="small"
+        size={headingStyle ? 'large' : 'small'}
+        style={
+          headingStyle
+            ? {
+                color: token.colorPrimary,
+                padding: 0,
+                height: 'auto',
+              }
+            : undefined
+        }
         aria-label={ariaLabel}
         aria-haspopup="menu"
         aria-expanded={open}

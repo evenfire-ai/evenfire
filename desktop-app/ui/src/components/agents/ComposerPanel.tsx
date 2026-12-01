@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
+import { RightOutlined } from '@ant-design/icons'
 import { useAgentChatActionsContext } from '@contexts/AgentChatActionsContext'
 import { useChatComposerStateContext } from '@contexts/ChatComposerStateContext'
 import { useMcpRuntimeContext } from '@contexts/McpRuntimeContext'
@@ -1064,9 +1065,7 @@ export function ComposerPanel({ inline = false, agentSelector }: ComposerPanelPr
                     }}
                   >
                     <span className="composer-reference-menu-label">Plugins</span>
-                    <span className="composer-reference-menu-chevron" aria-hidden="true">
-                      &gt;
-                    </span>
+                    <RightOutlined className="composer-reference-menu-chevron" aria-hidden="true" />
                   </Menu.Item>
                   <Menu.Item
                     key="connectors"
@@ -1083,9 +1082,7 @@ export function ComposerPanel({ inline = false, agentSelector }: ComposerPanelPr
                     }}
                   >
                     <span className="composer-reference-menu-label">Connectors</span>
-                    <span className="composer-reference-menu-chevron" aria-hidden="true">
-                      &gt;
-                    </span>
+                    <RightOutlined className="composer-reference-menu-chevron" aria-hidden="true" />
                   </Menu.Item>
                   {SHOW_AGENT_FILES_UI ? (
                     <Menu.Item
@@ -1117,9 +1114,10 @@ export function ComposerPanel({ inline = false, agentSelector }: ComposerPanelPr
                     >
                       <span className="composer-reference-menu-label">Agent Files</span>
                       {agentFilesDisabled ? (
-                        <span className="composer-reference-menu-chevron" aria-hidden="true">
-                          &gt;
-                        </span>
+                        <RightOutlined
+                          className="composer-reference-menu-chevron"
+                          aria-hidden="true"
+                        />
                       ) : null}
                     </Menu.Item>
                   ) : null}
@@ -1423,6 +1421,7 @@ export function ComposerPanel({ inline = false, agentSelector }: ComposerPanelPr
               aria-label={agentSending ? 'Sending message' : 'Send message'}
               aria-describedby={imagesBlockedForSend ? imageNoticeId : undefined}
               label={agentSending ? 'Sending message' : 'Send message'}
+              color="primary"
               size="sm"
               title={agentSending ? 'Sending...' : 'Send message'}
               variant="solid"

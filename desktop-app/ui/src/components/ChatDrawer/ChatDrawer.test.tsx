@@ -44,7 +44,7 @@ function renderDrawer(props: Partial<React.ComponentProps<typeof ChatDrawer>> = 
       width={props.width ?? 525}
       resizing={props.resizing ?? false}
     >
-      <div data-testid="drawer-chat-page">chat page</div>
+      {props.children ?? <div data-testid="drawer-chat-page">chat page</div>}
     </ChatDrawer>
   )
   const utils = render(renderAtReadyState(props.ready ?? true))
@@ -98,6 +98,34 @@ describe('ChatDrawer', () => {
     // pointer-events:none only stops the mouse; `inert` is what also removes the
     // focusable handle/CTAs from the tab order while the drawer is not shown.
     expect(drawer.hasAttribute('inert')).toBe(true)
+  })
+
+  it('keeps drawer visibility immediate and the message surface from scrolling around the composer', () => {
+    const { container } = renderDrawer()
+    const drawer = container.querySelector('.chat-drawer') as HTMLElement
+    const surface = container.querySelector('.chat-drawer__surface') as HTMLElement
+    const style = getComputedStyle(surface)
+
+    expect(getComputedStyle(drawer).transitionDuration).toBe('0s')
+    expect(style.overflowY).toBe('hidden')
+    expect(style.display).toBe('flex')
+    expect(container.querySelector('.ant-drawer-content-wrapper')).toBeTruthy()
+  })
+
+  it('uses a continuous drawer surface for the nested workspace', () => {
+    const style = document.createElement('style')
+    style.textContent = '.agent-workspace-shell { background: rgb(1, 2, 3); }'
+    document.head.append(style)
+    const { container } = renderDrawer({
+      children: (
+        <div className="agent-page">
+          <div className="agent-workspace-shell">New chat</div>
+        </div>
+      ),
+    })
+    const shell = container.querySelector('.chat-drawer .agent-workspace-shell') as HTMLElement
+    expect(getComputedStyle(shell).backgroundColor).not.toBe('rgb(1, 2, 3)')
+    style.remove()
   })
 
   it('exposes a left-edge resize handle that fires the drag callback on mousedown', () => {

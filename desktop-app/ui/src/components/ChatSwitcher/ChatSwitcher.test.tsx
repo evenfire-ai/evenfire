@@ -50,7 +50,11 @@ describe('ChatSwitcher', () => {
   it('shows the active chat in the trigger and lists open chats on demand', async () => {
     const onSelect = vi.fn()
     const user = userEvent.setup()
-    render(<ChatSwitcher tabs={tabs} activeTabId="one" onSelect={onSelect} onNewChat={vi.fn()} />)
+    render(
+      <div className="chat-drawer__header-main">
+        <ChatSwitcher tabs={tabs} activeTabId="one" onSelect={onSelect} onNewChat={vi.fn()} />
+      </div>
+    )
 
     const trigger = screen.getByRole('combobox', { name: 'Open chats' })
     expect(trigger.closest('.ant-select')?.textContent).toContain('First chat')
@@ -67,6 +71,7 @@ describe('ChatSwitcher', () => {
     const secondChat = options.find(option => option.textContent?.includes('Second chat'))!
     expect(firstChat).toBeTruthy()
     expect(secondChat).toBeTruthy()
+    expect(document.querySelector('.chat-drawer__header-main')?.contains(firstChat)).toBe(true)
     const accessibleSecondChat = screen.getByRole('option', { name: 'Second chat' })
     expect(accessibleSecondChat.textContent).toContain('Second chat')
     expect(screen.getByRole('button', { name: 'New chat' })).toBeTruthy()
@@ -85,6 +90,28 @@ describe('ChatSwitcher', () => {
     await user.click(screen.getByRole('button', { name: 'New chat' }))
     expect(onNewChat).toHaveBeenCalledTimes(1)
     expect(trigger.getAttribute('aria-expanded')).toBe('false')
+  })
+
+  it('keeps open conversations selectable when the current drawer view is a new chat', async () => {
+    const user = userEvent.setup()
+    render(<ChatSwitcher tabs={tabs} activeTabId={null} onSelect={vi.fn()} onNewChat={vi.fn()} />)
+    const trigger = screen.getByRole('combobox', { name: 'Open chats' })
+    expect(trigger.closest('.ant-select')?.textContent).toContain('New chat')
+
+    await user.click(trigger.closest('.ant-select')!)
+    expect(screen.getByRole('option', { name: 'First chat' })).toBeTruthy()
+    expect(screen.getByRole('option', { name: 'Second chat' })).toBeTruthy()
+  })
+
+  it('shows a deliberate empty state when there are no open conversations', async () => {
+    const user = userEvent.setup()
+    render(<ChatSwitcher tabs={[]} activeTabId={null} onSelect={vi.fn()} onNewChat={vi.fn()} />)
+    const trigger = screen.getByRole('combobox', { name: 'Open chats' })
+    expect(trigger.closest('.ant-select')?.textContent).toContain('No open chats')
+
+    await user.click(trigger.closest('.ant-select')!)
+    await screen.findByRole('listbox')
+    expect(document.querySelector('.ant-empty-description')?.textContent).toBe('No open chats')
   })
 
   it('opens and focuses the menu when the chat.switcher shortcut requests it', async () => {
@@ -113,7 +140,7 @@ describe('ChatSwitcher', () => {
     await waitFor(() => expect(document.activeElement).toBe(trigger))
   })
 
-  it('reuses per-chat session badges from sessionStateByChatKey', () => {
+  it('reuses per-chat state and exposes the full status in a tooltip', async () => {
     const runningKey = makeTaskKey('alpha', 'chat-1')
     const fsm = createSessionFsmStore()
     fsm.dispatch(runningKey, { type: 'SEND_STARTED', taskId: 'task-running' })
@@ -139,6 +166,10 @@ describe('ChatSwitcher', () => {
     )
 
     // The badge shows in the collapsed trigger for the active chat.
-    expect(screen.getByLabelText('Running')).toBeTruthy()
+    const running = screen.getByRole('status', { name: 'Running' })
+    expect(running.querySelector('.ant-badge-status-dot')).toBeTruthy()
+    expect(running.textContent).toBe('')
+    await userEvent.setup().hover(running)
+    expect((await screen.findByRole('tooltip')).textContent).toContain('Running')
   })
 })

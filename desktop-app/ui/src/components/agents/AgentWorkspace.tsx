@@ -313,6 +313,7 @@ export function AgentWorkspace({ mode = 'agents', scrollContainerRef }: AgentWor
       options={agentOptions}
       selectedId={selectedAgent ?? ''}
       selectedLabel={selectedAgentDisplay ?? ''}
+      headingStyle={isChatMode}
       onSelectAgent={agentName => {
         if (isChatMode) {
           onSelectChatAgent(agentName, { selectLatest: false })

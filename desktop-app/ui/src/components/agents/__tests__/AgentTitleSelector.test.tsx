@@ -67,6 +67,17 @@ afterEach(() => {
 })
 
 describe('AgentTitleSelector', () => {
+  it('renders the new-chat agent identity inline in the primary heading treatment', () => {
+    renderSelector({ headingStyle: true })
+
+    const trigger = screen.getByRole('button', { name: 'Switch chat agent' })
+    expect(trigger.classList.contains('ant-btn-link')).toBe(true)
+    expect(trigger.classList.contains('agent-title-selector-trigger--heading')).toBe(true)
+    expect(trigger.style.color).not.toBe('')
+    expect(trigger.textContent).toContain('Alpha')
+    expect(trigger.querySelector('.ant-tag')).toBeNull()
+  })
+
   it('renders the selected agent label in the trigger', () => {
     renderSelector({ selectedId: 'beta', selectedLabel: 'Beta' })
     const trigger = screen.getByRole('button', { name: 'Switch chat agent' })

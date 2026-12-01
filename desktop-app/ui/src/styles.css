@@ -884,21 +884,30 @@ h3 {
 }
 
 .notification-bell-badge {
-  position: absolute;
-  top: -3px;
-  right: -4px;
-  min-width: 16px;
-  height: 16px;
-  border-radius: 999px;
-  padding: 0 4px;
+  position: relative;
   display: inline-flex;
+}
+
+.notification-bell-badge .ant-badge-dot {
+  top: 5px;
+  inset-inline-end: 5px;
+  width: 6px;
+  min-width: 6px;
+  height: 6px;
+  box-shadow: 0 0 0 2px var(--surface-3);
+}
+
+.chat-state-indicator {
+  display: inline-flex;
+  flex: 0 0 auto;
   align-items: center;
-  justify-content: center;
-  font-size: var(--font-size-2xs);
-  font-weight: 700;
-  color: var(--text-inverse);
-  background: var(--accent);
-  border: 1px solid rgba(var(--panel-rgb), 0.9);
+  line-height: 1;
+}
+
+.chat-state-indicator .ant-badge-status-dot {
+  width: 7px;
+  height: 7px;
+  margin-inline-end: 0;
 }
 
 .notification-menu {
@@ -1896,7 +1905,7 @@ body.sidebar-resizing {
 .nav-file-explorer {
   min-width: 0;
   margin: 0 0 var(--space-1) 0;
-  padding-left: var(--sidebar-nav-label-indent);
+  padding-left: 0;
   /* Claim the sidebar's leftover height so the tree gets real room; the scroll
      is contained to .da-file-explorer below instead of the whole nav column.
      The min-height floor stops expanded siblings (Chat sessions, apps) from
@@ -5174,6 +5183,14 @@ body.sidebar-resizing {
   font-weight: 700;
   line-height: 1.1;
   min-height: 0;
+}
+
+.agent-workspace-greeting-row .agent-title-selector-trigger--heading.ant-btn {
+  font-size: var(--font-size-2xl);
+  font-weight: var(--font-weight-bold);
+  line-height: 1.1;
+  min-height: 0;
+  padding: 0;
 }
 
 .agent-workspace-greeting-row .agent-title-selector-trigger.ui-button--text.ui-button--transparent {
@@ -13674,6 +13691,19 @@ pre {
   pointer-events: none;
 }
 
+.chat-drawer .ant-drawer-content-wrapper,
+.chat-drawer .ant-drawer-content,
+.chat-drawer .ant-drawer-body {
+  transition: none;
+}
+
+.chat-drawer .ant-drawer-body {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  overflow: hidden;
+}
+
 .chat-drawer.is-ready {
   opacity: 1;
   pointer-events: auto;
@@ -13719,6 +13749,12 @@ pre {
    full-screen (which would overflow this fixed rail and leave odd gaps). */
 .chat-drawer .agent-page {
   height: 100%;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.chat-drawer .agent-workspace-shell {
+  background: transparent;
 }
 
 /* Propagate the 0 width-floor down the chat body chain so no descendant's
@@ -13776,6 +13812,10 @@ pre {
 .chat-drawer .agent-workspace-greeting-row .agent-workspace-greeting,
 .chat-drawer .agent-workspace-greeting-row .agent-title-selector-trigger.ui-button,
 .chat-drawer .agent-workspace-greeting-row .agent-title-selector-trigger.ui-button--sm {
+  font-size: var(--font-size-lg);
+}
+
+.chat-drawer .agent-workspace-greeting-row .agent-title-selector-trigger--heading.ant-btn {
   font-size: var(--font-size-lg);
 }
 
@@ -13883,7 +13923,7 @@ pre {
      `.chat-view-surface`, which the drawer's <ChatPage> renders outside of. */
   min-width: 0;
   overflow-x: hidden;
-  overflow-y: auto;
+  overflow-y: hidden;
   display: flex;
   flex-direction: column;
 }
@@ -14349,22 +14389,80 @@ pre {
 .composer-reference-menu-panel,
 .composer-reference-submenu {
   z-index: calc(var(--layer-dropdown) + 60);
-  min-width: 210px;
-  border: 1px solid rgba(var(--edge-rgb), 0.32);
-  border-radius: var(--radius-md);
-  background: var(--panel);
-  box-shadow: var(--shadow-hard);
+  min-width: 200px;
+  max-width: min(280px, calc(100vw - (var(--space-4) * 2)));
+  max-height: min(420px, calc(100vh - (var(--space-4) * 2)));
+  overflow-x: hidden;
+  overflow-y: auto;
   padding: var(--space-1);
-  display: grid;
-  gap: var(--space-0-5);
+  border: 1px solid rgba(var(--edge-rgb), 0.46);
+  border-radius: var(--radius-md);
+  background: var(--bg-elev-2);
+  box-shadow: var(--shadow-hard);
+  scrollbar-width: thin;
+  scrollbar-color: rgba(var(--edge-rgb), 0.4) transparent;
 }
 
-/* The primary panel stays in flow (210px fits the 340px drawer). Only the
-   submenu is portaled. */
+/* The primary panel is anchored to the composer; nested rows are portaled so
+   the drawer and native embed cannot clip them. Both panels share the EvenDrive
+   row-action menu's surface and bounds. */
 .composer-reference-menu-panel {
   position: absolute;
   bottom: calc(100% + var(--space-1));
   left: 0;
+  border-inline-end: 0;
+}
+
+.composer-reference-menu-panel.ant-menu,
+.composer-reference-submenu .ant-menu {
+  width: 100%;
+  min-width: 0;
+  padding: 0;
+  border-inline-end: 0;
+  background: transparent;
+  box-shadow: none;
+}
+
+.composer-reference-menu-panel .ant-menu-item,
+.composer-reference-menu-panel .ant-menu-submenu-title,
+.composer-reference-submenu .ant-menu-item {
+  min-width: 0;
+  height: 32px;
+  margin: 0;
+  padding-inline: var(--space-2);
+  border-radius: calc(var(--radius-sm) - 2px);
+  line-height: 32px;
+}
+
+.composer-reference-menu-panel .ant-menu-title-content,
+.composer-reference-submenu .ant-menu-title-content {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.composer-reference-menu-panel .ant-menu-item-icon,
+.composer-reference-menu-panel .ant-menu-submenu-title .ant-menu-item-icon {
+  width: 16px;
+  height: 16px;
+  font-size: var(--font-size-md);
+}
+
+.composer-reference-menu-panel .ant-menu-item:hover:not(.ant-menu-item-disabled),
+.composer-reference-menu-panel .ant-menu-submenu-title:hover,
+.composer-reference-submenu .ant-menu-item:hover:not(.ant-menu-item-disabled),
+.composer-reference-menu-panel .ant-menu-item:focus-visible,
+.composer-reference-menu-panel .ant-menu-submenu-title:focus-visible,
+.composer-reference-submenu .ant-menu-item:focus-visible {
+  background: rgba(var(--edge-rgb), 0.16);
+  color: var(--text);
+}
+
+.composer-reference-menu-chevron {
+  margin-inline-start: auto;
+  color: var(--text-dim);
+  font-size: var(--font-size-xs);
 }
 
 /* Portaled to document.body and positioned by useFlyoutPosition with a fixed
@@ -14372,26 +14470,11 @@ pre {
    no in-flow anchor offsets. It sits above the persistent sidebar flyout layer
    (dropdown + 1000), matching the GfsResourceMenu portal. */
 .composer-reference-submenu {
+  display: block;
   position: fixed;
   z-index: calc(var(--layer-dropdown) + 1101);
   width: min(210px, calc(100vw - (var(--space-4) * 2)));
   min-width: min(210px, calc(100vw - (var(--space-4) * 2)));
-  max-height: min(420px, 65vh);
-  overflow-y: auto;
-  scrollbar-width: thin;
-}
-
-.composer-reference-submenu::-webkit-scrollbar {
-  width: 8px;
-}
-
-.composer-reference-submenu::-webkit-scrollbar-thumb {
-  background: rgba(var(--edge-rgb), 0.4);
-  border-radius: 4px;
-}
-
-.composer-reference-submenu::-webkit-scrollbar-thumb:hover {
-  background: rgba(var(--edge-rgb), 0.6);
 }
 
 .composer-inline .composer-reference-menu-panel {

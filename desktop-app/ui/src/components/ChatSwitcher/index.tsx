@@ -2,7 +2,7 @@ import { type ReactNode, useContext, useEffect, useMemo, useRef, useState } from
 import { PlusOutlined } from '@ant-design/icons'
 import { makeTaskKey } from '@contexts/AgentTaskTrackerContext/types'
 import { ChatListContext } from '@contexts/ChatListContext'
-import { Button, Flex, type RefSelectProps, Select } from 'antd'
+import { Button, Empty, Flex, type RefSelectProps, Select } from 'antd'
 import { ChatStateBadge } from '@components/agents/ChatStateBadge'
 import type { ChatSwitcherProps } from './types'
 
@@ -25,7 +25,7 @@ export function ChatSwitcher({
   const selectRef = useRef<RefSelectProps>(null)
   const lastFocusRequestIdRef = useRef(focusRequestId)
 
-  const active = tabs.find(tab => tab.id === activeTabId) ?? tabs[0]
+  const active = tabs.find(tab => tab.id === activeTabId)
   const badgeFor = (agentRef: string | null | undefined, chatId: string | null | undefined) =>
     agentRef && chatId ? chatList?.sessionStateByChatKey[makeTaskKey(agentRef, chatId)] : undefined
   const options = useMemo(() => tabs.map(tab => ({ value: tab.id, label: tab.title })), [tabs])
@@ -82,7 +82,14 @@ export function ChatSwitcher({
       }}
       onOpenChange={setOpen}
       options={options}
+      getPopupContainer={trigger =>
+        trigger.closest('.chat-drawer__header-main') ??
+        trigger.closest('.chat-switcher') ??
+        document.body
+      }
       open={open}
+      placeholder={tabs.length ? 'New chat' : 'No open chats'}
+      notFoundContent={<Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="No open chats" />}
       ref={selectRef}
       size="small"
       value={active?.id}
