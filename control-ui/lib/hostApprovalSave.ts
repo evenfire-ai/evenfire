@@ -331,8 +331,8 @@ export async function saveTools(input: ToolsSaveInput): Promise<ToolsSaveOutcome
   if (input.baseInherited !== (firstSavePolicy !== undefined)) {
     throw new Error(
       input.baseInherited
-        ? 'saveTools: a first save on an inheriting agent needs the chosen firstSavePolicy (spec decision 4)'
-        : 'saveTools: firstSavePolicy is written only by the first save on an inheriting agent (spec decision 4)'
+        ? 'saveTools: a first save on an inheriting agent needs the chosen firstSavePolicy'
+        : 'saveTools: firstSavePolicy is written only by the first save on an inheriting agent'
     )
   }
   const firstSave = firstSavePolicy !== undefined

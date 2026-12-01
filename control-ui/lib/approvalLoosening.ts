@@ -49,9 +49,9 @@ export const TOOL_LOOSENING_EXCEPTIONS: ReadonlyArray<ToolLooseningException> = 
   {
     id: 'custom_row_unknown_default',
     reason:
-      'A custom row names a tool with no native row, so its default is unknown here. Removing a Required custom row and any change to Skip are items (spec §6.6). ' +
+      'A custom row names a tool with no native row, so its default is unknown here. Removing a Required custom row and any change to Skip are items. ' +
       'mcp-host answers for one plain custom name, whose default never asks, so Default → Skip shows no loosening there; the real tool behind a row may ask by default. ' +
-      "This also covers removing a Required row whose name contains `__` and does not resolve to a native tool (Ruling 32(c)): §6.6 counts it as removing a Required custom row, while mcp-host ignores an MCP name's override.",
+      "This also covers removing a Required row whose name contains `__` and does not resolve to a native tool: the loosening rules count it as removing a Required custom row, while mcp-host ignores an MCP name's override.",
   },
   {
     id: 'cron_manage_conditional_default',
