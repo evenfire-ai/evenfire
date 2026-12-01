@@ -36,7 +36,9 @@ export function SettingsMenu({ active, compact, onNavigate, onLogout }: Settings
       ref={wrapper}
       className={`cu-settings-menu${compact ? ' cu-settings-menu--compact' : ''}`}
       onBlur={event => {
-        if (!event.currentTarget.contains(event.relatedTarget)) setOpen(false)
+        const leftMenu =
+          menu.current?.contains(event.target) && !menu.current.contains(event.relatedTarget)
+        if (leftMenu || !event.currentTarget.contains(event.relatedTarget)) setOpen(false)
       }}
       onKeyDown={event => {
         if (event.key === 'Escape' && open) {
@@ -104,6 +106,7 @@ export function SettingsMenu({ active, compact, onNavigate, onLogout }: Settings
           <Link
             href={CONTROL_ROUTES.settings.ui}
             role="menuitem"
+            tabIndex={-1}
             className="cu-sidebar__item"
             data-active={active ? 'true' : 'false'}
             onClick={() => {
@@ -120,6 +123,7 @@ export function SettingsMenu({ active, compact, onNavigate, onLogout }: Settings
             <button
               type="button"
               role="menuitem"
+              tabIndex={-1}
               className="cu-sidebar__item cu-settings-menu__logout"
               onClick={() => {
                 close()
