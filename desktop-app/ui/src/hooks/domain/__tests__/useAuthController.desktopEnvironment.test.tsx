@@ -1287,6 +1287,47 @@ describe('Desktop environment handoff', () => {
     }
   )
 
+  it('keeps a linked setup open after an ordinary save failure and allows retry', async () => {
+    const linked = {
+      appName: 'Retry tenant',
+      externalRestApiBaseUrl: 'https://retry-api.example.test',
+    }
+    mocks.saveRuntimeConfig
+      .mockRejectedValueOnce(
+        wrapLikeElectronIpc('auth:saveRuntimeConfig', new Error('fixture disk unavailable'))
+      )
+      .mockImplementationOnce(async config => {
+        await runtimeConfigModule!.saveDesktopRuntimeConfig({
+          ...config,
+          rpcProxyBaseUrl: 'https://retry-rpc.example.test',
+        })
+        return runtimeConfigModule!.getDesktopRuntimeConfigState()
+      })
+    render(<Probe />)
+    await waitFor(() => expect(screen.getByTestId('configuration-loaded')).toHaveTextContent('yes'))
+    await dispatchDesktopEnvironmentLink(linked)
+
+    await act(async () => confirmDesktopEnvironmentSetupForTest?.())
+
+    expect(mocks.saveRuntimeConfig).toHaveBeenCalledOnce()
+    expect(screen.getByTestId('pending-environment')).toHaveTextContent(
+      linked.externalRestApiBaseUrl
+    )
+    expect(screen.getByTestId('setup-complete')).toHaveTextContent('no')
+    expect(mocks.setStatus).toHaveBeenLastCalledWith(
+      expect.stringMatching(/^Environment setup failed: .*fixture disk unavailable/),
+      'error'
+    )
+
+    await act(async () => confirmDesktopEnvironmentSetupForTest?.())
+
+    expect(mocks.saveRuntimeConfig).toHaveBeenCalledTimes(2)
+    expect(screen.getByTestId('pending-environment')).toHaveTextContent('none')
+    expect(screen.getByTestId('active-rest')).toHaveTextContent(linked.externalRestApiBaseUrl)
+    expect(screen.getByTestId('setup-complete')).toHaveTextContent('yes')
+    expect(mocks.setStatus).toHaveBeenLastCalledWith('Desktop environment saved.', 'success')
+  })
+
   it('clears linked setup confirmation when saving hits an auth transition', async () => {
     mocks.saveRuntimeConfig.mockRejectedValueOnce(
       wrapLikeElectronIpc('auth:saveRuntimeConfig', new Error('auth_transition_in_progress'))
