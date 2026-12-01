@@ -105,10 +105,11 @@ type Walk = {
  * The audited approval leaves (spec §6.8), an allowlist. Any other key, at any
  * level, is ignored: the request body is not pruned yet when the summary is
  * built, so a non-schema key could otherwise carry identities or crowd out the
- * real change. They match the Host CRD approval schema
+ * real change. services.hostApprovalAudit.crdPin.test.ts pins them, with
+ * `CHANNEL_TYPES` and `CHANNEL_FIELDS`, to the Host CRD approval schema
  * (control-ui/test/fixtures/wire/host-crd-approval.current.json).
  */
-const TOP_LEVEL_FIELDS = ['modeCeiling', 'defaultPolicy', 'shellClassifierModel'] as const
+export const TOP_LEVEL_FIELDS = ['modeCeiling', 'defaultPolicy', 'shellClassifierModel'] as const
 /**
  * The Host CRD's `defaultPolicy` enum, pinned to the CRD fixture by a test. A
  * value outside it cannot be stored (the apiserver rejects it), but the summary
@@ -122,8 +123,8 @@ export const DEFAULT_POLICIES: readonly string[] = [
   'designated_approvers',
 ]
 export const NOT_A_POLICY_VALUE = '(not a policy value)'
-const CHANNEL_TYPES = ['telegram', 'email', 'slack', 'teams'] as const
-const CHANNEL_FIELDS = ['enabled', 'allowModeChange'] as const
+export const CHANNEL_TYPES = ['telegram', 'email', 'slack', 'teams'] as const
+export const CHANNEL_FIELDS = ['enabled', 'allowModeChange'] as const
 
 function flatten(approval: unknown): Walk {
   const out: Walk = { leaves: new Map(), tools: new Map(), approvers: new Map() }
