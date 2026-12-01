@@ -21,7 +21,13 @@ COPY packages/gfs-interaction-policy ./packages/gfs-interaction-policy
 COPY packages/action-context-contracts ./packages/action-context-contracts
 
 # Install dependencies (file: deps resolve to ../packages/llm-providers and
-# ../packages/llm-provider-attempt-contract)
+# ../packages/llm-provider-attempt-contract).
+#
+# This stage's node_modules ships in the image, so better-sqlite3's install
+# script must run. It downloads a prebuilt musl binary from GitHub and, when
+# GitHub answers that download with an error, falls back to compiling with
+# node-gyp. The toolchain makes that fallback work; it stays in this stage.
+RUN apk add --no-cache python3 make g++
 COPY mcp-host/package*.json ./mcp-host/
 WORKDIR /app/mcp-host
 RUN npm ci
