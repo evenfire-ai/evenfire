@@ -184,6 +184,35 @@ test('keeps 409 desktop_sign_in_unavailable from the edge record', async () => {
   })
 })
 
+test('answers 503 for a 409 with any other code, as the edge relays only desktop_sign_in_unavailable', async () => {
+  // Derived variants of `attempts desktop-unavailable` with the code swapped: a known failure
+  // code keeps its code, an unknown one becomes the retryable oidc_unavailable.
+  for (const [label, code, expected] of [
+    ['a known code', 'oidc_attempt_rejected', flowError(503, 'oidc_attempt_rejected', false)],
+    ['an unknown code', 'fixture_unknown_conflict', flowError(503, 'oidc_unavailable', true)],
+  ] as const) {
+    const otherConflict = () => edgeVariant(EDGE_ATTEMPT_DESKTOP_UNAVAILABLE, { error: code })
+    await withEdge({ attempts: otherConflict }, async calls => {
+      await assert.rejects(
+        postOidcProfileFlow(
+          'attempts',
+          { browserBinding: BINDING, desktopSignIn: { codeChallenge: CODE_CHALLENGE } },
+          profileRequest()
+        ),
+        expected,
+        label
+      )
+      // Witness: the derived answer was the 409 the edge sent.
+      assert.equal(otherConflict().status, 409, label)
+      assert.deepEqual(
+        calls.map(call => call.path),
+        [ATTEMPTS_PATH],
+        label
+      )
+    })
+  }
+})
+
 test('forwards only the named attempt fields and returns the Desktop echo', async () => {
   // Extra keys reach beginOidcAttempt through a variable, so only the copy by name keeps them
   // from External REST.
@@ -660,8 +689,8 @@ for (const [label, attempts, message, status] of [
 }
 
 test('chooses the unavailable copy by the desktop_sign_in_unavailable code, not by 409', async () => {
-  // Derived variant of `attempts desktop-unavailable` with the code swapped. Profile UI keeps any
-  // upstream 409, so only the code says that Desktop sign-in is off here.
+  // Derived variant of `attempts desktop-unavailable` with the code swapped. Only the code says
+  // that Desktop sign-in is off here: a 409 with any other code is answered as a 503.
   const otherConflict = () =>
     edgeVariant(EDGE_ATTEMPT_DESKTOP_UNAVAILABLE, { error: 'oidc_attempt_rejected' })
   await withEdge({ configuration: EDGE_CONFIGURATION, attempts: otherConflict }, async () => {
