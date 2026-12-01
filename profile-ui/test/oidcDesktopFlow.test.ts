@@ -1203,7 +1203,8 @@ test('fires failed for a refusal reason the Desktop link does not carry', async 
         response,
         {
           link: FAILED_LINK,
-          message: OIDC_REFUSAL_MESSAGES[reason],
+          // The copy matches the failed link, not the refusal reason Desktop never sees.
+          message: DESKTOP_SIGN_IN_COPY.failed,
           status: 403,
           cookies: [bindingClear],
         },
@@ -1215,6 +1216,7 @@ test('fires failed for a refusal reason the Desktop link does not carry', async 
         error: 'failed',
       })
       assert.equal(body.includes(reason), false)
+      assert.equal(body.includes(OIDC_REFUSAL_MESSAGES[reason]), false)
     }
   )
 })

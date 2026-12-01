@@ -1,4 +1,4 @@
-import { buildDesktopLoginCodeLink } from '@clerum/desktop-app-links'
+import { DESKTOP_LOGIN_REFUSAL_REASONS, buildDesktopLoginCodeLink } from '@clerum/desktop-app-links'
 import { DESKTOP_SIGN_IN_COPY, OIDC_REFUSAL_MESSAGES } from '../../../constants/oidc'
 import { PROFILE_ROUTES } from '../../../constants/routes'
 import { desktopLoginErrorPage, desktopLoginPage, readDesktopBindingCookie } from '../_desktop'
@@ -153,12 +153,14 @@ async function finishDesktopAttempt(
     }
   }
   if (result.kind === 'refused') {
-    // The package writes `failed` for a reason the Desktop link does not carry.
+    // The package writes `failed` for a reason the Desktop link does not carry, so such a
+    // refusal shows the failed copy too: the page and the link Desktop gets always agree.
+    const carried = (DESKTOP_LOGIN_REFUSAL_REASONS as readonly string[]).includes(result.reason)
     return desktopLoginErrorPage({
       desktopState,
       error: 'refused',
       reason: result.reason,
-      message: OIDC_REFUSAL_MESSAGES[result.reason],
+      message: carried ? OIDC_REFUSAL_MESSAGES[result.reason] : DESKTOP_SIGN_IN_COPY.failed,
       status: 403,
       cookies: finishedCookies,
     })
