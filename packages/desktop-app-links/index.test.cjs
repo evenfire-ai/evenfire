@@ -801,12 +801,6 @@ test('local-only classification covers every address that reaches only the opene
   }
 })
 
-const octet = fc.integer({ min: 0, max: 255 })
-
-function ipv4Mapped(a, b, c, d) {
-  return `[::ffff:${((a << 8) | b).toString(16)}:${((c << 8) | d).toString(16)}]`
-}
-
 // Written out here instead of imported so the model stays independent of the implementation.
 const HOSTS_FILE_LOOPBACK_ALIASES = [
   'localhost.localdomain',
@@ -816,57 +810,195 @@ const HOSTS_FILE_LOOPBACK_ALIASES = [
   'ip6-loopback',
 ]
 
-// Each generated host carries its expected class, decided by how it was built, so the model never
-// consults the implementation.
-const classifiedHostArbitrary = fc.oneof(
-  fc
-    .tuple(fc.constantFrom(0, 127), octet, octet, octet, fc.boolean())
-    .map(([a, b, c, d, mapped]) => ({
-      host: mapped ? ipv4Mapped(a, b, c, d) : `${a}.${b}.${c}.${d}`,
-      local: true,
-    })),
-  fc
-    .tuple(
-      octet.filter(a => a !== 0 && a !== 127),
-      octet,
-      octet,
-      octet,
-      fc.boolean()
+// Each generated host is an identity (IPv4 octets, IPv6 groups or a DNS name) plus one of the many
+// spellings the WHATWG URL parser accepts for it. The expected class comes from the identity, never
+// from the text, so a classifier that reads the spelling instead of the parsed host disagrees.
+
+const octet = fc.oneof(fc.integer({ min: 0, max: 255 }), fc.constantFrom(0, 1, 126, 127, 128, 255))
+const hexDigitCase = fc.boolean()
+
+function caseHex(text, upper) {
+  return upper ? text.toUpperCase() : text
+}
+
+// A number in the radix the WHATWG IPv4 parser infers from its prefix: decimal, 0x hex or 0 octal.
+const ipv4PartSpelling = value =>
+  fc.oneof(
+    fc.constant(String(value)),
+    fc
+      .tuple(fc.constantFrom('0x', '0X'), hexDigitCase, fc.integer({ min: 0, max: 2 }))
+      .map(([prefix, upper, pad]) => prefix + '0'.repeat(pad) + caseHex(value.toString(16), upper)),
+    fc.integer({ min: 1, max: 2 }).map(zeros => '0'.repeat(zeros) + value.toString(8))
+  )
+
+// `127.1`, `127.0.1` and `2130706433` all spell 127.0.0.1: the last part fills the remaining bytes.
+function ipv4Spelling([a, b, c, d]) {
+  return fc
+    .integer({ min: 1, max: 4 })
+    .chain(partCount => {
+      const value = ((a << 24) | (b << 16) | (c << 8) | d) >>> 0
+      const leading = [a, b, c].slice(0, partCount - 1)
+      const restBits = 8 * (5 - partCount)
+      const last = restBits === 32 ? value : value % 2 ** restBits
+      return fc.tuple(...[...leading, last].map(ipv4PartSpelling), fc.constantFrom('', '.'))
+    })
+    .map(([...parts]) => {
+      const trailing = parts.pop()
+      return parts.join('.') + trailing
+    })
+}
+
+function ipv6GroupSpelling(group) {
+  const digits = group.toString(16)
+  return fc
+    .tuple(fc.integer({ min: digits.length, max: 4 }), hexDigitCase)
+    .map(([width, upper]) => caseHex(digits.padStart(width, '0'), upper))
+}
+
+// Optional dotted IPv4 tail and an optional `::` over any run of zero groups.
+function ipv6Spelling(groups) {
+  return fc
+    .tuple(fc.boolean(), fc.nat(), fc.nat(), fc.boolean())
+    .chain(([dottedTail, startSeed, lengthSeed, compress]) => {
+      const hexCount = dottedTail ? 6 : 8
+      const zeroRuns = []
+      for (let start = 0; start < hexCount; start += 1) {
+        for (let end = start + 1; end <= hexCount && groups[end - 1] === 0; end += 1) {
+          zeroRuns.push([start, end])
+        }
+      }
+      const run =
+        compress && zeroRuns.length > 0
+          ? zeroRuns[(startSeed + lengthSeed) % zeroRuns.length]
+          : null
+      return fc.tuple(...groups.slice(0, hexCount).map(ipv6GroupSpelling)).map(spelled => {
+        const hex = run
+          ? `${spelled.slice(0, run[0]).join(':')}::${spelled.slice(run[1]).join(':')}`
+          : spelled.join(':')
+        if (!dottedTail) return `[${hex}]`
+        const tail = [groups[6] >> 8, groups[6] & 0xff, groups[7] >> 8, groups[7] & 0xff].join('.')
+        return `[${hex}${hex.endsWith(':') ? '' : ':'}${tail}]`
+      })
+    })
+}
+
+const FULLWIDTH_OFFSET = 0xff01 - 0x21
+
+// Per-character spellings the host parser folds back: case, percent-encoding, full-width forms
+// and ideographic full stops. Applied to names and to IPv4 text alike.
+function hostTextSpelling(text) {
+  return fc
+    .array(fc.integer({ min: 0, max: 5 }), { minLength: text.length, maxLength: text.length })
+    .map(choices =>
+      Array.from(text, (char, index) => {
+        const choice = choices[index]
+        if (choice === 1 && /[a-z]/.test(char)) return char.toUpperCase()
+        if (choice === 2) {
+          const hex = char.charCodeAt(0).toString(16)
+          return `%${index % 2 ? hex.toUpperCase() : hex}`
+        }
+        if (choice === 3 && /[A-Za-z0-9]/.test(char)) {
+          return String.fromCharCode(char.charCodeAt(0) + FULLWIDTH_OFFSET)
+        }
+        if (choice === 3 && char === '.') return '。'
+        if (choice === 4 && char === '.') return '．'
+        return char
+      }).join('')
     )
-    .map(([a, b, c, d, mapped]) => ({
-      host: mapped ? ipv4Mapped(a, b, c, d) : `${a}.${b}.${c}.${d}`,
-      local: false,
-    })),
-  fc
-    .tuple(
-      fc.array(fc.stringMatching(/^[a-z0-9](?:[a-z0-9-]{0,8}[a-z0-9])?$/), { maxLength: 3 }),
-      fc.constantFrom('localhost', 'LocalHost'),
-      fc.constantFrom('', '.')
-    )
-    .map(([labels, name, dot]) => ({ host: [...labels, name].join('.') + dot, local: true })),
-  fc
-    .tuple(
-      fc.constantFrom('localhost', 'LOCALHOST'),
-      fc.constantFrom('x', '-a', '.example.com', '.localdomain.example', '6x')
-    )
-    .map(([name, suffix]) => ({ host: `${name}${suffix}`, local: false })),
-  fc
-    .tuple(fc.constantFrom(...HOSTS_FILE_LOOPBACK_ALIASES), fc.boolean(), fc.constantFrom('', '.'))
-    .map(([alias, upper, dot]) => ({
-      host: (upper ? alias.toUpperCase() : alias) + dot,
-      local: true,
-    })),
-  fc.constantFrom({ host: '[::1]', local: true }, { host: '[::]', local: true }),
-  fc
-    .array(fc.integer({ min: 0, max: 0xffff }), { minLength: 8, maxLength: 8 })
-    .filter(groups => groups.some((group, index) => index < 5 && group !== 0))
-    .map(groups => ({ host: `[${groups.map(g => g.toString(16)).join(':')}]`, local: false })),
-  fc.domain().map(host => ({
-    host,
-    local:
-      /(^|\.)localhost$/i.test(host) || HOSTS_FILE_LOOPBACK_ALIASES.includes(host.toLowerCase()),
+}
+
+// Biased towards the local first octets so both classes show up often.
+const firstOctet = fc.oneof(octet, fc.constantFrom(0, 127))
+
+const ipv4IdentityArbitrary = fc
+  .tuple(firstOctet, octet, octet, octet)
+  .map(octets => ({ kind: 'ipv4', octets }))
+
+const ipv4MappedIdentityArbitrary = fc
+  .tuple(firstOctet, octet, octet, octet)
+  .map(([a, b, c, d]) => ({
+    kind: 'ipv6',
+    groups: [0, 0, 0, 0, 0, 0xffff, (a << 8) | b, (c << 8) | d],
   }))
+
+const ipv6Group = fc.oneof(
+  fc.integer({ min: 0, max: 0xffff }),
+  fc.constantFrom(0, 1, 2, 0xffff, 0x7f00, 0x7f00 | 1)
 )
+
+// `::/80`: the unspecified and loopback addresses, IPv4-mapped (`::ffff:0:0/96`) and everything the
+// local-only set leaves out on purpose, such as the deprecated IPv4-compatible `::a.b.c.d`.
+const ipv6LowIdentityArbitrary = fc
+  .tuple(fc.constantFrom(0, 0, 0xffff, 1, 0xfffe), ipv6Group, ipv6Group)
+  .map(([g5, g6, g7]) => ({ kind: 'ipv6', groups: [0, 0, 0, 0, 0, g5, g6, g7] }))
+
+const ipv6HighIdentityArbitrary = fc
+  .array(ipv6Group, { minLength: 8, maxLength: 8 })
+  .filter(groups => groups.some((group, index) => index < 5 && group !== 0))
+  .map(groups => ({ kind: 'ipv6', groups }))
+
+const dnsLabel = fc.stringMatching(/^[a-z0-9](?:[a-z0-9-]{0,8}[a-z0-9])?$/)
+
+const nameIdentityArbitrary = fc
+  .tuple(
+    fc.oneof(
+      fc.constantFrom('localhost', ...HOSTS_FILE_LOOPBACK_ALIASES),
+      fc
+        .array(dnsLabel, { minLength: 1, maxLength: 3 })
+        .map(labels => `${labels.join('.')}.localhost`),
+      fc
+        .tuple(
+          fc.constantFrom('localhost', ...HOSTS_FILE_LOOPBACK_ALIASES),
+          fc.constantFrom('x', '-a', '.example.com', '.localdomain.example', '6x', '.local')
+        )
+        .map(([name, suffix]) => `${name}${suffix}`),
+      fc.constantFrom('notlocalhost', 'a.localhost.localdomain', 'ip6-localnet', 'ip6-allnodes'),
+      fc.domain()
+    ),
+    fc.boolean()
+  )
+  .map(([name, trailingDot]) => ({ kind: 'name', name, trailingDot }))
+
+function spellIdentity(identity) {
+  if (identity.kind === 'ipv4') return ipv4Spelling(identity.octets).chain(hostTextSpelling)
+  if (identity.kind === 'ipv6') return ipv6Spelling(identity.groups)
+  return hostTextSpelling(identity.name + (identity.trailingDot ? '.' : ''))
+}
+
+// Reaches only the machine that opens the link: 127/8 and 0/8 (directly or IPv4-mapped), `::`,
+// `::1`, `localhost` with its `.localhost` subdomains, and the stock /etc/hosts loopback aliases.
+function localOnlyModel(identity) {
+  if (identity.kind === 'ipv4') return identity.octets[0] === 0 || identity.octets[0] === 127
+  if (identity.kind === 'ipv6') {
+    const [g0, g1, g2, g3, g4, g5, g6, g7] = identity.groups
+    if (g0 || g1 || g2 || g3 || g4) return false
+    if (g5 === 0xffff) return g6 >> 8 === 0 || g6 >> 8 === 127
+    return g5 === 0 && g6 === 0 && g7 <= 1
+  }
+  const name = identity.name.toLowerCase()
+  return (
+    name === 'localhost' ||
+    name.endsWith('.localhost') ||
+    HOSTS_FILE_LOOPBACK_ALIASES.includes(name)
+  )
+}
+
+const hostIdentityArbitrary = fc.oneof(
+  ipv4IdentityArbitrary,
+  ipv4MappedIdentityArbitrary,
+  ipv6LowIdentityArbitrary,
+  ipv6HighIdentityArbitrary,
+  nameIdentityArbitrary
+)
+
+const spelledHostArbitrary = hostIdentityArbitrary.chain(identity =>
+  spellIdentity(identity).map(host => ({ identity, host }))
+)
+
+const classifiedHostArbitrary = spelledHostArbitrary.map(({ identity, host }) => ({
+  host,
+  local: localOnlyModel(identity),
+}))
 
 test('local-only classification matches a model built from how each host was made', () => {
   fc.assert(
