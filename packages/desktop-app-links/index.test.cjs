@@ -613,7 +613,34 @@ const profileUiBaseArbitrary = fc
       `${p.pad}${p.scheme}${p.separator}${p.userinfo}${p.host}${p.port}${p.path}${p.query}${p.hash}${p.trail}`
   )
 
+// Bases built to pass normalizeProfileUiOrigin, so the properties below spend most runs on accepted
+// bases instead of rejections: varied hosts (including loopback and near-loopback spellings from
+// spelledHostArbitrary, defined further down and read lazily), explicit, default and padded ports,
+// mixed-case schemes and an optional root slash.
+const acceptedBaseArbitrary = fc
+  .record({
+    scheme: fc.constantFrom('http', 'https', 'HTTP', 'Https'),
+    host: fc.oneof(
+      { weight: 3, arbitrary: fc.constant(null).chain(() => spelledHostArbitrary) },
+      { weight: 1, arbitrary: fc.domain() },
+      {
+        weight: 1,
+        arbitrary: fc.constantFrom('PROFILE.Example.COM', 'profile.example.com', 'bücher.example'),
+      }
+    ),
+    port: fc.oneof(
+      fc.constantFrom('', '', ':80', ':443', ':3001', ':0', ':65535', ':08080'),
+      fc.integer({ min: 0, max: 65535 }).map(port => `:${port}`)
+    ),
+    slash: fc.constantFrom('', '/'),
+  })
+  .map(
+    ({ scheme, host, port, slash }) =>
+      `${scheme}://${typeof host === 'string' ? host : host.host}${port}${slash}`
+  )
+
 const anyBaseArbitrary = fc.oneof(
+  { weight: 4, arbitrary: acceptedBaseArbitrary },
   { weight: 4, arbitrary: profileUiBaseArbitrary },
   {
     weight: 1,
