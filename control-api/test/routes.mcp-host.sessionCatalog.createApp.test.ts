@@ -106,6 +106,42 @@ function postChunked(
   })
 }
 
+// Emits the request's 'aborted' event as soon as the body reader subscribes
+// to it, before any chunk is read; the client still sends the whole body, so
+// body-parser drains it and the route can answer. A real disconnect cannot be
+// used: Node answers its own bodiless 400 to a half-closed request, and
+// body-parser only hands the error on once the request has finished, which for
+// a closed socket leaves nobody to read the reply. The error itself comes from
+// the real body-parser.
+async function postAborted(path: string, body: string): Promise<{ status: number; body: unknown }> {
+  const { createApp } = await import('../src/app.js')
+  const app = createApp(new MockGateway() as never)
+  const listener = createServer((req, res) => {
+    const on = req.on.bind(req)
+    req.on = ((event: string, listener: (...args: unknown[]) => void) => {
+      on(event, listener)
+      if (event === 'aborted') process.nextTick(() => req.emit('aborted'))
+      return req
+    }) as typeof req.on
+    app(req, res)
+  }).listen(0)
+  try {
+    const address = listener.address()
+    if (!address || typeof address === 'string') throw new Error('listener has no port')
+    const res = await fetch(`http://127.0.0.1:${address.port}${path}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body,
+    })
+    return { status: res.status, body: await res.json() }
+  } finally {
+    listener.closeAllConnections()
+    await new Promise<void>((resolve, reject) =>
+      listener.close(err => (err ? reject(err) : resolve()))
+    )
+  }
+}
+
 describe('createApp POST /api/v1/mcp-host/session-catalog/events body cap', () => {
   for (const path of PATHS) {
     it(`answers 413 body_too_large past ${MAX_INGEST_BODY_BYTES} bytes before the JWT (${path})`, async () => {
@@ -169,6 +205,16 @@ describe('createApp POST /api/v1/mcp-host/session-catalog/events body cap', () =
         body,
       })
       expect(plain.status).toBe(401)
+    })
+  })
+
+  it('answers 400 unreadable_body when the body read is aborted, before the JWT', async () => {
+    const res = await postAborted('/api/v1/mcp-host/session-catalog/events', paddedBatch(1_024))
+    expect(res.status).toBe(400)
+    expect(parseInvalidBatchError(res.body)).toEqual({
+      ok: true,
+      error: 'invalid_catalog_batch',
+      reason: 'unreadable_body',
     })
   })
 
