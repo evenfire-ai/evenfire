@@ -440,8 +440,9 @@ export function useNavigationController() {
   )
 
   // Base section navigation: every legacy `handleNavSelect(route)` call-site
-  // routes here and becomes an open/focus tab action (the single writer). For
-  // `chat`/`agents` it also clears `selectedAgent` exactly as before.
+  // routes here and becomes an open/focus tab action (the single writer).
+  // `agents` clears `selectedAgent`; `chat` keeps it only when the focused real
+  // chat belongs to the agent already selected, and clears it otherwise.
   // Returns the chat `focusChatSection` focused (for the chat route) so the
   // coordinator can load exactly that conversation; `null` for every other route
   // and for a blank/seeded chat.
@@ -456,9 +457,22 @@ export function useNavigationController() {
       const source = options.source ?? 'explicit'
       if (source === 'programmatic' && navigationIntentSequenceRef.current > 0) return null
       if (item === DESKTOP_ROUTES.chat) {
-        setSelectedAgent(null)
         setSelectedAgentRoute(AGENT_WORKSPACE_ROUTES.connectors)
-        return focusChatSection(source)
+        const focused = focusChatSection(source)
+        if (focused === null) {
+          setSelectedAgent(null)
+          return null
+        }
+        // Keep the agent only when it already owns the focused chat. With the same
+        // agent, nothing else rewrites the selection, so a `null` here would commit
+        // and the ChatPage autoselect would turn it into a blank tab. With another
+        // agent it must still clear: if the focused chat's host is on an access
+        // hold, retaining the previous agent lets its selection effect load that
+        // agent's chat while the check runs. The comparison reads the queued value
+        // (updater), not the render's: a pending agent switch not yet rendered
+        // would otherwise look like the focused agent and win with this chat active.
+        setSelectedAgent(prev => (prev === focused.agentRef ? prev : null))
+        return focused
       }
       if (item === DESKTOP_ROUTES.apps) {
         showAppsPicker()

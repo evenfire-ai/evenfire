@@ -1,0 +1,223 @@
+import { vi } from 'vitest'
+import { AgentTaskTrackerProvider } from '@contexts/AgentTaskTrackerContext'
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { act, cleanup, render, screen } from '@testing-library/react'
+import { installAppControllerClerum } from '@hooks/domain/__tests__/__fixtures__/appControllerHarness'
+import { serverSessions } from '@hooks/domain/__tests__/__fixtures__/catalogFixtures'
+import { uninstallMockClerum } from '@hooks/domain/__tests__/__fixtures__/mockClerum'
+import { App } from '@/App'
+import type { ChatIndex, SessionsListResult } from '../../../../src/types'
+import type { AppRecorder } from './appViewModelRecorder'
+
+/**
+ * Full `App` mount over a mocked `window.clerum` (the IPC boundary), shared by the
+ * suites that observe the real coordinator through `appViewModelRecorder`.
+ *
+ * Two agents: A owns chats X (newest) and Y; B owns Z. `requestAnimationFrame` is
+ * captured so post-paint work (catalog continuations) runs only when a test
+ * flushes it.
+ */
+export const A = 'agent-a'
+export const B = 'agent-b'
+export const X = 'chat-x'
+export const Y = 'chat-y'
+export const Z = 'chat-z'
+
+const DEFAULT_CHAT_TIMES = {
+  [X]: '2026-11-20T10:00:00.000Z',
+  [Y]: '2026-11-19T10:00:00.000Z',
+  [Z]: '2026-11-18T10:00:00.000Z',
+}
+type ChatTimes = typeof DEFAULT_CHAT_TIMES
+
+let chatTimes: ChatTimes = { ...DEFAULT_CHAT_TIMES }
+
+/**
+ * Overrides the activity time of chats X/Y/Z for the current test. Both the local
+ * index and the server catalog read it, so per-agent recency (`pickLatestAgent`)
+ * follows. `setUpShellEnvironment` restores the defaults: A (via X) is newest.
+ */
+export function setChatTimes(overrides: Partial<ChatTimes>) {
+  chatTimes = { ...chatTimes, ...overrides }
+}
+
+const frames: FrameRequestCallback[] = []
+
+export function deferred<T>() {
+  let resolve!: (value: T) => void
+  let reject!: (reason: unknown) => void
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res
+    reject = rej
+  })
+  return { promise, resolve, reject }
+}
+
+export function indexFor(agentRef: string): ChatIndex {
+  const T_X = chatTimes[X]
+  const T_Y = chatTimes[Y]
+  const T_Z = chatTimes[Z]
+  const chats =
+    agentRef === A
+      ? [
+          { id: X, title: 'Chat X', createdAt: T_X, updatedAt: T_X, messageCount: 2 },
+          { id: Y, title: 'Chat Y', createdAt: T_Y, updatedAt: T_Y, messageCount: 2 },
+        ]
+      : [{ id: Z, title: 'Chat Z', createdAt: T_Z, updatedAt: T_Z, messageCount: 2 }]
+  return {
+    version: 1,
+    lastActiveChatId: agentRef === A ? X : Z,
+    onboardingDismissed: false,
+    chats,
+  }
+}
+
+export function sessionsFor(agentRef: string): SessionsListResult {
+  const T_X = chatTimes[X]
+  const T_Y = chatTimes[Y]
+  const T_Z = chatTimes[Z]
+  return agentRef === A
+    ? serverSessions([
+        { agent: A, chatId: X, title: 'Chat X', lastActivityAt: T_X },
+        { agent: A, chatId: Y, title: 'Chat Y', lastActivityAt: T_Y },
+      ])
+    : serverSessions([{ agent: B, chatId: Z, title: 'Chat Z', lastActivityAt: T_Z }])
+}
+
+/** Installs the bridge with the namespaces `App` touches on mount. */
+export function installShellBridge() {
+  installAppControllerClerum({ agentNames: [A, B] })
+  const bridge = window.clerum as unknown as Record<string, any>
+  bridge.chat.getIndex = vi.fn(async (agentRef: string) => indexFor(agentRef))
+  bridge.rpc.getHostModels = vi.fn().mockResolvedValue({ models: [] })
+  bridge.rpc.listSessions = vi.fn((agentRef: string) => Promise.resolve(sessionsFor(agentRef)))
+  bridge.rpc.loadSessionMessages = vi.fn((_hostRef: string, agent: string, chatId: string) =>
+    Promise.resolve({ agent, chatId, state: 'idle', turns: [] })
+  )
+  bridge.app = { rendererReady: vi.fn().mockResolvedValue(undefined) }
+  bridge.shortcuts = { onCommand: vi.fn(() => vi.fn()) }
+  bridge.sandboxUi = {
+    listApps: vi.fn().mockResolvedValue({ apps: [] }),
+    listPendingDeepLinks: vi.fn().mockResolvedValue({ links: [] }),
+    clearPendingDeepLinks: vi.fn().mockResolvedValue(undefined),
+    onDeepLink: vi.fn(() => vi.fn()),
+    onSessionInvalidated: vi.fn(() => vi.fn()),
+    onTitleChanged: vi.fn(() => vi.fn()),
+    onClosed: vi.fn(() => vi.fn()),
+    onRefreshError: vi.fn(() => vi.fn()),
+    onFindResult: vi.fn(() => vi.fn()),
+    open: vi.fn().mockResolvedValue(undefined),
+    close: vi.fn().mockResolvedValue(undefined),
+    getLocation: vi.fn().mockResolvedValue(null),
+    setVisible: vi.fn().mockResolvedValue(undefined),
+    setBounds: vi.fn().mockResolvedValue(undefined),
+    capturePreview: vi.fn().mockResolvedValue(null),
+    stopFindInPage: vi.fn().mockResolvedValue(undefined),
+    focusActive: vi.fn().mockResolvedValue(true),
+    reload: vi.fn().mockResolvedValue(undefined),
+  }
+  bridge.pluginSdk = { onOpenGfsResource: vi.fn(() => vi.fn()) }
+  return bridge
+}
+
+export function renderApp() {
+  const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+  return render(
+    <QueryClientProvider client={queryClient}>
+      <AgentTaskTrackerProvider>
+        <App />
+      </AgentTaskTrackerProvider>
+    </QueryClientProvider>
+  )
+}
+
+export async function flushFrames() {
+  for (let pass = 0; pass < 8 && frames.length; pass += 1) {
+    await act(async () => {
+      frames.splice(0).forEach(callback => callback(performance.now()))
+      await Promise.resolve()
+    })
+  }
+}
+
+export async function settle(rounds = 12) {
+  for (let i = 0; i < rounds; i += 1) {
+    await flushFrames()
+    await act(async () => {
+      await new Promise(resolve => setTimeout(resolve, 5))
+    })
+  }
+}
+
+/** Mounts `App` and waits until the authenticated shell has settled. */
+export async function bootApp() {
+  renderApp()
+  for (let pass = 0; pass < 8; pass += 1) {
+    if (screen.queryByTestId('nav-files')) break
+    await flushFrames()
+    await act(async () => {
+      await Promise.resolve()
+    })
+  }
+  await screen.findByTestId('nav-files')
+  await settle()
+}
+
+export function formatTimeline(recorder: AppRecorder, label: string) {
+  const lines = recorder.timeline.map(
+    (s, i) =>
+      `${String(i).padStart(3)} [${s.step}] nav=${s.navItem} sel=${s.selectedAgent} chat=${s.activeChatId} active=${s.activeTabId} | ${s.tabs}`
+  )
+  return `\n==== ${label} ====\n${lines.join('\n')}\n`
+}
+
+export function setUpShellEnvironment(recorder: AppRecorder) {
+  frames.length = 0
+  chatTimes = { ...DEFAULT_CHAT_TIMES }
+  recorder.timeline.length = 0
+  recorder.vm = null
+  recorder.step = 'boot'
+  window.localStorage.clear()
+  vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+  vi.spyOn(console, 'info').mockImplementation(() => undefined)
+  vi.stubGlobal('requestAnimationFrame', (callback: FrameRequestCallback) => {
+    frames.push(callback)
+    return frames.length
+  })
+  vi.stubGlobal(
+    'ResizeObserver',
+    class {
+      observe = vi.fn()
+      unobserve = vi.fn()
+      disconnect = vi.fn()
+    }
+  )
+  vi.stubGlobal(
+    'matchMedia',
+    vi.fn(
+      () =>
+        ({
+          matches: false,
+          media: '(max-width: 759px)',
+          onchange: null,
+          addListener: vi.fn(),
+          removeListener: vi.fn(),
+          addEventListener: vi.fn(),
+          removeEventListener: vi.fn(),
+          dispatchEvent: vi.fn(),
+        }) as MediaQueryList
+    )
+  )
+  Object.defineProperty(Element.prototype, 'scrollIntoView', {
+    configurable: true,
+    value: vi.fn(),
+  })
+}
+
+export async function tearDownShellEnvironment() {
+  cleanup()
+  await new Promise(resolve => window.setTimeout(resolve, 0))
+  vi.restoreAllMocks()
+  vi.unstubAllGlobals()
+  uninstallMockClerum()
+}
