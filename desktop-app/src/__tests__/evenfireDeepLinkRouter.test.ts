@@ -498,5 +498,31 @@ describe('evenfire deep-link router', () => {
         expect(harness.handleDesktopLoginLink).not.toHaveBeenCalled()
       }
     )
+
+    // The eviction reporter gets only a host, but a desktop-login link must not be in the queue to
+    // be evicted at all: queued first, it would be the link evicted and reported.
+    it.each([
+      ['the built link', DESKTOP_LOGIN_LINK],
+      ['an upper-case host', UPPER_CASE_DESKTOP_LOGIN_LINK],
+    ])(
+      'G2-8b never hands a desktop-login link (%s) to the eviction reporter',
+      (_label, desktopLoginLink) => {
+        const onPendingUrlDropped = vi.fn<(host: string) => void>()
+        const harness = createHarness({ maxPendingUrls: 1, onPendingUrlDropped })
+
+        harness.router.enqueuePending(desktopLoginLink)
+        harness.router.enqueuePending(DESKTOP_SETUP_LINK)
+        expect(onPendingUrlDropped).not.toHaveBeenCalled()
+
+        // The reporter is wired: a second setup link evicts the first and reports its host.
+        harness.router.enqueuePending(
+          'evenfire://desktop-setup?email=second%40example.test&authorizationToken=fake-setup-token-2'
+        )
+        expect(onPendingUrlDropped.mock.calls).toEqual([['desktop-setup']])
+        harness.setRendererReady(true)
+        harness.router.drainPending()
+        expect(harness.handleDesktopLoginLink).not.toHaveBeenCalled()
+      }
+    )
   })
 })
