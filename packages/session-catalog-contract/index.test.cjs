@@ -221,6 +221,29 @@ test('chatId limit: 256 / 257 code points (astral characters count once)', () =>
   assert.equal(c.isValidChatId(''), false)
 })
 
+test('state 1..64 and activeTaskId 1..256 code points, null allowed, empty string invalid', () => {
+  const limits = [
+    ['state', c.MAX_STATE, 'invalid_state'],
+    ['activeTaskId', c.MAX_ACTIVE_TASK_ID, 'invalid_active_task_id'],
+  ]
+  assert.deepEqual(
+    limits.map(([, max]) => max),
+    [64, 256],
+  )
+  for (const [field, max, reason] of limits) {
+    for (const ok of [null, 'a', 'a'.repeat(max), '😀'.repeat(max)]) {
+      assert.equal(c.validateCatalogEvent(upsert({ [field]: ok })).ok, true, `${field} ${String(ok).length}`)
+    }
+    for (const bad of ['', 'a'.repeat(max + 1), '😀'.repeat(max + 1)]) {
+      assert.deepEqual(
+        c.validateCatalogEvent(upsert({ [field]: bad })),
+        { ok: false, reason },
+        `${field} ${bad.length}`,
+      )
+    }
+  }
+})
+
 test('title limit: 512 / 513 UTF-8 bytes, empty string invalid', () => {
   assert.equal(c.validateCatalogEvent(upsert({ title: 'a'.repeat(512) })).ok, true)
   assert.equal(c.validateCatalogEvent(upsert({ title: 'a'.repeat(513) })).ok, false)
@@ -650,6 +673,29 @@ test('extreme timestamps survive the item round trip', () => {
     assert.equal(parsed.dropped, 0, String(ms))
     assert.equal(Date.parse(parsed.items[0].lastActivityAt), ms)
   }
+})
+
+test('read items carry the same state and activeTaskId limits as the ingest', () => {
+  const row = (overrides) => c.buildSessionCatalogPage([dbRow(overrides)], { ...QUERY, limit: 1 })
+  assert.doesNotThrow(() => row({ state: '😀'.repeat(64), activeTaskId: '😀'.repeat(256) }))
+  assert.throws(() => row({ state: 'a'.repeat(65) }), TypeError)
+  assert.throws(() => row({ state: '' }), TypeError)
+  assert.throws(() => row({ activeTaskId: 'a'.repeat(257) }), TypeError)
+  assert.throws(() => row({ activeTaskId: '' }), TypeError)
+
+  const good = row({}).items[0]
+  const raw = {
+    items: [
+      { ...good, state: 'a'.repeat(64), activeTaskId: 'a'.repeat(256) },
+      { ...good, state: 'a'.repeat(65) },
+      { ...good, state: '' },
+      { ...good, activeTaskId: 'a'.repeat(257) },
+      { ...good, activeTaskId: '' },
+    ],
+  }
+  const parsed = c.parseSessionCatalogPage(raw)
+  assert.equal(parsed.items.length, 1)
+  assert.equal(parsed.dropped, 4)
 })
 
 test('parseSessionCatalogPage drops invalid items and rejects a bad envelope', () => {

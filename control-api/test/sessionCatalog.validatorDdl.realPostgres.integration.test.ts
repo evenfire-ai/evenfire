@@ -69,10 +69,11 @@ const millis = edge(
   [MIN_MS - 1, MAX_MS + 1, 1.5, Number.NaN]
 )
 const counts = edge([0, 1, MAX_INT32], [MAX_INT32 + 1, -1, 2.5])
-const nullableStrings = edge<string | null | undefined>(
-  [null, undefined, 'running', 'x'.repeat(2000)],
-  ['a\u0000b', '\u0007', '\uD83D']
-)
+const nullableStrings = (max: number) =>
+  edge<string | null | undefined>(
+    [null, undefined, 'running', 'x', 'x'.repeat(max), EMOJI.repeat(max)],
+    ['', 'x'.repeat(max + 1), EMOJI.repeat(max + 1), 'a\u0000b', '\u0007', '\uD83D']
+  )
 const epochIds = edge(
   ['A'.repeat(16), 'z'.repeat(64), 'Mixed_09-id-xyzA'],
   ['A'.repeat(15), 'z'.repeat(65), 'with.dot.inside-x']
@@ -133,8 +134,8 @@ describeRealPostgres('session catalog validator ⊆ DDL (P-3) on real PostgreSQL
           lastActivityAtMs: millis,
           turnCount: counts,
           messageCount: counts,
-          state: nullableStrings,
-          activeTaskId: nullableStrings,
+          state: nullableStrings(64),
+          activeTaskId: nullableStrings(256),
           pendingApproval: pendingApprovals,
           upperCaseUser: fc.boolean(),
           epochId: epochIds,
@@ -186,6 +187,12 @@ describeRealPostgres('session catalog validator ⊆ DDL (P-3) on real PostgreSQL
             messageCount: parsedEvent.messageCount,
             hostEpoch: parsed.batch.hostEpoch,
           })
+          if (input.kind === 'upsert') {
+            expect(row).toMatchObject({
+              state: parsedEvent.state,
+              activeTaskId: parsedEvent.activeTaskId,
+            })
+          }
           const title = decryptTitle(
             TEST_TITLE_KEY,
             { hostRef, userId, chatId: parsedEvent.chatId },
@@ -261,6 +268,28 @@ describeRealPostgres('session catalog validator ⊆ DDL (P-3) on real PostgreSQL
     await expect(forcedWrite({ chatId: 'x'.repeat(257) })).rejects.toMatchObject({
       code: '23514',
     })
+
+    // state 1..64 and activeTaskId 1..256 in code points: emoji make UTF-8
+    // bytes and UTF-16 units differ from the count both sides must agree on.
+    for (const [field, max] of [
+      ['state', 64],
+      ['activeTaskId', 256],
+    ] as const) {
+      for (const unit of ['x', EMOJI]) {
+        for (const length of [1, max]) {
+          const value = unit.repeat(length)
+          expect(accepted(batchOf({ [field]: value }).raw), `${field} ${length}`).toBe(true)
+          await expect(forcedWrite({ [field]: value })).resolves.toMatchObject({
+            kind: 'processed',
+          })
+        }
+        const over = unit.repeat(max + 1)
+        expect(accepted(batchOf({ [field]: over }).raw), `${field} ${max + 1}`).toBe(false)
+        await expect(forcedWrite({ [field]: over })).rejects.toMatchObject({ code: '23514' })
+      }
+      expect(accepted(batchOf({ [field]: '' }).raw), `${field} empty`).toBe(false)
+      await expect(forcedWrite({ [field]: '' })).rejects.toMatchObject({ code: '23514' })
+    }
 
     expect(accepted(batchOf({ chatId: 'a\u0000b' }).raw)).toBe(false)
     await expect(forcedWrite({ chatId: 'a\u0000b' })).rejects.toMatchObject({ code: '22021' })

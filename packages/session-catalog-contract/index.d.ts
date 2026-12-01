@@ -7,6 +7,8 @@ export declare const MIN_MS: -210866803200000
 export declare const MAX_MS: 8640000000000000
 export declare const MAX_TITLE_BYTES: 512
 export declare const MAX_CHAT_ID: 256
+export declare const MAX_STATE: 64
+export declare const MAX_ACTIVE_TASK_ID: 256
 export declare const MAX_SESSION_KEY: 1024
 export declare const MAX_HOST_REF: 253
 export declare const MAX_INT32: 2147483647

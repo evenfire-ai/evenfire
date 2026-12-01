@@ -14,6 +14,8 @@ const MIN_MS = -210866803200000
 const MAX_MS = 8640000000000000
 const MAX_TITLE_BYTES = 512
 const MAX_CHAT_ID = 256
+const MAX_STATE = 64
+const MAX_ACTIVE_TASK_ID = 256
 const MAX_SESSION_KEY = 1024
 const MAX_HOST_REF = 253
 const MAX_INT32 = 2147483647
@@ -89,8 +91,7 @@ function isValidHostRef(value) {
 }
 
 function isValidChatId(value) {
-  if (!isCleanString(value) || value.length === 0) return false
-  return codePointLength(value) <= MAX_CHAT_ID
+  return isBoundedCleanString(value, MAX_CHAT_ID)
 }
 
 function isValidTitle(value) {
@@ -102,8 +103,19 @@ function isValidNonce(value) {
   return typeof value === 'string' && NONCE_PATTERN.test(value)
 }
 
-function isNullableCleanString(value) {
-  return value === null || isCleanString(value)
+// Bounded by length rather than an enum: a new mcp-host FSM state must not
+// poison the ingest of a control-api deployed before it.
+function isValidState(value) {
+  return value === null || isBoundedCleanString(value, MAX_STATE)
+}
+
+function isValidActiveTaskId(value) {
+  return isBoundedCleanString(value, MAX_ACTIVE_TASK_ID)
+}
+
+function isBoundedCleanString(value, maxCodePoints) {
+  if (!isCleanString(value) || value.length === 0) return false
+  return codePointLength(value) <= maxCodePoints
 }
 
 function isValidIsoTimestamp(value) {
@@ -163,9 +175,9 @@ function readDeclared(fields) {
   return { declared }
 }
 
-function readOptionalNullableString(fields, key) {
+function readOptionalNullableString(fields, key, isValid) {
   if (!hasOwn(fields, key) || fields[key] === undefined) return { value: null }
-  if (!isNullableCleanString(fields[key])) return { error: `invalid_${snake(key)}` }
+  if (fields[key] !== null && !isValid(fields[key])) return { error: `invalid_${snake(key)}` }
   return { value: fields[key] }
 }
 
@@ -215,9 +227,9 @@ function validateEventBody(raw, kind) {
   if (!isIntInRange(fields.turnCount, 0, MAX_INT32)) return fail('invalid_turn_count')
   if (!isIntInRange(fields.messageCount, 0, MAX_INT32)) return fail('invalid_message_count')
   if (typeof fields.pendingApproval !== 'boolean') return fail('invalid_pending_approval')
-  const state = readOptionalNullableString(fields, 'state')
+  const state = readOptionalNullableString(fields, 'state', isValidState)
   if (state.error) return fail(state.error)
-  const activeTaskId = readOptionalNullableString(fields, 'activeTaskId')
+  const activeTaskId = readOptionalNullableString(fields, 'activeTaskId', isValidActiveTaskId)
   if (activeTaskId.error) return fail(activeTaskId.error)
 
   event.turnCount = fields.turnCount
@@ -811,8 +823,8 @@ function buildItem(row) {
   invariant(isValidMs(lastActivityAtMs), 'row.lastActivityAt')
   invariant(isIntInRange(row.turnCount, 0, MAX_INT32), 'row.turnCount')
   invariant(isIntInRange(row.messageCount, 0, MAX_INT32), 'row.messageCount')
-  invariant(row.state === undefined || isNullableCleanString(row.state), 'row.state')
-  invariant(row.activeTaskId === null || row.activeTaskId === undefined || isCleanString(row.activeTaskId), 'row.activeTaskId')
+  invariant(row.state === undefined || isValidState(row.state), 'row.state')
+  invariant(row.activeTaskId === null || row.activeTaskId === undefined || isValidActiveTaskId(row.activeTaskId), 'row.activeTaskId')
   invariant(typeof row.pendingApproval === 'boolean', 'row.pendingApproval')
 
   const item = { agent: row.hostRef, chatId: row.chatId }
@@ -852,8 +864,8 @@ function parseItem(raw) {
   if (!isValidIsoTimestamp(raw.lastActivityAt)) return null
   if (!isIntInRange(raw.turnCount, 0, MAX_INT32)) return null
   if (!isIntInRange(raw.messageCount, 0, MAX_INT32)) return null
-  if (!isNullableCleanString(raw.state)) return null
-  if (raw.activeTaskId !== undefined && !isCleanString(raw.activeTaskId)) return null
+  if (!isValidState(raw.state)) return null
+  if (raw.activeTaskId !== undefined && !isValidActiveTaskId(raw.activeTaskId)) return null
   if (typeof raw.pendingApproval !== 'boolean') return null
 
   const item = { agent: raw.agent, chatId: raw.chatId }
@@ -942,6 +954,8 @@ module.exports = {
   MAX_MS,
   MAX_TITLE_BYTES,
   MAX_CHAT_ID,
+  MAX_STATE,
+  MAX_ACTIVE_TASK_ID,
   MAX_SESSION_KEY,
   MAX_HOST_REF,
   MAX_INT32,
