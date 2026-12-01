@@ -27,6 +27,7 @@ import {
   SessionMessagesQuery,
 } from './conversationStore'
 import { liftDenial, recordDenial } from './denialPolicy'
+import { copyPendingApprovalDisplayNameOverride } from './pendingApprovalView'
 import { mayStoreGrant } from './pendingApprovalView'
 import { userIdFromRpcPrefix } from './sessionKeyParts'
 
@@ -563,7 +564,7 @@ export class ConversationManager {
     const prevApproval = conversation.pending_approval
     const prevApprovalTraceContext = approval.traceContext
     approval.traceContext = conversation.traceContext ?? null
-    const projected = projectGfsApproval(approval)
+    const projected = copyPendingApprovalDisplayNameOverride(approval, projectGfsApproval(approval))
     conversation.state = ConversationState.AwaitingApproval
     conversation.pending_approval = projected
     conversation.updated_at = new Date()
