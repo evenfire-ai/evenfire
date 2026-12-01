@@ -13897,11 +13897,21 @@ pre {
    right-hand cluster shrink so it reflows instead of forcing the column wider. */
 .chat-drawer .composer-input-actions {
   flex-wrap: wrap;
+  justify-content: space-between;
 }
 
 .chat-drawer .composer-actions-right {
+  display: inline-flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  align-items: center;
+  gap: var(--space-1);
   min-width: 0;
   flex: 0 1 auto;
+}
+
+.chat-drawer .composer-actions-right .model-selector-chip {
+  font-size: var(--font-size-xs);
 }
 
 /* Tighter table cells so the data table breathes in the slim column; the
@@ -14456,7 +14466,7 @@ pre {
   min-width: 0;
   padding: 0;
   border-inline-end: 0 !important;
-  background: transparent;
+  background: var(--bg-elev-2);
   box-shadow: none;
 }
 
@@ -14571,11 +14581,17 @@ pre {
   white-space: nowrap;
 }
 
-.agent-title-selector-menu.ant-card,
-.agent-title-selector-submenu.ant-card {
+.agent-title-selector-menu.ant-card {
   box-sizing: border-box;
   width: min(260px, calc(100vw - (var(--space-4) * 2)));
   min-width: min(240px, calc(100vw - (var(--space-4) * 2)));
+}
+
+.agent-title-selector-submenu.ant-card {
+  box-sizing: border-box;
+  width: max-content;
+  min-width: 0;
+  max-width: min(200px, calc(100vw - (var(--space-4) * 2)));
 }
 
 .agent-title-selector-row {

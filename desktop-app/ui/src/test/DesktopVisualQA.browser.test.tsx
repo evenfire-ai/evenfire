@@ -187,6 +187,7 @@ describe('Desktop presentation geometry in Chromium', () => {
                 width: bounds.width,
                 scrollWidth: element.scrollWidth,
                 clientWidth: element.clientWidth,
+                background: getComputedStyle(element).backgroundColor,
                 borderRightWidth: getComputedStyle(element).borderRightWidth,
                 labels: [...element.querySelectorAll('.ant-menu-title-content')].map(
                   item => item.textContent
@@ -210,6 +211,7 @@ describe('Desktop presentation geometry in Chromium', () => {
                 width: bounds.width,
                 scrollWidth: wrapper.scrollWidth,
                 clientWidth: wrapper.clientWidth,
+                background: getComputedStyle(wrapper).backgroundColor,
                 borderRightWidth: getComputedStyle(element).borderRightWidth,
                 labels: [...element.querySelectorAll('.ant-menu-title-content')].map(
                   item => item.textContent
@@ -238,6 +240,30 @@ describe('Desktop presentation geometry in Chromium', () => {
           .soft(geometry.surface.scrollWidth)
           .toBeLessThanOrEqual(geometry.surface.clientWidth + 1)
         expect.soft(geometry.overflowX).toBeLessThanOrEqual(1)
+        const workflowActions = page.locator(
+          '[data-testid="workflow-alignment-probe"] [data-testid="workflow-actions"]'
+        )
+        const workflowActionAlignment = await workflowActions.evaluate(element => {
+          const group = element.getBoundingClientRect()
+          const cell = element.parentElement!.getBoundingClientRect()
+          const buttons = [...element.querySelectorAll('button')]
+          const lastButton = buttons.at(-1)!.getBoundingClientRect()
+          return {
+            groupWidth: group.width,
+            cellRight: cell.right,
+            groupRight: group.right,
+            lastButtonRight: lastButton.right,
+            viewportWidth: window.innerWidth,
+          }
+        })
+        expect.soft(workflowActionAlignment.groupWidth).toBeGreaterThan(0)
+        expect
+          .soft(workflowActionAlignment.cellRight - workflowActionAlignment.groupRight)
+          .toBeLessThanOrEqual(20)
+        expect
+          .soft(workflowActionAlignment.groupRight - workflowActionAlignment.lastButtonRight)
+          .toBeLessThanOrEqual(1)
+        expect.soft(workflowActionAlignment.cellRight).toBeLessThanOrEqual(width + 1)
         expect.soft(geometry.status).toBe('Running')
         expect.soft(geometry.statusSpinner).toBe(true)
         expect.soft(geometry.statusDot).toBe(false)
@@ -252,6 +278,7 @@ describe('Desktop presentation geometry in Chromium', () => {
         expect.soft(geometry.menu.labels).toContain('Upload Files')
         expect.soft(geometry.menu.scrollWidth).toBeLessThanOrEqual(geometry.menu.clientWidth + 1)
         expect.soft(geometry.menu.borderRightWidth).toBe('0px')
+        expect.soft(geometry.menu.background).not.toBe('rgba(0, 0, 0, 0)')
         expect.soft(geometry.plusButton.background).not.toBe('rgba(0, 0, 0, 0)')
         expect.soft(geometry.submenu.width).toBeGreaterThanOrEqual(200)
         expect.soft(geometry.submenu.labels).toContain('Long integration plugin option')
@@ -259,6 +286,7 @@ describe('Desktop presentation geometry in Chromium', () => {
           .soft(geometry.submenu.scrollWidth)
           .toBeLessThanOrEqual(geometry.submenu.clientWidth + 1)
         expect.soft(geometry.submenu.borderRightWidth).toBe('0px')
+        expect.soft(geometry.submenu.background).not.toBe('rgba(0, 0, 0, 0)')
         expect.soft(geometry.submenu.right).toBeLessThanOrEqual(width + 1)
         expect.soft(geometry.treeContent.rootIcon.left).toBe(geometry.treeContent.longRootIcon.left)
         expect.soft(geometry.titlebarToggleDisplay === 'none').toBe(width > 759)
@@ -272,6 +300,33 @@ describe('Desktop presentation geometry in Chromium', () => {
         await page.locator('.desktop-qa-submenu-probe').evaluate(element => {
           ;(element as HTMLElement).style.display = 'none'
         })
+
+        if (width > 759) {
+          await page.locator('.desktop-qa-chrome .agent-title-selector-trigger--heading').click()
+          const headerMenu = page.locator('.agent-title-selector-menu').last()
+          await expect
+            .poll(() => headerMenu.evaluate(element => element.getBoundingClientRect().width > 0))
+            .toBe(true)
+          await headerMenu.getByRole('menuitem', { name: 'Open Alpha sections' }).click()
+          const headerSubmenu = page.locator('.agent-title-selector-submenu').last()
+          await expect
+            .poll(() =>
+              headerSubmenu.evaluate(element => element.getBoundingClientRect().width > 0)
+            )
+            .toBe(true)
+          const headerSubmenuBounds = await headerSubmenu.evaluate(element => {
+            const bounds = element.getBoundingClientRect()
+            const parent = document
+              .querySelector<HTMLElement>('.agent-title-selector-menu')!
+              .getBoundingClientRect()
+            return { left: bounds.left, width: bounds.width, parentRight: parent.right }
+          })
+          expect.soft(headerSubmenuBounds.width).toBeLessThanOrEqual(200)
+          expect
+            .soft(headerSubmenuBounds.left)
+            .toBeGreaterThanOrEqual(headerSubmenuBounds.parentRight)
+          await page.keyboard.press('Escape')
+        }
 
         const history = page.getByTestId('message-history')
         const initialScrollTop = await history.evaluate(element => element.scrollTop)
@@ -391,6 +446,34 @@ describe('Desktop presentation geometry in Chromium', () => {
         await expect
           .poll(() => modelSelector.locator('.ant-select-content').textContent())
           .toContain('Opus 4.8')
+        await page.locator('.right-rail-shell').evaluate(element => {
+          element.style.setProperty('--rail-width', '280px')
+        })
+        const composerControls = await page
+          .locator('.chat-drawer .composer-input-actions')
+          .evaluate(element => {
+            const bounds = element.getBoundingClientRect()
+            const send = element.querySelector<HTMLElement>('[aria-label="Send message"]')!
+            const sendBounds = send.getBoundingClientRect()
+            const model = element.querySelector<HTMLElement>('.model-selector-chip')!
+            return {
+              left: bounds.left,
+              right: bounds.right,
+              scrollWidth: element.scrollWidth,
+              clientWidth: element.clientWidth,
+              sendLeft: sendBounds.left,
+              sendRight: sendBounds.right,
+              sendWidth: sendBounds.width,
+              modelFontSize: Number.parseFloat(getComputedStyle(model).fontSize),
+            }
+          })
+        expect
+          .soft(composerControls.scrollWidth)
+          .toBeLessThanOrEqual(composerControls.clientWidth + 1)
+        expect.soft(composerControls.sendWidth).toBeGreaterThan(0)
+        expect.soft(composerControls.sendLeft).toBeGreaterThanOrEqual(composerControls.left)
+        expect.soft(composerControls.sendRight).toBeLessThanOrEqual(composerControls.right + 1)
+        expect.soft(composerControls.modelFontSize).toBeLessThanOrEqual(12)
       })
     }
   )
