@@ -1,0 +1,175 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import request from 'supertest'
+import {
+  buildGfsResourceLinks,
+  normalizeGfsResourceUri,
+  parseGfsResourceLink,
+} from '@clerum/desktop-app-links'
+import { createApp } from '../src/app.js'
+import { config } from '../src/config.js'
+import { MockGateway } from './mockGateway.js'
+
+// Authenticated requests get an admin session; unauthenticated ones run the
+// real middleware, so the 401 below is the production decision, not a stub.
+const uiAuth = vi.hoisted(() => ({ authenticated: true }))
+
+vi.mock('../src/middleware/controlUIAuth.js', async importOriginal => {
+  const actual = await importOriginal<typeof import('../src/middleware/controlUIAuth.js')>()
+  return {
+    ...actual,
+    requireAuthForControlUI: vi.fn((req: any, res: any, next: any) => {
+      if (!uiAuth.authenticated) return actual.requireAuthForControlUI(req, res, next)
+      req.adminAuth = { sub: 'operator', role: 'admin', jti: 'test-jti', exp: 9999999999 }
+      next()
+    }),
+  }
+})
+
+const RID = '8f3c2e1a4b5d4c6a9e7f1a2b3c4d5e6f'
+const URI = `gfs://main/${RID}`
+const PUBLIC_BASE = 'https://profile.example.com/'
+
+const originalBase = config.desktopProfileUiBaseUrl
+const originalFlag = config.allowLoopbackProfileUi
+
+function app() {
+  return createApp(new MockGateway('mcp-server') as never)
+}
+
+function getLinks(uri?: string | string[]) {
+  const req = request(app()).get('/api/v1/gfs/links')
+  if (uri === undefined) return req
+  return req.query({ uri })
+}
+
+function setBase(raw: string, allowLoopback = false): void {
+  config.desktopProfileUiBaseUrl = raw
+  config.allowLoopbackProfileUi = allowLoopback
+}
+
+beforeEach(() => {
+  uiAuth.authenticated = true
+  setBase(PUBLIC_BASE)
+})
+
+afterEach(() => {
+  config.desktopProfileUiBaseUrl = originalBase
+  config.allowLoopbackProfileUi = originalFlag
+})
+
+describe('GET /api/v1/gfs/links — 200', () => {
+  it('returns exactly the links the package builds for the configured base', async () => {
+    const res = await getLinks(URI)
+
+    expect(res.status).toBe(200)
+    expect(res.body).toEqual(buildGfsResourceLinks(PUBLIC_BASE, URI))
+  })
+
+  it('every emitted link opens the requested resource', async () => {
+    const res = await getLinks(URI)
+
+    expect(parseGfsResourceLink(res.body.webLink)).toEqual({ uri: URI })
+    expect(parseGfsResourceLink(res.body.deepLink)).toEqual({ uri: URI })
+    expect(new URL(res.body.webLink).origin).toBe('https://profile.example.com')
+  })
+
+  it('canonicalizes an upper-case rid instead of rejecting it', async () => {
+    const upper = `gfs://main/${RID.toUpperCase()}`
+    const res = await getLinks(upper)
+
+    expect(res.status).toBe(200)
+    expect(parseGfsResourceLink(res.body.webLink)).toEqual({
+      uri: normalizeGfsResourceUri(upper),
+    })
+  })
+})
+
+describe('GET /api/v1/gfs/links — 400 uri_invalid', () => {
+  it.each([
+    ['missing', undefined],
+    ['empty', ''],
+    ['not a gfs URI', 'https://example.com/file'],
+    ['short rid', 'gfs://main/abc'],
+    ['human form', `gfs://main/docs/report-${RID}`],
+    ['web link instead of a gfs URI', `https://profile.example.com/open/files?uri=${URI}`],
+    ['deep link instead of a gfs URI', `evenfire://files?uri=${URI}`],
+    ['duplicated uri param', [URI, URI]],
+  ])('%s', async (_label, uri) => {
+    const res = await getLinks(uri as string | string[] | undefined)
+
+    expect(res.status).toBe(400)
+    expect(res.body).toEqual({ error: 'uri_invalid' })
+  })
+
+  it('reports the bad URI before an unusable base', async () => {
+    setBase('not a url')
+    const res = await getLinks('gfs://main/abc')
+
+    expect(res.status).toBe(400)
+    expect(res.body).toEqual({ error: 'uri_invalid' })
+  })
+})
+
+describe('GET /api/v1/gfs/links — 503 profile_ui_base_unconfigured', () => {
+  // A base that only reaches the machine opening the link is a false link for
+  // everyone else, so it counts as unconfigured unless the deploy opts in.
+  const LOCAL_ONLY = [
+    'http://127.0.0.1:3001',
+    'http://localhost:3001',
+    'http://app.localhost:3001',
+    'http://0.0.0.0:3001',
+    'http://127.0.0.2',
+    'http://[::1]:3001',
+    'http://[::ffff:127.0.0.1]',
+    'http://LOCALHOST:3001/',
+  ]
+
+  it.each(LOCAL_ONLY)('local-only base %s without the flag', async base => {
+    setBase(base, false)
+    const res = await getLinks(URI)
+
+    expect(res.status).toBe(503)
+    expect(res.body).toEqual({ error: 'profile_ui_base_unconfigured' })
+  })
+
+  it.each(LOCAL_ONLY)('local-only base %s with the flag emits links', async base => {
+    setBase(base, true)
+    const res = await getLinks(URI)
+
+    expect(res.status).toBe(200)
+    expect(res.body).toEqual(buildGfsResourceLinks(base, URI))
+    expect(parseGfsResourceLink(res.body.webLink)).toEqual({ uri: URI })
+  })
+
+  it.each([
+    'not a url',
+    '',
+    'https://user:secret@profile.example.com',
+    'https://profile.example.com/sub',
+    'https://profile.example.com/?x=1',
+    'ftp://profile.example.com',
+  ])('structurally invalid base %j is unconfigured even with the flag', async base => {
+    setBase(base, true)
+    const res = await getLinks(URI)
+
+    expect(res.status).toBe(503)
+    expect(res.body).toEqual({ error: 'profile_ui_base_unconfigured' })
+    expect(JSON.stringify(res.body)).not.toContain('secret')
+  })
+})
+
+describe('GET /api/v1/gfs/links — auth', () => {
+  it.each([
+    ['no session', {}],
+    ['garbage session cookie', { Cookie: 'control_ui_admin_session=not-a-jwt' }],
+    ['bearer header instead of the session cookie', { Authorization: 'Bearer not-a-jwt' }],
+  ])('401 with %s, before any link or config detail', async (_label, headers) => {
+    uiAuth.authenticated = false
+    setBase('https://user:secret@profile.example.com', true)
+
+    const res = await getLinks(URI).set(headers as Record<string, string>)
+
+    expect(res.status).toBe(401)
+    expect(res.body).toEqual({ error: 'Unauthorized' })
+  })
+})
