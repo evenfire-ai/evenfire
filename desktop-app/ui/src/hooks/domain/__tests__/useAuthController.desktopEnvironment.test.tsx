@@ -139,6 +139,7 @@ async function savedTargetOptionId(): Promise<string> {
 
 beforeEach(async () => {
   vi.clearAllMocks()
+  mocks.saveRuntimeConfig.mockReset()
   vi.spyOn(Date, 'now').mockReturnValue(frozenProfileIdMilliseconds)
   desktopEnvironmentSetupListener = null
   desktopSetupTokenListener = null
