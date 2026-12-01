@@ -224,40 +224,44 @@ describe('Desktop presentation geometry in Chromium', () => {
           }
         })
 
-        if (geometry.history.scrollHeight <= geometry.history.clientHeight) {
-          throw new Error(`chat geometry: ${JSON.stringify(geometry)}`)
-        }
-
-        expect(geometry.dotContained).toBe(true)
-        expect(geometry.root.left).toBeLessThan(geometry.child.left)
-        expect(geometry.child.left - geometry.root.left).toBeGreaterThan(4)
-        expect(geometry.treeContent.longRootIcon.left).toBe(geometry.treeContent.rootIcon.left)
-        expect(geometry.treeContent.longRootName.left).toBe(geometry.treeContent.rootName.left)
-        expect(geometry.history.scrollHeight).toBeGreaterThan(geometry.history.clientHeight)
-        expect(geometry.composer.bottom).toBeLessThanOrEqual(geometry.surface.bottom + 1)
-        expect(geometry.surface.scrollHeight).toBeLessThanOrEqual(geometry.surface.clientHeight + 1)
-        expect(geometry.surface.scrollWidth).toBeLessThanOrEqual(geometry.surface.clientWidth + 1)
-        expect(geometry.overflowX).toBeLessThanOrEqual(1)
-        expect(geometry.status).toBe('Running')
-        expect(geometry.statusSpinner).toBe(true)
-        expect(geometry.statusDot).toBe(false)
-        expect(geometry.agent.left).toBeGreaterThanOrEqual(geometry.greeting.left)
-        expect(geometry.agent.left).toBeLessThan(geometry.greeting.right + 80)
-        expect(geometry.agentFontSize).toBe(geometry.greetingFontSize)
-        expect(Math.abs(geometry.composer.bottom - geometry.surface.bottom)).toBeLessThanOrEqual(2)
-        expect(geometry.menu.width).toBeGreaterThanOrEqual(200)
-        expect(geometry.menu.labels.some(label => label?.includes('Plugins'))).toBe(true)
-        expect(geometry.menu.labels).toContain('Upload Files')
-        expect(geometry.menu.scrollWidth).toBeLessThanOrEqual(geometry.menu.clientWidth + 1)
-        expect(geometry.menu.borderRightWidth).toBe('0px')
-        expect(geometry.plusButton.background).not.toBe('rgba(0, 0, 0, 0)')
-        expect(geometry.submenu.width).toBeGreaterThanOrEqual(200)
-        expect(geometry.submenu.labels).toContain('Long integration plugin option')
-        expect(geometry.submenu.scrollWidth).toBeLessThanOrEqual(geometry.submenu.clientWidth + 1)
-        expect(geometry.submenu.borderRightWidth).toBe('0px')
-        expect(geometry.submenu.right).toBeLessThanOrEqual(width + 1)
-        expect(geometry.treeContent.rootIcon.left).toBe(geometry.treeContent.longRootIcon.left)
-        expect(geometry.titlebarToggleDisplay === 'none').toBe(width > 759)
+        expect.soft(geometry.dotContained).toBe(true)
+        expect.soft(geometry.root.left).toBeLessThan(geometry.child.left)
+        expect.soft(geometry.child.left - geometry.root.left).toBeGreaterThan(4)
+        expect.soft(geometry.treeContent.longRootIcon.left).toBe(geometry.treeContent.rootIcon.left)
+        expect.soft(geometry.treeContent.longRootName.left).toBe(geometry.treeContent.rootName.left)
+        expect.soft(geometry.history.scrollHeight).toBeGreaterThan(geometry.history.clientHeight)
+        expect.soft(geometry.composer.bottom).toBeLessThanOrEqual(geometry.surface.bottom + 1)
+        expect
+          .soft(geometry.surface.scrollHeight)
+          .toBeLessThanOrEqual(geometry.surface.clientHeight + 1)
+        expect
+          .soft(geometry.surface.scrollWidth)
+          .toBeLessThanOrEqual(geometry.surface.clientWidth + 1)
+        expect.soft(geometry.overflowX).toBeLessThanOrEqual(1)
+        expect.soft(geometry.status).toBe('Running')
+        expect.soft(geometry.statusSpinner).toBe(true)
+        expect.soft(geometry.statusDot).toBe(false)
+        expect.soft(geometry.agent.left).toBeGreaterThanOrEqual(geometry.greeting.left)
+        expect.soft(geometry.agent.left).toBeLessThan(geometry.greeting.right + 80)
+        expect.soft(geometry.agentFontSize).toBe(geometry.greetingFontSize)
+        expect
+          .soft(Math.abs(geometry.composer.bottom - geometry.surface.bottom))
+          .toBeLessThanOrEqual(2)
+        expect.soft(geometry.menu.width).toBeGreaterThanOrEqual(200)
+        expect.soft(geometry.menu.labels.some(label => label?.includes('Plugins'))).toBe(true)
+        expect.soft(geometry.menu.labels).toContain('Upload Files')
+        expect.soft(geometry.menu.scrollWidth).toBeLessThanOrEqual(geometry.menu.clientWidth + 1)
+        expect.soft(geometry.menu.borderRightWidth).toBe('0px')
+        expect.soft(geometry.plusButton.background).not.toBe('rgba(0, 0, 0, 0)')
+        expect.soft(geometry.submenu.width).toBeGreaterThanOrEqual(200)
+        expect.soft(geometry.submenu.labels).toContain('Long integration plugin option')
+        expect
+          .soft(geometry.submenu.scrollWidth)
+          .toBeLessThanOrEqual(geometry.submenu.clientWidth + 1)
+        expect.soft(geometry.submenu.borderRightWidth).toBe('0px')
+        expect.soft(geometry.submenu.right).toBeLessThanOrEqual(width + 1)
+        expect.soft(geometry.treeContent.rootIcon.left).toBe(geometry.treeContent.longRootIcon.left)
+        expect.soft(geometry.titlebarToggleDisplay === 'none').toBe(width > 759)
         const runningStatus = page.locator(
           '.desktop-qa-status [role="status"][aria-label="Running"]'
         )
@@ -295,17 +299,19 @@ describe('Desktop presentation geometry in Chromium', () => {
               element.querySelector('.agent-title-selector-trigger--heading')!
             ).fontSize,
           }))
-        expect(drawerSurfaceStyle.background).toBe('rgba(0, 0, 0, 0)')
-        expect(drawerSurfaceStyle.agentFontSize).toBe(drawerSurfaceStyle.greetingFontSize)
+        expect.soft(drawerSurfaceStyle.background).toBe('rgba(0, 0, 0, 0)')
+        expect.soft(drawerSurfaceStyle.agentFontSize).toBe(drawerSurfaceStyle.greetingFontSize)
 
         await page.locator('.chat-drawer .agent-title-selector-trigger--heading').click()
-        const agentMenu = page.locator('.agent-title-selector-menu')
+        const agentMenu = page
+          .locator('.agent-title-selector-menu, [role="menu"] > .ant-card')
+          .first()
         await expect
           .poll(() => agentMenu.evaluate(element => element.getBoundingClientRect().width > 0))
           .toBe(true)
-        expect(
-          await agentMenu.evaluate(element => element.getBoundingClientRect().width)
-        ).toBeGreaterThanOrEqual(240)
+        expect
+          .soft(await agentMenu.evaluate(element => element.getBoundingClientRect().width))
+          .toBeGreaterThanOrEqual(240)
         const longAgentOption = agentMenu.getByRole('menuitem', {
           name: 'A significantly longer agent name',
           exact: true,
@@ -318,7 +324,7 @@ describe('Desktop presentation geometry in Chromium', () => {
         const agentLabelStarts = await agentMenu
           .locator('.agent-title-selector-row-label')
           .evaluateAll(elements => elements.map(element => element.getBoundingClientRect().left))
-        expect(new Set(agentLabelStarts).size).toBe(1)
+        expect.soft(new Set(agentLabelStarts).size).toBe(1)
         await page.keyboard.press('Escape')
 
         await switcher.click()
@@ -339,9 +345,11 @@ describe('Desktop presentation geometry in Chromium', () => {
           .toContain('Opus 4.8')
 
         await page.getByRole('button', { name: 'Open environment selector' }).click()
-        const environmentButton = page.locator(
-          '#auth-runtime-dock-panel .runtime-config-option-button'
-        )
+        const environmentButton = page
+          .locator(
+            '#auth-runtime-dock-panel .runtime-config-option-button, #auth-runtime-dock-panel button[aria-pressed]'
+          )
+          .first()
         await expect
           .poll(() =>
             environmentButton.evaluate(element => element.getBoundingClientRect().width > 0)
@@ -359,8 +367,8 @@ describe('Desktop presentation geometry in Chromium', () => {
             justifyContent: style.justifyContent,
           }
         })
-        expect(environmentAlignment.textLeft).toBeGreaterThan(environmentAlignment.buttonLeft)
-        expect(environmentAlignment.justifyContent).toBe('flex-start')
+        expect.soft(environmentAlignment.textLeft).toBeGreaterThan(environmentAlignment.buttonLeft)
+        expect.soft(environmentAlignment.justifyContent).toBe('flex-start')
 
         await page.getByRole('button', { name: 'Empty notifications probe' }).click()
         const notificationContent = page.locator('.notification-tray-content')
@@ -377,12 +385,14 @@ describe('Desktop presentation geometry in Chromium', () => {
             boxShadow: style.boxShadow,
           }
         })
-        expect(notificationSurface.background).toBe('rgba(0, 0, 0, 0)')
-        expect(notificationSurface.borderWidth).toBe('0px')
-        expect(notificationSurface.boxShadow).toBe('none')
-        expect(
-          await notificationContent.evaluate(element => getComputedStyle(element).backgroundColor)
-        ).toBe('rgba(0, 0, 0, 0)')
+        expect.soft(notificationSurface.background).toBe('rgba(0, 0, 0, 0)')
+        expect.soft(notificationSurface.borderWidth).toBe('0px')
+        expect.soft(notificationSurface.boxShadow).toBe('none')
+        expect
+          .soft(
+            await notificationContent.evaluate(element => getComputedStyle(element).backgroundColor)
+          )
+          .toBe('rgba(0, 0, 0, 0)')
       })
     }
   )

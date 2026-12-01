@@ -491,8 +491,24 @@ h3 {
   -webkit-app-region: no-drag;
 }
 
-.window-titlebar__leading .compact-navigation-toggle.ui-icon-button {
-  display: none;
+.window-titlebar__leading .compact-navigation-toggle.ant-btn {
+  display: inline-flex !important;
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  color: var(--titlebar-control-ink);
+  -webkit-app-region: no-drag;
+}
+
+@media (min-width: 760px) {
+  .window-titlebar__leading .compact-navigation-toggle.ant-btn {
+    display: none !important;
+  }
+}
+
+.window-titlebar__leading .compact-navigation-toggle.ant-btn svg {
+  width: 16px;
+  height: 16px;
 }
 
 .compact-navigation-toggle svg {
@@ -908,6 +924,16 @@ h3 {
   width: 7px;
   height: 7px;
   margin-inline-end: 0;
+}
+
+.chat-state-indicator .ant-spin {
+  color: var(--ant-color-primary, var(--accent-strong));
+  font-size: var(--font-size-sm);
+}
+
+.chat-state-indicator .ant-spin-dot {
+  width: 12px;
+  height: 12px;
 }
 
 .notification-menu {
@@ -1998,19 +2024,20 @@ body.sidebar-resizing {
   gap: var(--space-0-5);
 }
 
-.da-file-explorer__toggle.ui-icon-button {
+.da-file-explorer__toggle.ant-btn {
   width: 22px;
   min-width: 22px;
   height: 26px;
   min-height: 26px;
   padding: 0;
+  justify-content: center;
   border-color: transparent;
   background: transparent;
   color: var(--text-dim);
 }
 
-.da-file-explorer__toggle.ui-icon-button:hover:enabled,
-.da-file-explorer__toggle.ui-icon-button:focus-visible {
+.da-file-explorer__toggle.ant-btn:hover:enabled,
+.da-file-explorer__toggle.ant-btn:focus-visible {
   border-color: rgba(var(--accent-rgb), 0.28);
   background: rgba(var(--accent-rgb), 0.1);
   color: var(--accent-strong);
@@ -2031,11 +2058,12 @@ body.sidebar-resizing {
   height: 26px;
 }
 
-.da-file-explorer__label.ui-button {
+.da-file-explorer__label.ant-btn {
   min-width: 0;
   min-height: 26px;
   display: flex;
   align-items: center;
+  justify-content: flex-start;
   gap: var(--space-1);
   padding: var(--space-0-5) var(--space-1);
   border: 1px solid transparent;
@@ -2045,8 +2073,8 @@ body.sidebar-resizing {
   text-align: left;
 }
 
-.da-file-explorer__label.ui-button:hover:enabled,
-.da-file-explorer__label.ui-button:focus-visible {
+.da-file-explorer__label.ant-btn:hover:enabled,
+.da-file-explorer__label.ant-btn:focus-visible {
   border-color: rgba(var(--accent-rgb), 0.38);
   background: var(--list-item-hover-bg);
   box-shadow: none;
@@ -2062,9 +2090,9 @@ body.sidebar-resizing {
    stays focusable so its activation can toast, but reads as non-actionable:
    muted text/icon even on hover and focus. The focus-visible frame/background
    from the base rule is kept for keyboard accessibility. */
-.da-file-explorer__label--no-access.ui-button,
-.da-file-explorer__label--no-access.ui-button:hover:enabled,
-.da-file-explorer__label--no-access.ui-button:focus-visible {
+.da-file-explorer__label--no-access.ant-btn,
+.da-file-explorer__label--no-access.ant-btn:hover:enabled,
+.da-file-explorer__label--no-access.ant-btn:focus-visible {
   color: var(--text-dim);
 }
 
@@ -2093,7 +2121,7 @@ body.sidebar-resizing {
   background: rgba(var(--accent-rgb), 0.12);
 }
 
-.da-file-explorer__row[data-drop-state='allowed'] .da-file-explorer__label.ui-button {
+.da-file-explorer__row[data-drop-state='allowed'] .da-file-explorer__label.ant-btn {
   background: transparent;
 }
 
@@ -2119,7 +2147,7 @@ body.sidebar-resizing {
 }
 
 /* Draggable tree labels and grid rows show the grab affordance. */
-.da-file-explorer__label.ui-button[draggable='true'] {
+.da-file-explorer__label.ant-btn[draggable='true'] {
   cursor: grab;
 }
 
@@ -2129,7 +2157,10 @@ body.sidebar-resizing {
 
 .da-file-explorer__icon {
   display: inline-flex;
-  flex: 0 0 auto;
+  flex: 0 0 20px;
+  width: 20px;
+  align-items: center;
+  justify-content: center;
   color: var(--text-dim);
 }
 
@@ -2139,6 +2170,7 @@ body.sidebar-resizing {
 }
 
 .da-file-explorer__name {
+  flex: 1 1 auto;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -2146,6 +2178,15 @@ body.sidebar-resizing {
   font-size: var(--font-size-sm);
   font-weight: var(--font-weight-medium);
   line-height: var(--line-height-tight);
+}
+
+.da-file-explorer__selected-icon {
+  display: inline-flex;
+  flex: 0 0 18px;
+  width: 18px;
+  align-items: center;
+  justify-content: center;
+  color: var(--accent-strong);
 }
 
 .da-file-explorer__more {
@@ -11926,10 +11967,6 @@ pre {
     z-index: calc(var(--layer-dropdown) + 1010);
   }
 
-  .window-titlebar__leading .compact-navigation-toggle.ui-icon-button {
-    display: inline-flex;
-  }
-
   .sidebar-mobile-backdrop {
     position: absolute;
     inset: 0;
@@ -14418,9 +14455,19 @@ pre {
   width: 100%;
   min-width: 0;
   padding: 0;
-  border-inline-end: 0;
+  border-inline-end: 0 !important;
   background: transparent;
   box-shadow: none;
+}
+
+.composer-reference-menu-panel.ant-menu {
+  box-sizing: border-box;
+  width: min(248px, calc(100vw - (var(--space-4) * 2)));
+  min-width: min(220px, calc(100vw - (var(--space-4) * 2)));
+}
+
+.composer-reference-submenu .ant-menu.ant-menu-root.ant-menu-vertical {
+  border-inline-end: 0 !important;
 }
 
 .composer-reference-menu-panel .ant-menu-item,
@@ -14475,11 +14522,92 @@ pre {
   z-index: calc(var(--layer-dropdown) + 1101);
   width: min(210px, calc(100vw - (var(--space-4) * 2)));
   min-width: min(210px, calc(100vw - (var(--space-4) * 2)));
+  box-sizing: border-box;
+  overflow-x: hidden;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(var(--edge-rgb), 0.4) transparent;
+}
+
+.composer-reference-submenu .ant-menu-item {
+  width: 100%;
 }
 
 .composer-inline .composer-reference-menu-panel {
   top: calc(100% + var(--space-1));
   bottom: auto;
+}
+
+.runtime-config-option-row {
+  min-width: 0;
+}
+
+.runtime-config-option-button.ant-btn {
+  min-width: 0;
+  justify-content: flex-start;
+  padding-inline: var(--space-2);
+  text-align: left;
+}
+
+.runtime-config-option-content {
+  width: 100%;
+  min-width: 0;
+  justify-content: flex-start;
+  text-align: left;
+}
+
+.runtime-config-option-check {
+  display: inline-flex;
+  flex: 0 0 16px;
+  width: 16px;
+  align-items: center;
+  justify-content: center;
+}
+
+.runtime-config-option-label {
+  min-width: 0;
+  overflow: hidden;
+  text-align: left;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.agent-title-selector-menu.ant-card,
+.agent-title-selector-submenu.ant-card {
+  box-sizing: border-box;
+  width: min(260px, calc(100vw - (var(--space-4) * 2)));
+  min-width: min(240px, calc(100vw - (var(--space-4) * 2)));
+}
+
+.agent-title-selector-row {
+  width: 100%;
+  min-width: 0;
+}
+
+.agent-title-selector-row-name.ant-btn {
+  flex: 1 1 auto;
+  min-width: 0;
+  justify-content: flex-start;
+  overflow: hidden;
+  padding-inline: var(--space-2);
+  text-align: left;
+}
+
+.agent-title-selector-row-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.agent-title-selector-row-dots.ant-btn {
+  flex: 0 0 32px;
+  width: 32px;
+  min-width: 32px;
+  padding: 0;
+}
+
+.notification-tray-content {
+  min-width: 0;
 }
 
 .composer-reference-menu-primary {
