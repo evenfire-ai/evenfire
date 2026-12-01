@@ -35,6 +35,8 @@ COPY control-ui ./
 RUN npm run build
 
 FROM node:24.22.3-alpine
+# Alpine's minimum OpenSSL fix for CVE-2026-124709.
+RUN apk add --no-cache 'libcrypto3>=3.5.9-r2' 'libssl3>=3.5.9-r2'
 RUN addgroup -S app && adduser -S app -G app
 WORKDIR /app
 
