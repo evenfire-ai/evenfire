@@ -8,6 +8,7 @@ import {
   type CatalogSessionInput,
   serializeCatalogEvent,
 } from '@clerum/session-catalog-contract'
+import { correlationIdMiddleware } from '../../src/middleware/correlationId.js'
 import { createMcpHostSessionCatalogRoutes } from '../../src/routes/mcp-host/sessionCatalog.routes.js'
 import type { SessionCatalogTitleCryptoConfig } from '../../src/services/sessionCatalog/titleCrypto.js'
 import { issueMcpHostAccessJwt } from '../../src/utils/auth/mcpHostJwtToken.js'
@@ -62,6 +63,8 @@ export class SessionCatalogDatabase {
 
   app(titleCrypto: SessionCatalogTitleCryptoConfig = TEST_TITLE_KEY): express.Express {
     const app = express()
+    // Mounted first, as in app.ts, so request logs carry the correlationId.
+    app.use(correlationIdMiddleware)
     app.use(createMcpHostSessionCatalogRoutes({ pool: this.runtime, titleCrypto }))
     return app
   }

@@ -136,7 +136,10 @@ export function createMcpHostSessionCatalogRoutes(deps: SessionCatalogIngestDeps
             return
           }
 
-          const outcome = await ingestSessionCatalogBatch(hostRef, batch, deps)
+          const outcome = await ingestSessionCatalogBatch(hostRef, batch, {
+            ...deps,
+            log: requestLog(req),
+          })
           if (outcome.kind === 'stale_epoch') {
             rejectBatch(
               req,

@@ -1,7 +1,7 @@
 import type { Pool } from 'pg'
 import type { ParsedCatalogEvent, ParsedIngestBatch } from '@clerum/session-catalog-contract'
 import { type DbTransactionClient, pool as corePool, withTransaction } from '../../db.js'
-import { rootLogger } from '../../observability/logger.js'
+import { type Logger, rootLogger } from '../../observability/logger.js'
 import {
   type SessionCatalogIngestEventResult,
   sessionCatalogEpochAdoptedTotal,
@@ -16,11 +16,13 @@ import {
   sessionCatalogTitleCryptoConfig,
 } from './titleCrypto.js'
 
-const log = rootLogger.child({ module: 'session-catalog' })
+const moduleLog = rootLogger.child({ module: 'session-catalog' })
 
 export type SessionCatalogIngestDeps = {
   pool?: Pool
   titleCrypto?: SessionCatalogTitleCryptoConfig
+  /** The request's logger, so these lines keep its correlationId. */
+  log?: Logger
 }
 
 export type SessionCatalogIngestOutcome =
@@ -280,6 +282,7 @@ export async function ingestSessionCatalogBatch(
   }, deps.pool ?? corePool)
 
   if (outcome.kind === 'processed') {
+    const log = deps.log ?? moduleLog
     for (const [result, count] of Object.entries(outcome.counts)) {
       if (count > 0) {
         sessionCatalogIngestEventsTotal.inc({ result }, count)

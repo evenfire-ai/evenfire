@@ -686,6 +686,26 @@ describeRealPostgres('session catalog ingest (C3/C4) on real PostgreSQL', () => 
       ])
     })
 
+    it('the ingest service logs through the request logger and keeps its correlationId', async () => {
+      const hostRef = newHostRef()
+      const correlationId = randomUUID()
+      const capture = await logsOf(async () => {
+        const res = await postBatch(
+          db.app({ available: false }),
+          { hostEpoch: `${dbId()}.1`, events: [upsertEvent(1, secretSession(hostRef))] },
+          hostToken(hostRef)
+        ).set('x-correlation-id', correlationId)
+        expect(res.status).toBe(200)
+      })
+      const serviceLines = capture
+        .records()
+        .filter(r => r.reason === 'epoch_adopted' || r.reason === 'title_key_unavailable')
+      expect(serviceLines.map(r => [r.reason, r.correlationId, r.module, r.hostRef])).toEqual([
+        ['epoch_adopted', correlationId, 'session-catalog', hostRef],
+        ['title_key_unavailable', correlationId, 'session-catalog', hostRef],
+      ])
+    })
+
     it('400 fields_mismatch and 403 host_binding_mismatch after the JWT', async () => {
       const hostRef = newHostRef()
       const good = upsertEvent(1, secretSession(hostRef))
