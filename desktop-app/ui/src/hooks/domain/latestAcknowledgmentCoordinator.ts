@@ -20,9 +20,12 @@ export interface LatestSidebarChatEntry extends SidebarChatEntry {
 export type LatestProjectionReceipt = {
   acknowledgmentId: number
   key: string
+  agentRef: string
+  chatId: string
   ownerScope: string
   ownerGeneration: number
   hostEpoch: number
+  issueOrder: number
   unreadTerminal: true
   projectionPosition: number
 }
@@ -47,6 +50,7 @@ export type LatestAcknowledgment = {
   issueOrder: number
   pendingClearCount: number
   registrationClosed: boolean
+  pendingProjectionPosition?: number
   firstClearFulfilledOrder?: number
   firstClearObserved: boolean
 }
@@ -131,7 +135,22 @@ export function useLatestAcknowledgmentCoordinator({
         case 'acknowledgment':
         case 'terminal-mark': {
           const rows = update(previous.rows)
-          return rows === previous.rows ? previous : { ...previous, rows }
+          const pendingProjectionReceipts = previous.pendingProjectionReceipts.filter(receipt => {
+            if (kind === 'reset') return false
+            const oldRow = previous.rows.find(
+              row => row.agentRef === receipt.agentRef && row.id === receipt.chatId
+            )
+            const newRow = rows.find(
+              row => row.agentRef === receipt.agentRef && row.id === receipt.chatId
+            )
+            if (!newRow) return false
+            if (kind === 'upsert' && oldRow !== newRow) return false
+            return true
+          })
+          return rows === previous.rows &&
+            pendingProjectionReceipts.length === previous.pendingProjectionReceipts.length
+            ? previous
+            : { ...previous, rows, pendingProjectionReceipts }
         }
         default: {
           const exhaustive: never = kind
@@ -213,10 +232,17 @@ export function useLatestAcknowledgmentCoordinator({
         }
         successorSamplesByAcknowledgment = next
       }
+      const reduced = reduceRowWrite(previous, writerKind, update)
+      const pendingProjectionReceipts = reduced.pendingProjectionReceipts.filter(
+        receipt =>
+          writerKind !== 'local-index' ||
+          !window.localRows.has(makeTaskKey(receipt.agentRef, receipt.chatId))
+      )
       return {
-        ...reduceRowWrite(previous, writerKind, update),
+        ...reduced,
         committedPosition: position,
         successorSamplesByAcknowledgment,
+        pendingProjectionReceipts,
       }
     },
     [latestWindowAgentIsCurrent, latestWindowIsCurrent, reduceRowWrite]
@@ -252,6 +278,12 @@ export function useLatestAcknowledgmentCoordinator({
     const activeWindows = [...latestWindowsRef.current.values()].filter(window => window.active)
     const remaining = acknowledgments.filter(item => {
       if (!item.registrationClosed || item.pendingClearCount > 0) return true
+      if (
+        item.pendingProjectionPosition !== undefined &&
+        item.pendingProjectionPosition > latestChatStateRef.current.committedPosition
+      ) {
+        return true
+      }
       if (activeWindows.some(window => window.acknowledgments.has(item.id))) return true
       return (
         item.firstClearObserved &&
@@ -271,18 +303,24 @@ export function useLatestAcknowledgmentCoordinator({
     }
     setLatestChatState(previous => {
       const retainedIds = new Set(remaining.map(item => item.id))
-      if (
-        ![...previous.successorSamplesByAcknowledgment.keys()].some(
-          id => acknowledgments.some(item => item.id === id) && !retainedIds.has(id)
-        )
-      ) {
+      const pendingProjectionReceipts = previous.pendingProjectionReceipts.filter(
+        receipt =>
+          retainedIds.has(receipt.acknowledgmentId) ||
+          receipt.projectionPosition <= previous.committedPosition
+      )
+      const successorSamplesChanged = ![...previous.successorSamplesByAcknowledgment.keys()].some(
+        id => acknowledgments.some(item => item.id === id) && !retainedIds.has(id)
+      )
+      const receiptsChanged =
+        pendingProjectionReceipts.length !== previous.pendingProjectionReceipts.length
+      if (!successorSamplesChanged && !receiptsChanged) {
         return previous
       }
       const successorSamplesByAcknowledgment = new Map(previous.successorSamplesByAcknowledgment)
       for (const item of acknowledgments) {
         if (!retainedIds.has(item.id)) successorSamplesByAcknowledgment.delete(item.id)
       }
-      return { ...previous, successorSamplesByAcknowledgment }
+      return { ...previous, successorSamplesByAcknowledgment, pendingProjectionReceipts }
     })
   }, [])
 
@@ -307,6 +345,15 @@ export function useLatestAcknowledgmentCoordinator({
           candidate.firstClearObserved
       )
       const ownerIsCurrent = latestAcknowledgmentOwnerIsCurrent(acknowledgment)
+      const markOrderAtApply = latestMarkOrderByKeyRef.current.get(acknowledgment.key) ?? 0
+      const position = ++latestPublicationPositionRef.current
+      if (
+        ownerIsCurrent &&
+        !hasNewerSuccessfulAcknowledgment &&
+        markOrderAtApply <= acknowledgment.issueOrder
+      ) {
+        acknowledgment.pendingProjectionPosition = position
+      }
       setLatestChatState(previous => {
         const successorSamplePosition = previous.successorSamplesByAcknowledgment.get(
           acknowledgment.id
@@ -316,11 +363,28 @@ export function useLatestAcknowledgmentCoordinator({
           previous.committedPosition >= successorSamplePosition
         const nextSuccessorSamples = new Map(previous.successorSamplesByAcknowledgment)
         nextSuccessorSamples.delete(acknowledgment.id)
+        const targetRow = previous.rows.find(
+          row => row.agentRef === acknowledgment.agentRef && row.id === acknowledgment.chatId
+        )
+        const committedReceipt = previous.pendingProjectionReceipts
+          .filter(
+            receipt =>
+              receipt.key === acknowledgment.key &&
+              receipt.projectionPosition <= previous.committedPosition &&
+              receipt.ownerScope === acknowledgment.ownerScope &&
+              receipt.ownerGeneration === acknowledgment.ownerGeneration &&
+              receipt.hostEpoch === acknowledgment.hostEpoch
+          )
+          .sort((left, right) => right.projectionPosition - left.projectionPosition)[0]
+        const canRefreshCommittedReceipt =
+          targetRow?.unreadTerminal === false && committedReceipt?.unreadTerminal === true
         const shouldProject =
           ownerIsCurrent &&
           latestAcknowledgmentOwnerIsCurrent(acknowledgment) &&
           !hasNewerSuccessfulAcknowledgment &&
-          !newerSampleAlreadyPublished
+          markOrderAtApply <= acknowledgment.issueOrder &&
+          !newerSampleAlreadyPublished &&
+          (targetRow?.unreadTerminal === true || canRefreshCommittedReceipt)
         const nextCell = shouldProject
           ? reduceRowWrite(previous, 'acknowledgment', rows => {
               let changed = false
@@ -338,15 +402,32 @@ export function useLatestAcknowledgmentCoordinator({
               return changed ? projected : rows
             })
           : previous
-        if (
-          nextCell === previous &&
-          nextSuccessorSamples.size === previous.successorSamplesByAcknowledgment.size
-        ) {
-          return previous
-        }
+        const pendingProjectionReceipts = shouldProject
+          ? [
+              ...previous.pendingProjectionReceipts.filter(
+                receipt =>
+                  receipt.key !== acknowledgment.key ||
+                  receipt.projectionPosition > previous.committedPosition
+              ),
+              {
+                acknowledgmentId: acknowledgment.id,
+                key: acknowledgment.key,
+                agentRef: acknowledgment.agentRef,
+                chatId: acknowledgment.chatId,
+                ownerScope: acknowledgment.ownerScope,
+                ownerGeneration: acknowledgment.ownerGeneration,
+                hostEpoch: acknowledgment.hostEpoch,
+                issueOrder: acknowledgment.issueOrder,
+                unreadTerminal: true as const,
+                projectionPosition: position,
+              },
+            ]
+          : previous.pendingProjectionReceipts
         return {
           ...nextCell,
+          committedPosition: position,
           successorSamplesByAcknowledgment: nextSuccessorSamples,
+          pendingProjectionReceipts,
         }
       })
     },
@@ -503,7 +584,18 @@ export function useLatestAcknowledgmentCoordinator({
     for (const window of latestWindowsRef.current.values()) {
       maybeRetireLatestPublicationWindow(window)
     }
-  }, [maybeRetireLatestPublicationWindow])
+    for (const acknowledgments of latestAcknowledgmentsByKeyRef.current.values()) {
+      for (const acknowledgment of acknowledgments) {
+        if (
+          acknowledgment.pendingProjectionPosition !== undefined &&
+          acknowledgment.pendingProjectionPosition <= latestChatStateRef.current.committedPosition
+        ) {
+          acknowledgment.pendingProjectionPosition = undefined
+          cleanupLatestAcknowledgment(acknowledgment)
+        }
+      }
+    }
+  }, [cleanupLatestAcknowledgment, maybeRetireLatestPublicationWindow])
 
   const beginLatestUnreadAcknowledgment = useCallback(
     (agentRef: string, chatId: string) => {
@@ -572,7 +664,61 @@ export function useLatestAcknowledgmentCoordinator({
       const key = makeTaskKey(agentRef, chatId)
       const order = ++latestEventOrderRef.current
       const acknowledgmentRecords = latestAcknowledgmentsByKeyRef.current.get(key) ?? []
+      const committedAtMark = latestChatStateRef.current.committedPosition
+      const pendingAcknowledgments = acknowledgmentRecords.filter(
+        acknowledgment =>
+          acknowledgment.issueOrder < order &&
+          acknowledgment.pendingProjectionPosition !== undefined &&
+          acknowledgment.pendingProjectionPosition > committedAtMark
+      )
       if (acknowledgmentRecords.length) latestMarkOrderByKeyRef.current.set(key, order)
+      if (pendingAcknowledgments.length) {
+        const correctionPosition = ++latestPublicationPositionRef.current
+        const eligibleAcknowledgmentIds = new Set(pendingAcknowledgments.map(item => item.id))
+        setLatestChatState(previous => {
+          const receipts = previous.pendingProjectionReceipts
+            .filter(
+              receipt =>
+                receipt.key === key &&
+                receipt.projectionPosition > committedAtMark &&
+                receipt.issueOrder < order &&
+                eligibleAcknowledgmentIds.has(receipt.acknowledgmentId) &&
+                pendingAcknowledgments.some(
+                  acknowledgment =>
+                    acknowledgment.id === receipt.acknowledgmentId &&
+                    latestAcknowledgmentOwnerIsCurrent(acknowledgment)
+                )
+            )
+            .sort((left, right) => left.projectionPosition - right.projectionPosition)
+          const receipt = receipts[0]
+          if (!receipt) return previous
+          let changed = false
+          const rows = previous.rows.map(row => {
+            if (
+              row.agentRef !== receipt.agentRef ||
+              row.id !== receipt.chatId ||
+              row.unreadTerminal !== false
+            ) {
+              return row
+            }
+            changed = true
+            return { ...row, unreadTerminal: receipt.unreadTerminal }
+          })
+          const supersededIds = new Set(receipts.map(item => item.acknowledgmentId))
+          const pendingProjectionReceipts = previous.pendingProjectionReceipts.filter(
+            item =>
+              item.key !== key ||
+              item.projectionPosition <= committedAtMark ||
+              !supersededIds.has(item.acknowledgmentId)
+          )
+          return {
+            ...previous,
+            rows: changed ? rows : previous.rows,
+            committedPosition: correctionPosition,
+            pendingProjectionReceipts,
+          }
+        })
+      }
       for (const window of latestWindowsRef.current.values()) {
         if (
           !window.active ||
@@ -597,20 +743,18 @@ export function useLatestAcknowledgmentCoordinator({
           { agentRef, chatId },
           [...window.acknowledgments.values()]
             .filter(
-              acknowledgment =>
-                acknowledgment.issueOrder < order &&
-                acknowledgment.key === key &&
-                acknowledgment.ownerScope === window.ownerScope &&
-                acknowledgment.ownerGeneration === window.ownerGeneration &&
-                acknowledgment.hostEpoch === window.hostEpochByAgent.get(agentRef) &&
-                acknowledgment.agentRef === agentRef &&
-                acknowledgment.chatId === chatId
+              acknowledgment => acknowledgment.issueOrder < order && acknowledgment.key === key
             )
             .map(acknowledgment => acknowledgment.id)
         )
       }
     },
-    [enqueueLatestPublication, latestWindowAgentIsCurrent, reserveLatestPublicationPosition]
+    [
+      enqueueLatestPublication,
+      latestAcknowledgmentOwnerIsCurrent,
+      latestWindowAgentIsCurrent,
+      reserveLatestPublicationPosition,
+    ]
   )
 
   return {

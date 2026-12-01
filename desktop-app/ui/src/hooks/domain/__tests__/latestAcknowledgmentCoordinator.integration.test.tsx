@@ -26,7 +26,16 @@ function deferred<T>() {
   return { promise, resolve }
 }
 
-const trace = vi.hoisted(() => ({ active: false, catalogEnqueues: 0 }))
+const trace = vi.hoisted(() => ({
+  active: false,
+  catalogEnqueues: 0,
+  holdAcknowledgment: false,
+  acknowledgmentEnqueues: 0,
+  latestLayoutCommits: 0,
+  suspendAcknowledgment: false,
+  acknowledgmentSuspension: null as Promise<void> | null,
+  projectionSuspended: false,
+}))
 vi.mock('react', async importOriginal => {
   const real = await importOriginal<typeof React>()
   const { readFileSync } = await import('node:fs')
@@ -36,7 +45,24 @@ vi.mock('react', async importOriginal => {
     resolve(process.cwd(), 'ui/src/hooks/domain/useChatListController.ts'),
     'utf8'
   )
+  const coordinatorSource = readFileSync(
+    resolve(process.cwd(), 'ui/src/hooks/domain/latestAcknowledgmentCoordinator.ts'),
+    'utf8'
+  )
   const lines = resolveBug341SourceLines(source)
+  const applyStart = coordinatorSource.indexOf('const applyLatestAcknowledgment')
+  const applyUpdaterOffset = coordinatorSource.indexOf(
+    'setLatestChatState(previous => {',
+    applyStart
+  )
+  if (applyStart < 0 || applyUpdaterOffset < 0)
+    throw new Error('Expected one acknowledgment projection updater')
+  const acknowledgmentApplyLine = coordinatorSource.slice(0, applyUpdaterOffset).split('\n').length
+  const layoutAnchor = 'latestChatStateRef.current = latestChatState'
+  const layoutOffset = source.indexOf(layoutAnchor)
+  if (layoutOffset < 0 || source.indexOf(layoutAnchor, layoutOffset + layoutAnchor.length) >= 0)
+    throw new Error('Expected one BUG-341 latest-state layout commit witness')
+  const layoutLine = source.slice(0, layoutOffset).split('\n').length
   const dispatchers = new WeakMap<Function, Dispatch<SetStateAction<unknown>>>()
   return {
     ...real,
@@ -52,11 +78,58 @@ vi.mock('react', async importOriginal => {
           const caller = new Error().stack?.split('\n')[2] ?? ''
           const callerLine = Number(caller.split('useChatListController.ts:')[1]?.split(':')[0])
           if (trace.active && callerLine === lines.catalog) trace.catalogEnqueues++
+          if (
+            trace.holdAcknowledgment &&
+            caller.includes(`latestAcknowledgmentCoordinator.ts:${acknowledgmentApplyLine}:`)
+          ) {
+            trace.holdAcknowledgment = false
+            trace.acknowledgmentEnqueues++
+            const wrappedAction =
+              typeof action === 'function'
+                ? (previous: unknown) => {
+                    const next = (action as (value: unknown) => unknown)(previous)
+                    const nextCell = next as {
+                      pendingProjectionReceipts?: Array<{ agentRef: string; chatId: string }>
+                      rows?: Array<{ agentRef: string; id: string; unreadTerminal?: boolean }>
+                    }
+                    if (
+                      trace.suspendAcknowledgment &&
+                      nextCell.pendingProjectionReceipts?.some(
+                        receipt => receipt.agentRef === 'agent-x' && receipt.chatId === 'chat-a'
+                      ) &&
+                      nextCell.rows?.some(
+                        row =>
+                          row.agentRef === 'agent-x' &&
+                          row.id === 'chat-a' &&
+                          row.unreadTerminal === false
+                      )
+                    ) {
+                      trace.projectionSuspended = true
+                      throw trace.acknowledgmentSuspension
+                    }
+                    return next
+                  }
+                : action
+            real.startTransition(() => original(wrappedAction))
+            return
+          }
           original(action)
         }
         dispatchers.set(dispatch, wrapped)
       }
       return [value, wrapped as Dispatch<SetStateAction<S>>] as const
+    },
+    useLayoutEffect(effect: React.EffectCallback, dependencies?: React.DependencyList) {
+      const caller = new Error().stack?.split('\n')[2] ?? ''
+      if (
+        !caller.includes(`useChatListController.ts:${layoutLine}:`) &&
+        !caller.includes(`useChatListController.ts:${layoutLine - 1}:`)
+      )
+        return real.useLayoutEffect(effect, dependencies)
+      return real.useLayoutEffect(() => {
+        trace.latestLayoutCommits++
+        return effect()
+      }, dependencies)
     },
   }
 })
@@ -93,6 +166,12 @@ afterEach(() => {
   cleanup()
   trace.active = false
   trace.catalogEnqueues = 0
+  trace.holdAcknowledgment = false
+  trace.acknowledgmentEnqueues = 0
+  trace.latestLayoutCommits = 0
+  trace.suspendAcknowledgment = false
+  trace.acknowledgmentSuspension = null
+  trace.projectionSuspended = false
   uninstallMockClerum()
 })
 
@@ -325,6 +404,304 @@ it('attributes a real terminal mark only to its exact owner and conversation', a
     catalog.release()
     targetClearReply.resolve()
     targetClear.release()
+    app.nav.unmount()
+    controller.unmount()
+  }
+})
+
+it('preserves an existing unread row when its clear reply follows a hidden terminal mark without a window', async () => {
+  const bridge = installMockClerum()
+  const X = 'agent-x'
+  const Y = 'agent-y'
+  const chatId = 'chat-a'
+  const laterChatId = 'chat-b'
+  const targetClear = deferred<void>()
+  const defaultClear = bridge.chat.clearUnreadTerminal.getMockImplementation()
+  bridge.chat.clearUnreadTerminal.mockImplementation((agent, id) => {
+    if (agent !== X || id !== chatId) return defaultClear!(agent, id)
+    const operation = defaultClear!(agent, id)
+    return Promise.all([operation, targetClear.promise]).then(() => undefined)
+  })
+  bridge.rpc.invokeHostMessage.mockResolvedValue({ taskId: 'fixture-completion' })
+  await bridge.chat.create(X, chatId)
+  await bridge.chat.create(X, laterChatId)
+  await bridge.chat.create(Y, chatId)
+  await bridge.chat.markUnreadTerminal(X, chatId)
+  await bridge.chat.markUnreadTerminal(Y, chatId)
+  bridge.chat.markUnreadTerminal.mockClear()
+  bridge.chat.clearUnreadTerminal.mockClear()
+
+  const controller = renderController({ selectedAgent: X, agentNames: [X, Y] })
+  const app = renderLatestAcknowledgmentApp(
+    () => controller.result.current,
+    X,
+    read => {
+      sidebar.current = read
+    },
+    props
+  )
+  try {
+    await waitFor(() => expect(controller.result.current.latestChatSessions).toHaveLength(3))
+    await waitFor(() => expect(controller.result.current.latestChatSessionsLoading).toBe(false))
+    await act(async () => {
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    await app.open(X, chatId)
+    await act(async () => {
+      await controller.result.current.handleSendAgentMessage('fixture request')
+    })
+    await waitFor(() => expect(bridge.hasProgressHandler('fixture-completion')).toBe(true))
+    await app.open(X, laterChatId)
+    await waitFor(() => expect(bridge.chat.clearUnreadTerminal).toHaveBeenCalledWith(X, chatId))
+    await act(async () => {
+      bridge.emitTaskProgress('fixture-completion', terminal)
+    })
+    await waitFor(() => expect(bridge.chat.markUnreadTerminal).toHaveBeenCalledWith(X, chatId))
+    expect(controller.result.current.latestChatSessionsLoading).toBe(false)
+    expect(
+      controller.result.current.latestChatSessions.some(row => row.id === 'catalog-probe')
+    ).toBe(false)
+
+    targetClear.resolve()
+    await waitFor(async () => {
+      const [xIndex, yIndex] = await Promise.all([bridge.readIndex(X), bridge.readIndex(Y)])
+      expect(xIndex.chats.find(chat => chat.id === chatId)?.unreadTerminal).toBe(true)
+      expect(yIndex.chats.find(chat => chat.id === chatId)?.unreadTerminal).toBe(true)
+    })
+    sidebar.current = () => ({ ...controller.result.current, selectedAgent: X })
+    app.nav.rerender(<SidebarNav {...props} onSelect={vi.fn()} />)
+    expect(
+      controller.result.current.latestChatSessions.find(
+        row => row.agentRef === X && row.id === chatId
+      )?.unreadTerminal
+    ).toBe(true)
+    expect(app.hasUnreadBadge(X, chatId)).toBe(true)
+    expect(app.hasUnreadBadge(Y, chatId)).toBe(true)
+    expect(bridge.chat.markUnreadTerminal).toHaveBeenCalledTimes(1)
+    expect(bridge.chat.clearUnreadTerminal).toHaveBeenCalledTimes(2)
+  } finally {
+    targetClear.resolve()
+    app.nav.unmount()
+    controller.unmount()
+  }
+})
+
+it('preserves a same-key mark while the clear projection is suspended before its layout commit', async () => {
+  const bridge = installMockClerum()
+  const X = 'agent-x'
+  const Y = 'agent-y'
+  const chatId = 'chat-a'
+  const laterChatId = 'chat-b'
+  const targetClear = deferred<void>()
+  const projectionSuspension = deferred<void>()
+  const defaultClear = bridge.chat.clearUnreadTerminal.getMockImplementation()
+  bridge.chat.clearUnreadTerminal.mockImplementation((agent, id) => {
+    if (agent !== X || id !== chatId) return defaultClear!(agent, id)
+    const operation = defaultClear!(agent, id)
+    return Promise.all([operation, targetClear.promise]).then(() => undefined)
+  })
+  bridge.rpc.invokeHostMessage.mockResolvedValue({ taskId: 'fixture-completion' })
+  await bridge.chat.create(X, chatId)
+  await bridge.chat.create(X, laterChatId)
+  await bridge.chat.create(Y, chatId)
+  await bridge.chat.markUnreadTerminal(X, chatId)
+  await bridge.chat.markUnreadTerminal(Y, chatId)
+  bridge.chat.markUnreadTerminal.mockClear()
+  bridge.chat.clearUnreadTerminal.mockClear()
+
+  const controller = renderController({ selectedAgent: X, agentNames: [X, Y] })
+  const app = renderLatestAcknowledgmentApp(
+    () => controller.result.current,
+    X,
+    read => {
+      sidebar.current = read
+    },
+    props
+  )
+  try {
+    await waitFor(() => expect(controller.result.current.latestChatSessions).toHaveLength(3))
+    await waitFor(() => expect(controller.result.current.latestChatSessionsLoading).toBe(false))
+    await act(async () => {
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    await app.open(X, chatId)
+    await act(async () => {
+      await controller.result.current.handleSendAgentMessage('fixture request')
+    })
+    await waitFor(() => expect(bridge.hasProgressHandler('fixture-completion')).toBe(true))
+    await app.open(X, laterChatId)
+    await waitFor(() => expect(bridge.chat.clearUnreadTerminal).toHaveBeenCalledWith(X, chatId))
+
+    trace.holdAcknowledgment = true
+    trace.suspendAcknowledgment = true
+    trace.acknowledgmentSuspension = projectionSuspension.promise
+    targetClear.resolve()
+    await waitFor(() => expect(trace.acknowledgmentEnqueues).toBe(1))
+    await waitFor(() => expect(trace.projectionSuspended).toBe(true))
+    expect(
+      controller.result.current.latestChatSessions.find(
+        row => row.agentRef === X && row.id === chatId
+      )?.unreadTerminal
+    ).toBe(true)
+
+    await act(async () => {
+      bridge.emitTaskProgress('fixture-completion', terminal)
+    })
+    await waitFor(() => expect(bridge.chat.markUnreadTerminal).toHaveBeenCalledWith(X, chatId))
+    await waitFor(async () => {
+      expect(
+        (await bridge.readIndex(X)).chats.find(chat => chat.id === chatId)?.unreadTerminal
+      ).toBe(true)
+    })
+    expect(
+      controller.result.current.latestChatSessions.find(
+        row => row.agentRef === X && row.id === chatId
+      )?.unreadTerminal
+    ).toBe(true)
+    const layoutCommitsBeforeRelease = trace.latestLayoutCommits
+
+    trace.suspendAcknowledgment = false
+    projectionSuspension.resolve()
+    await waitFor(() =>
+      expect(
+        controller.result.current.latestChatSessions.find(
+          row => row.agentRef === X && row.id === chatId
+        )?.unreadTerminal
+      ).toBe(true)
+    )
+    sidebar.current = () => ({ ...controller.result.current, selectedAgent: X })
+    app.nav.rerender(<SidebarNav {...props} onSelect={vi.fn()} />)
+    expect(app.hasUnreadBadge(X, chatId)).toBe(true)
+    expect(app.hasUnreadBadge(Y, chatId)).toBe(true)
+    expect(trace.acknowledgmentEnqueues).toBe(1)
+    expect(trace.latestLayoutCommits).toBeGreaterThan(layoutCommitsBeforeRelease)
+    expect(bridge.chat.markUnreadTerminal).toHaveBeenCalledTimes(1)
+    expect(bridge.chat.clearUnreadTerminal).toHaveBeenCalledTimes(2)
+  } finally {
+    trace.suspendAcknowledgment = false
+    projectionSuspension.resolve()
+    targetClear.resolve()
+    app.nav.unmount()
+    controller.unmount()
+  }
+})
+
+it('refreshes receipt provenance after a committed first projection and in-window mark', async () => {
+  const bridge = installMockClerum()
+  const X = 'agent-x'
+  const Y = 'agent-y'
+  const chatId = 'chat-a'
+  const laterChatId = 'chat-b'
+  const catalogReply = deferred<{ items: never[] }>()
+  const secondClear = deferred<void>()
+  const projectionSuspension = deferred<void>()
+  const defaultClear = bridge.chat.clearUnreadTerminal.getMockImplementation()
+  let targetClearCalls = 0
+  bridge.rpc.listSessions.mockImplementation(() => catalogReply.promise)
+  bridge.chat.clearUnreadTerminal.mockImplementation((agent, id) => {
+    if (agent !== X || id !== chatId) return defaultClear!(agent, id)
+    targetClearCalls++
+    if (targetClearCalls > 1) return secondClear.promise.then(() => defaultClear!(agent, id))
+    return defaultClear!(agent, id)
+  })
+  bridge.rpc.invokeHostMessage.mockResolvedValue({ taskId: 'fixture-completion' })
+  await bridge.chat.create(X, chatId)
+  await bridge.chat.create(X, laterChatId)
+  await bridge.chat.create(Y, chatId)
+  await bridge.chat.markUnreadTerminal(X, chatId)
+  await bridge.chat.markUnreadTerminal(Y, chatId)
+  bridge.chat.markUnreadTerminal.mockClear()
+  bridge.chat.clearUnreadTerminal.mockClear()
+
+  const controller = renderController({ selectedAgent: X, agentNames: [X, Y] })
+  const app = renderLatestAcknowledgmentApp(
+    () => controller.result.current,
+    X,
+    read => {
+      sidebar.current = read
+    },
+    props
+  )
+  try {
+    await waitFor(() => expect(controller.result.current.latestChatSessions).toHaveLength(3))
+    await waitFor(() => expect(bridge.rpc.listSessions).toHaveBeenCalled())
+    await app.open(X, chatId)
+    await waitFor(() =>
+      expect(
+        controller.result.current.latestChatSessions.find(
+          row => row.agentRef === X && row.id === chatId
+        )?.unreadTerminal
+      ).toBe(false)
+    )
+    await act(async () => {
+      await controller.result.current.handleSendAgentMessage('first fixture request')
+    })
+    await waitFor(() => expect(bridge.hasProgressHandler('fixture-completion')).toBe(true))
+    await app.open(X, laterChatId)
+    await act(async () => {
+      bridge.emitTaskProgress('fixture-completion', terminal)
+    })
+    await waitFor(() => expect(bridge.chat.markUnreadTerminal).toHaveBeenCalledTimes(1))
+    await waitFor(() =>
+      expect(
+        controller.result.current.latestChatSessions.find(
+          row => row.agentRef === X && row.id === chatId
+        )?.unreadTerminal
+      ).toBe(true)
+    )
+    trace.active = true
+    trace.catalogEnqueues = 0
+    catalogReply.resolve({ items: [] })
+    await waitFor(() => expect(trace.catalogEnqueues).toBeGreaterThanOrEqual(2))
+    await waitFor(() => expect(controller.result.current.latestChatSessionsLoading).toBe(false))
+    await act(async () => {
+      for (let index = 0; index < 8; index++) await Promise.resolve()
+    })
+    trace.active = false
+    await waitFor(() => expect(targetClearCalls).toBe(1))
+
+    await app.open(X, chatId)
+    await act(async () => {
+      await controller.result.current.handleSendAgentMessage('second fixture request')
+    })
+    await waitFor(() => expect(bridge.hasProgressHandler('fixture-completion')).toBe(true))
+    await app.open(X, laterChatId)
+    await waitFor(() => expect(targetClearCalls).toBeGreaterThanOrEqual(2))
+    trace.holdAcknowledgment = true
+    trace.suspendAcknowledgment = true
+    trace.acknowledgmentSuspension = projectionSuspension.promise
+    secondClear.resolve()
+    await waitFor(() => expect(trace.acknowledgmentEnqueues).toBe(1))
+    await waitFor(() => expect(trace.projectionSuspended).toBe(true))
+    await act(async () => {
+      bridge.emitTaskProgress('fixture-completion', terminal)
+    })
+    await waitFor(() => expect(bridge.chat.markUnreadTerminal).toHaveBeenCalledTimes(2))
+    await waitFor(async () =>
+      expect(
+        (await bridge.readIndex(X)).chats.find(chat => chat.id === chatId)?.unreadTerminal
+      ).toBe(true)
+    )
+    trace.suspendAcknowledgment = false
+    projectionSuspension.resolve()
+    await waitFor(() =>
+      expect(
+        controller.result.current.latestChatSessions.find(
+          row => row.agentRef === X && row.id === chatId
+        )?.unreadTerminal
+      ).toBe(true)
+    )
+    sidebar.current = () => ({ ...controller.result.current, selectedAgent: X })
+    app.nav.rerender(<SidebarNav {...props} onSelect={vi.fn()} />)
+    expect(app.hasUnreadBadge(X, chatId)).toBe(true)
+    expect(app.hasUnreadBadge(Y, chatId)).toBe(true)
+  } finally {
+    trace.suspendAcknowledgment = false
+    projectionSuspension.resolve()
+    catalogReply.resolve({ items: [] })
+    secondClear.resolve()
     app.nav.unmount()
     controller.unmount()
   }
