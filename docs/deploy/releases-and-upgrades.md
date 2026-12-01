@@ -340,6 +340,7 @@ Read the notes for every release you skip over, not only the target release.
 | [HCC McpServer verdict changes](#hcc-mcpserver-verdict-changes)                    | You alert, filter or report on HCC's McpServer conditions, NetworkPolicy pass results, Secret informer metrics or log lines.                                                                                                                                                                                                  |
 | [Numeric settings in plain digits](#numeric-settings-in-plain-digits)              | You set one of twelve HCC or mcp-host numeric variables to anything but plain digits, or `CLERUM_DYNAMIC_TOOLS_THRESHOLD` to an invalid value. The pod no longer starts.                                                                                                                                                      |
 | [Desktop floor for the GFS watch](#desktop-floor-for-the-gfs-watch)                | You cut the first release that serves the GFS watch. Pass `--minimum-desktop-version` equal to that release, or older Desktop Apps lose live updates.                                                                                                                                                                         |
+| [File-read hooks and `json_transform`](#file-read-hooks-and-json_transform)        | A `preToolUse` hook enforces your file-read policy by matching `file_read`. It does not see `json_transform {file}` reads.                                                                                                                                                                                                    |
 
 #### Snippet runner Node permissions
 
@@ -724,3 +725,13 @@ greater than the Desktop App version already committed.
 Before that release is cut, only a cluster deployed from `dev` serves the new
 routes. Older Desktop Apps pointed at such a cluster lose live updates in the
 same way.
+
+### File-read hooks and `json_transform`
+
+`json_transform` can read a workspace JSON file through its `file` argument.
+Guardrail `file_read` rules apply to those reads, but hooks are not called for
+them: a `preToolUse` hook receives the real call, named `json_transform`. If a
+hook enforces your file-read policy by matching `file_read`, extend it to
+`json_transform` calls that carry a `file` argument, or express the policy as
+`file_read` rules before you upgrade. See
+[`file_read` rules cover `json_transform` file reads](../how-to/configure-guardrails.md#file_read-rules-cover-json_transform-file-reads).
