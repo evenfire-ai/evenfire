@@ -3,6 +3,7 @@ import fs from 'node:fs'
 import http from 'node:http'
 import type { AddressInfo } from 'node:net'
 import path from 'node:path'
+import { isLocalOnlyProfileUiOrigin } from '@clerum/desktop-app-links'
 import {
   DESKTOP_ENVIRONMENT_PATH,
   type ProfileOriginModules,
@@ -376,6 +377,51 @@ describe('discovered Profile UI origin: what a response may change (ESC-5, ESC-9
     handler = answerWith({ [loopbackRest]: `https://${LOOPBACK_HOST}:4902` })
     await refresh(loopbackRest)
     expect(modules.discovery.getDiscoveredProfileUiOrigin()).toBe(`https://${LOOPBACK_HOST}:4902`)
+  })
+
+  it('ESC-5c: a remote REST refuses every local-only origin, not only the loopback set', async () => {
+    await useProfile(REST_A)
+    handler = answerWith({ [REST_A]: ORIGIN_A })
+    await refresh(REST_A)
+    const stored = fs.readFileSync(storeFile(), 'utf8')
+
+    const localOnly = [
+      'https://127.0.0.2',
+      'https://foo.localhost',
+      'https://foo.localhost.',
+      'https://localhost.localdomain',
+      'https://ip6-localhost',
+      'https://0.0.0.0',
+      'https://[::]',
+      'https://[::ffff:127.0.0.9]',
+    ]
+    for (const untrusted of localOnly) {
+      expect(isLocalOnlyProfileUiOrigin(untrusted), untrusted).toBe(true)
+      handler = answerWith({ [REST_A]: untrusted })
+      await refresh(REST_A)
+      expect(modules.discovery.getDiscoveredProfileUiOrigin(), untrusted).toBe(ORIGIN_A)
+    }
+    expect(fetchCalls).toHaveLength(localOnly.length + 1)
+    expect(fs.readFileSync(storeFile(), 'utf8')).toBe(stored)
+    restartStore()
+    expect(modules.discovery.getDiscoveredProfileUiOrigin()).toBe(ORIGIN_A)
+  })
+
+  it('ESC-5c: a loopback REST still only keeps the short loopback set', async () => {
+    const loopbackRest = `http://${LOOPBACK_HOST}:4891`
+    const loopbackOrigin = 'http://localhost:4901'
+    await useProfile(loopbackRest)
+    handler = answerWith({ [loopbackRest]: loopbackOrigin })
+    await refresh(loopbackRest)
+
+    for (const outsideShortSet of ['http://127.0.0.2:4902', 'http://foo.localhost:4902']) {
+      handler = answerWith({ [loopbackRest]: outsideShortSet })
+      await refresh(loopbackRest)
+      expect(modules.discovery.getDiscoveredProfileUiOrigin(), outsideShortSet).toBe(loopbackOrigin)
+    }
+    handler = answerWith({ [loopbackRest]: 'http://[::1]:4903' })
+    await refresh(loopbackRest)
+    expect(modules.discovery.getDiscoveredProfileUiOrigin()).toBe('http://[::1]:4903')
   })
 
   it('ESC-9: a server that omits the field keeps the stored value', async () => {

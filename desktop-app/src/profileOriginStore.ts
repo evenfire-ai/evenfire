@@ -1,6 +1,10 @@
 import fs from 'node:fs'
 import path from 'node:path'
-import { isLoopbackProfileUiOrigin, normalizeProfileUiOrigin } from '@clerum/desktop-app-links'
+import {
+  isLocalOnlyProfileUiOrigin,
+  isLoopbackProfileUiOrigin,
+  normalizeProfileUiOrigin,
+} from '@clerum/desktop-app-links'
 import {
   isLoopbackDesktopRestEndpoint,
   runtimeConfigDirectoryPath,
@@ -41,14 +45,17 @@ export function profileOriginRestKey(rest: string): string | null {
 /**
  * The origin to store for a value a server published, or `null` to refuse it. A loopback REST only
  * keeps a loopback origin, so a local stack never adopts a remote one. A remote REST only keeps an
- * https origin that is not loopback, so a shared link never points at the receiver's own machine.
+ * https origin that is not local-only, so a shared link never points at the receiver's own machine.
+ * The remote branch denies with the wide local-only set (`127.0.0.2`, `*.localhost`, hosts-file
+ * aliases): the short loopback set is meant to allow, and would let those through.
  */
 export function trustedProfileUiOrigin(restKey: string, raw: unknown): string | null {
   const origin = normalizeProfileUiOrigin(raw)
   if (!origin) return null
-  const originIsLoopback = isLoopbackProfileUiOrigin(origin)
-  if (isLoopbackDesktopRestEndpoint(restKey)) return originIsLoopback ? origin : null
-  return origin.startsWith('https:') && !originIsLoopback ? origin : null
+  if (isLoopbackDesktopRestEndpoint(restKey)) {
+    return isLoopbackProfileUiOrigin(origin) ? origin : null
+  }
+  return origin.startsWith('https:') && !isLocalOnlyProfileUiOrigin(origin) ? origin : null
 }
 
 export function profileOriginsFilePath(): string {
