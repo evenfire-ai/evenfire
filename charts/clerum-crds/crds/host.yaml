@@ -417,6 +417,8 @@ spec:
                         Map of native tool name (e.g. http_request, shell_exec)
                         to boolean: true forces approval, false skips approval.
                         Absent entries fall through to each tool's built-in default.
+                        file_read: true also forces approval of json_transform calls
+                        that read a file; file_read: false never loosens json_transform.
                         Out of scope: MCP tools (gated separately).
                       additionalProperties:
                         type: boolean
