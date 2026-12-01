@@ -20,6 +20,10 @@ import {
   applyPendingPr1Migrations,
 } from './migrations/migrationRunner.js'
 import { rootLogger } from './observability/logger.js'
+import {
+  OIDC_DESKTOP_SIGN_IN_MIGRATION,
+  applyOidcDesktopSignInSchema,
+} from './oidc/desktopSignInSchema.js'
 import { OIDC_MEMBER_LINK_MIGRATION, applyOidcMemberLinkSchema } from './oidc/memberLinkSchema.js'
 import {
   applyOidcProtocolAttemptBrowserBindingSchema,
@@ -6793,6 +6797,12 @@ export const CONTROL_API_MIGRATIONS: DbMigration[] = [
     apply: applyOidcMemberLinkSchema,
     lockRetries: 2,
   },
+  {
+    // Its foreign key to users needs a lock on users, as 0159's does.
+    version: OIDC_DESKTOP_SIGN_IN_MIGRATION,
+    apply: applyOidcDesktopSignInSchema,
+    lockRetries: 2,
+  },
 ]
 
 /**
@@ -7189,7 +7199,8 @@ async function preparePasswordAdmissionMigrationFence(
            to_regclass('public.users') AS users
   `)
   const tables = result.rows[0] as
-    { identifier_state: string | null; work_owner: string | null; users: string | null } | undefined
+    | { identifier_state: string | null; work_owner: string | null; users: string | null }
+    | undefined
   if (!tables?.identifier_state) {
     if (appliedVersions.size > 0 || tables?.users) {
       throw new Error(
