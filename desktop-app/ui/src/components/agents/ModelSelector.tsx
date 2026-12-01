@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useId, useMemo, useState } from 'react'
-import { Alert, Button, Select, Space } from 'antd'
+import { Alert, Button, Select, Space, theme as antdTheme } from 'antd'
 import type { HostModelOption } from '@hooks/useChatStore'
 import { useHostModels } from '@hooks/useHostModels'
 import { isBrokerBackedProvider } from '@lib/hostModelSelectionStore'
@@ -65,6 +65,7 @@ function modelLabel(name: string, options: HostModelOption[]): string {
  *   - A `model_not_allowed` rejection (R2, 403): inline error, selection unchanged.
  */
 export function ModelSelector({ agentRef, chatId, placement = 'down' }: ModelSelectorProps) {
+  const { token } = antdTheme.useToken()
   const {
     data,
     saving,
@@ -251,6 +252,7 @@ export function ModelSelector({ agentRef, chatId, placement = 'down' }: ModelSel
             ) : null}
           </div>
         )}
+        styles={{ popup: { root: { zIndex: token.zIndexPopupBase + 100 } } }}
         getPopupContainer={() => document.body}
         optionRender={option => (
           <span data-testid={`model-option-${String(option.value)}`}>{option.label}</span>
