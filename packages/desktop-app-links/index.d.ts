@@ -65,6 +65,13 @@ export type GfsResourceLinks = {
  * a distinct origin.
  */
 export function normalizeProfileUiOrigin(raw: unknown): string | null
+/**
+ * `true` only when `raw` normalizes to a Profile UI origin whose host is `localhost`, `127.0.0.1`
+ * or `[::1]` (after normalization, so `http://127.1` counts). Other local addresses such as
+ * `127.0.0.2` or `*.localhost` do not. It classifies only: whether a loopback origin may be
+ * published is the consumer's decision.
+ */
+export function isLoopbackProfileUiOrigin(raw: unknown): boolean
 /** Throws the same errors as `buildGfsResourceWebLink` when the base or the URI is invalid. */
 export function buildGfsResourceLinks(profileUiBaseUrl: string, uri: string): GfsResourceLinks
 export function parseGfsResourceDeepLink(rawUrl: string): GfsResourceDeepLinkTarget | null

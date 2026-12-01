@@ -247,6 +247,15 @@ function normalizeProfileUiOrigin(raw) {
   return url.origin
 }
 
+const LOOPBACK_PROFILE_UI_HOSTNAMES = new Set(['localhost', '127.0.0.1', '[::1]'])
+
+// Classifies only; each producer decides what a loopback origin means for it. The host set matches
+// the desktop's trust policy on purpose, so both sides agree on what "loopback" is.
+function isLoopbackProfileUiOrigin(raw) {
+  const origin = normalizeProfileUiOrigin(raw)
+  return origin !== null && LOOPBACK_PROFILE_UI_HOSTNAMES.has(new URL(origin).hostname)
+}
+
 function buildGfsResourceWebLink(profileUiBaseUrl, uri) {
   const canonicalUri = normalizeGfsResourceUri(uri)
   if (!canonicalUri) throw new Error('Cannot create a deep link for this resource')
@@ -395,6 +404,7 @@ module.exports = {
   normalizeSandboxUiRoute,
   normalizeGfsResourceUri,
   normalizeProfileUiOrigin,
+  isLoopbackProfileUiOrigin,
   parseGfsResourceDeepLink,
   parseGfsResourceLink,
   parseDesktopEnvironmentDeepLink,

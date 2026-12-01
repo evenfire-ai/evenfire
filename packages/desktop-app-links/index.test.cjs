@@ -38,6 +38,7 @@ test('runtime exports and constant values stay aligned with the declaration file
     /parseGfsResourceDeepLink\(rawUrl: string\): GfsResourceDeepLinkTarget \| null/
   )
   assert.match(declarations, /normalizeProfileUiOrigin\(raw: unknown\): string \| null/)
+  assert.match(declarations, /isLoopbackProfileUiOrigin\(raw: unknown\): boolean/)
   assert.match(
     declarations,
     /buildGfsResourceLinks\(profileUiBaseUrl: string, uri: string\): GfsResourceLinks/
@@ -589,6 +590,11 @@ const profileUiBaseArbitrary = fc
         'localhost',
         '[::1]',
         '[::FFFF:127.0.0.1]',
+        '127.0.0.2',
+        '0.0.0.0',
+        'profile.localhost',
+        'localhost.',
+        'localhost.example.com',
         '0x7f.1',
         'exa\tmple.com',
         '',
@@ -680,6 +686,58 @@ test('profile-ui origin normalization rejects anything but a root-mounted HTTP(S
   ]) {
     assert.equal(links.normalizeProfileUiOrigin(raw), null, String(raw))
   }
+})
+
+test('profile-ui loopback classification follows the normalized origin', () => {
+  for (const raw of [
+    'http://localhost:3001',
+    'http://LOCALHOST:3001/',
+    'https://localhost',
+    'http://127.0.0.1:3001',
+    'http://127.1:3001',
+    'http://0x7f.1',
+    'http://[::1]:3001/',
+    'http://[0:0:0:0:0:0:0:1]',
+    '  http://127.0.0.1:3001/\n',
+  ]) {
+    assert.equal(links.isLoopbackProfileUiOrigin(raw), true, JSON.stringify(raw))
+  }
+  for (const raw of [
+    'https://profile.example.com',
+    'http://127.0.0.2:3001',
+    'http://0.0.0.0:3001',
+    'http://profile.localhost:3001',
+    'http://localhost.:3001',
+    'http://[::ffff:127.0.0.1]',
+    'https://localhost.example.com',
+    'http://localhost:3001/settings',
+    'http://user@localhost:3001',
+    'http://localhost:3001/?q=1',
+    'ftp://localhost',
+    '',
+    undefined,
+    null,
+    new URL('http://localhost:3001'),
+  ]) {
+    assert.equal(links.isLoopbackProfileUiOrigin(raw), false, String(raw))
+  }
+})
+
+// The fixed table above pins the host set; this property only pins that classifying the raw base
+// and classifying its normalized origin always agree, so callers may pass either.
+test('profile-ui loopback classification is stable under normalization', () => {
+  fc.assert(
+    fc.property(anyBaseArbitrary, base => {
+      const origin = links.normalizeProfileUiOrigin(base)
+      const classified = links.isLoopbackProfileUiOrigin(base)
+      if (origin === null) {
+        assert.equal(classified, false, JSON.stringify(base))
+        return
+      }
+      assert.equal(links.isLoopbackProfileUiOrigin(origin), classified, JSON.stringify(base))
+    }),
+    { numRuns: 5000 }
+  )
 })
 
 test('buildGfsResourceWebLink accepts the same bases and emits the same link as before', () => {
