@@ -73,6 +73,13 @@ export function normalizeProfileUiOrigin(raw: unknown): string | null
  * published is the consumer's decision.
  */
 export function isLoopbackProfileUiOrigin(raw: unknown): boolean
+/**
+ * `true` when `raw` normalizes to a Profile UI origin that only reaches the machine opening the
+ * link: `localhost`, `*.localhost` (with or without a trailing dot), `127.0.0.0/8`, `0.0.0.0/8`,
+ * `[::1]`, `[::]`, and IPv4-mapped IPv6 in those ranges. A superset of `isLoopbackProfileUiOrigin`
+ * meant for producers that refuse to emit such a base; `false` for anything that does not normalize.
+ */
+export function isLocalOnlyProfileUiOrigin(raw: unknown): boolean
 /** Throws the same errors as `buildGfsResourceWebLink` when the base or the URI is invalid. */
 export function buildGfsResourceLinks(profileUiBaseUrl: string, uri: string): GfsResourceLinks
 export function parseGfsResourceDeepLink(rawUrl: string): GfsResourceDeepLinkTarget | null

@@ -246,6 +246,27 @@ function isLoopbackProfileUiOrigin(raw) {
   return origin !== null && LOOPBACK_PROFILE_UI_HOSTNAMES.has(new URL(origin).hostname)
 }
 
+const LOCAL_ONLY_IPV4_FIRST_OCTETS = new Set([0, 127])
+const LOCAL_ONLY_IPV6_HOSTNAMES = new Set(['[::1]', '[::]'])
+const IPV4_HOSTNAME_PATTERN = /^(\d{1,3})\.\d{1,3}\.\d{1,3}\.\d{1,3}$/
+const IPV4_MAPPED_HOSTNAME_PATTERN = /^\[::ffff:([0-9a-f]{1,4}):[0-9a-f]{1,4}\]$/
+
+// Kept apart from isLoopbackProfileUiOrigin on purpose. That set allows (the desktop trusts it), so
+// staying short fails closed there. A producer uses this one to deny, so it must be the wide set:
+// folding them together would loosen one side or the other.
+function isLocalOnlyProfileUiOrigin(raw) {
+  const origin = normalizeProfileUiOrigin(raw)
+  if (origin === null) return false
+  const hostname = new URL(origin).hostname
+  if (LOCAL_ONLY_IPV6_HOSTNAMES.has(hostname)) return true
+  const ipv4 = IPV4_HOSTNAME_PATTERN.exec(hostname)
+  if (ipv4) return LOCAL_ONLY_IPV4_FIRST_OCTETS.has(Number(ipv4[1]))
+  const mapped = IPV4_MAPPED_HOSTNAME_PATTERN.exec(hostname)
+  if (mapped) return LOCAL_ONLY_IPV4_FIRST_OCTETS.has(Number.parseInt(mapped[1], 16) >> 8)
+  const name = hostname.endsWith('.') ? hostname.slice(0, -1) : hostname
+  return name === 'localhost' || name.endsWith('.localhost')
+}
+
 function buildGfsResourceWebLink(profileUiBaseUrl, uri) {
   const canonicalUri = normalizeGfsResourceUri(uri)
   if (!canonicalUri) throw new Error('Cannot create a deep link for this resource')
@@ -395,6 +416,7 @@ module.exports = {
   normalizeGfsResourceUri,
   normalizeProfileUiOrigin,
   isLoopbackProfileUiOrigin,
+  isLocalOnlyProfileUiOrigin,
   parseGfsResourceDeepLink,
   parseGfsResourceLink,
   parseDesktopEnvironmentDeepLink,

@@ -39,6 +39,7 @@ test('runtime exports and constant values stay aligned with the declaration file
   )
   assert.match(declarations, /normalizeProfileUiOrigin\(raw: unknown\): string \| null/)
   assert.match(declarations, /isLoopbackProfileUiOrigin\(raw: unknown\): boolean/)
+  assert.match(declarations, /isLocalOnlyProfileUiOrigin\(raw: unknown\): boolean/)
   assert.match(
     declarations,
     /buildGfsResourceLinks\(profileUiBaseUrl: string, uri: string\): GfsResourceLinks/
@@ -737,6 +738,143 @@ test('profile-ui loopback classification is stable under normalization', () => {
       assert.equal(links.isLoopbackProfileUiOrigin(origin), classified, JSON.stringify(base))
     }),
     { numRuns: 5000 }
+  )
+})
+
+test('local-only classification covers every address that reaches only the opener', () => {
+  for (const raw of [
+    'http://localhost:3001',
+    'http://LOCALHOST.:3001/',
+    'http://profile.localhost:3001',
+    'http://a.b.LOCALHOST.',
+    'http://127.0.0.1:3001',
+    'http://127.0.0.2',
+    'http://127.255.255.255',
+    'http://127.1',
+    'http://0x7f.1',
+    'http://0.0.0.0:3001',
+    'http://0',
+    'http://0.255.0.1',
+    'http://[::1]',
+    'http://[0:0:0:0:0:0:0:1]',
+    'http://[::]',
+    'http://[::ffff:127.0.0.1]',
+    'http://[::FFFF:7f00:2]',
+    'http://[::ffff:0.0.0.0]',
+    '  https://localhost/\n',
+  ]) {
+    assert.equal(links.isLocalOnlyProfileUiOrigin(raw), true, JSON.stringify(raw))
+  }
+  for (const raw of [
+    'https://profile.example.com',
+    'http://128.0.0.1',
+    'http://126.255.255.255',
+    'http://1.0.0.0',
+    'http://10.0.0.1',
+    'http://localhost.example.com',
+    'http://notlocalhost',
+    'http://localhostx',
+    'http://[::2]',
+    'http://[::ffff:808:808]',
+    'http://[::ffff:128.0.0.1]',
+    'http://[1::]',
+    'http://localhost:3001/settings',
+    'http://user@127.0.0.1',
+    'http://[::1]/?q=1',
+    'ftp://localhost',
+    '',
+    undefined,
+    null,
+    new URL('http://localhost:3001'),
+  ]) {
+    assert.equal(links.isLocalOnlyProfileUiOrigin(raw), false, String(raw))
+  }
+})
+
+const octet = fc.integer({ min: 0, max: 255 })
+
+function ipv4Mapped(a, b, c, d) {
+  return `[::ffff:${((a << 8) | b).toString(16)}:${((c << 8) | d).toString(16)}]`
+}
+
+// Each generated host carries its expected class, decided by how it was built, so the model never
+// consults the implementation.
+const classifiedHostArbitrary = fc.oneof(
+  fc
+    .tuple(fc.constantFrom(0, 127), octet, octet, octet, fc.boolean())
+    .map(([a, b, c, d, mapped]) => ({
+      host: mapped ? ipv4Mapped(a, b, c, d) : `${a}.${b}.${c}.${d}`,
+      local: true,
+    })),
+  fc
+    .tuple(
+      octet.filter(a => a !== 0 && a !== 127),
+      octet,
+      octet,
+      octet,
+      fc.boolean()
+    )
+    .map(([a, b, c, d, mapped]) => ({
+      host: mapped ? ipv4Mapped(a, b, c, d) : `${a}.${b}.${c}.${d}`,
+      local: false,
+    })),
+  fc
+    .tuple(
+      fc.array(fc.stringMatching(/^[a-z0-9](?:[a-z0-9-]{0,8}[a-z0-9])?$/), { maxLength: 3 }),
+      fc.constantFrom('localhost', 'LocalHost'),
+      fc.constantFrom('', '.')
+    )
+    .map(([labels, name, dot]) => ({ host: [...labels, name].join('.') + dot, local: true })),
+  fc
+    .tuple(
+      fc.constantFrom('localhost', 'LOCALHOST'),
+      fc.constantFrom('x', '-a', '.example.com', '.localdomain')
+    )
+    .map(([name, suffix]) => ({ host: `${name}${suffix}`, local: false })),
+  fc.constantFrom({ host: '[::1]', local: true }, { host: '[::]', local: true }),
+  fc
+    .array(fc.integer({ min: 0, max: 0xffff }), { minLength: 8, maxLength: 8 })
+    .filter(groups => groups.some((group, index) => index < 5 && group !== 0))
+    .map(groups => ({ host: `[${groups.map(g => g.toString(16)).join(':')}]`, local: false })),
+  fc.domain().map(host => ({ host, local: /(^|\.)localhost$/i.test(host) }))
+)
+
+test('local-only classification matches a model built from how each host was made', () => {
+  fc.assert(
+    fc.property(
+      classifiedHostArbitrary,
+      fc.constantFrom('http', 'https'),
+      fc.constantFrom('', ':3001', ':443'),
+      fc.constantFrom('', '/'),
+      ({ host, local }, scheme, port, slash) => {
+        const raw = `${scheme}://${host}${port}${slash}`
+        assert.equal(links.isLocalOnlyProfileUiOrigin(raw), local, raw)
+        const origin = links.normalizeProfileUiOrigin(raw)
+        assert.notEqual(origin, null, raw)
+        assert.equal(links.isLocalOnlyProfileUiOrigin(origin), local, raw)
+      }
+    ),
+    { numRuns: 20000 }
+  )
+})
+
+test('every loopback origin is also local-only', () => {
+  fc.assert(
+    fc.property(
+      fc.oneof(
+        anyBaseArbitrary,
+        classifiedHostArbitrary.map(h => `http://${h.host}`)
+      ),
+      base => {
+        if (links.isLoopbackProfileUiOrigin(base)) {
+          assert.equal(links.isLocalOnlyProfileUiOrigin(base), true, JSON.stringify(base))
+        }
+        if (links.normalizeProfileUiOrigin(base) === null) {
+          assert.equal(links.isLocalOnlyProfileUiOrigin(base), false, JSON.stringify(base))
+        }
+      }
+    ),
+    { numRuns: 20000 }
   )
 })
 
