@@ -144,18 +144,23 @@ export function RuntimeConfigDock({ onAddEnvironment }: RuntimeConfigDockProps) 
   const renderRuntimeOption = (option: DesktopRuntimeConfigOption, deletable = false) => {
     const selected = option.id === activeRuntimeConfigId
     return (
-      <Flex key={option.id} align="center" gap="small">
+      <Flex key={option.id} align="center" gap="small" className="runtime-config-option-row">
         <Button
           aria-pressed={selected}
           block
+          className="runtime-config-option-button"
           disabled={busy || authTransitioning}
           htmlType="button"
           onClick={() => handleRuntimeOptionSelect(option.id)}
           type={selected ? 'primary' : 'default'}
         >
-          <Flex align="center" gap="small">
-            {selected ? <CheckOutlined aria-hidden="true" /> : null}
-            <Typography.Text>{option.label}</Typography.Text>
+          <Flex align="center" gap="small" className="runtime-config-option-content">
+            <span className="runtime-config-option-check" aria-hidden="true">
+              {selected ? <CheckOutlined /> : null}
+            </span>
+            <Typography.Text className="runtime-config-option-label" title={option.label}>
+              {option.label}
+            </Typography.Text>
           </Flex>
         </Button>
         {deletable ? (
