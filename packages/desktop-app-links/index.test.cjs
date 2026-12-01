@@ -37,6 +37,12 @@ test('runtime exports and constant values stay aligned with the declaration file
     declarations,
     /parseGfsResourceDeepLink\(rawUrl: string\): GfsResourceDeepLinkTarget \| null/
   )
+  assert.match(declarations, /normalizeProfileUiOrigin\(raw: unknown\): string \| null/)
+  assert.match(
+    declarations,
+    /buildGfsResourceLinks\(profileUiBaseUrl: string, uri: string\): GfsResourceLinks/
+  )
+  assert.match(declarations, /type GfsResourceLinks = \{\s*webLink: string\s*deepLink: string\s*\}/)
 })
 
 test('GFS resource links preserve canonical identity in web and desktop handoffs', () => {
@@ -520,5 +526,250 @@ test('desktop handoff parsers accept exactly what the previous desktop router de
   for (const { url, environment, setup } of handoffGolden.routerParse) {
     assert.deepEqual(links.parseDesktopEnvironmentDeepLink(url), environment, url)
     assert.deepEqual(links.parseDesktopSetupDeepLink(url), setup, url)
+  }
+})
+
+// Reference copy of buildGfsResourceWebLink as it was before it delegated base validation to
+// normalizeProfileUiOrigin. It is the oracle for the "same accepted bases" property below.
+function previousGfsResourceWebLink(profileUiBaseUrl, uri) {
+  const canonicalUri = links.normalizeGfsResourceUri(uri)
+  if (!canonicalUri) throw new Error('Cannot create a deep link for this resource')
+  let baseUrl
+  try {
+    baseUrl = new URL(profileUiBaseUrl)
+  } catch {
+    throw new Error('Cannot create a shareable link for this desktop environment')
+  }
+  if (!['http:', 'https:'].includes(baseUrl.protocol) || baseUrl.username || baseUrl.password) {
+    throw new Error('Cannot create a shareable link for this desktop environment')
+  }
+  if (baseUrl.pathname !== '/' || baseUrl.search || baseUrl.hash) {
+    throw new Error('Cannot create a shareable link for this desktop environment')
+  }
+  baseUrl.pathname = links.GFS_RESOURCE_WEB_LINK_PATH
+  baseUrl.searchParams.set('uri', canonicalUri)
+  return baseUrl.toString()
+}
+
+function messageOutcome(run) {
+  try {
+    return { value: run() }
+  } catch (error) {
+    return { throws: error.message }
+  }
+}
+
+const CANONICAL_GFS_URI = 'gfs://main/0123456789abcdef0123456789abcdef'
+
+const profileUiBaseArbitrary = fc
+  .record({
+    pad: fc.constantFrom('', ' ', '\t', '\n', '  \u0000'),
+    scheme: fc.constantFrom(
+      'http',
+      'https',
+      'HTTPS',
+      'Http',
+      'httpx',
+      'https+unix',
+      'ftp',
+      'javascript',
+      'evenfire',
+      ''
+    ),
+    separator: fc.constantFrom('://', ':', ':/', ':\\\\', ':///'),
+    userinfo: fc.constantFrom('', 'user@', 'user:secret@', ':secret@', ':@', '@', 'u%40x@'),
+    host: fc.oneof(
+      fc.domain(),
+      fc.constantFrom(
+        'profile.example.com',
+        'PROFILE.Example.COM',
+        'bücher.example',
+        'xn--bcher-kva.example',
+        '127.0.0.1',
+        'localhost',
+        '[::1]',
+        '[::FFFF:127.0.0.1]',
+        '0x7f.1',
+        'exa\tmple.com',
+        '',
+        'a b.example'
+      )
+    ),
+    port: fc.constantFrom('', ':', ':443', ':80', ':3001', ':0', ':65535', ':65536', ':x'),
+    path: fc.constantFrom('', '/', '//', '/x', '/.', '/%2e', '/./', '/..', '/open/files', '\\'),
+    query: fc.constantFrom('', '?', '?a=1', '?uri=x'),
+    hash: fc.constantFrom('', '#', '#x', '#?'),
+    trail: fc.constantFrom('', ' ', '\n'),
+  })
+  .map(
+    p =>
+      `${p.pad}${p.scheme}${p.separator}${p.userinfo}${p.host}${p.port}${p.path}${p.query}${p.hash}${p.trail}`
+  )
+
+const anyBaseArbitrary = fc.oneof(
+  { weight: 4, arbitrary: profileUiBaseArbitrary },
+  {
+    weight: 1,
+    arbitrary: fc.webUrl({
+      withFragments: true,
+      withQueryParameters: true,
+      authoritySettings: { withIPv4: true, withIPv6: true, withPort: true, withUserInfo: true },
+    }),
+  },
+  { weight: 1, arbitrary: fc.string() }
+)
+
+const gfsUriArbitrary = fc
+  .record({
+    drive: fc.stringMatching(/^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,30}[A-Za-z0-9])?$/),
+    rid: fc.stringMatching(/^[0-9a-fA-F]{32}$/),
+  })
+  .map(({ drive, rid }) => `gfs://${drive}/${rid}`)
+
+const validOriginArbitrary = anyBaseArbitrary
+  .map(base => links.normalizeProfileUiOrigin(base))
+  .filter(origin => origin !== null)
+
+test('profile-ui origins normalize to the bare canonical origin', () => {
+  for (const [raw, expected] of [
+    ['https://profile.example.com', 'https://profile.example.com'],
+    ['https://profile.example.com/', 'https://profile.example.com'],
+    ['HTTPS://PROFILE.Example.COM/', 'https://profile.example.com'],
+    ['https://profile.example.com:443/', 'https://profile.example.com'],
+    ['http://profile.example.com:80', 'http://profile.example.com'],
+    ['https://profile.example.com:80/', 'https://profile.example.com:80'],
+    ['http://127.0.0.1:3001', 'http://127.0.0.1:3001'],
+    ['http://localhost:3001/', 'http://localhost:3001'],
+    ['http://[::1]:3001/', 'http://[::1]:3001'],
+    ['https://bücher.example', 'https://xn--bcher-kva.example'],
+    ['https://0x7f.1', 'https://127.0.0.1'],
+    ['https://[::FFFF:127.0.0.1]', 'https://[::ffff:7f00:1]'],
+    ['https:profile.example.com', 'https://profile.example.com'],
+    ['  https://profile.example.com/\n', 'https://profile.example.com'],
+    ['https://profile.example.com/?', 'https://profile.example.com'],
+    ['https://profile.example.com/#', 'https://profile.example.com'],
+  ]) {
+    assert.equal(links.normalizeProfileUiOrigin(raw), expected, JSON.stringify(raw))
+  }
+})
+
+test('profile-ui origin normalization rejects anything but a root-mounted HTTP(S) origin', () => {
+  for (const raw of [
+    undefined,
+    null,
+    42,
+    {},
+    new URL('https://profile.example.com'),
+    '',
+    '   ',
+    'profile.example.com',
+    '/open/files',
+    'ftp://profile.example.com',
+    'javascript:alert(1)',
+    'evenfire://files',
+    'https://user@profile.example.com',
+    'https://user:secret@profile.example.com/',
+    'https://:secret@profile.example.com/',
+    'httpx://profile.example.com',
+    'https://profile.example.com/settings',
+    'https://profile.example.com//',
+    'https://profile.example.com/?token=secret',
+    'https://profile.example.com/#fragment',
+    'https://profile.example.com:65536',
+    'https://',
+  ]) {
+    assert.equal(links.normalizeProfileUiOrigin(raw), null, String(raw))
+  }
+})
+
+test('buildGfsResourceWebLink accepts the same bases and emits the same link as before', () => {
+  fc.assert(
+    fc.property(anyBaseArbitrary, base => {
+      const previous = messageOutcome(() => previousGfsResourceWebLink(base, CANONICAL_GFS_URI))
+      const current = messageOutcome(() => links.buildGfsResourceWebLink(base, CANONICAL_GFS_URI))
+      assert.equal('value' in current, 'value' in previous, JSON.stringify(base))
+      if ('throws' in previous) {
+        assert.equal(current.throws, previous.throws, JSON.stringify(base))
+        return
+      }
+      // The previous builder kept an empty fragment marker (`https://p/#` produced `...#`).
+      // An empty fragment carries no data and every parser ignores it, so dropping it is the
+      // only accepted byte difference.
+      const previousWithoutEmptyFragment = previous.value.endsWith('#')
+        ? previous.value.slice(0, -1)
+        : previous.value
+      assert.equal(current.value, previousWithoutEmptyFragment, JSON.stringify(base))
+    }),
+    { numRuns: 20000 }
+  )
+})
+
+test('buildGfsResourceWebLink no longer stringifies a non-string base', () => {
+  // The previous builder passed the base to `new URL`, which stringified objects, so a URL
+  // instance happened to work although the declared type is `string`. Delegating to
+  // normalizeProfileUiOrigin rejects it; this is the one accepted difference in accepted bases.
+  const base = new URL('https://profile.example.com/')
+  assert.equal(
+    previousGfsResourceWebLink(base, CANONICAL_GFS_URI),
+    links.buildGfsResourceWebLink('https://profile.example.com/', CANONICAL_GFS_URI)
+  )
+  assert.throws(
+    () => links.buildGfsResourceWebLink(base, CANONICAL_GFS_URI),
+    /^Error: Cannot create a shareable link for this desktop environment$/
+  )
+})
+
+test('buildGfsResourceWebLink keeps rejecting an invalid URI before looking at the base', () => {
+  for (const base of ['https://profile.example.com', 'not a url']) {
+    assert.throws(
+      () => links.buildGfsResourceWebLink(base, 'gfs://main/folder/report.md'),
+      /^Error: Cannot create a deep link for this resource$/
+    )
+  }
+})
+
+test('profile-ui origin normalization is idempotent and always feeds a valid web link', () => {
+  fc.assert(
+    fc.property(anyBaseArbitrary, base => {
+      const origin = links.normalizeProfileUiOrigin(base)
+      if (origin === null) return
+      assert.equal(links.normalizeProfileUiOrigin(origin), origin)
+      assert.ok(!origin.endsWith('/'), origin)
+      const webLink = links.buildGfsResourceWebLink(origin, CANONICAL_GFS_URI)
+      assert.equal(webLink, links.buildGfsResourceWebLink(base, CANONICAL_GFS_URI))
+      assert.ok(webLink.startsWith(`${origin}/open/files?uri=`), webLink)
+    }),
+    { numRuns: 20000 }
+  )
+})
+
+test('combined GFS links round-trip to the canonical URI through the shared parser', () => {
+  fc.assert(
+    fc.property(validOriginArbitrary, gfsUriArbitrary, (origin, uri) => {
+      const canonicalUri = links.normalizeGfsResourceUri(uri)
+      const combined = links.buildGfsResourceLinks(origin, uri)
+      assert.deepEqual(Object.keys(combined).sort(), ['deepLink', 'webLink'])
+      assert.deepEqual(links.parseGfsResourceLink(combined.webLink), { uri: canonicalUri })
+      assert.deepEqual(links.parseGfsResourceLink(combined.deepLink), { uri: canonicalUri })
+      assert.equal(combined.webLink, links.buildGfsResourceWebLink(origin, uri))
+      assert.equal(combined.deepLink, links.buildGfsResourceDeepLink(uri))
+    }),
+    { numRuns: 5000 }
+  )
+})
+
+test('combined GFS links throw the web-link error for an invalid base or URI', () => {
+  for (const [base, uri] of [
+    ['https://profile.example.com/settings', CANONICAL_GFS_URI],
+    ['https://user:secret@profile.example.com', CANONICAL_GFS_URI],
+    ['https://profile.example.com', 'gfs://main/folder/report.md'],
+    ['not a url', 'not a uri'],
+  ]) {
+    const expected = messageOutcome(() => links.buildGfsResourceWebLink(base, uri))
+    assert.ok('throws' in expected)
+    assert.deepEqual(
+      messageOutcome(() => links.buildGfsResourceLinks(base, uri)),
+      expected
+    )
   }
 })

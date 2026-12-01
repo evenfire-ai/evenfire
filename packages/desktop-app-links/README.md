@@ -23,6 +23,32 @@ non-sensitive identifier in the pathname and fetch the corresponding data after 
 Browser handoff links require a root-mounted HTTP(S) Profile UI and use `/open/apps/...`. A Profile
 UI deployed below a path prefix is not compatible with this contract.
 
+## EvenDrive resource links
+
+A shareable EvenDrive link opens a `gfs://<drive>/<rid>` resource. It is not a credential: access is
+checked when the desktop resolves the resource.
+
+```text
+https://<profile-ui>/open/files?uri=gfs%3A%2F%2F<drive>%2F<rid>
+evenfire://files?uri=gfs%3A%2F%2F<drive>%2F<rid>
+```
+
+| Export                                           | Purpose                                                                                                                                                                                                                                      |
+| ------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `normalizeProfileUiOrigin(raw)`                  | Returns the origin of a root-mounted HTTP(S) Profile UI (lower-case host, no default port, no trailing slash), or `null` for anything else, including blank strings, userinfo, a path, a query or a fragment. It is a structural check only. |
+| `buildGfsResourceLinks(profileUiBaseUrl, uri)`   | Returns `{ webLink, deepLink }` for a GFS URI. Throws the same errors as `buildGfsResourceWebLink`. The links carry no resource kind.                                                                                                        |
+| `buildGfsResourceWebLink(profileUiBaseUrl, uri)` | Builds the `/open/files` link. Accepts exactly the bases that `normalizeProfileUiOrigin` accepts.                                                                                                                                            |
+| `parseGfsResourceLink(rawLink)`                  | Accepts a canonical GFS URI, an `evenfire://files` link or an `/open/files` link from any origin, and returns `{ uri }` with the canonical URI, or `null`.                                                                                   |
+
+`normalizeProfileUiOrigin` does not judge loopback hosts or plain `http:`. Whether a value may be
+published or stored depends on where it came from, so that policy belongs to each consumer. A
+consumer applies that policy to the returned origin and keeps only that value, never the raw input:
+the parser rewrites hex or short IPv4 (`https://0x7f.1` becomes `https://127.0.0.1`), IPv4-mapped
+IPv6 and IDN hosts (to punycode). A trailing-dot host stays a distinct origin.
+
+`buildGfsResourceWebLink` delegates its base check to `normalizeProfileUiOrigin`, so it rejects a
+non-string base such as a `URL` instance, which earlier versions stringified.
+
 ## Desktop environment and setup handoffs
 
 Profile UI hands two more links to the installed desktop:

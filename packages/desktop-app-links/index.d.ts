@@ -49,6 +49,24 @@ export function sandboxUiDeepLinkTargetsEqual(
 export function normalizeGfsResourceUri(uri: string): string | null
 export function buildGfsResourceDeepLink(uri: string): string
 export function buildGfsResourceWebLink(profileUiBaseUrl: string, uri: string): string
+
+export type GfsResourceLinks = {
+  webLink: string
+  deepLink: string
+}
+
+/**
+ * Returns the canonical origin (lower-case host, default port dropped, no trailing slash) of a
+ * root-mounted HTTP(S) Profile UI, or `null` for anything else: non-strings, blank strings,
+ * userinfo, a path, a query or a fragment. It does not judge loopback hosts or plain `http:`;
+ * that trust policy belongs to the consumer, which must apply it to the returned origin and use
+ * only that value, never `raw`: hex or short IPv4, IPv4-mapped IPv6 and IDN hosts are rewritten
+ * (`https://0x7f.1` becomes `https://127.0.0.1`, IDN becomes punycode). A trailing-dot host stays
+ * a distinct origin.
+ */
+export function normalizeProfileUiOrigin(raw: unknown): string | null
+/** Throws the same errors as `buildGfsResourceWebLink` when the base or the URI is invalid. */
+export function buildGfsResourceLinks(profileUiBaseUrl: string, uri: string): GfsResourceLinks
 export function parseGfsResourceDeepLink(rawUrl: string): GfsResourceDeepLinkTarget | null
 /** Accepts canonical GFS URIs, evenfire://files links, and Profile /open/files URLs. */
 export function parseGfsResourceLink(rawLink: string): GfsResourceDeepLinkTarget | null

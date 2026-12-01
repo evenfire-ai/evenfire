@@ -224,24 +224,45 @@ function buildGfsResourceDeepLink(uri) {
   return url.toString()
 }
 
+// Structural check only. Whether a loopback or plain-http origin may be published or stored is
+// the consumer's trust decision, which depends on where the value came from.
+function normalizeProfileUiOrigin(raw) {
+  if (typeof raw !== 'string') return null
+  let url
+  try {
+    url = new URL(raw)
+  } catch {
+    return null
+  }
+  if (
+    !['http:', 'https:'].includes(url.protocol) ||
+    url.username ||
+    url.password ||
+    url.pathname !== '/' ||
+    url.search ||
+    url.hash
+  ) {
+    return null
+  }
+  return url.origin
+}
+
 function buildGfsResourceWebLink(profileUiBaseUrl, uri) {
   const canonicalUri = normalizeGfsResourceUri(uri)
   if (!canonicalUri) throw new Error('Cannot create a deep link for this resource')
-  let baseUrl
-  try {
-    baseUrl = new URL(profileUiBaseUrl)
-  } catch {
-    throw new Error('Cannot create a shareable link for this desktop environment')
+  const origin = normalizeProfileUiOrigin(profileUiBaseUrl)
+  if (!origin) throw new Error('Cannot create a shareable link for this desktop environment')
+  const webLink = new URL(GFS_RESOURCE_WEB_LINK_PATH, origin)
+  webLink.searchParams.set('uri', canonicalUri)
+  return webLink.toString()
+}
+
+// No resource kind: the link must not claim one, the opener learns it from the resolve.
+function buildGfsResourceLinks(profileUiBaseUrl, uri) {
+  return {
+    webLink: buildGfsResourceWebLink(profileUiBaseUrl, uri),
+    deepLink: buildGfsResourceDeepLink(uri),
   }
-  if (!['http:', 'https:'].includes(baseUrl.protocol) || baseUrl.username || baseUrl.password) {
-    throw new Error('Cannot create a shareable link for this desktop environment')
-  }
-  if (baseUrl.pathname !== '/' || baseUrl.search || baseUrl.hash) {
-    throw new Error('Cannot create a shareable link for this desktop environment')
-  }
-  baseUrl.pathname = GFS_RESOURCE_WEB_LINK_PATH
-  baseUrl.searchParams.set('uri', canonicalUri)
-  return baseUrl.toString()
 }
 
 function parseGfsResourceDeepLink(rawUrl) {
@@ -367,11 +388,13 @@ module.exports = {
   buildSandboxUiDeepLink,
   buildSandboxUiWebLink,
   buildGfsResourceDeepLink,
+  buildGfsResourceLinks,
   buildGfsResourceWebLink,
   buildDesktopEnvironmentDeepLink,
   buildDesktopSetupDeepLink,
   normalizeSandboxUiRoute,
   normalizeGfsResourceUri,
+  normalizeProfileUiOrigin,
   parseGfsResourceDeepLink,
   parseGfsResourceLink,
   parseDesktopEnvironmentDeepLink,
