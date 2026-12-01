@@ -269,14 +269,20 @@ export async function verifySlackTargetSignature(
   }
 
   const target = {
-    hostRef: String(body.hostRef || ''),
-    communicationChannelRef: String(body.communicationChannelRef || ''),
-    providerWorkspaceId: String(body.providerWorkspaceId || ''),
+    hostRef: readString(body.hostRef),
+    communicationChannelRef: readString(body.communicationChannelRef),
+    providerWorkspaceId: readString(body.providerWorkspaceId),
     replyOnlyWhenMentioned: body.replyOnlyWhenMentioned === true,
     replyInThreads: body.replyInThreads === true,
-    channelName: String(body.channelName || ''),
-    channelNamespace: String(body.channelNamespace || ''),
+    channelName: readString(body.channelName),
+    channelNamespace: readString(body.channelNamespace),
   }
+  // Checked before the identity request is looked at, so every Slack payload needs them.
+  const incomplete = refuseIncompleteTarget('control-api slack target signature verify', params.targetId, {
+    hostRef: target.hostRef,
+    communicationChannelRef: target.communicationChannelRef,
+  })
+  if (incomplete) return incomplete
 
   // A request that did not ask for the identity does not read one, whatever the body holds.
   if (params.botIdentity === 'not_required') {
@@ -348,17 +354,52 @@ export async function resolveTeamsTarget(
     }
   }
 
-  return {
-    ok: true,
-    hostRef: String(body.hostRef || ''),
-    communicationChannelRef: String(body.communicationChannelRef || ''),
-    providerWorkspaceId: String(body.providerWorkspaceId || body.tenantId || ''),
-    appId: String(body.appId || ''),
-    appName: String(body.appName || ''),
-    tenantId: String(body.tenantId || body.providerWorkspaceId || ''),
+  const target = {
+    hostRef: readString(body.hostRef),
+    communicationChannelRef: readString(body.communicationChannelRef),
+    providerWorkspaceId: readString(body.providerWorkspaceId),
+    appId: readString(body.appId),
+    appName: readString(body.appName),
+    tenantId: readString(body.tenantId),
     replyOnlyWhenMentioned: body.replyOnlyWhenMentioned === true,
-    channelName: String(body.channelName || ''),
-    channelNamespace: String(body.channelNamespace || ''),
+    channelName: readString(body.channelName),
+    channelNamespace: readString(body.channelNamespace),
+  }
+  // `appId` is not checked here: the server refuses an empty one with 409 teams_app_id_missing.
+  const incomplete = refuseIncompleteTarget('control-api teams target resolve', params.targetId, {
+    hostRef: target.hostRef,
+    communicationChannelRef: target.communicationChannelRef,
+    providerWorkspaceId: target.providerWorkspaceId,
+  })
+  if (incomplete) return incomplete
+
+  return { ok: true, ...target }
+}
+
+/** A response field as a trimmed string; anything that is not a string reads as empty. */
+function readString(value: unknown): string {
+  return typeof value === 'string' ? value.trim() : ''
+}
+
+/**
+ * Refuses a control-api 200 whose target lacks a field the reader acts on. The ref is
+ * checked first and keeps its own code; every other field shares one code. The missing
+ * field names go to the log only.
+ */
+function refuseIncompleteTarget(
+  operation: string,
+  targetId: string,
+  required: Record<string, string>
+): { ok: false; status: 502; error: string } | null {
+  const missing = Object.keys(required).filter(field => !required[field])
+  if (missing.length === 0) return null
+  log.error(`${operation} returned an incomplete target`, { targetId, missing })
+  return {
+    ok: false,
+    status: 502,
+    error: missing.includes('communicationChannelRef')
+      ? 'channel_ref_missing'
+      : 'control_api_target_incomplete',
   }
 }
 

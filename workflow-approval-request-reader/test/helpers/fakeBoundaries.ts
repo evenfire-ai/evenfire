@@ -120,6 +120,8 @@ export type FakeControlApi = {
    * decides when each request resumes.
    */
   setSlackVerifyGate(gate: ((targetId: string) => Promise<unknown>) | null): void
+  /** Replaces the Teams resolve answer for one target. */
+  setTeamsResolveResponse(targetId: string, response: FakeResponse): void
   close(): Promise<void>
 }
 
@@ -131,6 +133,7 @@ export async function startFakeControlApi(params: {
   const teamsTargets = new Map((params.teamsTargets ?? []).map(target => [target.targetId, target]))
   const slackOverrides = new Map<string, FakeResponse>()
   const slackIdentityOverrides = new Map<string, FakeResponse>()
+  const teamsOverrides = new Map<string, FakeResponse>()
   const slackVerifyCalls: string[] = []
   const slackVerifyRequests: RecordedSlackVerify[] = []
   const teamsResolveCalls: string[] = []
@@ -175,6 +178,8 @@ export async function startFakeControlApi(params: {
       teamsResolveCalls.push(targetId)
       const target = teamsTargets.get(targetId)
       if (!target) return send(res, { status: 404, body: { error: 'teams_target_not_found' } })
+      const override = teamsOverrides.get(targetId)
+      if (override) return send(res, override)
       return send(res, {
         status: 200,
         body: {
@@ -207,6 +212,9 @@ export async function startFakeControlApi(params: {
     },
     setSlackVerifyGate(next) {
       gate = next
+    },
+    setTeamsResolveResponse(targetId, response) {
+      teamsOverrides.set(targetId, response)
     },
     close: () => close(server),
   }
