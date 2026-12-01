@@ -58,7 +58,9 @@ GET /api/v1/invitations/token/:token` before it renders.
 7. **With member sign-in (OIDC) on, the Desktop App can sign in through the
    browser instead.** It opens Profile UI's
    `/desktop-login#challenge=…&state=…`; the values stay in the URL fragment,
-   which the browser never sends to a server. The member presses the page's
+   which the browser never sends to a server. The page removes them from the
+   address bar once it has read them, and keeps them in that tab's history
+   entry so a reload or Back still works. The member presses the page's
    "Continue with …" button and signs in at the configured provider, and
    Profile UI returns the result to the app through the
    `evenfire://desktop-login` deep link. This sign-in neither uses an existing
