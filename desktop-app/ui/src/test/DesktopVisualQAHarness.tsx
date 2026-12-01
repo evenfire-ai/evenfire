@@ -1,12 +1,18 @@
 import { useState } from 'react'
+import { RightOutlined } from '@ant-design/icons'
+import { AuthContext } from '@contexts/AuthContext'
+import type { AuthContextValue } from '@contexts/AuthContext'
 import { ChatListProvider } from '@contexts/ChatListContext'
-import { Badge, Button, ConfigProvider, theme as antdTheme } from 'antd'
+import { Badge, Button, Card, ConfigProvider, Empty, Menu, Popover, theme as antdTheme } from 'antd'
 import { createRoot } from 'react-dom/client'
 import { ChatDrawer } from '@components/ChatDrawer'
 import { ChatSwitcher } from '@components/ChatSwitcher'
+import { CompactNavigationToggle } from '@components/CompactNavigationToggle'
 import { RightRailShell } from '@components/RightRailShell'
+import { RuntimeConfigDock } from '@components/RuntimeConfigDock'
 import { AgentTitleSelector } from '@components/agents/AgentTitleSelector'
 import { ChatStateBadge } from '@components/agents/ChatStateBadge'
+import { ModelSelector } from '@components/agents/ModelSelector'
 import { createWorkspaceTabsState, newChatTab, openChatTab } from '@lib/workspaceTabs'
 import '@styles/tokens.css'
 import '../styles.css'
@@ -29,9 +35,66 @@ const sessionStateByChatKey = {
   'alpha::chat-1': { state: 'processing' as const, syncing: false },
 }
 
+const qaModelState = {
+  sessionModel: 'claude-haiku-4-5',
+}
+
+Object.assign(window, {
+  clerum: {
+    rpc: {
+      getHostModels: async () => {
+        return {
+          provider: 'claude',
+          hostDefault: 'claude-opus-4-8',
+          sessionModel: qaModelState.sessionModel,
+          degraded: false,
+          models: [
+            { name: 'claude-opus-4-8', displayName: 'Opus 4.8' },
+            { name: 'claude-haiku-4-5', displayName: 'Haiku 4.5' },
+          ],
+        }
+      },
+      setHostModel: async (_agentRef: string, _chatId: string, model: string) => {
+        qaModelState.sessionModel = model
+        return { effective: 'next-task', provider: 'claude', model }
+      },
+    },
+    auth: { probeLocalhostReachable: async () => false },
+  },
+})
+
+const qaRuntimeConfig = {
+  options: [
+    {
+      id: 'qa-env-long',
+      label: 'Long QA environment name with an address https://qa.example.invalid',
+      source: 'file',
+      configPath: '/tmp/qa-config',
+      externalRestApiBaseUrl: 'https://qa.example.invalid',
+      rpcProxyBaseUrl: 'https://qa-rpc.example.invalid',
+      appName: 'QA environment',
+    },
+  ],
+  activeOptionId: 'qa-env-long',
+  configured: true,
+  isLocalhost: false,
+  selectorVisible: true,
+  envKey: 'qa',
+}
+
+const qaAuthValue = {
+  busy: false,
+  authTransitioning: false,
+  runtimeConfigState: qaRuntimeConfig,
+  handleDeleteRuntimeConfig: () => undefined,
+  handleSelectRuntimeConfig: () => Promise.resolve(null),
+  handleClearRuntimeConfigSelection: () => Promise.resolve(null),
+} as unknown as AuthContextValue
+
 export function DesktopVisualQAHarness() {
   const dark = new URLSearchParams(location.search).get('theme') === 'dark'
   const [activeTabId, setActiveTabId] = useState<string | null>('one')
+  const [notificationOpen, setNotificationOpen] = useState(false)
 
   document.documentElement.dataset.theme = dark ? 'dark' : 'light'
 
@@ -44,142 +107,236 @@ export function DesktopVisualQAHarness() {
         .desktop-qa-chrome { position: relative; height: 72px; display: flex; align-items: center; justify-content: space-between; padding-inline: 16px; }
         .desktop-qa-chrome .agent-workspace-greeting-row { margin: 0; padding: 0; width: auto; }
         .desktop-qa-sidebar { position: absolute; left: 0; top: 180px; bottom: 0; width: 220px; }
+        .desktop-qa-popover-probe { position: fixed; left: 12px; top: 4px; z-index: 1400; }
+        .desktop-qa-menu-probe { position: absolute; left: 20px; top: 260px; z-index: 10; }
+        .desktop-qa-submenu-probe { position: fixed; left: 200px; top: 110px; z-index: 1300; }
       `}</style>
-      <ChatListProvider
-        value={{
-          activeChatId: 'chat-1',
-          chatList: [],
-          chatListLoading: false,
-          latestChatSessions: [],
-          latestChatSessionsLoading: false,
-          sessionStateByChatId: {},
-          sessionStateByChatKey,
-        }}
-      >
-        <div className="desktop-qa-viewport">
-          <header className="desktop-qa-chrome">
-            <div className="agent-workspace-greeting-row">
-              <h2 className="agent-workspace-greeting">Start a new conversation with:</h2>
-              <AgentTitleSelector
-                ariaLabel="Switch chat agent"
-                emptyLabel="No agents"
-                options={[{ id: 'alpha', label: 'Alpha' }]}
-                selectedId="alpha"
-                selectedLabel="Alpha"
-                headingStyle
-                onSelectAgent={() => undefined}
-                onOpenRoute={() => undefined}
-              />
-            </div>
-            <Badge dot className="notification-bell-badge">
+      <AuthContext.Provider value={qaAuthValue}>
+        <ChatListProvider
+          value={{
+            activeChatId: 'chat-1',
+            chatList: [],
+            chatListLoading: false,
+            latestChatSessions: [],
+            latestChatSessionsLoading: false,
+            sessionStateByChatId: {},
+            sessionStateByChatKey,
+          }}
+        >
+          <div className="desktop-qa-viewport">
+            <header className="desktop-qa-chrome">
+              <div className="window-titlebar__leading">
+                <CompactNavigationToggle expanded={false} />
+              </div>
+              <div className="agent-workspace-greeting-row">
+                <h2 className="agent-workspace-greeting">Start a new conversation with:</h2>
+                <AgentTitleSelector
+                  ariaLabel="Switch chat agent"
+                  emptyLabel="No agents"
+                  options={[
+                    { id: 'alpha', label: 'Alpha' },
+                    { id: 'beta', label: 'A significantly longer agent name' },
+                  ]}
+                  selectedId="alpha"
+                  selectedLabel="Alpha"
+                  headingStyle
+                  onSelectAgent={() => undefined}
+                  onOpenRoute={() => undefined}
+                />
+              </div>
+              <Badge dot className="notification-bell-badge">
+                <Button
+                  className="notification-bell notification-bell--titlebar"
+                  aria-label="Notifications and approvals"
+                  data-testid="notification-bell"
+                  type="text"
+                >
+                  <span aria-hidden="true">●</span>
+                </Button>
+              </Badge>
+            </header>
+            <RuntimeConfigDock onAddEnvironment={() => undefined} />
+            <Popover
+              open={notificationOpen}
+              zIndex={1400}
+              onOpenChange={setNotificationOpen}
+              trigger={['click']}
+              content={
+                <Card
+                  className="notification-tray-content"
+                  bordered={false}
+                  styles={{
+                    root: { background: 'transparent', boxShadow: 'none' },
+                    body: { background: 'transparent' },
+                  }}
+                >
+                  <Empty description="No notifications or pending approvals right now." />
+                </Card>
+              }
+            >
+              <Button className="desktop-qa-popover-probe">Empty notifications probe</Button>
+            </Popover>
+            <div className="composer-reference-toolbar desktop-qa-menu-probe">
               <Button
-                className="notification-bell notification-bell--titlebar"
-                aria-label="Notifications and approvals"
-                data-testid="notification-bell"
-                type="text"
-              >
-                <span aria-hidden="true">●</span>
-              </Button>
-            </Badge>
-          </header>
-          <div className="desktop-qa-sidebar">
-            <div className="nav-file-explorer">
-              <div className="da-file-explorer">
-                <div className="da-file-explorer__tree" data-testid="file-tree">
-                  <div className="da-file-explorer__row" data-testid="file-tree-root">
-                    <span aria-hidden="true">▸</span>
-                    <span>Root folder</span>
-                  </div>
-                  <div className="da-file-explorer__group">
-                    <div className="da-file-explorer__row" data-testid="file-tree-child">
-                      <span aria-hidden="true">▸</span>
-                      <span>Nested folder</span>
+                className="composer-reference-trigger"
+                icon={<span aria-hidden="true">＋</span>}
+                aria-label="Add context"
+                type="default"
+              />
+              <Menu className="composer-reference-menu-panel" selectable={false} mode="vertical">
+                <Menu.Item key="plugins" icon={<span aria-hidden="true">⌘</span>}>
+                  Plugins <RightOutlined className="composer-reference-menu-chevron" />
+                </Menu.Item>
+                <Menu.Item key="connectors" icon={<span aria-hidden="true">⌕</span>}>
+                  Connectors <RightOutlined className="composer-reference-menu-chevron" />
+                </Menu.Item>
+                <Menu.Item key="upload" icon={<span aria-hidden="true">↑</span>}>
+                  Upload Files
+                </Menu.Item>
+              </Menu>
+            </div>
+            <div className="composer-reference-submenu desktop-qa-submenu-probe">
+              <Menu selectable={false} mode="vertical">
+                <Menu.Item key="long-plugin">Long integration plugin option</Menu.Item>
+                <Menu.Item key="second-plugin">Another plugin option</Menu.Item>
+              </Menu>
+            </div>
+            <div className="desktop-qa-sidebar">
+              <div className="nav-file-explorer">
+                <div className="da-file-explorer">
+                  <div className="da-file-explorer__tree" data-testid="file-tree">
+                    <div className="da-file-explorer__row" data-testid="file-tree-root">
+                      <Button
+                        className="da-file-explorer__toggle"
+                        type="text"
+                        aria-label="Expand Root folder"
+                      >
+                        ▸
+                      </Button>
+                      <Button block className="da-file-explorer__label" type="text">
+                        <span className="da-file-explorer__icon" aria-hidden="true">
+                          📁
+                        </span>
+                        <span className="da-file-explorer__name">Root folder</span>
+                        <span className="da-file-explorer__selected-icon" />
+                      </Button>
+                    </div>
+                    <div className="da-file-explorer__row" data-testid="file-tree-root-long">
+                      <span className="da-file-explorer__toggle-placeholder" aria-hidden="true" />
+                      <Button block className="da-file-explorer__label" type="text">
+                        <span className="da-file-explorer__icon" aria-hidden="true">
+                          📁
+                        </span>
+                        <span className="da-file-explorer__name">
+                          A much longer root folder name
+                        </span>
+                        <span className="da-file-explorer__selected-icon" />
+                      </Button>
+                    </div>
+                    <div className="da-file-explorer__group">
+                      <div className="da-file-explorer__row" data-testid="file-tree-child">
+                        <span className="da-file-explorer__toggle-placeholder" aria-hidden="true" />
+                        <Button block className="da-file-explorer__label" type="text">
+                          <span className="da-file-explorer__icon" aria-hidden="true">
+                            📁
+                          </span>
+                          <span className="da-file-explorer__name">Nested folder</span>
+                          <span className="da-file-explorer__selected-icon" />
+                        </Button>
+                      </div>
                     </div>
                   </div>
                 </div>
               </div>
             </div>
-          </div>
-          <RightRailShell occupant="chat-drawer" width={360} top={20}>
-            <ChatDrawer
-              header={
-                <div className="chat-drawer__header-main">
-                  <ChatSwitcher
-                    tabs={chats}
-                    activeTabId={activeTabId}
-                    onSelect={id => setActiveTabId(id)}
-                    onNewChat={() => setActiveTabId(null)}
-                  />
-                </div>
-              }
-              onNewChat={() => setActiveTabId(null)}
-              onExpandFullScreen={() => undefined}
-              onToggle={() => undefined}
-              containerRef={{ current: null }}
-              ready
-              onResizeHandleMouseDown={() => undefined}
-              onResizeHandleKeyDown={() => undefined}
-              width={360}
-              resizing={false}
-            >
-              {activeTabId === null ? (
-                <main className="agent-page">
-                  <div className="agent-workspace-shell page-card">
-                    <div className="agent-workspace-greeting-row">
-                      <h2 className="agent-workspace-greeting">Start a new conversation with:</h2>
-                      <AgentTitleSelector
-                        ariaLabel="Switch drawer agent"
-                        emptyLabel="No agents"
-                        options={[{ id: 'alpha', label: 'Alpha' }]}
-                        selectedId="alpha"
-                        selectedLabel="Alpha"
-                        headingStyle
-                        onSelectAgent={() => undefined}
-                        onOpenRoute={() => undefined}
-                      />
-                    </div>
+            <RightRailShell occupant="chat-drawer" width={360} top={20}>
+              <ChatDrawer
+                header={
+                  <div className="chat-drawer__header-main">
+                    <ChatSwitcher
+                      tabs={chats}
+                      activeTabId={activeTabId}
+                      onSelect={id => setActiveTabId(id)}
+                      onNewChat={() => setActiveTabId(null)}
+                    />
                   </div>
-                </main>
-              ) : (
-                <main className="agent-page">
-                  <div className="agent-workspace-shell page-card">
-                    <div className="agent-chat-nav-stack" />
-                    <div className="agent-workspace-body-slot agent-workspace-body-slot--session">
-                      <div className="chat-thread-container">
-                        <div className="chat-thread" data-testid="message-history">
-                          {Array.from({ length: 80 }, (_, index) => (
-                            <div className="chat-group" key={index}>
-                              <p>Conversation message {index + 1}</p>
-                            </div>
-                          ))}
-                        </div>
+                }
+                onNewChat={() => setActiveTabId(null)}
+                onExpandFullScreen={() => undefined}
+                onToggle={() => undefined}
+                containerRef={{ current: null }}
+                ready
+                onResizeHandleMouseDown={() => undefined}
+                onResizeHandleKeyDown={() => undefined}
+                width={360}
+                resizing={false}
+              >
+                {activeTabId === null ? (
+                  <main className="agent-page">
+                    <div className="agent-workspace-shell page-card">
+                      <div className="agent-workspace-greeting-row">
+                        <h2 className="agent-workspace-greeting">Start a new conversation with:</h2>
+                        <AgentTitleSelector
+                          ariaLabel="Switch drawer agent"
+                          emptyLabel="No agents"
+                          options={[
+                            { id: 'alpha', label: 'Alpha' },
+                            { id: 'beta', label: 'A significantly longer agent name' },
+                          ]}
+                          selectedId="alpha"
+                          selectedLabel="Alpha"
+                          headingStyle
+                          onSelectAgent={() => undefined}
+                          onOpenRoute={() => undefined}
+                        />
                       </div>
-                      <div className="agent-chat-composer-dock" data-testid="composer-dock">
-                        <div className="composer">
-                          <div className="composer-input-shell">
-                            <div className="composer-textarea-viewport">
-                              <textarea aria-label="Agent message composer" rows={3} />
-                            </div>
-                            <div className="composer-input-actions">
-                              <Button type="primary" aria-label="Send message">
-                                Send
-                              </Button>
+                    </div>
+                  </main>
+                ) : (
+                  <main className="agent-page">
+                    <div className="agent-workspace-shell page-card">
+                      <div className="agent-chat-nav-stack" />
+                      <div className="agent-workspace-body-slot agent-workspace-body-slot--session">
+                        <div className="chat-thread-container">
+                          <div className="chat-thread" data-testid="message-history">
+                            {Array.from({ length: 80 }, (_, index) => (
+                              <div className="chat-group" key={index}>
+                                <p>Conversation message {index + 1}</p>
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                        <div className="agent-chat-composer-dock" data-testid="composer-dock">
+                          <ModelSelector agentRef="alpha" chatId="chat-1" placement="up" />
+                          <div className="composer">
+                            <div className="composer-input-shell">
+                              <div className="composer-textarea-viewport">
+                                <textarea aria-label="Agent message composer" rows={3} />
+                              </div>
+                              <div className="composer-input-actions">
+                                <Button type="primary" aria-label="Send message">
+                                  Send
+                                </Button>
+                              </div>
                             </div>
                           </div>
                         </div>
                       </div>
                     </div>
-                  </div>
-                </main>
-              )}
-            </ChatDrawer>
-          </RightRailShell>
-          <div className="desktop-qa-status">
-            <ChatStateBadge sessionState={{ state: 'processing' }} unreadTerminal={false} />
+                  </main>
+                )}
+              </ChatDrawer>
+            </RightRailShell>
+            <div className="desktop-qa-status">
+              <ChatStateBadge
+                sessionState={{ state: 'processing', syncing: false }}
+                unreadTerminal={false}
+              />
+            </div>
+            <output data-testid="selected-conversation">{activeTabId ?? 'new chat'}</output>
           </div>
-          <output data-testid="selected-conversation">{activeTabId ?? 'new chat'}</output>
-        </div>
-      </ChatListProvider>
+        </ChatListProvider>
+      </AuthContext.Provider>
     </ConfigProvider>
   )
 }

@@ -11,9 +11,11 @@ function renderBadge(sessionState: SessionStateLite | undefined, unreadTerminal 
 }
 
 describe('ChatStateBadge (D.5)', () => {
-  it('renders a running badge when the session is processing', () => {
-    renderBadge({ state: 'processing', syncing: false })
-    expect(screen.getByLabelText('Running')).toBeTruthy()
+  it('renders an animated spinner with accessible status when the session is processing', () => {
+    const { container } = renderBadge({ state: 'processing', syncing: false })
+    expect(screen.getByRole('status', { name: 'Running' })).toBeTruthy()
+    expect(container.querySelector('.ant-spin-dot')).toBeTruthy()
+    expect(container.querySelector('.ant-badge-status-dot')).toBeNull()
   })
 
   it('renders an awaiting_approval badge', () => {

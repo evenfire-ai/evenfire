@@ -102,6 +102,10 @@ describe('Desktop presentation geometry in Chromium', () => {
           const bell = document.querySelector<HTMLElement>('[data-testid="notification-bell"]')!
           const root = rect('[data-testid="file-tree-root"]')
           const child = rect('[data-testid="file-tree-child"]')
+          const rootIcon = rect('[data-testid="file-tree-root"] .da-file-explorer__icon')
+          const longRootIcon = rect('[data-testid="file-tree-root-long"] .da-file-explorer__icon')
+          const rootName = rect('[data-testid="file-tree-root"] .da-file-explorer__name')
+          const longRootName = rect('[data-testid="file-tree-root-long"] .da-file-explorer__name')
           const composer = rect('[data-testid="composer-dock"]')
           const surfaceRect = surface.getBoundingClientRect()
           const dotRect = dot.getBoundingClientRect()
@@ -173,6 +177,49 @@ describe('Desktop presentation geometry in Chromium', () => {
             statusDot: Boolean(
               document.querySelector('.chat-state-indicator .ant-badge-status-dot')
             ),
+            statusSpinner: Boolean(document.querySelector('.chat-state-indicator .ant-spin-dot')),
+            menu: (() => {
+              const element = document.querySelector<HTMLElement>('.composer-reference-menu-panel')!
+              const bounds = element.getBoundingClientRect()
+              return {
+                left: bounds.left,
+                right: bounds.right,
+                width: bounds.width,
+                scrollWidth: element.scrollWidth,
+                clientWidth: element.clientWidth,
+                borderRightWidth: getComputedStyle(element).borderRightWidth,
+                labels: [...element.querySelectorAll('.ant-menu-title-content')].map(
+                  item => item.textContent
+                ),
+              }
+            })(),
+            plusButton: (() => {
+              const element = document.querySelector<HTMLElement>('.composer-reference-trigger')!
+              const style = getComputedStyle(element)
+              return { background: style.backgroundColor, borderColor: style.borderColor }
+            })(),
+            submenu: (() => {
+              const element = document.querySelector<HTMLElement>(
+                '.desktop-qa-submenu-probe .ant-menu'
+              )!
+              const wrapper = element.parentElement!
+              const bounds = wrapper.getBoundingClientRect()
+              return {
+                left: bounds.left,
+                right: bounds.right,
+                width: bounds.width,
+                scrollWidth: wrapper.scrollWidth,
+                clientWidth: wrapper.clientWidth,
+                borderRightWidth: getComputedStyle(element).borderRightWidth,
+                labels: [...element.querySelectorAll('.ant-menu-title-content')].map(
+                  item => item.textContent
+                ),
+              }
+            })(),
+            treeContent: { rootIcon, longRootIcon, rootName, longRootName },
+            titlebarToggleDisplay: getComputedStyle(
+              document.querySelector<HTMLElement>('.compact-navigation-toggle')!
+            ).display,
             overflowX: document.documentElement.scrollWidth - document.documentElement.clientWidth,
           }
         })
@@ -184,17 +231,43 @@ describe('Desktop presentation geometry in Chromium', () => {
         expect(geometry.dotContained).toBe(true)
         expect(geometry.root.left).toBeLessThan(geometry.child.left)
         expect(geometry.child.left - geometry.root.left).toBeGreaterThan(4)
+        expect(geometry.treeContent.longRootIcon.left).toBe(geometry.treeContent.rootIcon.left)
+        expect(geometry.treeContent.longRootName.left).toBe(geometry.treeContent.rootName.left)
         expect(geometry.history.scrollHeight).toBeGreaterThan(geometry.history.clientHeight)
         expect(geometry.composer.bottom).toBeLessThanOrEqual(geometry.surface.bottom + 1)
         expect(geometry.surface.scrollHeight).toBeLessThanOrEqual(geometry.surface.clientHeight + 1)
         expect(geometry.surface.scrollWidth).toBeLessThanOrEqual(geometry.surface.clientWidth + 1)
         expect(geometry.overflowX).toBeLessThanOrEqual(1)
         expect(geometry.status).toBe('Running')
-        expect(geometry.statusDot).toBe(true)
+        expect(geometry.statusSpinner).toBe(true)
+        expect(geometry.statusDot).toBe(false)
         expect(geometry.agent.left).toBeGreaterThanOrEqual(geometry.greeting.left)
         expect(geometry.agent.left).toBeLessThan(geometry.greeting.right + 80)
         expect(geometry.agentFontSize).toBe(geometry.greetingFontSize)
         expect(Math.abs(geometry.composer.bottom - geometry.surface.bottom)).toBeLessThanOrEqual(2)
+        expect(geometry.menu.width).toBeGreaterThanOrEqual(200)
+        expect(geometry.menu.labels.some(label => label?.includes('Plugins'))).toBe(true)
+        expect(geometry.menu.labels).toContain('Upload Files')
+        expect(geometry.menu.scrollWidth).toBeLessThanOrEqual(geometry.menu.clientWidth + 1)
+        expect(geometry.menu.borderRightWidth).toBe('0px')
+        expect(geometry.plusButton.background).not.toBe('rgba(0, 0, 0, 0)')
+        expect(geometry.submenu.width).toBeGreaterThanOrEqual(200)
+        expect(geometry.submenu.labels).toContain('Long integration plugin option')
+        expect(geometry.submenu.scrollWidth).toBeLessThanOrEqual(geometry.submenu.clientWidth + 1)
+        expect(geometry.submenu.borderRightWidth).toBe('0px')
+        expect(geometry.submenu.right).toBeLessThanOrEqual(width + 1)
+        expect(geometry.treeContent.rootIcon.left).toBe(geometry.treeContent.longRootIcon.left)
+        expect(geometry.titlebarToggleDisplay === 'none').toBe(width > 759)
+        const runningStatus = page.locator(
+          '.desktop-qa-status [role="status"][aria-label="Running"]'
+        )
+        await runningStatus.hover()
+        await expect
+          .poll(() => page.locator('[role="tooltip"]').first().textContent())
+          .toContain('Running')
+        await page.locator('.desktop-qa-submenu-probe').evaluate(element => {
+          ;(element as HTMLElement).style.display = 'none'
+        })
 
         const history = page.getByTestId('message-history')
         const initialScrollTop = await history.evaluate(element => element.scrollTop)
@@ -224,6 +297,92 @@ describe('Desktop presentation geometry in Chromium', () => {
           }))
         expect(drawerSurfaceStyle.background).toBe('rgba(0, 0, 0, 0)')
         expect(drawerSurfaceStyle.agentFontSize).toBe(drawerSurfaceStyle.greetingFontSize)
+
+        await page.locator('.chat-drawer .agent-title-selector-trigger--heading').click()
+        const agentMenu = page.locator('.agent-title-selector-menu')
+        await expect
+          .poll(() => agentMenu.evaluate(element => element.getBoundingClientRect().width > 0))
+          .toBe(true)
+        expect(
+          await agentMenu.evaluate(element => element.getBoundingClientRect().width)
+        ).toBeGreaterThanOrEqual(240)
+        const longAgentOption = agentMenu.getByRole('menuitem', {
+          name: 'A significantly longer agent name',
+          exact: true,
+        })
+        await expect
+          .poll(() =>
+            longAgentOption.evaluate(element => element.getBoundingClientRect().width > 0)
+          )
+          .toBe(true)
+        const agentLabelStarts = await agentMenu
+          .locator('.agent-title-selector-row-label')
+          .evaluateAll(elements => elements.map(element => element.getBoundingClientRect().left))
+        expect(new Set(agentLabelStarts).size).toBe(1)
+        await page.keyboard.press('Escape')
+
+        await switcher.click()
+        await page.getByRole('option', { name: 'Second conversation' }).click()
+        await expectSelectedConversation(page, 'two')
+        const modelSelector = page.locator('.chat-drawer .model-selector')
+        const modelTrigger = modelSelector.getByRole('combobox', { name: /Model —/ })
+        await modelTrigger.click()
+        const modelDropdown = page.locator('.ant-select-dropdown:not(.ant-select-dropdown-hidden)')
+        const modelOption = modelDropdown.getByText('Opus 4.8', { exact: true })
+        await expect
+          .poll(() => modelOption.evaluate(element => element.getBoundingClientRect().width > 0))
+          .toBe(true)
+        await modelOption.click()
+        await expect.poll(() => modelSelector.getAttribute('data-model')).toBe('claude-opus-4-8')
+        await expect
+          .poll(() => modelSelector.locator('.ant-select-content').textContent())
+          .toContain('Opus 4.8')
+
+        await page.getByRole('button', { name: 'Open environment selector' }).click()
+        const environmentButton = page.locator(
+          '#auth-runtime-dock-panel .runtime-config-option-button'
+        )
+        await expect
+          .poll(() =>
+            environmentButton.evaluate(element => element.getBoundingClientRect().width > 0)
+          )
+          .toBe(true)
+        const environmentAlignment = await environmentButton.evaluate(element => {
+          const button = element.getBoundingClientRect()
+          const text = element
+            .querySelector('.runtime-config-option-label')!
+            .getBoundingClientRect()
+          const style = getComputedStyle(element)
+          return {
+            buttonLeft: button.left,
+            textLeft: text.left,
+            justifyContent: style.justifyContent,
+          }
+        })
+        expect(environmentAlignment.textLeft).toBeGreaterThan(environmentAlignment.buttonLeft)
+        expect(environmentAlignment.justifyContent).toBe('flex-start')
+
+        await page.getByRole('button', { name: 'Empty notifications probe' }).click()
+        const notificationContent = page.locator('.notification-tray-content')
+        await expect
+          .poll(() =>
+            notificationContent.evaluate(element => element.getBoundingClientRect().width > 0)
+          )
+          .toBe(true)
+        const notificationSurface = await notificationContent.evaluate(element => {
+          const style = getComputedStyle(element)
+          return {
+            background: style.backgroundColor,
+            borderWidth: style.borderWidth,
+            boxShadow: style.boxShadow,
+          }
+        })
+        expect(notificationSurface.background).toBe('rgba(0, 0, 0, 0)')
+        expect(notificationSurface.borderWidth).toBe('0px')
+        expect(notificationSurface.boxShadow).toBe('none')
+        expect(
+          await notificationContent.evaluate(element => getComputedStyle(element).backgroundColor)
+        ).toBe('rgba(0, 0, 0, 0)')
       })
     }
   )
