@@ -1036,11 +1036,12 @@ export function ComposerPanel({ inline = false, agentSelector }: ComposerPanelPr
           <span className="composer-reference-toolbar">
             <span className="composer-reference-menu" ref={composerMenuRef}>
               <AntButton
+                className="composer-reference-trigger"
                 disabled={agentSending}
                 aria-label="Add context"
                 icon={<IconPlus />}
                 size="small"
-                type="text"
+                type="default"
                 aria-haspopup="menu"
                 aria-expanded={composerMenuOpen}
                 onClick={() => {
