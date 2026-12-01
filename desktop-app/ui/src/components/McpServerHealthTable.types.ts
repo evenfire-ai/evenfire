@@ -44,9 +44,9 @@ export interface McpServerHealthTableProps {
   alwaysExpanded?: boolean
   /**
    * Optional per-connector OAuth action data, keyed by mcp-server name. When
-   * provided, an Actions column renders; a row whose name maps to an entry gets
-   * an Authorize/Disconnect button. Absent (health-only usage) → no Actions
-   * column, identical to the prior two-column table.
+   * provided, a row whose name maps to an entry gets an Authorize/Disconnect
+   * button. The Actions column appears only when a displayed row maps to an
+   * action; health-only and all-unavailable results omit it.
    */
   connectorActions?: Map<string, McpServerConnectorAction>
   /** Fired when the Authorize button is clicked for a `requires_setup` connector. */

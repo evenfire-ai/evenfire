@@ -156,7 +156,6 @@ export function McpServerHealthTable({
   onAuthorize,
   onDisconnect,
 }: McpServerHealthTableProps) {
-  const showActions = connectorActions !== undefined
   const [expanded, setExpanded] = useState(defaultExpanded)
   const isExpanded = alwaysExpanded || expanded
 
@@ -168,6 +167,8 @@ export function McpServerHealthTable({
     }
     return mergeAgentHealth(agent, status, now ?? Date.now())
   }, [hostRef, mcpServerNames, status, now])
+
+  const showActions = table.rows.some(row => connectorActions?.has(row.name))
 
   const summary = useMemo(() => {
     let attention = 0

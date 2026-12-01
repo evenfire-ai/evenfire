@@ -149,6 +149,7 @@ describe('AgentWorkspace — Connectors tab OAuth actions', () => {
 
     renderTab()
 
+    expect(screen.getByRole('columnheader', { name: 'Actions' })).toBeTruthy()
     const clickup = healthRow('clickup')
     const authorizeBtn = within(clickup).getByRole('button', { name: 'Authorize' })
     fireEvent.click(authorizeBtn)
@@ -216,11 +217,29 @@ describe('AgentWorkspace — Connectors tab OAuth actions', () => {
 
     renderTab()
 
+    // OAuth rows keep the column present, while Secret-managed rows have no action.
+    expect(screen.getByRole('columnheader', { name: 'Actions' })).toBeTruthy()
     const filesystem = healthRow('filesystem')
     const actionButtons = within(filesystem)
       .queryAllByRole('button')
       .map(b => b.textContent?.trim())
       .filter(label => label === 'Authorize' || label === 'Disconnect')
     expect(actionButtons).toEqual([])
+  })
+
+  it('omits the Actions column when every displayed connector is unavailable for OAuth actions', () => {
+    connectorsMock.agents = [
+      {
+        ...CONNECTORS.agents[0]!,
+        connectors: [CONNECTORS.agents[0]!.connectors[2]!],
+      },
+    ]
+    mcpMock.selectedAgentMcpServers = [{ name: 'filesystem' }]
+
+    renderTab()
+
+    const table = screen.getByRole('table')
+    expect(within(table).queryByRole('columnheader', { name: 'Actions' })).toBeNull()
+    expect(within(healthRow('filesystem')).queryByRole('button')).toBeNull()
   })
 })
