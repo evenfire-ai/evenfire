@@ -47,6 +47,17 @@ function rejectBatch(
   res.status(status).json(body)
 }
 
+// The contract answers every envelope failure with 400 invalid_catalog_batch,
+// so body-parser's 413/415 keep that status and only the reason tells them
+// apart. Aborted or truncated reads are not JSON errors either.
+function bodyParserRejectionReason(err: { type?: string; status?: number }): string {
+  if (err.type === 'entity.too.large' || err.status === 413) return 'body_too_large'
+  if (err.type === 'encoding.unsupported') return 'unsupported_content_encoding'
+  if (err.type === 'charset.unsupported') return 'unsupported_charset'
+  if (err.type === 'entity.parse.failed') return 'invalid_json'
+  return 'unreadable_body'
+}
+
 /**
  * Session catalog ingest on the /mcp-host facade. The order is the
  * heartbeat's: the bounded body and its shape are checked before the RS256
@@ -76,10 +87,7 @@ export function createMcpHostSessionCatalogRoutes(deps: SessionCatalogIngestDeps
           next(err)
           return
         }
-        const reason =
-          typed.type === 'entity.too.large' || typed.status === 413
-            ? 'body_too_large'
-            : 'invalid_json'
+        const reason = bodyParserRejectionReason(typed)
         rejectBatch(req, res, 400, 'invalid_catalog_batch', buildInvalidBatchError({ reason }))
       })
     },

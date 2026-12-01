@@ -141,6 +141,36 @@ describe('createApp POST /api/v1/mcp-host/session-catalog/events body cap', () =
     }, 30_000)
   }
 
+  it('answers 400 with its own reason for a compressed body or an unsupported charset, before the JWT', async () => {
+    await withApp(async port => {
+      const url = `http://127.0.0.1:${port}/api/v1/mcp-host/session-catalog/events`
+      const body = paddedBatch(1_024)
+      const cases = [
+        [
+          { 'content-type': 'application/json', 'content-encoding': 'gzip' },
+          'unsupported_content_encoding',
+        ],
+        [{ 'content-type': 'application/json; charset=iso-8859-1' }, 'unsupported_charset'],
+      ] as const
+      for (const [headers, reason] of cases) {
+        const res = await fetch(url, { method: 'POST', headers, body })
+        expect(res.status).toBe(400)
+        expect(parseInvalidBatchError(await res.json())).toEqual({
+          ok: true,
+          error: 'invalid_catalog_batch',
+          reason,
+        })
+      }
+      // Witness: the same body with plain headers is read and reaches the JWT.
+      const plain = await fetch(url, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body,
+      })
+      expect(plain.status).toBe(401)
+    })
+  })
+
   it('answers 400 invalid_json for a malformed body, without echoing it', async () => {
     await withApp(async port => {
       const res = await fetch(`http://127.0.0.1:${port}/api/v1/mcp-host/session-catalog/events`, {
