@@ -250,6 +250,15 @@ const LOCAL_ONLY_IPV4_FIRST_OCTETS = new Set([0, 127])
 const LOCAL_ONLY_IPV6_HOSTNAMES = new Set(['[::1]', '[::]'])
 const IPV4_HOSTNAME_PATTERN = /^(\d{1,3})\.\d{1,3}\.\d{1,3}\.\d{1,3}$/
 const IPV4_MAPPED_HOSTNAME_PATTERN = /^\[::ffff:([0-9a-f]{1,4}):[0-9a-f]{1,4}\]$/
+// Loopback aliases that stock /etc/hosts files ship (Debian, RHEL, Docker images). They resolve to
+// the machine opening the link just like localhost, and a base copied from a container can carry one.
+const LOCAL_ONLY_HOSTS_FILE_ALIASES = new Set([
+  'localhost.localdomain',
+  'localhost6',
+  'localhost6.localdomain6',
+  'ip6-localhost',
+  'ip6-loopback',
+])
 
 // Kept apart from isLoopbackProfileUiOrigin on purpose. That set allows (the desktop trusts it), so
 // staying short fails closed there. A producer uses this one to deny, so it must be the wide set:
@@ -264,7 +273,9 @@ function isLocalOnlyProfileUiOrigin(raw) {
   const mapped = IPV4_MAPPED_HOSTNAME_PATTERN.exec(hostname)
   if (mapped) return LOCAL_ONLY_IPV4_FIRST_OCTETS.has(Number.parseInt(mapped[1], 16) >> 8)
   const name = hostname.endsWith('.') ? hostname.slice(0, -1) : hostname
-  return name === 'localhost' || name.endsWith('.localhost')
+  return (
+    name === 'localhost' || name.endsWith('.localhost') || LOCAL_ONLY_HOSTS_FILE_ALIASES.has(name)
+  )
 }
 
 function buildGfsResourceWebLink(profileUiBaseUrl, uri) {

@@ -762,6 +762,11 @@ test('local-only classification covers every address that reaches only the opene
     'http://[::FFFF:7f00:2]',
     'http://[::ffff:0.0.0.0]',
     '  https://localhost/\n',
+    'http://localhost.localdomain:3001',
+    'http://LOCALHOST6.',
+    'http://localhost6.localdomain6',
+    'http://ip6-localhost',
+    'http://ip6-loopback/',
   ]) {
     assert.equal(links.isLocalOnlyProfileUiOrigin(raw), true, JSON.stringify(raw))
   }
@@ -774,6 +779,11 @@ test('local-only classification covers every address that reaches only the opene
     'http://localhost.example.com',
     'http://notlocalhost',
     'http://localhostx',
+    'http://a.localhost.localdomain',
+    'http://localhost.localdomain.example.com',
+    'http://localhost6x',
+    'http://ip6-localnet',
+    'http://ip6-allnodes',
     'http://[::2]',
     'http://[::ffff:808:808]',
     'http://[::ffff:128.0.0.1]',
@@ -796,6 +806,15 @@ const octet = fc.integer({ min: 0, max: 255 })
 function ipv4Mapped(a, b, c, d) {
   return `[::ffff:${((a << 8) | b).toString(16)}:${((c << 8) | d).toString(16)}]`
 }
+
+// Written out here instead of imported so the model stays independent of the implementation.
+const HOSTS_FILE_LOOPBACK_ALIASES = [
+  'localhost.localdomain',
+  'localhost6',
+  'localhost6.localdomain6',
+  'ip6-localhost',
+  'ip6-loopback',
+]
 
 // Each generated host carries its expected class, decided by how it was built, so the model never
 // consults the implementation.
@@ -828,15 +847,25 @@ const classifiedHostArbitrary = fc.oneof(
   fc
     .tuple(
       fc.constantFrom('localhost', 'LOCALHOST'),
-      fc.constantFrom('x', '-a', '.example.com', '.localdomain')
+      fc.constantFrom('x', '-a', '.example.com', '.localdomain.example', '6x')
     )
     .map(([name, suffix]) => ({ host: `${name}${suffix}`, local: false })),
+  fc
+    .tuple(fc.constantFrom(...HOSTS_FILE_LOOPBACK_ALIASES), fc.boolean(), fc.constantFrom('', '.'))
+    .map(([alias, upper, dot]) => ({
+      host: (upper ? alias.toUpperCase() : alias) + dot,
+      local: true,
+    })),
   fc.constantFrom({ host: '[::1]', local: true }, { host: '[::]', local: true }),
   fc
     .array(fc.integer({ min: 0, max: 0xffff }), { minLength: 8, maxLength: 8 })
     .filter(groups => groups.some((group, index) => index < 5 && group !== 0))
     .map(groups => ({ host: `[${groups.map(g => g.toString(16)).join(':')}]`, local: false })),
-  fc.domain().map(host => ({ host, local: /(^|\.)localhost$/i.test(host) }))
+  fc.domain().map(host => ({
+    host,
+    local:
+      /(^|\.)localhost$/i.test(host) || HOSTS_FILE_LOOPBACK_ALIASES.includes(host.toLowerCase()),
+  }))
 )
 
 test('local-only classification matches a model built from how each host was made', () => {
