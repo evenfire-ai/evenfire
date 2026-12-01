@@ -132,7 +132,7 @@ const MANIFEST_WARNING_NO_VALUES =
 
 // Spec §6.3 step 6, verbatim: the how-to's fallback.
 function fallback(namespace: string, name: string): string {
-  return `kubectl -n ${namespace} patch host ${name} --type=json -p '[{"op":"replace","path":"/spec/approval/modeCeiling","value":"manual"}]'`
+  return `kubectl -n ${namespace} patch host ${name} --type=json -p '[{"op":"add","path":"/spec/approval/modeCeiling","value":"manual"}]'`
 }
 
 // New copy (Task 21c, for the owner's sign-off): a failure in the tab that ran

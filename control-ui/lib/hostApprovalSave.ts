@@ -742,6 +742,11 @@ function offSwitchFailed(
  * admin pastes it into a shell, so a name or namespace that is no Kubernetes
  * name (no Host can have one) stays a placeholder, as does a namespace nothing
  * gave. Exported for the tab, which shows it for a run that threw.
+ *
+ * The JSON Patch op is `add`, not `replace`: `replace` fails when the block
+ * has no `modeCeiling`, which the Host CRD does not default, while `add` sets
+ * it either way. Both fail when `spec.approval` is absent, so the command
+ * never creates the block.
  */
 export function offSwitchFallback(name: string, namespace: string | undefined): string {
   const ns =
@@ -749,5 +754,5 @@ export function offSwitchFallback(name: string, namespace: string | undefined): 
       ? namespace
       : NAMESPACE_PLACEHOLDER
   const host = KUBERNETES_NAME.test(name) ? name : NAME_PLACEHOLDER
-  return `kubectl -n ${ns} patch host ${host} --type=json -p '[{"op":"replace","path":"/spec/approval/modeCeiling","value":"manual"}]'`
+  return `kubectl -n ${ns} patch host ${host} --type=json -p '[{"op":"add","path":"/spec/approval/modeCeiling","value":"manual"}]'`
 }

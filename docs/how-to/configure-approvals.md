@@ -361,10 +361,11 @@ which changes only the ceiling:
 
 ```bash
 kubectl -n <namespace> patch host <name> --type=json \
-  -p '[{"op":"replace","path":"/spec/approval/modeCeiling","value":"manual"}]'
+  -p '[{"op":"add","path":"/spec/approval/modeCeiling","value":"manual"}]'
 ```
 
-The patch needs `spec.approval` to exist. On a Host without it the ceiling is
+The patch needs `spec.approval` to exist, and sets `modeCeiling` whether or not
+the block already has one. On a Host without `spec.approval` the ceiling is
 already Manual.
 
 **Known limit: a Host CRD rolled back.** After a rollback to a Host CRD without

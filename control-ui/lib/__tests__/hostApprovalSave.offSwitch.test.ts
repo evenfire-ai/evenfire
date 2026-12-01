@@ -58,7 +58,7 @@ const REQUEST_MS = 8_000
 const BUDGET_MS = 20_000
 
 // Spec §6.3 step 6, verbatim.
-const FALLBACK = `kubectl -n <namespace> patch host <name> --type=json -p '[{"op":"replace","path":"/spec/approval/modeCeiling","value":"manual"}]'`
+const FALLBACK = `kubectl -n <namespace> patch host <name> --type=json -p '[{"op":"add","path":"/spec/approval/modeCeiling","value":"manual"}]'`
 // Spec §6.4 step 13, verbatim: the per-tool save's outcome in T22.
 const MAYBE = 'The save may not have applied. Reload to check.'
 
