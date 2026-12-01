@@ -400,7 +400,8 @@ describe('git_read reads follow file_read guardrail rules', () => {
     expect(asked.approval).toMatchObject({
       tool_name: 'git_read',
       authorization_scope: 'exact_invocation',
-      description: 'Guardrail requires approval (unmatched_ask)',
+      description:
+        'Guardrail requires approval (unmatched_ask): file_read rules apply to the files this call reads',
     })
     const ran = await run({
       mode: 'allow_all',
@@ -427,7 +428,8 @@ describe('git_read reads follow file_read guardrail rules', () => {
     expect(asked.approval).toMatchObject({
       tool_name: 'git_read',
       authorization_scope: 'exact_invocation',
-      description: 'Guardrail requires approval (rule:ask-file-read)',
+      description:
+        'Guardrail requires approval (rule:ask-file-read): file_read rules apply to the files this call reads',
     })
     expect((await run({ mode: 'auto', call: STATUS, guardrails })).approval).toBeUndefined()
   })
