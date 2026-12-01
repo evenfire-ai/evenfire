@@ -179,14 +179,20 @@ async function signIn(page: Page): Promise<void> {
   await loginThroughUi(page, adminCredentials())
   expect((await authenticated).status(), 'Real UI login must succeed').toBe(200)
   await expect(page).not.toHaveURL(/\/login(?:\?|$)/)
-  await expect(page.getByRole('button', { name: 'Log out', exact: true })).toBeVisible()
+  await expect(
+    page.locator('.cu-sidebar__footer').getByRole('button', { name: 'Settings', exact: true })
+  ).toBeVisible()
 }
 
 async function signOut(page: Page): Promise<void> {
   const signedOut = page.waitForResponse(response =>
     isWrite(response, 'POST', '/api/v1/admin/auth/logout')
   )
-  await page.getByRole('button', { name: 'Log out', exact: true }).click()
+  await page
+    .locator('.cu-sidebar__footer')
+    .getByRole('button', { name: 'Settings', exact: true })
+    .click()
+  await page.getByRole('menuitem', { name: 'Logout', exact: true }).click()
   expect([200, 204]).toContain((await signedOut).status())
   // Logout keeps the current route as `?next=` so the next sign-in returns to it.
   await expect(page).toHaveURL(

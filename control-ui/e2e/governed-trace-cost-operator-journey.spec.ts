@@ -139,7 +139,7 @@ test.describe('route-only Traces access', () => {
         mainNavigation.getByRole('link', { name: 'Cost & Usage', exact: true })
       ).toBeVisible()
       await expect(
-        mainNavigation.getByRole('link', { name: 'Settings', exact: true })
+        page.locator('.cu-sidebar__footer').getByRole('button', { name: 'Settings', exact: true })
       ).toBeVisible()
     })
 
@@ -173,7 +173,11 @@ test.describe('governed trace infrastructure cost operator journey', () => {
     try {
       await test.step('operator logs in and reaches infrastructure tracing through its direct URL', async () => {
         await loginControlUi(page)
-        await page.getByRole('link', { name: 'Settings', exact: true }).click()
+        await page
+          .locator('.cu-sidebar__footer')
+          .getByRole('button', { name: 'Settings', exact: true })
+          .click()
+        await page.getByRole('menuitem', { name: 'Settings', exact: true }).click()
         await expect(page).toHaveURL(/\/settings$/)
         await page.getByText('Dark', { exact: true }).click()
         await expect(page.getByRole('radio', { name: /Dark/ })).toBeChecked()
@@ -192,7 +196,11 @@ test.describe('governed trace infrastructure cost operator journey', () => {
       })
 
       await test.step('operator switches to light mode through Settings and the chart remains usable', async () => {
-        await page.getByRole('link', { name: 'Settings', exact: true }).click()
+        await page
+          .locator('.cu-sidebar__footer')
+          .getByRole('button', { name: 'Settings', exact: true })
+          .click()
+        await page.getByRole('menuitem', { name: 'Settings', exact: true }).click()
         await expect(page).toHaveURL(/\/settings$/)
         await page.getByText('Light', { exact: true }).click()
         await expect(page.getByRole('radio', { name: /Light/ })).toBeChecked()
@@ -299,7 +307,11 @@ test.describe('tracing operations operator journey', () => {
         fullPage: true,
       })
 
-      await page.getByRole('link', { name: 'Settings', exact: true }).click()
+      await page
+        .locator('.cu-sidebar__footer')
+        .getByRole('button', { name: 'Settings', exact: true })
+        .click()
+      await page.getByRole('menuitem', { name: 'Settings', exact: true }).click()
       await page.getByText('Dark', { exact: true }).click()
       await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark')
       await page.goto(`${BASE_UI}/traces/operations`)
