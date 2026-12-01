@@ -65,7 +65,8 @@ export async function isCurrentExternalSession(claims: AuthClaims): Promise<bool
     [claims.userId]
   )
   const row = result.rows[0] as
-    { lifecycle_state?: unknown; lifecycle_version?: unknown } | undefined
+    | { lifecycle_state?: unknown; lifecycle_version?: unknown }
+    | undefined
   if (row?.lifecycle_state !== 'active') return false
   return Number(row.lifecycle_version) === authGeneration
 }
