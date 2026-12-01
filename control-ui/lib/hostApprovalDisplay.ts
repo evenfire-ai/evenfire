@@ -44,8 +44,8 @@ export type ApprovalTabState = {
   /**
    * Whether `token` is still the newest load this state started. A load
    * stays the newest after it lands, until another starts. The tab shows a
-   * failed load's error, and releases Save, only for the newest load: an
-   * older load's failure no longer says anything about what is shown.
+   * failed load's error, and releases Save, only for the newest load, which
+   * supersedes every older one.
    */
   isNewestLoad(token: ApprovalLoadToken): boolean
   /**

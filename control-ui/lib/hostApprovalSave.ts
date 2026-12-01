@@ -452,7 +452,7 @@ const NO_HOST_MESSAGE = 'Control API answered without a Host.'
 /**
  * - `saved`: the ceiling is Manual now, and this run wrote it, or may have.
  *   `stored` is the PUT's answer, or, after a PUT whose answer was lost or a
- *   5xx, the run's next read once it shows Manual (T4u).
+ *   5xx, the run's next read once it shows Manual.
  *   `manifestBefore` is set only when one of the run's own reads, before its
  *   write, showed a manifest managing `spec.approval`: the apiserver moves a
  *   field's ownership to the manager whose Update changed it, so the answer
