@@ -200,9 +200,10 @@ function asSentence(text: string): string {
 /** A failed switch that sent nothing that may have stored Manual. */
 const MANUAL_NOT_SAVED_TEXT = 'Manual was not saved.'
 /**
- * A failed switch after a PUT whose answer it never read (lost, timed out or a
- * server error): that write may have stored Manual, so the message does not
- * say it was not saved, and asks for a reload, which shows the stored ceiling.
+ * A failed switch that may have stored Manual: after a PUT whose answer was
+ * lost, timed out, a server error or a 2xx with no Host, or a run that threw,
+ * whose progress the tab cannot know. The message does not say Manual was not
+ * saved, and asks for a reload, which shows the stored ceiling.
  */
 const MANUAL_MAY_HAVE_SAVED_TEXT = 'Manual may have been saved. Reload to check.'
 

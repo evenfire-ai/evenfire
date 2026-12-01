@@ -44,7 +44,9 @@ export function approvalBlocksEqual(a: unknown, b: unknown): boolean {
  */
 export class ApprovalRequiresVersionError extends Error {
   constructor(name: string) {
-    super(`hosts/${name} spec.approval changes must carry the stored resourceVersion`)
+    super(
+      `hosts/${name}: a spec.approval that differs from the stored block must carry metadata.resourceVersion`
+    )
     this.name = 'ApprovalRequiresVersionError'
   }
 }
