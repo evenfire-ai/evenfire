@@ -331,14 +331,46 @@ describe('AppService active Profile origin pairing', () => {
     expect(shell.openExternal).toHaveBeenCalledWith(
       'http://127.0.0.1:3001/forgot-password?email=user%40example.test'
     )
-    expect(fetchSpy).toHaveBeenCalledWith(
-      'http://127.0.0.1:8091/api/v1/desktop/environment',
-      expect.objectContaining({ redirect: 'manual' })
-    )
+    expect(fetchSpy).not.toHaveBeenCalled()
     expect((await fs.readdir(storagePath)).sort()).toEqual(filesBefore)
     expect(harness.runtimeConfig.getDesktopRuntimeConfigState().activeOptionId).toBe(
       '__localhost__'
     )
+    fetchSpy.mockRestore()
+  })
+
+  it('keeps no-writer browser fallbacks paired when an explicit origin belongs to another deployment', async () => {
+    const remoteRest = 'https://api.remote.example.test'
+    const remoteProfile = 'https://profile.remote.example.test'
+    const harness = await createNativeCommitTestHarness({
+      configuredRest: remoteRest,
+      profileUiBaseUrl: remoteProfile,
+      restA: remoteRest,
+    })
+    const service = harness.service as LinkService & {
+      memberRegistrationServiceClient: { getInvitationProfile: ReturnType<typeof vi.fn> }
+    }
+    await useRealAppServiceLocation(service)
+    await service.selectRuntimeConfig('__localhost__')
+    service.memberRegistrationServiceClient.getInvitationProfile = vi
+      .fn()
+      .mockRejectedValue(new Error('invitation lookup unavailable'))
+    const { shell } = await import('electron')
+    const fetchSpy = vi.spyOn(globalThis, 'fetch')
+
+    await expect(service.openForgotPassword('user@example.test')).resolves.toMatchObject({
+      profileUiUrl: 'http://127.0.0.1:3001/forgot-password?email=user%40example.test',
+    })
+    await expect(service.openProfileSettings('user@example.test')).resolves.toMatchObject({
+      profileUiUrl: 'http://127.0.0.1:3001/settings/profile',
+    })
+    expect(service.memberRegistrationServiceClient.getInvitationProfile).toHaveBeenCalledOnce()
+    expect(shell.openExternal).toHaveBeenNthCalledWith(
+      1,
+      'http://127.0.0.1:3001/forgot-password?email=user%40example.test'
+    )
+    expect(shell.openExternal).toHaveBeenNthCalledWith(2, 'http://127.0.0.1:3001/settings/profile')
+    expect(fetchSpy).not.toHaveBeenCalled()
     fetchSpy.mockRestore()
   })
 

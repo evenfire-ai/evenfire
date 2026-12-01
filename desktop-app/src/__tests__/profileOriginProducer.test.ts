@@ -338,10 +338,12 @@ it.each(['different REST endpoint', 'invalid Profile origin'] as const)(
   15000
 )
 
-it('rejects an invalid origin for configured REST without a saved profile', async () => {
+it('uses the caller fallback without discovery for configured REST without a saved profile', async () => {
   directory = await fs.mkdtemp(path.join(os.tmpdir(), 'profile-origin-no-id-invalid-'))
   let rest = ''
+  let requests = 0
   server = http.createServer((_request, response) => {
+    requests += 1
     response.writeHead(200, { 'content-type': 'application/json' })
     response.end(
       JSON.stringify({
@@ -376,10 +378,11 @@ it('rejects an invalid origin for configured REST without a saved profile', asyn
     import('../config.js'),
   ])
   expect(runtime.getDesktopRuntimeConfigState().activeOptionId).toBeNull()
-  await expect(new AppService().openForgotPassword('user@example.test')).rejects.toThrow(
-    'Invalid Profile UI origin'
-  )
-  expect(openExternal).not.toHaveBeenCalled()
+  await expect(new AppService().openForgotPassword('user@example.test')).resolves.toMatchObject({
+    profileUiUrl: `${loopbackOrigin(3001)}/forgot-password?email=user%40example.test`,
+  })
+  expect(openExternal).toHaveBeenCalledOnce()
+  expect(requests).toBe(0)
 }, 15000)
 
 it.each(['{', '[]'])(
@@ -652,7 +655,7 @@ it.each(['forgot', 'password', 'social', 'app', 'gfs'] as const)(
   15000
 )
 
-it('uses a real upgraded REST origin without creating a saved profile', async () => {
+it('uses the caller fallback without querying the producer when no saved profile can persist an origin', async () => {
   directory = await fs.mkdtemp(path.join(os.tmpdir(), 'profile-origin-no-id-producer-'))
   const origin = loopbackOrigin(3217)
   let requests = 0
@@ -714,9 +717,11 @@ it('uses a real upgraded REST origin without creating a saved profile', async ()
   ])
   expect(runtime.getDesktopRuntimeConfigState().activeOptionId).toBeNull()
   const result = await new AppService().openForgotPassword('user@example.test')
-  expect(result.profileUiUrl).toBe(`${origin}/forgot-password?email=user%40example.test`)
+  expect(result.profileUiUrl).toBe(
+    `${loopbackOrigin(3001)}/forgot-password?email=user%40example.test`
+  )
   expect(openExternal).toHaveBeenCalledWith(result.profileUiUrl)
-  expect(requests).toBe(1)
+  expect(requests).toBe(0)
   expect(runtime.getDesktopRuntimeConfigState().activeOptionId).toBeNull()
   const storagePath = runtime.getDesktopRuntimeConfigState().storagePath
   await expect(fs.access(path.join(storagePath, 'index.json'))).rejects.toMatchObject({
