@@ -1252,8 +1252,11 @@ describe('Set to Manual now (spec §6.3)', () => {
     )
 
     it("a PUT answered by the proxy's 504, then a PUT answer that is not Manual: not saved", async () => {
-      // The answer is the Host as stored. No earlier PUT of the run can store
-      // Manual after it: each carried an older version.
+      // A 2xx answer that is not Manual is final for the run: a write that
+      // changed the object moved the version, so every earlier PUT meets a 409,
+      // and something that rewrote the ceiling would rewrite an earlier PUT the
+      // same way. Here both answers are injected and nothing applies, so the
+      // fake models neither case: the test pins the outcome the run reports.
       const fake = createFake({ modeCeiling: 'auto' })
       const firstPut = fake.hold({ method: 'PUT', path: FOO })
       const secondPut = fake.hold({ method: 'PUT', path: FOO, nth: 2 })

@@ -654,9 +654,11 @@ async function offSwitchAttempt(run: OffSwitchRun): Promise<OffSwitchOutcome | O
     // values. An older CRD prunes modeCeiling, and absent is Manual: stored.
     if (ceilingIsManual(approvalBlockOf(stored))) return { kind: 'saved', stored }
     // This answer is the Host as stored now, and it is not Manual. No earlier
-    // PUT of the run can store Manual after it: each carried the version of an
-    // older read, which this write has moved on. So Manual was not saved, even
-    // after a PUT whose answer was lost.
+    // PUT of the run can store Manual after it. If this write changed the
+    // stored object, it moved the version, so every earlier PUT now meets a
+    // 409. If it left the object as it was, something rewrites the ceiling the
+    // switch sends, and it would rewrite an earlier PUT's the same way. So
+    // Manual was not saved, even after a PUT whose answer was lost.
     return offSwitchFailed(run, notStoredMessage(['modeCeiling']), false)
   }
 
