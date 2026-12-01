@@ -3935,6 +3935,16 @@ describe('approval settings — property suite (spec §7 A4, A6)', () => {
         }
       )
       expect(totals.runs).toBeGreaterThan(0)
+      // Every property was checked at least once, so none passed vacuously.
+      // The fixed examples feed each one, so this holds with
+      // APPROVAL_MODEL_RUNS=0 too: a generator change cannot starve one.
+      const properties = [1, 2, 3, 4, 5, 6, 7, 8]
+        .map(n => `S${n}`)
+        .concat([1, 2, 3, 4, 5].map(n => `L${n}`))
+      expect(
+        properties.filter(property => (totals.stats.checks[property] ?? 0) < 1),
+        `properties never checked (checks ${JSON.stringify(totals.stats.checks)})`
+      ).toEqual([])
     },
     TEST_TIMEOUT_MS
   )
