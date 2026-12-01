@@ -213,9 +213,6 @@ vi.mock('../protocolLaunchArgs.js', async importOriginal => {
   const original = await importOriginal<typeof import('../protocolLaunchArgs.js')>()
   return { ...original, shouldRegisterOsProtocols: vi.fn(() => false) }
 })
-vi.mock('../sandboxUiProtocolWindowPolicy.js', () => ({
-  shouldAcceptSandboxUiProtocolLink: vi.fn(() => true),
-}))
 vi.mock('../sandboxUiSessionRefresh.js', () => ({ notifySandboxUiHostResumed: vi.fn() }))
 vi.mock('../shortcutRouter.js', () => ({ wireHostDesktopShortcutRouting: vi.fn() }))
 vi.mock('../systemIcon.js', () => ({

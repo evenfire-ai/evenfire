@@ -2789,8 +2789,6 @@ async function runModel(
       appProtocol: 'evenfire',
       focusMainWindow: () => undefined,
       getWindow: () => null,
-      handleSandboxUiDeepLink: () => false,
-      handleGfsResourceDeepLink: () => false,
       handleDesktopLoginLink: createDesktopLoginLinkHandler({
         accept: rawUrl => harness.service.acceptDesktopLoginLink(rawUrl),
         requestMainWindow: () => {
@@ -2799,11 +2797,8 @@ async function runModel(
       }),
       isRendererReady: () => true,
       logout: () => harness.service.logout(),
-      gfsResourceDeepLinkHost: 'gfs',
       requestMainWindow: () => undefined,
-      sandboxUiDeepLinkHost: 'sandbox-ui',
-      shouldAcceptSandboxUiProtocolLink: () => false,
-      shouldAcceptGfsResourceProtocolLink: () => false,
+      routes: {},
     })
     const model: Model = {
       env: 'A',

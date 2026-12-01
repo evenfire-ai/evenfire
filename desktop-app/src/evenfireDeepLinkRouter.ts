@@ -1,4 +1,10 @@
-import { DESKTOP_LOGIN_DEEP_LINK_HOST } from './browserSignInModel.js'
+import {
+  DESKTOP_ENVIRONMENT_DEEP_LINK_HOST,
+  DESKTOP_LOGIN_DEEP_LINK_HOST,
+  DESKTOP_SETUP_DEEP_LINK_HOST,
+  parseDesktopEnvironmentDeepLink,
+  parseDesktopSetupDeepLink,
+} from '@clerum/desktop-app-links'
 
 type RendererTarget = {
   isDestroyed: () => boolean
@@ -7,25 +13,26 @@ type RendererTarget = {
   }
 }
 
+/** Return values are ignored: each handler decides on its own whether the link has any effect. */
+export type EvenfireDeepLinkHandler = (rawUrl: string) => void
+
 type EvenfireDeepLinkRouterOptions<TWindow extends RendererTarget> = {
   appProtocol: string
   focusMainWindow: () => void
   getWindow: () => TWindow | null
-  handleSandboxUiDeepLink: (rawUrl: string) => boolean
-  handleGfsResourceDeepLink: (rawUrl: string) => boolean
   /**
-   * Main's `desktop-login` handler (D8). The router calls it synchronously and does nothing else
-   * with the link: no send, no focus, no queue, no log.
+   * Main's `desktop-login` handler (D8), a built-in route. The router calls it synchronously and
+   * does nothing else with the link: no send, no focus, no queue, no log.
    */
-  handleDesktopLoginLink: (rawUrl: string) => void
+  handleDesktopLoginLink: EvenfireDeepLinkHandler
   isRendererReady: () => boolean
   logout: () => Promise<unknown>
-  gfsResourceDeepLinkHost: string
   maxPendingUrls?: number
+  /** Receives only the lowercased host of the evicted link, never the link itself. */
+  onPendingUrlDropped?: (host: string) => void
   requestMainWindow: () => void
-  sandboxUiDeepLinkHost: string
-  shouldAcceptSandboxUiProtocolLink: (rawUrl: string) => boolean
-  shouldAcceptGfsResourceProtocolLink: (rawUrl: string) => boolean
+  /** Hosts resolved by the caller (e.g. `app`, `files`); keys are matched case-insensitively. */
+  routes: Readonly<Record<string, EvenfireDeepLinkHandler>>
 }
 
 export type EvenfireDeepLinkRouter = {
@@ -41,8 +48,6 @@ export function createEvenfireDeepLinkRouter<TWindow extends RendererTarget>(
 ): EvenfireDeepLinkRouter {
   const pendingEvenfireUrls: string[] = []
   const appProtocol = options.appProtocol.replace(/:$/, '').toLowerCase()
-  const sandboxUiDeepLinkHost = options.sandboxUiDeepLinkHost.toLowerCase()
-  const gfsResourceDeepLinkHost = options.gfsResourceDeepLinkHost.toLowerCase()
   const maxPendingUrls = options.maxPendingUrls ?? DEFAULT_MAX_PENDING_EVENFIRE_URLS
 
   const getReadyWindow = () => {
@@ -52,11 +57,10 @@ export function createEvenfireDeepLinkRouter<TWindow extends RendererTarget>(
   }
 
   /**
-   * The parsed link and its lower-cased host when `rawUrl` is an app-protocol URL; otherwise
-   * null. `handle` and `enqueuePending` both classify through it, so they agree on every host in
-   * any letter case.
+   * The lower-cased host when `rawUrl` is an app-protocol URL; otherwise null. `handle` and
+   * `enqueuePending` both classify through it, so they agree on every host in any letter case.
    */
-  const parseAppLink = (rawUrl: string): Readonly<{ parsed: URL; hostname: string }> | null => {
+  const appLinkHost = (rawUrl: string): string | null => {
     let parsed: URL
     try {
       parsed = new URL(rawUrl)
@@ -66,26 +70,43 @@ export function createEvenfireDeepLinkRouter<TWindow extends RendererTarget>(
       return null
     }
     if (parsed.protocol !== `${appProtocol}:`) return null
-    return { parsed, hostname: parsed.hostname.toLowerCase() }
+    return parsed.hostname.toLowerCase()
+  }
+
+  const reportDroppedPendingUrl = (dropped: string | undefined): void => {
+    if (!options.onPendingUrlDropped) return
+    let host = 'unknown'
+    try {
+      host = new URL(dropped ?? '').hostname.toLowerCase()
+    } catch {
+      // Startup argv is enqueued unvalidated, so the evicted entry may not be a URL at all.
+    }
+    try {
+      options.onPendingUrlDropped(host)
+    } catch {
+      // Reporting is best effort: a throwing reporter must not abort the startup enqueue loop
+      // or the second-instance handoff that called enqueuePending.
+    }
   }
 
   const enqueuePending = (rawUrl: string): void => {
     // A desktop-login link is never queued (D8, A3-31): it carries a code, and it would take the
     // slot of a queued setup link. The links main.ts queues are the ones the app was launched
     // with, and no attempt (kept in memory only) can be waiting for those.
-    if (parseAppLink(rawUrl)?.hostname === DESKTOP_LOGIN_DEEP_LINK_HOST) return
+    // So it is never evicted either, and `onPendingUrlDropped` never sees one.
+    if (appLinkHost(rawUrl) === DESKTOP_LOGIN_DEEP_LINK_HOST) return
     if (pendingEvenfireUrls.includes(rawUrl)) return
     pendingEvenfireUrls.push(rawUrl)
     if (pendingEvenfireUrls.length > maxPendingUrls) {
-      pendingEvenfireUrls.shift()
+      const dropped = pendingEvenfireUrls.shift()
+      reportDroppedPendingUrl(dropped)
     }
   }
 
-  const sendDesktopEnvironmentSetup = (parsed: URL, rawUrl: string): void => {
-    const externalRestApiBaseUrl = parsed.searchParams.get('externalRestApiBaseUrl') || ''
-    const appName =
-      parsed.searchParams.get('tenantName') || parsed.searchParams.get('appName') || ''
-    if (!externalRestApiBaseUrl) return
+  const sendDesktopEnvironmentSetup = (rawUrl: string): void => {
+    const target = parseDesktopEnvironmentDeepLink(rawUrl)
+    if (!target) return
+    const { externalRestApiBaseUrl, appName } = target
 
     const window = getReadyWindow()
     if (window) {
@@ -101,10 +122,10 @@ export function createEvenfireDeepLinkRouter<TWindow extends RendererTarget>(
     options.requestMainWindow()
   }
 
-  const sendDesktopSetupToken = (parsed: URL, rawUrl: string): void => {
-    const email = parsed.searchParams.get('email') || ''
-    const authorizationToken = parsed.searchParams.get('authorizationToken') || ''
-    if (!email || !authorizationToken) return
+  const sendDesktopSetupToken = (rawUrl: string): void => {
+    const target = parseDesktopSetupDeepLink(rawUrl)
+    if (!target) return
+    const { email, authorizationToken } = target
 
     const window = getReadyWindow()
     if (window) {
@@ -117,46 +138,37 @@ export function createEvenfireDeepLinkRouter<TWindow extends RendererTarget>(
     options.requestMainWindow()
   }
 
+  const logout = (): void => {
+    void options.logout().finally(() => {
+      const window = options.getWindow()
+      if (!window || window.isDestroyed()) return
+      options.focusMainWindow()
+      window.webContents.send('auth:externalLogout')
+    })
+  }
+
+  // A Map, not an object lookup: a host such as `__proto__` must resolve to "no route" instead of
+  // an inherited Object.prototype member, which would throw and abort the caller's forEach.
+  const routes = new Map<string, EvenfireDeepLinkHandler>()
+  const addRoute = (host: string, handler: EvenfireDeepLinkHandler): void => {
+    const key = host.toLowerCase()
+    if (routes.has(key)) {
+      throw new Error(`Duplicate evenfire deep-link route for host "${key}"`)
+    }
+    routes.set(key, handler)
+  }
+  addRoute('logout', logout)
+  addRoute(DESKTOP_ENVIRONMENT_DEEP_LINK_HOST, sendDesktopEnvironmentSetup)
+  addRoute(DESKTOP_SETUP_DEEP_LINK_HOST, sendDesktopSetupToken)
+  addRoute(DESKTOP_LOGIN_DEEP_LINK_HOST, options.handleDesktopLoginLink)
+  for (const [host, handler] of Object.entries(options.routes)) {
+    addRoute(host, handler)
+  }
+
   const handle = (rawUrl: string): void => {
-    const appLink = parseAppLink(rawUrl)
-    if (appLink === null) return
-    const { parsed, hostname } = appLink
-
-    if (hostname === DESKTOP_LOGIN_DEEP_LINK_HOST) {
-      options.handleDesktopLoginLink(rawUrl)
-      return
-    }
-
-    if (hostname === sandboxUiDeepLinkHost) {
-      if (!options.shouldAcceptSandboxUiProtocolLink(rawUrl)) return
-      options.handleSandboxUiDeepLink(rawUrl)
-      return
-    }
-
-    if (hostname === gfsResourceDeepLinkHost) {
-      if (!options.shouldAcceptGfsResourceProtocolLink(rawUrl)) return
-      options.handleGfsResourceDeepLink(rawUrl)
-      return
-    }
-
-    if (hostname === 'logout') {
-      void options.logout().finally(() => {
-        const window = options.getWindow()
-        if (!window || window.isDestroyed()) return
-        options.focusMainWindow()
-        window.webContents.send('auth:externalLogout')
-      })
-      return
-    }
-
-    if (hostname === 'desktop-environment') {
-      sendDesktopEnvironmentSetup(parsed, rawUrl)
-      return
-    }
-
-    if (hostname === 'desktop-setup') {
-      sendDesktopSetupToken(parsed, rawUrl)
-    }
+    const host = appLinkHost(rawUrl)
+    if (host === null) return
+    routes.get(host)?.(rawUrl)
   }
 
   const drainPending = (): void => {

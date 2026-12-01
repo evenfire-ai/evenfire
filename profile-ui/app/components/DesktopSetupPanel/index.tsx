@@ -1,10 +1,11 @@
 'use client'
 
 import { useState } from 'react'
+import { buildDesktopSetupDeepLink } from '@clerum/desktop-app-links'
 import { useAuth } from '@components/AuthContext'
 import { Button } from '@components/Button'
 import { ProfileApiError, createDesktopAuthorization, isSilentApiError } from '@lib/api'
-import { buildDesktopSetupLink, navigateToDesktopApp } from '@lib/desktopAppLinks'
+import { navigateToDesktopApp } from '@lib/desktopAppLinks'
 import type { DesktopSetupState } from './types'
 
 const AUTHORIZE_COPY = 'Authorize Evenfire Desktop to finish setting up with this account.'
@@ -27,7 +28,7 @@ export function DesktopSetupPanel() {
     setState('pending')
     try {
       const { authorizationToken } = await createDesktopAuthorization()
-      navigateToDesktopApp(buildDesktopSetupLink(email, authorizationToken))
+      navigateToDesktopApp(buildDesktopSetupDeepLink({ email, authorizationToken }))
       setState('opened')
     } catch (error) {
       // Not logged and not shown: the error can carry the edge's body. An expired session (a

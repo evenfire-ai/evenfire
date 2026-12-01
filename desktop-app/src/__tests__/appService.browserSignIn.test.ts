@@ -2049,8 +2049,6 @@ describe('browser sign-in link acceptance, redeem and install', () => {
         appProtocol: 'evenfire',
         focusMainWindow: () => undefined,
         getWindow: () => null,
-        handleSandboxUiDeepLink: () => false,
-        handleGfsResourceDeepLink: () => false,
         handleDesktopLoginLink: createDesktopLoginLinkHandler({
           accept: rawUrl => {
             const result = service.acceptDesktopLoginLink(rawUrl)
@@ -2061,11 +2059,8 @@ describe('browser sign-in link acceptance, redeem and install', () => {
         }),
         isRendererReady: () => true,
         logout: () => service.logout(),
-        gfsResourceDeepLinkHost: 'files',
         requestMainWindow: routerWindowRequests,
-        sandboxUiDeepLinkHost: 'app',
-        shouldAcceptSandboxUiProtocolLink: () => false,
-        shouldAcceptGfsResourceProtocolLink: () => false,
+        routes: {},
       })
       const link = codeLink(state, envs.A.restBaseUrl)
       const variantLink = variant(link)
