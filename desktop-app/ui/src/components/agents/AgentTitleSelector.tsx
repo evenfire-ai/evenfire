@@ -193,6 +193,7 @@ export function AgentTitleSelector({
             }}
           >
             <Card
+              className="agent-title-selector-menu"
               size="small"
               styles={{
                 body: {
@@ -206,8 +207,14 @@ export function AgentTitleSelector({
                   options.map(option => {
                     const selected = option.id === selectedId
                     return (
-                      <Flex key={option.id} align="center" gap="small">
+                      <Flex
+                        key={option.id}
+                        align="center"
+                        gap="small"
+                        className="agent-title-selector-row"
+                      >
                         <Button
+                          className="agent-title-selector-row-name"
                           block
                           type="text"
                           htmlType="button"
@@ -219,10 +226,13 @@ export function AgentTitleSelector({
                             if (!selected) onSelectAgent(option.id)
                           }}
                         >
-                          {option.label}
+                          <span className="agent-title-selector-row-label" title={option.label}>
+                            {option.label}
+                          </span>
                         </Button>
                         <Button
                           ref={getSubmenuAnchorRef(option.id)}
+                          className="agent-title-selector-row-dots"
                           type="text"
                           htmlType="button"
                           role="menuitem"
@@ -263,6 +273,7 @@ export function AgentTitleSelector({
               }}
             >
               <Card
+                className="agent-title-selector-submenu"
                 size="small"
                 styles={{
                   body: {
