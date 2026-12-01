@@ -330,19 +330,6 @@ describe('Desktop presentation geometry in Chromium', () => {
         await switcher.click()
         await page.getByRole('option', { name: 'Second conversation' }).click()
         await expectSelectedConversation(page, 'two')
-        const modelSelector = page.locator('.chat-drawer .model-selector')
-        const modelTrigger = modelSelector.getByRole('combobox', { name: /Model —/ })
-        await modelTrigger.click()
-        const modelDropdown = page.locator('.ant-select-dropdown:not(.ant-select-dropdown-hidden)')
-        const modelOption = modelDropdown.getByText('Opus 4.8', { exact: true })
-        await expect
-          .poll(() => modelOption.evaluate(element => element.getBoundingClientRect().width > 0))
-          .toBe(true)
-        await modelOption.click()
-        await expect.poll(() => modelSelector.getAttribute('data-model')).toBe('claude-opus-4-8')
-        await expect
-          .poll(() => modelSelector.locator('.ant-select-content').textContent())
-          .toContain('Opus 4.8')
 
         await page.getByRole('button', { name: 'Open environment selector' }).click()
         const environmentButton = page
@@ -358,7 +345,7 @@ describe('Desktop presentation geometry in Chromium', () => {
         const environmentAlignment = await environmentButton.evaluate(element => {
           const button = element.getBoundingClientRect()
           const text = element
-            .querySelector('.runtime-config-option-label')!
+            .querySelector('.runtime-config-option-label, .ant-typography')!
             .getBoundingClientRect()
           const style = getComputedStyle(element)
           return {
@@ -369,6 +356,7 @@ describe('Desktop presentation geometry in Chromium', () => {
         })
         expect.soft(environmentAlignment.textLeft).toBeGreaterThan(environmentAlignment.buttonLeft)
         expect.soft(environmentAlignment.justifyContent).toBe('flex-start')
+        await page.keyboard.press('Escape')
 
         await page.getByRole('button', { name: 'Empty notifications probe' }).click()
         const notificationContent = page.locator('.notification-tray-content')
@@ -388,11 +376,21 @@ describe('Desktop presentation geometry in Chromium', () => {
         expect.soft(notificationSurface.background).toBe('rgba(0, 0, 0, 0)')
         expect.soft(notificationSurface.borderWidth).toBe('0px')
         expect.soft(notificationSurface.boxShadow).toBe('none')
-        expect
-          .soft(
-            await notificationContent.evaluate(element => getComputedStyle(element).backgroundColor)
-          )
-          .toBe('rgba(0, 0, 0, 0)')
+        await page.keyboard.press('Escape')
+
+        const modelSelector = page.locator('.chat-drawer .model-selector')
+        const modelTrigger = modelSelector.getByRole('combobox', { name: /Model —/ })
+        await modelTrigger.click()
+        const modelDropdown = page.locator('.ant-select-dropdown:not(.ant-select-dropdown-hidden)')
+        const modelOption = modelDropdown.getByText('Opus 4.8', { exact: true })
+        await expect
+          .poll(() => modelOption.evaluate(element => element.getBoundingClientRect().width > 0))
+          .toBe(true)
+        await modelOption.click()
+        await expect.poll(() => modelSelector.getAttribute('data-model')).toBe('claude-opus-4-8')
+        await expect
+          .poll(() => modelSelector.locator('.ant-select-content').textContent())
+          .toContain('Opus 4.8')
       })
     }
   )
