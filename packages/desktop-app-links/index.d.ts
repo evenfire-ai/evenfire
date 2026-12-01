@@ -72,7 +72,8 @@ export function normalizeProfileUiOrigin(raw: unknown): string | null
  * `true` only when `raw` normalizes to a Profile UI origin whose host is `localhost`, `127.0.0.1`
  * or `[::1]` (after normalization, so `http://127.1` counts). Other local addresses such as
  * `127.0.0.2` or `*.localhost` do not. It classifies only: whether a loopback origin may be
- * published is the consumer's decision.
+ * published is the consumer's decision. `false` also when `raw` does not normalize, so call
+ * `normalizeProfileUiOrigin` first and reject `null` before reading `false` as "not loopback".
  */
 export function isLoopbackProfileUiOrigin(raw: unknown): boolean
 /**
@@ -80,7 +81,8 @@ export function isLoopbackProfileUiOrigin(raw: unknown): boolean
  * link: `localhost`, `*.localhost` (with or without a trailing dot), the stock `/etc/hosts` loopback
  * aliases (`localhost.localdomain`, `localhost6`, `localhost6.localdomain6`, `ip6-localhost`,
  * `ip6-loopback`), `127.0.0.0/8`, `0.0.0.0/8`, `[::1]`, `[::]`, and IPv4-mapped IPv6 in those ranges. A superset of `isLoopbackProfileUiOrigin`
- * meant for producers that refuse to emit such a base; `false` for anything that does not normalize.
+ * meant for producers that refuse to emit such a base; `false` for anything that does not normalize,
+ * so call `normalizeProfileUiOrigin` first and reject `null` before reading `false` as "not local".
  */
 export function isLocalOnlyProfileUiOrigin(raw: unknown): boolean
 /** Throws the same errors as `buildGfsResourceWebLink` when the base or the URI is invalid. */
