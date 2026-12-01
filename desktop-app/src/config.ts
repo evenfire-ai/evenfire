@@ -280,7 +280,31 @@ function hasExplicitProfileUiBaseUrl(): boolean {
 
 const configuredProfileUiRestBaseUrl = process.env.EXTERNAL_REST_API_BASE_URL?.trim() || null
 
-function runtimeConfigDirectoryPath(): string {
+/**
+ * Whether the active REST endpoint is on this machine, by the same host set the links package uses
+ * for Profile UI origins. `false` for anything that does not canonicalize.
+ */
+export function isLoopbackDesktopRestEndpoint(externalRestApiBaseUrl: string): boolean {
+  try {
+    return isLoopbackProfileUiOrigin(
+      new URL(canonicalizeDesktopRestEndpoint(externalRestApiBaseUrl)).origin
+    )
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Side files kept next to the runtime profiles must stay in memory in two modes. The onboarding
+ * preview starts cold on every launch. An explicit config file shows only its own profile, so
+ * pruning by the visible profiles would delete entries that belong to the normal profiles sharing
+ * the same userData.
+ */
+export function runtimeConfigSideFilesAreMemoryOnly(): boolean {
+  return ONBOARDING_PREVIEW || Boolean(explicitRuntimeConfigPath())
+}
+
+export function runtimeConfigDirectoryPath(): string {
   const explicit = explicitRuntimeConfigPath()
   if (explicit) return path.dirname(explicit)
 

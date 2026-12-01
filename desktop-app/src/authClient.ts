@@ -326,6 +326,30 @@ export class AuthClient {
     return requestJson<DesktopEnvironmentDiscovery>('GET', url('/api/v1/desktop/environment'))
   }
 
+  /**
+   * Reads `/desktop/environment` from an explicit REST base instead of the active one, so a caller
+   * can attribute the answer to the REST it asked. Redirects are refused, because the body must come
+   * from that REST. The timeout signal also bounds reading the body: a server that sends headers and
+   * then stalls cannot hold the request past it.
+   */
+  async getDesktopEnvironmentAt(
+    restBaseUrl: string,
+    options: { timeoutMs: number }
+  ): Promise<DesktopEnvironmentDiscovery> {
+    const signal = AbortSignal.timeout(options.timeoutMs)
+    const response = await fetch(`${restBaseUrl.replace(/\/+$/, '')}/api/v1/desktop/environment`, {
+      method: 'GET',
+      headers: { accept: 'application/json' },
+      redirect: 'error',
+      signal,
+    })
+    const raw = await response.text()
+    if (!response.ok) {
+      throw new ApiError(`desktop environment returned ${response.status}`, response.status, '')
+    }
+    return JSON.parse(raw) as DesktopEnvironmentDiscovery
+  }
+
   async getDesktopReleasePolicy(token: string): Promise<DesktopReleasePolicy> {
     return requestJson<DesktopReleasePolicy>('GET', url('/api/v1/desktop/release'), { token })
   }
