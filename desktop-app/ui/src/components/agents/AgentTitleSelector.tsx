@@ -85,6 +85,7 @@ export function AgentTitleSelector({
     flyoutRef: submenuRef,
     open: open && openAgent !== null,
     placement: 'right-of',
+    gap: token.paddingLG,
     // The submenu anchor (a row's dots button) lives inside the menu, which is
     // portaled to document.body — so it can't reach `.chat-drawer` via
     // `closest`. Resolve the drawer bounds from the trigger, which stays in the
