@@ -6658,7 +6658,7 @@ export class AppService {
       this.assertSessionGeneration(captured.sessionGeneration)
       this.assertAuthEnvironmentBinding(captured.environmentBinding)
       this.assertProfileOriginBinding(captured.originBinding)
-      const { buildGfsResourceWebLink } = await import('./gfsDeepLinks.js')
+      const { buildGfsResourceWebLink } = await import('@clerum/desktop-app-links')
       const url = buildGfsResourceWebLink(profileUiBaseUrl, captured.canonicalUri)
       if (writeClipboard) await writeClipboard(url)
       return { url }

@@ -283,7 +283,7 @@ it.each(['app', 'gfs'] as const)(
         return { recipeNs: 'sandbox-recipes', recipeName: 'task-board', path: '/tasks/42' }
       })
     } else {
-      const gfs = await import('../gfsDeepLinks.js')
+      const gfs = await import('@clerum/desktop-app-links')
       const normalize = gfs.normalizeGfsResourceUri
       vi.spyOn(gfs, 'normalizeGfsResourceUri').mockImplementation(uri => {
         enqueueSave()
