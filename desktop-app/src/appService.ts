@@ -2506,7 +2506,7 @@ export class AppService {
     binding = captureProfileOriginBinding(),
     forBrowser = false
   ): Promise<string | undefined> {
-    this.assertProfileOriginBinding(binding, forBrowser, forBrowser)
+    this.assertProfileOriginBinding(binding, forBrowser, true)
     if (!binding.profileId) return undefined
     if (binding.profileUiBaseUrl !== undefined) {
       return validateProfileUiOrigin(binding.profileUiBaseUrl, binding.restBaseUrl)
@@ -2520,11 +2520,11 @@ export class AppService {
         OPTIONAL_DESKTOP_ENVIRONMENT_DISCOVERY_TIMEOUT_MS
       )
     } catch {
-      this.assertProfileOriginBinding(binding, forBrowser, forBrowser)
+      this.assertProfileOriginBinding(binding, forBrowser, true)
       // Link discovery is optional; the caller's approved fallback handles unavailable results.
       return undefined
     }
-    this.assertProfileOriginBinding(binding, forBrowser, forBrowser)
+    this.assertProfileOriginBinding(binding, forBrowser, true)
     if (!discovery || typeof discovery !== 'object' || Array.isArray(discovery)) return undefined
     if (!Object.prototype.hasOwnProperty.call(discovery, 'profileUiBaseUrl')) return undefined
     if (!sameDesktopRestEndpoint(discovery.externalRestApiBaseUrl, binding.restBaseUrl)) {
@@ -2538,7 +2538,7 @@ export class AppService {
       return undefined
     }
     const resolvedOrigin = await this.withNativeAuthEnvironmentCommit(async () => {
-      this.assertProfileOriginBinding(binding, forBrowser, forBrowser)
+      this.assertProfileOriginBinding(binding, forBrowser, true)
       const currentBinding = captureProfileOriginBinding()
       const cachedProfile = getDesktopRuntimeConfigState().options.find(
         option => option.id === currentBinding.profileId
@@ -2554,7 +2554,7 @@ export class AppService {
       if (outcome.profileUiBaseUrl === null) throw new Error('Invalid Profile UI origin')
       return outcome.profileUiBaseUrl
     })
-    this.assertProfileOriginBinding(binding, forBrowser, forBrowser)
+    this.assertProfileOriginBinding(binding, forBrowser, true)
     return resolvedOrigin
   }
 
