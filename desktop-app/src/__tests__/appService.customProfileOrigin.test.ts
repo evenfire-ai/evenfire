@@ -209,8 +209,8 @@ describe('AppService configured custom Profile origin', () => {
     })
   })
 
-  it('fails safely when an older remote server omits the Profile UI origin', async () => {
-    const rest = 'https://api-legacy.example.test'
+  it('uses the established api.* to profile.* fallback when an older server omits the origin', async () => {
+    const rest = 'https://api.legacy.example.test'
     const harness = await createNativeCommitTestHarness({
       configuredRest: rest,
       restA: rest,
@@ -230,10 +230,8 @@ describe('AppService configured custom Profile origin', () => {
         responseUrl: `${rest}/api/v1/desktop/environment`,
       })
 
-    await expect(service.createSandboxUiDeepLink()).rejects.toThrow(
-      'Cannot resolve a shareable Profile UI link for the active desktop deployment'
-    )
-    expect(discovery).toHaveBeenCalledOnce()
+    await expectShareLinksAt(service, 'https://profile.legacy.example.test')
+    expect(discovery).toHaveBeenCalledTimes(2)
     expect(JSON.parse(await fsp.readFile(option.configPath, 'utf8'))).not.toHaveProperty(
       'profileUiBaseUrl'
     )
