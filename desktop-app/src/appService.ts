@@ -2413,11 +2413,10 @@ export class AppService {
       ) {
         throw new Error('stale_invitation_environment')
       }
-      const profileUiBaseUrl = validateProfileUiOrigin(
-        activation.profileUiBaseUrl,
-        config.externalRestApiBaseUrl
+      const profileUiUrl = new URL(
+        '/desktop-setup',
+        `${activation.profileUiBaseUrl.replace(/\/+$/, '')}/`
       )
-      const profileUiUrl = new URL('/desktop-setup', `${profileUiBaseUrl.replace(/\/+$/, '')}/`)
       profileUiUrl.searchParams.set('email', activation.email)
       const dispatch = await prepareExternalDataUrl(profileUiUrl.toString())
       let launch: Promise<void> | undefined
