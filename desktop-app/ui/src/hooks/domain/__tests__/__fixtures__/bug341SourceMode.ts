@@ -46,26 +46,33 @@ export function resolveBug341SourceLines(
   if (stateLines.length !== 2) {
     throw new Error('BUG341_STATE_LINES must contain exactly two line numbers')
   }
-  const enqueueStart = source.indexOf('const enqueueLatestPublication = useCallback(')
   const settleStart = source.indexOf('window.asyncSettled = true')
-  if (enqueueStart < 0 || settleStart < 0) {
-    throw new Error('Missing BUG-341 publication instrumentation scope')
+  const settleOverride = environment.BUG341_SETTLE_LINE
+  const catalogOverride = environment.BUG341_CATALOG_LINE
+  const settleLine =
+    settleOverride === undefined
+      ? (() => {
+          if (settleStart < 0) throw new Error('Missing BUG-341 settlement source anchor')
+          return lineOf(
+            'setLatestChatSessionsLoading(false)',
+            settleStart - 200,
+            Math.min(source.length, settleStart + 300)
+          )
+        })()
+      : readLine('BUG341_SETTLE_LINE', 1)
+  let catalogLine: number
+  if (catalogOverride !== undefined) {
+    catalogLine = readLine('BUG341_CATALOG_LINE', 1)
+  } else {
+    const enqueueStart = source.indexOf('const enqueueLatestPublication = useCallback(')
+    if (enqueueStart < 0) throw new Error('Missing BUG-341 enqueue callback source anchor')
+    const enqueueEnd = source.indexOf('  const cleanupLatestAcknowledgment', enqueueStart)
+    if (enqueueEnd < 0) throw new Error('Missing BUG-341 enqueue callback boundary')
+    catalogLine = lineOf('setLatestChatState(previous => {', enqueueStart, enqueueEnd)
   }
-  const enqueueEnd = source.indexOf('  const cleanupLatestAcknowledgment', enqueueStart)
-  if (enqueueEnd < 0) throw new Error('Missing BUG-341 enqueue callback boundary')
   return {
     state: [stateLines[0]!, stateLines[1]!],
-    settle: readLine(
-      'BUG341_SETTLE_LINE',
-      lineOf(
-        'setLatestChatSessionsLoading(false)',
-        settleStart - 200,
-        Math.min(source.length, settleStart + 300)
-      )
-    ),
-    catalog: readLine(
-      'BUG341_CATALOG_LINE',
-      lineOf('setLatestChatState(previous => {', enqueueStart, enqueueEnd)
-    ),
+    settle: settleLine,
+    catalog: catalogLine,
   }
 }
