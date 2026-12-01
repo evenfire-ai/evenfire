@@ -1,3 +1,4 @@
+// merge-queue probe a (throwaway)
 export interface BridgeConfig {
   command: string;
   args: string[];
