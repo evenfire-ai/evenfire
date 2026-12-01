@@ -487,6 +487,143 @@ it('preserves an existing unread row when its clear reply follows a hidden termi
   }
 })
 
+it('keeps a publication window stale after Host authority advances while a terminal mark is pending', async () => {
+  const bridge = installMockClerum()
+  const X = 'agent-x'
+  const Y = 'agent-y'
+  const chatId = 'chat-a'
+  const laterChatId = 'chat-b'
+  const catalogReply = deferred<{ items: never[] }>()
+  const markReply = deferred<void>()
+  const defaultMark = bridge.chat.markUnreadTerminal.getMockImplementation()
+  bridge.rpc.listSessions.mockImplementation(() => catalogReply.promise)
+  bridge.rpc.invokeHostMessage.mockResolvedValue({ taskId: 'fixture-completion' })
+  await bridge.chat.create(X, chatId)
+  await bridge.chat.create(X, laterChatId)
+  await bridge.chat.create(Y, chatId)
+  await bridge.chat.markUnreadTerminal(X, chatId)
+  await bridge.chat.markUnreadTerminal(Y, chatId)
+  bridge.chat.markUnreadTerminal.mockImplementation((agent, id) => {
+    if (agent !== X || id !== chatId) return defaultMark!(agent, id)
+    return markReply.promise.then(() => defaultMark!(agent, id))
+  })
+  bridge.chat.markUnreadTerminal.mockClear()
+
+  const controller = renderController({ selectedAgent: X, agentNames: [X, Y] })
+  const app = renderLatestAcknowledgmentApp(
+    () => controller.result.current,
+    X,
+    read => {
+      sidebar.current = read
+    },
+    props
+  )
+  try {
+    await waitFor(() => expect(controller.result.current.latestChatSessions).toHaveLength(3))
+    await waitFor(() => expect(bridge.rpc.listSessions).toHaveBeenCalled())
+    await app.open(X, chatId)
+    await act(async () => {
+      await controller.result.current.handleSendAgentMessage('fixture request')
+    })
+    await waitFor(() => expect(bridge.hasProgressHandler('fixture-completion')).toBe(true))
+    await app.open(X, laterChatId)
+    await act(async () => {
+      bridge.emitTaskProgress('fixture-completion', terminal)
+    })
+    await waitFor(() => expect(bridge.chat.markUnreadTerminal).toHaveBeenCalledWith(X, chatId))
+
+    const epochBeforeHold = controller.hostAuthority.getEpoch(X)
+    controller.hostAuthority.hold(X, 'uncertain')
+    const epochAfterHold = controller.hostAuthority.getEpoch(X)
+    expect(epochAfterHold).toBeGreaterThan(epochBeforeHold)
+    markReply.resolve()
+    await waitFor(async () => {
+      expect(
+        (await bridge.readIndex(X)).chats.find(chat => chat.id === chatId)?.unreadTerminal
+      ).toBe(true)
+    })
+    expect(controller.hostAuthority.getEpoch(X)).toBe(epochAfterHold)
+    catalogReply.resolve({ items: [] })
+    await waitFor(() => expect(controller.result.current.latestChatSessionsLoading).toBe(false))
+    sidebar.current = () => ({ ...controller.result.current, selectedAgent: X })
+    app.nav.rerender(<SidebarNav {...props} onSelect={vi.fn()} />)
+    expect(
+      controller.result.current.latestChatSessions.some(
+        row => row.agentRef === X && row.id === chatId
+      )
+    ).toBe(false)
+    expect(app.hasUnreadBadge(Y, chatId)).toBe(true)
+  } finally {
+    catalogReply.resolve({ items: [] })
+    markReply.resolve()
+    app.nav.unmount()
+    controller.unmount()
+  }
+})
+
+it('does not recreate a deleted Latest row when an earlier clear acknowledgment settles', async () => {
+  const bridge = installMockClerum()
+  const X = 'agent-x'
+  const Y = 'agent-y'
+  const chatId = 'chat-a'
+  const targetClear = deferred<void>()
+  const defaultClear = bridge.chat.clearUnreadTerminal.getMockImplementation()
+  bridge.chat.clearUnreadTerminal.mockImplementation((agent, id) => {
+    if (agent !== X || id !== chatId) return defaultClear!(agent, id)
+    return Promise.all([defaultClear!(agent, id), targetClear.promise]).then(() => undefined)
+  })
+  await bridge.chat.create(X, chatId)
+  await bridge.chat.create(Y, chatId)
+  await bridge.chat.markUnreadTerminal(X, chatId)
+  await bridge.chat.markUnreadTerminal(Y, chatId)
+
+  const controller = renderController({ selectedAgent: X, agentNames: [X, Y] })
+  const app = renderLatestAcknowledgmentApp(
+    () => controller.result.current,
+    X,
+    read => {
+      sidebar.current = read
+    },
+    props
+  )
+  try {
+    await waitFor(() => expect(controller.result.current.latestChatSessions).toHaveLength(2))
+    await app.open(X, chatId)
+    await waitFor(() => expect(bridge.chat.clearUnreadTerminal).toHaveBeenCalledWith(X, chatId))
+
+    const deletion = await controller.result.current.captureChatDeleteFence(X)
+    await expect(
+      controller.result.current.handleDeleteChatForAgent(X, chatId, deletion)
+    ).resolves.toBe('deleted')
+    await waitFor(async () => {
+      expect((await bridge.readIndex(X)).chats.some(chat => chat.id === chatId)).toBe(false)
+    })
+    targetClear.resolve()
+    await waitFor(() =>
+      expect(
+        controller.result.current.latestChatSessions.some(
+          row => row.agentRef === X && row.id === chatId
+        )
+      ).toBe(false)
+    )
+    sidebar.current = () => ({ ...controller.result.current, selectedAgent: X })
+    app.nav.rerender(<SidebarNav {...props} onSelect={vi.fn()} />)
+    expect(
+      app.nav.container.querySelector(
+        '[data-testid="latest-session-row"][data-agent-ref="agent-x"][data-chat-id="chat-a"]'
+      )
+    ).toBeNull()
+    expect(app.hasUnreadBadge(Y, chatId)).toBe(true)
+    expect((await bridge.readIndex(Y)).chats.find(chat => chat.id === chatId)?.unreadTerminal).toBe(
+      true
+    )
+  } finally {
+    targetClear.resolve()
+    app.nav.unmount()
+    controller.unmount()
+  }
+})
+
 it('preserves a same-key mark while the clear projection is suspended before its layout commit', async () => {
   const bridge = installMockClerum()
   const X = 'agent-x'

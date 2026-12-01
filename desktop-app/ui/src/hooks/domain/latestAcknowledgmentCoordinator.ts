@@ -196,9 +196,8 @@ export function useLatestAcknowledgmentCoordinator({
     (window: LatestPublicationWindow, agentRef: string, chatId?: string) =>
       latestWindowIsCurrent(window) &&
       getHostAuthorityEpoch(agentRef) === window.hostEpochByAgent.get(agentRef) &&
-      !isHostAccessBlocked(agentRef) &&
       (chatId === undefined || !deletedChatIdsByAgentRef.current.get(agentRef)?.has(chatId)),
-    [getHostAuthorityEpoch, isHostAccessBlocked, latestWindowIsCurrent]
+    [getHostAuthorityEpoch, latestWindowIsCurrent]
   )
 
   const reserveLatestPublicationPosition = useCallback((window: LatestPublicationWindow) => {
@@ -329,8 +328,7 @@ export function useLatestAcknowledgmentCoordinator({
       currentAuthorityScopeRef.current === acknowledgment.ownerScope &&
       authorityScopeGenerationRef.current === acknowledgment.ownerGeneration &&
       getHostAuthorityEpoch(acknowledgment.agentRef) === acknowledgment.hostEpoch &&
-      !isHostAccessBlocked(acknowledgment.agentRef) &&
-      !deletedChatIdsByAgentRef.current.get(acknowledgment.agentRef)?.has(acknowledgment.chatId),
+      !isHostAccessBlocked(acknowledgment.agentRef),
     [getHostAuthorityEpoch, isHostAccessBlocked]
   )
 
