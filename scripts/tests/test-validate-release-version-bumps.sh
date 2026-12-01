@@ -562,8 +562,8 @@ if depth="$(RUBYOPT=--disable=gems ruby -ryaml -e '
   pin = steps.index { |s| s["run"] == own_test }
   node = steps.index { |s| s["uses"].to_s.start_with?("actions/setup-node@") }
   abort("setup-node must come before both steps") unless node && node < gate && node < pin
-  wanted = "(github.event_name == \x27pull_request\x27 && github.base_ref == \x27dev\x27) || " \
-    "(github.event_name == \x27merge_group\x27 && github.event.merge_group.base_ref == \x27refs/heads/dev\x27)"
+  wanted = "(github.event_name == \x27pull_request\x27 && github.base_ref == \x27test/merge-queue-probe\x27) || " \
+    "(github.event_name == \x27merge_group\x27 && github.event.merge_group.base_ref == \x27refs/heads/test/merge-queue-probe\x27)"
   [gate, pin, node].each { |i| abort("step #{i} runs on: #{steps[i]["if"]}") unless steps[i]["if"] == wanted }
   # Exactly these keys: continue-on-error, shell, env or working-directory could soften them.
   [gate, pin].each { |i| abort("step #{i} has other keys: #{steps[i].keys}") unless steps[i].keys.sort == %w[if name run] }
