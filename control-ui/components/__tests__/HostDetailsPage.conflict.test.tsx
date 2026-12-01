@@ -271,6 +271,9 @@ describe('HostDetailsPage AP-6 save conflict handling', () => {
   // Each older save, given a form-load read with no resourceVersion (M4). The
   // fake control-api never produces one, so this file's mocked api does; the
   // real failed-first-load path is in HostDetailsPage.olderSaves.test.tsx.
+  // Overview and Model have that real path. The guardrails save has none (with
+  // no Host read there is no hook to remove), so its case is guard hardening:
+  // it only checks the guard against this hand-written read.
   const NO_VERSION_SAVES = [
     {
       kind: 'Overview',
@@ -315,26 +318,38 @@ describe('HostDetailsPage AP-6 save conflict handling', () => {
       },
       savedText: null,
       stillOpen: null,
+      guardHardening: true,
     },
   ]
 
-  it.each(NO_VERSION_SAVES)(
-    'a $kind save does not PUT and asks to reload when the form-load read carried no resourceVersion',
-    async ({ press, savedText, stillOpen }) => {
-      await press()
+  async function refusedWithoutPut({
+    press,
+    savedText,
+    stillOpen,
+  }: (typeof NO_VERSION_SAVES)[number]): Promise<void> {
+    await press()
 
-      // The refusal is the save's own: it ran, and it sent nothing.
-      expect(await screen.findByText('Reload the page to save')).toBeInTheDocument()
-      expect(
-        (api.apiSend as unknown as ReturnType<typeof vi.fn>).mock.calls.some(
-          args => args[0] === 'PUT' && args[1] === '/api/v1/admin/hosts/foo'
-        ),
-        'a Host PUT was sent'
-      ).toBe(false)
-      if (savedText) expect(screen.queryByText(savedText)).not.toBeInTheDocument()
-      // The form stays open so the operator's draft is kept.
-      if (stillOpen) expect(stillOpen()).toBeInTheDocument()
-    }
+    // The refusal is the save's own: it ran, and it sent nothing.
+    expect(await screen.findByText('Reload the page to save')).toBeInTheDocument()
+    expect(
+      (api.apiSend as unknown as ReturnType<typeof vi.fn>).mock.calls.some(
+        args => args[0] === 'PUT' && args[1] === '/api/v1/admin/hosts/foo'
+      ),
+      'a Host PUT was sent'
+    ).toBe(false)
+    if (savedText) expect(screen.queryByText(savedText)).not.toBeInTheDocument()
+    // The form stays open so the operator's draft is kept.
+    if (stillOpen) expect(stillOpen()).toBeInTheDocument()
+  }
+
+  it.each(NO_VERSION_SAVES.filter(save => !('guardHardening' in save)))(
+    'a $kind save does not PUT and asks to reload when the form-load read carried no resourceVersion',
+    refusedWithoutPut
+  )
+
+  it.each(NO_VERSION_SAVES.filter(save => 'guardHardening' in save))(
+    'guard hardening: a $kind save does not PUT and asks to reload when the form-load read carried no resourceVersion',
+    refusedWithoutPut
   )
 
   it('renders the both-causes conflict banner on 409, keeps the edit form open, and shows no success toast', async () => {
