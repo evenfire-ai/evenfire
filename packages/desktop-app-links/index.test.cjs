@@ -751,8 +751,9 @@ test('profile-ui loopback classification follows the normalized origin', () => {
   }
 })
 
-// The fixed table above pins the host set; this property only pins that classifying the raw base
-// and classifying its normalized origin always agree, so callers may pass either.
+// Classifying the raw base and its normalized origin always agree, so callers may pass either, and
+// anything normalization rejects is never loopback. The host set itself is pinned by the fixed
+// table above and by the model property further down.
 test('profile-ui loopback classification is stable under normalization', () => {
   fc.assert(
     fc.property(anyBaseArbitrary, base => {
@@ -1043,6 +1044,98 @@ test('local-only classification matches a model built from how each host was mad
       }
     ),
     { numRuns: 20000 }
+  )
+})
+
+// The desktop's allow set, narrower than local-only on purpose: exactly `localhost`, 127.0.0.1 and
+// `::1`, however they are spelled. `localhost.`, subdomains, the rest of 127/8, `0.0.0.0`, `::` and
+// IPv4-mapped loopback are all outside it.
+function loopbackModel(identity) {
+  if (identity.kind === 'ipv4') return identity.octets.join('.') === '127.0.0.1'
+  if (identity.kind === 'ipv6') return identity.groups.join(':') === '0:0:0:0:0:0:0:1'
+  return identity.name.toLowerCase() === 'localhost' && !identity.trailingDot
+}
+
+const nearLoopbackIdentityArbitrary = fc.oneof(
+  fc
+    .constantFrom(
+      [127, 0, 0, 1],
+      [127, 0, 0, 1],
+      [127, 0, 0, 1],
+      [0, 0, 0, 0],
+      [127, 0, 0, 0],
+      [127, 0, 0, 2],
+      [127, 1, 0, 1],
+      [126, 0, 0, 1],
+      [128, 0, 0, 1],
+      [1, 0, 0, 127]
+    )
+    .map(octets => ({ kind: 'ipv4', octets })),
+  fc
+    .constantFrom(
+      [0, 0, 0, 0, 0, 0, 0, 1],
+      [0, 0, 0, 0, 0, 0, 0, 1],
+      [0, 0, 0, 0, 0, 0, 0, 1],
+      [0, 0, 0, 0, 0, 0, 0, 0],
+      [0, 0, 0, 0, 0, 0, 0, 2],
+      [0, 0, 0, 0, 0, 0, 1, 1],
+      [0, 0, 0, 0, 0, 0xffff, 0x7f00, 1],
+      [0, 0, 0, 0, 0, 0, 0x7f00, 1],
+      [1, 0, 0, 0, 0, 0, 0, 1],
+      [0, 0, 0, 0, 0, 0, 0x100, 0]
+    )
+    .map(groups => ({ kind: 'ipv6', groups })),
+  fc
+    .tuple(
+      fc.constantFrom(
+        'localhost',
+        'localhost',
+        'localhost',
+        'a.localhost',
+        'localhost6',
+        'localhost.localdomain',
+        'ip6-localhost',
+        'localhostx',
+        'xlocalhost',
+        'profile.example.com'
+      ),
+      fc.boolean()
+    )
+    .map(([name, trailingDot]) => ({ kind: 'name', name, trailingDot }))
+)
+
+// Base suffixes and userinfo decide structural acceptance, which the model states on its own.
+const ACCEPTED_BASE_SUFFIXES = ['', '/', '/?', '/#']
+const REJECTED_BASE_SUFFIXES = ['/x', '//', '/?q=1', '/#f']
+
+test('loopback classification matches a model of the desktop allow set', () => {
+  fc.assert(
+    fc.property(
+      fc
+        .oneof(
+          { weight: 3, arbitrary: nearLoopbackIdentityArbitrary },
+          { weight: 1, arbitrary: hostIdentityArbitrary }
+        )
+        .chain(identity => spellIdentity(identity).map(host => ({ identity, host }))),
+      fc.constantFrom('http', 'https', 'HTTP'),
+      fc.constantFrom('', '', '', 'user@', 'user:secret@'),
+      fc.constantFrom('', ':3001', ':80', ':443'),
+      fc.constantFrom(
+        ...ACCEPTED_BASE_SUFFIXES,
+        ...ACCEPTED_BASE_SUFFIXES,
+        ...REJECTED_BASE_SUFFIXES
+      ),
+      ({ identity, host }, scheme, userinfo, port, suffix) => {
+        const raw = `${scheme}://${userinfo}${host}${port}${suffix}`
+        const structurallyValid = userinfo === '' && ACCEPTED_BASE_SUFFIXES.includes(suffix)
+        const expected = structurallyValid && loopbackModel(identity)
+        assert.equal(links.isLoopbackProfileUiOrigin(raw), expected, raw)
+        const origin = links.normalizeProfileUiOrigin(raw)
+        assert.equal(origin !== null, structurallyValid, raw)
+        if (origin !== null) assert.equal(links.isLoopbackProfileUiOrigin(origin), expected, raw)
+      }
+    ),
+    { numRuns: 10000 }
   )
 })
 
