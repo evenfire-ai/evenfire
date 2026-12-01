@@ -697,10 +697,20 @@ export const HeaderActions = React.memo(function HeaderActions({
 
   const notificationTrayContent = (
     <Card
+      className={showNotificationTrayEmpty ? 'notification-tray-content' : undefined}
       aria-hidden={!notificationTrayVisible}
       aria-label={notificationTrayVisible ? 'Notifications and approvals' : undefined}
       role={notificationTrayVisible ? 'dialog' : undefined}
       size="small"
+      variant={showNotificationTrayEmpty ? 'borderless' : 'outlined'}
+      styles={
+        showNotificationTrayEmpty
+          ? {
+              root: { background: 'transparent', boxShadow: 'none' },
+              body: { background: 'transparent' },
+            }
+          : undefined
+      }
     >
       <Flex vertical gap="middle">
         {pendingApprovalsCount > 0 && (
