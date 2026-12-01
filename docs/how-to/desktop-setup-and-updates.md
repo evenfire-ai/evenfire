@@ -59,6 +59,10 @@ different endpoints. Discovery uses its existing fallback behavior when the
 origin is absent. Successful saves for the same REST endpoint and trusted RPC
 enrichment retain the existing origin behavior.
 
+When discovery finds a usable Profile UI origin, Desktop persists it in the
+selected environment's existing runtime-config JSON file, including when that
+file is selected through an explicit development-config path.
+
 ## Setup paths
 
 Three ways to add an environment; all of them end with the same saved
