@@ -32,14 +32,14 @@ afterEach(async () => {
 })
 const uri = 'gfs://main/0123456789abcdef0123456789abcdef'
 it.each(['forgot', 'password', 'social', 'app', 'gfs'] as const)(
-  'preserves upgraded paired override precedence for %s',
+  'prefers and saves the selected REST origin over its configured fallback for %s',
   async kind => {
     dir = await fs.mkdtemp(path.join(os.tmpdir(), 'origin-legacy-'))
     const file = path.join(dir, 'runtime.json'),
       rest = 'https://api.a.example.test',
       rpc = 'https://rpc.a.example.test',
       explicit = 'https://override.example.test',
-      derived = 'https://override.example.test'
+      authority = 'https://authoritative.example.test'
     await fs.writeFile(
       file,
       JSON.stringify({ externalRestApiBaseUrl: rest, rpcProxyBaseUrl: rpc, appName: 'A' })
@@ -87,18 +87,18 @@ it.each(['forgot', 'password', 'social', 'app', 'gfs'] as const)(
         responseUrl: `${rest}/api/v1/desktop/environment`,
         rpcProxyBaseUrl: rpc,
         appName: 'A',
-        profileUiBaseUrl: 'https://authoritative.example.test',
+        profileUiBaseUrl: authority,
       }),
     }
     expect(cfg.getDesktopRuntimeConfigState().activeOptionId).toBe('custom-file')
     if (kind === 'forgot') {
       const r = await service.openForgotPassword('User@example.test')
-      expect(r.profileUiUrl).toBe(`${explicit}/forgot-password?email=user%40example.test`)
+      expect(r.profileUiUrl).toBe(`${authority}/forgot-password?email=user%40example.test`)
       expect(openExternal).toHaveBeenCalledWith(r.profileUiUrl)
     }
     if (kind === 'password') {
       const r = await service.openProfileSettings('user@example.test', { action: 'password' })
-      expect(r.profileUiUrl).toBe(`${explicit}/settings/profile?action=password`)
+      expect(r.profileUiUrl).toBe(`${authority}/settings/profile?action=password`)
       expect(openExternal).toHaveBeenCalledWith(r.profileUiUrl)
     }
     if (kind === 'social') {
@@ -106,17 +106,22 @@ it.each(['forgot', 'password', 'social', 'app', 'gfs'] as const)(
         section: 'social',
         network: 'slack',
       })
-      expect(r.profileUiUrl).toBe(`${explicit}/channels/slack`)
+      expect(r.profileUiUrl).toBe(`${authority}/channels/slack`)
       expect(openExternal).toHaveBeenCalledWith(r.profileUiUrl)
     }
     if (kind === 'app')
       await expect(service.createSandboxUiDeepLink()).resolves.toEqual({
-        url: `${derived}/open/apps/sandbox-recipes/task-board?path=%2Ftasks%2F42`,
+        url: `${authority}/open/apps/sandbox-recipes/task-board?path=%2Ftasks%2F42`,
       })
     if (kind === 'gfs')
       await expect(service.createGfsResourceDeepLink(uri)).resolves.toEqual({
-        url: `${derived}/open/files?uri=${encodeURIComponent(uri)}`,
+        url: `${authority}/open/files?uri=${encodeURIComponent(uri)}`,
       })
+    expect(service.authClient.getDesktopEnvironmentForEndpoint).toHaveBeenCalledExactlyOnceWith(
+      rest
+    )
+    const savedProfile = JSON.parse(await fs.readFile(file, 'utf8'))
+    expect(savedProfile.profileUiBaseUrl).toBe(authority)
   },
   15000
 )

@@ -65,6 +65,7 @@ const rest = 'https://api.p.example.test',
   qRest = 'https://api.q.example.test',
   origin = 'https://profile-unique.example.test',
   nextOrigin = 'https://profile-next.example.test',
+  configuredFallbackOrigin = 'https://profile-configured.example.test',
   uri = 'gfs://main/0123456789abcdef0123456789abcdef'
 let producerResponses: { r1: unknown; r2: unknown; legacy: unknown }
 
@@ -284,7 +285,7 @@ async function assertFailedSaveReference(
     expectedOrigin
   )
   expect(Object.hasOwn(binding, 'profileUiBaseUrl'), `${stage}: cached origin ownership`).toBe(
-    false
+    expectedOrigin
   )
   if (checkIndex && r.indexFile && m.indexBytesAfterFailure) {
     expect(await fs.readFile(r.indexFile, 'utf8'), `${stage}: index bytes`).toBe(
@@ -359,7 +360,7 @@ class Start implements fc.AsyncCommand<Model, Real> {
         () => 'rejected-before-request'
       ),
     ])
-    expect(first).toBe('request-started')
+    expect(first).toBe(m.mode === 'configured' ? 'settled-before-request' : 'request-started')
   }
   toString() {
     return `start-${this.kind}-origin-get`
@@ -466,9 +467,10 @@ class Settle implements fc.AsyncCommand<Model, Real> {
         expect(result.error).toHaveProperty('message', 'Profile UI deployment changed')
     } else {
       expect(result.ok).toBe(true)
+      const profileOrigin = m.mode === 'configured' ? configuredFallbackOrigin : origin
       const expected =
         m.kind === 'forgot'
-          ? `${origin}/forgot-password?email=user%40example.test`
+          ? `${profileOrigin}/forgot-password?email=user%40example.test`
           : m.kind === 'app'
             ? `${origin}/open/apps/sandbox-recipes/task-board?path=%2Ftasks%2F42`
             : `${origin}/open/files?uri=${encodeURIComponent(uri)}`
@@ -476,6 +478,7 @@ class Settle implements fc.AsyncCommand<Model, Real> {
       if (m.kind === 'forgot') expect(r.shell).toHaveBeenCalledWith(expected)
     }
     if (m.mode === 'configured') {
+      expect(r.get).not.toHaveBeenCalled()
       expect(r.cfg.getDesktopRuntimeConfigState().activeOptionId).toBeNull()
       await expect(fs.access(r.forbiddenIndex!)).rejects.toMatchObject({ code: 'ENOENT' })
     } else if (!m.live) await expect(fs.access(r.pFile)).rejects.toMatchObject({ code: 'ENOENT' })
@@ -515,11 +518,17 @@ class RebindRpc implements fc.AsyncCommand<Model, Real> {
     )
   }
   async run(m: Model, r: Real) {
+    // The RPC change commits first. Its URL-only follow-up sees a producer
+    // response without an origin, so neither held action gains precedence.
+    const requestsBeforeSave = r.get.mock.calls.length
+    r.get.mockResolvedValueOnce(producerResponses.legacy)
     await r.service.saveRuntimeConfig({
       externalRestApiBaseUrl: rest,
       rpcProxyBaseUrl: 'https://rpc.next.example.test',
       appName: 'P',
     })
+    expect(r.get).toHaveBeenCalledTimes(requestsBeforeSave + 1)
+    expect(JSON.parse(await fs.readFile(r.pFile, 'utf8'))).not.toHaveProperty('profileUiBaseUrl')
     m.rebound = true
     r.enableR2()
   }
@@ -745,18 +754,16 @@ class ResolveR1OriginAfterFailure implements fc.AsyncCommand<Model, Real> {
     expect(r.requestPaths()).toEqual(['/api/v1/desktop/environment'])
     const originBinding = r.cfg.captureProfileOriginBinding()
     expect(originBinding.profileId).toBe(r.pId)
-    expect(Object.hasOwn(originBinding, 'profileUiBaseUrl'), 'N30 cached origin ownership').toBe(
-      false
-    )
+    expect(originBinding).toHaveProperty('profileUiBaseUrl', origin)
     expect(r.service.sessionGeneration).toBe(m.generation)
     const disk = JSON.parse(await fs.readFile(r.pFile, 'utf8'))
     const indexBytes = await fs.readFile(r.indexFile!, 'utf8')
     const index = JSON.parse(indexBytes)
     expect(disk.rpcProxyBaseUrl).toBe(rpc)
-    m.originPersistedAfterDiscovery = m.cachedRecordRestRpc === m.diskRestRpc
-    expect(Object.prototype.hasOwnProperty.call(disk, 'profileUiBaseUrl')).toBe(
-      m.originPersistedAfterDiscovery
-    )
+    // The active binding still matches the pre-failure file, even though the
+    // cached option already carries the attempted RPC replacement.
+    m.originPersistedAfterDiscovery = true
+    expect(disk).toHaveProperty('profileUiBaseUrl', origin)
     expect(index.activeProfileId).toBe(r.pId)
     expect(indexBytes).toBe(m.indexBytesAfterFailure)
     expect(r.get).toHaveBeenCalledTimes(1)
@@ -786,8 +793,8 @@ class RetryIndexedRpcSave implements fc.AsyncCommand<Model, Real> {
     })
     const disk = JSON.parse(await fs.readFile(r.pFile, 'utf8'))
     expect(disk.rpcProxyBaseUrl).toBe('https://rpc-r2.example.test')
-    expect(disk).not.toHaveProperty('profileUiBaseUrl')
-    expect(m.originPersistedAfterDiscovery).toBe(false)
+    expect(disk).toHaveProperty('profileUiBaseUrl', origin)
+    expect(m.originPersistedAfterDiscovery).toBe(true)
     const state = r.cfg.getDesktopRuntimeConfigState()
     const index = JSON.parse(await fs.readFile(r.indexFile!, 'utf8'))
     expect(state.activeOptionId).toBe(r.pId)
@@ -909,6 +916,7 @@ async function fixture(mode: Model['mode'], scheduler: fc.Scheduler): Promise<Re
       if (mode === 'configured') {
         process.env.EXTERNAL_REST_API_BASE_URL = rest
         process.env.RPC_PROXY_BASE_URL = rpc
+        process.env.PROFILE_UI_BASE_URL = configuredFallbackOrigin
       }
     }
     vi.resetModules()
@@ -1208,7 +1216,7 @@ it.each(['R1-first', 'R2-first'] as const)(
           await fc.asyncModelRun(() => ({ model, real }), commands)
           expect(model.phase).toBe('done')
           expect(model.secondDone).toBe(true)
-          expect(real.get).toHaveBeenCalledTimes(2)
+          expect(real.get).toHaveBeenCalledTimes(3)
         } finally {
           real.releaseOld()
           real.releaseNew()

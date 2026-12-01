@@ -379,8 +379,9 @@ describe('AppService configured custom Profile origin', () => {
     await expectShareLinksAt(service, 'https://profile.customer.example.test:9444')
   })
 
-  it('honors an explicit api.dev/profile.prod pair and isolates other active deployments', async () => {
+  it('uses an explicit pair as fallback and isolates discovery for each active deployment', async () => {
     const devRest = 'https://api.dev.evenfire.test'
+    const discoveredProfile = 'https://profile.discovered.evenfire.test'
     const explicitProfile = 'https://profile.prod.evenfire.test'
     const otherRest = 'https://api.other.evenfire.test'
     const harness = await createNativeCommitTestHarness({
@@ -396,15 +397,14 @@ describe('AppService configured custom Profile origin', () => {
       .mockResolvedValue({
         externalRestApiBaseUrl: devRest,
         rpcProxyBaseUrl: 'https://rpc.dev.evenfire.test',
-        profileUiBaseUrl: 'https://profile.discovered.evenfire.test',
+        profileUiBaseUrl: discoveredProfile,
         appName: 'Development',
         responseUrl: `${devRest}/api/v1/desktop/environment`,
       })
 
-    // This valid but hostname-inconsistent operator pair is authoritative when its REST
-    // binding matches the active deployment. Hostname naming is not deployment proof.
-    await expectShareLinksAt(service, explicitProfile)
-    expect(discovery).not.toHaveBeenCalled()
+    // The selected server outranks an exact operator fallback pair.
+    await expectShareLinksAt(service, discoveredProfile)
+    expect(discovery).toHaveBeenCalledExactlyOnceWith(devRest)
     expect(harness.runtimeConfig.getActiveDeploymentProfileUiBaseUrl()).toBe(explicitProfile)
 
     await service.selectRuntimeConfig(harness.optionB.id)
@@ -426,7 +426,8 @@ describe('AppService configured custom Profile origin', () => {
     expect(service.me).toBeNull()
     service.sessionToken = 'synthetic-session-dev-pair-restored'
     service.me = { id: 'user-1', email: 'user@example.test' }
-    await expectShareLinksAt(service, explicitProfile)
+    await expectShareLinksAt(service, discoveredProfile)
+    expect(discovery).toHaveBeenCalledOnce()
   })
 
   it('never guesses a host for a nonmatching REST host and restores the configured pair', async () => {

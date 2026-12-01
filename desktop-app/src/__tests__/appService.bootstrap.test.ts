@@ -100,6 +100,7 @@ describe('AppService invitation configuration lookup', () => {
         externalRestApiBaseUrl: 'https://api.example.com.',
         rpcProxyBaseUrl: 'https://rpc.example.com',
         appName: 'Evenfire',
+        profileUiBaseUrl: 'https://profile.example.com',
       }),
       getDesktopEnvironmentForEndpoint: vi.fn().mockResolvedValue({
         externalRestApiBaseUrl: 'https://api.example.com.',
@@ -137,7 +138,7 @@ describe('AppService invitation configuration lookup', () => {
       'user@example.com',
       'setup-token'
     )
-    expect(service.authClient.getDesktopEnvironmentForEndpoint).toHaveBeenCalled()
+    expect(service.authClient.getDesktopEnvironmentForEndpoint).not.toHaveBeenCalled()
     expect(service.authClient.getDesktopEnvironment).toHaveBeenCalledOnce()
     expect(isDesktopRuntimeConfigured()).toBe(true)
 
@@ -217,7 +218,7 @@ describe('AppService invitation configuration lookup', () => {
 
     await service.completeDesktopSetup('user@example.com', 'setup-token')
 
-    expect(service.authClient.getDesktopEnvironmentForEndpoint).toHaveBeenCalledOnce()
+    expect(service.authClient.getDesktopEnvironmentForEndpoint).not.toHaveBeenCalled()
     expect(service.authClient.getDesktopEnvironment).toHaveBeenCalledOnce()
     expect(config.externalRestApiBaseUrl).toBe('https://api.example.com/confirmed')
     expect(config.rpcProxyBaseUrl).toBe('')

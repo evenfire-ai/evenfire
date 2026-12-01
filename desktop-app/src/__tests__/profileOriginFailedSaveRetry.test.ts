@@ -46,7 +46,7 @@ afterEach(async () => {
   await cleanupNativeCommitTestHarness()
 })
 
-it('does not persist an R1 HTTP discovery into the successful R2 retry after a failed save', async () => {
+it('retains the first saved origin across a successful same-REST retry after a failed save', async () => {
   let requestCount = 0
   const origin = 'https://profile-unique.example.test'
   const rpc1 = 'https://rpc-a.example.test'
@@ -184,13 +184,13 @@ it('does not persist an R1 HTTP discovery into the successful R2 retry after a f
     const retryGeneration = service.sessionGeneration
     const finalProfile = JSON.parse(await fs.readFile(harness.optionA.configPath!, 'utf8'))
     expect(finalProfile.rpcProxyBaseUrl).toBe(rpc2)
-    expect(finalProfile).not.toHaveProperty('profileUiBaseUrl')
+    expect(finalProfile.profileUiBaseUrl).toBe(origin)
 
     const offlineR2 = await service.openForgotPassword('User@example.test')
-    expect(offlineR2.profileUiUrl).not.toContain(origin)
-    expect(requestCount).toBe(2)
+    expect(offlineR2.profileUiUrl).toBe(result.profileUiUrl)
+    expect(requestCount).toBe(1)
     expect(service.sessionGeneration).toBe(retryGeneration)
-    expect(await fs.readFile(harness.optionA.configPath!, 'utf8')).not.toContain(origin)
+    expect(await fs.readFile(harness.optionA.configPath!, 'utf8')).toContain(origin)
   } finally {
     if (action) await Promise.allSettled([action])
   }

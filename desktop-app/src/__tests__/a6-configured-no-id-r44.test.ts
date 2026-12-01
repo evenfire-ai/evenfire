@@ -30,7 +30,7 @@ afterEach(async () => {
   vi.resetModules()
   if (dir) await fs.rm(dir, { recursive: true, force: true })
 })
-it('uses configured REST origin without a saved profile ID', async () => {
+it('uses the configured fallback without a saved profile ID or selected-origin request', async () => {
   dir = await fs.mkdtemp(path.join(os.tmpdir(), 'origin-no-id-'))
   const rest = 'https://api-configured.example.test',
     rpc = 'https://rpc-configured.example.test',
@@ -69,7 +69,10 @@ it('uses configured REST origin without a saved profile ID', async () => {
   service.authClient = { getDesktopEnvironmentForEndpoint: get }
   expect(cfg.getDesktopRuntimeConfigState().activeOptionId).toBeNull()
   await expect(service.openForgotPassword('user@example.test')).resolves.toBeDefined()
-  expect(openExternal).toHaveBeenCalledWith(`${origin}/forgot-password?email=user%40example.test`)
+  expect(openExternal).toHaveBeenCalledExactlyOnceWith(
+    `${cfg.config.desktopProfileUiBaseUrl}/forgot-password?email=user%40example.test`
+  )
+  expect(get).not.toHaveBeenCalled()
   expect(cfg.getDesktopRuntimeConfigState().activeOptionId).toBeNull()
   await expect(fs.access(path.join(dir, 'runtime-configs', 'index.json'))).rejects.toMatchObject({
     code: 'ENOENT',
