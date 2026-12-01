@@ -163,4 +163,34 @@ describe('token-leak redaction', () => {
     expect(lines[0]).not.toContain(invitationToken)
     expect(lines[0]).not.toContain('invitationToken')
   })
+
+  it('removes the invitation link token the invitation routes read as `token` from a body, a request body and request params', () => {
+    for (const path of ['body.token', 'req.body.token', 'req.params.token']) {
+      expect(TOKEN_LEAK_REDACT_PATHS).toContain(path)
+      expect(REQUIRED_REDACT_PATHS).toContain(path)
+    }
+    const lines: string[] = []
+    const sink = new Writable({
+      write(chunk, _encoding, done) {
+        lines.push(String(chunk))
+        done()
+      },
+    })
+    const logger = pino({ redact: { paths: [...TOKEN_LEAK_REDACT_PATHS], remove: true } }, sink)
+    const token = 'fixture-invitation-link-token.Kp3~'
+
+    logger.info({ body: { token, invitationId: 'fixture-invitation-id' } }, 'body')
+    logger.info(
+      { req: { method: 'POST', body: { token, email: 'invitee@example.test' } } },
+      'request body'
+    )
+    logger.info({ req: { method: 'GET', params: { token } } }, 'request params')
+
+    // Witness: every record was written, with its non-secret fields intact.
+    expect(lines).toHaveLength(3)
+    expect(lines[0]).toContain('"invitationId":"fixture-invitation-id"')
+    expect(lines[1]).toContain('"method":"POST"')
+    expect(lines[2]).toContain('"method":"GET"')
+    for (const line of lines) expect(line).not.toContain(token)
+  })
 })
