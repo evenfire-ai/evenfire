@@ -4784,8 +4784,9 @@ describe('FilesPage', () => {
     expect(screen.queryByTestId('gfs-zip-progress')).toBeNull()
 
     expect(listChildren).toHaveBeenCalledWith('folder-1', 'main', undefined, {
-      signal: expect.any(AbortSignal),
+      subscribeAbort: expect.any(Function),
     })
+    expect(listChildren.mock.calls[0]?.[3]).not.toHaveProperty('signal')
     // The payload never reaches the renderer: the walk hands the main
     // process a name and a URI, and the main process does the transfer.
     expect(zipStream.appendFromUri).toHaveBeenCalledWith(
@@ -4794,9 +4795,10 @@ describe('FilesPage', () => {
       'gfs://main/doc-1',
       {
         maxBytes: 512 * 1024 * 1024,
-        signal: expect.any(AbortSignal),
+        subscribeAbort: expect.any(Function),
       }
     )
+    expect(zipStream.appendFromUri.mock.calls[0]?.[3]).not.toHaveProperty('signal')
     // The streamed save path: the entry reached the main-process writer and
     // finish saved the archive — no renderer anchor download for zips.
     expect(appendedNames).toEqual(['Assets/plan.md'])
@@ -4916,8 +4918,9 @@ describe('FilesPage', () => {
     expect(screen.queryByTestId('gfs-zip-progress')).toBeNull()
 
     expect(listChildren).toHaveBeenCalledWith('folder-1', 'main', undefined, {
-      signal: expect.any(AbortSignal),
+      subscribeAbort: expect.any(Function),
     })
+    expect(listChildren.mock.calls[0]?.[3]).not.toHaveProperty('signal')
     expect(appendFromUri).not.toHaveBeenCalled()
     expect(click).not.toHaveBeenCalled()
     expect(pushToast).toHaveBeenCalledWith('"Empty" has no downloadable files.', 'info')
@@ -5190,8 +5193,9 @@ describe('FilesPage', () => {
 
     expect(listChildren).toHaveBeenCalledTimes(1)
     expect(listChildren).toHaveBeenCalledWith('folder-1', 'main', undefined, {
-      signal: expect.any(AbortSignal),
+      subscribeAbort: expect.any(Function),
     })
+    expect(listChildren.mock.calls[0]?.[3]).not.toHaveProperty('signal')
     expect(listChildren).not.toHaveBeenCalledWith('folder-p', 'main', undefined)
   })
 

@@ -20,6 +20,7 @@
  * so the result can show a visible skip notice instead of a silently holey
  * archive.
  */
+import { withGfsAbortSignal } from '@lib/gfsCancellableRequest'
 import { isRateLimited, parseHttpStatus, parseRetryAfterSeconds } from '@lib/gfsGrantErrors'
 import { ZipEntryNameAllocator, foldEntryName } from '../../../src/gfs/zipEntryName'
 import { escapeReservedWindowsDeviceName } from '../../../src/gfs/zipEntryPath'
@@ -299,24 +300,29 @@ export async function createGfsFolderZip(
 ): Promise<GfsFolderZipResult> {
   const maxTotalBytes = options.limits?.maxTotalBytes ?? GFS_ZIP_MAX_TOTAL_BYTES
   const maxEntries = options.limits?.maxEntries ?? GFS_ZIP_MAX_ENTRIES
-  // Defaults read the real bridge; the walk's AbortSignal rides along on both
-  // call kinds so a Stop cancels the producer-side fetch, not just the
-  // renderer's patience (R1-M1).
+  // The renderer keeps the walk signal and gives preload a callback that
+  // subscribes to it; only the request ID and abort event cross into main.
   const listChildren: GfsFolderZipDeps['listChildren'] =
     options.deps?.listChildren ??
-    ((resourceId, drive, cursor, requestOptions) =>
-      window.clerum.gfs.listChildren(resourceId, drive, cursor, {
-        signal: requestOptions?.signal ?? options.signal,
-      }))
+    ((resourceId, drive, cursor, requestOptions) => {
+      const signal = requestOptions?.signal ?? options.signal
+      return withGfsAbortSignal(signal, subscribeAbort =>
+        window.clerum.gfs.listChildren(resourceId, drive, cursor, { subscribeAbort })
+      )
+    })
   // Default lazily reaches the bridge so a walk that never appends (aborted
   // early, refused at planning) does not require window.clerum to exist.
   const zipStream: GfsFolderZipDeps['zipStream'] = options.deps?.zipStream ?? {
     start: () => window.clerum.gfs.zipStream.start(),
-    appendFromUri: (jobId, name, uri, requestOptions) =>
-      window.clerum.gfs.zipStream.appendFromUri(jobId, name, uri, {
-        maxBytes: requestOptions?.maxBytes,
-        signal: requestOptions?.signal ?? options.signal,
-      }),
+    appendFromUri: (jobId, name, uri, requestOptions) => {
+      const signal = requestOptions?.signal ?? options.signal
+      return withGfsAbortSignal(signal, subscribeAbort =>
+        window.clerum.gfs.zipStream.appendFromUri(jobId, name, uri, {
+          maxBytes: requestOptions?.maxBytes,
+          subscribeAbort,
+        })
+      )
+    },
     finish: (jobId, suggestedName) => window.clerum.gfs.zipStream.finish(jobId, suggestedName),
     abort: jobId => window.clerum.gfs.zipStream.abort(jobId),
   }

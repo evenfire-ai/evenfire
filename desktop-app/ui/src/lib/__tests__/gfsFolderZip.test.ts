@@ -429,15 +429,19 @@ describe('createGfsFolderZip', () => {
     expect(deps.zipStreamRecord.deps.appendFromUri).not.toHaveBeenCalled()
   })
 
-  it('forwards the stop signal to the producer bridge on both call kinds (R1-M1)', async () => {
+  it('bridges the stop signal through a callback without passing the signal object', async () => {
     const controller = new AbortController()
     const listChildren = vi.fn(
       (
         _resourceId: string,
         _drive?: string,
         _cursor?: string,
-        _options?: { signal?: AbortSignal }
-      ) => new Promise<GfsZipChildrenPage>(() => undefined)
+        options?: { subscribeAbort?: (onAbort: () => void) => (() => void) | null }
+      ) => {
+        const unsubscribe = options?.subscribeAbort?.(() => undefined)
+        expect(unsubscribe).toBeTypeOf('function')
+        return new Promise<GfsZipChildrenPage>(() => undefined)
+      }
     )
     const appendFromUri = vi.fn(
       async () => new Promise<{ name: string; bytes: number }>(() => undefined)
@@ -455,14 +459,13 @@ describe('createGfsFolderZip', () => {
       const rejection = expect(walk).rejects.toMatchObject({ name: 'AbortError' })
       for (let index = 0; index < 200 && listChildren.mock.calls.length === 0; index += 1)
         await Promise.resolve()
-      const bridgeOptions = listChildren.mock.calls[0]?.[3] as { signal?: AbortSignal } | undefined
-      // The default wiring hands the walk's signal to the bridge, so the
-      // producer fetch dies with the walk instead of outliving the Stop.
-      expect(bridgeOptions?.signal).toBeInstanceOf(AbortSignal)
-      expect(bridgeOptions?.signal?.aborted).toBe(false)
+      const bridgeOptions = listChildren.mock.calls[0]?.[3] as
+        | { signal?: AbortSignal; subscribeAbort?: unknown }
+        | undefined
+      expect(bridgeOptions).not.toHaveProperty('signal')
+      expect(bridgeOptions?.subscribeAbort).toBeTypeOf('function')
       controller.abort()
       await rejection
-      expect(bridgeOptions?.signal?.aborted).toBe(true)
     } finally {
       ;(window as { clerum?: unknown }).clerum = previousClerum
     }
