@@ -23,8 +23,10 @@ export const JSON_TRANSFORM_MAX_FILE_BYTES = 5 * 1024 * 1024
 export const JSON_TRANSFORM_MAX_RESULT_BYTES = 10 * 1024 * 1024
 
 /**
- * The deepest result indented. Parsing is iterative, but `JSON.stringify`
- * recurses, so a deeper value would end in a stack overflow.
+ * The most levels an indented result may nest. A level is one array or object;
+ * the scalars inside the innermost one are not a level, so 256 arrays around a
+ * number are indented and 257 are refused. Parsing is iterative, but
+ * `JSON.stringify` recurses, so a deeper value would end in a stack overflow.
  */
 export const JSON_TRANSFORM_MAX_RESULT_DEPTH = 256
 
@@ -98,7 +100,9 @@ export class JsonTransformTool implements Tool {
 
   validateParams(params: Record<string, unknown>): ValidationResult {
     const errors: string[] = []
-    // An explicit null is an absent field, as the previous tool treated it.
+    // An explicit null is an absent field, so {input: null, file} reads the
+    // file. Without `file`, a null or non-string `input` is therefore refused;
+    // the previous tool parsed its text instead (`null` gave `null`, 5 gave 5).
     const hasInput = params.input !== undefined && params.input !== null
     const hasFile = params.file !== undefined && params.file !== null
     if (
@@ -189,10 +193,17 @@ export class JsonTransformTool implements Tool {
           return { ok: false, error: 'Error: the file is larger than 5 MiB.' }
         }
         // Read at most one byte past the cap, so a file that grew after the
-        // size check is refused rather than read whole.
-        const buffer = Buffer.alloc(JSON_TRANSFORM_MAX_FILE_BYTES + 1)
+        // size check is refused rather than read whole. The buffer starts one
+        // byte past the size stat gave, and grows only when the file did.
+        let buffer = Buffer.alloc(stat.size + 1)
         let length = 0
-        while (length < buffer.length) {
+        for (;;) {
+          if (length === buffer.length) {
+            if (length > JSON_TRANSFORM_MAX_FILE_BYTES) break
+            const grown = Buffer.alloc(Math.min(2 * length, JSON_TRANSFORM_MAX_FILE_BYTES + 1))
+            buffer.copy(grown, 0, 0, length)
+            buffer = grown
+          }
           const { bytesRead } = await handle.read(buffer, length, buffer.length - length, length)
           if (bytesRead === 0) break
           length += bytesRead
@@ -213,6 +224,10 @@ export class JsonTransformTool implements Tool {
       return { ok: false, error: 'Error: the file could not be read.' }
     }
 
+    // Editors on Windows often save JSON with a UTF-8 byte order mark, which
+    // `toString('utf-8')` keeps and `JSON.parse` rejects. Only `file` strips it:
+    // `input` is parsed exactly as before.
+    if (text.charCodeAt(0) === 0xfeff) text = text.slice(1)
     try {
       return { ok: true, value: JSON.parse(text) }
     } catch {
@@ -281,9 +296,12 @@ function getByPath(value: unknown, dotPath: string): unknown {
 /**
  * `JSON.stringify(value, null, 2)` when the indented text fits in
  * JSON_TRANSFORM_MAX_RESULT_BYTES and JSON_TRANSFORM_MAX_RESULT_DEPTH.
- * The indentation is measured before any text is built, and the walk stops as
- * soon as it passes the bound, so an oversized result costs no more than the
- * bound to refuse.
+ * Only the indentation is measured before any text is built. That walk stops
+ * as soon as it passes the bound, so a result that is too large because of its
+ * indentation is refused without building text. The compact text is built next
+ * and measured, so a result that is too large in compact form costs one compact
+ * `JSON.stringify` to refuse; that text is a small multiple of the input at
+ * most (`1e20` becomes 21 digits). The indented text is built only when it fits.
  */
 function indentedJson(value: unknown): string {
   const whitespace = indentationBytes(value, 0, JSON_TRANSFORM_MAX_RESULT_BYTES)

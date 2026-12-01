@@ -7,7 +7,9 @@
  *
  * Used as the base delegate inside ApprovalController. The decorator chain:
  *   ApprovalController (denial, then exact tool name, then the approved call id)
- *     └─ UnifiedApprovalGateController (MCP tool? → suspend. Native requiresApproval? → suspend. Else → "proceed")
+ *     └─ UnifiedApprovalGateController (MCP tool? → suspend. Native: the CRD
+ *        override, else requiresApproval(), or a `true` on a name its
+ *        `approvalAlso` returns? → suspend. Else → "proceed")
  *
  * This is the base approval gate behind LoopController.beforeTool()
  * (SPEC-UNIFIED §21); the guardrail `ask` lane in toolUseLoopToolBatch is the

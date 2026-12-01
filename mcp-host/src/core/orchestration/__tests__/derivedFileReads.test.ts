@@ -168,12 +168,24 @@ describe('guardrail file_read rules over a native tool’s declared reads', () =
         tool_name: 'reader_tool',
         authorization_scope: 'exact_invocation',
         parameters: { file: 'secrets/a.json' },
-        description: 'Guardrail requires approval (unmatched_ask)',
+        description:
+          'Guardrail requires approval (unmatched_ask): file_read rules apply to the files this call reads',
       },
     })
 
     const allowed = await admitToolCall(read('pub/a.json', 'c2'), config, 0)
     expect(allowed.kind).toBe('execute')
+  })
+
+  it('an ask from the call’s own rule keeps the plain card text', async () => {
+    const askReaderTool: GuardrailRule = { ...allowReaderTool, id: 'ask-reader', action: 'ask' }
+    const config = makeConfig(new ReaderTool(), [askReaderTool, allowPubReads])
+
+    // The file_read rules allow pub/a.json, so the card is the tool's own ask.
+    expect(await admitToolCall(read('pub/a.json'), config, 0)).toMatchObject({
+      kind: 'suspend',
+      approval: { description: 'Guardrail requires approval (rule:ask-reader)' },
+    })
   })
 
   it('an unattended run refuses a derived ask', async () => {
@@ -206,6 +218,25 @@ describe('guardrail file_read rules over a native tool’s declared reads', () =
           decision: 'deny',
           reasonCode: 'rule:deny-secrets',
           source: 'host_rule',
+          iteration: 0,
+        },
+      }),
+    ])
+  })
+
+  it('a derived unmatched ask is reported with the source current, as file_read reports it', async () => {
+    const events: AgentEvent[] = []
+    const config = makeConfig(new ReaderTool(), [allowReaderTool, allowPubReads], { events })
+
+    await admitToolCall(read('secrets/a.json'), config, 0)
+
+    expect(events.filter(e => e.type === 'guardrail:decision')).toEqual([
+      expect.objectContaining({
+        data: {
+          toolName: 'reader_tool',
+          decision: 'ask',
+          reasonCode: 'unmatched_ask',
+          source: 'current',
           iteration: 0,
         },
       }),
@@ -291,13 +322,16 @@ describe('the merge of a call’s own decision with its derived file_read decisi
             source: 'current',
           }
         },
-        derivedFileReadDecision: () => ({ decision: derived, reasonCode: `derived_${derived}` }),
+        // A source neither side otherwise uses, so the event shows whose it is.
+        derivedFileReadDecision: () => ({
+          decision: derived,
+          reasonCode: `derived_${derived}`,
+          source: 'admin_rule',
+        }),
       }
       const expected =
         rank(derived) > rank(own)
-          ? // The derived source is reported as host_rule (review finding 11, a follow-up:
-            // an unmatched derived ask has no rule).
-            { decision: derived, reasonCode: `derived_${derived}`, source: 'host_rule' }
+          ? { decision: derived, reasonCode: `derived_${derived}`, source: 'admin_rule' }
           : { decision: own, reasonCode: `own_${own}`, source: 'current' }
       expect(await decisionEvent(config, events)).toEqual(expected)
     }

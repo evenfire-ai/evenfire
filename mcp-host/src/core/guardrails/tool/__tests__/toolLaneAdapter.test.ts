@@ -135,10 +135,35 @@ describe('derivedFileReadDecision', () => {
     expect(g.derivedFileReadDecision({ paths: ['pub/a.json', 'secrets/a.json'] })).toEqual({
       decision: 'ask',
       reasonCode: 'secrets_read',
+      source: 'host_rule',
     })
     expect(g.derivedFileReadDecision({ paths: ['pub/a.json'] })).toEqual({
       decision: 'allow',
       reasonCode: 'rule:allow-native',
+      source: 'host_rule',
+    })
+  })
+
+  it('reports the unmatched default with the source file_read itself reports', async () => {
+    const allowlist: GuardrailsConfig = {
+      rules: [
+        {
+          id: 'allow-pub',
+          action: 'allow',
+          match: {
+            tool: { provenance: 'native', name: 'file_read' },
+            arguments: [{ type: 'path', pointer: '/path', op: 'under', value: 'pub' }],
+          },
+        },
+      ],
+    }
+    const g = buildToolLaneGuardrail(allowlist)!
+    const own = await g.decide({ provenance: 'native', name: 'file_read' }, { path: 'secrets/a' })
+    expect(own).toMatchObject({ decision: 'ask', reasonCode: 'unmatched_ask', source: 'current' })
+    expect(g.derivedFileReadDecision({ paths: ['secrets/a'] })).toEqual({
+      decision: 'ask',
+      reasonCode: 'unmatched_ask',
+      source: 'current',
     })
   })
 
@@ -170,10 +195,12 @@ describe('derivedFileReadDecision', () => {
     expect(g.derivedFileReadDecision({ paths: ['secrets/a.json'] })).toEqual({
       decision: 'ask',
       reasonCode: 'secrets_read',
+      source: 'host_rule',
     })
     expect(g.derivedFileReadDecision({ paths: ['pub/a.json'] })).toEqual({
       decision: 'allow',
       reasonCode: 'rule:allow-native',
+      source: 'host_rule',
     })
     expect(counter.calls).toBe(0)
     // Witness: the same guardrail's decide() does call the hook, and it denies.

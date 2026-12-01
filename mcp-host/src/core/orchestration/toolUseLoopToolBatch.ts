@@ -1,6 +1,7 @@
 import { BRIDGE_TOOL_NAMES } from '../../capabilities/toolCatalogTools'
 import { extractToolIntent, getDisplayName } from '../../progress/intentExtraction.js'
 import { gitRedirectCounter } from '../approval/gitRedirect'
+import { setPendingApprovalDisplayNameOverride } from '../conversation/pendingApprovalView'
 import {
   buildConnectRequiredApproval,
   extractConnectRequiredMarker,
@@ -309,6 +310,14 @@ export async function executeToolCalls(
       }
       if (priorMessages && gate.approval.completed_results) {
         gate.approval.completed_results = [...toolResults]
+      }
+
+      if (
+        gate.approval.tool_name === call.name &&
+        getDisplayName(call.name) === 'Clerum' &&
+        config.isVerifiedInternalTool?.(call.name)
+      ) {
+        setPendingApprovalDisplayNameOverride(gate.approval, 'Evenfire')
       }
 
       events.emit({

@@ -205,11 +205,11 @@
   },
   {
     "suite": "gfsDownloadStoreBoundaries.test.ts",
-    "fullName": "GFS download store boundaries: meta.json validation 'V2: meta one byte over the size limit\u2026'"
+    "fullName": "GFS download store boundaries: meta.json validation 'V2: meta one byte over the size limit…'"
   },
   {
     "suite": "gfsDownloadStoreBoundaries.test.ts",
-    "fullName": "GFS download store boundaries: meta.json validation 'V3: meta exactly at the size limit is\u2026'"
+    "fullName": "GFS download store boundaries: meta.json validation 'V3: meta exactly at the size limit is…'"
   },
   {
     "suite": "gfsDownloadStoreBoundaries.test.ts",
@@ -217,31 +217,31 @@
   },
   {
     "suite": "gfsDownloadStoreBoundaries.test.ts",
-    "fullName": "GFS download store boundaries: meta.json validation 'V5: meta id that differs from its dir\u2026'"
+    "fullName": "GFS download store boundaries: meta.json validation 'V5: meta id that differs from its dir…'"
   },
   {
     "suite": "gfsDownloadStoreBoundaries.test.ts",
-    "fullName": "GFS download store boundaries: meta.json validation 'V6: expiresAt before createdAt is inc\u2026'"
+    "fullName": "GFS download store boundaries: meta.json validation 'V6: expiresAt before createdAt is inc…'"
   },
   {
     "suite": "gfsDownloadStoreBoundaries.test.ts",
-    "fullName": "GFS download store boundaries: meta.json validation 'V7: meta exactly at the retention bou\u2026'"
+    "fullName": "GFS download store boundaries: meta.json validation 'V7: meta exactly at the retention bou…'"
   },
   {
     "suite": "gfsDownloadStoreBoundaries.test.ts",
-    "fullName": "GFS download store boundaries: meta.json validation 'V8: meta past the retention bound by \u2026'"
+    "fullName": "GFS download store boundaries: meta.json validation 'V8: meta past the retention bound by …'"
   },
   {
     "suite": "gfsDownloadStoreBoundaries.test.ts",
-    "fullName": "GFS download store boundaries: meta.json validation 'V9: createdAt exactly one minute ahea\u2026'"
+    "fullName": "GFS download store boundaries: meta.json validation 'V9: createdAt exactly one minute ahea…'"
   },
   {
     "suite": "gfsDownloadStoreBoundaries.test.ts",
-    "fullName": "GFS download store boundaries: meta.json validation 'V10: createdAt more than one minute a\u2026'"
+    "fullName": "GFS download store boundaries: meta.json validation 'V10: createdAt more than one minute a…'"
   },
   {
     "suite": "gfsDownloadStoreBoundaries.test.ts",
-    "fullName": "GFS download store boundaries: meta.json validation 'V12: sizeBytes different from the sou\u2026'"
+    "fullName": "GFS download store boundaries: meta.json validation 'V12: sizeBytes different from the sou…'"
   },
   {
     "suite": "gfsDownloadStoreBoundaries.test.ts",
@@ -353,7 +353,7 @@
   },
   {
     "suite": "gfsDownloadStoreBoundaries.test.ts",
-    "fullName": "GFS download store boundaries: integrity 'I4: source replaced by a directory on\u2026'"
+    "fullName": "GFS download store boundaries: integrity 'I4: source replaced by a directory on…'"
   },
   {
     "suite": "gfsDownloadStoreBoundaries.test.ts",
@@ -361,7 +361,7 @@
   },
   {
     "suite": "gfsDownloadStoreBoundaries.test.ts",
-    "fullName": "GFS download store boundaries: integrity 'I5: source replaced by a directory on\u2026'"
+    "fullName": "GFS download store boundaries: integrity 'I5: source replaced by a directory on…'"
   },
   {
     "suite": "gfsDownloadStoreProvenance.test.ts",
@@ -629,11 +629,11 @@
   },
   {
     "suite": "gfsDownloadStoreAdversarial.test.ts",
-    "fullName": "GFS download store adversarial round: caller identity (ADV-1) two channels with the same sender never see each other\u2019s copy"
+    "fullName": "GFS download store adversarial round: caller identity (ADV-1) two channels with the same sender never see each other’s copy"
   },
   {
     "suite": "gfsDownloadStoreAdversarial.test.ts",
-    "fullName": "GFS download store adversarial round: caller identity (ADV-1) refuses an identity that is not the caller root\u2019s key"
+    "fullName": "GFS download store adversarial round: caller identity (ADV-1) refuses an identity that is not the caller root’s key"
   },
   {
     "suite": "gfsDownloadStoreAdversarial.test.ts",
@@ -673,11 +673,11 @@
   },
   {
     "suite": "gfsDownloadStoreAdversarial.test.ts",
-    "fullName": "GFS download store adversarial round: transient I/O is not corruption (F1/ADV-3) readManagedFile logs a non-ENOENT failure of the owner\u2019s copy and still answers download_missing"
+    "fullName": "GFS download store adversarial round: transient I/O is not corruption (F1/ADV-3) readManagedFile logs a non-ENOENT failure of the owner’s copy and still answers download_missing"
   },
   {
     "suite": "gfsDownloadStoreAdversarial.test.ts",
-    "fullName": "GFS download store adversarial round: transient I/O is not corruption (F1/ADV-3) readManagedFilePrefix logs a non-ENOENT failure of the owner\u2019s copy and still answers download_missing"
+    "fullName": "GFS download store adversarial round: transient I/O is not corruption (F1/ADV-3) readManagedFilePrefix logs a non-ENOENT failure of the owner’s copy and still answers download_missing"
   },
   {
     "suite": "gfsDownloadStoreAdversarial.test.ts",
@@ -769,7 +769,7 @@
   },
   {
     "suite": "gfsDownloadStoreAdversarial.test.ts",
-    "fullName": "GFS download store adversarial round: a failed duplicate removal stays charged duplicates of another caller\u2019s ids whose removal fails stay charged against the Host budget"
+    "fullName": "GFS download store adversarial round: a failed duplicate removal stays charged duplicates of another caller’s ids whose removal fails stay charged against the Host budget"
   },
   {
     "suite": "gfsDownloadStoreAdversarial.test.ts",
@@ -1505,31 +1505,31 @@
   },
   {
     "suite": "conversation.test.ts",
-    "fullName": "ConversationManager \u2014 session-scoped tool approvals a plain approve() of shell_exec stores the tool for the current task only, without a wildcard"
+    "fullName": "ConversationManager — session-scoped tool approvals a plain approve() of shell_exec stores the tool for the current task only, without a wildcard"
   },
   {
     "suite": "conversation.test.ts",
-    "fullName": "ConversationManager \u2014 session-scoped tool approvals an \"always\" approve() of shell_exec stores the tool for later tasks, without a wildcard"
+    "fullName": "ConversationManager — session-scoped tool approvals an \"always\" approve() of shell_exec stores the tool for later tasks, without a wildcard"
   },
   {
     "suite": "conversation.test.ts",
-    "fullName": "ConversationManager \u2014 session-scoped tool approvals a plain approve() of http_request stores the tool for the current task only, without a wildcard"
+    "fullName": "ConversationManager — session-scoped tool approvals a plain approve() of http_request stores the tool for the current task only, without a wildcard"
   },
   {
     "suite": "conversation.test.ts",
-    "fullName": "ConversationManager \u2014 session-scoped tool approvals an \"always\" approve() of http_request stores the tool for later tasks, without a wildcard"
+    "fullName": "ConversationManager — session-scoped tool approvals an \"always\" approve() of http_request stores the tool for later tasks, without a wildcard"
   },
   {
     "suite": "conversation.test.ts",
-    "fullName": "ConversationManager \u2014 session-scoped tool approvals a plain approve() of cron_manage stores the tool for the current task only, without a wildcard"
+    "fullName": "ConversationManager — session-scoped tool approvals a plain approve() of cron_manage stores the tool for the current task only, without a wildcard"
   },
   {
     "suite": "conversation.test.ts",
-    "fullName": "ConversationManager \u2014 session-scoped tool approvals an \"always\" approve() of cron_manage stores the tool for later tasks, without a wildcard"
+    "fullName": "ConversationManager — session-scoped tool approvals an \"always\" approve() of cron_manage stores the tool for later tasks, without a wildcard"
   },
   {
     "suite": "conversation.test.ts",
-    "fullName": "ConversationManager \u2014 session-scoped tool approvals startTurn clears plain session-scoped approvals and keeps \"always\" ones"
+    "fullName": "ConversationManager — session-scoped tool approvals startTurn clears plain session-scoped approvals and keeps \"always\" ones"
   },
   {
     "suite": "approvalController.test.ts",
@@ -1581,23 +1581,23 @@
   },
   {
     "suite": "workflowService.security.test.ts",
-    "fullName": "workflow tool allowlist enforced at call time (spec \u00a73.1.2) never runs srv__write outside include, returns a tool error to the model, and completes the step"
+    "fullName": "workflow tool allowlist enforced at call time (spec §3.1.2) never runs srv__write outside include, returns a tool error to the model, and completes the step"
   },
   {
     "suite": "workflowService.security.test.ts",
-    "fullName": "workflow tool allowlist enforced at call time (spec \u00a73.1.2) never runs clerum__trigger_workflow outside include, returns a tool error to the model, and completes the step"
+    "fullName": "workflow tool allowlist enforced at call time (spec §3.1.2) never runs clerum__trigger_workflow outside include, returns a tool error to the model, and completes the step"
   },
   {
     "suite": "workflowService.security.test.ts",
-    "fullName": "workflow tool allowlist enforced at call time (spec \u00a73.1.2) never runs clerum__read_workflow outside include, returns a tool error to the model, and completes the step"
+    "fullName": "workflow tool allowlist enforced at call time (spec §3.1.2) never runs clerum__read_workflow outside include, returns a tool error to the model, and completes the step"
   },
   {
     "suite": "workflowService.security.test.ts",
-    "fullName": "workflow tool allowlist enforced at call time (spec \u00a73.1.2) rejects every forbidden call in one turn while the allowlisted call still dispatches"
+    "fullName": "workflow tool allowlist enforced at call time (spec §3.1.2) rejects every forbidden call in one turn while the allowlisted call still dispatches"
   },
   {
     "suite": "workflowService.security.test.ts",
-    "fullName": "workflow tool allowlist enforced at call time (spec \u00a73.1.2) does not let a rejected call satisfy toolChoice=required"
+    "fullName": "workflow tool allowlist enforced at call time (spec §3.1.2) does not let a rejected call satisfy toolChoice=required"
   },
   {
     "suite": "approvalScopeDurability.test.ts",
@@ -1617,11 +1617,11 @@
   },
   {
     "suite": "sessionRouteHandlers.test.ts",
-    "fullName": "createSessionRouteHandlers \u2014 Always approve eligibility on every view (RP726-03) hides Always approve for a forced card on hot and cold list/messages views"
+    "fullName": "createSessionRouteHandlers — Always approve eligibility on every view (RP726-03) hides Always approve for a forced card on hot and cold list/messages views"
   },
   {
     "suite": "sessionRouteHandlers.test.ts",
-    "fullName": "createSessionRouteHandlers \u2014 Always approve eligibility on every view (RP726-03) offers Always approve for an ordinary card on the same views"
+    "fullName": "createSessionRouteHandlers — Always approve eligibility on every view (RP726-03) offers Always approve for an ordinary card on the same views"
   },
   {
     "suite": "approvalModeAdmission.integration.test.ts",
@@ -3632,8 +3632,6 @@
     "fullName": "gitReadReturnsContent is false only for valid names-only calls; an invalid call counts as content"
   },
   {
-    "suite": "gitRead.repositoryLinks.integration.test.ts",
-    "fullName": "git_read repository links (P2–P4) a core.worktree elsewhere in the workspace is refused for a call from the repository directory",
     "suite": "mcpApprovalGateController.nativeCause.test.ts",
     "fullName": "nativeApprovalCause an approval config whose tools is null or another falsy value behaves as no overrides"
   },
@@ -4248,5 +4246,101 @@
   {
     "suite": "gitRead.repositoryLinks.integration.test.ts",
     "fullName": "git_read repository links (P2–P4) the link walk stops with timeout past its deadline"
+  },
+  {
+    "suite": "jsonTransform.test.ts",
+    "fullName": "JsonTransformTool result bound (indented size and depth) a 5 MiB file that would indent to about 530 MB is refused before any indented text is built"
+  },
+  {
+    "suite": "admitToolCall.arguments.test.ts",
+    "fullName": "executeSingleTool with arguments that are not a JSON object null is refused as a validation result, for every tool"
+  },
+  {
+    "suite": "admitToolCall.arguments.test.ts",
+    "fullName": "executeSingleTool with arguments that are not a JSON object an array is refused as a validation result, for every tool"
+  },
+  {
+    "suite": "admitToolCall.arguments.test.ts",
+    "fullName": "executeSingleTool with arguments that are not a JSON object a string is refused as a validation result, for every tool"
+  },
+  {
+    "suite": "admitToolCall.arguments.test.ts",
+    "fullName": "executeSingleTool with arguments that are not a JSON object a number is refused as a validation result, for every tool"
+  },
+  {
+    "suite": "admitToolCall.arguments.test.ts",
+    "fullName": "executeSingleTool with arguments that are not a JSON object an object still reaches the tool"
+  },
+  {
+    "suite": "derivedFileReads.test.ts",
+    "fullName": "guardrail file_read rules over a native tool’s declared reads an ask from the call’s own rule keeps the plain card text"
+  },
+  {
+    "suite": "derivedFileReads.test.ts",
+    "fullName": "guardrail file_read rules over a native tool’s declared reads a derived unmatched ask is reported with the source current, as file_read reports it"
+  },
+  {
+    "suite": "jsonTransform.test.ts",
+    "fullName": "JsonTransformTool with input a null or non-string input with no file is refused, where the old tool parsed its text"
+  },
+  {
+    "suite": "jsonTransform.test.ts",
+    "fullName": "JsonTransformTool with file allocates a read buffer sized to the file, not to the 5 MiB cap"
+  },
+  {
+    "suite": "jsonTransform.test.ts",
+    "fullName": "JsonTransformTool with file a file that starts with a UTF-8 byte order mark is read; an input keeps its old result"
+  },
+  {
+    "suite": "jsonTransform.test.ts",
+    "fullName": "JsonTransformTool with file a file that grew after its size check is read whole up to 5 MiB, and refused past it"
+  },
+  {
+    "suite": "rules.test.ts",
+    "fullName": "evaluateDerivedFileReads (file_read rules over another tool’s reads) a whole-workspace read takes the unmatched ask unless a rule matches every file"
+  },
+  {
+    "suite": "rules.test.ts",
+    "fullName": "evaluateDerivedFileReads (file_read rules over another tool’s reads) a subtree read takes the unmatched ask unless a rule matches every file inside it"
+  },
+  {
+    "suite": "rules.test.ts",
+    "fullName": "evaluateDerivedFileReads (file_read rules over another tool’s reads) a subtree at the workspace root is read as the whole workspace"
+  },
+  {
+    "suite": "toolLaneAdapter.test.ts",
+    "fullName": "derivedFileReadDecision reports the unmatched default with the source file_read itself reports"
+  },
+  {
+    "suite": "rules.test.ts",
+    "fullName": "evaluateDerivedFileReads (file_read rules over another tool’s reads) a rule matches every file only through a shape that holds for any path"
+  },
+  {
+    "suite": "approvedNullArguments.integration.test.ts",
+    "fullName": "resuming an approval whose arguments are null ends at the validation refusal, with the progress reporter registered"
+  },
+  {
+    "suite": "toolUseLoop.test.ts",
+    "fullName": "extractInputPreview returns undefined, without throwing, when the arguments are null"
+  },
+  {
+    "suite": "toolUseLoop.test.ts",
+    "fullName": "extractInputPreview returns undefined, without throwing, when the arguments are an array"
+  },
+  {
+    "suite": "toolUseLoop.test.ts",
+    "fullName": "extractInputPreview returns undefined, without throwing, when the arguments are a string"
+  },
+  {
+    "suite": "rules.test.ts",
+    "fullName": "evaluateDerivedFileReads (file_read rules over another tool’s reads) an ask or deny rule on the whole arguments applies to subtree and whole-workspace reads"
+  },
+  {
+    "suite": "rules.test.ts",
+    "fullName": "evaluateDerivedFileReads (file_read rules over another tool’s reads) a url rule on the path applies to a subtree whose files parse as URLs"
+  },
+  {
+    "suite": "admitToolCall.arguments.test.ts",
+    "fullName": "approvedToolResultTransform with arguments that are not a JSON object resolves the identity without reading fields of them"
   }
 ]

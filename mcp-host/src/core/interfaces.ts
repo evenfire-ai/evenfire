@@ -150,8 +150,10 @@ export interface Tool {
   approvalAlso?(params: Record<string, unknown>): readonly string[]
   /**
    * Optional. The workspace files this call reads, so guardrail `file_read`
-   * rules apply to them as they would to `file_read` itself. `undefined` means
-   * the call reads no file content.
+   * rules apply to them (rules only; hooks are not called). A single path gets
+   * what `file_read` on it gets. A subtree or whole-workspace read can be
+   * stricter: a rule counts as covering every file in it only when that is
+   * proven. `undefined` means the call reads no file content.
    */
   fileReads?(params: Record<string, unknown>): FileReads | undefined
   /**

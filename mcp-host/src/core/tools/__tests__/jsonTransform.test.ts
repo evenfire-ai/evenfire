@@ -1,6 +1,15 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { execFileSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, truncateSync, writeFileSync } from 'node:fs'
+import {
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  truncateSync,
+  writeFileSync,
+} from 'node:fs'
+import { open } from 'node:fs/promises'
 import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -214,6 +223,25 @@ describe('JsonTransformTool with input', () => {
     })
   })
 
+  // A deliberate change: null now means an absent field, so {input: null, file}
+  // reads the file, and the schema's string type is enforced.
+  it('a null or non-string input with no file is refused, where the old tool parsed its text', async () => {
+    for (const [input, oldContent] of [
+      [null, 'null'],
+      [5, '5'],
+      [true, 'true'],
+    ] as const) {
+      expect(strip(await previous.execute({ input, operation: 'parse' }))).toEqual({
+        content: oldContent,
+        is_error: false,
+      })
+      expect(strip(await tool.execute({ input, operation: 'parse' }))).toEqual({
+        content: 'Provide exactly one of input and file.',
+        is_error: true,
+      })
+    }
+  })
+
   it('get with a path that exists is unchanged', async () => {
     const input = '{"data":{"items":[{"name":"first"}]}}'
     for (const path of ['data.items.0.name', 'data.items', 'data']) {
@@ -311,6 +339,44 @@ describe('JsonTransformTool with file', () => {
     ).toEqual({ content: '2', is_error: false })
   })
 
+  it('allocates a read buffer sized to the file, not to the 5 MiB cap', async () => {
+    const fileBytes = statSync(join(root, 'data', 'a.json')).size
+    const alloc = vi.spyOn(Buffer, 'alloc')
+    try {
+      const result = await new JsonTransformTool(root).execute({
+        file: 'data/a.json',
+        operation: 'length',
+        path: 'items',
+      })
+      expect(strip(result)).toEqual({ content: '2', is_error: false })
+      const sizes = alloc.mock.calls.map(([size]) => size)
+      // The read buffer: one byte past the file's size, so growth shows as EOF.
+      expect(sizes).toContain(fileBytes + 1)
+      expect(Math.max(...sizes)).toBe(fileBytes + 1)
+    } finally {
+      alloc.mockRestore()
+    }
+  })
+
+  it('a file that starts with a UTF-8 byte order mark is read; an input keeps its old result', async () => {
+    writeFileSync(join(root, 'data', 'bom.json'), Buffer.from('﻿{"k":"v"}', 'utf-8'))
+    const tool = new JsonTransformTool(root)
+    expect(
+      strip(await tool.execute({ file: 'data/bom.json', operation: 'get', path: 'k' }))
+    ).toEqual({ content: 'v', is_error: false })
+    // Only one mark is stripped.
+    writeFileSync(join(root, 'data', 'bom2.json'), Buffer.from('﻿﻿{}', 'utf-8'))
+    expect(strip(await tool.execute({ file: 'data/bom2.json', operation: 'parse' }))).toEqual({
+      content: 'Error: the file is not valid JSON.',
+      is_error: true,
+    })
+    // Control: the same text as input is parsed exactly as the old tool parsed it.
+    const params = { input: '﻿{"k":"v"}', operation: 'get', path: 'k' }
+    const now = strip(await tool.execute(params))
+    expect(now.is_error).toBe(true)
+    expect(now).toEqual(strip(await new PreviousJsonTransform().execute(params)))
+  })
+
   it('a file with no root is refused', async () => {
     const tool = new JsonTransformTool()
     expect(strip(await tool.execute({ file: 'data/a.json', operation: 'get' }))).toEqual({
@@ -401,6 +467,34 @@ describe('JsonTransformTool with file', () => {
       is_error: true,
     })
   })
+
+  it('a file that grew after its size check is read whole up to 5 MiB, and refused past it', async () => {
+    // The size check passes on a stat taken before the file grew to its real size.
+    const probe = await open(join(root, 'data', 'a.json'))
+    const fileHandlePrototype = Object.getPrototypeOf(probe) as { stat: () => Promise<unknown> }
+    await probe.close()
+    const stat = vi
+      .spyOn(fileHandlePrototype, 'stat')
+      .mockImplementation(async () => ({ isFile: () => true, size: 10 }))
+    const tool = new JsonTransformTool(root)
+    // A JSON string of `bytes` bytes in all.
+    const jsonString = (bytes: number) => `"${'a'.repeat(bytes - 2)}"`
+    try {
+      writeFileSync(join(root, 'data', 'grew.json'), jsonString(JSON_TRANSFORM_MAX_FILE_BYTES + 1))
+      expect(strip(await tool.execute({ file: 'data/grew.json', operation: 'length' }))).toEqual({
+        content: 'Error: the file is larger than 5 MiB.',
+        is_error: true,
+      })
+      // Control: at the cap the whole file is read, beyond the 10 bytes stat gave.
+      writeFileSync(join(root, 'data', 'grew.json'), jsonString(JSON_TRANSFORM_MAX_FILE_BYTES))
+      expect(
+        strip(await tool.execute({ file: 'data/grew.json', operation: 'get', path: 'length' }))
+      ).toEqual({ content: String(JSON_TRANSFORM_MAX_FILE_BYTES - 2), is_error: false })
+      expect(stat).toHaveBeenCalledTimes(2)
+    } finally {
+      stat.mockRestore()
+    }
+  })
 })
 
 describe('JsonTransformTool result bound (indented size and depth)', () => {
@@ -421,15 +515,18 @@ describe('JsonTransformTool result bound (indented size and depth)', () => {
     is_error: true,
   }
   const indentedBytes = (v: unknown) => Buffer.byteLength(JSON.stringify(v, null, 2))
-  const nested = (depth: number, leaf: unknown): unknown => {
-    let v = leaf
-    for (let i = 1; i < depth; i++) v = [v]
+  // A level is one array or object, as the tool counts it; a scalar is not a level.
+  /** `value` inside `count` arrays. */
+  const inArrays = (count: number, value: unknown): unknown => {
+    let v = value
+    for (let i = 0; i < count; i++) v = [v]
     return v
   }
 
   it('a small file whose indented result is just over 10 MiB is refused at every indenting site', async () => {
-    // 30 levels of arrays around 170,000 zeros: about 340 KB compact, about 11 MB indented.
-    const value = { data: nested(30, new Array(170_000).fill(0)) }
+    // 30 levels of arrays (29 around the array of 170,000 zeros): about 340 KB
+    // compact, about 11 MB indented.
+    const value = { data: inArrays(29, new Array(170_000).fill(0)) }
     const text = JSON.stringify(value)
     expect(Buffer.byteLength(text)).toBeLessThan(JSON_TRANSFORM_MAX_FILE_BYTES)
     expect(indentedBytes(value)).toBeGreaterThan(JSON_TRANSFORM_MAX_RESULT_BYTES)
@@ -454,6 +551,56 @@ describe('JsonTransformTool result bound (indented size and depth)', () => {
     }
   })
 
+  it('a 5 MiB file that would indent to about 530 MB is refused before any indented text is built', async () => {
+    // The round-1 shape: 100 nested arrays around about 2.6M zeros, just under the file cap.
+    const depth = 100
+    const count = Math.floor((JSON_TRANSFORM_MAX_FILE_BYTES - 2 * depth + 1) / 2)
+    const text = '['.repeat(depth) + new Array(count).fill('0').join(',') + ']'.repeat(depth)
+    expect(Buffer.byteLength(text)).toBeLessThanOrEqual(JSON_TRANSFORM_MAX_FILE_BYTES)
+    expect(Buffer.byteLength(text)).toBeGreaterThan(JSON_TRANSFORM_MAX_FILE_BYTES - 2)
+    writeFileSync(join(root, 'wide.json'), text)
+    const tool = new JsonTransformTool(root)
+    // Any indenting stringify call is recorded and fails at once, so a bound
+    // checked after the text is built fails here instead of allocating it.
+    const stringify = JSON.stringify
+    const indentCalls: unknown[] = []
+    const spy = vi
+      .spyOn(JSON, 'stringify')
+      .mockImplementation((...args: Parameters<typeof JSON.stringify>) => {
+        if (args[2] !== undefined) {
+          indentCalls.push(args[2])
+          throw new Error('indented text was built')
+        }
+        return stringify(...args)
+      })
+    const results: Array<ReturnType<typeof strip>> = []
+    let wideIndentCalls: number
+    let control: ReturnType<typeof strip>
+    try {
+      // One call per indenting site: the result, stringify at the root, stringify at a path.
+      for (const call of [
+        { operation: 'get' },
+        { operation: 'stringify' },
+        { operation: 'stringify', path: '0' },
+      ]) {
+        results.push(strip(await tool.execute({ file: 'wide.json', ...call })))
+      }
+      wideIndentCalls = indentCalls.length
+      // Control: a small result does reach the indenting stringify, so the spy
+      // sees the calls the tool makes.
+      control = strip(await tool.execute({ input: '{"a":1}', operation: 'parse' }))
+    } finally {
+      spy.mockRestore()
+    }
+    expect(results).toEqual([TOO_LARGE, TOO_LARGE, TOO_LARGE])
+    expect(wideIndentCalls).toBe(0)
+    expect(control).toEqual({
+      content: 'Transform error: indented text was built',
+      is_error: true,
+    })
+    expect(indentCalls).toEqual([2])
+  })
+
   it.each([
     ['a flat object', (pad: string) => ({ k: pad, n: 1, e: [], o: {} })],
     [
@@ -461,7 +608,7 @@ describe('JsonTransformTool result bound (indented size and depth)', () => {
       (pad: string) => ({ a: [[1, [2, { b: pad }]], {}], c: { d: [] } }),
     ],
     ['multi-byte text and escapes', (pad: string) => ({ 'clé\n': ['é\t"', pad, null, true] })],
-    ['a deep chain', (pad: string) => nested(200, { pad })],
+    ['a deep chain', (pad: string) => inArrays(199, { pad })],
   ])(
     '%s: exactly 10 MiB indented is returned whole, one byte more is refused',
     async (_l, shape) => {
@@ -481,9 +628,19 @@ describe('JsonTransformTool result bound (indented size and depth)', () => {
 
   it('256 levels are indented; 257 levels, and a stack-deep chain, are refused with fixed text', async () => {
     const tool = new JsonTransformTool(root)
-    const atLimit = nested(JSON_TRANSFORM_MAX_RESULT_DEPTH, 0)
-    const ok = await tool.execute({ input: JSON.stringify(atLimit), operation: 'parse' })
-    expect(strip(ok)).toEqual({ content: JSON.stringify(atLimit, null, 2), is_error: false })
+    for (const atLimit of [
+      // 256 arrays around a scalar.
+      inArrays(JSON_TRANSFORM_MAX_RESULT_DEPTH, 0),
+      // 255 arrays around an empty object: the object is level 256.
+      inArrays(JSON_TRANSFORM_MAX_RESULT_DEPTH - 1, {}),
+    ]) {
+      const ok = await tool.execute({ input: JSON.stringify(atLimit), operation: 'parse' })
+      expect(strip(ok)).toEqual({ content: JSON.stringify(atLimit, null, 2), is_error: false })
+    }
+    // 257 arrays around a scalar.
+    const overLimit = JSON.stringify(inArrays(JSON_TRANSFORM_MAX_RESULT_DEPTH + 1, 0))
+    expect(strip(await tool.execute({ input: overLimit, operation: 'parse' }))).toEqual(TOO_DEEP)
+    // 257 and 20,000 empty arrays, nested.
     for (const depth of [JSON_TRANSFORM_MAX_RESULT_DEPTH + 1, 20_000]) {
       const deep = '['.repeat(depth) + ']'.repeat(depth)
       writeFileSync(join(root, 'deep.json'), deep)

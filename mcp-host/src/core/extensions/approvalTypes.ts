@@ -54,6 +54,9 @@ export interface ApprovalConfig {
    *   - true  → force approval even if tool.requiresApproval() returns false
    *   - false → skip approval even if tool.requiresApproval() returns true
    * Absent key → fall through to the tool class's own requiresApproval().
+   * A `true` on a name a tool's `approvalAlso(params)` returns also forces that
+   * call: `file_read: true` covers `json_transform {file}`. A `false` there
+   * never loosens the tool.
    *
    * Out of scope for v1: MCP tools (gated separately by serverName__toolName).
    */

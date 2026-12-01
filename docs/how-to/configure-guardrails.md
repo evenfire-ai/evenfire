@@ -84,9 +84,11 @@ As for `json_transform`, hooks receive the real call, named `git_read`.
 
 - In an **interactive** run, a guardrail `ask` creates a pending approval
   scoped to that exact invocation. Its description reads
-  `Guardrail requires approval (<reason>)`. You approve it on the usual
-  surfaces. Once it is approved, the call runs without a second prompt from
-  `spec.approval`. The card shows in every approval mode, including auto and
+  `Guardrail requires approval (<reason>)`. When the ask comes from the
+  `file_read` rules for a file the call reads (`json_transform {file}`), it
+  adds `: file_read rules apply to the files this call reads`. You approve it
+  on the usual surfaces. Once it is approved, the call runs without a second
+  prompt from `spec.approval`. The card shows in every approval mode, including auto and
   allow-all, and offers no Always option.
 - Tasks started by a person's message (Desktop App chat or a messaging
   channel; task source `channel`) are interactive. `cron` and `internal`

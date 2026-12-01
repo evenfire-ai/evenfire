@@ -24,6 +24,7 @@ import type { RequestImageUsage } from '../interfaces'
 import { gitReadReturnsContent } from '../tools/gitRead/definition'
 import type { PendingApproval, ToolCall, ToolResult, ValidationResult } from '../types'
 import type { LoopConfig } from './loopConfig'
+import { nonObjectArgumentsRefusal } from './toolArguments'
 import { executeSingleTool } from './toolUseLoopSingleTool'
 
 const CANCELLED_TEXT = 'Not executed: the task was cancelled.'
@@ -35,14 +36,19 @@ export type ToolCallAdmission =
   | { kind: 'suspend'; approval: PendingApproval; cause?: GateCause }
   | { kind: 'execute'; call: ToolCall; toolIdentity?: ToolIdentity; cause?: GateCause }
 
+/** A tool-lane decision, marked when the `file_read` rules for the call's declared reads gave it. */
+type AdmissionGuardrailDecision = ToolGuardrailDecision & { fromFileReads?: true }
+
 /**
  * A guardrail `ask` card authorizes only the call it shows. For a tool the
  * user denied it is also a denial re-ask, so it never offers Always approve.
+ * When the ask came from the `file_read` rules for the files the call reads,
+ * the description says so: the reason alone names a rule on another tool.
  */
 function guardrailSuspension(
   call: ToolCall,
   config: LoopConfig,
-  reasonCode: string,
+  decision: AdmissionGuardrailDecision,
   denied: boolean
 ): { type: 'suspend'; approval: PendingApproval } {
   const descriptor = config.toolRegistry.get(call.name)?.traceDescriptor?.(call.arguments) ?? {
@@ -58,7 +64,9 @@ function guardrailSuspension(
       tool_kind: descriptor.kind,
       tool_source_ref: descriptor.sourceRef,
       parameters: call.arguments,
-      description: `Guardrail requires approval (${reasonCode})`,
+      description:
+        `Guardrail requires approval (${decision.reasonCode})` +
+        (decision.fromFileReads ? ': file_read rules apply to the files this call reads' : ''),
       tool_call_id: call.id,
       context_snapshot: [],
       ...(denied ? { reask: 'denied' as const } : {}),
@@ -77,12 +85,10 @@ export async function admitToolCall(
   iteration: number
 ): Promise<ToolCallAdmission> {
   let call = inputCall
-  // Every tool's parameters are a JSON object. A provider can still deliver
-  // null, an array or a scalar (an OpenAI-family adapter parses the string
-  // "null" to null); validators read fields of it, so refuse it here, once.
-  let validation: ValidationResult = isArgumentObject(call.arguments)
-    ? config.toolOutputProcessor.beforeExecution(call.name, call.arguments)
-    : { is_valid: false, errors: [ARGUMENTS_NOT_AN_OBJECT] }
+  // Non-object arguments are refused before any validator reads a field of them.
+  let validation: ValidationResult =
+    nonObjectArgumentsRefusal(call.arguments) ??
+    config.toolOutputProcessor.beforeExecution(call.name, call.arguments)
   if (validation.is_valid) {
     validation =
       (await config.toolRegistry.get(call.name)?.validateParams?.(call.arguments)) ?? validation
@@ -137,8 +143,12 @@ export async function admitToolCall(
       }
     }
 
-    let decision = await config.guardrails.decide(toolIdentity, call.arguments)
-    decision = withDerivedFileReads(config, call.name, toolIdentity, decision)
+    const decision = withDerivedFileReads(
+      config,
+      call.name,
+      toolIdentity,
+      await config.guardrails.decide(toolIdentity, call.arguments)
+    )
     config.events.emit({
       type: 'guardrail:decision',
       data: {
@@ -194,7 +204,7 @@ export async function admitToolCall(
       } else {
         recordDecision('tool', 'ask', decision.source, 'ask', decision.reasonCode, mode)
         gate = {
-          ...guardrailSuspension(call, config, decision.reasonCode, denied),
+          ...guardrailSuspension(call, config, decision, denied),
           cause: 'guardrail_ask',
         }
       }
@@ -232,14 +242,15 @@ export async function admitToolCall(
  * the files a native tool call declares with `Tool.fileReads`. Today only
  * `json_transform {file}` declares reads; a tool that reads files without
  * declaring them is not covered. Only a strictly stricter result replaces the
- * call's own decision; the deny and ask branches then act on it as usual.
+ * call's own decision, marked `fromFileReads`; the deny and ask branches then
+ * act on it as usual.
  */
 function withDerivedFileReads(
   config: LoopConfig,
   name: string,
   identity: ToolIdentity,
   own: ToolGuardrailDecision
-): ToolGuardrailDecision {
+): AdmissionGuardrailDecision {
   if (identity.provenance !== 'native') return own
   const reads = config.toolRegistry.get(name)?.fileReads?.(own.effectiveInput)
   if (reads === undefined) return own
@@ -248,13 +259,13 @@ function withDerivedFileReads(
   if (derived.decision === own.decision || !atLeastAsStrict(derived.decision, own.decision)) {
     return own
   }
-  return { ...own, decision: derived.decision, reasonCode: derived.reasonCode, source: 'host_rule' }
-}
-
-const ARGUMENTS_NOT_AN_OBJECT = 'the tool arguments must be a JSON object'
-
-function isArgumentObject(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === 'object' && !Array.isArray(value)
+  return {
+    ...own,
+    decision: derived.decision,
+    reasonCode: derived.reasonCode,
+    source: derived.source,
+    fromFileReads: true,
+  }
 }
 
 function skipped(call: ToolCall): ToolCallAdmission {
