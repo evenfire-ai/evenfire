@@ -56,10 +56,14 @@ export async function resolveUriToHttp(store: ResolveStore, uri: unknown): Promi
   if (typeof uri !== 'string' || uri.length === 0) {
     return { status: 400, body: { error: 'missing_uri' } }
   }
-  // Plain gfs:// input must keep resolving byte-for-byte as before: the link
-  // parser canonicalizes (lower-cases the rid, trims), which would turn a path
-  // lookup such as a file literally named after an upper-case rid into a rid miss.
-  const link = uri.startsWith('gfs://') ? null : parseGfsResourceLink(uri)
+  // Anything that reads as a bare gfs:// URI keeps resolving byte-for-byte as
+  // before, malformed or not. The link parser would also accept it after
+  // trimming surrounding whitespace, matching the scheme case-insensitively and
+  // lower-casing the rid: that turns a 400 such as ` gfs://…` or `GFS://…` into
+  // a 200, and a path lookup such as a file literally named after an upper-case
+  // rid into a rid miss. `\s` is the same set String.prototype.trim strips, so
+  // every input the parser would take as a bare URI stays on the old path.
+  const link = /^\s*gfs:\/\//i.test(uri) ? null : parseGfsResourceLink(uri)
   let resolved: ResolvedResource | null
   try {
     resolved = await resolveGfsUri(store, link ? link.uri : uri)

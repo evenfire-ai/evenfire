@@ -160,7 +160,7 @@ describe('resolveUriToHttp — link formats (I-14)', () => {
       fc.asyncProperty(inputArb, async input => {
         const store = seededStore()
         const actual = await resolveUriToHttp(store, input)
-        const parsed = input.startsWith('gfs://') ? null : parseGfsResourceLink(input)
+        const parsed = /^\s*gfs:\/\//i.test(input) ? null : parseGfsResourceLink(input)
         const expected = parsed
           ? await resolveUriToHttpBefore(store, parsed.uri)
           : await resolveUriToHttpBefore(store, input)
@@ -174,6 +174,22 @@ describe('resolveUriToHttp — link formats (I-14)', () => {
     const out = await resolveUriToHttp(seededStore(), `gfs://main/${RID.toUpperCase()}`)
     expect(out.status).toBe(200)
     expect(out.body).toMatchObject({ name: RID.toUpperCase() })
+  })
+
+  it.each([
+    ['leading space', ` gfs://main/${RID}`],
+    ['leading tab', `\tgfs://main/${RID}`],
+    ['upper-case scheme', `GFS://main/${RID}`],
+    ['mixed-case scheme', `Gfs://main/${RID}`],
+  ])('a bare gfs URI the old route rejected (%s) keeps its old result', async (_label, input) => {
+    const expected = await resolveUriToHttpBefore(seededStore(), input)
+    const out = await resolveUriToHttp(seededStore(), input)
+    expect(out).toEqual(expected)
+    // The link parser does accept this input, so the case is only meaningful
+    // while the old result differs from resolving its canonical form.
+    const canonical = await resolveUriToHttpBefore(seededStore(), `gfs://main/${RID}`)
+    expect(parseGfsResourceLink(input)).toEqual({ uri: `gfs://main/${RID}` })
+    expect(out).not.toEqual(canonical)
   })
 
   it.each([
