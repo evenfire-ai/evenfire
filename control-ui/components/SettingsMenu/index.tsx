@@ -78,9 +78,14 @@ export function SettingsMenu({ active, compact, onNavigate, onLogout }: Settings
         aria-haspopup="menu"
         aria-expanded={open}
         aria-controls={open ? id : undefined}
+        onPointerDown={event => {
+          // Keep focus in the menu until click closes it, avoiding blur reopening it.
+          if (open) event.preventDefault()
+        }}
         onClick={() => {
           initialFocus.current = 'first'
-          setOpen(value => !value)
+          if (open) close()
+          else setOpen(true)
         }}
       >
         <span className="cu-sidebar__icon">

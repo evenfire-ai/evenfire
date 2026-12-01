@@ -78,6 +78,17 @@ describe('Sidebar publisher gating', () => {
     ])
   })
 
+  it('closes the open menu when its trigger is clicked again', async () => {
+    const user = userEvent.setup()
+    render(<SettingsMenu onLogout={vi.fn()} />)
+    const trigger = screen.getByRole('button', { name: 'Settings' })
+    await user.click(trigger)
+    expect(screen.getByRole('menu')).toBeInTheDocument()
+    await user.click(trigger)
+    expect(screen.queryByRole('menu')).not.toBeInTheDocument()
+    expect(trigger).toHaveFocus()
+  })
+
   it.each([
     ['Settings', false, 'After menu'],
     ['Logout', false, 'After menu'],
