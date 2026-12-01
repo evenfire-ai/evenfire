@@ -65,9 +65,6 @@ export async function startExternalRestHttpProcess(
       )
     }
   }
-  if (config.publicBaseUrl && explicitPort < 1) {
-    throw new Error('Recovery HTTP public base URL must include its bound port')
-  }
   const entry = fileURLToPath(
     new URL(
       '../../../external-rest-api/test/helpers/passwordRecoveryHttpServer.mjs',
