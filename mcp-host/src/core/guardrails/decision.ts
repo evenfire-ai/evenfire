@@ -71,6 +71,14 @@ export function pickPresentationReason<I, R>(
   contributions: ReadonlyArray<Contributor<I, R>>,
   decision: Decision
 ): string | undefined {
+  return pickPresentation(contributions, decision)?.reasonCode
+}
+
+/** The contribution whose reason `pickPresentationReason` presents. */
+export function pickPresentation<I, R>(
+  contributions: ReadonlyArray<Contributor<I, R>>,
+  decision: Decision
+): Contributor<I, R> | undefined {
   const matching = contributions.filter(c => c.decision === decision)
   if (matching.length === 0) return undefined
   matching.sort((a, b) => {
@@ -78,5 +86,5 @@ export function pickPresentationReason<I, R>(
     if (r !== 0) return r
     return a.sourceId < b.sourceId ? -1 : a.sourceId > b.sourceId ? 1 : 0
   })
-  return matching[0].reasonCode
+  return matching[0]
 }
