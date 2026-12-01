@@ -257,6 +257,21 @@ async function runOnlyTimer(kind: 'request' | 'backoff'): Promise<void> {
   clock.advance(clock.timers()[0].remaining)
 }
 
+/**
+ * The message the real client gives a read of foo answered with `answer`,
+ * from a read of its own once the switch has sent its last request.
+ */
+async function readMessage(fake: FakeControlApi, answer: WireAnswer): Promise<string> {
+  const oracle = fake.hold({ method: 'GET', path: FOO })
+  const message = getHost('foo', { signal: new AbortController().signal }).then(
+    () => 'no error',
+    (error: unknown) => (error as Error).message
+  )
+  await oracle.arrived
+  oracle.respondWith(answer.status, answer.body)
+  return message
+}
+
 /** Every timer the switch set that was not a request timeout: its backoffs. */
 function backoffs(): number[] {
   return clock.delays.filter(ms => ms !== REQUEST_MS)
@@ -1198,6 +1213,7 @@ describe('Set to Manual now (spec §6.3)', () => {
       ['a 403 on the next PUT', 'put-403'],
       ['a 422 on the next PUT', 'put-422'],
       ['a next read with no version', 'read-no-version'],
+      ['a 403 on the next read', 'read-403'],
     ] as const)(
       'a PUT that got no answer, then %s: may have saved, and that PUT can still apply',
       async (_case, ending) => {
@@ -1219,6 +1235,12 @@ describe('Set to Manual now (spec §6.3)', () => {
           delete unversioned.metadata.resourceVersion
           secondRead.respondWith(200, unversioned)
           message = 'Reload the page to save'
+        } else if (ending === 'read-403') {
+          // control-api's 403 envelope, recorded on a PUT: a 4xx on the read
+          // ends the run.
+          secondRead.respondWith(HOST_PUT_403.status, HOST_PUT_403.body)
+          message = await readMessage(fake, HOST_PUT_403)
+          expect(message, "the client's message for the read").not.toBe('no error')
         } else {
           secondRead.deliverNow()
           await secondPut.arrived
