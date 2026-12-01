@@ -4,6 +4,7 @@ import fs from 'node:fs'
 import fsp from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
+import { isLoopbackProfileUiOrigin, normalizeProfileUiOrigin } from '@clerum/desktop-app-links'
 import {
   canonicalizeDesktopRestEndpoint,
   sameDesktopRestEndpoint,
@@ -203,7 +204,7 @@ function profileUiBaseUrlFromExternalRestApi(externalRestApiBaseUrl: string): st
       return url.toString().replace(/\/$/, '')
     }
 
-    if (url.hostname === '127.0.0.1' || url.hostname === 'localhost' || url.hostname === '[::1]') {
+    if (isLoopbackProfileUiOrigin(url.origin)) {
       url.port = '3001'
       return url.toString().replace(/\/$/, '')
     }
@@ -219,17 +220,13 @@ function deriveProfileUiBaseUrl(externalRestApiBaseUrl: string): string {
   return profileUiBaseUrlFromExternalRestApi(externalRestApiBaseUrl) || 'http://127.0.0.1:3001'
 }
 
-function isLoopbackHostname(hostname: string): boolean {
-  return hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '[::1]'
-}
-
 function sameProfileUiPairingRestEndpoint(left: string, right: string): boolean {
   try {
     const leftUrl = new URL(canonicalizeDesktopRestEndpoint(left))
     const rightUrl = new URL(canonicalizeDesktopRestEndpoint(right))
     const hostsMatch =
       leftUrl.hostname === rightUrl.hostname ||
-      (isLoopbackHostname(leftUrl.hostname) && isLoopbackHostname(rightUrl.hostname))
+      (isLoopbackProfileUiOrigin(leftUrl.origin) && isLoopbackProfileUiOrigin(rightUrl.origin))
 
     return (
       hostsMatch &&
@@ -253,9 +250,7 @@ export function getActiveDeploymentProfileUiBaseUrl(): string {
     sameProfileUiPairingRestEndpoint(externalRestApiBaseUrl, configuredProfileUiRestBaseUrl)
 
   if (explicitPairMatches) {
-    const explicitProfileUiBaseUrl = normalizeConfiguredProfileUiOrigin(
-      config.desktopProfileUiBaseUrl
-    )
+    const explicitProfileUiBaseUrl = normalizeProfileUiOrigin(config.desktopProfileUiBaseUrl)
     if (!explicitProfileUiBaseUrl) {
       throw new Error(
         'Cannot resolve a shareable Profile UI link for the active desktop deployment'
@@ -263,8 +258,10 @@ export function getActiveDeploymentProfileUiBaseUrl(): string {
     }
 
     const restUrl = new URL(canonicalizeDesktopRestEndpoint(externalRestApiBaseUrl))
-    const explicitProfileUrl = new URL(explicitProfileUiBaseUrl)
-    if (isLoopbackHostname(restUrl.hostname) && !isLoopbackHostname(explicitProfileUrl.hostname)) {
+    if (
+      isLoopbackProfileUiOrigin(restUrl.origin) &&
+      !isLoopbackProfileUiOrigin(explicitProfileUiBaseUrl)
+    ) {
       throw new Error(
         'Cannot resolve a shareable Profile UI link for the active desktop deployment'
       )
@@ -282,25 +279,6 @@ function hasExplicitProfileUiBaseUrl(): boolean {
 }
 
 const configuredProfileUiRestBaseUrl = process.env.EXTERNAL_REST_API_BASE_URL?.trim() || null
-
-function normalizeConfiguredProfileUiOrigin(value: string): string | null {
-  try {
-    const url = new URL(value)
-    if (
-      !['http:', 'https:'].includes(url.protocol) ||
-      url.username ||
-      url.password ||
-      url.pathname !== '/' ||
-      url.search ||
-      url.hash
-    ) {
-      return null
-    }
-    return url.origin
-  } catch {
-    return null
-  }
-}
 
 function runtimeConfigDirectoryPath(): string {
   const explicit = explicitRuntimeConfigPath()
