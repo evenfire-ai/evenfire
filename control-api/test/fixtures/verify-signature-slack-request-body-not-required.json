@@ -1,0 +1,6 @@
+{
+  "timestamp": "1764500000",
+  "signature": "v0=fake-fixture-signature",
+  "rawBodyBase64": "eyJ0eXBlIjoidXJsX3ZlcmlmaWNhdGlvbiIsImNoYWxsZW5nZSI6ImZpeHR1cmUtY2hhbGxlbmdlIn0=",
+  "botIdentity": "not_required"
+}

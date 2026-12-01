@@ -22,6 +22,7 @@ import {
   type FakeTeamsTarget,
   type RecordedHandoff,
   type RecordedSlackVerify,
+  slackVerifySuccessBody,
   startFakeChannelReader,
   startFakeControlApi,
   waitForHandoffs,
@@ -2159,6 +2160,20 @@ describe('Slack bot identity, mentions and per-channel dedupe', () => {
     name: 'teams-two',
     appId: 'teams-app-two',
   }
+  // A target whose control-api answers 200 without a host ref.
+  const TARGET_NO_HOST_REF: FakeSlackTarget = {
+    ...TARGET_A,
+    targetId: 'slack:bot-a-no-host-ref',
+    hostRef: 'host-a-no-host-ref',
+    name: 'slack-a-no-host-ref',
+  }
+  // A Teams target whose control-api answers 200 without the ref and the app id.
+  const TEAMS_NO_REF: FakeTeamsTarget = {
+    ...TEAMS_ONE,
+    targetId: 'teams:bot-no-ref',
+    hostRef: 'host-teams-no-ref',
+    name: 'teams-no-ref',
+  }
 
   let controlApi: FakeControlApi
   let channelReader: FakeChannelReader
@@ -2251,8 +2266,25 @@ describe('Slack bot identity, mentions and per-channel dedupe', () => {
         TARGET_A_NO_TOKEN,
         TARGET_A_BAD_SIGNATURE,
         TARGET_A_OPEN_ALIAS,
+        TARGET_NO_HOST_REF,
       ],
-      teamsTargets: [TEAMS_ONE, TEAMS_TWO, TEAMS_ONE_ALIAS],
+      teamsTargets: [TEAMS_ONE, TEAMS_TWO, TEAMS_ONE_ALIAS, TEAMS_NO_REF],
+    })
+    controlApi.setSlackVerifyResponse(TARGET_NO_HOST_REF.targetId, {
+      status: 200,
+      body: { ...slackVerifySuccessBody(TARGET_NO_HOST_REF, 'required'), hostRef: '' },
+    })
+    controlApi.setTeamsResolveResponse(TEAMS_NO_REF.targetId, {
+      status: 200,
+      body: {
+        ok: true,
+        hostRef: TEAMS_NO_REF.hostRef,
+        providerWorkspaceId: TEAMS_NO_REF.providerWorkspaceId,
+        tenantId: TEAMS_NO_REF.providerWorkspaceId,
+        replyOnlyWhenMentioned: TEAMS_NO_REF.replyOnlyWhenMentioned,
+        channelName: TEAMS_NO_REF.name,
+        channelNamespace: TEAMS_NO_REF.namespace,
+      },
     })
     controlApi.setSlackIdentityResponse(TARGET_A_NO_TOKEN.targetId, {
       status: 409,
@@ -2332,6 +2364,54 @@ describe('Slack bot identity, mentions and per-channel dedupe', () => {
     await waitForHandoffs(channelReader, 1)
     expect(channelReader.handoffs).toHaveLength(1)
     expect(channelReader.handoffs[0]!.host).toBe(TARGET_A.hostRef)
+  })
+
+  it('a verify-signature 200 without a host ref is a 502 to Slack and nothing is handed off', async () => {
+    const ts = nextTs()
+    const refused = await deliverHuman(TARGET_NO_HOST_REF, 'message', `${mention(BOT_A_USER_ID)} hi`, ts)
+    expect(refused).toEqual({ status: 502, body: { error: 'control_api_target_incomplete' } })
+    expect(verifyCallsFor(TARGET_NO_HOST_REF)).toBe(1)
+
+    // Positive control: the same message at a target whose answer is complete.
+    const accepted = await deliverHuman(TARGET_A, 'message', `${mention(BOT_A_USER_ID)} hi`, ts)
+    expect(accepted).toEqual({ status: 200, body: { ok: true } })
+    await waitForHandoffs(channelReader, 1)
+    expect(channelReader.handoffs).toHaveLength(1)
+    expect(channelReader.handoffs[0]!.host).toBe(TARGET_A.hostRef)
+  })
+
+  it('a Teams resolve 200 without the ref and the app id is a 502 channel_ref_missing', async () => {
+    const body = JSON.stringify({
+      type: 'message',
+      id: 'teams-activity-no-ref-1',
+      text: '<at>one</at> status please',
+      serviceUrl: 'https://smba.trafficmanager.net/amer/',
+      from: { id: 'teams-user-1' },
+      conversation: {
+        id: '19:channel-1@thread.tacv2',
+        conversationType: 'channel',
+        tenantId: 'tenant-1',
+      },
+      replyToId: 'root-post-1',
+      channelData: {
+        tenant: { id: 'tenant-1' },
+        channel: { id: '19:channel-1@thread.tacv2' },
+      },
+    })
+    const headers = { authorization: 'Bearer teams-fake-token' }
+
+    const refused = await postWebhook(cfg, 'teams', body, headers, TEAMS_NO_REF.targetId)
+    expect(refused).toEqual({ status: 502, body: { error: 'channel_ref_missing' } })
+    expect(controlApi.teamsResolveCalls).toEqual([TEAMS_NO_REF.targetId])
+    expect(verifyTeamsAuthorization).not.toHaveBeenCalled()
+
+    // Positive control: the same activity at a target whose answer is complete.
+    const accepted = await postWebhook(cfg, 'teams', body, headers, TEAMS_ONE.targetId)
+    expect(accepted).toEqual({ status: 200, body: { ok: true } })
+    expect(verifyTeamsAuthorization).toHaveBeenCalledOnce()
+    await waitForHandoffs(channelReader, 1)
+    expect(channelReader.handoffs).toHaveLength(1)
+    expect(channelReader.handoffs[0]!.host).toBe(TEAMS_ONE.hostRef)
   })
 
   it('two Teams targets receive one activity id', async () => {
@@ -2444,6 +2524,133 @@ describe('Slack bot identity, mentions and per-channel dedupe', () => {
     await new Promise(resolve => setTimeout(resolve, 30))
     expect(channelReader.handoffs).toHaveLength(1)
     expect(channelReader.handoffs[0]!.host).toBe(TEAMS_ONE.hostRef)
+  })
+
+  // S19c: the same rule at every other site that marks a provider event seen. Each test
+  // delivers one event through the canonical and the alias URL of one channel; the alias
+  // delivery reaches auth, so only the dedupe can drop it.
+  async function calledOnce(mock: ReturnType<typeof vi.fn>): Promise<void> {
+    await vi.waitFor(() => expect(mock).toHaveBeenCalled())
+    await new Promise(resolve => setTimeout(resolve, 30))
+    expect(mock).toHaveBeenCalledTimes(1)
+  }
+
+  it('a Slack verify enrolment delivered again through another URL of the same channel is ignored', async () => {
+    const payload = slackHumanEvent({
+      eventType: 'message',
+      text: `${mention(BOT_A_USER_ID)} verify 654321`,
+      ts: nextTs(),
+    })
+
+    const first = await deliverSlack(TARGET_A_OPEN, payload)
+    const alias = await deliverSlack(TARGET_A_OPEN_ALIAS, payload)
+
+    expect(first).toEqual({ status: 200, body: { ok: true } })
+    expect(alias).toEqual({ status: 200, body: { ok: true, ignored: true } })
+    expect(verifyCallsFor(TARGET_A_OPEN_ALIAS)).toBe(1)
+    await calledOnce(handoffSlackEnrollmentToChannelReader)
+    expect(channelReader.handoffs.map(handoff => handoff.body.kind)).toEqual(['slack.enrollment'])
+  })
+
+  it('a Slack tool approval action delivered again through another URL of the same channel is ignored', async () => {
+    const payload = {
+      type: 'block_actions',
+      trigger_id: 'trigger-alias-tool-1',
+      user: { id: HUMAN_USER_ID },
+      team: { id: SLACK_TEAM_ID },
+      channel: { id: SLACK_CHANNEL_ID },
+      message: { ts: '1800000999.000002', thread_ts: '1800000999.000001' },
+      actions: [{ value: 'tool:d:aliasDedupeAct01' }],
+    }
+
+    const first = await postSlackForm(TARGET_A_OPEN, payload)
+    const alias = await postSlackForm(TARGET_A_OPEN_ALIAS, payload)
+
+    expect(first).toEqual({ status: 200, body: { ok: true } })
+    expect(alias).toEqual({ status: 200, body: { ok: true, ignored: true } })
+    expect(verifyCallsFor(TARGET_A_OPEN_ALIAS)).toBe(1)
+    await calledOnce(handoffSlackMessageToChannelReader)
+    expect(vi.mocked(handoffSlackMessageToChannelReader).mock.calls[0]![2]).toMatchObject({
+      content: 'tool:d:aliasDedupeAct01',
+    })
+  })
+
+  it('a Teams file consent delivered again through another URL of the same channel is ignored', async () => {
+    const { handoffTeamsFileConsentToChannelReader: fileConsentHandoff } = await import(
+      '../src/channelReaderClient.js'
+    )
+    vi.mocked(fileConsentHandoff).mockResolvedValue({ ok: true })
+    const body = JSON.stringify({
+      type: 'invoke',
+      name: 'fileConsent/invoke',
+      id: 'consent-activity-alias-1',
+      serviceUrl: 'https://smba.trafficmanager.net/amer/',
+      from: { id: 'teams-user-1' },
+      conversation: {
+        id: 'personal-conversation-alias-1',
+        conversationType: 'personal',
+        tenantId: 'tenant-1',
+      },
+      channelData: { tenant: { id: 'tenant-1' } },
+      value: {
+        action: 'accept',
+        context: { workflowRunId: WORKFLOW_RUN_ID, artifactName: 'result.pdf' },
+        uploadInfo: {
+          contentUrl: 'https://tenant.sharepoint.com/result.pdf',
+          uploadUrl: 'https://tenant.sharepoint.com/upload-session',
+          uniqueId: 'file-alias-1',
+          name: 'result.pdf',
+          fileType: 'pdf',
+        },
+      },
+    })
+    const headers = { authorization: 'Bearer teams-fake-token' }
+
+    const first = await postWebhook(cfg, 'teams', body, headers, TEAMS_ONE.targetId)
+    const alias = await postWebhook(cfg, 'teams', body, headers, TEAMS_ONE_ALIAS.targetId)
+
+    expect(first.status).toBe(200)
+    expect(alias).toEqual({ status: 200, body: { ok: true, ignored: true } })
+    expect(controlApi.teamsResolveCalls).toEqual([TEAMS_ONE.targetId, TEAMS_ONE_ALIAS.targetId])
+    await calledOnce(vi.mocked(fileConsentHandoff))
+    expect(vi.mocked(fileConsentHandoff).mock.calls[0]![2]).toMatchObject({
+      action: 'accept',
+      providerConversationId: 'personal-conversation-alias-1',
+    })
+  })
+
+  it('a Teams verify enrolment delivered again through another URL of the same channel is ignored', async () => {
+    const { handoffTeamsEnrollmentToChannelReader: enrollmentHandoff } = await import(
+      '../src/channelReaderClient.js'
+    )
+    vi.mocked(enrollmentHandoff).mockResolvedValue({ ok: true })
+    const body = JSON.stringify({
+      type: 'message',
+      id: 'teams-activity-alias-verify-1',
+      text: '<at>one</at> verify 654321',
+      serviceUrl: 'https://smba.trafficmanager.net/amer/',
+      from: { id: 'teams-user-1' },
+      conversation: {
+        id: '19:channel-1@thread.tacv2',
+        conversationType: 'channel',
+        tenantId: 'tenant-1',
+      },
+      replyToId: 'root-post-1',
+      channelData: {
+        tenant: { id: 'tenant-1' },
+        channel: { id: '19:channel-1@thread.tacv2' },
+      },
+    })
+    const headers = { authorization: 'Bearer teams-fake-token' }
+
+    const first = await postWebhook(cfg, 'teams', body, headers, TEAMS_ONE.targetId)
+    const alias = await postWebhook(cfg, 'teams', body, headers, TEAMS_ONE_ALIAS.targetId)
+
+    expect(first.status).toBe(200)
+    expect(alias).toEqual({ status: 200, body: { ok: true, ignored: true } })
+    expect(controlApi.teamsResolveCalls).toEqual([TEAMS_ONE.targetId, TEAMS_ONE_ALIAS.targetId])
+    await calledOnce(vi.mocked(enrollmentHandoff))
+    expect(vi.mocked(enrollmentHandoff).mock.calls[0]![2]).toMatchObject({ nonce: '654321' })
   })
 
   it.each([

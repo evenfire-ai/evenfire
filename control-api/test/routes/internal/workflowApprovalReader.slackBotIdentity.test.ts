@@ -25,6 +25,15 @@ const NO_IDENTITY_BODY_FIXTURE = new URL(
   '../../fixtures/verify-signature-slack-success-body-no-identity.json',
   import.meta.url
 )
+// The request bodies the reader's contract test shows the reader sends.
+const REQUIRED_REQUEST_FIXTURE = new URL(
+  '../../fixtures/verify-signature-slack-request-body-required.json',
+  import.meta.url
+)
+const NOT_REQUIRED_REQUEST_FIXTURE = new URL(
+  '../../fixtures/verify-signature-slack-request-body-not-required.json',
+  import.meta.url
+)
 
 let fake: FakeSlackAuthTest
 let previousSlackApiRoot: string
@@ -315,6 +324,45 @@ describe('verify-signature reads the target bot identity with auth.test when req
     expect(signed.status).toBe(200)
     expect(authTestRequests()).toEqual([{ path: '/api/auth.test', token: BOT_TOKEN }])
   })
+
+  it.each([
+    ['required', REQUIRED_REQUEST_FIXTURE, SUCCESS_BODY_FIXTURE, 1],
+    ['not_required', NOT_REQUIRED_REQUEST_FIXTURE, NO_IDENTITY_BODY_FIXTURE, 0],
+  ] as const)(
+    'the %s request body the reader sends is answered with its success body',
+    async (botIdentity, requestFile, responseFile, authTestCalls) => {
+      const targetId = await seedSlackTarget(gateway)
+      fake.identity(BOT_TOKEN, WORKSPACE_ID, BOT_USER_ID)
+      const fixture = JSON.parse(readFileSync(requestFile, 'utf8')) as Record<string, unknown>
+      expect(Object.keys(fixture).sort()).toEqual(
+        ['botIdentity', 'rawBodyBase64', 'signature', 'timestamp'].sort()
+      )
+      expect(fixture.botIdentity).toBe(botIdentity)
+      // Only the timestamp and the signature are replaced, to fall inside the
+      // route's five-minute window; the signed bytes are the fixture's.
+      const rawBody = Buffer.from(String(fixture.rawBodyBase64), 'base64')
+      const timestamp = `${Math.floor(Date.now() / 1000)}`
+      const body = {
+        ...fixture,
+        timestamp,
+        signature: slackSignature(SIGNING_SECRET, timestamp, rawBody),
+      }
+
+      const res = await request(app)
+        .post(
+          `/api/v1/internal/workflow-approval-reader/slack-targets/${encodeURIComponent(
+            targetId
+          )}/verify-signature`
+        )
+        .set('authorization', `Bearer ${READER_TOKEN}`)
+        .set('x-service-token', 'workflow-approval-reader')
+        .send(body)
+
+      expect(res.status).toBe(200)
+      expect(res.body).toEqual(JSON.parse(readFileSync(responseFile, 'utf8')))
+      expect(authTestRequests()).toHaveLength(authTestCalls)
+    }
+  )
 
   it("a request without botIdentity is the dev reader's", async () => {
     const targetId = await seedSlackTarget(gateway)

@@ -16,6 +16,16 @@ const CONTROL_API_VERIFY_SIGNATURE_BODY_NO_IDENTITY = new URL(
   '../../control-api/test/fixtures/verify-signature-slack-success-body-no-identity.json',
   import.meta.url
 )
+// The verify-signature request bodies this package sends, one per identity request;
+// control-api's route test re-signs each one and posts it to the real route.
+const VERIFY_SIGNATURE_REQUEST_BODY_REQUIRED = new URL(
+  '../../control-api/test/fixtures/verify-signature-slack-request-body-required.json',
+  import.meta.url
+)
+const VERIFY_SIGNATURE_REQUEST_BODY_NOT_REQUIRED = new URL(
+  '../../control-api/test/fixtures/verify-signature-slack-request-body-not-required.json',
+  import.meta.url
+)
 
 function readBody(file: URL): Record<string, unknown> {
   return JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown>
@@ -93,6 +103,43 @@ describe('bodies exchanged with the real producers and consumers', () => {
       expect(fetchMock).toHaveBeenCalledOnce()
       const [, init] = fetchMock.mock.calls[0]! as [string, RequestInit]
       expect(JSON.parse(String(init.body))).toMatchObject({ botIdentity: 'not_required' })
+    }
+  )
+
+  it.each([
+    ['required', VERIFY_SIGNATURE_REQUEST_BODY_REQUIRED, CONTROL_API_VERIFY_SIGNATURE_BODY],
+    [
+      'not_required',
+      VERIFY_SIGNATURE_REQUEST_BODY_NOT_REQUIRED,
+      CONTROL_API_VERIFY_SIGNATURE_BODY_NO_IDENTITY,
+    ],
+  ] as const)(
+    'posts the %s verify-signature request body control-api consumes',
+    async (botIdentity, requestFile, responseFile) => {
+      const fixture = readBody(requestFile)
+      expect(fixture.botIdentity).toBe(botIdentity)
+      const fetchMock = vi.fn().mockResolvedValue({
+        ok: true,
+        status: 200,
+        json: async () => readBody(responseFile),
+      })
+      vi.stubGlobal('fetch', fetchMock)
+      const request = {
+        targetId: 'slack:target-a',
+        timestamp: String(fixture.timestamp),
+        signature: String(fixture.signature),
+        rawBody: Buffer.from(String(fixture.rawBodyBase64), 'base64'),
+      }
+
+      const result =
+        botIdentity === 'required'
+          ? await verifySlackTargetSignature(cfg(), { ...request, botIdentity: 'required' })
+          : await verifySlackTargetSignature(cfg(), { ...request, botIdentity: 'not_required' })
+
+      expect(result.ok).toBe(true)
+      expect(fetchMock).toHaveBeenCalledOnce()
+      const [, init] = fetchMock.mock.calls[0]! as [string, RequestInit]
+      expect(JSON.parse(String(init.body))).toEqual(fixture)
     }
   )
 

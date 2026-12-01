@@ -60,7 +60,12 @@ parse → normalize → dispatch. Normalized payloads become one of:
   `botUserId` is refused with `502 slack_bot_user_id_missing`. Every other
   payload (`url_verification` challenges, button clicks, other events, a body
   that does not parse) is verified with `botIdentity: 'not_required'`, so it
-  needs neither the bot token nor `auth.test`.
+  needs neither the bot token nor `auth.test`. Whatever the identity request,
+  a verify-signature answer without a non-empty `communicationChannelRef` is
+  refused with `502 channel_ref_missing`, and one without a non-empty `hostRef`
+  with `502 control_api_target_incomplete`. A Teams target resolve answer is
+  refused the same way, and also with `502 control_api_target_incomplete` when
+  it lacks `providerWorkspaceId`.
 
 Slack and Teams button decisions are acknowledged with `200` immediately and
 submitted in the background, once. The original message is updated when the
