@@ -231,6 +231,14 @@ describe.each([
   ['inline new-chat', true],
   ['docked conversation', false],
 ])('ComposerPanel %s', (_name, inline) => {
+  it('uses the Ant Design default surface for the add-context trigger', () => {
+    render(<ComposerPanel inline={inline} />)
+
+    const trigger = screen.getByRole('button', { name: 'Add context' })
+    expect(trigger.classList.contains('ant-btn-default')).toBe(true)
+    expect(trigger.classList.contains('ant-btn-text')).toBe(false)
+  })
+
   it('closes a submenu immediately when hover moves to another action', async () => {
     render(<ComposerPanel inline={inline} />)
     fireEvent.click(screen.getByRole('button', { name: 'Add context' }))
