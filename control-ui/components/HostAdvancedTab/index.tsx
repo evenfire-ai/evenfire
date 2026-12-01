@@ -55,28 +55,38 @@ export function HostAdvancedTab({
         options={ADVANCED_SUB_TABS.map(tab => ({ label: tab.label, value: tab.key }))}
       />
 
-      <p className="cu-muted">
-        Per-tool approval moved to the{' '}
-        <Link href={CONTROL_ROUTES.agents.tab(hostName, 'approval-settings')}>Approvals tab</Link>.
-      </p>
-
       <div className="cu-advanced-section">
-        {subTab === 'hooks' &&
-          (initialLoading ? (
-            <div className="cu-empty" role="status" aria-label="Loading guardrail hooks">
-              Loading…
-            </div>
-          ) : (
-            <HostGuardrailsSection
-              busy={busy}
-              canWrite={
-                true /* TODO: wire to actual host:write check if/when per-field RBAC lands */
-              }
-              initialGuardrails={initialGuardrails}
-              onSave={onSaveGuardrails}
-              showAddAction={false}
-            />
-          ))}
+        {subTab === 'hooks' && (
+          <>
+            {/* In the Hooks panel, where Advanced opens: per-tool approval was
+                the sub-tab beside it. */}
+            <p className="cu-muted">
+              Per-tool approval moved to the{' '}
+              <Link
+                className="cu-link"
+                href={CONTROL_ROUTES.agents.tab(hostName, 'approval-settings')}
+              >
+                Approvals tab
+              </Link>
+              .
+            </p>
+            {initialLoading ? (
+              <div className="cu-empty" role="status" aria-label="Loading guardrail hooks">
+                Loading…
+              </div>
+            ) : (
+              <HostGuardrailsSection
+                busy={busy}
+                canWrite={
+                  true /* TODO: wire to actual host:write check if/when per-field RBAC lands */
+                }
+                initialGuardrails={initialGuardrails}
+                onSave={onSaveGuardrails}
+                showAddAction={false}
+              />
+            )}
+          </>
+        )}
 
         {subTab === 'env' && <HostEnvTable hostRef={hostName} onActionsChange={onActionsChange} />}
       </div>
