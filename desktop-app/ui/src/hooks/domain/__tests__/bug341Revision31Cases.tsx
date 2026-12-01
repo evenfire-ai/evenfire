@@ -2,7 +2,9 @@
 import React from 'react'
 import { expect, it, vi } from 'vitest'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import type { Queries } from '@testing-library/dom'
 import { act, cleanup, fireEvent, render, waitFor, within } from '@testing-library/react'
+import type { RenderResult } from '@testing-library/react'
 import fc from 'fast-check'
 import { promises as fs, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
@@ -25,7 +27,7 @@ vi.mock('react', async load => {
     settled: () => trace.settled++,
     catalogEnqueued: (action, dispatch) => {
       trace.enqueues++
-      dispatch(previous => {
+      dispatch((previous: unknown) => {
         const next = typeof action === 'function' ? action(previous) : action
         const prop = process.env.BUG341_ROWS_PROP ?? 'rows'
         if (next === previous || (prop && (next as any)[prop] === (previous as any)[prop]))
@@ -138,7 +140,7 @@ async function run(plan: Plan, scheduler: fc.Scheduler) {
     hideWork: Promise<void> | undefined
   let active = false
   let controller: ReturnType<typeof renderController> | undefined
-  let nav: ReturnType<typeof render> | undefined
+  let nav: RenderResult<Queries> | undefined
   const now = Date.now.bind(Date)
   vi.spyOn(Date, 'now').mockImplementation(() => now() + clockDelta)
   for (const [host, id] of [

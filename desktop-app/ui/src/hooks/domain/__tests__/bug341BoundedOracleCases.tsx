@@ -2,7 +2,9 @@
 import React from 'react'
 import { afterEach, expect, it, vi } from 'vitest'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import type { Queries } from '@testing-library/dom'
 import { act, cleanup, fireEvent, render, waitFor, within } from '@testing-library/react'
+import type { RenderResult } from '@testing-library/react'
 import fc from 'fast-check'
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
@@ -39,8 +41,9 @@ vi.mock('react', async importOriginal => {
       commitTrace.catalogEvaluationsByEnqueue[enqueueId] = 0
       const wrappedAction = (previous: unknown) => {
         commitTrace.catalogEvaluations++
-        commitTrace.catalogEvaluationsByEnqueue[enqueueId]++
-        return action(previous)
+        commitTrace.catalogEvaluationsByEnqueue[enqueueId] =
+          (commitTrace.catalogEvaluationsByEnqueue[enqueueId] ?? 0) + 1
+        return (action as (previous: unknown) => unknown)(previous)
       }
       if (commitTrace.deferFirstCatalogEnqueue && enqueueId === 1) {
         // Keep the real updater pending through the helper's owner replacement.
@@ -275,7 +278,7 @@ async function observe(
   const scheduled: Pending[] = []
   const calls: string[] = []
   let controller: ReturnType<typeof renderController> | undefined
-  let nav: ReturnType<typeof render> | undefined
+  let nav: RenderResult<Queries> | undefined
   let suspendControllerRender = false
   let controllerRenderSuspensions = 0
   let releaseControllerRender!: () => void
@@ -701,10 +704,10 @@ async function observe(
         input,
       }
     }
-    expect(!!exact(nav.container, target)?.querySelector(`[aria-label="${label}"]`)).toBe(
+    expect(!!exact(nav!.container, target)?.querySelector(`[aria-label="${label}"]`)).toBe(
       input.field === 'true'
     )
-    expect(!!exact(nav.container, sibling)?.querySelector(`[aria-label="${label}"]`)).toBe(true)
+    expect(!!exact(nav!.container, sibling)?.querySelector(`[aria-label="${label}"]`)).toBe(true)
     if (boundary === 'interrupt') {
       commitTrace.active = true
       commitTrace.catalogEnqueues = 0
@@ -749,10 +752,10 @@ async function observe(
         true
       )
       expect(
-        within(exact(nav.container, target)!).queryByRole('status', { name: label })
+        within(exact(nav!.container, target)!).queryByRole('status', { name: label })
       ).not.toBeNull()
       expect(
-        within(exact(nav.container, sibling)!).queryByRole('status', { name: label })
+        within(exact(nav!.container, sibling)!).queryByRole('status', { name: label })
       ).not.toBeNull()
       return {
         disk: true,
@@ -1008,14 +1011,14 @@ async function observe(
       if (needsMixedClearBaseline) {
         repaint()
         expect(
-          within(exact(nav.container, target)!).queryByRole('status', { name: label })
+          within(exact(nav!.container, target)!).queryByRole('status', { name: label })
         ).not.toBeNull()
         if (input.result === 'pre-write-reject') {
           await flushGate('clear:1')
           repaint()
           expect(fulfilledClears).toBe(0)
           expect(
-            within(exact(nav.container, target)!).queryByRole('status', { name: label })
+            within(exact(nav!.container, target)!).queryByRole('status', { name: label })
           ).not.toBeNull()
           await flushGate('clear:2')
         } else {
@@ -1023,7 +1026,7 @@ async function observe(
           repaint()
           expect(fulfilledClears).toBe(1)
           expect(
-            within(exact(nav.container, target)!).queryByRole('status', { name: label })
+            within(exact(nav!.container, target)!).queryByRole('status', { name: label })
           ).toBeNull()
           await flushGate('clear:2')
         }
@@ -1031,7 +1034,7 @@ async function observe(
           repaint()
           expect(fulfilledClears).toBe(1)
           expect(
-            within(exact(nav.container, target)!).queryByRole('status', { name: label })
+            within(exact(nav!.container, target)!).queryByRole('status', { name: label })
           ).toBeNull()
         }
       } else if (!input.delayedReply) {
@@ -1047,10 +1050,10 @@ async function observe(
         expect(fulfilledClears).toBe(0)
         expect(rejections.filter(e => e.name === 'chat.clearUnreadTerminal')).toHaveLength(2)
         expect(
-          within(exact(nav.container, target)!).queryByRole('status', { name: label })
+          within(exact(nav!.container, target)!).queryByRole('status', { name: label })
         ).not.toBeNull()
         expect(
-          within(exact(nav.container, sibling)!).queryByRole('status', { name: label })
+          within(exact(nav!.container, sibling)!).queryByRole('status', { name: label })
         ).not.toBeNull()
       }
       if (input.order === 'after-clear') await refresh()
@@ -1145,7 +1148,7 @@ async function observe(
     const rows = current().latestChatSessions
     expect(rows.filter(row => row.agentRef === target && row.id === key)).toHaveLength(1)
     const observedRow = rows.find(row => row.agentRef === target && row.id === key)
-    const targetRow = exact(nav.container, target)
+    const targetRow = exact(nav!.container, target)
     expect(targetRow).not.toBeNull()
     if (input.scopeDiscard || inter?.replace) {
       expect(observedRow?.title).toBe('New owner target')
@@ -1153,7 +1156,7 @@ async function observe(
     }
     if (sameAgentControl && !inter?.replace) {
       expect(
-        within(exact(nav.container, target, unrelated)!).queryByRole('status', { name: label })
+        within(exact(nav!.container, target, unrelated)!).queryByRole('status', { name: label })
       ).not.toBeNull()
       expect(
         (await store.getIndex(target)).chats.find(row => row.id === unrelated)?.unreadTerminal
@@ -1184,7 +1187,7 @@ async function observe(
       disk:
         (await store.getIndex(target)).chats.find(row => row.id === key)?.unreadTerminal === true,
       latest: !!within(targetRow!).queryByRole('status', { name: label }),
-      sibling: !!within(exact(nav.container, sibling)!).queryByRole('status', { name: label }),
+      sibling: !!within(exact(nav!.container, sibling)!).queryByRole('status', { name: label }),
       selected: current().chatList.find(row => row.id === key)?.unreadTerminal,
       field: observedRow?.unreadTerminal,
       calls,
