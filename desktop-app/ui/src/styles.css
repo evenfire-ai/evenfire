@@ -12658,6 +12658,51 @@ pre {
   text-align: right;
 }
 
+/* ── All sessions ─────────────────────────────────────────────────────── */
+
+.all-sessions-card {
+  display: grid;
+  gap: var(--space-3);
+}
+
+.all-sessions-toolbar {
+  display: flex;
+  justify-content: flex-end;
+}
+
+.all-sessions-toolbar .ui-field {
+  min-width: 220px;
+}
+
+/* The row wrapper only carries the row's identity attributes for tests and
+   automation; `display: contents` lets the button inside be the grid row. */
+.all-sessions-row {
+  display: contents;
+}
+
+.all-sessions-row__title {
+  display: grid;
+  gap: var(--space-0-5);
+}
+
+.all-sessions-row__primary,
+.all-sessions-row__secondary,
+.all-sessions-row__agent {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.all-sessions-row__primary {
+  font-weight: var(--font-weight-medium);
+}
+
+.all-sessions-row__secondary,
+.all-sessions-row__time {
+  font-size: var(--font-size-sm);
+  color: var(--text-dim);
+}
+
 @media (max-width: 1220px) {
   .user-email {
     display: none;

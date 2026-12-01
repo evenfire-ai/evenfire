@@ -50,6 +50,7 @@ function StorageDeleteSidebar() {
       onNewChat={() => undefined}
       onOpenSandboxUiApp={() => undefined}
       onSelect={nav.handleNavSelect}
+      onShowAllSessions={vi.fn()}
       onOpenFilesSection={() => undefined}
       onOpenPreviewSection={() => undefined}
       pushToast={pushToast}

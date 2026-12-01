@@ -2,6 +2,7 @@ import { vi } from 'vitest'
 import { AgentTaskTrackerProvider } from '@contexts/AgentTaskTrackerContext'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { act, cleanup, render, screen } from '@testing-library/react'
+import { accessCatalogFromWire } from '@components/agents/__tests__/__fixtures__/accessCatalog'
 import { installAppControllerClerum } from '@hooks/domain/__tests__/__fixtures__/appControllerHarness'
 import {
   serverSessionMessages,
@@ -35,6 +36,21 @@ type ChatTimes = typeof DEFAULT_CHAT_TIMES
 
 let chatTimes: ChatTimes = { ...DEFAULT_CHAT_TIMES }
 
+type ExtraChat = { agentRef: typeof A | typeof B; id: string; title: string; at: string }
+let extraChats: ExtraChat[] = []
+
+/**
+ * Adds chats to agent A or B for the current test, in both the local index and
+ * the server catalog. The sidebar previews only the newest sessions, so a test
+ * that needs "Show all" adds enough of them. `setUpShellEnvironment` clears them.
+ */
+export function addChats(chats: ExtraChat[]) {
+  extraChats = [...extraChats, ...chats]
+}
+
+const extraChatsOf = (agentRef: string) =>
+  extraChats.filter(chat => chat.agentRef === (agentRef === A ? A : B))
+
 /**
  * Overrides the activity time of chats X/Y/Z for the current test. Both the local
  * index and the server catalog read it, so per-agent recency (`pickLatestAgent`)
@@ -57,6 +73,15 @@ export function indexFor(agentRef: string): ChatIndex {
           { id: Y, title: 'Chat Y', createdAt: T_Y, updatedAt: T_Y, messageCount: 2 },
         ]
       : [{ id: Z, title: 'Chat Z', createdAt: T_Z, updatedAt: T_Z, messageCount: 2 }]
+  for (const chat of extraChatsOf(agentRef)) {
+    chats.push({
+      id: chat.id,
+      title: chat.title,
+      createdAt: chat.at,
+      updatedAt: chat.at,
+      messageCount: 2,
+    })
+  }
   return {
     version: 1,
     lastActiveChatId: agentRef === A ? X : Z,
@@ -69,12 +94,38 @@ export function sessionsFor(agentRef: string): SessionsListResult {
   const T_X = chatTimes[X]
   const T_Y = chatTimes[Y]
   const T_Z = chatTimes[Z]
+  const extra = extraChatsOf(agentRef).map(chat => ({
+    agent: chat.agentRef,
+    chatId: chat.id,
+    title: chat.title,
+    lastActivityAt: chat.at,
+  }))
   return agentRef === A
     ? serverSessions([
         { agent: A, chatId: X, title: 'Chat X', lastActivityAt: T_X },
         { agent: A, chatId: Y, title: 'Chat Y', lastActivityAt: T_Y },
+        ...extra,
       ])
-    : serverSessions([{ agent: B, chatId: Z, title: 'Chat Z', lastActivityAt: T_Z }])
+    : serverSessions([{ agent: B, chatId: Z, title: 'Chat Z', lastActivityAt: T_Z }, ...extra])
+}
+
+/**
+ * Serves the access catalog through the REAL main-process producer
+ * (`AppService.getAccessCatalog`) with the given agents and display names, for
+ * the team the session is currently in. Reassign it to change the catalog a
+ * later refresh (a team switch) returns.
+ */
+export function serveAccessCatalog(
+  bridge: ReturnType<typeof installShellBridge>,
+  agents: Array<{ name: string; displayName?: string }>
+) {
+  bridge.access.refreshCatalog = vi.fn(async () => {
+    const me = await bridge.auth.getSessionState()
+    return accessCatalogFromWire(
+      agents.map(agent => ({ ...agent, contextRef: null })),
+      { id: me.me.id, teamId: me.me.teamId }
+    )
+  })
 }
 
 /** Installs the bridge with the namespaces `App` touches on mount. */
@@ -188,6 +239,7 @@ export function formatTimeline(recorder: AppRecorder, label: string) {
 export function setUpShellEnvironment(recorder: AppRecorder) {
   frames.length = 0
   chatTimes = { ...DEFAULT_CHAT_TIMES }
+  extraChats = []
   recorder.timeline.length = 0
   recorder.vm = null
   recorder.step = 'boot'

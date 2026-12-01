@@ -52,6 +52,7 @@ function BoundSidebar() {
       }}
       onOpenSandboxUiApp={() => undefined}
       onSelect={nav.handleNavSelect}
+      onShowAllSessions={vi.fn()}
       onOpenFilesSection={() => undefined}
       onOpenPreviewSection={() => undefined}
       pushToast={pushToast}

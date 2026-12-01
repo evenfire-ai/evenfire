@@ -9,16 +9,12 @@ import { Button, IconButton, MenuItem, NavItem as NavItemControl } from '@compon
 import { useGfsActionHost } from '@components/GfsActionHost/context'
 import { ChatStateBadge } from '@components/agents/ChatStateBadge'
 import { DESKTOP_ROUTES, SIDEBAR_SESSION_PREVIEW_LIMIT } from '@constants/navigation'
-import { useAgentsDataController } from '@hooks/domain/useAgentsDataController'
 import { useClickOutside } from '@hooks/useClickOutside'
 import { useConfirmedChatDelete } from '@hooks/useConfirmedChatDelete'
 import { formatDesktopAppVersionTooltip, useDesktopAppInfo } from '@hooks/useDesktopAppInfo'
 import { useInlineRename } from '@hooks/useInlineRename'
-import {
-  agentDisplayLabels,
-  sessionDisplayLabels,
-  sessionPresentationKey,
-} from '@lib/agentDisplayLabels'
+import { useSessionPresentation } from '@hooks/useSessionPresentation'
+import { sessionPresentationKey } from '@lib/agentDisplayLabels'
 import type { NavItem } from '@/uiTypes'
 import { FileExplorerTree } from './FileExplorerTree'
 import {
@@ -52,6 +48,7 @@ export function SidebarNav({
   onOpenSandboxUiApp,
   onSettingsMenuOpenChange,
   onSelect,
+  onShowAllSessions,
   onOpenFilesSection,
   onVisibleExpandedFoldersChange,
   onGfsMenuOpenChange,
@@ -64,9 +61,7 @@ export function SidebarNav({
   const { activeChatId, latestChatSessions, latestChatSessionsLoading, sessionStateByChatKey } =
     useChatListContext()
   const { handleRenameChatForAgent: onRenameChatForAgent } = useAgentChatActionsContext()
-  // A session row is labelled with the catalog display name; an agent the
-  // catalog has no name for keeps its identifier, as on the other surfaces.
-  const { agentDisplayByName } = useAgentsDataController()
+  const { sessionLabels } = useSessionPresentation()
   const { selectedAgent, handleSelectChatAgent: onSelectChatAgent } = useNavigationContext()
   const gfsDialogShown = useGfsActionHost()?.dialogShown ?? false
   const [settingsMenuOpen, setSettingsMenuOpen] = useState(false)
@@ -254,23 +249,6 @@ export function SidebarNav({
 
   const dataMenuActive = dataRouteItems.some(item => item.id === navItem)
   const settingsMenuActive = navItem === DESKTOP_ROUTES.settings || dataMenuActive
-  const sessionAgentLabels = useMemo(
-    () =>
-      agentDisplayLabels(
-        [
-          ...Object.keys(agentDisplayByName),
-          ...latestChatSessions.map(session => session.agentRef),
-        ],
-        agentDisplayByName
-      ),
-    [agentDisplayByName, latestChatSessions]
-  )
-
-  const sessionLabels = useMemo(
-    () => sessionDisplayLabels(latestChatSessions, sessionAgentLabels),
-    [latestChatSessions, sessionAgentLabels]
-  )
-
   const visibleLatestChatSessions = useMemo(
     () => latestChatSessions.slice(0, SIDEBAR_SESSION_PREVIEW_LIMIT),
     [latestChatSessions]
@@ -608,7 +586,11 @@ export function SidebarNav({
                         {latestSessionsToggleVisible && (
                           <Button
                             className="nav-latest-sessions__toggle"
-                            onClick={() => handleSelect(DESKTOP_ROUTES.chat)}
+                            onClick={() => {
+                              onShowAllSessions()
+                              closeCompactMenu()
+                              setSessionMenuId(null)
+                            }}
                             color="neutral"
                             size="xs"
                             variant="text"

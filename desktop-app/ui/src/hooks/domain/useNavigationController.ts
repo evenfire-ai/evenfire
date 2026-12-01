@@ -16,6 +16,7 @@ import {
   openChatTab,
   openFilesTab,
   openPreviewTab,
+  openSessionsTab,
   openSettingsTab,
   selectWorkspaceTab,
   setFilesTabPath,
@@ -310,6 +311,30 @@ export function useNavigationController() {
     [beginUserNavigationIntent, nextWorkspaceTabId]
   )
 
+  // Open/focus the single All sessions tab, narrowed to `agentFilter` (`null` =
+  // every agent). It leaves `selectedAgent` alone: the list is not a chat, so
+  // the selection effect stays on the agent the user last worked with.
+  const openSessionsSection = useCallback(
+    (agentFilter: string | null = null) => {
+      beginUserNavigationIntent()
+      setAppsPickerActive(false)
+      const id = nextWorkspaceTabId()
+      setWorkspaceTabs(current => openSessionsTab(current, { id, agentFilter }))
+    },
+    [beginUserNavigationIntent, nextWorkspaceTabId]
+  )
+
+  // The All sessions agent selector. Changing the filter is not a navigation:
+  // starting an intent would advance the navigation generation over IPC and
+  // cancel in-flight work for a list the user is still looking at.
+  const setSessionsFilter = useCallback(
+    (agentFilter: string | null) => {
+      const id = nextWorkspaceTabId()
+      setWorkspaceTabs(current => openSessionsTab(current, { id, agentFilter }))
+    },
+    [nextWorkspaceTabId]
+  )
+
   // Open/focus a preview tab for a previewable file (spec 18 §3.B.1). Dedupes by
   // gfsUri in the store: opening the same file twice focuses its existing tab
   // instead of stacking duplicates. A direct clone of `openFilesSection`.
@@ -525,6 +550,8 @@ export function useNavigationController() {
     lastActiveChatTabId,
     openFilesSection,
     openPreviewSection,
+    openSessionsSection,
+    setSessionsFilter,
     // Agent/chat selection state (stays here through this slice; §4).
     selectedAgent,
     selectedAgentRoute,

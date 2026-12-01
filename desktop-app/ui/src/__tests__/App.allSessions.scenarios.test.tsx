@@ -1,0 +1,776 @@
+// @vitest-environment jsdom
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { act, fireEvent, screen, waitFor, within } from '@testing-library/react'
+import { deferred } from '@hooks/domain/__tests__/__fixtures__/catalogFixtures'
+import type { SessionsListResult } from '../../../src/types'
+import {
+  A,
+  B,
+  X,
+  Y,
+  Z,
+  addChats,
+  blankTabsCreatedSince,
+  bootApp,
+  formatTimeline,
+  installShellBridge,
+  serveAccessCatalog,
+  sessionsFor,
+  setUpShellEnvironment,
+  settle,
+  tearDownShellEnvironment,
+} from './__fixtures__/appShellHarness'
+import type { AppRecorder, AppSnapshot } from './__fixtures__/appViewModelRecorder'
+
+/**
+ * The All sessions tab over the full `App` (real coordinator, `window.clerum`
+ * mocked at the IPC boundary). Each scenario asserts what the user sees: the
+ * active tab, the rows of the table, the drawer, and that no blank chat appears.
+ */
+const recorder = vi.hoisted(
+  (): AppRecorder => ({
+    timeline: [],
+    step: 'boot',
+  })
+)
+
+vi.mock('@hooks/useAppController', async importOriginal => {
+  const mod = await importOriginal<typeof import('@hooks/useAppController')>()
+  const { recordingUseAppController } = await import('./__fixtures__/appViewModelRecorder')
+  return { ...mod, useAppController: recordingUseAppController(mod.useAppController, recorder) }
+})
+
+type ShellBridge = ReturnType<typeof installShellBridge>
+
+function mark(step: string) {
+  recorder.step = step
+}
+
+function latest(): AppSnapshot {
+  return recorder.timeline.at(-1)!
+}
+
+function expectState(label: string, actual: unknown, expected: unknown) {
+  expect(actual, formatTimeline(recorder, label)).toEqual(expected)
+}
+
+/** Three older chats of A, so the sidebar (5 rows) shows "Show all". */
+function addOlderChatsOfA() {
+  addChats([
+    { agentRef: A, id: 'chat-a3', title: 'Chat A3', at: '2026-11-10T10:00:00.000Z' },
+    { agentRef: A, id: 'chat-a4', title: 'Chat A4', at: '2026-11-09T10:00:00.000Z' },
+    { agentRef: A, id: 'chat-a5', title: 'Chat A5', at: '2026-11-08T10:00:00.000Z' },
+  ])
+}
+
+function sidebarRowButton(agentRef: string, chatId: string) {
+  const row = document.querySelector<HTMLElement>(
+    `[data-testid="latest-session-row"][data-agent-ref="${agentRef}"][data-chat-id="${chatId}"]`
+  )
+  expect(row, formatTimeline(recorder, `sidebar row ${agentRef}/${chatId}`)).toBeTruthy()
+  return within(row!).getByRole('button', { name: /^Open / })
+}
+
+function tableRow(agentRef: string, chatId: string) {
+  return document.querySelector<HTMLElement>(
+    `[data-testid="agent-chat-row"][data-agent-ref="${agentRef}"][data-chat-id="${chatId}"]`
+  )
+}
+
+/** `agentRef/chatId` of every All sessions row, in display order. */
+function tableRows() {
+  return [...document.querySelectorAll<HTMLElement>('[data-testid="agent-chat-row"]')].map(
+    row => `${row.dataset.agentRef}/${row.dataset.chatId}`
+  )
+}
+
+function agentSelect() {
+  return screen.getByRole('combobox', { name: 'Agent' }) as HTMLSelectElement
+}
+
+function drawerVisible() {
+  return document.querySelector('.content-panel--chat-drawer-open') !== null
+}
+
+function activeTab() {
+  return recorder.vm!.activeWorkspaceTab
+}
+
+function sessionsTabs() {
+  return recorder.vm!.workspaceTabs.tabs.filter(tab => tab.kind === 'sessions')
+}
+
+async function openChatFromSidebar(agentRef: string, chatId: string) {
+  mark(`open-${chatId}`)
+  fireEvent.click(sidebarRowButton(agentRef, chatId))
+  await settle()
+  const s = latest()
+  expectState(
+    `open ${chatId}`,
+    [s.selectedAgent, s.activeChatId, s.navItem],
+    [agentRef, chatId, 'chat']
+  )
+  return s.activeTabId
+}
+
+function clickShowAll() {
+  const index = recorder.timeline.length
+  mark('show-all')
+  fireEvent.click(screen.getByRole('button', { name: 'Show all' }))
+  return index
+}
+
+function clickStripTab(tabId: string | null) {
+  const select = document.querySelector<HTMLElement>(
+    `[data-workspace-tab-id="${tabId}"] .chat-view-tab__select`
+  )
+  expect(select, formatTimeline(recorder, `strip tab ${tabId}`)).toBeTruthy()
+  fireEvent.click(select!)
+}
+
+async function openFilesWithDrawer() {
+  mark('files')
+  fireEvent.click(screen.getByTestId('nav-files'))
+  await settle()
+  expectState('files', latest().navItem, 'files')
+  mark('open-drawer')
+  fireEvent.click(screen.getByTestId('chat-drawer-toggle'))
+  await settle()
+  expect(drawerVisible(), formatTimeline(recorder, 'drawer over Files')).toBe(true)
+}
+
+/** Holds `listSessions` reads while `hold.value` is set (boot reads answer). */
+function holdCatalogReads(bridge: ShellBridge) {
+  const hold = { value: false }
+  const held: Array<() => void> = []
+  bridge.rpc.listSessions = vi.fn((agentRef: string) => {
+    const page = sessionsFor(agentRef)
+    if (!hold.value) return Promise.resolve(page)
+    const d = deferred<SessionsListResult>()
+    held.push(() => d.resolve(page))
+    return d.promise
+  })
+  return { hold, held }
+}
+
+function expireCatalogCache() {
+  const realNow = Date.now.bind(Date)
+  vi.spyOn(Date, 'now').mockImplementation(() => realNow() + 60_000)
+}
+
+/** Transcript loads (server and local) issued since `mark`. */
+function transcriptLoadsSince(
+  bridge: ShellBridge,
+  since: { rpc: number; local: number }
+): string[] {
+  const rpc = (bridge.rpc.loadSessionMessages.mock.calls as unknown[][])
+    .slice(since.rpc)
+    .map(call => `rpc:${String(call[1])}/${String(call[2])}`)
+  const local = (bridge.chat.loadMessages.mock.calls as unknown[][])
+    .slice(since.local)
+    .map(call => `local:${String(call[0])}/${String(call[1])}`)
+  return [...rpc, ...local]
+}
+
+function transcriptMark(bridge: ShellBridge) {
+  return {
+    rpc: bridge.rpc.loadSessionMessages.mock.calls.length as number,
+    local: bridge.chat.loadMessages.mock.calls.length as number,
+  }
+}
+
+describe('All sessions tab', () => {
+  beforeEach(() => {
+    setUpShellEnvironment(recorder)
+  })
+
+  afterEach(async () => {
+    await tearDownShellEnvironment()
+  })
+
+  it('S-2: "Show all" with X active opens the single sessions tab, keeps the agent and creates no blank', async () => {
+    installShellBridge()
+    addOlderChatsOfA()
+    await bootApp()
+    await openChatFromSidebar(A, X)
+    const tabsBefore = latest().tabs
+
+    const clickIndex = clickShowAll()
+    await settle()
+
+    const final = latest()
+    expectState(
+      'S-2',
+      {
+        navItem: final.navItem,
+        activeKind: activeTab()?.kind,
+        sessionsTabs: sessionsTabs().map(tab => tab.sessions),
+        tabs: final.tabs,
+        selectedAgent: final.selectedAgent,
+        blankTabsCreated: blankTabsCreatedSince(recorder, clickIndex, tabsBefore),
+        rows: tableRows(),
+        filter: agentSelect().value,
+      },
+      {
+        navItem: 'sessions',
+        activeKind: 'sessions',
+        sessionsTabs: [{ agentFilter: null }],
+        tabs: `${tabsBefore} ${final.activeTabId}:sessions`,
+        selectedAgent: A,
+        blankTabsCreated: [],
+        rows: [
+          `${A}/${X}`,
+          `${A}/${Y}`,
+          `${B}/${Z}`,
+          `${A}/chat-a3`,
+          `${A}/chat-a4`,
+          `${A}/chat-a5`,
+        ],
+        filter: '',
+      }
+    )
+  })
+
+  it('reveal of the sessions tab from the strip shows the list, not a chat', async () => {
+    installShellBridge()
+    addOlderChatsOfA()
+    await bootApp()
+    const xTabId = await openChatFromSidebar(A, X)
+    clickShowAll()
+    await settle()
+    const sessionsTabId = latest().activeTabId
+
+    mark('strip-x')
+    clickStripTab(xTabId)
+    await settle()
+    expectState('back on X', [latest().activeTabId, latest().navItem], [xTabId, 'chat'])
+    const tabsBefore = latest().tabs
+    const revealIndex = recorder.timeline.length
+
+    mark('strip-sessions')
+    clickStripTab(sessionsTabId)
+    await settle()
+
+    const final = latest()
+    expectState(
+      'strip reveal of sessions',
+      {
+        activeTabId: final.activeTabId,
+        navItem: final.navItem,
+        tabs: final.tabs,
+        blankTabsCreated: blankTabsCreatedSince(recorder, revealIndex, tabsBefore),
+        listShown: tableRows().length,
+      },
+      {
+        activeTabId: sessionsTabId,
+        navItem: 'sessions',
+        tabs: tabsBefore,
+        blankTabsCreated: [],
+        listShown: 6,
+      }
+    )
+  })
+
+  it('S-3: a catalog read of A resolved after "Show all" does not switch away from the list', async () => {
+    const bridge = installShellBridge()
+    const { hold, held } = holdCatalogReads(bridge)
+    addOlderChatsOfA()
+    await bootApp()
+    await openChatFromSidebar(A, X)
+
+    expireCatalogCache()
+    hold.value = true
+    const loads = transcriptMark(bridge)
+    clickShowAll()
+    await settle(4)
+    // The selection effect re-ran for A on the route change: its catalog read
+    // is the one in flight.
+    expect(held.length, formatTimeline(recorder, 'catalog read in flight')).toBeGreaterThan(0)
+
+    mark('release-catalog')
+    hold.value = false
+    held.splice(0).forEach(release => release())
+    await settle()
+
+    const final = latest()
+    expectState(
+      'S-3',
+      {
+        navItem: final.navItem,
+        activeKind: activeTab()?.kind,
+        transcriptLoads: transcriptLoadsSince(bridge, loads),
+      },
+      { navItem: 'sessions', activeKind: 'sessions', transcriptLoads: [] }
+    )
+  })
+
+  it('S-4: a row of the table opens its chat full screen with its transcript', async () => {
+    const bridge = installShellBridge()
+    addOlderChatsOfA()
+    await bootApp()
+    await openChatFromSidebar(A, X)
+    clickShowAll()
+    await settle()
+    const tabsBefore = latest().tabs
+    const loads = transcriptMark(bridge)
+    const openIndex = recorder.timeline.length
+
+    mark('open-y-from-table')
+    fireEvent.click(within(tableRow(A, Y)!).getByRole('button', { name: 'Open Chat Y' }))
+    await settle()
+
+    const final = latest()
+    expectState(
+      'S-4',
+      {
+        navItem: final.navItem,
+        activeTab: activeTab()?.chat,
+        selectedAgent: final.selectedAgent,
+        activeChatId: final.activeChatId,
+        blankTabsCreated: blankTabsCreatedSince(recorder, openIndex, tabsBefore),
+        yTranscriptLoaded: transcriptLoadsSince(bridge, loads).some(load =>
+          load.endsWith(`${A}/${Y}`)
+        ),
+        drawer: drawerVisible(),
+      },
+      {
+        navItem: 'chat',
+        activeTab: { agentRef: A, chatId: Y },
+        selectedAgent: A,
+        activeChatId: Y,
+        blankTabsCreated: [],
+        yTranscriptLoaded: true,
+        drawer: false,
+      }
+    )
+  })
+
+  it('S-5: "Show all" while a sidebar switch waits on setLastActive keeps the list active', async () => {
+    const bridge = installShellBridge()
+    addOlderChatsOfA()
+    await bootApp()
+    await openChatFromSidebar(A, X)
+
+    const heldLastActive: Array<() => void> = []
+    bridge.chat.setLastActive.mockImplementation(() => {
+      const d = deferred<undefined>()
+      heldLastActive.push(() => d.resolve(undefined))
+      return d.promise
+    })
+    mark('open-y')
+    fireEvent.click(sidebarRowButton(A, Y))
+    await settle(2)
+    expect(
+      (bridge.chat.setLastActive.mock.calls as unknown[][]).some(
+        call => call[0] === A && call[1] === Y
+      ),
+      formatTimeline(recorder, 'switch to Y parked on setLastActive')
+    ).toBe(true)
+
+    clickShowAll()
+    await settle(2)
+    mark('release-last-active')
+    heldLastActive.splice(0).forEach(release => release())
+    await settle()
+
+    const final = latest()
+    expectState(
+      'S-5',
+      {
+        navItem: final.navItem,
+        activeKind: activeTab()?.kind,
+        shownChat: final.activeChatId === Y,
+      },
+      { navItem: 'sessions', activeKind: 'sessions', shownChat: false }
+    )
+  })
+
+  it('S-11: Files + drawer, Chats, then "Show all" → list without drawer or blank; Files does not reopen the drawer', async () => {
+    installShellBridge()
+    addOlderChatsOfA()
+    await bootApp()
+    await openChatFromSidebar(A, X)
+    await openFilesWithDrawer()
+    const filesTabId = latest().activeTabId
+
+    mark('chats')
+    fireEvent.click(screen.getByTestId('nav-chat'))
+    await settle()
+    expectState('E1 to X', [latest().navItem, latest().activeChatId], ['chat', X])
+    const tabsBefore = latest().tabs
+
+    const clickIndex = clickShowAll()
+    await settle()
+    expectState(
+      'S-11 on the list',
+      {
+        navItem: latest().navItem,
+        drawer: drawerVisible(),
+        blankTabsCreated: blankTabsCreatedSince(recorder, clickIndex, tabsBefore),
+      },
+      { navItem: 'sessions', drawer: false, blankTabsCreated: [] }
+    )
+
+    mark('strip-files')
+    clickStripTab(filesTabId)
+    await settle()
+    expectState(
+      'S-11 back on Files',
+      {
+        navItem: latest().navItem,
+        drawer: drawerVisible(),
+        blankTabsCreated: blankTabsCreatedSince(recorder, clickIndex, tabsBefore),
+      },
+      { navItem: 'files', drawer: false, blankTabsCreated: [] }
+    )
+  })
+
+  it('S-12: cost of entering the list — one list load from the chat route, none from Files, none for a filter change', async () => {
+    const bridge = installShellBridge()
+    let generation = 0
+    const advance = vi.fn(() => ++generation)
+    bridge.gfs = { ...(bridge.gfs ?? {}), advanceUserNavigationGeneration: advance }
+    addOlderChatsOfA()
+    await bootApp()
+    await openChatFromSidebar(A, X)
+
+    const counts = () => ({
+      getIndex: bridge.chat.getIndex.mock.calls.length as number,
+      listSessions: bridge.rpc.listSessions.mock.calls.length as number,
+      advance: advance.mock.calls.length,
+    })
+    const delta = (before: ReturnType<typeof counts>) => {
+      const after = counts()
+      return {
+        getIndex: after.getIndex - before.getIndex,
+        listSessions: after.listSessions - before.listSessions,
+        advance: after.advance - before.advance,
+      }
+    }
+
+    const fromChat = counts()
+    clickShowAll()
+    await settle()
+    const chatDelta = delta(fromChat)
+    expectState(
+      'S-12 from chat',
+      {
+        navItem: latest().navItem,
+        getIndex: chatDelta.getIndex,
+        listSessionsAtMostOne: chatDelta.listSessions <= 1,
+        advance: chatDelta.advance,
+      },
+      { navItem: 'sessions', getIndex: 1, listSessionsAtMostOne: true, advance: 1 }
+    )
+
+    const fromFilter = counts()
+    mark('filter-a')
+    fireEvent.change(agentSelect(), { target: { value: A } })
+    await settle()
+    expectState(
+      'S-12 filter change',
+      { rows: tableRows().every(row => row.startsWith(`${A}/`)), ...delta(fromFilter) },
+      { rows: true, getIndex: 0, listSessions: 0, advance: 0 }
+    )
+
+    mark('files')
+    fireEvent.click(screen.getByTestId('nav-files'))
+    await settle()
+    const fromFiles = counts()
+    clickShowAll()
+    await settle()
+    expectState(
+      'S-12 from Files',
+      { navItem: latest().navItem, ...delta(fromFiles) },
+      { navItem: 'sessions', getIndex: 0, listSessions: 0, advance: 1 }
+    )
+  })
+
+  it('A3-26: the list revealed from the strip with the drawer open over Files, then a row, then Files → no drawer and no blank', async () => {
+    installShellBridge()
+    addOlderChatsOfA()
+    await bootApp()
+    await openChatFromSidebar(A, X)
+    clickShowAll()
+    await settle()
+    const sessionsTabId = latest().activeTabId
+    await openFilesWithDrawer()
+    const filesTabId = latest().activeTabId
+
+    mark('strip-sessions')
+    clickStripTab(sessionsTabId)
+    await settle()
+    expectState('list revealed', [latest().navItem, drawerVisible()], ['sessions', false])
+    const tabsBefore = latest().tabs
+    const openIndex = recorder.timeline.length
+
+    mark('open-y-from-table')
+    fireEvent.click(within(tableRow(A, Y)!).getByRole('button', { name: 'Open Chat Y' }))
+    await settle()
+    expectState('Y full screen', [latest().navItem, latest().activeChatId], ['chat', Y])
+
+    mark('strip-files')
+    clickStripTab(filesTabId)
+    await settle()
+    expectState(
+      'A3-26 back on Files',
+      {
+        navItem: latest().navItem,
+        drawer: drawerVisible(),
+        blankTabsCreated: blankTabsCreatedSince(recorder, openIndex, tabsBefore),
+      },
+      { navItem: 'files', drawer: false, blankTabsCreated: [] }
+    )
+  })
+
+  it('S-13 (New chat part): New chat from the list opens full screen, never a drawer over the list', async () => {
+    installShellBridge()
+    addOlderChatsOfA()
+    await bootApp()
+    await openChatFromSidebar(A, X)
+    clickShowAll()
+    await settle()
+
+    mark('new-chat')
+    fireEvent.click(screen.getByTestId('nav-new-chat'))
+    await settle()
+
+    const final = latest()
+    expectState(
+      'S-13 New chat',
+      {
+        navItem: final.navItem,
+        activeTab: activeTab()?.chat,
+        drawer: drawerVisible(),
+      },
+      { navItem: 'chat', activeTab: { agentRef: A, chatId: null }, drawer: false }
+    )
+  })
+})
+
+describe('All sessions labels and agent filter', () => {
+  beforeEach(() => {
+    setUpShellEnvironment(recorder)
+  })
+
+  afterEach(async () => {
+    await tearDownShellEnvironment()
+  })
+
+  /**
+   * A and B share the display name "Helper", and each has a session titled
+   * "Plan" (the two newest), so both agent and session labels collide.
+   */
+  async function bootWithCollidingNames() {
+    const bridge = installShellBridge()
+    serveAccessCatalog(bridge, [
+      { name: A, displayName: 'Helper' },
+      { name: B, displayName: 'Helper' },
+    ])
+    addChats([
+      { agentRef: A, id: 'a-plan', title: 'Plan', at: '2026-11-22T10:00:00.000Z' },
+      { agentRef: B, id: 'b-plan', title: 'Plan', at: '2026-11-21T10:00:00.000Z' },
+      { agentRef: A, id: 'chat-a3', title: 'Chat A3', at: '2026-11-10T10:00:00.000Z' },
+    ])
+    await bootApp()
+    // The catalog comes from the real producer, which loads asynchronously:
+    // wait until the sidebar lists the sessions it unlocks.
+    await waitFor(() => expect(screen.getAllByTestId('latest-session-row')).toHaveLength(5))
+    await settle()
+    return bridge
+  }
+
+  /** Switches team (the real refresh path) to a catalog with these agents. */
+  async function switchTeamTo(
+    bridge: ShellBridge,
+    teamId: string,
+    agents: Array<{ name: string; displayName?: string }>
+  ) {
+    serveAccessCatalog(bridge, agents)
+    mark(`team-${teamId}`)
+    await act(async () => {
+      await recorder.vm!.handleEnsureTeamContext({ teamId })
+    })
+    await settle()
+  }
+
+  function sidebarSessionLabel(agentRef: string, chatId: string) {
+    return sidebarRowButton(agentRef, chatId).getAttribute('aria-label')
+  }
+
+  function sidebarAgentLine(agentRef: string, chatId: string) {
+    return sidebarRowButton(agentRef, chatId).querySelector('.nav-latest-session__agent')
+      ?.textContent
+  }
+
+  function tableSessionLabel(agentRef: string, chatId: string) {
+    return within(tableRow(agentRef, chatId)!).getByRole('button').getAttribute('aria-label')
+  }
+
+  function tableAgentCell(agentRef: string, chatId: string) {
+    return tableRow(agentRef, chatId)!.querySelector('.all-sessions-row__agent')?.textContent
+  }
+
+  function tableSecondLine(agentRef: string, chatId: string) {
+    return (
+      tableRow(agentRef, chatId)!.querySelector('.all-sessions-row__secondary')?.textContent ?? null
+    )
+  }
+
+  function surfaces() {
+    return {
+      plan: {
+        sidebar: sidebarSessionLabel(A, 'a-plan'),
+        table: tableSessionLabel(A, 'a-plan'),
+        tableSecondLine: tableSecondLine(A, 'a-plan'),
+      },
+      x: {
+        sidebarSession: sidebarSessionLabel(A, X),
+        tableSession: tableSessionLabel(A, X),
+        sidebarAgent: sidebarAgentLine(A, X),
+        tableAgent: tableAgentCell(A, X),
+        tableSecondLine: tableSecondLine(A, X),
+      },
+    }
+  }
+
+  it('S-15: the table and the sidebar label every shared row the same, with and without a filter, and follow a catalog refresh together', async () => {
+    const bridge = await bootWithCollidingNames()
+    clickShowAll()
+    await settle()
+
+    const collided = {
+      plan: {
+        sidebar: 'Open Plan (Helper (agent-a) · a-plan)',
+        table: 'Open Plan (Helper (agent-a) · a-plan)',
+        tableSecondLine: 'Helper (agent-a) · a-plan',
+      },
+      x: {
+        sidebarSession: 'Open Chat X',
+        tableSession: 'Open Chat X',
+        sidebarAgent: 'Helper (agent-a)',
+        tableAgent: 'Helper (agent-a)',
+        tableSecondLine: null,
+      },
+    }
+    expectState('S-15 colliding, no filter', surfaces(), collided)
+
+    mark('filter-a')
+    fireEvent.change(agentSelect(), { target: { value: A } })
+    await settle()
+    expectState('S-15 colliding, filter A', surfaces(), collided)
+
+    await switchTeamTo(bridge, 'team-2', [
+      { name: A, displayName: 'Helper' },
+      { name: B, displayName: 'Other' },
+    ])
+    expectState(
+      'S-15 after the refresh',
+      {
+        surfaces: surfaces(),
+        filter: agentSelect().value,
+        tab: activeTab()?.sessions,
+        navItem: latest().navItem,
+      },
+      {
+        surfaces: {
+          plan: {
+            sidebar: 'Open Plan (Helper · a-plan)',
+            table: 'Open Plan (Helper · a-plan)',
+            tableSecondLine: 'Helper · a-plan',
+          },
+          x: {
+            sidebarSession: 'Open Chat X',
+            tableSession: 'Open Chat X',
+            sidebarAgent: 'Helper',
+            tableAgent: 'Helper',
+            tableSecondLine: null,
+          },
+        },
+        filter: A,
+        tab: { agentFilter: A },
+        navItem: 'sessions',
+      }
+    )
+  })
+
+  it('S-17: filtering by one of two agents with the same name shows only its rows, also after the labels change; a team without it empties the list but keeps the filter', async () => {
+    const bridge = await bootWithCollidingNames()
+    clickShowAll()
+    await settle()
+
+    const optionTexts = () =>
+      [...agentSelect().options].map(option => [option.value, option.textContent])
+    expectState('S-17 options', optionTexts(), [
+      ['', 'All agents'],
+      [A, 'Helper (agent-a)'],
+      [B, 'Helper (agent-b)'],
+    ])
+
+    mark('filter-a')
+    fireEvent.change(agentSelect(), { target: { value: A } })
+    await settle()
+    const rowsOfA = [`${A}/a-plan`, `${A}/${X}`, `${A}/${Y}`, `${A}/chat-a3`]
+    expectState('S-17 filter A', tableRows(), rowsOfA)
+
+    await switchTeamTo(bridge, 'team-2', [
+      { name: A, displayName: 'Helper' },
+      { name: B, displayName: 'Other' },
+    ])
+    expectState(
+      'S-17 after the labels change',
+      { rows: tableRows(), filter: agentSelect().value },
+      { rows: rowsOfA, filter: A }
+    )
+
+    await switchTeamTo(bridge, 'team-3', [{ name: B, displayName: 'Other' }])
+    expectState(
+      'S-17 team without A',
+      {
+        rows: tableRows(),
+        empty: screen.queryByRole('heading', { name: 'No sessions' }) !== null,
+        filter: agentSelect().value,
+        selectedOption: agentSelect().selectedOptions[0]?.textContent,
+        tab: activeTab()?.sessions,
+        navItem: latest().navItem,
+      },
+      {
+        rows: [],
+        empty: true,
+        filter: A,
+        selectedOption: A,
+        tab: { agentFilter: A },
+        navItem: 'sessions',
+      }
+    )
+  })
+
+  it('S-20: with a filter applied the selector still offers the other agents, and "All agents" brings every row back', async () => {
+    await bootWithCollidingNames()
+    clickShowAll()
+    await settle()
+    mark('filter-a')
+    fireEvent.change(agentSelect(), { target: { value: A } })
+    await settle()
+    expectState(
+      'S-20 filtered',
+      {
+        options: [...agentSelect().options].map(option => option.value),
+        rowsOfB: tableRows().filter(row => row.startsWith(`${B}/`)),
+      },
+      { options: ['', A, B], rowsOfB: [] }
+    )
+
+    mark('all-agents')
+    fireEvent.change(agentSelect(), { target: { value: '' } })
+    await settle()
+    expectState(
+      'S-20 all agents',
+      { tab: activeTab()?.sessions, rows: tableRows() },
+      {
+        tab: { agentFilter: null },
+        rows: [`${A}/a-plan`, `${B}/b-plan`, `${A}/${X}`, `${A}/${Y}`, `${B}/${Z}`, `${A}/chat-a3`],
+      }
+    )
+  })
+})

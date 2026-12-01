@@ -19,6 +19,8 @@ export type SidebarNavProps = {
   onOpenSandboxUiApp: (app: ActiveSandboxUiApp) => void
   onSettingsMenuOpenChange?: (open: boolean) => void
   onSelect: (item: NavItem) => void
+  /** Open the All sessions tab with every agent's sessions ("Show all"). */
+  onShowAllSessions: () => void
   /** Open (or focus) a files tab at a folder's gfsUri — the file explorer's
    *  double-click / Enter action on a folder. */
   onOpenFilesSection: (gfsUri: string) => void
