@@ -1076,9 +1076,44 @@ test('buildGfsResourceWebLink no longer stringifies a non-string base', () => {
   )
 })
 
-// Reference copy of buildSandboxUiWebLink as it was before it delegated base validation to
-// normalizeProfileUiOrigin: it dropped a fragment instead of rejecting the base.
+// Reference copy of buildSandboxUiWebLink (and the part validation it ran) as it was before it
+// delegated base validation to normalizeProfileUiOrigin: it dropped a fragment instead of rejecting
+// the base. Route canonicalization is the exported normalizeSandboxUiRoute, which that change did
+// not touch and whose own tests pin it.
+function previousIsValidAppSegment(value) {
+  return (
+    value.length > 0 &&
+    value.length <= 253 &&
+    /^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$/.test(value)
+  )
+}
+
+function previousNormalizeTeamId(rawTeamId) {
+  const teamId = String(rawTeamId || '').trim()
+  if (!teamId) return ''
+  if (teamId.length > 255 || !/^[A-Za-z0-9][A-Za-z0-9._:-]*$/.test(teamId)) return null
+  return teamId
+}
+
+function previousValidateParts(parts) {
+  const recipeNs = String(parts.recipeNs || '').trim()
+  const recipeName = String(parts.recipeName || '').trim()
+  const routePath = links.normalizeSandboxUiRoute(parts.path)
+  const teamId = previousNormalizeTeamId(parts.teamId)
+  if (
+    !previousIsValidAppSegment(recipeNs) ||
+    !previousIsValidAppSegment(recipeName) ||
+    routePath === null ||
+    teamId === null
+  ) {
+    return null
+  }
+  return { recipeNs, recipeName, path: routePath, teamId: teamId || undefined }
+}
+
 function previousSandboxUiWebLink(profileUiBaseUrl, parts) {
+  const valid = previousValidateParts(parts)
+  if (!valid) throw new Error('Cannot create a deep link for this app route')
   let baseUrl
   try {
     baseUrl = new URL(profileUiBaseUrl)
@@ -1091,14 +1126,90 @@ function previousSandboxUiWebLink(profileUiBaseUrl, parts) {
   if (baseUrl.pathname !== '/' || baseUrl.search) {
     throw new Error('Cannot create a shareable link for this desktop environment')
   }
+
   baseUrl.hash = ''
-  baseUrl.pathname = `${links.SANDBOX_UI_WEB_LINK_PATH}/${parts.recipeNs}/${parts.recipeName}`
+  baseUrl.pathname =
+    `${links.SANDBOX_UI_WEB_LINK_PATH}/${encodeURIComponent(valid.recipeNs)}/` +
+    encodeURIComponent(valid.recipeName)
   const search = new URLSearchParams()
-  if (parts.path) search.set('path', parts.path)
-  if (parts.teamId) search.set('team', parts.teamId)
+  if (valid.path) search.set('path', valid.path)
+  if (valid.teamId) search.set('team', valid.teamId)
   baseUrl.search = search.toString()
   return baseUrl.toString()
 }
+
+const partPadding = fc.constantFrom('', '', ' ', '\t', ' \n')
+
+function padded(arbitrary) {
+  return fc
+    .tuple(partPadding, arbitrary, partPadding)
+    .map(([before, value, after]) => before + value + after)
+}
+
+// Route characters that URLSearchParams escapes differently from encodeURIComponent (space, `+`,
+// `!'()*`), reserved delimiters, percent escapes and non-ASCII, plus the odd invalid segment.
+const routeSegmentArbitrary = fc.string({
+  unit: fc.constantFrom(
+    'a',
+    'Z',
+    '0',
+    '-',
+    '.',
+    '_',
+    '~',
+    ' ',
+    '+',
+    '&',
+    '=',
+    ';',
+    ',',
+    ':',
+    '@',
+    '$',
+    '!',
+    "'",
+    '(',
+    ')',
+    '*',
+    '%',
+    '%20',
+    '%2B',
+    '%26',
+    'ü',
+    '\u00e9',
+    '\u{1f600}',
+    '#',
+    '?'
+  ),
+  maxLength: 8,
+})
+
+const sandboxUiPartsArbitrary = fc.record({
+  recipeNs: fc.oneof(
+    {
+      weight: 6,
+      arbitrary: padded(fc.stringMatching(/^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,12}[A-Za-z0-9])?$/)),
+    },
+    { weight: 1, arbitrary: fc.string({ maxLength: 6 }) }
+  ),
+  recipeName: fc.oneof(
+    {
+      weight: 6,
+      arbitrary: padded(fc.stringMatching(/^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,12}[A-Za-z0-9])?$/)),
+    },
+    { weight: 1, arbitrary: fc.string({ maxLength: 6 }) }
+  ),
+  path: fc.oneof(
+    fc.constant(undefined),
+    fc.constant(''),
+    fc.array(routeSegmentArbitrary, { maxLength: 4 }).map(segments => `/${segments.join('/')}`)
+  ),
+  teamId: fc.oneof(
+    fc.constant(undefined),
+    padded(fc.stringMatching(/^[A-Za-z0-9][A-Za-z0-9._:-]{0,12}$/)),
+    fc.string({ maxLength: 6 })
+  ),
+})
 
 const SANDBOX_UI_PARTS = {
   recipeNs: 'sandbox-recipes',
@@ -1120,21 +1231,28 @@ test('both web-link builders accept exactly the bases normalizeProfileUiOrigin a
   )
 })
 
-test('buildSandboxUiWebLink emits the same link as before for every base it still accepts', () => {
+test('buildSandboxUiWebLink emits the same link as before for every base and parts it still accepts', () => {
   fc.assert(
-    fc.property(anyBaseArbitrary, base => {
-      const current = messageOutcome(() => links.buildSandboxUiWebLink(base, SANDBOX_UI_PARTS))
-      const previous = messageOutcome(() => previousSandboxUiWebLink(base, SANDBOX_UI_PARTS))
-      if ('throws' in current) {
-        assert.equal(
-          current.throws,
-          'Cannot create a shareable link for this desktop environment',
-          JSON.stringify(base)
-        )
-        return
+    fc.property(
+      fc.oneof(anyBaseArbitrary, validOriginArbitrary),
+      sandboxUiPartsArbitrary,
+      (base, parts) => {
+        const label = JSON.stringify({ base, parts })
+        const current = messageOutcome(() => links.buildSandboxUiWebLink(base, parts))
+        const previous = messageOutcome(() => previousSandboxUiWebLink(base, parts))
+        if ('throws' in current && 'value' in previous) {
+          // The one accepted difference: a base the previous builder silently stripped of a fragment.
+          assert.equal(
+            current.throws,
+            'Cannot create a shareable link for this desktop environment',
+            label
+          )
+          assert.equal(links.normalizeProfileUiOrigin(base), null, label)
+          return
+        }
+        assert.deepEqual(current, previous, label)
       }
-      assert.deepEqual(current, previous, JSON.stringify(base))
-    }),
+    ),
     { numRuns: 20000 }
   )
 })
