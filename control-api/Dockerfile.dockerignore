@@ -2,6 +2,10 @@
 !packages/
 !packages/action-context-contracts/
 !packages/action-context-contracts/**
+!packages/desktop-app-links/
+!packages/desktop-app-links/package.json
+!packages/desktop-app-links/index.cjs
+!packages/desktop-app-links/index.d.ts
 !packages/jwt-key-policy/
 !packages/jwt-key-policy/package.json
 !packages/jwt-key-policy/index.cjs

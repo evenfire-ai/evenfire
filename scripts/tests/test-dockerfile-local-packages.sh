@@ -176,6 +176,27 @@ assert_dockerignore_narrow_package() {
   fi
 }
 
+# Narrow allowlist for a prebuilt package: exactly its directory plus the listed
+# files, in that order, so test fixtures and generators stay out of the image.
+assert_dockerignore_allows_exactly() {
+  local file="$1"
+  local package="$2"
+  shift 2
+  local ignore="$file"
+  local expected actual entry
+  if [[ "$ignore" != /* ]]; then
+    ignore="$REPO_ROOT/$file"
+  fi
+  expected="!packages/$package/"
+  for entry in "$@"; do
+    expected="$expected"$'\n'"!packages/$package/$entry"
+  done
+  actual="$(awk -v prefix="!packages/$package/" 'index($0, prefix) == 1 { print }' "$ignore")"
+  if [[ "$actual" != "$expected" ]]; then
+    fail "$file must allow exactly packages/$package/{$(IFS=,; echo "$*")}"
+  fi
+}
+
 assert_dockerignore_mutations_rejected() {
   local fixture_dir negated_node_modules extra_secret
   fixture_dir="$(mktemp -d "${TMPDIR:-/tmp}/evenfire-dockerignore-contract.XXXXXX")"
@@ -719,7 +740,7 @@ assert_service_make_root_context rpc-proxy docker-push-cross
 # Direct consumers.  The first four are Node services; profile-ui and
 # control-ui are Next.js consumers and therefore also require materialization.
 assert_copy_before_every_ci control-api/Dockerfile \
-  display-field grok-provider-attempt-contract image-policy llm-provider-attempt-contract \
+  desktop-app-links display-field grok-provider-attempt-contract image-policy llm-provider-attempt-contract \
   llm-providers workflow-recipe-capability-policy workflow-runtime-core
 assert_copy_before_every_ci control-ui/Dockerfile \
   display-field frontend-components gfs-interaction-policy llm-providers workflow-recipe-capability-policy
@@ -778,6 +799,8 @@ assert_materialized control-ui/Dockerfile workflow-recipe-capability-policy
 assert_materialized profile-ui/Dockerfile desktop-app-links
 assert_materialized profile-ui/Dockerfile frontend-components
 
+assert_dockerignore_allows_exactly control-api/Dockerfile.dockerignore desktop-app-links \
+  package.json index.cjs index.d.ts
 assert_dockerignore_allows control-api/Dockerfile.dockerignore display-field
 assert_dockerignore_allows control-api/Dockerfile.dockerignore grok-provider-attempt-contract
 assert_dockerignore_allows control-api/Dockerfile.dockerignore llm-provider-attempt-contract

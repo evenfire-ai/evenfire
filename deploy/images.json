@@ -21,6 +21,7 @@
       "source_paths": [
         "control-api/**",
         "packages/action-context-contracts/**",
+        "packages/desktop-app-links/**",
         "packages/workflow-runtime-core/**",
         "packages/workflow-recipe-capability-policy/**",
         "packages/image-policy/**",
