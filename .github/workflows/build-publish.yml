@@ -250,6 +250,7 @@ jobs:
             external-rest-api:
               - 'external-rest-api/**'
               - 'packages/jwt-key-policy/**'
+              - 'packages/desktop-app-links/**'
             host-context-controller:
               - 'host-context-controller/**'
               - 'packages/workflow-recipe-capability-policy/**'

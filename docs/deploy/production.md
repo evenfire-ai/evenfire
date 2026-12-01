@@ -129,6 +129,7 @@ port-forwards; set them in your overlay:
 | ------------------------------------------------------------------------------------------------------------------------------------- | -------------------- |
 | `CONTROL_API_CONTROL_UI_BASE_URL`                                                                                                     | `control-api-config` |
 | `CONTROL_API_DESKTOP_PROFILE_UI_BASE_URL`, `CONTROL_API_DESKTOP_EXTERNAL_REST_API_BASE_URL`, `CONTROL_API_DESKTOP_RPC_PROXY_BASE_URL` | `control-api-config` |
+| `EXTERNAL_REST_API_DESKTOP_PROFILE_UI_BASE_URL`                                                                                       | `external-rest-api`  |
 | `CONTROL_API_OAUTH_CALLBACK_BASE_URL`                                                                                                 | `control-api-config` |
 | `CONTROL_API_GOOGLE_CLIENT_ID` (placeholder in base)                                                                                  | `control-api-config` |
 | `RPC_PROXY_CORS_ORIGIN`, `RPC_PROXY_OAUTH_CALLBACK_BASE_URL`                                                                          | `rpc-proxy-config`   |
@@ -138,6 +139,19 @@ to the same public origin, with no path or trailing slash. If you use OAuth
 connectors, also set `MCP_OAUTH_BROKER_ENABLED: "true"` in `control-api-config`.
 Base leaves it off, and without it the agent asks for consent forever even after
 the user authorizes. See [OAuth connectors](../how-to/connect-oauth-connector.md).
+
+`EXTERNAL_REST_API_DESKTOP_PROFILE_UI_BASE_URL` is an `env` entry on the
+`external-rest-api` Deployment (namespace `profiles`), not a `control-api-config`
+key: that ConfigMap lives in `control-plane` and a Pod cannot read a ConfigMap
+from another namespace. Set it to the same origin as
+`CONTROL_API_DESKTOP_PROFILE_UI_BASE_URL`. external-rest-api publishes it as
+`profileUiBaseUrl` in `GET /api/v1/desktop/environment`, and the Desktop App
+uses it to open EvenDrive share links. Base leaves it unset. Unset or blank,
+the response carries `profileUiBaseUrl: null` silently; any other value that is
+not an `http(s)` origin without credentials, path, query or fragment also
+publishes `null` and logs one warning at startup. With `null` the Desktop App
+keeps resolving Profile UI on its
+own.
 
 `RPC_PROXY_MCP_SERVER_NAMESPACE` (base Deployment `env`, default `mcp-server`
 when unset) names the namespace of the MCP servers for rpc-proxy. If you move the

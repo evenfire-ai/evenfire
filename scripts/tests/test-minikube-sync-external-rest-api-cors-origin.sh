@@ -4,7 +4,10 @@
 # Review item C-8 / owner decision OD-8: a branch profile serves Profile UI on a
 # generated port, so EXTERNAL_REST_API_CORS_ORIGIN must be the Profile UI origin
 # on the profile's external-rest-api or every cookie-bearing login POST is
-# rejected by the browser mutation guard. This suite drives the real script with
+# rejected by the browser mutation guard. The same origin is what
+# external-rest-api must publish as profileUiBaseUrl
+# (EXTERNAL_REST_API_DESKTOP_PROFILE_UI_BASE_URL), so the script rewrites both
+# in one patch. This suite drives the real script with
 # a PATH kubectl stub: no cluster, no context, no credentials.
 #
 # Every negative assertion is paired with a positive witness proving the path
@@ -16,9 +19,10 @@ set -euo pipefail
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd -P)"
 SCRIPT="${ROOT}/scripts/minikube/sync-external-rest-api-cors-origin.sh"
 MANIFEST="${ROOT}/deploy/base/profiles/external-rest-api.yaml"
+OVERLAY_PATCH="${ROOT}/deploy/overlays/minikube/patches/external-rest-api-profile-ui-base.yaml"
 GUARD="${ROOT}/external-rest-api/src/middleware/browserMutationGuard.ts"
 
-for file in "${SCRIPT}" "${MANIFEST}" "${GUARD}"; do
+for file in "${SCRIPT}" "${MANIFEST}" "${OVERLAY_PATCH}" "${GUARD}"; do
   [[ -f "${file}" ]] || { printf 'FAIL: missing file under test: %s\n' "${file}" >&2; exit 1; }
 done
 
@@ -55,7 +59,14 @@ done
 if [[ "${1:-}" == "get" && "${2:-}" == "deployment" && "${3:-}" == "external-rest-api" ]]; then
   if printf '%s\n' "$@" | grep -q '^jsonpath='; then
     [[ "${TEST_MISSING_DEPLOYMENT:-false}" != "true" ]] || exit 1
-    printf '%s' "${TEST_CURRENT_ORIGIN:-}"
+    if printf '%s\n' "$@" | grep -q 'EXTERNAL_REST_API_DESKTOP_PROFILE_UI_BASE_URL'; then
+      printf '%s' "${TEST_CURRENT_PROFILE_UI_BASE:-}"
+    elif printf '%s\n' "$@" | grep -q 'EXTERNAL_REST_API_CORS_ORIGIN'; then
+      printf '%s' "${TEST_CURRENT_ORIGIN:-}"
+    else
+      echo "unexpected jsonpath: $*" >&2
+      exit 97
+    fi
     exit 0
   fi
   if [[ "${TEST_MISSING_DEPLOYMENT:-false}" == "true" ]]; then
@@ -243,16 +254,29 @@ grep -Fq 'EXTERNAL_REST_API_CORS_ORIGIN' "${ROOT}/external-rest-api/src/config.t
   exit 1
 }
 ok
+grep -Fq 'name: EXTERNAL_REST_API_DESKTOP_PROFILE_UI_BASE_URL' "${OVERLAY_PATCH}" || {
+  printf 'FAIL: minikube overlay no longer sets EXTERNAL_REST_API_DESKTOP_PROFILE_UI_BASE_URL\n' >&2
+  exit 1
+}
+ok
+grep -Fq "'EXTERNAL_REST_API_DESKTOP_PROFILE_UI_BASE_URL'" "${ROOT}/external-rest-api/src/config.ts" || {
+  printf 'FAIL: external-rest-api config no longer reads EXTERNAL_REST_API_DESKTOP_PROFILE_UI_BASE_URL\n' >&2
+  exit 1
+}
+ok
 
 ports_hash_before="$(shasum -a 256 "${PORTS_ENV}" | awk '{print $1}')"
 
 # ---- 1. Drift: the shared manifest origin is replaced by the profile origin --
 export TEST_CURRENT_ORIGIN='http://localhost:3001'
+export TEST_CURRENT_PROFILE_UI_BASE='http://127.0.0.1:3001'
 run_sync drift --context "${PROFILE}" --ports-env "${PORTS_ENV}"
 assert_rc 0 'drift'
 assert_out_has "Profile UI origin: ${EXPECTED_ORIGIN}" 'drift'
 assert_patch_has "\"name\":\"EXTERNAL_REST_API_CORS_ORIGIN\",\"value\":\"${EXPECTED_ORIGIN}\"" 'drift'
+assert_patch_has "\"name\":\"EXTERNAL_REST_API_DESKTOP_PROFILE_UI_BASE_URL\",\"value\":\"${EXPECTED_ORIGIN}\"" 'drift'
 assert_patch_lacks 'localhost:3001' 'drift'
+assert_patch_lacks '127.0.0.1:3001' 'drift'
 assert_log_has 'get deployment external-rest-api -n profiles' 'drift probes the profile deployment'
 assert_log_has 'patch deployment external-rest-api -n profiles --type=strategic' 'drift patches the profile deployment'
 assert_log_has 'rollout status deployment/external-rest-api -n profiles' 'drift waits for the rollout'
@@ -260,14 +284,28 @@ assert_every_call_used_context 'drift'
 
 # ---- 2. Idempotent: a matching value performs no mutation -------------------
 export TEST_CURRENT_ORIGIN="${EXPECTED_ORIGIN}"
+export TEST_CURRENT_PROFILE_UI_BASE="${EXPECTED_ORIGIN}"
 run_sync steady --context "${PROFILE}" --ports-env "${PORTS_ENV}"
 assert_rc 0 'steady'
-assert_out_has 'already matches' 'steady'
-assert_log_has 'get deployment external-rest-api -n profiles' 'steady probes the profile deployment'
+assert_out_has 'already match' 'steady'
+assert_log_has 'EXTERNAL_REST_API_CORS_ORIGIN' 'steady reads the CORS origin'
+assert_log_has 'EXTERNAL_REST_API_DESKTOP_PROFILE_UI_BASE_URL' 'steady reads the published profile-ui base'
 assert_no_patch 'steady'
 [[ ! -f "${STATE_DIR}/rollout-status" ]] || fail 'steady: unexpected rollout wait'
 assert_every_call_used_context 'steady'
 ok
+
+# ---- 2b. A CORS origin already synced does not hide a stale profile-ui base --
+# A profile synced before the published base existed has the right CORS origin
+# and the overlay's port 3001 base.
+export TEST_CURRENT_ORIGIN="${EXPECTED_ORIGIN}"
+export TEST_CURRENT_PROFILE_UI_BASE='http://127.0.0.1:3001'
+run_sync base-only-drift --context "${PROFILE}" --ports-env "${PORTS_ENV}"
+assert_rc 0 'base-only-drift'
+assert_patch_has "\"name\":\"EXTERNAL_REST_API_DESKTOP_PROFILE_UI_BASE_URL\",\"value\":\"${EXPECTED_ORIGIN}\"" 'base-only-drift'
+assert_patch_has "\"name\":\"EXTERNAL_REST_API_CORS_ORIGIN\",\"value\":\"${EXPECTED_ORIGIN}\"" 'base-only-drift'
+assert_log_has 'rollout status deployment/external-rest-api -n profiles' 'base-only-drift waits for the rollout'
+assert_every_call_used_context 'base-only-drift'
 
 # ---- 3. Derived from PROFILE_UI_PORT when the URL line is absent ------------
 cat >"${TMP_DIR}/ports-minimal.env" <<'EOF'

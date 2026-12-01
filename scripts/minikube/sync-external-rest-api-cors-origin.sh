@@ -2,6 +2,14 @@
 # Align the profiles/external-rest-api browser origin with a branch profile's
 # Profile UI origin.
 #
+# The same origin is also written to EXTERNAL_REST_API_DESKTOP_PROFILE_UI_BASE_URL,
+# which external-rest-api publishes as profileUiBaseUrl in
+# GET /api/v1/desktop/environment. The minikube overlay sets it to port 3001
+# (deploy/overlays/minikube/patches/external-rest-api-profile-ui-base.yaml);
+# left there, a branch profile would tell the desktop to open share links on a
+# Profile UI that is not the one it serves. Both values change in one patch and
+# one rollout.
+#
 # WHY THIS EXISTS
 # The base manifest pins EXTERNAL_REST_API_CORS_ORIGIN to the default local
 # Profile UI origin, port 3001 (deploy/base/profiles/external-rest-api.yaml),
@@ -49,6 +57,7 @@
 set -euo pipefail
 
 ENV_NAME="EXTERNAL_REST_API_CORS_ORIGIN"
+PROFILE_UI_BASE_ENV_NAME="EXTERNAL_REST_API_DESKTOP_PROFILE_UI_BASE_URL"
 NAMESPACE="profiles"
 DEPLOYMENT="external-rest-api"
 CONTAINER="external-rest-api"
@@ -80,7 +89,8 @@ Options:
   --dry-run            Print the resolved Profile UI origin without patching the cluster
   -h, --help           Show this help
 
-The Deployment env value is resolved from the branch profile ports.env:
+Both EXTERNAL_REST_API_CORS_ORIGIN and EXTERNAL_REST_API_DESKTOP_PROFILE_UI_BASE_URL
+are set to the Profile UI origin, resolved from the branch profile ports.env:
   1. PROFILE_UI_URL from ports.env
   2. http://127.0.0.1:${PROFILE_UI_PORT} from the same file
 
@@ -187,12 +197,12 @@ validate_origin() {
     die "refusing an unusable browser origin: ${origin}"
 }
 
-# The env var is a literal value in the profile Deployment (see
-# deploy/base/profiles/external-rest-api.yaml), so the live value can be read
-# back and compared before writing.
-current_cors_origin() {
-  local jsonpath
-  jsonpath="{.spec.template.spec.containers[?(@.name==\"${CONTAINER}\")].env[?(@.name==\"${ENV_NAME}\")].value}"
+# Both env vars are literal values in the profile Deployment (see
+# deploy/base/profiles/external-rest-api.yaml and the minikube overlay patch),
+# so the live values can be read back and compared before writing.
+current_env_value() {
+  local name="$1" jsonpath
+  jsonpath="{.spec.template.spec.containers[?(@.name==\"${CONTAINER}\")].env[?(@.name==\"${name}\")].value}"
   "${KCTL[@]}" get deployment "${DEPLOYMENT}" -n "${NAMESPACE}" -o "jsonpath=${jsonpath}"
 }
 
@@ -223,18 +233,19 @@ if ! "${KCTL[@]}" get deployment "${DEPLOYMENT}" -n "${NAMESPACE}" >/dev/null 2>
   die "missing ${NAMESPACE}/${DEPLOYMENT}; apply the minikube overlay before syncing the profile UI origin"
 fi
 
-current_origin="$(current_cors_origin || true)"
-if [[ "${current_origin}" == "${PROFILE_UI_ORIGIN}" ]]; then
-  log "${NAMESPACE}/${DEPLOYMENT} ${ENV_NAME} already matches ${PROFILE_UI_ORIGIN}"
+current_origin="$(current_env_value "${ENV_NAME}" || true)"
+current_profile_ui_base="$(current_env_value "${PROFILE_UI_BASE_ENV_NAME}" || true)"
+if [[ "${current_origin}" == "${PROFILE_UI_ORIGIN}" && "${current_profile_ui_base}" == "${PROFILE_UI_ORIGIN}" ]]; then
+  log "${NAMESPACE}/${DEPLOYMENT} ${ENV_NAME} and ${PROFILE_UI_BASE_ENV_NAME} already match ${PROFILE_UI_ORIGIN}"
   exit 0
 fi
 
-# Strategic merge so the env entry is replaced BY NAME and every other env
+# Strategic merge so each env entry is replaced BY NAME and every other env
 # entry the overlay manages stays untouched.
-patch_payload="$(printf '{"spec":{"template":{"spec":{"containers":[{"name":"%s","env":[{"name":"%s","value":"%s"}]}]}}}}' \
-  "${CONTAINER}" "${ENV_NAME}" "${PROFILE_UI_ORIGIN}")"
+patch_payload="$(printf '{"spec":{"template":{"spec":{"containers":[{"name":"%s","env":[{"name":"%s","value":"%s"},{"name":"%s","value":"%s"}]}]}}}}' \
+  "${CONTAINER}" "${ENV_NAME}" "${PROFILE_UI_ORIGIN}" "${PROFILE_UI_BASE_ENV_NAME}" "${PROFILE_UI_ORIGIN}")"
 
-log "Patching ${NAMESPACE}/${DEPLOYMENT} ${ENV_NAME} (was '${current_origin:-<unset>}')"
+log "Patching ${NAMESPACE}/${DEPLOYMENT} ${ENV_NAME} (was '${current_origin:-<unset>}') and ${PROFILE_UI_BASE_ENV_NAME} (was '${current_profile_ui_base:-<unset>}')"
 "${KCTL[@]}" patch deployment "${DEPLOYMENT}" -n "${NAMESPACE}" \
   --type=strategic --patch "${patch_payload}" >/dev/null
 
