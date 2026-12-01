@@ -3,7 +3,10 @@ import { AgentTaskTrackerProvider } from '@contexts/AgentTaskTrackerContext'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { act, cleanup, render, screen } from '@testing-library/react'
 import { installAppControllerClerum } from '@hooks/domain/__tests__/__fixtures__/appControllerHarness'
-import { serverSessions } from '@hooks/domain/__tests__/__fixtures__/catalogFixtures'
+import {
+  serverSessionMessages,
+  serverSessions,
+} from '@hooks/domain/__tests__/__fixtures__/catalogFixtures'
 import { uninstallMockClerum } from '@hooks/domain/__tests__/__fixtures__/mockClerum'
 import { App } from '@/App'
 import type { ChatIndex, SessionsListResult } from '../../../../src/types'
@@ -42,16 +45,6 @@ export function setChatTimes(overrides: Partial<ChatTimes>) {
 }
 
 const frames: FrameRequestCallback[] = []
-
-export function deferred<T>() {
-  let resolve!: (value: T) => void
-  let reject!: (reason: unknown) => void
-  const promise = new Promise<T>((res, rej) => {
-    resolve = res
-    reject = rej
-  })
-  return { promise, resolve, reject }
-}
 
 export function indexFor(agentRef: string): ChatIndex {
   const T_X = chatTimes[X]
@@ -92,7 +85,7 @@ export function installShellBridge() {
   bridge.rpc.getHostModels = vi.fn().mockResolvedValue({ models: [] })
   bridge.rpc.listSessions = vi.fn((agentRef: string) => Promise.resolve(sessionsFor(agentRef)))
   bridge.rpc.loadSessionMessages = vi.fn((_hostRef: string, agent: string, chatId: string) =>
-    Promise.resolve({ agent, chatId, state: 'idle', turns: [] })
+    serverSessionMessages(agent, chatId)
   )
   bridge.app = { rendererReady: vi.fn().mockResolvedValue(undefined) }
   bridge.shortcuts = { onCommand: vi.fn(() => vi.fn()) }
@@ -161,6 +154,27 @@ export async function bootApp() {
   }
   await screen.findByTestId('nav-files')
   await settle()
+}
+
+const BLANK_CHAT_TAB = /^([^:]+):chat\([^/]*\/BLANK\)$/
+
+/**
+ * Blank chat tabs (`<id>:chat(<agent>/BLANK)`) seen in any commit since `index`
+ * whose id was not already a blank tab in `tabsBefore`. Comparing ids, not the
+ * mere presence of a blank, keeps a pre-existing blank from hiding a new one.
+ */
+export function blankTabsCreatedSince(recorder: AppRecorder, index: number, tabsBefore: string) {
+  const blankBefore = new Set(
+    tabsBefore.split(' ').flatMap(entry => BLANK_CHAT_TAB.exec(entry)?.[1] ?? [])
+  )
+  const created = new Set<string>()
+  for (const snapshot of recorder.timeline.slice(index)) {
+    for (const entry of snapshot.tabs.split(' ')) {
+      const id = BLANK_CHAT_TAB.exec(entry)?.[1]
+      if (id && !blankBefore.has(id)) created.add(entry)
+    }
+  }
+  return [...created]
 }
 
 export function formatTimeline(recorder: AppRecorder, label: string) {

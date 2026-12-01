@@ -2,6 +2,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { act, fireEvent, screen } from '@testing-library/react'
 import { DESKTOP_ROUTES } from '@constants/navigation'
+import { deferred } from '@hooks/domain/__tests__/__fixtures__/catalogFixtures'
 import { ipcGenericForbidden } from '@hooks/domain/__tests__/__fixtures__/ipcErrors'
 import type { SessionsListResult } from '../../../src/types'
 import {
@@ -9,8 +10,8 @@ import {
   B,
   X,
   Z,
+  blankTabsCreatedSince,
   bootApp,
-  deferred,
   formatTimeline,
   installShellBridge,
   sessionsFor,
@@ -90,12 +91,6 @@ function clickChats() {
   mark('click-chats')
   fireEvent.click(screen.getByTestId('nav-chat'))
   return clickIndex
-}
-
-function blankTabCreatedSince(clickIndex: number, tabsBefore: string) {
-  return recorder.timeline
-    .slice(clickIndex)
-    .some(s => /BLANK/.test(s.tabs) && !/BLANK/.test(tabsBefore))
 }
 
 type HeldRead = {
@@ -262,14 +257,14 @@ describe('sidebar "Chats" resumes the last chat tab of another agent', () => {
         selectedAgent: final.selectedAgent,
         activeChatId: final.activeChatId,
         navItem: final.navItem,
-        blankTabCreatedAfterClick: blankTabCreatedSince(clickIndex, tabsBefore),
+        blankTabsCreatedAfterClick: blankTabsCreatedSince(recorder, clickIndex, tabsBefore),
       },
       {
         activeTabId: xTabId,
         selectedAgent: A,
         activeChatId: X,
         navItem: 'chat',
-        blankTabCreatedAfterClick: false,
+        blankTabsCreatedAfterClick: [],
       }
     )
   })
@@ -409,6 +404,7 @@ describe('sidebar "Chats" resumes the last chat tab of another agent', () => {
       await settle()
 
       const since = recorder.timeline.slice(raceIndex)
+      const final = latest()
       expectState(
         'S-10d',
         {
@@ -418,9 +414,27 @@ describe('sidebar "Chats" resumes the last chat tab of another agent', () => {
             s => s.selectedAgent === B && s.activeTabId === xTabId
           ).length,
           loadsOfB: loadsOfAgentSince(bridge, ipcMark, B),
-          finalIsB: latest().selectedAgent === B,
+          finalIsB: final.selectedAgent === B,
+          // Fixes the base behavior, a preexisting defect: the race commits
+          // `selectedAgent = null` once, and the selection effect's autoselect
+          // turns that transient null into a blank of A before X is focused again.
+          rest: {
+            selectedAgent: final.selectedAgent,
+            activeTabId: final.activeTabId,
+            activeChatId: final.activeChatId,
+          },
+          blankTabsCreated: blankTabsCreatedSince(recorder, raceIndex, tabsBefore).map(entry =>
+            entry.slice(entry.indexOf(':') + 1)
+          ),
         },
-        { continuationRan: true, commitsWithBAndXActive: 0, loadsOfB: [], finalIsB: false }
+        {
+          continuationRan: true,
+          commitsWithBAndXActive: 0,
+          loadsOfB: [],
+          finalIsB: false,
+          rest: { selectedAgent: A, activeTabId: xTabId, activeChatId: X },
+          blankTabsCreated: [`chat(${A}/BLANK)`],
+        }
       )
     })
   })
@@ -448,14 +462,14 @@ describe('sidebar "Chats" resumes the last chat tab of another agent', () => {
         selectedAgent: final.selectedAgent,
         activeChatId: final.activeChatId,
         navItem: final.navItem,
-        blankTabCreatedAfterClick: blankTabCreatedSince(clickIndex, tabsBefore),
+        blankTabsCreatedAfterClick: blankTabsCreatedSince(recorder, clickIndex, tabsBefore),
       },
       {
         activeTabId: xTabId,
         selectedAgent: A,
         activeChatId: X,
         navItem: 'chat',
-        blankTabCreatedAfterClick: false,
+        blankTabsCreatedAfterClick: [],
       }
     )
   })
