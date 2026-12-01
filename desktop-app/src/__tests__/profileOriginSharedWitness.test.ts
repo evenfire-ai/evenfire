@@ -100,7 +100,7 @@ it.each(['Sandbox', 'GFS'] as const)(
       const first = await Promise.race([requestStarted.promise, outcome])
       expect(first).toBe(requestUrl)
       await service.deleteRuntimeConfig('custom-file')
-      await expect(fs.stat(profilePath)).rejects.toMatchObject({ code: 'ENOENT' })
+      await expect(fs.readFile(profilePath, 'utf8')).rejects.toMatchObject({ code: 'ENOENT' })
       await service.saveRuntimeConfig(profile)
 
       const replacement = runtimeConfig.captureProfileOriginBinding()
