@@ -28,6 +28,23 @@ contains_executable_reference() {
   return 1
 }
 
+contains_executable_import() {
+  local needle="$1"
+  local source_file
+  while IFS= read -r -d '' source_file; do
+    if grep -F -- "${needle}" "${source_file}" \
+      | grep -Ev '^[[:space:]]*(//|/\*|\*)' \
+      | grep -Eq '(^|[[:space:]])(import|export)[[:space:]]*(\(|\{)|(^|[[:space:]])from[[:space:]]'; then
+      return 0
+    fi
+  done < <(
+    find "${ROOT_DIR}/${SERVICE}" \
+      \( -path '*/node_modules/*' -o -path '*/dist/*' \) -prune -o \
+      -type f \( -name '*.test.ts' -o -name '*.test.tsx' \) -print0
+  )
+  return 1
+}
+
 producers=()
 
 add_producer() {
@@ -44,18 +61,15 @@ add_producer() {
 # sibling package that owns each real fixture/tool instead of maintaining a
 # second service matrix in the workflow.
 contains_executable_reference 'control-api/test/fixtures/' && add_producer control-api
+# Install these producers only for test suites that execute their modules.
+contains_executable_import 'desktop-app/src/' && add_producer desktop-app
+contains_executable_import 'external-rest-api/src/' && add_producer external-rest-api
 # A test that executes Profile UI source resolves that source's package imports
 # (for example `@clerum/desktop-app-links`) from profile-ui/node_modules.
 contains_executable_reference 'profile-ui/app/' && add_producer profile-ui
 contains_executable_reference 'profile-ui/lib/' && add_producer profile-ui
 contains_executable_reference 'rpc-proxy/node_modules/.bin/tsx' && add_producer rpc-proxy
 contains_executable_reference 'workflow-recipes/src/' && add_producer workflow-recipes
-contains_executable_reference 'desktop-app/src/' && add_producer desktop-app
-# Desktop tests import the real External REST route but its CI leg has no
-# separate producer install step. Control API has an explicit install/build.
-if [[ "${SERVICE}" == 'desktop-app' ]]; then
-  contains_executable_reference 'external-rest-api/src/' && add_producer external-rest-api
-fi
 
 if [[ "${#producers[@]}" -eq 0 ]]; then
   exit 0

@@ -37,9 +37,9 @@ assert_packages rpc-proxy control-api
 assert_packages workflow-recipes control-api rpc-proxy
 assert_packages external-rest-api control-api profile-ui
 assert_packages mcp-host control-api rpc-proxy
-assert_packages control-api profile-ui workflow-recipes
+assert_packages control-api desktop-app external-rest-api profile-ui workflow-recipes
 assert_packages packages/action-context-contracts
 assert_packages control-ui
-assert_packages desktop-app
+assert_packages desktop-app external-rest-api
 
 echo 'PASS: CI materializes producer dependencies derived from producer-backed tests'
