@@ -614,7 +614,7 @@ const profileUiBaseArbitrary = fc
   )
 
 // Bases built to pass normalizeProfileUiOrigin, so the properties below spend most runs on accepted
-// bases instead of rejections: varied hosts (including loopback and near-loopback spellings from
+// bases instead of rejections: varied hosts (the local-only and non-local spellings of
 // spelledHostArbitrary, defined further down and read lazily), explicit, default and padded ports,
 // mixed-case schemes and an optional root slash.
 const acceptedBaseArbitrary = fc
@@ -622,7 +622,7 @@ const acceptedBaseArbitrary = fc
     scheme: fc.constantFrom('http', 'https', 'HTTP', 'Https'),
     host: fc.oneof(
       { weight: 3, arbitrary: fc.constant(null).chain(() => spelledHostArbitrary) },
-      { weight: 1, arbitrary: fc.domain() },
+      { weight: 1, arbitrary: fc.domain().filter(host => !hasAceLabel(host)) },
       {
         weight: 1,
         arbitrary: fc.constantFrom('PROFILE.Example.COM', 'profile.example.com', 'bücher.example'),
@@ -965,7 +965,16 @@ const ipv6HighIdentityArbitrary = fc
   .filter(groups => groups.some((group, index) => index < 5 && group !== 0))
   .map(groups => ({ kind: 'ipv6', groups }))
 
-const dnsLabel = fc.stringMatching(/^[a-z0-9](?:[a-z0-9-]{0,8}[a-z0-9])?$/)
+// A random `xn--` label is almost never valid punycode. Whether the parser rejects it depends on the
+// rest of the host (an all-ASCII host skips the decode, a full-width character forces it), so the
+// generators that promise a parseable host leave ACE labels out rather than let the model guess.
+function hasAceLabel(host) {
+  return host.split('.').some(label => /^xn--/i.test(label))
+}
+
+const dnsLabel = fc
+  .stringMatching(/^[a-z0-9](?:[a-z0-9-]{0,8}[a-z0-9])?$/)
+  .filter(label => !hasAceLabel(label))
 
 const nameIdentityArbitrary = fc
   .tuple(
@@ -981,7 +990,7 @@ const nameIdentityArbitrary = fc
         )
         .map(([name, suffix]) => `${name}${suffix}`),
       fc.constantFrom('notlocalhost', 'a.localhost.localdomain', 'ip6-localnet', 'ip6-allnodes'),
-      fc.domain()
+      fc.domain().filter(host => !hasAceLabel(host))
     ),
     fc.boolean()
   )
