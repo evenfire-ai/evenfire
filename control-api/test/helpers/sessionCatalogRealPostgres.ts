@@ -15,7 +15,7 @@ import { issueMcpHostAccessJwt } from '../../src/utils/auth/mcpHostJwtToken.js'
 
 export const EVENTS_PATH = '/mcp-host/session-catalog/events'
 
-export const TEST_TITLE_KEY: SessionCatalogTitleCryptoConfig = {
+export const TEST_TITLE_KEY: Extract<SessionCatalogTitleCryptoConfig, { available: true }> = {
   available: true,
   key: Buffer.from('ab'.repeat(32), 'hex'),
   keyVersion: 'v1',
