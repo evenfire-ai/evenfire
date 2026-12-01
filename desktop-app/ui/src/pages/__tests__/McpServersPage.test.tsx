@@ -303,6 +303,49 @@ describe('McpServersPage — Ant Design table + navigation', () => {
     expect(mondayTags).not.toContain('agent-zeta')
   })
 
+  it('omits the Actions column when every connector row is unavailable for OAuth actions', async () => {
+    const unavailable: RpcConnectorsResult = {
+      userId: 'user-1',
+      agents: [
+        {
+          name: 'agent-static',
+          contextRef: null,
+          connectors: [
+            { name: 'filesystem', authKind: 'static', status: 'no_oauth' },
+            { name: 'catalog', status: 'no_oauth' },
+          ],
+        },
+      ],
+    }
+    installClerum(unavailable)
+    const { container } = renderPage(unavailable)
+    await waitFor(() => expect(allRows(container)).toHaveLength(2))
+
+    const table = within(container).getByRole('table')
+    expect(within(table).queryByRole('columnheader', { name: 'Actions' })).toBeNull()
+    for (const row of allRows(container)) {
+      expect(row.querySelectorAll('td')).toHaveLength(5)
+      expect(within(row).queryByRole('button', { name: /^(Authorize|Disconnect)$/ })).toBeNull()
+    }
+  })
+
+  it('keeps Actions when mixed rows contain at least one eligible connector', async () => {
+    installClerum(CONNECTORS)
+    const { container } = renderPage(CONNECTORS)
+    await waitFor(() => expect(allRows(container).length).toBeGreaterThan(0))
+
+    const table = within(container).getByRole('table')
+    expect(within(table).getByRole('columnheader', { name: 'Actions' })).toBeTruthy()
+    expect(
+      rowBy(allRows(container), 'filesystem', 'agent-zeta').querySelectorAll('td')[5]?.textContent
+    ).toBe('')
+    expect(
+      within(rowBy(allRows(container), 'clickup', 'agent-zeta')).getByRole('button', {
+        name: 'Authorize',
+      })
+    ).toBeTruthy()
+  })
+
   it('(g) a fresh write error takes precedence over a stale read error in the banner', async () => {
     // Reviewer follow-up nit: with a failed READ (query error) and a failed WRITE
     // (actionError) both live, the banner must show the MORE RECENT event — the

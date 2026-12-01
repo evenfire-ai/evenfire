@@ -79,7 +79,9 @@ export function McpServersPage() {
         return <Tag color={color}>{presentation.label}</Tag>
       },
     },
-    {
+  ]
+  if (rows.some(row => isActionableConnector(row.connector))) {
+    columns.push({
       title: 'Actions',
       key: 'actions',
       align: 'right',
@@ -112,8 +114,8 @@ export function McpServersPage() {
           </AntButton>
         )
       },
-    },
-  ]
+    })
+  }
   const hasRows = rows.length > 0
 
   return (
