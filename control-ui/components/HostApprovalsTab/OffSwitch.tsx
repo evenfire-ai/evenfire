@@ -83,7 +83,7 @@ function ManifestWarning({ outcome }: SavedResultProps) {
 function FailedResult({ outcome }: FailedResultProps) {
   return (
     <div className="cu-banner cu-banner--error cu-host-approvals-tab__switch-result" role="alert">
-      <p>{offSwitchFailedText(outcome.message)}</p>
+      <p>{offSwitchFailedText(outcome)}</p>
       <p>{OFF_SWITCH_FALLBACK_INTRO}</p>
       <pre className="cu-code-block">{outcome.fallback}</pre>
     </div>

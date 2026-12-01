@@ -11,7 +11,7 @@ import {
   type ToolsSaveOutcome,
   notStoredMessage,
 } from '@lib/hostApprovalSave'
-import type { ContinuationToast } from './types'
+import type { ContinuationToast, FailedOffSwitch } from './types'
 
 /** Spec §6.2: shown while the agent has no `spec.approval` of its own (Ruling 42). */
 export const INHERITING_BANNER_TEXT =
@@ -197,9 +197,19 @@ function asSentence(text: string): string {
   return /[.!?]$/.test(text) ? text : `${text}.`
 }
 
+/** A failed switch that sent nothing that may have stored Manual. */
+const MANUAL_NOT_SAVED_TEXT = 'Manual was not saved.'
+/**
+ * A failed switch after a PUT whose answer it never read (lost, timed out or a
+ * server error): that write may have stored Manual, so the message does not
+ * say it was not saved, and asks for a reload, which shows the stored ceiling.
+ */
+const MANUAL_MAY_HAVE_SAVED_TEXT = 'Manual may have been saved. Reload to check.'
+
 /** Spec §6.3 step 6: a failed switch with its last error, in the tab that ran it (no agent named, C18). */
-export function offSwitchFailedText(message: string): string {
-  return `Manual was not saved. ${asSentence(message)}`
+export function offSwitchFailedText(outcome: FailedOffSwitch): string {
+  const lead = outcome.mayHaveSaved ? MANUAL_MAY_HAVE_SAVED_TEXT : MANUAL_NOT_SAVED_TEXT
+  return `${lead} ${asSentence(outcome.message)}`
 }
 
 /** Spec §6.3 step 6: what comes before the how-to's kubectl command. */
@@ -288,8 +298,8 @@ export function continuationToast(host: string, outcome: ToolsSaveOutcome): Cont
  * Spec §6.3 step 7: a failed switch always also goes to the root toast. In the
  * tab that ran it, which shows the failure itself, the toast names no agent.
  */
-export function offSwitchFailedToast(message: string): ContinuationToast {
-  return problem(offSwitchFailedText(message))
+export function offSwitchFailedToast(outcome: FailedOffSwitch): ContinuationToast {
+  return problem(offSwitchFailedText(outcome))
 }
 
 /**
@@ -332,10 +342,14 @@ export function offSwitchContinuationToast(
         ].join(' '),
         options: { tone: 'success', durationMs: SWITCH_SUCCESS_CONTINUATION_DURATION_MS },
       }
-    case 'failed':
+    case 'failed': {
+      const lead = outcome.mayHaveSaved
+        ? `Manual may have been saved for agent ${host}. Reload to check.`
+        : `Manual was not saved for agent ${host}.`
       return {
-        message: `Manual was not saved for agent ${host}. ${asSentence(outcome.message)} ${OFF_SWITCH_FALLBACK_INTRO} ${outcome.fallback}`,
+        message: `${lead} ${asSentence(outcome.message)} ${OFF_SWITCH_FALLBACK_INTRO} ${outcome.fallback}`,
         options: { tone: 'error', durationMs: SWITCH_FAILURE_CONTINUATION_DURATION_MS },
       }
+    }
   }
 }

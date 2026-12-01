@@ -241,6 +241,22 @@ async function flush(): Promise<void> {
   await new Promise(done => setTimeout(done, 0))
 }
 
+/**
+ * Runs the switch's next timer once it is the only one pending and is of the
+ * kind named: the 8 s timer of a request left unanswered, or a backoff.
+ */
+async function runOnlyTimer(kind: 'request' | 'backoff'): Promise<void> {
+  await vi.waitFor(
+    () => {
+      const timers = clock.timers()
+      expect(timers).toHaveLength(1)
+      expect(timers[0].delay === REQUEST_MS ? 'request' : 'backoff').toBe(kind)
+    },
+    { interval: 1, timeout: 2_000 }
+  )
+  clock.advance(clock.timers()[0].remaining)
+}
+
 /** Every timer the switch set that was not a request timeout: its backoffs. */
 function backoffs(): number[] {
   return clock.delays.filter(ms => ms !== REQUEST_MS)
@@ -622,7 +638,12 @@ describe('Set to Manual now (spec §6.3)', () => {
       expect(message, "the client's 429 message").toBe(
         'Too many requests. Try again in 30 seconds.'
       )
-      expect(outcome).toEqual({ kind: 'failed', message, fallback: fallback('mcp-host', 'foo') })
+      expect(outcome).toEqual({
+        kind: 'failed',
+        message,
+        fallback: fallback('mcp-host', 'foo'),
+        mayHaveSaved: false,
+      })
       expect(clock.now(), 'no wait').toBe(0)
       expect(backoffs()).toEqual([])
       expect(writes(fake), 'PUTs').toHaveLength(1)
@@ -670,6 +691,7 @@ describe('Set to Manual now (spec §6.3)', () => {
         kind: 'failed',
         message: notStoredMessage(['modeCeiling']),
         fallback: fallback('mcp-host', 'foo'),
+        mayHaveSaved: false,
       })
       expect(writes(fake).map(entry => [entry.delivered, entry.response?.status])).toEqual([
         [true, 200],
@@ -904,6 +926,7 @@ describe('Set to Manual now (spec §6.3)', () => {
         kind: 'failed',
         message: putMessage(HOST_PUT_409),
         fallback: fallback('mcp-host', 'foo'),
+        mayHaveSaved: false,
       })
       expect(writes(fake).every(entry => entry.response?.status === 409)).toBe(true)
       expect(writes(fake).map(entry => entry.versionSent)).toEqual(reads(fake).map(versionRead))
@@ -932,6 +955,7 @@ describe('Set to Manual now (spec §6.3)', () => {
         kind: 'failed',
         message: putMessage(HOST_PUT_409),
         fallback: fallback('mcp-host', 'foo'),
+        mayHaveSaved: false,
       })
       expect(Math.max(...starts), 'the last attempt start').toBeLessThanOrEqual(BUDGET_MS)
       // The last backoff fired after the 20 s mark, and the run ended there.
@@ -955,6 +979,7 @@ describe('Set to Manual now (spec §6.3)', () => {
         kind: 'failed',
         message: `${refusal.field}: ${refusal.message}`,
         fallback: fallback('mcp-host', 'foo'),
+        mayHaveSaved: false,
       })
       expect(writes(fake).map(entry => [entry.applied, entry.response?.status])).toEqual([
         [false, 422],
@@ -972,7 +997,12 @@ describe('Set to Manual now (spec §6.3)', () => {
 
       const message = putMessage(HOST_PUT_403)
       expect(message).toContain((HOST_PUT_403.body as { error: string }).error)
-      expect(outcome).toEqual({ kind: 'failed', message, fallback: fallback('mcp-host', 'foo') })
+      expect(outcome).toEqual({
+        kind: 'failed',
+        message,
+        fallback: fallback('mcp-host', 'foo'),
+        mayHaveSaved: false,
+      })
       expect(writes(fake), 'PUTs').toHaveLength(1)
       expect(reads(fake), 'reads').toHaveLength(1)
       expect(storedApproval(fake)).toEqual({ modeCeiling: 'auto' })
@@ -1007,6 +1037,7 @@ describe('Set to Manual now (spec §6.3)', () => {
           kind: 'failed',
           message: await message,
           fallback: fallback('from-the-page', 'foo'),
+          mayHaveSaved: false,
         })
       })
 
@@ -1031,6 +1062,7 @@ describe('Set to Manual now (spec §6.3)', () => {
           kind: 'failed',
           message,
           fallback: FALLBACK.replace('<name>', 'gone'),
+          mayHaveSaved: false,
         })
       })
 
@@ -1056,6 +1088,7 @@ describe('Set to Manual now (spec §6.3)', () => {
           kind: 'failed',
           message: new AuthExpiredError().message,
           fallback: FALLBACK.replace('<name>', 'foo'),
+          mayHaveSaved: false,
         })
       })
     })
@@ -1075,6 +1108,7 @@ describe('Set to Manual now (spec §6.3)', () => {
         kind: 'failed',
         message: 'Reload the page to save',
         fallback: fallback('mcp-host', 'foo'),
+        mayHaveSaved: false,
       })
       expect(reads(fake).map(entry => entry.delivered)).toEqual([true])
       expect(writes(fake), 'PUTs').toEqual([])
@@ -1093,6 +1127,7 @@ describe('Set to Manual now (spec §6.3)', () => {
           kind: 'failed',
           message: REQUEST_TIMED_OUT_MESSAGE,
           fallback: expected,
+          mayHaveSaved: false,
         })
         expect(reads(fake).length).toBeGreaterThan(1)
         expect(reads(fake).every(entry => entry.arrived && !entry.delivered)).toBe(true)
@@ -1114,7 +1149,129 @@ describe('Set to Manual now (spec §6.3)', () => {
       )
       expect(logged, "the switch's one read, and no PUT").toEqual([['read', 404]])
       expect(oracle).not.toBe('no error')
-      expect(outcome).toEqual({ kind: 'failed', message: oracle, fallback: FALLBACK })
+      expect(outcome).toEqual({
+        kind: 'failed',
+        message: oracle,
+        fallback: FALLBACK,
+        mayHaveSaved: false,
+      })
+    })
+  })
+
+  describe('failure after a PUT that may have stored Manual', () => {
+    it('a PUT applied with no answer, then reads unanswered until the budget runs out: may have saved', async () => {
+      // Every read after the first arrives and is never answered.
+      let answered = 0
+      const fake = createFake(
+        { modeCeiling: 'auto' },
+        {
+          schedule: (point, entry) => {
+            if (point !== 'delivery' || entry.kind !== 'read') return Promise.resolve()
+            answered += 1
+            return answered > 1 ? new Promise<void>(() => {}) : Promise.resolve()
+          },
+        }
+      )
+      const put = fake.hold({ method: 'PUT', path: FOO })
+      const switching = setManualNow('foo')
+      await put.arrived
+      // control-api applies the write; its answer never comes.
+      put.hang()
+      put.applyNow()
+      await vi.waitFor(() => expect(writes(fake)[0].applied).toBe(true))
+      const outcome = await driveSilent(fake, switching)
+
+      expect(outcome).toEqual({
+        kind: 'failed',
+        message: REQUEST_TIMED_OUT_MESSAGE,
+        fallback: fallback('mcp-host', 'foo'),
+        mayHaveSaved: true,
+      })
+      expect(storedApproval(fake), 'what the PUT stored').toEqual({ modeCeiling: 'manual' })
+      expect(clock.now(), 'past the 20 s budget').toBeGreaterThanOrEqual(BUDGET_MS)
+      expect(reads(fake).slice(1).length, 'reads after the PUT').toBeGreaterThan(0)
+      expect(reads(fake).every((entry, index) => entry.delivered === (index === 0))).toBe(true)
+      expect(clock.pending(), 'timers left').toBe(0)
+    })
+
+    it.each([
+      ['a 403 on the next PUT', 'put-403'],
+      ['a 422 on the next PUT', 'put-422'],
+      ['a next read with no version', 'read-no-version'],
+    ] as const)(
+      'a PUT that got no answer, then %s: may have saved, and that PUT can still apply',
+      async (_case, ending) => {
+        const fake = createFake({ modeCeiling: 'auto' })
+        const firstPut = fake.hold({ method: 'PUT', path: FOO })
+        const secondPut = fake.hold({ method: 'PUT', path: FOO, nth: 2 })
+        const secondRead = fake.hold({ method: 'GET', path: FOO, nth: 2 })
+        const switching = setManualNow('foo')
+        await firstPut.arrived
+        // Not applied yet, and never answered: its 8 s timer ends it.
+        firstPut.hang()
+        await runOnlyTimer('request')
+        // The backoff, then the next read.
+        await runOnlyTimer('backoff')
+        await secondRead.arrived
+        let message: string
+        if (ending === 'read-no-version') {
+          const unversioned = fake.stored('foo')
+          delete unversioned.metadata.resourceVersion
+          secondRead.respondWith(200, unversioned)
+          message = 'Reload the page to save'
+        } else {
+          secondRead.deliverNow()
+          await secondPut.arrived
+          const answer = ending === 'put-403' ? HOST_PUT_403 : HOST_PUT_422
+          secondPut.respondWith(answer.status, answer.body)
+          const [refusal] = (
+            HOST_PUT_422.body as { errors: Array<{ field: string; message: string }> }
+          ).errors
+          message =
+            ending === 'put-403' ? putMessage(HOST_PUT_403) : `${refusal.field}: ${refusal.message}`
+        }
+        const outcome = await switching
+
+        expect(outcome).toEqual({
+          kind: 'failed',
+          message,
+          fallback: fallback('mcp-host', 'foo'),
+          mayHaveSaved: true,
+        })
+        expect(storedApproval(fake), 'nothing stored when the run ended').toEqual({
+          modeCeiling: 'auto',
+        })
+        // control-api still holds the first PUT; its version is still the
+        // stored one, so it applies after the run has ended.
+        firstPut.applyNow()
+        await vi.waitFor(() => expect(writes(fake)[0].applied).toBe(true))
+        expect(storedApproval(fake), 'what the first PUT stored').toEqual({
+          modeCeiling: 'manual',
+        })
+      }
+    )
+
+    it("a PUT answered by the proxy's 504, then a PUT answer that is not Manual: not saved", async () => {
+      // The answer is the Host as stored. No earlier PUT of the run can store
+      // Manual after it: each carried an older version.
+      const fake = createFake({ modeCeiling: 'auto' })
+      const firstPut = fake.hold({ method: 'PUT', path: FOO })
+      const secondPut = fake.hold({ method: 'PUT', path: FOO, nth: 2 })
+      const switching = setManualNow('foo')
+      await firstPut.arrived
+      firstPut.respondWith(PROXY_504.status, PROXY_504.body)
+      await runOnlyTimer('backoff')
+      await secondPut.arrived
+      secondPut.respondWith(200, fake.stored('foo'))
+      const outcome = await switching
+
+      expect(outcome).toEqual({
+        kind: 'failed',
+        message: notStoredMessage(['modeCeiling']),
+        fallback: fallback('mcp-host', 'foo'),
+        mayHaveSaved: false,
+      })
+      expect(writes(fake).map(entry => entry.response?.status)).toEqual([504, 200])
     })
   })
 })

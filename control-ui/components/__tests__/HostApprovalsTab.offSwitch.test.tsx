@@ -22,7 +22,12 @@ import { STATUS_CODES } from 'node:http'
 import { resolve } from 'node:path'
 import { HostApprovalsTab } from '../../components/HostApprovalsTab'
 import { ToastProvider } from '../../components/Toast'
-import { formatApiError, getHost, setControlUIReadPrincipal } from '../../lib/api'
+import {
+  REQUEST_TIMED_OUT_MESSAGE,
+  formatApiError,
+  getHost,
+  setControlUIReadPrincipal,
+} from '../../lib/api'
 import { neverAskTools } from '../../lib/approvalToolCatalog'
 import { subscribeHostChanged } from '../../lib/hostApprovalDisplay'
 import { __setApprovalClockForTests } from '../../lib/hostApprovalSave'
@@ -149,6 +154,11 @@ const alreadyFor = (agent: string, warning?: string) =>
   (warning ? ` ${warning}` : '')
 const failedFor = (agent: string, message: string, command: string) =>
   `Manual was not saved for agent ${agent}. ${message}. To set Manual by hand, run: ${command}`
+// New copy (review round 1, for the owner's sign-off): a failure after a PUT
+// whose answer the switch never read, which may have stored Manual. `sentence`
+// is the error, ending in its full stop.
+const mayHaveSavedText = (sentence: string) =>
+  `Manual may have been saved. Reload to check. ${sentence}`
 
 // ── Helpers ─────────────────────────────────────────────────────────────────
 
@@ -228,6 +238,24 @@ function versionRead(entry: FakeLogEntry): string | undefined {
 async function clickAndSettle(): Promise<void> {
   await clickSetToManual()
   await waitFor(() => expect(offSwitchResult()).not.toBeNull())
+}
+
+/**
+ * Moves the virtual clock to the switch's next timer, inside act, once that
+ * timer is the only one and every request sent has arrived: the 8 s timer of
+ * a request left unanswered, or a backoff.
+ */
+async function runNextSwitchTimer(fake: FakeControlApi): Promise<void> {
+  await act(async () => {
+    await vi.waitFor(() => {
+      expect(clock.pending(), 'timers pending').toBe(1)
+      expect(
+        fake.log.every(entry => entry.arrived),
+        'every request arrived'
+      ).toBe(true)
+    })
+    clock.advance(clock.timers()[0].remaining)
+  })
 }
 
 let clock: VirtualClock
@@ -786,17 +814,136 @@ describe('HostApprovalsTab — Set to Manual now', () => {
       const reported = vi.spyOn(console, 'warn').mockImplementation(() => {})
       await clickAndSettle()
 
-      expect(resultParagraphs()).toEqual([
-        'Manual was not saved. The clock failed.',
-        FALLBACK_INTRO,
-      ])
+      // The tab cannot tell how far a run that threw got, so it never says
+      // Manual was not saved: here it threw before its first request.
+      expect(resultParagraphs()).toEqual([mayHaveSavedText('The clock failed.'), FALLBACK_INTRO])
       expect(fallbackShown()).toBe(fallback('mcp-host', 'foo'))
-      expect(tab.toasts('error')).toEqual(['Manual was not saved. The clock failed.'])
+      expect(tab.toasts('error')).toEqual([mayHaveSavedText('The clock failed.')])
       expect(reported).toHaveBeenCalledWith(expect.stringContaining('Set to Manual now'), failure)
       expect(setToManualButton(), 'the run ended').toHaveTextContent(SET_MANUAL)
       expect(writes(fake)).toEqual([])
       tab.unmount()
     })
+  })
+
+  describe('failure after a PUT that may have stored Manual', () => {
+    it('says Manual may have been saved when its PUT got no answer and every later read timed out until the 20 s budget ran out', async () => {
+      // Every read of the switch after its first arrives and is never answered.
+      let switchReads = 0
+      const fake = createFakeControlApi({
+        hosts: { foo: seedHost('foo', { approval: { modeCeiling: 'auto' } }) },
+        crd: 'current',
+        versionRule: true,
+        schedule: (point, entry) => {
+          if (point !== 'delivery' || entry.kind !== 'read' || entry.path !== FOO) {
+            return Promise.resolve()
+          }
+          switchReads += 1
+          return switchReads > 1 ? new Promise<void>(() => {}) : Promise.resolve()
+        },
+      })
+      const tab = renderApprovalsTab({ fake, host: 'foo' })
+      await approvalSettingsDriver()
+      const put = fake.hold({ method: 'PUT', path: FOO })
+      await clickSetToManual()
+      await act(async () => {
+        await put.arrived
+      })
+      // control-api applies the write; its answer never comes.
+      put.hang()
+      put.applyNow()
+      await waitFor(() => expect(writes(fake)[0].applied).toBe(true))
+      for (let timer = 0; timer < 12 && offSwitchResult() === null; timer += 1) {
+        await runNextSwitchTimer(fake)
+      }
+      await waitFor(() => expect(offSwitchResult()).not.toBeNull())
+
+      expect(clock.now(), 'the 20 s budget ran out').toBeGreaterThanOrEqual(20_000)
+      expect(offSwitchResult()).toHaveAttribute('role', 'alert')
+      expect(resultParagraphs()).toEqual([
+        mayHaveSavedText(REQUEST_TIMED_OUT_MESSAGE),
+        FALLBACK_INTRO,
+      ])
+      expect(fallbackShown()).toBe(fallback('mcp-host', 'foo'))
+      expect(tab.toasts('error'), 'the root toast').toEqual([
+        mayHaveSavedText(REQUEST_TIMED_OUT_MESSAGE),
+      ])
+      // What the message allows for: the PUT stored Manual.
+      expect(fake.stored('foo').spec.approval).toEqual({ modeCeiling: 'manual' })
+      expect(writes(fake).map(entry => [entry.applied, entry.delivered])).toEqual([[true, false]])
+      expect(
+        reads(fake)
+          .slice(1)
+          .map(entry => [entry.arrived, entry.delivered]),
+        'the reads after the PUT'
+      ).toEqual([
+        [true, false],
+        [true, false],
+      ])
+      tab.unmount()
+    })
+
+    it.each([
+      [
+        'got no answer',
+        'hang',
+        (message: string) => mayHaveSavedText(`${message}.`),
+        { modeCeiling: 'manual' },
+      ],
+      [
+        'met a 409, which stores nothing',
+        'conflict',
+        (message: string) => failedText(message),
+        { modeCeiling: 'auto' },
+      ],
+    ] as const)(
+      'a 403 on the next PUT after a PUT that %s',
+      async (_case, first, expected, storedAfterwards) => {
+        const fake = tabFake({ modeCeiling: 'auto' })
+        const tab = renderApprovalsTab({ fake, host: 'foo' })
+        await approvalSettingsDriver()
+        const firstPut = fake.hold({ method: 'PUT', path: FOO })
+        const secondPut = fake.hold({ method: 'PUT', path: FOO, nth: 2 })
+        await clickSetToManual()
+        await act(async () => {
+          await firstPut.arrived
+        })
+        if (first === 'hang') {
+          // Not applied yet, and never answered: its 8 s timer ends it.
+          firstPut.hang()
+          await runNextSwitchTimer(fake)
+        } else {
+          // An HCC status write moves the version before the PUT applies.
+          fake.bumpVersion('foo', 'status')
+          await act(async () => {
+            firstPut.deliverNow()
+          })
+        }
+        // The backoff, then a fresh read that answers, then the second PUT.
+        await runNextSwitchTimer(fake)
+        await act(async () => {
+          await secondPut.arrived
+        })
+        await act(async () => {
+          secondPut.respondWith(PUT_403.status, PUT_403.body)
+        })
+        await waitFor(() => expect(offSwitchResult()).not.toBeNull())
+
+        const text = expected(clientMessage(PUT_403))
+        expect(resultParagraphs()).toEqual([text, FALLBACK_INTRO])
+        expect(fallbackShown()).toBe(fallback('mcp-host', 'foo'))
+        expect(tab.toasts('error'), 'the root toast').toEqual([text])
+        expect(
+          reads(fake).map(entry => entry.delivered),
+          'both reads answered'
+        ).toEqual([true, true])
+        // The first PUT, if it is still in flight at control-api, applies
+        // after the run has ended: its version is still the stored one.
+        if (first === 'hang') firstPut.applyNow()
+        await waitFor(() => expect(fake.stored('foo').spec.approval).toEqual(storedAfterwards))
+        tab.unmount()
+      }
+    )
   })
 
   describe('every tab that shows the agent (R19) and continuations (C18)', () => {

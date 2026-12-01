@@ -78,8 +78,10 @@ export interface SavedResultProps {
 }
 
 /** A run that failed (spec §6.3 step 6). */
+export type FailedOffSwitch = Extract<OffSwitchOutcome, { kind: 'failed' }>
+
 export interface FailedResultProps {
-  outcome: Extract<OffSwitchOutcome, { kind: 'failed' }>
+  outcome: FailedOffSwitch
 }
 
 export interface ReadViewProps {

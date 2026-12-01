@@ -330,7 +330,10 @@ Manual." and writes nothing; it never creates an approval block. Otherwise it
 sends the Host with the version it just read, and retries on a version
 conflict, a 429, a server error or no answer, starting no new attempt more
 than 20 seconds after the click. Running chats apply the lower ceiling at
-their next tool call, as in [Kill switch](#kill-switch).
+their next tool call, as in [Kill switch](#kill-switch). If it gives up after
+a write that got a server error or no answer, that write may still have
+stored Manual, so the page says "Manual may have been saved. Reload to
+check." rather than "Manual was not saved."
 
 **What it does not stop.** The message after a save lists what still runs
 without a card:

@@ -1281,7 +1281,12 @@ function settleSwitch(w: World, record: SwitchRecord): void {
   count(w.stats, 'checks', 'L4')
   if (inInstance) {
     const result = root?.querySelector('.cu-host-approvals-tab__switch-result')?.textContent ?? ''
-    const expected = outcome.kind === 'failed' ? 'Manual was not saved.' : 'Manual is saved.'
+    const expected =
+      outcome.kind !== 'failed'
+        ? 'Manual is saved.'
+        : switchMayHaveSaved(w, record)
+          ? 'Manual may have been saved. Reload to check.'
+          : 'Manual was not saved.'
     // Shown in the tab that ran it; a continuation is shown by its toast.
     record.shown = result.startsWith(expected)
     if (!record.shown) {
@@ -1304,6 +1309,26 @@ function settleSwitch(w: World, record: SwitchRecord): void {
 
 function switchInInstance(w: World, record: SwitchRecord): boolean {
   return onApprovals(w) && record.instanceId === w.instance.id && w.instance.agent === record.agent
+}
+
+/**
+ * Whether a PUT of the switch run may have stored Manual, as far as the run
+ * can know: one whose answer it never received (hung, dropped or timed out),
+ * or a 5xx. Read from the fake's log, not from the outcome. This suite's PUT
+ * answers that are 2xx always hold a Host, and no PUT here stores less than it
+ * sends (see "What is out of the model"), so a 2xx answer never leaves the
+ * ceiling in doubt.
+ */
+function switchMayHaveSaved(w: World, record: SwitchRecord): boolean {
+  return w.fake.log.some(entry => {
+    const tag = w.owners.get(entry.seq)
+    return (
+      tag?.kind === 'switch' &&
+      tag.id === record.id &&
+      entry.kind === 'write' &&
+      (!entry.delivered || (entry.response?.status ?? 0) >= 500)
+    )
+  })
 }
 
 /** A toast the step must show: who owes it, its text, its tone, and the property it proves. */
@@ -1367,12 +1392,17 @@ function toastsDue(w: World, settled: ReadonlyArray<SaveRecord | SwitchRecord>):
     const outcome = record.outcome as OffSwitchOutcome
     const owner = `switch #${record.id} of ${record.agent} (${outcome.kind})`
     const applied = 'Running chats apply it at their next tool call.'
+    // A failure after a PUT that may have stored Manual never says it was not saved.
+    const mayHaveSaved = outcome.kind === 'failed' && switchMayHaveSaved(w, record)
     if (switchInInstance(w, record)) {
       // In its tab the result shows the outcome; only a failure also toasts.
       if (outcome.kind === 'failed') {
+        const lead = mayHaveSaved
+          ? 'Manual may have been saved. Reload to check. '
+          : 'Manual was not saved. '
         due.push({
           owner,
-          matches: text => text.startsWith('Manual was not saved. '),
+          matches: text => text.startsWith(lead),
           tone: 'error',
           property: 'L4',
         })
@@ -1383,7 +1413,9 @@ function toastsDue(w: World, settled: ReadonlyArray<SaveRecord | SwitchRecord>):
       record.shown = true
     }
     if (outcome.kind === 'failed') {
-      const text = `Manual was not saved for agent ${record.agent}. `
+      const text = mayHaveSaved
+        ? `Manual may have been saved for agent ${record.agent}. Reload to check. `
+        : `Manual was not saved for agent ${record.agent}. `
       due.push({
         owner,
         matches: shown =>
@@ -3316,6 +3348,15 @@ const PINS = {
       ? null
       : 'the section did not edit from a base with the block while the tab showed none'
   },
+  switchMaybeSaved: (w: World) => {
+    const record = w.switches[0]
+    return record?.outcome?.kind === 'failed' &&
+      record.settledInInstance === true &&
+      record.shown &&
+      switchMayHaveSaved(w, record)
+      ? null
+      : 'the switch did not fail in its tab after a PUT that may have stored Manual'
+  },
 } satisfies Record<string, (w: World) => string | null>
 
 function checkPin(w: World, pin: keyof typeof PINS | undefined): void {
@@ -3786,6 +3827,26 @@ const EXAMPLES: Example[] = [
         [2, 'default'],
         [1, 'required'],
       ]),
+    ],
+  ],
+  // L4 for a failure after a PUT that may have stored Manual: the proxy
+  // answers the switch's first PUT with a 504, and control-api refuses the
+  // next one (403). The tab and its toast say Manual may have been saved.
+  [
+    scriptedScheduler(),
+    {
+      crd: 'current',
+      start: 'alpha',
+      blocks: { alpha: { ...OPEN_BLOCK, ceiling: 'auto' }, beta: null },
+      random: 19,
+      pin: 'switchMaybeSaved',
+    },
+    [
+      new Step(4),
+      new ArmFault('alpha', 'put', '504'),
+      new SetToManual(false),
+      new Step(4),
+      new ArmFault('alpha', 'put', '403'),
     ],
   ],
 ]

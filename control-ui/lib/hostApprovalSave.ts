@@ -463,11 +463,15 @@ const NO_HOST_MESSAGE = 'Control API answered without a Host.'
  *   `field: message` of a 422, the step-9 message for a PUT answer that does
  *   not hold Manual, or spec §6.5's "Reload the page to save" for a read with
  *   no version. `fallback` is the how-to's kubectl command (step 6).
+ *   `mayHaveSaved` is true when a PUT of this run may still have stored
+ *   Manual: one was sent and its answer was lost, timed out, a 5xx or a 2xx
+ *   with no Host, and no later answer of the run settled the ceiling. The run
+ *   ended on another error after that, so the ceiling may be Manual now.
  */
 export type OffSwitchOutcome =
   | { kind: 'saved'; stored: HostResource; manifestBefore?: ManifestSignal }
   | { kind: 'already'; stored: HostResource; inherited: boolean }
-  | { kind: 'failed'; message: string; fallback: string }
+  | { kind: 'failed'; message: string; fallback: string; mayHaveSaved: boolean }
 
 /** An attempt the run makes again (spec §6.3 step 4), after `retryAfterMs` and a backoff. */
 type OffSwitchRetry = { kind: 'retry'; message: string; retryAfterMs: number }
@@ -640,7 +644,11 @@ async function offSwitchAttempt(run: OffSwitchRun): Promise<OffSwitchOutcome | O
     // Step 5: the step-9 prune check on the switch's one leaf, on effective
     // values. An older CRD prunes modeCeiling, and absent is Manual: stored.
     if (ceilingIsManual(approvalBlockOf(stored))) return { kind: 'saved', stored }
-    return offSwitchFailed(run, notStoredMessage(['modeCeiling']))
+    // This answer is the Host as stored now, and it is not Manual. No earlier
+    // PUT of the run can store Manual after it: each carried the version of an
+    // older read, which this write has moved on. So Manual was not saved, even
+    // after a PUT whose answer was lost.
+    return offSwitchFailed(run, notStoredMessage(['modeCeiling']), false)
   }
 
   const status = put.timedOut ? undefined : statusOf(put.error)
@@ -712,11 +720,20 @@ function fieldErrorsMessage(error: unknown): string | undefined {
     .join('; ')
 }
 
-function offSwitchFailed(run: OffSwitchRun, message: string): OffSwitchOutcome {
+/**
+ * A failed run. `mayHaveSaved` is whether a PUT of the run may still have
+ * stored Manual: by default, whether one may have been applied.
+ */
+function offSwitchFailed(
+  run: OffSwitchRun,
+  message: string,
+  mayHaveSaved: boolean = run.mayHaveWritten
+): OffSwitchOutcome {
   return {
     kind: 'failed',
     message,
     fallback: offSwitchFallback(run.host, run.namespace ?? run.callerNamespace),
+    mayHaveSaved,
   }
 }
 

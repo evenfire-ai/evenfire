@@ -339,7 +339,7 @@ export function HostApprovalsTab({ host, onRetry }: HostApprovalsTabProps) {
         // A failure always also goes to the root toast. In this tab, which
         // shows the failure, the toast names no agent.
         if (outcome.kind === 'failed') {
-          const toast = offSwitchFailedToast(outcome.message)
+          const toast = offSwitchFailedToast(outcome)
           showToast(toast.message, toast.options)
         }
       } finally {
@@ -376,6 +376,9 @@ export function HostApprovalsTab({ host, onRetry }: HostApprovalsTabProps) {
             kind: 'failed',
             message: messageOf(error),
             fallback: offSwitchFallback(target.host, namespace),
+            // The tab cannot tell how far the run got: a PUT of it may have
+            // been sent before the throw, so it never says Manual was not saved.
+            mayHaveSaved: true,
           })
         }
       )
