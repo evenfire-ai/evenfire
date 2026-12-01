@@ -7,6 +7,7 @@ import {
 } from '@clerum/desktop-app-links'
 import { createApp } from '../src/app.js'
 import { config } from '../src/config.js'
+import { rootLogger } from '../src/observability/logger.js'
 import { toResolveView } from '../src/routes/gfs/resolve.js'
 import { MockGateway } from './mockGateway.js'
 
@@ -175,6 +176,73 @@ describe('GET /api/v1/gfs/links — 503 profile_ui_base_unconfigured', () => {
     expect(res.status).toBe(503)
     expect(res.body).toEqual({ error: 'profile_ui_base_unconfigured' })
     expect(JSON.stringify(res.body)).not.toContain('secret')
+  })
+})
+
+describe('GET /api/v1/gfs/links — unusable base warning', () => {
+  // The route logs through `req.log`, a pino child the correlation middleware
+  // builds per request. Pino gives each child its own level methods, so a spy
+  // on `rootLogger.warn` would never see it: children are captured as they are
+  // created. `rootLogger.warn` is watched separately, because logging there
+  // drops the request's correlation id.
+  const MESSAGE = 'profile ui base unusable for gfs share links'
+  let warn: ReturnType<typeof vi.fn>
+  let childSpy: ReturnType<typeof vi.spyOn>
+  let rootWarnSpy: ReturnType<typeof vi.spyOn>
+
+  beforeEach(() => {
+    warn = vi.fn()
+    const originalChild = rootLogger.child.bind(rootLogger)
+    childSpy = vi.spyOn(rootLogger, 'child').mockImplementation(((
+      ...args: Parameters<typeof originalChild>
+    ) => {
+      const child = originalChild(...args)
+      child.warn = warn as never
+      return child
+    }) as never)
+    rootWarnSpy = vi.spyOn(rootLogger, 'warn').mockImplementation(() => undefined as never)
+  })
+
+  afterEach(() => {
+    childSpy.mockRestore()
+    rootWarnSpy.mockRestore()
+  })
+
+  it.each([
+    // A base with userinfo is structurally invalid; the warning must not echo it.
+    [
+      'invalid',
+      'https://user:secret@profile.example.com',
+      true,
+      ['secret', 'user:', 'profile.example.com'],
+    ],
+    ['local_only', 'http://127.0.0.1:3001', false, ['127.0.0.1', '3001']],
+  ] as const)(
+    '%s base logs one warning with only the classification',
+    async (reason, base, flag, leaks) => {
+      setBase(base, flag)
+      const res = await getLinks(URI)
+
+      expect(res.status).toBe(503)
+      expect(warn).toHaveBeenCalledTimes(1)
+      expect(warn).toHaveBeenCalledWith({ reason }, MESSAGE)
+      expect(rootWarnSpy).not.toHaveBeenCalled()
+      const logged = JSON.stringify(warn.mock.calls)
+      expect(logged).not.toContain(base)
+      for (const fragment of leaks) expect(logged).not.toContain(fragment)
+    }
+  )
+
+  it('a usable base logs no warning', async () => {
+    setBase('http://127.0.0.1:3001', true)
+    const res = await getLinks(URI)
+
+    expect(res.status).toBe(200)
+    expect(res.body).toEqual(buildGfsResourceLinks('http://127.0.0.1:3001', URI))
+    // The request did get a captured child logger, so silence is not a wiring gap.
+    expect(childSpy).toHaveBeenCalled()
+    expect(warn).not.toHaveBeenCalled()
+    expect(rootWarnSpy).not.toHaveBeenCalled()
   })
 })
 
