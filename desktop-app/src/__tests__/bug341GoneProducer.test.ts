@@ -13,9 +13,9 @@ const goneFixture = JSON.parse(
   )
 )
 
-it('captures an native stream-loss event from AppService', async () => {
-  // The upstream stream close is translated by AppService into the renderer's
-  // existing task-loss event.
+it('captures the reachable gone event after progress-stream connection failures', async () => {
+  // RpcProxyClient rejects when the network stream cannot be opened. AppService
+  // retries that transport failure within its existing bound, then emits gone.
   const service = new AppService() as any
   service.sessionToken = 'fixture-session-token'
   service.me = { id: 7, teamId: 'team-1' }
@@ -26,15 +26,8 @@ it('captures an native stream-loss event from AppService', async () => {
     clear: vi.fn(),
   }
   service.rpcClient = {
-    openTaskProgressStream: async (
-      _token: string,
-      _host: string,
-      taskId: string,
-      onEvent: (input: unknown) => void
-    ) => {
-      onEvent({ event: 'waiting', data: { taskId } })
-      onEvent({ event: 'open', data: { taskId, hostRef: 'agent-x' } })
-      onEvent({ event: 'closed', data: { taskId, message: 'task_not_found_or_expired' } })
+    openTaskProgressStream: async () => {
+      throw new TypeError('fetch failed')
     },
   }
   const events: TaskProgressStreamEvent[] = []
@@ -53,10 +46,10 @@ it('captures an native stream-loss event from AppService', async () => {
   })
   try {
     await closed
-    expect(events.map(event => event.type)).toEqual(['waiting', 'open', 'gone', 'closed'])
-    expect(events[2]).toEqual(goneFixture)
+    expect(events.map(event => event.type)).toEqual(['gone', 'closed'])
+    expect(events[0]).toEqual(goneFixture)
     const outputPath = process.env.BUG341_GONE_OUTPUT ?? process.env.BUG341_TERMINAL_OUTPUT
-    if (outputPath) writeFileSync(outputPath, JSON.stringify(events[2]))
+    if (outputPath) writeFileSync(outputPath, JSON.stringify(events[0]))
   } finally {
     service.stopTaskProgressStream('fixture-stream')
   }
