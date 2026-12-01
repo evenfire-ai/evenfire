@@ -815,6 +815,7 @@ test('local-only classification covers every address that reaches only the opene
     'http://[::2]',
     'http://[::ffff:808:808]',
     'http://[::ffff:128.0.0.1]',
+    'http://[::127.0.0.1]',
     'http://[1::]',
     'http://localhost:3001/settings',
     'http://user@127.0.0.1',

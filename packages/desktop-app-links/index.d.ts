@@ -80,8 +80,10 @@ export function isLoopbackProfileUiOrigin(raw: unknown): boolean
  * `true` when `raw` normalizes to a Profile UI origin that only reaches the machine opening the
  * link: `localhost`, `*.localhost` (with or without a trailing dot), the stock `/etc/hosts` loopback
  * aliases (`localhost.localdomain`, `localhost6`, `localhost6.localdomain6`, `ip6-localhost`,
- * `ip6-loopback`), `127.0.0.0/8`, `0.0.0.0/8`, `[::1]`, `[::]`, and IPv4-mapped IPv6 in those ranges. A superset of `isLoopbackProfileUiOrigin`
- * meant for producers that refuse to emit such a base; `false` for anything that does not normalize,
+ * `ip6-loopback`), `127.0.0.0/8`, `0.0.0.0/8`, `[::1]`, `[::]`, and IPv4-mapped IPv6 in those
+ * ranges. IPv4-compatible IPv6 such as `[::127.0.0.1]` (written `[::7f00:1]`) is left out on
+ * purpose: RFC 4291 deprecates it and IP stacks do not route it to loopback. A superset of
+ * `isLoopbackProfileUiOrigin` meant for producers that refuse to emit such a base; `false` for anything that does not normalize,
  * so call `normalizeProfileUiOrigin` first and reject `null` before reading `false` as "not local".
  */
 export function isLocalOnlyProfileUiOrigin(raw: unknown): boolean
