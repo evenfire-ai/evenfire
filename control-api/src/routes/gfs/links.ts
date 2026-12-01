@@ -23,9 +23,14 @@ const BASE_UNCONFIGURED: LinksResult['body'] = { error: 'profile_ui_base_unconfi
  * GET /api/v1/gfs/links?uri= — share links (web + desktop deep link) for a
  * canonical gfs:// URI. The links are not credentials: whoever opens one is
  * authorized at that point, so this does not look the resource up.
+ *
+ * Only the already-canonical form is accepted. The package normalizer would
+ * lower-case an upper-case rid, but `/gfs/resolve` treats that same input as a
+ * path lookup, so accepting it would emit links to a different resource than
+ * the one the caller resolved.
  */
 export function linksToHttp(uri: unknown, rawBase: string, allowLocalOnly: boolean): LinksResult {
-  if (typeof uri !== 'string' || normalizeGfsResourceUri(uri) === null) {
+  if (typeof uri !== 'string' || normalizeGfsResourceUri(uri) !== uri) {
     return { status: 400, body: { error: 'uri_invalid' } }
   }
   if (normalizeProfileUiOrigin(rawBase) === null) {
