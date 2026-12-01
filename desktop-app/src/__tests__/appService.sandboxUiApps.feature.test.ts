@@ -509,7 +509,7 @@ describe('AppService explicit Profile UI browser actions', () => {
     })
   })
 
-  it('rejects non-loopback HTTP fallback when the paired REST endpoint is loopback', async () => {
+  it('uses the configured HTTP browser fallback when REST is loopback', async () => {
     config.externalRestApiBaseUrl = 'http://127.0.0.1:8091'
     config.desktopProfileUiBaseUrl = 'http://profile.customer.example.test'
     config.desktopProfileUiBaseUrlExplicit = true
@@ -517,11 +517,12 @@ describe('AppService explicit Profile UI browser actions', () => {
       openForgotPassword: (email: string) => Promise<{ profileUiUrl: string }>
     }
 
-    await expect(service.openForgotPassword('user@example.com')).rejects.toThrow(
-      'Invalid Profile UI origin'
-    )
+    const result = await service.openForgotPassword('user@example.com')
+    expect(result).toEqual({
+      profileUiUrl: 'http://profile.customer.example.test/forgot-password?email=user%40example.com',
+    })
     const { shell } = await import('electron')
-    expect(shell.openExternal).not.toHaveBeenCalled()
+    expect(shell.openExternal).toHaveBeenCalledExactlyOnceWith(result.profileUiUrl)
   })
 
   for (const [label, baseUrl] of [

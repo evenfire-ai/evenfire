@@ -277,17 +277,6 @@ function sameProfileUiPairingRestEndpoint(left: string, right: string): boolean 
   }
 }
 
-export function getPairedProfileUiOverride(forBrowser = false): string | undefined {
-  if (
-    !config.desktopProfileUiBaseUrlExplicit ||
-    !configuredProfileUiRestBaseUrl ||
-    !sameProfileUiPairingRestEndpoint(config.externalRestApiBaseUrl, configuredProfileUiRestBaseUrl)
-  ) {
-    return undefined
-  }
-  return forBrowser ? config.desktopProfileUiBaseUrl : getActiveDeploymentProfileUiBaseUrl()
-}
-
 /** Resolve the Profile origin paired with the currently active Desktop deployment. */
 export function getActiveDeploymentProfileUiBaseUrl(): string {
   const externalRestApiBaseUrl = config.externalRestApiBaseUrl
@@ -298,13 +287,10 @@ export function getActiveDeploymentProfileUiBaseUrl(): string {
     sameProfileUiPairingRestEndpoint(externalRestApiBaseUrl, configuredProfileUiRestBaseUrl)
 
   if (explicitPairMatches) {
-    let explicitProfileUiBaseUrl: string
-    try {
-      explicitProfileUiBaseUrl = validateProfileUiOrigin(
-        config.desktopProfileUiBaseUrl,
-        externalRestApiBaseUrl
-      )
-    } catch {
+    const explicitProfileUiBaseUrl = normalizeConfiguredProfileUiOrigin(
+      config.desktopProfileUiBaseUrl
+    )
+    if (!explicitProfileUiBaseUrl) {
       throw new Error(
         'Cannot resolve a shareable Profile UI link for the active desktop deployment'
       )

@@ -80,7 +80,7 @@ it.each([
   'disk binding mismatch',
   'failed profile write',
 ] as const)(
-  'uses selected-server origin without caching it when persistence hits a %s',
+  'uses the caller fallback without caching discovery when persistence hits a %s',
   async failure => {
     const fallback = 'https://fallback.other.example.test'
     const harness = await createNativeCommitTestHarness({ profileUiBaseUrl: fallback })
@@ -135,7 +135,7 @@ it.each([
     held.resolve(producer)
 
     await expect(action).resolves.toEqual({
-      profileUiUrl: `${producer.profileUiBaseUrl}/forgot-password?email=user%40example.test`,
+      profileUiUrl: `${fallback}/forgot-password?email=user%40example.test`,
     })
     vi.restoreAllMocks()
     expect(await fs.readFile(option.configPath, 'utf8')).toBe(bytesBeforeResolution)
@@ -143,8 +143,40 @@ it.each([
       'profileUiBaseUrl'
     )
     expect(shell.openExternal).toHaveBeenCalledWith(
-      `${producer.profileUiBaseUrl}/forgot-password?email=user%40example.test`
+      `${fallback}/forgot-password?email=user%40example.test`
     )
     expect(discovery).toHaveBeenCalledOnce()
   }
 )
+
+it('uses producer discovery before a paired fallback and keeps the first saved origin', async () => {
+  const rest = 'https://api-a.example.test'
+  const fallback = 'https://paired-fallback.example.test'
+  const harness = await createNativeCommitTestHarness({
+    configuredRest: rest,
+    profileUiBaseUrl: fallback,
+  })
+  const producer = await producerEnvironment(rest)
+  const app = harness.service as unknown as {
+    openForgotPassword(email: string): Promise<{ profileUiUrl: string }>
+    authClient: Record<string, ReturnType<typeof vi.fn>>
+  }
+  const discovery = vi.fn().mockResolvedValue(producer)
+  app.authClient = { getDesktopEnvironmentForEndpoint: discovery }
+  const expectedUrl = `${producer.profileUiBaseUrl}/forgot-password?email=user%40example.test`
+  const { shell } = await import('electron')
+
+  await expect(app.openForgotPassword('user@example.test')).resolves.toEqual({
+    profileUiUrl: expectedUrl,
+  })
+  expect(discovery).toHaveBeenCalledExactlyOnceWith(rest)
+  expect(harness.runtimeConfig.captureProfileOriginBinding().profileUiBaseUrl).toBe(
+    producer.profileUiBaseUrl
+  )
+
+  await expect(app.openForgotPassword('user@example.test')).resolves.toEqual({
+    profileUiUrl: expectedUrl,
+  })
+  expect(discovery).toHaveBeenCalledOnce()
+  expect(shell.openExternal).toHaveBeenLastCalledWith(expectedUrl)
+})

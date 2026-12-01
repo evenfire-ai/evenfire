@@ -41,26 +41,19 @@ async function makeService(rest: string, profile: string) {
 
 describe('App/GFS explicit Profile UI origin scheme', () => {
   it.each(['app', 'gfs'] as const)(
-    'rejects a non-loopback HTTP explicit origin before returning the %s URL',
+    'uses a non-loopback HTTP explicit fallback for the %s URL',
     async kind => {
       const rest = 'https://api.customer.example.test'
-      const insecureOrigin = `http://profile.${['example', 'test'].join('.')}`
-      const { service } = await makeService(rest, insecureOrigin)
-      const result = await (
+      const origin = 'http://profile.customer.example.test'
+      const { service } = await makeService(rest, origin)
+      const result = await (kind === 'app'
+        ? service.createSandboxUiDeepLink()
+        : service.createGfsResourceDeepLink(resourceUri))
+      const expected =
         kind === 'app'
-          ? service.createSandboxUiDeepLink()
-          : service.createGfsResourceDeepLink(resourceUri)
-      ).then(
-        value => value,
-        error => ({ error })
-      )
-
-      expect(result).not.toHaveProperty('url')
-      if ('error' in result) {
-        expect(result.error.message).toBe(
-          'Cannot resolve a shareable Profile UI link for the active desktop deployment'
-        )
-      }
+          ? `${origin}/open/apps/sandbox-recipes/task-board?path=%2Ftasks%2F42`
+          : `${origin}/open/files?uri=${encodeURIComponent(resourceUri)}`
+      expect(result).toEqual({ url: expected })
     }
   )
 
@@ -78,7 +71,7 @@ describe('App/GFS explicit Profile UI origin scheme', () => {
     })
   })
 
-  it('allows paired HTTP loopback and rejects a loopback Profile origin with remote REST', async () => {
+  it('uses the explicit loopback fallback for local and remote REST', async () => {
     const loopback = ['127', '0', '0', '1'].join('.')
     const localRest = `http://${loopback}:9081/api`
     const localProfile = `http://${loopback}:3001`
@@ -92,12 +85,12 @@ describe('App/GFS explicit Profile UI origin scheme', () => {
     })
 
     const remote = await makeService('https://api.customer.example.test', localProfile)
-    await expect(remote.service.createSandboxUiDeepLink()).rejects.toThrow(
-      'Cannot resolve a shareable Profile UI link for the active desktop deployment'
-    )
-    await expect(remote.service.createGfsResourceDeepLink(resourceUri)).rejects.toThrow(
-      'Cannot resolve a shareable Profile UI link for the active desktop deployment'
-    )
+    await expect(remote.service.createSandboxUiDeepLink()).resolves.toEqual({
+      url: `${localProfile}/open/apps/sandbox-recipes/task-board?path=%2Ftasks%2F42`,
+    })
+    await expect(remote.service.createGfsResourceDeepLink(resourceUri)).resolves.toEqual({
+      url: `${localProfile}/open/files?uri=${encodeURIComponent(resourceUri)}`,
+    })
   })
 
   it('preserves the reciprocal loopback REST guard and explicit-pair fallback precedence', async () => {
@@ -123,7 +116,7 @@ describe('App/GFS explicit Profile UI origin scheme', () => {
     )
   })
 
-  it('rejects browser dispatch for explicit non-loopback HTTP', async () => {
+  it('dispatches the explicit non-loopback HTTP browser fallback', async () => {
     const { service } = await makeService(
       'https://api.customer.example.test',
       `http://profile.${['example', 'test'].join('.')}`
@@ -132,16 +125,19 @@ describe('App/GFS explicit Profile UI origin scheme', () => {
       shell: { openExternal: ReturnType<typeof vi.fn> }
     }
 
-    await expect(service.openForgotPassword('user@example.test')).rejects.toThrow()
-    expect(electron.shell.openExternal).not.toHaveBeenCalled()
+    const result = await service.openForgotPassword('user@example.test')
+    expect(result).toEqual({
+      profileUiUrl: 'http://profile.example.test/forgot-password?email=user%40example.test',
+    })
+    expect(electron.shell.openExternal).toHaveBeenCalledExactlyOnceWith(result.profileUiUrl)
   })
 
   it.each(['app', 'gfs'] as const)(
-    'does not write an invalid %s origin to the trusted renderer clipboard',
+    'does not write a non-root %s fallback to the trusted renderer clipboard',
     async kind => {
       const { service } = await makeService(
         'https://api.customer.example.test',
-        `http://profile.${['example', 'test'].join('.')}`
+        'http://profile.example.test/path'
       )
       const handlers = new Map<string, (event: unknown, payload: unknown) => Promise<unknown>>()
       const writeText = vi.fn().mockResolvedValue(undefined)

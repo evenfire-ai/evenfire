@@ -15,7 +15,6 @@ import {
   getActiveLegacyEnvKeys,
   getActiveRuntimeConfigOptionId,
   getDesktopRuntimeConfigState,
-  getPairedProfileUiOverride,
   hydrateDesktopRuntimeConfig,
   isDesktopRuntimeConfigured,
   persistProfileOriginForBinding,
@@ -183,11 +182,14 @@ function normalizeExplicitProfileUiBaseUrl(rawValue: string): string | null {
 }
 
 function requireProfileUiBaseUrlForBrowserAction(): string {
+  if (!config.desktopProfileUiBaseUrlExplicit) {
+    return config.desktopProfileUiBaseUrl
+  }
   const explicitBaseUrl = normalizeExplicitProfileUiBaseUrl(config.desktopProfileUiBaseUrl)
   if (!explicitBaseUrl) {
     throw new Error(PROFILE_UI_BASE_URL_ORIGIN_ERROR)
   }
-  return validateProfileUiOrigin(explicitBaseUrl, config.externalRestApiBaseUrl)
+  return explicitBaseUrl
 }
 
 function canTrustProfileOriginFromRestEndpoint(restBaseUrl: string): boolean {
@@ -2526,9 +2528,6 @@ export class AppService {
     forBrowser = false
   ): Promise<string | undefined> {
     this.assertProfileOriginBinding(binding, forBrowser, forBrowser)
-    const pairedOverride = getPairedProfileUiOverride(forBrowser)
-    if (pairedOverride)
-      return forBrowser ? requireProfileUiBaseUrlForBrowserAction() : pairedOverride
     if (!binding.profileId) return undefined
     if (!canTrustProfileOriginFromRestEndpoint(binding.restBaseUrl)) return undefined
     if (binding.profileUiBaseUrl !== undefined) {
@@ -2563,26 +2562,22 @@ export class AppService {
       throw new Error('Desktop environment discovery binding mismatch')
     }
     const origin = validateProfileUiOrigin(discovery.profileUiBaseUrl, binding.restBaseUrl)
-    let resolvedOrigin: string | undefined = origin
-    await this.withNativeAuthEnvironmentCommit(async () => {
-      if (binding.profileId) {
-        this.assertProfileOriginBinding(binding, forBrowser, forBrowser)
-        const currentBinding = captureProfileOriginBinding()
-        const cachedProfile = getDesktopRuntimeConfigState().options.find(
-          option => option.id === currentBinding.profileId
-        )
-        const cachedBindingMatches =
-          cachedProfile !== undefined &&
-          sameDesktopRestEndpoint(cachedProfile.externalRestApiBaseUrl, currentBinding.restBaseUrl)
-        if (cachedBindingMatches) {
-          const outcome = await persistProfileOriginForBinding(currentBinding, origin)
-          if (outcome.kind !== 'unavailable') {
-            if (outcome.profileUiBaseUrl === null) throw new Error('Invalid Profile UI origin')
-            resolvedOrigin = outcome.profileUiBaseUrl
-          }
-          // A persistence failure does not demote this validated selected-server origin.
-        }
-      } else this.assertProfileOriginBinding(binding)
+    const resolvedOrigin = await this.withNativeAuthEnvironmentCommit(async () => {
+      this.assertProfileOriginBinding(binding, forBrowser, forBrowser)
+      const currentBinding = captureProfileOriginBinding()
+      const cachedProfile = getDesktopRuntimeConfigState().options.find(
+        option => option.id === currentBinding.profileId
+      )
+      if (
+        !cachedProfile ||
+        !sameDesktopRestEndpoint(cachedProfile.externalRestApiBaseUrl, currentBinding.restBaseUrl)
+      ) {
+        return undefined
+      }
+      const outcome = await persistProfileOriginForBinding(currentBinding, origin)
+      if (outcome.kind === 'unavailable') return undefined
+      if (outcome.profileUiBaseUrl === null) throw new Error('Invalid Profile UI origin')
+      return outcome.profileUiBaseUrl
     })
     this.assertProfileOriginBinding(binding, forBrowser, forBrowser)
     return resolvedOrigin
@@ -2594,9 +2589,7 @@ export class AppService {
     const sessionGeneration = this.sessionGeneration
     const profileUiBaseUrl =
       (await this.resolveAuthoritativeProfileOrigin(binding, true)) ||
-      (binding.profileId
-        ? requireProfileUiBaseUrlForBrowserAction()
-        : getActiveDeploymentProfileUiBaseUrl())
+      requireProfileUiBaseUrlForBrowserAction()
     const profileUiUrl = new URL('/forgot-password', `${profileUiBaseUrl.replace(/\/+$/, '')}/`)
     if (normalizedEmail) profileUiUrl.searchParams.set('email', normalizedEmail)
     await this.dispatchProfileOriginUrl(binding, sessionGeneration, profileUiUrl.toString())
@@ -2612,11 +2605,7 @@ export class AppService {
     const sessionGeneration = this.sessionGeneration
     const profileUiBaseUrl =
       (await this.resolveAuthoritativeProfileOrigin(binding, true)) ||
-      (await this.resolveProfileUiBaseUrl(normalizedEmail, {
-        fallbackBaseUrl: binding.profileId
-          ? undefined
-          : () => getActiveDeploymentProfileUiBaseUrl(),
-      }))
+      (await this.resolveProfileUiBaseUrl(normalizedEmail))
 
     const network = String(options.network || '')
       .trim()
@@ -2633,11 +2622,10 @@ export class AppService {
 
   private async resolveProfileUiBaseUrl(
     email?: string,
-    options: { fallbackOnLookupError?: boolean; fallbackBaseUrl?: () => string } = {}
+    options: { fallbackOnLookupError?: boolean } = {}
   ): Promise<string> {
     const { fallbackOnLookupError = true } = options
-    const fallbackBaseUrl = options.fallbackBaseUrl ?? (() => config.desktopProfileUiBaseUrl)
-    if (config.desktopProfileUiBaseUrlExplicit && !options.fallbackBaseUrl) {
+    if (config.desktopProfileUiBaseUrlExplicit) {
       const explicitBaseUrl = normalizeExplicitProfileUiBaseUrl(config.desktopProfileUiBaseUrl)
       if (!explicitBaseUrl) {
         throw new Error(PROFILE_UI_BASE_URL_ORIGIN_ERROR)
@@ -2648,7 +2636,7 @@ export class AppService {
       .trim()
       .toLowerCase()
     if (!normalizedEmail) {
-      if (fallbackOnLookupError) return fallbackBaseUrl()
+      if (fallbackOnLookupError) return config.desktopProfileUiBaseUrl
       throw new Error('Cannot resolve the Profile UI for this desktop session')
     }
     try {
@@ -2659,11 +2647,11 @@ export class AppService {
         if (!fallbackOnLookupError) {
           throw new Error('the invitation profile did not provide a Profile UI URL')
         }
-        return fallbackBaseUrl()
+        return config.desktopProfileUiBaseUrl
       }
       return profileUiBaseUrl
     } catch (error) {
-      if (fallbackOnLookupError) return fallbackBaseUrl()
+      if (fallbackOnLookupError) return config.desktopProfileUiBaseUrl
       const message = error instanceof Error ? error.message : String(error)
       throw new Error(`Cannot resolve a shareable Profile UI link: ${message}`)
     }

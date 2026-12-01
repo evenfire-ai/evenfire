@@ -311,7 +311,7 @@ describe('AppService active Profile origin pairing', () => {
     )
   })
 
-  it('uses selected Localhost REST discovery without persisting an origin', async () => {
+  it('uses the Localhost fallback without requesting or persisting an origin', async () => {
     const harness = await createNativeCommitTestHarness({
       configuredRest: 'https://api.saved.example.test',
       restA: 'https://api.saved.example.test',
@@ -339,7 +339,7 @@ describe('AppService active Profile origin pairing', () => {
     fetchSpy.mockRestore()
   })
 
-  it('keeps no-writer browser fallbacks paired when an explicit origin belongs to another deployment', async () => {
+  it('uses the configured browser fallback without discovery when Localhost has no saved profile', async () => {
     const remoteRest = 'https://api.remote.example.test'
     const remoteProfile = 'https://profile.remote.example.test'
     const harness = await createNativeCommitTestHarness({
@@ -352,27 +352,63 @@ describe('AppService active Profile origin pairing', () => {
     }
     await useRealAppServiceLocation(service)
     await service.selectRuntimeConfig('__localhost__')
-    service.memberRegistrationServiceClient.getInvitationProfile = vi
-      .fn()
-      .mockRejectedValue(new Error('invitation lookup unavailable'))
+    service.memberRegistrationServiceClient.getInvitationProfile = vi.fn()
     const { shell } = await import('electron')
     const fetchSpy = vi.spyOn(globalThis, 'fetch')
 
     await expect(service.openForgotPassword('user@example.test')).resolves.toMatchObject({
-      profileUiUrl: 'http://127.0.0.1:3001/forgot-password?email=user%40example.test',
+      profileUiUrl: `${remoteProfile}/forgot-password?email=user%40example.test`,
     })
     await expect(service.openProfileSettings('user@example.test')).resolves.toMatchObject({
-      profileUiUrl: 'http://127.0.0.1:3001/settings/profile',
+      profileUiUrl: `${remoteProfile}/settings/profile`,
     })
-    expect(service.memberRegistrationServiceClient.getInvitationProfile).toHaveBeenCalledOnce()
+    expect(service.memberRegistrationServiceClient.getInvitationProfile).not.toHaveBeenCalled()
     expect(shell.openExternal).toHaveBeenNthCalledWith(
       1,
-      'http://127.0.0.1:3001/forgot-password?email=user%40example.test'
+      `${remoteProfile}/forgot-password?email=user%40example.test`
     )
-    expect(shell.openExternal).toHaveBeenNthCalledWith(2, 'http://127.0.0.1:3001/settings/profile')
+    expect(shell.openExternal).toHaveBeenNthCalledWith(2, `${remoteProfile}/settings/profile`)
     expect(fetchSpy).not.toHaveBeenCalled()
     fetchSpy.mockRestore()
   })
+
+  it.each([
+    {
+      label: 'an exact-paired explicit origin',
+      rest: 'https://api.customer.lan.example.test',
+      profile: 'http://profile.lan.example.test:3000',
+      expected: 'http://profile.lan.example.test:3000',
+    },
+    {
+      label: 'the derived origin',
+      rest: 'http://api.customer.lan.example.test:8080/v1?tenant=one',
+      profile: undefined,
+      expected: 'http://profile.customer.lan.example.test:8080',
+    },
+  ])(
+    'uses HTTP LAN $label in the active-deployment fallback',
+    async ({ rest, profile, expected }) => {
+      const harness = await createNativeCommitTestHarness({
+        configuredRest: rest,
+        ...(profile ? { profileUiBaseUrl: profile } : {}),
+        restA: rest,
+      })
+      const service = harness.service as LinkService
+      await useRealAppServiceLocation(service)
+      await harness.runtimeConfig.clearDesktopRuntimeConfigSelection()
+      authenticate(service, 'http-lan-fallback')
+      const fetchSpy = vi.spyOn(globalThis, 'fetch')
+
+      await expect(service.createSandboxUiDeepLink()).resolves.toEqual({
+        url: expectedAppLink(expected),
+      })
+      await expect(service.createGfsResourceDeepLink(gfsUri)).resolves.toEqual({
+        url: expectedGfsLink(expected),
+      })
+      expect(fetchSpy).not.toHaveBeenCalled()
+      fetchSpy.mockRestore()
+    }
+  )
 
   it('uses the exact-paired operator origin before a saved profile is selected', async () => {
     const rest = 'https://api.operator.example.test'
