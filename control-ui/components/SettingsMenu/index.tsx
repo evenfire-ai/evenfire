@@ -12,10 +12,13 @@ export function SettingsMenu({ active, compact, onNavigate, onLogout }: Settings
   const trigger = useRef<HTMLButtonElement>(null)
   const menu = useRef<HTMLDivElement>(null)
   const id = useId()
+  const initialFocus = useRef<'first' | 'last'>('first')
 
   useEffect(() => {
     if (!open) return
-    menu.current?.querySelector<HTMLElement>('[role="menuitem"]')?.focus()
+    const items = menu.current?.querySelectorAll<HTMLElement>('[role="menuitem"]')
+    const index = initialFocus.current === 'last' ? (items?.length ?? 1) - 1 : 0
+    items?.[index]?.focus()
     function dismiss(event: PointerEvent) {
       if (!wrapper.current?.contains(event.target as Node)) setOpen(false)
     }
@@ -44,6 +47,7 @@ export function SettingsMenu({ active, compact, onNavigate, onLogout }: Settings
         if (['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) {
           event.preventDefault()
           if (!open) {
+            initialFocus.current = event.key === 'ArrowUp' || event.key === 'End' ? 'last' : 'first'
             setOpen(true)
             return
           }
@@ -72,7 +76,10 @@ export function SettingsMenu({ active, compact, onNavigate, onLogout }: Settings
         aria-haspopup="menu"
         aria-expanded={open}
         aria-controls={open ? id : undefined}
-        onClick={() => setOpen(value => !value)}
+        onClick={() => {
+          initialFocus.current = 'first'
+          setOpen(value => !value)
+        }}
       >
         <span className="cu-sidebar__icon">
           <IconSettings />

@@ -76,6 +76,16 @@ describe('Sidebar publisher gating', () => {
     ])
   })
 
+  it('opens at the last item with ArrowUp and first item with ArrowDown', () => {
+    render(<Sidebar currentTab="hosts" onLogout={vi.fn()} />)
+    const trigger = screen.getByRole('button', { name: 'Settings' })
+    fireEvent.keyDown(trigger, { key: 'ArrowUp' })
+    expect(screen.getByRole('menuitem', { name: 'Logout' })).toHaveFocus()
+    fireEvent.keyDown(document.activeElement!, { key: 'Escape' })
+    fireEvent.keyDown(trigger, { key: 'ArrowDown' })
+    expect(screen.getByRole('menuitem', { name: 'Settings' })).toHaveFocus()
+  })
+
   it('groups Settings above Logout and supports keyboard dismissal', () => {
     const onLogout = vi.fn()
     render(<Sidebar currentTab="hosts" onLogout={onLogout} />)
