@@ -118,7 +118,9 @@ it.each(['forgot', 'password', 'social', 'app', 'gfs'] as const)(
         url: `${authority}/open/files?uri=${encodeURIComponent(uri)}`,
       })
     expect(service.authClient.getDesktopEnvironmentForEndpoint).toHaveBeenCalledExactlyOnceWith(
-      rest
+      rest,
+      undefined,
+      10_000
     )
     const savedProfile = JSON.parse(await fs.readFile(file, 'utf8'))
     expect(savedProfile.profileUiBaseUrl).toBe(authority)

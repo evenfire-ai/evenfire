@@ -404,7 +404,7 @@ describe('AppService configured custom Profile origin', () => {
 
     // The selected server outranks an exact operator fallback pair.
     await expectShareLinksAt(service, discoveredProfile)
-    expect(discovery).toHaveBeenCalledExactlyOnceWith(devRest)
+    expect(discovery).toHaveBeenCalledExactlyOnceWith(devRest, undefined, 10_000)
     expect(harness.runtimeConfig.getActiveDeploymentProfileUiBaseUrl()).toBe(explicitProfile)
 
     await service.selectRuntimeConfig(harness.optionB.id)
