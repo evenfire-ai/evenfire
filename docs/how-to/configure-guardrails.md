@@ -69,11 +69,14 @@ pickaxe) also gets the decision your rules give `file_read` on the paths it
 reads, and the stricter decision applies:
 
 - With literal `paths`, each path is checked as `file_read {path}`, and an
-  `ask` or `deny` rule on a path inside one of them applies too, because git
-  reads the whole directory.
+  `ask` or `deny` rule that can match a path inside one of them applies too,
+  because git reads the whole directory.
 - Any other content call (no paths, a glob, `COMMIT:path`, or `follow`) reads
   the whole repository, so it gets every `ask` or `deny` `file_read` rule that
-  names a path.
+  can match a file path.
+- A rule that cannot match any `file_read` path, such as a `command`
+  predicate on `/path` or a `contains` on the whole arguments, applies to
+  neither.
 - Calls that list only names and ids (`status`, `ls_files`, `log` without
   content options, `for_each_ref`, …) are not checked against `file_read`
   rules; `git_read`'s own rules still apply.

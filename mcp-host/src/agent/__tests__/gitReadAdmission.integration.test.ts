@@ -458,6 +458,41 @@ describe('git_read reads follow file_read guardrail rules', () => {
     ).toContain(PUB_WITNESS)
   })
 
+  it('a file_read rule that matches no file inside the read does not block it (#1703)', async () => {
+    const denyRead = (predicate: Record<string, unknown>): GuardrailRule => ({
+      id: 'deny-reads',
+      action: 'deny',
+      match: {
+        tool: { provenance: 'native', name: 'file_read' },
+        arguments: [predicate as never],
+      },
+    })
+    for (const predicate of [
+      { type: 'url', pointer: '/path', op: 'scheme_in', value: ['http'] },
+      { type: 'json', pointer: '', op: 'contains', value: 'secret' },
+    ]) {
+      const ran = await run({
+        mode: 'allow_all',
+        call: LOG_PUB,
+        guardrails: { rules: [allowNative, denyRead(predicate)] },
+      })
+      expect(ran.approval, predicate.type).toBeUndefined()
+      expect(ran.toolMessage, predicate.type).toContain(PUB_WITNESS)
+    }
+    // Control: a deny that names a file inside pub still blocks the call.
+    const blocked = await run({
+      mode: 'allow_all',
+      call: LOG_PUB,
+      guardrails: {
+        rules: [
+          allowNative,
+          denyRead({ type: 'path', pointer: '/path', op: 'under', value: 'pub' }),
+        ],
+      },
+    })
+    expect(blocked.toolMessage).toBe('Blocked by guardrail policy (rule:deny-reads).')
+  })
+
   it('in allow-all a derived file_read ask is the X2 card, exact and without Always', async () => {
     const guardrails = { rules: [allowNative, fileReadRule('ask-pub', 'ask', 'under', 'pub')] }
     const asked = await run({ mode: 'allow_all', call: LOG_PUB, guardrails })

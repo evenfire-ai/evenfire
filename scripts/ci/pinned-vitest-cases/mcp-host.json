@@ -4342,5 +4342,21 @@
   {
     "suite": "gitRead.repositoryLinks.integration.test.ts",
     "fullName": "git_read repository links (P2–P4) the link walk stops with timeout past its deadline"
+  },
+  {
+    "suite": "rules.test.ts",
+    "fullName": "evaluateDerivedFileReads (file_read rules over another tool’s reads) a url rule on the path applies to a subtree only when its files can parse as URLs"
+  },
+  {
+    "suite": "rules.test.ts",
+    "fullName": "evaluateDerivedFileReads (file_read rules over another tool’s reads) a rule on the whole arguments applies to a subtree only through a path it names"
+  },
+  {
+    "suite": "rules.test.ts",
+    "fullName": "evaluateDerivedFileReads (file_read rules over another tool’s reads) a whole-workspace read skips path predicates that never match a path string"
+  },
+  {
+    "suite": "gitReadAdmission.integration.test.ts",
+    "fullName": "git_read reads follow file_read guardrail rules a file_read rule that matches no file inside the read does not block it (#1703)"
   }
 ]
