@@ -432,13 +432,15 @@ function parseDesktopLoginEnvironment(rawUrl) {
   return rawUrl
 }
 
-// The one refusal-reason rule, for the builder and the parser alike: a listed
-// reason stays a refusal; an unlisted or missing one means `failed`, with no
-// reason.
-function desktopLoginRefusal(reason) {
+// The one refusal-reason rule, for the builder, the parser and any page that
+// shows a refusal beside the link: a listed reason stays a refusal; an
+// unlisted or missing one means `failed`, with no reason.
+function isDesktopLoginRefusalReason(reason) {
   return typeof reason === 'string' && DESKTOP_LOGIN_REFUSAL_REASONS.includes(reason)
-    ? { error: 'refused', reason }
-    : { error: 'failed' }
+}
+
+function desktopLoginRefusal(reason) {
+  return isDesktopLoginRefusalReason(reason) ? { error: 'refused', reason } : { error: 'failed' }
 }
 
 function buildDesktopLoginPageUrl(signInUrl, values) {
@@ -576,6 +578,7 @@ module.exports = {
   buildGfsResourceWebLink,
   buildDesktopEnvironmentDeepLink,
   buildDesktopSetupDeepLink,
+  isDesktopLoginRefusalReason,
   normalizeSandboxUiRoute,
   normalizeGfsResourceUri,
   parseDesktopLoginFragment,
