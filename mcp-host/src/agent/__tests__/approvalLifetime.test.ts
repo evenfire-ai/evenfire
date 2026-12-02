@@ -222,7 +222,10 @@ describe('approval lifetime', () => {
     })
 
     it('S12: one stamp reaches the row, the live entry, the stream and the poll', async () => {
-      const h = harness({ approvalTimeout: 0, approvalLifetimeMs: LIFETIME }, tempDb())
+      // A lifetime other than the 7 d the store used to add on its own, so a
+      // store that stamps its own `now + ttl` cannot match by coincidence.
+      const lifetime = 100 * HOUR
+      const h = harness({ approvalTimeout: 0, approvalLifetimeMs: lifetime }, tempDb())
       // The poll's source: the `tool:approval_needed` data the message
       // handlers store (the stored answer itself is pinned by S56).
       const needed: Array<Record<string, unknown>> = []
@@ -231,7 +234,7 @@ describe('approval lifetime', () => {
       )
 
       const first = await pause(h, 'task-s12-a', 'req-s12-a')
-      const stamp = T0 + LIFETIME
+      const stamp = T0 + lifetime
       // Witnesses: each surface was produced and holds a number past the clock.
       const row = rowExpiresAt(h, 'req-s12-a')
       const entry = mapEntry(h.agent, 'req-s12-a')
@@ -253,9 +256,9 @@ describe('approval lifetime', () => {
       await vi.advanceTimersByTimeAsync(5 * 60 * 1000)
       const later = T0 + 5 * 60 * 1000
       const second = await pause(h, 'task-s12-b', 'req-s12-b')
-      expect(rowExpiresAt(h, 'req-s12-b')).toBe(later + LIFETIME)
-      expect(mapEntry(h.agent, 'req-s12-b')?.expiresAt).toBe(later + LIFETIME)
-      expect(suspendedEvents(second.id)[0].data.expiresAt).toBe(later + LIFETIME)
+      expect(rowExpiresAt(h, 'req-s12-b')).toBe(later + lifetime)
+      expect(mapEntry(h.agent, 'req-s12-b')?.expiresAt).toBe(later + lifetime)
+      expect(suspendedEvents(second.id)[0].data.expiresAt).toBe(later + lifetime)
     })
 
     it('S12: an approval with no stamp throws at the store, the registry and the stream', async () => {
