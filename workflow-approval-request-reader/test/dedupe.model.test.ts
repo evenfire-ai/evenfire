@@ -168,7 +168,8 @@ function modelPassesGate(delivery: SlackDelivery): boolean {
   if (modelIsCommand(message.text, target.botUserId)) return true
   if (!target.replyOnlyWhenMentioned) return eventType === 'message'
   if (message.dm) return true
-  if (eventType === 'app_mention') return true
+  // Outside a DM an app_mention counts only when its text mentions this target's bot.
+  if (eventType === 'app_mention') return message.text.includes(mention(target.botUserId))
   return modelLeadsWithOwnMention(message.text, target.botUserId)
 }
 

@@ -2743,6 +2743,44 @@ describe('Slack bot identity, mentions and per-channel dedupe', () => {
     expect(handoffs[0]!.body.content).toBe('hi')
   })
 
+  // PR01 S9 (R24, R25): outside a DM a mention-only target takes an app_mention only
+  // when the text mentions its own bot.
+  it('app_mention without the target bot mention is ignored in a mention-only channel', async () => {
+    const foreign = await deliverHuman(
+      TARGET_A,
+      'app_mention',
+      `${mention(BOT_B_USER_ID)} status please`,
+      nextTs()
+    )
+    expect(foreign).toEqual({ status: 200, body: { ok: true, ignored: true } })
+    expect(verifyCallsFor(TARGET_A)).toBe(1)
+
+    const own = await deliverHuman(
+      TARGET_A,
+      'app_mention',
+      `${mention(BOT_B_USER_ID)} ${mention(BOT_A_USER_ID)} status please`,
+      nextTs()
+    )
+    const dm = await deliverHuman(
+      TARGET_A,
+      'app_mention',
+      'status please',
+      nextTs(),
+      SLACK_DM_CHANNEL_ID
+    )
+    expect(own).toEqual({ status: 200, body: { ok: true } })
+    expect(dm).toEqual({ status: 200, body: { ok: true } })
+    const handoffs = await waitForHandoffs(channelReader, 2)
+    // Liveness witness: the two accepted app_mentions of the same test were handed off,
+    // and the foreign one was not.
+    expect(handoffs).toHaveLength(2)
+    expect(handoffs.map(handoff => handoff.body.providerChannelId)).toEqual([
+      SLACK_CHANNEL_ID,
+      SLACK_DM_CHANNEL_ID,
+    ])
+    expect(verifyCallsFor(TARGET_A)).toBe(3)
+  })
+
   it('a leading human mention is not addressed to the bot', async () => {
     const ts = nextTs()
     const text = `${mention(HUMAN_USER_ID)} ${mention(BOT_A_USER_ID)} hi`

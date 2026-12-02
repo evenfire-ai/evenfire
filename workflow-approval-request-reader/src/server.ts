@@ -397,7 +397,9 @@ function slackCanUseEvent(
   }
   if (!target.replyOnlyWhenMentioned) return eventType === 'message'
   if (channelId.startsWith('D')) return eventType === 'message' || eventType === 'app_mention'
-  if (eventType === 'app_mention') return true
+  // Outside a DM a mention-only target acts on its own mention only: an `app_mention`
+  // whose text mentions another app is not addressed to this one.
+  if (eventType === 'app_mention') return slackEventMentionsTargetBot(payload, botUserId)
   return eventType === 'message' && slackEventStartsWithMention(payload, botUserId)
 }
 
