@@ -2095,7 +2095,8 @@ export class ChannelReader {
       const editStatus = (
         content: string,
         mustSucceed = false,
-        options?: SendMessageOptions
+        options?: SendMessageOptions,
+        onApplied?: () => void
       ): Promise<void> => {
         const operation = statusEditQueue.then(async () => {
           try {
@@ -2103,6 +2104,9 @@ export class ChannelReader {
               ...options,
               runId: taskId,
             })
+            // Runs inside the queued operation, right after the channel took the
+            // edit, so a later queued edit or a token read sees its effect.
+            onApplied?.()
           } catch (err) {
             console.error(
               JSON.stringify({
@@ -2125,6 +2129,13 @@ export class ChannelReader {
       let finalDeliveryInFlight: Promise<boolean> | null = null
       let resultPollingFallbackStarted = false
       let approvalPromptDelivered = false
+      // The request id of the approval prompt the chat shows and the user has
+      // not decided. Set only after the prompt edit succeeded; while it is set
+      // the run makes no Host read and no run-timer cancel.
+      let undecidedRequestId: string | undefined
+      // Latched by a Host terminal (event or read). No prompt edit sets the
+      // token after it.
+      let hostTerminalSeen = false
       let stream: { close: () => void; steps: ProgressStep[] } | undefined
       const closeStream = () => stream?.close()
       const streamSteps = () => stream?.steps ?? []
@@ -2238,7 +2249,7 @@ export class ChannelReader {
             : newToolApprovalActionToken()
 
         console.log(`[Main] Tool approval needed (task: ${taskId}, request: ${params.requestId})`)
-        this.pendingApprovals.set(approvalKey, {
+        const entry: PendingApprovalState = {
           taskId,
           requestId: params.requestId,
           userId: params.userId,
@@ -2250,27 +2261,45 @@ export class ChannelReader {
           ...lastingGrantState(params),
           startResultPollingFallback,
           updateStatusAfterDecision: content => {
+            undecidedRequestId = undefined
             pollIntervalMs = RESULT_POLL_FALLBACK_INTERVAL_MS
             resetPollDeadline()
             acceptProgressUpdates = true
             armRunTimer()
             return editStatus(content)
           },
-        })
+        }
+        this.pendingApprovals.set(approvalKey, entry)
         clearRunTimer()
         const notification = withShellCardNotice(params.notification, params.shellCard)
-        await editStatus(
-          notification,
-          false,
-          toolApprovalMessageOptions(
-            msg.channelType,
+        try {
+          await editStatus(
             notification,
-            actionToken,
-            lastingGrantAllowed(params),
-            params.shellCard,
-            params.notificationRendered
+            true,
+            toolApprovalMessageOptions(
+              msg.channelType,
+              notification,
+              actionToken,
+              lastingGrantAllowed(params),
+              params.shellCard,
+              params.notificationRendered
+            ),
+            () => {
+              // The chat shows this prompt now. A run that ended, a Host
+              // terminal, or a decision or close that removed this entry
+              // during the edit leaves the token unset.
+              if (finalDelivered || hostTerminalSeen) return
+              if (this.pendingApprovals.get(approvalKey) !== entry) return
+              undecidedRequestId = params.requestId
+              clearRunTimer()
+            }
           )
-        )
+        } catch (err) {
+          logCaughtError('error', 'approval_prompt_edit_failed', err, {
+            taskId,
+            requestId: params.requestId,
+          })
+        }
       }
 
       const deliverFinalResult = async (): Promise<boolean> => {
@@ -2300,6 +2329,7 @@ export class ChannelReader {
           // Commit before any Slack edit so the silence timer cannot replace the answer.
           // A throw clears the latch so a later poll can retry.
           terminalDeliveryStarted = true
+          hostTerminalSeen = true
           clearRunTimer()
           acceptProgressUpdates = false
 
@@ -2554,6 +2584,10 @@ export class ChannelReader {
           resolveOnce()
         },
         onTerminal: async terminal => {
+          // The Host ended the task: no approval is undecided, and no prompt
+          // edit still in flight may pause the run again.
+          hostTerminalSeen = true
+          undecidedRequestId = undefined
           // A terminal result already being posted must not be replaced by a
           // later cancelled or timeout event. failRun uses the same flag.
           if (finalDelivered || terminalDeliveryStarted) {
