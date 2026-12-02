@@ -613,7 +613,10 @@ describe('AgentWorkspace chat — conversation header', () => {
       expect(overlayReported(true)).toBe(0)
 
       const dialog = await requestDelete()
-      expect(overlayReported(true)).toBe(1)
+      // The report runs in an effect after the dialog renders. The dialog
+      // being on screen does not mean that effect has run yet: on a busy
+      // runner the wait for the dialog can return first.
+      await waitFor(() => expect(overlayReported(true)).toBe(1))
       expect(overlayReported(false)).toBe(0)
 
       fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }))
