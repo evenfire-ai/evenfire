@@ -540,5 +540,91 @@ describe('pending tool approvals are scoped to the receiving CommunicationChanne
       // No progress stream opened, so no entry came from deliverApprovalPrompt.
       expect(fetchStub).not.toHaveBeenCalled()
     })
+
+    const TEAMS_BOT_A = target('teams-a')
+    const TEAMS_BOT_B = target('teams-b')
+
+    /**
+     * A Teams hand-off with the field mapping of the real producer,
+     * handoffTeamsMessageToChannelReader
+     * (workflow-approval-request-reader/src/channelReaderClient.ts:165-182), and
+     * the values of its own test
+     * (workflow-approval-request-reader/test/server.test.ts:943-960). Both bots
+     * sit in the same Teams channel thread and the same user writes to both.
+     */
+    function teamsHandoff(
+      providerTarget: ProviderTargetIdentity,
+      activityId: string,
+      content: string
+    ): TeamsMessageHandoff {
+      return {
+        kind: 'teams.message',
+        content,
+        providerUserId: 'teams-user-1',
+        providerWorkspaceId: 'tenant-1',
+        providerChannelId: '19:channel-1@thread.tacv2',
+        providerConversationId: '19:channel-1@thread.tacv2;messageid=root-post-1',
+        providerReplyToMessageId: 'root-post-1',
+        providerChannelType: 'channel',
+        providerEventId: `teams:tenant-1:19:channel-1@thread.tacv2:${activityId}`,
+        providerMessageId: activityId,
+        serviceUrl: 'https://smba.trafficmanager.net/amer/',
+        providerTarget,
+      }
+    }
+
+    function teamsApproveValue(prompt: EditCall): string {
+      const approve = prompt[3]?.teamsActions?.find(action => action.value.startsWith('tool:a:'))
+      expect(approve).toBeDefined()
+      return approve!.value
+    }
+
+    it("Teams card buttons decide the receiving bot's entry written when the progress stream suspends", async () => {
+      const { reader, rpc, adapter } = readerFor('teams')
+      answerAsMcpHost(rpc)
+      // Each approve value is read once, from the first edit of that bot's
+      // status message right after its own prime. A later read could pick up
+      // a token a poll registered again (main.ts deliverApprovalPrompt).
+      const primeA = await primeAsync(
+        reader,
+        rpc,
+        adapter,
+        teamsHandoff(TEAMS_BOT_A, 'prime-activity-a', 'run the tool'),
+        'approval-a'
+      )
+      const approveA = teamsApproveValue(primeA.prompt)
+      const primeB = await primeAsync(
+        reader,
+        rpc,
+        adapter,
+        teamsHandoff(TEAMS_BOT_B, 'prime-activity-b', 'run the tool'),
+        'approval-b'
+      )
+      const approveB = teamsApproveValue(primeB.prompt)
+      expect(primeA.statusMessageId).not.toBe(primeB.statusMessageId)
+      expect(approveA).not.toBe(approveB)
+
+      // The WARR Teams parser passes a tool-approval button value through as
+      // the message content (workflow-approval-request-reader/src/decisionHandler.ts:255-262).
+      await expect(
+        reader.handleTeamsHandoff(teamsHandoff(TEAMS_BOT_A, 'button-activity-a', approveA))
+      ).resolves.toEqual({ ok: true })
+
+      expect(approvedRequestIds(rpc)).toEqual(['approval-a'])
+
+      await expect(
+        reader.handleTeamsHandoff(teamsHandoff(TEAMS_BOT_B, 'button-activity-b', approveB))
+      ).resolves.toEqual({ ok: true })
+
+      expect(approvedRequestIds(rpc)).toEqual(['approval-a', 'approval-b'])
+      expect(fetchStub.mock.calls.map(call => String(call[0]))).toEqual([
+        progressStreamUrl('task-approval-a'),
+        progressStreamUrl('task-approval-b'),
+      ])
+      expect(vi.mocked(rpc.sendMessage).mock.calls.map(call => call[1])).toEqual([
+        expect.objectContaining({ async: true }),
+        expect.objectContaining({ async: true }),
+      ])
+    })
   })
 })
