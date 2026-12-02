@@ -296,7 +296,7 @@ function slackMessageIdentity(payload: unknown): {
   const event = slackEvent(payload)
   const eventType = asString(event.type)
   if (eventType !== 'message' && eventType !== 'app_mention') return null
-  if (asString(event.subtype) || asString(event.bot_id)) return null
+  if (asString(event.subtype) || asString(event.bot_id) || event.bot_profile) return null
 
   const teamId = asString(body.team_id) || asString(event.team)
   const userId = asString(event.user)
@@ -304,7 +304,7 @@ function slackMessageIdentity(payload: unknown): {
   const text = asString(event.text)
   const ts = asString(event.ts)
   const eventId = asString(event.client_msg_id) || ts || asString(body.event_id)
-  if (!teamId || !userId || !channelId || !text || !eventId) return null
+  if (!teamId || !userId || !channelId || !text || !eventId || !ts) return null
   return {
     teamId,
     userId,
