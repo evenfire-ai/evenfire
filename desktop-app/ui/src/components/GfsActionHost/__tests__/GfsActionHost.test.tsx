@@ -993,9 +993,10 @@ describe('GfsActionHost — review round', () => {
     // CI run 46650740891 spent 4,025ms in this test — asyncUtilTimeout is
     // 4s — and the failure DOM was still the idle dialog (no banner, Move
     // enabled). waitFor holds the act environment off until that deadline.
-    // React also discards a click on a disabled button, and the dialog shell
-    // can exist before Move is enabled. Settle by turns inside act(), as the
-    // revocation test above does for this same dialog.
+    // Settle by turns inside act(), as the revocation test above does for
+    // this same dialog. The enabled check is a guard, not the fix: on this
+    // path the first paint already enables Move, but React would discard a
+    // click on a disabled button.
     await settleUntil(() => {
       const open = screen.queryByRole('dialog', { name: /move/i })
       if (!open) return false
