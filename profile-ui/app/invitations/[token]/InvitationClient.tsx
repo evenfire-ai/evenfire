@@ -35,7 +35,7 @@ import type { InvitationClientProps, InvitationPanelMode } from './types'
 type PasswordPhase = 'editing' | 'submitting' | 'updated' | 'outcome_unknown' | 'terminal'
 
 /**
- * The panels below which the page offers "Continue with <label>" (plan decision 4). The password
+ * The panels below which the page offers "Continue with <label>". The password
  * panel does not: its invitation is already accepted, or it is a password reset. On `link-error`
  * the preview did not load, so the link's purpose is unknown and a reset link gets the button too;
  * control-api then starts that sign-in without the invitation, because only a pending member

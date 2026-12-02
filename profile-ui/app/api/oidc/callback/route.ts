@@ -1,4 +1,4 @@
-import { buildDesktopLoginCodeLink } from '@clerum/desktop-app-links'
+import { buildDesktopLoginCodeLink, isDesktopLoginRefusalReason } from '@clerum/desktop-app-links'
 import { DESKTOP_SIGN_IN_COPY, OIDC_REFUSAL_MESSAGES } from '../../../constants/oidc'
 import { PROFILE_ROUTES } from '../../../constants/routes'
 import { desktopLoginErrorPage, desktopLoginPage, readDesktopBindingCookie } from '../_desktop'
@@ -38,7 +38,7 @@ function terminalFailure(
 }
 
 /**
- * Answers the provider's callback for a Desktop attempt (design section 8). It accepts only
+ * Answers the provider's callback for a Desktop attempt. It accepts only
  * `desktop_code_issued`, `refused`, or `attempt_cancelled` from `/cancel`, each as a handoff page
  * that fires the package's link for the Desktop state. A retryable answer keeps the attempt and its
  * cookie and fires nothing, as for a plain attempt. Every other answer ends the attempt and fires
@@ -153,12 +153,15 @@ async function finishDesktopAttempt(
     }
   }
   if (result.kind === 'refused') {
-    // The package writes `failed` for a reason the Desktop link does not carry.
+    // The package writes `failed` for a reason the Desktop link does not carry, so such a
+    // refusal shows the failed copy too. The page asks the package's own rule, so the page and the
+    // link Desktop gets always agree.
+    const carried = isDesktopLoginRefusalReason(result.reason)
     return desktopLoginErrorPage({
       desktopState,
       error: 'refused',
       reason: result.reason,
-      message: OIDC_REFUSAL_MESSAGES[result.reason],
+      message: carried ? OIDC_REFUSAL_MESSAGES[result.reason] : DESKTOP_SIGN_IN_COPY.failed,
       status: 403,
       cookies: finishedCookies,
     })
@@ -173,7 +176,7 @@ async function finishDesktopAttempt(
  * The `failed` page for a Desktop attempt this callback cannot finish, named by `state`: its
  * binding cookie, read as the callback reads it, holds a Desktop value. The page clears the
  * attempt's cookies. Undefined when that cookie is missing, unreadable or a plain binding; the
- * caller then keeps its plain answer and no link fires (design section 8).
+ * caller then keeps its plain answer and no link fires.
  */
 function desktopFailurePage(request: Request, state: string, status: number): Response | undefined {
   const cookieName = browserCookieName(state)
@@ -193,9 +196,9 @@ function desktopFailurePage(request: Request, state: string, status: number): Re
  * The answer to a configuration failure when the binding cookie names a Desktop attempt, or
  * undefined to keep today's JSON answer. Without the configuration the callback cannot finish the
  * attempt, so a failure a reload cannot pass (`retryable` false: no provider configured, or its
- * settings unusable) fires `failed` for the Desktop state and clears the attempt's cookies (design
- * section 8), even when the rest of the callback is malformed. A retryable failure keeps the
- * attempt and its cookie for a reload. A plain attempt, a callback with no single well-formed
+ * settings unusable) fires `failed` for the Desktop state and clears the attempt's cookies, even
+ * when the rest of the callback is malformed. A retryable failure keeps the attempt and its cookie
+ * for a reload. A plain attempt, a callback with no single well-formed
  * state, or one whose cookie is missing or unreadable keeps today's answer and fires nothing.
  */
 function desktopConfigurationFailure(request: Request, error: unknown): Response | undefined {

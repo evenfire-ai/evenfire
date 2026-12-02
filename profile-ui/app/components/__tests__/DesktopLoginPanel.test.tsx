@@ -238,7 +238,7 @@ describe('Desktop sign-in page', () => {
     expect(screen.queryByRole('button')).toBeNull()
     expect(document.querySelector('form')).toBeNull()
     expect(fetchMock).not.toHaveBeenCalled()
-    // Only a single well-formed state may receive a link (design section 8).
+    // Only a single well-formed state may receive a link.
     if (link === null) {
       expect(mocks.navigateToDesktopApp).not.toHaveBeenCalled()
     } else {

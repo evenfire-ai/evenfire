@@ -184,6 +184,35 @@ test('keeps 409 desktop_sign_in_unavailable from the edge record', async () => {
   })
 })
 
+test('answers 503 for a 409 with any other code, as the edge relays only desktop_sign_in_unavailable', async () => {
+  // Derived variants of `attempts desktop-unavailable` with the code swapped: a known failure
+  // code keeps its code, an unknown one becomes the retryable oidc_unavailable.
+  for (const [label, code, expected] of [
+    ['a known code', 'oidc_attempt_rejected', flowError(503, 'oidc_attempt_rejected', false)],
+    ['an unknown code', 'fixture_unknown_conflict', flowError(503, 'oidc_unavailable', true)],
+  ] as const) {
+    const otherConflict = () => edgeVariant(EDGE_ATTEMPT_DESKTOP_UNAVAILABLE, { error: code })
+    await withEdge({ attempts: otherConflict }, async calls => {
+      await assert.rejects(
+        postOidcProfileFlow(
+          'attempts',
+          { browserBinding: BINDING, desktopSignIn: { codeChallenge: CODE_CHALLENGE } },
+          profileRequest()
+        ),
+        expected,
+        label
+      )
+      // Witness: the derived answer was the 409 the edge sent.
+      assert.equal(otherConflict().status, 409, label)
+      assert.deepEqual(
+        calls.map(call => call.path),
+        [ATTEMPTS_PATH],
+        label
+      )
+    })
+  }
+})
+
 test('forwards only the named attempt fields and returns the Desktop echo', async () => {
   // Extra keys reach beginOidcAttempt through a variable, so only the copy by name keeps them
   // from External REST.
@@ -397,16 +426,16 @@ function cookieRequest(cookie: string): Request {
   return new Request(edgeCallbackUri, { headers: { cookie } })
 }
 
-test('a frozen copy of PR2 binding rule rejects the Desktop cookie value, as the live reader does', () => {
+test('a frozen copy of the binding rule from before Desktop sign-in rejects the Desktop cookie value, as the live reader does', () => {
   // profile-ui/app/api/oidc/_flow.ts:17 at 85ca44ca5: the binding rule of a callback without
   // Desktop sign-in.
-  const FROZEN_PR2_BINDING_RE = /^[A-Za-z0-9_-]{43}$/
+  const FROZEN_PRE_DESKTOP_BINDING_RE = /^[A-Za-z0-9_-]{43}$/
   const name = browserCookieName(edgeState)
   const value = desktopBindingCookieValue(BINDING, DESKTOP_STATE)
 
   assert.equal(value, `desktop.${BINDING}.${DESKTOP_STATE}`)
   assert.match(value, DESKTOP_BINDING_COOKIE_RE)
-  assert.doesNotMatch(value, FROZEN_PR2_BINDING_RE)
+  assert.doesNotMatch(value, FROZEN_PRE_DESKTOP_BINDING_RE)
   assert.equal(readSingleCookie(cookieRequest(`${name}=${value}`), name), undefined)
   assert.deepEqual(readDesktopBindingCookie(cookieRequest(`${name}=${value}`), name), {
     binding: BINDING,
@@ -660,14 +689,31 @@ for (const [label, attempts, message, status] of [
 }
 
 test('chooses the unavailable copy by the desktop_sign_in_unavailable code, not by 409', async () => {
-  // Derived variant of `attempts desktop-unavailable` with the code swapped. Profile UI keeps any
-  // upstream 409, so only the code says that Desktop sign-in is off here.
-  const otherConflict = () =>
-    edgeVariant(EDGE_ATTEMPT_DESKTOP_UNAVAILABLE, { error: 'oidc_attempt_rejected' })
-  await withEdge({ configuration: EDGE_CONFIGURATION, attempts: otherConflict }, async () => {
-    const response = await desktopStart(desktopStartForm())
-    await assertUnavailablePage(response, DESKTOP_SIGN_IN_COPY.startFailed, 503, 'another 409')
-  })
+  // Derived variants with the code swapped. Only the code says that Desktop sign-in is off here.
+  // A 409 with any other code is answered as a 503, so it alone cannot tell a status-keyed choice
+  // from a code-keyed one; the code at a status Profile UI keeps (400) can.
+  for (const [label, record, code, message, status] of [
+    [
+      'another 409',
+      EDGE_ATTEMPT_DESKTOP_UNAVAILABLE,
+      'oidc_attempt_rejected',
+      DESKTOP_SIGN_IN_COPY.startFailed,
+      503,
+    ],
+    [
+      'desktop_sign_in_unavailable at 400',
+      EDGE_ATTEMPT_INVALID,
+      'desktop_sign_in_unavailable',
+      DESKTOP_SIGN_IN_COPY.unavailable,
+      409,
+    ],
+  ] as const) {
+    const answer = () => edgeVariant(record, { error: code })
+    await withEdge({ configuration: EDGE_CONFIGURATION, attempts: answer }, async () => {
+      const response = await desktopStart(desktopStartForm())
+      await assertUnavailablePage(response, message, status, label)
+    })
+  }
 })
 
 test('fires unavailable for a cross-origin post, a configuration failure or an unusable attempt', async () => {
@@ -906,7 +952,7 @@ test('forwards a well-formed invitationToken with the binding', async () => {
 
 test('forwards a 2048-character invitationToken exactly when its form is over 1 KiB', async () => {
   // Every character after the prefix is one a form percent-encodes, so the token alone takes
-  // 6128 bytes: past PR 1's 1 KiB form cap, inside the 8 KiB one with returnTo beside it.
+  // 6128 bytes: past the earlier 1 KiB form cap, inside the 8 KiB one with returnTo beside it.
   const token = `fixture-${'%&+=/?#!'.repeat(255)}`
   const fields = [
     ['invitationToken', token],
@@ -1174,7 +1220,8 @@ test('fires failed for a refusal reason the Desktop link does not carry', async 
         response,
         {
           link: FAILED_LINK,
-          message: OIDC_REFUSAL_MESSAGES[reason],
+          // The copy matches the failed link, not the refusal reason Desktop never sees.
+          message: DESKTOP_SIGN_IN_COPY.failed,
           status: 403,
           cookies: [bindingClear],
         },
@@ -1186,6 +1233,7 @@ test('fires failed for a refusal reason the Desktop link does not carry', async 
         error: 'failed',
       })
       assert.equal(body.includes(reason), false)
+      assert.equal(body.includes(OIDC_REFUSAL_MESSAGES[reason]), false)
     }
   )
 })
