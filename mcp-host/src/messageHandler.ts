@@ -3,7 +3,8 @@ import type { ShellCardDescriptor } from './core/approval/shellCard'
 import { LlmErrorCode } from './core/errors'
 import type { Attachment } from './core/types'
 import type { TaskLifecycle } from './lifecycle/taskLifecycle'
-import type { TaskRecord } from './lifecycle/types'
+import { isTerminal } from './lifecycle/types'
+import type { TaskRecord, TransitionEvent } from './lifecycle/types'
 import { logger } from './logger'
 import { MessageQueue, Task, TaskResponsePayload } from './queue'
 import type { TaskError } from './queue'
@@ -60,6 +61,21 @@ export interface PendingTaskEntry {
      *  by the `tool:approval_needed` event. */
     expiresAt?: number
   }
+}
+
+/**
+ * X25 — the store behind GET /v1/runtime/tasks/:id/result. A completed or
+ * failed answer, and a `waiting_approval` entry without a stamp, live 10
+ * minutes from `storedAt`; a `waiting_approval` entry lives until its
+ * approval's `expiresAt` (the pause's single stamp, X15), so a poll keeps
+ * answering `waiting_approval` for the whole life of the pause.
+ */
+export function createPendingTaskResults(): ResultStore<PendingTaskEntry> {
+  return new ResultStore<PendingTaskEntry>(
+    10 * 60 * 1000,
+    entry => entry.storedAt,
+    entry => (entry.status === 'waiting_approval' ? entry.approval?.expiresAt : undefined)
+  )
 }
 
 export function projectTaskResultApproval(
@@ -313,6 +329,7 @@ export class IncomingMessageHandler {
       }
       this.deps.agent.on('tool:approval_granted', onApprovalConsumed)
       this.deps.agent.on('tool:approval_denied', onApprovalConsumed)
+      this.dropPauseEntryOnTerminal()
 
       // Clean up listeners when task completes or fails
       const cleanup = (event: { task?: { id: string; error?: TaskError } }) => {
@@ -562,6 +579,7 @@ export class IncomingMessageHandler {
     if (this.deps.agent) {
       this.deps.agent.on('tool:approval_granted', this.onApprovalConsumed)
       this.deps.agent.on('tool:approval_denied', this.onApprovalConsumed)
+      this.dropPauseEntryOnTerminal()
     }
 
     // Completion listener
@@ -589,6 +607,28 @@ export class IncomingMessageHandler {
 
     this.deps.messageQueue.on('task:completed', this.onComplete)
     this.deps.messageQueue.on('task:failed', this.onFail)
+  }
+
+  /**
+   * X25 — a pause that ends by a terminal transition (the approval timer, a
+   * cancel, a failure) drops this task's stored `waiting_approval` entry, so
+   * a poll never answers with a pause that has ended. A stored final answer
+   * is kept: the timeout's expiry answer is stored after the transition, and
+   * a decided task's answer is stored before it. The listener removes itself
+   * at its task's first terminal transition.
+   */
+  private dropPauseEntryOnTerminal(): void {
+    const onTransition = (event: TransitionEvent) => {
+      if (event.taskId !== this.task.id || !isTerminal(event.to)) return
+      this.deps.taskLifecycle.off('transition', onTransition)
+      if (this.deps.pendingTaskResults.get(this.task.id)?.status !== 'waiting_approval') return
+      logger.info(
+        { taskId: this.task.id, to: event.to, reason: event.reason },
+        'Clearing the approval entry of an ended task'
+      )
+      this.deps.pendingTaskResults.delete(this.task.id)
+    }
+    this.deps.taskLifecycle.on('transition', onTransition)
   }
 
   private startTimeout(): void {
