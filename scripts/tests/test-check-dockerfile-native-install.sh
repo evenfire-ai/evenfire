@@ -156,6 +156,46 @@ RUN npm ci --omit=dev
 EOF
 fails_naming "a Dockerfile with no builder stage that runs npm ci" "checked no builder stage" "$WORK/no-builder.Dockerfile"
 
+cat >"$WORK/empty-headers.Dockerfile" <<'EOF'
+FROM node:24-alpine AS builder
+RUN apk add --no-cache python3 make g++
+ENV npm_package_config_node_gyp_nodedir=
+RUN npm ci
+FROM node:24-alpine
+COPY --from=builder /app/node_modules ./node_modules
+EOF
+fails_naming "an empty headers setting" "npm_package_config_node_gyp_nodedir" "$WORK/empty-headers.Dockerfile"
+
+cat >"$WORK/empty-quoted-headers.Dockerfile" <<'EOF'
+FROM node:24-alpine AS builder
+RUN apk add --no-cache python3 make g++
+ENV npm_package_config_node_gyp_nodedir=""
+RUN npm ci
+FROM node:24-alpine
+COPY --from=builder /app/node_modules ./node_modules
+EOF
+fails_naming "an empty quoted headers setting" "npm_package_config_node_gyp_nodedir" "$WORK/empty-quoted-headers.Dockerfile"
+
+cat >"$WORK/headers-after.Dockerfile" <<'EOF'
+FROM node:24-alpine AS builder
+RUN apk add --no-cache python3 make g++
+RUN npm ci
+ENV npm_package_config_node_gyp_nodedir=/usr/local
+FROM node:24-alpine
+COPY --from=builder /app/node_modules ./node_modules
+EOF
+fails_naming "a headers setting after npm ci" "npm_package_config_node_gyp_nodedir" "$WORK/headers-after.Dockerfile"
+
+cat >"$WORK/no-python.Dockerfile" <<'EOF'
+FROM node:24 AS deps
+RUN apt-get update && apt-get install -y --no-install-recommends build-essential
+ENV npm_package_config_node_gyp_nodedir=/usr/local
+RUN npm ci
+FROM node:24-slim
+COPY --from=deps /app/node_modules ./node_modules
+EOF
+fails_naming "build-essential without python3" "installs no python3 before" "$WORK/no-python.Dockerfile"
+
 passes "the repository's mcp-host images"
 
 if [ "$failures" -ne 0 ]; then

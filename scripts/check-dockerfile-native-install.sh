@@ -86,7 +86,7 @@ for dockerfile in ${dockerfiles[@]+"${dockerfiles[@]}"}; do
         nodedir = 0
         return
       }
-      if (kw == "ENV" && cmd ~ /npm_package_config_node_gyp_nodedir[= \t]/) nodedir = 1
+      if (kw == "ENV" && cmd ~ nodedir_env) nodedir = 1
       if (kw == "COPY" && match(cmd, /--from=[^ \t]+/) && cmd ~ /node_modules/) {
         shipped[tolower(substr(cmd, RSTART + 7, RLENGTH - 7))] = 1
       }
@@ -98,10 +98,18 @@ for dockerfile in ${dockerfiles[@]+"${dockerfiles[@]}"}; do
       ci_line[ci] = at
       ci_ignore[ci] = skips_scripts(cmd)
       ci_tools[ci] = toolchain_missing()
-      ci_nodedir[ci] = nodedir || (cmd ~ /npm_package_config_node_gyp_nodedir=/)
+      ci_nodedir[ci] = nodedir || (cmd ~ nodedir_inline)
     }
 
-    BEGIN { stage = -1; ci = 0; buf = "" }
+    BEGIN {
+      stage = -1; ci = 0; buf = ""
+      # The headers setting counts only with a value: an empty one, quoted or
+      # not, leaves node-gyp downloading the headers.
+      q = sprintf("%c", 39)
+      value = "(\"[^\"]|" q "[^" q "]|[^ \t\"" q "])"
+      nodedir_env = "npm_package_config_node_gyp_nodedir(=|[ \t]+)" value
+      nodedir_inline = "npm_package_config_node_gyp_nodedir=" value
+    }
 
     {
       line = $0
