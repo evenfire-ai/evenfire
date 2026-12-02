@@ -350,9 +350,13 @@ export function checkAlternates(
 /**
  * P4: walks the git dir, the common dir and every object store with `lstat`.
  * Every symlink must resolve inside the root and not into protected state,
- * and then inside one of the walked directories (`repository_link`): git
+ * and then inside the repository's own directories (`repository_link`): git
  * prints some state files (`status` prints `rebase-merge/head-name`), so a
  * link to a workspace file would return it with no `file_read` rule applied.
+ * Those directories are `linkRoots` (the git dir, the common dir and the
+ * object store); a link inside an alternate store may also resolve inside
+ * that store. An alternates entry, which the repository writes itself, never
+ * widens where git state may link.
  * `hooks` is the exception: git_read never runs hooks, so a hooks link is
  * only confined and not walked. A link to a directory is walked by its
  * realpath. A file outside an object store (`objects/`) with more than one
@@ -367,13 +371,21 @@ export async function walkRepositoryLinks(
   dirs: readonly string[],
   realRoot: string,
   objectStores: readonly string[],
-  options: { budget?: number; deadline?: number } = {}
+  options: { budget?: number; deadline?: number; linkRoots?: readonly string[] } = {}
 ): Promise<void> {
   const budget = options.budget ?? GIT_READ_LINK_WALK_BUDGET
   const deadline = options.deadline ?? Number.POSITIVE_INFINITY
   const seen = new Set<string>()
   let entries = 0
   const roots = dirs.map(kernelPath)
+  const linkRoots = (options.linkRoots ?? dirs).map(kernelPath)
+  // Where a link at `file` may resolve: the repository's own directories, and
+  // for a link inside an alternate store only, that store too.
+  const allowedTargets = (file: string): readonly string[] => {
+    if (linkRoots.some(root => isInside(file, root))) return linkRoots
+    const store = roots.find(root => isInside(file, root))
+    return store === undefined ? linkRoots : [...linkRoots, store]
+  }
   const hookDirs = roots
     .filter(root => !objectStores.includes(root))
     .map(root => path.join(root, 'hooks'))
@@ -406,7 +418,7 @@ export async function walkRepositoryLinks(
           throw new GitReadRefusal('directory_outside_workspace')
         }
         // After the checks above, so an outside link anywhere keeps its answer.
-        if (!roots.some(root => isInside(target, root))) {
+        if (!allowedTargets(child).some(root => isInside(target, root))) {
           throw new GitReadRefusal('repository_link')
         }
       } else if (dirent.isDirectory()) {
@@ -832,6 +844,7 @@ export async function runPreflight(ctx: PreflightContext): Promise<PreflightResu
     ]
     await walkRepositoryLinks([gitDir, commonDir, ...stores], realRoot, stores, {
       deadline: Date.now() + ctx.timeoutMs,
+      linkRoots: [gitDir, commonDir, objects],
     })
   } catch (error) {
     return refusalOf(error)

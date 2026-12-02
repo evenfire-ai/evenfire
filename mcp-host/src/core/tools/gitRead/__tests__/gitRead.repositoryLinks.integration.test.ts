@@ -149,6 +149,19 @@ describe('git_read repository links (P2–P4)', () => {
     fs.symlinkSync(stateDir, path.join(dirRepo, '.git', 'rebase-merge'))
     expect(controlGit(fx.root, dirRepo, 'status').out).toContain('SECOND-FIXTURE-LINE')
     expect(await verdict(dirRepo)).toBe('repository_link')
+    // An alternates entry does not widen where git state may link: neither
+    // the directory holding the file nor the workspace root itself.
+    for (const nominated of [path.dirname(notes), fx.root]) {
+      const altRepo = freshRepo()
+      fs.mkdirSync(path.join(altRepo, '.git', 'rebase-merge'))
+      fs.symlinkSync(notes, path.join(altRepo, '.git', 'rebase-merge', 'head-name'))
+      fs.writeFileSync(
+        path.join(altRepo, '.git', 'objects', 'info', 'alternates'),
+        `${nominated}\n`
+      )
+      expect(controlGit(fx.root, altRepo, 'status').out).toContain('SECOND-FIXTURE-LINE')
+      expect(await verdict(altRepo)).toBe('repository_link')
+    }
     // git_read never runs hooks: a hooks directory linked into the worktree runs.
     const hooksRepo = freshRepo()
     fs.mkdirSync(path.join(hooksRepo, 'githooks'))
