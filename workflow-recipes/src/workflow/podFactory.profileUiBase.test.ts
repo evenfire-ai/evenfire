@@ -17,8 +17,10 @@ vi.mock('../db', async importOriginal => ({
   getPool: () => ({}),
 }))
 
-const BASE_ENV = MCP_HOST_PROFILE_UI_ENV.baseUrl
-const FLAG_ENV = MCP_HOST_PROFILE_UI_ENV.allowLoopback
+// Literal names, not the podFactory constant: they are the contract with
+// mcp-host, so a rename in the code under test must turn these tests red.
+const BASE_ENV = 'MCP_HOST_PROFILE_UI_BASE_URL'
+const FLAG_ENV = 'MCP_HOST_ALLOW_LOOPBACK_PROFILE_UI'
 const PROFILE_UI = 'https://profile.example.com'
 const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 })
 const pem = privateKey.export({ type: 'pkcs8', format: 'pem' }).toString()
