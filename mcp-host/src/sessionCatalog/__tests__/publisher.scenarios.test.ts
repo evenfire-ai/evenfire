@@ -51,9 +51,9 @@ function rig(overrides: Partial<SessionCatalogPublisherOptions> = {}, h = catalo
   const model = new ControlApiModel(HOST)
   const net = fakeCatalogFetch(model)
   const clock = { now: 1_000_000 }
-  let token = 'runtime-access-1'
+  let token = 'access-fixture-1'
   const refresh = vi.fn(async () => {
-    token = 'runtime-access-2'
+    token = 'access-fixture-2'
   })
   const publisher = new SessionCatalogPublisher({
     hostRef: HOST,
@@ -498,7 +498,7 @@ describe('SessionCatalogPublisher', () => {
     r.net.responders.push(() => ({ status: 401, body: {} }))
     await r.cycle()
     expect(r.refresh).toHaveBeenCalledTimes(1)
-    expect(r.net.authorizations).toEqual(['Bearer runtime-access-1', 'Bearer runtime-access-2'])
+    expect(r.net.authorizations).toEqual(['Bearer access-fixture-1', 'Bearer access-fixture-2'])
     expect(outboxCount(r.h.db)).toBe(0)
   })
 
