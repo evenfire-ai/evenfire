@@ -35,6 +35,19 @@ describe('assignFilesToShards', () => {
     ])
   })
 
+  it('no positive timings still spreads files across shards', () => {
+    const files = makeFiles(6)
+    const allZero = Object.fromEntries(files.map(f => [f, 0]))
+    for (const timings of [{}, allZero]) {
+      // Every file weighs 1, so the files are dealt round-robin in path order.
+      expect(assignFilesToShards(files, timings, 3)).toEqual([
+        [files[0], files[3]],
+        [files[1], files[4]],
+        [files[2], files[5]],
+      ])
+    }
+  })
+
   it('same inputs, same assignment', () => {
     const files = makeFiles(12)
     const timings = Object.fromEntries(files.map((f, i) => [f, (i * 7) % 5]))

@@ -23,8 +23,10 @@ export function assignFilesToShards(
   timings: Readonly<Record<string, number>>,
   count: number
 ): string[][] {
+  const positive = Object.values(timings).some(seconds => seconds > 0)
+  // Unlisted files weigh the median. With no positive timing, every file weighs 1 (round-robin).
   const fallback = median(Object.values(timings))
-  const weight = (file: string): number => timings[file] ?? fallback
+  const weight = (file: string): number => (positive ? (timings[file] ?? fallback) : 1)
   const ordered = [...files].sort((a, b) => weight(b) - weight(a) || (a < b ? -1 : a > b ? 1 : 0))
   const loads: number[] = new Array<number>(count).fill(0)
   const out: string[][] = Array.from({ length: count }, () => [])
