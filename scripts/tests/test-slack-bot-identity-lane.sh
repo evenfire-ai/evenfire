@@ -1,0 +1,615 @@
+#!/usr/bin/env bash
+# Runs the Slack bot identity lane under /bin/bash and under the first bash on
+# PATH, with a kubectl stub first on PATH, so no case can reach a cluster:
+#   - argument, environment and dry-run paths, with a stub that records each
+#     call and exits 99;
+#   - the exit trap's restore (cleanup) and the settle wait's bound, with the
+#     stateful stub scripts/tests/fixtures/slack-lane-kubectl-stub.pl, which
+#     plays the profile in a state file and answers signals as the probed
+#     kubectl does (scripts/tests/fixtures/kubectl-signal-probe.txt). The
+#     waits' own edges are checked in scripts/tests/test-bounded-wait.sh.
+# Also checks the Makefile target, the lane's bounded_wait call lines and the
+# image the fake provider reuses.
+# The signal cases of cleanup are in slack-bot-identity-lane.test.mjs.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)"
+LANE="$ROOT/scripts/e2e/e2e-slack-bot-identity.sh"
+MANIFESTS="$ROOT/scripts/e2e/fake-slack-provider/manifests.yaml"
+TELEGRAM_DEPLOYMENT="$ROOT/deploy/overlays/minikube/fake-telegram/deployment.yaml"
+MAKEFILE="$ROOT/Makefile"
+STUB_SRC="$ROOT/scripts/tests/fixtures/slack-lane-kubectl-stub.pl"
+PROBE_TABLE="$ROOT/scripts/tests/fixtures/kubectl-signal-probe.txt"
+CONTEXT='clerum-slack-lane-0123abcd'
+
+passed=0
+failed=0
+pass() { passed=$((passed + 1)); echo "PASS: $*"; }
+fail() { failed=$((failed + 1)); echo "FAIL: $*" >&2; }
+
+# SLACK_LANE_TEST_CASES, when set, limits the stub cases to the named ones
+# (S20a S20 S21 S23 S38 S39a S39b S39c S39d S40 S41); the other checks always run.
+# An unknown name is refused, so a mistyped selection cannot pass with no case.
+known_cases=' S20a S20 S21 S23 S38 S39a S39b S39c S39d S40 S41 '
+for selected in ${SLACK_LANE_TEST_CASES:-}; do
+  case "$known_cases" in
+    *" $selected "*) ;;
+    *)
+      echo "FAIL: SLACK_LANE_TEST_CASES names an unknown case: $selected" >&2
+      exit 2
+      ;;
+  esac
+done
+want_case() {
+  [ -z "${SLACK_LANE_TEST_CASES:-}" ] && return 0
+  case " $SLACK_LANE_TEST_CASES " in
+    *" $1 "*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/slack-lane-test.XXXXXX")"
+# Under set -euo pipefail, /bin/bash 3.2 can exit 0 when set -u stops the script
+# on an unset variable in a function argument inside a loop and an EXIT trap
+# runs, so the trap fails the run unless the script reached its summary.
+finished=0
+trap 'rm -rf "$WORK"; if [ "$finished" -ne 1 ]; then echo "FAIL: the test stopped before its summary" >&2; exit 1; fi' EXIT
+mkdir "$WORK/bin" "$WORK/sbin" "$WORK/evidence" "$WORK/cases"
+cat >"$WORK/bin/kubectl" <<'STUB'
+#!/bin/sh
+printf '%s\n' "$*" >>"$KUBECTL_STUB_LOG"
+exit 99
+STUB
+chmod +x "$WORK/bin/kubectl"
+cp "$STUB_SRC" "$WORK/sbin/kubectl"
+chmod +x "$WORK/sbin/kubectl"
+
+shells='/bin/bash'
+path_bash="$(command -v bash)"
+if [ "$(cd "$(dirname "$path_bash")" && pwd -P)/$(basename "$path_bash")" != /bin/bash ]; then
+  shells="$shells $path_bash"
+fi
+
+# run_case <shell> <expected exit> <expected output fragment> <stub calls> [env...] -- [args...]
+run_case() {
+  local shell="$1" want_rc="$2" want_text="$3" want_calls="$4" rc=0 calls
+  shift 4
+  local envs=()
+  while [ "$1" != -- ]; do
+    envs+=("$1")
+    shift
+  done
+  shift
+  : >"$WORK/kubectl.log"
+  env -i HOME="$HOME" PATH="$WORK/bin:$PATH" KUBECTL_STUB_LOG="$WORK/kubectl.log" \
+    ${envs[@]+"${envs[@]}"} "$shell" "$LANE" ${@+"$@"} >"$WORK/out.txt" 2>&1 || rc=$?
+  calls="$(awk 'END { print NR }' "$WORK/kubectl.log")"
+  local label="$shell $* (${envs[*]:-no env})"
+  if [ "$rc" -ne "$want_rc" ]; then
+    fail "$label: exit $rc, expected $want_rc"
+    sed 's/^/    /' "$WORK/out.txt" >&2
+  elif ! grep -Fq -- "$want_text" "$WORK/out.txt"; then
+    fail "$label: output lacks '$want_text'"
+    sed 's/^/    /' "$WORK/out.txt" >&2
+  elif [ "$calls" -ne "$want_calls" ]; then
+    fail "$label: kubectl called $calls time(s), expected $want_calls"
+  else
+    pass "$label"
+  fi
+}
+
+GOOD_ENV="KUBECONTEXT=$CONTEXT MINIKUBE_PROFILE=$CONTEXT T2_HEALTHCHECK_KILL_GRACE_SECONDS=300 SLACK_LANE_EVIDENCE_DIR=$WORK/evidence"
+for shell in $shells; do
+  # shellcheck disable=SC2086 # GOOD_ENV is a list of assignments.
+  {
+    run_case "$shell" 0 'usage: e2e-slack-bot-identity.sh' 0 -- --help
+    run_case "$shell" 2 'unknown argument: --bogus' 0 $GOOD_ENV -- --bogus
+    run_case "$shell" 2 'KUBECONTEXT is required' 0 -- --dry-run
+    run_case "$shell" 2 'is not a generated branch-scoped context' 0 \
+      KUBECONTEXT=minikube MINIKUBE_PROFILE=minikube -- --dry-run
+    run_case "$shell" 2 'is not a generated branch-scoped context' 0 \
+      KUBECONTEXT=clerum-prod-0123abcd MINIKUBE_PROFILE=clerum-prod-0123abcd -- --dry-run
+    run_case "$shell" 2 'MINIKUBE_PROFILE must equal KUBECONTEXT' 0 \
+      KUBECONTEXT="$CONTEXT" MINIKUBE_PROFILE=clerum-other-0123abcd -- --dry-run
+    run_case "$shell" 2 'T2_HEALTHCHECK_KILL_GRACE_SECONDS must be 300' 0 \
+      KUBECONTEXT="$CONTEXT" MINIKUBE_PROFILE="$CONTEXT" T2_HEALTHCHECK_KILL_GRACE_SECONDS=30 \
+      SLACK_LANE_EVIDENCE_DIR="$WORK/evidence" -- --dry-run
+    run_case "$shell" 2 'SLACK_LANE_EVIDENCE_DIR must be an absolute path' 0 \
+      KUBECONTEXT="$CONTEXT" MINIKUBE_PROFILE="$CONTEXT" T2_HEALTHCHECK_KILL_GRACE_SECONDS=300 \
+      SLACK_LANE_EVIDENCE_DIR=evidence -- --dry-run
+    run_case "$shell" 2 'SLACK_LANE_EVIDENCE_DIR does not exist' 0 \
+      KUBECONTEXT="$CONTEXT" MINIKUBE_PROFILE="$CONTEXT" T2_HEALTHCHECK_KILL_GRACE_SECONDS=300 \
+      SLACK_LANE_EVIDENCE_DIR="$WORK/missing" -- --dry-run
+    run_case "$shell" 0 'replay 19 deliveries in 7 scenarios' 0 $GOOD_ENV -- --dry-run
+    run_case "$shell" 0 'expect 7 Provider Event line(s) in channel-reader-chatllm' 0 $GOOD_ENV -- --dry-run
+    run_case "$shell" 0 'dry run: no cluster call made' 0 $GOOD_ENV -- --dry-run
+    # A real run stops at the first cluster read, which the stub refuses, and
+    # the exit trap makes no call because the lane created nothing. Each shell
+    # gets its own evidence directory: the lane names its run directory by the
+    # second, and two real runs in the same second would collide.
+    real_evidence="$WORK/evidence-$(printf '%s' "$shell" | tr / _)"
+    mkdir "$real_evidence"
+    run_case "$shell" 2 'cannot read deployment/control-api' 1 \
+      KUBECONTEXT="$CONTEXT" MINIKUBE_PROFILE="$CONTEXT" T2_HEALTHCHECK_KILL_GRACE_SECONDS=300 \
+      SLACK_LANE_EVIDENCE_DIR="$real_evidence" --
+  }
+  if grep -Fq -- "--context $CONTEXT -n control-plane get deployment control-api" "$WORK/kubectl.log"; then
+    pass "$shell: the first cluster call names the literal context"
+  else
+    fail "$shell: the first cluster call was '$(cat "$WORK/kubectl.log")'"
+  fi
+done
+
+fake_image="$(awk '$1 == "image:" { print $2; exit }' "$MANIFESTS")"
+telegram_image="$(awk '$1 == "image:" { print $2; exit }' "$TELEGRAM_DEPLOYMENT")"
+if [ -n "$fake_image" ] && [ "$fake_image" = "$telegram_image" ]; then
+  pass "the fake provider reuses the fake-telegram image $fake_image"
+else
+  fail "fake provider image '$fake_image' differs from fake-telegram image '$telegram_image'"
+fi
+
+# ---------------------------------------------------------------------------
+# Stub fidelity (S20a): for every row of the probe table, the stub started in
+# that launch shape gives the recorded verdict. The harness mirrors the probe:
+#   shape A: foreground child of a shell with the lane's main-body handlers;
+#   shape B: background child of a shell in cleanup's trap state.
+# The signal goes to the stub only, once its marker exists.
+# ---------------------------------------------------------------------------
+cat >"$WORK/shape.sh" <<'SHAPE'
+# shape.sh <stub dir> <signal> <shape> <stub path> <kubectl args...>
+# The stub runs by its path, never through a PATH lookup of kubectl.
+set -u
+dir=$1 sig=$2 shape=$3 stub=$4
+shift 4
+killer() {
+  local i=0 pid
+  while [ ! -s "$dir/marker-1" ]; do
+    i=$((i + 1))
+    if [ "$i" -gt 200 ]; then
+      echo nomarker >"$dir/verdict"
+      return
+    fi
+    sleep 0.05
+  done
+  pid="$(cat "$dir/marker-1")"
+  kill -"$sig" "$pid"
+  sleep 1
+  if kill -0 "$pid" 2>/dev/null; then
+    echo running >"$dir/verdict"
+    kill -KILL "$pid"
+  else
+    echo ended >"$dir/verdict"
+  fi
+}
+if [ "$shape" = A ]; then
+  trap 'exit 129' HUP
+  trap 'exit 130' INT
+  trap 'exit 131' QUIT
+  trap 'exit 141' PIPE
+  trap 'exit 143' TERM
+  killer &
+  k=$!
+  "$stub" "$@" >/dev/null 2>&1
+  echo "$?" >"$dir/status"
+  wait "$k"
+else
+  trap 'cleanup_signal=1' HUP INT QUIT TERM
+  trap '' PIPE
+  (exec "$stub" "$@") >/dev/null 2>&1 &
+  pid=$!
+  killer
+  # The shell's job report for a killed child goes to /dev/null; the status stays.
+  wait "$pid" 2>/dev/null
+  echo "$?" >"$dir/status"
+fi
+SHAPE
+
+probe_rows="$(grep -v -e '^#' -e '^[[:space:]]*$' "$PROBE_TABLE")"
+probe_count="$(printf '%s\n' "$probe_rows" | awk 'END { print NR }')"
+if [ "$probe_count" -eq 32 ]; then
+  pass "the probe table has 32 rows"
+else
+  fail "the probe table has $probe_count rows, expected 32"
+fi
+if grep -Eq '^# kubectl: v[0-9]+\.[0-9]+\.[0-9]+' "$PROBE_TABLE"; then
+  pass "the probe table names the kubectl version"
+else
+  fail "the probe table names no kubectl version"
+fi
+
+# shape_args <verb class>: a command line of that class that the stub answers.
+shape_args() {
+  case "$1" in
+    rollout-status) echo '-n control-plane rollout status deployment/control-api --timeout=90s' ;;
+    get) echo '-n channels get deployment fake-slack-provider' ;;
+    delete) echo '-n channels delete secret fake-slack-provider-apps --ignore-not-found' ;;
+    set-env) echo '-n control-plane set env deployment/control-api -c control-api WORKFLOW_APPROVAL_SLACK_API_ROOT-' ;;
+    *) return 1 ;;
+  esac
+}
+
+row_index=0
+for shell in $(want_case S20a && echo "$shells"); do
+  while read -r verb sig shape want; do
+    row_index=$((row_index + 1))
+    dir="$WORK/cases/shape-$row_index"
+    mkdir "$dir"
+    printf '{"env":"","objects":{},"revision":"rev-before","counters":{}}\n' >"$dir/state.json"
+    printf 'block=30 1 %s\n' "$(shape_args "$verb")" >"$dir/actions"
+    # The harness's own status is not the verdict: the verdict and status files are.
+    # shellcheck disable=SC2046 # shape_args prints a word list.
+    env -i HOME="$HOME" PATH="$WORK/sbin:$PATH" SLACK_LANE_STUB_DIR="$dir" \
+      SLACK_LANE_STUB_TABLE="$PROBE_TABLE" SLACK_LANE_STUB_MODE=A SLACK_LANE_STUB_IMAGE="$fake_image" \
+      "$shell" "$WORK/shape.sh" "$dir" "$sig" "$shape" "$WORK/sbin/kubectl" $(shape_args "$verb") </dev/null || :
+    verdict="$(cat "$dir/verdict" 2>/dev/null || echo missing)"
+    status="$(cat "$dir/status" 2>/dev/null || echo missing)"
+    case "$verdict" in
+      running) got=running ;;
+      ended) got="status=$status" ;;
+      *) got="no verdict ($verdict)" ;;
+    esac
+    label="$shell stub $verb $sig shape $shape"
+    if [ ! -s "$dir/marker-1" ]; then
+      fail "$label: no marker before the signal"
+    elif [ "$got" = "$want" ]; then
+      pass "$label: $got"
+    else
+      fail "$label: $got, the probe recorded $want"
+    fi
+  done <<ROWS
+$probe_rows
+ROWS
+done
+
+# ---------------------------------------------------------------------------
+# Cleanup cases with the stateful stub (S20, S21, S23, S38, S39, S40), and the
+# settle wait's bound (S41).
+# ---------------------------------------------------------------------------
+ROOT_ENV=WORKFLOW_APPROVAL_SLACK_API_ROOT
+L_ROOT_READ="-n control-plane get deployment control-api -o jsonpath={.spec.template.spec.containers[?(@.name==\"control-api\")].env[?(@.name==\"$ROOT_ENV\")].value}"
+L_SETUP_SET_PREFIX="-n control-plane set env deployment/control-api -c control-api $ROOT_ENV="
+L_UNSET="-n control-plane set env deployment/control-api -c control-api $ROOT_ENV-"
+L_CAPI_ROLLOUT='-n control-plane rollout status deployment/control-api --timeout=90s'
+L_DEL_A='-n channels delete communicationchannel lane-slack-a --ignore-not-found --timeout=20s'
+L_SEC_A='-n channels delete secret cc-lane-slack-a-credentials --ignore-not-found'
+L_DEL_B='-n channels delete communicationchannel lane-slack-b --ignore-not-found --timeout=20s'
+L_SEC_B='-n channels delete secret cc-lane-slack-b-credentials --ignore-not-found'
+L_SEC_APPS='-n channels delete secret fake-slack-provider-apps --ignore-not-found'
+L_DEL_F="delete -f $ROOT/scripts/e2e/fake-slack-provider/manifests.yaml --ignore-not-found --timeout=20s"
+L_DEL_CM='-n channels delete configmap fake-slack-provider --ignore-not-found'
+L_CR_ROLLOUT='-n channels rollout status deployment/channel-reader-chatllm --timeout=90s'
+L_REV_READ='-n channels get deployment channel-reader-chatllm -o jsonpath={.spec.template.metadata.annotations.clerum\.io/credentials-revision}'
+REV_READ_SUB='get deployment channel-reader-chatllm -o'
+FAIL_LINE='FAIL: cleanup did not restore the profile; inspect it before the next run'
+RESTORING='cleanup: restoring the profile'
+STILL_CARRIES="cleanup: channel-reader-chatllm still carries the lane's credentials revision"
+EMPTY_STATE='{"env":"","objects":{},"revision":"rev-before","counters":{}}'
+# The bound of the lane's settle wait, a literal in the lane's source.
+HANDOFF_READY="$(awk -F= '$1 == "HANDOFF_READY_SECONDS" { print $2; exit }' "$LANE")"
+
+# stub_case <shell> <name> <mode> <state json> [action lines...]
+# Runs the lane once against the stateful stub. Sets CASE (its directory),
+# CASE_RC, CASE_SECS, CALLS (the stub log without the context) and CLEANUP_LOG.
+stub_case() {
+  local shell="$1" name="$2" mode="$3" state="$4" action start rc=0 runs
+  shift 4
+  CASE="$WORK/cases/$(printf '%s' "$shell" | tr / _)-$name"
+  mkdir "$CASE" "$CASE/stub" "$CASE/evidence"
+  printf '%s\n' "$state" >"$CASE/stub/state.json"
+  : >"$CASE/stub/actions"
+  for action in "$@"; do
+    printf '%s\n' "$action" >>"$CASE/stub/actions"
+  done
+  start=$SECONDS
+  env -i HOME="$HOME" PATH="$WORK/sbin:$PATH" SLACK_LANE_STUB_DIR="$CASE/stub" \
+    SLACK_LANE_STUB_TABLE="$PROBE_TABLE" SLACK_LANE_STUB_MODE="$mode" SLACK_LANE_STUB_IMAGE="$fake_image" \
+    KUBECONTEXT="$CONTEXT" MINIKUBE_PROFILE="$CONTEXT" T2_HEALTHCHECK_KILL_GRACE_SECONDS=300 \
+    SLACK_LANE_EVIDENCE_DIR="$CASE/evidence" "$shell" "$LANE" </dev/null >"$CASE/out.txt" 2>&1 || rc=$?
+  CASE_RC=$rc
+  CASE_SECS=$((SECONDS - start))
+  CASE_LABEL="$shell $name"
+  CASE_FAILED=0
+  CALLS="$CASE/calls.txt"
+  sed "s/^\([a-z]*\) --context $CONTEXT /\1 /" "$CASE/stub/calls.log" >"$CALLS"
+  runs="$(find "$CASE/evidence" -mindepth 1 -maxdepth 1 -type d -name 'run-*' | awk 'END { print NR }')"
+  CLEANUP_LOG="$(find "$CASE/evidence" -mindepth 2 -maxdepth 2 -name cleanup.log)"
+  if [ "$runs" -ne 1 ] || [ -z "$CLEANUP_LOG" ]; then
+    fail "$CASE_LABEL: expected one run directory with cleanup.log, found $runs"
+    CLEANUP_LOG="$CASE/missing-cleanup.log"
+    : >"$CLEANUP_LOG"
+    CASE_FAILED=1
+  fi
+}
+
+check() {
+  local what="$1"
+  shift
+  if "$@"; then
+    pass "$CASE_LABEL: $what"
+  else
+    fail "$CASE_LABEL: $what"
+    CASE_FAILED=1
+  fi
+}
+
+# Shows the case's output, stub log and cleanup.log when one of its checks failed.
+case_end() {
+  if [ "$CASE_FAILED" -ne 0 ]; then
+    {
+      echo "    --- $CASE_LABEL: exit $CASE_RC after ${CASE_SECS}s; output:"
+      sed 's/^/    /' "$CASE/out.txt"
+      echo '    --- stub log:'
+      sed 's/^/    /' "$CALLS"
+      echo '    --- cleanup.log:'
+      sed 's/^/    /' "$CLEANUP_LOG"
+    } >&2
+  fi
+}
+
+has() { grep -Fq -- "$2" "$1"; }
+lacks() { ! grep -Fq -- "$2" "$1"; }
+exit_is() { [ "$CASE_RC" -eq "$1" ]; }
+secs_below() { [ "$CASE_SECS" -lt "$1" ]; }
+secs_at_least() { [ "$CASE_SECS" -ge "$1" ]; }
+# count_is <n> <file> <exact line>
+count_is() { [ "$(grep -Fxc -- "$3" "$2" || true)" -eq "$1" ]; }
+count_at_least() { [ "$(grep -Fxc -- "$3" "$2" || true)" -ge "$1" ]; }
+# last_line_no <exact line>: the stub log line number of its last occurrence (0: none).
+last_line_no() { L="$1" awk '$0 == ENVIRON["L"] { n = NR } END { print n + 0 }' "$CALLS"; }
+# before <exact line a> <exact line b>: the last a comes before the last b, both present.
+before() {
+  local a b
+  a="$(last_line_no "$1")"
+  b="$(last_line_no "$2")"
+  [ "$a" -gt 0 ] && [ "$b" -gt "$a" ]
+}
+state_get() {
+  node -e 'const s=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));console.log(JSON.stringify(s[process.argv[2]]))' \
+    "$CASE/stub/state.json" "$1"
+}
+state_is() { [ "$(state_get "$1")" = "$2" ]; }
+no_change_calls() { ! grep -Eq '^start (-n [^ ]+ )?(create|apply|set|delete) ' "$CALLS"; }
+one_start() { [ "$(grep -c '^start ' "$CALLS" || true)" -eq 1 ]; }
+# restored <yes|no>: RESTORED for a run that changed everything; yes when the
+# run recorded the lane's credentials revision.
+restored() {
+  state_is env '""' && state_is objects '{}' &&
+    { [ "$1" = no ] || ! state_is revision '"rev-lane"'; } &&
+    [ "$(last_line_no "done $L_CAPI_ROLLOUT")" -gt 0 ] &&
+    [ "$(last_line_no "done $L_CR_ROLLOUT")" -gt 0 ]
+}
+expected_cleanup_done() {
+  printf 'done %s\n' "$L_DEL_A" "$L_SEC_A" "$L_DEL_B" "$L_SEC_B" "$L_SEC_APPS" "$L_UNSET" \
+    "$L_CAPI_ROLLOUT" "$L_ROOT_READ" "$L_DEL_F" "$L_DEL_CM" "$L_CR_ROLLOUT"
+}
+cleanup_done_lines() {
+  L="start $L_DEL_A" awk '$0 == ENVIRON["L"] { on = 1 } on && /^done /' "$CALLS"
+}
+cleanup_done_in_order() { [ "$(cleanup_done_lines)" = "$(expected_cleanup_done)" ]; }
+setup_set_done() { grep -Fq -- "done $L_SETUP_SET_PREFIX" "$CALLS"; }
+# setup_revision_reads <n>: the revision read is done n times before cleanup starts.
+setup_revision_reads() {
+  [ "$(S="start $L_DEL_A" L="done $L_REV_READ" awk '$0 == ENVIRON["S"] { exit } $0 == ENVIRON["L"] { n++ } END { print n + 0 }' "$CALLS")" -eq "$1" ]
+}
+unset_done_before_root_read() {
+  local unset_done read_start
+  unset_done="$(last_line_no "done $L_UNSET")"
+  read_start="$(last_line_no "start $L_ROOT_READ")"
+  [ "$unset_done" -gt 0 ] && [ "$read_start" -gt "$unset_done" ]
+}
+
+for shell in $shells; do
+  # S20: mode A, no signal. cleanup undoes every change, in order, once each.
+  if want_case S20; then
+    stub_case "$shell" S20 A "$EMPTY_STATE"
+    check 'S20 exit 2' exit_is 2
+    check 'S20 die message' has "$CASE/out.txt" 'fake-slack-provider did not become Ready'
+    check 'S20 cleanup calls done in order, once each' cleanup_done_in_order
+    check 'S20 RESTORED' restored no
+    check 'S20 no FAIL line' lacks "$CLEANUP_LOG" "$FAIL_LINE"
+    check 'S20 no second attempt' lacks "$CLEANUP_LOG" 'running it again'
+    check 'S20 witness: cleanup ran' has "$CLEANUP_LOG" "$RESTORING"
+    check 'S20 witness: setup set the env' setup_set_done
+    case_end
+  fi
+
+  # S21: the env is already set. One call, no change, no FAIL line.
+  if want_case S21; then
+    stub_case "$shell" S21 A '{"env":"preexisting-root","objects":{},"revision":"rev-before","counters":{}}'
+    check 'S21 exit 2' exit_is 2
+    check 'S21 die message' has "$CASE/out.txt" 'WORKFLOW_APPROVAL_SLACK_API_ROOT is already set on control-api'
+    check 'S21 exactly one kubectl call' one_start
+    check 'S21 witness: the one call is the root read' count_is 1 "$CALLS" "start $L_ROOT_READ"
+    check 'S21 no create, apply, set or delete' no_change_calls
+    check 'S21 no FAIL line' lacks "$CLEANUP_LOG" "$FAIL_LINE"
+    check 'S21 witness: cleanup ran' has "$CLEANUP_LOG" "$RESTORING"
+    check 'S21 the env is left as found' state_is env '"preexisting-root"'
+    case_end
+  fi
+
+  # S23: a cleanup call never returns. The watchdog ends it and cleanup goes on.
+  if want_case S23; then
+    stub_case "$shell" S23 A "$EMPTY_STATE" 'hang 1 delete secret fake-slack-provider-apps'
+    check 'S23 exit 2' exit_is 2
+    check 'S23 exceeded line' has "$CLEANUP_LOG" 'cleanup: kubectl delete secret exceeded 10s'
+    check 'S23 FAIL line' has "$CLEANUP_LOG" "$FAIL_LINE"
+    check 'S23 the unset is done after the hung call' before "start $L_SEC_APPS" "done $L_UNSET"
+    check 'S23 the root read is done after the unset' before "done $L_UNSET" "done $L_ROOT_READ"
+    check 'S23 the Secret is still in the state' state_is objects '{"secret/fake-slack-provider-apps":true}'
+    check 'S23 ends inside 60 s' secs_below 60
+    check 'S23 witness: the hung call started' count_is 1 "$CALLS" "start $L_SEC_APPS"
+    check 'S23 witness: the hung call never ended' count_is 0 "$CALLS" "done $L_SEC_APPS"
+    case_end
+  fi
+
+  # S38: a precondition refusal leaves the profile as found.
+  if want_case S38; then
+    stub_case "$shell" S38-channel A '{"env":"","objects":{"communicationchannel/lane-slack-a":true},"revision":"rev-before","counters":{}}'
+    check 'S38 channel: exit 2' exit_is 2
+    check 'S38 channel: die message' has "$CASE/out.txt" 'communicationchannel lane-slack-a already exists'
+    check 'S38 channel: no create, apply, set or delete' no_change_calls
+    check 'S38 channel: no FAIL line' lacks "$CLEANUP_LOG" "$FAIL_LINE"
+    check 'S38 channel: the channel is left as found' state_is objects '{"communicationchannel/lane-slack-a":true}'
+    check 'S38 channel: witness: cleanup ran' has "$CLEANUP_LOG" "$RESTORING"
+    check 'S38 channel: witness: the refusing read ran' count_is 1 "$CALLS" 'done -n channels get communicationchannel lane-slack-a'
+    case_end
+  fi
+
+  if want_case S38; then
+    stub_case "$shell" S38-fake A '{"env":"","objects":{"deployment/fake-slack-provider":true},"revision":"rev-before","counters":{}}'
+    check 'S38 fake: exit 2' exit_is 2
+    check 'S38 fake: die message' has "$CASE/out.txt" 'deployment fake-slack-provider already exists'
+    check 'S38 fake: no create, apply, set or delete' no_change_calls
+    check 'S38 fake: no FAIL line' lacks "$CLEANUP_LOG" "$FAIL_LINE"
+    check 'S38 fake: the Deployment is left as found' state_is objects '{"deployment/fake-slack-provider":true}'
+    check 'S38 fake: witness: cleanup ran' has "$CLEANUP_LOG" "$RESTORING"
+    check 'S38 fake: witness: the refusing read ran' count_is 1 "$CALLS" 'done -n channels get deployment fake-slack-provider'
+    case_end
+  fi
+
+  if want_case S38; then
+    stub_case "$shell" S38-reader A '{"env":"","objects":{},"revision":"rev-before","channelReaderNotReady":true,"counters":{}}'
+    check 'S38 reader: exit 2' exit_is 2
+    check 'S38 reader: die message' has "$CASE/out.txt" 'channel-reader-chatllm is not Ready before the run'
+    check 'S38 reader: no create, apply, set or delete' no_change_calls
+    check 'S38 reader: no FAIL line' lacks "$CLEANUP_LOG" "$FAIL_LINE"
+    check 'S38 reader: witness: cleanup ran' has "$CLEANUP_LOG" "$RESTORING"
+    check 'S38 reader: witness: the refusing read ran' \
+      count_is 1 "$CALLS" 'done -n channels rollout status deployment/channel-reader-chatllm --timeout=120s'
+    case_end
+  fi
+
+  # S39: mode B, the run recorded the lane's revision; cleanup waits for HCC's patch.
+  # Revision read occurrences: 1 precondition, 2 settle loop, 3 and later cleanup.
+  if want_case S39a; then
+    stub_case "$shell" S39a B "$EMPTY_STATE" "revision=rev-after 5 $REV_READ_SUB"
+    check 'S39a exit 2' exit_is 2
+    check 'S39a die message' has "$CASE/out.txt" 'the replay did not complete'
+    check 'S39a no still-carries line' lacks "$CLEANUP_LOG" 'still carries'
+    check 'S39a no FAIL line' lacks "$CLEANUP_LOG" "$FAIL_LINE"
+    check 'S39a RESTORED' restored yes
+    check 'S39a witness: three cleanup revision reads done' count_is 5 "$CALLS" "done $L_REV_READ"
+    check 'S39a witness: the setup read recorded the revision' setup_revision_reads 2
+    check 'S39a witness: cleanup ran' has "$CLEANUP_LOG" "$RESTORING"
+    case_end
+  fi
+
+  if want_case S39b; then
+    stub_case "$shell" S39b B "$EMPTY_STATE"
+    check 'S39b exit 2' exit_is 2
+    check 'S39b still-carries line' has "$CLEANUP_LOG" "$STILL_CARRIES"
+    check 'S39b FAIL line' has "$CLEANUP_LOG" "$FAIL_LINE"
+    check "S39b the state keeps the lane's revision" state_is revision '"rev-lane"'
+    check 'S39b witness: at least two cleanup revision reads done' count_at_least 4 "$CALLS" "done $L_REV_READ"
+    check 'S39b witness: the final rollout is done' count_is 1 "$CALLS" "done $L_CR_ROLLOUT"
+    check 'S39b witness: the setup read recorded the revision' setup_revision_reads 2
+    check 'S39b witness: cleanup ran' has "$CLEANUP_LOG" "$RESTORING"
+    case_end
+  fi
+
+  if want_case S39c; then
+    stub_case "$shell" S39c B "$EMPTY_STATE" 'revision=rev-after 3 rollout status deployment/channel-reader-chatllm'
+    check 'S39c exit 2' exit_is 2
+    check 'S39c still-carries line' has "$CLEANUP_LOG" "$STILL_CARRIES"
+    check 'S39c FAIL line' has "$CLEANUP_LOG" "$FAIL_LINE"
+    check 'S39c RESTORED at the end' restored yes
+    check 'S39c witness: at least two cleanup revision reads done' count_at_least 4 "$CALLS" "done $L_REV_READ"
+    check 'S39c witness: the final rollout is done' count_is 1 "$CALLS" "done $L_CR_ROLLOUT"
+    check 'S39c witness: the setup read recorded the revision' setup_revision_reads 2
+    check 'S39c witness: cleanup ran' has "$CLEANUP_LOG" "$RESTORING"
+    case_end
+  fi
+
+  if want_case S39d; then
+    stub_case "$shell" S39d B "$EMPTY_STATE" "fail=1 3 $REV_READ_SUB"
+    check 'S39d exit 2' exit_is 2
+    check 'S39d FAIL line' has "$CLEANUP_LOG" "$FAIL_LINE"
+    check 'S39d exactly one cleanup revision read started' count_is 3 "$CALLS" "start $L_REV_READ"
+    check 'S39d witness: the failed read ran' count_is 1 "$CALLS" "fail $L_REV_READ"
+    check 'S39d witness: the setup read recorded the revision' setup_revision_reads 2
+    check 'S39d witness: cleanup ran' has "$CLEANUP_LOG" "$RESTORING"
+    case_end
+  fi
+
+  # S40: the root read inside cleanup (occurrence 2 in mode A) exits 1.
+  if want_case S40; then
+    stub_case "$shell" S40 A "$EMPTY_STATE" 'fail=1 2 get deployment control-api -o'
+    check 'S40 exit 2' exit_is 2
+    check 'S40 cannot-confirm line' has "$CLEANUP_LOG" 'cleanup: cannot confirm that WORKFLOW_APPROVAL_SLACK_API_ROOT was removed from control-api'
+    check 'S40 FAIL line' has "$CLEANUP_LOG" "$FAIL_LINE"
+    check 'S40 the state has no env value' state_is env '""'
+    check 'S40 one start for the cleanup root read' count_is 2 "$CALLS" "start $L_ROOT_READ"
+    check 'S40 witness: the unset is done before the read' unset_done_before_root_read
+    check 'S40 witness: the failed read ran' count_is 1 "$CALLS" "fail $L_ROOT_READ"
+    check 'S40 witness: delete -f is done' count_is 1 "$CALLS" "done $L_DEL_F"
+    check 'S40 witness: the ConfigMap delete is done' count_is 1 "$CALLS" "done $L_DEL_CM"
+    check 'S40 witness: the channel-reader rollout is done' count_is 1 "$CALLS" "done $L_CR_ROLLOUT"
+    case_end
+  fi
+
+  # S41: mode B, HCC never patches the revision (the settle wait's first read,
+  # occurrence 2, puts rev-before back). The lane passes HANDOFF_READY_SECONDS
+  # to bounded_wait, waits that long in real time and gives up with its message.
+  # A bounded wait reads the revision at most 25 times; the 30th read fails, so
+  # a wait without its bound ends the lane instead of hanging the suite. The time
+  # check covers the whole run, setup and cleanup included, and checks the lower
+  # edge only, which is exact. The wait's own edges are checked in
+  # scripts/tests/test-bounded-wait.sh.
+  if want_case S41; then
+    stub_case "$shell" S41 B "$EMPTY_STATE" "revision=rev-before 2 $REV_READ_SUB" \
+      "fail=97 30 $REV_READ_SUB"
+    check 'S41 exit 2' exit_is 2
+    check 'S41 die message' has "$CASE/out.txt" \
+      "channel-reader-chatllm did not settle with the lane channels in ${HANDOFF_READY}s"
+    check "S41 the run lasted at least ${HANDOFF_READY}s" secs_at_least "$HANDOFF_READY"
+    check 'S41 the state keeps the revision found before the run' state_is revision '"rev-before"'
+    check 'S41 witness: the settle loop read the revision more than once' count_at_least 3 "$CALLS" "done $L_REV_READ"
+    check 'S41 witness: cleanup ran' has "$CLEANUP_LOG" "$RESTORING"
+    case_end
+  fi
+done
+
+target="$(awk '/^minikube-t2-slack-bot-identity:/ { on = 1 } on && /^$/ { exit } on' "$MAKEFILE")"
+# shellcheck disable=SC2016 # Match literal Makefile source.
+for fragment in \
+  'bash scripts/tests/test-slack-bot-identity-lane.sh' \
+  'node --test scripts/tests/slack-bot-identity-lane.test.mjs' \
+  'bash scripts/tests/test-bounded-wait.sh' \
+  "T2_HEALTHCHECK_COMMAND='KUBECONTEXT=\"\$\$T2_CONTEXT\" MINIKUBE_PROFILE=\"\$\$T2_PROFILE\" bash scripts/e2e/e2e-slack-bot-identity.sh'" \
+  'T2_HEALTHCHECK_TIMEOUT_SECONDS=900 T2_HEALTHCHECK_KILL_GRACE_SECONDS=300' \
+  '$(MAKE) minikube-t2'; do
+  if printf '%s\n' "$target" | grep -Fq -- "$fragment"; then
+    pass "Makefile target has: $fragment"
+  else
+    fail "Makefile target lacks: $fragment"
+  fi
+done
+
+# The lane's waits run through bounded_wait, whose edges
+# scripts/tests/test-bounded-wait.sh checks. No stub case reaches the log wait,
+# so these text pins are what ties the lane to its arguments.
+# shellcheck disable=SC2016 # Match literal lane source.
+for wiring in \
+  'source line|source "$SCRIPT_DIR/_lib/bounded-wait.sh"' \
+  'settle wait call line|bounded_wait before-pass "$HANDOFF_READY_SECONDS" 5 0 settle_pass' \
+  'log wait call line|bounded_wait after-pass "$LOG_WAIT_SECONDS" 5 "$LOG_SETTLE_SECONDS" log_window_pass'; do
+  what="${wiring%%|*}"
+  line="${wiring#*|}"
+  if [ "$(grep -Fxc -- "$line" "$LANE" || true)" -eq 1 ]; then
+    pass "the lane's $what is: $line"
+  else
+    fail "the lane's $what is not, exactly once: $line"
+  fi
+done
+calls="$(grep -v '^[[:space:]]*#' "$LANE" | grep -c 'bounded_wait ' || true)"
+if [ "$calls" -eq 2 ]; then
+  pass 'the lane has exactly two bounded_wait lines outside comments'
+else
+  fail "the lane has $calls bounded_wait lines outside comments, expected 2"
+fi
+
+total=$((passed + failed))
+finished=1
+echo "slack bot identity lane static test: $passed passed, $failed failed, $total total"
+[ "$total" -gt 0 ] || { echo 'FAIL: no case ran' >&2; exit 1; }
+[ "$failed" -eq 0 ] || exit 1

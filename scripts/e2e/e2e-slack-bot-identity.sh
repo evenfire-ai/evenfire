@@ -1,0 +1,469 @@
+#!/usr/bin/env bash
+# Slack bot identity lane: two Slack agent apps in one workspace, both bound to
+# one Host with replyOnlyWhenMentioned true, receive the same channel messages.
+# A fake Slack provider pod replays recorded Events API envelopes to the
+# approval reader's two Slack target routes and the lane checks which bot each
+# message reaches:
+#   - the reader's HTTP answer to every delivery (recorded by the fake pod);
+#   - channel-reader's `Provider Event:` and `Duplicate provider message
+#     ignored` lines in the replay window, read with the literal context.
+# control-api is pointed at the fake pod through WORKFLOW_APPROVAL_SLACK_API_ROOT
+# for the run, so auth.test resolves each app's bot identity.
+#
+# Runs as the T2 user-facing health command of a branch-owned profile:
+#   make minikube-t2-slack-bot-identity
+# Everything the lane creates or changes is restored by its exit trap, and the
+# control-api and channel-reader rollouts are Ready again before it returns.
+# The trap's own lines and its kubectl output are kept in
+# <run dir>/cleanup.log, so they survive a closed stdout or stderr.
+#
+# Exit codes: 0 every scenario green; 1 a scenario is red; 2 harness or
+# precondition failure (including a failed cleanup).
+set -euo pipefail
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+LANE_DIR="$SCRIPT_DIR/fake-slack-provider"
+# shellcheck source=scripts/e2e/e2e-lib.sh
+source "$SCRIPT_DIR/e2e-lib.sh"
+# shellcheck source=scripts/e2e/_lib/bounded-wait.sh
+source "$SCRIPT_DIR/_lib/bounded-wait.sh"
+
+CHANNELS_NS=channels
+CONTROL_PLANE_NS=control-plane
+HOST_REF=chatllm
+CHANNEL_READER="channel-reader-${HOST_REF}"
+CHANNEL_READER_SELECTOR="app=channel-reader,clerum.io/host=${HOST_REF}"
+CONTROL_API=control-api
+READER_SERVICE=workflow-approval-request-reader
+READER_PORT=8098
+FAKE=fake-slack-provider
+FAKE_PORT=8080
+FAKE_APPS_SECRET=fake-slack-provider-apps
+LANE_CHANNELS="lane-slack-a lane-slack-b"
+SLACK_ROOT_ENV=WORKFLOW_APPROVAL_SLACK_API_ROOT
+ROLLOUT_TIMEOUT=120s
+# The exit trap must finish inside T2's 300-second kill grace. Every kubectl
+# call of cleanup runs through cleanup_step, under a cap that ends it with KILL,
+# and no attempt starts once the 265-second budget is spent. An attempt ends at
+# most 1 s after its limit and the revision wait sleeps at most 3 s past the
+# budget, so cleanup ends at most 270 s after it starts, whatever signals arrive.
+CLEANUP_BUDGET_SECONDS=265
+CLEANUP_ROLLOUT_TIMEOUT=90s
+CLEANUP_DELETE_TIMEOUT=20s
+CLEANUP_REVISION_SECONDS=30
+HANDOFF_READY_SECONDS=120
+LOG_WAIT_SECONDS=90
+LOG_SETTLE_SECONDS=10
+
+DRY_RUN=false
+
+usage() {
+  cat <<'USAGE'
+usage: e2e-slack-bot-identity.sh [--dry-run]
+
+Environment (all required):
+  KUBECONTEXT                        generated branch-scoped context (clerum-<name>-<8hex>)
+  MINIKUBE_PROFILE                   must equal KUBECONTEXT
+  T2_HEALTHCHECK_KILL_GRACE_SECONDS  must be 300 (the exit trap restores control-api,
+                                     the channels and channel-reader within it)
+  SLACK_LANE_EVIDENCE_DIR            existing absolute directory; each run writes a
+                                     run-<UTC stamp> subdirectory there
+
+--dry-run validates the environment and the lane files, prints the plan and
+exits without any cluster call.
+USAGE
+}
+
+die() {
+  echo "FAIL: $*" >&2
+  exit 2
+}
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --dry-run) DRY_RUN=true ;;
+    -h | --help)
+      usage
+      exit 0
+      ;;
+    *)
+      echo "unknown argument: $1" >&2
+      usage >&2
+      exit 2
+      ;;
+  esac
+  shift
+done
+
+validate_environment() {
+  [ -n "${KUBECONTEXT:-}" ] || die 'KUBECONTEXT is required'
+  is_branch_scoped_e2e_context "$KUBECONTEXT" ||
+    die "KUBECONTEXT '$KUBECONTEXT' is not a generated branch-scoped context"
+  [ "${MINIKUBE_PROFILE:-}" = "$KUBECONTEXT" ] || die 'MINIKUBE_PROFILE must equal KUBECONTEXT'
+  [ "${T2_HEALTHCHECK_KILL_GRACE_SECONDS:-}" = 300 ] ||
+    die 'T2_HEALTHCHECK_KILL_GRACE_SECONDS must be 300; use make minikube-t2-slack-bot-identity'
+  case "${SLACK_LANE_EVIDENCE_DIR:-}" in
+    /*) ;;
+    *) die 'SLACK_LANE_EVIDENCE_DIR must be an absolute path' ;;
+  esac
+  [ -d "$SLACK_LANE_EVIDENCE_DIR" ] || die "SLACK_LANE_EVIDENCE_DIR does not exist: $SLACK_LANE_EVIDENCE_DIR"
+  command -v node >/dev/null 2>&1 || die 'node is required on PATH'
+  local file
+  for file in server.cjs envelopes.json evaluate.cjs lane-objects.cjs manifests.yaml; do
+    [ -f "$LANE_DIR/$file" ] || die "missing lane file $LANE_DIR/$file"
+  done
+}
+
+expected_provider_events() {
+  node -e 'const f=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));let n=0;for(const s of f.scenarios)n+=s.expectProviderEvents;if(!(n>0))throw new Error("fixture expects no Provider Event line");console.log(n)' \
+    "$LANE_DIR/envelopes.json"
+}
+
+print_plan() {
+  cat <<PLAN
+context: $KUBECONTEXT
+evidence: $SLACK_LANE_EVIDENCE_DIR/run-<UTC stamp>
+create in $CHANNELS_NS: ConfigMap and Secret $FAKE*, Deployment and Service $FAKE,
+  CommunicationChannels $LANE_CHANNELS on Host $HOST_REF with their credentials Secrets
+create NetworkPolicies from $LANE_DIR/manifests.yaml ($CHANNELS_NS and $CONTROL_PLANE_NS)
+set $SLACK_ROOT_ENV on deployment/$CONTROL_API in $CONTROL_PLANE_NS; removed on exit
+replay $(node -e 'const f=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));console.log(f.scenarios.reduce((n,s)=>n+s.deliveries.length,0)+" deliveries in "+f.scenarios.length+" scenarios")' "$LANE_DIR/envelopes.json")
+expect $(expected_provider_events) Provider Event line(s) in $CHANNEL_READER
+PLAN
+}
+
+validate_environment
+if [ "$DRY_RUN" = true ]; then
+  print_plan
+  echo 'dry run: no cluster call made'
+  exit 0
+fi
+
+require_safe_kube_context || exit 2
+
+RUN_EPOCH="$(date +%s)"
+RUN_DIR="$SLACK_LANE_EVIDENCE_DIR/run-$(date -u +%Y%m%dT%H%M%SZ)"
+mkdir "$RUN_DIR" || die "cannot create $RUN_DIR"
+EXPECTED_TOTAL="$(expected_provider_events)"
+FAKE_ORIGIN="http://${FAKE}.${CHANNELS_NS}.svc.cluster.local:${FAKE_PORT}"
+READER_ORIGIN="http://${READER_SERVICE}.${CHANNELS_NS}.svc.cluster.local:${READER_PORT}"
+
+CREATED_OBJECTS=false
+CREATED_MANIFESTS=false
+CONTROL_API_PATCHED=false
+LANE_REVISION=''
+cleanup_signal=0
+cleanup_deadline=0
+pipe_exit=''
+CLEANUP_LABEL=''
+CONTROL_API_ROOT_JSONPATH="jsonpath={.spec.template.spec.containers[?(@.name==\"$CONTROL_API\")].env[?(@.name==\"$SLACK_ROOT_ENV\")].value}"
+CHANNEL_READER_REVISION_JSONPATH='jsonpath={.spec.template.metadata.annotations.clerum\.io/credentials-revision}'
+
+control_api_slack_root() {
+  kctl -n "$CONTROL_PLANE_NS" get deployment "$CONTROL_API" -o "$CONTROL_API_ROOT_JSONPATH"
+}
+
+# cleanup_say <text>: one line of cleanup output. It is appended to cleanup.log
+# and written to stderr; a failed write to stderr (its reader is gone) is
+# ignored, because cleanup.log keeps the line.
+cleanup_say() {
+  printf '%s\n' "$*" >>"$RUN_DIR/cleanup.log"
+  printf '%s\n' "$*" >&2 2>/dev/null || :
+}
+
+# cleanup_label <kubectl args...>: sets CLEANUP_LABEL to "kubectl <verb> <kind>"
+# without a subshell, which would run without cleanup's signal handlers.
+cleanup_label() {
+  local verb kind
+  if [ "$1" = -n ]; then
+    shift 2
+  fi
+  case "$1" in
+    set | rollout)
+      verb="$1 $2"
+      kind=$3
+      ;;
+    *)
+      verb=$1
+      kind=$2
+      ;;
+  esac
+  if [ "$kind" = -f ]; then
+    kind="-f ${3##*/}"
+  fi
+  CLEANUP_LABEL="kubectl $verb $kind"
+}
+
+# cleanup_step <cap seconds> <out> <kubectl args...>: runs one kubectl call of
+# cleanup, at most twice, and returns its status.
+#   - Each attempt is limited to min(cap, seconds left of cleanup's budget); an
+#     attempt that would get no time is not started (status 124).
+#   - The call is kctl's command line, exec'd in a background subshell so its pid
+#     is kubectl's. It is polled once a second and measured with SECONDS; at the
+#     limit it is ended with KILL (status 124).
+#   - <out> is `log` (both streams appended to cleanup.log) or a file that
+#     receives stdout (stderr is appended to cleanup.log).
+#   - A call that ends with a status other than 0 while cleanup's handler noted
+#     a signal is run once more. The exit status alone never decides that: the
+#     runner sends one graceful signal, which ends some calls with their own
+#     status (a rollout) and is ignored by others.
+# shellcheck disable=SC2329 # Invoked by cleanup.
+cleanup_step() {
+  local cap=$1 out=$2 attempt=0 limit start pid status
+  shift 2
+  local cmd=("$KUBECTL_BIN")
+  if [ -n "$E2E_KUBECONTEXT" ]; then
+    cmd+=(--context "$E2E_KUBECONTEXT")
+  fi
+  cmd+=("$@")
+  cleanup_label "$@"
+  while :; do
+    attempt=$((attempt + 1))
+    limit=$((cleanup_deadline - SECONDS))
+    if [ "$cap" -lt "$limit" ]; then
+      limit=$cap
+    fi
+    if [ "$limit" -le 0 ]; then
+      cleanup_say "cleanup: no budget left for $CLEANUP_LABEL"
+      return 124
+    fi
+    cleanup_signal=0
+    if [ "$out" = log ]; then
+      (exec "${cmd[@]}") >>"$RUN_DIR/cleanup.log" 2>&1 &
+    else
+      (exec "${cmd[@]}") >"$out" 2>>"$RUN_DIR/cleanup.log" &
+    fi
+    pid=$!
+    start=$SECONDS
+    # A trapped signal makes `wait` return early while the call still runs, so
+    # the call's status is read only once its pid is gone.
+    while kill -0 "$pid" 2>/dev/null; do
+      if [ $((SECONDS - start)) -ge "$limit" ]; then
+        kill -KILL "$pid" 2>/dev/null
+        wait "$pid" 2>/dev/null
+        cleanup_say "cleanup: $CLEANUP_LABEL exceeded ${limit}s"
+        return 124
+      fi
+      sleep 1
+    done
+    wait "$pid"
+    status=$?
+    if [ "$status" -eq 0 ]; then
+      return 0
+    fi
+    if [ "$cleanup_signal" -eq 1 ] && [ "$attempt" -eq 1 ]; then
+      cleanup_say "cleanup: $CLEANUP_LABEL ended while a signal arrived; running it again"
+      continue
+    fi
+    return "$status"
+  done
+}
+
+# The EXIT trap. It restores only what this run changed: every step is gated on
+# the run flag set just before the change it undoes. It survives HUP, INT, QUIT
+# and TERM (noted for cleanup_step) and ignores PIPE, so a closed stdout or
+# stderr cannot end it.
+# shellcheck disable=SC2329 # Invoked by the EXIT trap.
+cleanup() {
+  local rc=$? failed=0 name root_file revision_file current loop_end
+  trap 'cleanup_signal=1' HUP INT QUIT TERM
+  trap '' PIPE
+  trap - EXIT
+  set +e
+  cleanup_deadline=$((SECONDS + CLEANUP_BUDGET_SECONDS))
+  cleanup_say 'cleanup: restoring the profile'
+  if [ "$CREATED_OBJECTS" = true ]; then
+    for name in $LANE_CHANNELS; do
+      cleanup_step 25 log -n "$CHANNELS_NS" delete communicationchannel "$name" \
+        --ignore-not-found --timeout="$CLEANUP_DELETE_TIMEOUT" || failed=1
+      cleanup_step 10 log -n "$CHANNELS_NS" delete secret "cc-${name}-credentials" --ignore-not-found || failed=1
+    done
+    cleanup_step 10 log -n "$CHANNELS_NS" delete secret "$FAKE_APPS_SECRET" --ignore-not-found || failed=1
+  fi
+  if [ "$CONTROL_API_PATCHED" = true ]; then
+    cleanup_step 10 log -n "$CONTROL_PLANE_NS" set env "deployment/$CONTROL_API" -c "$CONTROL_API" \
+      "${SLACK_ROOT_ENV}-" || failed=1
+    cleanup_step 95 log -n "$CONTROL_PLANE_NS" rollout status "deployment/$CONTROL_API" \
+      --timeout="$CLEANUP_ROLLOUT_TIMEOUT" || failed=1
+    # The read goes to a file, not through $(...): a command substitution runs
+    # without cleanup's handlers. Only a read that ends with status 0 and an
+    # empty value confirms the removal.
+    root_file="$RUN_DIR/cleanup-control-api-root.txt"
+    if ! cleanup_step 10 "$root_file" -n "$CONTROL_PLANE_NS" get deployment "$CONTROL_API" \
+      -o "$CONTROL_API_ROOT_JSONPATH" || [ -s "$root_file" ]; then
+      cleanup_say "cleanup: cannot confirm that $SLACK_ROOT_ENV was removed from $CONTROL_API"
+      failed=1
+    fi
+  fi
+  if [ "$CREATED_MANIFESTS" = true ]; then
+    cleanup_step 25 log delete -f "$LANE_DIR/manifests.yaml" --ignore-not-found \
+      --timeout="$CLEANUP_DELETE_TIMEOUT" || failed=1
+    cleanup_step 10 log -n "$CHANNELS_NS" delete configmap "$FAKE" --ignore-not-found || failed=1
+  fi
+  if [ "$CREATED_OBJECTS" = true ]; then
+    # HCC patches channel-reader's credentials revision asynchronously after the
+    # channels are deleted; wait for that patch before waiting for the rollout,
+    # or the rollout check can pass on the lane's own revision. The wait is
+    # measured with SECONDS, so a sleep that a signal ends early does not
+    # shorten it, and it never runs past cleanup's budget.
+    if [ -n "$LANE_REVISION" ]; then
+      revision_file="$RUN_DIR/cleanup-channel-reader-revision.txt"
+      loop_end=$((SECONDS + CLEANUP_REVISION_SECONDS))
+      if [ "$loop_end" -gt "$cleanup_deadline" ]; then
+        loop_end=$cleanup_deadline
+      fi
+      while :; do
+        cleanup_step 5 "$revision_file" -n "$CHANNELS_NS" get deployment "$CHANNEL_READER" \
+          -o "$CHANNEL_READER_REVISION_JSONPATH" || {
+          failed=1
+          break
+        }
+        current=''
+        IFS= read -r current <"$revision_file"
+        [ "$current" != "$LANE_REVISION" ] && break
+        if [ "$SECONDS" -ge "$loop_end" ]; then
+          cleanup_say "cleanup: $CHANNEL_READER still carries the lane's credentials revision"
+          failed=1
+          break
+        fi
+        sleep 3
+      done
+    fi
+    cleanup_step 95 log -n "$CHANNELS_NS" rollout status "deployment/$CHANNEL_READER" \
+      --timeout="$CLEANUP_ROLLOUT_TIMEOUT" || failed=1
+  fi
+  if [ "$failed" -ne 0 ]; then
+    cleanup_say 'FAIL: cleanup did not restore the profile; inspect it before the next run'
+    [ "$rc" -eq 0 ] || [ "$rc" -eq 1 ] && rc=2
+  fi
+  exit "$rc"
+}
+# Each graceful signal and SIGPIPE end the main body through a handler, so the
+# EXIT trap runs and its exit code stands. The PIPE handler ignores later
+# SIGPIPEs first: with stderr closed, bash 5 writes its own message there on the
+# way out, and a second SIGPIPE running the handler again would skip cleanup.
+# It does not exit inside its own trap: it records 141 and sends TERM to the
+# shell, whose handler exits with that code. When a TERM is already pending (the
+# runner closed the output and sent TERM), bash runs PIPE first; a cleanup run
+# from inside the PIPE trap would leave that TERM pending, and bash 5 then makes
+# every `wait` in cleanup_step return 143 for calls that ended with 0.
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 131' QUIT
+trap 'trap "" PIPE; pipe_exit=141; kill -s TERM $$' PIPE
+trap 'exit "${pipe_exit:-143}"' TERM
+
+header 'Preconditions'
+current_root="$(control_api_slack_root)" || die "cannot read deployment/$CONTROL_API"
+[ -z "$current_root" ] ||
+  die "$SLACK_ROOT_ENV is already set on $CONTROL_API; the lane owns it for the run"
+for name in $LANE_CHANNELS; do
+  kctl -n "$CHANNELS_NS" get communicationchannel "$name" >/dev/null 2>&1 &&
+    die "communicationchannel $name already exists; a previous run did not clean up"
+done
+kctl -n "$CHANNELS_NS" get deployment "$FAKE" >/dev/null 2>&1 &&
+  die "deployment $FAKE already exists; a previous run did not clean up"
+kctl -n "$CHANNELS_NS" rollout status "deployment/$CHANNEL_READER" --timeout="$ROLLOUT_TIMEOUT" ||
+  die "$CHANNEL_READER is not Ready before the run"
+revision_before="$(kctl -n "$CHANNELS_NS" get deployment "$CHANNEL_READER" -o jsonpath='{.spec.template.metadata.annotations.clerum\.io/credentials-revision}')" ||
+  die "cannot read deployment/$CHANNEL_READER"
+fake_image="$(awk '$1 == "image:" { print $2; exit }' "$LANE_DIR/manifests.yaml")"
+[ -n "$fake_image" ] || die 'manifests.yaml names no image'
+running_images="$(kctl get pods -A -o jsonpath='{range .items[*]}{range .spec.containers[*]}{.image}{"\n"}{end}{end}')"
+printf '%s\n' "$running_images" | grep -Fx "$fake_image" >/dev/null ||
+  die "no pod in the cluster runs $fake_image; the lane does not pull new images"
+ok "preconditions hold on $KUBECONTEXT"
+
+header 'Setup'
+CREATED_OBJECTS=true
+node "$LANE_DIR/lane-objects.cjs" "$LANE_DIR/envelopes.json" "$CHANNELS_NS" "$HOST_REF" "$READER_ORIGIN" |
+  kctl create -f - >/dev/null
+CREATED_MANIFESTS=true
+kctl -n "$CHANNELS_NS" create configmap "$FAKE" \
+  --from-file=server.cjs="$LANE_DIR/server.cjs" \
+  --from-file=envelopes.json="$LANE_DIR/envelopes.json" >/dev/null
+kctl apply -f "$LANE_DIR/manifests.yaml" >/dev/null
+CONTROL_API_PATCHED=true
+kctl -n "$CONTROL_PLANE_NS" set env "deployment/$CONTROL_API" -c "$CONTROL_API" \
+  "${SLACK_ROOT_ENV}=${FAKE_ORIGIN}/api" >/dev/null
+kctl -n "$CHANNELS_NS" rollout status "deployment/$FAKE" --timeout="$ROLLOUT_TIMEOUT" ||
+  die "$FAKE did not become Ready"
+kctl -n "$CONTROL_PLANE_NS" rollout status "deployment/$CONTROL_API" --timeout="$ROLLOUT_TIMEOUT" ||
+  die "$CONTROL_API did not roll out with $SLACK_ROOT_ENV"
+[ "$(control_api_slack_root)" = "${FAKE_ORIGIN}/api" ] || die "$SLACK_ROOT_ENV was not applied"
+ok "$FAKE is Ready and $CONTROL_API points at it"
+
+# The new channels change channel-reader's credentials revision, so HCC rolls
+# it. Wait until the Deployment carries a new revision and a Ready pod of that
+# revision logs that its hand-off server listens. bounded_wait measures the
+# deadline with SECONDS and checks it before each pass, so slow passes cannot
+# extend it; a pass that starts before the deadline runs to its end (at most
+# the 10 s rollout timeout, the reads and the 5 s sleep).
+channel_reader_pod=''
+# One pass of the settle wait. bounded_wait runs it as a plain command, so
+# set -e applies inside it: a failed revision read ends the lane.
+# shellcheck disable=SC2329 # Invoked by bounded_wait.
+settle_pass() {
+  if kctl -n "$CHANNELS_NS" rollout status "deployment/$CHANNEL_READER" --timeout=10s >/dev/null 2>&1; then
+    pod="$(ready_pod_name "$CHANNELS_NS" "$CHANNEL_READER_SELECTOR" || true)"
+    revision="$(kctl -n "$CHANNELS_NS" get deployment "$CHANNEL_READER" -o jsonpath='{.spec.template.metadata.annotations.clerum\.io/credentials-revision}')"
+    if [ -n "$revision" ] && [ "$revision" != "$revision_before" ]; then
+      LANE_REVISION="$revision"
+    fi
+    # grep reads the whole log (no -q), so pipefail never sees a SIGPIPE writer.
+    if [ -n "$pod" ] && [ -n "$LANE_REVISION" ] && [ "$revision" = "$LANE_REVISION" ] &&
+      [ "$(kctl -n "$CHANNELS_NS" get pod "$pod" -o jsonpath='{.metadata.annotations.clerum\.io/credentials-revision}')" = "$revision" ] &&
+      kctl -n "$CHANNELS_NS" logs "$pod" | grep 'Channel-reader handoff server listening' >/dev/null; then
+      channel_reader_pod="$pod"
+      BOUNDED_WAIT_DONE=true
+    fi
+  fi
+}
+bounded_wait before-pass "$HANDOFF_READY_SECONDS" 5 0 settle_pass
+[ -n "$channel_reader_pod" ] || die "$CHANNEL_READER did not settle with the lane channels in ${HANDOFF_READY_SECONDS}s"
+restarts_before="$(kctl -n "$CHANNELS_NS" get pod "$channel_reader_pod" -o jsonpath='{.status.containerStatuses[0].restartCount}')"
+ok "$CHANNEL_READER settled on $channel_reader_pod"
+
+header 'Replay'
+fake_pod="$(ready_pod_name "$CHANNELS_NS" "app=$FAKE")" || die "$FAKE has no Ready pod"
+window_start="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+sleep 1
+kctl -n "$CHANNELS_NS" exec "$fake_pod" -c server -- node /app/server.cjs replay "$RUN_EPOCH" \
+  >"$RUN_DIR/replay.json" || die 'the replay did not complete'
+log "replay results: $RUN_DIR/replay.json"
+
+collect_logs() {
+  kctl -n "$CHANNELS_NS" logs "$channel_reader_pod" --since-time="$window_start" >"$RUN_DIR/channel-reader.log"
+}
+# One pass of the log wait: read the replay window and count this run's
+# Provider Event lines. bounded_wait runs it as a plain command (set -e applies).
+# shellcheck disable=SC2329 # Invoked by bounded_wait.
+log_window_pass() {
+  collect_logs || die "cannot read $CHANNEL_READER logs"
+  seen="$(node "$LANE_DIR/evaluate.cjs" count "$RUN_DIR/replay.json" "$RUN_DIR/channel-reader.log")"
+  if [ "$seen" -ge "$EXPECTED_TOTAL" ]; then
+    BOUNDED_WAIT_DONE=true
+  fi
+}
+# The deadline is checked after each read. When the wait ends, bounded_wait
+# sleeps LOG_SETTLE_SECONDS and runs the pass once more: late or extra
+# hand-offs must still land in the window before the verdict.
+bounded_wait after-pass "$LOG_WAIT_SECONDS" 5 "$LOG_SETTLE_SECONDS" log_window_pass
+kctl -n "$CHANNELS_NS" logs "$fake_pod" -c server >"$RUN_DIR/fake-slack-provider.log" ||
+  die "cannot read $FAKE logs"
+kctl -n "$CHANNELS_NS" logs -l "app.kubernetes.io/name=$READER_SERVICE" --tail=-1 --since-time="$window_start" \
+  >"$RUN_DIR/reader.log" || die "cannot read $READER_SERVICE logs"
+
+pod_after="$(ready_pod_name "$CHANNELS_NS" "$CHANNEL_READER_SELECTOR" || true)"
+restarts_after="$(kctl -n "$CHANNELS_NS" get pod "$channel_reader_pod" -o jsonpath='{.status.containerStatuses[0].restartCount}' || true)"
+[ "$pod_after" = "$channel_reader_pod" ] && [ "$restarts_after" = "$restarts_before" ] ||
+  die "$CHANNEL_READER changed during the window ($channel_reader_pod/$restarts_before -> ${pod_after:-none}/${restarts_after:-unknown})"
+
+header 'Verdict'
+verdict_rc=0
+node "$LANE_DIR/evaluate.cjs" verdict "$RUN_DIR/replay.json" "$RUN_DIR/channel-reader.log" \
+  >"$RUN_DIR/verdict.txt" || verdict_rc=$?
+cat "$RUN_DIR/verdict.txt"
+echo "LANE_EXIT=$verdict_rc" | tee -a "$RUN_DIR/verdict.txt"
+exit "$verdict_rc"

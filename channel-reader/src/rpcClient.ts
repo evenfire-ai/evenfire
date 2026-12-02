@@ -7,6 +7,7 @@ import type {
   NotificationDelivery,
   NotificationDeliveryMedium,
 } from './notificationDeliveryClient'
+import { logCaughtError } from './safeLog'
 import type { TraceContextV1 } from './traceContext'
 import { Message, ProviderIdentity } from './types'
 import type { Attachment, ProviderTargetIdentity } from './types'
@@ -38,6 +39,13 @@ export interface TaskError {
   retryable: boolean
   provider: string
 }
+
+/**
+ * mcp-host statuses a later attempt of the same create can get past:
+ * rate limiting and an unavailable or unreachable Host. Every other non-ok
+ * status is definitive.
+ */
+const RETRYABLE_HOST_HTTP_STATUSES: ReadonlySet<number> = new Set([429, 502, 503, 504])
 
 /**
  * Response from mcp-host.
@@ -215,10 +223,21 @@ export class RPCClient {
         method: 'POST',
         headers: this.runtimeHeaders(message),
         body: JSON.stringify(payload),
+        // An async create only enqueues the task, so it answers quickly; bound
+        // it like the other runtime calls. A synchronous create waits for the
+        // whole run and gets no timeout.
+        ...(options?.async === true ? { signal: AbortSignal.timeout(15_000) } : {}),
       })
 
       if (!response.ok) {
-        throw new Error(`HTTP ${response.status}: ${response.statusText}`)
+        const error: TaskError = {
+          code: `HOST_HTTP_${response.status}`,
+          message: `HTTP ${response.status}: ${response.statusText}`,
+          retryable: RETRYABLE_HOST_HTTP_STATUSES.has(response.status),
+          provider: 'unknown',
+        }
+        console.error(`[RPC] Message processing failed: ${error.message}`)
+        return { success: false, error }
       }
 
       const result = (await response.json()) as MessageResponse
@@ -237,7 +256,7 @@ export class RPCClient {
 
       return result
     } catch (error) {
-      console.error(`[RPC] Failed to send message:`, error)
+      logCaughtError('error', 'rpc_send_failed', error)
       return {
         success: false,
         error: {
@@ -247,6 +266,31 @@ export class RPCClient {
           provider: 'unknown',
         },
       }
+    }
+  }
+
+  async cancelTask(taskId: string, message: Message): Promise<void> {
+    try {
+      const response = await fetch(
+        `${this.baseUrl}/v1/runtime/tasks/${encodeURIComponent(taskId)}/cancel`,
+        {
+          method: 'POST',
+          headers: this.runtimeHeaders(message),
+          signal: AbortSignal.timeout(15_000),
+        }
+      )
+      if (response.status === 204 || response.status === 404) return
+      throw new Error(`HTTP ${response.status}`)
+    } catch (error) {
+      console.error(
+        JSON.stringify({
+          level: 'error',
+          msg: 'task_cancel_failed',
+          taskId,
+          code: error instanceof Error ? error.message : 'unknown',
+        })
+      )
+      throw error
     }
   }
 
@@ -264,18 +308,17 @@ export class RPCClient {
         }),
         body: JSON.stringify({ providerIdentity: identity }),
       })
-      if (!response.ok) return { authorized: false }
+      // A non-ok answer leaves the authorization undecided: the caller may retry.
+      if (!response.ok) return { authorized: false, reason: 'error' }
       const body = (await response.json()) as { authorized?: unknown; reason?: unknown }
       if (body.authorized === true) return { authorized: true }
       return body.reason === 'unresolved' || body.reason === 'error'
         ? { authorized: false, reason: body.reason }
         : { authorized: false }
     } catch (error) {
-      console.warn(
-        '[RPC] Provider message authorization failed closed:',
-        error instanceof Error ? error.message : error
-      )
-      return { authorized: false }
+      // A throw, the timeout or an unparsable body leaves it undecided too.
+      logCaughtError('warn', 'provider_authorization_failed', error)
+      return { authorized: false, reason: 'error' }
     }
   }
 
@@ -315,7 +358,7 @@ export class RPCClient {
       })
       return (await response.json()) as { success: boolean; error?: string }
     } catch (error) {
-      console.error(`[RPC] Failed to send approval:`, error)
+      logCaughtError('error', 'rpc_approval_failed', error)
       return {
         success: false,
         error: error instanceof Error ? error.message : 'Unknown error',
@@ -350,7 +393,7 @@ export class RPCClient {
       })
       return (await response.json()) as { success: boolean; error?: string }
     } catch (error) {
-      console.error(`[RPC] Failed to send denial:`, error)
+      logCaughtError('error', 'rpc_denial_failed', error)
       return {
         success: false,
         error: error instanceof Error ? error.message : 'Unknown error',
@@ -384,7 +427,7 @@ export class RPCClient {
       }
       return body
     } catch (error) {
-      console.error(`[RPC] Failed to send workflow approval decision:`, error)
+      logCaughtError('error', 'rpc_workflow_decision_failed', error)
       return {
         success: false,
         error: error instanceof Error ? error.message : 'Unknown error',
@@ -487,7 +530,7 @@ export class RPCClient {
       }
       return body
     } catch (error) {
-      console.error('[RPC] Failed to download workflow result:', error)
+      logCaughtError('error', 'rpc_workflow_download_failed', error)
       return {
         success: false,
         error: {

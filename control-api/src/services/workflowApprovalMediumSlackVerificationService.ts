@@ -1,8 +1,12 @@
 import type { K8sGateway } from '../k8s.js'
+import { rootLogger } from '../observability/logger.js'
 import { decodeSlackTargetId, encodeSlackTargetId } from '../utils/slackTargetId.js'
 import { getTeamAgents, getUserAgents, listTeams } from './directory/index.js'
+import { K8sNotFoundError } from './resourceService.js'
 import { secretKeyNames } from './secretKeyNames.js'
 import type { VerifiedMediumAccount } from './workflowApprovalMediumIdentityService.js'
+
+const log = rootLogger.child({ service: 'workflow_approval_medium_slack' })
 
 type CommunicationChannelResource = {
   metadata?: {
@@ -127,7 +131,14 @@ function workspaceIdForChannel(channel: CommunicationChannelResource): string | 
   return null
 }
 
-function hasSlackProviderEnabled(channel: CommunicationChannelResource): boolean {
+/**
+ * Whether a channel serves Slack: a non-empty `spec.slack`, or any Slack
+ * setting present. Wider than the admin route's provider test, which ignores a
+ * channel holding only Slack settings. The startup report of the
+ * shared-workspace mention rule uses this test, so a channel that verification
+ * accepts is always counted.
+ */
+export function hasSlackProviderEnabled(channel: CommunicationChannelResource): boolean {
   if (normalizeSlackGroups(channel.spec?.slack).length > 0) return true
   const settings = slackSettings(channel)
   return ['workspaceId', 'botHandle', 'replyOnlyWhenMentioned', 'replyInThreads'].some(
@@ -239,8 +250,13 @@ export async function listSlackApprovalTargets(params: {
         keysBySecret.set(
           cacheKey,
           secretKeyNames(params.gateway, secretName, target.channelNamespace).catch(error => {
-            console.warn(
-              `[WorkflowApprovalMedium] Slack target hidden: cannot read Secret "${cacheKey}": ${error instanceof Error ? error.message : String(error)}`
+            log.warn(
+              {
+                event: 'slack_target_secret_unreadable',
+                secret: cacheKey,
+                err: error instanceof Error ? error.message : String(error),
+              },
+              'Slack target hidden: cannot read its Secret'
             )
             return []
           })
@@ -304,8 +320,12 @@ export async function userCanAccessSlackCommunicationChannel(params: {
       params.channelName,
       params.channelNamespace
     )) as CommunicationChannelResource
-  } catch {
-    return false
+  } catch (error) {
+    // Only a missing channel means "not linked". Any other read failure (a
+    // 5xx, a timeout, a namespace outside the allowed set) propagates so the
+    // route answers 500 instead of reporting the target as unlinked.
+    if (error instanceof K8sNotFoundError) return false
+    throw error
   }
   const target = projectTarget(channel)
   if (!target || target.agentName !== params.hostRef) return false

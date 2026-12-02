@@ -3,24 +3,16 @@
  */
 import { WebClient } from '@slack/web-api'
 import { config } from '../config'
-import { RPCClient } from '../rpcClient'
+import { logCaughtError } from '../safeLog'
 import {
   AdapterCredentials,
   Attachment,
   ChannelAdapter,
   FetchMessagesOptions,
   Message,
-  ProviderTargetIdentity,
   SendMessageOptions,
 } from '../types'
-import { isAllowedSender, isInlineApprovalCommand, isWorkflowApprovalDecisionCommand } from './base'
-import {
-  type SlackVerificationClient,
-  handleSlackVerificationCommand,
-  isSlackVerifyCommand,
-  parseSlackVerifyCommand,
-  redactSlackVerificationText,
-} from './slackVerification'
+import { slackErrorCode } from './slackDelivery'
 
 const SLACK_CONVERSATION_LIST_MAX_PAGES = 50
 const SLACK_CHANNEL_NAME_CACHE_MAX = 1000
@@ -147,35 +139,13 @@ export class SlackAdapter implements ChannelAdapter {
   readonly channelType = 'slack' as const
 
   private client: WebClient | null = null
-  private lastTimestamps: Map<string, string> = new Map()
   private userCache: Map<string, string> = new Map()
   private channelIdByNameCache: Map<string, string> = new Map()
-  private verifiedSendersByChannel: Map<string, Set<string>> = new Map()
-  private botUserId: string | null = null
-  private teamId: string | null = null
-  private defaultProviderTarget: ProviderTargetIdentity | null = null
-  private warnedReplyOnlyNoUserId = false
-  private readonly verificationClient: SlackVerificationClient | null
-
-  constructor(verificationClient?: SlackVerificationClient | null) {
-    this.verificationClient =
-      verificationClient === undefined ? this.defaultVerificationClient() : verificationClient
-  }
-
-  private defaultVerificationClient(): SlackVerificationClient {
-    return new RPCClient(config.mcpHostUrl)
-  }
 
   private resetConnectionState(): void {
     this.client = null
-    this.botUserId = null
-    this.teamId = null
-    this.defaultProviderTarget = null
-    this.warnedReplyOnlyNoUserId = false
-    this.lastTimestamps.clear()
     this.userCache.clear()
     this.channelIdByNameCache.clear()
-    this.verifiedSendersByChannel.clear()
   }
 
   private cacheChannelName(name: string | undefined, id: string | undefined): void {
@@ -209,19 +179,14 @@ export class SlackAdapter implements ChannelAdapter {
       return
     }
 
-    this.defaultProviderTarget = credentials?.providerTarget ?? null
     this.client = new WebClient(token)
 
     try {
       const response = await this.client.auth.test()
-      this.botUserId = typeof response.user_id === 'string' ? response.user_id : null
-      this.teamId = typeof response.team_id === 'string' ? response.team_id : null
       console.log(`[Slack] Connected as @${response.user}`)
     } catch (error) {
-      console.error('[Slack] Failed to connect:', error)
+      logCaughtError('error', 'slack_connect_failed', error)
       this.client = null
-      this.botUserId = null
-      this.teamId = null
     }
   }
 
@@ -229,251 +194,14 @@ export class SlackAdapter implements ChannelAdapter {
     this.resetConnectionState()
   }
 
+  // Slack messages reach the reader through the webhook hand-off
+  // (handleSlackHandoff); the adapter does not poll Slack.
   async fetchMessages(
-    channelId: string,
-    allowedSenders: Set<string>,
-    options?: FetchMessagesOptions
+    _channelId: string,
+    _allowedSenders: Set<string>,
+    _options?: FetchMessagesOptions
   ): Promise<Message[]> {
-    if (!this.client) {
-      console.log('[Slack] Not connected, skipping')
-      return []
-    }
-
-    const messages: Message[] = []
-
-    if (options?.replyOnlyWhenMentioned && !this.botUserId && !this.warnedReplyOnlyNoUserId) {
-      this.warnedReplyOnlyNoUserId = true
-      console.warn(
-        '[Slack] replyOnlyWhenMentioned is enabled but bot user_id is missing from auth.test; ' +
-          'non-approval messages will be dropped until Slack returns a valid user_id.'
-      )
-    }
-
-    try {
-      // Conversation-wide mode intentionally discovers readable Slack conversations before
-      // fetching messages, so the first poll can block on conversations.list pagination.
-      const resolvedChannelIds = options?.scanSlackConversations
-        ? await this.listConversationIds()
-        : [await this.resolveChannelId(channelId)].filter((id): id is string => !!id)
-      if (resolvedChannelIds.length === 0) {
-        console.warn(`[Slack] Could not resolve channel ${channelId}`)
-        return []
-      }
-
-      for (const resolvedChannelId of resolvedChannelIds) {
-        const timestampKey = this.timestampKey(channelId, resolvedChannelId, options)
-        const oldest = this.lastTimestamps.get(timestampKey) || '0'
-
-        const response = await this.client.conversations.history({
-          channel: resolvedChannelId,
-          oldest,
-          limit: 100,
-        })
-
-        for (const msg of response.messages || []) {
-          // Skip bot messages and non-user messages
-          if (msg.subtype || !msg.user) {
-            continue
-          }
-
-          const userId = msg.user
-          const text = msg.text || ''
-          const ts = msg.ts || ''
-          const logText = redactSlackVerificationText(text)
-
-          const configuredWorkspaceId = options?.providerWorkspaceId?.trim() || null
-          const providerWorkspaceId =
-            this.teamId ??
-            ((msg as Record<string, unknown>).team as string | undefined) ??
-            ((msg as Record<string, unknown>).team_id as string | undefined) ??
-            null
-          if (
-            configuredWorkspaceId &&
-            providerWorkspaceId &&
-            configuredWorkspaceId !== providerWorkspaceId
-          ) {
-            console.log(
-              `[Slack] Ignoring message from workspace ${providerWorkspaceId}; configured workspace is ${configuredWorkspaceId}`
-            )
-            continue
-          }
-
-          const currentLast = this.lastTimestamps.get(timestampKey) || '0'
-          if (ts > currentLast) {
-            this.lastTimestamps.set(timestampKey, ts)
-          }
-
-          if (isSlackVerifyCommand(text)) {
-            const providerTarget = options?.providerTarget ?? this.defaultProviderTarget
-            const conversationMetadata = await this.getConversationMetadata(
-              resolvedChannelId,
-              userId
-            )
-            void handleSlackVerificationCommand({
-              channelId: resolvedChannelId,
-              nonce: parseSlackVerifyCommand(text),
-              providerUserId: userId,
-              providerWorkspaceId,
-              providerChannelType: conversationMetadata.providerChannelType ?? null,
-              providerChannelTitle: conversationMetadata.providerChannelTitle ?? null,
-              providerTarget,
-              verificationClient: this.verificationClient,
-              sendReply: async content => {
-                await this.sendMessage(resolvedChannelId, content, ts)
-              },
-            })
-              .then(confirmed => {
-                if (confirmed) {
-                  this.primeVerifiedSlackChannel(resolvedChannelId, userId)
-                }
-              })
-              .catch(err => {
-                console.error(
-                  '[Slack] Verification command handler failed:',
-                  err instanceof Error ? err.message : err
-                )
-              })
-            console.log(
-              `[Slack] Verification command received - channel: ${resolvedChannelId}, sender: ${userId}, text: "${logText.substring(0, 50)}..."`
-            )
-            continue
-          }
-
-          if (options?.slackVerificationOnly) {
-            continue
-          }
-
-          // Get username for legacy allowlists and logs. Workflow approval
-          // decisions use providerIdentity.providerUserId, not this display name.
-          const username = await this.getUsername(userId)
-
-          // Prefer stable Slack user IDs. Legacy username allowlists remain for
-          // non-workflow chat compatibility while CommunicationChannel configs
-          // migrate to userIds.
-          const allowedByUserId = isAllowedSender(userId, allowedSenders)
-          const allowedByVerifiedSender = this.verifiedSendersByChannel
-            .get(resolvedChannelId)
-            ?.has(userId)
-          const allowedByUsername = isAllowedSender(username, allowedSenders)
-          const workflowApprovalCommand = isWorkflowApprovalDecisionCommand(text)
-          if (workflowApprovalCommand && !providerWorkspaceId) {
-            console.log(
-              `[Slack] Ignoring workflow approval command from ${userId}; workspace identity is unavailable`
-            )
-            continue
-          }
-          if (workflowApprovalCommand && !allowedByUserId && !allowedByVerifiedSender) {
-            console.log(
-              `[Slack] Ignoring workflow approval command from ${userId}; stable user_id is not allowlisted`
-            )
-            continue
-          }
-          if (
-            !workflowApprovalCommand &&
-            !allowedByUserId &&
-            !allowedByVerifiedSender &&
-            !allowedByUsername
-          ) {
-            console.log(`[Slack] Ignoring message from unauthorized user ${userId} (@${username})`)
-            continue
-          }
-
-          const requireMention = !!options?.replyOnlyWhenMentioned
-          if (requireMention && !isInlineApprovalCommand(text)) {
-            if (!this.botUserId) {
-              continue
-            }
-            if (!text.includes(`<@${this.botUserId}>`)) {
-              console.log(`[Slack] Ignoring message (replyOnlyWhenMentioned: no app mention)`)
-              continue
-            }
-          }
-
-          const providerIdentity = providerWorkspaceId
-            ? {
-                medium: 'slack' as const,
-                providerUserId: userId,
-                providerWorkspaceId,
-                providerChannelId: resolvedChannelId,
-                providerEventId: `slack:${providerWorkspaceId}:${resolvedChannelId}:${ts}`,
-                ...(options?.providerTarget ? { providerTarget: options.providerTarget } : {}),
-              }
-            : undefined
-
-          messages.push({
-            channelType: 'slack',
-            channelId: resolvedChannelId,
-            sender: userId,
-            content: text,
-            timestamp: new Date(parseFloat(ts) * 1000),
-            messageId: ts,
-            threadId: (msg as Record<string, unknown>).thread_ts as string | undefined,
-            ...(providerIdentity ? { providerIdentity } : {}),
-            rawData: msg as unknown as Record<string, unknown>,
-          })
-
-          console.log(`[Slack] Received message from ${userId} (@${username})`)
-        }
-      }
-    } catch (error) {
-      console.error('[Slack] API error:', error)
-    }
-
-    return messages
-  }
-
-  private timestampKey(
-    channelId: string,
-    resolvedChannelId: string,
-    options?: FetchMessagesOptions
-  ): string {
-    if (options?.scanSlackConversations) {
-      const target = options.providerTarget
-        ? `${options.providerTarget.communicationChannelNamespace}/${options.providerTarget.communicationChannelName}`
-        : 'default'
-      return `scan:${target}:${resolvedChannelId}`
-    }
-    return channelId
-  }
-
-  private primeVerifiedSlackChannel(channelId: string, userId: string): void {
-    if (!channelId || !userId) return
-    const current = this.verifiedSendersByChannel.get(channelId) ?? new Set<string>()
-    current.add(userId)
-    this.verifiedSendersByChannel.set(channelId, current)
-  }
-
-  private async listConversationIds(): Promise<string[]> {
-    if (!this.client) return []
-    const ids: string[] = []
-    let cursor: string | undefined
-    let pages = 0
-    do {
-      pages += 1
-      const response = await this.client.conversations.list({
-        types: 'public_channel,private_channel,im,mpim',
-        limit: 200,
-        ...(cursor ? { cursor } : {}),
-      })
-      for (const channel of response.channels || []) {
-        const record = channel as Record<string, unknown>
-        const botCanRead =
-          record.is_member === true || record.is_im === true || record.is_mpim === true
-        this.cacheChannelName(
-          typeof channel.name === 'string' ? channel.name : undefined,
-          channel.id
-        )
-        if (channel.id && botCanRead) ids.push(channel.id)
-      }
-      cursor = response.response_metadata?.next_cursor || undefined
-      if (cursor && pages >= SLACK_CONVERSATION_LIST_MAX_PAGES) {
-        console.warn(
-          `[Slack] Stopping conversation scan after ${SLACK_CONVERSATION_LIST_MAX_PAGES} pages; Slack returned more pages than expected`
-        )
-        break
-      }
-    } while (cursor)
-    return ids
+    return []
   }
 
   private async resolveChannelId(channelId: string): Promise<string | null> {
@@ -531,6 +259,7 @@ export class SlackAdapter implements ChannelAdapter {
     return null
   }
 
+  // A users.info failure propagates; the caller decides what a missing name means.
   private async getUsername(userId: string): Promise<string> {
     // Check cache
     const cached = this.userCache.get(userId)
@@ -538,14 +267,10 @@ export class SlackAdapter implements ChannelAdapter {
       return cached
     }
 
-    try {
-      const response = await this.client!.users.info({ user: userId })
-      const username = response.user?.name || userId
-      this.cacheUsername(userId, username)
-      return username
-    } catch {
-      return userId
-    }
+    const response = await this.client!.users.info({ user: userId })
+    const username = response.user?.name || userId
+    this.cacheUsername(userId, username)
+    return username
   }
 
   async getConversationMetadata(
@@ -570,7 +295,15 @@ export class SlackAdapter implements ChannelAdapter {
           (typeof channel.user === 'string' ? channel.user.trim() : '') ||
           providerUserId?.trim() ||
           ''
-        const username = slackUserId ? await this.getUsername(slackUserId) : ''
+        let username = ''
+        if (slackUserId) {
+          try {
+            username = await this.getUsername(slackUserId)
+          } catch (err) {
+            // The conversation type is known; only the title is lost.
+            logCaughtError('warn', 'slack_username_lookup_failed', err)
+          }
+        }
         title = username ? `@${username.replace(/^@/, '')}` : null
       } else {
         const name = slackConversationName(channel)
@@ -600,6 +333,7 @@ export class SlackAdapter implements ChannelAdapter {
   ): Promise<string | undefined> {
     if (!this.client) {
       console.warn('[Slack] Not connected, cannot send message')
+      if (options?.runId) throw new Error('slack_not_connected')
       return undefined
     }
 
@@ -607,6 +341,7 @@ export class SlackAdapter implements ChannelAdapter {
       const resolvedChannelId = await this.resolveChannelId(channelId)
       if (!resolvedChannelId) {
         console.error(`[Slack] Could not resolve channel ${channelId}`)
+        if (options?.runId) throw new Error('slack_channel_unresolved')
         return undefined
       }
 
@@ -650,13 +385,20 @@ export class SlackAdapter implements ChannelAdapter {
         documentAttachments.length === 0 ||
         unsupportedAttachmentCount > 0
       ) {
-        const result = await this.client.chat.postMessage({
-          channel: resolvedChannelId,
-          text: hasText ? contentWithUnsupportedAttachmentNote : fallbackText,
-          thread_ts: replyToMessageId,
-          ...(hasBlocks ? { blocks: slackBlocks as never } : {}),
-        })
+        const result = await this.callSlack(
+          'chat.postMessage',
+          options?.runId,
+          replyToMessageId,
+          () =>
+            this.client!.chat.postMessage({
+              channel: resolvedChannelId,
+              text: hasText ? contentWithUnsupportedAttachmentNote : fallbackText,
+              thread_ts: replyToMessageId,
+              ...(hasBlocks ? { blocks: slackBlocks as never } : {}),
+            })
+        )
         messageTs = result.ts
+        if (options?.runId && !messageTs) throw new Error('slack_post_failed')
       }
 
       if (documentAttachments.length > 0) {
@@ -678,7 +420,9 @@ export class SlackAdapter implements ChannelAdapter {
               title: filename,
             })
           } catch (err) {
-            console.warn(`[Slack] Failed to decode document attachment ${attachment.id}:`, err)
+            logCaughtError('warn', 'slack_attachment_decode_failed', err, {
+              attachmentId: attachment.id,
+            })
           }
         }
 
@@ -694,32 +438,69 @@ export class SlackAdapter implements ChannelAdapter {
             )
             return messageTs
           } catch (err) {
-            console.warn('[Slack] Failed to deliver document attachments:', err)
+            logCaughtError('warn', 'slack_attachment_upload_failed', err)
           }
         }
 
         if (messageTs) {
-          await this.client.chat.postMessage({
-            channel: resolvedChannelId,
-            text: 'Generated document attachments could not be delivered.',
-            thread_ts: replyToMessageId,
-          })
+          await this.callSlack('chat.postMessage', options?.runId, replyToMessageId, () =>
+            this.client!.chat.postMessage({
+              channel: resolvedChannelId,
+              text: 'Generated document attachments could not be delivered.',
+              thread_ts: replyToMessageId,
+            })
+          )
           return messageTs
         }
-        const fallback = await this.client.chat.postMessage({
-          channel: resolvedChannelId,
-          text: 'Generated document attachments could not be delivered.',
-          thread_ts: replyToMessageId,
-        })
+        const fallback = await this.callSlack(
+          'chat.postMessage',
+          options?.runId,
+          replyToMessageId,
+          () =>
+            this.client!.chat.postMessage({
+              channel: resolvedChannelId,
+              text: 'Generated document attachments could not be delivered.',
+              thread_ts: replyToMessageId,
+            })
+        )
+        if (options?.runId && !fallback.ts) throw new Error('slack_post_failed')
         return fallback.ts
       }
 
       console.log(`[Slack] Sent reply to channel ${channelId}`)
       return messageTs
     } catch (err) {
-      console.error('[Slack] Failed to send message:', err)
       throw err
     }
+  }
+
+  /**
+   * Upload a reply piece that must stay intact, such as a fenced code block
+   * longer than `chat.update` allows.
+   */
+  async uploadTextSnippet(
+    channelId: string,
+    content: string,
+    filename: string,
+    threadTs?: string,
+    runId?: string
+  ): Promise<void> {
+    if (!this.client) throw new Error('slack_not_connected')
+    const resolvedChannelId = await this.resolveChannelId(channelId)
+    if (!resolvedChannelId) throw new Error('slack_channel_unresolved')
+    await this.callSlack('files.upload', runId, threadTs, () =>
+      this.client!.files.uploadV2({
+        channel_id: resolvedChannelId,
+        ...(threadTs ? { thread_ts: threadTs } : {}),
+        file_uploads: [
+          {
+            file: Buffer.from(content, 'utf8'),
+            filename,
+            title: filename,
+          },
+        ],
+      })
+    )
   }
 
   async editMessage(
@@ -728,29 +509,51 @@ export class SlackAdapter implements ChannelAdapter {
     content: string,
     options?: SendMessageOptions
   ): Promise<void> {
-    if (!this.client) {
-      console.warn('[Slack] Not connected, cannot edit message')
-      return
-    }
+    if (!this.client) throw new Error('slack_not_connected')
 
-    try {
-      const resolvedChannelId = await this.resolveChannelId(channelId)
-      if (!resolvedChannelId) {
-        console.error(`[Slack] Could not resolve channel ${channelId}`)
-        return
-      }
+    const resolvedChannelId = await this.resolveChannelId(channelId)
+    if (!resolvedChannelId) throw new Error('slack_channel_unresolved')
 
-      await this.client.chat.update({
+    await this.callSlack('chat.update', options?.runId, messageId, () =>
+      this.client!.chat.update({
         channel: resolvedChannelId,
         ts: messageId,
         text: content,
         blocks: (options?.slackBlocks ?? []) as never,
       })
-    } catch (err) {
-      console.error(
-        `[Slack] Failed to edit message ${messageId}:`,
-        err instanceof Error ? err.message : String(err)
-      )
+    )
+  }
+
+  private async callSlack<T>(
+    op: 'chat.update' | 'chat.postMessage' | 'files.upload',
+    runId: string | undefined,
+    messageTs: string | undefined,
+    fn: () => Promise<T>
+  ): Promise<T> {
+    let attempt = 0
+    for (;;) {
+      try {
+        return await fn()
+      } catch (err) {
+        const code = slackErrorCode(err)
+        const delayMs = rateLimitDelayMs(err)
+        if ((code === 'ratelimited' || delayMs !== null) && attempt < 3) {
+          attempt += 1
+          await new Promise(resolve => setTimeout(resolve, delayMs ?? slackRetryAfterMs(err)))
+          continue
+        }
+        console.error(
+          JSON.stringify({
+            level: 'error',
+            msg: 'slack_api_error',
+            taskId: runId ?? null,
+            op,
+            messageTs: messageTs ?? null,
+            code,
+          })
+        )
+        throw err
+      }
     }
   }
 
@@ -770,4 +573,31 @@ export class SlackAdapter implements ChannelAdapter {
       )
     }
   }
+}
+
+function rateLimitDelayMs(err: unknown): number | null {
+  const candidates = [err]
+  if (err && typeof err === 'object' && 'originalError' in err) {
+    candidates.push((err as { originalError?: unknown }).originalError)
+  }
+  for (const candidate of candidates) {
+    if (!candidate || typeof candidate !== 'object') continue
+    const retryAfter = (candidate as { retryAfter?: unknown }).retryAfter
+    if (typeof retryAfter === 'number' && Number.isFinite(retryAfter)) {
+      return Math.min(5_000, Math.max(0, retryAfter * 1_000))
+    }
+    if (slackErrorCode(candidate) === 'ratelimited') return slackRetryAfterMs(candidate)
+  }
+  return null
+}
+
+function slackRetryAfterMs(err: unknown): number {
+  if (
+    err &&
+    typeof err === 'object' &&
+    typeof (err as { retryAfter?: unknown }).retryAfter === 'number'
+  ) {
+    return Math.min(5_000, Math.max(0, (err as { retryAfter: number }).retryAfter) * 1_000)
+  }
+  return 1_000
 }

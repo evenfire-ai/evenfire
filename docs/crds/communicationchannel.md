@@ -65,7 +65,7 @@ Telegram personal approval accounts are verified separately from Profile UI.
 | `spec.slack[].title`                  | string   | no                         | Slack conversation title captured at setup.                                                                                                                                                                                                           |
 | `spec.slack[].userIds`                | string[] | yes for workflow approvals | Allowed Slack user IDs for this group (e.g. `U0123456789`). Workflow approval decisions use this stable identity.                                                                                                                                     |
 | `spec.slack[].userNames`              | string[] | legacy                     | Legacy allowed Slack usernames for non-workflow chat filtering. Usernames are not accepted as workflow approval identity.                                                                                                                             |
-| `spec.slack[].replyOnlyWhenMentioned` | boolean  | no                         | If `true`, only process messages that include an app mention of this bot (`<@USER_ID>`). Non-approval messages are dropped until Slack `auth.test` returns a bot `user_id`. `/approve` and `/deny` commands are always accepted from allowed senders. |
+| `spec.slack[].replyOnlyWhenMentioned` | boolean  | no                         | Not read for Slack apps. Slack messages arrive through `workflow-approval-request-reader`, which takes this setting from `spec.slackSettings.replyOnlyWhenMentioned`. |
 
 > **Schema constraint (`anyOf`).** `channelId` alone is not a valid Slack group.
 > Every `slack[]` entry must additionally supply **either** `userIds` **and**
@@ -80,7 +80,7 @@ Telegram personal approval accounts are verified separately from Profile UI.
 | `spec.slackSettings`                        | object  | no       | Public Slack app metadata and global bot behavior for conversations confirmed later. App secrets stay in `credentialsSecretRef`. |
 | `spec.slackSettings.workspaceId`            | string  | no       | Slack workspace/team ID (pattern `^T[A-Z0-9]+$`) used while conversations are confirmed.                          |
 | `spec.slackSettings.botHandle`              | string  | no       | Slack App name shown to users during setup.                                                                       |
-| `spec.slackSettings.replyOnlyWhenMentioned` | boolean | no       | If `true`, process Slack messages only when the app is mentioned.                                                 |
+| `spec.slackSettings.replyOnlyWhenMentioned` | boolean | no       | If `true`, a message in a channel or group DM is processed only when it mentions the app; a message in a 1:1 DM needs no mention. Typed approval commands (`/approve`, `/deny`) need a mention of this bot in channels and group DMs, whatever this flag says. In a 1:1 DM they need no mention; type them there with a backslash (`\approve`, `\deny`), because Slack takes a message that starts with `/` for a slash command. `@bot /approve` works everywhere. |
 | `spec.slackSettings.replyInThreads`         | boolean | no       | If `true`, app responses are posted in a thread for the triggering message and follow-ups in that thread continue there. |
 
 ### Microsoft Teams

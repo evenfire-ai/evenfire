@@ -1,8 +1,12 @@
+import http from 'node:http'
+import type { AddressInfo } from 'node:net'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   canApprove,
   resolveCommunicationChannelRef,
+  resolveTeamsTarget,
   sendTeamsTargetMessage,
+  verifySlackTargetSignature,
 } from '../src/controlApiClient.js'
 import type { ReaderConfig } from '../src/config.js'
 
@@ -32,6 +36,20 @@ const params = {
 afterEach(() => {
   vi.unstubAllGlobals()
 })
+
+/** The body with `field` absent, empty, blank and not a string. */
+function missingValueCases(
+  body: Record<string, unknown>,
+  field: string
+): Array<readonly [string, Record<string, unknown>]> {
+  const { [field]: _omitted, ...absent } = body
+  return [
+    ['absent', absent],
+    ['empty', { ...body, [field]: '' }],
+    ['blank', { ...body, [field]: '   ' }],
+    ['not a string', { ...body, [field]: 42 }],
+  ]
+}
 
 describe('canApprove', () => {
   it('returns null when controlApiBaseUrl or controlApiToken is empty (skip consulta)', async () => {
@@ -126,6 +144,375 @@ describe('resolveCommunicationChannelRef', () => {
       })
     ).resolves.toEqual({ ok: false, error: 'communication_channel_ambiguous' })
   })
+})
+
+describe('verifySlackTargetSignature', () => {
+  const request = {
+    targetId: 'slack:target-a',
+    timestamp: '1710000000',
+    signature: 'v0=fake-signature',
+    rawBody: Buffer.from('{"type":"event_callback"}'),
+    waitMs: 1500,
+  }
+  // The field list of control-api's verify-signature 200 body, plus the bot user id.
+  const successBody = {
+    ok: true,
+    hostRef: 'host-a',
+    communicationChannelRef: 'channels/slack-a',
+    providerWorkspaceId: 'T123',
+    replyOnlyWhenMentioned: true,
+    replyInThreads: false,
+    channelName: 'slack-a',
+    channelNamespace: 'channels',
+    botUserId: 'UBOTA',
+  }
+
+  const verifiedTarget = {
+    ok: true,
+    hostRef: 'host-a',
+    communicationChannelRef: 'channels/slack-a',
+    providerWorkspaceId: 'T123',
+    replyOnlyWhenMentioned: true,
+    replyInThreads: false,
+    channelName: 'slack-a',
+    channelNamespace: 'channels',
+  }
+
+  function sentBody(fetchMock: ReturnType<typeof vi.fn>): Record<string, unknown> {
+    const init = fetchMock.mock.calls[0]![1] as RequestInit
+    return JSON.parse(String(init.body)) as Record<string, unknown>
+  }
+
+  it('returns the bot user id with the verified target when the request asks for it', async () => {
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: async () => successBody,
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    await expect(
+      verifySlackTargetSignature(cfg(), { ...request, botIdentity: 'required' })
+    ).resolves.toEqual({ ...verifiedTarget, botUserId: 'UBOTA' })
+    expect(fetchMock).toHaveBeenCalledOnce()
+    expect(String(fetchMock.mock.calls[0]![0])).toBe(
+      `http://control-api:8090/api/v1/internal/workflow-approval-reader/slack-targets/${encodeURIComponent(
+        request.targetId
+      )}/verify-signature`
+    )
+    expect(sentBody(fetchMock)).toEqual({
+      timestamp: request.timestamp,
+      signature: request.signature,
+      rawBodyBase64: request.rawBody.toString('base64'),
+      botIdentity: 'required',
+    })
+  })
+
+  it.each([
+    ['absent', (({ botUserId: _omitted, ...rest }) => rest)(successBody)],
+    ['empty', { ...successBody, botUserId: '' }],
+    ['blank', { ...successBody, botUserId: '   ' }],
+    ['not a string', { ...successBody, botUserId: 42 }],
+  ])('a required identity missing from the response is refused (%s)', async (_name, body) => {
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: async () => body,
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    await expect(
+      verifySlackTargetSignature(cfg(), { ...request, botIdentity: 'required' })
+    ).resolves.toEqual({
+      ok: false,
+      status: 502,
+      error: 'slack_bot_user_id_missing',
+    })
+    expect(fetchMock).toHaveBeenCalledOnce()
+  })
+
+  it.each([
+    ['without an identity', (({ botUserId: _omitted, ...rest }) => rest)(successBody)],
+    ['with an identity it does not read', successBody],
+  ])(
+    'the result follows the identity request: not_required gives no bot user id (%s)',
+    async (_name, body) => {
+      const fetchMock = vi.fn().mockResolvedValue({
+        ok: true,
+        status: 200,
+        json: async () => body,
+      })
+      vi.stubGlobal('fetch', fetchMock)
+
+      await expect(
+        verifySlackTargetSignature(cfg(), { ...request, botIdentity: 'not_required' })
+      ).resolves.toEqual({ ...verifiedTarget, botUserId: null })
+      expect(fetchMock).toHaveBeenCalledOnce()
+      expect(sentBody(fetchMock)).toEqual({
+        timestamp: request.timestamp,
+        signature: request.signature,
+        rawBodyBase64: request.rawBody.toString('base64'),
+        botIdentity: 'not_required',
+      })
+    }
+  )
+
+  const identityRequests = ['required', 'not_required'] as const
+  const slackRequiredFields = [
+    ['hostRef', 'control_api_target_incomplete'],
+    ['communicationChannelRef', 'channel_ref_missing'],
+  ] as const
+
+  async function verifyWithBody(
+    body: Record<string, unknown>,
+    botIdentity: (typeof identityRequests)[number]
+  ): Promise<{ result: unknown; fetchMock: ReturnType<typeof vi.fn> }> {
+    const fetchMock = vi.fn().mockResolvedValue({ ok: true, status: 200, json: async () => body })
+    vi.stubGlobal('fetch', fetchMock)
+    const result =
+      botIdentity === 'required'
+        ? await verifySlackTargetSignature(cfg(), { ...request, botIdentity: 'required' })
+        : await verifySlackTargetSignature(cfg(), { ...request, botIdentity: 'not_required' })
+    return { result, fetchMock }
+  }
+
+  it.each(
+    identityRequests.flatMap(botIdentity =>
+      slackRequiredFields.flatMap(([field, error]) =>
+        missingValueCases(successBody, field).map(
+          ([valueName, body]) => [botIdentity, field, valueName, body, error] as const
+        )
+      )
+    )
+  )(
+    'a %s answer without a usable %s is refused (%s)',
+    async (botIdentity, _field, _valueName, body, error) => {
+      const { result, fetchMock } = await verifyWithBody(body, botIdentity)
+
+      expect(result).toEqual({ ok: false, status: 502, error })
+      expect(fetchMock).toHaveBeenCalledOnce()
+    }
+  )
+
+  it.each(identityRequests)('a %s answer keeps the required fields trimmed', async botIdentity => {
+    const { result, fetchMock } = await verifyWithBody(
+      {
+        ...successBody,
+        hostRef: '  host-a  ',
+        communicationChannelRef: '\tchannels/slack-a ',
+      },
+      botIdentity
+    )
+
+    expect(result).toEqual({
+      ...verifiedTarget,
+      botUserId: botIdentity === 'required' ? 'UBOTA' : null,
+    })
+    expect(fetchMock).toHaveBeenCalledOnce()
+  })
+
+  it.each(
+    identityRequests.flatMap(botIdentity =>
+      (['providerWorkspaceId', 'channelName', 'channelNamespace'] as const).map(
+        field => [botIdentity, field] as const
+      )
+    )
+  )('a %s answer with an empty %s is accepted', async (botIdentity, field) => {
+    const { result, fetchMock } = await verifyWithBody({ ...successBody, [field]: '' }, botIdentity)
+
+    expect(result).toEqual({
+      ...verifiedTarget,
+      [field]: '',
+      botUserId: botIdentity === 'required' ? 'UBOTA' : null,
+    })
+    expect(fetchMock).toHaveBeenCalledOnce()
+  })
+
+  it('a missing target field wins over a missing bot user id', async () => {
+    const { botUserId: _omitted, ...withoutIdentity } = successBody
+    const { result, fetchMock } = await verifyWithBody(
+      { ...withoutIdentity, hostRef: '' },
+      'required'
+    )
+
+    expect(result).toEqual({ ok: false, status: 502, error: 'control_api_target_incomplete' })
+    expect(fetchMock).toHaveBeenCalledOnce()
+  })
+
+  it('a missing ref wins over a missing host ref', async () => {
+    const { result, fetchMock } = await verifyWithBody(
+      { ...successBody, hostRef: '', communicationChannelRef: '' },
+      'required'
+    )
+
+    expect(result).toEqual({ ok: false, status: 502, error: 'channel_ref_missing' })
+    expect(fetchMock).toHaveBeenCalledOnce()
+  })
+
+  // PR01 S6 (R9, R10, R21): the wait bounds the whole verification, the body read
+  // included. Before X4 the timer was cleared when the headers arrived.
+  it('verify waits at most waitMs, body read included', async () => {
+    let received = 0
+    let headersSent = false
+    const server = http.createServer((req, res) => {
+      req.resume()
+      req.on('end', () => {
+        received += 1
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.write('{"ok":')
+        headersSent = true
+        // The body never ends.
+      })
+    })
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+    const baseUrl = new URL('http://127.0.0.1')
+    baseUrl.port = String((server.address() as AddressInfo).port)
+    const waitMs = 300
+    try {
+      const startedAt = Date.now()
+      const verification = verifySlackTargetSignature(
+        cfg({ controlApiBaseUrl: baseUrl.toString(), controlApiTimeoutMs: 60_000 }),
+        { ...request, botIdentity: 'required', waitMs }
+      )
+      // Bounded so that an unbounded body read fails this test instead of hanging it.
+      const outcome = await Promise.race([
+        verification,
+        new Promise(resolve => setTimeout(() => resolve('still waiting'), waitMs + 2000)),
+      ])
+      expect(outcome).toEqual({ ok: false, status: 504, error: 'slack_target_verify_error' })
+      expect(Date.now() - startedAt).toBeLessThan(waitMs + 1000)
+      // Liveness witness: control-api received the request and sent its headers.
+      expect(received).toBe(1)
+      expect(headersSent).toBe(true)
+    } finally {
+      server.closeAllConnections()
+      await new Promise<void>(resolve => server.close(() => resolve()))
+    }
+  })
+
+  it('a spent wait sends no request and returns the timeout result', async () => {
+    const fetchMock = vi.fn()
+    vi.stubGlobal('fetch', fetchMock)
+
+    await expect(
+      verifySlackTargetSignature(cfg(), { ...request, botIdentity: 'required', waitMs: 0 })
+    ).resolves.toEqual({ ok: false, status: 504, error: 'slack_target_verify_error' })
+    expect(fetchMock).not.toHaveBeenCalled()
+    // Liveness witness: the same request with time left reaches control-api.
+    fetchMock.mockResolvedValue({ ok: true, status: 200, json: async () => successBody })
+    await verifySlackTargetSignature(cfg(), { ...request, botIdentity: 'required' })
+    expect(fetchMock).toHaveBeenCalledOnce()
+  })
+
+  it('forwards control-api refusals unchanged', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue({
+        ok: false,
+        status: 502,
+        json: async () => ({ error: 'slack_auth_test_failed', providerError: 'invalid_auth' }),
+      })
+    )
+
+    await expect(
+      verifySlackTargetSignature(cfg(), { ...request, botIdentity: 'required' })
+    ).resolves.toEqual({
+      ok: false,
+      status: 502,
+      error: 'slack_auth_test_failed',
+    })
+  })
+})
+
+describe('resolveTeamsTarget', () => {
+  const targetId = 'teams:target-one'
+  // The field list of control-api's Teams resolve 200 body.
+  const successBody = {
+    ok: true,
+    hostRef: 'host-teams-one',
+    communicationChannelRef: 'channels/teams-one',
+    providerWorkspaceId: 'tenant-1',
+    appId: 'teams-app-one',
+    appName: 'Teams One',
+    tenantId: 'tenant-1',
+    replyOnlyWhenMentioned: true,
+    channelName: 'teams-one',
+    channelNamespace: 'channels',
+  }
+
+  async function resolveWithBody(
+    body: Record<string, unknown>
+  ): Promise<{ result: unknown; fetchMock: ReturnType<typeof vi.fn> }> {
+    const fetchMock = vi.fn().mockResolvedValue({ ok: true, status: 200, json: async () => body })
+    vi.stubGlobal('fetch', fetchMock)
+    const result = await resolveTeamsTarget(cfg(), { targetId })
+    return { result, fetchMock }
+  }
+
+  it('returns the resolved target', async () => {
+    const { result, fetchMock } = await resolveWithBody(successBody)
+
+    expect(result).toEqual(successBody)
+    expect(fetchMock).toHaveBeenCalledOnce()
+    expect(String(fetchMock.mock.calls[0]![0])).toBe(
+      `http://control-api:8090/api/v1/internal/workflow-approval-reader/teams-targets/${encodeURIComponent(
+        targetId
+      )}/resolve`
+    )
+  })
+
+  it.each(
+    (
+      [
+        ['hostRef', 'control_api_target_incomplete'],
+        ['communicationChannelRef', 'channel_ref_missing'],
+        ['providerWorkspaceId', 'control_api_target_incomplete'],
+      ] as const
+    ).flatMap(([field, error]) =>
+      missingValueCases(successBody, field).map(
+        ([valueName, body]) => [field, valueName, body, error] as const
+      )
+    )
+  )('an answer without a usable %s is refused (%s)', async (_field, _valueName, body, error) => {
+    const { result, fetchMock } = await resolveWithBody(body)
+
+    expect(result).toEqual({ ok: false, status: 502, error })
+    expect(fetchMock).toHaveBeenCalledOnce()
+  })
+
+  it('an answer without the ref and the app id is refused for the ref', async () => {
+    const { result, fetchMock } = await resolveWithBody({
+      ...successBody,
+      communicationChannelRef: '',
+      appId: '',
+    })
+
+    expect(result).toEqual({ ok: false, status: 502, error: 'channel_ref_missing' })
+    expect(fetchMock).toHaveBeenCalledOnce()
+  })
+
+  it('keeps the required fields trimmed', async () => {
+    const { result, fetchMock } = await resolveWithBody({
+      ...successBody,
+      hostRef: ' host-teams-one ',
+      communicationChannelRef: 'channels/teams-one\n',
+      providerWorkspaceId: '  tenant-1',
+    })
+
+    expect(result).toEqual(successBody)
+    expect(fetchMock).toHaveBeenCalledOnce()
+  })
+
+  // An empty app id reaches the server, which refuses it with 409 teams_app_id_missing.
+  it.each(['appId', 'appName', 'tenantId', 'channelName', 'channelNamespace'])(
+    'an answer with an empty %s is accepted, read as sent',
+    async field => {
+      const { result, fetchMock } = await resolveWithBody({ ...successBody, [field]: '' })
+
+      expect(result).toEqual({ ...successBody, [field]: '' })
+      expect(fetchMock).toHaveBeenCalledOnce()
+    }
+  )
 })
 
 describe('sendTeamsTargetMessage', () => {

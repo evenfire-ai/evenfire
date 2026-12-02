@@ -122,12 +122,9 @@ export interface CommunicationChannelCRD {
 /** Optional flags for polling / draining messages from an adapter. */
 export interface FetchMessagesOptions {
   replyOnlyWhenMentioned?: boolean
-  providerWorkspaceId?: string
   telegramChatType?: TelegramProviderChatType
   allowUnlistedSender?: boolean
   providerTarget?: ProviderTargetIdentity
-  scanSlackConversations?: boolean
-  slackVerificationOnly?: boolean
 }
 
 export interface ProviderTargetIdentity {
@@ -161,6 +158,12 @@ export interface Message {
   threadId?: string
   providerIdentity?: ProviderIdentity
   rawData?: Record<string, unknown>
+  /**
+   * Slack only: whether the event text mentioned the bot of the receiving
+   * CommunicationChannel, as reported by the approval reader's hand-off. Kept
+   * off providerIdentity, which is forwarded verbatim to mcp-host.
+   */
+  mentionedTargetBot?: boolean
 }
 
 export interface TelegramInlineKeyboardButton {
@@ -227,6 +230,8 @@ export interface SendMessageOptions {
   parseMode?: 'telegram-html'
   telegramInlineKeyboard?: TelegramInlineKeyboardButton[][]
   slackBlocks?: SlackBlock[]
+  /** Task id stamped on Slack API error logs. */
+  runId?: string
   teamsActions?: Array<{
     title: string
     value: string

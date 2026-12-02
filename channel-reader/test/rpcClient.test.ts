@@ -192,7 +192,7 @@ describe('RPCClient - sendMessage()', () => {
     expect(result.error?.message).toContain('ECONNREFUSED')
   })
 
-  it('a 429 answer is a generic failure', async () => {
+  it('a 429 answer maps to a retryable HOST_HTTP_429', async () => {
     mockFetch.mockReturnValueOnce(
       Promise.resolve({
         ok: false,
@@ -210,10 +210,84 @@ describe('RPCClient - sendMessage()', () => {
     expect(mockFetch).toHaveBeenCalledOnce()
     expect(mockFetch.mock.calls[0]?.[0]).toBe('http://mcp-host:8080/v1/runtime/messages')
     expect(result.success).toBe(false)
-    expect(result.error?.code).toBe('LLM_API_CALL_FAILED')
+    // PR01 X8: a non-ok answer no longer throws into LLM_API_CALL_FAILED.
+    expect(result.error?.code).toBe('HOST_HTTP_429')
+    expect(result.error?.retryable).toBe(true)
     expect(result.error?.message).toBe('HTTP 429: Too Many Requests')
     expect(result.error).not.toHaveProperty('retryAfterSeconds')
     expect(result.error?.code).not.toBe('RUNTIME_SERVICE_ADMISSION_LIMITED')
+  })
+
+  it.each([
+    [429, true],
+    [502, true],
+    [503, true],
+    [504, true],
+    [400, false],
+    [401, false],
+    [404, false],
+    [500, false],
+  ])('a %i answer maps to HOST_HTTP_<status> with retryable %s', async (status, retryable) => {
+    mockFetch.mockReturnValueOnce(mockErrorResponse(status))
+
+    const client = new RPCClient('http://mcp-host:8080')
+    const result = await client.sendMessage(makeMessage(), { async: true })
+
+    expect(mockFetch).toHaveBeenCalledOnce()
+    expect(mockFetch.mock.calls[0]?.[0]).toBe('http://mcp-host:8080/v1/runtime/messages?async=true')
+    expect(result).toEqual({
+      success: false,
+      error: {
+        code: `HOST_HTTP_${status}`,
+        message: `HTTP ${status}: Error ${status}`,
+        retryable,
+        provider: 'unknown',
+      },
+    })
+  })
+
+  it('an async create times out at 15 s as retryable', async () => {
+    const controller = new AbortController()
+    const timeout = vi.spyOn(AbortSignal, 'timeout').mockReturnValue(controller.signal)
+    let received = false
+    mockFetch.mockImplementationOnce(
+      (_url: string, init: RequestInit) =>
+        new Promise((_resolve, reject) => {
+          received = true
+          // The fake mcp-host never answers; only the abort signal ends the wait.
+          init.signal?.addEventListener('abort', () => reject(init.signal?.reason))
+        })
+    )
+
+    const client = new RPCClient('http://mcp-host:8080')
+    const pending = client.sendMessage(makeMessage(), { async: true })
+    await vi.waitFor(() => expect(received).toBe(true))
+    expect(timeout).toHaveBeenCalledWith(15_000)
+    expect(mockFetch.mock.calls[0]?.[1]?.signal).toBe(controller.signal)
+    controller.abort(new DOMException('The operation was aborted due to timeout', 'TimeoutError'))
+
+    const result = await pending
+    expect(controller.signal.aborted).toBe(true)
+    expect(result.success).toBe(false)
+    expect(result.error?.code).toBe('LLM_API_CALL_FAILED')
+    expect(result.error?.retryable).toBe(true)
+    timeout.mockRestore()
+  })
+
+  it('a synchronous create gets no timeout', async () => {
+    mockFetch.mockReturnValueOnce(
+      mockOkResponse({ success: true, status: 'completed', model: 'gpt-4' })
+    )
+    const timeout = vi.spyOn(AbortSignal, 'timeout')
+
+    const client = new RPCClient('http://mcp-host:8080')
+    const result = await client.sendMessage(makeMessage())
+
+    expect(result.success).toBe(true)
+    expect(mockFetch).toHaveBeenCalledOnce()
+    expect(mockFetch.mock.calls[0]?.[1]).not.toHaveProperty('signal')
+    expect(timeout).not.toHaveBeenCalled()
+    timeout.mockRestore()
   })
 })
 

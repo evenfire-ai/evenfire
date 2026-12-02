@@ -1,4 +1,5 @@
 import http from 'node:http'
+import { logCaughtError } from './safeLog'
 import type { ProviderTargetIdentity } from './types'
 
 const MAX_HANDOFF_BODY_BYTES = 256 * 1024
@@ -14,6 +15,8 @@ export type SlackMessageHandoff = {
   providerMessageTs: string
   responseThreadTs?: string | null
   providerTarget: ProviderTargetIdentity
+  /** True only when the event text contains the receiving bot's own mention. */
+  mentionedTargetBot: boolean
   rawData?: Record<string, unknown>
 }
 
@@ -186,7 +189,7 @@ export function createChannelReaderHandoffServer(
         writeJson(res, 400, { error: 'invalid_json' })
         return
       }
-      console.error('[Handoff] Unhandled error:', err instanceof Error ? err.message : err)
+      logCaughtError('error', 'handoff_failed', err)
       writeJson(res, 500, { error: 'internal_error' })
     }
   })

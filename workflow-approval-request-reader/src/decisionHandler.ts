@@ -79,7 +79,14 @@ export type ReaderTeamsFileConsentCommand = {
 }
 
 export type SlackMessageNormalizeOptions = {
+  /** The receiving target's bot user id: only its own mention is ever removed. */
+  botUserId: string
   stripLeadingMention?: boolean
+}
+
+export type SlackEnrollmentNormalizeOptions = {
+  /** The receiving target's bot user id: only its own mention may lead a verify command. */
+  botUserId: string
 }
 
 const APPROVAL_COMMAND_RE =
@@ -282,11 +289,29 @@ function teamsMessageIdentity(payload: unknown): {
   }
 }
 
+/** One forwarded message inside a Slack message: an attachment with `is_share: true`. */
+type SlackSharedMessage = { authorName: string; authorId: string; text: string }
+
+/** The shared messages a Slack event carries, in attachment order. */
+function slackSharedMessages(event: Record<string, unknown>): SlackSharedMessage[] {
+  const attachments = Array.isArray(event.attachments) ? event.attachments : []
+  return attachments
+    .map(asRecord)
+    .filter(attachment => attachment.is_share === true)
+    .map(attachment => ({
+      authorName: asString(attachment.author_name),
+      authorId: asString(attachment.author_id),
+      text: asString(attachment.text),
+    }))
+}
+
 function slackMessageIdentity(payload: unknown): {
   teamId: string
   userId: string
   channelId: string
+  /** The top-level text: the comment of a forward, empty when none was typed. */
   text: string
+  shares: SlackSharedMessage[]
   eventId: string
   threadTs?: string | null
   ts: string
@@ -296,7 +321,7 @@ function slackMessageIdentity(payload: unknown): {
   const event = slackEvent(payload)
   const eventType = asString(event.type)
   if (eventType !== 'message' && eventType !== 'app_mention') return null
-  if (asString(event.subtype) || asString(event.bot_id)) return null
+  if (asString(event.subtype) || asString(event.bot_id) || event.bot_profile) return null
 
   const teamId = asString(body.team_id) || asString(event.team)
   const userId = asString(event.user)
@@ -304,16 +329,29 @@ function slackMessageIdentity(payload: unknown): {
   const text = asString(event.text)
   const ts = asString(event.ts)
   const eventId = asString(event.client_msg_id) || ts || asString(body.event_id)
-  if (!teamId || !userId || !channelId || !text || !eventId) return null
+  // A forward without a comment has an empty top-level text; its content is the share.
+  const shares = slackSharedMessages(event)
+  if (!teamId || !userId || !channelId || (!text && shares.length === 0) || !eventId || !ts) {
+    return null
+  }
   return {
     teamId,
     userId,
     channelId,
     text,
+    shares,
     eventId,
     ts,
     threadTs: asString(event.thread_ts) || null,
   }
+}
+
+/**
+ * True when the payload is a Slack message the reader matches against the target
+ * bot's mentions: the only payloads for which control-api must read the bot's user id.
+ */
+export function slackEventReadsBotUserId(payload: unknown): boolean {
+  return slackMessageIdentity(payload) !== null
 }
 
 function slackDownloadActionIdentity(payload: unknown): ReaderMessageCommand | null {
@@ -395,18 +433,32 @@ function slackToolApprovalActionIdentity(payload: unknown): ReaderMessageCommand
   }
 }
 
-function stripLeadingSlackMention(text: string): string {
-  return text.replace(/^<@[A-Z0-9]+>\s*/i, '').trim()
+/** Removes a leading mention of the target's own bot; any other leading mention stays. */
+function stripLeadingSlackMention(text: string, botUserId: string): string {
+  const ownMention = `<@${botUserId}>`
+  return text.startsWith(ownMention) ? text.slice(ownMention.length).trim() : text.trim()
 }
 
+/**
+ * The content handed off for a Slack message: the comment (the top-level text), then a
+ * blank line and one block per forwarded message, in order, separated by blank lines.
+ * Without a comment the content is the blocks alone.
+ */
 function slackMessageContent(
   payload: unknown,
   text: string,
-  options: SlackMessageNormalizeOptions = {}
+  shares: SlackSharedMessage[],
+  options: SlackMessageNormalizeOptions
 ): string {
-  return asString(slackEvent(payload).type) === 'app_mention' || options.stripLeadingMention
-    ? stripLeadingSlackMention(text)
-    : text.trim()
+  const comment =
+    asString(slackEvent(payload).type) === 'app_mention' || options.stripLeadingMention
+      ? stripLeadingSlackMention(text, options.botUserId)
+      : text.trim()
+  if (shares.length === 0) return comment
+  const forwarded = shares
+    .map(share => `Forwarded message from ${share.authorName} (${share.authorId}):\n${share.text}`)
+    .join('\n\n')
+  return comment ? `${comment}\n\n${forwarded}` : forwarded
 }
 
 function parseApprovalCommand(value: unknown): {
@@ -565,22 +617,39 @@ export function normalizeTelegramEnrollment(payload: unknown): ReaderEnrollmentC
   }
 }
 
-export function normalizeSlackEnrollment(payload: unknown): ReaderEnrollmentCommand | null {
-  const body = asRecord(payload)
+/**
+ * A `verify <code>` command in a Slack message (a payload with message identity,
+ * see `slackEventReadsBotUserId`). Null for every other payload.
+ */
+export function normalizeSlackEventEnrollment(
+  payload: unknown,
+  options: SlackEnrollmentNormalizeOptions
+): ReaderEnrollmentCommand | null {
   const message = slackMessageIdentity(payload)
-  if (message) {
-    const match = message.text.match(/^(?:<@[A-Z0-9]+>\s*)?\/?verify\s+(\d{6})$/i)
-    if (!match) return null
-    return {
-      medium: 'slack',
-      nonce: match[1],
-      providerUserId: message.userId,
-      providerWorkspaceId: message.teamId,
-      providerChannelId: message.channelId,
-      providerEventId: `slack:${message.teamId}:${message.channelId}:${message.eventId}`,
-    }
+  if (!message) return null
+  // A verify command may start with the target's own mention, never another one's.
+  const ownMention = `<@${options.botUserId}>`
+  const command = message.text.startsWith(ownMention)
+    ? message.text.slice(ownMention.length).trimStart()
+    : message.text
+  const match = command.match(/^\/?verify\s+(\d{6})$/i)
+  if (!match) return null
+  return {
+    medium: 'slack',
+    nonce: match[1],
+    providerUserId: message.userId,
+    providerWorkspaceId: message.teamId,
+    providerChannelId: message.channelId,
+    providerEventId: `slack:${message.teamId}:${message.channelId}:${message.eventId}`,
   }
+}
 
+/**
+ * A click on a `workflow_approval_link:<code>` action. It reads no mention, so it needs
+ * no bot user id. The server calls it only for payloads without message identity.
+ */
+export function normalizeSlackActionEnrollment(payload: unknown): ReaderEnrollmentCommand | null {
+  const body = asRecord(payload)
   const actions = Array.isArray(body.actions) ? body.actions : []
   const action = asRecord(actions[0])
   const raw = asString(action.value ?? action.action_id)
@@ -633,19 +702,28 @@ export function normalizeSlackUrlVerification(payload: unknown): string | null {
   return asString(body.challenge) || null
 }
 
-export function normalizeSlackMessage(
-  payload: unknown,
-  options: SlackMessageNormalizeOptions = {}
-): ReaderMessageCommand | null {
+/**
+ * A tool approval or download click (`block_actions`). It reads no mention, so it
+ * needs no bot user id.
+ */
+export function normalizeSlackActionMessage(payload: unknown): ReaderMessageCommand | null {
   const toolApprovalAction = slackToolApprovalActionIdentity(payload)
   if (toolApprovalAction) return toolApprovalAction
-  const downloadAction = slackDownloadActionIdentity(payload)
-  if (downloadAction) return downloadAction
+  return slackDownloadActionIdentity(payload)
+}
 
+/**
+ * A Slack message (a payload with message identity, see `slackEventReadsBotUserId`)
+ * that is not a `verify <code>` command. Null for every other payload.
+ */
+export function normalizeSlackEventMessage(
+  payload: unknown,
+  options: SlackMessageNormalizeOptions
+): ReaderMessageCommand | null {
   const message = slackMessageIdentity(payload)
   if (!message) return null
   if (/^(?:<@[A-Z0-9]+>\s*)?\/?verify\s+\d{6}$/i.test(message.text)) return null
-  const content = slackMessageContent(payload, message.text, options)
+  const content = slackMessageContent(payload, message.text, message.shares, options)
   if (!content) return null
   return {
     medium: 'slack',
@@ -774,7 +852,7 @@ export function normalizeProviderEnrollment(
     case 'telegram':
       return normalizeTelegramEnrollment(payload)
     case 'slack':
-      return normalizeSlackEnrollment(payload)
+      throw new Error('Slack payloads are normalized by the event and action functions')
     case 'teams':
       return normalizeTeamsEnrollment(payload)
     default:
@@ -800,12 +878,11 @@ export function normalizeProviderDecision(
 
 export function normalizeProviderMessage(
   medium: string,
-  payload: unknown,
-  options: SlackMessageNormalizeOptions = {}
+  payload: unknown
 ): ReaderMessageCommand | null {
   switch (medium.toLowerCase()) {
     case 'slack':
-      return normalizeSlackMessage(payload, options)
+      throw new Error('Slack payloads are normalized by the event and action functions')
     case 'teams':
       return normalizeTeamsMessage(payload)
     default:
