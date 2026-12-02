@@ -647,6 +647,7 @@ target="$(awk '/^minikube-t2-slack-bot-identity:/ { on = 1 } on && /^$/ { exit }
 for fragment in \
   'bash scripts/tests/test-slack-bot-identity-lane.sh' \
   'node --test scripts/tests/slack-bot-identity-lane.test.mjs' \
+  'bash scripts/tests/test-bounded-wait.sh' \
   "T2_HEALTHCHECK_COMMAND='KUBECONTEXT=\"\$\$T2_CONTEXT\" MINIKUBE_PROFILE=\"\$\$T2_PROFILE\" bash scripts/e2e/e2e-slack-bot-identity.sh'" \
   'T2_HEALTHCHECK_TIMEOUT_SECONDS=900 T2_HEALTHCHECK_KILL_GRACE_SECONDS=300' \
   '$(MAKE) minikube-t2'; do
@@ -656,6 +657,29 @@ for fragment in \
     fail "Makefile target lacks: $fragment"
   fi
 done
+
+# The lane's waits run through bounded_wait, whose edges
+# scripts/tests/test-bounded-wait.sh checks. No stub case reaches the log wait,
+# so these text pins are what ties the lane to its arguments.
+# shellcheck disable=SC2016 # Match literal lane source.
+for wiring in \
+  'source line|source "$SCRIPT_DIR/_lib/bounded-wait.sh"' \
+  'settle wait call line|bounded_wait before-pass "$HANDOFF_READY_SECONDS" 5 0 settle_pass' \
+  'log wait call line|bounded_wait after-pass "$LOG_WAIT_SECONDS" 5 "$LOG_SETTLE_SECONDS" log_window_pass'; do
+  what="${wiring%%|*}"
+  line="${wiring#*|}"
+  if [ "$(grep -Fxc -- "$line" "$LANE" || true)" -eq 1 ]; then
+    pass "the lane's $what is: $line"
+  else
+    fail "the lane's $what is not, exactly once: $line"
+  fi
+done
+calls="$(grep -v '^[[:space:]]*#' "$LANE" | grep -c 'bounded_wait ' || true)"
+if [ "$calls" -eq 2 ]; then
+  pass 'the lane has exactly two bounded_wait lines outside comments'
+else
+  fail "the lane has $calls bounded_wait lines outside comments, expected 2"
+fi
 
 total=$((passed + failed))
 finished=1

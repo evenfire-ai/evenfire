@@ -883,6 +883,7 @@ minikube-t2-hcc-stateless-cache-containment: ## Opt-in branch-owned T2 cache-con
 minikube-t2-slack-bot-identity: ## Run canonical T2 with the Slack bot identity lane as its health command (fake Slack provider, two bots on one Host)
 	@bash scripts/tests/test-slack-bot-identity-lane.sh
 	@node --test scripts/tests/slack-bot-identity-lane.test.mjs
+	@bash scripts/tests/test-bounded-wait.sh
 	@context='$(CONTROL_API_REAL_PG_CONTEXT)'; \
 		[ -n "$$context" ] || { echo 'Set CONTROL_API_REAL_PG_CONTEXT to the verified branch-owned context' >&2; exit 1; }; \
 		[ "$(MINIKUBE_PROFILE)" = "$$context" ] || { echo 'MINIKUBE_PROFILE and CONTROL_API_REAL_PG_CONTEXT must select the same branch-owned profile/context' >&2; exit 1; }; \
