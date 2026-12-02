@@ -739,10 +739,10 @@ Roll the images in this order:
 
 Out of order, file messages degrade only during the window. With a new
 workflow-approval-request-reader and an old channel-reader, Slack and Teams file
-messages get the "attachments are temporarily unavailable" notice, and Slack can
-post it more than once for one message. With a new channel-reader and an old
-mcp-host, a message whose files all fail before upload loses the per-file
-failure notice. Text-only messages are unaffected by the image order.
+messages get the "attachments are temporarily unavailable" notice. With a new
+channel-reader and an old mcp-host, a message whose files all fail before
+upload loses the per-file failure notice. Text-only messages are unaffected by
+the image order.
 
 A Slack app built by hand that lacks the `message.channels` and `message.groups`
 bot event subscriptions, or the `channels:history` and `groups:history` bot
