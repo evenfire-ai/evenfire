@@ -2300,9 +2300,11 @@ async function applyWorkflowApprovalMediumChannelRef(db: DbClient): Promise<void
 // Preferred delivery instance: a single verified medium account a user picks to
 // receive non-conversational deliveries (push notifications + approvals that did
 // not originate from a chat). NULL = automatic default (most-recently-verified).
-// ON DELETE SET NULL covers a physical row delete; the soft-disable path clears
-// it explicitly in disableVerifiedMediumAccount so a disabled preferred account
-// degrades to the default instead of silently blocking delivery.
+// ON DELETE SET NULL covers a physical row delete; the two disconnect writers
+// clear it, together with the preferred medium, on a soft disable. A preferred
+// account that is disabled or owned by another user routes to the most recently
+// verified active account (PREFERENCE_ROUTING_SQL in
+// notificationDeliveryQueueService.ts), so it never blocks delivery.
 async function applyUserNotificationPreferencesPreferredAccount(db: DbClient): Promise<void> {
   // Self-contained: user_notification_preferences was added to the BASELINE
   // schema, so clusters that ran 0001 before that table existed (e.g. example-dev)
