@@ -886,7 +886,14 @@ export function normalizeSlackMessage(
 
   const message = slackMessageIdentity(payload)
   if (!message) return null
-  if (message.eventType === 'app_mention') return null
+  if (message.eventType === 'app_mention') {
+    // Slack sends a new post that mentions the app twice, as `message` and as
+    // `app_mention`; the `message` copy is the one that produces the message. An edit
+    // that adds a mention has no `message` copy that is admitted (it arrives as
+    // `message_changed`), so only an `app_mention` that carries `edited` goes on.
+    const edited = slackEvent(payload).edited
+    if (!edited || typeof edited !== 'object' || Array.isArray(edited)) return null
+  }
   if (message.text && /^(?:<@[A-Z0-9]+>\s*)?\/?verify\s+\d{6}$/i.test(message.text)) return null
   const content = slackMessageContent(payload, message.text, options)
   if (!content && message.attachments.length === 0) return null

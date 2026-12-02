@@ -345,10 +345,9 @@ afterEach(() => {
   vi.restoreAllMocks()
 })
 
-async function withServer(
-  replyOnlyWhenMentioned: boolean,
-  run: (ctx: { server: http.Server; received: CapturedHandoff[] }) => Promise<void>
-): Promise<void> {
+// The target is resolved on every webhook request, so a case can switch the mode
+// between two posts on the same server.
+function setTargetMode(replyOnlyWhenMentioned: boolean): void {
   verifySlackTargetSignature.mockResolvedValue({
     ok: true,
     hostRef: 'test-host',
@@ -359,6 +358,13 @@ async function withServer(
     channelName: 'slack-cc',
     channelNamespace: 'channels',
   })
+}
+
+async function withServer(
+  replyOnlyWhenMentioned: boolean,
+  run: (ctx: { server: http.Server; received: CapturedHandoff[] }) => Promise<void>
+): Promise<void> {
+  setTargetMode(replyOnlyWhenMentioned)
   const handoff = await startHandoffReceiver()
   const mcpHost = await startHandoffReceiver()
   const server = createServer(makeConfig(handoff.urlTemplate, mcpHost.urlTemplate))
@@ -822,5 +828,62 @@ it('the handoff body for a file message with a stripped mention equals the contr
     expect(fileBody.attachments).toHaveLength(2)
     expect('slackEventType' in fileBody).toBe(false)
     expect('slackEventType' in plainBody).toBe(false)
+  })
+})
+
+it('an edited app_mention is admitted in a mention-gated channel', async () => {
+  // Shape of a recorded edit that added a mention: an app_mention that carries
+  // `edited`, with the original post's ts and client_msg_id.
+  const ids = nextIds()
+  const edited = slackEnvelope({
+    shape: 'app_mention',
+    channel: 'C123',
+    text: `<@${BOT}> please summarize`,
+    ids,
+    edited: true,
+  })
+  const editedEvent = edited.event as Record<string, unknown>
+  const { edited: _removed, ...eventWithoutEdited } = editedEvent
+  const notEdited = { ...edited, event_id: nextIds().eventId, event: eventWithoutEdited }
+  const mentionOnlyIds = nextIds()
+  const mentionOnly = slackEnvelope({
+    shape: 'app_mention',
+    channel: 'C123',
+    text: `<@${BOT}>`,
+    ids: mentionOnlyIds,
+    edited: true,
+  })
+
+  await withServer(M1, async ({ server, received }) => {
+    setTargetMode(M0)
+    expect(await postSlack(server, edited)).toEqual({
+      status: 200,
+      body: { ok: true, ignored: true },
+    })
+
+    setTargetMode(M1)
+    expect(await postSlack(server, notEdited)).toEqual({
+      status: 200,
+      body: { ok: true, ignored: true },
+    })
+    expect(await postSlack(server, mentionOnly)).toEqual({
+      status: 200,
+      body: { ok: true, ignored: true },
+    })
+    expect(await postSlack(server, edited)).toEqual({ status: 200, body: { ok: true } })
+
+    await waitForCount(received, 1)
+    expect(received).toHaveLength(1)
+    const body = received[0]!.body
+    expect(body).toMatchObject({
+      kind: 'slack.message',
+      content: 'please summarize',
+      providerChannelId: 'C123',
+      providerMessageTs: ids.ts,
+      providerEventId: `slack:T123:C123:${ids.clientMsgId}`,
+      slackEventKind: 'event_callback',
+    })
+    expect('slackEventType' in body).toBe(false)
+    expect(received.some(item => item.body.providerMessageTs === mentionOnlyIds.ts)).toBe(false)
   })
 })
