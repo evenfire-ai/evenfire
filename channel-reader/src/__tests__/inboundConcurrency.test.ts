@@ -328,7 +328,6 @@ describe('ChannelReader inbound concurrency, auth ordering, retries & revocation
       providerEventId: 'slack:T1:C1:Ev2',
       providerMessageTs: '2',
       slackEventKind: 'event_callback',
-      rawData: { eventType: 'message' },
       providerTarget: PROVIDER_TARGET,
     }
 
