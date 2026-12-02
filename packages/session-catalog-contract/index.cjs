@@ -363,8 +363,19 @@ function parseIngestBatch(raw) {
 
 // ─── ingest responses ──────────────────────────────────────────────────────
 
-function isEventIndex(value) {
-  return isIntInRange(value, 0, MAX_INGEST_EVENTS - 1)
+// The index points into an ingest batch (up to MAX_INGEST_EVENTS events) or a
+// rebuild page (up to MAX_REBUILD_ROWS rows). The bound comes from the context
+// so the ingest parser stays as strict as its batch.
+const EVENT_INDEX_BOUNDS = [MAX_INGEST_EVENTS, MAX_REBUILD_ROWS]
+
+function indexBound(options) {
+  const maxItems = options?.maxItems ?? MAX_INGEST_EVENTS
+  invariant(EVENT_INDEX_BOUNDS.includes(maxItems), 'maxItems must be MAX_INGEST_EVENTS or MAX_REBUILD_ROWS')
+  return maxItems
+}
+
+function isEventIndex(value, maxItems = MAX_INGEST_EVENTS) {
+  return isIntInRange(value, 0, maxItems - 1)
 }
 
 function isEpochSeqNumber(value) {
@@ -393,10 +404,11 @@ function parseIngestResponse(raw) {
 }
 
 // `reason` is always one of this module's fixed codes, never user data, so it is safe to echo.
-function buildInvalidBatchError({ eventIndex, reason } = {}) {
+function buildInvalidBatchError({ eventIndex, reason } = {}, options) {
+  const maxItems = indexBound(options)
   const out = { error: 'invalid_catalog_batch' }
   if (eventIndex !== undefined) {
-    invariant(isEventIndex(eventIndex), 'eventIndex')
+    invariant(isEventIndex(eventIndex, maxItems), 'eventIndex')
     out.eventIndex = eventIndex
   }
   if (reason !== undefined) {
@@ -406,11 +418,12 @@ function buildInvalidBatchError({ eventIndex, reason } = {}) {
   return out
 }
 
-function parseInvalidBatchError(raw) {
+function parseInvalidBatchError(raw, options) {
+  const maxItems = indexBound(options)
   if (!isPlainObject(raw) || raw.error !== 'invalid_catalog_batch') return fail('not_invalid_catalog_batch')
   const out = { ok: true, error: 'invalid_catalog_batch' }
   if (raw.eventIndex !== undefined) {
-    if (!isEventIndex(raw.eventIndex)) return fail('invalid_event_index')
+    if (!isEventIndex(raw.eventIndex, maxItems)) return fail('invalid_event_index')
     out.eventIndex = raw.eventIndex
   }
   if (raw.reason !== undefined) {
@@ -420,14 +433,15 @@ function parseInvalidBatchError(raw) {
   return out
 }
 
-function buildBindingMismatchError(eventIndex) {
-  invariant(isEventIndex(eventIndex), 'eventIndex')
+function buildBindingMismatchError(eventIndex, options) {
+  invariant(isEventIndex(eventIndex, indexBound(options)), 'eventIndex')
   return { error: 'host_binding_mismatch', eventIndex }
 }
 
-function parseBindingMismatchError(raw) {
+function parseBindingMismatchError(raw, options) {
+  const maxItems = indexBound(options)
   if (!isPlainObject(raw) || raw.error !== 'host_binding_mismatch') return fail('not_host_binding_mismatch')
-  if (!isEventIndex(raw.eventIndex)) return fail('invalid_event_index')
+  if (!isEventIndex(raw.eventIndex, maxItems)) return fail('invalid_event_index')
   return { ok: true, error: 'host_binding_mismatch', eventIndex: raw.eventIndex }
 }
 

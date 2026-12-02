@@ -423,6 +423,38 @@ test('ingest responses build -> parse round trip', () => {
   assert.equal(c.parseBindingMismatchError(stale).ok, false)
 })
 
+test('eventIndex is bounded by its context: ingest batch by default, rebuild page on request', () => {
+  const page = { maxItems: c.MAX_REBUILD_ROWS }
+  const last = c.MAX_REBUILD_ROWS - 1
+
+  // Default (ingest): unchanged, 0..MAX_INGEST_EVENTS-1 both ways.
+  assert.throws(() => c.buildInvalidBatchError({ eventIndex: c.MAX_INGEST_EVENTS }), TypeError)
+  assert.throws(() => c.buildBindingMismatchError(c.MAX_INGEST_EVENTS), TypeError)
+  const rowError = { error: 'invalid_catalog_batch', eventIndex: 120 }
+  const rowBinding = { error: 'host_binding_mismatch', eventIndex: 120 }
+  assert.equal(c.parseInvalidBatchError(rowError).ok, false)
+  assert.equal(c.parseBindingMismatchError(rowBinding).ok, false)
+
+  // Rebuild page: 0..MAX_REBUILD_ROWS-1 both ways.
+  const invalid = c.buildInvalidBatchError({ eventIndex: last, reason: 'invalid_title' }, page)
+  assert.deepEqual(c.parseInvalidBatchError(JSON.parse(JSON.stringify(invalid)), page), {
+    ok: true,
+    error: 'invalid_catalog_batch',
+    eventIndex: last,
+    reason: 'invalid_title',
+  })
+  const binding = c.buildBindingMismatchError(last, page)
+  assert.deepEqual(c.parseBindingMismatchError(binding, page), { ok: true, ...binding })
+  assert.throws(() => c.buildInvalidBatchError({ eventIndex: c.MAX_REBUILD_ROWS }, page), TypeError)
+  assert.throws(() => c.buildBindingMismatchError(c.MAX_REBUILD_ROWS, page), TypeError)
+  assert.equal(c.parseInvalidBatchError({ ...rowError, eventIndex: c.MAX_REBUILD_ROWS }, page).ok, false)
+  assert.equal(c.parseBindingMismatchError({ ...rowBinding, eventIndex: c.MAX_REBUILD_ROWS }, page).ok, false)
+
+  // Any other bound is a programming error, not a third context.
+  assert.throws(() => c.buildBindingMismatchError(0, { maxItems: 1000 }), TypeError)
+  assert.throws(() => c.parseInvalidBatchError(rowError, { maxItems: 1000 }), TypeError)
+})
+
 test('a parsed batch error from the route builder matches the parser reason', () => {
   const result = c.parseIngestBatch(batch([withFields(upsert({}, 1), { title: '' })]))
   const body = c.buildInvalidBatchError({ eventIndex: result.eventIndex, reason: result.reason })
