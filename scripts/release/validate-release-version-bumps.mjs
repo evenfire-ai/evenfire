@@ -1,12 +1,17 @@
 #!/usr/bin/env node
 import { execFileSync } from 'node:child_process'
+import { posix } from 'node:path'
 
 const previousRef = argValue('--previous')
 const currentRef = argValue('--current') || 'HEAD'
 const allServices = process.argv.includes('--all-services')
 
-const JWT_KEY_POLICY = 'packages/jwt-key-policy/'
-const DESKTOP_APP_LINKS = 'packages/desktop-app-links/'
+// Prebuilt runtime packages that reach a service's image through a `file:` dependency. A change to
+// one counts for every service whose package.json declares it, read the way the pre-commit hook
+// reads it (SHARED_RUNTIME_PACKAGE_ROOTS in scripts/precommit/bump-staged-package-versions.mjs),
+// so the two cannot ask for different bumps. A hand-written consumer list here would go stale the
+// moment another branch adds the dependency, and a clean merge of that branch runs no hook.
+const SHARED_RUNTIME_PACKAGES = ['packages/jwt-key-policy', 'packages/desktop-app-links']
 const RELEASE_MANIFEST = 'external-rest-api/src/releaseManifest.ts'
 
 // Test code and Markdown under a service. A running service loads neither, so a change to them
@@ -33,27 +38,22 @@ const DEV_ONLY_ROOT_FILE = /^(Makefile|makefile|vitest\.config\.[^/]+|\.env\.exa
 // imports: that test and test-jwt-policy-version-consumers.sh run a copy of it in a fixture.
 const SERVICES = [
   { root: 'channel-reader' },
-  { root: 'control-api', sharedPrefixes: [JWT_KEY_POLICY], devDirectories: ['scripts/'] },
+  { root: 'control-api', devDirectories: ['scripts/'] },
   { root: 'control-ui' },
-  {
-    root: 'external-rest-api',
-    sharedPrefixes: [JWT_KEY_POLICY, DESKTOP_APP_LINKS],
-    inReleaseManifest: true,
-  },
+  { root: 'external-rest-api', inReleaseManifest: true },
   { root: 'host-context-controller' },
   { root: 'mcp-host', devDirectories: ['scripts/'] },
   { root: 'mcp-proxy' },
   { root: 'mcp-servers/doc-generator' },
   { root: 'mcp-servers/web-search' },
-  { root: 'profile-ui', sharedPrefixes: [DESKTOP_APP_LINKS] },
-  { root: 'rpc-proxy', sharedPrefixes: [JWT_KEY_POLICY], inReleaseManifest: true },
+  { root: 'profile-ui' },
+  { root: 'rpc-proxy', inReleaseManifest: true },
   { root: 'stdio-bridge' },
   { root: 'workflow-recipes', devDirectories: ['scripts/'] },
-].map(({ root, sharedPrefixes = [], devDirectories = [], inReleaseManifest = false }) => ({
+].map(({ root, devDirectories = [], inReleaseManifest = false }) => ({
   name: root,
   inReleaseManifest,
   packagePath: `${root}/package.json`,
-  codePrefixes: [`${root}/`, ...sharedPrefixes],
   ignoredFiles: [RELEASE_MANIFEST],
   ignoredPrefixes: [...TEST_DIRECTORIES, ...devDirectories].map(
     directory => `${root}/${directory}`
@@ -83,6 +83,31 @@ function packageVersionAt(ref, filePath) {
   return String(JSON.parse(raw).version || '')
 }
 
+function packageJsonAt(ref, filePath) {
+  if (!existsAt(ref, filePath)) return null
+  try {
+    return JSON.parse(git(['show', `${ref}:${filePath}`]))
+  } catch {
+    return null
+  }
+}
+
+// The shared packages the service declares on either side of the diff: adding or dropping the
+// dependency edits package.json, so either side is enough, and both keep the answer the same
+// whichever way the diff runs.
+function sharedPrefixesOf(project) {
+  const declared = new Set()
+  for (const ref of [previousRef, currentRef]) {
+    const manifest = packageJsonAt(ref, project.packagePath)
+    for (const spec of Object.values(manifest?.dependencies ?? {})) {
+      if (typeof spec !== 'string' || !spec.startsWith('file:')) continue
+      const target = posix.normalize(posix.join(project.name, spec.slice('file:'.length)))
+      if (SHARED_RUNTIME_PACKAGES.includes(target)) declared.add(`${target}/`)
+    }
+  }
+  return [...declared]
+}
+
 function changedFiles() {
   if (!previousRef || /^0+$/.test(previousRef)) return []
   // --no-renames lists both sides, so a file renamed to a test name or moved out of a service
@@ -94,6 +119,7 @@ function changedFiles() {
 }
 
 function codeChanged(project, files) {
+  const codePrefixes = [`${project.name}/`, ...sharedPrefixesOf(project)]
   return files.some(filePath => {
     if (project.ignoredFiles.includes(filePath)) return false
     if (project.ignoredPrefixes.some(prefix => filePath.startsWith(prefix))) return false
@@ -104,7 +130,7 @@ function codeChanged(project, files) {
     ) {
       return false
     }
-    return project.codePrefixes.some(prefix => filePath.startsWith(prefix))
+    return codePrefixes.some(prefix => filePath.startsWith(prefix))
   })
 }
 

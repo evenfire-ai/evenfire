@@ -425,27 +425,48 @@ while read -r root paths; do
 done <<<"$SERVICES"
 
 # The hook bumps every service that declares a shared runtime package, so the check asks for the
-# same bumps. The expected list comes from the real package.json files, as the hook reads it.
-for shared in jwt-key-policy desktop-app-links; do
+# same bumps: both read the declarations from package.json. The fixture services declare exactly
+# what the real ones declare, so a consumer added on any branch is expected here with no edit.
+hook_shared="$(sed -n 's/^const SHARED_RUNTIME_PACKAGE_ROOTS = \[\(.*\)\]$/\1/p' "$REPO_ROOT/scripts/precommit/bump-staged-package-versions.mjs")"
+check_shared="$(sed -n 's/^const SHARED_RUNTIME_PACKAGES = \[\(.*\)\]$/\1/p' "$REPO_ROOT/scripts/release/validate-release-version-bumps.mjs")"
+if [ -n "$hook_shared" ] && [ "$hook_shared" = "$check_shared" ]; then
+  pass
+else
+  fail "the hook's shared runtime packages [$hook_shared] differ from the check's [$check_shared]"
+fi
+shared_packages="$(printf '%s\n' "$hook_shared" | tr -d "' " | tr ',' '\n' | sed 's|^packages/||')"
+for shared in $shared_packages; do
   shared_consumers="$(while read -r root _; do
     node -e '
       const manifest = require(process.argv[1])
-      const declared = Object.values(manifest.dependencies ?? {})
+      const declared = Object.entries(manifest.dependencies ?? {})
       const shared = new RegExp(`^file:(\\.\\./)+packages/${process.argv[3]}$`)
-      if (declared.some(spec => shared.test(spec))) console.log(process.argv[2])
+      const hit = declared.find(([, spec]) => shared.test(spec))
+      if (hit) console.log(`${process.argv[2]} ${hit[0]} ${hit[1]}`)
     ' "$REPO_ROOT/$root/package.json" "$root" "$shared"
   done <<<"$SERVICES")"
+  while read -r root name spec; do
+    [ -n "$root" ] || continue
+    node -e '
+      const fs = require("fs")
+      const [file, name, spec] = process.argv.slice(1)
+      const manifest = JSON.parse(fs.readFileSync(file, "utf8"))
+      manifest.dependencies = { ...(manifest.dependencies ?? {}), [name]: spec }
+      fs.writeFileSync(file, JSON.stringify(manifest) + "\n")
+    ' "$root/package.json" "$name" "$spec"
+  done <<<"$shared_consumers"
   mkdir -p "packages/$shared"
   echo one >"packages/$shared/index.cjs"
-  commit_all "the shared package $shared"
+  commit_all "the shared package $shared and its consumers"
   echo two >"packages/$shared/index.cjs"
   commit_all "change the shared package $shared"
   shared_output="$(node scripts/release/validate-release-version-bumps.mjs --previous HEAD^ --all-services 2>&1 || true)"
   shared_named="$(printf '%s\n' "$shared_output" | sed -n 's/^::error::\(.*\) code changed but .*/\1/p' | LC_ALL=C sort)"
-  if [ -n "$shared_consumers" ] && [ "$shared_named" = "$(printf '%s\n' "$shared_consumers" | LC_ALL=C sort)" ]; then
+  shared_expected="$(printf '%s\n' "$shared_consumers" | awk 'NF { print $1 }' | LC_ALL=C sort)"
+  if [ -n "$shared_expected" ] && [ "$shared_named" = "$shared_expected" ]; then
     pass
   else
-    fail "packages/$shared: the check names [$shared_named], the services declaring it are [$shared_consumers]"
+    fail "packages/$shared: the check names [$shared_named], the services declaring it are [$shared_expected]"
   fi
 done
 
@@ -496,7 +517,8 @@ for root in $default_services; do
   for path in $CROSS_MODE_KINDS; do cross_files="$cross_files $root/$path"; done
   cross_files="$cross_files $root/package.json"
 done
-# A test file under packages/jwt-key-policy/ counts in neither mode; index.cjs counts in both.
+# A test file under packages/jwt-key-policy/ counts in neither mode; index.cjs counts in both for
+# the services that declare the package.
 cross_files="$cross_files packages/jwt-key-policy/index.cjs packages/jwt-key-policy/test/crypto-identity.test.cjs external-rest-api/src/releaseManifest.ts"
 agreed_red=0
 agreed_green=0
@@ -505,9 +527,14 @@ for file in $cross_files; do
   probe=$((probe + 1))
   mkdir -p "$(dirname "$file")"
   case "$file" in
-    */package.json) # A dependency edit at the same version.
-      printf '{ "name": "%s", "version": "0.1.1", "dependencies": { "probe": "%s" } }\n' \
-        "$(basename "$(dirname "$file")")" "$probe" >"$file" ;;
+    */package.json) # A dependency edit at the same version; the shared declarations stay.
+      node -e '
+        const fs = require("fs")
+        const [file, probe] = process.argv.slice(1)
+        const manifest = JSON.parse(fs.readFileSync(file, "utf8"))
+        manifest.dependencies = { ...(manifest.dependencies ?? {}), probe }
+        fs.writeFileSync(file, JSON.stringify(manifest) + "\n")
+      ' "$file" "$probe" ;;
     *) echo "cross $probe" >"$file" ;;
   esac
   commit_all "cross-mode $file"
@@ -585,5 +612,5 @@ else
 fi
 
 printf 'validate-release-version-bumps: %d checks, %d failed\n' "$TESTS_RUN" "$TESTS_FAILED"
-[ "$TESTS_RUN" -eq 321 ] || { echo "FAIL: expected 321 checks, ran $TESTS_RUN" >&2; exit 1; }
+[ "$TESTS_RUN" -eq 322 ] || { echo "FAIL: expected 322 checks, ran $TESTS_RUN" >&2; exit 1; }
 [ "$TESTS_FAILED" -eq 0 ]
