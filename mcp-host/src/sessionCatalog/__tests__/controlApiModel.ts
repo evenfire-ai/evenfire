@@ -3,8 +3,11 @@
  * of the publisher's fetch. The request goes through the contract's real
  * parser and binding check, and every answer is built with the contract's own
  * builders, so the shapes are the ones control-api emits. The state rules
- * mirror the ingest service: epoch follow/adopt/stale, rule R per row, and the
- * "no row" rule (a missing row is written only above the last applied version).
+ * mirror the ingest service: epoch follow/adopt/stale, rule R per row, the
+ * "no row" rule (a missing row is written only above the last applied version)
+ * and the drop of events whose user control-api does not know. The
+ * differential suite in control-api runs this model and the real ingest over
+ * the same requests and compares answers and state.
  */
 import {
   type ParsedCatalogEvent,
@@ -36,6 +39,8 @@ export class ControlApiModel {
   maxKnown = 0
   needsRebuild = false
   readonly rows = new Map<string, ModelRow>()
+  /** Users control-api no longer knows: their events and rows are dropped, never written. */
+  readonly deletedUsers = new Set<string>()
   /** Every processed (epoch, version), in processing order. */
   readonly processed: Array<{ epoch: string; version: number }> = []
   /** An older rollout of the validator would reject these (version skew). */
@@ -82,6 +87,7 @@ export class ControlApiModel {
       const key = ControlApiModel.key(event)
       const row = this.rows.get(key)
       this.processed.push({ epoch: batch.hostEpoch, version: event.version })
+      if (this.deletedUsers.has(event.userId)) continue
       if (!row && event.version <= lastAppliedAtStart) continue
       if (row && row.epoch === batch.hostEpoch && event.version <= row.version) continue
       this.rows.set(key, {

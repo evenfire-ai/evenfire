@@ -65,3 +65,22 @@ export const sessionCatalogRebuildRowsSkippedTotal = getOrCreateCounter({
   help: 'Snapshot rows left out of a rebuild page because they cannot leave the host; the swap removes them.',
   labelNames: ['reason'] as const as Array<'reason'>,
 })
+
+/** A rebuild phase POST answer, or (`phase="run"`) how a run ended. */
+export type RebuildPhaseLabel = 'start' | 'rows' | 'end' | 'run'
+
+/** How one start/rows/end POST was answered. */
+export type RebuildPhaseResult =
+  | 'accepted'
+  | 'retryable'
+  | 'not_active'
+  | 'stale_epoch'
+  | 'unknown_nonce'
+  | 'rejected'
+  | 'unexpected_status'
+
+export const sessionCatalogRebuildTotal = getOrCreateCounter({
+  name: 'evenfire_session_catalog_rebuild_total',
+  help: 'Session catalog rebuild outcomes: each start/rows/end answer by result, and each run by how it ended (phase="run").',
+  labelNames: ['phase', 'result'] as const as Array<'phase' | 'result'>,
+})

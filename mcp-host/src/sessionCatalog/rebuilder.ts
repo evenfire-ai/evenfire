@@ -49,7 +49,12 @@ import type {
 } from '../db/worker/protocol'
 import type { HostLifecycleState } from '../lifecycle/statelessHeartbeat'
 import { logger } from '../logger'
-import { sessionCatalogRebuildRowsSkippedTotal } from './metrics'
+import {
+  type RebuildPhaseLabel,
+  type RebuildPhaseResult,
+  sessionCatalogRebuildRowsSkippedTotal,
+  sessionCatalogRebuildTotal,
+} from './metrics'
 import { catalogRowFromSnapshot } from './outboxEvent'
 import { prepareCatalogWire } from './wire'
 
@@ -138,6 +143,16 @@ class RunStop extends Error {
   constructor(readonly outcome: RebuildRunOutcome) {
     super(outcome)
   }
+}
+
+type PhaseName = Exclude<RebuildPhaseLabel, 'run'>
+
+function countPhase(phase: PhaseName, result: RebuildPhaseResult): void {
+  sessionCatalogRebuildTotal.inc({ phase, result })
+}
+
+function countRun(outcome: RebuildRunOutcome): void {
+  sessionCatalogRebuildTotal.inc({ phase: 'run', result: outcome })
 }
 
 export class SessionCatalogRebuilder {
@@ -346,6 +361,7 @@ export class SessionCatalogRebuilder {
 
   private finishRun(nonce: string, outcome: RebuildRunOutcome): void {
     this.lastOutcome = { nonce, outcome }
+    countRun(outcome)
     if (outcome === 'rejected') this.abortedNonces.add(nonce)
     // A draining host skips every poll until it dies or comes back: not a fault.
     const level =
@@ -554,7 +570,7 @@ export class SessionCatalogRebuilder {
     phase: object | string,
     deadline: number,
     signal: AbortSignal,
-    name: 'start' | 'rows' | 'end',
+    name: PhaseName,
     pageSeq?: number
   ): Promise<Answer> {
     const body = typeof phase === 'string' ? phase : JSON.stringify(phase)
@@ -569,7 +585,10 @@ export class SessionCatalogRebuilder {
         answer = 'network'
       }
       if (answer !== 'network') {
-        if (answer.status >= 200 && answer.status < 300) return answer
+        if (answer.status >= 200 && answer.status < 300) {
+          countPhase(name, 'accepted')
+          return answer
+        }
         if (!isTransient(answer.status)) throw this.classify(answer, name, pageSeq)
       }
       if (this.now() + delay >= deadline) {
@@ -586,12 +605,24 @@ export class SessionCatalogRebuilder {
         )
         throw new RunStop('abandoned')
       }
+      // Counted only when it is retried: the abandoning answer counts as the run's outcome.
+      countPhase(name, 'retryable')
       await this.sleep(delay, signal)
       delay = Math.min(RETRY_MAX_MS, delay * 2)
     }
   }
 
-  private classify(answer: Answer, phase: string, pageSeq: number | undefined): RunStop {
+  private classify(answer: Answer, phase: PhaseName, pageSeq: number | undefined): RunStop {
+    const stop = this.classifyAnswer(answer, phase, pageSeq)
+    countPhase(phase, stop.result)
+    return new RunStop(stop.outcome)
+  }
+
+  private classifyAnswer(
+    answer: Answer,
+    phase: PhaseName,
+    pageSeq: number | undefined
+  ): { outcome: RebuildRunOutcome; result: RebuildPhaseResult } {
     const context = { hostRef: this.hostRef, nonce: this.active?.nonce, phase, pageSeq }
     const { status, body } = answer
     if (status === 409) {
@@ -601,7 +632,7 @@ export class SessionCatalogRebuilder {
           { ...context, code: 'rebuild_not_active', status: notActive.status },
           '[SessionCatalogRebuilder] the rebuild is no longer active here; stopping'
         )
-        return new RunStop('aborted')
+        return { outcome: 'aborted', result: 'not_active' }
       }
       const stale = parseStaleEpochError(body)
       if (stale.ok) {
@@ -609,12 +640,12 @@ export class SessionCatalogRebuilder {
           { ...context, code: 'stale_epoch', currentEpochSeq: stale.currentEpochSeq },
           '[SessionCatalogRebuilder] the epoch moved on; the next poll rotates above it'
         )
-        return new RunStop('aborted')
+        return { outcome: 'aborted', result: 'stale_epoch' }
       }
     }
     if (status === 404 && parseUnknownNonceError(body).ok) {
       logger.info({ ...context, code: 'unknown_nonce' }, '[SessionCatalogRebuilder] unknown nonce')
-      return new RunStop('aborted')
+      return { outcome: 'aborted', result: 'unknown_nonce' }
     }
     if (status === 400 || status === 403 || status === 413) {
       // control-api already failed the rebuild (invalid_page) when the
@@ -634,13 +665,13 @@ export class SessionCatalogRebuilder {
         },
         '[SessionCatalogRebuilder] control-api rejected a rebuild phase; not starting this nonce again'
       )
-      return new RunStop('rejected')
+      return { outcome: 'rejected', result: 'rejected' }
     }
     logger.error(
       { ...context, status, code: 'catalog_rebuild_unexpected_status' },
       '[SessionCatalogRebuilder] unexpected rebuild answer; stopping this run'
     )
-    return new RunStop('aborted')
+    return { outcome: 'aborted', result: 'unexpected_status' }
   }
 
   private unexpected(phase: string, status: number): RebuildRunOutcome {

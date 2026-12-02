@@ -13,11 +13,15 @@ import path from 'node:path'
 import {
   MAX_TITLE_BYTES,
   buildInvalidBatchError,
+  buildRebuildNotActiveError,
+  buildStaleEpochError,
+  buildUnknownNonceError,
   parseHostEpoch,
 } from '@clerum/session-catalog-contract'
 import { createSessionTitleRedactor } from '../../core/safety/sessionTitleRedaction'
 import type { CatalogMetaSnapshot } from '../../db/worker/protocol'
 import type { HostLifecycleState } from '../../lifecycle/statelessHeartbeat'
+import { sessionCatalogRebuildTotal } from '../metrics'
 import { SessionCatalogPublisher } from '../publisher'
 import { SessionCatalogRebuilder, type SessionCatalogRebuilderOptions } from '../rebuilder'
 import {
@@ -658,6 +662,105 @@ describe('SessionCatalogRebuilder', () => {
     expect(r.rebuilder.getLastOutcome()).toEqual({ nonce: NONCE_1, outcome: 'cancelled' })
     expect(r.rebuilder.wantsHold(r.clock.now)).toBe(false)
     expect(sentPhases(r.net).filter(p => p.phase === 'end')).toEqual([])
+  })
+  it('C9: rebuild_total counts every phase answer by result and every run by how it ended', async () => {
+    const counts = async () =>
+      Object.fromEntries(
+        (await sessionCatalogRebuildTotal.get()).values.map(v => [
+          `${v.labels.phase}:${v.labels.result}`,
+          v.value,
+        ])
+      )
+    const delta = (before: Record<string, number>, after: Record<string, number>) =>
+      Object.fromEntries(
+        Object.entries(after)
+          .map(([key, value]) => [key, value - (before[key] ?? 0)] as const)
+          .filter(([, value]) => value !== 0)
+      )
+
+    const r = rig()
+    await openRpcSession(r.h, USER_A, 'chat-metric')
+    r.model.register(NONCE_1)
+    // The poll, then a 503 on start (retried); the model answers the rest.
+    r.net.responders.push(
+      () => undefined,
+      () => ({ status: 503, body: {} })
+    )
+    let before = await counts()
+    await r.rebuilder.pollNow()
+    expect(r.rebuilder.getLastOutcome()).toEqual({ nonce: NONCE_1, outcome: 'completed' })
+    expect(delta(before, await counts())).toEqual({
+      'start:retryable': 1,
+      'start:accepted': 1,
+      'rows:accepted': 1,
+      'end:accepted': 1,
+      'run:completed': 1,
+    })
+
+    const s = rig()
+    await openRpcSession(s.h, USER_A, 'chat-metric-2')
+    s.model.register(NONCE_2)
+    s.net.responders.push(
+      () => undefined,
+      () => undefined,
+      () => ({ status: 413, body: buildInvalidBatchError({ reason: 'body_too_large' }) })
+    )
+    before = await counts()
+    await s.rebuilder.pollNow()
+    expect(delta(before, await counts())).toEqual({
+      'start:accepted': 1,
+      'rows:rejected': 1,
+      'run:rejected': 1,
+    })
+
+    // Each answer that stops a run without rejecting it, on the rows phase.
+    const stops: Array<[string, { status: number; body: unknown }]> = [
+      [
+        'not_active',
+        {
+          status: 409,
+          body: buildRebuildNotActiveError({ status: 'superseded', rebuildError: 'superseded' }),
+        },
+      ],
+      ['stale_epoch', { status: 409, body: buildStaleEpochError(9) }],
+      ['unknown_nonce', { status: 404, body: buildUnknownNonceError() }],
+      ['unexpected_status', { status: 418, body: {} }],
+    ]
+    for (const [result, answer] of stops) {
+      const t = rig()
+      await openRpcSession(t.h, USER_A, `chat-metric-${result}`)
+      t.model.register(NONCE_1)
+      t.net.responders.push(
+        () => undefined,
+        () => undefined,
+        () => answer
+      )
+      before = await counts()
+      await t.rebuilder.pollNow()
+      expect(delta(before, await counts()), result).toEqual({
+        'start:accepted': 1,
+        [`rows:${result}`]: 1,
+        'run:aborted': 1,
+      })
+    }
+
+    // Retries are counted while they are retried; the answer that outlasts the
+    // hold is the run's abandon, not one more retry.
+    const u = rig({ holdMs: 2_500 })
+    await openRpcSession(u.h, USER_A, 'chat-metric-abandon')
+    u.model.register(NONCE_1)
+    u.net.responders.push(
+      () => undefined,
+      () => ({ status: 503, body: {} }),
+      () => ({ status: 503, body: {} })
+    )
+    before = await counts()
+    await u.rebuilder.pollNow()
+    expect(u.rebuilder.getLastOutcome()).toEqual({ nonce: NONCE_1, outcome: 'abandoned' })
+    expect(delta(before, await counts())).toEqual({
+      'start:retryable': 1,
+      'run:abandoned': 1,
+    })
   })
 })
 

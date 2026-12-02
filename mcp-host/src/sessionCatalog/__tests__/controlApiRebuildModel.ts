@@ -6,8 +6,11 @@
  * so the shapes are the ones control-api emits. The state rules mirror the
  * rebuild service: register supersedes the active one, three attempts, start
  * idempotent on the same (epoch, version), rows/end bound to the current
- * attempt and epoch, rule R′ per snapshot row, the swap at end, and an end
- * that fails on missing pages.
+ * attempt and epoch, rule R′ per snapshot row, the page cap, the swap at end,
+ * an end that fails on missing pages, and the absolute deadline counted from
+ * registration, applied lazily by the poll, the phases and HCC's status read.
+ * The differential suite in control-api runs this model and the real service
+ * over the same requests and compares answers and state.
  */
 import {
   MAX_ATTEMPTS,
@@ -19,7 +22,9 @@ import {
   buildRebuildEndResponse,
   buildRebuildNotActiveError,
   buildRebuildPoll,
+  buildRebuildRegisterResponse,
   buildRebuildStartResponse,
+  buildRebuildStatusResponse,
   buildStaleEpochError,
   buildUnknownNonceError,
   checkEventBinding,
@@ -30,6 +35,16 @@ import type { SessionCatalogRebuildFetch } from '../rebuilder'
 import { ControlApiModel, type ModelResponse } from './controlApiModel'
 
 const PAGE_INDEX = { maxItems: MAX_REBUILD_ROWS } as const
+/** control-api's default absolute deadline of a rebuild, from registration. */
+export const MODEL_REBUILD_TIMEOUT_MS = 20 * 60_000
+const MODEL_MAX_PAGES_PER_REBUILD = 10_000
+
+export interface ControlApiRebuildModelOptions {
+  /** The clock the deadline is read against; `Date.now` by default. */
+  now?: () => number
+  timeoutMs?: number
+  maxPagesPerRebuild?: number
+}
 
 export interface ModelRebuild {
   nonce: string
@@ -40,38 +55,132 @@ export interface ModelRebuild {
   pagesReceived: Set<number>
   rowCount: number | null
   error: RebuildError | null
+  registeredAt: number
+  completedAt: number | null
+}
+
+export interface ModelRegisterOutcome {
+  created: boolean
+  status: RebuildStatus
+  latest: { nonce: string; status: RebuildStatus }
 }
 
 export class ControlApiRebuildModel {
   readonly rebuilds: ModelRebuild[] = []
   /** rebuild_mark per catalog row key, set only by snapshot rows. */
   readonly marks = new Map<string, string>()
-  /** Users control-api no longer knows: their snapshot rows are dropped. */
-  readonly deletedUsers = new Set<string>()
   /** Every rebuild POST body received, in order (parsed phase name and raw). */
   readonly phases: Array<{ phase: string; raw: string }> = []
+  private readonly now: () => number
+  private readonly timeoutMs: number
+  private readonly maxPages: number
+  // Registration order is strict even within one millisecond, as the
+  // transaction timestamps that order control-api's registrations are.
+  private lastRegisteredAt = Number.NEGATIVE_INFINITY
+  private lastBackdatedAt = Number.NEGATIVE_INFINITY
 
-  constructor(readonly ingest: ControlApiModel) {}
+  constructor(
+    readonly ingest: ControlApiModel,
+    options: ControlApiRebuildModelOptions = {}
+  ) {
+    this.now = options.now ?? Date.now
+    this.timeoutMs = options.timeoutMs ?? MODEL_REBUILD_TIMEOUT_MS
+    this.maxPages = options.maxPagesPerRebuild ?? MODEL_MAX_PAGES_PER_REBUILD
+  }
 
   get tokenHostRef(): string {
     return this.ingest.tokenHostRef
   }
 
-  /** HCC's registration: a new nonce supersedes the active rebuild. */
-  register(nonce: string): void {
-    if (this.rebuilds.some(r => r.nonce === nonce)) return
-    const active = this.active()
-    if (active) this.finish(active, 'superseded', 'superseded', null)
-    this.rebuilds.push({
-      nonce,
-      status: 'pending',
-      attempt: 0,
-      snapshotEpoch: null,
-      snapshotVersion: null,
-      pagesReceived: new Set(),
-      rowCount: null,
-      error: null,
-    })
+  /** Users control-api no longer knows: shared with the live ingest. */
+  get deletedUsers(): Set<string> {
+    return this.ingest.deletedUsers
+  }
+
+  /**
+   * HCC's registration: idempotent on the nonce, and a new nonce supersedes
+   * the active rebuild (even one past its deadline: registration does not
+   * apply it).
+   */
+  register(nonce: string): ModelRegisterOutcome {
+    const existing = this.get(nonce)
+    if (!existing) {
+      const active = this.active()
+      if (active) this.finish(active, 'superseded', 'superseded', null)
+      this.lastRegisteredAt = Math.max(this.now(), this.lastRegisteredAt + 1)
+      this.rebuilds.push({
+        nonce,
+        status: 'pending',
+        attempt: 0,
+        snapshotEpoch: null,
+        snapshotVersion: null,
+        pagesReceived: new Set(),
+        rowCount: null,
+        error: null,
+        registeredAt: this.lastRegisteredAt,
+        completedAt: null,
+      })
+    }
+    const latest = this.latest()!
+    return {
+      created: !existing,
+      status: existing ? existing.status : 'pending',
+      latest: { nonce: latest.nonce, status: latest.status },
+    }
+  }
+
+  /** The HCC route's answer to a registration. */
+  registerResponse(nonce: string): ModelResponse {
+    const outcome = this.register(nonce)
+    return {
+      status: outcome.created ? 201 : 200,
+      body: buildRebuildRegisterResponse({ status: outcome.status, latest: outcome.latest }),
+    }
+  }
+
+  /**
+   * HCC's status read of the latest rebuild: it applies the deadline, so a
+   * Host that never comes back still reaches a terminal status.
+   */
+  status(): ModelResponse {
+    const latest = this.latest()
+    if (!latest) return { status: 404, body: buildUnknownNonceError() }
+    this.expireIfDue(latest)
+    return {
+      status: 200,
+      body: buildRebuildStatusResponse({
+        nonce: latest.nonce,
+        status: latest.status,
+        attempt: latest.attempt,
+        rowCount: latest.rowCount,
+        error: latest.error,
+        completedAt:
+          latest.completedAt === null ? null : new Date(latest.completedAt).toISOString(),
+        needsRebuild: this.ingest.needsRebuild,
+      }),
+    }
+  }
+
+  /**
+   * Moves the registration back to `ms` before now, as if it had been
+   * registered earlier. Successive backdates keep their order even within one
+   * millisecond, as control-api's statement timestamps do.
+   */
+  backdate(nonce: string, ms: number): void {
+    const rebuild = this.get(nonce)
+    if (!rebuild) return
+    this.lastBackdatedAt = Math.max(this.now() - ms, this.lastBackdatedAt + 1)
+    rebuild.registeredAt = this.lastBackdatedAt
+  }
+
+  /** The active rebuild if there is one, else the most recently registered. */
+  latest(): ModelRebuild | undefined {
+    return (
+      this.active() ??
+      [...this.rebuilds].sort(
+        (a, b) => b.registeredAt - a.registeredAt || (a.nonce < b.nonce ? 1 : -1)
+      )[0]
+    )
   }
 
   active(): ModelRebuild | undefined {
@@ -89,7 +198,8 @@ export class ControlApiRebuildModel {
 
   poll(): ModelResponse {
     const active = this.active()
-    if (!active) return { status: 204, body: undefined }
+    if (active) this.expireIfDue(active)
+    if (!active || !this.isActive(active)) return { status: 204, body: undefined }
     return {
       status: 200,
       body: buildRebuildPoll({
@@ -121,6 +231,8 @@ export class ControlApiRebuildModel {
     ) {
       return this.ended(rebuild)
     }
+
+    this.expireIfDue(rebuild)
 
     if (phase.phase === 'start') {
       if (!this.isActive(rebuild)) return this.notActive(rebuild)
@@ -193,6 +305,13 @@ export class ControlApiRebuildModel {
           ),
         }
       }
+      if (
+        !rebuild.pagesReceived.has(phase.pageSeq) &&
+        rebuild.pagesReceived.size >= this.maxPages
+      ) {
+        this.finish(rebuild, 'failed', 'invalid_page', null)
+        return { status: 400, body: buildInvalidBatchError({ reason: 'too_many_pages' }) }
+      }
       const mark = `${rebuild.nonce}:${rebuild.attempt}`
       for (const row of phase.rows) {
         if (this.deletedUsers.has(row.userId)) continue
@@ -253,6 +372,12 @@ export class ControlApiRebuildModel {
     return this.ended(rebuild)
   }
 
+  private expireIfDue(rebuild: ModelRebuild): void {
+    if (this.isActive(rebuild) && rebuild.registeredAt < this.now() - this.timeoutMs) {
+      this.finish(rebuild, 'failed', 'timeout', null)
+    }
+  }
+
   private isActive(rebuild: ModelRebuild): boolean {
     return rebuild.status === 'pending' || rebuild.status === 'running'
   }
@@ -266,6 +391,7 @@ export class ControlApiRebuildModel {
     rebuild.status = status
     rebuild.error = error
     rebuild.rowCount = rowCount
+    rebuild.completedAt = this.now()
   }
 
   private notActive(rebuild: ModelRebuild): ModelResponse {

@@ -8,12 +8,15 @@ export default defineConfig({
     // The image authorization integration imports the real Host and proxy
     // sources. CI installs this package alone; resolve their shared runtime
     // imports from Control API's declared dependencies, without requiring
-    // unrelated sibling node_modules or replacing the implementation.
+    // unrelated sibling node_modules or replacing the implementation. The
+    // session catalog differential suite runs the Host's control-api models
+    // the same way.
     alias: Object.fromEntries(
       [
         '@clerum/grok-provider-attempt-contract',
         '@clerum/llm-provider-attempt-contract',
         '@clerum/llm-providers',
+        '@clerum/session-catalog-contract',
         'pino',
       ].map(name => [name, require.resolve(name)])
     ),

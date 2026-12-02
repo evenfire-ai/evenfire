@@ -5,6 +5,7 @@
  * admission path passes. Nothing here hand-builds a `sessions` row.
  */
 import type Database from 'better-sqlite3'
+import { TaskExecutionBudget } from '../../agent/taskExecutionBudget'
 import { ConversationManager } from '../../core/conversation/conversation'
 import {
   type StoreHandle,
@@ -78,8 +79,13 @@ export async function openChannelSession(
   return { conv, key }
 }
 
+/**
+ * The budget comes from the real producer (the executor pauses its budget on
+ * every suspend): without it a suspended session cannot be reloaded from disk.
+ */
 export function approvalFor(requestId: string): PendingApproval {
   return {
+    task_budget: new TaskExecutionBudget(600_000, 50).pause(),
     request_id: requestId,
     tool_name: 'shell_exec',
     parameters: { command: 'ls' },
