@@ -74,15 +74,51 @@ function cut(text: string): { text: string; cut: boolean } {
   return { text: head, cut: true }
 }
 
+const URL_SCHEME = /^[a-z][a-z0-9+.-]*:\/\//i
+const REMOTE_V_SUFFIX = / \((?:fetch|push)\)$/
+/** Any `scheme://user@` in a line, to the last `@` before the host. */
+const SCHEME_USERINFO = /\b([a-z][a-z0-9+.-]*:\/\/)[^\s/]*@/gi
+
+/**
+ * One URL with its user part replaced by `***`: everything before the last
+ * `@` ahead of the first `/` after `scheme://`, or, for the scp form
+ * (`user@host:path`), before the last `@` ahead of the host's `:`. The last
+ * `@` covers an unencoded `@` inside the user part; a path's `@` is kept.
+ */
+function urlWithoutCredentials(url: string): string {
+  const scheme = URL_SCHEME.exec(url)?.[0]
+  if (scheme !== undefined) {
+    const rest = url.slice(scheme.length)
+    const slash = rest.indexOf('/')
+    const at = (slash < 0 ? rest : rest.slice(0, slash)).lastIndexOf('@')
+    return at < 0 ? url : `${scheme}***${rest.slice(at)}`
+  }
+  const slash = url.indexOf('/')
+  const head = slash < 0 ? url : url.slice(0, slash)
+  const colon = head.lastIndexOf(':')
+  const at = colon < 0 ? -1 : head.lastIndexOf('@', colon)
+  return at < 0 ? url : `***${url.slice(at)}`
+}
+
 /**
  * `remote` prints the configured URLs, which can carry credentials
- * (`https://user:token@host/…`, or a token as the user name). The userinfo of
- * every URL is replaced, in every mode, so a names-only call never returns a
- * credential. The match runs to the last `@` before the host, so an
- * unencoded `@` inside the userinfo is covered too.
+ * (`https://user:token@host/…`, a token as the user name, or the user of the
+ * scp form `token@host:path`). Each line is one URL (`get-url`) or
+ * `name<TAB>url (fetch|push)` (`-v`). The user part of every URL is
+ * replaced, in every mode, so a names-only call never returns a credential;
+ * any other `scheme://user@` in a line is replaced too.
  */
 export function withoutUrlCredentials(text: string): string {
-  return text.replace(/\b([a-z][a-z0-9+.-]*:\/\/)[^\s/]*@/gi, '$1***@')
+  return text
+    .split('\n')
+    .map(line => {
+      const tab = line.indexOf('\t')
+      const field = line.slice(tab + 1)
+      const suffix = REMOTE_V_SUFFIX.exec(field)?.[0] ?? ''
+      const url = urlWithoutCredentials(field.slice(0, field.length - suffix.length))
+      return `${line.slice(0, tab + 1)}${url}${suffix}`.replace(SCHEME_USERINFO, '$1***@')
+    })
+    .join('\n')
 }
 
 function withTruncation(text: string, truncated: boolean): string {
@@ -178,9 +214,11 @@ export class GitReadTool implements Tool {
       case 'failed':
         return done(GIT_READ_FAILED_TEXT, true)
       case 'overflow': {
+        // The last remote line can stop inside a credential, before the `@`
+        // that marks it: only complete lines are kept.
         const out = cut(
           check.params.subcommand === 'remote'
-            ? withoutUrlCredentials(result.stdout)
+            ? withoutUrlCredentials(result.stdout.slice(0, result.stdout.lastIndexOf('\n') + 1))
             : result.stdout
         )
         return done(withTruncation(out.text, true), false)

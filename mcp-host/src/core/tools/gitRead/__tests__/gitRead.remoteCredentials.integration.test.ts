@@ -4,8 +4,9 @@
  * of every URL it prints for `remote`.
  */
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+import * as fs from 'fs'
 import * as path from 'path'
-import { GitReadTool, withoutUrlCredentials } from '../gitReadTool'
+import { GIT_READ_TRUNCATED_LINE, GitReadTool, withoutUrlCredentials } from '../gitReadTool'
 import { type Fixture, controlGit, gitw, makeFixture, makeRepo, requireGit } from './gitFixtures'
 
 const SECRET = 'fixture-remote-token-7f'
@@ -22,6 +23,8 @@ beforeAll(() => {
   gitw(repo, 'remote', 'add', 'token', `https://${SECRET}@git.example.invalid/o/t.git`)
   gitw(repo, 'remote', 'add', 'at', `https://user@corp:${SECRET}@git.example.invalid/o/a.git`)
   gitw(repo, 'remote', 'add', 'scp', 'git@git.example.invalid:o/s.git')
+  gitw(repo, 'remote', 'add', 'scptoken', `${SECRET}@git.example.invalid:o/k.git`)
+  gitw(repo, 'remote', 'add', 'scppass', `deploy:${SECRET}@git.example.invalid:o/p.git`)
   tool = new GitReadTool({ root: fx.root, gitPath, timeoutMs: 20_000, verifyCallerRoot: false })
 })
 
@@ -40,8 +43,12 @@ describe('git_read remote strips URL credentials', () => {
         'at\thttps://***@git.example.invalid/o/a.git (push)',
         'origin\thttps://***@git.example.invalid/o/r.git (fetch)',
         'origin\thttps://***@git.example.invalid/o/r.git (push)',
-        'scp\tgit@git.example.invalid:o/s.git (fetch)',
-        'scp\tgit@git.example.invalid:o/s.git (push)',
+        'scp\t***@git.example.invalid:o/s.git (fetch)',
+        'scp\t***@git.example.invalid:o/s.git (push)',
+        'scppass\t***@git.example.invalid:o/p.git (fetch)',
+        'scppass\t***@git.example.invalid:o/p.git (push)',
+        'scptoken\t***@git.example.invalid:o/k.git (fetch)',
+        'scptoken\t***@git.example.invalid:o/k.git (push)',
         'token\thttps://***@git.example.invalid/o/t.git (fetch)',
         'token\thttps://***@git.example.invalid/o/t.git (push)',
       ].sort()
@@ -52,7 +59,8 @@ describe('git_read remote strips URL credentials', () => {
     for (const [name, expected] of [
       ['origin', 'https://***@git.example.invalid/o/r.git\n'],
       ['at', 'https://***@git.example.invalid/o/a.git\n'],
-      ['scp', 'git@git.example.invalid:o/s.git\n'],
+      ['scp', '***@git.example.invalid:o/s.git\n'],
+      ['scptoken', '***@git.example.invalid:o/k.git\n'],
     ] as const) {
       const out = await tool.execute({
         directory: 'r',
@@ -67,11 +75,42 @@ describe('git_read remote strips URL credentials', () => {
     }
   })
 
+  it('remote output past the buffer is cut at a line and stripped (N03)', async () => {
+    const repo = path.join(fx.root, 'many')
+    makeRepo(repo, 'a.txt', 'a\n')
+    // About 1.5 MiB of `remote -v`: past git_read's 1 MiB buffer.
+    const remotes = Array.from(
+      { length: 9000 },
+      (_, i) => `[remote "r${i}"]\n\turl = ${SECRET}@git.example.invalid:o/r${i}.git\n`
+    ).join('')
+    fs.appendFileSync(path.join(repo, '.git', 'config'), remotes)
+    const out = await tool.execute({ directory: 'many', subcommand: 'remote' })
+    expect(out.is_error).toBe(false)
+    expect(out.content.endsWith(`\n${GIT_READ_TRUNCATED_LINE}`)).toBe(true)
+    expect(out.content).toContain('r0\t***@git.example.invalid:o/r0.git (fetch)')
+    expect(out.content).not.toContain(SECRET)
+    expect(out.content).not.toMatch(/fixture-r/)
+  })
+
+  it('withoutUrlCredentials strips scp-form and scheme userinfo (N03)', () => {
+    expect(withoutUrlCredentials(`${SECRET}@host.example.invalid:o/r.git`)).toBe(
+      '***@host.example.invalid:o/r.git'
+    )
+    expect(withoutUrlCredentials(`r\tu:${SECRET}@h.example.invalid:o/r.git (push)`)).toBe(
+      'r\t***@h.example.invalid:o/r.git (push)'
+    )
+    expect(withoutUrlCredentials(`a\thttps://u:${SECRET}@h/r\nb\tu@h:r (fetch)`)).toBe(
+      'a\thttps://***@h/r\nb\t***@h:r (fetch)'
+    )
+  })
+
   it('withoutUrlCredentials leaves a URL with no userinfo unchanged', () => {
     for (const text of [
       'https://git.example.invalid/o/r.git',
       'file:///srv/r.git',
       'plain text @ here',
+      'r\t/srv/user@host/r.git (fetch)',
+      'r\thttps://h.example.invalid/@scope/r.git (fetch)',
     ]) {
       expect(withoutUrlCredentials(text)).toBe(text)
     }
