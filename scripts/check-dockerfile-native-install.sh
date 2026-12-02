@@ -165,7 +165,7 @@ for dockerfile in ${dockerfiles[@]+"${dockerfiles[@]}"}; do
       }
       for (s = 0; s <= stage; s++) {
         if (!(s in receives) || tools[s] == "") continue
-        printf "%s:%d: stage %s copies node_modules from another stage and installs %s, so the toolchain ships in the image\n", file, from_line[s], label[s], tools[s]
+        printf "%s:%d: stage %s copies node_modules from another stage and also installs %s; install the toolchain only in the builder that compiles them\n", file, from_line[s], label[s], tools[s]
       }
       printf "#checked %d\n", checked
     }

@@ -1460,14 +1460,15 @@ jobs:
   # compiles TypeScript skips install scripts; a builder whose node_modules
   # ships keeps a toolchain and the image's Node headers for the compile
   # fallback. Dropping either keeps CI green until the next failed download.
+  # A stage that copies a builder's node_modules installs no toolchain.
   dockerfile-native-install-guard:
     name: Validate mcp-host native module installs
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - name: Every mcp-host builder skips install scripts or can compile them offline
+      - name: Every mcp-host builder skips install scripts or can compile them offline, and no stage that copies node_modules installs a toolchain
         run: bash scripts/check-dockerfile-native-install.sh
-      - name: The native install check passes both builder kinds and names what one misses
+      - name: The native install check passes both builder kinds and names what a builder or a node_modules stage gets wrong
         run: bash scripts/tests/test-check-dockerfile-native-install.sh
 
   # ─── Deploy manifest check (public overlays) ──────────────────────────────

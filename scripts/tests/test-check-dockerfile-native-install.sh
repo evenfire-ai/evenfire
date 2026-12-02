@@ -338,4 +338,4 @@ if [ "$failures" -ne 0 ]; then
   echo "FAIL: $failures check-dockerfile-native-install case(s)." >&2
   exit 1
 fi
-echo "PASS: check-dockerfile-native-install passes both builder kinds and names what a builder misses."
+echo "PASS: check-dockerfile-native-install passes both builder kinds, names what a builder misses, and fails a stage that copies node_modules and installs a toolchain."
