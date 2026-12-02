@@ -220,32 +220,84 @@ export async function startFakeControlApi(params: {
   }
 }
 
+/** What the fake channel-reader does with one hand-off: answer it, or drop the connection. */
+export type FakeChannelReaderAnswer = FakeResponse | 'destroy'
+
+/**
+ * Decides the answer to one hand-off, by its index in `handoffs`. A promise holds the
+ * answer until it settles.
+ */
+export type FakeChannelReaderResponder = (
+  handoff: RecordedHandoff,
+  index: number
+) => FakeChannelReaderAnswer | Promise<FakeChannelReaderAnswer>
+
+/**
+ * How the fake ended one hand-off, and when (`Date.now()`): the status it answered,
+ * `destroyed` when it dropped the connection, or `aborted` when the reader closed the
+ * request before the answer.
+ */
+export type FakeChannelReaderEnding = {
+  index: number
+  ending: number | 'destroyed' | 'aborted'
+  at: number
+}
+
 export type FakeChannelReader = {
   /** The reader's `channelReaderUrlTemplate`: the `{host}` placeholder becomes the first path segment. */
   urlTemplate: string
   handoffs: RecordedHandoff[]
+  /** One entry per ended hand-off, in the order they ended. */
+  endings: FakeChannelReaderEnding[]
+  /** Replaces the answer to later hand-offs; `null` answers `200 {ok: true}` at once. */
+  setResponder(responder: FakeChannelReaderResponder | null): void
   close(): Promise<void>
 }
 
 export async function startFakeChannelReader(): Promise<FakeChannelReader> {
   const handoffs: RecordedHandoff[] = []
+  const endings: FakeChannelReaderEnding[] = []
+  let responder: FakeChannelReaderResponder | null = null
   const server = http.createServer(async (req, res) => {
     const segments = new URL(req.url || '/', 'http://channel-reader.local').pathname
       .split('/')
       .filter(Boolean)
     const body = await readJson(req)
-    handoffs.push({
+    const index = handoffs.length
+    const handoff: RecordedHandoff = {
       host: segments[0] ?? '',
       path: `/${segments.slice(1).join('/')}`,
       authorization: String(req.headers.authorization || ''),
       body,
+    }
+    handoffs.push(handoff)
+    let ended = false
+    res.on('close', () => {
+      if (ended) return
+      ended = true
+      endings.push({ index, ending: 'aborted', at: Date.now() })
     })
-    send(res, { status: 200, body: { ok: true } })
+    const answer: FakeChannelReaderAnswer = responder
+      ? await responder(handoff, index)
+      : { status: 200, body: { ok: true } }
+    if (ended) return
+    ended = true
+    if (answer === 'destroy') {
+      endings.push({ index, ending: 'destroyed', at: Date.now() })
+      req.socket.destroy()
+      return
+    }
+    endings.push({ index, ending: answer.status, at: Date.now() })
+    send(res, answer)
   })
   const baseUrl = await listen(server)
   return {
     urlTemplate: `${baseUrl}/{host}`,
     handoffs,
+    endings,
+    setResponder(next) {
+      responder = next
+    },
     close: () => close(server),
   }
 }
