@@ -164,6 +164,57 @@ export function installShellBridge() {
   return bridge
 }
 
+/**
+ * Writes one user message per chat through the bridge's REAL chat store
+ * (`chat.create` + `chat.appendMessages`), so an opened chat shows its own
+ * transcript. Call it after `installShellBridge` and before `bootApp`.
+ */
+export async function seedTranscripts(chats: Array<{ agentRef: string; id: string }>) {
+  const bridge = window.clerum as unknown as Record<string, any>
+  for (const chat of chats) {
+    await bridge.chat.create(chat.agentRef, chat.id)
+    await bridge.chat.appendMessages(chat.agentRef, chat.id, [
+      {
+        id: `${chat.id}-seed`,
+        role: 'user',
+        content: transcriptText(chat.agentRef, chat.id),
+        timestamp: 1,
+      },
+    ])
+  }
+}
+
+/**
+ * The text `seedTranscripts` stores for one chat. Bracketed so no chat's text is a
+ * prefix of another's (`chat-b1` / `chat-b10`) when a test searches the page.
+ */
+export const transcriptText = (agentRef: string, chatId: string) =>
+  `[transcript of ${agentRef}/${chatId}]`
+
+/**
+ * Puts every session and transcript read of the bridge under `schedule`, so a
+ * test decides the order in which they resolve. It wraps whatever the harness
+ * serves (the index, the server catalog, last-active writes and both transcript
+ * loads), keeping where sessions come from in this file only.
+ */
+export function scheduleShellReads(
+  bridge: ReturnType<typeof installShellBridge>,
+  schedule: <Args extends unknown[], R>(
+    fn: (...args: Args) => Promise<R>
+  ) => (...args: Args) => Promise<R>
+) {
+  const wrap = (target: Record<string, any>, method: string) => {
+    const served = target[method].getMockImplementation() as (...args: unknown[]) => unknown
+    const scheduled = schedule(async (...args: unknown[]) => served(...args))
+    target[method].mockImplementation(scheduled)
+  }
+  wrap(bridge.chat, 'getIndex')
+  wrap(bridge.chat, 'setLastActive')
+  wrap(bridge.chat, 'loadMessages')
+  wrap(bridge.rpc, 'listSessions')
+  wrap(bridge.rpc, 'loadSessionMessages')
+}
+
 export function renderApp() {
   const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } })
   return render(
