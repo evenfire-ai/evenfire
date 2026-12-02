@@ -586,6 +586,22 @@ else
   fail "ci-public.yml: $depth"
 fi
 
+# The Shell script syntax job runs the script against the base of the event: the pull request's
+# base, the merge queue's base, or the commit before a push. A merge group has neither of the
+# other two, so without its base the script reads an empty --previous and skips.
+# shellcheck disable=SC2016 # Ruby source.
+if pin_output="$(RUBYOPT=--disable=gems ruby -ryaml -e '
+  steps = YAML.load_file(ARGV.fetch(0)).fetch("jobs").fetch("shell-syntax").fetch("steps")
+  wanted = "node scripts/release/validate-release-version-bumps.mjs --previous " \
+    "\"${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}\""
+  runs = steps.map { |s| s["run"].to_s }.select { |r| r.include?("validate-release-version-bumps.mjs") }
+  abort("shell-syntax runs #{runs}, want [#{wanted}]") unless runs == [wanted]
+' "$REPO_ROOT/.github/workflows/ci-public.yml" 2>&1)"; then
+  pass
+else
+  fail "ci-public.yml shell-syntax: $pin_output"
+fi
+
 printf 'validate-release-version-bumps: %d checks, %d failed\n' "$TESTS_RUN" "$TESTS_FAILED"
-[ "$TESTS_RUN" -eq 320 ] || { echo "FAIL: expected 320 checks, ran $TESTS_RUN" >&2; exit 1; }
+[ "$TESTS_RUN" -eq 321 ] || { echo "FAIL: expected 321 checks, ran $TESTS_RUN" >&2; exit 1; }
 [ "$TESTS_FAILED" -eq 0 ]
