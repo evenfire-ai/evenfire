@@ -1406,3 +1406,168 @@ describe('async progress flow — SSE-driven approval', () => {
     expect(sentReplies.map(r => r.content)).not.toContain('Denied. The tool will not be executed.')
   })
 })
+
+describe('an accepted decision is acknowledged once', () => {
+  const DENIED = 'Denied. The tool will not be executed.'
+  const APPROVED = 'Approved. Processing...'
+
+  function recordingAdapter(channelType: ChannelAdapter['channelType'], failEdit?: string) {
+    const edits: string[] = []
+    const sent: string[] = []
+    const adapter: ChannelAdapter = {
+      channelType,
+      connect: vi.fn(),
+      disconnect: vi.fn(),
+      fetchMessages: vi.fn(async () => []),
+      sendMessage: vi.fn(async (_channelId, content) => {
+        sent.push(content)
+        return `bot-msg-${sent.length}`
+      }),
+      editMessage: vi.fn(async (_c, _m, content) => {
+        edits.push(content)
+        if (content === failEdit) throw new Error('edit rejected by the provider')
+      }),
+    }
+    return { adapter, edits, sent }
+  }
+
+  function decisionRpc(
+    taskId: string,
+    requestId: string,
+    sync: 'progress' | 'progress-failed' | 'email'
+  ) {
+    let decided = false
+    const approval = {
+      taskId,
+      requestId,
+      userId: '516801777',
+      notification: 'Tool `x` requires approval. Reply /approve or /deny.',
+      expiresAt: Date.now() + 60 * 60 * 1000,
+    }
+    const sendMessage = vi.fn()
+    if (sync === 'progress') {
+      sendMessage.mockResolvedValue({ success: true, status: 'pending', taskId })
+    } else {
+      if (sync === 'progress-failed')
+        sendMessage.mockRejectedValueOnce(new Error('async send failed'))
+      sendMessage.mockResolvedValueOnce({ success: true, status: 'waiting_approval', approval })
+    }
+    return {
+      healthCheck: vi.fn(async () => true),
+      sendMessage,
+      getBaseUrl: vi.fn(() => 'http://mcp-host.test'),
+      getTaskResult: vi.fn(async () =>
+        decided
+          ? { success: true, status: 'completed' as const, response: 'done' }
+          : { success: true, status: 'waiting_approval' as const, approval }
+      ),
+      sendApproval: vi.fn(async () => {
+        decided = true
+        return { success: true }
+      }),
+      sendDenial: vi.fn(async () => {
+        decided = true
+        return { success: true }
+      }),
+      sendWorkflowApprovalDecision: vi.fn(async () => ({ success: true })),
+      getCronResults: vi.fn(async () => []),
+      acknowledgeCronResult: vi.fn(),
+    }
+  }
+
+  async function pausedProgressRun(failEdit?: string) {
+    streamCalls.length = 0
+    const recorded = recordingAdapter('telegram', failEdit)
+    const rpcClient = decisionRpc('task-ack-1', 'approval-ack-1', 'progress')
+    const reader = new ChannelReader({
+      rpcClient,
+      adapters: new Map([['telegram', recorded.adapter]]),
+      channels: [makeChannel()],
+      sleep: async () => undefined,
+    })
+    await reader.handleMessages([makeMessage('do something dangerous')])
+    streamCalls[0].fireSuspended({
+      taskId: 'task-ack-1',
+      requestId: 'approval-ack-1',
+      toolName: 'x',
+      displayName: 'X',
+      reason: 'approval_required',
+    })
+    await new Promise(r => setTimeout(r, 20))
+    expect(recorded.edits.some(content => content.includes('requires approval'))).toBe(true)
+    return { reader, rpcClient, ...recorded }
+  }
+
+  it.each([
+    ['/deny', DENIED, 'sendDenial'],
+    ['/approve', APPROVED, 'sendApproval'],
+  ] as const)(
+    '%s on a progress run edits the status message once and sends no reply',
+    async (command, text, call) => {
+      const run = await pausedProgressRun()
+
+      await run.reader.handleMessages([makeMessage(command, `msg-${call}`)])
+      await new Promise(r => setTimeout(r, 20))
+
+      expect(run.rpcClient[call]).toHaveBeenCalledWith(
+        '516801777',
+        'approval-ack-1',
+        ...(call === 'sendApproval' ? [false] : []),
+        'telegram',
+        'tg-chat-1'
+      )
+      expect(run.edits.filter(content => content === text)).toHaveLength(1)
+      expect(run.sent.filter(content => content === text)).toHaveLength(0)
+    }
+  )
+
+  it.each([
+    ['progress-failed', '/approve', APPROVED, 'sendApproval'],
+    ['progress-failed', '/deny', DENIED, 'sendDenial'],
+    ['email', '/approve', APPROVED, 'sendApproval'],
+    ['email', '/deny', DENIED, 'sendDenial'],
+  ] as const)('a %s sync-site entry gets one reply for %s', async (site, command, text, call) => {
+    const channelType = site === 'email' ? 'email' : 'telegram'
+    const recorded = recordingAdapter(channelType)
+    const rpcClient = decisionRpc('task-sync-ack', 'approval-sync-ack', site)
+    const reader = new ChannelReader({
+      rpcClient,
+      adapters: new Map([[channelType, recorded.adapter]]),
+      channels: [makeChannel()],
+      sleep: async () => undefined,
+    })
+    const message = (content: string, id: string): Message => ({
+      ...makeMessage(content, id),
+      channelType,
+    })
+    await reader.handleMessages([message('do something dangerous', 'msg-sync-ack')])
+    expect(recorded.sent).toHaveLength(1)
+    expect(recorded.sent[0]).toContain('requires approval')
+
+    await reader.handleMessages([message(command, `msg-sync-${call}`)])
+
+    expect(rpcClient[call]).toHaveBeenCalledTimes(1)
+    expect(recorded.sent.filter(content => content === text)).toHaveLength(1)
+    expect(recorded.edits.filter(content => content === text)).toHaveLength(0)
+  })
+
+  it('R23: a rejected acknowledgement edit is logged and no reply is sent', async () => {
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+    const run = await pausedProgressRun(APPROVED)
+
+    await run.reader.handleMessages([makeMessage('/approve', 'msg-approve-r23')])
+    await new Promise(r => setTimeout(r, 20))
+
+    expect(run.rpcClient.sendApproval).toHaveBeenCalledTimes(1)
+    expect(run.edits.filter(content => content === APPROVED)).toHaveLength(1)
+    const failed = errors.mock.calls
+      .map(call => call[0])
+      .filter(
+        (line): line is string =>
+          typeof line === 'string' && line.includes('"msg":"status_edit_failed"')
+      )
+    expect(failed.length).toBeGreaterThan(0)
+    expect(run.sent.filter(content => content === APPROVED)).toHaveLength(0)
+    errors.mockRestore()
+  })
+})
