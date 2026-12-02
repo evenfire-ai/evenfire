@@ -1,5 +1,4 @@
 import http from 'node:http'
-import type { SlackSharedFileRef } from './channels/slack'
 import { logCaughtError } from './safeLog'
 import type { ProviderTargetIdentity } from './types'
 
@@ -16,7 +15,6 @@ export type SlackMessageHandoff = {
   providerMessageTs: string
   responseThreadTs?: string | null
   providerTarget: ProviderTargetIdentity
-  slackFiles?: SlackSharedFileRef[]
   rawData?: Record<string, unknown>
 }
 

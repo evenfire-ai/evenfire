@@ -24,44 +24,6 @@ import {
   redactSlackVerificationText,
 } from './slackVerification'
 
-export interface SlackSharedFileRef {
-  id: string
-  name: string
-  mimetype?: string
-  size?: number
-  urlPrivateDownload?: string
-}
-
-const SLACK_FILE_HOST = 'files.slack.com'
-const SLACK_INLINE_FILE_MAX_BYTES = 200_000
-const SLACK_INLINE_EXTENSIONS = new Set([
-  'patch',
-  'diff',
-  'txt',
-  'md',
-  'json',
-  'ts',
-  'tsx',
-  'js',
-  'jsx',
-  'py',
-  'go',
-  'rb',
-  'java',
-  'rs',
-  'yml',
-  'yaml',
-  'xml',
-  'html',
-  'css',
-  'sh',
-  'sql',
-  'toml',
-  'ini',
-  'cfg',
-  'log',
-])
-
 const SLACK_CONVERSATION_LIST_MAX_PAGES = 50
 const SLACK_CHANNEL_NAME_CACHE_MAX = 1000
 const SLACK_USER_CACHE_MAX = 5000
@@ -316,7 +278,7 @@ export class SlackAdapter implements ChannelAdapter {
 
         for (const msg of response.messages || []) {
           // Skip bot messages and non-user messages
-          if ((msg.subtype && msg.subtype !== 'file_share') || !msg.user) {
+          if (msg.subtype || !msg.user) {
             continue
           }
 
@@ -811,53 +773,6 @@ export class SlackAdapter implements ChannelAdapter {
     )
   }
 
-  /**
-   * Read small text files a user attached in Slack and return a prompt appendix.
-   * Download failures stay in the appendix so the message is still answered.
-   */
-  async inlineSharedFiles(files: SlackSharedFileRef[]): Promise<string> {
-    const notes: string[] = []
-    const inlineLimit = 3
-    for (const file of files.slice(0, inlineLimit)) {
-      const name = file.name.trim() || file.id
-      if (!this.botToken || !file.urlPrivateDownload) {
-        notes.push(`[Attached ${name}, but the file contents were not available.]`)
-        continue
-      }
-      if (!isInlineableSlackFile(file)) {
-        notes.push(`[Attached ${name}, which is not inlined.]`)
-        continue
-      }
-      if ((file.size ?? 0) > SLACK_INLINE_FILE_MAX_BYTES) {
-        notes.push(`[Attached ${name}, which is too large to inline.]`)
-        continue
-      }
-      try {
-        const body = await downloadSlackFile(file.urlPrivateDownload, this.botToken, file.mimetype)
-        notes.push(fencedAttachment(name, body))
-      } catch (err) {
-        console.error(
-          JSON.stringify({
-            level: 'error',
-            msg: 'slack_file_download_failed',
-            fileId: file.id,
-            code: err instanceof Error ? err.message : 'unknown',
-          })
-        )
-        notes.push(`[Attached ${name}, but the file could not be read.]`)
-      }
-    }
-    const omitted = files.length - inlineLimit
-    if (omitted > 0) {
-      notes.push(
-        omitted === 1
-          ? '[1 more attached file was not inlined.]'
-          : `[${omitted} more attached files were not inlined.]`
-      )
-    }
-    return notes.join('\n\n')
-  }
-
   async editMessage(
     channelId: string,
     messageId: string,
@@ -946,22 +861,6 @@ function rateLimitDelayMs(err: unknown): number | null {
   return null
 }
 
-function fencedAttachment(name: string, body: string): string {
-  const safeName = name.replace(/`/g, "'")
-  let longestRun = 0
-  let run = 0
-  for (const char of body) {
-    if (char === '`') {
-      run += 1
-      if (run > longestRun) longestRun = run
-    } else {
-      run = 0
-    }
-  }
-  const fence = '`'.repeat(Math.max(3, longestRun + 1))
-  return `Attached file \`${safeName}\`:\n\n${fence}\n${body}\n${fence}`
-}
-
 function slackRetryAfterMs(err: unknown): number {
   if (
     err &&
@@ -971,75 +870,4 @@ function slackRetryAfterMs(err: unknown): number {
     return Math.min(5_000, Math.max(0, (err as { retryAfter: number }).retryAfter) * 1_000)
   }
   return 1_000
-}
-
-function isInlineableSlackFile(file: SlackSharedFileRef): boolean {
-  const mime = (file.mimetype || '').split(';', 1)[0]?.trim().toLowerCase() || ''
-  if (mime.startsWith('text/')) return true
-  const extension = file.name.includes('.')
-    ? file.name.slice(file.name.lastIndexOf('.') + 1).toLowerCase()
-    : ''
-  return SLACK_INLINE_EXTENSIONS.has(extension)
-}
-
-function isSlackFileDownloadUrl(value: string): boolean {
-  try {
-    const url = new URL(value)
-    return url.protocol === 'https:' && url.hostname === SLACK_FILE_HOST
-  } catch {
-    return false
-  }
-}
-
-async function downloadSlackFile(
-  url: string,
-  token: string,
-  declaredMime?: string,
-  redirects = 0
-): Promise<string> {
-  if (redirects === 0 && !isSlackFileDownloadUrl(url)) throw new Error('slack_file_url_rejected')
-  const response = await fetch(url, {
-    redirect: 'manual',
-    headers: { Authorization: `Bearer ${token}` },
-    signal: AbortSignal.timeout(15_000),
-  })
-  if (response.status >= 300 && response.status < 400) {
-    const location = response.headers.get('location')
-    if (!location || redirects >= 1) throw new Error('slack_file_redirect')
-    const next = new URL(location, url)
-    if (next.protocol !== 'https:' || next.hostname !== SLACK_FILE_HOST) {
-      throw new Error('slack_file_redirect')
-    }
-    return downloadSlackFile(next.toString(), token, declaredMime, redirects + 1)
-  }
-  if (!response.ok) throw new Error(`slack_file_http_${response.status}`)
-  const contentType =
-    response.headers.get('content-type')?.split(';')[0]?.trim().toLowerCase() ?? ''
-  const declared = (declaredMime ?? '').split(';')[0]?.trim().toLowerCase() ?? ''
-  if (contentType === 'text/html' && declared !== 'text/html') throw new Error('slack_file_html')
-  const bytes = await readBodyUpTo(response, SLACK_INLINE_FILE_MAX_BYTES)
-  if (bytes.includes(0)) throw new Error('slack_file_binary')
-  return bytes.toString('utf8')
-}
-
-async function readBodyUpTo(response: Response, maxBytes: number): Promise<Buffer> {
-  const reader = response.body?.getReader()
-  if (!reader) {
-    const bytes = Buffer.from(await response.arrayBuffer())
-    if (bytes.length > maxBytes) throw new Error('slack_file_too_large')
-    return bytes
-  }
-  const chunks: Buffer[] = []
-  let total = 0
-  for (;;) {
-    const { done, value } = await reader.read()
-    if (done) break
-    total += value.byteLength
-    if (total > maxBytes) {
-      await reader.cancel()
-      throw new Error('slack_file_too_large')
-    }
-    chunks.push(Buffer.from(value))
-  }
-  return Buffer.concat(chunks)
 }

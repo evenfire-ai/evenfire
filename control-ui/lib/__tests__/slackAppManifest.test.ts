@@ -73,13 +73,12 @@ describe('slackAppManifest', () => {
       'im:read',
       'mpim:read',
       'chat:write',
-      'files:read',
       'files:write',
       'users:read',
     ]) {
       expect(scopes).toContain(scope)
     }
-    expect(scopes).toHaveLength(13)
+    expect(scopes).toHaveLength(12)
   })
 
   it('disables socket mode, which this platform does not use', () => {

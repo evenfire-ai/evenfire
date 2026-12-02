@@ -2,7 +2,6 @@ import { randomBytes } from 'node:crypto'
 import http from 'node:http'
 import { validateCommunicationChannelConfig } from './channelConfigValidation'
 import { EmailAdapter, SlackAdapter, TeamsAdapter, TelegramAdapter } from './channels'
-import type { SlackSharedFileRef } from './channels/slack'
 import { deliverSlackAnswer, slackFailureReason } from './channels/slackDelivery'
 import { channelRunErrorText } from './channels/slackText'
 import { config } from './config'
@@ -1025,31 +1024,6 @@ export class ChannelReader {
     return this.adapterForChannelType(source.channelType)
   }
 
-  private async attachSlackFiles(
-    message: Message,
-    files: SlackSharedFileRef[] | undefined
-  ): Promise<void> {
-    if (!files || files.length === 0) return
-    const adapter = this.adapterForMessage(message)
-    if (!(adapter instanceof SlackAdapter)) {
-      const names = files.map(file => file.name || file.id).join(', ')
-      message.content = `${message.content}\n\n[Attached ${names}, but the file contents were not available.]`
-      return
-    }
-    try {
-      const appendix = await adapter.inlineSharedFiles(files)
-      if (appendix) message.content = `${message.content}\n\n${appendix}`
-    } catch (err) {
-      console.error(
-        JSON.stringify({
-          level: 'error',
-          msg: 'slack_file_inline_failed',
-          code: err instanceof Error ? err.message : 'unknown',
-        })
-      )
-    }
-  }
-
   private slackMessageFromHandoff(handoff: SlackMessageHandoff): Message | null {
     const providerTarget = handoff.providerTarget
     if (
@@ -1208,7 +1182,6 @@ export class ChannelReader {
       if (request.workflowRunId) {
         await this.deliverProviderWorkflowResult(message, request.workflowRunId)
       } else {
-        if (request.slackFiles?.length) message.slackFiles = request.slackFiles
         await this.handleMessages([message])
       }
       return { ok: true }
@@ -1701,6 +1674,7 @@ export class ChannelReader {
 
       // Check if this is an approval/denial command
       const runtimeContent = contentWithoutAddressedBotMention(msg)
+      const runtimeMsg = runtimeContent === msg.content ? msg : { ...msg, content: runtimeContent }
       const trimmed = runtimeContent.trim().toLowerCase()
       const toolApprovalAction = parseToolApprovalAction(runtimeContent)
       if (toolApprovalAction && 'rejected' in toolApprovalAction) {
@@ -1737,15 +1711,6 @@ export class ChannelReader {
         await this.handleApprovalCommand(msg, trimmed.replace(/^\\/, '/') as ToolApprovalDecision)
         continue
       }
-
-      if (msg.channelType === 'slack' && msg.slackFiles?.length) {
-        await this.attachSlackFiles(msg, msg.slackFiles)
-      }
-      const runtimeContentAfterFiles = contentWithoutAddressedBotMention(msg)
-      const runtimeMsg =
-        runtimeContentAfterFiles === msg.content
-          ? msg
-          : { ...msg, content: runtimeContentAfterFiles }
 
       // Forward to mcp-host
       console.log('[Main] Forwarding message to mcp-host...')
