@@ -839,6 +839,9 @@ export function useAuthController({
    */
   const handleStartBrowserSignIn = useCallback(async () => {
     if (bootingRef.current || busyRef.current || authTransitioningRef.current) return
+    // A new sign-in from this screen, as `handlePasswordLogin` clears it: the switch offer
+    // belongs to an earlier failed password login, and would show again after the next sign-out.
+    setBackendSwitchHint(null)
     setBusy(true)
     try {
       await startBrowserSignIn()

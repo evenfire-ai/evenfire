@@ -1189,6 +1189,29 @@ describe('useAuthController: the auth gates and a browser sign-in (D14)', () => 
     )
   })
 
+  it('R5-C1 clears the backend switch offer when a browser sign-in starts', async () => {
+    const { harness, bridge } = await createSignInMain()
+    const page = await mountAuthPage(bridge)
+    // Main's own offer, as a failed password login leaves it (the switch row's setup).
+    const switchRow = ENVIRONMENT_CHANGE_ROWS.find(
+      row => row.handler === 'handleSwitchLoginBackend'
+    )
+    if (!switchRow?.prepare) throw new Error('the switch row sets no offer')
+    await switchRow.prepare(page, harness)
+    expect(page.controller().backendSwitchHint, 'the page offers the switch').not.toBeNull()
+    expect(screen.queryByText(/A local Evenfire/), 'the offer is on the page').not.toBeNull()
+
+    await act(async () => {
+      await page.controller().handleStartBrowserSignIn()
+    })
+
+    expect(page.controller().browserSignIn.phase, 'main opened the browser and waits').toBe(
+      'waiting'
+    )
+    expect(page.controller().backendSwitchHint, 'the start cleared the offer').toBeNull()
+    expect(screen.queryByText(/A local Evenfire/), 'the page no longer shows it').toBeNull()
+  })
+
   it.each(START_GUARD_ROWS.map(row => [row.flag, row] as const))(
     'ignores a start while %s is set',
     async (_flag, row) => {
