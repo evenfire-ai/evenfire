@@ -7,7 +7,7 @@ import {
   profilesSql,
   sqlLiteral,
 } from '../third-party-authn-first-party-mcphost/workflowApprovalJourney'
-import { RECIPE_NS } from '../workflowUi'
+import { EXT_API, RECIPE_NS, apiRequest } from '../workflowUi'
 
 const REPO_ROOT = path.resolve(__dirname, '../../../..')
 const SDK_RECIPE_FIXTURE = path.join(
@@ -380,21 +380,46 @@ export function purgeStaleSdkNotifications(userId: string): void {
 }
 
 /**
- * Resets the user's notification preferences to defaults so the channel
- * fallback precondition is deterministic. The SDK claim gates on
- * COALESCE(unp.channel_fallback_enabled, true) = true and matches
- * wama.medium = COALESCE(unp.preferred_medium, latest verified). A stale
- * preferences row (e.g. channel_fallback_enabled=false from a prior desktop
- * action) would correctly suppress the fallback under test, so we clear it:
- * fallback defaults back to enabled and preferred_medium falls back to the
- * single verified Telegram account. This sets up the documented prerequisite
- * (channel_fallback_enabled=true); it does not alter the behavior under test.
+ * Deletes the user's notification preferences row so every run starts from the
+ * same state. Without a row the user has not opted in: the SDK claim requires
+ * unp.channel_fallback_enabled IS TRUE, so plugin notifications are not sent to
+ * an external channel until the user turns the fallback on. Routing then falls
+ * back to the user's most recently verified active account, which is the single
+ * verified Telegram account these suites enroll. Suites that exercise the
+ * channel fallback call enableChannelFallback after this reset.
  */
 export function resetUserNotificationPreferences(userId: string): void {
   profilesSql(`
     DELETE FROM user_notification_preferences
      WHERE user_id = ${sqlLiteral(userId)};
   `)
+}
+
+/**
+ * Turns the plugin notification channel fallback on for the signed-in user
+ * through the product endpoint, the way the Desktop and Profile UI controls do:
+ * a full PUT that carries the opt-in marker (channelFallbackOptIn: true), which
+ * the server requires to turn a stored false, or a missing row, into true.
+ * preferredMedium null keeps routing on the most recently verified account.
+ */
+export async function enableChannelFallback(sessionToken: string, userId: string): Promise<void> {
+  const response = await apiRequest(
+    'PUT',
+    `${EXT_API}/api/v1/me/notification-preferences`,
+    JSON.stringify({
+      preferredMedium: null,
+      channelFallbackEnabled: true,
+      channelFallbackOptIn: true,
+    }),
+    { Authorization: `Bearer ${sessionToken}` }
+  )
+  expect(response.status, response.body).toBe(200)
+  const stored = profilesSql(`
+    SELECT channel_fallback_enabled::text
+      FROM user_notification_preferences
+     WHERE user_id = ${sqlLiteral(userId)};
+  `)
+  expect(stored, 'the opt-in PUT should store channel_fallback_enabled = true').toBe('true')
 }
 
 export function fetchNotificationDeliveryRow(notificationId: string): {
