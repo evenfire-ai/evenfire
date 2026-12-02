@@ -578,18 +578,21 @@ describe('chat link activation — EvenDrive share links (I-12)', () => {
   })
 
   it.each([
-    ['web then gfs, released last-first', 'web', [1, 0]],
-    ['web then gfs, released in order', 'web', [0, 1]],
-    ['gfs then web, released last-first', 'gfs', [1, 0]],
-    ['gfs then web, released in order', 'gfs', [0, 1]],
+    ['share link then gfs, released last-first', 'share', [1, 0]],
+    ['share link then gfs, released in order', 'share', [0, 1]],
+    ['gfs then share link, released last-first', 'gfs', [1, 0]],
+    ['gfs then share link, released in order', 'gfs', [0, 1]],
   ] as const)('the second of two clicks wins: %s', async (_, first, order) => {
     const { gate, release } = manualGates()
     const h = createHarness(gate)
     const hrefs =
-      first === 'web' ? [shareLink(), 'gfs://main/md0'] : ['gfs://main/dir0', shareLink()]
+      first === 'share' ? [shareLink(), 'gfs://main/md0'] : ['gfs://main/dir0', shareLink()]
     await h.clickGfs(hrefs[0]!, DIR0)
     await h.clickGfs(hrefs[1]!, MD0)
     for (const index of order) await release(index)
+    expect(h.resolveCalls).toEqual(
+      first === 'share' ? [SHARE_URI, 'gfs://main/md0'] : ['gfs://main/dir0', SHARE_URI]
+    )
     expect(h.tabs()).toEqual(['chat', `preview:${resourceFor(MD0).gfsUri}:markdown`])
     expect(h.activeKey()).toBe(`preview:${resourceFor(MD0).gfsUri}:markdown`)
     expect(h.openUrl).not.toHaveBeenCalled()
