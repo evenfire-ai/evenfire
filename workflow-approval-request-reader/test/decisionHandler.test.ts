@@ -717,3 +717,74 @@ describe('Slack bot mention strip (R1-H1)', () => {
     expect(elapsedMs).toBeLessThan(1000)
   })
 })
+
+describe('Slack file names', () => {
+  // A file object with the recorded file_share key set; only id, name and title vary.
+  function slackFile(id: string, name: string, title: string): Record<string, unknown> {
+    return {
+      created: 1710000000,
+      display_as_bot: false,
+      edit_link: `https://fixture-workspace.slack.com/files/U123/${id}/file/edit`,
+      editable: true,
+      external_type: '',
+      file_access: 'visible',
+      filetype: 'text',
+      has_rich_preview: false,
+      id,
+      is_external: false,
+      is_modified_by_ai: false,
+      is_public: false,
+      lines: 1,
+      lines_more: 0,
+      mimetype: 'text/plain',
+      mode: 'snippet',
+      name,
+      permalink: `https://fixture-workspace.slack.com/files/U123/${id}/file`,
+      permalink_public: `https://slack-files.com/T123-${id}-fixture`,
+      pretty_type: 'Plain Text',
+      preview: 'fixture text',
+      preview_highlight: '<div>fixture text</div>',
+      preview_is_truncated: false,
+      public_url_shared: false,
+      size: 12,
+      skipped_shares: true,
+      timestamp: 1710000000,
+      title,
+      url_private: `https://files.slack.com/files-pri/T123-${id}/file`,
+      url_private_download: `https://files.slack.com/files-pri/T123-${id}/download/file`,
+      user: 'U123',
+      user_team: 'T123',
+      username: '',
+    }
+  }
+
+  it('a Slack file takes its trimmed name, else its trimmed title', () => {
+    const command = normalizeSlackMessage({
+      type: 'event_callback',
+      team_id: 'T123',
+      event_id: 'Ev0FILENAMES01',
+      event: {
+        type: 'message',
+        subtype: 'file_share',
+        user: 'U123',
+        channel: 'D123',
+        channel_type: 'im',
+        text: '',
+        ts: '1710000980.000001',
+        event_ts: '1710000980.000001',
+        client_msg_id: '00000000-0000-4000-8000-0000000000c1',
+        files: [
+          slackFile('F0FIXTURE11', '   ', ' Report Q3 '),
+          slackFile('F0FIXTURE12', ' a.txt ', 'A text file'),
+          slackFile('F0FIXTURE13', '  ', '  '),
+        ],
+      },
+    })
+    // Same values as the Channel Reader's former file extractor gave for these files.
+    expect(command?.attachments?.map(item => [item.providerAttachmentId, item.filename])).toEqual([
+      ['F0FIXTURE11', 'Report Q3'],
+      ['F0FIXTURE12', 'a.txt'],
+      ['F0FIXTURE13', null],
+    ])
+  })
+})

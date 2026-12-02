@@ -454,7 +454,7 @@ function extractSlackAttachments(event: Record<string, unknown>): ProviderAttach
     const file = asRecord(rawFile)
     const fileId = asString(file.id)
     if (!fileId) continue
-    const filename = typeof file.name === 'string' && file.name.trim().length > 0 ? file.name : null
+    const filename = asString(file.name) || asString(file.title) || null
     const declaredMediaType = asString(file.mimetype) || null
     const reportedSizeBytes =
       typeof file.size === 'number' && Number.isFinite(file.size) && file.size >= 0
