@@ -23,12 +23,18 @@ export async function getUserNotificationPreferences(
   db: DbClient = pool
 ): Promise<UserNotificationPreferences> {
   const [prefsResult, mediaResult] = await Promise.all([
+    // The preferred account is reported only while it is an active account
+    // owned by the user; the stored row is not rewritten by a read.
     db.query(
-      `SELECT preferred_medium AS "preferredMedium",
-              preferred_account_id AS "preferredAccountId",
-              channel_fallback_enabled AS "channelFallbackEnabled"
-         FROM user_notification_preferences
-        WHERE user_id = $1`,
+      `SELECT unp.preferred_medium AS "preferredMedium",
+              pa.id AS "preferredAccountId",
+              unp.channel_fallback_enabled AS "channelFallbackEnabled"
+         FROM user_notification_preferences unp
+         LEFT JOIN workflow_approval_medium_accounts pa
+           ON pa.id = unp.preferred_account_id
+          AND pa.user_id = unp.user_id
+          AND pa.disabled_at IS NULL
+        WHERE unp.user_id = $1`,
       [userId]
     ),
     db.query(
@@ -52,10 +58,14 @@ export async function getUserNotificationPreferences(
     .map(row => normalizePreferredMedium(row.medium))
     .filter((medium): medium is WorkflowApprovalNotificationMedium => medium !== null)
 
+  // The preferred medium is reported only while the user has an active account
+  // in it, so a client that echoes the read never sends an unusable medium.
+  const storedMedium = normalizePreferredMedium(prefsRow?.preferredMedium)
   return {
-    preferredMedium: normalizePreferredMedium(prefsRow?.preferredMedium),
+    preferredMedium: storedMedium && verifiedMedia.includes(storedMedium) ? storedMedium : null,
     preferredAccountId: prefsRow?.preferredAccountId ?? null,
-    channelFallbackEnabled: prefsRow?.channelFallbackEnabled ?? true,
+    // The external channel fallback is opt-in: no row means off.
+    channelFallbackEnabled: prefsRow?.channelFallbackEnabled ?? false,
     verifiedMedia,
   }
 }
@@ -66,6 +76,7 @@ export async function upsertUserNotificationPreferences(
     preferredMedium?: unknown
     preferredAccountId?: unknown
     channelFallbackEnabled?: unknown
+    channelFallbackOptIn?: unknown
   },
   db: DbClient = pool
 ): Promise<UserNotificationPreferences> {
@@ -83,6 +94,10 @@ export async function upsertUserNotificationPreferences(
     throw new Error('invalid_channel_fallback_enabled')
   }
   const channelFallbackEnabled = input.channelFallbackEnabled
+  if (input.channelFallbackOptIn !== undefined && typeof input.channelFallbackOptIn !== 'boolean') {
+    throw new Error('invalid_channel_fallback_opt_in')
+  }
+  const optIn = input.channelFallbackOptIn === true
 
   // preferredAccountId is OPTIONAL (backward-compatible): undefined preserves the
   // stored value; null clears it; a UUID is validated for ownership + active state.
@@ -114,10 +129,19 @@ export async function upsertUserNotificationPreferences(
     }
   }
 
-  await db.query(
+  // Opt-in rule, decided inside the write statement: the fallback can be
+  // turned on only by a request that carries channelFallbackOptIn: true, or over
+  // a stored true (a missing row counts as false). For an existing row the
+  // DO UPDATE ... WHERE is evaluated on the row version it locks, so a
+  // concurrent writer's committed value decides. A stale client copy of true
+  // therefore cannot turn a stored false back on; nothing is written.
+  const written = await db.query(
     `INSERT INTO user_notification_preferences
        (user_id, preferred_medium, preferred_account_id, channel_fallback_enabled, updated_at)
-     VALUES ($1, $2, $3, $4, NOW())
+     SELECT $1::uuid, $2::text, $3::uuid, $4::boolean, NOW()
+      WHERE NOT $4::boolean
+         OR $6::boolean
+         OR EXISTS (SELECT 1 FROM user_notification_preferences cur WHERE cur.user_id = $1::uuid)
      ON CONFLICT (user_id) DO UPDATE
        SET preferred_medium = EXCLUDED.preferred_medium,
            preferred_account_id = CASE
@@ -125,9 +149,16 @@ export async function upsertUserNotificationPreferences(
              ELSE user_notification_preferences.preferred_account_id
            END,
            channel_fallback_enabled = EXCLUDED.channel_fallback_enabled,
-           updated_at = NOW()`,
-    [userId, preferredMedium, preferredAccountId, channelFallbackEnabled, accountProvided]
+           updated_at = NOW()
+       WHERE NOT EXCLUDED.channel_fallback_enabled
+          OR $6::boolean
+          OR user_notification_preferences.channel_fallback_enabled
+     RETURNING user_id`,
+    [userId, preferredMedium, preferredAccountId, channelFallbackEnabled, accountProvided, optIn]
   )
+  if ((written.rowCount ?? 0) === 0) {
+    throw new Error('channel_fallback_opt_in_required')
+  }
 
   return getUserNotificationPreferences(userId, db)
 }
