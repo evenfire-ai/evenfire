@@ -1,5 +1,12 @@
 import { parseTaskKey } from '@contexts/AgentTaskTrackerContext'
 import { hostApprovalModeEpoch } from '@lib/hostApprovalModeStore'
+import {
+  type HostWakePhase,
+  type HostWakeStore,
+  PROBE_TIMEOUT_MS,
+  type RequestWakeOutcome,
+  type WakeReason,
+} from '@lib/hostWakeStore'
 import type { SessionMessagesQuery, SessionMessagesResult } from '../../../../src/types'
 import type { SessionFsmStore } from './sessionFsm'
 
@@ -36,6 +43,68 @@ export type ReconcileOutcome =
   | 'offline'
   | 'error'
   | 'noop'
+  /** Wake-aware runs only: the host is asleep and a wake is pending. */
+  | 'waking'
+  /** Wake-aware runs only: the pending wake ran past its deadline. */
+  | 'failed'
+
+/**
+ * The host-wake side of a wake-aware reconcile. Optional so a deployment (or
+ * test) without the wake store keeps the plain offline behaviour.
+ */
+export interface ReconcileWakeDeps {
+  hostWakePhase: (agentRef: string) => HostWakePhase
+  requestWake: (
+    agentRef: string,
+    options: { fresh: boolean; reason: WakeReason }
+  ) => Promise<RequestWakeOutcome>
+  scopeGeneration: () => number
+  /**
+   * Wake-free status probe. Resolves `true` on a 200 (already recorded as a
+   * proof of life), `false` on any other answer or the probe timeout.
+   */
+  probeHostAlive: (agentRef: string) => Promise<boolean>
+  /**
+   * Spends the opening's single availability wake. `false` when that opening
+   * already spent it and no settled reconcile or Retry restored it since.
+   */
+  spendAvailabilityWake: (opening: symbol) => boolean
+}
+
+/**
+ * The wake deps over a (possibly replaced) store. `spentOpenings` is the V20
+ * record the opening's owner also clears when it gives the wake back.
+ */
+export function createReconcileWakeDeps(options: {
+  store: () => HostWakeStore | undefined
+  getHostStatus: (agentRef: string, options: { timeoutMs: number }) => Promise<unknown>
+  spentOpenings: Set<symbol>
+}): ReconcileWakeDeps {
+  const { store, getHostStatus, spentOpenings } = options
+  return {
+    hostWakePhase: agentRef => store()?.hostWakePhase(agentRef) ?? 'idle',
+    requestWake: async (agentRef, wakeOptions) =>
+      store()?.requestWake(agentRef, wakeOptions) ?? { result: 'held' },
+    scopeGeneration: () => store()?.scopeGeneration() ?? -1,
+    probeHostAlive: async agentRef => {
+      const current = store()
+      if (!current) return false
+      const scope = current.scopeGeneration()
+      try {
+        await getHostStatus(agentRef, { timeoutMs: PROBE_TIMEOUT_MS })
+      } catch {
+        return false
+      }
+      current.noteHostAlive(agentRef, scope)
+      return true
+    },
+    spendAvailabilityWake: opening => {
+      if (spentOpenings.has(opening)) return false
+      spentOpenings.add(opening)
+      return true
+    },
+  }
+}
 
 export interface ReconcileChatDeps {
   fsm: SessionFsmStore
@@ -89,6 +158,11 @@ export interface ReconcileChatDeps {
   revokeAccess: (chatKey: string) => void
   holdAccess: (chatKey: string) => void
   isNetworkError: (err: unknown) => boolean
+  /**
+   * A `host_waking:`/`host_draining:` projection carries no HTTP status, so
+   * `isNetworkError` does not see it.
+   */
+  isHostAvailabilityError?: (err: unknown) => boolean
   isHttp404: (err: unknown) => boolean
   isAuthorizationError: (err: unknown) => boolean
   isConfirmedHostAccessRevoked: (err: unknown) => boolean
@@ -97,6 +171,7 @@ export interface ReconcileChatDeps {
   isStillRelevant?: (chatKey: string) => boolean
   networkRetryAttempts?: number
   networkRetryBackoffMs?: readonly number[]
+  wake?: ReconcileWakeDeps
 }
 
 export interface ReconcileChatArgs {
@@ -114,6 +189,29 @@ export interface ReconcileChatArgs {
    * it and stay always-relevant. Replaces the Phase-2 AbortController.
    */
   isRelevant?: () => boolean
+  /**
+   * The caller opened (or retries) this chat and owns its wake: availability
+   * errors are not retried in-run (rpc-proxy already held the read), a pending
+   * wake yields `waking`/`failed`, and an idle host gets one availability wake
+   * per `opening`. Only the first caller of a run decides its mode.
+   */
+  wakeAware?: boolean
+  /** The opening's token (the chat switch request). Required with `wakeAware`. */
+  opening?: symbol
+}
+
+export interface ReconcileResult {
+  /** Projected for this caller: a non-wake-aware caller sees `waking`/`failed` as `offline`. */
+  outcome: ReconcileOutcome
+  /** This caller coalesced onto a run another caller started. */
+  joined: boolean
+  /** The run is wake-aware and belongs to this caller's opening. */
+  sameOpening: boolean
+  /**
+   * The run handed a host answer to `settleIdle`/`attachLiveTask` and did not
+   * end in `stale_drop`, whatever outcome name that produced.
+   */
+  settled: boolean
 }
 
 export interface ReconcileChat {
@@ -126,6 +224,8 @@ export interface ReconcileChat {
    * run's outcome (single-flight); silent callers (switchToChat) just ignore it.
    */
   (chatKey: string, args: ReconcileChatArgs): Promise<ReconcileOutcome>
+  /** Same gate, with the per-caller facts a wake-aware caller chains on. */
+  detailed: (chatKey: string, args: ReconcileChatArgs) => Promise<ReconcileResult>
   /** Whether a reconcile is currently in flight for the chat (single-flight). */
   isInFlight: (chatKey: string) => boolean
   /** Invalidate and detach the current run for one chat while leaving others alone. */
@@ -149,8 +249,19 @@ function errMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err)
 }
 
+interface RunResult {
+  outcome: ReconcileOutcome
+  settled: boolean
+}
+
+interface InFlightRun {
+  promise: Promise<RunResult>
+  wakeAware: boolean
+  opening: symbol | undefined
+}
+
 export function createReconcileChat(deps: ReconcileChatDeps): ReconcileChat {
-  const inFlight = new Map<string, Promise<ReconcileOutcome>>()
+  const inFlight = new Map<string, InFlightRun>()
   // The best `taskIdHint` seen for the in-flight run per chatKey. A coalesced
   // second caller (single-flight below) would otherwise silently drop its hint,
   // so a hint-less run started first could skip the idle durable `getTaskResult`
@@ -161,14 +272,19 @@ export function createReconcileChat(deps: ReconcileChatDeps): ReconcileChat {
   const chatGenerations = new Map<string, number>()
   const attempts = deps.networkRetryAttempts ?? DEFAULT_RETRY_ATTEMPTS
   const backoff = deps.networkRetryBackoffMs ?? DEFAULT_RETRY_BACKOFF_MS
+  const isHostAvailabilityError = deps.isHostAvailabilityError ?? (() => false)
   // Bumped by `reset()`; a run started under an older generation is no longer
   // relevant (its session/team was torn down).
   let generation = 0
+
+  const isAvailabilityError = (err: unknown) =>
+    deps.isNetworkError(err) || isHostAvailabilityError(err)
 
   async function fetchWithRetry(
     agentRef: string,
     chatId: string,
     stillRelevant: () => boolean,
+    wakeAware: boolean,
     query?: SessionMessagesQuery
   ): Promise<SessionMessagesResult | undefined> {
     for (let attempt = 0; attempt < attempts; attempt++) {
@@ -181,9 +297,13 @@ export function createReconcileChat(deps: ReconcileChatDeps): ReconcileChat {
         // The outer catch checks the principal/team generation before revoking.
         if (deps.isAuthorizationError(err)) throw err
         if (!stillRelevant()) return undefined
-        // Transport failures retry with backoff. An ambiguous 404 and an
-        // authorization rejection reach the classification branch immediately.
-        if (!deps.isNetworkError(err) || attempt === attempts - 1) throw err
+        // A background recovery (not wake-aware) retries transport and
+        // host-availability failures with backoff, so it rides out a cold host
+        // (3 holds of up to 48s). A wake-aware run retries nothing in-run, not
+        // even a network error: it classifies the failure at once, asks its
+        // opening's availability wake when the host reads idle, and its caller
+        // schedules the retry (V15) while the banner covers the wait.
+        if (wakeAware || !isAvailabilityError(err) || attempt === attempts - 1) throw err
       }
       if (!stillRelevant()) return undefined
       await delay(backoff[attempt] ?? backoff[backoff.length - 1] ?? 600)
@@ -191,10 +311,15 @@ export function createReconcileChat(deps: ReconcileChatDeps): ReconcileChat {
     return undefined
   }
 
-  async function run(chatKey: string, args: ReconcileChatArgs): Promise<ReconcileOutcome> {
+  async function run(
+    chatKey: string,
+    args: ReconcileChatArgs,
+    wakeAware: boolean
+  ): Promise<RunResult> {
     const startGeneration = generation
     const startChatGeneration = chatGenerations.get(chatKey) ?? 0
     const { agentRef, chatId } = parseTaskKey(chatKey)
+    const wake = wakeAware ? deps.wake : undefined
     // Relevant only while (a) no `reset()` happened since this run began AND (b)
     // the injected chat-level guard still holds.
     const stillRelevant = () =>
@@ -210,19 +335,36 @@ export function createReconcileChat(deps: ReconcileChatDeps): ReconcileChat {
     const approvalReadEpoch = hostApprovalModeEpoch(agentRef, chatId)
     deps.fsm.dispatch(chatKey, { type: 'RECONCILE_STARTED' })
     let outcome: ReconcileOutcome = 'noop'
-    try {
-      const resp = await fetchWithRetry(agentRef, chatId, stillRelevant, args.messagesQuery)
-      if (!resp) {
-        outcome = 'noop'
-        return outcome
-      }
-      if (!stillRelevant()) {
-        outcome = 'stale_drop'
-        return outcome
-      }
+    let settled = false
+    const wentOffline = () => deps.fsm.dispatch(chatKey, { type: 'WENT_OFFLINE' })
+
+    const classifyAccess = (err: unknown): ReconcileOutcome | null => {
+      // An authority rejection applies to the Host, even if the user switched
+      // from chat A to B while A's request was pending. The reset generation is
+      // the principal/team boundary; an old scope cannot revoke a new one.
+      if (!deps.isAuthorizationError(err) || generation !== startGeneration) return null
+      const confirmed = deps.isConfirmedHostAccessRevoked(err)
+      if (confirmed) deps.revokeAccess(chatKey)
+      else deps.holdAccess(chatKey)
+      deps.fsm.dispatch(chatKey, { type: 'RESET' })
+      return confirmed ? 'revoked' : 'authority_unverified'
+    }
+
+    const logFailure = (err: unknown) => {
+      // Log the message only (not the raw error object, which may echo a server
+      // response body) — matching the tracker's telemetry style.
+      console.error('[reconcileChat] failed', {
+        chatKey,
+        reason: args.reason,
+        message: errMessage(err),
+      })
+    }
+
+    const settle = async (resp: SessionMessagesResult): Promise<ReconcileOutcome> => {
+      if (!stillRelevant()) return 'stale_drop'
       const serverLive =
         (resp.state === 'processing' || resp.state === 'awaiting_approval') && !!resp.activeTaskId
-      outcome = serverLive
+      const settledOutcome = serverLive
         ? await deps.attachLiveTask(chatKey, resp, snapshotEpoch, approvalReadEpoch, stillRelevant)
         : await deps.settleIdle(
             chatKey,
@@ -232,37 +374,159 @@ export function createReconcileChat(deps: ReconcileChatDeps): ReconcileChat {
             inFlightHint.get(chatKey) ?? args.taskIdHint,
             stillRelevant
           )
-      return outcome
-    } catch (err) {
-      // An authority rejection applies to the Host, even if the user switched
-      // from chat A to B while A's request was pending. The reset generation is
-      // the principal/team boundary; an old scope cannot revoke a new one.
-      if (deps.isAuthorizationError(err) && generation === startGeneration) {
-        const confirmed = deps.isConfirmedHostAccessRevoked(err)
-        if (confirmed) deps.revokeAccess(chatKey)
-        else deps.holdAccess(chatKey)
-        deps.fsm.dispatch(chatKey, { type: 'RESET' })
-        outcome = confirmed ? 'revoked' : 'authority_unverified'
-      } else if (!stillRelevant()) {
-        outcome = 'stale_drop'
-        return outcome
-      } else if (deps.isHttp404(err) || deps.isNetworkError(err)) {
-        // A transcript 404 is anti-enumeration and can also occur while a Host
-        // wakes. It does not prove the session was deleted. Keep the local chat,
-        // selection and draft for a later successful reconcile.
-        deps.fsm.dispatch(chatKey, { type: 'WENT_OFFLINE' })
-        outcome = 'offline'
-      } else {
-        // Log the message only (not the raw error object, which may echo a server
-        // response body) — matching the tracker's telemetry style.
-        console.error('[reconcileChat] failed', {
-          chatKey,
-          reason: args.reason,
-          message: errMessage(err),
-        })
-        outcome = 'error'
+      settled = settledOutcome !== 'stale_drop'
+      return settledOutcome
+    }
+
+    // Every wake-aware exit that leaves the chat without a transcript writes
+    // `offline`, so the active chat shows the wake banner (pending phase) or
+    // the offline indicator with Retry (idle phase), whichever way the phase
+    // later returns to idle.
+    const offlineWithPhase = (): ReconcileOutcome => {
+      wentOffline()
+      const phase = wake?.hostWakePhase(agentRef) ?? 'idle'
+      return phase === 'waking' ? 'waking' : phase === 'failed' ? 'failed' : 'offline'
+    }
+
+    const wakeBranch = async (err: unknown, w: ReconcileWakeDeps): Promise<ReconcileOutcome> => {
+      const scope = w.scopeGeneration()
+      const stillOurs = () => w.scopeGeneration() === scope && stillRelevant()
+      const phase = w.hostWakePhase(agentRef)
+      if (phase !== 'idle') {
+        if (phase === 'failed' || !deps.isHttp404(err)) return offlineWithPhase()
+        // A 404 while waking may be a chat the host does not have (a local
+        // draft). A 200 from the status probe proves the host is up, so the
+        // 404 is not about sleep and never prolongs `waking`.
+        const alive = await w.probeHostAlive(agentRef)
+        if (!stillOurs()) return 'stale_drop'
+        if (alive) {
+          wentOffline()
+          return 'offline'
+        }
+        return offlineWithPhase()
       }
-      return outcome
+      if (deps.isHttp404(err)) {
+        wentOffline()
+        return 'offline'
+      }
+      const opening = args.opening
+      if (!opening || !w.spendAvailabilityWake(opening)) {
+        wentOffline()
+        return 'offline'
+      }
+      const answer = await w.requestWake(agentRef, { fresh: true, reason: 'availability' })
+      if (!stillOurs()) return 'stale_drop'
+      // The hold already governs the entry.
+      if (answer.result === 'held') return 'noop'
+      // Re-read the phase instead of comparing attempts: this very request
+      // bumps the attempt, and another opening may have armed the wake meanwhile.
+      if (w.hostWakePhase(agentRef) !== 'idle') return offlineWithPhase()
+      if (answer.result === 'access-denied') {
+        // The original error was about availability; the wake is the only
+        // answer the server gave about access, so it is classified as one.
+        const access = classifyAccess(answer.error)
+        if (access) return access
+        wentOffline()
+        return 'offline'
+      }
+      if (answer.discardedBy !== 'alive') {
+        wentOffline()
+        return 'offline'
+      }
+      // Another chat of this host proved it alive while the wake was in
+      // flight: one more read before giving up on this chat.
+      let retried: SessionMessagesResult | undefined
+      try {
+        retried = await deps.loadSessionMessages(
+          agentRef,
+          chatId,
+          args.messagesQuery,
+          stillRelevant
+        )
+      } catch (retryErr) {
+        const access = classifyAccess(retryErr)
+        if (access) return access
+        if (!stillRelevant()) return 'stale_drop'
+        if (!deps.isHttp404(retryErr) && !isAvailabilityError(retryErr)) {
+          logFailure(retryErr)
+          wentOffline()
+          return 'error'
+        }
+        wentOffline()
+        return 'offline'
+      }
+      if (!retried) return 'stale_drop'
+      try {
+        return await settle(retried)
+      } catch (settleErr) {
+        logFailure(settleErr)
+        return 'error'
+      }
+    }
+
+    const onFetchError = async (err: unknown): Promise<ReconcileOutcome> => {
+      const access = classifyAccess(err)
+      if (access) return access
+      if (!stillRelevant()) return 'stale_drop'
+      const unreachable = deps.isHttp404(err) || isAvailabilityError(err)
+      if (!wake) {
+        if (unreachable) {
+          // A transcript 404 is anti-enumeration and can also occur while a Host
+          // wakes. It does not prove the session was deleted. Keep the local chat,
+          // selection and draft for a later successful reconcile.
+          wentOffline()
+          return 'offline'
+        }
+        logFailure(err)
+        return 'error'
+      }
+      if (!unreachable) {
+        // The host answered with a failure for this chat (e.g. a 500 while
+        // warming up). The wake-aware caller is the active chat, so it gets the
+        // offline indicator with Retry instead of a bare transcript.
+        logFailure(err)
+        wentOffline()
+        return 'error'
+      }
+      return wakeBranch(err, wake)
+    }
+
+    try {
+      let resp: SessionMessagesResult | undefined
+      try {
+        resp = await fetchWithRetry(
+          agentRef,
+          chatId,
+          stillRelevant,
+          wake !== undefined,
+          args.messagesQuery
+        )
+      } catch (err) {
+        outcome = await onFetchError(err)
+        return { outcome, settled }
+      }
+      if (!resp) {
+        outcome = 'noop'
+        return { outcome, settled }
+      }
+      if (!stillRelevant()) {
+        outcome = 'stale_drop'
+        return { outcome, settled }
+      }
+      try {
+        outcome = await settle(resp)
+      } catch (err) {
+        // A failure persisting what the host answered (IPC, disk) is not about
+        // the host: a wake-aware caller does not get the offline indicator, since
+        // Retry would only buy a fresh wake.
+        if (wake && !deps.isAuthorizationError(err)) {
+          logFailure(err)
+          outcome = 'error'
+        } else {
+          outcome = await onFetchError(err)
+        }
+      }
+      return { outcome, settled }
     } finally {
       // RESET already tore the entry down on revocation; re-dispatching FINISHED would
       // resurrect an empty entry, so skip the finalizer in that case.
@@ -278,8 +542,29 @@ export function createReconcileChat(deps: ReconcileChatDeps): ReconcileChat {
     }
   }
 
-  const reconcile = ((chatKey: string, args: ReconcileChatArgs): Promise<ReconcileOutcome> => {
-    // Single-flight: coalesce a concurrent trigger onto the running promise.
+  const projectFor = (
+    args: ReconcileChatArgs,
+    joined: boolean,
+    runEntry: InFlightRun,
+    result: RunResult
+  ): ReconcileResult => {
+    const callerWakeAware = args.wakeAware === true && deps.wake !== undefined
+    const outcome =
+      !callerWakeAware && (result.outcome === 'waking' || result.outcome === 'failed')
+        ? 'offline'
+        : result.outcome
+    return {
+      outcome,
+      joined,
+      sameOpening:
+        runEntry.wakeAware && args.opening !== undefined && runEntry.opening === args.opening,
+      settled: result.settled,
+    }
+  }
+
+  const detailed = (chatKey: string, args: ReconcileChatArgs): Promise<ReconcileResult> => {
+    // Single-flight: coalesce a concurrent trigger onto the running promise. The
+    // run keeps its first caller's relevance, opening and mode.
     const existing = inFlight.get(chatKey)
     if (existing) {
       // Adopt a taskIdHint the in-flight run lacks so its idle durable fallback
@@ -288,20 +573,32 @@ export function createReconcileChat(deps: ReconcileChatDeps): ReconcileChat {
       if (args.taskIdHint && !inFlightHint.get(chatKey)) {
         inFlightHint.set(chatKey, args.taskIdHint)
       }
-      return existing
+      return existing.promise.then(result => projectFor(args, true, existing, result))
     }
     inFlightHint.set(chatKey, args.taskIdHint)
-    const promise = run(chatKey, args).finally(() => {
+    const wakeAware =
+      args.wakeAware === true && args.opening !== undefined && deps.wake !== undefined
+    const entry: InFlightRun = {
+      promise: Promise.resolve({ outcome: 'noop', settled: false }),
+      wakeAware,
+      opening: wakeAware ? args.opening : undefined,
+    }
+    const promise = run(chatKey, args, wakeAware).finally(() => {
       // reset() permits a fresh reconcile for the same key while this older
       // promise is still settling. Only clear the entry we actually own.
-      if (inFlight.get(chatKey) === promise) {
+      if (inFlight.get(chatKey) === entry) {
         inFlight.delete(chatKey)
         inFlightHint.delete(chatKey)
       }
     })
-    inFlight.set(chatKey, promise)
-    return promise
-  }) as ReconcileChat
+    entry.promise = promise
+    inFlight.set(chatKey, entry)
+    return promise.then(result => projectFor(args, false, entry, result))
+  }
+
+  const reconcile = ((chatKey: string, args: ReconcileChatArgs): Promise<ReconcileOutcome> =>
+    detailed(chatKey, args).then(result => result.outcome)) as ReconcileChat
+  reconcile.detailed = detailed
   reconcile.isInFlight = (chatKey: string) => inFlight.has(chatKey)
   reconcile.supersede = (chatKey: string) => {
     if (inFlight.has(chatKey)) {

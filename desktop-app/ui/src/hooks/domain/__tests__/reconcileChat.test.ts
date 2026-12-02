@@ -176,10 +176,10 @@ describe('reconcileChat — single-flight', () => {
     const reconcile = createReconcileChat(deps)
     const p1 = reconcile(chatKey, { reason: 'a' })
     const p2 = reconcile(chatKey, { reason: 'b' })
-    expect(p1).toBe(p2) // same promise
+    // Each caller gets its own projection of the one run, not the same promise.
     expect(reconcile.isInFlight(chatKey)).toBe(true)
     resolveFirst(idleResp())
-    await p1
+    expect(await p2).toBe(await p1)
     expect(load).toHaveBeenCalledTimes(1) // second call coalesced, not re-fetched
     expect(reconcile.isInFlight(chatKey)).toBe(false)
     // A later, separate trigger runs fresh (resolves immediately).
@@ -355,9 +355,8 @@ describe('reconcileChat — single-flight', () => {
     // caller coalesces onto it.
     const p1 = reconcile(chatKey, { reason: 'back_online' })
     const p2 = reconcile(chatKey, { reason: 'stream_lost', taskIdHint: 'task-7' })
-    expect(p1).toBe(p2)
     resolveFirst(idleResp())
-    await p1
+    await Promise.all([p1, p2])
     // settleIdle must receive the donated hint (would have been `undefined` before M6).
     expect(settleIdle).toHaveBeenCalledWith(
       chatKey,

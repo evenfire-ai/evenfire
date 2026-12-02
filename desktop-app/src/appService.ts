@@ -5628,16 +5628,24 @@ export class AppService {
         query
       )
     } catch (error) {
+      // rpc-proxy's 503 after the wake hold says the host is still waking: the
+      // renderer's reconcile keys its wake handling off this projection.
+      const availabilityError = AppService.toHostAvailabilityError(targetHostRef, error)
+      if (availabilityError) throw availabilityError
       if (AppService.shouldRefreshRpcToken(error)) {
         this.rpcTokenManager.clear()
         const retried = await this.issueRpcTokenForHostRefs(HOST_SESSION_SCOPES, effectiveHostRefs)
-        return this.rpcClient.loadSessionMessages(
-          retried.token,
-          targetHostRef,
-          agent,
-          chatId,
-          query
-        )
+        try {
+          return await this.rpcClient.loadSessionMessages(
+            retried.token,
+            targetHostRef,
+            agent,
+            chatId,
+            query
+          )
+        } catch (retryError) {
+          throw AppService.toHostAvailabilityError(targetHostRef, retryError) ?? retryError
+        }
       }
       throw error
     }

@@ -4873,6 +4873,25 @@ body.sidebar-resizing {
   opacity: 0.9;
 }
 
+/* The offline variant carries Retry, so it takes clicks; the others stay
+ * click-through over the thread. */
+.agent-chat-sync-indicator--offline {
+  pointer-events: auto;
+}
+
+.agent-chat-sync-indicator-action {
+  margin-left: var(--space-1);
+}
+
+/* Wake banner of the active chat's host, floated above the composer on the
+ * opposite side of the sync indicator so "Syncing…" stays visible beside it. */
+.agent-chat-wake-banner {
+  position: absolute;
+  bottom: 100%;
+  right: 0;
+  margin-bottom: var(--space-1);
+}
+
 @keyframes agent-chat-sync-pulse {
   0%,
   100% {

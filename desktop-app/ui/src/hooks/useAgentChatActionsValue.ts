@@ -52,6 +52,11 @@ export function useAgentChatActionsValue(vm: AppVm): AgentChatActionsContextValu
   const handleClearComposerAttachments = useStableCallback(vm.handleClearComposerAttachments)
   const handleSendAgentMessage = useStableCallback(vm.handleSendAgentMessage)
   const handleRetryFailedAgentSend = useStableCallback(vm.handleRetryFailedAgentSend)
+  const handleRetryActiveChatWake = useStableCallback(async () => {
+    await vm.handleRetryActiveChatWake().catch(error => {
+      console.warn('[host-wake] retry failed', error)
+    })
+  })
   const handleRecoverFailedAgentSend = useStableCallback(vm.handleRecoverFailedAgentSend)
   const handleDiscardFailedAgentSend = useStableCallback(vm.handleDiscardFailedAgentSend)
 
@@ -77,6 +82,7 @@ export function useAgentChatActionsValue(vm: AppVm): AgentChatActionsContextValu
       handleClearComposerAttachments,
       handleSendAgentMessage,
       handleRetryFailedAgentSend,
+      handleRetryActiveChatWake,
       handleRecoverFailedAgentSend,
       handleDiscardFailedAgentSend,
     }),
@@ -101,6 +107,7 @@ export function useAgentChatActionsValue(vm: AppVm): AgentChatActionsContextValu
       handleClearComposerAttachments,
       handleSendAgentMessage,
       handleRetryFailedAgentSend,
+      handleRetryActiveChatWake,
       handleRecoverFailedAgentSend,
       handleDiscardFailedAgentSend,
     ]

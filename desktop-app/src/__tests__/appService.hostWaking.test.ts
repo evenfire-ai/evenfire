@@ -34,12 +34,14 @@ vi.mock('../rpcTokenManager.js', () => ({
 }))
 
 const mockInvokeHostMessage = vi.fn()
+const mockLoadSessionMessages = vi.fn()
 const mockHealth = vi.fn().mockResolvedValue({ status: 'ok' })
 
 vi.mock('../rpcProxyClient.js', () => ({
   RpcProxyClient: class {
     health = mockHealth
     invokeHostMessage = mockInvokeHostMessage
+    loadSessionMessages = mockLoadSessionMessages
   },
 }))
 
@@ -189,5 +191,55 @@ describe('AppService.invokeHostMessage host-availability plumbing', () => {
 
     const forwarded = mockInvokeHostMessage.mock.calls[0]?.[2] as Record<string, unknown>
     expect('model' in forwarded).toBe(false)
+  })
+})
+
+// The renderer's wake-aware reconcile keys its waking branch off this text:
+// rpc-proxy answers the transcript read with the same 503 after its wake hold.
+describe('AppService.loadSessionMessages host-availability plumbing', () => {
+  beforeEach(() => {
+    vi.clearAllMocks()
+    mockGetOrIssue.mockResolvedValue({ token: 'rpc-token' })
+  })
+
+  it('maps a structured host_waking 503 to the stable waking error', async () => {
+    const svc = makeService()
+    mockLoadSessionMessages.mockRejectedValue(wakingApiError())
+
+    await expect(svc.loadSessionMessages('myhost', 'myhost', 'chat-1')).rejects.toThrow(
+      /^host_waking: agent host "myhost" is waking up/
+    )
+    expect(mockRpcTokenManagerClear).not.toHaveBeenCalled()
+    expect(mockLoadSessionMessages).toHaveBeenCalledTimes(1)
+  })
+
+  it('maps a structured host_draining 503 to the stable draining error', async () => {
+    const svc = makeService()
+    mockLoadSessionMessages.mockRejectedValue(drainingApiError())
+
+    await expect(svc.loadSessionMessages('myhost', 'myhost', 'chat-1')).rejects.toThrow(
+      /^host_draining: agent host "myhost" is draining/
+    )
+  })
+
+  it('maps host_waking thrown on the post-refresh retry as well', async () => {
+    const svc = makeService()
+    mockLoadSessionMessages
+      .mockRejectedValueOnce(new ApiError('401 Unauthorized: bad token', 401, ''))
+      .mockRejectedValueOnce(wakingApiError())
+
+    await expect(svc.loadSessionMessages('myhost', 'myhost', 'chat-1')).rejects.toThrow(
+      /^host_waking:/
+    )
+    expect(mockRpcTokenManagerClear).toHaveBeenCalledTimes(1)
+    expect(mockLoadSessionMessages).toHaveBeenCalledTimes(2)
+  })
+
+  it('keeps any other 503 as the raw status error', async () => {
+    const svc = makeService()
+    const raw = new ApiError('503 Service Unavailable: upstream', 503, '{"error":"upstream"}')
+    mockLoadSessionMessages.mockRejectedValue(raw)
+
+    await expect(svc.loadSessionMessages('myhost', 'myhost', 'chat-1')).rejects.toBe(raw)
   })
 })

@@ -73,6 +73,7 @@ interface RpcMock {
   subscribeHostStatus: Fn
   wakeHost: Fn
   invalidateWake: Fn
+  getHostStatus: Fn
 }
 
 export interface MockClerum {
@@ -179,10 +180,13 @@ export function installMockClerum(): MockClerum {
     ),
     getContextBreakdown: vi.fn(async () => ({ breakdown: null })),
     cancelTask: vi.fn(async () => undefined),
-    // No renderer path wakes a host through this bridge yet; an always-on
-    // answer keeps a future caller from arming a wake by accident.
+    // An always-on host by default: opening a chat asks for a wake, and this
+    // answer arms nothing, so suites that do not exercise the wake keep their
+    // pre-wake behaviour. Wake suites override it.
     wakeHost: vi.fn(async (): Promise<WakeHostResult> => ({ status: 'not-stateless', ageMs: 0 })),
     invalidateWake: vi.fn(async () => undefined),
+    // A reachable host: the wake-free status probe answers 200.
+    getHostStatus: vi.fn(async () => ({ hostRef: '', state: 'ready' })),
     subscribeHostActivity: vi.fn(
       async (hostRef: string, _hostRefs: string[] | undefined, onEvent: Handler) => {
         activityHandlers.set(hostRef, onEvent)

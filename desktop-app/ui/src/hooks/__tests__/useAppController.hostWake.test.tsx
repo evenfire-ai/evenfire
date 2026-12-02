@@ -1,0 +1,644 @@
+// @vitest-environment jsdom
+/**
+ * C4/C5/C6 over the REAL coordinator (`useAppController`) with only the
+ * `window.clerum` bridge stubbed. IPC counts stand for wake requests: main's
+ * cache is not in play here, so every `wakeHost` call is a request the
+ * renderer chose to make. Errors come from the real main-process producers.
+ */
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { act, waitFor } from '@testing-library/react'
+import type { SessionMessagesResult, WakeHostResult } from '../../../../src/types'
+import {
+  installAppControllerClerum,
+  renderAppController,
+} from '../domain/__tests__/__fixtures__/appControllerHarness'
+import {
+  deferred,
+  localIndex,
+  serverSessions,
+} from '../domain/__tests__/__fixtures__/catalogFixtures'
+import {
+  ipcGenericForbidden,
+  ipcHostAccessDenied,
+  ipcHostAccessRevoked,
+  ipcHostWaking,
+  ipcHttpError,
+} from '../domain/__tests__/__fixtures__/ipcErrors'
+import { uninstallMockClerum } from '../domain/__tests__/__fixtures__/mockClerum'
+
+;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
+
+const AGENT = 'agent-x'
+const OTHER = 'agent-y'
+
+const transcript = (chatId: string, text: string): SessionMessagesResult => ({
+  agent: AGENT,
+  chatId,
+  state: 'idle',
+  turns: [{ number: 1, user_input: 'hi', response: text, started_at: '2026-01-01T00:00:00.000Z' }],
+})
+
+function freshWakes(wakeHost: ReturnType<typeof vi.fn>) {
+  return wakeHost.mock.calls.filter(
+    ([, options]) => (options as { fresh?: boolean } | undefined)?.fresh === true
+  ).length
+}
+
+async function boot(options: { agentNames?: string[] } = {}) {
+  const handle = installAppControllerClerum({ agentNames: options.agentNames ?? [AGENT, OTHER] })
+  const { clerum } = handle
+  clerum.chat.getIndex.mockImplementation(async (agentRef: string) =>
+    agentRef === AGENT
+      ? localIndex([
+          { id: 'c1', title: 'one' },
+          { id: 'c2', title: 'two' },
+        ])
+      : localIndex([])
+  )
+  clerum.rpc.listSessions.mockResolvedValue(serverSessions([]))
+  const app = renderAppController()
+  await waitFor(() => expect(app.result.current.isAuthenticated).toBe(true))
+  await waitFor(() => expect(app.result.current.initialExperienceLoading).toBe(false))
+  return { ...handle, app }
+}
+
+async function openChat(app: Awaited<ReturnType<typeof boot>>['app'], chatId: string) {
+  act(() => {
+    app.result.current.handleSelectChatAgent(AGENT, { chatId })
+  })
+  await waitFor(() => expect(app.result.current.activeChatId).toBe(chatId))
+}
+
+async function holdHost(
+  app: Awaited<ReturnType<typeof boot>>['app'],
+  clerum: Awaited<ReturnType<typeof boot>>['clerum']
+) {
+  clerum.rpc.renameSession.mockRejectedValueOnce(await ipcHostAccessRevoked('rpc:renameSession'))
+  await act(async () => {
+    await app.result.current.handleRenameChatForAgent(AGENT, 'c1', 'new')
+  })
+  expect(app.result.current.isHostAccessBlocked(AGENT)).toBe(true)
+}
+
+let unmount: (() => void) | null = null
+
+afterEach(() => {
+  unmount?.()
+  unmount = null
+  vi.useRealTimers()
+  vi.restoreAllMocks()
+  uninstallMockClerum()
+})
+
+describe('C5 · wake triggers', () => {
+  it('opening a chat asks its host once; re-selecting the open chat does not (A3-112)', async () => {
+    const { clerum, app } = await boot()
+    unmount = app.unmount
+    clerum.rpc.wakeHost.mockClear()
+    await openChat(app, 'c1')
+    await waitFor(() => expect(clerum.rpc.wakeHost).toHaveBeenCalledTimes(1))
+    expect(clerum.rpc.wakeHost).toHaveBeenCalledWith(AGENT, { fresh: false })
+
+    act(() => {
+      app.result.current.handleSelectChatAgent(AGENT, { chatId: 'c1' })
+    })
+    await act(async () => {
+      await new Promise(resolve => setTimeout(resolve, 20))
+    })
+    expect(clerum.rpc.wakeHost).toHaveBeenCalledTimes(1)
+  })
+
+  it('an explicit agent pick wakes its host; the implicit Chats default does not (K1, A3-37)', async () => {
+    const { clerum, app } = await boot()
+    unmount = app.unmount
+    clerum.rpc.wakeHost.mockClear()
+    act(() => {
+      app.result.current.handleNavSelect('chat')
+    })
+    await waitFor(() => expect(app.result.current.selectedAgent).not.toBeNull())
+    await act(async () => {
+      await new Promise(resolve => setTimeout(resolve, 20))
+    })
+    expect(clerum.rpc.wakeHost).not.toHaveBeenCalled()
+
+    act(() => {
+      app.result.current.handleSelectChatAgent(OTHER)
+    })
+    await waitFor(() => expect(clerum.rpc.wakeHost).toHaveBeenCalledWith(OTHER, { fresh: false }))
+  })
+})
+
+describe('C5 · composer.focus in the drawer (S-K1 [comp], controller half)', () => {
+  it.each([
+    [{ wake: false }, 0],
+    [{}, 1],
+  ])('drawer selection without a chat %o asks %i wakes', async (wakeOption, wakes) => {
+    const { clerum, app } = await boot()
+    unmount = app.unmount
+    clerum.rpc.wakeHost.mockClear()
+    act(() => {
+      app.result.current.handleSelectChatAgent(OTHER, {
+        selectLatest: false,
+        keepNavItem: true,
+        ...wakeOption,
+      })
+    })
+    await waitFor(() => expect(app.result.current.selectedAgent).toBe(OTHER))
+    await act(async () => {
+      await new Promise(resolve => setTimeout(resolve, 20))
+    })
+    expect(clerum.rpc.wakeHost).toHaveBeenCalledTimes(wakes)
+  })
+})
+
+describe('C5 · verifyHostAccess', () => {
+  it.each<[string, () => Promise<WakeHostResult>, boolean]>([
+    ['202 releases the hold (A3-20)', async () => ({ status: 'wake-requested', ageMs: 0 }), false],
+    [
+      'unavailable keeps it (A3-19b)',
+      async () => ({ status: 'unavailable', ageMs: 0, reason: 'http-error' }),
+      true,
+    ],
+    [
+      'a 403 keeps it (A3-19)',
+      async () => {
+        throw await ipcHostAccessDenied('rpc:wakeHost')
+      },
+      true,
+    ],
+  ])('explicit pick of a held host: fresh wake, %s', async (_label, answer, staysHeld) => {
+    const { clerum, app } = await boot()
+    unmount = app.unmount
+    await holdHost(app, clerum)
+    clerum.rpc.wakeHost.mockReset()
+    clerum.rpc.wakeHost.mockImplementation(answer)
+    clerum.rpc.listSessions.mockClear()
+    act(() => {
+      app.result.current.handleSelectChatAgent(AGENT)
+    })
+    await waitFor(() => expect(clerum.rpc.wakeHost).toHaveBeenCalledWith(AGENT, { fresh: true }))
+    await act(async () => {
+      await new Promise(resolve => setTimeout(resolve, 20))
+    })
+    expect(app.result.current.isHostAccessBlocked(AGENT)).toBe(staysHeld)
+    expect(clerum.rpc.listSessions).not.toHaveBeenCalledWith(AGENT, undefined, {
+      agent: AGENT,
+      limit: 1,
+    })
+  })
+
+  it('the implicit default re-picking a held host probes without waking (A3-50)', async () => {
+    const { clerum, app } = await boot({ agentNames: [AGENT] })
+    unmount = app.unmount
+    await holdHost(app, clerum)
+    clerum.rpc.wakeHost.mockClear()
+    clerum.rpc.getHostStatus.mockImplementation(async () => {
+      throw await ipcHttpError('rpc:getHostStatus', 502, 'Bad Gateway', { error: 'asleep' })
+    })
+    act(() => {
+      app.result.current.handleNavSelect('chat')
+    })
+    await waitFor(() => expect(clerum.rpc.getHostStatus).toHaveBeenCalled())
+    await act(async () => {
+      await new Promise(resolve => setTimeout(resolve, 20))
+    })
+    expect(clerum.rpc.wakeHost).not.toHaveBeenCalled()
+    expect(app.result.current.isHostAccessBlocked(AGENT)).toBe(true)
+  })
+})
+
+describe('C4 · wake-aware opening', () => {
+  it('S-15a/A3-15: a sleeping host shows waking with the chat offline, and the scheduled retry brings the transcript', async () => {
+    const { clerum, app } = await boot()
+    unmount = app.unmount
+    let hostUp = false
+    clerum.rpc.wakeHost.mockImplementation(
+      async (): Promise<WakeHostResult> => ({ status: 'wake-requested', ageMs: 0 })
+    )
+    clerum.rpc.loadSessionMessages.mockImplementation(
+      async (_hostRef: string, _agent: string, chatId: string) => {
+        if (!hostUp) throw ipcHostWaking('rpc:loadSessionMessages', AGENT)
+        return transcript(chatId, 'from the host')
+      }
+    )
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    await openChat(app, 'c1')
+    await waitFor(() =>
+      expect(app.result.current.hostWakeStore.hostWakePhase(AGENT)).toBe('waking')
+    )
+    await waitFor(() => expect(app.result.current.sessionStateByChatId.c1?.offlineMode).toBe(true))
+    const reads = clerum.rpc.loadSessionMessages.mock.calls.length
+    hostUp = true
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(3_100)
+    })
+    await waitFor(() =>
+      expect(clerum.rpc.loadSessionMessages.mock.calls.length).toBeGreaterThan(reads)
+    )
+    await waitFor(() => expect(app.result.current.hostWakeStore.hostWakePhase(AGENT)).toBe('idle'))
+    await waitFor(() => expect(app.result.current.sessionStateByChatId.c1?.offlineMode).toBeFalsy())
+    expect(
+      app.result.current.activeMessages.some(message => message.content === 'from the host')
+    ).toBe(true)
+  })
+
+  it('V15: a retry due while the wake has failed does not run; the banner offers Retry', async () => {
+    const { clerum, app } = await boot()
+    unmount = app.unmount
+    clerum.rpc.wakeHost.mockImplementation(
+      async (): Promise<WakeHostResult> => ({ status: 'wake-requested', ageMs: 0 })
+    )
+    clerum.rpc.loadSessionMessages.mockImplementation(async () => {
+      throw ipcHostWaking('rpc:loadSessionMessages', AGENT)
+    })
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    await openChat(app, 'c1')
+    await waitFor(() =>
+      expect(app.result.current.hostWakeStore.hostWakePhase(AGENT)).toBe('waking')
+    )
+    await waitFor(() => expect(app.result.current.sessionStateByChatId.c1?.syncing).toBeFalsy())
+    // A newer wake fails before the retry is due.
+    clerum.rpc.wakeHost.mockImplementation(
+      async (): Promise<WakeHostResult> => ({ status: 'unavailable', ageMs: 0, reason: 'timeout' })
+    )
+    await act(async () => {
+      await new Promise(resolve => setTimeout(resolve, 5))
+      await app.result.current.hostWakeStore.requestWake(AGENT, {
+        fresh: true,
+        reason: 'availability',
+      })
+    })
+    expect(app.result.current.hostWakeStore.hostWakePhase(AGENT)).toBe('failed')
+    const reads = clerum.rpc.loadSessionMessages.mock.calls.length
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(20_000)
+      // A retry that fired reaches the bridge only after a few local reads.
+      await new Promise(resolve => setTimeout(resolve, 100))
+    })
+    expect(clerum.rpc.loadSessionMessages.mock.calls.length).toBe(reads)
+  })
+
+  it('A3-16: the retry of a chat the user left does not run', async () => {
+    const { clerum, app } = await boot()
+    unmount = app.unmount
+    clerum.rpc.wakeHost.mockImplementation(
+      async (): Promise<WakeHostResult> => ({ status: 'wake-requested', ageMs: 0 })
+    )
+    clerum.rpc.loadSessionMessages.mockImplementation(async () => {
+      throw ipcHostWaking('rpc:loadSessionMessages', AGENT)
+    })
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    await openChat(app, 'c1')
+    await waitFor(() => expect(app.result.current.sessionStateByChatId.c1?.offlineMode).toBe(true))
+    await openChat(app, 'c2')
+    await waitFor(() => expect(app.result.current.sessionStateByChatId.c2?.offlineMode).toBe(true))
+    const readsOfC1 = () =>
+      clerum.rpc.loadSessionMessages.mock.calls.filter(call => call[2] === 'c1').length
+    const before = readsOfC1()
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(20_000)
+      // A retry that fired reaches the bridge only after a few local reads.
+      await new Promise(resolve => setTimeout(resolve, 100))
+    })
+    expect(readsOfC1()).toBe(before)
+  })
+
+  it('A3-138: Retry gives a spent opening its availability wake back', async () => {
+    const { clerum, app } = await boot()
+    unmount = app.unmount
+    // An always-on answer leaves the host idle, so every availability error
+    // reaches the idle branch.
+    clerum.rpc.wakeHost.mockImplementation(
+      async (): Promise<WakeHostResult> => ({ status: 'not-stateless', ageMs: 0 })
+    )
+    clerum.rpc.loadSessionMessages.mockImplementation(async () => {
+      throw ipcHostWaking('rpc:loadSessionMessages', AGENT)
+    })
+    await openChat(app, 'c1')
+    await waitFor(() => expect(app.result.current.sessionStateByChatId.c1?.offlineMode).toBe(true))
+    // The opening spent its availability wake.
+    await waitFor(() => expect(freshWakes(clerum.rpc.wakeHost)).toBe(1))
+
+    await act(async () => {
+      await app.result.current.handleRetryActiveChatWake()
+    })
+    // Retry's own fresh wake, then the restored availability wake.
+    expect(freshWakes(clerum.rpc.wakeHost)).toBe(3)
+    expect(app.result.current.sessionStateByChatId.c1?.offlineMode).toBe(true)
+  })
+
+  it('A3-124: a settled reconcile of the opening gives back its availability wake', async () => {
+    const { clerum, app } = await boot()
+    unmount = app.unmount
+    let hostUp = false
+    clerum.rpc.wakeHost.mockImplementation(
+      async (): Promise<WakeHostResult> => ({ status: 'not-stateless', ageMs: 0 })
+    )
+    clerum.rpc.loadSessionMessages.mockImplementation(
+      async (_hostRef: string, _agent: string, chatId: string) => {
+        if (!hostUp) throw ipcHostWaking('rpc:loadSessionMessages', AGENT)
+        return transcript(chatId, 'from the host')
+      }
+    )
+    await openChat(app, 'c1')
+    await waitFor(() => expect(freshWakes(clerum.rpc.wakeHost)).toBe(1))
+    await waitFor(() => expect(app.result.current.sessionStateByChatId.c1?.offlineMode).toBe(true))
+    // Hours later: a click on the open chat (reused switch) settles.
+    hostUp = true
+    act(() => {
+      app.result.current.handleSelectChatAgent(AGENT, { chatId: 'c1' })
+    })
+    await waitFor(() => expect(app.result.current.sessionStateByChatId.c1?.offlineMode).toBeFalsy())
+    // The host sleeps again: the next click may ask one availability wake.
+    hostUp = false
+    act(() => {
+      app.result.current.handleSelectChatAgent(AGENT, { chatId: 'c1' })
+    })
+    await waitFor(() => expect(freshWakes(clerum.rpc.wakeHost)).toBe(2))
+  })
+
+  it('A3-123: a click on the open chat joined to an unsettled background run chains its own wake-aware reconcile', async () => {
+    const handle = installAppControllerClerum({ agentNames: [AGENT, OTHER] })
+    const { clerum } = handle
+    let onResume: (() => void) | null = null
+    ;(window.clerum as unknown as { system: unknown }).system = {
+      ...((window.clerum as unknown as { system?: object }).system ?? {}),
+      onResume: (callback: () => void) => {
+        onResume = callback
+        return () => undefined
+      },
+    }
+    clerum.chat.getIndex.mockImplementation(async (agentRef: string) =>
+      agentRef === AGENT ? localIndex([{ id: 'c1', title: 'one' }]) : localIndex([])
+    )
+    clerum.rpc.listSessions.mockResolvedValue(serverSessions([]))
+    // The first opening ends offline on a 404 of an idle host: its
+    // availability wake is still unspent.
+    clerum.rpc.loadSessionMessages.mockImplementationOnce(async () => {
+      throw await ipcHttpError('rpc:loadSessionMessages', 404, 'Not Found', { error: 'missing' })
+    })
+    const app = renderAppController()
+    unmount = app.unmount
+    await waitFor(() => expect(app.result.current.initialExperienceLoading).toBe(false))
+    await openChat(app, 'c1')
+    await waitFor(() => expect(app.result.current.sessionStateByChatId.c1?.offlineMode).toBe(true))
+    expect(onResume).not.toBeNull()
+    clerum.rpc.wakeHost.mockClear()
+    clerum.rpc.wakeHost.mockImplementation(
+      async (): Promise<WakeHostResult> => ({ status: 'wake-requested', ageMs: 0 })
+    )
+    clerum.rpc.loadSessionMessages.mockImplementation(async () => {
+      throw ipcHostWaking('rpc:loadSessionMessages', AGENT)
+    })
+    // The resume reconcile (not wake-aware) starts first; the click joins it.
+    act(() => {
+      onResume!()
+      app.result.current.handleSelectChatAgent(AGENT, { chatId: 'c1' })
+    })
+    await waitFor(() => expect(freshWakes(clerum.rpc.wakeHost)).toBe(1), { timeout: 5_000 })
+    await waitFor(() =>
+      expect(app.result.current.hostWakeStore.hostWakePhase(AGENT)).toBe('waking')
+    )
+  })
+
+  // Regression only: the store's own hold guard already drops the wake, so this
+  // does not discriminate the E14 guard (declared hardening, one-frame window).
+  it('E14 on a held host asks no wake', async () => {
+    const { clerum, app } = await boot()
+    unmount = app.unmount
+    await openChat(app, 'c1')
+    await holdHost(app, clerum)
+    clerum.rpc.wakeHost.mockClear()
+    clerum.rpc.loadSessionMessages.mockClear()
+    await act(async () => {
+      await app.result.current.handleRetryActiveChatWake()
+    })
+    expect(clerum.rpc.wakeHost).not.toHaveBeenCalled()
+  })
+
+  async function armedWithReadsFailing() {
+    const booted = await boot()
+    unmount = booted.app.unmount
+    const { clerum, app } = booted
+    clerum.rpc.wakeHost.mockImplementation(
+      async (): Promise<WakeHostResult> => ({ status: 'wake-requested', ageMs: 0 })
+    )
+    await openChat(app, 'c1')
+    // Let the opening's reconcile settle first: it is a proof of life too.
+    await waitFor(() => expect(clerum.rpc.loadSessionMessages).toHaveBeenCalled())
+    await waitFor(() => expect(app.result.current.sessionStateByChatId.c1?.syncing).toBeFalsy())
+    // From here only the event under test can answer for the host.
+    clerum.rpc.loadSessionMessages.mockImplementation(async () => {
+      throw ipcHostWaking('rpc:loadSessionMessages', AGENT)
+    })
+    await act(async () => {
+      await app.result.current.hostWakeStore.requestWake(AGENT, { reason: 'availability' })
+    })
+    expect(app.result.current.hostWakeStore.hostWakePhase(AGENT)).toBe('waking')
+    return booted
+  }
+
+  it('E19: an accepted send is a proof of life', async () => {
+    const { clerum, app } = await armedWithReadsFailing()
+    clerum.rpc.invokeHostMessage.mockResolvedValue({ taskId: 'task-1' })
+    await act(async () => {
+      await app.result.current.handleSendAgentMessage('hello')
+    })
+    expect(clerum.rpc.invokeHostMessage).toHaveBeenCalledTimes(1)
+    await waitFor(() => expect(app.result.current.hostWakeStore.hostWakePhase(AGENT)).toBe('idle'))
+  })
+
+  it('E19/A3-70: an activity open is a proof of life; its error event is not', async () => {
+    const { clerum, app } = await armedWithReadsFailing()
+    // A running task keeps the host's activity stream open.
+    clerum.rpc.invokeHostMessage.mockResolvedValue({ taskId: 'task-1' })
+    await act(async () => {
+      await app.result.current.handleSendAgentMessage('hello')
+    })
+    await waitFor(() => expect(clerum.hasActivityHandler(AGENT)).toBe(true))
+    // A newer wake than the send's proof of life.
+    await act(async () => {
+      await new Promise(resolve => setTimeout(resolve, 5))
+      await app.result.current.hostWakeStore.requestWake(AGENT, { reason: 'availability' })
+    })
+    expect(app.result.current.hostWakeStore.hostWakePhase(AGENT)).toBe('waking')
+    act(() => {
+      clerum.emitActivity(AGENT, { type: 'error', message: 'upstream unavailable' })
+    })
+    expect(app.result.current.hostWakeStore.hostWakePhase(AGENT)).toBe('waking')
+    act(() => {
+      clerum.emitActivity(AGENT, { type: 'open' })
+    })
+    expect(app.result.current.hostWakeStore.hostWakePhase(AGENT)).toBe('idle')
+  })
+})
+
+describe('C6 · wake-free probes', () => {
+  it('A3-48: a rename 403 with the probe answering 502 toasts without holding the host', async () => {
+    const { clerum, app } = await boot()
+    unmount = app.unmount
+    clerum.rpc.renameSession.mockRejectedValueOnce(await ipcGenericForbidden('rpc:renameSession'))
+    clerum.rpc.getHostStatus.mockImplementation(async () => {
+      throw await ipcHttpError('rpc:getHostStatus', 502, 'Bad Gateway', { error: 'asleep' })
+    })
+    clerum.rpc.listSessions.mockClear()
+    await act(async () => {
+      await app.result.current.handleRenameChatForAgent(AGENT, 'c1', 'new')
+    })
+    expect(clerum.rpc.getHostStatus).toHaveBeenCalledWith(AGENT, undefined, { timeoutMs: 10_000 })
+    expect(app.result.current.isHostAccessBlocked(AGENT)).toBe(false)
+    expect(app.result.current.toasts.some(t => /permission to rename/.test(t.text))).toBe(true)
+    expect(clerum.rpc.listSessions).not.toHaveBeenCalledWith(AGENT, undefined, {
+      agent: AGENT,
+      limit: 1,
+    })
+  })
+
+  it('a rename 403 with the probe denied too holds the host as uncertain', async () => {
+    const { clerum, app } = await boot()
+    unmount = app.unmount
+    clerum.rpc.renameSession.mockRejectedValueOnce(await ipcGenericForbidden('rpc:renameSession'))
+    clerum.rpc.getHostStatus.mockImplementation(async () => {
+      throw await ipcHostAccessDenied('rpc:getHostStatus')
+    })
+    await act(async () => {
+      await app.result.current.handleRenameChatForAgent(AGENT, 'c1', 'new')
+    })
+    expect(app.result.current.isHostAccessBlocked(AGENT)).toBe(true)
+  })
+
+  it('A3-21: a send 403 with the probe answering 502 is returned without holding the host', async () => {
+    const { clerum, app } = await boot()
+    unmount = app.unmount
+    await openChat(app, 'c1')
+    clerum.rpc.invokeHostMessage.mockRejectedValueOnce(
+      await ipcGenericForbidden('rpc:invokeHostMessage')
+    )
+    clerum.rpc.getHostStatus.mockImplementation(async () => {
+      throw await ipcHttpError('rpc:getHostStatus', 502, 'Bad Gateway', { error: 'asleep' })
+    })
+    await act(async () => {
+      await app.result.current.handleSendAgentMessage('hello')
+    })
+    expect(clerum.rpc.getHostStatus).toHaveBeenCalledWith(AGENT, undefined, { timeoutMs: 10_000 })
+    expect(app.result.current.isHostAccessBlocked(AGENT)).toBe(false)
+  })
+
+  it('a send 403 with the probe revoked revokes the host', async () => {
+    const { clerum, app } = await boot()
+    unmount = app.unmount
+    await openChat(app, 'c1')
+    clerum.rpc.invokeHostMessage.mockRejectedValueOnce(
+      await ipcGenericForbidden('rpc:invokeHostMessage')
+    )
+    clerum.rpc.getHostStatus.mockImplementation(async () => {
+      throw await ipcHostAccessRevoked('rpc:getHostStatus')
+    })
+    await act(async () => {
+      await app.result.current.handleSendAgentMessage('hello')
+    })
+    expect(app.result.current.isHostAccessBlocked(AGENT)).toBe(true)
+  })
+})
+
+describe('E16 · offline renames retried by a proof of life', () => {
+  async function offlineRename() {
+    const booted = await boot()
+    unmount = booted.app.unmount
+    const { clerum, app } = booted
+    // A 502 leaves the rename `offline` (network failure, counted).
+    clerum.rpc.renameSession.mockRejectedValueOnce(
+      await ipcHttpError('rpc:renameSession', 502, 'Bad Gateway', { error: 'asleep' })
+    )
+    await act(async () => {
+      await app.result.current.handleRenameChatForAgent(AGENT, 'c1', 'new')
+    })
+    expect(clerum.rpc.renameSession).toHaveBeenCalledTimes(1)
+    return booted
+  }
+
+  it('a proof of life of the host retries its offline rename', async () => {
+    const { clerum, app } = await offlineRename()
+    act(() => {
+      app.result.current.hostWakeStore.noteHostAlive(
+        AGENT,
+        app.result.current.hostWakeStore.scopeGeneration()
+      )
+    })
+    await waitFor(() => expect(clerum.rpc.renameSession).toHaveBeenCalledTimes(2))
+    expect(clerum.rpc.renameSession).toHaveBeenLastCalledWith(AGENT, AGENT, 'c1', 'new')
+  })
+
+  it('a proof of life of another host does not', async () => {
+    const { clerum, app } = await offlineRename()
+    act(() => {
+      app.result.current.hostWakeStore.noteHostAlive(
+        OTHER,
+        app.result.current.hostWakeStore.scopeGeneration()
+      )
+    })
+    await act(async () => {
+      await new Promise(resolve => setTimeout(resolve, 20))
+    })
+    expect(clerum.rpc.renameSession).toHaveBeenCalledTimes(1)
+  })
+
+  it('witness: the per-page flush alone retries the offline rename', async () => {
+    const { clerum, app } = await offlineRename()
+    clerum.rpc.listSessions.mockResolvedValue(
+      serverSessions([{ agent: AGENT, chatId: 'c1', title: 'old' }])
+    )
+    const now = Date.now()
+    vi.spyOn(Date, 'now').mockReturnValue(now + 6_000)
+    act(() => {
+      app.result.current.handleSelectChatAgent(AGENT)
+    })
+    await waitFor(() => expect(clerum.rpc.renameSession).toHaveBeenCalledTimes(2))
+  })
+
+  it('coexists with the per-page flush of the catalog loader: one PATCH while one is in flight', async () => {
+    const { clerum, app } = await offlineRename()
+    const patch = deferred<{ title: string }>()
+    clerum.rpc.renameSession.mockImplementation(() => patch.promise)
+    act(() => {
+      app.result.current.hostWakeStore.noteHostAlive(
+        AGENT,
+        app.result.current.hostWakeStore.scopeGeneration()
+      )
+    })
+    await waitFor(() => expect(clerum.rpc.renameSession).toHaveBeenCalledTimes(2))
+    // The loader's page of this host lists the chat and flushes its renames.
+    clerum.rpc.listSessions.mockResolvedValue(
+      serverSessions([{ agent: AGENT, chatId: 'c1', title: 'old' }])
+    )
+    const pageReads = clerum.rpc.listSessions.mock.calls.length
+    // Past the renderer's 5 s catalog cache, so the selection reads a page.
+    const now = Date.now()
+    vi.spyOn(Date, 'now').mockReturnValue(now + 6_000)
+    act(() => {
+      app.result.current.handleSelectChatAgent(AGENT)
+    })
+    await waitFor(() =>
+      expect(clerum.rpc.listSessions.mock.calls.length).toBeGreaterThan(pageReads)
+    )
+    await act(async () => {
+      await new Promise(resolve => setTimeout(resolve, 20))
+    })
+    expect(clerum.rpc.renameSession).toHaveBeenCalledTimes(2)
+    await act(async () => {
+      patch.resolve({ title: 'new' })
+      await patch.promise
+    })
+    // Settled: neither trigger re-sends a confirmed rename.
+    act(() => {
+      app.result.current.hostWakeStore.noteHostAlive(
+        AGENT,
+        app.result.current.hostWakeStore.scopeGeneration()
+      )
+    })
+    await act(async () => {
+      await new Promise(resolve => setTimeout(resolve, 20))
+    })
+    expect(clerum.rpc.renameSession).toHaveBeenCalledTimes(2)
+  })
+})

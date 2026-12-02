@@ -41,6 +41,8 @@ export interface AgentChatActionsContextValue {
   handleClearComposerAttachments: () => void
   handleSendAgentMessage: (text: string, workspaceTabId?: string | null) => Promise<void>
   handleRetryFailedAgentSend: () => Promise<void>
+  /** Retry on the active chat's wake banner or offline indicator (E14). */
+  handleRetryActiveChatWake: () => Promise<void>
   handleRecoverFailedAgentSend: (workspaceTabId?: string | null) => void
   handleDiscardFailedAgentSend: () => void
 }

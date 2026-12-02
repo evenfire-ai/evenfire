@@ -31,6 +31,8 @@ export type RpcChannel =
   | 'rpc:renameSession'
   | 'rpc:invokeHostMessage'
   | 'rpc:getTaskResult'
+  | 'rpc:wakeHost'
+  | 'rpc:getHostStatus'
 
 /** The rejection `ipcRenderer.invoke` produces for a main-process throw. */
 export function wrapLikeElectronIpc(channel: string, error: Error): Error {
@@ -92,6 +94,10 @@ function callFor(channel: RpcChannel): (client: RpcProxyClient) => Promise<unkno
         )
     case 'rpc:getTaskResult':
       return client => client.getTaskResult(RPC_TOKEN, 'agent-x', 'task-1')
+    case 'rpc:wakeHost':
+      return client => client.wakeHost(RPC_TOKEN, 'agent-x')
+    case 'rpc:getHostStatus':
+      return client => client.getHostStatus(RPC_TOKEN, 'agent-x')
   }
 }
 
@@ -164,10 +170,13 @@ export function ipcServerErrorMentioning403(channel: RpcChannel): Promise<Error>
  * name contains a status-looking number (R1-M16: `support-401 is waking`).
  * `AppService` pulls in Electron main-process modules, so the mapping's text
  * is reproduced here; `appService.hostWaking.test.ts` pins the producer side.
- * Only the Host send path maps a waking Host to this text (R3-L15); every other
- * channel surfaces the raw 503, so build those with `ipcHttpError`.
+ * The Host send and the transcript read map a waking Host to this text; every
+ * other channel surfaces the raw 503, so build those with `ipcHttpError`.
  */
-export function ipcHostWaking(channel: 'rpc:invokeHostMessage', hostRef: string): Error {
+export function ipcHostWaking(
+  channel: 'rpc:invokeHostMessage' | 'rpc:loadSessionMessages',
+  hostRef: string
+): Error {
   const cause = new ApiError(
     '503 Service Unavailable: Host is waking up',
     503,

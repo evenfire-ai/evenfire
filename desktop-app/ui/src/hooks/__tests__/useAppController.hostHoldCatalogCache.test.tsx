@@ -49,7 +49,7 @@ describe('useAppController Host hold and the session catalog cache', () => {
     )
     clerum.rpc.listSessions.mockImplementation(
       async (hostRef: string, _teamId: string | undefined, query?: ListSessionsQuery) => {
-        if (query?.limit === 1 || hostRef !== 'agent-x') return serverSessions([])
+        if (hostRef !== 'agent-x') return serverSessions([])
         heldHostPageReads += 1
         if (heldHostPageReads === 1) return staleCatalog.promise
         return serverSessions([{ agent: 'agent-x', chatId: 'c1', title: 'old' }])
