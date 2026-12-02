@@ -176,6 +176,68 @@ const mutatedLinkArb = fc
   )
 const inputArb = fc.oneof(gfsArb, linkArb, mutatedLinkArb, fc.string(), fc.webUrl())
 
+// Links written by hand rather than by the builder, so they reach spellings the
+// builder never emits: a web link on any origin and port, a wrapped rid or
+// scheme in upper case, a deep-link host in upper case and a `uri` value left
+// unencoded. Each one carries the canonical URI it should resolve to, built
+// here from its own parts. Near misses (`/OPEN/files`, a deep-link path or
+// port, a short rid) stay in so the parser's rejections are exercised too.
+const MIXED_RID = [...RID].map((c, i) => (i % 2 ? c.toUpperCase() : c)).join('')
+const wrappedUriArb = fc
+  .tuple(
+    fc.constantFrom('gfs://', 'GFS://', 'Gfs://'),
+    fc.constantFrom(...DRIVES),
+    fc.constantFrom(RID, RID.toUpperCase(), MIXED_RID, OTHER_RID, 'abc')
+  )
+  .map(([scheme, drive, rid]) => ({
+    raw: `${scheme}${drive}/${rid}`,
+    uri: `gfs://${drive}/${rid.toLowerCase()}`,
+    traits: [
+      ...(scheme === 'gfs://' ? [] : ['upper-case-scheme']),
+      ...(rid === rid.toLowerCase() ? [] : ['upper-case-rid']),
+    ],
+  }))
+const uriParamArb = fc
+  .tuple(wrappedUriArb, fc.constantFrom('encoded', 'unencoded', 'colon-only'))
+  .map(([wrapped, encoding]) => ({
+    ...wrapped,
+    param:
+      encoding === 'encoded'
+        ? encodeURIComponent(wrapped.raw)
+        : encoding === 'colon-only'
+          ? wrapped.raw.replace(':', '%3A')
+          : wrapped.raw,
+    traits: encoding === 'unencoded' ? [...wrapped.traits, 'unencoded-uri'] : wrapped.traits,
+  }))
+const webWrappedArb = fc
+  .tuple(
+    fc.constantFrom('https', 'http', 'HTTPS', 'Http'),
+    fc.domain(),
+    fc.option(fc.integer({ min: 1, max: 65535 })),
+    fc.constantFrom('/open/files', '/open/files', '/OPEN/files', '/open/files/'),
+    uriParamArb
+  )
+  .map(([protocol, host, port, path, p]) => ({
+    input: `${protocol}://${host}${port === null ? '' : `:${port}`}${path}?uri=${p.param}`,
+    uri: p.uri,
+    traits: ['web-link', ...(port === null ? [] : ['port']), ...p.traits],
+  }))
+const deepWrappedArb = fc
+  .tuple(
+    fc.constantFrom('evenfire', 'EVENFIRE'),
+    fc.constantFrom('files', 'FILES', 'Files'),
+    fc.constantFrom('', '', '/', ':80'),
+    uriParamArb
+  )
+  .map(([scheme, host, suffix, p]) => ({
+    input: `${scheme}://${host}${suffix}?uri=${p.param}`,
+    uri: p.uri,
+    traits: ['deep-link', ...p.traits],
+  }))
+const wrappedLinkArb = fc
+  .tuple(fc.oneof(webWrappedArb, deepWrappedArb), trimmableArb, trimmableArb)
+  .map(([link, lead, tail]) => ({ ...link, input: `${lead}${link.input}${tail}` }))
+
 // Written apart from the route's own test on purpose: whatever the parser would
 // read as a bare gfs URI once trimmed, in any letter case.
 function looksLikeBareGfsUri(input: string): boolean {
@@ -205,6 +267,36 @@ describe('resolveUriToHttp — link formats (I-14)', () => {
         )
       }),
       { numRuns: 500 }
+    )
+  })
+
+  it('resolves every link the parser accepts like the gfs:// URI it wraps', async () => {
+    const accepted = new Set<string>()
+    await fc.assert(
+      fc.asyncProperty(wrappedLinkArb, async ({ input, uri, traits }) => {
+        const parsed = parseGfsResourceLink(input)
+        if (parsed === null || looksLikeBareGfsUri(input)) return
+        traits.forEach(trait => accepted.add(trait))
+        // The expected URI comes from the generator, not from the parser.
+        expect(parsed).toEqual({ uri })
+        const store = seededStore()
+        expect(await resolveUriToHttp(store, input)).toEqual(
+          await resolveUriToHttpBefore(store, uri)
+        )
+      }),
+      { numRuns: 1000 }
+    )
+    // Guards against a generator drift that would leave the property vacuous
+    // for the spellings it exists to cover.
+    expect([...accepted].sort()).toEqual(
+      [
+        'deep-link',
+        'port',
+        'unencoded-uri',
+        'upper-case-rid',
+        'upper-case-scheme',
+        'web-link',
+      ].sort()
     )
   })
 
