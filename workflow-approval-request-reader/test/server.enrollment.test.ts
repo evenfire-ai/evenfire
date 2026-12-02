@@ -177,7 +177,8 @@ describe('workflow approval request reader enrollment callbacks', () => {
         providerChannelId: 'D123',
       }),
       null,
-      null
+      null,
+      expect.any(Number)
     )
     expect(submitMcpHostEnrollment).not.toHaveBeenCalled()
     expect(submitMcpHostDecision).not.toHaveBeenCalled()
@@ -241,7 +242,8 @@ describe('workflow approval request reader enrollment callbacks', () => {
           providerChannelId: 'C123',
         }),
         '1710000000.000001',
-        null
+        null,
+        expect.any(Number)
       )
     })
     expect(submitMcpHostEnrollment).not.toHaveBeenCalled()
