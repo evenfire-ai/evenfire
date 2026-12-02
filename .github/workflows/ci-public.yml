@@ -950,9 +950,12 @@ jobs:
   # ─── Registry contract — boot evenfire-registry and drive the real client ──
   # Catches wire-format drift in clerumRegistryClient.ts before merge. Requires
   # CROSS_REPO_READ_TOKEN (a fine-grained PAT with Contents:read on the sibling
-  # registry repo). When the secret is absent — every fork PR, and any repo
-  # where ops has not provisioned it — the job short-circuits with a warning
-  # instead of failing, exactly like the monorepo gate.
+  # registry repo). When the secret is absent — a pull_request run from a fork,
+  # and any repo where ops has not provisioned it — the job short-circuits with
+  # a warning instead of failing, exactly like the monorepo gate. A merge group
+  # run is not a fork run, so it can hold the secret with a fork's code merged
+  # in. The steps below run that code (npm ci, npm test), so the registry
+  # checkout does not leave the token in its .git/config.
   registry-contract:
     name: Registry contract (consumer → registry)
     runs-on: ubuntu-latest
@@ -991,6 +994,7 @@ jobs:
           repository: keyper-labs/evenfire-registry
           path: evenfire-registry
           token: ${{ secrets.CROSS_REPO_READ_TOKEN }}
+          persist-credentials: false
 
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         if: steps.token_check.outputs.skip != 'true'
