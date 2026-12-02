@@ -38,7 +38,7 @@ PINNED = {
 }.freeze
 PINNED_RUN = "set -euo pipefail\n# shellcheck disable=SC2086 # one argument per pinned file name\nnode scripts/ci/assert-pinned-vitest-suites.mjs \"$RUNNER_TEMP/vitest-combined.json\" $PINNED_SUITES\nnode scripts/ci/assert-pinned-vitest-suites.mjs --cases \"$RUNNER_TEMP/vitest-combined.json\" \"$PINNED_CASES\"\n".freeze
 LIST_RUN = "npx vitest list --filesOnly --json=\"$RUNNER_TEMP/files.json\"".freeze
-TEST_RUN = "set -euo pipefail\nnpm test -- --shard=\"$SHARD\" --reporter=default --reporter=json --outputFile.json=\"$RUNNER_TEMP/report.json\"\n".freeze
+TEST_RUN = "set -euo pipefail\nnpm test -- --shard=\"$SHARD\" --reporter=default --reporter=github-actions --reporter=json --outputFile.json=\"$RUNNER_TEMP/report.json\"\n".freeze
 
 $failed = false
 def group(label)

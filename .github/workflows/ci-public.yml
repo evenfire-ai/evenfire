@@ -80,7 +80,9 @@ jobs:
   # one shard report (scripts/ci/verify-vitest-shards.mjs). For mcp-host and
   # control-api, it then runs the pinned-suite and pinned-case checks on the
   # combined report. Every job here pins ubuntu-24.04 like `test`: Playwright
-  # 1.58 cannot install Chromium on ubuntu-26.04.
+  # 1.58 cannot install Chromium on ubuntu-26.04. Each Test step names
+  # `--reporter=github-actions`: explicit reporters turn off the one Vitest
+  # adds under GitHub Actions, which annotates failures on the PR.
   desktop-app-shards:
     name: Test shard (desktop-app ${{ matrix.shard }}/${{ strategy.job-total }})
     runs-on: ubuntu-24.04
@@ -200,7 +202,7 @@ jobs:
           SHARD: ${{ matrix.shard }}/${{ strategy.job-total }}
         run: |
           set -euo pipefail
-          npm test -- --shard="$SHARD" --reporter=default --reporter=json --outputFile.json="$RUNNER_TEMP/report.json"
+          npm test -- --shard="$SHARD" --reporter=default --reporter=github-actions --reporter=json --outputFile.json="$RUNNER_TEMP/report.json"
 
       - name: Upload the shard report
         if: always()
@@ -320,7 +322,7 @@ jobs:
           SHARD: ${{ matrix.shard }}/${{ strategy.job-total }}
         run: |
           set -euo pipefail
-          npm test -- --shard="$SHARD" --reporter=default --reporter=json --outputFile.json="$RUNNER_TEMP/report.json"
+          npm test -- --shard="$SHARD" --reporter=default --reporter=github-actions --reporter=json --outputFile.json="$RUNNER_TEMP/report.json"
 
       - name: Upload the shard report
         if: always()
@@ -507,7 +509,7 @@ jobs:
           SHARD: ${{ matrix.shard }}/${{ strategy.job-total }}
         run: |
           set -euo pipefail
-          npm test -- --shard="$SHARD" --reporter=default --reporter=json --outputFile.json="$RUNNER_TEMP/report.json"
+          npm test -- --shard="$SHARD" --reporter=default --reporter=github-actions --reporter=json --outputFile.json="$RUNNER_TEMP/report.json"
 
       - name: Upload the shard report
         if: always()
