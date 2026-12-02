@@ -1829,7 +1829,8 @@ export class ChannelReader {
     if (adapter && msg.channelType !== 'email') {
       // Telegram, Slack, and Teams: use async progress flow with edit-in-place
       try {
-        await this.handleMessageWithProgress(runtimeMsg, adapter, traceContext)
+        const outcome = await this.handleMessageWithProgress(runtimeMsg, adapter, traceContext)
+        if (outcome === 'transient') return 'transient'
       } catch (err) {
         logCaughtError('error', 'progress_flow_failed', err)
         // Fall back to synchronous
@@ -2146,11 +2147,17 @@ export class ChannelReader {
    *   if the stream closes or misses the terminal event.
    * - No waitForTaskResult. No drainApprovalCommands.
    */
+  /**
+   * Runs the async create and the progress flow for one message. Resolves to
+   * `transient` when the create returned no task and a later attempt can still
+   * make one (`error.retryable`), and to `handled` otherwise: any `taskId`,
+   * including a repeated create answered with the prior task's id, attaches.
+   */
   private async handleMessageWithProgress(
     msg: Message,
     adapter: ChannelAdapter,
     traceContext: TraceContextV1
-  ): Promise<void> {
+  ): Promise<ProviderMessageAttemptOutcome> {
     // 1. Send message with async=true
     const response = await this.rpcClient.sendMessage(msg, { async: true, traceContext })
 
@@ -2180,8 +2187,9 @@ export class ChannelReader {
         console.error(
           `[Main] Failed to process message: ${response.error?.message ?? 'unknown error'}`
         )
+        if (response.error.retryable === true) return 'transient'
       }
-      return
+      return 'handled'
     }
 
     const taskId = response.taskId
@@ -2197,7 +2205,7 @@ export class ChannelReader {
 
     if (!statusMessageId) {
       console.log('[Main] No messageId returned from initial status message; cannot edit-in-place')
-      return
+      return 'handled'
     }
 
     // 3. Open SSE stream and wire callbacks. The stream stays open until terminal.
@@ -2793,6 +2801,7 @@ export class ChannelReader {
         startResultPollingFallback()
       }
     })
+    return 'handled'
   }
 
   /**

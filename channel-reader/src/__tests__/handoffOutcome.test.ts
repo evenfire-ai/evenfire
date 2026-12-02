@@ -281,6 +281,37 @@ describe('Slack hand-off transient outcomes', () => {
   )
 })
 
+describe('Slack hand-off transient create outcomes', () => {
+  // R46: a retryable create failure leaves no task, so Slack's retry may create one.
+  it.each([429, 502, 503, 504])(
+    'transient authorization and create outcomes release the mark (create %i)',
+    async status => {
+      quietLogs()
+      const { host, ephemeral, reader, entries } = harness()
+      host.create = async () => json(status, { error: 'unavailable' })
+
+      await expect(reader.handleSlackHandoff(slackHandoff('ev-create'))).resolves.toEqual({
+        ok: false,
+        status: 503,
+        error: 'transient',
+      })
+      expect(host.authorizeCount).toBe(1)
+      expect(host.createCount).toBe(1)
+      expect(entries.has(entryKey('ev-create'))).toBe(false)
+      expect(ephemeral).toHaveLength(0)
+
+      // Slack's retry is authorized and created again.
+      host.create = async () => json(200, { success: true, status: 'completed', response: 'done' })
+      await expect(reader.handleSlackHandoff(slackHandoff('ev-create'))).resolves.toEqual({
+        ok: true,
+      })
+      expect(host.authorizeCount).toBe(2)
+      expect(host.createCount).toBe(2)
+      expect(entries.get(entryKey('ev-create'))?.state).toBe('done')
+    }
+  )
+})
+
 describe('transient outcomes on the other callers', () => {
   function teamsHandoff(): TeamsMessageHandoff {
     return {
