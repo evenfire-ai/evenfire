@@ -2149,6 +2149,11 @@ export class ChannelReader {
       const recordApprovalDecision = () => {
         approvalDecisionEpoch += 1
       }
+      // Each Host read takes the next order when it is issued; the entry keeps
+      // the order of the read that wrote it. An answer from an older read does
+      // not replace the prompt the chat shows.
+      let nextReadOrder = 0
+      let entryReadOrder = 0
       let stream: { close: () => void; steps: ProgressStep[] } | undefined
       const closeStream = () => stream?.close()
       const streamSteps = () => stream?.steps ?? []
@@ -2264,12 +2269,20 @@ export class ChannelReader {
         notificationRendered: boolean
         /** `approvalDecisionEpoch` as captured before the read being rendered was issued. */
         readEpoch: number
+        /** The order the read being rendered took when it was issued. */
+        readOrder: number
       }): Promise<void> => {
         // A read issued before the user's decision reports the approval that
         // decision consumed (R855).
         if (params.readEpoch !== approvalDecisionEpoch) {
           console.log(
             `[Main] Ignoring an approval prompt read before the decision (task: ${taskId}, request: ${params.requestId})`
+          )
+          return
+        }
+        if (params.readOrder < entryReadOrder) {
+          console.log(
+            `[Main] Ignoring an approval prompt read before the current prompt (task: ${taskId}, request: ${params.requestId})`
           )
           return
         }
@@ -2308,6 +2321,7 @@ export class ChannelReader {
           },
         }
         this.pendingApprovals.set(approvalKey, entry)
+        entryReadOrder = params.readOrder
         clearRunTimer()
         const notification = withShellCardNotice(params.notification, params.shellCard)
         try {
@@ -2347,6 +2361,7 @@ export class ChannelReader {
         finalDeliveryInFlight = (async () => {
           // Captured before the read is issued (R855).
           const readEpoch = approvalDecisionEpoch
+          const readOrder = (nextReadOrder += 1)
           const result = await this.rpcClient.getTaskResult(taskId, msg)
           if (finalDelivered) return true
           if (!result || typeof result.status !== 'string') return false
@@ -2360,6 +2375,7 @@ export class ChannelReader {
               shellCard: readShellCard(result.approval.shellCard),
               ...lastingGrantState(result.approval),
               readEpoch,
+              readOrder,
             })
             return false
           }
@@ -2610,6 +2626,7 @@ export class ChannelReader {
           let shellCard = readShellCard(suspended.shellCard)
           // Captured before the read is issued; the fallback render uses it too (R855).
           const readEpoch = approvalDecisionEpoch
+          const readOrder = (nextReadOrder += 1)
           try {
             const result = await this.rpcClient.getTaskResult(taskId, msg)
             if (
@@ -2633,6 +2650,7 @@ export class ChannelReader {
             shellCard,
             ...grantState,
             readEpoch,
+            readOrder,
           })
           // Release handleMessages's for loop. The stream stays open; the next
           // tool_start/tool_complete/suspended/terminal events keep firing.
