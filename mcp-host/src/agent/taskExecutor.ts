@@ -195,6 +195,10 @@ const FOLDER_WRITE_TOOLS = [
 ] as const
 const GFS_LIST_TOOL = 'clerum__gfs_list'
 
+/** X16 — the answer when an approval's timer ends its pause. */
+const APPROVAL_EXPIRED_MESSAGE =
+  "This approval request expired, so I didn't run it. Ask again if you still need it."
+
 export type ExecutorState = 'processing' | 'waiting_approval' | 'completed' | 'failed'
 
 /**
@@ -1160,18 +1164,29 @@ export class TaskExecutor {
    * A denial fails safe: if recording it throws, the call is still cancelled
    * and the task still completes, then the error is rethrown so the caller can
    * report that the denial was not saved.
+   *
+   * `cause: 'expired'` (X16) is the approval's timer ending the pause: the
+   * answer says the request expired instead of naming a user denial.
    */
-  async deny(options?: { record?: boolean; userId?: string }): Promise<void> {
+  async deny(options?: {
+    record?: boolean
+    userId?: string
+    cause?: 'user' | 'expired'
+  }): Promise<void> {
     if (this.state !== 'waiting_approval' || !this.conversation) return
 
     const toolName = this.conversation.pending_approval?.tool_name || 'unknown'
+    const { cause, ...denyOptions } = options ?? {}
     try {
-      await this.deps.conversationManager.deny(this.conversation, options)
+      await this.deps.conversationManager.deny(this.conversation, options ? denyOptions : undefined)
     } finally {
       // Terminal SSE event emitted automatically when onComplete → queue.completeTask
       // → lifecycle.transition('completed') fires (SseProgressReporter subscription).
 
-      const denialMessage = `Tool \`${toolName}\` was denied by the user. The operation was not performed.`
+      const denialMessage =
+        cause === 'expired'
+          ? APPROVAL_EXPIRED_MESSAGE
+          : `Tool \`${toolName}\` was denied by the user. The operation was not performed.`
       if (this.task.responseCallback) {
         this.task.responseCallback({ response: denialMessage }).catch(err => {
           logger.error({ taskId: this.taskId, err }, 'Failed to send denial')

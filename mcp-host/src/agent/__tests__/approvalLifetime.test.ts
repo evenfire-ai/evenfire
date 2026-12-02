@@ -422,6 +422,34 @@ describe('approval lifetime', () => {
       expect(mapEntry(h.agent, 'req-s11')).toBeUndefined()
     })
 
+    it('S15: an expired pause answers as expired', async () => {
+      const expired =
+        "This approval request expired, so I didn't run it. Ask again if you still need it."
+      const h = harness({ approvalTimeout: 0, approvalLifetimeMs: LIFETIME }, tempDb())
+      const task = await pause(h, 'task-s15-a', 'req-s15-a')
+      const answer = task.responseCallback as ReturnType<typeof vi.fn>
+      // Witness: the pause is live and has not answered yet.
+      expect(pausedRequestIds(h.agent)).toEqual(['req-s15-a'])
+      expect(answer).not.toHaveBeenCalled()
+
+      await vi.advanceTimersByTimeAsync(LIFETIME)
+      await vi.waitFor(() => expect(answer).toHaveBeenCalledTimes(1))
+      expect(terminalsOf(h, task.id)).toEqual([{ to: 'completed', reason: 'approval_timeout' }])
+      const text = (answer.mock.calls[0][0] as { response: string }).response
+      expect(text).toBe(expired)
+      expect(text).not.toContain('was denied by the user')
+
+      // A user denial of a later pause on the same session still names the user.
+      const next = await pause(h, 'task-s15-b', 'req-s15-b')
+      const nextAnswer = next.responseCallback as ReturnType<typeof vi.fn>
+      const denied = await h.agent.handleDenial(USER, 'req-s15-b', 'telegram', CHANNEL)
+      expect(denied.success).toBe(true)
+      await vi.waitFor(() => expect(nextAnswer).toHaveBeenCalledTimes(1))
+      const deniedText = (nextAnswer.mock.calls[0][0] as { response: string }).response
+      expect(deniedText).toContain('was denied by the user')
+      expect(deniedText).not.toBe(expired)
+    })
+
     it("S13: a rehydrated pause keeps the row's expiry", async () => {
       const dbPath = tempDb()
       const fresh = { channelId: 'chan-s13-a', requestId: 'req-s13-a', taskId: 'task-s13-a' }

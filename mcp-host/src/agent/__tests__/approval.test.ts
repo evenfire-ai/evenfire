@@ -619,9 +619,10 @@ describe('AgentStateMachine -- approval handling', () => {
 
     await vi.waitFor(() => {
       expect(shortTimeoutAgent.getState()).toBe('idle')
+      // #1515 X16: the timeout answers with the expiry sentence, not a user denial.
       expect(task.responseCallback).toHaveBeenCalledWith(
         expect.objectContaining({
-          response: expect.stringContaining('denied'),
+          response: expect.stringContaining('expired'),
         })
       )
     })

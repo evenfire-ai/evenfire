@@ -1159,7 +1159,8 @@ export class AgentStateMachine extends EventEmitter {
   }
 
   /**
-   * Handle approval timeout: auto-deny the executor and clean up.
+   * Handle approval timeout: end the pause with the expiry answer (X16, the
+   * executor's `expired` cause) and clean up.
    */
   private handleApprovalTimeout(requestId: string): void {
     const entry = this.approvalMap.get(requestId)
@@ -1185,7 +1186,8 @@ export class AgentStateMachine extends EventEmitter {
     // downstream queue.completeTask become AlreadyTerminal no-ops.
     this.lifecycle.transition(entry.taskId, 'completed', 'approval_timeout')
 
-    // deny() propagates denialMessage via responseCallback. Downstream
+    // deny() propagates the expiry answer via responseCallback (X16: the
+    // `expired` cause, so the user is not told they denied it). Downstream
     // queue.completeTask → lifecycle.transition('completed', 'natural') is
     // AlreadyTerminal no-op. onComplete's activeExecutors.delete is a no-op
     // (already deleted above).
@@ -1195,7 +1197,7 @@ export class AgentStateMachine extends EventEmitter {
     // timeout handler returns promptly; errors are logged. Wrap in
     // Promise.resolve so legacy synchronous test doubles (which return void)
     // still flow through the same path.
-    Promise.resolve(executor.deny({ record: false })).catch(err => {
+    Promise.resolve(executor.deny({ record: false, cause: 'expired' })).catch(err => {
       logger.error({ err: err }, `executor.deny() raised after timeout:`)
     })
   }
