@@ -2363,6 +2363,11 @@ export class ChannelReader {
         const approvalKey = this.pendingApprovalKey(msg)
         const existing = this.pendingApprovals.get(approvalKey)
         if (approvalPromptDelivered && existing?.requestId === params.requestId) return
+        // One undecided approval per task: a prompt for another request from a
+        // current read means the one the token names was decided (X19).
+        if (undecidedRequestId !== undefined && undecidedRequestId !== params.requestId) {
+          recoverPauseView()
+        }
 
         approvalPromptDelivered = true
         acceptProgressUpdates = false
