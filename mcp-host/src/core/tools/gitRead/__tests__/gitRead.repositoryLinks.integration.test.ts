@@ -398,9 +398,13 @@ describe('git_read repository links (P2–P4)', () => {
 
   it('a repository path git prints that does not decode exactly is refused (N01)', async () => {
     // U+FFFD is what the decoder puts for bytes that are not UTF-8, so a
-    // path holding it may not be the path git printed.
-    const repo = path.join(fx.root, `r${++counter}-\uFFFD`)
-    makeRepo(repo, 'x', 'WITNESS\n')
+    // path holding it may not be the path git printed. Here only the git dir
+    // git reports holds it: the call's directory is plain.
+    const repo = freshRepo()
+    const gitDir = path.join(fx.root, `g${counter}-\uFFFD`)
+    fs.renameSync(path.join(repo, '.git'), gitDir)
+    fs.writeFileSync(path.join(repo, '.git'), `gitdir: ${gitDir}\n`)
+    expect(controlGit(fx.root, repo, 'rev-parse', '--git-dir').out).toContain(gitDir)
     expect(await verdict(repo)).toBe('directory_outside_workspace')
   })
 
@@ -458,6 +462,38 @@ describe('git_read repository links (P2–P4)', () => {
       `worktree ${linked}\n`
     )
     expect(await verdict(repo, 'worktree_list')).toBe('directory_outside_workspace')
+  })
+
+  it('an entry or a resolved path that does not decode exactly is refused (N01)', async () => {
+    // A name with U+FFFD may be the decoding of bytes that are not UTF-8:
+    // lstat and realpath would then judge another entry than git opens.
+    const named = freshRepo()
+    fs.symlinkSync(
+      path.join(named, '.git', 'description'),
+      path.join(named, '.git', 'objects', 'pack', 'p\uFFFD.pack')
+    )
+    expect(await verdict(named)).toBe('directory_outside_workspace')
+    // An alternate reached through a link whose realpath does not decode exactly.
+    const viaLink = freshRepo()
+    const store = path.join(fx.root, `st${counter}\uFFFD`, 'objects')
+    fs.cpSync(path.join(viaLink, '.git', 'objects'), store, { recursive: true })
+    fs.symlinkSync(path.dirname(store), path.join(fx.root, `alt${counter}`))
+    fs.writeFileSync(
+      path.join(viaLink, '.git', 'objects', 'info', 'alternates'),
+      `${path.join(fx.root, `alt${counter}`, 'objects')}\n`
+    )
+    expect(await verdict(viaLink)).toBe('directory_outside_workspace')
+    // A worktree git prints through a link whose realpath does not decode exactly.
+    const listed = freshRepo()
+    const target = path.join(fx.root, `wt${counter}\uFFFD`)
+    fs.mkdirSync(target)
+    fs.symlinkSync(target, path.join(fx.root, `wtl${counter}`))
+    const admin = path.join(listed, '.git', 'worktrees', 'l')
+    fs.mkdirSync(admin, { recursive: true })
+    fs.writeFileSync(path.join(admin, 'HEAD'), `${gitw(listed, 'rev-parse', 'HEAD').trim()}\n`)
+    fs.writeFileSync(path.join(admin, 'commondir'), '../..\n')
+    fs.writeFileSync(path.join(admin, 'gitdir'), `${path.join(fx.root, `wtl${counter}`)}/.git\n`)
+    expect(await verdict(listed, 'worktree_list')).toBe('directory_outside_workspace')
   })
 
   it('a toplevel outside the root is refused by the toplevel check alone', async () => {

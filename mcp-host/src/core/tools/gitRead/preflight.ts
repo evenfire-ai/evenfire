@@ -218,10 +218,15 @@ function isInside(real: string, root: string): boolean {
  * after it, as open(2) does, and as git sees the path. `fs.realpathSync`
  * collapses `..` in the text first, so with `lnk -> ../..` it judged
  * `lnk/../x` as the link's own sibling `x`, not as `x` beside the link's
- * target. Every confinement check resolves paths with this.
+ * target. Every confinement check resolves paths with this. The kernel's
+ * answer is bytes: one that does not decode exactly is refused, since the
+ * string would name another path when reused (a nested alternates file, the
+ * call's `--git-dir`).
  */
 function kernelPath(file: string): string {
-  return fs.realpathSync.native(file)
+  const real = fs.realpathSync.native(file)
+  if (!decodesExactly(real)) throw new GitReadRefusal('directory_outside_workspace')
+  return real
 }
 
 /** Whether `cwd` or a directory above it, up to the root, has a `.git` entry. */
@@ -402,6 +407,8 @@ export async function walkRepositoryLinks(
     seen.add(real)
     for (const dirent of await fs.promises.readdir(real, { withFileTypes: true })) {
       if (++entries > budget) throw new GitReadRefusal('repository_too_large')
+      // A name that does not decode exactly would be judged as another entry.
+      if (!decodesExactly(dirent.name)) throw new GitReadRefusal('directory_outside_workspace')
       const child = path.join(real, dirent.name)
       if (dirent.isSymbolicLink()) {
         let target: string
@@ -461,6 +468,10 @@ export function submoduleObjectStores(commonDir: string): string[] {
     } catch (error) {
       const code = (error as NodeJS.ErrnoException).code
       throw new GitReadRefusal('preflight_failed', `submodule_scan: ${code ?? 'error'}`)
+    }
+    // A name that does not decode exactly would be scanned as another entry.
+    if (!dirents.every(d => decodesExactly(d.name))) {
+      throw new GitReadRefusal('directory_outside_workspace')
     }
     const gitDir = dirents.some(d => d.name === 'HEAD' && d.isFile())
     const objects = dirents.find(d => d.name === 'objects')
@@ -738,8 +749,10 @@ async function checkLinkedWorktrees(
     let real = lexical
     try {
       real = kernelPath(printed)
-    } catch {
-      // A missing worktree is judged by its printed path.
+    } catch (error) {
+      // A missing worktree is judged by its printed path; a resolved path
+      // that does not decode exactly is refused.
+      if (error instanceof GitReadRefusal) throw error
     }
     if (!isInside(lexical, realRoot) || !isInside(real, realRoot)) {
       throw new GitReadRefusal('directory_outside_workspace')
