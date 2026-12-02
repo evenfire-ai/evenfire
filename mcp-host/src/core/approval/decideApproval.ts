@@ -102,8 +102,9 @@ export function decideApproval(input: {
   }
   command?: string
   /**
-   * For git_read: false when the call returns only names and ids. Absent or
-   * true means it can return file content, which cards in auto (A6).
+   * For git_read: false when the call returns only names, ids and metadata
+   * (commit messages, authors, dates, sizes). Absent or true means it can
+   * return file content, which cards in auto (A6).
    */
   contentRead?: boolean
   classifierAvailable: boolean
@@ -132,9 +133,10 @@ export function decideApproval(input: {
     return { kind: 'card', cell: 'A5', scope: 'exact_invocation' }
   }
   if (tool === 'http') return { kind: 'run', cell: 'A2' }
-  // git_read runs without a card in auto only when it returns names and ids:
-  // content rules keyed on path names cannot hold against repository state
-  // written without approval, so content reads show their card.
+  // git_read runs without a card in auto only when it returns names, ids and
+  // metadata, never file content: content rules keyed on path names cannot
+  // hold against repository state written without approval, so content reads
+  // show their card.
   if (tool === 'git') {
     return input.contentRead === false
       ? { kind: 'run', cell: 'A9' }

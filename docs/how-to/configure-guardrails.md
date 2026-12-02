@@ -77,7 +77,8 @@ reads, and the stricter decision applies:
 - A rule that cannot match any `file_read` path, such as a `command`
   predicate on `/path` or a `contains` on the whole arguments, applies to
   neither.
-- Calls that list only names and ids (`status`, `ls_files`, `log` without
+- Calls that return only names, ids and metadata such as commit messages and
+  authors (`status`, `ls_files`, `log` without
   content options, `for_each_ref`, …) are not checked against `file_read`
   rules; `git_read`'s own rules still apply.
 

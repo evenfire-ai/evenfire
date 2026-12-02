@@ -131,8 +131,8 @@ a new ID, after fresh GFS authorization.
 - `shell_exec`, `http_request`, `cron_manage` and `git_read` are approved per
   tool. In manual (and for `cron_manage` in every mode), a plain approval of
   one of them covers that tool for the rest of the current task: every iteration, including resumes after other approvals in
-  the same task. The next user message starts a new task and asks again. An
-  "always" approval keeps the tool approved for later tasks of the
+  the same task. The next user message starts a new task and asks again. In
+  manual (and for `cron_manage` in every mode), an "always" approval keeps the tool approved for later tasks of the
   conversation while the conversation stays in memory. Either approval stores
   only that tool's name. No approval grants `'*'`. The one cross-tool rule: a
   `shell_exec` approval also covers `git_read`, which reads less than the
