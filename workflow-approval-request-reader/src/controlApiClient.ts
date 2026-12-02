@@ -1,5 +1,5 @@
 import type { ReaderConfig } from './config.js'
-import { fetchWithTimeout, timeoutErrorName } from './httpTimeout.js'
+import { fetchAndReadWithTimeout, fetchWithTimeout, timeoutErrorName } from './httpTimeout.js'
 import { readerLogger } from './logger.js'
 
 const log = readerLogger.child({ module: 'control-api-client' })
@@ -195,6 +195,11 @@ type SlackTargetVerificationParams = {
   signature: string
   rawBody: Buffer
   botIdentity: SlackBotIdentityRequest
+  /**
+   * The longest the verification may take, response body read included. A value of 0
+   * or less sends no request and returns the timeout result.
+   */
+  waitMs: number
 }
 
 /**
@@ -224,9 +229,21 @@ export async function verifySlackTargetSignature(
     base
   )
 
+  if (params.waitMs <= 0) {
+    log.error('control-api slack target signature verify error', {
+      error: 'slack_ack_deadline',
+      targetId: params.targetId,
+    })
+    return { ok: false, status: 504, error: 'slack_target_verify_error' }
+  }
+
+  type VerifyBody = Partial<Extract<SlackTargetVerificationResult, { ok: true }>> & {
+    error?: string
+  }
   let response: Response
+  let body: VerifyBody
   try {
-    response = await fetchWithTimeout(
+    ;({ response, body } = await fetchAndReadWithTimeout(
       url.toString(),
       {
         method: 'POST',
@@ -242,8 +259,17 @@ export async function verifySlackTargetSignature(
           botIdentity: params.botIdentity,
         }),
       },
-      cfg.controlApiTimeoutMs
-    )
+      params.waitMs,
+      async (received, signal) => ({
+        response: received,
+        // A body that is not JSON reads as empty, as before; an abort of the body read
+        // is the timeout and reaches the catch below.
+        body: (await received.json().catch(err => {
+          if (signal.aborted) throw err
+          return {}
+        })) as VerifyBody,
+      })
+    ))
   } catch (err) {
     log.error('control-api slack target signature verify error', {
       error: timeoutErrorName(err),
@@ -251,10 +277,6 @@ export async function verifySlackTargetSignature(
     })
     return { ok: false, status: 504, error: 'slack_target_verify_error' }
   }
-
-  const body = (await response.json().catch(() => ({}))) as Partial<
-    Extract<SlackTargetVerificationResult, { ok: true }>
-  > & { error?: string }
   if (!response.ok || body.ok !== true) {
     log.warn('control-api slack target signature verify non-2xx', {
       status: response.status,

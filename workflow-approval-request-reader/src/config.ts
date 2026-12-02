@@ -5,6 +5,14 @@ export type McpHostTarget = {
   baseUrl: string
 }
 
+/**
+ * The time the reader gives itself to answer a Slack request, from its arrival. Slack
+ * retries a delivery that is not acknowledged within 3 seconds.
+ */
+export const SLACK_ACK_BUDGET_MS = 2500
+/** The share of `SLACK_ACK_BUDGET_MS` kept for the channel-reader handoff after verification. */
+export const SLACK_HANDOFF_RESERVE_MS = 1000
+
 export type ReaderConfig = {
   port: number
   mcpHostBaseUrl: string
