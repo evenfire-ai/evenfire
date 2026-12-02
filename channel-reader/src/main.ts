@@ -834,14 +834,7 @@ export class ChannelReader {
           'slack',
           this.defaultAdapterKeyByChannelType.get('slack') ?? adapterKey
         )
-        const slackVerificationClient = this.rpcClient.confirmSlackLinkSession
-          ? {
-              confirmSlackLinkSession: (
-                params: Parameters<RPCClient['confirmSlackLinkSession']>[0]
-              ) => this.rpcClient.confirmSlackLinkSession!(params),
-            }
-          : null
-        const adapter = this.adapters.get(adapterKey) ?? new SlackAdapter(slackVerificationClient)
+        const adapter = this.adapters.get(adapterKey) ?? new SlackAdapter()
         await adapter.connect({
           slackBotToken,
           providerTarget: providerTargetFromChannel(sourceChannel) ?? undefined,

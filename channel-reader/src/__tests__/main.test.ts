@@ -341,56 +341,6 @@ describe('ChannelReader Telegram polling', () => {
   })
 })
 
-describe('ChannelReader Slack polling', () => {
-  function slackAdapter() {
-    const adapter: ChannelAdapter = {
-      channelType: 'slack' as const,
-      connect: vi.fn(async () => undefined),
-      disconnect: vi.fn(async () => undefined),
-      fetchMessages: vi.fn<ChannelAdapter['fetchMessages']>(async () => []),
-      sendMessage: vi.fn(async () => undefined),
-      editMessage: vi.fn(async () => undefined),
-    }
-    return adapter
-  }
-
-  it('does not poll Slack CRDs because Slack app messages arrive through webhooks', async () => {
-    const rpc = rpcClient()
-    const adapter = slackAdapter()
-    const reader = new ChannelReader({
-      rpcClient: rpc,
-      notificationDeliveryClient: null,
-      adapters: new Map([['slack', adapter as never]]),
-      channels: [
-        {
-          name: 'agent-a-slack',
-          namespace: 'channels',
-          spec: {
-            hostRef: 'agent-a',
-            slackSettings: {
-              workspaceId: 'T123',
-              replyOnlyWhenMentioned: false,
-              replyInThreads: false,
-            },
-            slack: [
-              {
-                channelId: 'C123',
-                workspaceId: 'T123',
-                userIds: ['U123'],
-              },
-            ],
-          },
-        },
-      ],
-    })
-
-    await reader.pollCycle()
-
-    expect(adapter.fetchMessages).not.toHaveBeenCalled()
-    expect(rpc.sendMessage).not.toHaveBeenCalled()
-  })
-})
-
 describe('ChannelReader Teams handoff', () => {
   it('uses the thread for replies and the stable Teams channel for authorization', () => {
     const reader = new ChannelReader({

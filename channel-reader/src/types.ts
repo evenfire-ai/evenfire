@@ -122,12 +122,9 @@ export interface CommunicationChannelCRD {
 /** Optional flags for polling / draining messages from an adapter. */
 export interface FetchMessagesOptions {
   replyOnlyWhenMentioned?: boolean
-  providerWorkspaceId?: string
   telegramChatType?: TelegramProviderChatType
   allowUnlistedSender?: boolean
   providerTarget?: ProviderTargetIdentity
-  scanSlackConversations?: boolean
-  slackVerificationOnly?: boolean
 }
 
 export interface ProviderTargetIdentity {
