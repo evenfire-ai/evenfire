@@ -4458,5 +4458,13 @@
   {
     "suite": "gitRead.repositoryLinks.integration.test.ts",
     "fullName": "git_read repository links (P2–P4) the preflight gives the link walk the deadline of the call (N09)"
+  },
+  {
+    "suite": "gitRead.repositoryLinks.integration.test.ts",
+    "fullName": "git_read repository links (P2–P4) an entry or a resolved path that does not decode exactly is refused (N01)"
+  },
+  {
+    "suite": "gitRead.repositoryLinks.integration.test.ts",
+    "fullName": "git_read repository links (P2–P4) worktree_list lists the git dir the call is pinned to (N02)"
   }
 ]
