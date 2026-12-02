@@ -46,8 +46,10 @@ version line that merged cleanly into the same number on both sides fails, and s
 does a version below the base; the hook bumps only a version equal to `HEAD`, so
 set a lower one above the base by hand. A service the base does not have yet passes,
 so one pull request can add or rename a service and list it. When the queue removes a
-pull request for a version collision, merge `dev` into it, set the version above
-`dev`'s, and add it to the queue again.
+pull request for a version collision, first wait until any pull request that was
+queued ahead of it has merged: until then `dev` does not have that version, so the
+pull request's own check passes and the queue removes it again. Then merge `dev` into
+it, set the version above `dev`'s, and add it to the queue again.
 
 The check covers `channel-reader`, `control-api`, `control-ui`, `external-rest-api`,
 `host-context-controller`, `mcp-host`, `mcp-proxy`, `mcp-servers/doc-generator`,
