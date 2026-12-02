@@ -36,6 +36,8 @@ PINNED = {
     "PINNED_CASES" => "scripts/ci/pinned-vitest-cases/control-api.json"
   }
 }.freeze
+PINNED_RUN = "set -euo pipefail\n# shellcheck disable=SC2086 # one argument per pinned file name\nnode scripts/ci/assert-pinned-vitest-suites.mjs \"$RUNNER_TEMP/vitest-combined.json\" $PINNED_SUITES\nnode scripts/ci/assert-pinned-vitest-suites.mjs --cases \"$RUNNER_TEMP/vitest-combined.json\" \"$PINNED_CASES\"\n".freeze
+LIST_RUN = "npx vitest list --filesOnly --json=\"$RUNNER_TEMP/files.json\"".freeze
 TEST_RUN = "set -euo pipefail\nnpm test -- --shard=\"$SHARD\" --reporter=default --reporter=json --outputFile.json=\"$RUNNER_TEMP/report.json\"\n".freeze
 
 $failed = false
@@ -75,6 +77,7 @@ SERVICES.each do |svc, count|
     errors << "the gate has continue-on-error" if soft?(gate)
     errors << "the gate has a strategy" if gate.key?("strategy")
     steps = steps_of(gate)
+    steps.each { |s| errors << "gate step #{(s["name"] || s["uses"]).inspect} has an if: #{s["if"].inspect}" if s.key?("if") }
     errors << "a gate step has continue-on-error" if steps.any? { |s| soft?(s) }
     needs_steps = named(steps, "Every shard job succeeded")
     if needs_steps.length != 1
@@ -88,11 +91,20 @@ SERVICES.each do |svc, count|
       needs_at = steps.index(needs_step)
       errors << "'Every shard job succeeded' must come before the download-artifact step" unless download && needs_at < download
     end
+    download = steps.select { |s| s["uses"].to_s.start_with?("actions/download-artifact@") }
+    if download.length != 1
+      errors << "want one download-artifact step, found #{download.length}"
+    else
+      dw = download.first["with"] || {}
+      errors << "download pattern is #{dw["pattern"].inspect}, want #{"vitest-#{svc}-*".inspect}" unless dw["pattern"] == "vitest-#{svc}-*"
+      errors << "download path is #{dw["path"].inspect}, want '${{ runner.temp }}/vitest'" unless dw["path"] == "${{ runner.temp }}/vitest"
+    end
     once = named(steps, "Every test file ran exactly once")
     if once.length != 1
       errors << "want one step 'Every test file ran exactly once', found #{once.length}"
     else
-      errors << "the reports step lacks '--service #{svc}': #{once.first["run"].inspect}" unless once.first["run"].to_s.match?(/--service #{Regexp.escape(svc)}(\s|\z)/)
+      want_reports = "node scripts/ci/verify-vitest-shards.mjs reports --service #{svc} --root \"$GITHUB_WORKSPACE/#{svc}\" --dir \"$RUNNER_TEMP/vitest\" --combined \"$RUNNER_TEMP/vitest-combined.json\""
+      errors << "the reports step runs #{once.first["run"].inspect}, want #{want_reports.inspect}" unless once.first["run"] == want_reports
     end
     if PINNED.key?(svc)
       pins = named(steps, "Pinned suites and cases ran and passed")
@@ -102,6 +114,7 @@ SERVICES.each do |svc, count|
         env = pins.first["env"] || {}
         PINNED.fetch(svc).each { |key, want| errors << "#{key} is #{env[key].inspect}, want #{want.inspect}" unless env[key] == want }
         errors << "the pinned step has continue-on-error" if soft?(pins.first)
+        errors << "the pinned step run is #{pins.first["run"].inspect}, want #{PINNED_RUN.inspect}" unless pins.first["run"] == PINNED_RUN
       end
     end
   end
@@ -120,6 +133,7 @@ SERVICES.each do |svc, count|
     errors << "matrix keys are #{matrix.keys}, want [\"shard\"]" unless matrix.keys == ["shard"]
     errors << "matrix.shard is #{matrix["shard"].inspect}, want #{(1..count).to_a}" unless matrix["shard"] == (1..count).to_a
     errors << "the job has continue-on-error" if soft?(shards)
+    errors << "the shard job has an if: #{shards["if"].inspect}" if shards.key?("if")
     steps = steps_of(shards)
     errors << "a step has continue-on-error" if steps.any? { |s| soft?(s) }
     timeout = shards["timeout-minutes"]
@@ -131,7 +145,29 @@ SERVICES.each do |svc, count|
       env = tests.first["env"] || {}
       errors << "Test env.SHARD is #{env["SHARD"].inspect}" unless env["SHARD"] == "${{ matrix.shard }}/${{ strategy.job-total }}"
       errors << "Test run is #{tests.first["run"].inspect}, want #{TEST_RUN.inspect}" unless tests.first["run"] == TEST_RUN
+      errors << "the Test step has an if: #{tests.first["if"].inspect}" if tests.first.key?("if")
+      errors << "Test working-directory is #{tests.first["working-directory"].inspect}, want #{svc.inspect}" unless tests.first["working-directory"] == svc
     end
+    lists = named(steps, "List test files")
+    if lists.length != 1
+      errors << "want one step 'List test files', found #{lists.length}"
+    else
+      l = lists.first
+      errors << "List test files if is #{l["if"].inspect}, want 'matrix.shard == 1'" unless l["if"] == "matrix.shard == 1"
+      errors << "List test files working-directory is #{l["working-directory"].inspect}, want #{svc.inspect}" unless l["working-directory"] == svc
+      errors << "List test files run is #{l["run"].inspect}, want #{LIST_RUN.inspect}" unless l["run"] == LIST_RUN
+    end
+    file_uploads = named(steps, "Upload the test file list")
+    if file_uploads.length != 1
+      errors << "want one step 'Upload the test file list', found #{file_uploads.length}"
+    else
+      fu = file_uploads.first
+      fw = fu["with"] || {}
+      errors << "test file list upload if is #{fu["if"].inspect}, want 'matrix.shard == 1'" unless fu["if"] == "matrix.shard == 1"
+      errors << "test file list artifact name is #{fw["name"].inspect}, want #{"vitest-#{svc}-files".inspect}" unless fw["name"] == "vitest-#{svc}-files"
+      errors << "test file list path is #{fw["path"].inspect}" unless fw["path"] == "${{ runner.temp }}/files.json"
+      errors << "test file list if-no-files-found is #{fw["if-no-files-found"].inspect}, want 'error'" unless fw["if-no-files-found"] == "error"
+      errors << "test file list overwrite is #{fw["overwrite"].inspect}, want true" unless fw["overwrite"] == true    end
     uploads = named(steps, "Upload the shard report")
     if uploads.length != 1
       errors << "want one step 'Upload the shard report', found #{uploads.length}"
@@ -190,8 +226,8 @@ File.write(dst, text.sub(segment, segment.sub(old) { new }))
 RUBY
 
 MUTATIONS_FAILED=0
-mutation() { # <name> <job> <old> <new>
-  local name="$1" job="$2" old="$3" new="$4" out
+mutation() { # <name> <expected violation substring> <job> <old> <new>
+  local name="$1" want="$2" job="$3" old="$4" new="$5" out
   if ! out="$(RUBYOPT=--disable=gems ruby "$WORK/mutate.rb" "$WORKFLOW" "$WORK/mutated.yml" "$job" "$old" "$new" 2>&1)"; then
     echo "FAIL - mutation '$name' did not apply: $out" >&2
     MUTATIONS_FAILED=$((MUTATIONS_FAILED + 1))
@@ -200,23 +236,40 @@ mutation() { # <name> <job> <old> <new>
   if run_check "$WORK/mutated.yml" >"$WORK/mutated.out" 2>&1; then
     echo "FAIL - mutation '$name' passed the check" >&2
     MUTATIONS_FAILED=$((MUTATIONS_FAILED + 1))
+  elif ! grep -qF -- "$want" "$WORK/mutated.out"; then
+    echo "FAIL - mutation '$name' was rejected for another reason, want '$want': $(head -3 "$WORK/mutated.out")" >&2
+    MUTATIONS_FAILED=$((MUTATIONS_FAILED + 1))
   else
-    # The first violation names why: a mutation that only broke the YAML would show here.
-    echo "ok   - mutation '$name' is rejected: $(grep -m1 '^FAIL' "$WORK/mutated.out" || head -1 "$WORK/mutated.out")"
+    echo "ok   - mutation '$name' is rejected with '$want'"
   fi
 }
 
-mutation 'gate without if: always()' desktop-app-gate $'    if: ${{ always() }}\n' ''
-mutation 'fail-fast true on mcp-host-shards' mcp-host-shards 'fail-fast: false' 'fail-fast: true'
-mutation 'continue-on-error on control-api-shards' control-api-shards $'    timeout-minutes: 20\n' $'    timeout-minutes: 20\n    continue-on-error: true\n'
-mutation 'desktop-app gate needs another shard job' desktop-app-gate 'needs: desktop-app-shards' 'needs: [desktop-app-shards, mcp-host-shards]'
-mutation 'desktop-app back in the test matrix' test $'          - channel-reader\n' $'          - desktop-app\n          - channel-reader\n'
-mutation 'shard upload without overwrite' desktop-app-shards $'          if-no-files-found: error\n          overwrite: true\n          retention-days: 3\n\n      # Typecheck' $'          if-no-files-found: error\n          retention-days: 3\n\n      # Typecheck'
-mutation 'desktop-app with three shards' desktop-app-shards 'shard: [1, 2, 3, 4]' 'shard: [1, 2, 3]'
-mutation 'shard report uploaded only on success' mcp-host-shards $'      - name: Upload the shard report\n        if: always()\n' $'      - name: Upload the shard report\n'
-mutation 'a download before the needs check' control-api-gate $'      - name: Every shard job succeeded\n' $'      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4\n        with:\n          pattern: vitest-control-api-*\n          path: ${{ runner.temp }}/vitest\n      - name: Every shard job succeeded\n'
-mutation 'pinned suite dropped' mcp-host-gate 'PINNED_SUITES: gfsClient.retry429.test.ts ' 'PINNED_SUITES: '
-mutation 'test step swallows failures' control-api-shards $'          set -euo pipefail\n          npm test' $'          npm test'
+mutation 'gate without if: always()' "if is nil, want '\${{ always() }}'" desktop-app-gate $'    if: ${{ always() }}\n' ''
+mutation 'fail-fast true on mcp-host-shards' 'strategy.fail-fast is true' mcp-host-shards 'fail-fast: false' 'fail-fast: true'
+mutation 'continue-on-error on control-api-shards' 'the job has continue-on-error' control-api-shards $'    timeout-minutes: 20\n' $'    timeout-minutes: 20\n    continue-on-error: true\n'
+mutation 'desktop-app gate needs another shard job' 'want only desktop-app-shards' desktop-app-gate 'needs: desktop-app-shards' 'needs: [desktop-app-shards, mcp-host-shards]'
+mutation 'desktop-app back in the test matrix' 'the service list names ["desktop-app"]' test $'          - channel-reader\n' $'          - desktop-app\n          - channel-reader\n'
+mutation 'shard upload without overwrite' 'upload overwrite is nil' desktop-app-shards $'          if-no-files-found: error\n          overwrite: true\n          retention-days: 3\n\n      # Typecheck' $'          if-no-files-found: error\n          retention-days: 3\n\n      # Typecheck'
+mutation 'desktop-app with three shards' 'matrix.shard is [1, 2, 3]' desktop-app-shards 'shard: [1, 2, 3, 4]' 'shard: [1, 2, 3]'
+mutation 'shard report uploaded only on success' "upload if is nil, want 'always()'" mcp-host-shards $'      - name: Upload the shard report\n        if: always()\n' $'      - name: Upload the shard report\n'
+mutation 'a download before the needs check' "must come before the download-artifact step" control-api-gate $'      - name: Every shard job succeeded\n' $'      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4\n        with:\n          pattern: vitest-control-api-*\n          path: ${{ runner.temp }}/vitest\n      - name: Every shard job succeeded\n'
+mutation 'pinned suite dropped' 'PINNED_SUITES is "logPayloadKeys.test.ts taskExecutor.test.ts"' mcp-host-gate 'PINNED_SUITES: gfsClient.retry429.test.ts ' 'PINNED_SUITES: '
+mutation 'test step swallows failures' 'Test run is' control-api-shards $'          set -euo pipefail\n          npm test' $'          npm test'
+mutation 'if: false on the pinned step' 'has an if: false' control-api-gate $'      - name: Pinned suites and cases ran and passed\n' $'      - name: Pinned suites and cases ran and passed\n        if: false\n'
+mutation 'if: false on the mcp-host pinned step' 'has an if: false' mcp-host-gate $'      - name: Pinned suites and cases ran and passed\n' $'      - name: Pinned suites and cases ran and passed\n        if: false\n'
+mutation 'pinned step without the --cases line' 'the pinned step run is' mcp-host-gate $'          node scripts/ci/assert-pinned-vitest-suites.mjs --cases "$RUNNER_TEMP/vitest-combined.json" "$PINNED_CASES"\n' ''
+mutation 'pinned step without the suites line' 'the pinned step run is' control-api-gate $'          node scripts/ci/assert-pinned-vitest-suites.mjs "$RUNNER_TEMP/vitest-combined.json" $PINNED_SUITES\n' ''
+mutation 'if: false on the reports step' 'has an if: false' desktop-app-gate $'      - name: Every test file ran exactly once\n' $'      - name: Every test file ran exactly once\n        if: false\n'
+mutation 'an if on the needs step' 'has an if:' mcp-host-gate $'      - name: Every shard job succeeded\n' $'      - name: Every shard job succeeded\n        if: success()\n'
+mutation 'an if on the shard job' 'the shard job has an if:' desktop-app-shards $'    timeout-minutes: 20\n' $'    timeout-minutes: 20\n    if: github.event_name == \'push\'\n'
+mutation 'an if on the gate job beside always()' "want '\${{ always() }}'" mcp-host-gate $'    if: ${{ always() }}\n' $'    if: ${{ always() && false }}\n'
+mutation 'download pattern widened to vitest-*' 'download pattern is "vitest-*"' desktop-app-gate 'pattern: vitest-desktop-app-*' 'pattern: vitest-*'
+# shellcheck disable=SC2016 # the workflow text holds a literal $GITHUB_WORKSPACE.
+mutation 'reports step reads another root' 'the reports step runs' control-api-gate '--root "$GITHUB_WORKSPACE/control-api"' '--root "$GITHUB_WORKSPACE/mcp-host"'
+mutation 'if on the Test step' 'the Test step has an if:' mcp-host-shards $'      - name: Test\n' $'      - name: Test\n        if: matrix.shard == 1\n'
+mutation 'Test step in another directory' 'Test working-directory is' control-api-shards $'      - name: Test\n        working-directory: control-api\n' $'      - name: Test\n        working-directory: rpc-proxy\n'
+mutation 'file list runs on every shard' 'List test files if is' mcp-host-shards $'      - name: List test files\n        if: matrix.shard == 1\n' $'      - name: List test files\n'
+mutation 'file list upload tolerates a missing file' 'test file list if-no-files-found is' control-api-shards $'          name: vitest-control-api-files\n          path: ${{ runner.temp }}/files.json\n          if-no-files-found: error\n' $'          name: vitest-control-api-files\n          path: ${{ runner.temp }}/files.json\n          if-no-files-found: ignore\n'
 
 if [ "$MUTATIONS_FAILED" -ne 0 ]; then
   echo "FAIL - $MUTATIONS_FAILED mutation case(s) did not behave" >&2
