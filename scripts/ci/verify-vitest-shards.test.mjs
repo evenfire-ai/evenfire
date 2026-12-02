@@ -1,0 +1,257 @@
+import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { test } from 'node:test'
+import { fileURLToPath } from 'node:url'
+import {
+  combineReports,
+  coverageViolations,
+  needsViolations,
+  readShardArtifacts,
+  shardSetViolations,
+} from './verify-vitest-shards.mjs'
+
+const SCRIPT = fileURLToPath(new URL('./verify-vitest-shards.mjs', import.meta.url))
+const ROOT = '/work/control-api'
+
+function abs(name) {
+  return `${ROOT}/${name}`
+}
+
+function report(...names) {
+  return { testResults: names.map(name => ({ name: abs(name), status: 'passed' })) }
+}
+
+function withDir(run) {
+  const dir = mkdtempSync(join(tmpdir(), 'vitest-shards-'))
+  try {
+    return run(dir)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+}
+
+function writeJson(dir, relativePath, value) {
+  const path = join(dir, relativePath)
+  mkdirSync(join(path, '..'), { recursive: true })
+  writeFileSync(path, JSON.stringify(value))
+  return path
+}
+
+function runCli(args) {
+  return spawnSync(process.execPath, [SCRIPT, ...args], { encoding: 'utf8' })
+}
+
+test('needs: all success passes', () => {
+  assert.deepEqual(needsViolations({ 'desktop-app-shards': { result: 'success' } }), [])
+})
+
+test('needs: failure, cancelled and skipped each fail', () => {
+  for (const result of ['failure', 'cancelled', 'skipped']) {
+    const violations = needsViolations({ 'desktop-app-shards': { result } })
+    assert.equal(violations.length, 1)
+    assert.ok(violations[0].includes(result), violations[0])
+    assert.ok(violations[0].includes('desktop-app-shards'), violations[0])
+  }
+})
+
+test('needs: empty fails', () => {
+  assert.deepEqual(needsViolations({}), ['no needed jobs were given'])
+})
+
+test('shard set: 1..3 of 3 passes', () => {
+  const shards = [1, 2, 3].map(index => ({ index, count: 3, reportPath: `/r/${index}.json` }))
+  assert.deepEqual(shardSetViolations(shards), [])
+})
+
+test('shard set: a missing index fails', () => {
+  const shards = [1, 3].map(index => ({ index, count: 3, reportPath: `/r/${index}.json` }))
+  const violations = shardSetViolations(shards)
+  assert.equal(violations.length, 1)
+  assert.match(violations[0], /shard 2 of 3/)
+})
+
+test('shard set: mixed counts fail', () => {
+  const violations = shardSetViolations([
+    { index: 1, count: 3, reportPath: '/r/1.json' },
+    { index: 2, count: 4, reportPath: '/r/2.json' },
+  ])
+  assert.ok(violations.length >= 1)
+  assert.match(violations[0], /different shard counts/)
+})
+
+test('shard set: a duplicate index fails', () => {
+  const violations = shardSetViolations([
+    { index: 1, count: 2, reportPath: '/r/a.json' },
+    { index: 1, count: 2, reportPath: '/r/b.json' },
+    { index: 2, count: 2, reportPath: '/r/c.json' },
+  ])
+  assert.deepEqual(violations, ['shard 1 of 2 appears 2 times'])
+})
+
+test('shard set: empty fails', () => {
+  assert.deepEqual(shardSetViolations([]), ['no shard reports were found'])
+})
+
+test('artifacts: a shard directory without report.json is reported', () => {
+  withDir(dir => {
+    writeJson(dir, 'vitest-control-api-shard-1-of-2/report.json', report('a.test.ts'))
+    mkdirSync(join(dir, 'vitest-control-api-shard-2-of-2'))
+    writeJson(dir, 'vitest-control-api-files/files.json', [{ file: abs('a.test.ts') }])
+
+    const { shards, filesPath } = readShardArtifacts(dir, 'control-api')
+    assert.equal(shards.length, 2)
+    assert.equal(shards[0].reportPath, join(dir, 'vitest-control-api-shard-1-of-2/report.json'))
+    assert.deepEqual(
+      { index: shards[1].index, count: shards[1].count, reportPath: shards[1].reportPath },
+      { index: 2, count: 2, reportPath: null }
+    )
+    assert.equal(filesPath, join(dir, 'vitest-control-api-files/files.json'))
+
+    const combined = join(dir, 'combined.json')
+    const result = runCli([
+      'reports',
+      '--service',
+      'control-api',
+      '--root',
+      ROOT,
+      '--dir',
+      dir,
+      '--combined',
+      combined,
+    ])
+    assert.equal(result.status, 1)
+    assert.match(result.stderr, /vitest shards: .*shard 2 of 2.*report\.json/)
+  })
+})
+
+test("artifacts: another service's directories are ignored", () => {
+  withDir(dir => {
+    writeJson(dir, 'vitest-control-api-shard-1-of-1/report.json', report('a.test.ts'))
+    writeJson(dir, 'vitest-mcp-host-shard-1-of-3/report.json', report('b.test.ts'))
+    writeJson(dir, 'vitest-mcp-host-files/files.json', [])
+
+    const { shards, filesPath } = readShardArtifacts(dir, 'control-api')
+    assert.deepEqual(
+      shards.map(shard => [shard.index, shard.count]),
+      [[1, 1]]
+    )
+    assert.equal(filesPath, null)
+  })
+})
+
+test('coverage: every listed file exactly once passes', () => {
+  const reports = [
+    { index: 1, report: report('a.test.ts') },
+    { index: 2, report: report('b.test.ts', 'c.test.ts') },
+  ]
+  const listed = ['a.test.ts', 'b.test.ts', 'c.test.ts'].map(abs)
+  assert.deepEqual(coverageViolations(reports, listed, ROOT), [])
+})
+
+test('coverage: a listed file in no shard fails', () => {
+  const violations = coverageViolations(
+    [{ index: 1, report: report('a.test.ts') }],
+    [abs('a.test.ts'), abs('test/missing.test.ts')],
+    ROOT
+  )
+  assert.equal(violations.length, 1)
+  assert.ok(violations[0].includes('test/missing.test.ts'), violations[0])
+  assert.ok(!violations[0].includes(ROOT), violations[0])
+})
+
+test('coverage: a file in two shards fails', () => {
+  const violations = coverageViolations(
+    [
+      { index: 1, report: report('a.test.ts') },
+      { index: 3, report: report('a.test.ts') },
+    ],
+    [abs('a.test.ts')],
+    ROOT
+  )
+  assert.equal(violations.length, 1)
+  assert.ok(violations[0].includes('a.test.ts'), violations[0])
+  assert.match(violations[0], /shards 1, 3/)
+})
+
+test('coverage: a reported file not listed fails', () => {
+  const violations = coverageViolations(
+    [{ index: 2, report: report('a.test.ts', 'extra.test.ts') }],
+    [abs('a.test.ts')],
+    ROOT
+  )
+  assert.equal(violations.length, 1)
+  assert.ok(violations[0].includes('extra.test.ts'), violations[0])
+  assert.match(violations[0], /shard 2/)
+})
+
+test('coverage: a path outside root fails', () => {
+  const outside = '/elsewhere/a.test.ts'
+  const violations = coverageViolations(
+    [{ index: 1, report: { testResults: [{ name: outside }] } }],
+    [outside],
+    ROOT
+  )
+  assert.ok(violations.length >= 1)
+  assert.ok(
+    violations.every(violation => violation.includes(outside)),
+    violations.join('\n')
+  )
+  assert.match(violations[0], /outside/)
+})
+
+test('combine: concatenates testResults in shard order', () => {
+  const combined = combineReports([report('a.test.ts'), report('b.test.ts', 'c.test.ts')])
+  assert.deepEqual(
+    combined.testResults.map(file => file.name),
+    ['a.test.ts', 'b.test.ts', 'c.test.ts'].map(abs)
+  )
+})
+
+test('cli: reports writes the combined report and exits 0', () => {
+  withDir(dir => {
+    writeJson(dir, 'vitest-control-api-shard-2-of-2/report.json', report('b.test.ts'))
+    writeJson(dir, 'vitest-control-api-shard-1-of-2/report.json', report('a.test.ts'))
+    writeJson(dir, 'vitest-control-api-files/files.json', [
+      { file: abs('a.test.ts') },
+      { file: abs('b.test.ts'), projectName: 'unit' },
+    ])
+    const combined = join(dir, 'out', 'combined.json')
+    mkdirSync(join(dir, 'out'))
+
+    const result = runCli([
+      'reports',
+      '--service',
+      'control-api',
+      '--root',
+      ROOT,
+      '--dir',
+      dir,
+      '--combined',
+      combined,
+    ])
+    assert.equal(result.status, 0, result.stderr)
+    assert.match(result.stdout, /vitest shards: /)
+    const written = JSON.parse(readFileSync(combined, 'utf8'))
+    assert.deepEqual(
+      written.testResults.map(file => file.name),
+      [abs('a.test.ts'), abs('b.test.ts')]
+    )
+  })
+})
+
+test('cli: needs exits 1 on a failed job and 0 on success', () => {
+  const bad = runCli([
+    'needs',
+    JSON.stringify({ 'desktop-app-shards': { result: 'failure', outputs: {} } }),
+  ])
+  assert.equal(bad.status, 1)
+  assert.match(bad.stderr, /vitest shards: .*failure/)
+  const ok = runCli([
+    'needs',
+    JSON.stringify({ 'desktop-app-shards': { result: 'success', outputs: {} } }),
+  ])
+  assert.equal(ok.status, 0, ok.stderr)
+})

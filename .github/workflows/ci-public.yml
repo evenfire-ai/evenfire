@@ -369,7 +369,7 @@ jobs:
 
       - name: Test the pinned-suite checker
         if: matrix.service == 'gfs-controller'
-        run: node scripts/tests/run-node-test-files.mjs scripts/ci/assert-pinned-vitest-suites.test.mjs
+        run: node scripts/tests/run-node-test-files.mjs scripts/ci/assert-pinned-vitest-suites.test.mjs scripts/ci/verify-vitest-shards.test.mjs
 
       # PINNED_SUITES lists test files that must run and pass. PINNED_CASES
       # optionally lists exact fullName witnesses that must survive merges. Both
