@@ -37,6 +37,7 @@ data:
   TRACING_APPROVAL_PROMPT_HISTORY_MAX_BYTES: '16384'
   TRACING_APPROVAL_PROMPT_HISTORY_RETENTION_DAYS: '30'
   TRACING_APPROVAL_PROMPT_HISTORY_KEY_VERSION: 'v1'
+  SESSION_CATALOG_TITLE_KEY_VERSION: 'v1'
   CONTROL_API_GOOGLE_CLIENT_ID: replace-with-google-client-id.apps.googleusercontent.com
   # member-registration-service runs as an extracted sibling in the `registration`
   # namespace locally (and centrally at https://registration.evenfire.ai — the
@@ -967,6 +968,35 @@ data:
         # answers {drain} from Host.status.lifecycle.
         location = /api/v1/mcp-host/hosts/heartbeat {
           limit_except POST {
+            deny all;
+          }
+          proxy_pass http://control_api_upstream;
+          proxy_set_header Host $host;
+          proxy_set_header X-Real-IP $remote_addr;
+          proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+          proxy_set_header X-Forwarded-Proto $scheme;
+          proxy_set_header Authorization $http_authorization;
+        }
+
+        # ── Session catalog ──
+        # mcp-host pods POST catalog event batches and drive rebuilds here with
+        # the same runtime access JWT; control-api binds identity to the
+        # token's hostRefs[0] claim. The default 1m body size covers the
+        # 256 KiB ingest cap and the rebuild row pages.
+        location = /api/v1/mcp-host/session-catalog/events {
+          limit_except POST {
+            deny all;
+          }
+          proxy_pass http://control_api_upstream;
+          proxy_set_header Host $host;
+          proxy_set_header X-Real-IP $remote_addr;
+          proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+          proxy_set_header X-Forwarded-Proto $scheme;
+          proxy_set_header Authorization $http_authorization;
+        }
+
+        location = /api/v1/mcp-host/session-catalog/rebuild {
+          limit_except GET POST {
             deny all;
           }
           proxy_pass http://control_api_upstream;

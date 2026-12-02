@@ -114,6 +114,10 @@ import {
   repairPluginWorkloadSdkLegacyGrantPolicies,
 } from './services/pluginWorkloadSdkSchema.js'
 import { applyRegistryConnectionSchema } from './services/registryConnectionSchema.js'
+import {
+  SESSION_CATALOG_MIGRATION,
+  applySessionCatalogSchema,
+} from './services/sessionCatalog/sessionCatalogSchema.js'
 
 export type DbClient = {
   query: (text: string, values?: unknown[]) => Promise<{ rows: unknown[]; rowCount: number | null }>
@@ -6801,6 +6805,12 @@ export const CONTROL_API_MIGRATIONS: DbMigration[] = [
     // Its foreign key to users needs a lock on users, as 0159's does.
     version: OIDC_DESKTOP_SIGN_IN_MIGRATION,
     apply: applyOidcDesktopSignInSchema,
+    lockRetries: 2,
+  },
+  {
+    // Its foreign keys to users need a lock on users, as 0159's does.
+    version: SESSION_CATALOG_MIGRATION,
+    apply: applySessionCatalogSchema,
     lockRetries: 2,
   },
 ]

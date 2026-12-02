@@ -1,0 +1,32 @@
+{
+  "GET /external/users/:userId/sessions rate-limited": {
+    "body": {
+      "contentType": "text/html; charset=utf-8",
+      "rateLimitHeaders": {
+        "ratelimit": "limit=120, remaining=0, reset=FIXTURE_RESET",
+        "ratelimit-policy": "120;w=60"
+      },
+      "retryAfter": "FIXTURE_RETRY_AFTER",
+      "text": "Too many requests, please try again later."
+    },
+    "status": 429
+  },
+  "POST /external/users/:userId/sessions/hidden user-rate-limited": {
+    "body": {
+      "contentType": "application/json; charset=utf-8",
+      "rateLimitHeaders": {
+        "ratelimit": "limit=60, remaining=0, reset=FIXTURE_RESET",
+        "ratelimit-limit": "60",
+        "ratelimit-policy": "60;w=60",
+        "ratelimit-remaining": "0",
+        "ratelimit-reset": "FIXTURE_RESET",
+        "x-ratelimit-limit": "60",
+        "x-ratelimit-remaining": "0",
+        "x-ratelimit-reset": "FIXTURE_RESET"
+      },
+      "retryAfter": "FIXTURE_RETRY_AFTER",
+      "text": "{\"error\":\"Too Many Requests\",\"code\":\"rate_limited\",\"message\":\"This request limit has been reached. Try again in FIXTURE_RETRY_AFTER seconds.\",\"retryAfterSeconds\":FIXTURE_RETRY_AFTER}"
+    },
+    "status": 429
+  }
+}

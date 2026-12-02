@@ -72,6 +72,11 @@ export function parseHeartbeatBody(raw: unknown): HeartbeatParseResult {
   if ('activeCronSchedules' in cond && typeof cond.activeCronSchedules !== 'boolean') {
     return { ok: false, error: 'conditions.activeCronSchedules must be a boolean when present' }
   }
+  // Session catalog sync in flight (additive, observability only: the drain
+  // gate already travels folded into activeWork). Absent normalizes to false.
+  if ('catalogSync' in cond && typeof cond.catalogSync !== 'boolean') {
+    return { ok: false, error: 'conditions.catalogSync must be a boolean when present' }
+  }
   if (
     typeof body.lastActivityTs !== 'number' ||
     !Number.isFinite(body.lastActivityTs) ||
@@ -93,6 +98,7 @@ export function parseHeartbeatBody(raw: unknown): HeartbeatParseResult {
         awaitingApproval: cond.awaitingApproval as boolean,
         pendingResults: cond.pendingResults as boolean,
         activeCronSchedules: cond.activeCronSchedules === true,
+        catalogSync: cond.catalogSync === true,
       },
       lastActivityTs: body.lastActivityTs,
       state: body.state as HostHeartbeatState,

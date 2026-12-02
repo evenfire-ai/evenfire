@@ -14,6 +14,7 @@ import { createExternalOauthGrantsRouter } from './oauthGrants.js'
 import { createExternalOidcDesktopSignInRouter } from './oidcDesktopSignIn.js'
 import { createExternalOidcProfileFlowRouter } from './oidcProfileFlow.js'
 import { createExternalRpcDelegationsRouter } from './rpcDelegations.js'
+import { createExternalSessionCatalogRouter } from './sessionCatalog.routes.js'
 import { createExternalSharedFilesystemsRouter } from './sharedFilesystems.js'
 import { createExternalTeamsRouter } from './teams.js'
 import { createExternalUsersRouter } from './users.js'
@@ -26,6 +27,9 @@ export function createExternalRouter(gateway: K8sGateway): Router {
   router.use(createExternalAuthRouter(gateway))
   router.use(createExternalAuthMethodsRouter())
   router.use(createExternalRpcDelegationsRouter(gateway))
+  // Ahead of the users router, whose `/external/users` session chain would
+  // otherwise run a second time for these routes.
+  router.use(createExternalSessionCatalogRouter())
   router.use(createExternalUsersRouter(gateway))
   router.use(createExternalTeamsRouter(gateway))
   router.use(createExternalInvitationsRouter())

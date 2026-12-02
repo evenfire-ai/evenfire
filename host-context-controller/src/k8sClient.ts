@@ -87,6 +87,7 @@ import {
 } from './networkPolicyReconciler'
 import type { ReadinessInventoryDetail } from './readinessGate'
 import { McpServerReconciler } from './reconciler'
+import { SessionCatalogRebuildRegistrar } from './sessionCatalogRebuildRegistrar'
 import { SharedFileSystemReconciler } from './sharedFileSystemReconciler'
 import {
   CommunicationChannelCRD,
@@ -105,6 +106,7 @@ import {
   SharedFileSystemSpec,
 } from './types'
 import { getErrorCode, mapSettledWithConcurrency } from './utils'
+import { signInternalControlJwt } from './utils/internalControlSigner'
 
 // Only initialize K8s client if not in dev mode
 let customObjectsApi: k8s.CustomObjectsApi | null = null
@@ -1077,6 +1079,13 @@ export class McpServerWatcher implements McpServerProvider {
     this.hostReconciler = new HostReconciler(kc, {
       infrastructureTelemetryReporter: this.infrastructureTelemetryReporter,
       administrativeOutcomeReporter: this.administrativeOutcomeReporter,
+      sessionCatalogRebuildObserver: config.controlApiBaseUrl
+        ? new SessionCatalogRebuildRegistrar({
+            controlApiBaseUrl: config.controlApiBaseUrl,
+            signToken: () => signInternalControlJwt(),
+            getCachedHost: name => this.hosts.get(name),
+          })
+        : undefined,
     })
     this.netPolReconciler = new NetworkPolicyReconciler(kc, this.servers)
     // LlmHook reconciler shares the live hook + host caches so it can recompute
