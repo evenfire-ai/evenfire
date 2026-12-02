@@ -1,5 +1,6 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createHash, createHmac } from 'node:crypto'
+import { readFileSync } from 'node:fs'
 import request from 'supertest'
 import { createApp } from '../src/app.js'
 import { config } from '../src/config.js'
@@ -9,6 +10,13 @@ import { type FakeSlackAuthTest, startFakeSlackAuthTest } from './helpers/fakeSl
 import { MockGateway } from './mockGateway.js'
 
 const READER_TOKEN = 'dev-wa-reader-token'
+// The 200 body the Teams target resolve route returns for `seedTeamsTarget`'s
+// defaults. workflow-approval-request-reader's `producerContracts.test.ts` reads
+// the same file, so it must stay the body the route really returns.
+const TEAMS_RESOLVE_BODY_FIXTURE = new URL(
+  './fixtures/teams-resolve-success-body.json',
+  import.meta.url
+)
 
 const mockPoolQuery = vi.fn()
 vi.mock('../src/db.js', () => ({
@@ -559,6 +567,20 @@ async function teamsTargetApp(
   const targetId = await seedTeamsTarget(gateway, overrides)
   return { app: createApp(gateway as never), targetId }
 }
+
+describe('Teams target resolve route', () => {
+  it('answers 200 with the body the reader consumes', async () => {
+    const { app, targetId } = await teamsTargetApp()
+
+    const res = await authedGet(
+      app,
+      `/api/v1/internal/workflow-approval-reader/teams-targets/${encodeURIComponent(targetId)}/resolve`
+    )
+
+    expect(res.status).toBe(200)
+    expect(res.body).toEqual(JSON.parse(readFileSync(TEAMS_RESOLVE_BODY_FIXTURE, 'utf8')))
+  })
+})
 
 describe('Teams update-message route refusals', () => {
   const updateBody = {
