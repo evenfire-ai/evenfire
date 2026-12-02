@@ -1217,7 +1217,11 @@ export class ChannelReader {
       const message = this.slackMessageFromHandoff(request)
       if (!message) return { ok: false, status: 400, error: 'invalid_slack_message_handoff' }
       if (request.workflowRunId) {
-        await this.deliverProviderWorkflowResult(message, request.workflowRunId)
+        // The delivery posts its own failure text to the user, so the hand-off
+        // is answered at once and the delivery runs detached.
+        void this.deliverProviderWorkflowResult(message, request.workflowRunId).catch(err =>
+          logCaughtError('error', 'slack_workflow_result_delivery_failed', err)
+        )
         return { ok: true }
       }
       const [outcome] = await this.handleMessages([message])
@@ -1394,29 +1398,37 @@ export class ChannelReader {
     if (!adapter) {
       return { ok: false, status: 503, error: 'slack_adapter_unavailable' }
     }
-    const conversationMetadata =
-      adapter instanceof SlackAdapter
-        ? await adapter.getConversationMetadata(handoff.providerChannelId, handoff.providerUserId)
-        : {}
+    const confirmSlackLinkSession = this.rpcClient.confirmSlackLinkSession.bind(this.rpcClient)
 
-    const result = await this.rpcClient.confirmSlackLinkSession({
-      nonce: handoff.nonce,
-      providerUserId: handoff.providerUserId,
-      providerWorkspaceId: handoff.providerWorkspaceId,
-      providerChannelId: handoff.providerChannelId,
-      providerChannelType:
-        handoff.providerChannelType ?? conversationMetadata.providerChannelType ?? null,
-      providerChannelTitle:
-        handoff.providerChannelTitle ?? conversationMetadata.providerChannelTitle ?? null,
-      providerTarget,
-    })
-    await adapter.sendMessage(
-      handoff.providerChannelId,
-      result.ok
-        ? 'Slack identity confirmed.'
-        : 'Slack verification failed. Check that the code is active and try again.',
-      handoff.responseThreadTs || undefined
-    )
+    // The hand-off is accepted once it is valid and has an adapter. The confirm
+    // and the reply run detached: the reply reports the confirm's result to the
+    // user, so answering after the confirm only risks a Slack retry of a nonce
+    // the confirm already consumed.
+    void (async () => {
+      const conversationMetadata =
+        adapter instanceof SlackAdapter
+          ? await adapter.getConversationMetadata(handoff.providerChannelId, handoff.providerUserId)
+          : {}
+
+      const result = await confirmSlackLinkSession({
+        nonce: handoff.nonce,
+        providerUserId: handoff.providerUserId,
+        providerWorkspaceId: handoff.providerWorkspaceId,
+        providerChannelId: handoff.providerChannelId,
+        providerChannelType:
+          handoff.providerChannelType ?? conversationMetadata.providerChannelType ?? null,
+        providerChannelTitle:
+          handoff.providerChannelTitle ?? conversationMetadata.providerChannelTitle ?? null,
+        providerTarget,
+      })
+      await adapter.sendMessage(
+        handoff.providerChannelId,
+        result.ok
+          ? 'Slack identity confirmed.'
+          : 'Slack verification failed. Check that the code is active and try again.',
+        handoff.responseThreadTs || undefined
+      )
+    })().catch(err => logCaughtError('error', 'slack_enrollment_handoff_failed', err))
     return { ok: true }
   }
 
