@@ -1844,22 +1844,9 @@ describe('ChannelReader result poll while an approval waits on the user (R1-M7)'
     return editMessage.mock.calls.map(call => call[2])
   }
 
-  it('T-M7-a · polls at most twice a minute while the prompt waits on the user', async () => {
-    const { getTaskResult } = await slackTaskWaitingOnUser()
-    const callsAtPrompt = getTaskResult.mock.calls.length
-
-    await vi.advanceTimersByTimeAsync(60_000)
-
-    const pollsAfterPrompt = getTaskResult.mock.calls.length - callsAtPrompt
-    // Liveness: the poll is still running.
-    expect(pollsAfterPrompt).toBeGreaterThanOrEqual(1)
-    // At 2 s this would be about 30 calls, each one an identity resolve on the host.
-    expect(pollsAfterPrompt).toBeLessThanOrEqual(2)
-  })
-
-  it('T-M7-b · /approve wakes the poll, so the result arrives within 2 s of the decision', async () => {
+  it('T-M7-b · after /approve the next 2 s poll delivers the result', async () => {
     const { getTaskResult, editMessage, internals, msg } = await slackTaskWaitingOnUser()
-    // Let the first 2 s poll pass, so the loop is inside its 30 s wait.
+    // Let the first 2 s poll pass.
     await vi.advanceTimersByTimeAsync(3_000)
     getTaskResult.mockResolvedValue({ success: true, status: 'completed', response: 'Report sent' })
     const callsBeforeDecision = getTaskResult.mock.calls.length
@@ -1871,7 +1858,7 @@ describe('ChannelReader result poll while an approval waits on the user (R1-M7)'
     expect(finalEdits(editMessage)).toContain('Report sent')
   })
 
-  it('T-M7-b2 · /deny wakes the poll, so the denial result arrives within 2 s of the decision', async () => {
+  it('T-M7-b2 · after /deny the next 2 s poll delivers the denial result', async () => {
     const { rpc, getTaskResult, editMessage, internals, msg } = await slackTaskWaitingOnUser()
     await vi.advanceTimersByTimeAsync(3_000)
     const denial = 'Tool `send_email` was denied by the user. The operation was not performed.'
@@ -1886,7 +1873,7 @@ describe('ChannelReader result poll while an approval waits on the user (R1-M7)'
     expect(finalEdits(editMessage)).toContain(denial)
   })
 
-  it('T-M7-c · a host-side expiry with the stream lost is delivered within 30 s', async () => {
+  it('T-M7-c · a host-side expiry with the stream lost is delivered by the next 2 s poll', async () => {
     const { getTaskResult, editMessage } = await slackTaskWaitingOnUser()
     await vi.advanceTimersByTimeAsync(3_000)
     // On approval timeout mcp-host auto-denies the executor and the task completes
@@ -1894,9 +1881,11 @@ describe('ChannelReader result poll while an approval waits on the user (R1-M7)'
     // mcp-host/src/agent/taskExecutor.ts denialMessage).
     const denial = 'Tool `send_email` was denied by the user. The operation was not performed.'
     getTaskResult.mockResolvedValue({ success: true, status: 'completed', response: denial })
+    const callsBeforeExpiry = getTaskResult.mock.calls.length
 
-    await vi.advanceTimersByTimeAsync(30_000)
+    await vi.advanceTimersByTimeAsync(2_000)
 
+    expect(getTaskResult.mock.calls.length).toBe(callsBeforeExpiry + 1)
     expect(finalEdits(editMessage)).toContain(denial)
   })
 
@@ -1941,13 +1930,13 @@ describe('ChannelReader result poll while an approval waits on the user (R1-M7)'
     return { ...waitingApproval, approval: { ...waitingApproval.approval!, requestId } }
   }
 
-  /** Leaves the poll's next read in flight, issued inside the 30 s wait. */
+  /** Leaves the poll's next read in flight. */
   async function armStalePollRead(getTaskResult: GetTaskResultMock) {
     await vi.advanceTimersByTimeAsync(3_000)
     const stale = deferred<MessageResponse>()
     getTaskResult.mockImplementationOnce(() => stale.promise)
     const callsBefore = getTaskResult.mock.calls.length
-    await vi.advanceTimersByTimeAsync(29_000)
+    await vi.advanceTimersByTimeAsync(2_000)
     // Witness: the poll issued the read, and it is in flight.
     expect(getTaskResult.mock.calls.length).toBe(callsBefore + 1)
     return stale
@@ -2001,7 +1990,7 @@ describe('ChannelReader result poll while an approval waits on the user (R1-M7)'
       await vi.advanceTimersByTimeAsync(0)
       expect(finalEdits(editMessage)).toContain(formatProgressUpdate(steps))
 
-      // The poll is back on 2 s; the first of these reads also shows the stale flight returned.
+      // The poll goes on at 2 s; the first of these reads also shows the stale flight returned.
       await pollsAtTwoSeconds(getTaskResult, {
         success: true,
         status: 'completed',

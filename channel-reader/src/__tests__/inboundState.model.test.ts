@@ -5,9 +5,9 @@
  * - the attachment transfer semaphore (X305, S301);
  * - the provider event dedupe map: the record state `absent | handled` per
  *   Slack message `ts`, and one Host task per `ts`, under the `ts`;
- * - the result poll of a task waiting on the user, its wake on a decision
- *   (X306, S304) and its decision epoch (X724, S743, S744): a read in flight
- *   across a decision never re-shows the prompt.
+ * - the result poll of a task waiting on the user and its decision epoch
+ *   (X724, S743, S744): a read in flight across a decision never re-shows the
+ *   prompt.
  *
  * The Host is modelled keyed on `messageId`: a repeated delivery is answered
  * with the prior task, as `duplicate_delivery` does, so a second closure for
@@ -45,8 +45,8 @@ const streams = vi.hoisted(() => ({
 
 vi.mock('../progressClient', () => ({
   // The SSE stream stays silent (no progress, no terminal event), as when it is
-  // lost: the result poll is then the only delivery path, which is the path
-  // X306 changed. `onSuspended` is fired by the ApprovalPrompt command.
+  // lost: the result poll is then the only delivery path. `onSuspended` is fired
+  // by the ApprovalPrompt command.
   createProgressStream: vi.fn(
     (options: {
       taskId: string
@@ -87,7 +87,6 @@ const TELEGRAM_CHATS = [
 ] as const
 /** Keeps every run under the 10 min approval and dedupe TTLs swept by pollCycle. */
 const MAX_MODEL_CLOCK_MS = 8 * 60 * 1000
-const WAITING_POLL_INTERVAL_MS = 30_000
 const ACTIVE_POLL_INTERVAL_MS = 2_000
 
 type AuthOutcome = 'authorized' | 'unresolved' | 'error'
@@ -170,7 +169,6 @@ const witnesses = {
   maxTransfers: 0,
   commandsRun: 0,
   telegramCyclesWithPendingTransfer: 0,
-  decisionsInsideWaitingPoll: 0,
   waitingPolls: 0,
   staleWaitingReadsAcrossDecision: 0,
 }
@@ -890,28 +888,20 @@ function checkAtRest(m: Model, w: World): void {
     const promptSeq = w.promptRequestedSeq.get(task.taskId)
     const decision = w.decisions.get(task.taskId)
 
-    // S304: while the prompt waits on the user, at most 2 result polls in any 60 s window.
     if (promptSeq !== undefined) {
       const waitingPolls = polls.filter(
         c => c.seq > promptSeq && (decision === undefined || c.seq < decision.seq)
       )
       witnesses.waitingPolls += waitingPolls.length
-      for (const poll of waitingPolls) {
-        const inWindow = waitingPolls.filter(c => c.at > poll.at - 60_000 && c.at <= poll.at)
-        expect(
-          inWindow.length,
-          `S304: ${task.taskId} polled ${inWindow.length} times in the 60 s before ${poll.at}`
-        ).toBeLessThanOrEqual(2)
-      }
-      // Each waiting read reports the prompt, so the loop then waits the full 30 s
-      // before the next read (no other task's decision shortens it).
+      // While the prompt waits on the user the poll keeps its 2 s step: a read is
+      // issued 2 s after the previous one resolved, never sooner.
       for (let i = 1; i < waitingPolls.length; i += 1) {
         const previous = waitingPolls[i - 1]
         const gap = waitingPolls[i].at - (previous.resolvedAt ?? Number.POSITIVE_INFINITY)
         expect(
           gap,
-          `S304: ${task.taskId} read again ${gap} ms after a waiting read resolved`
-        ).toBeGreaterThanOrEqual(WAITING_POLL_INTERVAL_MS)
+          `${task.taskId} read again ${gap} ms after a waiting read resolved`
+        ).toBeGreaterThanOrEqual(ACTIVE_POLL_INTERVAL_MS)
       }
     }
 
@@ -939,11 +929,9 @@ function checkAtRest(m: Model, w: World): void {
       ).length
     }
 
-    // X306 and S744: a decision cuts the waiting poll back to the 2 s cadence; a
-    // dropped read is followed by the next read within 2 s of its resolution.
+    // S744: after a decision the next poll comes within 2 s of the decision, or
+    // within 2 s of the resolution of a poll that was in flight at the decision.
     if (decision !== undefined) {
-      // The first poll the loop issues after the decision comes within 2 s of the
-      // decision, or within 2 s of a poll that was in flight at the decision.
       const next = polls.find(c => c.seq > decision.seq)
       expect({ task: task.taskId, pollAfterDecision: next !== undefined }).toEqual({
         task: task.taskId,
@@ -957,26 +945,13 @@ function checkAtRest(m: Model, w: World): void {
       }
       expect(
         next!.at,
-        `X306: ${task.taskId} decided at ${decision.at}, next poll at ${next!.at}, bound ${bound}`
+        `S744: ${task.taskId} decided at ${decision.at}, next poll at ${next!.at}, bound ${bound}`
       ).toBeLessThanOrEqual(bound)
-      // Witness: the decision fell inside a 30 s wait that would have outlasted the 2 s bound.
-      const lastBefore = [...polls]
-        .reverse()
-        .find(c => c.resolvedSeq !== undefined && c.resolvedSeq < decision.seq)
-      if (
-        promptSeq !== undefined &&
-        lastBefore?.resolvedSeq !== undefined &&
-        lastBefore.resolvedSeq > promptSeq &&
-        lastBefore.resolvedAt !== undefined &&
-        lastBefore.resolvedAt + WAITING_POLL_INTERVAL_MS > bound
-      ) {
-        witnesses.decisionsInsideWaitingPoll += 1
-      }
     }
   }
 }
 
-describe('channel-reader inbound state model (X302, X305, X306, X724)', () => {
+describe('channel-reader inbound state model (X302, X305, X724)', () => {
   beforeEach(() => {
     vi.spyOn(console, 'log').mockImplementation(() => undefined)
     vi.spyOn(console, 'warn').mockImplementation(() => undefined)
@@ -989,7 +964,7 @@ describe('channel-reader inbound state model (X302, X305, X306, X724)', () => {
     vi.restoreAllMocks()
   })
 
-  it('keeps one dedupe record per Slack ts, S301, S302, S304, S743 and S744 at rest for any interleaving of handoffs, polls and decisions', async () => {
+  it('keeps one dedupe record per Slack ts, S301, S302, S743 and S744 at rest for any interleaving of handoffs, polls and decisions', async () => {
     vi.useFakeTimers()
     const seed = Number(process.env.INBOUND_MODEL_SEED ?? 20261640)
     const numRuns = Number(process.env.INBOUND_MODEL_RUNS ?? 100)
@@ -1048,7 +1023,6 @@ describe('channel-reader inbound state model (X302, X305, X306, X724)', () => {
     expect(witnesses.maxTransfers).toBe(2)
     expect(witnesses.staleWaitingReadsAcrossDecision).toBeGreaterThan(0)
     expect(witnesses.telegramCyclesWithPendingTransfer).toBeGreaterThan(0)
-    expect(witnesses.decisionsInsideWaitingPoll).toBeGreaterThan(0)
     expect(witnesses.waitingPolls).toBeGreaterThan(0)
   }, 300_000)
 })
@@ -1346,7 +1320,7 @@ async function startD22Task(w: D22World, run: number): Promise<void> {
 
 type D22Cmd = fc.AsyncCommand<D22Model, D22World>
 
-/** The clock moves: the result poll's 2 s or 30 s wait ends and it reads. */
+/** The clock moves: the result poll's 2 s wait ends and it reads. */
 class D22PollTickCmd implements D22Cmd {
   constructor(readonly ms: number) {}
   check(m: Readonly<D22Model>) {

@@ -104,14 +104,6 @@ interface PendingApprovalState {
   startResultPollingFallback?: () => void
   stopResultPollingFallback?: () => void
   /**
-   * Cuts the task's current 30 s result-poll wait back to 2 s after the user
-   * decides, so the next poll comes no later than it did before R1-M7. A no-op
-   * when the poll is not running or is already in a 2 s wait. A read already in
-   * flight at the decision cannot re-show the prompt (`recordApprovalDecision`),
-   * so the poll it belongs to returns to the 2 s cadence after it (R855).
-   */
-  wakeResultPolling?: () => void
-  /**
    * Marks that the user's decision on this task was recorded. A result read
    * issued before it must not re-show the prompt (R855). Set only by the
    * per-task progress flow, which owns the decision epoch.
@@ -125,14 +117,6 @@ type ProcessedProviderEvent = { seenAt: number }
 /** Stale approval entries are cleaned up after this interval. */
 const PENDING_APPROVAL_TTL_MS = 10 * 60 * 1000 // 10 minutes
 const RESULT_POLL_FALLBACK_INTERVAL_MS = 2 * 1000
-/**
- * Result-poll interval while the task waits on the user's approval decision.
- * Each poll of a waiting task makes mcp-host re-resolve the sender's identity
- * against the shared per-host bucket, so a 2 s cadence per waiting approval
- * would exhaust it (R1-M7). A decision wakes the poll, and a read in flight at
- * the decision does not re-show the prompt (R855), so the poll goes back to 2 s.
- */
-const RESULT_POLL_WAITING_APPROVAL_INTERVAL_MS = 30 * 1000
 const RESULT_POLL_FALLBACK_TIMEOUT_MS = 30 * 60 * 1000
 /** Telegram and Slack can redeliver the same provider event while poll offsets settle. */
 const PROVIDER_EVENT_DEDUPE_TTL_MS = 10 * 60 * 1000 // 10 minutes
@@ -2655,8 +2639,7 @@ export class ChannelReader {
    * - On `terminal`: fetch final response via getTaskResult, edit bubble.
    * - After approval: keep relying on SSE, with a task-result polling fallback
    *   if the stream closes or misses the terminal event.
-   * - Slack and Teams run that poll from task creation: every 2 s, or every
-   *   30 s while the approval prompt waits on the user (R1-M7).
+   * - Slack and Teams run that poll from task creation, every 2 s.
    * - No waitForTaskResult. No drainApprovalCommands.
    */
   private async handleMessageWithProgress(
@@ -2764,7 +2747,6 @@ export class ChannelReader {
       let resultPollingFallbackStarted = false
       let resultPollingCancelled = false
       let approvalPromptDelivered = false
-      let endResultPollWait: (() => void) | null = null
       let approvalDecisionEpoch = 0
       // Bumped synchronously by handleApprovalCommand when a decision on this
       // task is recorded. A read captures the epoch before it is issued, and an
@@ -2775,10 +2757,6 @@ export class ChannelReader {
 
       const stopResultPollingFallback = () => {
         resultPollingCancelled = true
-      }
-
-      const wakeResultPolling = () => {
-        endResultPollWait?.()
       }
 
       const deliverApprovalPrompt = async (params: {
@@ -2823,7 +2801,6 @@ export class ChannelReader {
           ...lastingGrantState(params),
           startResultPollingFallback,
           stopResultPollingFallback,
-          wakeResultPolling,
           recordApprovalDecision,
           updateStatusAfterDecision: content => {
             acceptProgressUpdates = true
@@ -2972,27 +2949,7 @@ export class ChannelReader {
         void (async () => {
           const deadline = Date.now() + RESULT_POLL_FALLBACK_TIMEOUT_MS
           while (!finalDelivered && !resultPollingCancelled && Date.now() < deadline) {
-            // While this task waits on the user, poll every 30 s instead of 2 s (R1-M7).
-            // A read in flight at a decision does not re-show the prompt (R855), so
-            // the wait after it is 2 s again.
-            const waitingOnUser =
-              approvalPromptDelivered &&
-              this.pendingApprovals.get(this.pendingApprovalKey(msg))?.taskId === taskId
-            const intervalMs = waitingOnUser
-              ? RESULT_POLL_WAITING_APPROVAL_INTERVAL_MS
-              : RESULT_POLL_FALLBACK_INTERVAL_MS
-            await new Promise<void>(resolve => {
-              const timer = setTimeout(resolve, intervalMs)
-              if (!waitingOnUser) return
-              // A decision cuts the 30 s wait back to the 2 s cadence (R320). A
-              // decision during a read is handled by the epoch check instead (R855).
-              endResultPollWait = () => {
-                endResultPollWait = null
-                clearTimeout(timer)
-                setTimeout(resolve, RESULT_POLL_FALLBACK_INTERVAL_MS)
-              }
-            })
-            endResultPollWait = null
+            await new Promise(resolve => setTimeout(resolve, RESULT_POLL_FALLBACK_INTERVAL_MS))
             if (finalDelivered || resultPollingCancelled) return
             try {
               const delivered = await deliverFinalResult()
@@ -3215,9 +3172,8 @@ export class ChannelReader {
       })
       // Webhook-origin Slack/Teams requests can lose the terminal SSE while still
       // receiving normal tool progress. Keep webhook-origin chats backed up by polling
-      // from creation: every 2 s, or every 30 s while the task's approval prompt waits
-      // on the user (R1-M7). Telegram starts the poll only on the fallbacks above and
-      // after approval.
+      // from creation, every 2 s. Telegram starts the poll only on the fallbacks above
+      // and after approval.
       if (msg.channelType === 'slack' || msg.channelType === 'teams') {
         startResultPollingFallback()
       }
@@ -3281,9 +3237,6 @@ export class ChannelReader {
         this.pendingApprovals.delete(approvalKey)
         await pending.updateStatusAfterDecision?.('Denied. The tool will not be executed.')
         await this.sendReply(msg, 'Denied. The tool will not be executed.')
-        // A decision cuts a running poll's 30 s wait back to 2 s (R1-M7). A read
-        // in flight cannot be cut short; its answer is dropped by the epoch above.
-        pending.wakeResultPolling?.()
       } else {
         if (result.cancelled === true) {
           pending.stopResultPollingFallback?.()
@@ -3337,14 +3290,11 @@ export class ChannelReader {
     await this.sendReply(msg, acknowledgement)
 
     // The SSE stream opened by handleMessageWithProgress remains the primary
-    // delivery path. Slack and Teams poll from task creation: the wake cuts the
-    // 30 s wait their poll uses while the prompt was showing back to 2 s
-    // (R1-M7), and the start below is a no-op. A read already in flight is not
-    // cut short; the decision epoch drops its stale prompt, so the loop goes
-    // back to 2 s after it (R855). A Telegram task usually has no
-    // poll running here, so the wake is a no-op and its poll starts now, so a
-    // stream that closes before terminal cannot strand a completed task result.
-    pending.wakeResultPolling?.()
+    // delivery path. Slack and Teams poll from task creation, so the start below
+    // is a no-op for them; a read in flight at the decision has its stale prompt
+    // dropped by the decision epoch (R855). A Telegram task usually has no poll
+    // running here, so its poll starts now, so a stream that closes before
+    // terminal cannot strand a completed task result.
     pending.startResultPollingFallback?.()
   }
 
