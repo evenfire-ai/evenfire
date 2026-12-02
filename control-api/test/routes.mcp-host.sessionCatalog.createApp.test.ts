@@ -4,6 +4,7 @@ import {
   MAX_INGEST_BODY_BYTES,
   parseInvalidBatchError,
   serializeCatalogEvent,
+  serializeRebuildPhase,
 } from '@clerum/session-catalog-contract'
 import { MockGateway } from './mockGateway.js'
 
@@ -56,6 +57,19 @@ function paddedBatch(totalBytes: number): string {
     },
   })
   const head = `{"hostEpoch":"${'A'.repeat(16)}.1","events":${JSON.stringify([event])},"pad":"`
+  const tail = '"}'
+  return head + 'x'.repeat(totalBytes - head.length - tail.length) + tail
+}
+
+// A rebuild phase the validator accepts, padded the same way.
+function paddedPhase(totalBytes: number): string {
+  const phase = serializeRebuildPhase({
+    phase: 'start',
+    nonce: 'rebuild-0001',
+    hostEpoch: `${'A'.repeat(16)}.1`,
+    snapshotVersion: 0,
+  })
+  const head = `${JSON.stringify(phase).slice(0, -1)},"pad":"`
   const tail = '"}'
   return head + 'x'.repeat(totalBytes - head.length - tail.length) + tail
 }
@@ -235,4 +249,33 @@ describe('createApp POST /api/v1/mcp-host/session-catalog/events body cap', () =
       })
     })
   })
+})
+
+describe('createApp POST /api/v1/mcp-host/session-catalog/rebuild body cap', () => {
+  const REBUILD_PATHS = [
+    '/api/v1/mcp-host/session-catalog/rebuild',
+    '/api/v1//mcp-host/session-catalog/rebuild',
+  ] as const
+  for (const path of REBUILD_PATHS) {
+    it(`answers 413 body_too_large past ${MAX_INGEST_BODY_BYTES} bytes before the JWT (${path})`, async () => {
+      await withApp(async port => {
+        const url = `http://127.0.0.1:${port}${path}`
+        const atLimit = await fetch(url, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: paddedPhase(MAX_INGEST_BODY_BYTES),
+        })
+        // At the cap the phase is read and validated, then the JWT is missing.
+        expect(atLimit.status).toBe(401)
+
+        const chunked = await postChunked(port, path, paddedPhase(MAX_INGEST_BODY_BYTES + 1))
+        expect(chunked.status).toBe(413)
+        expect(parseInvalidBatchError(chunked.body)).toEqual({
+          ok: true,
+          error: 'invalid_catalog_batch',
+          reason: 'body_too_large',
+        })
+      })
+    }, 30_000)
+  }
 })

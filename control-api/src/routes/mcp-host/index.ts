@@ -6,6 +6,7 @@ import { createMcpHostLlmProviderAttemptRoutes } from './llmProviderAttempts.rou
 import { createMcpHostPluginWorkloadSdkRoutes } from './plugin-workload-sdk.routes.js'
 import { createMcpHostRenewalRoutes } from './renewal/index.js'
 import { createMcpHostSessionCatalogRoutes } from './sessionCatalog.routes.js'
+import { createMcpHostSessionCatalogRebuildRoutes } from './sessionCatalogRebuild.routes.js'
 import { createUserApprovalRequestsRoutes } from './user-approval-requests.routes.js'
 import { createMcpHostWorkflowRoutes } from './workflows/index.js'
 
@@ -21,5 +22,6 @@ export function createMcpHostRoutes(
   router.use(createMcpHostLlmProviderAttemptRoutes(gateway))
   router.use(createMcpHostHostsHeartbeatRoutes(gateway))
   router.use(createMcpHostSessionCatalogRoutes())
+  router.use(createMcpHostSessionCatalogRebuildRoutes({ gateway }))
   return router
 }

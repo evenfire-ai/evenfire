@@ -237,16 +237,33 @@ export interface InvalidBatchErrorV1 {
   eventIndex?: number
   reason?: string
 }
-export declare function buildInvalidBatchError(input?: { eventIndex?: number; reason?: string }): InvalidBatchErrorV1
-export declare function parseInvalidBatchError(raw: unknown): ({ ok: true } & InvalidBatchErrorV1) | ContractFailure
+/**
+ * Bound of `eventIndex`: an ingest batch (MAX_INGEST_EVENTS, the default) or a
+ * rebuild page (MAX_REBUILD_ROWS). Producer and reader pass the same context.
+ */
+export interface EventIndexContext {
+  maxItems?: typeof MAX_INGEST_EVENTS | typeof MAX_REBUILD_ROWS
+}
+export declare function buildInvalidBatchError(
+  input?: { eventIndex?: number; reason?: string },
+  options?: EventIndexContext,
+): InvalidBatchErrorV1
+export declare function parseInvalidBatchError(
+  raw: unknown,
+  options?: EventIndexContext,
+): ({ ok: true } & InvalidBatchErrorV1) | ContractFailure
 
 export interface BindingMismatchErrorV1 {
   error: 'host_binding_mismatch'
   eventIndex: number
 }
-export declare function buildBindingMismatchError(eventIndex: number): BindingMismatchErrorV1
+export declare function buildBindingMismatchError(
+  eventIndex: number,
+  options?: EventIndexContext,
+): BindingMismatchErrorV1
 export declare function parseBindingMismatchError(
   raw: unknown,
+  options?: EventIndexContext,
 ): ({ ok: true } & BindingMismatchErrorV1) | ContractFailure
 
 export interface StaleEpochErrorV1 {

@@ -36,15 +36,18 @@ export type SessionCatalogIngestOutcome =
     }
   | { kind: 'stale_epoch'; currentEpochSeq: number }
 
-type HostRow = {
+export type SessionCatalogHostRow = {
   current_db_id: string | null
   current_epoch_seq: string | null
   last_applied_version: string
+  needs_rebuild: boolean
 }
 
 let defaultTitleCrypto: SessionCatalogTitleCryptoConfig | undefined
 
-function resolveTitleCrypto(deps: SessionCatalogIngestDeps): SessionCatalogTitleCryptoConfig {
+export function resolveTitleCrypto(deps: {
+  titleCrypto?: SessionCatalogTitleCryptoConfig
+}): SessionCatalogTitleCryptoConfig {
   if (deps.titleCrypto) return deps.titleCrypto
   defaultTitleCrypto ??= sessionCatalogTitleCryptoConfig()
   return defaultTitleCrypto
@@ -55,7 +58,7 @@ function resolveTitleCrypto(deps: SessionCatalogIngestDeps): SessionCatalogTitle
 // millisecond past ~2^53 µs (year 2255); whole days plus a sub-day remainder
 // stay exact over the whole accepted range. `timestamp` (no zone) keeps the
 // day addition independent of the session TimeZone.
-function msToTimestamptz(param: string): string {
+export function msToTimestamptz(param: string): string {
   return (
     `(('epoch'::timestamp + (${param}::bigint / 86400000) * interval '1 day'` +
     ` + (${param}::bigint % 86400000) * interval '1 millisecond') AT TIME ZONE 'UTC')`
@@ -173,14 +176,62 @@ async function writeEvent(
   return classify(result.rows[0] as EventWriteRow)
 }
 
-type EpochDecision = 'follow' | 'adopt' | 'stale'
+export type EpochDecision = 'follow' | 'adopt' | 'stale'
 
-function decideEpoch(host: HostRow, batch: ParsedIngestBatch): EpochDecision {
+/**
+ * The same rule for a live batch and a rebuild `start`: within one dbId the
+ * sequence only moves forward, and any other dbId is a new state.db.
+ */
+export function decideEpoch(
+  host: Pick<SessionCatalogHostRow, 'current_db_id' | 'current_epoch_seq'>,
+  epoch: Pick<ParsedIngestBatch, 'dbId' | 'epochSeqNumber'>
+): EpochDecision {
   if (host.current_db_id === null || host.current_epoch_seq === null) return 'adopt'
-  if (host.current_db_id !== batch.dbId) return 'adopt'
+  if (host.current_db_id !== epoch.dbId) return 'adopt'
   const current = Number(host.current_epoch_seq)
-  if (batch.epochSeqNumber === current) return 'follow'
-  return batch.epochSeqNumber > current ? 'adopt' : 'stale'
+  if (epoch.epochSeqNumber === current) return 'follow'
+  return epoch.epochSeqNumber > current ? 'adopt' : 'stale'
+}
+
+/**
+ * Locks the Host row, the first lock of every catalog transaction (ingest
+ * batches, rebuild registration, polls and phases). With `create` the row is
+ * inserted first; without it a Host that never wrote anything has no row and
+ * the result is null.
+ */
+export async function lockSessionCatalogHost(
+  db: DbTransactionClient,
+  hostRef: string,
+  options: { create: boolean }
+): Promise<SessionCatalogHostRow | null> {
+  if (options.create) {
+    await db.query(
+      `INSERT INTO session_catalog_hosts (host_ref) VALUES ($1) ON CONFLICT (host_ref) DO NOTHING`,
+      [hostRef]
+    )
+  }
+  const result = await db.query(
+    `SELECT current_db_id, current_epoch_seq::text, last_applied_version::text, needs_rebuild
+       FROM session_catalog_hosts WHERE host_ref = $1 FOR UPDATE`,
+    [hostRef]
+  )
+  return (result.rows[0] as SessionCatalogHostRow | undefined) ?? null
+}
+
+/** Adopting an epoch restarts its watermarks and asks for a rebuild. */
+export async function adoptHostEpoch(
+  db: DbTransactionClient,
+  hostRef: string,
+  epoch: Pick<ParsedIngestBatch, 'dbId' | 'epochSeq'>
+): Promise<void> {
+  await db.query(
+    `UPDATE session_catalog_hosts
+        SET current_db_id = $2, current_epoch_seq = $3::bigint,
+            last_applied_version = 0, max_known_version = 0,
+            needs_rebuild = true, updated_at = now()
+      WHERE host_ref = $1`,
+    [hostRef, epoch.dbId, epoch.epochSeq]
+  )
 }
 
 /**
@@ -204,16 +255,7 @@ export async function ingestSessionCatalogBatch(
   })
 
   const outcome = await withTransaction(async db => {
-    await db.query(
-      `INSERT INTO session_catalog_hosts (host_ref) VALUES ($1) ON CONFLICT (host_ref) DO NOTHING`,
-      [hostRef]
-    )
-    const hostResult = await db.query(
-      `SELECT current_db_id, current_epoch_seq::text, last_applied_version::text
-         FROM session_catalog_hosts WHERE host_ref = $1 FOR UPDATE`,
-      [hostRef]
-    )
-    const host = hostResult.rows[0] as HostRow
+    const host = (await lockSessionCatalogHost(db, hostRef, { create: true }))!
     const decision = decideEpoch(host, batch)
     if (decision === 'stale') {
       return {
@@ -223,14 +265,7 @@ export async function ingestSessionCatalogBatch(
     }
     let lastAppliedVersion = Number(host.last_applied_version)
     if (decision === 'adopt') {
-      await db.query(
-        `UPDATE session_catalog_hosts
-            SET current_db_id = $2, current_epoch_seq = $3::bigint,
-                last_applied_version = 0, max_known_version = 0,
-                needs_rebuild = true, updated_at = now()
-          WHERE host_ref = $1`,
-        [hostRef, batch.dbId, batch.epochSeq]
-      )
+      await adoptHostEpoch(db, hostRef, batch)
       lastAppliedVersion = 0
     }
 

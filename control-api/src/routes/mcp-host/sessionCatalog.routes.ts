@@ -55,7 +55,7 @@ function rejectBatch(
 // publisher splits a batch on 413 (as it does on a gateway's 413) but treats a
 // 400 without eventIndex as a retry of the same batch, which for an oversized
 // one would never end. Aborted or truncated reads are not JSON errors either.
-function bodyParserRejectionReason(err: { type?: string; status?: number }): string {
+export function bodyParserRejectionReason(err: { type?: string; status?: number }): string {
   if (err.type === 'entity.too.large' || err.status === 413) return 'body_too_large'
   if (err.type === 'encoding.unsupported') return 'unsupported_content_encoding'
   if (err.type === 'charset.unsupported') return 'unsupported_charset'

@@ -832,6 +832,18 @@ export const sessionCatalogEpochAdoptedTotal = getOrCreateCounter({
   labelNames: [] as string[],
 })
 
+export const sessionCatalogRebuildTotal = getOrCreateCounter({
+  name: 'session_catalog_rebuild_total',
+  help: 'Session catalog rebuild status transitions, by the status entered.',
+  labelNames: ['status'] as const as Array<'status'>,
+})
+
+export const sessionCatalogResultAnnotationFailedTotal = getOrCreateCounter({
+  name: 'session_catalog_result_annotation_failed_total',
+  help: 'Session catalog rebuild result annotations that could not be written to the Host.',
+  labelNames: [] as string[],
+})
+
 export const sessionCatalogTitleUnavailableTotal = getOrCreateCounter({
   name: 'session_catalog_title_unavailable_total',
   help: 'Session catalog titles stored as absent because the title encryption key is unavailable.',
