@@ -182,11 +182,14 @@ export function hasButtons(options?: SendMessageOptions): boolean {
 }
 
 /**
- * A mocked channel adapter. Every edit is recorded; `holdNextEdit()` makes the
- * next edit wait, and `failNextEdit(error)` makes it reject.
+ * A mocked channel adapter. Every edit is recorded when it is called (`edits`)
+ * and, when it succeeds, again when the channel applies it (`applied`): the chat
+ * shows the last applied edit. `holdNextEdit()` makes the next edit wait, and
+ * `failNextEdit(error)` makes it reject.
  */
 export class FakeAdapter {
   readonly edits: EditCall[] = []
+  readonly applied: EditCall[] = []
   readonly sent: Array<{ content: string; options?: SendMessageOptions }> = []
   private editPlan: Array<
     { kind: 'hold'; gate: Deferred<void> } | { kind: 'fail'; error: unknown }
@@ -220,11 +223,12 @@ export class FakeAdapter {
           content: string,
           options?: SendMessageOptions
         ) => {
-          this.edits.push({ messageId, content, options })
+          const call = { messageId, content, options }
+          this.edits.push(call)
           const step = this.editPlan.shift()
-          if (!step) return
-          if (step.kind === 'fail') throw step.error
-          await step.gate.promise
+          if (step?.kind === 'fail') throw step.error
+          if (step) await step.gate.promise
+          this.applied.push(call)
         }
       ),
     } as ChannelAdapter
@@ -242,6 +246,11 @@ export class FakeAdapter {
 
   lastEdit(): EditCall | undefined {
     return this.edits.at(-1)
+  }
+
+  /** The edit the chat shows: the last one the channel applied. */
+  lastApplied(): EditCall | undefined {
+    return this.applied.at(-1)
   }
 
   editTexts(): string[] {
