@@ -2,7 +2,7 @@ import { randomBytes } from 'node:crypto'
 import http from 'node:http'
 import { validateCommunicationChannelConfig } from './channelConfigValidation'
 import { EmailAdapter, SlackAdapter, TeamsAdapter, TelegramAdapter } from './channels'
-import { deliverSlackAnswer, slackFailureReason } from './channels/slackDelivery'
+import { deliverSlackAnswer } from './channels/slackDelivery'
 import { channelRunErrorText } from './channels/slackText'
 import { config } from './config'
 import { CredentialsResolver, DevCredentialsResolver, ResolvedCredentials } from './credentials'
@@ -2177,14 +2177,7 @@ export class ChannelReader {
             // edit, so a later queued edit or a token read sees its effect.
             onApplied?.()
           } catch (err) {
-            console.error(
-              JSON.stringify({
-                level: 'error',
-                msg: 'status_edit_failed',
-                taskId,
-                code: err instanceof Error ? err.message : 'unknown',
-              })
-            )
+            logCaughtError('error', 'status_edit_failed', err, { taskId })
             if (mustSucceed) throw err
           }
         })
@@ -2313,14 +2306,7 @@ export class ChannelReader {
               { runId: taskId }
             )
           } catch (err) {
-            console.error(
-              JSON.stringify({
-                level: 'error',
-                msg: 'terminal_status_failed',
-                taskId,
-                code: err instanceof Error ? err.message : 'unknown',
-              })
-            )
+            logCaughtError('error', 'terminal_status_failed', err, { taskId })
           }
         }
         this.clearPendingApprovalForTask(msg, taskId)
@@ -2535,15 +2521,7 @@ export class ChannelReader {
                       )
                     },
                     onApiError: (err, op) => {
-                      console.error(
-                        JSON.stringify({
-                          level: 'error',
-                          msg: 'slack_api_error',
-                          taskId,
-                          op,
-                          code: slackFailureReason(err),
-                        })
-                      )
+                      logCaughtError('error', 'slack_api_error', err, { taskId, op })
                     },
                   },
                   finalText
@@ -2606,14 +2584,7 @@ export class ChannelReader {
                     { runId: taskId }
                   )
                 } catch (err) {
-                  console.error(
-                    JSON.stringify({
-                      level: 'error',
-                      msg: 'terminal_status_failed',
-                      taskId,
-                      code: err instanceof Error ? err.message : 'unknown',
-                    })
-                  )
+                  logCaughtError('error', 'terminal_status_failed', err, { taskId })
                 }
               }
               finalDelivered = true

@@ -269,14 +269,7 @@ export class RPCClient {
       if (response.status === 204 || response.status === 404) return
       throw new Error(`HTTP ${response.status}`)
     } catch (error) {
-      console.error(
-        JSON.stringify({
-          level: 'error',
-          msg: 'task_cancel_failed',
-          taskId,
-          code: error instanceof Error ? error.message : 'unknown',
-        })
-      )
+      logCaughtError('error', 'task_cancel_failed', error, { taskId })
       throw error
     }
   }
