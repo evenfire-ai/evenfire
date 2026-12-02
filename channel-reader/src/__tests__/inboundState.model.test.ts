@@ -3,10 +3,8 @@
  * across awaits (spec C6, `inboundState.model.test.ts`):
  * - the per-conversation FIFO queues and the Telegram poll cycle (X302, S302);
  * - the attachment transfer semaphore (X305, S301);
- * - the provider event dedupe map after a failed Slack hydration (X301, S300):
- *   the record state `absent | handled | fileShareSiblingMayRun`, and the
- *   `message(file_share)` sibling that runs as its own task under
- *   `<ts>:file_share`;
+ * - the provider event dedupe map: the record state `absent | handled` per
+ *   Slack message `ts`, and one Host task per `ts`, under the `ts`;
  * - the result poll of a task waiting on the user, its wake on a decision
  *   (X306, S304) and its decision epoch (X724, S743, S744): a read in flight
  *   across a decision never re-shows the prompt.
@@ -20,9 +18,9 @@
  * poll loop calls it), the SSE `onSuspended` callback (as the progress stream
  * calls it) and `stop()`. Mocks sit at the network boundary only: the provider
  * adapters, the mcp-host RPC client and the clock. `fc.scheduler()` wraps every
- * provider and RPC promise that can be slow in production (authorize, Slack
- * hydration, downloads, ingests, task result reads), so their resolutions land
- * in every order across queue keys.
+ * provider and RPC promise that can be slow in production (authorize,
+ * downloads, ingests, task result reads), so their resolutions land in every
+ * order across queue keys.
  *
  * `INBOUND_MODEL_SEED` and `INBOUND_MODEL_RUNS` override the seed and the run
  * count, to replay a counterexample or to run more seeds locally.
@@ -97,12 +95,11 @@ type AuthOutcome = 'authorized' | 'unresolved' | 'error'
 /** Per-key provider outcomes: functions of the event key, drawn once per run. */
 interface KeyParams {
   auth: AuthOutcome[]
-  hydration: Array<'ok' | 'failed'>
   text: string[]
   descriptors: number[]
 }
 
-type RecordState = 'absent' | 'handled' | 'fileShareSiblingMayRun'
+type RecordState = 'absent' | 'handled'
 
 interface ResultCall {
   taskId: string
@@ -123,13 +120,11 @@ interface Decision {
 
 interface Model {
   params: KeyParams
-  /** X301: the provider-event record state per event key. */
+  /** The provider-event record state per event key. */
   state: RecordState[]
   /** Message-route calls expected per event key under the Slack `ts`. */
   turns: number[]
-  /** Message-route calls expected per event key under `<ts>:file_share` (D7). */
-  siblingTurns: number[]
-  mentioned: Set<number>
+  posted: Set<number>
   telegramMessages: Array<{ chatId: string; messageId: string }>
   tasks: Array<{ taskId: string; sender: string; prompted: boolean; decided: boolean }>
   clockMs: number
@@ -165,7 +160,7 @@ interface World {
   /** Closures (status bubble, progress stream and result poll) opened per task id. */
   closuresPerTask: Map<string, number>
   fifoWorkerErrors: number
-  mentionHandoffs: Map<number, SlackMessageHandoff>
+  messageHandoffs: Map<number, SlackMessageHandoff>
   commandsRun: number
 }
 
@@ -174,9 +169,6 @@ const witnesses = {
   runs: 0,
   maxTransfers: 0,
   commandsRun: 0,
-  failedHydrationTurns: 0,
-  siblingTasksWithFiles: 0,
-  siblingClosures: 0,
   telegramCyclesWithPendingTransfer: 0,
   decisionsInsideWaitingPoll: 0,
   waitingPolls: 0,
@@ -211,11 +203,6 @@ function telegramDescriptor(id: string): ProviderAttachmentDescriptorV1 {
   }
 }
 
-function keyOfTs(ts: string): number | null {
-  for (let k = 0; k < EVENT_KEYS; k += 1) if (eventTs(k) === ts) return k
-  return null
-}
-
 function keyOfProviderEventId(eventId: string | undefined): number | null {
   const match = /^ev-(\d+)-/.exec(eventId ?? '')
   return match ? Number(match[1]) : null
@@ -246,7 +233,7 @@ function buildWorld(s: fc.Scheduler, params: KeyParams): World {
     approvalTasks: new Set(),
     closuresPerTask: new Map(),
     fifoWorkerErrors: 0,
-    mentionHandoffs: new Map(),
+    messageHandoffs: new Map(),
     commandsRun: 0,
   } satisfies Omit<World, 'reader'>)
 
@@ -283,24 +270,6 @@ function buildWorld(s: fc.Scheduler, params: KeyParams): World {
     }),
     sendEphemeral: vi.fn(async () => undefined),
     downloadAttachment: download,
-    hydrateMessageAttachments: async ({ messageTs }) => {
-      const k = keyOfTs(messageTs)
-      if (k === null) throw new Error(`hydration for an unknown ts ${messageTs}`)
-      return scheduled(`hydrate ${messageTs}`, () =>
-        params.hydration[k] === 'failed'
-          ? {
-              ok: false as const,
-              code: 'slack_hydration_rate_limited' as const,
-              message: 'rate limited',
-            }
-          : {
-              ok: true as const,
-              attachments: Array.from({ length: params.descriptors[k] }, (_, i) =>
-                slackDescriptor(`F${k}-h${i}`)
-              ),
-            }
-      )
-    },
   }
 
   const telegramAdapter: ChannelAdapter = {
@@ -462,55 +431,46 @@ function buildWorld(s: fc.Scheduler, params: KeyParams): World {
 }
 
 /**
- * The model rule for one Slack delivery of event key `k` (both kinds share the
- * sender's queue, so deliveries of one key run in command order). Every ending
- * in this model is non-retryable except an authorization `error`.
+ * The model rule for one Slack `message` handoff of event key `k` (every
+ * handoff of one key shares the sender's queue, so they run in command order).
+ * A handoff with neither text nor descriptors is refused at intake with a 400
+ * and changes nothing. Every ending in this model is non-retryable except an
+ * authorization `error`.
  */
-function applySlackDelivery(model: Model, k: number, kind: 'mention' | 'fileShare'): void {
-  const state = model.state[k]
-  // X301: while the state is `fileShareSiblingMayRun`, an event carrying file
-  // descriptors runs as the sibling; every other event for a recorded key is dropped.
-  const runsAsSibling = kind === 'fileShare' && state === 'fileShareSiblingMayRun'
-  if (state !== 'absent' && !runsAsSibling) return
+function applySlackDelivery(model: Model, k: number, hasPayload: boolean): void {
+  if (!hasPayload) return
+  // One record per message `ts`: a second handoff for a recorded key is dropped.
+  if (model.state[k] !== 'absent') return
   const auth = model.params.auth[k]
   if (auth === 'unresolved') {
     model.state[k] = 'handled'
     return
   }
   if (auth === 'error') return
-  if (kind === 'fileShare') {
-    if (runsAsSibling) model.siblingTurns[k] += 1
-    else model.turns[k] += 1
-    model.state[k] = 'handled'
-    return
-  }
-  const hasText = model.params.text[k].trim().length > 0
-  if (model.params.hydration[k] === 'failed') {
-    // X301: the text is forwarded and the key is recorded with the one-use state.
-    if (hasText) {
-      model.turns[k] += 1
-      model.state[k] = 'fileShareSiblingMayRun'
-    }
-    return
-  }
-  if (hasText || model.params.descriptors[k] > 0) {
-    model.turns[k] += 1
-    model.state[k] = 'handled'
-  }
-  // Empty mention with no files: no turn, no dedupe key (BR-14).
+  model.turns[k] += 1
+  model.state[k] = 'handled'
 }
 
-function mentionHandoff(k: number, params: KeyParams): SlackMessageHandoff {
+function hasPayload(handoff: SlackMessageHandoff): boolean {
+  return handoff.content.trim().length > 0 || (handoff.attachments?.length ?? 0) > 0
+}
+
+const INVALID_HANDOFF = { ok: false, status: 400, error: 'invalid_slack_message_handoff' }
+
+function messageHandoff(k: number, params: KeyParams): SlackMessageHandoff {
+  const descriptors = Array.from({ length: params.descriptors[k] }, (_, i) =>
+    slackDescriptor(`F${k}-m${i}`)
+  )
   return {
-    kind: 'slack.message',
+    kind: descriptors.length > 0 ? 'slack.attachment-message.v1' : 'slack.message',
     content: params.text[k],
     providerUserId: eventSender(k),
     providerWorkspaceId: 'T1',
     providerChannelId: 'C1',
-    providerEventId: `ev-${k}-mention`,
+    providerEventId: `ev-${k}-message`,
     providerMessageTs: eventTs(k),
     slackEventKind: 'event_callback',
-    slackEventType: 'app_mention',
+    ...(descriptors.length > 0 ? { attachments: descriptors } : {}),
     providerTarget: PROVIDER_TARGET,
   }
 }
@@ -530,7 +490,6 @@ function textHandoff(
     providerEventId: eventId,
     providerMessageTs: ts,
     slackEventKind: 'event_callback',
-    slackEventType: 'message',
     rawData: { eventType: 'message' },
     providerTarget: PROVIDER_TARGET,
   }
@@ -541,15 +500,17 @@ type Cmd = fc.AsyncCommand<Model, World>
 class SlackEventCmd implements Cmd {
   constructor(readonly k: number) {}
   check(m: Readonly<Model>) {
-    return !m.stopped && !m.mentioned.has(this.k)
+    return !m.stopped && !m.posted.has(this.k)
   }
   async run(m: Model, w: World) {
     w.commandsRun += 1
-    const handoff = mentionHandoff(this.k, m.params)
-    w.mentionHandoffs.set(this.k, handoff)
-    m.mentioned.add(this.k)
-    applySlackDelivery(m, this.k, 'mention')
-    expect(await w.reader.handleSlackHandoff(handoff)).toEqual({ ok: true })
+    const handoff = messageHandoff(this.k, m.params)
+    w.messageHandoffs.set(this.k, handoff)
+    m.posted.add(this.k)
+    applySlackDelivery(m, this.k, hasPayload(handoff))
+    expect(await w.reader.handleSlackHandoff(handoff)).toEqual(
+      hasPayload(handoff) ? { ok: true } : INVALID_HANDOFF
+    )
   }
   toString() {
     return `SlackEvent(${this.k})`
@@ -559,14 +520,16 @@ class SlackEventCmd implements Cmd {
 class RedeliverCmd implements Cmd {
   constructor(readonly k: number) {}
   check(m: Readonly<Model>) {
-    return !m.stopped && m.mentioned.has(this.k)
+    return !m.stopped && m.posted.has(this.k)
   }
   async run(m: Model, w: World) {
     w.commandsRun += 1
-    const handoff = w.mentionHandoffs.get(this.k)
+    const handoff = w.messageHandoffs.get(this.k)
     if (!handoff) throw new Error(`no earlier delivery of key ${this.k}`)
-    applySlackDelivery(m, this.k, 'mention')
-    expect(await w.reader.handleSlackHandoff({ ...handoff })).toEqual({ ok: true })
+    applySlackDelivery(m, this.k, hasPayload(handoff))
+    expect(await w.reader.handleSlackHandoff({ ...handoff })).toEqual(
+      hasPayload(handoff) ? { ok: true } : INVALID_HANDOFF
+    )
   }
   toString() {
     return `Redeliver(${this.k})`
@@ -574,10 +537,11 @@ class RedeliverCmd implements Cmd {
 }
 
 /**
- * The `message(file_share)` of the same post (X301): its own event id, the same
- * `ts`, one file descriptor, delivered through `handleSlackHandoff`.
+ * Another `message` handoff for the same post under its own event id (a Slack
+ * retry served by another webhook replica): the same `ts`, one file descriptor,
+ * delivered through `handleSlackHandoff`.
  */
-class SlackFileShareCmd implements Cmd {
+class SlackSameTsCmd implements Cmd {
   constructor(readonly k: number) {}
   check(m: Readonly<Model>) {
     return !m.stopped
@@ -585,24 +549,23 @@ class SlackFileShareCmd implements Cmd {
   async run(m: Model, w: World) {
     w.commandsRun += 1
     const count = 1
-    applySlackDelivery(m, this.k, 'fileShare')
+    applySlackDelivery(m, this.k, true)
     const handoff: SlackMessageHandoff = {
       kind: 'slack.attachment-message.v1',
       content: '',
       providerUserId: eventSender(this.k),
       providerWorkspaceId: 'T1',
       providerChannelId: 'C1',
-      providerEventId: `ev-${this.k}-file-share`,
+      providerEventId: `ev-${this.k}-same-ts`,
       providerMessageTs: eventTs(this.k),
       slackEventKind: 'event_callback',
-      slackEventType: 'message',
       attachments: Array.from({ length: count }, (_, i) => slackDescriptor(`F${this.k}-s${i}`)),
       providerTarget: PROVIDER_TARGET,
     }
     expect(await w.reader.handleSlackHandoff(handoff)).toEqual({ ok: true })
   }
   toString() {
-    return `SlackFileShare(${this.k}, ${eventSender(this.k)})`
+    return `SlackSameTs(${this.k}, ${eventSender(this.k)})`
   }
 }
 
@@ -807,7 +770,7 @@ const keyArb = fc.integer({ min: 0, max: EVENT_KEYS - 1 })
 const commandArb: fc.Arbitrary<Cmd> = fc.oneof(
   { arbitrary: keyArb.map(k => new SlackEventCmd(k)), weight: 4 },
   { arbitrary: keyArb.map(k => new RedeliverCmd(k)), weight: 2 },
-  { arbitrary: keyArb.map(k => new SlackFileShareCmd(k)), weight: 4 },
+  { arbitrary: keyArb.map(k => new SlackSameTsCmd(k)), weight: 4 },
   {
     arbitrary: fc
       .tuple(fc.integer({ min: 0, max: 1 }), fc.integer({ min: 0, max: 2 }))
@@ -841,7 +804,6 @@ const perKey = <T>(arb: fc.Arbitrary<T>) =>
   fc.array(arb, { minLength: EVENT_KEYS, maxLength: EVENT_KEYS })
 const paramsArb: fc.Arbitrary<KeyParams> = fc.record({
   auth: perKey(authArb),
-  hydration: perKey(fc.constantFrom<'ok' | 'failed'>('ok', 'failed')),
   text: perKey(fc.constantFrom('', 'please read the file')),
   descriptors: perKey(fc.integer({ min: 0, max: 3 })),
 })
@@ -879,47 +841,28 @@ function checkAtRest(m: Model, w: World): void {
   expect([...internals.inFlightProviderEvents]).toEqual([])
 
   for (let k = 0; k < EVENT_KEYS; k += 1) {
-    // S300 / X301: the record state follows the model.
+    // The record state follows the model.
     const record = internals.processedProviderEvents.get(eventDedupeKey(k))
-    const state: RecordState =
-      record === undefined
-        ? 'absent'
-        : typeof record === 'object' && record !== null && 'fileShareSiblingMayRun' in record
-          ? 'fileShareSiblingMayRun'
-          : 'handled'
+    const state: RecordState = record === undefined ? 'absent' : 'handled'
     expect({ k, state }).toEqual({ k, state: m.state[k] })
-    // Message-route calls per delivery id equal the model's turns: the text task
-    // under the `ts` and, under D7, the sibling task under `<ts>:file_share`.
-    const siblingId = `${eventTs(k)}:file_share`
-    const sent = (messageId: string) =>
-      w.sendMessageCalls.filter(msg => msg.channelType === 'slack' && msg.messageId === messageId)
-    expect({ k, turns: sent(eventTs(k)).length, siblingTurns: sent(siblingId).length }).toEqual({
+    // Message-route calls for the key equal the model's turns, all under the `ts`.
+    const keySends = w.sendMessageCalls.filter(
+      msg =>
+        msg.channelType === 'slack' &&
+        keyOfProviderEventId(msg.providerIdentity?.providerEventId) === k
+    )
+    expect({ k, messageIds: keySends.map(msg => msg.messageId) }).toEqual({
       k,
-      turns: m.turns[k],
-      siblingTurns: m.siblingTurns[k],
+      messageIds: Array.from({ length: m.turns[k] }, () => eventTs(k)),
     })
-    // Host tasks admitted per event key equal the model's turns (one, or two under D7).
-    const admitted = [...w.hostTasks.values()].filter(
-      msg => msg.messageId === eventTs(k) || msg.messageId === siblingId
-    ).length
-    expect({ k, admitted }).toEqual({ k, admitted: m.turns[k] + m.siblingTurns[k] })
-    // X301: a sibling after a failed hydration with text yields a task whose
-    // message carries its attachment ids.
-    if (m.siblingTurns[k] > 0) {
-      const sibling = sent(siblingId)[0]
-      expect({ k, channelAttachmentIds: sibling.channelAttachmentIds }).toEqual({
-        k,
-        channelAttachmentIds: [`att-F${k}-s0`],
-      })
-      if (m.turns[k] > 0) witnesses.siblingTasksWithFiles += 1
-    }
-    if (m.turns[k] > 0 && m.params.hydration[k] === 'failed') witnesses.failedHydrationTurns += 1
+    // Host tasks admitted per event key equal the model's turns.
+    const admitted = [...w.hostTasks.values()].filter(msg => msg.messageId === eventTs(k)).length
+    expect({ k, admitted }).toEqual({ k, admitted: m.turns[k] })
   }
 
-  // X301: no two closures (status bubble, progress stream, result poll) for one task id.
+  // No two closures (status bubble, progress stream, result poll) for one task id.
   for (const [taskId, closures] of w.closuresPerTask) {
     expect({ taskId, closures }).toEqual({ taskId, closures: 1 })
-    if (taskId.endsWith(':file_share')) witnesses.siblingClosures += 1
   }
   // Liveness: every Host task's result reached the user through the poll.
   for (const taskId of w.hostTasks.keys()) {
@@ -1075,8 +1018,7 @@ describe('channel-reader inbound state model (X301, X302, X305, X306, X724)', ()
             params,
             state: Array.from({ length: EVENT_KEYS }, (): RecordState => 'absent'),
             turns: Array.from({ length: EVENT_KEYS }, () => 0),
-            siblingTurns: Array.from({ length: EVENT_KEYS }, () => 0),
-            mentioned: new Set(),
+            posted: new Set(),
             telegramMessages: [],
             tasks: [],
             clockMs: 0,
@@ -1105,9 +1047,6 @@ describe('channel-reader inbound state model (X301, X302, X305, X306, X724)', ()
     )
     expect(witnesses.runs).toBeGreaterThanOrEqual(numRuns)
     expect(witnesses.maxTransfers).toBe(2)
-    expect(witnesses.failedHydrationTurns).toBeGreaterThan(0)
-    expect(witnesses.siblingTasksWithFiles).toBeGreaterThan(0)
-    expect(witnesses.siblingClosures).toBeGreaterThan(0)
     expect(witnesses.staleWaitingReadsAcrossDecision).toBeGreaterThan(0)
     expect(witnesses.telegramCyclesWithPendingTransfer).toBeGreaterThan(0)
     expect(witnesses.decisionsInsideWaitingPoll).toBeGreaterThan(0)
@@ -2174,7 +2113,6 @@ class QsHandoffCmd implements QsCmd {
         providerEventId: eventId,
         providerMessageTs: `1765000000.${String(w.seq).padStart(6, '0')}`,
         slackEventKind: 'event_callback',
-        slackEventType: 'app_mention',
         providerTarget: PROVIDER_TARGET,
       }
       const result = await w.reader.handleSlackHandoff(handoff)

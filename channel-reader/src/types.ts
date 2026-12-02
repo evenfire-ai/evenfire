@@ -289,12 +289,8 @@ export interface Message {
    * `RPCClient` sends it to mcp-host as `replyThreadId` (`undefined` as `null`).
    */
   replyToMessageId?: string | null
-  /** Inbound Slack `event.thread_ts` (even when `replyInThreads` is false). */
-  slackThreadTs?: string | null
   /** Slack handoff origin (`event_callback` vs `block_actions`). */
   slackEventKind?: 'event_callback' | 'block_actions'
-  /** Slack event type when originating from `event_callback` (`message` vs `app_mention`). */
-  slackEventType?: 'message' | 'app_mention'
   attachments?: ProviderAttachmentDescriptorV1[]
   channelAttachmentIds?: string[]
   attachmentIngestErrors?: ChannelAttachmentIngestError[]

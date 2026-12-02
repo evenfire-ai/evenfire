@@ -69,22 +69,22 @@ describe('RPCClient workflow provider boundary', () => {
     )
   })
 
-  it('T-X301b-wire · sends the message id it is given, including a derived Slack sibling id', async () => {
+  it('sends the message id it is given', async () => {
     fetchMock.mockResolvedValueOnce({
       ok: true,
       json: async () => ({ success: true, status: 'pending', taskId: 'task-2' }),
     } as Response)
     vi.stubGlobal('fetch', fetchMock)
-    const siblingId = '1700030001.000100:file_share'
+    const messageId = '1700030001.000100'
 
     await new RPCClient('http://mcp-host.test').sendMessage({
       ...telegramMessage(),
-      messageId: siblingId,
+      messageId,
     })
 
     expect(fetchMock).toHaveBeenCalledTimes(1)
     const [, init] = fetchMock.mock.calls[0] as [string, RequestInit]
-    expect(JSON.parse(String(init.body)).messageId).toBe(siblingId)
+    expect(JSON.parse(String(init.body)).messageId).toBe(messageId)
   })
 
   it('downloads workflow results through the deterministic provider endpoint', async () => {
