@@ -41,14 +41,26 @@ async function verdictWith(spawn: GitSpawn): Promise<{ result: unknown; listed: 
 
 describe('the notes listing fails closed', () => {
   it.each([
-    ['exits non-zero', { exitCode: 128, stdout: '', stderr: 'fatal', outcome: 'exited' as const }],
-    ['fails to start', { exitCode: null, stdout: '', stderr: '', outcome: 'error' as const }],
-    ['ends abnormally', { exitCode: null, stdout: '', stderr: '', outcome: 'failed' as const }],
-  ])('a content call is refused when the listing %s', async (_label, failure) => {
+    [
+      'exits non-zero',
+      { exitCode: 128, stdout: '', stderr: 'fatal', outcome: 'exited' as const },
+      'notes_refs: exited 128',
+    ],
+    [
+      'fails to start',
+      { exitCode: null, stdout: '', stderr: '', outcome: 'error' as const },
+      'notes_refs: error',
+    ],
+    [
+      'ends abnormally',
+      { exitCode: null, stdout: '', stderr: '', outcome: 'failed' as const },
+      'notes_refs: failed',
+    ],
+  ])('a content call is refused when the listing %s', async (_label, failure, detail) => {
     const failing: GitSpawn = (git, argv, options) =>
       isNotesListing(argv) ? Promise.resolve(failure) : spawnGit(git, argv, options)
     expect(await verdictWith(failing)).toEqual({
-      result: { kind: 'refused', category: 'preflight_failed' },
+      result: { kind: 'refused', category: 'preflight_failed', detail },
       listed: 1,
     })
   })

@@ -35,7 +35,11 @@ export type GitReadRefusalCategory =
   | 'repository_link'
 
 export class GitReadRefusal extends Error {
-  constructor(readonly category: GitReadRefusalCategory) {
+  /** `detail`: the failed step, for the log only (never returned to the model). */
+  constructor(
+    readonly category: GitReadRefusalCategory,
+    readonly detail?: string
+  ) {
     super(category)
     this.name = 'GitReadRefusal'
   }
@@ -434,7 +438,7 @@ export function submoduleObjectStores(commonDir: string): string[] {
     } catch (error) {
       const code = (error as NodeJS.ErrnoException).code
       if (code === 'ENOENT' || code === 'ENOTDIR') return null
-      throw new GitReadRefusal('preflight_failed')
+      throw new GitReadRefusal('preflight_failed', `submodule_scan: ${code ?? 'error'}`)
     }
   }
   const visit = (dir: string, depth: number): void => {
@@ -442,8 +446,9 @@ export function submoduleObjectStores(commonDir: string): string[] {
     let dirents: fs.Dirent[]
     try {
       dirents = fs.readdirSync(dir, { withFileTypes: true })
-    } catch {
-      throw new GitReadRefusal('preflight_failed')
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code
+      throw new GitReadRefusal('preflight_failed', `submodule_scan: ${code ?? 'error'}`)
     }
     const gitDir = dirents.some(d => d.name === 'HEAD' && d.isFile())
     const objects = dirents.find(d => d.name === 'objects')
@@ -481,13 +486,29 @@ export type PreflightResult =
       gitDir: string
       topLevel: string
     }
-  | { kind: 'refused'; category: GitReadRefusalCategory }
+  /** `detail` names a `preflight_failed` step for the log; the model sees the category's text. */
+  | { kind: 'refused'; category: GitReadRefusalCategory; detail?: string }
   /** A check git itself rejected: its stderr is the result, and nothing else runs. */
   | { kind: 'git_failed'; stderr: string }
 
-function refusalOf(error: unknown): GitReadRefusalCategory {
-  if (error instanceof GitReadRefusal) return error.category
-  throw error
+function refusalOf(error: unknown): PreflightResult {
+  if (!(error instanceof GitReadRefusal)) throw error
+  return error.detail === undefined
+    ? { kind: 'refused', category: error.category }
+    : { kind: 'refused', category: error.category, detail: error.detail }
+}
+
+/** The log detail of a preflight step whose git did not exit cleanly. */
+function stepDetail(step: string, result: GitSpawnResult): string {
+  return result.outcome === 'exited'
+    ? `${step}: exited ${result.exitCode}`
+    : `${step}: ${result.outcome}`
+}
+
+/** A `preflight_failed` refusal naming the step (and git's outcome) for the log. */
+function failedAt(step: string, result?: GitSpawnResult): PreflightResult {
+  const detail = result === undefined ? step : stepDetail(step, result)
+  return { kind: 'refused', category: 'preflight_failed', detail }
 }
 
 /** The endpoints of a revision word that must peel to a commit. */
@@ -607,7 +628,7 @@ async function walkStarts(
     }
     const expanded = await run(['rev-parse', '--revs-only', '--end-of-options', revision])
     if (expanded.outcome === 'timeout') return { kind: 'refused', category: 'timeout' }
-    if (expanded.outcome !== 'exited') return { kind: 'refused', category: 'preflight_failed' }
+    if (expanded.outcome !== 'exited') return failedAt('revision_expand', expanded)
     if (expanded.exitCode !== 0) return { kind: 'git_failed', stderr: expanded.stderr }
     // diff reads both ends of a range; a walk drops the negative end.
     const ends = lines(expanded.stdout)
@@ -625,9 +646,7 @@ async function walkStarts(
     })
     if (all.outcome === 'timeout') return { kind: 'refused', category: 'timeout' }
     if (all.outcome === 'overflow') return { kind: 'refused', category: 'repository_too_large' }
-    if (all.outcome !== 'exited' || all.exitCode !== 0) {
-      return { kind: 'refused', category: 'preflight_failed' }
-    }
+    if (all.outcome !== 'exited' || all.exitCode !== 0) return failedAt('all_refs', all)
     starts.push(...lines(all.stdout))
   }
   return { starts: [...new Set(starts)] }
@@ -647,9 +666,7 @@ async function checkNotesHistory(
 ): Promise<PreflightResult | undefined> {
   const notes = await run(['for-each-ref', '--format=%(objectname)', 'refs/notes/'])
   if (notes.outcome === 'timeout') return { kind: 'refused', category: 'timeout' }
-  if (notes.outcome !== 'exited' || notes.exitCode !== 0) {
-    return { kind: 'refused', category: 'preflight_failed' }
-  }
+  if (notes.outcome !== 'exited' || notes.exitCode !== 0) return failedAt('notes_refs', notes)
   const tips = lines(notes.stdout)
   if (tips.length === 0) return undefined
   const walk = await walkStarts(params, run)
@@ -664,7 +681,7 @@ async function checkNotesHistory(
       const batch = walk.starts.slice(i, i + MERGE_BASE_BATCH)
       const shared = await run(['merge-base', tip, ...batch], { timeoutMs })
       if (shared.outcome === 'timeout') return { kind: 'refused', category: 'timeout' }
-      if (shared.outcome !== 'exited') return { kind: 'refused', category: 'preflight_failed' }
+      if (shared.outcome !== 'exited') return failedAt('notes_merge_base', shared)
       if (shared.exitCode === 0) return { kind: 'refused', category: 'notes_history' }
       // Exit 1: no common ancestor. Anything else (a start that is not a
       // commit) fails the call, as the command itself would.
@@ -690,7 +707,7 @@ async function checkLinkedWorktrees(
   if (list.outcome === 'timeout') throw new GitReadRefusal('timeout')
   if (list.outcome === 'overflow') throw new GitReadRefusal('repository_too_large')
   if (list.outcome !== 'exited' || list.exitCode !== 0) {
-    throw new GitReadRefusal('preflight_failed')
+    throw new GitReadRefusal('preflight_failed', stepDetail('worktree_list', list))
   }
   for (const field of list.stdout.split('\0')) {
     if (!field.startsWith('worktree ')) continue
@@ -817,17 +834,16 @@ export async function runPreflight(ctx: PreflightContext): Promise<PreflightResu
       deadline: Date.now() + ctx.timeoutMs,
     })
   } catch (error) {
-    return { kind: 'refused', category: refusalOf(error) }
+    return refusalOf(error)
   }
 
   // P6. Configuration.
   const config = await run(['config', '--list', '--show-scope', '--name-only', '-z'])
-  if (config.outcome !== 'exited' || config.exitCode !== 0) {
-    return { kind: 'refused', category: 'preflight_failed' }
-  }
+  if (config.outcome !== 'exited' || config.exitCode !== 0) return failedAt('config_list', config)
   const entries = parseConfigListZ(config.stdout)
-  if (entries === null) return { kind: 'refused', category: 'preflight_failed' }
+  if (entries === null) return failedAt('config_parse')
   const configProblem = checkConfigEntries(entries)
+  if (configProblem === 'preflight_failed') return failedAt('config_entries')
   if (configProblem) return { kind: 'refused', category: configProblem }
 
   // P7. Per-call content checks.
@@ -851,9 +867,7 @@ export async function runPreflight(ctx: PreflightContext): Promise<PreflightResu
     })
     if (index.outcome === 'timeout') return { kind: 'refused', category: 'timeout' }
     if (index.outcome === 'overflow') return { kind: 'refused', category: 'repository_too_large' }
-    if (index.outcome !== 'exited' || index.exitCode !== 0) {
-      return { kind: 'refused', category: 'preflight_failed' }
-    }
+    if (index.outcome !== 'exited' || index.exitCode !== 0) return failedAt('worktree_index', index)
     if (hasUnsafeIndexName(index.stdout)) return { kind: 'refused', category: 'index_path_unsafe' }
     if (params.subcommand === 'grep' && hasLinkedLeadingDirectory(index.stdout, topLevel)) {
       return { kind: 'refused', category: 'worktree_link' }
@@ -921,7 +935,7 @@ export async function runPreflight(ctx: PreflightContext): Promise<PreflightResu
       { timeoutMs: ctx.timeoutMs, maxBuffer: FOLLOW_CHECK_MAX_BUFFER }
     )
     if (check.outcome === 'timeout') return { kind: 'refused', category: 'timeout' }
-    if (check.outcome !== 'exited') return { kind: 'refused', category: 'preflight_failed' }
+    if (check.outcome !== 'exited') return failedAt('follow_check', check)
     if (check.exitCode !== 0) return { kind: 'git_failed', stderr: check.stderr }
     if (namesInStatusOutput(check.stdout).some(protectedOrQuoted)) {
       return { kind: 'refused', category: 'protected_history' }

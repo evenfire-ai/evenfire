@@ -25,7 +25,7 @@ export const GIT_READ_FAILED_TEXT = 'git_read: git ended abnormally.'
 export const GIT_READ_REFUSALS: Readonly<Record<GitReadRefusalCategory, string>> = {
   config_runs_programs:
     "git_read did not run: this repository's git configuration has settings git_read does not accept (such as drivers, filters, includes, aliases or signing tools). Run git with shell_exec instead; the user may be asked to approve it.",
-  preflight_failed: "git_read could not read this repository's configuration.",
+  preflight_failed: 'git_read could not check this repository.',
   not_a_repository:
     'No git repository at this directory (git_read does not use bare or plain-file git directories).',
   directory_outside_workspace:
@@ -187,7 +187,8 @@ export class GitReadTool implements Tool {
       ...(context?.signal ? { signal: context.signal } : {}),
     })
     context?.signal?.throwIfAborted()
-    if (preflight.kind === 'refused') return this.refused(preflight.category, done)
+    if (preflight.kind === 'refused')
+      return this.refused(preflight.category, done, preflight.detail)
     if (preflight.kind === 'git_failed') return done(cut(preflight.stderr).text, true)
 
     // The call's git runs on the git dir and worktree the preflight checked,
@@ -256,9 +257,15 @@ export class GitReadTool implements Tool {
 
   private refused(
     category: GitReadRefusalCategory,
-    done: (content: string, isError: boolean) => ToolOutput
+    done: (content: string, isError: boolean) => ToolOutput,
+    detail?: string
   ): ToolOutput {
-    logger.info({ event: 'git_read_refused', category }, 'git_read refused a call')
+    if (detail === undefined) {
+      logger.info({ event: 'git_read_refused', category }, 'git_read refused a call')
+    } else {
+      // A step that failed unexpectedly: the model gets the category's text.
+      logger.warn({ event: 'git_read_refused', category, detail }, 'git_read refused a call')
+    }
     return done(GIT_READ_REFUSALS[category], true)
   }
 

@@ -1,7 +1,9 @@
-import { afterAll, describe, expect, it } from 'vitest'
+import { afterAll, describe, expect, it, vi } from 'vitest'
 import * as fs from 'fs'
 import * as os from 'os'
 import * as path from 'path'
+import { logger } from '../../../../logger'
+import { GIT_READ_REFUSALS, GitReadTool } from '../gitReadTool'
 import { INERT_CONFIG_KEYS, checkConfigEntries, parseConfigListZ, runPreflight } from '../preflight'
 import type { GitSpawn, GitSpawnResult } from '../runner'
 import { params } from './gitFixtures'
@@ -177,6 +179,50 @@ describe('git_read config preflight (P6)', () => {
       })
       return result.kind === 'refused' ? result.category : result.kind
     }
+
+    it('a failed config step names its cause for the log (N10)', async () => {
+      const result = (config: Partial<GitSpawnResult>) =>
+        runPreflight({
+          root: base,
+          verifyCallerRoot: false,
+          gitPath: '/usr/bin/git',
+          params: params({ subcommand: 'status' }),
+          timeoutMs: 1000,
+          spawn: stubSpawn(config),
+        })
+      const failed = (detail: string) => ({ kind: 'refused', category: 'preflight_failed', detail })
+      expect(await result({ exitCode: 1 })).toEqual(failed('config_list: exited 1'))
+      expect(await result({ exitCode: null, outcome: 'timeout' })).toEqual(
+        failed('config_list: timeout')
+      )
+      expect(await result({ stdout: CAPTURED.slice(0, -1) })).toEqual(failed('config_parse'))
+      expect(await result({ stdout: 'system\0core.pager\0' })).toEqual(failed('config_entries'))
+    })
+
+    it('the tool logs the failed step and returns only the fixed text (N10)', async () => {
+      const warn = vi.spyOn(logger, 'warn').mockImplementation(() => undefined)
+      try {
+        const tool = new GitReadTool({
+          root: base,
+          gitPath: '/usr/bin/git',
+          timeoutMs: 1000,
+          verifyCallerRoot: false,
+          spawn: stubSpawn({ exitCode: 1 }),
+        })
+        const out = await tool.execute({ subcommand: 'status' })
+        expect(out).toMatchObject({ content: GIT_READ_REFUSALS.preflight_failed, is_error: true })
+        expect(warn).toHaveBeenCalledWith(
+          {
+            event: 'git_read_refused',
+            category: 'preflight_failed',
+            detail: 'config_list: exited 1',
+          },
+          'git_read refused a call'
+        )
+      } finally {
+        warn.mockRestore()
+      }
+    })
 
     it('passes with the captured output, and fails on rc != 0 or a timeout', async () => {
       expect(await verdict({})).toBe('ok')
