@@ -175,6 +175,8 @@ describe('App: the browser sign-in fields in AuthContext', () => {
         phase: 'idle',
       })
     )
+    // `idle` is also the hook's own starting value, so the read itself is checked (#1668 R5-T4a).
+    expect(main.getBrowserSignInState, "the app read main's snapshot at boot").toHaveBeenCalled()
     expect(authValue().loginScreen, 'no model is read before the screen asks').toEqual({
       kind: 'loading',
     })
