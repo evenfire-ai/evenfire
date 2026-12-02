@@ -9,7 +9,6 @@ import type { Message, ProviderAttachmentDescriptorV1 } from '../types'
 
 const slackState = vi.hoisted(() => ({
   instances: [] as Array<{
-    options: Record<string, unknown> | undefined
     auth: { test: ReturnType<typeof vi.fn> }
     conversations: {
       history: ReturnType<typeof vi.fn>
@@ -30,15 +29,9 @@ const slackState = vi.hoisted(() => ({
   }>,
 }))
 
-vi.mock('@slack/web-api', async importOriginal => ({
-  // The adapter maps the SDK's real rate-limit error code (R1-M1).
-  ErrorCode: (await importOriginal<typeof import('@slack/web-api')>()).ErrorCode,
-  WebClient: vi.fn().mockImplementation(function (
-    _token?: string,
-    options?: Record<string, unknown>
-  ) {
+vi.mock('@slack/web-api', () => ({
+  WebClient: vi.fn().mockImplementation(function () {
     const instance = {
-      options,
       auth: {
         test: vi.fn().mockResolvedValue({
           user: 'clerum_bot',
@@ -157,23 +150,6 @@ function makeRpc(overrides: Partial<NonNullable<ChannelReaderOptions['rpcClient'
     })),
     ...overrides,
   }
-}
-
-/**
- * The adapter builds two clients in `connect()`: the reply client (default
- * options) and the fail-fast hydration client (R1-M1). Hydration stubs and
- * assertions go to the hydration client.
- */
-function hydrationClientInstance() {
-  const matches = slackState.instances.filter(
-    instance => instance.options?.rejectRateLimitedCalls === true
-  )
-  if (matches.length !== 1) {
-    throw new Error(
-      `expected exactly one fail-fast Slack hydration client, found ${matches.length}`
-    )
-  }
-  return matches[0]!
 }
 
 beforeEach(() => {
@@ -961,31 +937,36 @@ async function connectedSlackReader() {
   return { adapter, rpc, reader, sent }
 }
 
+/**
+ * Stubs `fetch` so each descriptor's `urlPrivateDownload` serves exactly the
+ * size the descriptor reports. Returns the stub.
+ */
+function serveSlackFiles(descriptors: ProviderAttachmentDescriptorV1[]) {
+  const bodies = new Map(
+    descriptors.map(descriptor => {
+      if (descriptor.downloadRef.provider !== 'slack') {
+        throw new Error(`Unexpected provider ${descriptor.downloadRef.provider}`)
+      }
+      return [
+        String(descriptor.downloadRef.urlPrivateDownload),
+        Buffer.alloc(descriptor.reportedSizeBytes ?? 0, 0x61),
+      ] as const
+    })
+  )
+  const fetchMock = vi.fn(async (input: string | URL) => {
+    const body = bodies.get(String(input))
+    if (!body) throw new Error(`Unexpected URL: ${String(input)}`)
+    return new Response(new Uint8Array(body), { status: 200 })
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  return { fetchMock, urls: [...bodies.keys()] }
+}
+
 describe('Slack message handoff intake', () => {
   it('a message handoff with files and a stripped mention ingests its files', async () => {
     const { messageWithFilesStrippedMention: handoff } = contractVectors()
-    const descriptors = handoff.attachments ?? []
-    expect(descriptors).toHaveLength(2)
-    // Each URL serves exactly the size the descriptor reports.
-    const bodies = new Map(
-      descriptors.map(descriptor => {
-        if (descriptor.downloadRef.provider !== 'slack') {
-          throw new Error(`Unexpected provider ${descriptor.downloadRef.provider}`)
-        }
-        return [
-          String(descriptor.downloadRef.urlPrivateDownload),
-          Buffer.alloc(descriptor.reportedSizeBytes ?? 0, 0x61),
-        ] as const
-      })
-    )
-    vi.stubGlobal(
-      'fetch',
-      vi.fn(async (input: string | URL) => {
-        const body = bodies.get(String(input))
-        if (!body) throw new Error(`Unexpected URL: ${String(input)}`)
-        return new Response(new Uint8Array(body), { status: 200 })
-      })
-    )
+    expect(handoff.attachments ?? []).toHaveLength(2)
+    serveSlackFiles(handoff.attachments ?? [])
     const { adapter, rpc, reader, sent } = await connectedSlackReader()
     const download = vi.spyOn(adapter, 'downloadAttachment')
 
@@ -1002,6 +983,25 @@ describe('Slack message handoff intake', () => {
     expect(rpc.sendMessage).toHaveBeenCalledTimes(1)
     expect(sent()[0]!.channelAttachmentIds).toEqual(['att-F0FIXTURE01', 'att-F0FIXTURE02'])
     expect(sent()[0]!.messageId).toBe(handoff.providerMessageTs)
+  })
+
+  it('handling a file message makes no conversations call', async () => {
+    const { messageWithFilesStrippedMention: handoff } = contractVectors()
+    const { fetchMock, urls } = serveSlackFiles(handoff.attachments ?? [])
+    expect(urls).toHaveLength(2)
+    const { rpc, reader } = await connectedSlackReader()
+
+    expect(await reader.handleSlackHandoff(handoff)).toEqual({ ok: true })
+    await reader.flushConversationQueues()
+
+    // Witness: both files were downloaded and the message was forwarded.
+    expect(fetchMock.mock.calls.map(call => String(call[0]))).toEqual(urls)
+    expect(rpc.sendMessage).toHaveBeenCalledTimes(1)
+    // The adapter has one Slack client, and it never read the conversation.
+    expect(slackState.instances).toHaveLength(1)
+    const client = slackState.instances[0]!
+    expect(client.conversations.history).not.toHaveBeenCalled()
+    expect(client.conversations.replies).not.toHaveBeenCalled()
   })
 
   it('an untagged handoff from a WARR without the field runs as a message', async () => {
@@ -1181,65 +1181,6 @@ describe('Slack message handoff intake', () => {
     } finally {
       vi.useRealTimers()
     }
-  })
-})
-
-describe('R1-M1 · fail-fast Slack hydration keeps the sibling file_share', () => {
-  const MENTION_TS = '1700030001.000100'
-
-  it('T-M1-b · hydration uses the fail-fast client and returns ok:false on a rate limit', async () => {
-    const { ErrorCode } = await vi.importActual<typeof import('@slack/web-api')>('@slack/web-api')
-    const adapter = new SlackAdapter(null)
-    await adapter.connect({ slackBotToken: SLACK_TOKEN })
-
-    const hydrationClient = hydrationClientInstance()
-    expect(hydrationClient.options).toEqual({
-      rejectRateLimitedCalls: true,
-      retryConfig: { retries: 0 },
-    })
-    // Replies keep the default client.
-    const replyClient = slackState.instances[0]!
-    expect(replyClient).not.toBe(hydrationClient)
-    expect(replyClient.options).toBeUndefined()
-
-    // The error shape the SDK throws under `rejectRateLimitedCalls`
-    // (`rateLimitedErrorWithDelay` in @slack/web-api dist/errors.js).
-    hydrationClient.conversations.history.mockRejectedValueOnce(
-      Object.assign(
-        new Error('A rate-limit has been reached, you may retry this request in 30 seconds'),
-        { code: ErrorCode.RateLimitedError, retryAfter: 30 }
-      )
-    )
-    const result = await adapter.hydrateMessageAttachments({
-      channelId: 'C123',
-      messageTs: MENTION_TS,
-      threadTs: null,
-    })
-
-    expect(hydrationClient.conversations.history).toHaveBeenCalledTimes(1)
-    expect(replyClient.conversations.history).not.toHaveBeenCalled()
-    expect(result).toEqual({
-      ok: false,
-      code: 'slack_hydration_rate_limited',
-      message: 'A rate-limit has been reached, you may retry this request in 30 seconds',
-    })
-
-    hydrationClient.conversations.history.mockRejectedValueOnce(
-      Object.assign(new Error('An API error occurred: channel_not_found'), {
-        code: ErrorCode.PlatformError,
-      })
-    )
-    expect(
-      await adapter.hydrateMessageAttachments({
-        channelId: 'C123',
-        messageTs: MENTION_TS,
-        threadTs: null,
-      })
-    ).toEqual({
-      ok: false,
-      code: 'slack_hydration_failed',
-      message: 'An API error occurred: channel_not_found',
-    })
   })
 })
 

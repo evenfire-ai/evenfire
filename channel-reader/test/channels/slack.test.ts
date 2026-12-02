@@ -89,7 +89,7 @@ describe('SlackAdapter — connect()', () => {
     const adapter = new SlackAdapter()
     await adapter.connect({ slackBotToken: TEST_TOKEN })
 
-    expect(slackState.instances).toHaveLength(2)
+    expect(slackState.instances).toHaveLength(1)
   })
 
   it('calls auth.test() to verify connection', async () => {
