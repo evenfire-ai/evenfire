@@ -1090,8 +1090,13 @@ export class AgentStateMachine extends EventEmitter {
     approval: PendingApproval
   ): void {
     const now = Date.now()
-    const expiresAt =
-      this.config.approvalTimeout > 0 ? now + this.config.approvalTimeout : undefined
+    // X13 — the executor stamped this pause once; the live entry and its timer
+    // take that stamp (a re-registration of the same request after a failed
+    // renewal keeps it). An unstamped approval is a producer defect.
+    const expiresAt = approval.expiresAt
+    if (typeof expiresAt !== 'number' || !Number.isFinite(expiresAt)) {
+      throw new Error(`Cannot register approval ${requestId} without an expiry stamp`)
+    }
     const timerId = this.makeApprovalTimeout(requestId, expiresAt, now)
 
     this.approvalMap.set(requestId, {

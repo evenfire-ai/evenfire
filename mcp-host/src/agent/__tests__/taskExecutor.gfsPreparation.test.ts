@@ -352,6 +352,7 @@ async function scenario(
       autoStart: true,
       taskDelay: 0,
       approvalTimeout: 300_000,
+      approvalLifetimeMs: 604_800_000,
     },
     coreEvents: new SimpleEventEmitter(),
     cronScheduler: null,

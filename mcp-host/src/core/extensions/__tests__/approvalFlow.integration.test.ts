@@ -77,7 +77,10 @@ describe('Approval Flow -- end-to-end integration', () => {
   beforeEach(() => {
     vi.clearAllMocks()
     queue = new MessageQueue()
-    agent = new AgentStateMachine(queue, new TaskLifecycle(), { autoStart: false })
+    agent = new AgentStateMachine(queue, new TaskLifecycle(), {
+      autoStart: false,
+      approvalLifetimeMs: 604_800_000,
+    })
     const mockProvider = {
       completeSingleTurn: vi.fn(),
       completeSingleTurnWithTools: vi.fn(),

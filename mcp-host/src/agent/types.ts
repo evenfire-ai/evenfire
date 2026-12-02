@@ -108,6 +108,31 @@ export const DEFAULT_AGENT_CONFIG: AgentConfig = {
 }
 
 /**
+ * How long a pause started now lives: `approvalLifetimeMs`, or `approvalTimeout`
+ * when that is positive and shorter. The executor adds it to `Date.now()` once
+ * per pause (X13). A missing or non-positive lifetime, or a negative timeout, is
+ * a wiring defect and throws.
+ */
+export function approvalPauseLifetimeMs(
+  config: Pick<AgentConfig, 'approvalLifetimeMs' | 'approvalTimeout'>
+): number {
+  const { approvalLifetimeMs, approvalTimeout } = config
+  if (
+    typeof approvalLifetimeMs !== 'number' ||
+    !Number.isFinite(approvalLifetimeMs) ||
+    approvalLifetimeMs <= 0
+  ) {
+    throw new Error(
+      `approvalLifetimeMs must be a positive number of ms (CLERUM_PENDING_APPROVAL_TTL_HOURS), got ${String(approvalLifetimeMs)}`
+    )
+  }
+  if (!Number.isFinite(approvalTimeout) || approvalTimeout < 0) {
+    throw new Error(`approvalTimeout must be 0 or a positive number of ms, got ${approvalTimeout}`)
+  }
+  return approvalTimeout > 0 ? Math.min(approvalLifetimeMs, approvalTimeout) : approvalLifetimeMs
+}
+
+/**
  * Agent statistics.
  */
 export interface AgentStats {

@@ -89,6 +89,7 @@ function makeDeps(
       autoStart: true,
       taskDelay: 0,
       approvalTimeout: 300000,
+      approvalLifetimeMs: 604_800_000,
     },
     modelName: 'test-model',
     approvalConfig: undefined,

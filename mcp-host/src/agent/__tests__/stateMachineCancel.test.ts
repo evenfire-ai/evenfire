@@ -72,7 +72,7 @@ function createTestTask(sender: string = 'user-1'): Task {
 function setupAgent(): { sm: AgentStateMachine; lc: TaskLifecycle } {
   const queue = new MessageQueue()
   const lc = new TaskLifecycle()
-  const sm = new AgentStateMachine(queue, lc, { autoStart: false })
+  const sm = new AgentStateMachine(queue, lc, { autoStart: false, approvalLifetimeMs: 604_800_000 })
   const mockProvider = {
     completeSingleTurn: vi.fn(),
     completeSingleTurnWithTools: vi.fn(),

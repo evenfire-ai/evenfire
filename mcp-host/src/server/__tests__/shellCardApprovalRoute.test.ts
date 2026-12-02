@@ -166,7 +166,10 @@ describe('shell card approval route', () => {
     queue = new MessageQueue()
     lifecycle = new TaskLifecycle()
     queue.setLifecycle(lifecycle)
-    agent = new AgentStateMachine(queue, lifecycle, { autoStart: false })
+    agent = new AgentStateMachine(queue, lifecycle, {
+      autoStart: false,
+      approvalLifetimeMs: 604_800_000,
+    })
     agent.setLLMProvider({
       completeSingleTurn: vi.fn(),
       completeSingleTurnWithTools: vi.fn(),

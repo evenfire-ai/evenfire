@@ -1897,7 +1897,6 @@ async function initializeConversationStore(): Promise<ConversationStoreHandle | 
     stallTimeoutMs: config.dbWorkerStallTimeoutMs,
     checkpointEveryWrites: config.dbCheckpointEveryWrites,
     heartbeatMs: config.dbWorkerHeartbeatMs,
-    pendingApprovalTtlMs: config.pendingApprovalTtlMs,
     barrierMode,
     onPersistFailure: exitOnPersistFailure(() => isShuttingDown, {
       // Flush buffered usage and governed-run events before the exit 1.

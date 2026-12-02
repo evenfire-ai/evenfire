@@ -69,7 +69,11 @@ function setupAgent(): { agent: AgentStateMachine; queue: MessageQueue; lifecycl
   // Wire lifecycle into queue so queue.completeTask / queue.failTask call lifecycle.transition,
   // which SseProgressReporter listens to for terminal event emission (Phase D.2).
   queue.setLifecycle(lifecycle)
-  const agent = new AgentStateMachine(queue, lifecycle, { autoStart: false, taskDelay: 0 })
+  const agent = new AgentStateMachine(queue, lifecycle, {
+    autoStart: false,
+    taskDelay: 0,
+    approvalLifetimeMs: 604_800_000,
+  })
   const mockProvider = {
     completeSingleTurn: vi.fn(),
     completeSingleTurnWithTools: vi.fn(),

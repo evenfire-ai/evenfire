@@ -46,6 +46,7 @@ describe('approval decisions across a restart', () => {
     const conv = await manager.getOrCreate(SESSION_KEY)
     await manager.startTurn(conv, 'do it', `task-${requestId}`)
     await manager.suspendForApproval(conv, {
+      expiresAt: Date.now() + 604_800_000,
       request_id: requestId,
       tool_name: toolName,
       tool_call_id: `tc-${requestId}`,
@@ -109,6 +110,7 @@ describe('approval decisions across a restart', () => {
     await manager.deny(conv, { userId: 'user-a' })
     await manager.startTurn(conv, 'again', 'task-req-2')
     await manager.suspendForApproval(conv, {
+      expiresAt: Date.now() + 604_800_000,
       request_id: 'req-2',
       tool_name: 'shell_exec',
       tool_call_id: 'tc-req-2',

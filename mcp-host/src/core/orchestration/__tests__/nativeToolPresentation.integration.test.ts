@@ -315,6 +315,7 @@ async function runScenario(scenario: Scenario, turns: Turn[]) {
       autoStart: true,
       taskDelay: 0,
       approvalTimeout: 300000,
+      approvalLifetimeMs: 604_800_000,
     },
     coreEvents: new SimpleEventEmitter(),
     cronScheduler: null,

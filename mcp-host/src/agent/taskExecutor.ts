@@ -183,6 +183,7 @@ import {
 import { sourceMessageForResume } from './sourceMessageForResume'
 import { TaskExecutionBudget, TaskLimitError } from './taskExecutionBudget'
 import { TurnTimingRecorder } from './turnTiming'
+import { approvalPauseLifetimeMs } from './types'
 import type { AgentConfig, ExecutorFailoverSupport } from './types'
 
 // The tools that take a referenced folder as `parentResourceId`.
@@ -1572,6 +1573,10 @@ export class TaskExecutor {
         // rebuilds the file-reference pins and attachment metadata. The inline
         // bytes (dataBase64) never persist.
         result.approval.sourceMessage = sourceMessageForResume(this.task.sourceMessage)
+        // X13 — the pause's single expiry stamp. The row, the live approval
+        // entry and its timer, the SSE `suspended` event and the
+        // `tool:approval_needed` event all carry this one value.
+        result.approval.expiresAt = Date.now() + approvalPauseLifetimeMs(this.deps.config)
         // Durable write FIRST: under sqlite/dual the suspend can reject. We
         // must not tell the client "suspended" (SSE) or register the approval
         // before the durable state lands — otherwise a rejected write leaves a
@@ -1609,6 +1614,7 @@ export class TaskExecutor {
               shellCard: wire.shellCard,
               toolName: result.approval.tool_name,
               parameters: result.approval.parameters,
+              expiresAt: result.approval.expiresAt,
             }
           )
         }

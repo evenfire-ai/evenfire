@@ -31,6 +31,7 @@ describe('SqliteConversationStore — basic round-trip', () => {
       // This boundary test serializes metadata; real decoding is covered separately.
       const payload = 'GFS-PAYLOAD-MUST-NOT-SURVIVE-SUSPENSION'
       const approval: PendingApproval = {
+        expiresAt: Date.now() + 604_800_000,
         request_id: 'visual-approval',
         tool_name: 'shell_exec',
         tool_call_id: 'pending-action',
@@ -139,6 +140,7 @@ describe('SqliteConversationStore — basic round-trip', () => {
         name: 'neutral.png',
       }
       const approval: PendingApproval = {
+        expiresAt: Date.now() + 604_800_000,
         request_id: 'marked-approval',
         tool_name: 'shell_exec',
         tool_call_id: 'call_0',
@@ -207,6 +209,7 @@ describe('SqliteConversationStore — basic round-trip', () => {
       const conv = await manager.getOrCreate(SESSION_KEY)
       await manager.startTurn(conv, 'hello', 'test-task')
       const approval: PendingApproval = {
+        expiresAt: Date.now() + 604_800_000,
         request_id: 'req-1',
         tool_name: 'shell_exec',
         tool_call_id: 'tc_1',
@@ -238,6 +241,7 @@ describe('SqliteConversationStore — basic round-trip', () => {
       const conv = await manager.getOrCreate(SESSION_KEY)
       await manager.startTurn(conv, 'hello', 'test-task')
       await manager.suspendForApproval(conv, {
+        expiresAt: Date.now() + 604_800_000,
         request_id: 'req-2',
         tool_name: 'shell_exec',
         tool_call_id: 'tc_2',
@@ -440,6 +444,7 @@ describe('SqliteConversationStore — session summary listing', () => {
         await manager.startTurn(conv, `hello ${session.key}`, `task-${session.timestamp}`)
         if (session.awaitingApproval) {
           await manager.suspendForApproval(conv, {
+            expiresAt: Date.now() + 604_800_000,
             request_id: 'req-chat-3',
             tool_name: 'shell_exec',
             tool_call_id: 'tc-chat-3',
@@ -738,6 +743,7 @@ describe('SqliteConversationStore — cold-start rehydration', () => {
       const conv = await manager.getOrCreate(SESSION_KEY)
       await manager.startTurn(conv, 'hi', 'test-task')
       await manager.suspendForApproval(conv, {
+        expiresAt: Date.now() + 604_800_000,
         request_id: 'req-cold',
         task_budget: {
           elapsedActiveMs: 40,
@@ -784,6 +790,7 @@ describe('SqliteConversationStore — cold-start rehydration', () => {
         const conv = await manager.getOrCreate(key, { channelType: 'rpc' })
         await manager.startTurn(conv, `msg ${i}`, 'test-task')
         await manager.suspendForApproval(conv, {
+          expiresAt: Date.now() + 604_800_000,
           request_id: `req-${i}`,
           tool_name: 'shell_exec',
           tool_call_id: `tc-${i}`,
@@ -827,6 +834,7 @@ describe('SqliteConversationStore — LRU eviction with pinning', () => {
       const convA = await manager.getOrCreate('u-1:rpc:a:default')
       await manager.startTurn(convA, 'hi', 'test-task')
       await manager.suspendForApproval(convA, {
+        expiresAt: Date.now() + 604_800_000,
         request_id: 'pinned',
         tool_name: 'shell_exec',
         tool_call_id: 'tc',
@@ -855,6 +863,7 @@ describe('SqliteConversationStore — LRU eviction with pinning', () => {
         const conv = await manager.getOrCreate(`u-${i}:rpc:a:default`)
         await manager.startTurn(conv, `hi-${i}`, 'test-task')
         await manager.suspendForApproval(conv, {
+          expiresAt: Date.now() + 604_800_000,
           request_id: `req-${i}`,
           tool_name: 'shell_exec',
           tool_call_id: `tc-${i}`,
@@ -1156,6 +1165,7 @@ describe('SqliteConversationStore — active_task_id (D.1)', () => {
       const conv = await manager.getOrCreate(SESSION_KEY)
       await manager.startTurn(conv, 'hola', 'task-1')
       await manager.suspendForApproval(conv, {
+        expiresAt: Date.now() + 604_800_000,
         request_id: 'req-1',
         tool_name: 'shell_exec',
         tool_call_id: 'tc-1',
@@ -1184,6 +1194,7 @@ describe('SqliteConversationStore — active_task_id (D.1)', () => {
       const conv = await manager.getOrCreate(SESSION_KEY)
       await manager.startTurn(conv, 'do X', 'task-deny')
       await manager.suspendForApproval(conv, {
+        expiresAt: Date.now() + 604_800_000,
         request_id: 'req-d',
         tool_name: 'shell_exec',
         tool_call_id: 'tc-d',
@@ -1217,6 +1228,7 @@ describe('SqliteConversationStore — active_task_id (D.1)', () => {
       const conv = await manager.getOrCreate(SESSION_KEY)
       await manager.startTurn(conv, 'do Y', 'task-approve')
       await manager.suspendForApproval(conv, {
+        expiresAt: Date.now() + 604_800_000,
         request_id: 'req-a',
         tool_name: 'shell_exec',
         tool_call_id: 'tc-a',
@@ -1252,6 +1264,7 @@ describe('SqliteConversationStore — active_task_id (D.1)', () => {
       } satisfies TraceContextV1
       await manager.startTurn(conv, 'hola', 'task-reload', traceContext)
       await manager.suspendForApproval(conv, {
+        expiresAt: Date.now() + 604_800_000,
         request_id: 'req-reload',
         task_budget: {
           elapsedActiveMs: 40,
@@ -1372,6 +1385,7 @@ describe('SqliteConversationStore — processing reaper (D.2)', () => {
       const awaitConv = await manager.getOrCreate('u-1:rpc:agent-x:await-chat')
       await manager.startTurn(awaitConv, 'do X', 'task-a')
       await manager.suspendForApproval(awaitConv, {
+        expiresAt: Date.now() + 604_800_000,
         request_id: 'req-1',
         tool_name: 'shell_exec',
         tool_call_id: 'tc-1',
@@ -1448,6 +1462,7 @@ describe('SqliteConversationStore — awaiting-approval reaper (D.8 / F7)', () =
   const FAR_FUTURE = Date.now() + 100 * 24 * 60 * 60 * 1000
 
   const APPROVAL = {
+    expiresAt: Date.now() + 604_800_000,
     request_id: 'req-d8',
     tool_name: 'shell_exec',
     tool_call_id: 'tc-d8',
@@ -1619,6 +1634,7 @@ describe('SqliteConversationStore — awaiting-approval reaper (D.8 / F7)', () =
 
 describe('SqliteConversationStore — reapAwaitingApprovalSessions (S1, reap-all)', () => {
   const APPROVAL = {
+    expiresAt: Date.now() + 604_800_000,
     request_id: 'req-s1',
     tool_name: 'shell_exec',
     tool_call_id: 'tc-s1',
