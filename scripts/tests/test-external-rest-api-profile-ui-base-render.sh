@@ -5,7 +5,9 @@
 # by every overlay that forgets to override it. Each minikube overlay must set
 # it once, as a literal, to the same origin control-api uses for invitations
 # (control-api-config CONTROL_API_DESKTOP_PROFILE_UI_BASE_URL), so local
-# development publishes the profile-ui it actually serves.
+# development publishes the profile-ui it actually serves. This holds for the
+# rendered overlays only: on a branch profile the sync script rewrites the
+# external-rest-api value to the branch port and leaves control-api's on 3001.
 #
 # The published origin must also be one of the same container's
 # EXTERNAL_REST_API_CORS_ORIGIN entries: Profile UI forwards the browser Origin

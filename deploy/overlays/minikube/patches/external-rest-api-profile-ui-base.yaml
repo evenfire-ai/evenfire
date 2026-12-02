@@ -1,6 +1,7 @@
 # Minikube: the profile-ui origin that GET /api/v1/desktop/environment publishes
 # as profileUiBaseUrl, matching CONTROL_API_DESKTOP_PROFILE_UI_BASE_URL in
-# configmaps/control-api-config.yaml.
+# configmaps/control-api-config.yaml. A branch profile rewrites only this value
+# (to its own Profile UI port) and leaves the control-api one on 3001.
 #
 # deploy/base leaves it unset on purpose: a loopback default there would be
 # published by every overlay that forgets to override it, and the desktop would

@@ -144,7 +144,9 @@ the user authorizes. See [OAuth connectors](../how-to/connect-oauth-connector.md
 `external-rest-api` Deployment (namespace `profiles`), not a `control-api-config`
 key: that ConfigMap lives in `control-plane` and a Pod cannot read a ConfigMap
 from another namespace. Set it to the same origin as
-`CONTROL_API_DESKTOP_PROFILE_UI_BASE_URL`. external-rest-api publishes it as
+`CONTROL_API_DESKTOP_PROFILE_UI_BASE_URL`; nothing keeps the two in sync for
+you (on a local Minikube branch profile the setup script rewrites only this
+one, to the branch's Profile UI port). external-rest-api publishes it as
 `profileUiBaseUrl` in `GET /api/v1/desktop/environment`, and the Desktop App
 uses it to open EvenDrive share links. Base leaves it unset. Unset or blank,
 the response carries `profileUiBaseUrl: null` silently; any other value that is
