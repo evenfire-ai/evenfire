@@ -108,6 +108,11 @@ interface PendingApprovalState {
    * per-task progress flow, which owns the decision epoch.
    */
   recordApprovalDecision?: () => void
+  /**
+   * Closes the run's prompt at the approval's expiry: the status edit shows
+   * APPROVAL_EXPIRED_TEXT and the run ends. Set only by the progress flow.
+   */
+  closePrompt?: () => Promise<void>
   updateStatusAfterDecision?: (content: string) => Promise<void>
 }
 
@@ -138,6 +143,9 @@ interface ProcessedProviderEvent {
   seenAt: number
 }
 
+/** Shown in place of an approval prompt once the Host expiry has passed (D1202E). */
+const APPROVAL_EXPIRED_TEXT =
+  "This approval request expired, so I didn't run it. Ask again if you still need it."
 const RESULT_POLL_FALLBACK_INTERVAL_MS = 2 * 1000
 const RESULT_POLL_FALLBACK_TIMEOUT_MS = 30 * 60 * 1000
 /** Telegram and Slack can redeliver the same provider event while poll offsets settle. */
@@ -2350,6 +2358,7 @@ export class ChannelReader {
           actionToken,
           ...lastingGrantState(params),
           recordApprovalDecision,
+          closePrompt: expireApprovalPrompt,
           updateStatusAfterDecision: content => {
             undecidedRequestId = undefined
             resetPollDeadline()
@@ -2392,6 +2401,22 @@ export class ChannelReader {
             requestId: params.requestId,
           })
         }
+      }
+
+      // The approval expired (Host terminal approval_timeout, or the sweep at
+      // expiresAt): replace the prompt with the expiry text and end the run.
+      // The Host already ended the task, so no cancel is sent. Rejects when the
+      // close edit fails; the caller logs it.
+      const expireApprovalPrompt = async (): Promise<void> => {
+        if (finalDelivered || terminalDeliveryStarted) return
+        finalDelivered = true
+        undecidedRequestId = undefined
+        clearRunTimer()
+        const closing = editStatus(APPROVAL_EXPIRED_TEXT, true)
+        this.clearPendingApprovalForTask(msg, taskId)
+        closeStream()
+        resolveOnce()
+        await closing
       }
 
       const deliverFinalResult = async (): Promise<boolean> => {
@@ -2709,6 +2734,16 @@ export class ChannelReader {
           // edit still in flight may pause the run again.
           hostTerminalSeen = true
           undecidedRequestId = undefined
+          if (terminal.status === 'completed' && terminal.reason === 'approval_timeout') {
+            try {
+              await expireApprovalPrompt()
+            } catch (err) {
+              logCaughtError('error', 'approval_expiry_close_failed', err, { taskId })
+            }
+            closeStream()
+            resolveOnce()
+            return
+          }
           // A terminal result already being posted must not be replaced by a
           // later cancelled or timeout event. failRun uses the same flag.
           if (finalDelivered || terminalDeliveryStarted) {
@@ -2993,7 +3028,20 @@ export class ChannelReader {
       if (state.expiresAt === null || now < state.expiresAt) continue
       console.log(`[Main] Closing expired approval: ${key}`)
       this.pendingApprovals.delete(key)
+      try {
+        await this.closeExpiredApproval(state)
+      } catch (err) {
+        logCaughtError('error', 'approval_expiry_close_failed', err, {
+          taskId: state.taskId,
+          requestId: state.requestId,
+        })
+      }
     }
+  }
+
+  /** Shows the expiry on one expired approval's prompt. The entry is already removed. */
+  private async closeExpiredApproval(state: PendingApprovalState): Promise<void> {
+    if (state.closePrompt) await state.closePrompt()
   }
 
   /**
