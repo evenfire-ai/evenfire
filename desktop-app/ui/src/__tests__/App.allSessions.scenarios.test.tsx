@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { act, fireEvent, screen, waitFor, within } from '@testing-library/react'
-import { deferred } from '@hooks/domain/__tests__/__fixtures__/catalogFixtures'
+import { deferred, serverSessions } from '@hooks/domain/__tests__/__fixtures__/catalogFixtures'
 import type { SessionsListResult } from '../../../src/types'
 import {
   A,
@@ -771,6 +771,312 @@ describe('All sessions labels and agent filter', () => {
         tab: { agentFilter: null },
         rows: [`${A}/a-plan`, `${B}/b-plan`, `${A}/${X}`, `${A}/${Y}`, `${B}/${Z}`, `${A}/chat-a3`],
       }
+    )
+  })
+})
+
+describe('"View all" from New chat', () => {
+  beforeEach(() => {
+    setUpShellEnvironment(recorder)
+  })
+
+  afterEach(async () => {
+    await tearDownShellEnvironment()
+  })
+
+  /** Six chats of A, one more than the New chat preview shows, so it offers "View all". */
+  const CHATS_OF_A = [X, Y, 'chat-a3', 'chat-a4', 'chat-a5', 'chat-a6'].map(id => `${A}/${id}`)
+
+  async function bootWithSixChatsOfA() {
+    const bridge = installShellBridge()
+    serveAccessCatalog(bridge, [
+      { name: A, displayName: 'Alpha' },
+      { name: B, displayName: 'Beta' },
+    ])
+    addOlderChatsOfA()
+    addChats([{ agentRef: A, id: 'chat-a6', title: 'Chat A6', at: '2026-11-07T10:00:00.000Z' }])
+    await bootApp()
+    await waitFor(() => expect(screen.getAllByTestId('latest-session-row')).toHaveLength(5))
+    await settle()
+    return bridge
+  }
+
+  /** The New chat landing of the selected agent: its preview of latest sessions. */
+  function landingButtons() {
+    const card = document.querySelector<HTMLElement>('.agent-dedicated-sessions-card')
+    expect(card, formatTimeline(recorder, 'New chat landing')).toBeTruthy()
+    return within(card!)
+      .queryAllByRole('button')
+      .map(button => button.textContent)
+      .filter(text => ['View all', 'Show more', 'Show less', 'Load more'].includes(text ?? ''))
+  }
+
+  function clickViewAll() {
+    const index = recorder.timeline.length
+    mark('view-all')
+    fireEvent.click(screen.getByRole('button', { name: 'View all' }))
+    return index
+  }
+
+  async function newChat() {
+    mark('new-chat')
+    fireEvent.click(screen.getByTestId('nav-new-chat'))
+    await settle()
+  }
+
+  it('S-6: "View all" of A opens the list filtered to A, keeps the filter across a refresh, and reuses the single tab', async () => {
+    await bootWithSixChatsOfA()
+    await openChatFromSidebar(A, X)
+    await newChat()
+    expectState(
+      'New chat of A',
+      { activeTab: activeTab()?.chat, preview: tableRows(), footer: landingButtons() },
+      {
+        activeTab: { agentRef: A, chatId: null },
+        preview: CHATS_OF_A.slice(0, 5),
+        footer: ['View all'],
+      }
+    )
+    const newChatTabId = latest().activeTabId
+    const tabsBefore = latest().tabs
+
+    const clickIndex = clickViewAll()
+    await settle()
+    expectState(
+      'S-6 list of A',
+      {
+        navItem: latest().navItem,
+        sessionsTabs: sessionsTabs().map(tab => tab.sessions),
+        rows: tableRows(),
+        filter: agentSelect().value,
+        agentCell: tableRow(A, 'chat-a6')?.querySelector('.all-sessions-row__agent')?.textContent,
+        blankTabsCreated: blankTabsCreatedSince(recorder, clickIndex, tabsBefore),
+      },
+      {
+        navItem: 'sessions',
+        sessionsTabs: [{ agentFilter: A }],
+        rows: CHATS_OF_A,
+        filter: A,
+        agentCell: 'Alpha',
+        blankTabsCreated: [],
+      }
+    )
+    const sessionsTabId = latest().activeTabId
+
+    addChats([
+      { agentRef: A, id: 'chat-a-new', title: 'Chat A new', at: '2026-11-25T10:00:00.000Z' },
+      { agentRef: B, id: 'chat-b-new', title: 'Chat B new', at: '2026-11-24T10:00:00.000Z' },
+    ])
+    mark('refresh')
+    await act(async () => {
+      await recorder.vm!.handleEnsureTeamContext({ teamId: 'team-2' })
+    })
+    await settle()
+    expectState(
+      'S-6 after the refresh',
+      {
+        navItem: latest().navItem,
+        tab: activeTab()?.sessions,
+        rows: tableRows(),
+        filter: agentSelect().value,
+        // The refresh reached the source: the new chat of B is listed without the filter.
+        bInSidebar:
+          document.querySelector(`[data-agent-ref="${B}"][data-chat-id="chat-b-new"]`) !== null,
+      },
+      {
+        navItem: 'sessions',
+        tab: { agentFilter: A },
+        rows: [`${A}/chat-a-new`, ...CHATS_OF_A],
+        filter: A,
+        bInSidebar: true,
+      }
+    )
+
+    mark('filter-b')
+    fireEvent.change(agentSelect(), { target: { value: B } })
+    await settle()
+    mark('strip-new-chat')
+    clickStripTab(newChatTabId)
+    await settle()
+    expectState('back on New chat of A', activeTab()?.chat, { agentRef: A, chatId: null })
+
+    clickViewAll()
+    await settle()
+    expectState(
+      'S-6 second View all',
+      {
+        activeTabId: latest().activeTabId,
+        sessionsTabs: sessionsTabs().map(tab => tab.sessions),
+        rows: tableRows(),
+      },
+      {
+        activeTabId: sessionsTabId,
+        sessionsTabs: [{ agentFilter: A }],
+        rows: [`${A}/chat-a-new`, ...CHATS_OF_A],
+      }
+    )
+  })
+
+  it('C10: "View all" also appears when the server has more sessions of A than the five listed', async () => {
+    const bridge = installShellBridge()
+    addOlderChatsOfA()
+    const page = sessionsFor(A)
+    bridge.rpc.listSessions = vi.fn((agentRef: string) =>
+      Promise.resolve(
+        agentRef === A
+          ? serverSessions(
+              page.items.map(item => ({
+                agent: item.agent,
+                chatId: item.chatId,
+                title: item.title,
+                lastActivityAt: item.lastActivityAt,
+              })),
+              'cursor-2'
+            )
+          : sessionsFor(agentRef)
+      )
+    )
+    await bootApp()
+    await openChatFromSidebar(A, X)
+    await newChat()
+    expectState(
+      'New chat of A with a server tail',
+      { preview: tableRows(), footer: landingButtons() },
+      {
+        preview: [X, Y, 'chat-a3', 'chat-a4', 'chat-a5'].map(id => `${A}/${id}`),
+        footer: ['View all'],
+      }
+    )
+  })
+
+  it('C10: "View all" is absent with exactly five chats of A and no server tail, and present with six local ones', async () => {
+    installShellBridge()
+    addOlderChatsOfA()
+    await bootApp()
+    await openChatFromSidebar(A, X)
+    await newChat()
+    expectState(
+      'New chat of A with five chats',
+      { preview: tableRows(), footer: landingButtons() },
+      { preview: CHATS_OF_A.slice(0, 5), footer: [] }
+    )
+
+    addChats([{ agentRef: A, id: 'chat-a6', title: 'Chat A6', at: '2026-11-07T10:00:00.000Z' }])
+    mark('refresh')
+    await act(async () => {
+      await recorder.vm!.handleEnsureTeamContext({ teamId: 'team-2' })
+    })
+    await settle()
+    expectState(
+      'New chat of A with six local chats',
+      { activeTab: activeTab()?.chat, preview: tableRows(), footer: landingButtons() },
+      {
+        activeTab: { agentRef: A, chatId: null },
+        preview: CHATS_OF_A.slice(0, 5),
+        footer: ['View all'],
+      }
+    )
+  })
+
+  it('S-11 (E3): "View all" from New chat in the drawer over Files opens the list of A without drawer or blank', async () => {
+    await bootWithSixChatsOfA()
+    await openChatFromSidebar(A, X)
+    await openFilesWithDrawer()
+    const filesTabId = latest().activeTabId
+    await newChat()
+    expectState(
+      'New chat of A in the drawer',
+      { navItem: latest().navItem, drawer: drawerVisible(), footer: landingButtons() },
+      { navItem: 'files', drawer: true, footer: ['View all'] }
+    )
+    const tabsBefore = latest().tabs
+
+    const clickIndex = clickViewAll()
+    await settle()
+    expectState(
+      'S-11 E3 on the list',
+      {
+        navItem: latest().navItem,
+        tab: activeTab()?.sessions,
+        rows: tableRows(),
+        drawer: drawerVisible(),
+        blankTabsCreated: blankTabsCreatedSince(recorder, clickIndex, tabsBefore),
+      },
+      {
+        navItem: 'sessions',
+        tab: { agentFilter: A },
+        rows: CHATS_OF_A,
+        drawer: false,
+        blankTabsCreated: [],
+      }
+    )
+
+    mark('strip-files')
+    clickStripTab(filesTabId)
+    await settle()
+    expectState(
+      'S-11 E3 back on Files',
+      {
+        navItem: latest().navItem,
+        drawer: drawerVisible(),
+        blankTabsCreated: blankTabsCreatedSince(recorder, clickIndex, tabsBefore),
+      },
+      { navItem: 'files', drawer: false, blankTabsCreated: [] }
+    )
+  })
+
+  it('S-13: "View all" from the drawer over Files, a row, then Files → the chat opened full screen and Files shows no drawer or blank', async () => {
+    const bridge = await bootWithSixChatsOfA()
+    await openChatFromSidebar(A, X)
+    await openFilesWithDrawer()
+    const filesTabId = latest().activeTabId
+    await newChat()
+    expect(drawerVisible(), formatTimeline(recorder, 'New chat in the drawer')).toBe(true)
+    const tabsBefore = latest().tabs
+
+    const clickIndex = clickViewAll()
+    await settle()
+    expectState(
+      'list of A',
+      [latest().navItem, activeTab()?.sessions],
+      ['sessions', { agentFilter: A }]
+    )
+
+    const loads = transcriptMark(bridge)
+    mark('open-y-from-table')
+    fireEvent.click(within(tableRow(A, Y)!).getByRole('button', { name: 'Open Chat Y' }))
+    await settle()
+    expectState(
+      'S-13 Y full screen',
+      {
+        navItem: latest().navItem,
+        activeTab: activeTab()?.chat,
+        activeChatId: latest().activeChatId,
+        drawer: drawerVisible(),
+        yTranscriptLoaded: transcriptLoadsSince(bridge, loads).some(load =>
+          load.endsWith(`${A}/${Y}`)
+        ),
+      },
+      {
+        navItem: 'chat',
+        activeTab: { agentRef: A, chatId: Y },
+        activeChatId: Y,
+        drawer: false,
+        yTranscriptLoaded: true,
+      }
+    )
+
+    mark('strip-files')
+    clickStripTab(filesTabId)
+    await settle()
+    expectState(
+      'S-13 back on Files',
+      {
+        navItem: latest().navItem,
+        drawer: drawerVisible(),
+        blankTabsCreated: blankTabsCreatedSince(recorder, clickIndex, tabsBefore),
+      },
+      { navItem: 'files', drawer: false, blankTabsCreated: [] }
     )
   })
 })

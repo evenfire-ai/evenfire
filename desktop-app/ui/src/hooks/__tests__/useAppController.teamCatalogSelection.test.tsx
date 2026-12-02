@@ -71,6 +71,7 @@ function controllerComposerElement(
     handleOpenAgentWorkspace: noOp,
     handleSelectChatAgent: noOp,
     handleBackToAgents: noOp,
+    openSessionsSection: noOp,
   } as NavigationContextValue
   const actionValue = {
     clearComposerSendError: noOp,

@@ -3644,11 +3644,15 @@ export function App() {
       handleOpenAgentWorkspace: vm.handleOpenAgentWorkspace,
       handleSelectChatAgent: handleSelectChatAgentWithTabs,
       handleBackToAgents: vm.handleBackToAgents,
+      // The wrapper, not vm.openSessionsSection: entering the list must also drop
+      // the drawer intent and the app conversation origin.
+      openSessionsSection: handleOpenSessionsSection,
     }),
     [
       vm.handleBackToAgents,
       vm.handleNavSelect,
       vm.handleOpenAgentWorkspace,
+      handleOpenSessionsSection,
       handleSelectChatAgentWithTabs,
       vm.navItem,
       vm.selectedAgent,
