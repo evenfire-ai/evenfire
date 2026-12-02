@@ -38,14 +38,14 @@ const PROFILE_UI_PORT = 3001
 const LOOPBACK_PROFILE_UI = `http://127.0.0.1:${PROFILE_UI_PORT}`
 const PUBLISHED_LOG = 'Workflow outputs published to EvenDrive'
 
-function buildDeps(): RuntimeDependencies {
+function buildDeps(drives: string[] = ['main']): RuntimeDependencies {
   return {
     config: { workflowName: 'publish-recipe', wrcUrl: 'http://wrc.example', tokenProvider: {} },
     spec: {
       namespace: 'sandbox-recipes',
       name: 'publish-recipe',
       steps: [{ id: 'publish' }],
-      gfs: { publishTargets: [{ drive: 'main', target: PARENT_ID }] },
+      gfs: { publishTargets: drives.map(drive => ({ drive, target: PARENT_ID })) },
     },
     coordinator: {
       injectSignal: vi.fn(),
@@ -194,5 +194,91 @@ describe('coordinator log of the outputs it published', () => {
     expect(vi.mocked(emitLog).mock.calls.some(([, message]) => message === PUBLISHED_LOG)).toBe(
       false
     )
+  })
+
+  describe('when a later target fails after an earlier one was published', () => {
+    function stubFetch(responses: Response[]) {
+      const fetchFn = vi.fn(async () => {
+        const next = responses.shift()
+        if (!next) throw new Error('unexpected extra fetch')
+        return next
+      })
+      vi.stubGlobal('fetch', fetchFn)
+      return fetchFn
+    }
+
+    function publishedInfoOrder(): number {
+      const index = vi
+        .mocked(emitLog)
+        .mock.calls.findIndex(([level, message]) => level === 'info' && message === PUBLISHED_LOG)
+      expect(index).toBeGreaterThanOrEqual(0)
+      return vi.mocked(emitLog).mock.invocationCallOrder[index]!
+    }
+
+    function reportOrder(deps: RuntimeDependencies, phase: string): number {
+      const report = vi.mocked(deps.status.reportWorkflowStatus)
+      const index = report.mock.calls.findIndex(([reported]) => reported === phase)
+      expect(index).toBeGreaterThanOrEqual(0)
+      return report.mock.invocationCallOrder[index]!
+    }
+
+    it('logs the published file, with its webLink, before reporting the run failed', async () => {
+      vi.stubEnv(COORDINATOR_PROFILE_UI_ENV.baseUrl, 'https://profile.example.com')
+      const fetchFn = stubFetch([
+        new Response(JSON.stringify(ok(CREATED_VIEW)), { status: 201 }),
+        new Response('boom', { status: 500 }),
+      ])
+      const deps = buildDeps(['main', 'team'])
+
+      const result = await runWorkflowRuntime(deps)
+
+      expect(result).toMatchObject({ exitCode: 1, workflowPhase: 'failed' })
+      expect(result.failureReason).toBe('GFS output publish failed: HTTP 500 boom')
+      expect(fetchFn).toHaveBeenCalledTimes(2)
+      const infos = vi.mocked(emitLog).mock.calls.filter(([, message]) => message === PUBLISHED_LOG)
+      expect(infos).toHaveLength(1)
+      const [entry] = (infos[0]![2] as { outputs: Array<typeof PUBLISHED & { webLink?: string }> })
+        .outputs
+      expect(entry).toMatchObject(PUBLISHED)
+      expect(parseGfsResourceLink(entry!.webLink!)).toEqual({ uri: PUBLISHED.gfsUri })
+      expect(publishedInfoOrder()).toBeLessThan(reportOrder(deps, 'failed'))
+      expect(deps.status.reportWorkflowStatus).toHaveBeenCalledWith(
+        'failed',
+        expect.objectContaining({ failureReason: 'GFS output publish failed: HTTP 500 boom' })
+      )
+    })
+
+    it('logs the published file before reporting the run cancelled during a 429 wait', async () => {
+      const fetchFn = stubFetch([
+        new Response(JSON.stringify(ok(CREATED_VIEW)), { status: 201 }),
+        new Response('{}', {
+          status: 429,
+          headers: { 'retry-after': '1', 'x-gfs-ratelimit-scope': 'agent_writes' },
+        }),
+      ])
+      const deps = buildDeps(['main', 'team'])
+      // Not cancelled when the steps finish; cancelled by the 429 wait.
+      vi.mocked(deps.signals.hasSignal).mockReturnValueOnce(false).mockReturnValue(true)
+
+      const result = await runWorkflowRuntime(deps)
+
+      expect(result).toMatchObject({ exitCode: 1, workflowPhase: 'cancelled' })
+      expect(fetchFn).toHaveBeenCalledTimes(2)
+      const infos = vi.mocked(emitLog).mock.calls.filter(([, message]) => message === PUBLISHED_LOG)
+      expect(infos).toHaveLength(1)
+      expect((infos[0]![2] as { outputs: unknown[] }).outputs).toEqual([PUBLISHED])
+      expect(publishedInfoOrder()).toBeLessThan(reportOrder(deps, 'cancelled'))
+    })
+
+    it('logs nothing about published outputs when the first target already fails', async () => {
+      stubFetch([new Response('denied', { status: 403 })])
+
+      const result = await runWorkflowRuntime(buildDeps(['main', 'team']))
+
+      expect(result).toMatchObject({ exitCode: 1, workflowPhase: 'failed' })
+      expect(vi.mocked(emitLog).mock.calls.some(([, message]) => message === PUBLISHED_LOG)).toBe(
+        false
+      )
+    })
   })
 })

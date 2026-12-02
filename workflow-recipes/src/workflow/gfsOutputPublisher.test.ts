@@ -2,7 +2,11 @@ import { describe, expect, it, vi } from 'vitest'
 import { emitLog } from '@clerum/workflow-runtime-core'
 import { ok } from '../../../gfs-controller/src/api/envelope'
 import { type GfsResource, toView } from '../../../gfs-controller/src/api/read'
-import { GfsPublishCancelledError, publishWorkflowOutputsToGfs } from './gfsOutputPublisher'
+import {
+  GfsPublishCancelledError,
+  outputsPublishedBefore,
+  publishWorkflowOutputsToGfs,
+} from './gfsOutputPublisher'
 
 vi.mock('@clerum/workflow-runtime-core', async importOriginal => ({
   ...(await importOriginal<typeof import('@clerum/workflow-runtime-core')>()),
@@ -175,6 +179,76 @@ describe('publishWorkflowOutputsToGfs', () => {
         'GFS output published, but the response does not describe the file',
         { drive: 'team', status: 201 }
       )
+    })
+
+    describe('a later target that fails', () => {
+      async function failingPublish(responses: Response[], isCancelled = () => false) {
+        const fetchFn = vi.fn(async () => {
+          const next = responses.shift()
+          if (!next) throw new Error('unexpected extra fetch')
+          return next
+        })
+        const error = await publishWorkflowOutputsToGfs(
+          {
+            gfs: { publishTargets: ['main', 'team'].map(drive => ({ drive, target: PARENT_ID })) },
+          },
+          { workflowName: 'daily-report' },
+          { summarize: 'done' },
+          {
+            env,
+            fetchFn: fetchFn as unknown as typeof fetch,
+            readFileFn: vi.fn(async () => 'runtime-access') as never,
+            sleepFn: vi.fn(async () => {}),
+            isCancelled,
+          }
+        ).catch((err: unknown) => err)
+        expect(fetchFn).toHaveBeenCalledTimes(2)
+        return error
+      }
+
+      it('rethrows the same failure and keeps what the earlier target published', async () => {
+        const error = await failingPublish([
+          CREATED.response(),
+          new Response('boom', { status: 500 }),
+        ])
+
+        expect(error).toBeInstanceOf(Error)
+        expect(error).not.toBeInstanceOf(GfsPublishCancelledError)
+        expect((error as Error).message).toBe('GFS output publish failed: HTTP 500 boom')
+        expect(outputsPublishedBefore(error)).toEqual([CREATED.expected])
+      })
+
+      it('rethrows the same cancel and keeps what the earlier target published', async () => {
+        const denied = new Response('{}', {
+          status: 429,
+          headers: { 'retry-after': '1', 'x-gfs-ratelimit-scope': 'agent_writes' },
+        })
+
+        const error = await failingPublish([CREATED.response(), denied], () => true)
+
+        expect(error).toBeInstanceOf(GfsPublishCancelledError)
+        expect((error as Error).message).toBe(new GfsPublishCancelledError().message)
+        expect(outputsPublishedBefore(error)).toEqual([CREATED.expected])
+      })
+
+      it('keeps nothing when the first target already fails, and nothing for unrelated errors', async () => {
+        const fetchFn = vi.fn(async () => new Response('denied', { status: 403 }))
+        const error = await publishWorkflowOutputsToGfs(
+          { gfs: { publishTargets: [{ drive: 'main', target: PARENT_ID }] } },
+          { workflowName: 'daily-report' },
+          {},
+          {
+            env,
+            fetchFn: fetchFn as unknown as typeof fetch,
+            readFileFn: vi.fn(async () => 'runtime-access') as never,
+          }
+        ).catch((err: unknown) => err)
+
+        expect((error as Error).message).toMatch(/HTTP 403/)
+        expect(outputsPublishedBefore(error)).toEqual([])
+        expect(outputsPublishedBefore(new Error('unrelated'))).toEqual([])
+        expect(outputsPublishedBefore('not an error')).toEqual([])
+      })
     })
 
     it('returns no entries when the recipe declares no publish targets', async () => {
