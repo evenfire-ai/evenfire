@@ -422,6 +422,7 @@ describe('workflowApprovalMediumIdentityService', () => {
     ).resolves.toBe(true)
     // Lifecycle cleanup query targets user_notification_preferences.
     expect(String(mockedQuery.mock.calls[3]![0])).toContain('user_notification_preferences')
+    expect(String(mockedQuery.mock.calls[3]![0])).toContain('preferred_medium = NULL')
   })
 
   it('can list disabled medium accounts only when explicitly requested', async () => {

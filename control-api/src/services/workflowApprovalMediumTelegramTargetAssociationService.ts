@@ -331,12 +331,13 @@ export async function disableVerifiedMediumAccountWithTelegramAssociations(param
   )
   if ((disabled.rowCount ?? 0) === 0) return false
   // Lifecycle: if this account was the user's preferred delivery instance, clear
-  // it so routing degrades to the automatic default instead of silently blocking
-  // delivery under the strict policy. The FK's ON DELETE SET NULL only fires on a
-  // hard delete; this soft-disable path needs the explicit clear.
+  // both the preferred account and the preferred medium, so routing goes to the
+  // user's most recently verified active account until the user picks again. The
+  // FK's ON DELETE SET NULL only fires on a hard delete (and clears only the
+  // account); this soft-disable path needs the explicit clear.
   await pool.query(
     `UPDATE user_notification_preferences
-        SET preferred_account_id = NULL, updated_at = NOW()
+        SET preferred_account_id = NULL, preferred_medium = NULL, updated_at = NOW()
       WHERE user_id = $1 AND preferred_account_id = $2`,
     [params.userId, params.accountId]
   )
