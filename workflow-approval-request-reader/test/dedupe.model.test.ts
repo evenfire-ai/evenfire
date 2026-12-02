@@ -721,9 +721,11 @@ describe('provider event dedupe across channels, under any verification order', 
           controlApi.setSlackVerifyGate(null)
         }
       ),
-      { numRuns: 60 }
+      // 180 runs: at 60, about one file run in 20 drew no forwarded retry, and the
+      // forwarded-retry witness below failed.
+      { numRuns: 180 }
     )
-    expect(runs).toBeGreaterThanOrEqual(60)
+    expect(runs).toBeGreaterThanOrEqual(180)
     // Liveness witness: the property saw real hand-offs, not only ignored deliveries.
     expect(handoffsChecked).toBeGreaterThan(0)
     // Liveness witness: both kinds of signature check were compared with the model.
@@ -775,7 +777,10 @@ function modelRetryNum(retry: AckRetryHeader): number | null {
   return retry === 'absent' ? 0 : Number(retry)
 }
 
-/** The policy key of a hand-off: its event's tag and, for an Events API message, its retry number. */
+/**
+ * The policy key of a hand-off: its event's tag and, for an Events API message, its retry
+ * number.
+ */
 function modelPolicyKey(event: AckEvent, retryNum: number | null): string {
   return event.kind === 'message' ? `${event.tag}#${retryNum}` : `${event.tag}#none`
 }
@@ -812,12 +817,23 @@ const ACK_TARGET: FakeSlackTarget = {
   providerWorkspaceId: SLACK_TEAM_ID,
   replyOnlyWhenMentioned: true,
 }
+/**
+ * One target id per run, all for ACK_TARGET's channel: the reader keys its rate-limit
+ * bucket by target id, so each run starts with an empty bucket (K-3).
+ */
+const ACK_RUN_TARGETS: FakeSlackTarget[] = Array.from({ length: 1000 }, (_, run) => ({
+  ...ACK_TARGET,
+  targetId: `${ACK_TARGET.targetId}-run-${run}`,
+}))
+/** More than a run can spend: 12 deliveries and one probe per event. */
+const ACK_BUCKET_CAPACITY = 24
 
 let ackReaderBaseUrl = ''
+let ackTargetId = ''
 
 function postAck(payload: Record<string, unknown>, kind: AckKind, retry: AckRetryHeader): Pending {
   const form = kind === 'click'
-  return fetch(`${ackReaderBaseUrl}/webhooks/slack/${encodeURIComponent(ACK_TARGET.targetId)}`, {
+  return fetch(`${ackReaderBaseUrl}/webhooks/slack/${encodeURIComponent(ackTargetId)}`, {
     method: 'POST',
     headers: {
       'content-type': form ? 'application/x-www-form-urlencoded' : 'application/json',
@@ -871,7 +887,7 @@ describe('slack ack and marks', () => {
 
   beforeAll(async () => {
     const { createServer } = await import('../src/server.js')
-    controlApi = await startFakeControlApi({ slackTargets: [ACK_TARGET] })
+    controlApi = await startFakeControlApi({ slackTargets: ACK_RUN_TARGETS })
     channelReader = await startFakeChannelReader()
     reader = createServer({
       port: 0,
@@ -882,7 +898,7 @@ describe('slack ack and marks', () => {
       mcpHostTimeoutMs: 5000,
       mcpHostMessageTimeoutMs: 120_000,
       rateLimitWindowMs: 60_000,
-      rateLimitMaxRequests: 1_000_000,
+      rateLimitMaxRequests: ACK_BUCKET_CAPACITY,
       controlApiBaseUrl: controlApi.baseUrl,
       controlApiToken: 'control-api-test-token',
       controlApiTimeoutMs: 10_000,
@@ -968,7 +984,35 @@ describe('slack ack and marks', () => {
     return false
   }
 
+  /**
+   * K-3: spends the rest of the run's bucket with fresh messages, each handed off at once,
+   * and returns how many requests the bucket had counted before.
+   */
+  async function bucketCount(): Promise<number> {
+    for (let accepted = 0; accepted <= ACK_BUCKET_CAPACITY; accepted += 1) {
+      eventSequence += 1
+      const answer = await postAck(
+        slackHumanEvent({
+          eventType: 'message',
+          text: `${mention(BOT_A_USER_ID)} model drain${eventSequence}`,
+          ts: `${1950000000 + eventSequence}.000400`,
+        }),
+        'message',
+        'absent'
+      )
+      if (answer.status === 429) {
+        expect(answer.body).toEqual({ error: 'rate_limited' })
+        return ACK_BUCKET_CAPACITY - accepted
+      }
+      expect(answer).toEqual({ status: 200, body: { ok: true } })
+    }
+    throw new Error(`the bucket of ${ackTargetId} never refused a request`)
+  }
+
   it('answers each Slack delivery from its handoff and keeps acknowledged entries', async () => {
+    let runs = 0
+    let bucketChecks = 0
+    let bucketChecksWithRetry = 0
     let transientAnswers = 0
     let retryHandoffs = 0
     let ownerKeptChecks = 0
@@ -990,6 +1034,10 @@ describe('slack ack and marks', () => {
           scheduler: fc.scheduler(),
         }),
         async ({ kinds, policy, commands, scheduler }) => {
+          const runTarget = ACK_RUN_TARGETS[runs]
+          if (!runTarget) throw new Error(`no target id left for run ${runs}`)
+          runs += 1
+          ackTargetId = runTarget.targetId
           controlApi.slackVerifyCalls.length = 0
           controlApi.slackVerifyRequests.length = 0
           channelReader.handoffs.length = 0
@@ -1105,6 +1153,15 @@ describe('slack ack and marks', () => {
               ownerKeptChecks += 1
             }
           }
+
+          // K-3: the run's bucket counted each request the reader handed off, a forwarded
+          // retry once, and none of the others (ignored, twin, malformed header).
+          const handedOff = channelReader.handoffs.length
+          expect(await bucketCount()).toBe(handedOff)
+          bucketChecks += 1
+          if (handoffs.some(handoff => Number(handoff.body.slackRetryNum) >= 1)) {
+            bucketChecksWithRetry += 1
+          }
         }
       ),
       { numRuns: 80 }
@@ -1117,5 +1174,8 @@ describe('slack ack and marks', () => {
     expect(ownerKeptChecks).toBeGreaterThan(0)
     expect(probesIgnored).toBeGreaterThan(0)
     expect(probesHandedOff).toBeGreaterThan(0)
+    // K-3 witnesses: every run checked its bucket, some with a retry handed off.
+    expect(bucketChecks).toBe(runs)
+    expect(bucketChecksWithRetry).toBeGreaterThan(0)
   }, 120_000)
 })
