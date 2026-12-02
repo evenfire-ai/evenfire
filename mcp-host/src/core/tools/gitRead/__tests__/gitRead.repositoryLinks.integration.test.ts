@@ -132,6 +132,31 @@ describe('git_read repository links (P2–P4)', () => {
     expect(await verdict(repo)).toBe('ok')
   })
 
+  it('a link from git state to a workspace file is refused; hooks may link into the workspace (N05)', async () => {
+    const repo = freshRepo()
+    const notes = path.join(fx.root, `notes${counter}.txt`)
+    fs.writeFileSync(notes, 'FIRST-FIXTURE-LINE\nSECOND-FIXTURE-LINE\n')
+    fs.mkdirSync(path.join(repo, '.git', 'rebase-merge'))
+    fs.symlinkSync(notes, path.join(repo, '.git', 'rebase-merge', 'head-name'))
+    // Control: status prints the linked file as the branch being rebased.
+    expect(controlGit(fx.root, repo, 'status').out).toContain('SECOND-FIXTURE-LINE')
+    expect(await verdict(repo)).toBe('repository_link')
+    // The same through a linked directory.
+    const dirRepo = freshRepo()
+    const stateDir = path.join(fx.root, `state${counter}`)
+    fs.mkdirSync(stateDir)
+    fs.copyFileSync(notes, path.join(stateDir, 'head-name'))
+    fs.symlinkSync(stateDir, path.join(dirRepo, '.git', 'rebase-merge'))
+    expect(controlGit(fx.root, dirRepo, 'status').out).toContain('SECOND-FIXTURE-LINE')
+    expect(await verdict(dirRepo)).toBe('repository_link')
+    // git_read never runs hooks: a hooks directory linked into the worktree runs.
+    const hooksRepo = freshRepo()
+    fs.mkdirSync(path.join(hooksRepo, 'githooks'))
+    fs.rmSync(path.join(hooksRepo, '.git', 'hooks'), { recursive: true, force: true })
+    fs.symlinkSync(path.join(hooksRepo, 'githooks'), path.join(hooksRepo, '.git', 'hooks'))
+    expect(await verdict(hooksRepo)).toBe('ok')
+  })
+
   it('a link into protected state is refused', async () => {
     const repo = freshRepo()
     const state = path.join(fx.root, '.clerum-state')

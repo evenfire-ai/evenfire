@@ -32,6 +32,7 @@ export type GitReadRefusalCategory =
   | 'worktree_link'
   | 'index_path_unsafe'
   | 'notes_history'
+  | 'repository_link'
 
 export class GitReadRefusal extends Error {
   constructor(readonly category: GitReadRefusalCategory) {
@@ -344,10 +345,15 @@ export function checkAlternates(
 
 /**
  * P4: walks the git dir, the common dir and every object store with `lstat`.
- * Every symlink must resolve inside the root and not into protected state; a
- * link to a directory is walked by its realpath. A file outside an object
- * store (`objects/`) with more than one hard link is refused: its other names
- * are not visible. One seen-set ends cycles; one budget bounds the whole walk.
+ * Every symlink must resolve inside the root and not into protected state,
+ * and then inside one of the walked directories (`repository_link`): git
+ * prints some state files (`status` prints `rebase-merge/head-name`), so a
+ * link to a workspace file would return it with no `file_read` rule applied.
+ * `hooks` is the exception: git_read never runs hooks, so a hooks link is
+ * only confined and not walked. A link to a directory is walked by its
+ * realpath. A file outside an object store (`objects/`) with more than one
+ * hard link is refused: its other names are not visible. One seen-set ends
+ * cycles; one budget bounds the whole walk.
  *
  * The walk is asynchronous, one directory read at a time, so a large
  * repository does not block the event loop that serves every other
@@ -363,6 +369,11 @@ export async function walkRepositoryLinks(
   const deadline = options.deadline ?? Number.POSITIVE_INFINITY
   const seen = new Set<string>()
   let entries = 0
+  const roots = dirs.map(kernelPath)
+  const hookDirs = roots
+    .filter(root => !objectStores.includes(root))
+    .map(root => path.join(root, 'hooks'))
+  const underHooks = (file: string): boolean => hookDirs.some(dir => isInside(file, dir))
   // Files inside an object store may be hard links (`git clone --local`
   // links objects, packs and objects/info); git reads them as store data.
   const inStore = (real: string): boolean => objectStores.some(store => isInside(real, store))
@@ -385,9 +396,14 @@ export async function walkRepositoryLinks(
           throw new GitReadRefusal('directory_outside_workspace')
         }
         confine(target, realRoot)
+        if (underHooks(child)) continue
         if ((await fs.promises.stat(target)).isDirectory()) await walk(target)
         else if (await linkedElsewhere(target)) {
           throw new GitReadRefusal('directory_outside_workspace')
+        }
+        // After the checks above, so an outside link anywhere keeps its answer.
+        if (!roots.some(root => isInside(target, root))) {
+          throw new GitReadRefusal('repository_link')
         }
       } else if (dirent.isDirectory()) {
         await walk(child)

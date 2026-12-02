@@ -48,6 +48,8 @@ export const GIT_READ_REFUSALS: Readonly<Record<GitReadRefusalCategory, string>>
   notes_history: 'That revision is in git notes history, which git_read does not read.',
   index_path_unsafe:
     "This repository's index names a path outside the worktree, or one that is not UTF-8, so git_read does not read the worktree. Name a revision (for example HEAD) to read committed content.",
+  repository_link:
+    "A file or directory in this repository's .git links to a place outside the repository's git directories, so git_read does not read it. Run git with shell_exec instead; the user may be asked to approve it.",
   worktree_link:
     "A directory in this repository's worktree is a link, so git_read does not search the worktree. Name a revision (for example HEAD) to search committed content.",
 }
