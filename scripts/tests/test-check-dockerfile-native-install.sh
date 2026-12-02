@@ -152,6 +152,55 @@ COPY --from=builder /app/dist ./dist
 EOF
 fails_naming "a builder that sets --ignore-scripts=false" "add --ignore-scripts" "$WORK/ignore-false.Dockerfile"
 
+# npm 11 turns --ignore-scripts off only for `false` and --no-ignore-scripts;
+# any other value, and a flag the shell unquotes, skips install scripts.
+cat >"$WORK/ships-ignore-one.Dockerfile" <<'EOF'
+FROM node:24-alpine AS builder
+RUN apk add --no-cache python3 make g++
+ENV npm_package_config_node_gyp_nodedir=/usr/local
+RUN npm ci --ignore-scripts=1
+FROM node:24-alpine
+COPY --from=builder /app/node_modules ./node_modules
+EOF
+fails_naming "a shipping builder that sets --ignore-scripts=1" "native modules are never built" "$WORK/ships-ignore-one.Dockerfile"
+
+cat >"$WORK/ships-ignore-quoted.Dockerfile" <<'EOF'
+FROM node:24-alpine AS builder
+RUN apk add --no-cache python3 make g++
+ENV npm_package_config_node_gyp_nodedir=/usr/local
+RUN npm ci "--ignore-scripts"
+FROM node:24-alpine
+COPY --from=builder /app/node_modules ./node_modules
+EOF
+fails_naming "a shipping builder with a quoted --ignore-scripts" "native modules are never built" "$WORK/ships-ignore-quoted.Dockerfile"
+
+cat >"$WORK/skips-ignore-one.Dockerfile" <<'EOF'
+FROM node:24-alpine AS builder
+RUN npm ci --ignore-scripts=1
+RUN npm run build
+FROM node:24-slim
+COPY --from=builder /app/dist ./dist
+EOF
+passes "a builder that skips install scripts with --ignore-scripts=1" "$WORK/skips-ignore-one.Dockerfile"
+
+cat >"$WORK/ignore-quoted-false.Dockerfile" <<'EOF'
+FROM node:24-alpine AS builder
+RUN npm ci "--ignore-scripts=false"
+RUN npm run build
+FROM node:24-slim
+COPY --from=builder /app/dist ./dist
+EOF
+fails_naming "a builder that sets a quoted --ignore-scripts=false" "add --ignore-scripts" "$WORK/ignore-quoted-false.Dockerfile"
+
+cat >"$WORK/no-ignore.Dockerfile" <<'EOF'
+FROM node:24-alpine AS builder
+RUN npm ci --no-ignore-scripts
+RUN npm run build
+FROM node:24-slim
+COPY --from=builder /app/dist ./dist
+EOF
+fails_naming "a builder that sets --no-ignore-scripts" "add --ignore-scripts" "$WORK/no-ignore.Dockerfile"
+
 cat >"$WORK/no-builder.Dockerfile" <<'EOF'
 FROM node:24-slim
 RUN npm ci --omit=dev

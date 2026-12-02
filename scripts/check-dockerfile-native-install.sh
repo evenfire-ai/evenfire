@@ -70,11 +70,13 @@ for dockerfile in ${dockerfiles[@]+"${dockerfiles[@]}"}; do
       return out
     }
 
-    # 1 when `cmd` passes --ignore-scripts as a flag that is on. A substring
-    # match would count --ignore-scripts=false as skipping scripts.
+    # 1 when `cmd` passes --ignore-scripts in a form that turns it on. npm 11
+    # turns it off only for the value `false` (`=false` or ` false`, quoted or
+    # not) and for --no-ignore-scripts, which has no `--ignore-scripts` in it.
+    # Any other value counts as on: `=1`, `=yes`, `=TRUE`, even `=0`.
     function skips_scripts(cmd) {
-      if (cmd ~ /--ignore-scripts(=|[ \t]+)false([ \t;&|)]|$)/) return 0
-      return cmd ~ /(^|[ \t])--ignore-scripts(=true)?([ \t;&|)]|$)/
+      if (cmd ~ ignore_off) return 0
+      return index(cmd, "--ignore-scripts") > 0
     }
 
     function instruction(cmd, at,   kw, from) {
@@ -118,6 +120,8 @@ for dockerfile in ${dockerfiles[@]+"${dockerfiles[@]}"}; do
       value = "(\"[^\"]|" q "[^" q "]|[^ \t\"" q "])"
       nodedir_env = "npm_package_config_node_gyp_nodedir(=|[ \t]+)" value
       nodedir_inline = "npm_package_config_node_gyp_nodedir=" value
+      quote = "[\"" q "]?"
+      ignore_off = "--ignore-scripts" quote "(=|[ \t]+)" quote "false" quote "([ \t;&|)]|$)"
     }
 
     {
