@@ -1276,8 +1276,9 @@ jobs:
           scripts/e2e/e2e-stateless-suspend-wake.test.mjs
           deploy/scripts/host-layout-merge.test.mjs
 
-      # make test-service-matrix fails when Makefile TEST_SERVICES and the
-      # `test` job's service matrix above drift apart.
+      # make test-service-matrix fails when Makefile TEST_SERVICES drifts from
+      # the `test` job's service matrix plus the sharded services' gate and
+      # shard jobs.
       - name: Test local measurement gate and test-service parity
         run: |
           node scripts/tests/run-node-test-files.mjs \
