@@ -2953,8 +2953,7 @@ export class ChannelReader {
           // must not re-show the prompt (R855).
           pending.recordApprovalDecision?.()
           this.pendingApprovals.delete(approvalKey)
-          await pending.updateStatusAfterDecision?.('Denied. The tool will not be executed.')
-          await this.sendReply(msg, 'Denied. The tool will not be executed.')
+          await this.acknowledgeDecision(msg, pending, 'Denied. The tool will not be executed.')
         } else {
           await this.sendReply(msg, `Failed to send denial: ${result.error ?? 'unknown error'}`)
         }
@@ -2996,11 +2995,26 @@ export class ChannelReader {
         alwaysApprove && pending.alwaysApproveAllowed !== false
           ? 'Approved (always for this tool). Processing...'
           : 'Approved. Processing...'
-      await pending.updateStatusAfterDecision?.(acknowledgement)
-      await this.sendReply(msg, acknowledgement)
+      await this.acknowledgeDecision(msg, pending, acknowledgement)
     } finally {
       pending.decisionsInFlight -= 1
     }
+  }
+
+  /**
+   * Acknowledges an accepted decision once: a run entry edits its status
+   * message (a failed edit is logged there), a sync-site entry gets a reply.
+   */
+  private async acknowledgeDecision(
+    msg: Message,
+    pending: PendingApprovalState,
+    text: string
+  ): Promise<void> {
+    if (pending.updateStatusAfterDecision) {
+      await pending.updateStatusAfterDecision(text)
+      return
+    }
+    await this.sendReply(msg, text)
   }
 
   /**

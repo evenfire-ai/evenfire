@@ -102,7 +102,7 @@ function makeChannel(): CommunicationChannelCRD {
 }
 
 describe('async progress flow — SSE-driven approval', () => {
-  it('routes /approve to mcp-host, sends "Approved." reply, and delivers final response via SSE terminal', async () => {
+  it('routes /approve to mcp-host, shows "Approved." on the status message, and delivers final response via SSE terminal', async () => {
     streamCalls.length = 0
     const editedContents: string[] = []
     const sentReplies: Array<{ channelId: string; content: string }> = []
@@ -205,7 +205,7 @@ describe('async progress flow — SSE-driven approval', () => {
     expect(editMessage).toHaveBeenCalledTimes(editCountAfterApprovalPrompt)
 
     // 2. User replies /approve. handleApprovalCommand sends the approval HTTP,
-    //    sends the "Approved." reply, and RETURNS — no inline polling.
+    //    edits the status message to "Approved.", and RETURNS — no inline polling.
     await reader.handleMessages([makeMessage('/approve', 'msg-approve')])
 
     expect(rpcClient.sendApproval).toHaveBeenCalledWith(
@@ -215,7 +215,9 @@ describe('async progress flow — SSE-driven approval', () => {
       'telegram',
       'tg-chat-1'
     )
-    expect(sentReplies.map(r => r.content)).toContain('Approved. Processing...')
+    // One acknowledgement, on the run's status message (X9).
+    expect(editMessage.mock.calls.map(call => call[2])).toContain('Approved. Processing...')
+    expect(sentReplies.map(r => r.content)).not.toContain('Approved. Processing...')
     expect(stream.closed).toBe(false)
 
     // 3. SSE eventually fires terminal: completed. channel-reader fetches the final
@@ -306,7 +308,8 @@ describe('async progress flow — SSE-driven approval', () => {
     await vi.advanceTimersByTimeAsync(20)
 
     await reader.handleMessages([makeMessage('/approve', 'msg-approve-fallback')])
-    expect(sentReplies.map(r => r.content)).toContain('Approved. Processing...')
+    expect(editedContents).toContain('Approved. Processing...')
+    expect(sentReplies.map(r => r.content)).not.toContain('Approved. Processing...')
 
     const attachment: import('../src/types').Attachment = {
       id: 'artifact-1',
@@ -471,10 +474,10 @@ describe('async progress flow — SSE-driven approval', () => {
       'telegram',
       'tg-chat-1'
     )
-    expect(sentReplies.map(reply => reply.content)).toContain('Approved. Processing...')
-    expect(sentReplies.map(reply => reply.content)).not.toContain(
-      'Approved (always for this tool). Processing...'
-    )
+    const edited = editMessage.mock.calls.map(call => call[2])
+    expect(edited).toContain('Approved. Processing...')
+    expect(edited).not.toContain('Approved (always for this tool). Processing...')
+    expect(sentReplies.map(reply => reply.content)).not.toContain('Approved. Processing...')
   })
 
   it('omits Slack Always approve when the Host cannot store a grant', async () => {
@@ -882,7 +885,7 @@ describe('async progress flow — SSE-driven approval', () => {
     })
     await vi.advanceTimersByTimeAsync(20)
     await reader.handleMessages([makeMessage('/approve', 'msg-poll-approve-1')])
-    expect(sentReplies).toContain('Approved. Processing...')
+    expect(editMessage.mock.calls.map(call => call[2])).toContain('Approved. Processing...')
 
     // SSE stays silent; the polling fallback finds a second, exact-invocation card.
     rpcClient.getTaskResult.mockResolvedValue({
@@ -914,9 +917,12 @@ describe('async progress flow — SSE-driven approval', () => {
       'telegram',
       'tg-chat-1'
     )
-    // One plain acknowledgement per approval: the second card was answered too.
-    expect(sentReplies.filter(reply => reply === 'Approved. Processing...')).toHaveLength(2)
-    expect(sentReplies).not.toContain('Approved (always for this tool). Processing...')
+    // One plain acknowledgement per approval, on the status message: the second
+    // card was answered too, and no reply repeats it (X9).
+    const acknowledgements = editMessage.mock.calls.map(call => call[2])
+    expect(acknowledgements.filter(text => text === 'Approved. Processing...')).toHaveLength(2)
+    expect(acknowledgements).not.toContain('Approved (always for this tool). Processing...')
+    expect(sentReplies).not.toContain('Approved. Processing...')
 
     streamCalls[0].fireTerminal({ taskId: 'task-poll-reask-1', status: 'cancelled' })
   }
@@ -984,7 +990,10 @@ describe('async progress flow — SSE-driven approval', () => {
       'telegram',
       'tg-chat-1'
     )
-    expect(sentReplies).toContain('Approved (always for this tool). Processing...')
+    expect(vi.mocked(adapter.editMessage).mock.calls.map(call => call[2])).toContain(
+      'Approved (always for this tool). Processing...'
+    )
+    expect(sentReplies).not.toContain('Approved (always for this tool). Processing...')
     streamCalls[0].fireTerminal({ taskId: 'task-always-1', status: 'cancelled' })
   })
 
@@ -1324,7 +1333,7 @@ describe('async progress flow — SSE-driven approval', () => {
     expect(editedContents).toHaveLength(2)
   })
 
-  it('routes /deny and sends "Denied." reply', async () => {
+  it('routes /deny and shows "Denied." on the status message', async () => {
     streamCalls.length = 0
     const editedContents: string[] = []
     const sentReplies: Array<{ channelId: string; content: string }> = []
@@ -1393,6 +1402,7 @@ describe('async progress flow — SSE-driven approval', () => {
       'telegram',
       'tg-chat-1'
     )
-    expect(sentReplies.map(r => r.content)).toContain('Denied. The tool will not be executed.')
+    expect(editedContents).toContain('Denied. The tool will not be executed.')
+    expect(sentReplies.map(r => r.content)).not.toContain('Denied. The tool will not be executed.')
   })
 })
