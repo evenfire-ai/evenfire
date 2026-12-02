@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import express from 'express'
+import http from 'node:http'
 import request from 'supertest'
 import { createApp } from '../src/app.js'
 import * as controlApiClient from '../src/controlApiClient.js'
@@ -226,30 +227,52 @@ describe('External REST OIDC member sign-in', () => {
     expect(malformed.status).toBe(503)
   })
 
-  it('rotating X-Forwarded-For values still hit the per-socket ceiling (6000)', async () => {
+  // 6001 round trips. The timeout stays well under the limiter's 60 s window, so the
+  // whole run counts against one window.
+  it('rotating X-Forwarded-For values still hit the per-socket ceiling (6000)', async ({
+    onTestFinished,
+  }) => {
     controlApi.mockResolvedValue({
       data: { redirectUri: CONFIG_URI, memberAuthenticationActivated: false },
       status: 200,
     } as never)
     const ceiling = OIDC_PER_SOCKET_LIMIT
-    const server = express()
-    server.set('trust proxy', 1)
-    server.use('/api/v1', createOidcProfileFlowRouter())
+    const app = express()
+    app.set('trust proxy', 1)
+    app.use('/api/v1', createOidcProfileFlowRouter())
+    // One listener and one keep-alive connection for every request. Passing the app to
+    // request() would open a new listener and socket per request, which does not fit the
+    // timeout on a loaded machine and leaves thousands of sockets in TIME_WAIT. The
+    // per-socket limiter keys on the peer address (socketKey in oidcProfileFlow.ts), so
+    // every request still lands on the same key.
+    const server = http.createServer(app)
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+    const agent = new http.Agent({ keepAlive: true, maxSockets: 1 })
+    // When the test ends, timed out or not, stop the loop and close the connection, so
+    // no request from this test can reach the next one's mocks.
+    let finished = false
+    onTestFinished(async () => {
+      finished = true
+      agent.destroy()
+      await new Promise<void>(resolve => server.close(() => resolve()))
+    })
     const send = (i: number) =>
       request(server)
         .get('/api/v1/oidc/profile-flow/configuration')
+        .agent(agent)
         .set(
           'X-Forwarded-For',
           `198.${51 + Math.floor(i / 62500)}.${Math.floor(i / 250) % 250}.${(i % 250) + 1}`
         )
     for (let i = 0; i < ceiling; i++) {
+      if (finished) return
       const ok = await send(i)
       if (ok.status !== 200) throw new Error(`request ${i} unexpectedly ${ok.status}`)
     }
     const limited = await send(ceiling)
     expect(limited.status).toBe(429)
     expect(controlApi).toHaveBeenCalledTimes(ceiling)
-  })
+  }, 30_000)
 
   it('the control-api call carries the browser IP that Profile UI forwarded', async () => {
     controlApi.mockImplementation(realControlApiRequest)
