@@ -187,7 +187,10 @@ declare global {
         >
         download: (
           uri: string,
-          options?: { maxBytes?: number; signal?: AbortSignal }
+          options?: {
+            maxBytes?: number
+            subscribeAbort?: (onAbort: () => void) => (() => void) | null
+          }
         ) => Promise<{
           resource: {
             drive: string
@@ -253,7 +256,7 @@ declare global {
           resourceId: string,
           drive?: string,
           cursor?: string,
-          options?: { signal?: AbortSignal }
+          options?: { subscribeAbort?: (onAbort: () => void) => (() => void) | null }
         ) => Promise<{
           items: Array<{
             resourceId: string
@@ -291,7 +294,10 @@ declare global {
             jobId: string,
             name: string,
             uri: string,
-            options?: { maxBytes?: number; signal?: AbortSignal }
+            options?: {
+              maxBytes?: number
+              subscribeAbort?: (onAbort: () => void) => (() => void) | null
+            }
           ) => Promise<{ name: string; bytes: number }>
           finish: (
             jobId: string,
