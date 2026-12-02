@@ -9,6 +9,8 @@ export interface SuspendedEventData {
   displayName: string
   reason?: string
   shellCard?: ShellCardDescriptor
+  /** When the Host ends this approval, in epoch milliseconds. Absent from an older Host. */
+  expiresAt?: number
 }
 
 export interface TerminalEventData {

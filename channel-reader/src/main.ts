@@ -91,6 +91,12 @@ interface PendingApprovalState {
   channelId: string
   originalMessage: Message
   createdAt: Date
+  /**
+   * When the Host ends this approval, in epoch milliseconds, from the payload
+   * that carried the request id. Null when the payload had none (older Host):
+   * the entry is then never swept.
+   */
+  expiresAt: number | null
   actionToken: string
   /**
    * False when the Host card cannot store a lasting grant. Absent means the
@@ -104,6 +110,29 @@ interface PendingApprovalState {
    */
   recordApprovalDecision?: () => void
   updateStatusAfterDecision?: (content: string) => Promise<void>
+}
+
+/**
+ * The Host expiry of one approval payload. A payload without one comes from an
+ * older Host: the entry keeps `null` and is never swept, and the gap is logged.
+ */
+function approvalExpiry(approval: {
+  taskId: string
+  requestId: string
+  expiresAt?: number
+}): number | null {
+  if (typeof approval.expiresAt === 'number' && Number.isFinite(approval.expiresAt)) {
+    return approval.expiresAt
+  }
+  console.error(
+    JSON.stringify({
+      level: 'error',
+      msg: 'approval_expiry_missing',
+      taskId: approval.taskId,
+      requestId: approval.requestId,
+    })
+  )
+  return null
 }
 
 interface ProcessedProviderEvent {
@@ -1742,6 +1771,7 @@ export class ChannelReader {
               channelId: msg.channelId,
               originalMessage: msg,
               createdAt: new Date(),
+              expiresAt: approvalExpiry(response.approval),
               actionToken,
               ...lastingGrantState(response.approval),
             })
@@ -1780,6 +1810,7 @@ export class ChannelReader {
             channelId: msg.channelId,
             originalMessage: msg,
             createdAt: new Date(),
+            expiresAt: approvalExpiry(response.approval),
             actionToken,
             ...lastingGrantState(response.approval),
           })
@@ -2044,6 +2075,7 @@ export class ChannelReader {
           channelId: msg.channelId,
           originalMessage: msg,
           createdAt: new Date(),
+          expiresAt: approvalExpiry(response.approval),
           actionToken,
           ...lastingGrantState(response.approval),
         })
@@ -2275,6 +2307,8 @@ export class ChannelReader {
         alwaysApproveAllowed?: false
         shellCard?: ShellCardDescriptor
         notificationRendered: boolean
+        /** The Host expiry carried with `requestId`; undefined from an older Host. */
+        expiresAt: number | undefined
         /** `approvalDecisionEpoch` as captured before the read being rendered was issued. */
         readEpoch: number
         /** The order the read being rendered took when it was issued. */
@@ -2315,6 +2349,11 @@ export class ChannelReader {
           channelId: msg.channelId,
           originalMessage: msg,
           createdAt: new Date(),
+          expiresAt: approvalExpiry({
+            taskId,
+            requestId: params.requestId,
+            expiresAt: params.expiresAt,
+          }),
           actionToken,
           ...lastingGrantState(params),
           recordApprovalDecision,
@@ -2382,6 +2421,7 @@ export class ChannelReader {
               notificationRendered: Boolean(result.approval.notification),
               shellCard: readShellCard(result.approval.shellCard),
               ...lastingGrantState(result.approval),
+              expiresAt: result.approval.expiresAt,
               readEpoch,
               readOrder,
             })
@@ -2663,6 +2703,7 @@ export class ChannelReader {
             notificationRendered,
             shellCard,
             ...grantState,
+            expiresAt: suspended.expiresAt,
             readEpoch,
             readOrder,
           })
