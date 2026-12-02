@@ -19,6 +19,10 @@ import {
   LAST_DEV_MIGRATION_VERSION,
   applyPendingPr1Migrations,
 } from './migrations/migrationRunner.js'
+import {
+  NOTIFICATION_CHANNEL_FALLBACK_DEFAULT_OFF_MIGRATION,
+  applyNotificationChannelFallbackDefaultOff,
+} from './migrations/notificationChannelFallbackDefaultOff.js'
 import { rootLogger } from './observability/logger.js'
 import {
   OIDC_DESKTOP_SIGN_IN_MIGRATION,
@@ -6802,6 +6806,10 @@ export const CONTROL_API_MIGRATIONS: DbMigration[] = [
     version: OIDC_DESKTOP_SIGN_IN_MIGRATION,
     apply: applyOidcDesktopSignInSchema,
     lockRetries: 2,
+  },
+  {
+    version: NOTIFICATION_CHANNEL_FALLBACK_DEFAULT_OFF_MIGRATION,
+    apply: applyNotificationChannelFallbackDefaultOff,
   },
 ]
 
