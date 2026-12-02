@@ -10,7 +10,7 @@
 // CI runner's /home/runner/work/evenfire/evenfire/desktop-app. It is only
 // stripped from the report paths. --out defaults to this script's
 // ../testSupport/shard-timings.json.
-import { readFileSync, writeFileSync } from 'node:fs'
+import { readFileSync, realpathSync, writeFileSync } from 'node:fs'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
 const DEFAULT_OUT = fileURLToPath(new URL('../testSupport/shard-timings.json', import.meta.url))
@@ -77,6 +77,9 @@ function main(args) {
   }
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+// Node resolves symlinks in import.meta.url but not in argv[1]. Comparing with
+// the real path of argv[1] keeps a symlinked invocation from silently doing
+// nothing and exiting 0.
+if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href) {
   main(process.argv.slice(2))
 }

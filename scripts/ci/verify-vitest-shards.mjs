@@ -12,7 +12,14 @@
 //   node scripts/ci/verify-vitest-shards.mjs needs '<json>'
 //   node scripts/ci/verify-vitest-shards.mjs reports --service <s> --root <dir> \
 //     --dir <artifacts dir> --combined <out.json>
-import { existsSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs'
+import {
+  existsSync,
+  readFileSync,
+  readdirSync,
+  realpathSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
@@ -200,7 +207,10 @@ function runReports(args) {
   )
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+// Node resolves symlinks in import.meta.url but not in argv[1]. Comparing with
+// the real path of argv[1] keeps a symlinked invocation from silently doing
+// nothing and exiting 0.
+if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href) {
   const [mode, ...args] = process.argv.slice(2)
   if (mode === 'needs') {
     let needs

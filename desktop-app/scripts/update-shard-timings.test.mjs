@@ -6,8 +6,8 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
-  realpathSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -100,9 +100,7 @@ const EXPECTED_TEXT = `${JSON.stringify({ source: 'from test', files: { 'a.test.
 // The reports name files under the CI runner's checkout, which does not exist
 // where the refresh runs: --root only strips that prefix and is never written.
 function withRunnerReport(run) {
-  // realpath: the script's main-module check compares import.meta.url, which
-  // node resolves through symlinks such as macOS /var -> /private/var.
-  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'shard-timings-')))
+  const dir = mkdtempSync(join(tmpdir(), 'shard-timings-'))
   try {
     const runnerRoot = join(dir, 'runner', 'desktop-app')
     const reportPath = join(dir, 'report.json')
@@ -153,5 +151,23 @@ test('without --out the CLI writes testSupport/shard-timings.json beside its scr
       EXPECTED_TEXT
     )
     assert.equal(existsSync(runnerRoot), false)
+  })
+})
+
+test('the CLI runs when called through a symlink', () => {
+  withRunnerReport(({ dir, runnerRoot }) => {
+    const empty = join(dir, 'empty.json')
+    writeFileSync(empty, JSON.stringify({ testResults: [] }))
+    const link = join(dir, 'linked-update-shard-timings.mjs')
+    symlinkSync(SCRIPT, link)
+    const out = join(dir, 'out.json')
+    const run = spawnSync(
+      process.execPath,
+      [link, '--root', runnerRoot, '--out', out, '--source', 'from test', empty],
+      { encoding: 'utf8' }
+    )
+    assert.equal(run.status, 1, run.stdout)
+    assert.match(run.stderr, /shard timings: no test files in the reports/)
+    assert.equal(existsSync(out), false)
   })
 })

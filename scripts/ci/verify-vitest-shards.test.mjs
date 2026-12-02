@@ -1,6 +1,14 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
@@ -303,4 +311,14 @@ test('cli: needs exits 1 on a failed job and 0 on success', () => {
     JSON.stringify({ 'desktop-app-shards': { result: 'success', outputs: {} } }),
   ])
   assert.equal(ok.status, 0, ok.stderr)
+})
+
+test('cli: called through a symlink, the checks still run', () => {
+  withDir(dir => {
+    const link = join(dir, 'linked-verify-vitest-shards.mjs')
+    symlinkSync(SCRIPT, link)
+    const result = spawnSync(process.execPath, [link, 'needs', '{}'], { encoding: 'utf8' })
+    assert.equal(result.status, 1, result.stdout)
+    assert.match(result.stderr, /vitest shards: no needed jobs were given/)
+  })
 })
