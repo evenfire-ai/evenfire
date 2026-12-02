@@ -63,6 +63,34 @@ require_step_after() {
   fi
 }
 
+# Every shard job has a shard-1 gate and a Build step, so the two checks above
+# also hold when the step moves into another service's shard job. This one
+# tracks the 2-space job ids and requires the step inside `job`, after a step
+# named `earlier_step` in that same job.
+require_step_in_job_after() {
+  local file="$1"
+  local job="$2"
+  local later_step="$3"
+  local earlier_step="$4"
+  local description="$5"
+  if ! awk -v job="${job}" -v later="${later_step}" -v earlier="${earlier_step}" '
+    /^  [a-z0-9-]+:$/ { current = substr($0, 3, length($0) - 3); earlier_seen = 0; next }
+    current != job { next }
+    $0 == "      - name: " earlier { earlier_seen = 1 }
+    $0 == "      - name: " later { found = 1; if (earlier_seen) ordered = 1 }
+    END {
+      if (!found) { printf("step is not in job %s: %s\n", job, later) > "/dev/stderr"; exit 1 }
+      if (!ordered) {
+        printf("step is not preceded by %s in job %s: %s\n", earlier, job, later) > "/dev/stderr"
+        exit 1
+      }
+    }
+  ' "${file}"; then
+    echo "expected ${description}" >&2
+    exit 1
+  fi
+}
+
 # A file name elsewhere in the runner (a comment, the cluster list) does not
 # run it in this group; the entry must sit inside the node-unit array.
 require_node_unit_suite() {
@@ -173,6 +201,9 @@ require_step_gate "${WORKFLOW}" "Test image-capabilities fixtures and runner" \
   "image-capabilities step shard-1 gate"
 require_step_after "${WORKFLOW}" "Test image-capabilities fixtures and runner" "Build" \
   "image-capabilities step ordered after Build in the same job"
+require_step_in_job_after "${WORKFLOW}" "mcp-host-shards" \
+  "Test image-capabilities fixtures and runner" "Build" \
+  "image-capabilities step inside mcp-host-shards, after that job's Build"
 require_contains "${RUNNER}" 'bash "${SCRIPT_DIR}/ensure-e2e-deps.sh" tests/e2e' \
   "runner dependency install through the lockfile-aware helper"
 require_contains "${ROOT_DIR}/Makefile" "bash scripts/e2e/ensure-e2e-deps.sh tests/e2e" \
