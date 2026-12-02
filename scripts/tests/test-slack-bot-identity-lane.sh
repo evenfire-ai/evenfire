@@ -552,7 +552,8 @@ for shell in $shells; do
   # in real time before the lane gives up, and ends at most one pass after it:
   # the run, cleanup included, ends within the bound plus 30 s.
   if want_case S41; then
-    stub_case "$shell" S41 B "$EMPTY_STATE" "revision=rev-before 2 $REV_READ_SUB"
+    stub_case "$shell" S41 B "$EMPTY_STATE" "revision=rev-before 2 $REV_READ_SUB" \
+      "fail=97 30 $REV_READ_SUB"
     check 'S41 exit 2' exit_is 2
     check 'S41 die message' has "$CASE/out.txt" \
       "channel-reader-chatllm did not settle with the lane channels in ${HANDOFF_READY}s"
