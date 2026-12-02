@@ -41,6 +41,13 @@ export interface TaskError {
 }
 
 /**
+ * mcp-host statuses a later attempt of the same create can get past:
+ * rate limiting and an unavailable or unreachable Host. Every other non-ok
+ * status is definitive.
+ */
+const RETRYABLE_HOST_HTTP_STATUSES: ReadonlySet<number> = new Set([429, 502, 503, 504])
+
+/**
  * Response from mcp-host.
  */
 export interface ShellCardDescriptor {
@@ -216,10 +223,21 @@ export class RPCClient {
         method: 'POST',
         headers: this.runtimeHeaders(message),
         body: JSON.stringify(payload),
+        // An async create only enqueues the task, so it answers quickly; bound
+        // it like the other runtime calls. A synchronous create waits for the
+        // whole run and gets no timeout.
+        ...(options?.async === true ? { signal: AbortSignal.timeout(15_000) } : {}),
       })
 
       if (!response.ok) {
-        throw new Error(`HTTP ${response.status}: ${response.statusText}`)
+        const error: TaskError = {
+          code: `HOST_HTTP_${response.status}`,
+          message: `HTTP ${response.status}: ${response.statusText}`,
+          retryable: RETRYABLE_HOST_HTTP_STATUSES.has(response.status),
+          provider: 'unknown',
+        }
+        console.error(`[RPC] Message processing failed: ${error.message}`)
+        return { success: false, error }
       }
 
       const result = (await response.json()) as MessageResponse
