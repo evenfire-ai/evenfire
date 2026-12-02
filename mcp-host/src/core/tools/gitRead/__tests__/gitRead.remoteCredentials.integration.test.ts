@@ -7,6 +7,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import * as fs from 'fs'
 import * as path from 'path'
 import { GIT_READ_TRUNCATED_LINE, GitReadTool, withoutUrlCredentials } from '../gitReadTool'
+import { type GitSpawn, spawnGit } from '../runner'
 import { type Fixture, controlGit, gitw, makeFixture, makeRepo, requireGit } from './gitFixtures'
 
 const SECRET = 'fixture-remote-token-7f'
@@ -90,6 +91,33 @@ describe('git_read remote strips URL credentials', () => {
     expect(out.content).toContain('r0\t***@git.example.invalid:o/r0.git (fetch)')
     expect(out.content).not.toContain(SECRET)
     expect(out.content).not.toMatch(/fixture-r/)
+  })
+
+  it('an overflow that stops inside a credential returns no part of it (R3)', async () => {
+    // git's output cut at the buffer inside the last line's user field,
+    // before the `@` that marks it as one.
+    const cutInside: GitSpawn = (git, argv, options) =>
+      argv.includes('remote')
+        ? Promise.resolve({
+            exitCode: null,
+            stdout: `r0\thttps://***@h.example.invalid/r0 (fetch)\nr1\tdeploy:${SECRET}`,
+            stderr: '',
+            outcome: 'overflow' as const,
+          })
+        : spawnGit(git, argv, options)
+    const cutTool = new GitReadTool({
+      root: fx.root,
+      gitPath: requireGit(),
+      timeoutMs: 20_000,
+      verifyCallerRoot: false,
+      spawn: cutInside,
+    })
+    const out = await cutTool.execute({ directory: 'r', subcommand: 'remote' })
+    expect(out).toMatchObject({ is_error: false })
+    expect(out.content).toBe(
+      `r0\thttps://***@h.example.invalid/r0 (fetch)\n${GIT_READ_TRUNCATED_LINE}`
+    )
+    expect(out.content).not.toContain(SECRET.slice(0, 8))
   })
 
   it('withoutUrlCredentials strips scp-form and scheme userinfo (N03)', () => {
