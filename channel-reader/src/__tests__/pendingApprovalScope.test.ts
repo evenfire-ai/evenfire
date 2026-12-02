@@ -1,5 +1,5 @@
-import { afterEach, describe, expect, it, vi } from 'vitest'
-import type { SlackMessageHandoff } from '../handoffServer'
+import { type Mock, afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import type { SlackMessageHandoff, TeamsMessageHandoff } from '../handoffServer'
 import { ChannelReader, type ChannelReaderOptions } from '../main'
 import type { MessageResponse } from '../rpcClient'
 import type { ChannelAdapter, Message, ProviderTargetIdentity } from '../types'
@@ -84,7 +84,7 @@ function readerFor(channelType: ChannelAdapter['channelType']) {
     notificationDeliveryClient: null,
     adapters: new Map([[channelType, adapter]]),
   })
-  return { reader, rpc, sent }
+  return { reader, rpc, adapter, sent }
 }
 
 function target(name: string): ProviderTargetIdentity {
@@ -149,6 +149,59 @@ async function primeSlackApproval(
 
 function approvedRequestIds(rpc: ReturnType<typeof rpcClient>): unknown[] {
   return vi.mocked(rpc.sendApproval).mock.calls.map(call => call[1])
+}
+
+const PROCESSING_STATUS = '⏳ Processing your request...'
+
+function progressStreamUrl(taskId: string): string {
+  return `http://mcp-host.test/v1/runtime/tasks/${taskId}/progress/stream`
+}
+
+const PROGRESS_STREAM_URL_RE =
+  /^http:\/\/mcp-host\.test\/v1\/runtime\/tasks\/([^/]+)\/progress\/stream$/
+
+/**
+ * The progress stream mcp-host serves for a task that suspends on a tool
+ * approval. Each frame is what `writeSseEvent` writes
+ * (mcp-host/src/server/routes.ts:589-592), in mcp-host's order: `waiting`
+ * (routes.ts:2085), `open` once the reporter registers (routes.ts:2103), then
+ * the `suspended` event SseProgressReporter builds when it is given no options
+ * (mcp-host/src/progress/sseProgressReporter.ts:178-194, type
+ * progress/types.ts:102-116). The frame text follows the shape of
+ * channel-reader's own progress tests (progressClient.test.ts:131-185).
+ */
+function suspendedProgressFrames(taskId: string, requestId: string): string[] {
+  const ts = '2026-12-01T10:00:00.000Z'
+  const frame = (event: string, data: unknown) =>
+    `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`
+  return [
+    frame('waiting', { taskId, ts }),
+    frame('open', { taskId, ts }),
+    frame('suspended', {
+      taskId,
+      requestId,
+      displayName: 'Shell',
+      reason: 'approval_required',
+    }),
+  ]
+}
+
+/**
+ * The error @slack/web-api raises when chat.postMessage fails
+ * (`platformErrorFromResult`), which SlackAdapter.sendMessage logs and
+ * rethrows (channels/slack.ts:717-720).
+ */
+function slackPlatformError(error: string): Error {
+  return Object.assign(new Error(`An API error occurred: ${error}`), {
+    code: 'slack_webapi_platform_error',
+    data: { ok: false, error },
+  })
+}
+
+type EditCall = Parameters<ChannelAdapter['editMessage']>
+
+function editsOf(adapter: ChannelAdapter, messageId: string): EditCall[] {
+  return vi.mocked(adapter.editMessage).mock.calls.filter(call => call[1] === messageId)
 }
 
 describe('pending tool approvals are scoped to the receiving CommunicationChannel', () => {
@@ -274,5 +327,304 @@ describe('pending tool approvals are scoped to the receiving CommunicationChanne
     await reader.handleMessages([emailMessage('email-2', '/approve')])
 
     expect(approvedRequestIds(rpc)).toEqual(['approval-email'])
+  })
+
+  describe('entries written by the production approval paths', () => {
+    // The state of each task as mcp-host would report it. getTaskResult reads
+    // it by taskId, because the Slack and Teams polling fallback also calls
+    // getTaskResult (main.ts startResultPollingFallback).
+    type McpHostTask = { state: 'waiting' | 'running'; requestId: string; userId: string }
+    let tasks: Map<string, McpHostTask>
+    let streamControllers: ReadableStreamDefaultController<Uint8Array>[]
+    let fetchStub: Mock<typeof fetch>
+
+    beforeEach(() => {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] })
+      tasks = new Map()
+      streamControllers = []
+      fetchStub = vi.fn<typeof fetch>(async input => {
+        const url = input instanceof Request ? input.url : String(input)
+        const match = PROGRESS_STREAM_URL_RE.exec(url)
+        const taskId = match ? decodeURIComponent(match[1]) : undefined
+        const task = taskId ? tasks.get(taskId) : undefined
+        // A fetch to any other URL gets a 404, which channel-reader reports
+        // through onError (progressClient.ts:109-111). Each test asserts the
+        // URL of every fetch call, which is what catches a wrong URL.
+        if (!taskId || !task) return new Response('not found', { status: 404 })
+        const encoder = new TextEncoder()
+        const body = new ReadableStream<Uint8Array>({
+          start(controller) {
+            streamControllers.push(controller)
+            for (const frame of suspendedProgressFrames(taskId, task.requestId)) {
+              controller.enqueue(encoder.encode(frame))
+            }
+            // Left open, as mcp-host keeps it open after `suspended`.
+          },
+        })
+        return new Response(body, {
+          status: 200,
+          headers: { 'content-type': 'text/event-stream' },
+        })
+      })
+      vi.stubGlobal('fetch', fetchStub)
+    })
+
+    afterEach(() => {
+      for (const controller of streamControllers) controller.close()
+      vi.unstubAllGlobals()
+      // Discards the pending fake setTimeout of every polling loop.
+      vi.useRealTimers()
+    })
+
+    /** Answers getTaskResult and sendApproval the way mcp-host does. */
+    function answerAsMcpHost(rpc: ReturnType<typeof rpcClient>): void {
+      vi.mocked(rpc.getTaskResult).mockImplementation(async taskId => {
+        const task = tasks.get(taskId)
+        if (task?.state === 'waiting') {
+          // mcp-host/src/main.ts:2471-2478, projectTaskResultApproval
+          // (mcp-host/src/messageHandler.ts:62-78).
+          return {
+            success: true,
+            status: 'waiting_approval',
+            approval: {
+              taskId,
+              requestId: task.requestId,
+              userId: task.userId,
+              notification: `The agent wants to run Shell (${task.requestId}).`,
+            },
+            model: 'fixture-model',
+          }
+        }
+        // A task that is processing, or unknown (mcp-host/src/main.ts:2508-2512).
+        return { success: true, status: 'pending' }
+      })
+      vi.mocked(rpc.sendApproval).mockImplementation(async (_userId, requestId) => {
+        for (const task of tasks.values()) {
+          if (task.requestId === requestId) task.state = 'running'
+        }
+        return { success: true }
+      })
+    }
+
+    /**
+     * Primes one pending approval the way production does: mcp-host accepts
+     * the async send (mcp-host/src/messageHandler.ts:343-347) and its progress
+     * stream suspends, so channel-reader registers the entry in
+     * deliverApprovalPrompt. Returns the status message id and the first edit
+     * of that status message, which carries the prompt.
+     */
+    async function primeAsync(
+      reader: ChannelReader,
+      rpc: ReturnType<typeof rpcClient>,
+      adapter: ChannelAdapter,
+      handoff: SlackMessageHandoff | TeamsMessageHandoff,
+      requestId: string
+    ): Promise<{ statusMessageId: string; prompt: EditCall }> {
+      const taskId = `task-${requestId}`
+      tasks.set(taskId, { state: 'waiting', requestId, userId: handoff.providerUserId })
+      vi.mocked(rpc.sendMessage).mockResolvedValueOnce({
+        success: true,
+        taskId,
+        status: 'pending',
+      })
+      const postsBefore = vi.mocked(adapter.sendMessage).mock.calls.length
+      const delivered =
+        handoff.kind === 'slack.message'
+          ? reader.handleSlackHandoff(handoff)
+          : reader.handleTeamsHandoff(handoff)
+      await expect(delivered).resolves.toEqual({ ok: true })
+
+      const posts = vi.mocked(adapter.sendMessage).mock
+      expect(posts.calls).toHaveLength(postsBefore + 1)
+      expect(posts.calls.at(-1)?.[1]).toBe(PROCESSING_STATUS)
+      const statusMessageId = await posts.results.at(-1)?.value
+      expect(statusMessageId).toEqual(expect.any(String))
+
+      // Liveness witness: onSuspended ran deliverApprovalPrompt for this task,
+      // the only caller that edits the status with the prompt. The text holds
+      // this prompt's own requestId, so B's prime cannot pass on A's edit.
+      await vi.waitFor(() => {
+        expect(editsOf(adapter, statusMessageId).map(call => call[2])).toContainEqual(
+          expect.stringContaining(`(${requestId})`)
+        )
+      })
+      const prompt = editsOf(adapter, statusMessageId)[0]
+      expect(prompt[2]).toContain(`(${requestId})`)
+      return { statusMessageId, prompt }
+    }
+
+    it('Slack entries written when the progress stream suspends are scoped to the receiving bot', async () => {
+      const { reader, rpc, adapter } = readerFor('slack')
+      answerAsMcpHost(rpc)
+      await primeAsync(
+        reader,
+        rpc,
+        adapter,
+        slackHandoff(SLACK_BOT_A, 'prime-approval-a', 'run the tool', true),
+        'approval-a'
+      )
+      await primeAsync(
+        reader,
+        rpc,
+        adapter,
+        slackHandoff(SLACK_BOT_B, 'prime-approval-b', 'run the tool', true),
+        'approval-b'
+      )
+
+      await reader.handleSlackHandoff(slackHandoff(SLACK_BOT_A, 'approve-a', '/approve', true))
+
+      expect(approvedRequestIds(rpc)).toEqual(['approval-a'])
+
+      await reader.handleSlackHandoff(slackHandoff(SLACK_BOT_B, 'approve-b', '/approve', true))
+
+      expect(approvedRequestIds(rpc)).toEqual(['approval-a', 'approval-b'])
+      // Both entries came from the async path: one stream per task, opened on
+      // the producer's URL, after an async send.
+      expect(fetchStub.mock.calls.map(call => String(call[0]))).toEqual([
+        progressStreamUrl('task-approval-a'),
+        progressStreamUrl('task-approval-b'),
+      ])
+      expect(vi.mocked(rpc.sendMessage).mock.calls.map(call => call[1])).toEqual([
+        expect.objectContaining({ async: true }),
+        expect.objectContaining({ async: true }),
+      ])
+    })
+
+    it('Slack entries written by the synchronous fallback are scoped to the receiving bot', async () => {
+      const { reader, rpc, adapter } = readerFor('slack')
+      answerAsMcpHost(rpc)
+      const consoleError = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+      const statusPostErrors: Error[] = []
+
+      for (const [bot, requestId] of [
+        [SLACK_BOT_A, 'approval-a'],
+        [SLACK_BOT_B, 'approval-b'],
+      ] as const) {
+        const taskId = `task-${requestId}`
+        // mcp-host accepts the async send, the status post fails, and
+        // channel-reader resends synchronously (main.ts handleMessages fallback).
+        vi.mocked(rpc.sendMessage)
+          .mockResolvedValueOnce({ success: true, taskId, status: 'pending' })
+          .mockResolvedValueOnce(waitingApproval(requestId, taskId))
+        const statusPostError = slackPlatformError('channel_not_found')
+        statusPostErrors.push(statusPostError)
+        vi.mocked(adapter.sendMessage).mockRejectedValueOnce(statusPostError)
+        await expect(
+          reader.handleSlackHandoff(slackHandoff(bot, `prime-${requestId}`, 'run the tool', true))
+        ).resolves.toEqual({ ok: true })
+      }
+
+      await reader.handleSlackHandoff(slackHandoff(SLACK_BOT_A, 'approve-a', '/approve', true))
+
+      expect(approvedRequestIds(rpc)).toEqual(['approval-a'])
+
+      await reader.handleSlackHandoff(slackHandoff(SLACK_BOT_B, 'approve-b', '/approve', true))
+
+      expect(approvedRequestIds(rpc)).toEqual(['approval-a', 'approval-b'])
+      // Witnesses that each entry came from the fallback write: an async send,
+      // the logged fallback, then a synchronous resend.
+      expect(vi.mocked(rpc.sendMessage).mock.calls.map(call => call[1]?.async === true)).toEqual([
+        true,
+        false,
+        true,
+        false,
+      ])
+      expect(
+        consoleError.mock.calls.filter(
+          call => call[0] === '[Main] Progress flow failed, falling back:'
+        )
+      ).toEqual([
+        ['[Main] Progress flow failed, falling back:', statusPostErrors[0]],
+        ['[Main] Progress flow failed, falling back:', statusPostErrors[1]],
+      ])
+      // No progress stream opened, so no entry came from deliverApprovalPrompt.
+      expect(fetchStub).not.toHaveBeenCalled()
+    })
+
+    const TEAMS_BOT_A = target('teams-a')
+    const TEAMS_BOT_B = target('teams-b')
+
+    /**
+     * A Teams hand-off with the field mapping of the real producer,
+     * handoffTeamsMessageToChannelReader
+     * (workflow-approval-request-reader/src/channelReaderClient.ts:165-182), and
+     * the values of its own test
+     * (workflow-approval-request-reader/test/server.test.ts:943-960). Both bots
+     * sit in the same Teams channel thread and the same user writes to both.
+     */
+    function teamsHandoff(
+      providerTarget: ProviderTargetIdentity,
+      activityId: string,
+      content: string
+    ): TeamsMessageHandoff {
+      return {
+        kind: 'teams.message',
+        content,
+        providerUserId: 'teams-user-1',
+        providerWorkspaceId: 'tenant-1',
+        providerChannelId: '19:channel-1@thread.tacv2',
+        providerConversationId: '19:channel-1@thread.tacv2;messageid=root-post-1',
+        providerReplyToMessageId: 'root-post-1',
+        providerChannelType: 'channel',
+        providerEventId: `teams:tenant-1:19:channel-1@thread.tacv2:${activityId}`,
+        providerMessageId: activityId,
+        serviceUrl: 'https://smba.trafficmanager.net/amer/',
+        providerTarget,
+      }
+    }
+
+    function teamsApproveValue(prompt: EditCall): string {
+      const approve = prompt[3]?.teamsActions?.find(action => action.value.startsWith('tool:a:'))
+      expect(approve).toBeDefined()
+      return approve!.value
+    }
+
+    it("Teams card buttons decide the receiving bot's entry written when the progress stream suspends", async () => {
+      const { reader, rpc, adapter } = readerFor('teams')
+      answerAsMcpHost(rpc)
+      // Each approve value is read once, from the first edit of that bot's
+      // status message right after its own prime. A later read could pick up
+      // a token a poll registered again (main.ts deliverApprovalPrompt).
+      const primeA = await primeAsync(
+        reader,
+        rpc,
+        adapter,
+        teamsHandoff(TEAMS_BOT_A, 'prime-activity-a', 'run the tool'),
+        'approval-a'
+      )
+      const approveA = teamsApproveValue(primeA.prompt)
+      const primeB = await primeAsync(
+        reader,
+        rpc,
+        adapter,
+        teamsHandoff(TEAMS_BOT_B, 'prime-activity-b', 'run the tool'),
+        'approval-b'
+      )
+      const approveB = teamsApproveValue(primeB.prompt)
+      expect(primeA.statusMessageId).not.toBe(primeB.statusMessageId)
+      expect(approveA).not.toBe(approveB)
+
+      // The WARR Teams parser passes a tool-approval button value through as
+      // the message content (workflow-approval-request-reader/src/decisionHandler.ts:255-262).
+      await expect(
+        reader.handleTeamsHandoff(teamsHandoff(TEAMS_BOT_A, 'button-activity-a', approveA))
+      ).resolves.toEqual({ ok: true })
+
+      expect(approvedRequestIds(rpc)).toEqual(['approval-a'])
+
+      await expect(
+        reader.handleTeamsHandoff(teamsHandoff(TEAMS_BOT_B, 'button-activity-b', approveB))
+      ).resolves.toEqual({ ok: true })
+
+      expect(approvedRequestIds(rpc)).toEqual(['approval-a', 'approval-b'])
+      expect(fetchStub.mock.calls.map(call => String(call[0]))).toEqual([
+        progressStreamUrl('task-approval-a'),
+        progressStreamUrl('task-approval-b'),
+      ])
+      expect(vi.mocked(rpc.sendMessage).mock.calls.map(call => call[1])).toEqual([
+        expect.objectContaining({ async: true }),
+        expect.objectContaining({ async: true }),
+      ])
+    })
   })
 })
