@@ -289,11 +289,29 @@ function teamsMessageIdentity(payload: unknown): {
   }
 }
 
+/** One forwarded message inside a Slack message: an attachment with `is_share: true`. */
+type SlackSharedMessage = { authorName: string; authorId: string; text: string }
+
+/** The shared messages a Slack event carries, in attachment order. */
+function slackSharedMessages(event: Record<string, unknown>): SlackSharedMessage[] {
+  const attachments = Array.isArray(event.attachments) ? event.attachments : []
+  return attachments
+    .map(asRecord)
+    .filter(attachment => attachment.is_share === true)
+    .map(attachment => ({
+      authorName: asString(attachment.author_name),
+      authorId: asString(attachment.author_id),
+      text: asString(attachment.text),
+    }))
+}
+
 function slackMessageIdentity(payload: unknown): {
   teamId: string
   userId: string
   channelId: string
+  /** The top-level text: the comment of a forward, empty when none was typed. */
   text: string
+  shares: SlackSharedMessage[]
   eventId: string
   threadTs?: string | null
   ts: string
@@ -311,12 +329,17 @@ function slackMessageIdentity(payload: unknown): {
   const text = asString(event.text)
   const ts = asString(event.ts)
   const eventId = asString(event.client_msg_id) || ts || asString(body.event_id)
-  if (!teamId || !userId || !channelId || !text || !eventId || !ts) return null
+  // A forward without a comment has an empty top-level text; its content is the share.
+  const shares = slackSharedMessages(event)
+  if (!teamId || !userId || !channelId || (!text && shares.length === 0) || !eventId || !ts) {
+    return null
+  }
   return {
     teamId,
     userId,
     channelId,
     text,
+    shares,
     eventId,
     ts,
     threadTs: asString(event.thread_ts) || null,
@@ -416,14 +439,26 @@ function stripLeadingSlackMention(text: string, botUserId: string): string {
   return text.startsWith(ownMention) ? text.slice(ownMention.length).trim() : text.trim()
 }
 
+/**
+ * The content handed off for a Slack message: the comment (the top-level text), then a
+ * blank line and one block per forwarded message, in order, separated by blank lines.
+ * Without a comment the content is the blocks alone.
+ */
 function slackMessageContent(
   payload: unknown,
   text: string,
+  shares: SlackSharedMessage[],
   options: SlackMessageNormalizeOptions
 ): string {
-  return asString(slackEvent(payload).type) === 'app_mention' || options.stripLeadingMention
-    ? stripLeadingSlackMention(text, options.botUserId)
-    : text.trim()
+  const comment =
+    asString(slackEvent(payload).type) === 'app_mention' || options.stripLeadingMention
+      ? stripLeadingSlackMention(text, options.botUserId)
+      : text.trim()
+  if (shares.length === 0) return comment
+  const forwarded = shares
+    .map(share => `Forwarded message from ${share.authorName} (${share.authorId}):\n${share.text}`)
+    .join('\n\n')
+  return comment ? `${comment}\n\n${forwarded}` : forwarded
 }
 
 function parseApprovalCommand(value: unknown): {
@@ -688,7 +723,7 @@ export function normalizeSlackEventMessage(
   const message = slackMessageIdentity(payload)
   if (!message) return null
   if (/^(?:<@[A-Z0-9]+>\s*)?\/?verify\s+\d{6}$/i.test(message.text)) return null
-  const content = slackMessageContent(payload, message.text, options)
+  const content = slackMessageContent(payload, message.text, message.shares, options)
   if (!content) return null
   return {
     medium: 'slack',
