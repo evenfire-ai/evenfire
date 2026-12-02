@@ -520,24 +520,39 @@ describe('chat link activation — EvenDrive share links (I-12)', () => {
     expect(h.pushToast).not.toHaveBeenCalled()
   })
 
-  const inAppCorpus: Array<[string, string]> = [
-    ['an upper-case host', shareLink().replace('drive.example', 'DRIVE.EXAMPLE')],
-    ['an explicit :443 port', shareLink().replace('drive.example/', 'drive.example:443/')],
-    ['an IDN host', shareLink().replace('drive.example', 'bücher.example')],
-    ['an arbitrary other origin', shareLink(SHARE_URI, 'https://elsewhere.test/')],
-    ['http', shareLink(SHARE_URI, 'http://drive.example/')],
-    ['an upper-case resource id', shareLink().replace(SHARE_RID, SHARE_RID.toUpperCase())],
+  // The drive keeps its case; only the resource id is lower-cased.
+  const upperDriveUri = `gfs://Main/${SHARE_RID}`
+  const inAppCorpus: Array<[string, string, string]> = [
+    ['an upper-case host', shareLink().replace('drive.example', 'DRIVE.EXAMPLE'), SHARE_URI],
+    [
+      'an explicit :443 port',
+      shareLink().replace('drive.example/', 'drive.example:443/'),
+      SHARE_URI,
+    ],
+    ['an IDN host', shareLink().replace('drive.example', 'bücher.example'), SHARE_URI],
+    ['an arbitrary other origin', shareLink(SHARE_URI, 'https://elsewhere.test/'), SHARE_URI],
+    ['http', shareLink(SHARE_URI, 'http://drive.example/'), SHARE_URI],
+    [
+      'an upper-case resource id',
+      shareLink().replace(SHARE_RID, SHARE_RID.toUpperCase()),
+      SHARE_URI,
+    ],
+    [
+      'an upper-case drive and resource id',
+      shareLink(upperDriveUri).replace(SHARE_RID, SHARE_RID.toUpperCase()),
+      upperDriveUri,
+    ],
   ]
 
   it.each(inAppCorpus)(
     'opens a share link with %s in-app, resolving the canonical URI',
-    async (_, href) => {
+    async (_, href, canonicalUri) => {
       expect(href).not.toBe(shareLink())
       const { gate, release } = manualGates()
       const h = createHarness(gate)
       await h.clickGfs(href, DIR0)
       await release(0)
-      expect(h.resolveCalls).toEqual([SHARE_URI])
+      expect(h.resolveCalls).toEqual([canonicalUri])
       expect(h.activeKey()).toBe(`files:${resourceFor(DIR0).gfsUri}`)
       expect(h.openUrl).not.toHaveBeenCalled()
     }
