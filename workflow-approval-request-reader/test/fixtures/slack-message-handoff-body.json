@@ -8,6 +8,7 @@
   "providerMessageTs": "1764500000.000100",
   "responseThreadTs": "1764500000.000100",
   "mentionedTargetBot": true,
+  "slackRetryNum": 0,
   "providerTarget": {
     "hostRef": "agent-a",
     "communicationChannelNamespace": "channels",

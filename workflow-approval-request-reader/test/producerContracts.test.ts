@@ -200,6 +200,7 @@ describe('bodies exchanged with the real producers and consumers', () => {
         },
         command!,
         true,
+        0,
         2500
       )
     ).resolves.toEqual({ ok: true })
