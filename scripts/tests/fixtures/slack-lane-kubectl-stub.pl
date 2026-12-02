@@ -141,7 +141,8 @@ sub read_fixture {
   my ($path) = @_;
   open my $fh, '<', $path or fatal("cannot read $path: $!");
   local $/;
-  my $text = <$fh> // '';
+  # Slurping an empty file gives ''; undef means the read itself failed.
+  my $text = <$fh> // fatal("cannot read $path: $!");
   close $fh;
   return $text;
 }
