@@ -1416,7 +1416,7 @@ describe('inbound attachments webhook normalization & handoff (X7 / X8)', () => 
     }
   })
 
-  it('emits_slack_event_type_in_normalization_and_handoff_T_BR02_a', async () => {
+  it('emits_no_slack_event_type_and_no_command_for_an_unedited_app_mention_T_BR02_a', async () => {
     const handoff = await startHandoffReceiver()
     const cfg = makeConfig(handoff.urlTemplate)
     const slackTarget: SlackTargetHandoffContext = {
@@ -1495,7 +1495,7 @@ describe('inbound attachments webhook normalization & handoff (X7 / X8)', () => 
     }
   })
 
-  it('forwards_mention_only_app_mention_and_ignores_unhandled_slack_event_callbacks_T_BR14_a', async () => {
+  it('ignores_mention_only_posts_and_unhandled_slack_event_callbacks_T_BR14_a', async () => {
     verifySlackTargetSignature.mockResolvedValue({
       ok: true,
       hostRef: 'host-1',

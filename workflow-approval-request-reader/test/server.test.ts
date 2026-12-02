@@ -1242,7 +1242,7 @@ describe('workflow approval request reader server', () => {
     expect(handoffSlackMessageToChannelReader).not.toHaveBeenCalled()
   })
 
-  it('dedupes Slack webhook retries by envelope event_id while forwarding distinct app_mention and message deliveries for channel-reader dedupe', async () => {
+  it('dedupes Slack webhook retries by envelope event_id and forwards only the message copy of a post that mentions the app', async () => {
     vi.mocked(verifySlackTargetSignature).mockResolvedValue({
       ok: true,
       hostRef: 'sandbox-recipes/figure-d-recipe',
