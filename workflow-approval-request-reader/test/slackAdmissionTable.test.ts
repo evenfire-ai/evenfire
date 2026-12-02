@@ -792,6 +792,23 @@ const ADMISSION_ROWS: AdmissionRow[] = [
     admitted: null,
   },
   {
+    // Not recorded: no delivery of an app_mention in a DM was captured. The row above is
+    // refused by normalizeSlackMessage; this one carries `edited`, passes it and reaches
+    // the DM branch of slackCanUseEvent.
+    title: 'mention required, DM, edited app_mention: refused',
+    replyOnlyWhenMentioned: M1,
+    channel: 'D123',
+    posts: () => [
+      post('ignored', {
+        shape: 'app_mention',
+        channel: 'D123',
+        text: `<@${BOT}> hola edited`,
+        edited: true,
+      }),
+    ],
+    admitted: null,
+  },
+  {
     title: 'mention required, channel, retry of the same envelope: one handoff',
     replyOnlyWhenMentioned: M1,
     channel: 'C123',
