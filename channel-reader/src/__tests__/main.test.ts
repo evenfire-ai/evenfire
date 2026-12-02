@@ -89,11 +89,12 @@ describe('ChannelReader provider event idempotency', () => {
     expect(rpc.sendMessage).not.toHaveBeenCalled()
   })
 
-  it('drops a Telegram event refused with an authorization error and ignores its redelivery', async () => {
+  it('releases a Telegram event refused with an authorization error so its redelivery is authorized again', async () => {
     const rpc = rpcClient()
-    rpc.authorizeProviderMessage = vi
-      .fn()
-      .mockResolvedValueOnce({ authorized: false, reason: 'error' })
+    rpc.authorizeProviderMessage = vi.fn(async () => ({
+      authorized: false,
+      reason: 'error' as const,
+    }))
     const reader = new ChannelReader({
       rpcClient: rpc,
       notificationDeliveryClient: null,
@@ -101,11 +102,16 @@ describe('ChannelReader provider event idempotency', () => {
     })
     const message = telegramMessage()
 
-    await reader.handleMessages([message, message])
-    expect(rpc.authorizeProviderMessage).toHaveBeenCalledOnce()
-    await reader.handleMessages([message])
+    // PR01 X7 (R43, R56): an undecided authorization is transient, so the
+    // event is not marked and every delivery of it is authorized again.
+    await expect(reader.handleMessages([message, message])).resolves.toEqual([
+      'transient',
+      'transient',
+    ])
+    expect(rpc.authorizeProviderMessage).toHaveBeenCalledTimes(2)
+    await expect(reader.handleMessages([message])).resolves.toEqual(['transient'])
 
-    expect(rpc.authorizeProviderMessage).toHaveBeenCalledOnce()
+    expect(rpc.authorizeProviderMessage).toHaveBeenCalledTimes(3)
     expect(rpc.sendMessage).not.toHaveBeenCalled()
   })
 

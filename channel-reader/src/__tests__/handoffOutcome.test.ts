@@ -1,8 +1,8 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import type { SlackMessageHandoff } from '../handoffServer'
+import type { SlackMessageHandoff, TeamsMessageHandoff } from '../handoffServer'
 import { ChannelReader } from '../main'
 import { RPCClient } from '../rpcClient'
-import type { ChannelAdapter } from '../types'
+import type { ChannelAdapter, Message } from '../types'
 
 vi.hoisted(() => {
   process.env.CLERUM_HOST_REF = process.env.CLERUM_HOST_REF ?? 'test-host'
@@ -226,5 +226,147 @@ describe('Slack hand-off outcomes', () => {
     expect(host.authorizeCount).toBe(1)
     expect(host.createCount).toBe(1)
     expect(entries.get(entryKey('ev-overlap'))?.state).toBe('done')
+  })
+})
+
+describe('Slack hand-off transient outcomes', () => {
+  const undecidedAuthorizations: Array<[string, () => Promise<Response>]> = [
+    // R41: a non-ok answer, even with a well-formed body.
+    ['non-ok answer', async () => json(503, { authorized: false, reason: 'unresolved' })],
+    // R42: a throw, the 15 s timeout and an unparsable 200 body.
+    [
+      'request throw',
+      async () => {
+        throw new TypeError('fetch failed')
+      },
+    ],
+    [
+      'timeout',
+      async () => {
+        throw new DOMException('The operation was aborted due to timeout', 'TimeoutError')
+      },
+    ],
+    ['unparsable 200', async () => new Response('not json', { status: 200 })],
+    // R43: mcp-host's own undecided answer.
+    ['mcp-host error reason', async () => json(200, { authorized: false, reason: 'error' })],
+  ]
+
+  it.each(undecidedAuthorizations)(
+    'transient authorization and create outcomes release the mark (%s)',
+    async (_case, undecided) => {
+      quietLogs()
+      const { host, ephemeral, reader, entries } = harness()
+      host.authorize = undecided
+
+      await expect(reader.handleSlackHandoff(slackHandoff('ev-undecided'))).resolves.toEqual({
+        ok: false,
+        status: 503,
+        error: 'transient',
+      })
+      expect(host.authorizeCount).toBe(1)
+      expect(entries.has(entryKey('ev-undecided'))).toBe(false)
+      expect(ephemeral).toHaveLength(0)
+      expect(host.createCount).toBe(0)
+
+      // Slack's retry of the same event is authorized again and runs.
+      host.authorize = async () => json(200, { authorized: true })
+      await expect(reader.handleSlackHandoff(slackHandoff('ev-undecided'))).resolves.toEqual({
+        ok: true,
+      })
+      expect(host.authorizeCount).toBe(2)
+      expect(host.createCount).toBe(1)
+      expect(entries.get(entryKey('ev-undecided'))?.state).toBe('done')
+      expect(ephemeral).toHaveLength(0)
+    }
+  )
+})
+
+describe('transient outcomes on the other callers', () => {
+  function teamsHandoff(): TeamsMessageHandoff {
+    return {
+      kind: 'teams.message',
+      content: 'hello',
+      providerUserId: 'teams-user-1',
+      providerWorkspaceId: 'tenant-1',
+      providerChannelId: '19:channel-1@thread.tacv2',
+      providerConversationId: '19:channel-1@thread.tacv2;messageid=post-1',
+      providerReplyToMessageId: 'post-1',
+      providerChannelType: 'channel',
+      providerEventId: 'teams:tenant-1:post-1:activity-1',
+      providerMessageId: 'activity-1',
+      serviceUrl: 'https://smba.trafficmanager.net/amer/',
+      providerTarget: {
+        hostRef: 'test-host',
+        communicationChannelNamespace: 'channels',
+        communicationChannelName: 'teams-a',
+      },
+    }
+  }
+
+  function telegramMessage(): Message {
+    return {
+      channelType: 'telegram',
+      channelId: '424242',
+      sender: '123456',
+      content: 'list workflows',
+      timestamp: new Date('2026-05-28T10:00:00.000Z'),
+      messageId: '9001',
+      providerIdentity: {
+        medium: 'telegram',
+        providerUserId: '123456',
+        providerChannelId: '424242',
+        providerEventId: 'telegram:424242:9001',
+      },
+    }
+  }
+
+  it('Teams and poll callers keep their answers on a transient outcome', async () => {
+    quietLogs()
+
+    // R56, Teams hand-off: the answer stays ok; the event is not marked.
+    const teams = harness()
+    teams.host.authorize = async () => json(503, { error: 'unavailable' })
+    await expect(teams.reader.handleTeamsHandoff(teamsHandoff())).resolves.toEqual({ ok: true })
+    expect(teams.host.authorizeCount).toBe(1)
+    expect(teams.host.createCount).toBe(0)
+    expect(teams.entries.size).toBe(0)
+
+    // R56, poll caller: pollCycle still returns what it polled; the event is not marked.
+    const poll = harness()
+    poll.host.authorize = async () => json(503, { error: 'unavailable' })
+    const polled = telegramMessage()
+    const telegram: ChannelAdapter = {
+      channelType: 'telegram',
+      connect: vi.fn(async () => undefined),
+      disconnect: vi.fn(async () => undefined),
+      fetchMessages: vi.fn(async () => [polled]),
+      sendMessage: vi.fn(async () => undefined),
+      editMessage: vi.fn(async () => undefined),
+    }
+    const pollReader = new ChannelReader({
+      rpcClient: new RPCClient(MCP_HOST_BASE_URL),
+      notificationDeliveryClient: null,
+      adapters: new Map([['telegram', telegram]]),
+      channels: [
+        {
+          name: 'telegram-a',
+          namespace: 'channels',
+          spec: {
+            hostRef: 'test-host',
+            telegram: [{ channelId: '424242', chatType: 'private', userIds: ['123456'] }],
+          },
+        },
+      ],
+    })
+    const pollEntries = (
+      pollReader as unknown as {
+        processedProviderEvents: Map<string, unknown>
+      }
+    ).processedProviderEvents
+    await expect(pollReader.pollCycle()).resolves.toEqual([polled])
+    expect(telegram.fetchMessages).toHaveBeenCalledOnce()
+    expect(poll.host.authorizeCount).toBe(1)
+    expect(poll.host.createCount).toBe(0)
+    expect(pollEntries.size).toBe(0)
   })
 })

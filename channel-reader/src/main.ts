@@ -1749,6 +1749,15 @@ export class ChannelReader {
   private async handleMessageAttempt(msg: Message): Promise<ProviderMessageAttemptOutcome> {
     if (msg.providerIdentity && this.rpcClient.authorizeProviderMessage) {
       const authorization = await this.rpcClient.authorizeProviderMessage(msg.providerIdentity)
+      if (!authorization.authorized && authorization.reason === 'error') {
+        // The authorization could not be decided (mcp-host unreachable, a non-ok
+        // answer, or mcp-host's own 'error' reason). A later attempt can still
+        // complete the message, so release the event and send no notice.
+        console.warn(
+          `[Main] Authorization of ${msg.channelType} message from ${msg.sender} in ${msg.channelId} failed; releasing it for a retry`
+        )
+        return 'transient'
+      }
       if (!authorization.authorized) {
         console.warn(
           `[Main] Ignoring unauthorized ${msg.channelType} message from ${msg.sender} in ${msg.channelId}`

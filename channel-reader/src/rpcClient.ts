@@ -290,15 +290,17 @@ export class RPCClient {
         }),
         body: JSON.stringify({ providerIdentity: identity }),
       })
-      if (!response.ok) return { authorized: false }
+      // A non-ok answer leaves the authorization undecided: the caller may retry.
+      if (!response.ok) return { authorized: false, reason: 'error' }
       const body = (await response.json()) as { authorized?: unknown; reason?: unknown }
       if (body.authorized === true) return { authorized: true }
       return body.reason === 'unresolved' || body.reason === 'error'
         ? { authorized: false, reason: body.reason }
         : { authorized: false }
     } catch (error) {
+      // A throw, the timeout or an unparsable body leaves it undecided too.
       logCaughtError('warn', 'provider_authorization_failed', error)
-      return { authorized: false }
+      return { authorized: false, reason: 'error' }
     }
   }
 
