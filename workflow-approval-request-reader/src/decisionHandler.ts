@@ -90,7 +90,6 @@ export type ReaderMessageCommand = {
   providerMessageTs: string
   threadTs?: string | null
   slackEventKind?: 'event_callback' | 'block_actions'
-  slackEventType?: 'message' | 'app_mention'
   attachments?: ProviderAttachmentDescriptorV1[]
   attachmentErrors?: ProviderAttachmentExtractionError[]
   providerChannelType?: string | null
@@ -455,7 +454,7 @@ function extractSlackAttachments(event: Record<string, unknown>): ProviderAttach
     const file = asRecord(rawFile)
     const fileId = asString(file.id)
     if (!fileId) continue
-    const filename = typeof file.name === 'string' && file.name.trim().length > 0 ? file.name : null
+    const filename = asString(file.name) || asString(file.title) || null
     const declaredMediaType = asString(file.mimetype) || null
     const reportedSizeBytes =
       typeof file.size === 'number' && Number.isFinite(file.size) && file.size >= 0
@@ -479,7 +478,16 @@ function extractSlackAttachments(event: Record<string, unknown>): ProviderAttach
   return attachments
 }
 
-function slackMessageIdentity(payload: unknown): {
+// Subtypes a Slack post may carry and still be read. A thread reply also sent to the
+// channel (`thread_broadcast`) is a message; enrollment keeps reading only plain posts and
+// file shares.
+const SLACK_MESSAGE_SUBTYPES: ReadonlySet<string> = new Set(['file_share', 'thread_broadcast'])
+const SLACK_ENROLLMENT_SUBTYPES: ReadonlySet<string> = new Set(['file_share'])
+
+function slackMessageIdentity(
+  payload: unknown,
+  admittedSubtypes: ReadonlySet<string>
+): {
   teamId: string
   userId: string
   channelId: string
@@ -496,7 +504,7 @@ function slackMessageIdentity(payload: unknown): {
   const eventType = asString(event.type)
   if (eventType !== 'message' && eventType !== 'app_mention') return null
   const subtype = asString(event.subtype)
-  if ((subtype && subtype !== 'file_share') || asString(event.bot_id)) return null
+  if ((subtype && !admittedSubtypes.has(subtype)) || asString(event.bot_id)) return null
 
   const teamId = asString(body.team_id) || asString(event.team)
   const userId = asString(event.user)
@@ -618,25 +626,6 @@ export function slackTextMentionsBot(text: string, botUserId: string): boolean {
   return new RegExp(slackBotMentionPattern(botUserId), 'i').test(text)
 }
 
-function slackPayloadAuthorizedBotUserId(payload: unknown): string | null {
-  const body = asRecord(payload)
-  const teamId = asString(body.team_id) || asString(slackEvent(payload).team)
-  if (!Array.isArray(body.authorizations)) return null
-  if (teamId) {
-    for (const entry of body.authorizations) {
-      const auth = asRecord(entry)
-      const userId = asString(auth.user_id)
-      const authTeamId = asString(auth.team_id)
-      if (userId && (!authTeamId || authTeamId === teamId)) return userId
-    }
-  }
-  for (const entry of body.authorizations) {
-    const userId = asString(asRecord(entry).user_id)
-    if (userId) return userId
-  }
-  return null
-}
-
 function stripLeadingSlackMention(text: string): string {
   return text.replace(/^<@[A-Z0-9]+(?:\|[^>]*)?>\s*/i, '').trim()
 }
@@ -667,7 +656,7 @@ function slackMessageContent(
     options.stripLeadingMention ||
     Boolean(asString(options.stripBotUserId))
   if (!shouldStrip) return text.trim()
-  const botUserId = asString(options.stripBotUserId) || slackPayloadAuthorizedBotUserId(payload)
+  const botUserId = asString(options.stripBotUserId)
   return botUserId ? stripSlackBotMention(text, botUserId) : stripLeadingSlackMention(text)
 }
 
@@ -829,7 +818,7 @@ export function normalizeTelegramEnrollment(payload: unknown): ReaderEnrollmentC
 
 export function normalizeSlackEnrollment(payload: unknown): ReaderEnrollmentCommand | null {
   const body = asRecord(payload)
-  const message = slackMessageIdentity(payload)
+  const message = slackMessageIdentity(payload, SLACK_ENROLLMENT_SUBTYPES)
   if (message) {
     const match = message.text.match(/^(?:<@[A-Z0-9]+>\s*)?\/?verify\s+(\d{6})$/i)
     if (!match) return null
@@ -904,15 +893,19 @@ export function normalizeSlackMessage(
   const downloadAction = slackDownloadActionIdentity(payload)
   if (downloadAction) return downloadAction
 
-  const message = slackMessageIdentity(payload)
+  const message = slackMessageIdentity(payload, SLACK_MESSAGE_SUBTYPES)
   if (!message) return null
+  if (message.eventType === 'app_mention') {
+    // Slack sends a new post that mentions the app twice, as `message` and as
+    // `app_mention`; the `message` copy is the one that produces the message. An edit
+    // that adds a mention has no `message` copy that is admitted (it arrives as
+    // `message_changed`), so only an `app_mention` that carries `edited` goes on.
+    const edited = slackEvent(payload).edited
+    if (!edited || typeof edited !== 'object' || Array.isArray(edited)) return null
+  }
   if (message.text && /^(?:<@[A-Z0-9]+>\s*)?\/?verify\s+\d{6}$/i.test(message.text)) return null
   const content = slackMessageContent(payload, message.text, options)
-  const allowEmptyAppMentionForHydration =
-    message.eventType === 'app_mention' && message.text.trim().length > 0
-  if (!content && message.attachments.length === 0 && !allowEmptyAppMentionForHydration) {
-    return null
-  }
+  if (!content && message.attachments.length === 0) return null
   return {
     medium: 'slack',
     content,
@@ -923,7 +916,6 @@ export function normalizeSlackMessage(
     providerMessageTs: message.ts,
     threadTs: message.threadTs,
     slackEventKind: 'event_callback',
-    slackEventType: message.eventType,
     ...(message.attachments.length > 0 ? { attachments: message.attachments } : {}),
   }
 }

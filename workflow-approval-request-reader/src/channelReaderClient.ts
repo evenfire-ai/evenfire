@@ -111,7 +111,6 @@ export async function handoffSlackMessageToChannelReader(
     threadTs: command.threadTs ?? null,
     responseThreadTs,
     ...(command.slackEventKind ? { slackEventKind: command.slackEventKind } : {}),
-    ...(command.slackEventType ? { slackEventType: command.slackEventType } : {}),
     ...(hasAttachments ? { attachments: command.attachments } : {}),
     providerTarget: {
       hostRef: target.hostRef,

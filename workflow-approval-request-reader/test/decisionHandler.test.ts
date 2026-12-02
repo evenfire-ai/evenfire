@@ -379,7 +379,7 @@ describe('decisionHandler', () => {
       team_id: 'T123',
       event_id: 'Ev-envelope-1',
       event: {
-        type: 'app_mention',
+        type: 'message',
         user: 'U123',
         channel: 'C123',
         text: '<@UAPP> hello',
@@ -392,6 +392,72 @@ describe('decisionHandler', () => {
       providerEventId: 'slack:T123:C123:1710000000.000001',
       providerMessageTs: '1710000000.000001',
     })
+  })
+
+  it('normalizeSlackMessage returns no command for an app_mention without edited', () => {
+    // Key set of a captured Socket Mode app_mention envelope; every value is synthetic.
+    const appMention = {
+      token: 'fixture-verification-token',
+      team_id: 'T123',
+      api_app_id: 'A0FIXTURE01',
+      event: {
+        user: 'U123',
+        type: 'app_mention',
+        ts: '1710000980.000001',
+        client_msg_id: '00000000-0000-4000-8000-0000000000b1',
+        text: '<@UBOTID> hola',
+        team: 'T123',
+        blocks: [
+          {
+            type: 'rich_text',
+            block_id: 'blk01',
+            elements: [
+              {
+                type: 'rich_text_section',
+                elements: [
+                  { type: 'user', user_id: 'UBOTID' },
+                  { type: 'text', text: ' hola' },
+                ],
+              },
+            ],
+          },
+        ],
+        channel: 'C123',
+        event_ts: '1710000980.000001',
+      },
+      type: 'event_callback',
+      event_id: 'Ev0FIXTUREB1',
+      event_time: 1710000980,
+      authorizations: [
+        {
+          enterprise_id: null,
+          team_id: 'T123',
+          user_id: 'UBOTID',
+          is_bot: true,
+          is_enterprise_install: false,
+        },
+      ],
+      is_ext_shared_channel: false,
+      event_context: '4-fixture-event-context',
+    }
+    const strip = { stripLeadingMention: true, stripBotUserId: 'UBOTID' }
+
+    expect(normalizeSlackMessage(appMention)).toBeNull()
+    expect(normalizeSlackMessage(appMention, strip)).toBeNull()
+
+    const sameEnvelopeAsMessage = {
+      ...appMention,
+      event: { ...appMention.event, type: 'message' },
+    }
+    const command = normalizeSlackMessage(sameEnvelopeAsMessage, strip)
+    expect(command).toMatchObject({
+      medium: 'slack',
+      content: 'hola',
+      providerEventId: 'slack:T123:C123:00000000-0000-4000-8000-0000000000b1',
+      providerMessageTs: '1710000980.000001',
+      slackEventKind: 'event_callback',
+    })
+    expect('slackEventType' in (command as object)).toBe(false)
   })
 
   it('normalizes Slack workflow result button clicks as download messages', () => {
@@ -603,7 +669,6 @@ describe('Slack bot mention strip (R1-H1)', () => {
 
   it.each([
     ['R200', '<@UBOTID> hello', 'hello'],
-    ['R201', '<@UBOTID>', ''],
     ['R202', 'please <@UBOTID> do it', 'please do it'],
     ['R203', 'please analyze <@UBOTID>', 'please analyze'],
     ['R204', '<@UBOTID> a  b', 'a  b'],
@@ -620,9 +685,18 @@ describe('Slack bot mention strip (R1-H1)', () => {
     ['R211', 'hi<@UBOTID>there', 'hi there'],
     ['R212', 'fix <@UBOTID>\nnext', 'fix\nnext'],
   ])('%s strips only the bot mention from %j', (_row, text, expected) => {
-    expect(normalizeSlackMessage(slackPayload('app_mention', 'C123', text), STRIP)).toMatchObject({
+    expect(normalizeSlackMessage(slackPayload('message', 'C123', text), STRIP)).toMatchObject({
       content: expected,
     })
+  })
+
+  it('R201 gives no command for a post whose text is only the bot mention', () => {
+    expect(normalizeSlackMessage(slackPayload('app_mention', 'C123', '<@UBOTID>'), STRIP)).toBeNull()
+    expect(normalizeSlackMessage(slackPayload('message', 'C123', '<@UBOTID>'), STRIP)).toBeNull()
+    // The same payload with text after the mention still produces a command.
+    expect(
+      normalizeSlackMessage(slackPayload('message', 'C123', '<@UBOTID> hello'), STRIP)
+    ).toMatchObject({ content: 'hello' })
   })
 
   it('R213 leaves a DM message without strip options to the plain trim', () => {
@@ -634,12 +708,83 @@ describe('Slack bot mention strip (R1-H1)', () => {
   it('S203 strips a mention before a 200_000-blank run in linear time and keeps the run', () => {
     const text = '<@UBOTID> a' + ' '.repeat(200_000) + 'b'
     const started = performance.now()
-    const message = normalizeSlackMessage(slackPayload('app_mention', 'C123', text), STRIP)
+    const message = normalizeSlackMessage(slackPayload('message', 'C123', text), STRIP)
     const elapsedMs = performance.now() - started
     // Measured figure for the evidence log (G2-X200-cost records both variants).
     console.info(`S203 elapsed ${elapsedMs.toFixed(1)} ms`)
     expect(message?.content).toEqual('a' + ' '.repeat(200_000) + 'b')
     expect(message?.content).toHaveLength(200_002)
     expect(elapsedMs).toBeLessThan(1000)
+  })
+})
+
+describe('Slack file names', () => {
+  // A file object with the recorded file_share key set; only id, name and title vary.
+  function slackFile(id: string, name: string, title: string): Record<string, unknown> {
+    return {
+      created: 1710000000,
+      display_as_bot: false,
+      edit_link: `https://fixture-workspace.slack.com/files/U123/${id}/file/edit`,
+      editable: true,
+      external_type: '',
+      file_access: 'visible',
+      filetype: 'text',
+      has_rich_preview: false,
+      id,
+      is_external: false,
+      is_modified_by_ai: false,
+      is_public: false,
+      lines: 1,
+      lines_more: 0,
+      mimetype: 'text/plain',
+      mode: 'snippet',
+      name,
+      permalink: `https://fixture-workspace.slack.com/files/U123/${id}/file`,
+      permalink_public: `https://slack-files.com/T123-${id}-fixture`,
+      pretty_type: 'Plain Text',
+      preview: 'fixture text',
+      preview_highlight: '<div>fixture text</div>',
+      preview_is_truncated: false,
+      public_url_shared: false,
+      size: 12,
+      skipped_shares: true,
+      timestamp: 1710000000,
+      title,
+      url_private: `https://files.slack.com/files-pri/T123-${id}/file`,
+      url_private_download: `https://files.slack.com/files-pri/T123-${id}/download/file`,
+      user: 'U123',
+      user_team: 'T123',
+      username: '',
+    }
+  }
+
+  it('a Slack file takes its trimmed name, else its trimmed title', () => {
+    const command = normalizeSlackMessage({
+      type: 'event_callback',
+      team_id: 'T123',
+      event_id: 'Ev0FILENAMES01',
+      event: {
+        type: 'message',
+        subtype: 'file_share',
+        user: 'U123',
+        channel: 'D123',
+        channel_type: 'im',
+        text: '',
+        ts: '1710000980.000001',
+        event_ts: '1710000980.000001',
+        client_msg_id: '00000000-0000-4000-8000-0000000000c1',
+        files: [
+          slackFile('F0FIXTURE11', '   ', ' Report Q3 '),
+          slackFile('F0FIXTURE12', ' a.txt ', 'A text file'),
+          slackFile('F0FIXTURE13', '  ', '  '),
+        ],
+      },
+    })
+    // Same values as the Channel Reader's former file extractor gave for these files.
+    expect(command?.attachments?.map(item => [item.providerAttachmentId, item.filename])).toEqual([
+      ['F0FIXTURE11', 'Report Q3'],
+      ['F0FIXTURE12', 'a.txt'],
+      ['F0FIXTURE13', null],
+    ])
   })
 })

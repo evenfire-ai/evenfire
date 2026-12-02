@@ -21,7 +21,6 @@ export type SlackTargetVerificationResult =
       providerWorkspaceId: string
       replyOnlyWhenMentioned?: boolean
       replyInThreads?: boolean
-      botUserId?: string | null
       channelName: string
       channelNamespace: string
     }
@@ -243,9 +242,6 @@ export async function verifySlackTargetSignature(
     }
   }
 
-  const botUserId =
-    typeof body.botUserId === 'string' && body.botUserId.trim() ? body.botUserId.trim() : null
-
   return {
     ok: true,
     hostRef: String(body.hostRef || ''),
@@ -253,7 +249,6 @@ export async function verifySlackTargetSignature(
     providerWorkspaceId: String(body.providerWorkspaceId || ''),
     replyOnlyWhenMentioned: body.replyOnlyWhenMentioned === true,
     replyInThreads: body.replyInThreads === true,
-    ...(botUserId ? { botUserId } : {}),
     channelName: String(body.channelName || ''),
     channelNamespace: String(body.channelNamespace || ''),
   }

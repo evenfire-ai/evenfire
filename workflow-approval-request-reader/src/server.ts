@@ -61,9 +61,7 @@ const TEAMS_WORKFLOW_APPROVAL_ACTION_RE =
 const TEAMS_COMPACT_WORKFLOW_APPROVAL_ACTION_RE =
   /^(?:a|d):[A-Za-z0-9_-]{22}:(?:~[0-9a-f]{16}|[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?)(?::[0-9a-f]{16})?$/i
 
-type SlackTargetContext = SlackTargetHandoffContext & {
-  botUserId?: string | null
-}
+type SlackTargetContext = SlackTargetHandoffContext
 type TeamsTargetContext = TeamsTargetHandoffContext & {
   appId: string
   appName?: string
@@ -291,21 +289,20 @@ function slackEventText(payload: unknown): string {
   return asString(asRecord(asRecord(payload).event).text)
 }
 
+// The bot user of the target: the first authorization of the target's workspace (or
+// without a team) that has a user id and is not marked as a non-bot. Any other
+// authorization names someone else, so it gives no id and the leading-mention rule applies.
 function slackAuthorizedBotUserId(target: SlackTargetContext, payload: unknown): string | null {
   const body = asRecord(payload)
-  if (Array.isArray(body.authorizations)) {
-    for (const entry of body.authorizations) {
-      const auth = asRecord(entry)
-      const userId = asString(auth.user_id)
-      const teamId = asString(auth.team_id)
-      if (userId && (!teamId || teamId === target.providerWorkspaceId)) return userId
-    }
-    for (const entry of body.authorizations) {
-      const userId = asString(asRecord(entry).user_id)
-      if (userId) return userId
-    }
+  if (!Array.isArray(body.authorizations)) return null
+  for (const entry of body.authorizations) {
+    const auth = asRecord(entry)
+    const userId = asString(auth.user_id)
+    const teamId = asString(auth.team_id)
+    if (!userId || auth.is_bot === false) continue
+    if (!teamId || teamId === target.providerWorkspaceId) return userId
   }
-  return asString(target.botUserId) || null
+  return null
 }
 
 function slackEventStartsWithMention(payload: unknown): boolean {
@@ -351,7 +348,7 @@ function slackCanUseEvent(
   if (!channelId) return false
   const eventType = slackEventType(payload)
   if (!target.replyOnlyWhenMentioned) return eventType === 'message'
-  if (channelId.startsWith('D')) return eventType === 'message' || eventType === 'app_mention'
+  if (channelId.startsWith('D')) return eventType === 'message'
   if (eventType === 'message' && slackEventIsInlineApprovalCommand(payload)) return true
   if (eventType === 'app_mention') return true
   return eventType === 'message' && slackEventMentionsBot(target, payload)
@@ -634,7 +631,6 @@ async function providerAuthorized(
         providerWorkspaceId: result.providerWorkspaceId,
         replyInThreads: result.replyInThreads === true,
         replyOnlyWhenMentioned: result.replyOnlyWhenMentioned === true,
-        ...(result.botUserId ? { botUserId: result.botUserId } : {}),
       },
     }
   }
