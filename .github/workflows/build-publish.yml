@@ -49,10 +49,12 @@ on:
 
 # One run at a time per branch. dev's merge queue can land pull requests minutes
 # apart, and two overlapping runs can finish out of order: the older one would
-# then move :latest back to its build for an image both changed. A newer push
-# replaces a run still waiting here (GitHub keeps one waiting run per group).
-# The newer run diffs against the last push whose run succeeded, so it rebuilds
-# what the replaced one would have. A replaced manual run must be started again.
+# then move :latest back to its build for an image both changed. A run that
+# starts waiting here replaces the one already waiting (GitHub keeps one waiting
+# run per group, in no guaranteed order), whether it comes from a push or a
+# manual run. A replaced push's images ship with the next push's run, which
+# diffs against the last push whose run succeeded. A replaced manual run must be
+# started again.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: false
