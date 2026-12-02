@@ -16,8 +16,8 @@ require_contains() {
 }
 
 # A step name alone proves nothing: the registration is only useful when the
-# step carries the mcp-host gate and runs after the build that produces the
-# dist/ the fixture's SDK test imports. Both are asserted structurally so a
+# step carries the shard-1 gate (Build runs on shard 1 only) and runs after the
+# build that produces the dist/ the fixture's SDK test imports. Both are asserted structurally so a
 # future edit that moves or un-gates the step turns this contract red.
 require_step_gate() {
   local file="$1"
@@ -169,8 +169,8 @@ require_contains "${WORKFLOW}" "tests/e2e/fixtures/image-capabilities/sdk.test.m
 require_contains "${WORKFLOW}" "tests/e2e/fixtures/image-capabilities/provider.test.mjs" \
   "image-capabilities provider registration"
 require_step_gate "${WORKFLOW}" "Test image-capabilities fixtures and runner" \
-  "matrix.service == 'mcp-host'" \
-  "image-capabilities step mcp-host gate"
+  "matrix.shard == 1" \
+  "image-capabilities step shard-1 gate"
 require_step_after "${WORKFLOW}" "Test image-capabilities fixtures and runner" "Build" \
   "image-capabilities step ordered after Build in the same job"
 require_contains "${RUNNER}" 'bash "${SCRIPT_DIR}/ensure-e2e-deps.sh" tests/e2e' \
