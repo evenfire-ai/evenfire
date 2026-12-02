@@ -1797,11 +1797,39 @@ Delivery is dual-path:
    emits `sdk.notification` events. The Desktop App displays in-app + native OS
    notifications and ACKs via `POST /external/notifications/:id/ack`, marking the
    outbox row `sent` with `delivered_medium = desktop`.
-2. **Channel reader (fallback)** — after the desktop grace window
+2. **Channel reader (fallback)** — opt-in per user and off by default
+   (`user_notification_preferences.channel_fallback_enabled`; a user without a
+   preferences row has not opted in). Users turn it on in the Desktop App Settings or
+   in Profile UI (**Settings → Approval channels**). After the desktop grace window
    (`NOTIFICATION_DESKTOP_GRACE_SECONDS`, default 90s), channel-reader claims queued
-   rows and delivers to the user's preferred verified medium (`telegram` or `slack`)
-   from `user_notification_preferences`, or the most recently verified account when no
-   preference is set. Fallback can be disabled per user (`channel_fallback_enabled`).
+   rows only for users who opted in, and delivers each to the account the routing
+   order below selects.
+
+Turning the fallback on needs the opt-in marker. A
+`PUT /external/me/notification-preferences` with `channelFallbackEnabled: true` must
+also carry `channelFallbackOptIn: true`, unless the stored value is already `true`;
+otherwise control-api writes nothing and answers `409 channel_fallback_opt_in_required`.
+The Desktop App and Profile UI send the marker only when the user turns the fallback
+on, so a page or app that still holds an old `true` cannot turn it back on by saving
+another setting, and a Desktop build older than the marker cannot turn it on. Migration
+`0161_notification_channel_fallback_default_off` set the column default to `false`,
+turned the fallback off for every existing user, and cleared `preferred_medium` on rows
+that had no `preferred_account_id`.
+
+The same routing order applies to plugin notifications and to approval notifications
+without a conversational origin (`approval.requested` and `approval.updated`). Only
+plugin notifications check the opt-in, and the approval notifications on this path are
+claimed only by the Telegram reader:
+
+1. The preferred account is active and owned by the recipient: that account only.
+2. A preferred account is stored but is disabled or owned by another user: the
+   recipient's most recently verified active account. The stored preferred medium is
+   not consulted.
+3. No preferred account, and the preferred medium has an active account of the
+   recipient: that medium.
+4. Otherwise: the recipient's single active account with the greatest `verified_at`
+   (ties go to the greatest `id`), never any other account of its medium.
+5. No active account: nothing is delivered.
 
 Feature flag: `NOTIFICATIONS_DESKTOP_FIRST_ENABLED` (default `true`). When disabled,
 enqueue skips the grace hold so channel-reader can claim immediately.
