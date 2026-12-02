@@ -637,6 +637,19 @@ async function handleTeamsDecisionResult(
   await sendTeamsDecisionNotice(cfg, command, feedback, plan.notice.text, plan.notice.action)
 }
 
+/**
+ * The Slack retry number of a request: 0 without `x-slack-retry-num`, the header's number
+ * when it is digits only and a safe integer, and null for any other value (a sign,
+ * letters, or a repeated header, which Node joins with `, `). Slack sends 1 to 3.
+ */
+function parseSlackRetryNum(req: http.IncomingMessage): number | null {
+  const header = req.headers['x-slack-retry-num']
+  if (header === undefined) return 0
+  if (typeof header !== 'string' || !/^[0-9]+$/.test(header)) return null
+  const retryNum = Number(header)
+  return Number.isSafeInteger(retryNum) ? retryNum : null
+}
+
 async function providerAuthorized(
   cfg: typeof config,
   medium: string,
@@ -850,6 +863,18 @@ export function createServer(cfg = config): http.Server {
         writeJson(res, auth.status, { error: auth.error })
         return
       }
+      // Read once for every Slack request, before any dedupe mark, limiter or handoff.
+      let slackRetryNum = 0
+      if (medium === 'slack') {
+        const parsedRetryNum = parseSlackRetryNum(req)
+        if (parsedRetryNum === null) {
+          // The header value is not logged: it is outside Slack's signature.
+          log.warn('slack_retry_num_invalid', { targetId })
+          writeJson(res, 400, { error: 'invalid_slack_retry_num' })
+          return
+        }
+        slackRetryNum = parsedRetryNum
+      }
       stage = 'parse'
       if (slackParse !== null && !slackParse.ok) throw slackParse.error
       const payload =
@@ -931,7 +956,8 @@ export function createServer(cfg = config): http.Server {
         }
         const handoffSlackMessage = (
           message: ReaderMessageCommand,
-          mentionedTargetBot: boolean
+          mentionedTargetBot: boolean,
+          retryNum: number | null
         ): void => {
           stage = 'background_message'
           void handoffSlackMessageToChannelReader(
@@ -939,6 +965,7 @@ export function createServer(cfg = config): http.Server {
             slackTarget,
             message,
             mentionedTargetBot,
+            retryNum,
             slackDeadline - Date.now()
           )
             .then(result => {
@@ -1009,7 +1036,11 @@ export function createServer(cfg = config): http.Server {
               writeJson(res, 200, { ok: true, ignored: true })
               return
             }
-            handoffSlackMessage(handoffMessage, slackEventMentionsTargetBot(payload, botUserId))
+            handoffSlackMessage(
+              handoffMessage,
+              slackEventMentionsTargetBot(payload, botUserId),
+              slackRetryNum
+            )
             return
           }
           writeJson(res, 200, { ok: true, ignored: true })
@@ -1037,7 +1068,7 @@ export function createServer(cfg = config): http.Server {
             writeJson(res, 200, { ok: true, ignored: true })
             return
           }
-          handoffSlackMessage(actionMessage, false)
+          handoffSlackMessage(actionMessage, false, null)
           return
         }
       } else {
