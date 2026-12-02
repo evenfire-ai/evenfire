@@ -2200,16 +2200,24 @@ export class ChannelReader {
         return undecidedRequestId
       }
 
-      const failRun = async (reason: string): Promise<void> => {
-        if (finalDelivered || terminalDeliveryStarted || completionAnnounced) return
+      // Resolves 'latched' when it returned at entry because a terminal delivery
+      // started or the Host announced completion; the poll loop then ends the run.
+      const failRun = async (reason: string): Promise<'latched' | undefined> => {
+        if (finalDelivered) return
+        if (terminalDeliveryStarted || completionAnnounced) return 'latched'
         if (undecidedRequestId !== undefined) return
+        // A decision accepted while the read below is in flight moves the epoch;
+        // that run is the user's again, not a stuck one.
+        const failRunEpoch = approvalDecisionEpoch
         try {
           const delivered = await deliverFinalResult()
           if (delivered) return
           if ((await tokenAfterStatusEdits()) !== undefined) return
+          if (approvalDecisionEpoch !== failRunEpoch) return
         } catch (err) {
-          if ((await tokenAfterStatusEdits()) !== undefined) return
           logCaughtError('error', 'result_poll_failed', err, { taskId })
+          if ((await tokenAfterStatusEdits()) !== undefined) return
+          if (approvalDecisionEpoch !== failRunEpoch) return
           // The host was unreachable. Keep polling until the deadline so a
           // later completed answer can replace the apology.
           if (Date.now() < pollDeadline) {
@@ -2579,11 +2587,17 @@ export class ChannelReader {
           })
           if (finalDelivered || undecidedRequestId !== undefined) return
           if (Date.now() >= pollDeadline) {
-            await failRun('timed out')
-            if (undecidedRequestId !== undefined && !finalDelivered) return
-            closeStream()
-            resolveOnce()
-            return
+            const ended = await failRun('timed out')
+            if (finalDelivered || ended === 'latched') {
+              closeStream()
+              resolveOnce()
+              return
+            }
+            // An undecided prompt stops the loop and leaves the stream open.
+            if (undecidedRequestId !== undefined) return
+            // failRun returned with the run live (a decision during its read,
+            // or a deadline reset during it): keep reading.
+            continue
           }
           try {
             const delivered = await deliverFinalResult()
