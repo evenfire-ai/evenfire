@@ -439,6 +439,24 @@ class DeliverTeamsActivity implements fc.AsyncCommand<Model, Real> {
   }
 }
 
+/**
+ * Lets every delivery sent so far get its answer before the next command, through the
+ * run's scheduler. Only the fixed example uses it: generated runs keep every delivery in
+ * flight together.
+ */
+class SettleDeliveries implements fc.AsyncCommand<Model, Real> {
+  constructor(readonly scheduler: fc.Scheduler) {}
+  check(): boolean {
+    return true
+  }
+  async run(_model: Model, real: Real): Promise<void> {
+    await this.scheduler.waitFor(Promise.all(real.pending))
+  }
+  toString(): string {
+    return 'settle()'
+  }
+}
+
 const botArb = fc.constantFrom<BotKey>('A', 'B')
 const commandsArb = fc.commands(
   [
@@ -521,6 +539,7 @@ describe('provider event dedupe across channels, under any verification order', 
     let plainRequestsChecked = 0
     let admittedAliasDeliveries = 0
     let forwardedRetriesChecked = 0
+    const exampleScheduler = fc.schedulerFor([1, 2])
     await fc.assert(
       fc.asyncProperty(
         fc.record({
@@ -721,11 +740,29 @@ describe('provider event dedupe across channels, under any verification order', 
           controlApi.setSlackVerifyGate(null)
         }
       ),
-      // 180 runs: at 60, about one file run in 20 drew no forwarded retry, and the
-      // forwarded-retry witness below failed.
-      { numRuns: 180 }
+      {
+        numRuns: 60,
+        // Every run of the file checks a forwarded retry (PR01 X3): the first delivery of a
+        // message to an open target gets its answer, so it owns its key, then Slack retries
+        // the same envelope with retry header 1, which the reader forwards.
+        examples: [
+          [
+            {
+              gatedA: false,
+              gatedB: false,
+              messages: [{ text: `${mention(BOT_A_USER_ID)} status please`, dm: false }],
+              commands: [
+                new DeliverSlackMessage(0, 'A', 'message'),
+                new SettleDeliveries(exampleScheduler),
+                new RetrySlackDelivery(0),
+              ],
+              scheduler: exampleScheduler,
+            },
+          ],
+        ],
+      }
     )
-    expect(runs).toBeGreaterThanOrEqual(180)
+    expect(runs).toBeGreaterThanOrEqual(60)
     // Liveness witness: the property saw real hand-offs, not only ignored deliveries.
     expect(handoffsChecked).toBeGreaterThan(0)
     // Liveness witness: both kinds of signature check were compared with the model.
