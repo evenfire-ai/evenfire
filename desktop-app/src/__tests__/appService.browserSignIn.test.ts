@@ -2677,8 +2677,11 @@ describe('browser sign-in state reads, acknowledgement and the resume check', ()
     const before = service.getSessionGeneration()
     const logged = harness.bumpLog.length
     // From here on the push target throws. Logout's first advance, the first statement of its
-    // owner op, ends the waiting attempt `replaced` (D6).
+    // owner op, ends the waiting attempt `replaced` (D6). It records how many bumps the observer
+    // had logged when the push ran.
+    const bumpsAtPush: number[] = []
     pushTarget.mockImplementation(() => {
+      bumpsAtPush.push(harness.bumpLog.length - logged)
       throw failure
     })
 
@@ -2694,6 +2697,9 @@ describe('browser sign-in state reads, acknowledgement and the resume check', ()
     const replaced = { attemptId, phase: 'ended', outcome: 'replaced' }
     expect(pushTarget.mock.calls.slice(1)).toEqual([[replaced]])
     expect(pushTarget.mock.results.at(-1)?.type).toBe('throw')
+    // Deferred (#1668 R5-T1): the push ran after the setter returned, so the observer had logged
+    // logout's first bump. A push made inside the setter runs before the observer sees it.
+    expect(bumpsAtPush, 'the push ran after the setter returned').toEqual([1])
     expect(service.getBrowserSignInState()).toEqual(replaced)
     expect(warn.mock.calls.slice(warnedBefore)).toEqual([[PUSH_FAILED, 'Error']])
     expect(
