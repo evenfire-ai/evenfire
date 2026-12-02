@@ -103,9 +103,9 @@ describe('matchTypedGitRead', () => {
     ['git branch -a -vv', true],
     ['git tag -l --sort=-creatordate', true],
     ['git for-each-ref --sort=-committerdate --format=%(refname)', true],
-    ['git rev-list --count HEAD', true],
+    ['git rev-list --all', true],
     ['git describe --tags --always', true],
-    ['git shortlog -sn', true],
+    ['git shortlog HEAD', true],
     ['git ls-tree -r --name-only HEAD', true],
     ['git reflog -10', true],
     ['git remote -v', true],
@@ -116,6 +116,14 @@ describe('matchTypedGitRead', () => {
     ['git rev-parse --short HEAD', false],
     ['git branch --no-merged main', false],
     ['git log -n', false],
+    // N06: forms git_read's own validation rejects.
+    ['git rev-list --count HEAD', false],
+    ['git shortlog -sn', false],
+    ['git for-each-ref --format=%(worktreepath)', false],
+    ['git tag --sort=-v:refname', false],
+    ['git branch --sort=authordate', false],
+    ['git log --max-count=5000', false],
+    ['git for-each-ref refs/heads refs/tags', false],
   ])('%s is expressible as git_read: %s', (command, expressible) => {
     expect(matchTypedGitRead(command)).toMatchObject({ content: false, expressible })
   })
