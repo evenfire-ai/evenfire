@@ -37,6 +37,9 @@ const REBUILD_REQUEST_ANNOTATION = 'clerum.io/session-catalog-rebuild'
 const REBUILD_RESULT_ANNOTATION = 'clerum.io/session-catalog-rebuild-result'
 const REBUILD_STATUSES = Object.freeze(['pending', 'running', 'completed', 'failed', 'superseded'])
 const REBUILD_TERMINAL_STATUSES = Object.freeze(['completed', 'failed', 'superseded'])
+// Why one hide item was not hidden: it is malformed, or the user already has
+// as many hidden sessions as the server keeps (the per-user cap of C8).
+const HIDE_REJECTION_CODES = Object.freeze(['invalid_item', 'hidden_limit'])
 const REBUILD_ERRORS = Object.freeze([
   'timeout',
   'incomplete_pages',
@@ -935,7 +938,7 @@ function checkHideResponse(v) {
   for (const entry of v.rejected) {
     if (!isPlainObject(entry)) return 'invalid_rejected'
     if (!isIntInRange(entry.index, 0, MAX_HIDE_ITEMS - 1)) return 'invalid_rejected'
-    if (entry.code !== 'invalid_item') return 'invalid_rejected'
+    if (!HIDE_REJECTION_CODES.includes(entry.code)) return 'invalid_rejected'
   }
   return null
 }
@@ -963,6 +966,7 @@ module.exports = {
   MAX_INGEST_EVENTS,
   MAX_REBUILD_ROWS,
   MAX_HIDE_ITEMS,
+  HIDE_REJECTION_CODES,
   MAX_CURSOR_LENGTH,
   MIN_MS,
   MAX_MS,

@@ -19,13 +19,19 @@ import {
 } from '@clerum/session-catalog-contract'
 import { initDb } from '../src/db.js'
 import { sessionCatalogIngestDroppedTotal } from '../src/observability/metrics.js'
-import { sessionCatalogResultAnnotationFailedTotal } from '../src/observability/metrics.js'
+import {
+  sessionCatalogHostsNeedingRebuild,
+  sessionCatalogResultAnnotationFailedTotal,
+  setSessionCatalogNeedsRebuildSource,
+} from '../src/observability/metrics.js'
+import { countHostsNeedingRebuild } from '../src/services/sessionCatalog/readService.js'
 import {
   registerSessionCatalogRebuild,
   writeRebuildResultAnnotation,
 } from '../src/services/sessionCatalog/rebuildService.js'
 import { issueMcpHostAccessJwt } from '../src/utils/auth/mcpHostJwtToken.js'
 import { endPoolAndWaitForClients } from './helpers/realPostgresTeardown.js'
+import { grantUserAgent, readAll } from './helpers/sessionCatalogRead.js'
 import {
   SessionCatalogDatabase,
   databaseUrl,
@@ -98,10 +104,18 @@ describeRealPostgres('session catalog rebuild (C5/C5.1/C6) on real PostgreSQL', 
     h = new RebuildHarness({ pool: runtimePool!, timeoutMs: TIMEOUT_MS })
   })
 
-  // The observable catalog of a Host: the sessions a read would list
-  // (non-deleted rows), by chatId.
+  // The observable catalog of a Host: what the C7 read lists for the user
+  // with the Host granted, page by page, by chatId (T4). Every session here
+  // has the same lastActivityAt, so the keyset order is the chatId order.
   async function visible(hostRef: string) {
-    return (await db.rows(hostRef)).filter(r => !r.deleted).map(r => r.chatId)
+    await grantUserAgent(db.admin, userId, hostRef)
+    return (await readAll(runtimePool!, { userId, agent: hostRef })).map(i => i.chatId)
+  }
+
+  // The C7 item of one session, or undefined when the read does not list it.
+  async function item(hostRef: string, chatId: string) {
+    await grantUserAgent(db.admin, userId, hostRef)
+    return (await readAll(runtimePool!, { userId, agent: hostRef })).find(i => i.chatId === chatId)
   }
 
   async function row(hostRef: string, chatId: string) {
@@ -267,7 +281,8 @@ describeRealPostgres('session catalog rebuild (C5/C5.1/C6) on real PostgreSQL', 
       rowCount: 1,
     })
     expect(await visible(hostRef)).toEqual(['c1'])
-    expect(await row(hostRef, 'c1')).toMatchObject({ turnCount: 9, version: 30 })
+    expect(await row(hostRef, 'c1')).toMatchObject({ version: 30 })
+    expect(await item(hostRef, 'c1')).toMatchObject({ turnCount: 9 })
   })
 
   it('S-6 (H6): a live event between V and W_p converges to the page whichever lands first', async () => {
@@ -285,8 +300,10 @@ describeRealPostgres('session catalog rebuild (C5/C5.1/C6) on real PostgreSQL', 
     await h.ingest(hostRef, epoch, [upsertEvent(16, s(hostRef, 'c2', { turnCount: 2 }))])
     expect((await h.end(hostRef, nonce, attempt, 1)).status).toBe(200)
     expect(await visible(hostRef)).toEqual(['c1', 'c2'])
-    expect(await row(hostRef, 'c1')).toMatchObject({ turnCount: 5, version: 20 })
-    expect(await row(hostRef, 'c2')).toMatchObject({ turnCount: 6, version: 20 })
+    expect(await row(hostRef, 'c1')).toMatchObject({ version: 20 })
+    expect(await row(hostRef, 'c2')).toMatchObject({ version: 20 })
+    expect(await item(hostRef, 'c1')).toMatchObject({ turnCount: 5 })
+    expect(await item(hostRef, 'c2')).toMatchObject({ turnCount: 6 })
   })
 
   it('S-7 (H7): a snapshot row at exactly the stored version wins the tie and is kept by its mark', async () => {
@@ -300,7 +317,8 @@ describeRealPostgres('session catalog rebuild (C5/C5.1/C6) on real PostgreSQL', 
     expect((await h.end(hostRef, nonce, attempt, 1)).status).toBe(200)
     // version 20 <= V = 20: only the mark keeps it through the swap.
     expect(await visible(hostRef)).toEqual(['c1'])
-    expect(await row(hostRef, 'c1')).toMatchObject({ turnCount: 7, version: 20 })
+    expect(await row(hostRef, 'c1')).toMatchObject({ version: 20 })
+    expect(await item(hostRef, 'c1')).toMatchObject({ turnCount: 7 })
   })
 
   it('S-8 (H8): rows the Host no longer reports go in the swap, of an earlier epoch or at or below V', async () => {
@@ -356,6 +374,7 @@ describeRealPostgres('session catalog rebuild (C5/C5.1/C6) on real PostgreSQL', 
     const resend = await h.ingest(hostRef, epoch, [upsertEvent(2, s(hostRef, 'c1'))])
     expect(resend.status).toBe(200)
     expect(await db.rows(hostRef)).toEqual([])
+    expect(await visible(hostRef)).toEqual([])
   })
 
   it('S-13 (H13): a restarted Host raises the attempt; the old attempt is rejected and its unsent rows go', async () => {
@@ -791,6 +810,30 @@ describeRealPostgres('session catalog rebuild (C5/C5.1/C6) on real PostgreSQL', 
     expect(await statusOf(hostRef)).toMatchObject({ status: 'running', attempt })
     expect(await db.host(hostRef)).toMatchObject({ currentDbId: d, currentEpochSeq: 2 })
     expect(await visible(hostRef)).toEqual(['live'])
+  })
+
+  it('C4: the needs_rebuild gauge counts Hosts with an adopted epoch until a completed swap', async () => {
+    // The gauge reads the database at scrape time, so it sees every replica's
+    // writes; here it reads this suite's database.
+    setSessionCatalogNeedsRebuildSource(() => countHostsNeedingRebuild(runtimePool!), {
+      ttlMs: 0,
+    })
+    async function gauge() {
+      const { values } = await sessionCatalogHostsNeedingRebuild.get()
+      return values[0]?.value ?? 0
+    }
+    const hostRef = newHostRef()
+    const d = dbId()
+    const before = await gauge()
+    await h.ingest(hostRef, `${d}.1`, [upsertEvent(1, s(hostRef, 'c1'))])
+    expect(await gauge()).toBe(before + 1)
+    const nonce = newNonce()
+    await h.register(hostRef, nonce)
+    const attempt = await started(await h.start(hostRef, nonce, `${d}.2`, 0))
+    expect(await gauge()).toBe(before + 1)
+    await h.rows(hostRef, nonce, attempt, 0, [snapshotRow(s(hostRef, 'c1'), 1)])
+    expect((await h.end(hostRef, nonce, attempt, 1)).status).toBe(200)
+    expect(await gauge()).toBe(before)
   })
 
   it('S-29 (H32/E17): start adopts the rotated epoch, and end clears needs_rebuild without adopting', async () => {

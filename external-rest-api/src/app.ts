@@ -3,7 +3,7 @@ import cors from 'cors'
 import { STATUS_CODES } from 'node:http'
 import { config } from './config.js'
 import { ControlApiError, ControlApiPathError } from './controlApiClient.js'
-import { controlApiRetryAfterSeconds, unsignedIntegerHeader } from './http/controlApiRetry.js'
+import { controlApiRetryAfterSeconds, relayControlApiQuotaHeaders } from './http/controlApiRetry.js'
 import { invitationPasswordErrorHandler } from './http/passwordAdmissionError.js'
 import { sendPublicApiError } from './http/publicApiError.js'
 import { requireTrustedBrowserMutation } from './middleware/browserMutationGuard.js'
@@ -45,14 +45,6 @@ const GFS_UPLOAD_PART_PATH = /^\/api\/v1\/me\/gfs\/uploads\/[^/]+\/parts\/[0-9]+
 // last hop (as routes/gfs.ts does) so a hand-built ControlApiError cannot
 // publish arbitrary headers. `x-request-id` is never relayed here.
 const RETRY_AFTER_STATUSES = new Set([408, 425, 429, 502, 503, 504])
-const RATE_LIMIT_NUMERIC_HEADERS = [
-  'x-ratelimit-limit',
-  'x-ratelimit-remaining',
-  'x-ratelimit-reset',
-] as const
-// The IETF RateLimit fields are structured (`limit=30, remaining=0, reset=17`,
-// `30;w=60`), so they are relayed as control-api wrote them, like routes/gfs.ts.
-const RATE_LIMIT_STRUCTURED_HEADERS = ['ratelimit', 'ratelimit-policy'] as const
 
 function relayControlApiRetryHeaders(err: ControlApiError, res: Response): void {
   const headers = err.headers
@@ -60,16 +52,7 @@ function relayControlApiRetryHeaders(err: ControlApiError, res: Response): void 
     const retryAfter = controlApiRetryAfterSeconds(err)
     if (retryAfter !== undefined) res.setHeader('retry-after', String(retryAfter))
   }
-  if (err.status === 429) {
-    for (const name of RATE_LIMIT_NUMERIC_HEADERS) {
-      const value = unsignedIntegerHeader(headers[name])
-      if (value !== undefined) res.setHeader(name, String(value))
-    }
-    for (const name of RATE_LIMIT_STRUCTURED_HEADERS) {
-      const value = headers[name]
-      if (value) res.setHeader(name, value)
-    }
-  }
+  if (err.status === 429) relayControlApiQuotaHeaders(err, res)
   if (err.status === 503 && headers['cache-control']?.trim().toLowerCase() === 'no-store') {
     res.setHeader('cache-control', 'no-store')
   }
