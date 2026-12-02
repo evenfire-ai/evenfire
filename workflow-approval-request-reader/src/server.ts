@@ -1,6 +1,7 @@
 import { timingSafeEqual } from 'node:crypto'
 import http from 'node:http'
 import {
+  type ChannelReaderHandoffResult,
   type SlackTargetHandoffContext,
   type TeamsTargetHandoffContext,
   handoffSlackEnrollmentToChannelReader,
@@ -9,7 +10,7 @@ import {
   handoffTeamsFileConsentToChannelReader,
   handoffTeamsMessageToChannelReader,
 } from './channelReaderClient.js'
-import { config } from './config.js'
+import { config, SLACK_ACK_BUDGET_MS, SLACK_HANDOFF_RESERVE_MS } from './config.js'
 import {
   type SlackBotIdentityRequest,
   type SlackTargetMessageResult,
@@ -60,7 +61,10 @@ const rateLimitBuckets = new Map<string, { windowStartedAt: number; count: numbe
 // In-memory dedupe is a best-effort retry guard only. A rolling restart can
 // allow a Slack retry through again; downstream approval handling must remain
 // idempotent and authorization-backed.
-const processedProviderEvents = new Map<string, number>()
+// A Teams entry is its expiry time. A Slack entry also keeps the envelope `event_id` of
+// the delivery that wrote it, so a Slack retry of that delivery can be recognised.
+type SlackDedupeEntry = { expiresAt: number; slackEventId: string | null }
+const processedProviderEvents = new Map<string, number | SlackDedupeEntry>()
 const TEAMS_WORKFLOW_APPROVAL_ACTION_RE =
   /^(?:approve|deny|approved|denied|reject|rejected):[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?::sandbox-recipes\/[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?)?(?::[0-9a-f]{16})?$/i
 const TEAMS_COMPACT_WORKFLOW_APPROVAL_ACTION_RE =
@@ -397,7 +401,9 @@ function slackCanUseEvent(
   }
   if (!target.replyOnlyWhenMentioned) return eventType === 'message'
   if (channelId.startsWith('D')) return eventType === 'message' || eventType === 'app_mention'
-  if (eventType === 'app_mention') return true
+  // Outside a DM a mention-only target acts on its own mention only: an `app_mention`
+  // whose text mentions another app is not addressed to this one.
+  if (eventType === 'app_mention') return slackEventMentionsTargetBot(payload, botUserId)
   return eventType === 'message' && slackEventStartsWithMention(payload, botUserId)
 }
 
@@ -441,14 +447,75 @@ function slackCanUseEnrollmentEvent(
  */
 function markProviderEventSeen(communicationChannelRef: string, providerEventId: string): boolean {
   const now = Date.now()
-  for (const [key, expiresAt] of processedProviderEvents) {
-    if (expiresAt <= now) processedProviderEvents.delete(key)
-  }
-  const key = `${communicationChannelRef}\n${providerEventId}`
-  const expiresAt = processedProviderEvents.get(key)
-  if (expiresAt && expiresAt > now) return false
+  pruneExpiredProviderEvents(now)
+  const key = providerEventKey(communicationChannelRef, providerEventId)
+  const entry = processedProviderEvents.get(key)
+  if (entry !== undefined && dedupeEntryExpiresAt(entry) > now) return false
   processedProviderEvents.set(key, now + PROVIDER_EVENT_DEDUPE_TTL_MS)
   return true
+}
+
+function providerEventKey(communicationChannelRef: string, providerEventId: string): string {
+  return `${communicationChannelRef}\n${providerEventId}`
+}
+
+function dedupeEntryExpiresAt(entry: number | SlackDedupeEntry): number {
+  return typeof entry === 'number' ? entry : entry.expiresAt
+}
+
+/** Deletes every expired entry, Teams and Slack alike. */
+function pruneExpiredProviderEvents(now: number): void {
+  for (const [key, entry] of processedProviderEvents) {
+    if (dedupeEntryExpiresAt(entry) <= now) processedProviderEvents.delete(key)
+  }
+}
+
+/** The envelope `event_id` of a Slack Events API delivery; null for an interactive payload. */
+function slackEnvelopeEventId(payload: unknown): string | null {
+  return asString(asRecord(payload).event_id) || null
+}
+
+type SlackDeliverySite = 'message' | 'enrollment' | 'click'
+
+/**
+ * Decides, without writing, what one Slack delivery does with its channel's dedupe entry
+ * (keyed as in `markProviderEventSeen`):
+ * - no live entry: the delivery owns the key (`own`) and writes its entry before its
+ *   handoff (`claimSlackDelivery`);
+ * - at the message site, a Slack retry (retry number 1 or more) of the very envelope that
+ *   wrote the live entry is handed off again (`forward`) without touching the entry:
+ *   channel-reader holds the in-flight mark and decides;
+ * - any other delivery that meets a live entry is ignored: a twin envelope (another
+ *   `event_id`), a delivery with no `event_id`, a first delivery again, and every
+ *   enrollment or click, whose channel-reader paths have no mark of their own.
+ */
+function decideSlackDelivery(
+  key: string,
+  site: SlackDeliverySite,
+  slackEventId: string | null,
+  slackRetryNum: number
+): 'own' | 'forward' | 'ignore' {
+  pruneExpiredProviderEvents(Date.now())
+  const entry = processedProviderEvents.get(key)
+  if (entry === undefined) return 'own'
+  if (
+    site === 'message' &&
+    slackRetryNum >= 1 &&
+    slackEventId !== null &&
+    typeof entry !== 'number' &&
+    entry.slackEventId === slackEventId
+  ) {
+    return 'forward'
+  }
+  return 'ignore'
+}
+
+/** Writes the entry of a delivery that owns its key. */
+function claimSlackDelivery(key: string, slackEventId: string | null): void {
+  processedProviderEvents.set(key, {
+    expiresAt: Date.now() + PROVIDER_EVENT_DEDUPE_TTL_MS,
+    slackEventId,
+  })
 }
 
 async function logSlackDecisionFeedbackFailure(
@@ -635,13 +702,27 @@ async function handleTeamsDecisionResult(
   await sendTeamsDecisionNotice(cfg, command, feedback, plan.notice.text, plan.notice.action)
 }
 
+/**
+ * The Slack retry number of a request: 0 without `x-slack-retry-num`, the header's number
+ * when it is digits only and a safe integer, and null for any other value (a sign,
+ * letters, or a repeated header, which Node joins with `, `). Slack sends 1 to 3.
+ */
+function parseSlackRetryNum(req: http.IncomingMessage): number | null {
+  const header = req.headers['x-slack-retry-num']
+  if (header === undefined) return 0
+  if (typeof header !== 'string' || !/^[0-9]+$/.test(header)) return null
+  const retryNum = Number(header)
+  return Number.isSafeInteger(retryNum) ? retryNum : null
+}
+
 async function providerAuthorized(
   cfg: typeof config,
   medium: string,
   targetId: string | null,
   req: http.IncomingMessage,
   rawBody: Buffer,
-  slackBotIdentity: SlackBotIdentityRequest
+  slackBotIdentity: SlackBotIdentityRequest,
+  slackDeadline: number
 ): Promise<ProviderAuthResult> {
   if (medium === 'telegram') {
     if (!cfg.telegramWebhookSecret) {
@@ -659,7 +740,9 @@ async function providerAuthorized(
     if (!targetId) {
       return { ok: false, status: 400, error: 'slack_target_required' }
     }
-    const request = { targetId, timestamp, signature, rawBody }
+    // Verification may use the pre-ack budget minus the share kept for the handoff.
+    const waitMs = slackDeadline - Date.now() - SLACK_HANDOFF_RESERVE_MS
+    const request = { targetId, timestamp, signature, rawBody, waitMs }
     const result =
       slackBotIdentity === 'required'
         ? await verifySlackTargetSignature(cfg, { ...request, botIdentity: 'required' })
@@ -795,6 +878,9 @@ function teamsDecisionFeedbackContext(
 
 export function createServer(cfg = config): http.Server {
   return http.createServer(async (req, res) => {
+    // A Slack request is answered within SLACK_ACK_BUDGET_MS of its arrival, before
+    // Slack's own 3-second acknowledgement limit. Other media do not read it.
+    const slackDeadline = Date.now() + SLACK_ACK_BUDGET_MS
     let stage: RequestStage = 'route'
     let medium = ''
     try {
@@ -816,9 +902,19 @@ export function createServer(cfg = config): http.Server {
         writeJson(res, 404, { error: 'medium_disabled' })
         return
       }
-      if (!rateLimitAllowed(cfg, req, medium, targetId)) {
+      // A Slack request consumes its target's bucket after authentication, once, and only
+      // where the reader acts on it (`slackRateLimited`). Other media are counted here.
+      if (medium !== 'slack' && !rateLimitAllowed(cfg, req, medium, targetId)) {
         writeJson(res, 429, { error: 'rate_limited' })
         return
+      }
+      // Consumes the Slack target's bucket and, when it is spent, answers 429. Called once
+      // per request, right before a handoff or a decision submission, after the dedupe
+      // decision and before its entry is written, so a refused request writes no entry.
+      const slackRateLimited = (): boolean => {
+        if (rateLimitAllowed(cfg, req, medium, targetId)) return false
+        writeJson(res, 429, { error: 'rate_limited' })
+        return true
       }
 
       stage = 'body'
@@ -835,11 +931,24 @@ export function createServer(cfg = config): http.Server {
         targetId,
         req,
         rawBody,
-        needsBotIdentity ? 'required' : 'not_required'
+        needsBotIdentity ? 'required' : 'not_required',
+        slackDeadline
       )
       if (!auth.ok) {
         writeJson(res, auth.status, { error: auth.error })
         return
+      }
+      // Read once for every Slack request, before any dedupe mark, limiter or handoff.
+      let slackRetryNum = 0
+      if (medium === 'slack') {
+        const parsedRetryNum = parseSlackRetryNum(req)
+        if (parsedRetryNum === null) {
+          // The header value is not logged: it is outside Slack's signature.
+          log.warn('slack_retry_num_invalid', { targetId })
+          writeJson(res, 400, { error: 'invalid_slack_retry_num' })
+          return
+        }
+        slackRetryNum = parsedRetryNum
       }
       stage = 'parse'
       if (slackParse !== null && !slackParse.ok) throw slackParse.error
@@ -894,52 +1003,87 @@ export function createServer(cfg = config): http.Server {
       }
       if (medium === 'slack' && auth.slackTarget) {
         const slackTarget = auth.slackTarget
-        const handoffSlackEnrollment = (enrollment: ReaderEnrollmentCommand): void => {
-          stage = 'background_message'
-          void handoffSlackEnrollmentToChannelReader(
-            cfg,
-            slackTarget,
-            enrollment,
-            slackEventMessageTs(payload),
-            slackEventThreadTs(payload)
-          )
-            .then(result => {
-              if (!result.ok) {
-                log.warn('slack enrollment handoff failed', {
-                  status: result.status,
-                  error: result.error,
-                  providerChannelId: enrollment.providerChannelId,
-                })
-              }
+        // The reader answers Slack once the handoff has ended, in the same synchronous
+        // step as the settle of the dedupe entry the delivery owns (`ownedKey`, null when
+        // it wrote none): a retryable failure answers 503 so that Slack delivers the event
+        // again, and deletes that entry so that the retry is handed off; any other end
+        // answers 200 and keeps the entry. A definitive refusal is never retried.
+        const answerSlackHandoff = (
+          result: ChannelReaderHandoffResult,
+          ownedKey: string | null,
+          failureMessage: string,
+          context: Record<string, unknown>
+        ): void => {
+          if (result.ok) {
+            writeJson(res, 200, { ok: true })
+            return
+          }
+          if (result.retryable) {
+            if (ownedKey !== null) processedProviderEvents.delete(ownedKey)
+            log.warn('slack_handoff_transient', {
+              status: result.status,
+              error: result.error,
+              ...context,
             })
-            .catch(err => {
-              log.error('slack enrollment handoff crashed', {
-                error: err instanceof Error ? err.name : 'unknown_error',
-              })
-            })
+            writeJson(res, 503, { error: 'channel_reader_retry' })
+            return
+          }
+          log.warn(failureMessage, { status: result.status, error: result.error, ...context })
           writeJson(res, 200, { ok: true })
         }
-        const handoffSlackMessage = (
-          message: ReaderMessageCommand,
-          mentionedTargetBot: boolean
-        ): void => {
+        const handoffSlackEnrollment = async (
+          enrollment: ReaderEnrollmentCommand,
+          ownedKey: string | null
+        ): Promise<void> => {
           stage = 'background_message'
-          void handoffSlackMessageToChannelReader(cfg, slackTarget, message, mentionedTargetBot)
-            .then(result => {
-              if (!result.ok) {
-                log.warn('slack message handoff failed', {
-                  status: result.status,
-                  error: result.error,
-                  providerEventId: message.providerEventId,
-                })
-              }
+          let result: ChannelReaderHandoffResult
+          try {
+            result = await handoffSlackEnrollmentToChannelReader(
+              cfg,
+              slackTarget,
+              enrollment,
+              slackEventMessageTs(payload),
+              slackEventThreadTs(payload),
+              slackDeadline - Date.now()
+            )
+          } catch (err) {
+            log.error('slack enrollment handoff crashed', {
+              error: err instanceof Error ? err.name : 'unknown_error',
             })
-            .catch(err => {
-              log.error('slack message handoff crashed', {
-                error: err instanceof Error ? err.name : 'unknown_error',
-              })
+            writeJson(res, 200, { ok: true })
+            return
+          }
+          answerSlackHandoff(result, ownedKey, 'slack enrollment handoff failed', {
+            providerChannelId: enrollment.providerChannelId,
+          })
+        }
+        const handoffSlackMessage = async (
+          message: ReaderMessageCommand,
+          mentionedTargetBot: boolean,
+          retryNum: number | null,
+          ownedKey: string | null
+        ): Promise<void> => {
+          stage = 'background_message'
+          let result: ChannelReaderHandoffResult
+          try {
+            result = await handoffSlackMessageToChannelReader(
+              cfg,
+              slackTarget,
+              message,
+              mentionedTargetBot,
+              retryNum,
+              slackDeadline - Date.now()
+            )
+          } catch (err) {
+            log.error('slack message handoff crashed', {
+              error: err instanceof Error ? err.name : 'unknown_error',
             })
-          writeJson(res, 200, { ok: true })
+            writeJson(res, 200, { ok: true })
+            return
+          }
+          answerSlackHandoff(result, ownedKey, 'slack message handoff failed', {
+            providerEventId: message.providerEventId,
+          })
         }
 
         // Branch 1: a message (a payload with message identity). control-api read the
@@ -959,14 +1103,27 @@ export function createServer(cfg = config): http.Server {
               writeJson(res, 200, { ok: true, ignored: true })
               return
             }
-            if (
-              enrollment.providerEventId &&
-              !markProviderEventSeen(slackTarget.communicationChannelRef, enrollment.providerEventId)
-            ) {
-              writeJson(res, 200, { ok: true, ignored: true })
+            let ownedKey: string | null = null
+            if (enrollment.providerEventId) {
+              const dedupeKey = providerEventKey(
+                slackTarget.communicationChannelRef,
+                enrollment.providerEventId
+              )
+              const slackEventId = slackEnvelopeEventId(payload)
+              if (
+                decideSlackDelivery(dedupeKey, 'enrollment', slackEventId, slackRetryNum) ===
+                'ignore'
+              ) {
+                writeJson(res, 200, { ok: true, ignored: true })
+                return
+              }
+              if (slackRateLimited()) return
+              claimSlackDelivery(dedupeKey, slackEventId)
+              ownedKey = dedupeKey
+            } else if (slackRateLimited()) {
               return
             }
-            handoffSlackEnrollment(enrollment)
+            await handoffSlackEnrollment(enrollment, ownedKey)
             return
           }
           const message = normalizeSlackEventMessage(payload, { botUserId })
@@ -989,11 +1146,24 @@ export function createServer(cfg = config): http.Server {
               writeJson(res, 200, { ok: true, ignored: true })
               return
             }
-            if (!markProviderEventSeen(slackTarget.communicationChannelRef, handoffMessage.providerEventId)) {
+            const dedupeKey = providerEventKey(
+              slackTarget.communicationChannelRef,
+              handoffMessage.providerEventId
+            )
+            const slackEventId = slackEnvelopeEventId(payload)
+            const delivery = decideSlackDelivery(dedupeKey, 'message', slackEventId, slackRetryNum)
+            if (delivery === 'ignore') {
               writeJson(res, 200, { ok: true, ignored: true })
               return
             }
-            handoffSlackMessage(handoffMessage, slackEventMentionsTargetBot(payload, botUserId))
+            if (slackRateLimited()) return
+            if (delivery === 'own') claimSlackDelivery(dedupeKey, slackEventId)
+            await handoffSlackMessage(
+              handoffMessage,
+              slackEventMentionsTargetBot(payload, botUserId),
+              slackRetryNum,
+              delivery === 'own' ? dedupeKey : null
+            )
             return
           }
           writeJson(res, 200, { ok: true, ignored: true })
@@ -1012,16 +1182,23 @@ export function createServer(cfg = config): http.Server {
         // which keeps the decision path's answer). None of these reads a mention.
         const actionEnrollment = normalizeSlackActionEnrollment(payload)
         if (actionEnrollment) {
-          handoffSlackEnrollment(actionEnrollment)
+          if (slackRateLimited()) return
+          await handoffSlackEnrollment(actionEnrollment, null)
           return
         }
         const actionMessage = normalizeSlackActionMessage(payload)
         if (actionMessage) {
-          if (!markProviderEventSeen(slackTarget.communicationChannelRef, actionMessage.providerEventId)) {
+          const dedupeKey = providerEventKey(
+            slackTarget.communicationChannelRef,
+            actionMessage.providerEventId
+          )
+          if (decideSlackDelivery(dedupeKey, 'click', null, slackRetryNum) === 'ignore') {
             writeJson(res, 200, { ok: true, ignored: true })
             return
           }
-          handoffSlackMessage(actionMessage, false)
+          if (slackRateLimited()) return
+          claimSlackDelivery(dedupeKey, null)
+          await handoffSlackMessage(actionMessage, false, null, dedupeKey)
           return
         }
       } else {
@@ -1121,6 +1298,7 @@ export function createServer(cfg = config): http.Server {
             : command
 
       if (medium === 'slack' && isSlackBlockActions(payload)) {
+        if (slackRateLimited()) return
         stage = 'background_message'
         submitSlackDecisionInBackground(
           cfg,
@@ -1147,6 +1325,7 @@ export function createServer(cfg = config): http.Server {
         return
       }
 
+      if (medium === 'slack' && slackRateLimited()) return
       stage = 'mcp_host'
       const result = await submitMcpHostDecision(cfg, routedCommand)
       const { status, ...body } = result

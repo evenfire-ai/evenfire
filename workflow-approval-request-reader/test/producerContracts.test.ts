@@ -42,6 +42,7 @@ const verifyRequest = {
   timestamp: '1764500000',
   signature: 'v0=fake-signature',
   rawBody: Buffer.from('{"type":"event_callback"}'),
+  waitMs: 1500,
 }
 // The slack.message hand-off body this package posts; channel-reader's tests feed
 // this file to its hand-off handler.
@@ -198,7 +199,9 @@ describe('bodies exchanged with the real producers and consumers', () => {
           replyOnlyWhenMentioned: true,
         },
         command!,
-        true
+        true,
+        0,
+        2500
       )
     ).resolves.toEqual({ ok: true })
 

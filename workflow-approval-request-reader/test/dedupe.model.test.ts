@@ -12,7 +12,7 @@ import fc from 'fast-check'
 import type http from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
-import type { ReaderConfig } from '../src/config.js'
+import { SLACK_ACK_BUDGET_MS, type ReaderConfig } from '../src/config.js'
 import {
   BOT_A_USER_ID,
   BOT_B_USER_ID,
@@ -160,6 +160,8 @@ type SlackDelivery = {
   payload: Record<string, unknown>
   /** Absent for a bot's own post. */
   message?: SlackMessage
+  /** Delivered with `x-slack-retry-num: 1`. */
+  retry: boolean
 }
 
 function modelPassesGate(delivery: SlackDelivery): boolean {
@@ -168,7 +170,8 @@ function modelPassesGate(delivery: SlackDelivery): boolean {
   if (modelIsCommand(message.text, target.botUserId)) return true
   if (!target.replyOnlyWhenMentioned) return eventType === 'message'
   if (message.dm) return true
-  if (eventType === 'app_mention') return true
+  // Outside a DM an app_mention counts only when its text mentions this target's bot.
+  if (eventType === 'app_mention') return message.text.includes(mention(target.botUserId))
   return modelLeadsWithOwnMention(message.text, target.botUserId)
 }
 
@@ -188,6 +191,34 @@ function modelContent(delivery: SlackDelivery): string {
     return message.text.slice(own.length).trim()
   }
   return message.text.trim()
+}
+
+/** The envelope id Slack gives each delivery; a Slack retry repeats it. */
+function modelEnvelopeId(delivery: SlackDelivery): string {
+  return String(delivery.payload.event_id)
+}
+
+/**
+ * The hand-offs one (channel, event) key may produce, from PR01 X3: the first delivery
+ * the reader decides owns the key and is handed off; a later Slack retry of the owner's
+ * envelope is handed off again; every other delivery is ignored. The order of the
+ * decisions is the scheduler's, so the owner is any admitted delivery. Returns whether
+ * some owner explains `total` hand-offs of which `firstDeliveries` carry retry number 0.
+ */
+function modelKeyHandoffsPossible(
+  admitted: SlackDelivery[],
+  total: number,
+  firstDeliveries: number
+): boolean {
+  return admitted.some(owner => {
+    const forwarded = admitted.filter(
+      delivery =>
+        delivery !== owner &&
+        delivery.retry &&
+        modelEnvelopeId(delivery) === modelEnvelopeId(owner)
+    ).length
+    return total === 1 + forwarded && firstDeliveries === (owner.retry ? 0 : 1)
+  })
 }
 
 /** The provider event id as before this change: workspace, channel and Slack's message id. */
@@ -305,7 +336,7 @@ class DeliverSlackMessage implements fc.AsyncCommand<Model, Real> {
       channel: message.channel,
       user: HUMAN_USER_ID,
     })
-    model.slackDeliveries.push({ target, eventType: this.eventType, payload, message })
+    model.slackDeliveries.push({ target, eventType: this.eventType, payload, message, retry: false })
     real.pending.push(postToReader('slack', target.targetId, payload, slackHeaders(false)))
   }
   toString(): string {
@@ -320,7 +351,7 @@ class RetrySlackDelivery implements fc.AsyncCommand<Model, Real> {
   }
   async run(model: Model, real: Real): Promise<void> {
     const original = model.slackDeliveries[this.deliveryIndex % model.slackDeliveries.length]!
-    model.slackDeliveries.push(original)
+    model.slackDeliveries.push({ ...original, retry: true })
     real.pending.push(
       postToReader('slack', original.target.targetId, original.payload, slackHeaders(true))
     )
@@ -338,7 +369,7 @@ class RedeliverToOtherUrl implements fc.AsyncCommand<Model, Real> {
   async run(model: Model, real: Real): Promise<void> {
     const original = model.slackDeliveries[this.deliveryIndex % model.slackDeliveries.length]!
     const target = SLACK_OTHER_URL.get(original.target.targetId)!
-    model.slackDeliveries.push({ ...original, target })
+    model.slackDeliveries.push({ ...original, target, retry: false })
     real.pending.push(postToReader('slack', target.targetId, original.payload, slackHeaders(false)))
   }
   toString(): string {
@@ -361,7 +392,7 @@ class DeliverBotPost implements fc.AsyncCommand<Model, Real> {
       ts: `${1950000000 + botPostSequence}.000200`,
       botUserId: model.slackTargets[this.author].botUserId,
     })
-    model.slackDeliveries.push({ target, eventType: 'message', payload })
+    model.slackDeliveries.push({ target, eventType: 'message', payload, retry: false })
     real.pending.push(postToReader('slack', target.targetId, payload, slackHeaders(false)))
   }
   toString(): string {
@@ -405,6 +436,24 @@ class DeliverTeamsActivity implements fc.AsyncCommand<Model, Real> {
   }
   toString(): string {
     return `teams(activity ${this.activityIndex}, target ${this.targetIndex})`
+  }
+}
+
+/**
+ * Lets every delivery sent so far get its answer before the next command, through the
+ * run's scheduler. Only the fixed example uses it: generated runs keep every delivery in
+ * flight together.
+ */
+class SettleDeliveries implements fc.AsyncCommand<Model, Real> {
+  constructor(readonly scheduler: fc.Scheduler) {}
+  check(): boolean {
+    return true
+  }
+  async run(_model: Model, real: Real): Promise<void> {
+    await this.scheduler.waitFor(Promise.all(real.pending))
+  }
+  toString(): string {
+    return 'settle()'
   }
 }
 
@@ -489,6 +538,8 @@ describe('provider event dedupe across channels, under any verification order', 
     let identityRequestsChecked = 0
     let plainRequestsChecked = 0
     let admittedAliasDeliveries = 0
+    let forwardedRetriesChecked = 0
+    const exampleScheduler = fc.schedulerFor([1, 2])
     await fc.assert(
       fc.asyncProperty(
         fc.record({
@@ -610,9 +661,10 @@ describe('provider event dedupe across channels, under any verification order', 
           )
           expect(slackHandoffs.length + teamsHandoffs.length).toBe(channelReader.handoffs.length)
 
-          // Exactly one hand-off per (channel, event) the gate admits, whatever the
-          // other channel received, whichever URL of the channel delivered it, and in
-          // whatever order the checks answered.
+          // Hand-offs per (channel, event) the gate admits, whatever the other channel
+          // received, whichever URL of the channel delivered it, and in whatever order the
+          // checks answered: one for the owner, plus one per Slack retry of the owner's
+          // envelope (PR01 X3).
           const handoffChannelRef = (handoff: (typeof channelReader.handoffs)[number]) => {
             const providerTarget = handoff.body.providerTarget as {
               communicationChannelNamespace: string
@@ -623,8 +675,23 @@ describe('provider event dedupe across channels, under any verification order', 
           const actualKeys = slackHandoffs.map(
             handoff => `${handoffChannelRef(handoff)} ${String(handoff.body.providerEventId)}`
           )
-          expect(new Set(actualKeys).size).toBe(actualKeys.length)
-          expect([...actualKeys].sort()).toEqual([...expected.keys()].sort())
+          expect([...new Set(actualKeys)].sort()).toEqual([...expected.keys()].sort())
+          for (const [key, entry] of expected) {
+            const keyHandoffs = slackHandoffs.filter(
+              (_handoff, index) => actualKeys[index] === key
+            )
+            const firstDeliveries = keyHandoffs.filter(
+              handoff => handoff.body.slackRetryNum === 0
+            ).length
+            // Every Events API hand-off carries 0 or the retry header's 1.
+            expect(
+              keyHandoffs.every(handoff => [0, 1].includes(Number(handoff.body.slackRetryNum)))
+            ).toBe(true)
+            expect(
+              modelKeyHandoffsPossible(entry.gateAllowedBy, keyHandoffs.length, firstDeliveries)
+            ).toBe(true)
+            forwardedRetriesChecked += keyHandoffs.length - 1
+          }
           const actualTeamsKeys = teamsHandoffs.map(
             handoff => `${handoffChannelRef(handoff)} ${String(handoff.body.providerEventId)}`
           )
@@ -673,7 +740,27 @@ describe('provider event dedupe across channels, under any verification order', 
           controlApi.setSlackVerifyGate(null)
         }
       ),
-      { numRuns: 60 }
+      {
+        numRuns: 60,
+        // Every run of the file checks a forwarded retry (PR01 X3): the first delivery of a
+        // message to an open target gets its answer, so it owns its key, then Slack retries
+        // the same envelope with retry header 1, which the reader forwards.
+        examples: [
+          [
+            {
+              gatedA: false,
+              gatedB: false,
+              messages: [{ text: `${mention(BOT_A_USER_ID)} status please`, dm: false }],
+              commands: [
+                new DeliverSlackMessage(0, 'A', 'message'),
+                new SettleDeliveries(exampleScheduler),
+                new RetrySlackDelivery(0),
+              ],
+              scheduler: exampleScheduler,
+            },
+          ],
+        ],
+      }
     )
     expect(runs).toBeGreaterThanOrEqual(60)
     // Liveness witness: the property saw real hand-offs, not only ignored deliveries.
@@ -683,5 +770,449 @@ describe('provider event dedupe across channels, under any verification order', 
     expect(plainRequestsChecked).toBeGreaterThan(0)
     // Liveness witness: some event the gate admits reached a channel through its alias URL.
     expect(admittedAliasDeliveries).toBeGreaterThan(0)
+    // Liveness witness: some Slack retry was forwarded to channel-reader (PR01 X3).
+    expect(forwardedRetriesChecked).toBeGreaterThan(0)
+  }, 120_000)
+})
+
+// ---------------------------------------------------------------------------
+// PR01 X2, X3, X17: Slack acknowledgement and the reader's dedupe entries
+// ---------------------------------------------------------------------------
+
+/** What the fake channel-reader answers to one hand-off. */
+type AckAnswer = 'ok' | 'definitive' | 'transient' | 'in_flight' | 'drop'
+/** The retry header a delivery carries: none, a number Slack sends, or a malformed value. */
+type AckRetryHeader = 'absent' | '0' | '1' | '2' | '3' | 'malformed'
+type AckKind = 'message' | 'twin' | 'click' | 'enrollment'
+
+const ACK_ANSWERS: readonly AckAnswer[] = ['ok', 'definitive', 'transient', 'in_flight', 'drop']
+const ACK_RETRYABLE = new Set<AckAnswer>(['transient', 'in_flight', 'drop'])
+const ACK_POLICY_SIZE = 16
+
+/** One event of the run: its tag, which every hand-off of it carries, and its envelopes. */
+type AckEvent = {
+  kind: 'message' | 'click' | 'enrollment'
+  tag: string
+  /** Envelopes, as Slack sends each one again on a retry; a message also has its twin. */
+  envelope: Record<string, unknown>
+  twin?: Record<string, unknown>
+}
+
+type AckDelivery = {
+  event: AckEvent
+  kind: AckKind
+  retry: AckRetryHeader
+  sentAt: number
+}
+
+type AckModel = { events: AckEvent[]; deliveries: AckDelivery[] }
+type AckReal = { pending: Pending[] }
+
+/** The retry number C0 reads from a header, or null for a malformed one. */
+function modelRetryNum(retry: AckRetryHeader): number | null {
+  if (retry === 'malformed') return null
+  return retry === 'absent' ? 0 : Number(retry)
+}
+
+/**
+ * The policy key of a hand-off: its event's tag and, for an Events API message, its retry
+ * number.
+ */
+function modelPolicyKey(event: AckEvent, retryNum: number | null): string {
+  return event.kind === 'message' ? `${event.tag}#${retryNum}` : `${event.tag}#none`
+}
+
+function modelAnswerFor(policy: readonly AckAnswer[], key: string): AckAnswer {
+  let hash = 0
+  for (const char of key) hash = (hash * 31 + char.charCodeAt(0)) % 1_000_003
+  return policy[hash % policy.length]!
+}
+
+/** The policy key of a hand-off as the fake channel-reader received it. */
+function handoffPolicyKey(body: Record<string, unknown>): string {
+  if (body.kind === 'slack.enrollment') return `${String(body.nonce)}#none`
+  const tag = String(body.content).split(' ').at(-1)
+  return 'slackRetryNum' in body ? `${tag}#${String(body.slackRetryNum)}` : `${tag}#none`
+}
+
+function ackHeaders(retry: AckRetryHeader): Record<string, string> {
+  return {
+    'x-slack-request-timestamp': `${Math.floor(Date.now() / 1000)}`,
+    'x-slack-signature': 'v0=fake-signature',
+    ...(retry === 'absent'
+      ? {}
+      : { 'x-slack-retry-num': retry === 'malformed' ? '1, 2' : retry }),
+  }
+}
+
+const ACK_TARGET: FakeSlackTarget = {
+  targetId: 'slack:model-ack',
+  hostRef: 'host-model-ack',
+  namespace: 'channels',
+  name: 'slack-model-ack',
+  botUserId: BOT_A_USER_ID,
+  providerWorkspaceId: SLACK_TEAM_ID,
+  replyOnlyWhenMentioned: true,
+}
+/**
+ * One target id per run, all for ACK_TARGET's channel: the reader keys its rate-limit
+ * bucket by target id, so each run starts with an empty bucket (K-3).
+ */
+const ACK_RUN_TARGETS: FakeSlackTarget[] = Array.from({ length: 1000 }, (_, run) => ({
+  ...ACK_TARGET,
+  targetId: `${ACK_TARGET.targetId}-run-${run}`,
+}))
+/** More than a run can spend: 12 deliveries and one probe per event. */
+const ACK_BUCKET_CAPACITY = 24
+
+let ackReaderBaseUrl = ''
+let ackTargetId = ''
+
+function postAck(payload: Record<string, unknown>, kind: AckKind, retry: AckRetryHeader): Pending {
+  const form = kind === 'click'
+  return fetch(`${ackReaderBaseUrl}/webhooks/slack/${encodeURIComponent(ackTargetId)}`, {
+    method: 'POST',
+    headers: {
+      'content-type': form ? 'application/x-www-form-urlencoded' : 'application/json',
+      ...ackHeaders(retry),
+    },
+    body: form
+      ? new URLSearchParams({ payload: JSON.stringify(payload) }).toString()
+      : JSON.stringify(payload),
+  }).then(async response => ({ status: response.status, body: await response.json() }))
+}
+
+class DeliverAck implements fc.AsyncCommand<AckModel, AckReal> {
+  constructor(
+    readonly eventIndex: number,
+    readonly twin: boolean,
+    readonly retry: AckRetryHeader
+  ) {}
+  check(): boolean {
+    return true
+  }
+  async run(model: AckModel, real: AckReal): Promise<void> {
+    const event = model.events[this.eventIndex % model.events.length]!
+    const kind: AckKind = event.kind === 'message' && this.twin ? 'twin' : event.kind
+    const payload = kind === 'twin' ? event.twin! : event.envelope
+    model.deliveries.push({ event, kind, retry: this.retry, sentAt: Date.now() })
+    real.pending.push(postAck(payload, kind, this.retry))
+  }
+  toString(): string {
+    return `deliver(event ${this.eventIndex}, ${this.twin ? 'twin' : 'own'}, ${this.retry})`
+  }
+}
+
+const ackCommandsArb = fc.commands(
+  [
+    fc
+      .tuple(
+        fc.nat(),
+        fc.boolean(),
+        fc.constantFrom<AckRetryHeader>('absent', '0', '1', '2', '3', 'malformed')
+      )
+      .map(([index, twin, retry]) => new DeliverAck(index, twin, retry)),
+  ],
+  { maxCommands: 12 }
+)
+
+describe('slack ack and marks', () => {
+  let controlApi: FakeControlApi
+  let channelReader: FakeChannelReader
+  let reader: http.Server
+  let eventSequence = 0
+
+  beforeAll(async () => {
+    const { createServer } = await import('../src/server.js')
+    controlApi = await startFakeControlApi({ slackTargets: ACK_RUN_TARGETS })
+    channelReader = await startFakeChannelReader()
+    reader = createServer({
+      port: 0,
+      mcpHostBaseUrl: 'http://wf-model-mcp-host.sandbox-recipes.svc.cluster.local:8080',
+      mcpHostRef: 'sandbox-recipes/model',
+      mcpHostTargets: [],
+      enabledMedia: new Set(['slack']),
+      mcpHostTimeoutMs: 5000,
+      mcpHostMessageTimeoutMs: 120_000,
+      rateLimitWindowMs: 60_000,
+      rateLimitMaxRequests: ACK_BUCKET_CAPACITY,
+      controlApiBaseUrl: controlApi.baseUrl,
+      controlApiToken: 'control-api-test-token',
+      controlApiTimeoutMs: 10_000,
+      channelReaderUrlTemplate: channelReader.urlTemplate,
+      channelReaderHandoffToken: 'handoff-test-token',
+      channelReaderHandoffTimeoutMs: 10_000,
+    })
+    await new Promise<void>(resolve => reader.listen(0, '127.0.0.1', resolve))
+    const url = new URL('http://127.0.0.1')
+    url.port = String((reader.address() as AddressInfo).port)
+    ackReaderBaseUrl = url.toString().replace(/\/+$/, '')
+  })
+
+  afterAll(async () => {
+    reader.closeAllConnections()
+    await new Promise<void>(resolve => reader.close(() => resolve()))
+    await controlApi.close()
+    await channelReader.close()
+  })
+
+  /** Builds the run's events with tags no other run uses. */
+  function ackEvents(kinds: Array<AckEvent['kind']>): AckEvent[] {
+    return kinds.map(kind => {
+      eventSequence += 1
+      const ts = `${1950000000 + eventSequence}.000400`
+      if (kind === 'click') {
+        // A tool-approval action value carries a 16-character id.
+        const tag = `mdlClick${String(eventSequence).padStart(8, '0')}`
+        const value = `tool:a:${tag}`
+        return {
+          kind,
+          tag: value,
+          envelope: {
+            type: 'block_actions',
+            trigger_id: `model-trigger-${eventSequence}`,
+            user: { id: HUMAN_USER_ID },
+            team: { id: SLACK_TEAM_ID },
+            channel: { id: SLACK_CHANNEL_ID },
+            message: { ts },
+            actions: [{ value }],
+          },
+        }
+      }
+      if (kind === 'enrollment') {
+        const nonce = String(100000 + eventSequence)
+        return {
+          kind,
+          tag: nonce,
+          envelope: slackHumanEvent({
+            eventType: 'message',
+            text: `${mention(BOT_A_USER_ID)} verify ${nonce}`,
+            ts,
+          }),
+        }
+      }
+      const tag = `note${eventSequence}`
+      const text = `${mention(BOT_A_USER_ID)} model ${tag}`
+      return {
+        kind,
+        tag,
+        // Slack's twin envelopes: an app_mention and a message for one post, each with
+        // its own event_id and the same client_msg_id.
+        envelope: slackHumanEvent({ eventType: 'message', text, ts }),
+        twin: slackHumanEvent({ eventType: 'app_mention', text, ts }),
+      }
+    })
+  }
+
+  /** A fresh delivery of the event's key, answered at once, to read whether an entry is live. */
+  async function probeIsIgnored(event: AckEvent): Promise<boolean> {
+    let payload: Record<string, unknown>
+    if (event.kind === 'click') {
+      payload = event.envelope
+    } else {
+      const inner = event.envelope.event as { type: SlackEventType; text: string; ts: string }
+      payload = slackHumanEvent({ eventType: 'message', text: inner.text, ts: inner.ts })
+    }
+    const answer = await postAck(payload, event.kind === 'click' ? 'click' : 'message', 'absent')
+    if (answer.status === 200 && (answer.body as { ignored?: boolean }).ignored === true) {
+      return true
+    }
+    expect(answer).toEqual({ status: 200, body: { ok: true } })
+    return false
+  }
+
+  /**
+   * K-3: spends the rest of the run's bucket with fresh messages, each handed off at once,
+   * and returns how many requests the bucket had counted before.
+   */
+  async function bucketCount(): Promise<number> {
+    for (let accepted = 0; accepted <= ACK_BUCKET_CAPACITY; accepted += 1) {
+      eventSequence += 1
+      const answer = await postAck(
+        slackHumanEvent({
+          eventType: 'message',
+          text: `${mention(BOT_A_USER_ID)} model drain${eventSequence}`,
+          ts: `${1950000000 + eventSequence}.000400`,
+        }),
+        'message',
+        'absent'
+      )
+      if (answer.status === 429) {
+        expect(answer.body).toEqual({ error: 'rate_limited' })
+        return ACK_BUCKET_CAPACITY - accepted
+      }
+      expect(answer).toEqual({ status: 200, body: { ok: true } })
+    }
+    throw new Error(`the bucket of ${ackTargetId} never refused a request`)
+  }
+
+  it('answers each Slack delivery from its handoff and keeps acknowledged entries', async () => {
+    let runs = 0
+    let bucketChecks = 0
+    let bucketChecksWithRetry = 0
+    let transientAnswers = 0
+    let retryHandoffs = 0
+    let ownerKeptChecks = 0
+    let probesIgnored = 0
+    let probesHandedOff = 0
+    let malformedRefused = 0
+    await fc.assert(
+      fc.asyncProperty(
+        fc.record({
+          kinds: fc.array(fc.constantFrom<AckEvent['kind']>('message', 'click', 'enrollment'), {
+            minLength: 1,
+            maxLength: 3,
+          }),
+          policy: fc.array(fc.constantFrom(...ACK_ANSWERS), {
+            minLength: ACK_POLICY_SIZE,
+            maxLength: ACK_POLICY_SIZE,
+          }),
+          commands: ackCommandsArb,
+          scheduler: fc.scheduler(),
+        }),
+        async ({ kinds, policy, commands, scheduler }) => {
+          const runTarget = ACK_RUN_TARGETS[runs]
+          if (!runTarget) throw new Error(`no target id left for run ${runs}`)
+          runs += 1
+          ackTargetId = runTarget.targetId
+          controlApi.slackVerifyCalls.length = 0
+          controlApi.slackVerifyRequests.length = 0
+          channelReader.handoffs.length = 0
+          channelReader.endings.length = 0
+          controlApi.setSlackVerifyGate(targetId =>
+            scheduler.schedule(Promise.resolve(), `verify ${targetId}`)
+          )
+          channelReader.setResponder(handoff => {
+            const answer = modelAnswerFor(policy, handoffPolicyKey(handoff.body))
+            const response =
+              answer === 'drop'
+                ? ('destroy' as const)
+                : answer === 'ok'
+                  ? { status: 200, body: { ok: true } }
+                  : answer === 'definitive'
+                    ? { status: 400, body: { ok: false, error: 'invalid_handoff' } }
+                    : {
+                        status: 503,
+                        body: {
+                          ok: false,
+                          error: answer === 'transient' ? 'transient' : 'provider_event_in_flight',
+                        },
+                      }
+            return scheduler.schedule(Promise.resolve(response), `answer ${answer}`)
+          })
+
+          const model: AckModel = { events: ackEvents(kinds), deliveries: [] }
+          const real: AckReal = { pending: [] }
+          await fc.asyncModelRun(() => ({ model, real }), commands)
+          await waitUntil(
+            () => controlApi.slackVerifyCalls.length === model.deliveries.length,
+            `${model.deliveries.length} signature check(s)`
+          )
+          const responses = await scheduler.waitFor(Promise.all(real.pending))
+          const answeredAt = Date.now()
+          controlApi.setSlackVerifyGate(null)
+          channelReader.setResponder(null)
+
+          const handoffs = [...channelReader.handoffs]
+          const deliveryKeys = new Set(
+            model.deliveries.map(delivery =>
+              modelPolicyKey(delivery.event, modelRetryNum(delivery.retry))
+            )
+          )
+          for (const handoff of handoffs) {
+            // L-6: a message hand-off carries the retry number of a delivery of its event;
+            // a click and an enrollment carry none.
+            expect(deliveryKeys.has(handoffPolicyKey(handoff.body))).toBe(true)
+            const click = /^tool:/.test(String(handoff.body.content))
+            if (handoff.body.kind === 'slack.enrollment' || click) {
+              expect(handoff.body).not.toHaveProperty('slackRetryNum')
+            } else {
+              expect(typeof handoff.body.slackRetryNum).toBe('number')
+              if (Number(handoff.body.slackRetryNum) >= 1) retryHandoffs += 1
+            }
+          }
+
+          for (const [index, delivery] of model.deliveries.entries()) {
+            const response = responses[index]!
+            // K-1: within the budget of its arrival.
+            expect(answeredAt - delivery.sentAt).toBeLessThan(SLACK_ACK_BUDGET_MS)
+            const retryNum = modelRetryNum(delivery.retry)
+            if (retryNum === null) {
+              // S-9: a malformed header is refused and never handed off.
+              expect(response).toEqual({ status: 400, body: { error: 'invalid_slack_retry_num' } })
+              malformedRefused += 1
+              continue
+            }
+            if (response.status === 200) continue
+            // S-1, S-2: a non-2xx comes only from the delivery's own retryable hand-off.
+            expect(response).toEqual({ status: 503, body: { error: 'channel_reader_retry' } })
+            expect(
+              ACK_RETRYABLE.has(modelAnswerFor(policy, modelPolicyKey(delivery.event, retryNum)))
+            ).toBe(true)
+            transientAnswers += 1
+          }
+          // S-9: hand-offs per policy key never outnumber the well-formed deliveries.
+          for (const key of new Set(handoffs.map(handoff => handoffPolicyKey(handoff.body)))) {
+            const sent = model.deliveries.filter(
+              delivery =>
+                modelRetryNum(delivery.retry) !== null &&
+                modelPolicyKey(delivery.event, modelRetryNum(delivery.retry)) === key
+            ).length
+            expect(
+              handoffs.filter(handoff => handoffPolicyKey(handoff.body) === key).length
+            ).toBeLessThanOrEqual(sent)
+          }
+
+          // At rest, a probe per event reads whether its key holds an entry.
+          for (const event of model.events) {
+            const delivered = model.deliveries
+              .map((delivery, index) => ({ delivery, response: responses[index]! }))
+              .filter(({ delivery }) => delivery.event === event)
+            const acknowledged = delivered.filter(
+              ({ response }) =>
+                response.status === 200 &&
+                (response.body as { ignored?: boolean }).ignored !== true
+            )
+            const ignored = await probeIsIgnored(event)
+            if (ignored) probesIgnored += 1
+            else probesHandedOff += 1
+            // S-7, L-1: an entry exists only if a delivery of the event answered 200
+            // after its hand-off.
+            if (ignored) expect(acknowledged.length).toBeGreaterThan(0)
+            // S-8: a delivery that cannot be a forwarded retry (retry number 0, or any
+            // click or enrollment) and answered 200 after its hand-off owned the key and
+            // kept its entry; no retry, twin or later failure removed it.
+            const owners = acknowledged.filter(
+              ({ delivery }) => event.kind !== 'message' || modelRetryNum(delivery.retry) === 0
+            )
+            if (owners.length > 0) {
+              expect(ignored).toBe(true)
+              ownerKeptChecks += 1
+            }
+          }
+
+          // K-3: the run's bucket counted each request the reader handed off, a forwarded
+          // retry once, and none of the others (ignored, twin, malformed header).
+          const handedOff = channelReader.handoffs.length
+          expect(await bucketCount()).toBe(handedOff)
+          bucketChecks += 1
+          if (handoffs.some(handoff => Number(handoff.body.slackRetryNum) >= 1)) {
+            bucketChecksWithRetry += 1
+          }
+        }
+      ),
+      { numRuns: 80 }
+    )
+    // Liveness witnesses: the runs saw transient answers, hand-offs of Slack retries,
+    // refused headers, entries kept by their owner, and probes of both outcomes.
+    expect(transientAnswers).toBeGreaterThan(0)
+    expect(retryHandoffs).toBeGreaterThan(0)
+    expect(malformedRefused).toBeGreaterThan(0)
+    expect(ownerKeptChecks).toBeGreaterThan(0)
+    expect(probesIgnored).toBeGreaterThan(0)
+    expect(probesHandedOff).toBeGreaterThan(0)
+    // K-3 witnesses: every run checked its bucket, some with a retry handed off.
+    expect(bucketChecks).toBe(runs)
+    expect(bucketChecksWithRetry).toBeGreaterThan(0)
   }, 120_000)
 })
