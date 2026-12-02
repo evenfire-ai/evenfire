@@ -250,7 +250,7 @@ jobs:
   mcp-host-shards:
     name: Test shard (mcp-host ${{ matrix.shard }}/${{ strategy.job-total }})
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 1
     strategy:
       fail-fast: false
       matrix:
