@@ -4401,7 +4401,7 @@
   },
   {
     "suite": "approvalConfigValidation.test.ts",
-    "fullName": "validateApprovalConfig names git_read among the conditionally registered tools (T10)"
+    "fullName": "validateApprovalConfig an override for git_read does not warn with the known set production builds (R3)"
   },
   {
     "suite": "gitRead.alternates.integration.test.ts",
@@ -4466,5 +4466,9 @@
   {
     "suite": "gitRead.repositoryLinks.integration.test.ts",
     "fullName": "git_read repository links (P2–P4) worktree_list lists the git dir the call is pinned to (N02)"
+  },
+  {
+    "suite": "gitRead.remoteCredentials.integration.test.ts",
+    "fullName": "git_read remote strips URL credentials an overflow that stops inside a credential returns no part of it (R3)"
   }
 ]
