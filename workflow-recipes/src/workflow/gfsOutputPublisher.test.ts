@@ -40,12 +40,18 @@ function createdFile(resourceId: string, name = 'workflow-output-run-123.json') 
   }
   const view = toView(resource)
   return {
+    view,
     response: () => jsonResponse(ok(view), 201),
     expected: { drive: view.drive, gfsUri: view.gfsUri, name: view.name },
   }
 }
 
 const CREATED = createdFile('bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb')
+
+function withoutField<T extends object>(view: T, field: keyof T): Partial<T> {
+  const { [field]: _dropped, ...rest } = view
+  return rest as Partial<T>
+}
 
 /** The 200 gfsc sends when it resolves a gfs:// target to the folder PARENT_ID. */
 function resolvedParent(): Response {
@@ -183,12 +189,14 @@ describe('publishWorkflowOutputsToGfs', () => {
       expect(emitLog).not.toHaveBeenCalled()
     })
 
-    // Robustness: no gfsc build answers a create with these shapes; they are
-    // degraded on purpose, so they are not derived from toView.
+    // Robustness: no gfsc build answers a create with these shapes. They are
+    // degraded on purpose, by hand or by removing one field from a real view.
     it.each([
       ['an empty body', () => new Response(null, { status: 201 })],
       ['a body that is not JSON', () => new Response('created', { status: 201 })],
       ['an envelope without the view', () => jsonResponse({ ok: true }, 201)],
+      ['a view without drive', () => jsonResponse(ok(withoutField(CREATED.view, 'drive')), 201)],
+      ['a view without name', () => jsonResponse(ok(withoutField(CREATED.view, 'name')), 201)],
       [
         'a view without gfsUri',
         () => jsonResponse({ ok: true, data: { drive: 'main', name: 'x' } }, 201),
