@@ -124,6 +124,8 @@ type Shape =
   | 'me_message'
   | 'channel_join'
   | 'bot_message'
+  | 'thread_broadcast'
+  | 'app_mention_thread_broadcast'
 
 // Authorization entry as recorded: the app's bot user in the target's workspace.
 const AUTH_BOT = {
@@ -231,6 +233,28 @@ function twoFiles(options: { starred?: boolean } = {}): Array<Record<string, unk
   ]
 }
 
+// Thread root as recorded inside a thread_broadcast event; the app_mention copy's root
+// also carries `subscribed`.
+function threadRoot(threadTs: string, appMention: boolean): Record<string, unknown> {
+  return {
+    blocks: richTextBlocks('thread root'),
+    client_msg_id: '00000000-0000-4000-8000-0000000000f0',
+    edited: { user: 'U123', ts: '1710004000.000002' },
+    is_locked: false,
+    latest_reply: '1710004000.000003',
+    reply_count: 1,
+    reply_users: ['U123'],
+    reply_users_count: 1,
+    ...(appMention ? { subscribed: false } : {}),
+    team: 'T123',
+    text: 'thread root',
+    thread_ts: threadTs,
+    ts: threadTs,
+    type: 'message',
+    user: 'U123',
+  }
+}
+
 function slackEvent(input: {
   shape: Shape
   channel: string
@@ -308,6 +332,31 @@ function slackEvent(input: {
     case 'bot_message':
       // Not recorded: a post made by an app carries bot_id.
       return { ...message, bot_id: 'B0FIXTURE01' }
+    case 'thread_broadcast': {
+      // A thread reply also sent to the channel, as recorded: no `team` on the event.
+      const threadTs = input.threadTs ?? '1710004000.000001'
+      return {
+        ...base,
+        channel_type: channelType,
+        // Not recorded: files on a reply also sent to the channel.
+        ...(input.files ? { files: input.files } : {}),
+        root: threadRoot(threadTs, false),
+        subtype: 'thread_broadcast',
+        thread_ts: threadTs,
+        type: 'message',
+      }
+    }
+    case 'app_mention_thread_broadcast': {
+      // The app_mention copy of the same reply, as recorded: same subtype, no `team`.
+      const threadTs = input.threadTs ?? '1710004000.000001'
+      return {
+        ...base,
+        root: threadRoot(threadTs, true),
+        subtype: 'thread_broadcast',
+        thread_ts: threadTs,
+        type: 'app_mention',
+      }
+    }
   }
 }
 
@@ -321,7 +370,10 @@ function slackEnvelope(input: {
   edited?: boolean
   authorizations?: Array<Record<string, unknown>>
 }): Record<string, unknown> {
-  const isAppMention = input.shape === 'app_mention' || input.shape === 'app_mention_files'
+  const isAppMention =
+    input.shape === 'app_mention' ||
+    input.shape === 'app_mention_files' ||
+    input.shape === 'app_mention_thread_broadcast'
   return {
     api_app_id: 'A0FIXTURE01',
     authorizations: input.authorizations ?? [AUTH_BOT],
@@ -987,5 +1039,149 @@ it('an authorization of another team does not decide the mention gate', async ()
     expect(byTs(cases.foreignTrailing.ts)).toHaveLength(0)
     expect(byTs(cases.notBotTrailing.ts)).toHaveLength(0)
     for (const item of received) expect('slackEventType' in item.body).toBe(false)
+  })
+})
+
+it('thread_broadcast is admitted like a message', async () => {
+  const threadTs = '1710004000.000001'
+  type Expected = {
+    item: Post
+    channel: string
+    kind: 'slack.message' | 'slack.attachment-message.v1'
+    content: string
+    attachments: number
+  }
+
+  await withServer(M0, async ({ server, received }) => {
+    const cases: Expected[] = []
+    for (const channel of ['C123', 'D123']) {
+      cases.push({
+        item: post('ok', { shape: 'thread_broadcast', channel, text: 'hello channel', threadTs }),
+        channel,
+        kind: 'slack.message',
+        content: 'hello channel',
+        attachments: 0,
+      })
+      cases.push({
+        item: post('ok', {
+          shape: 'thread_broadcast',
+          channel,
+          text: 'with files',
+          threadTs,
+          files: twoFiles(),
+        }),
+        channel,
+        kind: 'slack.attachment-message.v1',
+        content: 'with files',
+        attachments: 2,
+      })
+    }
+    for (const { item } of cases) {
+      expect(await postSlack(server, item.envelope)).toEqual({ status: 200, body: { ok: true } })
+    }
+
+    await waitForCount(received, cases.length)
+    expect(received).toHaveLength(cases.length)
+    for (const expected of cases) {
+      const matches = received.filter(item => item.body.providerMessageTs === expected.item.ts)
+      expect(matches).toHaveLength(1)
+      const body = matches[0]!.body
+      expect(body.kind).toBe(expected.kind)
+      expect(body.content).toBe(expected.content)
+      expect(attachmentCount(body)).toBe(expected.attachments)
+      expect(body.providerChannelId).toBe(expected.channel)
+      expect(body.threadTs).toBe(threadTs)
+      expect('slackEventType' in body).toBe(false)
+    }
+  })
+
+  await withServer(M1, async ({ server, received }) => {
+    const mentionIds = nextIds()
+    // Slack delivers the same reply a second time as an app_mention with its own event id.
+    const appMentionCopy = post(
+      'ignored',
+      {
+        shape: 'app_mention_thread_broadcast',
+        channel: 'C123',
+        text: `<@${BOT}> hello channel`,
+        threadTs,
+      },
+      { ...mentionIds, eventId: nextIds().eventId }
+    )
+    const withoutMention = post('ignored', {
+      shape: 'thread_broadcast',
+      channel: 'C123',
+      text: 'hello channel',
+      threadTs,
+    })
+    const withMention = post(
+      'ok',
+      { shape: 'thread_broadcast', channel: 'C123', text: `<@${BOT}> hello channel`, threadTs },
+      mentionIds
+    )
+    for (const item of [appMentionCopy, withoutMention, withMention]) {
+      expect(await postSlack(server, item.envelope)).toEqual({
+        status: 200,
+        body: item.answer === 'ok' ? { ok: true } : { ok: true, ignored: true },
+      })
+    }
+
+    // The mentioned reply arrived on the same server that refused the other two.
+    await waitForCount(received, 1)
+    expect(received).toHaveLength(1)
+    expect(received[0]!.body).toMatchObject({
+      kind: 'slack.message',
+      content: 'hello channel',
+      providerChannelId: 'C123',
+      providerMessageTs: mentionIds.ts,
+      threadTs,
+    })
+    expect('slackEventType' in received[0]!.body).toBe(false)
+    expect(received.some(item => item.body.providerMessageTs === withoutMention.ts)).toBe(false)
+  })
+})
+
+it('enrollment verdicts are unchanged', async () => {
+  await withServer(M1, async ({ server, received }) => {
+    const admitted = [
+      { item: post('ok', { shape: 'message', channel: 'D123', text: 'verify 111111' }), nonce: '111111' },
+      {
+        item: post('ok', { shape: 'message', channel: 'C123', text: `<@${BOT}> verify 222222` }),
+        nonce: '222222',
+      },
+      {
+        item: post('ok', { shape: 'app_mention', channel: 'C123', text: `<@${BOT}> verify 333333` }),
+        nonce: '333333',
+      },
+      {
+        item: post('ok', { shape: 'file_share', channel: 'D123', text: 'verify 444444' }),
+        nonce: '444444',
+      },
+    ]
+    const threadBroadcast = post('ignored', {
+      shape: 'thread_broadcast',
+      channel: 'C123',
+      text: `<@${BOT}> verify 555555`,
+    })
+
+    for (const { item } of admitted) {
+      expect(await postSlack(server, item.envelope)).toEqual({ status: 200, body: { ok: true } })
+    }
+    expect(await postSlack(server, threadBroadcast.envelope)).toEqual({
+      status: 200,
+      body: { ok: true, ignored: true },
+    })
+
+    await waitForCount(received, admitted.length)
+    expect(received).toHaveLength(admitted.length)
+    for (const { item, nonce } of admitted) {
+      const matches = received.filter(entry => entry.body.providerMessageTs === item.ts)
+      expect(matches).toHaveLength(1)
+      expect(matches[0]!.body).toMatchObject({ kind: 'slack.enrollment', nonce })
+    }
+    // The plain DM verify above was enrolled on this server; the reply also sent to the
+    // channel gives neither an enrollment nor a message.
+    expect(received.some(entry => entry.body.providerMessageTs === threadBroadcast.ts)).toBe(false)
+    expect(received.some(entry => entry.body.nonce === '555555')).toBe(false)
   })
 })

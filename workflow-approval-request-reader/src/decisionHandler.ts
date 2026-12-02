@@ -478,7 +478,16 @@ function extractSlackAttachments(event: Record<string, unknown>): ProviderAttach
   return attachments
 }
 
-function slackMessageIdentity(payload: unknown): {
+// Subtypes a Slack post may carry and still be read. A thread reply also sent to the
+// channel (`thread_broadcast`) is a message; enrollment keeps reading only plain posts and
+// file shares.
+const SLACK_MESSAGE_SUBTYPES: ReadonlySet<string> = new Set(['file_share', 'thread_broadcast'])
+const SLACK_ENROLLMENT_SUBTYPES: ReadonlySet<string> = new Set(['file_share'])
+
+function slackMessageIdentity(
+  payload: unknown,
+  admittedSubtypes: ReadonlySet<string>
+): {
   teamId: string
   userId: string
   channelId: string
@@ -495,7 +504,7 @@ function slackMessageIdentity(payload: unknown): {
   const eventType = asString(event.type)
   if (eventType !== 'message' && eventType !== 'app_mention') return null
   const subtype = asString(event.subtype)
-  if ((subtype && subtype !== 'file_share') || asString(event.bot_id)) return null
+  if ((subtype && !admittedSubtypes.has(subtype)) || asString(event.bot_id)) return null
 
   const teamId = asString(body.team_id) || asString(event.team)
   const userId = asString(event.user)
@@ -809,7 +818,7 @@ export function normalizeTelegramEnrollment(payload: unknown): ReaderEnrollmentC
 
 export function normalizeSlackEnrollment(payload: unknown): ReaderEnrollmentCommand | null {
   const body = asRecord(payload)
-  const message = slackMessageIdentity(payload)
+  const message = slackMessageIdentity(payload, SLACK_ENROLLMENT_SUBTYPES)
   if (message) {
     const match = message.text.match(/^(?:<@[A-Z0-9]+>\s*)?\/?verify\s+(\d{6})$/i)
     if (!match) return null
@@ -884,7 +893,7 @@ export function normalizeSlackMessage(
   const downloadAction = slackDownloadActionIdentity(payload)
   if (downloadAction) return downloadAction
 
-  const message = slackMessageIdentity(payload)
+  const message = slackMessageIdentity(payload, SLACK_MESSAGE_SUBTYPES)
   if (!message) return null
   if (message.eventType === 'app_mention') {
     // Slack sends a new post that mentions the app twice, as `message` and as
