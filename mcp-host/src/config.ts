@@ -1133,8 +1133,9 @@ export const config: Config = {
   //
   // Approval timeouts and the new `approval_expired` route are INDEPENDENT
   // failure modes (P.3 §4.4):
-  //   - `AgentConfig.approvalTimeout` ticks from registerApproval; on expiry
-  //     the executor is auto-denied with `reason='approval_timeout'`.
+  //   - every pause has a timer armed in registerApproval at its expiry stamp
+  //     (`now + min(lifetime, approvalTimeout when > 0)`); on expiry the task
+  //     ends `completed` with `reason='approval_timeout'`.
   //   - `approval_expired` fires only on resume, when a spillover ref in the
   //     snapshot is gone. The user clicked Approve in time — the underlying
   //     data simply no longer exists. T1.5 will add CLERUM_SPILLOVER_TTL_HOURS

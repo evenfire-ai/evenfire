@@ -218,6 +218,7 @@ describe('IronClaw invariant #3: resume across Pod restart', () => {
         channelType: 'telegram',
         channelId: 'chat-1',
       },
+      expiresAt: Date.now() + 604_800_000,
     })
 
     await expect(agent.handleApproval('mallory', 'req-bound', false)).resolves.toMatchObject({

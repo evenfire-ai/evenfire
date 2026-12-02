@@ -217,9 +217,9 @@ export class AgentStateMachine extends EventEmitter {
     string,
     {
       taskId: string
-      timerId?: ReturnType<typeof setTimeout>
+      timerId: ReturnType<typeof setTimeout>
       registeredAt: Date
-      expiresAt?: number
+      expiresAt: number
       binding: ApprovalDecisionBinding
     }
   >()
@@ -782,25 +782,22 @@ export class AgentStateMachine extends EventEmitter {
     return null
   }
 
+  /**
+   * X14 — every pause has a live timer, armed from its single expiry stamp
+   * (the stamp already folds in `approvalTimeout`, see `approvalPauseLifetimeMs`).
+   * The lifetime is bounded at boot to 596 h, so the delay fits `setTimeout`.
+   */
   private makeApprovalTimeout(
     requestId: string,
-    expiresAt: number | undefined,
+    expiresAt: number,
     now: number
-  ): ReturnType<typeof setTimeout> | undefined {
-    if (typeof expiresAt === 'number' && Number.isFinite(expiresAt)) {
-      return setTimeout(
-        () => {
-          this.handleApprovalTimeout(requestId)
-        },
-        Math.max(0, expiresAt - now)
-      )
-    }
-    if (this.config.approvalTimeout > 0) {
-      return setTimeout(() => {
+  ): ReturnType<typeof setTimeout> {
+    return setTimeout(
+      () => {
         this.handleApprovalTimeout(requestId)
-      }, this.config.approvalTimeout)
-    }
-    return undefined
+      },
+      Math.max(0, expiresAt - now)
+    )
   }
 
   /**
@@ -855,6 +852,12 @@ export class AgentStateMachine extends EventEmitter {
     const rehydrated = await this.coldStartLoader.loadPendingApprovals(now)
     for (const entry of rehydrated) {
       if (!entry.session_key) throw new Error('rehydrated approval is missing its session key')
+      // X14 — the rebuilt pause keeps the row's stamp and its timer; a loader
+      // that surfaces no stamp is a defect, not a pause without an end.
+      const expiresAt = entry.expiresAt
+      if (typeof expiresAt !== 'number' || !Number.isFinite(expiresAt)) {
+        throw new Error(`Cannot rehydrate approval ${entry.request_id} without an expiry stamp`)
+      }
       // The persisted message has no inline file bytes (ResumeSourceMessage).
       // Task carries the wider incoming type; the readers of file attachments
       // check `dataBase64` at runtime (attachmentRead.ts) instead of assuming it.
@@ -875,8 +878,8 @@ export class AgentStateMachine extends EventEmitter {
       this.approvalMap.set(entry.request_id, {
         taskId: task.id,
         registeredAt: new Date(now),
-        expiresAt: entry.expiresAt,
-        timerId: this.makeApprovalTimeout(entry.request_id, entry.expiresAt, now),
+        expiresAt,
+        timerId: this.makeApprovalTimeout(entry.request_id, expiresAt, now),
         binding: this.buildApprovalBinding(sourceMessage, entry.session_key),
       })
     }
@@ -1219,7 +1222,7 @@ export class AgentStateMachine extends EventEmitter {
       this.approvalMap.delete(requestId)
       return { success: false, error: 'Task is no longer awaiting approval' }
     }
-    if (entry.expiresAt !== undefined && entry.expiresAt <= Date.now()) {
+    if (entry.expiresAt <= Date.now()) {
       this.handleApprovalTimeout(requestId)
       return { success: false, error: 'Approval request has expired' }
     }
@@ -1314,7 +1317,7 @@ export class AgentStateMachine extends EventEmitter {
       this.approvalMap.delete(requestId)
       return { success: false, error: 'Task is no longer awaiting approval' }
     }
-    if (entry.expiresAt !== undefined && entry.expiresAt <= Date.now()) {
+    if (entry.expiresAt <= Date.now()) {
       this.handleApprovalTimeout(requestId)
       return { success: false, error: 'Approval request has expired' }
     }
