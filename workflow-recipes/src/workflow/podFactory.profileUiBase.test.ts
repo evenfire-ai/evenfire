@@ -109,12 +109,12 @@ describe('workflow mcp-host profile-ui base forwarding', () => {
     }
   })
 
-  it('does not give the coordinator the mcp-host variables', async () => {
+  it('does not give the coordinator the mcp-host variables, even when it publishes to EvenDrive', async () => {
     const config = await workflowConfigFor({
       WRC_PROFILE_UI_BASE_URL: PROFILE_UI,
       WRC_ALLOW_LOOPBACK_PROFILE_UI: 'true',
     })
-    const coordinator = buildCoordinatorPod('my-wf', config, {})
+    const coordinator = buildCoordinatorPod('my-wf', config, { needsGfsPublish: true })
     const names = (coordinator.spec?.containers?.[0].env ?? []).map(env => env.name)
     expect(names).toContain('RECIPE_NAME')
     expect(names).not.toContain(BASE_ENV)

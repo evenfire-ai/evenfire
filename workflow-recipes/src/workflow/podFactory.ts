@@ -194,6 +194,12 @@ export const MCP_HOST_PROFILE_UI_ENV = Object.freeze({
   allowLoopback: 'MCP_HOST_ALLOW_LOOPBACK_PROFILE_UI',
 })
 
+/** Coordinator env that carries the profile-ui origin used for EvenDrive web links. */
+export const COORDINATOR_PROFILE_UI_ENV = Object.freeze({
+  baseUrl: 'EVENFIRE_WORKFLOW_PROFILE_UI_BASE_URL',
+  allowLoopback: 'EVENFIRE_WORKFLOW_ALLOW_LOOPBACK_PROFILE_UI',
+})
+
 /**
  * Without a base the pod spec carries no trace of it, so the eager SDK
  * runtime contract hash matches a WRC that predates the variable.
@@ -559,6 +565,8 @@ export function buildCoordinatorPod(
                 ]
               : []),
             ...(needsGfsPublish ? [{ name: 'GFS_ACCESS_FILE', value: GFS_TOKEN_FILE_PATH }] : []),
+            // Only a run that publishes to EvenDrive logs output links.
+            ...(needsGfsPublish ? buildProfileUiEnv(config, COORDINATOR_PROFILE_UI_ENV) : []),
             { name: 'WORKFLOW_CONFIG_PATH', value: '/etc/workflow/config.json' },
             { name: 'SOUL_MD_PATH', value: '/etc/soul/SOUL.md' },
             { name: 'CLERUM_WORKFLOW_OUTPUT_DIR', value: '/output' },
