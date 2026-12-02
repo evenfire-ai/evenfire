@@ -399,51 +399,6 @@ export async function walkRepositoryLinks(
   for (const dir of dirs) await walk(dir)
 }
 
-/**
- * Every linked worktree a repository records (`<common dir>/worktrees/<name>/gitdir`)
- * must point inside the root: `git worktree list` prints each path and marks
- * a missing one, which would tell whether an outside path exists.
- */
-export function checkLinkedWorktrees(commonDir: string, realRoot: string): void {
-  const admin = path.join(commonDir, 'worktrees')
-  let names: string[]
-  try {
-    names = fs.readdirSync(admin)
-  } catch (error) {
-    const code = (error as NodeJS.ErrnoException).code
-    if (code === 'ENOENT' || code === 'ENOTDIR') return
-    throw new GitReadRefusal('preflight_failed')
-  }
-  for (const name of names) {
-    let recorded: string
-    try {
-      recorded = fs.readFileSync(path.join(admin, name, 'gitdir'), 'utf8').trim()
-    } catch (error) {
-      const code = (error as NodeJS.ErrnoException).code
-      if (code === 'ENOENT' || code === 'ENOTDIR') continue
-      throw new GitReadRefusal('preflight_failed')
-    }
-    // git records absolute paths. A relative one resolves against different
-    // bases across git versions (2.39 uses the cwd), so it is refused.
-    if (!path.isAbsolute(recorded)) throw new GitReadRefusal('directory_outside_workspace')
-    // git records normalized paths. A `.` or `..` segment would make the
-    // lexical check below disagree with the kernel for a missing path.
-    const lexical = path.resolve(recorded)
-    if (lexical !== recorded.replace(/\/+$/, '')) {
-      throw new GitReadRefusal('directory_outside_workspace')
-    }
-    let real = lexical
-    try {
-      real = kernelPath(recorded)
-    } catch {
-      // A missing worktree is judged by its recorded path.
-    }
-    if (!isInside(lexical, realRoot) || !isInside(real, realRoot)) {
-      throw new GitReadRefusal('directory_outside_workspace')
-    }
-  }
-}
-
 /** Directories the submodule store scan visits at most. */
 const MAX_SUBMODULE_SCAN_DIRS = 10_000
 
@@ -703,6 +658,50 @@ async function checkNotesHistory(
   return undefined
 }
 
+/**
+ * Every worktree `git worktree list` prints must be inside the root: the call
+ * prints each recorded path and marks a missing one, which would tell whether
+ * an outside path exists. The paths come from git itself, run as a killable
+ * child under the call's deadline, so the preflight judges exactly what the
+ * call prints and never opens git's worktree records itself.
+ */
+async function checkLinkedWorktrees(
+  run: Runner,
+  realRoot: string,
+  timeoutMs: number
+): Promise<void> {
+  const list = await run(['worktree', 'list', '--porcelain', '-z'], { timeoutMs })
+  if (list.outcome === 'timeout') throw new GitReadRefusal('timeout')
+  if (list.outcome === 'overflow') throw new GitReadRefusal('repository_too_large')
+  if (list.outcome !== 'exited' || list.exitCode !== 0) {
+    throw new GitReadRefusal('preflight_failed')
+  }
+  for (const field of list.stdout.split('\0')) {
+    if (!field.startsWith('worktree ')) continue
+    const printed = field.slice('worktree '.length)
+    // git 2.39 prints a relative record as it is; it resolves against
+    // different bases across git versions, so it is refused.
+    if (!decodesExactly(printed) || !path.isAbsolute(printed)) {
+      throw new GitReadRefusal('directory_outside_workspace')
+    }
+    // A `.` or `..` segment would make the lexical check below disagree with
+    // the kernel for a missing path.
+    const lexical = path.resolve(printed)
+    if (lexical !== printed.replace(/\/+$/, '')) {
+      throw new GitReadRefusal('directory_outside_workspace')
+    }
+    let real = lexical
+    try {
+      real = kernelPath(printed)
+    } catch {
+      // A missing worktree is judged by its printed path.
+    }
+    if (!isInside(lexical, realRoot) || !isInside(real, realRoot)) {
+      throw new GitReadRefusal('directory_outside_workspace')
+    }
+  }
+}
+
 /** Runs the preflight; on `ok`, the command may run in `cwd` with `env`. */
 export async function runPreflight(ctx: PreflightContext): Promise<PreflightResult> {
   let realRoot: string
@@ -790,7 +789,9 @@ export async function runPreflight(ctx: PreflightContext): Promise<PreflightResu
 
     // P5, then P4 over every store P5 accepted.
     // Only worktree list stats the recorded paths; other calls never do.
-    if (ctx.params.subcommand === 'worktree_list') checkLinkedWorktrees(commonDir, realRoot)
+    if (ctx.params.subcommand === 'worktree_list') {
+      await checkLinkedWorktrees(run, realRoot, ctx.timeoutMs)
+    }
     const stores = [
       objects,
       ...checkAlternates(objects, realRoot),

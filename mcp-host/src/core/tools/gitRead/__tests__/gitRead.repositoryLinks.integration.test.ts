@@ -5,6 +5,7 @@
  * git_read's environment reading or echoing the outside bytes.
  */
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+import { execFileSync, spawn } from 'child_process'
 import * as fs from 'fs'
 import * as path from 'path'
 import { GIT_READ_LINK_WALK_BUDGET, runPreflight, walkRepositoryLinks } from '../preflight'
@@ -321,7 +322,7 @@ describe('git_read repository links (P2–P4)', () => {
     expect(await verdict(repo)).toBe('directory_outside_workspace')
   })
 
-  it('worktree_list refuses a recorded worktree outside the root or recorded relatively; other calls run', async () => {
+  it('worktree_list refuses a recorded worktree outside the root, absolute or relative; other calls run', async () => {
     const repo = freshRepo()
     const head = gitw(repo, 'rev-parse', 'HEAD').trim()
     const plant = (name: string, gitdir: string): void => {
@@ -347,7 +348,9 @@ describe('git_read repository links (P2–P4)', () => {
     fs.mkdirSync(admin, { recursive: true })
     fs.writeFileSync(path.join(admin, 'HEAD'), `${relHead}\n`)
     fs.writeFileSync(path.join(admin, 'commondir'), '../..\n')
-    fs.writeFileSync(path.join(admin, 'gitdir'), '../../../q/.git\n')
+    // Outside the root against any base git uses for a relative record (git
+    // 2.39 prints it as it is; later versions resolve it from the admin dir).
+    fs.writeFileSync(path.join(admin, 'gitdir'), `${'../'.repeat(24)}q/.git\n`)
     expect(await verdict(relative, 'worktree_list')).toBe('directory_outside_workspace')
 
     const clean = freshRepo()
@@ -361,6 +364,62 @@ describe('git_read repository links (P2–P4)', () => {
     const repo = path.join(fx.root, `r${++counter}-\uFFFD`)
     makeRepo(repo, 'x', 'WITNESS\n')
     expect(await verdict(repo)).toBe('directory_outside_workspace')
+  })
+
+  it('worktree_list judges recorded worktrees without blocking the event loop (N02)', async () => {
+    const repo = freshRepo()
+    const admin = path.join(repo, '.git', 'worktrees', 'fifo')
+    fs.mkdirSync(admin, { recursive: true })
+    fs.writeFileSync(path.join(admin, 'HEAD'), `${gitw(repo, 'rev-parse', 'HEAD').trim()}\n`)
+    fs.writeFileSync(path.join(admin, 'commondir'), '../..\n')
+    const fifo = path.join(admin, 'gitdir')
+    execFileSync('mkfifo', [fifo])
+    // Opens the FIFO for writing after 3 s, so a reader blocked on it ends.
+    const writer = spawn('sh', ['-c', 'sleep 3; printf "/nonexistent/.git\\n" > "$0"', fifo], {
+      stdio: 'ignore',
+    })
+    let lag = 0
+    let last = Date.now()
+    const timer = setInterval(() => {
+      const now = Date.now()
+      lag = Math.max(lag, now - last)
+      last = now
+    }, 20)
+    try {
+      const result = await runPreflight({
+        root: fx.root,
+        verifyCallerRoot: false,
+        gitPath,
+        params: params({ subcommand: 'worktree_list', directory: path.relative(fx.root, repo) }),
+        timeoutMs: 1000,
+        spawn: spawnGit,
+      })
+      expect(result).toEqual({ kind: 'refused', category: 'timeout' })
+    } finally {
+      clearInterval(timer)
+      writer.kill('SIGKILL')
+      fs.rmSync(admin, { recursive: true, force: true })
+    }
+    expect(lag).toBeLessThan(500)
+  })
+
+  it('worktree_list judges the path git prints, not a trimmed reading of the record (N02)', async () => {
+    const repo = freshRepo()
+    const admin = path.join(repo, '.git', 'worktrees', 'nbsp')
+    fs.mkdirSync(admin, { recursive: true })
+    fs.writeFileSync(path.join(admin, 'HEAD'), `${gitw(repo, 'rev-parse', 'HEAD').trim()}\n`)
+    fs.writeFileSync(path.join(admin, 'commondir'), '../..\n')
+    // git trims ASCII whitespace only: it prints `lnk<NBSP>`, a link to an
+    // outside directory. A Unicode trim read the inside directory `lnk`.
+    const linked = path.join(fx.root, `lnk${counter}\u00A0`)
+    fs.mkdirSync(path.join(fx.root, `lnk${counter}`))
+    fs.mkdirSync(path.join(fx.outside, `nbsp${counter}`))
+    fs.symlinkSync(path.join(fx.outside, `nbsp${counter}`), linked)
+    fs.writeFileSync(path.join(admin, 'gitdir'), `${linked}\n`)
+    expect(controlGit(fx.root, repo, 'worktree', 'list', '--porcelain').out).toContain(
+      `worktree ${linked}\n`
+    )
+    expect(await verdict(repo, 'worktree_list')).toBe('directory_outside_workspace')
   })
 
   it('a toplevel outside the root is refused by the toplevel check alone', async () => {
