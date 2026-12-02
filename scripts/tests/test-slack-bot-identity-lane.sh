@@ -602,13 +602,15 @@ for shell in $shells; do
 
   # S41: mode B, HCC never patches the revision (the settle loop's first read,
   # occurrence 2, puts rev-before back). The settle wait lasts its whole bound
-  # in real time before the lane gives up.
+  # in real time before the lane gives up, and ends at most one pass after it:
+  # the run, cleanup included, ends within the bound plus 30 s.
   if want_case S41; then
     stub_case "$shell" S41 B "$EMPTY_STATE" "revision=rev-before 2 $REV_READ_SUB"
     check 'S41 exit 2' exit_is 2
     check 'S41 die message' has "$CASE/out.txt" \
       "channel-reader-chatllm did not settle with the lane channels in ${HANDOFF_READY}s"
     check "S41 the run lasted at least ${HANDOFF_READY}s" secs_at_least "$HANDOFF_READY"
+    check "S41 the run ended within $((HANDOFF_READY + 30))s" secs_below $((HANDOFF_READY + 30))
     check 'S41 the state keeps the revision found before the run' state_is revision '"rev-before"'
     check 'S41 witness: the settle loop read the revision more than once' count_at_least 3 "$CALLS" "done $L_REV_READ"
     check 'S41 witness: cleanup ran' has "$CLEANUP_LOG" "$RESTORING"
