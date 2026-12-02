@@ -25,8 +25,6 @@ SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 LANE_DIR="$SCRIPT_DIR/fake-slack-provider"
 # shellcheck source=scripts/e2e/e2e-lib.sh
 source "$SCRIPT_DIR/e2e-lib.sh"
-# shellcheck source=scripts/e2e/_lib/bounded-wait.sh
-source "$SCRIPT_DIR/_lib/bounded-wait.sh"
 
 CHANNELS_NS=channels
 CONTROL_PLANE_NS=control-plane
@@ -396,15 +394,13 @@ ok "$FAKE is Ready and $CONTROL_API points at it"
 
 # The new channels change channel-reader's credentials revision, so HCC rolls
 # it. Wait until the Deployment carries a new revision and a Ready pod of that
-# revision logs that its hand-off server listens. bounded_wait measures the
-# deadline with SECONDS and checks it before each pass, so slow passes cannot
-# extend it; a pass that starts before the deadline runs to its end (at most
-# the 10 s rollout timeout, the reads and the 5 s sleep).
+# revision logs that its hand-off server listens. The deadline is measured with
+# SECONDS and checked before each pass, so slow passes cannot extend it; a pass
+# that starts before the deadline runs to its end (at most the 10 s rollout
+# timeout, the reads and the 5 s sleep).
 channel_reader_pod=''
-# One pass of the settle wait. bounded_wait runs it as a plain command, so
-# set -e applies inside it: a failed revision read ends the lane.
-# shellcheck disable=SC2329 # Invoked by bounded_wait.
-settle_pass() {
+settle_end=$((SECONDS + HANDOFF_READY_SECONDS))
+while [ "$SECONDS" -lt "$settle_end" ]; do
   if kctl -n "$CHANNELS_NS" rollout status "deployment/$CHANNEL_READER" --timeout=10s >/dev/null 2>&1; then
     pod="$(ready_pod_name "$CHANNELS_NS" "$CHANNEL_READER_SELECTOR" || true)"
     revision="$(kctl -n "$CHANNELS_NS" get deployment "$CHANNEL_READER" -o jsonpath='{.spec.template.metadata.annotations.clerum\.io/credentials-revision}')"
@@ -416,11 +412,11 @@ settle_pass() {
       [ "$(kctl -n "$CHANNELS_NS" get pod "$pod" -o jsonpath='{.metadata.annotations.clerum\.io/credentials-revision}')" = "$revision" ] &&
       kctl -n "$CHANNELS_NS" logs "$pod" | grep 'Channel-reader handoff server listening' >/dev/null; then
       channel_reader_pod="$pod"
-      BOUNDED_WAIT_DONE=true
+      break
     fi
   fi
-}
-bounded_wait before-pass "$HANDOFF_READY_SECONDS" 5 0 settle_pass
+  sleep 5
+done
 [ -n "$channel_reader_pod" ] || die "$CHANNEL_READER did not settle with the lane channels in ${HANDOFF_READY_SECONDS}s"
 restarts_before="$(kctl -n "$CHANNELS_NS" get pod "$channel_reader_pod" -o jsonpath='{.status.containerStatuses[0].restartCount}')"
 ok "$CHANNEL_READER settled on $channel_reader_pod"
@@ -436,20 +432,17 @@ log "replay results: $RUN_DIR/replay.json"
 collect_logs() {
   kctl -n "$CHANNELS_NS" logs "$channel_reader_pod" --since-time="$window_start" >"$RUN_DIR/channel-reader.log"
 }
-# One pass of the log wait: read the replay window and count this run's
-# Provider Event lines. bounded_wait runs it as a plain command (set -e applies).
-# shellcheck disable=SC2329 # Invoked by bounded_wait.
-log_window_pass() {
+log_wait_end=$((SECONDS + LOG_WAIT_SECONDS))
+while :; do
   collect_logs || die "cannot read $CHANNEL_READER logs"
   seen="$(node "$LANE_DIR/evaluate.cjs" count "$RUN_DIR/replay.json" "$RUN_DIR/channel-reader.log")"
-  if [ "$seen" -ge "$EXPECTED_TOTAL" ]; then
-    BOUNDED_WAIT_DONE=true
-  fi
-}
-# The deadline is checked after each read. When the wait ends, bounded_wait
-# sleeps LOG_SETTLE_SECONDS and runs the pass once more: late or extra
-# hand-offs must still land in the window before the verdict.
-bounded_wait after-pass "$LOG_WAIT_SECONDS" 5 "$LOG_SETTLE_SECONDS" log_window_pass
+  [ "$seen" -ge "$EXPECTED_TOTAL" ] && break
+  [ "$SECONDS" -ge "$log_wait_end" ] && break
+  sleep 5
+done
+# Late or extra hand-offs must still land in the window before the verdict.
+sleep "$LOG_SETTLE_SECONDS"
+collect_logs || die "cannot read $CHANNEL_READER logs"
 kctl -n "$CHANNELS_NS" logs "$fake_pod" -c server >"$RUN_DIR/fake-slack-provider.log" ||
   die "cannot read $FAKE logs"
 kctl -n "$CHANNELS_NS" logs -l "app.kubernetes.io/name=$READER_SERVICE" --tail=-1 --since-time="$window_start" \

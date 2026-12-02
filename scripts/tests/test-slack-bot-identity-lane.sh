@@ -3,13 +3,12 @@
 # PATH, with a kubectl stub first on PATH, so no case can reach a cluster:
 #   - argument, environment and dry-run paths, with a stub that records each
 #     call and exits 99;
-#   - the exit trap's restore (cleanup) and the settle wait's bound, with the
-#     stateful stub scripts/tests/fixtures/slack-lane-kubectl-stub.pl, which
-#     plays the profile in a state file and answers signals as the probed
-#     kubectl does (scripts/tests/fixtures/kubectl-signal-probe.txt). The
-#     waits' own edges are checked in scripts/tests/test-bounded-wait.sh.
-# Also checks the Makefile target, the lane's bounded_wait call lines and the
-# image the fake provider reuses.
+#   - the exit trap's restore (cleanup) and the bound of the settle wait, with
+#     the stateful stub
+#     scripts/tests/fixtures/slack-lane-kubectl-stub.pl, which plays the profile
+#     in a state file and answers signals as the probed kubectl does
+#     (scripts/tests/fixtures/kubectl-signal-probe.txt).
+# Also checks the Makefile target and the image the fake provider reuses.
 # The signal cases of cleanup are in slack-bot-identity-lane.test.mjs.
 set -euo pipefail
 
@@ -547,14 +546,12 @@ for shell in $shells; do
     case_end
   fi
 
-  # S41: mode B, HCC never patches the revision (the settle wait's first read,
-  # occurrence 2, puts rev-before back). The lane passes HANDOFF_READY_SECONDS
-  # to bounded_wait, waits that long in real time and gives up with its message.
-  # A bounded wait reads the revision at most 25 times; the 30th read fails, so
-  # a wait without its bound ends the lane instead of hanging the suite. The time
-  # check covers the whole run, setup and cleanup included, and checks the lower
-  # edge only, which is exact. The wait's own edges are checked in
-  # scripts/tests/test-bounded-wait.sh.
+  # S41: mode B, HCC never patches the revision (the settle loop's first read,
+  # occurrence 2, puts rev-before back). The settle wait lasts its whole bound
+  # in real time before the lane gives up with its message. A bounded wait
+  # reads the revision at most 25 times; the 30th read fails, so a wait without
+  # its bound ends the lane instead of hanging the suite. The time check covers
+  # the whole run, setup and cleanup included, and checks the lower edge only.
   if want_case S41; then
     stub_case "$shell" S41 B "$EMPTY_STATE" "revision=rev-before 2 $REV_READ_SUB" \
       "fail=97 30 $REV_READ_SUB"
@@ -574,7 +571,6 @@ target="$(awk '/^minikube-t2-slack-bot-identity:/ { on = 1 } on && /^$/ { exit }
 for fragment in \
   'bash scripts/tests/test-slack-bot-identity-lane.sh' \
   'node --test scripts/tests/slack-bot-identity-lane.test.mjs' \
-  'bash scripts/tests/test-bounded-wait.sh' \
   "T2_HEALTHCHECK_COMMAND='KUBECONTEXT=\"\$\$T2_CONTEXT\" MINIKUBE_PROFILE=\"\$\$T2_PROFILE\" bash scripts/e2e/e2e-slack-bot-identity.sh'" \
   'T2_HEALTHCHECK_TIMEOUT_SECONDS=900 T2_HEALTHCHECK_KILL_GRACE_SECONDS=300' \
   '$(MAKE) minikube-t2'; do
@@ -584,29 +580,6 @@ for fragment in \
     fail "Makefile target lacks: $fragment"
   fi
 done
-
-# The lane's waits run through bounded_wait, whose edges
-# scripts/tests/test-bounded-wait.sh checks. No stub case reaches the log wait,
-# so these text pins are what ties the lane to its arguments.
-# shellcheck disable=SC2016 # Match literal lane source.
-for wiring in \
-  'source line|source "$SCRIPT_DIR/_lib/bounded-wait.sh"' \
-  'settle wait call line|bounded_wait before-pass "$HANDOFF_READY_SECONDS" 5 0 settle_pass' \
-  'log wait call line|bounded_wait after-pass "$LOG_WAIT_SECONDS" 5 "$LOG_SETTLE_SECONDS" log_window_pass'; do
-  what="${wiring%%|*}"
-  line="${wiring#*|}"
-  if [ "$(grep -Fxc -- "$line" "$LANE" || true)" -eq 1 ]; then
-    pass "the lane's $what is: $line"
-  else
-    fail "the lane's $what is not, exactly once: $line"
-  fi
-done
-calls="$(grep -v '^[[:space:]]*#' "$LANE" | grep -c 'bounded_wait ' || true)"
-if [ "$calls" -eq 2 ]; then
-  pass 'the lane has exactly two bounded_wait lines outside comments'
-else
-  fail "the lane has $calls bounded_wait lines outside comments, expected 2"
-fi
 
 total=$((passed + failed))
 finished=1
