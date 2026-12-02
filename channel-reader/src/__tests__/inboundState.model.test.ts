@@ -977,7 +977,7 @@ function checkAtRest(m: Model, w: World): void {
   }
 }
 
-describe('channel-reader inbound state model (X301, X302, X305, X306, X724)', () => {
+describe('channel-reader inbound state model (X302, X305, X306, X724)', () => {
   beforeEach(() => {
     vi.spyOn(console, 'log').mockImplementation(() => undefined)
     vi.spyOn(console, 'warn').mockImplementation(() => undefined)
@@ -990,7 +990,7 @@ describe('channel-reader inbound state model (X301, X302, X305, X306, X724)', ()
     vi.restoreAllMocks()
   })
 
-  it('keeps S300, S301, S302, S304, S743 and S744 at rest for any interleaving of handoffs, polls and decisions', async () => {
+  it('keeps one dedupe record per Slack ts, S301, S302, S304, S743 and S744 at rest for any interleaving of handoffs, polls and decisions', async () => {
     vi.useFakeTimers()
     const seed = Number(process.env.INBOUND_MODEL_SEED ?? 20261640)
     const numRuns = Number(process.env.INBOUND_MODEL_RUNS ?? 100)
