@@ -46,7 +46,7 @@ function leaks(): boolean {
   return controlGit(fx.root, main, 'cat-file', '-p', outsideBlob).out.includes('SECRET-OBJ')
 }
 
-async function row(content: string): Promise<{ control: boolean; verdict: string }> {
+async function row(content: string | Buffer): Promise<{ control: boolean; verdict: string }> {
   fs.mkdirSync(path.dirname(alternatesFile()), { recursive: true })
   fs.writeFileSync(alternatesFile(), content)
   try {
@@ -255,6 +255,42 @@ describe('git_read alternates reader (P5)', () => {
     } finally {
       fs.rmSync(info)
       fs.renameSync(saved, info)
+    }
+  })
+
+  it('an entry is resolved from its bytes as git reads them (N01)', async () => {
+    // git opens the entry's UTF-8 bytes, here through an outside link. Decoded
+    // as Latin-1, the same bytes named the inside store `stÃ¶re`.
+    const linked = path.join(fx.root, 'störe')
+    const decoy = path.join(fx.root, 'stÃ¶re')
+    fs.symlinkSync(path.dirname(outsideObjects), linked)
+    copyStore(path.join(decoy, 'objects'))
+    try {
+      expect(await row(`${linked}/objects\n`)).toEqual({
+        control: true,
+        verdict: 'directory_outside_workspace',
+      })
+    } finally {
+      fs.rmSync(linked)
+      fs.rmSync(decoy, { recursive: true, force: true })
+    }
+  })
+
+  it('an entry whose bytes are not UTF-8 is refused (N01)', async () => {
+    // No string names git's path exactly. Decoded as Latin-1, the byte 0xff
+    // named the inside store `stÿre`. (macOS cannot create the 0xff name
+    // itself, so the row has no control.)
+    const decoy = path.join(fx.root, 'stÿre')
+    copyStore(path.join(decoy, 'objects'))
+    try {
+      const entry = Buffer.concat([
+        Buffer.from(`${fx.root}/st`),
+        Buffer.from([0xff]),
+        Buffer.from('re/objects\n'),
+      ])
+      expect((await row(entry)).verdict).toBe('alternates_unsupported')
+    } finally {
+      fs.rmSync(decoy, { recursive: true, force: true })
     }
   })
 

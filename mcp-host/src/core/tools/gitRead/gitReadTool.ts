@@ -32,7 +32,7 @@ export const GIT_READ_REFUSALS: Readonly<Record<GitReadRefusalCategory, string>>
     'The repository, its object store or a file it links to is outside the workspace or does not resolve.',
   directory_protected: 'The repository or its object store is inside platform-managed state.',
   alternates_unsupported:
-    "This repository's object-store alternates file uses a form git_read does not read (quoted, unusual whitespace, too deep or too large). Run git with shell_exec instead; the user may be asked to approve it.",
+    "This repository's object-store alternates file uses a form git_read does not read (quoted, not UTF-8, unusual whitespace, too deep or too large). Run git with shell_exec instead; the user may be asked to approve it.",
   alternates_unreadable: "This repository's object-store alternates file could not be read.",
   repository_too_large:
     "This repository's .git directory has more entries than git_read checks (200,000).",
@@ -47,7 +47,7 @@ export const GIT_READ_REFUSALS: Readonly<Record<GitReadRefusalCategory, string>>
   timeout: 'git_read timed out.',
   notes_history: 'That revision is in git notes history, which git_read does not read.',
   index_path_unsafe:
-    "This repository's index names a path outside the worktree, so git_read does not read the worktree. Name a revision (for example HEAD) to read committed content.",
+    "This repository's index names a path outside the worktree, or one that is not UTF-8, so git_read does not read the worktree. Name a revision (for example HEAD) to read committed content.",
   worktree_link:
     "A directory in this repository's worktree is a link, so git_read does not search the worktree. Name a revision (for example HEAD) to search committed content.",
 }

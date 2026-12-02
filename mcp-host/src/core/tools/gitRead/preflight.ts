@@ -234,6 +234,43 @@ function hasGitEntry(cwd: string, realRoot: string): boolean {
   return false
 }
 
+/**
+ * Whether a path decoded from git's bytes names exactly those bytes. UTF-8
+ * decoding puts U+FFFD for bytes that are not UTF-8, so a string without it
+ * re-encodes to the bytes git used, and the kernel opens git's path; a string
+ * with it may name another file. The character itself is refused too: the
+ * two cannot be told apart once decoded.
+ */
+export function decodesExactly(text: string): boolean {
+  return !text.includes('\uFFFD')
+}
+
+/**
+ * Reads a small regular file through one descriptor, opened without
+ * following a final link and without blocking (a FIFO opens at once), and
+ * judged by fstat of that descriptor, so a file swapped after an earlier
+ * check is never read. Null when it is not a regular file of at most
+ * `maxBytes`; open and read errors throw.
+ */
+function readRegularFile(file: string, maxBytes: number): Buffer | null {
+  const { O_RDONLY, O_NONBLOCK, O_NOFOLLOW } = fs.constants
+  const fd = fs.openSync(file, O_RDONLY | O_NONBLOCK | O_NOFOLLOW)
+  try {
+    const stat = fs.fstatSync(fd)
+    if (!stat.isFile() || stat.size > maxBytes) return null
+    const buffer = Buffer.alloc(maxBytes + 1)
+    let length = 0
+    for (;;) {
+      const read = fs.readSync(fd, buffer, length, buffer.length - length, length)
+      if (read === 0) return buffer.subarray(0, length)
+      length += read
+      if (length > maxBytes) return null
+    }
+  } finally {
+    fs.closeSync(fd)
+  }
+}
+
 function confine(real: string, realRoot: string): void {
   if (!isInside(real, realRoot)) throw new GitReadRefusal('directory_outside_workspace')
   if (isProtectedRealPath(real, realRoot)) throw new GitReadRefusal('directory_protected')
@@ -242,8 +279,9 @@ function confine(real: string, realRoot: string): void {
 /**
  * P5: a superset of git's alternates reader. Every entry git could link is
  * resolved the way git resolves it and must be confined; anything git might
- * read differently (quoting, unusual whitespace, depth, size) is refused
- * rather than interpreted. Returns the accepted alternate stores.
+ * read differently (quoting, bytes that are not UTF-8, unusual whitespace,
+ * depth, size) is refused rather than interpreted. Returns the accepted
+ * alternate stores.
  */
 export function checkAlternates(
   objectsReal: string,
@@ -263,11 +301,21 @@ export function checkAlternates(
   if (!stat.isFile() || stat.size > MAX_ALTERNATES_BYTES) {
     throw new GitReadRefusal('alternates_unsupported')
   }
-  const text = fs.readFileSync(file, 'latin1')
+  let bytes: Buffer | null
+  try {
+    bytes = readRegularFile(file, MAX_ALTERNATES_BYTES)
+  } catch {
+    throw new GitReadRefusal('alternates_unreadable')
+  }
+  if (bytes === null) throw new GitReadRefusal('alternates_unsupported')
+  // git opens each entry's bytes, so an entry is judged only when its string
+  // names exactly those bytes.
   const entries: string[] = []
-  for (const line of text.split('\n')) {
+  for (const line of bytes.toString('utf8').split('\n')) {
     if (line === '' || line.startsWith('#')) continue
-    if (line.startsWith('"')) throw new GitReadRefusal('alternates_unsupported')
+    if (line.startsWith('"') || !decodesExactly(line)) {
+      throw new GitReadRefusal('alternates_unsupported')
+    }
     if (/[\r\t\v\f]/.test(line) || line.trim() !== line) {
       throw new GitReadRefusal('alternates_unsupported')
     }
@@ -491,7 +539,9 @@ const WORKTREE_INDEX_MAX_BUFFER = 64 * 1024 * 1024
 /**
  * True when an index entry names a path git's own tools refuse to write
  * (`verify_path`): absolute, or with an empty, ".", "..", or ".git" segment.
- * Such a name makes git open a file outside the worktree.
+ * Such a name makes git open a file outside the worktree. A name that does
+ * not decode exactly is refused too: the checks on it would judge another
+ * name than the one git opens.
  */
 export function hasUnsafeIndexName(lsFilesZ: string): boolean {
   return lsFilesZ
@@ -499,6 +549,7 @@ export function hasUnsafeIndexName(lsFilesZ: string): boolean {
     .filter(entry => entry.length > 0)
     .some(
       entry =>
+        !decodesExactly(entry) ||
         entry.startsWith('/') ||
         entry
           .split('/')
@@ -709,6 +760,8 @@ export async function runPreflight(ctx: PreflightContext): Promise<PreflightResu
     }
     const lines = discovery.stdout.split('\n').filter(line => line.length > 0)
     if (lines.length !== 3) return { kind: 'refused', category: unresolved() }
+    // A path that does not decode exactly may not be the one git uses.
+    if (!lines.every(decodesExactly)) throw new GitReadRefusal('directory_outside_workspace')
     const [gitDir, commonDir, top] = lines.map(line => {
       try {
         // Joined as text, never normalized: the kernel resolves any `..`.

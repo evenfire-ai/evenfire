@@ -355,6 +355,14 @@ describe('git_read repository links (P2–P4)', () => {
     expect(await verdict(clean, 'worktree_list')).toBe('ok')
   })
 
+  it('a repository path git prints that does not decode exactly is refused (N01)', async () => {
+    // U+FFFD is what the decoder puts for bytes that are not UTF-8, so a
+    // path holding it may not be the path git printed.
+    const repo = path.join(fx.root, `r${++counter}-\uFFFD`)
+    makeRepo(repo, 'x', 'WITNESS\n')
+    expect(await verdict(repo)).toBe('directory_outside_workspace')
+  })
+
   it('a toplevel outside the root is refused by the toplevel check alone', async () => {
     const repo = freshRepo()
     const outsideTree = path.join(fx.outside, `tree${counter}`)

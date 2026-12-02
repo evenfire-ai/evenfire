@@ -101,6 +101,14 @@ describe('git_read refuses an index that names paths outside the worktree', () =
     expect(await call(dir, { subcommand: 'grep', pattern: 'a' })).toEqual(refused())
   })
 
+  it('a name that does not decode exactly is refused (N01)', async () => {
+    // A name git prints with bytes that are not UTF-8 decodes with U+FFFD:
+    // the leading-directory link check would stat a different name.
+    const { dir } = plantedRepo(() => 'd\uFFFD/b.txt')
+    expect(await call(dir, { subcommand: 'grep', pattern: 'a' })).toEqual(refused())
+    expect(await call(dir, { subcommand: 'status' })).toEqual(refused())
+  })
+
   it('an ordinary repository runs status, diff and grep', async () => {
     const dir = `idx${++counter}`
     makeRepo(path.join(fx.root, dir), 'a.txt', 'a\n')
