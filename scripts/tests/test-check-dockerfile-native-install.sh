@@ -201,6 +201,43 @@ COPY --from=builder /app/dist ./dist
 EOF
 fails_naming "a builder that sets --no-ignore-scripts" "add --ignore-scripts" "$WORK/no-ignore.Dockerfile"
 
+cat >"$WORK/skips-ignore-zero.Dockerfile" <<'EOF'
+FROM node:24-alpine AS builder
+RUN npm ci --ignore-scripts=0
+RUN npm run build
+FROM node:24-slim
+COPY --from=builder /app/dist ./dist
+EOF
+passes "a builder that sets --ignore-scripts=0, which npm reads as on" "$WORK/skips-ignore-zero.Dockerfile"
+
+cat >"$WORK/ignore-longer.Dockerfile" <<'EOF'
+FROM node:24-alpine AS builder
+RUN npm ci --ignore-scripts-x
+RUN npm run build
+FROM node:24-slim
+COPY --from=builder /app/dist ./dist
+EOF
+fails_naming "a builder that passes a longer option than --ignore-scripts" "add --ignore-scripts" "$WORK/ignore-longer.Dockerfile"
+
+cat >"$WORK/ignore-variable.Dockerfile" <<'EOF'
+FROM node:24-alpine AS builder
+RUN npm ci --ignore-scripts=${IGNORE_SCRIPTS}
+RUN npm run build
+FROM node:24-slim
+COPY --from=builder /app/dist ./dist
+EOF
+fails_naming "a builder that sets --ignore-scripts from a variable" "from a variable" "$WORK/ignore-variable.Dockerfile"
+
+cat >"$WORK/ships-ignore-variable.Dockerfile" <<'EOF'
+FROM node:24-alpine AS builder
+RUN apk add --no-cache python3 make g++
+ENV npm_package_config_node_gyp_nodedir=/usr/local
+RUN npm ci --ignore-scripts "$IGNORE_SCRIPTS"
+FROM node:24-alpine
+COPY --from=builder /app/node_modules ./node_modules
+EOF
+fails_naming "a shipping builder that sets --ignore-scripts from a variable" "from a variable" "$WORK/ships-ignore-variable.Dockerfile"
+
 cat >"$WORK/no-builder.Dockerfile" <<'EOF'
 FROM node:24-slim
 RUN npm ci --omit=dev

@@ -74,13 +74,15 @@ for dockerfile in ${dockerfiles[@]+"${dockerfiles[@]}"}; do
       return out
     }
 
-    # 1 when `cmd` passes --ignore-scripts in a form that turns it on. npm 11
-    # turns it off only for the value `false` (`=false` or ` false`, quoted or
-    # not) and for --no-ignore-scripts, which has no `--ignore-scripts` in it.
-    # Any other value counts as on: `=1`, `=yes`, `=TRUE`, even `=0`.
+    # 1 when `cmd` passes --ignore-scripts in a form that turns it on, 0 when
+    # it does not, 2 when the value comes from a variable. npm 11 turns it off
+    # only for the value `false` (`=false` or ` false`, quoted or not) and for
+    # --no-ignore-scripts. Any other value counts as on: `=1`, `=yes`, `=TRUE`,
+    # even `=0`. A longer option such as --ignore-scripts-x is not the flag.
     function skips_scripts(cmd) {
+      if (cmd ~ ignore_var) return 2
       if (cmd ~ ignore_off) return 0
-      return index(cmd, "--ignore-scripts") > 0
+      return cmd ~ ignore_on
     }
 
     function instruction(cmd, at,   kw, from) {
@@ -126,6 +128,8 @@ for dockerfile in ${dockerfiles[@]+"${dockerfiles[@]}"}; do
       nodedir_inline = "npm_package_config_node_gyp_nodedir=" value
       quote = "[\"" q "]?"
       ignore_off = "--ignore-scripts" quote "(=|[ \t]+)" quote "false" quote "([ \t;&|)]|$)"
+      ignore_on = "--ignore-scripts([=\"" q " \t;&|)]|$)"
+      ignore_var = "--ignore-scripts" quote "(=|[ \t]+)" quote "[$]"
     }
 
     {
@@ -152,6 +156,10 @@ for dockerfile in ${dockerfiles[@]+"${dockerfiles[@]}"}; do
         if (s == stage) continue
         checked++
         where = sprintf("%s:%d: stage %s", file, ci_line[i], label[s])
+        if (ci_ignore[i] == 2) {
+          printf "%s sets --ignore-scripts from a variable, so this check cannot tell whether install scripts run; write the value\n", where
+          continue
+        }
         if ((label[s] in shipped) || ((s "") in shipped)) {
           if (ci_ignore[i]) {
             printf "%s ships its node_modules but runs npm ci with --ignore-scripts, so its native modules are never built\n", where
