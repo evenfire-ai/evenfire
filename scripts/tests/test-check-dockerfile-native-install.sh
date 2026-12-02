@@ -141,6 +141,21 @@ COPY --from=builder /app/node_modules ./node_modules
 EOF
 fails_naming "a builder that ships node_modules built without install scripts" "native modules are never built" "$WORK/ships-skipped.Dockerfile"
 
+cat >"$WORK/ignore-false.Dockerfile" <<'EOF'
+FROM node:24-alpine AS builder
+RUN npm ci --ignore-scripts=false
+RUN npm run build
+FROM node:24-slim
+COPY --from=builder /app/dist ./dist
+EOF
+fails_naming "a builder that sets --ignore-scripts=false" "add --ignore-scripts" "$WORK/ignore-false.Dockerfile"
+
+cat >"$WORK/no-builder.Dockerfile" <<'EOF'
+FROM node:24-slim
+RUN npm ci --omit=dev
+EOF
+fails_naming "a Dockerfile with no builder stage that runs npm ci" "checked no builder stage" "$WORK/no-builder.Dockerfile"
+
 passes "the repository's mcp-host images"
 
 if [ "$failures" -ne 0 ]; then

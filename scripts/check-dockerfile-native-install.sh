@@ -29,6 +29,7 @@ if [ "${#dockerfiles[@]}" -eq 0 ]; then
 fi
 
 violations=0
+checked=0
 report() {
   echo "VIOLATION: $1" >&2
   violations=$((violations + 1))
@@ -62,6 +63,13 @@ for dockerfile in ${dockerfiles[@]+"${dockerfiles[@]}"}; do
       return out
     }
 
+    # 1 when `cmd` passes --ignore-scripts as a flag that is on. A substring
+    # match would count --ignore-scripts=false as skipping scripts.
+    function skips_scripts(cmd) {
+      if (cmd ~ /--ignore-scripts(=|[ \t]+)false([ \t;&|)]|$)/) return 0
+      return cmd ~ /(^|[ \t])--ignore-scripts(=true)?([ \t;&|)]|$)/
+    }
+
     function instruction(cmd, at,   kw, from) {
       kw = cmd
       sub(/^[ \t]+/, "", kw)
@@ -88,7 +96,7 @@ for dockerfile in ${dockerfiles[@]+"${dockerfiles[@]}"}; do
       ci++
       ci_stage[ci] = stage
       ci_line[ci] = at
-      ci_ignore[ci] = (cmd ~ /--ignore-scripts/)
+      ci_ignore[ci] = skips_scripts(cmd)
       ci_tools[ci] = toolchain_missing()
       ci_nodedir[ci] = nodedir || (cmd ~ /npm_package_config_node_gyp_nodedir=/)
     }
@@ -113,9 +121,11 @@ for dockerfile in ${dockerfiles[@]+"${dockerfiles[@]}"}; do
 
     END {
       if (buf != "") instruction(buf, start)
+      checked = 0
       for (i = 1; i <= ci; i++) {
         s = ci_stage[i]
         if (s == stage) continue
+        checked++
         where = sprintf("%s:%d: stage %s", file, ci_line[i], label[s])
         if ((label[s] in shipped) || ((s "") in shipped)) {
           if (ci_ignore[i]) {
@@ -128,15 +138,27 @@ for dockerfile in ${dockerfiles[@]+"${dockerfiles[@]}"}; do
           printf "%s runs npm ci with install scripts, but no later stage copies its node_modules; add --ignore-scripts so a failed prebuilt download cannot fail the build\n", where
         }
       }
+      printf "#checked %d\n", checked
     }
   ' "$dockerfile")"
-  if [ -n "$output" ]; then
-    while IFS= read -r v; do report "$v"; done <<<"$output"
-  fi
+  while IFS= read -r v; do
+    case "$v" in
+      '#checked '*) checked=$((checked + ${v#\#checked })) ;;
+      '') ;;
+      *) report "$v" ;;
+    esac
+  done <<<"$output"
 done
 
+# A check that reads no builder proves nothing, so it fails: a renamed
+# Dockerfile, an empty glob or an unrecognised install command would otherwise
+# print PASS.
+if [ "$checked" -eq 0 ]; then
+  report "checked no builder stage that runs npm ci (files: ${#dockerfiles[@]})"
+fi
+
 if [ "$violations" -ne 0 ]; then
-  echo "FAIL: $violations violation(s): a failed prebuilt download can fail an mcp-host image build." >&2
+  echo "FAIL: $violations violation(s) in the mcp-host native module installs." >&2
   exit 1
 fi
-echo "PASS: every mcp-host builder stage skips install scripts or can compile them without a download."
+echo "PASS: $checked builder stage(s) checked; each skips install scripts or can compile them without a download."
