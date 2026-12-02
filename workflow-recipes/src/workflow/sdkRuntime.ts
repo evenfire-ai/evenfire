@@ -23,6 +23,7 @@ import {
   withRetry,
 } from '@clerum/workflow-runtime-core'
 import { workflowStepDurationSeconds, workflowStepTotal } from '../metrics'
+import { resolveProfileUiLinkBase, withGfsWebLinks } from './gfsOutputLinks'
 import { GfsPublishCancelledError, publishWorkflowOutputsToGfs } from './gfsOutputPublisher'
 import { workflowStepNeedsMcpHost, workflowStepUsesSnippetRunner } from './runtimePlan'
 import { SNIPPET_RUN_KEYS } from './snippetRunSchema'
@@ -367,9 +368,14 @@ export async function runWorkflowRuntime(deps: RuntimeDependencies): Promise<Run
       return { exitCode: 1, workflowPhase: 'cancelled' }
     }
 
-    await publishWorkflowOutputsToGfs(spec, config, finalOutputs, {
+    const published = await publishWorkflowOutputsToGfs(spec, config, finalOutputs, {
       isCancelled: () => signals.hasSignal('cancel'),
     })
+    if (published.length > 0) {
+      emitLog('info', 'Workflow outputs published to EvenDrive', {
+        outputs: withGfsWebLinks(published, resolveProfileUiLinkBase(process.env)),
+      })
+    }
     await status.reportWorkflowStatus('completed', { completedAt: new Date().toISOString() })
     return { exitCode: 0, workflowPhase: 'completed' }
   } catch (err) {

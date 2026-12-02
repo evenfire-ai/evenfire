@@ -18,6 +18,10 @@
 !packages/workflow-recipe-capability-policy/**
 !packages/image-policy/
 !packages/image-policy/**
+!packages/desktop-app-links/
+!packages/desktop-app-links/package.json
+!packages/desktop-app-links/index.cjs
+!packages/desktop-app-links/index.d.ts
 !workflow-recipes/
 !workflow-recipes/package.json
 !workflow-recipes/package-lock.json

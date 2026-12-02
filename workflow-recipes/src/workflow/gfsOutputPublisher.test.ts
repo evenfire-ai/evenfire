@@ -1,5 +1,13 @@
 import { describe, expect, it, vi } from 'vitest'
+import { emitLog } from '@clerum/workflow-runtime-core'
+import { ok } from '../../../gfs-controller/src/api/envelope'
+import { type GfsResource, toView } from '../../../gfs-controller/src/api/read'
 import { GfsPublishCancelledError, publishWorkflowOutputsToGfs } from './gfsOutputPublisher'
+
+vi.mock('@clerum/workflow-runtime-core', async importOriginal => ({
+  ...(await importOriginal<typeof import('@clerum/workflow-runtime-core')>()),
+  emitLog: vi.fn(),
+}))
 
 const PARENT_ID = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
 
@@ -9,6 +17,31 @@ function jsonResponse(body: unknown, status = 200): Response {
     headers: { 'content-type': 'application/json' },
   })
 }
+
+/** The 201 gfsc sends for a created file: its own envelope around its own resource view. */
+function createdFile(resourceId: string, name = 'workflow-output-run-123.json') {
+  const resource: GfsResource = {
+    resourceId,
+    drive: 'main',
+    parentResourceId: PARENT_ID,
+    name,
+    kind: 'file',
+    pathCache: `/reports/${name}`,
+    version: 1,
+    bytes: 128,
+    blobKey: 'blob-1',
+    contentSha256: null,
+    deletedAt: null,
+    updatedAt: '2026-12-01T00:00:00.000Z',
+  }
+  const view = toView(resource)
+  return {
+    response: () => jsonResponse(ok(view), 201),
+    expected: { drive: view.drive, gfsUri: view.gfsUri, name: view.name },
+  }
+}
+
+const CREATED = createdFile('bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb')
 
 describe('publishWorkflowOutputsToGfs', () => {
   it('creates a deterministic workflow output file under a resource-id target', async () => {
@@ -76,6 +109,89 @@ describe('publishWorkflowOutputsToGfs', () => {
     expect(String(fetchFn.mock.calls[1][0])).toBe(
       `http://writer.local/v1/resources/${PARENT_ID}/children`
     )
+  })
+
+  describe('the files it reports as published', () => {
+    const env = {
+      GFS_ACCESS_FILE: '/var/run/workflow/gfs',
+      CLERUM_WORKFLOW_RUN_ID: 'run-123',
+      CLERUM_GFSC_WRITER_BASE_URL: 'http://writer.local',
+    }
+
+    async function publishTo(drives: string[], responses: Response[]) {
+      const fetchFn = vi.fn(async () => {
+        const next = responses.shift()
+        if (!next) throw new Error('unexpected extra fetch')
+        return next
+      })
+      vi.mocked(emitLog).mockClear()
+      const published = await publishWorkflowOutputsToGfs(
+        { gfs: { publishTargets: drives.map(drive => ({ drive, target: PARENT_ID })) } },
+        { workflowName: 'daily-report' },
+        { summarize: 'done' },
+        {
+          env,
+          fetchFn: fetchFn as unknown as typeof fetch,
+          readFileFn: vi.fn(async () => 'runtime-access') as never,
+        }
+      )
+      return { published, fetchFn }
+    }
+
+    it('returns one entry per target, with the drive, gfsUri and name gfsc answered', async () => {
+      const second = createdFile('cccccccccccccccccccccccccccccccc')
+
+      const { published } = await publishTo(
+        ['main', 'team'],
+        [CREATED.response(), second.response()]
+      )
+
+      expect(published).toEqual([CREATED.expected, second.expected])
+      expect(published[0]!.gfsUri).toBe('gfs://main/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb')
+      expect(emitLog).not.toHaveBeenCalled()
+    })
+
+    it.each([
+      ['an empty body', () => new Response(null, { status: 201 })],
+      ['a body that is not JSON', () => new Response('created', { status: 201 })],
+      ['an envelope without the view', () => jsonResponse({ ok: true }, 201)],
+      [
+        'a view without gfsUri',
+        () => jsonResponse({ ok: true, data: { drive: 'main', name: 'x' } }, 201),
+      ],
+    ])('keeps publishing after a 2xx with %s, and warns instead of failing', async (_case, odd) => {
+      const last = createdFile('cccccccccccccccccccccccccccccccc')
+
+      const { published, fetchFn } = await publishTo(
+        ['main', 'team', 'main'],
+        [CREATED.response(), odd(), last.response()]
+      )
+
+      expect(fetchFn).toHaveBeenCalledTimes(3)
+      expect(published).toEqual([CREATED.expected, last.expected])
+      expect(emitLog).toHaveBeenCalledTimes(1)
+      expect(emitLog).toHaveBeenCalledWith(
+        'warn',
+        'GFS output published, but the response does not describe the file',
+        { drive: 'team', status: 201 }
+      )
+    })
+
+    it('returns no entries when the recipe declares no publish targets', async () => {
+      const fetchFn = vi.fn()
+      await expect(
+        publishWorkflowOutputsToGfs(
+          {},
+          { workflowName: 'daily-report' },
+          {},
+          {
+            env: {},
+            fetchFn: fetchFn as unknown as typeof fetch,
+          }
+        )
+      ).resolves.toEqual([])
+      expect(fetchFn).not.toHaveBeenCalled()
+    })
   })
 
   it('fails closed when a recipe declares publish targets without the mounted access file', async () => {
@@ -194,12 +310,12 @@ describe('publishWorkflowOutputsToGfs', () => {
         [
           agentDenied('2', 'agent_reads'),
           jsonResponse({ data: { resourceId: PARENT_ID } }),
-          jsonResponse({ data: { resourceId: 'created-file' } }, 201),
+          CREATED.response(),
         ],
         { target: 'gfs://main/some-folder' }
       )
 
-      await expect(published).resolves.toBeUndefined()
+      await expect(published).resolves.toEqual([CREATED.expected])
       expect(sleepFn.mock.calls).toEqual([[1_000], [1_000]])
       expect(fetchFn.mock.calls.map(([url]) => String(url))).toEqual([
         'http://reader.local/v1/resolve?uri=gfs%3A%2F%2Fmain%2Fsome-folder',
@@ -233,10 +349,10 @@ describe('publishWorkflowOutputsToGfs', () => {
     it('waits Retry-After and publishes on the one retry, sending the same request twice', async () => {
       const { published, fetchFn, sleepFn } = await publishWith([
         agentDenied('7'),
-        jsonResponse({ data: { resourceId: 'created-file' } }, 201),
+        CREATED.response(),
       ])
 
-      await expect(published).resolves.toBeUndefined()
+      await expect(published).resolves.toEqual([CREATED.expected])
       // The 7 s Retry-After is waited in full, one second at a time.
       expect(sleepFn.mock.calls).toEqual(Array.from({ length: 7 }, () => [1_000]))
       expect(fetchFn).toHaveBeenCalledTimes(2)
@@ -251,12 +367,9 @@ describe('publishWorkflowOutputsToGfs', () => {
     it('cancels the denied response body before the retry, so its connection is released', async () => {
       const denied = agentDenied('7')
       const cancel = vi.spyOn(denied.body!, 'cancel')
-      const { published, fetchFn } = await publishWith([
-        denied,
-        jsonResponse({ data: { resourceId: 'created-file' } }, 201),
-      ])
+      const { published, fetchFn } = await publishWith([denied, CREATED.response()])
 
-      await expect(published).resolves.toBeUndefined()
+      await expect(published).resolves.toEqual([CREATED.expected])
       // Witness: the retry happened, so the path that must cancel was taken.
       expect(fetchFn).toHaveBeenCalledTimes(2)
       expect(cancel).toHaveBeenCalledTimes(1)
