@@ -594,8 +594,11 @@ if pin_output="$(RUBYOPT=--disable=gems ruby -ryaml -e '
   steps = YAML.load_file(ARGV.fetch(0)).fetch("jobs").fetch("shell-syntax").fetch("steps")
   wanted = "node scripts/release/validate-release-version-bumps.mjs --previous " \
     "\"${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}\""
-  runs = steps.map { |s| s["run"].to_s }.select { |r| r.include?("validate-release-version-bumps.mjs") }
+  found = steps.select { |s| s["run"].to_s.include?("validate-release-version-bumps.mjs") }
+  runs = found.map { |s| s["run"] }
   abort("shell-syntax runs #{runs}, want [#{wanted}]") unless runs == [wanted]
+  # Exactly these keys: if or continue-on-error could skip or soften it on a merge group.
+  abort("the step has other keys: #{found[0].keys}") unless found[0].keys.sort == %w[name run]
 ' "$REPO_ROOT/.github/workflows/ci-public.yml" 2>&1)"; then
   pass
 else
