@@ -269,6 +269,39 @@ COPY --from=builder /app/dist ./dist
 EOF
 passes "a final stage with its own toolchain that copies only dist/ from the builder" "$WORK/runtime-own-toolchain.Dockerfile"
 
+cat >"$WORK/runtime-build-base.Dockerfile" <<'EOF'
+FROM node:24-alpine AS builder
+RUN apk add --no-cache python3 make g++
+ENV npm_package_config_node_gyp_nodedir=/usr/local
+RUN npm ci
+FROM node:24-alpine
+RUN apk add --no-cache build-base font-dejavu
+COPY --from=builder /app/node_modules ./node_modules
+EOF
+fails_naming "a stage that copies a builder's node_modules and installs build-base" "installs build-base" "$WORK/runtime-build-base.Dockerfile"
+
+cat >"$WORK/runtime-every-tool.Dockerfile" <<'EOF'
+FROM node:24-alpine AS builder
+RUN apk add --no-cache python3 make g++
+ENV npm_package_config_node_gyp_nodedir=/usr/local
+RUN npm ci
+FROM node:24-alpine
+RUN apk add --no-cache python3 make g++ gcc build-base
+RUN apt-get install -y build-essential
+COPY --from=builder /app/node_modules ./node_modules
+EOF
+fails_naming "a stage that copies a builder's node_modules and installs every toolchain package" "installs python3 make g++ gcc build-base build-essential" "$WORK/runtime-every-tool.Dockerfile"
+
+cat >"$WORK/ships-build-base.Dockerfile" <<'EOF'
+FROM node:24-alpine AS builder
+RUN apk add --no-cache python3 build-base
+ENV npm_package_config_node_gyp_nodedir=/usr/local
+RUN npm ci
+FROM node:24-alpine
+COPY --from=builder /app/node_modules ./node_modules
+EOF
+passes "a shipping Alpine builder with python3 and build-base" "$WORK/ships-build-base.Dockerfile"
+
 passes "the repository's mcp-host images"
 
 if [ "$failures" -ne 0 ]; then

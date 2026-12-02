@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Lint: every mcp-host builder stage either skips install scripts or can
-# compile them without a download, and the compiler stays out of the image.
+# compile them without a download, and no stage that copies a builder's
+# node_modules installs a toolchain.
 #
 # Why: better-sqlite3's install script downloads a prebuilt binary from
 # GitHub, and that download fails now and then. A builder stage whose
@@ -8,14 +9,15 @@
 # `npm ci --ignore-scripts` and makes no download that could fail the build.
 # A builder stage whose node_modules a later stage copies needs the native
 # binary, so before its `npm ci` it installs python3, make and g++ (or
-# build-essential) and sets npm_package_config_node_gyp_nodedir, so that
-# node-gyp's compile fallback uses the image's Node headers instead of
+# build-essential or build-base) and sets npm_package_config_node_gyp_nodedir,
+# so that node-gyp's compile fallback uses the image's Node headers instead of
 # downloading them from nodejs.org. Dropping either property keeps CI green
 # until the next failed download.
 #
 # A stage that copies a builder's node_modules must not install python3,
-# make, g++, gcc or build-essential: the toolchain belongs in the builder and
-# would otherwise ship in the image.
+# make, g++, gcc, build-essential or build-base with apk or apt: the toolchain
+# belongs in the builder. A toolchain that comes with the stage's base image,
+# or that the stage inherits with `FROM <builder>`, isn't seen.
 #
 # The builder rules check only stages before the final one. The final stage's
 # `npm ci` installs the runtime dependencies for its own libc and is not
@@ -56,17 +58,19 @@ for dockerfile in ${dockerfiles[@]+"${dockerfiles[@]}"}; do
           if (tok[i] == "" || substr(tok[i], 1, 1) == "-") continue
           sub(/=.*$/, "", tok[i])
           installed[tok[i]] = 1
-          if (tok[i] ~ /^(python3|make|g\+\+|gcc|build-essential)$/ && index(" " tools[stage] " ", " " tok[i] " ") == 0)
+          if (tok[i] ~ /^(python3|make|g\+\+|gcc|build-essential|build-base)$/ && index(" " tools[stage] " ", " " tok[i] " ") == 0)
             tools[stage] = (tools[stage] == "" ? tok[i] : tools[stage] " " tok[i])
         }
       }
     }
 
-    function toolchain_missing(   out) {
+    # build-essential (Debian) and build-base (Alpine) both bring make and g++.
+    function toolchain_missing(   meta, out) {
+      meta = ("build-essential" in installed) || ("build-base" in installed)
       out = ""
       if (!("python3" in installed)) out = "python3"
-      if (!("make" in installed) && !("build-essential" in installed)) out = (out == "" ? "make" : out " make")
-      if (!("g++" in installed) && !("build-essential" in installed)) out = (out == "" ? "g++" : out " g++")
+      if (!("make" in installed) && !meta) out = (out == "" ? "make" : out " make")
+      if (!("g++" in installed) && !meta) out = (out == "" ? "g++" : out " g++")
       return out
     }
 
