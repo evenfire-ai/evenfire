@@ -265,6 +265,24 @@ describe('pending tool approvals are scoped to the receiving CommunicationChanne
     expect(approvedRequestIds(rpc)).toEqual(['approval-a', 'approval-b'])
   })
 
+  it("bot A's approve button token sent through bot B decides nothing", async () => {
+    const { reader, rpc, sent } = readerFor('slack')
+    await primeSlackApproval(reader, rpc, SLACK_BOT_A, 'approval-a')
+    const approveA = approveButtonValue(sent.at(-1))
+    await primeSlackApproval(reader, rpc, SLACK_BOT_B, 'approval-b')
+
+    await reader.handleSlackHandoff(slackHandoff(SLACK_BOT_B, 'button-cross', approveA, false))
+
+    // Witness: the token reached the approval handler, which found no entry of
+    // bot B for it.
+    expect(sent.at(-1)?.content).toBe(NO_PENDING_REPLY)
+    expect(rpc.sendApproval).not.toHaveBeenCalled()
+
+    // Witness: the token was live. The same value through bot A decides A's approval.
+    await reader.handleSlackHandoff(slackHandoff(SLACK_BOT_A, 'button-a', approveA, false))
+    expect(approvedRequestIds(rpc)).toEqual(['approval-a'])
+  })
+
   it('two bots in one Telegram group each decide their own pending approval', async () => {
     const { reader, rpc } = readerFor('telegram')
     const telegramGroupMessage = (
