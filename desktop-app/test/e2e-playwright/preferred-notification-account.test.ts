@@ -306,7 +306,8 @@ test.describe.serial('Profile UI preferred delivery account picker (Telegram)', 
         )
       expect((await preferredOptionLabels(profilePage)).length).toBe(3)
 
-      // Default is Automatico (most-recent by backend COALESCE) until the user picks.
+      // Default is Automatico (backend routes to the most recently verified active
+      // account) until the user picks.
       await expect(preferredAccountSelect(profilePage)).toHaveValue('')
       expect(storedPreferredAccountId(userId)).toBe('')
 
@@ -406,7 +407,8 @@ test.describe.serial('Profile UI preferred delivery account picker (Telegram)', 
         .toEqual(['Automatic (most recent channel)', preferredAccountOptionLabel(ACCOUNT_B)])
       await expect(preferredAccountSelect(profilePage)).toHaveValue('')
 
-      // With only B left, B is the de-facto default delivery channel (backend COALESCE),
+      // With only B left, B is the de-facto default delivery channel (backend routes to the
+      // most recently verified active account),
       // while the UI still shows Automatico until an explicit pick.
       const remainingLabels = await preferredOptionLabels(profilePage)
       expect(remainingLabels).not.toContainEqual(preferredAccountOptionLabel(ACCOUNT_A))
