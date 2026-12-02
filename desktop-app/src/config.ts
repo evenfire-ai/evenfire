@@ -1017,10 +1017,6 @@ export function getDesktopRuntimeConfigState(): DesktopRuntimeConfigState {
 }
 
 /**
- * Every REST an environment of this app can point at: saved profiles, Localhost, the env-var
- * environment and the active one. Side data keyed by REST may be pruned to this set.
- */
-/**
  * REST endpoints of every environment the app knows. `complete` is false when the saved profiles
  * could not all be read this session, so the list may miss environments that still exist on disk.
  */
