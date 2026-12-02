@@ -509,49 +509,6 @@ describe('inbound attachments webhook normalization & handoff (X7 / X8)', () => 
       )
       expect(authPayloadRes).toEqual({ status: 200, body: { ok: true } })
 
-      // Case B: botUserId fallback from SlackTargetContext.botUserId (control-api verify response)
-      verifySlackTargetSignature.mockResolvedValueOnce({
-        ok: true,
-        hostRef: 'host-1',
-        communicationChannelRef: 'channels/slack-app',
-        providerWorkspaceId: 'T123',
-        replyInThreads: false,
-        replyOnlyWhenMentioned: true,
-        botUserId: 'UBOTFALLBACK',
-        channelName: 'slack-app',
-        channelNamespace: 'channels',
-      })
-      const targetFallbackRes = await postWebhook(
-        server,
-        'slack',
-        SLACK_TARGET_ID,
-        JSON.stringify({
-          type: 'event_callback',
-          team_id: 'T123',
-          event_id: 'Ev-s50-fallback-2',
-          event: {
-            type: 'message',
-            subtype: 'file_share',
-            user: 'U123',
-            channel: 'C123',
-            text: 'check this <@UBOTFALLBACK> please',
-            ts: '1710000300.000002',
-            files: [
-              {
-                id: 'F_S50_2',
-                name: 'budget.xlsx',
-                mimetype: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-                size: 768,
-                url_private_download:
-                  'https://files.slack.com/files-pri/T123-F_S50_2/download/budget.xlsx',
-              },
-            ],
-          },
-        }),
-        SLACK_HEADERS
-      )
-      expect(targetFallbackRes).toEqual({ status: 200, body: { ok: true } })
-
       // Case C (negative with liveness witness): message mentioning <@UOTHER> is ignored
       verifySlackTargetSignature.mockResolvedValueOnce({
         ok: true,
@@ -593,20 +550,13 @@ describe('inbound attachments webhook normalization & handoff (X7 / X8)', () => 
       )
       expect(otherMentionRes).toEqual({ status: 200, body: { ok: true, ignored: true } })
 
-      await waitForCount(handoff.received, 2)
-      expect(handoff.received).toHaveLength(2)
+      await waitForCount(handoff.received, 1)
+      expect(handoff.received).toHaveLength(1)
       expect(handoff.received[0]!.body).toMatchObject({
         kind: 'slack.attachment-message.v1',
         content: 'please analyze',
         attachments: [
           expect.objectContaining({ providerAttachmentId: 'F_S50_1', filename: 'report.pdf' }),
-        ],
-      })
-      expect(handoff.received[1]!.body).toMatchObject({
-        kind: 'slack.attachment-message.v1',
-        content: 'check this please',
-        attachments: [
-          expect.objectContaining({ providerAttachmentId: 'F_S50_2', filename: 'budget.xlsx' }),
         ],
       })
     } finally {

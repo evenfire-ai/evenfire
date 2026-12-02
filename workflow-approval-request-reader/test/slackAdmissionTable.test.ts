@@ -147,6 +147,22 @@ const AUTH_WITHOUT_IS_BOT = {
   team_id: 'T123',
   user_id: BOT,
 }
+// Not recorded: the only authorization belongs to another workspace and its bot.
+const AUTH_FOREIGN_TEAM = {
+  enterprise_id: null,
+  is_bot: true,
+  is_enterprise_install: false,
+  team_id: 'T0FOREIGN',
+  user_id: 'U0FOREIGNBOT',
+}
+// An authorization of the target's workspace whose user is not a bot.
+const AUTH_NOT_BOT = {
+  enterprise_id: null,
+  is_bot: false,
+  is_enterprise_install: false,
+  team_id: 'T123',
+  user_id: 'U0HUMAN01',
+}
 
 function richTextBlocks(text: string): Array<Record<string, unknown>> {
   const elements: Array<Record<string, string>> = []
@@ -885,5 +901,91 @@ it('an edited app_mention is admitted in a mention-gated channel', async () => {
     })
     expect('slackEventType' in body).toBe(false)
     expect(received.some(item => item.body.providerMessageTs === mentionOnlyIds.ts)).toBe(false)
+  })
+})
+
+it('an authorization of another team does not decide the mention gate', async () => {
+  const cases = {
+    foreignLeading: post('ok', {
+      shape: 'message',
+      channel: 'C123',
+      text: `<@${BOT}> hola`,
+      authorizations: [AUTH_FOREIGN_TEAM],
+    }),
+    foreignTrailing: post('ignored', {
+      shape: 'message',
+      channel: 'C123',
+      text: `hola <@${BOT}>`,
+      authorizations: [AUTH_FOREIGN_TEAM],
+    }),
+    targetTrailing: post('ok', {
+      shape: 'message',
+      channel: 'C123',
+      text: `hola <@${BOT}>`,
+      authorizations: [AUTH_BOT],
+    }),
+    foreignOtherLeading: post('ok', {
+      shape: 'message',
+      channel: 'C123',
+      text: '<@UOTHER> hola',
+      authorizations: [AUTH_FOREIGN_TEAM],
+    }),
+    foreignOtherVerify: post('ok', {
+      shape: 'message',
+      channel: 'C123',
+      text: '<@UOTHER> verify 123456',
+      authorizations: [AUTH_FOREIGN_TEAM],
+    }),
+    notBotLeading: post('ok', {
+      shape: 'message',
+      channel: 'C123',
+      text: `<@${BOT}> hola`,
+      authorizations: [AUTH_NOT_BOT],
+    }),
+    notBotTrailing: post('ignored', {
+      shape: 'message',
+      channel: 'C123',
+      text: `hola <@${BOT}>`,
+      authorizations: [AUTH_NOT_BOT],
+    }),
+  }
+
+  await withServer(M1, async ({ server, received }) => {
+    for (const item of Object.values(cases)) {
+      expect(await postSlack(server, item.envelope)).toEqual({
+        status: 200,
+        body: item.answer === 'ok' ? { ok: true } : { ok: true, ignored: true },
+      })
+    }
+
+    await waitForCount(received, 5)
+    expect(received).toHaveLength(5)
+    const byTs = (ts: string) => received.filter(item => item.body.providerMessageTs === ts)
+
+    // The leading cases arrived on the same server and target as the refused ones.
+    expect(byTs(cases.foreignLeading.ts)).toHaveLength(1)
+    expect(byTs(cases.foreignLeading.ts)[0]!.body).toMatchObject({
+      kind: 'slack.message',
+      content: 'hola',
+    })
+    expect(byTs(cases.targetTrailing.ts)[0]!.body).toMatchObject({
+      kind: 'slack.message',
+      content: 'hola',
+    })
+    expect(byTs(cases.foreignOtherLeading.ts)[0]!.body).toMatchObject({
+      kind: 'slack.message',
+      content: 'hola',
+    })
+    expect(byTs(cases.foreignOtherVerify.ts)[0]!.body).toMatchObject({
+      kind: 'slack.enrollment',
+      nonce: '123456',
+    })
+    expect(byTs(cases.notBotLeading.ts)[0]!.body).toMatchObject({
+      kind: 'slack.message',
+      content: 'hola',
+    })
+    expect(byTs(cases.foreignTrailing.ts)).toHaveLength(0)
+    expect(byTs(cases.notBotTrailing.ts)).toHaveLength(0)
+    for (const item of received) expect('slackEventType' in item.body).toBe(false)
   })
 })
