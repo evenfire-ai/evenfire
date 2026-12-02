@@ -1,6 +1,7 @@
 import type { K8sGateway } from '../k8s.js'
 import { decodeSlackTargetId, encodeSlackTargetId } from '../utils/slackTargetId.js'
 import { getTeamAgents, getUserAgents, listTeams } from './directory/index.js'
+import { K8sNotFoundError } from './resourceService.js'
 import { secretKeyNames } from './secretKeyNames.js'
 import type { VerifiedMediumAccount } from './workflowApprovalMediumIdentityService.js'
 
@@ -311,8 +312,12 @@ export async function userCanAccessSlackCommunicationChannel(params: {
       params.channelName,
       params.channelNamespace
     )) as CommunicationChannelResource
-  } catch {
-    return false
+  } catch (error) {
+    // Only a missing channel means "not linked". Any other read failure (a
+    // 5xx, a timeout, a namespace outside the allowed set) propagates so the
+    // route answers 500 instead of reporting the target as unlinked.
+    if (error instanceof K8sNotFoundError) return false
+    throw error
   }
   const target = projectTarget(channel)
   if (!target || target.agentName !== params.hostRef) return false
