@@ -113,6 +113,7 @@ describe('GET /api/v1/gfs/links — 400 uri_invalid', () => {
   it.each([
     ['upper-case rid', `gfs://main/${RID.toUpperCase()}`],
     ['mixed-case rid', `gfs://main/${MIXED_CASE_RID}`],
+    ['upper-case scheme', `GFS://main/${RID}`],
   ])('non-canonical %s', async (_label, uri) => {
     expect(normalizeGfsResourceUri(uri)).toBe(URI)
 
