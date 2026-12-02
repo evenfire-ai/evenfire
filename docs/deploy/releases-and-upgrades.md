@@ -115,9 +115,10 @@ for what the hook does to your commits.
 
 ## How a release is made
 
-Images are built by `build-publish.yml`: automatically on every push to `dev`,
-or when a maintainer runs that workflow by hand (`workflow_dispatch`, optionally
-with `build_all`). A release never rebuilds them. It copies images that were
+Images are built by `build-publish.yml`: automatically on pushes to `dev`, or
+when a maintainer runs that workflow by hand (`workflow_dispatch`, optionally
+with `build_all`). It runs one at a time on a branch, so a push whose run is
+replaced while waiting builds nothing; the next push's run builds its images. A release never rebuilds them. It copies images that were
 already built to the release tag.
 
 ```text
@@ -130,9 +131,9 @@ prepare-release.mjs ──► release-prep commit ──► tag vX.Y.Z
                                      release-images.yml ──► :vX.Y.Z (and :stable)
 ```
 
-1. **Continuous builds.** On every push to `dev`,
+1. **Continuous builds.** On a push to `dev`,
    [`build-publish.yml`](../../.github/workflows/build-publish.yml) rebuilds only
-   the images whose source paths changed. Each image is built natively for
+   the images whose source paths changed since the last push whose run succeeded. Each image is built natively for
    `linux/amd64` and `linux/arm64` and merged into one manifest list tagged
    `sha-<7 chars>` and `latest`. The manifest list records the commit it was
    built from in the `org.opencontainers.image.revision` annotation. Pushes to
