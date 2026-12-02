@@ -792,6 +792,23 @@ const ADMISSION_ROWS: AdmissionRow[] = [
     admitted: null,
   },
   {
+    // Not recorded: no delivery of an app_mention in a DM was captured. The row above is
+    // refused by normalizeSlackMessage; this one carries `edited`, passes it and reaches
+    // the DM branch of slackCanUseEvent.
+    title: 'mention required, DM, edited app_mention: refused',
+    replyOnlyWhenMentioned: M1,
+    channel: 'D123',
+    posts: () => [
+      post('ignored', {
+        shape: 'app_mention',
+        channel: 'D123',
+        text: `<@${BOT}> hola edited`,
+        edited: true,
+      }),
+    ],
+    admitted: null,
+  },
+  {
     title: 'mention required, channel, retry of the same envelope: one handoff',
     replyOnlyWhenMentioned: M1,
     channel: 'C123',
@@ -906,7 +923,9 @@ it('an edited app_mention is admitted in a mention-gated channel', async () => {
   const edited = slackEnvelope({
     shape: 'app_mention',
     channel: 'C123',
-    text: `<@${BOT}> please summarize`,
+    // A user mention first and the bot mention later, so the bot-id strip and the
+    // leading-mention strip give different content.
+    text: `<@U0OTHER> please <@${BOT}> summarize`,
     ids,
     edited: true,
   })
@@ -943,9 +962,10 @@ it('an edited app_mention is admitted in a mention-gated channel', async () => {
     await waitForCount(received, 1)
     expect(received).toHaveLength(1)
     const body = received[0]!.body
+    expect(body.content).toBe('<@U0OTHER> please summarize')
     expect(body).toMatchObject({
       kind: 'slack.message',
-      content: 'please summarize',
+      content: '<@U0OTHER> please summarize',
       providerChannelId: 'C123',
       providerMessageTs: ids.ts,
       providerEventId: `slack:T123:C123:${ids.clientMsgId}`,
