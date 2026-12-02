@@ -194,7 +194,7 @@ jobs:
           path: ${{ runner.temp }}/files.json
           if-no-files-found: error
           overwrite: true
-          retention-days: 3
+          retention-days: 7
 
       - name: Test
         working-directory: desktop-app
@@ -212,7 +212,7 @@ jobs:
           path: ${{ runner.temp }}/report.json
           if-no-files-found: error
           overwrite: true
-          retention-days: 3
+          retention-days: 7
 
       # Typecheck against the package's base tsconfig. Its `include` decides
       # whether test files are covered: where it lists test dirs, this catches
@@ -314,7 +314,7 @@ jobs:
           path: ${{ runner.temp }}/files.json
           if-no-files-found: error
           overwrite: true
-          retention-days: 3
+          retention-days: 7
 
       - name: Test
         working-directory: mcp-host
@@ -332,7 +332,7 @@ jobs:
           path: ${{ runner.temp }}/report.json
           if-no-files-found: error
           overwrite: true
-          retention-days: 3
+          retention-days: 7
 
       # These node:test suites live outside service packages and resolve the MCP
       # SDK from mcp-host's installed dependencies.
@@ -501,7 +501,7 @@ jobs:
           path: ${{ runner.temp }}/files.json
           if-no-files-found: error
           overwrite: true
-          retention-days: 3
+          retention-days: 7
 
       - name: Test
         working-directory: control-api
@@ -519,7 +519,7 @@ jobs:
           path: ${{ runner.temp }}/report.json
           if-no-files-found: error
           overwrite: true
-          retention-days: 3
+          retention-days: 7
 
       # Typecheck against the package's base tsconfig. Its `include` decides
       # whether test files are covered: where it lists test dirs, this catches
