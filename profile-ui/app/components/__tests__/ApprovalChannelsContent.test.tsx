@@ -404,6 +404,30 @@ describe('Approval channels plugin notification fallback', () => {
     await waitFor(() => expect(fallbackCheckbox()).toBeEnabled())
     expect(screen.getByRole('button', { name: 'Edit preferred channel' })).toBeEnabled()
     expect(mocks.updateNotificationPreferences).toHaveBeenCalledTimes(1)
+
+    // A pending preferred-channel save disables the checkbox too (shared busy).
+    const save = deferred<NotificationPreferences>()
+    mocks.updateNotificationPreferences.mockReturnValue(save.promise)
+    fireEvent.click(screen.getByRole('button', { name: 'Edit preferred channel' }))
+    const dialog = await screen.findByRole('dialog', { name: 'Edit preferred approval channel' })
+    fireEvent.change(within(dialog).getByRole('combobox', { name: 'Preferred channel' }), {
+      target: { value: '' },
+    })
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Save' }))
+    expect(mocks.updateNotificationPreferences).toHaveBeenCalledTimes(2)
+    expect(fallbackCheckbox()).toBeDisabled()
+    userClick(fallbackCheckbox())
+    expect(mocks.updateNotificationPreferences).toHaveBeenCalledTimes(2)
+
+    await act(async () => {
+      save.resolve({
+        ...selectedPreferences,
+        preferredMedium: null,
+        preferredAccountId: null,
+        channelFallbackEnabled: true,
+      })
+    })
+    await waitFor(() => expect(fallbackCheckbox()).toBeEnabled())
   })
 
   it('sends the medium the server reported, including none', async () => {

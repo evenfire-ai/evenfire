@@ -240,6 +240,7 @@ interface World {
 let rejected409AcrossRuns = 0
 let runsWith409 = 0
 let staleDialogChecks = 0
+let convergenceChecks = 0
 let togglePuts = 0
 let dialogPuts = 0
 
@@ -676,6 +677,7 @@ function checkAtRest(w: World) {
   // Convergence of the fallback value, unless a lost answer, a hung request
   // or another device's write after the page's last answer intervened.
   if (!m.lossyPutRan && !m.hungPutRan && !m.externalFallbackAfterLastOk) {
+    convergenceChecks += 1
     expect(m.lastOk!.channelFallbackEnabled).toBe(w.server.fallback)
   }
 
@@ -704,6 +706,7 @@ describe('ApprovalChannelsContent — model-based oracle', () => {
       rejected409AcrossRuns = 0
       runsWith409 = 0
       staleDialogChecks = 0
+      convergenceChecks = 0
       togglePuts = 0
       dialogPuts = 0
       await fc.assert(
@@ -743,7 +746,8 @@ describe('ApprovalChannelsContent — model-based oracle', () => {
         `profile preferences oracle: ${RUNS} runs, ${togglePuts} toggle PUTs, ` +
           `${dialogPuts} dialog PUTs, ${runsWith409} runs reached a 409, ` +
           `${rejected409AcrossRuns} 409 answers in total, ` +
-          `${staleDialogChecks} stale-dialog checks at rest\n`
+          `${staleDialogChecks} stale-dialog checks at rest, ` +
+          `${convergenceChecks} convergence checks at rest\n`
       )
       // The fake server's opt-in rule fired in generated runs, so the R83 and
       // N7 checks were reached with a stale page.
