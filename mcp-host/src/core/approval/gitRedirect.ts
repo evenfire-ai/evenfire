@@ -166,6 +166,13 @@ interface TypedSurface {
   words: 'paths' | 'revisions' | 'pattern' | 'revision_then_paths'
   /** A leading word the typed form needs and git_read does not (`stash list`). */
   verb?: string
+  /**
+   * Flags git_read always applies (`rev-list --count`, `shortlog -s -n`),
+   * each naming the marks it sets: a typed command is git_read's only when
+   * it sets every mark in `requires`.
+   */
+  marks?: Readonly<Record<string, readonly string[]>>
+  requires?: readonly string[]
 }
 
 const LOG_VALUES: Readonly<Record<string, ValuedField>> = {
@@ -231,8 +238,26 @@ const TYPED_SURFACES: Readonly<Record<string, TypedSurface>> = {
     flags: { '--tags': 'tags', '--always': 'always' },
     words: 'revisions',
   },
-  shortlog: { subcommand: 'shortlog', words: 'revisions' },
-  'rev-list': { subcommand: 'rev_list', flags: { '--all': 'all' }, words: 'revisions' },
+  shortlog: {
+    subcommand: 'shortlog',
+    marks: {
+      '-s': ['s'],
+      '--summary': ['s'],
+      '-n': ['n'],
+      '--numbered': ['n'],
+      '-sn': ['s', 'n'],
+      '-ns': ['s', 'n'],
+    },
+    requires: ['s', 'n'],
+    words: 'revisions',
+  },
+  'rev-list': {
+    subcommand: 'rev_list',
+    flags: { '--all': 'all' },
+    marks: { '--count': ['count'] },
+    requires: ['count'],
+    words: 'revisions',
+  },
   'merge-base': { subcommand: 'merge_base', words: 'revisions' },
   'for-each-ref': {
     subcommand: 'for_each_ref',
@@ -293,6 +318,7 @@ function typedGitReadParams(
   const fields: Partial<Record<ValuedField, string>> = {}
   const free: string[] = []
   const paths: string[] = []
+  const marked = new Set<string>()
   const setField = (field: ValuedField, value: string): boolean => {
     if (fields[field] !== undefined) return false
     fields[field] = value
@@ -303,6 +329,11 @@ function typedGitReadParams(
     if (word === '--') {
       paths.push(...words.slice(i + 1))
       break
+    }
+    const marks = surface.marks?.[word]
+    if (marks !== undefined) {
+      for (const mark of marks) marked.add(mark)
+      continue
     }
     const flag = surface.flags?.[word]
     if (flag !== undefined) {
@@ -339,6 +370,7 @@ function typedGitReadParams(
     }
     return null
   }
+  if (surface.requires?.some(mark => !marked.has(mark))) return null
   const raw: Record<string, unknown> = { subcommand: surface.subcommand, directory }
   if (options.size > 0) raw.options = [...options]
   for (const [field, value] of Object.entries(fields)) {
