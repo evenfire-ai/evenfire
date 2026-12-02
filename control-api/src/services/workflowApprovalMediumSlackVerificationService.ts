@@ -1,9 +1,12 @@
 import type { K8sGateway } from '../k8s.js'
+import { rootLogger } from '../observability/logger.js'
 import { decodeSlackTargetId, encodeSlackTargetId } from '../utils/slackTargetId.js'
 import { getTeamAgents, getUserAgents, listTeams } from './directory/index.js'
 import { K8sNotFoundError } from './resourceService.js'
 import { secretKeyNames } from './secretKeyNames.js'
 import type { VerifiedMediumAccount } from './workflowApprovalMediumIdentityService.js'
+
+const log = rootLogger.child({ service: 'workflow_approval_medium_slack' })
 
 type CommunicationChannelResource = {
   metadata?: {
@@ -247,8 +250,13 @@ export async function listSlackApprovalTargets(params: {
         keysBySecret.set(
           cacheKey,
           secretKeyNames(params.gateway, secretName, target.channelNamespace).catch(error => {
-            console.warn(
-              `[WorkflowApprovalMedium] Slack target hidden: cannot read Secret "${cacheKey}": ${error instanceof Error ? error.message : String(error)}`
+            log.warn(
+              {
+                event: 'slack_target_secret_unreadable',
+                secret: cacheKey,
+                err: error instanceof Error ? error.message : String(error),
+              },
+              'Slack target hidden: cannot read its Secret'
             )
             return []
           })
