@@ -1,0 +1,544 @@
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import type {
+  SlackEnrollmentHandoff,
+  SlackMessageHandoff,
+  TeamsMessageHandoff,
+} from '../handoffServer'
+import { ChannelReader } from '../main'
+import { RPCClient } from '../rpcClient'
+import type { ChannelAdapter, Message } from '../types'
+
+vi.hoisted(() => {
+  process.env.CLERUM_HOST_REF = process.env.CLERUM_HOST_REF ?? 'test-host'
+})
+
+// The only fakes are the mcp-host HTTP boundary (global fetch, answered by
+// FakeMcpHost) and the provider adapter. ChannelReader and RPCClient are real.
+const MCP_HOST_BASE_URL = `http://${['mcp-host', 'test'].join('.')}`
+const TARGET = 'slack-a'
+
+afterEach(() => {
+  vi.unstubAllGlobals()
+  vi.restoreAllMocks()
+})
+
+type Deferred<T> = {
+  promise: Promise<T>
+  resolve: (value: T) => void
+  reject: (reason: unknown) => void
+}
+
+function deferred<T>(): Deferred<T> {
+  let resolve!: (value: T) => void
+  let reject!: (reason: unknown) => void
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res
+    reject = rej
+  })
+  return { promise, resolve, reject }
+}
+
+function json(status: number, body: unknown): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { 'content-type': 'application/json' },
+  })
+}
+
+type McpHostRequest = { path: string; async: boolean; body: unknown }
+
+class FakeMcpHost {
+  readonly requests: McpHostRequest[] = []
+  authorize: () => Promise<Response> = async () => json(200, { authorized: true })
+  create: () => Promise<Response> = async () =>
+    json(200, { success: true, status: 'completed', response: 'done' })
+  workflowResult: () => Promise<Response> = async () =>
+    json(200, { success: true, response: 'Workflow result fixture' })
+  confirm: () => Promise<Response> = async () => json(200, { ok: true })
+
+  readonly fetch = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+    const url = new URL(String(input))
+    this.requests.push({
+      path: url.pathname,
+      async: url.searchParams.get('async') === 'true',
+      body: init?.body ? JSON.parse(String(init.body)) : undefined,
+    })
+    switch (url.pathname) {
+      case '/v1/runtime/provider-messages/authorize':
+        return this.authorize()
+      case '/v1/runtime/messages':
+        return this.create()
+      case '/v1/runtime/workflow-results/latest':
+        return this.workflowResult()
+      case '/v1/runtime/workflow-approval-mediums/link-sessions/confirm':
+        return this.confirm()
+    }
+    throw new Error(`unexpected mcp-host request ${url.pathname}`)
+  })
+
+  count(path: string): number {
+    return this.requests.filter(request => request.path === path).length
+  }
+
+  get authorizeCount(): number {
+    return this.count('/v1/runtime/provider-messages/authorize')
+  }
+
+  get createCount(): number {
+    return this.count('/v1/runtime/messages')
+  }
+}
+
+type Sent = { channelId: string; content: string; replyTo: string | undefined }
+type Ephemeral = { channelId: string; userId: string; content: string }
+
+function harness(options: { withAdapter?: boolean } = {}) {
+  const host = new FakeMcpHost()
+  vi.stubGlobal('fetch', host.fetch)
+  const sent: Sent[] = []
+  const ephemeral: Ephemeral[] = []
+  const adapter: ChannelAdapter = {
+    channelType: 'slack',
+    connect: vi.fn(async () => undefined),
+    disconnect: vi.fn(async () => undefined),
+    fetchMessages: vi.fn(async () => []),
+    sendMessage: vi.fn(async (channelId: string, content: string, replyTo?: string) => {
+      sent.push({ channelId, content, replyTo })
+      return `sent-${sent.length}`
+    }),
+    editMessage: vi.fn(async () => undefined),
+    sendEphemeral: vi.fn(async (channelId: string, userId: string, content: string) => {
+      ephemeral.push({ channelId, userId, content })
+    }),
+  }
+  const reader = new ChannelReader({
+    rpcClient: new RPCClient(MCP_HOST_BASE_URL),
+    notificationDeliveryClient: null,
+    adapters: options.withAdapter === false ? new Map() : new Map([['slack', adapter]]),
+  })
+  const entries = (
+    reader as unknown as {
+      processedProviderEvents: Map<string, { seenAt: number; state: string }>
+    }
+  ).processedProviderEvents
+  return { host, sent, ephemeral, adapter, reader, entries }
+}
+
+function slackHandoff(eventId: string, content = 'hello bot'): SlackMessageHandoff {
+  return {
+    kind: 'slack.message',
+    content,
+    providerUserId: 'U0FIXTUREUSER',
+    providerWorkspaceId: 'T0FIXTURE',
+    providerChannelId: 'C0FIXTURE',
+    providerEventId: `slack:T0FIXTURE:C0FIXTURE:${eventId}`,
+    providerMessageTs: '1764500000.000100',
+    responseThreadTs: null,
+    providerTarget: {
+      hostRef: 'test-host',
+      communicationChannelNamespace: 'channels',
+      communicationChannelName: TARGET,
+    },
+    mentionedTargetBot: true,
+  }
+}
+
+function entryKey(eventId: string): string {
+  return `provider:channels/${TARGET}:slack:T0FIXTURE:C0FIXTURE:${eventId}`
+}
+
+function quietLogs(): void {
+  vi.spyOn(console, 'log').mockImplementation(() => undefined)
+  vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+  vi.spyOn(console, 'error').mockImplementation(() => undefined)
+}
+
+describe('Slack hand-off outcomes', () => {
+  it('definitive outcomes answer ok and mark done', async () => {
+    quietLogs()
+
+    // R44: an unresolved sender gets one notice; the attempt is definitive.
+    const unresolved = harness()
+    unresolved.host.authorize = async () => json(200, { authorized: false, reason: 'unresolved' })
+    await expect(
+      unresolved.reader.handleSlackHandoff(slackHandoff('ev-unresolved'))
+    ).resolves.toEqual({ ok: true })
+    expect(unresolved.ephemeral).toHaveLength(1)
+    expect(unresolved.ephemeral[0]?.userId).toBe('U0FIXTUREUSER')
+    expect(unresolved.entries.get(entryKey('ev-unresolved'))?.state).toBe('done')
+    expect(unresolved.host.authorizeCount).toBe(1)
+    expect(unresolved.host.createCount).toBe(0)
+    // The done entry skips a repeat without another authorization.
+    await expect(
+      unresolved.reader.handleSlackHandoff(slackHandoff('ev-unresolved'))
+    ).resolves.toEqual({ ok: true })
+    expect(unresolved.host.authorizeCount).toBe(1)
+    expect(unresolved.ephemeral).toHaveLength(1)
+
+    // R45: another unauthorized reason is definitive and sends no notice.
+    const notLinked = harness()
+    notLinked.host.authorize = async () => json(200, { authorized: false, reason: 'not_linked' })
+    await expect(notLinked.reader.handleSlackHandoff(slackHandoff('ev-other'))).resolves.toEqual({
+      ok: true,
+    })
+    expect(notLinked.entries.get(entryKey('ev-other'))?.state).toBe('done')
+    expect(notLinked.host.authorizeCount).toBe(1)
+    expect(notLinked.ephemeral).toHaveLength(0)
+
+    // R47: a 400 create is definitive.
+    const refused = harness()
+    refused.host.create = async () => json(400, { error: 'invalid_message' })
+    await expect(refused.reader.handleSlackHandoff(slackHandoff('ev-create-400'))).resolves.toEqual(
+      {
+        ok: true,
+      }
+    )
+    expect(refused.entries.get(entryKey('ev-create-400'))?.state).toBe('done')
+    expect(refused.host.authorizeCount).toBe(1)
+    expect(refused.host.createCount).toBe(1)
+    expect(refused.host.requests.find(r => r.path === '/v1/runtime/messages')?.async).toBe(true)
+  })
+
+  it('an overlapping attempt is refused in flight', async () => {
+    quietLogs()
+    const { host, reader, entries } = harness()
+    const authorization = deferred<Response>()
+    host.authorize = () => authorization.promise
+
+    // Handoff 1 owns the entry and waits on its authorization.
+    const first = reader.handleSlackHandoff(slackHandoff('ev-overlap'))
+    expect(entries.get(entryKey('ev-overlap'))?.state).toBe('in_flight')
+    const ownerEntry = entries.get(entryKey('ev-overlap'))
+
+    // R53: handoff 2 for the same key is refused while handoff 1 runs.
+    await expect(reader.handleSlackHandoff(slackHandoff('ev-overlap'))).resolves.toEqual({
+      ok: false,
+      status: 503,
+      error: 'provider_event_in_flight',
+    })
+    // R82: the refused message left the owner's entry as it was.
+    expect(entries.get(entryKey('ev-overlap'))).toBe(ownerEntry)
+    expect(entries.get(entryKey('ev-overlap'))?.state).toBe('in_flight')
+
+    // R82: handoff 3 is refused again; the entry stays in flight.
+    await expect(reader.handleSlackHandoff(slackHandoff('ev-overlap'))).resolves.toEqual({
+      ok: false,
+      status: 503,
+      error: 'provider_event_in_flight',
+    })
+    expect(entries.get(entryKey('ev-overlap'))).toBe(ownerEntry)
+    expect(entries.get(entryKey('ev-overlap'))?.state).toBe('in_flight')
+    expect(host.authorizeCount).toBe(1)
+    expect(host.createCount).toBe(0)
+
+    // Handoff 1's authorization resolves: it alone creates, answers ok, and settles done.
+    authorization.resolve(json(200, { authorized: true }))
+    await expect(first).resolves.toEqual({ ok: true })
+    expect(host.authorizeCount).toBe(1)
+    expect(host.createCount).toBe(1)
+    expect(entries.get(entryKey('ev-overlap'))?.state).toBe('done')
+  })
+})
+
+describe('Slack hand-off transient outcomes', () => {
+  const undecidedAuthorizations: Array<[string, () => Promise<Response>]> = [
+    // R41: a non-ok answer, even with a well-formed body.
+    ['non-ok answer', async () => json(503, { authorized: false, reason: 'unresolved' })],
+    // R42: a throw, the 15 s timeout and an unparsable 200 body.
+    [
+      'request throw',
+      async () => {
+        throw new TypeError('fetch failed')
+      },
+    ],
+    [
+      'timeout',
+      async () => {
+        throw new DOMException('The operation was aborted due to timeout', 'TimeoutError')
+      },
+    ],
+    ['unparsable 200', async () => new Response('not json', { status: 200 })],
+    // R43: mcp-host's own undecided answer.
+    ['mcp-host error reason', async () => json(200, { authorized: false, reason: 'error' })],
+  ]
+
+  it.each(undecidedAuthorizations)(
+    'transient authorization and create outcomes release the mark (%s)',
+    async (_case, undecided) => {
+      quietLogs()
+      const { host, ephemeral, reader, entries } = harness()
+      host.authorize = undecided
+
+      await expect(reader.handleSlackHandoff(slackHandoff('ev-undecided'))).resolves.toEqual({
+        ok: false,
+        status: 503,
+        error: 'transient',
+      })
+      expect(host.authorizeCount).toBe(1)
+      expect(entries.has(entryKey('ev-undecided'))).toBe(false)
+      expect(ephemeral).toHaveLength(0)
+      expect(host.createCount).toBe(0)
+
+      // Slack's retry of the same event is authorized again and runs.
+      host.authorize = async () => json(200, { authorized: true })
+      await expect(reader.handleSlackHandoff(slackHandoff('ev-undecided'))).resolves.toEqual({
+        ok: true,
+      })
+      expect(host.authorizeCount).toBe(2)
+      expect(host.createCount).toBe(1)
+      expect(entries.get(entryKey('ev-undecided'))?.state).toBe('done')
+      expect(ephemeral).toHaveLength(0)
+    }
+  )
+})
+
+describe('Slack hand-off transient create outcomes', () => {
+  // R46: a retryable create failure leaves no task, so Slack's retry may create one.
+  it.each([429, 502, 503, 504])(
+    'transient authorization and create outcomes release the mark (create %i)',
+    async status => {
+      quietLogs()
+      const { host, ephemeral, reader, entries } = harness()
+      host.create = async () => json(status, { error: 'unavailable' })
+
+      await expect(reader.handleSlackHandoff(slackHandoff('ev-create'))).resolves.toEqual({
+        ok: false,
+        status: 503,
+        error: 'transient',
+      })
+      expect(host.authorizeCount).toBe(1)
+      expect(host.createCount).toBe(1)
+      expect(entries.has(entryKey('ev-create'))).toBe(false)
+      expect(ephemeral).toHaveLength(0)
+
+      // Slack's retry is authorized and created again.
+      host.create = async () => json(200, { success: true, status: 'completed', response: 'done' })
+      await expect(reader.handleSlackHandoff(slackHandoff('ev-create'))).resolves.toEqual({
+        ok: true,
+      })
+      expect(host.authorizeCount).toBe(2)
+      expect(host.createCount).toBe(2)
+      expect(entries.get(entryKey('ev-create'))?.state).toBe('done')
+    }
+  )
+})
+
+describe('transient outcomes on the other callers', () => {
+  function teamsHandoff(): TeamsMessageHandoff {
+    return {
+      kind: 'teams.message',
+      content: 'hello',
+      providerUserId: 'teams-user-1',
+      providerWorkspaceId: 'tenant-1',
+      providerChannelId: '19:channel-1@thread.tacv2',
+      providerConversationId: '19:channel-1@thread.tacv2;messageid=post-1',
+      providerReplyToMessageId: 'post-1',
+      providerChannelType: 'channel',
+      providerEventId: 'teams:tenant-1:post-1:activity-1',
+      providerMessageId: 'activity-1',
+      serviceUrl: 'https://smba.trafficmanager.net/amer/',
+      providerTarget: {
+        hostRef: 'test-host',
+        communicationChannelNamespace: 'channels',
+        communicationChannelName: 'teams-a',
+      },
+    }
+  }
+
+  function telegramMessage(): Message {
+    return {
+      channelType: 'telegram',
+      channelId: '424242',
+      sender: '123456',
+      content: 'list workflows',
+      timestamp: new Date('2026-05-28T10:00:00.000Z'),
+      messageId: '9001',
+      providerIdentity: {
+        medium: 'telegram',
+        providerUserId: '123456',
+        providerChannelId: '424242',
+        providerEventId: 'telegram:424242:9001',
+      },
+    }
+  }
+
+  it('Teams and poll callers keep their answers on a transient outcome', async () => {
+    quietLogs()
+
+    // R56, Teams hand-off: the answer stays ok; the event is not marked.
+    const teams = harness()
+    teams.host.authorize = async () => json(503, { error: 'unavailable' })
+    await expect(teams.reader.handleTeamsHandoff(teamsHandoff())).resolves.toEqual({ ok: true })
+    expect(teams.host.authorizeCount).toBe(1)
+    expect(teams.host.createCount).toBe(0)
+    expect(teams.entries.size).toBe(0)
+
+    // R56, poll caller: pollCycle still returns what it polled; the event is not marked.
+    const poll = harness()
+    poll.host.authorize = async () => json(503, { error: 'unavailable' })
+    const polled = telegramMessage()
+    const telegram: ChannelAdapter = {
+      channelType: 'telegram',
+      connect: vi.fn(async () => undefined),
+      disconnect: vi.fn(async () => undefined),
+      fetchMessages: vi.fn(async () => [polled]),
+      sendMessage: vi.fn(async () => undefined),
+      editMessage: vi.fn(async () => undefined),
+    }
+    const pollReader = new ChannelReader({
+      rpcClient: new RPCClient(MCP_HOST_BASE_URL),
+      notificationDeliveryClient: null,
+      adapters: new Map([['telegram', telegram]]),
+      channels: [
+        {
+          name: 'telegram-a',
+          namespace: 'channels',
+          spec: {
+            hostRef: 'test-host',
+            telegram: [{ channelId: '424242', chatType: 'private', userIds: ['123456'] }],
+          },
+        },
+      ],
+    })
+    const pollEntries = (
+      pollReader as unknown as {
+        processedProviderEvents: Map<string, unknown>
+      }
+    ).processedProviderEvents
+    await expect(pollReader.pollCycle()).resolves.toEqual([polled])
+    expect(telegram.fetchMessages).toHaveBeenCalledOnce()
+    expect(poll.host.authorizeCount).toBe(1)
+    expect(poll.host.createCount).toBe(0)
+    expect(pollEntries.size).toBe(0)
+  })
+})
+
+describe('Slack hand-offs that report their own failures', () => {
+  function enrollmentHandoff(
+    overrides: Partial<SlackEnrollmentHandoff> = {}
+  ): SlackEnrollmentHandoff {
+    return {
+      kind: 'slack.enrollment',
+      nonce: 'fixture-nonce-1',
+      providerUserId: 'U0FIXTUREUSER',
+      providerWorkspaceId: 'T0FIXTURE',
+      providerChannelId: 'D0FIXTURE',
+      providerChannelType: 'im',
+      providerChannelTitle: null,
+      responseThreadTs: null,
+      providerTarget: {
+        hostRef: 'test-host',
+        communicationChannelNamespace: 'channels',
+        communicationChannelName: TARGET,
+      },
+      ...overrides,
+    } as SlackEnrollmentHandoff
+  }
+
+  async function flush(): Promise<void> {
+    for (let i = 0; i < 5; i += 1) await new Promise(resolve => setImmediate(resolve))
+  }
+
+  it('a workflow-result handoff answers before the delivery runs', async () => {
+    quietLogs()
+    const { host, sent, reader } = harness()
+    const download = deferred<Response>()
+    host.workflowResult = () => download.promise
+
+    // R34: the hand-off answers while the download is still pending.
+    await expect(
+      reader.handleSlackHandoff({
+        ...slackHandoff('ev-download'),
+        workflowRunId: '11111111-2222-4333-8444-555555555555',
+      })
+    ).resolves.toEqual({ ok: true })
+    expect(host.count('/v1/runtime/workflow-results/latest')).toBe(1)
+    expect(sent).toHaveLength(0)
+
+    // The detached delivery posts the result once the download resolves.
+    download.resolve(json(200, { success: true, response: 'Workflow result fixture' }))
+    await flush()
+    expect(sent.map(reply => reply.content)).toEqual(['Workflow result fixture'])
+    expect(host.authorizeCount).toBe(0)
+    expect(host.createCount).toBe(0)
+
+    // R35: with no adapter the hand-off still answers ok and nothing is sent.
+    const noAdapter = harness({ withAdapter: false })
+    await expect(
+      noAdapter.reader.handleSlackHandoff({
+        ...slackHandoff('ev-download-no-adapter'),
+        workflowRunId: '11111111-2222-4333-8444-555555555555',
+      })
+    ).resolves.toEqual({ ok: true })
+    await flush()
+    expect(noAdapter.sent).toHaveLength(0)
+    expect(noAdapter.host.requests).toHaveLength(0)
+  })
+
+  it('the enrollment handoff answers after validation and confirms once', async () => {
+    quietLogs()
+    const { host, sent, reader } = harness()
+    const confirmation = deferred<Response>()
+    host.confirm = () => confirmation.promise
+    const confirmPath = '/v1/runtime/workflow-approval-mediums/link-sessions/confirm'
+
+    // R37: the answer comes while the confirm is still pending.
+    await expect(reader.handleSlackHandoff(enrollmentHandoff())).resolves.toEqual({ ok: true })
+    expect(host.count(confirmPath)).toBe(1)
+    expect(sent).toHaveLength(0)
+    confirmation.resolve(json(200, { ok: true }))
+    await flush()
+    expect(host.count(confirmPath)).toBe(1)
+    expect(sent.map(reply => reply.content)).toEqual(['Slack identity confirmed.'])
+
+    // R38: a missing nonce answers 400 before any confirm.
+    const invalid = harness()
+    await expect(
+      invalid.reader.handleSlackHandoff(enrollmentHandoff({ nonce: '' }))
+    ).resolves.toEqual({ ok: false, status: 400, error: 'invalid_slack_enrollment_handoff' })
+    // R38: a missing adapter answers 503 before any confirm.
+    const noAdapter = harness({ withAdapter: false })
+    await expect(noAdapter.reader.handleSlackHandoff(enrollmentHandoff())).resolves.toEqual({
+      ok: false,
+      status: 503,
+      error: 'slack_adapter_unavailable',
+    })
+    await flush()
+    expect(invalid.host.count(confirmPath)).toBe(0)
+    expect(noAdapter.host.count(confirmPath)).toBe(0)
+    expect(invalid.sent).toHaveLength(0)
+    expect(noAdapter.sent).toHaveLength(0)
+
+    // R39 (a): a refused confirm still gets its failure reply.
+    const refused = harness()
+    refused.host.confirm = async () => json(410, { ok: false, error: 'nonce_expired' })
+    await expect(refused.reader.handleSlackHandoff(enrollmentHandoff())).resolves.toEqual({
+      ok: true,
+    })
+    await flush()
+    expect(refused.host.count(confirmPath)).toBe(1)
+    expect(refused.sent.map(reply => reply.content)).toEqual([
+      'Slack verification failed. Check that the code is active and try again.',
+    ])
+
+    // R39 (b): control-api unreachable. The detached step logs and posts no reply.
+    const unreachable = harness()
+    const error = vi.mocked(console.error)
+    error.mockClear()
+    unreachable.host.confirm = async () => {
+      throw new TypeError('fetch failed', {
+        cause: Object.assign(new Error('connect ECONNREFUSED'), { code: 'ECONNREFUSED' }),
+      })
+    }
+    await expect(unreachable.reader.handleSlackHandoff(enrollmentHandoff())).resolves.toEqual({
+      ok: true,
+    })
+    await flush()
+    expect(unreachable.host.count(confirmPath)).toBe(1)
+    const failureLines = error.mock.calls
+      .map(call => String(call[0]))
+      .filter(line => line.includes('"msg":"slack_enrollment_handoff_failed"'))
+    expect(failureLines).toHaveLength(1)
+    expect(unreachable.sent).toHaveLength(0)
+  })
+})

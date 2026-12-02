@@ -3,11 +3,6 @@ import { format } from 'node:util'
 // ── Import under test ─────────────────────────────────────────────────────────
 
 import { SlackAdapter } from '../../src/channels/slack.js'
-import {
-  isSlackVerifyCommand,
-  parseSlackVerifyCommand,
-  redactSlackVerificationText,
-} from '../../src/channels/slackVerification.js'
 
 // ── Hoisted shared state ──────────────────────────────────────────────────────
 
@@ -126,9 +121,10 @@ describe('SlackAdapter — connect()', () => {
     await adapter.connect({ slackBotToken: TEST_TOKEN })
 
     // connect() should not throw
-    // After a failed auth.test(), client is nullified → fetchMessages returns []
-    const messages = await adapter.fetchMessages('general', new Set(['user1']))
-    expect(messages).toEqual([])
+    // After a failed auth.test(), client is nullified → a run reply has no client
+    await expect(
+      adapter.sendMessage('C12345', 'hello', undefined, undefined, { runId: 'run-fixture' })
+    ).rejects.toThrow('slack_not_connected')
   })
 
   it('logs a connect failure without the request headers', async () => {
@@ -155,22 +151,6 @@ describe('SlackAdapter — connect()', () => {
     expect(printed).toContain('slack_webapi_request_error')
     expect(printed).not.toContain(marker)
     expect(printed).not.toMatch(/authorization:\s*bearer/i)
-  })
-})
-
-describe('Slack verification command parsing', () => {
-  it('accepts plain Slack verify messages without slash-command interception', () => {
-    expect(isSlackVerifyCommand('verify 123456')).toBe(true)
-    expect(parseSlackVerifyCommand('verify 123456')).toBe('123456')
-  })
-
-  it('accepts Slack app mentions before the verify command', () => {
-    expect(isSlackVerifyCommand('<@UBOT888> verify 123456')).toBe(true)
-    expect(parseSlackVerifyCommand('<@UBOT888> verify 123456')).toBe('123456')
-  })
-
-  it('redacts Slack verification messages that mention the app', () => {
-    expect(redactSlackVerificationText('<@UBOT888> verify 123456')).toBe('verify [redacted]')
   })
 })
 
@@ -211,6 +191,40 @@ describe('SlackAdapter — conversation metadata', () => {
       providerChannelTitle: '@josue',
     })
   })
+
+  it('a DM username failure keeps the channel type and logs', async () => {
+    const adapter = new SlackAdapter()
+    await adapter.connect({ slackBotToken: TEST_TOKEN })
+    const client = slackState.instances[0]!
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+
+    client.conversations.info.mockResolvedValueOnce({
+      channel: { id: 'D12345', is_im: true, user: 'U123' },
+      ok: true,
+    })
+    const lookupError = Object.assign(new Error('An API error occurred: ratelimited'), {
+      code: 'slack_webapi_platform_error',
+    })
+    client.users.info.mockRejectedValueOnce(lookupError)
+
+    await expect(adapter.getConversationMetadata('D12345', null)).resolves.toEqual({
+      providerChannelType: 'im',
+    })
+    expect(client.users.info).toHaveBeenCalledTimes(1)
+    const lookupLines = warn.mock.calls
+      .map(call => String(call[0]))
+      .filter(line => line.includes('"msg":"slack_username_lookup_failed"'))
+    expect(lookupLines).toHaveLength(1)
+
+    // Called directly, the lookup failure propagates instead of returning the id.
+    client.users.info.mockRejectedValueOnce(lookupError)
+    const getUsername = (
+      adapter as unknown as { getUsername(userId: string): Promise<string> }
+    ).getUsername.bind(adapter)
+    await expect(getUsername('U123')).rejects.toBe(lookupError)
+    expect(client.users.info).toHaveBeenCalledTimes(2)
+    warn.mockRestore()
+  })
 })
 
 // ── disconnect() ──────────────────────────────────────────────────────────────
@@ -226,593 +240,34 @@ describe('SlackAdapter — disconnect()', () => {
     await adapter.connect({ slackBotToken: TEST_TOKEN })
     await adapter.disconnect()
 
-    // After disconnect, fetchMessages returns [] (no client)
-    const messages = await adapter.fetchMessages('general', new Set(['anyone']))
-    expect(messages).toEqual([])
+    // After disconnect, a run reply has no client
+    await expect(
+      adapter.sendMessage('C12345', 'hello', undefined, undefined, { runId: 'run-fixture' })
+    ).rejects.toThrow('slack_not_connected')
   })
 })
 
 // ── fetchMessages() ───────────────────────────────────────────────────────────
 
 describe('SlackAdapter — fetchMessages()', () => {
-  it('returns empty array when not connected', async () => {
-    const adapter = new SlackAdapter()
-    // No connect()
-
-    const messages = await adapter.fetchMessages('C12345', new Set(['user1']))
-    expect(messages).toEqual([])
-  })
-
-  it('returns empty array when no messages in history', async () => {
+  it('fetchMessages returns no messages', async () => {
     const adapter = new SlackAdapter()
     await adapter.connect({ slackBotToken: TEST_TOKEN })
-
     const client = slackState.instances[0]!
-    client.conversations.history.mockResolvedValueOnce({ messages: [], ok: true })
+    // Liveness witness: the connected client is the one fetchMessages could use.
+    expect(client.auth.test).toHaveBeenCalledTimes(1)
 
-    const messages = await adapter.fetchMessages('C12345', new Set(['user1']))
-    expect(messages).toEqual([])
-  })
+    await expect(
+      adapter.fetchMessages('C12345', new Set(['U123']), { replyOnlyWhenMentioned: true })
+    ).resolves.toEqual([])
 
-  it('filters messages from allowed users by stable user ID and records workspace identity', async () => {
-    const adapter = new SlackAdapter()
-    await adapter.connect({ slackBotToken: TEST_TOKEN })
-
-    const client = slackState.instances[0]!
-    client.conversations.history.mockResolvedValueOnce({
-      messages: [{ user: 'U123', text: 'Hello', ts: '1700000001.000001' }],
-      ok: true,
-    })
-    // User lookup returns username "alice"
-    client.users.info.mockResolvedValueOnce({
-      user: { name: 'alice' },
-      ok: true,
-    })
-
-    const messages = await adapter.fetchMessages('C12345', new Set(['U123']))
-    expect(messages).toHaveLength(1)
-    expect(messages[0]!.sender).toBe('U123')
-    expect(messages[0]!.content).toBe('Hello')
-    expect(messages[0]!.channelType).toBe('slack')
-    expect(messages[0]!.providerIdentity).toEqual({
-      medium: 'slack',
-      providerUserId: 'U123',
-      providerWorkspaceId: 'T123',
-      providerChannelId: 'C12345',
-      providerEventId: 'slack:T123:C12345:1700000001.000001',
-    })
-  })
-
-  it('rejects messages when configured workspace does not match the verified Slack workspace', async () => {
-    const adapter = new SlackAdapter()
-    await adapter.connect({ slackBotToken: TEST_TOKEN })
-
-    const client = slackState.instances[0]!
-    client.conversations.history.mockResolvedValueOnce({
-      messages: [
-        {
-          user: 'U123',
-          text: '/approve due-diligence-review',
-          ts: '1700000001.000005',
-        },
-      ],
-      ok: true,
-    })
-
-    const messages = await adapter.fetchMessages('C12345', new Set(['U123']), {
-      providerWorkspaceId: 'T999',
-    })
-    expect(messages).toHaveLength(0)
-  })
-
-  it('uses Slack event workspace identity when auth.test does not expose team_id', async () => {
-    const { WebClient } = await import('@slack/web-api')
-    vi.mocked(WebClient).mockImplementationOnce(function () {
-      const instance = {
-        auth: {
-          test: vi.fn().mockResolvedValue({ user: 'clerum_bot', user_id: 'U_BOT888', ok: true }),
-        },
-        conversations: {
-          history: vi.fn().mockResolvedValue({
-            messages: [
-              {
-                user: 'U123',
-                team: 'T123',
-                text: '/approve due-diligence-review',
-                ts: '1700000001.000006',
-              },
-            ],
-            ok: true,
-          }),
-          info: vi.fn().mockResolvedValue({
-            channel: { id: 'C12345', name: 'general', is_channel: true },
-            ok: true,
-          }),
-          list: vi.fn().mockResolvedValue({ channels: [], ok: true }),
-        },
-        users: {
-          info: vi.fn().mockResolvedValue({
-            user: { name: 'alice' },
-            ok: true,
-          }),
-        },
-        chat: {
-          postMessage: vi.fn().mockResolvedValue({ ts: '1234567890.000001', ok: true }),
-        },
-        files: {
-          uploadV2: vi.fn().mockResolvedValue({ ok: true }),
-        },
-      }
-      slackState.instances.push(instance)
-      return instance
-    })
-
-    const adapter = new SlackAdapter()
-    await adapter.connect({ slackBotToken: TEST_TOKEN })
-
-    const messages = await adapter.fetchMessages('C12345', new Set(['U123']), {
-      providerWorkspaceId: 'T123',
-    })
-    expect(messages).toHaveLength(1)
-    expect(messages[0]!.providerIdentity).toEqual({
-      medium: 'slack',
-      providerUserId: 'U123',
-      providerWorkspaceId: 'T123',
-      providerChannelId: 'C12345',
-      providerEventId: 'slack:T123:C12345:1700000001.000006',
-    })
-  })
-
-  it('does not emit slack:unknown provider identities when workspace identity is unavailable', async () => {
-    const { WebClient } = await import('@slack/web-api')
-    vi.mocked(WebClient).mockImplementationOnce(function () {
-      const instance = {
-        auth: {
-          test: vi.fn().mockResolvedValue({ user: 'clerum_bot', user_id: 'U_BOT888', ok: true }),
-        },
-        conversations: {
-          history: vi.fn().mockResolvedValue({
-            messages: [
-              {
-                user: 'U123',
-                text: 'legacy hello',
-                ts: '1700000001.000007',
-              },
-            ],
-            ok: true,
-          }),
-          info: vi.fn().mockResolvedValue({
-            channel: { id: 'C12345', name: 'general', is_channel: true },
-            ok: true,
-          }),
-          list: vi.fn().mockResolvedValue({ channels: [], ok: true }),
-        },
-        users: {
-          info: vi.fn().mockResolvedValue({
-            user: { name: 'alice' },
-            ok: true,
-          }),
-        },
-        chat: {
-          postMessage: vi.fn().mockResolvedValue({ ts: '1234567890.000001', ok: true }),
-        },
-        files: {
-          uploadV2: vi.fn().mockResolvedValue({ ok: true }),
-        },
-      }
-      slackState.instances.push(instance)
-      return instance
-    })
-
-    const adapter = new SlackAdapter()
-    await adapter.connect({ slackBotToken: TEST_TOKEN })
-
-    const messages = await adapter.fetchMessages('C12345', new Set(['alice']))
-    expect(messages).toHaveLength(1)
-    expect(messages[0]!.providerIdentity).toBeUndefined()
-  })
-
-  it('keeps username allowlists only as legacy chat compatibility', async () => {
-    const adapter = new SlackAdapter()
-    await adapter.connect({ slackBotToken: TEST_TOKEN })
-
-    const client = slackState.instances[0]!
-    client.conversations.history.mockResolvedValueOnce({
-      messages: [{ user: 'U123', text: 'legacy hello', ts: '1700000001.000002' }],
-      ok: true,
-    })
-    client.users.info.mockResolvedValueOnce({
-      user: { name: 'alice' },
-      ok: true,
-    })
-
-    const messages = await adapter.fetchMessages('C12345', new Set(['alice']))
-    expect(messages).toHaveLength(1)
-    expect(messages[0]!.sender).toBe('U123')
-    expect(messages[0]!.providerIdentity?.providerUserId).toBe('U123')
-  })
-
-  it('does not allow workflow approval decisions through legacy username allowlists', async () => {
-    const adapter = new SlackAdapter()
-    await adapter.connect({ slackBotToken: TEST_TOKEN })
-
-    const client = slackState.instances[0]!
-    client.conversations.history.mockResolvedValueOnce({
-      messages: [
-        {
-          user: 'U123',
-          text: '/approve due-diligence-review',
-          ts: '1700000001.000003',
-        },
-      ],
-      ok: true,
-    })
-    client.users.info.mockResolvedValueOnce({
-      user: { name: 'alice' },
-      ok: true,
-    })
-
-    const messages = await adapter.fetchMessages('C12345', new Set(['alice']))
-    expect(messages).toHaveLength(0)
-  })
-
-  it('allows workflow approval decisions only when the stable Slack user ID is allowlisted', async () => {
-    const adapter = new SlackAdapter()
-    await adapter.connect({ slackBotToken: TEST_TOKEN })
-
-    const client = slackState.instances[0]!
-    client.conversations.history.mockResolvedValueOnce({
-      messages: [
-        {
-          user: 'U123',
-          text: '/approve due-diligence-review',
-          ts: '1700000001.000004',
-        },
-      ],
-      ok: true,
-    })
-    client.users.info.mockResolvedValueOnce({
-      user: { name: 'alice' },
-      ok: true,
-    })
-
-    const messages = await adapter.fetchMessages('C12345', new Set(['U123']))
-    expect(messages).toHaveLength(1)
-    expect(messages[0]!.providerIdentity).toEqual({
-      medium: 'slack',
-      providerUserId: 'U123',
-      providerWorkspaceId: 'T123',
-      providerChannelId: 'C12345',
-      providerEventId: 'slack:T123:C12345:1700000001.000004',
-    })
-  })
-
-  it('ignores messages from unauthorized users', async () => {
-    const adapter = new SlackAdapter()
-    await adapter.connect({ slackBotToken: TEST_TOKEN })
-
-    const client = slackState.instances[0]!
-    client.conversations.history.mockResolvedValueOnce({
-      messages: [{ user: 'U999', text: 'Spam', ts: '1700000002.000001' }],
-      ok: true,
-    })
-    client.users.info.mockResolvedValueOnce({
-      user: { name: 'spammer' },
-      ok: true,
-    })
-
-    const messages = await adapter.fetchMessages('C12345', new Set(['alice']))
-    expect(messages).toHaveLength(0)
-  })
-
-  it('skips bot messages (messages with subtype)', async () => {
-    const adapter = new SlackAdapter()
-    await adapter.connect({ slackBotToken: TEST_TOKEN })
-
-    const client = slackState.instances[0]!
-    client.conversations.history.mockResolvedValueOnce({
-      messages: [
-        { user: 'U123', text: 'Bot notification', ts: '1700000003.000001', subtype: 'bot_message' },
-      ],
-      ok: true,
-    })
-
-    const messages = await adapter.fetchMessages('C12345', new Set(['alice']))
-    expect(messages).toHaveLength(0)
-  })
-
-  it('skips messages without a user field', async () => {
-    const adapter = new SlackAdapter()
-    await adapter.connect({ slackBotToken: TEST_TOKEN })
-
-    const client = slackState.instances[0]!
-    client.conversations.history.mockResolvedValueOnce({
-      messages: [{ text: 'System message', ts: '1700000004.000001' }],
-      ok: true,
-    })
-
-    const messages = await adapter.fetchMessages('C12345', new Set(['alice']))
-    expect(messages).toHaveLength(0)
-  })
-
-  it('with replyOnlyWhenMentioned, drops messages without app mention', async () => {
-    const adapter = new SlackAdapter()
-    await adapter.connect({ slackBotToken: TEST_TOKEN })
-
-    const client = slackState.instances[0]!
-    client.conversations.history.mockResolvedValueOnce({
-      messages: [{ user: 'U123', text: 'Hello without mention', ts: '1700000005.000001' }],
-      ok: true,
-    })
-    client.users.info.mockResolvedValueOnce({
-      user: { name: 'alice' },
-      ok: true,
-    })
-
-    const messages = await adapter.fetchMessages('C12345', new Set(['alice']), {
-      replyOnlyWhenMentioned: true,
-    })
-    expect(messages).toHaveLength(0)
-  })
-
-  it('with replyOnlyWhenMentioned, keeps messages that mention the bot', async () => {
-    const adapter = new SlackAdapter()
-    await adapter.connect({ slackBotToken: TEST_TOKEN })
-
-    const client = slackState.instances[0]!
-    client.conversations.history.mockResolvedValueOnce({
-      messages: [{ user: 'U123', text: '<@U_BOT888> please help', ts: '1700000006.000001' }],
-      ok: true,
-    })
-    client.users.info.mockResolvedValueOnce({
-      user: { name: 'alice' },
-      ok: true,
-    })
-
-    const messages = await adapter.fetchMessages('C12345', new Set(['alice']), {
-      replyOnlyWhenMentioned: true,
-    })
-    expect(messages).toHaveLength(1)
-    expect(messages[0]!.content).toBe('<@U_BOT888> please help')
-  })
-
-  it('with replyOnlyWhenMentioned, /approve bypasses mention requirement', async () => {
-    const adapter = new SlackAdapter()
-    await adapter.connect({ slackBotToken: TEST_TOKEN })
-
-    const client = slackState.instances[0]!
-    client.conversations.history.mockResolvedValueOnce({
-      messages: [{ user: 'U123', text: '/approve', ts: '1700000007.000001' }],
-      ok: true,
-    })
-    client.users.info.mockResolvedValueOnce({
-      user: { name: 'alice' },
-      ok: true,
-    })
-
-    const messages = await adapter.fetchMessages('C12345', new Set(['alice']), {
-      replyOnlyWhenMentioned: true,
-    })
-    expect(messages).toHaveLength(1)
-  })
-
-  it('with replyOnlyWhenMentioned, drops messages when bot user_id is missing from auth', async () => {
-    const { WebClient } = await import('@slack/web-api')
-    vi.mocked(WebClient).mockImplementationOnce(function () {
-      const instance = {
-        auth: {
-          test: vi.fn().mockResolvedValue({ user: 'clerum_bot', ok: true }),
-        },
-        conversations: {
-          history: vi.fn().mockResolvedValue({
-            messages: [{ user: 'U123', text: '<@U_BOT888> fake', ts: '1700000008.000001' }],
-            ok: true,
-          }),
-          info: vi.fn().mockResolvedValue({
-            channel: { id: 'C12345', name: 'general', is_channel: true },
-            ok: true,
-          }),
-          list: vi.fn().mockResolvedValue({ channels: [], ok: true }),
-        },
-        users: {
-          info: vi.fn().mockResolvedValue({
-            user: { name: 'alice' },
-            ok: true,
-          }),
-        },
-        chat: {
-          postMessage: vi.fn().mockResolvedValue({ ts: '1234567890.000001', ok: true }),
-        },
-        files: {
-          uploadV2: vi.fn().mockResolvedValue({ ok: true }),
-        },
-      }
-      slackState.instances.push(instance)
-      return instance
-    })
-
-    const adapter = new SlackAdapter()
-    await adapter.connect({ slackBotToken: TEST_TOKEN })
-    const messages = await adapter.fetchMessages('C12345', new Set(['alice']), {
-      replyOnlyWhenMentioned: true,
-    })
-    expect(messages).toHaveLength(0)
-  })
-
-  it('with replyOnlyWhenMentioned and missing bot user_id, /approve still passes', async () => {
-    const { WebClient } = await import('@slack/web-api')
-    vi.mocked(WebClient).mockImplementationOnce(function () {
-      const instance = {
-        auth: {
-          test: vi.fn().mockResolvedValue({ user: 'clerum_bot', ok: true }),
-        },
-        conversations: {
-          history: vi.fn().mockResolvedValue({
-            messages: [{ user: 'U123', text: '/approve', ts: '1700000009.000001' }],
-            ok: true,
-          }),
-          info: vi.fn().mockResolvedValue({
-            channel: { id: 'C12345', name: 'general', is_channel: true },
-            ok: true,
-          }),
-          list: vi.fn().mockResolvedValue({ channels: [], ok: true }),
-        },
-        users: {
-          info: vi.fn().mockResolvedValue({
-            user: { name: 'alice' },
-            ok: true,
-          }),
-        },
-        chat: {
-          postMessage: vi.fn().mockResolvedValue({ ts: '1234567890.000001', ok: true }),
-        },
-        files: {
-          uploadV2: vi.fn().mockResolvedValue({ ok: true }),
-        },
-      }
-      slackState.instances.push(instance)
-      return instance
-    })
-
-    const adapter = new SlackAdapter()
-    await adapter.connect({ slackBotToken: TEST_TOKEN })
-    const messages = await adapter.fetchMessages('C12345', new Set(['alice']), {
-      replyOnlyWhenMentioned: true,
-    })
-    expect(messages).toHaveLength(1)
-  })
-
-  it('with replyOnlyWhenMentioned, warns once when bot user_id is missing from auth.test', async () => {
-    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {})
-    const { WebClient } = await import('@slack/web-api')
-    vi.mocked(WebClient).mockImplementationOnce(function () {
-      const instance = {
-        auth: {
-          test: vi.fn().mockResolvedValue({ user: 'clerum_bot', ok: true }),
-        },
-        conversations: {
-          history: vi.fn().mockResolvedValue({ messages: [], ok: true }),
-          info: vi.fn().mockResolvedValue({
-            channel: { id: 'C12345', name: 'general', is_channel: true },
-            ok: true,
-          }),
-          list: vi.fn().mockResolvedValue({ channels: [], ok: true }),
-        },
-        users: {
-          info: vi.fn().mockResolvedValue({
-            user: { name: 'alice' },
-            ok: true,
-          }),
-        },
-        chat: {
-          postMessage: vi.fn().mockResolvedValue({ ts: '1234567890.000001', ok: true }),
-        },
-        files: {
-          uploadV2: vi.fn().mockResolvedValue({ ok: true }),
-        },
-      }
-      slackState.instances.push(instance)
-      return instance
-    })
-
-    const adapter = new SlackAdapter()
-    await adapter.connect({ slackBotToken: TEST_TOKEN })
-    await adapter.fetchMessages('C12345', new Set(['alice']), { replyOnlyWhenMentioned: true })
-    await adapter.fetchMessages('C12345', new Set(['alice']), { replyOnlyWhenMentioned: true })
-
-    const missingIdWarns = warnSpy.mock.calls.filter(c =>
-      String(c[0]).includes('bot user_id is missing from auth.test')
-    )
-    expect(missingIdWarns.length).toBe(1)
-    warnSpy.mockRestore()
-  })
-
-  it('with replyOnlyWhenMentioned and missing bot user_id, /deny still passes', async () => {
-    const { WebClient } = await import('@slack/web-api')
-    vi.mocked(WebClient).mockImplementationOnce(function () {
-      const instance = {
-        auth: {
-          test: vi.fn().mockResolvedValue({ user: 'clerum_bot', ok: true }),
-        },
-        conversations: {
-          history: vi.fn().mockResolvedValue({
-            messages: [{ user: 'U123', text: '/deny', ts: '1700000010.000001' }],
-            ok: true,
-          }),
-          info: vi.fn().mockResolvedValue({
-            channel: { id: 'C12345', name: 'general', is_channel: true },
-            ok: true,
-          }),
-          list: vi.fn().mockResolvedValue({ channels: [], ok: true }),
-        },
-        users: {
-          info: vi.fn().mockResolvedValue({
-            user: { name: 'alice' },
-            ok: true,
-          }),
-        },
-        chat: {
-          postMessage: vi.fn().mockResolvedValue({ ts: '1234567890.000001', ok: true }),
-        },
-        files: {
-          uploadV2: vi.fn().mockResolvedValue({ ok: true }),
-        },
-      }
-      slackState.instances.push(instance)
-      return instance
-    })
-
-    const adapter = new SlackAdapter()
-    await adapter.connect({ slackBotToken: TEST_TOKEN })
-    const messages = await adapter.fetchMessages('C12345', new Set(['alice']), {
-      replyOnlyWhenMentioned: true,
-    })
-    expect(messages).toHaveLength(1)
-    expect(messages[0]!.content).toBe('/deny')
-  })
-
-  it('with replyOnlyWhenMentioned and missing bot user_id, /approve always still passes', async () => {
-    const { WebClient } = await import('@slack/web-api')
-    vi.mocked(WebClient).mockImplementationOnce(function () {
-      const instance = {
-        auth: {
-          test: vi.fn().mockResolvedValue({ user: 'clerum_bot', ok: true }),
-        },
-        conversations: {
-          history: vi.fn().mockResolvedValue({
-            messages: [{ user: 'U123', text: '/approve always', ts: '1700000011.000001' }],
-            ok: true,
-          }),
-          info: vi.fn().mockResolvedValue({
-            channel: { id: 'C12345', name: 'general', is_channel: true },
-            ok: true,
-          }),
-          list: vi.fn().mockResolvedValue({ channels: [], ok: true }),
-        },
-        users: {
-          info: vi.fn().mockResolvedValue({
-            user: { name: 'alice' },
-            ok: true,
-          }),
-        },
-        chat: {
-          postMessage: vi.fn().mockResolvedValue({ ts: '1234567890.000001', ok: true }),
-        },
-        files: {
-          uploadV2: vi.fn().mockResolvedValue({ ok: true }),
-        },
-      }
-      slackState.instances.push(instance)
-      return instance
-    })
-
-    const adapter = new SlackAdapter()
-    await adapter.connect({ slackBotToken: TEST_TOKEN })
-    const messages = await adapter.fetchMessages('C12345', new Set(['alice']), {
-      replyOnlyWhenMentioned: true,
-    })
-    expect(messages).toHaveLength(1)
-    expect(messages[0]!.content).toBe('/approve always')
+    expect(client.conversations.history).not.toHaveBeenCalled()
+    expect(client.conversations.list).not.toHaveBeenCalled()
+    expect(client.conversations.info).not.toHaveBeenCalled()
+    expect(client.users.info).not.toHaveBeenCalled()
+    expect(client.chat.postMessage).not.toHaveBeenCalled()
+    expect(client.chat.update).not.toHaveBeenCalled()
+    expect(client.files.uploadV2).not.toHaveBeenCalled()
   })
 })
 

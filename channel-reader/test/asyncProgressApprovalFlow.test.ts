@@ -1396,3 +1396,112 @@ describe('async progress flow — SSE-driven approval', () => {
     expect(sentReplies.map(r => r.content)).toContain('Denied. The tool will not be executed.')
   })
 })
+
+describe('async progress flow — retried create', () => {
+  it('a retried create attaches to the accepted task and delivers once', async () => {
+    vi.useFakeTimers()
+    streamCalls.length = 0
+    vi.spyOn(console, 'log').mockImplementation(() => undefined)
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    vi.spyOn(console, 'error').mockImplementation(() => undefined)
+    const finalAnswer = 'You can access research-summary-workflow.'
+    const { RPCClient } = await import('../src/rpcClient')
+
+    // Every AbortSignal.timeout the client asks for is a signal this test can fire.
+    const timeouts = new Map<AbortSignal, AbortController>()
+    const timeout = vi.spyOn(AbortSignal, 'timeout').mockImplementation(() => {
+      const controller = new AbortController()
+      timeouts.set(controller.signal, controller)
+      return controller.signal
+    })
+
+    // Fake mcp-host: the first create is admitted (the task exists) but its answer
+    // never arrives; a later create of the same message attaches to that task.
+    const admittedTaskId = 'task-retried-1'
+    let admitted = false
+    let firstCreateSignal: AbortSignal | undefined
+    const requests: string[] = []
+    const fetchStub = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = new URL(String(input))
+      requests.push(url.pathname)
+      if (url.pathname === '/v1/runtime/provider-messages/authorize') {
+        return new Response(JSON.stringify({ authorized: true }), { status: 200 })
+      }
+      if (url.pathname === '/v1/runtime/messages') {
+        if (!admitted) {
+          admitted = true
+          firstCreateSignal = init?.signal ?? undefined
+          return new Promise<Response>((_resolve, reject) => {
+            init?.signal?.addEventListener('abort', () => reject(init.signal?.reason))
+          })
+        }
+        return new Response(
+          JSON.stringify({ success: true, status: 'pending', taskId: admittedTaskId }),
+          { status: 200 }
+        )
+      }
+      if (url.pathname === `/v1/runtime/tasks/${admittedTaskId}/result`) {
+        return new Response(
+          JSON.stringify({ success: true, status: 'completed', response: finalAnswer }),
+          { status: 200 }
+        )
+      }
+      throw new Error(`unexpected mcp-host request ${url.pathname}`)
+    })
+    vi.stubGlobal('fetch', fetchStub)
+
+    const posts: string[] = []
+    const edits: string[] = []
+    const adapter: ChannelAdapter = {
+      channelType: 'slack',
+      connect: vi.fn(),
+      disconnect: vi.fn(),
+      fetchMessages: vi.fn(async () => []),
+      sendMessage: vi.fn(async (_channelId, content) => {
+        posts.push(content)
+        return `slack-status-${posts.length}`
+      }),
+      editMessage: vi.fn(async (_channelId, _messageId, content) => {
+        edits.push(content)
+      }),
+    }
+    const reader = new ChannelReader({
+      rpcClient: new RPCClient(['http://mcp-host', 'test'].join('.')),
+      adapters: new Map([['slack', adapter]]),
+      channels: [],
+      sleep: async () => undefined,
+    })
+
+    try {
+      // Attempt 1: the create is admitted, then its 15 s timeout fires.
+      const first = reader.handleMessages([makeSlackMessage('<@U999> what workflows?')])
+      await vi.waitFor(() => expect(firstCreateSignal).toBeDefined())
+      expect(timeout).toHaveBeenCalledWith(15_000)
+      timeouts
+        .get(firstCreateSignal!)!
+        .abort(new DOMException('The operation was aborted due to timeout', 'TimeoutError'))
+      await expect(first).resolves.toEqual(['transient'])
+      expect(streamCalls).toHaveLength(0)
+      expect(posts).toHaveLength(0)
+
+      // Attempt 2 (Slack's retry): the create attaches to the admitted task.
+      await expect(
+        reader.handleMessages([makeSlackMessage('<@U999> what workflows?')])
+      ).resolves.toEqual(['handled'])
+      expect(requests.filter(path => path === '/v1/runtime/messages')).toHaveLength(2)
+      expect(streamCalls).toHaveLength(1)
+      expect(streamCalls[0]!.taskId).toBe(admittedTaskId)
+
+      // The stream replays the task's terminal event; the answer is posted once.
+      streamCalls[0]!.fireTerminal({ taskId: admittedTaskId, status: 'completed' })
+      await vi.advanceTimersByTimeAsync(10_000)
+      const finalPosts = [...posts, ...edits].filter(content => content.includes(finalAnswer))
+      expect(finalPosts).toHaveLength(1)
+      expect(streamCalls[0]!.closed).toBe(true)
+    } finally {
+      vi.useRealTimers()
+      vi.unstubAllGlobals()
+      vi.restoreAllMocks()
+    }
+  })
+})

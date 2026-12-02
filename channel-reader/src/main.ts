@@ -103,7 +103,16 @@ interface PendingApprovalState {
 
 interface ProcessedProviderEvent {
   seenAt: number
+  state: 'in_flight' | 'done'
 }
+
+/** How one message attempt that owned its dedupe entry ended. */
+type ProviderMessageAttemptOutcome = 'handled' | 'transient'
+/**
+ * How one input message of handleMessages ended: its own attempt's outcome,
+ * or `in_flight` when another attempt of the same event was still running.
+ */
+export type ProviderMessageOutcome = ProviderMessageAttemptOutcome | 'in_flight'
 
 /** Stale approval entries are cleaned up after this interval. */
 const PENDING_APPROVAL_TTL_MS = 10 * 60 * 1000 // 10 minutes
@@ -825,14 +834,7 @@ export class ChannelReader {
           'slack',
           this.defaultAdapterKeyByChannelType.get('slack') ?? adapterKey
         )
-        const slackVerificationClient = this.rpcClient.confirmSlackLinkSession
-          ? {
-              confirmSlackLinkSession: (
-                params: Parameters<RPCClient['confirmSlackLinkSession']>[0]
-              ) => this.rpcClient.confirmSlackLinkSession!(params),
-            }
-          : null
-        const adapter = this.adapters.get(adapterKey) ?? new SlackAdapter(slackVerificationClient)
+        const adapter = this.adapters.get(adapterKey) ?? new SlackAdapter()
         await adapter.connect({
           slackBotToken,
           providerTarget: providerTargetFromChannel(sourceChannel) ?? undefined,
@@ -1208,11 +1210,24 @@ export class ChannelReader {
       const message = this.slackMessageFromHandoff(request)
       if (!message) return { ok: false, status: 400, error: 'invalid_slack_message_handoff' }
       if (request.workflowRunId) {
-        await this.deliverProviderWorkflowResult(message, request.workflowRunId)
-      } else {
-        await this.handleMessages([message])
+        // The delivery posts its own failure text to the user, so the hand-off
+        // is answered at once and the delivery runs detached.
+        void this.deliverProviderWorkflowResult(message, request.workflowRunId).catch(err =>
+          logCaughtError('error', 'slack_workflow_result_delivery_failed', err)
+        )
+        return { ok: true }
       }
-      return { ok: true }
+      const [outcome] = await this.handleMessages([message])
+      switch (outcome) {
+        case 'handled':
+          return { ok: true }
+        case 'transient':
+          return { ok: false, status: 503, error: 'transient' }
+        case 'in_flight':
+          return { ok: false, status: 503, error: 'provider_event_in_flight' }
+        case undefined:
+          throw new Error('handleMessages returned no outcome for the Slack message')
+      }
     }
 
     if (request.kind === 'slack.enrollment') {
@@ -1376,29 +1391,37 @@ export class ChannelReader {
     if (!adapter) {
       return { ok: false, status: 503, error: 'slack_adapter_unavailable' }
     }
-    const conversationMetadata =
-      adapter instanceof SlackAdapter
-        ? await adapter.getConversationMetadata(handoff.providerChannelId, handoff.providerUserId)
-        : {}
+    const confirmSlackLinkSession = this.rpcClient.confirmSlackLinkSession.bind(this.rpcClient)
 
-    const result = await this.rpcClient.confirmSlackLinkSession({
-      nonce: handoff.nonce,
-      providerUserId: handoff.providerUserId,
-      providerWorkspaceId: handoff.providerWorkspaceId,
-      providerChannelId: handoff.providerChannelId,
-      providerChannelType:
-        handoff.providerChannelType ?? conversationMetadata.providerChannelType ?? null,
-      providerChannelTitle:
-        handoff.providerChannelTitle ?? conversationMetadata.providerChannelTitle ?? null,
-      providerTarget,
-    })
-    await adapter.sendMessage(
-      handoff.providerChannelId,
-      result.ok
-        ? 'Slack identity confirmed.'
-        : 'Slack verification failed. Check that the code is active and try again.',
-      handoff.responseThreadTs || undefined
-    )
+    // The hand-off is accepted once it is valid and has an adapter. The confirm
+    // and the reply run detached: the reply reports the confirm's result to the
+    // user, so answering after the confirm only risks a Slack retry of a nonce
+    // the confirm already consumed.
+    void (async () => {
+      const conversationMetadata =
+        adapter instanceof SlackAdapter
+          ? await adapter.getConversationMetadata(handoff.providerChannelId, handoff.providerUserId)
+          : {}
+
+      const result = await confirmSlackLinkSession({
+        nonce: handoff.nonce,
+        providerUserId: handoff.providerUserId,
+        providerWorkspaceId: handoff.providerWorkspaceId,
+        providerChannelId: handoff.providerChannelId,
+        providerChannelType:
+          handoff.providerChannelType ?? conversationMetadata.providerChannelType ?? null,
+        providerChannelTitle:
+          handoff.providerChannelTitle ?? conversationMetadata.providerChannelTitle ?? null,
+        providerTarget,
+      })
+      await adapter.sendMessage(
+        handoff.providerChannelId,
+        result.ok
+          ? 'Slack identity confirmed.'
+          : 'Slack verification failed. Check that the code is active and try again.',
+        handoff.responseThreadTs || undefined
+      )
+    })().catch(err => logCaughtError('error', 'slack_enrollment_handoff_failed', err))
     return { ok: true }
   }
 
@@ -1663,7 +1686,8 @@ export class ChannelReader {
    * outside a 1:1 DM, a text approval command that does not mention the receiving
    * bot gets a notice and decides nothing.
    */
-  async handleMessages(messages: Message[]): Promise<void> {
+  async handleMessages(messages: Message[]): Promise<ProviderMessageOutcome[]> {
+    const outcomes: ProviderMessageOutcome[] = []
     for (const msg of messages) {
       console.log('\n' + '-'.repeat(50))
       console.log(`[Main] New message from ${msg.channelType}`)
@@ -1677,132 +1701,145 @@ export class ChannelReader {
       console.log('-'.repeat(50))
 
       const providerEventKey = this.providerEventDedupeKey(msg)
-      if (providerEventKey && this.processedProviderEvents.has(providerEventKey)) {
-        console.warn(`[Main] Duplicate provider message ignored: ${providerEventKey}`)
-        continue
-      }
-      if (msg.providerIdentity && this.rpcClient.authorizeProviderMessage) {
-        const authorization = await this.rpcClient.authorizeProviderMessage(msg.providerIdentity)
-        if (!authorization.authorized) {
-          if (providerEventKey) {
-            this.processedProviderEvents.set(providerEventKey, { seenAt: Date.now() })
-          }
-          console.warn(
-            `[Main] Ignoring unauthorized ${msg.channelType} message from ${msg.sender} in ${msg.channelId}`
-          )
-          if (authorization.reason === 'unresolved') {
-            await this.sendUnresolvedSenderNotice(msg)
-          }
+      // Check and mark in one synchronous step, before the first await, so a
+      // second hand-off of the same event never passes the check while this
+      // attempt runs. A message refused on an in-flight entry, or skipped on a
+      // done one, never changes the entry and never reaches the settle below.
+      if (providerEventKey) {
+        const processed = this.processedProviderEvents.get(providerEventKey)
+        if (processed?.state === 'in_flight') {
+          console.warn(`[Main] Provider message already in flight: ${providerEventKey}`)
+          outcomes.push('in_flight')
           continue
         }
-      }
-
-      const traceContext = mintChannelTraceContext(msg)
-      if (providerEventKey) {
-        this.processedProviderEvents.set(providerEventKey, { seenAt: Date.now() })
-      }
-
-      // Check if this is an approval/denial command
-      const runtimeContent = contentWithoutAddressedBotMention(msg)
-      const runtimeMsg = runtimeContent === msg.content ? msg : { ...msg, content: runtimeContent }
-      const trimmed = runtimeContent.trim().toLowerCase()
-      const toolApprovalAction = parseToolApprovalAction(runtimeContent)
-      if (toolApprovalAction && 'rejected' in toolApprovalAction) {
-        await this.sendReply(msg, 'That approval choice is not supported.')
-        continue
-      }
-      if (toolApprovalAction) {
-        await this.handleApprovalCommand(
-          msg,
-          toolApprovalAction.command,
-          toolApprovalAction.actionToken,
-          toolApprovalAction.shellAction
-        )
-        continue
-      }
-      const workflowApprovalCallback = parseWorkflowApprovalDecisionCallback(msg)
-      if (workflowApprovalCallback) {
-        await this.workflowApprovalCoordinator.handleDecisionCallback(msg, workflowApprovalCallback)
-        continue
-      }
-      const workflowApprovalDecision = parseWorkflowApprovalDecisionCommand(msg)
-      const isToolApprovalTextCommand = TOOL_APPROVAL_TEXT_COMMANDS.has(trimmed)
-      // Outside a 1:1 DM, a Slack text approval command decides only when it
-      // mentions the bot of the receiving channel: several of our bots can share
-      // one conversation, and a bare command would otherwise be acted on by each
-      // of them. The command is answered with a notice instead of being dropped
-      // silently. A 1:1 DM holds one of our bots only, so a bare command decides.
-      if (
-        msg.channelType === 'slack' &&
-        (workflowApprovalDecision || isToolApprovalTextCommand) &&
-        msg.mentionedTargetBot !== true &&
-        !isSlackDirectMessageChannel(msg.channelId)
-      ) {
-        console.warn(
-          `[Main] Slack approval command from ${msg.sender} in ${msg.channelId} does not mention this bot; replying with the mention notice`
-        )
-        await this.sendReply(msg, SLACK_APPROVAL_COMMAND_MENTION_NOTICE)
-        continue
-      }
-      if (workflowApprovalDecision) {
-        await this.workflowApprovalCoordinator.handleDecisionCommand(msg, workflowApprovalDecision)
-        continue
-      }
-      if (isToolApprovalTextCommand) {
-        await this.handleApprovalCommand(msg, trimmed.replace(/^\\/, '/') as ToolApprovalDecision)
-        continue
-      }
-
-      // Forward to mcp-host
-      console.log('[Main] Forwarding message to mcp-host...')
-
-      const adapter = this.adapterForMessage(msg)
-      if (adapter && msg.channelType !== 'email') {
-        // Telegram, Slack, and Teams: use async progress flow with edit-in-place
-        try {
-          await this.handleMessageWithProgress(runtimeMsg, adapter, traceContext)
-        } catch (err) {
-          logCaughtError('error', 'progress_flow_failed', err)
-          // Fall back to synchronous
-          const response = await this.rpcClient.sendMessage(runtimeMsg, { traceContext })
-          if (response.success && response.status === 'waiting_approval' && response.approval) {
-            const { taskId, requestId, userId } = response.approval
-            console.log(`[Main] Tool approval needed (task: ${taskId}, request: ${requestId})`)
-            const approvalKey = this.pendingApprovalKey(msg)
-            const actionToken = newToolApprovalActionToken()
-            this.pendingApprovals.set(approvalKey, {
-              taskId,
-              requestId,
-              userId,
-              channelType: msg.channelType,
-              channelId: msg.channelId,
-              originalMessage: msg,
-              createdAt: new Date(),
-              actionToken,
-              ...lastingGrantState(response.approval),
-            })
-            const prompt = renderedApprovalPrompt(msg.channelType, response.approval, actionToken)
-            await this.sendReply(msg, prompt.notification, undefined, prompt.options)
-          } else if (response.success && response.response) {
-            console.log('[Main] mcp-host response:')
-            console.log(`[Main]   Model: ${response.model}`)
-            console.log(
-              `[Main]   Response: ${response.response.substring(0, 200)}${response.response.length > 200 ? '...' : ''}`
-            )
-            if (response.usage) {
-              console.log(`[Main]   Tokens: ${response.usage.totalTokens}`)
-            }
-            await this.sendReply(msg, response.response, response.attachments)
-          } else {
-            console.error(
-              `[Main] Failed to process message: ${response.error?.message ?? 'unknown error'}`
-            )
-          }
+        if (processed) {
+          console.warn(`[Main] Duplicate provider message ignored: ${providerEventKey}`)
+          outcomes.push('handled')
+          continue
         }
-      } else {
-        // Email: existing synchronous flow
-        const response = await this.rpcClient.sendMessage(runtimeMsg, { traceContext })
+        this.processedProviderEvents.set(providerEventKey, {
+          seenAt: Date.now(),
+          state: 'in_flight',
+        })
+      }
 
+      // Only the attempt that wrote the in-flight entry settles it. A throw
+      // settles done and still propagates to the caller.
+      let outcome: ProviderMessageAttemptOutcome = 'handled'
+      try {
+        outcome = await this.handleMessageAttempt(msg)
+      } finally {
+        if (providerEventKey) this.settleProviderEvent(providerEventKey, outcome)
+      }
+      outcomes.push(outcome)
+    }
+    return outcomes
+  }
+
+  /**
+   * Ends the dedupe entry of an attempt that wrote it in flight: a transient
+   * end deletes the entry so a retry of the event runs again; any other end
+   * marks it done. Synchronous on purpose: no await may separate an attempt's
+   * outcome from the entry it releases.
+   */
+  private settleProviderEvent(key: string, outcome: ProviderMessageAttemptOutcome): void {
+    if (outcome === 'transient') {
+      this.processedProviderEvents.delete(key)
+      return
+    }
+    this.processedProviderEvents.set(key, { seenAt: Date.now(), state: 'done' })
+  }
+
+  /** Runs one message that owns its dedupe entry; resolves to the attempt's outcome. */
+  private async handleMessageAttempt(msg: Message): Promise<ProviderMessageAttemptOutcome> {
+    if (msg.providerIdentity && this.rpcClient.authorizeProviderMessage) {
+      const authorization = await this.rpcClient.authorizeProviderMessage(msg.providerIdentity)
+      if (!authorization.authorized && authorization.reason === 'error') {
+        // The authorization could not be decided (mcp-host unreachable, a non-ok
+        // answer, or mcp-host's own 'error' reason). A later attempt can still
+        // complete the message, so release the event and send no notice.
+        console.warn(
+          `[Main] Authorization of ${msg.channelType} message from ${msg.sender} in ${msg.channelId} failed; releasing it for a retry`
+        )
+        return 'transient'
+      }
+      if (!authorization.authorized) {
+        console.warn(
+          `[Main] Ignoring unauthorized ${msg.channelType} message from ${msg.sender} in ${msg.channelId}`
+        )
+        if (authorization.reason === 'unresolved') {
+          await this.sendUnresolvedSenderNotice(msg)
+        }
+        return 'handled'
+      }
+    }
+
+    const traceContext = mintChannelTraceContext(msg)
+
+    // Check if this is an approval/denial command
+    const runtimeContent = contentWithoutAddressedBotMention(msg)
+    const runtimeMsg = runtimeContent === msg.content ? msg : { ...msg, content: runtimeContent }
+    const trimmed = runtimeContent.trim().toLowerCase()
+    const toolApprovalAction = parseToolApprovalAction(runtimeContent)
+    if (toolApprovalAction && 'rejected' in toolApprovalAction) {
+      await this.sendReply(msg, 'That approval choice is not supported.')
+      return 'handled'
+    }
+    if (toolApprovalAction) {
+      await this.handleApprovalCommand(
+        msg,
+        toolApprovalAction.command,
+        toolApprovalAction.actionToken,
+        toolApprovalAction.shellAction
+      )
+      return 'handled'
+    }
+    const workflowApprovalCallback = parseWorkflowApprovalDecisionCallback(msg)
+    if (workflowApprovalCallback) {
+      await this.workflowApprovalCoordinator.handleDecisionCallback(msg, workflowApprovalCallback)
+      return 'handled'
+    }
+    const workflowApprovalDecision = parseWorkflowApprovalDecisionCommand(msg)
+    const isToolApprovalTextCommand = TOOL_APPROVAL_TEXT_COMMANDS.has(trimmed)
+    // Outside a 1:1 DM, a Slack text approval command decides only when it
+    // mentions the bot of the receiving channel: several of our bots can share
+    // one conversation, and a bare command would otherwise be acted on by each
+    // of them. The command is answered with a notice instead of being dropped
+    // silently. A 1:1 DM holds one of our bots only, so a bare command decides.
+    if (
+      msg.channelType === 'slack' &&
+      (workflowApprovalDecision || isToolApprovalTextCommand) &&
+      msg.mentionedTargetBot !== true &&
+      !isSlackDirectMessageChannel(msg.channelId)
+    ) {
+      console.warn(
+        `[Main] Slack approval command from ${msg.sender} in ${msg.channelId} does not mention this bot; replying with the mention notice`
+      )
+      await this.sendReply(msg, SLACK_APPROVAL_COMMAND_MENTION_NOTICE)
+      return 'handled'
+    }
+    if (workflowApprovalDecision) {
+      await this.workflowApprovalCoordinator.handleDecisionCommand(msg, workflowApprovalDecision)
+      return 'handled'
+    }
+    if (isToolApprovalTextCommand) {
+      await this.handleApprovalCommand(msg, trimmed.replace(/^\\/, '/') as ToolApprovalDecision)
+      return 'handled'
+    }
+
+    // Forward to mcp-host
+    console.log('[Main] Forwarding message to mcp-host...')
+
+    const adapter = this.adapterForMessage(msg)
+    if (adapter && msg.channelType !== 'email') {
+      // Telegram, Slack, and Teams: use async progress flow with edit-in-place
+      try {
+        const outcome = await this.handleMessageWithProgress(runtimeMsg, adapter, traceContext)
+        if (outcome === 'transient') return 'transient'
+      } catch (err) {
+        logCaughtError('error', 'progress_flow_failed', err)
+        // Fall back to synchronous
+        const response = await this.rpcClient.sendMessage(runtimeMsg, { traceContext })
         if (response.success && response.status === 'waiting_approval' && response.approval) {
           const { taskId, requestId, userId } = response.approval
           console.log(`[Main] Tool approval needed (task: ${taskId}, request: ${requestId})`)
@@ -1837,7 +1874,45 @@ export class ChannelReader {
           )
         }
       }
+    } else {
+      // Email: existing synchronous flow
+      const response = await this.rpcClient.sendMessage(runtimeMsg, { traceContext })
+
+      if (response.success && response.status === 'waiting_approval' && response.approval) {
+        const { taskId, requestId, userId } = response.approval
+        console.log(`[Main] Tool approval needed (task: ${taskId}, request: ${requestId})`)
+        const approvalKey = this.pendingApprovalKey(msg)
+        const actionToken = newToolApprovalActionToken()
+        this.pendingApprovals.set(approvalKey, {
+          taskId,
+          requestId,
+          userId,
+          channelType: msg.channelType,
+          channelId: msg.channelId,
+          originalMessage: msg,
+          createdAt: new Date(),
+          actionToken,
+          ...lastingGrantState(response.approval),
+        })
+        const prompt = renderedApprovalPrompt(msg.channelType, response.approval, actionToken)
+        await this.sendReply(msg, prompt.notification, undefined, prompt.options)
+      } else if (response.success && response.response) {
+        console.log('[Main] mcp-host response:')
+        console.log(`[Main]   Model: ${response.model}`)
+        console.log(
+          `[Main]   Response: ${response.response.substring(0, 200)}${response.response.length > 200 ? '...' : ''}`
+        )
+        if (response.usage) {
+          console.log(`[Main]   Tokens: ${response.usage.totalTokens}`)
+        }
+        await this.sendReply(msg, response.response, response.attachments)
+      } else {
+        console.error(
+          `[Main] Failed to process message: ${response.error?.message ?? 'unknown error'}`
+        )
+      }
     }
+    return 'handled'
   }
 
   private providerEventDedupeKey(msg: Message): string | null {
@@ -2077,11 +2152,17 @@ export class ChannelReader {
    *   if the stream closes or misses the terminal event.
    * - No waitForTaskResult. No drainApprovalCommands.
    */
+  /**
+   * Runs the async create and the progress flow for one message. Resolves to
+   * `transient` when the create returned no task and a later attempt can still
+   * make one (`error.retryable`), and to `handled` otherwise: any `taskId`,
+   * including a repeated create answered with the prior task's id, attaches.
+   */
   private async handleMessageWithProgress(
     msg: Message,
     adapter: ChannelAdapter,
     traceContext: TraceContextV1
-  ): Promise<void> {
+  ): Promise<ProviderMessageAttemptOutcome> {
     // 1. Send message with async=true
     const response = await this.rpcClient.sendMessage(msg, { async: true, traceContext })
 
@@ -2111,8 +2192,9 @@ export class ChannelReader {
         console.error(
           `[Main] Failed to process message: ${response.error?.message ?? 'unknown error'}`
         )
+        if (response.error.retryable === true) return 'transient'
       }
-      return
+      return 'handled'
     }
 
     const taskId = response.taskId
@@ -2128,7 +2210,7 @@ export class ChannelReader {
 
     if (!statusMessageId) {
       console.log('[Main] No messageId returned from initial status message; cannot edit-in-place')
-      return
+      return 'handled'
     }
 
     // 3. Open SSE stream and wire callbacks. The stream stays open until terminal.
@@ -2724,6 +2806,7 @@ export class ChannelReader {
         startResultPollingFallback()
       }
     })
+    return 'handled'
   }
 
   /**
