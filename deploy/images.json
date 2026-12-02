@@ -80,6 +80,7 @@
       "source_paths": [
         "mcp-host/**",
         "packages/action-context-contracts/**",
+        "packages/session-catalog-contract/**",
         "packages/llm-provider-attempt-contract/**",
         "packages/codex-catalog-projection/**",
         "packages/llm-providers/**",
@@ -97,6 +98,7 @@
       "source_paths": [
         "mcp-host/**",
         "packages/action-context-contracts/**",
+        "packages/session-catalog-contract/**",
         "packages/llm-provider-attempt-contract/**",
         "packages/codex-catalog-projection/**",
         "packages/llm-providers/**",
@@ -114,6 +116,7 @@
       "source_paths": [
         "mcp-host/**",
         "packages/action-context-contracts/**",
+        "packages/session-catalog-contract/**",
         "packages/llm-provider-attempt-contract/**",
         "packages/codex-catalog-projection/**",
         "packages/llm-providers/**",
@@ -131,6 +134,7 @@
       "source_paths": [
         "mcp-host/**",
         "packages/action-context-contracts/**",
+        "packages/session-catalog-contract/**",
         "packages/llm-provider-attempt-contract/**",
         "packages/codex-catalog-projection/**",
         "packages/llm-providers/**",

@@ -60,7 +60,75 @@ export interface PreparedStatements {
   sweepClosedSessionsEmpty: Statement
 
   integrityCheck: Statement
+
+  /** Emission (same transaction as the change): one coalesced row per `rpc` session. */
+  catalogUpsert: Statement
+  /** Emission from a `DELETE … RETURNING` row of `sessions`. */
+  catalogDelete: Statement
+  /** Runs only after an emission that wrote a row, so other sessions never consume versions. */
+  catalogBumpVersion: Statement
+  selectPendingApprovalSessionId: Statement
+  catalogMetaRead: Statement
+  catalogOutboxBatch: Statement
+  catalogOutboxAck: Statement
+  catalogOutboxQuarantine: Statement
+  catalogSnapshotPage: Statement
+  catalogSetEpochSeq: Statement
 }
+
+/**
+ * Which `sessions` rows feed the catalog: desktop (`rpc`) sessions with an owner
+ * and a chat. Channel and cron sessions never leave the host.
+ */
+const CATALOG_SESSION_FILTER_SQL = `s.channel_type = 'rpc'
+         AND s.user_id IS NOT NULL
+         AND s.thread_id IS NOT NULL`
+
+/**
+ * Post-commit projection of one `sessions` row (alias `s`) into the catalog
+ * event fields, plus `sessionKey`. Built in SQL so the emission inside a write
+ * transaction runs no JS that could throw and fail the host's persist queue.
+ *
+ * - Timestamps are REAL seconds in `sessions`; the wire wants integer ms.
+ * - `pendingApproval` goes through `json()` because `json_object` renders a
+ *   boolean expression as 0/1.
+ * - The title is merged with `json_patch`, whose null value removes the key: a
+ *   NULL or '' title must travel absent, since the contract rejects both a null
+ *   and an empty title.
+ * - '' in `active_task_id` travels as null for the same reason.
+ */
+const CATALOG_UPSERT_PAYLOAD_SQL = `json_patch(
+         json_object(
+           'hostRef', s.channel_id,
+           'userId', s.user_id,
+           'chatId', s.thread_id,
+           'sessionKey', s.session_key,
+           'startedAt', CAST(round(s.started_at * 1000) AS INTEGER),
+           'lastActivityAt', CAST(round(COALESCE(s.last_activity_at, s.started_at) * 1000) AS INTEGER),
+           'turnCount', s.turn_count,
+           'messageCount', s.message_count,
+           'state', s.state,
+           'activeTaskId', NULLIF(s.active_task_id, ''),
+           'pendingApproval', json(CASE
+             WHEN s.state = 'awaiting_approval'
+              AND EXISTS (SELECT 1 FROM pending_approvals p WHERE p.session_id = s.id)
+               THEN 'true'
+             ELSE 'false'
+           END)
+         ),
+         json_object('title', NULLIF(s.title, ''))
+       )`
+
+/**
+ * A re-emission replaces whatever the row held (an unsent upsert or a
+ * quarantined one): the newest full projection wins, under a new version.
+ */
+const CATALOG_OUTBOX_ON_CONFLICT_SQL = `ON CONFLICT(session_id) DO UPDATE SET
+        version = excluded.version,
+        kind = excluded.kind,
+        payload = excluded.payload,
+        enqueued_at = excluded.enqueued_at,
+        quarantined_at = NULL`
 
 export function prepareStatements(db: Database): PreparedStatements {
   return {
@@ -485,13 +553,17 @@ export function prepareStatements(db: Database): PreparedStatements {
        LIMIT 1
     `),
 
+    // Both sweeps return what the catalog emission needs (see `catalogDelete`).
     sweepExpiredApprovals: db.prepare(`
       DELETE FROM pending_approvals WHERE expires_at < ?
+      RETURNING session_id
     `),
     sweepEndedSessions: db.prepare(`
       DELETE FROM sessions
        WHERE ended_at IS NOT NULL
          AND ended_at < ?
+      RETURNING id, channel_type, channel_id, user_id, thread_id, session_key,
+                started_at, last_activity_at
     `),
 
     ftsSearch: db.prepare(`
@@ -564,7 +636,91 @@ export function prepareStatements(db: Database): PreparedStatements {
             AND ended_at IS NOT NULL
             AND ended_at < @cutoff
           LIMIT @limit)
+      RETURNING id, channel_type, channel_id, user_id, thread_id, session_key,
+                started_at, last_activity_at
     `),
     integrityCheck: db.prepare(`PRAGMA integrity_check`),
+
+    // The version is read inside the INSERT so the emission and the version it
+    // takes are one statement; `catalogBumpVersion` then moves the counter.
+    catalogUpsert: db.prepare(`
+      INSERT INTO session_catalog_outbox
+        (session_id, version, kind, payload, enqueued_at, quarantined_at)
+      SELECT s.id, m.next_version, 'upsert', ${CATALOG_UPSERT_PAYLOAD_SQL},
+             unixepoch('subsec'), NULL
+        FROM sessions s, catalog_meta m
+       WHERE m.id = 1
+         AND s.id = @id
+         AND ${CATALOG_SESSION_FILTER_SQL}
+      ${CATALOG_OUTBOX_ON_CONFLICT_SQL}
+    `),
+    // The session row is already gone, so the projection comes from the
+    // RETURNING values. A tombstone needs both timestamps (NOT NULL downstream).
+    catalogDelete: db.prepare(`
+      INSERT INTO session_catalog_outbox
+        (session_id, version, kind, payload, enqueued_at, quarantined_at)
+      SELECT @id, m.next_version, 'delete',
+             json_object(
+               'hostRef', @channel_id,
+               'userId', @user_id,
+               'chatId', @thread_id,
+               'sessionKey', @session_key,
+               'startedAt', CAST(round(@started_at * 1000) AS INTEGER),
+               'lastActivityAt', CAST(round(COALESCE(@last_activity_at, @started_at) * 1000) AS INTEGER)
+             ),
+             unixepoch('subsec'), NULL
+        FROM catalog_meta m
+       WHERE m.id = 1
+         AND @channel_type = 'rpc'
+         AND @user_id IS NOT NULL
+         AND @thread_id IS NOT NULL
+      ${CATALOG_OUTBOX_ON_CONFLICT_SQL}
+    `),
+    catalogBumpVersion: db.prepare(`
+      UPDATE catalog_meta SET next_version = next_version + 1 WHERE id = 1
+    `),
+    selectPendingApprovalSessionId: db.prepare(`
+      SELECT session_id FROM pending_approvals WHERE request_id = ?
+    `),
+    catalogMetaRead: db.prepare(`
+      SELECT db_id, epoch_seq, next_version,
+             (SELECT COUNT(*) FROM session_catalog_outbox WHERE quarantined_at IS NULL) AS pending,
+             (SELECT COUNT(*) FROM session_catalog_outbox WHERE quarantined_at IS NOT NULL) AS quarantined
+        FROM catalog_meta
+       WHERE id = 1
+    `),
+    catalogOutboxBatch: db.prepare(`
+      SELECT session_id, version, kind, payload
+        FROM session_catalog_outbox
+       WHERE quarantined_at IS NULL
+       ORDER BY version ASC
+       LIMIT @limit
+    `),
+    // Conditional on the version sent: a row overwritten while the POST was in
+    // flight carries a higher version and survives.
+    catalogOutboxAck: db.prepare(`
+      DELETE FROM session_catalog_outbox
+       WHERE session_id = @session_id
+         AND version <= @version
+    `),
+    catalogOutboxQuarantine: db.prepare(`
+      UPDATE session_catalog_outbox
+         SET quarantined_at = unixepoch('subsec')
+       WHERE session_id = @session_id
+         AND version = @version
+         AND quarantined_at IS NULL
+    `),
+    // Reads sessions and pending_approvals only, never messages.
+    catalogSnapshotPage: db.prepare(`
+      SELECT s.id AS session_id, ${CATALOG_UPSERT_PAYLOAD_SQL} AS payload
+        FROM sessions s
+       WHERE ${CATALOG_SESSION_FILTER_SQL}
+         AND (@after_session_id IS NULL OR s.id > @after_session_id)
+       ORDER BY s.id
+       LIMIT @limit
+    `),
+    catalogSetEpochSeq: db.prepare(`
+      UPDATE catalog_meta SET epoch_seq = @epoch_seq WHERE id = 1
+    `),
   }
 }

@@ -17,6 +17,7 @@ COPY packages/grok-provider-attempt-contract ./packages/grok-provider-attempt-co
 COPY packages/codex-catalog-projection ./packages/codex-catalog-projection
 COPY packages/gfs-interaction-policy ./packages/gfs-interaction-policy
 COPY packages/action-context-contracts ./packages/action-context-contracts
+COPY packages/session-catalog-contract ./packages/session-catalog-contract
 
 # Install dependencies (file: deps resolve to ../packages/llm-providers and
 # ../packages/llm-provider-attempt-contract)
@@ -67,6 +68,7 @@ COPY packages/grok-provider-attempt-contract ./packages/grok-provider-attempt-co
 COPY packages/codex-catalog-projection ./packages/codex-catalog-projection
 COPY packages/gfs-interaction-policy ./packages/gfs-interaction-policy
 COPY packages/action-context-contracts ./packages/action-context-contracts
+COPY packages/session-catalog-contract ./packages/session-catalog-contract
 COPY mcp-host/package*.json ./mcp-host/
 WORKDIR /app/mcp-host
 RUN npm ci --only=production

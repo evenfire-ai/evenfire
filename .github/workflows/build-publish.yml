@@ -260,6 +260,7 @@ jobs:
               - 'packages/llm-providers/**'
             mcp-host:
               - 'mcp-host/**'
+              - 'packages/session-catalog-contract/**'
               - 'packages/action-context-contracts/**'
               - 'packages/llm-provider-attempt-contract/**'
               - 'packages/codex-catalog-projection/**'
