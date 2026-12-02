@@ -1954,6 +1954,7 @@ function createAgent(queue: MessageQueue, lifecycle: TaskLifecycle): AgentStateM
     autoStart: true,
     taskDelay: config.agentTaskDelay,
     approvalTimeout: config.agentApprovalTimeout,
+    approvalLifetimeMs: config.pendingApprovalTtlMs,
   })
 
   // R2 — inject the per-task model resolver. Closes over the module globals
