@@ -557,6 +557,33 @@ describe('Slack acknowledgement after the channel-reader handoff', () => {
     expect(channelReader.handoffs).toHaveLength(0)
   })
 
+  // S5 (R8): the verification answers after the budget is spent, so the handoff has no
+  // wait left. The reader answers 503 without a handoff request and keeps no entry.
+  it('a verification that spends the budget answers 503 without a handoff', async () => {
+    // Only the clock is fake: the verification's own timer runs in real time, and the
+    // fake control-api moves the clock past the deadline before it answers.
+    vi.useFakeTimers({ toFake: ['Date'] })
+    controlApi.setSlackVerifyGate(async () => {
+      vi.setSystemTime(Date.now() + SLACK_ACK_BUDGET_MS)
+    })
+    const event = humanMessage()
+    try {
+      expect(await deliver(TARGET_OPEN, event)).toEqual(RETRY_ANSWER)
+    } finally {
+      controlApi.setSlackVerifyGate(null)
+      vi.useRealTimers()
+    }
+    // Liveness witness: the request was verified, once.
+    expect(controlApi.slackVerifyCalls).toEqual([TARGET_OPEN.targetId])
+    expect(channelReader.handoffs).toHaveLength(0)
+    // The attempt's entry was deleted: the next delivery of the event is handed off, and
+    // it is the only handoff the fake channel-reader received.
+    expect(await deliver(TARGET_OPEN, event)).toEqual(ACCEPTED)
+    const handoffs = await handoffCount(1)
+    expect(handoffs).toHaveLength(1)
+    expect(handoffs[0]!.body.content).toBe('please summarise the thread')
+  })
+
   // S8 (R13, R14, R74), reader half.
   it('twin envelopes never answer non-2xx', async () => {
     // Capture #4: Slack sent an app_mention and a message for one post, each with its
