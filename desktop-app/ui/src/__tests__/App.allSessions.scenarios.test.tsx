@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { act, fireEvent, screen, waitFor, within } from '@testing-library/react'
+import { SIDEBAR_SESSION_PREVIEW_LIMIT } from '@constants/navigation'
 import { deferred, serverSessions } from '@hooks/domain/__tests__/__fixtures__/catalogFixtures'
 import type { SessionsListResult } from '../../../src/types'
 import {
@@ -54,12 +55,29 @@ function expectState(label: string, actual: unknown, expected: unknown) {
   expect(actual, formatTimeline(recorder, label)).toEqual(expected)
 }
 
-/** Three older chats of A, so the sidebar (5 rows) shows "Show all". */
+/** Older chats of B, the oldest sessions of the sidebar list. */
+const OLDER_CHATS_OF_B = Array.from(
+  // X, Y, Z and the three of A below, plus these, outgrow the sidebar preview by one.
+  { length: SIDEBAR_SESSION_PREVIEW_LIMIT + 1 - 6 },
+  (_, index) => ({
+    agentRef: B as typeof B,
+    id: `chat-b${index + 1}`,
+    title: `Chat B${index + 1}`,
+    at: new Date(Date.UTC(2026, 9, 30 - index, 10)).toISOString(),
+  })
+)
+
+/**
+ * Three older chats of A (five in all, a full New chat preview of A), and older
+ * chats of B so the sidebar has one session more than it previews and shows
+ * "Show all".
+ */
 function addOlderChatsOfA() {
   addChats([
     { agentRef: A, id: 'chat-a3', title: 'Chat A3', at: '2026-11-10T10:00:00.000Z' },
     { agentRef: A, id: 'chat-a4', title: 'Chat A4', at: '2026-11-09T10:00:00.000Z' },
     { agentRef: A, id: 'chat-a5', title: 'Chat A5', at: '2026-11-08T10:00:00.000Z' },
+    ...OLDER_CHATS_OF_B,
   ])
 }
 
@@ -225,6 +243,7 @@ describe('All sessions tab', () => {
           `${A}/chat-a3`,
           `${A}/chat-a4`,
           `${A}/chat-a5`,
+          ...OLDER_CHATS_OF_B.map(chat => `${B}/${chat.id}`),
         ],
         filter: '',
       }
@@ -266,7 +285,7 @@ describe('All sessions tab', () => {
         navItem: 'sessions',
         tabs: tabsBefore,
         blankTabsCreated: [],
-        listShown: 6,
+        listShown: 6 + OLDER_CHATS_OF_B.length,
       }
     )
   })
@@ -571,11 +590,16 @@ describe('All sessions labels and agent filter', () => {
       { agentRef: A, id: 'a-plan', title: 'Plan', at: '2026-11-22T10:00:00.000Z' },
       { agentRef: B, id: 'b-plan', title: 'Plan', at: '2026-11-21T10:00:00.000Z' },
       { agentRef: A, id: 'chat-a3', title: 'Chat A3', at: '2026-11-10T10:00:00.000Z' },
+      ...OLDER_CHATS_OF_B,
     ])
     await bootApp()
     // The catalog comes from the real producer, which loads asynchronously:
     // wait until the sidebar lists the sessions it unlocks.
-    await waitFor(() => expect(screen.getAllByTestId('latest-session-row')).toHaveLength(5))
+    await waitFor(() =>
+      expect(screen.getAllByTestId('latest-session-row')).toHaveLength(
+        SIDEBAR_SESSION_PREVIEW_LIMIT
+      )
+    )
     await settle()
     return bridge
   }
@@ -769,7 +793,15 @@ describe('All sessions labels and agent filter', () => {
       { tab: activeTab()?.sessions, rows: tableRows() },
       {
         tab: { agentFilter: null },
-        rows: [`${A}/a-plan`, `${B}/b-plan`, `${A}/${X}`, `${A}/${Y}`, `${B}/${Z}`, `${A}/chat-a3`],
+        rows: [
+          `${A}/a-plan`,
+          `${B}/b-plan`,
+          `${A}/${X}`,
+          `${A}/${Y}`,
+          `${B}/${Z}`,
+          `${A}/chat-a3`,
+          ...OLDER_CHATS_OF_B.map(chat => `${B}/${chat.id}`),
+        ],
       }
     )
   })
@@ -796,7 +828,11 @@ describe('"View all" from New chat', () => {
     addOlderChatsOfA()
     addChats([{ agentRef: A, id: 'chat-a6', title: 'Chat A6', at: '2026-11-07T10:00:00.000Z' }])
     await bootApp()
-    await waitFor(() => expect(screen.getAllByTestId('latest-session-row')).toHaveLength(5))
+    await waitFor(() =>
+      expect(screen.getAllByTestId('latest-session-row')).toHaveLength(
+        SIDEBAR_SESSION_PREVIEW_LIMIT
+      )
+    )
     await settle()
     return bridge
   }

@@ -353,16 +353,6 @@ export function IconPanelRightClose(props: IconProps) {
   )
 }
 
-export function IconMoreHorizontal(props: IconProps) {
-  return (
-    <svg viewBox="0 0 24 24" aria-hidden="true" {...BASE_STROKE_PROPS} {...props}>
-      <circle cx="12" cy="12" r="1" fill="currentColor" stroke="none" />
-      <circle cx="19" cy="12" r="1" fill="currentColor" stroke="none" />
-      <circle cx="5" cy="12" r="1" fill="currentColor" stroke="none" />
-    </svg>
-  )
-}
-
 export function IconMoreVertical(props: IconProps) {
   return (
     <svg viewBox="0 0 24 24" aria-hidden="true" {...BASE_STROKE_PROPS} {...props}>
