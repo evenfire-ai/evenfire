@@ -60,7 +60,7 @@ jobs:
       # into the same number on both sides. In the queue this holds only while dev's ruleset
       # merges with merge commits (or squash) and requires every entry to pass: a rebase can
       # make HEAD^1 one of the pull request's own commits, and a queue that requires only its
-      # last entry to pass merges an entry whose check failed.
+      # last entry to pass can merge an entry whose check failed.
       - name: Validate service versions against the merge base (into dev)
         if: (github.event_name == 'pull_request' && github.base_ref == 'dev') || (github.event_name == 'merge_group' && github.event.merge_group.base_ref == 'refs/heads/dev')
         run: node scripts/release/validate-release-version-bumps.mjs --previous HEAD^1 --all-services
