@@ -1,5 +1,8 @@
 import { useCallback, useEffect, useState } from 'react'
-import type { UserNotificationPreferences } from '../../../../src/types'
+import type {
+  UpdateNotificationPreferencesInput,
+  UserNotificationPreferences,
+} from '../../../../src/types'
 import type { Tone } from '../../uiTypes'
 
 type UseChannelNotificationPreferencesControllerParams = {
@@ -57,10 +60,7 @@ export function useChannelNotificationPreferencesController({
   }, [refreshPreferences])
 
   const savePreferences = useCallback(
-    async (next: {
-      preferredMedium: 'telegram' | 'slack' | null
-      channelFallbackEnabled: boolean
-    }) => {
+    async (next: UpdateNotificationPreferencesInput) => {
       if (!isAuthenticated) return
       setSaving(true)
       try {

@@ -177,6 +177,18 @@ export type UserNotificationPreferences = {
   verifiedMedia: Array<'telegram' | 'slack'>
 }
 
+/**
+ * Body of `PUT /api/v1/me/notification-preferences`. `channelFallbackOptIn: true`
+ * is present only when the user turned the channel fallback on; the server
+ * refuses `channelFallbackEnabled: true` without it unless the stored value is
+ * already `true`.
+ */
+export type UpdateNotificationPreferencesInput = {
+  preferredMedium: 'telegram' | 'slack' | null
+  channelFallbackEnabled: boolean
+  channelFallbackOptIn?: true
+}
+
 export type ExternalChannelTarget = {
   id: string
   medium: string

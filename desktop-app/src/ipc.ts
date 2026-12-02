@@ -49,6 +49,7 @@ import {
   HostMessageRequest,
   HostStatusStreamEvent,
   TaskProgressStreamEvent,
+  type UpdateNotificationPreferencesInput,
   WorkflowNotificationStreamEvent,
 } from './types.js'
 
@@ -1430,13 +1431,7 @@ export function registerIpcHandlers(service: AppService, logout: () => Promise<n
   })
   ipcMain.handle(
     'notificationPreferences:update',
-    async (
-      event,
-      payload: {
-        preferredMedium: 'telegram' | 'slack' | null
-        channelFallbackEnabled: boolean
-      }
-    ) => {
+    async (event, payload: UpdateNotificationPreferencesInput) => {
       assertTrustedSender(event)
       return service.updateNotificationPreferences({
         preferredMedium: payload.preferredMedium,
