@@ -51,11 +51,13 @@
 #        was warm or cold via podUid identity (either is legal here).
 #        Gate: p95 <= COLD_RECOVERY_BUDGET_MS.
 #
-#   R4 -- prewarm then first message (pre-warm product claim). Precondition
-#        (labeled setup): full idle suspend, exactly as R2. Action: POST
-#        the NEW rpc-proxy passthrough route
+#   R4 -- wake on session open, then first message (pre-warm product
+#        claim). Precondition (labeled setup): full idle suspend, exactly as
+#        R2. Action: POST the rpc-proxy passthrough route
 #        /api/v1/rpc/hosts/{hostRef}/wake with the USER RPC bearer token
-#        (the call the Desktop App pre-warm issues on agent-view open;
+#        (the call the Desktop App issues when the user OPENS A SESSION of
+#        the host -- not at login, which no longer wakes anything -- plus its
+#        single fresh re-emission 45s later while the host has not answered;
 #        202 = wake-requested, 200 = already-active race -- both accepted;
 #        404 = the deployed rpc-proxy image predates the wake passthrough
 #        route -> hard FAIL). Wait for the prewarmed pod Ready and record
@@ -187,6 +189,17 @@ R3_WINDOW_WAIT="${R3_WINDOW_WAIT:-120}"          # bounded wait for the drained-
 RECOVERY_CYCLES="${RECOVERY_CYCLES:-3}"
 WARM_RECOVERY_BUDGET_MS="${WARM_RECOVERY_BUDGET_MS:-5000}"
 R4_WARM_INFRA_BUDGET_MS="${R4_WARM_INFRA_BUDGET_MS:-1500}" # warm-class infra ceiling for the R4 prewarm claim (warm ~100-250ms, in-band cold ~17000ms)
+# R4: seconds from the wake on session open to its single re-emission, as the
+# Desktop wake store does it. Whole seconds past the 2s control-api coalesce
+# window, or the re-emission would not re-project the annotation; checked here
+# so a bad value fails before any cycle runs.
+R4_REEMIT_AFTER_S="${R4_REEMIT_AFTER_S:-45}"
+case "$R4_REEMIT_AFTER_S" in
+  ''|*[!0-9]*) echo "R4_REEMIT_AFTER_S must be whole seconds, got '${R4_REEMIT_AFTER_S}'" >&2; exit 1 ;;
+esac
+if [ "$R4_REEMIT_AFTER_S" -le 2 ]; then
+  echo "R4_REEMIT_AFTER_S must exceed the 2s coalesce window, got ${R4_REEMIT_AFTER_S}" >&2; exit 1
+fi
 COLD_RECOVERY_BUDGET_MS="${COLD_RECOVERY_BUDGET_MS:-120000}"
 RECOVERY_ARTIFACT="${RECOVERY_ARTIFACT:-/tmp/stateless-wake-recovery-$(date +%s).json}"
 mkdir -p -- "$(dirname -- "$RECOVERY_ARTIFACT")"
@@ -475,12 +488,13 @@ post_wake() {
   WAKE_STATUS="$(echo "$resp" | tail -n1)"; WAKE_BODY="$(echo "$resp" | sed '$d')"
 }
 
-# post_prewarm: the NEW rpc-proxy wake passthrough route (user plane).
+# post_prewarm: the rpc-proxy wake passthrough route (user plane).
 # Unlike post_wake (the control-api /rpc facade, reachable only with the
 # rpc-proxy inter-service token), this POST carries ONLY the user RPC
-# bearer token -- the exact call the Desktop App pre-warm issues on
-# agent-view open. Contract: 202 {status:'wake-requested'} when a wake was
-# scheduled, 200 {status:'active'} when the host was already active. A 404
+# bearer token -- the exact call the Desktop App issues when the user
+# opens a session of the host (and its one re-emission). Contract: 202
+# {status:'wake-requested'} when a wake was scheduled, 200
+# {status:'active'} when the host was already active. A 404
 # means the deployed rpc-proxy image predates the passthrough route and is
 # a hard FAIL at the caller.
 PREWARM_STATUS=""; PREWARM_BODY=""
@@ -1046,78 +1060,84 @@ while [ "$cycle" -le "$RECOVERY_CYCLES" ]; do
 done
 
 # ====================================================================== #
-#  R4 -- prewarm then first message (pre-warm product claim)
+#  R4 -- wake on session open, then first message (pre-warm product claim)
 # ====================================================================== #
 cycle=1
 while [ "$cycle" -le "$RECOVERY_CYCLES" ]; do
-  header "R4 cycle ${cycle}/${RECOVERY_CYCLES} -- prewarm then first message"
+  header "R4 cycle ${cycle}/${RECOVERY_CYCLES} -- wake on session open, then first message"
   r4_pod=$(wait_for_ready_pod "$POD_READY_TIMEOUT") || {
     fail "R4 cycle ${cycle}: no Ready pod before suspend precondition"; pod_diagnostics; print_results; exit 1; }
   r4_uid_before="$(pod_uid "$r4_pod")"
   [ -n "$r4_uid_before" ] || { fail "R4 cycle ${cycle}: could not read podUid for ${r4_pod}"; print_results; exit 1; }
   # PRECONDITION (labeled setup): full idle suspend, exactly as R2.
   force_idle_and_suspend || { print_results; exit 1; }
-  # PREWARM: the client-side wake the Desktop App issues on agent-view
-  # open -- the NEW rpc-proxy passthrough route, USER RPC bearer only. A
-  # fresh token is minted first: the suspend window can outlive the 300s
-  # RPC token TTL.
-  mint_rpc_token || { fail "R4 cycle ${cycle}: could not mint a fresh RPC token before the prewarm"; print_results; exit 1; }
+  # WAKE ON OPEN: the client-side wake the Desktop App issues when the
+  # user opens a session of this host -- the rpc-proxy passthrough route,
+  # USER RPC bearer only. Logging in wakes nothing. A fresh token is minted
+  # first: the suspend window can outlive the 300s RPC token TTL.
+  mint_rpc_token || { fail "R4 cycle ${cycle}: could not mint a fresh RPC token before the wake"; print_results; exit 1; }
   r4_prewarm_t0="$(now_ms)"
-  # PREWARM with bounded re-emission -- mirrors the Desktop client exactly.
-  # HCC's raw watch can lose the annotation event (known limitation; the
-  # reactive path re-emits every RPC_PROXY_WAKE_RETRIGGER_MS for the same
-  # reason -- observed live: one R4 cycle got its 202 but no pod for 180s
-  # until an HCC restart's full reconcile picked the wake up). The client
-  # re-POSTs up to 2 more times ~10s apart while the answer stays 202 (HCC
-  # has not acted); a 200 'active' is HCC's acknowledgment and stops the
-  # loop. Each re-POST lands >2s past the control-api coalesce window
-  # (CONTROL_API_HOST_WAKE_COALESCE_WINDOW_MS=2000), so it bumps the
-  # generation and re-projects the annotation -> a fresh watch event.
-  # Only the FIRST emission is a counted check; re-emissions are log lines
-  # so the suite's check count stays deterministic.
+  # Bounded re-emission -- mirrors the Desktop client exactly. The
+  # renderer's wake store re-emits ONCE, fresh, 45s after the wake it
+  # recorded (WAKE_REEMIT_AFTER_MS), and only while the host is still
+  # waking: no answer from the host since the wake. HCC's raw watch can lose
+  # the annotation event (known limitation; observed live: one R4 cycle got
+  # its 202 but no pod for 180s until an HCC restart's full reconcile picked
+  # the wake up), and that single re-POST lands far past the control-api
+  # coalesce window (CONTROL_API_HOST_WAKE_COALESCE_WINDOW_MS=2000), so it
+  # bumps the generation and re-projects the annotation. This script reads
+  # no transcript, so a Ready pod stands for the Desktop's proof of life. A
+  # 200 'active' arms nothing in the client (the CR is active), so it stops
+  # here too. Only the FIRST emission is a counted check; the re-emission is
+  # a log line so the suite's check count stays deterministic.
   r4_prewarm_attempt=1
   r4_prewarm_acked=""
   r4_first_ready_file="$(mktemp "${TMPDIR:-/tmp}/r4-first-ready.XXXXXX")"
   r4_prewarm_observer_started=""
   while :; do
-    post_prewarm || { fail "R4 cycle ${cycle}: prewarm POST failed at ${RPC_BASE} (transport-level)"; pod_diagnostics; print_results; exit 1; }
+    post_prewarm || { fail "R4 cycle ${cycle}: wake POST failed at ${RPC_BASE} (transport-level)"; pod_diagnostics; print_results; exit 1; }
     case "$PREWARM_STATUS" in
       202)
         if [ "$r4_prewarm_attempt" -eq 1 ]; then
           # Observe readiness from the FIRST accepted wake POST, concurrently
-          # with the bounded re-emission loop below. The legacy
-          # prewarm_to_ready_ms remains comparable but is censored by any
-          # mandatory 10s re-emission wait; this observer is not.
+          # with the re-emission wait below. prewarm_to_ready_ms can include
+          # that wait; this observer does not.
           (
             r4_observed_pod="$(wait_for_ready_pod "$POD_READY_TIMEOUT")" && \
               printf '%s\t%s\n' "$(now_ms)" "$r4_observed_pod" > "$r4_first_ready_file"
           ) &
           r4_prewarm_observer=$!
           r4_prewarm_observer_started=1
-          ok "R4 cycle ${cycle}: prewarm accepted (HTTP 202 wake-requested)"
+          ok "R4 cycle ${cycle}: wake on session open accepted (HTTP 202 wake-requested)"
         else
-          log "R4 cycle ${cycle}: prewarm re-emission ${r4_prewarm_attempt}/3 still 202 -- HCC has not acted (possible lost watch event); annotation re-projected"
+          log "R4 cycle ${cycle}: wake re-emission at ${R4_REEMIT_AFTER_S}s still 202 -- HCC has not acted (possible lost watch event); annotation re-projected"
         fi
         ;;
       200)
         if [ "$r4_prewarm_attempt" -eq 1 ]; then
-          ok "R4 cycle ${cycle}: prewarm returned HTTP 200 (host already active -- wake race, accepted)"
+          ok "R4 cycle ${cycle}: wake on session open returned HTTP 200 (host already active -- wake race, accepted)"
+          r4_prewarm_acked=1
         else
-          log "R4 cycle ${cycle}: prewarm acknowledged by HCC (200 active on emission ${r4_prewarm_attempt}/3)"
+          log "R4 cycle ${cycle}: wake re-emission at ${R4_REEMIT_AFTER_S}s acknowledged (200 active)"
         fi
-        r4_prewarm_acked=1
         ;;
-      404) fail "R4 cycle ${cycle}: prewarm route returned 404 -- the deployed rpc-proxy image predates the wake passthrough route (POST /api/v1/rpc/hosts/{hostRef}/wake); body=${PREWARM_BODY}"
+      404) fail "R4 cycle ${cycle}: wake route returned 404 -- the deployed rpc-proxy image predates the wake passthrough route (POST /api/v1/rpc/hosts/{hostRef}/wake); body=${PREWARM_BODY}"
            pod_diagnostics; print_results; exit 1 ;;
-      *)   fail "R4 cycle ${cycle}: prewarm returned HTTP ${PREWARM_STATUS}: ${PREWARM_BODY}"
+      *)   fail "R4 cycle ${cycle}: wake returned HTTP ${PREWARM_STATUS}: ${PREWARM_BODY}"
            pod_diagnostics; print_results; exit 1 ;;
     esac
     [ -n "$r4_prewarm_acked" ] && break
-    if [ "$r4_prewarm_attempt" -ge 3 ]; then
-      log "R4 cycle ${cycle}: 3 emissions without an HCC acknowledgment -- proceeding to the pod-ready wait (the client gives up here too; its user message rides the reactive path)"
+    [ "$r4_prewarm_attempt" -ge 2 ] && break
+    # Wait for the host to answer (a Ready pod) up to the re-emission instant.
+    r4_waited_s=0
+    while [ "$r4_waited_s" -lt "$R4_REEMIT_AFTER_S" ] && [ ! -s "$r4_first_ready_file" ]; do
+      sleep 1
+      r4_waited_s=$((r4_waited_s + 1))
+    done
+    if [ -s "$r4_first_ready_file" ]; then
+      log "R4 cycle ${cycle}: host Ready after ${r4_waited_s}s -- no re-emission (the client re-emits only while still waking)"
       break
     fi
-    sleep 10
     r4_prewarm_attempt=$((r4_prewarm_attempt + 1))
   done
   if [ -n "$r4_prewarm_observer_started" ]; then
@@ -1134,7 +1154,7 @@ while [ "$cycle" -le "$RECOVERY_CYCLES" ]; do
   fi
   rm -f "$r4_first_ready_file"
   # READINESS (OVERLAP time -- models the user reading history / typing
-  # after opening the agent view; NOT the user-perceived wait): the cold
+  # after opening the session; NOT the user-perceived wait): the cold
   # infra start runs while no message is pending. prewarm_to_ready_ms is the
   # legacy censored series; prewarm_first_post_to_ready_ms is the uncensored
   # first-POST-to-Ready measurement. Both are informational, no budget.

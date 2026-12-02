@@ -23,6 +23,7 @@ import {
   ipcHostAccessRevoked,
   ipcHostWaking,
   ipcHttpError,
+  ipcWakeAnswer,
 } from '../domain/__tests__/__fixtures__/ipcErrors'
 import { uninstallMockClerum } from '../domain/__tests__/__fixtures__/mockClerum'
 
@@ -399,6 +400,207 @@ describe('C4 · wake-aware opening', () => {
     await waitFor(() =>
       expect(app.result.current.hostWakeStore.hostWakePhase(AGENT)).toBe('waking')
     )
+  })
+
+  it('S-90/A3-90: a scheduled retry runs at its time also when another proof of life left the host idle', async () => {
+    const { clerum, app } = await boot()
+    unmount = app.unmount
+    let hostUp = false
+    const wakeRequested = await ipcWakeAnswer('wake-requested')
+    clerum.rpc.wakeHost.mockImplementation(async () => wakeRequested)
+    clerum.rpc.loadSessionMessages.mockImplementation(
+      async (_hostRef: string, _agent: string, chatId: string) => {
+        if (!hostUp) throw ipcHostWaking('rpc:loadSessionMessages', AGENT)
+        return transcript(chatId, 'from the host')
+      }
+    )
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    await openChat(app, 'c1')
+    await waitFor(() =>
+      expect(app.result.current.hostWakeStore.hostWakePhase(AGENT)).toBe('waking')
+    )
+    await waitFor(() => expect(app.result.current.sessionStateByChatId.c1?.offlineMode).toBe(true))
+    await waitFor(() => expect(app.result.current.sessionStateByChatId.c1?.syncing).toBeFalsy())
+    // Another chat of the host answers before the retry is due. The store's
+    // own entry point stands in for that read: any real read of another chat
+    // here would make it the active chat and cancel this chat's retry.
+    hostUp = true
+    act(() => {
+      const store = app.result.current.hostWakeStore
+      store.noteHostAlive(AGENT, store.scopeGeneration())
+    })
+    expect(app.result.current.hostWakeStore.hostWakePhase(AGENT)).toBe('idle')
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(3_100)
+    })
+    await waitFor(() => expect(app.result.current.sessionStateByChatId.c1?.offlineMode).toBeFalsy())
+    expect(
+      app.result.current.activeMessages.some(message => message.content === 'from the host')
+    ).toBe(true)
+  })
+
+  it('S-53: Retry waits for its wake before reconciling', async () => {
+    const { clerum, app } = await boot()
+    unmount = app.unmount
+    await openChat(app, 'c1')
+    await waitFor(() => expect(app.result.current.sessionStateByChatId.c1?.syncing).toBeFalsy())
+    // The host is failed: its wake gave up.
+    clerum.rpc.wakeHost.mockImplementation(
+      async (): Promise<WakeHostResult> => ({ status: 'unavailable', ageMs: 0, reason: 'timeout' })
+    )
+    await act(async () => {
+      await new Promise(resolve => setTimeout(resolve, 5))
+      await app.result.current.hostWakeStore.requestWake(AGENT, { reason: 'availability' })
+    })
+    expect(app.result.current.hostWakeStore.hostWakePhase(AGENT)).toBe('failed')
+    // The host answers reads only once Retry's wake has reached it.
+    const wake = deferred<WakeHostResult>()
+    let woken = false
+    clerum.rpc.wakeHost.mockImplementation(() => wake.promise)
+    clerum.rpc.loadSessionMessages.mockImplementation(
+      async (_hostRef: string, _agent: string, chatId: string) => {
+        if (!woken) throw ipcHostWaking('rpc:loadSessionMessages', AGENT)
+        return transcript(chatId, 'after the wake')
+      }
+    )
+    const active = await ipcWakeAnswer('active')
+    let retry!: Promise<void>
+    act(() => {
+      retry = app.result.current.handleRetryActiveChatWake()
+    })
+    await act(async () => {
+      await new Promise(resolve => setTimeout(resolve, 20))
+    })
+    woken = true
+    await act(async () => {
+      wake.resolve(active)
+      await retry
+    })
+    await waitFor(() => expect(app.result.current.sessionStateByChatId.c1?.offlineMode).toBeFalsy())
+    expect(
+      app.result.current.activeMessages.some(message => message.content === 'after the wake')
+    ).toBe(true)
+  })
+
+  it('S-122/A3-122: Retry during a retry of the same opening joins it: one read, and the transcript', async () => {
+    const { clerum, app } = await boot()
+    unmount = app.unmount
+    const wakeRequested = await ipcWakeAnswer('wake-requested')
+    clerum.rpc.wakeHost.mockImplementation(async () => wakeRequested)
+    clerum.rpc.loadSessionMessages.mockImplementation(async () => {
+      throw ipcHostWaking('rpc:loadSessionMessages', AGENT)
+    })
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    await openChat(app, 'c1')
+    await waitFor(() => expect(app.result.current.sessionStateByChatId.c1?.offlineMode).toBe(true))
+    await waitFor(() => expect(app.result.current.sessionStateByChatId.c1?.syncing).toBeFalsy())
+    // The opening's scheduled retry starts its read; the host answers it later.
+    const read = deferred<SessionMessagesResult>()
+    clerum.rpc.loadSessionMessages.mockImplementation(() => read.promise)
+    const readsBeforeTimer = clerum.rpc.loadSessionMessages.mock.calls.length
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(3_100)
+    })
+    await waitFor(() =>
+      expect(clerum.rpc.loadSessionMessages.mock.calls.length).toBe(readsBeforeTimer + 1)
+    )
+    const readsBeforeRetry = readsBeforeTimer + 1
+    let retry!: Promise<void>
+    act(() => {
+      retry = app.result.current.handleRetryActiveChatWake()
+    })
+    await act(async () => {
+      await new Promise(resolve => setTimeout(resolve, 20))
+      read.resolve(transcript('c1', 'from the host'))
+      await retry
+    })
+    await waitFor(() => expect(app.result.current.sessionStateByChatId.c1?.offlineMode).toBeFalsy())
+    expect(
+      app.result.current.activeMessages.some(message => message.content === 'from the host')
+    ).toBe(true)
+    expect(clerum.rpc.loadSessionMessages.mock.calls.length).toBe(readsBeforeRetry)
+  })
+
+  it('S-137 variant/A3-151: a click joined to a background run that settles gives its own opening the wake back', async () => {
+    const handle = installAppControllerClerum({ agentNames: [AGENT, OTHER] })
+    const { clerum } = handle
+    let onResume: (() => void) | null = null
+    ;(window.clerum as unknown as { system: unknown }).system = {
+      ...((window.clerum as unknown as { system?: object }).system ?? {}),
+      onResume: (callback: () => void) => {
+        onResume = callback
+        return () => undefined
+      },
+    }
+    clerum.chat.getIndex.mockImplementation(async (agentRef: string) =>
+      agentRef === AGENT ? localIndex([{ id: 'c1', title: 'one' }]) : localIndex([])
+    )
+    clerum.rpc.listSessions.mockResolvedValue(serverSessions([]))
+    // An always-on answer keeps the host idle, so each availability error
+    // reaches the idle branch, which spends the opening's one wake.
+    const alwaysOn = await ipcWakeAnswer('not-stateless')
+    clerum.rpc.wakeHost.mockImplementation(async () => alwaysOn)
+    let hostUp = false
+    clerum.rpc.loadSessionMessages.mockImplementation(
+      async (_hostRef: string, _agent: string, chatId: string) => {
+        if (!hostUp) throw ipcHostWaking('rpc:loadSessionMessages', AGENT)
+        return transcript(chatId, 'from the host')
+      }
+    )
+    const app = renderAppController()
+    unmount = app.unmount
+    await waitFor(() => expect(app.result.current.initialExperienceLoading).toBe(false))
+    await openChat(app, 'c1')
+    await waitFor(() => expect(app.result.current.sessionStateByChatId.c1?.offlineMode).toBe(true))
+    await waitFor(() => expect(freshWakes(clerum.rpc.wakeHost)).toBe(1))
+    expect(onResume).not.toBeNull()
+    // The resume run (not wake-aware) starts first and its read is in flight;
+    // a click on the open chat joins it, and the run settles the host's answer.
+    const resumeRead = deferred<SessionMessagesResult>()
+    clerum.rpc.loadSessionMessages.mockImplementationOnce(() => resumeRead.promise)
+    const readsBefore = clerum.rpc.loadSessionMessages.mock.calls.length
+    act(() => {
+      onResume!()
+    })
+    await waitFor(() =>
+      expect(clerum.rpc.loadSessionMessages.mock.calls.length).toBe(readsBefore + 1)
+    )
+    act(() => {
+      app.result.current.handleSelectChatAgent(AGENT, { chatId: 'c1' })
+    })
+    await act(async () => {
+      await new Promise(resolve => setTimeout(resolve, 20))
+    })
+    // Joined: the click issued no read of its own.
+    expect(clerum.rpc.loadSessionMessages.mock.calls.length).toBe(readsBefore + 1)
+    hostUp = true
+    await act(async () => {
+      resumeRead.resolve(transcript('c1', 'from the host'))
+    })
+    await waitFor(() => expect(app.result.current.sessionStateByChatId.c1?.offlineMode).toBeFalsy())
+    await waitFor(() => expect(app.result.current.sessionStateByChatId.c1?.syncing).toBeFalsy())
+    // The resume run persists the answer after the view settles; let that
+    // write end so the next click starts a run of its own.
+    await waitFor(() => expect(clerum.chat.replaceMessages).toHaveBeenCalled())
+    await act(async () => {
+      await Promise.allSettled(
+        clerum.chat.replaceMessages.mock.results.map(result => result.value as Promise<unknown>)
+      )
+    })
+    // Hours later the host sleeps: the next click may ask one availability wake.
+    hostUp = false
+    const readsBeforeSecondClick = clerum.rpc.loadSessionMessages.mock.calls.length
+    act(() => {
+      app.result.current.handleSelectChatAgent(AGENT, { chatId: 'c1' })
+    })
+    await waitFor(() =>
+      expect(clerum.rpc.loadSessionMessages.mock.calls.length).toBe(readsBeforeSecondClick + 1)
+    )
+    await waitFor(() => expect(freshWakes(clerum.rpc.wakeHost)).toBe(2))
+    await act(async () => {
+      await new Promise(resolve => setTimeout(resolve, 50))
+    })
+    expect(freshWakes(clerum.rpc.wakeHost)).toBe(2)
   })
 
   // Regression only: the store's own hold guard already drops the wake, so this

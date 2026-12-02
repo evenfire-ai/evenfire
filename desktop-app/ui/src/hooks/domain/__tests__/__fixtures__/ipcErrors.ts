@@ -1,5 +1,6 @@
 import { ApiError } from '../../../../../../src/httpClient'
 import { RpcProxyClient } from '../../../../../../src/rpcProxyClient'
+import type { WakeHostResult } from '../../../../../../src/types'
 import {
   HOST_ACCESS_DENIED_CODE,
   HOST_ACCESS_REVOKED_CODE,
@@ -187,4 +188,37 @@ export function ipcHostWaking(
     channel,
     new Error(`host_waking: agent host "${hostRef}" is waking up — retry shortly`)
   )
+}
+
+/**
+ * rpc-proxy's wake-route bodies, copied from its handler (`routes/rpc.ts`, the
+ * wake passthrough) the same way the main-process wake tests do; the client
+ * parses them with the REAL `RpcProxyClient.wakeHost`.
+ */
+const WAKE_ROUTE_REPLIES = {
+  active: { status: 200, body: { status: 'active' } },
+  'wake-requested': { status: 202, body: { status: 'wake-requested' } },
+  'not-stateless': { status: 409, body: { status: 'not-stateless' } },
+} as const
+
+/**
+ * A resolved `rpc:wakeHost` answer as the renderer receives it: the REAL
+ * `RpcProxyClient.wakeHost` parses rpc-proxy's body, and main adds the age of
+ * the request (`AppService.settleWakeOutcome` spreads the client's answer and
+ * appends `ageMs`; `AppService` itself cannot load outside Electron main).
+ * `unavailable` is main's own projection of a failure and is not built here.
+ */
+export async function ipcWakeAnswer(
+  status: keyof typeof WAKE_ROUTE_REPLIES,
+  ageMs = 0
+): Promise<WakeHostResult> {
+  const reply = WAKE_ROUTE_REPLIES[status]
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = (async () => jsonResponse(reply.status, 'OK', reply.body)) as typeof fetch
+  try {
+    const answer = await new RpcProxyClient().wakeHost(RPC_TOKEN, 'agent-x')
+    return { ...answer, ageMs } as WakeHostResult
+  } finally {
+    globalThis.fetch = originalFetch
+  }
 }
