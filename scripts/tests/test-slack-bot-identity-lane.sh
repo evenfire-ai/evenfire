@@ -3,14 +3,13 @@
 # PATH, with a kubectl stub first on PATH, so no case can reach a cluster:
 #   - argument, environment and dry-run paths, with a stub that records each
 #     call and exits 99;
-#   - the exit trap's restore (cleanup) and the bounds of the settle wait and
-#     of the log wait, with the stateful stub
-#     scripts/tests/fixtures/slack-lane-kubectl-stub.pl, which plays the profile
-#     in a state file and answers signals as the probed kubectl does
-#     (scripts/tests/fixtures/kubectl-signal-probe.txt). The log wait case
-#     (S42) replays results and a channel-reader log that the lane's own
-#     producers build once per run.
-# Also checks the Makefile target and the image the fake provider reuses.
+#   - the exit trap's restore (cleanup) and the settle wait's bound, with the
+#     stateful stub scripts/tests/fixtures/slack-lane-kubectl-stub.pl, which
+#     plays the profile in a state file and answers signals as the probed
+#     kubectl does (scripts/tests/fixtures/kubectl-signal-probe.txt). The
+#     waits' own edges are checked in scripts/tests/test-bounded-wait.sh.
+# Also checks the Makefile target, the lane's bounded_wait call lines and the
+# image the fake provider reuses.
 # The signal cases of cleanup are in slack-bot-identity-lane.test.mjs.
 set -euo pipefail
 
@@ -29,9 +28,9 @@ pass() { passed=$((passed + 1)); echo "PASS: $*"; }
 fail() { failed=$((failed + 1)); echo "FAIL: $*" >&2; }
 
 # SLACK_LANE_TEST_CASES, when set, limits the stub cases to the named ones
-# (S20a S20 S21 S23 S38 S39a S39b S39c S39d S40 S41 S42); the other checks always
-# run. An unknown name is refused, so a mistyped selection cannot pass with no case.
-known_cases=' S20a S20 S21 S23 S38 S39a S39b S39c S39d S40 S41 S42 '
+# (S20a S20 S21 S23 S38 S39a S39b S39c S39d S40 S41); the other checks always run.
+# An unknown name is refused, so a mistyped selection cannot pass with no case.
+known_cases=' S20a S20 S21 S23 S38 S39a S39b S39c S39d S40 S41 '
 for selected in ${SLACK_LANE_TEST_CASES:-}; do
   case "$known_cases" in
     *" $selected "*) ;;
@@ -64,50 +63,6 @@ STUB
 chmod +x "$WORK/bin/kubectl"
 cp "$STUB_SRC" "$WORK/sbin/kubectl"
 chmod +x "$WORK/sbin/kubectl"
-
-# The stub's mode C files for S42, built once by the lane's own producers:
-# replay.json is `server.cjs replay` output over the apps config that
-# lane-objects.cjs writes, with a reader stand-in that answers each delivery as
-# the fixture expects (as headRun in slack-bot-identity-lane.test.mjs does);
-# channel-reader.log has one `Provider Event:` line (channel-reader/src/main.ts)
-# per expected hand-off except the last, so the lane's log wait never sees every
-# line and runs to its bound. Built only when S42 is selected.
-if want_case S42; then
-  reader_service="$(awk -F= '$1 == "READER_SERVICE" { print $2; exit }' "$LANE")"
-  reader_ns="$(awk -F= '$1 == "CHANNELS_NS" { print $2; exit }' "$LANE")"
-  reader_port="$(awk -F= '$1 == "READER_PORT" { print $2; exit }' "$LANE")"
-  reader_origin="http://${reader_service}.${reader_ns}.svc.cluster.local:${reader_port}"
-  mkdir "$WORK/mode-c"
-  build_rc=0
-  node -e '
-(async () => {
-  const fs = require("node:fs")
-  const path = require("node:path")
-  const [laneDir, outDir, readerOrigin] = process.argv.slice(1)
-  const fixture = JSON.parse(fs.readFileSync(path.join(laneDir, "envelopes.json"), "utf8"))
-  const { buildLaneObjects } = require(path.join(laneDir, "lane-objects.cjs"))
-  const server = require(path.join(laneDir, "server.cjs"))
-  const list = buildLaneObjects(fixture, { namespace: "channels", hostRef: "chatllm", readerOrigin })
-  const secret = list.items.find(item => item.kind === "Secret" && item.metadata.name === "fake-slack-provider-apps")
-  const apps = server.validateAppsConfig(JSON.parse(secret.stringData["apps.json"]))
-  const answers = { handoff: { ok: true }, ignored: { ok: true, ignored: true } }
-  const expects = fixture.scenarios.flatMap(scenario => scenario.deliveries.map(delivery => delivery.expect))
-  let i = 0
-  const post = async () => ({ status: 200, body: answers[expects[i++]] })
-  const results = await server.replay(fixture, apps, Math.floor(Date.now() / 1000), post)
-  const lines = results.deliveries
-    .filter(delivery => delivery.expect === "handoff")
-    .slice(0, -1)
-    .map(delivery => `[Main]   Provider Event: ${delivery.providerEventId}\n`)
-  fs.writeFileSync(path.join(outDir, "replay.json"), `${JSON.stringify(results)}\n`)
-  fs.writeFileSync(path.join(outDir, "channel-reader.log"), lines.join(""))
-})().catch(err => { console.error(err); process.exit(1) })
-' "$ROOT/scripts/e2e/fake-slack-provider" "$WORK/mode-c" "$reader_origin" || build_rc=$?
-  if [ "$build_rc" -ne 0 ] || [ ! -s "$WORK/mode-c/replay.json" ] || [ ! -s "$WORK/mode-c/channel-reader.log" ]; then
-    echo "FAIL: the mode C files for S42 were not built (node exit $build_rc)" >&2
-    exit 1
-  fi
-fi
 
 shells='/bin/bash'
 path_bash="$(command -v bash)"
@@ -307,8 +262,8 @@ ROWS
 done
 
 # ---------------------------------------------------------------------------
-# Cleanup cases with the stateful stub (S20, S21, S23, S38, S39, S40), the
-# settle wait's bound (S41) and the log wait's bound (S42).
+# Cleanup cases with the stateful stub (S20, S21, S23, S38, S39, S40), and the
+# settle wait's bound (S41).
 # ---------------------------------------------------------------------------
 ROOT_ENV=WORKFLOW_APPROVAL_SLACK_API_ROOT
 L_ROOT_READ="-n control-plane get deployment control-api -o jsonpath={.spec.template.spec.containers[?(@.name==\"control-api\")].env[?(@.name==\"$ROOT_ENV\")].value}"
@@ -331,9 +286,6 @@ STILL_CARRIES="cleanup: channel-reader-chatllm still carries the lane's credenti
 EMPTY_STATE='{"env":"","objects":{},"revision":"rev-before","counters":{}}'
 # The bound of the lane's settle wait, a literal in the lane's source.
 HANDOFF_READY="$(awk -F= '$1 == "HANDOFF_READY_SECONDS" { print $2; exit }' "$LANE")"
-# The bound of the lane's log wait and its settle sleep, literals in the lane's source.
-LOG_WAIT="$(awk -F= '$1 == "LOG_WAIT_SECONDS" { print $2; exit }' "$LANE")"
-LOG_SETTLE="$(awk -F= '$1 == "LOG_SETTLE_SECONDS" { print $2; exit }' "$LANE")"
 
 # stub_case <shell> <name> <mode> <state json> [action lines...]
 # Runs the lane once against the stateful stub. Sets CASE (its directory),
@@ -344,7 +296,6 @@ stub_case() {
   CASE="$WORK/cases/$(printf '%s' "$shell" | tr / _)-$name"
   mkdir "$CASE" "$CASE/stub" "$CASE/evidence"
   printf '%s\n' "$state" >"$CASE/stub/state.json"
-  if [ "$mode" = C ]; then cp "$WORK/mode-c/replay.json" "$WORK/mode-c/channel-reader.log" "$CASE/stub/"; fi
   : >"$CASE/stub/actions"
   for action in "$@"; do
     printf '%s\n' "$action" >>"$CASE/stub/actions"
@@ -403,10 +354,6 @@ secs_at_least() { [ "$CASE_SECS" -ge "$1" ]; }
 # count_is <n> <file> <exact line>
 count_is() { [ "$(grep -Fxc -- "$3" "$2" || true)" -eq "$1" ]; }
 count_at_least() { [ "$(grep -Fxc -- "$3" "$2" || true)" -ge "$1" ]; }
-# prefix_count_is / prefix_count_at_least <n> <file> <prefix>: lines that start with the prefix.
-prefix_count() { P="$2" awk 'index($0, ENVIRON["P"]) == 1 { n++ } END { print n + 0 }' "$1"; }
-prefix_count_is() { [ "$(prefix_count "$2" "$3")" -eq "$1" ]; }
-prefix_count_at_least() { [ "$(prefix_count "$2" "$3")" -ge "$1" ]; }
 # last_line_no <exact line>: the stub log line number of its last occurrence (0: none).
 last_line_no() { L="$1" awk '$0 == ENVIRON["L"] { n = NR } END { print n + 0 }' "$CALLS"; }
 # before <exact line a> <exact line b>: the last a comes before the last b, both present.
@@ -614,30 +561,6 @@ for shell in $shells; do
     check 'S41 the state keeps the revision found before the run' state_is revision '"rev-before"'
     check 'S41 witness: the settle loop read the revision more than once' count_at_least 3 "$CALLS" "done $L_REV_READ"
     check 'S41 witness: cleanup ran' has "$CLEANUP_LOG" "$RESTORING"
-    case_end
-  fi
-
-  # S42: mode C, the replay succeeds and the replay window's log stays one
-  # Provider Event short, so the log wait runs to its bound, settles and reads
-  # again; the verdict is red and cleanup restores the profile (revision read
-  # occurrence 5 as in S39a). A bounded wait reads the window at most 21 times;
-  # the 30th read fails, so a wait without its bound ends the lane instead of
-  # hanging the suite.
-  if want_case S42; then
-    stub_case "$shell" S42 C "$EMPTY_STATE" "revision=rev-after 5 $REV_READ_SUB" \
-      'fail=97 30 logs channel-reader-pod --since-time'
-    check 'S42 exit 1' exit_is 1
-    check 'S42 red scenario' has "$CASE/out.txt" 'SCENARIO FAIL'
-    check 'S42 LANE_EXIT=1' has "$CASE/out.txt" 'LANE_EXIT=1'
-    check 'S42 no log read failed' lacks "$CASE/out.txt" 'cannot read channel-reader-chatllm logs'
-    check "S42 the run lasted at least $((LOG_WAIT + LOG_SETTLE))s" secs_at_least $((LOG_WAIT + LOG_SETTLE))
-    check "S42 the run ended within $((LOG_WAIT + LOG_SETTLE + 40))s" secs_below $((LOG_WAIT + LOG_SETTLE + 40))
-    check 'S42 RESTORED' restored yes
-    check 'S42 no FAIL line' lacks "$CLEANUP_LOG" "$FAIL_LINE"
-    check 'S42 witness: the log wait read the window at least 10 times' \
-      prefix_count_at_least 10 "$CALLS" 'done -n channels logs channel-reader-pod --since-time='
-    check 'S42 witness: the replay is done once' \
-      prefix_count_is 1 "$CALLS" 'done -n channels exec fake-slack-provider-pod -c server -- node /app/server.cjs replay '
     case_end
   fi
 done

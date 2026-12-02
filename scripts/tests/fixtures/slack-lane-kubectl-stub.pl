@@ -5,8 +5,7 @@
 # tests copy it to <work>/bin/kubectl, first on PATH, so no case can reach a
 # cluster.
 #
-# It plays the profile far enough for the lane's setup to finish (in mode C,
-# also its replay and its log wait), keeps the
+# It plays the profile far enough for the lane's setup to finish, keeps the
 # cluster state in a JSON file, and answers each signal the way the probed
 # kubectl does (kubectl-signal-probe.txt). Every call appends `start <args>` to
 # the call log at entry and `done <args>` at a normal end; a state change is
@@ -16,20 +15,12 @@
 # Environment (all required):
 #   SLACK_LANE_STUB_DIR    directory holding `state.json` (written by the test
 #                          before the run), `actions` (may be empty), `calls.log`
-#                          and the marker files; in mode C also `replay.json`
-#                          and `channel-reader.log` (written by the test)
+#                          and the marker files
 #   SLACK_LANE_STUB_TABLE  the probe table
 #   SLACK_LANE_STUB_MODE   A: `rollout status deployment/fake-slack-provider`
 #                          fails, so cleanup runs with every run flag true and
 #                          no lane revision. B: setup completes and the replay
 #                          fails, so cleanup runs with the lane revision set.
-#                          C: setup completes as in B, the replay prints
-#                          `replay.json`, and the replay window's
-#                          channel-reader logs print `channel-reader.log`,
-#                          one Provider Event short, so the lane's log wait
-#                          runs to its bound; the fake provider's and the
-#                          reader's logs print nothing. A missing file ends
-#                          the call with exit 98. A and B never open them.
 #   SLACK_LANE_STUB_IMAGE  the image `get pods -A` reports as running
 #
 # `actions` has one line per action: `<action> <occurrence> <command substring>`.
@@ -56,8 +47,7 @@ my $dir = $ENV{SLACK_LANE_STUB_DIR} // fatal('SLACK_LANE_STUB_DIR is not set');
 my $table = $ENV{SLACK_LANE_STUB_TABLE} // fatal('SLACK_LANE_STUB_TABLE is not set');
 my $mode = $ENV{SLACK_LANE_STUB_MODE} // fatal('SLACK_LANE_STUB_MODE is not set');
 my $image = $ENV{SLACK_LANE_STUB_IMAGE} // fatal('SLACK_LANE_STUB_IMAGE is not set');
-fatal("SLACK_LANE_STUB_MODE must be A, B or C, not '$mode'")
-  unless $mode eq 'A' || $mode eq 'B' || $mode eq 'C';
+fatal("SLACK_LANE_STUB_MODE must be A or B, not '$mode'") unless $mode eq 'A' || $mode eq 'B';
 
 my @argv = @ARGV;
 if (@argv >= 2 && $argv[0] eq '--context') {
@@ -134,17 +124,6 @@ sub read_state {
   my $text = <$fh>;
   close $fh;
   return JSON::PP->new->decode($text);
-}
-
-# Mode C only: the text of a file the test wrote in the stub directory.
-sub read_fixture {
-  my ($path) = @_;
-  open my $fh, '<', $path or fatal("cannot read $path: $!");
-  local $/;
-  # Slurping an empty file gives ''; undef means the read itself failed.
-  my $text = <$fh> // fatal("cannot read $path: $!");
-  close $fh;
-  return $text;
 }
 
 sub write_state {
@@ -299,19 +278,8 @@ if ($line =~ /^-n control-plane get deployment control-api -o jsonpath=\S*$root_
 } elsif ($line eq '-n channels get pod channel-reader-pod -o jsonpath={.status.containerStatuses[0].restartCount}') {
   $out = '0';
 } elsif ($line =~ m{^-n channels exec fake-slack-provider-pod -c server -- node /app/server\.cjs replay \d+$}) {
-  if ($mode eq 'C') {
-    $out = read_fixture("$dir/replay.json");
-  } else {
-    $status = 1;
-    $err = "error: the stub's replay fails in mode B\n";
-  }
-} elsif ($mode eq 'C' && $line =~ /^-n channels logs channel-reader-pod --since-time=\S+$/) {
-  $out = read_fixture("$dir/channel-reader.log");
-} elsif ($mode eq 'C' && $line eq '-n channels logs fake-slack-provider-pod -c server') {
-  # The fake provider's log of the run: empty.
-} elsif ($mode eq 'C'
-  && $line =~ m{^-n channels logs -l app\.kubernetes\.io/name=workflow-approval-request-reader --tail=-1 --since-time=\S+$}) {
-  # The reader's log of the replay window: empty.
+  $status = 1;
+  $err = "error: the stub's replay fails in mode B\n";
 } elsif ($line =~ /^-n channels delete (communicationchannel) (\S+) --ignore-not-found --timeout=20s$/
   || $line =~ /^-n channels delete (secret|configmap) (\S+) --ignore-not-found$/) {
   delete $state->{objects}{"$1/$2"};
