@@ -3,26 +3,13 @@
 # expired entry fails the scan again. Remove entries once fixed. See
 # docs/testing/dependency-scanning.md.
 vulnerabilities:
-  - id: CVE-2026-102276
-    # brace-expansion@5.0.9
-    paths:
-      - "usr/local/lib/node_modules/npm/node_modules/brace-expansion/package.json"
-    expired_at: 2027-02-28
-    statement: "npm CLI finding recorded against the Node 24.22.1 Alpine base image; at runtime npm only launches next start and makes no registry requests. Re-evaluate against the rebuilt image. https://github.com/evenfire-ai/evenfire/issues/1431"
-  - id: CVE-2026-102278
-    # brace-expansion@5.0.9
-    paths:
-      - "usr/local/lib/node_modules/npm/node_modules/brace-expansion/package.json"
-    expired_at: 2027-02-28
-    statement: "npm CLI finding recorded against the Node 24.22.1 Alpine base image; at runtime npm only launches next start and makes no registry requests. Re-evaluate against the rebuilt image. https://github.com/evenfire-ai/evenfire/issues/1431"
   - id: CVE-2026-109383
-    # undici@6.28.0, undici@7.29.0, undici@7.29.1
+    # undici@7.29.0, undici@7.29.1
     paths:
       - "app/control-ui/node_modules/undici/package.json"
       - "app/profile-ui/node_modules/undici/package.json"
-      - "usr/local/lib/node_modules/npm/node_modules/undici/package.json"
     expired_at: 2027-02-28
-    statement: "npm CLI finding recorded against the Node 24.22.1 Alpine base image; at runtime npm only launches next start and makes no registry requests. Re-evaluate against the rebuilt image. https://github.com/evenfire-ai/evenfire/issues/1431 devDependency (jsdom) copied into the runtime image with the full npm ci tree; not loaded by next start. Clears by pruning dev dependencies from the runtime stage. https://github.com/evenfire-ai/evenfire/issues/1431"
+    statement: "devDependency (jsdom) copied into the runtime image with the full npm ci tree; not loaded by next start. Clears by pruning dev dependencies from the runtime stage. https://github.com/evenfire-ai/evenfire/issues/1431"
   - id: CVE-2026-109829
     # undici@7.29.0, undici@7.29.1
     paths:
@@ -31,21 +18,19 @@ vulnerabilities:
     expired_at: 2027-02-28
     statement: "devDependency (jsdom) copied into the runtime image with the full npm ci tree; not loaded by next start. Clears by pruning dev dependencies from the runtime stage. https://github.com/evenfire-ai/evenfire/issues/1431"
   - id: CVE-2026-109869
-    # undici@6.28.0, undici@7.29.0, undici@7.29.1
+    # undici@7.29.0, undici@7.29.1
     paths:
       - "app/control-ui/node_modules/undici/package.json"
       - "app/profile-ui/node_modules/undici/package.json"
-      - "usr/local/lib/node_modules/npm/node_modules/undici/package.json"
     expired_at: 2027-02-28
-    statement: "npm CLI finding recorded against the Node 24.22.1 Alpine base image; at runtime npm only launches next start and makes no registry requests. Re-evaluate against the rebuilt image. https://github.com/evenfire-ai/evenfire/issues/1431 devDependency (jsdom) copied into the runtime image with the full npm ci tree; not loaded by next start. Clears by pruning dev dependencies from the runtime stage. https://github.com/evenfire-ai/evenfire/issues/1431"
+    statement: "devDependency (jsdom) copied into the runtime image with the full npm ci tree; not loaded by next start. Clears by pruning dev dependencies from the runtime stage. https://github.com/evenfire-ai/evenfire/issues/1431"
   - id: CVE-2026-112366
-    # picomatch@4.0.4, picomatch@4.0.7
+    # picomatch@4.0.7
     paths:
       - "app/control-ui/node_modules/picomatch/package.json"
       - "app/profile-ui/node_modules/picomatch/package.json"
-      - "usr/local/lib/node_modules/npm/node_modules/tinyglobby/node_modules/picomatch/package.json"
     expired_at: 2027-02-28
-    statement: "npm CLI finding recorded against the Node 24.22.1 Alpine base image; at runtime npm only launches next start and makes no registry requests. Re-evaluate against the rebuilt image. https://github.com/evenfire-ai/evenfire/issues/1431 devDependency (vitest, vite) copied into the runtime image with the full npm ci tree; not loaded by next start. Clears by pruning dev dependencies from the runtime stage. https://github.com/evenfire-ai/evenfire/issues/1431"
+    statement: "devDependency (vitest, vite) copied into the runtime image with the full npm ci tree; not loaded by next start. Clears by pruning dev dependencies from the runtime stage. https://github.com/evenfire-ai/evenfire/issues/1431"
   - id: CVE-2026-112942
     # vite@8.3.0
     paths:
@@ -53,19 +38,12 @@ vulnerabilities:
       - "app/profile-ui/node_modules/vite/package.json"
     expired_at: 2027-02-28
     statement: "devDependency (vitest) copied into the runtime image with the full npm ci tree; not loaded by next start. Clears by pruning dev dependencies from the runtime stage. https://github.com/evenfire-ai/evenfire/issues/1431"
-  - id: CVE-2026-140252
-    # tar@7.5.22
-    paths:
-      - "usr/local/lib/node_modules/npm/node_modules/tar/package.json"
-    expired_at: 2027-02-28
-    statement: "npm CLI finding recorded against the Node 24.22.3 Alpine base image, whose npm bundles tar 7.5.22; the fix is tar 8.0.0. At runtime npm at most launches next start: it makes no registry requests and unpacks no archives. Re-evaluate against the rebuilt image. https://github.com/evenfire-ai/evenfire/issues/1431"
   - id: CVE-2026-19534
-    # undici@6.28.0, undici@7.29.0
+    # undici@7.29.0
     paths:
       - "app/profile-ui/node_modules/undici/package.json"
-      - "usr/local/lib/node_modules/npm/node_modules/undici/package.json"
     expired_at: 2027-02-28
-    statement: "npm CLI finding recorded against the Node 24.22.1 Alpine base image; at runtime npm only launches next start and makes no registry requests. Re-evaluate against the rebuilt image. https://github.com/evenfire-ai/evenfire/issues/1431 devDependency (jsdom) copied into the runtime image with the full npm ci tree; not loaded by next start. Clears by pruning dev dependencies from the runtime stage. https://github.com/evenfire-ai/evenfire/issues/1431"
+    statement: "devDependency (jsdom) copied into the runtime image with the full npm ci tree; not loaded by next start. Clears by pruning dev dependencies from the runtime stage. https://github.com/evenfire-ai/evenfire/issues/1431"
   - id: CVE-2026-84961
     # undici@7.29.0
     paths:
@@ -73,10 +51,9 @@ vulnerabilities:
     expired_at: 2027-02-28
     statement: "devDependency (jsdom) copied into the runtime image with the full npm ci tree; not loaded by next start. Clears by pruning dev dependencies from the runtime stage. https://github.com/evenfire-ai/evenfire/issues/1431"
   - id: CVE-2026-87018
-    # undici@6.28.0, undici@7.29.0, undici@7.29.1
+    # undici@7.29.0, undici@7.29.1
     paths:
       - "app/control-ui/node_modules/undici/package.json"
       - "app/profile-ui/node_modules/undici/package.json"
-      - "usr/local/lib/node_modules/npm/node_modules/undici/package.json"
     expired_at: 2027-02-28
-    statement: "npm CLI finding recorded against the Node 24.22.1 Alpine base image; at runtime npm only launches next start and makes no registry requests. Re-evaluate against the rebuilt image. https://github.com/evenfire-ai/evenfire/issues/1431 devDependency (jsdom) copied into the runtime image with the full npm ci tree; not loaded by next start. Clears by pruning dev dependencies from the runtime stage. https://github.com/evenfire-ai/evenfire/issues/1431"
+    statement: "devDependency (jsdom) copied into the runtime image with the full npm ci tree; not loaded by next start. Clears by pruning dev dependencies from the runtime stage. https://github.com/evenfire-ai/evenfire/issues/1431"
