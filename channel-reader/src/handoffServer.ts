@@ -1,3 +1,4 @@
+import { timingSafeEqual } from 'node:crypto'
 import http from 'node:http'
 import type {
   ChannelAttachmentIngestError,
@@ -153,6 +154,12 @@ function bearerToken(req: http.IncomingMessage): string {
   return match?.[1]?.trim() || ''
 }
 
+function safeEqual(a: string, b: string): boolean {
+  const aBuf = Buffer.from(a)
+  const bBuf = Buffer.from(b)
+  return aBuf.length === bBuf.length && timingSafeEqual(aBuf, bBuf)
+}
+
 export function createChannelReaderHandoffServer(
   handler: SlackHandoffHandler,
   token: string
@@ -171,7 +178,7 @@ export function createChannelReaderHandoffServer(
         return
       }
 
-      if (!token || bearerToken(req) !== token) {
+      if (!token || !safeEqual(bearerToken(req), token)) {
         writeJson(res, 401, { error: 'unauthorized' })
         return
       }
