@@ -1193,14 +1193,7 @@ export class ChannelReader {
     const providerTarget = handoff.providerTarget
     const { descriptors: attachments, errors: invalidDescriptorErrors } =
       partitionHandoffAttachments(handoff.attachments, 'slack')
-    const handoffErrors = [
-      ...(Array.isArray(handoff.attachmentIngestErrors)
-        ? handoff.attachmentIngestErrors
-        : Array.isArray(handoff.rawData?.attachmentIngestErrors)
-          ? (handoff.rawData?.attachmentIngestErrors as ChannelAttachmentIngestError[])
-          : []),
-      ...invalidDescriptorErrors,
-    ]
+    const handoffErrors = invalidDescriptorErrors
     const slackEventKind: 'event_callback' | 'block_actions' =
       handoff.slackEventKind ??
       (parseToolApprovalAction(handoff.content || '') || handoff.workflowRunId
@@ -1269,11 +1262,7 @@ export class ChannelReader {
     const { descriptors: attachments, errors: invalidDescriptorErrors } =
       partitionHandoffAttachments(handoff.attachments, 'teams')
     const handoffErrors = [
-      ...(Array.isArray(handoff.attachmentIngestErrors)
-        ? handoff.attachmentIngestErrors
-        : Array.isArray(handoff.rawData?.attachmentIngestErrors)
-          ? (handoff.rawData?.attachmentIngestErrors as ChannelAttachmentIngestError[])
-          : []),
+      ...(Array.isArray(handoff.attachmentIngestErrors) ? handoff.attachmentIngestErrors : []),
       ...invalidDescriptorErrors,
     ]
     const hasContentOrAttachments =

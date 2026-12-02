@@ -21,7 +21,6 @@ export type SlackMessageHandoff = {
   responseThreadTs?: string | null
   slackEventKind?: 'event_callback' | 'block_actions'
   attachments?: ProviderAttachmentDescriptorV1[]
-  attachmentIngestErrors?: ChannelAttachmentIngestError[]
   providerTarget: ProviderTargetIdentity
   rawData?: Record<string, unknown>
 }
