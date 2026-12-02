@@ -21,9 +21,13 @@ RUN npm run build \
   && npm prune --omit=dev --ignore-scripts
 
 FROM node:24.22.3-alpine
-# Alpine's minimum OpenSSL fix for CVE-2026-124709.
-# Remove this upgrade once the runtime base ships both OpenSSL packages at 3.5.9-r2 or newer.
-RUN apk add --no-cache 'libcrypto3>=3.5.9-r2' 'libssl3>=3.5.9-r2'
+# Alpine's minimum fixes for CVE-2026-124709 (OpenSSL) and CVE-2026-140044 (BusyBox).
+# Remove each upgrade once the runtime base ships those packages at these versions or newer.
+RUN apk add --no-cache 'libcrypto3>=3.5.9-r2' 'libssl3>=3.5.9-r2' \
+  'busybox>=1.37.0-r32' 'busybox-binsh>=1.37.0-r32' 'ssl_client>=1.37.0-r32'
+# The app starts with node (CMD below), so the runtime image drops the npm CLI
+# the base image bundles, together with npm's own dependencies (tar, undici, ...).
+RUN rm -rf /usr/local/lib/node_modules/npm /usr/local/bin/npm /usr/local/bin/npx
 RUN addgroup -S app && adduser -S app -G app
 WORKDIR /app/profile-ui
 
