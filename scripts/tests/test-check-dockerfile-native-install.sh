@@ -1,0 +1,150 @@
+#!/usr/bin/env bash
+# Contract for scripts/check-dockerfile-native-install.sh: it passes a builder
+# that skips install scripts and a builder that ships node_modules with the
+# toolchain and the Node headers setting, and names what a builder misses.
+set -euo pipefail
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+CHECK="$REPO_ROOT/scripts/check-dockerfile-native-install.sh"
+WORK="$(mktemp -d)"
+trap 'rm -rf "$WORK"' EXIT
+failures=0
+
+fail() {
+  echo "FAIL: $*" >&2
+  failures=$((failures + 1))
+}
+
+passes() {
+  local name="$1"
+  shift
+  if ! bash "$CHECK" "$@" >"$WORK/out" 2>&1; then
+    fail "$name should pass: $(cat "$WORK/out")"
+  fi
+}
+
+fails_naming() {
+  local name="$1" expected="$2"
+  shift 2
+  if bash "$CHECK" "$@" >"$WORK/out" 2>&1; then
+    fail "$name should fail"
+  elif ! grep -q -- "$expected" "$WORK/out"; then
+    fail "$name should name '$expected': $(cat "$WORK/out")"
+  fi
+}
+
+cat >"$WORK/skips.Dockerfile" <<'EOF'
+FROM node:24-alpine AS builder
+RUN npm ci --ignore-scripts
+RUN npm run build
+FROM node:24-slim
+RUN npm ci --only=production
+COPY --from=builder /app/dist ./dist
+EOF
+passes "a builder that skips install scripts and ships only dist/" "$WORK/skips.Dockerfile"
+
+cat >"$WORK/ships.Dockerfile" <<'EOF'
+FROM node:24-alpine AS builder
+WORKDIR /app
+RUN apk add --no-cache python3 make g++
+ENV npm_package_config_node_gyp_nodedir=/usr/local
+RUN npm ci
+FROM node:24-alpine
+COPY --from=builder /app/node_modules ./node_modules
+EOF
+passes "a builder that ships node_modules with the toolchain and headers" "$WORK/ships.Dockerfile"
+
+cat >"$WORK/debian-inline.Dockerfile" <<'EOF'
+FROM node:24 AS deps
+RUN apt-get update \
+  && apt-get install -y --no-install-recommends \
+    # The compile fallback's toolchain.
+    python3 build-essential
+RUN npm_package_config_node_gyp_nodedir=/usr/local npm ci
+FROM node:24-slim
+COPY --from=deps /app/node_modules ./node_modules
+EOF
+passes "a Debian builder with build-essential and the setting on the npm ci line" "$WORK/debian-inline.Dockerfile"
+
+cat >"$WORK/unnamed.Dockerfile" <<'EOF'
+FROM node:24-alpine
+RUN apk add --no-cache python3 make g++
+ENV npm_package_config_node_gyp_nodedir=/usr/local
+RUN npm ci
+FROM node:24-alpine
+COPY --from=0 /app/node_modules ./node_modules
+EOF
+passes "an unnamed builder copied by its index" "$WORK/unnamed.Dockerfile"
+
+cat >"$WORK/scripts-unused.Dockerfile" <<'EOF'
+FROM node:24-alpine AS builder
+RUN npm ci
+RUN npm run build
+FROM node:24-slim
+COPY --from=builder /app/dist ./dist
+EOF
+fails_naming "a builder that runs install scripts it does not ship" "add --ignore-scripts" "$WORK/scripts-unused.Dockerfile"
+
+cat >"$WORK/no-toolchain.Dockerfile" <<'EOF'
+FROM node:24-alpine AS builder
+ENV npm_package_config_node_gyp_nodedir=/usr/local
+RUN npm ci
+FROM node:24-alpine
+COPY --from=builder /app/node_modules ./node_modules
+EOF
+fails_naming "a shipping builder without a toolchain" "installs no python3 make g++" "$WORK/no-toolchain.Dockerfile"
+
+cat >"$WORK/toolchain-after.Dockerfile" <<'EOF'
+FROM node:24-alpine AS builder
+ENV npm_package_config_node_gyp_nodedir=/usr/local
+RUN npm ci
+RUN apk add --no-cache python3 make g++
+FROM node:24-alpine
+COPY --from=builder /app/node_modules ./node_modules
+EOF
+fails_naming "a toolchain installed after npm ci" "installs no python3 make g++" "$WORK/toolchain-after.Dockerfile"
+
+cat >"$WORK/no-gpp.Dockerfile" <<'EOF'
+FROM node:24-alpine AS builder
+RUN apk add --no-cache python3 make
+ENV npm_package_config_node_gyp_nodedir=/usr/local
+RUN npm ci
+FROM node:24-alpine
+COPY --from=builder /app/node_modules ./node_modules
+EOF
+fails_naming "a shipping builder without g++" "installs no g++" "$WORK/no-gpp.Dockerfile"
+
+cat >"$WORK/no-headers.Dockerfile" <<'EOF'
+FROM node:24-alpine AS builder
+RUN apk add --no-cache python3 make g++
+RUN npm ci
+FROM node:24-alpine
+COPY --from=builder /app/node_modules ./node_modules
+EOF
+fails_naming "a shipping builder without the headers setting" "npm_package_config_node_gyp_nodedir" "$WORK/no-headers.Dockerfile"
+
+cat >"$WORK/npm-nodedir.Dockerfile" <<'EOF'
+FROM node:24-alpine AS builder
+RUN apk add --no-cache python3 make g++
+ENV npm_config_nodedir=/usr/local
+RUN npm ci
+FROM node:24-alpine
+COPY --from=builder /app/node_modules ./node_modules
+EOF
+fails_naming "npm's deprecated nodedir config instead of node-gyp's" "npm_package_config_node_gyp_nodedir" "$WORK/npm-nodedir.Dockerfile"
+
+cat >"$WORK/ships-skipped.Dockerfile" <<'EOF'
+FROM node:24-alpine AS builder
+RUN npm ci --ignore-scripts
+FROM node:24-alpine
+COPY --from=builder /app/node_modules ./node_modules
+EOF
+fails_naming "a builder that ships node_modules built without install scripts" "native modules are never built" "$WORK/ships-skipped.Dockerfile"
+
+passes "the repository's mcp-host images"
+
+if [ "$failures" -ne 0 ]; then
+  echo "FAIL: $failures check-dockerfile-native-install case(s)." >&2
+  exit 1
+fi
+echo "PASS: check-dockerfile-native-install passes both builder kinds and names what a builder misses."
