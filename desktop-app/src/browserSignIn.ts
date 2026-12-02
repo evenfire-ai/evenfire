@@ -8,10 +8,10 @@
  */
 import { createHash, randomBytes } from 'node:crypto'
 import {
-  DESKTOP_LOGIN_REFUSAL_REASONS,
   type DesktopLoginLink,
   type DesktopLoginRefusalReason,
   type RedeemHttpAnswer,
+  isDesktopLoginRefusalReason,
 } from './browserSignInModel.js'
 import type { BrowserSignInEnd, BrowserSignInSnapshot, LoginResult, SessionMe } from './types.js'
 
@@ -341,13 +341,6 @@ export function parseRedeemResult(body: unknown): LoginResult {
     throw new Error(UNUSABLE_REDEEM_RESULT)
   }
   return { token, me: me as SessionMe }
-}
-
-function isDesktopLoginRefusalReason(value: unknown): value is DesktopLoginRefusalReason {
-  return (
-    typeof value === 'string' &&
-    (DESKTOP_LOGIN_REFUSAL_REASONS as readonly string[]).includes(value)
-  )
 }
 
 /** The `reason` of a redeem 403 body when it is in PR 2's closed set; otherwise null (D17). */
