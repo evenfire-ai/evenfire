@@ -23,13 +23,39 @@ export function controlApiRetryAfterSeconds(error: ControlApiError): number | un
 }
 
 /**
- * The 429 control-api's external route limiter answers on redeem and /auth/methods. That limiter
- * writes a text body, which the client turns into a ControlApiNonJsonResponseError carrying the
- * status that came back. Neither route answers a JSON 429: redeem hands control-api's error
- * handler only its session deferral (a 503), and /auth/methods never reaches that handler.
+ * The 429 control-api's external edge limiter answers, on any route behind it (redeem,
+ * /auth/methods, the session catalog). That limiter writes a text body, which the client turns
+ * into a ControlApiNonJsonResponseError carrying the status that came back. A JSON 429 from a
+ * per-user limiter is a plain ControlApiError with status 429 and does not match here: a route
+ * that has one (the session catalog's hides) checks the status as well.
  */
 export function isControlApiRateLimited(error: ControlApiError): boolean {
   return error instanceof ControlApiNonJsonResponseError && error.upstreamStatus === 429
+}
+
+const RATE_LIMIT_NUMERIC_HEADERS = [
+  'x-ratelimit-limit',
+  'x-ratelimit-remaining',
+  'x-ratelimit-reset',
+] as const
+// The IETF RateLimit fields are structured (`limit=30, remaining=0, reset=17`,
+// `30;w=60`), so they are relayed as control-api wrote them, like routes/gfs.ts.
+const RATE_LIMIT_STRUCTURED_HEADERS = ['ratelimit', 'ratelimit-policy'] as const
+
+/**
+ * The quota headers control-api sent with a 429, relayed onto `res`: the numeric ones only as
+ * unsigned integers, the structured ones as written. The client has already filtered the upstream
+ * headers; the allowlist is repeated here so a hand-built ControlApiError cannot publish others.
+ */
+export function relayControlApiQuotaHeaders(error: ControlApiError, res: Response): void {
+  for (const name of RATE_LIMIT_NUMERIC_HEADERS) {
+    const value = unsignedIntegerHeader(error.headers[name])
+    if (value !== undefined) res.setHeader(name, String(value))
+  }
+  for (const name of RATE_LIMIT_STRUCTURED_HEADERS) {
+    const value = error.headers[name]
+    if (value) res.setHeader(name, value)
+  }
 }
 
 /**

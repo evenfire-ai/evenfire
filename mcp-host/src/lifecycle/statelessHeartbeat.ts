@@ -64,6 +64,12 @@ export interface HeartbeatConditions {
    * sibling conditions; HCC surfaces it as `SuspendBlocked: activeCronSchedules`.
    */
   activeCronSchedules: boolean
+  /**
+   * The session catalog still has unpublished changes (or a rebuild is
+   * running). Bounded by its own ceiling: it only buys freshness before the
+   * pod sleeps, the outbox itself survives the suspend.
+   */
+  catalogSync?: boolean
 }
 
 export interface StatelessHeartbeatPayload {
@@ -161,6 +167,12 @@ export interface StatelessHeartbeatOptions {
   /** Final durable flush before reporting 'drained' — the conversation
    *  store's persist-queue drain (waits for every pending async write). */
   flushFinalCheckpoint: () => Promise<void>
+  /**
+   * Runs after the final checkpoint and before the drained re-check: the last
+   * writes may have left catalog rows the in-memory count has not seen yet.
+   * Must settle on its own within a bounded time.
+   */
+  flushCatalog?: () => Promise<void>
   fetchImpl?: HeartbeatFetch
   logger?: HeartbeatLogger
   now?: () => number
@@ -189,6 +201,7 @@ export class StatelessHeartbeat implements RuntimeLifecycleGate {
   private readonly refreshOnUnauthorized?: () => Promise<void>
   private readonly getConditions: () => HeartbeatConditions
   private readonly flushFinalCheckpoint: () => Promise<void>
+  private readonly flushCatalog?: () => Promise<void>
   private readonly fetchImpl: HeartbeatFetch
   private readonly logger: HeartbeatLogger
   private readonly now: () => number
@@ -238,6 +251,7 @@ export class StatelessHeartbeat implements RuntimeLifecycleGate {
     this.refreshOnUnauthorized = options.refreshOnUnauthorized
     this.getConditions = options.getConditions
     this.flushFinalCheckpoint = options.flushFinalCheckpoint
+    this.flushCatalog = options.flushCatalog
     this.fetchImpl = options.fetchImpl ?? (fetch as HeartbeatFetch)
     this.logger = options.logger ?? consoleLogger
     this.now = options.now ?? Date.now
@@ -347,6 +361,7 @@ export class StatelessHeartbeat implements RuntimeLifecycleGate {
         conditions.awaitingApproval ||
         conditions.pendingResults ||
         conditions.activeCronSchedules ||
+        conditions.catalogSync === true ||
         this.pendingIntake,
       conditions,
       lastActivityTs: this.lastActivityTs,
@@ -411,6 +426,7 @@ export class StatelessHeartbeat implements RuntimeLifecycleGate {
       // checkpoint stays PASSIVE and is not the durability mechanism here.
       if (this.state === 'draining' && !this.finalFlushDone && !this.getConditions().activeTask) {
         await this.flushFinalCheckpoint()
+        await this.flushCatalog?.()
         if (this.state === 'draining') {
           // Check-then-act closed: the pre-flush gate read the conditions
           // BEFORE the await, and internally-generated work (a cron dispatch,
@@ -428,7 +444,9 @@ export class StatelessHeartbeat implements RuntimeLifecycleGate {
                 ? 'pendingResults'
                 : post.activeCronSchedules
                   ? 'activeCronSchedules'
-                  : null
+                  : post.catalogSync === true
+                    ? 'catalogSync'
+                    : null
           if (abortedBy !== null) {
             this.logger.warn(
               `[StatelessHeartbeat] drained transition aborted — condition '${abortedBy}' became ` +

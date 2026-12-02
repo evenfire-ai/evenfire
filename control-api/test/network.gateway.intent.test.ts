@@ -547,6 +547,25 @@ describe('network/gateway intent (manifest-level)', () => {
     )
   })
 
+  it('routes the session catalog ingest and rebuild through the mcp-host gateway', () => {
+    const configmaps = read(`${BASE}/control-plane/configmaps.yaml`)
+    const gatewayConf = docContaining(yamlDocs(configmaps), 'name: nginx-workflow-approval-gateway')
+    const events = locationBlock(gatewayConf, 'location = /api/v1/mcp-host/session-catalog/events')
+    const rebuild = locationBlock(
+      gatewayConf,
+      'location = /api/v1/mcp-host/session-catalog/rebuild'
+    )
+
+    expect(events).toContain('limit_except POST {')
+    expect(rebuild).toContain('limit_except GET POST {')
+    for (const route of [events, rebuild]) {
+      expect(route).toContain('proxy_pass http://control_api_upstream;')
+      expect(route).toContain('proxy_set_header Authorization $http_authorization;')
+      // The default 1m covers the 256 KiB ingest cap and the rebuild pages.
+      expect(route).not.toContain('client_max_body_size')
+    }
+  })
+
   it('routes promptBridge JIT credential tickets through the mcp-host gateway', () => {
     const configmaps = read(`${BASE}/control-plane/configmaps.yaml`)
     const gatewayConf = docContaining(yamlDocs(configmaps), 'name: nginx-workflow-approval-gateway')

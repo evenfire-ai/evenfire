@@ -357,6 +357,61 @@ export type WorkerOp =
   | { kind: 'integrity_check' }
   | { kind: 'checkpoint' }
   | { kind: 'shutdown' }
+  // ─── Session catalog (outbox, publisher and rebuild) ───
+  | { kind: 'catalog_meta_read' }
+  /** Unquarantined rows by ascending version, with the epoch and watermark read in the same transaction. */
+  | { kind: 'catalog_outbox_batch'; limit: number }
+  /** Deletes each row only while its version is still at most the one sent. */
+  | { kind: 'catalog_outbox_ack'; pairs: Array<{ sessionId: string; version: number }> }
+  | { kind: 'catalog_outbox_quarantine'; sessionId: string; version: number }
+  | { kind: 'catalog_snapshot_page'; afterSessionId?: string; limit: number }
+  /**
+   * Rotates the epoch to `max(epoch_seq + 1, minSeq)` and reads the snapshot
+   * watermark; with no version ever assigned it reserves version 1 for it.
+   */
+  | { kind: 'catalog_rebuild_begin'; minSeq?: number }
+  /** Raises the epoch to `max(epoch_seq, minSeq)`: a no-op when a rebuild already rotated above it. */
+  | { kind: 'catalog_epoch_raise'; minSeq: number }
+
+/** `<dbId>.<epochSeq>`; `watermark` is the highest version ever assigned (`next_version - 1`). */
+export interface CatalogMetaSnapshot {
+  hostEpoch: string
+  watermark: number
+  pending: number
+  quarantined: number
+}
+
+/** `payload` is the JSON projection written by the emission: the event `fields` plus `sessionKey`. */
+export interface CatalogOutboxRow {
+  sessionId: string
+  version: number
+  kind: 'upsert' | 'delete'
+  payload: string
+}
+
+/** Every row read has a version at most `watermark`. */
+export interface CatalogOutboxBatch {
+  hostEpoch: string
+  watermark: number
+  rows: CatalogOutboxRow[]
+}
+
+/**
+ * `lastSessionId` is the id of the last row read, before any validation, and
+ * the page is the final one when `rawCount < limit`: callers that drop invalid
+ * rows must still page by these two, or the walk repeats or stops early.
+ */
+export interface CatalogSnapshotPage {
+  watermark: number
+  rows: Array<{ sessionId: string; payload: string }>
+  lastSessionId: string | null
+  rawCount: number
+}
+
+export interface CatalogRebuildBegin {
+  hostEpoch: string
+  snapshotVersion: number
+}
 
 export interface WorkerMessage {
   id: string
@@ -415,6 +470,10 @@ export function isWriteOp(op: WorkerOp): boolean {
     case 'reap_awaiting_approval_sessions':
     case 'sweep_expired':
     case 'sweep_closed_sessions':
+    case 'catalog_outbox_ack':
+    case 'catalog_outbox_quarantine':
+    case 'catalog_rebuild_begin':
+    case 'catalog_epoch_raise':
       return true
     default:
       return false

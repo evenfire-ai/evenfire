@@ -86,6 +86,7 @@ TEST_SERVICES := \
 	packages/codex-catalog-projection \
 	packages/llm-provider-attempt-contract \
 	packages/action-context-contracts \
+	packages/session-catalog-contract \
 	packages/llm-providers \
 	packages/grok-provider-attempt-contract \
 	packages/external-channel-contracts

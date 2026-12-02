@@ -60,6 +60,10 @@ oidc_connections	append
 user_oidc_links	append
 oidc_attempt_sign_in_contexts	append
 oidc_desktop_sign_in_codes	insert_delete
+session_catalog_hosts	upsert
+session_catalog	legacy_dml
+session_catalog_hidden	upsert
+session_catalog_rebuilds	upsert
 password_admission_rollout_state	none
 password_identifier_state	legacy_dml
 password_verification_pace	legacy_dml

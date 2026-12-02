@@ -324,6 +324,8 @@ type Config = {
   hostMessageRlPerMin: number
   hostRpcAdmissionRlPerMin: number
   hostWakeCoalesceWindowMs: number
+  // Session catalog rebuild: absolute deadline counted from registration.
+  sessionCatalogRebuildTimeoutMs: number
   approvalMediumChallengeTtlSec: number
   telegramProviderEventChallengeTtlSec: number
   approvalMediumChallengeMaxAttempts: number
@@ -1353,6 +1355,13 @@ export const config: Config = {
     300
   ),
   hostWakeCoalesceWindowMs: Number(process.env.CONTROL_API_HOST_WAKE_COALESCE_WINDOW_MS || 2000),
+  // Above the Host's 15 min rebuild hold, so a Host that gives up reports its
+  // own outcome before control-api times the rebuild out; it also covers a cold
+  // wake plus the largest snapshot.
+  sessionCatalogRebuildTimeoutMs: positiveIntegerFromEnv(
+    'SESSION_CATALOG_REBUILD_TIMEOUT_MS',
+    20 * 60 * 1000
+  ),
   approvalMediumChallengeTtlSec: Number(
     process.env.WORKFLOW_APPROVAL_MEDIUM_CHALLENGE_TTL_SEC || 60 * 60
   ),

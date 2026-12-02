@@ -221,6 +221,18 @@ export interface Config {
    *  (CLERUM_STATELESS_HEARTBEAT_INTERVAL_MS, default 30000). An explicitly
    *  set non-positive-integer value fails config load loudly. */
   statelessHeartbeatIntervalMs: number
+  /** Session catalog drain hold ceiling in ms (MCP_HOST_SESSION_CATALOG_DRAIN_HOLD_MS,
+   *  default 120000): the longest a backlog of unpublished catalog changes keeps a
+   *  stateless host from reporting drained. */
+  sessionCatalogDrainHoldMs: number
+  /** Session catalog rebuild hold ceiling in ms (MCP_HOST_SESSION_CATALOG_REBUILD_HOLD_MS,
+   *  default 900000): the longest a running rebuild keeps the host from draining,
+   *  counted from the first start of its nonce, and how long it retries transient
+   *  failures. */
+  sessionCatalogRebuildHoldMs: number
+  /** Session catalog rebuild poll cadence in ms (MCP_HOST_SESSION_CATALOG_REBUILD_POLL_MS,
+   *  default 60000). */
+  sessionCatalogRebuildPollMs: number
   /** Stage 3 — pod UID from the Kubernetes downward API (CLERUM_POD_UID).
    *  HCC injects it via `fieldRef: metadata.uid` on stateless Hosts; empty
    *  when not injected (StatelessHeartbeat fails loud at construction). */
@@ -462,6 +474,36 @@ export function resolveMcpHostRuntimeKind(input: {
     )
   }
   return rawMode
+}
+
+/**
+ * Parse MCP_HOST_SESSION_CATALOG_DRAIN_HOLD_MS, the longest a backlog of
+ * unpublished session catalog changes keeps a stateless host from reporting
+ * drained. Unset or "" is 120 s; anything else must be plain positive digits
+ * that fit a Node timer, or config load fails.
+ */
+export function parseSessionCatalogDrainHoldMs(raw: string | undefined): number {
+  return parseSessionCatalogTimerMs('MCP_HOST_SESSION_CATALOG_DRAIN_HOLD_MS', raw, 120_000)
+}
+
+/**
+ * Parse a session catalog timer setting (drain hold, rebuild hold, rebuild
+ * poll). Unset or "" is the default; anything else must be plain positive
+ * digits that fit a Node timer, or config load fails.
+ */
+export function parseSessionCatalogTimerMs(
+  name: string,
+  raw: string | undefined,
+  defaultMs: number
+): number {
+  const parsed = plainPositiveIntegerOrDefault(raw, defaultMs)
+  if (!Number.isSafeInteger(parsed) || parsed <= 0 || parsed > MAX_TIMER_DELAY_MS) {
+    throw new Error(
+      `[Config] ${name}='${raw}' is not a positive integer ` +
+        `in plain digits of at most ${MAX_TIMER_DELAY_MS}`
+    )
+  }
+  return parsed
 }
 
 /**
@@ -1240,6 +1282,19 @@ export const config: Config = {
   statelessLifecycle: getEnvBool('CLERUM_STATELESS_LIFECYCLE', false),
   statelessHeartbeatIntervalMs: parseStatelessHeartbeatIntervalMs(
     getEnv('CLERUM_STATELESS_HEARTBEAT_INTERVAL_MS')
+  ),
+  sessionCatalogDrainHoldMs: parseSessionCatalogDrainHoldMs(
+    getEnv('MCP_HOST_SESSION_CATALOG_DRAIN_HOLD_MS')
+  ),
+  sessionCatalogRebuildHoldMs: parseSessionCatalogTimerMs(
+    'MCP_HOST_SESSION_CATALOG_REBUILD_HOLD_MS',
+    getEnv('MCP_HOST_SESSION_CATALOG_REBUILD_HOLD_MS'),
+    900_000
+  ),
+  sessionCatalogRebuildPollMs: parseSessionCatalogTimerMs(
+    'MCP_HOST_SESSION_CATALOG_REBUILD_POLL_MS',
+    getEnv('MCP_HOST_SESSION_CATALOG_REBUILD_POLL_MS'),
+    60_000
   ),
   // Stage 3 — Kubernetes downward API pod UID. Empty when the operator has
   // not injected it; StatelessHeartbeat fails loud at construction when the

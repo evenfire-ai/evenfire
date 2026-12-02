@@ -1,6 +1,8 @@
 import {
   ControlApiError,
+  type ControlApiQuery,
   controlApiRequest,
+  controlApiRequestWithStatus,
   isControlApiInvalidSession,
 } from '../controlApiClient.js'
 import { ChannelMapping, TeamDirectoryResult, TeamRole, UserAgentsResponse } from '../types.js'
@@ -166,6 +168,44 @@ export async function getMyContexts(userId: string, sessionToken: string) {
 
 export async function getMyAgents(userId: string, sessionToken: string) {
   return controlApiRequest<UserAgentsResponse>('GET', `/external/users/${userId}/agents`, {
+    userSessionToken: sessionToken,
+  })
+}
+
+// The session catalog routes relay control-api's answer as is: the item, the
+// cursor and the per-item hide result are the contract package's, validated by
+// control-api, and the desktop parses them with the same package.
+export async function listMySessions(
+  userId: string,
+  query: ControlApiQuery,
+  sessionToken: string
+): Promise<unknown> {
+  return controlApiRequest<unknown>('GET', `/external/users/${userId}/sessions`, {
+    query,
+    userSessionToken: sessionToken,
+  })
+}
+
+export async function hideMySession(
+  userId: string,
+  agent: string,
+  chatId: string,
+  sessionToken: string
+): Promise<void> {
+  await controlApiRequestWithStatus<unknown>(
+    'DELETE',
+    `/external/users/${userId}/sessions/${encodeURIComponent(agent)}/${encodeURIComponent(chatId)}`,
+    { userSessionToken: sessionToken }
+  )
+}
+
+export async function hideMySessions(
+  userId: string,
+  items: unknown,
+  sessionToken: string
+): Promise<unknown> {
+  return controlApiRequest<unknown>('POST', `/external/users/${userId}/sessions/hidden`, {
+    body: { items },
     userSessionToken: sessionToken,
   })
 }

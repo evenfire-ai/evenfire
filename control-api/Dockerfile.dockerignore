@@ -20,6 +20,8 @@
 !packages/llm-provider-attempt-contract/**
 !packages/grok-provider-attempt-contract/
 !packages/grok-provider-attempt-contract/**
+!packages/session-catalog-contract/
+!packages/session-catalog-contract/**
 !packages/workflow-runtime-core/
 !packages/workflow-runtime-core/package.json
 !packages/workflow-runtime-core/package-lock.json
