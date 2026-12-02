@@ -142,6 +142,12 @@ those flags in your overlay; set the profile-ui URL instead. Because base ships 
 rollout of a host-context-controller and workflow-recipes that forward it restarts every Host pod and
 recreates the eager Plugin Workload SDK mcp-host pods once.
 
+Both controllers read `CONTROL_API_DESKTOP_PROFILE_UI_BASE_URL` when their container starts, and nothing
+restarts them when `control-api-config` changes. After changing that key later (for example, a new
+domain), restart host-context-controller and workflow-recipes, or the mcp-host pods keep receiving the old
+value. That restart in turn restarts every Host pod and recreates the eager Plugin Workload SDK mcp-host
+pods, because the value is part of their pod spec.
+
 Set `CONTROL_API_OAUTH_CALLBACK_BASE_URL` and `RPC_PROXY_OAUTH_CALLBACK_BASE_URL`
 to the same public origin, with no path or trailing slash. If you use OAuth
 connectors, also set `MCP_OAUTH_BROKER_ENABLED: "true"` in `control-api-config`.

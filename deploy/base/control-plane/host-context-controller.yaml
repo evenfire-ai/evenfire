@@ -179,8 +179,9 @@ spec:
           value: http://nginx-workflow-approval-gateway.control-plane.svc.cluster.local:8092
         # profile-ui origin that 1st-party mcp-host pods use to build EvenDrive
         # web links, forwarded to them as MCP_HOST_PROFILE_UI_BASE_URL. It is the
-        # key invitations already send users to, read at runtime from the
-        # rendered ConfigMap so it always carries the overlay's final value.
+        # key invitations already send users to, read from the rendered
+        # ConfigMap at container start, so a later change to the key needs a
+        # HCC restart (which restarts every Host pod).
         # Optional: without the key HCC forwards nothing and mcp-host emits
         # no web links.
         - name: HCC_MCP_HOST_PROFILE_UI_BASE_URL

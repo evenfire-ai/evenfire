@@ -123,8 +123,9 @@ spec:
               optional: true
         # profile-ui origin that workflow pods use to build EvenDrive web links
         # (forwarded to workflow mcp-host pods as MCP_HOST_PROFILE_UI_BASE_URL).
-        # Same key invitations already send users to, read at runtime from the
-        # rendered ConfigMap so it carries the overlay's final value. Optional:
+        # Same key invitations already send users to, read from the rendered
+        # ConfigMap at container start, so a later change to the key needs a
+        # WRC restart (which recreates the eager SDK mcp-host pods). Optional:
         # without the key WRC forwards nothing and no web links are emitted.
         - name: WRC_PROFILE_UI_BASE_URL
           valueFrom:
