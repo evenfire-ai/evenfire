@@ -802,7 +802,7 @@ describe('workflow approval request reader server', () => {
     expect(submitMcpHostDecision).toHaveBeenCalledTimes(1)
   })
 
-  it('rate limits Slack callbacks independently per target id', async () => {
+  it('rate limits Slack callbacks independently per target id, after verification', async () => {
     const slackBody = (triggerId: string) =>
       JSON.stringify({
         actions: [{ value: `approve:${APPROVAL_ID}` }],
@@ -850,7 +850,10 @@ describe('workflow approval request reader server', () => {
       status: 429,
       body: { error: 'rate_limited' },
     })
-    expect(verifySlackTargetSignature).toHaveBeenCalledTimes(2)
+    // PR01 X1: the Slack bucket is consumed after verification, so the refused callback
+    // was verified, and only the two allowed ones were submitted.
+    expect(verifySlackTargetSignature).toHaveBeenCalledTimes(3)
+    expect(submitMcpHostDecision).toHaveBeenCalledTimes(2)
   })
 
   it('hands Slack threaded messages to channel-reader when configured', async () => {
