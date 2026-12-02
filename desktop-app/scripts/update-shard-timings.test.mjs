@@ -1,6 +1,15 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import {
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
@@ -79,30 +88,70 @@ test('a file without numeric start and end times throws', () => {
   )
 })
 
-test('the CLI writes testSupport/shard-timings.json', () => {
-  const dir = mkdtempSync(join(tmpdir(), 'shard-timings-'))
+test('reports without any test file throw', () => {
+  assert.throws(
+    () => timingsFromReports([{ testResults: [] }, { testResults: [] }], ROOT, 's'),
+    /no test files in the reports/
+  )
+})
+
+const EXPECTED_TEXT = `${JSON.stringify({ source: 'from test', files: { 'a.test.ts': 1.5 } }, null, 2)}\n`
+
+// The reports name files under the CI runner's checkout, which does not exist
+// where the refresh runs: --root only strips that prefix and is never written.
+function withRunnerReport(run) {
+  // realpath: the script's main-module check compares import.meta.url, which
+  // node resolves through symlinks such as macOS /var -> /private/var.
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'shard-timings-')))
   try {
-    const root = join(dir, 'desktop-app')
-    mkdirSync(join(root, 'testSupport'), { recursive: true })
+    const runnerRoot = join(dir, 'runner', 'desktop-app')
     const reportPath = join(dir, 'report.json')
     writeFileSync(
       reportPath,
       JSON.stringify({
-        testResults: [{ name: join(root, 'a.test.ts'), startTime: 0, endTime: 1500 }],
+        testResults: [{ name: join(runnerRoot, 'a.test.ts'), startTime: 0, endTime: 1500 }],
       })
     )
-    const run = spawnSync(
-      process.execPath,
-      [SCRIPT, '--root', root, '--source', 'from test', reportPath],
-      { encoding: 'utf8' }
-    )
-    assert.equal(run.status, 0, run.stderr)
-    const text = readFileSync(join(root, 'testSupport', 'shard-timings.json'), 'utf8')
-    assert.equal(
-      text,
-      `${JSON.stringify({ source: 'from test', files: { 'a.test.ts': 1.5 } }, null, 2)}\n`
-    )
+    run({ dir, runnerRoot, reportPath })
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
+}
+
+test('the CLI writes --out, and --root only strips the report paths', () => {
+  withRunnerReport(({ dir, runnerRoot, reportPath }) => {
+    mkdirSync(join(dir, 'out'))
+    const out = join(dir, 'out', 'shard-timings.json')
+    const run = spawnSync(
+      process.execPath,
+      [SCRIPT, '--root', runnerRoot, '--out', out, '--source', 'from test', reportPath],
+      { encoding: 'utf8' }
+    )
+    assert.equal(run.status, 0, run.stderr)
+    assert.equal(readFileSync(out, 'utf8'), EXPECTED_TEXT)
+    assert.equal(existsSync(runnerRoot), false)
+  })
+})
+
+test('without --out the CLI writes testSupport/shard-timings.json beside its scripts dir', () => {
+  withRunnerReport(({ dir, runnerRoot, reportPath }) => {
+    // A copy of the script, so the default output lands in the temp tree and
+    // not in the committed desktop-app/testSupport/shard-timings.json.
+    const copy = join(dir, 'checkout', 'desktop-app')
+    mkdirSync(join(copy, 'scripts'), { recursive: true })
+    mkdirSync(join(copy, 'testSupport'))
+    const script = join(copy, 'scripts', 'update-shard-timings.mjs')
+    copyFileSync(SCRIPT, script)
+    const run = spawnSync(
+      process.execPath,
+      [script, '--root', runnerRoot, '--source', 'from test', reportPath],
+      { encoding: 'utf8' }
+    )
+    assert.equal(run.status, 0, run.stderr)
+    assert.equal(
+      readFileSync(join(copy, 'testSupport', 'shard-timings.json'), 'utf8'),
+      EXPECTED_TEXT
+    )
+    assert.equal(existsSync(runnerRoot), false)
+  })
 })

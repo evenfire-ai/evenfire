@@ -3,16 +3,22 @@
 // The timings file is what splits desktop-app's Vitest suite across CI shards.
 //
 // Usage:
-//   node desktop-app/scripts/update-shard-timings.mjs --root <desktop-app dir> \
-//     --source '<text>' <report.json>...
+//   node desktop-app/scripts/update-shard-timings.mjs --root <desktop-app dir in the reports> \
+//     [--out <timings.json>] --source '<text>' <report.json>...
+//
+// --root is the desktop-app directory the reports name files under, such as the
+// CI runner's /home/runner/work/evenfire/evenfire/desktop-app. It is only
+// stripped from the report paths. --out defaults to this script's
+// ../testSupport/shard-timings.json.
 import { readFileSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
-import { pathToFileURL } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
+
+const DEFAULT_OUT = fileURLToPath(new URL('../testSupport/shard-timings.json', import.meta.url))
 
 /**
  * Per-file seconds ((endTime - startTime) / 1000, 2 decimals) keyed by path
  * relative to root, keys sorted. Throws on malformed reports, files outside
- * root and files that appear twice.
+ * root, files that appear twice and reports that hold no test file at all.
  */
 export function timingsFromReports(reports, root, source) {
   const prefix = `${root}/`
@@ -33,6 +39,7 @@ export function timingsFromReports(reports, root, source) {
       seconds.set(relative, Math.round((file.endTime - file.startTime) / 10) / 100)
     }
   })
+  if (seconds.size === 0) throw new Error('no test files in the reports')
   const files = {}
   for (const key of [...seconds.keys()].sort()) files[key] = seconds.get(key)
   return { source, files }
@@ -46,25 +53,24 @@ function option(args, name) {
 function main(args) {
   const root = option(args, '--root')
   const source = option(args, '--source')
+  // A bare trailing --out is a usage error, not a silent switch to the default.
+  const out = args.includes('--out') ? option(args, '--out') : DEFAULT_OUT
   const reportPaths = []
   for (let at = 0; at < args.length; at += 1) {
-    if (args[at] === '--root' || args[at] === '--source') at += 1
+    if (args[at] === '--root' || args[at] === '--source' || args[at] === '--out') at += 1
     else reportPaths.push(args[at])
   }
-  if (!root || !source || reportPaths.length === 0) {
+  if (!root || !source || !out || reportPaths.length === 0) {
     console.error(
-      "usage: update-shard-timings.mjs --root <desktop-app dir> --source '<text>' <report.json>..."
+      "usage: update-shard-timings.mjs --root <desktop-app dir in the reports> [--out <timings.json>] --source '<text>' <report.json>..."
     )
     process.exit(2)
   }
   try {
     const reports = reportPaths.map(path => JSON.parse(readFileSync(path, 'utf8')))
     const timings = timingsFromReports(reports, root, source)
-    writeFileSync(
-      join(root, 'testSupport', 'shard-timings.json'),
-      `${JSON.stringify(timings, null, 2)}\n`
-    )
-    console.log(`shard timings: wrote ${Object.keys(timings.files).length} files`)
+    writeFileSync(out, `${JSON.stringify(timings, null, 2)}\n`)
+    console.log(`shard timings: wrote ${Object.keys(timings.files).length} files to ${out}`)
   } catch (error) {
     console.error(`shard timings: ${error.message}`)
     process.exit(1)
