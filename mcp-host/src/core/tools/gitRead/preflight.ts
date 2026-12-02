@@ -718,15 +718,27 @@ async function checkNotesHistory(
  * Every worktree `git worktree list` prints must be inside the root: the call
  * prints each recorded path and marks a missing one, which would tell whether
  * an outside path exists. The paths come from git itself, run as a killable
- * child under the call's deadline, so the preflight judges exactly what the
- * call prints and never opens git's worktree records itself.
+ * child under the call's deadline on the git dir and worktree the call is
+ * pinned to, so the preflight judges exactly what the call prints and never
+ * opens git's worktree records itself.
  */
 async function checkLinkedWorktrees(
   run: Runner,
+  pinned: { gitDir: string; topLevel: string },
   realRoot: string,
   timeoutMs: number
 ): Promise<void> {
-  const list = await run(['worktree', 'list', '--porcelain', '-z'], { timeoutMs })
+  const list = await run(
+    [
+      `--git-dir=${pinned.gitDir}`,
+      `--work-tree=${pinned.topLevel}`,
+      'worktree',
+      'list',
+      '--porcelain',
+      '-z',
+    ],
+    { timeoutMs }
+  )
   if (list.outcome === 'timeout') throw new GitReadRefusal('timeout')
   if (list.outcome === 'overflow') throw new GitReadRefusal('repository_too_large')
   if (list.outcome !== 'exited' || list.exitCode !== 0) {
@@ -848,7 +860,7 @@ export async function runPreflight(ctx: PreflightContext): Promise<PreflightResu
     // P5, then P4 over every store P5 accepted.
     // Only worktree list stats the recorded paths; other calls never do.
     if (ctx.params.subcommand === 'worktree_list') {
-      await checkLinkedWorktrees(run, realRoot, ctx.timeoutMs)
+      await checkLinkedWorktrees(run, { gitDir, topLevel: top }, realRoot, ctx.timeoutMs)
     }
     const stores = [
       objects,

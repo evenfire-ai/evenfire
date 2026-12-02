@@ -496,6 +496,39 @@ describe('git_read repository links (P2–P4)', () => {
     expect(await verdict(listed, 'worktree_list')).toBe('directory_outside_workspace')
   })
 
+  it('worktree_list lists the git dir the call is pinned to (N02)', async () => {
+    // The checked git dir records an outside worktree; a gitfile swapped to a
+    // clean git dir only while the preflight lists must not hide it.
+    const repo = freshRepo()
+    const checked = path.join(fx.root, `gA${counter}`)
+    fs.renameSync(path.join(repo, '.git'), checked)
+    fs.writeFileSync(path.join(repo, '.git'), `gitdir: ${checked}\n`)
+    const admin = path.join(checked, 'worktrees', 'probe')
+    fs.mkdirSync(admin, { recursive: true })
+    fs.writeFileSync(path.join(admin, 'HEAD'), `${gitw(repo, 'rev-parse', 'HEAD').trim()}\n`)
+    fs.writeFileSync(path.join(admin, 'commondir'), '../..\n')
+    fs.writeFileSync(path.join(admin, 'gitdir'), `${path.join(fx.outside, 'pinned-wt', '.git')}\n`)
+    const clean = freshRepo()
+    const swapping: typeof spawnGit = async (git, argv, options) => {
+      if (!argv.includes('worktree')) return spawnGit(git, argv, options)
+      fs.writeFileSync(path.join(repo, '.git'), `gitdir: ${path.join(clean, '.git')}\n`)
+      try {
+        return await spawnGit(git, argv, options)
+      } finally {
+        fs.writeFileSync(path.join(repo, '.git'), `gitdir: ${checked}\n`)
+      }
+    }
+    const result = await runPreflight({
+      root: fx.root,
+      verifyCallerRoot: false,
+      gitPath,
+      params: params({ subcommand: 'worktree_list', directory: path.relative(fx.root, repo) }),
+      timeoutMs: 10_000,
+      spawn: swapping,
+    })
+    expect(result).toEqual({ kind: 'refused', category: 'directory_outside_workspace' })
+  })
+
   it('a toplevel outside the root is refused by the toplevel check alone', async () => {
     const repo = freshRepo()
     const outsideTree = path.join(fx.outside, `tree${counter}`)
