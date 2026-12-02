@@ -1359,7 +1359,6 @@ describe('ChannelReader inbound concurrency, auth ordering, retries & revocation
         providerEventId: 'slack:T1:C1:EvRestart1',
         providerMessageTs: '1700.1',
         slackEventKind: 'event_callback',
-        slackEventType: 'message',
         providerTarget: PROVIDER_TARGET,
       }
       expect(await reader.handleSlackHandoff(handoff)).toEqual({ ok: true })
@@ -1445,7 +1444,6 @@ describe('ChannelReader inbound concurrency, auth ordering, retries & revocation
           providerEventId: 'slack:T1:C1:EvRestartWarn',
           providerMessageTs: '1700.3',
           slackEventKind: 'event_callback',
-          slackEventType: 'message',
           providerTarget: PROVIDER_TARGET,
         })
       ).toEqual({ ok: true })
@@ -1553,7 +1551,6 @@ describe('ChannelReader inbound concurrency, auth ordering, retries & revocation
         providerEventId: `slack:T1:C1:EvSat${idx}`,
         providerMessageTs: `1700.${idx}`,
         slackEventKind: 'event_callback',
-        slackEventType: 'message',
         providerTarget: PROVIDER_TARGET,
       })
 
@@ -1633,7 +1630,6 @@ describe('ChannelReader inbound concurrency, auth ordering, retries & revocation
         providerEventId: 'slack:T1:C1:EvHttpSlack',
         providerMessageTs: '1700.100',
         slackEventKind: 'event_callback',
-        slackEventType: 'message',
         attachments: [sampleDescriptor('F_HTTP_SLACK')],
         providerTarget: PROVIDER_TARGET,
       }
@@ -1791,7 +1787,6 @@ describe('ChannelReader conversation queue saturation: notice, total bound, one 
       providerEventId: `slack:T1:${channel}:EvQs${slackSeq}`,
       providerMessageTs: `1700.${1000 + slackSeq}`,
       slackEventKind: 'event_callback',
-      slackEventType: 'message',
       providerTarget: PROVIDER_TARGET,
       ...overrides,
     }
@@ -1880,7 +1875,6 @@ describe('ChannelReader conversation queue saturation: notice, total bound, one 
       const click = slackHandoff('C1', {
         content: 'tool:a:AAAAAAAAAAAAAAAA',
         slackEventKind: 'block_actions',
-        slackEventType: undefined,
         responseThreadTs: '1700.600',
       })
       expect(await h.reader.handleSlackHandoff(click)).toEqual(SATURATED)
@@ -2016,12 +2010,9 @@ describe('ChannelReader conversation queue saturation: notice, total bound, one 
       const first = slackHandoff('C1')
       expect(await h.enqueueHeld(first)).toEqual({ ok: true })
       await h.gate.waitEntered(first.providerEventId)
-      const mention = slackHandoff('C1', { slackEventType: 'app_mention' })
-      const twin = slackHandoff('C1', {
-        slackEventType: 'message',
-        providerMessageTs: mention.providerMessageTs,
-      })
-      expect(await h.reader.handleSlackHandoff(mention)).toEqual(SATURATED)
+      const post = slackHandoff('C1')
+      const twin = slackHandoff('C1', { providerMessageTs: post.providerMessageTs })
+      expect(await h.reader.handleSlackHandoff(post)).toEqual(SATURATED)
       expect(await h.reader.handleSlackHandoff(twin)).toEqual(SATURATED)
       expect(noticeCalls(h.adapter)).toHaveLength(1)
 
@@ -2193,13 +2184,12 @@ describe('ChannelReader conversation queue saturation: notice, total bound, one 
       const first = slackHandoff('C1')
       expect(await h.enqueueHeld(first)).toEqual({ ok: true })
       await h.gate.waitEntered(first.providerEventId)
-      const mention = slackHandoff('C1', { slackEventType: 'app_mention', content: 'post P' })
+      const post = slackHandoff('C1', { content: 'post P' })
       const twin = slackHandoff('C1', {
-        slackEventType: 'message',
         content: 'post P',
-        providerMessageTs: mention.providerMessageTs,
+        providerMessageTs: post.providerMessageTs,
       })
-      expect(await h.reader.handleSlackHandoff(mention)).toEqual({ ok: true })
+      expect(await h.reader.handleSlackHandoff(post)).toEqual({ ok: true })
       expect(await h.reader.handleSlackHandoff(twin)).toEqual(SATURATED)
       expect(noticeCalls(h.adapter)).toHaveLength(1)
       expect(noticeCalls(h.adapter)[0]?.[1]).toBe(CONVERSATION_QUEUE_FULL_NOTICE)
@@ -2207,7 +2197,7 @@ describe('ChannelReader conversation queue saturation: notice, total bound, one 
       h.gate.release(first.providerEventId)
       await h.reader.flushConversationQueues()
       const authorizedEvents = h.gate.entered
-      expect(authorizedEvents.filter(id => id === mention.providerEventId)).toHaveLength(1)
+      expect(authorizedEvents.filter(id => id === post.providerEventId)).toHaveLength(1)
       expect(authorizedEvents.filter(id => id === twin.providerEventId)).toHaveLength(0)
       // Witness: both accepted jobs reached mcp-host, P once.
       expect(h.rpc.sendMessage).toHaveBeenCalledTimes(2)

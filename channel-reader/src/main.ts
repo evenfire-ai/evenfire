@@ -120,25 +120,7 @@ interface PendingApprovalState {
   updateStatusAfterDecision?: (content: string) => Promise<void>
 }
 
-type ProcessedProviderEvent =
-  | { seenAt: number }
-  /**
-   * A Slack `app_mention` was forwarded as text only because its file
-   * hydration failed. A later event for the same key that carries file
-   * descriptors runs as its own turn (R1-M1, owner decision D7) until one such
-   * job ends on a non-retryable path, which writes the plain record.
-   */
-  | { seenAt: number; fileShareSiblingMayRun: true }
-
-/**
- * Host delivery id of the Slack `message(file_share)` that runs as its own turn
- * after the `app_mention` for the same `ts` was forwarded without its files
- * (R1-M1). The Host keys deliveries on `messageId`, so the sibling needs an id
- * of its own to become a second task.
- */
-function slackFileShareSiblingDeliveryId(messageTs: string): string {
-  return `${messageTs}:file_share`
-}
+type ProcessedProviderEvent = { seenAt: number }
 
 /** Stale approval entries are cleaned up after this interval. */
 const PENDING_APPROVAL_TTL_MS = 10 * 60 * 1000 // 10 minutes
@@ -229,8 +211,11 @@ export const RESTART_QUEUE_DRAIN_TIMEOUT_MS = 10_000 // 10 seconds
 /**
  * The one reply sent when a conversation queue refuses a message or a button
  * click (per-conversation depth or total bound). It is conditional because the
- * refused copy can be the twin of a Slack post that was accepted (app_mention
- * and message for one post).
+ * refused copy can be the twin of a Slack post that was accepted: a Slack retry
+ * served by two workflow-approval-request-reader replicas, or the second copy
+ * that a pre-upgrade workflow-approval-request-reader forwards during a rolling
+ * upgrade. The provider-event dedupe runs inside the queued job, after the
+ * enqueue, and the queue key has no message `ts`.
  */
 export const CONVERSATION_QUEUE_FULL_NOTICE =
   'Too many messages are waiting in this chat. If you get no reply to this message once the current replies arrive, resend it or click the button again.'
@@ -1237,15 +1222,8 @@ export class ChannelReader {
       (parseToolApprovalAction(handoff.content || '') || handoff.workflowRunId
         ? 'block_actions'
         : 'event_callback')
-    const slackEventType: 'message' | 'app_mention' | undefined =
-      handoff.slackEventType === 'message' || handoff.slackEventType === 'app_mention'
-        ? handoff.slackEventType
-        : undefined
     const hasContentOrAttachments =
-      Boolean(handoff.content?.trim()) ||
-      attachments.length > 0 ||
-      handoffErrors.length > 0 ||
-      (slackEventType === 'app_mention' && slackEventKind === 'event_callback')
+      Boolean(handoff.content?.trim()) || attachments.length > 0 || handoffErrors.length > 0
     if (
       !hasContentOrAttachments ||
       !handoff.providerUserId?.trim() ||
@@ -1287,9 +1265,7 @@ export class ChannelReader {
       messageId: messageTs,
       ...(sessionThreadId ? { threadId: sessionThreadId } : {}),
       replyToMessageId: responseThreadTs,
-      slackThreadTs: inboundThreadTs,
       slackEventKind,
-      ...(slackEventType ? { slackEventType } : {}),
       ...(attachments.length > 0 ? { attachments } : {}),
       ...(handoffErrors.length > 0 ? { attachmentIngestErrors: handoffErrors } : {}),
       providerIdentity: {
@@ -2091,18 +2067,9 @@ export class ChannelReader {
       const priorProviderEvent = providerEventKey
         ? this.processedProviderEvents.get(providerEventKey)
         : undefined
-      // After a failed hydration of the `app_mention`, an event for the same key
-      // that carries file descriptors runs as the sibling turn (R1-M1, D7). The
-      // state is replaced by the plain record when that job ends on a
-      // non-retryable path, so a redelivery after a retryable ending still runs.
-      const runsAsFileShareSibling =
-        priorProviderEvent !== undefined &&
-        'fileShareSiblingMayRun' in priorProviderEvent &&
-        (msg.attachments?.length ?? 0) > 0
       if (
         providerEventKey &&
-        (this.inFlightProviderEvents.has(providerEventKey) ||
-          (priorProviderEvent !== undefined && !runsAsFileShareSibling))
+        (this.inFlightProviderEvents.has(providerEventKey) || priorProviderEvent !== undefined)
       ) {
         console.warn(`[Main] Duplicate provider message ignored: ${providerEventKey}`)
         continue
@@ -2197,42 +2164,6 @@ export class ChannelReader {
 
         const adapter = this.adapterForMessage(msg)
 
-        // Slack `event_callback` `app_mention` may arrive before `message(file_share)`
-        // with zero embedded files; hydrate single-message `files[]` once after auth (R9/R56/BR-02).
-        const slackEventType =
-          msg.slackEventType ??
-          (typeof msg.rawData?.slackEventType === 'string'
-            ? msg.rawData.slackEventType
-            : typeof msg.rawData?.eventType === 'string'
-              ? msg.rawData.eventType
-              : typeof msg.rawData?.type === 'string'
-                ? msg.rawData.type
-                : undefined)
-        const shouldHydrateSlackAttachments =
-          msg.channelType === 'slack' &&
-          msg.slackEventKind === 'event_callback' &&
-          (!runtimeMsg.attachments || runtimeMsg.attachments.length === 0) &&
-          slackEventType === 'app_mention' &&
-          Boolean(adapter?.hydrateMessageAttachments)
-        // A failed hydration (rate limit or Slack error) keeps the text. The end
-        // of the job records the dedupe key with `fileShareSiblingMayRun`, so the
-        // sibling `message(file_share)` for the same `ts` then runs as its own
-        // turn with its files, and every other event for that key is dropped
-        // (R1-M1, owner decision D7).
-        let hydrationFailed = false
-        if (shouldHydrateSlackAttachments && adapter?.hydrateMessageAttachments) {
-          const hydrated = await adapter.hydrateMessageAttachments({
-            channelId: msg.channelId,
-            messageTs: msg.messageId,
-            threadTs: msg.slackThreadTs ?? null,
-          })
-          if (!hydrated.ok) {
-            hydrationFailed = true
-          } else if (hydrated.attachments.length > 0) {
-            runtimeMsg = { ...runtimeMsg, attachments: hydrated.attachments }
-          }
-        }
-
         // Download & stream inbound provider attachments ONLY AFTER authorization succeeds (R17).
         const descriptors = runtimeMsg.attachments ?? []
         const attachmentIngestErrors: ChannelAttachmentIngestError[] = [
@@ -2246,7 +2177,7 @@ export class ChannelReader {
         )
         const totalAttachmentCount = descriptors.length + attachmentIngestErrors.length
         if (totalAttachmentCount > maxCount) {
-          if (providerEventKey && !hydrationFailed) {
+          if (providerEventKey) {
             this.processedProviderEvents.set(providerEventKey, { seenAt: Date.now() })
           }
           await this.sendReply(
@@ -2364,20 +2295,11 @@ export class ChannelReader {
           channelAttachmentIds.length === 0 &&
           boundedAttachmentIngestErrors.length === 0
         ) {
-          // When Slack `app_mention` hydration found 0 files on an attachment-only
-          // mention, do NOT record `providerEventKey` so the sibling `message(file_share)`
-          // for the same `ts` is not suppressed (BR-14 / V2).
-          if (providerEventKey && !shouldHydrateSlackAttachments) {
+          if (providerEventKey) {
             this.processedProviderEvents.set(providerEventKey, { seenAt: Date.now() })
           }
           continue
         }
-
-        // The sibling turn goes to the Host under its own delivery id; the text
-        // turn already used the Slack `ts` (R1-M1, D7).
-        const forwardMsg: Message = runsAsFileShareSibling
-          ? { ...runtimeMsg, messageId: slackFileShareSiblingDeliveryId(msg.messageId) }
-          : runtimeMsg
 
         // Forward to mcp-host
         console.log('[Main] Forwarding message to mcp-host...')
@@ -2386,14 +2308,14 @@ export class ChannelReader {
         if (adapter && msg.channelType !== 'email') {
           // Telegram, Slack, and Teams: use async progress flow with edit-in-place
           try {
-            const outcome = await this.handleMessageWithProgress(forwardMsg, adapter, traceContext)
+            const outcome = await this.handleMessageWithProgress(runtimeMsg, adapter, traceContext)
             if (outcome === 'retryable_error') {
               suppressPermanentDedupe = true
             }
           } catch (err) {
             console.error(`[Main] Progress flow failed, falling back:`, err)
             // Fall back to synchronous
-            const response = await this.rpcClient.sendMessage(forwardMsg, { traceContext })
+            const response = await this.rpcClient.sendMessage(runtimeMsg, { traceContext })
             if (response.success && response.status === 'waiting_approval' && response.approval) {
               const { taskId, requestId, userId } = response.approval
               console.log(`[Main] Tool approval needed (task: ${taskId}, request: ${requestId})`)
@@ -2478,12 +2400,7 @@ export class ChannelReader {
         }
 
         if (providerEventKey && !suppressPermanentDedupe) {
-          this.processedProviderEvents.set(
-            providerEventKey,
-            hydrationFailed
-              ? { seenAt: Date.now(), fileShareSiblingMayRun: true }
-              : { seenAt: Date.now() }
-          )
+          this.processedProviderEvents.set(providerEventKey, { seenAt: Date.now() })
         }
       } finally {
         if (providerEventKey) {
@@ -2494,12 +2411,11 @@ export class ChannelReader {
   }
 
   private providerEventDedupeKey(msg: Message): string | null {
-    // Canonical Slack `event_callback` identity deduplicates `app_mention` and
-    // `message(file_share)` for the same message `ts` across webhook replicas,
-    // while keeping per-click `providerEventId` for `block_actions` (R9, R59).
-    // Exception: after a failed hydration of the `app_mention`, the record
-    // carries `fileShareSiblingMayRun` and the `message(file_share)` runs as its
-    // own turn (R1-M1, owner decision D7; see `handleMessages`).
+    // Canonical Slack `event_callback` identity: one key per message `ts`. It
+    // drops a second handoff for the same post (a Slack retry served by another
+    // webhook replica, or the second copy a pre-upgrade
+    // workflow-approval-request-reader forwards), while `block_actions` keep
+    // their per-click `providerEventId`.
     if (
       msg.channelType === 'slack' &&
       msg.slackEventKind === 'event_callback' &&

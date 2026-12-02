@@ -289,12 +289,8 @@ export interface Message {
    * `RPCClient` sends it to mcp-host as `replyThreadId` (`undefined` as `null`).
    */
   replyToMessageId?: string | null
-  /** Inbound Slack `event.thread_ts` (even when `replyInThreads` is false). */
-  slackThreadTs?: string | null
   /** Slack handoff origin (`event_callback` vs `block_actions`). */
   slackEventKind?: 'event_callback' | 'block_actions'
-  /** Slack event type when originating from `event_callback` (`message` vs `app_mention`). */
-  slackEventType?: 'message' | 'app_mention'
   attachments?: ProviderAttachmentDescriptorV1[]
   channelAttachmentIds?: string[]
   attachmentIngestErrors?: ChannelAttachmentIngestError[]
@@ -420,25 +416,6 @@ export interface ChannelAdapter {
     descriptor: ProviderAttachmentDescriptorV1,
     options?: DownloadAttachmentOptions
   ): Promise<ChannelAttachmentDownloadResult>
-
-  /**
-   * Slack only: hydrate `files[]` descriptors for a single `app_mention` event
-   * that arrived without embedded file metadata. A failed Slack call is
-   * returned as `ok: false` (never as an empty list), so the caller can tell
-   * "no files" from "hydration failed".
-   */
-  hydrateMessageAttachments?(params: {
-    channelId: string
-    messageTs: string
-    threadTs?: string | null
-  }): Promise<
-    | { ok: true; attachments: ProviderAttachmentDescriptorV1[] }
-    | {
-        ok: false
-        code: 'slack_hydration_rate_limited' | 'slack_hydration_failed'
-        message: string
-      }
-  >
 }
 
 export interface AdapterCredentials {
