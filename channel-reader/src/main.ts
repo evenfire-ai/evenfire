@@ -97,6 +97,12 @@ interface PendingApprovalState {
    * card may. Matches the wire: the field is sent only when it is false.
    */
   alwaysApproveAllowed?: false
+  /**
+   * Marks that the user's decision on this task was recorded. A result read
+   * issued before it must not re-show the prompt (R855). Set only by the
+   * per-task progress flow, which owns the decision epoch.
+   */
+  recordApprovalDecision?: () => void
   updateStatusAfterDecision?: (content: string) => Promise<void>
 }
 
@@ -2136,6 +2142,13 @@ export class ChannelReader {
       // Latched by a Host terminal (event or read). No prompt edit sets the
       // token after it.
       let hostTerminalSeen = false
+      let approvalDecisionEpoch = 0
+      // Bumped synchronously by handleApprovalCommand when a decision on this
+      // task is recorded. A read captures the epoch before it is issued, and an
+      // answer read under an older epoch does not render the prompt (R855).
+      const recordApprovalDecision = () => {
+        approvalDecisionEpoch += 1
+      }
       let stream: { close: () => void; steps: ProgressStep[] } | undefined
       const closeStream = () => stream?.close()
       const streamSteps = () => stream?.steps ?? []
@@ -2249,7 +2262,17 @@ export class ChannelReader {
         alwaysApproveAllowed?: false
         shellCard?: ShellCardDescriptor
         notificationRendered: boolean
+        /** `approvalDecisionEpoch` as captured before the read being rendered was issued. */
+        readEpoch: number
       }): Promise<void> => {
+        // A read issued before the user's decision reports the approval that
+        // decision consumed (R855).
+        if (params.readEpoch !== approvalDecisionEpoch) {
+          console.log(
+            `[Main] Ignoring an approval prompt read before the decision (task: ${taskId}, request: ${params.requestId})`
+          )
+          return
+        }
         if (finalDelivered || terminalDeliveryStarted) return
         const approvalKey = this.pendingApprovalKey(msg)
         const existing = this.pendingApprovals.get(approvalKey)
@@ -2273,6 +2296,7 @@ export class ChannelReader {
           createdAt: new Date(),
           actionToken,
           ...lastingGrantState(params),
+          recordApprovalDecision,
           updateStatusAfterDecision: content => {
             undecidedRequestId = undefined
             resetPollDeadline()
@@ -2321,6 +2345,8 @@ export class ChannelReader {
         if (finalDelivered) return true
 
         finalDeliveryInFlight = (async () => {
+          // Captured before the read is issued (R855).
+          const readEpoch = approvalDecisionEpoch
           const result = await this.rpcClient.getTaskResult(taskId, msg)
           if (finalDelivered) return true
           if (!result || typeof result.status !== 'string') return false
@@ -2333,6 +2359,7 @@ export class ChannelReader {
               notificationRendered: Boolean(result.approval.notification),
               shellCard: readShellCard(result.approval.shellCard),
               ...lastingGrantState(result.approval),
+              readEpoch,
             })
             return false
           }
@@ -2581,6 +2608,8 @@ export class ChannelReader {
           let notificationRendered = false
           let grantState: { alwaysApproveAllowed?: false } = {}
           let shellCard = readShellCard(suspended.shellCard)
+          // Captured before the read is issued; the fallback render uses it too (R855).
+          const readEpoch = approvalDecisionEpoch
           try {
             const result = await this.rpcClient.getTaskResult(taskId, msg)
             if (
@@ -2603,6 +2632,7 @@ export class ChannelReader {
             notificationRendered,
             shellCard,
             ...grantState,
+            readEpoch,
           })
           // Release handleMessages's for loop. The stream stays open; the next
           // tool_start/tool_complete/suspended/terminal events keep firing.
@@ -2784,6 +2814,9 @@ export class ChannelReader {
         pending.channelId
       )
       if (result.success) {
+        // Right after the RPC succeeds, before any further await: a read in flight
+        // must not re-show the prompt (R855).
+        pending.recordApprovalDecision?.()
         this.pendingApprovals.delete(approvalKey)
         await pending.updateStatusAfterDecision?.('Denied. The tool will not be executed.')
         await this.sendReply(msg, 'Denied. The tool will not be executed.')
@@ -2818,6 +2851,9 @@ export class ChannelReader {
       return
     }
 
+    // Right after the RPC succeeds, before any further await: a read in flight
+    // must not re-show the prompt (R855).
+    pending.recordApprovalDecision?.()
     this.pendingApprovals.delete(approvalKey)
     // The Host ignores a lasting grant on an exact-invocation card. Do not tell
     // the user one was stored when this card was marked unable to store it.
