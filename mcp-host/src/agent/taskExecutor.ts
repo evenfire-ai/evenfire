@@ -39,6 +39,7 @@ import {
 import { compactConversation } from '../core/conversation/compaction'
 import { ConversationManager } from '../core/conversation/conversation'
 import { pendingApprovalWireFields } from '../core/conversation/pendingApprovalView'
+import { pendingApprovalDisplayNameOverride } from '../core/conversation/pendingApprovalView'
 import { deriveAutoTitle } from '../core/conversation/sessionTitle'
 import { LlmError, LlmErrorCode } from '../core/errors'
 import { ApprovalController } from '../core/extensions/approvalController'
@@ -366,6 +367,8 @@ interface TaskToolRegistry {
   /** Natives hidden from `tools[]` by native `auto`; empty in `direct`. */
   discoverableNatives: ToolDefinition[]
   bridge?: LoopConfig['bridge']
+  /** Exact internal membership from the task's completed native registration. */
+  nativeNames: ReadonlySet<string>
 }
 
 /**
@@ -1592,8 +1595,12 @@ export class TaskExecutor {
           // so the desktop distinguishes an OAuth-consent suspension from the
           // default HITL gate. Absent reason → 'approval_required' (back-compat).
           const wire = pendingApprovalWireFields(result.approval)
+          const capturedDisplayName =
+            this.task.source === 'channel' && this.task.sourceMessage?.channelType === 'rpc'
+              ? pendingApprovalDisplayNameOverride(result.approval)
+              : undefined
           reporter.emitSuspended(
-            getDisplayName(result.approval.tool_name),
+            capturedDisplayName ?? getDisplayName(result.approval.tool_name),
             result.approval.request_id,
             {
               reason: result.approval.reason ?? 'approval_required',
@@ -1811,7 +1818,13 @@ export class TaskExecutor {
       }
     }
 
-    const { registry, loopController, bridge, discoverableNatives } = await this.buildToolRegistry()
+    const {
+      registry,
+      loopController,
+      bridge,
+      discoverableNatives,
+      nativeNames = new Set<string>(),
+    } = await this.buildToolRegistry()
     const applicableToolCounters = registry
       .listDefinitions()
       .some(tool => tool.name === 'clerum__attachment_read')
@@ -1931,6 +1944,7 @@ export class TaskExecutor {
       // surrounding code already accesses `this.conversation!`.
       conversation: this.conversation!,
       loopController,
+      isVerifiedInternalTool: toolName => nativeNames.has(toolName),
       contextManager,
       progressReporter,
       maxIterations: this.executionBudget.remainingIterations,
@@ -2713,6 +2727,7 @@ export class TaskExecutor {
         // Native `auto` only: MCP presentation is unchanged (no MCP decision on
         // this path) but the bridge serves natives and keeps MCP tools callable.
         bridge,
+        nativeNames,
       }
     }
 
@@ -2744,6 +2759,7 @@ export class TaskExecutor {
       loopController: withNativePresentation(loopController),
       discoverableNatives,
       bridge,
+      nativeNames,
     }
   }
 

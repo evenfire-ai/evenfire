@@ -56,6 +56,12 @@ export const TOKEN_LEAK_REDACT_PATHS: readonly string[] = [
   '*.invitationToken',
   'body.invitationToken',
   'req.body.invitationToken',
+  // The same link token as the invitation routes read it: `req.params.token`
+  // and `req.body.token`. The top-level `token` entry above does not reach
+  // into a logged body or request.
+  'body.token',
+  'req.body.token',
+  'req.params.token',
 ]
 
 /** Asserted by unit tests so redactions can grow but never shrink. */
@@ -103,4 +109,7 @@ export const REQUIRED_REDACT_PATHS: readonly string[] = [
   '*.invitationToken',
   'body.invitationToken',
   'req.body.invitationToken',
+  'body.token',
+  'req.body.token',
+  'req.params.token',
 ]

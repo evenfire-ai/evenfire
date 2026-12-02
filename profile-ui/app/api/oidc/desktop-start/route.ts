@@ -48,8 +48,8 @@ async function postedDesktopValues(request: Request): Promise<DesktopLoginFragme
 
 /** The page a started-but-failed Desktop sign-in gets, from the start's failure. */
 function attemptFailure(error: unknown): Readonly<{ message: string; status: number }> {
-  // External REST's "Desktop sign-in is off here". Profile UI keeps any upstream 409, so the
-  // code, not the status, says which one this is.
+  // External REST's "Desktop sign-in is off here". The code, not the status, says which one this
+  // is: Profile UI keeps a 409 only with this code.
   if (error instanceof OidcProfileFlowError && error.code === 'desktop_sign_in_unavailable') {
     return { message: DESKTOP_SIGN_IN_COPY.unavailable, status: 409 }
   }

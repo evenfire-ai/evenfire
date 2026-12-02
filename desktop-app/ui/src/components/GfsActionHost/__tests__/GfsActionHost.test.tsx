@@ -990,12 +990,25 @@ describe('GfsActionHost — review round', () => {
     )
 
     h.open(await moveTarget(), 'move')
-    const moveDialog = await screen.findByRole('dialog', { name: /move/i })
+    // CI run 46650740891 spent 4,025ms in this test — asyncUtilTimeout is
+    // 4s — and the failure DOM was still the idle dialog (no banner, Move
+    // enabled). waitFor holds the act environment off until that deadline.
+    // Settle by turns inside act(), as the revocation test above does for
+    // this same dialog. The enabled check is a guard, not the fix: on this
+    // path the first paint already enables Move, but React would discard a
+    // click on a disabled button.
+    await settleUntil(() => {
+      const open = screen.queryByRole('dialog', { name: /move/i })
+      if (!open) return false
+      const moveHere = within(open).queryByRole('button', { name: 'Move here (Archive)' })
+      return moveHere !== null && !moveHere.hasAttribute('disabled')
+    })
+    const moveDialog = screen.getByRole('dialog', { name: /move/i })
     fireEvent.click(within(moveDialog).getByRole('button', { name: 'Move here (Archive)' }))
-
-    await waitFor(() =>
-      expect(within(moveDialog).getByText(/changed while you were moving it/)).toBeTruthy()
-    )
+    await settleUntil(() => {
+      const open = screen.queryByRole('dialog', { name: /move/i })
+      return open !== null && within(open).queryByText(/changed while you were moving it/) !== null
+    })
     expect(h.bridge.moveResource).not.toHaveBeenCalled()
     expect(dialog()).toBe(moveDialog)
     expect(h.host().hostMovingResourceId).toBeNull()

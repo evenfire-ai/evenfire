@@ -37,9 +37,19 @@ const UNAVAILABLE_COPY = "Desktop sign-in isn't available here."
 
 const fetchMock = vi.fn()
 
-function openAt(url: string) {
-  window.history.replaceState(null, '', url)
+function openAt(url: string, state: unknown = null) {
+  window.history.replaceState(state, '', url)
 }
+
+/** The fragment Desktop opens the page with, as the page keeps it in its history entry. */
+const SAVED_FRAGMENT = `#challenge=${CHALLENGE}&state=${STATE}`
+
+/**
+ * What Next's router keeps in a history entry. The page must not copy these keys into its own
+ * `replaceState` call: Next's patched `replaceState` copies them itself and passes a call that
+ * already carries `__NA` straight through without updating its own record of the URL.
+ */
+const NEXT_ROUTER_STATE = { __NA: true, __PRIVATE_NEXTJS_INTERNALS_TREE: ['', {}] }
 
 /** StrictMode runs each mount effect twice, as `next dev` does, so "once" can fail. */
 function renderPage() {
@@ -111,6 +121,62 @@ describe('Desktop sign-in page', () => {
     expect(mocks.navigateToDesktopApp).not.toHaveBeenCalled()
   })
 
+  it("removes the values from the address bar and keeps them in this tab's history entry", async () => {
+    openAt(
+      `${PROFILE_ROUTES.desktopLogin}#challenge=${CHALLENGE}&state=${STATE}`,
+      NEXT_ROUTER_STATE
+    )
+    answerActivated()
+
+    renderPage()
+
+    await findContinue()
+    await waitFor(() => expect(window.location.hash).toBe(''))
+    expect(window.location.pathname).toBe('/desktop-login')
+    expect(window.location.search).toBe('')
+    // Only the page's own key: a copy of Next's keys would bypass Next's URL update.
+    expect(window.history.state).toEqual({ desktopLogin: SAVED_FRAGMENT })
+  })
+
+  it("reads the values back from this tab's history entry after a reload", async () => {
+    openAt(PROFILE_ROUTES.desktopLogin, { ...NEXT_ROUTER_STATE, desktopLogin: SAVED_FRAGMENT })
+    answerActivated()
+
+    renderPage()
+
+    const button = await findContinue()
+    const form = button.closest('form')
+    expect(form).not.toBeNull()
+    if (!form) return
+    expect([...new FormData(form, button)]).toEqual([
+      ['desktopChallenge', CHALLENGE],
+      ['desktopState', STATE],
+    ])
+    // Nothing to clear: the entry is left as it was.
+    expect(window.history.state).toEqual({ ...NEXT_ROUTER_STATE, desktopLogin: SAVED_FRAGMENT })
+    expect(mocks.navigateToDesktopApp).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    ['a challenge one character short', `#challenge=${CHALLENGE.slice(1)}&state=${STATE}`],
+    ['an extra key', `#challenge=${CHALLENGE}&state=${STATE}&returnTo=desktop-setup`],
+  ])(
+    'checks a value from the history entry with the same strict parser: %s',
+    async (_name, saved) => {
+      openAt(PROFILE_ROUTES.desktopLogin, { desktopLogin: saved })
+      answerActivated()
+
+      renderPage()
+
+      expect(await screen.findByRole('alert')).toHaveTextContent(INVALID_COPY)
+      expect(screen.queryByRole('button')).toBeNull()
+      expect(fetchMock).not.toHaveBeenCalled()
+      // The launch proves the kept copy was read: with nothing read there is no state to answer.
+      expect(mocks.navigateToDesktopApp).toHaveBeenCalledOnce()
+      expect(mocks.navigateToDesktopApp).toHaveBeenCalledWith(UNAVAILABLE_LINK)
+    }
+  )
+
   it('treats values in the query string as an invalid link', async () => {
     openAt(`${PROFILE_ROUTES.desktopLogin}?challenge=${CHALLENGE}&state=${STATE}`)
     answerActivated()
@@ -139,6 +205,10 @@ describe('Desktop sign-in page', () => {
     expect(mocks.navigateToDesktopApp).toHaveBeenCalledWith(UNAVAILABLE_LINK)
     expect(screen.queryByRole('button')).toBeNull()
     expect(fetchMock).not.toHaveBeenCalled()
+    // The address bar is cleared on this branch too, and an invalid fragment is not kept.
+    await waitFor(() => expect(window.location.hash).toBe(''))
+    expect(window.location.pathname).toBe('/desktop-login')
+    expect(window.history.state).toEqual({})
   })
 
   it.each([
@@ -168,7 +238,7 @@ describe('Desktop sign-in page', () => {
     expect(screen.queryByRole('button')).toBeNull()
     expect(document.querySelector('form')).toBeNull()
     expect(fetchMock).not.toHaveBeenCalled()
-    // Only a single well-formed state may receive a link (design section 8).
+    // Only a single well-formed state may receive a link.
     if (link === null) {
       expect(mocks.navigateToDesktopApp).not.toHaveBeenCalled()
     } else {
@@ -210,6 +280,8 @@ describe('Desktop sign-in page', () => {
       expect(document.querySelector('form')).toBeNull()
       expect(fetchMock).toHaveBeenCalled()
       for (const [url] of fetchMock.mock.calls) expect(url).toBe(CONFIGURATION_PATH)
+      expect(window.location.hash).toBe('')
+      expect(window.history.state).toEqual({ desktopLogin: SAVED_FRAGMENT })
     }
   )
 

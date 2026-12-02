@@ -70,8 +70,9 @@ test('deleteManagedUser default caller path supplies generated idempotency and c
 test('createDesktopAuthorization posts an empty body to the desktop authorization route', async () => {
   const previousFetch = globalThis.fetch
   let request: { url: string; init?: RequestInit } | undefined
-  // Only the request is asserted. The answer has DesktopAuthorizationResponse's shape with the
-  // synthetic token DesktopSetupPanel.test.tsx uses.
+  // The answer has DesktopAuthorizationResponse's shape with the synthetic token
+  // DesktopSetupPanel.test.tsx uses. The test asserts the request, and that the answer is
+  // returned unchanged.
   const authorization = {
     authorizationToken: 'fixture-desktop-auth-token-00000',
     expiresInSeconds: 120,

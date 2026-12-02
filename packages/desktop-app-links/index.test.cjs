@@ -760,6 +760,36 @@ test('the error builder maps an unknown or missing refusal reason to failed', ()
   )
 })
 
+test('isDesktopLoginRefusalReason is the rule the error builder and the link parser follow', () => {
+  for (const reason of links.DESKTOP_LOGIN_REFUSAL_REASONS) {
+    assert.equal(links.isDesktopLoginRefusalReason(reason), true, reason)
+  }
+  const unlisted = [
+    'invitation_email_mismatch',
+    'NO_ACCOUNT',
+    ' no_account',
+    '',
+    'toString',
+    undefined,
+    null,
+    42,
+    ['no_account'],
+  ]
+  for (const reason of unlisted) {
+    assert.equal(links.isDesktopLoginRefusalReason(reason), false, String(reason))
+  }
+  for (const reason of [...links.DESKTOP_LOGIN_REFUSAL_REASONS, ...unlisted]) {
+    const parsed = links.parseDesktopLoginLink(
+      links.buildDesktopLoginErrorLink({ state: STATE, error: 'refused', reason })
+    )
+    assert.equal(
+      parsed.error,
+      links.isDesktopLoginRefusalReason(reason) ? 'refused' : 'failed',
+      String(reason)
+    )
+  }
+})
+
 test('the link parser reads a refused link with an unknown or missing reason as failed', () => {
   const failed = { kind: 'error', state: STATE, error: 'failed' }
 

@@ -110,6 +110,12 @@ export type DesktopLoginLink =
   | { kind: 'error'; state: string; error: 'cancelled' | 'unavailable' | 'failed' }
 
 /**
+ * True only for a reason in `DESKTOP_LOGIN_REFUSAL_REASONS`. It is the rule the error builder and
+ * the link parser use: any other reason becomes `failed`.
+ */
+export function isDesktopLoginRefusalReason(reason: unknown): reason is DesktopLoginRefusalReason
+
+/**
  * Returns `origin + DESKTOP_LOGIN_PATH` for an https URL of at most 2048 characters with no user
  * info, query or fragment and the exact `/desktop-login` pathname; otherwise null.
  */

@@ -126,6 +126,8 @@ evenfire://desktop-login?state=<state>&error=<error>[&reason=<reason>]
   or missing reason. It does not write a reason for any other error.
 - `parseDesktopLoginLink` reads `error=refused` with an unlisted or missing reason as
   `{ kind: 'error', state, error: 'failed' }`.
+- `isDesktopLoginRefusalReason` is that rule, exported so a page that shows a refusal beside the
+  link (Profile UI's callback) shows the failed copy whenever the link says `failed`.
 
 The builders throw on a bad state, code, environment or error. `parseDesktopLoginLink` returns
 `null` for:

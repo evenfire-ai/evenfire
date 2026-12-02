@@ -174,9 +174,13 @@ async function requestExternalWithHeaders<T>(
       typeof body.retrySameAttempt === 'boolean'
         ? body.retrySameAttempt
         : true
-    // 409 is External REST's "Desktop sign-in is off here" (desktop_sign_in_unavailable).
+    // A 409 is kept only as External REST's "Desktop sign-in is off here"
+    // (desktop_sign_in_unavailable), the one 409 the edge relays. Any other 409 is a 503.
+    const keptStatus =
+      [400, 404, 429, 503].includes(response.status) ||
+      (response.status === 409 && error === 'desktop_sign_in_unavailable')
     throw new OidcProfileFlowError(
-      [400, 404, 409, 429, 503].includes(response.status) ? response.status : 503,
+      keptStatus ? response.status : 503,
       error,
       retryableCode && retrySameAttempt !== false
     )

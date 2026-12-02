@@ -432,6 +432,9 @@ describe('document reader child runner', () => {
       const reason = new Error('document read cancelled')
       const pending = runDocumentJob(job(await longRunningWorkbook()), controller.signal)
       const child = await liveChild()
+      // Inside the shell-to-node exec window the kernel reads an empty cmdline (CI read '' here),
+      // so wait for node before reading it, as the sampler case above does.
+      await nodeRunning(child.pid!)
       // Liveness: the pid read below is the live reader, not a recycled pid.
       expect(await readFile(`/proc/${child.pid}/cmdline`, 'utf8')).toMatch(/worker\.(ts|js)/)
       await vi.waitFor(async () =>
