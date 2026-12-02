@@ -38,12 +38,12 @@ their build fails with "Cannot find module '@clerum/workflow-runtime-core'".
 
 From the repo root:
 
-| Command                | What it does                                                                                                  |
-| ---------------------- | ------------------------------------------------------------------------------------------------------------- |
-| `make test-unit-all`   | Checks the local service list against the CI matrix, then runs `npm test` in each service in `TEST_SERVICES`. |
-| `npm run format`       | Runs Prettier with `--write` over the projects and root files listed in `scripts/prettier/paths.mjs`.         |
-| `npm run format:check` | Same, with `--check`. Use it to see what the pre-commit hook would change.                                    |
-| `npm run style-rules`  | Runs the repo's frontend style rules (see [scripts/style-rules](scripts/style-rules/README.md)).              |
+| Command                | What it does                                                                                                                        |
+| ---------------------- | ----------------------------------------------------------------------------------------------------------------------------------- |
+| `make test-unit-all`   | Checks the local service list against the CI matrix and sharded test jobs, then runs `npm test` in each service in `TEST_SERVICES`. |
+| `npm run format`       | Runs Prettier with `--write` over the projects and root files listed in `scripts/prettier/paths.mjs`.                               |
+| `npm run format:check` | Same, with `--check`. Use it to see what the pre-commit hook would change.                                                          |
+| `npm run style-rules`  | Runs the repo's frontend style rules (see [scripts/style-rules](scripts/style-rules/README.md)).                                    |
 
 To run `mcp-host` on its own without Kubernetes, see
 [Single-service dev mode](docs/get-started/dev-mode.md). Dev mode is for
