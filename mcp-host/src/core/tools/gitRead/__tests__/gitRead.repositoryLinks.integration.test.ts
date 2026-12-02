@@ -502,6 +502,27 @@ describe('git_read repository links (P2–P4)', () => {
     ).resolves.toBeUndefined()
   })
 
+  it('the preflight gives the link walk the deadline of the call (N09)', async () => {
+    const repo = freshRepo()
+    const gitDir = fs.realpathSync(path.join(repo, '.git'))
+    for (let i = 0; i < 300; i++)
+      fs.mkdirSync(path.join(gitDir, 'many', `d${i}`), { recursive: true })
+    // A names-only log runs no other git under the call's timeout, so only
+    // the walk can answer timeout here.
+    const run = (timeoutMs: number) =>
+      runPreflight({
+        root: fx.root,
+        verifyCallerRoot: false,
+        gitPath,
+        params: params({ subcommand: 'log', directory: path.relative(fx.root, repo) }),
+        timeoutMs,
+        spawn: spawnGit,
+      })
+    expect(await run(1)).toEqual({ kind: 'refused', category: 'timeout' })
+    expect((await run(60_000)).kind).toBe('ok')
+    fs.rmSync(path.join(gitDir, 'many'), { recursive: true, force: true })
+  })
+
   it('a repository root configured through a symlink works', async () => {
     const linkedRoot = path.join(fx.base, 'ws-link')
     fs.symlinkSync(fx.root, linkedRoot)
