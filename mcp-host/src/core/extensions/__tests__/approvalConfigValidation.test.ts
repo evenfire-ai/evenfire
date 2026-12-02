@@ -1,5 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { logger } from '../../../logger'
+import type { NativeToolConfig } from '../../interfaces'
+import { knownNativeToolNames } from '../../tools/nativeToolRegistry'
 import { validateApprovalConfig } from '../approvalConfigValidation'
 import type { ApprovalConfig } from '../approvalTypes'
 
@@ -17,19 +19,27 @@ describe('validateApprovalConfig', () => {
     logSpy.mockRestore()
   })
 
-  it('names git_read among the conditionally registered tools (T10)', () => {
+  it('an override for git_read does not warn with the known set production builds (R3)', () => {
     const config: ApprovalConfig = {
       defaultPolicy: 'channel_users',
       channels: {},
       tools: { git_read: false },
     }
-    validateApprovalConfig(config, new Set(['shell_exec']), [])
-    const warnings = warnSpy.mock.calls.map((c: unknown[]) => String(c[1]))
-    expect(
-      warnings.some((w: string) =>
-        w.includes('conditional tool (memory/cron/desktop/workspace/git_read)')
-      )
-    ).toBe(true)
+    const nativeConfig: NativeToolConfig = {
+      workspacePath: '/tmp',
+      shellTimeout: 5000,
+      toolTimeout: 60000,
+      toolProgressInterval: 30000,
+      httpAllowlist: [],
+      envAllowlist: ['PATH'],
+      memoryMaxSize: 1048576,
+    }
+    validateApprovalConfig(config, knownNativeToolNames(nativeConfig), [])
+    expect(warnSpy).not.toHaveBeenCalled()
+    // The audit line shows the override took effect.
+    expect(logSpy.mock.calls.map((c: unknown[]) => String(c[1])).join('\n')).toContain(
+      'git_read=false'
+    )
   })
 
   it('emits no warnings or audit log when config has no tools field', () => {

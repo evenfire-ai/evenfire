@@ -29,9 +29,10 @@ export function validateApprovalConfig(
 
   for (const name of Object.keys(tools)) {
     if (!knownToolNames.has(name)) {
-      // The known set covers the always-on registry only. Conditionally
-      // registered tools (memory_*, cron_*, desktop_*, workspace, git_read
-      // when the git probe passes) are NOT
+      // The known set covers the always-on registry, plus git_read, which
+      // knownNativeToolNames always adds although a task registers it only
+      // when the git probe passes. Other conditionally registered tools
+      // (memory_*, cron_*, desktop_*, workspace) are NOT
       // listed here but their overrides ARE honored at runtime if/when those
       // tools register. So the message points at typo detection without
       // claiming the override was ignored.
@@ -39,7 +40,7 @@ export function validateApprovalConfig(
         { event: 'approval_config_unknown_tool', tool: name },
         `[approval-config] Override for native tool "${name}" — not in the ` +
           `always-on set. Verify this is the correct tool name. If "${name}" ` +
-          `is a conditional tool (memory/cron/desktop/workspace/git_read), the override ` +
+          `is a conditional tool (memory/cron/desktop/workspace), the override ` +
           `will apply at runtime. Always-on tools: ` +
           `${[...knownToolNames].sort().join(', ')}`
       )
