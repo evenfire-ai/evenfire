@@ -744,11 +744,19 @@ post it more than once for one message. With a new channel-reader and an old
 mcp-host, a message whose files all fail before upload loses the per-file
 failure notice. Text-only messages are unaffected by the image order.
 
-A Slack app built by hand without the `channels:history` and `groups:history`
-bot scopes stops answering mentions in channels and private channels after this
-upgrade. Add the scopes, reinstall the app (**Settings → Install App → Reinstall
-to Workspace**) and re-check the bot token. Apps installed from the generated
-manifest already hold them. While workflow-approval-request-reader itself rolls
+A Slack app built by hand that lacks the `message.channels` and `message.groups`
+bot event subscriptions, or the `channels:history` and `groups:history` bot
+scopes those events need, stops answering mentions in channels and private
+channels after this upgrade: an app subscribed only to `app_mention` does not
+answer new posts there. Subscribe to the events under **Event Subscriptions**
+and add the scopes together with `files:read` (see "Upgrading to file
+attachments" in the Slack how-to), then reinstall the app once (**Settings →
+Install App → Reinstall to Workspace**) and re-check the bot token. One
+reinstall grants every scope and event added before it; a scope added later
+needs another reinstall. Group DMs need `message.mpim` and `mpim:history` in
+the same way. Apps installed from the generated manifest already have the
+subscriptions and the history scopes.
+While workflow-approval-request-reader itself rolls
 to this release, a post that mentions the app after other text, or a mention
 with a file, can go unanswered, or be answered without its files, when Slack's
 two copies reach the old and the new pod; resend it.
