@@ -2700,6 +2700,19 @@ export class ChannelReader {
         }
       }
 
+      // The run shows a prompt the Host no longer waits on: drop the pause view
+      // and hand the run back to the poll loop. No edit and no Host call here;
+      // every caller checks first that the token is set (X24).
+      const recoverPauseView = () => {
+        undecidedRequestId = undefined
+        this.clearPendingApprovalForTask(msg, taskId)
+        approvalPromptDelivered = false
+        acceptProgressUpdates = true
+        startResultPollingFallback()
+        resetPollDeadline()
+        armRunTimer()
+      }
+
       stream = createProgressStream({
         mcpHostUrl: this.rpcClient.getBaseUrl(),
         taskId,
@@ -2711,6 +2724,9 @@ export class ChannelReader {
         },
         onActivity: () => {
           noteRunActivity()
+        },
+        onHostProgressEvent: () => {
+          if (undecidedRequestId !== undefined) recoverPauseView()
         },
         onSuspended: async suspended => {
           // Approval needed. Fetch the server-formatted notification (which
@@ -2729,32 +2745,73 @@ export class ChannelReader {
           // Captured before the read is issued; the fallback render uses it too (R855).
           const readEpoch = approvalDecisionEpoch
           const readOrder = (nextReadOrder += 1)
+          // The request the Host waits on, when the read names one, with the
+          // expiry that travels with that id.
+          let named: { requestId: string; expiresAt: number | undefined } | undefined
+          let readThrew = false
           try {
             const result = await this.rpcClient.getTaskResult(taskId, msg)
             if (
               result.success &&
               result.status === 'waiting_approval' &&
-              result.approval?.notification
+              result.approval?.requestId
             ) {
-              notification = result.approval.notification
-              notificationRendered = true
-              grantState = lastingGrantState(result.approval)
-              shellCard = readShellCard(result.approval.shellCard)
+              named = {
+                requestId: result.approval.requestId,
+                expiresAt: result.approval.expiresAt,
+              }
+              if (result.approval.notification) {
+                notification = result.approval.notification
+                notificationRendered = true
+                grantState = lastingGrantState(result.approval)
+                shellCard = readShellCard(result.approval.shellCard)
+              }
             }
           } catch (err) {
+            readThrew = true
             logCaughtError('error', 'approval_notification_fetch_failed', err, { taskId })
           }
-          await deliverApprovalPrompt({
-            requestId: suspended.requestId,
-            userId: msg.sender,
-            notification,
-            notificationRendered,
-            shellCard,
-            ...grantState,
-            expiresAt: suspended.expiresAt,
-            readEpoch,
-            readOrder,
-          })
+          // Decide on the state after the read: the token and the entry may
+          // have changed while it was in flight. S is what the run shows.
+          const runEntry = this.pendingApprovals.get(this.pendingApprovalKey(msg))
+          const shown =
+            undecidedRequestId ?? (runEntry?.taskId === taskId ? runEntry.requestId : undefined)
+          if (named) {
+            // Cell 1: prompt the request the Host names.
+            await deliverApprovalPrompt({
+              requestId: named.requestId,
+              userId: msg.sender,
+              notification,
+              notificationRendered,
+              shellCard,
+              ...grantState,
+              expiresAt: named.expiresAt,
+              readEpoch,
+              readOrder,
+            })
+          } else if (shown === undefined || shown === suspended.requestId) {
+            // Cell 2: no prompt shown, or this event's own: the generic prompt.
+            await deliverApprovalPrompt({
+              requestId: suspended.requestId,
+              userId: msg.sender,
+              notification,
+              notificationRendered,
+              shellCard,
+              ...grantState,
+              expiresAt: suspended.expiresAt,
+              readEpoch,
+              readOrder,
+            })
+          } else if (
+            readThrew &&
+            undecidedRequestId !== undefined &&
+            undecidedRequestId !== suspended.requestId
+          ) {
+            // Cell 3: the run shows another request and the Host could not be
+            // read; this event proves that request is no longer the pause.
+            recoverPauseView()
+          }
+          // Cell 4: the run shows another request; the loop or the next event decides.
           // Release handleMessages's for loop. The stream stays open; the next
           // tool_start/tool_complete/suspended/terminal events keep firing.
           resolveOnce()
