@@ -3,7 +3,7 @@
 # that skips install scripts and a builder that ships node_modules with the
 # toolchain and the Node headers setting, and names what a builder misses. It
 # also fails a stage that copies a builder's node_modules and installs a
-# toolchain, which would ship the compiler in the image.
+# toolchain package with apk or apt.
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
