@@ -331,7 +331,12 @@ needs a mention while **Only reply when mentioned** is set. The gate
 (`slackCanUseEvent` in `workflow-approval-request-reader/src/server.ts`)
 accepts only messages that mention the app (anywhere in the text when Slack
 identifies the receiving bot; otherwise the message must start with a
-mention), posts edited to add the mention, and `/approve` / `/deny`. Thread
+mention), `/approve` / `/deny`, and Slack's `app_mention` events. Before the
+gate runs, `normalizeSlackMessage` in
+`workflow-approval-request-reader/src/decisionHandler.ts` drops every
+`app_mention` that is not for an edited post, which is how a post edited to
+add the mention gets answered; for a new post the `message` copy is the one
+that counts. Thread
 identity is used to decide where to post a reply, never whether to accept one. If threaded back-and-forth without
 tagging is what you want, turn **Only reply when mentioned** off, and accept
 that the agent then sees every message in that conversation. DMs never need a
