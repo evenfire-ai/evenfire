@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { readFileSync } from 'node:fs'
+import { createRequire } from 'node:module'
 import type { AddressInfo } from 'node:net'
 import path from 'node:path'
 import { SlackAdapter } from '../channels/slack'
@@ -915,7 +915,9 @@ function contractVectors(): {
   plainMessage: SlackMessageHandoff
   messageWithFilesStrippedMention: SlackMessageHandoff
 } {
-  return JSON.parse(readFileSync(CONTRACT_VECTORS_PATH, 'utf8'))
+  // require caches the parsed JSON: clone it so each caller gets its own copy, as a
+  // fresh parse did.
+  return structuredClone(createRequire(__filename)(CONTRACT_VECTORS_PATH))
 }
 
 /** `PROVIDER_EVENT_DEDUPE_TTL_MS` in `main.ts`. */
