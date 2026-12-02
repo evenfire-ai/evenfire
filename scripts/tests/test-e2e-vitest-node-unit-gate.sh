@@ -35,38 +35,11 @@ require_step_gate() {
   fi
 }
 
-require_step_after() {
-  local file="$1"
-  local later_step="$2"
-  local earlier_step="$3"
-  local description="$4"
-  if ! awk -v later="${later_step}" -v earlier="${earlier_step}" '
-    { line[NR] = $0 }
-    END {
-      later_line = 0
-      for (i = 1; i <= NR; i++) {
-        if (line[i] == "      - name: " later) { later_line = i; break }
-      }
-      if (later_line == 0) { printf("missing step: %s\n", later) > "/dev/stderr"; exit 1 }
-      earlier_line = 0
-      for (i = 1; i < later_line; i++) {
-        if (line[i] == "      - name: " earlier) earlier_line = i
-      }
-      if (earlier_line == 0) {
-        printf("step is not preceded by %s: %s\n", earlier, later) > "/dev/stderr"
-        exit 1
-      }
-    }
-  ' "${file}"; then
-    echo "expected ${description}" >&2
-    exit 1
-  fi
-}
-
-# Every shard job has a shard-1 gate and a Build step, so the two checks above
-# also hold when the step moves into another service's shard job. This one
-# tracks the 2-space job ids and requires the step inside `job`, after a step
-# named `earlier_step` in that same job.
+# Every shard job has a shard-1 gate and a Build step, so the gate check above
+# also holds when the step moves into another service's shard job, and so
+# would a file-wide "after Build" check. This one tracks the 2-space job ids
+# and requires the step inside `job`, after a step named `earlier_step` in
+# that same job.
 require_step_in_job_after() {
   local file="$1"
   local job="$2"
@@ -199,8 +172,6 @@ require_contains "${WORKFLOW}" "tests/e2e/fixtures/image-capabilities/provider.t
 require_step_gate "${WORKFLOW}" "Test image-capabilities fixtures and runner" \
   "matrix.shard == 1" \
   "image-capabilities step shard-1 gate"
-require_step_after "${WORKFLOW}" "Test image-capabilities fixtures and runner" "Build" \
-  "image-capabilities step ordered after Build in the same job"
 require_step_in_job_after "${WORKFLOW}" "mcp-host-shards" \
   "Test image-capabilities fixtures and runner" "Build" \
   "image-capabilities step inside mcp-host-shards, after that job's Build"

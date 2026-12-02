@@ -757,7 +757,7 @@ jobs:
         if: matrix.service == 'profile-ui'
         run: timeout 900s docker build --target builder -f profile-ui/Dockerfile .
 
-      - name: Test the pinned-suite checker
+      - name: Test the pinned-suite checker and the shard verifier
         if: matrix.service == 'gfs-controller'
         run: node scripts/tests/run-node-test-files.mjs scripts/ci/assert-pinned-vitest-suites.test.mjs scripts/ci/verify-vitest-shards.test.mjs
 

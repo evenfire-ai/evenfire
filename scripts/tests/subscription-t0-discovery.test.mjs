@@ -430,7 +430,7 @@ ${step}
         run: npm test
 `
   createFile(fixture.root, workflow, workflowWith(`      - name: Test calibration
-        if: matrix.service == 'desktop-app'
+        if: matrix.shard == 1
         run: |
           node scripts/tests/run-node-test-files.mjs \\
             scripts/tests/other.test.mjs \\
