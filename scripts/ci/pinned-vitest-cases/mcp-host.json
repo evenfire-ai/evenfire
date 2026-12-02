@@ -3641,7 +3641,7 @@
   },
   {
     "suite": "gitRead.repositoryLinks.integration.test.ts",
-    "fullName": "git_read repository links (P2–P4) worktree_list refuses a recorded worktree outside the root or recorded relatively; other calls run"
+    "fullName": "git_read repository links (P2–P4) worktree_list refuses a recorded worktree outside the root, absolute or relative; other calls run"
   },
   {
     "suite": "gitRead.repositoryLinks.integration.test.ts",
@@ -4358,5 +4358,105 @@
   {
     "suite": "gitReadAdmission.integration.test.ts",
     "fullName": "git_read reads follow file_read guardrail rules a file_read rule that matches no file inside the read does not block it (#1703)"
+  },
+  {
+    "suite": "gitRedirect.test.ts",
+    "fullName": "matchTypedGitRead git rev-list --count --all is expressible as git_read: true"
+  },
+  {
+    "suite": "gitRedirect.test.ts",
+    "fullName": "matchTypedGitRead git shortlog -s -n HEAD is expressible as git_read: true"
+  },
+  {
+    "suite": "gitRedirect.test.ts",
+    "fullName": "matchTypedGitRead git rev-list --all is expressible as git_read: false"
+  },
+  {
+    "suite": "gitRedirect.test.ts",
+    "fullName": "matchTypedGitRead git shortlog HEAD is expressible as git_read: false"
+  },
+  {
+    "suite": "gitRedirect.test.ts",
+    "fullName": "matchTypedGitRead git shortlog -s is expressible as git_read: false"
+  },
+  {
+    "suite": "gitRedirect.test.ts",
+    "fullName": "matchTypedGitRead git for-each-ref --format=%(worktreepath) is expressible as git_read: false"
+  },
+  {
+    "suite": "gitRedirect.test.ts",
+    "fullName": "matchTypedGitRead git tag --sort=-v:refname is expressible as git_read: false"
+  },
+  {
+    "suite": "gitRedirect.test.ts",
+    "fullName": "matchTypedGitRead git branch --sort=authordate is expressible as git_read: false"
+  },
+  {
+    "suite": "gitRedirect.test.ts",
+    "fullName": "matchTypedGitRead git log --max-count=5000 is expressible as git_read: false"
+  },
+  {
+    "suite": "gitRedirect.test.ts",
+    "fullName": "matchTypedGitRead git for-each-ref refs/heads refs/tags is expressible as git_read: false"
+  },
+  {
+    "suite": "approvalConfigValidation.test.ts",
+    "fullName": "validateApprovalConfig names git_read among the conditionally registered tools (T10)"
+  },
+  {
+    "suite": "gitRead.alternates.integration.test.ts",
+    "fullName": "git_read alternates reader (P5) an entry is resolved from its bytes as git reads them (N01)"
+  },
+  {
+    "suite": "gitRead.alternates.integration.test.ts",
+    "fullName": "git_read alternates reader (P5) an entry whose bytes are not UTF-8 is refused (N01)"
+  },
+  {
+    "suite": "gitRead.definition.test.ts",
+    "fullName": "git_read definition states the entry count log and reflog show without max_count (N08)"
+  },
+  {
+    "suite": "gitRead.definition.test.ts",
+    "fullName": "gitReadFileReads a REV:PATH revision with literal paths reads the whole workspace, not the paths (N07)"
+  },
+  {
+    "suite": "gitRead.index.integration.test.ts",
+    "fullName": "git_read refuses an index that names paths outside the worktree a name that does not decode exactly is refused (N01)"
+  },
+  {
+    "suite": "gitRead.preflightParse.test.ts",
+    "fullName": "git_read config preflight (P6) runPreflight config step a failed config step names its cause for the log (N10)"
+  },
+  {
+    "suite": "gitRead.preflightParse.test.ts",
+    "fullName": "git_read config preflight (P6) runPreflight config step the tool logs the failed step and returns only the fixed text (N10)"
+  },
+  {
+    "suite": "gitRead.remoteCredentials.integration.test.ts",
+    "fullName": "git_read remote strips URL credentials remote output past the buffer is cut at a line and stripped (N03)"
+  },
+  {
+    "suite": "gitRead.remoteCredentials.integration.test.ts",
+    "fullName": "git_read remote strips URL credentials withoutUrlCredentials strips scp-form and scheme userinfo (N03)"
+  },
+  {
+    "suite": "gitRead.repositoryLinks.integration.test.ts",
+    "fullName": "git_read repository links (P2–P4) a link from git state to a workspace file is refused; hooks may link into the workspace (N05)"
+  },
+  {
+    "suite": "gitRead.repositoryLinks.integration.test.ts",
+    "fullName": "git_read repository links (P2–P4) a repository path git prints that does not decode exactly is refused (N01)"
+  },
+  {
+    "suite": "gitRead.repositoryLinks.integration.test.ts",
+    "fullName": "git_read repository links (P2–P4) worktree_list judges recorded worktrees without blocking the event loop (N02)"
+  },
+  {
+    "suite": "gitRead.repositoryLinks.integration.test.ts",
+    "fullName": "git_read repository links (P2–P4) worktree_list judges the path git prints, not a trimmed reading of the record (N02)"
+  },
+  {
+    "suite": "gitRead.repositoryLinks.integration.test.ts",
+    "fullName": "git_read repository links (P2–P4) the preflight gives the link walk the deadline of the call (N09)"
   }
 ]
