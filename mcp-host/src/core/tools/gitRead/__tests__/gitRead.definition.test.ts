@@ -246,6 +246,13 @@ describe('gitReadFileReads', () => {
     })
   })
 
+  it('a REV:PATH revision with literal paths reads the whole workspace, not the paths (N07)', () => {
+    // `HEAD:secret.txt` reads secret.txt whatever `paths` names.
+    const params = { subcommand: 'show', revisions: ['HEAD:secret.txt'], paths: ['pub'] }
+    expect(checkGitReadParams(params).ok).toBe(true)
+    expect(gitReadFileReads(params)).toEqual({ paths: ['.'], wholeWorkspace: true })
+  })
+
   it('any other content call reads the whole workspace', () => {
     for (const params of [
       { subcommand: 'grep', pattern: 'x' },
