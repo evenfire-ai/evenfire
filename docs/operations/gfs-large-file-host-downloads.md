@@ -129,8 +129,8 @@ a new ID, after fresh GFS authorization.
 
 - The working directory and `HOME` are the caller workspace. A supplied allowlisted or dynamic `HOME` cannot relocate execution outside it.
 - `shell_exec`, `http_request`, `cron_manage` and `git_read` are approved per
-  tool. A plain approval of one of them covers that tool for the rest of the
-  current task: every iteration, including resumes after other approvals in
+  tool. In manual (and for `cron_manage` in every mode), a plain approval of
+  one of them covers that tool for the rest of the current task: every iteration, including resumes after other approvals in
   the same task. The next user message starts a new task and asks again. An
   "always" approval keeps the tool approved for later tasks of the
   conversation while the conversation stays in memory. Either approval stores

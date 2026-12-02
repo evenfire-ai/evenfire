@@ -27,7 +27,10 @@ const PLAIN_NAME = /^[A-Za-z0-9._-]+$/
 const EXCLUDE = ':(exclude,top,glob)'
 
 /**
- * The exclusion pathspecs appended to every content call (G-P1). Each magic
+ * The exclusion pathspecs appended to every content call that takes
+ * pathspecs (G-P1): `show`, `diff`, `grep` and `log` without `follow`.
+ * `blame`, `cat_file` and `log --follow` take none: each names one path,
+ * which validation and the preflight check instead. Each magic
  * word is load-bearing: without `/**` the directory forms leak, without `glob`
  * the root `state.db` and the directory forms leak, and without `top` a call
  * from a subdirectory leaks every form outside it. Built from the protected
@@ -104,7 +107,8 @@ export function isRevisionPath(revision: string): boolean {
 /**
  * True for a call that can return file content: `show`, `diff`, `grep`,
  * `blame`, `cat_file`, or `log` with a patch, a word diff, a context size or a
- * pickaxe. Other calls return names and ids only.
+ * pickaxe. Other calls return names, ids and metadata (commit messages,
+ * authors, dates, sizes), never file content.
  */
 export function isContentCall(params: {
   subcommand: string

@@ -257,7 +257,7 @@ describe('HostApprovalSection — component', () => {
   })
 
   describe('edit mode', () => {
-    it('clicking Edit reveals all 12 always-on rows alphabetically', () => {
+    it('clicking Edit reveals all 13 native tool rows alphabetically', () => {
       render(
         <HostApprovalSection
           initialTools={undefined}

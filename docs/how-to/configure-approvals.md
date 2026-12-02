@@ -34,9 +34,9 @@ resolve. For `status`, and for `grep` and `diff` of the worktree, it also
 refuses an index that names paths outside the worktree, and for a worktree
 `grep` an index path whose leading directory is a link. It also refuses
 revisions in git notes history. In `auto`, a call that returns only names,
-ids and metadata such as blob ids, line counts, sizes and rename similarity (`status`, `log` without a
+ids and metadata such as commit messages, author names and emails, blob ids, line counts, sizes and rename similarity (`status`, `log` without a
 patch, branches, tags, refs, `remote`, listings) runs with no card, and that metadata
-can describe any committed file, platform-managed paths included; a call that can return file content (`show`, `diff`, `grep`,
+can describe any committed file, platform-managed paths included; a call that can return file content (`show` and `diff`, even with `name_only` or `stat`, `grep`,
 `blame`, `cat_file`, `log` with a patch or pickaxe) shows a card for that one
 call. `remote` prints each URL with its user name and password replaced by
 `***`, in every mode. Its approval follows the shell and `file_read`:
@@ -155,7 +155,7 @@ choice, so raising it again restores that choice.
 | Mode | What a gated call does |
 | --- | --- |
 | `manual` | Today's card. The classifier is not called. |
-| `auto` | Judges `shell_exec` on the models below. Read-only commands inside the workspace run; anything else shows the shell card. A typed `git` command that only lists repository state (`git status`, `git log` without a patch, branch and tag listings) is answered once with a pointer to `git_read` instead, when no guardrail rule is configured and you have not denied the shell in that session; sending it again takes the shell path. `http_request` runs with no card, and so does a `git_read` call that returns only names and ids; a `git_read` call that can return file content shows a card. Every other tool still shows a card. |
+| `auto` | Judges `shell_exec` on the models below. Read-only commands inside the workspace run; anything else shows the shell card. A typed `git` command that only lists repository state (`git status`, `git log` without a patch, branch and tag listings) is answered once with a pointer to `git_read` instead, when no guardrail rule is configured and you have not denied the shell in that session; sending it again takes the shell path. `http_request` runs with no card, and so does a `git_read` call that returns only names, ids and metadata (commit messages, authors, dates, sizes); a `git_read` call that can return file content shows a card. Every other tool still shows a card. |
 | `allow_all` | Runs every call that would have shown a card, except two. `cron_manage` asks exactly when manual would (see below). A guardrail `ask` (an explicit `ask` rule, or the `unmatched_ask` default of a Host with guardrail rules) still shows its card. |
 
 `cron_manage` asks exactly when manual would, in every mode. A task grant

@@ -213,7 +213,6 @@ function isInside(real: string, root: string): boolean {
   return real === root || isWithinDirectory(real, root)
 }
 
-/** Inside the real root and not into protected state. */
 /**
  * The path the kernel opens for `file`: each link is followed before the `..`
  * after it, as open(2) does, and as git sees the path. `fs.realpathSync`
@@ -276,6 +275,7 @@ function readRegularFile(file: string, maxBytes: number): Buffer | null {
   }
 }
 
+/** Inside the real root and not into protected state. */
 function confine(real: string, realRoot: string): void {
   if (!isInside(real, realRoot)) throw new GitReadRefusal('directory_outside_workspace')
   if (isProtectedRealPath(real, realRoot)) throw new GitReadRefusal('directory_protected')

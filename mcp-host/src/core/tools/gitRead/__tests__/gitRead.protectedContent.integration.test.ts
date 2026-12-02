@@ -1,6 +1,7 @@
 /**
- * G-P1…G-P8: git_read never returns the content of a protected path, in any
- * revision, the stash, the index or the worktree. The fixture puts protected
+ * G-P1…G-P8: git_read does not return the content of a protected path it can
+ * name, in any revision, the stash, the index or the worktree (names-only
+ * metadata, such as blob ids and sizes, can still describe one). The fixture puts protected
  * files in history, renames one out, re-adds them, and puts them on a side
  * branch, in the stash, in the index and behind blob tags. Every refusal or
  * "no needle" row has a control: real git without the rule prints a needle.

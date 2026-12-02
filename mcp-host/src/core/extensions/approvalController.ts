@@ -32,12 +32,14 @@ import type { Conversation } from '../types'
 import { oneShotMatches } from './approvalMatch'
 
 /**
- * Native tools whose approval is scoped to the tool itself. A plain approval
- * stores the name in `task_approved_tools`, so the tool runs without a new card
+ * Native tools whose approval is scoped to the tool itself. In manual (and for
+ * `cron_manage` in every mode), a plain approval stores the name in
+ * `task_approved_tools`, so the tool runs without a new card
  * for the rest of the current task, including after resumes; the next user
  * message starts a new task and asks again. An "always" approval stores it in
  * `auto_approved_tools`, which covers later tasks while the conversation stays
- * in memory. Neither survives a cold resume.
+ * in memory. Neither survives a cold resume. Outside manual, approving a card
+ * covers that one call and stores no grant.
  */
 export const SESSION_SCOPED_APPROVAL_TOOLS: ReadonlySet<string> = new Set([
   'shell_exec',

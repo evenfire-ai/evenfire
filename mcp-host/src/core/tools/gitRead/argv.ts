@@ -4,9 +4,9 @@
  * accepts it), and the content calls get the protected-path exclusions after
  * the model's paths, so a model pathspec can never re-include them.
  *
- * `--end-of-options` is used where git accepts it; `blame`, `grep`,
- * `rev-parse` and `ls-tree` do not, and the revision pattern (no leading `-`)
- * is the guard there.
+ * `--end-of-options` comes before the revisions of every subcommand but
+ * `blame`, `grep`, `rev-parse` and `ls-tree`; there the revision pattern (no
+ * leading `-`) is the guard.
  */
 import type { GitReadParams } from './definition'
 import { isContentCall, protectedExcludePathspecs } from './protectedContent'

@@ -508,7 +508,8 @@ const PATHSPEC_MAGIC = /[*?[\\]/
  * The workspace files a `git_read` call reads, for the guardrail `file_read`
  * rules (`Tool.fileReads`).
  *
- * - A call that returns only names and ids reads no file content: `undefined`.
+ * - A call that returns only names, ids and metadata reads no file content:
+ *   `undefined`.
  * - A content call with literal paths and no `REV:PATH` reads those paths and
  *   everything under them (`subtrees`): a path can name a directory.
  * - Any other content call, including `follow` (history under earlier names is
