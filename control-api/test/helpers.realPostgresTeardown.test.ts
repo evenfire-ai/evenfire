@@ -380,7 +380,7 @@ describe('endPoolAndWaitForClients against a real pg Pool and a PG wire stub', (
     }
   )
 
-  it.skip('resolves when a client still connecting at end() fails to connect', async () => {
+  it('resolves when a client still connecting at end() fails to connect', async () => {
     const stub = await startPgWireStub({ dropEveryConnection: true })
     try {
       const pool = stubPool(stub.port)
