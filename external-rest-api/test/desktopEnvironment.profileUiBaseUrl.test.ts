@@ -34,7 +34,7 @@ afterEach(() => {
   vi.resetModules()
 })
 
-describe('GET /desktop/environment profileUiBaseUrl (I-1)', () => {
+describe('GET /desktop/environment always carries profileUiBaseUrl, an origin or null', () => {
   it('always carries the key, null when the variable is absent', async () => {
     const res = await getEnvironment()
 
@@ -81,7 +81,7 @@ describe('GET /desktop/environment profileUiBaseUrl (I-1)', () => {
   })
 })
 
-describe('profileUiBaseUrl is additive (I-6)', () => {
+describe('profileUiBaseUrl is additive: the other fields keep their exact shape', () => {
   it('leaves the other fields exactly as the route returned them before', async () => {
     const res = await getEnvironment()
 
@@ -101,7 +101,7 @@ describe('profileUiBaseUrl is additive (I-6)', () => {
   })
 })
 
-describe('config.desktopProfileUiBaseUrl startup (I-2)', () => {
+describe('config.desktopProfileUiBaseUrl at startup: invalid input publishes null and warns once without the raw value', () => {
   it('starts with null and exactly one warning that never echoes the raw value', async () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
     vi.stubEnv(ENV_NAME, 'https://operator:hunter2@profile.example.com/app')
