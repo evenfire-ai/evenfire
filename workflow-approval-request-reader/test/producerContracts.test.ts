@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { handoffSlackMessageToChannelReader } from '../src/channelReaderClient.js'
 import type { ReaderConfig } from '../src/config.js'
-import { verifySlackTargetSignature } from '../src/controlApiClient.js'
+import { resolveTeamsTarget, verifySlackTargetSignature } from '../src/controlApiClient.js'
 import { normalizeSlackEventMessage } from '../src/decisionHandler.js'
 
 // The 200 bodies control-api's verify-signature route returns, for a request with
@@ -24,6 +24,12 @@ const VERIFY_SIGNATURE_REQUEST_BODY_REQUIRED = new URL(
 )
 const VERIFY_SIGNATURE_REQUEST_BODY_NOT_REQUIRED = new URL(
   '../../control-api/test/fixtures/verify-signature-slack-request-body-not-required.json',
+  import.meta.url
+)
+// The 200 body control-api's Teams target resolve route returns; its own route test
+// asserts the route output equals this file.
+const CONTROL_API_TEAMS_RESOLVE_BODY = new URL(
+  '../../control-api/test/fixtures/teams-resolve-success-body.json',
   import.meta.url
 )
 
@@ -142,6 +148,22 @@ describe('bodies exchanged with the real producers and consumers', () => {
       expect(JSON.parse(String(init.body))).toEqual(fixture)
     }
   )
+
+  it("resolveTeamsTarget accepts the 200 body control-api's resolve route produces", async () => {
+    const body = readBody(CONTROL_API_TEAMS_RESOLVE_BODY)
+    const fetchMock = vi.fn().mockResolvedValue({ ok: true, status: 200, json: async () => body })
+    vi.stubGlobal('fetch', fetchMock)
+
+    await expect(resolveTeamsTarget(cfg(), { targetId: 'teams:target-a' })).resolves.toEqual(body)
+    expect(fetchMock).toHaveBeenCalledOnce()
+    const [url, init] = fetchMock.mock.calls[0]! as [string, RequestInit]
+    expect(String(url)).toBe(
+      `http://control-api:8090/api/v1/internal/workflow-approval-reader/teams-targets/${encodeURIComponent(
+        'teams:target-a'
+      )}/resolve`
+    )
+    expect(init.method).toBe('GET')
+  })
 
   it('posts the slack.message hand-off body channel-reader consumes', async () => {
     const payload = {

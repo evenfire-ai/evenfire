@@ -1,0 +1,12 @@
+{
+  "ok": true,
+  "hostRef": "sandbox-recipes/agent-a",
+  "communicationChannelRef": "channels/teams-bot",
+  "providerWorkspaceId": "tenant-1",
+  "appId": "teams-app-1",
+  "appName": "evenfire",
+  "tenantId": "tenant-1",
+  "replyOnlyWhenMentioned": true,
+  "channelName": "teams-bot",
+  "channelNamespace": "channels"
+}
