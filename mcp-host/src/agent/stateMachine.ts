@@ -1145,6 +1145,9 @@ export class AgentStateMachine extends EventEmitter {
       requestId: approval.request_id,
       userId,
       notification: notificationMsg,
+      // X15 — the pause's single stamp (epoch ms), so the stored approval and
+      // the poll answer carry the same expiry as the row and the stream.
+      expiresAt,
       // U5 — carry the connect discriminator and the grant eligibility down the
       // polling chain (messageHandler → pendingTaskResults → handleTaskResult),
       // from the same projection as the SSE `suspended` event.

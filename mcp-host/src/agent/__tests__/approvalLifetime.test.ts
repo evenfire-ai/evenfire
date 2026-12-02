@@ -198,8 +198,14 @@ describe('approval lifetime', () => {
       vi.useRealTimers()
     })
 
-    it('S12: one stamp reaches the row, the live entry and the stream', async () => {
+    it('S12: one stamp reaches the row, the live entry, the stream and the poll', async () => {
       const h = harness({ approvalTimeout: 0, approvalLifetimeMs: LIFETIME }, tempDb())
+      // The poll's source: the `tool:approval_needed` data the message
+      // handlers store (the stored answer itself is pinned by S56).
+      const needed: Array<Record<string, unknown>> = []
+      h.agent.on('tool:approval_needed', (ev: { data: unknown }) =>
+        needed.push(ev.data as Record<string, unknown>)
+      )
 
       const first = await pause(h, 'task-s12-a', 'req-s12-a')
       const stamp = T0 + LIFETIME
@@ -210,11 +216,13 @@ describe('approval lifetime', () => {
       expect(row).toBeGreaterThan(T0)
       expect(entry?.expiresAt).toBeGreaterThan(T0)
       expect(suspended).toHaveLength(1)
+      expect(needed).toHaveLength(1)
       // F4: one value on every surface.
       expect(row).toBe(stamp)
       expect(entry?.expiresAt).toBe(stamp)
       expect(suspended[0].data.requestId).toBe('req-s12-a')
       expect(suspended[0].data.expiresAt).toBe(stamp)
+      expect(needed[0]).toMatchObject({ requestId: 'req-s12-a', expiresAt: stamp })
 
       // A later pause with a new request id gets its own stamp.
       const denied = await h.agent.handleDenial(USER, 'req-s12-a', 'telegram', CHANNEL)

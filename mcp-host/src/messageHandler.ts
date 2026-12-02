@@ -56,6 +56,9 @@ export interface PendingTaskEntry {
     /** false when the card must not offer "Always approve". */
     alwaysApproveAllowed?: false
     shellCard?: ShellCardDescriptor
+    /** Epoch ms at which the pause expires: the pause's single stamp, carried
+     *  by the `tool:approval_needed` event. */
+    expiresAt?: number
   }
 }
 
@@ -74,6 +77,7 @@ export function projectTaskResultApproval(
       : {}),
     ...(approval.alwaysApproveAllowed === false ? { alwaysApproveAllowed: false as const } : {}),
     ...(approval.shellCard ? { shellCard: approval.shellCard } : {}),
+    ...(approval.expiresAt !== undefined ? { expiresAt: approval.expiresAt } : {}),
   }
 }
 
@@ -87,19 +91,21 @@ function isShellCard(value: unknown): value is ShellCardDescriptor {
 }
 
 /**
- * U5 — pick the connect_required discriminator off a `tool:approval_needed`
- * event payload for the polling `approval` projections (both the inline
- * MessageResponse and the stored PendingTaskEntry). Returns an empty object for
- * a generic approval so the legacy wire shape stays byte-identical
- * (back-compat). Pure field propagation — the decision already happened
- * upstream (buildConnectRequiredApproval); nothing is inferred here.
- * `shellCard` is copied only when both flags are booleans.
+ * Pick the whitelisted approval fields off a `tool:approval_needed` event
+ * payload for the polling `approval` projections (the inline MessageResponse
+ * and the stored PendingTaskEntry): the U5 connect_required discriminator, the
+ * grant eligibility, the shell card and the pause's expiry stamp (X15). A field
+ * the event does not carry is omitted. Pure field propagation — the decisions
+ * already happened upstream (buildConnectRequiredApproval, the executor's
+ * stamp); nothing is inferred here. `shellCard` is copied only when both flags
+ * are booleans; `expiresAt` only when it is a finite number.
  */
 function connectApprovalFields(data: Record<string, unknown>): {
   reason?: 'approval_required' | 'connect_required'
   mcpServerName?: string
   alwaysApproveAllowed?: false
   shellCard?: ShellCardDescriptor
+  expiresAt?: number
 } {
   const reason = data.reason as 'approval_required' | 'connect_required' | undefined
   const isConnect = reason === 'connect_required'
@@ -119,6 +125,9 @@ function connectApprovalFields(data: Record<string, unknown>): {
       : {}),
     ...(data.alwaysApproveAllowed === false ? { alwaysApproveAllowed: false as const } : {}),
     ...(shellCard ? { shellCard } : {}),
+    ...(typeof data.expiresAt === 'number' && Number.isFinite(data.expiresAt)
+      ? { expiresAt: data.expiresAt }
+      : {}),
   }
 }
 
