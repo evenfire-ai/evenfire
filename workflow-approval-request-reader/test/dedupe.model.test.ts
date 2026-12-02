@@ -160,6 +160,8 @@ type SlackDelivery = {
   payload: Record<string, unknown>
   /** Absent for a bot's own post. */
   message?: SlackMessage
+  /** Delivered with `x-slack-retry-num: 1`. */
+  retry: boolean
 }
 
 function modelPassesGate(delivery: SlackDelivery): boolean {
@@ -189,6 +191,34 @@ function modelContent(delivery: SlackDelivery): string {
     return message.text.slice(own.length).trim()
   }
   return message.text.trim()
+}
+
+/** The envelope id Slack gives each delivery; a Slack retry repeats it. */
+function modelEnvelopeId(delivery: SlackDelivery): string {
+  return String(delivery.payload.event_id)
+}
+
+/**
+ * The hand-offs one (channel, event) key may produce, from PR01 X3: the first delivery
+ * the reader decides owns the key and is handed off; a later Slack retry of the owner's
+ * envelope is handed off again; every other delivery is ignored. The order of the
+ * decisions is the scheduler's, so the owner is any admitted delivery. Returns whether
+ * some owner explains `total` hand-offs of which `firstDeliveries` carry retry number 0.
+ */
+function modelKeyHandoffsPossible(
+  admitted: SlackDelivery[],
+  total: number,
+  firstDeliveries: number
+): boolean {
+  return admitted.some(owner => {
+    const forwarded = admitted.filter(
+      delivery =>
+        delivery !== owner &&
+        delivery.retry &&
+        modelEnvelopeId(delivery) === modelEnvelopeId(owner)
+    ).length
+    return total === 1 + forwarded && firstDeliveries === (owner.retry ? 0 : 1)
+  })
 }
 
 /** The provider event id as before this change: workspace, channel and Slack's message id. */
@@ -306,7 +336,7 @@ class DeliverSlackMessage implements fc.AsyncCommand<Model, Real> {
       channel: message.channel,
       user: HUMAN_USER_ID,
     })
-    model.slackDeliveries.push({ target, eventType: this.eventType, payload, message })
+    model.slackDeliveries.push({ target, eventType: this.eventType, payload, message, retry: false })
     real.pending.push(postToReader('slack', target.targetId, payload, slackHeaders(false)))
   }
   toString(): string {
@@ -321,7 +351,7 @@ class RetrySlackDelivery implements fc.AsyncCommand<Model, Real> {
   }
   async run(model: Model, real: Real): Promise<void> {
     const original = model.slackDeliveries[this.deliveryIndex % model.slackDeliveries.length]!
-    model.slackDeliveries.push(original)
+    model.slackDeliveries.push({ ...original, retry: true })
     real.pending.push(
       postToReader('slack', original.target.targetId, original.payload, slackHeaders(true))
     )
@@ -339,7 +369,7 @@ class RedeliverToOtherUrl implements fc.AsyncCommand<Model, Real> {
   async run(model: Model, real: Real): Promise<void> {
     const original = model.slackDeliveries[this.deliveryIndex % model.slackDeliveries.length]!
     const target = SLACK_OTHER_URL.get(original.target.targetId)!
-    model.slackDeliveries.push({ ...original, target })
+    model.slackDeliveries.push({ ...original, target, retry: false })
     real.pending.push(postToReader('slack', target.targetId, original.payload, slackHeaders(false)))
   }
   toString(): string {
@@ -362,7 +392,7 @@ class DeliverBotPost implements fc.AsyncCommand<Model, Real> {
       ts: `${1950000000 + botPostSequence}.000200`,
       botUserId: model.slackTargets[this.author].botUserId,
     })
-    model.slackDeliveries.push({ target, eventType: 'message', payload })
+    model.slackDeliveries.push({ target, eventType: 'message', payload, retry: false })
     real.pending.push(postToReader('slack', target.targetId, payload, slackHeaders(false)))
   }
   toString(): string {
@@ -490,6 +520,7 @@ describe('provider event dedupe across channels, under any verification order', 
     let identityRequestsChecked = 0
     let plainRequestsChecked = 0
     let admittedAliasDeliveries = 0
+    let forwardedRetriesChecked = 0
     await fc.assert(
       fc.asyncProperty(
         fc.record({
@@ -611,9 +642,10 @@ describe('provider event dedupe across channels, under any verification order', 
           )
           expect(slackHandoffs.length + teamsHandoffs.length).toBe(channelReader.handoffs.length)
 
-          // Exactly one hand-off per (channel, event) the gate admits, whatever the
-          // other channel received, whichever URL of the channel delivered it, and in
-          // whatever order the checks answered.
+          // Hand-offs per (channel, event) the gate admits, whatever the other channel
+          // received, whichever URL of the channel delivered it, and in whatever order the
+          // checks answered: one for the owner, plus one per Slack retry of the owner's
+          // envelope (PR01 X3).
           const handoffChannelRef = (handoff: (typeof channelReader.handoffs)[number]) => {
             const providerTarget = handoff.body.providerTarget as {
               communicationChannelNamespace: string
@@ -624,8 +656,23 @@ describe('provider event dedupe across channels, under any verification order', 
           const actualKeys = slackHandoffs.map(
             handoff => `${handoffChannelRef(handoff)} ${String(handoff.body.providerEventId)}`
           )
-          expect(new Set(actualKeys).size).toBe(actualKeys.length)
-          expect([...actualKeys].sort()).toEqual([...expected.keys()].sort())
+          expect([...new Set(actualKeys)].sort()).toEqual([...expected.keys()].sort())
+          for (const [key, entry] of expected) {
+            const keyHandoffs = slackHandoffs.filter(
+              (_handoff, index) => actualKeys[index] === key
+            )
+            const firstDeliveries = keyHandoffs.filter(
+              handoff => handoff.body.slackRetryNum === 0
+            ).length
+            // Every Events API hand-off carries 0 or the retry header's 1.
+            expect(
+              keyHandoffs.every(handoff => [0, 1].includes(Number(handoff.body.slackRetryNum)))
+            ).toBe(true)
+            expect(
+              modelKeyHandoffsPossible(entry.gateAllowedBy, keyHandoffs.length, firstDeliveries)
+            ).toBe(true)
+            forwardedRetriesChecked += keyHandoffs.length - 1
+          }
           const actualTeamsKeys = teamsHandoffs.map(
             handoff => `${handoffChannelRef(handoff)} ${String(handoff.body.providerEventId)}`
           )
@@ -684,5 +731,7 @@ describe('provider event dedupe across channels, under any verification order', 
     expect(plainRequestsChecked).toBeGreaterThan(0)
     // Liveness witness: some event the gate admits reached a channel through its alias URL.
     expect(admittedAliasDeliveries).toBeGreaterThan(0)
+    // Liveness witness: some Slack retry was forwarded to channel-reader (PR01 X3).
+    expect(forwardedRetriesChecked).toBeGreaterThan(0)
   }, 120_000)
 })
