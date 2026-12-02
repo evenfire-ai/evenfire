@@ -53,6 +53,12 @@ vulnerabilities:
       - "app/profile-ui/node_modules/vite/package.json"
     expired_at: 2027-02-28
     statement: "devDependency (vitest) copied into the runtime image with the full npm ci tree; not loaded by next start. Clears by pruning dev dependencies from the runtime stage. https://github.com/evenfire-ai/evenfire/issues/1431"
+  - id: CVE-2026-140252
+    # tar@7.5.22
+    paths:
+      - "usr/local/lib/node_modules/npm/node_modules/tar/package.json"
+    expired_at: 2027-02-28
+    statement: "npm CLI finding recorded against the Node 24.22.3 Alpine base image, whose npm bundles tar 7.5.22; the fix is tar 8.0.0. At runtime npm at most launches next start: it makes no registry requests and unpacks no archives. Re-evaluate against the rebuilt image. https://github.com/evenfire-ai/evenfire/issues/1431"
   - id: CVE-2026-19534
     # undici@6.28.0, undici@7.29.0
     paths:
