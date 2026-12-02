@@ -35,7 +35,6 @@ import {
 import { scheduleAfterFirstPaint } from '../scheduleAfterFirstPaint'
 import { nextCatalogSequence, type useChatStore } from '../useChatStore'
 import {
-  type LatestAcknowledgment,
   type LatestChatState,
   type LatestPublicationWindow,
   type LatestRowWriteKind,
@@ -425,7 +424,6 @@ export function useChatListController({
     startLatestPublicationWindow,
     acceptLatestLocalSample,
     reserveLatestPublicationPosition,
-    cleanupLatestAcknowledgment: cleanupCoordinatorAcknowledgment,
     retireLatestPublicationWindow,
     settleLatestPublicationWindow,
     observeCommittedPosition,
@@ -469,14 +467,6 @@ export function useChatListController({
       })
     },
     [reduceLatestPublication]
-  )
-
-  // Retain this named adapter until R3-M4 migrates the two physical entrypoints.
-  const cleanupLatestAcknowledgment = useCallback(
-    (acknowledgment: LatestAcknowledgment) => {
-      cleanupCoordinatorAcknowledgment(acknowledgment)
-    },
-    [cleanupCoordinatorAcknowledgment]
   )
 
   // Spec 15 §2.5 (B21) — pending-rename queue. A user rename is optimistic-local

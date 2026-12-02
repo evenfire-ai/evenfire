@@ -22,3 +22,19 @@ it('rejects invalid explicit source overrides without falling back to candidate 
     })
   ).toThrow('Invalid BUG-341 source line override BUG341_STATE_LINES')
 })
+
+it('finds the enqueue boundary after the retired acknowledgment adapter is removed', () => {
+  const source = [
+    'const [latestChatState, setLatestChatState] = useState({})',
+    'const [latestChatSessionsLoading, setLatestChatSessionsLoading] = useState(false)',
+    'const enqueueLatestPublication = useCallback(() => {',
+    '  setLatestChatState(previous => {',
+    '    return previous',
+    '  })',
+    '  const pendingRenamesRef = useRef(new Map())',
+    'window.asyncSettled = true',
+    'setLatestChatSessionsLoading(false)',
+  ].join('\n')
+
+  expect(resolveBug341SourceLines(source)).toEqual({ state: [1, 2], settle: 9, catalog: 4 })
+})

@@ -66,7 +66,7 @@ export function resolveBug341SourceLines(
   } else {
     const enqueueStart = source.indexOf('const enqueueLatestPublication = useCallback(')
     if (enqueueStart < 0) throw new Error('Missing BUG-341 enqueue callback source anchor')
-    const enqueueEnd = source.indexOf('  const cleanupLatestAcknowledgment', enqueueStart)
+    const enqueueEnd = source.indexOf('  const pendingRenamesRef = useRef', enqueueStart)
     if (enqueueEnd < 0) throw new Error('Missing BUG-341 enqueue callback boundary')
     catalogLine = lineOf('setLatestChatState(previous => {', enqueueStart, enqueueEnd)
   }
