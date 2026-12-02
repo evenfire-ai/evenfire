@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest'
+import { GIT_READ_DEFAULT_MAX_COUNT } from '../argv'
 import {
   GIT_READ_DEFINITION,
   GIT_READ_FOR_EACH_REF_FORMAT_TEXT,
@@ -18,8 +19,14 @@ function category(params: Record<string, unknown>): string | null {
 describe('git_read definition', () => {
   it('fits the 2,048-byte native definition budget', () => {
     const bytes = Buffer.byteLength(JSON.stringify(GIT_READ_DEFINITION), 'utf8')
-    expect(bytes).toBe(1773)
+    expect(bytes).toBe(1812)
     expect(bytes).toBeLessThanOrEqual(2048)
+  })
+
+  it('states the entry count log and reflog show without max_count (N08)', () => {
+    expect(GIT_READ_DEFINITION.parameters.properties.max_count).toMatchObject({
+      description: `log, reflog default ${GIT_READ_DEFAULT_MAX_COUNT}`,
+    })
   })
 
   it('says refusals are fixed text and git errors pass through', () => {

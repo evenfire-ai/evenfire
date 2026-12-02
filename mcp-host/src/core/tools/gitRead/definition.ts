@@ -9,6 +9,7 @@ import * as path from 'path'
 import { isProtectedWorkspacePath } from '../../../workspace/protectedPaths'
 import type { FileReads } from '../../interfaces'
 import type { ValidationResult } from '../../types'
+import { GIT_READ_DEFAULT_MAX_COUNT } from './argv'
 import {
   REVISION_PATTERN,
   checkForEachRefFormat,
@@ -107,7 +108,12 @@ export const GIT_READ_DEFINITION = {
       options: { type: 'array', items: { type: 'string', enum: [...GIT_READ_OPTIONS] } },
       pattern: { type: 'string', description: 'grep or ref pattern' },
       format: { type: 'string' },
-      max_count: { type: 'integer', minimum: 1, maximum: 1000 },
+      max_count: {
+        type: 'integer',
+        minimum: 1,
+        maximum: 1000,
+        description: `log, reflog default ${GIT_READ_DEFAULT_MAX_COUNT}`,
+      },
       line_range: { type: 'string', description: 'blame -L, e.g. 10,20' },
       since: { type: 'string' },
       until: { type: 'string' },
