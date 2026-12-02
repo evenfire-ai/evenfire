@@ -886,6 +886,13 @@ export function SettingsPage({
                         void onSaveChannelNotificationPreferences({
                           preferredMedium: draftPreferredMedium,
                           channelFallbackEnabled: draftChannelFallbackEnabled,
+                          // The server turns the fallback on only with this marker,
+                          // so it is sent only when the user checked the box over
+                          // a held `false`.
+                          ...(draftChannelFallbackEnabled &&
+                          !channelNotificationPreferences.channelFallbackEnabled
+                            ? { channelFallbackOptIn: true }
+                            : {}),
                         })
                       }
                     >
