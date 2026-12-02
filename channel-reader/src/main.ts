@@ -96,6 +96,11 @@ interface PendingApprovalState {
    * the entry is then never swept.
    */
   expiresAt: number | null
+  /**
+   * Decision requests to the Host for this entry that have not returned. The
+   * expiry sweep skips the entry while it is above 0: the Host's verdict decides.
+   */
+  decisionsInFlight: number
   actionToken: string
   /**
    * False when the Host card cannot store a lasting grant. Absent means the
@@ -1784,6 +1789,7 @@ export class ChannelReader {
               channelId: msg.channelId,
               originalMessage: msg,
               expiresAt: approvalExpiry(response.approval),
+              decisionsInFlight: 0,
               actionToken,
               ...lastingGrantState(response.approval),
             }
@@ -1828,6 +1834,7 @@ export class ChannelReader {
             channelId: msg.channelId,
             originalMessage: msg,
             expiresAt: approvalExpiry(response.approval),
+            decisionsInFlight: 0,
             actionToken,
             ...lastingGrantState(response.approval),
           }
@@ -2098,6 +2105,7 @@ export class ChannelReader {
           channelId: msg.channelId,
           originalMessage: msg,
           expiresAt: approvalExpiry(response.approval),
+          decisionsInFlight: 0,
           actionToken,
           ...lastingGrantState(response.approval),
         }
@@ -2376,6 +2384,7 @@ export class ChannelReader {
             requestId: params.requestId,
             expiresAt: params.expiresAt,
           }),
+          decisionsInFlight: 0,
           actionToken,
           ...lastingGrantState(params),
           recordApprovalDecision,
@@ -2927,64 +2936,71 @@ export class ChannelReader {
 
     const { requestId, userId } = pending
 
-    if (command === '/deny') {
-      console.log(`[Main] User denied approval (request: ${requestId})`)
-      const result = await this.rpcClient.sendDenial(
-        userId,
-        requestId,
-        pending.channelType,
-        pending.channelId
-      )
-      if (result.success) {
-        // Right after the RPC succeeds, before any further await: a read in flight
-        // must not re-show the prompt (R855).
-        pending.recordApprovalDecision?.()
-        this.pendingApprovals.delete(approvalKey)
-        await pending.updateStatusAfterDecision?.('Denied. The tool will not be executed.')
-        await this.sendReply(msg, 'Denied. The tool will not be executed.')
-      } else {
-        await this.sendReply(msg, `Failed to send denial: ${result.error ?? 'unknown error'}`)
-      }
-      return
-    }
-
-    // /approve or /approve always
-    const alwaysApprove = command === '/approve always'
-    console.log(`[Main] User approved (request: ${requestId}, always: ${alwaysApprove})`)
-
-    const result = shellAction
-      ? await this.rpcClient.sendApproval(
+    // Counted until every return or throw below, so the expiry sweep leaves an
+    // entry alone while the Host has not answered a decision on it.
+    pending.decisionsInFlight += 1
+    try {
+      if (command === '/deny') {
+        console.log(`[Main] User denied approval (request: ${requestId})`)
+        const result = await this.rpcClient.sendDenial(
           userId,
           requestId,
-          alwaysApprove,
-          pending.channelType,
-          pending.channelId,
-          { shellAction }
-        )
-      : await this.rpcClient.sendApproval(
-          userId,
-          requestId,
-          alwaysApprove,
           pending.channelType,
           pending.channelId
         )
-    if (!result.success) {
-      await this.sendReply(msg, `Failed to send approval: ${result.error ?? 'unknown error'}`)
-      return
-    }
+        if (result.success) {
+          // Right after the RPC succeeds, before any further await: a read in flight
+          // must not re-show the prompt (R855).
+          pending.recordApprovalDecision?.()
+          this.pendingApprovals.delete(approvalKey)
+          await pending.updateStatusAfterDecision?.('Denied. The tool will not be executed.')
+          await this.sendReply(msg, 'Denied. The tool will not be executed.')
+        } else {
+          await this.sendReply(msg, `Failed to send denial: ${result.error ?? 'unknown error'}`)
+        }
+        return
+      }
 
-    // Right after the RPC succeeds, before any further await: a read in flight
-    // must not re-show the prompt (R855).
-    pending.recordApprovalDecision?.()
-    this.pendingApprovals.delete(approvalKey)
-    // The Host ignores a lasting grant on an exact-invocation card. Do not tell
-    // the user one was stored when this card was marked unable to store it.
-    const acknowledgement =
-      alwaysApprove && pending.alwaysApproveAllowed !== false
-        ? 'Approved (always for this tool). Processing...'
-        : 'Approved. Processing...'
-    await pending.updateStatusAfterDecision?.(acknowledgement)
-    await this.sendReply(msg, acknowledgement)
+      // /approve or /approve always
+      const alwaysApprove = command === '/approve always'
+      console.log(`[Main] User approved (request: ${requestId}, always: ${alwaysApprove})`)
+
+      const result = shellAction
+        ? await this.rpcClient.sendApproval(
+            userId,
+            requestId,
+            alwaysApprove,
+            pending.channelType,
+            pending.channelId,
+            { shellAction }
+          )
+        : await this.rpcClient.sendApproval(
+            userId,
+            requestId,
+            alwaysApprove,
+            pending.channelType,
+            pending.channelId
+          )
+      if (!result.success) {
+        await this.sendReply(msg, `Failed to send approval: ${result.error ?? 'unknown error'}`)
+        return
+      }
+
+      // Right after the RPC succeeds, before any further await: a read in flight
+      // must not re-show the prompt (R855).
+      pending.recordApprovalDecision?.()
+      this.pendingApprovals.delete(approvalKey)
+      // The Host ignores a lasting grant on an exact-invocation card. Do not tell
+      // the user one was stored when this card was marked unable to store it.
+      const acknowledgement =
+        alwaysApprove && pending.alwaysApproveAllowed !== false
+          ? 'Approved (always for this tool). Processing...'
+          : 'Approved. Processing...'
+      await pending.updateStatusAfterDecision?.(acknowledgement)
+      await this.sendReply(msg, acknowledgement)
+    } finally {
+      pending.decisionsInFlight -= 1
+    }
   }
 
   /**
@@ -3047,6 +3063,7 @@ export class ChannelReader {
     }
     for (const [key, state] of this.pendingApprovals) {
       if (state.expiresAt === null || now < state.expiresAt) continue
+      if (state.decisionsInFlight > 0) continue
       console.log(`[Main] Closing expired approval: ${key}`)
       this.pendingApprovals.delete(key)
       try {
