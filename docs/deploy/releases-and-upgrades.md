@@ -41,8 +41,11 @@ every pull request:
 On pull requests into `dev` and in `dev`'s merge queue, the required check `Repo
 hygiene (no internal working artifacts)` runs the same script with `--all-services`
 against the merge result's first parent. In the merge queue that result is the commit
-`dev` moves to, built on `dev`'s tip or on the pull request queued ahead of it. A
-version line that merged cleanly into the same number on both sides fails, and so
+`dev` moves to, built on `dev`'s tip or on the pull request queued ahead of it. That
+relies on two queue settings in `dev`'s ruleset: merge commits (or squash), and every
+entry must pass. A rebase can make the first parent one of the pull request's own
+commits, and a queue that requires only its last entry to pass merges an entry whose
+check failed. A version line that merged cleanly into the same number on both sides fails, and so
 does a version below the base; the hook bumps only a version equal to `HEAD`, so
 set a lower one above the base by hand. A service the base does not have yet passes,
 so one pull request can add or rename a service and list it. When the queue removes a
