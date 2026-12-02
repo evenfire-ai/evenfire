@@ -43,13 +43,14 @@ export function rpcSessionKey(userId: string, chatId: string, host = HOST): stri
 export async function openRpcSession(
   h: CatalogHarness,
   userId: string,
-  chatId: string
+  chatId: string,
+  host = HOST
 ): Promise<{ conv: Conversation; key: string }> {
-  const key = rpcSessionKey(userId, chatId)
+  const key = rpcSessionKey(userId, chatId, host)
   const conv = await h.manager.getOrCreate(key, {
     userId,
     channelType: 'rpc',
-    channelId: HOST,
+    channelId: host,
     threadId: chatId,
     source: 'rpc',
   })
