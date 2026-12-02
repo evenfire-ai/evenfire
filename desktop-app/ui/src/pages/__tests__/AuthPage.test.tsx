@@ -393,6 +393,80 @@ describe('AuthPage: environment changes and a browser sign-in (R-38)', () => {
   )
 })
 
+/** The form that holds the labelled input; Enter in a field submits it without the button. */
+function formOf(label: string): HTMLFormElement {
+  const form = screen.getByLabelText(label).closest('form')
+  if (!form) throw new Error(`no form holds "${label}"`)
+  return form
+}
+
+describe('AuthPage: form submits while a browser sign-in redeems (#1668 R5-T4b)', () => {
+  it('refuses a password submit while redeeming, and sends one while waiting', () => {
+    const handlePasswordLogin = vi.fn()
+    const page = (auth: Partial<AuthContextValue>) => (
+      <AuthContext.Provider
+        value={makeAuthValue({
+          loginScreen: BOTH_METHODS,
+          email: 'member@example.test',
+          password: 'fake-password',
+          handlePasswordLogin,
+          ...auth,
+        })}
+      >
+        <AuthPage />
+      </AuthContext.Provider>
+    )
+
+    // Positive control: a waiting attempt sets nothing (D14), so a submit signs in.
+    const { rerender } = render(page({ browserSignIn: MAIN.waiting }))
+    act(() => {
+      formOf('Password').requestSubmit()
+    })
+    expect(
+      handlePasswordLogin,
+      'a submit while waiting reaches the controller'
+    ).toHaveBeenCalledTimes(1)
+
+    // Main redeems: the controller returns the widened flag (decision 8), and the inputs disable.
+    rerender(page({ browserSignIn: MAIN.redeeming, authTransitioning: true }))
+    act(() => {
+      formOf('Password').requestSubmit()
+    })
+    expect(handlePasswordLogin, 'a submit while redeeming does not').toHaveBeenCalledTimes(1)
+  })
+
+  it('refuses an add-environment submit while redeeming, and saves while waiting', async () => {
+    const user = userEvent.setup()
+    const handleSaveRuntimeConfig = vi.fn().mockResolvedValue(null)
+    const page = (auth: Partial<AuthContextValue>) => (
+      <AuthContext.Provider
+        value={makeAuthValue({
+          runtimeConfigSetupName: 'Environment D',
+          runtimeConfigSetupExternalRestApiBaseUrl: 'https://api-d.example.test',
+          handleSaveRuntimeConfig,
+          ...auth,
+        })}
+      >
+        <AuthPage />
+      </AuthContext.Provider>
+    )
+
+    const { rerender } = render(page({ browserSignIn: MAIN.waiting }))
+    await user.click(screen.getByLabelText('Open environment selector'))
+    await user.click(screen.getByLabelText('Add environment'))
+    await act(async () => {
+      formOf('Environment name').requestSubmit()
+    })
+    expect(handleSaveRuntimeConfig, 'a submit while waiting saves').toHaveBeenCalledTimes(1)
+
+    rerender(page({ browserSignIn: MAIN.redeeming, authTransitioning: true }))
+    await act(async () => {
+      formOf('Environment name').requestSubmit()
+    })
+    expect(handleSaveRuntimeConfig, 'a submit while redeeming does not').toHaveBeenCalledTimes(1)
+  })
+})
+
 /** The text of the screen's one status line, or null when it shows none. */
 function statusLine(): string | null {
   return screen.queryByRole('status')?.textContent ?? null
