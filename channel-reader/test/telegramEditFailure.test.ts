@@ -228,15 +228,22 @@ describe('telegram runs whose status edits fail', () => {
       expect(sentContaining(run, TOOL_ERROR)).toBe(1)
     })
 
-    it('"Done." for a completed result with no response', async () => {
+    it('"Done." for a completed result with no response, logged as delivered after the send', async () => {
       const run = await telegramRun()
       editsFail(run)
+      const send = deferred<{ message_id: number }>()
+      run.bot.api.sendMessage.mockImplementationOnce(() => send.promise)
       run.ctx.host.answer = (): HostAnswer => ({ success: true, status: 'completed' })
 
       await vi.advanceTimersByTimeAsync(POLL)
 
       await expectEditRejected(run)
       expect(sentContaining(run, 'Done.')).toBe(1)
+      expect(textLines(logs, DELIVERED_LOG)).toBe(0)
+
+      send.resolve({ message_id: 42 })
+      await settle()
+
       expect(textLines(logs, DELIVERED_LOG)).toBe(1)
       await vi.advanceTimersByTimeAsync(10 * POLL)
       expect(sentContaining(run, 'Done.')).toBe(1)

@@ -578,6 +578,24 @@ describe('approval pause', () => {
       }
     )
 
+    it('task_not_found_or_expired whose reconcile read throws, then the edit succeeds', async () => {
+      const { run, gate, handling } = await heldPrompt()
+      run.host.answer = () => {
+        throw new Error('host unreachable')
+      }
+
+      const erroring = onError(run, 'task_not_found_or_expired')
+      await settle()
+      gate.resolve()
+      await handling
+      await erroring
+
+      expect(jsonLines(logs.error, 'task_reconcile_failed')).toHaveLength(1)
+      expect(hasButtons(run.fake.lastEdit()?.options)).toBe(true)
+      for (const text of run.fake.editTexts()) expect(text).not.toContain('Still processing')
+      expect(run.entry()?.requestId).toBe(A)
+    })
+
     it('a generic error, then the edit fails: "Lost connection" appears', async () => {
       const { run, gate, handling } = await heldPrompt()
 
