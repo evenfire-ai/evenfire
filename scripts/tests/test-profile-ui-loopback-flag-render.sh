@@ -18,8 +18,17 @@
 #   - the flag (HCC_MCP_HOST_ALLOW_LOOPBACK_PROFILE_UI /
 #     WRC_ALLOW_LOOPBACK_PROFILE_UI) is absent in base and exactly "true" in
 #     every minikube overlay.
-# Two negative controls (flag removed from an overlay render, flag added to the
-# base render) must be rejected, so the check cannot pass vacuously.
+# For the base render it also asserts:
+#   - no *_ALLOW_LOOPBACK_PROFILE_UI appears anywhere (ConfigMap data, any
+#     container env, any key or string value). A Host pod loads
+#     mcp-host-config through envFrom, so a flag placed there would reach
+#     mcp-host without going through HCC;
+#   - the HCC and WRC containers do not use envFrom, which could set their
+#     flag from a ConfigMap or Secret this check cannot see.
+# Negative controls (flag removed from an overlay render; flag added to the
+# base HCC env; flag added to a base mcp-host-config ConfigMap; envFrom added
+# to the base WRC container) must be rejected, so the check cannot pass
+# vacuously.
 set -u
 
 EXPECTED="base minikube minikube-ghcr minikube-no-uis minikube-no-uis-ghcr"
@@ -31,12 +40,20 @@ fail() { echo "FAIL: $1"; FAIL=1; }
 
 command -v ruby >/dev/null 2>&1 || { echo "FAIL: ruby is required to parse the renders"; exit 1; }
 
-# check_render <rendered-yaml> <base|overlay> [drop-flag|add-flag]
+# check_render <rendered-yaml> <base|overlay> [drop-flag|add-flag|add-configmap-flag|add-envfrom]
 # Prints OK or the first violation and exits 1.
 check_render() {
   RUBYOPT=--disable=gems ruby -ryaml -e '
     path, mode, mutation = ARGV
     docs = YAML.load_stream(File.read(path)).select { |d| d.is_a?(Hash) }
+    if mutation == "add-configmap-flag"
+      docs << {
+        "apiVersion" => "v1",
+        "kind" => "ConfigMap",
+        "metadata" => { "name" => "mcp-host-config", "namespace" => "mcp-host" },
+        "data" => { "MCP_HOST_ALLOW_LOOPBACK_PROFILE_UI" => "true" },
+      }
+    end
     producers = [
       ["host-context-controller", "HCC_MCP_HOST_PROFILE_UI_BASE_URL", "HCC_MCP_HOST_ALLOW_LOOPBACK_PROFILE_UI"],
       ["workflow-recipes", "WRC_PROFILE_UI_BASE_URL", "WRC_ALLOW_LOOPBACK_PROFILE_UI"],
@@ -56,6 +73,16 @@ check_render() {
         env.reject! { |e| e["name"] == flag_env }
       elsif index == 0 && mutation == "add-flag"
         env << { "name" => flag_env, "value" => "true" }
+      elsif index == 1 && mutation == "add-envfrom"
+        c["envFrom"] = [{ "configMapRef" => { "name" => "workflow-recipes-extra" } }]
+      end
+
+      if mode == "base"
+        pod_spec = dep.dig("spec", "template", "spec") || {}
+        with_env_from = ((pod_spec["containers"] || []) + (pod_spec["initContainers"] || []))
+          .select { |x| x.key?("envFrom") }
+          .map { |x| x["name"] }
+        abort("#{name}: deploy/base gives container(s) #{with_env_from.join(", ")} an envFrom") unless with_env_from.empty?
       end
 
       refs = env.select { |e| e["name"] == base_env }
@@ -73,6 +100,23 @@ check_render() {
       else
         abort("#{name}: #{flag_env} appears #{flags.size} times, expected 1") unless flags.size == 1
         abort("#{name}: #{flag_env} is #{flags[0].inspect}, expected the literal \"true\"") unless flags[0]["value"] == "true" && !flags[0].key?("valueFrom")
+      end
+    end
+
+    if mode == "base"
+      walk = lambda do |node, trail, hits|
+        case node
+        when Hash then node.each { |k, v| walk.call(k, trail + [k.to_s], hits); walk.call(v, trail + [k.to_s], hits) }
+        when Array then node.each_with_index { |v, i| walk.call(v, trail + [i.to_s], hits) }
+        when String then hits << trail.join(".") if node.include?("_ALLOW_LOOPBACK_PROFILE_UI")
+        end
+        hits
+      end
+      docs.each do |d|
+        hits = walk.call(d, [], [])
+        next if hits.empty?
+        where = [d["kind"], d.dig("metadata", "namespace"), d.dig("metadata", "name")].compact.join("/")
+        abort("deploy/base carries a *_ALLOW_LOOPBACK_PROFILE_UI in #{where} at #{hits.first}")
       end
     end
     puts "OK"
@@ -125,13 +169,20 @@ else
   pass "negative control: an overlay render without the flag is rejected ($out)"
 fi
 
-if [ -z "$base_render" ]; then
-  fail "negative control has no base render to mutate"
-elif out="$(check_render "$base_render" base add-flag 2>&1)"; then
-  fail "negative control: a base render setting the flag was accepted"
-else
-  pass "negative control: a base render setting the flag is rejected ($out)"
-fi
+# base_control <mutation> <description>
+base_control() {
+  if [ -z "$base_render" ]; then
+    fail "negative control has no base render to mutate"
+  elif out="$(check_render "$base_render" base "$1" 2>&1)"; then
+    fail "negative control: a base render with $2 was accepted"
+  else
+    pass "negative control: a base render with $2 is rejected ($out)"
+  fi
+}
+
+base_control add-flag "the HCC flag in its env"
+base_control add-configmap-flag "the mcp-host flag in mcp-host-config"
+base_control add-envfrom "an envFrom on the WRC container"
 
 echo "RENDERS_CHECKED=$CHECKED"
 exit "$FAIL"
