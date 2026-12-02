@@ -76,6 +76,7 @@ function reader(options: {
     ),
     getBaseUrl: () => 'http://mcp-host.test',
     cancelTask,
+    sendApproval: vi.fn(async () => ({ success: true })),
   }
   const editMessage = options.edit ?? vi.fn(async () => undefined)
   const sendMessage = options.send ?? vi.fn(async () => 'status-1')
@@ -330,11 +331,13 @@ describe('Slack long replies', () => {
     vi.useFakeTimers()
     const runTimeoutMs = 5 * 60 * 1000
     let hostDown = false
+    let approved = false
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
-    const { instance, editMessage, cancelTask, adapter } = reader({
+    const { instance, rpc, editMessage, cancelTask, adapter } = reader({
       runTimeoutMs,
       getTaskResult: async () => {
         if (hostDown) throw new Error('host_unreachable')
+        if (approved) return { success: true, status: 'completed' as const, response: 'Tool ran' }
         return {
           success: true,
           status: 'waiting_approval' as const,
@@ -375,6 +378,18 @@ describe('Slack long replies', () => {
         )
         expect(cancelTask).not.toHaveBeenCalled()
       }
+
+      hostDown = false
+      approved = true
+      await (
+        instance as unknown as {
+          handleApprovalCommand(message: Message, command: '/approve'): Promise<void>
+        }
+      ).handleApprovalCommand(slackMessage('/approve'), '/approve')
+      expect(rpc.sendApproval).toHaveBeenCalledTimes(1)
+      await vi.advanceTimersByTimeAsync(2_000)
+      expect(String(editMessage.mock.calls.at(-1)?.[2])).toContain('Tool ran')
+      expect(cancelTask).not.toHaveBeenCalled()
     } finally {
       warn.mockRestore()
     }

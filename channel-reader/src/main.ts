@@ -97,7 +97,6 @@ interface PendingApprovalState {
    * card may. Matches the wire: the field is sent only when it is false.
    */
   alwaysApproveAllowed?: false
-  startResultPollingFallback?: () => void
   updateStatusAfterDecision?: (content: string) => Promise<void>
 }
 
@@ -2127,7 +2126,8 @@ export class ChannelReader {
       let terminalDeliveryStarted = false
       let completionAnnounced = false
       let finalDeliveryInFlight: Promise<boolean> | null = null
-      let resultPollingFallbackStarted = false
+      // True while a result poll loop runs. The loop clears it when it exits.
+      let pollLoopActive = false
       let approvalPromptDelivered = false
       // The request id of the approval prompt the chat shows and the user has
       // not decided. Set only after the prompt edit succeeded; while it is set
@@ -2140,7 +2140,6 @@ export class ChannelReader {
       const closeStream = () => stream?.close()
       const streamSteps = () => stream?.steps ?? []
       let runTimer: ReturnType<typeof setTimeout> | undefined
-      let pollIntervalMs = RESULT_POLL_FALLBACK_INTERVAL_MS
       let pollDeadline = Date.now() + RESULT_POLL_FALLBACK_TIMEOUT_MS
 
       const clearRunTimer = () => {
@@ -2165,11 +2164,9 @@ export class ChannelReader {
         resetPollDeadline()
         return true
       }
-      // A pending or waiting_approval result only changes how often we poll.
-      // Progress events and an approval decision move the deadline.
-      const noteHostStillRunning = (status: string) => {
-        if (status === 'waiting_approval') pollIntervalMs = 30_000
-        else pollIntervalMs = RESULT_POLL_FALLBACK_INTERVAL_MS
+      // A pending or waiting_approval answer re-arms the run timer. Progress
+      // events and an approval decision also move the poll deadline.
+      const noteHostStillRunning = () => {
         armRunTimer()
       }
 
@@ -2280,13 +2277,13 @@ export class ChannelReader {
           createdAt: new Date(),
           actionToken,
           ...lastingGrantState(params),
-          startResultPollingFallback,
           updateStatusAfterDecision: content => {
             undecidedRequestId = undefined
-            pollIntervalMs = RESULT_POLL_FALLBACK_INTERVAL_MS
             resetPollDeadline()
             acceptProgressUpdates = true
             armRunTimer()
+            // The loop stopped on the token; the decision restarts it.
+            startResultPollingFallback()
             return editStatus(content)
           },
         }
@@ -2332,7 +2329,7 @@ export class ChannelReader {
           if (finalDelivered) return true
           if (!result || typeof result.status !== 'string') return false
           if (result.status === 'waiting_approval' && result.approval) {
-            noteHostStillRunning(result.status)
+            noteHostStillRunning()
             await deliverApprovalPrompt({
               requestId: result.approval.requestId,
               userId: result.approval.userId,
@@ -2344,7 +2341,7 @@ export class ChannelReader {
             return false
           }
           if (result.status === 'pending' || result.status === 'waiting_approval') {
-            noteHostStillRunning(result.status)
+            noteHostStillRunning()
             return false
           }
           // Commit before any Slack edit so the silence timer cannot replace the answer.
@@ -2520,35 +2517,46 @@ export class ChannelReader {
       }
 
       const startResultPollingFallback = () => {
-        if (resultPollingFallbackStarted) return
-        resultPollingFallbackStarted = true
+        if (pollLoopActive) return
+        pollLoopActive = true
         resetPollDeadline()
 
         void (async () => {
-          while (!finalDelivered) {
-            await new Promise<void>(resolve => {
-              const timer = setTimeout(resolve, pollIntervalMs)
-              timer.unref?.()
-            })
-            if (finalDelivered) return
-            if (Date.now() >= pollDeadline) {
-              await failRun('timed out')
+          try {
+            await pollResults()
+          } finally {
+            pollLoopActive = false
+          }
+        })()
+      }
+
+      // No Host read is made while an approval waits for the user: the loop
+      // exits on the token, leaves the stream open, and the decision restarts it.
+      const pollResults = async (): Promise<void> => {
+        while (!finalDelivered && undecidedRequestId === undefined) {
+          await new Promise<void>(resolve => {
+            const timer = setTimeout(resolve, RESULT_POLL_FALLBACK_INTERVAL_MS)
+            timer.unref?.()
+          })
+          if (finalDelivered || undecidedRequestId !== undefined) return
+          if (Date.now() >= pollDeadline) {
+            await failRun('timed out')
+            if (undecidedRequestId !== undefined && !finalDelivered) return
+            closeStream()
+            resolveOnce()
+            return
+          }
+          try {
+            const delivered = await deliverFinalResult()
+            if (delivered) {
               closeStream()
               resolveOnce()
               return
             }
-            try {
-              const delivered = await deliverFinalResult()
-              if (delivered) {
-                closeStream()
-                resolveOnce()
-                return
-              }
-            } catch (err) {
-              logCaughtError('error', 'result_poll_failed', err, { taskId })
-            }
+          } catch (err) {
+            logCaughtError('error', 'result_poll_failed', err, { taskId })
           }
-        })()
+        }
       }
 
       stream = createProgressStream({
@@ -2813,11 +2821,6 @@ export class ChannelReader {
         : 'Approved. Processing...'
     await pending.updateStatusAfterDecision?.(acknowledgement)
     await this.sendReply(msg, acknowledgement)
-
-    // The SSE stream opened by handleMessageWithProgress remains the primary
-    // delivery path. The fallback starts only after approval, so a stream that
-    // closes before terminal cannot strand a completed task result.
-    pending.startResultPollingFallback?.()
   }
 
   /**
