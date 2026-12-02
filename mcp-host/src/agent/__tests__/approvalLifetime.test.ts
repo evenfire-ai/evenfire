@@ -694,7 +694,27 @@ describe('approval lifetime', () => {
             }
           }
         ),
-        { numRuns: 40 }
+        {
+          numRuns: 40,
+          // A fixed run that always reaches every way a pause ends, so the
+          // witnesses below do not depend on the random seed.
+          examples: [
+            [
+              HOUR,
+              0,
+              [
+                { kind: 'pause' },
+                { kind: 'pause' },
+                { kind: 'pause' },
+                { kind: 'pause' },
+                { kind: 'cancel', pick: 0 },
+                { kind: 'deny', pick: 0 },
+                { kind: 'approve', pick: 0 },
+                { kind: 'advance', fraction: 1.1 },
+              ],
+            ],
+          ],
+        }
       )
 
       // Witnesses: the property ran pauses, checked live entries, and reached
