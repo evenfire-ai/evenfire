@@ -46,6 +46,11 @@ jobs:
             echo "$bad"
             exit 1
           fi
+      # Here because the ruleset requires this job, and it runs on every pull request with no path
+      # filter: this test pins the rules that keep the sharded test gates from passing by being
+      # skipped or softened, so a red pin blocks the merge.
+      - name: Test the sharded test gates
+        run: bash scripts/tests/test-ci-vitest-shard-gates.sh
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         if: github.event_name == 'pull_request' && github.base_ref == 'dev'
         with:
