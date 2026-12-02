@@ -744,6 +744,15 @@ post it more than once for one message. With a new channel-reader and an old
 mcp-host, a message whose files all fail before upload loses the per-file
 failure notice. Text-only messages are unaffected by the image order.
 
+A Slack app built by hand without the `channels:history` and `groups:history`
+bot scopes stops answering mentions in channels and private channels after this
+upgrade. Add the scopes, reinstall the app (**Settings → Install App → Reinstall
+to Workspace**) and re-check the bot token. Apps installed from the generated
+manifest already hold them. While workflow-approval-request-reader itself rolls
+to this release, a post that mentions the app after other text, or a mention
+with a file, can go unanswered, or be answered without its files, when Slack's
+two copies reach the old and the new pod; resend it.
+
 `clerum-channel-reader-config` gets `CLERUM_CONVERSATION_QUEUE_MAX_DEPTH` and
 `CLERUM_CONVERSATION_QUEUE_MAX_TOTAL` before, or together with, the new
 channel-reader image. A channel-reader pod that starts without them exits at

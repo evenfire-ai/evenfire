@@ -32,11 +32,16 @@ send to link your account.
    | `users:read`                                                       | naming DM conversations at link time (`users.info`)                 |
 
    Drop the `im` / `mpim` entries if the agent will only live in channels, and
-   the `groups` entries if only public channels are in play.
+   the `groups` entries if only public channels are in play. Dropping the `mpim`
+   entries makes the bot silent in group DMs, and dropping the `groups` entries
+   makes it silent in private channels.
 
 3. Under **Event Subscriptions**, enable events and subscribe to these bot
    events: `app_mention`, `message.channels`, `message.groups`, `message.im`,
    `message.mpim`, and set the Request URL from the channel's edit page.
+   `message.channels`, `message.groups` and `message.mpim` are each required for
+   their conversation type; an app subscribed only to `app_mention` is silent
+   there.
 4. Under **Interactivity & Shortcuts**, set the **same** Request URL. Separate
    page, separate Save button. Skipping it leaves approval buttons dead.
 5. Under **Features → App Home → Show Tabs**, enable the **Messages Tab** and
@@ -128,8 +133,10 @@ Do not go to Slack first. The manifest is here, and it needs nothing from Slack:
    `display_information.name`, and it is what users are told to message.
 4. Toggles:
    - **Only reply when mentioned** (on by default). In a channel the app then
-     only acts on `app_mention` events and messages that start with a mention.
-     DMs always work, and `/approve` and `/deny` are always accepted.
+     only acts on messages that mention it: anywhere in the text when Slack
+     identifies the receiving bot, otherwise only when the message starts with
+     the mention. DMs always work, and `/approve` and `/deny` are always
+     accepted.
    - **Reply in threads**: replies go in a thread on the triggering message.
 5. **The Slack App Manifest appears.** Copy it, follow the link to Slack, and
    build the app from it — **Create New App** → **From an app manifest** → pick
@@ -321,12 +328,14 @@ posts the reply back with the bot token.
 **Threads are not exempt from the mention rule.** With **Reply in threads** on,
 the agent answers inside a thread, but a reply you write in that thread still
 needs a mention while **Only reply when mentioned** is set. The gate
-(`workflow-approval-request-reader/src/server.ts:307-319`) accepts only
-`app_mention` events, messages whose text starts with a mention, and
-`/approve` / `/deny`. Thread identity is used to decide where to post a reply,
-never whether to accept one. If threaded back-and-forth without tagging is what
-you want, turn **Only reply when mentioned** off, and accept that the agent then
-sees every message in that conversation. DMs never need a mention either way.
+(`slackCanUseEvent` in `workflow-approval-request-reader/src/server.ts`)
+accepts only messages that mention the app (anywhere in the text when Slack
+identifies the receiving bot; otherwise the message must start with the
+mention) and `/approve` / `/deny`. Thread identity is used to decide where to
+post a reply, never whether to accept one. If threaded back-and-forth without
+tagging is what you want, turn **Only reply when mentioned** off, and accept
+that the agent then sees every message in that conversation. DMs never need a
+mention either way.
 
 ## Approvals over Slack
 
@@ -449,24 +458,25 @@ kubectl -n channels logs deploy/channel-reader-<host> --since=15m | grep -iE "Ne
 A silent reader log means Slack never called. The `targetId` in a reader warning
 decodes to the channel that was hit, which is how you catch a wrong Request URL.
 
-| Symptom                                          | Cause and check                                                                                                                                                                        |
-| ------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Slack: "didn't respond with the challenge value" | Read the reader log. The `targetId` tells you which channel Slack actually hit, and the status tells you why it failed                                                                 |
-| `409 slack_signing_secret_missing`               | The URL points at a channel whose Secret has no `slack-signing-secret`, almost always the wrong channel's Request URL                                                                  |
-| `401 invalid_provider_signature`                 | Right channel, wrong secret. Re-copy the Signing Secret from **Basic Information**, not the Client Secret                                                                              |
-| `404` / `400 invalid_target_id`                  | Malformed or truncated URL, usually a partial paste                                                                                                                                    |
-| Retrying in Slack changes nothing                | Retry re-sends to the stored URL. Clear the field and paste the new one                                                                                                                |
-| Nothing arrives at all                           | Is the Request URL public and verified? Slack pushes, nothing is polled                                                                                                                |
-| Slack cannot verify the Request URL              | The URL must reach `webhook-proxy` (`webhook-ingress`, port 8095) from the internet                                                                                                    |
-| `Ignoring unauthorized slack message`            | The conversation is not confirmed. Run the `verify` flow first, chat is gated on a linked identity                                                                                     |
-| App answers only when tagged                     | `replyOnlyWhenMentioned` is on by default, and thread replies are not exempt                                                                                                           |
-| Missing message events                           | Subscribe to `message.channels` / `message.groups` / `message.im` / `message.mpim` and `app_mention`                                                                                   |
-| `verify` never lands                             | Sent with a leading slash (`/verify`), so Slack intercepted it. Send `verify 123456`                                                                                                   |
-| Verification fails                               | Code expired or already used; issue a new one from the Profile UI                                                                                                                      |
-| Events arrive but replies fail                   | Bot token wrong or stale. A reinstall can issue a new `xoxb-`; update it on the channel                                                                                                |
-| Two identical app names when verifying           | Two channels on the host both have Slack enabled. Only one has credentials. Clear the Slack App Name on the wrong one                                                                  |
-| Approval buttons do nothing                      | Interactivity & Shortcuts has no Request URL. Slack blocks the click itself, so the reader log is completely silent. Its tooltip says "not configured to handle interactive responses" |
-| "No pending approval found" on click             | The 10-minute token expired, or `channel-reader` restarted. Saving a channel edit in the Control UI restarts it                                                                        |
-| Agent stopped responding to Slack entirely       | An unanswered approval suspended that conversation. Look for `Queue: N pending, 1 processing`, then approve, deny, or clear it as above                                                |
+| Symptom                                                               | Cause and check                                                                                                                                                                                                                                                      |
+| --------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Slack: "didn't respond with the challenge value"                      | Read the reader log. The `targetId` tells you which channel Slack actually hit, and the status tells you why it failed                                                                                                                                               |
+| `409 slack_signing_secret_missing`                                    | The URL points at a channel whose Secret has no `slack-signing-secret`, almost always the wrong channel's Request URL                                                                                                                                                |
+| `401 invalid_provider_signature`                                      | Right channel, wrong secret. Re-copy the Signing Secret from **Basic Information**, not the Client Secret                                                                                                                                                            |
+| `404` / `400 invalid_target_id`                                       | Malformed or truncated URL, usually a partial paste                                                                                                                                                                                                                  |
+| Retrying in Slack changes nothing                                     | Retry re-sends to the stored URL. Clear the field and paste the new one                                                                                                                                                                                              |
+| Nothing arrives at all                                                | Is the Request URL public and verified? Slack pushes, nothing is polled                                                                                                                                                                                              |
+| Slack cannot verify the Request URL                                   | The URL must reach `webhook-proxy` (`webhook-ingress`, port 8095) from the internet                                                                                                                                                                                  |
+| `Ignoring unauthorized slack message`                                 | The conversation is not confirmed. Run the `verify` flow first, chat is gated on a linked identity                                                                                                                                                                   |
+| App answers only when tagged                                          | `replyOnlyWhenMentioned` is on by default, and thread replies are not exempt                                                                                                                                                                                         |
+| Missing message events                                                | Subscribe to `message.channels` / `message.groups` / `message.im` / `message.mpim` and `app_mention`. `message.channels`, `message.groups` and `message.mpim` are each required for their conversation type; an app subscribed only to `app_mention` is silent there |
+| Bot answers nothing in channels or private channels after the upgrade | The app was built by hand and lacks the matching `*:history` bot scopes. Add them, then **Settings → Install App → Reinstall to Workspace**, and re-check the bot token                                                                                              |
+| `verify` never lands                                                  | Sent with a leading slash (`/verify`), so Slack intercepted it. Send `verify 123456`                                                                                                                                                                                 |
+| Verification fails                                                    | Code expired or already used; issue a new one from the Profile UI                                                                                                                                                                                                    |
+| Events arrive but replies fail                                        | Bot token wrong or stale. A reinstall can issue a new `xoxb-`; update it on the channel                                                                                                                                                                              |
+| Two identical app names when verifying                                | Two channels on the host both have Slack enabled. Only one has credentials. Clear the Slack App Name on the wrong one                                                                                                                                                |
+| Approval buttons do nothing                                           | Interactivity & Shortcuts has no Request URL. Slack blocks the click itself, so the reader log is completely silent. Its tooltip says "not configured to handle interactive responses"                                                                               |
+| "No pending approval found" on click                                  | The 10-minute token expired, or `channel-reader` restarted. Saving a channel edit in the Control UI restarts it                                                                                                                                                      |
+| Agent stopped responding to Slack entirely                            | An unanswered approval suspended that conversation. Look for `Queue: N pending, 1 processing`, then approve, deny, or clear it as above                                                                                                                              |
 
 More FAQ: [FAQ](../faq.md).
