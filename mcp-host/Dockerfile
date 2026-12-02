@@ -18,6 +18,12 @@ WORKDIR /app
 # stage. It comes before the COPY lines below so that a change under packages/
 # does not invalidate this layer.
 RUN apk add --no-cache python3 make g++
+# node-gyp also needs the Node headers, and downloads them from nodejs.org
+# unless it is pointed at a directory that has them. The base image ships them
+# under /usr/local/include/node, so the fallback compiles with no download.
+# This is node-gyp's own setting; npm warns that it does not know
+# npm_config_nodedir.
+ENV npm_package_config_node_gyp_nodedir=/usr/local
 
 # Shared prebuilt data-only package (no build step — ships index.cjs + .d.ts).
 COPY packages/llm-providers ./packages/llm-providers
