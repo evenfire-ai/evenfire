@@ -53,3 +53,38 @@ NODE
 git -C "$fixture_repo" commit -qm policy
 (cd "$fixture_repo" && node scripts/release/validate-release-version-bumps.mjs --previous "$baseline" --current HEAD)
 printf 'PASS: a package-only JWT policy change bumps all consumers and validates release counters\n'
+
+# packages/desktop-app-links ships in the external-rest-api and profile-ui images,
+# so a package-only change bumps both and still validates.
+mkdir -p "$fixture_repo/packages/desktop-app-links" "$fixture_repo/profile-ui"
+cp "$REPO_ROOT/packages/desktop-app-links/package.json" "$fixture_repo/packages/desktop-app-links/"
+cp "$REPO_ROOT/profile-ui/package.json" "$fixture_repo/profile-ui/"
+printf 'module.exports = { revision: 1 }\n' >"$fixture_repo/packages/desktop-app-links/index.cjs"
+git -C "$fixture_repo" add .
+git -C "$fixture_repo" commit -qm links-baseline
+links_baseline="$(git -C "$fixture_repo" rev-parse HEAD)"
+printf 'module.exports = { revision: 2 }\n' >"$fixture_repo/packages/desktop-app-links/index.cjs"
+git -C "$fixture_repo" add packages/desktop-app-links/index.cjs
+(cd "$fixture_repo" && node scripts/precommit/bump-staged-package-versions.mjs >/dev/null)
+node --input-type=module - "$fixture_repo" "$links_baseline" <<'NODE'
+import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
+const [root, baseline] = process.argv.slice(2)
+for (const service of ['external-rest-api', 'profile-ui']) {
+  const before = JSON.parse(execFileSync('git', ['-C', root, 'show', `${baseline}:${service}/package.json`], { encoding: 'utf8' }))
+  const after = JSON.parse(readFileSync(join(root, service, 'package.json'), 'utf8'))
+  const parts = before.version.split('.').map(Number)
+  parts[2]++
+  assert.equal(after.version, parts.join('.'), `${service} must bump for a desktop-app-links change`)
+}
+for (const service of ['control-api', 'rpc-proxy']) {
+  const before = JSON.parse(execFileSync('git', ['-C', root, 'show', `${baseline}:${service}/package.json`], { encoding: 'utf8' }))
+  const after = JSON.parse(readFileSync(join(root, service, 'package.json'), 'utf8'))
+  assert.equal(after.version, before.version, `${service} does not ship desktop-app-links and must not bump`)
+}
+NODE
+git -C "$fixture_repo" commit -qm links
+(cd "$fixture_repo" && node scripts/release/validate-release-version-bumps.mjs --previous "$links_baseline" --current HEAD)
+printf 'PASS: a package-only desktop-app-links change bumps its image consumers and validates release counters\n'

@@ -33,7 +33,7 @@ const MANIFEST_COUNTER_PACKAGES = Object.keys(MANIFEST_FIELD_BY_PACKAGE)
 // Changes to these prebuilt runtime packages affect their declared consumers
 // even when no file inside a service was staged. Read dependency declarations
 // from the index so unstaged manifest edits cannot choose committed counters.
-const SHARED_RUNTIME_PACKAGE_ROOTS = ['packages/jwt-key-policy']
+const SHARED_RUNTIME_PACKAGE_ROOTS = ['packages/jwt-key-policy', 'packages/desktop-app-links']
 
 function exitWithError(message, status = 1) {
   console.error(message)

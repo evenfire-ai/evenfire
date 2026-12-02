@@ -6,6 +6,7 @@ const currentRef = argValue('--current') || 'HEAD'
 const allServices = process.argv.includes('--all-services')
 
 const JWT_KEY_POLICY = 'packages/jwt-key-policy/'
+const DESKTOP_APP_LINKS = 'packages/desktop-app-links/'
 const RELEASE_MANIFEST = 'external-rest-api/src/releaseManifest.ts'
 
 // Test code and Markdown under a service. A running service loads neither, so a change to them
@@ -34,13 +35,17 @@ const SERVICES = [
   { root: 'channel-reader' },
   { root: 'control-api', sharedPrefixes: [JWT_KEY_POLICY], devDirectories: ['scripts/'] },
   { root: 'control-ui' },
-  { root: 'external-rest-api', sharedPrefixes: [JWT_KEY_POLICY], inReleaseManifest: true },
+  {
+    root: 'external-rest-api',
+    sharedPrefixes: [JWT_KEY_POLICY, DESKTOP_APP_LINKS],
+    inReleaseManifest: true,
+  },
   { root: 'host-context-controller' },
   { root: 'mcp-host', devDirectories: ['scripts/'] },
   { root: 'mcp-proxy' },
   { root: 'mcp-servers/doc-generator' },
   { root: 'mcp-servers/web-search' },
-  { root: 'profile-ui' },
+  { root: 'profile-ui', sharedPrefixes: [DESKTOP_APP_LINKS] },
   { root: 'rpc-proxy', sharedPrefixes: [JWT_KEY_POLICY], inReleaseManifest: true },
   { root: 'stdio-bridge' },
   { root: 'workflow-recipes', devDirectories: ['scripts/'] },

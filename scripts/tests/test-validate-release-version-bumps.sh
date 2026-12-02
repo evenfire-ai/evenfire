@@ -424,27 +424,30 @@ while read -r root paths; do
   done
 done <<<"$SERVICES"
 
-# The hook bumps every service that declares packages/jwt-key-policy, so the check asks for the
+# The hook bumps every service that declares a shared runtime package, so the check asks for the
 # same bumps. The expected list comes from the real package.json files, as the hook reads it.
-jwt_consumers="$(while read -r root _; do
-  node -e '
-    const manifest = require(process.argv[1])
-    const declared = Object.values(manifest.dependencies ?? {})
-    if (declared.some(spec => /^file:(\.\.\/)+packages\/jwt-key-policy$/.test(spec))) console.log(process.argv[2])
-  ' "$REPO_ROOT/$root/package.json" "$root"
-done <<<"$SERVICES")"
-mkdir -p packages/jwt-key-policy
-echo one >packages/jwt-key-policy/index.cjs
-commit_all 'the shared package'
-echo two >packages/jwt-key-policy/index.cjs
-commit_all 'change the shared package'
-jwt_output="$(node scripts/release/validate-release-version-bumps.mjs --previous HEAD^ --all-services 2>&1 || true)"
-jwt_named="$(printf '%s\n' "$jwt_output" | sed -n 's/^::error::\(.*\) code changed but .*/\1/p' | LC_ALL=C sort)"
-if [ -n "$jwt_consumers" ] && [ "$jwt_named" = "$(printf '%s\n' "$jwt_consumers" | LC_ALL=C sort)" ]; then
-  pass
-else
-  fail "packages/jwt-key-policy: the check names [$jwt_named], the services declaring it are [$jwt_consumers]"
-fi
+for shared in jwt-key-policy desktop-app-links; do
+  shared_consumers="$(while read -r root _; do
+    node -e '
+      const manifest = require(process.argv[1])
+      const declared = Object.values(manifest.dependencies ?? {})
+      const shared = new RegExp(`^file:(\\.\\./)+packages/${process.argv[3]}$`)
+      if (declared.some(spec => shared.test(spec))) console.log(process.argv[2])
+    ' "$REPO_ROOT/$root/package.json" "$root" "$shared"
+  done <<<"$SERVICES")"
+  mkdir -p "packages/$shared"
+  echo one >"packages/$shared/index.cjs"
+  commit_all "the shared package $shared"
+  echo two >"packages/$shared/index.cjs"
+  commit_all "change the shared package $shared"
+  shared_output="$(node scripts/release/validate-release-version-bumps.mjs --previous HEAD^ --all-services 2>&1 || true)"
+  shared_named="$(printf '%s\n' "$shared_output" | sed -n 's/^::error::\(.*\) code changed but .*/\1/p' | LC_ALL=C sort)"
+  if [ -n "$shared_consumers" ] && [ "$shared_named" = "$(printf '%s\n' "$shared_consumers" | LC_ALL=C sort)" ]; then
+    pass
+  else
+    fail "packages/$shared: the check names [$shared_named], the services declaring it are [$shared_consumers]"
+  fi
+done
 
 # One rule per service in both modes. The default mode checks fewer services, never other files,
 # so for each service it checks, every change gets the same verdict from both modes. The services
@@ -582,5 +585,5 @@ else
 fi
 
 printf 'validate-release-version-bumps: %d checks, %d failed\n' "$TESTS_RUN" "$TESTS_FAILED"
-[ "$TESTS_RUN" -eq 320 ] || { echo "FAIL: expected 320 checks, ran $TESTS_RUN" >&2; exit 1; }
+[ "$TESTS_RUN" -eq 321 ] || { echo "FAIL: expected 321 checks, ran $TESTS_RUN" >&2; exit 1; }
 [ "$TESTS_FAILED" -eq 0 ]
