@@ -90,7 +90,6 @@ interface PendingApprovalState {
   channelType: 'telegram' | 'email' | 'slack' | 'teams'
   channelId: string
   originalMessage: Message
-  createdAt: Date
   /**
    * When the Host ends this approval, in epoch milliseconds, from the payload
    * that carried the request id. Null when the payload had none (older Host):
@@ -139,8 +138,6 @@ interface ProcessedProviderEvent {
   seenAt: number
 }
 
-/** Stale approval entries are cleaned up after this interval. */
-const PENDING_APPROVAL_TTL_MS = 10 * 60 * 1000 // 10 minutes
 const RESULT_POLL_FALLBACK_INTERVAL_MS = 2 * 1000
 const RESULT_POLL_FALLBACK_TIMEOUT_MS = 30 * 60 * 1000
 /** Telegram and Slack can redeliver the same provider event while poll offsets settle. */
@@ -1657,8 +1654,8 @@ export class ChannelReader {
     // authenticated control-plane caller for the control-api hop.
     await this.workflowApprovalCoordinator.pollNotifications()
 
-    // Clean up stale pending approvals and provider event dedupe keys.
-    this.cleanupStaleApprovals()
+    // Close expired pending approvals; drop stale provider event dedupe keys.
+    await this.cleanupStaleApprovals()
 
     return allMessages
   }
@@ -1770,7 +1767,6 @@ export class ChannelReader {
               channelType: msg.channelType,
               channelId: msg.channelId,
               originalMessage: msg,
-              createdAt: new Date(),
               expiresAt: approvalExpiry(response.approval),
               actionToken,
               ...lastingGrantState(response.approval),
@@ -1809,7 +1805,6 @@ export class ChannelReader {
             channelType: msg.channelType,
             channelId: msg.channelId,
             originalMessage: msg,
-            createdAt: new Date(),
             expiresAt: approvalExpiry(response.approval),
             actionToken,
             ...lastingGrantState(response.approval),
@@ -2074,7 +2069,6 @@ export class ChannelReader {
           channelType: msg.channelType,
           channelId: msg.channelId,
           originalMessage: msg,
-          createdAt: new Date(),
           expiresAt: approvalExpiry(response.approval),
           actionToken,
           ...lastingGrantState(response.approval),
@@ -2348,7 +2342,6 @@ export class ChannelReader {
           channelType: msg.channelType,
           channelId: msg.channelId,
           originalMessage: msg,
-          createdAt: new Date(),
           expiresAt: approvalExpiry({
             taskId,
             requestId: params.requestId,
@@ -2975,16 +2968,12 @@ export class ChannelReader {
   }
 
   /**
-   * Remove stale pending approval entries.
+   * Drop stale provider event and notice keys, then close every pending
+   * approval whose Host expiry has passed. An entry with no expiry (older
+   * Host) is never closed here.
    */
-  private cleanupStaleApprovals(): void {
+  private async cleanupStaleApprovals(): Promise<void> {
     const now = Date.now()
-    for (const [key, state] of this.pendingApprovals) {
-      if (now - state.createdAt.getTime() > PENDING_APPROVAL_TTL_MS) {
-        console.log(`[Main] Cleaning up stale approval: ${key}`)
-        this.pendingApprovals.delete(key)
-      }
-    }
     for (const [key, processed] of this.processedProviderEvents) {
       if (now - processed.seenAt > PROVIDER_EVENT_DEDUPE_TTL_MS) {
         this.processedProviderEvents.delete(key)
@@ -2999,6 +2988,11 @@ export class ChannelReader {
     // the map back under it, allow the next crossing to log.
     if (this.unresolvedNoticesSent.size < UNRESOLVED_NOTICE_GLOBAL_CAP) {
       this.unresolvedNoticeCapLogged = false
+    }
+    for (const [key, state] of this.pendingApprovals) {
+      if (state.expiresAt === null || now < state.expiresAt) continue
+      console.log(`[Main] Closing expired approval: ${key}`)
+      this.pendingApprovals.delete(key)
     }
   }
 
