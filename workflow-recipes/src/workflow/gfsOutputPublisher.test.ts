@@ -47,15 +47,37 @@ function createdFile(resourceId: string, name = 'workflow-output-run-123.json') 
 
 const CREATED = createdFile('bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb')
 
+/** The 200 gfsc sends when it resolves a gfs:// target to the folder PARENT_ID. */
+function resolvedParent(): Response {
+  return jsonResponse(
+    ok(
+      toView({
+        resourceId: PARENT_ID,
+        drive: 'main',
+        parentResourceId: null,
+        name: 'some-folder',
+        kind: 'directory',
+        pathCache: '/some-folder',
+        version: 1,
+        bytes: 0,
+        blobKey: null,
+        contentSha256: null,
+        deletedAt: null,
+        updatedAt: '2026-12-01T00:00:00.000Z',
+      })
+    )
+  )
+}
+
 describe('publishWorkflowOutputsToGfs', () => {
   it('creates a deterministic workflow output file under a resource-id target', async () => {
     const calls: Array<{ url: string; init?: RequestInit }> = []
     const fetchFn = vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
       calls.push({ url: String(url), init })
-      return jsonResponse({ data: { resourceId: 'created-file' } }, 201)
+      return CREATED.response()
     }) as unknown as typeof fetch
 
-    await publishWorkflowOutputsToGfs(
+    const published = await publishWorkflowOutputsToGfs(
       { gfs: { publishTargets: [{ drive: 'main', target: PARENT_ID }] } },
       { workflowName: 'daily-report' },
       { summarize: { ok: true } },
@@ -70,6 +92,7 @@ describe('publishWorkflowOutputsToGfs', () => {
       }
     )
 
+    expect(published).toEqual([CREATED.expected])
     expect(calls).toHaveLength(1)
     expect(calls[0].url).toBe(`http://writer.local/v1/resources/${PARENT_ID}/children`)
     expect(calls[0].init?.method).toBe('POST')
@@ -87,12 +110,16 @@ describe('publishWorkflowOutputsToGfs', () => {
   })
 
   it('resolves gfs uri publish targets before creating the output file', async () => {
+    const created = createdFile(
+      'cccccccccccccccccccccccccccccccc',
+      'workflow-output-daily-report.json'
+    )
     const fetchFn = vi
       .fn()
-      .mockResolvedValueOnce(jsonResponse({ data: { resourceId: PARENT_ID } }))
-      .mockResolvedValueOnce(jsonResponse({ data: { resourceId: 'created-file' } }, 201))
+      .mockResolvedValueOnce(resolvedParent())
+      .mockResolvedValueOnce(created.response())
 
-    await publishWorkflowOutputsToGfs(
+    const published = await publishWorkflowOutputsToGfs(
       { gfs: { publishTargets: [{ drive: 'main', target: 'gfs://main/some-folder' }] } },
       { workflowName: 'daily-report' },
       { summarize: 'done' },
@@ -107,6 +134,7 @@ describe('publishWorkflowOutputsToGfs', () => {
       }
     )
 
+    expect(published).toEqual([created.expected])
     expect(String(fetchFn.mock.calls[0][0])).toBe(
       'http://reader.local/v1/resolve?uri=gfs%3A%2F%2Fmain%2Fsome-folder'
     )
@@ -155,6 +183,8 @@ describe('publishWorkflowOutputsToGfs', () => {
       expect(emitLog).not.toHaveBeenCalled()
     })
 
+    // Robustness: no gfsc build answers a create with these shapes; they are
+    // degraded on purpose, so they are not derived from toView.
     it.each([
       ['an empty body', () => new Response(null, { status: 201 })],
       ['a body that is not JSON', () => new Response('created', { status: 201 })],
@@ -381,11 +411,7 @@ describe('publishWorkflowOutputsToGfs', () => {
 
     it('N5: retries a gfs:// resolve once on an agent_reads 429, then publishes', async () => {
       const { published, fetchFn, sleepFn } = await publishWith(
-        [
-          agentDenied('2', 'agent_reads'),
-          jsonResponse({ data: { resourceId: PARENT_ID } }),
-          CREATED.response(),
-        ],
+        [agentDenied('2', 'agent_reads'), resolvedParent(), CREATED.response()],
         { target: 'gfs://main/some-folder' }
       )
 
