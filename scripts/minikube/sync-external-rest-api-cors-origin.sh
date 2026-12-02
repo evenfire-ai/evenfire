@@ -10,6 +10,11 @@
 # Profile UI that is not the one it serves. Both values change in one patch and
 # one rollout.
 #
+# The overlay allows two origins (http://localhost:3001 and
+# http://127.0.0.1:3001) so the published one is accepted by this same pod. A
+# branch profile replaces that list with its single Profile UI origin, which is
+# also the origin it publishes, so the published origin stays allowed.
+#
 # WHY THIS EXISTS
 # The base manifest pins EXTERNAL_REST_API_CORS_ORIGIN to the default local
 # Profile UI origin, port 3001 (deploy/base/profiles/external-rest-api.yaml),

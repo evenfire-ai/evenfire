@@ -11,6 +11,13 @@
 # control-api-config (control-plane), so the value is a literal Deployment env
 # entry. Branch profiles rewrite it together with EXTERNAL_REST_API_CORS_ORIGIN
 # (scripts/minikube/sync-external-rest-api-cors-origin.sh).
+#
+# The published origin must also be an allowed browser origin of this same
+# container: Profile UI forwards the browser Origin unchanged, and the browser
+# mutation guard answers 403 to a cookie-bearing POST (login included) from an
+# origin outside EXTERNAL_REST_API_CORS_ORIGIN. deploy/base allows only
+# http://localhost:3001, so the overlay keeps that origin and adds the
+# published one.
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -24,3 +31,5 @@ spec:
           env:
             - name: EXTERNAL_REST_API_DESKTOP_PROFILE_UI_BASE_URL
               value: 'http://127.0.0.1:3001'
+            - name: EXTERNAL_REST_API_CORS_ORIGIN
+              value: 'http://localhost:3001,http://127.0.0.1:3001'
