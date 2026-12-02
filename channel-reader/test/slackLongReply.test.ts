@@ -193,9 +193,9 @@ describe('Slack long replies', () => {
     }
   })
 
-  it('cancels a paused approval at the poll deadline when the host stays down', async () => {
+  it('keeps a paused approval past the poll deadline while the host stays down', async () => {
     vi.useFakeTimers()
-    const { instance, editMessage, cancelTask, adapter } = reader({
+    const { instance, rpc, editMessage, cancelTask, adapter } = reader({
       runTimeoutMs: 60 * 60 * 1000,
       getTaskResult: async () => {
         throw new Error('host_unreachable')
@@ -210,13 +210,22 @@ describe('Slack long replies', () => {
       displayName: 'Shell',
       reason: 'approval_required',
     })
-    await vi.advanceTimersByTimeAsync(10 * 60 * 1000)
-    expect(cancelTask).not.toHaveBeenCalled()
-    await vi.advanceTimersByTimeAsync(21 * 60 * 1000)
-    expect(editMessage.mock.calls.map(call => String(call[2])).join('\n')).toContain(
-      "couldn't finish this request (timed out)"
-    )
-    expect(cancelTask).toHaveBeenCalled()
+    // Liveness: the handler read the Host before the prompt was posted.
+    expect(rpc.getTaskResult.mock.calls.length).toBeGreaterThan(0)
+    const promptEdits = editMessage.mock.calls.length
+    const prompt = editMessage.mock.calls.at(-1)!
+    expect(String(prompt[2])).toContain('requires approval')
+    expect(prompt[3]?.slackBlocks?.length).toBeGreaterThan(0)
+
+    for (const advanceMs of [31 * 60 * 1000, 6 * 60 * 60 * 1000 - 31 * 60 * 1000]) {
+      await vi.advanceTimersByTimeAsync(advanceMs)
+      expect(editMessage.mock.calls.length).toBe(promptEdits)
+      expect(editMessage.mock.calls.at(-1)).toBe(prompt)
+      expect(editMessage.mock.calls.map(call => String(call[2])).join('\n')).not.toContain(
+        "couldn't finish this request"
+      )
+      expect(cancelTask).not.toHaveBeenCalled()
+    }
   }, 30_000)
 
   it('does not cancel a run the host still reports as pending', async () => {
@@ -317,7 +326,7 @@ describe('Slack long replies', () => {
     expect(cancelTask).not.toHaveBeenCalled()
   })
 
-  it('ends an approval at the poll deadline when every later host read fails', async () => {
+  it('keeps an approval when every later host read fails', async () => {
     vi.useFakeTimers()
     const runTimeoutMs = 5 * 60 * 1000
     let hostDown = false
@@ -353,23 +362,19 @@ describe('Slack long replies', () => {
         reason: 'approval_required',
       })
       stream!.onActivity?.()
-      await vi.advanceTimersByTimeAsync(10 * 60 * 1000)
-
-      const duringApproval = editMessage.mock.calls.map(call => String(call[2])).join('\n')
-      expect(duringApproval).toContain('Tool `shell_exec` requires approval.')
-      expect(duringApproval).not.toContain("couldn't finish this request (timed out)")
-      expect(cancelTask).not.toHaveBeenCalled()
+      const prompt = editMessage.mock.calls.at(-1)!
+      expect(String(prompt[2])).toContain('Tool `shell_exec` requires approval.')
+      expect(prompt[3]?.slackBlocks?.length).toBeGreaterThan(0)
 
       hostDown = true
-      await vi.advanceTimersByTimeAsync(21 * 60 * 1000)
-
-      expect(editMessage.mock.calls.map(call => String(call[2])).join('\n')).toContain(
-        "couldn't finish this request (timed out)"
-      )
-      expect(cancelTask).toHaveBeenCalledWith(
-        'task-long',
-        expect.objectContaining({ channelType: 'slack' })
-      )
+      for (const advanceMs of [31 * 60 * 1000, 6 * 60 * 60 * 1000 - 31 * 60 * 1000]) {
+        await vi.advanceTimersByTimeAsync(advanceMs)
+        expect(editMessage.mock.calls.at(-1)).toBe(prompt)
+        expect(editMessage.mock.calls.map(call => String(call[2])).join('\n')).not.toContain(
+          "couldn't finish this request"
+        )
+        expect(cancelTask).not.toHaveBeenCalled()
+      }
     } finally {
       warn.mockRestore()
     }

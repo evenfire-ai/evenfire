@@ -2149,6 +2149,8 @@ export class ChannelReader {
       }
       const armRunTimer = () => {
         clearRunTimer()
+        // A prompt the user has not decided is not a stuck run.
+        if (undecidedRequestId !== undefined) return
         runTimer = setTimeout(() => {
           void failRun('timed out')
         }, this.runTimeoutMs)
@@ -2173,10 +2175,29 @@ export class ChannelReader {
 
       const failRun = async (reason: string): Promise<void> => {
         if (finalDelivered || terminalDeliveryStarted || completionAnnounced) return
+        if (undecidedRequestId !== undefined) return
         try {
           const delivered = await deliverFinalResult()
           if (delivered) return
+          // Read the token once every queued status edit has settled and the
+          // queue is unchanged, and act in this same synchronous block.
+          let settled = statusEditQueue
+          await settled
+          while (settled !== statusEditQueue) {
+            settled = statusEditQueue
+            await settled
+          }
+          if (undecidedRequestId !== undefined) return
         } catch (err) {
+          // Read the token once every queued status edit has settled and the
+          // queue is unchanged, and act in this same synchronous block.
+          let settled = statusEditQueue
+          await settled
+          while (settled !== statusEditQueue) {
+            settled = statusEditQueue
+            await settled
+          }
+          if (undecidedRequestId !== undefined) return
           logCaughtError('error', 'result_poll_failed', err, { taskId })
           // The host was unreachable. Keep polling until the deadline so a
           // later completed answer can replace the apology.
