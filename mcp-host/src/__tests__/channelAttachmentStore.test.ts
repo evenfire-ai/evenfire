@@ -29,6 +29,8 @@ import {
   ChannelAttachmentStoreError,
   normalizeChannelFilename,
   prepareChannelAttachmentStoreAtBoot,
+  stripChannelFilenameControls,
+  usableChannelFilename,
   validateStrictChannelImageContainer,
 } from '../internalTools/channelAttachmentStore'
 import { PrivateStoreUntrustedError } from '../internalTools/gfsStorePrivateFiles'
@@ -853,6 +855,138 @@ describe('X2 & X3 — ChannelAttachmentStore, SQLite migration 020, and worker o
     ])
     const idatlessPng = Buffer.concat([pngSignature, ihdrChunk, iendChunk])
     expect(validateStrictChannelImageContainer(idatlessPng, 'png').visualValid).toBe(false)
+  })
+
+  describe('P-02: control and bidi characters in channel file names', () => {
+    const C0_AND_DEL_CODE_POINTS = [
+      ...Array.from({ length: 0x20 }, (_, codePoint) => codePoint),
+      0x7f,
+    ].map(codePoint => ({
+      label: `U+${codePoint.toString(16).padStart(4, '0').toUpperCase()}`,
+      char: String.fromCodePoint(codePoint),
+    }))
+    const BIDI_CONTROLS = [
+      { label: 'U+061C', char: '\u{61c}' },
+      { label: 'U+200E', char: '\u{200e}' },
+      { label: 'U+200F', char: '\u{200f}' },
+      { label: 'U+202A', char: '\u{202a}' },
+      { label: 'U+202B', char: '\u{202b}' },
+      { label: 'U+202C', char: '\u{202c}' },
+      { label: 'U+202D', char: '\u{202d}' },
+      { label: 'U+202E', char: '\u{202e}' },
+      { label: 'U+2066', char: '\u{2066}' },
+      { label: 'U+2067', char: '\u{2067}' },
+      { label: 'U+2068', char: '\u{2068}' },
+      { label: 'U+2069', char: '\u{2069}' },
+    ]
+    const PERSIAN_NAME_WITH_ZWNJ = '\u{645}\u{6cc}\u{200c}\u{62e}\u{648}\u{627}\u{647}\u{645}.txt'
+    const KEPT_AS_SENT = [
+      '\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}.png',
+      PERSIAN_NAME_WITH_ZWNJ,
+      '\u{5d3}\u{5d5}\u{5d7}.pdf',
+      'a\u{2028}b.txt',
+    ]
+    const LONG_ONLY_BECAUSE_OF_BIDI = `${'a'.repeat(250)}${'\u{202e}'.repeat(10)}.pdf`
+
+    function normalize(filename: string | null | undefined, fileClass: string): string {
+      const name = normalizeChannelFilename(filename, fileClass, 'abc12345')
+      expect(resourceNameProblem(name)).toBeNull()
+      return name
+    }
+
+    it.each([...C0_AND_DEL_CODE_POINTS, ...BIDI_CONTROLS])(
+      'P02-U0: stripChannelFilenameControls removes $label',
+      ({ char }) => {
+        expect(stripChannelFilenameControls(`a${char}b`)).toBe('ab')
+      }
+    )
+
+    it('P02-U0 counts: 33 C0/DEL code points and 12 bidi controls', () => {
+      expect(C0_AND_DEL_CODE_POINTS).toHaveLength(33)
+      expect(BIDI_CONTROLS).toHaveLength(12)
+    })
+
+    it('P02-U0k: stripChannelFilenameControls keeps joiners, separators, selectors and right-to-left letters', () => {
+      for (const input of [
+        'a\u{200d}b',
+        'a\u{200c}b',
+        'a\u{2028}b',
+        'a\u{fe0f}b',
+        '\u{5d3}\u{5d5}\u{5d7}',
+      ]) {
+        expect(stripChannelFilenameControls(input)).toBe(input)
+      }
+    })
+
+    it.each(BIDI_CONTROLS)(
+      'P02-U1: normalizeChannelFilename removes $label inside the name',
+      ({ char }) => {
+        expect(normalize(`a${char}b.txt`, 'text')).toBe('ab.txt')
+      }
+    )
+
+    it('P02-U2: a right-to-left override no longer reverses the visible extension', () => {
+      expect(normalize('invoice\u{202e}fdp.exe', 'binary_unsupported')).toBe('invoicefdp.exe')
+    })
+
+    it('P02-U3: a name made only of bidi controls is synthesized', () => {
+      expect(normalize('\u{202e}\u{2066}\u{200f}', 'binary_unsupported')).toBe(
+        'attachment-abc12345.bin'
+      )
+    })
+
+    it('P02-U4: dots around a bidi control are synthesized like "..", not kept', () => {
+      expect(normalize('.\u{202e}.', 'text')).toBe('attachment-abc12345.txt')
+    })
+
+    it('P02-U5: bidi marks that hide edge whitespace are removed before trimming', () => {
+      expect(normalize('\u{200e} report.pdf\u{200f}', 'pdf')).toBe('report.pdf')
+    })
+
+    it('P02-U6: a bidi control between a letter and its combining mark is removed before NFC', () => {
+      expect(normalize('cafe\u{202e}\u{301}.txt', 'text')).toBe('caf\u{e9}.txt')
+    })
+
+    it('P02-U7: joiners, ZWNJ, right-to-left letters and U+2028 inside the name are kept as sent', () => {
+      expect(PERSIAN_NAME_WITH_ZWNJ.normalize('NFC')).toBe(PERSIAN_NAME_WITH_ZWNJ)
+      for (const input of KEPT_AS_SENT) {
+        expect(normalize(input, 'text')).toBe(input)
+      }
+    })
+
+    it('P02-U8: a NUL between a letter and its combining mark is removed before NFC (row 8)', () => {
+      expect(normalize('e\u0000\u{301}.txt', 'text')).toBe('\u{e9}.txt')
+    })
+
+    it('P02-U9: a name over 255 code points only because of bidi controls is not truncated (row 17)', () => {
+      expect([...LONG_ONLY_BECAUSE_OF_BIDI]).toHaveLength(264)
+      expect(normalize(LONG_ONLY_BECAUSE_OF_BIDI, 'pdf')).toBe(`${'a'.repeat(250)}.pdf`)
+    })
+
+    it('P02-UU1: usableChannelFilename returns null when no name is usable, and the normalizer synthesizes', () => {
+      for (const input of [null, undefined, '', '   ', '.', '..', '\u{202e}\u{2066}']) {
+        expect(usableChannelFilename(input)).toBeNull()
+        expect(normalize(input, 'text')).toBe('attachment-abc12345.txt')
+      }
+    })
+
+    it('P02-UU2: the kept name is the stored name', () => {
+      for (const input of [
+        'invoice\u{202e}fdp.exe',
+        '\u{200e} report.pdf\u{200f}',
+        'cafe\u{202e}\u{301}.txt',
+        ...KEPT_AS_SENT,
+        'e\u0000\u{301}.txt',
+        LONG_ONLY_BECAUSE_OF_BIDI,
+        'report.pdf ',
+        'report/.pdf',
+        `${'x'.repeat(251)}.pdf${'y'.repeat(40)}`,
+      ]) {
+        const kept = usableChannelFilename(input)
+        expect(typeof kept).toBe('string')
+        expect(kept).toBe(normalize(input, 'text'))
+      }
+    })
   })
 
   it('T-BR12: concurrent first putStream calls await the single-flight initialization so hostQuotaBytes cannot be bypassed', async () => {
