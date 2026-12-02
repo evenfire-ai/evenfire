@@ -902,9 +902,19 @@ export function createServer(cfg = config): http.Server {
         writeJson(res, 404, { error: 'medium_disabled' })
         return
       }
-      if (!rateLimitAllowed(cfg, req, medium, targetId)) {
+      // A Slack request consumes its target's bucket after authentication, once, and only
+      // where the reader acts on it (`slackRateLimited`). Other media are counted here.
+      if (medium !== 'slack' && !rateLimitAllowed(cfg, req, medium, targetId)) {
         writeJson(res, 429, { error: 'rate_limited' })
         return
+      }
+      // Consumes the Slack target's bucket and, when it is spent, answers 429. Called once
+      // per request, right before a handoff or a decision submission, after the dedupe
+      // decision and before its entry is written, so a refused request writes no entry.
+      const slackRateLimited = (): boolean => {
+        if (rateLimitAllowed(cfg, req, medium, targetId)) return false
+        writeJson(res, 429, { error: 'rate_limited' })
+        return true
       }
 
       stage = 'body'
@@ -1107,8 +1117,11 @@ export function createServer(cfg = config): http.Server {
                 writeJson(res, 200, { ok: true, ignored: true })
                 return
               }
+              if (slackRateLimited()) return
               claimSlackDelivery(dedupeKey, slackEventId)
               ownedKey = dedupeKey
+            } else if (slackRateLimited()) {
+              return
             }
             await handoffSlackEnrollment(enrollment, ownedKey)
             return
@@ -1143,6 +1156,7 @@ export function createServer(cfg = config): http.Server {
               writeJson(res, 200, { ok: true, ignored: true })
               return
             }
+            if (slackRateLimited()) return
             if (delivery === 'own') claimSlackDelivery(dedupeKey, slackEventId)
             await handoffSlackMessage(
               handoffMessage,
@@ -1168,6 +1182,7 @@ export function createServer(cfg = config): http.Server {
         // which keeps the decision path's answer). None of these reads a mention.
         const actionEnrollment = normalizeSlackActionEnrollment(payload)
         if (actionEnrollment) {
+          if (slackRateLimited()) return
           await handoffSlackEnrollment(actionEnrollment, null)
           return
         }
@@ -1181,6 +1196,7 @@ export function createServer(cfg = config): http.Server {
             writeJson(res, 200, { ok: true, ignored: true })
             return
           }
+          if (slackRateLimited()) return
           claimSlackDelivery(dedupeKey, null)
           await handoffSlackMessage(actionMessage, false, null, dedupeKey)
           return
@@ -1282,6 +1298,7 @@ export function createServer(cfg = config): http.Server {
             : command
 
       if (medium === 'slack' && isSlackBlockActions(payload)) {
+        if (slackRateLimited()) return
         stage = 'background_message'
         submitSlackDecisionInBackground(
           cfg,
@@ -1308,6 +1325,7 @@ export function createServer(cfg = config): http.Server {
         return
       }
 
+      if (medium === 'slack' && slackRateLimited()) return
       stage = 'mcp_host'
       const result = await submitMcpHostDecision(cfg, routedCommand)
       const { status, ...body } = result

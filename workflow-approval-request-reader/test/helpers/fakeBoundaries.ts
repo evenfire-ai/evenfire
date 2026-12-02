@@ -107,8 +107,11 @@ export type FakeControlApi = {
   /** The verify-signature requests, in arrival order. */
   slackVerifyRequests: RecordedSlackVerify[]
   teamsResolveCalls: string[]
-  /** Replaces the verify-signature answer for one target, whatever the request asks. */
-  setSlackVerifyResponse(targetId: string, response: FakeResponse): void
+  /**
+   * Replaces the verify-signature answer for one target, whatever the request asks;
+   * `null` restores control-api's answer.
+   */
+  setSlackVerifyResponse(targetId: string, response: FakeResponse | null): void
   /**
    * Replaces the answer for one target to requests with `botIdentity: 'required'` only,
    * as control-api answers when it cannot read the bot's identity (409 without a bot
@@ -205,7 +208,8 @@ export async function startFakeControlApi(params: {
     slackVerifyRequests,
     teamsResolveCalls,
     setSlackVerifyResponse(targetId, response) {
-      slackOverrides.set(targetId, response)
+      if (response === null) slackOverrides.delete(targetId)
+      else slackOverrides.set(targetId, response)
     },
     setSlackIdentityResponse(targetId, response) {
       slackIdentityOverrides.set(targetId, response)
