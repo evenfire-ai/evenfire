@@ -154,7 +154,6 @@ export class SlackAdapter implements ChannelAdapter {
   private channelIdByNameCache: Map<string, string> = new Map()
   private verifiedSendersByChannel: Map<string, Set<string>> = new Map()
   private botUserId: string | null = null
-  private botToken: string | null = null
   private teamId: string | null = null
   private defaultProviderTarget: ProviderTargetIdentity | null = null
   private warnedReplyOnlyNoUserId = false
@@ -172,7 +171,6 @@ export class SlackAdapter implements ChannelAdapter {
   private resetConnectionState(): void {
     this.client = null
     this.botUserId = null
-    this.botToken = null
     this.teamId = null
     this.defaultProviderTarget = null
     this.warnedReplyOnlyNoUserId = false
@@ -214,7 +212,6 @@ export class SlackAdapter implements ChannelAdapter {
     }
 
     this.defaultProviderTarget = credentials?.providerTarget ?? null
-    this.botToken = token
     this.client = new WebClient(token)
 
     try {
@@ -226,7 +223,6 @@ export class SlackAdapter implements ChannelAdapter {
       logCaughtError('error', 'slack_connect_failed', error)
       this.client = null
       this.botUserId = null
-      this.botToken = null
       this.teamId = null
     }
   }
