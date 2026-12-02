@@ -7,6 +7,7 @@ import type {
   ChatIndex,
   ChatMessage,
   ReplaceChatMessagesOptions,
+  WakeHostResult,
 } from '../../../../../../src/types'
 import type {} from './mockClerumStoreRoot'
 
@@ -70,6 +71,8 @@ interface RpcMock {
   subscribeHostActivity: Fn
   subscribeTaskProgress: Fn
   subscribeHostStatus: Fn
+  wakeHost: Fn
+  invalidateWake: Fn
 }
 
 export interface MockClerum {
@@ -176,6 +179,10 @@ export function installMockClerum(): MockClerum {
     ),
     getContextBreakdown: vi.fn(async () => ({ breakdown: null })),
     cancelTask: vi.fn(async () => undefined),
+    // No renderer path wakes a host through this bridge yet; an always-on
+    // answer keeps a future caller from arming a wake by accident.
+    wakeHost: vi.fn(async (): Promise<WakeHostResult> => ({ status: 'not-stateless', ageMs: 0 })),
+    invalidateWake: vi.fn(async () => undefined),
     subscribeHostActivity: vi.fn(
       async (hostRef: string, _hostRefs: string[] | undefined, onEvent: Handler) => {
         activityHandlers.set(hostRef, onEvent)

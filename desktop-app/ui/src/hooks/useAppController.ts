@@ -45,7 +45,6 @@ import { useChannelNotificationPreferencesController } from './domain/useChannel
 import { useConnectorsController } from './domain/useConnectorsController'
 import { useContextsDataController } from './domain/useContextsDataController'
 import { useDesktopController } from './domain/useDesktopController'
-import { useHostPrewarmController } from './domain/useHostPrewarmController'
 import { useMcpServerController } from './domain/useMcpServerController'
 import { useMcpServersDataController } from './domain/useMcpServersDataController'
 import { useNavigationController } from './domain/useNavigationController'
@@ -360,9 +359,15 @@ export function useAppController() {
   const { invalidateSessionCatalog } = useChatStore()
   const blockHostAccess = useCallback(
     (agentRef: string, kind: HostAuthorityHoldKind) => {
-      // F4: a catalog request issued before the hold must not be shared with a
-      // reader that starts after `verifyHostAccess` releases it.
+      // F4: a catalog request or wake answer issued before the hold must not be
+      // shared with a reader that starts after `verifyHostAccess` releases it.
       invalidateSessionCatalog(agentRef)
+      // Not fatal to the hold: the hold itself is renderer state. A lost call
+      // lets a later wake reuse an answer from before the hold: a non-fresh one
+      // for the cache window, a fresh one for the first 5s after that answer.
+      void window.clerum.rpc.invalidateWake(agentRef).catch(error => {
+        console.warn(`[HostAuthority] invalidateWake failed host=${agentRef}:`, error)
+      })
       if (!hostAuthority.hold(agentRef, kind)) return
       setHostAuthorityRevision(revision => revision + 1)
       if (selectedAgentRef.current === agentRef) nav.setSelectedAgent(null)
@@ -541,12 +546,6 @@ export function useAppController() {
     navItem: nav.navItem,
     isAuthenticated: auth.isAuthenticated,
     agentProviderByName: agentsData.agentProviderByName,
-  })
-
-  // ─── Host pre-warm (authenticated catalog only — see the hook's anti-flapping doc) ───
-  useHostPrewarmController({
-    agentNames: agentsData.agentNames,
-    isAuthenticated: auth.isAuthenticated && postPaintDataReady,
   })
 
   // ─── Desktop ───

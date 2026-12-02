@@ -182,7 +182,7 @@ describe('issue #791 — finite operations request host:wake:write in addition t
 // therefore enforced SERVER-SIDE and survives a maximally-scoped token; these
 // client-side tests pin the request shape, which is the half the client owns.
 // (The status-stream reconnect lifecycle is additionally guarded by
-// appService.prewarm.test.ts.)
+// appService.hostStatusStream.test.ts.)
 
 describe('issue #791 — streams and observability reads never request host:wake:write', () => {
   it('getHostStatus stays host:status:read only', async () => {
