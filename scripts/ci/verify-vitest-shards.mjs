@@ -77,14 +77,22 @@ export function readShardArtifacts(dir, service) {
   return { shards, filesPath }
 }
 
-/** One message per file that did not run exactly once across the shard reports. */
+/**
+ * One message per file that did not run exactly once across the shard reports,
+ * and one per report without a testResults array. Such a report is left out of
+ * the coverage count, so its files also show as having run in no shard.
+ */
 export function coverageViolations(reports, listed, root) {
   const prefix = `${root}/`
   const relative = path => path.slice(prefix.length)
   const violations = []
   const ranIn = new Map()
   for (const { index, report } of reports) {
-    for (const file of report.testResults ?? []) {
+    if (!Array.isArray(report?.testResults)) {
+      violations.push(`shard ${index}: report has no testResults array`)
+      continue
+    }
+    for (const file of report.testResults) {
       if (typeof file.name !== 'string' || !file.name.startsWith(prefix)) {
         violations.push(`shard ${index}: ${file.name} is outside ${root}`)
         continue
@@ -114,9 +122,20 @@ export function coverageViolations(reports, listed, root) {
   return violations
 }
 
-/** The shard reports' testResults concatenated, in the order given. */
+/**
+ * The shard reports' testResults concatenated, in the order given. A report
+ * without a testResults array throws; the CLI has already failed on it through
+ * coverageViolations by then.
+ */
 export function combineReports(reports) {
-  return { testResults: reports.flatMap(report => report.testResults ?? []) }
+  return {
+    testResults: reports.flatMap((report, position) => {
+      if (!Array.isArray(report?.testResults)) {
+        throw new Error(`report ${position + 1} has no testResults array`)
+      }
+      return report.testResults
+    }),
+  }
 }
 
 function readJson(path, what) {

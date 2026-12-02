@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
@@ -202,6 +202,31 @@ test('coverage: a path outside root fails', () => {
   assert.match(violations[0], /outside/)
 })
 
+test('coverage: a report without a testResults array is reported by shard', () => {
+  for (const bad of [{}, { testResults: null }, null]) {
+    const violations = coverageViolations(
+      [
+        { index: 1, report: report('a.test.ts') },
+        { index: 2, report: bad },
+      ],
+      [abs('a.test.ts')],
+      ROOT
+    )
+    assert.deepEqual(
+      violations,
+      ['shard 2: report has no testResults array'],
+      `report ${JSON.stringify(bad)}`
+    )
+  }
+})
+
+test('combine: a report without a testResults array throws', () => {
+  assert.throws(
+    () => combineReports([report('a.test.ts'), {}]),
+    /report 2 has no testResults array/
+  )
+})
+
 test('combine: concatenates testResults in shard order', () => {
   const combined = combineReports([report('a.test.ts'), report('b.test.ts', 'c.test.ts')])
   assert.deepEqual(
@@ -239,6 +264,30 @@ test('cli: reports writes the combined report and exits 0', () => {
       written.testResults.map(file => file.name),
       [abs('a.test.ts'), abs('b.test.ts')]
     )
+  })
+})
+
+test('cli: a shard report without testResults fails by shard and writes nothing', () => {
+  withDir(dir => {
+    writeJson(dir, 'vitest-control-api-shard-1-of-2/report.json', report('a.test.ts'))
+    writeJson(dir, 'vitest-control-api-shard-2-of-2/report.json', {})
+    writeJson(dir, 'vitest-control-api-files/files.json', [{ file: abs('a.test.ts') }])
+    const combined = join(dir, 'combined.json')
+
+    const result = runCli([
+      'reports',
+      '--service',
+      'control-api',
+      '--root',
+      ROOT,
+      '--dir',
+      dir,
+      '--combined',
+      combined,
+    ])
+    assert.equal(result.status, 1, result.stdout)
+    assert.match(result.stderr, /vitest shards: shard 2: report has no testResults array/)
+    assert.equal(existsSync(combined), false)
   })
 })
 
