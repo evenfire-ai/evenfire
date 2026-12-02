@@ -2170,31 +2170,27 @@ export class ChannelReader {
         armRunTimer()
       }
 
+      // The token as read once every queued status edit has settled and the
+      // queue is unchanged, so the read observes each prompt edit queued before it.
+      const tokenAfterStatusEdits = async (): Promise<string | undefined> => {
+        let settled = statusEditQueue
+        await settled
+        while (settled !== statusEditQueue) {
+          settled = statusEditQueue
+          await settled
+        }
+        return undecidedRequestId
+      }
+
       const failRun = async (reason: string): Promise<void> => {
         if (finalDelivered || terminalDeliveryStarted || completionAnnounced) return
         if (undecidedRequestId !== undefined) return
         try {
           const delivered = await deliverFinalResult()
           if (delivered) return
-          // Read the token once every queued status edit has settled and the
-          // queue is unchanged, and act in this same synchronous block.
-          let settled = statusEditQueue
-          await settled
-          while (settled !== statusEditQueue) {
-            settled = statusEditQueue
-            await settled
-          }
-          if (undecidedRequestId !== undefined) return
+          if ((await tokenAfterStatusEdits()) !== undefined) return
         } catch (err) {
-          // Read the token once every queued status edit has settled and the
-          // queue is unchanged, and act in this same synchronous block.
-          let settled = statusEditQueue
-          await settled
-          while (settled !== statusEditQueue) {
-            settled = statusEditQueue
-            await settled
-          }
-          if (undecidedRequestId !== undefined) return
+          if ((await tokenAfterStatusEdits()) !== undefined) return
           logCaughtError('error', 'result_poll_failed', err, { taskId })
           // The host was unreachable. Keep polling until the deadline so a
           // later completed answer can replace the apology.
@@ -2704,12 +2700,22 @@ export class ChannelReader {
             }
             // Path A: still queued/processing \u2192 keep polling for the result,
             // don't mislabel it as a connection loss.
+            // A prompt the user has not decided stays.
+            if ((await tokenAfterStatusEdits()) !== undefined) {
+              resolveOnce()
+              return
+            }
             await editStatus('Still processing \u2014 taking longer than usual\u2026')
             startResultPollingFallback()
             resolveOnce()
             return
           }
-          // Genuine transport/network failure.
+          // Genuine transport/network failure. A prompt the user has not
+          // decided stays.
+          if ((await tokenAfterStatusEdits()) !== undefined) {
+            resolveOnce()
+            return
+          }
           await editStatus('\u26a0\ufe0f Lost connection to processing stream.')
           resolveOnce()
         },
