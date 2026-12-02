@@ -971,8 +971,8 @@ export const config: Config = {
     'http://nginx-workflow-approval-gateway.control-plane.svc.cluster.local:8092'
   )!,
   mcpHostProfileUiBaseUrl: getEnv('HCC_MCP_HOST_PROFILE_UI_BASE_URL')?.trim() || undefined,
-  // Exactly "true": the flag lets loopback links out of the cluster, so a
-  // looser spelling must not turn it on.
+  // Exactly "true", surrounding whitespace ignored: the flag lets loopback
+  // links out of the cluster, so a looser spelling must not turn it on.
   mcpHostAllowLoopbackProfileUi:
     getEnv('HCC_MCP_HOST_ALLOW_LOOPBACK_PROFILE_UI')?.trim() === 'true',
 

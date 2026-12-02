@@ -90,7 +90,7 @@ describe('workflow mcp-host profile-ui base forwarding', () => {
     expect(profileUiEnv(mcpHostPod(config))).toEqual([{ name: BASE_ENV, value: PROFILE_UI }])
   })
 
-  it('forwards the flag with the base only when it is exactly "true"', async () => {
+  it('forwards the flag with the base only when it is exactly "true", surrounding whitespace ignored', async () => {
     const withFlag = await workflowConfigFor({
       WRC_PROFILE_UI_BASE_URL: PROFILE_UI,
       WRC_ALLOW_LOOPBACK_PROFILE_UI: ' true ',

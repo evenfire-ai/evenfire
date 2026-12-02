@@ -211,7 +211,7 @@ describe('HostReconciler profile-ui base forwarding', () => {
     expect(profileUiEnv(template)).toEqual([{ name: BASE_ENV, value: PROFILE_UI }])
   })
 
-  it('forwards the flag with the base only when it is exactly "true"', async () => {
+  it('forwards the flag with the base only when it is exactly "true", surrounding whitespace ignored', async () => {
     const withFlag = await renderHostTemplate(
       await loadProfileUiConfig({
         HCC_MCP_HOST_PROFILE_UI_BASE_URL: PROFILE_UI,

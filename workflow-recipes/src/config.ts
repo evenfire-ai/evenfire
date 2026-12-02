@@ -377,8 +377,8 @@ export function loadConfig(): OperatorConfig {
     pluginWorkloadSdkEnabled: getEnvBool('PLUGIN_WORKLOAD_SDK_ENABLED', false),
     grokSubscriptionEnabled: getEnvBool('WRC_GROK_SUBSCRIPTION_ENABLED', false),
     profileUiBaseUrl: process.env.WRC_PROFILE_UI_BASE_URL?.trim() || undefined,
-    // Exactly "true": the flag lets loopback links out of the cluster, so a
-    // looser spelling must not turn it on.
+    // Exactly "true", surrounding whitespace ignored: the flag lets loopback
+    // links out of the cluster, so a looser spelling must not turn it on.
     allowLoopbackProfileUi: process.env.WRC_ALLOW_LOOPBACK_PROFILE_UI?.trim() === 'true',
     maxWorkflowSteps: workflowMaxSteps,
     workflowMaxWorkloadsPerRecipe,
