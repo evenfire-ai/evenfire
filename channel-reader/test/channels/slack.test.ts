@@ -191,6 +191,40 @@ describe('SlackAdapter — conversation metadata', () => {
       providerChannelTitle: '@josue',
     })
   })
+
+  it('a DM username failure keeps the channel type and logs', async () => {
+    const adapter = new SlackAdapter()
+    await adapter.connect({ slackBotToken: TEST_TOKEN })
+    const client = slackState.instances[0]!
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+
+    client.conversations.info.mockResolvedValueOnce({
+      channel: { id: 'D12345', is_im: true, user: 'U123' },
+      ok: true,
+    })
+    const lookupError = Object.assign(new Error('An API error occurred: ratelimited'), {
+      code: 'slack_webapi_platform_error',
+    })
+    client.users.info.mockRejectedValueOnce(lookupError)
+
+    await expect(adapter.getConversationMetadata('D12345', null)).resolves.toEqual({
+      providerChannelType: 'im',
+    })
+    expect(client.users.info).toHaveBeenCalledTimes(1)
+    const lookupLines = warn.mock.calls
+      .map(call => String(call[0]))
+      .filter(line => line.includes('"msg":"slack_username_lookup_failed"'))
+    expect(lookupLines).toHaveLength(1)
+
+    // Called directly, the lookup failure propagates instead of returning the id.
+    client.users.info.mockRejectedValueOnce(lookupError)
+    const getUsername = (
+      adapter as unknown as { getUsername(userId: string): Promise<string> }
+    ).getUsername.bind(adapter)
+    await expect(getUsername('U123')).rejects.toBe(lookupError)
+    expect(client.users.info).toHaveBeenCalledTimes(2)
+    warn.mockRestore()
+  })
 })
 
 // ── disconnect() ──────────────────────────────────────────────────────────────

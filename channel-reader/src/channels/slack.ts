@@ -259,6 +259,7 @@ export class SlackAdapter implements ChannelAdapter {
     return null
   }
 
+  // A users.info failure propagates; the caller decides what a missing name means.
   private async getUsername(userId: string): Promise<string> {
     // Check cache
     const cached = this.userCache.get(userId)
@@ -266,14 +267,10 @@ export class SlackAdapter implements ChannelAdapter {
       return cached
     }
 
-    try {
-      const response = await this.client!.users.info({ user: userId })
-      const username = response.user?.name || userId
-      this.cacheUsername(userId, username)
-      return username
-    } catch {
-      return userId
-    }
+    const response = await this.client!.users.info({ user: userId })
+    const username = response.user?.name || userId
+    this.cacheUsername(userId, username)
+    return username
   }
 
   async getConversationMetadata(
@@ -298,7 +295,15 @@ export class SlackAdapter implements ChannelAdapter {
           (typeof channel.user === 'string' ? channel.user.trim() : '') ||
           providerUserId?.trim() ||
           ''
-        const username = slackUserId ? await this.getUsername(slackUserId) : ''
+        let username = ''
+        if (slackUserId) {
+          try {
+            username = await this.getUsername(slackUserId)
+          } catch (err) {
+            // The conversation type is known; only the title is lost.
+            logCaughtError('warn', 'slack_username_lookup_failed', err)
+          }
+        }
         title = username ? `@${username.replace(/^@/, '')}` : null
       } else {
         const name = slackConversationName(channel)
