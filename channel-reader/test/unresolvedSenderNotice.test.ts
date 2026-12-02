@@ -1,5 +1,10 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { ChannelReader, type ChannelReaderOptions, UNRESOLVED_NOTICE_GLOBAL_CAP } from '../src/main'
+import {
+  ChannelReader,
+  type ChannelReaderOptions,
+  type ProviderMessageOutcome,
+  UNRESOLVED_NOTICE_GLOBAL_CAP,
+} from '../src/main'
 import { RPCClient } from '../src/rpcClient'
 import type { ChannelAdapter, Message } from '../src/types'
 
@@ -203,10 +208,11 @@ function buildReader(options: BuildReaderOptions = {}) {
     userId = 'U1',
     workspaceId = 'T1',
     providerChannelId = channelId
-  ): Promise<void> =>
+  ): Promise<ProviderMessageOutcome[]> =>
     reader.handleMessages([buildMessage(channelId, userId, workspaceId, providerChannelId)])
 
-  const deliverBatch = async (messages: Message[]): Promise<void> => reader.handleMessages(messages)
+  const deliverBatch = async (messages: Message[]): Promise<ProviderMessageOutcome[]> =>
+    reader.handleMessages(messages)
 
   const runSweep = (): void => {
     ;(reader as unknown as { cleanupStaleApprovals(): void }).cleanupStaleApprovals()
@@ -309,7 +315,7 @@ describe('unresolved sender notice', () => {
     vi.useFakeTimers()
     const { deliver, sendEphemeral } = buildReader({ ephemeralThrows: true })
     // Nothing catches for us: an uncontained throw rejects this and fails the test.
-    await expect(deliver('C1', 'U1')).resolves.toBeUndefined()
+    await expect(deliver('C1', 'U1')).resolves.toEqual(['handled'])
     await deliver('C1', 'U1')
     expect(sendEphemeral).toHaveBeenCalledTimes(1)
   })
@@ -323,7 +329,7 @@ describe('unresolved sender notice', () => {
     })
     await expect(
       deliverBatch([buildMessage('C1', 'U1'), buildMessage('C2', 'U2')])
-    ).resolves.toBeUndefined()
+    ).resolves.toEqual(['handled', 'handled'])
     // Both messages reached authorization, and both got their own notice attempt:
     // a throw escaping the first would have aborted the loop at one apiece.
     expect(authorizeProviderMessage).toHaveBeenCalledTimes(2)
@@ -456,7 +462,7 @@ describe('unresolved sender notice on Telegram', () => {
   it('records the key even when sendMessage throws, so one failure is not retried forever', async () => {
     const { deliver, sendMessage } = buildReader({ medium: 'telegram', sendMessageThrows: true })
     // Nothing catches for us: an uncontained throw rejects this and fails the test.
-    await expect(deliver('C1', 'U1')).resolves.toBeUndefined()
+    await expect(deliver('C1', 'U1')).resolves.toEqual(['handled'])
     await deliver('C1', 'U1')
     expect(sendMessage).toHaveBeenCalledTimes(1)
   })
@@ -471,7 +477,7 @@ describe('unresolved sender notice on Telegram', () => {
     })
     await expect(
       deliverBatch([buildMessage('C1', 'U1'), buildMessage('C2', 'U2')])
-    ).resolves.toBeUndefined()
+    ).resolves.toEqual(['handled', 'handled'])
     // Both messages reached authorization, and both got their own notice attempt:
     // a throw escaping the first would have aborted the loop at one apiece.
     expect(authorizeProviderMessage).toHaveBeenCalledTimes(2)

@@ -108,6 +108,11 @@ interface ProcessedProviderEvent {
 
 /** How one message attempt that owned its dedupe entry ended. */
 type ProviderMessageAttemptOutcome = 'handled' | 'transient'
+/**
+ * How one input message of handleMessages ended: its own attempt's outcome,
+ * or `in_flight` when another attempt of the same event was still running.
+ */
+export type ProviderMessageOutcome = ProviderMessageAttemptOutcome | 'in_flight'
 
 /** Stale approval entries are cleaned up after this interval. */
 const PENDING_APPROVAL_TTL_MS = 10 * 60 * 1000 // 10 minutes
@@ -1213,10 +1218,19 @@ export class ChannelReader {
       if (!message) return { ok: false, status: 400, error: 'invalid_slack_message_handoff' }
       if (request.workflowRunId) {
         await this.deliverProviderWorkflowResult(message, request.workflowRunId)
-      } else {
-        await this.handleMessages([message])
+        return { ok: true }
       }
-      return { ok: true }
+      const [outcome] = await this.handleMessages([message])
+      switch (outcome) {
+        case 'handled':
+          return { ok: true }
+        case 'transient':
+          return { ok: false, status: 503, error: 'transient' }
+        case 'in_flight':
+          return { ok: false, status: 503, error: 'provider_event_in_flight' }
+        case undefined:
+          throw new Error('handleMessages returned no outcome for the Slack message')
+      }
     }
 
     if (request.kind === 'slack.enrollment') {
@@ -1667,7 +1681,8 @@ export class ChannelReader {
    * outside a 1:1 DM, a text approval command that does not mention the receiving
    * bot gets a notice and decides nothing.
    */
-  async handleMessages(messages: Message[]): Promise<void> {
+  async handleMessages(messages: Message[]): Promise<ProviderMessageOutcome[]> {
+    const outcomes: ProviderMessageOutcome[] = []
     for (const msg of messages) {
       console.log('\n' + '-'.repeat(50))
       console.log(`[Main] New message from ${msg.channelType}`)
@@ -1689,10 +1704,12 @@ export class ChannelReader {
         const processed = this.processedProviderEvents.get(providerEventKey)
         if (processed?.state === 'in_flight') {
           console.warn(`[Main] Provider message already in flight: ${providerEventKey}`)
+          outcomes.push('in_flight')
           continue
         }
         if (processed) {
           console.warn(`[Main] Duplicate provider message ignored: ${providerEventKey}`)
+          outcomes.push('handled')
           continue
         }
         this.processedProviderEvents.set(providerEventKey, {
@@ -1709,7 +1726,9 @@ export class ChannelReader {
       } finally {
         if (providerEventKey) this.settleProviderEvent(providerEventKey, outcome)
       }
+      outcomes.push(outcome)
     }
+    return outcomes
   }
 
   /**

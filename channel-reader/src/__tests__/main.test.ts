@@ -1,6 +1,13 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { randomUUID } from 'node:crypto'
+import http from 'node:http'
+import type { AddressInfo } from 'node:net'
 import { TeamsAdapter } from '../channels/teams'
-import type { TeamsMessageHandoff } from '../handoffServer'
+import {
+  type SlackMessageHandoff,
+  type TeamsMessageHandoff,
+  createChannelReaderHandoffServer,
+} from '../handoffServer'
 import { ChannelReader, type ChannelReaderOptions, profileSocialChannelUrl } from '../main'
 import { createProgressStream } from '../progressClient'
 import type { MessageResponse } from '../rpcClient'
@@ -1667,5 +1674,109 @@ describe('ChannelReader progress-flow failure after an accepted POST', () => {
     expect(vi.mocked(rpc.sendMessage).mock.calls[0]?.[1]).toMatchObject({ async: true })
     expect(vi.mocked(rpc.sendMessage).mock.calls[1]?.[1]).not.toMatchObject({ async: true })
     errorLog.mockRestore()
+  })
+})
+
+describe('ChannelReader Slack hand-off over HTTP', () => {
+  function postHandoff(
+    port: number,
+    bearer: string,
+    body: unknown
+  ): Promise<{ status: number; body: unknown }> {
+    const payload = JSON.stringify(body)
+    return new Promise((resolve, reject) => {
+      const request = http.request(
+        {
+          host: '127.0.0.1',
+          port,
+          method: 'POST',
+          path: '/internal/slack/handoff',
+          headers: {
+            authorization: `Bearer ${bearer}`,
+            'content-type': 'application/json',
+            'content-length': Buffer.byteLength(payload),
+          },
+        },
+        response => {
+          const chunks: Buffer[] = []
+          response.on('data', chunk => chunks.push(Buffer.from(chunk)))
+          response.on('end', () =>
+            resolve({
+              status: response.statusCode ?? 0,
+              body: JSON.parse(Buffer.concat(chunks).toString('utf8')),
+            })
+          )
+          response.on('error', reject)
+        }
+      )
+      request.on('error', reject)
+      request.end(payload)
+    })
+  }
+
+  function slackMessageHandoff(eventId: string): SlackMessageHandoff {
+    return {
+      kind: 'slack.message',
+      content: 'hello bot',
+      providerUserId: 'U0FIXTUREUSER',
+      providerWorkspaceId: 'T0FIXTURE',
+      providerChannelId: 'C0FIXTURE',
+      providerEventId: `slack:T0FIXTURE:C0FIXTURE:${eventId}`,
+      providerMessageTs: '1764500000.000100',
+      responseThreadTs: null,
+      providerTarget: {
+        hostRef: 'test-host',
+        communicationChannelNamespace: 'channels',
+        communicationChannelName: 'slack-a',
+      },
+      mentionedTargetBot: true,
+    }
+  }
+
+  it('a slack.message handoff with slackRetryNum is accepted', async () => {
+    vi.spyOn(console, 'log').mockImplementation(() => undefined)
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    const rpc = rpcClient()
+    rpc.authorizeProviderMessage = vi.fn(async () => ({ authorized: true }))
+    const reader = new ChannelReader({
+      rpcClient: rpc,
+      notificationDeliveryClient: null,
+      adapters: new Map(),
+    })
+    const bearer = ['fixture', 'handoff', randomUUID()].join('-')
+    const server = createChannelReaderHandoffServer(reader, bearer)
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+    try {
+      const { port } = server.address() as AddressInfo
+
+      // The base contract body, without the retry number.
+      const plain = await postHandoff(port, bearer, slackMessageHandoff('ev-plain'))
+      // The same body with the retry number the reader adds (R77).
+      const retried = await postHandoff(port, bearer, {
+        ...slackMessageHandoff('ev-retried'),
+        slackRetryNum: 2,
+      })
+
+      expect(plain).toEqual({ status: 200, body: { ok: true } })
+      expect(retried).toEqual(plain)
+      // Both bodies were authorized and created the same way, apart from the
+      // event id and the run id each message mints.
+      expect(rpc.authorizeProviderMessage).toHaveBeenCalledTimes(2)
+      expect(rpc.sendMessage).toHaveBeenCalledTimes(2)
+      const normalize = (value: unknown) =>
+        JSON.parse(
+          JSON.stringify(value)
+            .replaceAll('ev-retried', 'ev-plain')
+            .replace(/"runId":"[^"]*"/g, '"runId":"run"')
+        )
+      const authorizeCalls = vi.mocked(rpc.authorizeProviderMessage!).mock.calls
+      expect(normalize(authorizeCalls[1])).toEqual(normalize(authorizeCalls[0]))
+      const sendCalls = vi.mocked(rpc.sendMessage).mock.calls
+      expect(normalize(sendCalls[1])).toEqual(normalize(sendCalls[0]))
+    } finally {
+      await new Promise<void>((resolve, reject) =>
+        server.close(error => (error ? reject(error) : resolve()))
+      )
+    }
   })
 })
