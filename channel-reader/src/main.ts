@@ -211,8 +211,11 @@ export const RESTART_QUEUE_DRAIN_TIMEOUT_MS = 10_000 // 10 seconds
 /**
  * The one reply sent when a conversation queue refuses a message or a button
  * click (per-conversation depth or total bound). It is conditional because the
- * refused copy can be the twin of a Slack post that was accepted (app_mention
- * and message for one post).
+ * refused copy can be the twin of a Slack post that was accepted: a Slack retry
+ * served by two workflow-approval-request-reader replicas, or the second copy
+ * that a pre-upgrade workflow-approval-request-reader forwards during a rolling
+ * upgrade. The provider-event dedupe runs inside the queued job, after the
+ * enqueue, and the queue key has no message `ts`.
  */
 export const CONVERSATION_QUEUE_FULL_NOTICE =
   'Too many messages are waiting in this chat. If you get no reply to this message once the current replies arrive, resend it or click the button again.'
@@ -2408,12 +2411,11 @@ export class ChannelReader {
   }
 
   private providerEventDedupeKey(msg: Message): string | null {
-    // Canonical Slack `event_callback` identity deduplicates `app_mention` and
-    // `message(file_share)` for the same message `ts` across webhook replicas,
-    // while keeping per-click `providerEventId` for `block_actions` (R9, R59).
-    // Exception: after a failed hydration of the `app_mention`, the record
-    // carries `fileShareSiblingMayRun` and the `message(file_share)` runs as its
-    // own turn (R1-M1, owner decision D7; see `handleMessages`).
+    // Canonical Slack `event_callback` identity: one key per message `ts`. It
+    // drops a second handoff for the same post (a Slack retry served by another
+    // webhook replica, or the second copy a pre-upgrade
+    // workflow-approval-request-reader forwards), while `block_actions` keep
+    // their per-click `providerEventId`.
     if (
       msg.channelType === 'slack' &&
       msg.slackEventKind === 'event_callback' &&
