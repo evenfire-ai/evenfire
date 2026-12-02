@@ -351,7 +351,7 @@ function slackCanUseEvent(
   if (!channelId) return false
   const eventType = slackEventType(payload)
   if (!target.replyOnlyWhenMentioned) return eventType === 'message'
-  if (channelId.startsWith('D')) return eventType === 'message' || eventType === 'app_mention'
+  if (channelId.startsWith('D')) return eventType === 'message'
   if (eventType === 'message' && slackEventIsInlineApprovalCommand(payload)) return true
   if (eventType === 'app_mention') return true
   return eventType === 'message' && slackEventMentionsBot(target, payload)

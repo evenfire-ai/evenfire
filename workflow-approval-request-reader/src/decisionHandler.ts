@@ -90,7 +90,6 @@ export type ReaderMessageCommand = {
   providerMessageTs: string
   threadTs?: string | null
   slackEventKind?: 'event_callback' | 'block_actions'
-  slackEventType?: 'message' | 'app_mention'
   attachments?: ProviderAttachmentDescriptorV1[]
   attachmentErrors?: ProviderAttachmentExtractionError[]
   providerChannelType?: string | null
@@ -618,25 +617,6 @@ export function slackTextMentionsBot(text: string, botUserId: string): boolean {
   return new RegExp(slackBotMentionPattern(botUserId), 'i').test(text)
 }
 
-function slackPayloadAuthorizedBotUserId(payload: unknown): string | null {
-  const body = asRecord(payload)
-  const teamId = asString(body.team_id) || asString(slackEvent(payload).team)
-  if (!Array.isArray(body.authorizations)) return null
-  if (teamId) {
-    for (const entry of body.authorizations) {
-      const auth = asRecord(entry)
-      const userId = asString(auth.user_id)
-      const authTeamId = asString(auth.team_id)
-      if (userId && (!authTeamId || authTeamId === teamId)) return userId
-    }
-  }
-  for (const entry of body.authorizations) {
-    const userId = asString(asRecord(entry).user_id)
-    if (userId) return userId
-  }
-  return null
-}
-
 function stripLeadingSlackMention(text: string): string {
   return text.replace(/^<@[A-Z0-9]+(?:\|[^>]*)?>\s*/i, '').trim()
 }
@@ -667,7 +647,7 @@ function slackMessageContent(
     options.stripLeadingMention ||
     Boolean(asString(options.stripBotUserId))
   if (!shouldStrip) return text.trim()
-  const botUserId = asString(options.stripBotUserId) || slackPayloadAuthorizedBotUserId(payload)
+  const botUserId = asString(options.stripBotUserId)
   return botUserId ? stripSlackBotMention(text, botUserId) : stripLeadingSlackMention(text)
 }
 
@@ -906,13 +886,10 @@ export function normalizeSlackMessage(
 
   const message = slackMessageIdentity(payload)
   if (!message) return null
+  if (message.eventType === 'app_mention') return null
   if (message.text && /^(?:<@[A-Z0-9]+>\s*)?\/?verify\s+\d{6}$/i.test(message.text)) return null
   const content = slackMessageContent(payload, message.text, options)
-  const allowEmptyAppMentionForHydration =
-    message.eventType === 'app_mention' && message.text.trim().length > 0
-  if (!content && message.attachments.length === 0 && !allowEmptyAppMentionForHydration) {
-    return null
-  }
+  if (!content && message.attachments.length === 0) return null
   return {
     medium: 'slack',
     content,
@@ -923,7 +900,6 @@ export function normalizeSlackMessage(
     providerMessageTs: message.ts,
     threadTs: message.threadTs,
     slackEventKind: 'event_callback',
-    slackEventType: message.eventType,
     ...(message.attachments.length > 0 ? { attachments: message.attachments } : {}),
   }
 }

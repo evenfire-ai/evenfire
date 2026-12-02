@@ -1274,7 +1274,7 @@ describe('workflow approval request reader server', () => {
     const first = await postWebhook(
       baseConfig,
       'slack',
-      slackBody('app_mention', 'Ev-app-mention-dedupe'),
+      slackBody('message', 'Ev-message-dedupe'),
       headers,
       SLACK_TARGET_ID
     )
@@ -1284,24 +1284,30 @@ describe('workflow approval request reader server', () => {
     const retry = await postWebhook(
       baseConfig,
       'slack',
-      slackBody('app_mention', 'Ev-app-mention-dedupe'),
+      slackBody('message', 'Ev-message-dedupe'),
       headers,
       SLACK_TARGET_ID
     )
-    const companionMessage = await postWebhook(
+    const companionAppMention = await postWebhook(
       baseConfig,
       'slack',
-      slackBody('message', 'Ev-message-dedupe'),
+      slackBody('app_mention', 'Ev-app-mention-dedupe'),
       headers,
       SLACK_TARGET_ID
     )
 
     expect(first.status).toBe(200)
     expect(retry).toEqual({ status: 200, body: { ok: true, ignored: true } })
-    expect(companionMessage.status).toBe(200)
-    await vi.waitFor(() => {
-      expect(handoffSlackMessageToChannelReader).toHaveBeenCalledTimes(2)
-    })
+    expect(companionAppMention).toEqual({ status: 200, body: { ok: true, ignored: true } })
+    expect(handoffSlackMessageToChannelReader).toHaveBeenCalledTimes(1)
+    expect(handoffSlackMessageToChannelReader).toHaveBeenCalledWith(
+      expect.any(Object),
+      expect.any(Object),
+      expect.objectContaining({
+        content: 'hello',
+        providerEventId: 'slack:T123:C123:1710000999.000001',
+      })
+    )
   })
 
   it('strips Slack mentions on message deliveries when companion app_mention also arrives', async () => {
@@ -1360,10 +1366,8 @@ describe('workflow approval request reader server', () => {
     )
 
     expect(first.status).toBe(200)
-    expect(second.status).toBe(200)
-    await vi.waitFor(() => {
-      expect(handoffSlackMessageToChannelReader).toHaveBeenCalledTimes(2)
-    })
+    expect(second).toEqual({ status: 200, body: { ok: true, ignored: true } })
+    expect(handoffSlackMessageToChannelReader).toHaveBeenCalledTimes(1)
   })
 
   it('passes Slack thread context to channel-reader for app mentions', async () => {
@@ -1382,7 +1386,7 @@ describe('workflow approval request reader server', () => {
       team_id: 'T123',
       event_id: 'Ev-message-2',
       event: {
-        type: 'app_mention',
+        type: 'message',
         user: 'U123',
         channel: 'C123',
         text: '<@UAPP> hello again',
