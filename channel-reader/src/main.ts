@@ -2078,8 +2078,9 @@ export class ChannelReader {
    * - On `tool_start`/`tool_complete` after approval: keeps editing the
    *   bubble with progress.
    * - On `terminal`: fetch final response via getTaskResult, edit bubble.
-   * - After approval: keep relying on SSE, with a task-result polling fallback
-   *   if the stream closes or misses the terminal event.
+   * - Every run also reads the task result every 2 s, in case the stream
+   *   closes or misses the terminal event. The reads stop while an approval
+   *   prompt waits for the user and restart after the decision.
    * - No waitForTaskResult. No drainApprovalCommands.
    */
   private async handleMessageWithProgress(
@@ -2245,8 +2246,9 @@ export class ChannelReader {
         resetPollDeadline()
         return true
       }
-      // A pending or waiting_approval answer re-arms the run timer. Progress
-      // events and an approval decision also move the poll deadline.
+      // A pending or waiting_approval answer re-arms the run timer, except while
+      // an approval prompt waits (armRunTimer returns then). Progress events and
+      // an approval decision also move the poll deadline.
       const noteHostStillRunning = () => {
         armRunTimer()
       }
@@ -2847,9 +2849,11 @@ export class ChannelReader {
             acceptProgressUpdates = false
             finalDelivered = true
             clearRunTimer()
-            const timedOut =
-              terminal.status === 'timeout' || terminal.reason === 'channel_run_timeout'
-            await editStatus(timedOut ? channelRunErrorText('timed out') : 'Request cancelled.')
+            await editStatus(
+              terminal.status === 'timeout'
+                ? channelRunErrorText('timed out')
+                : 'Request cancelled.'
+            )
             this.clearPendingApprovalForTask(msg, taskId)
           } else if (terminal.status === 'failed' && terminal.error) {
             acceptProgressUpdates = false
@@ -2944,9 +2948,8 @@ export class ChannelReader {
         },
       })
       armRunTimer()
-      // Webhook-origin Slack/Teams requests can lose the terminal SSE while still
-      // receiving normal tool progress. Keep webhook-origin chats backed up by polling;
-      // Telegram keeps the narrower existing fallbacks below.
+      // A stream can lose the terminal event while still delivering tool
+      // progress, so every Slack, Teams and Telegram run is backed by result reads.
       if (
         msg.channelType === 'slack' ||
         msg.channelType === 'teams' ||
@@ -2962,8 +2965,9 @@ export class ChannelReader {
    *
    * Since the SSE stream opened by handleMessageWithProgress is still running
    * (it stays open until the task's terminal event), this function only needs
-   * to (a) submit the decision to mcp-host and (b) send a user-facing
-   * acknowledgment. The SSE stream will surface subsequent state transitions
+   * to (a) submit the decision to mcp-host and (b) acknowledge it once: on the
+   * run's status message, or with a reply for a sync-site approval. The SSE
+   * stream will surface subsequent state transitions
    * (multi-approval, completion) on its own.
    *
    * For cron tasks: results continue to arrive via pollCronResults on the next
