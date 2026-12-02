@@ -21,6 +21,7 @@ import {
   type ChannelAttachmentStore,
   ChannelAttachmentStoreError,
   normalizeChannelFilename,
+  usableChannelFilename,
   validateStrictChannelImageContainer,
 } from '../internalTools/channelAttachmentStore'
 import type { RuntimeLifecycleGate } from '../lifecycle/statelessHeartbeat'
@@ -476,11 +477,14 @@ export function createChannelAttachmentIngestHandler(
       }
 
       try {
+        // The classifier is given the name that is stored, so it reads the extension
+        // the stored name has. When no usable name is left it gets none, and the
+        // stored name is synthesized from the class below.
         const classification = classifyBytes({
           bytes: stored.bytes,
           totalByteLength: stored.byteLength,
           declaredMediaType: metadata.declaredMediaType,
-          filename: metadata.filename,
+          filename: usableChannelFilename(metadata.filename),
         })
         const normalizedName = normalizeChannelFilename(
           metadata.filename,

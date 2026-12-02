@@ -427,6 +427,121 @@ describe('X4 — POST /v1/runtime/channel-attachments/ingest & handleMessageRout
     expect(dbRow.visual_valid).toBe(0)
   })
 
+  describe('P-02: control and bidi characters in channel file names; the classifier reads the stored name', () => {
+    const TEXT_BYTES = Buffer.from('plain text body for the classifier\n')
+    const PDF_BYTES = Buffer.from('%PDF-1.4\n%%EOF')
+
+    async function ingest(
+      filename: string | null,
+      declaredMediaType: string | null,
+      body: Buffer<ArrayBuffer>
+    ): Promise<Extract<ChannelAttachmentReceiptV1, { ok: true }>> {
+      const res = await fetch(`${baseUrl}/v1/runtime/channel-attachments/ingest`, {
+        method: 'POST',
+        headers: channelReaderHeaders(makeMeta({ filename, declaredMediaType })),
+        body,
+      })
+      expect(res.status).toBe(200)
+      const receipt = (await res.json()) as Extract<ChannelAttachmentReceiptV1, { ok: true }>
+      expect(receipt.ok).toBe(true)
+      expect(resourceNameProblem(receipt.fileReference.name)).toBeNull()
+      return receipt
+    }
+
+    it('P02-I1: a right-to-left override inside the name is removed before it is stored', async () => {
+      const receipt = await ingest('invoice\u{202e}fdp.pdf', 'application/pdf', PDF_BYTES)
+      expect(receipt.fileReference.name).toBe('invoicefdp.pdf')
+    })
+
+    it('P02-I2: a name made only of bidi controls is synthesized from the class, with no mismatch', async () => {
+      const receipt = await ingest(
+        '\u{202e}\u{2066}',
+        'image/jpeg',
+        Buffer.from(jpegOfSize(64, 2, 2))
+      )
+      expect(receipt.fileReference.name).toMatch(/^attachment-[a-zA-Z0-9_-]+\.jpg$/)
+      expect(receipt.fileReference.mismatch).toBe(false)
+    })
+
+    it('P02-I3: a right-to-left name with no control character is stored as sent (liveness)', async () => {
+      const name = '\u{5d3}\u{5d5}\u{5d7}.pdf'
+      const receipt = await ingest(name, 'application/pdf', PDF_BYTES)
+      expect(receipt.fileReference.name).toBe(name)
+    })
+
+    it('P02-I4a: a bidi mark after the extension is removed and the classifier sees the .pdf extension', async () => {
+      const receipt = await ingest('report.pdf\u{200f}', 'text/plain', TEXT_BYTES)
+      expect(receipt.fileReference.name).toBe('report.pdf')
+      expect(receipt.fileReference.mismatch).toBe(true)
+    })
+
+    it('P02-I4b: a NUL inside the extension is removed and the classifier sees the .pdf extension', async () => {
+      const receipt = await ingest('report.pd\u0000f', 'text/plain', TEXT_BYTES)
+      expect(receipt.fileReference.name).toBe('report.pdf')
+      expect(receipt.fileReference.mismatch).toBe(true)
+    })
+
+    it('P02-I5: a bidi override inside the extension gives the same name and class as the clean name', async () => {
+      const withOverride = await ingest('notes.m\u{202e}d', null, TEXT_BYTES)
+      const clean = await ingest('notes.md', null, TEXT_BYTES)
+      for (const receipt of [withOverride, clean]) {
+        expect(receipt.fileReference.name).toBe('notes.md')
+        expect(receipt.fileReference.class).toBe('markdown')
+      }
+    })
+
+    it('P02-I6a: a trailing space after the extension is trimmed and the classifier sees .pdf', async () => {
+      const receipt = await ingest('report.pdf ', 'text/plain', TEXT_BYTES)
+      expect(receipt.fileReference.name).toBe('report.pdf')
+      expect(receipt.fileReference.mismatch).toBe(true)
+    })
+
+    it('P02-I6b: a trailing no-break space after the extension is trimmed and the classifier sees .pdf', async () => {
+      const receipt = await ingest('report.pdf\u{a0}', 'text/plain', TEXT_BYTES)
+      expect(receipt.fileReference.name).toBe('report.pdf')
+      expect(receipt.fileReference.mismatch).toBe(true)
+    })
+
+    it('P02-I7: a separator before a dotted last segment is replaced and the classifier sees .pdf', async () => {
+      const receipt = await ingest('report/.pdf', 'text/plain', TEXT_BYTES)
+      expect(receipt.fileReference.name).toBe('report_.pdf')
+      expect(receipt.fileReference.mismatch).toBe(true)
+    })
+
+    it('P02-I8: a hard cut that ends the stored name on .pdf is classified on the stored name', async () => {
+      const receipt = await ingest(
+        `${'x'.repeat(251)}.pdf${'y'.repeat(40)}`,
+        'text/plain',
+        TEXT_BYTES
+      )
+      expect(receipt.fileReference.name).toBe(`${'x'.repeat(251)}.pdf`)
+      expect(receipt.fileReference.mismatch).toBe(true)
+    })
+
+    it('P02-I-w: clean and trimmed text names are not flagged by themselves (liveness for the mismatch rows)', async () => {
+      const pdfName = await ingest('report.pdf', 'text/plain', TEXT_BYTES)
+      expect(pdfName.fileReference.name).toBe('report.pdf')
+      expect(pdfName.fileReference.mismatch).toBe(true)
+
+      const txtName = await ingest('notes.txt', 'text/plain', TEXT_BYTES)
+      expect(txtName.fileReference.name).toBe('notes.txt')
+      expect(txtName.fileReference.mismatch).toBe(false)
+
+      const trimmedTxtName = await ingest('notes.txt ', 'text/plain', TEXT_BYTES)
+      expect(trimmedTxtName.fileReference.name).toBe('notes.txt')
+      expect(trimmedTxtName.fileReference.mismatch).toBe(false)
+    })
+
+    it('P02-I9: a trailing space after a code extension gives the same name and class as the clean name', async () => {
+      const withSpace = await ingest('main.py ', 'text/plain', TEXT_BYTES)
+      const clean = await ingest('main.py', 'text/plain', TEXT_BYTES)
+      for (const receipt of [withSpace, clean]) {
+        expect(receipt.fileReference.name).toBe('main.py')
+        expect(receipt.fileReference.class).toBe('code')
+      }
+    })
+  })
+
   it('S53: retains >11 MiB PDF when channelAttachmentMaxBytes is 20 MiB and sets documentReadOverLimit=true', async () => {
     const pdfPrefix = Buffer.from('%PDF-1.7\n')
     const bigPdf = Buffer.concat([pdfPrefix, Buffer.alloc(12 * 1024 * 1024, 0x20)])

@@ -78,37 +78,41 @@ const EXT_BY_CLASS: Record<string, string> = {
   binary_unsupported: '.bin',
 }
 
+const CHANNEL_FILENAME_CONTROLS =
+  /[\u0000-\u001f\u007f\u{61c}\u{200e}\u{200f}\u{202a}-\u{202e}\u{2066}-\u{2069}]/gu
+
 /**
- * Deterministic pure filename normalizer (`X3` / `X4` / `R49`).
- *
- * Normalizes to NFC, strips ASCII control characters (`0x00-0x1f`, `0x7f`),
- * replaces `/` and `\` with `_`, rejects `.` / `..` / empty names, truncates to
- * <= 255 Unicode code points while preserving any sanitized extension, and
- * synthesizes `attachment-<shortId>.<extFromClass>` when input is null, empty,
- * or unusable. Guaranteed to satisfy `resourceNameProblem(name) === null`.
+ * Removes ASCII control characters (U+0000-U+001F, U+007F) and the Unicode
+ * bidirectional format controls (U+061C, U+200E, U+200F, U+202A-U+202E,
+ * U+2066-U+2069) from a channel file name. First step of `usableChannelFilename`.
  */
-export function normalizeChannelFilename(
-  filename: string | null | undefined,
-  fileClass: FileClass | string,
-  shortId?: string
-): string {
-  const extFromClass = EXT_BY_CLASS[fileClass] ?? '.bin'
-  const rawShort =
-    typeof shortId === 'string' ? shortId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 12) : ''
-  const safeShort = rawShort.length > 0 ? rawShort : randomBytes(4).toString('hex')
-  const synthesized = `attachment-${safeShort}${extFromClass}`
+export function stripChannelFilenameControls(filename: string): string {
+  return filename.replace(CHANNEL_FILENAME_CONTROLS, '')
+}
 
-  if (typeof filename !== 'string') return synthesized
+/**
+ * The name a channel file keeps, or `null` when none is usable (`X3` / `X4` / `R49`).
+ *
+ * Removes ASCII control characters and the Unicode bidirectional format controls
+ * (`stripChannelFilenameControls`), normalizes to NFC, replaces `/` and `\` with
+ * `_`, trims leading and trailing whitespace, and truncates to <= 255 Unicode code
+ * points while preserving any sanitized extension. Returns `null` for a non-string,
+ * an empty name, `.` / `..`, or a name `resourceNameProblem` refuses. Inside the
+ * kept name, zero-width joiners, variation selectors and right-to-left letters
+ * stay as sent. A returned name satisfies `resourceNameProblem(name) === null`.
+ */
+export function usableChannelFilename(filename: string | null | undefined): string | null {
+  if (typeof filename !== 'string') return null
 
-  // Strip ASCII control characters and replace path separators before trimming.
-  // eslint-disable-next-line no-control-regex
-  let cleaned = filename
+  // Controls go first: one that sits between a letter and its combining mark
+  // would leave a name that is no longer NFC, which resourceNameProblem refuses.
+  // Path separators are replaced before trimming.
+  let cleaned = stripChannelFilenameControls(filename)
     .normalize('NFC')
-    .replace(/[\u0000-\u001f\u007f]/g, '')
     .replace(/[/\\]/g, '_')
     .trim()
   if (cleaned.length === 0 || cleaned === '.' || cleaned === '..') {
-    return synthesized
+    return null
   }
 
   let codePoints = [...cleaned]
@@ -135,9 +139,26 @@ export function normalizeChannelFilename(
     cleaned === '..' ||
     resourceNameProblem(cleaned) !== null
   ) {
-    return synthesized
+    return null
   }
   return cleaned
+}
+
+/**
+ * Deterministic pure filename normalizer (`X3` / `X4` / `R49`): the name
+ * `usableChannelFilename` keeps, or `attachment-<shortId>.<extFromClass>` when it
+ * keeps none. Guaranteed to satisfy `resourceNameProblem(name) === null`.
+ */
+export function normalizeChannelFilename(
+  filename: string | null | undefined,
+  fileClass: FileClass | string,
+  shortId?: string
+): string {
+  const extFromClass = EXT_BY_CLASS[fileClass] ?? '.bin'
+  const rawShort =
+    typeof shortId === 'string' ? shortId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 12) : ''
+  const safeShort = rawShort.length > 0 ? rawShort : randomBytes(4).toString('hex')
+  return usableChannelFilename(filename) ?? `attachment-${safeShort}${extFromClass}`
 }
 
 export interface StrictChannelImageValidationResult {
