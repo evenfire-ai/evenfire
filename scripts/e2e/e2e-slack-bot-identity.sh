@@ -394,8 +394,10 @@ ok "$FAKE is Ready and $CONTROL_API points at it"
 
 # The new channels change channel-reader's credentials revision, so HCC rolls
 # it. Wait until the Deployment carries a new revision and a Ready pod of that
-# revision logs that its hand-off server listens. The wait is measured with
-# SECONDS, so the bound holds whatever each pass costs.
+# revision logs that its hand-off server listens. The deadline is measured with
+# SECONDS and checked before each pass, so slow passes cannot extend it; a pass
+# that starts before the deadline runs to its end (at most the 10 s rollout
+# timeout, the reads and the 5 s sleep).
 channel_reader_pod=''
 settle_end=$((SECONDS + HANDOFF_READY_SECONDS))
 while [ "$SECONDS" -lt "$settle_end" ]; do
