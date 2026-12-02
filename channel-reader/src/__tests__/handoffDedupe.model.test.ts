@@ -44,7 +44,6 @@ type Delivery = {
 type Model = {
   deliveries: Delivery[]
   delivered: Set<string>
-  inFlight: Set<string>
 }
 
 const completedResponse: MessageResponse = { success: true, status: 'completed', response: 'ok' }
@@ -152,12 +151,12 @@ class DeliverCommand implements fc.AsyncCommand<Model, Real> {
     private readonly authorized: boolean
   ) {}
 
-  // A second delivery of the same (target, event id) while the first still
-  // waits on its authorization is excluded: both pass the dedupe check before
-  // either marks it. That gap is pre-existing and outside this model; on the
-  // production path the approval reader marks the event before the hand-off.
-  check(model: Readonly<Model>): boolean {
-    return !model.inFlight.has(deliveryKey(this.target, this.eventId))
+  // A second delivery of the same (target, event id) may arrive while the
+  // first still waits on its authorization. channel-reader marks the event in
+  // flight before that wait, so the second is refused and never authorized:
+  // every delivery after the first of a (target, event id) is not processed.
+  check(): boolean {
+    return true
   }
 
   async run(model: Model, real: Real): Promise<void> {
@@ -173,7 +172,6 @@ class DeliverCommand implements fc.AsyncCommand<Model, Real> {
       processed: !model.delivered.has(key),
     })
     model.delivered.add(key)
-    model.inFlight.add(key)
 
     const handoff: SlackMessageHandoff = {
       kind: 'slack.message',
@@ -217,7 +215,6 @@ class ResolveOneCommand implements fc.AsyncCommand<Model, Real> {
 async function settle(model: Model, real: Real): Promise<void> {
   while (real.scheduler.count() > 0) await real.scheduler.waitAll()
   await Promise.all(real.inFlight)
-  model.inFlight.clear()
 }
 
 function count(values: number[], seq: number): number {
@@ -334,7 +331,7 @@ describe('channel-reader hand-off dedupe and mention model', () => {
             { maxCommands: 30 }
           ),
           async (s, commands) => {
-            const model: Model = { deliveries: [], delivered: new Set(), inFlight: new Set() }
+            const model: Model = { deliveries: [], delivered: new Set() }
             const real = new Real(s)
             await fc.asyncModelRun(() => ({ model, real }), commands)
             await settle(model, real)
