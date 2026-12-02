@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # Contract for scripts/check-dockerfile-native-install.sh: it passes a builder
 # that skips install scripts and a builder that ships node_modules with the
-# toolchain and the Node headers setting, and names what a builder misses.
+# toolchain and the Node headers setting, and names what a builder misses. It
+# also fails a stage that copies a builder's node_modules and installs a
+# toolchain, which would ship the compiler in the image.
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -195,6 +197,28 @@ FROM node:24-slim
 COPY --from=deps /app/node_modules ./node_modules
 EOF
 fails_naming "build-essential without python3" "installs no python3 before" "$WORK/no-python.Dockerfile"
+
+cat >"$WORK/runtime-toolchain.Dockerfile" <<'EOF'
+FROM node:24-alpine AS builder
+RUN apk add --no-cache python3 make g++
+ENV npm_package_config_node_gyp_nodedir=/usr/local
+RUN npm ci
+FROM node:24-alpine
+RUN apk add --no-cache font-dejavu g++
+COPY --from=builder /app/node_modules ./node_modules
+EOF
+fails_naming "a stage that copies a builder's node_modules and installs a compiler" "installs g++" "$WORK/runtime-toolchain.Dockerfile"
+
+cat >"$WORK/runtime-own-toolchain.Dockerfile" <<'EOF'
+FROM node:24-alpine AS builder
+RUN npm ci --ignore-scripts
+RUN npm run build
+FROM node:24
+RUN apt-get update && apt-get install -y --no-install-recommends build-essential python3
+RUN npm ci --omit=dev
+COPY --from=builder /app/dist ./dist
+EOF
+passes "a final stage with its own toolchain that copies only dist/ from the builder" "$WORK/runtime-own-toolchain.Dockerfile"
 
 passes "the repository's mcp-host images"
 

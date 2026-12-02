@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Lint: every mcp-host builder stage either skips install scripts or can
-# compile them without a download.
+# compile them without a download, and the compiler stays out of the image.
 #
 # Why: better-sqlite3's install script downloads a prebuilt binary from
 # GitHub, and that download fails now and then. A builder stage whose
@@ -13,8 +13,13 @@
 # downloading them from nodejs.org. Dropping either property keeps CI green
 # until the next failed download.
 #
-# Only stages before the final one are checked. The final stage's `npm ci`
-# installs the runtime dependencies for its own libc and is not covered here.
+# A stage that copies a builder's node_modules must not install python3,
+# make, g++, gcc or build-essential: the toolchain belongs in the builder and
+# would otherwise ship in the image.
+#
+# The builder rules check only stages before the final one. The final stage's
+# `npm ci` installs the runtime dependencies for its own libc and is not
+# covered here.
 #
 # Usage: check-dockerfile-native-install.sh [DOCKERFILE...]
 # With no arguments it checks mcp-host/Dockerfile*.
@@ -51,6 +56,8 @@ for dockerfile in ${dockerfiles[@]+"${dockerfiles[@]}"}; do
           if (tok[i] == "" || substr(tok[i], 1, 1) == "-") continue
           sub(/=.*$/, "", tok[i])
           installed[tok[i]] = 1
+          if (tok[i] ~ /^(python3|make|g\+\+|gcc|build-essential)$/ && index(" " tools[stage] " ", " " tok[i] " ") == 0)
+            tools[stage] = (tools[stage] == "" ? tok[i] : tools[stage] " " tok[i])
         }
       }
     }
@@ -78,6 +85,7 @@ for dockerfile in ${dockerfiles[@]+"${dockerfiles[@]}"}; do
       if (kw == "FROM") {
         stage++
         label[stage] = stage
+        from_line[stage] = at
         if (match(cmd, /[ \t][Aa][Ss][ \t]+[^ \t]+/)) {
           label[stage] = tolower(substr(cmd, RSTART, RLENGTH))
           sub(/^[ \t]+as[ \t]+/, "", label[stage])
@@ -89,6 +97,7 @@ for dockerfile in ${dockerfiles[@]+"${dockerfiles[@]}"}; do
       if (kw == "ENV" && cmd ~ nodedir_env) nodedir = 1
       if (kw == "COPY" && match(cmd, /--from=[^ \t]+/) && cmd ~ /node_modules/) {
         shipped[tolower(substr(cmd, RSTART + 7, RLENGTH - 7))] = 1
+        receives[stage] = 1
       }
       if (kw != "RUN") return
       collect(cmd)
@@ -146,6 +155,10 @@ for dockerfile in ${dockerfiles[@]+"${dockerfiles[@]}"}; do
           printf "%s runs npm ci with install scripts, but no later stage copies its node_modules; add --ignore-scripts so a failed prebuilt download cannot fail the build\n", where
         }
       }
+      for (s = 0; s <= stage; s++) {
+        if (!(s in receives) || tools[s] == "") continue
+        printf "%s:%d: stage %s copies node_modules from another stage and installs %s, so the toolchain ships in the image\n", file, from_line[s], label[s], tools[s]
+      }
       printf "#checked %d\n", checked
     }
   ' "$dockerfile")"
@@ -169,4 +182,4 @@ if [ "$violations" -ne 0 ]; then
   echo "FAIL: $violations violation(s) in the mcp-host native module installs." >&2
   exit 1
 fi
-echo "PASS: $checked builder stage(s) checked; each skips install scripts or can compile them without a download."
+echo "PASS: $checked builder stage(s) checked; each skips install scripts or can compile them without a download, and no stage that copies a builder's node_modules installs a toolchain."
