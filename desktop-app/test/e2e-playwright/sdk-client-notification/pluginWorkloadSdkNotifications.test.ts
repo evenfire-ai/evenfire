@@ -28,6 +28,7 @@ import {
   applySdkWorkloadRecipe,
   cleanupSdkWorkloadRecipe,
   createSdkWorkloadGrants,
+  enableChannelFallback,
   expireNotificationGraceWindow,
   fetchNotificationDeliveryRow,
   makeScopedSdkRecipeName,
@@ -160,9 +161,11 @@ test.describe('Plugin Workload SDK notifications', () => {
         expect(userId).toMatch(/^[0-9a-f-]{36}$/)
         ensureUserCanAccessAgent(userId, HOST_REF)
         // Precondition: channel fallback must be enabled for this user. Clear any
-        // stale preferences row so COALESCE defaults fallback on and preferred
-        // medium resolves to the verified Telegram account.
+        // stale preferences row, then opt in through the product PUT (the
+        // fallback is off without a row). With no preferred medium or account,
+        // routing resolves to the most recently verified Telegram account.
         resetUserNotificationPreferences(userId)
+        await enableChannelFallback(login.userToken, userId)
         // Isolation: drop any non-terminal SDK deliveries a prior run left
         // queued; once fallback is enabled the channel-reader would otherwise
         // claim and send them to the fresh fake Telegram inbox.
