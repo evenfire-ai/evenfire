@@ -202,6 +202,30 @@ describe('ESC-12: every trigger refreshes the active REST after its commit', () 
   })
 })
 
+describe('a refused origin drops the stored one (ESC-5g)', () => {
+  it('ESC-5g: after a refused answer the copied link goes back to what it was before any refresh', async () => {
+    const { service } = await harnessFor()
+    stubProfileOriginFetch({})
+    const linkBeforeAnyRefresh = await copiedGfsLink(service)
+    service.sessionToken = null
+    service.me = null
+
+    const fetchStub = stubProfileOriginFetch({ [REST_A]: ORIGIN[REST_A] })
+    await service.initialize()
+    await expectCopiedLinkEventually(service, ORIGIN[REST_A])
+    expect(linkBeforeAnyRefresh).not.toBe(gfsLink(ORIGIN[REST_A]))
+
+    fetchStub.answers[REST_A] = 'http://portal.alpha.example.test'
+    useLogin(service)
+    await service.passwordLogin(USER.email, 'synthetic-password')
+    await vi.waitFor(() => expect(fetchStub.discoveryCalls()).toEqual([REST_A, REST_A]))
+    await vi.waitFor(async () => expect(await copiedGfsLink(service)).toBe(linkBeforeAnyRefresh), {
+      timeout: 2_000,
+      interval: 10,
+    })
+  })
+})
+
 describe('the refresh never holds startup or login (ESC-6)', () => {
   it('ESC-6: restore finishes while the refresh never answers', async () => {
     const { service } = await harnessFor()

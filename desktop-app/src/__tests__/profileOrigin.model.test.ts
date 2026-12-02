@@ -5,8 +5,9 @@
  * `fc.commands` drives environment changes (save, select, clear, delete with retain), refreshes,
  * restarts and reads. `fc.scheduler()` decides when each pending discovery response arrives, so a
  * response can land after any later command. A trivial `Map<restKey, origin>` is the reference:
- * each accepted response sets or deletes its own key, nothing else changes it, and the file holds
- * the last snapshot that was written successfully.
+ * each accepted response sets its own key to a trusted value, deletes it on `null` or on a value the
+ * trust policy refuses, and leaves it alone when the field is missing. Nothing else changes it, and
+ * the file holds the last snapshot that was written successfully.
  */
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import fc from 'fast-check'
@@ -48,7 +49,7 @@ const NON_CANONICAL_RESTS = [
  * stored origin for a remote REST and for a loopback REST, or null when it must be refused.
  */
 const PUBLISHED_VALUES: ReadonlyArray<{
-  raw: string
+  raw: unknown
   remote: string | null
   loopback: string | null
 }> = [
@@ -64,6 +65,11 @@ const PUBLISHED_VALUES: ReadonlyArray<{
   { raw: 'https://localhost', remote: null, loopback: 'https://localhost' },
   { raw: 'https://portal1.example.test/profile', remote: null, loopback: null },
   { raw: 'not a url', remote: null, loopback: null },
+  { raw: '', remote: null, loopback: null },
+  { raw: 123, remote: null, loopback: null },
+  { raw: true, remote: null, loopback: null },
+  { raw: {}, remote: null, loopback: null },
+  { raw: [], remote: null, loopback: null },
 ]
 
 type Outcome =
@@ -170,7 +176,9 @@ function mutateModel(model: Model, apply: () => void): void {
 function applyOutcome(model: Model, restKey: string, outcome: Outcome): void {
   if (outcome.kind === 'value') {
     const trusted = trustedFor(restKey, outcome.index)
-    if (trusted) mutateModel(model, () => model.values.set(restKey, trusted))
+    mutateModel(model, () =>
+      trusted ? model.values.set(restKey, trusted) : model.values.delete(restKey)
+    )
   } else if (outcome.kind === 'null') {
     mutateModel(model, () => model.values.delete(restKey))
   }

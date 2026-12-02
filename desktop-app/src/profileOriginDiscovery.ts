@@ -51,7 +51,9 @@ async function fetchAndStore(
     return
   }
   // A server that predates the field leaves it out. During a rollout an old pod can answer between
-  // new ones, so a missing key must not erase what a new pod published.
+  // new ones, so a missing key must not erase what a new pod published. This check has to run
+  // before the trust policy: a missing key reads as `undefined`, which the policy refuses, and a
+  // refusal deletes.
   if (!Object.hasOwn(body, 'profileUiBaseUrl')) return
   if (body.profileUiBaseUrl === null) {
     deleteProfileOrigin(restKey)
@@ -59,9 +61,12 @@ async function fetchAndStore(
   }
   const origin = trustedProfileUiOrigin(restKey, body.profileUiBaseUrl)
   if (!origin) {
-    console.warn('[profile-origin] ignoring a Profile UI origin the trust policy refuses', {
+    // The server no longer publishes an origin this desktop can use. Keeping the previous one
+    // would leave it in shared links with no expiry, so a refusal counts as `null`.
+    console.warn('[profile-origin] published origin refused by the trust policy; entry dropped', {
       restKey,
     })
+    deleteProfileOrigin(restKey)
     return
   }
   setProfileOrigin(restKey, origin)

@@ -19,11 +19,11 @@ export const DESKTOP_ENVIRONMENT_PATH = '/api/v1/desktop/environment'
  * Body of `GET /api/v1/desktop/environment` as external-rest-api's desktop router builds it
  * (`appName`, `externalRestApiBaseUrl`, `rpcProxyBaseUrl`), plus `profileUiBaseUrl`, which a server
  * with the field always sends (`null` when unset). `'absent'` leaves the key out, as an older
- * server does.
+ * server does. Any other value is sent as given, so a test can publish one that is not a string.
  */
 export function desktopEnvironmentBody(
   externalRestApiBaseUrl: string,
-  profileUiBaseUrl: string | null | 'absent'
+  profileUiBaseUrl: unknown
 ): Record<string, unknown> {
   const body: Record<string, unknown> = {
     appName: 'Synthetic environment',

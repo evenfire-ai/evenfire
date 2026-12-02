@@ -395,39 +395,48 @@ describe('discovered Profile UI origin: what a response may change (ESC-5, ESC-9
     expect(modules.discovery.getDiscoveredProfileUiOrigin()).toBe(ORIGIN_A)
   })
 
+  /**
+   * Stores `trusted` for `rest`, then publishes `refused` and expects the entry gone: no read, an
+   * empty file, and still nothing after a restart.
+   */
+  async function expectRefusalDrops(rest: string, trusted: string, refused: unknown) {
+    handler = answerWith({ [rest]: trusted })
+    await refresh(rest)
+    expect(modules.discovery.getDiscoveredProfileUiOrigin(), String(refused)).toBe(trusted)
+
+    handler = async () => jsonResponse(desktopEnvironmentBody(rest, refused))
+    await refresh(rest)
+    expect(modules.discovery.getDiscoveredProfileUiOrigin(), String(refused)).toBeNull()
+    expect(JSON.parse(fs.readFileSync(storeFile(), 'utf8')), String(refused)).toEqual({
+      version: 1,
+      entries: {},
+    })
+    restartStore()
+    expect(modules.discovery.getDiscoveredProfileUiOrigin(), String(refused)).toBeNull()
+  }
+
   it('ESC-5c: a remote REST only keeps https origins that are not loopback', async () => {
     await useProfile(REST_A)
-    handler = answerWith({ [REST_A]: ORIGIN_A })
-    await refresh(REST_A)
-
-    for (const untrusted of [
+    const refused = [
       'http://portal.alpha.example.test',
       'https://localhost',
       `https://${LOOPBACK_HOST}:3001`,
       'https://portal.alpha.example.test/profile',
       'not a url',
-    ]) {
-      handler = answerWith({ [REST_A]: untrusted })
-      await refresh(REST_A)
-      expect(modules.discovery.getDiscoveredProfileUiOrigin()).toBe(ORIGIN_A)
-    }
+    ]
+    for (const untrusted of refused) await expectRefusalDrops(REST_A, ORIGIN_A, untrusted)
+
     handler = answerWith({ [REST_A]: 'https://PORTAL2.alpha.example.test:443/' })
     await refresh(REST_A)
     expect(modules.discovery.getDiscoveredProfileUiOrigin()).toBe(ORIGIN_A2)
-    expect(fetchCalls).toHaveLength(7)
+    expect(fetchCalls).toHaveLength(refused.length * 2 + 1)
   })
 
   it('ESC-5c: a loopback REST only keeps loopback origins, http or https', async () => {
     const loopbackRest = `http://${LOOPBACK_HOST}:4891`
     const loopbackOrigin = `http://localhost:4901`
     await useProfile(loopbackRest)
-    handler = answerWith({ [loopbackRest]: loopbackOrigin })
-    await refresh(loopbackRest)
-    expect(modules.discovery.getDiscoveredProfileUiOrigin()).toBe(loopbackOrigin)
-
-    handler = answerWith({ [loopbackRest]: 'https://portal.production.example.test' })
-    await refresh(loopbackRest)
-    expect(modules.discovery.getDiscoveredProfileUiOrigin()).toBe(loopbackOrigin)
+    await expectRefusalDrops(loopbackRest, loopbackOrigin, 'https://portal.production.example.test')
 
     handler = answerWith({ [loopbackRest]: `https://${LOOPBACK_HOST}:4902` })
     await refresh(loopbackRest)
@@ -436,10 +445,6 @@ describe('discovered Profile UI origin: what a response may change (ESC-5, ESC-9
 
   it('ESC-5c: a remote REST refuses every local-only origin, not only the loopback set', async () => {
     await useProfile(REST_A)
-    handler = answerWith({ [REST_A]: ORIGIN_A })
-    await refresh(REST_A)
-    const stored = fs.readFileSync(storeFile(), 'utf8')
-
     const localOnly = [
       'https://127.0.0.2',
       'https://foo.localhost',
@@ -452,13 +457,12 @@ describe('discovered Profile UI origin: what a response may change (ESC-5, ESC-9
     ]
     for (const untrusted of localOnly) {
       expect(isLocalOnlyProfileUiOrigin(untrusted), untrusted).toBe(true)
-      handler = answerWith({ [REST_A]: untrusted })
-      await refresh(REST_A)
-      expect(modules.discovery.getDiscoveredProfileUiOrigin(), untrusted).toBe(ORIGIN_A)
+      await expectRefusalDrops(REST_A, ORIGIN_A, untrusted)
     }
-    expect(fetchCalls).toHaveLength(localOnly.length + 1)
-    expect(fs.readFileSync(storeFile(), 'utf8')).toBe(stored)
-    restartStore()
+    expect(fetchCalls).toHaveLength(localOnly.length * 2)
+
+    handler = answerWith({ [REST_A]: ORIGIN_A })
+    await refresh(REST_A)
     expect(modules.discovery.getDiscoveredProfileUiOrigin()).toBe(ORIGIN_A)
   })
 
@@ -466,17 +470,20 @@ describe('discovered Profile UI origin: what a response may change (ESC-5, ESC-9
     const loopbackRest = `http://${LOOPBACK_HOST}:4891`
     const loopbackOrigin = 'http://localhost:4901'
     await useProfile(loopbackRest)
-    handler = answerWith({ [loopbackRest]: loopbackOrigin })
-    await refresh(loopbackRest)
 
     for (const outsideShortSet of ['http://127.0.0.2:4902', 'http://foo.localhost:4902']) {
-      handler = answerWith({ [loopbackRest]: outsideShortSet })
-      await refresh(loopbackRest)
-      expect(modules.discovery.getDiscoveredProfileUiOrigin(), outsideShortSet).toBe(loopbackOrigin)
+      await expectRefusalDrops(loopbackRest, loopbackOrigin, outsideShortSet)
     }
     handler = answerWith({ [loopbackRest]: 'http://[::1]:4903' })
     await refresh(loopbackRest)
     expect(modules.discovery.getDiscoveredProfileUiOrigin()).toBe('http://[::1]:4903')
+  })
+
+  it('ESC-5f: a present value that is not a string drops the stored value', async () => {
+    await useProfile(REST_A)
+    const notStrings: unknown[] = [123, {}, [], true, '']
+    for (const value of notStrings) await expectRefusalDrops(REST_A, ORIGIN_A, value)
+    expect(fetchCalls).toHaveLength(notStrings.length * 2)
   })
 
   it('ESC-9: a server that omits the field keeps the stored value', async () => {
@@ -490,6 +497,22 @@ describe('discovered Profile UI origin: what a response may change (ESC-5, ESC-9
     expect(modules.discovery.getDiscoveredProfileUiOrigin()).toBe(ORIGIN_A)
     restartStore()
     expect(modules.discovery.getDiscoveredProfileUiOrigin()).toBe(ORIGIN_A)
+  })
+
+  it('ESC-9c: the last present answer wins and a missing field never brings a value back', async () => {
+    await useProfile(REST_A)
+    const refusedValue = 'http://portal.alpha.example.test'
+    const reads: Array<string | null> = []
+    for (const answer of [ORIGIN_A, refusedValue, ORIGIN_A, refusedValue, 'absent']) {
+      handler = answerWith({ [REST_A]: answer })
+      await refresh(REST_A)
+      reads.push(modules.discovery.getDiscoveredProfileUiOrigin())
+    }
+
+    expect(fetchCalls).toHaveLength(5)
+    expect(reads).toEqual([ORIGIN_A, null, ORIGIN_A, null, null])
+    restartStore()
+    expect(modules.discovery.getDiscoveredProfileUiOrigin()).toBeNull()
   })
 
   it('ESC-9b: a server that sends null removes the stored value', async () => {
