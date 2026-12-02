@@ -30,7 +30,10 @@ in `auto`. It refuses a
 repository whose configuration has settings it does not accept (drivers,
 filters, includes, signing tools and the like), or whose git directory or
 object stores contain a link that leads outside the workspace or does not
-resolve. For `status`, and for `grep` and `diff` of the worktree, it also
+resolve, or a link (other than `hooks`) to a file or directory outside the
+repository's git directories. It also refuses a repository path, object-store
+alternate or index name that is not valid UTF-8, since it could not name the
+same file git opens. For `status`, and for `grep` and `diff` of the worktree, it also
 refuses an index that names paths outside the worktree, and for a worktree
 `grep` an index path whose leading directory is a link. It also refuses
 revisions in git notes history. In `auto`, a call that returns only names,
