@@ -1,0 +1,40 @@
+/**
+ * Duration-aware split of test files across shards: greedy longest-first
+ * assignment to the least loaded shard. Pure and deterministic, so every CI
+ * runner computes the same split from the same inputs.
+ */
+
+function median(values: readonly number[]): number {
+  if (values.length === 0) return 0
+  const sorted = [...values].sort((a, b) => a - b)
+  const mid = Math.floor(sorted.length / 2)
+  return sorted.length % 2 === 1 ? sorted[mid]! : (sorted[mid - 1]! + sorted[mid]!) / 2
+}
+
+/**
+ * @param files root-relative POSIX paths
+ * @param timings seconds per root-relative path; entries for files that are
+ *   not in `files` are ignored
+ * @param count number of shards
+ * @returns `count` arrays; every input file appears in exactly one
+ */
+export function assignFilesToShards(
+  files: readonly string[],
+  timings: Readonly<Record<string, number>>,
+  count: number
+): string[][] {
+  const fallback = median(Object.values(timings))
+  const weight = (file: string): number => timings[file] ?? fallback
+  const ordered = [...files].sort((a, b) => weight(b) - weight(a) || (a < b ? -1 : a > b ? 1 : 0))
+  const loads: number[] = new Array<number>(count).fill(0)
+  const out: string[][] = Array.from({ length: count }, () => [])
+  for (const file of ordered) {
+    let target = 0
+    for (let i = 1; i < count; i += 1) {
+      if (loads[i]! < loads[target]!) target = i
+    }
+    out[target]!.push(file)
+    loads[target]! += weight(file)
+  }
+  return out
+}
