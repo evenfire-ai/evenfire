@@ -29,7 +29,7 @@ export const GIT_READ_REFUSALS: Readonly<Record<GitReadRefusalCategory, string>>
   not_a_repository:
     'No git repository at this directory (git_read does not use bare or plain-file git directories).',
   directory_outside_workspace:
-    'The repository, its object store or a file it links to is outside the workspace or does not resolve.',
+    'The repository, its object store or a file it links to is outside the workspace, does not resolve, or has a name that is not valid UTF-8.',
   directory_protected: 'The repository or its object store is inside platform-managed state.',
   alternates_unsupported:
     "This repository's object-store alternates file uses a form git_read does not read (quoted, not UTF-8, unusual whitespace, too deep or too large). Run git with shell_exec instead; the user may be asked to approve it.",
