@@ -904,7 +904,8 @@ describe('workflow approval request reader server', () => {
           providerEventId: 'slack:T123:C123:1710000000.000001',
           providerMessageTs: '1710000000.000001',
         }),
-        true
+        true,
+        expect.any(Number)
       )
     })
   })
@@ -1126,7 +1127,8 @@ describe('workflow approval request reader server', () => {
           providerMessageTs: '1710000000.000002',
           threadTs: '1710000000.000001',
         }),
-        false
+        false,
+        expect.any(Number)
       )
     })
   })
@@ -1183,7 +1185,8 @@ describe('workflow approval request reader server', () => {
           providerChannelId: 'C123',
           providerEventId: 'slack:T123:C123:1710000000.000004',
         }),
-        false
+        false,
+        expect.any(Number)
       )
     })
   })
@@ -1239,7 +1242,8 @@ describe('workflow approval request reader server', () => {
           providerChannelId: 'C123',
           providerEventId: 'slack:T123:C123:1710000000.000003',
         }),
-        false
+        false,
+        expect.any(Number)
       )
     })
   })
@@ -1464,7 +1468,8 @@ describe('workflow approval request reader server', () => {
           content: 'hello',
           providerEventId: 'slack:T123:C123:1710000999.000002',
         }),
-        true
+        true,
+        expect.any(Number)
       )
     })
     const second = await postWebhook(
@@ -1536,7 +1541,8 @@ describe('workflow approval request reader server', () => {
           providerMessageTs: '1710000001.000001',
           threadTs: null,
         }),
-        true
+        true,
+        expect.any(Number)
       )
     })
   })

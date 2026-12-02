@@ -9,7 +9,7 @@ import {
   handoffTeamsFileConsentToChannelReader,
   handoffTeamsMessageToChannelReader,
 } from './channelReaderClient.js'
-import { config } from './config.js'
+import { config, SLACK_ACK_BUDGET_MS, SLACK_HANDOFF_RESERVE_MS } from './config.js'
 import {
   type SlackBotIdentityRequest,
   type SlackTargetMessageResult,
@@ -643,7 +643,8 @@ async function providerAuthorized(
   targetId: string | null,
   req: http.IncomingMessage,
   rawBody: Buffer,
-  slackBotIdentity: SlackBotIdentityRequest
+  slackBotIdentity: SlackBotIdentityRequest,
+  slackDeadline: number
 ): Promise<ProviderAuthResult> {
   if (medium === 'telegram') {
     if (!cfg.telegramWebhookSecret) {
@@ -661,7 +662,9 @@ async function providerAuthorized(
     if (!targetId) {
       return { ok: false, status: 400, error: 'slack_target_required' }
     }
-    const request = { targetId, timestamp, signature, rawBody }
+    // Verification may use the pre-ack budget minus the share kept for the handoff.
+    const waitMs = slackDeadline - Date.now() - SLACK_HANDOFF_RESERVE_MS
+    const request = { targetId, timestamp, signature, rawBody, waitMs }
     const result =
       slackBotIdentity === 'required'
         ? await verifySlackTargetSignature(cfg, { ...request, botIdentity: 'required' })
@@ -797,6 +800,9 @@ function teamsDecisionFeedbackContext(
 
 export function createServer(cfg = config): http.Server {
   return http.createServer(async (req, res) => {
+    // A Slack request is answered within SLACK_ACK_BUDGET_MS of its arrival, before
+    // Slack's own 3-second acknowledgement limit. Other media do not read it.
+    const slackDeadline = Date.now() + SLACK_ACK_BUDGET_MS
     let stage: RequestStage = 'route'
     let medium = ''
     try {
@@ -837,7 +843,8 @@ export function createServer(cfg = config): http.Server {
         targetId,
         req,
         rawBody,
-        needsBotIdentity ? 'required' : 'not_required'
+        needsBotIdentity ? 'required' : 'not_required',
+        slackDeadline
       )
       if (!auth.ok) {
         writeJson(res, auth.status, { error: auth.error })
@@ -903,7 +910,8 @@ export function createServer(cfg = config): http.Server {
             slackTarget,
             enrollment,
             slackEventMessageTs(payload),
-            slackEventThreadTs(payload)
+            slackEventThreadTs(payload),
+            slackDeadline - Date.now()
           )
             .then(result => {
               if (!result.ok) {
@@ -926,7 +934,13 @@ export function createServer(cfg = config): http.Server {
           mentionedTargetBot: boolean
         ): void => {
           stage = 'background_message'
-          void handoffSlackMessageToChannelReader(cfg, slackTarget, message, mentionedTargetBot)
+          void handoffSlackMessageToChannelReader(
+            cfg,
+            slackTarget,
+            message,
+            mentionedTargetBot,
+            slackDeadline - Date.now()
+          )
             .then(result => {
               if (!result.ok) {
                 log.warn('slack message handoff failed', {
