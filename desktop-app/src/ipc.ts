@@ -1436,6 +1436,7 @@ export function registerIpcHandlers(service: AppService, logout: () => Promise<n
       return service.updateNotificationPreferences({
         preferredMedium: payload.preferredMedium,
         channelFallbackEnabled: payload.channelFallbackEnabled,
+        ...(payload.channelFallbackOptIn === true ? { channelFallbackOptIn: true } : {}),
       })
     }
   )
