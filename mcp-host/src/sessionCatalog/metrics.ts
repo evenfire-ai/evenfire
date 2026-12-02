@@ -59,3 +59,9 @@ export const sessionCatalogRegressionTotal = getOrCreateCounter({
   help: 'control-api revealed that this state.db fell behind what it had already sent.',
   labelNames: ['signal'] as const as Array<'signal'>,
 })
+
+export const sessionCatalogRebuildRowsSkippedTotal = getOrCreateCounter({
+  name: 'evenfire_session_catalog_rebuild_rows_skipped_total',
+  help: 'Snapshot rows left out of a rebuild page because they cannot leave the host; the swap removes them.',
+  labelNames: ['reason'] as const as Array<'reason'>,
+})

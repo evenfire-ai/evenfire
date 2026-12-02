@@ -184,7 +184,9 @@ import { pendingApprovalsForStatus } from './server/statusProjection'
 import { projectContextBreakdown } from './server/wireProjections'
 import { SessionProcessor } from './session'
 import { serializeSessionKey } from './session/types.js'
+import { catalogSyncHold } from './sessionCatalog/drainGate'
 import { SessionCatalogPublisher } from './sessionCatalog/publisher'
+import { SessionCatalogRebuilder } from './sessionCatalog/rebuilder'
 import { approxDecodedBytes } from './shared/encoding'
 import {
   StatelessBootError,
@@ -297,6 +299,9 @@ let statelessHeartbeat: StatelessHeartbeat | null = null
 // Publishes this host's rpc sessions to the cross-agent catalog. Null in
 // memory mode and without runtime credentials (dev mode without HCC).
 let sessionCatalogPublisher: SessionCatalogPublisher | null = null
+// Runs the catalog rebuilds control-api hands out for this host. Same
+// prerequisites as the publisher.
+let sessionCatalogRebuilder: SessionCatalogRebuilder | null = null
 
 // Shared mcp-host → control-api auth credential. Built once at startup
 // from MCP_HOST_RUNTIME_* env (HCC- or WRC-injected) and passed to every
@@ -3315,6 +3320,26 @@ function startSessionCatalogPublisher(): void {
   })
   sessionCatalogPublisher.start()
   logger.info({ hostRef: config.hostName }, '[Main] Session catalog publisher started')
+
+  // After the publisher: its first poll may start a rebuild right away.
+  sessionCatalogRebuilder = new SessionCatalogRebuilder({
+    hostRef: config.hostName,
+    gatewayBaseUrl,
+    runOp: op => persistQueue.enqueueSync(op),
+    getAccessToken: () => {
+      const token = publisherAuth.accessToken?.trim()
+      if (!token) throw new Error('runtime access token is unavailable for the session catalog')
+      return token
+    },
+    refreshOnUnauthorized: () => refreshWithRecovery(publisherAuth),
+    redactTitle: createSessionTitleRedactor(operatorSecretEntries),
+    // Created right after this; a host that is not stateless has none and is
+    // always active.
+    getLifecycleState: () => statelessHeartbeat?.getState() ?? 'active',
+    holdMs: config.sessionCatalogRebuildHoldMs,
+    pollIntervalMs: config.sessionCatalogRebuildPollMs,
+  })
+  sessionCatalogRebuilder.start()
 }
 
 /**
@@ -3431,7 +3456,7 @@ function startStatelessHeartbeat(): void {
         // scheduler store per tick (in-RAM jobs-map scan); no scheduler wired
         // means no schedules exist on this host.
         activeCronSchedules: cronScheduler !== null && cronScheduler.hasEnabledJobs(),
-        catalogSync: sessionCatalogPublisher?.wantsHold(Date.now()) ?? false,
+        catalogSync: catalogSyncHold(sessionCatalogPublisher, sessionCatalogRebuilder, Date.now()),
       }
     },
     flushFinalCheckpoint: () => persistQueue.drain(),
@@ -3491,9 +3516,10 @@ async function shutdown(signal: string): Promise<void> {
   // Stop scheduling now; the bounded wait for a cycle in flight runs alongside
   // the rest of the shutdown and is awaited only before the store closes, so a
   // hung control-api cannot eat into the grace period the store drain needs.
-  const catalogPublisherStopped = sessionCatalogPublisher?.stop({
-    timeoutMs: SESSION_CATALOG_STOP_TIMEOUT_MS,
-  })
+  const catalogPublisherStopped = Promise.all([
+    sessionCatalogPublisher?.stop({ timeoutMs: SESSION_CATALOG_STOP_TIMEOUT_MS }),
+    sessionCatalogRebuilder?.stop({ timeoutMs: SESSION_CATALOG_STOP_TIMEOUT_MS }),
+  ])
   if (guardrailResolveTimer) {
     clearInterval(guardrailResolveTimer)
     guardrailResolveTimer = null

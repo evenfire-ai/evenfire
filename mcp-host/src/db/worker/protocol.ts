@@ -365,7 +365,10 @@ export type WorkerOp =
   | { kind: 'catalog_outbox_ack'; pairs: Array<{ sessionId: string; version: number }> }
   | { kind: 'catalog_outbox_quarantine'; sessionId: string; version: number }
   | { kind: 'catalog_snapshot_page'; afterSessionId?: string; limit: number }
-  /** Rotates the epoch to `max(epoch_seq + 1, minSeq)` and reads the snapshot watermark. */
+  /**
+   * Rotates the epoch to `max(epoch_seq + 1, minSeq)` and reads the snapshot
+   * watermark; with no version ever assigned it reserves version 1 for it.
+   */
   | { kind: 'catalog_rebuild_begin'; minSeq?: number }
   /** Raises the epoch to `max(epoch_seq, minSeq)`: a no-op when a rebuild already rotated above it. */
   | { kind: 'catalog_epoch_raise'; minSeq: number }

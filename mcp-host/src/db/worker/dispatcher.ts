@@ -1158,15 +1158,27 @@ export async function dispatch(op: WorkerOp, deps: DispatcherDeps): Promise<unkn
     case 'catalog_rebuild_begin': {
       const minSeq = op.minSeq === undefined ? undefined : requireMinSeq(op.kind, op.minSeq)
       return withBusyRetry(() => {
-        // `next_version` is left alone: the snapshot watermark is what was
-        // assigned before the rotation, and live events keep counting from it.
+        // The snapshot watermark is what was assigned before the rotation, and
+        // live events keep counting from it; `next_version` only moves when no
+        // version was ever assigned (below).
         const tx = db.transaction((): CatalogRebuildBegin => {
           const meta = readCatalogMeta(s)
           const seq = Math.max(meta.epoch_seq + 1, minSeq ?? 0)
           setCatalogEpochSeq(s, op.kind, seq)
+          // A state.db whose rpc sessions predate the outbox never assigned a
+          // version, and snapshot rows carry the page watermark as theirs: at 0
+          // every row would fail the contract (versions start at 1) and the
+          // rebuild would complete empty. Version 1 is consumed with no event,
+          // so it stands for "the state before any event" and every live event
+          // after this point is above it.
+          let watermark = meta.next_version - 1
+          if (watermark === 0) {
+            s.catalogBumpVersion.run()
+            watermark = 1
+          }
           return {
             hostEpoch: hostEpochOf({ db_id: meta.db_id, epoch_seq: seq }),
-            snapshotVersion: meta.next_version - 1,
+            snapshotVersion: watermark,
           }
         })
         return tx.immediate()

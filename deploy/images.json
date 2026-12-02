@@ -64,6 +64,7 @@
       "rooted": true,
       "source_paths": [
         "host-context-controller/**",
+        "packages/session-catalog-contract/**",
         "packages/workflow-recipe-capability-policy/**",
         "packages/image-policy/**",
         "packages/network-policy-core/**",

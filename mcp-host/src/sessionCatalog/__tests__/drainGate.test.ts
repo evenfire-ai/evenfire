@@ -9,7 +9,9 @@ import {
   type HeartbeatLogger,
   StatelessHeartbeat,
 } from '../../lifecycle/statelessHeartbeat'
+import { catalogSyncHold } from '../drainGate'
 import { SessionCatalogPublisher } from '../publisher'
+import { SessionCatalogRebuilder } from '../rebuilder'
 import {
   type CatalogHarness,
   HOST,
@@ -18,6 +20,7 @@ import {
   openRpcSession,
 } from './catalogTestHelpers'
 import { ControlApiModel, fakeCatalogFetch } from './controlApiModel'
+import { ControlApiRebuildModel, fakeRebuildNet } from './controlApiRebuildModel'
 
 const HOLD_MS = 120_000
 const INTERVAL_MS = 30_000
@@ -184,4 +187,71 @@ describe('catalogSync drain gate', () => {
     expect(p.getState().lastSuccessAt).not.toBeNull()
     expect(beats.map(b => b.lastActivityTs)).toEqual(beats.map(() => first))
   })
+
+  it('S-H12: a running rebuild holds activeWork through the drain until it ends', async () => {
+    const model = new ControlApiRebuildModel(new ControlApiModel(HOST))
+    const rebuildNet = fakeRebuildNet(model)
+    await openRpcSession(h, USER_A, 'chat-rebuild')
+    // The publisher has nothing pending: only the rebuild can hold.
+    const { publisher: p } = wire({ net: fakeCatalogFetch(model.ingest) })
+    await p.flushNow({ timeoutMs: 1_000 })
+    const rebuilder = new SessionCatalogRebuilder({
+      hostRef: HOST,
+      gatewayBaseUrl: 'https://gateway.example',
+      runOp: op => h.handle.persistQueue.enqueueSync(op),
+      getAccessToken: () => 'runtime-access',
+      redactTitle: title => title,
+      getLifecycleState: () => heartbeat!.getState(),
+      fetchImpl: rebuildNet.fetch,
+    })
+    let release!: () => void
+    const held = new Promise<void>(resolve => {
+      release = resolve
+    })
+    rebuildNet.beforeRespond = async (method, body) => {
+      if (method === 'POST' && body?.includes('"phase":"rows"')) await held
+    }
+    model.register('261202010101-aaaa0001')
+    const run = rebuilder.pollNow()
+    // The heartbeat decides with the same composition main.ts wires.
+    const conditions = heartbeatConditions(() => catalogSyncHold(p, rebuilder, Date.now()))
+
+    heartbeat!.stop()
+    heartbeat = conditions
+    await beatTwice()
+    expect(heartbeat.getState()).toBe('draining')
+    expect(beats.at(-1)).toMatchObject({ activeWork: true, conditions: { catalogSync: true } })
+
+    release()
+    await run
+    expect(model.get('261202010101-aaaa0001')?.status).toBe('completed')
+    await vi.advanceTimersByTimeAsync(INTERVAL_MS)
+    expect(heartbeat.getState()).toBe('drained')
+    await rebuilder.stop()
+  })
+
+  /** A heartbeat like `wire`'s whose catalogSync comes from `hold`. */
+  function heartbeatConditions(hold: () => boolean): StatelessHeartbeat {
+    return new StatelessHeartbeat({
+      enabled: true,
+      hostRef: HOST,
+      podUid: 'pod-uid-fixture',
+      gatewayBaseUrl: 'https://gateway.example',
+      intervalMs: INTERVAL_MS,
+      getAccessToken: () => 'runtime-access',
+      getConditions: () => ({
+        activeTask: false,
+        awaitingApproval: false,
+        pendingResults: false,
+        activeCronSchedules: false,
+        catalogSync: hold(),
+      }),
+      flushFinalCheckpoint: () => h.handle.persistQueue.drain(),
+      fetchImpl: async (_url, init) => {
+        beats.push(JSON.parse(init.body) as Record<string, unknown>)
+        return { ok: true, status: 200, json: async () => ({ drain: true }) }
+      },
+      logger,
+    })
+  }
 })

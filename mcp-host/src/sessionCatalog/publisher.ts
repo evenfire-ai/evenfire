@@ -23,17 +23,13 @@
  * Publishing is not activity: this never touches the heartbeat's idle clock.
  */
 import {
-  type CatalogDeleteFieldsV1,
-  type CatalogFieldsV1,
   MAX_INGEST_BODY_BYTES,
   MAX_INGEST_EVENTS,
-  checkEventBinding,
   parseBindingMismatchError,
   parseHostEpoch,
   parseIngestResponse,
   parseInvalidBatchError,
   parseStaleEpochError,
-  validateCatalogEvent,
 } from '@clerum/session-catalog-contract'
 import type {
   CatalogMetaSnapshot,
@@ -52,6 +48,7 @@ import {
   sessionCatalogStaleEpochTotal,
 } from './metrics'
 import { type UnvalidatedCatalogEvent, catalogEventFromOutboxRow } from './outboxEvent'
+import { type WireShape, prepareCatalogWire } from './wire'
 
 export const SESSION_CATALOG_EVENTS_PATH = '/api/v1/mcp-host/session-catalog/events'
 export const DEFAULT_SESSION_CATALOG_DRAIN_HOLD_MS = 120_000
@@ -62,46 +59,6 @@ export const SESSION_CATALOG_MAX_BACKOFF_MS = 60_000
 const OUTBOX_BATCH_LIMIT = 100
 const DEFAULT_REQUEST_TIMEOUT_MS = 10_000
 const RETRYABLE_CLIENT_STATUSES = new Set([408, 425, 429])
-
-// Only what the contract defines leaves the host: a column added to the
-// outbox projection later must not ride along unnoticed.
-const UPSERT_FIELDS = [
-  'hostRef',
-  'userId',
-  'chatId',
-  'title',
-  'startedAt',
-  'lastActivityAt',
-  'turnCount',
-  'messageCount',
-  'state',
-  'activeTaskId',
-  'pendingApproval',
-] as const satisfies ReadonlyArray<keyof CatalogFieldsV1>
-const DELETE_FIELDS = [
-  'hostRef',
-  'userId',
-  'chatId',
-  'startedAt',
-  'lastActivityAt',
-] as const satisfies ReadonlyArray<keyof CatalogDeleteFieldsV1>
-
-// A field added to the contract must be added above, or this stops compiling.
-type MissingFields<All, Listed> = Exclude<keyof All, Listed>
-const upsertFieldsComplete: MissingFields<
-  CatalogFieldsV1,
-  (typeof UPSERT_FIELDS)[number]
-> extends never
-  ? true
-  : never = true
-const deleteFieldsComplete: MissingFields<
-  CatalogDeleteFieldsV1,
-  (typeof DELETE_FIELDS)[number]
-> extends never
-  ? true
-  : never = true
-void upsertFieldsComplete
-void deleteFieldsComplete
 
 /** Structural fetch so tests inject a fake without DOM lib types. */
 export type SessionCatalogFetch = (
@@ -153,7 +110,7 @@ type CycleOutcome = 'idle' | Delivery
 interface PreparedEvent {
   row: CatalogOutboxRow
   /** What goes on the wire: the validated event, contract fields only. */
-  wire: UnvalidatedCatalogEvent
+  wire: WireShape
   bytes: number
 }
 
@@ -387,38 +344,19 @@ export class SessionCatalogPublisher {
         await this.quarantine(row, 'catalog_payload_unparseable')
         continue
       }
-      if (event.kind === 'upsert' && typeof event.fields.title === 'string') {
-        event.fields.title = this.safeRedact(event.fields.title)
-      }
-      // Validate exactly what will be sent: contract fields only.
-      const wire = wireEvent(event)
-      let result = validateCatalogEvent(wire)
-      if (!result.ok && wire.fields.title !== undefined) {
-        delete wire.fields.title
-        result = validateCatalogEvent(wire)
-        if (result.ok) sessionCatalogPublishTotal.inc({ result: 'title_dropped' })
-      }
-      if (!result.ok) {
-        await this.quarantine(row, `invalid_event:${result.reason}`)
+      const preparation = prepareCatalogWire(event, {
+        hostRef: this.hostRef,
+        redactTitle: this.redactTitle,
+      })
+      if (!preparation.ok) {
+        await this.quarantine(row, preparation.code)
         continue
       }
-      const binding = checkEventBinding(result.event, this.hostRef)
-      if (!binding.ok) {
-        await this.quarantine(row, binding.code)
-        continue
-      }
+      if (preparation.titleDropped) sessionCatalogPublishTotal.inc({ result: 'title_dropped' })
+      const { wire } = preparation
       prepared.push({ row, wire, bytes: byteLength(JSON.stringify(wire)) })
     }
     return prepared
-  }
-
-  /** A redactor that throws must not leak the raw title: drop it instead. */
-  private safeRedact(title: string): string | undefined {
-    try {
-      return this.redactTitle(title)
-    } catch {
-      return undefined
-    }
   }
 
   /** Longest ascending prefix whose serialized envelope fits the ingest body cap. */
@@ -616,14 +554,6 @@ export class SessionCatalogPublisher {
       signal: AbortSignal.timeout(this.requestTimeoutMs),
     })
   }
-}
-
-function wireEvent(event: UnvalidatedCatalogEvent): UnvalidatedCatalogEvent {
-  const fields: Record<string, unknown> = {}
-  for (const key of event.kind === 'delete' ? DELETE_FIELDS : UPSERT_FIELDS) {
-    if (event.fields[key] !== undefined) fields[key] = event.fields[key]
-  }
-  return { version: event.version, kind: event.kind, sessionKey: event.sessionKey, fields }
 }
 
 async function raceTimeout(work: Promise<unknown>, timeoutMs: number): Promise<void> {

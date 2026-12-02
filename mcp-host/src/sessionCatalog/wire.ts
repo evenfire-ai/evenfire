@@ -1,0 +1,123 @@
+/**
+ * The single rule for what of a stored catalog projection may leave the host,
+ * shared by the live publisher (outbox events) and the rebuilder (snapshot
+ * rows): contract fields only, the title redacted, the result validated with
+ * the shared contract and bound to this host. A title that does not survive
+ * redaction or validation travels absent, so the session is kept; anything
+ * else invalid does not leave the host.
+ */
+import {
+  type CatalogDeleteFieldsV1,
+  type CatalogEventKind,
+  type CatalogFieldsV1,
+  type ValidateCatalogEventResult,
+  checkEventBinding,
+  validateCatalogEvent,
+  validateCatalogRow,
+} from '@clerum/session-catalog-contract'
+import type { UnvalidatedCatalogRow } from './outboxEvent'
+
+// Only what the contract defines leaves the host: a column added to the
+// stored projection later must not ride along unnoticed.
+const UPSERT_FIELDS = [
+  'hostRef',
+  'userId',
+  'chatId',
+  'title',
+  'startedAt',
+  'lastActivityAt',
+  'turnCount',
+  'messageCount',
+  'state',
+  'activeTaskId',
+  'pendingApproval',
+] as const satisfies ReadonlyArray<keyof CatalogFieldsV1>
+const DELETE_FIELDS = [
+  'hostRef',
+  'userId',
+  'chatId',
+  'startedAt',
+  'lastActivityAt',
+] as const satisfies ReadonlyArray<keyof CatalogDeleteFieldsV1>
+
+// A field added to the contract must be added above, or this stops compiling.
+type MissingFields<All, Listed> = Exclude<keyof All, Listed>
+const upsertFieldsComplete: MissingFields<
+  CatalogFieldsV1,
+  (typeof UPSERT_FIELDS)[number]
+> extends never
+  ? true
+  : never = true
+const deleteFieldsComplete: MissingFields<
+  CatalogDeleteFieldsV1,
+  (typeof DELETE_FIELDS)[number]
+> extends never
+  ? true
+  : never = true
+void upsertFieldsComplete
+void deleteFieldsComplete
+
+/** An outbox event carries its `kind`; a snapshot row is always a full upsert projection. */
+export interface WireCandidate extends UnvalidatedCatalogRow {
+  kind?: CatalogEventKind
+}
+
+export interface WireShape {
+  version: number
+  kind?: CatalogEventKind
+  sessionKey: unknown
+  fields: Record<string, unknown>
+}
+
+export type WirePreparation =
+  | { ok: true; wire: WireShape; titleDropped: boolean }
+  /** `code` is a fixed reason code, never data from the row. */
+  | { ok: false; code: string }
+
+export function prepareCatalogWire(
+  candidate: WireCandidate,
+  options: { hostRef: string; redactTitle: (title: string) => string }
+): WirePreparation {
+  const isDelete = candidate.kind === 'delete'
+  const fields: Record<string, unknown> = {}
+  for (const key of isDelete ? DELETE_FIELDS : UPSERT_FIELDS) {
+    if (candidate.fields[key] !== undefined) fields[key] = candidate.fields[key]
+  }
+  if (!isDelete && typeof fields.title === 'string') {
+    const redacted = safeRedact(options.redactTitle, fields.title)
+    if (redacted === undefined) delete fields.title
+    else fields.title = redacted
+  }
+  const wire: WireShape =
+    candidate.kind === undefined
+      ? { version: candidate.version, sessionKey: candidate.sessionKey, fields }
+      : {
+          version: candidate.version,
+          kind: candidate.kind,
+          sessionKey: candidate.sessionKey,
+          fields,
+        }
+  const validate = (shape: WireShape): ValidateCatalogEventResult =>
+    shape.kind === undefined ? validateCatalogRow(shape) : validateCatalogEvent(shape)
+
+  let result = validate(wire)
+  let titleDropped = false
+  if (!result.ok && wire.fields.title !== undefined) {
+    delete wire.fields.title
+    result = validate(wire)
+    titleDropped = result.ok
+  }
+  if (!result.ok) return { ok: false, code: `invalid_event:${result.reason}` }
+  const binding = checkEventBinding(result.event, options.hostRef)
+  if (!binding.ok) return { ok: false, code: binding.code }
+  return { ok: true, wire, titleDropped }
+}
+
+/** A redactor that throws must not leak the raw title: drop it instead. */
+function safeRedact(redactTitle: (title: string) => string, title: string): string | undefined {
+  try {
+    return redactTitle(title)
+  } catch {
+    return undefined
+  }
+}

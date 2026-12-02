@@ -198,6 +198,25 @@ describe('session catalog worker ops (C3)', () => {
     expect(batch.hostEpoch).toBe(begun.hostEpoch)
   })
 
+  it('catalog_rebuild_begin: with no version ever assigned it reserves version 1 for the snapshot', async () => {
+    expect(nextVersion(h.db)).toBe(1)
+    const begun = await run<CatalogRebuildBegin>({ kind: 'catalog_rebuild_begin' })
+    // Snapshot rows carry the watermark as their version, and the contract
+    // starts versions at 1.
+    expect(begun.snapshotVersion).toBe(1)
+    const page = await run<CatalogSnapshotPage>({ kind: 'catalog_snapshot_page', limit: 200 })
+    expect(page.watermark).toBe(1)
+    // The next live event is above every snapshot row.
+    await openRpcSession(h, USER_A, 'chat-after-begin')
+    expect(
+      outboxRow(
+        h.db,
+        (await run<CatalogOutboxBatch>({ kind: 'catalog_outbox_batch', limit: 1 })).rows[0]!
+          .sessionId
+      )?.version
+    ).toBe(2)
+  })
+
   it('catalog_rebuild_begin: rotates above the seq control-api showed (S11)', async () => {
     // local 1, S = 5 → presents 6.
     const above = await run<CatalogRebuildBegin>({ kind: 'catalog_rebuild_begin', minSeq: 6 })
