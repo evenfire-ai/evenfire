@@ -227,6 +227,36 @@ COPY --from=builder /app/node_modules ./node_modules
 EOF
 fails_naming "an empty quoted headers setting" "npm_package_config_node_gyp_nodedir" "$WORK/empty-quoted-headers.Dockerfile"
 
+# A non-empty value counts whether it is quoted or not, in each form.
+cat >"$WORK/quoted-headers.Dockerfile" <<'EOF'
+FROM node:24-alpine AS builder
+RUN apk add --no-cache python3 make g++
+ENV npm_package_config_node_gyp_nodedir="/usr/local"
+RUN npm ci
+FROM node:24-alpine
+COPY --from=builder /app/node_modules ./node_modules
+EOF
+passes "a quoted headers setting" "$WORK/quoted-headers.Dockerfile"
+
+cat >"$WORK/space-headers.Dockerfile" <<'EOF'
+FROM node:24-alpine AS builder
+RUN apk add --no-cache python3 make g++
+ENV npm_package_config_node_gyp_nodedir /usr/local
+RUN npm ci
+FROM node:24-alpine
+COPY --from=builder /app/node_modules ./node_modules
+EOF
+passes "a headers setting in ENV's space form" "$WORK/space-headers.Dockerfile"
+
+cat >"$WORK/inline-quoted-headers.Dockerfile" <<'EOF'
+FROM node:24-alpine AS builder
+RUN apk add --no-cache python3 make g++
+RUN npm_package_config_node_gyp_nodedir='/usr/local' npm ci
+FROM node:24-alpine
+COPY --from=builder /app/node_modules ./node_modules
+EOF
+passes "a single-quoted headers setting on the npm ci line" "$WORK/inline-quoted-headers.Dockerfile"
+
 cat >"$WORK/headers-after.Dockerfile" <<'EOF'
 FROM node:24-alpine AS builder
 RUN apk add --no-cache python3 make g++
