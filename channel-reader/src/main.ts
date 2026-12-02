@@ -113,6 +113,12 @@ interface PendingApprovalState {
    * APPROVAL_EXPIRED_TEXT and the run ends. Set only by the progress flow.
    */
   closePrompt?: () => Promise<void>
+  /**
+   * The id of the posted prompt message on a sync-site entry, which the expiry
+   * close edits. Unset while the post is pending, when it failed, and on run
+   * entries (the run's status message carries their prompt).
+   */
+  messageId?: string
   updateStatusAfterDecision?: (content: string) => Promise<void>
 }
 
@@ -603,7 +609,9 @@ export class ChannelReader {
       getChannels: () => this.channels,
       getAdapterForChannel: (medium, channelRef) =>
         this.adapterForCommunicationChannelRef(medium, channelRef),
-      sendReply: (message, content) => this.sendReply(message, content),
+      sendReply: async (message, content) => {
+        await this.sendReply(message, content)
+      },
     })
   }
 
@@ -1768,7 +1776,7 @@ export class ChannelReader {
             console.log(`[Main] Tool approval needed (task: ${taskId}, request: ${requestId})`)
             const approvalKey = this.pendingApprovalKey(msg)
             const actionToken = newToolApprovalActionToken()
-            this.pendingApprovals.set(approvalKey, {
+            const entry: PendingApprovalState = {
               taskId,
               requestId,
               userId,
@@ -1778,9 +1786,15 @@ export class ChannelReader {
               expiresAt: approvalExpiry(response.approval),
               actionToken,
               ...lastingGrantState(response.approval),
-            })
+            }
+            this.pendingApprovals.set(approvalKey, entry)
             const prompt = renderedApprovalPrompt(msg.channelType, response.approval, actionToken)
-            await this.sendReply(msg, prompt.notification, undefined, prompt.options)
+            entry.messageId = await this.sendReply(
+              msg,
+              prompt.notification,
+              undefined,
+              prompt.options
+            )
           } else if (response.success && response.response) {
             console.log('[Main] mcp-host response:')
             console.log(`[Main]   Model: ${response.model}`)
@@ -1806,7 +1820,7 @@ export class ChannelReader {
           console.log(`[Main] Tool approval needed (task: ${taskId}, request: ${requestId})`)
           const approvalKey = this.pendingApprovalKey(msg)
           const actionToken = newToolApprovalActionToken()
-          this.pendingApprovals.set(approvalKey, {
+          const entry: PendingApprovalState = {
             taskId,
             requestId,
             userId,
@@ -1816,9 +1830,15 @@ export class ChannelReader {
             expiresAt: approvalExpiry(response.approval),
             actionToken,
             ...lastingGrantState(response.approval),
-          })
+          }
+          this.pendingApprovals.set(approvalKey, entry)
           const prompt = renderedApprovalPrompt(msg.channelType, response.approval, actionToken)
-          await this.sendReply(msg, prompt.notification, undefined, prompt.options)
+          entry.messageId = await this.sendReply(
+            msg,
+            prompt.notification,
+            undefined,
+            prompt.options
+          )
         } else if (response.success && response.response) {
           console.log('[Main] mcp-host response:')
           console.log(`[Main]   Model: ${response.model}`)
@@ -2070,7 +2090,7 @@ export class ChannelReader {
         console.log(`[Main] Tool approval needed (task: ${taskId}, request: ${requestId})`)
         const approvalKey = this.pendingApprovalKey(msg)
         const actionToken = newToolApprovalActionToken()
-        this.pendingApprovals.set(approvalKey, {
+        const entry: PendingApprovalState = {
           taskId,
           requestId,
           userId,
@@ -2080,9 +2100,10 @@ export class ChannelReader {
           expiresAt: approvalExpiry(response.approval),
           actionToken,
           ...lastingGrantState(response.approval),
-        })
+        }
+        this.pendingApprovals.set(approvalKey, entry)
         const prompt = renderedApprovalPrompt(msg.channelType, response.approval, actionToken)
-        await this.sendReply(msg, prompt.notification, undefined, prompt.options)
+        entry.messageId = await this.sendReply(msg, prompt.notification, undefined, prompt.options)
       } else if (response.success && response.response) {
         await this.sendReply(msg, response.response, response.attachments)
       } else if (response.error) {
@@ -3039,29 +3060,50 @@ export class ChannelReader {
     }
   }
 
-  /** Shows the expiry on one expired approval's prompt. The entry is already removed. */
+  /**
+   * Shows the expiry on one expired approval's prompt. The entry is already
+   * removed. A run entry closes through its run; a sync-site entry gets one
+   * edit of its prompt message; an email entry, or one whose prompt was never
+   * posted, has nothing to edit. Throws when the edit fails or no adapter
+   * serves the channel; the sweep logs it.
+   */
   private async closeExpiredApproval(state: PendingApprovalState): Promise<void> {
-    if (state.closePrompt) await state.closePrompt()
+    if (state.closePrompt) {
+      await state.closePrompt()
+      return
+    }
+    if (state.channelType === 'email' || state.messageId === undefined) return
+    const adapter = this.adapterForMessage(state.originalMessage)
+    if (!adapter) {
+      throw new Error(`No adapter for ${state.channelType} to close an expired approval`)
+    }
+    await adapter.editMessage(
+      this.replyChannelId(state.originalMessage),
+      state.messageId,
+      APPROVAL_EXPIRED_TEXT,
+      { runId: state.taskId }
+    )
   }
 
   /**
-   * Send a reply back to the original channel.
+   * Send a reply back to the original channel. Resolves the posted message's
+   * id when the adapter returns one; undefined when nothing was posted.
    */
   async sendReply(
     originalMessage: Message,
     replyContent: string,
     attachments?: Attachment[],
     options?: SendMessageOptions
-  ): Promise<void> {
+  ): Promise<string | undefined> {
     const adapter = this.adapterForMessage(originalMessage)
     if (!adapter) {
       console.warn(`[Main] No adapter found for ${originalMessage.channelType}, cannot send reply`)
-      return
+      return undefined
     }
 
     try {
       console.log(`[Main] Sending reply to ${originalMessage.channelType}...`)
-      await adapter.sendMessage(
+      const messageId = await adapter.sendMessage(
         this.replyChannelId(originalMessage),
         replyContent,
         this.replyTargetMessageId(originalMessage),
@@ -3069,8 +3111,10 @@ export class ChannelReader {
         options
       )
       console.log(`[Main] Reply sent successfully`)
+      return messageId
     } catch (err) {
       logCaughtError('error', 'reply_send_failed', err)
+      return undefined
     }
   }
 
