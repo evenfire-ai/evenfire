@@ -476,9 +476,13 @@ export interface HideBatchRequestV1 {
 }
 export declare function parseHideBatchRequest(raw: unknown): { ok: true; items: unknown[] } | ContractFailure
 
+/** `hidden_limit`: the user already has as many hidden sessions as the server keeps. */
+export type HideRejectionCode = 'invalid_item' | 'hidden_limit'
+export declare const HIDE_REJECTION_CODES: readonly HideRejectionCode[]
+
 export interface HideBatchResponseV1 {
   hidden: number
-  rejected: Array<{ index: number; code: 'invalid_item' }>
+  rejected: Array<{ index: number; code: HideRejectionCode }>
 }
 export declare function buildHideBatchResponse(input: HideBatchResponseV1): HideBatchResponseV1
 export declare function parseHideBatchResponse(raw: unknown): ({ ok: true } & HideBatchResponseV1) | ContractFailure

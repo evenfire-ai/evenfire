@@ -1,4 +1,5 @@
 import client, { Counter, Gauge, Histogram, Registry } from 'prom-client'
+import { rootLogger } from './logger.js'
 
 /**
  * Prometheus metrics for workflow approvals feature.
@@ -849,3 +850,62 @@ export const sessionCatalogTitleUnavailableTotal = getOrCreateCounter({
   help: 'Session catalog titles stored as absent because the title encryption key is unavailable.',
   labelNames: [] as string[],
 })
+
+// The count lives in the database, not in this process: every replica reports
+// the same value, so dashboards aggregate it with max, never sum. /metrics is
+// unauthenticated, so a scrape reuses the last read for SOURCE_TTL_MS instead
+// of querying on every request, and concurrent scrapes share one read. NaN
+// means "never read" (no source yet, or every read failed), which a 0 would
+// hide as "no Host needs a rebuild".
+const SESSION_CATALOG_NEEDS_REBUILD_TTL_MS = 30_000
+
+let needsRebuildSource: (() => Promise<number>) | null = null
+let needsRebuildTtlMs = SESSION_CATALOG_NEEDS_REBUILD_TTL_MS
+let needsRebuildLast: { value: number; readAt: number } | null = null
+let needsRebuildInFlight: Promise<number> | null = null
+
+export function setSessionCatalogNeedsRebuildSource(
+  source: () => Promise<number>,
+  options: { ttlMs?: number } = {}
+): void {
+  needsRebuildSource = source
+  needsRebuildTtlMs = options.ttlMs ?? SESSION_CATALOG_NEEDS_REBUILD_TTL_MS
+  needsRebuildLast = null
+  needsRebuildInFlight = null
+}
+
+async function readSessionCatalogNeedsRebuild(): Promise<number> {
+  const source = needsRebuildSource
+  if (!source) return Number.NaN
+  const now = Date.now()
+  if (needsRebuildLast && now - needsRebuildLast.readAt < needsRebuildTtlMs) {
+    return needsRebuildLast.value
+  }
+  needsRebuildInFlight ??= source()
+    .then(value => {
+      needsRebuildLast = { value, readAt: Date.now() }
+      return value
+    })
+    .catch(err => {
+      // A failed read must not fail the whole scrape: the series keeps its
+      // last value (NaN if there is none) and the failure is logged.
+      rootLogger.warn({ module: 'metrics', err }, 'session catalog needs_rebuild gauge read failed')
+      return needsRebuildLast?.value ?? Number.NaN
+    })
+    .finally(() => {
+      needsRebuildInFlight = null
+    })
+  return needsRebuildInFlight
+}
+
+export const sessionCatalogHostsNeedingRebuild =
+  (registry.getSingleMetric('session_catalog_hosts_needing_rebuild') as Gauge<never> | undefined) ??
+  new Gauge<never>({
+    name: 'session_catalog_hosts_needing_rebuild',
+    help: 'Session catalog Hosts that adopted an epoch and have not completed a rebuild swap since.',
+    labelNames: [],
+    registers: [registry],
+    async collect() {
+      this.set(await readSessionCatalogNeedsRebuild())
+    },
+  })

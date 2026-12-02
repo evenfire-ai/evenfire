@@ -20,6 +20,7 @@ import { decryptTitle } from '../src/services/sessionCatalog/titleCrypto.js'
 import { issueMcpHostAccessJwt } from '../src/utils/auth/mcpHostJwtToken.js'
 import { capturePinoOutput } from './helpers/pinoOutputCapture.js'
 import { endPoolAndWaitForClients } from './helpers/realPostgresTeardown.js'
+import { grantUserAgent, readAll } from './helpers/sessionCatalogRead.js'
 import {
   EVENTS_PATH,
   SessionCatalogDatabase,
@@ -106,6 +107,15 @@ describeRealPostgres('session catalog ingest (C3/C4) on real PostgreSQL', () => 
     return postBatch(db.app(), { hostEpoch, events }, hostToken(hostRef))
   }
 
+  // What the C7 read lists for the user on this Host (T4).
+  async function listed(hostRef: string) {
+    await grantUserAgent(db.admin, userId, hostRef)
+    return (await readAll(db.runtime, { userId, agent: hostRef })).map(i => ({
+      chatId: i.chatId,
+      turnCount: i.turnCount,
+    }))
+  }
+
   function ok(body: unknown) {
     const parsed = parseIngestResponse(body)
     if (!parsed.ok) throw new Error(`not an ingest response: ${JSON.stringify(body)}`)
@@ -188,6 +198,7 @@ describeRealPostgres('session catalog ingest (C3/C4) on real PostgreSQL', () => 
     expect((await send(hostRef, epoch, [upsertEvent(5, s)])).status).toBe(200)
     const [row] = await db.rows(hostRef)
     expect(row).toMatchObject({ chatId: 'x', deleted: true, version: 6 })
+    expect(await listed(hostRef)).toEqual([])
   })
 
   it('S-10 (H10/H23): a late duplicate of a processed event does not resurrect a removed row', async () => {
@@ -220,6 +231,7 @@ describeRealPostgres('session catalog ingest (C3/C4) on real PostgreSQL', () => 
     expect(res.status).toBe(200)
     expect(ok(res.body)).toEqual({ appliedThroughVersion: 2, lastAppliedVersion: 3 })
     expect((await db.rows(hostRef)).map(r => r.chatId)).toEqual(['kept'])
+    expect(await listed(hostRef)).toEqual([{ chatId: 'kept', turnCount: 3 }])
   })
 
   it('S-11 (H11): a new epoch is adopted, resets the watermark and applies over older rows', async () => {
@@ -250,6 +262,7 @@ describeRealPostgres('session catalog ingest (C3/C4) on real PostgreSQL', () => 
     expect(await db.rows(hostRef)).toMatchObject([
       { chatId: 'a', hostEpoch: fresh, version: 1, turnCount: 1, deleted: false },
     ])
+    expect(await listed(hostRef)).toEqual([{ chatId: 'a', turnCount: 1 }])
   })
 
   it('S-12 (H12): a batch of an earlier seq of the same dbId gets 409 without writing', async () => {
@@ -495,6 +508,7 @@ describeRealPostgres('session catalog ingest (C3/C4) on real PostgreSQL', () => 
         titleCt: null,
       }),
     ])
+    expect(await listed(hostRef)).toEqual([])
   })
 
   it('S-35 (H43): a batch with reused versions answers the higher lastAppliedVersion', async () => {

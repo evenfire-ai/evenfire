@@ -844,6 +844,19 @@ test('hide batch response build -> parse round trip', () => {
   assert.equal(c.parseHideBatchResponse({ hidden: 0, rejected: [{ index: 500, code: 'invalid_item' }] }).ok, false)
 })
 
+test('hide batch response carries hidden_limit rejections', () => {
+  assert.deepEqual(c.HIDE_REJECTION_CODES, ['invalid_item', 'hidden_limit'])
+  const body = c.buildHideBatchResponse({
+    hidden: 1,
+    rejected: [
+      { index: 0, code: 'invalid_item' },
+      { index: 2, code: 'hidden_limit' },
+    ],
+  })
+  assert.deepEqual(c.parseHideBatchResponse(JSON.parse(JSON.stringify(body))), { ok: true, ...body })
+  assert.equal(c.parseHideBatchResponse({ hidden: 0, rejected: [{ index: 0, code: 'hidden_limited' }] }).ok, false)
+})
+
 test('versions out of order are an envelope error even when an event is also invalid', () => {
   const c = require('./index.cjs')
   const good = c.serializeCatalogEvent({ kind: 'delete', version: 5, session: { userId: '11111111-1111-4111-8111-111111111111', hostRef: 'h1', chatId: 'c', startedAtMs: 0, lastActivityAtMs: 0 } })
