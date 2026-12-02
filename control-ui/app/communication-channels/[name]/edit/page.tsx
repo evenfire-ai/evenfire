@@ -17,6 +17,7 @@ import { CreatePageHeader } from '@components/CreatePageHeader'
 import { CreateStepFlow } from '@components/CreateStepFlow'
 import { DashboardLayout } from '@components/DashboardLayout'
 import { IconBroadcast } from '@components/Sidebar/icons'
+import { SlackReplyToAllWarning } from '@components/SlackReplyToAllWarning'
 import { useToast } from '@components/Toast'
 import { CHANNEL_STEP_DETAILS, CHANNEL_STEP_LABELS } from '@constants/communicationChannelFlow'
 import { CONTROL_ROUTES } from '@constants/routes'
@@ -505,6 +506,11 @@ export default function EditCommunicationChannelPage() {
             </div>
           ) : item && draft ? (
             <form className="cu-channel-create-panel" onSubmit={handleSave}>
+              {/* Outside the per-step blocks, so it shows on load whatever the
+                  step and the provider tab. */}
+              {hasSlackConfig(draft) && draft.slackReplyOnlyWhenMentioned !== true ? (
+                <SlackReplyToAllWarning />
+              ) : null}
               <CreateStepFlow
                 ariaLabel="Channel details steps"
                 currentStep={step}
@@ -564,6 +570,7 @@ export default function EditCommunicationChannelPage() {
                     }
                     onProviderChange={setActiveTab}
                     saving={saving}
+                    slackReplyWarning={false}
                     slackRequestUrlOverride={slackRequestUrl}
                     teamsRequestUrlOverride={teamsRequestUrl}
                     showRequestUrls

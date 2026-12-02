@@ -175,6 +175,27 @@ const SLACK_VERIFICATION_SCAN_INTERVAL_MS = 60 * 1000
 const TOOL_APPROVAL_ACTION_RE = /^tool:([alcsd]):([A-Za-z0-9_-]{16})$/
 const UNKNOWN_TOOL_APPROVAL_RE = /^tool:[A-Za-z]+:[A-Za-z0-9_-]{16}$/
 const SHELL_CARD_ONCE_NOTICE = '/approve allows this command once.'
+/** Text commands that decide the pending tool approval, compared trimmed and lower-cased. */
+const TOOL_APPROVAL_TEXT_COMMANDS: ReadonlySet<string> = new Set([
+  '/approve',
+  '/approve always',
+  '/deny',
+  '\\approve',
+  '\\approve always',
+  '\\deny',
+])
+const SLACK_APPROVAL_COMMAND_MENTION_NOTICE =
+  'Approval commands must mention this bot. Send it again starting with a mention of me, for example: @bot /approve'
+/**
+ * Slack gives a 1:1 direct message a conversation id that starts with `D`; the
+ * approval reader tells DMs apart the same way (`slackCanUseEvent` in
+ * `workflow-approval-request-reader/src/server.ts`). A 1:1 DM holds one of our
+ * bots only, so a bare approval command there cannot be acted on by another bot
+ * and needs no mention.
+ */
+function isSlackDirectMessageChannel(channelId: string): boolean {
+  return channelId.startsWith('D')
+}
 /**
  * Periodic CommunicationChannel resync interval (production mode only).
  * Even when no watch event fires, a re-list every 60 s self-heals missed
@@ -517,7 +538,11 @@ export class ChannelReader {
   } | null
   /** Pending approvals keyed by provider conversation/thread and sender. */
   private pendingApprovals: Map<string, PendingApprovalState> = new Map()
-  /** Recently processed provider events keyed by stable provider or channel message identity. */
+  /**
+   * Recently processed provider events keyed by the stable provider event id
+   * (scoped to the receiving CommunicationChannel when the message names one),
+   * or by channel message identity.
+   */
   private processedProviderEvents: Map<string, ProcessedProviderEvent> = new Map()
   /** Unresolved-sender notices already sent, keyed by workspace + user + channel. */
   private unresolvedNoticesSent: Map<string, { seenAt: number }> = new Map()
@@ -1058,6 +1083,9 @@ export class ChannelReader {
         providerTarget,
       },
       rawData: handoff.rawData ?? {},
+      // The hand-off body is not validated, so a reader that predates the field
+      // omits it; anything but an explicit true counts as not mentioned.
+      mentionedTargetBot: handoff.mentionedTargetBot === true,
     }
   }
 
@@ -1631,7 +1659,9 @@ export class ChannelReader {
 
   /**
    * Handle received messages by forwarding them to mcp-host and replying with LLM response.
-   * Intercepts /approve and /deny commands when an approval is pending.
+   * Intercepts /approve and /deny commands when an approval is pending. On Slack,
+   * outside a 1:1 DM, a text approval command that does not mention the receiving
+   * bot gets a notice and decides nothing.
    */
   async handleMessages(messages: Message[]): Promise<void> {
     for (const msg of messages) {
@@ -1696,18 +1726,29 @@ export class ChannelReader {
         continue
       }
       const workflowApprovalDecision = parseWorkflowApprovalDecisionCommand(msg)
+      const isToolApprovalTextCommand = TOOL_APPROVAL_TEXT_COMMANDS.has(trimmed)
+      // Outside a 1:1 DM, a Slack text approval command decides only when it
+      // mentions the bot of the receiving channel: several of our bots can share
+      // one conversation, and a bare command would otherwise be acted on by each
+      // of them. The command is answered with a notice instead of being dropped
+      // silently. A 1:1 DM holds one of our bots only, so a bare command decides.
+      if (
+        msg.channelType === 'slack' &&
+        (workflowApprovalDecision || isToolApprovalTextCommand) &&
+        msg.mentionedTargetBot !== true &&
+        !isSlackDirectMessageChannel(msg.channelId)
+      ) {
+        console.warn(
+          `[Main] Slack approval command from ${msg.sender} in ${msg.channelId} does not mention this bot; replying with the mention notice`
+        )
+        await this.sendReply(msg, SLACK_APPROVAL_COMMAND_MENTION_NOTICE)
+        continue
+      }
       if (workflowApprovalDecision) {
         await this.workflowApprovalCoordinator.handleDecisionCommand(msg, workflowApprovalDecision)
         continue
       }
-      if (
-        trimmed === '/approve' ||
-        trimmed === '/approve always' ||
-        trimmed === '/deny' ||
-        trimmed === '\\approve' ||
-        trimmed === '\\approve always' ||
-        trimmed === '\\deny'
-      ) {
+      if (isToolApprovalTextCommand) {
         await this.handleApprovalCommand(msg, trimmed.replace(/^\\/, '/') as ToolApprovalDecision)
         continue
       }
@@ -1802,6 +1843,13 @@ export class ChannelReader {
   private providerEventDedupeKey(msg: Message): string | null {
     const providerEventId = msg.providerIdentity?.providerEventId?.trim()
     if (providerEventId) {
+      // Two CommunicationChannels on one Host can receive the same provider
+      // event (two bots in one Slack channel or Telegram group). Scope the key
+      // to the receiving channel so one delivery never suppresses the other.
+      const providerTarget = msg.providerIdentity?.providerTarget
+      if (providerTarget) {
+        return `provider:${providerTarget.communicationChannelNamespace}/${providerTarget.communicationChannelName}:${providerEventId}`
+      }
       return `provider:${providerEventId}`
     }
 
@@ -1837,8 +1885,11 @@ export class ChannelReader {
     // sender.
     if (msg.channelType !== 'telegram' && !workspaceId) return
 
-    // Scope the limiter by provider identity, the same way pendingApprovalChannelScope
-    // does. The SEND still targets msg.channelId, which is what replyChannelId hands
+    // Scope the limiter by provider identity: workspace, user and provider
+    // conversation. Unlike pendingApprovalChannelScope, the key leaves out the
+    // receiving CommunicationChannel on purpose: the limiter only throttles this
+    // notice, so two bots in one conversation send one notice per user per TTL.
+    // The SEND still targets msg.channelId, which is what replyChannelId hands
     // every other outbound Slack call; only the dedupe identity is provider-scoped.
     const conversationId = identity?.providerChannelId?.trim() || channelId
     const key = `${workspaceId ?? UNRESOLVED_NOTICE_NO_WORKSPACE_KEY}:${userId}:${conversationId}`
@@ -1915,7 +1966,17 @@ export class ChannelReader {
   }
 
   private pendingApprovalChannelScope(msg: Message): string {
-    return `${msg.channelType}:${msg.providerIdentity?.providerChannelId || msg.channelId}`
+    const conversationScope = `${msg.channelType}:${msg.providerIdentity?.providerChannelId || msg.channelId}`
+    // One channel-reader serves every CommunicationChannel of its Host, so two
+    // bots in one Slack conversation or Telegram group each raise their own
+    // pending approval for the same user. Scope the entry to the receiving
+    // channel so a command or button sent to one bot never decides or replaces
+    // the other bot's approval.
+    const providerTarget = msg.providerIdentity?.providerTarget
+    if (providerTarget) {
+      return `${conversationScope}:${providerTarget.communicationChannelNamespace}/${providerTarget.communicationChannelName}`
+    }
+    return conversationScope
   }
 
   private pendingApprovalKey(msg: Message): string {

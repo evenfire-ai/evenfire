@@ -7,6 +7,7 @@ import {
   requireInternalService,
   requireInternalToken,
 } from '../../middleware/internalServiceAuth.js'
+import { slackAuthTest } from '../../services/slackSharedWorkspaceCheck.js'
 import { tryDecodeSlackTargetId } from '../../utils/slackTargetId.js'
 import { tryDecodeTeamsTargetId } from '../../utils/teamsTargetId.js'
 
@@ -641,7 +642,16 @@ export function createInternalWorkflowApprovalReaderRouter(gateway: K8sGateway):
         const timestamp = String(req.body?.timestamp || '').trim()
         const signature = String(req.body?.signature || '').trim()
         const rawBodyBase64 = String(req.body?.rawBodyBase64 || '').trim()
-        if (!timestamp || !signature || !rawBodyBase64) {
+        // The reader decides whether this request reads the bot's user id. A
+        // request without the field (a reader that predates it) reads none.
+        const botIdentityField: unknown = req.body?.botIdentity
+        const botIdentity =
+          botIdentityField === undefined
+            ? 'not_required'
+            : botIdentityField === 'required' || botIdentityField === 'not_required'
+              ? botIdentityField
+              : null
+        if (!timestamp || !signature || !rawBodyBase64 || !botIdentity) {
           res.status(400).json({ error: 'invalid_signature_payload' })
           return
         }
@@ -676,7 +686,7 @@ export function createInternalWorkflowApprovalReaderRouter(gateway: K8sGateway):
         }
         const providerWorkspaceId = configuredWorkspaceId ?? requestWorkspaceId
 
-        res.status(200).json({
+        const verified = {
           ok: true,
           hostRef: resolved.hostRef,
           communicationChannelRef: resolved.communicationChannelRef,
@@ -686,7 +696,30 @@ export function createInternalWorkflowApprovalReaderRouter(gateway: K8sGateway):
           replyInThreads: resolved.channel.spec?.slackSettings?.replyInThreads === true,
           channelName: resolved.channelName,
           channelNamespace: resolved.channelNamespace,
-        })
+        }
+        if (botIdentity === 'not_required') {
+          res.status(200).json(verified)
+          return
+        }
+
+        // The reader accepts only a mention of this target's own bot, so a
+        // request whose handling reads the bot's user id needs it. A target
+        // whose identity cannot be read is refused; there is no fallback
+        // identity.
+        const botToken = decodeSecretString(resolved.secret, 'slack-bot-token')
+        if (!botToken) {
+          res.status(409).json({ error: 'slack_bot_token_missing' })
+          return
+        }
+        const identity = await slackAuthTest(botToken)
+        if (!identity.ok || !identity.userId) {
+          res.status(502).json({
+            error: 'slack_auth_test_failed',
+            providerError: identity.ok ? 'missing_user_id' : identity.providerError,
+          })
+          return
+        }
+        res.status(200).json({ ...verified, botUserId: identity.userId })
       } catch (err) {
         next(err)
       }

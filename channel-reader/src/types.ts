@@ -161,6 +161,12 @@ export interface Message {
   threadId?: string
   providerIdentity?: ProviderIdentity
   rawData?: Record<string, unknown>
+  /**
+   * Slack only: whether the event text mentioned the bot of the receiving
+   * CommunicationChannel, as reported by the approval reader's hand-off. Kept
+   * off providerIdentity, which is forwarded verbatim to mcp-host.
+   */
+  mentionedTargetBot?: boolean
 }
 
 export interface TelegramInlineKeyboardButton {

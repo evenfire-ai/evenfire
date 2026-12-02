@@ -13,7 +13,18 @@ export type ChannelRefResult =
   | { ok: true; communicationChannelRef: string }
   | { ok: false; error: string }
 
-export type SlackTargetVerificationResult =
+/**
+ * Whether control-api must read the target bot's Slack user id for this request.
+ * Only a payload that the reader matches against the bot's mentions needs it.
+ */
+export type SlackBotIdentityRequest = 'required' | 'not_required'
+
+/**
+ * The verified target. `botUserId` is the target bot's Slack user id, the id inside
+ * its `<@…>` mentions: a string when the request asked for it (`required`), `null`
+ * when it did not (`not_required`).
+ */
+export type SlackTargetVerificationResult<BotUserId extends string | null = string | null> =
   | {
       ok: true
       hostRef: string
@@ -23,6 +34,7 @@ export type SlackTargetVerificationResult =
       replyInThreads?: boolean
       channelName: string
       channelNamespace: string
+      botUserId: BotUserId
     }
   | { ok: false; status?: number; error: string }
 
@@ -177,14 +189,31 @@ export async function resolveCommunicationChannelRef(
   return ref ? { ok: true, communicationChannelRef: ref } : { ok: false, error: 'channel_ref_missing' }
 }
 
+type SlackTargetVerificationParams = {
+  targetId: string
+  timestamp: string
+  signature: string
+  rawBody: Buffer
+  botIdentity: SlackBotIdentityRequest
+}
+
+/**
+ * Asks control-api to check a Slack request's signature against the target's signing
+ * secret. `botIdentity` is sent in the body: with `required` control-api also reads the
+ * bot's user id and the result carries it; with `not_required` it does not, and the
+ * result carries `botUserId: null`.
+ */
+export function verifySlackTargetSignature(
+  cfg: ReaderConfig,
+  params: SlackTargetVerificationParams & { botIdentity: 'required' }
+): Promise<SlackTargetVerificationResult<string>>
+export function verifySlackTargetSignature(
+  cfg: ReaderConfig,
+  params: SlackTargetVerificationParams & { botIdentity: 'not_required' }
+): Promise<SlackTargetVerificationResult<null>>
 export async function verifySlackTargetSignature(
   cfg: ReaderConfig,
-  params: {
-    targetId: string
-    timestamp: string
-    signature: string
-    rawBody: Buffer
-  }
+  params: SlackTargetVerificationParams
 ): Promise<SlackTargetVerificationResult> {
   if (!cfg.controlApiBaseUrl || !cfg.controlApiToken) {
     return { ok: false, status: 503, error: 'control_api_not_configured' }
@@ -210,6 +239,7 @@ export async function verifySlackTargetSignature(
           timestamp: params.timestamp,
           signature: params.signature,
           rawBodyBase64: params.rawBody.toString('base64'),
+          botIdentity: params.botIdentity,
         }),
       },
       cfg.controlApiTimeoutMs
@@ -238,16 +268,38 @@ export async function verifySlackTargetSignature(
     }
   }
 
-  return {
-    ok: true,
-    hostRef: String(body.hostRef || ''),
-    communicationChannelRef: String(body.communicationChannelRef || ''),
-    providerWorkspaceId: String(body.providerWorkspaceId || ''),
+  const target = {
+    hostRef: readString(body.hostRef),
+    communicationChannelRef: readString(body.communicationChannelRef),
+    providerWorkspaceId: readString(body.providerWorkspaceId),
     replyOnlyWhenMentioned: body.replyOnlyWhenMentioned === true,
     replyInThreads: body.replyInThreads === true,
-    channelName: String(body.channelName || ''),
-    channelNamespace: String(body.channelNamespace || ''),
+    channelName: readString(body.channelName),
+    channelNamespace: readString(body.channelNamespace),
   }
+  // Checked before the identity request is looked at, so every Slack payload needs them.
+  const incomplete = refuseIncompleteTarget('control-api slack target signature verify', params.targetId, {
+    hostRef: target.hostRef,
+    communicationChannelRef: target.communicationChannelRef,
+  })
+  if (incomplete) return incomplete
+
+  // A request that did not ask for the identity does not read one, whatever the body holds.
+  if (params.botIdentity === 'not_required') {
+    return { ok: true, ...target, botUserId: null }
+  }
+
+  // The mention checks compare against this id. Without it the reader cannot tell
+  // which mentions address this target, so it refuses instead of guessing.
+  const botUserId = typeof body.botUserId === 'string' ? body.botUserId.trim() : ''
+  if (!botUserId) {
+    log.error('control-api slack target signature verify returned no bot user id', {
+      targetId: params.targetId,
+    })
+    return { ok: false, status: 502, error: 'slack_bot_user_id_missing' }
+  }
+
+  return { ok: true, ...target, botUserId }
 }
 
 export async function resolveTeamsTarget(
@@ -302,17 +354,52 @@ export async function resolveTeamsTarget(
     }
   }
 
-  return {
-    ok: true,
-    hostRef: String(body.hostRef || ''),
-    communicationChannelRef: String(body.communicationChannelRef || ''),
-    providerWorkspaceId: String(body.providerWorkspaceId || body.tenantId || ''),
-    appId: String(body.appId || ''),
-    appName: String(body.appName || ''),
-    tenantId: String(body.tenantId || body.providerWorkspaceId || ''),
+  const target = {
+    hostRef: readString(body.hostRef),
+    communicationChannelRef: readString(body.communicationChannelRef),
+    providerWorkspaceId: readString(body.providerWorkspaceId),
+    appId: readString(body.appId),
+    appName: readString(body.appName),
+    tenantId: readString(body.tenantId),
     replyOnlyWhenMentioned: body.replyOnlyWhenMentioned === true,
-    channelName: String(body.channelName || ''),
-    channelNamespace: String(body.channelNamespace || ''),
+    channelName: readString(body.channelName),
+    channelNamespace: readString(body.channelNamespace),
+  }
+  // `appId` is not checked here: the server refuses an empty one with 409 teams_app_id_missing.
+  const incomplete = refuseIncompleteTarget('control-api teams target resolve', params.targetId, {
+    hostRef: target.hostRef,
+    communicationChannelRef: target.communicationChannelRef,
+    providerWorkspaceId: target.providerWorkspaceId,
+  })
+  if (incomplete) return incomplete
+
+  return { ok: true, ...target }
+}
+
+/** A response field as a trimmed string; anything that is not a string reads as empty. */
+function readString(value: unknown): string {
+  return typeof value === 'string' ? value.trim() : ''
+}
+
+/**
+ * Refuses a control-api 200 whose target lacks a field the reader acts on. The ref is
+ * checked first and keeps its own code; every other field shares one code. The missing
+ * field names go to the log only.
+ */
+function refuseIncompleteTarget(
+  operation: string,
+  targetId: string,
+  required: Record<string, string>
+): { ok: false; status: 502; error: string } | null {
+  const missing = Object.keys(required).filter(field => !required[field])
+  if (missing.length === 0) return null
+  log.error(`${operation} returned an incomplete target`, { targetId, missing })
+  return {
+    ok: false,
+    status: 502,
+    error: missing.includes('communicationChannelRef')
+      ? 'channel_ref_missing'
+      : 'control_api_target_incomplete',
   }
 }
 

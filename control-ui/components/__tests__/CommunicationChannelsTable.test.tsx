@@ -1,6 +1,6 @@
 import React from 'react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { cleanup, fireEvent, render, screen } from '@testing-library/react'
+import { cleanup, fireEvent, render, screen, within } from '@testing-library/react'
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { parse } from 'yaml'
@@ -416,5 +416,110 @@ describe('provider channel tabs', () => {
     expect(screen.getByText('teams-only')).toBeInTheDocument()
     expect(screen.getByText('shared')).toBeInTheDocument()
     expect(screen.queryByText('slack-only')).not.toBeInTheDocument()
+  })
+})
+
+describe('Slack reply-to-all banner', () => {
+  /** Written out, not imported: the copy is the change. */
+  const REPLY_TO_ALL_WARNING =
+    'This app replies to every message in its conversations. Slack apps that share a workspace must all reply only when mentioned; otherwise one message is answered by several apps.'
+  const RUNBOOK_URL =
+    'https://github.com/evenfire-ai/evenfire/blob/main/docs/how-to/connect-slack.md#several-slack-apps-in-one-workspace'
+
+  it('Slack tab lists the channels that reply to all messages', () => {
+    const items: CommunicationChannelItem[] = [
+      {
+        metadata: { name: 'slack-a', namespace: 'channels' },
+        spec: {
+          hostRef: 'agent-a',
+          slackSettings: { botHandle: 'App A', replyOnlyWhenMentioned: false },
+        },
+      },
+      {
+        metadata: { name: 'slack-b', namespace: 'channels' },
+        spec: { hostRef: 'agent-a', slackSettings: { botHandle: 'App B' } },
+      },
+      {
+        metadata: { name: 'slack-c', namespace: 'channels' },
+        spec: {
+          hostRef: 'agent-a',
+          slackSettings: { botHandle: 'App C', replyOnlyWhenMentioned: true },
+        },
+      },
+      {
+        metadata: { name: 'telegram-t', namespace: 'channels' },
+        spec: {
+          hostRef: 'agent-a',
+          telegramSettings: { botHandle: '@fixture_bot', replyOnlyWhenMentioned: false },
+        },
+      },
+    ]
+    const view = (provider: 'telegram' | 'slack') => (
+      <ToastProvider>
+        <CommunicationChannelsTable items={items} provider={provider} onChanged={vi.fn()} />
+      </ToastProvider>
+    )
+    const { rerender } = render(view('slack'))
+
+    for (const name of ['slack-a', 'slack-b', 'slack-c']) {
+      expect(screen.getByRole('cell', { name })).toBeVisible()
+    }
+    const warning = screen.getByText(REPLY_TO_ALL_WARNING)
+    expect(warning).toBeVisible()
+    const banner = warning.closest('.cu-banner')
+    expect(banner).not.toBeNull()
+    expect(
+      within(banner as HTMLElement).getByText(
+        'Slack channels that reply to all messages: slack-a, slack-b'
+      )
+    ).toBeVisible()
+    expect(banner).not.toHaveTextContent('slack-c')
+    expect(
+      within(banner as HTMLElement).getByRole('link', {
+        name: 'Several Slack apps in one workspace',
+      })
+    ).toHaveAttribute('href', RUNBOOK_URL)
+    expect(document.querySelectorAll('.cu-banner--warning')).toHaveLength(1)
+    expect(screen.getAllByRole('columnheader')).toHaveLength(3)
+
+    // A search narrows the table, not the banner.
+    fireEvent.change(screen.getByRole('searchbox', { name: 'Search communication channels' }), {
+      target: { value: 'slack-c' },
+    })
+    expect(screen.getByRole('cell', { name: 'slack-c' })).toBeVisible()
+    expect(screen.queryByRole('cell', { name: 'slack-a' })).not.toBeInTheDocument()
+    expect(
+      screen.getByText('Slack channels that reply to all messages: slack-a, slack-b')
+    ).toBeVisible()
+    fireEvent.change(screen.getByRole('searchbox', { name: 'Search communication channels' }), {
+      target: { value: '' },
+    })
+
+    rerender(view('telegram'))
+    expect(screen.getByRole('cell', { name: 'telegram-t' })).toBeVisible()
+    expect(screen.queryByText(REPLY_TO_ALL_WARNING)).not.toBeInTheDocument()
+  })
+
+  it('shows no banner when every Slack channel replies only when mentioned', () => {
+    render(
+      <ToastProvider>
+        <CommunicationChannelsTable
+          items={[
+            {
+              metadata: { name: 'slack-c', namespace: 'channels' },
+              spec: {
+                hostRef: 'agent-a',
+                slackSettings: { botHandle: 'App C', replyOnlyWhenMentioned: true },
+              },
+            },
+          ]}
+          provider="slack"
+          onChanged={vi.fn()}
+        />
+      </ToastProvider>
+    )
+
+    expect(screen.getByRole('cell', { name: 'slack-c' })).toBeVisible()
+    expect(screen.queryByText(REPLY_TO_ALL_WARNING)).not.toBeInTheDocument()
   })
 })

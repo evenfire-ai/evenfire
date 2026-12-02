@@ -207,9 +207,9 @@ spec:
                       replyOnlyWhenMentioned:
                         type: boolean
                         description: >
-                          If true, only process messages that include an app mention of this bot (<@USER_ID>).
-                          Non-approval messages are dropped until Slack auth.test returns a bot user_id.
-                          /approve and /deny are always accepted from allowed senders.
+                          Not read for Slack apps. Slack messages arrive through
+                          workflow-approval-request-reader, which takes this setting from
+                          spec.slackSettings.replyOnlyWhenMentioned.
                 slackSettings:
                   type: object
                   description: >
@@ -225,7 +225,13 @@ spec:
                       description: Slack App name shown during user setup.
                     replyOnlyWhenMentioned:
                       type: boolean
-                      description: If true, process Slack messages only when the app is mentioned.
+                      description: >
+                        If true, a message in a channel or group DM is processed only when it
+                        mentions the app; a message in a 1:1 DM needs no mention. Typed approval
+                        commands (/approve, /deny) need a mention of this bot in channels and
+                        group DMs, whatever this flag says. In a 1:1 DM they need no mention; type
+                        them there with a backslash (\approve, \deny), because Slack takes a message
+                        that starts with / for a slash command. @bot /approve works everywhere.
                     replyInThreads:
                       type: boolean
                       description: >
