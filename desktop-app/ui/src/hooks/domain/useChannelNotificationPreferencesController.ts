@@ -12,7 +12,7 @@ type UseChannelNotificationPreferencesControllerParams = {
 
 const EMPTY_PREFERENCES: UserNotificationPreferences = {
   preferredMedium: null,
-  channelFallbackEnabled: true,
+  channelFallbackEnabled: false,
   verifiedMedia: [],
 }
 
