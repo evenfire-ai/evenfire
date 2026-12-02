@@ -569,7 +569,6 @@ describe('Slack inbound attachments (X7)', () => {
       threadTs: null,
       responseThreadTs: '1002',
       slackEventKind: 'event_callback',
-      rawData: { eventType: 'message' },
       providerTarget: PROVIDER_TARGET,
     })
 
@@ -621,7 +620,6 @@ describe('Slack inbound attachments (X7)', () => {
       threadTs: '2001',
       responseThreadTs: '2001',
       slackEventKind: 'event_callback',
-      rawData: { eventType: 'message' },
       providerTarget: PROVIDER_TARGET,
     })
     await reader.flushConversationQueues()

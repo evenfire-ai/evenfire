@@ -490,7 +490,6 @@ function textHandoff(
     providerEventId: eventId,
     providerMessageTs: ts,
     slackEventKind: 'event_callback',
-    rawData: { eventType: 'message' },
     providerTarget: PROVIDER_TARGET,
   }
 }
