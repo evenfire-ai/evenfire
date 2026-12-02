@@ -68,6 +68,7 @@ pre_gate_marker_cluster_fingerprint() {
     packages/workflow-runtime-core \
     packages/network-policy-core \
     packages/jwt-key-policy \
+    packages/desktop-app-links \
     workflow-recipes \
     packages/workflow-sdk \
     tests/e2e/fixtures/custom-workflow-coordinator \

@@ -350,6 +350,24 @@ else
 fi
 rm -rf "${jwt_input_dir}"
 
+# external-rest-api ships packages/desktop-app-links in its image, so an edit
+# to the package alone is a deployed-input change too.
+links_input_dir="$(mktemp -d)"
+mkdir -p "${links_input_dir}/external-rest-api/src" "${links_input_dir}/packages/desktop-app-links"
+printf 'export const imageInput = 1\n' >"${links_input_dir}/external-rest-api/src/index.ts"
+printf 'module.exports = { revision: 1 }\n' >"${links_input_dir}/packages/desktop-app-links/index.cjs"
+links_input_fp() { (source "$MARKER_SCRIPT" && pre_gate_marker_cluster_fingerprint "${links_input_dir}"); }
+links_input_before="$(links_input_fp)"
+printf 'module.exports = { revision: 2 }\n' >"${links_input_dir}/packages/desktop-app-links/index.cjs"
+links_input_after="$(links_input_fp)"
+if [[ "$links_input_before" =~ ^[0-9a-f]{40}$ && "$links_input_after" =~ ^[0-9a-f]{40}$ &&
+      "$links_input_before" != "$links_input_after" ]]; then
+  pass "package-only desktop-app-links changes invalidate the deployed-source fingerprint"
+else
+  fail "deployed-source fingerprint ignores package-only desktop-app-links changes"
+fi
+rm -rf "${links_input_dir}"
+
 control_api_migration_line="$(grep -nF 'run-control-api-db-migration.sh' "$SCRIPT" | head -n 1 | cut -d: -f1)"
 runtime_roles_line="$(grep -nF 'provision-control-api-runtime-roles.sh' "$SCRIPT" | head -n 1 | cut -d: -f1)"
 control_api_probe_restore_line="$(grep -nF '    restore_control_api' "$SCRIPT" | tail -n 1 | cut -d: -f1)"
