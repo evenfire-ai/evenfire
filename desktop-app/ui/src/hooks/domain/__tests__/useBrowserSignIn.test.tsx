@@ -360,7 +360,7 @@ describe('useBrowserSignIn: start, cancel and start refusals (D5)', () => {
   })
 
   it.each(['desktop_setup_required', '500 Internal Server Error: upstream 404'])(
-    'shows the generic failure when start is refused %s',
+    'shows the generic failure and logs its class when start is refused %s',
     async message => {
       const main = createMain()
       main.auth.startBrowserSignIn.mockRejectedValueOnce(
@@ -368,12 +368,17 @@ describe('useBrowserSignIn: start, cancel and start refusals (D5)', () => {
       )
       const mounted = mount()
       await settle()
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
 
       await act(() => mounted.hook.result.current.start())
 
       expect(mounted.setStatus.mock.calls).toEqual([[GENERIC_FAILURE, 'error']])
       expect(mounted.refreshLoginMethods).not.toHaveBeenCalled()
       expect(mounted.onSessionNeedsLoad).not.toHaveBeenCalled()
+      // R5-C2 (CLAUDE.md §6): the refusal is logged, by its class only (D18).
+      expect(warn.mock.calls).toEqual([
+        ['[useBrowserSignIn] Browser sign-in could not start', 'Error'],
+      ])
     }
   )
 

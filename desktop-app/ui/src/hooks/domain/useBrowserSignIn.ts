@@ -168,6 +168,8 @@ export function useBrowserSignIn({
       }
       // The snapshot carries these: the attempt redeems, or main ended it `failed` (A3-66).
       if (code === 'browser_sign_in_finishing' || code === 'browser_open_failed') return
+      // Any other refusal, such as a sign-in page URL main could not build: the class only (D18).
+      console.warn('[useBrowserSignIn] Browser sign-in could not start', errorClass(error))
       setStatus(BROWSER_SIGN_IN_OUTCOME_COPY.failed, 'error')
     },
     [onSessionNeedsLoad, refreshLoginMethods, setStatus]
