@@ -98,9 +98,9 @@ for the other routes.
   changes it.
 - **Approvals.** The approval gate is on by default. Set the policy with
   `CLERUM_APPROVAL_CONFIG` (the JSON form of `Host.spec.approval`). Without
-  it, the approval resolver allows no approver, and `CLERUM_APPROVAL_TIMEOUT`
-  defaults to `0` (never time out), so a tool that needs approval waits
-  forever. For local iteration, either set `CLERUM_APPROVAL_CONFIG` or turn
+  it, the approval resolver allows no approver, so a tool that needs approval
+  waits until the approval expires: 7 days by default
+  (`CLERUM_PENDING_APPROVAL_TTL_HOURS`). For local iteration, either set `CLERUM_APPROVAL_CONFIG` or turn
   the gate off with `CLERUM_ENABLE_APPROVAL=false`. With the gate off, shell
   commands run without review; never do this on a reachable port. Decisions go to
   `POST /v1/runtime/approvals/approve` and `POST /v1/runtime/approvals/deny`,
