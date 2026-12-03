@@ -58,12 +58,13 @@ function isTimeout(err: unknown): boolean {
 /**
  * One `auth.test` call for a bot token, aborted after 3000 ms. No retry and no
  * cache: the caller decides on every request. `providerError` is Slack's
- * `error` for `ok: false`, `http_<status>` for a non-2xx answer, or `timeout`.
- * A network failure other than the timeout is thrown to the caller.
+ * `error` for `ok: false`, `http_<status>` for a non-2xx answer or for a 2xx
+ * answer whose body is not a JSON object, or `timeout`. A network failure
+ * other than the timeout is thrown to the caller.
  */
 export async function slackAuthTest(botToken: string): Promise<SlackAuthTestResult> {
   let status: number
-  let body: { ok?: unknown; error?: unknown; user_id?: unknown; team_id?: unknown }
+  let parsed: unknown
   try {
     const response = await fetch(
       `${config.workflowApprovalSlackApiRoot.replace(/\/+$/, '')}/auth.test`,
@@ -78,11 +79,22 @@ export async function slackAuthTest(botToken: string): Promise<SlackAuthTestResu
       await response.body?.cancel()
       return { ok: false, providerError: `http_${status}` }
     }
-    body = (await response.json()) as typeof body
+    try {
+      parsed = await response.json()
+    } catch (err) {
+      // A 2xx body that is not JSON (a proxy's HTML page, for example) is a
+      // provider answer without Slack's verdict, like a non-2xx answer. Every
+      // other error, a timeout while the body is read included, goes on to
+      // the outer catch.
+      if (err instanceof SyntaxError) return { ok: false, providerError: `http_${status}` }
+      throw err
+    }
   } catch (err) {
     if (isTimeout(err)) return { ok: false, providerError: 'timeout' }
     throw err
   }
+  const body = recordValue(parsed)
+  if (!body) return { ok: false, providerError: `http_${status}` }
   if (body.ok !== true) {
     return { ok: false, providerError: nonEmptyString(body.error) ?? `http_${status}` }
   }

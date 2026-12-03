@@ -1,5 +1,8 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { ApiException } from '@kubernetes/client-node'
+import { once } from 'node:events'
+import { createServer } from 'node:http'
+import type { AddressInfo } from 'node:net'
 import { config } from '../../src/config.js'
 import { safeErrorLogMessage } from '../../src/http/errorHandler.js'
 import type { K8sGateway } from '../../src/k8s.js'
@@ -123,6 +126,37 @@ function expectNoToken(tokens: string[]) {
   for (const token of tokens) expect(logged).not.toContain(token)
 }
 
+/**
+ * Points the Slack API root at a listener that answers every request with a
+ * 200 and the given raw body, for bodies the JSON fake cannot produce. The
+ * listener's URL is built from the port it was given; the root is restored
+ * afterwards.
+ */
+async function withRawSlackAnswer(
+  contentType: string,
+  body: string,
+  run: (requestPaths: string[]) => Promise<void>
+): Promise<void> {
+  const requestPaths: string[] = []
+  const server = createServer((req, res) => {
+    requestPaths.push(req.url ?? '')
+    req.resume()
+    res.writeHead(200, { 'content-type': contentType }).end(body)
+  })
+  server.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  const { port } = server.address() as AddressInfo
+  const previous = config.workflowApprovalSlackApiRoot
+  config.workflowApprovalSlackApiRoot = `http://127.0.0.1:${port}/api`
+  try {
+    await run(requestPaths)
+  } finally {
+    config.workflowApprovalSlackApiRoot = previous
+    server.closeAllConnections()
+    await new Promise<void>(resolve => server.close(() => resolve()))
+  }
+}
+
 describe('startup report of the shared-workspace mention rule', () => {
   it('no flag-false channel: no auth.test and one info line', async () => {
     const { gateway, tokens } = cluster([
@@ -206,6 +240,44 @@ describe('startup report of the shared-workspace mention rule', () => {
     ])
     expectNoToken(tokens)
   })
+
+  it.each([
+    ['an HTML page', 'text/html', '<html><body>Bad gateway</body></html>'],
+    ['JSON null', 'application/json', 'null'],
+  ])(
+    'a non-JSON 2xx auth.test body (%s) is a failed auth.test with http_200',
+    async (_label, contentType, body) => {
+      const c = fakeSlackChannelCluster()
+      const token = fixtureBotToken('a')
+      c.addSlackSecret('a-credentials', token)
+      c.addChannel('a', slackSpec({ flag: false, secret: 'a-credentials' }))
+
+      await withRawSlackAnswer(contentType, body, async requestPaths => {
+        await runSlackSharedWorkspaceStartupCheck(c.gateway as unknown as K8sGateway)
+
+        // Witness: the channel's auth.test was called once.
+        expect(requestPaths).toEqual(['/api/auth.test'])
+      })
+
+      expect(errorEvents()).toEqual([
+        {
+          event: 'slack_shared_workspace_startup_auth_test_failed',
+          channel: 'channels/a',
+          providerError: 'http_200',
+        },
+      ])
+      expect(infoEvents()).toEqual([
+        {
+          event: 'slack_shared_workspace_startup_check',
+          slackChannels: 1,
+          unreadableChannels: 1,
+          violatingChannels: 0,
+          workspaceMismatches: 0,
+        },
+      ])
+      expectNoToken([token])
+    }
+  )
 
   it('a failed peer list: one error and no info line', async () => {
     const { gateway } = cluster([{ name: 'a', flag: false, workspace: T1 }])
