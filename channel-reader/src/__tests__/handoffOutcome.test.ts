@@ -57,6 +57,8 @@ class FakeMcpHost {
   workflowResult: () => Promise<Response> = async () =>
     json(200, { success: true, response: 'Workflow result fixture' })
   confirm: () => Promise<Response> = async () => json(200, { ok: true })
+  approve: () => Promise<Response> = async () => json(200, { success: true })
+  deny: () => Promise<Response> = async () => json(200, { success: true })
 
   readonly fetch = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
     const url = new URL(String(input))
@@ -74,6 +76,10 @@ class FakeMcpHost {
         return this.workflowResult()
       case '/v1/runtime/workflow-approval-mediums/link-sessions/confirm':
         return this.confirm()
+      case '/v1/runtime/approvals/approve':
+        return this.approve()
+      case '/v1/runtime/approvals/deny':
+        return this.deny()
     }
     throw new Error(`unexpected mcp-host request ${url.pathname}`)
   })
@@ -88,6 +94,14 @@ class FakeMcpHost {
 
   get createCount(): number {
     return this.count('/v1/runtime/messages')
+  }
+
+  get approveCount(): number {
+    return this.count('/v1/runtime/approvals/approve')
+  }
+
+  get denyCount(): number {
+    return this.count('/v1/runtime/approvals/deny')
   }
 }
 
@@ -961,5 +975,219 @@ describe('Slack hand-offs that report their own failures', () => {
       [`enrollment:channels/slack-a:${eventId}`, expect.objectContaining({ state: 'done' })],
       [`enrollment:channels/slack-b:${eventId}`, expect.objectContaining({ state: 'done' })],
     ])
+  })
+})
+
+describe('Slack tool-approval clicks', () => {
+  const CLICK_TOKEN = 'clickfixturetok1'
+  const APPROVED = 'Approved. Processing...'
+  const TOOL_APPROVAL_UNCONFIRMED =
+    'I could not confirm whether your choice was applied. If this task continues or ' +
+    'finishes here, it was applied. If it is still waiting for approval, choose again.'
+  const unreachable = async (): Promise<Response> => {
+    throw new TypeError('fetch failed', {
+      cause: Object.assign(new Error('connect ECONNREFUSED'), { code: 'ECONNREFUSED' }),
+    })
+  }
+
+  async function flush(): Promise<void> {
+    for (let i = 0; i < 5; i += 1) await new Promise(resolve => setImmediate(resolve))
+  }
+
+  type ReaderInternals = {
+    pendingApprovals: Map<string, Record<string, unknown>>
+    slackMessageFromHandoff: (handoff: SlackMessageHandoff) => Message | null
+    pendingApprovalKey: (msg: Message) => string
+  }
+
+  /**
+   * Stores the pending approval a tool prompt in this conversation leaves
+   * behind, under the key the reader itself derives for it.
+   */
+  function storePendingApproval(
+    reader: ChannelReader,
+    overrides: Record<string, unknown> = {}
+  ): void {
+    const internals = reader as unknown as ReaderInternals
+    const original = internals.slackMessageFromHandoff(slackHandoff('ev-prompt', 'run the tool'))
+    if (!original) throw new Error('fixture prompt is not a valid Slack hand-off')
+    internals.pendingApprovals.set(internals.pendingApprovalKey(original), {
+      taskId: 'task-fixture',
+      requestId: 'request-fixture',
+      userId: 'U0FIXTUREUSER',
+      channelType: 'slack',
+      channelId: original.channelId,
+      originalMessage: original,
+      createdAt: new Date(),
+      actionToken: CLICK_TOKEN,
+      ...overrides,
+    })
+  }
+
+  function pendingCount(reader: ChannelReader): number {
+    return (reader as unknown as ReaderInternals).pendingApprovals.size
+  }
+
+  it('a tool-approval click is answered once authorized', async () => {
+    quietLogs()
+    const { host, sent, reader } = harness()
+    storePendingApproval(reader)
+    const approval = deferred<Response>()
+    host.approve = () => approval.promise
+    const click = slackHandoff('ev-click', `tool:a:${CLICK_TOKEN}`)
+
+    // R108, L-104: the hand-off answers while the approve call is still pending.
+    await expect(reader.handleSlackHandoff(click)).resolves.toEqual({ ok: true })
+    expect(host.authorizeCount).toBe(1)
+    expect(host.approveCount).toBe(1)
+    expect(sent).toHaveLength(0)
+
+    // R111, R116: the same event again is ignored and starts no second approve.
+    await expect(reader.handleSlackHandoff(click)).resolves.toEqual({ ok: true })
+    expect(host.authorizeCount).toBe(1)
+    expect(host.approveCount).toBe(1)
+
+    approval.resolve(json(200, { success: true }))
+    await flush()
+    expect(host.approveCount).toBe(1)
+    expect(sent.map(reply => reply.content)).toEqual([APPROVED])
+
+    // R114: a status update that throws after the approve is logged by the
+    // detached step, and nothing is sent.
+    const failing = harness()
+    const error = vi.mocked(console.error)
+    error.mockClear()
+    const updateStatusAfterDecision = vi.fn(async (_content: string) => {
+      throw new Error('chat.update failed')
+    })
+    storePendingApproval(failing.reader, { updateStatusAfterDecision })
+    await expect(
+      failing.reader.handleSlackHandoff(slackHandoff('ev-click-update', `tool:a:${CLICK_TOKEN}`))
+    ).resolves.toEqual({ ok: true })
+    await flush()
+    // Liveness witness: the approve ran and the status update was attempted.
+    expect(failing.host.approveCount).toBe(1)
+    expect(updateStatusAfterDecision).toHaveBeenCalledWith(APPROVED)
+    expect(errorLines(error, 'slack_tool_approval_click_failed')).toHaveLength(1)
+    expect(failing.sent).toHaveLength(0)
+  })
+
+  it('a tool-approval click with an undecided authorization answers transient', async () => {
+    quietLogs()
+    const { host, sent, reader, entries } = harness()
+    storePendingApproval(reader)
+    host.authorize = async () => json(503, { authorized: false })
+
+    // R109: r3 R31 kept.
+    await expect(
+      reader.handleSlackHandoff(slackHandoff('ev-click-503', `tool:a:${CLICK_TOKEN}`))
+    ).resolves.toEqual({ ok: false, status: 503, error: 'transient' })
+    // Liveness witness: the click reached authorize once.
+    expect(host.authorizeCount).toBe(1)
+    expect(host.approveCount).toBe(0)
+    expect(entries.has(entryKey('ev-click-503'))).toBe(false)
+    expect(sent).toHaveLength(0)
+  })
+
+  it('other callers await tool approvals and keep their failure text', async () => {
+    quietLogs()
+    const clickMessage = (reader: ChannelReader, eventId: string): Message => {
+      const message = (reader as unknown as ReaderInternals).slackMessageFromHandoff(
+        slackHandoff(eventId, `tool:a:${CLICK_TOKEN}`)
+      )
+      if (!message) throw new Error('fixture click is not a valid Slack hand-off')
+      return message
+    }
+
+    // R121: the poll and Teams callers pass 'await'; the attempt ends only
+    // after the approve call answers.
+    const awaited = harness()
+    storePendingApproval(awaited.reader)
+    const approval = deferred<Response>()
+    awaited.host.approve = () => approval.promise
+    let settled = false
+    const outcome = awaited.reader
+      .handleMessages([clickMessage(awaited.reader, 'ev-await')], 'await')
+      .then(value => {
+        settled = true
+        return value
+      })
+    await flush()
+    // Liveness witness: the approve call started.
+    expect(awaited.host.approveCount).toBe(1)
+    expect(settled).toBe(false)
+    approval.resolve(json(200, { success: true }))
+    await expect(outcome).resolves.toEqual(['handled'])
+    expect(awaited.sent.map(reply => reply.content)).toEqual([APPROVED])
+
+    // R121: an approve call that throws keeps the failure text on 'await'.
+    const thrown = harness()
+    storePendingApproval(thrown.reader)
+    thrown.host.approve = unreachable
+    await expect(
+      thrown.reader.handleMessages([clickMessage(thrown.reader, 'ev-await-throw')], 'await')
+    ).resolves.toEqual(['handled'])
+    expect(thrown.host.approveCount).toBe(1)
+    expect(thrown.sent.map(reply => reply.content)).toEqual([
+      'Failed to send approval: fetch failed',
+    ])
+
+    // R122: a typed /approve keeps the failure text, on the Slack hand-off too.
+    const typed = harness()
+    storePendingApproval(typed.reader)
+    typed.host.approve = unreachable
+    await expect(
+      typed.reader.handleSlackHandoff(slackHandoff('ev-typed', '/approve'))
+    ).resolves.toEqual({ ok: true })
+    expect(typed.host.approveCount).toBe(1)
+    expect(typed.sent.map(reply => reply.content)).toEqual([
+      'Failed to send approval: fetch failed',
+    ])
+  })
+
+  it('a click whose approval call throws gets the neutral reply', async () => {
+    quietLogs()
+    const { host, sent, reader } = harness()
+    storePendingApproval(reader)
+    host.approve = unreachable
+
+    // R113, L-102: the neutral copy, and the pending approval is kept.
+    await expect(
+      reader.handleSlackHandoff(slackHandoff('ev-throw-1', `tool:a:${CLICK_TOKEN}`))
+    ).resolves.toEqual({ ok: true })
+    await flush()
+    expect(host.approveCount).toBe(1)
+    expect(sent.map(reply => reply.content)).toEqual([TOOL_APPROVAL_UNCONFIRMED])
+    expect(pendingCount(reader)).toBe(1)
+
+    // A second click of the same card reaches the approve call again.
+    host.approve = async () => json(200, { success: true })
+    await reader.handleSlackHandoff(slackHandoff('ev-throw-2', `tool:a:${CLICK_TOKEN}`))
+    await flush()
+    expect(host.approveCount).toBe(2)
+    expect(sent.map(reply => reply.content)).toEqual([TOOL_APPROVAL_UNCONFIRMED, APPROVED])
+    expect(pendingCount(reader)).toBe(0)
+
+    // R112: mcp-host answering success:false is a known failure.
+    const answered = harness()
+    storePendingApproval(answered.reader)
+    answered.host.approve = async () =>
+      json(500, { success: false, error: 'Approval request not found' })
+    await answered.reader.handleSlackHandoff(slackHandoff('ev-refused', `tool:a:${CLICK_TOKEN}`))
+    await flush()
+    expect(answered.host.approveCount).toBe(1)
+    expect(answered.sent.map(reply => reply.content)).toEqual([
+      'Failed to send approval: Approval request not found',
+    ])
+
+    // The deny button: a throw gets the same neutral copy.
+    const denied = harness()
+    storePendingApproval(denied.reader)
+    denied.host.deny = unreachable
+    await denied.reader.handleSlackHandoff(slackHandoff('ev-deny', `tool:d:${CLICK_TOKEN}`))
+    await flush()
+    expect(denied.host.denyCount).toBe(1)
+    expect(denied.sent.map(reply => reply.content)).toEqual([TOOL_APPROVAL_UNCONFIRMED])
+    expect(pendingCount(denied.reader)).toBe(1)
   })
 })

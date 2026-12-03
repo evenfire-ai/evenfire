@@ -40,8 +40,8 @@ function rpcClient(): NonNullable<ChannelReaderOptions['rpcClient']> {
     sendMessage: vi.fn(async () => completedResponse),
     getBaseUrl: vi.fn(() => 'http://mcp-host.test'),
     getTaskResult: vi.fn(async () => completedResponse),
-    sendApproval: vi.fn(async () => ({ success: true })),
-    sendDenial: vi.fn(async () => ({ success: true })),
+    sendApproval: vi.fn(async () => ({ success: true as const })),
+    sendDenial: vi.fn(async () => ({ success: true as const })),
     sendWorkflowApprovalDecision: vi.fn(async () => ({ success: true })),
     resolveWorkflowApproval: vi.fn(async () => null),
     fetchDeliveries: vi.fn(async () => []),
@@ -309,16 +309,28 @@ describe('pending tool approvals are scoped to the receiving CommunicationChanne
     })
 
     vi.mocked(rpc.sendMessage).mockResolvedValueOnce(waitingApproval('approval-a', 'task-a'))
-    await reader.handleMessages([telegramGroupMessage('telegram-a', '1001', '71', 'run the tool')])
+    await reader.handleMessages(
+      [telegramGroupMessage('telegram-a', '1001', '71', 'run the tool')],
+      'await'
+    )
     vi.mocked(rpc.sendMessage).mockResolvedValueOnce(waitingApproval('approval-b', 'task-b'))
-    await reader.handleMessages([telegramGroupMessage('telegram-b', '1002', '72', 'run the tool')])
+    await reader.handleMessages(
+      [telegramGroupMessage('telegram-b', '1002', '72', 'run the tool')],
+      'await'
+    )
     expect(rpc.sendMessage).toHaveBeenCalledTimes(2)
 
-    await reader.handleMessages([telegramGroupMessage('telegram-a', '1001', '73', '/approve')])
+    await reader.handleMessages(
+      [telegramGroupMessage('telegram-a', '1001', '73', '/approve')],
+      'await'
+    )
 
     expect(approvedRequestIds(rpc)).toEqual(['approval-a'])
 
-    await reader.handleMessages([telegramGroupMessage('telegram-b', '1002', '74', '/approve')])
+    await reader.handleMessages(
+      [telegramGroupMessage('telegram-b', '1002', '74', '/approve')],
+      'await'
+    )
 
     expect(approvedRequestIds(rpc)).toEqual(['approval-a', 'approval-b'])
   })
@@ -339,10 +351,10 @@ describe('pending tool approvals are scoped to the receiving CommunicationChanne
     vi.mocked(rpc.sendMessage).mockResolvedValueOnce(
       waitingApproval('approval-email', 'task-email')
     )
-    await reader.handleMessages([emailMessage('email-1', 'run the tool')])
+    await reader.handleMessages([emailMessage('email-1', 'run the tool')], 'await')
     expect(rpc.sendMessage).toHaveBeenCalledOnce()
 
-    await reader.handleMessages([emailMessage('email-2', '/approve')])
+    await reader.handleMessages([emailMessage('email-2', '/approve')], 'await')
 
     expect(approvedRequestIds(rpc)).toEqual(['approval-email'])
   })

@@ -113,6 +113,13 @@ type ProviderMessageAttemptOutcome = 'handled' | 'transient'
  * or `in_flight` when another attempt of the same event was still running.
  */
 export type ProviderMessageOutcome = ProviderMessageAttemptOutcome | 'in_flight'
+/** How handleMessages runs a tool-approval action value once it is authorized. */
+export type ToolApprovalActionMode = 'await' | 'detach'
+/**
+ * What handleApprovalCommand replies when the approve or deny call threw and
+ * its outcome is unknown: the neutral copy, or the failure text.
+ */
+type ToolApprovalUnknownOutcomeCopy = 'neutral' | 'failure'
 
 /** Stale approval entries are cleaned up after this interval. */
 const PENDING_APPROVAL_TTL_MS = 10 * 60 * 1000 // 10 minutes
@@ -135,6 +142,13 @@ const UNRESOLVED_NOTICE_COPY_TEAMS =
  * threw, or the answer is not one of the chain's refusals. The nonce may
  * already be consumed, so the reply states neither success nor failure.
  */
+/**
+ * Reply to a detached tool-approval click whose approve or deny call threw:
+ * mcp-host may have applied the choice, so the reply states neither.
+ */
+const TOOL_APPROVAL_UNCONFIRMED_COPY =
+  'I could not confirm whether your choice was applied. If this task continues or ' +
+  'finishes here, it was applied. If it is still waiting for approval, choose again.'
 const SLACK_ENROLLMENT_UNCONFIRMED_COPY =
   'I could not confirm whether this Slack account was linked. On the profile UI, open ' +
   'Social channels > Slack to check. If it is not linked there, request a new code and ' +
@@ -1227,7 +1241,9 @@ export class ChannelReader {
         )
         return { ok: true }
       }
-      const [outcome] = await this.handleMessages([message])
+      // A tool-approval click is answered once authorized; its approve or deny
+      // call runs detached and reports its own result to the user.
+      const [outcome] = await this.handleMessages([message], 'detach')
       switch (outcome) {
         case 'handled':
           return { ok: true }
@@ -1259,7 +1275,7 @@ export class ChannelReader {
       if (request.workflowRunId) {
         await this.deliverProviderWorkflowResult(message, request.workflowRunId)
       } else {
-        await this.handleMessages([message])
+        await this.handleMessages([message], 'await')
       }
       return { ok: true }
     }
@@ -1722,7 +1738,7 @@ export class ChannelReader {
 
     if (allMessages.length > 0) {
       console.log(`[Main] Received ${allMessages.length} message(s)`)
-      await this.handleMessages(allMessages)
+      await this.handleMessages(allMessages, 'await')
     }
 
     // Deliver any pending cron task results
@@ -1743,8 +1759,17 @@ export class ChannelReader {
    * Intercepts /approve and /deny commands when an approval is pending. On Slack,
    * outside a 1:1 DM, a text approval command that does not mention the receiving
    * bot gets a notice and decides nothing.
+   *
+   * `toolApprovalActions` says how a tool-approval action value (a button click)
+   * runs once authorized: `'await'` runs it inside the attempt and reports a
+   * failed approve or deny call as a failure; `'detach'` starts it, ends the
+   * attempt as handled, and reports a call that threw with
+   * TOOL_APPROVAL_UNCONFIRMED_COPY. Only the Slack hand-off detaches.
    */
-  async handleMessages(messages: Message[]): Promise<ProviderMessageOutcome[]> {
+  async handleMessages(
+    messages: Message[],
+    toolApprovalActions: ToolApprovalActionMode
+  ): Promise<ProviderMessageOutcome[]> {
     const outcomes: ProviderMessageOutcome[] = []
     for (const msg of messages) {
       console.log('\n' + '-'.repeat(50))
@@ -1785,7 +1810,7 @@ export class ChannelReader {
       // settles done and still propagates to the caller.
       let outcome: ProviderMessageAttemptOutcome = 'handled'
       try {
-        outcome = await this.handleMessageAttempt(msg)
+        outcome = await this.handleMessageAttempt(msg, toolApprovalActions)
       } finally {
         if (providerEventKey) this.settleProviderEvent(providerEventKey, outcome)
       }
@@ -1809,7 +1834,10 @@ export class ChannelReader {
   }
 
   /** Runs one message that owns its dedupe entry; resolves to the attempt's outcome. */
-  private async handleMessageAttempt(msg: Message): Promise<ProviderMessageAttemptOutcome> {
+  private async handleMessageAttempt(
+    msg: Message,
+    toolApprovalActions: ToolApprovalActionMode
+  ): Promise<ProviderMessageAttemptOutcome> {
     if (msg.providerIdentity && this.rpcClient.authorizeProviderMessage) {
       const authorization = await this.rpcClient.authorizeProviderMessage(msg.providerIdentity)
       if (!authorization.authorized && authorization.reason === 'error') {
@@ -1845,9 +1873,23 @@ export class ChannelReader {
       return 'handled'
     }
     if (toolApprovalAction) {
+      if (toolApprovalActions === 'detach') {
+        // The click is decided once authorized: the event is done and the
+        // command reports its own result, so a slow approve call cannot hold
+        // the hand-off past the reader's budget.
+        void this.handleApprovalCommand(
+          msg,
+          toolApprovalAction.command,
+          'neutral',
+          toolApprovalAction.actionToken,
+          toolApprovalAction.shellAction
+        ).catch(err => logCaughtError('error', 'slack_tool_approval_click_failed', err))
+        return 'handled'
+      }
       await this.handleApprovalCommand(
         msg,
         toolApprovalAction.command,
+        'failure',
         toolApprovalAction.actionToken,
         toolApprovalAction.shellAction
       )
@@ -1882,7 +1924,11 @@ export class ChannelReader {
       return 'handled'
     }
     if (isToolApprovalTextCommand) {
-      await this.handleApprovalCommand(msg, trimmed.replace(/^\\/, '/') as ToolApprovalDecision)
+      await this.handleApprovalCommand(
+        msg,
+        trimmed.replace(/^\\/, '/') as ToolApprovalDecision,
+        'failure'
+      )
       return 'handled'
     }
 
@@ -2883,6 +2929,7 @@ export class ChannelReader {
   private async handleApprovalCommand(
     msg: Message,
     command: ToolApprovalDecision,
+    unknownOutcomeCopy: ToolApprovalUnknownOutcomeCopy,
     actionToken?: string,
     shellAction?: ShellAction
   ): Promise<void> {
@@ -2921,6 +2968,9 @@ export class ChannelReader {
         this.pendingApprovals.delete(approvalKey)
         await pending.updateStatusAfterDecision?.('Denied. The tool will not be executed.')
         await this.sendReply(msg, 'Denied. The tool will not be executed.')
+      } else if (result.outcomeUnknown && unknownOutcomeCopy === 'neutral') {
+        // The pending approval stays stored, so the user can choose again.
+        await this.sendReply(msg, TOOL_APPROVAL_UNCONFIRMED_COPY)
       } else {
         await this.sendReply(msg, `Failed to send denial: ${result.error ?? 'unknown error'}`)
       }
@@ -2948,7 +2998,13 @@ export class ChannelReader {
           pending.channelId
         )
     if (!result.success) {
-      await this.sendReply(msg, `Failed to send approval: ${result.error ?? 'unknown error'}`)
+      // The pending approval stays stored, so the user can choose again.
+      await this.sendReply(
+        msg,
+        result.outcomeUnknown && unknownOutcomeCopy === 'neutral'
+          ? TOOL_APPROVAL_UNCONFIRMED_COPY
+          : `Failed to send approval: ${result.error ?? 'unknown error'}`
+      )
       return
     }
 

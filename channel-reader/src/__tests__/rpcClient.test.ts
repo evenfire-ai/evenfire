@@ -306,3 +306,54 @@ describe('RPCClient Slack link-session confirm', () => {
     }
   })
 })
+
+describe('RPCClient tool approval decisions', () => {
+  const fetchMock = vi.fn<typeof fetch>()
+
+  afterEach(() => {
+    vi.unstubAllGlobals()
+    fetchMock.mockReset()
+  })
+
+  it('approve and deny report an unknown outcome only when the call throws', async () => {
+    vi.spyOn(console, 'log').mockImplementation(() => undefined)
+    vi.spyOn(console, 'error').mockImplementation(() => undefined)
+    vi.stubGlobal('fetch', fetchMock)
+    const client = new RPCClient('http://mcp-host.test')
+    const decide = [
+      () => client.sendApproval('U0FIXTUREUSER', 'request-fixture', false, 'slack', 'C0FIXTURE'),
+      () => client.sendDenial('U0FIXTUREUSER', 'request-fixture', 'slack', 'C0FIXTURE'),
+    ]
+    let calls = 0
+    for (const send of decide) {
+      // The request threw: mcp-host may have applied the decision.
+      fetchMock.mockRejectedValueOnce(new TypeError('fetch failed'))
+      await expect(send()).resolves.toEqual({
+        success: false,
+        error: 'fetch failed',
+        outcomeUnknown: true,
+      })
+      // mcp-host answered: the decision was not applied.
+      fetchMock.mockResolvedValueOnce(
+        new Response(JSON.stringify({ success: false, error: 'Approval request not found' }), {
+          status: 500,
+        })
+      )
+      await expect(send()).resolves.toEqual({
+        success: false,
+        error: 'Approval request not found',
+        outcomeUnknown: false,
+      })
+      fetchMock.mockResolvedValueOnce(
+        new Response(JSON.stringify({ success: true }), { status: 200 })
+      )
+      await expect(send()).resolves.toEqual({ success: true })
+      calls += 3
+      expect(fetchMock).toHaveBeenCalledTimes(calls)
+    }
+    expect(fetchMock.mock.calls.map(call => new URL(String(call[0])).pathname)).toEqual([
+      ...Array(3).fill('/v1/runtime/approvals/approve'),
+      ...Array(3).fill('/v1/runtime/approvals/deny'),
+    ])
+  })
+})

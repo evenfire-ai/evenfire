@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from 'vitest'
 import fc from 'fast-check'
 import { SlackAdapter } from '../channels/slack'
 import type { SlackEnrollmentHandoff, SlackMessageHandoff } from '../handoffServer'
-import { ChannelReader, type ChannelReaderOptions } from '../main'
+import { ChannelReader, type ChannelReaderOptions, type ToolApprovalActionMode } from '../main'
 import { type MessageResponse, RPCClient } from '../rpcClient'
 import type { ChannelAdapter, Message, ProviderIdentity } from '../types'
 
@@ -81,8 +81,8 @@ class Real {
       }),
       getBaseUrl: vi.fn(() => 'http://mcp-host.test'),
       getTaskResult: vi.fn(async () => completedResponse),
-      sendApproval: vi.fn(async () => ({ success: true })),
-      sendDenial: vi.fn(async () => ({ success: true })),
+      sendApproval: vi.fn(async () => ({ success: true as const })),
+      sendDenial: vi.fn(async () => ({ success: true as const })),
       sendWorkflowApprovalDecision: vi.fn(async () => ({ success: true })),
       resolveWorkflowApproval: vi.fn(async () => null),
       fetchDeliveries: vi.fn(async () => []),
@@ -967,6 +967,16 @@ const R1_TTL_MS = 10 * 60 * 1000
 const R1_START_MS = Date.parse('2026-12-03T10:00:00.000Z')
 const R1_MESSAGE_EVENT_IDS = ['r1', 'r2'] as const
 type R1MessageEventId = (typeof R1_MESSAGE_EVENT_IDS)[number]
+/** Tool-approval clicks (X105): their own event ids, one approval card each. */
+const R1_CLICK_EVENT_IDS = ['k1', 'k2'] as const
+type R1ClickEventId = (typeof R1_CLICK_EVENT_IDS)[number]
+const R1_APPROVED_REPLY = 'Approved. Processing...'
+/** A 16-character action token, the only shape the reader parses as a click. */
+function r1ClickToken(eventId: string): string {
+  return `clicktoken000-${eventId}`
+}
+const R1_NO_PENDING_REPLY =
+  'No pending approval found. Send a message first that triggers a tool requiring approval.'
 /**
  * Authorize answers by HTTP status: 200 authorizes, 403 is a definitive
  * refusal (R151), 503 is retryable (R150).
@@ -981,6 +991,8 @@ type R1KeyState = { kind: 'running'; seq: number } | { kind: 'done'; at: number 
 type R1Attempt = {
   seq: number
   key: string
+  kind: 'message' | 'click'
+  eventId: string
   role: 'owner' | 'refused' | 'skipped'
   status: R1AuthorizeStatus
   answer?: unknown
@@ -1053,6 +1065,18 @@ class R1Real {
   keyedConfirms = 0
   unkeyedConfirms = 0
   confirmsAfterAgedMark = 0
+  /**
+   * Approve calls are answered outside the scheduler: they stay held until
+   * every hand-off has answered, so a hand-off that waits on one is caught
+   * (L-104).
+   */
+  readonly heldApprovals: Array<{ eventId: string; release: () => void }> = []
+  /** Approve calls per click event id (R116). */
+  readonly approveCalls = new Map<string, number>()
+  releasedApprovals = 0
+  approvedReplies = 0
+  noPendingReplies = 0
+  clicksAnsweredWhileApproveHeld = 0
 
   constructor(
     readonly scheduler: fc.Scheduler,
@@ -1070,7 +1094,11 @@ class R1Real {
       disconnect: vi.fn(async () => undefined),
       fetchMessages: vi.fn(async () => []),
       // A falsy status message id ends the progress flow after its create.
-      sendMessage: vi.fn(async () => ''),
+      sendMessage: vi.fn(async (_channelId: string, content: string) => {
+        if (content === R1_APPROVED_REPLY) this.approvedReplies += 1
+        if (content === R1_NO_PENDING_REPLY) this.noPendingReplies += 1
+        return ''
+      }),
       editMessage: vi.fn(async () => undefined),
       getConversationMetadata: vi.fn(() => {
         this.metadataReads += 1
@@ -1085,7 +1113,7 @@ class R1Real {
     const internals = this.reader as unknown as {
       processedProviderEvents: Map<string, Entry>
       settleProviderEvent: (key: string, outcome: string) => void
-      handleMessageAttempt: (msg: Message) => Promise<string>
+      handleMessageAttempt: (msg: Message, mode: ToolApprovalActionMode) => Promise<string>
     }
     this.entries = internals.processedProviderEvents
     const settle = internals.settleProviderEvent.bind(this.reader)
@@ -1107,7 +1135,7 @@ class R1Real {
       return settle(key, outcome)
     }
     const attempt = internals.handleMessageAttempt.bind(this.reader)
-    internals.handleMessageAttempt = async msg => {
+    internals.handleMessageAttempt = async (msg, mode) => {
       const key = r1MessageKey(String(msg.providerIdentity?.providerEventId).split(':').at(-1)!)
       const count = (this.running.get(key) ?? 0) + 1
       this.running.set(key, count)
@@ -1115,7 +1143,7 @@ class R1Real {
       // S-101: at most one attempt per mark key runs at any instant.
       if (count > 1) this.violations.push(`${count} attempts of ${key} ran at once`)
       try {
-        return await attempt(msg)
+        return await attempt(msg, mode)
       } finally {
         this.running.set(key, (this.running.get(key) ?? 1) - 1)
       }
@@ -1153,7 +1181,25 @@ class R1Real {
       this.confirmStarted(String(body.nonce).replace('fixture-nonce-', ''))
       return this.schedule(`confirm ${body.nonce}`, () => jsonResponse(200, { ok: true }))
     }
+    if (url.pathname === '/v1/runtime/approvals/approve') {
+      const eventId = String(body.requestId).replace('req-', '')
+      this.approveCalls.set(eventId, (this.approveCalls.get(eventId) ?? 0) + 1)
+      return new Promise<Response>(resolve => {
+        this.heldApprovals.push({
+          eventId,
+          release: () => resolve(jsonResponse(200, { success: true })),
+        })
+      })
+    }
     throw new Error(`unexpected mcp-host request ${url.pathname}`)
+  }
+
+  /** Answers every held approve call; returns whether there was one. */
+  releaseHeldApprovals(): boolean {
+    const held = this.heldApprovals.splice(0)
+    for (const approval of held) approval.release()
+    this.releasedApprovals += held.length
+    return held.length > 0
   }
 
   /** K-101 and S-104 at the instant a confirm call reaches mcp-host. */
@@ -1216,13 +1262,17 @@ class R1Real {
     )
   }
 
-  deliverMessage(eventId: R1MessageEventId, status: R1AuthorizeStatus): void {
+  deliverMessage(
+    eventId: R1MessageEventId | R1ClickEventId,
+    status: R1AuthorizeStatus,
+    kind: R1Attempt['kind']
+  ): void {
     const seq = this.model.attempts.length
     const key = r1MessageKey(eventId)
     const state = this.model.keys.get(key)
     const role: R1Attempt['role'] =
       state === undefined ? 'owner' : state.kind === 'running' ? 'refused' : 'skipped'
-    const attempt: R1Attempt = { seq, key, role, status, done: false }
+    const attempt: R1Attempt = { seq, key, kind, eventId, role, status, done: false }
     this.model.attempts.push(attempt)
     this.attemptsBySeq.set(seq, attempt)
     if (role === 'owner') {
@@ -1230,23 +1280,27 @@ class R1Real {
       this.model.keys.set(key, { kind: 'running', seq })
     }
 
-    this.pending += 1
-    const answer = this.reader.handleSlackHandoff({
+    const handoff: SlackMessageHandoff = {
       kind: 'slack.message',
-      content: 'hello bot',
+      content: kind === 'click' ? `tool:a:${r1ClickToken(eventId)}` : 'hello bot',
       providerUserId: 'U0FIXTUREUSER',
       providerWorkspaceId: 'T0FIXTURE',
       providerChannelId: 'C0FIXTURE',
       providerEventId: `slack:T0FIXTURE:C0FIXTURE:${eventId}`,
       providerMessageTs: messageTs(seq),
-      responseThreadTs: null,
+      // One card per click event id, each in its own thread.
+      responseThreadTs: kind === 'click' ? `thread-${eventId}` : null,
       providerTarget: {
         hostRef: 'test-host',
         communicationChannelNamespace: 'channels',
         communicationChannelName: R1_TARGET,
       },
       mentionedTargetBot: true,
-    })
+    }
+    if (kind === 'click') this.storeClickApproval(handoff, eventId)
+
+    this.pending += 1
+    const answer = this.reader.handleSlackHandoff(handoff)
     if (role === 'owner') {
       const entry = this.entries.get(key)
       if (entry?.state !== 'in_flight')
@@ -1254,6 +1308,30 @@ class R1Real {
       else this.ownerEntry.set(seq, entry)
     }
     this.track(attempt, answer)
+  }
+
+  /**
+   * The pending approval a tool prompt in the click's thread leaves behind,
+   * stored (or refreshed) under the key the reader itself derives for it.
+   */
+  private storeClickApproval(handoff: SlackMessageHandoff, eventId: string): void {
+    const internals = this.reader as unknown as {
+      pendingApprovals: Map<string, Record<string, unknown>>
+      slackMessageFromHandoff: (handoff: SlackMessageHandoff) => Message | null
+      pendingApprovalKey: (msg: Message) => string
+    }
+    const original = internals.slackMessageFromHandoff(handoff)
+    if (!original) throw new Error('click fixture is not a valid Slack hand-off')
+    internals.pendingApprovals.set(internals.pendingApprovalKey(original), {
+      taskId: `task-${eventId}`,
+      requestId: `req-${eventId}`,
+      userId: 'U0FIXTUREUSER',
+      channelType: 'slack',
+      channelId: original.channelId,
+      originalMessage: original,
+      createdAt: new Date(this.clock),
+      actionToken: r1ClickToken(eventId),
+    })
   }
 
   sweep(stepMs: number): void {
@@ -1282,6 +1360,16 @@ class R1Real {
     this.inFlight.push(
       answer.then(
         value => {
+          // L-104 witness: the authorized click answered while its own approve
+          // call was still unanswered.
+          if (
+            attempt.kind === 'click' &&
+            attempt.role === 'owner' &&
+            attempt.status === 200 &&
+            this.heldApprovals.some(held => held.eventId === attempt.eventId)
+          ) {
+            this.clicksAnsweredWhileApproveHeld += 1
+          }
           attempt.answer = value
           attempt.done = true
           this.pending -= 1
@@ -1306,9 +1394,26 @@ async function drainR1(real: R1Real): Promise<void> {
     }
     await new Promise(resolve => setImmediate(resolve))
     if (real.scheduler.count() > 0) continue
-    if (real.pending === 0) break
+    if (real.pending === 0) {
+      // Every hand-off answered: only now are the held approve calls answered.
+      if (real.releaseHeldApprovals()) {
+        idle = 0
+        continue
+      }
+      if (real.approvedReplies === real.releasedApprovals) break
+    } else if (idle > 20 && real.heldApprovals.length > 0) {
+      // L-104: a hand-off is still waiting while only approve calls are held.
+      real.violations.push(`${real.pending} hand-off(s) waited on a held approve call`)
+      real.releaseHeldApprovals()
+      idle = 0
+      continue
+    }
     idle += 1
-    if (idle > 100) throw new Error(`${real.pending} hand-off(s) never answered`)
+    if (idle > 100) {
+      throw new Error(
+        `${real.pending} hand-off(s) never answered; ${real.releasedApprovals - real.approvedReplies} approval(s) never acknowledged`
+      )
+    }
   }
   await Promise.all(real.inFlight)
 }
@@ -1339,6 +1444,32 @@ function r1ViolationsAtRest(model: R1Model, real: R1Real): string[] {
   if (JSON.stringify([...settleOutcomes].sort()) !== JSON.stringify([...ownerOutcomes].sort())) {
     violations.push(
       `settles ${JSON.stringify(settleOutcomes)} for owners ${JSON.stringify(ownerOutcomes)}`
+    )
+  }
+  // R116: an authorized click owner reaches the approve call once, or finds its
+  // card already gone (aged out by a sweep, or consumed by an earlier owner of
+  // the same event); refused and skipped clicks never reach it.
+  for (const eventId of R1_CLICK_EVENT_IDS) {
+    const owners = model.attempts.filter(
+      a => a.kind === 'click' && a.eventId === eventId && a.role === 'owner' && a.status === 200
+    ).length
+    const calls = real.approveCalls.get(eventId) ?? 0
+    if (calls > owners) {
+      violations.push(`click ${eventId}: ${calls} approve calls for ${owners} authorized owner(s)`)
+    }
+  }
+  const authorizedClickOwners = model.attempts.filter(
+    a => a.kind === 'click' && a.role === 'owner' && a.status === 200
+  ).length
+  const approveCalls = [...real.approveCalls.values()].reduce((sum, n) => sum + n, 0)
+  if (approveCalls + real.noPendingReplies !== authorizedClickOwners) {
+    violations.push(
+      `${authorizedClickOwners} authorized click owner(s), ${approveCalls} approve call(s), ${real.noPendingReplies} no-pending reply(ies)`
+    )
+  }
+  if (real.approvedReplies !== approveCalls) {
+    violations.push(
+      `${approveCalls} approve call(s) but ${real.approvedReplies} acknowledgement(s)`
     )
   }
   // Every enrollment hand-off has an adapter and is answered ok.
@@ -1385,10 +1516,26 @@ class R1DeliverMessageCommand implements fc.AsyncCommand<R1Model, R1Real> {
     return true
   }
   async run(_model: R1Model, real: R1Real): Promise<void> {
-    real.deliverMessage(this.eventId, this.status)
+    real.deliverMessage(this.eventId, this.status, 'message')
   }
   toString(): string {
     return `Message(${this.eventId},${this.status})`
+  }
+}
+
+class R1ClickCommand implements fc.AsyncCommand<R1Model, R1Real> {
+  constructor(
+    private readonly eventId: R1ClickEventId,
+    private readonly status: R1AuthorizeStatus
+  ) {}
+  check(): boolean {
+    return true
+  }
+  async run(_model: R1Model, real: R1Real): Promise<void> {
+    real.deliverMessage(this.eventId, this.status, 'click')
+  }
+  toString(): string {
+    return `Click(${this.eventId},${this.status})`
   }
 }
 
@@ -1464,6 +1611,8 @@ describe('channel-reader round-1 mechanism model (S110)', () => {
       enrollmentsRefusedAtAccept: 0,
       enrollmentsEndedBeforeConfirm: 0,
       confirmsAfterAnAgedMark: 0,
+      approveCalls: 0,
+      clicksAnsweredWhileApproveHeld: 0,
     }
     try {
       await fc.assert(
@@ -1479,6 +1628,15 @@ describe('channel-reader round-1 mechanism model (S110)', () => {
                 .map(
                   ([eventId, status]) =>
                     new R1DeliverMessageCommand(eventId, status) as fc.AsyncCommand<R1Model, R1Real>
+                ),
+              fc
+                .tuple(
+                  fc.constantFrom(...R1_CLICK_EVENT_IDS),
+                  fc.constantFrom(...R1_AUTHORIZE_STATUSES)
+                )
+                .map(
+                  ([eventId, status]) =>
+                    new R1ClickCommand(eventId, status) as fc.AsyncCommand<R1Model, R1Real>
                 ),
               fc
                 .constantFrom(...R1_ENROLLMENT_EVENT_IDS)
@@ -1523,6 +1681,8 @@ describe('channel-reader round-1 mechanism model (S110)', () => {
             coverage.enrollmentsEndedBeforeConfirm +=
               keyed.length - refusedAtAccept - real.keyedConfirms
             coverage.confirmsAfterAnAgedMark += real.confirmsAfterAgedMark
+            coverage.approveCalls += [...real.approveCalls.values()].reduce((a, b) => a + b, 0)
+            coverage.clicksAnsweredWhileApproveHeld += real.clicksAnsweredWhileApproveHeld
           }
         ),
         { numRuns: 200 }

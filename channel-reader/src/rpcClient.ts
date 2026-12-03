@@ -149,6 +149,28 @@ export type SlackLinkSessionConfirmResponse =
     }
 
 /**
+ * Result of an approve or deny call. `outcomeUnknown` is true only when the
+ * call threw (unreachable mcp-host, a dropped connection, an unparsable body),
+ * so mcp-host may have applied the decision; an answer with `success: false`
+ * is a known failure.
+ */
+export type ToolApprovalDecisionResult =
+  | { success: true }
+  | { success: false; error?: string; outcomeUnknown: boolean }
+
+function toolApprovalDecisionResult(body: {
+  success?: boolean
+  error?: string
+}): ToolApprovalDecisionResult {
+  if (body.success === true) return { success: true }
+  return {
+    success: false,
+    ...(body.error !== undefined ? { error: body.error } : {}),
+    outcomeUnknown: false,
+  }
+}
+
+/**
  * Codes the Slack link-session confirm chain returns when it refuses a code
  * before consuming the nonce. control-api returns them from
  * `confirmMediumLinkSessionFromReader`
@@ -376,7 +398,7 @@ export class RPCClient {
     channelType: string,
     channelId: string,
     options?: { shellAction?: ShellAction }
-  ): Promise<{ success: boolean; error?: string }> {
+  ): Promise<ToolApprovalDecisionResult> {
     console.log(`[RPC] Sending approval for request ${requestId}`)
     const shellAction = options?.shellAction
     const forwardedShellAction =
@@ -400,12 +422,16 @@ export class RPCClient {
           ...(forwardedShellAction ? { shellAction: forwardedShellAction } : {}),
         }),
       })
-      return (await response.json()) as { success: boolean; error?: string }
+      return toolApprovalDecisionResult(
+        (await response.json()) as { success?: boolean; error?: string }
+      )
     } catch (error) {
       logCaughtError('error', 'rpc_approval_failed', error)
+      // The call threw: mcp-host may or may not have applied the approval.
       return {
         success: false,
         error: error instanceof Error ? error.message : 'Unknown error',
+        outcomeUnknown: true,
       }
     }
   }
@@ -418,7 +444,7 @@ export class RPCClient {
     requestId: string,
     channelType: string,
     channelId: string
-  ): Promise<{ success: boolean; error?: string }> {
+  ): Promise<ToolApprovalDecisionResult> {
     console.log(`[RPC] Sending denial for request ${requestId}`)
     try {
       const response = await fetch(`${this.baseUrl}/v1/runtime/approvals/deny`, {
@@ -435,12 +461,16 @@ export class RPCClient {
           channelId,
         }),
       })
-      return (await response.json()) as { success: boolean; error?: string }
+      return toolApprovalDecisionResult(
+        (await response.json()) as { success?: boolean; error?: string }
+      )
     } catch (error) {
       logCaughtError('error', 'rpc_denial_failed', error)
+      // The call threw: mcp-host may or may not have applied the denial.
       return {
         success: false,
         error: error instanceof Error ? error.message : 'Unknown error',
+        outcomeUnknown: true,
       }
     }
   }

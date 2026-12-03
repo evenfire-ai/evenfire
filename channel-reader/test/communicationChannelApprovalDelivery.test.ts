@@ -44,8 +44,8 @@ describe('CommunicationChannel approval delivery path', () => {
       sleep: async () => undefined,
     })
 
-    await reader.handleMessages([makeMessage('run the shared-host approval flow')])
-    await reader.handleMessages([makeMessage('/approve')])
+    await reader.handleMessages([makeMessage('run the shared-host approval flow')], 'await')
+    await reader.handleMessages([makeMessage('/approve')], 'await')
 
     expect(rpcClient.sendMessage).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -234,7 +234,7 @@ describe('CommunicationChannel approval delivery path', () => {
     })
 
     await reader.pollCycle()
-    await reader.handleMessages([makeMessage('/approve due-diligence')])
+    await reader.handleMessages([makeMessage('/approve due-diligence')], 'await')
 
     expect(replies).toEqual([
       'Approve workflow due-diligence?',

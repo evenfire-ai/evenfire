@@ -38,8 +38,8 @@ function rpcClient(): NonNullable<ChannelReaderOptions['rpcClient']> {
     sendMessage: vi.fn(async () => completedResponse),
     getBaseUrl: vi.fn(() => 'http://mcp-host.test'),
     getTaskResult: vi.fn(async () => completedResponse),
-    sendApproval: vi.fn(async () => ({ success: true })),
-    sendDenial: vi.fn(async () => ({ success: true })),
+    sendApproval: vi.fn(async () => ({ success: true as const })),
+    sendDenial: vi.fn(async () => ({ success: true as const })),
     sendWorkflowApprovalDecision: vi.fn(async () => ({ success: true })),
     resolveWorkflowApproval: vi.fn(async () => null),
     fetchDeliveries: vi.fn(async () => []),
@@ -83,7 +83,7 @@ describe('ChannelReader provider event idempotency', () => {
       adapters: new Map(),
     })
 
-    await reader.handleMessages([telegramMessage()])
+    await reader.handleMessages([telegramMessage()], 'await')
 
     expect(rpc.authorizeProviderMessage).toHaveBeenCalledOnce()
     expect(rpc.sendMessage).not.toHaveBeenCalled()
@@ -104,12 +104,12 @@ describe('ChannelReader provider event idempotency', () => {
 
     // PR01 X7 (R43, R56): an undecided authorization is transient, so the
     // event is not marked and every delivery of it is authorized again.
-    await expect(reader.handleMessages([message, message])).resolves.toEqual([
+    await expect(reader.handleMessages([message, message], 'await')).resolves.toEqual([
       'transient',
       'transient',
     ])
     expect(rpc.authorizeProviderMessage).toHaveBeenCalledTimes(2)
-    await expect(reader.handleMessages([message])).resolves.toEqual(['transient'])
+    await expect(reader.handleMessages([message], 'await')).resolves.toEqual(['transient'])
 
     expect(rpc.authorizeProviderMessage).toHaveBeenCalledTimes(3)
     expect(rpc.sendMessage).not.toHaveBeenCalled()
@@ -147,7 +147,7 @@ describe('ChannelReader provider event idempotency', () => {
       },
     })
 
-    await reader.handleMessages([denied, deniedDuplicate, allowed])
+    await reader.handleMessages([denied, deniedDuplicate, allowed], 'await')
 
     expect(rpc.authorizeProviderMessage).toHaveBeenCalledTimes(2)
     expect(rpc.authorizeProviderMessage).toHaveBeenNthCalledWith(1, denied.providerIdentity)
@@ -180,7 +180,7 @@ describe('ChannelReader provider event idempotency', () => {
       },
     })
 
-    await reader.handleMessages([first, duplicate])
+    await reader.handleMessages([first, duplicate], 'await')
 
     expect(rpc.sendMessage).toHaveBeenCalledTimes(1)
     expect(rpc.sendMessage).toHaveBeenCalledWith(
@@ -201,7 +201,7 @@ describe('ChannelReader provider event idempotency', () => {
     const first = telegramMessage({ providerIdentity: undefined })
     const duplicate = telegramMessage({ providerIdentity: undefined })
 
-    await reader.handleMessages([first, duplicate])
+    await reader.handleMessages([first, duplicate], 'await')
 
     expect(rpc.sendMessage).toHaveBeenCalledTimes(1)
   })
@@ -216,23 +216,26 @@ describe('ChannelReader bot mention normalization', () => {
       adapters: new Map(),
     })
 
-    await reader.handleMessages([
-      telegramMessage({
-        content: '@evenfire_test_bot download result',
-        providerIdentity: {
-          medium: 'telegram',
-          providerUserId: '123456',
-          providerChannelId: '424242',
-          providerEventId: 'telegram:424242:9002',
-          providerTarget: {
-            hostRef: 'agent-a',
-            communicationChannelNamespace: 'channels',
-            communicationChannelName: 'agent-a-telegram',
-            providerBotUsername: 'evenfire_test_bot',
+    await reader.handleMessages(
+      [
+        telegramMessage({
+          content: '@evenfire_test_bot download result',
+          providerIdentity: {
+            medium: 'telegram',
+            providerUserId: '123456',
+            providerChannelId: '424242',
+            providerEventId: 'telegram:424242:9002',
+            providerTarget: {
+              hostRef: 'agent-a',
+              communicationChannelNamespace: 'channels',
+              communicationChannelName: 'agent-a-telegram',
+              providerBotUsername: 'evenfire_test_bot',
+            },
           },
-        },
-      }),
-    ])
+        }),
+      ],
+      'await'
+    )
 
     expect(rpc.sendMessage).toHaveBeenCalledWith(
       expect.objectContaining({ content: 'download result' }),
@@ -250,23 +253,26 @@ describe('ChannelReader bot mention normalization', () => {
       adapters: new Map(),
     })
 
-    await reader.handleMessages([
-      telegramMessage({
-        content: '@other_bot download result',
-        providerIdentity: {
-          medium: 'telegram',
-          providerUserId: '123456',
-          providerChannelId: '424242',
-          providerEventId: 'telegram:424242:9003',
-          providerTarget: {
-            hostRef: 'agent-a',
-            communicationChannelNamespace: 'channels',
-            communicationChannelName: 'agent-a-telegram',
-            providerBotUsername: 'evenfire_test_bot',
+    await reader.handleMessages(
+      [
+        telegramMessage({
+          content: '@other_bot download result',
+          providerIdentity: {
+            medium: 'telegram',
+            providerUserId: '123456',
+            providerChannelId: '424242',
+            providerEventId: 'telegram:424242:9003',
+            providerTarget: {
+              hostRef: 'agent-a',
+              communicationChannelNamespace: 'channels',
+              communicationChannelName: 'agent-a-telegram',
+              providerBotUsername: 'evenfire_test_bot',
+            },
           },
-        },
-      }),
-    ])
+        }),
+      ],
+      'await'
+    )
 
     expect(rpc.sendMessage).toHaveBeenCalledWith(
       expect.objectContaining({ content: '@other_bot download result' }),
@@ -1418,7 +1424,10 @@ describe('ChannelReader shell card choices', () => {
       adapters: new Map([['telegram', adapter]]),
     })
 
-    await reader.handleMessages([telegramMessage({ content: 'ls', messageId: 'shell-offer' })])
+    await reader.handleMessages(
+      [telegramMessage({ content: 'ls', messageId: 'shell-offer' })],
+      'await'
+    )
 
     const prompt = sent.find(message => message.content.includes('shell_exec'))
     const values = buttonValues(prompt?.options)
@@ -1440,7 +1449,10 @@ describe('ChannelReader shell card choices', () => {
       adapters: new Map([['telegram', adapter]]),
     })
 
-    await reader.handleMessages([telegramMessage({ content: 'ls', messageId: 'shell-no-c' })])
+    await reader.handleMessages(
+      [telegramMessage({ content: 'ls', messageId: 'shell-no-c' })],
+      'await'
+    )
 
     const prompt = sent.find(message => message.content.includes('shell_exec'))
     const values = buttonValues(prompt?.options)
@@ -1461,16 +1473,19 @@ describe('ChannelReader shell card choices', () => {
       adapters: new Map([['email', adapter]]),
     })
 
-    await reader.handleMessages([
-      telegramMessage({
-        channelType: 'email',
-        channelId: 'inbox@example.com',
-        sender: 'person@example.com',
-        content: 'ls',
-        messageId: 'email-shell',
-        providerIdentity: undefined,
-      }),
-    ])
+    await reader.handleMessages(
+      [
+        telegramMessage({
+          channelType: 'email',
+          channelId: 'inbox@example.com',
+          sender: 'person@example.com',
+          content: 'ls',
+          messageId: 'email-shell',
+          providerIdentity: undefined,
+        }),
+      ],
+      'await'
+    )
 
     const prompt = sent.find(message => message.content.includes('shell_exec'))
     expect(prompt?.content).toContain('/approve allows this command once.')
@@ -1486,7 +1501,7 @@ describe('ChannelReader shell card choices', () => {
     rpc.sendMessage = vi.fn(async () =>
       waitingApproval({ channelCommandOffered: true, desktopCommandOffered: false })
     )
-    rpc.sendApproval = vi.fn(async () => ({ success: true }))
+    rpc.sendApproval = vi.fn(async () => ({ success: true as const }))
     const { adapter, sent } = adapterFor('telegram')
     const reader = new ChannelReader({
       rpcClient: rpc,
@@ -1494,24 +1509,27 @@ describe('ChannelReader shell card choices', () => {
     })
     const source = telegramMessage({ content: 'ls', messageId: `shell-${code}` })
 
-    await reader.handleMessages([source])
+    await reader.handleMessages([source], 'await')
     const action = buttonValues(sent.at(-1)?.options).find(value =>
       value.startsWith(`tool:${code}:`)
     )
     expect(action).toBeDefined()
 
-    await reader.handleMessages([
-      telegramMessage({
-        content: action!,
-        messageId: `choice-${code}`,
-        providerIdentity: {
-          medium: 'telegram',
-          providerUserId: '123456',
-          providerChannelId: '424242',
-          providerEventId: `telegram:424242:choice-${code}`,
-        },
-      }),
-    ])
+    await reader.handleMessages(
+      [
+        telegramMessage({
+          content: action!,
+          messageId: `choice-${code}`,
+          providerIdentity: {
+            medium: 'telegram',
+            providerUserId: '123456',
+            providerChannelId: '424242',
+            providerEventId: `telegram:424242:choice-${code}`,
+          },
+        }),
+      ],
+      'await'
+    )
 
     expect(rpc.sendApproval).toHaveBeenCalledWith(
       '123456',
@@ -1543,7 +1561,7 @@ describe('ChannelReader shell card choices', () => {
       },
     })
 
-    await reader.handleMessages([source])
+    await reader.handleMessages([source], 'await')
 
     // Liveness: the message reached the provider gate, upstream of the code parse.
     expect(rpc.authorizeProviderMessage).toHaveBeenCalledWith(source.providerIdentity)
@@ -1597,7 +1615,7 @@ describe('ChannelReader progress-flow failure after an accepted POST', () => {
       adapters: new Map([['telegram', adapter]]),
     })
 
-    await reader.handleMessages([telegramMessage()])
+    await reader.handleMessages([telegramMessage()], 'await')
 
     // The progress flow ran and its status send was rejected.
     expect(statusSend).toHaveBeenCalledOnce()
@@ -1621,9 +1639,10 @@ describe('ChannelReader progress-flow failure after an accepted POST', () => {
       adapters: new Map([['slack', adapter]]),
     })
 
-    await reader.handleMessages([
-      telegramMessage({ channelType: 'slack', providerIdentity: undefined }),
-    ])
+    await reader.handleMessages(
+      [telegramMessage({ channelType: 'slack', providerIdentity: undefined })],
+      'await'
+    )
 
     expect(statusSend).toHaveBeenCalled()
     expect(rpc.sendMessage).toHaveBeenCalledTimes(2)

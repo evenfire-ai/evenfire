@@ -24,8 +24,8 @@ function rpcClient(): NonNullable<ChannelReaderOptions['rpcClient']> {
     sendMessage: vi.fn(async () => completedResponse),
     getBaseUrl: vi.fn(() => 'http://mcp-host.test'),
     getTaskResult: vi.fn(async () => completedResponse),
-    sendApproval: vi.fn(async () => ({ success: true })),
-    sendDenial: vi.fn(async () => ({ success: true })),
+    sendApproval: vi.fn(async () => ({ success: true as const })),
+    sendDenial: vi.fn(async () => ({ success: true as const })),
     sendWorkflowApprovalDecision: vi.fn(async () => ({ success: true })),
     resolveWorkflowApproval: vi.fn(async () => null),
     fetchDeliveries: vi.fn(async () => []),
@@ -141,16 +141,16 @@ describe('ChannelReader provider event dedupe across CommunicationChannels', () 
       adapters: new Map(),
     })
 
-    await reader.handleMessages([
-      telegramGroupMessage('telegram-a', '1001'),
-      telegramGroupMessage('telegram-b', '1002'),
-    ])
+    await reader.handleMessages(
+      [telegramGroupMessage('telegram-a', '1001'), telegramGroupMessage('telegram-b', '1002')],
+      'await'
+    )
 
     expect(rpc.authorizeProviderMessage).toHaveBeenCalledTimes(2)
     expect(rpc.sendMessage).toHaveBeenCalledTimes(2)
     expect(duplicateWarnings(warn)).toEqual([])
 
-    await reader.handleMessages([telegramGroupMessage('telegram-b', '1002')])
+    await reader.handleMessages([telegramGroupMessage('telegram-b', '1002')], 'await')
 
     expect(rpc.authorizeProviderMessage).toHaveBeenCalledTimes(2)
     expect(rpc.sendMessage).toHaveBeenCalledTimes(2)
@@ -218,7 +218,7 @@ describe('ChannelReader provider event dedupe across CommunicationChannels', () 
     const { providerTarget: _omitted, ...identityWithoutTarget } = message.providerIdentity!
     const untargeted: Message = { ...message, providerIdentity: identityWithoutTarget }
 
-    await reader.handleMessages([untargeted, untargeted])
+    await reader.handleMessages([untargeted, untargeted], 'await')
 
     expect(rpc.authorizeProviderMessage).toHaveBeenCalledTimes(1)
     expect(duplicateWarnings(warn)).toEqual([
