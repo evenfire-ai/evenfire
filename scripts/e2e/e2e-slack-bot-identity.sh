@@ -6,7 +6,7 @@
 # message reaches:
 #   - the reader's HTTP answer to every delivery (recorded by the fake pod);
 #   - channel-reader's `Provider Event:` and `Duplicate provider message
-#     ignored` lines in the replay window, read with the literal context.
+#     ignored` lines for this run's event ids, read with the literal context.
 # control-api is pointed at the fake pod through WORKFLOW_APPROVAL_SLACK_API_ROOT
 # for the run, so auth.test resolves each app's bot identity.
 #
@@ -419,14 +419,12 @@ ok "$CHANNEL_READER settled on $channel_reader_pod"
 
 header 'Replay'
 fake_pod="$(ready_pod_name "$CHANNELS_NS" "app=$FAKE")" || die "$FAKE has no Ready pod"
-window_start="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-sleep 1
 kctl -n "$CHANNELS_NS" exec "$fake_pod" -c server -- node /app/server.cjs replay "$RUN_EPOCH" \
   >"$RUN_DIR/replay.json" || die 'the replay did not complete'
 log "replay results: $RUN_DIR/replay.json"
 
 collect_logs() {
-  kctl -n "$CHANNELS_NS" logs "$channel_reader_pod" --since-time="$window_start" >"$RUN_DIR/channel-reader.log"
+  kctl -n "$CHANNELS_NS" logs "$channel_reader_pod" >"$RUN_DIR/channel-reader.log"
 }
 log_wait_end=$((SECONDS + LOG_WAIT_SECONDS))
 while :; do
@@ -436,12 +434,12 @@ while :; do
   [ "$SECONDS" -ge "$log_wait_end" ] && break
   sleep 5
 done
-# Late or extra hand-offs must still land in the window before the verdict.
+# Late or extra hand-offs must still reach the log before the verdict.
 sleep "$LOG_SETTLE_SECONDS"
 collect_logs || die "cannot read $CHANNEL_READER logs"
 kctl -n "$CHANNELS_NS" logs "$fake_pod" -c server >"$RUN_DIR/fake-slack-provider.log" ||
   die "cannot read $FAKE logs"
-kctl -n "$CHANNELS_NS" logs -l "app.kubernetes.io/name=$READER_SERVICE" --tail=-1 --since-time="$window_start" \
+kctl -n "$CHANNELS_NS" logs -l "app.kubernetes.io/name=$READER_SERVICE" --tail=-1 \
   >"$RUN_DIR/reader.log" || die "cannot read $READER_SERVICE logs"
 
 pod_after="$(ready_pod_name "$CHANNELS_NS" "$CHANNEL_READER_SELECTOR" || true)"

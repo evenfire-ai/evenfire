@@ -26,9 +26,12 @@
 #                          before the settle wait. B: setup completes and the
 #                          replay fails, so cleanup runs after the settle wait.
 #                          C: setup completes as in B, the replay prints
-#                          `replay.json`, and each read of the replay window's
-#                          channel-reader log prints `channel-reader.log`;
-#                          every window read records its start time in
+#                          `replay.json` and sets `replayed` in `state.json`.
+#                          channel-reader's pod log is read whole, with no
+#                          time filter: every read prints the
+#                          hand-off server's listening line, and a read after
+#                          the replay (a window read) also prints
+#                          `channel-reader.log` and records its start time in
 #                          `state.json` (`windowReadAt`). When `state.json`
 #                          sets `windowLateAfterSeconds`, a window read that
 #                          starts at least that many seconds after the first
@@ -302,31 +305,33 @@ if ($line =~ /^-n control-plane get deployment control-api -o jsonpath=\S*$root_
   $out = $state->{revision};
 } elsif ($line eq '-n channels logs channel-reader-pod') {
   $out = "Channel-reader handoff server listening\n";
+  if ($mode eq 'C' && $state->{replayed}) {
+    my $now = time;
+    push @{ $state->{windowReadAt} //= [] }, $now;
+    $out .= read_fixture("$dir/channel-reader.log");
+    # A case that sets windowLateAfterSeconds in state.json also gives
+    # channel-reader-late.log: its lines join the log on a window read that
+    # starts at least that many seconds after the first window read.
+    if (defined(my $late_after = $state->{windowLateAfterSeconds})) {
+      my $late = read_fixture("$dir/channel-reader-late.log");
+      $out .= $late if $now - $state->{windowReadAt}[0] >= $late_after;
+    }
+  }
 } elsif ($line eq '-n channels get pod channel-reader-pod -o jsonpath={.status.containerStatuses[0].restartCount}') {
   $out = '0';
 } elsif ($line =~ m{^-n channels exec fake-slack-provider-pod -c server -- node /app/server\.cjs replay \d+$}) {
   if ($mode eq 'C') {
     $out = read_fixture("$dir/replay.json");
+    $state->{replayed} = JSON::PP::true;
   } else {
     $status = 1;
     $err = "error: the stub's replay fails in mode B\n";
   }
-} elsif ($mode eq 'C' && $line =~ /^-n channels logs channel-reader-pod --since-time=\S+$/) {
-  my $now = time;
-  push @{ $state->{windowReadAt} //= [] }, $now;
-  $out = read_fixture("$dir/channel-reader.log");
-  # A case that sets windowLateAfterSeconds in state.json also gives
-  # channel-reader-late.log: its lines join the window log on a read that
-  # starts at least that many seconds after the first window read.
-  if (defined(my $late_after = $state->{windowLateAfterSeconds})) {
-    my $late = read_fixture("$dir/channel-reader-late.log");
-    $out .= $late if $now - $state->{windowReadAt}[0] >= $late_after;
-  }
 } elsif ($mode eq 'C' && $line eq '-n channels logs fake-slack-provider-pod -c server') {
   # The fake provider's log of the run: empty.
 } elsif ($mode eq 'C'
-  && $line =~ m{^-n channels logs -l app\.kubernetes\.io/name=workflow-approval-request-reader --tail=-1 --since-time=\S+$}) {
-  # The reader's log of the replay window: empty.
+  && $line eq '-n channels logs -l app.kubernetes.io/name=workflow-approval-request-reader --tail=-1') {
+  # The reader pods' log: empty.
 } elsif ($line =~ /^-n channels delete (communicationchannel) (\S+) --ignore-not-found --timeout=20s$/
   || $line =~ /^-n channels delete (secret|configmap) (\S+) --ignore-not-found$/) {
   delete $state->{objects}{"$1/$2"};

@@ -422,6 +422,16 @@ count_at_least() { [ "$(grep -Fxc -- "$3" "$2" || true)" -ge "$1" ]; }
 prefix_count() { P="$2" awk 'index($0, ENVIRON["P"]) == 1 { n++ } END { print n + 0 }' "$1"; }
 prefix_count_is() { [ "$(prefix_count "$2" "$3")" -eq "$1" ]; }
 prefix_count_at_least() { [ "$(prefix_count "$2" "$3")" -ge "$1" ]; }
+# window_reads_is / window_reads_at_least <n>: reads of channel-reader's pod log
+# done after the replay. The lane reads the whole pod log, so the settle wait's
+# read before the replay is the same command line and is not counted.
+window_reads() {
+  awk 'index($0, "done -n channels exec fake-slack-provider-pod -c server -- node /app/server.cjs replay ") == 1 { on = 1; next }
+    on && $0 == "done -n channels logs channel-reader-pod" { n++ }
+    END { print n + 0 }' "$CALLS"
+}
+window_reads_is() { [ "$(window_reads)" -eq "$1" ]; }
+window_reads_at_least() { [ "$(window_reads)" -ge "$1" ]; }
 # last_line_no <exact line>: the stub log line number of its last occurrence (0: none).
 last_line_no() { L="$1" awk '$0 == ENVIRON["L"] { n = NR } END { print n + 0 }' "$CALLS"; }
 # before <exact line a> <exact line b>: the last a comes before the last b, both present.
@@ -660,8 +670,8 @@ for shell in $shells; do
     case_end
   fi
 
-  # S43: mode C. The replay window's log holds every expected Provider Event
-  # line from the first read, so the log wait ends at once. One more line lands
+  # S43: mode C. channel-reader's log holds every expected Provider Event line
+  # from the first read after the replay, so the log wait ends at once. One more line lands
   # LATE_AFTER seconds after that read: after the loop's 5 s sleep would end,
   # before the settle sleep does. The read after the settle sleep is the one
   # the verdict uses, so the verdict is red and the lane exits 1. Cleanup
@@ -674,8 +684,7 @@ for shell in $shells; do
     check 'S43 red scenario' has "$CASE/out.txt" 'SCENARIO FAIL'
     check 'S43 LANE_EXIT=1' has "$CASE/out.txt" 'LANE_EXIT=1'
     check 'S43 no log read failed' lacks "$CASE/out.txt" 'cannot read channel-reader-chatllm logs'
-    check 'S43 witness: the window is read exactly twice' \
-      prefix_count_is 2 "$CALLS" 'done -n channels logs channel-reader-pod --since-time='
+    check 'S43 witness: the log is read exactly twice after the replay' window_reads_is 2
     check 'S43 witness: the replay is done once' \
       prefix_count_is 1 "$CALLS" 'done -n channels exec fake-slack-provider-pod -c server -- node /app/server.cjs replay '
     check 'S43 RESTORED' restored yes
@@ -684,24 +693,26 @@ for shell in $shells; do
     case_end
   fi
 
-  # S44: mode C. The replay window's log stays one Provider Event short, so the
-  # log wait runs to its bound, sleeps the settle and reads again; the verdict
-  # is red. A correct wait reads the window about 20 times; the 30th read
-  # fails, so a wait without its bound ends the lane instead of hanging the
-  # suite. The time check covers the window reads, from the first to the last,
-  # and checks the lower edge only.
+  # S44: mode C. channel-reader's log stays one Provider Event short after the
+  # replay, so the log wait runs to its bound, sleeps the settle and reads
+  # again; the verdict is red. A correct wait reads the log about 20 times after
+  # the replay; the 31st read of the pod log (the settle wait's read comes
+  # first, so it is the 30th after the replay) fails, so a wait without its
+  # bound ends the lane instead of hanging the suite. The time check covers the
+  # reads after the replay, from the first to the last, and checks the lower
+  # edge only.
   if want_case S44; then
     stub_case "$shell" S44 C "$EMPTY_STATE" "revision=rev-lane 3 $REV_READ_SUB" \
       "revision=rev-before 5 $REV_READ_SUB" \
-      'fail=97 30 logs channel-reader-pod --since-time'
+      'fail=97 31 logs channel-reader-pod'
     check 'S44 exit 1' exit_is 1
     check 'S44 red scenario' has "$CASE/out.txt" 'SCENARIO FAIL'
     check 'S44 LANE_EXIT=1' has "$CASE/out.txt" 'LANE_EXIT=1'
     check 'S44 no log read failed' lacks "$CASE/out.txt" 'cannot read channel-reader-chatllm logs'
     check "S44 window reads span at least $((LOG_WAIT + LOG_SETTLE - 2))s" \
       window_span_at_least $((LOG_WAIT + LOG_SETTLE - 2))
-    check 'S44 witness: the log wait read the window at least 3 times' \
-      prefix_count_at_least 3 "$CALLS" 'done -n channels logs channel-reader-pod --since-time='
+    check 'S44 witness: the log wait read the log at least 3 times after the replay' \
+      window_reads_at_least 3
     check 'S44 witness: the replay is done once' \
       prefix_count_is 1 "$CALLS" 'done -n channels exec fake-slack-provider-pod -c server -- node /app/server.cjs replay '
     check 'S44 RESTORED' restored yes
