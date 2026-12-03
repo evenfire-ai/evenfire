@@ -2132,6 +2132,14 @@ describe('Slack bot identity, mentions and per-channel dedupe', () => {
     hostRef: 'host-a-no-token',
     name: 'slack-a-no-token',
   }
+  // Bot A's app on a target whose bot identity check fails, then passes: the test sets
+  // its identity answer per delivery.
+  const TARGET_A_RETRY: FakeSlackTarget = {
+    ...TARGET_A,
+    targetId: 'slack:bot-a-retry',
+    hostRef: 'host-a-retry',
+    name: 'slack-a-retry',
+  }
   // A target whose signing secret does not match: control-api answers 401.
   const TARGET_A_BAD_SIGNATURE: FakeSlackTarget = {
     ...TARGET_A,
@@ -2264,6 +2272,7 @@ describe('Slack bot identity, mentions and per-channel dedupe', () => {
         TARGET_B_OPEN,
         TARGET_NO_ID,
         TARGET_A_NO_TOKEN,
+        TARGET_A_RETRY,
         TARGET_A_BAD_SIGNATURE,
         TARGET_A_OPEN_ALIAS,
         TARGET_NO_HOST_REF,
@@ -2880,6 +2889,44 @@ describe('Slack bot identity, mentions and per-channel dedupe', () => {
     const handoffs = await waitForHandoffs(channelReader, 1)
     expect(handoffs).toHaveLength(1)
     expect(verifyCallsFor(TARGET_A)).toBe(2)
+  })
+
+  // The event is marked as seen only after the bot identity check passed, so Slack's
+  // retry of a delivery the reader refused is processed, once.
+  it('a retry after a failed bot identity check is processed', async () => {
+    const payload = slackHumanEvent({
+      eventType: 'message',
+      text: `${mention(BOT_A_USER_ID)} hi`,
+      ts: nextTs(),
+    })
+    controlApi.setSlackIdentityResponse(TARGET_A_RETRY.targetId, {
+      status: 502,
+      body: { error: 'slack_auth_test_failed', providerError: 'invalid_auth' },
+    })
+    const refused = await deliverSlack(TARGET_A_RETRY, payload)
+    expect(refused).toEqual({ status: 502, body: { error: 'slack_auth_test_failed' } })
+    expect(verifyRequestsFor(TARGET_A_RETRY).map(request => request.botIdentity)).toEqual([
+      'required',
+    ])
+    await new Promise(resolve => setTimeout(resolve, 30))
+    expect(channelReader.handoffs).toHaveLength(0)
+
+    controlApi.setSlackIdentityResponse(TARGET_A_RETRY.targetId, {
+      status: 200,
+      body: slackVerifySuccessBody(TARGET_A_RETRY, 'required'),
+    })
+    const processed = await deliverSlack(TARGET_A_RETRY, payload)
+    expect(processed).toEqual({ status: 200, body: { ok: true } })
+    const handoffs = await waitForHandoffs(channelReader, 1)
+    expect(handoffs).toHaveLength(1)
+    expect(handoffs[0]!.host).toBe(TARGET_A_RETRY.hostRef)
+    expect(handoffs[0]!.body).toMatchObject({ kind: 'slack.message', content: 'hi' })
+
+    const again = await deliverSlack(TARGET_A_RETRY, payload)
+    expect(again).toEqual({ status: 200, body: { ok: true, ignored: true } })
+    expect(verifyCallsFor(TARGET_A_RETRY)).toBe(3)
+    await new Promise(resolve => setTimeout(resolve, 30))
+    expect(channelReader.handoffs).toHaveLength(1)
   })
 
   it('a button click is not treated as an unhandled event', async () => {
