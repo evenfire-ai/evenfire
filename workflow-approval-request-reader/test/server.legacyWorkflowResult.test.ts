@@ -220,6 +220,22 @@ describe('legacy workflow_result actions are no longer recognized', () => {
     expectNoLegacyContent(handoffs)
   })
 
+  it('a Teams run-id click in a personal conversation is handed off with its run id', async () => {
+    const run = await clickTeams(RUN_VALUE, 'teams-run-personal-1', 'personal')
+    expect(run).toEqual({ status: 200, body: { ok: true } })
+
+    const handoffs = await waitForHandoffs(channelReader, 1)
+    expect(handoffs).toHaveLength(1)
+    expect(handoffs[0]!.host).toBe(TEAMS_TARGET.hostRef)
+    expect(handoffs[0]!.path).toBe('/internal/teams/handoff')
+    expect(handoffs[0]!.body).toMatchObject({
+      kind: 'teams.message',
+      content: RUN_CONTENT,
+      workflowRunId: WORKFLOW_RUN_ID,
+    })
+    expectNoLegacyContent(handoffs)
+  })
+
   it('a Teams legacy action in a mention-only channel is ignored, and a run-id click there is handed off', async () => {
     const legacy = await clickTeams(LEGACY_VALUE, 'teams-legacy-channel-1', 'channel')
     // Witness of the zero count below: the channel filter answered for this activity.
