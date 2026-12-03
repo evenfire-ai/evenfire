@@ -1,23 +1,20 @@
 /**
  * Run lifecycle log lines and terminal texts on a real ChannelReader run.
  *
- * S29: the caught-error lines of the run flow and the cancel client carry the
- * error's name, code and a redacted message (logCaughtError), never the raw
- * error text in `code`.
+ * S29: the caught-error lines of the run flow carry the error's name, code and
+ * a redacted message (logCaughtError), never the raw error text in `code`.
  * S44: a `cancelled` terminal shows "Request cancelled." whatever its reason;
  * a `timeout` terminal shows the timed-out text.
  *
- * Mocks only at the boundary: the Host client, the progress stream factory,
- * the channel adapter and, for the cancel client, `fetch`.
+ * Mocks only at the boundary: the Host client, the progress stream factory and
+ * the channel adapter.
  */
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
   type ChannelReaderClass,
   type Run,
   TIMED_OUT_TEXT,
-  channelMessage,
   completedAnswer,
-  pendingAnswer,
   settle,
   startRun,
   streams,
@@ -29,12 +26,10 @@ vi.mock('../src/progressClient', async () => {
 })
 
 let ChannelReader: ChannelReaderClass
-let RPCClient: typeof import('../src/rpcClient').RPCClient
 
 beforeAll(async () => {
   process.env.CLERUM_DEV_MODE = 'true'
   ;({ ChannelReader } = await import('../src/main'))
-  ;({ RPCClient } = await import('../src/rpcClient'))
 })
 
 const NOW = new Date('2026-12-01T10:00:00.000Z').getTime()
@@ -107,7 +102,6 @@ describe('run lifecycle logs', () => {
     streams.length = 0
     vi.clearAllTimers()
     vi.useRealTimers()
-    vi.unstubAllGlobals()
     vi.restoreAllMocks()
   })
 
@@ -127,19 +121,6 @@ describe('run lifecycle logs', () => {
       expectSummaryLine(errors, 'status_edit_failed', { code: 'Error' })
     })
 
-    it('terminal_status_failed: the run-timer apology can be neither edited nor posted', async () => {
-      const run = await startRun(ChannelReader, { runTimeoutMs: 1_000 })
-      run.host.answer = pendingAnswer
-      run.fake.failNextEdit(secretError('chat.update failed'))
-      failNextSend(run, secretError('chat.postMessage failed'))
-
-      await vi.advanceTimersByTimeAsync(1_000)
-
-      expect(run.fake.editTexts().some(text => text.includes(TIMED_OUT_TEXT))).toBe(true)
-      expect(run.rpc.cancelTask).toHaveBeenCalledTimes(1)
-      expectSummaryLine(errors, 'terminal_status_failed', { code: 'Error' })
-    })
-
     it('terminal_status_failed: a Host error result can be neither edited nor posted', async () => {
       const run = await startRun(ChannelReader)
       run.host.answer = () => ({
@@ -153,7 +134,6 @@ describe('run lifecycle logs', () => {
       await vi.advanceTimersByTimeAsync(2_000)
 
       expect(run.host.reads).toBe(1)
-      expect(run.rpc.cancelTask).toHaveBeenCalledTimes(1)
       expectSummaryLine(errors, 'terminal_status_failed', { code: 'Error' })
     })
 
@@ -175,28 +155,13 @@ describe('run lifecycle logs', () => {
         fields: { op: 'chat.update' },
       })
     })
-
-    it('task_cancel_failed: the cancel request cannot reach the Host', async () => {
-      const fetchMock = vi.fn(async () => {
-        throw secretError('connect failed')
-      })
-      vi.stubGlobal('fetch', fetchMock)
-      const client = new RPCClient('http://mcp-host.test')
-
-      await expect(client.cancelTask(TASK_ID, channelMessage('slack', 'stop'))).rejects.toThrow(
-        'connect failed'
-      )
-
-      expect(fetchMock).toHaveBeenCalledTimes(1)
-      expectSummaryLine(errors, 'task_cancel_failed', { code: 'Error' })
-    })
   })
 
   describe('cancelled and timeout terminals keep their texts', () => {
-    it('a cancelled terminal with reason channel_run_timeout shows "Request cancelled."', async () => {
+    it('a cancelled terminal shows "Request cancelled."', async () => {
       const run = await startRun(ChannelReader)
 
-      await run.terminal('cancelled', 'channel_run_timeout')
+      await run.terminal('cancelled', 'user_requested')
 
       expect(run.fake.lastEdit()?.content).toBe('Request cancelled.')
       expect(run.fake.editTexts().some(text => text.includes(TIMED_OUT_TEXT))).toBe(false)

@@ -1,8 +1,9 @@
 /**
  * Approval pause scenarios on a real ChannelReader run: while a prompt the
- * user has not decided is shown the run makes no Host read and no run-timer
- * cancel; reads issued before a decision, or before the current prompt, do
- * not re-show a prompt; a received Host progress event recovers a stale pause.
+ * user has not decided is shown the run makes no Host read; reads issued
+ * before a decision, or before the current prompt, do not re-show a prompt; a
+ * received Host progress event recovers a stale pause. The reader never ends
+ * a run: at the poll deadline it stops reading.
  *
  * Mocks only at the boundary: the Host client, the progress stream factory and
  * the channel adapter (a real TelegramAdapter over a mocked grammy `bot.api`
@@ -246,24 +247,6 @@ describe('approval pause', () => {
     vi.restoreAllMocks()
   })
 
-  it('a run timer that fires as the pause starts does not cancel', async () => {
-    const run = await startRun(ChannelReader, { runTimeoutMs: 1_000 })
-    run.host.answer = () => waitingAnswer(A, { expiresAt: EXP_A })
-
-    // The run timer fires before the first poll; its read answers the pause.
-    await vi.advanceTimersByTimeAsync(1_000)
-    expect(run.host.reads).toBe(1)
-    expect(run.fake.promptEdits()).toHaveLength(1)
-    expect(hasButtons(run.fake.lastEdit()?.options)).toBe(true)
-
-    await vi.advanceTimersByTimeAsync(DEADLINE + MIN)
-    expect(run.host.reads).toBe(1)
-    expect(run.rpc.cancelTask).not.toHaveBeenCalled()
-    expect(apologies(run)).toBe(0)
-    expect(hasButtons(run.fake.lastEdit()?.options)).toBe(true)
-    expect(run.entry()?.requestId).toBe(A)
-  })
-
   it('a pause that starts on the deadline read keeps the stream open', async () => {
     const run = await startRun(ChannelReader)
     run.host.answer = () =>
@@ -272,7 +255,6 @@ describe('approval pause', () => {
     await vi.advanceTimersByTimeAsync(DEADLINE)
     expect(run.fake.promptEdits()).toHaveLength(1)
     expect(run.stream.close).not.toHaveBeenCalled()
-    expect(run.rpc.cancelTask).not.toHaveBeenCalled()
     await vi.advanceTimersByTimeAsync(10 * MIN)
     expect(run.stream.close).not.toHaveBeenCalled()
     expect(hasButtons(run.fake.lastEdit()?.options)).toBe(true)
@@ -343,7 +325,7 @@ describe('approval pause', () => {
     await expectDeliveredByPoll(run)
   })
 
-  describe('a failed prompt edit keeps R’s ending', () => {
+  describe('a failed prompt edit leaves the run polling', () => {
     async function failedPrompt() {
       const run = await startRun(ChannelReader)
       await vi.advanceTimersByTimeAsync(POLL)
@@ -359,14 +341,14 @@ describe('approval pause', () => {
       return run
     }
 
-    it('apologises and cancels once at the deadline', async () => {
+    it('stops reading at the deadline and shows no apology', async () => {
       const run = await failedPrompt()
 
-      await vi.advanceTimersByTimeAsync(DEADLINE - 10_000)
+      await vi.advanceTimersByTimeAsync(DEADLINE + MIN)
+      expect(jsonLines(logs.warn, 'result_poll_deadline_reached')).toHaveLength(1)
+      await expectReadsConstant(run, 10 * MIN)
       expect(apologies(run)).toBe(0)
-      await vi.advanceTimersByTimeAsync(MIN)
-      expect(apologies(run)).toBe(1)
-      expect(run.rpc.cancelTask).toHaveBeenCalledTimes(1)
+      expect(run.stream.close).not.toHaveBeenCalled()
     })
 
     it('a typed /approve reaches sendApproval', async () => {
@@ -429,24 +411,17 @@ describe('approval pause', () => {
       }
 
       it.each(['429', 'disconnected'] as const)(
-        'the prompt edit fails (%s): the loop polls and the deadline apologises once',
+        'the prompt edit fails (%s): the loop polls to the deadline and sends no apology',
         async failure => {
           const { ctx, bot } = await telegramRun(failure)
 
-          await vi.advanceTimersByTimeAsync(DEADLINE - 10_000)
-          expect(ctx.rpc.cancelTask).not.toHaveBeenCalled()
-          await vi.advanceTimersByTimeAsync(MIN)
+          await vi.advanceTimersByTimeAsync(DEADLINE + MIN)
 
-          expect(ctx.rpc.cancelTask).toHaveBeenCalledTimes(1)
-          if (failure === '429') {
-            // The apology edit fails as well, so it arrives as a new message (R67).
-            const sends = bot.api.sendMessage.mock.calls.map(call => String(call[1]))
-            expect(sends.filter(text => text.includes(TIMED_OUT_TEXT))).toHaveLength(1)
-          } else {
-            expect(jsonLines(logs.error, 'terminal_status_failed')).toEqual([
-              expect.objectContaining({ message: 'telegram_not_connected' }),
-            ])
-          }
+          expect(jsonLines(logs.warn, 'result_poll_deadline_reached')).toHaveLength(1)
+          await expectReadsConstant(ctx, 10 * MIN)
+          // The status message is the only send.
+          expect(bot.api.sendMessage).toHaveBeenCalledTimes(1)
+          expect(jsonLines(logs.error, 'terminal_status_failed')).toHaveLength(0)
         }
       )
 
@@ -461,7 +436,7 @@ describe('approval pause', () => {
     })
   })
 
-  describe('a failRun that overlaps the prompt edit waits for its outcome', () => {
+  describe('a deadline read that overlaps the prompt edit leaves the prompt', () => {
     type ReadOutcome = 'waiting' | 'pending' | 'throws'
 
     function answerFor(outcome: ReadOutcome): () => HostAnswer {
@@ -471,57 +446,6 @@ describe('approval pause', () => {
         throw new Error('host unreachable')
       }
     }
-
-    const RUN_TIMEOUT = 1_500
-
-    /**
-     * Run timer: the prompt edit is held; the loop's answer at 2 s arms a run
-     * timer shorter than the poll interval (R52), which starts failRun with its
-     * own read at 3.5 s, before the next loop read.
-     */
-    async function timerOverHeldPrompt(outcome: ReadOutcome) {
-      const run = await startRun(ChannelReader, { runTimeoutMs: RUN_TIMEOUT })
-      run.host.answer = () => waitingAnswer(A, { expiresAt: EXP_A })
-      const gate = run.fake.holdNextEdit()
-      const handling = run.suspended(A, EXP_A)
-      await settle()
-      await vi.advanceTimersByTimeAsync(POLL)
-      const reads = run.host.reads
-      run.host.answer = answerFor(outcome)
-      await vi.advanceTimersByTimeAsync(RUN_TIMEOUT)
-      // failRun made its read.
-      expect(run.host.reads).toBe(reads + 1)
-      return { run, gate, handling }
-    }
-
-    it.each(['waiting', 'pending', 'throws'] as const)(
-      'the run timer, read answers %s, the edit succeeds',
-      async outcome => {
-        const { run, gate, handling } = await timerOverHeldPrompt(outcome)
-
-        gate.resolve()
-        await handling
-        await settle()
-
-        expect(run.rpc.cancelTask).not.toHaveBeenCalled()
-        expect(apologies(run)).toBe(0)
-        expect(hasButtons(run.fake.lastEdit()?.options)).toBe(true)
-        expect(run.fake.promptEdits()).toHaveLength(1)
-        await expectReadsConstant(run, 10 * RUN_TIMEOUT)
-        expect(run.rpc.cancelTask).not.toHaveBeenCalled()
-      }
-    )
-
-    it('the run timer, read answers pending, the edit fails: apology and cancel', async () => {
-      const { run, gate, handling } = await timerOverHeldPrompt('pending')
-
-      gate.reject(new Error('chat.update failed'))
-      await handling
-      await settle()
-
-      expect(apologies(run)).toBe(1)
-      expect(run.rpc.cancelTask).toHaveBeenCalledTimes(1)
-    })
 
     it.each(['waiting', 'pending', 'throws'] as const)(
       'the deadline, read answers %s, the edit succeeds',
@@ -540,7 +464,6 @@ describe('approval pause', () => {
         await handling
         await settle()
 
-        expect(run.rpc.cancelTask).not.toHaveBeenCalled()
         expect(apologies(run)).toBe(0)
         expect(hasButtons(run.fake.lastEdit()?.options)).toBe(true)
         expect(run.stream.close).not.toHaveBeenCalled()
@@ -678,7 +601,7 @@ describe('approval pause', () => {
     await expectDeliveredByPoll(run)
   })
 
-  describe('a failRun read that rejects after the pause starts leaves the prompt', () => {
+  describe('a loop read that rejects after the pause starts leaves the prompt', () => {
     async function rejectAfterPrompt(
       run: Run,
       held: { read: () => { reject: (e: unknown) => void } }
@@ -693,14 +616,11 @@ describe('approval pause', () => {
 
       expect(jsonLines(logs.error, 'result_poll_failed').length).toBeGreaterThan(0)
       expect(run.fake.edits).toHaveLength(edits)
-      expect(run.rpc.cancelTask).not.toHaveBeenCalled()
       expect(run.entry()?.requestId).toBe(A)
     }
 
-    it('before the deadline (run timer)', async () => {
+    it('before the deadline', async () => {
       const { run, held } = await runWithHeldLoopRead()
-      // The run timer starts failRun, which joins the held read.
-      await vi.advanceTimersByTimeAsync(5 * MIN)
       await rejectAfterPrompt(run, held)
     })
 
@@ -718,7 +638,6 @@ describe('approval pause', () => {
     const edits = run.fake.edits.length
 
     await expectReadsConstant(run, DEADLINE + MIN)
-    expect(run.rpc.cancelTask).not.toHaveBeenCalled()
     expect(run.fake.edits).toHaveLength(edits)
     expect(hasButtons(run.fake.lastEdit()?.options)).toBe(true)
     expect(apologies(run)).toBe(0)
@@ -741,7 +660,6 @@ describe('approval pause', () => {
       // Only the status message was ever sent; no reply follows the close.
       expect(run.fake.sent).toHaveLength(1)
       expect(run.entryCount()).toBe(0)
-      expect(run.rpc.cancelTask).not.toHaveBeenCalled()
     }
 
     it('(i) an approval_timeout terminal during the held prompt edit', async () => {
@@ -845,7 +763,6 @@ describe('approval pause', () => {
       expect(run.entryCount()).toBe(0)
       expect(run.host.reads).toBe(reads)
       await expectReadsRising(run)
-      expect(run.rpc.cancelTask).not.toHaveBeenCalled()
       await expectDeliveredByPoll(run)
     })
   })
@@ -979,10 +896,9 @@ describe('approval pause', () => {
     })
   })
 
-  describe('a run-timer read that spans the decision', () => {
+  describe('a held loop read that spans the decision', () => {
     async function timerReadAcrossApprove(answer: HostAnswer) {
       const { run, held } = await runWithHeldLoopRead()
-      await vi.advanceTimersByTimeAsync(5 * MIN) // the run timer starts failRun
       run.host.answer = () => waitingAnswer(A, { expiresAt: EXP_A })
       await run.suspended(A, EXP_A)
       run.host.answer = pendingAnswer
@@ -995,7 +911,6 @@ describe('approval pause', () => {
       expect(run.entryCount()).toBe(0)
       expect(apologies(run)).toBe(0)
       expect(run.fake.lastEdit()?.content).toBe(APPROVED)
-      expect(run.rpc.cancelTask).not.toHaveBeenCalled()
       await expectReadsRising(run)
       return run
     }
@@ -1011,22 +926,10 @@ describe('approval pause', () => {
       await expectDeliveredByPoll(run)
     })
 
-    it('(ii) with no Host answer, the run timer fires runTimeoutMs after the decision', async () => {
-      const run = await timerReadAcrossApprove(pendingAnswer())
-      const stuck = run.host.holdNext()
-      await vi.advanceTimersByTimeAsync(5 * MIN + POLL)
-      expect(apologies(run)).toBe(0)
-
-      stuck.read().resolve(pendingAnswer())
-      await settle()
-      expect(apologies(run)).toBe(1)
-      expect(run.rpc.cancelTask).toHaveBeenCalledTimes(1)
-    })
-
-    it('(iii) the loop called failRun at the deadline and its read spans the approve', async () => {
+    it('(iii) the deadline read spans the approve', async () => {
       const run = await runNearDeadline()
       const held = run.host.holdNext()
-      await vi.advanceTimersByTimeAsync(POLL) // failRun at the deadline
+      await vi.advanceTimersByTimeAsync(POLL) // the deadline read
       run.host.answer = () => waitingAnswer(A, { expiresAt: EXP_A })
       await run.suspended(A, EXP_A)
       run.host.answer = pendingAnswer
@@ -1040,7 +943,6 @@ describe('approval pause', () => {
       expect(run.entryCount()).toBe(0)
       expect(apologies(run)).toBe(0)
       expect(run.stream.close).not.toHaveBeenCalled()
-      expect(run.rpc.cancelTask).not.toHaveBeenCalled()
       await expectReadsRising(run)
       expect(run.host.reads).toBeGreaterThan(reads)
       await expectDeliveredByPoll(run)
@@ -1086,15 +988,14 @@ describe('approval pause', () => {
       return run
     }
 
-    it('(i) B’s prompt edit fails: the loop polls and the deadline apologises once', async () => {
+    it('(i) B’s prompt edit fails: the loop polls to the deadline and shows no apology', async () => {
       const run = await overwrite('fails')
       await expectReadsRising(run, 3)
 
-      await vi.advanceTimersByTimeAsync(DEADLINE - 3 * POLL - 10_000)
+      await vi.advanceTimersByTimeAsync(DEADLINE + MIN)
+      expect(jsonLines(logs.warn, 'result_poll_deadline_reached')).toHaveLength(1)
+      await expectReadsConstant(run, 10 * MIN)
       expect(apologies(run)).toBe(0)
-      await vi.advanceTimersByTimeAsync(MIN)
-      expect(apologies(run)).toBe(1)
-      expect(run.rpc.cancelTask).toHaveBeenCalledTimes(1)
     })
 
     it('(i) B’s prompt edit fails: a typed /approve reaches sendApproval for B', async () => {
@@ -1231,7 +1132,6 @@ describe('approval pause', () => {
       expect(run.fake.edits).toHaveLength(edits)
       expect(run.entry()).toBe(entryB)
       expect(run.entry()?.actionToken).toBe(entryB?.actionToken)
-      expect(run.rpc.cancelTask).not.toHaveBeenCalled()
       await expectReadsConstant(run, 2 * HOUR)
       await run.decide('/approve')
       expect(run.rpc.sendApproval.mock.calls.at(-1)?.[1]).toBe(B)
@@ -1317,7 +1217,6 @@ describe('approval pause', () => {
       expect(run.entry()?.requestId).toBe(B)
       await expectReadsConstant(run, 2 * HOUR)
       expect(run.host.reads).toBe(reads + 2)
-      expect(run.rpc.cancelTask).not.toHaveBeenCalled()
       await run.decide('/approve')
       expect(run.rpc.sendApproval.mock.calls.at(-1)?.[1]).toBe(B)
     })
@@ -1402,7 +1301,7 @@ describe('approval pause', () => {
     })
   })
 
-  describe('a failRun read that rejects after a decision leaves the run', () => {
+  describe('a loop read that rejects after a decision leaves the run', () => {
     async function rejectAfterApprove(
       run: Run,
       held: ReturnType<Run['host']['holdNext']>
@@ -1420,14 +1319,12 @@ describe('approval pause', () => {
       expect(jsonLines(logs.error, 'result_poll_failed').length).toBeGreaterThan(0)
       expect(run.fake.edits).toHaveLength(edits)
       expect(run.fake.lastEdit()?.content).toBe(APPROVED)
-      expect(run.rpc.cancelTask).not.toHaveBeenCalled()
       await expectReadsRising(run)
       await expectDeliveredByPoll(run)
     }
 
     it('before the poll deadline', async () => {
       const { run, held } = await runWithHeldLoopRead()
-      await vi.advanceTimersByTimeAsync(5 * MIN) // the run timer starts failRun
       await rejectAfterApprove(run, held)
     })
 
@@ -1439,11 +1336,11 @@ describe('approval pause', () => {
     })
   })
 
-  describe('a deadline failRun that returns without ending the run keeps the loop', () => {
+  describe('the poll deadline around a live run', () => {
     it('(R88 a) a progress event during its read, then the read rejects', async () => {
       const run = await runNearDeadline()
       const held = run.host.holdNext()
-      await vi.advanceTimersByTimeAsync(POLL) // failRun at the deadline
+      await vi.advanceTimersByTimeAsync(POLL) // the deadline read
       const reads = run.host.reads
 
       run.stream.options.onProgress([STEP])
@@ -1451,28 +1348,31 @@ describe('approval pause', () => {
       await settle()
 
       expect(jsonLines(logs.error, 'result_poll_failed')).toHaveLength(1)
-      expect(run.fake.lastEdit()?.content).toContain(TIMED_OUT_TEXT)
+      expect(jsonLines(logs.warn, 'result_poll_deadline_reached')).toHaveLength(0)
+      expect(apologies(run)).toBe(0)
       expect(run.stream.close).not.toHaveBeenCalled()
       await expectReadsRising(run)
       expect(run.host.reads).toBeGreaterThan(reads)
       await expectDeliveredByPoll(run)
     })
 
-    it('(R88 b i) a latched completion with the Host still pending ends the loop at the deadline', async () => {
+    it('(R88 b i) a completion the Host still reports pending stops the loop at the deadline', async () => {
       const run = await startRun(ChannelReader)
       await vi.advanceTimersByTimeAsync(POLL)
       await run.terminal('completed')
       expect(run.fake.lastEdit()?.content).toBe(SYNCING)
-      const closes = run.stream.close.mock.calls.length
+      expect(run.stream.close).toHaveBeenCalled()
       await vi.advanceTimersByTimeAsync(DEADLINE - 2 * POLL)
       expect(run.host.reads).toBeGreaterThan(800)
       const reads = run.host.reads
 
       await vi.advanceTimersByTimeAsync(POLL)
 
-      expect(run.host.reads).toBe(reads)
-      expect(run.stream.close.mock.calls.length).toBe(closes + 1)
+      // The deadline read is the last one.
+      expect(run.host.reads).toBe(reads + 1)
+      expect(jsonLines(logs.warn, 'result_poll_deadline_reached')).toHaveLength(1)
       await expectReadsConstant(run, 10 * MIN)
+      expect(run.fake.lastEdit()?.content).toBe(SYNCING)
     })
 
     it('(R88 b ii) a completed terminal’s delivery in flight at the deadline delivers', async () => {
@@ -1484,11 +1384,12 @@ describe('approval pause', () => {
 
       await vi.advanceTimersByTimeAsync(POLL) // the deadline
 
+      // The loop joined the terminal's read instead of issuing its own.
       expect(run.host.reads).toBe(reads)
-      expect(run.stream.close).toHaveBeenCalled()
       held.read().resolve(completedAnswer(ANSWER))
       await terminal
       expect(delivered(run)).toBe(true)
+      expect(run.stream.close).toHaveBeenCalled()
       await expectReadsConstant(run, 10 * MIN)
     })
   })
@@ -1516,7 +1417,6 @@ describe('approval pause', () => {
         expect(run.fake.edits).toHaveLength(edits)
         expect(run.entryCount()).toBe(0)
         await expectReadsRising(run)
-        expect(run.rpc.cancelTask).not.toHaveBeenCalled()
         run.stream.options.onProgress([STEP])
         await settle()
         expect(run.fake.lastEdit()?.content).toContain('⏳ Processing your request...')
@@ -1543,7 +1443,6 @@ describe('approval pause', () => {
 
       expect(run.entryCount()).toBe(0)
       await expectReadsRising(run)
-      expect(run.rpc.cancelTask).not.toHaveBeenCalled()
       await expectDeliveredByPoll(run)
       await vi.advanceTimersByTimeAsync(EXP_A - Date.now())
       await run.sweep()
@@ -1579,7 +1478,6 @@ describe('approval pause', () => {
     async function expectOneAcknowledgement(run: Run): Promise<void> {
       expect(run.fake.editTexts().filter(text => text === APPROVED)).toHaveLength(1)
       noReplyContains(run, 'No pending approval found')
-      expect(run.rpc.cancelTask).not.toHaveBeenCalled()
       expect(run.entryCount()).toBe(0)
       const reads = run.host.reads
       await vi.advanceTimersByTimeAsync(5 * POLL)
@@ -1636,7 +1534,6 @@ describe('approval pause', () => {
       expect(entry?.requestId).toBe(A)
       expect(entry?.actionToken).not.toBe(firstToken)
       await expectReadsConstant(run, 2 * HOUR)
-      expect(run.rpc.cancelTask).not.toHaveBeenCalled()
 
       await clickWithToken(run, firstToken)
       expect(run.fake.sent.at(-1)?.content).toContain('No pending approval found')
@@ -1688,7 +1585,6 @@ describe('approval pause', () => {
       await expectRePosted(run, firstToken)
       await vi.advanceTimersByTimeAsync(DEADLINE + MIN)
       expect(apologies(run)).toBe(0)
-      expect(run.rpc.cancelTask).not.toHaveBeenCalled()
     })
   })
 
@@ -1813,7 +1709,6 @@ describe('approval pause', () => {
 
       await vi.advanceTimersByTimeAsync(DEADLINE + MIN)
       expect(apologies(run)).toBe(0)
-      expect(run.rpc.cancelTask).not.toHaveBeenCalled()
       await expectBPrompted(run)
     })
   })
@@ -1924,12 +1819,12 @@ describe('approval pause', () => {
       return run
     }
 
-    /** R88 (b): the Host answers pending until the deadline; the run ends syncing. */
+    /** R88 (b): the Host answers pending until the deadline; the reads stop and the status stays syncing. */
     async function endsSyncing(run: Run) {
-      const closes = run.stream.close.mock.calls.length
+      expect(run.stream.close).toHaveBeenCalled()
       await vi.advanceTimersByTimeAsync(DEADLINE + MIN)
+      expect(jsonLines(logs.warn, 'result_poll_deadline_reached')).toHaveLength(1)
       await expectReadsConstant(run, 5 * MIN)
-      expect(run.stream.close.mock.calls.length).toBeGreaterThan(closes)
       expect(statusLast(run)?.content).toContain(SYNCING)
     }
 

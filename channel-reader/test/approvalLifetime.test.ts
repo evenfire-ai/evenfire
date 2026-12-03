@@ -195,7 +195,6 @@ describe('approval lifetime', () => {
       expect(close?.content).toBe(APPROVAL_EXPIRED_TEXT)
       expect(hasButtons(close?.options)).toBe(false)
       expect(run.entryCount()).toBe(0)
-      expect(run.rpc.cancelTask).not.toHaveBeenCalled()
     })
 
     it('R15: a click the Host refuses as expired is answered, then the sweep closes the prompt', async () => {

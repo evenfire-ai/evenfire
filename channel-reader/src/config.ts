@@ -54,18 +54,6 @@ export interface Config {
   // provider signature verification. Empty token disables the listener.
   channelReaderHandoffPort: number
   channelReaderHandoffToken: string
-
-  /**
-   * Silence cap for one Slack, Telegram, or Teams progress run. It resets
-   * while mcp-host still reports the task pending, and while progress events
-   * arrive. It is not armed while an approval prompt waits for the user: the
-   * approval's own expiry ends that wait. It does not cover email. When it
-   * fires, the reader edits the acknowledgement to an error and asks mcp-host
-   * to cancel. While mcp-host is unreachable it shows the error, keeps polling
-   * until the poll deadline and cancels only then. Cancel does not free the
-   * conversation if that executor never settles. Override with CLERUM_CHANNEL_RUN_TIMEOUT_MS. Default is 5 minutes.
-   */
-  channelRunTimeoutMs: number
 }
 
 function getEnv(key: string, defaultValue?: string): string | undefined {
@@ -96,19 +84,6 @@ function getEnvInt(key: string, defaultValue: number): number {
   if (!value) return defaultValue
   const parsed = parseInt(value, 10)
   return isNaN(parsed) ? defaultValue : parsed
-}
-
-function requireBoundedInt(key: string, defaultValue: number): number {
-  const raw = process.env[key]
-  if (raw === undefined) return defaultValue
-  if (!/^\d+$/.test(raw)) {
-    throw new Error(`${key} must be a positive integer up to 2147483647`)
-  }
-  const value = Number(raw)
-  if (!Number.isSafeInteger(value) || value < 1 || value > 2_147_483_647) {
-    throw new Error(`${key} must be a positive integer up to 2147483647`)
-  }
-  return value
 }
 
 /**
@@ -192,5 +167,4 @@ export const config: Config = {
   attachmentMaxBytes: getEnvInt('CLERUM_ATTACHMENT_MAX_BYTES', 52_428_800),
   channelReaderHandoffPort: getEnvInt('CLERUM_CHANNEL_READER_HANDOFF_PORT', 8099),
   channelReaderHandoffToken: getEnv('CLERUM_CHANNEL_READER_HANDOFF_TOKEN', '')!,
-  channelRunTimeoutMs: requireBoundedInt('CLERUM_CHANNEL_RUN_TIMEOUT_MS', 5 * 60 * 1000),
 }

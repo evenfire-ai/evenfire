@@ -285,7 +285,6 @@ export interface ReaderInternals {
 }
 
 export interface ReaderOptions {
-  runTimeoutMs?: number
   sendApproval?: (...args: unknown[]) => Promise<{ success: boolean; error?: string }>
   sendDenial?: (...args: unknown[]) => Promise<{ success: boolean; error?: string }>
 }
@@ -312,7 +311,6 @@ export function buildReader(
     ),
     getTaskResult: host.getTaskResult,
     getBaseUrl: () => 'http://mcp-host.test',
-    cancelTask: vi.fn(async () => undefined),
     sendApproval: vi.fn(options.sendApproval ?? (async () => ({ success: true }))),
     sendDenial: vi.fn(options.sendDenial ?? (async () => ({ success: true }))),
   }
@@ -320,7 +318,6 @@ export function buildReader(
     rpcClient: rpc as never,
     notificationDeliveryClient: null,
     adapters: new Map(adapters.map(adapter => [adapter.channelType, adapter])),
-    runTimeoutMs: options.runTimeoutMs ?? 5 * 60 * 1000,
   })
   const reader = instance as unknown as ReaderInternals
   return {

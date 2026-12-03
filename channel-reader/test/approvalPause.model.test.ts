@@ -22,9 +22,12 @@
  * not when the terminal runs.
  *
  * Unmodelled: R10-P (the pause shown at the terminal, the read answers
- * pending, then the run ends the R88 (b) way) and R47-T (a prompt whose edit
- * failed, then the same ending) are not generated, because the model's Host
- * answers completed right after a completed terminal. Both are filed.
+ * pending, then the reads stop at the deadline, R88 (b)) and R47-T (a prompt
+ * whose edit failed, then the same) are not generated, because the model's
+ * Host answers completed right after a completed terminal. Both are filed.
+ *
+ * The reader never ends a run and never cancels the Host task: past the poll
+ * deadline it stops reading and the status message keeps what it showed.
  */
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import fc from 'fast-check'
@@ -64,11 +67,6 @@ const DEADLINE = 30 * MIN
 /** `RESULT_POLL_FALLBACK_INTERVAL_MS` in `src/main.ts`: the poll loop's sleep. */
 const POLL_SLEEP_MS = 2 * SECOND
 const NOW = new Date('2026-12-01T10:00:00.000Z').getTime()
-/**
- * The run timer is kept out of the model: the poll deadline ends a running run.
- * A timer delay above 2^31 - 1 ms fires at once, so the value stays below it.
- */
-const RUN_TIMEOUT = 24 * DAY
 /** The Host stamps each request id once with this lifetime. */
 const APPROVAL_LIFETIME = 7 * DAY
 const ANSWER = 'model-final-answer'
@@ -108,15 +106,15 @@ interface Model {
   terminalSeen: boolean
   /** False after a terminal, a stream error, a stream loss or the run's close. */
   streamAlive: boolean
-  /** A Host terminal with status completed or failed arrived (`completionAnnounced`). */
-  completionAnnounced: boolean
+  /** A Host terminal with status completed or failed arrived. */
+  terminalAnnounced: boolean
   /** The pause the model showed when the Host terminal arrived. */
   shownAtTerminal: string | undefined
   /** The Host was down when the terminal ran, so the terminal's read threw. */
   terminalReadThrew: boolean
 }
 
-type ReadKind = 'handler' | 'failRun' | 'final'
+type ReadKind = 'handler' | 'final'
 interface ReadRecord {
   serial: number
   kind: ReadKind
@@ -178,14 +176,18 @@ interface Real {
   finalCommitted: boolean
   /** A Host terminal with status cancelled ended the run. */
   terminalEnded: boolean
-  /** `fake.edits` length and cancel count when the model last entered a pause (F1). */
-  pausedAt: { edits: number; cancels: number }
+  /** `fake.edits` length when the model last entered a pause (F1). */
+  pausedAt: { edits: number }
   /** Ids prompted again after the Host accepted their decision (R39, R40). */
   repromptedAfterAccept: Set<string>
   /** Pending poll-loop sleeps (K2, R88), counted from the run's start. */
   sleeps: { pending: number }
-  /** The serial of a failRun read that returned after the decision epoch moved (F10). */
-  failRunEpochMoved: number | undefined
+  /**
+   * A time at which the run certainly moved its poll deadline: its start, an
+   * accepted decision or a recovery. The deadline is never earlier than this
+   * plus DEADLINE.
+   */
+  deadlineMovedAt: number
   violations: string[]
 }
 
@@ -199,13 +201,14 @@ const witness = {
   hostEventRecoveries: 0,
   hostDownReads: 0,
   suspendedAgainRuns: 0,
-  failRunRaces: 0,
+  decisionsAfterDeadline: 0,
   handlerEntryWrites: 0,
   sweepCloses: 0,
   pausedEndings: 0,
   r88bEndings: 0,
   postTerminalNamed: 0,
   runningEndings: 0,
+  stalePromptEndings: 0,
 }
 
 function stamp(r: Real, requestId: string): number {
@@ -277,10 +280,11 @@ function runEntry(r: Real): Entry | undefined {
 function recover(r: Real): void {
   if (r.m.phase.kind !== 'paused') return
   r.m.phase = { kind: 'running' }
+  r.deadlineMovedAt = Date.now()
   witness.recoveries += 1
 }
 
-/** The run is final: the answer, the apology, the close or a cancelled terminal. */
+/** The run is final: the answer, a Host error result, the close or a cancelled terminal. */
 function syncDone(r: Real): void {
   const m = r.m
   if (m.phase.kind === 'done') return
@@ -289,7 +293,6 @@ function syncDone(r: Real): void {
     m.answerDelivered ||
     r.finalCommitted ||
     r.terminalEnded ||
-    r.run.rpc.cancelTask.mock.calls.length > 0 ||
     r.run.fake.edits.some(e => e.content === APPROVAL_EXPIRED_TEXT)
   if (ended) {
     m.phase = { kind: 'done' }
@@ -302,7 +305,6 @@ function readKind(): ReadKind {
   Error.stackTraceLimit = 60
   const stack = new Error().stack ?? ''
   Error.stackTraceLimit = limit
-  if (stack.includes('failRun')) return 'failRun'
   if (stack.includes('deliverFinalResult')) return 'final'
   return 'handler'
 }
@@ -311,7 +313,7 @@ async function setup(s: fc.Scheduler, channelType: ChannelType, m: Model): Promi
   // The run starts its poll loop while it starts, so the count starts first.
   const sleeps = { pending: 0 }
   current = sleeps
-  const run = await startRun(ChannelReader, { channelType, runTimeoutMs: RUN_TIMEOUT })
+  const run = await startRun(ChannelReader, { channelType })
   const r: Real = {
     run,
     m,
@@ -337,25 +339,12 @@ async function setup(s: fc.Scheduler, channelType: ChannelType, m: Model): Promi
     promptOf: new Map(),
     finalCommitted: false,
     terminalEnded: false,
-    pausedAt: { edits: 0, cancels: 0 },
+    pausedAt: { edits: 0 },
     repromptedAfterAccept: new Set(),
     sleeps,
-    failRunEpochMoved: undefined,
+    deadlineMovedAt: Date.now(),
     violations: [],
   }
-  // F10 (X23): a failRun call whose read returned after the decision epoch
-  // moved makes no apology edit and no cancel. A decision accepted after the
-  // read returned, while the apology is posted, is outside F10.
-  const noteEnding = (what: string) => {
-    if (r.failRunEpochMoved !== undefined) {
-      violation(r, `F10: ${what} after failRun read ${r.failRunEpochMoved} saw the epoch move`)
-    }
-  }
-  run.rpc.cancelTask.mockImplementation(async () => {
-    // Only failRun's cancel; a delivered `failed` answer cancels too (`src/main.ts:2593`).
-    if (readKind() === 'failRun') noteEnding('cancelTask')
-    return undefined
-  })
   const rpc = run.rpc as unknown as Record<string, unknown>
   rpc.getTaskResult = vi.fn(() => {
     run.host.reads += 1
@@ -380,16 +369,11 @@ async function setup(s: fc.Scheduler, channelType: ChannelType, m: Model): Promi
       issuedAfterTerminal: m.terminalSeen,
     }
     r.reads.set(serial, record)
-    // A new failRun call: the earlier call has returned or ended the run.
-    if (record.kind === 'failRun') r.failRunEpochMoved = undefined
     return boundary(r, () => {
       // The run handles this answer in the microtasks that follow, before the
       // scheduler releases anything else.
       r.lastAnsweredRead = serial
       record.answered = true
-      if (record.kind === 'failRun' && record.epoch < m.decisionEpoch) {
-        r.failRunEpochMoved = serial
-      }
       if (named && record.epoch < m.decisionEpoch) witness.staleAnswers += 1
       if (named && serial < m.entryReadOrder) witness.olderAnswers += 1
       if (named && m.terminalSeen && !record.issuedAfterTerminal) witness.postTerminalNamed += 1
@@ -479,9 +463,10 @@ async function setup(s: fc.Scheduler, channelType: ChannelType, m: Model): Promi
       if (outcome === 'transportFails') return TRANSPORT_FAILED
       if (outcome === 'refuses') return { success: false, error: 'approval refused' }
       // The run records the accepted decision before its next await (X20).
-      if (Array.from(r.reads.values()).some(read => read.kind === 'failRun' && !read.answered)) {
-        witness.failRunRaces += 1
+      if (r.sleeps.pending === 0 && m.phase.kind === 'running' && !m.terminalSeen) {
+        witness.decisionsAfterDeadline += 1
       }
+      r.deadlineMovedAt = Date.now()
       m.decisionEpoch += 1
       m.decisionAccepted = true
       if (requestId !== undefined) m.decidedIds.add(requestId)
@@ -498,7 +483,6 @@ async function setup(s: fc.Scheduler, channelType: ChannelType, m: Model): Promi
   const edit = adapter.editMessage as (...args: unknown[]) => Promise<void>
   adapter.editMessage = vi.fn((...args: unknown[]) => {
     const [, messageId, content, options] = args as [string, string, string, never]
-    if (String(content).includes(TIMED_OUT_TEXT)) noteEnding('timeout apology')
     const isStatus = messageId === r.statusMessageId
     const prompt = isStatus && hasButtons(options) ? r.promptQueue.shift() : undefined
     r.editsIssued += 1
@@ -519,10 +503,7 @@ async function setup(s: fc.Scheduler, channelType: ChannelType, m: Model): Promi
       syncDone(r)
       if (prompt && !m.terminalSeen && m.phase.kind !== 'done' && runEntry(r) === prompt) {
         m.phase = { kind: 'paused', requestId: prompt.requestId, expiresAt: prompt.expiresAt }
-        r.pausedAt = {
-          edits: r.run.fake.edits.length,
-          cancels: r.run.rpc.cancelTask.mock.calls.length,
-        }
+        r.pausedAt = { edits: r.run.fake.edits.length }
       }
     })
   })
@@ -539,7 +520,7 @@ function checkAtRest(r: Real): void {
   syncDone(r)
   const m = r.m
   expect(r.unexpectedRejections).toEqual([])
-  // F7, F9, F10, F13 and the checks recorded at the boundary.
+  // F7, F9, F13 and the checks recorded at the boundary.
   expect(r.violations.join('\n')).toBe('')
   // L5: no decision is in flight at rest.
   for (const entry of r.run.reader.pendingApprovals.values()) {
@@ -553,8 +534,8 @@ function checkAtRest(r: Real): void {
       expect(later.content).not.toContain(APPROVAL_EXPIRED_TEXT)
     }
   }
-  // K3-shaped: a run cancels the Host task at most once.
-  expect(r.run.rpc.cancelTask.mock.calls.length).toBeLessThanOrEqual(1)
+  // The reader never shows the timed-out text: no Host `timeout` terminal is generated.
+  expect(r.outputs.some(o => o.content.includes(TIMED_OUT_TEXT))).toBe(false)
   if (r.closeExpected !== undefined) {
     // L3 and K3: the sweep's close is one edit to the expiry text with no buttons.
     witness.sweepCloses += 1
@@ -576,7 +557,7 @@ function checkAtRest(r: Real): void {
     expect(lastIssued && hasButtons(lastIssued.options)).toBe(true)
     expect(lastIssued && r.run.fake.applied.includes(lastIssued)).toBe(true)
     // F1: while the token is set, only the prompt, an acknowledgement or the
-    // close reaches the status message, and the task is not cancelled.
+    // close reaches the status message.
     for (const e of r.run.fake.edits.slice(r.pausedAt.edits)) {
       if (e.messageId !== r.statusMessageId) continue
       expect(
@@ -585,7 +566,6 @@ function checkAtRest(r: Real): void {
           e.content === APPROVAL_EXPIRED_TEXT
       ).toBe(true)
     }
-    expect(r.run.rpc.cancelTask.mock.calls.length).toBe(r.pausedAt.cancels)
   } else if (entry && m.phase.kind === 'running') {
     // L1: an entry with no pause is one of three. Its prompt was never posted
     // (R47, R50 with its edit held, and R47-T; R24 is a sync-site case outside
@@ -596,7 +576,7 @@ function checkAtRest(r: Real): void {
     const expired = entry.expiresAt !== null && Date.now() >= entry.expiresAt
     expect(
       // The shown-at-terminal term: the entry stays until the poll delivers the
-      // answer or failRun ends the run (A1-6, X26).
+      // answer (A1-6, X26).
       !posted ||
         expired ||
         (m.terminalSeen &&
@@ -608,9 +588,15 @@ function checkAtRest(r: Real): void {
         `edits=${JSON.stringify(r.run.fake.edits.map(e => [e.content.slice(0, 40), hasButtons(e.options), r.run.fake.applied.includes(e)]))}`
     ).toBe(true)
   }
-  // R88 a: a run that is not done, holds no token and has no latch set keeps
-  // a poll loop (a pending sleep; at rest no read or failRun is in flight).
-  if (m.phase.kind === 'running' && !r.finalCommitted && !m.completionAnnounced) {
+  // R88 a: before its poll deadline, a run that is not done, holds no token
+  // and has seen no Host terminal keeps a poll loop (a pending sleep; at rest
+  // no read is in flight). Past the deadline the loop has stopped.
+  if (
+    m.phase.kind === 'running' &&
+    !r.finalCommitted &&
+    !m.terminalAnnounced &&
+    Date.now() < r.deadlineMovedAt + DEADLINE
+  ) {
     expect(r.sleeps.pending).toBe(1)
   }
 }
@@ -720,12 +706,10 @@ class Advance implements Cmd {
     if (atRestBefore) syncDone(r)
     const wasPaused = atRestBefore && m.phase.kind === 'paused'
     const reads = r.run.host.reads
-    const cancels = r.run.rpc.cancelTask.mock.calls.length
     await vi.advanceTimersByTimeAsync(this.ms)
     if (wasPaused) {
-      // K1 and F1: while the token is set the run reads nothing and cancels nothing.
+      // K1: while the token is set the run reads nothing.
       expect(r.run.host.reads).toBe(reads)
-      expect(r.run.rpc.cancelTask.mock.calls.length).toBe(cancels)
     }
     if (atRestBefore) {
       // K2: one poll loop. Each loop waits on its held read, so one loop issues
@@ -802,7 +786,6 @@ class HostEvent implements Cmd {
     syncDone(r)
     const wasPaused = m.phase.kind === 'paused'
     const reads = r.run.host.reads
-    const cancels = r.run.rpc.cancelTask.mock.calls.length
     const edits = r.run.fake.edits.length
     const entryBefore = runEntry(r)
     if (wasPaused) {
@@ -816,7 +799,6 @@ class HostEvent implements Cmd {
       expect(runEntry(r)).toBeUndefined()
       expect(r.run.fake.edits.length).toBe(edits)
       expect(r.run.host.reads).toBe(reads)
-      expect(r.run.rpc.cancelTask.mock.calls.length).toBe(cancels)
     } else {
       // F12: the recovery runs only while the token is set.
       expect(runEntry(r)).toBe(entryBefore)
@@ -862,7 +844,7 @@ class Terminal implements Cmd {
     r.answer =
       this.status === 'completed' ? { kind: 'completed' } : { kind: 'ended', status: this.status }
     if (this.status === 'cancelled') r.terminalEnded = true
-    else m.completionAnnounced = true
+    else m.terminalAnnounced = true
     track(r, r.run.terminal(this.status, this.reason))
     await atRest(r)
   }
@@ -916,10 +898,10 @@ const [A, B] = IDS
  */
 const PREFIXES: Record<string, () => Cmd[]> = {
   none: () => [],
-  // X23: a failRun read is in flight when the Host accepts a decision. A failed
-  // prompt edit leaves the entry with the token unset, so the loop reaches the
-  // deadline while the user can still decide.
-  failRunRace: () => [
+  // A failed prompt edit leaves the entry with the token unset, so the loop
+  // reaches the deadline and stops while the user can still decide; the
+  // accepted decision restarts it.
+  decisionAfterDeadline: () => [
     new PromptEdit(true),
     new Suspended(A),
     new Drain(),
@@ -1008,7 +990,7 @@ function newModel(): Model {
     entryReadOrder: 0,
     terminalSeen: false,
     streamAlive: true,
-    completionAnnounced: false,
+    terminalAnnounced: false,
     shownAtTerminal: undefined,
     terminalReadThrew: false,
   }
@@ -1090,7 +1072,6 @@ describe('approval pause model', () => {
             checkAtRest(r)
             const wasPaused = m.phase.kind === 'paused'
             const reads = r.run.host.reads
-            const cancels = r.run.rpc.cancelTask.mock.calls.length
             for (let minute = 0; minute <= 31; minute += 1) {
               await vi.advanceTimersByTimeAsync(MIN)
             }
@@ -1104,28 +1085,25 @@ describe('approval pause model', () => {
             expect(r.outputs.length).toBe(outputsAfter)
             syncDone(r)
             if (wasPaused) {
-              // K1 and F1 in steady state: an undecided prompt is never polled or
-              // cancelled, and it stays on screen.
+              // K1 and F1 in steady state: an undecided prompt is never polled,
+              // and it stays on screen.
               witness.pausedEndings += 1
               expect(m.phase.kind).toBe('paused')
               expect(r.run.host.reads).toBe(reads)
-              expect(r.run.rpc.cancelTask.mock.calls.length).toBe(cancels)
               expect(r.outputs.filter(o => o.status).at(-1)?.buttons).toBe(true)
             } else {
               witness.runningEndings += 1
               expect(r.sleeps.pending).toBe(0)
-              // L2: after an accepted decision the run reaches a final message or
-              // the 30-minute apology.
-              // A1-5, R88 b (`C1-C5-r6.md:177`): a run latched by
-              // `completionAnnounced` with no delivery ends with "Final response
-              // is still syncing.", as at R.
-              const r88b = m.completionAnnounced && !m.answerDelivered && m.phase.kind !== 'done'
+              // The reader ends no run: one the Host never ends keeps its last
+              // status with the reads stopped (the quiet check above).
+              // A1-5, R88 b (`C1-C5-r6.md:177`): a run whose Host terminal
+              // arrived with no delivery keeps "Final response is still
+              // syncing.", as at R.
+              const r88b = m.terminalAnnounced && !m.answerDelivered && m.phase.kind !== 'done'
               if (r88b) {
                 witness.r88bEndings += 1
                 const last = r.run.fake.edits.filter(e => e.messageId === r.statusMessageId).at(-1)
                 expect(last?.content).toContain('Final response is still syncing.')
-              } else if (m.decisionAccepted) {
-                expect(m.phase.kind).toBe('done')
               }
             }
             // L1 and L3: once the approval's expiry has passed, the sweep closes
@@ -1137,10 +1115,18 @@ describe('approval pause model', () => {
             // The run's last write to the status message carries no buttons. The
             // provider may reject that write (R22, X18 log it), so the check reads
             // the edits the run issued, not the ones the channel applied.
+            // Exception: a run that left a pause with no edit (a recovery) and
+            // that the Host never ended keeps the stale prompt; its entry is
+            // gone (above), so a click on it finds no pending approval.
             const lastStatus = r.run.fake.edits
               .filter(edit => edit.messageId === r.statusMessageId)
               .at(-1)
-            expect(lastStatus ? hasButtons(lastStatus.options) : false).toBe(false)
+            const lastHasButtons = lastStatus ? hasButtons(lastStatus.options) : false
+            if (m.phase.kind === 'running') {
+              if (lastHasButtons) witness.stalePromptEndings += 1
+            } else {
+              expect(lastHasButtons).toBe(false)
+            }
             if (wasPaused) expect(lastStatus?.content).toBe(APPROVAL_EXPIRED_TEXT)
             checkAtRest(r)
             runs += 1

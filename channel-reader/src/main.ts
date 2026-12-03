@@ -529,7 +529,6 @@ type ChannelReaderRpcClient = Pick<
   | 'getCronResults'
   | 'acknowledgeCronResult'
 > & {
-  cancelTask?: RPCClient['cancelTask']
   authorizeProviderMessage?: RPCClient['authorizeProviderMessage']
   downloadWorkflowResultByRun?: RPCClient['downloadWorkflowResultByRun']
   confirmSlackLinkSession?: RPCClient['confirmSlackLinkSession']
@@ -549,8 +548,6 @@ export interface ChannelReaderOptions {
   channels?: CommunicationChannelCRD[]
   sleep?: (ms: number) => Promise<void>
   credentialsResolver?: { resolve(cc: CommunicationChannelCRD): Promise<ResolvedCredentials> }
-  /** Overrides CLERUM_CHANNEL_RUN_TIMEOUT_MS. */
-  runTimeoutMs?: number
 }
 
 export class ChannelReader {
@@ -590,7 +587,6 @@ export class ChannelReader {
   private workflowApprovalCoordinator: WorkflowApprovalCoordinator
   /** Timestamp (Date.now()) of the last periodic CommunicationChannel resync. */
   private lastChannelResyncAt: number = 0
-  private readonly runTimeoutMs: number
 
   constructor(options: ChannelReaderOptions = {}) {
     if (options.rpcClient) {
@@ -606,7 +602,6 @@ export class ChannelReader {
     this.channels = options.channels ?? []
     this.sleepImpl = options.sleep ?? (ms => new Promise(resolve => setTimeout(resolve, ms)))
     this.credentialsResolver = options.credentialsResolver ?? null
-    this.runTimeoutMs = options.runTimeoutMs ?? config.channelRunTimeoutMs
     this.workflowApprovalCoordinator = new WorkflowApprovalCoordinator({
       rpcClient: this.rpcClient,
       notificationDeliveryClient: this.notificationDeliveryClient,
@@ -2187,14 +2182,13 @@ export class ChannelReader {
 
       let finalDelivered = false
       let terminalDeliveryStarted = false
-      let completionAnnounced = false
       let finalDeliveryInFlight: Promise<boolean> | null = null
       // True while a result poll loop runs. The loop clears it when it exits.
       let pollLoopActive = false
       let approvalPromptDelivered = false
       // The request id of the approval prompt the chat shows and the user has
       // not decided. Set only after the prompt edit succeeded; while it is set
-      // the run makes no Host read and no run-timer cancel.
+      // the run makes no Host read.
       let undecidedRequestId: string | undefined
       // Latched by a Host terminal (event or read). No prompt starts after it,
       // and a prompt already queued drops its entry when it lands.
@@ -2214,36 +2208,17 @@ export class ChannelReader {
       let stream: { close: () => void; steps: ProgressStep[] } | undefined
       const closeStream = () => stream?.close()
       const streamSteps = () => stream?.steps ?? []
-      let runTimer: ReturnType<typeof setTimeout> | undefined
+      // The reader never ends a run: the Host owns its end. Progress events and
+      // an approval decision move the poll deadline; past it the reader stops
+      // reading and the stream stays open for a later terminal event.
       let pollDeadline = Date.now() + RESULT_POLL_FALLBACK_TIMEOUT_MS
-
-      const clearRunTimer = () => {
-        if (runTimer) clearTimeout(runTimer)
-        runTimer = undefined
-      }
-      const armRunTimer = () => {
-        clearRunTimer()
-        // A prompt the user has not decided is not a stuck run.
-        if (undecidedRequestId !== undefined) return
-        runTimer = setTimeout(() => {
-          void failRun('timed out')
-        }, this.runTimeoutMs)
-        runTimer.unref?.()
-      }
       const resetPollDeadline = () => {
         pollDeadline = Date.now() + RESULT_POLL_FALLBACK_TIMEOUT_MS
       }
       const noteRunActivity = (): boolean => {
         if (!acceptProgressUpdates) return false
-        armRunTimer()
         resetPollDeadline()
         return true
-      }
-      // A pending or waiting_approval answer re-arms the run timer, except while
-      // an approval prompt waits (armRunTimer returns then). Progress events and
-      // an approval decision also move the poll deadline.
-      const noteHostStillRunning = () => {
-        armRunTimer()
       }
 
       // The token as read once every queued status edit has settled and the
@@ -2256,66 +2231,6 @@ export class ChannelReader {
           await settled
         }
         return undecidedRequestId
-      }
-
-      // Resolves 'latched' when it returned at entry because a terminal delivery
-      // started or the Host announced completion; the poll loop then ends the run.
-      const failRun = async (reason: string): Promise<'latched' | undefined> => {
-        if (finalDelivered) return
-        if (terminalDeliveryStarted || completionAnnounced) return 'latched'
-        // A decision accepted while the read below is in flight moves the epoch;
-        // that run is the user's again, not a stuck one.
-        const failRunEpoch = approvalDecisionEpoch
-        try {
-          const delivered = await deliverFinalResult()
-          if (delivered) return
-          if ((await tokenAfterStatusEdits()) !== undefined) return
-          if (approvalDecisionEpoch !== failRunEpoch) return
-        } catch (err) {
-          logCaughtError('error', 'result_poll_failed', err, { taskId })
-          if ((await tokenAfterStatusEdits()) !== undefined) return
-          if (approvalDecisionEpoch !== failRunEpoch) return
-          // The host was unreachable. Keep polling until the deadline so a
-          // later completed answer can replace the apology.
-          if (Date.now() < pollDeadline) {
-            clearRunTimer()
-            const text = channelRunErrorText(reason)
-            try {
-              await editStatus(text, true)
-            } catch {
-              // The poll will try the answer again.
-            }
-            return
-          }
-        }
-        if (finalDelivered || terminalDeliveryStarted || completionAnnounced) return
-        finalDelivered = true
-        acceptProgressUpdates = false
-        clearRunTimer()
-        const text = channelRunErrorText(reason)
-        try {
-          await editStatus(text, true)
-        } catch {
-          try {
-            await adapter.sendMessage(
-              responseChannelId,
-              text,
-              this.replyTargetMessageId(msg),
-              undefined,
-              { runId: taskId }
-            )
-          } catch (err) {
-            logCaughtError('error', 'terminal_status_failed', err, { taskId })
-          }
-        }
-        this.clearPendingApprovalForTask(msg, taskId)
-        try {
-          await this.rpcClient.cancelTask?.(taskId, msg)
-        } catch {
-          // cancelTask logs the Slack-unrelated transport failure itself.
-        }
-        closeStream()
-        resolveOnce()
       }
 
       const deliverApprovalPrompt = async (params: {
@@ -2385,7 +2300,6 @@ export class ChannelReader {
             undecidedRequestId = undefined
             resetPollDeadline()
             acceptProgressUpdates = true
-            armRunTimer()
             // The loop stopped on the token; the decision restarts it.
             startResultPollingFallback()
             return editStatus(content)
@@ -2393,7 +2307,6 @@ export class ChannelReader {
         }
         this.pendingApprovals.set(approvalKey, entry)
         entryReadOrder = params.readOrder
-        clearRunTimer()
         const notification = withShellCardNotice(params.notification, params.shellCard)
         try {
           await editStatus(
@@ -2419,7 +2332,6 @@ export class ChannelReader {
                 return
               }
               undecidedRequestId = params.requestId
-              clearRunTimer()
             }
           )
         } catch (err) {
@@ -2432,13 +2344,12 @@ export class ChannelReader {
 
       // The approval expired (Host terminal approval_timeout, or the sweep at
       // expiresAt): replace the prompt with the expiry text and end the run.
-      // The Host already ended the task, so no cancel is sent. Rejects when the
-      // close edit fails; the caller logs it.
+      // The Host already ended the task. Rejects when the close edit fails; the
+      // caller logs it.
       const expireApprovalPrompt = async (): Promise<void> => {
         if (finalDelivered || terminalDeliveryStarted) return
         finalDelivered = true
         undecidedRequestId = undefined
-        clearRunTimer()
         const closing = editStatus(APPROVAL_EXPIRED_TEXT, true)
         this.clearPendingApprovalForTask(msg, taskId)
         closeStream()
@@ -2458,7 +2369,6 @@ export class ChannelReader {
           if (finalDelivered) return true
           if (!result || typeof result.status !== 'string') return false
           if (result.status === 'waiting_approval' && result.approval) {
-            noteHostStillRunning()
             await deliverApprovalPrompt({
               requestId: result.approval.requestId,
               userId: result.approval.userId,
@@ -2473,14 +2383,13 @@ export class ChannelReader {
             return false
           }
           if (result.status === 'pending' || result.status === 'waiting_approval') {
-            noteHostStillRunning()
             return false
           }
-          // Commit before any Slack edit so the silence timer cannot replace the answer.
+          // Commit before any channel edit so a later cancelled or timeout event
+          // cannot replace the answer.
           // A throw clears the latch so a later poll can retry.
           terminalDeliveryStarted = true
           hostTerminalSeen = true
-          clearRunTimer()
           acceptProgressUpdates = false
 
           try {
@@ -2531,13 +2440,7 @@ export class ChannelReader {
                   finalText
                 )
                 if (outcome === 'error') {
-                  try {
-                    await this.rpcClient.cancelTask?.(taskId, msg)
-                  } catch {
-                    // cancelTask logs the transport failure.
-                  }
                   finalDelivered = true
-                  clearRunTimer()
                   this.clearPendingApprovalForTask(msg, taskId)
                   console.error(
                     JSON.stringify({
@@ -2560,7 +2463,6 @@ export class ChannelReader {
                 }
               }
               finalDelivered = true
-              clearRunTimer()
               this.clearPendingApprovalForTask(msg, taskId)
               console.log(`[Main] Final result delivered for task ${taskId} via ${msg.channelType}`)
               if (result.attachments && result.attachments.length > 0) {
@@ -2592,13 +2494,7 @@ export class ChannelReader {
                 }
               }
               finalDelivered = true
-              clearRunTimer()
               this.clearPendingApprovalForTask(msg, taskId)
-              try {
-                await this.rpcClient.cancelTask?.(taskId, msg)
-              } catch {
-                // The task is already failed. Cancel is idempotent and does not free the conversation if the executor never settles.
-              }
               console.log(`[Main] Final error delivered for task ${taskId} via ${msg.channelType}`)
             } else {
               const finalText = formatFinalMessage(streamSteps(), 'Done.')
@@ -2612,16 +2508,13 @@ export class ChannelReader {
                 )
               }
               finalDelivered = true
-              clearRunTimer()
               this.clearPendingApprovalForTask(msg, taskId)
               console.log(`[Main] Final result delivered for task ${taskId} via ${msg.channelType}`)
             }
             return true
           } catch (err) {
             terminalDeliveryStarted = false
-            completionAnnounced = false
             acceptProgressUpdates = true
-            armRunTimer()
             throw err
           }
         })()
@@ -2656,19 +2549,6 @@ export class ChannelReader {
             timer.unref?.()
           })
           if (finalDelivered || undecidedRequestId !== undefined) return
-          if (Date.now() >= pollDeadline) {
-            const ended = await failRun('timed out')
-            if (finalDelivered || ended === 'latched') {
-              closeStream()
-              resolveOnce()
-              return
-            }
-            // An undecided prompt stops the loop and leaves the stream open.
-            if (undecidedRequestId !== undefined) return
-            // failRun returned with the run live (a decision during its read,
-            // or a deadline reset during it): keep reading.
-            continue
-          }
           try {
             const delivered = await deliverFinalResult()
             if (delivered) {
@@ -2678,6 +2558,15 @@ export class ChannelReader {
             }
           } catch (err) {
             logCaughtError('error', 'result_poll_failed', err, { taskId })
+          }
+          if (finalDelivered || undecidedRequestId !== undefined) return
+          if (Date.now() >= pollDeadline) {
+            // No cancel and no message: the Host ends the run, and the open
+            // stream still delivers a later terminal event.
+            console.warn(
+              JSON.stringify({ level: 'warn', msg: 'result_poll_deadline_reached', taskId })
+            )
+            return
           }
         }
       }
@@ -2692,7 +2581,6 @@ export class ChannelReader {
         acceptProgressUpdates = true
         startResultPollingFallback()
         resetPollDeadline()
-        armRunTimer()
       }
 
       stream = createProgressStream({
@@ -2700,7 +2588,7 @@ export class ChannelReader {
         taskId,
         source: msg,
         onProgress: (steps: ProgressStep[]) => {
-          // Silence, not wall-clock age, trips the cap. Tool progress is activity.
+          // Tool progress is activity: it moves the poll deadline.
           if (!noteRunActivity()) return
           void editStatus(formatProgressUpdate(steps))
         },
@@ -2826,7 +2714,7 @@ export class ChannelReader {
             return
           }
           // A terminal result already being posted must not be replaced by a
-          // later cancelled or timeout event. failRun uses the same flag.
+          // later cancelled or timeout event.
           if (finalDelivered || terminalDeliveryStarted) {
             closeStream()
             resolveOnce()
@@ -2835,7 +2723,6 @@ export class ChannelReader {
           if (terminal.status === 'cancelled' || terminal.status === 'timeout') {
             acceptProgressUpdates = false
             finalDelivered = true
-            clearRunTimer()
             await editStatus(
               terminal.status === 'timeout'
                 ? channelRunErrorText('timed out')
@@ -2845,23 +2732,14 @@ export class ChannelReader {
           } else if (terminal.status === 'failed' && terminal.error) {
             acceptProgressUpdates = false
             finalDelivered = true
-            clearRunTimer()
             await editStatus(
               msg.channelType === 'slack'
                 ? channelRunErrorText(terminal.error.message)
                 : `Error: ${terminal.error.message}`
             )
             this.clearPendingApprovalForTask(msg, taskId)
-            try {
-              await this.rpcClient.cancelTask?.(taskId, msg)
-            } catch {
-              // The task is already failed. Cancel is idempotent and does not free the conversation if the executor never settles.
-            }
           } else {
-            // The host already said this run completed. Do not let the silence
-            // cap discard the answer while the body is still being fetched.
-            completionAnnounced = true
-            clearRunTimer()
+            // The host already said this run completed: fetch the answer.
             try {
               const delivered = await deliverFinalResult()
               if (!delivered) {
@@ -2871,8 +2749,6 @@ export class ChannelReader {
                 )
               }
             } catch (err) {
-              completionAnnounced = false
-              armRunTimer()
               logCaughtError('error', 'terminal_result_fetch_failed', err, { taskId })
               startResultPollingFallback()
               await editStatus(
@@ -2934,7 +2810,6 @@ export class ChannelReader {
           resolveOnce()
         },
       })
-      armRunTimer()
       // A stream can lose the terminal event while still delivering tool
       // progress, so every Slack, Teams and Telegram run is backed by result reads.
       if (

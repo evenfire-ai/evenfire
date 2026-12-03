@@ -4,23 +4,20 @@
  * A real ChannelReader drives a real TelegramAdapter over a mocked grammy
  * `bot.api`; the Host client and the progress stream factory are mocked.
  * With `editMessageText` rejecting, every terminal text that the run must show
- * (the apology, the final answer, the error text, "Done.") is sent once as a
- * new message (S54); the pre-deadline failRun edit only logs (S54); a failed
- * progress edit is logged and the run goes on (S55). With the adapter
- * disconnected the apology and the error text log terminal_status_failed and
- * the task is still cancelled (S54).
+ * (the final answer, the error text, "Done.") is sent once as a new message
+ * (S54); a failed progress edit is logged and the run goes on (S55). With the
+ * adapter disconnected the error text logs terminal_status_failed (S54). The
+ * reader never cancels the task.
  */
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { ChannelAdapter } from '../src/types'
 import {
   type ChannelReaderClass,
   type HostAnswer,
-  TIMED_OUT_TEXT,
   buildReader,
   channelMessage,
   completedAnswer,
   deferred,
-  pendingAnswer,
   settle,
   streams,
 } from './approvalRunHarness'
@@ -132,12 +129,12 @@ describe('telegram runs whose status edits fail', () => {
   })
 
   /** A Telegram run on a connected adapter; the status message is sent. */
-  async function telegramRun(options: { runTimeoutMs?: number } = {}) {
+  async function telegramRun() {
     const telegram = new TelegramAdapter()
     await telegram.connect({ telegramBotToken: ['880001', 'fake-approval-bot'].join(':') })
     const bot = grammy.instances[0]
     if (!bot) throw new Error('the adapter did not create a bot')
-    const ctx = buildReader(ChannelReader, [telegram as ChannelAdapter], options)
+    const ctx = buildReader(ChannelReader, [telegram as ChannelAdapter])
     const before = streams.length
     await ctx.reader.handleMessageWithProgress(
       channelMessage('telegram', 'run the tool'),
@@ -174,20 +171,6 @@ describe('telegram runs whose status edits fail', () => {
   }
 
   describe('with editMessageText rejecting, each terminal text is sent once as a new message', () => {
-    it('the run-timer apology', async () => {
-      const run = await telegramRun({ runTimeoutMs: 1_000 })
-      editsFail(run)
-      run.ctx.host.answer = pendingAnswer
-
-      await vi.advanceTimersByTimeAsync(1_000)
-
-      await expectEditRejected(run)
-      expect(sentContaining(run, TIMED_OUT_TEXT)).toBe(1)
-      expect(run.ctx.rpc.cancelTask).toHaveBeenCalledTimes(1)
-      await vi.advanceTimersByTimeAsync(10 * POLL)
-      expect(sentContaining(run, TIMED_OUT_TEXT)).toBe(1)
-    })
-
     it('the final answer, logged as delivered only after the send resolves', async () => {
       const run = await telegramRun()
       editsFail(run)
@@ -223,7 +206,6 @@ describe('telegram runs whose status edits fail', () => {
 
       await expectEditRejected(run)
       expect(sentContaining(run, TOOL_ERROR)).toBe(1)
-      expect(run.ctx.rpc.cancelTask).toHaveBeenCalledTimes(1)
       await vi.advanceTimersByTimeAsync(10 * POLL)
       expect(sentContaining(run, TOOL_ERROR)).toBe(1)
     })
@@ -250,25 +232,9 @@ describe('telegram runs whose status edits fail', () => {
     })
   })
 
-  it('the failRun edit before the deadline logs status_edit_failed and sends nothing', async () => {
-    const run = await telegramRun({ runTimeoutMs: 1_000 })
-    editsFail(run)
-    run.ctx.host.answer = () => {
-      throw new Error('host unreachable')
-    }
-
-    await vi.advanceTimersByTimeAsync(1_000)
-
-    await expectEditRejected(run)
-    expect(jsonLines(errors, 'result_poll_failed').length).toBeGreaterThan(0)
-    expect(jsonLines(errors, 'status_edit_failed')).toHaveLength(1)
-    expect(run.bot.api.sendMessage).toHaveBeenCalledTimes(1)
-    expect(run.ctx.rpc.cancelTask).not.toHaveBeenCalled()
-  })
-
-  describe('with the adapter disconnected, the task is still cancelled', () => {
-    async function disconnectedRun(options: { runTimeoutMs?: number } = {}) {
-      const run = await telegramRun(options)
+  describe('with the adapter disconnected', () => {
+    async function disconnectedRun() {
+      const run = await telegramRun()
       await run.telegram.disconnect()
       return run
     }
@@ -278,20 +244,6 @@ describe('telegram runs whose status edits fail', () => {
         expect.objectContaining({ taskId: TASK_ID, message: 'telegram_not_connected' }),
       ])
     }
-
-    it('the apology logs terminal_status_failed', async () => {
-      const run = await disconnectedRun({ runTimeoutMs: 1_000 })
-      run.ctx.host.answer = pendingAnswer
-
-      await vi.advanceTimersByTimeAsync(1_000)
-
-      expectNotConnectedEdit()
-      expect(jsonLines(errors, 'terminal_status_failed')).toEqual([
-        expect.objectContaining({ taskId: TASK_ID, message: 'telegram_not_connected' }),
-      ])
-      expect(run.ctx.rpc.cancelTask).toHaveBeenCalledTimes(1)
-      expect(run.bot.api.editMessageText).not.toHaveBeenCalled()
-    })
 
     it('the error text logs terminal_status_failed', async () => {
       const run = await disconnectedRun()
@@ -307,7 +259,6 @@ describe('telegram runs whose status edits fail', () => {
       expect(jsonLines(errors, 'terminal_status_failed')).toEqual([
         expect.objectContaining({ taskId: TASK_ID, message: 'telegram_not_connected' }),
       ])
-      expect(run.ctx.rpc.cancelTask).toHaveBeenCalledTimes(1)
       expect(run.bot.api.editMessageText).not.toHaveBeenCalled()
     })
   })

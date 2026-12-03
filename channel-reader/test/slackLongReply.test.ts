@@ -57,10 +57,8 @@ function reader(options: {
   pending?: boolean
   edit?: ChannelAdapter['editMessage']
   send?: ChannelAdapter['sendMessage']
-  runTimeoutMs?: number
   getTaskResult?: () => Promise<unknown>
 }) {
-  const cancelTask = vi.fn(async () => undefined)
   const rpc = {
     sendMessage: vi.fn(async () => ({
       success: true,
@@ -75,7 +73,6 @@ function reader(options: {
             : { success: true, status: 'completed' as const, response: options.response ?? 'ok' })
     ),
     getBaseUrl: () => 'http://mcp-host.test',
-    cancelTask,
     sendApproval: vi.fn(async () => ({ success: true })),
   }
   const editMessage = options.edit ?? vi.fn(async () => undefined)
@@ -92,9 +89,8 @@ function reader(options: {
     rpcClient: rpc as never,
     notificationDeliveryClient: null,
     adapters: new Map(),
-    runTimeoutMs: options.runTimeoutMs ?? 60_000,
   })
-  return { instance, rpc, editMessage, sendMessage, cancelTask, adapter }
+  return { instance, rpc, editMessage, sendMessage, adapter }
 }
 
 function progressHandle(instance: InstanceType<typeof ChannelReader>) {
@@ -116,7 +112,7 @@ describe('Slack long replies', () => {
     const fence = '```\n' + 'const alpha = 1\n'.repeat(40) + '```\n'
     const text = `${prose}${fence}${'tail '.repeat(200)}`
     expect(text.slice(0, 4_000).includes(fence)).toBe(false)
-    const { instance, editMessage, sendMessage, cancelTask, adapter } = reader({ response: text })
+    const { instance, editMessage, sendMessage, adapter } = reader({ response: text })
     const handle = progressHandle(instance)
 
     await handle.handleMessageWithProgress(slackMessage('Write a long answer'), adapter)
@@ -134,10 +130,9 @@ describe('Slack long replies', () => {
     expect([lastEdit, ...posted].join('')).toBe(text)
     expect([lastEdit, ...posted].some(part => part.includes(fence))).toBe(true)
     expect(posted.length).toBeGreaterThan(0)
-    expect(cancelTask).not.toHaveBeenCalled()
   })
 
-  it('edits an error and cancels the task when Slack rejects the reply', async () => {
+  it('edits an error when Slack rejects the reply', async () => {
     vi.useFakeTimers()
     const editMessage = vi.fn(async (_channelId: string, _messageId: string, content: string) => {
       if (content.includes("couldn't finish")) return
@@ -147,7 +142,7 @@ describe('Slack long replies', () => {
       if (content.includes('Processing') || content.includes("couldn't finish")) return 'status-1'
       throw Object.assign(new Error('msg_too_long'), { data: { error: 'msg_too_long' } })
     })
-    const { instance, cancelTask, adapter } = reader({
+    const { instance, adapter } = reader({
       response: 'hello from the model',
       edit: editMessage,
       send: sendMessage,
@@ -161,10 +156,6 @@ describe('Slack long replies', () => {
 
       expect(editMessage.mock.calls.map(call => String(call[2])).at(-1)).toContain(
         "couldn't finish this request (Slack msg_too_long)"
-      )
-      expect(cancelTask).toHaveBeenCalledWith(
-        'task-long',
-        expect.objectContaining({ channelType: 'slack' })
       )
       const logged = consoleError.mock.calls.map(call => String(call[0])).join('\n')
       expect(logged).toContain('task-long')
@@ -196,8 +187,7 @@ describe('Slack long replies', () => {
 
   it('keeps a paused approval past the poll deadline while the host stays down', async () => {
     vi.useFakeTimers()
-    const { instance, rpc, editMessage, cancelTask, adapter } = reader({
-      runTimeoutMs: 60 * 60 * 1000,
+    const { instance, rpc, editMessage, adapter } = reader({
       getTaskResult: async () => {
         throw new Error('host_unreachable')
       },
@@ -225,37 +215,8 @@ describe('Slack long replies', () => {
       expect(editMessage.mock.calls.map(call => String(call[2])).join('\n')).not.toContain(
         "couldn't finish this request"
       )
-      expect(cancelTask).not.toHaveBeenCalled()
     }
   }, 30_000)
-
-  it('does not cancel a run the host still reports as pending', async () => {
-    vi.useFakeTimers()
-    const runTimeoutMs = 5_000
-    let hostDown = false
-    const { instance, editMessage, cancelTask, adapter } = reader({
-      runTimeoutMs,
-      getTaskResult: async () => {
-        if (hostDown) throw new Error('host_unreachable')
-        return { success: true, status: 'pending' as const }
-      },
-    })
-    const handle = progressHandle(instance)
-
-    await handle.handleMessageWithProgress(slackMessage('still working'), adapter)
-    await vi.advanceTimersByTimeAsync(runTimeoutMs * 4)
-
-    expect(editMessage.mock.calls.map(call => String(call[2])).join('\n')).not.toContain(
-      "couldn't finish this request (timed out)"
-    )
-    expect(cancelTask).not.toHaveBeenCalled()
-
-    hostDown = true
-    await vi.advanceTimersByTimeAsync(runTimeoutMs + 1_000)
-    expect(editMessage.mock.calls.map(call => String(call[2])).join('\n')).toContain(
-      "couldn't finish this request (timed out)"
-    )
-  })
 
   it('retries a Teams answer when the first send throws', async () => {
     vi.useFakeTimers()
@@ -272,11 +233,10 @@ describe('Slack long replies', () => {
       if (content === 'Teams answer') throw new Error('teams_activity_failed_500')
       return 'status-1'
     })
-    const { instance, cancelTask, adapter } = reader({
+    const { instance, adapter } = reader({
       response: 'Teams answer',
       edit: editMessage,
       send: sendMessage,
-      runTimeoutMs: 60_000,
     })
     const handle = progressHandle(instance)
     const message = slackMessage('hello')
@@ -291,50 +251,43 @@ describe('Slack long replies', () => {
     expect(posted.filter(text => text === 'Teams answer').length).toBeGreaterThan(1)
     expect(posted.at(-1)).toBe('Teams answer')
     expect(posted.some(text => text.includes("couldn't finish"))).toBe(false)
-    expect(cancelTask).not.toHaveBeenCalled()
   })
 
-  it('shows a timeout while the host is down and posts the answer when it returns', async () => {
+  it('keeps the status while the host is down and posts the answer when it returns', async () => {
     vi.useFakeTimers()
-    const runTimeoutMs = 5_000
     let hostUp = false
-    const { instance, editMessage, sendMessage, cancelTask, adapter } = reader({
-      runTimeoutMs,
+    const { instance, rpc, editMessage, adapter } = reader({
       getTaskResult: async () => {
         if (!hostUp) throw new Error('host_unreachable')
         return { success: true, status: 'completed' as const, response: 'Late answer' }
       },
     })
     const handle = progressHandle(instance)
+    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => undefined)
 
-    await handle.handleMessageWithProgress(slackMessage('Write a long answer'), adapter)
-    const processingId = await sendMessage.mock.results[0]!.value
-    await vi.advanceTimersByTimeAsync(runTimeoutMs - 1_000)
-    expect(editMessage.mock.calls.map(call => String(call[2])).join('\n')).not.toContain(
-      "couldn't finish this request (timed out)"
-    )
+    try {
+      await handle.handleMessageWithProgress(slackMessage('Write a long answer'), adapter)
+      await vi.advanceTimersByTimeAsync(10 * 60 * 1000)
+      // Liveness: the reader kept reading the unreachable Host.
+      expect(rpc.getTaskResult.mock.calls.length).toBeGreaterThan(100)
+      expect(editMessage.mock.calls.map(call => String(call[2])).join('\n')).not.toContain(
+        "couldn't finish this request"
+      )
 
-    await vi.advanceTimersByTimeAsync(2_000)
-    const timeoutEdit = editMessage.mock.calls.find(call =>
-      String(call[2]).includes("couldn't finish this request (timed out)")
-    )
-    expect(timeoutEdit?.[1]).toBe(processingId)
-    expect(cancelTask).not.toHaveBeenCalled()
-
-    hostUp = true
-    await vi.advanceTimersByTimeAsync(2_000)
-    expect(editMessage.mock.calls.map(call => String(call[2])).at(-1)).toContain('Late answer')
-    expect(cancelTask).not.toHaveBeenCalled()
-  })
+      hostUp = true
+      await vi.advanceTimersByTimeAsync(2_000)
+      expect(editMessage.mock.calls.map(call => String(call[2])).at(-1)).toContain('Late answer')
+    } finally {
+      consoleError.mockRestore()
+    }
+  }, 30_000)
 
   it('keeps an approval when every later host read fails', async () => {
     vi.useFakeTimers()
-    const runTimeoutMs = 5 * 60 * 1000
     let hostDown = false
     let approved = false
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
-    const { instance, rpc, editMessage, cancelTask, adapter } = reader({
-      runTimeoutMs,
+    const { instance, rpc, editMessage, adapter } = reader({
       getTaskResult: async () => {
         if (hostDown) throw new Error('host_unreachable')
         if (approved) return { success: true, status: 'completed' as const, response: 'Tool ran' }
@@ -376,7 +329,6 @@ describe('Slack long replies', () => {
         expect(editMessage.mock.calls.map(call => String(call[2])).join('\n')).not.toContain(
           "couldn't finish this request"
         )
-        expect(cancelTask).not.toHaveBeenCalled()
       }
 
       hostDown = false
@@ -389,7 +341,6 @@ describe('Slack long replies', () => {
       expect(rpc.sendApproval).toHaveBeenCalledTimes(1)
       await vi.advanceTimersByTimeAsync(2_000)
       expect(String(editMessage.mock.calls.at(-1)?.[2])).toContain('Tool ran')
-      expect(cancelTask).not.toHaveBeenCalled()
     } finally {
       warn.mockRestore()
     }
@@ -398,8 +349,7 @@ describe('Slack long replies', () => {
   it('posts a completed answer when it arrives at the poll deadline', async () => {
     vi.useFakeTimers()
     const startedAt = Date.now()
-    const { instance, editMessage, cancelTask, adapter } = reader({
-      runTimeoutMs: 60 * 60 * 1000,
+    const { instance, editMessage, adapter } = reader({
       getTaskResult: async () => {
         if (Date.now() - startedAt < 30 * 60 * 1000) {
           return { success: true, status: 'pending' as const }
@@ -414,70 +364,85 @@ describe('Slack long replies', () => {
     expect(editMessage.mock.calls.map(call => String(call[2])).join('\n')).not.toContain(
       "couldn't finish this request (timed out)"
     )
-    expect(cancelTask).not.toHaveBeenCalled()
   }, 30_000)
 
-  it('ends a pending run when the poll deadline is reached', async () => {
+  it('stops reading at the poll deadline, shows no error, and still delivers a later answer', async () => {
     vi.useFakeTimers()
-    const getTaskResult = vi.fn(async () => ({ success: true, status: 'pending' as const }))
-    const { instance, editMessage, cancelTask, adapter } = reader({
-      getTaskResult,
-      runTimeoutMs: 60 * 60 * 1000,
+    let done = false
+    const getTaskResult = vi.fn(async () =>
+      done
+        ? { success: true, status: 'completed' as const, response: 'Answer after the deadline' }
+        : { success: true, status: 'pending' as const }
+    )
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    const { instance, editMessage, adapter } = reader({ getTaskResult })
+    const handle = progressHandle(instance)
+    const deadlineLines = () =>
+      warn.mock.calls.filter(call => String(call[0]).includes('result_poll_deadline_reached'))
+
+    try {
+      await handle.handleMessageWithProgress(slackMessage('Still working'), adapter)
+      await vi.advanceTimersByTimeAsync(29 * 60 * 1000)
+      expect(deadlineLines()).toHaveLength(0)
+      await vi.advanceTimersByTimeAsync(2 * 60 * 1000)
+      const readsAtDeadline = getTaskResult.mock.calls.length
+      expect(readsAtDeadline).toBeGreaterThan(800)
+      expect(deadlineLines()).toHaveLength(1)
+      expect(JSON.parse(String(deadlineLines()[0]![0]))).toEqual({
+        level: 'warn',
+        msg: 'result_poll_deadline_reached',
+        taskId: 'task-long',
+      })
+
+      await vi.advanceTimersByTimeAsync(30 * 60 * 1000)
+      expect(getTaskResult.mock.calls.length).toBe(readsAtDeadline)
+      expect(deadlineLines()).toHaveLength(1)
+      expect(editMessage.mock.calls.map(call => String(call[2])).join('\n')).not.toContain(
+        "couldn't finish this request"
+      )
+
+      done = true
+      await streamCalls.at(-1)!.onTerminal({ taskId: 'task-long', status: 'completed' })
+      expect(String(editMessage.mock.calls.at(-1)?.[2])).toBe('Answer after the deadline')
+    } finally {
+      warn.mockRestore()
+    }
+  }, 30_000)
+
+  it('a heartbeat moves the poll deadline', async () => {
+    vi.useFakeTimers()
+    const startedAt = Date.now()
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    const { instance, editMessage, adapter } = reader({
+      getTaskResult: async () =>
+        Date.now() - startedAt < 40 * 60 * 1000
+          ? { success: true, status: 'pending' as const }
+          : { success: true, status: 'completed' as const, response: 'Answer at minute 40' },
     })
     const handle = progressHandle(instance)
 
-    await handle.handleMessageWithProgress(slackMessage('Still working'), adapter)
-    await vi.advanceTimersByTimeAsync(10 * 60 * 1000)
-    expect(getTaskResult).toHaveBeenCalled()
-    expect(cancelTask).not.toHaveBeenCalled()
+    try {
+      await handle.handleMessageWithProgress(slackMessage('Run shell_exec'), adapter)
+      const stream = streamCalls.at(-1)!
+      expect(stream.onActivity).toEqual(expect.any(Function))
 
-    await vi.advanceTimersByTimeAsync(21 * 60 * 1000)
-    expect(editMessage.mock.calls.map(call => String(call[2])).join('\n')).toContain(
-      "couldn't finish this request (timed out)"
-    )
-    expect(cancelTask).toHaveBeenCalled()
+      await vi.advanceTimersByTimeAsync(20 * 60 * 1000)
+      stream.onActivity!()
+      await vi.advanceTimersByTimeAsync(21 * 60 * 1000)
+
+      expect(String(editMessage.mock.calls.at(-1)?.[2])).toBe('Answer at minute 40')
+    } finally {
+      warn.mockRestore()
+    }
   }, 30_000)
 
-  it('treats heartbeats as activity when result polls are failing', async () => {
-    vi.useFakeTimers()
-    const runTimeoutMs = 5 * 60 * 1000
-    const { instance, editMessage, cancelTask, adapter } = reader({
-      runTimeoutMs,
-      getTaskResult: async () => {
-        throw new Error('host_unreachable')
-      },
-    })
-    const handle = progressHandle(instance)
-
-    await handle.handleMessageWithProgress(slackMessage('Run shell_exec'), adapter)
-    const stream = streamCalls.at(-1)!
-    expect(stream.onActivity).toEqual(expect.any(Function))
-
-    await vi.advanceTimersByTimeAsync(4 * 60 * 1000)
-    stream.onActivity!()
-    await vi.advanceTimersByTimeAsync(4 * 60 * 1000)
-    stream.onActivity!()
-    await vi.advanceTimersByTimeAsync(60 * 1000)
-    expect(editMessage.mock.calls.map(call => String(call[2])).join('\n')).not.toContain(
-      "couldn't finish this request (timed out)"
-    )
-    expect(cancelTask).not.toHaveBeenCalled()
-
-    await vi.advanceTimersByTimeAsync(runTimeoutMs + 1_000)
-    expect(editMessage.mock.calls.map(call => String(call[2])).join('\n')).toContain(
-      "couldn't finish this request (timed out)"
-    )
-    expect(cancelTask).not.toHaveBeenCalled()
-  })
-
-  it('does not let the silence timer replace an answer that is already being delivered', async () => {
+  it('does not let a later cancelled event replace an answer that is already being delivered', async () => {
     vi.useFakeTimers()
     const answer = 'Short answer ready.'
     const editMessage = vi.fn(async (_channelId: string, _messageId: string, content: string) => {
       if (content === answer) await new Promise(resolve => setTimeout(resolve, 200))
     })
-    const { instance, sendMessage, cancelTask, adapter } = reader({
-      runTimeoutMs: 50,
+    const { instance, sendMessage, adapter } = reader({
       getTaskResult: () =>
         new Promise(resolve => {
           setTimeout(() => {
@@ -506,14 +471,12 @@ describe('Slack long replies', () => {
     expect(String(edits.at(-1)?.[2])).toBe(answer)
     expect(edits.some(call => String(call[2]).includes("couldn't finish"))).toBe(false)
     expect(edits.some(call => String(call[2]).includes('Request cancelled'))).toBe(false)
-    expect(cancelTask).not.toHaveBeenCalled()
   })
 
-  it('keeps the timeout apology when it wins before the result is known', async () => {
+  it('delivers a completed answer whose result read is slow', async () => {
     vi.useFakeTimers()
     let resolveResult: (value: unknown) => void = () => undefined
-    const { instance, editMessage, sendMessage, cancelTask, adapter } = reader({
-      runTimeoutMs: 50,
+    const { instance, editMessage, sendMessage, adapter } = reader({
       getTaskResult: () =>
         new Promise(resolve => {
           resolveResult = resolve
@@ -535,17 +498,16 @@ describe('Slack long replies', () => {
       .map(call => String(call[2]))
     expect(edits.at(-1)).toBe('late answer')
     expect(edits.some(text => text.includes("couldn't finish"))).toBe(false)
-    expect(cancelTask).not.toHaveBeenCalled()
   })
 
-  it('cancels when a follow-up post returns no ts and keeps the first chunk', async () => {
+  it('shows an error when a follow-up post returns no ts and keeps the first chunk', async () => {
     vi.useFakeTimers()
     const text = `${'review '.repeat(900)}end`
     const sendMessage = vi.fn(async (_channelId: string, content: string) => {
       if (content.includes('Processing') || content.includes("couldn't finish")) return 'status-1'
       return undefined
     })
-    const { instance, editMessage, cancelTask, adapter } = reader({
+    const { instance, editMessage, adapter } = reader({
       response: text,
       send: sendMessage,
     })
@@ -565,9 +527,5 @@ describe('Slack long replies', () => {
         .map(call => String(call[1]))
         .some(value => value.includes("couldn't finish"))
     ).toBe(true)
-    expect(cancelTask).toHaveBeenCalledWith(
-      'task-long',
-      expect.objectContaining({ channelType: 'slack' })
-    )
   })
 })
