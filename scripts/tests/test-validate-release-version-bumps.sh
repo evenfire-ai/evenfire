@@ -178,6 +178,40 @@ expect_run 'a counter the branch raises after the catch-up fails' 1 \
   '::error::control-api/package.json version changed from 0.1.10 to 0.1.11 outside a release preparation' \
   --previous HEAD^1 --all-services
 
+# The release manifest carries external-rest-api's and rpc-proxy's versions, so resetting one of
+# them also restores the manifest, from the base commit: CI passes --previous HEAD^1, which names
+# another commit on the author's branch.
+new_fixture manifest-reset control-api rpc-proxy
+mkdir -p external-rest-api/src
+echo "rpcProxyVersion: '0.1.9'" >external-rest-api/src/releaseManifest.ts
+commit_all 'a release manifest'
+checkpoint="$(git rev-parse HEAD)"
+write_package control-api 0.1.10
+write_package rpc-proxy 0.1.10
+echo "rpcProxyVersion: '0.1.10'" >external-rest-api/src/releaseManifest.ts
+commit_all 'raise a manifest counter and another'
+expect_run 'resetting a release manifest counter also restores the manifest' 1 \
+  "::error::rpc-proxy/package.json version changed from 0.1.9 to 0.1.10 outside a release preparation. Service counters are bumped only by scripts/release/bump-service-counters.mjs at release. Reset it with: (cd rpc-proxy && npm version --no-git-tag-version 0.1.9), then restore the release manifest: git checkout $checkpoint -- external-rest-api/src/releaseManifest.ts" \
+  --previous HEAD^ --all-services
+# Another root's hint stays as it was: its line ends at the npm command.
+control_line="$(node scripts/release/validate-release-version-bumps.mjs --previous HEAD^ --all-services 2>&1 | grep '^::error::control-api/' || true)"
+if [ "$control_line" = '::error::control-api/package.json version changed from 0.1.9 to 0.1.10 outside a release preparation. Service counters are bumped only by scripts/release/bump-service-counters.mjs at release. Reset it with: (cd control-api && npm version --no-git-tag-version 0.1.9)' ]; then
+  pass
+else
+  fail "a root outside the release manifest got another hint: [$control_line]"
+fi
+# Both hints, followed as printed, leave a change that passes with the manifest as it was.
+(cd control-api && npm version --no-git-tag-version 0.1.9 >/dev/null)
+(cd rpc-proxy && npm version --no-git-tag-version 0.1.9 >/dev/null)
+git_q checkout "$checkpoint" -- external-rest-api/src/releaseManifest.ts
+commit_all 'reset as the hints say'
+expect_run 'following the manifest hint passes' 0 'are valid' --previous "$checkpoint" --all-services
+if git diff --quiet "$checkpoint" HEAD -- external-rest-api/src/releaseManifest.ts; then
+  pass
+else
+  fail "following the hint left the release manifest changed: $(git diff "$checkpoint" HEAD -- external-rest-api/src/releaseManifest.ts)"
+fi
+
 # Fail loud: a root the base has cannot pass as unchanged by losing its package.json.
 new_fixture missing control-api
 checkpoint="$(git rev-parse HEAD)"
@@ -327,5 +361,5 @@ else
 fi
 
 printf 'validate-release-version-bumps: %d checks, %d failed\n' "$TESTS_RUN" "$TESTS_FAILED"
-[ "$TESTS_RUN" -eq 26 ] || { echo "FAIL: expected 26 checks, ran $TESTS_RUN" >&2; exit 1; }
+[ "$TESTS_RUN" -eq 30 ] || { echo "FAIL: expected 30 checks, ran $TESTS_RUN" >&2; exit 1; }
 [ "$TESTS_FAILED" -eq 0 ]

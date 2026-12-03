@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { execFileSync } from 'node:child_process'
-import { compareVersions, counterRoots } from './service-counter-roots.mjs'
+import { RELEASE_MANIFEST, compareVersions, counterRoots } from './service-counter-roots.mjs'
 
 const previousRef = argValue('--previous')
 const currentRef = argValue('--current') || 'HEAD'
@@ -18,6 +18,9 @@ const allServices = process.argv.includes('--all-services')
 // The tests that run a copy of this file in a fixture copy service-counter-roots.mjs and
 // scripts/prettier/paths.mjs with it.
 const RELEASE_VERSION_PATH = 'desktop-app/package.json'
+// The roots whose versions update-desktop-release-manifest.mjs writes into RELEASE_MANIFEST.
+// Resetting one of them leaves the manifest naming the version it was reset from.
+const RELEASE_MANIFEST_ROOTS = ['external-rest-api', 'rpc-proxy']
 
 function argValue(name) {
   const index = process.argv.indexOf(name)
@@ -38,6 +41,10 @@ function existsAt(ref, filePath) {
 function packageVersionAt(ref, filePath) {
   const raw = git(['show', `${ref}:${filePath}`])
   return String(JSON.parse(raw).version || '')
+}
+
+function previousCommit() {
+  return git(['rev-parse', '--verify', `${previousRef}^{commit}`])
 }
 
 // A release preparation raises desktop-app's version. A change that lowers it, leaves it, or
@@ -82,8 +89,12 @@ for (const root of counterRoots()) {
     continue
   }
   if (allServices && !releasePreparation) {
+    // The base as a commit: CI passes HEAD^1, which on the author's branch names another commit.
+    const manifestHint = RELEASE_MANIFEST_ROOTS.includes(root)
+      ? `, then restore the release manifest: git checkout ${previousCommit()} -- ${RELEASE_MANIFEST}`
+      : ''
     failures.push(
-      `${packagePath} version changed from ${previousVersion} to ${currentVersion} outside a release preparation. Service counters are bumped only by scripts/release/bump-service-counters.mjs at release. Reset it with: (cd ${root} && npm version --no-git-tag-version ${previousVersion})`
+      `${packagePath} version changed from ${previousVersion} to ${currentVersion} outside a release preparation. Service counters are bumped only by scripts/release/bump-service-counters.mjs at release. Reset it with: (cd ${root} && npm version --no-git-tag-version ${previousVersion})${manifestHint}`
     )
   }
 }
