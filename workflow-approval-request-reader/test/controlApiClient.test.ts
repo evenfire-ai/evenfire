@@ -507,7 +507,8 @@ describe('resolveTeamsTarget', () => {
     expect(fetchMock).toHaveBeenCalledOnce()
   })
 
-  // An empty app id reaches the server, which refuses it with 409 teams_app_id_missing.
+  // `appId` is not checked here. control-api answers an empty one with `409 teams_target_not_ready`;
+  // a 200 without one is refused by this package's handler with `409 teams_app_id_missing`.
   it.each(['appId', 'appName', 'tenantId', 'channelName', 'channelNamespace'])(
     'an answer with an empty %s is accepted, read as sent',
     async field => {
