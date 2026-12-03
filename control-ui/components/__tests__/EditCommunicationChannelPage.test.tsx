@@ -654,7 +654,8 @@ describe('EditCommunicationChannelPage Slack app manifest', () => {
     await renderLoadedPage()
     selectProvider('Slack')
 
-    // The annotation still fills the visible field. Only the URL and the manifest are gated.
+    // The annotation still fills the visible field. The URL and the manifest are gated,
+    // as are the reply-to-all warning and the Slack settings a save writes.
     expect(screen.getByLabelText(/Slack App Name/)).toHaveValue('Evenfire')
     expect(screen.getByText('Available once this channel has a Slack App Name')).toBeInTheDocument()
     expect(screen.queryByText(LABELLED_TELEGRAM_REQUEST_URL)).not.toBeInTheDocument()
@@ -1378,8 +1379,9 @@ describe('prevent removing the last supported channel provider', () => {
 /**
  * Slack apps that share a workspace must all reply only when mentioned.
  * control-api saves either setting and reports the rule at start, so the page
- * warns, above its steps, whenever the channel has Slack config and replies to
- * all messages, and the save goes through.
+ * warns, above its steps, whenever the channel has a Slack provider and replies
+ * to all messages, and the save goes through. A Slack bot handle that only the
+ * clerum.io/slack-bot-label annotation supplied is not a Slack provider.
  */
 describe('EditCommunicationChannelPage Slack reply-to-all warning', () => {
   /** Written out, not imported: the copy is the change. */
@@ -1387,8 +1389,7 @@ describe('EditCommunicationChannelPage Slack reply-to-all warning', () => {
     'This app replies to every message in its conversations. Slack apps that share a workspace must all reply only when mentioned; otherwise one message is answered by several apps.'
   const RUNBOOK_URL =
     'https://github.com/evenfire-ai/evenfire/blob/main/docs/how-to/connect-slack.md#several-slack-apps-in-one-workspace'
-  const OLD_WORKSPACE_SENTENCE =
-    'The workspace is detected when a user verifies a Slack conversation.'
+  const WORKSPACE_SENTENCE = 'The workspace is detected when a user verifies a Slack conversation.'
 
   /** Like renderLoadedPage, but stays on the first step. */
   async function renderOnFirstStep() {
@@ -1421,10 +1422,11 @@ describe('EditCommunicationChannelPage Slack reply-to-all warning', () => {
     expect(screen.getByText(REPLY_TO_ALL_WARNING)).toBeVisible()
     expect(
       screen.getByText(
-        'Install your Slack app in the workspace, then paste the Signing Secret and Bot User OAuth token.'
+        'Install your Slack app in the workspace, then paste the Signing Secret and Bot User OAuth token. ' +
+          'The workspace is detected when a user verifies a Slack conversation.'
       )
     ).toBeInTheDocument()
-    expect(screen.queryByText(OLD_WORKSPACE_SENTENCE, { exact: false })).not.toBeInTheDocument()
+    expect(screen.getByText(WORKSPACE_SENTENCE, { exact: false })).toBeInTheDocument()
 
     fireEvent.click(screen.getByRole('button', { name: 'Slack reply behavior' }))
     fireEvent.click(screen.getByRole('option', { name: 'Only when mentioned' }))
@@ -1464,11 +1466,11 @@ describe('EditCommunicationChannelPage Slack reply-to-all warning', () => {
     expect(screen.getByText(REPLY_TO_ALL_WARNING)).toBeVisible()
     cleanup()
 
-    // (b) The only Slack trace is the stale label annotation: the next save would
-    // write slackSettings with that handle and the flag false, so it warns on load.
+    // (b) The only Slack trace is the stale label annotation: that is not a Slack
+    // provider, and a save writes no slackSettings for it, so it does not warn.
     mockChannel(LABELLED_TELEGRAM_CHANNEL, LABELLED_TELEGRAM_SPEC, STALE_SLACK_LABEL)
     await renderOnFirstStep()
-    expect(screen.getByText(REPLY_TO_ALL_WARNING)).toBeVisible()
+    expect(screen.queryByText(REPLY_TO_ALL_WARNING)).not.toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: /Provider/ }))
     selectProvider('Slack')
     expect(screen.getByPlaceholderText('Your Slack App')).toHaveValue('Evenfire')
@@ -1490,5 +1492,21 @@ describe('EditCommunicationChannelPage Slack reply-to-all warning', () => {
     expect(
       screen.queryByRole('button', { name: 'Slack reply behavior', hidden: true })
     ).not.toBeInTheDocument()
+  })
+
+  it('edit a Telegram channel that carries a stale Slack label: no warning', async () => {
+    mockChannel(LABELLED_TELEGRAM_CHANNEL, LABELLED_TELEGRAM_SPEC, STALE_SLACK_LABEL)
+    await renderOnFirstStep()
+
+    expect(screen.queryByText(REPLY_TO_ALL_WARNING)).not.toBeInTheDocument()
+
+    fireEvent.click(screen.getByRole('button', { name: /Provider/ }))
+    selectProvider('Slack')
+    // Witness: the page rendered the draft, and the label filled the App Name field.
+    expect(screen.getByLabelText(/Slack App Name/)).toHaveValue('Evenfire')
+    expect(screen.getByRole('button', { name: 'Slack reply behavior' })).toHaveTextContent(
+      'All messages'
+    )
+    expect(screen.queryByText(REPLY_TO_ALL_WARNING)).not.toBeInTheDocument()
   })
 })

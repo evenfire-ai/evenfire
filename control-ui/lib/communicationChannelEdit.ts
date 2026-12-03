@@ -79,20 +79,23 @@ export function hasSlackConfig(
 }
 
 /**
- * Gate for the Slack Request URL and app manifest, and for nothing else.
+ * Gate for what only a real Slack provider has: the Request URL, the app
+ * manifest, the edit page's reply-to-all warning, and the Slack settings a save
+ * writes.
  *
  * `hasSlackConfig` counts a `slackBotHandle` seeded from the
  * `clerum.io/slack-bot-label` annotation, which is how a Telegram-only channel
  * carrying a stale label rendered a copyable Request URL and a full manifest for
- * a Slack app that does not exist. An annotation is a leftover label, not a
- * declaration that this channel has a Slack provider.
+ * a Slack app that does not exist, warned that it replied to all messages, and
+ * was saved with Slack settings that made control-api count it as a Slack
+ * channel. An annotation is a leftover label, not a declaration that this
+ * channel has a Slack provider.
  *
- * Everything else keeps reading `hasSlackConfig`: the annotation still fills the
- * visible App Name field, still decides which tab the edit page opens on, and
- * still reaches the saved spec. Only the copyable URL and the manifest wait for
- * a real Slack provider, whether persisted or typed into the open draft.
+ * The annotation still fills the visible App Name field and still decides which
+ * tab the edit page opens on. Only those four wait for a real Slack provider,
+ * whether persisted or typed into the open draft.
  */
-export function hasSlackConfigForRequestUrl(
+export function hasSlackProviderConfig(
   draft: Pick<
     CommunicationChannelDraftState,
     | 'slack'
@@ -234,7 +237,7 @@ export const COMMUNICATION_CHANNEL_SPEC_FIELD_HANDLING = {
 
 export function buildCommunicationChannelSpec(draft: CommunicationChannelDraftState) {
   const telegramEnabled = hasTelegramConfig(draft)
-  const slackEnabled = hasSlackConfig(draft)
+  const slackEnabled = hasSlackProviderConfig(draft)
   const teamsEnabled = hasTeamsConfig(draft)
   return {
     hostRef: draft.hostRef.trim(),
