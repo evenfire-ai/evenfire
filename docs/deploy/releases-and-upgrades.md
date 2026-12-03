@@ -34,7 +34,7 @@ every pull request:
 - `update-desktop-release-manifest.mjs --validate-only` fails if the manifest
   disagrees with the package versions.
 - `validate-release-version-bumps.mjs` fails if a file under `external-rest-api/` or
-  `rpc-proxy/`, or the `packages/jwt-key-policy/` they both ship, changed but that
+  `rpc-proxy/`, or a shared runtime package that one of them declares, changed but that
   package's version did not. It counts the same files for those two services as the
   required check below does. Bump that package's version to fix it.
 
@@ -50,8 +50,12 @@ The check covers `channel-reader`, `control-api`, `control-ui`, `external-rest-a
 `host-context-controller`, `mcp-host`, `mcp-proxy`, `mcp-servers/doc-generator`,
 `mcp-servers/web-search`, `profile-ui`, `rpc-proxy`, `stdio-bridge` and
 `workflow-recipes`. Like the hook, it looks at every file under a service's directory,
-and at `packages/jwt-key-policy/` for the three services that declare it (`control-api`,
-`external-rest-api`, `rpc-proxy`), and it leaves out
+and at every shared runtime package (`packages/jwt-key-policy/` and
+`packages/desktop-app-links/`) that the service's `package.json` lists as a `file:`
+entry in `dependencies`. The consumers come from those declarations, not from a list: the check reads
+the `package.json` on both sides of the diff, so adding or dropping the dependency counts
+too, and the hook reads the staged one. A new shared runtime package is added to both
+scripts (`SHARED_RUNTIME_PACKAGES` and `SHARED_RUNTIME_PACKAGE_ROOTS`). It leaves out
 `external-rest-api/src/releaseManifest.ts`, which the release script writes. Unlike the
 hook, it counts both sides of a rename, so a file moved out of a service with nothing
 else changed there fails the check with no hook bump: set that service's version by
@@ -71,8 +75,8 @@ It covers nothing else, so a change elsewhere can still leave one version on two
 trees: services the hook does not bump (`workflow-approval-request-reader`,
 `gfs-controller`, `workspace-files-controller`, `webhook-gateway`, `webhook-proxy`,
 `codex-llm-proxy`, `grok-llm-proxy`), images with no `package.json`
-(`nginx-egress-proxy`, `hooks/reference-guardrail-hook`), `packages/**` other than
-`packages/jwt-key-policy/`, and `mcp-servers/` outside the two services above. A pull
+(`nginx-egress-proxy`, `hooks/reference-guardrail-hook`), `packages/**` other than the
+shared runtime packages above, and `mcp-servers/` outside the two services above. A pull
 request retargeted to `dev` after its last push also has no run of the check, because
 GitHub starts no run when the base changes: close and reopen it, or push a commit.
 
