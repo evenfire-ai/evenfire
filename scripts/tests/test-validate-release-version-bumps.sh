@@ -44,7 +44,9 @@ expect_run() { # <name> <want-exit> <want-output> <args...>
 mkdir -p "$WORK/repo/scripts/release"
 cd "$WORK/repo"
 git_q init -q -b dev
-cp "$REPO_ROOT/scripts/release/validate-release-version-bumps.mjs" scripts/release/
+cp "$REPO_ROOT/scripts/release/"{validate-release-version-bumps,service-counter-roots}.mjs scripts/release/
+mkdir -p scripts/prettier
+cp "$REPO_ROOT/scripts/prettier/paths.mjs" scripts/prettier/
 for root in control-api control-ui workflow-recipes; do write_package "$root" 0.1.1; done
 mkdir -p control-api/src control-ui/app workflow-recipes/tests/e2e
 echo one >control-api/src/config.ts
@@ -104,7 +106,9 @@ new_fixture() { # <dir> <root...>: a repository with the validator and these pac
   mkdir -p "$dir/scripts/release"
   cd "$dir"
   git_q init -q -b dev
-  cp "$REPO_ROOT/scripts/release/validate-release-version-bumps.mjs" scripts/release/
+  cp "$REPO_ROOT/scripts/release/"{validate-release-version-bumps,service-counter-roots}.mjs scripts/release/
+  mkdir -p scripts/prettier
+  cp "$REPO_ROOT/scripts/prettier/paths.mjs" scripts/prettier/
   for root in "$@"; do
     write_package "$root" 0.1.9
     mkdir -p "$root/src"
@@ -400,7 +404,9 @@ shipped_file() { # <root> <path>: the path itself, or a file inside it when the 
 mkdir -p "$WORK/pin/scripts/release"
 cd "$WORK/pin"
 git_q init -q -b dev
-cp "$REPO_ROOT/scripts/release/validate-release-version-bumps.mjs" scripts/release/
+cp "$REPO_ROOT/scripts/release/"{validate-release-version-bumps,service-counter-roots}.mjs scripts/release/
+mkdir -p scripts/prettier
+cp "$REPO_ROOT/scripts/prettier/paths.mjs" scripts/prettier/
 while read -r root paths; do
   write_package "$root" 0.1.1
   for path in $paths $COMMON_SHIPPED; do

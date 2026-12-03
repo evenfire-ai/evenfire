@@ -1,26 +1,18 @@
 #!/usr/bin/env node
 import { execFileSync } from 'node:child_process'
+import {
+  DEV_ONLY_ROOT_FILE,
+  JWT_KEY_POLICY,
+  NOT_LOADED,
+  RELEASE_MANIFEST,
+  TEST_DIRECTORIES,
+} from './service-counter-roots.mjs'
 
 const previousRef = argValue('--previous')
 const currentRef = argValue('--current') || 'HEAD'
 const allServices = process.argv.includes('--all-services')
 
-const JWT_KEY_POLICY = 'packages/jwt-key-policy/'
-const RELEASE_MANIFEST = 'external-rest-api/src/releaseManifest.ts'
-
-// Test code and Markdown under a service. A running service loads neither, so a change to them
-// alone leaves what the service does as it was. channel-reader and external-rest-api compile
-// the test files under src/ into dist/, so their images hold them; no production module imports
-// them.
-const NOT_LOADED = /(^|\/)__tests__\/|\.(test|spec)\.[cm]?[jt]sx?$|\.testFixtures\.ts$|\.md$/
-const TEST_DIRECTORIES = ['test/', 'tests/', 'e2e/']
-// Dev-only files at a service's root. No running image contains them; the same names lower
-// down count. SERVICES names the services whose scripts/ is dev-only as well. Every other
-// file under a service counts, as it does for the pre-commit hook: lockfiles, Dockerfiles,
-// next.config.js and public/ all reach the image.
-const DEV_ONLY_ROOT_FILE = /^(Makefile|makefile|vitest\.config\.[^/]+|\.env\.example)$/
-
-// Every service this check covers, with the one rule above for each, whatever the mode. The
+// Every service this check covers, with the rule in service-counter-roots.mjs for each, whatever the mode. The
 // default mode, which the push leg runs too, checks the services whose versions RELEASE_MANIFEST
 // publishes. --all-services checks all of them: two branches from one base can reach the same
 // next version, and that line then merges cleanly. A clean merge runs no pre-commit hook, so
@@ -28,8 +20,10 @@ const DEV_ONLY_ROOT_FILE = /^(Makefile|makefile|vitest\.config\.[^/]+|\.env\.exa
 // request's merge result with its base catches it. The push leg cannot use this: after such a
 // merge it would fail with no branch to fix.
 // scripts/tests/test-validate-release-version-bumps.sh pins this list against the roots the
-// pre-commit hook bumps, and both modes against each other. Keep this file free of local
-// imports: that test and test-jwt-policy-version-consumers.sh run a copy of it in a fixture.
+// pre-commit hook bumps, and both modes against each other. The rule constants live in
+// service-counter-roots.mjs; that test and test-jwt-policy-version-consumers.sh run a copy of
+// this file in a fixture, so they copy that module and scripts/prettier/paths.mjs with it.
+// SERVICES names the services whose scripts/ is dev-only as well.
 const SERVICES = [
   { root: 'channel-reader' },
   { root: 'control-api', sharedPrefixes: [JWT_KEY_POLICY], devDirectories: ['scripts/'] },

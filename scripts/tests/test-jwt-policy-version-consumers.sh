@@ -19,7 +19,7 @@ mkdir -p "$fixture_repo/scripts/precommit" "$fixture_repo/scripts/prettier" \
   "$fixture_repo/scripts/release" "$fixture_repo/packages/jwt-key-policy"
 cp "$REPO_ROOT/scripts/precommit/bump-staged-package-versions.mjs" "$fixture_repo/scripts/precommit/"
 cp "$REPO_ROOT/scripts/prettier/paths.mjs" "$fixture_repo/scripts/prettier/"
-cp "$REPO_ROOT/scripts/release/"{release-coordinates,update-desktop-release-manifest,validate-release-version-bumps}.mjs \
+cp "$REPO_ROOT/scripts/release/"{release-coordinates,service-counter-roots,update-desktop-release-manifest,validate-release-version-bumps}.mjs \
   "$fixture_repo/scripts/release/"
 cp "$REPO_ROOT/packages/jwt-key-policy/package.json" "$fixture_repo/packages/jwt-key-policy/"
 for service in control-api rpc-proxy external-rest-api desktop-app; do

@@ -1693,6 +1693,9 @@ jobs:
       - name: Test build-publish service version extraction
         run: bash scripts/tests/test-build-publish-service-version.sh
 
+      - name: Test service counter roots
+        run: node scripts/tests/run-node-test-files.mjs scripts/release/service-counter-roots.test.mjs
+
       - name: Test precommit release-manifest exemption
         run: bash scripts/tests/test-precommit-release-manifest-ignore.sh
 
