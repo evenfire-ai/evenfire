@@ -236,7 +236,8 @@ function computeConfigurationGeneration(
 
 function parseMemberEligibility(
   environment: NodeJS.ProcessEnv,
-  issuerUrl: URL
+  issuerUrl: URL,
+  clientAuthenticationMethod: OidcClientAuthenticationMethod
 ): OidcMemberSignInPolicy {
   const bad = new Set<string>()
   const tenantRaw = environment[OPTIONAL_ENV.tenantId]
@@ -302,6 +303,12 @@ function parseMemberEligibility(
   // Without `hd`, any Google account could sign in.
   if (googleSharedIssuer && (claimValueRaw === undefined || claimName !== 'hd')) {
     bad.add(OPTIONAL_ENV.requiredClaimName)
+  }
+
+  // Google does not decode the form-encoded HTTP Basic credentials, so the
+  // token request authenticates in the body.
+  if (googleSharedIssuer && clientAuthenticationMethod === 'client_secret_basic') {
+    bad.add(ENV.clientAuthMethod)
   }
 
   let allowGuests = false
@@ -442,7 +449,11 @@ export function loadOidcProviderConfiguration(
   ) {
     throw new Error(`Invalid OIDC provider configuration field(s): ${OPTIONAL_ENV.unreleased}`)
   }
-  const memberEligibility = parseMemberEligibility(environment, issuerUrl)
+  const memberEligibility = parseMemberEligibility(
+    environment,
+    issuerUrl,
+    input[ENV.clientAuthMethod]
+  )
 
   const generationKeyBytes = deriveOAuthEncryptionKey(generationKey)
 
