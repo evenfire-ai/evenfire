@@ -268,8 +268,12 @@ their own Apple credentials.
 
 The Desktop version is the `version` in `desktop-app/package.json`.
 `scripts/release/prepare-release.mjs --version <x.y.z> --release-id <id>
-[--minimum-desktop-version <x.y.z>]` bumps it together with the release
-manifest in `external-rest-api/src/releaseManifest.ts`. There is no separate
+[--minimum-desktop-version <x.y.z>] [--service-counters | --no-service-counters]
+[--since <ref>]` bumps it together with the release manifest in
+`external-rest-api/src/releaseManifest.ts` and the service counters of every
+service that changed since the highest `vX.Y.Z` tag. A patch release names its lane:
+`--no-service-counters` when it is cut from `main`, which bumps no counter, and
+`--service-counters` when it is prepared on `dev`. There is no separate
 desktop tag: the update link targets `v<desktopVersion>`, the platform release
 tag of the release that last bumped the Desktop version.
 
