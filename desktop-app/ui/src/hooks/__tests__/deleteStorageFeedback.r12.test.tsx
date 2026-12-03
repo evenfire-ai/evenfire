@@ -451,5 +451,7 @@ it('returns focus to navigation after deleting the last session when replacement
   expect((await clerum.readIndex('agent-x')).chats).toEqual([])
   expect(app.getVm().activeMessages).toEqual([])
   expect(opener.isConnected).toBe(false)
-  expect(document.activeElement).toBe(screen.getByTestId('nav-chat'))
+  // As in the test above, focus returns in ConfirmDialog's effect cleanup,
+  // after the commit that removes the dialog.
+  await waitFor(() => expect(document.activeElement).toBe(screen.getByTestId('nav-chat')))
 })
