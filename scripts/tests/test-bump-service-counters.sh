@@ -108,8 +108,8 @@ new_fixture() { # <dir> <root...>: the scripts, desktop-app at 0.12.1, the manif
   git_q tag v0.12.0
 }
 
-# Without --since, the release is the latest v* tag reachable from HEAD: here v0.12.1, which
-# already holds a control-ui change, and not the non-release tag on HEAD. Only code counts: a
+# Without --since, the release is the highest v* tag: here v0.12.1, which already holds a
+# control-ui change, and not the older v0.12.0 or the non-release tag on HEAD. Only code counts: a
 # top-level test/ directory and docs outside every root do not.
 new_fixture since-tag control-api control-ui
 echo two >control-ui/src/code.ts
@@ -210,22 +210,56 @@ else
   fail "a second run bumps nothing and leaves the manifest unchanged: exit $STATUS, output [$OUT], changed [$(changed)]"
 fi
 
-# With no v* tag reachable (a fresh fork, a shallow clone) the script stops instead of bumping
-# every root. A tag of another name is not a release.
+# With no v* tag (a fresh fork, a shallow clone) the script stops instead of bumping every root.
+# A tag of another name is not a release.
 new_fixture no-tag control-api
 git_q tag -d v0.12.0 >/dev/null
 git_q tag build-7
 echo two >control-api/src/code.ts
 commit_all 'control-api code'
 run_bump
-expect_refusal 'no reachable v* tag stops with the --since hint' \
-  'no v* release tag reachable from HEAD; pass --since <ref>' ''
+expect_refusal 'no v* tag stops with the --since hint' \
+  'no v* release tag found; pass --since <ref>' ''
 run_bump --since
 expect_refusal '--since without a ref stops' 'usage: node scripts/release/bump-service-counters.mjs [--since <ref>]' ''
 run_bump --since no-such-ref
 expect_refusal 'a --since that names no commit stops' 'no-such-ref' ''
 run_bump --since build-7
 expect_out '--since names the release' 0 'control-api/package.json: 0.1.9 -> 0.1.10'
+
+# Release tags sit on main's merge commits, and dev reaches one only once main is merged back. The
+# highest v* tag is the release even when HEAD does not contain it: the change list compares
+# trees. A warning names the tag, because services changed only on main since it get bumped too.
+new_fixture side-tag control-api control-ui
+git_q tag -d v0.12.0 >/dev/null
+git_q checkout -q -b main
+echo main >control-ui/src/code.ts
+commit_all 'a control-ui change only on main'
+git_q tag v0.13.0
+git_q checkout -q dev
+echo two >control-api/src/code.ts
+commit_all 'control-api code on dev'
+run_bump
+expect_out 'a highest tag HEAD does not contain is used, with a warning' 0 \
+  "warning: v0.13.0 is not merged into HEAD; services changed only on main since v0.13.0 may be bumped too. Merge main into dev first if that is not intended."$'\ncontrol-api/package.json: 0.1.9 -> 0.1.10\ncontrol-ui/package.json: 0.1.9 -> 0.1.10'
+
+# The release that tagged v0.13.0 raised control-api on dev and was merged into main; main was not
+# merged back. The nearest tag HEAD contains is v0.12.0, against which control-api reads as already
+# raised, so its later change would go unbumped. Against v0.13.0 it is bumped again.
+new_fixture stale-ancestor-tag control-api
+write_package control-api 0.1.10
+write_package desktop-app 0.13.0
+echo two >control-api/src/code.ts
+commit_all 'the v0.13.0 release preparation'
+git_q checkout -q -b main v0.12.0
+git_q merge -q --no-ff --no-edit dev
+git_q tag v0.13.0
+git_q checkout -q dev
+echo three >control-api/src/code.ts
+commit_all 'control-api code after the release'
+run_bump
+expect_out 'an older ancestor tag does not hide a change since the newest release' 0 \
+  "warning: v0.13.0 is not merged into HEAD; services changed only on main since v0.13.0 may be bumped too. Merge main into dev first if that is not intended."$'\ncontrol-api/package.json: 0.1.10 -> 0.1.11'
 
 # The release manifest follows external-rest-api and rpc-proxy, keeps its releaseId, and keeps
 # desktopVersion and its floor: a counter bump is not a desktop release.
@@ -523,5 +557,5 @@ else
 fi
 
 printf 'bump-service-counters: %d checks, %d failed\n' "$TESTS_RUN" "$TESTS_FAILED"
-[ "$TESTS_RUN" -eq 40 ] || { echo "FAIL: expected 40 checks, ran $TESTS_RUN" >&2; exit 1; }
+[ "$TESTS_RUN" -eq 42 ] || { echo "FAIL: expected 42 checks, ran $TESTS_RUN" >&2; exit 1; }
 [ "$TESTS_FAILED" -eq 0 ]

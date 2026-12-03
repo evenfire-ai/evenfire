@@ -4,7 +4,7 @@
 //
 //   node scripts/release/bump-service-counters.mjs [--since <ref>]
 //
-// <ref> defaults to the latest v* tag reachable from HEAD. "Code changed" is codeChangedFor in
+// <ref> defaults to the highest v* tag (latestReleaseTag). "Code changed" is codeChangedFor in
 // service-counter-roots.mjs, over the committed changes between <ref> and HEAD. Each counter comes
 // from git, not from disk: a root whose version at HEAD equals its version at <ref> is raised by
 // one patch, and a root already above <ref> is left alone. So a run after the bump is committed
@@ -71,16 +71,25 @@ function readIfPresent(path) {
   return existsSync(path) ? readFileSync(path, 'utf8') : null
 }
 
+// The highest v* tag by version. Release tags sit on main's merge commits, and dev contains one
+// only once main is merged back, which has not always happened before the next release
+// preparation. The nearest tag HEAD contains would then be an older release, against which every
+// counter raised since reads as already raised, and a root changed again would go unbumped. The
+// change list compares trees, so a tag HEAD does not contain still works; it is named on stderr,
+// because a root changed only on main since that tag is bumped too (the safe direction).
 export function latestReleaseTag(cwd) {
+  const [tag] = git(cwd, ['tag', '--list', 'v*', '--sort=-v:refname']).split('\n').filter(Boolean)
+  if (!tag) throw new Error('no v* release tag found; pass --since <ref>')
   try {
-    return git(cwd, ['describe', '--tags', '--match', 'v*', '--abbrev=0', 'HEAD']).trim()
+    git(cwd, ['merge-base', '--is-ancestor', tag, 'HEAD'])
   } catch (error) {
-    // git describe fails the same way for "no such tag" and for anything else.
-    if (git(cwd, ['tag', '--merged', 'HEAD', '--list', 'v*']).trim() === '') {
-      throw new Error('no v* release tag reachable from HEAD; pass --since <ref>')
-    }
-    throw new Error(`git describe failed: ${gitFailure(error)}`)
+    // Exit 1 means "not an ancestor"; anything else is a failure.
+    if (error.status !== 1) throw new Error(`git merge-base failed: ${gitFailure(error)}`)
+    console.error(
+      `warning: ${tag} is not merged into HEAD; services changed only on main since ${tag} may be bumped too. Merge main into dev first if that is not intended.`
+    )
   }
+  return tag
 }
 
 // cwd is the repository root. Computes every write first and writes only when nothing refused.
