@@ -1,6 +1,7 @@
 import { type MutableRefObject, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { ChatDeleteOutcome } from '@contexts/AgentChatActionsContext'
 import { makeTaskKey } from '@contexts/AgentTaskTrackerContext'
+import { isCatalogOutageError, isTerminalCatalogCursorError } from '@lib/catalogErrors'
 import { byUpdatedDesc, mergeByUpdatedDesc, mergeCatalogPage } from '@lib/catalogMerge'
 import { agentChatPlaceholder, remotePlaceholder } from '@lib/chatTitle'
 import {
@@ -16,15 +17,7 @@ import type {
   ChatMetadata,
   SessionsListResult,
 } from '../../../../src/types'
-import {
-  httpErrorStatus,
-  isAuthorizationError,
-  isConfirmedHostAccessRevoked,
-  isHostAvailabilityError,
-  isHttpServerError,
-  isInvalidSessionsCursorError,
-  isNetworkError,
-} from '../../lib/format'
+import { isAuthorizationError, isConfirmedHostAccessRevoked } from '../../lib/format'
 import { scheduleAfterFirstPaint } from '../scheduleAfterFirstPaint'
 import { nextCatalogSequence, type useChatStore } from '../useChatStore'
 import { type SessionFsmEvent, type SessionFsmStore, seedSessionSnapshots } from './sessionFsm'
@@ -191,33 +184,6 @@ function sortableTimestamp(value: string): number {
 
 const byLastActivityDesc = (a: { lastActivityAt: string }, b: { lastActivityAt: string }) =>
   sortableTimestamp(b.lastActivityAt) - sortableTimestamp(a.lastActivityAt)
-
-/**
- * A load-more failure the same cursor can never recover from: any client error
- * other than an authorization status (handled as authority), a request timeout
- * or a rate limit (both retryable, RFC 9110), plus the main process's own
- * status-less cursor refusal. Re-sending the cursor after a 400/404/409/410
- * only repeats the rejection, so the page chain ends here.
- */
-function isTerminalCatalogCursorError(error: unknown): boolean {
-  const status = httpErrorStatus(error)
-  if (status === undefined) return isInvalidSessionsCursorError(error)
-  return (
-    status >= 400 &&
-    status < 500 &&
-    status !== 401 &&
-    status !== 403 &&
-    status !== 408 &&
-    status !== 429
-  )
-}
-
-function isCatalogOutageError(error: unknown): boolean {
-  if (isHostAvailabilityError(error)) return false
-  const status = httpErrorStatus(error)
-  if (status !== undefined) return isHttpServerError(error)
-  return isNetworkError(error)
-}
 
 /**
  * Classify a failed rename RPC for the pending-rename queue (spec 15 §2.5). The

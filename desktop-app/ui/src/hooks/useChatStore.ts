@@ -84,6 +84,17 @@ export function currentCatalogSequence(): number {
   return catalogSequence
 }
 
+/**
+ * One catalog page, never cached. The sequence is taken before the request
+ * leaves so a page orders against renames settled while it flew.
+ */
+export function listCatalogSessionsPage(
+  query: CatalogSessionsQuery = {}
+): Promise<IssuedCatalogSessionsPage> {
+  const issueSeq = nextCatalogSequence()
+  return window.clerum.catalog.listSessions(query).then(page => ({ ...page, issueSeq }))
+}
+
 function pruneExpiredSessionCatalogRequests(now = Date.now()): void {
   for (const [key, cached] of sessionCatalogRequests) {
     if (cached.expiresAt <= now) {
@@ -185,13 +196,8 @@ export function useChatStore() {
   )
   const listTombstones = useCallback(() => window.clerum.chat.listTombstones(), [])
 
-  // No cache: every call is a request. The sequence is taken before the
-  // request leaves so a page orders against renames settled while it flew.
   const listCatalogSessions = useCallback(
-    (query: CatalogSessionsQuery = {}): Promise<IssuedCatalogSessionsPage> => {
-      const issueSeq = nextCatalogSequence()
-      return window.clerum.catalog.listSessions(query).then(page => ({ ...page, issueSeq }))
-    },
+    (query: CatalogSessionsQuery = {}) => listCatalogSessionsPage(query),
     []
   )
   const hideCatalogSessions = useCallback(
