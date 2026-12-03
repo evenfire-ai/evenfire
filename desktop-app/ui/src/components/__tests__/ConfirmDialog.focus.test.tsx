@@ -59,7 +59,10 @@ it('contains focus including pending mutations, rejects duplicate clicks, and re
   expect(screen.getByRole('dialog')).toBe(dialog)
   complete()
   await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
-  expect(document.activeElement).toBe(opener)
+  // The dialog returns focus in its effect cleanup. The mutation closes it
+  // after an await, so React runs that cleanup in a task after the commit
+  // that removes the dialog, and focus is on <body> until then.
+  await waitFor(() => expect(document.activeElement).toBe(opener))
 })
 
 it('restores focus within the surviving region when deletion removes the opener', async () => {
