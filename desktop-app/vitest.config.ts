@@ -1,5 +1,6 @@
 import { defineConfig } from 'vitest/config'
 import path from 'node:path'
+import { DurationShardSequencer } from './testSupport/DurationShardSequencer'
 
 export default defineConfig({
   server: {
@@ -41,6 +42,8 @@ export default defineConfig({
     // directories and removes it once every test file has finished.
     globalSetup: ['ui/src/hooks/domain/__tests__/__fixtures__/mockClerumStoreRoot.ts'],
     fileParallelism: false,
+    // Splits `--shard=k/n` by measured duration instead of Vitest's path hash.
+    sequence: { sequencer: DurationShardSequencer },
     teardownTimeout: 60_000,
     include: [
       'src/**/*.test.ts',
