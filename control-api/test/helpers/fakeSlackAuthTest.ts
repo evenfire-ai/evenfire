@@ -12,6 +12,8 @@ export type FakeAuthTestAnswer =
   | { kind: 'identity'; userId?: string; teamId?: string }
   | { kind: 'json'; status: number; body: unknown }
   | { kind: 'hang' }
+  /** Sends a 2xx status and its headers, then never ends the body. */
+  | { kind: 'hangBody'; status: number }
 
 export type FakeSlackAuthTest = {
   baseUrl: string
@@ -39,6 +41,12 @@ export async function startFakeSlackAuthTest(): Promise<FakeSlackAuthTest> {
       return
     }
     if (answer.kind === 'hang') {
+      hanging.push(res)
+      return
+    }
+    if (answer.kind === 'hangBody') {
+      res.writeHead(answer.status, { 'content-type': 'application/json' })
+      res.flushHeaders()
       hanging.push(res)
       return
     }

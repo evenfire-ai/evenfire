@@ -260,6 +260,21 @@ describe('verify-signature reads the target bot identity with auth.test when req
     expect(Date.now() - started).toBeGreaterThanOrEqual(2900)
   })
 
+  it('auth.test that sends a 200 and then never ends the body answers 502 with providerError timeout', async () => {
+    const targetId = await seedSlackTarget(gateway)
+    fake.answer(BOT_TOKEN, { kind: 'hangBody', status: 200 })
+
+    const started = Date.now()
+    const res = await verifySignature(app, targetId)
+
+    // A timeout while the body is read stays a timeout: it is not a body
+    // that failed to parse.
+    expect(res.status).toBe(502)
+    expect(res.body).toEqual({ error: 'slack_auth_test_failed', providerError: 'timeout' })
+    expect(authTestRequests()).toHaveLength(1)
+    expect(Date.now() - started).toBeGreaterThanOrEqual(2900)
+  })
+
   it.each([
     ['an HTML page', 'text/html', '<html><body>Bad gateway</body></html>'],
     ['JSON null', 'application/json', 'null'],
