@@ -17,6 +17,7 @@ import {
   checkRevisionWord,
   isContentCall,
   isRevisionPath,
+  namesUnjudgedGitDir,
 } from './protectedContent'
 
 export const GIT_READ_TOOL_NAME = 'git_read'
@@ -140,7 +141,7 @@ export type GitReadValidationCategory =
 
 export const GIT_READ_VALIDATION_TEXTS: Readonly<Record<GitReadValidationCategory, string>> = {
   bad_revision:
-    "Revisions must name commits or ranges, without spaces or a leading '-'. COMMIT:path is accepted only by show and cat_file, without braces.",
+    "Revisions must name commits or ranges, without spaces or a leading '-'. COMMIT:path is accepted only by show and cat_file, without braces. A ref under hooks/, objects/ or modules/ is named in full (refs/heads/...).",
   bad_path: "Paths must be workspace-relative, without '..' or a leading '-', ':' or '/'.",
   bad_format: 'Format strings may not use %G signature placeholders.',
   bad_value: 'A field is out of range, longer than 256 bytes, or contains a newline.',
@@ -431,7 +432,10 @@ export function checkGitReadParams(raw: Record<string, unknown>): GitReadParamCh
   }
   for (const field of ['contains', 'merged'] as const) {
     const value = strings[field]
-    if (value !== undefined && (!REVISION_PATTERN.test(value) || value.includes(':'))) {
+    if (
+      value !== undefined &&
+      (!REVISION_PATTERN.test(value) || value.includes(':') || namesUnjudgedGitDir(value))
+    ) {
       return refuse('bad_revision')
     }
   }

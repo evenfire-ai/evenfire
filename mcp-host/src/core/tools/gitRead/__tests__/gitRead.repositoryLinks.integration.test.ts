@@ -8,6 +8,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { execFileSync, spawn } from 'child_process'
 import * as fs from 'fs'
 import * as path from 'path'
+import { checkGitReadParams } from '../definition'
 import { GIT_READ_LINK_WALK_BUDGET, runPreflight, walkRepositoryLinks } from '../preflight'
 import { spawnGit } from '../runner'
 import {
@@ -341,6 +342,45 @@ describe('git_read repository links (P2–P4)', () => {
     fs.symlinkSync('../../modules/x', path.join(aboveStore, '.git', 'refs', 'heads', 'up'))
     expect(printsId(aboveStore, `refs/heads/up/objects/${looseName}`)).toBe(true)
     expect(await verdict(aboveStore)).toBe('repository_link')
+  })
+
+  it('a revision named under hooks, objects or modules is refused: git reads it as a file in the git dir (SEC-1, SEC-2)', async () => {
+    const idLine = path.join(fx.root, `id-r${++counter}.txt`)
+    const id = `${'0123456789abcdef'.repeat(2)}01234567`
+    fs.writeFileSync(idLine, `${id}\nrest\n`)
+    const idHard = path.join(fx.root, `id-r${counter}-hard.txt`)
+    fs.writeFileSync(idHard, `${id}\nrest\n`)
+    const repo = freshRepo()
+    const looseName = `ab/${'c'.repeat(38)}`
+    fs.symlinkSync(idLine, path.join(repo, '.git', 'hooks', 'x'))
+    fs.mkdirSync(path.join(repo, '.git', 'objects', 'ab'))
+    fs.linkSync(idHard, path.join(repo, '.git', 'objects', looseName))
+    const wt = path.join(fx.root, `wt-r${counter}`)
+    gitw(repo, 'worktree', 'add', '-q', wt)
+    const wtId = path.basename(wt)
+    fs.mkdirSync(path.join(repo, '.git', 'worktrees', wtId, 'hooks'))
+    fs.symlinkSync(idLine, path.join(repo, '.git', 'worktrees', wtId, 'hooks', 'y'))
+    // From the worktree the walk accepts all three: hooks links, and a hard
+    // link under a store name that no link reaches.
+    expect(await verdict(wt)).toBe('ok')
+    // Git opens <git dir>/<name> before refs/<name>, so rev-parse prints the
+    // first line of the file.
+    const names = ['hooks/x', `objects/${looseName}`, `worktrees/${wtId}/hooks/y`, 'HEAD..hooks/x']
+    for (const name of names) {
+      expect(controlGit(fx.root, wt, 'rev-parse', name, '--').out).toContain(id)
+    }
+    const refused = { ok: false, category: 'bad_revision' }
+    for (const name of [...names, 'HOOKS/x', 'main-worktree/hooks/x', 'modules/x/objects/ab']) {
+      expect(checkGitReadParams({ subcommand: 'rev_parse', revisions: [name] })).toMatchObject(
+        refused
+      )
+    }
+    expect(checkGitReadParams({ subcommand: 'branch', contains: 'hooks/x' })).toMatchObject(refused)
+    expect(checkGitReadParams({ subcommand: 'tag', merged: 'objects/ab' })).toMatchObject(refused)
+    // A ref there, named in full, and another worktree's HEAD still run.
+    for (const name of ['refs/heads/hooks/x', `worktrees/${wtId}/HEAD`]) {
+      expect(checkGitReadParams({ subcommand: 'rev_parse', revisions: [name] }).ok).toBe(true)
+    }
   })
 
   it('a link into protected state is refused', async () => {

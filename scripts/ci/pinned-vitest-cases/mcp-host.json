@@ -4482,5 +4482,9 @@
   {
     "suite": "gitRead.repositoryLinks.integration.test.ts",
     "fullName": "git_read repository links (P2–P4) git state never reaches an object store, by a link or by where a store sits (SEC-2)"
+  },
+  {
+    "suite": "gitRead.repositoryLinks.integration.test.ts",
+    "fullName": "git_read repository links (P2–P4) a revision named under hooks, objects or modules is refused: git reads it as a file in the git dir (SEC-1, SEC-2)"
   }
 ]

@@ -38,7 +38,9 @@ alternate or index name that is not valid UTF-8, since it could not name the
 same file git opens. For `status`, and for `grep` and `diff` of the worktree, it also
 refuses an index that names paths outside the worktree, and for a worktree
 `grep` an index path whose leading directory is a link. It also refuses
-revisions in git notes history. In `auto`, a call that returns only names,
+revisions in git notes history, and a revision whose name starts with `hooks/`,
+`objects/` or `modules/` (git would read it as a file in the git directory);
+a ref there is named in full, such as `refs/heads/hooks/x`. In `auto`, a call that returns only names,
 ids and metadata such as commit messages, author names and emails, blob ids, line counts, sizes and rename similarity (`status`, `log` without a
 patch, branches, tags, refs, `remote`, listings) runs with no card, and that metadata
 can describe any committed file, platform-managed paths included; a call that can return file content (`show` and `diff`, even with `name_only` or `stat`, `grep`,

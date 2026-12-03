@@ -84,7 +84,7 @@ export function checkRevisionWord(
   revision: string,
   subcommand: string
 ): 'bad_revision' | 'bad_path' | 'protected_path' | null {
-  if (!REVISION_PATTERN.test(revision)) return 'bad_revision'
+  if (!REVISION_PATTERN.test(revision) || namesUnjudgedGitDir(revision)) return 'bad_revision'
   const colon = revision.indexOf(':')
   if (colon < 0) return null
   if (!REV_PATH_SUBCOMMANDS.has(subcommand) || revision.includes('{')) return 'bad_revision'
@@ -97,6 +97,34 @@ export function checkRevisionWord(
     if (stage) revPath = revPath.slice(stage[0].length)
   }
   return checkRevisionPath(revPath)
+}
+
+/**
+ * Directories of the git dir that the link walk does not judge as state:
+ * links under hooks are only confined, and object stores may hold hard links.
+ */
+const UNJUDGED_GIT_DIRS = ['hooks', 'objects', 'modules']
+
+/**
+ * True when a ref name in a revision word starts in a directory of
+ * `UNJUDGED_GIT_DIRS` (SEC-1, SEC-2). Git resolves a name by opening
+ * `<git dir>/<name>` before `refs/<name>`, so `rev-parse hooks/x` would print
+ * the first line of a file a hooks link points to. Each side of a range is
+ * judged up to its first suffix operator; `worktrees/<id>/` and
+ * `main-worktree/` name another worktree's git dir. The name is folded as a
+ * case-insensitive file system folds it. A ref there is named in full
+ * (`refs/heads/hooks/x`).
+ */
+export function namesUnjudgedGitDir(revision: string): boolean {
+  return revision.split(/\.{2,3}/).some(side => {
+    const name = side.replace(/^\^/, '').split(/[\^~:]|@\{/)[0]
+    const folded = name
+      .normalize('NFKC')
+      .toUpperCase()
+      .toLowerCase()
+      .replace(/^(?:main-worktree\/|worktrees\/[^/]*\/)/, '')
+    return UNJUDGED_GIT_DIRS.some(dir => folded === dir || folded.startsWith(`${dir}/`))
+  })
 }
 
 /** True when a revision word names a path (`REV:PATH` or an index path). */
