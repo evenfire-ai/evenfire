@@ -283,12 +283,12 @@ function teamsActionValue(payload: unknown): string {
   return asString(nestedValue.action) || asString(teams.text) || asString(body.text)
 }
 
+/**
+ * A run-id download click (`workflow_result_run:<uuid>`). Teams sends it as a
+ * `messageBack` activity without a mention, so it passes a mention-only channel's filter.
+ */
 function teamsIsWorkflowResultAction(payload: unknown): boolean {
-  const value = teamsActionValue(payload)
-  return (
-    /^workflow_result_run:[0-9a-f-]{36}$/i.test(value) ||
-    /^workflow_result:[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$/i.test(value)
-  )
+  return /^workflow_result_run:[0-9a-f-]{36}$/i.test(teamsActionValue(payload))
 }
 
 export function teamsIsToolApprovalAction(payload: unknown): boolean {

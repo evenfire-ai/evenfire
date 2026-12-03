@@ -98,7 +98,6 @@ const COMPACT_APPROVAL_COMMAND_RE =
   /^(a|d):([A-Za-z0-9_-]{22}):(~[0-9a-f]{16}|[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?)(?::([0-9a-f]{16}))?$/i
 const WORKFLOW_RESULT_RUN_ACTION_RE =
   /^workflow_result_run:([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i
-const WORKFLOW_RESULT_ACTION_RE = /^workflow_result:([a-z0-9](?:[a-z0-9.-]*[a-z0-9])?)$/i
 
 function asRecord(value: unknown): Record<string, unknown> {
   return value && typeof value === 'object' && !Array.isArray(value)
@@ -256,7 +255,6 @@ function teamsMessageIdentity(payload: unknown): {
     type === 'invoke' ||
     parseApprovalCommand(actionValue) ||
     WORKFLOW_RESULT_RUN_ACTION_RE.test(actionValue) ||
-    WORKFLOW_RESULT_ACTION_RE.test(actionValue) ||
     isToolApprovalActionValue(actionValue)
       ? actionValue
       : teamsText(payload)
@@ -367,8 +365,8 @@ function slackDownloadActionIdentity(payload: unknown): ReaderMessageCommand | n
   const action = asRecord(actions[0])
   const raw = asString(action.value ?? action.action_id)
   const runMatch = raw.match(WORKFLOW_RESULT_RUN_ACTION_RE)
-  const legacyMatch = raw.match(WORKFLOW_RESULT_ACTION_RE)
-  if (!runMatch && !legacyMatch) return null
+  if (!runMatch) return null
+  const workflowRunId = runMatch[1].toLowerCase()
 
   const user = asRecord(body.user)
   const team = asRecord(body.team)
@@ -387,13 +385,11 @@ function slackDownloadActionIdentity(payload: unknown): ReaderMessageCommand | n
   const providerEventPart =
     asString(body.trigger_id) ||
     asString(action.action_ts) ||
-    `${providerUserId}:workflow_result:${(runMatch?.[1] || legacyMatch?.[1] || '').toLowerCase()}`
+    `${providerUserId}:workflow_result:${workflowRunId}`
   return {
     medium: 'slack',
-    content: runMatch
-      ? 'Download the completed workflow result'
-      : `download result ${legacyMatch![1].toLowerCase()}`,
-    ...(runMatch ? { workflowRunId: runMatch[1].toLowerCase() } : {}),
+    content: 'Download the completed workflow result',
+    workflowRunId,
     providerUserId,
     providerWorkspaceId,
     providerChannelId,
@@ -758,14 +754,11 @@ function teamsDownloadActionIdentity(payload: unknown): ReaderMessageCommand | n
   const identity = teamsMessageIdentity(payload)
   if (!identity) return null
   const runMatch = identity.text.match(WORKFLOW_RESULT_RUN_ACTION_RE)
-  const legacyMatch = identity.text.match(WORKFLOW_RESULT_ACTION_RE)
-  if (!runMatch && !legacyMatch) return null
+  if (!runMatch) return null
   return {
     medium: 'teams',
-    content: runMatch
-      ? 'Download the completed workflow result'
-      : `download result ${legacyMatch![1].toLowerCase()}`,
-    ...(runMatch ? { workflowRunId: runMatch[1].toLowerCase() } : {}),
+    content: 'Download the completed workflow result',
+    workflowRunId: runMatch[1].toLowerCase(),
     providerUserId: identity.userId,
     providerWorkspaceId: identity.tenantId,
     providerChannelId: identity.channelId,
