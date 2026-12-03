@@ -886,7 +886,7 @@ minikube-t2-slack-bot-identity: ## Run canonical T2 with the Slack bot identity 
 	@context='$(CONTROL_API_REAL_PG_CONTEXT)'; \
 		[ -n "$$context" ] || { echo 'Set CONTROL_API_REAL_PG_CONTEXT to the verified branch-owned context' >&2; exit 1; }; \
 		[ "$(MINIKUBE_PROFILE)" = "$$context" ] || { echo 'MINIKUBE_PROFILE and CONTROL_API_REAL_PG_CONTEXT must select the same branch-owned profile/context' >&2; exit 1; }; \
-		[ -d "$$SLACK_LANE_EVIDENCE_DIR" ] || { echo 'Set SLACK_LANE_EVIDENCE_DIR to an existing absolute directory' >&2; exit 1; }
+		KUBECONTEXT="$$context" MINIKUBE_PROFILE='$(MINIKUBE_PROFILE)' T2_HEALTHCHECK_KILL_GRACE_SECONDS=300 bash scripts/e2e/e2e-slack-bot-identity.sh --dry-run >/dev/null
 	@T2_HEALTHCHECK_COMMAND='KUBECONTEXT="$$T2_CONTEXT" MINIKUBE_PROFILE="$$T2_PROFILE" bash scripts/e2e/e2e-slack-bot-identity.sh' \
 		T2_HEALTHCHECK_TIMEOUT_SECONDS=900 T2_HEALTHCHECK_KILL_GRACE_SECONDS=300 $(MAKE) minikube-t2
 

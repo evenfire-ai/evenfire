@@ -6,7 +6,10 @@
 # message reaches:
 #   - the reader's HTTP answer to every delivery (recorded by the fake pod);
 #   - channel-reader's `Provider Event:` and `Duplicate provider message
-#     ignored` lines in the replay window, read with the literal context.
+#     ignored` lines for this run's event ids, read with the literal context.
+# The lane sets up no pending approval and asserts nothing about channel-reader's
+# approval-command mention gate: `Provider Event:` is logged before that gate
+# runs. channel-reader/src/__tests__/approvalCommandMention.test.ts covers it.
 # control-api is pointed at the fake pod through WORKFLOW_APPROVAL_SLACK_API_ROOT
 # for the run, so auth.test resolves each app's bot identity.
 #
@@ -149,7 +152,7 @@ READER_ORIGIN="http://${READER_SERVICE}.${CHANNELS_NS}.svc.cluster.local:${READE
 CREATED_OBJECTS=false
 CREATED_MANIFESTS=false
 CONTROL_API_PATCHED=false
-LANE_REVISION=''
+revision_before=''
 cleanup_signal=0
 cleanup_deadline=0
 pipe_exit=''
@@ -300,33 +303,32 @@ cleanup() {
   fi
   if [ "$CREATED_OBJECTS" = true ]; then
     # HCC patches channel-reader's credentials revision asynchronously after the
-    # channels are deleted; wait for that patch before waiting for the rollout,
-    # or the rollout check can pass on the lane's own revision. The wait is
+    # channels are deleted. Its value is derived from the Secrets the Host's
+    # channels reference, so once the lane's channels are gone it is the pre-run
+    # value: wait for that value before waiting for the rollout. The wait is
     # measured with SECONDS, so a sleep that a signal ends early does not
     # shorten it, and it never runs past cleanup's budget.
-    if [ -n "$LANE_REVISION" ]; then
-      revision_file="$RUN_DIR/cleanup-channel-reader-revision.txt"
-      loop_end=$((SECONDS + CLEANUP_REVISION_SECONDS))
-      if [ "$loop_end" -gt "$cleanup_deadline" ]; then
-        loop_end=$cleanup_deadline
-      fi
-      while :; do
-        cleanup_step 5 "$revision_file" -n "$CHANNELS_NS" get deployment "$CHANNEL_READER" \
-          -o "$CHANNEL_READER_REVISION_JSONPATH" || {
-          failed=1
-          break
-        }
-        current=''
-        IFS= read -r current <"$revision_file"
-        [ "$current" != "$LANE_REVISION" ] && break
-        if [ "$SECONDS" -ge "$loop_end" ]; then
-          cleanup_say "cleanup: $CHANNEL_READER still carries the lane's credentials revision"
-          failed=1
-          break
-        fi
-        sleep 3
-      done
+    revision_file="$RUN_DIR/cleanup-channel-reader-revision.txt"
+    loop_end=$((SECONDS + CLEANUP_REVISION_SECONDS))
+    if [ "$loop_end" -gt "$cleanup_deadline" ]; then
+      loop_end=$cleanup_deadline
     fi
+    while :; do
+      cleanup_step 5 "$revision_file" -n "$CHANNELS_NS" get deployment "$CHANNEL_READER" \
+        -o "$CHANNEL_READER_REVISION_JSONPATH" || {
+        failed=1
+        break
+      }
+      current=''
+      IFS= read -r current <"$revision_file"
+      [ "$current" = "$revision_before" ] && break
+      if [ "$SECONDS" -ge "$loop_end" ]; then
+        cleanup_say "cleanup: $CHANNEL_READER did not return to the credentials revision it had before the run"
+        failed=1
+        break
+      fi
+      sleep 3
+    done
     cleanup_step 95 log -n "$CHANNELS_NS" rollout status "deployment/$CHANNEL_READER" \
       --timeout="$CLEANUP_ROLLOUT_TIMEOUT" || failed=1
   fi
@@ -404,11 +406,8 @@ while [ "$SECONDS" -lt "$settle_end" ]; do
   if kctl -n "$CHANNELS_NS" rollout status "deployment/$CHANNEL_READER" --timeout=10s >/dev/null 2>&1; then
     pod="$(ready_pod_name "$CHANNELS_NS" "$CHANNEL_READER_SELECTOR" || true)"
     revision="$(kctl -n "$CHANNELS_NS" get deployment "$CHANNEL_READER" -o jsonpath='{.spec.template.metadata.annotations.clerum\.io/credentials-revision}')"
-    if [ -n "$revision" ] && [ "$revision" != "$revision_before" ]; then
-      LANE_REVISION="$revision"
-    fi
     # grep reads the whole log (no -q), so pipefail never sees a SIGPIPE writer.
-    if [ -n "$pod" ] && [ -n "$LANE_REVISION" ] && [ "$revision" = "$LANE_REVISION" ] &&
+    if [ -n "$pod" ] && [ -n "$revision" ] && [ "$revision" != "$revision_before" ] &&
       [ "$(kctl -n "$CHANNELS_NS" get pod "$pod" -o jsonpath='{.metadata.annotations.clerum\.io/credentials-revision}')" = "$revision" ] &&
       kctl -n "$CHANNELS_NS" logs "$pod" | grep 'Channel-reader handoff server listening' >/dev/null; then
       channel_reader_pod="$pod"
@@ -423,14 +422,12 @@ ok "$CHANNEL_READER settled on $channel_reader_pod"
 
 header 'Replay'
 fake_pod="$(ready_pod_name "$CHANNELS_NS" "app=$FAKE")" || die "$FAKE has no Ready pod"
-window_start="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-sleep 1
 kctl -n "$CHANNELS_NS" exec "$fake_pod" -c server -- node /app/server.cjs replay "$RUN_EPOCH" \
   >"$RUN_DIR/replay.json" || die 'the replay did not complete'
 log "replay results: $RUN_DIR/replay.json"
 
 collect_logs() {
-  kctl -n "$CHANNELS_NS" logs "$channel_reader_pod" --since-time="$window_start" >"$RUN_DIR/channel-reader.log"
+  kctl -n "$CHANNELS_NS" logs "$channel_reader_pod" >"$RUN_DIR/channel-reader.log"
 }
 log_wait_end=$((SECONDS + LOG_WAIT_SECONDS))
 while :; do
@@ -440,12 +437,12 @@ while :; do
   [ "$SECONDS" -ge "$log_wait_end" ] && break
   sleep 5
 done
-# Late or extra hand-offs must still land in the window before the verdict.
+# Late or extra hand-offs must still reach the log before the verdict.
 sleep "$LOG_SETTLE_SECONDS"
 collect_logs || die "cannot read $CHANNEL_READER logs"
 kctl -n "$CHANNELS_NS" logs "$fake_pod" -c server >"$RUN_DIR/fake-slack-provider.log" ||
   die "cannot read $FAKE logs"
-kctl -n "$CHANNELS_NS" logs -l "app.kubernetes.io/name=$READER_SERVICE" --tail=-1 --since-time="$window_start" \
+kctl -n "$CHANNELS_NS" logs -l "app.kubernetes.io/name=$READER_SERVICE" --tail=-1 \
   >"$RUN_DIR/reader.log" || die "cannot read $READER_SERVICE logs"
 
 pod_after="$(ready_pod_name "$CHANNELS_NS" "$CHANNEL_READER_SELECTOR" || true)"

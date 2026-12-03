@@ -30,10 +30,10 @@ pass() { passed=$((passed + 1)); echo "PASS: $*"; }
 fail() { failed=$((failed + 1)); echo "FAIL: $*" >&2; }
 
 # SLACK_LANE_TEST_CASES, when set, limits the stub cases to the named ones
-# (S20a S20 S21 S23 S38 S39a S39b S39c S39d S40 S41 S43 S44); the other checks
-# always run. An unknown name is refused, so a mistyped selection cannot pass
-# with no case.
-known_cases=' S20a S20 S21 S23 S38 S39a S39b S39c S39d S40 S41 S43 S44 '
+# (S20a S20 S21 S23 S38 S39a S39b S39c S39d S39e S40 S41 S43 S44); the other
+# checks always run. An unknown name is refused, so a mistyped selection cannot
+# pass with no case.
+known_cases=' S20a S20 S21 S23 S38 S39a S39b S39c S39d S39e S40 S41 S43 S44 '
 for selected in ${SLACK_LANE_TEST_CASES:-}; do
   case "$known_cases" in
     *" $selected "*) ;;
@@ -338,7 +338,7 @@ L_REV_READ='-n channels get deployment channel-reader-chatllm -o jsonpath={.spec
 REV_READ_SUB='get deployment channel-reader-chatllm -o'
 FAIL_LINE='FAIL: cleanup did not restore the profile; inspect it before the next run'
 RESTORING='cleanup: restoring the profile'
-STILL_CARRIES="cleanup: channel-reader-chatllm still carries the lane's credentials revision"
+STILL_CARRIES="cleanup: channel-reader-chatllm did not return to the credentials revision it had before the run"
 EMPTY_STATE='{"env":"","objects":{},"revision":"rev-before","counters":{}}'
 # The bound of the lane's settle wait, a literal in the lane's source.
 HANDOFF_READY="$(awk -F= '$1 == "HANDOFF_READY_SECONDS" { print $2; exit }' "$LANE")"
@@ -422,6 +422,16 @@ count_at_least() { [ "$(grep -Fxc -- "$3" "$2" || true)" -ge "$1" ]; }
 prefix_count() { P="$2" awk 'index($0, ENVIRON["P"]) == 1 { n++ } END { print n + 0 }' "$1"; }
 prefix_count_is() { [ "$(prefix_count "$2" "$3")" -eq "$1" ]; }
 prefix_count_at_least() { [ "$(prefix_count "$2" "$3")" -ge "$1" ]; }
+# window_reads_is / window_reads_at_least <n>: reads of channel-reader's pod log
+# done after the replay. The lane reads the whole pod log, so the settle wait's
+# read before the replay is the same command line and is not counted.
+window_reads() {
+  awk 'index($0, "done -n channels exec fake-slack-provider-pod -c server -- node /app/server.cjs replay ") == 1 { on = 1; next }
+    on && $0 == "done -n channels logs channel-reader-pod" { n++ }
+    END { print n + 0 }' "$CALLS"
+}
+window_reads_is() { [ "$(window_reads)" -eq "$1" ]; }
+window_reads_at_least() { [ "$(window_reads)" -ge "$1" ]; }
 # last_line_no <exact line>: the stub log line number of its last occurrence (0: none).
 last_line_no() { L="$1" awk '$0 == ENVIRON["L"] { n = NR } END { print n + 0 }' "$CALLS"; }
 # before <exact line a> <exact line b>: the last a comes before the last b, both present.
@@ -444,17 +454,17 @@ window_span_at_least() {
 }
 no_change_calls() { ! grep -Eq '^start (-n [^ ]+ )?(create|apply|set|delete) ' "$CALLS"; }
 one_start() { [ "$(grep -c '^start ' "$CALLS" || true)" -eq 1 ]; }
-# restored <yes|no>: RESTORED for a run that changed everything; yes when the
-# run recorded the lane's credentials revision.
+# restored <yes|no>: RESTORED for a run that changed everything; yes also
+# requires channel-reader's credentials revision to be the pre-run one.
 restored() {
   state_is env '""' && state_is objects '{}' &&
-    { [ "$1" = no ] || ! state_is revision '"rev-lane"'; } &&
+    { [ "$1" = no ] || state_is revision '"rev-before"'; } &&
     [ "$(last_line_no "done $L_CAPI_ROLLOUT")" -gt 0 ] &&
     [ "$(last_line_no "done $L_CR_ROLLOUT")" -gt 0 ]
 }
 expected_cleanup_done() {
   printf 'done %s\n' "$L_DEL_A" "$L_SEC_A" "$L_DEL_B" "$L_SEC_B" "$L_SEC_APPS" "$L_UNSET" \
-    "$L_CAPI_ROLLOUT" "$L_ROOT_READ" "$L_DEL_F" "$L_DEL_CM" "$L_CR_ROLLOUT"
+    "$L_CAPI_ROLLOUT" "$L_ROOT_READ" "$L_DEL_F" "$L_DEL_CM" "$L_REV_READ" "$L_CR_ROLLOUT"
 }
 cleanup_done_lines() {
   L="start $L_DEL_A" awk '$0 == ENVIRON["L"] { on = 1 } on && /^done /' "$CALLS"
@@ -553,13 +563,15 @@ for shell in $shells; do
     case_end
   fi
 
-  # S39: mode B, the run recorded the lane's revision; cleanup waits for HCC's patch.
+  # S39: mode B, setup settled on the lane's revision; cleanup waits until HCC
+  # puts back the revision read before the run (rev-before).
   # Revision read occurrences: 1 precondition, 2 settle loop, 3 and later cleanup.
   if want_case S39a; then
-    stub_case "$shell" S39a B "$EMPTY_STATE" "revision=rev-after 5 $REV_READ_SUB"
+    stub_case "$shell" S39a B "$EMPTY_STATE" "revision=rev-lane 3 $REV_READ_SUB" \
+      "revision=rev-before 5 $REV_READ_SUB"
     check 'S39a exit 2' exit_is 2
     check 'S39a die message' has "$CASE/out.txt" 'the replay did not complete'
-    check 'S39a no still-carries line' lacks "$CLEANUP_LOG" 'still carries'
+    check 'S39a no did-not-return line' lacks "$CLEANUP_LOG" "$STILL_CARRIES"
     check 'S39a no FAIL line' lacks "$CLEANUP_LOG" "$FAIL_LINE"
     check 'S39a RESTORED' restored yes
     check 'S39a witness: three cleanup revision reads done' count_is 5 "$CALLS" "done $L_REV_READ"
@@ -569,9 +581,9 @@ for shell in $shells; do
   fi
 
   if want_case S39b; then
-    stub_case "$shell" S39b B "$EMPTY_STATE"
+    stub_case "$shell" S39b B "$EMPTY_STATE" "revision=rev-lane 3 $REV_READ_SUB"
     check 'S39b exit 2' exit_is 2
-    check 'S39b still-carries line' has "$CLEANUP_LOG" "$STILL_CARRIES"
+    check 'S39b did-not-return line' has "$CLEANUP_LOG" "$STILL_CARRIES"
     check 'S39b FAIL line' has "$CLEANUP_LOG" "$FAIL_LINE"
     check "S39b the state keeps the lane's revision" state_is revision '"rev-lane"'
     check 'S39b witness: at least two cleanup revision reads done' count_at_least 4 "$CALLS" "done $L_REV_READ"
@@ -582,9 +594,10 @@ for shell in $shells; do
   fi
 
   if want_case S39c; then
-    stub_case "$shell" S39c B "$EMPTY_STATE" 'revision=rev-after 3 rollout status deployment/channel-reader-chatllm'
+    stub_case "$shell" S39c B "$EMPTY_STATE" "revision=rev-lane 3 $REV_READ_SUB" \
+      'revision=rev-before 3 rollout status deployment/channel-reader-chatllm'
     check 'S39c exit 2' exit_is 2
-    check 'S39c still-carries line' has "$CLEANUP_LOG" "$STILL_CARRIES"
+    check 'S39c did-not-return line' has "$CLEANUP_LOG" "$STILL_CARRIES"
     check 'S39c FAIL line' has "$CLEANUP_LOG" "$FAIL_LINE"
     check 'S39c RESTORED at the end' restored yes
     check 'S39c witness: at least two cleanup revision reads done' count_at_least 4 "$CALLS" "done $L_REV_READ"
@@ -602,6 +615,23 @@ for shell in $shells; do
     check 'S39d witness: the failed read ran' count_is 1 "$CALLS" "fail $L_REV_READ"
     check 'S39d witness: the setup read recorded the revision' setup_revision_reads 2
     check 'S39d witness: cleanup ran' has "$CLEANUP_LOG" "$RESTORING"
+    case_end
+  fi
+
+  # S39e: the first cleanup read finds a revision that is neither the lane's nor
+  # the pre-run one (HCC has not finished); cleanup keeps waiting until the
+  # pre-run revision is back.
+  if want_case S39e; then
+    stub_case "$shell" S39e B "$EMPTY_STATE" "revision=rev-mid 3 $REV_READ_SUB" \
+      "revision=rev-before 5 $REV_READ_SUB"
+    check 'S39e exit 2' exit_is 2
+    check 'S39e die message' has "$CASE/out.txt" 'the replay did not complete'
+    check 'S39e three cleanup revision reads done' count_is 5 "$CALLS" "done $L_REV_READ"
+    check 'S39e no did-not-return line' lacks "$CLEANUP_LOG" "$STILL_CARRIES"
+    check 'S39e no FAIL line' lacks "$CLEANUP_LOG" "$FAIL_LINE"
+    check 'S39e RESTORED' restored yes
+    check 'S39e witness: the setup read recorded the revision' setup_revision_reads 2
+    check 'S39e witness: cleanup ran' has "$CLEANUP_LOG" "$RESTORING"
     case_end
   fi
 
@@ -640,8 +670,8 @@ for shell in $shells; do
     case_end
   fi
 
-  # S43: mode C. The replay window's log holds every expected Provider Event
-  # line from the first read, so the log wait ends at once. One more line lands
+  # S43: mode C. channel-reader's log holds every expected Provider Event line
+  # from the first read after the replay, so the log wait ends at once. One more line lands
   # LATE_AFTER seconds after that read: after the loop's 5 s sleep would end,
   # before the settle sleep does. The read after the settle sleep is the one
   # the verdict uses, so the verdict is red and the lane exits 1. Cleanup
@@ -649,13 +679,12 @@ for shell in $shells; do
   if want_case S43; then
     stub_case "$shell" S43 C \
       "{\"env\":\"\",\"objects\":{},\"revision\":\"rev-before\",\"counters\":{},\"windowLateAfterSeconds\":$LATE_AFTER}" \
-      "revision=rev-after 5 $REV_READ_SUB"
+      "revision=rev-lane 3 $REV_READ_SUB" "revision=rev-before 5 $REV_READ_SUB"
     check 'S43 exit 1' exit_is 1
     check 'S43 red scenario' has "$CASE/out.txt" 'SCENARIO FAIL'
     check 'S43 LANE_EXIT=1' has "$CASE/out.txt" 'LANE_EXIT=1'
     check 'S43 no log read failed' lacks "$CASE/out.txt" 'cannot read channel-reader-chatllm logs'
-    check 'S43 witness: the window is read exactly twice' \
-      prefix_count_is 2 "$CALLS" 'done -n channels logs channel-reader-pod --since-time='
+    check 'S43 witness: the log is read exactly twice after the replay' window_reads_is 2
     check 'S43 witness: the replay is done once' \
       prefix_count_is 1 "$CALLS" 'done -n channels exec fake-slack-provider-pod -c server -- node /app/server.cjs replay '
     check 'S43 RESTORED' restored yes
@@ -664,23 +693,26 @@ for shell in $shells; do
     case_end
   fi
 
-  # S44: mode C. The replay window's log stays one Provider Event short, so the
-  # log wait runs to its bound, sleeps the settle and reads again; the verdict
-  # is red. A correct wait reads the window about 20 times; the 30th read
-  # fails, so a wait without its bound ends the lane instead of hanging the
-  # suite. The time check covers the window reads, from the first to the last,
-  # and checks the lower edge only.
+  # S44: mode C. channel-reader's log stays one Provider Event short after the
+  # replay, so the log wait runs to its bound, sleeps the settle and reads
+  # again; the verdict is red. A correct wait reads the log about 20 times after
+  # the replay; the 31st read of the pod log (the settle wait's read comes
+  # first, so it is the 30th after the replay) fails, so a wait without its
+  # bound ends the lane instead of hanging the suite. The time check covers the
+  # reads after the replay, from the first to the last, and checks the lower
+  # edge only.
   if want_case S44; then
-    stub_case "$shell" S44 C "$EMPTY_STATE" "revision=rev-after 5 $REV_READ_SUB" \
-      'fail=97 30 logs channel-reader-pod --since-time'
+    stub_case "$shell" S44 C "$EMPTY_STATE" "revision=rev-lane 3 $REV_READ_SUB" \
+      "revision=rev-before 5 $REV_READ_SUB" \
+      'fail=97 31 logs channel-reader-pod'
     check 'S44 exit 1' exit_is 1
     check 'S44 red scenario' has "$CASE/out.txt" 'SCENARIO FAIL'
     check 'S44 LANE_EXIT=1' has "$CASE/out.txt" 'LANE_EXIT=1'
     check 'S44 no log read failed' lacks "$CASE/out.txt" 'cannot read channel-reader-chatllm logs'
     check "S44 window reads span at least $((LOG_WAIT + LOG_SETTLE - 2))s" \
       window_span_at_least $((LOG_WAIT + LOG_SETTLE - 2))
-    check 'S44 witness: the log wait read the window at least 3 times' \
-      prefix_count_at_least 3 "$CALLS" 'done -n channels logs channel-reader-pod --since-time='
+    check 'S44 witness: the log wait read the log at least 3 times after the replay' \
+      window_reads_at_least 3
     check 'S44 witness: the replay is done once' \
       prefix_count_is 1 "$CALLS" 'done -n channels exec fake-slack-provider-pod -c server -- node /app/server.cjs replay '
     check 'S44 RESTORED' restored yes
@@ -695,6 +727,7 @@ target="$(awk '/^minikube-t2-slack-bot-identity:/ { on = 1 } on && /^$/ { exit }
 for fragment in \
   'bash scripts/tests/test-slack-bot-identity-lane.sh' \
   'node --test scripts/tests/slack-bot-identity-lane.test.mjs' \
+  "KUBECONTEXT=\"\$\$context\" MINIKUBE_PROFILE='\$(MINIKUBE_PROFILE)' T2_HEALTHCHECK_KILL_GRACE_SECONDS=300 bash scripts/e2e/e2e-slack-bot-identity.sh --dry-run >/dev/null" \
   "T2_HEALTHCHECK_COMMAND='KUBECONTEXT=\"\$\$T2_CONTEXT\" MINIKUBE_PROFILE=\"\$\$T2_PROFILE\" bash scripts/e2e/e2e-slack-bot-identity.sh'" \
   'T2_HEALTHCHECK_TIMEOUT_SECONDS=900 T2_HEALTHCHECK_KILL_GRACE_SECONDS=300' \
   '$(MAKE) minikube-t2'; do
@@ -704,6 +737,13 @@ for fragment in \
     fail "Makefile target lacks: $fragment"
   fi
 done
+# The lane's dry run checks the evidence directory with every other input; the
+# recipe no longer repeats that one check.
+if printf '%s\n' "$target" | grep -Fq -- '[ -d'; then
+  fail 'Makefile target still has a [ -d check of its own'
+else
+  pass 'Makefile target has no [ -d check of its own'
+fi
 
 total=$((passed + failed))
 finished=1
