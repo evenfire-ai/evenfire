@@ -243,8 +243,13 @@ function verifyOtherConsumer(root, file, lane) {
     ) return undefined
     return `${ciPath}#control-api-migration (realPostgres filter); ${configPath}`
   }
-  if (!new RegExp(`^\\s*- ${service}\\s*$`, 'm').test(ci) || !ci.includes('npm test')) return undefined
-  return `${ciPath}#test (${service}); ${configPath}`
+  if (new RegExp(`^\\s*- ${service}\\s*$`, 'm').test(ci) && ci.includes('npm test')) {
+    return `${ciPath}#test (${service}); ${configPath}`
+  }
+  if (ci.includes(`    name: Test shard (${service} `) && ci.includes('npm test -- --shard=')) {
+    return `${ciPath}#${service}-shards; ${configPath}`
+  }
+  return undefined
 }
 
 const nodeTestRunner = 'scripts/tests/run-node-test-files.mjs'
