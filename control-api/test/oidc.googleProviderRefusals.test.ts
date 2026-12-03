@@ -110,6 +110,25 @@ const PINNED_REFUSALS: Refusal[] = [
     metadata: { token_endpoint: 'not a url' },
     expected: PINNED_MESSAGE,
   },
+  {
+    change: 'unparseable JWKS URI',
+    metadata: { jwks_uri: 'not a url' },
+    expected: PINNED_MESSAGE,
+  },
+  {
+    // On the issuer's own site, so the site rule alone would accept it; only the pin refuses it.
+    change: 'token endpoint on the issuer site, off the pin',
+    metadata: { token_endpoint: 'https://accounts.google.com/o/oauth2/token' },
+    expected: PINNED_MESSAGE,
+  },
+  {
+    change: 'token endpoint and JWKS URI both on the issuer site, off the pin',
+    metadata: {
+      token_endpoint: 'https://accounts.google.com/o/oauth2/token',
+      jwks_uri: 'https://accounts.google.com/oauth2/v3/certs',
+    },
+    expected: PINNED_MESSAGE,
+  },
 ]
 
 const OTHER_REFUSALS: Refusal[] = [
