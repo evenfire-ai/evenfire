@@ -427,9 +427,8 @@ use the backslash form (`\approve`) (see
 
 **Enable Interactivity & Shortcuts with the same Request URL as Event
 Subscriptions, and press its own Save Changes button.** The reader serves both
-on one route, `POST /webhooks/{medium}/{targetId}`
-(`workflow-approval-request-reader/src/server.ts:771-783`), so the URL is
-identical. If Interactivity is unset, Slack refuses to deliver `block_actions`
+on one route, `POST /webhooks/{medium}/{targetId}` (parsed in `createServer` in
+`workflow-approval-request-reader/src/server.ts`), so the URL is identical. If Interactivity is unset, Slack refuses to deliver `block_actions`
 at all: the click dies in Slack, nothing reaches the cluster, and every service
 log stays silent. Slack marks the buttons with a warning tooltip reading "This
 app is not configured to handle interactive responses."
