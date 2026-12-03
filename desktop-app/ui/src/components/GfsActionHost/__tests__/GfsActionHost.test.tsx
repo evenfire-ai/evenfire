@@ -1041,8 +1041,9 @@ describe('GfsActionHost — review round', () => {
       moveResourceReceipt('file-t', 'folder-q', 4)
     )
 
-    h.open(await moveTarget(), 'move')
-    const moveDialog = await screen.findByRole('dialog', { name: /move/i })
+    // Opened before the dialog's effects ran, the click below returned
+    // without a resolve and the wait for it failed (see openMove).
+    const moveDialog = await openMove(h, await moveTarget())
     const moveHere = within(moveDialog).getByRole('button', { name: 'Move here (Archive)' })
     h.bridge.resolve.mockImplementation(async () => {
       revoke(h)
