@@ -71,15 +71,14 @@ type AcceptanceUserFixture = {
   password_hash?: string | null
 }
 
-// acceptInvitationInTransaction takes a savepoint before it may insert the
-// invitee and rolls back to it on a later refusal (#1541). A fake whose state
-// no refusal can have changed answers those statements with this.
+// Acceptance and first-password setup take a savepoint before they may insert
+// the invitee and roll back to it on a later refusal (#1541). A fake whose
+// state no refusal can have changed answers those statements with this.
+const INVITEE_SAVEPOINT_STATEMENT =
+  /^(SAVEPOINT|ROLLBACK TO SAVEPOINT|RELEASE SAVEPOINT) invitation_(acceptance|password)_user$/
+
 function acceptanceSavepointStatement(sql: string) {
-  return /^(SAVEPOINT|ROLLBACK TO SAVEPOINT|RELEASE SAVEPOINT) invitation_acceptance_user$/.test(
-    sql
-  )
-    ? { rows: [], rowCount: 0 }
-    : undefined
+  return INVITEE_SAVEPOINT_STATEMENT.test(sql) ? { rows: [], rowCount: 0 } : undefined
 }
 
 // A dispatcher for one acceptance: the unlocked user read of
