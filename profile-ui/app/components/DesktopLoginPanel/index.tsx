@@ -11,11 +11,27 @@ import { getOidcSignInMethod } from '@lib/api'
 import { navigateToDesktopApp } from '@lib/desktopAppLinks'
 import type { DesktopLoginPanelProps, DesktopLoginView } from './types'
 
+/** Where the page keeps the fragment in its own history entry, for a reload or a Back. */
+const SAVED_FRAGMENT_KEY = 'desktopLogin'
+
+/** The fragment an earlier load of this tab kept in the history entry, or '' when there is none. */
+function readSavedFragment(): string {
+  const state: unknown = window.history.state
+  if (typeof state !== 'object' || state === null) return ''
+  const saved = (state as Record<string, unknown>)[SAVED_FRAGMENT_KEY]
+  return typeof saved === 'string' ? saved : ''
+}
+
 /**
  * The page Evenfire Desktop opens as `/desktop-login#challenge=…&state=…`. The values travel
  * only in the fragment, which no browser sends to a server, so the panel reads them here with the
  * package's strict parser and posts exactly those two values to `/api/oidc/desktop-start`. Every
  * sign-in is a provider round trip: the panel never reads or sets the Profile session.
+ *
+ * Once read, the fragment is removed from the address bar, so the values don't stay on screen or
+ * in a copied link while Desktop waits. A valid fragment is kept in this tab's history entry,
+ * where a reload or a Back that misses the back/forward cache reads it again through the same
+ * parser.
  */
 export function DesktopLoginPanel(_props: DesktopLoginPanelProps) {
   const [view, setView] = useState<DesktopLoginView>({ kind: 'loading' })
@@ -32,7 +48,19 @@ export function DesktopLoginPanel(_props: DesktopLoginPanelProps) {
       navigateToDesktopApp(buildDesktopLoginErrorLink({ state, error: 'unavailable' }))
     }
 
-    const fragment = parseDesktopLoginFragment(window.location.hash)
+    const hash = window.location.hash
+    const fragment = parseDesktopLoginFragment(hash || readSavedFragment())
+    if (hash) {
+      // Only the page's own key: Next's patched replaceState copies its router keys itself, and
+      // passes a call that already carries them straight through without updating its own URL.
+      // The page hydrates after Next's router has installed that patch, so this call reaches it
+      // (checked in a browser against a Next 16.4.6 production build).
+      window.history.replaceState(
+        fragment.valid ? { [SAVED_FRAGMENT_KEY]: hash } : {},
+        '',
+        window.location.pathname + window.location.search
+      )
+    }
     if (!fragment.valid) {
       setView({ kind: 'invalid' })
       // Only a single well-formed state may receive a link; otherwise Desktop's own deadline

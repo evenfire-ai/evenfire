@@ -13,7 +13,6 @@
     "style-rules:staged": "node scripts/style-rules/run-on-staged.mjs",
     "ui": "make local-ui",
     "validate:nginx-images": "bash scripts/validate-nginx-images.sh",
-    "version:staged": "node scripts/precommit/bump-staged-package-versions.mjs",
     "install-git-hooks": "git config core.hooksPath .githooks && chmod +x .githooks/pre-commit .githooks/commit-msg",
     "web": "make local-web"
   },

@@ -113,6 +113,7 @@ export type ToastMessage = {
 
 export type ToastMessageAction = {
   label: string
+  ariaLabel?: string
   onAction: () => void
 }
 
