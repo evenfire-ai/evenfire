@@ -1,8 +1,11 @@
 import { type Mock, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
+import { readFileSync } from 'node:fs'
+import type { SuspendedEventData } from '../src/progressClient'
 import {
   APPROVAL_EXPIRED_TEXT,
   type ChannelReaderClass,
   FakeAdapter,
+  type HostAnswer,
   type Run,
   type SyncSite,
   approvalPayload,
@@ -75,6 +78,20 @@ const DAY = 24 * HOUR
 const NOW = new Date('2026-12-01T10:00:00.000Z').getTime()
 /** The Host approval lifetime default (168 h). */
 const LIFETIME = 7 * DAY
+
+/**
+ * The committed approval pause wire (#1515 S16 writes it from the real Host
+ * path). Each call returns a fresh copy, so no test can change another's input.
+ */
+interface PauseWire {
+  suspended: SuspendedEventData & { expiresAt: number }
+  pollAnswer: HostAnswer & { approval: { requestId: string; expiresAt: number } }
+  syncResponse: Record<string, unknown> & { approval: { requestId: string; expiresAt: number } }
+}
+const WIRE_PATH = new URL('../../tests/contracts/approval-pause-wire.json', import.meta.url)
+function pauseWire(): PauseWire {
+  return JSON.parse(readFileSync(WIRE_PATH, 'utf8')) as PauseWire
+}
 
 /** A run that read the Host at least once, then paused on `requestId`. */
 async function pausedRun(
@@ -581,5 +598,99 @@ describe('approval lifetime', () => {
     await run.sweep()
     expect(run.fake.lastEdit()?.content).toBe(APPROVAL_EXPIRED_TEXT)
     expect(run.entryCount()).toBe(0)
+  })
+
+  describe('the Host wire fixture', () => {
+    // The fixture's expiry is the Host lifetime after its fixed clock; the
+    // Reader runs at that clock so the approval is live.
+    const wireStart = () => pauseWire().pollAnswer.approval.expiresAt - LIFETIME
+
+    beforeEach(() => {
+      vi.setSystemTime(wireStart())
+    })
+
+    it('reads the expiry from the Host payloads', async () => {
+      const wire = pauseWire()
+      const expected = wire.suspended.expiresAt
+      expect(wire.pollAnswer.approval.expiresAt).toBe(expected)
+      expect(wire.syncResponse.approval.expiresAt).toBe(expected)
+      const seen: Array<[string, number | null | undefined]> = []
+
+      // onSuspended: the read is still pending, so the event's own expiry is used.
+      const streamRun = await startRun(ChannelReader)
+      await streamRun.stream.options.onSuspended(pauseWire().suspended)
+      await settle()
+      expect(streamRun.entry()?.requestId).toBe(wire.suspended.requestId)
+      seen.push(['onSuspended', streamRun.entry()?.expiresAt])
+
+      // The poll path: the read answers waiting_approval before any event.
+      const pollRun = await startRun(ChannelReader)
+      pollRun.host.answer = () => pauseWire().pollAnswer
+      await vi.advanceTimersByTimeAsync(2_000)
+      expect(pollRun.entry()?.requestId).toBe(wire.pollAnswer.approval.requestId)
+      seen.push(['poll', pollRun.entry()?.expiresAt])
+
+      // The three sync sites: the Host answers the message itself.
+      const sites: Array<[SyncSite, 'slack' | 'email']> = [
+        ['no-task-id', 'slack'],
+        ['progress-failed', 'slack'],
+        ['email', 'email'],
+      ]
+      for (const [site, channelType] of sites) {
+        const fake = new FakeAdapter(channelType)
+        const ctx = buildReader(ChannelReader, [fake.adapter])
+        if (site === 'progress-failed') {
+          ctx.rpc.sendMessage.mockRejectedValueOnce(new Error('async send failed'))
+        }
+        ctx.rpc.sendMessage.mockResolvedValueOnce(pauseWire().syncResponse)
+        await ctx.reader.handleMessages([channelMessage(channelType, 'run the tool')])
+        expect(ctx.entryCount()).toBe(1)
+        expect(ctx.entries()[0]?.requestId).toBe(wire.syncResponse.approval.requestId)
+        seen.push([site, ctx.entries()[0]?.expiresAt])
+      }
+
+      expect(seen).toEqual([
+        ['onSuspended', expected],
+        ['poll', expected],
+        ['no-task-id', expected],
+        ['progress-failed', expected],
+        ['email', expected],
+      ])
+    })
+
+    it('a prompt delivered by the poll keeps the Host expiry', async () => {
+      const wire = pauseWire()
+      const run = await startRun(ChannelReader)
+      run.host.answer = () => pauseWire().pollAnswer
+      await vi.advanceTimersByTimeAsync(2_000)
+      const entry = run.entry()
+      expect(entry?.requestId).toBe(wire.pollAnswer.approval.requestId)
+      expect(entry?.expiresAt).toBe(wire.pollAnswer.approval.expiresAt)
+      expect(hasButtons(run.fake.lastEdit()?.options)).toBe(true)
+      const editsBefore = run.fake.edits.length
+      const readsBefore = run.host.reads
+
+      // The suspended event for the same id arrives after the poll prompted it.
+      await run.stream.options.onSuspended(pauseWire().suspended)
+      await settle()
+      expect(run.host.reads).toBe(readsBefore + 1)
+      expect(run.fake.edits.length).toBe(editsBefore)
+      expect(run.entry()).toBe(entry)
+      expect(run.entry()?.expiresAt).toBe(wire.suspended.expiresAt)
+
+      // The token is set: the poll loop no longer reads.
+      await vi.advanceTimersByTimeAsync(60_000)
+      expect(run.host.reads).toBe(readsBefore + 1)
+
+      for (let day = 0; day < 7; day += 1) {
+        await vi.advanceTimersByTimeAsync(DAY)
+        await run.sweep()
+      }
+      expect(Date.now()).toBeGreaterThanOrEqual(wire.pollAnswer.approval.expiresAt)
+      expect(run.fake.lastEdit()?.content).toBe(APPROVAL_EXPIRED_TEXT)
+      expect(hasButtons(run.fake.lastEdit()?.options)).toBe(false)
+      expect(run.entryCount()).toBe(0)
+      expect(run.host.reads).toBe(readsBefore + 1)
+    })
   })
 })
