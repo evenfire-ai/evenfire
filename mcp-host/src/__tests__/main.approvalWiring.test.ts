@@ -7,7 +7,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { AddressInfo } from 'node:net'
 import { register } from 'prom-client'
-import type { AgentStateMachine } from '../agent'
+import type { AgentConfig, AgentStateMachine } from '../agent'
 import type { TaskExecutor } from '../agent/taskExecutor'
 import type { ConfigStoreOptions } from '../config/configStore'
 import type { ApprovalModeInputs } from '../core/approval/gateCause'
@@ -595,5 +595,26 @@ describe('main approval-mode writers and approvals over HTTP', () => {
     expect(res.status).toBe(200)
     expect(handleApproval).toHaveBeenCalledTimes(1)
     expect(handleApproval).toHaveBeenCalledWith(USER, 'req-shell', false, 'rpc', HOST, 'command')
+  })
+})
+
+describe('main hands the operator approval lifetime to the agent', () => {
+  afterEach(() => {
+    delete process.env.CLERUM_PENDING_APPROVAL_TTL_HOURS
+  })
+
+  it('stamps pauses with the pause lifetime from CLERUM_PENDING_APPROVAL_TTL_HOURS', async () => {
+    // A non-default value, so a wiring that drops it (and would throw) or
+    // substitutes the 168 h default fails here.
+    process.env.CLERUM_PENDING_APPROVAL_TTL_HOURS = '5'
+    const loaded = await loadMain()
+    const { MessageQueue } = await import('../queue')
+    const { TaskLifecycle } = await import('../lifecycle/taskLifecycle')
+    const { approvalPauseLifetimeMs } = await import('../agent')
+    const agent = loaded.main.mainRpcTestSeams.createAgent(new MessageQueue(), new TaskLifecycle())
+
+    const config = (agent as unknown as { config: AgentConfig }).config
+
+    expect(approvalPauseLifetimeMs(config)).toBe(5 * 60 * 60 * 1000)
   })
 })
