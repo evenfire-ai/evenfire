@@ -105,6 +105,10 @@ patchesStrategicMerge:
   # Grok subscriptions for workflow recipes, set explicitly like every other
   # subscription switch in this overlay (base ships it off).
   - patches/workflow-recipes-grok.yaml
+  # Development only: lets the loopback profile-ui origin of this overlay
+  # reach the pods that build EvenDrive web links. Never copy into an overlay
+  # whose users reach profile-ui through a real hostname.
+  - patches/profile-ui-loopback.yaml
   # Multi-document YAML must use patchesStrategicMerge — kubectl's embedded
   # kustomize (e.g. v4.5.x) rejects the same files under `patches:` with:
   # "unable to parse SM or JSON patch from [...]".

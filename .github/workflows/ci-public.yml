@@ -2014,6 +2014,15 @@ jobs:
             minikube-ghcr=/tmp/clerum-minikube-ghcr.yaml \
             minikube-no-uis-ghcr=/tmp/clerum-minikube-no-uis-ghcr.yaml
 
+      - name: Only minikube overlays let a loopback profile-ui base through
+        run: |
+          bash scripts/tests/test-profile-ui-loopback-flag-render.sh \
+            base=/tmp/clerum-base.yaml \
+            minikube=/tmp/clerum-minikube.yaml \
+            minikube-no-uis=/tmp/clerum-minikube-no-uis.yaml \
+            minikube-ghcr=/tmp/clerum-minikube-ghcr.yaml \
+            minikube-no-uis-ghcr=/tmp/clerum-minikube-no-uis-ghcr.yaml
+
       - name: Verify MCP Host action checkpoint gateway contract
         run: bash scripts/tests/test-mcp-host-action-checkpoint-gateway.sh
 
