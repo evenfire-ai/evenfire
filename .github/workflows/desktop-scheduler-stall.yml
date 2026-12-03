@@ -1,0 +1,138 @@
+name: Desktop scheduler stall
+
+# Runs the desktop-app suite with DESKTOP_TEST_SCHEDULER_STALL_MS=2
+# (desktop-app/testSupport/schedulerStall.ts). A test that waits for the DOM and
+# then reads something an effect sets (focus, a reported overlay, a listener)
+# fails here every time. In the required desktop-app shards it fails only when
+# the runner happens to stall, once in a few hundred runs.
+#
+# Unlike ci-public.yml, which runs every job on every pull request, this
+# workflow runs only when the desktop UI's code, its tests or the packages its
+# components import change. It is a second full run of the desktop suite on
+# four more runners. The race it looks for sits between React and the desktop
+# tests, so other changes cannot add one. The stall itself costs little: one
+# local run of the whole suite took 713 s with it and 717 s without.
+on:
+  pull_request:
+    paths:
+      - 'desktop-app/**'
+      - 'packages/desktop-app-links/**'
+      - 'packages/gfs-interaction-policy/**'
+      - '.github/workflows/desktop-scheduler-stall.yml'
+  workflow_dispatch:
+
+# The same rule as ci-public.yml: a newer push to the same pull request
+# cancels the older run.
+concurrency:
+  group: ${{ github.event_name == 'pull_request' && format('{0}-pr-{1}', github.workflow, github.event.pull_request.number) || format('{0}-{1}', github.workflow, github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  stall-shards:
+    name: Scheduler stall shard (desktop-app ${{ matrix.shard }}/${{ strategy.job-total }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+          cache-dependency-path: desktop-app/package-lock.json
+
+      # The same installs as ci-public.yml's desktop-app-shards job: the suite
+      # runs sibling producer source, keytar may build from source, and the
+      # fixtures resolve mcp-host's and control-api's packages.
+      - name: Install producer-backed test dependencies
+        run: bash scripts/ci/install-test-producer-dependencies.sh desktop-app
+
+      - name: Install Desktop native build prerequisite
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install --yes libsecret-1-dev
+
+      - name: Install dependencies
+        working-directory: desktop-app
+        run: npm ci
+
+      - name: Install Host dependencies for Desktop fixture checks
+        working-directory: mcp-host
+        run: npm ci
+
+      - name: Install Control API dependencies for Desktop native fixture typecheck
+        working-directory: control-api
+        run: npm ci
+
+      - name: Verify Electron runtime
+        working-directory: desktop-app
+        run: npm run verify:electron
+
+      - name: Install Playwright Chromium
+        working-directory: desktop-app
+        run: npx playwright install --with-deps chromium
+
+      - name: List test files
+        if: matrix.shard == 1
+        working-directory: desktop-app
+        run: npx vitest list --filesOnly --json="$RUNNER_TEMP/files.json"
+
+      - name: Upload the test file list
+        if: matrix.shard == 1
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: vitest-desktop-app-files
+          path: ${{ runner.temp }}/files.json
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
+
+      - name: Test with a 2 ms stall after every Scheduler task
+        working-directory: desktop-app
+        env:
+          SHARD: ${{ matrix.shard }}/${{ strategy.job-total }}
+          DESKTOP_TEST_SCHEDULER_STALL_MS: '2'
+        run: |
+          set -euo pipefail
+          npm test -- --shard="$SHARD" --reporter=default --reporter=github-actions --reporter=json --outputFile.json="$RUNNER_TEMP/report.json"
+
+      - name: Upload the shard report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: vitest-desktop-app-shard-${{ matrix.shard }}-of-${{ strategy.job-total }}
+          path: ${{ runner.temp }}/report.json
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
+
+  stall-gate:
+    name: Desktop scheduler stall
+    needs: stall-shards
+    if: ${{ always() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version-file: .nvmrc
+      - name: Every shard job succeeded
+        env:
+          NEEDS_JSON: ${{ toJSON(needs) }}
+        run: node scripts/ci/verify-vitest-shards.mjs needs "$NEEDS_JSON"
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: vitest-desktop-app-*
+          path: ${{ runner.temp }}/vitest
+      - name: Every test file ran exactly once
+        run: >-
+          node scripts/ci/verify-vitest-shards.mjs reports --service desktop-app
+          --root "$GITHUB_WORKSPACE/desktop-app" --dir "$RUNNER_TEMP/vitest"
+          --combined "$RUNNER_TEMP/vitest-combined.json"
