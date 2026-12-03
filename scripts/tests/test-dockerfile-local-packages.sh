@@ -197,6 +197,86 @@ assert_dockerignore_allows_exactly() {
   fi
 }
 
+# Every COPY that takes sources from packages/<package> must list exactly the
+# given files.  The dockerignore allowlist only bounds what the context may
+# hold; without this a COPY that drops a runtime file (index.cjs) still builds
+# and the image fails on its first require.
+assert_copy_lists_exactly() {
+  local file="$1"
+  local package="$2"
+  shift 2
+  local dockerfile="$file"
+  local expected actual entry line token found=0 bad=0
+  if [[ "$dockerfile" != /* ]]; then
+    dockerfile="$REPO_ROOT/$file"
+  fi
+  expected="$(for entry in "$@"; do echo "packages/$package/$entry"; done | LC_ALL=C sort)"
+  while IFS= read -r line; do
+    [[ "$line" == COPY\ * ]] || continue
+    actual=""
+    local tokens=($line)
+    local last=$(( ${#tokens[@]} - 1 ))
+    local i
+    for (( i = 1; i < last; i++ )); do
+      token="${tokens[$i]}"
+      [[ "$token" == --* ]] && continue
+      actual="$actual$token"$'\n'
+    done
+    if [[ "$actual" != *"packages/$package/"* && "$actual" != *"packages/$package"$'\n'* ]]; then
+      continue
+    fi
+    found=1
+    actual="$(printf '%s' "$actual" | LC_ALL=C sort)"
+    if [[ "$actual" != "$expected" ]]; then
+      bad=1
+    fi
+  done < <(awk '{ if (sub(/\\$/, "")) { buf = buf $0 " " } else { print buf $0; buf = "" } }' "$dockerfile")
+  if [[ "$found" -eq 0 || "$bad" -ne 0 ]]; then
+    fail "$file must COPY exactly packages/$package/{$(IFS=,; echo "$*")}"
+  fi
+}
+
+assert_copy_lists_mutations_rejected() {
+  local fixture_dir mutant before
+  fixture_dir="$(mktemp -d "${TMPDIR:-/tmp}/evenfire-copy-list-contract.XXXXXX")"
+  local name sources
+  for name in missing-entry extra-entry whole-directory absent; do
+    case "$name" in
+      missing-entry) sources='packages/demo/package.json packages/demo/index.d.ts' ;;
+      extra-entry) sources='packages/demo/package.json packages/demo/index.cjs packages/demo/index.d.ts packages/demo/index.test.cjs' ;;
+      whole-directory) sources='packages/demo' ;;
+      absent) sources='' ;;
+    esac
+    mutant="$fixture_dir/$name.Dockerfile"
+    {
+      echo 'FROM node:24 AS build'
+      if [[ -n "$sources" ]]; then
+        echo "COPY $sources ./packages/demo/"
+      fi
+      echo 'RUN npm ci'
+    } > "$mutant"
+    before="$failures"
+    assert_copy_lists_exactly "$mutant" demo package.json index.cjs index.d.ts 2>/dev/null
+    if [[ "$failures" -eq "$before" ]]; then
+      fail "COPY list contract must reject a $name COPY"
+    else
+      failures="$before"
+    fi
+  done
+  mutant="$fixture_dir/continued.Dockerfile"
+  printf '%s\n' 'FROM node:24 AS build' \
+    'COPY packages/demo/index.d.ts \' \
+    '     packages/demo/package.json packages/demo/index.cjs ./packages/demo/' \
+    'RUN npm ci' > "$mutant"
+  before="$failures"
+  assert_copy_lists_exactly "$mutant" demo package.json index.cjs index.d.ts 2>/dev/null
+  if [[ "$failures" -ne "$before" ]]; then
+    failures="$before"
+    fail 'COPY list contract must accept an exact list split across lines'
+  fi
+  rm -rf "$fixture_dir"
+}
+
 assert_dockerignore_mutations_rejected() {
   local fixture_dir negated_node_modules extra_secret
   fixture_dir="$(mktemp -d "${TMPDIR:-/tmp}/evenfire-dockerignore-contract.XXXXXX")"
@@ -801,6 +881,9 @@ assert_materialized profile-ui/Dockerfile frontend-components
 
 assert_dockerignore_allows_exactly control-api/Dockerfile.dockerignore desktop-app-links \
   package.json index.cjs index.d.ts
+assert_copy_lists_exactly control-api/Dockerfile desktop-app-links \
+  package.json index.cjs index.d.ts
+assert_copy_lists_mutations_rejected
 assert_dockerignore_allows control-api/Dockerfile.dockerignore display-field
 assert_dockerignore_allows control-api/Dockerfile.dockerignore grok-provider-attempt-contract
 assert_dockerignore_allows control-api/Dockerfile.dockerignore llm-provider-attempt-contract
