@@ -38,8 +38,10 @@ export function serializeSessionKey(key: SessionKey): string {
 
 /**
  * Single canonical session-key derivation shared across execute, executeAsync,
- * resolveTaskSessionKey, createIncomingAdmission, /channel-attachments/ingest,
- * releaseSessionForTask, and subscribeLifecycle cancel cleanup.
+ * resolveTaskSessionKey, createIncomingAdmission and /channel-attachments/ingest.
+ * releaseSessionForTask and the subscribeLifecycle cancel cleanup use the
+ * executor's own session key (`executor.sessionKey ?? resolveCanonicalSessionKey(...)`)
+ * and fall back to this derivation only for an executor without a conversation.
  */
 export function resolveCanonicalSessionKey(
   msg:

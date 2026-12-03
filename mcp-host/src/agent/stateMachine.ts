@@ -1318,7 +1318,7 @@ export class AgentStateMachine extends EventEmitter {
     // terminal would see stale entries.
     this.approvalMap.delete(requestId)
     this.activeExecutors.delete(entry.taskId)
-    this.releaseSessionForTask(executor.sourceTask)
+    this.releaseSessionForTask(executor.sourceTask, executor.sessionKey)
 
     // Now fire the lifecycle transition. Subscribers see clean coordinator state.
     // Distinguishes timeout-triggered denial from user-triggered denial in the
@@ -1478,7 +1478,7 @@ export class AgentStateMachine extends EventEmitter {
     this.lifecycle.purgeRecord(entry.taskId)
     this.queue.purgeTask(entry.taskId)
     executor.abortForIdentity(endReason)
-    this.releaseSessionForTask(executor.sourceTask)
+    this.releaseSessionForTask(executor.sourceTask, executor.sessionKey)
   }
 
   /**
@@ -1667,7 +1667,7 @@ export class AgentStateMachine extends EventEmitter {
           endReason,
         })
       }
-      this.releaseSessionForTask(executor.sourceTask)
+      this.releaseSessionForTask(executor.sourceTask, executor.sessionKey)
     }
   }
 
@@ -1819,7 +1819,7 @@ export class AgentStateMachine extends EventEmitter {
           this.activeExecutors.get(entry.taskId) === executor
         ) {
           this.activeExecutors.delete(entry.taskId)
-          this.releaseSessionForTask(executor.sourceTask)
+          this.releaseSessionForTask(executor.sourceTask, executor.sessionKey)
         }
       })
 
@@ -1947,7 +1947,7 @@ export class AgentStateMachine extends EventEmitter {
       logger.error({ err: err, requestId, taskId: entry.taskId }, `executor.deny() failed:`)
     }
     this.activeExecutors.delete(entry.taskId)
-    this.releaseSessionForTask(executor.sourceTask)
+    this.releaseSessionForTask(executor.sourceTask, executor.sessionKey)
 
     if (!saved) {
       // A terminal outcome, not a retryable failure: the call is cancelled and
@@ -2227,7 +2227,12 @@ export class AgentStateMachine extends EventEmitter {
       )
     }
 
-    return new TaskExecutor(task, {
+    // The callbacks release the session under this executor's own key. They run
+    // only from run(), deny() and the resume path, never from the constructor,
+    // so `executor` is initialised before any of them reads it. The map is not
+    // read for the key: the timeout path deletes the executor from it before
+    // deny() reaches onComplete.
+    const executor: TaskExecutor = new TaskExecutor(task, {
       conversationManager: this.conversationManager,
       llmProvider: effective?.provider ?? this.llmProvider,
       mcpManager: this.mcpManager,
@@ -2265,7 +2270,7 @@ export class AgentStateMachine extends EventEmitter {
       onComplete: t => {
         this.enqueueTaskTrace(t, 'run_end', `task:${t.id}:end`, { status: 'succeeded' })
         this.activeExecutors.delete(t.id)
-        this.releaseSessionForTask(t)
+        this.releaseSessionForTask(t, executor.sessionKey)
         this.queue.completeTask(t)
         this.emitEvent('task:completed', { task: t })
       },
@@ -2275,10 +2280,11 @@ export class AgentStateMachine extends EventEmitter {
           error_class: error.code,
         })
         this.activeExecutors.delete(t.id)
-        this.releaseSessionForTask(t)
+        this.releaseSessionForTask(t, executor.sessionKey)
         this.handleTaskFailure(t, error, attachments)
       },
     })
+    return executor
   }
 
   private enqueueTaskTrace(
@@ -2324,11 +2330,19 @@ export class AgentStateMachine extends EventEmitter {
 
   /**
    * Release a suspended session in the SessionProcessor after approval resolves.
+   *
+   * The key is the releasing executor's own session key: the key its task was
+   * queued and suspended under, in process and after a cold boot (R1-L20). A
+   * key recomputed from the source message differs from it for an origin-less
+   * cron task, whose suspension was then never released. An executor without a
+   * conversation has suspended nothing; for it the canonical key of its own
+   * task is passed, as before.
    */
-  private releaseSessionForTask(task: Task): void {
+  private releaseSessionForTask(task: Task, executorSessionKey: string | undefined): void {
     if (!this.sessionProcessor?.releaseSuspendedSession) return
-    const sessionKey = resolveCanonicalSessionKey(task.sourceMessage)
-    this.sessionProcessor.releaseSuspendedSession(sessionKey)
+    this.sessionProcessor.releaseSuspendedSession(
+      executorSessionKey ?? resolveCanonicalSessionKey(task.sourceMessage)
+    )
   }
 
   /**
@@ -2427,7 +2441,11 @@ export class AgentStateMachine extends EventEmitter {
           if (entry?.timerId) clearTimeout(entry.timerId)
           this.approvalMap.delete(reqId)
 
-          const sessionKey = resolveCanonicalSessionKey(executor.sourceTask.sourceMessage)
+          // The conversation that holds the turn and the approval is the one
+          // under the executor's own key (differs from the canonical key for an
+          // origin-less cron task).
+          const sessionKey =
+            executor.sessionKey ?? resolveCanonicalSessionKey(executor.sourceTask.sourceMessage)
           this.conversationManager.cancelTurnBySessionKey(sessionKey)
           // T2.1: clearPendingApproval is async (IronClaw write-through for
           // the cancel-during-approval path). B5 — wrapped in a bounded
@@ -2436,7 +2454,7 @@ export class AgentStateMachine extends EventEmitter {
           // forget by design (the lifecycle subscriber is sync); the retry
           // timer drains pending failures.
           this.tryClearPendingApproval(sessionKey)
-          this.releaseSessionForTask(executor.sourceTask)
+          this.releaseSessionForTask(executor.sourceTask, executor.sessionKey)
           executor.abort() // defensive; no-op while suspended
           this.activeExecutors.delete(ev.taskId) // explicit — no finally will run
           return

@@ -5,6 +5,8 @@ import * as os from 'node:os'
 import * as path from 'node:path'
 import { Readable } from 'node:stream'
 import { buildAttachmentFileReference, classifyBytes } from '@clerum/gfs-interaction-policy'
+import { type PendingCronResult, wireCronDispatch } from '../agent/cronDispatch'
+import { CronScheduler } from '../agent/cronScheduler'
 import { sourceMessageForResume } from '../agent/sourceMessageForResume'
 import { AgentStateMachine } from '../agent/stateMachine'
 import { resolveTaskSessionKey } from '../agent/taskExecutor'
@@ -34,6 +36,7 @@ import { PNG_2X2_BASE64 } from '../llm/__tests__/codexImageFixtures'
 import { convertToClaudeMessages } from '../llm/claude/messageTranslate'
 import { IncomingMessageHandler, type PendingTaskEntry } from '../messageHandler'
 import { MessageQueue } from '../queue/messageQueue'
+import type { Task } from '../queue/types'
 import { ResultStore } from '../resultStore'
 import {
   ChannelAttachmentIngestTracker,
@@ -123,6 +126,8 @@ async function createHarness(opts: {
     finish_reason?: FinishReason
   }>
   maxFileBytes?: number
+  /** `AgentConfig.approvalTimeout` in ms; unset keeps the production default (no in-process timer). */
+  approvalTimeout?: number
 }): Promise<Harness> {
   const storeHandle = makeSqliteStore({ dbPath: opts.dbPath })
   const attachmentStore = new ChannelAttachmentStore({
@@ -146,6 +151,7 @@ async function createHarness(opts: {
       if (!targetUserId) return null
       return { targetUserId, conversationId: msg.channelId }
     },
+    ...(opts.approvalTimeout !== undefined ? { approvalTimeout: opts.approvalTimeout } : {}),
   })
   agent.setConversationStore(storeHandle.store)
   agent.setChannelAttachmentStore(attachmentStore)
@@ -1292,6 +1298,437 @@ describe('Channel attachment continuity, formats, titles, cold restart & limits 
       expect(dbRow.content).toBe('[User attached 1 file(s)]')
     } finally {
       await harness.shutdown()
+    }
+  })
+})
+
+/**
+ * R1-L20: a suspended session is released under the executor's own session
+ * key. An origin-less cron task is queued, run and suspended under
+ * `system:cron:<job>:default`, while the canonical key of its (absent) source
+ * message is `anonymous:internal:default:default`.
+ *
+ * Composed on the continuity harness (real `AgentStateMachine`, `TaskExecutor`,
+ * tool-use loop, `SessionProcessor`, SQLite store and cold-start loader) plus a
+ * real `CronScheduler` and `wireCronDispatch`. Doubles only at the LLM boundary
+ * and at the MCP boundary (`callTool` answering an oauth-user 401 the way
+ * `McpManager.callTool` classifies it: `connectRequired`), as in
+ * `agent/__tests__/cronSessionKeyRelease.test.ts`.
+ */
+describe('R1-L20: a cron suspension is released under the executor session key (L20-T1..T6)', () => {
+  const TOOL = 'monday__list_boards'
+  const ANONYMOUS_KEY = 'anonymous:internal:default:default'
+  let tmpDir: string
+  let dbPath: string
+
+  beforeEach(async () => {
+    tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'clerum-l20-'))
+    dbPath = path.join(tmpDir, 'state.db')
+  })
+
+  afterEach(async () => {
+    await fs.rm(tmpDir, { recursive: true, force: true })
+  })
+
+  async function waitFor(condition: () => boolean, what: string, timeoutMs = 5000): Promise<void> {
+    const start = Date.now()
+    while (Date.now() - start < timeoutMs) {
+      if (condition()) return
+      await new Promise(resolve => setTimeout(resolve, 10))
+    }
+    throw new Error(`Timed out after ${timeoutMs}ms waiting for ${what}`)
+  }
+
+  /**
+   * One runtime ("pod"): the continuity harness with the cron scheduler, the
+   * production cron dispatch and the two doubles. `afterToolResult` replaces
+   * the LLM answer that follows a tool result (the resumed call of an approved
+   * task); by default it answers with text.
+   */
+  async function createCronRuntime(
+    opts: {
+      approvalTimeout?: number
+      afterToolResult?: () => Promise<string>
+    } = {}
+  ) {
+    const h = await createHarness({
+      tmpDir,
+      dbPath,
+      approvalTimeout: opts.approvalTimeout,
+      // LLM boundary: a call whose last message is not a tool result asks for
+      // the oauth MCP tool; the call after the tool result answers with text.
+      llmResponder: async (messages, callIndex) => {
+        if (messages.at(-1)?.role === 'tool') {
+          return {
+            content: opts.afterToolResult ? await opts.afterToolResult() : 'Boards: A, B',
+          }
+        }
+        return {
+          content: null,
+          tool_calls: [{ id: `tc_${callIndex}`, name: TOOL, arguments: {} }],
+          finish_reason: FinishReason.ToolUse,
+        }
+      },
+    })
+    // MCP boundary: the first call meets a live 401 on an oauth-user server;
+    // every later call succeeds.
+    const callTool = vi.fn()
+    callTool.mockResolvedValueOnce({
+      toolName: TOOL,
+      result: { error: 'MCP server monday returned 401' },
+      isError: true,
+      connectRequired: { mcpServerName: 'monday' },
+    })
+    callTool.mockResolvedValue({
+      toolName: TOOL,
+      result: { content: [{ type: 'text', text: 'A, B' }] },
+      isError: false,
+    })
+    h.agent.setMcpManager({
+      getAllTools: () => [
+        {
+          name: TOOL,
+          description: 'List the boards',
+          inputSchema: { type: 'object', properties: {} },
+          serverName: 'monday',
+        },
+      ],
+      callTool,
+      bootstrapUserCatalog: vi.fn(async () => ({
+        candidates: 0,
+        probed: 0,
+        admitted: 0,
+        pending: 0,
+        skipped: {},
+        waitedMs: 0,
+        timedOut: false,
+      })),
+    } as never)
+
+    const scheduler = new CronScheduler(h.queue)
+    wireCronDispatch(scheduler, {
+      sessionProcessor: h.sessionProcessor,
+      pendingCronResults: new Map<string, PendingCronResult>(),
+      sanitizeAttachments: attachments => attachments,
+    })
+
+    const release = vi.spyOn(h.sessionProcessor, 'releaseSuspendedSession')
+    const markSuspended = vi.spyOn(h.sessionProcessor, 'markSuspended')
+    const started: Array<{ taskId: string; sessionKey: string }> = []
+    const suspended: Array<{ taskId: string; sessionKey: string }> = []
+    const completed: string[] = []
+    const failed: Array<{ taskId: string; error: unknown }> = []
+    type ProcessorEvent = { sessionKey: string; task: Task; error?: unknown }
+    h.sessionProcessor.on('task:started', ({ sessionKey, task }: ProcessorEvent) => {
+      started.push({ taskId: task.id, sessionKey })
+    })
+    h.sessionProcessor.on('task:suspended', ({ sessionKey, task }: ProcessorEvent) => {
+      suspended.push({ taskId: task.id, sessionKey })
+    })
+    h.sessionProcessor.on('task:completed', ({ task }: ProcessorEvent) => {
+      completed.push(task.id)
+    })
+    h.sessionProcessor.on('task:failed', ({ task, error }: ProcessorEvent) => {
+      failed.push({ taskId: task.id, error })
+    })
+
+    const internals = h.agent as unknown as {
+      approvalMap: Map<string, { binding: { userId?: string } }>
+      activeExecutors: Map<string, { pendingApproval?: unknown; executorState: string }>
+    }
+
+    return {
+      h,
+      scheduler,
+      callTool,
+      release,
+      markSuspended,
+      started,
+      suspended,
+      completed,
+      failed,
+      suspendedSet: () =>
+        (h.sessionProcessor as unknown as { suspendedSessions: Set<string> }).suspendedSessions,
+      /** The user id of the pending approval's binding: the only user a decision is accepted from. */
+      bindingUser: (requestId: string): string => {
+        const userId = internals.approvalMap.get(requestId)?.binding.userId
+        if (!userId) throw new Error(`No binding user for approval ${requestId}`)
+        return userId
+      },
+      executorOf: (taskId: string) => internals.activeExecutors.get(taskId),
+      /** Origin-less job (no origin argument), fired once; resolves when its task has suspended. */
+      fireAndSuspend: async (jobId: string): Promise<{ task: Task; requestId: string }> => {
+        const task = scheduler.triggerJob(jobId)
+        if (!task) throw new Error(`Job ${jobId} did not fire`)
+        await waitFor(
+          () => suspended.some(entry => entry.taskId === task.id),
+          'the cron task to suspend on connect_required'
+        )
+        const [pending] = h.agent.getPendingApprovals()
+        expect(pending).toMatchObject({ reason: 'connect_required', mcpServerName: 'monday' })
+        return { task, requestId: pending!.requestId }
+      },
+      stop: async () => {
+        scheduler.stop()
+        await h.shutdown()
+      },
+      /** Abrupt pod kill: the store closes with the pending approval row in place. */
+      crash: async () => {
+        scheduler.stop()
+        await h.coldCrash()
+      },
+    }
+  }
+
+  type CronRuntime = Awaited<ReturnType<typeof createCronRuntime>>
+
+  function createOriginlessJob(runtime: CronRuntime): { jobId: string; cronKey: string } {
+    const job = runtime.scheduler.createJob('Boards', '0 * * * *', 'list my boards')
+    if (!job) throw new Error('createJob returned null')
+    return { jobId: job.id, cronKey: `system:cron:${job.id}:default` }
+  }
+
+  /** Every release so far carried the cron key; the witness is that a release happened. */
+  function expectEveryReleaseUnder(runtime: CronRuntime, cronKey: string): void {
+    expect(runtime.release.mock.calls.length).toBeGreaterThanOrEqual(1)
+    expect(runtime.release.mock.calls.map(call => call[0])).toEqual(
+      runtime.release.mock.calls.map(() => cronKey)
+    )
+  }
+
+  it('L20-T1: after a cold restart a decision ends the rehydrated cron suspension and releases the cron key', async () => {
+    const pod1 = await createCronRuntime()
+    let cronKey = ''
+    let requestId = ''
+    try {
+      const job = createOriginlessJob(pod1)
+      cronKey = job.cronKey
+      const first = await pod1.fireAndSuspend(job.jobId)
+      requestId = first.requestId
+      // The suspension is recorded under the cron key, not the canonical key.
+      expect(pod1.suspended).toEqual([{ taskId: first.task.id, sessionKey: cronKey }])
+      expect(cronKey).not.toBe(ANONYMOUS_KEY)
+    } finally {
+      await pod1.crash()
+    }
+
+    // Cron jobs live only in memory: the second runtime has no job, so no
+    // second fire exists after the restart.
+    const pod2 = await createCronRuntime()
+    try {
+      await pod2.h.agent.bootstrap()
+      // Witness: boot rehydrated the approval and marked the persisted cron key.
+      expect(pod2.markSuspended).toHaveBeenCalledWith(cronKey)
+      expect([...pod2.suspendedSet()]).toEqual([cronKey])
+      expect(pod2.h.agent.getPendingApprovals().map(p => p.requestId)).toEqual([requestId])
+      expect(pod2.scheduler.getAllJobs()).toEqual([])
+
+      // After a cold boot the binding's user is parsed from the persisted key.
+      const decisionUser = pod2.bindingUser(requestId)
+      expect(decisionUser).toBe('system')
+      const denied = await pod2.h.agent.handleDenial(decisionUser, requestId)
+      expect(denied.success).toBe(true)
+
+      await waitFor(() => pod2.suspendedSet().size === 0, 'the cron key to be released')
+      expectEveryReleaseUnder(pod2, cronKey)
+      expect(pod2.h.agent.getPendingApprovals()).toEqual([])
+    } finally {
+      await pod2.stop()
+    }
+  })
+
+  it('L20-T2: in process, an approval timeout releases the cron key twice and the next fire of the job runs', async () => {
+    // The timeout path exists in process only with an approval timeout > 0.
+    const pod = await createCronRuntime({ approvalTimeout: 300 })
+    try {
+      const { jobId, cronKey } = createOriginlessJob(pod)
+      const first = await pod.fireAndSuspend(jobId)
+      expect(pod.suspended).toEqual([{ taskId: first.task.id, sessionKey: cronKey }])
+
+      const second = pod.scheduler.triggerJob(jobId)!
+      // Witness: the second fire is queued behind the suspension, not running.
+      expect(pod.started.map(entry => entry.taskId)).toEqual([first.task.id])
+
+      // The timer fires: release at the timeout site, then again from
+      // onComplete once deny() has written the store; the second fire runs.
+      await waitFor(
+        () => pod.started.some(entry => entry.taskId === second.id),
+        'the second fire to start after the approval timed out'
+      )
+      expect(pod.started.find(entry => entry.taskId === second.id)?.sessionKey).toBe(cronKey)
+      await waitFor(() => pod.completed.includes(second.id), 'the second fire to complete')
+      // Timeout site, the first task's onComplete, the second task's onComplete.
+      await waitFor(() => pod.release.mock.calls.length >= 3, 'three releases')
+      expectEveryReleaseUnder(pod, cronKey)
+      expect([...pod.suspendedSet()]).toEqual([])
+      expect(pod.failed).toEqual([])
+    } finally {
+      await pod.stop()
+    }
+  })
+
+  it('L20-T3: in process, a denial releases the cron key and the next fire of the job runs', async () => {
+    const pod = await createCronRuntime()
+    try {
+      const { jobId, cronKey } = createOriginlessJob(pod)
+      const first = await pod.fireAndSuspend(jobId)
+      const second = pod.scheduler.triggerJob(jobId)!
+      expect(pod.started.map(entry => entry.taskId)).toEqual([first.task.id])
+
+      // In process the binding's user is parsed from the canonical key.
+      const decisionUser = pod.bindingUser(first.requestId)
+      expect(decisionUser).toBe('anonymous')
+      const denied = await pod.h.agent.handleDenial(decisionUser, first.requestId)
+      expect(denied.success).toBe(true)
+
+      await waitFor(
+        () => pod.started.some(entry => entry.taskId === second.id),
+        'the second fire to start after the denial'
+      )
+      expect(pod.started.find(entry => entry.taskId === second.id)?.sessionKey).toBe(cronKey)
+      await waitFor(() => pod.completed.includes(second.id), 'the second fire to complete')
+      // onComplete inside deny(), the denial site, the second task's onComplete.
+      await waitFor(() => pod.release.mock.calls.length >= 3, 'three releases')
+      expectEveryReleaseUnder(pod, cronKey)
+      expect(pod.failed).toEqual([])
+    } finally {
+      await pod.stop()
+    }
+  })
+
+  it('L20-T4: a cancel while waiting clears the cron conversation, releases the cron key, and the next fire completes', async () => {
+    const pod = await createCronRuntime()
+    try {
+      const { jobId, cronKey } = createOriginlessJob(pod)
+      const first = await pod.fireAndSuspend(jobId)
+      const conversations = pod.h.agent.getConversationManager()
+      // Witness: the cron conversation holds the approval before the cancel.
+      expect(conversations.getSessionByKey(cronKey)?.pending_approval?.request_id).toBe(
+        first.requestId
+      )
+      const second = pod.scheduler.triggerJob(jobId)!
+      expect(pod.started.map(entry => entry.taskId)).toEqual([first.task.id])
+
+      pod.h.lifecycle.transition(first.task.id, 'cancelled', 'user_requested')
+
+      await waitFor(
+        () => pod.started.some(entry => entry.taskId === second.id),
+        'the second fire to start after the cancel'
+      )
+      await waitFor(
+        () => pod.completed.includes(second.id) || pod.failed.length > 0,
+        'the second fire to end'
+      )
+      // The second fire ran on an idle conversation: no "Cannot start turn" failure.
+      expect(pod.failed).toEqual([])
+      expect(pod.completed).toContain(second.id)
+      expect(pod.h.lifecycle.getStatus(second.id)).toBe('completed')
+      expect(conversations.getSessionByKey(cronKey)?.pending_approval).toBeUndefined()
+      expectEveryReleaseUnder(pod, cronKey)
+    } finally {
+      await pod.stop()
+    }
+  })
+
+  it('L20-T5: when the resumed loop fails, onFail releases the cron key and the next fire of the job runs', async () => {
+    let failResume = true
+    const pod = await createCronRuntime({
+      afterToolResult: async () => {
+        if (failResume) {
+          failResume = false
+          throw new Error('L20-T5 resumed model call failed')
+        }
+        return 'Boards: A, B'
+      },
+    })
+    try {
+      const { jobId, cronKey } = createOriginlessJob(pod)
+      const first = await pod.fireAndSuspend(jobId)
+      const second = pod.scheduler.triggerJob(jobId)!
+      expect(pod.started.map(entry => entry.taskId)).toEqual([first.task.id])
+
+      const approved = await pod.h.agent.handleApproval(
+        pod.bindingUser(first.requestId),
+        first.requestId,
+        false
+      )
+      expect(approved.success).toBe(true)
+
+      await waitFor(
+        () => pod.started.some(entry => entry.taskId === second.id),
+        'the second fire to start after the resume failed'
+      )
+      // Witness: the resumed call ran and threw, and the first task failed.
+      expect(failResume).toBe(false)
+      expect(pod.h.lifecycle.getStatus(first.task.id)).toBe('failed')
+      expect(pod.started.find(entry => entry.taskId === second.id)?.sessionKey).toBe(cronKey)
+      await waitFor(() => pod.completed.includes(second.id), 'the second fire to complete')
+      expectEveryReleaseUnder(pod, cronKey)
+    } finally {
+      await pod.stop()
+    }
+  })
+
+  it('L20-T6: a cancel during the resumed loop releases the cron key from the resume finally and the next fire runs', async () => {
+    let resumedCallEntered = false
+    let resolveHeldCall: (text: string) => void = () => {}
+    let hold = true
+    const pod = await createCronRuntime({
+      afterToolResult: () => {
+        if (!hold) return Promise.resolve('Boards: A, B')
+        hold = false
+        resumedCallEntered = true
+        // The resumed loop's model call stays open until the test resolves it.
+        return new Promise<string>(resolve => {
+          resolveHeldCall = resolve
+        })
+      },
+    })
+    try {
+      const { jobId, cronKey } = createOriginlessJob(pod)
+      const first = await pod.fireAndSuspend(jobId)
+
+      const approved = await pod.h.agent.handleApproval(
+        pod.bindingUser(first.requestId),
+        first.requestId,
+        false
+      )
+      expect(approved.success).toBe(true)
+      await waitFor(() => resumedCallEntered, 'the resumed model call to be held open')
+
+      // Witness: the approval is cleared, so the cancel takes the processing
+      // branch and the resume `finally` is the only release.
+      const executor = pod.executorOf(first.task.id)
+      expect(executor).toBeDefined()
+      expect(executor!.pendingApproval).toBeUndefined()
+      expect(executor!.executorState).toBe('processing')
+      const releasesBeforeCancel = pod.release.mock.calls.length
+
+      pod.h.lifecycle.transition(first.task.id, 'cancelled', 'user_requested')
+      // The model double ignores the abort signal; the loop sees the abort
+      // only when the held call returns.
+      resolveHeldCall('late answer')
+
+      await waitFor(
+        () => pod.release.mock.calls.length > releasesBeforeCancel,
+        'the resume finally to release the session'
+      )
+      expectEveryReleaseUnder(pod, cronKey)
+      expect([...pod.suspendedSet()]).toEqual([])
+
+      const second = pod.scheduler.triggerJob(jobId)!
+      await waitFor(
+        () => pod.started.some(entry => entry.taskId === second.id),
+        'the second fire to start'
+      )
+      expect(pod.started.find(entry => entry.taskId === second.id)?.sessionKey).toBe(cronKey)
+      await waitFor(
+        () => pod.completed.includes(second.id) || pod.failed.length > 0,
+        'the second fire to end'
+      )
+      expect(pod.failed).toEqual([])
+    } finally {
+      await pod.stop()
     }
   })
 })
