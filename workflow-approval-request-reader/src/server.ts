@@ -488,9 +488,10 @@ type SlackDeliverySite = 'message' | 'enrollment' | 'click'
  * - any other delivery that meets a live entry is ignored: a twin envelope (another
  *   `event_id`), a delivery with no `event_id`, a first delivery again, and every
  *   enrollment or click. An enrollment event with a provider event id also has a
- *   channel-reader mark, keyed by the receiving channel and that id, so while
- *   channel-reader runs it starts no second confirm for that event; the reader still
- *   does not forward its retries.
+ *   channel-reader mark, keyed by the receiving channel and that id and written when
+ *   the confirm starts. Until channel-reader's TTL sweep removes it (ten minutes) or
+ *   channel-reader restarts, a second hand-off of that event starts no second
+ *   confirm; the reader still does not forward its retries.
  */
 function decideSlackDelivery(
   key: string,
