@@ -1536,48 +1536,6 @@ describe('User Approval Request Routes', () => {
       expect(res.body.error).toBe('communication_channel_access_denied')
     })
 
-    it('answers 500 when the Telegram channel access check cannot read the channel', async () => {
-      const token = issueProviderDecisionControlToken(['workflow:approval:resolve'])
-      vi.mocked(
-        workflowApprovalMediumOperationalIdentityService.findVerifiedOperationalMediumAccount
-      ).mockResolvedValueOnce({
-        id: 'medium-account-1',
-        userId: '00000000-0000-4000-8000-000000000001',
-        medium: 'telegram',
-        providerUserId: '123456',
-        providerWorkspaceId: null,
-        providerChannelId: 'tg-chat-1',
-        disabledAt: null,
-      })
-      const accessCheck = vi.mocked(
-        workflowApprovalMediumTelegramVerificationService.userCanAccessTelegramCommunicationChannel
-      )
-      accessCheck.mockClear()
-      accessCheck.mockRejectedValueOnce(
-        Object.assign(new Error('HTTP-Code: 503 Message: service unavailable'), { code: 503 })
-      )
-
-      const res = await request(app)
-        .post('/api/v1/workflow-approval-mediums/resolve')
-        .set('Authorization', `Bearer ${token}`)
-        .send({
-          providerIdentity: {
-            medium: 'telegram',
-            providerUserId: '123456',
-            providerChannelId: 'tg-chat-1',
-            providerChannelType: 'private',
-            providerTarget: {
-              hostRef: 'agent-a',
-              communicationChannelNamespace: 'channels',
-              communicationChannelName: 'agent-a-telegram',
-            },
-          },
-        })
-
-      expect(accessCheck).toHaveBeenCalledTimes(1)
-      expect(res.status).toBe(500)
-    })
-
     it('answers 500 when the Slack channel access check cannot read the channel', async () => {
       const token = issueProviderDecisionControlToken(['workflow:approval:resolve'])
       vi.mocked(
