@@ -363,7 +363,10 @@ export function checkAlternates(
  * that store. An alternates entry, which the repository writes itself, never
  * widens where git state may link.
  * `hooks` is the exception: git_read never runs hooks, so a hooks link is
- * only confined and not walked. A link to a directory is walked by its
+ * only confined and not walked. Git must then never reach hooks by another
+ * name: a link from elsewhere that resolves into a hooks directory, or a git
+ * dir or store inside one, is refused (`repository_link`), since git would
+ * read the unjudged hooks links as state. A link to a directory is walked by its
  * realpath. A file outside an object store (`objects/`) with more than one
  * hard link is refused: its other names are not visible. One seen-set ends
  * cycles; one budget bounds the whole walk.
@@ -425,7 +428,8 @@ export async function walkRepositoryLinks(
           throw new GitReadRefusal('directory_outside_workspace')
         }
         // After the checks above, so an outside link anywhere keeps its answer.
-        if (!allowedTargets(child).some(root => isInside(target, root))) {
+        // A link into hooks would expose links the walk only confined (SEC-1).
+        if (underHooks(target) || !allowedTargets(child).some(root => isInside(target, root))) {
           throw new GitReadRefusal('repository_link')
         }
       } else if (dirent.isDirectory()) {
@@ -436,6 +440,8 @@ export async function walkRepositoryLinks(
     }
   }
   for (const dir of dirs) await walk(dir)
+  // A git dir or store inside hooks would have its own links exempt (SEC-1).
+  if (roots.some(underHooks)) throw new GitReadRefusal('repository_link')
 }
 
 /** Directories the submodule store scan visits at most. */

@@ -4470,5 +4470,9 @@
   {
     "suite": "gitRead.remoteCredentials.integration.test.ts",
     "fullName": "git_read remote strips URL credentials an overflow that stops inside a credential returns no part of it (R3)"
+  },
+  {
+    "suite": "gitRead.repositoryLinks.integration.test.ts",
+    "fullName": "git_read repository links (P2–P4) a link from git state into a hooks directory is refused, at any depth and in a linked worktree (SEC-1)"
   }
 ]

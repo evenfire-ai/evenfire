@@ -170,6 +170,50 @@ describe('git_read repository links (P2–P4)', () => {
     expect(await verdict(hooksRepo)).toBe('ok')
   })
 
+  it('a link from git state into a hooks directory is refused, at any depth and in a linked worktree (SEC-1)', async () => {
+    const notes = path.join(fx.root, `notes-h${++counter}.txt`)
+    fs.writeFileSync(notes, 'FIRST-FIXTURE-LINE\nSECOND-FIXTURE-LINE\n')
+    // Links under hooks are confined, not walked: reached as rebase-merge, a
+    // hooks link to a workspace file is printed by status.
+    for (const sub of ['', 'sub']) {
+      const repo = freshRepo()
+      const hooks = path.join(repo, '.git', 'hooks', sub)
+      fs.mkdirSync(hooks, { recursive: true })
+      fs.symlinkSync(notes, path.join(hooks, 'head-name'))
+      fs.symlinkSync(hooks, path.join(repo, '.git', 'rebase-merge'))
+      expect(controlGit(fx.root, repo, 'status').out).toContain('SECOND-FIXTURE-LINE')
+      expect(await verdict(repo)).toBe('repository_link')
+    }
+    // A linked worktree's git dir has a hooks directory of its own.
+    const main = freshRepo()
+    const wt = path.join(fx.root, `wt-h${counter}`)
+    gitw(main, 'worktree', 'add', '-q', wt)
+    const wtGitDir = path.join(main, '.git', 'worktrees', path.basename(wt))
+    fs.mkdirSync(path.join(wtGitDir, 'hooks'))
+    fs.symlinkSync(notes, path.join(wtGitDir, 'hooks', 'head-name'))
+    fs.symlinkSync('hooks', path.join(wtGitDir, 'rebase-merge'))
+    expect(controlGit(fx.root, wt, 'status').out).toContain('SECOND-FIXTURE-LINE')
+    expect(await verdict(wt)).toBe('repository_link')
+    // A git dir inside hooks would have its own links exempt.
+    const moved = freshRepo()
+    const movedWt = path.join(fx.root, `wt-m${counter}`)
+    gitw(moved, 'worktree', 'add', '-q', movedWt)
+    const admin = path.join(moved, '.git', 'hooks', 'wt')
+    fs.renameSync(path.join(moved, '.git', 'worktrees', path.basename(movedWt)), admin)
+    fs.writeFileSync(path.join(movedWt, '.git'), `gitdir: ${admin}\n`)
+    fs.mkdirSync(path.join(admin, 'rebase-merge'))
+    fs.symlinkSync(notes, path.join(admin, 'rebase-merge', 'head-name'))
+    expect(await verdict(movedWt)).toBe('repository_link')
+    // A hook that links into the workspace still runs.
+    const hookRepo = freshRepo()
+    fs.writeFileSync(path.join(hookRepo, 'pre-commit.sh'), '#!/bin/sh\n')
+    fs.symlinkSync(
+      path.join(hookRepo, 'pre-commit.sh'),
+      path.join(hookRepo, '.git', 'hooks', 'pre-commit')
+    )
+    expect(await verdict(hookRepo)).toBe('ok')
+  })
+
   it('a link into protected state is refused', async () => {
     const repo = freshRepo()
     const state = path.join(fx.root, '.clerum-state')
