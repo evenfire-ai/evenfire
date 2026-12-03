@@ -254,12 +254,13 @@ export async function verifySlackTargetSignature(
 
   const body = (await response.json().catch(() => ({}))) as Partial<
     Extract<SlackTargetVerificationResult, { ok: true }>
-  > & { error?: string }
+  > & { error?: string; providerError?: string }
   if (!response.ok || body.ok !== true) {
     log.warn('control-api slack target signature verify non-2xx', {
       status: response.status,
       targetId: params.targetId,
       error: body.error,
+      providerError: body.providerError,
     })
     return {
       ok: false,
@@ -443,12 +444,14 @@ async function postProviderTargetProxy(
     ts?: string | null
     id?: string | null
     error?: string
+    providerError?: string
   }
   if (!response.ok || responseBody.ok === false) {
     log.warn(`control-api ${provider} target proxy non-2xx`, {
       status: response.status,
       path,
       error: responseBody.error,
+      providerError: responseBody.providerError,
     })
     return {
       ok: false,

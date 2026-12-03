@@ -1,8 +1,9 @@
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 import {
   canApprove,
   resolveCommunicationChannelRef,
   resolveTeamsTarget,
+  sendSlackTargetMessage,
   sendTeamsTargetMessage,
   verifySlackTargetSignature,
 } from '../src/controlApiClient.js'
@@ -34,6 +35,13 @@ const params = {
 afterEach(() => {
   vi.unstubAllGlobals()
 })
+
+/** The reader's warn lines, parsed from the JSON the logger writes to console.warn. */
+function captureWarnings(): () => Array<Record<string, unknown>> {
+  const consoleWarn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+  onTestFinished(() => consoleWarn.mockRestore())
+  return () => consoleWarn.mock.calls.map(call => JSON.parse(String(call[0])))
+}
 
 /** The body with `field` absent, empty, blank and not a string. */
 function missingValueCases(
@@ -362,6 +370,60 @@ describe('verifySlackTargetSignature', () => {
       ok: false,
       status: 502,
       error: 'slack_auth_test_failed',
+    })
+  })
+
+  it('logs providerError with a refusal', async () => {
+    const warnings = captureWarnings()
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue({
+        ok: false,
+        status: 502,
+        json: async () => ({ error: 'slack_auth_test_failed', providerError: 'invalid_auth' }),
+      })
+    )
+
+    await expect(
+      verifySlackTargetSignature(cfg(), { ...request, botIdentity: 'required' })
+    ).resolves.toEqual({ ok: false, status: 502, error: 'slack_auth_test_failed' })
+    expect(warnings()).toHaveLength(1)
+    expect(warnings()[0]).toMatchObject({
+      level: 'warn',
+      msg: 'control-api slack target signature verify non-2xx',
+      status: 502,
+      targetId: request.targetId,
+      error: 'slack_auth_test_failed',
+      providerError: 'invalid_auth',
+    })
+  })
+})
+
+describe('sendSlackTargetMessage', () => {
+  it('logs providerError with a refusal', async () => {
+    const warnings = captureWarnings()
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue({
+        ok: false,
+        status: 502,
+        json: async () => ({ error: 'slack_send_failed', providerError: 'channel_not_found' }),
+      })
+    )
+
+    await expect(
+      sendSlackTargetMessage(cfg(), { targetId: 'slack:target-a', channelId: 'C123', text: 'hi' })
+    ).resolves.toEqual({ ok: false, status: 502, error: 'slack_send_failed' })
+    expect(warnings()).toHaveLength(1)
+    expect(warnings()[0]).toMatchObject({
+      level: 'warn',
+      msg: 'control-api slack target proxy non-2xx',
+      status: 502,
+      path: `/api/v1/internal/workflow-approval-reader/slack-targets/${encodeURIComponent(
+        'slack:target-a'
+      )}/send-message`,
+      error: 'slack_send_failed',
+      providerError: 'channel_not_found',
     })
   })
 })
