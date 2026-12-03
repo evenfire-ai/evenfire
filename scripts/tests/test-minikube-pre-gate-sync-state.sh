@@ -156,6 +156,27 @@ else
   fail "JWT policy maps to the wrong consumers: ${jwt_policy_targets:-<none>}"
 fi
 
+desktop_links_targets="$(
+  PROJECT_DIR="$PWD"
+  PROFILE=fake
+  KC="kubectl --context=fake"
+  FORCE_CLUSTER_SYNC=false
+  FORCE_RESTART=false
+  IMAGE_SOURCE=local
+  IMAGE_TAG=test
+  IMAGES_GENERATED_AT=test
+  log() { :; }
+  source "$INCREMENTAL_SCRIPT"
+  incremental_classify_path packages/desktop-app-links/index.cjs
+  printf '%s\n' ${INCREMENTAL_TARGETS[@]+"${INCREMENTAL_TARGETS[@]}"}
+  printf 'full-build=%s\n' "${INCREMENTAL_FULL_IMAGE_BUILD}"
+)"
+if [[ "$desktop_links_targets" == $'external-rest-api|profiles|external-rest-api\nprofile-ui|profiles|profile-ui\nfull-build=false' ]]; then
+  pass "a desktop-app-links change reshadows external-rest-api and profile-ui"
+else
+  fail "desktop-app-links maps to the wrong consumers: ${desktop_links_targets:-<none>}"
+fi
+
 if contains 'incremental_plan' &&
    contains 'incremental_build_images' &&
    contains 'incremental_restart_targets' &&
