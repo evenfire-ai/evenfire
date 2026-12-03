@@ -70,3 +70,11 @@ export function parseApprovalTextCommand(
   }
   return null
 }
+
+/**
+ * The reply to a typed approval command in a Telegram group or supergroup that
+ * names no bot. `botUsername` is the receiving bot's username without the @.
+ */
+export function telegramGroupApprovalCommandNotice(botUsername: string): string {
+  return `In a group, approval commands must name this bot: add @${botUsername} right after the command word, for example /approve@${botUsername}, or use the buttons on the approval message.`
+}
