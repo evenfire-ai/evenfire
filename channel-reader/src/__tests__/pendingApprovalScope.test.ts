@@ -1,4 +1,5 @@
 import { type Mock, afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { buildTelegramOperationalMessage } from '../channels/telegramOperationalMessage'
 import type { SlackMessageHandoff, TeamsMessageHandoff } from '../handoffServer'
 import { ChannelReader, type ChannelReaderOptions } from '../main'
 import type { MessageResponse } from '../rpcClient'
@@ -93,6 +94,65 @@ function target(name: string): ProviderTargetIdentity {
     communicationChannelNamespace: 'channels',
     communicationChannelName: name,
   }
+}
+
+type TelegramGroupBot = { channelName: string; botId: number; username: string }
+
+const TELEGRAM_BOT_A: TelegramGroupBot = {
+  channelName: 'telegram-a',
+  botId: 1001,
+  username: 'bot_a',
+}
+const TELEGRAM_BOT_B: TelegramGroupBot = {
+  channelName: 'telegram-b',
+  botId: 1002,
+  username: 'bot_b',
+}
+const TELEGRAM_SUPERGROUP_ID = -1009000
+const TELEGRAM_SENDER_ID = 123456
+
+/**
+ * A Telegram supergroup message received through the given bot, built by the
+ * adapter's producer from a Bot API update as `telegram.ts` does. A leading
+ * `/command@username` carries the `bot_command` entity Telegram sends with it.
+ */
+function telegramGroupMessage(bot: TelegramGroupBot, messageId: number, text: string): Message {
+  const command = /^\/[a-z]+(?:@[a-z0-9_]+)?/i.exec(text)
+  const rawMessage = {
+    message_id: messageId,
+    date: 1764496800,
+    chat: { id: TELEGRAM_SUPERGROUP_ID, type: 'supergroup', title: 'Ops' },
+    from: {
+      id: TELEGRAM_SENDER_ID,
+      is_bot: false,
+      first_name: 'Fixture',
+      username: 'fixture_user',
+    },
+    text,
+    ...(command
+      ? { entities: [{ type: 'bot_command', offset: 0, length: command[0].length }] }
+      : {}),
+  }
+  const message = buildTelegramOperationalMessage({
+    text,
+    chatId: String(TELEGRAM_SUPERGROUP_ID),
+    chatType: 'supergroup',
+    senderId: String(TELEGRAM_SENDER_ID),
+    senderUsername: 'fixture_user',
+    senderIsBot: false,
+    hasSenderChat: false,
+    messageId,
+    date: rawMessage.date,
+    rawMessage,
+    allowedSenders: null,
+    expectedChatType: 'supergroup',
+    requireMention: false,
+    botId: bot.botId,
+    botUsernameLower: bot.username,
+    providerTarget: target(bot.channelName),
+  })
+  if (message === null) throw new Error(`the producer dropped "${text}" for ${bot.channelName}`)
+  return message
 }
 
 const SLACK_BOT_A = target('slack-a')
@@ -285,40 +345,18 @@ describe('pending tool approvals are scoped to the receiving CommunicationChanne
 
   it('two bots in one Telegram group each decide their own pending approval', async () => {
     const { reader, rpc } = readerFor('telegram')
-    const telegramGroupMessage = (
-      channelName: string,
-      botId: string,
-      messageId: string,
-      content: string
-    ): Message => ({
-      channelType: 'telegram',
-      channelId: '-1009000',
-      sender: '123456',
-      content,
-      timestamp: new Date('2026-11-30T10:00:00.000Z'),
-      messageId,
-      providerIdentity: {
-        medium: 'telegram',
-        providerUserId: '123456',
-        providerWorkspaceId: null,
-        providerChannelId: '-1009000',
-        providerChannelType: 'supergroup',
-        providerEventId: `telegram:-1009000:${messageId}`,
-        providerTarget: { ...target(channelName), providerBotId: botId },
-      },
-    })
 
     vi.mocked(rpc.sendMessage).mockResolvedValueOnce(waitingApproval('approval-a', 'task-a'))
-    await reader.handleMessages([telegramGroupMessage('telegram-a', '1001', '71', 'run the tool')])
+    await reader.handleMessages([telegramGroupMessage(TELEGRAM_BOT_A, 71, 'run the tool')])
     vi.mocked(rpc.sendMessage).mockResolvedValueOnce(waitingApproval('approval-b', 'task-b'))
-    await reader.handleMessages([telegramGroupMessage('telegram-b', '1002', '72', 'run the tool')])
+    await reader.handleMessages([telegramGroupMessage(TELEGRAM_BOT_B, 72, 'run the tool')])
     expect(rpc.sendMessage).toHaveBeenCalledTimes(2)
 
-    await reader.handleMessages([telegramGroupMessage('telegram-a', '1001', '73', '/approve')])
+    await reader.handleMessages([telegramGroupMessage(TELEGRAM_BOT_A, 73, '/approve@bot_a')])
 
     expect(approvedRequestIds(rpc)).toEqual(['approval-a'])
 
-    await reader.handleMessages([telegramGroupMessage('telegram-b', '1002', '74', '/approve')])
+    await reader.handleMessages([telegramGroupMessage(TELEGRAM_BOT_B, 74, '/approve@bot_b')])
 
     expect(approvedRequestIds(rpc)).toEqual(['approval-a', 'approval-b'])
   })

@@ -1,5 +1,6 @@
 import { randomBytes } from 'node:crypto'
 import http from 'node:http'
+import { type ToolApprovalDecision, parseApprovalTextCommand } from './approvalTextCommand'
 import { validateCommunicationChannelConfig } from './channelConfigValidation'
 import { EmailAdapter, SlackAdapter, TeamsAdapter, TelegramAdapter } from './channels'
 import { config } from './config'
@@ -172,16 +173,7 @@ const SLACK_VERIFICATION_SCAN_INTERVAL_MS = 60 * 1000
 const TOOL_APPROVAL_ACTION_RE = /^tool:([alcsd]):([A-Za-z0-9_-]{16})$/
 const UNKNOWN_TOOL_APPROVAL_RE = /^tool:[A-Za-z]+:[A-Za-z0-9_-]{16}$/
 const SHELL_CARD_ONCE_NOTICE = '/approve allows this command once.'
-/** Text commands that decide the pending tool approval, compared trimmed and lower-cased. */
-const TOOL_APPROVAL_TEXT_COMMANDS: ReadonlySet<string> = new Set([
-  '/approve',
-  '/approve always',
-  '/deny',
-  '\\approve',
-  '\\approve always',
-  '\\deny',
-])
-const SLACK_APPROVAL_COMMAND_MENTION_NOTICE =
+const APPROVAL_COMMAND_MENTION_NOTICE =
   'Approval commands must mention this bot. Send it again starting with a mention of me, for example: @bot /approve'
 /**
  * Slack gives a 1:1 direct message a conversation id that starts with `D`; the
@@ -200,7 +192,6 @@ function isSlackDirectMessageChannel(channelId: string): boolean {
  */
 export const CHANNEL_RESYNC_INTERVAL_MS = 60_000 // 60 seconds
 
-type ToolApprovalDecision = '/approve' | '/approve always' | '/deny'
 type ParsedToolApproval =
   | { rejected: true }
   | {
@@ -1651,9 +1642,10 @@ export class ChannelReader {
 
   /**
    * Handle received messages by forwarding them to mcp-host and replying with LLM response.
-   * Intercepts /approve and /deny commands when an approval is pending. On Slack,
-   * outside a 1:1 DM, a text approval command that does not mention the receiving
-   * bot gets a notice and decides nothing.
+   * Intercepts /approve and /deny commands when an approval is pending. On Slack
+   * outside a 1:1 DM, and on Telegram in groups and supergroups, a text approval
+   * command that does not address the receiving bot gets a notice and decides
+   * nothing.
    */
   async handleMessages(messages: Message[]): Promise<void> {
     for (const msg of messages) {
@@ -1697,7 +1689,6 @@ export class ChannelReader {
       // Check if this is an approval/denial command
       const runtimeContent = contentWithoutAddressedBotMention(msg)
       const runtimeMsg = runtimeContent === msg.content ? msg : { ...msg, content: runtimeContent }
-      const trimmed = runtimeContent.trim().toLowerCase()
       const toolApprovalAction = parseToolApprovalAction(runtimeContent)
       if (toolApprovalAction && 'rejected' in toolApprovalAction) {
         await this.sendReply(msg, 'That approval choice is not supported.')
@@ -1718,30 +1709,45 @@ export class ChannelReader {
         continue
       }
       const workflowApprovalDecision = parseWorkflowApprovalDecisionCommand(msg)
-      const isToolApprovalTextCommand = TOOL_APPROVAL_TEXT_COMMANDS.has(trimmed)
-      // Outside a 1:1 DM, a Slack text approval command decides only when it
-      // mentions the bot of the receiving channel: several of our bots can share
-      // one conversation, and a bare command would otherwise be acted on by each
-      // of them. The command is answered with a notice instead of being dropped
-      // silently. A 1:1 DM holds one of our bots only, so a bare command decides.
+      // A tool command decides only for the bot it names: `/approve@otherbot`
+      // stays chat for this bot.
+      const ownBotUsername = msg.providerIdentity?.providerTarget?.providerBotUsername ?? null
+      const approvalTextCommand = parseApprovalTextCommand(msg.content, ownBotUsername)
+      const toolDecision =
+        approvalTextCommand?.kind === 'tool' &&
+        (approvalTextCommand.addressedUsername === null ||
+          approvalTextCommand.addressedUsername === ownBotUsername?.toLowerCase())
+          ? approvalTextCommand.toolDecision
+          : null
+      const isToolApprovalTextCommand = toolDecision !== null
+      const providerChannelType = msg.providerIdentity?.providerChannelType
+      // Where several of our bots can share one conversation (Slack outside a
+      // 1:1 DM, Telegram groups and supergroups), a text approval command
+      // decides only when it addresses the bot of the receiving channel;
+      // otherwise each bot would act on it. The command is answered with a
+      // notice instead of being dropped silently. A 1:1 DM or a private chat
+      // holds one of our bots only, so a bare command decides.
+      const sharedConversation =
+        (msg.channelType === 'slack' && !isSlackDirectMessageChannel(msg.channelId)) ||
+        (msg.channelType === 'telegram' &&
+          (providerChannelType === 'group' || providerChannelType === 'supergroup'))
       if (
-        msg.channelType === 'slack' &&
         (workflowApprovalDecision || isToolApprovalTextCommand) &&
         msg.mentionedTargetBot !== true &&
-        !isSlackDirectMessageChannel(msg.channelId)
+        sharedConversation
       ) {
         console.warn(
-          `[Main] Slack approval command from ${msg.sender} in ${msg.channelId} does not mention this bot; replying with the mention notice`
+          `[Main] ${msg.channelType} approval command from ${msg.sender} in ${msg.channelId} does not address this bot; replying with the mention notice`
         )
-        await this.sendReply(msg, SLACK_APPROVAL_COMMAND_MENTION_NOTICE)
+        await this.sendReply(msg, APPROVAL_COMMAND_MENTION_NOTICE)
         continue
       }
       if (workflowApprovalDecision) {
         await this.workflowApprovalCoordinator.handleDecisionCommand(msg, workflowApprovalDecision)
         continue
       }
-      if (isToolApprovalTextCommand) {
-        await this.handleApprovalCommand(msg, trimmed.replace(/^\\/, '/') as ToolApprovalDecision)
+      if (toolDecision) {
+        await this.handleApprovalCommand(msg, toolDecision)
         continue
       }
 
