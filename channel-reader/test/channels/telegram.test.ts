@@ -701,7 +701,7 @@ describe('TelegramAdapter — fetchMessages()', () => {
     expect(messages).toHaveLength(1)
   })
 
-  it('with replyOnlyWhenMentioned, /approve always and /deny bypass in group', async () => {
+  it('with replyOnlyWhenMentioned, a bare /approve always and a bare /deny in a group are kept', async () => {
     const adapter = new TelegramAdapter()
     await adapter.connect({ telegramBotToken: TEST_TOKEN })
     const bot = grammy.instances[0]!
