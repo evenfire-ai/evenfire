@@ -200,7 +200,7 @@ end
 
 group("the workflow concurrency") do |errors|
   concurrency = doc["concurrency"]
-  want_group = "${{ github.event_name == 'pull_request' && format('ci-pr-{0}', github.event.pull_request.number) || format('ci-{0}', github.run_id) }}"
+  want_group = "${{ github.event_name == 'pull_request' && format('{0}-pr-{1}', github.workflow, github.event.pull_request.number) || format('{0}-{1}', github.workflow, github.run_id) }}"
   want_cancel = "${{ github.event_name == 'pull_request' }}"
   if !concurrency.is_a?(Hash)
     errors << "no workflow-level concurrency block"
@@ -285,8 +285,8 @@ mutation 'file list runs on every shard' 'List test files if is' mcp-host-shards
 mutation 'file list upload tolerates a missing file' 'test file list if-no-files-found is' control-api-shards $'          name: vitest-control-api-files\n          path: ${{ runner.temp }}/files.json\n          if-no-files-found: error\n' $'          name: vitest-control-api-files\n          path: ${{ runner.temp }}/files.json\n          if-no-files-found: ignore\n'
 mutation 'concurrency never cancels' 'concurrency cancel-in-progress is' - $'cancel-in-progress: ${{ github.event_name == \'pull_request\' }}' 'cancel-in-progress: false'
 mutation 'concurrency cancels everything' 'concurrency cancel-in-progress is' - $'cancel-in-progress: ${{ github.event_name == \'pull_request\' }}' 'cancel-in-progress: true'
-mutation 'concurrency block removed' 'no workflow-level concurrency block' - $'concurrency:\n  group: ${{ github.event_name == \'pull_request\' && format(\'ci-pr-{0}\', github.event.pull_request.number) || format(\'ci-{0}\', github.run_id) }}\n  cancel-in-progress: ${{ github.event_name == \'pull_request\' }}\n' ''
-mutation 'pushes to main share a group' 'concurrency group is' - $'|| format(\'ci-{0}\', github.run_id) }}' $'|| \'ci-main\' }}'
+mutation 'concurrency block removed' 'no workflow-level concurrency block' - $'concurrency:\n  group: ${{ github.event_name == \'pull_request\' && format(\'{0}-pr-{1}\', github.workflow, github.event.pull_request.number) || format(\'{0}-{1}\', github.workflow, github.run_id) }}\n  cancel-in-progress: ${{ github.event_name == \'pull_request\' }}\n' ''
+mutation 'pushes to main share a group' 'concurrency group is' - $'|| format(\'{0}-{1}\', github.workflow, github.run_id) }}' $'|| \'ci-main\' }}'
 
 if [ "$MUTATIONS_FAILED" -ne 0 ]; then
   echo "FAIL - $MUTATIONS_FAILED mutation case(s) did not behave" >&2
