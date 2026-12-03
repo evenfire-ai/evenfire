@@ -2,9 +2,9 @@
 # Pins the rules that make the sharded test jobs in ci-public.yml safe. GitHub counts a skipped
 # required check as passing, so the required name `Build / test / typecheck (<svc>)` sits on a
 # gate job that must always run, need only its own shard job, check every shard result before it
-# reads the reports, and never soften a failure. The same holds for the gate of the split job
-# `Real Postgres integration (Postgres 16)`. This runs in the required repo-hygiene job: a red pin
-# blocks the merge.
+# reads the reports, and never soften a failure. The same holds for the gates of the split jobs
+# `Real Postgres integration (Postgres 16)` and `Shell script syntax (bash -n)`. This runs in the
+# required repo-hygiene job: a red pin blocks the merge.
 #
 # Usage: test-ci-vitest-shard-gates.sh [workflow.yml]
 # With a path it checks only that file. Without one it checks .github/workflows/ci-public.yml,
@@ -477,6 +477,59 @@ group("real Postgres shard job") do |errors|
   steps.each { |s| errors << "step #{(s["name"] || s["uses"]).inspect} has an if: #{s["if"].inspect}" unless allowed_if.include?(s["if"]) }
 end
 
+# ─── Shell script syntax ───────────────────────────────────────────────────────────────────────
+# The shell steps run in part jobs behind one gate that carries the check name. The gate needs
+# every part, so a part added without being listed fails here instead of being ignored.
+SHELL_GATE_ID = "shell-syntax-gate".freeze
+SHELL_GATE_NAME = "Shell script syntax (bash -n)".freeze
+SHELL_PART_COUNT = 3
+SHELL_PART_NAME = /\AShell script syntax \(part (\d+)\/(\d+)\)\z/
+SHELL_ALONE = { "Test local Minikube T0/T1/T2 contract" => "bash scripts/tests/test-minikube-t2-contract.sh" }.freeze
+
+group("shell syntax gate") do |errors|
+  parts = jobs.select { |_, j| j["name"].to_s.match?(SHELL_PART_NAME) }.keys
+  want_parts = (1..SHELL_PART_COUNT).map { |k| "shell-syntax-part-#{k}" }
+  errors << "the part jobs are #{parts}, want #{want_parts}" unless parts.sort == want_parts
+  gate_errors(jobs, errors, SHELL_GATE_ID, SHELL_GATE_NAME, want_parts, "Every part succeeded")
+end
+
+group("shell syntax parts") do |errors|
+  seen = Hash.new { |h, k| h[k] = [] }
+  (1..SHELL_PART_COUNT).each do |k|
+    id = "shell-syntax-part-#{k}"
+    part = jobs[id]
+    if part.nil?
+      errors << "no job #{id}"
+      next
+    end
+    want_name = "Shell script syntax (part #{k}/#{SHELL_PART_COUNT})"
+    errors << "#{id} name is #{part["name"].inspect}, want #{want_name.inspect}" unless part["name"] == want_name
+    errors << "#{id} has continue-on-error" if soft?(part)
+    errors << "#{id} has an if: #{part["if"].inspect}" if part.key?("if")
+    errors << "#{id} has a strategy" if part.key?("strategy")
+    timeout = part["timeout-minutes"]
+    errors << "#{id} timeout-minutes is #{timeout.inspect}, want an integer from 1 to 30" unless timeout.is_a?(Integer) && timeout.between?(1, 30)
+    steps = steps_of(part)
+    checkout, node = steps[0] || {}, steps[1] || {}
+    errors << "#{id} does not start with a full-history checkout" unless checkout["uses"].to_s.start_with?("actions/checkout@") && (checkout["with"] || {})["fetch-depth"] == 0
+    errors << "#{id} does not set up Node from .nvmrc second" unless node["uses"].to_s.start_with?("actions/setup-node@") && (node["with"] || {})["node-version-file"] == ".nvmrc"
+    steps.each do |s|
+      errors << "#{id} step #{(s["name"] || s["uses"]).inspect} has an if: #{s["if"].inspect}" if s.key?("if")
+      errors << "#{id} step #{(s["name"] || s["uses"]).inspect} has continue-on-error" if soft?(s)
+      seen[s["name"]] << id if s["name"]
+    end
+    tests = steps.drop(2).map { |s| s["name"] }
+    errors << "#{id} has no steps after its setup" if tests.empty?
+    if k == SHELL_PART_COUNT
+      errors << "#{id} steps are #{tests}, want #{SHELL_ALONE.keys}" unless tests == SHELL_ALONE.keys
+      SHELL_ALONE.each { |name, run| errors << "#{id} '#{name}' runs #{named(steps, name).map { |s| s["run"] }}" unless named(steps, name).map { |s| s["run"] } == [run] }
+    end
+  end
+  seen.each { |name, ids| errors << "step '#{name}' is in #{ids}, want exactly one part" unless ids.length == 1 }
+  bash_n = seen["Run bash -n on all .sh files"]
+  errors << "'Run bash -n on all .sh files' is in #{bash_n}, want shell-syntax-part-1" unless bash_n == ["shell-syntax-part-1"]
+end
+
 exit($failed ? 1 : 0)
 RUBY
 
@@ -572,6 +625,18 @@ mutation 'real Postgres reports under the control-api label' "the step 'Every te
 mutation 'a download before the real Postgres needs check' 'must come before the download-artifact step' control-api-migration-gate $'      - name: Every shard job succeeded\n' $'      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4\n        with:\n          pattern: vitest-realpg-control-api-*\n          path: ${{ runner.temp }}/vitest\n      - name: Every shard job succeeded\n'
 mutation 'if: false on the census step' 'has an if: false' control-api-migration-gate $'      - name: Every public PostgreSQL suite ran and passed\n' $'      - name: Every public PostgreSQL suite ran and passed\n        if: false\n'
 mutation 'a real Postgres pin dropped' 'PINNED_SUITES is' control-api-migration-gate $'            db.codexSubscriptionConnection.realPostgres.integration.test.ts\n' ''
+
+# Shell script syntax: the gate and its parts.
+mutation 'shell gate without if: always()' "if is nil, want '\${{ always() }}'" shell-syntax-gate $'    if: ${{ always() }}\n' ''
+mutation 'shell gate misses a part' 'needs is ["shell-syntax-part-1", "shell-syntax-part-2"]' shell-syntax-gate 'needs: [shell-syntax-part-1, shell-syntax-part-2, shell-syntax-part-3]' 'needs: [shell-syntax-part-1, shell-syntax-part-2]'
+mutation 'a fourth shell part the gate does not need' 'the part jobs are' shell-syntax-part-3 $'        run: bash scripts/tests/test-minikube-t2-contract.sh\n' $'        run: bash scripts/tests/test-minikube-t2-contract.sh\n\n  shell-syntax-part-4:\n    name: Shell script syntax (part 4/4)\n    runs-on: ubuntu-latest\n    timeout-minutes: 20\n    steps:\n      - run: bash scripts/tests/test-new.sh\n'
+mutation 'the shell gate name on a part' "want exactly one job named 'Shell script syntax (bash -n)'" shell-syntax-part-1 'name: Shell script syntax (part 1/3)' 'name: Shell script syntax (bash -n)'
+mutation 'continue-on-error on a shell part' 'shell-syntax-part-2 has continue-on-error' shell-syntax-part-2 $'    timeout-minutes: 20\n' $'    timeout-minutes: 20\n    continue-on-error: true\n'
+mutation 'an if on a shell part' 'shell-syntax-part-3 has an if:' shell-syntax-part-3 $'    timeout-minutes: 20\n' $'    timeout-minutes: 20\n    if: github.event_name == \'push\'\n'
+mutation 'a shell step skipped' 'has an if: false' shell-syntax-part-1 $'      - name: Run bash -n on all .sh files\n' $'      - name: Run bash -n on all .sh files\n        if: false\n'
+mutation 'another step beside the Minikube contract' 'shell-syntax-part-3 steps are' shell-syntax-part-3 $'        run: bash scripts/tests/test-minikube-t2-contract.sh\n' $'        run: bash scripts/tests/test-minikube-t2-contract.sh\n\n      - name: Test the image manifest\n        run: bash scripts/tests/test-images-manifest.sh\n'
+mutation 'a shell part without full history' 'does not start with a full-history checkout' shell-syntax-part-2 'fetch-depth: 0' 'fetch-depth: 1'
+mutation 'shell gate step softened' 'a gate step has continue-on-error' shell-syntax-gate $'      - name: Every part succeeded\n' $'      - name: Every part succeeded\n        continue-on-error: true\n'
 
 if [ "$MUTATIONS_FAILED" -ne 0 ]; then
   echo "FAIL - $MUTATIONS_FAILED mutation case(s) did not behave" >&2
