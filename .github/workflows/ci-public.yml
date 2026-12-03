@@ -5,6 +5,17 @@ on:
     branches: [main, master]
   pull_request:
 
+# A newer push to the same pull request cancels the older run: a superseded run
+# only wastes runners. Pushes to main/master never share a group (the group is
+# unique per run) and never cancel, so every main commit is fully checked. The
+# group is prefixed with the workflow name because concurrency groups are
+# repo-wide. A cancelled superseded run's gates end red; that is harmless
+# because the newer push gets its own checks on its own commit, so the red
+# checks stay on the older commit and do not block the PR.
+concurrency:
+  group: ${{ github.event_name == 'pull_request' && format('{0}-pr-{1}', github.workflow, github.event.pull_request.number) || format('{0}-{1}', github.workflow, github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   repo-hygiene:
     name: Repo hygiene (no internal working artifacts)
