@@ -4,12 +4,12 @@
 //
 //   node scripts/release/bump-service-counters.mjs [--since <ref>]
 //
-// <ref> defaults to the highest v* tag (latestReleaseTag). "Code changed" is codeChangedFor in
-// service-counter-roots.mjs, over the committed changes between <ref> and HEAD. Each counter comes
-// from git, not from disk: a root whose version at HEAD equals its version at <ref> is raised by
-// one patch, and a root already above <ref> is left alone. So a run after the bump is committed
-// bumps nothing, and a run before that writes the same bytes again, which keeps a failed release
-// preparation safe to re-run.
+// <ref> defaults to the highest vX.Y.Z tag (latestReleaseTag); the run prints the ref it used and
+// the commit it names. "Code changed" is codeChangedFor in service-counter-roots.mjs, over the
+// committed changes between <ref> and HEAD. Each counter comes from git, not from disk: a root
+// whose version at HEAD equals its version at <ref> is raised by one patch, and a root already
+// above <ref> is left alone. So a run after the bump is committed bumps nothing, and a run before
+// that writes the same bytes again, which keeps a failed release preparation safe to re-run.
 //
 // bumpServiceCounters and latestReleaseTag are exported for prepare-release.mjs, which
 // regenerates the release manifest itself.
@@ -37,6 +37,8 @@ const MANIFEST_COUNTER_PACKAGES = {
   externalRestApiVersion: 'external-rest-api/package.json',
   rpcProxyVersion: 'rpc-proxy/package.json',
 }
+
+const RELEASE_TAG_RE = /^v\d+\.\d+\.\d+$/
 
 function git(cwd, args) {
   return execFileSync('git', args, {
@@ -74,14 +76,19 @@ function readIfPresent(path) {
   return existsSync(path) ? readFileSync(path, 'utf8') : null
 }
 
-// The highest v* tag by version. Release tags sit on main's merge commits, and dev contains one
-// only once main is merged back, which has not always happened before the next release
-// preparation. The nearest tag HEAD contains would then be an older release, against which every
-// counter raised since reads as already raised, and a root changed again would go unbumped. The
-// change list compares trees, so a tag HEAD does not contain still works; it is named on stderr,
-// because a root changed only on main since that tag is bumped too (the safe direction).
+// The highest vX.Y.Z tag by version. A pre-release tag such as v1.0.0-rc.1 is not a release, and
+// git's version sort ranks it above v1.0.0, so only MAJOR.MINOR.PATCH tags count. Release tags sit
+// on main's merge commits, and dev contains one only once main is merged back, which has not always
+// happened before the next release preparation. The nearest tag HEAD contains would then be an
+// older release, against which every counter raised since reads as already raised, and a root
+// changed again would go unbumped. The change list compares trees, so a tag HEAD does not contain
+// still works; it is named on stderr, because a root changed only on main since that tag is bumped
+// too (the safe direction). Only the tags in this clone are read: prepare-release.mjs checks that
+// the tag of the release it follows is among them.
 export function latestReleaseTag(cwd) {
-  const [tag] = git(cwd, ['tag', '--list', 'v*', '--sort=-v:refname']).split('\n').filter(Boolean)
+  const [tag] = git(cwd, ['tag', '--list', 'v*', '--sort=-v:refname'])
+    .split('\n')
+    .filter(name => RELEASE_TAG_RE.test(name))
   if (!tag) throw new Error('no v* release tag found; pass --since <ref>')
   try {
     git(cwd, ['merge-base', '--is-ancestor', tag, 'HEAD'])
@@ -202,7 +209,7 @@ export function bumpServiceCounters({ cwd, since }) {
   for (const [path, content] of writes) {
     writeFileSync(join(cwd, path), content)
   }
-  return { since, bumped, files: [...writes.keys()] }
+  return { since, sinceCommit, bumped, files: [...writes.keys()] }
 }
 
 // The releaseId the regeneration keeps. The regeneration rewrites the whole file, so the manifest,
@@ -271,7 +278,8 @@ function main() {
   // Read before any counter is written, so a refusal leaves the tree as it was.
   const releaseId = manifestReleaseId(cwd)
 
-  const { bumped, files } = bumpServiceCounters({ cwd, since })
+  const { sinceCommit, bumped, files } = bumpServiceCounters({ cwd, since })
+  console.log(`service counters: changes since ${since} (${sinceCommit})`)
   for (const { root, from, to } of bumped) {
     console.log(`${root}/package.json: ${from} -> ${to}`)
   }

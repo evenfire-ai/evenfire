@@ -271,7 +271,7 @@ The Desktop version is the `version` in `desktop-app/package.json`.
 [--minimum-desktop-version <x.y.z>] [--service-counters | --no-service-counters]
 [--since <ref>]` bumps it together with the release manifest in
 `external-rest-api/src/releaseManifest.ts` and the service counters of every
-service that changed since the highest `v*` tag. A patch release names its lane:
+service that changed since the highest `vX.Y.Z` tag. A patch release names its lane:
 `--no-service-counters` when it is cut from `main`, which bumps no counter, and
 `--service-counters` when it is prepared on `dev`. There is no separate
 desktop tag: the update link targets `v<desktopVersion>`, the platform release

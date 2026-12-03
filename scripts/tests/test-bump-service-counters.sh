@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # bump-service-counters.mjs in throwaway repositories. At release it raises, once, the counter of
-# every package root whose code changed since the last v* tag, keeps each package-lock.json and the
+# every package root whose code changed since the last release tag, keeps each package-lock.json and the
 # release manifest in step, and refuses rather than overwrite or guess.
 set -euo pipefail
 
@@ -66,9 +66,31 @@ changed() {
   git diff --name-only HEAD | LC_ALL=C sort | tr '\n' ' ' | sed 's/ $//'
 }
 
-run_bump() { # <args...>: the CLI's exit code in STATUS, its output in OUT
+# A run that bumps prints, once, the ref it compared with and the commit it names. run_bump keeps
+# that line in SINCE and the rest of the output in OUT, so the assertions on OUT read the bump
+# alone; the cases that name the base check SINCE with expect_since.
+SINCE_LINE='service counters: changes since '
+run_bump() { # <args...>: the CLI's exit code in STATUS, the base line in SINCE, the rest in OUT
+  local raw
   STATUS=0
-  OUT="$(node scripts/release/bump-service-counters.mjs "$@" 2>&1)" || STATUS=$?
+  raw="$(node scripts/release/bump-service-counters.mjs "$@" 2>&1)" || STATUS=$?
+  SINCE="$(printf '%s\n' "$raw" | grep -F -- "$SINCE_LINE" || true)"
+  OUT="$(printf '%s\n' "$raw" | grep -vF -- "$SINCE_LINE" || true)"
+  # Fail loud: a run that succeeds without naming its base, or names it twice, is a failure here,
+  # not output the assertions below would read past.
+  if [ "$STATUS" -eq 0 ] && [ "$(printf '%s\n' "$SINCE" | grep -cF -- "$SINCE_LINE")" -ne 1 ]; then
+    fail "a run that exits 0 names its base once: output [$raw]"
+  fi
+}
+
+expect_since() { # <name> <ref>: the base line names this ref and the commit it resolves to
+  local want
+  want="${SINCE_LINE}$2 ($(git rev-parse --verify "$2^{commit}"))"
+  if [ "$SINCE" = "$want" ]; then
+    pass
+  else
+    fail "$1: base line [$SINCE], want [$want]"
+  fi
 }
 
 expect_out() { # <name> <want-exit> <want-output>: the whole output
@@ -108,7 +130,7 @@ new_fixture() { # <dir> <root...>: the scripts, desktop-app at 0.12.1, the manif
   git_q tag v0.12.0
 }
 
-# Without --since, the release is the highest v* tag: here v0.12.1, which already holds a
+# Without --since, the release is the highest vX.Y.Z tag: here v0.12.1, which already holds a
 # control-ui change, and not the older v0.12.0 or the non-release tag on HEAD. Only code counts: a
 # top-level test/ directory and docs outside every root do not.
 new_fixture since-tag control-api control-ui
@@ -123,6 +145,7 @@ commit_all 'control-api code, a control-ui test and docs'
 git_q tag nightly
 run_bump
 expect_out 'bumps only the services changed since the tag' 0 'control-api/package.json: 0.1.9 -> 0.1.10'
+expect_since 'the default base is printed with its commit' v0.12.1
 if [ "$(changed)" = 'control-api/package.json' ] && [ "$(version_of control-api)" = 0.1.10 ]; then
   pass
 else
@@ -244,9 +267,26 @@ run_bump --since no-such-ref
 expect_refusal 'a --since that names no commit stops' 'no-such-ref' ''
 run_bump --since build-7
 expect_out '--since names the release' 0 'control-api/package.json: 0.1.9 -> 0.1.10'
+expect_since 'a --since base is printed with its commit' build-7
+
+# A pre-release tag is not a release. Git's version sort ranks v1.0.0-rc.1 above v1.0.0, so the
+# default base must skip it: here the rc sits before a control-api change that v1.0.0 released, and
+# against the rc control-api would be bumped as well.
+new_fixture rc-tag control-api control-ui
+echo two >control-ui/src/code.ts
+commit_all 'a control-ui change in the release candidate'
+git_q tag v1.0.0-rc.1
+echo two >control-api/src/code.ts
+commit_all 'a control-api change in the release'
+git_q tag v1.0.0
+echo three >control-ui/src/code.ts
+commit_all 'control-ui code after the release'
+run_bump
+expect_out 'a pre-release tag is not the release' 0 'control-ui/package.json: 0.1.9 -> 0.1.10'
+expect_since 'the base is the release, not its candidate' v1.0.0
 
 # Release tags sit on main's merge commits, and dev reaches one only once main is merged back. The
-# highest v* tag is the release even when HEAD does not contain it: the change list compares
+# highest vX.Y.Z tag is the release even when HEAD does not contain it: the change list compares
 # trees. A warning names the tag, because services changed only on main since it get bumped too.
 new_fixture side-tag control-api control-ui
 git_q tag -d v0.12.0 >/dev/null
@@ -555,7 +595,8 @@ else
 fi
 
 # The exported functions, for prepare-release.mjs: importing runs nothing, bumpServiceCounters
-# writes the counter files and leaves the manifest to its caller, and latestReleaseTag names the tag.
+# writes the counter files, leaves the manifest to its caller and returns the commit its base
+# names, and latestReleaseTag names the tag.
 new_fixture library control-api
 echo two >control-api/src/code.ts
 echo two >external-rest-api/src/code.ts
@@ -566,7 +607,7 @@ output="$(node --input-type=module -e '
   const since = latestReleaseTag(process.cwd())
   console.log(JSON.stringify({ since, result: bumpServiceCounters({ cwd: process.cwd(), since }) }))
 ' "$PWD/scripts/release/bump-service-counters.mjs" 2>&1)" || true
-want='{"since":"v0.12.0","result":{"since":"v0.12.0","bumped":[{"root":"control-api","from":"0.1.9","to":"0.1.10"},{"root":"external-rest-api","from":"0.1.9","to":"0.1.10"}],"files":["control-api/package.json","external-rest-api/package.json"]}}'
+want='{"since":"v0.12.0","result":{"since":"v0.12.0","sinceCommit":"'"$(git rev-parse 'v0.12.0^{commit}')"'","bumped":[{"root":"control-api","from":"0.1.9","to":"0.1.10"},{"root":"external-rest-api","from":"0.1.9","to":"0.1.10"}],"files":["control-api/package.json","external-rest-api/package.json"]}}'
 if [ "$output" = "$want" ] && [ "$(changed)" = 'control-api/package.json external-rest-api/package.json' ]; then
   pass
 else
@@ -588,12 +629,12 @@ output="$(node --input-type=module -e '
   const { bumpServiceCounters } = await import(process.argv[1])
   console.log(JSON.stringify(bumpServiceCounters({ cwd: process.cwd(), since: "HEAD" })))
 ' "$PWD/scripts/release/bump-service-counters.mjs" 2>&1)" || true
-if [ "$output" = '{"since":"HEAD","bumped":[],"files":[]}' ] && [ "$(changed)" = 'notes.txt' ]; then
+if [ "$output" = '{"since":"HEAD","sinceCommit":"'"$(git rev-parse HEAD)"'","bumped":[],"files":[]}' ] && [ "$(changed)" = 'notes.txt' ]; then
   pass
 else
   fail "a tree without counter files ignores an unrelated edit: output [$output], changed [$(changed)]"
 fi
 
 printf 'bump-service-counters: %d checks, %d failed\n' "$TESTS_RUN" "$TESTS_FAILED"
-[ "$TESTS_RUN" -eq 46 ] || { echo "FAIL: expected 46 checks, ran $TESTS_RUN" >&2; exit 1; }
+[ "$TESTS_RUN" -eq 50 ] || { echo "FAIL: expected 50 checks, ran $TESTS_RUN" >&2; exit 1; }
 [ "$TESTS_FAILED" -eq 0 ]

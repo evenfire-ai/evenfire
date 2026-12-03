@@ -82,10 +82,11 @@ EOF
   # claims to test. Pinned to v<desktopVersion> so a fixture that is coherent
   # for the desktop coordinates is coherent for this one too.
   make_ghcr_component "$d" "v$dv"
-  # prepare-release bumps the counters of services changed since the last v* tag, so every
-  # fixture carries one, on the initial commit: a fixture that changes no service bumps nothing.
+  # prepare-release bumps the counters of services changed since the last release tag, and needs
+  # the tag of the release it follows, v<desktopVersion>. So every fixture carries that tag, on the
+  # initial commit: a fixture that changes no service bumps nothing.
   ( cd "$d" && git init -q . && git add -A && git -c user.email=t@t -c user.name=t commit -qm init \
-      && git tag v0.0.1 )
+      && git tag "v$dv" )
 }
 
 manifest_field() {
@@ -307,7 +308,7 @@ assert_prepare_release_writes_every_coordinate() {
 }
 
 # Counters are raised at the release, not on a branch: prepare-release bumps every service whose
-# code changed since the last v* tag before it writes the coordinates, and the manifest it then
+# code changed since the last release tag before it writes the coordinates, and the manifest it then
 # regenerates carries the bumped counters.
 assert_prepare_release_bumps_changed_service_counters() {
   local d out pv ev rv mev mrv problems=""
@@ -349,6 +350,52 @@ make_changed_fixture() {
   echo 'export const changed = true' > "$1/external-rest-api/src/changed.ts"
   ( cd "$1" && git add external-rest-api/src/changed.ts \
       && git -c user.email=t@t -c user.name=t commit -qm "change external-rest-api" )
+}
+
+# The default base of the counter bump is the highest vX.Y.Z tag in the clone. Release tags sit on
+# main, so a clone that fetched only dev can lack the newest, v<committed desktop version>, and the
+# base would be an older release that hides what the newest raised. Without that tag the cut stops
+# before any write, unless --since names the base. Either way it prints the base and its commit.
+assert_the_previous_release_tag_must_be_in_the_clone() {
+  local d out rc changed ev sha problems=""
+  d="$(mktemp -d)"
+  make_changed_fixture "$d"
+  sha="$(git -C "$d" rev-parse 'v0.5.0^{commit}')"
+  out="$( cd "$d" && node scripts/release/prepare-release.mjs --version 0.6.0 --release-id t 2>&1 )"; rc=$?
+  [ "$rc" -eq 0 ] || problems+="with v0.5.0 present the cut failed: ${out}; "
+  grep -qF -- "service counters: changes since v0.5.0 (${sha})" <<< "$out" \
+    || problems+="the default base is not printed with its commit: ${out}; "
+  rm -rf "$d"
+
+  # The fetch missed v0.5.0; an older release tag is still here.
+  d="$(mktemp -d)"
+  make_changed_fixture "$d"
+  git -C "$d" tag v0.4.0 v0.5.0
+  git -C "$d" tag -d v0.5.0 >/dev/null
+  out="$( cd "$d" && node scripts/release/prepare-release.mjs --version 0.6.0 --release-id t 2>&1 )"; rc=$?
+  changed="$(git -C "$d" diff --name-only HEAD)"
+  [ "$rc" -ne 0 ] || problems+="without v0.5.0 the cut went on against an older tag; "
+  grep -qF -- 'tag v0.5.0, the release this one follows, is not in this clone' <<< "$out" \
+    || problems+="the refusal does not name the missing tag: ${out}; "
+  grep -qF -- 'git fetch origin --tags' <<< "$out" || problems+="the refusal does not say how to fetch it: ${out}; "
+  [ -z "$changed" ] || problems+="the refusal wrote ${changed//$'\n'/ }; "
+
+  # --since names the base, so the missing tag does not matter.
+  sha="$(git -C "$d" rev-parse 'v0.4.0^{commit}')"
+  out="$( cd "$d" && node scripts/release/prepare-release.mjs \
+        --version 0.6.0 --release-id t --since v0.4.0 2>&1 )"; rc=$?
+  ev="$(node -e 'console.log(require(process.argv[1]).version)' "$d/external-rest-api/package.json")"
+  [ "$rc" -eq 0 ] || problems+="with --since the cut failed: ${out}; "
+  [ "$ev" = "0.1.61" ] || problems+="with --since external-rest-api is ${ev}, expected 0.1.61; "
+  grep -qF -- "service counters: changes since v0.4.0 (${sha})" <<< "$out" \
+    || problems+="the --since base is not printed with its commit: ${out}; "
+  rm -rf "$d"
+
+  if [ -z "$problems" ]; then
+    pass "the previous release's tag must be in the clone unless --since names the base, which is printed"
+  else
+    fail "$problems"
+  fi
 }
 
 # The version alone does not say where a patch release is cut (v0.8.1 was prepared on dev, v0.12.1
@@ -1124,6 +1171,7 @@ assert_a_patch_release_must_name_its_lane
 assert_no_service_counters_writes_the_coordinates_and_no_counter
 assert_service_counters_bumps_a_patch_release
 assert_the_counter_lane_flags_are_checked
+assert_the_previous_release_tag_must_be_in_the_clone
 assert_prepare_release_leaves_a_same_string_dependency_alone
 assert_prepare_release_rejects_a_non_greater_version
 assert_prepare_release_rejects_a_bad_version_shape

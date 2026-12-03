@@ -48,10 +48,18 @@ version alone does not say where a patch release (`X.Y.Z`, Z > 0) is cut, so
 `--since` names the base of the bump, so it cannot be combined with
 `--no-service-counters`.
 
-The previous release is the highest `v*` tag by version. The script warns if
-that tag is not merged into `HEAD` and stops with `no v* release tag found; pass
+The previous release is the highest `vX.Y.Z` tag by version in your clone;
+pre-release tags such as `v1.0.0-rc.1` do not count. The script warns if that
+tag is not merged into `HEAD` and stops with `no v* release tag found; pass
 --since <ref>` if there is none. Pass `--since <ref>` to
 `prepare-release.mjs` (or to `bump-service-counters.mjs`) to name another base.
+Both print the base they used and the commit it names.
+
+Release tags sit on `main`, so a clone that fetched only `dev` can lack the
+newest one, and an older base would hide what that release raised. So, without
+`--since`, `prepare-release.mjs` stops before writing anything if the tag of the
+release it follows, `v<committed Desktop App version>`, is not in your clone.
+Run `git fetch origin --tags`, or pass `--since <ref>`.
 The pre-commit hook does not bump versions; `make install-git-hooks` only
 enables Prettier and the style rules.
 
@@ -163,8 +171,9 @@ prepare-release.mjs ──► release-prep commit ──► tag vX.Y.Z
    version, and a patch version that names no lane. First, unless you pass
    `--no-service-counters`, it raises the service counters (see
    [How service counters are bumped](#how-service-counters-are-bumped)) for every
-   service that changed since the highest `v*` tag; it stops if there is no such
-   tag, unless you pass `--since <ref>`. Then it writes every release coordinate (listed in
+   service that changed since the highest `vX.Y.Z` tag; it stops if there is no
+   such tag, or if the previous release's tag is not in your clone, unless you
+   pass `--since <ref>`. Then it writes every release coordinate (listed in
    [`release-coordinates.mjs`](../../scripts/release/release-coordinates.mjs)):
 
    | Coordinate                                                   | Rule                                                                               |

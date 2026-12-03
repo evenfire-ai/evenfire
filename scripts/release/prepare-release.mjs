@@ -8,10 +8,12 @@
 //        [--since <ref>]
 //
 // Before any coordinate is written it raises, once, the counter of every service whose code
-// changed since <ref> (default: the highest v* tag), through bumpServiceCounters. A release
-// X.Y.0 does so unless --no-service-counters is given. A patch release X.Y.Z, Z > 0, must name its
-// lane: one cut from main (the hotfix lane) passes --no-service-counters and ships the counters it
-// finds; one prepared on dev passes --service-counters.
+// changed since <ref> (default: the highest vX.Y.Z tag), through bumpServiceCounters, and prints
+// the ref and the commit it names. Without --since, the tag of the release this one follows,
+// v<committed desktop version>, must be in the clone. A release X.Y.0 bumps unless
+// --no-service-counters is given. A patch release X.Y.Z, Z > 0, must name its lane: one cut from
+// main (the hotfix lane) passes --no-service-counters and ships the counters it finds; one
+// prepared on dev passes --service-counters.
 import { execFileSync, execFileSync as run } from 'node:child_process'
 import process from 'node:process'
 import { bumpServiceCounters, latestReleaseTag } from './bump-service-counters.mjs'
@@ -50,6 +52,22 @@ const USAGE =
 function die(message) {
   console.error(message)
   process.exit(1)
+}
+
+// Whether this clone has the tag. show-ref exits 1 for a missing ref; any other failure is git's.
+function hasTag(tag) {
+  try {
+    run('git', ['show-ref', '--verify', '--quiet', `refs/tags/${tag}`], {
+      cwd: ROOT,
+      stdio: ['ignore', 'ignore', 'pipe'],
+    })
+    return true
+  } catch (error) {
+    if (error.status === 1) return false
+    die(
+      `git show-ref failed looking for tag ${tag}: ${String(error.stderr || error.message).trim()}`
+    )
+  }
 }
 
 // The value of an optional flag. argValue gives undefined for a flag given last, which for these
@@ -119,6 +137,19 @@ if (compareVersions(version, current) <= 0) {
   die(`--version ${version} is not greater than the current desktop version ${current}`)
 }
 
+// The default base is the highest vX.Y.Z tag in this clone. Release tags sit on main's merge
+// commits, so a clone that fetched only dev can lack the newest: the base would then be an older
+// release, every counter the newest one raised would read as already raised, and a service changed
+// again would go unbumped. The newest release is the one this follows, v<committed desktop
+// version>, so its tag must be here.
+if (!withoutCounters && !since && !hasTag(`v${current}`)) {
+  die(
+    `tag v${current}, the release this one follows, is not in this clone, so the counter bump ` +
+      `cannot tell what that release raised. Fetch the tags with \`git fetch origin --tags\`, ` +
+      `or pass --since <ref>.`
+  )
+}
+
 // Service counters are raised here, at the release, and never on a branch; a release given
 // --no-service-counters raises none. This runs before any coordinate is written so a refusal
 // (uncommitted counter files, no release tag) leaves the tree untouched. It does not refuse an
@@ -136,6 +167,7 @@ if (withoutCounters) {
   try {
     const result = bumpServiceCounters({ cwd: ROOT, since: since || latestReleaseTag(ROOT) })
     bumpedPaths = result.files
+    console.log(`service counters: changes since ${result.since} (${result.sinceCommit})`)
     for (const { root, from, to } of result.bumped) {
       console.log(`bumped ${root} ${from} -> ${to}`)
     }
