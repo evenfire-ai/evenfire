@@ -158,10 +158,11 @@ describe('run lifecycle logs', () => {
   })
 
   describe('cancelled and timeout terminals keep their texts', () => {
-    it('a cancelled terminal shows "Request cancelled."', async () => {
+    it('a cancelled terminal with reason channel_run_timeout shows "Request cancelled."', async () => {
       const run = await startRun(ChannelReader)
 
-      await run.terminal('cancelled', 'user_requested')
+      // A reason nothing produces: the reviewed head showed the timed-out text for it.
+      await run.terminal('cancelled', 'channel_run_timeout')
 
       expect(run.fake.lastEdit()?.content).toBe('Request cancelled.')
       expect(run.fake.editTexts().some(text => text.includes(TIMED_OUT_TEXT))).toBe(false)
