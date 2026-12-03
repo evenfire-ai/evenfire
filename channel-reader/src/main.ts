@@ -1755,9 +1755,10 @@ export class ChannelReader {
     if (msg.providerIdentity && this.rpcClient.authorizeProviderMessage) {
       const authorization = await this.rpcClient.authorizeProviderMessage(msg.providerIdentity)
       if (!authorization.authorized && authorization.reason === 'error') {
-        // The authorization could not be decided (mcp-host unreachable, a non-ok
-        // answer, or mcp-host's own 'error' reason). A later attempt can still
-        // complete the message, so release the event and send no notice.
+        // The authorization could not be decided (mcp-host unreachable, a
+        // retryable status 429/502/503/504, or mcp-host's own 'error' reason). A
+        // later attempt can still complete the message, so release the event and
+        // send no notice. Any other non-ok status is a definitive refusal.
         console.warn(
           `[Main] Authorization of ${msg.channelType} message from ${msg.sender} in ${msg.channelId} failed; releasing it for a retry`
         )

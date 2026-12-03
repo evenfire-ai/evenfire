@@ -41,9 +41,9 @@ export interface TaskError {
 }
 
 /**
- * mcp-host statuses a later attempt of the same create can get past:
- * rate limiting and an unavailable or unreachable Host. Every other non-ok
- * status is definitive.
+ * mcp-host statuses a later attempt of the same create or provider message
+ * authorization can get past: rate limiting and an unavailable or unreachable
+ * Host. Every other non-ok status is definitive.
  */
 const RETRYABLE_HOST_HTTP_STATUSES: ReadonlySet<number> = new Set([429, 502, 503, 504])
 
@@ -308,15 +308,29 @@ export class RPCClient {
         }),
         body: JSON.stringify({ providerIdentity: identity }),
       })
-      // A non-ok answer leaves the authorization undecided: the caller may retry.
-      if (!response.ok) return { authorized: false, reason: 'error' }
+      if (!response.ok) {
+        // Rate limiting or an unavailable Host leaves the authorization
+        // undecided: the caller may retry. Every other non-ok status is
+        // definitive, as it is for the create (RETRYABLE_HOST_HTTP_STATUSES).
+        if (RETRYABLE_HOST_HTTP_STATUSES.has(response.status)) {
+          return { authorized: false, reason: 'error' }
+        }
+        console.warn(
+          JSON.stringify({
+            level: 'warn',
+            msg: 'provider_authorization_refused',
+            status: response.status,
+          })
+        )
+        return { authorized: false }
+      }
       const body = (await response.json()) as { authorized?: unknown; reason?: unknown }
       if (body.authorized === true) return { authorized: true }
       return body.reason === 'unresolved' || body.reason === 'error'
         ? { authorized: false, reason: body.reason }
         : { authorized: false }
     } catch (error) {
-      // A throw, the timeout or an unparsable body leaves it undecided too.
+      // A throw, the timeout or an unparsable 200 body leaves it undecided too.
       logCaughtError('warn', 'provider_authorization_failed', error)
       return { authorized: false, reason: 'error' }
     }

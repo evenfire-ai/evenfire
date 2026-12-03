@@ -963,8 +963,11 @@ const R1_TTL_MS = 10 * 60 * 1000
 const R1_START_MS = Date.parse('2026-12-03T10:00:00.000Z')
 const R1_MESSAGE_EVENT_IDS = ['r1', 'r2'] as const
 type R1MessageEventId = (typeof R1_MESSAGE_EVENT_IDS)[number]
-/** Authorize answers by HTTP status: 200 authorizes, 503 is retryable. */
-const R1_AUTHORIZE_STATUSES = [200, 503] as const
+/**
+ * Authorize answers by HTTP status: 200 authorizes, 403 is a definitive
+ * refusal (R151), 503 is retryable (R150).
+ */
+const R1_AUTHORIZE_STATUSES = [200, 403, 503] as const
 type R1AuthorizeStatus = (typeof R1_AUTHORIZE_STATUSES)[number]
 /** Clock steps of a Sweep: inside the TTL, and past it. */
 const R1_SWEEP_STEPS_MS = [60 * 1000, R1_TTL_MS + 1] as const
@@ -1311,6 +1314,7 @@ describe('channel-reader round-1 mechanism model (S110)', () => {
       refusedInFlight: 0,
       skippedDone: 0,
       transientOwners: 0,
+      refusedAuthorizationOwners: 0,
       sweepsWithRunningAttempt: 0,
       ownersAfterAnAgedDoneEntry: 0,
     }
@@ -1357,6 +1361,7 @@ describe('channel-reader round-1 mechanism model (S110)', () => {
             coverage.refusedInFlight += model.attempts.filter(a => a.role === 'refused').length
             coverage.skippedDone += model.attempts.filter(a => a.role === 'skipped').length
             coverage.transientOwners += owners.filter(a => a.status === 503).length
+            coverage.refusedAuthorizationOwners += owners.filter(a => a.status === 403).length
             coverage.sweepsWithRunningAttempt += real.sweepsWithRunningAttempt
             coverage.ownersAfterAnAgedDoneEntry += real.ownersAfterAgedOut
           }

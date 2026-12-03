@@ -141,3 +141,58 @@ describe('RPCClient workflow provider boundary', () => {
     expect(JSON.parse(String(init.body))).not.toHaveProperty('workflowName')
   })
 })
+
+describe('RPCClient provider message authorization', () => {
+  const fetchMock = vi.fn<typeof fetch>()
+
+  afterEach(() => {
+    vi.unstubAllGlobals()
+    vi.restoreAllMocks()
+    fetchMock.mockReset()
+  })
+
+  function refusedLines(warn: { mock: { calls: unknown[][] } }): unknown[] {
+    return warn.mock.calls
+      .map(call => String(call[0]))
+      .filter(line => line.includes('provider_authorization_refused'))
+      .map(line => JSON.parse(line))
+  }
+
+  // R151: every non-retryable status is a definitive refusal.
+  it.each([400, 401, 403, 500, 501])('authorize statuses: %i is definitive', async status => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    fetchMock.mockResolvedValueOnce(
+      new Response(JSON.stringify({ authorized: false, reason: 'error' }), { status })
+    )
+    vi.stubGlobal('fetch', fetchMock)
+
+    const result = await new RPCClient('http://mcp-host.test').authorizeProviderMessage(
+      telegramMessage().providerIdentity!
+    )
+
+    expect(result).toEqual({ authorized: false })
+    expect(fetchMock).toHaveBeenCalledOnce()
+    expect(String(fetchMock.mock.calls[0]![0])).toBe(
+      'http://mcp-host.test/v1/runtime/provider-messages/authorize'
+    )
+    expect(refusedLines(warn)).toEqual([
+      { level: 'warn', msg: 'provider_authorization_refused', status },
+    ])
+  })
+
+  // R150: rate limiting and an unavailable Host stay undecided.
+  it.each([429, 502, 503, 504])('authorize statuses: %i is retryable', async status => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    fetchMock.mockResolvedValueOnce(new Response(JSON.stringify({ authorized: false }), { status }))
+    vi.stubGlobal('fetch', fetchMock)
+
+    const result = await new RPCClient('http://mcp-host.test').authorizeProviderMessage(
+      telegramMessage().providerIdentity!
+    )
+
+    expect(result).toEqual({ authorized: false, reason: 'error' })
+    // Liveness witness: the request reached mcp-host and its answer was read.
+    expect(fetchMock).toHaveBeenCalledOnce()
+    expect(refusedLines(warn)).toEqual([])
+  })
+})

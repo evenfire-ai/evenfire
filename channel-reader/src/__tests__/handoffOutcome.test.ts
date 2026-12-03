@@ -242,8 +242,8 @@ describe('Slack hand-off outcomes', () => {
 
 describe('Slack hand-off transient outcomes', () => {
   const undecidedAuthorizations: Array<[string, () => Promise<Response>]> = [
-    // R41: a non-ok answer, even with a well-formed body.
-    ['non-ok answer', async () => json(503, { authorized: false, reason: 'unresolved' })],
+    // R41/R150: a retryable non-ok answer, even with a well-formed body.
+    ['retryable non-ok answer', async () => json(503, { authorized: false, reason: 'unresolved' })],
     // R42: a throw, the 15 s timeout and an unparsable 200 body.
     [
       'request throw',
@@ -410,6 +410,126 @@ describe('transient outcomes on the other callers', () => {
     expect(poll.host.authorizeCount).toBe(1)
     expect(poll.host.createCount).toBe(0)
     expect(pollEntries.size).toBe(0)
+  })
+
+  it('a refused authorization ends the event', async () => {
+    quietLogs()
+    const refusedLogs = (): unknown[] =>
+      vi
+        .mocked(console.warn)
+        .mock.calls.map(call => String(call[0]))
+        .filter(line => line.includes('provider_authorization_refused'))
+        .map(line => JSON.parse(line))
+
+    // R151, Slack hand-off: a 403 is definitive. The hand-off answers ok, the
+    // event is done, and Slack's retry is skipped without a new authorization.
+    const slack = harness()
+    slack.host.authorize = async () => json(403, { error: 'forbidden' })
+    await expect(slack.reader.handleSlackHandoff(slackHandoff('ev-refused'))).resolves.toEqual({
+      ok: true,
+    })
+    expect(slack.entries.get(entryKey('ev-refused'))?.state).toBe('done')
+    await expect(slack.reader.handleSlackHandoff(slackHandoff('ev-refused'))).resolves.toEqual({
+      ok: true,
+    })
+    expect(slack.host.authorizeCount).toBe(1)
+    expect(slack.host.createCount).toBe(0)
+    expect(slack.sent).toHaveLength(0)
+    expect(slack.ephemeral).toHaveLength(0)
+    expect(refusedLogs()).toEqual([
+      { level: 'warn', msg: 'provider_authorization_refused', status: 403 },
+    ])
+
+    // R150, the same input with a 503: transient, and the retry authorizes again.
+    const retry = harness()
+    retry.host.authorize = async () => json(503, { error: 'unavailable' })
+    await expect(retry.reader.handleSlackHandoff(slackHandoff('ev-retry'))).resolves.toEqual({
+      ok: false,
+      status: 503,
+      error: 'transient',
+    })
+    expect(retry.entries.has(entryKey('ev-retry'))).toBe(false)
+    await expect(retry.reader.handleSlackHandoff(slackHandoff('ev-retry'))).resolves.toEqual({
+      ok: false,
+      status: 503,
+      error: 'transient',
+    })
+    expect(retry.host.authorizeCount).toBe(2)
+    expect(retry.host.createCount).toBe(0)
+
+    // R155, Teams hand-off: the 403 ends the event done, with no notice.
+    const teamsHost = new FakeMcpHost()
+    vi.stubGlobal('fetch', teamsHost.fetch)
+    teamsHost.authorize = async () => json(403, { error: 'forbidden' })
+    const teamsAdapter: ChannelAdapter = {
+      channelType: 'teams',
+      connect: vi.fn(async () => undefined),
+      disconnect: vi.fn(async () => undefined),
+      fetchMessages: vi.fn(async () => []),
+      sendMessage: vi.fn(async () => 'teams-sent'),
+      editMessage: vi.fn(async () => undefined),
+    }
+    const teamsReader = new ChannelReader({
+      rpcClient: new RPCClient(MCP_HOST_BASE_URL),
+      notificationDeliveryClient: null,
+      adapters: new Map([['teams', teamsAdapter]]),
+    })
+    const teamsEntries = (
+      teamsReader as unknown as {
+        processedProviderEvents: Map<string, { state: string }>
+      }
+    ).processedProviderEvents
+    await expect(teamsReader.handleTeamsHandoff(teamsHandoff())).resolves.toEqual({ ok: true })
+    expect(teamsHost.authorizeCount).toBe(1)
+    expect(teamsHost.createCount).toBe(0)
+    expect([...teamsEntries.entries()]).toEqual([
+      [
+        'provider:channels/teams-a:teams:tenant-1:post-1:activity-1',
+        expect.objectContaining({ state: 'done' }),
+      ],
+    ])
+    expect(teamsAdapter.sendMessage).not.toHaveBeenCalled()
+
+    // R155, poll caller: the 403 ends the polled event done, with no notice.
+    const pollHost = new FakeMcpHost()
+    vi.stubGlobal('fetch', pollHost.fetch)
+    pollHost.authorize = async () => json(403, { error: 'forbidden' })
+    const polled = telegramMessage()
+    const telegram: ChannelAdapter = {
+      channelType: 'telegram',
+      connect: vi.fn(async () => undefined),
+      disconnect: vi.fn(async () => undefined),
+      fetchMessages: vi.fn(async () => [polled]),
+      sendMessage: vi.fn(async () => undefined),
+      editMessage: vi.fn(async () => undefined),
+    }
+    const pollReader = new ChannelReader({
+      rpcClient: new RPCClient(MCP_HOST_BASE_URL),
+      notificationDeliveryClient: null,
+      adapters: new Map([['telegram', telegram]]),
+      channels: [
+        {
+          name: 'telegram-a',
+          namespace: 'channels',
+          spec: {
+            hostRef: 'test-host',
+            telegram: [{ channelId: '424242', chatType: 'private', userIds: ['123456'] }],
+          },
+        },
+      ],
+    })
+    const pollEntries = (
+      pollReader as unknown as {
+        processedProviderEvents: Map<string, { state: string }>
+      }
+    ).processedProviderEvents
+    await expect(pollReader.pollCycle()).resolves.toEqual([polled])
+    expect(telegram.fetchMessages).toHaveBeenCalledOnce()
+    expect(pollHost.authorizeCount).toBe(1)
+    expect(pollHost.createCount).toBe(0)
+    expect([...pollEntries.values()]).toEqual([expect.objectContaining({ state: 'done' })])
+    expect(telegram.sendMessage).not.toHaveBeenCalled()
+    expect(refusedLogs()).toHaveLength(3)
   })
 })
 
