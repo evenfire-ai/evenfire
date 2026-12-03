@@ -866,9 +866,7 @@ describe('GfsActionHost — move close controls', () => {
         within(shown).getByRole('button', { name: 'Close move dialog' }),
       ].map(button => (button as HTMLButtonElement).disabled)
 
-    h.open(target, 'move')
-    await settleUntil(() => screen.queryByRole('dialog', { name: /move/i }) !== null)
-    const moveDialog = screen.getByRole('dialog', { name: /move/i })
+    const moveDialog = await openMove(h, target)
     expect(closeControls(moveDialog)).toEqual([false, false])
 
     fireEvent.click(within(moveDialog).getByRole('button', { name: 'Move here (Archive)' }))
@@ -972,11 +970,9 @@ describe('GfsActionHost — review round', () => {
       return landed.promise
     })
 
-    h.open(await moveTarget(), 'move')
     // Every bridge call answers at once, so the dialog opens after a fixed number of
     // task turns however loaded the machine is; a wall-clock timeout would not.
-    await settleUntil(() => screen.queryByRole('dialog', { name: /move/i }) !== null)
-    const moveDialog = screen.getByRole('dialog', { name: /move/i })
+    const moveDialog = await openMove(h, await moveTarget())
     fireEvent.click(within(moveDialog).getByRole('button', { name: 'Move here (Archive)' }))
     await act(async () => committing.promise)
     expect(h.bridge.moveResource).toHaveBeenCalledTimes(1)
@@ -1009,21 +1005,17 @@ describe('GfsActionHost — review round', () => {
       moveResourceReceipt('file-t', 'folder-q', 5)
     )
 
-    h.open(await moveTarget(), 'move')
     // CI run 46650740891 spent 4,025ms in this test — asyncUtilTimeout is
     // 4s — and the failure DOM was still the idle dialog (no banner, Move
-    // enabled). waitFor holds the act environment off until that deadline.
-    // Settle by turns inside act(), as the revocation test above does for
-    // this same dialog. The enabled check is a guard, not the fix: on this
-    // path the first paint already enables Move, but React would discard a
-    // click on a disabled button.
+    // enabled): the click landed before the dialog's effects ran (see
+    // openMove). The enabled check is a guard, not the fix: on this path the
+    // first paint already enables Move, but React would discard a click on a
+    // disabled button.
+    const moveDialog = await openMove(h, await moveTarget())
     await settleUntil(() => {
-      const open = screen.queryByRole('dialog', { name: /move/i })
-      if (!open) return false
-      const moveHere = within(open).queryByRole('button', { name: 'Move here (Archive)' })
+      const moveHere = within(moveDialog).queryByRole('button', { name: 'Move here (Archive)' })
       return moveHere !== null && !moveHere.hasAttribute('disabled')
     })
-    const moveDialog = screen.getByRole('dialog', { name: /move/i })
     fireEvent.click(within(moveDialog).getByRole('button', { name: 'Move here (Archive)' }))
     await settleUntil(() => {
       const open = screen.queryByRole('dialog', { name: /move/i })
