@@ -31,9 +31,12 @@ import {
 } from './service-counter-roots.mjs'
 
 const USAGE = 'usage: node scripts/release/bump-service-counters.mjs [--since <ref>]'
-// The manifest fields update-desktop-release-manifest.mjs rewrites from package.json. The
-// regeneration carries every other field over from the file on disk.
-const MANIFEST_COUNTER_FIELDS = ['externalRestApiVersion', 'rpcProxyVersion']
+// The manifest fields update-desktop-release-manifest.mjs rewrites from package.json, and the
+// package.json each comes from. It carries every other field over from the file on disk.
+const MANIFEST_COUNTER_PACKAGES = {
+  externalRestApiVersion: 'external-rest-api/package.json',
+  rpcProxyVersion: 'rpc-proxy/package.json',
+}
 
 function git(cwd, args) {
   return execFileSync('git', args, {
@@ -195,13 +198,21 @@ export function bumpServiceCounters({ cwd, since }) {
   return { since, bumped, files: [...writes.keys()] }
 }
 
-// The releaseId the regeneration keeps. The fields it carries over from disk must match HEAD's.
+// The releaseId the regeneration keeps. The regeneration rewrites the whole file, so the manifest,
+// on disk and in the index, must be as committed, or as an earlier run for this release left it:
+// HEAD's text with its counters set to the package.json versions on disk.
 function manifestReleaseId(cwd) {
-  let head
+  let headText
   try {
-    head = parseManifest(git(cwd, ['show', `HEAD:${RELEASE_MANIFEST}`]))
+    headText = git(cwd, ['show', `HEAD:${RELEASE_MANIFEST}`])
   } catch (error) {
     throw new Error(`cannot read ${RELEASE_MANIFEST} at HEAD: ${gitFailure(error)}`)
+  }
+  let head
+  try {
+    head = parseManifest(headText)
+  } catch (error) {
+    throw new Error(`cannot parse ${RELEASE_MANIFEST} at HEAD: ${error.message}`)
   }
   if (!head) throw new Error(`${RELEASE_MANIFEST} at HEAD has no releaseManifest export`)
   if (!head.releaseId) {
@@ -209,19 +220,35 @@ function manifestReleaseId(cwd) {
       `${RELEASE_MANIFEST} at HEAD has no releaseId. update-desktop-release-manifest.mjs would write 'local' in its place; set the release's id there and commit it first`
     )
   }
-  let disk
-  try {
-    disk = parseManifest(readFileSync(join(cwd, RELEASE_MANIFEST), 'utf8'))
-  } catch (error) {
-    throw new Error(`cannot read ${RELEASE_MANIFEST}: ${error.message}`)
+
+  let regenerated = headText
+  for (const [field, packagePath] of Object.entries(MANIFEST_COUNTER_PACKAGES)) {
+    const raw = readIfPresent(join(cwd, packagePath))
+    // Without it the regeneration fails on its own; only the committed text is accepted here.
+    if (raw === null) continue
+    let version
+    try {
+      version = JSON.parse(raw).version
+    } catch (error) {
+      throw new Error(`cannot parse ${packagePath}: ${error.message}`)
+    }
+    regenerated = regenerated.replace(
+      new RegExp(`^(  ${field}: ')[^']*(',)$`, 'm'),
+      (_, before, after) => `${before}${version}${after}`
+    )
   }
-  const fields = new Set([...Object.keys(head), ...Object.keys(disk ?? {})])
-  const changedFields = [...fields].filter(
-    field => !MANIFEST_COUNTER_FIELDS.includes(field) && disk?.[field] !== head[field]
-  )
-  if (!disk || changedFields.length) {
+  let indexText
+  try {
+    indexText = git(cwd, ['show', `:${RELEASE_MANIFEST}`])
+  } catch {
+    // Not in the index: a staged deletion, refused below.
+    indexText = null
+  }
+  const diskText = readIfPresent(join(cwd, RELEASE_MANIFEST))
+  const accepted = new Set([headText, regenerated])
+  if (!accepted.has(indexText) || !accepted.has(diskText)) {
     throw new Error(
-      `${RELEASE_MANIFEST} has uncommitted changes${disk ? ` to ${changedFields.join(', ')}` : ''}; commit or discard them first`
+      `${RELEASE_MANIFEST} has uncommitted changes; commit or discard them first (the counter bump regenerates the whole file)`
     )
   }
   return head.releaseId

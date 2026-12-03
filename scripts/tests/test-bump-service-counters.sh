@@ -448,6 +448,26 @@ run_bump --since "$base"
 expect_refusal 'an uncommitted release manifest stops the run' \
   'external-rest-api/src/releaseManifest.ts has uncommitted changes' 'external-rest-api/src/releaseManifest.ts'
 git_q checkout -q -- .
+# The regeneration rewrites the whole file, so an edit outside its fields is refused too, and so
+# is one only staged: the operator's commit would carry it.
+echo '// a note' >>external-rest-api/src/releaseManifest.ts
+run_bump --since "$base"
+expect_refusal 'a comment added to the release manifest stops the run' \
+  'external-rest-api/src/releaseManifest.ts has uncommitted changes' 'external-rest-api/src/releaseManifest.ts'
+git_q checkout -q -- .
+# Staged, then the file on disk put back as committed.
+sed -i.bak 's/^  releaseId: string$/  releaseId: string \/\/ staged/' external-rest-api/src/releaseManifest.ts
+rm external-rest-api/src/releaseManifest.ts.bak
+git_q add external-rest-api/src/releaseManifest.ts
+git_q show HEAD:external-rest-api/src/releaseManifest.ts >external-rest-api/src/releaseManifest.ts
+run_bump --since "$base"
+if [ "$STATUS" -eq 1 ] && printf '%s' "$OUT" | grep -qF 'external-rest-api/src/releaseManifest.ts has uncommitted changes' \
+  && [ -z "$(changed)" ] && [ "$(git diff --cached --name-only)" = 'external-rest-api/src/releaseManifest.ts' ]; then
+  pass
+else
+  fail "a staged release manifest edit stops the run: exit $STATUS, changed [$(changed)], staged [$(git diff --cached --name-only)], output [$OUT]"
+fi
+git_q reset -q --hard
 # The regeneration keeps the manifest's releaseId. Without one it would write 'local'.
 sed -i.bak "/releaseId: /d" external-rest-api/src/releaseManifest.ts
 rm external-rest-api/src/releaseManifest.ts.bak
@@ -557,5 +577,5 @@ else
 fi
 
 printf 'bump-service-counters: %d checks, %d failed\n' "$TESTS_RUN" "$TESTS_FAILED"
-[ "$TESTS_RUN" -eq 42 ] || { echo "FAIL: expected 42 checks, ran $TESTS_RUN" >&2; exit 1; }
+[ "$TESTS_RUN" -eq 44 ] || { echo "FAIL: expected 44 checks, ran $TESTS_RUN" >&2; exit 1; }
 [ "$TESTS_FAILED" -eq 0 ]
