@@ -390,6 +390,11 @@ function readString(value: unknown): string {
  * Refuses a control-api 200 whose target lacks a field the reader acts on. The ref is
  * checked first and keeps its own code; every other field shares one code. The missing
  * field names go to the log only.
+ *
+ * This is hardening against a control-api that breaks its own contract: its routes never
+ * send such a 200. A Slack target without `hostRef` or a credentials Secret is answered
+ * `409 slack_target_not_ready`, a Teams target without a tenant `409 teams_target_not_ready`,
+ * and the ref is always built.
  */
 function refuseIncompleteTarget(
   operation: string,
