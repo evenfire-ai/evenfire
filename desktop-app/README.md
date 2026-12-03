@@ -189,6 +189,36 @@ cd desktop-app
 npm run test          # vitest — IPC handler unit tests
 ```
 
+### Tests that read an effect too early
+
+A test that waits for the DOM (`findByRole`, `waitFor` on an element) and then
+reads something a `useEffect` sets can pass locally and fail on a busy CI
+runner. Examples are focus, a callback the effect calls, or a listener it
+registers. The DOM change commits first; React runs that commit's effects in a
+later task. Testing Library's wait can return in between.
+
+Run the suite with a stall after every React Scheduler task to make that
+happen every time:
+
+```bash
+DESKTOP_TEST_SCHEDULER_STALL_MS=2 npx vitest run <file>
+```
+
+The `Desktop scheduler stall` workflow runs the whole suite this way on pull
+requests that touch `desktop-app`
+(`.github/workflows/desktop-scheduler-stall.yml`). The stall itself is in
+`testSupport/schedulerStall.ts`.
+
+When a test fails only with the stall, wait for the effect's result, not just
+the DOM:
+
+- Focus or a callback: `await waitFor(() => expect(document.activeElement).toBe(target))`.
+- A listener with nothing in the DOM to show for it (an Escape handler on
+  `window`): let the render that opens the dialog happen inside `act()` turns,
+  which run its effects before they return. `findDialogWithEffects` in
+  `ui/src/__tests__/App.sidebarGfsMenu.test.tsx` and `openMove` in
+  `GfsActionHost.test.tsx` do this.
+
 ### Workspace Tab Overflow Verification
 
 Use Node 24.22.3 or later in the Node 24 line. From the repository root:
