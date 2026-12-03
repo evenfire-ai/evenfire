@@ -36,6 +36,14 @@ async function createPostgresProtocolBlackhole(
   const commitForwarded = new Promise<void>(resolve => {
     commit = resolve
   })
+  // Forwarding COMMIT does not mean PostgreSQL applied it. The backend replies
+  // only after the commit is visible to other sessions, so the first reply byte
+  // of the targeted COMMIT is the earliest point a separate connection can read
+  // the committed state.
+  let replied!: () => void
+  const commitReplied = new Promise<void>(resolve => {
+    replied = resolve
+  })
   let armed = dropCommitReply
   let commitCount = 0
   let droppingBackend: Socket | undefined
@@ -99,6 +107,7 @@ async function createPostgresProtocolBlackhole(
       back.write(chunk)
     })
     back.on('data', chunk => {
+      if (back === droppingBackend) replied()
       if (dropAllReplies || back === droppingBackend) discardedReplyBytes += chunk.length
       else front.write(chunk)
     })
@@ -115,6 +124,7 @@ async function createPostgresProtocolBlackhole(
   return {
     connectionString: proxied.toString(),
     commitForwarded,
+    commitReplied,
     commands,
     get discardedReplyBytes() {
       return discardedReplyBytes

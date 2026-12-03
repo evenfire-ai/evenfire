@@ -120,7 +120,9 @@ realPg('R2-H2 lost password-reset COMMIT acknowledgement on PostgreSQL 16', () =
       error => ({ error })
     )
 
-    await blackhole.commitForwarded
+    // Read through the observer only after PostgreSQL answered the COMMIT: forwarding it
+    // does not mean the commit is applied yet (#1442).
+    await blackhole.commitReplied
     const committed = await observer.query(
       `SELECT i.status AS reset_status,
               sibling.status AS sibling_status,
@@ -138,11 +140,6 @@ realPg('R2-H2 lost password-reset COMMIT acknowledgement on PostgreSQL 16', () =
       owners: 0,
     })
     expect(await bcrypt.compare(newPassword, committed.rows[0].password_hash as string)).toBe(true)
-
-    const replyDeadline = Date.now() + 2_000
-    while (blackhole.discardedReplyBytes === 0 && Date.now() < replyDeadline) {
-      await new Promise(resolve => setTimeout(resolve, 10))
-    }
     expect(blackhole.discardedReplyBytes).toBeGreaterThan(0)
     blackhole.failClientAfterCommitForwarded()
 
