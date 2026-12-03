@@ -157,6 +157,19 @@ publishes `null` and logs one warning at startup. With `null` the Desktop App
 keeps resolving Profile UI on its
 own.
 
+The server accepts any `http(s)` origin, but the Desktop App keeps only the
+ones it can safely put in a shared link, and treats any other value as `null`
+(it drops the origin it had stored, and nothing is logged on the server):
+
+- When it reaches external-rest-api on a loopback address (a port-forward),
+  it keeps only a loopback origin: `localhost`, `127.0.0.1` or `[::1]`.
+- Otherwise it keeps only an `https` origin whose host is not local to the
+  machine that opens the link: not `localhost` or `*.localhost`, not
+  `127.0.0.0/8` or `0.0.0.0/8` (also IPv4-mapped), not `[::1]` or `[::]`, and
+  not a hosts-file loopback alias such as `localhost.localdomain`.
+
+In production, set it to the public `https` origin of Profile UI.
+
 `RPC_PROXY_MCP_SERVER_NAMESPACE` (base Deployment `env`, default `mcp-server`
 when unset) names the namespace of the MCP servers for rpc-proxy. If you move the
 MCP servers, set it to the same value as control-api's
