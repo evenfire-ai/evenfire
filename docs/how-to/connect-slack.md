@@ -557,9 +557,11 @@ A `{"success":true}` moves the task to `completed` and drains the queue.
 ## Upgrade order
 
 A release that changes the Slack path is deployed in this order: control-api,
-then `workflow-approval-request-reader`, then `channel-reader`. control-api
-goes first because it answers a reader that does not ask for the bot identity
-as before, without reading it.
+then `workflow-approval-request-reader`, then `channel-reader`, then
+control-ui. control-api goes first because it answers a reader that does not
+ask for the bot identity as before, without reading it. control-ui goes after
+the reader because the Slack app manifest it generates subscribes to
+`app_home_opened`.
 
 Each wrong order leaves a window until the missing service is deployed:
 
@@ -575,6 +577,10 @@ Each wrong order leaves a window until the missing service is deployed:
   when it mentions the bot, and the commands `channel-reader` recognises get
   the mention notice (see [Typed approval commands](#typed-approval-commands)).
   Typed commands in a 1:1 DM and the Approve and Deny buttons keep working.
+- **New control-ui, old reader.** An app created from the new manifest sends
+  `app_home_opened`, and the old reader answers it with
+  `400 invalid_decision_payload`, which Slack retries, until the reader is
+  updated.
 
 ## Troubleshooting
 
