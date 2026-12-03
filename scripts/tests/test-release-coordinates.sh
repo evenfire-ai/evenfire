@@ -1151,6 +1151,68 @@ assert_a_half_cut_release_names_every_file_the_writer_touched() {
   rm -rf "$d"
 }
 
+# The same recovery command when the cut also bumped counters: the counter files are written before
+# the coordinates, so the command names them too, and following it leaves the tree as committed.
+assert_a_half_cut_release_names_the_bumped_counter_files() {
+  local d out checkout_cmd changed problems=""
+  d="$(mktemp -d)"
+  make_changed_fixture "$d"
+  chmod -w "$d/external-rest-api/src/releaseManifest.ts"
+  out="$( cd "$d" && node scripts/release/prepare-release.mjs --version 0.6.0 --release-id t 2>&1 )"
+  chmod +w "$d/external-rest-api/src/releaseManifest.ts"
+  grep -q 'bumped external-rest-api 0.1.60 -> 0.1.61' <<< "$out" \
+    || problems+="the counter was not bumped before the failure, so this case proves nothing: ${out}; "
+  checkout_cmd="$(grep -o 'git checkout -- [^`]*' <<< "$out")"
+  grep -q -- 'external-rest-api/package.json' <<< "$checkout_cmd" \
+    || problems+="the discard command omits the bumped external-rest-api/package.json: ${out}; "
+  if [ -n "$checkout_cmd" ]; then
+    # shellcheck disable=SC2086 # One word per path.
+    ( cd "$d" && $checkout_cmd )
+    changed="$(git -C "$d" diff --name-only HEAD)"
+    [ -z "$changed" ] || problems+="following the discard command left ${changed//$'\n'/ }; "
+  else
+    problems+="no 'git checkout --' recovery command in the output: ${out}; "
+  fi
+  if [ -z "$problems" ]; then
+    pass "a half-cut release's discard command names the bumped counter files and undoes the cut"
+  else
+    fail "$problems"
+  fi
+  rm -rf "$d"
+}
+
+# --since reaches the bump: a base newer than the release tag leaves out a service that changed
+# only before it, which a bump from the tag would raise.
+assert_since_reaches_the_counter_bump() {
+  local d out rc base ev rv problems=""
+  d="$(mktemp -d)"
+  make_fixture "$d" 0.5.0 0.1.60 0.1.51 0.5.0 0.1.252 0.1.60 0.1.51
+  cp -R "$REPO_ROOT/scripts" "$d/scripts"
+  mkdir -p "$d/rpc-proxy/src"
+  echo 'export const changed = true' > "$d/rpc-proxy/src/changed.ts"
+  ( cd "$d" && git add rpc-proxy/src/changed.ts \
+      && git -c user.email=t@t -c user.name=t commit -qm "change rpc-proxy" )
+  base="$(git -C "$d" rev-parse HEAD)"
+  echo 'export const changed = true' > "$d/external-rest-api/src/changed.ts"
+  ( cd "$d" && git add external-rest-api/src/changed.ts \
+      && git -c user.email=t@t -c user.name=t commit -qm "change external-rest-api" )
+  out="$( cd "$d" && node scripts/release/prepare-release.mjs \
+        --version 0.6.0 --release-id t --since "$base" 2>&1 )"; rc=$?
+  ev="$(node -e 'console.log(require(process.argv[1]).version)' "$d/external-rest-api/package.json")"
+  rv="$(node -e 'console.log(require(process.argv[1]).version)' "$d/rpc-proxy/package.json")"
+  [ "$rc" -eq 0 ] || problems+="the cut failed: ${out}; "
+  [ "$ev" = "0.1.61" ] || problems+="external-rest-api, changed since the base, is ${ev}, expected 0.1.61; "
+  [ "$rv" = "0.1.51" ] || problems+="rpc-proxy, changed only before the base, is ${rv}, expected 0.1.51; "
+  grep -qF -- "service counters: changes since ${base} (${base})" <<< "$out" \
+    || problems+="the printed base is not --since: ${out}; "
+  if [ -z "$problems" ]; then
+    pass "--since is the base of the counter bump"
+  else
+    fail "$problems"
+  fi
+  rm -rf "$d"
+}
+
 # The list is derived from the coordinate table, so a future coordinate that
 # owns a write but forgets to declare its path must fail the cut LOUDLY rather
 # than reintroduce a silently short recovery list.
@@ -1229,6 +1291,8 @@ assert_prepare_release_fails_loudly_when_no_row_can_be_written
 assert_a_failed_coordinate_write_names_what_was_written
 assert_a_component_with_no_rows_is_rejected
 assert_a_half_cut_release_names_every_file_the_writer_touched
+assert_a_half_cut_release_names_the_bumped_counter_files
+assert_since_reaches_the_counter_bump
 assert_a_write_coordinate_without_a_path_stops_the_cut_before_any_write
 assert_every_coordinate_has_a_case
 assert_every_defined_case_is_invoked
