@@ -20,6 +20,11 @@ const CASES: ApprovalCommandCase[] = approvalCommandCases
 const MENTION_NOTICE =
   'Approval commands must mention this bot. Send it again starting with a mention of me, for example: @bot /approve'
 
+// The reply of the tool approval handler when no tool approval is pending
+// (`handleApprovalCommand` in `../main.ts`).
+const NO_PENDING =
+  'No pending approval found. Send a message first that triggers a tool requiring approval.'
+
 const completedResponse: MessageResponse = {
   success: true,
   status: 'completed',
@@ -110,6 +115,8 @@ function slackHandoff(
 describe('channel-reader approval command set', () => {
   it('a mentioned Slack hand-off reaches an approval handler exactly when the shared case list says it is a command', async () => {
     let casesRun = 0
+    let toolHandlerCases = 0
+    let workflowHandlerCases = 0
     for (const [index, { text, isCommand }] of CASES.entries()) {
       const { reader, rpc, sent, handleApprovalCommand, handleDecisionCommand } =
         instrumentedReader()
@@ -122,10 +129,22 @@ describe('channel-reader approval command set', () => {
       expect(handlerCalls, text).toBe(isCommand ? 1 : 0)
       expect(vi.mocked(rpc.sendMessage).mock.calls.length, text).toBe(isCommand ? 0 : 1)
       expect(sent, text).not.toContain(MENTION_NOTICE)
+      // Outcomes, not only entries: the tool handler ran to its no-pending
+      // reply, and the workflow handler asked mcp-host for the pending approval.
+      expect(sent.includes(NO_PENDING), text).toBe(handleApprovalCommand.mock.calls.length === 1)
+      expect(vi.mocked(rpc.resolveWorkflowApproval).mock.calls.length, text).toBe(
+        handleDecisionCommand.mock.calls.length
+      )
+      toolHandlerCases += handleApprovalCommand.mock.calls.length
+      workflowHandlerCases += handleDecisionCommand.mock.calls.length
       casesRun += 1
     }
     expect(casesRun).toBe(CASES.length)
     expect(casesRun).toBeGreaterThan(0)
+    // Witness: each handler branch was taken by at least one case, so the two
+    // outcome assertions above were not all satisfied by absent calls.
+    expect(toolHandlerCases).toBeGreaterThan(0)
+    expect(workflowHandlerCases).toBeGreaterThan(0)
   })
 
   it('an unmentioned Slack hand-off gets the notice exactly when the shared case list says it is a command', async () => {
