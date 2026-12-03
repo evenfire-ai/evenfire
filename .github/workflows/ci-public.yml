@@ -1504,9 +1504,18 @@ jobs:
   # `bash -n` is a parse-only check; catches dangling braces / bad substitutions
   # that would break `make minikube-*` at runtime. The named script tests assert
   # generated-manifest and gate-orchestration contracts.
-  shell-syntax:
-    name: Shell script syntax (bash -n)
+  #
+  # The steps run in three jobs, split by measured step time: part 3 holds the
+  # Minikube T0/T1/T2 contract alone (about 6 minutes), parts 1 and 2 the other
+  # steps in their original order (about 4 minutes each). Each part repeats the
+  # full-history checkout and setup-node. `shell-syntax-gate` alone carries the
+  # check name `Shell script syntax (bash -n)`. It runs with `if: always()`,
+  # because GitHub counts a skipped required check as passing, and fails unless
+  # every part succeeded. A new part must be added to the gate's `needs`.
+  shell-syntax-part-1:
+    name: Shell script syntax (part 1/3)
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -1697,6 +1706,19 @@ jobs:
       - name: Test the ghcr render guard
         run: bash scripts/tests/test-ghcr-render-guard.sh
 
+  shell-syntax-part-2:
+    name: Shell script syntax (part 2/3)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version-file: .nvmrc
+
       - name: Test Docker local-package COPY and materialization contract
         run: bash scripts/tests/test-dockerfile-local-packages.sh
 
@@ -1736,11 +1758,6 @@ jobs:
             scripts/tests/test-measurement-base.cjs
           bash scripts/tests/test-repo-intake-packet.sh
           make test-service-matrix
-
-      - name: Test local Minikube T0/T1/T2 contract
-        # Includes test-minikube-docker-cli-env.sh: the real image-manifest
-        # writer's hermetic sequential-build and derived-base provenance checks.
-        run: bash scripts/tests/test-minikube-t2-contract.sh
 
       - name: Test local Minikube T2 setup handoff
         run: bash scripts/tests/test-minikube-t2-setup-handoff.sh
@@ -1817,6 +1834,40 @@ jobs:
 
       - name: Test release image promotion
         run: bash scripts/tests/test-promote-release-images.sh
+
+  shell-syntax-part-3:
+    name: Shell script syntax (part 3/3)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version-file: .nvmrc
+
+      - name: Test local Minikube T0/T1/T2 contract
+        # Includes test-minikube-docker-cli-env.sh: the real image-manifest
+        # writer's hermetic sequential-build and derived-base provenance checks.
+        run: bash scripts/tests/test-minikube-t2-contract.sh
+
+  shell-syntax-gate:
+    name: Shell script syntax (bash -n)
+    needs: [shell-syntax-part-1, shell-syntax-part-2, shell-syntax-part-3]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version-file: .nvmrc
+      - name: Every part succeeded
+        env:
+          NEEDS_JSON: ${{ toJSON(needs) }}
+        run: node scripts/ci/verify-vitest-shards.mjs needs "$NEEDS_JSON"
 
   # ─── Platform NGINX image guard (CVE baseline) ────────────────────────────
   nginx-image-guard:
