@@ -4,10 +4,14 @@
 // duplicating its renderer.
 //
 //   node scripts/release/prepare-release.mjs --version 0.6.0 --release-id <id> \
-//        [--minimum-desktop-version 0.6.0] [--since <ref>]
+//        [--minimum-desktop-version 0.6.0] [--service-counters | --no-service-counters] \
+//        [--since <ref>]
 //
 // Before any coordinate is written it raises, once, the counter of every service whose code
-// changed since <ref> (default: the highest v* tag), through bumpServiceCounters.
+// changed since <ref> (default: the highest v* tag), through bumpServiceCounters. A release
+// X.Y.0 does so unless --no-service-counters is given. A patch release X.Y.Z, Z > 0, must name its
+// lane: one cut from main (the hotfix lane) passes --no-service-counters and ships the counters it
+// finds; one prepared on dev passes --service-counters.
 import { execFileSync, execFileSync as run } from 'node:child_process'
 import process from 'node:process'
 import { bumpServiceCounters, latestReleaseTag } from './bump-service-counters.mjs'
@@ -41,7 +45,7 @@ function committedDesktopVersion() {
 
 const USAGE =
   'usage: node scripts/release/prepare-release.mjs --version X.Y.Z --release-id <id> ' +
-  '[--minimum-desktop-version X.Y.Z] [--since <ref>]'
+  '[--minimum-desktop-version X.Y.Z] [--service-counters | --no-service-counters] [--since <ref>]'
 
 function die(message) {
   console.error(message)
@@ -63,9 +67,29 @@ const version = argValue('--version')
 const releaseId = argValue('--release-id')
 const minimumDesktopVersion = optionalValue('--minimum-desktop-version')
 const since = optionalValue('--since')
+const withCounters = process.argv.includes('--service-counters')
+const withoutCounters = process.argv.includes('--no-service-counters')
+
+if (withCounters && withoutCounters) {
+  die(`--service-counters and --no-service-counters cannot both be given\n${USAGE}`)
+}
+if (withoutCounters && since) {
+  die(`--since names the base of the counter bump, which --no-service-counters skips\n${USAGE}`)
+}
 
 if (!SEMVER_RE.test(version)) {
   die(`--version must be MAJOR.MINOR.PATCH, got: ${version || '(missing)'}`)
+}
+
+// The version alone does not say where a patch release is cut: v0.8.1 was prepared on dev, v0.12.1
+// on main. A patch release cut from main must not bump counters, because the hotfix lane ships
+// main's tree under the counters it finds, so the operator says which lane this is.
+if (Number(version.split('.')[2]) > 0 && !withCounters && !withoutCounters) {
+  die(
+    `--version ${version} is a patch release; say whether it bumps service counters:\n` +
+      `  a patch release cut from main (the hotfix lane) passes --no-service-counters;\n` +
+      `  a patch release prepared on dev passes --service-counters.`
+  )
 }
 
 // releaseId is required, never defaulted. update-desktop-release-manifest.mjs
@@ -95,23 +119,29 @@ if (compareVersions(version, current) <= 0) {
   die(`--version ${version} is not greater than the current desktop version ${current}`)
 }
 
-// Service counters are raised here, at the release, and never on a branch. This runs before any
-// coordinate is written so a refusal (uncommitted counter files, no release tag) leaves the tree
-// untouched. It does not refuse an edited release manifest, as bump-service-counters.mjs's CLI
-// does: the manifest call below takes the releaseId from --release-id, not from the file, and
-// re-running a cut that is not committed yet finds the manifest already rewritten, with the new
-// desktopVersion, which that guard would refuse. That call picks the bumped
-// counters up from package.json. A failure inside it still reports whatever this wrote, in
-// bumpedPaths.
+// Service counters are raised here, at the release, and never on a branch; a release given
+// --no-service-counters raises none. This runs before any coordinate is written so a refusal
+// (uncommitted counter files, no release tag) leaves the tree untouched. It does not refuse an
+// edited release manifest, as bump-service-counters.mjs's CLI does: the manifest call below takes
+// the releaseId from --release-id, not from the file, and re-running a cut that is not committed
+// yet finds the manifest already rewritten, with the new desktopVersion, which that guard would
+// refuse. That call picks the bumped counters up from package.json. A failure inside it still
+// reports whatever this wrote, in bumpedPaths.
 let bumpedPaths = []
-try {
-  const result = bumpServiceCounters({ cwd: ROOT, since: since || latestReleaseTag(ROOT) })
-  bumpedPaths = result.files
-  for (const { root, from, to } of result.bumped) {
-    console.log(`bumped ${root} ${from} -> ${to}`)
+if (withoutCounters) {
+  console.log(
+    'service counters not bumped: --no-service-counters was given, so this release keeps the counters committed here'
+  )
+} else {
+  try {
+    const result = bumpServiceCounters({ cwd: ROOT, since: since || latestReleaseTag(ROOT) })
+    bumpedPaths = result.files
+    for (const { root, from, to } of result.bumped) {
+      console.log(`bumped ${root} ${from} -> ${to}`)
+    }
+  } catch (error) {
+    die(error.message)
   }
-} catch (error) {
-  die(error.message)
 }
 
 // Resolved BEFORE the first write, so a coordinate table that cannot describe
@@ -154,7 +184,8 @@ try {
   // the pin bumped -- still half-cut, by the command offered to un-cut it.
   die(
     `The release cut wrote ${writtenPaths.join(', ')} ` +
-      `(the desktop coordinates at ${version}, the counter files at their bumped versions), ` +
+      `(the desktop coordinates at ${version}` +
+      `${bumpedPaths.length ? ', the counter files at their bumped versions' : ''}), ` +
       `then the manifest update failed (${error.message}).\n` +
       `The tree is half-cut. Either re-run this same command once the cause is fixed ` +
       `(it compares against the last committed version, so re-running is safe), ` +

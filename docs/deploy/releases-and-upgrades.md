@@ -16,7 +16,8 @@ evenfire uses three version numbers, in two kinds: the release (which the Deskto
 So `v0.10.0` is a release, and `external-rest-api` `0.1.100` is only that
 service's counter, raised in a release that changed the service. A counter
 can repeat across releases: a release that leaves the service's code alone does
-not raise it, and a patch release cut from `main` raises none. Do not compare
+not raise it, and a patch release cut from `main` (prepared with
+`--no-service-counters`) raises none. Do not compare
 service counters across services, and do not use them to pick a release. A
 build is identified by the release ID and by the `<counter>+<sha7>` version
 below, not by the counter alone.
@@ -33,6 +34,19 @@ so one change carries the counters and the Desktop version. The roots are the
 `packageRoots` in `scripts/prettier/paths.mjs`, and a change counts only for its
 innermost root. `packages/jwt-key-policy/` counts for the roots that declare it
 as a `file:` dependency. Rerunning it for the same release bumps nothing more.
+
+A release `X.Y.0` runs this step unless you pass `--no-service-counters`. The
+version alone does not say where a patch release (`X.Y.Z`, Z > 0) is cut, so
+`prepare-release.mjs` refuses one until you name its lane:
+
+- A patch release cut from `main` (the hotfix lane) passes
+  `--no-service-counters`. It ships `main`'s tree under the counters it finds,
+  and the script prints that it bumped none.
+- A patch release prepared on `dev` passes `--service-counters` and bumps like
+  an `X.Y.0` release.
+
+`--since` names the base of the bump, so it cannot be combined with
+`--no-service-counters`.
 
 The previous release is the highest `v*` tag by version. The script warns if
 that tag is not merged into `HEAD` and stops with `no v* release tag found; pass
@@ -141,11 +155,13 @@ prepare-release.mjs ──► release-prep commit ──► tag vX.Y.Z
 
    ```bash
    node scripts/release/prepare-release.mjs --version X.Y.Z --release-id vX.Y.Z \
-     [--minimum-desktop-version A.B.C] [--since <ref>]
+     [--minimum-desktop-version A.B.C] \
+     [--service-counters | --no-service-counters] [--since <ref>]
    ```
 
    It refuses a version that is not greater than the last committed Desktop App
-   version. First it raises the service counters (see
+   version, and a patch version that names no lane. First, unless you pass
+   `--no-service-counters`, it raises the service counters (see
    [How service counters are bumped](#how-service-counters-are-bumped)) for every
    service that changed since the highest `v*` tag; it stops if there is no such
    tag, unless you pass `--since <ref>`. Then it writes every release coordinate (listed in
@@ -157,7 +173,7 @@ prepare-release.mjs ──► release-prep commit ──► tag vX.Y.Z
    | `releaseManifest.desktopVersion`                             | Equals `X.Y.Z`                                                                     |
    | `releaseManifest.releaseId`                                  | Set explicitly (never `local`)                                                     |
    | `releaseManifest.minimumDesktopVersion`                      | A floor, at most `X.Y.Z`. Changes only when `--minimum-desktop-version` is passed. |
-   | `releaseManifest.externalRestApiVersion` / `rpcProxyVersion` | Equal their own `package.json` counters, as raised by this release                 |
+   | `releaseManifest.externalRestApiVersion` / `rpcProxyVersion` | Equal their own `package.json` counters, as this release leaves them               |
    | `newTag` of every row in `deploy/components/ghcr-images`     | Equals `vX.Y.Z`                                                                    |
 
    `node scripts/release/validate-release-tag.mjs --version X.Y.Z` checks that
@@ -728,6 +744,9 @@ release's own version:
 node scripts/release/prepare-release.mjs --version X.Y.Z --release-id vX.Y.Z \
   --minimum-desktop-version X.Y.Z
 ```
+
+For a patch release, also pass `--service-counters` or `--no-service-counters`
+(see [How service counters are bumped](#how-service-counters-are-bumped)).
 
 You cannot raise the floor ahead of the release in a feature branch. The script
 refuses a floor above `--version`, and it refuses a `--version` that is not

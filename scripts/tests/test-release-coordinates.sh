@@ -340,6 +340,118 @@ assert_prepare_release_bumps_changed_service_counters() {
   rm -rf "$d"
 }
 
+# A fixture whose external-rest-api changed after the tag, with the scripts copied in, so a cut
+# that bumps counters raises external-rest-api from 0.1.60 to 0.1.61 and one that does not leaves
+# it. Usage: make_changed_fixture <dir>
+make_changed_fixture() {
+  make_fixture "$1" 0.5.0 0.1.60 0.1.51 0.5.0 0.1.252 0.1.60 0.1.51
+  cp -R "$REPO_ROOT/scripts" "$1/scripts"
+  echo 'export const changed = true' > "$1/external-rest-api/src/changed.ts"
+  ( cd "$1" && git add external-rest-api/src/changed.ts \
+      && git -c user.email=t@t -c user.name=t commit -qm "change external-rest-api" )
+}
+
+# The version alone does not say where a patch release is cut (v0.8.1 was prepared on dev, v0.12.1
+# on main), and one cut from main must not bump counters. So a patch release that names no lane
+# stops before any write, and says what each lane passes.
+assert_a_patch_release_must_name_its_lane() {
+  local d out rc changed problems=""
+  d="$(mktemp -d)"
+  make_changed_fixture "$d"
+  out="$( cd "$d" && node scripts/release/prepare-release.mjs --version 0.5.1 --release-id t 2>&1 )"; rc=$?
+  changed="$(git -C "$d" diff --name-only HEAD)"
+  [ "$rc" -ne 0 ] || problems+="a patch release with no lane flag was cut; "
+  grep -q -- 'cut from main (the hotfix lane) passes --no-service-counters' <<< "$out" \
+    || problems+="the refusal does not name the hotfix lane's flag: ${out}; "
+  grep -q -- 'prepared on dev passes --service-counters' <<< "$out" \
+    || problems+="the refusal does not name the dev lane's flag: ${out}; "
+  [ -z "$changed" ] || problems+="the refusal wrote ${changed//$'\n'/ }; "
+  if [ -z "$problems" ]; then
+    pass "a patch release that names no lane stops before any write, naming both flags"
+  else
+    fail "$problems"
+  fi
+  rm -rf "$d"
+}
+
+# --no-service-counters cuts the release and bumps no counter: the coordinates move, a changed
+# service keeps its counter and so does the manifest, and the skip is said. A patch release cut
+# from main passes it; an X.Y.0 release may too.
+assert_no_service_counters_writes_the_coordinates_and_no_counter() {
+  local version d out rc pv pin mdv ev mev problems=""
+  for version in 0.5.1 0.6.0; do
+    d="$(mktemp -d)"
+    make_changed_fixture "$d"
+    out="$( cd "$d" && node scripts/release/prepare-release.mjs \
+          --version "$version" --release-id t --no-service-counters 2>&1 )"; rc=$?
+    pv="$(node -e 'console.log(require(process.argv[1]).version)' "$d/desktop-app/package.json")"
+    pin="$(component_tags "$d")"
+    mdv="$(manifest_field "$d" desktopVersion)"
+    ev="$(node -e 'console.log(require(process.argv[1]).version)' "$d/external-rest-api/package.json")"
+    mev="$(manifest_field "$d" externalRestApiVersion)"
+    [ "$rc" -eq 0 ] || problems+="${version}: the cut failed: ${out}; "
+    [ "$pv" = "$version" ] && [ "$pin" = "v${version} " ] && [ "$mdv" = "$version" ] \
+      || problems+="${version}: coordinates not written: package ${pv}, pin '${pin}', manifest ${mdv}; "
+    [ "$ev" = "0.1.60" ] && [ "$mev" = "0.1.60" ] \
+      || problems+="${version}: a counter moved: package ${ev}, manifest ${mev}; "
+    grep -q -- 'service counters not bumped: --no-service-counters was given' <<< "$out" \
+      || problems+="${version}: the skip is not said: ${out}; "
+    rm -rf "$d"
+  done
+  if [ -z "$problems" ]; then
+    pass "--no-service-counters writes the coordinates, leaves every counter, and says so"
+  else
+    fail "$problems"
+  fi
+}
+
+# A patch release prepared on dev passes --service-counters and bumps like an X.Y.0 release.
+assert_service_counters_bumps_a_patch_release() {
+  local d out rc pv ev mev problems=""
+  d="$(mktemp -d)"
+  make_changed_fixture "$d"
+  out="$( cd "$d" && node scripts/release/prepare-release.mjs \
+        --version 0.5.1 --release-id t --service-counters 2>&1 )"; rc=$?
+  pv="$(node -e 'console.log(require(process.argv[1]).version)' "$d/desktop-app/package.json")"
+  ev="$(node -e 'console.log(require(process.argv[1]).version)' "$d/external-rest-api/package.json")"
+  mev="$(manifest_field "$d" externalRestApiVersion)"
+  [ "$rc" -eq 0 ] || problems+="the cut failed: ${out}; "
+  [ "$pv" = "0.5.1" ] || problems+="desktop-app is ${pv}, expected 0.5.1; "
+  [ "$ev" = "0.1.61" ] && [ "$mev" = "0.1.61" ] \
+    || problems+="external-rest-api not bumped: package ${ev}, manifest ${mev}; "
+  grep -q 'bumped external-rest-api 0.1.60 -> 0.1.61' <<< "$out" || problems+="the bump is not reported: ${out}; "
+  if [ -z "$problems" ]; then
+    pass "--service-counters bumps a patch release's changed counters"
+  else
+    fail "$problems"
+  fi
+  rm -rf "$d"
+}
+
+# The lane flags are exclusive, and --since names the base of a bump that --no-service-counters
+# skips. Either mistake stops before any write.
+assert_the_counter_lane_flags_are_checked() {
+  local d out rc changed problems="" args
+  for args in '--service-counters --no-service-counters' '--no-service-counters --since HEAD'; do
+    d="$(mktemp -d)"
+    make_changed_fixture "$d"
+    # shellcheck disable=SC2086 # One word per flag.
+    out="$( cd "$d" && node scripts/release/prepare-release.mjs \
+          --version 0.6.0 --release-id t $args 2>&1 )"; rc=$?
+    changed="$(git -C "$d" diff --name-only HEAD)"
+    [ "$rc" -ne 0 ] || problems+="'${args}' was accepted; "
+    grep -q -- 'usage: node scripts/release/prepare-release.mjs' <<< "$out" \
+      || problems+="'${args}' gives no usage line: ${out}; "
+    [ -z "$changed" ] || problems+="'${args}' wrote ${changed//$'\n'/ }; "
+    rm -rf "$d"
+  done
+  if [ -z "$problems" ]; then
+    pass "both lane flags, or --since with --no-service-counters, stop before any write"
+  else
+    fail "$problems"
+  fi
+}
+
 # An optional flag given last has no value. Read as "not given", --since would fall back to the
 # default release tag and --minimum-desktop-version to the manifest's floor, and the cut would go
 # on with a base or a floor the operator did not ask for. It stops instead, before any write.
@@ -1008,6 +1120,10 @@ assert_ordering_check_fails_against_unpatched_script
 assert_prepare_release_writes_every_coordinate
 assert_prepare_release_bumps_changed_service_counters
 assert_a_flag_without_a_value_stops_the_cut
+assert_a_patch_release_must_name_its_lane
+assert_no_service_counters_writes_the_coordinates_and_no_counter
+assert_service_counters_bumps_a_patch_release
+assert_the_counter_lane_flags_are_checked
 assert_prepare_release_leaves_a_same_string_dependency_alone
 assert_prepare_release_rejects_a_non_greater_version
 assert_prepare_release_rejects_a_bad_version_shape
