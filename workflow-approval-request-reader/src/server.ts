@@ -283,12 +283,12 @@ function teamsActionValue(payload: unknown): string {
   return asString(nestedValue.action) || asString(teams.text) || asString(body.text)
 }
 
+/**
+ * A run-id download click (`workflow_result_run:<uuid>`). Teams sends it as a
+ * `messageBack` activity without a mention, so it passes a mention-only channel's filter.
+ */
 function teamsIsWorkflowResultAction(payload: unknown): boolean {
-  const value = teamsActionValue(payload)
-  return (
-    /^workflow_result_run:[0-9a-f-]{36}$/i.test(value) ||
-    /^workflow_result:[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$/i.test(value)
-  )
+  return /^workflow_result_run:[0-9a-f-]{36}$/i.test(teamsActionValue(payload))
 }
 
 export function teamsIsToolApprovalAction(payload: unknown): boolean {
@@ -487,7 +487,10 @@ type SlackDeliverySite = 'message' | 'enrollment' | 'click'
  *   channel-reader holds the in-flight mark and decides;
  * - any other delivery that meets a live entry is ignored: a twin envelope (another
  *   `event_id`), a delivery with no `event_id`, a first delivery again, and every
- *   enrollment or click, whose channel-reader paths have no mark of their own.
+ *   enrollment or click. An enrollment event with a provider event id also has a
+ *   channel-reader mark, keyed by the receiving channel and that id, so while
+ *   channel-reader runs it starts no second confirm for that event; the reader still
+ *   does not forward its retries.
  */
 function decideSlackDelivery(
   key: string,

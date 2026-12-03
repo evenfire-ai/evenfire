@@ -86,9 +86,10 @@ budget minus 1 s (`SLACK_HANDOFF_RESERVE_MS`); the hand-off uses what is left.
 A retryable failure (channel-reader unreachable, transient, still processing
 the same event, or the budget spent) answers `503 channel_reader_retry` and
 clears the event's dedupe entry, so Slack delivers the event again; any other
-end answers `200`. A message delivery carries Slack's `X-Slack-Retry-Num`
-header to channel-reader as `slackRetryNum` (0 when absent); a header that is
-not a non-negative integer is refused with `400 invalid_slack_retry_num`.
+end answers `200`. The reader sends Slack's `X-Slack-Retry-Num` header in each
+message hand-off (not an enrollment's or a click's) as `slackRetryNum` (0 when
+absent); on any Slack request, a header that is not a non-negative integer is
+refused with `400 invalid_slack_retry_num`.
 
 ## Configuration
 
@@ -162,3 +163,15 @@ Manifests live in `../deploy/base/channels/workflow-approval-request-reader/`
 `../deploy/base/channels/networkpolicies/`. Secrets (Telegram webhook secret,
 control-api token, channel-reader handoff token) come from the
 `workflow-approval-request-reader-credentials` Secret.
+
+Deploy channel-reader to every Host first, then this reader. channel-reader
+runs as the per-Host `channel-reader-<host>` Deployments that
+host-context-controller creates from its `CONTEXT_MAPPER_CHANNEL_READER_IMAGE`
+image. A channel-reader from before the Slack hand-off answers confirms an
+enrollment before it answers the hand-off and delivers a workflow result
+inline, while this reader waits for that answer within the 2.5 s Slack budget:
+nearly every enrollment and result download click would end in
+`503 channel_reader_retry`. Slack retries the enrollment event; it never retries
+a click, so that click fails. The other order is safe: a reader
+from before that change does not wait for channel-reader's answer, so the new
+answers are only logged.

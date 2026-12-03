@@ -209,6 +209,8 @@ Production mode inside a container needs Kubernetes credentials: as a pod it pic
 
 There is no standalone channel-reader Deployment to apply. The legacy static Deployment was retired in favor of **per-Host `channel-reader-<host>` Deployments created by host-context-controller** (HCC) from the `Host` CR. The only static pieces are the `clerum-channel-reader` ServiceAccount and the `clerum-channel-reader-config` ConfigMap, which the per-Host pods reference — both live in `deploy/base/channels/` in the `channels` namespace and ship with the platform deploy.
 
+**Deploy order with workflow-approval-request-reader:** roll out channel-reader (the HCC image, `CONTEXT_MAPPER_CHANNEL_READER_IMAGE`) to every Host first, then the reader. A channel-reader from before the Slack hand-off answers confirms an enrollment before it answers the hand-off and delivers a workflow result inline, while the new reader waits for that answer within its 2.5 s Slack budget, so nearly every enrollment and result download click would end in a reader `503`. Slack retries the enrollment event; it never retries a click, so that click fails. The other order is safe: a reader from before that change does not wait for channel-reader's answer, so the new answers are only logged.
+
 1. **Install CRDs** (if not already), from the repo root:
 
 ```bash
