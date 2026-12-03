@@ -7,7 +7,7 @@ import {
   requireInternalService,
   requireInternalToken,
 } from '../../middleware/internalServiceAuth.js'
-import { slackAuthTest } from '../../services/slackSharedWorkspaceCheck.js'
+import { slackAuthTest } from '../../services/slackAuthTest.js'
 import { tryDecodeSlackTargetId } from '../../utils/slackTargetId.js'
 import { tryDecodeTeamsTargetId } from '../../utils/teamsTargetId.js'
 
