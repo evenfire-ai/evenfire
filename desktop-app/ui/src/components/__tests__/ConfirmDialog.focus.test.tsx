@@ -99,7 +99,13 @@ it('restores focus within the surviving region when deletion removes the opener'
   fireEvent.click(screen.getByRole('button', { name: 'Delete item' }))
   fireEvent.click(screen.getByRole('button', { name: 'Confirm' }))
   await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
-  expect(document.activeElement).toBe(
-    screen.getByRole('button', { name: 'Surviving conversation' })
+  // Focus returns in the dialog's effect cleanup. Here the close runs inside
+  // the Confirm click, before onConfirm's first await, so it is in place
+  // already; an await added before the close would defer it as in the test
+  // above.
+  await waitFor(() =>
+    expect(document.activeElement).toBe(
+      screen.getByRole('button', { name: 'Surviving conversation' })
+    )
   )
 })
