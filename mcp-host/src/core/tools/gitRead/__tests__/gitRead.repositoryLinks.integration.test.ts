@@ -349,8 +349,9 @@ describe('git_read repository links (P2–P4)', () => {
     expect(linked).toBe(true)
     expect(await verdict(cloned)).toBe('ok')
 
-    // A repacked source: the clone hard-links its packs, their reverse
-    // indexes, the multi-pack index and its bitmap, and the commit-graph.
+    // A repacked source: the clone hard-links its packs, the multi-pack index
+    // and its bitmap, and the commit-graph (and, from git 2.41, the packs'
+    // reverse indexes, which git 2.39 does not write).
     gitw(repo, 'repack', '-q', '-a', '-d', '--write-midx', '-b')
     gitw(repo, 'commit-graph', 'write', '--reachable')
     const repacked = path.join(fx.root, `clone-p${counter}`)
@@ -369,7 +370,6 @@ describe('git_read repository links (P2–P4)', () => {
         'pack/multi-pack-index-<hash>.bitmap',
         'pack/pack-<hash>.idx',
         'pack/pack-<hash>.pack',
-        'pack/pack-<hash>.rev',
       ])
     )
     expect(await verdict(repacked)).toBe('ok')
