@@ -25,7 +25,8 @@ data:
   CLERUM_NAMESPACE: ""
   CLERUM_POLL_INTERVAL_SECONDS: "2"
   # Silence cap for a Slack, Teams, or Telegram progress run. Resets while
-  # the host still reports the task pending or waiting for approval.
+  # the host still reports the task pending. It is not armed while an approval
+  # prompt waits; the approval's own expiry ends that wait.
   CLERUM_CHANNEL_RUN_TIMEOUT_MS: "300000"
   # OPTIONAL. Base URL of the Profile UI. When set, the notice sent to an
   # unverified Slack sender ends with this link so they can find the account
