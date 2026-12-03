@@ -10,8 +10,10 @@ vi.hoisted(() => {
   process.env.CLERUM_HOST_REF = process.env.CLERUM_HOST_REF ?? 'test-host'
 })
 
-const MENTION_NOTICE =
-  'Approval commands must mention this bot. Send it again starting with a mention of me, for example: @bot /approve'
+/** The reply of the receiving bot to a group approval command that names no bot. */
+function telegramNotice(username: string): string {
+  return `In a group, approval commands must name this bot: add @${username} right after the command word, for example /approve@${username}, or use the buttons on the approval message.`
+}
 const NO_PENDING_REPLY =
   'No pending approval found. Send a message first that triggers a tool requiring approval.'
 const APPROVED_REPLY = 'Approved. Processing...'
@@ -43,10 +45,18 @@ const TAGS_FOR_A = ['telegram-a', 'telegram-a2'] as const
 type TagForA = (typeof TAGS_FOR_A)[number]
 const TAG_FOR_B = 'telegram-b'
 const PERSON_USER: TelegramUser = { id: 777001, is_bot: false, first_name: 'Someone' }
+/** A bot outside the platform that shares the group. */
+const THIRD_PARTY_BOT_USER: TelegramUser = {
+  id: 999,
+  is_bot: true,
+  first_name: 'Outside bot',
+  username: 'outside_bot',
+}
 
 /**
  * Fixed, labelled forms. The reference model classifies a copy by the form's
- * label and the reply target, never by calling the production recognisers.
+ * label alone, never by calling the production recognisers; the reply target
+ * is generated input that must not change the outcome.
  * `kind` is what the text is when it addresses its receiver; `suffix` and
  * `leadingMention` name the bot the text itself addresses.
  */
@@ -81,7 +91,7 @@ const FORMS = {
 type FormLabel = keyof typeof FORMS
 const FORM_LABELS = Object.keys(FORMS) as FormLabel[]
 
-const REPLY_TARGETS = ['none', 'A', 'B', 'person'] as const
+const REPLY_TARGETS = ['none', 'A', 'B', 'person', 'thirdPartyBot'] as const
 type ReplyTarget = (typeof REPLY_TARGETS)[number]
 
 type Outcome = 'prime' | 'decide' | 'noPending' | 'notice' | 'dropped' | 'chat' | 'workflow'
@@ -101,6 +111,8 @@ type Model = {
   decided: string[]
   slackHandoffs: Array<{ key: string; label: 'tool' | 'workflow' }>
   expiriesThatClearedAnApproval: number
+  /** Notices expected for a command sent as a reply to a bot, by that bot's relation to the receiver. */
+  noticesForReplyTo: { thisBot: number; otherBot: number; outsideBot: number }
 }
 
 function copyKey(channelName: string, messageId: number | string): string {
@@ -183,31 +195,26 @@ function buildCopy(
 function replyTargetUser(replyTo: ReplyTarget): TelegramUser | null {
   if (replyTo === 'none') return null
   if (replyTo === 'person') return PERSON_USER
+  if (replyTo === 'thirdPartyBot') return THIRD_PARTY_BOT_USER
   return BOTS[replyTo].user
 }
 
-/** The bot a form with a reply target addresses, as seen by the receiving bot. */
-function addressee(
-  receiver: BotName,
-  label: FormLabel,
-  replyTo: ReplyTarget
-): 'this' | 'other' | 'none' {
+/** The bot a form's text names, as seen by the receiving bot. A reply names nobody. */
+function addressee(receiver: BotName, label: FormLabel): 'this' | 'other' | 'none' {
   const form = FORMS[label]
   if (form.suffix !== null) return form.suffix === receiver ? 'this' : 'other'
   if (form.leadingMention === receiver) return 'this'
-  if (replyTo === receiver) return 'this'
-  if (replyTo === 'A' || replyTo === 'B') return 'other'
   return 'none'
 }
 
 /** Reference model: the outcome of one copy, applied to the pending state in order. */
-function expectedOutcome(model: Model, receiver: BotName, label: FormLabel, replyTo: ReplyTarget) {
+function expectedOutcome(model: Model, receiver: BotName, label: FormLabel) {
   const form = FORMS[label]
   // A leading mention of another bot is not an approval command for this bot.
   if (form.kind === 'chat' || (form.leadingMention !== null && form.leadingMention !== receiver)) {
     return { outcome: 'chat' as const, requestId: null }
   }
-  const to = addressee(receiver, label, replyTo)
+  const to = addressee(receiver, label)
   if (to === 'other') return { outcome: 'dropped' as const, requestId: null }
   if (to === 'none') return { outcome: 'notice' as const, requestId: null }
   if (form.kind === 'workflow') return { outcome: 'workflow' as const, requestId: null }
@@ -411,8 +418,13 @@ class UpdateCommand implements fc.AsyncCommand<Model, Real> {
     for (const bot of this.receivers) {
       const tag = bot === 'A' ? this.tagForA : TAG_FOR_B
       const key = copyKey(tag, messageId)
-      const expected = expectedOutcome(model, bot, this.label, this.replyTo)
+      const expected = expectedOutcome(model, bot, this.label)
       model.copies.push({ key, bot, tag, ...expected })
+      if (expected.outcome === 'notice') {
+        if (this.replyTo === bot) model.noticesForReplyTo.thisBot += 1
+        else if (this.replyTo === 'A' || this.replyTo === 'B') model.noticesForReplyTo.otherBot += 1
+        else if (this.replyTo === 'thirdPartyBot') model.noticesForReplyTo.outsideBot += 1
+      }
       const message = buildCopy(
         bot,
         tag,
@@ -540,7 +552,8 @@ function violationsAtRest(model: Model, real: Real): string[] {
       authorize: countOf(real.authorizeKeys, copy.key),
       forward: countOf(real.forwardKeys, copy.key),
       workflow: countOf(real.workflowKeys, copy.key),
-      notices: replies.filter(content => content === MENTION_NOTICE).length,
+      notices: replies.filter(content => content === telegramNotice(BOTS[copy.bot].username))
+        .length,
       noPending: replies.filter(content => content === NO_PENDING_REPLY).length,
       approved: replies.filter(content => content === APPROVED_REPLY).length,
       replies: replies.length,
@@ -632,6 +645,9 @@ describe('Telegram group approval addressing model', () => {
       slackHandoffs: 0,
       runsWithConcurrentWork: 0,
       expiriesThatClearedAnApproval: 0,
+      noticesForReplyToThisBot: 0,
+      noticesForReplyToOtherBot: 0,
+      noticesForReplyToOutsideBot: 0,
     }
     try {
       await fc.assert(
@@ -667,6 +683,7 @@ describe('Telegram group approval addressing model', () => {
               decided: [],
               slackHandoffs: [],
               expiriesThatClearedAnApproval: 0,
+              noticesForReplyTo: { thisBot: 0, otherBot: 0, outsideBot: 0 },
             }
             const real = new Real(s)
             await fc.asyncModelRun(() => ({ model, real }), commands)
@@ -694,6 +711,9 @@ describe('Telegram group approval addressing model', () => {
             ).length
             if (real.maxScheduled >= 2) coverage.runsWithConcurrentWork += 1
             coverage.expiriesThatClearedAnApproval += model.expiriesThatClearedAnApproval
+            coverage.noticesForReplyToThisBot += model.noticesForReplyTo.thisBot
+            coverage.noticesForReplyToOtherBot += model.noticesForReplyTo.otherBot
+            coverage.noticesForReplyToOutsideBot += model.noticesForReplyTo.outsideBot
           }
         ),
         { numRuns: 200 }

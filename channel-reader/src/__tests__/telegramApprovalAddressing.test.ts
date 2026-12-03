@@ -13,8 +13,10 @@ afterEach(() => {
   vi.restoreAllMocks()
 })
 
-const MENTION_NOTICE =
-  'Approval commands must mention this bot. Send it again starting with a mention of me, for example: @bot /approve'
+/** The reply of the receiving bot to a group approval command that names no bot. */
+function telegramNotice(username: string): string {
+  return `In a group, approval commands must name this bot: add @${username} right after the command word, for example /approve@${username}, or use the buttons on the approval message.`
+}
 const WORKFLOW_APPROVAL_REQUEST_ID = '0b9d2f1e-4c3a-4b8e-9f00-5a1c2d3e4f50'
 
 const completedResponse: MessageResponse = { success: true, status: 'completed', response: 'ok' }
@@ -90,6 +92,13 @@ function documentedEntities(text: string): TelegramEntity[] {
 const BOT_A_USER: TelegramUser = { id: 1001, is_bot: true, first_name: 'Bot A', username: 'bot_a' }
 const BOT_B_USER: TelegramUser = { id: 1002, is_bot: true, first_name: 'Bot B', username: 'bot_b' }
 const PERSON_USER: TelegramUser = { id: 777001, is_bot: false, first_name: 'Someone' }
+/** A bot outside the platform that shares the group. */
+const THIRD_PARTY_BOT_USER: TelegramUser = {
+  id: 999,
+  is_bot: true,
+  first_name: 'Outside bot',
+  username: 'outside_bot',
+}
 
 function update(
   messageId: number,
@@ -263,8 +272,20 @@ async function prime(
   await h.reader.handleMessages([msg!])
 }
 
+const USERNAME_BY_CHANNEL: Record<string, string> = {
+  [BOT_A.channelName]: BOT_A.username,
+  [BOT_B.channelName]: BOT_B.username,
+}
+
+/** The receiving channels of the replies that are the receiving bot's notice. */
 function notices(replies: Reply[]): string[] {
-  return replies.filter(reply => reply.content === MENTION_NOTICE).map(reply => reply.bot)
+  return replies
+    .filter(reply => {
+      const username = USERNAME_BY_CHANNEL[reply.bot]
+      if (username === undefined) throw new Error(`no username for channel ${reply.bot}`)
+      return reply.content === telegramNotice(username)
+    })
+    .map(reply => reply.bot)
 }
 
 function approvals(h: Harness): unknown[][] {
@@ -292,6 +313,11 @@ describe('Telegram group approval commands must address the receiving bot', () =
 
     expect(h.rpc.authorizeProviderMessage).toHaveBeenCalledTimes(4)
     expect(notices(h.replies)).toEqual(['telegram-a', 'telegram-b'])
+    // Each bot's notice names that bot, verbatim.
+    expect(h.replies.slice(-2)).toEqual([
+      { bot: 'telegram-a', content: telegramNotice('bot_a') },
+      { bot: 'telegram-b', content: telegramNotice('bot_b') },
+    ])
     expect(h.rpc.sendApproval).not.toHaveBeenCalled()
     expect(h.rpc.sendDenial).not.toHaveBeenCalled()
   })
@@ -323,27 +349,48 @@ describe('Telegram group approval commands must address the receiving bot', () =
     expect(casesRun).toBe(RM_VALUES.length)
   })
 
-  it('a reply to a bot addresses that bot', async () => {
+  it('a command sent as a reply addresses nobody', async () => {
+    const replyTargets: Array<[string, TelegramUser]> = [
+      ['bot A', BOT_A_USER],
+      ['bot B', BOT_B_USER],
+      ['a bot outside the platform', THIRD_PARTY_BOT_USER],
+      ['a person', PERSON_USER],
+    ]
     let casesRun = 0
     for (const replyOnlyWhenMentioned of RM_VALUES) {
-      const h = harness()
-      await prime(h, BOT_A, 'approval-a', { replyOnlyWhenMentioned })
-      await prime(h, BOT_B, 'approval-b', { replyOnlyWhenMentioned })
+      for (const [targetName, replyTo] of replyTargets) {
+        const label = `rM ${replyOnlyWhenMentioned}, reply to ${targetName}`
+        const h = harness()
+        await prime(h, BOT_A, 'approval-a', { replyOnlyWhenMentioned })
+        await prime(h, BOT_B, 'approval-b', { replyOnlyWhenMentioned })
 
-      const command = update(82, '/approve', { replyTo: BOT_A_USER })
-      const copyA = buildThrough(BOT_A, command, replyOnlyWhenMentioned)
-      const copyB = buildThrough(BOT_B, command, replyOnlyWhenMentioned)
-      expect(copyA?.mentionedTargetBot, `rM ${replyOnlyWhenMentioned}`).toBe(true)
-      expect(copyB, `rM ${replyOnlyWhenMentioned}`).toBeNull()
+        const command = update(82, '/approve', { replyTo })
+        const copyA = buildThrough(BOT_A, command, replyOnlyWhenMentioned)
+        const copyB = buildThrough(BOT_B, command, replyOnlyWhenMentioned)
+        expect(copyA, label).not.toBeNull()
+        expect(copyB, label).not.toBeNull()
+        expect(copyA?.mentionedTargetBot, label).toBe(false)
+        expect(copyB?.mentionedTargetBot, label).toBe(false)
 
-      await h.reader.handleMessages([copyA!])
+        await h.reader.handleMessages([copyA!, copyB!])
 
-      expect(approvals(h)).toEqual([['approval-a', false]])
-      expect(h.replies.at(-1)).toEqual({ bot: 'telegram-a', content: 'Approved. Processing...' })
-      expect(notices(h.replies)).toEqual([])
-      casesRun += 1
+        expect(h.rpc.authorizeProviderMessage, label).toHaveBeenCalledTimes(4)
+        expect(notices(h.replies), label).toEqual(['telegram-a', 'telegram-b'])
+        expect(h.rpc.sendApproval, label).not.toHaveBeenCalled()
+
+        // Control: `/approve@bot_a` sent as a reply to bot B's message decides
+        // on A only, so A's pending approval was still live after the notices.
+        const addressed = update(83, '/approve@bot_a', { replyTo: BOT_B_USER })
+        const addressedA = buildThrough(BOT_A, addressed, replyOnlyWhenMentioned)
+        const addressedB = buildThrough(BOT_B, addressed, replyOnlyWhenMentioned)
+        expect(addressedA?.mentionedTargetBot, label).toBe(true)
+        expect(addressedB, label).toBeNull()
+        await h.reader.handleMessages([addressedA!])
+        expect(approvals(h), label).toEqual([['approval-a', false]])
+        casesRun += 1
+      }
     }
-    expect(casesRun).toBe(RM_VALUES.length)
+    expect(casesRun).toBe(RM_VALUES.length * 4)
   })
 
   it('replyOnlyWhenMentioned does not drop a bare command', async () => {
@@ -473,27 +520,102 @@ describe('Telegram group approval commands must address the receiving bot', () =
     expect(casesRun).toBe(6)
   })
 
-  it('a group command without a bot id is dropped', async () => {
+  it('a group command is classified without the bot identity', async () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
-    const botWithoutId: TelegramBot = { ...BOT_A, botId: null }
+    const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+    const botIdWarnings = () =>
+      warn.mock.calls.filter(call => String(call[0]).includes('bot id not available yet'))
+    const usernameErrors = () =>
+      error.mock.calls.filter(call => String(call[0]).includes('username is not known'))
+    // The adapter's state before onStart and after resetConnectionState: no bot
+    // id and an empty own username.
+    const botWithoutIdentity: TelegramBot = { ...BOT_A, botId: null, username: '' }
     let casesRun = 0
     for (const replyOnlyWhenMentioned of RM_VALUES) {
-      for (const text of ['/approve', '/approve@bot_a', '/deny wf-recipe']) {
-        const command = update(88, text)
+      const rm = `rM ${replyOnlyWhenMentioned}`
+
+      // A pending approval on this channel, raised by a message that passes
+      // the adapter with the mention filter off.
+      const h = harness()
+      nextMessageId += 2
+      const primeMsg = buildThrough(
+        botWithoutIdentity,
+        update(nextMessageId, 'run the tool'),
+        false
+      )
+      expect(primeMsg, rm).not.toBeNull()
+      vi.mocked(h.rpc.sendMessage).mockResolvedValueOnce(waitingApproval('approval-pending'))
+      await h.reader.handleMessages([primeMsg!])
+      const repliesAfterPrime = h.replies.length
+      const forwardsAfterPrime = vi.mocked(h.rpc.sendMessage).mock.calls.length
+
+      for (const [messageId, text] of [
+        [93, '/approve'],
+        [94, '/deny wf-recipe'],
+      ] as const) {
+        const label = `${rm} ${text}`
         warn.mockClear()
+        error.mockClear()
+        const copy = buildThrough(
+          botWithoutIdentity,
+          update(messageId, text),
+          replyOnlyWhenMentioned
+        )
+        expect(copy, label).not.toBeNull()
+        expect(copy?.mentionedTargetBot, label).toBe(false)
+        expect(botIdWarnings(), label).toHaveLength(0)
 
-        expect(buildThrough(botWithoutId, command, replyOnlyWhenMentioned), text).toBeNull()
-        expect(
-          warn.mock.calls.filter(call => String(call[0]).includes('bot id not available yet')),
-          text
-        ).toHaveLength(1)
+        await h.reader.handleMessages([copy!])
 
-        // Witness: the same update with the bot id known returns a Message.
-        expect(buildThrough(BOT_A, command, replyOnlyWhenMentioned), text).not.toBeNull()
+        // Witness: the gate ran on the copy and refused to send a notice.
+        expect(usernameErrors(), label).toHaveLength(1)
+        expect(h.replies.slice(repliesAfterPrime), label).toEqual([])
+        expect(h.rpc.sendApproval, label).not.toHaveBeenCalled()
+        expect(h.rpc.sendDenial, label).not.toHaveBeenCalled()
+        expect(h.handleDecisionCommand, label).not.toHaveBeenCalled()
         casesRun += 1
       }
+
+      for (const text of ['/approve@bot_a', '/approve@bot_b']) {
+        const label = `${rm} ${text}`
+        warn.mockClear()
+        expect(
+          buildThrough(botWithoutIdentity, update(95, text), replyOnlyWhenMentioned),
+          label
+        ).toBeNull()
+        expect(botIdWarnings(), label).toHaveLength(0)
+        casesRun += 1
+      }
+
+      // A leading mention of the real username is not a command for a bot
+      // whose username is not known.
+      warn.mockClear()
+      const leading = buildThrough(
+        botWithoutIdentity,
+        update(96, '@bot_a /approve'),
+        replyOnlyWhenMentioned
+      )
+      if (replyOnlyWhenMentioned) {
+        expect(leading, rm).toBeNull()
+        expect(botIdWarnings(), rm).toHaveLength(1)
+      } else {
+        expect(leading, rm).not.toBeNull()
+        expect(leading?.mentionedTargetBot, rm).toBeUndefined()
+        await h.reader.handleMessages([leading!])
+        const forwards = vi.mocked(h.rpc.sendMessage).mock.calls
+        expect(forwards, rm).toHaveLength(forwardsAfterPrime + 1)
+        expect(forwards.at(-1)?.[0].content, rm).toBe('@bot_a /approve')
+        expect(h.rpc.sendApproval, rm).not.toHaveBeenCalled()
+      }
+      casesRun += 1
     }
-    expect(casesRun).toBe(6)
+    expect(casesRun).toBe(RM_VALUES.length * 5)
+
+    // The kept branch: an ordinary message with the mention filter on is still
+    // dropped while the bot id is not known, with exactly one warning.
+    warn.mockClear()
+    expect(buildThrough(botWithoutIdentity, update(97, 'hello'), true)).toBeNull()
+    expect(botIdWarnings()).toHaveLength(1)
   })
 
   it('addressee table', async () => {
@@ -501,7 +623,9 @@ describe('Telegram group approval commands must address the receiving bot', () =
     // module is absent.
     const { parseApprovalTextCommand } = await import('../approvalTextCommand')
 
-    type Outcome = 'decides' | 'notice' | 'dropped' | 'chat' | 'unauthorized'
+    // 'silent': the copy reaches the gate, which logs an error and sends no
+    // reply, because the notice needs the bot's own username.
+    type Outcome = 'decides' | 'notice' | 'silent' | 'dropped' | 'chat' | 'unauthorized'
     type Row = {
       row: string
       text: string
@@ -552,8 +676,43 @@ describe('Telegram group approval commands must address the receiving bot', () =
         replyTo: BOT_A_USER,
         receiver: botAWithoutUsername,
         classifier: { kind: 'tool', addressedUsername: null, leadingOwnMention: false },
-        mentionedTargetBot: true,
-        outcome: { rmFalse: 'decides', rmTrue: 'decides' },
+        mentionedTargetBot: false,
+        outcome: { rmFalse: 'silent', rmTrue: 'silent' },
+      },
+      {
+        row: 'R11 own username empty, bare command',
+        text: '/approve',
+        receiver: botAWithoutUsername,
+        classifier: { kind: 'tool', addressedUsername: null, leadingOwnMention: false },
+        mentionedTargetBot: false,
+        outcome: { rmFalse: 'silent', rmTrue: 'silent' },
+      },
+      {
+        row: 'bare command replying to this bot',
+        text: '/approve',
+        replyTo: BOT_A_USER,
+        receiver: BOT_A,
+        classifier: { kind: 'tool', addressedUsername: null, leadingOwnMention: false },
+        mentionedTargetBot: false,
+        outcome: { rmFalse: 'notice', rmTrue: 'notice' },
+      },
+      {
+        row: 'bare command replying to a bot outside the platform',
+        text: '/approve',
+        replyTo: THIRD_PARTY_BOT_USER,
+        receiver: BOT_A,
+        classifier: { kind: 'tool', addressedUsername: null, leadingOwnMention: false },
+        mentionedTargetBot: false,
+        outcome: { rmFalse: 'notice', rmTrue: 'notice' },
+      },
+      {
+        row: 'bare workflow decision replying to this bot',
+        text: '/approve wf-recipe',
+        replyTo: BOT_A_USER,
+        receiver: BOT_A,
+        classifier: { kind: 'workflow', addressedUsername: null, leadingOwnMention: false },
+        mentionedTargetBot: false,
+        outcome: { rmFalse: 'notice', rmTrue: 'notice' },
       },
       {
         row: 'R12 leading mention of another username',
@@ -598,6 +757,7 @@ describe('Telegram group approval commands must address the receiving bot', () =
       },
     ]
 
+    const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
     let casesRun = 0
     for (const row of rows) {
       const classified = parseApprovalTextCommand(row.text, row.receiver.username || null)
@@ -616,6 +776,7 @@ describe('Telegram group approval commands must address the receiving bot', () =
           .length
         const sendMessageCallsAfterPrime = vi.mocked(h.rpc.sendMessage).mock.calls.length
         const repliesAfterPrime = h.replies.length
+        error.mockClear()
         const command = update(90, row.text, { replyTo: row.replyTo })
         const msg = buildThrough(row.receiver, command, replyOnlyWhenMentioned)
 
@@ -646,8 +807,17 @@ describe('Telegram group approval commands must address the receiving bot', () =
           ])
         } else if (outcome === 'notice') {
           expect(newReplies, label).toEqual([
-            { bot: row.receiver.channelName, content: MENTION_NOTICE },
+            { bot: row.receiver.channelName, content: telegramNotice(row.receiver.username) },
           ])
+          expect(h.rpc.sendApproval, label).not.toHaveBeenCalled()
+          expect(h.handleDecisionCommand, label).not.toHaveBeenCalled()
+        } else if (outcome === 'silent') {
+          // Witness: the gate ran on the copy and logged that it sent no notice.
+          expect(
+            error.mock.calls.filter(call => String(call[0]).includes('username is not known')),
+            label
+          ).toHaveLength(1)
+          expect(newReplies, label).toEqual([])
           expect(h.rpc.sendApproval, label).not.toHaveBeenCalled()
           expect(h.handleDecisionCommand, label).not.toHaveBeenCalled()
         } else if (outcome === 'chat') {

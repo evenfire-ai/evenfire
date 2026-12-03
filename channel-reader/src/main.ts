@@ -1,6 +1,10 @@
 import { randomBytes } from 'node:crypto'
 import http from 'node:http'
-import { type ToolApprovalDecision, parseApprovalTextCommand } from './approvalTextCommand'
+import {
+  type ToolApprovalDecision,
+  parseApprovalTextCommand,
+  telegramGroupApprovalCommandNotice,
+} from './approvalTextCommand'
 import { validateCommunicationChannelConfig } from './channelConfigValidation'
 import { EmailAdapter, SlackAdapter, TeamsAdapter, TelegramAdapter } from './channels'
 import { config } from './config'
@@ -173,7 +177,7 @@ const SLACK_VERIFICATION_SCAN_INTERVAL_MS = 60 * 1000
 const TOOL_APPROVAL_ACTION_RE = /^tool:([alcsd]):([A-Za-z0-9_-]{16})$/
 const UNKNOWN_TOOL_APPROVAL_RE = /^tool:[A-Za-z]+:[A-Za-z0-9_-]{16}$/
 const SHELL_CARD_ONCE_NOTICE = '/approve allows this command once.'
-const APPROVAL_COMMAND_MENTION_NOTICE =
+const SLACK_APPROVAL_COMMAND_MENTION_NOTICE =
   'Approval commands must mention this bot. Send it again starting with a mention of me, for example: @bot /approve'
 /**
  * Slack gives a 1:1 direct message a conversation id that starts with `D`; the
@@ -1736,10 +1740,24 @@ export class ChannelReader {
         msg.mentionedTargetBot !== true &&
         sharedConversation
       ) {
+        let notice = SLACK_APPROVAL_COMMAND_MENTION_NOTICE
+        if (msg.channelType === 'telegram') {
+          // The Telegram notice shows the form that names this bot, so it needs
+          // the bot's own username, which the adapter sets when it connects. A
+          // copy without it decides nothing and gets no reply; the error log
+          // records it.
+          if (!ownBotUsername) {
+            console.error(
+              `[Main] telegram approval command from ${msg.sender} in ${msg.channelId} does not address this bot, and this bot's username is not known; no notice sent`
+            )
+            continue
+          }
+          notice = telegramGroupApprovalCommandNotice(ownBotUsername)
+        }
         console.warn(
           `[Main] ${msg.channelType} approval command from ${msg.sender} in ${msg.channelId} does not address this bot; replying with the mention notice`
         )
-        await this.sendReply(msg, APPROVAL_COMMAND_MENTION_NOTICE)
+        await this.sendReply(msg, notice)
         continue
       }
       if (workflowApprovalDecision) {
