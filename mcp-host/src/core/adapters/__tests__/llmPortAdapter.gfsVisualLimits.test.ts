@@ -214,28 +214,36 @@ describe('opaque provider continuity is not measured as visual request bytes', (
 })
 
 describe('L15-T1 · mixed GFS and channel overflow trims channel images first', () => {
-  // Shaped like TaskExecutor.buildChannelRetainedImageContentParts output:
-  // one user message, `imageOrigin: 'channel_retained'`, images oldest first.
+  // Shaped like TaskExecutor.buildChannelRetainedImageContentParts output, which
+  // A-T1 in channelAttachmentVision.test.ts pins on the real builder: one user
+  // message, `imageOrigin: 'channel_retained'`, images oldest first, each one
+  // directly after the label that carries its attachment id, with its stored
+  // dimensions and its attachment source. `content` is the text parts joined by
+  // a newline, as the producer restates it.
+  const channelLabel = (index: number) =>
+    `[Channel image id="att-${index}" name="channel-${index}.png" follows]`
   function channelImageMessage(count: number): ChatMessage {
+    const contentParts: MessageContentPart[] = [
+      { type: 'text', text: 'User attached image(s).' },
+      ...Array.from({ length: count }, (_, index): MessageContentPart[] => [
+        { type: 'text', text: channelLabel(index) },
+        {
+          type: 'image',
+          mimeType: 'image/png',
+          data: PNG_2X2_BASE64,
+          width: 2,
+          height: 2,
+          filename: `channel-${index}.png`,
+          visualValid: true,
+          source: { kind: 'attachment', attachmentId: `att-${index}`, messageId: 'm-fixture' },
+        },
+      ]).flat(),
+    ]
     return {
       role: 'user',
-      content: 'User attached image(s).',
+      content: contentParts.flatMap(part => (part.type === 'text' ? [part.text] : [])).join('\n'),
       imageOrigin: 'channel_retained',
-      contentParts: [
-        { type: 'text', text: 'User attached image(s).' },
-        ...Array.from(
-          { length: count },
-          (_, index): Extract<MessageContentPart, { type: 'image' }> => ({
-            type: 'image',
-            mimeType: 'image/png',
-            data: PNG_2X2_BASE64,
-            width: 1,
-            height: 1,
-            filename: `channel-${index}.png`,
-            visualValid: true,
-          })
-        ),
-      ],
+      contentParts,
     }
   }
 
@@ -275,27 +283,45 @@ describe('L15-T1 · mixed GFS and channel overflow trims channel images first', 
   const channelRange = (from: number, to: number) =>
     Array.from({ length: to - from }, (_, index) => `channel-${from + index}.png`)
 
-  it('3 GFS + 20 channel images under 20: the three oldest channel images go, every GFS image stays', () => {
-    expect(resolveVisualDeliveryLimits('codex-subscription')?.maxImages).toBe(20)
-    const fitted = fit([imageMessage(3), channelImageMessage(20)])
+  const limitNotice = (name: string) =>
+    `[Channel image "${name}" retained in storage was not sent to this model attempt because it exceeds provider visual delivery limits.]`
 
-    expect(keptGfsNames(fitted)).toEqual(keptGfsNames(fit([imageMessage(3)])))
-    expect(keptGfsNames(fitted)).toEqual(['image-0.png', 'image-1.png', 'image-2.png'])
-    expect(keptChannelNames(fitted)).toEqual(channelRange(3, 20))
-    const channelText = fitted[1]!.content
-    for (const name of channelRange(0, 3)) {
-      expect(channelText).toContain(
-        `[Channel image "${name}" retained in storage was not sent to this model attempt because it exceeds provider visual delivery limits.]`
-      )
-    }
+  // One turn carries at most 10 current-turn images and 2 prior ones, so 12
+  // channel images is the largest producer shape.
+  it('9 GFS + 12 channel images under 20: the oldest channel image goes, every GFS image stays', () => {
+    expect(resolveVisualDeliveryLimits('codex-subscription')?.maxImages).toBe(20)
+    const fitted = fit([imageMessage(9), channelImageMessage(12)])
+
+    expect(keptGfsNames(fitted)).toHaveLength(9)
+    expect(keptGfsNames(fitted)).toEqual(keptGfsNames(fit([imageMessage(9)])))
+    expect(keptChannelNames(fitted)).toEqual(channelRange(1, 12))
+    // A-T3: the trimmed image leaves its label directly followed by the limit
+    // notice; a kept image leaves its label directly followed by the image.
+    const parts = fitted[1]!.contentParts ?? []
+    const trimmedLabelAt = parts.findIndex(
+      part => part.type === 'text' && part.text === channelLabel(0)
+    )
+    expect(trimmedLabelAt).toBe(1)
+    expect(parts[trimmedLabelAt + 1]).toEqual({ type: 'text', text: limitNotice('channel-0.png') })
+    const keptLabelAt = parts.findIndex(
+      part => part.type === 'text' && part.text === channelLabel(1)
+    )
+    expect(keptLabelAt).toBe(3)
+    expect(parts[keptLabelAt + 1]).toMatchObject({
+      type: 'image',
+      filename: 'channel-1.png',
+      source: { kind: 'attachment', attachmentId: 'att-1' },
+    })
+    expect(fitted[1]!.content).toContain(`${channelLabel(0)}\n${limitNotice('channel-0.png')}`)
   })
 
-  it('23 GFS + 1 channel image under 20: the channel image goes first, then GFS images in the GFS-only order', () => {
-    const fitted = fit([imageMessage(23), channelImageMessage(1)])
+  it('21 GFS + 1 channel image under 20: the channel image goes first, then one GFS image in the GFS-only order', () => {
+    const fitted = fit([imageMessage(21), channelImageMessage(1)])
 
     expect(keptChannelNames(fitted)).toEqual([])
-    expect(fitted[1]!.content).toContain('[Channel image "channel-0.png"')
+    // The label stays in front of the notice that replaced the image.
+    expect(fitted[1]!.content).toContain(`${channelLabel(0)}\n${limitNotice('channel-0.png')}`)
     expect(keptGfsNames(fitted)).toHaveLength(20)
-    expect(keptGfsNames(fitted)).toEqual(keptGfsNames(fit([imageMessage(23)])))
+    expect(keptGfsNames(fitted)).toEqual(keptGfsNames(fit([imageMessage(21)])))
   })
 })
