@@ -452,6 +452,9 @@ window_span_at_least() {
     "$CASE/stub/state.json" "$1"
 }
 no_change_calls() { ! grep -Eq '^start (-n [^ ]+ )?(create|apply|set|delete) ' "$CALLS"; }
+# no_unknown_calls: the stub modelled every call. A call it does not model ends
+# with exit 98, which a lane read with `>/dev/null 2>&1 &&` would hide.
+no_unknown_calls() { ! grep -q '^unknown ' "$CALLS"; }
 one_start() { [ "$(grep -c '^start ' "$CALLS" || true)" -eq 1 ]; }
 # restored <yes|no>: RESTORED for a run that changed everything; yes also
 # requires channel-reader's credentials revision to be the pre-run one.
@@ -493,6 +496,7 @@ for shell in $shells; do
     check 'S20 no second attempt' lacks "$CLEANUP_LOG" 'running it again'
     check 'S20 witness: cleanup ran' has "$CLEANUP_LOG" "$RESTORING"
     check 'S20 witness: setup set the env' setup_set_done
+    check 'S20 the stub modelled every call' no_unknown_calls
     case_end
   fi
 
@@ -547,6 +551,53 @@ for shell in $shells; do
     check 'S38 fake: the Deployment is left as found' state_is objects '{"deployment/fake-slack-provider":true}'
     check 'S38 fake: witness: cleanup ran' has "$CLEANUP_LOG" "$RESTORING"
     check 'S38 fake: witness: the refusing read ran' count_is 1 "$CALLS" 'done -n channels get deployment fake-slack-provider'
+    case_end
+  fi
+
+  # S38 lane objects: a Secret or the ConfigMap left by an earlier run is
+  # refused before setup, so cleanup deletes nothing the run did not create.
+  if want_case S38; then
+    stub_case "$shell" S38-secret-apps A '{"env":"","objects":{"secret/fake-slack-provider-apps":true},"revision":"rev-before","counters":{}}'
+    check 'S38 secret-apps: exit 2' exit_is 2
+    check 'S38 secret-apps: die message' has "$CASE/out.txt" \
+      'secret fake-slack-provider-apps already exists; a previous run did not clean up'
+    check 'S38 secret-apps: no create, apply, set or delete' no_change_calls
+    check 'S38 secret-apps: no FAIL line' lacks "$CLEANUP_LOG" "$FAIL_LINE"
+    check 'S38 secret-apps: the Secret is left as found' state_is objects '{"secret/fake-slack-provider-apps":true}'
+    check 'S38 secret-apps: witness: cleanup ran' has "$CLEANUP_LOG" "$RESTORING"
+    check 'S38 secret-apps: witness: the refusing read ran' \
+      count_is 1 "$CALLS" 'done -n channels get secret fake-slack-provider-apps'
+    check 'S38 secret-apps: the stub modelled every call' no_unknown_calls
+    case_end
+  fi
+
+  if want_case S38; then
+    stub_case "$shell" S38-secret-channel A '{"env":"","objects":{"secret/cc-lane-slack-b-credentials":true},"revision":"rev-before","counters":{}}'
+    check 'S38 secret-channel: exit 2' exit_is 2
+    check 'S38 secret-channel: die message' has "$CASE/out.txt" \
+      'secret cc-lane-slack-b-credentials already exists; a previous run did not clean up'
+    check 'S38 secret-channel: no create, apply, set or delete' no_change_calls
+    check 'S38 secret-channel: no FAIL line' lacks "$CLEANUP_LOG" "$FAIL_LINE"
+    check 'S38 secret-channel: the Secret is left as found' state_is objects '{"secret/cc-lane-slack-b-credentials":true}'
+    check 'S38 secret-channel: witness: cleanup ran' has "$CLEANUP_LOG" "$RESTORING"
+    check 'S38 secret-channel: witness: the refusing read ran' \
+      count_is 1 "$CALLS" 'done -n channels get secret cc-lane-slack-b-credentials'
+    check 'S38 secret-channel: the stub modelled every call' no_unknown_calls
+    case_end
+  fi
+
+  if want_case S38; then
+    stub_case "$shell" S38-configmap A '{"env":"","objects":{"configmap/fake-slack-provider":true},"revision":"rev-before","counters":{}}'
+    check 'S38 configmap: exit 2' exit_is 2
+    check 'S38 configmap: die message' has "$CASE/out.txt" \
+      'configmap fake-slack-provider already exists; a previous run did not clean up'
+    check 'S38 configmap: no create, apply, set or delete' no_change_calls
+    check 'S38 configmap: no FAIL line' lacks "$CLEANUP_LOG" "$FAIL_LINE"
+    check 'S38 configmap: the ConfigMap is left as found' state_is objects '{"configmap/fake-slack-provider":true}'
+    check 'S38 configmap: witness: cleanup ran' has "$CLEANUP_LOG" "$RESTORING"
+    check 'S38 configmap: witness: the refusing read ran' \
+      count_is 1 "$CALLS" 'done -n channels get configmap fake-slack-provider'
+    check 'S38 configmap: the stub modelled every call' no_unknown_calls
     case_end
   fi
 

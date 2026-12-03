@@ -362,6 +362,14 @@ for name in $LANE_CHANNELS; do
   kctl -n "$CHANNELS_NS" get communicationchannel "$name" >/dev/null 2>&1 &&
     die "communicationchannel $name already exists; a previous run did not clean up"
 done
+kctl -n "$CHANNELS_NS" get secret "$FAKE_APPS_SECRET" >/dev/null 2>&1 &&
+  die "secret $FAKE_APPS_SECRET already exists; a previous run did not clean up"
+for name in $LANE_CHANNELS; do
+  kctl -n "$CHANNELS_NS" get secret "cc-${name}-credentials" >/dev/null 2>&1 &&
+    die "secret cc-${name}-credentials already exists; a previous run did not clean up"
+done
+kctl -n "$CHANNELS_NS" get configmap "$FAKE" >/dev/null 2>&1 &&
+  die "configmap $FAKE already exists; a previous run did not clean up"
 kctl -n "$CHANNELS_NS" get deployment "$FAKE" >/dev/null 2>&1 &&
   die "deployment $FAKE already exists; a previous run did not clean up"
 kctl -n "$CHANNELS_NS" rollout status "deployment/$CHANNEL_READER" --timeout="$ROLLOUT_TIMEOUT" ||

@@ -248,12 +248,13 @@ my $root_env = 'WORKFLOW_APPROVAL_SLACK_API_ROOT';
 
 if ($line =~ /^-n control-plane get deployment control-api -o jsonpath=\S*$root_env/) {
   $out = $state->{env};
-} elsif ($line =~ /^-n channels get communicationchannel (\S+)$/) {
-  if (!$state->{objects}{"communicationchannel/$1"}) {
+} elsif ($line =~ /^-n channels get (communicationchannel|secret|configmap) (\S+)$/) {
+  my ($kind, $name) = ($1, $2);
+  if (!$state->{objects}{"$kind/$name"}) {
     $status = 1;
-    $err = qq{Error from server (NotFound): communicationchannels "$1" not found\n};
+    $err = qq{Error from server (NotFound): ${kind}s "$name" not found\n};
   } else {
-    $out = "$1\n";
+    $out = "$name\n";
   }
 } elsif ($line eq '-n channels get deployment fake-slack-provider') {
   if (!$state->{objects}{'deployment/fake-slack-provider'}) {
