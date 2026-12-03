@@ -71,6 +71,7 @@ async function postHandoff(
       cfg.channelReaderHandoffTimeoutMs
     )
     if (!response.ok) {
+      // Read only for a non-2xx answer, to name the error; an unparseable body falls back to the status.
       const responseBody = (await response.json().catch(() => ({}))) as { error?: string }
       return {
         ok: false,

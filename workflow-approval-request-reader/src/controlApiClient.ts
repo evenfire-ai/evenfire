@@ -123,6 +123,7 @@ export async function canApprove(
     return { canApprove: false, reason: 'consulta_error' }
   }
 
+  // An unparseable body reads as {}: canApprove is then not true, so the consulta refuses.
   const body = (await response.json().catch(() => ({}))) as Partial<CanApproveResult>
   if (!response.ok) {
     log.warn('control-api can-approve consulta non-2xx', {
@@ -173,6 +174,7 @@ export async function resolveCommunicationChannelRef(
     return { ok: false, error: 'channel_ref_resolve_error' }
   }
 
+  // An unparseable body reads as {}: it has no communicationChannelRef, so the resolve fails.
   const body = (await response.json().catch(() => ({}))) as {
     communicationChannelRef?: string
     error?: string
@@ -252,6 +254,7 @@ export async function verifySlackTargetSignature(
     return { ok: false, status: 504, error: 'slack_target_verify_error' }
   }
 
+  // An unparseable body reads as {}: ok is then not true, so the request is refused below (the log line says non-2xx for a 2xx without ok too).
   const body = (await response.json().catch(() => ({}))) as Partial<
     Extract<SlackTargetVerificationResult, { ok: true }>
   > & { error?: string; providerError?: string }
@@ -339,6 +342,7 @@ export async function resolveTeamsTarget(
     return { ok: false, status: 504, error: 'teams_target_resolve_error' }
   }
 
+  // An unparseable body reads as {}: ok is then not true, so the request is refused below (the log line says non-2xx for a 2xx without ok too).
   const body = (await response.json().catch(() => ({}))) as Partial<
     Extract<TeamsTargetResolveResult, { ok: true }>
   > & { error?: string }
