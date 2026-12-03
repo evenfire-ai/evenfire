@@ -265,6 +265,7 @@ describe('one log line per refused OIDC sign-in request', () => {
     const begin = vi
       .fn()
       .mockRejectedValueOnce(new OidcProviderIncompatibleError('control'))
+      .mockRejectedValueOnce(new OidcProviderUnavailableError())
       .mockRejectedValueOnce(new Error(`connect failed ${SENTINEL_URL}`))
       .mockRejectedValueOnce(new OidcPersistenceFailure('insert'))
       .mockRejectedValueOnce(new OidcCallerCancelledError())
@@ -276,10 +277,11 @@ describe('one log line per refused OIDC sign-in request', () => {
     expect(control.body).toEqual({ error: 'oidc_provider_incompatible' })
     expect(flowLog.error).toHaveBeenCalledTimes(1)
 
+    expect((await post()).body).toEqual({ error: 'oidc_provider_unavailable' })
     expect((await post()).body).toEqual({ error: 'oidc_unavailable' })
     expect((await post()).body).toEqual({ error: 'oidc_storage_unavailable' })
     expect((await post()).body).toMatchObject({ error: 'oidc_operation_cancelled' })
-    expect(begin).toHaveBeenCalledTimes(4)
+    expect(begin).toHaveBeenCalledTimes(5)
     expect(flowLog.error).toHaveBeenCalledTimes(1)
     expect(flowLog.warn).not.toHaveBeenCalled()
     expect(loggedText()).not.toContain(SENTINEL_URL)
