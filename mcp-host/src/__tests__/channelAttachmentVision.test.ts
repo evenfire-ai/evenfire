@@ -1210,7 +1210,70 @@ describe('X12 & projectGfsApproval — channel_retained vision projection, limit
     return ids
   }
 
-  it('H2-T1 (R1-H2): a text-only turn sends only the newest CHANNEL_RETAINED_PRIOR_IMAGE_PIXELS retained images as pixels and reads only their bytes', async () => {
+  // Literals of the texts the builder emits (written out, not imported).
+  const followsLabel = (id: string, name: string) =>
+    `[Channel image id="${id}" name="${name}" follows]`
+  const notAttachedNotice = (id: string, name: string) =>
+    `[Channel image id="${id}" name="${name}" is not attached to this turn. The user can send it again together with their question.]`
+  const framingNotice = (name: string) =>
+    `[Channel image "${name}" retained in storage was not sent to the vision model because its image container framing is unsupported or malformed.]`
+  /** The parts after the first text part: text parts as their text, image parts as `image:<attachment id>`. */
+  const partsAfterUserText = (msg: ChatMessage): string[] =>
+    (msg.contentParts ?? [])
+      .slice(1)
+      .map(part => (part.type === 'image' ? `image:${attachmentSourceId(part)}` : part.text))
+  /** A PNG the classifier accepts as PNG and strict framing rejects: its IEND chunk is cut off. */
+  const framingInvalidPng = (): Buffer => {
+    const png = Buffer.from(PNG_2X2_BASE64, 'base64')
+    return png.subarray(0, png.length - 12)
+  }
+
+  it('A-T1 (R2-M2): every image part directly follows the label that carries its own attachment id', async () => {
+    const harness = await createChannelVisionHarness({
+      type: 'codex-subscription',
+      limits: resolveVisualDeliveryLimits('codex-subscription'),
+      model: 'gpt-5.3-codex',
+    })
+    try {
+      const now = Math.floor(Date.now() / 1000)
+      const priorIds = await seedPriorPngs(harness, 6, now - 100)
+
+      const userMsg = await harness.runTurn({ messageId: '1700000100.000100' })
+
+      expect(userMsg.imageOrigin).toBe('channel_retained')
+      // <turn-context> lists all six; the parts join each of them by id.
+      expect(userMsg.content.match(/retained_image:/g)).toHaveLength(6)
+      expect(partsAfterUserText(userMsg)).toEqual([
+        notAttachedNotice(priorIds[0]!, 'prior-0.png'),
+        notAttachedNotice(priorIds[1]!, 'prior-1.png'),
+        notAttachedNotice(priorIds[2]!, 'prior-2.png'),
+        notAttachedNotice(priorIds[3]!, 'prior-3.png'),
+        followsLabel(priorIds[4]!, 'prior-4.png'),
+        `image:${priorIds[4]!}`,
+        followsLabel(priorIds[5]!, 'prior-5.png'),
+        `image:${priorIds[5]!}`,
+      ])
+      // Each image part k has, at k-1, the label with the id of that image's row.
+      const parts = userMsg.contentParts ?? []
+      const imageIndexes = parts.flatMap((part, index) => (part.type === 'image' ? [index] : []))
+      expect(imageIndexes).toHaveLength(CHANNEL_RETAINED_PRIOR_IMAGE_PIXELS)
+      for (const index of imageIndexes) {
+        const image = parts[index] as Extract<MessageContentPart, { type: 'image' }>
+        const id = attachmentSourceId(image)
+        expect(parts[index - 1]).toEqual({
+          type: 'text',
+          text: followsLabel(id, `prior-${priorIds.indexOf(id)}.png`),
+        })
+      }
+      // The message text restates the text parts, labels and notices included.
+      expect(userMsg.content).toContain(followsLabel(priorIds[5]!, 'prior-5.png'))
+      expect(userMsg.content).toContain(notAttachedNotice(priorIds[0]!, 'prior-0.png'))
+    } finally {
+      await harness.shutdown()
+    }
+  })
+
+  it('R-T1 (residual case): each older valid image gets exactly one not-attached notice and no bytes are read for it', async () => {
     const harness = await createChannelVisionHarness({
       type: 'codex-subscription',
       limits: resolveVisualDeliveryLimits('codex-subscription'),
@@ -1224,23 +1287,118 @@ describe('X12 & projectGfsApproval — channel_retained vision projection, limit
       const userMsg = await harness.runTurn({ messageId: '1700000100.000100' })
 
       const images = imageParts(userMsg)
-      expect(images).toHaveLength(CHANNEL_RETAINED_PRIOR_IMAGE_PIXELS)
       // Newest prior images, in hydration order (oldest of the kept ones first).
       expect(images.map(attachmentSourceId)).toEqual(
         priorIds.slice(-CHANNEL_RETAINED_PRIOR_IMAGE_PIXELS)
       )
-      expect(userMsg.imageOrigin).toBe('channel_retained')
-      // Older images get no part and no notice; <turn-context> still lists all six.
-      expect(userMsg.content.match(/retained_image:/g)).toHaveLength(6)
+      // The first text part is the user text with its <turn-context> block.
+      const texts = (userMsg.contentParts ?? [])
+        .slice(1)
+        .flatMap(part => (part.type === 'text' ? [part.text] : []))
       for (let i = 0; i < 6 - CHANNEL_RETAINED_PRIOR_IMAGE_PIXELS; i += 1) {
-        expect(
-          (userMsg.contentParts ?? []).some(
-            p => p.type === 'text' && p.text.includes(`Channel image "prior-${i}.png"`)
-          )
-        ).toBe(false)
+        const notice = notAttachedNotice(priorIds[i]!, `prior-${i}.png`)
+        expect(texts.filter(text => text === notice)).toHaveLength(1)
+        // The older image has no other part: no label, no image.
+        expect(texts.filter(text => text.includes(`id="${priorIds[i]!}"`))).toEqual([notice])
       }
-      // Cost and liveness witness: bytes are loaded for the selected images only.
+      // Cost and liveness witness: the builder ran and loaded bytes for the
+      // images inside the pixel window only; a notice loads none.
       expect(readForOwner).toHaveBeenCalledTimes(CHANNEL_RETAINED_PRIOR_IMAGE_PIXELS)
+    } finally {
+      await harness.shutdown()
+    }
+  })
+
+  it('R-T2 (residual case): three prior images give one notice for the oldest and a label and pixels for the two newest', async () => {
+    const harness = await createChannelVisionHarness({
+      type: 'codex-subscription',
+      limits: resolveVisualDeliveryLimits('codex-subscription'),
+      model: 'gpt-5.3-codex',
+    })
+    try {
+      const now = Math.floor(Date.now() / 1000)
+      const priorIds = await seedPriorPngs(harness, 3, now - 100)
+
+      const userMsg = await harness.runTurn({ messageId: '1700000100.000300' })
+
+      expect(partsAfterUserText(userMsg)).toEqual([
+        notAttachedNotice(priorIds[0]!, 'prior-0.png'),
+        followsLabel(priorIds[1]!, 'prior-1.png'),
+        `image:${priorIds[1]!}`,
+        followsLabel(priorIds[2]!, 'prior-2.png'),
+        `image:${priorIds[2]!}`,
+      ])
+    } finally {
+      await harness.shutdown()
+    }
+  })
+
+  it('R-T3 (residual case): a framing-invalid image outside the pixel window gets its label and the framing notice, not the resend notice', async () => {
+    const harness = await createChannelVisionHarness({
+      type: 'codex-subscription',
+      limits: resolveVisualDeliveryLimits('codex-subscription'),
+      model: 'gpt-5.3-codex',
+    })
+    try {
+      const now = Math.floor(Date.now() / 1000)
+      const brokenId = await harness.seedImage({
+        bytes: framingInvalidPng(),
+        filename: 'broken.png',
+        mediaType: 'image/png',
+        createdAt: now - 200,
+      })
+      const priorIds = await seedPriorPngs(harness, 2, now - 100)
+
+      const userMsg = await harness.runTurn({ messageId: '1700000100.000400' })
+
+      // Witness: the framing notice is in the parts, so the handler stored the
+      // oldest image as framing-invalid and the builder reached it.
+      expect(partsAfterUserText(userMsg)).toEqual([
+        followsLabel(brokenId, 'broken.png'),
+        framingNotice('broken.png'),
+        followsLabel(priorIds[0]!, 'prior-0.png'),
+        `image:${priorIds[0]!}`,
+        followsLabel(priorIds[1]!, 'prior-1.png'),
+        `image:${priorIds[1]!}`,
+      ])
+      expect(userMsg.content).not.toContain(notAttachedNotice(brokenId, 'broken.png'))
+    } finally {
+      await harness.shutdown()
+    }
+  })
+
+  it('A-T4 (R2-M2): two images with the same file name are told apart by the id in the label before each part', async () => {
+    const harness = await createChannelVisionHarness({
+      type: 'codex-subscription',
+      limits: resolveVisualDeliveryLimits('codex-subscription'),
+      model: 'gpt-5.3-codex',
+    })
+    try {
+      const now = Math.floor(Date.now() / 1000)
+      const brokenId = await harness.seedImage({
+        bytes: framingInvalidPng(),
+        filename: 'image.png',
+        mediaType: 'image/png',
+        createdAt: now - 100,
+      })
+      const validId = await harness.seedImage({
+        bytes: Buffer.from(realPngOfDecodedBytesBase64(2048), 'base64'),
+        filename: 'image.png',
+        mediaType: 'image/png',
+        createdAt: now - 99,
+      })
+      // Witness: two different rows carry the same stored name.
+      expect(brokenId).not.toBe(validId)
+
+      const userMsg = await harness.runTurn({ messageId: '1700000100.000500' })
+
+      // The framing notice names the file only; the label before it carries its row's id.
+      expect(partsAfterUserText(userMsg)).toEqual([
+        followsLabel(brokenId, 'image.png'),
+        framingNotice('image.png'),
+        followsLabel(validId, 'image.png'),
+        `image:${validId}`,
+      ])
     } finally {
       await harness.shutdown()
     }
@@ -1303,6 +1461,17 @@ describe('X12 & projectGfsApproval — channel_retained vision projection, limit
         ...currentIds,
       ])
       expect(readForOwner).toHaveBeenCalledTimes(2 + CHANNEL_RETAINED_PRIOR_IMAGE_PIXELS)
+      // Each image, prior or current, directly follows the label with its own id.
+      expect(partsAfterUserText(userMsg).slice(-8)).toEqual([
+        followsLabel(priorIds[4]!, 'prior-4.png'),
+        `image:${priorIds[4]!}`,
+        followsLabel(priorIds[5]!, 'prior-5.png'),
+        `image:${priorIds[5]!}`,
+        followsLabel(currentIds[0]!, 'current-0.png'),
+        `image:${currentIds[0]!}`,
+        followsLabel(currentIds[1]!, 'current-1.png'),
+        `image:${currentIds[1]!}`,
+      ])
     } finally {
       await harness.shutdown()
     }

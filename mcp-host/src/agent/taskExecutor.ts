@@ -226,7 +226,8 @@ export type ExecutorState = 'processing' | 'waiting_approval' | 'completed' | 'f
 /**
  * Issue #1640 (R1-H2, owner decision D9) — how many retained channel images
  * from earlier turns a turn sends as pixels, newest first, besides the images
- * of the current message. Older ones stay listed as `retained_image` lines.
+ * of the current message. Older ones stay listed as `retained_image` lines and
+ * get a text notice saying they are not attached to the turn.
  */
 export const CHANNEL_RETAINED_PRIOR_IMAGE_PIXELS = 2
 
@@ -811,6 +812,7 @@ export class TaskExecutor {
         const confirmation = buildAttachmentOnlyConfirmationReply({
           received: currentReceived,
           ingestErrors: msg?.attachmentIngestErrors,
+          priorImagePixelLimit: CHANNEL_RETAINED_PRIOR_IMAGE_PIXELS,
         })
         await this.completeWithStaticResponse(confirmation)
         return
@@ -3322,11 +3324,14 @@ export class TaskExecutor {
    * Issue #1640 (X10/X12, R1-H2) — project the current-turn PNG/JPEG channel
    * images plus the `CHANNEL_RETAINED_PRIOR_IMAGE_PIXELS` most recent retained
    * images into the last user message as `imageOrigin: 'channel_retained'`.
-   * Older retained images are not loaded and get no part or notice; their
-   * `retained_image` line in `<turn-context>` still names them. Only
-   * `visual_valid === 1` images whose PVC bytes pass SHA-256 verification become
-   * `type: 'image'` parts; framing-invalid (`visual_valid === 0`) or
-   * integrity-failed images degrade to deterministic text notices before
+   * Every listed image is joined to the model by its attachment id: an older
+   * retained image with valid framing is not loaded and gets one "not attached
+   * to this turn" notice that carries its id; every other listed image gets a
+   * `[Channel image id=... name=... follows]` label followed by exactly one
+   * part, the image or a notice. Only `visual_valid === 1` images whose PVC
+   * bytes pass SHA-256 verification become `type: 'image'` parts;
+   * framing-invalid (`visual_valid === 0`, inside or outside the pixel window)
+   * or integrity-failed images degrade to deterministic text notices before
    * reaching provider dispatch.
    */
   private async buildChannelRetainedImageContentParts(
@@ -3335,12 +3340,14 @@ export class TaskExecutor {
     const allImageItems = this.hydratedChannelAttachments.filter(item => item.isImage)
     if (allImageItems.length === 0) return null
     // Hydration order is `created_at ASC, attachment_id ASC`, so the tail of the
-    // prior images is the newest. Filtering in place keeps that order, so the
-    // provider trim (oldest first) still demotes the oldest prior image first.
+    // prior images is the newest. The loop below keeps that order, so the parts
+    // of one image stay together and the provider trim (oldest first) still
+    // demotes the oldest prior image first. A current-turn image sorts before
+    // prior ones only when its row is older than them (a turn that waited behind
+    // newer rows, see `hydrateActiveChannelAttachments`).
     const keptPriorImages = new Set(
       allImageItems.filter(item => !item.isCurrentTurn).slice(-CHANNEL_RETAINED_PRIOR_IMAGE_PIXELS)
     )
-    const imageItems = allImageItems.filter(item => item.isCurrentTurn || keptPriorImages.has(item))
 
     // Same provenance identity as the Desktop path (`buildSourceMessageContentParts`):
     // the channel's delivery id, or the task id when the source carries none. An id
@@ -3366,9 +3373,22 @@ export class TaskExecutor {
     ]
     let hasImageParts = false
 
-    for (const item of imageItems) {
+    for (const item of allImageItems) {
       const mimeType: 'image/jpeg' | 'image/png' =
         item.fileReference.class === 'png' ? 'image/png' : 'image/jpeg'
+      const idAndName = `id=${quotePromptValue(item.row.attachment_id)} name=${quotePromptValue(item.fileReference.name)}`
+      const inPixelWindow = item.isCurrentTurn || keptPriorImages.has(item)
+      if (!inPixelWindow && item.row.visual_valid === 1) {
+        // No bytes are read for an image outside the pixel window. A resent
+        // copy is a current-turn row, which is always inside it.
+        parts.push({
+          type: 'text',
+          text: `[Channel image ${idAndName} is not attached to this turn. The user can send it again together with their question.]`,
+        })
+        continue
+      }
+      // Every other listed image: its label first, then exactly one part.
+      parts.push({ type: 'text', text: `[Channel image ${idAndName} follows]` })
       if (item.row.visual_valid !== 1) {
         parts.push({
           type: 'text',

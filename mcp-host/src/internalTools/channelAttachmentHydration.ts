@@ -299,7 +299,7 @@ function describeReadability(item: HydratedChannelAttachment): string {
   const ref = item.fileReference
   if (item.isImage) {
     if (item.row.visual_valid === 1) {
-      return `${ref.class} image (retained; visual inspection available on vision-capable models)`
+      return `${ref.class} image (retained)`
     }
     return `${ref.class} image (retained; unsupported image container framing for vision models, still saveable)`
   }
@@ -326,6 +326,12 @@ function describeReadability(item: HydratedChannelAttachment): string {
 export function buildAttachmentOnlyConfirmationReply(params: {
   received: readonly HydratedChannelAttachment[]
   ingestErrors?: readonly ChannelAttachmentIngestError[]
+  /**
+   * How many earlier images a later turn sends as pixels besides its own
+   * (`CHANNEL_RETAINED_PRIOR_IMAGE_PIXELS`). Passed in by the caller: the task
+   * executor imports this module, so importing its constant here is a cycle.
+   */
+  priorImagePixelLimit: number
 }): string {
   const lines: string[] = []
   const received = params.received
@@ -335,6 +341,13 @@ export function buildAttachmentOnlyConfirmationReply(params: {
     lines.push(received.length === 1 ? 'Received 1 file:' : `Received ${received.length} files:`)
     for (const item of received) {
       lines.push(`- ${quotePromptValue(item.fileReference.name)} — ${describeReadability(item)}`)
+    }
+    // No model call happens on this turn, so the reply promises nothing about
+    // what a model will see; it states the rule a later question follows.
+    if (received.some(item => item.isImage && item.row.visual_valid === 1)) {
+      lines.push(
+        `When you ask about images, I receive the images sent with that message and at most the ${params.priorImagePixelLimit} most recent earlier images, and only when the model in use accepts images and they fit its limits. To ask about an older image, send it again together with your question.`
+      )
     }
   }
 
