@@ -3,7 +3,9 @@ import express from 'express'
 import request from 'supertest'
 import {
   OidcAttemptRejectedError,
+  OidcCallerCancelledError,
   OidcCredentialConfigurationError,
+  OidcPersistenceFailure,
   OidcProviderIncompatibleError,
   OidcProviderUnavailableError,
 } from '../src/oidc/protocolResult.js'
@@ -203,5 +205,83 @@ describe('one log line per refused OIDC sign-in request', () => {
     const last = flowLog.warn.mock.calls[2]![0]
     expect(last).toMatchObject({ attemptReason: 'issuer-binding', suppressed: 1 })
     expect(flowLog.warn.mock.calls[0]![0]).not.toHaveProperty('suppressed')
+  })
+
+  it('throttles provider incompatibilities per cause for a full minute and logs the reason', async () => {
+    const network = new OidcProviderIncompatibleError('network', 'untrusted-endpoint')
+    const begin = vi
+      .fn()
+      .mockRejectedValueOnce(new OidcProviderIncompatibleError('pinned'))
+      .mockRejectedValueOnce(new OidcProviderIncompatibleError('site'))
+      .mockRejectedValueOnce(new OidcProviderIncompatibleError('pinned'))
+      .mockRejectedValueOnce(new OidcProviderIncompatibleError('pinned'))
+      .mockRejectedValueOnce(network)
+    let clock = 0
+    const app = appFor({ beginIdentityProofAttempt: begin }, () => clock)
+    for (const at of [0, 1_000, 59_999, 60_000, 60_000]) {
+      clock = at
+      const response = await request(app)
+        .post('/external/oidc/profile-flow/attempts')
+        .send({ browserBinding: BINDING })
+      expect(response.body).toEqual({ error: 'oidc_provider_incompatible' })
+    }
+    expect(begin).toHaveBeenCalledTimes(5)
+    expect(
+      flowLog.error.mock.calls.map(([fields]) => [fields.reason, fields.detail, fields.suppressed])
+    ).toEqual([
+      ['unsupported-provider-profile', 'pinned', undefined],
+      ['unsupported-provider-profile', 'site', undefined],
+      ['unsupported-provider-profile', 'pinned', 1],
+      ['untrusted-endpoint', 'network', undefined],
+    ])
+  })
+
+  it('fingerprints an attempt state with the first 16 hex characters of its SHA-256', () => {
+    expect(oidcAttemptFingerprint('abc')).toBe('ba7816bf8f01cfea')
+  })
+
+  it('logs the credential configuration error with the cancel route request context', async () => {
+    const cancel = vi.fn().mockRejectedValue(new OidcCredentialConfigurationError())
+    const app = appFor({ cancelIdentityProofAttempt: cancel })
+    const response = await request(app)
+      .post('/external/oidc/profile-flow/cancel')
+      .set('x-request-id', 'req-c')
+      .send({ state: STATE, browserBinding: BINDING })
+    expect(cancel).toHaveBeenCalledTimes(1)
+    expect(response.body).toEqual({ error: 'oidc_configuration_unavailable' })
+    expect(flowLog.error.mock.calls.map(([fields]) => fields)).toEqual([
+      {
+        event: 'oidc_provider_incompatible',
+        registrationId,
+        requestId: 'req-c',
+        errorClass: 'OidcCredentialConfigurationError',
+        reason: 'unsupported-provider-profile',
+        detail: 'OIDC provider credential is unavailable',
+      },
+    ])
+  })
+
+  it('logs no line for an unavailable provider, an unexpected error, storage or a cancelled operation', async () => {
+    const begin = vi
+      .fn()
+      .mockRejectedValueOnce(new OidcProviderIncompatibleError('control'))
+      .mockRejectedValueOnce(new Error(`connect failed ${SENTINEL_URL}`))
+      .mockRejectedValueOnce(new OidcPersistenceFailure('insert'))
+      .mockRejectedValueOnce(new OidcCallerCancelledError())
+    const app = appFor({ beginIdentityProofAttempt: begin })
+    const post = () =>
+      request(app).post('/external/oidc/profile-flow/attempts').send({ browserBinding: BINDING })
+
+    const control = await post()
+    expect(control.body).toEqual({ error: 'oidc_provider_incompatible' })
+    expect(flowLog.error).toHaveBeenCalledTimes(1)
+
+    expect((await post()).body).toEqual({ error: 'oidc_unavailable' })
+    expect((await post()).body).toEqual({ error: 'oidc_storage_unavailable' })
+    expect((await post()).body).toMatchObject({ error: 'oidc_operation_cancelled' })
+    expect(begin).toHaveBeenCalledTimes(4)
+    expect(flowLog.error).toHaveBeenCalledTimes(1)
+    expect(flowLog.warn).not.toHaveBeenCalled()
+    expect(loggedText()).not.toContain(SENTINEL_URL)
   })
 })
