@@ -418,10 +418,9 @@ secs_at_least() { [ "$CASE_SECS" -ge "$1" ]; }
 # count_is <n> <file> <exact line>
 count_is() { [ "$(grep -Fxc -- "$3" "$2" || true)" -eq "$1" ]; }
 count_at_least() { [ "$(grep -Fxc -- "$3" "$2" || true)" -ge "$1" ]; }
-# prefix_count_is / prefix_count_at_least <n> <file> <prefix>: lines that start with the prefix.
+# prefix_count_is <n> <file> <prefix>: lines that start with the prefix.
 prefix_count() { P="$2" awk 'index($0, ENVIRON["P"]) == 1 { n++ } END { print n + 0 }' "$1"; }
 prefix_count_is() { [ "$(prefix_count "$2" "$3")" -eq "$1" ]; }
-prefix_count_at_least() { [ "$(prefix_count "$2" "$3")" -ge "$1" ]; }
 # window_reads_is / window_reads_at_least <n>: reads of channel-reader's pod log
 # done after the replay. The lane reads the whole pod log, so the settle wait's
 # read before the replay is the same command line and is not counted.
