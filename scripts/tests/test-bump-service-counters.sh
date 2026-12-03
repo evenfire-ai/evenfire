@@ -176,6 +176,24 @@ expect_out 'a prerelease counter keeps its suffix' 0 \
 commit_all 'the release preparation'
 run_bump --since "$checkpoint"
 expect_out 'a raised prerelease counter is not bumped again' 0 "no service counters to bump since $checkpoint"
+# Versions it cannot order against the release's are named as such, not as going down: another
+# prerelease label, and a release with no version.
+checkpoint="$(git rev-parse HEAD)"
+write_package packages/workflow-sdk 1.0.38-rc.0
+echo three >packages/workflow-sdk/src/code.ts
+commit_all 'another prerelease label'
+run_bump --since "$checkpoint"
+expect_refusal 'another prerelease label is named as unorderable' \
+  "cannot order packages/workflow-sdk/package.json from 1.0.38-beta.0 at $checkpoint to 1.0.38-rc.0 at HEAD; bump it by hand or fix the version" ''
+printf '{\n  "name": "workflow-sdk"\n}\n' >packages/workflow-sdk/package.json
+commit_all 'a counter without a version'
+checkpoint="$(git rev-parse HEAD)"
+write_package packages/workflow-sdk 1.0.39
+echo four >packages/workflow-sdk/src/code.ts
+commit_all 'a version again'
+run_bump --since "$checkpoint"
+expect_refusal 'a release without a version is named as unorderable' \
+  "cannot order packages/workflow-sdk/package.json from (no version) at $checkpoint to 1.0.39 at HEAD; bump it by hand or fix the version" ''
 
 # A second run for the same release changes nothing. Uncommitted, it derives the same counters from
 # HEAD and writes the same bytes, so a release preparation that failed later can be re-run.
@@ -577,5 +595,5 @@ else
 fi
 
 printf 'bump-service-counters: %d checks, %d failed\n' "$TESTS_RUN" "$TESTS_FAILED"
-[ "$TESTS_RUN" -eq 44 ] || { echo "FAIL: expected 44 checks, ran $TESTS_RUN" >&2; exit 1; }
+[ "$TESTS_RUN" -eq 46 ] || { echo "FAIL: expected 46 checks, ran $TESTS_RUN" >&2; exit 1; }
 [ "$TESTS_FAILED" -eq 0 ]

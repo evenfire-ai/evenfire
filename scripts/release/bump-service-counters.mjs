@@ -143,8 +143,15 @@ export function bumpServiceCounters({ cwd, since }) {
     const from = String(head.version ?? '')
     const released = String(jsonAt(cwd, sinceCommit, packagePath).version ?? '')
     if (from !== released) {
+      const order = compareVersions(from, released)
       // Already raised for this release.
-      if (compareVersions(from, released) === 1) continue
+      if (order === 1) continue
+      if (order === null) {
+        // A missing version, or two prerelease labels on the same x.y.z.
+        throw new Error(
+          `cannot order ${packagePath} from ${released || '(no version)'} at ${since} to ${from || '(no version)'} at HEAD; bump it by hand or fix the version`
+        )
+      }
       throw new Error(
         `${packagePath} is ${from} at HEAD and ${released} at ${since}; service counters never go down`
       )
