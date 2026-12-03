@@ -27,7 +27,7 @@ import {
   codeChangedFor,
   compareVersions,
   counterRoots,
-  dependsOnJwtPolicy,
+  sharedRuntimePackagesOf,
 } from './service-counter-roots.mjs'
 
 const USAGE = 'usage: node scripts/release/bump-service-counters.mjs [--since <ref>]'
@@ -143,7 +143,7 @@ export function bumpServiceCounters({ cwd, since }) {
       continue
     }
     const head = jsonAt(cwd, 'HEAD', packagePath)
-    if (!codeChangedFor(root, files, dependsOnJwtPolicy(head, root))) continue
+    if (!codeChangedFor(root, files, sharedRuntimePackagesOf(head, root))) continue
     // A root added since the release ships its first counter as it is.
     if (!atSince.has(packagePath)) continue
 
