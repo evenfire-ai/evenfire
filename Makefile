@@ -87,7 +87,8 @@ TEST_SERVICES := \
 	packages/llm-provider-attempt-contract \
 	packages/action-context-contracts \
 	packages/llm-providers \
-	packages/grok-provider-attempt-contract
+	packages/grok-provider-attempt-contract \
+	packages/external-channel-contracts
 
 # ── Optional private infra (gcp-*, promotion) ──────────────────────────────
 -include Makefile.infra
@@ -136,7 +137,7 @@ test-unit-all: test-service-matrix ## Run unit tests across all services
 	@echo "All unit tests passed."
 
 .PHONY: test-service-matrix
-test-service-matrix: ## Check local test coverage against the CI service matrix
+test-service-matrix: ## Check local test coverage against the CI service matrix and sharded test jobs
 	@node scripts/dev/check-test-services.cjs $(TEST_SERVICES)
 
 .PHONY: autoresearch-checks

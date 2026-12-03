@@ -46,6 +46,11 @@ jobs:
             echo "$bad"
             exit 1
           fi
+      # Here because the ruleset requires this job, and it runs on every pull request with no path
+      # filter: this test pins the rules that keep the sharded test gates from passing by being
+      # skipped or softened, so a red pin blocks the merge.
+      - name: Test the sharded test gates
+        run: bash scripts/tests/test-ci-vitest-shard-gates.sh
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         if: github.event_name == 'pull_request' && github.base_ref == 'dev'
         with:
@@ -62,6 +67,506 @@ jobs:
       - name: Test the service version bump validator (pull requests into dev)
         if: github.event_name == 'pull_request' && github.base_ref == 'dev'
         run: bash scripts/tests/test-validate-release-version-bumps.sh
+
+  # ─── sharded test suites ──────────────────────────────────────────────────
+  # desktop-app, mcp-host and control-api are the slowest suites, so each one
+  # runs as two jobs instead of a `test` matrix leg. `<svc>-shards` runs the
+  # service's installs and `npm test -- --shard=k/N` on every shard. Shard 1
+  # also runs the once-only steps: build, typechecks and the extra node:test
+  # suites. `<svc>-gate` alone carries the required check name
+  # `Build / test / typecheck (<svc>)`. It runs with `if: always()` because
+  # GitHub counts a skipped required check as passing. It fails unless every
+  # shard job succeeded and every test file `vitest list` finds ran in exactly
+  # one shard report (scripts/ci/verify-vitest-shards.mjs). For mcp-host and
+  # control-api, it then runs the pinned-suite and pinned-case checks on the
+  # combined report. Every job here pins ubuntu-24.04 like `test`: Playwright
+  # 1.58 cannot install Chromium on ubuntu-26.04. Each Test step names
+  # `--reporter=github-actions`: explicit reporters turn off the one Vitest
+  # adds under GitHub Actions, which annotates failures on the PR.
+  desktop-app-shards:
+    name: Test shard (desktop-app ${{ matrix.shard }}/${{ strategy.job-total }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+          cache-dependency-path: desktop-app/package-lock.json
+
+      # Producer-backed suites execute real sibling source/tooling. Discover
+      # those dependencies from the test references so new consumers cannot
+      # silently fall outside a hand-maintained service matrix.
+      - name: Install producer-backed test dependencies
+        run: bash scripts/ci/install-test-producer-dependencies.sh desktop-app
+
+      # keytar is a native Desktop dependency. When its prebuild is unavailable,
+      # node-gyp requires libsecret development metadata on Linux.
+      - name: Install Desktop native build prerequisite
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install --yes libsecret-1-dev
+
+      - name: Install dependencies
+        working-directory: desktop-app
+        run: npm ci
+
+      # Desktop strict-pixel fixture checks consume the Host's locked native
+      # canvas dependency through mcp-host/package.json, and the Desktop unit
+      # suite runs mcp-host's real message admission through
+      # desktop-app/ui/src/hooks/domain/__tests__/__fixtures__/hostAdmissionAck.ts.
+      - name: Install Host dependencies for Desktop fixture checks
+        working-directory: mcp-host
+        run: npm ci
+
+      # The native GFS watch fixture imports control-api source through
+      # testSupport/gfsWatch, so its typecheck resolves control-api's packages.
+      - name: Install Control API dependencies for Desktop native fixture typecheck
+        working-directory: control-api
+        run: npm ci
+
+      - name: Verify Electron runtime
+        working-directory: desktop-app
+        run: npm run verify:electron
+
+      - name: Validate declared test inputs
+        if: matrix.shard == 1
+        run: node scripts/ci/certification-inputs.mjs check --scope matrix --service desktop-app
+
+      - name: Build
+        if: matrix.shard == 1
+        working-directory: desktop-app
+        run: npm run build
+
+      # The native Electron fixtures do not run in CI. The TypeScript one
+      # (test/native/*.ts) is typechecked so it cannot drift from the src/
+      # contracts it drives; the .cjs fixtures are not covered.
+      - name: Typecheck Desktop native test fixtures
+        if: matrix.shard == 1
+        working-directory: desktop-app
+        run: npm run typecheck:native
+
+      - name: Install Playwright Chromium
+        working-directory: desktop-app
+        run: npx playwright install --with-deps chromium
+
+      - name: Test subscription login privacy
+        if: matrix.shard == 1
+        run: node --test scripts/tests/subscription-private-ui-input.test.mjs
+
+      # Hermetic node:test suite of the chat-open benchmark harness (#1091).
+      - name: Test the chat-open benchmark harness
+        if: matrix.shard == 1
+        run: node scripts/tests/run-node-test-files.mjs desktop-app/scripts/bench-chat-open/benchmark.test.mjs desktop-app/scripts/update-shard-timings.test.mjs
+
+      # Hermetic subscription-image and Control API memory-calibration node:test
+      # suites. Their only installed dependency is mcp-host's @napi-rs/canvas,
+      # which this job installs for the Desktop fixture checks above.
+      - name: Test subscription image fixtures and memory calibration
+        if: matrix.shard == 1
+        run: |
+          node scripts/tests/run-node-test-files.mjs \
+            scripts/tests/subscription-image-coordinator.test.mjs \
+            scripts/tests/subscription-image-coordinator-regressions.test.mjs \
+            scripts/tests/subscription-image-runner.test.mjs \
+            scripts/tests/subscription-image-input-frames.test.mjs \
+            scripts/tests/subscription-t0-discovery.test.mjs \
+            scripts/tests/control-api-qa-runtime.test.mjs \
+            scripts/tests/measure-control-api-authorize-memory.test.mjs \
+            scripts/e2e/prepare-subscription-remaining-fixtures.test.mjs \
+            scripts/e2e/fixtures/subscription-image-provider.test.mjs
+
+      - name: List test files
+        if: matrix.shard == 1
+        working-directory: desktop-app
+        run: npx vitest list --filesOnly --json="$RUNNER_TEMP/files.json"
+
+      - name: Upload the test file list
+        if: matrix.shard == 1
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: vitest-desktop-app-files
+          path: ${{ runner.temp }}/files.json
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
+
+      - name: Test
+        working-directory: desktop-app
+        env:
+          SHARD: ${{ matrix.shard }}/${{ strategy.job-total }}
+        run: |
+          set -euo pipefail
+          npm test -- --shard="$SHARD" --reporter=default --reporter=github-actions --reporter=json --outputFile.json="$RUNNER_TEMP/report.json"
+
+      - name: Upload the shard report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: vitest-desktop-app-shard-${{ matrix.shard }}-of-${{ strategy.job-total }}
+          path: ${{ runner.temp }}/report.json
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
+
+      # Typecheck against the package's base tsconfig. Its `include` decides
+      # whether test files are covered: where it lists test dirs, this catches
+      # errors that tsconfig.build.json may exclude.
+      - name: Typecheck (tsc --noEmit)
+        if: matrix.shard == 1
+        working-directory: desktop-app
+        run: npx tsc --noEmit
+
+  desktop-app-gate:
+    name: Build / test / typecheck (desktop-app)
+    needs: desktop-app-shards
+    if: ${{ always() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version-file: .nvmrc
+      - name: Every shard job succeeded
+        env:
+          NEEDS_JSON: ${{ toJSON(needs) }}
+        run: node scripts/ci/verify-vitest-shards.mjs needs "$NEEDS_JSON"
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: vitest-desktop-app-*
+          path: ${{ runner.temp }}/vitest
+      - name: Every test file ran exactly once
+        run: >-
+          node scripts/ci/verify-vitest-shards.mjs reports --service desktop-app
+          --root "$GITHUB_WORKSPACE/desktop-app" --dir "$RUNNER_TEMP/vitest"
+          --combined "$RUNNER_TEMP/vitest-combined.json"
+
+  mcp-host-shards:
+    name: Test shard (mcp-host ${{ matrix.shard }}/${{ strategy.job-total }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+          cache-dependency-path: mcp-host/package-lock.json
+
+      # Producer-backed suites execute real sibling source/tooling. Discover
+      # those dependencies from the test references so new consumers cannot
+      # silently fall outside a hand-maintained service matrix.
+      - name: Install producer-backed test dependencies
+        run: bash scripts/ci/install-test-producer-dependencies.sh mcp-host
+
+      - name: Install dependencies
+        working-directory: mcp-host
+        run: npm ci
+
+      # The mcp-host images ship these faces, and the tests that set Arabic,
+      # Hebrew and Han text in a PDF fail in CI instead of skipping without them.
+      - name: Install the mcp-host image fonts
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends fonts-dejavu-core fonts-noto-core fonts-noto-cjk
+
+      # Host's native HTTP admission test imports each proxy server. Install the
+      # existing locked proxy dependencies on every shard of this otherwise
+      # isolated job.
+      - name: Install Codex proxy dependencies for Host integration
+        working-directory: codex-llm-proxy
+        run: npm ci
+
+      - name: Install Grok proxy dependencies for Host integration
+        working-directory: grok-llm-proxy
+        run: npm ci
+
+      - name: Validate declared test inputs
+        if: matrix.shard == 1
+        run: node scripts/ci/certification-inputs.mjs check --scope matrix --service mcp-host
+
+      - name: Build
+        if: matrix.shard == 1
+        working-directory: mcp-host
+        run: npm run build
+
+      - name: List test files
+        if: matrix.shard == 1
+        working-directory: mcp-host
+        run: npx vitest list --filesOnly --json="$RUNNER_TEMP/files.json"
+
+      - name: Upload the test file list
+        if: matrix.shard == 1
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: vitest-mcp-host-files
+          path: ${{ runner.temp }}/files.json
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
+
+      - name: Test
+        working-directory: mcp-host
+        env:
+          SHARD: ${{ matrix.shard }}/${{ strategy.job-total }}
+        run: |
+          set -euo pipefail
+          npm test -- --shard="$SHARD" --reporter=default --reporter=github-actions --reporter=json --outputFile.json="$RUNNER_TEMP/report.json"
+
+      - name: Upload the shard report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: vitest-mcp-host-shard-${{ matrix.shard }}-of-${{ strategy.job-total }}
+          path: ${{ runner.temp }}/report.json
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
+
+      # These node:test suites live outside service packages and resolve the MCP
+      # SDK from mcp-host's installed dependencies.
+      - name: Test Codex approved-tools fixtures and runner
+        if: matrix.shard == 1
+        run: |
+          node scripts/tests/run-node-test-files.mjs \
+            scripts/tests/run-node-test-files.test.mjs \
+            tests/e2e/fixtures/codex-subscription/approved-tools/server.test.mjs \
+            scripts/e2e/prepare-codex-approved-tools.test.mjs \
+            scripts/e2e/run-codex-approved-tools.test.mjs \
+            scripts/e2e/desktop-login-seed.test.mjs \
+            scripts/e2e/approved-tools-image-proof.test.mjs \
+            scripts/e2e/approved-tools-restoration.test.mjs \
+            scripts/e2e/approved-tools-control-api-lifecycle.test.mjs \
+            scripts/e2e/approved-tools-connection-journal.test.mjs \
+            tests/e2e/fixtures/codex-subscription/approved-tools-setup/identity-lifecycle.test.mjs \
+            tests/e2e/fixtures/codex-subscription/approved-tools-oauth/provider.test.mjs \
+            scripts/e2e/approved-tools-resource-cleanup.test.mjs \
+            tests/e2e/fixtures/codex-subscription/approved-tools-workflow/index.test.mjs
+
+      # Image-capabilities (issue #654) node:test fixtures. The pixel-fixture
+      # unit proves the fixture contract and the SDK test drives the compiled
+      # OpenAICompatibleProvider against the production serializer. Both
+      # depend on Host's built dist/, so the step runs after `Build` and after
+      # `Test Codex approved-tools fixtures and runner` (same registration
+      # pattern as the approved-tools lane).
+      - name: Test image-capabilities fixtures and runner
+        if: matrix.shard == 1
+        run: |
+          node scripts/tests/run-node-test-files.mjs \
+            scripts/e2e/image-capabilities-fixture.test.mjs \
+            tests/e2e/fixtures/image-capabilities/provider.test.mjs \
+            tests/e2e/fixtures/image-capabilities/sdk.test.mjs
+
+      # Typecheck against the package's base tsconfig. Its `include` decides
+      # whether test files are covered: where it lists test dirs, this catches
+      # errors that tsconfig.build.json may exclude.
+      - name: Typecheck (tsc --noEmit)
+        if: matrix.shard == 1
+        working-directory: mcp-host
+        run: npx tsc --noEmit
+
+  mcp-host-gate:
+    name: Build / test / typecheck (mcp-host)
+    needs: mcp-host-shards
+    if: ${{ always() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version-file: .nvmrc
+      - name: Every shard job succeeded
+        env:
+          NEEDS_JSON: ${{ toJSON(needs) }}
+        run: node scripts/ci/verify-vitest-shards.mjs needs "$NEEDS_JSON"
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: vitest-mcp-host-*
+          path: ${{ runner.temp }}/vitest
+      - name: Every test file ran exactly once
+        run: >-
+          node scripts/ci/verify-vitest-shards.mjs reports --service mcp-host
+          --root "$GITHUB_WORKSPACE/mcp-host" --dir "$RUNNER_TEMP/vitest"
+          --combined "$RUNNER_TEMP/vitest-combined.json"
+      # PINNED_SUITES lists test files that must run and pass. PINNED_CASES
+      # lists exact fullName witnesses that must survive merges. Both checks
+      # read the combined Vitest JSON report of every shard, not console
+      # output: a file whose tests are all skipped is still printed by name.
+      - name: Pinned suites and cases ran and passed
+        env:
+          PINNED_SUITES: gfsClient.retry429.test.ts logPayloadKeys.test.ts taskExecutor.test.ts
+          PINNED_CASES: scripts/ci/pinned-vitest-cases/mcp-host.json
+        run: |
+          set -euo pipefail
+          # shellcheck disable=SC2086 # one argument per pinned file name
+          node scripts/ci/assert-pinned-vitest-suites.mjs "$RUNNER_TEMP/vitest-combined.json" $PINNED_SUITES
+          node scripts/ci/assert-pinned-vitest-suites.mjs --cases "$RUNNER_TEMP/vitest-combined.json" "$PINNED_CASES"
+
+  control-api-shards:
+    name: Test shard (control-api ${{ matrix.shard }}/${{ strategy.job-total }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+          cache-dependency-path: control-api/package-lock.json
+
+      # workflow-recipes, control-api and packages/workflow-sdk all consume
+      # @clerum/workflow-runtime-core via a `file:../packages/workflow-runtime-core`
+      # dependency. Build that package first so its dist/ exists before the service's
+      # `npm ci` links it in — otherwise the build fails with TS2307
+      # "Cannot find module '@clerum/workflow-runtime-core'".
+      - name: Install workflow-runtime-core dependencies
+        working-directory: packages/workflow-runtime-core
+        run: npm ci
+
+      - name: Build workflow-runtime-core
+        working-directory: packages/workflow-runtime-core
+        run: npm run build
+
+      # Producer-backed suites execute real sibling source/tooling. Discover
+      # those dependencies from the test references so new consumers cannot
+      # silently fall outside a hand-maintained service matrix.
+      - name: Install producer-backed test dependencies
+        run: bash scripts/ci/install-test-producer-dependencies.sh control-api
+
+      # This mounted Control API test also exercises rpc-proxy's real HTTP
+      # consumer, so service-only CI must materialize that producer package.
+      - name: Install RPC Proxy dependencies for Control API admission transport test
+        working-directory: rpc-proxy
+        run: npm ci
+
+      - name: Install dependencies
+        working-directory: control-api
+        run: npm ci
+
+      # Cross-service integration tests import RPC Proxy source directly, whose
+      # config now loads the shared JWT policy package from its own node_modules.
+      - name: Install RPC Proxy dependencies for Control API tests
+        working-directory: rpc-proxy
+        run: npm ci
+
+      - name: Install External REST contract-test dependencies
+        working-directory: external-rest-api
+        run: npm ci
+
+      - name: Build External REST composed HTTP child
+        working-directory: external-rest-api
+        run: npm run build
+
+      - name: Validate declared test inputs
+        if: matrix.shard == 1
+        run: node scripts/ci/certification-inputs.mjs check --scope matrix --service control-api
+
+      - name: Build
+        if: matrix.shard == 1
+        working-directory: control-api
+        run: npm run build
+
+      - name: Typecheck JWT policy consumer contracts
+        if: matrix.shard == 1
+        working-directory: control-api
+        run: npm run typecheck:jwt-contract
+
+      - name: List test files
+        if: matrix.shard == 1
+        working-directory: control-api
+        run: npx vitest list --filesOnly --json="$RUNNER_TEMP/files.json"
+
+      - name: Upload the test file list
+        if: matrix.shard == 1
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: vitest-control-api-files
+          path: ${{ runner.temp }}/files.json
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
+
+      - name: Test
+        working-directory: control-api
+        env:
+          SHARD: ${{ matrix.shard }}/${{ strategy.job-total }}
+        run: |
+          set -euo pipefail
+          npm test -- --shard="$SHARD" --reporter=default --reporter=github-actions --reporter=json --outputFile.json="$RUNNER_TEMP/report.json"
+
+      - name: Upload the shard report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: vitest-control-api-shard-${{ matrix.shard }}-of-${{ strategy.job-total }}
+          path: ${{ runner.temp }}/report.json
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
+
+      # Typecheck against the package's base tsconfig. Its `include` decides
+      # whether test files are covered: where it lists test dirs, this catches
+      # errors that tsconfig.build.json may exclude. control-api's includes
+      # src/** only, so its test files are not typechecked here.
+      - name: Typecheck (tsc --noEmit)
+        if: matrix.shard == 1
+        working-directory: control-api
+        run: npx tsc --noEmit
+
+  control-api-gate:
+    name: Build / test / typecheck (control-api)
+    needs: control-api-shards
+    if: ${{ always() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version-file: .nvmrc
+      - name: Every shard job succeeded
+        env:
+          NEEDS_JSON: ${{ toJSON(needs) }}
+        run: node scripts/ci/verify-vitest-shards.mjs needs "$NEEDS_JSON"
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: vitest-control-api-*
+          path: ${{ runner.temp }}/vitest
+      - name: Every test file ran exactly once
+        run: >-
+          node scripts/ci/verify-vitest-shards.mjs reports --service control-api
+          --root "$GITHUB_WORKSPACE/control-api" --dir "$RUNNER_TEMP/vitest"
+          --combined "$RUNNER_TEMP/vitest-combined.json"
+      # PINNED_SUITES lists test files that must run and pass. PINNED_CASES
+      # lists exact fullName witnesses that must survive merges. Both checks
+      # read the combined Vitest JSON report of every shard, not console
+      # output: a file whose tests are all skipped is still printed by name.
+      - name: Pinned suites and cases ran and passed
+        env:
+          PINNED_SUITES: helpers.realPostgresTeardown.test.ts routes.mcp-host.llmProviderAttempts.test.ts passwordRecovery.http.contract.test.ts
+          PINNED_CASES: scripts/ci/pinned-vitest-cases/control-api.json
+        run: |
+          set -euo pipefail
+          # shellcheck disable=SC2086 # one argument per pinned file name
+          node scripts/ci/assert-pinned-vitest-suites.mjs "$RUNNER_TEMP/vitest-combined.json" $PINNED_SUITES
+          node scripts/ci/assert-pinned-vitest-suites.mjs --cases "$RUNNER_TEMP/vitest-combined.json" "$PINNED_CASES"
 
   node-runtime-images:
     name: Node image runtime (${{ matrix.variant.name }}, ${{ matrix.arch }})
@@ -129,14 +634,15 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Every service with a `test` script belongs here. Keep in sync with
-        # TEST_SERVICES in the root Makefile — a service in one but not the other
-        # means its tests run in only half the places contributors look.
+        # Every service with a `test` script belongs here, except desktop-app,
+        # mcp-host and control-api: they run in their shard jobs above instead
+        # (`<svc>-shards` and `<svc>-gate`) and still count toward TEST_SERVICES.
+        # Keep in sync with TEST_SERVICES in the root Makefile — a service in one
+        # but not the other means its tests run in only half the places
+        # contributors look.
         service:
-          - mcp-host
           - channel-reader
           - host-context-controller
-          - control-api
           - mcp-proxy
           - workflow-recipes
           - gfs-controller
@@ -148,7 +654,6 @@ jobs:
           - stdio-bridge
           - external-rest-api
           - profile-ui
-          - desktop-app
           - mcp-servers
           - mcp-servers/web-search
           - packages/desktop-app-links
@@ -162,17 +667,12 @@ jobs:
           - packages/grok-provider-attempt-contract
           - packages/codex-catalog-projection
           - packages/action-context-contracts
+          - packages/external-channel-contracts
           - codex-llm-proxy
           - grok-llm-proxy
         include:
           - service: gfs-controller
             pinned_suites: serve.agentRateLimit.test.ts
-          - service: mcp-host
-            pinned_suites: gfsClient.retry429.test.ts logPayloadKeys.test.ts taskExecutor.test.ts
-            pinned_cases: ../scripts/ci/pinned-vitest-cases/mcp-host.json
-          - service: control-api
-            pinned_suites: helpers.realPostgresTeardown.test.ts routes.mcp-host.llmProviderAttempts.test.ts passwordRecovery.http.contract.test.ts
-            pinned_cases: ../scripts/ci/pinned-vitest-cases/control-api.json
           - service: external-rest-api
             pinned_suites: invitations.passwordRecovery.public.test.ts mixedVersion.baseControlApi.test.ts
           - service: codex-llm-proxy
@@ -197,12 +697,12 @@ jobs:
       # `npm ci` links it in — otherwise the build fails with TS2307
       # "Cannot find module '@clerum/workflow-runtime-core'".
       - name: Install workflow-runtime-core dependencies
-        if: matrix.service == 'workflow-recipes' || matrix.service == 'control-api' || matrix.service == 'packages/workflow-sdk'
+        if: matrix.service == 'workflow-recipes' || matrix.service == 'packages/workflow-sdk'
         working-directory: packages/workflow-runtime-core
         run: npm ci
 
       - name: Build workflow-runtime-core
-        if: matrix.service == 'workflow-recipes' || matrix.service == 'control-api' || matrix.service == 'packages/workflow-sdk'
+        if: matrix.service == 'workflow-recipes' || matrix.service == 'packages/workflow-sdk'
         working-directory: packages/workflow-runtime-core
         run: npm run build
 
@@ -212,18 +712,6 @@ jobs:
       - name: Install producer-backed test dependencies
         run: bash scripts/ci/install-test-producer-dependencies.sh "${{ matrix.service }}"
 
-      # This mounted Control API test also exercises rpc-proxy's real HTTP
-      # consumer, so service-only CI must materialize that producer package.
-      - name: Install RPC Proxy dependencies for Control API admission transport test
-        if: matrix.service == 'control-api'
-        working-directory: rpc-proxy
-        run: npm ci
-
-      # keytar is a native Desktop dependency. When its prebuild is unavailable,
-      # node-gyp requires libsecret development metadata on Linux.
-      - name: Install Desktop native build prerequisite
-        if: matrix.service == 'desktop-app' && runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install --yes libsecret-1-dev
       # profile-ui consumes the source-only shared frontend package through a file
       # link. Install the package's own React type dependencies before Next follows
       # that link to its real path; a consumer-only install cannot resolve them from
@@ -237,13 +725,6 @@ jobs:
         working-directory: ${{ matrix.service }}
         run: npm ci
 
-      # Cross-service integration tests import RPC Proxy source directly, whose
-      # config now loads the shared JWT policy package from its own node_modules.
-      - name: Install RPC Proxy dependencies for Control API tests
-        if: matrix.service == 'control-api'
-        working-directory: rpc-proxy
-        run: npm ci
-
       - name: Test Playwright MCP cluster probe (hermetic)
         if: matrix.service == 'host-context-controller'
         run: >-
@@ -251,63 +732,12 @@ jobs:
           scripts/e2e/playwright-mcp-cluster-probe.test.mjs
           scripts/e2e/test/playwright-mcp-cluster-runtime.test.mjs
 
-      # The mcp-host images ship these faces, and the tests that set Arabic,
-      # Hebrew and Han text in a PDF fail in CI instead of skipping without them.
-      - name: Install the mcp-host image fonts
-        if: matrix.service == 'mcp-host'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends fonts-dejavu-core fonts-noto-core fonts-noto-cjk
-
-      - name: Install External REST contract-test dependencies
-        if: matrix.service == 'control-api'
-        working-directory: external-rest-api
-        run: npm ci
-
-      - name: Build External REST composed HTTP child
-        if: matrix.service == 'control-api'
-        working-directory: external-rest-api
-        run: npm run build
-
       # Inherited entity-change contracts still import Control API sources.
       # directly, so install the producer's dependencies in this isolated job.
       - name: Install Control API producer dependencies
         if: matrix.service == 'external-rest-api'
         working-directory: control-api
         run: npm ci
-
-      # Desktop strict-pixel fixture checks consume the Host's locked native
-      # canvas dependency through mcp-host/package.json, and the Desktop unit
-      # suite runs mcp-host's real message admission through
-      # desktop-app/ui/src/hooks/domain/__tests__/__fixtures__/hostAdmissionAck.ts.
-      - name: Install Host dependencies for Desktop fixture checks
-        if: matrix.service == 'desktop-app'
-        working-directory: mcp-host
-        run: npm ci
-
-      # The native GFS watch fixture imports control-api source through
-      # testSupport/gfsWatch, so its typecheck resolves control-api's packages.
-      - name: Install Control API dependencies for Desktop native fixture typecheck
-        if: matrix.service == 'desktop-app'
-        working-directory: control-api
-        run: npm ci
-
-      # Host's native HTTP admission test imports each proxy server. Install the
-      # existing locked proxy dependencies on this otherwise isolated matrix job.
-      - name: Install Codex proxy dependencies for Host integration
-        if: matrix.service == 'mcp-host'
-        working-directory: codex-llm-proxy
-        run: npm ci
-
-      - name: Install Grok proxy dependencies for Host integration
-        if: matrix.service == 'mcp-host'
-        working-directory: grok-llm-proxy
-        run: npm ci
-
-      - name: Verify Electron runtime
-        if: matrix.service == 'desktop-app'
-        working-directory: desktop-app
-        run: npm run verify:electron
 
       - name: Validate declared test inputs
         env:
@@ -319,56 +749,17 @@ jobs:
         run: npm run build
 
       - name: Typecheck JWT policy consumer contracts
-        if: matrix.service == 'control-api' || matrix.service == 'rpc-proxy' || matrix.service == 'external-rest-api'
+        if: matrix.service == 'rpc-proxy' || matrix.service == 'external-rest-api'
         working-directory: ${{ matrix.service }}
         run: npm run typecheck:jwt-contract
-
-      # The native Electron fixtures do not run in CI. The TypeScript one
-      # (test/native/*.ts) is typechecked so it cannot drift from the src/
-      # contracts it drives; the .cjs fixtures are not covered.
-      - name: Typecheck Desktop native test fixtures
-        if: matrix.service == 'desktop-app'
-        working-directory: desktop-app
-        run: npm run typecheck:native
 
       - name: Build Profile UI image builder stage
         if: matrix.service == 'profile-ui'
         run: timeout 900s docker build --target builder -f profile-ui/Dockerfile .
 
-      - name: Install Playwright Chromium
-        if: matrix.service == 'desktop-app'
-        working-directory: desktop-app
-        run: npx playwright install --with-deps chromium
-
-      - name: Test subscription login privacy
-        if: matrix.service == 'desktop-app'
-        run: node --test scripts/tests/subscription-private-ui-input.test.mjs
-
-      # Hermetic node:test suite of the chat-open benchmark harness (#1091).
-      - name: Test the chat-open benchmark harness
-        if: matrix.service == 'desktop-app'
-        run: node scripts/tests/run-node-test-files.mjs desktop-app/scripts/bench-chat-open/benchmark.test.mjs
-
-      # Hermetic subscription-image and Control API memory-calibration node:test
-      # suites. Their only installed dependency is mcp-host's @napi-rs/canvas,
-      # which this leg installs for the Desktop fixture checks above.
-      - name: Test subscription image fixtures and memory calibration
-        if: matrix.service == 'desktop-app'
-        run: |
-          node scripts/tests/run-node-test-files.mjs \
-            scripts/tests/subscription-image-coordinator.test.mjs \
-            scripts/tests/subscription-image-coordinator-regressions.test.mjs \
-            scripts/tests/subscription-image-runner.test.mjs \
-            scripts/tests/subscription-image-input-frames.test.mjs \
-            scripts/tests/subscription-t0-discovery.test.mjs \
-            scripts/tests/control-api-qa-runtime.test.mjs \
-            scripts/tests/measure-control-api-authorize-memory.test.mjs \
-            scripts/e2e/prepare-subscription-remaining-fixtures.test.mjs \
-            scripts/e2e/fixtures/subscription-image-provider.test.mjs
-
-      - name: Test the pinned-suite checker
+      - name: Test the pinned-suite checker and the shard verifier
         if: matrix.service == 'gfs-controller'
-        run: node scripts/tests/run-node-test-files.mjs scripts/ci/assert-pinned-vitest-suites.test.mjs
+        run: node scripts/tests/run-node-test-files.mjs scripts/ci/assert-pinned-vitest-suites.test.mjs scripts/ci/verify-vitest-shards.test.mjs
 
       # PINNED_SUITES lists test files that must run and pass. PINNED_CASES
       # optionally lists exact fullName witnesses that must survive merges. Both
@@ -458,44 +849,9 @@ jobs:
             docker image inspect issue198-ci-image:test --format '{{.Id}}')"
           node test/run-network.mjs --image "$web_search_image_id"
 
-      # These node:test suites live outside service packages and resolve the MCP
-      # SDK from mcp-host's installed dependencies.
-      - name: Test Codex approved-tools fixtures and runner
-        if: matrix.service == 'mcp-host'
-        run: |
-          node scripts/tests/run-node-test-files.mjs \
-            scripts/tests/run-node-test-files.test.mjs \
-            tests/e2e/fixtures/codex-subscription/approved-tools/server.test.mjs \
-            scripts/e2e/prepare-codex-approved-tools.test.mjs \
-            scripts/e2e/run-codex-approved-tools.test.mjs \
-            scripts/e2e/desktop-login-seed.test.mjs \
-            scripts/e2e/approved-tools-image-proof.test.mjs \
-            scripts/e2e/approved-tools-restoration.test.mjs \
-            scripts/e2e/approved-tools-control-api-lifecycle.test.mjs \
-            scripts/e2e/approved-tools-connection-journal.test.mjs \
-            tests/e2e/fixtures/codex-subscription/approved-tools-setup/identity-lifecycle.test.mjs \
-            tests/e2e/fixtures/codex-subscription/approved-tools-oauth/provider.test.mjs \
-            scripts/e2e/approved-tools-resource-cleanup.test.mjs \
-            tests/e2e/fixtures/codex-subscription/approved-tools-workflow/index.test.mjs
-
-      # Image-capabilities (issue #654) node:test fixtures. The pixel-fixture
-      # unit proves the fixture contract and the SDK test drives the compiled
-      # OpenAICompatibleProvider against the production serializer. Both
-      # depend on Host's built dist/, so the step runs after `Build` and after
-      # `Test Codex approved-tools fixtures and runner` (same registration
-      # pattern as the approved-tools lane).
-      - name: Test image-capabilities fixtures and runner
-        if: matrix.service == 'mcp-host'
-        run: |
-          node scripts/tests/run-node-test-files.mjs \
-            scripts/e2e/image-capabilities-fixture.test.mjs \
-            tests/e2e/fixtures/image-capabilities/provider.test.mjs \
-            tests/e2e/fixtures/image-capabilities/sdk.test.mjs
-
       # Typecheck against each package's base tsconfig. Its `include` decides
       # whether test files are covered: where it lists test dirs, this catches
-      # errors that tsconfig.build.json may exclude. control-api's includes
-      # src/** only, so its test files are not typechecked here.
+      # errors that tsconfig.build.json may exclude.
       #
       # mcp-servers is skipped: it has no root tsconfig.json (only the web-search and
       # doc-generator sub-projects have one), so `tsc --noEmit` there resolves no
@@ -510,11 +866,16 @@ jobs:
       # llm-providers, and codex-catalog-projection are the same shape:
       # hand-authored .cjs + .d.ts, no tsconfig; node --test keeps the
       # types aligned with the runtime.
+      # external-channel-contracts is that shape too. Its node --test compares the
+      # exported names, and the literal sets its literal test lists (as sets), of
+      # index.cjs with those declared in index.d.ts. Not compared: the outcome,
+      # kind and ver literals, which literal belongs to which union variant,
+      # nullability and optionality. This job does not compile the declared types.
       # llm-providers is that shape too (index.cjs + imageInput.cjs + index.d.ts,
       # no tsconfig and no typescript dependency), so `npx tsc` there would fetch
       # the unrelated `tsc` package from the registry instead of typechecking.
       - name: Typecheck (tsc --noEmit)
-        if: matrix.service != 'mcp-servers' && matrix.service != 'packages/desktop-app-links' && matrix.service != 'packages/gfs-interaction-policy' && matrix.service != 'packages/network-policy-core' && matrix.service != 'packages/jwt-key-policy' && matrix.service != 'packages/llm-provider-attempt-contract' && matrix.service != 'packages/grok-provider-attempt-contract' && matrix.service != 'packages/llm-providers' && matrix.service != 'packages/codex-catalog-projection' && matrix.service != 'packages/action-context-contracts'
+        if: matrix.service != 'mcp-servers' && matrix.service != 'packages/desktop-app-links' && matrix.service != 'packages/gfs-interaction-policy' && matrix.service != 'packages/network-policy-core' && matrix.service != 'packages/jwt-key-policy' && matrix.service != 'packages/llm-provider-attempt-contract' && matrix.service != 'packages/grok-provider-attempt-contract' && matrix.service != 'packages/llm-providers' && matrix.service != 'packages/codex-catalog-projection' && matrix.service != 'packages/action-context-contracts' && matrix.service != 'packages/external-channel-contracts'
         working-directory: ${{ matrix.service }}
         run: npx tsc --noEmit
 
@@ -1270,8 +1631,9 @@ jobs:
           scripts/e2e/e2e-stateless-suspend-wake.test.mjs
           deploy/scripts/host-layout-merge.test.mjs
 
-      # make test-service-matrix fails when Makefile TEST_SERVICES and the
-      # `test` job's service matrix above drift apart.
+      # make test-service-matrix fails when Makefile TEST_SERVICES drifts from
+      # the `test` job's service matrix plus the sharded services' gate and
+      # shard jobs.
       - name: Test local measurement gate and test-service parity
         run: |
           node scripts/tests/run-node-test-files.mjs \

@@ -583,6 +583,34 @@ describe('XLSX streaming read (zach88 M1)', () => {
     expect(job.outcome.stoppedBy).toBe('max_rows')
   }
 
+  /**
+   * A sampled peak also holds garbage the collector has not reclaimed yet. On a
+   * CPU-starved CI runner that once read 101 MiB of growth from a parser that
+   * retains nothing (local runs read 4 to 14 MiB). The least of three peaks per
+   * size drops such a one-off spike; a parser that retains the sheet adds its
+   * growth to every run, so it still fails the bound.
+   */
+  const PEAK_RUNS = 3
+
+  async function leastPeakJob(
+    bytes: Buffer,
+    limits: ReturnType<typeof documentLimits>,
+    rowCount: number
+  ): Promise<{ least: ObservedJob; peaks: number[] }> {
+    const jobs: ObservedJob[] = []
+    for (let run = 0; run < PEAK_RUNS; run++) {
+      const job = await observedJob(bytes, limits)
+      expectWindow(job, rowCount)
+      expect(job.maxSampledResidentBytes).toBeGreaterThan(0)
+      jobs.push(job)
+    }
+    const peaks = jobs.map(job => job.maxSampledResidentBytes)
+    const least = jobs.reduce((a, b) =>
+      b.maxSampledResidentBytes < a.maxSampledResidentBytes ? b : a
+    )
+    return { least, peaks }
+  }
+
   it('keeps the child resident footprint flat between 150k and 15k rows', async () => {
     const limits = documentLimits({
       maxRowsPerCall: 5_000,
@@ -594,12 +622,10 @@ describe('XLSX streaming read (zach88 M1)', () => {
     })
     // The Host RSS of this vitest process says nothing about the child: the
     // runner's `maxSampledResidentBytes` is sampled from the child itself.
-    const large = await observedJob(await streamingWorkbook(150_000), limits)
-    const small = await observedJob(await streamingWorkbook(15_000), limits)
-    expectWindow(large, 150_000)
-    expectWindow(small, 15_000)
-    expect(large.maxSampledResidentBytes).toBeGreaterThan(0)
-    expect(small.maxSampledResidentBytes).toBeGreaterThan(0)
+    const largeRuns = await leastPeakJob(await streamingWorkbook(150_000), limits, 150_000)
+    const smallRuns = await leastPeakJob(await streamingWorkbook(15_000), limits, 15_000)
+    const large = largeRuns.least
+    const small = smallRuns.least
     const growth = large.maxSampledResidentBytes - small.maxSampledResidentBytes
     // Mutation: a parser that retained the sheet added 108 MiB to the 150k
     // child in the local mutation check (six numeric cells per row), far over
@@ -610,14 +636,16 @@ describe('XLSX streaming read (zach88 M1)', () => {
         JSON.stringify({
           largeRows: 150_000,
           largeSampledBytes: large.maxSampledResidentBytes,
+          largePeaks: largeRuns.peaks,
           smallRows: 15_000,
           smallSampledBytes: small.maxSampledResidentBytes,
+          smallPeaks: smallRuns.peaks,
           growth,
           bound: 32 * 1_048_576,
         }) +
         '\n'
     )
-  }, 120_000)
+  }, 300_000)
 })
 
 describe('XLSX writer dialects', () => {

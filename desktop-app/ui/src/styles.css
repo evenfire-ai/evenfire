@@ -3723,16 +3723,6 @@ body.sidebar-resizing {
   line-height: 1.15;
 }
 
-.agent-row-description {
-  color: var(--text-muted);
-  font-size: var(--font-size-md);
-  line-height: 1.2;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  max-width: min(48vw, 420px);
-}
-
 .agent-row-main:hover:enabled {
   transform: none;
   filter: none;
@@ -3750,8 +3740,12 @@ body.sidebar-resizing {
 }
 
 .agent-row-icon svg {
-  width: 15px;
-  height: 15px;
+  /* 16px puts the box on whole-pixel margins inside the 28px circle
+   * (6px each side, not 6.5px): at fractional display zooms the glyph's
+   * sub-pixel-sized ears and eyes rasterize with less left/right
+   * asymmetry, so the robot reads centered instead of a hair left. */
+  width: 16px;
+  height: 16px;
 }
 
 :root[data-theme='light'] .agent-row-icon {
@@ -4505,43 +4499,82 @@ body.sidebar-resizing {
   gap: var(--space-1);
 }
 
-.agent-workspace-agent-breadcrumb-actions {
+/* Bounded by its crumb, so inside a narrow rail the title shrinks (with an
+ * ellipsis) instead of pushing the actions trigger past the clipped edge. */
+.agent-workspace-conversation-actions {
   display: inline-flex;
   align-items: center;
   gap: var(--space-1);
   min-width: 0;
+  max-width: 100%;
 }
 
-.agent-workspace-agent-route-menu {
-  position: relative;
+/* A long title truncates so the actions trigger stays reachable; the full title
+ * remains in the crumb's `title` attribute. It can also shrink inside a crumb
+ * that is narrower than its content (the chat drawer rules below). */
+.agent-workspace-conversation-title {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 32ch;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Inline title editor (Rename): the crumb's own type on the shared text input,
+ * in a field as tall as the actions trigger so the header row does not jump.
+ * The compound selector outspecifies the input's own `.ui-control` rule, which
+ * is declared later in this file. */
+.ui-control.agent-workspace-conversation-rename-input {
+  width: 32ch;
+  min-width: 0;
+  min-height: 28px;
+  border: 1px solid rgba(var(--accent-rgb), 0.6);
+  border-radius: var(--radius-sm);
+  background: rgba(var(--panel-rgb), 0.92);
+  color: var(--text);
+  font: inherit;
+  font-size: var(--font-size-lg);
+  font-weight: var(--font-weight-semibold);
+  line-height: 1.2;
+  padding: 0 var(--space-1-5);
+}
+
+.ui-control.agent-workspace-conversation-rename-input:focus-visible {
+  outline: 2px solid rgba(var(--focus-rgb), 0.42);
+  outline-offset: 1px;
+}
+
+.agent-workspace-conversation-menu {
   display: inline-flex;
   align-items: center;
   flex: 0 0 auto;
-  z-index: calc(var(--layer-dropdown) + 90);
 }
 
-.agent-workspace-agent-route-trigger.ui-icon-button {
+.agent-workspace-conversation-menu-trigger.ui-icon-button {
   width: 28px;
   height: 28px;
   min-height: 28px;
   color: var(--text-dim);
 }
 
-.agent-workspace-agent-route-trigger.ui-icon-button:hover:enabled,
-.agent-workspace-agent-route-trigger.ui-icon-button:focus-visible {
+.agent-workspace-conversation-menu-trigger.ui-icon-button:hover:enabled,
+.agent-workspace-conversation-menu-trigger.ui-icon-button:focus-visible {
   color: var(--text);
 }
 
-.agent-workspace-agent-route-trigger.ui-icon-button svg {
+.agent-workspace-conversation-menu-trigger.ui-icon-button svg {
   width: 16px;
   height: 16px;
   fill: currentColor;
 }
 
-.agent-workspace-agent-route-menu-panel {
-  position: absolute;
-  left: 0;
-  top: calc(100% + var(--space-1));
+/* Portaled to <body> and placed by `useFlyoutPosition`, which confines it to
+ * the chat drawer (to the viewport outside it): the drawer clips whatever
+ * passes its edge, so a panel anchored to the trigger would be cut off
+ * whenever the title is long. */
+.agent-workspace-conversation-menu-panel {
+  position: fixed;
   width: max-content;
   min-width: 170px;
   display: grid;
@@ -4551,10 +4584,10 @@ body.sidebar-resizing {
   background: var(--bg-elev-2);
   box-shadow: 0 16px 28px rgba(var(--overlay-rgb), 0.36);
   padding: var(--space-1);
-  z-index: calc(var(--layer-dropdown) + 100);
+  z-index: calc(var(--layer-dropdown) + 1100);
 }
 
-.agent-workspace-agent-route-menu-item {
+.agent-workspace-conversation-menu-item {
   min-height: 30px;
 }
 
@@ -9142,16 +9175,13 @@ button.page-breadcrumb-link {
   cursor: pointer;
 }
 
+/* A crumb is a text link: hovering underlines it and nothing else. The global
+ * `button:hover:enabled` accent background is kept out on purpose. */
 button.page-breadcrumb-link:hover:enabled {
   transform: none;
   filter: none;
-  color: var(--text);
+  background: transparent;
   text-decoration: underline;
-}
-
-button.page-breadcrumb-link--plain-action:hover:enabled {
-  color: var(--text-dim);
-  text-decoration: none;
 }
 
 .page-breadcrumb-link.is-current {
@@ -9253,7 +9283,7 @@ button.page-breadcrumb-link--plain-action:hover:enabled {
   padding: var(--space-1) var(--space-1-5);
 }
 
-.agent-workspace-agent-route-menu-panel,
+.agent-workspace-conversation-menu-panel,
 .resource-breadcrumb-menu {
   -webkit-backdrop-filter: none;
   backdrop-filter: none;
@@ -10896,6 +10926,11 @@ button.page-breadcrumb-link--plain-action:hover:enabled {
   display: grid;
   gap: var(--space-1-5);
   width: min(320px, calc(100% - 24px));
+}
+
+.toast-stack--bottom {
+  top: auto;
+  bottom: var(--space-3);
 }
 
 .toast {
@@ -13739,6 +13774,25 @@ pre {
   min-width: 0;
 }
 
+/* The breadcrumb uses the rail's full width in the drawer. It has no window
+ * controls to keep clear of (the full-screen route reserves that space with its
+ * right padding), and its crumbs may wrap and shrink, so a long title never
+ * pushes the conversation's actions trigger past the drawer's clipped edge. */
+.chat-drawer .agent-workspace-shell .page-breadcrumb {
+  max-width: 100%;
+  min-width: 0;
+  padding-right: 0;
+}
+
+.chat-drawer .page-breadcrumb-item {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.chat-drawer .page-breadcrumb-link {
+  min-width: 0;
+}
+
 .chat-drawer .composer {
   margin-top: var(--space-1);
   padding: var(--space-2);
@@ -15143,6 +15197,14 @@ pre {
   pointer-events: auto;
 }
 
+/* The reveal rule above outranks the primitive's :disabled dimming, so a
+   disabled inline icon would show at full strength. Pointer events stay on
+   so its tooltip explains why it is unavailable. */
+.da-gfs-drive__grid .da-grid__row:hover .da-gfs-list__actions > .ui-icon-button:disabled,
+.da-gfs-drive__grid .da-grid__row:focus-within .da-gfs-list__actions > .ui-icon-button:disabled {
+  opacity: 0.5;
+}
+
 .da-gfs-list__rid {
   max-width: 8rem;
   overflow: hidden;
@@ -15598,66 +15660,6 @@ pre {
   font-size: var(--font-size-sm);
 }
 
-/* BUG-175 — folder-zip assembly progress strip. */
-.da-gfs-zip-progress {
-  display: flex;
-  align-items: center;
-  gap: var(--space-1-5);
-  border: 1px solid rgba(var(--accent-rgb), 0.35);
-  border-radius: var(--radius-control);
-  background: rgba(var(--panel-rgb), 0.72);
-  color: var(--text);
-  padding: var(--space-1-5) var(--space-2);
-  font-size: var(--font-size-sm);
-  line-height: 1.35;
-}
-
-.da-gfs-zip-progress__label {
-  flex: 1 1 auto;
-  min-width: 0;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.da-gfs-zip-progress__stop {
-  appearance: none;
-  flex: 0 0 auto;
-  align-self: center;
-  border: 1px solid rgba(var(--edge-rgb), 0.3);
-  border-radius: var(--radius-control);
-  background: transparent;
-  color: var(--text-dim);
-  font: inherit;
-  font-size: var(--font-size-xs);
-  line-height: 1;
-  padding: var(--space-1) var(--space-1-5);
-  cursor: pointer;
-  white-space: nowrap;
-}
-
-.da-gfs-zip-progress__stop:hover {
-  border-color: rgba(var(--danger-rgb), 0.5);
-  color: var(--danger);
-}
-
-.da-gfs-zip-progress__stop:focus-visible {
-  outline: 2px solid rgba(var(--focus-rgb), 0.56);
-  outline-offset: 1px;
-}
-
-.da-gfs-zip-progress__label::before {
-  content: '';
-  flex: 0 0 auto;
-  width: var(--space-1);
-  height: var(--space-1);
-  border-radius: 999px;
-  background: var(--accent);
-  margin-right: var(--space-1-5);
-  display: inline-block;
-  animation: da-gfs-loading-dot 1.2s ease-in-out infinite;
-}
-
 .da-gfs-loading__dots {
   display: inline-flex;
   align-items: center;
@@ -15898,12 +15900,13 @@ pre {
      Access-row menus inside a Share dialog mount in the dialog instead: at
      body they would tie the window-level Share modal's layer. */
   z-index: calc(var(--layer-dropdown) + 1100);
-  width: min(360px, calc(100vw - (var(--space-4) * 2)));
+  min-width: 200px;
+  max-width: min(280px, calc(100vw - (var(--space-4) * 2)));
   max-height: calc(100vh - (var(--space-4) * 2));
   display: grid;
   gap: 0;
   overflow-y: auto;
-  padding: var(--space-1-5);
+  padding: var(--space-1);
   border: 1px solid rgba(var(--edge-rgb), 0.46);
   border-radius: var(--radius-md);
   background: var(--bg-elev-2);
@@ -15914,12 +15917,13 @@ pre {
 .da-gfs-resource-menu__submenu {
   position: fixed;
   z-index: calc(var(--layer-dropdown) + 1101);
-  width: min(240px, calc(100vw - (var(--space-4) * 2)));
+  min-width: 180px;
+  max-width: min(240px, calc(100vw - (var(--space-4) * 2)));
   max-height: calc(100vh - (var(--space-4) * 2));
   display: grid;
   gap: 0;
   overflow-y: auto;
-  padding: var(--space-1-5);
+  padding: var(--space-1);
   border: 1px solid rgba(var(--edge-rgb), 0.46);
   border-radius: var(--radius-md);
   background: var(--bg-elev-2);
@@ -15929,19 +15933,51 @@ pre {
 
 .da-gfs-resource-menu__panel .ui-menu-item,
 .da-gfs-resource-menu__submenu .ui-menu-item {
-  min-height: 44px;
-  padding: 0 var(--space-2-5);
-  gap: var(--space-2);
   border-radius: calc(var(--radius-sm) - 2px);
-  color: var(--text);
-  font-size: var(--font-size-lg);
-  font-weight: var(--font-weight-medium);
-  line-height: var(--line-height-normal);
 }
 
-.da-gfs-resource-menu__panel .ui-menu-item:hover:enabled,
+/* A greyed-out action stays focusable, so it is aria-disabled rather than
+   :disabled; it borrows the disabled look and gets no hover. Only
+   its content is dimmed: dimming the button would also halve its keyboard
+   focus ring and focus background. */
+.da-gfs-resource-menu__panel .ui-menu-item[aria-disabled='true'],
+.da-gfs-resource-menu__submenu .ui-menu-item[aria-disabled='true'] {
+  cursor: not-allowed;
+}
+
+.da-gfs-resource-menu__panel
+  .ui-menu-item[aria-disabled='true']
+  > :is(.ui-menu-item__icon, .ui-menu-item__label, .ui-menu-item__trailing),
+.da-gfs-resource-menu__submenu
+  .ui-menu-item[aria-disabled='true']
+  > :is(.ui-menu-item__icon, .ui-menu-item__label, .ui-menu-item__trailing) {
+  opacity: 0.5;
+}
+
+/* A grey item is still :enabled, so the primitive's hover would reach it and
+   lift its muted text; the keyboard focus background is kept while the pointer
+   rests on it too. */
+.da-gfs-resource-menu__panel .ui-menu-item[aria-disabled='true']:hover:not(:focus-visible),
+.da-gfs-resource-menu__submenu .ui-menu-item[aria-disabled='true']:hover:not(:focus-visible) {
+  border-color: transparent;
+  background: transparent;
+  color: var(--text-muted);
+}
+
+/* A grey Delete keeps its red label under the pointer and under keyboard
+   focus, where it gets the neutral focus background: the danger tint is
+   reserved for a Delete that can run. */
+.da-gfs-resource-menu__panel .ui-menu-item--danger[aria-disabled='true']:hover:not(:focus-visible),
+.da-gfs-resource-menu__panel .ui-menu-item--danger[aria-disabled='true']:focus-visible,
+.da-gfs-resource-menu__submenu
+  .ui-menu-item--danger[aria-disabled='true']:hover:not(:focus-visible),
+.da-gfs-resource-menu__submenu .ui-menu-item--danger[aria-disabled='true']:focus-visible {
+  color: var(--danger);
+}
+
+.da-gfs-resource-menu__panel .ui-menu-item:hover:enabled:where(:not([aria-disabled='true'])),
 .da-gfs-resource-menu__panel .ui-menu-item:focus-visible,
-.da-gfs-resource-menu__submenu .ui-menu-item:hover:enabled,
+.da-gfs-resource-menu__submenu .ui-menu-item:hover:enabled:where(:not([aria-disabled='true'])),
 .da-gfs-resource-menu__submenu .ui-menu-item:focus-visible {
   border-color: transparent;
   background: var(--surface-hover);
@@ -15950,28 +15986,28 @@ pre {
 
 .da-gfs-resource-menu__panel .ui-menu-item__icon,
 .da-gfs-resource-menu__submenu .ui-menu-item__icon {
-  width: 24px;
-  height: 24px;
-  flex: 0 0 24px;
+  width: 16px;
+  height: 16px;
+  flex: 0 0 16px;
   color: var(--text-dim);
 }
 
 .da-gfs-resource-menu__panel .ui-menu-item__icon svg,
 .da-gfs-resource-menu__submenu .ui-menu-item__icon svg {
-  width: 18px;
-  height: 18px;
+  width: 16px;
+  height: 16px;
 }
 
 .da-gfs-resource-menu__panel .ui-menu-item__trailing {
-  width: 18px;
-  height: 18px;
+  width: 16px;
+  height: 16px;
   margin-left: auto;
   color: var(--text-dim);
 }
 
 .da-gfs-resource-menu__panel .ui-menu-item__trailing svg {
-  width: 18px;
-  height: 18px;
+  width: 16px;
+  height: 16px;
 }
 
 .da-gfs-resource-menu__panel .ui-menu-item--danger,
@@ -15979,10 +16015,14 @@ pre {
   color: var(--danger);
 }
 
-.da-gfs-resource-menu__panel .ui-menu-item--danger:hover:enabled,
-.da-gfs-resource-menu__panel .ui-menu-item--danger:focus-visible,
-.da-gfs-resource-menu__submenu .ui-menu-item--danger:hover:enabled,
-.da-gfs-resource-menu__submenu .ui-menu-item--danger:focus-visible {
+.da-gfs-resource-menu__panel
+  .ui-menu-item--danger:hover:enabled:where(:not([aria-disabled='true'])),
+.da-gfs-resource-menu__panel
+  .ui-menu-item--danger:focus-visible:where(:not([aria-disabled='true'])),
+.da-gfs-resource-menu__submenu
+  .ui-menu-item--danger:hover:enabled:where(:not([aria-disabled='true'])),
+.da-gfs-resource-menu__submenu
+  .ui-menu-item--danger:focus-visible:where(:not([aria-disabled='true'])) {
   background: rgba(var(--danger-rgb), 0.12);
   color: var(--danger);
 }
@@ -17312,10 +17352,6 @@ pre {
 .da-gfs-access-row-menu {
   display: inline-flex;
   flex: 0 0 auto;
-}
-
-.da-gfs-access-row-menu__panel.da-gfs-resource-menu__panel {
-  width: min(184px, calc(100vw - (var(--space-4) * 2)));
 }
 
 @media (max-width: 940px) {
