@@ -240,6 +240,26 @@ function asRecord(value: unknown): Record<string, unknown> | null {
     : null
 }
 
+type SlackWebApiAnswer = { ok?: boolean; ts?: string; error?: string }
+
+/**
+ * The JSON object of a Slack Web API answer, or null when the body is not a
+ * JSON object. For a 2xx answer that is a provider answer without Slack's
+ * verdict (a proxy's HTML page, an empty body); the caller answers it as a
+ * failure. For a non-2xx answer the status already says failure, so any error
+ * while reading the body is dropped. Any other error is thrown.
+ */
+async function slackWebApiAnswer(response: Response): Promise<SlackWebApiAnswer | null> {
+  let parsed: unknown
+  try {
+    parsed = await response.json()
+  } catch (err) {
+    if (err instanceof SyntaxError || !response.ok) return null
+    throw err
+  }
+  return asRecord(parsed) as SlackWebApiAnswer | null
+}
+
 function recordString(record: Record<string, unknown> | null, key: string): string | null {
   const value = record?.[key]
   return typeof value === 'string' && value.trim() ? value.trim() : null
@@ -772,15 +792,11 @@ export function createInternalWorkflowApprovalReaderRouter(gateway: K8sGateway):
             }),
           }
         )
-        const body = (await response.json().catch(() => ({}))) as {
-          ok?: boolean
-          ts?: string
-          error?: string
-        }
-        if (!response.ok || body.ok === false) {
+        const body = await slackWebApiAnswer(response)
+        if (!response.ok || !body || body.ok === false) {
           res.status(502).json({
             error: 'slack_send_failed',
-            providerError: body.error || `http_${response.status}`,
+            providerError: body?.error || `http_${response.status}`,
           })
           return
         }
@@ -829,15 +845,11 @@ export function createInternalWorkflowApprovalReaderRouter(gateway: K8sGateway):
             }),
           }
         )
-        const body = (await response.json().catch(() => ({}))) as {
-          ok?: boolean
-          ts?: string
-          error?: string
-        }
-        if (!response.ok || body.ok === false) {
+        const body = await slackWebApiAnswer(response)
+        if (!response.ok || !body || body.ok === false) {
           res.status(502).json({
             error: 'slack_update_failed',
-            providerError: body.error || `http_${response.status}`,
+            providerError: body?.error || `http_${response.status}`,
           })
           return
         }

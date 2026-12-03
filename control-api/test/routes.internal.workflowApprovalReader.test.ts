@@ -459,6 +459,106 @@ describe('Slack target proxy routes', () => {
       ts: '1710000000.000002',
     })
   })
+
+  const slackProxyRoutes = [
+    {
+      route: 'send-message',
+      slackMethod: '/chat.postMessage',
+      error: 'slack_send_failed',
+      body: { channelId: 'C123', text: 'agent reply' },
+    },
+    {
+      route: 'update-message',
+      slackMethod: '/chat.update',
+      error: 'slack_update_failed',
+      body: { channelId: 'C123', messageTs: '1710000000.000002', text: 'agent reply' },
+    },
+  ]
+  const nonObjectBodies = [
+    { kind: 'HTML', contentType: 'text/html', text: '<html><body>Bad gateway</body></html>' },
+    { kind: 'empty', contentType: 'application/json', text: '' },
+    { kind: 'null', contentType: 'application/json', text: 'null' },
+  ]
+
+  function postSlackProxy(route: string, body: unknown) {
+    return authedPost(
+      app,
+      `/api/v1/internal/workflow-approval-reader/slack-targets/${encodeURIComponent(
+        targetId
+      )}/${route}`,
+      body
+    )
+  }
+
+  it.each(
+    slackProxyRoutes.flatMap(proxy => nonObjectBodies.map(answer => ({ ...proxy, ...answer })))
+  )(
+    'a 2xx $kind body that is not a JSON object answers 502 $error with http_200 ($route)',
+    async ({ route, slackMethod, error, body, contentType, text }) => {
+      const fetchMock = vi
+        .fn()
+        .mockResolvedValue(
+          new Response(text, { status: 200, headers: { 'content-type': contentType } })
+        )
+      vi.stubGlobal('fetch', fetchMock)
+
+      const res = await postSlackProxy(route, body)
+
+      expect(res.status).toBe(502)
+      expect(res.body).toEqual({ error, providerError: 'http_200' })
+      expect(fetchMock).toHaveBeenCalledTimes(1)
+      expect(fetchMock.mock.calls[0]?.[0]).toContain(slackMethod)
+    }
+  )
+
+  it.each(slackProxyRoutes)(
+    'a non-2xx HTML answer and a Slack ok:false answer still answer 502 ($route)',
+    async ({ route, slackMethod, error, body }) => {
+      const fetchMock = vi
+        .fn()
+        .mockResolvedValueOnce(
+          new Response('<html><body>Service Unavailable</body></html>', {
+            status: 503,
+            headers: { 'content-type': 'text/html' },
+          })
+        )
+        .mockResolvedValueOnce(
+          new Response(JSON.stringify({ ok: false, error: 'channel_not_found' }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          })
+        )
+      vi.stubGlobal('fetch', fetchMock)
+
+      const unavailable = await postSlackProxy(route, body)
+      expect(unavailable.status).toBe(502)
+      expect(unavailable.body).toEqual({ error, providerError: 'http_503' })
+
+      const refused = await postSlackProxy(route, body)
+      expect(refused.status).toBe(502)
+      expect(refused.body).toEqual({ error, providerError: 'channel_not_found' })
+
+      expect(fetchMock).toHaveBeenCalledTimes(2)
+      expect(fetchMock.mock.calls[1]?.[0]).toContain(slackMethod)
+    }
+  )
+
+  it('sends a Slack message through chat.postMessage and answers its ts', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify({ ok: true, ts: '1710000000.000003' }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      })
+    )
+    vi.stubGlobal('fetch', fetchMock)
+
+    const res = await postSlackProxy('send-message', { channelId: 'C123', text: 'agent reply' })
+
+    expect(res.status).toBe(200)
+    expect(res.body).toEqual({ ok: true, ts: '1710000000.000003' })
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(fetchMock.mock.calls[0]?.[0]).toContain('/chat.postMessage')
+  })
 })
 
 describe('Teams target proxy routes', () => {
