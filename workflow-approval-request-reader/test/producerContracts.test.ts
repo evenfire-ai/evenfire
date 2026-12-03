@@ -166,6 +166,23 @@ describe('bodies exchanged with the real producers and consumers', () => {
   })
 
   it('posts the slack.message hand-off body channel-reader consumes', async () => {
+    // The target and the bot user id come from control-api's verify-signature body,
+    // read by the real client, and are composed the way server.ts builds its Slack target.
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: async () => readBody(CONTROL_API_VERIFY_SIGNATURE_BODY),
+      })
+      .mockResolvedValueOnce({ ok: true, status: 200, json: async () => ({}) })
+    vi.stubGlobal('fetch', fetchMock)
+    const verified = await verifySlackTargetSignature(cfg(), {
+      ...verifyRequest,
+      botIdentity: 'required',
+    })
+    if (!verified.ok) throw new Error(`verify-signature fixture refused: ${verified.error}`)
+
     const payload = {
       type: 'event_callback',
       team_id: 'T0FIXTURE1',
@@ -179,31 +196,29 @@ describe('bodies exchanged with the real producers and consumers', () => {
       },
     }
     const command = normalizeSlackEventMessage(payload, {
-      botUserId: 'U0FIXTUREA',
+      botUserId: verified.botUserId,
       stripLeadingMention: true,
     })
     expect(command).not.toBeNull()
-    const fetchMock = vi.fn().mockResolvedValue({ ok: true, status: 200, json: async () => ({}) })
-    vi.stubGlobal('fetch', fetchMock)
 
     await expect(
       handoffSlackMessageToChannelReader(
         cfg(),
         {
-          targetId: 'slack:target-a',
-          hostRef: 'agent-a',
-          communicationChannelRef: 'channels/slack-app',
-          providerWorkspaceId: 'T0FIXTURE1',
-          replyInThreads: true,
-          replyOnlyWhenMentioned: true,
+          targetId: verifyRequest.targetId,
+          hostRef: verified.hostRef,
+          communicationChannelRef: verified.communicationChannelRef,
+          providerWorkspaceId: verified.providerWorkspaceId,
+          replyInThreads: verified.replyInThreads === true,
+          replyOnlyWhenMentioned: verified.replyOnlyWhenMentioned === true,
         },
         command!,
         true
       )
     ).resolves.toEqual({ ok: true })
 
-    expect(fetchMock).toHaveBeenCalledOnce()
-    const [url, init] = fetchMock.mock.calls[0]! as [string, RequestInit]
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    const [url, init] = fetchMock.mock.calls[1]! as [string, RequestInit]
     expect(url).toBe('http://channel-reader-agent-a:8099/internal/slack/handoff')
     expect(JSON.parse(String(init.body))).toEqual(
       JSON.parse(readFileSync(SLACK_MESSAGE_HANDOFF_BODY, 'utf8'))
