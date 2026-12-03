@@ -87,6 +87,10 @@ describe('coordinator profile-ui base forwarding', () => {
       WRC_PROFILE_UI_BASE_URL: PROFILE_UI,
       WRC_ALLOW_LOOPBACK_PROFILE_UI: 'true',
     })
+    expect(profileUiEnv(coordinatorEnv(config, true))).toEqual([
+      { name: BASE_ENV, value: PROFILE_UI },
+      { name: FLAG_ENV, value: 'true' },
+    ])
     expect(profileUiEnv(coordinatorEnv(config, false))).toEqual([])
   })
 })

@@ -122,6 +122,15 @@ describe('workflow mcp-host profile-ui base forwarding', () => {
   })
 
   it('never forwards the flag on its own', () => {
+    expect(
+      buildProfileUiEnv(
+        { profileUiBaseUrl: PROFILE_UI, allowLoopbackProfileUi: true },
+        MCP_HOST_PROFILE_UI_ENV
+      )
+    ).toEqual([
+      { name: BASE_ENV, value: PROFILE_UI },
+      { name: FLAG_ENV, value: 'true' },
+    ])
     expect(buildProfileUiEnv({ allowLoopbackProfileUi: true }, MCP_HOST_PROFILE_UI_ENV)).toEqual([])
   })
 })

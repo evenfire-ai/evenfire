@@ -237,6 +237,15 @@ describe('HostReconciler profile-ui base forwarding', () => {
   it('never forwards the flag on its own', () => {
     expect(
       mcpHostProfileUiEnv({
+        mcpHostProfileUiBaseUrl: PROFILE_UI,
+        mcpHostAllowLoopbackProfileUi: true,
+      })
+    ).toEqual([
+      { name: BASE_ENV, value: PROFILE_UI },
+      { name: FLAG_ENV, value: 'true' },
+    ])
+    expect(
+      mcpHostProfileUiEnv({
         mcpHostProfileUiBaseUrl: undefined,
         mcpHostAllowLoopbackProfileUi: true,
       })
