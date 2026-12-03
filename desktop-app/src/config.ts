@@ -289,8 +289,10 @@ function hasExplicitProfileUiBaseUrl(): boolean {
 const configuredProfileUiRestBaseUrl = process.env.EXTERNAL_REST_API_BASE_URL?.trim() || null
 
 /**
- * Whether the active REST endpoint is on this machine, by the same host set the links package uses
- * for Profile UI origins. `false` for anything that does not canonicalize.
+ * Whether `externalRestApiBaseUrl`, which need not be the active REST, canonicalizes to a host in
+ * the short loopback set of `isLoopbackProfileUiOrigin`: `localhost`, `127.0.0.1` or `[::1]`. Other
+ * local addresses (`127.0.0.2`, `*.localhost`, hosts-file aliases) count as remote here. `false` for
+ * anything that does not canonicalize.
  */
 export function isLoopbackDesktopRestEndpoint(externalRestApiBaseUrl: string): boolean {
   try {
