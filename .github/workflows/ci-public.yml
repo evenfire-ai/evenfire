@@ -77,7 +77,7 @@ jobs:
       # Also here because the ruleset requires this job: this test pins the step above and the
       # service list against the counter roots in scripts/release/service-counter-roots.mjs, so a red pin
       # blocks the merge.
-      - name: Test the service version bump validator (pull requests into dev)
+      - name: Test the service counter check (pull requests into dev)
         if: github.event_name == 'pull_request' && github.base_ref == 'dev'
         run: bash scripts/tests/test-validate-release-version-bumps.sh
 
@@ -1704,7 +1704,7 @@ jobs:
       - name: Validate release manifest matches package versions
         run: node scripts/release/update-desktop-release-manifest.mjs --validate-only
 
-      - name: Validate service version bumps
+      - name: Validate service counters
         run: node scripts/release/validate-release-version-bumps.mjs --previous "${{ github.event.pull_request.base.sha || github.event.before }}"
 
       - name: Test the image manifest

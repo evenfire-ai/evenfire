@@ -67,7 +67,7 @@ echo two >control-api/src/code.ts
 echo two >control-ui/src/code.ts
 commit_all 'code with no bump'
 expect_run 'code changed with no bump passes' 0 \
-  'Release package version bumps are valid.' --previous HEAD^ --all-services
+  'Service counters are valid.' --previous HEAD^ --all-services
 
 checkpoint="$(git rev-parse HEAD)"
 echo three >control-api/src/code.ts

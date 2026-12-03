@@ -69,7 +69,7 @@ function isReleasePreparation() {
 }
 
 if (!previousRef || /^0+$/.test(previousRef)) {
-  console.log('Skipping version bump validation because no previous commit is available.')
+  console.log('Skipping the service counter check because no previous commit is available.')
   process.exit(0)
 }
 
@@ -119,4 +119,4 @@ if (failures.length) {
   process.exit(1)
 }
 
-console.log('Release package version bumps are valid.')
+console.log('Service counters are valid.')
