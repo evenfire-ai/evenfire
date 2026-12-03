@@ -6,7 +6,8 @@
 //   reports: proves the shard artifacts form a complete 1..N set, that every
 //            file `vitest list --filesOnly --json` found ran in exactly one
 //            shard report, and writes the combined Vitest JSON report for the
-//            pinned-suite checker (assert-pinned-vitest-suites.mjs).
+//            pinned-suite checker (assert-pinned-vitest-suites.mjs) and the
+//            public PostgreSQL census (password-recovery-suite-contract.mjs).
 //
 // Usage:
 //   node scripts/ci/verify-vitest-shards.mjs needs '<json>'
@@ -129,13 +130,29 @@ export function coverageViolations(reports, listed, root) {
   return violations
 }
 
+/** The Vitest JSON report's top-level counts, summed across shards. */
+const REPORT_TOTALS = [
+  'numTotalTestSuites',
+  'numPassedTestSuites',
+  'numFailedTestSuites',
+  'numPendingTestSuites',
+  'numTotalTests',
+  'numPassedTests',
+  'numFailedTests',
+  'numPendingTests',
+  'numTodoTests',
+]
+
 /**
- * The shard reports' testResults concatenated, in the order given. A report
- * without a testResults array throws; the CLI has already failed on it through
- * coverageViolations by then.
+ * The shard reports' testResults concatenated, in the order given, with the
+ * Vitest totals summed and `success` true only when every shard's is true. A
+ * total is left out when any shard report lacks an integer for it, so a reader
+ * of the totals (password-recovery-suite-contract.mjs report) fails instead of
+ * reading a default. A report without a testResults array throws; the CLI has
+ * already failed on it through coverageViolations by then.
  */
 export function combineReports(reports) {
-  return {
+  const combined = {
     testResults: reports.flatMap((report, position) => {
       if (!Array.isArray(report?.testResults)) {
         throw new Error(`report ${position + 1} has no testResults array`)
@@ -143,6 +160,13 @@ export function combineReports(reports) {
       return report.testResults
     }),
   }
+  for (const key of REPORT_TOTALS) {
+    if (reports.every(report => Number.isInteger(report[key]))) {
+      combined[key] = reports.reduce((sum, report) => sum + report[key], 0)
+    }
+  }
+  combined.success = reports.length > 0 && reports.every(report => report.success === true)
+  return combined
 }
 
 function readJson(path, what) {

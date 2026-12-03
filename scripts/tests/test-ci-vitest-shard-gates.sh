@@ -2,8 +2,9 @@
 # Pins the rules that make the sharded test jobs in ci-public.yml safe. GitHub counts a skipped
 # required check as passing, so the required name `Build / test / typecheck (<svc>)` sits on a
 # gate job that must always run, need only its own shard job, check every shard result before it
-# reads the reports, and never soften a failure. This runs in the required repo-hygiene job: a
-# red pin blocks the merge.
+# reads the reports, and never soften a failure. The same holds for the gates of the split jobs
+# `Real Postgres integration (Postgres 16)` and `Shell script syntax (bash -n)`. This runs in the
+# required repo-hygiene job: a red pin blocks the merge.
 #
 # Usage: test-ci-vitest-shard-gates.sh [workflow.yml]
 # With a path it checks only that file. Without one it checks .github/workflows/ci-public.yml,
@@ -198,6 +199,337 @@ group("the test matrix") do |errors|
   end
 end
 
+# ─── Real Postgres integration ─────────────────────────────────────────────────────────────────
+# The control-api real Postgres suites run as shard jobs behind one gate that carries the check
+# name. The verifier label is not prefixed by control-api-, so the control-api gate's
+# vitest-control-api-* download never picks up these reports.
+REALPG_GATE_ID = "control-api-migration-gate".freeze
+REALPG_SHARDS_ID = "control-api-migration".freeze
+REALPG_GATE_NAME = "Real Postgres integration (Postgres 16)".freeze
+REALPG_LABEL = "realpg-control-api".freeze
+REALPG_COUNT = 5
+REALPG_TEST = "Run control-api real Postgres suites (migration + GFS)".freeze
+REALPG_TEST_RUN = <<~'RUN'.freeze
+  set -euo pipefail
+  log_file="$(mktemp)"
+  normalized_log="$(mktemp)"
+  trap 'rm -f "$log_file" "$normalized_log"' EXIT
+  test -n "${CONTROL_API_REAL_PG_ADMIN_URL}"
+  # These cross-service recovery suites use the private Member Registration
+  # producer and its database, neither of which is available to public CI.
+  # They run with the real producer and PostgreSQL in the dedicated local
+  # integration lane; do not replace them with a test-only token producer.
+  node ../scripts/ci/password-recovery-suite-contract.mjs verify
+  private_selection="$(node ../scripts/ci/password-recovery-suite-contract.mjs private all)"
+  mapfile -t private_suites <<< "$private_selection"
+  test "${#private_suites[@]}" -eq 2
+  exclude_args=()
+  for suite in "${private_suites[@]}"; do
+    test -s "$suite"
+    exclude_args+=(--exclude "$suite")
+  done
+  FORCE_COLOR=0 NO_COLOR=1 npm test -- --run realPostgres --shard="$SHARD" \
+    "${exclude_args[@]}" \
+    --reporter=default --reporter=json --outputFile.json="$RUNNER_TEMP/report.json" 2>&1 | tee "$log_file"
+  sed $'s/\033\\[[0-9;]*m//g' "$log_file" > "$normalized_log"
+  grep -Eq 'Test Files[[:space:]]+[1-9][0-9]* passed' "$normalized_log" || {
+    echo 'real-Postgres control-api lane executed zero passing test files' >&2
+    exit 1
+  }
+  grep -Eq 'Tests[[:space:]]+[1-9][0-9]* passed' "$normalized_log" || {
+    echo 'real-Postgres control-api lane executed zero passing tests' >&2
+    exit 1
+  }
+  if grep -Eq '(Test Files|Tests).*([1-9][0-9]*) skipped' "$normalized_log"; then
+    echo 'real-Postgres control-api lane reported skipped tests' >&2
+    exit 1
+  fi
+RUN
+REALPG_LIST_RUN = <<~'RUN'.freeze
+  set -euo pipefail
+  private_selection="$(node ../scripts/ci/password-recovery-suite-contract.mjs private all)"
+  mapfile -t private_suites <<< "$private_selection"
+  test "${#private_suites[@]}" -eq 2
+  exclude_args=()
+  for suite in "${private_suites[@]}"; do
+    test -s "$suite"
+    exclude_args+=(--exclude "$suite")
+  done
+  npx vitest list --filesOnly --json="$RUNNER_TEMP/files.json" realPostgres "${exclude_args[@]}"
+RUN
+REALPG_CENSUS_RUN = 'node scripts/ci/password-recovery-suite-contract.mjs report publicPostgres "$RUNNER_TEMP/vitest-combined.json"'.freeze
+REALPG_PINNED_RUN = "set -euo pipefail\n# shellcheck disable=SC2086 # one argument per pinned file name\nnode scripts/ci/assert-pinned-vitest-suites.mjs \"$RUNNER_TEMP/vitest-combined.json\" $PINNED_SUITES\n".freeze
+REALPG_PINNED_SUITES = %w[
+  db.codexSubscriptionConnection.realPostgres.integration.test.ts
+  services.codexSubscriptionOAuth.realPostgres.integration.test.ts
+  services.codexSubscriptionCatalog.realPostgres.integration.test.ts
+  services.llmProviderAttemptAuthorization.realPostgres.integration.test.ts
+  llmProviderAttemptAuthorizer.cancellation.realPostgres.integration.test.ts
+  services.llmProviderAttemptStore.realPostgres.integration.test.ts
+  services.llmProviderAttemptRedemption.realPostgres.integration.test.ts
+  services.llmProviderAttemptFinalization.realPostgres.integration.test.ts
+  pluginWorkloadSdkCodexDualLedger.realPostgres.integration.test.ts
+  pluginWorkloadSdkGrokDualLedger.realPostgres.integration.test.ts
+  services.grokSubscriptionConnection.realPostgres.integration.test.ts
+  services.grokProviderAttemptRedemption.realPostgres.integration.test.ts
+  services.controlAdminReplaceInviter.realPostgres.integration.test.ts
+  services.adminAuthDelete.realPostgres.integration.test.ts
+  services.grokProviderAttemptRedemption.refresh.realPostgres.integration.test.ts
+  services.codexSubscriptionLifecycle.realPostgres.integration.test.ts
+  db.llmProviderAttemptConnectionIntegrity.realPostgres.integration.test.ts
+  services.llmCatalogSync.realPostgres.integration.test.ts
+  services.codexSubscriptionRefreshRejected.realPostgres.integration.test.ts
+  routes.externalGfsRateLimitStress.realPostgres.integration.test.ts
+  routes.externalGfsRateLimitFailClosed.realPostgres.integration.test.ts
+  routes.rateLimitProcessMemory.realPostgres.integration.test.ts
+  services.rateLimiter.realPostgres.integration.test.ts
+  services.rateLimiterPoolSaturation.realPostgres.integration.test.ts
+  services.adminSubscriptionRateLimitMigration.realPostgres.integration.test.ts
+  pluginWorkloadSdkSteplessQuota.realPostgres.integration.test.ts
+  entityChangeFeed.realPostgres.integration.test.ts
+  routes.mcp-host.renewal.realPostgres.integration.test.ts
+  routes.mcpOauth.brokerBinding.realPostgres.integration.test.ts
+  oauth.contextGrant.scenarios.realPostgres.integration.test.ts
+  oauth.contextGrant.purge.scenarios.realPostgres.integration.test.ts
+  oauth.contextGrantLifecycle.model.realPostgres.integration.test.ts
+  routes.resources.contextGrantPurge.realPostgres.integration.test.ts
+  oauth.mcpDisconnect.realPostgres.integration.test.ts
+  services.access.mcpInvocable.grantGate.realPostgres.integration.test.ts
+  services.access.mcpConnectors.realPostgres.integration.test.ts
+  oauth.store.installIdentityFence.realPostgres.integration.test.ts
+  oauth.legacyGrantLaneFence.realPostgres.integration.test.ts
+  routes.mcpOauth.legacyGrantLaneFence.realPostgres.integration.test.ts
+  oauth.dcrCredential.installIdentity.realPostgres.integration.test.ts
+  db.realPostgresMigration.integration.test.ts
+  accessDatabaseCancellation.realPostgres.integration.test.ts
+  actionAccessPaths.realPostgres.integration.test.ts
+  directoryManagedWriterLockOrder.realPostgres.integration.test.ts
+  externalSessionSingleTouch.realPostgres.integration.test.ts
+  invitationAcceptedOnboarding.realPostgres.integration.test.ts
+  legacyPasswordEpochBackfill.realPostgres.integration.test.ts
+  legacySessionExchangeRace.realPostgres.integration.test.ts
+  migrationExecutionPolicy.realPostgres.integration.test.ts
+  migrationPreviousImageCompatibility.realPostgres.integration.test.ts
+  pr1MigrationLocks.realPostgres.integration.test.ts
+  pr2ReadinessEvidence.realPostgres.integration.test.ts
+  routes.externalTeamsFinalAuthority.realPostgres.integration.test.ts
+  routes.externalTeamsLegacyAdminRevocation.realPostgres.integration.test.ts
+  userAccessRuntimeContract.realPostgres.integration.test.ts
+  workflowAuthorityBindings.realPostgres.integration.test.ts
+  userSessionDatabaseClock.realPostgres.integration.test.ts
+  userSessionUserLockMode.realPostgres.integration.test.ts
+  workflowRunReadAndApprovalV1Compatibility.realPostgres.integration.test.ts
+  contracts.llmAttention.wire.realPostgres.integration.test.ts
+  db.llmRetireSeededCatalog.realPostgres.integration.test.ts
+  routes.adminLlmProviderCatalogPolicy.realPostgres.integration.test.ts
+  routes.llmCatalogDismissed.realPostgres.integration.test.ts
+  services.llmAllowlistPublication.realPostgres.integration.test.ts
+  services.llmCatalogAutoEnable.realPostgres.integration.test.ts
+  services.llmCatalogSyncFakeDb.concurrency.realPostgres.integration.test.ts
+  services.llmCatalogSyncFakeDb.differential.realPostgres.integration.test.ts
+  services.llmProviderCatalogSettings.realPostgres.integration.test.ts
+].join(" ").freeze
+NEEDS_RUN = 'node scripts/ci/verify-vitest-shards.mjs needs "$NEEDS_JSON"'.freeze
+
+# Checks one artifact upload step: exact name, path and options.
+def upload_errors(step, label, want_if, want_name, want_path)
+  errors = []
+  with = step["with"] || {}
+  errors << "#{label} if is #{step["if"].inspect}, want #{want_if.inspect}" unless step["if"] == want_if
+  errors << "#{label} name is #{with["name"].inspect}, want #{want_name.inspect}" unless with["name"] == want_name
+  errors << "#{label} path is #{with["path"].inspect}, want #{want_path.inspect}" unless with["path"] == want_path
+  errors << "#{label} if-no-files-found is #{with["if-no-files-found"].inspect}, want 'error'" unless with["if-no-files-found"] == "error"
+  errors << "#{label} overwrite is #{with["overwrite"].inspect}, want true" unless with["overwrite"] == true
+  errors << "#{label} retention-days is #{with["retention-days"].inspect}, want 7" unless with["retention-days"] == 7
+  errors
+end
+
+# Checks what every gate shares: one job with the name, always(), the exact needs, nothing soft,
+# and the needs check first. Returns the gate's steps, or nil when the job is missing.
+def gate_errors(jobs, errors, gate_id, gate_name, want_needs, needs_step_name)
+  holders = jobs.select { |_, j| j["name"] == gate_name }.keys
+  errors << "want exactly one job named '#{gate_name}' with id #{gate_id}, found #{holders}" unless holders == [gate_id]
+  gate = jobs[gate_id]
+  if gate.nil?
+    errors << "no job #{gate_id}"
+    return nil
+  end
+  errors << "if is #{gate["if"].inspect}, want '${{ always() }}'" unless gate["if"] == "${{ always() }}"
+  errors << "needs is #{gate["needs"].inspect}, want #{want_needs}" unless Array(gate["needs"]) == want_needs
+  errors << "the gate has continue-on-error" if soft?(gate)
+  errors << "the gate has a strategy" if gate.key?("strategy")
+  steps = steps_of(gate)
+  steps.each { |s| errors << "gate step #{(s["name"] || s["uses"]).inspect} has an if: #{s["if"].inspect}" if s.key?("if") }
+  errors << "a gate step has continue-on-error" if steps.any? { |s| soft?(s) }
+  needs_steps = named(steps, needs_step_name)
+  if needs_steps.length != 1
+    errors << "want one step '#{needs_step_name}', found #{needs_steps.length}"
+  else
+    needs_step = needs_steps.first
+    errors << "NEEDS_JSON is #{(needs_step["env"] || {})["NEEDS_JSON"].inspect}, want '${{ toJSON(needs) }}'" unless (needs_step["env"] || {})["NEEDS_JSON"] == "${{ toJSON(needs) }}"
+    errors << "the needs check runs #{needs_step["run"].inspect}, want #{NEEDS_RUN.inspect}" unless needs_step["run"] == NEEDS_RUN
+    download = steps.index { |s| s["uses"].to_s.start_with?("actions/download-artifact@") }
+    errors << "'#{needs_step_name}' must come before the download-artifact step" if download && steps.index(needs_step) > download
+  end
+  steps
+end
+
+group("real Postgres gate") do |errors|
+  steps = gate_errors(jobs, errors, REALPG_GATE_ID, REALPG_GATE_NAME, [REALPG_SHARDS_ID], "Every shard job succeeded")
+  next if steps.nil?
+  download = steps.select { |s| s["uses"].to_s.start_with?("actions/download-artifact@") }
+  if download.length != 1
+    errors << "want one download-artifact step, found #{download.length}"
+  else
+    dw = download.first["with"] || {}
+    errors << "download pattern is #{dw["pattern"].inspect}, want #{"vitest-#{REALPG_LABEL}-*".inspect}" unless dw["pattern"] == "vitest-#{REALPG_LABEL}-*"
+    errors << "download path is #{dw["path"].inspect}, want '${{ runner.temp }}/vitest'" unless dw["path"] == "${{ runner.temp }}/vitest"
+  end
+  want = {
+    "Every test file ran exactly once" => "node scripts/ci/verify-vitest-shards.mjs reports --service #{REALPG_LABEL} --root \"$GITHUB_WORKSPACE/control-api\" --dir \"$RUNNER_TEMP/vitest\" --combined \"$RUNNER_TEMP/vitest-combined.json\"",
+    "Every public PostgreSQL suite ran and passed" => REALPG_CENSUS_RUN,
+    "Pinned suites ran and passed" => REALPG_PINNED_RUN
+  }
+  at = want.keys.map do |name|
+    found = named(steps, name)
+    if found.length != 1
+      errors << "want one step '#{name}', found #{found.length}"
+      next nil
+    end
+    errors << "the step '#{name}' runs #{found.first["run"].inspect}, want #{want[name].inspect}" unless found.first["run"] == want[name]
+    steps.index(found.first)
+  end
+  download_at = steps.index { |s| s["uses"].to_s.start_with?("actions/download-artifact@") }
+  order = [download_at, *at]
+  errors << "the gate must download, check the files, then run the census, then the pins" unless order.none?(&:nil?) && order == order.sort
+  pins = named(steps, "Pinned suites ran and passed").first
+  if pins
+    got = (pins["env"] || {})["PINNED_SUITES"]
+    errors << "PINNED_SUITES is #{got.inspect}, want #{REALPG_PINNED_SUITES.inspect}" unless got == REALPG_PINNED_SUITES
+  end
+end
+
+group("real Postgres shard job") do |errors|
+  shards = jobs[REALPG_SHARDS_ID]
+  if shards.nil?
+    errors << "no job #{REALPG_SHARDS_ID}"
+    next
+  end
+  want_name = "Real Postgres shard (${{ matrix.shard }}/${{ strategy.job-total }})"
+  errors << "name is #{shards["name"].inspect}, want #{want_name.inspect}" unless shards["name"] == want_name
+  strategy = shards["strategy"] || {}
+  errors << "strategy.fail-fast is #{strategy["fail-fast"].inspect}, want false" unless strategy["fail-fast"] == false
+  matrix = strategy["matrix"] || {}
+  errors << "matrix keys are #{matrix.keys}, want [\"shard\"]" unless matrix.keys == ["shard"]
+  errors << "matrix.shard is #{matrix["shard"].inspect}, want #{(1..REALPG_COUNT).to_a}" unless matrix["shard"] == (1..REALPG_COUNT).to_a
+  errors << "the job has continue-on-error" if soft?(shards)
+  errors << "the shard job has an if: #{shards["if"].inspect}" if shards.key?("if")
+  timeout = shards["timeout-minutes"]
+  errors << "timeout-minutes is #{timeout.inspect}, want an integer from 1 to 30" unless timeout.is_a?(Integer) && timeout.between?(1, 30)
+  postgres = (shards["services"] || {})["postgres"] || {}
+  errors << "the shard job has no Postgres 16 service, image is #{postgres["image"].inspect}" unless postgres["image"].to_s.include?("postgres:16")
+  steps = steps_of(shards)
+  errors << "a step has continue-on-error" if steps.any? { |s| soft?(s) }
+  tests = named(steps, REALPG_TEST)
+  if tests.length != 1
+    errors << "want one step '#{REALPG_TEST}', found #{tests.length}"
+  else
+    t = tests.first
+    env = t["env"] || {}
+    errors << "Test env.SHARD is #{env["SHARD"].inspect}" unless env["SHARD"] == "${{ matrix.shard }}/${{ strategy.job-total }}"
+    errors << "Test env.CONTROL_API_REAL_PG_REQUIRED is #{env["CONTROL_API_REAL_PG_REQUIRED"].inspect}, want '1'" unless env["CONTROL_API_REAL_PG_REQUIRED"] == "1"
+    errors << "Test env.CONTROL_API_REAL_PG_ADMIN_URL is empty" if env["CONTROL_API_REAL_PG_ADMIN_URL"].to_s.empty?
+    errors << "Test run is #{t["run"].inspect}, want #{REALPG_TEST_RUN.inspect}" unless t["run"] == REALPG_TEST_RUN
+    errors << "the Test step has an if: #{t["if"].inspect}" if t.key?("if")
+    errors << "Test working-directory is #{t["working-directory"].inspect}, want \"control-api\"" unless t["working-directory"] == "control-api"
+  end
+  lists = named(steps, "List test files")
+  if lists.length != 1
+    errors << "want one step 'List test files', found #{lists.length}"
+  else
+    l = lists.first
+    errors << "List test files if is #{l["if"].inspect}, want 'matrix.shard == 1'" unless l["if"] == "matrix.shard == 1"
+    errors << "List test files working-directory is #{l["working-directory"].inspect}, want \"control-api\"" unless l["working-directory"] == "control-api"
+    errors << "List test files run is #{l["run"].inspect}, want #{REALPG_LIST_RUN.inspect}" unless l["run"] == REALPG_LIST_RUN
+  end
+  file_uploads = named(steps, "Upload the test file list")
+  if file_uploads.length != 1
+    errors << "want one step 'Upload the test file list', found #{file_uploads.length}"
+  else
+    errors.concat(upload_errors(file_uploads.first, "test file list upload", "matrix.shard == 1", "vitest-#{REALPG_LABEL}-files", "${{ runner.temp }}/files.json"))
+  end
+  uploads = named(steps, "Upload the shard report")
+  if uploads.length != 1
+    errors << "want one step 'Upload the shard report', found #{uploads.length}"
+  else
+    errors.concat(upload_errors(uploads.first, "shard report upload", "always()", "vitest-#{REALPG_LABEL}-shard-${{ matrix.shard }}-of-${{ strategy.job-total }}", "${{ runner.temp }}/report.json"))
+    errors << "the shard report upload must come after '#{REALPG_TEST}'" unless tests.length == 1 && steps.index(uploads.first) > steps.index(tests.first)
+  end
+  gfs = named(steps, "Run gfs-controller real Postgres suites")
+  if gfs.length != 1
+    errors << "want one step 'Run gfs-controller real Postgres suites', found #{gfs.length}"
+  else
+    g = gfs.first
+    errors << "the gfs-controller step if is #{g["if"].inspect}, want 'matrix.shard == 1'" unless g["if"] == "matrix.shard == 1"
+    errors << "the gfs-controller step env.CONTROL_API_REAL_PG_REQUIRED is #{(g["env"] || {})["CONTROL_API_REAL_PG_REQUIRED"].inspect}, want '1'" unless (g["env"] || {})["CONTROL_API_REAL_PG_REQUIRED"] == "1"
+  end
+  allowed_if = [nil, "matrix.shard == 1", "always()"]
+  steps.each { |s| errors << "step #{(s["name"] || s["uses"]).inspect} has an if: #{s["if"].inspect}" unless allowed_if.include?(s["if"]) }
+end
+
+# ─── Shell script syntax ───────────────────────────────────────────────────────────────────────
+# The shell steps run in part jobs behind one gate that carries the check name. The gate needs
+# every part, so a part added without being listed fails here instead of being ignored.
+SHELL_GATE_ID = "shell-syntax-gate".freeze
+SHELL_GATE_NAME = "Shell script syntax (bash -n)".freeze
+SHELL_PART_COUNT = 3
+SHELL_PART_NAME = /\AShell script syntax \(part (\d+)\/(\d+)\)\z/
+SHELL_ALONE = { "Test local Minikube T0/T1/T2 contract" => "bash scripts/tests/test-minikube-t2-contract.sh" }.freeze
+
+group("shell syntax gate") do |errors|
+  parts = jobs.select { |_, j| j["name"].to_s.match?(SHELL_PART_NAME) }.keys
+  want_parts = (1..SHELL_PART_COUNT).map { |k| "shell-syntax-part-#{k}" }
+  errors << "the part jobs are #{parts}, want #{want_parts}" unless parts.sort == want_parts
+  gate_errors(jobs, errors, SHELL_GATE_ID, SHELL_GATE_NAME, want_parts, "Every part succeeded")
+end
+
+group("shell syntax parts") do |errors|
+  seen = Hash.new { |h, k| h[k] = [] }
+  (1..SHELL_PART_COUNT).each do |k|
+    id = "shell-syntax-part-#{k}"
+    part = jobs[id]
+    if part.nil?
+      errors << "no job #{id}"
+      next
+    end
+    want_name = "Shell script syntax (part #{k}/#{SHELL_PART_COUNT})"
+    errors << "#{id} name is #{part["name"].inspect}, want #{want_name.inspect}" unless part["name"] == want_name
+    errors << "#{id} has continue-on-error" if soft?(part)
+    errors << "#{id} has an if: #{part["if"].inspect}" if part.key?("if")
+    errors << "#{id} has a strategy" if part.key?("strategy")
+    timeout = part["timeout-minutes"]
+    errors << "#{id} timeout-minutes is #{timeout.inspect}, want an integer from 1 to 30" unless timeout.is_a?(Integer) && timeout.between?(1, 30)
+    steps = steps_of(part)
+    checkout, node = steps[0] || {}, steps[1] || {}
+    errors << "#{id} does not start with a full-history checkout" unless checkout["uses"].to_s.start_with?("actions/checkout@") && (checkout["with"] || {})["fetch-depth"] == 0
+    errors << "#{id} does not set up Node from .nvmrc second" unless node["uses"].to_s.start_with?("actions/setup-node@") && (node["with"] || {})["node-version-file"] == ".nvmrc"
+    steps.each do |s|
+      errors << "#{id} step #{(s["name"] || s["uses"]).inspect} has an if: #{s["if"].inspect}" if s.key?("if")
+      errors << "#{id} step #{(s["name"] || s["uses"]).inspect} has continue-on-error" if soft?(s)
+      seen[s["name"]] << id if s["name"]
+    end
+    tests = steps.drop(2).map { |s| s["name"] }
+    errors << "#{id} has no steps after its setup" if tests.empty?
+    if k == SHELL_PART_COUNT
+      errors << "#{id} steps are #{tests}, want #{SHELL_ALONE.keys}" unless tests == SHELL_ALONE.keys
+      SHELL_ALONE.each { |name, run| errors << "#{id} '#{name}' runs #{named(steps, name).map { |s| s["run"] }}" unless named(steps, name).map { |s| s["run"] } == [run] }
+    end
+  end
+  seen.each { |name, ids| errors << "step '#{name}' is in #{ids}, want exactly one part" unless ids.length == 1 }
+  bash_n = seen["Run bash -n on all .sh files"]
+  errors << "'Run bash -n on all .sh files' is in #{bash_n}, want shell-syntax-part-1" unless bash_n == ["shell-syntax-part-1"]
+end
+
 exit($failed ? 1 : 0)
 RUBY
 
@@ -222,7 +554,9 @@ text = File.read(src)
 segment = text[/^  #{Regexp.escape(job)}:\n.*?(?=^  \S|\z)/m]
 abort("job #{job} not found") unless segment
 abort("old text not found in #{job}: #{old.inspect}") unless segment.include?(old)
-File.write(dst, text.sub(segment, segment.sub(old) { new }))
+# Block forms: a String replacement would read the backslashes in a job's shell text as
+# back-references.
+File.write(dst, text.sub(segment) { segment.sub(old) { new } })
 RUBY
 
 MUTATIONS_FAILED=0
@@ -270,6 +604,39 @@ mutation 'if on the Test step' 'the Test step has an if:' mcp-host-shards $'    
 mutation 'Test step in another directory' 'Test working-directory is' control-api-shards $'      - name: Test\n        working-directory: control-api\n' $'      - name: Test\n        working-directory: rpc-proxy\n'
 mutation 'file list runs on every shard' 'List test files if is' mcp-host-shards $'      - name: List test files\n        if: matrix.shard == 1\n' $'      - name: List test files\n'
 mutation 'file list upload tolerates a missing file' 'test file list if-no-files-found is' control-api-shards $'          name: vitest-control-api-files\n          path: ${{ runner.temp }}/files.json\n          if-no-files-found: error\n' $'          name: vitest-control-api-files\n          path: ${{ runner.temp }}/files.json\n          if-no-files-found: ignore\n'
+
+# Real Postgres integration: the gate and its shard job.
+mutation 'real Postgres gate without if: always()' "if is nil, want '\${{ always() }}'" control-api-migration-gate $'    if: ${{ always() }}\n' ''
+mutation 'real Postgres gate needs another job' 'want ["control-api-migration"]' control-api-migration-gate $'    needs: control-api-migration\n' $'    needs: [control-api-migration, control-api-shards]\n'
+mutation 'the real Postgres gate name on the shard job' "want exactly one job named 'Real Postgres integration (Postgres 16)'" control-api-migration 'name: Real Postgres shard (${{ matrix.shard }}/${{ strategy.job-total }})' 'name: Real Postgres integration (Postgres 16)'
+mutation 'real Postgres shards fail fast' 'strategy.fail-fast is true' control-api-migration 'fail-fast: false' 'fail-fast: true'
+mutation 'real Postgres with four shards' 'matrix.shard is [1, 2, 3, 4]' control-api-migration 'shard: [1, 2, 3, 4, 5]' 'shard: [1, 2, 3, 4]'
+mutation 'continue-on-error on the real Postgres shards' 'the job has continue-on-error' control-api-migration $'    timeout-minutes: 20\n' $'    timeout-minutes: 20\n    continue-on-error: true\n'
+mutation 'real Postgres shards without the required flag' 'Test env.CONTROL_API_REAL_PG_REQUIRED is nil' control-api-migration $'          CONTROL_API_REAL_PG_REQUIRED: \'1\'\n          TASK106_R61_B1_DEV_SOURCE_DIR' '          TASK106_R61_B1_DEV_SOURCE_DIR'
+# shellcheck disable=SC2016 # the workflow text holds a literal $SHARD.
+mutation 'real Postgres run without --shard' 'Test run is' control-api-migration 'npm test -- --run realPostgres --shard="$SHARD" \' 'npm test -- --run realPostgres \'
+mutation 'skipped real Postgres tests no longer fail a shard' 'Test run is' control-api-migration $'          if grep -Eq \'(Test Files|Tests).*([1-9][0-9]*) skipped\' "$normalized_log"; then\n            echo \'real-Postgres control-api lane reported skipped tests\' >&2\n            exit 1\n          fi\n' ''
+# shellcheck disable=SC2016 # the workflow text holds a literal ${exclude_args[@]}.
+mutation 'real Postgres file list without the private exclusions' 'List test files run is' control-api-migration 'files.json" realPostgres "${exclude_args[@]}"' 'files.json" realPostgres'
+mutation 'real Postgres shard report uploaded only on success' 'shard report upload if is nil' control-api-migration $'      - name: Upload the shard report\n        if: always()\n' $'      - name: Upload the shard report\n'
+mutation 'gfs-controller real Postgres suites skipped' 'the gfs-controller step if is false' control-api-migration $'      - name: Run gfs-controller real Postgres suites\n        if: matrix.shard == 1\n' $'      - name: Run gfs-controller real Postgres suites\n        if: false\n'
+mutation 'real Postgres download picks up the control-api reports' 'download pattern is "vitest-control-api-*"' control-api-migration-gate 'pattern: vitest-realpg-control-api-*' 'pattern: vitest-control-api-*'
+mutation 'real Postgres reports under the control-api label' "the step 'Every test file ran exactly once' runs" control-api-migration-gate '--service realpg-control-api' '--service control-api'
+mutation 'a download before the real Postgres needs check' 'must come before the download-artifact step' control-api-migration-gate $'      - name: Every shard job succeeded\n' $'      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4\n        with:\n          pattern: vitest-realpg-control-api-*\n          path: ${{ runner.temp }}/vitest\n      - name: Every shard job succeeded\n'
+mutation 'if: false on the census step' 'has an if: false' control-api-migration-gate $'      - name: Every public PostgreSQL suite ran and passed\n' $'      - name: Every public PostgreSQL suite ran and passed\n        if: false\n'
+mutation 'a real Postgres pin dropped' 'PINNED_SUITES is' control-api-migration-gate $'            db.codexSubscriptionConnection.realPostgres.integration.test.ts\n' ''
+
+# Shell script syntax: the gate and its parts.
+mutation 'shell gate without if: always()' "if is nil, want '\${{ always() }}'" shell-syntax-gate $'    if: ${{ always() }}\n' ''
+mutation 'shell gate misses a part' 'needs is ["shell-syntax-part-1", "shell-syntax-part-2"]' shell-syntax-gate 'needs: [shell-syntax-part-1, shell-syntax-part-2, shell-syntax-part-3]' 'needs: [shell-syntax-part-1, shell-syntax-part-2]'
+mutation 'a fourth shell part the gate does not need' 'the part jobs are' shell-syntax-part-3 $'        run: bash scripts/tests/test-minikube-t2-contract.sh\n' $'        run: bash scripts/tests/test-minikube-t2-contract.sh\n\n  shell-syntax-part-4:\n    name: Shell script syntax (part 4/4)\n    runs-on: ubuntu-latest\n    timeout-minutes: 20\n    steps:\n      - run: bash scripts/tests/test-new.sh\n'
+mutation 'the shell gate name on a part' "want exactly one job named 'Shell script syntax (bash -n)'" shell-syntax-part-1 'name: Shell script syntax (part 1/3)' 'name: Shell script syntax (bash -n)'
+mutation 'continue-on-error on a shell part' 'shell-syntax-part-2 has continue-on-error' shell-syntax-part-2 $'    timeout-minutes: 20\n' $'    timeout-minutes: 20\n    continue-on-error: true\n'
+mutation 'an if on a shell part' 'shell-syntax-part-3 has an if:' shell-syntax-part-3 $'    timeout-minutes: 20\n' $'    timeout-minutes: 20\n    if: github.event_name == \'push\'\n'
+mutation 'a shell step skipped' 'has an if: false' shell-syntax-part-1 $'      - name: Run bash -n on all .sh files\n' $'      - name: Run bash -n on all .sh files\n        if: false\n'
+mutation 'another step beside the Minikube contract' 'shell-syntax-part-3 steps are' shell-syntax-part-3 $'        run: bash scripts/tests/test-minikube-t2-contract.sh\n' $'        run: bash scripts/tests/test-minikube-t2-contract.sh\n\n      - name: Test the image manifest\n        run: bash scripts/tests/test-images-manifest.sh\n'
+mutation 'a shell part without full history' 'does not start with a full-history checkout' shell-syntax-part-2 'fetch-depth: 0' 'fetch-depth: 1'
+mutation 'shell gate step softened' 'a gate step has continue-on-error' shell-syntax-gate $'      - name: Every part succeeded\n' $'      - name: Every part succeeded\n        continue-on-error: true\n'
 
 if [ "$MUTATIONS_FAILED" -ne 0 ]; then
   echo "FAIL - $MUTATIONS_FAILED mutation case(s) did not behave" >&2
