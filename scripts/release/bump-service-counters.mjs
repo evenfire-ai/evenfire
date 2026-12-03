@@ -1,0 +1,262 @@
+#!/usr/bin/env node
+// Raises service counters at release. Branches never change them; the release preparation raises,
+// once, the patch of every root in counterRoots() whose code changed since the last release.
+//
+//   node scripts/release/bump-service-counters.mjs [--since <ref>]
+//
+// <ref> defaults to the latest v* tag reachable from HEAD. "Code changed" is codeChangedFor in
+// service-counter-roots.mjs, over the committed changes between <ref> and HEAD. Each counter comes
+// from git, not from disk: a root whose version at HEAD equals its version at <ref> is raised by
+// one patch, and a root already above <ref> is left alone. So a run after the bump is committed
+// bumps nothing, and a run before that writes the same bytes again, which keeps a failed release
+// preparation safe to re-run.
+//
+// bumpServiceCounters and latestReleaseTag are exported for prepare-release.mjs, which
+// regenerates the release manifest itself.
+// The CLI regenerates it through update-desktop-release-manifest.mjs, keeping its releaseId and
+// desktopVersion, so `--validate-only` stays green.
+import { execFileSync } from 'node:child_process'
+import { existsSync, readFileSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+import process from 'node:process'
+import { fileURLToPath } from 'node:url'
+import { parseManifest } from './release-coordinates.mjs'
+import {
+  RELEASE_MANIFEST,
+  bumpPatchVersion,
+  codeChangedFor,
+  compareVersions,
+  counterRoots,
+  dependsOnJwtPolicy,
+} from './service-counter-roots.mjs'
+
+const USAGE = 'usage: node scripts/release/bump-service-counters.mjs [--since <ref>]'
+// The manifest fields update-desktop-release-manifest.mjs rewrites from package.json. The
+// regeneration carries every other field over from the file on disk.
+const MANIFEST_COUNTER_FIELDS = ['externalRestApiVersion', 'rpcProxyVersion']
+
+function git(cwd, args) {
+  return execFileSync('git', args, {
+    cwd,
+    encoding: 'utf8',
+    maxBuffer: 256 * 1024 * 1024,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  })
+}
+
+function gitFailure(error) {
+  return String(error.stderr || error.message).trim()
+}
+
+// The paths, of those given, that the tree at ref holds.
+function trackedAt(cwd, ref, paths) {
+  const listed = git(cwd, ['ls-tree', '-z', '--full-tree', '--name-only', ref, '--', ...paths])
+  return new Set(listed.split('\0').filter(Boolean))
+}
+
+function jsonAt(cwd, ref, path) {
+  const raw = git(cwd, ['show', `${ref}:${path}`])
+  try {
+    return JSON.parse(raw)
+  } catch (error) {
+    throw new Error(`cannot parse ${path} at ${ref}: ${error.message}`)
+  }
+}
+
+function render(json) {
+  return `${JSON.stringify(json, null, 2)}\n`
+}
+
+function readIfPresent(path) {
+  return existsSync(path) ? readFileSync(path, 'utf8') : null
+}
+
+export function latestReleaseTag(cwd) {
+  try {
+    return git(cwd, ['describe', '--tags', '--match', 'v*', '--abbrev=0', 'HEAD']).trim()
+  } catch (error) {
+    // git describe fails the same way for "no such tag" and for anything else.
+    if (git(cwd, ['tag', '--merged', 'HEAD', '--list', 'v*']).trim() === '') {
+      throw new Error('no v* release tag reachable from HEAD; pass --since <ref>')
+    }
+    throw new Error(`git describe failed: ${gitFailure(error)}`)
+  }
+}
+
+// cwd is the repository root. Computes every write first and writes only when nothing refused.
+export function bumpServiceCounters({ cwd, since }) {
+  if (!since) throw new Error('bumpServiceCounters needs a since ref')
+  let sinceCommit
+  try {
+    sinceCommit = git(cwd, [
+      'rev-parse',
+      '--verify',
+      '--end-of-options',
+      `${since}^{commit}`,
+    ]).trim()
+  } catch (error) {
+    throw new Error(`${since} does not name a commit: ${gitFailure(error)}`)
+  }
+  // --no-renames lists both sides of a rename, so a file moved to a test name or out of a root
+  // still counts for the root it left. -z prints each path as it is; without it git quotes a path
+  // with a non-ASCII character or a double quote, and the quote hides its root.
+  const files = git(cwd, ['diff', '-z', '--no-renames', '--name-only', `${sinceCommit}..HEAD`])
+    .split('\0')
+    .filter(Boolean)
+
+  const roots = counterRoots()
+  const packagePaths = roots.map(root => `${root}/package.json`)
+  const lockPaths = roots.map(root => `${root}/package-lock.json`)
+  const atHead = trackedAt(cwd, 'HEAD', [...packagePaths, ...lockPaths])
+  const atSince = trackedAt(cwd, sinceCommit, packagePaths)
+
+  const bumped = []
+  const writes = new Map()
+  for (const root of roots) {
+    const packagePath = `${root}/package.json`
+    if (!atHead.has(packagePath)) {
+      if (atSince.has(packagePath)) {
+        throw new Error(
+          `${packagePath} is missing at HEAD but present at ${since}; restore it, or remove ${root} from packageRoots in scripts/prettier/paths.mjs`
+        )
+      }
+      // Neither ref has this root, as in a tree that leaves some roots out.
+      continue
+    }
+    const head = jsonAt(cwd, 'HEAD', packagePath)
+    if (!codeChangedFor(root, files, dependsOnJwtPolicy(head, root))) continue
+    // A root added since the release ships its first counter as it is.
+    if (!atSince.has(packagePath)) continue
+
+    const from = String(head.version ?? '')
+    const released = String(jsonAt(cwd, sinceCommit, packagePath).version ?? '')
+    if (from !== released) {
+      // Already raised for this release.
+      if (compareVersions(from, released) === 1) continue
+      throw new Error(
+        `${packagePath} is ${from} at HEAD and ${released} at ${since}; service counters never go down`
+      )
+    }
+    let to
+    try {
+      to = bumpPatchVersion(from)
+    } catch (error) {
+      throw new Error(`cannot bump ${packagePath}: ${error.message}`)
+    }
+    bumped.push({ root, from, to })
+    writes.set(packagePath, render({ ...head, version: to }))
+
+    const lockPath = `${root}/package-lock.json`
+    if (!atHead.has(lockPath)) continue
+    const lock = jsonAt(cwd, 'HEAD', lockPath)
+    const next = structuredClone(lock)
+    if (Object.hasOwn(next, 'version')) next.version = to
+    const rootEntry = next.packages?.['']
+    if (rootEntry && Object.hasOwn(rootEntry, 'version')) rootEntry.version = to
+    const after = render(next)
+    if (after !== render(lock)) writes.set(lockPath, after)
+  }
+
+  // A counter file that differs from HEAD holds changes this run would overwrite, or that
+  // update-desktop-release-manifest.mjs would read into the manifest, unless it already holds what
+  // this run writes (an earlier run for the same release).
+  const counterFiles = [...packagePaths, ...lockPaths].filter(path => atHead.has(path))
+  // With no paths, git diff would list every changed file in the tree.
+  const dirty = counterFiles.length
+    ? git(cwd, ['diff', '-z', '--no-renames', '--name-only', 'HEAD', '--', ...counterFiles])
+        .split('\0')
+        .filter(Boolean)
+    : []
+  const refused = dirty.filter(path => {
+    const disk = readIfPresent(join(cwd, path))
+    if (disk !== null && disk === writes.get(path)) return false
+    return disk !== git(cwd, ['show', `HEAD:${path}`])
+  })
+  if (refused.length) {
+    throw new Error(
+      refused
+        .map(path => `${path} has uncommitted changes; commit or discard them first`)
+        .join('\n')
+    )
+  }
+
+  for (const [path, content] of writes) {
+    writeFileSync(join(cwd, path), content)
+  }
+  return { since, bumped, files: [...writes.keys()] }
+}
+
+// The releaseId the regeneration keeps. The fields it carries over from disk must match HEAD's.
+function manifestReleaseId(cwd) {
+  let head
+  try {
+    head = parseManifest(git(cwd, ['show', `HEAD:${RELEASE_MANIFEST}`]))
+  } catch (error) {
+    throw new Error(`cannot read ${RELEASE_MANIFEST} at HEAD: ${gitFailure(error)}`)
+  }
+  if (!head) throw new Error(`${RELEASE_MANIFEST} at HEAD has no releaseManifest export`)
+  if (!head.releaseId) {
+    throw new Error(
+      `${RELEASE_MANIFEST} at HEAD has no releaseId. update-desktop-release-manifest.mjs would write 'local' in its place; set the release's id there and commit it first`
+    )
+  }
+  let disk
+  try {
+    disk = parseManifest(readFileSync(join(cwd, RELEASE_MANIFEST), 'utf8'))
+  } catch (error) {
+    throw new Error(`cannot read ${RELEASE_MANIFEST}: ${error.message}`)
+  }
+  const fields = new Set([...Object.keys(head), ...Object.keys(disk ?? {})])
+  const changedFields = [...fields].filter(
+    field => !MANIFEST_COUNTER_FIELDS.includes(field) && disk?.[field] !== head[field]
+  )
+  if (!disk || changedFields.length) {
+    throw new Error(
+      `${RELEASE_MANIFEST} has uncommitted changes${disk ? ` to ${changedFields.join(', ')}` : ''}; commit or discard them first`
+    )
+  }
+  return head.releaseId
+}
+
+function main() {
+  const args = process.argv.slice(2)
+  if (!(args.length === 0 || (args.length === 2 && args[0] === '--since' && args[1]))) {
+    throw new Error(USAGE)
+  }
+  const cwd = git(process.cwd(), ['rev-parse', '--show-toplevel']).trim()
+  const since = args[1] ?? latestReleaseTag(cwd)
+  // Read before any counter is written, so a refusal leaves the tree as it was.
+  const releaseId = manifestReleaseId(cwd)
+
+  const { bumped, files } = bumpServiceCounters({ cwd, since })
+  for (const { root, from, to } of bumped) {
+    console.log(`${root}/package.json: ${from} -> ${to}`)
+  }
+  if (!bumped.length) console.log(`no service counters to bump since ${since}`)
+
+  const updater = fileURLToPath(new URL('./update-desktop-release-manifest.mjs', import.meta.url))
+  try {
+    execFileSync(
+      process.execPath,
+      // --defer-desktop-release: a counter bump is not a desktop release, so desktopVersion stays.
+      [updater, '--release-id', releaseId, '--defer-desktop-release'],
+      { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }
+    )
+  } catch (error) {
+    const written = files.length
+      ? `\nThe counters are written to ${files.join(', ')}. Re-run this command once the cause is fixed (it derives the same counters from HEAD), or discard them with: git checkout HEAD -- ${files.join(' ')}`
+      : ''
+    throw new Error(
+      `update-desktop-release-manifest.mjs could not regenerate ${RELEASE_MANIFEST}:\n${gitFailure(error)}${written}`
+    )
+  }
+}
+
+if (import.meta.main) {
+  try {
+    main()
+  } catch (error) {
+    console.error(`bump-service-counters: ${error.message}`)
+    process.exit(1)
+  }
+}

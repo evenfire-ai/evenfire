@@ -1696,8 +1696,8 @@ jobs:
       - name: Test service counter roots
         run: node scripts/tests/run-node-test-files.mjs scripts/release/service-counter-roots.test.mjs
 
-      - name: Test precommit release-manifest exemption
-        run: bash scripts/tests/test-precommit-release-manifest-ignore.sh
+      - name: Test the release-time service counter bump (bump-service-counters.mjs)
+        run: bash scripts/tests/test-bump-service-counters.sh
 
       - name: Validate release manifest matches package versions
         run: node scripts/release/update-desktop-release-manifest.mjs --validate-only
