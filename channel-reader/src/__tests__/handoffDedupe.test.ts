@@ -160,6 +160,51 @@ describe('ChannelReader provider event dedupe across CommunicationChannels', () 
     expect(providerEventLines(log)).toHaveLength(3)
   })
 
+  it('the sweep keeps an in-flight entry and still evicts done ones', async () => {
+    vi.spyOn(console, 'log').mockImplementation(() => undefined)
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    const ttlMs = 10 * 60 * 1000
+    let now = Date.parse('2026-12-03T10:00:00.000Z')
+    vi.spyOn(Date, 'now').mockImplementation(() => now)
+    const rpc = rpcClient()
+    let releaseAuthorization!: (value: { authorized: boolean }) => void
+    vi.mocked(rpc.authorizeProviderMessage!).mockImplementationOnce(
+      () =>
+        new Promise(resolve => {
+          releaseAuthorization = resolve
+        })
+    )
+    const reader = new ChannelReader({
+      rpcClient: rpc,
+      notificationDeliveryClient: null,
+      adapters: new Map(),
+    })
+
+    // R107: the attempt still waits on its authorization when the TTL has
+    // passed and a poll cycle sweeps; its entry stays, so the same event is
+    // refused in flight instead of starting a second attempt.
+    const first = reader.handleSlackHandoff(slackHandoff('slack-a'))
+    now += ttlMs + 1
+    await reader.pollCycle()
+    await expect(reader.handleSlackHandoff(slackHandoff('slack-a'))).resolves.toEqual({
+      ok: false,
+      status: 503,
+      error: 'provider_event_in_flight',
+    })
+    expect(rpc.authorizeProviderMessage).toHaveBeenCalledTimes(1)
+
+    // The attempt settles done; once the TTL has passed again, the sweep evicts
+    // the done entry and a new delivery of the event runs.
+    releaseAuthorization({ authorized: true })
+    await expect(first).resolves.toEqual({ ok: true })
+    expect(rpc.sendMessage).toHaveBeenCalledTimes(1)
+    now += ttlMs + 1
+    await reader.pollCycle()
+    await expect(reader.handleSlackHandoff(slackHandoff('slack-a'))).resolves.toEqual({ ok: true })
+    expect(rpc.authorizeProviderMessage).toHaveBeenCalledTimes(2)
+    expect(rpc.sendMessage).toHaveBeenCalledTimes(2)
+  })
+
   it('keeps the target-free key for a provider message without a target', async () => {
     const log = vi.spyOn(console, 'log').mockImplementation(() => undefined)
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)

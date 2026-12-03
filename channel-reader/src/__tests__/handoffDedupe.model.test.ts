@@ -941,3 +941,436 @@ describe('channel-reader I5 marks under transient and definitive outcomes', () =
     expect(internals.processedProviderEvents.has(transientKey)).toBe(false)
   })
 })
+
+// ---------------------------------------------------------------------------
+// PR #1764 round 1 mechanism model (S110): the TTL sweep (X101) against
+// running attempts.
+//
+// ChannelReader and RPCClient are real. The fakes are the mcp-host HTTP
+// boundary (global fetch), the Slack adapter and Date.now. fc.scheduler()
+// decides when every mcp-host answer arrives; a Sweep command advances the
+// clock and runs the provider event sweep between any two answers.
+//
+// The reference model keeps, per mark key, whether an attempt runs, whether a
+// done entry is live (and since when), or whether the key is free. It is
+// written from C3/C4 of the fix spec, never from production state: a key is
+// free only after its attempt settled transient or its done entry aged out.
+// ---------------------------------------------------------------------------
+
+const R1_TARGET = 'slack-a'
+const R1_BASE_URL = ['http://mcp-host', 'test'].join('.')
+const R1_TTL_MS = 10 * 60 * 1000
+const R1_START_MS = Date.parse('2026-12-03T10:00:00.000Z')
+const R1_MESSAGE_EVENT_IDS = ['r1', 'r2'] as const
+type R1MessageEventId = (typeof R1_MESSAGE_EVENT_IDS)[number]
+/** Authorize answers by HTTP status: 200 authorizes, 503 is retryable. */
+const R1_AUTHORIZE_STATUSES = [200, 503] as const
+type R1AuthorizeStatus = (typeof R1_AUTHORIZE_STATUSES)[number]
+/** Clock steps of a Sweep: inside the TTL, and past it. */
+const R1_SWEEP_STEPS_MS = [60 * 1000, R1_TTL_MS + 1] as const
+
+type R1KeyState = { kind: 'running'; seq: number } | { kind: 'done'; at: number }
+
+type R1Attempt = {
+  seq: number
+  key: string
+  role: 'owner' | 'refused' | 'skipped'
+  status: R1AuthorizeStatus
+  answer?: unknown
+  done: boolean
+}
+
+type R1Model = {
+  attempts: R1Attempt[]
+  /** Reference state per mark key; an absent key is free. */
+  keys: Map<string, R1KeyState>
+}
+
+function r1MessageKey(eventId: string): string {
+  return `provider:channels/${R1_TARGET}:slack:T0FIXTURE:C0FIXTURE:${eventId}`
+}
+
+/** C4 S-107: a retryable authorize status releases the event; any other ends it. */
+function r1ExpectedOutcome(status: R1AuthorizeStatus): 'handled' | 'transient' {
+  return status === 503 ? 'transient' : 'handled'
+}
+
+class R1Real {
+  readonly reader: ChannelReader
+  readonly entries: Map<string, Entry>
+  readonly violations: string[] = []
+  readonly inFlight: Array<Promise<unknown>> = []
+  readonly attemptsBySeq = new Map<number, R1Attempt>()
+  /** The entry object each owner wrote, to check S-104 at its settle. */
+  readonly ownerEntry = new Map<number, Entry>()
+  /** Running attempts per mark key, counted at the real attempt (S-101). */
+  readonly running = new Map<string, number>()
+  readonly settles: Array<{ key: string; outcome: string; at: number }> = []
+  /** The delivery whose attempt last started per mark key; it calls authorize next. */
+  readonly startedSeq = new Map<string, number>()
+  clock = R1_START_MS
+  pending = 0
+  maxScheduled = 0
+  sweeps = 0
+  sweepsWithRunningAttempt = 0
+  /** Keys whose done entry the reference model aged out, until an owner takes them. */
+  readonly agedOut = new Set<string>()
+  ownersAfterAgedOut = 0
+
+  constructor(
+    readonly scheduler: fc.Scheduler,
+    readonly model: R1Model
+  ) {
+    vi.stubGlobal('fetch', (input: string | URL | Request, init?: RequestInit) =>
+      this.fetch(input, init)
+    )
+    vi.spyOn(Date, 'now').mockImplementation(() => this.clock)
+    const adapter: ChannelAdapter = {
+      channelType: 'slack',
+      connect: vi.fn(async () => undefined),
+      disconnect: vi.fn(async () => undefined),
+      fetchMessages: vi.fn(async () => []),
+      // A falsy status message id ends the progress flow after its create.
+      sendMessage: vi.fn(async () => ''),
+      editMessage: vi.fn(async () => undefined),
+    }
+    this.reader = new ChannelReader({
+      rpcClient: new RPCClient(R1_BASE_URL),
+      notificationDeliveryClient: null,
+      adapters: new Map([['slack', adapter]]),
+    })
+    const internals = this.reader as unknown as {
+      processedProviderEvents: Map<string, Entry>
+      settleProviderEvent: (key: string, outcome: string) => void
+      handleMessageAttempt: (msg: Message) => Promise<string>
+    }
+    this.entries = internals.processedProviderEvents
+    const settle = internals.settleProviderEvent.bind(this.reader)
+    internals.settleProviderEvent = (key, outcome) => {
+      const owner = [...this.attemptsBySeq.values()].find(
+        attempt => attempt.role === 'owner' && attempt.key === key && !attempt.done
+      )
+      // S-104: only the attempt that wrote the in-flight entry ends it, and
+      // nothing replaced or removed that entry while the attempt ran.
+      if (!owner) {
+        this.violations.push(`settle of ${key} with no running owner`)
+      } else if (this.entries.get(key) !== this.ownerEntry.get(owner.seq)) {
+        this.violations.push(`owner ${owner.seq}'s entry of ${key} changed while it ran`)
+      }
+      this.settles.push({ key, outcome, at: this.clock })
+      // The reference model learns that the attempt ended, and when.
+      if (outcome === 'transient') this.model.keys.delete(key)
+      else this.model.keys.set(key, { kind: 'done', at: this.clock })
+      return settle(key, outcome)
+    }
+    const attempt = internals.handleMessageAttempt.bind(this.reader)
+    internals.handleMessageAttempt = async msg => {
+      const key = r1MessageKey(String(msg.providerIdentity?.providerEventId).split(':').at(-1)!)
+      const count = (this.running.get(key) ?? 0) + 1
+      this.running.set(key, count)
+      this.startedSeq.set(key, seqFromTs(msg.messageId))
+      // S-101: at most one attempt per mark key runs at any instant.
+      if (count > 1) this.violations.push(`${count} attempts of ${key} ran at once`)
+      try {
+        return await attempt(msg)
+      } finally {
+        this.running.set(key, (this.running.get(key) ?? 1) - 1)
+      }
+    }
+  }
+
+  private schedule<T>(label: string, produce: () => T): Promise<T> {
+    const answer = this.scheduler.schedule(Promise.resolve(), label).then(produce)
+    this.maxScheduled = Math.max(this.maxScheduled, this.scheduler.count())
+    return answer
+  }
+
+  private async fetch(input: string | URL | Request, init?: RequestInit): Promise<Response> {
+    const url = new URL(String(input))
+    const body = init?.body ? JSON.parse(String(init.body)) : {}
+    if (url.pathname === '/v1/runtime/provider-messages/authorize') {
+      // The attempt calls authorize in the same tick as it starts.
+      const eventId = String(body.providerIdentity?.providerEventId).split(':').at(-1)!
+      const attempt = this.attemptsBySeq.get(this.startedSeq.get(r1MessageKey(eventId)) ?? -1)
+      if (!attempt) throw new Error('authorize for an unknown delivery')
+      return this.schedule(`authorize ${attempt.seq}`, () =>
+        attempt.status === 200
+          ? jsonResponse(200, { authorized: true })
+          : jsonResponse(attempt.status, { error: 'authorize failed' })
+      )
+    }
+    if (url.pathname === '/v1/runtime/messages') {
+      return jsonResponse(200, {
+        success: true,
+        status: 'pending',
+        taskId: `task-${body.messageId}`,
+      })
+    }
+    throw new Error(`unexpected mcp-host request ${url.pathname}`)
+  }
+
+  deliverMessage(eventId: R1MessageEventId, status: R1AuthorizeStatus): void {
+    const seq = this.model.attempts.length
+    const key = r1MessageKey(eventId)
+    const state = this.model.keys.get(key)
+    const role: R1Attempt['role'] =
+      state === undefined ? 'owner' : state.kind === 'running' ? 'refused' : 'skipped'
+    const attempt: R1Attempt = { seq, key, role, status, done: false }
+    this.model.attempts.push(attempt)
+    this.attemptsBySeq.set(seq, attempt)
+    if (role === 'owner') {
+      if (this.agedOut.delete(key)) this.ownersAfterAgedOut += 1
+      this.model.keys.set(key, { kind: 'running', seq })
+    }
+
+    this.pending += 1
+    const answer = this.reader.handleSlackHandoff({
+      kind: 'slack.message',
+      content: 'hello bot',
+      providerUserId: 'U0FIXTUREUSER',
+      providerWorkspaceId: 'T0FIXTURE',
+      providerChannelId: 'C0FIXTURE',
+      providerEventId: `slack:T0FIXTURE:C0FIXTURE:${eventId}`,
+      providerMessageTs: messageTs(seq),
+      responseThreadTs: null,
+      providerTarget: {
+        hostRef: 'test-host',
+        communicationChannelNamespace: 'channels',
+        communicationChannelName: R1_TARGET,
+      },
+      mentionedTargetBot: true,
+    })
+    if (role === 'owner') {
+      const entry = this.entries.get(key)
+      if (entry?.state !== 'in_flight')
+        this.violations.push(`owner ${seq} wrote no in-flight entry`)
+      else this.ownerEntry.set(seq, entry)
+    }
+    this.track(attempt, answer)
+  }
+
+  sweep(stepMs: number): void {
+    this.clock += stepMs
+    this.sweeps += 1
+    if ([...this.model.keys.values()].some(state => state.kind === 'running')) {
+      this.sweepsWithRunningAttempt += 1
+    }
+    for (const [key, state] of this.model.keys) {
+      if (state.kind === 'done' && this.clock - state.at > R1_TTL_MS) {
+        this.model.keys.delete(key)
+        this.agedOut.add(key)
+      }
+    }
+    ;(this.reader as unknown as { cleanupStaleApprovals: () => void }).cleanupStaleApprovals()
+  }
+
+  private track(attempt: R1Attempt, answer: Promise<unknown>): void {
+    this.inFlight.push(
+      answer.then(
+        value => {
+          attempt.answer = value
+          attempt.done = true
+          this.pending -= 1
+        },
+        error => {
+          attempt.answer = { threw: String(error) }
+          attempt.done = true
+          this.pending -= 1
+        }
+      )
+    )
+  }
+}
+
+async function drainR1(real: R1Real): Promise<void> {
+  let idle = 0
+  for (;;) {
+    if (real.scheduler.count() > 0) {
+      idle = 0
+      await real.scheduler.waitAll()
+      continue
+    }
+    await new Promise(resolve => setImmediate(resolve))
+    if (real.scheduler.count() > 0) continue
+    if (real.pending === 0) break
+    idle += 1
+    if (idle > 100) throw new Error(`${real.pending} hand-off(s) never answered`)
+  }
+  await Promise.all(real.inFlight)
+}
+
+/** C4 S-101, S-104, S-107 and the reference keys, evaluated at rest. */
+function r1ViolationsAtRest(model: R1Model, real: R1Real): string[] {
+  const violations = [...real.violations]
+  for (const attempt of model.attempts) {
+    let want: unknown
+    if (attempt.role === 'refused') {
+      want = { ok: false, status: 503, error: 'provider_event_in_flight' }
+    } else if (attempt.role === 'skipped' || r1ExpectedOutcome(attempt.status) === 'handled') {
+      want = { ok: true }
+    } else {
+      want = { ok: false, status: 503, error: 'transient' }
+    }
+    if (JSON.stringify(attempt.answer) !== JSON.stringify(want)) {
+      violations.push(
+        `attempt ${attempt.seq} (${attempt.role}, ${attempt.status}) answered ${JSON.stringify(attempt.answer)}, want ${JSON.stringify(want)}`
+      )
+    }
+  }
+  // S-107: the owners settled once each, with the outcome of their authorize status.
+  const ownerOutcomes = model.attempts
+    .filter(a => a.role === 'owner')
+    .map(a => r1ExpectedOutcome(a.status))
+  const settleOutcomes = real.settles.map(s => s.outcome)
+  if (JSON.stringify([...settleOutcomes].sort()) !== JSON.stringify([...ownerOutcomes].sort())) {
+    violations.push(
+      `settles ${JSON.stringify(settleOutcomes)} for owners ${JSON.stringify(ownerOutcomes)}`
+    )
+  }
+  // At rest no attempt runs, and the real entries are the reference keys.
+  for (const [key, entry] of real.entries) {
+    const state = model.keys.get(key)
+    if (entry.state === 'in_flight') violations.push(`entry ${key} left in_flight`)
+    if (state?.kind !== 'done')
+      violations.push(`entry ${key} is ${entry.state}, model ${JSON.stringify(state)}`)
+  }
+  for (const [key, state] of model.keys) {
+    if (state.kind === 'done' && real.entries.get(key)?.state !== 'done') {
+      violations.push(
+        `model holds a done entry for ${key}; real holds ${JSON.stringify(real.entries.get(key))}`
+      )
+    }
+  }
+  return violations
+}
+
+class R1DeliverMessageCommand implements fc.AsyncCommand<R1Model, R1Real> {
+  constructor(
+    private readonly eventId: R1MessageEventId,
+    private readonly status: R1AuthorizeStatus
+  ) {}
+  check(): boolean {
+    return true
+  }
+  async run(_model: R1Model, real: R1Real): Promise<void> {
+    real.deliverMessage(this.eventId, this.status)
+  }
+  toString(): string {
+    return `Message(${this.eventId},${this.status})`
+  }
+}
+
+class R1SweepCommand implements fc.AsyncCommand<R1Model, R1Real> {
+  constructor(private readonly stepMs: number) {}
+  check(): boolean {
+    return true
+  }
+  async run(_model: R1Model, real: R1Real): Promise<void> {
+    real.sweep(this.stepMs)
+  }
+  toString(): string {
+    return `Sweep(+${this.stepMs}ms)`
+  }
+}
+
+class R1ResolveOneCommand implements fc.AsyncCommand<R1Model, R1Real> {
+  check(): boolean {
+    return true
+  }
+  async run(_model: R1Model, real: R1Real): Promise<void> {
+    if (real.scheduler.count() > 0) await real.scheduler.waitOne()
+  }
+  toString(): string {
+    return 'ResolveOne'
+  }
+}
+
+class R1SettleCommand implements fc.AsyncCommand<R1Model, R1Real> {
+  check(): boolean {
+    return true
+  }
+  async run(model: R1Model, real: R1Real): Promise<void> {
+    await drainR1(real)
+    expect(r1ViolationsAtRest(model, real)).toEqual([])
+  }
+  toString(): string {
+    return 'Settle'
+  }
+}
+
+describe('channel-reader round-1 mechanism model (S110)', () => {
+  it('keeps one attempt per key and frees a key only by its settle or the TTL, under any answer and sweep order', async () => {
+    const log = vi.spyOn(console, 'log').mockImplementation(() => undefined)
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+    let runs = 0
+    // Volume witnesses: every invariant above must have been exercised.
+    const coverage = {
+      runsWithConcurrentAnswers: 0,
+      owners: 0,
+      refusedInFlight: 0,
+      skippedDone: 0,
+      transientOwners: 0,
+      sweepsWithRunningAttempt: 0,
+      ownersAfterAnAgedDoneEntry: 0,
+    }
+    try {
+      await fc.assert(
+        fc.asyncProperty(
+          fc.scheduler(),
+          fc.commands(
+            [
+              fc
+                .tuple(
+                  fc.constantFrom(...R1_MESSAGE_EVENT_IDS),
+                  fc.constantFrom(...R1_AUTHORIZE_STATUSES)
+                )
+                .map(
+                  ([eventId, status]) =>
+                    new R1DeliverMessageCommand(eventId, status) as fc.AsyncCommand<R1Model, R1Real>
+                ),
+              fc
+                .constantFrom(...R1_SWEEP_STEPS_MS)
+                .map(step => new R1SweepCommand(step) as fc.AsyncCommand<R1Model, R1Real>),
+              fc.constant(new R1SettleCommand()),
+              fc.constant(new R1ResolveOneCommand()),
+            ],
+            // Full-length runs: an owner after an aged-out done entry needs a
+            // settle, a TTL sweep and a new delivery of the same key in order.
+            { maxCommands: 30, size: 'max' }
+          ),
+          async (s, commands) => {
+            const model: R1Model = { attempts: [], keys: new Map() }
+            const real = new R1Real(s, model)
+            try {
+              await fc.asyncModelRun(() => ({ model, real }), commands)
+              await drainR1(real)
+              expect(r1ViolationsAtRest(model, real)).toEqual([])
+            } finally {
+              vi.unstubAllGlobals()
+              vi.mocked(Date.now).mockRestore()
+            }
+            runs += 1
+            if (real.maxScheduled >= 2) coverage.runsWithConcurrentAnswers += 1
+            const owners = model.attempts.filter(a => a.role === 'owner')
+            coverage.owners += owners.length
+            coverage.refusedInFlight += model.attempts.filter(a => a.role === 'refused').length
+            coverage.skippedDone += model.attempts.filter(a => a.role === 'skipped').length
+            coverage.transientOwners += owners.filter(a => a.status === 503).length
+            coverage.sweepsWithRunningAttempt += real.sweepsWithRunningAttempt
+            coverage.ownersAfterAnAgedDoneEntry += real.ownersAfterAgedOut
+          }
+        ),
+        { numRuns: 200 }
+      )
+    } finally {
+      log.mockRestore()
+      warn.mockRestore()
+      error.mockRestore()
+    }
+    expect(runs).toBe(200)
+    for (const [name, value] of Object.entries(coverage)) {
+      expect(value, name).toBeGreaterThan(0)
+    }
+  })
+})

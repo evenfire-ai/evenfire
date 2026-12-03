@@ -2946,7 +2946,10 @@ export class ChannelReader {
   }
 
   /**
-   * Remove stale pending approval entries.
+   * Remove stale pending approvals, done provider event entries and unresolved
+   * notice records. An in-flight provider event entry is never removed here:
+   * its seenAt is the start of a running attempt, and only that attempt's
+   * settle ends it (settleProviderEvent).
    */
   private cleanupStaleApprovals(): void {
     const now = Date.now()
@@ -2957,6 +2960,7 @@ export class ChannelReader {
       }
     }
     for (const [key, processed] of this.processedProviderEvents) {
+      if (processed.state === 'in_flight') continue
       if (now - processed.seenAt > PROVIDER_EVENT_DEDUPE_TTL_MS) {
         this.processedProviderEvents.delete(key)
       }
