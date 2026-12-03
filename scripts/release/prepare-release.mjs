@@ -39,15 +39,30 @@ function committedDesktopVersion() {
   }
 }
 
+const USAGE =
+  'usage: node scripts/release/prepare-release.mjs --version X.Y.Z --release-id <id> ' +
+  '[--minimum-desktop-version X.Y.Z] [--since <ref>]'
+
 function die(message) {
   console.error(message)
   process.exit(1)
 }
 
+// The value of an optional flag. argValue gives undefined for a flag given last, which for these
+// would read as "not given" and silently fall back: the default release tag for --since, the
+// manifest's current floor for --minimum-desktop-version. --version and --release-id need no
+// such guard: a missing value fails their own checks below.
+function optionalValue(name) {
+  if (!process.argv.includes(name)) return ''
+  const value = argValue(name)
+  if (!value || value.startsWith('-')) die(`${name} needs a value\n${USAGE}`)
+  return value
+}
+
 const version = argValue('--version')
 const releaseId = argValue('--release-id')
-const minimumDesktopVersion = argValue('--minimum-desktop-version')
-const since = argValue('--since')
+const minimumDesktopVersion = optionalValue('--minimum-desktop-version')
+const since = optionalValue('--since')
 
 if (!SEMVER_RE.test(version)) {
   die(`--version must be MAJOR.MINOR.PATCH, got: ${version || '(missing)'}`)

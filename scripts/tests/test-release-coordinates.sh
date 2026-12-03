@@ -340,6 +340,35 @@ assert_prepare_release_bumps_changed_service_counters() {
   rm -rf "$d"
 }
 
+# An optional flag given last has no value. Read as "not given", --since would fall back to the
+# default release tag and --minimum-desktop-version to the manifest's floor, and the cut would go
+# on with a base or a floor the operator did not ask for. It stops instead, before any write.
+assert_a_flag_without_a_value_stops_the_cut() {
+  local flag d out rc changed problems=""
+  for flag in --since --minimum-desktop-version; do
+    d="$(mktemp -d)"
+    make_fixture "$d" 0.5.0 0.1.60 0.1.51 0.5.0 0.1.252 0.1.60 0.1.51
+    cp -R "$REPO_ROOT/scripts" "$d/scripts"
+    # A service change, so a cut that went on would write a counter as well as the coordinates.
+    echo 'export const changed = true' > "$d/external-rest-api/src/changed.ts"
+    ( cd "$d" && git add external-rest-api/src/changed.ts \
+        && git -c user.email=t@t -c user.name=t commit -qm "change external-rest-api" )
+    out="$( cd "$d" && node scripts/release/prepare-release.mjs \
+          --version 0.6.0 --release-id t "$flag" 2>&1 )"; rc=$?
+    changed="$(git -C "$d" diff --name-only HEAD)"
+    [ "$rc" -ne 0 ] || problems+="${flag} with no value: the cut succeeded; "
+    grep -q -- "${flag} needs a value" <<< "$out" || problems+="${flag} with no value: no usage error: ${out}; "
+    grep -q -- 'usage: node scripts/release/prepare-release.mjs' <<< "$out" || problems+="${flag} with no value: no usage line: ${out}; "
+    [ -z "$changed" ] || problems+="${flag} with no value: the cut wrote ${changed//$'\n'/ }; "
+    rm -rf "$d"
+  done
+  if [ -z "$problems" ]; then
+    pass "--since or --minimum-desktop-version given with no value stops the cut before any write"
+  else
+    fail "$problems"
+  fi
+}
+
 assert_prepare_release_leaves_a_same_string_dependency_alone() {
   local d; d="$(mktemp -d)"
   make_fixture "$d" 0.5.0 0.1.60 0.1.51 0.5.0 0.1.252 0.1.60 0.1.51
@@ -978,6 +1007,7 @@ assert_previous_ref_does_not_revert_a_raised_floor
 assert_ordering_check_fails_against_unpatched_script
 assert_prepare_release_writes_every_coordinate
 assert_prepare_release_bumps_changed_service_counters
+assert_a_flag_without_a_value_stops_the_cut
 assert_prepare_release_leaves_a_same_string_dependency_alone
 assert_prepare_release_rejects_a_non_greater_version
 assert_prepare_release_rejects_a_bad_version_shape
