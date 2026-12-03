@@ -501,6 +501,27 @@ else
   fail "the functions prepare-release imports: output [$output], changed [$(changed)]"
 fi
 
+# A tree with no counter root at HEAD has no counter file to guard. The guard's git diff then gets
+# no paths, and without them it would list every changed file, so an unrelated edit would stop it.
+mkdir -p "$WORK/no-roots/scripts/release" "$WORK/no-roots/scripts/prettier"
+cd "$WORK/no-roots"
+git_q init -q -b dev
+cp "$REPO_ROOT/scripts/release/"{bump-service-counters,service-counter-roots,update-desktop-release-manifest,release-coordinates}.mjs scripts/release/
+cp "$REPO_ROOT/scripts/prettier/paths.mjs" scripts/prettier/
+echo one >notes.txt
+commit_all 'a tree without counter roots'
+echo two >notes.txt
+# shellcheck disable=SC2016 # JavaScript source.
+output="$(node --input-type=module -e '
+  const { bumpServiceCounters } = await import(process.argv[1])
+  console.log(JSON.stringify(bumpServiceCounters({ cwd: process.cwd(), since: "HEAD" })))
+' "$PWD/scripts/release/bump-service-counters.mjs" 2>&1)" || true
+if [ "$output" = '{"since":"HEAD","bumped":[],"files":[]}' ] && [ "$(changed)" = 'notes.txt' ]; then
+  pass
+else
+  fail "a tree without counter files ignores an unrelated edit: output [$output], changed [$(changed)]"
+fi
+
 printf 'bump-service-counters: %d checks, %d failed\n' "$TESTS_RUN" "$TESTS_FAILED"
-[ "$TESTS_RUN" -eq 39 ] || { echo "FAIL: expected 39 checks, ran $TESTS_RUN" >&2; exit 1; }
+[ "$TESTS_RUN" -eq 40 ] || { echo "FAIL: expected 40 checks, ran $TESTS_RUN" >&2; exit 1; }
 [ "$TESTS_FAILED" -eq 0 ]
