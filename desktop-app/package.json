@@ -55,6 +55,7 @@
   "dependencies": {
     "@clerum/desktop-app-links": "file:../packages/desktop-app-links",
     "@clerum/gfs-interaction-policy": "file:../packages/gfs-interaction-policy",
+    "@clerum/session-catalog-contract": "file:../packages/session-catalog-contract",
     "@tanstack/react-query": "5.100.10",
     "hast-util-to-jsx-runtime": "^2.3.6",
     "js-yaml": "^4.3.2",

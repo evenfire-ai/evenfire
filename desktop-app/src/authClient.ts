@@ -1,6 +1,8 @@
 import { config } from './config.js'
 import { ApiError, requestJson } from './httpClient.js'
 import {
+  CatalogHideItem,
+  CatalogSessionsQuery,
   DesktopEnvironmentDiscovery,
   DesktopReleasePolicy,
   ExternalChannelAccount,
@@ -305,6 +307,31 @@ function markedPasswordLoginFailure(error: unknown): Error {
   )
 }
 
+/**
+ * Longest wait a catalog 429 hands the renderer. A larger `Retry-After` is still
+ * a valid header, but a delay above 2^31-1 ms makes `setTimeout` fire at once,
+ * which would turn the renderer's retry timer into a tight loop.
+ */
+export const CATALOG_RETRY_AFTER_MAX_MS = 5 * 60_000
+
+const UNVETTED_CATALOG_MARKERS = /(?:^|\s)catalogRetryAfterMs=\S*/g
+
+/**
+ * Only the message of a catalog failure crosses IPC. The renderer reads the
+ * `catalogRetryAfterMs` marker at its end, so any marker text a response body
+ * printed is removed first and only a vetted `Retry-After` of a 429 adds one.
+ */
+function markedCatalogFailure(error: unknown): unknown {
+  if (!(error instanceof ApiError)) return error
+  const message = error.message.replace(UNVETTED_CATALOG_MARKERS, '')
+  const seconds = error.status === 429 ? vettedRetryAfterSeconds(error.retryAfter) : null
+  const wait =
+    seconds === null
+      ? ''
+      : ` catalogRetryAfterMs=${Math.min(seconds * 1000, CATALOG_RETRY_AFTER_MAX_MS)}`
+  return new ApiError(`${message}${wait}`, error.status, error.bodyText, error.retryAfter)
+}
+
 export class AuthClient {
   async health(): Promise<{ status: string }> {
     return requestJson<{ status: string }>('GET', url('/health'))
@@ -388,6 +415,35 @@ export class AuthClient {
 
   async getMyAgents(sessionToken: string): Promise<UserAgents> {
     return requestJson<UserAgents>('GET', url('/api/v1/me/agents'), { token: sessionToken })
+  }
+
+  /** One page of the caller's session catalog; the raw body is parsed by the caller. */
+  async listMySessions(sessionToken: string, query: CatalogSessionsQuery): Promise<unknown> {
+    const params = new URLSearchParams()
+    if (query.agent) params.set('agent', query.agent)
+    if (query.limit !== undefined) params.set('limit', String(query.limit))
+    if (query.cursor) params.set('cursor', query.cursor)
+    const search = params.toString()
+    try {
+      return await requestJson<unknown>(
+        'GET',
+        url(`/api/v1/me/sessions${search ? `?${search}` : ''}`),
+        { token: sessionToken }
+      )
+    } catch (error) {
+      throw markedCatalogFailure(error)
+    }
+  }
+
+  async hideMySessions(sessionToken: string, items: CatalogHideItem[]): Promise<unknown> {
+    try {
+      return await requestJson<unknown>('POST', url('/api/v1/me/sessions/hidden'), {
+        token: sessionToken,
+        body: { items },
+      })
+    } catch (error) {
+      throw markedCatalogFailure(error)
+    }
   }
 
   async getTeamContexts(sessionToken: string): Promise<TeamContexts> {

@@ -814,6 +814,21 @@ const clerum = Object.freeze({
     ) => ipcRenderer.invoke('chat:reconcileSessions', { agentRef, sessions }),
     dismissOnboarding: (agentRef: string) =>
       ipcRenderer.invoke('chat:dismissOnboarding', { agentRef }),
+    listTombstones: () => ipcRenderer.invoke('chat:listTombstones'),
+    listUnackedTombstones: (scope: import('./types.js').ChatAuthorityScope) =>
+      ipcRenderer.invoke('chat:listUnackedTombstones', { scope }),
+    ackTombstones: (
+      scope: import('./types.js').ChatAuthorityScope,
+      acks: import('./types.js').ChatTombstoneAck[]
+    ) => ipcRenderer.invoke('chat:ackTombstones', { scope, acks }),
+  },
+  catalog: {
+    listSessions: (query?: import('./types.js').CatalogSessionsQuery) =>
+      ipcRenderer.invoke('catalog:listSessions', { query }),
+    hideSessions: (
+      scope: import('./types.js').ChatAuthorityScope,
+      items: import('./types.js').CatalogHideItem[]
+    ) => ipcRenderer.invoke('catalog:hideSessions', { scope, items }),
   },
   sandboxUi: {
     listApps: () => ipcRenderer.invoke('sandboxUi:listApps'),

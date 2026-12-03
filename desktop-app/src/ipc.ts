@@ -12,6 +12,14 @@ import { randomUUID } from 'node:crypto'
 import { promises as fs } from 'node:fs'
 import path from 'node:path'
 import { parseFileReferenceV1, parseLocationReferenceV1 } from '@clerum/gfs-interaction-policy'
+import {
+  HIDE_REJECTION_CODES,
+  MAX_CHAT_ID,
+  MAX_CURSOR_LENGTH,
+  MAX_HOST_REF,
+  SESSION_CATALOG_MAX_LIMIT,
+  isValidHostRef,
+} from '@clerum/session-catalog-contract'
 import { AppService } from './appService.js'
 import { runChatGetIndex } from './chatGetIndexHandler.js'
 import {
@@ -38,9 +46,13 @@ import {
   PLUGIN_SDK_PERMISSION_STATE_CHANNEL,
   PLUGIN_SDK_REQUEST_CHANNEL,
 } from './pluginSdkProtocol.js'
+import { CATALOG_HIDE_BATCH_MAX, codePointLength } from './sessionCatalogLimits.js'
 import {
+  type CatalogHideRejectionCode,
+  type CatalogSessionsQuery,
   type ChatAuthorityScope,
   type ChatDeleteFence,
+  type ChatTombstoneAck,
   type DeepLinkAcknowledgmentAuthority,
   DesktopRuntimeConfig,
   GfsResourceDeepLinkEnvelope,
@@ -272,6 +284,80 @@ function sanitizeSessionsListQuery(
     ...(rawLimit !== undefined ? { limit: Math.min(rawLimit, 100) } : {}),
     ...(cursor ? { cursor } : {}),
   }
+}
+
+/**
+ * The catalog query as control-api validates it: an agent is any Host reference
+ * (DNS-1123, up to 253 characters, which the rpc sessions rule would refuse) and
+ * the cursor is forwarded unchanged. A refused cursor carries the exact text of
+ * `sanitizeSessionsListQuery`, which the renderer classifies as a terminal cursor.
+ */
+export function sanitizeCatalogQuery(input: unknown): CatalogSessionsQuery {
+  const value =
+    input && typeof input === 'object' && !Array.isArray(input)
+      ? (input as Record<string, unknown>)
+      : {}
+  const agent = value.agent
+  if (agent !== undefined && agent !== null && agent !== '' && !isValidHostRef(agent)) {
+    throw new Error('Invalid session agent')
+  }
+  const cursor = value.cursor
+  if (
+    cursor !== undefined &&
+    cursor !== null &&
+    (typeof cursor !== 'string' || cursor.length > MAX_CURSOR_LENGTH)
+  ) {
+    throw new Error('Invalid sessions cursor')
+  }
+  const rawLimit = sanitizeOptionalInteger(value.limit)
+  if (rawLimit !== undefined && rawLimit < 1) throw new Error('Invalid sessions limit')
+  return {
+    ...(typeof agent === 'string' && agent ? { agent } : {}),
+    ...(rawLimit !== undefined ? { limit: Math.min(rawLimit, SESSION_CATALOG_MAX_LIMIT) } : {}),
+    ...(typeof cursor === 'string' && cursor ? { cursor } : {}),
+  }
+}
+
+function sanitizeCatalogHideItems(input: unknown): unknown[] {
+  if (!Array.isArray(input) || input.length > CATALOG_HIDE_BATCH_MAX) {
+    throw new Error('Invalid session catalog hide batch')
+  }
+  return input
+}
+
+/**
+ * Acknowledgements name the keys `chat:listUnackedTombstones` returned, which
+ * include agents that are no Host reference (acked as `invalid_item`), so the
+ * values are only bounded strings. Every local agent folder is at most 200
+ * characters and listed chat ids are at most the catalog's limit, so the
+ * bounds refuse no key main itself listed.
+ */
+function sanitizeTombstoneAcks(input: unknown): ChatTombstoneAck[] {
+  if (!Array.isArray(input) || input.length > CATALOG_HIDE_BATCH_MAX) {
+    throw new Error('Invalid tombstone acknowledgements')
+  }
+  return input.map(item => {
+    const value =
+      item && typeof item === 'object' && !Array.isArray(item)
+        ? (item as Record<string, unknown>)
+        : {}
+    const { agent, chatId, rejectedCode } = value
+    if (
+      typeof agent !== 'string' ||
+      agent.length === 0 ||
+      agent.length > MAX_HOST_REF ||
+      typeof chatId !== 'string' ||
+      chatId.length === 0 ||
+      codePointLength(chatId) > MAX_CHAT_ID ||
+      (rejectedCode !== undefined &&
+        !(HIDE_REJECTION_CODES as readonly unknown[]).includes(rejectedCode))
+    ) {
+      throw new Error('Invalid tombstone acknowledgements')
+    }
+    return rejectedCode === undefined
+      ? { agent, chatId }
+      : { agent, chatId, rejectedCode: rejectedCode as CatalogHideRejectionCode }
+  })
 }
 
 function sanitizeSessionMessagesQuery(
@@ -1864,6 +1950,20 @@ export function registerIpcHandlers(service: AppService, logout: () => Promise<n
     }
   )
 
+  ipcMain.handle('catalog:listSessions', async (event, payload: { query?: unknown }) => {
+    assertTrustedSender(event)
+    return service.listCatalogSessions(sanitizeCatalogQuery(payload?.query))
+  })
+
+  ipcMain.handle(
+    'catalog:hideSessions',
+    async (event, payload: { scope?: unknown; items?: unknown }) => {
+      assertTrustedSender(event)
+      const scope = sanitizeChatAuthorityScope(payload?.scope)
+      return service.hideCatalogSessions(scope, sanitizeCatalogHideItems(payload?.items))
+    }
+  )
+
   ipcMain.handle(
     'rpc:loadSessionMessages',
     async (
@@ -2310,6 +2410,26 @@ export function registerIpcHandlers(service: AppService, logout: () => Promise<n
       agentRef
     )
   })
+
+  // Reads the bound store's own identity: a scope sent by the renderer is ignored.
+  ipcMain.handle('chat:listTombstones', async event => {
+    assertTrustedSender(event)
+    return requireChatStore().listTombstones()
+  })
+
+  ipcMain.handle('chat:listUnackedTombstones', async (event, payload: { scope?: unknown }) => {
+    assertTrustedSender(event)
+    return requireChatStore().listUnackedTombstones(sanitizeChatAuthorityScope(payload?.scope))
+  })
+
+  ipcMain.handle(
+    'chat:ackTombstones',
+    async (event, payload: { scope?: unknown; acks?: unknown }) => {
+      assertTrustedSender(event)
+      const scope = sanitizeChatAuthorityScope(payload?.scope)
+      await requireChatStore().ackTombstones(scope, sanitizeTombstoneAcks(payload?.acks))
+    }
+  )
 
   ipcMain.handle('chat:dismissOnboarding', async (event, payload: { agentRef: string }) => {
     assertTrustedSender(event)

@@ -1,7 +1,13 @@
 import { randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
+import {
+  isValidHiddenItem,
+  parseHideBatchResponse,
+  parseSessionCatalogPage,
+} from '@clerum/session-catalog-contract'
 import { AuthClient } from './authClient.js'
+import { sameChatDeletionIdentity } from './chatStore.js'
 import { bindChatStoreForUser, unbindChatStore } from './chatStoreBinding.js'
 import {
   clearDesktopRuntimeConfigSelection,
@@ -50,6 +56,7 @@ import { tryGetPluginSdkRuntime } from './pluginSdkRuntime.js'
 import { type PinnedPluginSurface, resolvePluginSurface } from './pluginSurfaceRegistry.js'
 import { RpcProxyClient } from './rpcProxyClient.js'
 import { RpcTokenManager } from './rpcTokenManager.js'
+import { CATALOG_HIDE_BATCH_MAX } from './sessionCatalogLimits.js'
 import {
   ContextSharedFilesystemSummary,
   SharedFileListResult,
@@ -62,6 +69,11 @@ import {
   ApprovalDecisionResult,
   ApprovalMode,
   ApprovalModeResult,
+  CatalogHideItem,
+  CatalogHideRejectionCode,
+  CatalogHideResult,
+  CatalogSessionsPage,
+  CatalogSessionsQuery,
   ChatAuthorityScope,
   ContextBreakdownResult,
   DependencyHealth,
@@ -3050,6 +3062,79 @@ export class AppService {
   async listMyAgents(): Promise<AgentWithMcpServers[]> {
     const result = await this.authClient.getMyAgents(this.requireSessionToken())
     return Array.isArray(result.agents) ? result.agents : []
+  }
+
+  /**
+   * One page of the cross-agent session catalog, read with the session token so
+   * listing never wakes a Host. Items the contract rejects (an agent that is not
+   * a valid Host reference included) are dropped from the page, not the page.
+   */
+  async listCatalogSessions(query: CatalogSessionsQuery): Promise<CatalogSessionsPage> {
+    const raw = await this.authClient.listMySessions(this.requireSessionToken(), query)
+    const parsed = parseSessionCatalogPage(raw)
+    if (!parsed.ok) throw new Error(`Invalid session catalog page (${parsed.reason})`)
+    return parsed.nextCursor === undefined
+      ? { items: parsed.items }
+      : { items: parsed.items, nextCursor: parsed.nextCursor }
+  }
+
+  /**
+   * Hides one batch of deleted chats in the session catalog. The POST runs with
+   * the current session token, so the batch is refused without a request unless
+   * it was built for the bound env + user: otherwise a batch queued before a
+   * logout would write the previous user's keys into the next user's catalog.
+   * Items the contract rejects are returned as `invalid_item` without being sent.
+   */
+  async hideCatalogSessions(
+    scope: ChatAuthorityScope,
+    items: readonly unknown[]
+  ): Promise<CatalogHideResult> {
+    if (items.length > CATALOG_HIDE_BATCH_MAX) {
+      throw new Error(`A hide batch holds at most ${CATALOG_HIDE_BATCH_MAX} items`)
+    }
+    let current: ChatAuthorityScope
+    try {
+      current = this.getChatDeletionFenceAuthority().authorityScope
+    } catch {
+      return { status: 'scope_changed' }
+    }
+    if (!sameChatDeletionIdentity(scope, current)) return { status: 'scope_changed' }
+
+    const rejected: Array<{ index: number; code: CatalogHideRejectionCode }> = []
+    const sent: CatalogHideItem[] = []
+    const sentIndexes: number[] = []
+    items.forEach((item, index) => {
+      if (isValidHiddenItem(item)) {
+        sent.push({ agent: item.agent, chatId: item.chatId })
+        sentIndexes.push(index)
+      } else {
+        rejected.push({ index, code: 'invalid_item' })
+      }
+    })
+    if (sent.length === 0) return { status: 'ok', hidden: 0, rejected }
+
+    const raw = await this.authClient.hideMySessions(this.requireSessionToken(), sent)
+    const parsed = parseHideBatchResponse(raw)
+    if (!parsed.ok) throw new Error(`Invalid session catalog hide response (${parsed.reason})`)
+    // The renderer acknowledges the batch from this answer, so one that does not
+    // account for the items sent is refused rather than acknowledged in part.
+    if (parsed.hidden + parsed.rejected.length > sent.length) {
+      throw new Error('Invalid session catalog hide response (count_exceeds_batch)')
+    }
+    const rejectedPositions = new Set<number>()
+    for (const entry of parsed.rejected) {
+      const index = sentIndexes[entry.index]
+      if (index === undefined) {
+        throw new Error('Invalid session catalog hide response (rejected_out_of_range)')
+      }
+      if (rejectedPositions.has(entry.index)) {
+        throw new Error('Invalid session catalog hide response (rejected_duplicate)')
+      }
+      rejectedPositions.add(entry.index)
+      rejected.push({ index, code: entry.code })
+    }
+    rejected.sort((left, right) => left.index - right.index)
+    return { status: 'ok', hidden: parsed.hidden, rejected }
   }
 
   /**
