@@ -371,6 +371,8 @@ async function fetchTeamsBotAccessToken(params: {
       body,
     }
   )
+  // A body that is not JSON reads as {}: it has no access_token, so the check
+  // below answers the exchange as failed. Dropping the parse error fails closed.
   const tokenBody = (await response.json().catch(() => ({}))) as {
     access_token?: string
     error?: string
