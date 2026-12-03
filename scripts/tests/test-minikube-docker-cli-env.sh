@@ -490,6 +490,44 @@ assert_real_build_script_isolated() {
   fi
 }
 
+# An image whose package directory holds a package.json is built with
+# EVENFIRE_SERVICE_VERSION=<version>+<sha7>, through the same resolver
+# build-publish.yml uses. The resolver refuses a package.json with no version,
+# so the real approved-tools-workflow fixture, the one --only build here, must
+# carry one.
+assert_package_version_reaches_the_build() {
+  local fixture="$TMP_DIR/service-version-repo/repo" output="$TMP_DIR/service-version.out"
+  local package_dir="tests/e2e/fixtures/codex-subscription/approved-tools-workflow"
+  local state="$TMP_DIR/service-version-state.json" revision version selector
+  prepare_fixture_repo "$fixture"
+  fixture="$PREPARED_FIXTURE_REPO"
+  mkdir -p "$fixture/scripts/ci" "$fixture/$package_dir"
+  cp "$ROOT/scripts/ci/resolve-package-version.cjs" "$fixture/scripts/ci/"
+  cp "$ROOT/$package_dir/package.json" "$fixture/$package_dir/"
+  printf 'FROM scratch\n' >"$fixture/$package_dir/Dockerfile"
+  git -C "$fixture" add .
+  git -C "$fixture" commit -qm 'fixture: a package with a version'
+  revision="$(git -C "$fixture" rev-parse HEAD)"
+  version="$(node -p 'require(process.argv[1]).version' "$ROOT/$package_dir/package.json")"
+  printf '{}\n' >"$state"
+  : >"$DOCKER_LOG"
+  # The workflow image is derived from workflow-custom-sdk-e2e, which must be
+  # built first, as the public target does.
+  for selector in workflow-custom-sdk-e2e codex-approved-tools-workflow-e2e; do
+    if ! FAKE_DOCKER_IMAGE_STATE="$state" MINIKUBE_PRELOAD_BASE_IMAGES=false \
+      bash "$fixture/scripts/minikube/build-images.sh" "--only=$selector" \
+        >"$output" 2>&1; then
+      fail "the $selector build failed: $(tail -20 "$output")"
+      return
+    fi
+  done
+  if grep -Fq -- "--build-arg EVENFIRE_SERVICE_VERSION=${version}+${revision:0:7}" "$DOCKER_LOG"; then
+    pass "a package directory's version reaches the build as <version>+<sha7>"
+  else
+    fail "the build did not carry ${version}+${revision:0:7}: $(grep -o 'EVENFIRE_SERVICE_VERSION=[^ |]*' "$DOCKER_LOG" || true)"
+  fi
+}
+
 assert_sequential_build_manifest_provenance() {
   local fixture="$TMP_DIR/provenance-repo/repo" output="$TMP_DIR/provenance.out"
   local state="$TMP_DIR/image-state.json" baseline="$TMP_DIR/provenance-baseline.json"
@@ -1194,6 +1232,7 @@ assert_config_only_rootless_context
 assert_all_original_docker_env_is_restored
 assert_real_build_script_isolated
 assert_dirty_source_tree_is_non_authoritative
+assert_package_version_reaches_the_build
 assert_sequential_build_manifest_provenance
 assert_public_pulls_are_isolated
 assert_local_image_operations_preserve_status
