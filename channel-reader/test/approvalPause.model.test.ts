@@ -44,8 +44,11 @@ const MIN = 60 * SECOND
 const DAY = 24 * 60 * MIN
 const DEADLINE = 30 * MIN
 const NOW = new Date('2026-12-01T10:00:00.000Z').getTime()
-/** The run timer is kept out of the model: the poll deadline ends a running run. */
-const RUN_TIMEOUT = 60 * DAY
+/**
+ * The run timer is kept out of the model: the poll deadline ends a running run.
+ * A timer delay above 2^31 - 1 ms fires at once, so the value stays below it.
+ */
+const RUN_TIMEOUT = 24 * DAY
 const ANSWER = 'model-final-answer'
 const IDS = ['req-model-a', 'req-model-b', 'req-model-c'] as const
 
@@ -89,6 +92,16 @@ interface Real {
   decisionCutoff: number
   /** Entries this run wrote from a read issued before an accepted decision. */
   staleEntries: Array<{ requestId: string; read: number; cutoff: number }>
+  /** The serial of the read behind the run's current entry. */
+  entryRead: number
+  /** Entries written from a read issued before the read behind the entry they replaced. */
+  olderEntries: Array<{ requestId: string; read: number; entryRead: number }>
+  /** The clock when the Host last accepted a decision. */
+  lastAcceptAt: number | undefined
+  /** A Host terminal or stream error arrived after that decision. */
+  hostEndedSinceAccept: boolean
+  /** F10: apologies or cancels issued within the poll deadline of an accepted decision. */
+  earlyEndings: Array<{ what: string; msAfterAccept: number }>
 }
 
 function hostAnswer(answer: Answer): HostAnswer {
@@ -142,7 +155,24 @@ async function setup(s: fc.Scheduler, channelType: ChannelType): Promise<Real> {
     lastAnsweredRead: 0,
     decisionCutoff: 0,
     staleEntries: [],
+    entryRead: 0,
+    olderEntries: [],
+    lastAcceptAt: undefined,
+    hostEndedSinceAccept: false,
+    earlyEndings: [],
   }
+  // F10: an accepted decision makes the run the user's again and moves the poll
+  // deadline, so until that deadline passes the run neither apologises for a
+  // timeout nor cancels the task, unless the Host itself ends the run.
+  const noteEnding = (what: string) => {
+    if (r.lastAcceptAt === undefined || r.hostEndedSinceAccept) return
+    const msAfterAccept = Date.now() - r.lastAcceptAt
+    if (msAfterAccept < DEADLINE) r.earlyEndings.push({ what, msAfterAccept })
+  }
+  run.rpc.cancelTask.mockImplementation(async () => {
+    noteEnding('cancelTask')
+    return undefined
+  })
   const rpc = run.rpc as unknown as Record<string, unknown>
   rpc.getTaskResult = vi.fn(() => {
     run.host.reads += 1
@@ -175,6 +205,18 @@ async function setup(s: fc.Scheduler, channelType: ChannelType): Promise<Real> {
         cutoff: r.decisionCutoff,
       })
     }
+    // Never an older version over a newer one: an entry comes from a read
+    // issued no earlier than the read behind the entry before it.
+    if (value.taskId === TASK_ID) {
+      if (r.lastAnsweredRead < r.entryRead) {
+        r.olderEntries.push({
+          requestId: value.requestId,
+          read: r.lastAnsweredRead,
+          entryRead: r.entryRead,
+        })
+      }
+      r.entryRead = r.lastAnsweredRead
+    }
     return setEntry(key, value)
   }
   const decision = () =>
@@ -182,7 +224,11 @@ async function setup(s: fc.Scheduler, channelType: ChannelType): Promise<Real> {
       if (r.outcome === 'throws') throw new Error('decision transport failed')
       // The run records an accepted decision before its next await (X20), so
       // every read issued until now predates it.
-      if (r.outcome === 'accepts') r.decisionCutoff = r.readsIssued
+      if (r.outcome === 'accepts') {
+        r.decisionCutoff = r.readsIssued
+        r.lastAcceptAt = Date.now()
+        r.hostEndedSinceAccept = false
+      }
       return r.outcome === 'accepts'
         ? { success: true }
         : { success: false, error: 'approval refused' }
@@ -191,8 +237,9 @@ async function setup(s: fc.Scheduler, channelType: ChannelType): Promise<Real> {
   run.rpc.sendDenial.mockImplementation(decision)
   const adapter = run.fake.adapter as unknown as Record<string, unknown>
   const edit = adapter.editMessage as (...args: unknown[]) => Promise<void>
-  adapter.editMessage = vi.fn((...args: unknown[]) =>
-    boundary(r, async () => {
+  adapter.editMessage = vi.fn((...args: unknown[]) => {
+    if (String(args[2]).includes(TIMED_OUT_TEXT)) noteEnding('timeout apology')
+    return boundary(r, async () => {
       await edit(...args)
       const [, messageId, content, options] = args as [string, string, string, never]
       r.outputs.push({
@@ -201,7 +248,7 @@ async function setup(s: fc.Scheduler, channelType: ChannelType): Promise<Real> {
         status: messageId === r.statusMessageId,
       })
     })
-  )
+  })
   const send = adapter.sendMessage as (...args: unknown[]) => Promise<string>
   adapter.sendMessage = vi.fn(async (...args: unknown[]) => {
     const id = await send(...args)
@@ -233,6 +280,9 @@ function checkAtRest(r: Real): void {
   expect(r.unexpectedRejections).toEqual([])
   // F7: an answer read before an accepted decision writes no entry.
   expect(r.staleEntries).toEqual([])
+  expect(r.olderEntries).toEqual([])
+  // F10: no timeout apology or cancel within the deadline of an accepted decision.
+  expect(r.earlyEndings).toEqual([])
   // L5: no decision is in flight at rest.
   for (const entry of r.run.reader.pendingApprovals.values()) {
     expect(entry.decisionsInFlight).toBe(0)
@@ -406,6 +456,7 @@ class Terminal implements Cmd {
   async run(m: Model, r: Real) {
     m.terminalSeen = true
     m.streamClosed = true
+    r.hostEndedSinceAccept = true
     track(r, r.run.terminal(this.status, this.reason))
     await settle()
   }
@@ -417,6 +468,7 @@ class StreamError implements Cmd {
   check = (m: Readonly<Model>) => !m.streamClosed
   async run(m: Model, r: Real) {
     m.streamClosed = true
+    r.hostEndedSinceAccept = true
     track(r, r.run.stream.options.onError(this.message))
     await settle()
   }
@@ -440,23 +492,35 @@ const answers: fc.Arbitrary<Answer> = fc.oneof(
 )
 
 function commands() {
+  const suspended = requestId.map(id => new Suspended(id))
+  const setAnswer = answers.map(a => new SetAnswer(a))
+  const advance = fc
+    .constantFrom(SECOND, 31 * SECOND, 5 * MIN, DEADLINE + MIN, 8 * DAY)
+    .map(ms => new Advance(ms))
+  const decide = fc
+    .tuple(
+      fc.constantFrom<'/approve' | '/deny'>('/approve', '/deny'),
+      fc.constantFrom<Outcome>('accepts', 'refuses', 'throws')
+    )
+    .map(([command, outcome]) => new Decide(command, outcome))
+  // Repeated entries weigh the choice toward the commands that interleave
+  // reads, prompts and decisions; the run-ending commands stay rarer.
   return fc.commands<Model, Real, false>(
     [
-      requestId.map(id => new Suspended(id)),
-      answers.map(a => new SetAnswer(a)),
+      suspended,
+      suspended,
+      setAnswer,
+      setAnswer,
+      fc.constant(new Release()),
+      fc.constant(new Release()),
       fc.constant(new Release()),
       fc.constant(new Release()),
       fc.constant(new Drain()),
-      fc
-        .constantFrom(SECOND, 31 * SECOND, 5 * MIN, DEADLINE + MIN, 8 * DAY)
-        .map(ms => new Advance(ms)),
+      advance,
+      advance,
       fc.constant(new Sweep()),
-      fc
-        .tuple(
-          fc.constantFrom<'/approve' | '/deny'>('/approve', '/deny'),
-          fc.constantFrom<Outcome>('accepts', 'refuses', 'throws')
-        )
-        .map(([command, outcome]) => new Decide(command, outcome)),
+      decide,
+      decide,
       fc.constant(new HostEvent()),
       fc.constant(new Progress()),
       fc
@@ -564,9 +628,9 @@ describe('approval pause model', () => {
           runs += 1
         }
       ),
-      { numRuns: 300, seed: 1515 }
+      { numRuns: 3000, seed: 1515 }
     )
-    expect(runs).toBe(300)
+    expect(runs).toBe(3000)
     // Liveness witnesses: both endings were reached.
     expect(pausedEndings).toBeGreaterThan(0)
     expect(runningEndings).toBeGreaterThan(0)
