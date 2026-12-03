@@ -5,6 +5,17 @@ on:
     branches: [main, master]
   pull_request:
 
+# A newer push to the same pull request cancels the older run: a superseded run
+# only wastes runners. Pushes to main/master never share a group (the group is
+# unique per run) and never cancel, so every main commit is fully checked. The
+# group is prefixed with the workflow name because concurrency groups are
+# repo-wide. A cancelled superseded run's gates end red; that is harmless
+# because the newer push gets its own checks on its own commit, so the red
+# checks stay on the older commit and do not block the PR.
+concurrency:
+  group: ${{ github.event_name == 'pull_request' && format('{0}-pr-{1}', github.workflow, github.event.pull_request.number) || format('{0}-{1}', github.workflow, github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   repo-hygiene:
     name: Repo hygiene (no internal working artifacts)
@@ -892,9 +903,27 @@ jobs:
   # failure (a config/env or role/credential gap surfacing at migration or query
   # time) that otherwise only appears at deploy. Runs unconditionally in the
   # public repo (no paths-filter): correctness over CI minutes on a low-volume repo.
+  #
+  # The control-api suites run as five shard jobs, the way the sharded test
+  # suites above do. `control-api-migration` runs `npm test -- --run realPostgres --shard=k/N` on
+  # every shard with Vitest's own split, each shard with its own Postgres 16
+  # service container and the same prerequisites. Each shard still fails on a
+  # skipped test or a run with no passing file. Shard 1 also runs the
+  # once-only steps: the contract tests, the file list and the gfs-controller
+  # suites. `control-api-migration-gate` alone carries the check name
+  # `Real Postgres integration (Postgres 16)` and runs with `if: always()`,
+  # because GitHub counts a skipped required check as passing. It fails unless
+  # every shard job succeeded and every file the file list names ran in exactly
+  # one shard report (scripts/ci/verify-vitest-shards.mjs). It then runs the
+  # public PostgreSQL census and the pinned-suite check on the combined report.
   control-api-migration:
-    name: Real Postgres integration (Postgres 16)
+    name: Real Postgres shard (${{ matrix.shard }}/${{ strategy.job-total }})
     runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5]
     services:
       postgres:
         image: mirror.gcr.io/library/postgres:16-alpine
@@ -999,6 +1028,7 @@ jobs:
         run: node scripts/ci/certification-inputs.mjs check --scope ci-t1
 
       - name: Validate recovery suite selection, certification input and T1 evidence contracts
+        if: matrix.shard == 1
         env:
           CODEX_SCRATCH_ROOT: ${{ runner.temp }}
         run: >-
@@ -1006,6 +1036,33 @@ jobs:
           scripts/tests/password-recovery-suite-contract.test.mjs
           scripts/tests/certification-inputs.test.mjs
           scripts/tests/t1-reporter-projection.test.mjs
+
+      - name: List test files
+        if: matrix.shard == 1
+        working-directory: control-api
+        # The unsharded file list the gate checks the shard reports against: the
+        # same `realPostgres` filter and private-suite exclusions as the run below.
+        run: |
+          set -euo pipefail
+          private_selection="$(node ../scripts/ci/password-recovery-suite-contract.mjs private all)"
+          mapfile -t private_suites <<< "$private_selection"
+          test "${#private_suites[@]}" -eq 2
+          exclude_args=()
+          for suite in "${private_suites[@]}"; do
+            test -s "$suite"
+            exclude_args+=(--exclude "$suite")
+          done
+          npx vitest list --filesOnly --json="$RUNNER_TEMP/files.json" realPostgres "${exclude_args[@]}"
+
+      - name: Upload the test file list
+        if: matrix.shard == 1
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: vitest-realpg-control-api-files
+          path: ${{ runner.temp }}/files.json
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
 
       - name: Run control-api real Postgres suites (migration + GFS)
         working-directory: control-api
@@ -1016,16 +1073,18 @@ jobs:
           TASK106_R61_B1_LATEST_DEV_SOURCE_DIR: ${{ github.workspace }}/r61-b1-producers/latest-dev
           FORCE_COLOR: '0'
           NO_COLOR: '1'
+          SHARD: ${{ matrix.shard }}/${{ strategy.job-total }}
         # The `realPostgres` filter matches every control-api
         # *.realPostgres.integration suite. The ordinary matrix may omit these
         # suites when no admin DSN is supplied; this job requires the DSN and
         # therefore fails before test collection if the lane is misconfigured.
+        # The census of the public suites and the pinned-suite check need every
+        # shard's report, so they run in control-api-migration-gate.
         run: |
           set -euo pipefail
           log_file="$(mktemp)"
           normalized_log="$(mktemp)"
-          report="$(mktemp)"
-          trap 'rm -f "$log_file" "$normalized_log" "$report"' EXIT
+          trap 'rm -f "$log_file" "$normalized_log"' EXIT
           test -n "${CONTROL_API_REAL_PG_ADMIN_URL}"
           # These cross-service recovery suites use the private Member Registration
           # producer and its database, neither of which is available to public CI.
@@ -1040,10 +1099,9 @@ jobs:
             test -s "$suite"
             exclude_args+=(--exclude "$suite")
           done
-          FORCE_COLOR=0 NO_COLOR=1 npm test -- --run realPostgres \
+          FORCE_COLOR=0 NO_COLOR=1 npm test -- --run realPostgres --shard="$SHARD" \
             "${exclude_args[@]}" \
-            --reporter=default --reporter=json --outputFile="$report" 2>&1 | tee "$log_file"
-          node ../scripts/ci/password-recovery-suite-contract.mjs report publicPostgres "$report"
+            --reporter=default --reporter=json --outputFile.json="$RUNNER_TEMP/report.json" 2>&1 | tee "$log_file"
           sed $'s/\033\\[[0-9;]*m//g' "$log_file" > "$normalized_log"
           grep -Eq 'Test Files[[:space:]]+[1-9][0-9]* passed' "$normalized_log" || {
             echo 'real-Postgres control-api lane executed zero passing test files' >&2
@@ -1057,84 +1115,24 @@ jobs:
             echo 'real-Postgres control-api lane reported skipped tests' >&2
             exit 1
           fi
-          # Pinned suites must stay inside the real-Postgres filter and run.
-          # The check reads the JSON report, not the console:
-          # a file whose tests are all skipped is still printed by name.
-          node ../scripts/ci/assert-pinned-vitest-suites.mjs "$report" \
-            db.codexSubscriptionConnection.realPostgres.integration.test.ts \
-            services.codexSubscriptionOAuth.realPostgres.integration.test.ts \
-            services.codexSubscriptionCatalog.realPostgres.integration.test.ts \
-            services.llmProviderAttemptAuthorization.realPostgres.integration.test.ts \
-            llmProviderAttemptAuthorizer.cancellation.realPostgres.integration.test.ts \
-            services.llmProviderAttemptStore.realPostgres.integration.test.ts \
-            services.llmProviderAttemptRedemption.realPostgres.integration.test.ts \
-            services.llmProviderAttemptFinalization.realPostgres.integration.test.ts \
-            pluginWorkloadSdkCodexDualLedger.realPostgres.integration.test.ts \
-            pluginWorkloadSdkGrokDualLedger.realPostgres.integration.test.ts \
-            services.grokSubscriptionConnection.realPostgres.integration.test.ts \
-            services.grokProviderAttemptRedemption.realPostgres.integration.test.ts \
-            services.controlAdminReplaceInviter.realPostgres.integration.test.ts \
-            services.adminAuthDelete.realPostgres.integration.test.ts \
-            services.grokProviderAttemptRedemption.refresh.realPostgres.integration.test.ts \
-            services.codexSubscriptionLifecycle.realPostgres.integration.test.ts \
-            db.llmProviderAttemptConnectionIntegrity.realPostgres.integration.test.ts \
-            services.llmCatalogSync.realPostgres.integration.test.ts \
-            services.codexSubscriptionRefreshRejected.realPostgres.integration.test.ts \
-            routes.externalGfsRateLimitStress.realPostgres.integration.test.ts \
-            routes.externalGfsRateLimitFailClosed.realPostgres.integration.test.ts \
-            routes.rateLimitProcessMemory.realPostgres.integration.test.ts \
-            services.rateLimiter.realPostgres.integration.test.ts \
-            services.rateLimiterPoolSaturation.realPostgres.integration.test.ts \
-            services.adminSubscriptionRateLimitMigration.realPostgres.integration.test.ts \
-            pluginWorkloadSdkSteplessQuota.realPostgres.integration.test.ts \
-            entityChangeFeed.realPostgres.integration.test.ts \
-            routes.mcp-host.renewal.realPostgres.integration.test.ts \
-            routes.mcpOauth.brokerBinding.realPostgres.integration.test.ts \
-            oauth.contextGrant.scenarios.realPostgres.integration.test.ts \
-            oauth.contextGrant.purge.scenarios.realPostgres.integration.test.ts \
-            oauth.contextGrantLifecycle.model.realPostgres.integration.test.ts \
-            routes.resources.contextGrantPurge.realPostgres.integration.test.ts \
-            oauth.mcpDisconnect.realPostgres.integration.test.ts \
-            services.access.mcpInvocable.grantGate.realPostgres.integration.test.ts \
-            services.access.mcpConnectors.realPostgres.integration.test.ts \
-            oauth.store.installIdentityFence.realPostgres.integration.test.ts \
-            oauth.legacyGrantLaneFence.realPostgres.integration.test.ts \
-            routes.mcpOauth.legacyGrantLaneFence.realPostgres.integration.test.ts \
-            oauth.dcrCredential.installIdentity.realPostgres.integration.test.ts \
-            db.realPostgresMigration.integration.test.ts \
-            accessDatabaseCancellation.realPostgres.integration.test.ts \
-            actionAccessPaths.realPostgres.integration.test.ts \
-            directoryManagedWriterLockOrder.realPostgres.integration.test.ts \
-            externalSessionSingleTouch.realPostgres.integration.test.ts \
-            invitationAcceptedOnboarding.realPostgres.integration.test.ts \
-            legacyPasswordEpochBackfill.realPostgres.integration.test.ts \
-            legacySessionExchangeRace.realPostgres.integration.test.ts \
-            migrationExecutionPolicy.realPostgres.integration.test.ts \
-            migrationPreviousImageCompatibility.realPostgres.integration.test.ts \
-            pr1MigrationLocks.realPostgres.integration.test.ts \
-            pr2ReadinessEvidence.realPostgres.integration.test.ts \
-            routes.externalTeamsFinalAuthority.realPostgres.integration.test.ts \
-            routes.externalTeamsLegacyAdminRevocation.realPostgres.integration.test.ts \
-            userAccessRuntimeContract.realPostgres.integration.test.ts \
-            workflowAuthorityBindings.realPostgres.integration.test.ts \
-            userSessionDatabaseClock.realPostgres.integration.test.ts \
-            userSessionUserLockMode.realPostgres.integration.test.ts \
-            workflowRunReadAndApprovalV1Compatibility.realPostgres.integration.test.ts \
-            contracts.llmAttention.wire.realPostgres.integration.test.ts \
-            db.llmRetireSeededCatalog.realPostgres.integration.test.ts \
-            routes.adminLlmProviderCatalogPolicy.realPostgres.integration.test.ts \
-            routes.llmCatalogDismissed.realPostgres.integration.test.ts \
-            services.llmAllowlistPublication.realPostgres.integration.test.ts \
-            services.llmCatalogAutoEnable.realPostgres.integration.test.ts \
-            services.llmCatalogSyncFakeDb.concurrency.realPostgres.integration.test.ts \
-            services.llmCatalogSyncFakeDb.differential.realPostgres.integration.test.ts \
-            services.llmProviderCatalogSettings.realPostgres.integration.test.ts
+
+      - name: Upload the shard report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: vitest-realpg-control-api-shard-${{ matrix.shard }}-of-${{ strategy.job-total }}
+          path: ${{ runner.temp }}/report.json
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
 
       - name: Install gfs-controller dependencies
+        if: matrix.shard == 1
         working-directory: gfs-controller
         run: npm ci
 
       - name: Run gfs-controller real Postgres suites
+        if: matrix.shard == 1
         working-directory: gfs-controller
         env:
           CONTROL_API_REAL_PG_ADMIN_URL: postgresql://postgres@127.0.0.1:15433/postgres
@@ -1163,6 +1161,114 @@ jobs:
             echo 'real-Postgres gfs-controller lane reported skipped tests' >&2
             exit 1
           fi
+
+  control-api-migration-gate:
+    name: Real Postgres integration (Postgres 16)
+    needs: control-api-migration
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version-file: .nvmrc
+      - name: Every shard job succeeded
+        env:
+          NEEDS_JSON: ${{ toJSON(needs) }}
+        run: node scripts/ci/verify-vitest-shards.mjs needs "$NEEDS_JSON"
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: vitest-realpg-control-api-*
+          path: ${{ runner.temp }}/vitest
+      - name: Every test file ran exactly once
+        run: >-
+          node scripts/ci/verify-vitest-shards.mjs reports --service realpg-control-api
+          --root "$GITHUB_WORKSPACE/control-api" --dir "$RUNNER_TEMP/vitest"
+          --combined "$RUNNER_TEMP/vitest-combined.json"
+      # The census checks that the combined report holds exactly the public
+      # PostgreSQL suites of tests/contracts/password-recovery-suites.json, all
+      # passing, with no skipped or todo test and complete totals.
+      - name: Every public PostgreSQL suite ran and passed
+        run: node scripts/ci/password-recovery-suite-contract.mjs report publicPostgres "$RUNNER_TEMP/vitest-combined.json"
+      # PINNED_SUITES lists suites that must stay inside the real-Postgres
+      # filter, run and pass. The check reads the JSON report, not the console:
+      # a file whose tests are all skipped is still printed by name.
+      - name: Pinned suites ran and passed
+        env:
+          PINNED_SUITES: >-
+            db.codexSubscriptionConnection.realPostgres.integration.test.ts
+            services.codexSubscriptionOAuth.realPostgres.integration.test.ts
+            services.codexSubscriptionCatalog.realPostgres.integration.test.ts
+            services.llmProviderAttemptAuthorization.realPostgres.integration.test.ts
+            llmProviderAttemptAuthorizer.cancellation.realPostgres.integration.test.ts
+            services.llmProviderAttemptStore.realPostgres.integration.test.ts
+            services.llmProviderAttemptRedemption.realPostgres.integration.test.ts
+            services.llmProviderAttemptFinalization.realPostgres.integration.test.ts
+            pluginWorkloadSdkCodexDualLedger.realPostgres.integration.test.ts
+            pluginWorkloadSdkGrokDualLedger.realPostgres.integration.test.ts
+            services.grokSubscriptionConnection.realPostgres.integration.test.ts
+            services.grokProviderAttemptRedemption.realPostgres.integration.test.ts
+            services.controlAdminReplaceInviter.realPostgres.integration.test.ts
+            services.adminAuthDelete.realPostgres.integration.test.ts
+            services.grokProviderAttemptRedemption.refresh.realPostgres.integration.test.ts
+            services.codexSubscriptionLifecycle.realPostgres.integration.test.ts
+            db.llmProviderAttemptConnectionIntegrity.realPostgres.integration.test.ts
+            services.llmCatalogSync.realPostgres.integration.test.ts
+            services.codexSubscriptionRefreshRejected.realPostgres.integration.test.ts
+            routes.externalGfsRateLimitStress.realPostgres.integration.test.ts
+            routes.externalGfsRateLimitFailClosed.realPostgres.integration.test.ts
+            routes.rateLimitProcessMemory.realPostgres.integration.test.ts
+            services.rateLimiter.realPostgres.integration.test.ts
+            services.rateLimiterPoolSaturation.realPostgres.integration.test.ts
+            services.adminSubscriptionRateLimitMigration.realPostgres.integration.test.ts
+            pluginWorkloadSdkSteplessQuota.realPostgres.integration.test.ts
+            entityChangeFeed.realPostgres.integration.test.ts
+            routes.mcp-host.renewal.realPostgres.integration.test.ts
+            routes.mcpOauth.brokerBinding.realPostgres.integration.test.ts
+            oauth.contextGrant.scenarios.realPostgres.integration.test.ts
+            oauth.contextGrant.purge.scenarios.realPostgres.integration.test.ts
+            oauth.contextGrantLifecycle.model.realPostgres.integration.test.ts
+            routes.resources.contextGrantPurge.realPostgres.integration.test.ts
+            oauth.mcpDisconnect.realPostgres.integration.test.ts
+            services.access.mcpInvocable.grantGate.realPostgres.integration.test.ts
+            services.access.mcpConnectors.realPostgres.integration.test.ts
+            oauth.store.installIdentityFence.realPostgres.integration.test.ts
+            oauth.legacyGrantLaneFence.realPostgres.integration.test.ts
+            routes.mcpOauth.legacyGrantLaneFence.realPostgres.integration.test.ts
+            oauth.dcrCredential.installIdentity.realPostgres.integration.test.ts
+            db.realPostgresMigration.integration.test.ts
+            accessDatabaseCancellation.realPostgres.integration.test.ts
+            actionAccessPaths.realPostgres.integration.test.ts
+            directoryManagedWriterLockOrder.realPostgres.integration.test.ts
+            externalSessionSingleTouch.realPostgres.integration.test.ts
+            invitationAcceptedOnboarding.realPostgres.integration.test.ts
+            legacyPasswordEpochBackfill.realPostgres.integration.test.ts
+            legacySessionExchangeRace.realPostgres.integration.test.ts
+            migrationExecutionPolicy.realPostgres.integration.test.ts
+            migrationPreviousImageCompatibility.realPostgres.integration.test.ts
+            pr1MigrationLocks.realPostgres.integration.test.ts
+            pr2ReadinessEvidence.realPostgres.integration.test.ts
+            routes.externalTeamsFinalAuthority.realPostgres.integration.test.ts
+            routes.externalTeamsLegacyAdminRevocation.realPostgres.integration.test.ts
+            userAccessRuntimeContract.realPostgres.integration.test.ts
+            workflowAuthorityBindings.realPostgres.integration.test.ts
+            userSessionDatabaseClock.realPostgres.integration.test.ts
+            userSessionUserLockMode.realPostgres.integration.test.ts
+            workflowRunReadAndApprovalV1Compatibility.realPostgres.integration.test.ts
+            contracts.llmAttention.wire.realPostgres.integration.test.ts
+            db.llmRetireSeededCatalog.realPostgres.integration.test.ts
+            routes.adminLlmProviderCatalogPolicy.realPostgres.integration.test.ts
+            routes.llmCatalogDismissed.realPostgres.integration.test.ts
+            services.llmAllowlistPublication.realPostgres.integration.test.ts
+            services.llmCatalogAutoEnable.realPostgres.integration.test.ts
+            services.llmCatalogSyncFakeDb.concurrency.realPostgres.integration.test.ts
+            services.llmCatalogSyncFakeDb.differential.realPostgres.integration.test.ts
+            services.llmProviderCatalogSettings.realPostgres.integration.test.ts
+        run: |
+          set -euo pipefail
+          # shellcheck disable=SC2086 # one argument per pinned file name
+          node scripts/ci/assert-pinned-vitest-suites.mjs "$RUNNER_TEMP/vitest-combined.json" $PINNED_SUITES
 
   # ─── control-ui build + test check ───────────────────────────────────────
   # control-ui stays out of the SHARED build/test matrix because its tsconfig
@@ -1409,9 +1515,18 @@ jobs:
   # `bash -n` is a parse-only check; catches dangling braces / bad substitutions
   # that would break `make minikube-*` at runtime. The named script tests assert
   # generated-manifest and gate-orchestration contracts.
-  shell-syntax:
-    name: Shell script syntax (bash -n)
+  #
+  # The steps run in three jobs, split by measured step time: part 3 holds the
+  # Minikube T0/T1/T2 contract alone (about 6 minutes), parts 1 and 2 the other
+  # steps in their original order (about 4 minutes each). Each part repeats the
+  # full-history checkout and setup-node. `shell-syntax-gate` alone carries the
+  # check name `Shell script syntax (bash -n)`. It runs with `if: always()`,
+  # because GitHub counts a skipped required check as passing, and fails unless
+  # every part succeeded. A new part must be added to the gate's `needs`.
+  shell-syntax-part-1:
+    name: Shell script syntax (part 1/3)
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -1602,6 +1717,19 @@ jobs:
       - name: Test the ghcr render guard
         run: bash scripts/tests/test-ghcr-render-guard.sh
 
+  shell-syntax-part-2:
+    name: Shell script syntax (part 2/3)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version-file: .nvmrc
+
       - name: Test Docker local-package COPY and materialization contract
         run: bash scripts/tests/test-dockerfile-local-packages.sh
 
@@ -1641,11 +1769,6 @@ jobs:
             scripts/tests/test-measurement-base.cjs
           bash scripts/tests/test-repo-intake-packet.sh
           make test-service-matrix
-
-      - name: Test local Minikube T0/T1/T2 contract
-        # Includes test-minikube-docker-cli-env.sh: the real image-manifest
-        # writer's hermetic sequential-build and derived-base provenance checks.
-        run: bash scripts/tests/test-minikube-t2-contract.sh
 
       - name: Test local Minikube T2 setup handoff
         run: bash scripts/tests/test-minikube-t2-setup-handoff.sh
@@ -1722,6 +1845,40 @@ jobs:
 
       - name: Test release image promotion
         run: bash scripts/tests/test-promote-release-images.sh
+
+  shell-syntax-part-3:
+    name: Shell script syntax (part 3/3)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version-file: .nvmrc
+
+      - name: Test local Minikube T0/T1/T2 contract
+        # Includes test-minikube-docker-cli-env.sh: the real image-manifest
+        # writer's hermetic sequential-build and derived-base provenance checks.
+        run: bash scripts/tests/test-minikube-t2-contract.sh
+
+  shell-syntax-gate:
+    name: Shell script syntax (bash -n)
+    needs: [shell-syntax-part-1, shell-syntax-part-2, shell-syntax-part-3]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version-file: .nvmrc
+      - name: Every part succeeded
+        env:
+          NEEDS_JSON: ${{ toJSON(needs) }}
+        run: node scripts/ci/verify-vitest-shards.mjs needs "$NEEDS_JSON"
 
   # ─── Platform NGINX image guard (CVE baseline) ────────────────────────────
   nginx-image-guard:
