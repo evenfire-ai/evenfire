@@ -69,8 +69,8 @@ refs. They do not fetch, push, create commits, change Minikube/Kubernetes
 state, or publish AutoResearch session files; the ignored `autoresearch.*`
 files remain local unless deliberately copied elsewhere.
 
-CI runs these contract checks in the `shell-syntax` job; locally (no cluster
-required):
+CI runs these contract checks in the `Shell script syntax` part jobs; locally
+(no cluster required):
 
 ```bash
 node scripts/tests/run-node-test-files.mjs scripts/tests/test-test-services.cjs scripts/tests/test-measurement-base.cjs

@@ -20,6 +20,7 @@ import {
   readShardArtifacts,
   shardSetViolations,
 } from './verify-vitest-shards.mjs'
+import { reportViolations } from './password-recovery-suite-contract.mjs'
 
 const SCRIPT = fileURLToPath(new URL('./verify-vitest-shards.mjs', import.meta.url))
 const ROOT = '/work/control-api'
@@ -240,6 +241,84 @@ test('combine: concatenates testResults in shard order', () => {
   assert.deepEqual(
     combined.testResults.map(file => file.name),
     ['a.test.ts', 'b.test.ts', 'c.test.ts'].map(abs)
+  )
+})
+
+// A shard report as Vitest's JSON reporter writes it: the per-file results and the run's totals.
+function passingShard(...names) {
+  const testResults = names.map(name => ({
+    name: abs(name),
+    status: 'passed',
+    assertionResults: [{ fullName: `${name} works`, status: 'passed' }],
+  }))
+  return {
+    numTotalTestSuites: names.length,
+    numPassedTestSuites: names.length,
+    numFailedTestSuites: 0,
+    numPendingTestSuites: 0,
+    numTotalTests: names.length,
+    numPassedTests: names.length,
+    numFailedTests: 0,
+    numPendingTests: 0,
+    numTodoTests: 0,
+    success: true,
+    testResults,
+  }
+}
+
+test('combine: sums the Vitest totals and keeps success when every shard passed', () => {
+  const combined = combineReports([passingShard('a.test.ts'), passingShard('b.test.ts', 'c.test.ts')])
+  const { testResults, ...totals } = combined
+  assert.equal(testResults.length, 3)
+  assert.deepEqual(totals, {
+    numTotalTestSuites: 3,
+    numPassedTestSuites: 3,
+    numFailedTestSuites: 0,
+    numPendingTestSuites: 0,
+    numTotalTests: 3,
+    numPassedTests: 3,
+    numFailedTests: 0,
+    numPendingTests: 0,
+    numTodoTests: 0,
+    success: true,
+  })
+})
+
+test('combine: one failed shard makes success false and its failures count', () => {
+  const failed = { ...passingShard('b.test.ts'), numFailedTests: 1, success: false }
+  const combined = combineReports([passingShard('a.test.ts'), failed])
+  assert.equal(combined.success, false)
+  assert.equal(combined.numFailedTests, 1)
+})
+
+test('combine: a total one shard lacks is left out, and success is false', () => {
+  const { numPendingTests, success, ...partial } = passingShard('b.test.ts')
+  assert.equal(numPendingTests, 0)
+  assert.equal(success, true)
+  const combined = combineReports([passingShard('a.test.ts'), partial])
+  assert.equal(Object.hasOwn(combined, 'numPendingTests'), false)
+  assert.equal(combined.numTotalTests, 2)
+  assert.equal(combined.success, false)
+})
+
+test('combine: no reports is not a success', () => {
+  assert.deepEqual(combineReports([]).success, false)
+})
+
+test('combine: the public PostgreSQL census accepts the combined report of passing shards', () => {
+  const manifest = {
+    publicPostgres: ['control-api/a.realPostgres.test.ts', 'control-api/b.realPostgres.test.ts'],
+  }
+  const shards = [passingShard('a.realPostgres.test.ts'), passingShard('b.realPostgres.test.ts')]
+  assert.deepEqual(
+    reportViolations('/work', manifest, 'publicPostgres', combineReports(shards)),
+    []
+  )
+  const { numPendingTests, ...partial } = shards[1]
+  assert.equal(numPendingTests, 0)
+  assert.deepEqual(
+    reportViolations('/work', manifest, 'publicPostgres', combineReports([shards[0], partial])),
+    ['Required PostgreSQL report contains skipped/todo tests']
   )
 })
 
