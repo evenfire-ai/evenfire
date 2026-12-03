@@ -150,28 +150,18 @@ function buildSandboxUiDeepLink(parts) {
 function buildSandboxUiWebLink(profileUiBaseUrl, parts) {
   const valid = validateParts(parts)
   if (!valid) throw new Error('Cannot create a deep link for this app route')
-  let baseUrl
-  try {
-    baseUrl = new URL(profileUiBaseUrl)
-  } catch {
-    throw new Error('Cannot create a shareable link for this desktop environment')
-  }
-  if (!['http:', 'https:'].includes(baseUrl.protocol) || baseUrl.username || baseUrl.password) {
-    throw new Error('Cannot create a shareable link for this desktop environment')
-  }
-  if (baseUrl.pathname !== '/' || baseUrl.search) {
-    throw new Error('Cannot create a shareable link for this desktop environment')
-  }
-
-  baseUrl.hash = ''
-  baseUrl.pathname =
+  const origin = normalizeProfileUiOrigin(profileUiBaseUrl)
+  if (!origin) throw new Error('Cannot create a shareable link for this desktop environment')
+  const webLink = new URL(
     `${SANDBOX_UI_WEB_LINK_PATH}/${encodeURIComponent(valid.recipeNs)}/` +
-    encodeURIComponent(valid.recipeName)
+      encodeURIComponent(valid.recipeName),
+    origin
+  )
   const search = new URLSearchParams()
   if (valid.path) search.set('path', valid.path)
   if (valid.teamId) search.set('team', valid.teamId)
-  baseUrl.search = search.toString()
-  return baseUrl.toString()
+  webLink.search = search.toString()
+  return webLink.toString()
 }
 
 function parseSandboxUiDeepLink(rawUrl) {
@@ -243,24 +233,86 @@ function buildGfsResourceDeepLink(uri) {
   return url.toString()
 }
 
+// Structural check only. Whether a loopback or plain-http origin may be published or stored is
+// the consumer's trust decision, which depends on where the value came from.
+function normalizeProfileUiOrigin(raw) {
+  if (typeof raw !== 'string') return null
+  let url
+  try {
+    url = new URL(raw)
+  } catch {
+    return null
+  }
+  if (
+    !['http:', 'https:'].includes(url.protocol) ||
+    url.username ||
+    url.password ||
+    url.pathname !== '/' ||
+    url.search ||
+    url.hash
+  ) {
+    return null
+  }
+  return url.origin
+}
+
+const LOOPBACK_PROFILE_UI_HOSTNAMES = new Set(['localhost', '127.0.0.1', '[::1]'])
+
+// Classifies only; each producer decides what a loopback origin means for it. The host set matches
+// the desktop's trust policy on purpose, so both sides agree on what "loopback" is.
+function isLoopbackProfileUiOrigin(raw) {
+  const origin = normalizeProfileUiOrigin(raw)
+  return origin !== null && LOOPBACK_PROFILE_UI_HOSTNAMES.has(new URL(origin).hostname)
+}
+
+const LOCAL_ONLY_IPV4_FIRST_OCTETS = new Set([0, 127])
+const LOCAL_ONLY_IPV6_HOSTNAMES = new Set(['[::1]', '[::]'])
+const IPV4_HOSTNAME_PATTERN = /^(\d{1,3})\.\d{1,3}\.\d{1,3}\.\d{1,3}$/
+const IPV4_MAPPED_HOSTNAME_PATTERN = /^\[::ffff:([0-9a-f]{1,4}):[0-9a-f]{1,4}\]$/
+// Loopback aliases that stock /etc/hosts files ship (Debian, RHEL, Docker images). They resolve to
+// the machine opening the link just like localhost, and a base copied from a container can carry one.
+const LOCAL_ONLY_HOSTS_FILE_ALIASES = new Set([
+  'localhost.localdomain',
+  'localhost6',
+  'localhost6.localdomain6',
+  'ip6-localhost',
+  'ip6-loopback',
+])
+
+// Kept apart from isLoopbackProfileUiOrigin on purpose. That set allows (the desktop trusts it), so
+// staying short fails closed there. A producer uses this one to deny, so it must be the wide set:
+// folding them together would loosen one side or the other.
+function isLocalOnlyProfileUiOrigin(raw) {
+  const origin = normalizeProfileUiOrigin(raw)
+  if (origin === null) return false
+  const hostname = new URL(origin).hostname
+  if (LOCAL_ONLY_IPV6_HOSTNAMES.has(hostname)) return true
+  const ipv4 = IPV4_HOSTNAME_PATTERN.exec(hostname)
+  if (ipv4) return LOCAL_ONLY_IPV4_FIRST_OCTETS.has(Number(ipv4[1]))
+  const mapped = IPV4_MAPPED_HOSTNAME_PATTERN.exec(hostname)
+  if (mapped) return LOCAL_ONLY_IPV4_FIRST_OCTETS.has(Number.parseInt(mapped[1], 16) >> 8)
+  const name = hostname.endsWith('.') ? hostname.slice(0, -1) : hostname
+  return (
+    name === 'localhost' || name.endsWith('.localhost') || LOCAL_ONLY_HOSTS_FILE_ALIASES.has(name)
+  )
+}
+
 function buildGfsResourceWebLink(profileUiBaseUrl, uri) {
   const canonicalUri = normalizeGfsResourceUri(uri)
   if (!canonicalUri) throw new Error('Cannot create a deep link for this resource')
-  let baseUrl
-  try {
-    baseUrl = new URL(profileUiBaseUrl)
-  } catch {
-    throw new Error('Cannot create a shareable link for this desktop environment')
+  const origin = normalizeProfileUiOrigin(profileUiBaseUrl)
+  if (!origin) throw new Error('Cannot create a shareable link for this desktop environment')
+  const webLink = new URL(GFS_RESOURCE_WEB_LINK_PATH, origin)
+  webLink.searchParams.set('uri', canonicalUri)
+  return webLink.toString()
+}
+
+// No resource kind: the link must not claim one, the opener learns it from the resolve.
+function buildGfsResourceLinks(profileUiBaseUrl, uri) {
+  return {
+    webLink: buildGfsResourceWebLink(profileUiBaseUrl, uri),
+    deepLink: buildGfsResourceDeepLink(uri),
   }
-  if (!['http:', 'https:'].includes(baseUrl.protocol) || baseUrl.username || baseUrl.password) {
-    throw new Error('Cannot create a shareable link for this desktop environment')
-  }
-  if (baseUrl.pathname !== '/' || baseUrl.search || baseUrl.hash) {
-    throw new Error('Cannot create a shareable link for this desktop environment')
-  }
-  baseUrl.pathname = GFS_RESOURCE_WEB_LINK_PATH
-  baseUrl.searchParams.set('uri', canonicalUri)
-  return baseUrl.toString()
 }
 
 function parseGfsResourceDeepLink(rawUrl) {
@@ -575,12 +627,16 @@ module.exports = {
   buildSandboxUiDeepLink,
   buildSandboxUiWebLink,
   buildGfsResourceDeepLink,
+  buildGfsResourceLinks,
   buildGfsResourceWebLink,
   buildDesktopEnvironmentDeepLink,
   buildDesktopSetupDeepLink,
   isDesktopLoginRefusalReason,
   normalizeSandboxUiRoute,
   normalizeGfsResourceUri,
+  normalizeProfileUiOrigin,
+  isLoopbackProfileUiOrigin,
+  isLocalOnlyProfileUiOrigin,
   parseDesktopLoginFragment,
   parseDesktopLoginLink,
   parseDesktopLoginPageUrl,

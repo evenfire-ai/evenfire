@@ -160,6 +160,7 @@ export type BrowserSignInHarness = {
     method: string
     body: unknown
     headers: Record<string, string>
+    redirect: RequestRedirect | undefined
   }>[]
   /**
    * The token of each `tokenStore.setSessionToken` call, recorded when it is made. With
@@ -655,7 +656,10 @@ export async function createBrowserSignInHarness(
     const headers = requestHeaders(init)
     const body = requestBody(init)
     const request: HarnessRequest = { url, method, path: new URL(url).pathname, body, headers }
-    fetches.push({ seq: nextSeq(), value: { url, method, body, headers } })
+    fetches.push({
+      seq: nextSeq(),
+      value: { url, method, body, headers, redirect: init?.redirect },
+    })
     const key = `${method} ${request.path}`
     return passThrough(FETCH_HOLD_POINTS[key] ?? null, `fetch ${key}`, async held => {
       if (held) return observeAnswer(key, held)
