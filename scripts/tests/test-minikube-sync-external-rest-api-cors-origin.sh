@@ -6,8 +6,10 @@
 # on the profile's external-rest-api or every cookie-bearing login POST is
 # rejected by the browser mutation guard. The same origin is what
 # external-rest-api must publish as profileUiBaseUrl
-# (EXTERNAL_REST_API_DESKTOP_PROFILE_UI_BASE_URL), so the script rewrites both
-# in one patch. This suite drives the real script with
+# (EXTERNAL_REST_API_DESKTOP_PROFILE_UI_BASE_URL). The same response publishes
+# externalRestApiBaseUrl and rpcProxyBaseUrl, which on a branch profile must be
+# the profile's own forwarded ports or the desktop drops every discovery answer.
+# The script rewrites all four in one patch. This suite drives the real script with
 # a PATH kubectl stub: no cluster, no context, no credentials.
 #
 # Every negative assertion is paired with a positive witness proving the path
@@ -21,8 +23,10 @@ SCRIPT="${ROOT}/scripts/minikube/sync-external-rest-api-cors-origin.sh"
 MANIFEST="${ROOT}/deploy/base/profiles/external-rest-api.yaml"
 OVERLAY_PATCH="${ROOT}/deploy/overlays/minikube/patches/external-rest-api-profile-ui-base.yaml"
 GUARD="${ROOT}/external-rest-api/src/middleware/browserMutationGuard.ts"
+DESKTOP_ROUTE="${ROOT}/external-rest-api/src/routes/desktop.ts"
+BRANCH_PROFILE="${ROOT}/scripts/minikube-profiles/branch-profile.sh"
 
-for file in "${SCRIPT}" "${MANIFEST}" "${OVERLAY_PATCH}" "${GUARD}"; do
+for file in "${SCRIPT}" "${MANIFEST}" "${OVERLAY_PATCH}" "${GUARD}" "${DESKTOP_ROUTE}" "${BRANCH_PROFILE}"; do
   [[ -f "${file}" ]] || { printf 'FAIL: missing file under test: %s\n' "${file}" >&2; exit 1; }
 done
 
@@ -39,6 +43,8 @@ mkdir -p "${STUB_BIN}" "${STATE_DIR}" "${OUT_DIR}"
 
 PROFILE="clerum-feat-cors-1234abcd"
 EXPECTED_ORIGIN="http://127.0.0.1:23118"
+EXPECTED_EXTERNAL_REST_API_URL="http://127.0.0.1:23208"
+EXPECTED_RPC_PROXY_URL="http://127.0.0.1:23211"
 
 cat >"${STUB_BIN}/kubectl" <<'SH'
 #!/usr/bin/env bash
@@ -61,6 +67,10 @@ if [[ "${1:-}" == "get" && "${2:-}" == "deployment" && "${3:-}" == "external-res
     [[ "${TEST_MISSING_DEPLOYMENT:-false}" != "true" ]] || exit 1
     if printf '%s\n' "$@" | grep -q 'EXTERNAL_REST_API_DESKTOP_PROFILE_UI_BASE_URL'; then
       printf '%s' "${TEST_CURRENT_PROFILE_UI_BASE:-}"
+    elif printf '%s\n' "$@" | grep -q 'EXTERNAL_REST_API_PUBLIC_BASE_URL'; then
+      printf '%s' "${TEST_CURRENT_PUBLIC_BASE:-}"
+    elif printf '%s\n' "$@" | grep -q 'EXTERNAL_REST_API_DESKTOP_RPC_PROXY_BASE_URL'; then
+      printf '%s' "${TEST_CURRENT_RPC_PROXY_BASE:-}"
     elif printf '%s\n' "$@" | grep -q 'EXTERNAL_REST_API_CORS_ORIGIN'; then
       printf '%s' "${TEST_CURRENT_ORIGIN:-}"
     else
@@ -108,9 +118,11 @@ cat >"${PORTS_ENV}" <<'EOF'
 PORT_BASE=23117
 PROFILE_UI_PORT=23118
 EXTERNAL_REST_API_PORT=23208
+RPC_PROXY_PORT=23211
 PROFILE_UI_URL=http://127.0.0.1:23118
 PROFILE_UI_BASE_URL=http://127.0.0.1:23118
 EXTERNAL_REST_API_URL=http://127.0.0.1:23208
+RPC_PROXY_URL=http://127.0.0.1:23211
 EOF
 
 export TEST_KUBECTL_LOG="${LOG_FILE}"
@@ -265,16 +277,53 @@ grep -Fq "'EXTERNAL_REST_API_DESKTOP_PROFILE_UI_BASE_URL'" "${ROOT}/external-res
 }
 ok
 
+# The published desktop URLs: the env vars the manifest sets, the config reads
+# and the discovery route publishes, and the ports.env keys the branch profile
+# persists for the ports it forwards. A rename on either side must break this
+# suite instead of leaving the base 8091/8094 values published.
+for name in EXTERNAL_REST_API_PUBLIC_BASE_URL EXTERNAL_REST_API_DESKTOP_RPC_PROXY_BASE_URL; do
+  grep -Fq "name: ${name}" "${MANIFEST}" || {
+    printf 'FAIL: base manifest no longer sets %s\n' "${name}" >&2
+    exit 1
+  }
+  ok
+  grep -Fq "'${name}'" "${ROOT}/external-rest-api/src/config.ts" || {
+    printf 'FAIL: external-rest-api config no longer reads %s\n' "${name}" >&2
+    exit 1
+  }
+  ok
+done
+if ! grep -Fq 'externalRestApiBaseUrl: config.publicBaseUrl' "${DESKTOP_ROUTE}" ||
+   ! grep -Fq 'rpcProxyBaseUrl: config.desktopRpcProxyBaseUrl' "${DESKTOP_ROUTE}"; then
+  printf 'FAIL: desktop discovery no longer publishes the URLs this script rewrites\n' >&2
+  exit 1
+fi
+ok
+# shellcheck disable=SC2016 # the literal lines branch-profile.sh writes into ports.env
+for key in 'EXTERNAL_REST_API_URL=${EXTERNAL_REST_API_URL}' 'RPC_PROXY_URL=${RPC_PROXY_URL}'; do
+  grep -Fq "${key}" "${BRANCH_PROFILE}" || {
+    printf 'FAIL: branch profile no longer persists %s in ports.env\n' "${key%%=*}" >&2
+    exit 1
+  }
+  ok
+done
+
 ports_hash_before="$(shasum -a 256 "${PORTS_ENV}" | awk '{print $1}')"
 
 # ---- 1. Drift: the shared manifest origin is replaced by the profile origin --
 export TEST_CURRENT_ORIGIN='http://localhost:3001'
 export TEST_CURRENT_PROFILE_UI_BASE='http://127.0.0.1:3001'
+export TEST_CURRENT_PUBLIC_BASE='http://127.0.0.1:8091'
+export TEST_CURRENT_RPC_PROXY_BASE='http://127.0.0.1:8094'
 run_sync drift --context "${PROFILE}" --ports-env "${PORTS_ENV}"
 assert_rc 0 'drift'
 assert_out_has "Profile UI origin: ${EXPECTED_ORIGIN}" 'drift'
 assert_patch_has "\"name\":\"EXTERNAL_REST_API_CORS_ORIGIN\",\"value\":\"${EXPECTED_ORIGIN}\"" 'drift'
 assert_patch_has "\"name\":\"EXTERNAL_REST_API_DESKTOP_PROFILE_UI_BASE_URL\",\"value\":\"${EXPECTED_ORIGIN}\"" 'drift'
+assert_patch_has "\"name\":\"EXTERNAL_REST_API_PUBLIC_BASE_URL\",\"value\":\"${EXPECTED_EXTERNAL_REST_API_URL}\"" 'drift'
+assert_patch_has "\"name\":\"EXTERNAL_REST_API_DESKTOP_RPC_PROXY_BASE_URL\",\"value\":\"${EXPECTED_RPC_PROXY_URL}\"" 'drift'
+assert_patch_lacks ':8091' 'drift'
+assert_patch_lacks ':8094' 'drift'
 assert_patch_lacks 'localhost:3001' 'drift'
 assert_patch_lacks '127.0.0.1:3001' 'drift'
 assert_log_has 'get deployment external-rest-api -n profiles' 'drift probes the profile deployment'
@@ -285,11 +334,15 @@ assert_every_call_used_context 'drift'
 # ---- 2. Idempotent: a matching value performs no mutation -------------------
 export TEST_CURRENT_ORIGIN="${EXPECTED_ORIGIN}"
 export TEST_CURRENT_PROFILE_UI_BASE="${EXPECTED_ORIGIN}"
+export TEST_CURRENT_PUBLIC_BASE="${EXPECTED_EXTERNAL_REST_API_URL}"
+export TEST_CURRENT_RPC_PROXY_BASE="${EXPECTED_RPC_PROXY_URL}"
 run_sync steady --context "${PROFILE}" --ports-env "${PORTS_ENV}"
 assert_rc 0 'steady'
 assert_out_has 'already match' 'steady'
 assert_log_has 'EXTERNAL_REST_API_CORS_ORIGIN' 'steady reads the CORS origin'
 assert_log_has 'EXTERNAL_REST_API_DESKTOP_PROFILE_UI_BASE_URL' 'steady reads the published profile-ui base'
+assert_log_has 'EXTERNAL_REST_API_PUBLIC_BASE_URL' 'steady reads the published REST base'
+assert_log_has 'EXTERNAL_REST_API_DESKTOP_RPC_PROXY_BASE_URL' 'steady reads the published rpc-proxy base'
 assert_no_patch 'steady'
 [[ ! -f "${STATE_DIR}/rollout-status" ]] || fail 'steady: unexpected rollout wait'
 assert_every_call_used_context 'steady'
@@ -307,14 +360,50 @@ assert_patch_has "\"name\":\"EXTERNAL_REST_API_CORS_ORIGIN\",\"value\":\"${EXPEC
 assert_log_has 'rollout status deployment/external-rest-api -n profiles' 'base-only-drift waits for the rollout'
 assert_every_call_used_context 'base-only-drift'
 
+# ---- 2c. Profile UI values already synced do not hide a stale REST base ------
+# A profile synced before this script owned the published desktop URLs keeps
+# the base 8091/8094, and the desktop drops every discovery answer it gets.
+for stale in public rpc; do
+  export TEST_CURRENT_ORIGIN="${EXPECTED_ORIGIN}"
+  export TEST_CURRENT_PROFILE_UI_BASE="${EXPECTED_ORIGIN}"
+  export TEST_CURRENT_PUBLIC_BASE="${EXPECTED_EXTERNAL_REST_API_URL}"
+  export TEST_CURRENT_RPC_PROXY_BASE="${EXPECTED_RPC_PROXY_URL}"
+  if [[ "${stale}" == public ]]; then
+    export TEST_CURRENT_PUBLIC_BASE='http://127.0.0.1:8091'
+  else
+    export TEST_CURRENT_RPC_PROXY_BASE='http://127.0.0.1:8094'
+  fi
+  run_sync "${stale}-only-drift" --context "${PROFILE}" --ports-env "${PORTS_ENV}"
+  assert_rc 0 "${stale}-only-drift"
+  assert_patch_has "\"name\":\"EXTERNAL_REST_API_PUBLIC_BASE_URL\",\"value\":\"${EXPECTED_EXTERNAL_REST_API_URL}\"" "${stale}-only-drift"
+  assert_patch_has "\"name\":\"EXTERNAL_REST_API_DESKTOP_RPC_PROXY_BASE_URL\",\"value\":\"${EXPECTED_RPC_PROXY_URL}\"" "${stale}-only-drift"
+  assert_log_has 'rollout status deployment/external-rest-api -n profiles' "${stale}-only-drift waits for the rollout"
+  assert_every_call_used_context "${stale}-only-drift"
+done
+unset TEST_CURRENT_PUBLIC_BASE TEST_CURRENT_RPC_PROXY_BASE
+
+# ---- 2d. A ports file without the REST or rpc-proxy port fails loud ---------
+for missing in EXTERNAL_REST_API RPC_PROXY; do
+  grep -v "^${missing}_" "${PORTS_ENV}" >"${TMP_DIR}/ports-no-${missing}.env"
+  run_sync "no-${missing}" --context "${PROFILE}" --ports-env "${TMP_DIR}/ports-no-${missing}.env"
+  assert_rc 1 "no-${missing}"
+  assert_out_has "could not resolve ${missing}_URL" "no-${missing}"
+  assert_no_kubectl_calls "no-${missing}"
+  assert_no_patch "no-${missing}"
+done
+
 # ---- 3. Derived from PROFILE_UI_PORT when the URL line is absent ------------
 cat >"${TMP_DIR}/ports-minimal.env" <<'EOF'
 PROFILE_UI_PORT=24007
+EXTERNAL_REST_API_PORT=24097
+RPC_PROXY_PORT=24100
 EOF
 export TEST_CURRENT_ORIGIN=''
 run_sync derived --context "${PROFILE}" --ports-env "${TMP_DIR}/ports-minimal.env"
 assert_rc 0 'derived'
 assert_patch_has '"value":"http://127.0.0.1:24007"' 'derived'
+assert_patch_has '"name":"EXTERNAL_REST_API_PUBLIC_BASE_URL","value":"http://127.0.0.1:24097"' 'derived'
+assert_patch_has '"name":"EXTERNAL_REST_API_DESKTOP_RPC_PROXY_BASE_URL","value":"http://127.0.0.1:24100"' 'derived'
 assert_every_call_used_context 'derived'
 
 # ---- 4. Non-branch profile: a plain no-op with zero kubectl calls ----------
@@ -387,6 +476,8 @@ export TEST_MISSING_DEPLOYMENT=false
 run_sync dry-run --context "${PROFILE}" --ports-env "${PORTS_ENV}" --dry-run
 assert_rc 0 'dry-run'
 assert_out_has "Profile UI origin: ${EXPECTED_ORIGIN}" 'dry-run'
+assert_out_has "External REST API URL: ${EXPECTED_EXTERNAL_REST_API_URL}" 'dry-run'
+assert_out_has "RPC proxy URL: ${EXPECTED_RPC_PROXY_URL}" 'dry-run'
 assert_out_has 'Dry run complete; cluster unchanged' 'dry-run'
 assert_no_patch 'dry-run'
 assert_log_get_only 'dry-run'

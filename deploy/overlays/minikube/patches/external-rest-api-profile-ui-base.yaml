@@ -10,7 +10,8 @@
 #
 # external-rest-api runs in the profiles namespace and cannot read
 # control-api-config (control-plane), so the value is a literal Deployment env
-# entry. Branch profiles rewrite it together with EXTERNAL_REST_API_CORS_ORIGIN
+# entry. Branch profiles rewrite it together with EXTERNAL_REST_API_CORS_ORIGIN,
+# EXTERNAL_REST_API_PUBLIC_BASE_URL and EXTERNAL_REST_API_DESKTOP_RPC_PROXY_BASE_URL
 # (scripts/minikube/sync-external-rest-api-cors-origin.sh).
 #
 # The published origin must also be an allowed browser origin of this same
