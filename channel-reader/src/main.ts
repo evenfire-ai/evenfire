@@ -2263,7 +2263,6 @@ export class ChannelReader {
       const failRun = async (reason: string): Promise<'latched' | undefined> => {
         if (finalDelivered) return
         if (terminalDeliveryStarted || completionAnnounced) return 'latched'
-        if (undecidedRequestId !== undefined) return
         // A decision accepted while the read below is in flight moves the epoch;
         // that run is the user's again, not a stuck one.
         const failRunEpoch = approvalDecisionEpoch
