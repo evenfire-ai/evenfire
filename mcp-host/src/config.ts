@@ -1095,8 +1095,9 @@ export const config: Config = {
   // approval earlier. Either way each pause gets one expiry, stamped once, that
   // the durable row, the live timer and the wire all carry. A suspended session
   // only blocks its OWN session's next tasks (it frees the global concurrency
-  // slot in SessionProcessor).
-  agentApprovalTimeout: parseInt(getEnv('CLERUM_APPROVAL_TIMEOUT', '0')!, 10),
+  // slot in SessionProcessor). Whole ms from 0 to the Node.js timer range;
+  // anything else stops the Host at config load.
+  agentApprovalTimeout: getExecutionLimit('CLERUM_APPROVAL_TIMEOUT', 0, true),
   // Whole hours from 1 to 596: the lifetime arms a Node.js timer, whose range
   // ends at 2^31-1 ms (596 h fits, 597 h does not). Anything else stops the
   // Host at config load.
