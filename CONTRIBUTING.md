@@ -108,6 +108,12 @@ with `npm version` (see
   matrix. desktop-app, mcp-host and control-api run their tests in shard jobs
   behind one gate job each, which carries the service's
   `Build / test / typecheck (<service>)` check.
+- Pull requests that touch `desktop-app` also run the desktop suite a second
+  time with a stall after every React Scheduler task
+  (`.github/workflows/desktop-scheduler-stall.yml`). It catches tests that read
+  an effect's result before the effect has run. Those tests otherwise fail
+  only now and then. See "Tests that read an effect too early" in
+  [desktop-app/README.md](desktop-app/README.md).
 - CI also gates dependency advisories: `npm audit` for every lockfile against
   a reviewed baseline, a check of the React copy bundled inside `next`, and a
   Trivy scan of the Next.js app images. Lockfile scanners cannot see the
