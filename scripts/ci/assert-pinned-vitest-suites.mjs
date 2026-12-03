@@ -10,7 +10,7 @@
 // Usage:
 //   node scripts/ci/assert-pinned-vitest-suites.mjs <report.json> <file name>...
 //   node scripts/ci/assert-pinned-vitest-suites.mjs --cases <report.json> <manifest.json>
-import { readFileSync } from 'node:fs'
+import { readFileSync, realpathSync } from 'node:fs'
 import { pathToFileURL } from 'node:url'
 
 /** Returns one message per violation; an empty array means every pinned file ran. */
@@ -102,7 +102,10 @@ export function pinnedCaseViolations(report, manifest) {
   return violations
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+// Node resolves symlinks in import.meta.url but not in argv[1]. Comparing with
+// the real path of argv[1] keeps a symlinked invocation from silently doing
+// nothing and exiting 0.
+if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href) {
   const arguments_ = process.argv.slice(2)
   const caseMode = arguments_[0] === '--cases'
   const [reportPath, ...pinned] = caseMode ? arguments_.slice(1) : arguments_
