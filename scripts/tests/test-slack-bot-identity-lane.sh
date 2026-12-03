@@ -727,6 +727,7 @@ target="$(awk '/^minikube-t2-slack-bot-identity:/ { on = 1 } on && /^$/ { exit }
 for fragment in \
   'bash scripts/tests/test-slack-bot-identity-lane.sh' \
   'node --test scripts/tests/slack-bot-identity-lane.test.mjs' \
+  "KUBECONTEXT=\"\$\$context\" MINIKUBE_PROFILE='\$(MINIKUBE_PROFILE)' T2_HEALTHCHECK_KILL_GRACE_SECONDS=300 bash scripts/e2e/e2e-slack-bot-identity.sh --dry-run >/dev/null" \
   "T2_HEALTHCHECK_COMMAND='KUBECONTEXT=\"\$\$T2_CONTEXT\" MINIKUBE_PROFILE=\"\$\$T2_PROFILE\" bash scripts/e2e/e2e-slack-bot-identity.sh'" \
   'T2_HEALTHCHECK_TIMEOUT_SECONDS=900 T2_HEALTHCHECK_KILL_GRACE_SECONDS=300' \
   '$(MAKE) minikube-t2'; do
@@ -736,6 +737,13 @@ for fragment in \
     fail "Makefile target lacks: $fragment"
   fi
 done
+# The lane's dry run checks the evidence directory with every other input; the
+# recipe no longer repeats that one check.
+if printf '%s\n' "$target" | grep -Fq -- '[ -d'; then
+  fail 'Makefile target still has a [ -d check of its own'
+else
+  pass 'Makefile target has no [ -d check of its own'
+fi
 
 total=$((passed + failed))
 finished=1
