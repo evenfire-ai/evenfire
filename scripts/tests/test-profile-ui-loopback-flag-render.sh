@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Every producer of EvenDrive web links treats a loopback profile-ui base as
-# unconfigured unless its own *_ALLOW_LOOPBACK_PROFILE_UI flag is "true". The
+# Whatever builds EvenDrive web links must treat a loopback profile-ui base as
+# unconfigured unless its *_ALLOW_LOOPBACK_PROFILE_UI flag is "true". The
 # flag may only come from the minikube overlays: a base render that carried it
 # would let any overlay that keeps the loopback default publish links that
 # point nowhere, and a minikube render without it would silently drop the

@@ -59,9 +59,10 @@ export interface OperatorConfig {
   pluginWorkloadSdkEnabled: boolean
   grokSubscriptionEnabled: boolean
   /**
-   * profile-ui origin forwarded to workflow pods that build EvenDrive web
-   * links, and whether a loopback origin may be used. WRC only forwards: the
-   * pod validates the origin and refuses a loopback one without the flag.
+   * profile-ui origin forwarded to workflow pods for EvenDrive web links, and
+   * whether a loopback origin may be used. WRC only forwards both values and
+   * validates neither: checking the origin, and refusing a loopback one
+   * without the flag, is left to the consumer in the pod.
    */
   profileUiBaseUrl: string | undefined
   allowLoopbackProfileUi: boolean

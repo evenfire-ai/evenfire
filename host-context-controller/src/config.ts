@@ -178,8 +178,9 @@ export interface Config {
 
   // profile-ui origin forwarded to 1st-party mcp-host pods as
   // MCP_HOST_PROFILE_UI_BASE_URL, and whether a loopback origin may be used.
-  // HCC only forwards: mcp-host validates the origin and refuses a loopback
-  // one unless the flag reaches it too.
+  // HCC only forwards both values and validates neither: checking the origin,
+  // and refusing a loopback one unless the flag reaches it too, is left to the
+  // consumer in the pod.
   mcpHostProfileUiBaseUrl: string | undefined
   mcpHostAllowLoopbackProfileUi: boolean
 

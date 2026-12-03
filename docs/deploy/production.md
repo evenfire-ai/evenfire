@@ -134,10 +134,11 @@ port-forwards; set them in your overlay:
 | `RPC_PROXY_CORS_ORIGIN`, `RPC_PROXY_OAUTH_CALLBACK_BASE_URL`                                                                          | `rpc-proxy-config`   |
 
 host-context-controller and workflow-recipes read `CONTROL_API_DESKTOP_PROFILE_UI_BASE_URL` from
-`control-api-config` and forward it to the mcp-host pods they create, which use it to build EvenDrive web
-links. Alongside it they forward a loopback flag only from `HCC_MCP_HOST_ALLOW_LOOPBACK_PROFILE_UI` /
-`WRC_ALLOW_LOOPBACK_PROFILE_UI`, which only the minikube overlays set: a link-building pod must treat a
-loopback value (`127.0.0.1`, `::1`, `localhost`) as unconfigured unless that flag reaches it. Do not set
+`control-api-config` and forward it, as the origin for EvenDrive web links, to the mcp-host pods they
+create. Alongside it they forward a loopback flag only from `HCC_MCP_HOST_ALLOW_LOOPBACK_PROFILE_UI` /
+`WRC_ALLOW_LOOPBACK_PROFILE_UI`, which only the minikube overlays set. The controllers validate neither
+value: whatever consumes them in the pod must treat a loopback value (`127.0.0.1`, `::1`, `localhost`) as
+unconfigured unless that flag reaches it. Do not set
 those flags in your overlay; set the profile-ui URL instead. Because base ships a loopback value, the first
 rollout of a host-context-controller and workflow-recipes that forward it restarts every Host pod and
 recreates the eager Plugin Workload SDK mcp-host pods once.

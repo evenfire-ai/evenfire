@@ -565,7 +565,7 @@ export function buildCoordinatorPod(
                 ]
               : []),
             ...(needsGfsPublish ? [{ name: 'GFS_ACCESS_FILE', value: GFS_TOKEN_FILE_PATH }] : []),
-            // Only a run that publishes to EvenDrive logs output links.
+            // Only a run that publishes to EvenDrive has output links to build.
             ...(needsGfsPublish ? buildProfileUiEnv(config, COORDINATOR_PROFILE_UI_ENV) : []),
             { name: 'WORKFLOW_CONFIG_PATH', value: '/etc/workflow/config.json' },
             { name: 'SOUL_MD_PATH', value: '/etc/soul/SOUL.md' },

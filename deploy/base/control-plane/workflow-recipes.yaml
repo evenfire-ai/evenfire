@@ -121,12 +121,13 @@ spec:
               name: control-api-config
               key: CLERUM_REGISTRY_URL
               optional: true
-        # profile-ui origin that workflow pods use to build EvenDrive web links
+        # profile-ui origin for the EvenDrive web links of workflow pods
         # (forwarded to workflow mcp-host pods as MCP_HOST_PROFILE_UI_BASE_URL).
         # Same key invitations already send users to, read from the rendered
         # ConfigMap at container start, so a later change to the key needs a
         # WRC restart (which recreates the eager SDK mcp-host pods). Optional:
-        # without the key WRC forwards nothing and no web links are emitted.
+        # without the key WRC forwards nothing, so the pods have no origin to
+        # build web links from.
         - name: WRC_PROFILE_UI_BASE_URL
           valueFrom:
             configMapKeyRef:
