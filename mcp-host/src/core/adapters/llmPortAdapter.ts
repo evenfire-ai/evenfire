@@ -490,8 +490,9 @@ export class LlmPortAdapter implements LlmPort {
 
     // Phase 2 — aggregate trimming from two queues. Channel-retained images are
     // mostly retained context, so they go first, oldest first (`shift()`):
-    // candidates follow hydration order, prior turns before the current turn, so
-    // current-turn images go last (`X12`, `S67`). GFS images were fetched by a
+    // candidates follow hydration order (creation time), which puts current-turn
+    // images last except when a current-turn row is older than the whole
+    // hydration window (`X12`, `S67`). GFS images were fetched by a
     // tool in this turn for the task at hand, so they go only after every
     // channel image, in the `#650/#670` LIFO (`pop()`) order a GFS-only request
     // has always had.

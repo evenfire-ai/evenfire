@@ -57,17 +57,32 @@ export function attachmentOnlyUserInputMarker(attachmentCount: number): string {
 }
 
 /**
- * Maximum retained rows hydrated per turn (X402, owner decision D9). It is at
- * least `FILE_REFERENCE_MAX_COUNT` (10), so the current turn's rows, the
- * newest, are always inside the window.
+ * Maximum retained rows taken from the newest-first window per turn (X402,
+ * owner decision D9). The current turn's rows are always hydrated: any of them
+ * outside the window is fetched by id, so a turn can hydrate up to
+ * `FILE_REFERENCE_MAX_COUNT` (10) rows more than this limit.
  */
 export const CHANNEL_ATTACHMENT_HYDRATION_LIMIT = 50
+
+/** The active-list statement's key, ascending: `created_at`, then `attachment_id`. */
+function compareByCreationThenId(
+  a: RetainedChannelAttachmentRow,
+  b: RetainedChannelAttachmentRow
+): number {
+  if (a.created_at !== b.created_at) return a.created_at - b.created_at
+  if (a.attachment_id === b.attachment_id) return 0
+  return a.attachment_id < b.attachment_id ? -1 : 1
+}
 
 /**
  * Hydrate the newest `CHANNEL_ATTACHMENT_HYDRATION_LIMIT` active retained
  * `conversation_attachments` rows for `(sessionKey, linkedUserId)` from the
  * durable store, in ascending creation order (`X10`, `X402`, `R34`, `R37`,
- * `R87`). Older active rows stay out of turn-context and tool metadata.
+ * `R87`). Older active rows stay out of turn-context and tool metadata, except
+ * the current turn's own rows: a current-turn id the window does not hold (a
+ * turn that waited in the queue or resumed after an approval behind 50 or more
+ * newer rows) is fetched by id with the same ownership, status and expiry
+ * predicate, judged at the same `nowEpoch` as the list (R2-L3).
  */
 export async function hydrateActiveChannelAttachments(params: {
   conversationStore: ConversationStore
@@ -76,17 +91,40 @@ export async function hydrateActiveChannelAttachments(params: {
   currentTurnAttachmentIds?: readonly string[]
   nowEpoch?: number
 }): Promise<HydratedChannelAttachment[]> {
-  if (!params.conversationStore.listActiveChannelAttachments) return []
-  // The store returns the newest rows first; reverse to ascending for callers.
-  const rows = (
-    await params.conversationStore.listActiveChannelAttachments(
-      params.sessionKey,
-      params.linkedUserId,
-      CHANNEL_ATTACHMENT_HYDRATION_LIMIT,
-      params.nowEpoch ?? Date.now() / 1000
-    )
-  ).reverse()
+  const store = params.conversationStore
+  if (!store.listActiveChannelAttachments) return []
+  // One instant for both statements, so the expiry term is judged once.
+  const nowEpoch = params.nowEpoch ?? Date.now() / 1000
+  const windowRows = await store.listActiveChannelAttachments(
+    params.sessionKey,
+    params.linkedUserId,
+    CHANNEL_ATTACHMENT_HYDRATION_LIMIT,
+    nowEpoch
+  )
   const currentSet = new Set(params.currentTurnAttachmentIds ?? [])
+  const inWindow = new Set(windowRows.map(row => row.attachment_id))
+  const missingCurrentIds = [...currentSet].filter(id => !inWindow.has(id))
+  const refetched: RetainedChannelAttachmentRow[] = []
+  if (missingCurrentIds.length > 0 && store.getChannelAttachmentForOwner) {
+    for (const id of missingCurrentIds) {
+      // `null`: expired, deleted or not owned. Skipped, as an absent row is.
+      const row = await store.getChannelAttachmentForOwner(
+        id,
+        params.sessionKey,
+        params.linkedUserId,
+        nowEpoch
+      )
+      if (row) refetched.push(row)
+    }
+  }
+  // The store returns the newest rows first; reverse to ascending for callers.
+  // A re-fetched row is not always older than the whole window (the list can
+  // have left it out as expired, not by the limit), so the merged rows are
+  // sorted with the statement's own key instead of being prepended.
+  const rows =
+    refetched.length === 0
+      ? windowRows.reverse()
+      : [...windowRows, ...refetched].sort(compareByCreationThenId)
   const hydrated: HydratedChannelAttachment[] = []
   for (const row of rows) {
     let parsedJson: unknown

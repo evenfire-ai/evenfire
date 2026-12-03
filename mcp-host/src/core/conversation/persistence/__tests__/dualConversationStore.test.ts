@@ -529,6 +529,196 @@ describe('DualConversationStore — dual-write parity', () => {
     }
   })
 
+  describe('R2-L3: current-turn rows outside the 50-row hydration window', () => {
+    const sessionKey = 'U_L3:slack:C_L3:default'
+    const linkedUserId = 'linked-l3'
+    const nowEpoch = 1_700_000_000
+    const bytes = Buffer.from('l3 retained text attachment\n')
+    const classification = classifyBytes({
+      bytes,
+      totalByteLength: bytes.length,
+      declaredMediaType: 'text/plain',
+      filename: 'l3.txt',
+    })
+
+    function l3Row(
+      index: number,
+      createdAt: number,
+      expiresAt: number
+    ): RetainedChannelAttachmentRow {
+      const attachmentId = `att-l3-${String(index).padStart(3, '0')}`
+      const ref = buildAttachmentFileReference({
+        attachmentId,
+        messageId: `msg-l3-${index}`,
+        name: `l3-${index}.txt`,
+        declaredMediaType: 'text/plain',
+        byteLength: bytes.length,
+        digestHex: 'c'.repeat(64),
+        classification,
+      })
+      if (!ref.ok) throw new Error(ref.message)
+      return {
+        attachment_id: attachmentId,
+        session_key: sessionKey,
+        linked_user_id: linkedUserId,
+        provider_event_id: `evt-l3-${index}`,
+        provider_attachment_id: `patt-l3-${index}`,
+        storage_rel_path: `00000000-0000-4000-9000-${String(index).padStart(12, '0')}.bin`,
+        sha256: 'c'.repeat(64),
+        byte_length: bytes.length,
+        file_reference_json: JSON.stringify(ref.value),
+        width: null,
+        height: null,
+        visual_valid: 0,
+        created_at: createdAt,
+        expires_at: expiresAt,
+        status: 'ready',
+      }
+    }
+
+    /** One oldest row (index 0) and `CHANNEL_ATTACHMENT_HYDRATION_LIMIT` newer ones. */
+    async function seedOldestPlusWindow(
+      sqlite: ReturnType<typeof makeSqliteStore>,
+      oldestExpiresAt: number
+    ): Promise<string[]> {
+      const ids: string[] = []
+      for (let i = 0; i <= CHANNEL_ATTACHMENT_HYDRATION_LIMIT; i++) {
+        const row = l3Row(i, nowEpoch - 1000 + i, i === 0 ? oldestExpiresAt : nowEpoch + 3600)
+        await sqlite.store.insertChannelAttachment(row)
+        ids.push(row.attachment_id)
+      }
+      return ids
+    }
+
+    it('L3-T1: a current-turn row older than the window is fetched by id at the same instant and hydrated first', async () => {
+      const sqlite = makeSqliteStore({ cacheSize: 8 })
+      try {
+        const ids = await seedOldestPlusWindow(sqlite, nowEpoch + 3600)
+        const oldest = ids[0]!
+        const list = vi.spyOn(sqlite.store, 'listActiveChannelAttachments')
+        const get = vi.spyOn(sqlite.store, 'getChannelAttachmentForOwner')
+
+        const hydrated = await hydrateActiveChannelAttachments({
+          conversationStore: sqlite.store,
+          sessionKey,
+          linkedUserId,
+          currentTurnAttachmentIds: [oldest],
+          nowEpoch,
+        })
+
+        // Witness: the window dropped the current-turn row.
+        expect(list).toHaveBeenCalledTimes(1)
+        const windowRows = await list.mock.results[0]!.value
+        expect(windowRows).toHaveLength(CHANNEL_ATTACHMENT_HYDRATION_LIMIT)
+        expect(windowRows.map((r: RetainedChannelAttachmentRow) => r.attachment_id)).not.toContain(
+          oldest
+        )
+        expect(list).toHaveBeenCalledWith(
+          sessionKey,
+          linkedUserId,
+          CHANNEL_ATTACHMENT_HYDRATION_LIMIT,
+          nowEpoch
+        )
+
+        expect(hydrated.map(h => h.row.attachment_id)).toEqual(ids)
+        expect(hydrated).toHaveLength(CHANNEL_ATTACHMENT_HYDRATION_LIMIT + 1)
+        expect(hydrated[0]!.row.attachment_id).toBe(oldest)
+        expect(hydrated[0]!.isCurrentTurn).toBe(true)
+        expect(hydrated.filter(h => h.isCurrentTurn)).toHaveLength(1)
+        // One read by id, judged at the list's instant.
+        expect(get).toHaveBeenCalledTimes(1)
+        expect(get).toHaveBeenCalledWith(oldest, sessionKey, linkedUserId, nowEpoch)
+      } finally {
+        await sqlite.shutdown()
+      }
+    })
+
+    it('L3-T2: an expired, unpinned current-turn row outside the window stays out', async () => {
+      const sqlite = makeSqliteStore({ cacheSize: 8 })
+      try {
+        const ids = await seedOldestPlusWindow(sqlite, nowEpoch - 1)
+        const get = vi.spyOn(sqlite.store, 'getChannelAttachmentForOwner')
+
+        const hydrated = await hydrateActiveChannelAttachments({
+          conversationStore: sqlite.store,
+          sessionKey,
+          linkedUserId,
+          currentTurnAttachmentIds: [ids[0]!],
+          nowEpoch,
+        })
+
+        // Witness: the read by id ran and found no active row.
+        expect(get).toHaveBeenCalledTimes(1)
+        await expect(get.mock.results[0]!.value).resolves.toBeNull()
+        expect(hydrated.map(h => h.row.attachment_id)).toEqual(ids.slice(1))
+        expect(hydrated.filter(h => h.isCurrentTurn)).toHaveLength(0)
+      } finally {
+        await sqlite.shutdown()
+      }
+    })
+
+    it('L3-T3: current-turn ids inside the window cost no read by id', async () => {
+      const sqlite = makeSqliteStore({ cacheSize: 8 })
+      try {
+        const ids = await seedOldestPlusWindow(sqlite, nowEpoch + 3600)
+        const list = vi.spyOn(sqlite.store, 'listActiveChannelAttachments')
+        const get = vi.spyOn(sqlite.store, 'getChannelAttachmentForOwner')
+        const current = ids.slice(-2)
+
+        const hydrated = await hydrateActiveChannelAttachments({
+          conversationStore: sqlite.store,
+          sessionKey,
+          linkedUserId,
+          currentTurnAttachmentIds: current,
+          nowEpoch,
+        })
+
+        // Witness: the list ran once and returned the full window.
+        expect(list).toHaveBeenCalledTimes(1)
+        expect(hydrated.map(h => h.row.attachment_id)).toEqual(ids.slice(1))
+        expect(hydrated.filter(h => h.isCurrentTurn).map(h => h.row.attachment_id)).toEqual(current)
+        expect(get).toHaveBeenCalledTimes(0)
+      } finally {
+        await sqlite.shutdown()
+      }
+    })
+
+    it('L3-T4: a re-fetched row the list left out for another reason than the limit is sorted into place', async () => {
+      const sqlite = makeSqliteStore({ cacheSize: 8 })
+      try {
+        const rows = [1, 2, 3].map(i => l3Row(i, nowEpoch - 100 + i, nowEpoch + 3600))
+        for (const row of rows) await sqlite.store.insertChannelAttachment(row)
+        const [t1, t2, t3] = rows.map(r => r.attachment_id) as [string, string, string]
+        // The list answers as it does when the `t2` row was expired and its
+        // session unpinned at that instant; the read by id then returns it.
+        const realList = sqlite.store.listActiveChannelAttachments.bind(sqlite.store)
+        const list = vi
+          .spyOn(sqlite.store, 'listActiveChannelAttachments')
+          .mockImplementation(async (...args) =>
+            (await realList(...args)).filter(r => r.attachment_id !== t2)
+          )
+        const get = vi.spyOn(sqlite.store, 'getChannelAttachmentForOwner')
+
+        const hydrated = await hydrateActiveChannelAttachments({
+          conversationStore: sqlite.store,
+          sessionKey,
+          linkedUserId,
+          currentTurnAttachmentIds: [t2],
+          nowEpoch,
+        })
+
+        expect(list).toHaveBeenCalledTimes(1)
+        // Witness: the read by id ran for the `t2` row.
+        expect(get).toHaveBeenCalledTimes(1)
+        expect(get).toHaveBeenCalledWith(t2, sessionKey, linkedUserId, nowEpoch)
+        expect(hydrated.map(h => h.row.attachment_id)).toEqual([t1, t2, t3])
+        expect(hydrated.filter(h => h.isCurrentTurn).map(h => h.row.attachment_id)).toEqual([t2])
+      } finally {
+        await sqlite.shutdown()
+      }
+    })
+  })
+
   it('L12-T6 (X703): the inventory lists every stored row, with a replaced row under its new path', async () => {
     for (const target of ['sqlite', 'dual'] as const) {
       const sqlite = makeSqliteStore({ cacheSize: 8 })
