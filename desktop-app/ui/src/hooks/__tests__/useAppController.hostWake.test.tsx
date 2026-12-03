@@ -15,6 +15,7 @@ import {
 import {
   deferred,
   localIndex,
+  serverSessionMessages,
   serverSessions,
 } from '../domain/__tests__/__fixtures__/catalogFixtures'
 import {
@@ -326,6 +327,106 @@ describe('C4 · wake-aware opening', () => {
     // Retry's own fresh wake, then the restored availability wake.
     expect(freshWakes(clerum.rpc.wakeHost)).toBe(3)
     expect(app.result.current.sessionStateByChatId.c1?.offlineMode).toBe(true)
+  })
+
+  it('S-132/A3-137: a click on the open chat after Retry keeps its loaded pages, like a click without Retry', async () => {
+    const { clerum, app } = await boot()
+    unmount = app.unmount
+    // Three local pages, written through the real store; none carries a
+    // server turn, so older pages come from disk only.
+    await clerum.chat.create(AGENT, 'c1')
+    await clerum.chat.appendMessages(
+      AGENT,
+      'c1',
+      Array.from({ length: 240 }, (_, index) => ({
+        id: `m${index}`,
+        role: 'user' as const,
+        content: `message ${index}`,
+        timestamp: index + 1,
+      }))
+    )
+    const idle = await serverSessionMessages(AGENT, 'c1')
+    // Each server read is held until the test releases it.
+    const pendingSessionReads: Array<ReturnType<typeof deferred<SessionMessagesResult>>> = []
+    clerum.rpc.loadSessionMessages.mockImplementation(() => {
+      const read = deferred<SessionMessagesResult>()
+      pendingSessionReads.push(read)
+      return read.promise
+    })
+    // `syncing` cannot mark the end of a reconcile: the idle SERVER_SNAPSHOT
+    // clears it before the hydrate reads the local page. The run's single
+    // `stream_recovery` telemetry is emitted after the hydrate, as it finishes.
+    const log = vi.spyOn(console, 'log').mockImplementation(() => undefined)
+    const finishedReconciles = () =>
+      log.mock.calls.filter(([line]) => line === '[telemetry] stream_recovery').length
+    const visibleIds = () => app.result.current.activeMessages.map(message => message.id)
+    const sessionReads = () => clerum.rpc.loadSessionMessages.mock.calls.length
+    const localReads = () => clerum.chat.loadMessages.mock.calls.length
+    const newestPageProbes = () =>
+      clerum.chat.loadMessages.mock.calls.filter(
+        ([agentRef, chatId, limit, offset]) =>
+          agentRef === AGENT && chatId === 'c1' && limit === 1 && offset === 80
+      ).length
+    const snapshot = () => ({ sessionReads: sessionReads(), reconciles: finishedReconciles() })
+    // One reconcile ran: exactly one server read, released, and its run finished.
+    const settle = async (before: ReturnType<typeof snapshot>) => {
+      await waitFor(() => expect(sessionReads()).toBeGreaterThan(before.sessionReads))
+      expect(sessionReads()).toBe(before.sessionReads + 1)
+      expect(pendingSessionReads).toHaveLength(1)
+      await act(async () => {
+        pendingSessionReads.shift()!.resolve(idle)
+      })
+      await waitFor(() => expect(finishedReconciles()).toBeGreaterThan(before.reconciles))
+      expect(finishedReconciles()).toBe(before.reconciles + 1)
+    }
+    const clickOpenChat = async () => {
+      const before = { ...snapshot(), localReads: localReads(), probes: newestPageProbes() }
+      act(() => {
+        app.result.current.handleSelectChatAgent(AGENT, { chatId: 'c1' })
+      })
+      await settle(before)
+      return {
+        sessionReads: sessionReads() - before.sessionReads,
+        localReads: localReads() - before.localReads,
+        probes: newestPageProbes() - before.probes,
+      }
+    }
+
+    const beforeOpening = snapshot()
+    await openChat(app, 'c1')
+    await settle(beforeOpening)
+    await waitFor(() => expect(visibleIds()).toHaveLength(80))
+    for (let page = 0; page < 2; page += 1) {
+      await act(async () => {
+        await app.result.current.handleLoadOlderMessages()
+      })
+    }
+    expect(visibleIds()).toHaveLength(240)
+    expect(visibleIds()).toContain('m0')
+
+    // Control: a click on the open chat without Retry.
+    const control = await clickOpenChat()
+    expect(control.sessionReads).toBe(1)
+    expect(control.probes).toBe(0)
+    expect(visibleIds()).toHaveLength(240)
+
+    // Retry awaits its own reconcile, so it is released before it is awaited.
+    const beforeRetry = snapshot()
+    let retry!: Promise<void>
+    act(() => {
+      retry = app.result.current.handleRetryActiveChatWake()
+    })
+    await settle(beforeRetry)
+    await act(async () => {
+      await retry
+    })
+
+    const afterRetry = await clickOpenChat()
+    expect(afterRetry.sessionReads).toBe(1)
+    expect(visibleIds()).toHaveLength(240)
+    expect(visibleIds()).toContain('m0')
+    expect(afterRetry.probes).toBe(0)
+    expect(afterRetry.localReads).toBe(control.localReads)
   })
 
   it('A3-124: a settled reconcile of the opening gives back its availability wake', async () => {
