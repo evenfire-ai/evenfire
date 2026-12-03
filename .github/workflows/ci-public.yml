@@ -894,7 +894,7 @@ jobs:
   # public repo (no paths-filter): correctness over CI minutes on a low-volume repo.
   #
   # The control-api suites run as five shard jobs, the way the sharded test
-  # suites above do. `control-api-migration` runs `npm test -- --shard=k/N` on
+  # suites above do. `control-api-migration` runs `npm test -- --run realPostgres --shard=k/N` on
   # every shard with Vitest's own split, each shard with its own Postgres 16
   # service container and the same prerequisites. Each shard still fails on a
   # skipped test or a run with no passing file. Shard 1 also runs the
