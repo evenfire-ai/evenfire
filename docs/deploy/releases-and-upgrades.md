@@ -7,90 +7,95 @@ to read before you upgrade.
 
 evenfire uses two kinds of version number. They mean different things.
 
-| Version                     | Where it lives                                                                                  | What it means                                                                                                                                   |
-| --------------------------- | ----------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Release** `vX.Y.Z`        | Git tag, image tag `ghcr.io/evenfire-ai/<image>:vX.Y.Z`                                         | The repository release. Released images, the Desktop App, and the ghcr image pin all carry this one number.                                     |
-| **Desktop App** `X.Y.Z`     | `desktop-app/package.json`                                                                      | Always equal to the release version. Only the release script writes it.                                                                         |
-| **Service counter** `0.1.N` | `version` in each service's `package.json` (`external-rest-api`, `rpc-proxy`, `control-api`, …) | A per-service change counter. The pre-commit hook bumps the patch number on every commit that touches that service. It is not a release number. |
+| Version                     | Where it lives                                                                                  | What it means                                                                                                                               |
+| --------------------------- | ----------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Release** `vX.Y.Z`        | Git tag, image tag `ghcr.io/evenfire-ai/<image>:vX.Y.Z`                                         | The repository release. Released images, the Desktop App, and the ghcr image pin all carry this one number.                                 |
+| **Desktop App** `X.Y.Z`     | `desktop-app/package.json`                                                                      | Always equal to the release version. Only the release script writes it.                                                                     |
+| **Service counter** `0.1.N` | `version` in each service's `package.json` (`external-rest-api`, `rpc-proxy`, `control-api`, …) | A per-service counter, raised once per release for every service whose code changed since the previous release. It is not a release number. |
 
-So `v0.10.0` is a release, and `external-rest-api` `0.1.100` only means that
-service has changed about a hundred times. Do not compare service counters
-across services, and do not use them to pick a release.
+So `v0.10.0` is a release, and `external-rest-api` `0.1.100` is only that
+service's counter, raised in a release that changed the service. A counter
+can repeat across releases: a release that leaves the service's code alone does
+not raise it, and a patch release cut from `main` raises none. Do not compare
+service counters across services, and do not use them to pick a release. A
+build is identified by the release ID and by the `<counter>+<sha7>` version
+below, not by the counter alone.
 
 ### How service counters are bumped
 
-The tracked pre-commit hook (`.githooks/pre-commit`) runs
-`npm run version:staged`. For every package root that has staged changes and
-whose `package.json` version still equals `HEAD`, it raises the patch number by
-one and stages `package.json` and `package-lock.json`. Run
-`make install-git-hooks` (or `npm run install-git-hooks`) once to enable the
-hook.
+Feature branches never change them. The release preparation raises them:
+`scripts/release/prepare-release.mjs` first runs
+[`bump-service-counters.mjs`](../../scripts/release/bump-service-counters.mjs),
+which raises the patch number (keeping any prerelease suffix) of every counter
+root with code changes since the previous release. It syncs each
+`package-lock.json` and regenerates `external-rest-api/src/releaseManifest.ts`,
+so one change carries the counters and the Desktop version. The roots are the
+`packageRoots` in `scripts/prettier/paths.mjs`, and a change counts only for its
+innermost root. `packages/jwt-key-policy/` counts for the roots that declare it
+as a `file:` dependency. Rerunning it for the same release bumps nothing more.
+
+The previous release is the highest `v*` tag by version. The script warns if
+that tag is not merged into `HEAD` and stops with `no v* release tag found; pass
+--since <ref>` if there is none. Pass `--since <ref>` to
+`prepare-release.mjs` (or to `bump-service-counters.mjs`) to name another base.
+The pre-commit hook does not bump versions; `make install-git-hooks` only
+enables Prettier and the style rules.
 
 Two counters are also published to clients. `external-rest-api/src/releaseManifest.ts`
-declares `externalRestApiVersion` and `rpcProxyVersion`, so the hook regenerates
-and stages that file when either package is bumped. CI checks both rules on
+declares `externalRestApiVersion` and `rpcProxyVersion`. CI checks both rules on
 every pull request:
 
 - `update-desktop-release-manifest.mjs --validate-only` fails if the manifest
   disagrees with the package versions.
-- `validate-release-version-bumps.mjs` fails if a file under `external-rest-api/` or
-  `rpc-proxy/`, or the `packages/jwt-key-policy/` they both ship, changed but that
-  package's version did not. It counts the same files for those two services as the
-  required check below does. Bump that package's version to fix it.
+- `validate-release-version-bumps.mjs` fails if a counter goes down.
 
 On pull requests into `dev`, the required check `Repo hygiene (no internal working
-artifacts)` runs the same script with `--all-services` against the merge result.
-`dev` requires branches to be up to date, so that result contains `dev`'s tip. A
-version line that merged cleanly into the same number on both sides fails, and so
-does a version below the base; the hook bumps only a version equal to `HEAD`, so
-set a lower one above the base by hand. A service the base does not have yet passes,
-so one pull request can add or rename a service and list it.
-
-The check covers `channel-reader`, `control-api`, `control-ui`, `external-rest-api`,
-`host-context-controller`, `mcp-host`, `mcp-proxy`, `mcp-servers/doc-generator`,
-`mcp-servers/web-search`, `profile-ui`, `rpc-proxy`, `stdio-bridge` and
-`workflow-recipes`. Like the hook, it looks at every file under a service's directory,
-and at `packages/jwt-key-policy/` for the three services that declare it (`control-api`,
-`external-rest-api`, `rpc-proxy`), and it leaves out
-`external-rest-api/src/releaseManifest.ts`, which the release script writes. Unlike the
-hook, it counts both sides of a rename, so a file moved out of a service with nothing
-else changed there fails the check with no hook bump: set that service's version by
-hand. The same holds for a file whose path git would quote (a double quote, a backslash,
-a control character such as a tab or a newline, or, with git's default `core.quotePath`,
-a non-ASCII character), which the hook does not match to its service. It also leaves out what a running service does not load: test code (`test/`,
-`tests/` and `e2e/` at the service's root, `__tests__/`, JavaScript and TypeScript files
-named `*.test.*` or `*.spec.*`, `*.testFixtures.ts`), Markdown, the dev-only files
-`Makefile`, `makefile`, `vitest.config.*` and `.env.example` at the service's root, and
-`scripts/` in `control-api`, `mcp-host` and `workflow-recipes`. The same names lower down
-still count, and so does `scripts/` in any other service. `channel-reader` and
-`external-rest-api` compile the test files under `src/` into `dist/`, so for those two one
-version can name two `dist/` trees that differ only in test modules no production module
-imports.
-
-It covers nothing else, so a change elsewhere can still leave one version on two
-trees: services the hook does not bump (`workflow-approval-request-reader`,
-`gfs-controller`, `workspace-files-controller`, `webhook-gateway`, `webhook-proxy`,
-`codex-llm-proxy`, `grok-llm-proxy`), images with no `package.json`
-(`nginx-egress-proxy`, `hooks/reference-guardrail-hook`), `packages/**` other than
-`packages/jwt-key-policy/`, and `mcp-servers/` outside the two services above. A pull
-request retargeted to `dev` after its last push also has no run of the check, because
-GitHub starts no run when the base changes: close and reopen it, or push a commit.
-
-**A `stayed at` failure means a service changed with no bump.** The usual cause is
-a commit made without the hook: `--no-verify`, a web edit, or a clone where
-`make install-git-hooks` never ran. Make a commit in that service with the hook on,
-or set its version above the base's with the `npm version` command below.
-
-**A revert fails this check on purpose.** `git revert` and GitHub's Revert button run
-no hook, so a revert lowers every version it touches and the check reports `went down`.
-The next hook bump would otherwise issue a number that already named the reverted code.
-In the revert pull request, set each package the error names above the base's version:
+artifacts)` runs the same script with `--previous HEAD^1 --all-services` against
+the merge result. With `--all-services`, a counter may change only in a release
+preparation, that is, a change that raises `desktop-app/package.json`'s version.
+Any other change to a counter fails with `version changed … outside a release
+preparation`. To fix it, reset the version and do not bump it:
 
 ```bash
-(cd <service> && npm version --no-git-tag-version --ignore-scripts <version above the base>)
-git add <service>/package.json <service>/package-lock.json
-git commit -m "chore: set versions above the base after the revert"
+(cd <service> && npm version --no-git-tag-version <version on the base>)
+git checkout <base sha> -- external-rest-api/src/releaseManifest.ts   # external-rest-api and rpc-proxy only
 ```
+
+What counts as a code change is the same for the bump script and for the check: every file under a root, except what a running service does not
+load. That is test code (`test/`, `tests/` and `e2e/` at the root,
+`__tests__/`, JavaScript and TypeScript files named `*.test.*` or `*.spec.*`,
+`*.testFixtures.ts`), Markdown, the dev-only files `Makefile`, `makefile`,
+`vitest.config.*` and `.env.example` at the root, and `scripts/` in
+`control-api`, `mcp-host` and `workflow-recipes`. The same names lower down
+still count, and so does `scripts/` in any other service. `external-rest-api/src/releaseManifest.ts` is not a change either, because the release script writes it.
+`channel-reader` and `external-rest-api` compile the test files under `src/`
+into `dist/`, so for those two one counter can name two `dist/` trees that
+differ only in test modules no production module imports.
+
+Services without a counter (`workflow-approval-request-reader`,
+`gfs-controller`, `workspace-files-controller`, `webhook-gateway`,
+`webhook-proxy`, `codex-llm-proxy`, `grok-llm-proxy`), and images with no
+`package.json` (`nginx-egress-proxy`, `hooks/reference-guardrail-hook`), are not
+covered.
+
+#### Service version in an image
+
+Each image is built with `EVENFIRE_SERVICE_VERSION=<counter>+<sha7>`: the
+counter in the service's `package.json` at the built revision, plus the first
+seven characters of that revision (resolved by
+`scripts/ci/resolve-package-version.cjs <package.json> <revision>`). Local
+minikube builds add `.dirty` when the tree has uncommitted changes. Because the
+counter alone repeats across builds between releases, the `+<sha7>` part is
+what names the build.
+
+The `serviceVersion` of each row in `CONTROL_API_PR2_BUILD_EVIDENCE_RECORD` must
+equal the `EVENFIRE_SERVICE_VERSION` of the image it describes, read from that
+image. The repository does not produce this record.
+
+**A revert fails this check on purpose.** `git revert` and GitHub's Revert button
+can lower a counter that a release raised, and the check reports `went down`. In the
+revert pull request, set each package the error names back to the base's version
+(or above it), with the `npm version` command above.
 
 **If the check itself is wrong**, fix it in the pull request that needs it. The check
 runs from the merge result, workflow and script included, so a corrected
@@ -101,9 +106,9 @@ required checks and the approval still apply. Removing only the first step turns
 second one red, and removing or renaming the job leaves the required status missing, so
 that pull request cannot merge until the ruleset changes.
 
-`desktop-app` is not a hook package root, so the hook never bumps it. See
-[CONTRIBUTING.md](../../CONTRIBUTING.md#the-pre-commit-hook-may-edit-your-commit)
-for what the hook does to your commits.
+`desktop-app` has no service counter: its version is the release version, set only
+by `scripts/release/prepare-release.mjs`. Raising it is what makes a change a release
+preparation.
 
 ## How a release is made
 
@@ -133,11 +138,14 @@ prepare-release.mjs ──► release-prep commit ──► tag vX.Y.Z
 
    ```bash
    node scripts/release/prepare-release.mjs --version X.Y.Z --release-id vX.Y.Z \
-     [--minimum-desktop-version A.B.C]
+     [--minimum-desktop-version A.B.C] [--since <ref>]
    ```
 
    It refuses a version that is not greater than the last committed Desktop App
-   version. It writes every release coordinate (listed in
+   version. First it raises the service counters (see
+   [How service counters are bumped](#how-service-counters-are-bumped)) for every
+   service that changed since the highest `v*` tag; it stops if there is no such
+   tag, unless you pass `--since <ref>`. Then it writes every release coordinate (listed in
    [`release-coordinates.mjs`](../../scripts/release/release-coordinates.mjs)):
 
    | Coordinate                                                   | Rule                                                                               |
@@ -146,7 +154,7 @@ prepare-release.mjs ──► release-prep commit ──► tag vX.Y.Z
    | `releaseManifest.desktopVersion`                             | Equals `X.Y.Z`                                                                     |
    | `releaseManifest.releaseId`                                  | Set explicitly (never `local`)                                                     |
    | `releaseManifest.minimumDesktopVersion`                      | A floor, at most `X.Y.Z`. Changes only when `--minimum-desktop-version` is passed. |
-   | `releaseManifest.externalRestApiVersion` / `rpcProxyVersion` | Equal their own `package.json` counters                                            |
+   | `releaseManifest.externalRestApiVersion` / `rpcProxyVersion` | Equal their own `package.json` counters, as raised by this release                 |
    | `newTag` of every row in `deploy/components/ghcr-images`     | Equals `vX.Y.Z`                                                                    |
 
    `node scripts/release/validate-release-tag.mjs --version X.Y.Z` checks that

@@ -68,13 +68,15 @@ jobs:
           node-version-file: .nvmrc
       # In this job because dev's ruleset requires it, and it runs on every pull request with no
       # path filter. dev also requires branches to be up to date, so HEAD, the pull request's
-      # merge result, contains dev's tip. HEAD^1 is that tip, so this also sees a version line
-      # that merged cleanly into the same number on both sides.
+      # merge result, contains dev's tip. HEAD^1 is that tip. With --all-services a service counter
+      # may change only in a release preparation (a change that raises desktop-app's version), and
+      # never goes down.
       - name: Validate service versions against the merge base (pull requests into dev)
         if: github.event_name == 'pull_request' && github.base_ref == 'dev'
         run: node scripts/release/validate-release-version-bumps.mjs --previous HEAD^1 --all-services
       # Also here because the ruleset requires this job: this test pins the step above and the
-      # service list against the pre-commit hook's roots, so a red pin blocks the merge.
+      # service list against the counter roots in scripts/release/service-counter-roots.mjs, so a red pin
+      # blocks the merge.
       - name: Test the service version bump validator (pull requests into dev)
         if: github.event_name == 'pull_request' && github.base_ref == 'dev'
         run: bash scripts/tests/test-validate-release-version-bumps.sh
