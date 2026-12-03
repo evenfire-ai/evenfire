@@ -194,10 +194,19 @@ To find and fix the channels that break the rule:
    - The control-api log. Each time control-api starts, it logs one error per
      channel that breaks the rule, with `event: slack_shared_workspace_violation`
      and the fields `name`, `namespace`, `workspace` (the `team_id`) and
-     `conflictingChannels` (the other channels in that workspace, as
-     `namespace/name`). It ends with one `slack_shared_workspace_startup_check`
+     `conflictingChannels` (the channels of other Slack apps in that workspace,
+     as `namespace/name`). Channels that use one bot token are one Slack app
+     and do not break the rule against each other. It ends with one
+     `slack_shared_workspace_startup_check`
      line that counts `slackChannels`, `unreadableChannels`,
      `violatingChannels` and `workspaceMismatches`.
+
+     A channel whose stored `workspaceId` differs from its bot token's
+     `team_id` also logs one error,
+     `event: slack_shared_workspace_startup_workspace_mismatch`, with
+     `channel`, `storedWorkspaceId` and `workspace` (the token's `team_id`).
+     Correct the channel's workspace id, or save the bot token of the right
+     workspace.
 
      ```bash
      kubectl -n control-plane logs deploy/control-api | grep slack_shared_workspace
@@ -209,13 +218,15 @@ To find and fix the channels that break the rule:
      does not show a channel whose only Slack data is its reply settings.
    - When any Slack channel replies to all messages, the log reads every Slack
      channel's workspace from Slack, so it also counts a channel whose only
-     Slack data is its reply settings. It names a channel only
-     when another channel whose workspace it could read is in the same
+     Slack data is its reply settings. It names a channel only when a channel
+     of another Slack app, whose workspace it could read, is in the same
      workspace. A channel whose workspace it cannot read is skipped: no bot
-     token or a failed `auth.test` (refused, timed out or without a `team_id`)
-     logs
-     `slack_shared_workspace_startup_auth_test_failed`, any other failure to read
-     the channel's Secret logs `slack_shared_workspace_startup_channel_unreadable`,
+     token or a failed `auth.test` (refused, timed out, answered with a body
+     that is not Slack's JSON, or without a `team_id` or `user_id`) logs
+     `slack_shared_workspace_startup_auth_test_failed`; a
+     failure to read the channel's Secret, or a network failure before Slack
+     answers (`err: fetch failed`: check DNS and egress from control-api to
+     Slack, not RBAC), logs `slack_shared_workspace_startup_channel_unreadable`;
      and both count in `unreadableChannels`. The log is complete only when the
      `slack_shared_workspace_startup_check` line shows `unreadableChannels: 0`.
      When listing the channels fails, control-api logs
@@ -381,6 +392,12 @@ person does this once per conversation:
    (`@YourApp verify 123456`). Do not put a leading slash on `verify`: Slack
    treats it as a slash command and never delivers it.
 
+   In a channel shared by two of this platform's apps that both reply to
+   every message, start the message with a mention of the app that issued
+   the code (`@YourApp verify 123456`). Without it both apps receive the
+   code: the one that issued it confirms, and the other answers that
+   verification failed.
+
 3. The app replies `Slack identity confirmed.` control-api appends the
    conversation to `spec.slack[]` with your Slack user ID, the workspace ID,
    the conversation type and title, and who confirmed it, and fills in
@@ -417,9 +434,8 @@ use the backslash form (`\approve`) (see
 
 **Enable Interactivity & Shortcuts with the same Request URL as Event
 Subscriptions, and press its own Save Changes button.** The reader serves both
-on one route, `POST /webhooks/{medium}/{targetId}`
-(`workflow-approval-request-reader/src/server.ts:771-783`), so the URL is
-identical. If Interactivity is unset, Slack refuses to deliver `block_actions`
+on one route, `POST /webhooks/{medium}/{targetId}` (parsed in `createServer` in
+`workflow-approval-request-reader/src/server.ts`), so the URL is identical. If Interactivity is unset, Slack refuses to deliver `block_actions`
 at all: the click dies in Slack, nothing reaches the cluster, and every service
 log stays silent. Slack marks the buttons with a warning tooltip reading "This
 app is not configured to handle interactive responses."
@@ -547,9 +563,11 @@ A `{"success":true}` moves the task to `completed` and drains the queue.
 ## Upgrade order
 
 A release that changes the Slack path is deployed in this order: control-api,
-then `workflow-approval-request-reader`, then `channel-reader`. control-api
-goes first because it answers a reader that does not ask for the bot identity
-as before, without reading it.
+then `workflow-approval-request-reader`, then `channel-reader`, then
+control-ui. control-api goes first because it answers a reader that does not
+ask for the bot identity as before, without reading it. control-ui goes after
+the reader because the Slack app manifest it generates subscribes to
+`app_home_opened`.
 
 Each wrong order leaves a window until the missing service is deployed:
 
@@ -565,6 +583,10 @@ Each wrong order leaves a window until the missing service is deployed:
   when it mentions the bot, and the commands `channel-reader` recognises get
   the mention notice (see [Typed approval commands](#typed-approval-commands)).
   Typed commands in a 1:1 DM and the Approve and Deny buttons keep working.
+- **New control-ui, old reader.** An app created from the new manifest sends
+  `app_home_opened`, and the old reader answers it with
+  `400 invalid_decision_payload`, which Slack retries, until the reader is
+  updated.
 
 ## Troubleshooting
 
@@ -586,8 +608,9 @@ decodes to the channel that was hit, which is how you catch a wrong Request URL.
 | ------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Slack: "didn't respond with the challenge value" | Read the reader log. The `targetId` tells you which channel Slack actually hit, and the status tells you why it failed                                                                 |
 | `409 slack_signing_secret_missing`               | The URL points at a channel whose Secret has no `slack-signing-secret`, almost always the wrong channel's Request URL                                                                  |
-| `409 slack_bot_token_missing` | The channel's Secret has no `slack-bot-token`. Messages and mentions sent to the app are refused until the Bot User OAuth token is saved on the channel. control-api reads the bot token only for those, so the `url_verification` handshake and button clicks are not refused with this error |
-| `502 slack_auth_test_failed` | Slack's `auth.test` refused the bot token or did not answer within 3 seconds. `providerError` says which: Slack's own error (for example `invalid_auth`), `http_<status>`, `timeout`, or `missing_user_id`. Re-copy the Bot User OAuth token; a reinstall can issue a new one |
+| `409 slack_bot_token_missing` | The channel's Secret has no `slack-bot-token`. Messages and mentions sent to the app are refused until the Bot User OAuth token is saved on the channel. control-api reads the bot token only for those, so the `url_verification` handshake and button clicks are not refused with this error. Slack treats each refusal as a failed delivery and retries it. For an app that receives 1,000 or more events per hour, Slack can disable the app's event subscriptions when more than 95% of deliveries fail within 60 minutes; they must then be re-enabled by hand in the Slack app's settings after the token is saved. Apps under 1,000 events per hour are not disabled automatically |
+| `502 slack_auth_test_failed` | Slack's `auth.test` refused the bot token, did not answer within 3 seconds, or answered with something that is not Slack's JSON. `providerError` says which: Slack's own error (for example `invalid_auth`), `http_<status>` (a non-2xx answer, or a 2xx answer whose body is not Slack's JSON), `timeout`, or `missing_user_id`. It is in the reader log line `control-api slack target signature verify non-2xx`. For a Slack error, re-copy the Bot User OAuth token; a reinstall can issue a new one. For `http_<status>` or `timeout`, check what sits between control-api and Slack |
+| `500` from the signature check on a message or mention | control-api could not reach Slack's `auth.test` (DNS, refused connection, TLS, or blocked egress). The control-api log has the error as `event: unhandled_error` with `err: fetch failed`. Check egress from control-api to Slack; the bot token is not the cause |
 | `502 slack_bot_user_id_missing` | control-api's verify response lacks the bot user id: the reader runs a newer release than control-api. That happens when the reader is deployed before control-api, or when control-api is rolled back and the reader is not. Only messages and mentions from people are refused, `verify` codes included; deploy control-api at the reader's release (see [Upgrade order](#upgrade-order)) |
 | `502 channel_ref_missing` | control-api answered the signature check with a 200 that has no `communicationChannelRef`. The reader refuses every request to that URL, including the `url_verification` challenge and button clicks, instead of passing on a message that no `channel-reader` would accept. control-api itself never sends such an answer: a channel without `hostRef` or `credentialsSecretRef` gets `409 slack_target_not_ready`. Check that `WORKFLOW_APPROVAL_READER_CONTROL_API_BASE_URL` points at control-api |
 | `502 control_api_target_incomplete` | As `channel_ref_missing`, for the other field the reader needs from that answer, `hostRef`. The reader log names the missing field; the response body does not |

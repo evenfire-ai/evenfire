@@ -16,9 +16,6 @@ const REPLY_TO_ALL_WARNING =
   'This app replies to every message in its conversations. Slack apps that share a workspace must all reply only when mentioned; otherwise one message is answered by several apps.'
 const RUNBOOK_URL =
   'https://github.com/evenfire-ai/evenfire/blob/main/docs/how-to/connect-slack.md#several-slack-apps-in-one-workspace'
-/** The hint this warning replaced: control-api no longer refuses a save. */
-const OLD_REFUSAL_HINT =
-  "Slack apps that share a workspace must all reply only when mentioned. With this off, saving is refused while another Slack channel's app is in the same workspace."
 const SLACK_PANEL_DESCRIPTION =
   'Install your Slack app in the workspace, then paste the Signing Secret and Bot User OAuth token.'
 /** The panel description no longer says when the workspace is learned. */
@@ -96,7 +93,6 @@ describe('CommunicationChannelProviderSetup Slack reply rule', () => {
     expect(link).toBeVisible()
     expect(link).toHaveAttribute('href', RUNBOOK_URL)
     expect(link).toHaveAttribute('target', '_blank')
-    expect(screen.queryByText(OLD_REFUSAL_HINT)).not.toBeInTheDocument()
     cleanup()
 
     // The prop decides, not the selected option: the page owns the condition.
@@ -109,7 +105,6 @@ describe('CommunicationChannelProviderSetup Slack reply rule', () => {
     expect(
       screen.queryByRole('link', { name: 'Several Slack apps in one workspace' })
     ).not.toBeInTheDocument()
-    expect(screen.queryByText(OLD_REFUSAL_HINT)).not.toBeInTheDocument()
     cleanup()
 
     // A Telegram panel never shows the Slack warning.
@@ -118,7 +113,6 @@ describe('CommunicationChannelProviderSetup Slack reply rule', () => {
       'All messages'
     )
     expect(screen.queryByText(REPLY_TO_ALL_WARNING)).not.toBeInTheDocument()
-    expect(screen.queryByText(OLD_REFUSAL_HINT)).not.toBeInTheDocument()
   })
 
   it('shows the thread mention hint only while Slack replies only when mentioned', () => {

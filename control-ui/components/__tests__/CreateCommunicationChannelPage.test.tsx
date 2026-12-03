@@ -1066,8 +1066,6 @@ describe('CreateCommunicationChannelPage — Slack reply-to-all warning', () => 
     'This app replies to every message in its conversations. Slack apps that share a workspace must all reply only when mentioned; otherwise one message is answered by several apps.'
   const RUNBOOK_URL =
     'https://github.com/evenfire-ai/evenfire/blob/main/docs/how-to/connect-slack.md#several-slack-apps-in-one-workspace'
-  const OLD_REFUSAL_HINT =
-    "Slack apps that share a workspace must all reply only when mentioned. With this off, saving is refused while another Slack channel's app is in the same workspace."
   const OLD_WORKSPACE_SENTENCE =
     'The workspace is detected when a user verifies a Slack conversation.'
 
@@ -1094,7 +1092,6 @@ describe('CreateCommunicationChannelPage — Slack reply-to-all warning', () => 
     )
     expect(screen.getByPlaceholderText('Your Slack App')).toHaveValue('')
     expect(screen.queryByText(REPLY_TO_ALL_WARNING)).not.toBeInTheDocument()
-    expect(screen.queryByText(OLD_REFUSAL_HINT)).not.toBeInTheDocument()
 
     fireEvent.change(screen.getByPlaceholderText('Your Slack App'), {
       target: { value: 'Support Bot' },
@@ -1103,7 +1100,6 @@ describe('CreateCommunicationChannelPage — Slack reply-to-all warning', () => 
     expect(
       screen.getByRole('link', { name: 'Several Slack apps in one workspace' })
     ).toHaveAttribute('href', RUNBOOK_URL)
-    expect(screen.queryByText(OLD_REFUSAL_HINT)).not.toBeInTheDocument()
     expect(
       screen.getByText(
         'Install your Slack app in the workspace, then paste the Signing Secret and Bot User OAuth token.'
