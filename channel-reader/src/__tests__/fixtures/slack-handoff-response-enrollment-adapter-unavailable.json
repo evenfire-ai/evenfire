@@ -1,0 +1,4 @@
+{
+  "status": 503,
+  "body": { "ok": false, "error": "slack_adapter_unavailable" }
+}
