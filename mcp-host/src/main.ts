@@ -3145,12 +3145,8 @@ async function startRPCServer(): Promise<void> {
     const unsubscribe = reporter.subscribe(onEvent)
     return { unsubscribe }
   })
-  rpcServer.onCancel((taskId, requesterUserId, caller) =>
-    handleRuntimeCancel(taskId, requesterUserId, caller, {
-      pendingSource: id => pendingTaskResults.get(id)?.source,
-      lifecycle: taskLifecycle,
-      logger,
-    })
+  rpcServer.onCancel((taskId, requesterUserId) =>
+    handleRuntimeCancel(taskId, requesterUserId, { lifecycle: taskLifecycle, logger })
   )
   await rpcServer.start()
 }

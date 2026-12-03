@@ -491,18 +491,18 @@ export type CancelResult = 'cancelled' | 'already_terminal' | 'not_found'
 /**
  * Handler for POST /v1/runtime/tasks/:taskId/cancel.
  *
- * Receives the taskId, the requester user id from the trusted edge caller,
- * and the caller context. Returns whether the task was cancelled, was
- * already terminal, or was not found.
+ * Receives the taskId and the requester user id from the trusted rpc-proxy
+ * edge caller. Returns whether the task was cancelled, was already terminal,
+ * or was not found.
  *
- * A channel-reader caller must match the task channel type, channel id, and
- * sender. That check fails closed when the sender is missing. Other callers
- * keep the submittedBy comparison, which stays open when either side is absent.
+ * Ownership check: if the record carries a submittedBy identity AND
+ * requesterUserId is provided AND they differ, the handler returns
+ * 'not_found' (not 403: do not leak task existence). It stays open when
+ * either side is absent.
  */
 export type CancelHandler = (
   taskId: string,
-  requesterUserId?: string,
-  caller?: RuntimeCallerContext
+  requesterUserId?: string
 ) => CancelResult | Promise<CancelResult>
 
 /**

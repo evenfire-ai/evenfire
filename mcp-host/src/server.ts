@@ -682,7 +682,7 @@ export class RPCServer {
     this.app.post(
       '/v1/runtime/tasks/:taskId/cancel',
       runtimeEdgeGuard(
-        ['rpc-proxy', 'channel-reader'],
+        ['rpc-proxy'],
         ['task.manage'],
         HOST_EDGE_RPC_PROXY_ROUTE_SCOPES['POST /v1/runtime/tasks/:taskId/cancel']
       ),
@@ -709,9 +709,9 @@ export class RPCServer {
           res.status(403).json({ error: 'Runtime edge action mismatch' })
           return
         }
-        const requesterUserId = caller?.caller === 'rpc-proxy' ? caller.userId : caller?.sender
+        const requesterUserId = caller?.caller === 'rpc-proxy' ? caller.userId : undefined
 
-        const result = await this.cancelHandler(taskId, requesterUserId, caller)
+        const result = await this.cancelHandler(taskId, requesterUserId)
 
         if (result === 'cancelled' || result === 'already_terminal') {
           res.status(204).end()

@@ -1,8 +1,8 @@
 /**
  * Caller match and cancel decision for host runtime tasks.
  *
- * Channel-reader access fails closed unless channelType, channelId, and sender
- * match the pending result or the lifecycle record. Other callers keep the
+ * Task reads fail closed unless the caller matches the pending result or the
+ * lifecycle record. Cancel is admitted for rpc-proxy only and keeps the
  * fail-open submittedBy check.
  */
 import type { CancelResult, RuntimeCallerContext } from '../server/types'
@@ -97,25 +97,13 @@ export function runtimeCallerCanReadTask(
 }
 
 /**
- * Channel-reader cancels must match the pending source or the lifecycle record.
- * Other callers keep the fail-open submittedBy check, then transition to cancelled.
+ * Applies the fail-open submittedBy check, then transitions the task to cancelled.
  */
 export function handleRuntimeCancel(
   taskId: string,
   requesterUserId: string | undefined,
-  caller: RuntimeCallerContext | undefined,
-  deps: RuntimeCallerDeps
+  deps: Pick<RuntimeCallerDeps, 'lifecycle' | 'logger'>
 ): CancelResult {
-  if (
-    caller?.caller === 'channel-reader' &&
-    !runtimeCallerCanReadTask(taskId, caller, 'task_cancel', deps)
-  ) {
-    deps.logger.info(
-      { event: 'cancel_not_found', taskId, caller: caller.caller },
-      'Host runtime event'
-    )
-    return 'not_found'
-  }
   deps.logger.info(
     {
       event: 'cancel_requested',
