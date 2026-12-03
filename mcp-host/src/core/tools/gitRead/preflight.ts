@@ -383,9 +383,10 @@ const STORE_FILE = new RegExp(
  * widens where git state may link.
  * `hooks` is the exception: git_read never runs hooks, so a hooks link is
  * only confined and not walked. Git must then never reach hooks by another
- * name: a link from elsewhere that resolves into a hooks directory, or a git
- * dir or store inside one, is refused (`repository_link`), since git would
- * read the unjudged hooks links as state. `repository_link` is decided after the whole walk, so every
+ * name: a link from elsewhere that resolves into, onto or above a hooks
+ * directory, or a git dir or store inside one, is refused (`repository_link`),
+ * since git would read the unjudged hooks links as state (refs take any name
+ * under `refs/`). `repository_link` is decided after the whole walk, so every
  * other refusal keeps its answer. Object stores are judged as store data,
  * so the same holds for them: a link from outside every store that resolves
  * into, onto or above a store is refused, except a git dir's own `objects`
@@ -476,9 +477,10 @@ export async function walkRepositoryLinks(
           // state, so a store file's exemption never holds behind one (SEC-2).
           throw new GitReadRefusal('directory_outside_workspace')
         }
-        // A link into hooks would expose links the walk only confined (SEC-1).
+        // A link into or above hooks would give the links the walk only
+        // confined a state name (a worktree's `refs/worktree/x -> ../..`, SEC-1).
         if (
-          underHooks(target) ||
+          hookDirs.some(dir => reaches(target, dir)) ||
           storeExposedBy(child, target) ||
           !allowedTargets(child).some(root => isInside(target, root))
         ) {

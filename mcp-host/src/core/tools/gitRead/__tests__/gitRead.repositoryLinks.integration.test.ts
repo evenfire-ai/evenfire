@@ -194,6 +194,21 @@ describe('git_read repository links (P2–P4)', () => {
     fs.symlinkSync('hooks', path.join(wtGitDir, 'rebase-merge'))
     expect(controlGit(fx.root, wt, 'status').out).toContain('SECOND-FIXTURE-LINE')
     expect(await verdict(wt)).toBe('repository_link')
+    // A per-worktree ref directory linked above that hooks directory: refs
+    // take any name, so a ref under it reads a hooks link, and rev-parse
+    // prints the linked file's first line.
+    const idLine = path.join(fx.root, `id-h${counter}.txt`)
+    fs.writeFileSync(idLine, `${'0123456789abcdef'.repeat(2)}01234567\nrest\n`)
+    const hookName = path.join('ab', 'c'.repeat(38))
+    fs.mkdirSync(path.join(wtGitDir, 'hooks', 'ab'))
+    fs.symlinkSync(idLine, path.join(wtGitDir, 'hooks', hookName))
+    fs.rmSync(path.join(wtGitDir, 'rebase-merge'))
+    fs.mkdirSync(path.join(wtGitDir, 'refs', 'worktree'), { recursive: true })
+    fs.symlinkSync('../..', path.join(wtGitDir, 'refs', 'worktree', 'up'))
+    expect(
+      controlGit(fx.root, wt, 'rev-parse', `refs/worktree/up/hooks/${hookName}`, '--').out
+    ).toContain('0123456789abcdef0123456789abcdef01234567')
+    expect(await verdict(wt)).toBe('repository_link')
     // A git dir inside hooks would have its own links exempt.
     const moved = freshRepo()
     const movedWt = path.join(fx.root, `wt-m${counter}`)
