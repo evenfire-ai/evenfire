@@ -292,7 +292,11 @@ function teamsMessageIdentity(payload: unknown): {
 /** One forwarded message inside a Slack message: an attachment with `is_share: true`. */
 type SlackSharedMessage = { authorName: string; authorId: string; text: string }
 
-/** The shared messages a Slack event carries, in attachment order. */
+/**
+ * The shared messages a Slack event carries, in attachment order. A share whose text is
+ * empty after trimming is dropped: it carries no content, so it neither makes an event a
+ * message nor renders a block.
+ */
 function slackSharedMessages(event: Record<string, unknown>): SlackSharedMessage[] {
   const attachments = Array.isArray(event.attachments) ? event.attachments : []
   return attachments
@@ -303,6 +307,7 @@ function slackSharedMessages(event: Record<string, unknown>): SlackSharedMessage
       authorId: asString(attachment.author_id),
       text: asString(attachment.text),
     }))
+    .filter(share => share.text.trim() !== '')
 }
 
 function slackMessageIdentity(payload: unknown): {
@@ -330,6 +335,7 @@ function slackMessageIdentity(payload: unknown): {
   const ts = asString(event.ts)
   const eventId = asString(event.client_msg_id) || ts || asString(body.event_id)
   // A forward without a comment has an empty top-level text; its content is the share.
+  // Shares with empty text are already dropped, so they never make the event usable.
   const shares = slackSharedMessages(event)
   if (!teamId || !userId || !channelId || (!text && shares.length === 0) || !eventId || !ts) {
     return null
@@ -433,6 +439,15 @@ function slackToolApprovalActionIdentity(payload: unknown): ReaderMessageCommand
   }
 }
 
+/** The first line of a forwarded block: the author label when the share carries one. */
+function slackShareHeader(share: SlackSharedMessage): string {
+  const label =
+    share.authorName && share.authorId
+      ? `${share.authorName} (${share.authorId})`
+      : share.authorName || share.authorId
+  return label ? `Forwarded message from ${label}:` : 'Forwarded message:'
+}
+
 /** Removes a leading mention of the target's own bot; any other leading mention stays. */
 function stripLeadingSlackMention(text: string, botUserId: string): string {
   const ownMention = `<@${botUserId}>`
@@ -441,8 +456,10 @@ function stripLeadingSlackMention(text: string, botUserId: string): string {
 
 /**
  * The content handed off for a Slack message: the comment (the top-level text), then a
- * blank line and one block per forwarded message, in order, separated by blank lines.
- * Without a comment the content is the blocks alone.
+ * blank line and one block per forwarded message with text, in order, separated by blank
+ * lines. Without a comment the content is the blocks alone. A block's header names the
+ * author as `name (id)`, or whichever of the two the share carries, and drops the label
+ * when it carries neither.
  */
 function slackMessageContent(
   payload: unknown,
@@ -456,7 +473,7 @@ function slackMessageContent(
       : text.trim()
   if (shares.length === 0) return comment
   const forwarded = shares
-    .map(share => `Forwarded message from ${share.authorName} (${share.authorId}):\n${share.text}`)
+    .map(share => `${slackShareHeader(share)}\n${share.text}`)
     .join('\n\n')
   return comment ? `${comment}\n\n${forwarded}` : forwarded
 }

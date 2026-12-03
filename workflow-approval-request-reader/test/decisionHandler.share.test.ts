@@ -3,7 +3,11 @@
 // BUG-344 share fixtures (fixtures/slackShareCapture.ts): captured structure, synthetic
 // identities.
 import { describe, expect, it } from 'vitest'
-import { normalizeSlackEventMessage, slackEventReadsBotUserId } from '../src/decisionHandler.js'
+import {
+  normalizeSlackEventEnrollment,
+  normalizeSlackEventMessage,
+  slackEventReadsBotUserId,
+} from '../src/decisionHandler.js'
 import {
   CAPTURE_A_ORIGINAL,
   CAPTURE_A_SHARE_BOT_POST,
@@ -87,5 +91,124 @@ describe('Slack shared messages', () => {
         botUserId: SHARE_CAPTURE_BOT_A_USER_ID,
       })
     ).not.toBeNull()
+  })
+})
+
+// PR01 r1 S116 (R190-R194, X112): a share whose text is empty after trimming is dropped,
+// and a block's header names only the author parts the share carries. No capture has an
+// empty share or a share without an author, so every input below is the captured forward
+// #3 (CAPTURE_A_SHARE_NO_COMMENT), #4 (the comment forwards) or #5 (the bot post) with
+// share fields emptied or removed. The capture carries no Slack verification token, and
+// none is added here.
+describe('empty shares', () => {
+  const OPTIONS = { botUserId: SHARE_CAPTURE_BOT_A_USER_ID }
+
+  function eventOf(payload: Readonly<Record<string, unknown>>): Record<string, unknown> {
+    return (payload as { event: Record<string, unknown> }).event
+  }
+
+  function firstShare(payload: Readonly<Record<string, unknown>>): Record<string, unknown> {
+    return (eventOf(payload).attachments as Array<Record<string, unknown>>)[0]!
+  }
+
+  const SHARE = firstShare(CAPTURE_A_SHARE_NO_COMMENT)
+  const BOT_SHARE = firstShare(CAPTURE_A_SHARE_BOT_POST)
+  const EMPTY_SHARE = { ...SHARE, text: '' }
+  const BLANK_SHARE = { ...SHARE, text: ' \n\t ' }
+
+  /** `base` with its event's attachments replaced. */
+  function withShares(
+    base: Readonly<Record<string, unknown>>,
+    attachments: Array<Record<string, unknown>>
+  ): Record<string, unknown> {
+    return { ...base, event: { ...eventOf(base), attachments } }
+  }
+
+  /** The captured share with the named fields removed. */
+  function shareWithout(...fields: string[]): Record<string, unknown> {
+    return Object.fromEntries(Object.entries(SHARE).filter(([key]) => !fields.includes(key)))
+  }
+
+  it('R190: a share with text, name and id renders all three', () => {
+    expect(
+      normalizeSlackEventMessage(withShares(CAPTURE_A_SHARE_NO_COMMENT, [SHARE]), OPTIONS)?.content
+    ).toBe(FORWARDED_ORIGINAL)
+  })
+
+  it.each([
+    ['empty text', EMPTY_SHARE],
+    ['whitespace-only text', BLANK_SHARE],
+  ])('R191: a comment-less event whose shares have %s is not a message', (_label, share) => {
+    const payload = withShares(CAPTURE_A_SHARE_NO_COMMENT, [share, { ...EMPTY_SHARE, id: 2 }])
+    expect(normalizeSlackEventMessage(payload, OPTIONS)).toBeNull()
+    // Not a message: control-api is asked `not_required` and the event is ignored.
+    expect(slackEventReadsBotUserId(payload)).toBe(false)
+    // Enrollment normalizer column: no message identity, no command.
+    expect(normalizeSlackEventEnrollment(payload, OPTIONS)).toBeNull()
+    // Liveness witness: the same payload with a text in the share is a message.
+    const withText = withShares(CAPTURE_A_SHARE_NO_COMMENT, [
+      { ...share, text: 'BUG-344 original' },
+    ])
+    expect(normalizeSlackEventMessage(withText, OPTIONS)?.content).toBe(FORWARDED_ORIGINAL)
+    expect(slackEventReadsBotUserId(withText)).toBe(true)
+  })
+
+  it('R192: a comment plus an empty share hands off the comment only', () => {
+    // `message` column, with the target's own leading mention stripped.
+    expect(
+      normalizeSlackEventMessage(withShares(CAPTURE_A_SHARE_COMMENT_MESSAGE, [EMPTY_SHARE]), {
+        ...OPTIONS,
+        stripLeadingMention: true,
+      })?.content
+    ).toBe('revisa esto')
+    // `app_mention` column.
+    expect(
+      normalizeSlackEventMessage(
+        withShares(CAPTURE_A_SHARE_COMMENT_APP_MENTION, [BLANK_SHARE]),
+        OPTIONS
+      )?.content
+    ).toBe('revisa esto')
+    // Enrollment normalizer column: a verify comment with an empty share still enrols.
+    const verify = withShares(
+      {
+        ...CAPTURE_A_SHARE_COMMENT_MESSAGE,
+        event: {
+          ...eventOf(CAPTURE_A_SHARE_COMMENT_MESSAGE),
+          text: `<@${SHARE_CAPTURE_BOT_A_USER_ID}> verify 123456`,
+        },
+      },
+      [EMPTY_SHARE]
+    )
+    expect(normalizeSlackEventEnrollment(verify, OPTIONS)).toMatchObject({
+      medium: 'slack',
+      nonce: '123456',
+    })
+  })
+
+  it.each([
+    [
+      'without author_name',
+      ['author_name'],
+      `Forwarded message from ${SHARE_CAPTURE_HUMAN_USER_ID}:`,
+    ],
+    ['without author_id', ['author_id'], 'Forwarded message from Fixture Person:'],
+    ['without either', ['author_name', 'author_id'], 'Forwarded message:'],
+  ])('R193: a share %s labels only what it carries', (_label, removed, header) => {
+    const payload = withShares(CAPTURE_A_SHARE_NO_COMMENT, [shareWithout(...removed)])
+    expect(normalizeSlackEventMessage(payload, OPTIONS)?.content).toBe(
+      `${header}\nBUG-344 original`
+    )
+  })
+
+  it('R194: empty shares are dropped and the others keep their order', () => {
+    const payload = withShares(CAPTURE_A_SHARE_NO_COMMENT, [
+      EMPTY_SHARE,
+      SHARE,
+      BLANK_SHARE,
+      BOT_SHARE,
+    ])
+    expect(normalizeSlackEventMessage(payload, OPTIONS)?.content).toBe(
+      `${FORWARDED_ORIGINAL}\n\nForwarded message from PR21 Capture A (${SHARE_CAPTURE_BOT_A_USER_ID}):\nStage 1 capture: message posted by bot A`
+    )
   })
 })
