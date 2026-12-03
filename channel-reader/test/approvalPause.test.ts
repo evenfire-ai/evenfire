@@ -17,6 +17,7 @@ import {
   type Run,
   TASK_ID,
   TIMED_OUT_TEXT,
+  approvalPayload,
   buildReader,
   channelMessage,
   completedAnswer,
@@ -26,6 +27,7 @@ import {
   settle,
   startRun,
   streams,
+  syncPrompt,
   waitingAnswer,
 } from './approvalRunHarness'
 
@@ -644,9 +646,12 @@ describe('approval pause', () => {
 
       run.host.answer = () => waitingAnswer(A, { expiresAt: EXP_A })
       await vi.advanceTimersByTimeAsync(POLL)
-      expect(run.fake.promptEdits()).toHaveLength(1)
+      // X26 (OD-X26): no prompt starts after a Host terminal, so the late
+      // waiting_approval answer posts no prompt; the poll still delivers.
+      expect(run.fake.promptEdits()).toHaveLength(0)
 
       await expectReadsRising(run)
+      expect(run.fake.promptEdits()).toHaveLength(0)
       await expectDeliveredByPoll(run)
     })
   })
@@ -1840,5 +1845,178 @@ describe('approval pause', () => {
     // No token was set: the poll loop keeps reading.
     run.host.answer = pendingAnswer
     await expectReadsRising(run)
+  })
+
+  describe('a prompt that lands after a Host terminal leaves no entry (X26)', () => {
+    const NOT_FOUND =
+      'No pending approval found. Send a message first that triggers a tool requiring approval.'
+    type Channel = 'slack' | 'teams' | 'telegram'
+
+    // The run's first send is the status message (FakeAdapter numbers its sends).
+    const statusIdOf = (run: Run) => `${run.fake.channelType}-bot-1`
+    const statusLast = (run: Run) =>
+      run.fake.applied.filter(e => e.messageId === statusIdOf(run)).at(-1)
+
+    /** R50: the prompt edit is in flight when the completed terminal arrives. */
+    async function promptEditAcrossTerminal(channelType: Channel) {
+      const run = await startRun(ChannelReader, { channelType })
+      await vi.advanceTimersByTimeAsync(POLL)
+      run.host.answer = () => waitingAnswer(A, { expiresAt: EXP_A })
+      const gate = run.fake.holdNextEdit()
+      const handling = run.suspended(A, EXP_A)
+      await settle()
+      expect(run.entry()?.requestId).toBe(A)
+      const actionToken = run.entry()?.actionToken
+      run.host.answer = pendingAnswer
+      const terminal = run.terminal('completed')
+      await settle()
+      gate.resolve()
+      await handling
+      await terminal
+      await settle()
+      expect(run.fake.applied.filter(e => hasButtons(e.options))).toHaveLength(1)
+      expect(run.host.reads).toBe(3)
+      expect(run.entryCount()).toBe(0)
+      expect(statusLast(run)?.content).toContain(SYNCING)
+      return { run, actionToken }
+    }
+
+    /** R53: a loop read is in flight across the completed terminal. */
+    async function loopReadAcrossTerminal() {
+      const run = await startRun(ChannelReader)
+      await vi.advanceTimersByTimeAsync(POLL)
+      const held = run.host.holdNext()
+      await vi.advanceTimersByTimeAsync(POLL)
+      run.host.answer = pendingAnswer
+      // The terminal joins the held read.
+      const terminal = run.terminal('completed')
+      await settle()
+      held.read().resolve(waitingAnswer(A, { expiresAt: EXP_A }))
+      await terminal
+      await settle()
+      expect(run.host.reads).toBe(2)
+      expect(run.fake.promptEdits()).toHaveLength(0)
+      expect(run.entryCount()).toBe(0)
+      expect(statusLast(run)?.content).toContain(SYNCING)
+      return run
+    }
+
+    /**
+     * R53h: an onSuspended handler read is in flight across the completed
+     * terminal. The held read names A (cell 1), or answers pending (cell 2,
+     * the generic prompt).
+     */
+    async function handlerReadAcrossTerminal(heldAnswer: () => HostAnswer) {
+      const run = await startRun(ChannelReader)
+      await vi.advanceTimersByTimeAsync(POLL)
+      const held = run.host.holdNext()
+      const handling = run.suspended(A, EXP_A)
+      await settle()
+      run.host.answer = pendingAnswer
+      await run.terminal('completed')
+      held.read().resolve(heldAnswer())
+      await handling
+      await settle()
+      expect(run.host.reads).toBe(3)
+      expect(run.fake.promptEdits()).toHaveLength(0)
+      expect(run.entryCount()).toBe(0)
+      expect(statusLast(run)?.content).toContain(SYNCING)
+      return run
+    }
+
+    /** R88 (b): the Host answers pending until the deadline; the run ends syncing. */
+    async function endsSyncing(run: Run) {
+      const closes = run.stream.close.mock.calls.length
+      await vi.advanceTimersByTimeAsync(DEADLINE + MIN)
+      await expectReadsConstant(run, 5 * MIN)
+      expect(run.stream.close.mock.calls.length).toBeGreaterThan(closes)
+      expect(statusLast(run)?.content).toContain(SYNCING)
+    }
+
+    /** A typed decision finds no pending approval. */
+    async function typedFindsNothing(run: Run) {
+      await run.decide('/approve')
+      await settle()
+      expect(run.fake.sent.some(s => s.content === NOT_FOUND)).toBe(true)
+      expect(run.rpc.sendApproval).not.toHaveBeenCalled()
+      expect(statusLast(run)?.content).toContain(SYNCING)
+    }
+
+    /** The sweep expires another prompt and leaves the run's status message alone. */
+    async function sweepLeavesStatus(run: Run, channelType: Channel) {
+      await syncPrompt(
+        run,
+        channelMessage(channelType, 'other run', 'user-2'),
+        approvalPayload('approval-S', { expiresAt: EXP_A, taskId: 'task-sync' }),
+        'no-task-id'
+      )
+      await vi.advanceTimersByTimeAsync(EXP_A - Date.now() + MIN)
+      await run.sweep()
+      await settle()
+      expect(
+        run.fake.edits.some(
+          e => e.messageId !== statusIdOf(run) && e.content === APPROVAL_EXPIRED_TEXT
+        )
+      ).toBe(true)
+      expect(
+        run.fake.edits.some(
+          e => e.messageId === statusIdOf(run) && e.content.includes(APPROVAL_EXPIRED_TEXT)
+        )
+      ).toBe(false)
+      expect(statusLast(run)?.content).toContain(SYNCING)
+    }
+
+    it.each(['slack', 'teams', 'telegram'] as const)(
+      'R50 on %s: a typed decision after the run ends finds no pending approval',
+      async channelType => {
+        const { run } = await promptEditAcrossTerminal(channelType)
+        await endsSyncing(run)
+        await typedFindsNothing(run)
+      }
+    )
+
+    it.each(['slack', 'teams', 'telegram'] as const)(
+      'R50 on %s: the sweep does not expire the status message after the run ends',
+      async channelType => {
+        const { run } = await promptEditAcrossTerminal(channelType)
+        await endsSyncing(run)
+        await sweepLeavesStatus(run, channelType)
+      }
+    )
+
+    it('R50 on slack: a button click after the run ends finds no pending approval', async () => {
+      const { run, actionToken } = await promptEditAcrossTerminal('slack')
+      expect(actionToken).toBeTruthy()
+      await endsSyncing(run)
+      await clickWithToken(run, actionToken as string)
+      await settle()
+      expect(run.fake.sent.some(s => s.content === NOT_FOUND)).toBe(true)
+      expect(run.rpc.sendApproval).not.toHaveBeenCalled()
+      expect(statusLast(run)?.content).toContain(SYNCING)
+    })
+
+    it('R53: a typed decision after the run ends finds no pending approval', async () => {
+      const run = await loopReadAcrossTerminal()
+      await endsSyncing(run)
+      await typedFindsNothing(run)
+    })
+
+    it('R53: the sweep does not expire the status message after the run ends', async () => {
+      const run = await loopReadAcrossTerminal()
+      await endsSyncing(run)
+      await sweepLeavesStatus(run, 'slack')
+    })
+
+    it('R53h: the sweep does not expire the status message after the run ends', async () => {
+      const run = await handlerReadAcrossTerminal(() => waitingAnswer(A, { expiresAt: EXP_A }))
+      await endsSyncing(run)
+      await sweepLeavesStatus(run, 'slack')
+    })
+
+    it('R53h, generic prompt: the sweep does not expire the status message after the run ends', async () => {
+      const run = await handlerReadAcrossTerminal(pendingAnswer)
+      await endsSyncing(run)
+      await sweepLeavesStatus(run, 'slack')
+    })
   })
 })

@@ -14,6 +14,17 @@
  * read records the epoch and order at which it was issued. The entry writes,
  * channel edits and Host calls are checked against the model; the C4
  * properties are checked at rest after every command.
+ *
+ * Approximation (C9): `terminalReadThrew` is taken from `hostDown` when the
+ * terminal runs. That is approximate when the terminal joins a read already
+ * in flight (`deliverFinalResult` returns `finalDeliveryInFlight`), because
+ * the model computes a read's answer when the read is issued (`hostAnswer`),
+ * not when the terminal runs.
+ *
+ * Unmodelled: R10-P (the pause shown at the terminal, the read answers
+ * pending, then the run ends the R88 (b) way) and R47-T (a prompt whose edit
+ * failed, then the same ending) are not generated, because the model's Host
+ * answers completed right after a completed terminal. Both are filed.
  */
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import fc from 'fast-check'
@@ -101,12 +112,8 @@ interface Model {
   completionAnnounced: boolean
   /** The pause the model showed when the Host terminal arrived. */
   shownAtTerminal: string | undefined
-  /**
-   * A1-5, R53 (`C1-C5-r6.md:142`): ids prompted from a read issued before the
-   * Host terminal and answered after it, for a pause the model never showed.
-   * Their entry exists with no pause until the next poll delivers or the run ends.
-   */
-  r53Ids: Set<string>
+  /** The Host was down when the terminal ran, so the terminal's read threw. */
+  terminalReadThrew: boolean
 }
 
 type ReadKind = 'handler' | 'failRun' | 'final'
@@ -197,7 +204,7 @@ const witness = {
   sweepCloses: 0,
   pausedEndings: 0,
   r88bEndings: 0,
-  r53Entries: 0,
+  postTerminalNamed: 0,
   runningEndings: 0,
 }
 
@@ -385,6 +392,7 @@ async function setup(s: fc.Scheduler, channelType: ChannelType, m: Model): Promi
       }
       if (named && record.epoch < m.decisionEpoch) witness.staleAnswers += 1
       if (named && serial < m.entryReadOrder) witness.olderAnswers += 1
+      if (named && m.terminalSeen && !record.issuedAfterTerminal) witness.postTerminalNamed += 1
       if (value instanceof Error) {
         // Cell 3 (X24): a handler read for another request than the pause throws.
         if (
@@ -457,10 +465,7 @@ async function setup(s: fc.Scheduler, channelType: ChannelType, m: Model): Promi
     // X19: a prompt for another id leaves the pause before the new one is entered.
     if (m.phase.kind === 'paused' && m.phase.requestId !== value.requestId) recover(r)
     if (m.decidedIds.has(value.requestId)) r.repromptedAfterAccept.add(value.requestId)
-    if (m.terminalSeen && !read.issuedAfterTerminal && value.requestId !== m.shownAtTerminal) {
-      m.r53Ids.add(value.requestId)
-      witness.r53Entries += 1
-    }
+    if (m.terminalSeen) violation(r, `X26: entry ${value.requestId} written after a Host terminal`)
     m.entryReadOrder = read.serial
     r.promptQueue.push(value)
     return setEntry(key, value)
@@ -582,15 +587,22 @@ function checkAtRest(r: Real): void {
     }
     expect(r.run.rpc.cancelTask.mock.calls.length).toBe(r.pausedAt.cancels)
   } else if (entry && m.phase.kind === 'running') {
-    // L1: an entry with no pause is one whose prompt was never posted (R24,
-    // R47), or one past its expiry that the next sweep closes.
+    // L1: an entry with no pause is one of three. Its prompt was never posted
+    // (R47, R50 with its edit held, and R47-T; R24 is a sync-site case outside
+    // the run model). Or it is past its expiry, and the next sweep closes it.
+    // Or it is the pause shown when the Host terminal arrived, the terminal's
+    // read threw, and the answer is not delivered yet.
     const posted = r.run.fake.applied.some(e => r.promptOf.get(e) === entry)
     const expired = entry.expiresAt !== null && Date.now() >= entry.expiresAt
     expect(
-      // A1-5, R53 (`C1-C5-r6.md:142`): the entry of a pause the model never
-      // showed, prompted by a read issued before the Host terminal and answered
-      // after it, stays until the next poll delivers the answer or the run ends.
-      !posted || expired || (m.r53Ids.has(entry.requestId) && !m.answerDelivered),
+      // The shown-at-terminal term: the entry stays until the poll delivers the
+      // answer or failRun ends the run (A1-6, X26).
+      !posted ||
+        expired ||
+        (m.terminalSeen &&
+          entry.requestId === m.shownAtTerminal &&
+          m.terminalReadThrew &&
+          !m.answerDelivered),
       `L1: entry ${entry.requestId} posted with no pause; terminalSeen=${m.terminalSeen} ` +
         `reads=${JSON.stringify([...r.reads.values()].map(x => [x.serial, x.kind, x.named?.requestId]))} ` +
         `edits=${JSON.stringify(r.run.fake.edits.map(e => [e.content.slice(0, 40), hasButtons(e.options), r.run.fake.applied.includes(e)]))}`
@@ -844,6 +856,7 @@ class Terminal implements Cmd {
     m.terminalSeen = true
     m.streamAlive = false
     m.shownAtTerminal = m.phase.kind === 'paused' ? m.phase.requestId : undefined
+    m.terminalReadThrew = r.hostDown
     if (m.phase.kind === 'paused') m.phase = { kind: 'running' }
     // The Host's stored answer follows the terminal (X25).
     r.answer =
@@ -997,7 +1010,7 @@ function newModel(): Model {
     streamAlive: true,
     completionAnnounced: false,
     shownAtTerminal: undefined,
-    r53Ids: new Set(),
+    terminalReadThrew: false,
   }
 }
 

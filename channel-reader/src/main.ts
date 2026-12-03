@@ -2196,8 +2196,8 @@ export class ChannelReader {
       // not decided. Set only after the prompt edit succeeded; while it is set
       // the run makes no Host read and no run-timer cancel.
       let undecidedRequestId: string | undefined
-      // Latched by a Host terminal (event or read). No prompt edit sets the
-      // token after it.
+      // Latched by a Host terminal (event or read). No prompt starts after it,
+      // and a prompt already queued drops its entry when it lands.
       let hostTerminalSeen = false
       let approvalDecisionEpoch = 0
       // Bumped synchronously by handleApprovalCommand when a decision on this
@@ -2346,7 +2346,7 @@ export class ChannelReader {
           )
           return
         }
-        if (finalDelivered || terminalDeliveryStarted) return
+        if (finalDelivered || terminalDeliveryStarted || hostTerminalSeen) return
         const approvalKey = this.pendingApprovalKey(msg)
         const existing = this.pendingApprovals.get(approvalKey)
         if (approvalPromptDelivered && existing?.requestId === params.requestId) return
@@ -2408,11 +2408,16 @@ export class ChannelReader {
               params.notificationRendered
             ),
             () => {
-              // The chat shows this prompt now. A run that ended, a Host
-              // terminal, or a decision or close that removed this entry
-              // during the edit leaves the token unset.
-              if (finalDelivered || hostTerminalSeen) return
+              // The chat shows this prompt now. A run that ended, or a
+              // decision or close that removed this entry during the edit,
+              // leaves the token unset. After a Host terminal nothing waits on
+              // this prompt: drop the entry this call wrote.
+              if (finalDelivered) return
               if (this.pendingApprovals.get(approvalKey) !== entry) return
+              if (hostTerminalSeen) {
+                this.pendingApprovals.delete(approvalKey)
+                return
+              }
               undecidedRequestId = params.requestId
               clearRunTimer()
             }
