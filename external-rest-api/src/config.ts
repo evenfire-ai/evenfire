@@ -1,4 +1,5 @@
 import { dirname, join } from 'node:path'
+import { normalizeProfileUiOrigin } from '@clerum/desktop-app-links'
 import { parseVerifierMaterial } from '@clerum/jwt-key-policy'
 import { readDevVerifierMaterial, resolveDevKeyStoreDir } from '@clerum/jwt-key-policy/dev-store'
 
@@ -23,6 +24,7 @@ type Config = {
   profileSessionCookieTtlSeconds: number
   publicBaseUrl: string
   desktopRpcProxyBaseUrl: string
+  desktopProfileUiBaseUrl: string | null
   desktopAppName: string
   desktopReleaseBaseUrl: string
   gfsUploadRequestPerMinute: number
@@ -45,6 +47,25 @@ function requiredOrDevDefault(name: string, devDefault: string): string {
   if (value) return value
   if (process.env.NODE_ENV !== 'production') return devDefault
   return required(name)
+}
+
+// No dev default and no startup failure: without a usable origin the desktop
+// keeps resolving profile-ui on its own, which is safer than publishing a
+// loopback guess. The raw value is never logged because it may carry
+// credentials or a private hostname.
+function desktopProfileUiBaseUrlFromEnv(): string | null {
+  const name = 'EXTERNAL_REST_API_DESKTOP_PROFILE_UI_BASE_URL'
+  const raw = process.env[name]
+  if (raw === undefined || raw.trim() === '') return null
+
+  const origin = normalizeProfileUiOrigin(raw)
+  if (origin === null) {
+    console.warn(
+      `[config] ${name} is not an http(s) origin without credentials, path, query or fragment; ` +
+        'GET /desktop/environment publishes profileUiBaseUrl: null'
+    )
+  }
+  return origin
 }
 
 function positiveIntegerFromEnv(name: string, defaultValue: number): number {
@@ -201,6 +222,7 @@ export const config: Config = {
     'EXTERNAL_REST_API_DESKTOP_RPC_PROXY_BASE_URL',
     'http://127.0.0.1:8094'
   ).replace(/\/+$/, ''),
+  desktopProfileUiBaseUrl: desktopProfileUiBaseUrlFromEnv(),
   desktopAppName: process.env.EXTERNAL_REST_API_DESKTOP_APP_NAME || 'Evenfire',
   desktopReleaseBaseUrl: (
     process.env.EXTERNAL_REST_API_DESKTOP_RELEASE_BASE_URL ||

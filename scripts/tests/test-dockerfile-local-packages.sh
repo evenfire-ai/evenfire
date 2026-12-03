@@ -647,30 +647,44 @@ assert_publish_root_build_context() {
     fail "$selector publish must use the repository-root Docker build context"
   fi
 }
-assert_jwt_policy_runtime_context() {
-  local service="$1" ignore="$REPO_ROOT/$1/Dockerfile.dockerignore"
-  local actual expected
-  expected="$(printf '%s\n' \
-    '!packages/jwt-key-policy/' \
-    '!packages/jwt-key-policy/package.json' \
-    '!packages/jwt-key-policy/index.cjs' \
-    '!packages/jwt-key-policy/index.d.ts' \
-    '!packages/jwt-key-policy/dev-store.cjs' \
-    '!packages/jwt-key-policy/dev-store.d.ts')"
-  actual="$(awk 'index($0, "!packages/jwt-key-policy/") == 1 { print }' "$ignore")"
+# A prebuilt runtime package (no build step of its own) that a Node service
+# imports at runtime: the Docker context allows exactly its shipped files, the
+# builder copies it before npm ci resolves the file: link, and the final stage
+# copies it next to the service so the link still resolves in the image.
+assert_runtime_package_context() {
+  local service="$1" package="$2" ignore="$REPO_ROOT/$1/Dockerfile.dockerignore"
+  local dockerfile="$REPO_ROOT/$1/Dockerfile"
+  local actual expected file runtime_from
+  expected="$(printf '%s\n' "!packages/$package/" "${@:3}" | sed "2,\$s|^|!packages/$package/|")"
+  actual="$(awk -v prefix="!packages/$package/" 'index($0, prefix) == 1 { print }' "$ignore")"
   if [[ "$actual" != "$expected" ]]; then
-    fail "$service context must allow only the policy runtime files and types"
+    fail "$service context must allow only the $package runtime files and types"
   fi
-  assert_copy_before_first_ci "$service/Dockerfile" jwt-key-policy
-  if ! grep -Fq '/app/packages' "$REPO_ROOT/$service/Dockerfile" || \
-     ! grep -Fq "WORKDIR /app/$service" "$REPO_ROOT/$service/Dockerfile"; then
+  assert_copy_before_first_ci "$service/Dockerfile" "$package"
+  runtime_from="$(line_of_last "$dockerfile" 'FROM ')"
+  if ! awk -v start="$runtime_from" -v package="$package" '
+    NR > start && /^COPY --from=builder / &&
+      (index($0, " /app/packages ./packages") ||
+       index($0, " /app/packages/" package " ./packages/" package)) { found = 1 }
+    END { exit found ? 0 : 1 }
+  ' "$dockerfile"; then
+    fail "$service runtime stage must copy packages/$package from the builder"
+  fi
+  if ! grep -Fq "WORKDIR /app/$service" "$dockerfile"; then
     fail "$service must preserve the runtime package/service file-link layout"
   fi
+}
+
+assert_jwt_policy_runtime_context() {
+  assert_runtime_package_context "$1" jwt-key-policy \
+    package.json index.cjs index.d.ts dev-store.cjs dev-store.d.ts
 }
 
 for service in control-api rpc-proxy external-rest-api; do
   assert_jwt_policy_runtime_context "$service"
 done
+assert_runtime_package_context external-rest-api desktop-app-links \
+  package.json index.cjs index.d.ts
 
 assert_control_api_runtime_prune_after_builds() {
   local file="$REPO_ROOT/control-api/Dockerfile" final_build prune runtime
