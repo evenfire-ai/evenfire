@@ -93,7 +93,7 @@ describe('slackAppManifest', () => {
     expect(description).not.toBeNull()
     expect(description![1].length).toBeGreaterThan(0)
     expect(description![1].length).toBeLessThanOrEqual(300)
-    // "New apps can only use agent_view": the legacy key must not come back.
+    // Slack's manifest uses agent_view for new apps; the legacy assistant_view key must not be added.
     expect(yaml).not.toContain('assistant_view')
   })
 
