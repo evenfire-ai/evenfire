@@ -222,7 +222,9 @@ text = File.read(src)
 segment = text[/^  #{Regexp.escape(job)}:\n.*?(?=^  \S|\z)/m]
 abort("job #{job} not found") unless segment
 abort("old text not found in #{job}: #{old.inspect}") unless segment.include?(old)
-File.write(dst, text.sub(segment, segment.sub(old) { new }))
+# Block forms: a String replacement would read the backslashes in a job's shell text as
+# back-references.
+File.write(dst, text.sub(segment) { segment.sub(old) { new } })
 RUBY
 
 MUTATIONS_FAILED=0
