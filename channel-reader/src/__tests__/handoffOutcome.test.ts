@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { SlackAdapter } from '../channels/slack'
+import { config } from '../config'
 import type {
   SlackEnrollmentHandoff,
   SlackMessageHandoff,
@@ -146,6 +147,31 @@ function slackHandoff(eventId: string, content = 'hello bot'): SlackMessageHando
 
 function entryKey(eventId: string): string {
   return `provider:channels/${TARGET}:slack:T0FIXTURE:C0FIXTURE:${eventId}`
+}
+
+const ENROLLMENT_FAILED = 'Slack verification failed. Check that the code is active and try again.'
+const ENROLLMENT_UNCONFIRMED =
+  'I could not confirm whether this Slack account was linked. On the profile UI, open ' +
+  'Social channels > Slack to check. If it is not linked there, request a new code and ' +
+  'send it again.'
+
+async function withProfileUiUrl(
+  value: string | undefined,
+  run: () => Promise<void>
+): Promise<void> {
+  const previous = config.profileUiUrl
+  config.profileUiUrl = value
+  try {
+    await run()
+  } finally {
+    config.profileUiUrl = previous
+  }
+}
+
+function errorLines(error: { mock: { calls: unknown[][] } }, msg: string): string[] {
+  return error.mock.calls
+    .map(call => String(call[0]))
+    .filter(line => line.includes(`"msg":"${msg}"`))
 }
 
 function quietLogs(): void {
@@ -630,37 +656,156 @@ describe('Slack hand-offs that report their own failures', () => {
     expect(invalid.sent).toHaveLength(0)
     expect(noAdapter.sent).toHaveLength(0)
 
-    // R39 (a): a refused confirm still gets its failure reply.
+    // R39 (a): a refused confirm (mcp-host's 409 with a refusal code) still
+    // gets its failure reply.
     const refused = harness()
-    refused.host.confirm = async () => json(410, { ok: false, error: 'nonce_expired' })
+    refused.host.confirm = async () => json(409, { ok: false, error: 'link_session_expired' })
     await expect(refused.reader.handleSlackHandoff(enrollmentHandoff())).resolves.toEqual({
       ok: true,
     })
     await flush()
     expect(refused.host.count(confirmPath)).toBe(1)
-    expect(refused.sent.map(reply => reply.content)).toEqual([
-      'Slack verification failed. Check that the code is active and try again.',
-    ])
+    expect(refused.sent.map(reply => reply.content)).toEqual([ENROLLMENT_FAILED])
 
-    // R39 (b): control-api unreachable. The detached step logs and posts no reply.
-    const unreachable = harness()
-    const error = vi.mocked(console.error)
-    error.mockClear()
-    unreachable.host.confirm = async () => {
+    // R39 (b), superseded by R134: control-api unreachable. The detached step
+    // logs and posts the neutral reply.
+    await withProfileUiUrl(undefined, async () => {
+      const unreachable = harness()
+      const error = vi.mocked(console.error)
+      error.mockClear()
+      unreachable.host.confirm = async () => {
+        throw new TypeError('fetch failed', {
+          cause: Object.assign(new Error('connect ECONNREFUSED'), { code: 'ECONNREFUSED' }),
+        })
+      }
+      await expect(unreachable.reader.handleSlackHandoff(enrollmentHandoff())).resolves.toEqual({
+        ok: true,
+      })
+      await flush()
+      expect(unreachable.host.count(confirmPath)).toBe(1)
+      expect(errorLines(error, 'slack_enrollment_confirm_unanswered')).toHaveLength(1)
+      expect(errorLines(error, 'slack_enrollment_handoff_failed')).toHaveLength(0)
+      expect(unreachable.sent.map(reply => reply.content)).toEqual([ENROLLMENT_UNCONFIRMED])
+    })
+  })
+
+  it('an unanswered enrollment confirm gets the neutral reply', async () => {
+    quietLogs()
+    const confirmPath = '/v1/runtime/workflow-approval-mediums/link-sessions/confirm'
+    const unreachable = async (): Promise<Response> => {
       throw new TypeError('fetch failed', {
         cause: Object.assign(new Error('connect ECONNREFUSED'), { code: 'ECONNREFUSED' }),
       })
     }
-    await expect(unreachable.reader.handleSlackHandoff(enrollmentHandoff())).resolves.toEqual({
-      ok: true,
+
+    // R134 and R142 (unset): the confirm throws; one reply, the copy alone,
+    // in the hand-off's channel and thread.
+    await withProfileUiUrl(undefined, async () => {
+      const thrown = harness()
+      thrown.host.confirm = unreachable
+      await expect(
+        thrown.reader.handleSlackHandoff(
+          enrollmentHandoff({ responseThreadTs: '1764500000.000200' })
+        )
+      ).resolves.toEqual({ ok: true })
+      await flush()
+      expect(thrown.host.count(confirmPath)).toBe(1)
+      // Liveness witness: exactly one message was sent, and it is not the failure copy.
+      expect(thrown.adapter.sendMessage).toHaveBeenCalledTimes(1)
+      expect(thrown.sent).toEqual([
+        { channelId: 'D0FIXTURE', content: ENROLLMENT_UNCONFIRMED, replyTo: '1764500000.000200' },
+      ])
+      expect(thrown.sent.map(reply => reply.content)).not.toContain(ENROLLMENT_FAILED)
     })
+
+    // R142 (set): the copy, a space and the Slack Social channels URL.
+    await withProfileUiUrl('https://profile.example.com/', async () => {
+      const withUrl = harness()
+      withUrl.host.confirm = unreachable
+      await withUrl.reader.handleSlackHandoff(enrollmentHandoff())
+      await flush()
+      expect(withUrl.adapter.sendMessage).toHaveBeenCalledTimes(1)
+      expect(withUrl.sent.map(reply => reply.content)).toEqual([
+        `${ENROLLMENT_UNCONFIRMED} https://profile.example.com/channels/slack`,
+      ])
+    })
+
+    // R136: the conversation metadata read throws before the confirm. No
+    // reply, no confirm and no mark, so a later hand-off of the event confirms.
+    const reading = harness()
+    const readingSent: string[] = []
+    const getConversationMetadata = vi
+      .fn<SlackAdapter['getConversationMetadata']>()
+      .mockRejectedValueOnce(new Error('conversations.info failed'))
+      .mockResolvedValueOnce({ providerChannelType: 'im' })
+    const slackAdapter = Object.assign(Object.create(SlackAdapter.prototype) as SlackAdapter, {
+      channelType: 'slack' as const,
+      getConversationMetadata,
+      sendMessage: vi.fn(async (_channelId: string, content: string) => {
+        readingSent.push(content)
+        return 'sent'
+      }),
+    })
+    ;(reading.reader as unknown as { adapters: Map<string, ChannelAdapter> }).adapters.set(
+      'slack',
+      slackAdapter
+    )
+    const eventId = 'slack:T0FIXTURE:D0FIXTURE:enroll-metadata'
+    await expect(
+      reading.reader.handleSlackHandoff(enrollmentHandoff({ providerEventId: eventId }))
+    ).resolves.toEqual({ ok: true })
     await flush()
-    expect(unreachable.host.count(confirmPath)).toBe(1)
-    const failureLines = error.mock.calls
-      .map(call => String(call[0]))
-      .filter(line => line.includes('"msg":"slack_enrollment_handoff_failed"'))
-    expect(failureLines).toHaveLength(1)
-    expect(unreachable.sent).toHaveLength(0)
+    // Liveness witness: the block ran and read the metadata once.
+    expect(getConversationMetadata).toHaveBeenCalledTimes(1)
+    expect(reading.host.count(confirmPath)).toBe(0)
+    expect(readingSent).toEqual([])
+    await expect(
+      reading.reader.handleSlackHandoff(enrollmentHandoff({ providerEventId: eventId }))
+    ).resolves.toEqual({ ok: true })
+    await flush()
+    expect(getConversationMetadata).toHaveBeenCalledTimes(2)
+    expect(reading.host.count(confirmPath)).toBe(1)
+    expect(readingSent).toEqual(['Slack identity confirmed.'])
+  })
+
+  it('a non-refusal confirm answer gets the neutral reply', async () => {
+    quietLogs()
+    const confirmPath = '/v1/runtime/workflow-approval-mediums/link-sessions/confirm'
+    // R135, R148, R149: bodies as mcp-host answers them (producer trace in
+    // rpcClient.test.ts). R147: a route-level refusal code keeps the failure copy.
+    const rows: Array<[number, unknown, string]> = [
+      [
+        500,
+        { ok: false, error: 'Workflow approval medium enrollment unavailable' },
+        ENROLLMENT_UNCONFIRMED,
+      ],
+      [409, { ok: false, error: 'Internal Server Error' }, ENROLLMENT_UNCONFIRMED],
+      [
+        409,
+        { ok: false, error: 'communicationchannels/slack-a not found in namespace channels' },
+        ENROLLMENT_UNCONFIRMED,
+      ],
+      [409, { ok: false, error: 'invalid_response' }, ENROLLMENT_UNCONFIRMED],
+      [403, { error: 'Runtime edge source mismatch' }, ENROLLMENT_UNCONFIRMED],
+      [409, { ok: false, error: 'slack_target_not_ready' }, ENROLLMENT_FAILED],
+      [409, { ok: false, error: 'medium_identity_already_bound' }, ENROLLMENT_FAILED],
+    ]
+    await withProfileUiUrl(undefined, async () => {
+      for (const [status, body, reply] of rows) {
+        const answered = harness()
+        answered.host.confirm = async () => json(status, body)
+        await expect(answered.reader.handleSlackHandoff(enrollmentHandoff())).resolves.toEqual({
+          ok: true,
+        })
+        await flush()
+        // Liveness witness: the confirm ran once and its answer was replied to.
+        expect(answered.host.count(confirmPath)).toBe(1)
+        expect(
+          answered.sent.map(sent => sent.content),
+          `${status} ${JSON.stringify(body)}`
+        ).toEqual([reply])
+      }
+    })
   })
 
   it('one enrollment event is confirmed once', async () => {

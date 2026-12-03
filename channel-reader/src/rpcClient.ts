@@ -148,6 +148,36 @@ export type SlackLinkSessionConfirmResponse =
       error?: string
     }
 
+/**
+ * Codes the Slack link-session confirm chain returns when it refuses a code
+ * before consuming the nonce. control-api returns them from
+ * `confirmMediumLinkSessionFromReader`
+ * (`control-api/src/services/workflowApprovalMediumLinkSessionService.ts`) and
+ * from the route's `validateSession` closure
+ * (`control-api/src/routes/mcp-host/user-approval-requests.routes.ts`), and
+ * mcp-host passes each one through as a 409. Any other non-ok answer (a
+ * control-api 5xx, a dynamic error text, mcp-host's own texts and statuses)
+ * leaves the outcome unknown. Codes the chain returns only for another medium
+ * are not here: channel-reader always confirms with `medium: 'slack'`.
+ */
+export const SLACK_LINK_SESSION_REFUSAL_CODES: ReadonlySet<string> = Object.freeze(
+  new Set([
+    'slack_workspace_id_required',
+    'provider_channel_id_required',
+    'communication_channel_ref_required',
+    'invalid_nonce',
+    'link_session_not_found',
+    'link_session_consumed',
+    'link_session_expired',
+    'link_session_workspace_mismatch',
+    'link_session_channel_mismatch',
+    'medium_identity_already_bound',
+    'invalid_communication_channel_ref',
+    'slack_target_not_ready',
+    'slack_target_not_found',
+  ])
+)
+
 export type TeamsLinkSessionConfirmResponse =
   | {
       ok: true
@@ -698,7 +728,7 @@ export class RPCClient {
     providerChannelType?: string | null
     providerChannelTitle?: string | null
     providerTarget: ProviderTargetIdentity
-  }): Promise<{ ok: true; account?: unknown } | { ok: false; error: string }> {
+  }): Promise<{ ok: true; account?: unknown } | { ok: false; error: string; refused: boolean }> {
     const communicationChannelRef =
       params.providerTarget.communicationChannelNamespace &&
       params.providerTarget.communicationChannelName
@@ -733,12 +763,16 @@ export class RPCClient {
         ...(body.account !== undefined ? { account: body.account } : {}),
       }
     }
+    const error =
+      body && typeof body === 'object' && 'error' in body && body.error
+        ? String(body.error)
+        : `slack_verification_failed_${response.status}`
     return {
       ok: false,
-      error:
-        body && typeof body === 'object' && 'error' in body && body.error
-          ? String(body.error)
-          : `slack_verification_failed_${response.status}`,
+      error,
+      // A refusal is a 409 carrying one of the chain's refusal codes; mcp-host
+      // answers every refused confirm with 409, whatever control-api's status.
+      refused: response.status === 409 && SLACK_LINK_SESSION_REFUSAL_CODES.has(error),
     }
   }
 

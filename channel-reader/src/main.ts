@@ -130,6 +130,15 @@ const UNRESOLVED_NOTICE_COPY_TEAMS =
   "I can't accept messages from this Teams account. If you haven't linked it yet on the " +
   'profile UI, open Social channels > Teams and choose Connect Microsoft Teams. ' +
   'If you think you should already have access, contact your admin.'
+/**
+ * Reply to a Slack enrollment whose confirm has no known outcome: the call
+ * threw, or the answer is not one of the chain's refusals. The nonce may
+ * already be consumed, so the reply states neither success nor failure.
+ */
+const SLACK_ENROLLMENT_UNCONFIRMED_COPY =
+  'I could not confirm whether this Slack account was linked. On the profile UI, open ' +
+  'Social channels > Slack to check. If it is not linked there, request a new code and ' +
+  'send it again.'
 
 /**
  * Profile UI tab that owns the Connect button for a provider.
@@ -1433,22 +1442,41 @@ export class ChannelReader {
         if (this.processedProviderEvents.has(enrollmentKey)) return
         this.processedProviderEvents.set(enrollmentKey, { seenAt: Date.now(), state: 'done' })
       }
-      const result = await confirmSlackLinkSession({
-        nonce: handoff.nonce,
-        providerUserId: handoff.providerUserId,
-        providerWorkspaceId: handoff.providerWorkspaceId,
-        providerChannelId: handoff.providerChannelId,
-        providerChannelType:
-          handoff.providerChannelType ?? conversationMetadata.providerChannelType ?? null,
-        providerChannelTitle:
-          handoff.providerChannelTitle ?? conversationMetadata.providerChannelTitle ?? null,
-        providerTarget,
-      })
+      const profileUrl = config.profileUiUrl?.trim()
+      const unconfirmedCopy = profileUrl
+        ? `${SLACK_ENROLLMENT_UNCONFIRMED_COPY} ${profileSocialChannelUrl(profileUrl, 'slack')}`
+        : SLACK_ENROLLMENT_UNCONFIRMED_COPY
+      let result: Awaited<ReturnType<typeof confirmSlackLinkSession>>
+      try {
+        result = await confirmSlackLinkSession({
+          nonce: handoff.nonce,
+          providerUserId: handoff.providerUserId,
+          providerWorkspaceId: handoff.providerWorkspaceId,
+          providerChannelId: handoff.providerChannelId,
+          providerChannelType:
+            handoff.providerChannelType ?? conversationMetadata.providerChannelType ?? null,
+          providerChannelTitle:
+            handoff.providerChannelTitle ?? conversationMetadata.providerChannelTitle ?? null,
+          providerTarget,
+        })
+      } catch (err) {
+        // The call threw or timed out, possibly after control-api consumed the
+        // nonce: the outcome is unknown, so the reply says so.
+        logCaughtError('error', 'slack_enrollment_confirm_unanswered', err)
+        await adapter.sendMessage(
+          handoff.providerChannelId,
+          unconfirmedCopy,
+          handoff.responseThreadTs || undefined
+        )
+        return
+      }
       await adapter.sendMessage(
         handoff.providerChannelId,
         result.ok
           ? 'Slack identity confirmed.'
-          : 'Slack verification failed. Check that the code is active and try again.',
+          : result.refused
+            ? 'Slack verification failed. Check that the code is active and try again.'
+            : unconfirmedCopy,
         handoff.responseThreadTs || undefined
       )
     })().catch(err => logCaughtError('error', 'slack_enrollment_handoff_failed', err))

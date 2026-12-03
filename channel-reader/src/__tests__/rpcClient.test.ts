@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { RPCClient } from '../rpcClient'
+import { RPCClient, SLACK_LINK_SESSION_REFUSAL_CODES } from '../rpcClient'
 import type { Message } from '../types'
 
 vi.hoisted(() => {
@@ -194,5 +194,115 @@ describe('RPCClient provider message authorization', () => {
     // Liveness witness: the request reached mcp-host and its answer was read.
     expect(fetchMock).toHaveBeenCalledOnce()
     expect(refusedLines(warn)).toEqual([])
+  })
+})
+
+describe('RPCClient Slack link-session confirm', () => {
+  const fetchMock = vi.fn<typeof fetch>()
+
+  afterEach(() => {
+    vi.unstubAllGlobals()
+    fetchMock.mockReset()
+  })
+
+  // The thirteen codes the confirm chain returns for medium 'slack' before the
+  // nonce is consumed: control-api's confirmMediumLinkSessionFromReader
+  // (workflowApprovalMediumLinkSessionService.ts) and the validateSession
+  // closure of user-approval-requests.routes.ts.
+  const refusalCodes = [
+    'slack_workspace_id_required',
+    'provider_channel_id_required',
+    'communication_channel_ref_required',
+    'invalid_nonce',
+    'link_session_not_found',
+    'link_session_consumed',
+    'link_session_expired',
+    'link_session_workspace_mismatch',
+    'link_session_channel_mismatch',
+    'medium_identity_already_bound',
+    'invalid_communication_channel_ref',
+    'slack_target_not_ready',
+    'slack_target_not_found',
+  ]
+
+  // Each body is the one the producer trace gives: control-api answers
+  // {ok:false, error} by code, mcp-host's enrollment client keeps body.error
+  // (else its own text), and mcp-host's route answers 409 for every non-ok
+  // result and 500 when the confirm throws.
+  const unknownOutcomes: Array<[string, number, unknown]> = [
+    [
+      'mcp-host 500 on a throw',
+      500,
+      { ok: false, error: 'Workflow approval medium enrollment unavailable' },
+    ],
+    [
+      'a K8s error text from the closure catch',
+      409,
+      { ok: false, error: 'communicationchannels/slack-a not found in namespace channels' },
+    ],
+    ['a control-api 5xx body', 409, { ok: false, error: 'Internal Server Error' }],
+    [
+      'mcp-host without runtime auth',
+      409,
+      { ok: false, error: 'MCP host runtime auth is not configured' },
+    ],
+    ['an unparsable control-api body', 409, { ok: false, error: 'invalid_response' }],
+    ['an empty control-api body', 409, { ok: false, error: 'unknown_error' }],
+    [
+      'a control-api status without an error',
+      409,
+      { ok: false, error: 'workflow approval enrollment rejected (502)' },
+    ],
+    ["mcp-host's 400", 400, { error: 'nonce and medium are required' }],
+    ["mcp-host's 403", 403, { error: 'Runtime edge source mismatch' }],
+  ]
+
+  async function confirm(status: number, body: unknown) {
+    fetchMock.mockResolvedValueOnce(new Response(JSON.stringify(body), { status }))
+    vi.stubGlobal('fetch', fetchMock)
+    return new RPCClient('http://mcp-host.test').confirmSlackLinkSession({
+      nonce: '123456',
+      providerUserId: 'U0FIXTUREUSER',
+      providerWorkspaceId: 'T0FIXTURE',
+      providerChannelId: 'D0FIXTURE',
+      providerTarget: {
+        hostRef: 'test-host',
+        communicationChannelNamespace: 'channels',
+        communicationChannelName: 'slack-a',
+      },
+    })
+  }
+
+  it("confirm answers are refusals only for control-api's refusal codes", async () => {
+    expect([...SLACK_LINK_SESSION_REFUSAL_CODES].sort()).toEqual([...refusalCodes].sort())
+
+    let calls = 0
+    for (const code of refusalCodes) {
+      await expect(confirm(409, { ok: false, error: code })).resolves.toEqual({
+        ok: false,
+        error: code,
+        refused: true,
+      })
+      calls += 1
+      // Liveness witness: each row reached mcp-host once.
+      expect(fetchMock).toHaveBeenCalledTimes(calls)
+    }
+    // A refusal code is a refusal only as the 409 mcp-host answers it with.
+    await expect(confirm(500, { ok: false, error: 'link_session_expired' })).resolves.toEqual({
+      ok: false,
+      error: 'link_session_expired',
+      refused: false,
+    })
+    calls += 1
+    expect(fetchMock).toHaveBeenCalledTimes(calls)
+    for (const [row, status, body] of unknownOutcomes) {
+      await expect(confirm(status, body), row).resolves.toEqual({
+        ok: false,
+        error: (body as { error: string }).error,
+        refused: false,
+      })
+      calls += 1
+      expect(fetchMock).toHaveBeenCalledTimes(calls)
+    }
   })
 })
