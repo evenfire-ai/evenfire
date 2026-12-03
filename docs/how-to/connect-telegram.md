@@ -69,11 +69,14 @@ inline **Approve / Deny** buttons (or a typed `/approve` / `/deny`); callbacks a
 signature-checked and authorized before a decision is applied. See
 [Configure approvals](configure-approvals.md).
 
-In a group or supergroup, a typed `/approve` or `/deny` decides when its text
-names the receiving bot, for example `/approve@<bot username>`. A command that
-names no bot gets a notice that shows the form to use, and decides nothing. A
-command sent as a reply to a message, the bot's own included, does not address
-the bot: it gets the same notice. `/approve@<another bot>` is ignored. The
+In a group or supergroup, a typed `/approve` or `/deny`, the workflow forms
+`/approve <recipe>` and `/deny <recipe>` included, decides when its text names
+the receiving bot, for example `/approve@<bot username>`. A command that names
+no bot gets a notice that shows the form to use, and decides nothing. A command
+sent as a reply to a message, the bot's own included, does not address the bot:
+it gets the same notice. `/approve@<another bot>` is ignored. A message that
+starts with another bot's mention (`@<another bot> /approve`) is not an approval
+command: it is an ordinary message, so it never decides an approval. The
 approval message still ends with "Reply /approve or /deny to this message.";
 in a group, use `/approve@<bot username>` or the buttons instead. In a private
 chat a bare command decides.
