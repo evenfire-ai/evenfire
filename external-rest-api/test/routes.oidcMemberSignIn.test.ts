@@ -1,5 +1,8 @@
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 import express from 'express'
+import { once } from 'node:events'
+import { Agent, get as httpGet } from 'node:http'
+import { type AddressInfo } from 'node:net'
 import request from 'supertest'
 import { createApp } from '../src/app.js'
 import * as controlApiClient from '../src/controlApiClient.js'
@@ -232,24 +235,58 @@ describe('External REST OIDC member sign-in', () => {
       status: 200,
     } as never)
     const ceiling = OIDC_PER_SOCKET_LIMIT
-    const server = express()
-    server.set('trust proxy', 1)
-    server.use('/api/v1', createOidcProfileFlowRouter())
+    const app = express()
+    app.set('trust proxy', 1)
+    app.use('/api/v1', createOidcProfileFlowRouter())
+    // One listener and kept-alive connections, in bounded batches: 6000 round trips through
+    // supertest's per-request listener did not fit the default timeout on a loaded host, and
+    // the timed-out loop kept sending into the next test (#1670). Every connection is local,
+    // so all of them share the per-socket key.
+    const server = app.listen(0, '127.0.0.1')
+    await once(server, 'listening')
+    const { port } = server.address() as AddressInfo
+    const agent = new Agent({ keepAlive: true, maxSockets: 16 })
+    let finished = false
+    onTestFinished(async () => {
+      finished = true
+      agent.destroy()
+      server.closeAllConnections()
+      await new Promise<void>(resolve => server.close(() => resolve()))
+    })
     const send = (i: number) =>
-      request(server)
-        .get('/api/v1/oidc/profile-flow/configuration')
-        .set(
-          'X-Forwarded-For',
-          `198.${51 + Math.floor(i / 62500)}.${Math.floor(i / 250) % 250}.${(i % 250) + 1}`
-        )
-    for (let i = 0; i < ceiling; i++) {
-      const ok = await send(i)
-      if (ok.status !== 200) throw new Error(`request ${i} unexpectedly ${ok.status}`)
+      new Promise<number>((resolve, reject) => {
+        if (finished) {
+          reject(new Error('the ceiling test already finished'))
+          return
+        }
+        const forwarded = `198.${51 + Math.floor(i / 62500)}.${Math.floor(i / 250) % 250}.${(i % 250) + 1}`
+        httpGet(
+          {
+            host: '127.0.0.1',
+            port,
+            path: '/api/v1/oidc/profile-flow/configuration',
+            agent,
+            headers: { 'X-Forwarded-For': forwarded },
+          },
+          response => {
+            response.resume()
+            response.on('end', () => resolve(response.statusCode ?? 0))
+          }
+        ).on('error', reject)
+      })
+    const BATCH = 50
+    for (let start = 0; start < ceiling; start += BATCH) {
+      const statuses = await Promise.all(
+        Array.from({ length: Math.min(BATCH, ceiling - start) }, (_, k) => send(start + k))
+      )
+      const refused = statuses.findIndex(status => status !== 200)
+      if (refused !== -1) {
+        throw new Error(`request ${start + refused} unexpectedly ${statuses[refused]}`)
+      }
     }
-    const limited = await send(ceiling)
-    expect(limited.status).toBe(429)
+    expect(await send(ceiling)).toBe(429)
     expect(controlApi).toHaveBeenCalledTimes(ceiling)
-  })
+  }, 60_000)
 
   it('the control-api call carries the browser IP that Profile UI forwarded', async () => {
     controlApi.mockImplementation(realControlApiRequest)
