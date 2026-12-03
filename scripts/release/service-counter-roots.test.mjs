@@ -6,7 +6,7 @@ import {
   codeChangedFor,
   compareVersions,
   counterRoots,
-  dependsOnJwtPolicy,
+  sharedRuntimePackagesOf,
 } from './service-counter-roots.mjs'
 
 test('counterRoots equals packageRoots', () => {
@@ -29,21 +29,21 @@ test('codeChangedFor ignores tests, Markdown, test dirs, dev dirs, dev-only root
     ['external-rest-api', 'external-rest-api/src/releaseManifest.ts'],
   ]
   for (const [root, file] of ignored) {
-    assert.equal(codeChangedFor(root, [file], false), false, file)
+    assert.equal(codeChangedFor(root, [file], []), false, file)
   }
   // scripts/ is dev-only for control-api only; the same name counts elsewhere.
-  assert.equal(codeChangedFor('external-rest-api', ['external-rest-api/scripts/run.mjs'], false), true)
+  assert.equal(codeChangedFor('external-rest-api', ['external-rest-api/scripts/run.mjs'], []), true)
   // Dev-only root file names count lower down.
-  assert.equal(codeChangedFor('control-api', ['control-api/src/Makefile'], false), true)
+  assert.equal(codeChangedFor('control-api', ['control-api/src/Makefile'], []), true)
 })
 
 test('codeChangedFor counts a src change', () => {
-  assert.equal(codeChangedFor('control-api', ['control-api/src/config.ts'], false), true)
+  assert.equal(codeChangedFor('control-api', ['control-api/src/config.ts'], []), true)
   assert.equal(
-    codeChangedFor('external-rest-api', ['docs/x.txt', 'external-rest-api/src/app.ts'], false),
+    codeChangedFor('external-rest-api', ['docs/x.txt', 'external-rest-api/src/app.ts'], []),
     true
   )
-  assert.equal(codeChangedFor('control-api', ['external-rest-api/src/app.ts'], false), false)
+  assert.equal(codeChangedFor('control-api', ['external-rest-api/src/app.ts'], []), false)
 })
 
 test('codeChangedFor counts a file only for its innermost counter root', () => {
@@ -66,32 +66,62 @@ test('codeChangedFor counts a file only for its innermost counter root', () => {
     'tests/e2e/helpers.ts': 'tests/e2e',
   }
   for (const [file, root] of Object.entries(innermost)) {
-    const counted = counterRoots().filter(candidate => codeChangedFor(candidate, [file], false))
+    const counted = counterRoots().filter(candidate => codeChangedFor(candidate, [file], []))
     assert.deepEqual(counted, [root], file)
   }
-  // The jwt-key-policy rule is unchanged for a root that holds another.
-  assert.equal(codeChangedFor('mcp-servers', ['packages/jwt-key-policy/index.cjs'], true), true)
-})
-
-test('codeChangedFor counts packages/jwt-key-policy only for consumers', () => {
-  const files = ['packages/jwt-key-policy/src/index.ts']
-  assert.equal(codeChangedFor('control-api', files, true), true)
-  assert.equal(codeChangedFor('control-api', files, false), false)
-})
-
-test('dependsOnJwtPolicy reads a file: dependency', () => {
-  const withDependency = {
-    dependencies: { '@clerum/jwt-key-policy': 'file:../packages/jwt-key-policy' },
-  }
-  assert.equal(dependsOnJwtPolicy(withDependency, 'control-api'), true)
-  assert.equal(dependsOnJwtPolicy({ dependencies: { zod: '^3.0.0' } }, 'control-api'), false)
-  assert.equal(dependsOnJwtPolicy({}, 'control-api'), false)
+  // The shared-package rule is unchanged for a root that holds another.
   assert.equal(
-    dependsOnJwtPolicy(
+    codeChangedFor(
+      'mcp-servers',
+      ['packages/jwt-key-policy/index.cjs'],
+      ['packages/jwt-key-policy/']
+    ),
+    true
+  )
+})
+
+test('codeChangedFor counts a shared runtime package only for the roots that declare it', () => {
+  for (const shared of ['packages/jwt-key-policy/', 'packages/desktop-app-links/']) {
+    const files = [`${shared}src/index.ts`]
+    assert.equal(codeChangedFor('external-rest-api', files, [shared]), true, shared)
+    assert.equal(codeChangedFor('external-rest-api', files, []), false, shared)
+  }
+  assert.equal(
+    codeChangedFor(
+      'profile-ui',
+      ['packages/desktop-app-links/index.cjs'],
+      ['packages/jwt-key-policy/']
+    ),
+    false
+  )
+})
+
+test('sharedRuntimePackagesOf reads file: dependencies', () => {
+  const both = {
+    dependencies: {
+      '@clerum/desktop-app-links': 'file:../packages/desktop-app-links',
+      '@clerum/jwt-key-policy': 'file:../packages/jwt-key-policy',
+    },
+  }
+  assert.deepEqual(sharedRuntimePackagesOf(both, 'external-rest-api'), [
+    'packages/desktop-app-links/',
+    'packages/jwt-key-policy/',
+  ])
+  assert.deepEqual(
+    sharedRuntimePackagesOf(
+      { dependencies: { '@clerum/desktop-app-links': 'file:../../packages/desktop-app-links' } },
+      'mcp-servers/web-search'
+    ),
+    ['packages/desktop-app-links/']
+  )
+  assert.deepEqual(sharedRuntimePackagesOf({ dependencies: { zod: '^3.0.0' } }, 'control-api'), [])
+  assert.deepEqual(sharedRuntimePackagesOf({}, 'control-api'), [])
+  assert.deepEqual(
+    sharedRuntimePackagesOf(
       { dependencies: { other: 'file:../packages/workflow-sdk' } },
       'control-api'
     ),
-    false
+    []
   )
 })
 
