@@ -692,7 +692,9 @@ const SLACK_VERIFY_COMMAND_RE = new RegExp(
 
 /**
  * A Slack message (a payload with message identity, see `slackEventReadsBotUserId`)
- * that is not a `verify <code>` command. Null for every other payload.
+ * to hand to the agent. Null for every other payload and for a `verify <code>`
+ * command, bare or behind a leading mention of any bot: behind the target's own
+ * mention it is enrolment, behind another bot's it is not ours.
  */
 export function normalizeSlackEventMessage(
   payload: unknown,
