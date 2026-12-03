@@ -237,6 +237,22 @@ async function settleUntil(ready: () => boolean, maxTurns = 200) {
   }
   expect(ready()).toBe(true)
 }
+
+/**
+ * Opens Move on `target` and returns its dialog once the dialog's effects have
+ * run. The dialog's DOM commits before its passive effects. Those effects
+ * register its Escape listener and set the mounted flag that a Move click
+ * checks after its first await; until they run, the click returns without a
+ * move and the Escape is not heard. findByRole can resolve in that gap, since
+ * React yields to paint after the commit and Testing Library's own timer can
+ * fire first. The dialog renders inside an act() turn here, and act() runs its
+ * effects before the turn returns.
+ */
+async function openMove(h: Harness, target: GfsHostActionTarget) {
+  h.open(target, 'move')
+  await settleUntil(() => screen.queryByRole('dialog', { name: /move/i }) !== null)
+  return screen.getByRole('dialog', { name: /move/i })
+}
 const toastMessages = (h: Harness) => h.toasts.map(toast => toast.message)
 
 /** Opens Rename on `target` and waits for its dialog. */
@@ -788,8 +804,10 @@ describe('GfsActionHost — move', () => {
     const landed = deferred<Awaited<ReturnType<typeof moveResourceReceipt>>>()
     h.bridge.moveResource.mockImplementation(() => landed.promise)
 
-    h.open(target, 'move')
-    const moveDialog = await screen.findByRole('dialog', { name: /move/i })
+    // CI run 46942442387 (job 143680566020) failed here after 4,021ms with
+    // moveResource never called and the idle dialog showing an enabled Move:
+    // the click landed before the dialog's effects ran (see openMove).
+    const moveDialog = await openMove(h, target)
     fireEvent.click(within(moveDialog).getByRole('button', { name: 'Move here (Archive)' }))
     await waitFor(() => expect(h.bridge.moveResource).toHaveBeenCalledTimes(1))
     expect(h.host().hostMovingResourceId).toBe('file-t')
