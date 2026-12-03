@@ -1,6 +1,9 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createHmac, randomUUID } from 'node:crypto'
+import { once } from 'node:events'
 import { readFileSync } from 'node:fs'
+import { createServer } from 'node:http'
+import type { AddressInfo } from 'node:net'
 import request from 'supertest'
 import { createApp } from '../../../src/app.js'
 import { config } from '../../../src/config.js'
@@ -130,6 +133,58 @@ function authTestRequests(): Array<{ path: string; token: string }> {
   return fake.requests.filter(entry => entry.path.endsWith('/auth.test'))
 }
 
+/**
+ * Points the Slack API root at a listener that answers every request with a
+ * 200 and the given raw body, for bodies the JSON fake cannot produce. The
+ * listener's URL is built from the port it was given; the root is restored
+ * afterwards.
+ */
+async function withRawSlackAnswer(
+  contentType: string,
+  body: string,
+  run: (requestPaths: string[]) => Promise<void>
+): Promise<void> {
+  const requestPaths: string[] = []
+  const server = createServer((req, res) => {
+    requestPaths.push(req.url ?? '')
+    req.resume()
+    res.writeHead(200, { 'content-type': contentType }).end(body)
+  })
+  server.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  const { port } = server.address() as AddressInfo
+  const previous = config.workflowApprovalSlackApiRoot
+  config.workflowApprovalSlackApiRoot = `http://127.0.0.1:${port}/api`
+  try {
+    await run(requestPaths)
+  } finally {
+    config.workflowApprovalSlackApiRoot = previous
+    server.closeAllConnections()
+    await new Promise<void>(resolve => server.close(() => resolve()))
+  }
+}
+
+/**
+ * Points the Slack API root at a port that was just listened on and closed,
+ * so a request to it fails before Slack answers. The URL is built from the
+ * port the closed listener was given; the root is restored afterwards.
+ */
+async function withClosedSlackPort(run: (root: string) => Promise<void>): Promise<void> {
+  const closed = createServer()
+  closed.listen(0, '127.0.0.1')
+  await once(closed, 'listening')
+  const { port } = closed.address() as AddressInfo
+  await new Promise<void>(resolve => closed.close(() => resolve()))
+  const root = `http://127.0.0.1:${port}/api`
+  const previous = config.workflowApprovalSlackApiRoot
+  config.workflowApprovalSlackApiRoot = root
+  try {
+    await run(root)
+  } finally {
+    config.workflowApprovalSlackApiRoot = previous
+  }
+}
+
 describe('verify-signature reads the target bot identity with auth.test when required', () => {
   let gateway: MockGateway
   let app: ReturnType<typeof createApp>
@@ -224,6 +279,59 @@ describe('verify-signature reads the target bot identity with auth.test when req
     expect(res.body).toEqual({ error: 'slack_auth_test_failed', providerError: 'timeout' })
     expect(authTestRequests()).toHaveLength(1)
     expect(Date.now() - started).toBeGreaterThanOrEqual(2900)
+  })
+
+  it('auth.test that sends a 200 and then never ends the body answers 502 with providerError timeout', async () => {
+    const targetId = await seedSlackTarget(gateway)
+    fake.answer(BOT_TOKEN, { kind: 'hangBody', status: 200 })
+
+    const started = Date.now()
+    const res = await verifySignature(app, targetId)
+
+    // A timeout while the body is read stays a timeout: it is not a body
+    // that failed to parse.
+    expect(res.status).toBe(502)
+    expect(res.body).toEqual({ error: 'slack_auth_test_failed', providerError: 'timeout' })
+    expect(authTestRequests()).toHaveLength(1)
+    expect(Date.now() - started).toBeGreaterThanOrEqual(2900)
+  })
+
+  it.each([
+    ['an HTML page', 'text/html', '<html><body>Bad gateway</body></html>'],
+    ['JSON null', 'application/json', 'null'],
+  ])(
+    'a non-JSON 2xx auth.test body (%s) answers 502 slack_auth_test_failed with http_200',
+    async (_label, contentType, body) => {
+      const targetId = await seedSlackTarget(gateway)
+
+      await withRawSlackAnswer(contentType, body, async requestPaths => {
+        const res = await verifySignature(app, targetId)
+
+        expect(res.status).toBe(502)
+        expect(res.body).toEqual({ error: 'slack_auth_test_failed', providerError: 'http_200' })
+        // Witness: the answer came from Slack's auth.test, called once.
+        expect(requestPaths).toEqual(['/api/auth.test'])
+      })
+    }
+  )
+
+  it('a network failure before Slack answers auth.test answers 500', async () => {
+    const targetId = await seedSlackTarget(gateway)
+    const fetchSpy = vi.spyOn(globalThis, 'fetch')
+    try {
+      await withClosedSlackPort(async root => {
+        const res = await verifySignature(app, targetId)
+
+        // A connection that never reached Slack is not a Slack verdict on
+        // the token: it is thrown and answered by the error handler.
+        expect(res.status).toBe(500)
+        // Witness: the one request went to auth.test on the closed port.
+        expect(fetchSpy).toHaveBeenCalledTimes(1)
+        expect(fetchSpy.mock.calls[0]![0]).toBe(`${root}/auth.test`)
+      })
+    } finally {
+      fetchSpy.mockRestore()
+    }
   })
 
   it('the success body carries botUserId and keeps every base field', async () => {

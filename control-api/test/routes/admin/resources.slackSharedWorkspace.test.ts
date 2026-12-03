@@ -102,7 +102,7 @@ describe('admin CommunicationChannel saves and the shared-workspace mention rule
     expect(fake.requests).toHaveLength(0)
 
     // The startup report on the same cluster names the violation the saves let through.
-    fake.identity(savedToken, T1)
+    fake.identity(savedToken, T1, 'U0SAVEDBOT')
     const error = vi.spyOn(slackSharedWorkspaceLogger, 'error')
     const info = vi.spyOn(slackSharedWorkspaceLogger, 'info')
 
