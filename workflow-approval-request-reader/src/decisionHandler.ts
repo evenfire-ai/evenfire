@@ -1,3 +1,8 @@
+import {
+  SLACK_ANY_MENTION_SOURCE,
+  ownMentionLengthAt,
+  withoutLeadingOwnMention,
+} from './slackMention.js'
 import { isToolApprovalActionValue } from './toolApprovalAction.js'
 
 export type ApprovalDecision = 'approve' | 'deny'
@@ -410,10 +415,12 @@ function slackToolApprovalActionIdentity(payload: unknown): ReaderMessageCommand
   }
 }
 
-/** Removes a leading mention of the target's own bot; any other leading mention stays. */
+/**
+ * Removes a leading mention of the target's own bot (`<@ID>` or `<@ID|label>`); any
+ * other leading mention stays.
+ */
 function stripLeadingSlackMention(text: string, botUserId: string): string {
-  const ownMention = `<@${botUserId}>`
-  return text.startsWith(ownMention) ? text.slice(ownMention.length).trim() : text.trim()
+  return withoutLeadingOwnMention(text, botUserId).trim()
 }
 
 function slackMessageContent(
@@ -592,11 +599,11 @@ export function normalizeSlackEventEnrollment(
 ): ReaderEnrollmentCommand | null {
   const message = slackMessageIdentity(payload)
   if (!message) return null
-  // A verify command may start with the target's own mention, never another one's.
-  const ownMention = `<@${options.botUserId}>`
-  const command = message.text.startsWith(ownMention)
-    ? message.text.slice(ownMention.length).trimStart()
-    : message.text
+  // A verify command may start with the target's own mention (`<@ID>` or
+  // `<@ID|label>`), never another one's.
+  const ownMentionLength = ownMentionLengthAt(message.text, 0, options.botUserId)
+  const command =
+    ownMentionLength > 0 ? message.text.slice(ownMentionLength).trimStart() : message.text
   const match = command.match(/^\/?verify\s+(\d{6})$/i)
   if (!match) return null
   return {
@@ -677,6 +684,12 @@ export function normalizeSlackActionMessage(payload: unknown): ReaderMessageComm
   return slackDownloadActionIdentity(payload)
 }
 
+/** A `verify <code>` command, bare or behind a leading mention of any user, labelled or not. */
+const SLACK_VERIFY_COMMAND_RE = new RegExp(
+  `^(?:${SLACK_ANY_MENTION_SOURCE}\\s*)?\\/?verify\\s+\\d{6}$`,
+  'i'
+)
+
 /**
  * A Slack message (a payload with message identity, see `slackEventReadsBotUserId`)
  * that is not a `verify <code>` command. Null for every other payload.
@@ -687,7 +700,7 @@ export function normalizeSlackEventMessage(
 ): ReaderMessageCommand | null {
   const message = slackMessageIdentity(payload)
   if (!message) return null
-  if (/^(?:<@[A-Z0-9]+>\s*)?\/?verify\s+\d{6}$/i.test(message.text)) return null
+  if (SLACK_VERIFY_COMMAND_RE.test(message.text)) return null
   const content = slackMessageContent(payload, message.text, options)
   if (!content) return null
   return {
