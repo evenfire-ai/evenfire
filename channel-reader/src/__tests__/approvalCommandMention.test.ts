@@ -1,7 +1,8 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
-import type { SlackMessageHandoff } from '../handoffServer'
+import { buildTelegramOperationalMessage } from '../channels/telegramOperationalMessage'
+import type { SlackMessageHandoff, TeamsMessageHandoff } from '../handoffServer'
 import { ChannelReader, type ChannelReaderOptions } from '../main'
 import { type MessageResponse, RPCClient } from '../rpcClient'
 import type { ChannelAdapter, Message, ProviderTargetIdentity } from '../types'
@@ -463,51 +464,97 @@ describe('Slack text approval commands in a 1:1 DM need no mention', () => {
   })
 })
 
-describe('Teams and Telegram text approval commands', () => {
-  it('Teams and Telegram bare commands are unchanged', async () => {
+/**
+ * A Telegram private-chat message built by the adapter's producer from a Bot
+ * API update, as `telegram.ts` does. A leading command word carries the
+ * `bot_command` entity Telegram sends with it.
+ */
+function telegramPrivateChatMessage(messageId: number, text: string): Message {
+  const chat = { id: 123456, type: 'private', first_name: 'Fixture' }
+  const from = { id: 123456, is_bot: false, first_name: 'Fixture', username: 'fixture_user' }
+  const command = /^\/[a-z]+/i.exec(text)
+  const rawMessage = {
+    message_id: messageId,
+    date: 1764496800,
+    chat,
+    from,
+    text,
+    ...(command
+      ? { entities: [{ type: 'bot_command', offset: 0, length: command[0].length }] }
+      : {}),
+  }
+  const message = buildTelegramOperationalMessage({
+    text,
+    chatId: String(chat.id),
+    chatType: 'private',
+    senderId: String(from.id),
+    senderUsername: from.username,
+    senderIsBot: false,
+    hasSenderChat: false,
+    messageId,
+    date: rawMessage.date,
+    rawMessage,
+    allowedSenders: null,
+    expectedChatType: 'private',
+    requireMention: false,
+    botId: 1001,
+    botUsernameLower: 'bot_a',
+    providerTarget: {
+      hostRef: 'test-host',
+      communicationChannelNamespace: 'channels',
+      communicationChannelName: 'telegram-a',
+    },
+  })
+  if (message === null) throw new Error(`the producer dropped "${text}"`)
+  return message
+}
+
+/**
+ * The body the approval reader hands off for a Teams personal chat, in the
+ * shape of handoffTeamsMessageToChannelReader as pendingApprovalScope.test.ts
+ * builds it, delivered through ChannelReader.handleTeamsHandoff.
+ */
+function teamsPersonalChatHandoff(activityId: string, content: string): TeamsMessageHandoff {
+  return {
+    kind: 'teams.message',
+    content,
+    providerUserId: 'teams-user-1',
+    providerWorkspaceId: 'tenant-1',
+    providerChannelId: 'a:teams-personal-chat',
+    providerConversationId: 'a:teams-personal-chat',
+    // The producer falls back to the activity's own id when it replies to nothing.
+    providerReplyToMessageId: activityId,
+    providerChannelType: 'personal',
+    providerEventId: `teams:tenant-1:a:teams-personal-chat:${activityId}`,
+    providerMessageId: activityId,
+    serviceUrl: 'https://smba.trafficmanager.net/amer/',
+    providerTarget: {
+      hostRef: 'test-host',
+      communicationChannelNamespace: 'channels',
+      communicationChannelName: 'teams-a',
+    },
+  }
+}
+
+describe('Teams and Telegram text approval commands outside the group gate', () => {
+  it('a Teams command and a Telegram private-chat command decide without a mention', async () => {
     const cases: Array<{
       channelType: 'telegram' | 'teams'
-      message: (id: string, content: string) => Message
+      deliver: (reader: ChannelReader, id: number, content: string) => Promise<unknown>
     }> = [
       {
         channelType: 'telegram',
-        message: (id, content) => ({
-          channelType: 'telegram',
-          channelId: '424242',
-          sender: '123456',
-          content,
-          timestamp: new Date('2026-11-30T10:00:00.000Z'),
-          messageId: id,
-          providerIdentity: {
-            medium: 'telegram',
-            providerUserId: '123456',
-            providerChannelId: '424242',
-            providerEventId: `telegram:424242:${id}`,
-          },
-        }),
+        deliver: (reader, id, content) =>
+          reader.handleMessages([telegramPrivateChatMessage(id, content)]),
       },
       {
         channelType: 'teams',
-        message: (id, content) => ({
-          channelType: 'teams',
-          channelId: 'a:teams-personal-chat',
-          sender: 'teams-user-1',
-          content,
-          timestamp: new Date('2026-11-30T10:00:00.000Z'),
-          messageId: id,
-          providerIdentity: {
-            medium: 'teams',
-            providerUserId: 'teams-user-1',
-            providerWorkspaceId: 'tenant-fixture',
-            providerChannelId: 'a:teams-personal-chat',
-            providerChannelType: 'personal',
-            providerEventId: `teams:tenant-fixture:a:teams-personal-chat:${id}`,
-          },
-        }),
+        deliver: (reader, id, content) =>
+          reader.handleTeamsHandoff(teamsPersonalChatHandoff(`activity-${id}`, content)),
       },
     ]
     let casesRun = 0
-    for (const { channelType, message } of cases) {
+    for (const { channelType, deliver } of cases) {
       const rpc = rpcClient()
       const { adapter, sent } = fakeAdapter(channelType)
       const reader = new ChannelReader({
@@ -516,9 +563,9 @@ describe('Teams and Telegram text approval commands', () => {
         adapters: new Map([[channelType, adapter]]),
       })
       vi.mocked(rpc.sendMessage).mockResolvedValueOnce(waitingApproval)
-      await reader.handleMessages([message('prime', 'run the tool')])
+      await deliver(reader, 101, 'run the tool')
 
-      await reader.handleMessages([message('bare', '/approve')])
+      await deliver(reader, 102, '/approve')
 
       expect(rpc.authorizeProviderMessage).toHaveBeenCalledTimes(2)
       expect(rpc.sendApproval).toHaveBeenCalledOnce()

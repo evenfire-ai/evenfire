@@ -36,7 +36,7 @@ Telegram personal approval accounts are verified separately from Profile UI.
 | `spec.telegram[].handle`                 | string                              | no       | Telegram username/handle captured at setup (no secrets).                                                                                                                                                                                                                                     |
 | `spec.telegram[].confirmedByUserId`      | string                              | no       | Clerum user ID that confirmed this conversation. Required for workflow approval authorization (see the upgrade note below).                                                                                                                                                                  |
 | `spec.telegram[].confirmedAt`            | string (date-time)                  | no       | Time this conversation was confirmed.                                                                                                                                                                                                                                                        |
-| `spec.telegram[].replyOnlyWhenMentioned` | boolean                             | no       | If `true`, in groups and supergroups the bot only processes messages that @mention the bot, use a `text_mention` entity for the bot, or reply to the bot. Private chats are unaffected. `/approve` and `/deny` commands are always accepted from verified users after backend authorization. |
+| `spec.telegram[].replyOnlyWhenMentioned` | boolean                             | no       | If `true`, in groups and supergroups the bot only processes messages that @mention the bot, use a `text_mention` entity for the bot, or reply to the bot. Private chats are unaffected. Typed approval commands (`/approve`, `/approve always`, `/deny`) are not filtered by this flag. In groups and supergroups they decide only when they address this bot, whatever this flag says: `/approve@<bot username>`, a leading `@<bot username>`, or a reply to one of the bot's messages. A command that addresses no bot gets a notice and decides nothing; one addressed to another bot is ignored. Private chats need no addressing. |
 
 #### Telegram global settings
 
@@ -44,7 +44,7 @@ Telegram personal approval accounts are verified separately from Profile UI.
 | ---------------------------------------------- | ------- | -------- | --------------------------------------------------------------------------------------------------------------------------------- |
 | `spec.telegramSettings`                        | object  | no       | Global Telegram bot behavior for conversations confirmed later.                                                                    |
 | `spec.telegramSettings.botHandle`              | string  | no       | Public Telegram bot handle (pattern `^@?[A-Za-z0-9_]{5,32}$`) shown to users during setup. Not a secret — the token stays in the credentials Secret. |
-| `spec.telegramSettings.replyOnlyWhenMentioned` | boolean | no       | If `true`, group and supergroup messages must mention or reply to the bot.                                                         |
+| `spec.telegramSettings.replyOnlyWhenMentioned` | boolean | no       | If `true`, group and supergroup messages must mention or reply to the bot. Typed approval commands follow the rule described for `spec.telegram[].replyOnlyWhenMentioned`. |
 
 ### Email
 

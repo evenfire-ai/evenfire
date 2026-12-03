@@ -490,7 +490,7 @@ describe('TelegramAdapter — fetchMessages()', () => {
     expect(messages).toHaveLength(1)
   })
 
-  it('with replyOnlyWhenMentioned, /approve bypasses mention requirement', async () => {
+  it('with replyOnlyWhenMentioned, a bare /approve in a group is kept and marked as not addressed', async () => {
     const adapter = new TelegramAdapter()
     await adapter.connect({ telegramBotToken: TEST_TOKEN })
 
@@ -516,6 +516,8 @@ describe('TelegramAdapter — fetchMessages()', () => {
       telegramOptions('group', { replyOnlyWhenMentioned: true })
     )
     expect(messages).toHaveLength(1)
+    expect(messages[0]!.content).toBe('/approve')
+    expect(messages[0]!.mentionedTargetBot).toBe(false)
   })
 
   it('with replyOnlyWhenMentioned, drops group messages when bot id is not available', async () => {
