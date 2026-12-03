@@ -204,6 +204,25 @@ test('general CI lanes verify both matrix ownership and config collection', t =>
   assert.ok(negative.violations.includes(`unverified general-ci:control-api consumer for ${suite}`))
 })
 
+test('subscription discovery accepts a sharded general-ci consumer', t => {
+  const fixture = makeFixture(t)
+  const suite = 'control-api/test/subscriptionGrantIdentity.test.ts'
+  createFile(fixture.root, suite)
+  createFile(fixture.root, '.github/workflows/ci-public.yml', `jobs:
+  control-api-shards:
+    name: Test shard (control-api \${{ matrix.shard }}/\${{ strategy.job-total }})
+    steps:
+      - run: npm test -- --shard="$SHARD"
+`)
+  createFile(fixture.root, 'control-api/vitest.config.ts', "export default { include: ['test/**/*.test.ts'] }\n")
+
+  const result = auditSubscriptionDiscovery('codex', fixture.root, fixture.registered)
+  assert.deepEqual(result.violations, [])
+  const entry = result.candidates.find(candidate => candidate.file === suite)
+  assert.equal(entry?.lane, 'general-ci:control-api')
+  assert.match(String(entry?.consumer), /#control-api-shards/)
+})
+
 test('Playwright runtime lanes require the registered config to collect the exact spec', t => {
   const fixture = makeFixture(t)
   const spec = 'tests/e2e/playwright/control-ui/codex-subscription-admission.spec.ts'
@@ -411,7 +430,7 @@ ${step}
         run: npm test
 `
   createFile(fixture.root, workflow, workflowWith(`      - name: Test calibration
-        if: matrix.service == 'desktop-app'
+        if: matrix.shard == 1
         run: |
           node scripts/tests/run-node-test-files.mjs \\
             scripts/tests/other.test.mjs \\
