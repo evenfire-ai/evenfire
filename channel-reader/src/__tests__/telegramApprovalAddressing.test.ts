@@ -426,6 +426,53 @@ describe('Telegram group approval commands must address the receiving bot', () =
     expect(notices(h.replies)).toEqual([])
   })
 
+  it('a private-chat command addressed to another bot is chat', async () => {
+    let casesRun = 0
+    for (const replyOnlyWhenMentioned of RM_VALUES) {
+      for (const text of ['/approve@bot_b', '/approve@bot_b always', '/deny@bot_b']) {
+        const label = `rM ${replyOnlyWhenMentioned} ${text}`
+        const h = harness()
+        await prime(h, BOT_A, 'approval-1', { chat: PRIVATE_CHAT, replyOnlyWhenMentioned })
+        const sendsBefore = vi.mocked(h.rpc.sendMessage).mock.calls.length
+        const repliesBefore = h.replies.length
+
+        // Ids below 100 never collide with prime's ids, which start at 102.
+        const msg = buildThrough(
+          BOT_A,
+          update(91, text, { chat: PRIVATE_CHAT }),
+          replyOnlyWhenMentioned
+        )
+        // Witness: a private chat is not filtered, and the message names this bot.
+        expect(msg, label).not.toBeNull()
+        expect(msg?.mentionedTargetBot, label).toBeUndefined()
+        expect(msg?.providerIdentity?.providerTarget?.providerBotUsername, label).toBe('bot_a')
+
+        await h.reader.handleMessages([msg!])
+
+        expect(h.rpc.authorizeProviderMessage, label).toHaveBeenCalledTimes(2)
+        expect(h.rpc.sendApproval, label).not.toHaveBeenCalled()
+        expect(h.rpc.sendDenial, label).not.toHaveBeenCalled()
+        const sends = vi.mocked(h.rpc.sendMessage).mock.calls
+        expect(sends, label).toHaveLength(sendsBefore + 1)
+        expect(sends.at(-1)?.[0].content, label).toBe(text)
+        expect(h.replies.slice(repliesBefore), label).toEqual([
+          { bot: 'telegram-a', content: 'ok' },
+        ])
+
+        // Control: the pending approval is still live for a command naming this bot.
+        const control = buildThrough(
+          BOT_A,
+          update(92, '/approve@bot_a', { chat: PRIVATE_CHAT }),
+          replyOnlyWhenMentioned
+        )
+        await h.reader.handleMessages([control!])
+        expect(approvals(h), label).toEqual([['approval-1', false]])
+        casesRun += 1
+      }
+    }
+    expect(casesRun).toBe(6)
+  })
+
   it('a group command without a bot id is dropped', async () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
     const botWithoutId: TelegramBot = { ...BOT_A, botId: null }

@@ -353,6 +353,35 @@ describe('Slack text approval commands need a mention of the receiving bot', () 
     await reader.handleSlackHandoff(slackHandoff('bare-after-chat', '/deny', false))
     expect(notices(sent)).toHaveLength(1)
   })
+
+  it("a mentioned channel command with another bot's suffix is chat", async () => {
+    // The approval reader delivers this with mentionedTargetBot=true only when
+    // the channel has replyOnlyWhenMentioned=true: it strips the leading
+    // mention of this bot from a message or app_mention event
+    // (workflow-approval-request-reader/src/server.ts:395-415, 975-983, 993).
+    const commands = ['\\approve@other_bot', '\\approve@other_bot always', '\\deny@other_bot']
+    let casesRun = 0
+    for (const [index, content] of commands.entries()) {
+      const { reader, rpc, sent } = slackReader()
+      await primePendingToolApproval(reader, rpc, `ch-other-prime-${index}`)
+
+      await reader.handleSlackHandoff(slackHandoff(`ch-other-${index}`, content, true))
+
+      expect(rpc.authorizeProviderMessage, content).toHaveBeenCalledTimes(2)
+      expect(rpc.sendMessage, content).toHaveBeenCalledTimes(2)
+      expect(vi.mocked(rpc.sendMessage).mock.calls[1]![0].content, content).toBe(content)
+      expect(rpc.sendApproval, content).not.toHaveBeenCalled()
+      expect(rpc.sendDenial, content).not.toHaveBeenCalled()
+      expect(notices(sent), content).toEqual([])
+
+      // Control: the pending approval is still live for a command without a suffix.
+      await reader.handleSlackHandoff(slackHandoff(`ch-other-ctl-${index}`, '\\approve', true))
+      expect(rpc.sendApproval, content).toHaveBeenCalledOnce()
+      casesRun += 1
+    }
+    expect(casesRun).toBe(commands.length)
+    expect(casesRun).toBeGreaterThan(0)
+  })
 })
 
 describe('Slack text approval commands in a 1:1 DM need no mention', () => {
@@ -461,6 +490,33 @@ describe('Slack text approval commands in a 1:1 DM need no mention', () => {
     expect(notices(sent)).toEqual([])
     expect(rpc.sendApproval).toHaveBeenCalledOnce()
     expect(rpc.sendDenial).not.toHaveBeenCalled()
+  })
+
+  it("a DM command with another bot's suffix is chat", async () => {
+    const commands = ['\\approve@other_bot', '\\approve@other_bot always', '\\deny@other_bot']
+    let casesRun = 0
+    for (const [index, content] of commands.entries()) {
+      const { reader, rpc, sent } = slackReader()
+      await primePendingToolApproval(reader, rpc, `dm-other-prime-${index}`, DM_CHANNEL)
+
+      await reader.handleSlackHandoff(slackHandoff(`dm-other-${index}`, content, false, DM_CHANNEL))
+
+      expect(rpc.authorizeProviderMessage, content).toHaveBeenCalledTimes(2)
+      expect(rpc.sendMessage, content).toHaveBeenCalledTimes(2)
+      expect(vi.mocked(rpc.sendMessage).mock.calls[1]![0].content, content).toBe(content)
+      expect(rpc.sendApproval, content).not.toHaveBeenCalled()
+      expect(rpc.sendDenial, content).not.toHaveBeenCalled()
+      expect(notices(sent), content).toEqual([])
+
+      // Control: the pending approval is still live for a command without a suffix.
+      await reader.handleSlackHandoff(
+        slackHandoff(`dm-other-ctl-${index}`, '\\approve', false, DM_CHANNEL)
+      )
+      expect(rpc.sendApproval, content).toHaveBeenCalledOnce()
+      casesRun += 1
+    }
+    expect(casesRun).toBe(commands.length)
+    expect(casesRun).toBeGreaterThan(0)
   })
 })
 
@@ -573,6 +629,40 @@ describe('Teams and Telegram text approval commands outside the group gate', () 
       casesRun += 1
     }
     expect(casesRun).toBe(cases.length)
+    expect(casesRun).toBeGreaterThan(0)
+  })
+
+  it("a Teams personal-chat command with another bot's suffix is chat", async () => {
+    const commands = ['/approve@other_bot', '/approve@other_bot always', '/deny@other_bot']
+    let casesRun = 0
+    for (const command of commands) {
+      const rpc = rpcClient()
+      const { adapter, sent } = fakeAdapter('teams')
+      const reader = new ChannelReader({
+        rpcClient: rpc,
+        notificationDeliveryClient: null,
+        adapters: new Map([['teams', adapter]]),
+      })
+      // Distinct activity ids: the dedupe key embeds the provider event id.
+      vi.mocked(rpc.sendMessage).mockResolvedValueOnce(waitingApproval)
+      await reader.handleTeamsHandoff(teamsPersonalChatHandoff('activity-201', 'run the tool'))
+
+      await reader.handleTeamsHandoff(teamsPersonalChatHandoff('activity-202', command))
+
+      expect(rpc.authorizeProviderMessage, command).toHaveBeenCalledTimes(2)
+      expect(rpc.sendMessage, command).toHaveBeenCalledTimes(2)
+      expect(vi.mocked(rpc.sendMessage).mock.calls[1]![0].content, command).toBe(command)
+      expect(rpc.sendApproval, command).not.toHaveBeenCalled()
+      expect(rpc.sendDenial, command).not.toHaveBeenCalled()
+      expect(notices(sent), command).toEqual([])
+
+      // Control: the pending approval is still live for a command without a suffix.
+      await reader.handleTeamsHandoff(teamsPersonalChatHandoff('activity-203', '/approve'))
+      expect(rpc.authorizeProviderMessage, command).toHaveBeenCalledTimes(3)
+      expect(rpc.sendApproval, command).toHaveBeenCalledOnce()
+      casesRun += 1
+    }
+    expect(casesRun).toBe(commands.length)
     expect(casesRun).toBeGreaterThan(0)
   })
 })
