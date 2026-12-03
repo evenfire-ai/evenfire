@@ -63,6 +63,20 @@ async function complete(data: unknown) {
   return request(buildApp()).post('/api/v1/oidc/profile-flow/complete').send(completeBody)
 }
 
+/**
+ * The relay calls control-api's complete route once, with the browser's three fields
+ * unchanged, an abort signal and the default operation deadline (12 s). A count alone would
+ * pass a relay that sent the wrong route or dropped a field (#1630 PR-8).
+ */
+function expectCompleteRelayed() {
+  expect(controlApi).toHaveBeenCalledTimes(1)
+  expect(controlApi).toHaveBeenCalledWith('POST', '/external/oidc/profile-flow/complete', {
+    body: completeBody,
+    signal: expect.any(AbortSignal),
+    extraHeaders: { 'x-oidc-operation-deadline-ms': '12000' },
+  })
+}
+
 describe('External REST OIDC member sign-in', () => {
   it('member_signed_in sets the same cookie as password login, and keeps the token out of the body', async () => {
     // The cookie's Expires is rounded to the second: freeze the clock so the two
@@ -115,7 +129,7 @@ describe('External REST OIDC member sign-in', () => {
       reason,
       token: 'must-not-escape',
     })
-    expect(controlApi).toHaveBeenCalledTimes(1)
+    expectCompleteRelayed()
     expect(response.status).toBe(200)
     expect(response.body).toEqual({
       outcome: 'refused',
@@ -158,7 +172,7 @@ describe('External REST OIDC member sign-in', () => {
     ],
   ])('rejects %s with 503 and no cookie', async (_label, data) => {
     const response = await complete(data)
-    expect(controlApi).toHaveBeenCalledTimes(1)
+    expectCompleteRelayed()
     expect(response.status).toBe(503)
     expect(response.body).toEqual({ error: 'oidc_unavailable', retrySameAttempt: false })
     expect(response.headers['set-cookie']).toBeUndefined()
@@ -169,6 +183,7 @@ describe('External REST OIDC member sign-in', () => {
       outcome: 'identity_proof_verified',
       memberAuthenticationActivated: false,
     })
+    expectCompleteRelayed()
     expect(response.status).toBe(200)
     expect(response.body).toEqual({
       outcome: 'identity_proof_verified',
