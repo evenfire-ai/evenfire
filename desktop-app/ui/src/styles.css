@@ -14463,7 +14463,6 @@ pre {
   position: absolute;
   bottom: calc(100% + var(--space-1));
   left: 0;
-  border-inline-end: 0;
 }
 
 .composer-reference-menu-panel.ant-menu,
@@ -14471,7 +14470,6 @@ pre {
   width: 100%;
   min-width: 0;
   padding: 0;
-  border-inline-end: 0 !important;
   background: var(--bg-elev-2);
   box-shadow: none;
 }
@@ -14498,17 +14496,26 @@ pre {
   font-size: var(--font-size-sm);
 }
 
-.composer-reference-menu-panel .ant-menu-title-content,
-.composer-reference-submenu .ant-menu-title-content {
-  display: flex;
+.composer-reference-menu-panel .ant-menu-title-content {
+  display: inline-flex;
   align-items: center;
   gap: var(--space-2);
-  width: 100%;
-  flex: 1 1 auto;
+  width: calc(100% - 26px);
   min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  vertical-align: middle;
+}
+
+.composer-reference-submenu .ant-menu-item {
+  height: auto;
+  min-height: 32px;
+  line-height: normal;
+  white-space: normal;
+}
+
+.composer-reference-submenu .ant-menu-title-content {
+  display: inline-block;
+  padding-block: var(--space-2);
+  overflow-wrap: anywhere;
 }
 
 .composer-reference-menu-panel .ant-menu-item-icon,
@@ -14524,7 +14531,7 @@ pre {
 .composer-reference-menu-panel .ant-menu-item:focus-visible,
 .composer-reference-menu-panel .ant-menu-submenu-title:focus-visible,
 .composer-reference-submenu .ant-menu-item:focus-visible {
-  background: rgba(var(--edge-rgb), 0.16);
+  background: var(--surface-hover);
   color: var(--text);
 }
 
