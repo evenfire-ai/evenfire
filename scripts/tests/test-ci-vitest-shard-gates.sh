@@ -198,6 +198,18 @@ group("the test matrix") do |errors|
   end
 end
 
+group("the workflow concurrency") do |errors|
+  concurrency = doc["concurrency"]
+  want_group = "${{ github.event_name == 'pull_request' && format('ci-pr-{0}', github.event.pull_request.number) || format('ci-{0}', github.run_id) }}"
+  want_cancel = "${{ github.event_name == 'pull_request' }}"
+  if !concurrency.is_a?(Hash)
+    errors << "no workflow-level concurrency block"
+  else
+    errors << "concurrency group is #{concurrency["group"].inspect}, want #{want_group.inspect}" unless concurrency["group"] == want_group
+    errors << "concurrency cancel-in-progress is #{concurrency["cancel-in-progress"].inspect}, want #{want_cancel.inspect}" unless concurrency["cancel-in-progress"] == want_cancel
+  end
+end
+
 exit($failed ? 1 : 0)
 RUBY
 
@@ -219,10 +231,11 @@ fi
 cat >"$WORK/mutate.rb" <<'RUBY'
 src, dst, job, old, new = ARGV
 text = File.read(src)
-segment = text[/^  #{Regexp.escape(job)}:\n.*?(?=^  \S|\z)/m]
+# job "-" targets the whole file (workflow-level keys).
+segment = job == "-" ? text : text[/^  #{Regexp.escape(job)}:\n.*?(?=^  \S|\z)/m]
 abort("job #{job} not found") unless segment
 abort("old text not found in #{job}: #{old.inspect}") unless segment.include?(old)
-File.write(dst, text.sub(segment, segment.sub(old) { new }))
+File.write(dst, text.sub(segment) { segment.sub(old) { new } })
 RUBY
 
 MUTATIONS_FAILED=0
@@ -270,6 +283,10 @@ mutation 'if on the Test step' 'the Test step has an if:' mcp-host-shards $'    
 mutation 'Test step in another directory' 'Test working-directory is' control-api-shards $'      - name: Test\n        working-directory: control-api\n' $'      - name: Test\n        working-directory: rpc-proxy\n'
 mutation 'file list runs on every shard' 'List test files if is' mcp-host-shards $'      - name: List test files\n        if: matrix.shard == 1\n' $'      - name: List test files\n'
 mutation 'file list upload tolerates a missing file' 'test file list if-no-files-found is' control-api-shards $'          name: vitest-control-api-files\n          path: ${{ runner.temp }}/files.json\n          if-no-files-found: error\n' $'          name: vitest-control-api-files\n          path: ${{ runner.temp }}/files.json\n          if-no-files-found: ignore\n'
+mutation 'concurrency never cancels' 'concurrency cancel-in-progress is' - $'cancel-in-progress: ${{ github.event_name == \'pull_request\' }}' 'cancel-in-progress: false'
+mutation 'concurrency cancels everything' 'concurrency cancel-in-progress is' - $'cancel-in-progress: ${{ github.event_name == \'pull_request\' }}' 'cancel-in-progress: true'
+mutation 'concurrency block removed' 'no workflow-level concurrency block' - $'concurrency:\n  group: ${{ github.event_name == \'pull_request\' && format(\'ci-pr-{0}\', github.event.pull_request.number) || format(\'ci-{0}\', github.run_id) }}\n  cancel-in-progress: ${{ github.event_name == \'pull_request\' }}\n' ''
+mutation 'pushes to main share a group' 'concurrency group is' - $'|| format(\'ci-{0}\', github.run_id) }}' $'|| \'ci-main\' }}'
 
 if [ "$MUTATIONS_FAILED" -ne 0 ]; then
   echo "FAIL - $MUTATIONS_FAILED mutation case(s) did not behave" >&2
