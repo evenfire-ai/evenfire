@@ -435,7 +435,10 @@ it('returns focus to surviving navigation after the actual producer deletes the 
   await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
   expect(clerum.chat.delete).toHaveBeenCalledTimes(1)
   expect(opener.isConnected).toBe(false)
-  expect(document.activeElement).toBe(screen.getByTestId('nav-chat'))
+  // ConfirmDialog returns focus in its effect cleanup, which React runs after
+  // the commit that removes the dialog. Until then focus is on <body>, and the
+  // wait above can end inside that gap (CI run 46339634836, attempt 1).
+  await waitFor(() => expect(document.activeElement).toBe(screen.getByTestId('nav-chat')))
 })
 
 it('returns focus to navigation after deleting the last session when replacement creation fails', async () => {
