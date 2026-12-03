@@ -81,9 +81,13 @@ if (compareVersions(version, current) <= 0) {
 }
 
 // Service counters are raised here, at the release, and never on a branch. This runs before any
-// coordinate is written so a refusal (uncommitted counter files, an edited manifest, no release
-// tag) leaves the tree untouched. The manifest call below picks the bumped counters up from
-// package.json. A failure inside it still reports whatever this wrote, in bumpedPaths.
+// coordinate is written so a refusal (uncommitted counter files, no release tag) leaves the tree
+// untouched. It does not refuse an edited release manifest, as bump-service-counters.mjs's CLI
+// does: the manifest call below takes the releaseId from --release-id, not from the file, and
+// re-running a cut that is not committed yet finds the manifest already rewritten, with the new
+// desktopVersion, which that guard would refuse. That call picks the bumped
+// counters up from package.json. A failure inside it still reports whatever this wrote, in
+// bumpedPaths.
 let bumpedPaths = []
 try {
   const result = bumpServiceCounters({ cwd: ROOT, since: since || latestReleaseTag(ROOT) })
