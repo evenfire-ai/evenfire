@@ -69,6 +69,12 @@ inline **Approve / Deny** buttons (or reply `/approve` / `/deny`); callbacks are
 signature-checked and authorized before a decision is applied. See
 [Configure approvals](configure-approvals.md).
 
+In a group or supergroup, a typed `/approve` or `/deny` decides only when it
+addresses the receiving bot: `/approve@<bot>`, a message that starts with
+`@<bot>`, or a reply to one of the bot's messages. A bare command gets a notice
+asking you to mention the bot instead; a command addressed to another bot is
+ignored. In a private chat a bare command decides.
+
 ## Troubleshooting
 
 | Symptom                        | Check                                                                       |

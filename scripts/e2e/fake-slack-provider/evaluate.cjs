@@ -1,6 +1,7 @@
 'use strict'
 // Verdict of one Slack bot identity lane run, from the replay results printed
-// by `server.cjs replay` and the channel-reader log of the replay window.
+// by `server.cjs replay` and channel-reader's pod log, counting only the lines
+// whose provider event id belongs to this run.
 //
 //   node evaluate.cjs count <results.json> <channel-reader.log>
 //     prints the number of `Provider Event:` lines for this run's ids.
