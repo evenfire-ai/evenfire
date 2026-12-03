@@ -95,4 +95,37 @@ describe('refusal log through the real protocol engine', () => {
       attemptReason: 'issuer-binding',
     })
   })
+
+  it('logs the token endpoint refusal when the token endpoint answers 401', async () => {
+    const fixture = createOidcR5ProtocolFixture({ hostPrefix: 'refusal-log-401', tokenStatus: 401 })
+    registerFixture(fixture)
+    const app = express()
+    app.use(express.json())
+    app.use(
+      createExternalOidcProfileFlowRouter({
+        getProvider: () => fixture.provider,
+        createEngine: () => fixture.engine,
+      })
+    )
+    const { state, browserBinding } = await fixture.begin()
+
+    const response = await request(app)
+      .post('/external/oidc/profile-flow/complete')
+      .set('x-request-id', 'req-401')
+      .send({ state, code: 'r5-fixture-code', browserBinding, issuer: fixture.issuer })
+
+    expect(response.status).toBe(503)
+    expect(response.body).toEqual({ error: 'oidc_provider_incompatible' })
+    expect(fixture.tokenRequests).toHaveLength(1)
+    expect(flowLog.error.mock.calls.map(([fields]) => fields)).toEqual([
+      {
+        event: 'oidc_provider_incompatible',
+        registrationId: fixture.provider.registrationId,
+        requestId: 'req-401',
+        errorClass: 'OidcProviderIncompatibleError',
+        reason: 'unsupported-provider-profile',
+        detail: 'OIDC endpoint rejected the supported protocol request',
+      },
+    ])
+  })
 })

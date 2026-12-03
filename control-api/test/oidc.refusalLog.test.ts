@@ -108,12 +108,14 @@ describe('one log line per refused OIDC sign-in request', () => {
     ])
     expect(oidcAttemptFingerprint(STATE)).toMatch(/^[0-9a-f]{16}$/)
 
-    const unavailable = appFor({
-      beginIdentityProofAttempt: vi.fn().mockRejectedValue(new OidcProviderUnavailableError()),
-    })
-    await request(unavailable)
+    const unavailableBegin = vi.fn().mockRejectedValue(new OidcProviderUnavailableError())
+    const unavailable = appFor({ beginIdentityProofAttempt: unavailableBegin })
+    const unavailableResponse = await request(unavailable)
       .post('/external/oidc/profile-flow/attempts')
       .send({ browserBinding: BINDING })
+    expect(unavailableResponse.status).toBe(503)
+    expect(unavailableResponse.body).toEqual({ error: 'oidc_provider_unavailable' })
+    expect(unavailableBegin).toHaveBeenCalledTimes(1)
     expect(flowLog.error).toHaveBeenCalledTimes(1)
     expect(flowLog.warn).toHaveBeenCalledTimes(1)
     const text = loggedText()
@@ -152,20 +154,25 @@ describe('one log line per refused OIDC sign-in request', () => {
   })
 
   it('a wrong client secret logs the token endpoint refusal', async () => {
-    const message = 'OIDC token endpoint refused the client credentials'
+    // The transport's own error for a non-2xx token endpoint answer.
+    const message = 'OIDC endpoint rejected the supported protocol request'
     const app = appFor({
       completeIdentityProofAttempt: vi
         .fn()
-        .mockRejectedValue(new OidcProviderIncompatibleError(message, 'provider-unavailable')),
+        .mockRejectedValue(new OidcProviderIncompatibleError(message)),
     })
     const response = await complete(app, 'req-3')
     expect(response.status).toBe(503)
+    expect(response.body).toEqual({ error: 'oidc_provider_incompatible' })
     expect(flowLog.error.mock.calls.map(([fields]) => fields)).toEqual([
-      expect.objectContaining({
+      {
         event: 'oidc_provider_incompatible',
-        reason: 'provider-unavailable',
+        registrationId,
+        requestId: 'req-3',
+        errorClass: 'OidcProviderIncompatibleError',
+        reason: 'unsupported-provider-profile',
         detail: message,
-      }),
+      },
     ])
   })
 
