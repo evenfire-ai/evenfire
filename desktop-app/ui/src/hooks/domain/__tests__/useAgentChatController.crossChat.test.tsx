@@ -136,7 +136,6 @@ function installClerumHarness() {
           chats: chatsByAgent.get(agentRef) || [],
           deletedChatIds: [...deletedChatIds],
         })),
-        dismissOnboarding: vi.fn(async () => undefined),
       },
       rpc: {
         listSessions,

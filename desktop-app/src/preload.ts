@@ -775,8 +775,8 @@ const clerum = Object.freeze({
   },
   chat: {
     list: (agentRef: string) => ipcRenderer.invoke('chat:list', { agentRef }),
-    create: (agentRef: string, chatId: string) =>
-      ipcRenderer.invoke('chat:create', { agentRef, chatId }),
+    create: (agentRef: string, chatId: string, options?: import('./types.js').ChatCreateOptions) =>
+      ipcRenderer.invoke('chat:create', { agentRef, chatId, options }),
     rename: (agentRef: string, chatId: string, title: string, bindingGeneration: number) =>
       ipcRenderer.invoke('chat:rename', { agentRef, chatId, title, bindingGeneration }),
     getBindingGeneration: () => ipcRenderer.invoke('chat:bindingGeneration'),
@@ -812,8 +812,6 @@ const clerum = Object.freeze({
       agentRef: string,
       sessions: Array<{ chatId: string; lastActivityAt?: string; title?: string }>
     ) => ipcRenderer.invoke('chat:reconcileSessions', { agentRef, sessions }),
-    dismissOnboarding: (agentRef: string) =>
-      ipcRenderer.invoke('chat:dismissOnboarding', { agentRef }),
     listTombstones: () => ipcRenderer.invoke('chat:listTombstones'),
     listUnackedTombstones: (scope: import('./types.js').ChatAuthorityScope) =>
       ipcRenderer.invoke('chat:listUnackedTombstones', { scope }),

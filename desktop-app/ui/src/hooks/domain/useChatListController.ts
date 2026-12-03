@@ -1143,7 +1143,7 @@ export function useChatListController({
     const chatId = crypto.randomUUID()
     let meta: ChatMetadata
     try {
-      meta = await chatStore.createChat(agentRef, chatId)
+      meta = await chatStore.createChat(agentRef, chatId, { origin: 'local' })
     } catch (error) {
       // The failed New chat invalidated whichever selection was in flight. Restore
       // its visible conversation only while this create still owns the same scope

@@ -2801,12 +2801,6 @@ describe('onboarding', () => {
     const index = await store.getIndex('agent-1')
     expect(index.onboardingDismissed).toBe(false)
   })
-
-  it('persists onboardingDismissed', async () => {
-    await store.setOnboardingDismissed('agent-1', true)
-    const index = await store.getIndex('agent-1')
-    expect(index.onboardingDismissed).toBe(true)
-  })
 })
 
 // ── corrupt/missing files ────────────────────────────────────────────────────

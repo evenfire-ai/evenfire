@@ -3788,7 +3788,7 @@ export function useAgentChatController({
         const wasSendChatVisible = sendChatIsVisible()
         try {
           const chatId = crypto.randomUUID()
-          const meta = await chatStore.createChat(sendAgent, chatId)
+          const meta = await chatStore.createChat(sendAgent, chatId, { origin: 'local' })
           sendChatId = chatId
           if (!sendStillAuthorized()) {
             releaseSendSetup()

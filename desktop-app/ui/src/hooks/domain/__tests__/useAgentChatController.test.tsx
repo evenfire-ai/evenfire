@@ -594,7 +594,10 @@ describe('useAgentChatController — characterization (D.0)', () => {
         await sendPromise
       })
 
-      expect(clerum.chat.create).toHaveBeenCalled()
+      // Started on this device: the entry is a local draft, not a server session.
+      expect(clerum.chat.create).toHaveBeenCalledWith('agent-x', expect.any(String), {
+        origin: 'local',
+      })
       const createOrder = clerum.chat.create.mock.invocationCallOrder[0]!
       const invokeOrder = clerum.rpc.invokeHostMessage.mock.invocationCallOrder[0]!
       expect(createOrder).toBeLessThan(invokeOrder)
@@ -2151,7 +2154,9 @@ describe('useAgentChatController — characterization (D.0)', () => {
       act(() => {
         createPromise = result.current.handleCreateChat()
       })
-      await waitFor(() => expect(clerum.chat.create).toHaveBeenCalledWith('agent-x', 'uuid-1'))
+      await waitFor(() =>
+        expect(clerum.chat.create).toHaveBeenCalledWith('agent-x', 'uuid-1', { origin: 'local' })
+      )
 
       rerender({
         selectedAgent: 'agent-y',

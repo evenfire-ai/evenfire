@@ -7,6 +7,7 @@ import { assertSafeFilesystemSegment } from './pathSafety.js'
 import { codePointLength } from './sessionCatalogLimits.js'
 import type {
   ChatAuthorityScope,
+  ChatCreateOptions,
   ChatDeleteResult,
   ChatDeleteTombstone,
   ChatFile,
@@ -243,6 +244,10 @@ function parseChatIndex(raw: string): ParsedChatIndex {
     ) {
       throw new Error('Invalid chat index entry')
     }
+    // Readers trust `origin === 'local'` to mean "started on this device"; any
+    // other value (another app version may write one) is removed here. It is
+    // not refused: a throw in this loop would quarantine the whole index.
+    if (metadata.origin !== undefined && metadata.origin !== 'local') delete metadata.origin
   }
   // One malformed tombstone must not condemn the whole catalog (and with it every
   // other tombstone): drop only the malformed entries and report the count.
@@ -1994,15 +1999,11 @@ export class ChatStore {
     })
   }
 
-  async setOnboardingDismissed(agentRef: string, dismissed: boolean): Promise<void> {
-    return this.serializeIndex(agentRef, async () => {
-      const index = await this.getIndex(agentRef)
-      index.onboardingDismissed = dismissed
-      await this.saveIndex(agentRef, index)
-    })
-  }
-
-  async createChat(agentRef: string, chatId: string): Promise<ChatMetadata> {
+  async createChat(
+    agentRef: string,
+    chatId: string,
+    options: ChatCreateOptions = {}
+  ): Promise<ChatMetadata> {
     return this.serializeIndex(agentRef, async () => {
       const index = await this.getIndex(agentRef)
       if (this.isDeletedInScope(index, chatId)) {
@@ -2017,11 +2018,12 @@ export class ChatStore {
       const now = new Date().toISOString()
       const meta: ChatMetadata = {
         id: chatId,
-        title: serverTitle ?? 'New Chat',
+        title: options.title ?? serverTitle ?? 'New Chat',
         createdAt: now,
-        updatedAt: now,
+        updatedAt: options.updatedAt ?? now,
         messageCount: 0,
       }
+      if (options.origin === 'local') meta.origin = 'local'
       index.chats.push(meta)
       await this.saveIndex(agentRef, index)
       return meta

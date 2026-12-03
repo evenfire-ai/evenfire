@@ -93,7 +93,6 @@ function installClerumHarness() {
         getLastActive: vi.fn(async () => null),
         setLastActive: vi.fn(async () => undefined),
         getIndex: vi.fn(async () => ({ chats })),
-        dismissOnboarding: vi.fn(async () => undefined),
       },
       rpc: {
         getHostModels: vi.fn(async () => ({

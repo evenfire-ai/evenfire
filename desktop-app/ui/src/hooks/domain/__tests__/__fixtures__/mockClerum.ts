@@ -3,6 +3,7 @@ import { mkdtempSync } from 'node:fs'
 import { join } from 'node:path'
 import { ChatStore } from '../../../../../../src/chatStore'
 import type {
+  ChatCreateOptions,
   ChatDeleteFence,
   ChatIndex,
   ChatMessage,
@@ -56,7 +57,6 @@ interface ChatMock {
   setLastActive: Fn
   getIndex: Fn
   reconcileServerSessions: Fn
-  dismissOnboarding: Fn
 }
 
 interface RpcMock {
@@ -119,7 +119,9 @@ export function installMockClerum(): MockClerum {
 
   const chat = {
     list: vi.fn(async () => []),
-    create: vi.fn((agentRef: string, chatId: string) => store.createChat(agentRef, chatId)),
+    create: vi.fn((agentRef: string, chatId: string, options?: ChatCreateOptions) =>
+      store.createChat(agentRef, chatId, options)
+    ),
     rename: vi.fn(async () => undefined),
     getBindingGeneration: vi.fn(async () => 1),
     captureDeleteFence: vi.fn(async (authorityScope: unknown) => ({
@@ -158,7 +160,6 @@ export function installMockClerum(): MockClerum {
       chats: [],
     })),
     reconcileServerSessions: vi.fn(async () => 0),
-    dismissOnboarding: vi.fn(async () => undefined),
   }
 
   const rpc = {

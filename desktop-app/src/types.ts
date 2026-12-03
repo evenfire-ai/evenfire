@@ -1067,6 +1067,20 @@ export interface ChatMetadata {
   unreadTerminal?: boolean
   /** ISO 8601 timestamp of the last terminal that set unreadTerminal. */
   lastTerminalAt?: string
+  /**
+   * The chat was started on this device (New chat or the first send), not
+   * opened from a server session. Entries written before this field existed
+   * do not have it.
+   */
+  origin?: 'local'
+}
+
+/** Fields a new index entry starts with; ignored when the entry already exists. */
+export interface ChatCreateOptions {
+  title?: string
+  /** ISO 8601. Defaults to now. */
+  updatedAt?: string
+  origin?: 'local'
 }
 
 /** The authority identity that owns a local chat deletion. */

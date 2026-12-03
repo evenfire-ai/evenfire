@@ -1,6 +1,10 @@
 import { useCallback } from 'react'
 import type {
+  CatalogHideItem,
+  CatalogSessionsPage,
+  CatalogSessionsQuery,
   ChatAuthorityScope,
+  ChatCreateOptions,
   ChatDeleteFence,
   ChatMessage,
   ReplaceChatMessagesOptions,
@@ -59,6 +63,9 @@ type IssuedSessionsListResult = SessionsListResult & {
 
 const sessionCatalogRequests = new Map<string, CachedRequest<IssuedSessionsListResult>>()
 let sessionCatalogSource: typeof window.clerum.rpc.listSessions | null = null
+
+/** A server catalog page with the sequence number taken when it was requested. */
+export type IssuedCatalogSessionsPage = CatalogSessionsPage & { issueSeq: number }
 let remoteCacheScope = 'unknown'
 
 /**
@@ -90,9 +97,13 @@ function pruneExpiredSessionCatalogRequests(now = Date.now()): void {
  * All methods are stable (useCallback) and safe to use in dependency arrays.
  */
 export function useChatStore() {
-  const listChats = useCallback((agentRef: string) => window.clerum.chat.list(agentRef), [])
   const createChat = useCallback(
-    (agentRef: string, chatId: string) => window.clerum.chat.create(agentRef, chatId),
+    // Options are forwarded only when given: hydration passes none, and its
+    // bridge call stays exactly what it was.
+    (agentRef: string, chatId: string, options?: ChatCreateOptions) =>
+      options === undefined
+        ? window.clerum.chat.create(agentRef, chatId)
+        : window.clerum.chat.create(agentRef, chatId, options),
     []
   )
   const renameChat = useCallback(
@@ -160,10 +171,6 @@ export function useChatStore() {
     (agentRef: string, chatId: string) => window.clerum.chat.clearUnreadTerminal(agentRef, chatId),
     []
   )
-  const getLastActive = useCallback(
-    (agentRef: string) => window.clerum.chat.getLastActive(agentRef),
-    []
-  )
   const setLastActive = useCallback(
     (agentRef: string, chatId: string) => window.clerum.chat.setLastActive(agentRef, chatId),
     []
@@ -176,8 +183,20 @@ export function useChatStore() {
     ) => window.clerum.chat.reconcileServerSessions(agentRef, sessions),
     []
   )
-  const dismissOnboarding = useCallback(
-    (agentRef: string) => window.clerum.chat.dismissOnboarding(agentRef),
+  const listTombstones = useCallback(() => window.clerum.chat.listTombstones(), [])
+
+  // No cache: every call is a request. The sequence is taken before the
+  // request leaves so a page orders against renames settled while it flew.
+  const listCatalogSessions = useCallback(
+    (query: CatalogSessionsQuery = {}): Promise<IssuedCatalogSessionsPage> => {
+      const issueSeq = nextCatalogSequence()
+      return window.clerum.catalog.listSessions(query).then(page => ({ ...page, issueSeq }))
+    },
+    []
+  )
+  const hideCatalogSessions = useCallback(
+    (scope: ChatAuthorityScope, items: CatalogHideItem[]) =>
+      window.clerum.catalog.hideSessions(scope, items),
     []
   )
 
@@ -309,7 +328,6 @@ export function useChatStore() {
   }, [])
 
   return {
-    listChats,
     createChat,
     renameChat,
     getBindingGeneration,
@@ -323,11 +341,12 @@ export function useChatStore() {
     backfillCounters,
     markUnreadTerminal,
     clearUnreadTerminal,
-    getLastActive,
     setLastActive,
     getIndex,
     reconcileServerSessions,
-    dismissOnboarding,
+    listTombstones,
+    listCatalogSessions,
+    hideCatalogSessions,
     listSessions,
     loadSessionMessages,
     getContextBreakdown,
