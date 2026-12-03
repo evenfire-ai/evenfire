@@ -86,10 +86,10 @@ budget minus 1 s (`SLACK_HANDOFF_RESERVE_MS`); the hand-off uses what is left.
 A retryable failure (channel-reader unreachable, transient, still processing
 the same event, or the budget spent) answers `503 channel_reader_retry` and
 clears the event's dedupe entry, so Slack delivers the event again; any other
-end answers `200`. The reader sends Slack's `X-Slack-Retry-Num` header in the
-hand-off of each Events API message (not of a click) as `slackRetryNum` (0 when
-absent); a header that is not a non-negative integer is refused with
-`400 invalid_slack_retry_num`.
+end answers `200`. The reader sends Slack's `X-Slack-Retry-Num` header in each
+message hand-off (not an enrollment's or a click's) as `slackRetryNum` (0 when
+absent); on any Slack request, a header that is not a non-negative integer is
+refused with `400 invalid_slack_retry_num`.
 
 ## Configuration
 
