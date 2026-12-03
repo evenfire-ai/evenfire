@@ -78,6 +78,13 @@ describe('real OIDC provider documents through the protocol engine', () => {
         oidcDiscoveryUrl(ENV_FOR.auth0.CONTROL_API_OIDC_ISSUER),
       ])
       expect(scenario.requests.map(request => request.url)).not.toContain(offSite)
+
+      // validateProvider fetches the JWKS when the profile is trusted, so only a refusal keeps it away.
+      const fresh = createOidcDiscoveryScenario({ metadata, jwks, env: ENV_FOR.auth0 })
+      expect(await fresh.engine.validateProvider()).toMatchObject({ status: 'incompatible' })
+      expect(fresh.requests.map(request => request.url)).toEqual([
+        oidcDiscoveryUrl(ENV_FOR.auth0.CONTROL_API_OIDC_ISSUER),
+      ])
     }
   )
 })
