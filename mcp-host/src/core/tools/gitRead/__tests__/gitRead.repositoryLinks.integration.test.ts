@@ -342,6 +342,14 @@ describe('git_read repository links (P2–P4)', () => {
     fs.symlinkSync('../../modules/x', path.join(aboveStore, '.git', 'refs', 'heads', 'up'))
     expect(printsId(aboveStore, `refs/heads/up/objects/${looseName}`)).toBe(true)
     expect(await verdict(aboveStore)).toBe('repository_link')
+    // Two repositories that list each other's store: the primary store comes
+    // back as an alternate of itself, and it is not misplaced.
+    const left = freshRepo()
+    const right = freshRepo()
+    alternate(left, path.join(right, '.git', 'objects'))
+    alternate(right, path.join(left, '.git', 'objects'))
+    expect(controlGit(fx.root, left, 'status').status).toBe(0)
+    expect(await verdict(left)).toBe('ok')
   })
 
   it('a revision named under hooks, objects or modules is refused: git reads it as a file in the git dir (SEC-1, SEC-2)', async () => {
