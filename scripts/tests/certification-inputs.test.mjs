@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto'
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import test from 'node:test'
 
 const sourceRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../..')
@@ -365,4 +365,15 @@ test('the CLI rejects invalid input when invoked through a symlinked path', () =
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
+})
+
+test('importing the CLI with a non-file argv[1] neither throws nor runs it', () => {
+  // `node -e` and stdin leave argv[1] as a plain word or "-". The entry-point guard must treat an
+  // unresolvable argv[1] as "not the main module" instead of throwing ENOENT from realpathSync.
+  const script = `const m = await import(${JSON.stringify(pathToFileURL(cli).href)}); console.log('imported:' + typeof m.inspectCertificationInputs)`
+  const result = spawnSync(process.execPath, ['--input-type=module', '-e', script, 'not-a-file'], { encoding: 'utf8', timeout: 30000 })
+  assert.equal(result.error, undefined)
+  assert.equal(result.status, 0, result.stderr)
+  assert.equal(result.stdout.trim(), 'imported:function')
+  assert.equal(result.stderr, '')
 })

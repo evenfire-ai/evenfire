@@ -366,7 +366,18 @@ export async function main(args = process.argv.slice(2)) {
 // Node resolves symlinks in import.meta.url but not in argv[1]. Comparing with
 // the real path of argv[1] keeps a symlinked invocation from silently doing
 // nothing and exiting 0.
-if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href) {
+function invokedAsMain() {
+  if (!process.argv[1]) return false
+  try {
+    return import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href
+  } catch (error) {
+    // argv[1] is not a file (node -e, stdin): this module was imported, not run.
+    if (error.code === 'ENOENT') return false
+    throw error
+  }
+}
+
+if (invokedAsMain()) {
   main().catch(error => {
     // Keep arbitrary imported error text and identifiers out of benchmark logs.
     process.stderr.write(
