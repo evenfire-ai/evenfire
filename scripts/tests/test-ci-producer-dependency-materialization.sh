@@ -1,13 +1,35 @@
 #!/usr/bin/env bash
+# Usage: test-ci-producer-dependency-materialization.sh [workflow.yml]
+# With a path, the workflow checks read that file instead of ci-public.yml.
 set -euo pipefail
+
+if [ "$#" -gt 1 ]; then
+  echo "usage: $0 [workflow.yml]" >&2
+  exit 2
+fi
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 INSTALLER="${ROOT_DIR}/scripts/ci/install-test-producer-dependencies.sh"
-WORKFLOW="${ROOT_DIR}/.github/workflows/ci-public.yml"
+WORKFLOW="${1:-${ROOT_DIR}/.github/workflows/ci-public.yml}"
 
 fail() {
   echo "FAIL: $*" >&2
   exit 1
+}
+
+# Requires the installer's exact run line inside one job, tracked by the
+# 2-space job ids. A file-wide grep is also satisfied by another job that
+# installs the same service.
+require_job_installs() {
+  local job="$1"
+  local service="$2"
+  local message="$3"
+  awk -v job="${job}" \
+    -v want="        run: bash scripts/ci/install-test-producer-dependencies.sh ${service}" '
+    /^  [a-z0-9-]+:$/ { current = substr($0, 3, length($0) - 3); next }
+    current == job && $0 == want { found = 1 }
+    END { exit(found ? 0 : 1) }
+  ' "${WORKFLOW}" || fail "${message}"
 }
 
 assert_packages() {
@@ -25,13 +47,19 @@ assert_packages() {
 }
 
 [[ -f "${INSTALLER}" ]] || fail 'CI lacks the producer dependency installer'
+[[ -f "${WORKFLOW}" ]] || fail "workflow not found: ${WORKFLOW}"
 
 grep -Fq \
   'bash scripts/ci/install-test-producer-dependencies.sh "${{ matrix.service }}"' \
   "${WORKFLOW}" || fail 'ordinary service CI does not install discovered producer dependencies'
-grep -Fq \
-  'bash scripts/ci/install-test-producer-dependencies.sh control-api' \
-  "${WORKFLOW}" || fail 'real PostgreSQL CI does not install discovered producer dependencies'
+require_job_installs control-api-migration control-api \
+  'real PostgreSQL CI (control-api-migration) does not install discovered producer dependencies'
+require_job_installs desktop-app-shards desktop-app \
+  'desktop-app-shards does not install discovered producer dependencies for desktop-app'
+require_job_installs mcp-host-shards mcp-host \
+  'mcp-host-shards does not install discovered producer dependencies for mcp-host'
+require_job_installs control-api-shards control-api \
+  'control-api-shards does not install discovered producer dependencies for control-api'
 
 assert_packages rpc-proxy control-api
 assert_packages workflow-recipes control-api rpc-proxy
