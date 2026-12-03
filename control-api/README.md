@@ -392,16 +392,18 @@ provider response:
   the route answered 400 `oidc_attempt_rejected`. Fields: `registrationId`,
   `requestId`, `attemptReason` (`malformed-callback`, `issuer-binding`,
   `expired-or-replayed`, `provider-response` or `verified-token`) and, on the
-  complete and cancel routes, `attemptFingerprint`: the first 16 hex
+  complete route, `attemptFingerprint`: the first 16 hex
   characters of the SHA-256 of the attempt's `state`, so a tester can match
-  the line to the `state` in their own callback URL.
+  the line to the `state` in their own callback URL. The cancel route writes
+  no such line: its own 400 `oidc_attempt_rejected` is not logged.
 
 The routes need no authentication, so each cause logs at most one line a
 minute. A cause is the event with its `reason`, `detail`, `errorClass` and
 `attemptReason`. The next line for a cause carries `suppressed`, the number of
-lines skipped since the last one, when that number is above zero. An
-unavailable provider, a cancelled operation and a storage failure log no line
-here.
+lines skipped since the last one, when that number is above zero, unless the
+cause stays quiet for two minutes, when the count is dropped. An unavailable
+provider, a cancelled operation, a storage failure and an unexpected error
+(`oidc_unavailable`) log no line here.
 
 Provider checklist:
 
