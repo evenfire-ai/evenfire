@@ -53,7 +53,7 @@ export function slackSpec(options: {
   botHandle?: string
 }): Record<string, unknown> {
   return {
-    hostRef: 'sandbox-recipes/agent-a',
+    hostRef: 'agent-a',
     ...(options.secret ? { credentialsSecretRef: { name: options.secret } } : {}),
     slackSettings: options.onlyReplyFlags
       ? { replyOnlyWhenMentioned: options.flag }

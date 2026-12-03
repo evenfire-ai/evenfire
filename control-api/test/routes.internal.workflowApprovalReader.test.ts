@@ -91,7 +91,7 @@ async function seedSlackTarget(
       metadata: { name },
       spec: {
         credentialsSecretRef: { name: 'slack-app-credentials' },
-        hostRef: 'sandbox-recipes/agent-a',
+        hostRef: 'agent-a',
         slackSettings: {
           replyInThreads: true,
           replyOnlyWhenMentioned: true,
@@ -131,7 +131,7 @@ async function seedTeamsTarget(
       metadata: { name },
       spec: {
         credentialsSecretRef: { name: 'teams-app-credentials' },
-        hostRef: 'sandbox-recipes/agent-a',
+        hostRef: 'agent-a',
         ...(overrides.teams ? { teams: overrides.teams } : {}),
         teamsSettings: {
           ...(appId ? { appId } : {}),
@@ -381,7 +381,7 @@ describe('Slack target proxy routes', () => {
     expect(res.body).toMatchObject({
       ok: true,
       communicationChannelRef: 'channels/slack-app',
-      hostRef: 'sandbox-recipes/agent-a',
+      hostRef: 'agent-a',
       providerWorkspaceId: 'T123',
       replyInThreads: true,
       replyOnlyWhenMentioned: true,

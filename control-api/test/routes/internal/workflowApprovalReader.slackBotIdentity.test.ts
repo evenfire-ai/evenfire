@@ -72,7 +72,7 @@ async function seedSlackTarget(
       metadata: { name: 'slack-app' },
       spec: {
         credentialsSecretRef: { name: 'slack-app-credentials' },
-        hostRef: 'sandbox-recipes/agent-a',
+        hostRef: 'agent-a',
         slackSettings: {
           replyInThreads: true,
           replyOnlyWhenMentioned: true,
@@ -343,7 +343,7 @@ describe('verify-signature reads the target bot identity with auth.test when req
     expect(res.status).toBe(200)
     expect(res.body.ok).toBe(true)
     expect(res.body.botUserId).toBe(BOT_USER_ID)
-    expect(res.body.hostRef).toBe('sandbox-recipes/agent-a')
+    expect(res.body.hostRef).toBe('agent-a')
     expect(res.body.communicationChannelRef).toBe('channels/slack-app')
     expect(res.body.providerWorkspaceId).toBe(WORKSPACE_ID)
     expect(res.body.replyOnlyWhenMentioned).toBe(true)
