@@ -622,18 +622,64 @@ describe('Slack hand-offs that report their own failures', () => {
     expect(sent.map(reply => reply.content)).toEqual(['Workflow result fixture'])
     expect(host.authorizeCount).toBe(0)
     expect(host.createCount).toBe(0)
+  })
 
-    // R35: with no adapter the hand-off still answers ok and nothing is sent.
+  it('a workflow-result hand-off without an adapter is refused', async () => {
+    quietLogs()
+    const workflowRunId = '11111111-2222-4333-8444-555555555555'
+    const downloadPath = '/v1/runtime/workflow-results/latest'
+
+    // Witness: with an adapter the same hand-off downloads the result once.
+    const withAdapter = harness()
+    await expect(
+      withAdapter.reader.handleSlackHandoff({
+        ...slackHandoff('ev-download-adapter'),
+        workflowRunId,
+      })
+    ).resolves.toEqual({ ok: true })
+    await flush()
+    expect(withAdapter.host.count(downloadPath)).toBe(1)
+
+    // R125: without the Slack adapter the hand-off is refused as retryable,
+    // so the reader keeps the event for a later delivery; nothing is fetched.
     const noAdapter = harness({ withAdapter: false })
     await expect(
       noAdapter.reader.handleSlackHandoff({
         ...slackHandoff('ev-download-no-adapter'),
-        workflowRunId: '11111111-2222-4333-8444-555555555555',
+        workflowRunId,
+      })
+    ).resolves.toEqual({ ok: false, status: 503, error: 'slack_adapter_unavailable' })
+    await flush()
+    expect(noAdapter.host.count(downloadPath)).toBe(0)
+    expect(noAdapter.host.requests).toHaveLength(0)
+    expect(noAdapter.sent).toHaveLength(0)
+
+    // R129: a Teams workflow-result hand-off without a Teams adapter still
+    // answers ok (the harness holds only a Slack adapter).
+    const teams = harness()
+    await expect(
+      teams.reader.handleTeamsHandoff({
+        kind: 'teams.message',
+        content: `workflow_result_run:${workflowRunId}`,
+        providerUserId: 'teams-user-1',
+        providerWorkspaceId: 'tenant-1',
+        providerChannelId: 'a:personal-chat-1',
+        providerConversationId: 'a:personal-chat-1',
+        providerReplyToMessageId: 'activity-run',
+        providerChannelType: 'personal',
+        providerEventId: 'teams:tenant-1:a:personal-chat-1:activity-run',
+        providerMessageId: 'activity-run',
+        serviceUrl: 'https://smba.trafficmanager.net/amer/',
+        providerTarget: {
+          hostRef: 'test-host',
+          communicationChannelNamespace: 'channels',
+          communicationChannelName: 'teams-a',
+        },
+        workflowRunId,
       })
     ).resolves.toEqual({ ok: true })
-    await flush()
-    expect(noAdapter.sent).toHaveLength(0)
-    expect(noAdapter.host.requests).toHaveLength(0)
+    expect(teams.host.count(downloadPath)).toBe(0)
+    expect(teams.sent).toHaveLength(0)
   })
 
   it('the enrollment handoff answers after validation and confirms once', async () => {

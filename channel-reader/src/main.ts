@@ -1234,6 +1234,12 @@ export class ChannelReader {
       const message = this.slackMessageFromHandoff(request)
       if (!message) return { ok: false, status: 400, error: 'invalid_slack_message_handoff' }
       if (request.workflowRunId) {
+        // Without the Slack adapter the result could not be posted: refuse the
+        // hand-off as retryable instead of answering ok for a delivery that
+        // would do nothing.
+        if (!this.adapterForMessage(message)) {
+          return { ok: false, status: 503, error: 'slack_adapter_unavailable' }
+        }
         // The delivery posts its own failure text to the user, so the hand-off
         // is answered at once and the delivery runs detached.
         void this.deliverProviderWorkflowResult(message, request.workflowRunId).catch(err =>
