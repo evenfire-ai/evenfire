@@ -65,15 +65,18 @@ pre-filter). See [Control UI](../surfaces/control-ui.md).
 ## Approvals over Telegram
 
 When approval policy enables Telegram approvers, approval requests arrive with
-inline **Approve / Deny** buttons (or reply `/approve` / `/deny`); callbacks are
+inline **Approve / Deny** buttons (or a typed `/approve` / `/deny`); callbacks are
 signature-checked and authorized before a decision is applied. See
 [Configure approvals](configure-approvals.md).
 
-In a group or supergroup, a typed `/approve` or `/deny` decides only when it
-addresses the receiving bot: `/approve@<bot>`, a message that starts with
-`@<bot>`, or a reply to one of the bot's messages. A bare command gets a notice
-asking you to mention the bot instead; a command addressed to another bot is
-ignored. In a private chat a bare command decides.
+In a group or supergroup, a typed `/approve` or `/deny` decides when its text
+names the receiving bot, for example `/approve@<bot username>`. A command that
+names no bot gets a notice that shows the form to use, and decides nothing. A
+command sent as a reply to a message, the bot's own included, does not address
+the bot: it gets the same notice. `/approve@<another bot>` is ignored. The
+approval message still ends with "Reply /approve or /deny to this message.";
+in a group, use `/approve@<bot username>` or the buttons instead. In a private
+chat a bare command decides.
 
 ## Troubleshooting
 

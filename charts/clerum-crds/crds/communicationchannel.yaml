@@ -142,10 +142,11 @@ spec:
                           known after startup. If the bot has no @username, @mention matching does not apply in
                           groups (reply-to-bot and text_mention still work). Typed approval commands
                           (/approve, /approve always, /deny) are not filtered by this flag. In groups and
-                          supergroups they decide only when they address this bot, whatever this flag says:
-                          /approve@<bot username>, a leading @<bot username>, or a reply to one of the bot's
-                          messages. A command that addresses no bot gets a notice and decides nothing; one
-                          addressed to another bot is ignored. Private chats need no addressing.
+                          supergroups a typed approval command decides when its text names this bot,
+                          whatever this flag says, for example /approve@<bot username>. A command that names
+                          no bot gets a notice and decides nothing; sending it as a reply to a message, the
+                          bot's own included, does not address the bot. /approve@<another bot> is ignored.
+                          Private chats need no addressing.
                 email:
                   type: array
                   description: List of Email channel groups.
