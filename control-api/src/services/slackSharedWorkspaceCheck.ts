@@ -57,7 +57,8 @@ function isTimeout(err: unknown): boolean {
 
 /**
  * One `auth.test` call for a bot token, aborted after 3000 ms. No retry and no
- * cache: the caller decides on every request. `providerError` is Slack's
+ * cache here: every call reaches Slack. The verify-signature route keeps the
+ * user id of a successful call in `slackBotIdentityCache.ts`. `providerError` is Slack's
  * `error` for `ok: false`, `http_<status>` for a non-2xx answer, or `timeout`.
  * A network failure other than the timeout is thrown to the caller.
  */
