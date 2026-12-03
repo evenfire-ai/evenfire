@@ -2,6 +2,9 @@ import { describe, expect, it, vi } from 'vitest'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+// gfs-controller source is imported so the fixtures come from the real producer of the
+// response. At runtime these modules load only each other and Node built-ins, so CI needs
+// none of gfs-controller's packages here; if that changes, the import fails with a visible error.
 import { ok } from '../../../gfs-controller/src/api/envelope'
 import { toView } from '../../../gfs-controller/src/api/read'
 import { type RuntimeDependencies, runWorkflowRuntime } from './sdkRuntime'
