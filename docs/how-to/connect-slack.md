@@ -194,8 +194,10 @@ To find and fix the channels that break the rule:
    - The control-api log. Each time control-api starts, it logs one error per
      channel that breaks the rule, with `event: slack_shared_workspace_violation`
      and the fields `name`, `namespace`, `workspace` (the `team_id`) and
-     `conflictingChannels` (the other channels in that workspace, as
-     `namespace/name`). It ends with one `slack_shared_workspace_startup_check`
+     `conflictingChannels` (the channels of other Slack apps in that workspace,
+     as `namespace/name`). Channels that use one bot token are one Slack app
+     and do not break the rule against each other. It ends with one
+     `slack_shared_workspace_startup_check`
      line that counts `slackChannels`, `unreadableChannels`,
      `violatingChannels` and `workspaceMismatches`.
 
@@ -209,11 +211,11 @@ To find and fix the channels that break the rule:
      does not show a channel whose only Slack data is its reply settings.
    - When any Slack channel replies to all messages, the log reads every Slack
      channel's workspace from Slack, so it also counts a channel whose only
-     Slack data is its reply settings. It names a channel only
-     when another channel whose workspace it could read is in the same
+     Slack data is its reply settings. It names a channel only when a channel
+     of another Slack app, whose workspace it could read, is in the same
      workspace. A channel whose workspace it cannot read is skipped: no bot
      token or a failed `auth.test` (refused, timed out, answered with a body
-     that is not Slack's JSON, or without a `team_id`) logs
+     that is not Slack's JSON, or without a `team_id` or `user_id`) logs
      `slack_shared_workspace_startup_auth_test_failed`; a
      failure to read the channel's Secret, or a network failure before Slack
      answers (`err: fetch failed`: check DNS and egress from control-api to
