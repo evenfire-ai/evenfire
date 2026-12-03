@@ -17,10 +17,10 @@ const REPLY_TO_ALL_WARNING =
 const RUNBOOK_URL =
   'https://github.com/evenfire-ai/evenfire/blob/main/docs/how-to/connect-slack.md#several-slack-apps-in-one-workspace'
 const SLACK_PANEL_DESCRIPTION =
-  'Install your Slack app in the workspace, then paste the Signing Secret and Bot User OAuth token.'
-/** The panel description no longer says when the workspace is learned. */
-const OLD_WORKSPACE_SENTENCE =
+  'Install your Slack app in the workspace, then paste the Signing Secret and Bot User OAuth token. ' +
   'The workspace is detected when a user verifies a Slack conversation.'
+/** The panel description says when the workspace is learned: at verification. */
+const WORKSPACE_SENTENCE = 'The workspace is detected when a user verifies a Slack conversation.'
 const THREAD_MENTION_HINT =
   'Replies inside a thread still require a mention: even in a thread the app started, a follow-up that does not mention the app is ignored.'
 
@@ -136,10 +136,10 @@ describe('CommunicationChannelProviderSetup Slack reply rule', () => {
     expect(screen.getByText(THREAD_MENTION_HINT)).toBeInTheDocument()
   })
 
-  it('no longer says the workspace is detected at verification', () => {
+  it('says the workspace is detected at verification', () => {
     renderSetup('slack', BASE_DRAFT, false)
 
     expect(screen.getByText(SLACK_PANEL_DESCRIPTION)).toBeInTheDocument()
-    expect(screen.queryByText(OLD_WORKSPACE_SENTENCE, { exact: false })).not.toBeInTheDocument()
+    expect(screen.getByText(WORKSPACE_SENTENCE, { exact: false })).toBeInTheDocument()
   })
 })

@@ -270,7 +270,7 @@ export function CommunicationChannelProviderSetup({
       ) : activeProvider === 'slack' ? (
         <ProviderPanel
           provider="slack"
-          description="Install your Slack app in the workspace, then paste the Signing Secret and Bot User OAuth token."
+          description="Install your Slack app in the workspace, then paste the Signing Secret and Bot User OAuth token. The workspace is detected when a user verifies a Slack conversation."
           checked={draft.slackReplyOnlyWhenMentioned}
           disabled={saving}
           slackReplyWarning={slackReplyWarning}
