@@ -162,3 +162,14 @@ Manifests live in `../deploy/base/channels/workflow-approval-request-reader/`
 `../deploy/base/channels/networkpolicies/`. Secrets (Telegram webhook secret,
 control-api token, channel-reader handoff token) come from the
 `workflow-approval-request-reader-credentials` Secret.
+
+Deploy channel-reader to every Host first, then this reader. channel-reader
+runs as the per-Host `channel-reader-<host>` Deployments that
+host-context-controller creates from its `CONTEXT_MAPPER_CHANNEL_READER_IMAGE`
+image. A channel-reader from before the Slack hand-off answers confirms an
+enrollment before it answers the hand-off and delivers a workflow result
+inline, while this reader waits for that answer within the 2.5 s Slack budget:
+nearly every enrollment and result download click would end in
+`503 channel_reader_retry` and a Slack retry. The other order is safe: a reader
+from before that change does not wait for channel-reader's answer, so the new
+answers are only logged.
