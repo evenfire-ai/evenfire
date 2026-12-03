@@ -4474,5 +4474,9 @@
   {
     "suite": "gitRead.repositoryLinks.integration.test.ts",
     "fullName": "git_read repository links (P2–P4) a link from git state into a hooks directory is refused, at any depth and in a linked worktree (SEC-1)"
+  },
+  {
+    "suite": "gitRead.repositoryLinks.integration.test.ts",
+    "fullName": "git_read repository links (P2–P4) a second hard link is exempt only under a store name and from inside a store (SEC-2)"
   }
 ]

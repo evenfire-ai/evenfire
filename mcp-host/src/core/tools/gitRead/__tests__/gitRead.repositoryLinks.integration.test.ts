@@ -214,6 +214,50 @@ describe('git_read repository links (P2–P4)', () => {
     expect(await verdict(hookRepo)).toBe('ok')
   })
 
+  it('a second hard link is exempt only under a store name and from inside a store (SEC-2)', async () => {
+    const notes = path.join(fx.root, `notes-s${++counter}.txt`)
+    fs.writeFileSync(notes, 'FIRST-FIXTURE-LINE\nSECOND-FIXTURE-LINE\n')
+    const leaks = (repo: string): boolean =>
+      controlGit(fx.root, repo, 'status').out.includes('SECOND-FIXTURE-LINE')
+    // A hard link under objects/, read through a linked rebase-merge.
+    const linkedDir = freshRepo()
+    fs.mkdirSync(path.join(linkedDir, '.git', 'objects', 'zz'))
+    fs.linkSync(notes, path.join(linkedDir, '.git', 'objects', 'zz', 'head-name'))
+    fs.symlinkSync('objects/zz', path.join(linkedDir, '.git', 'rebase-merge'))
+    expect(leaks(linkedDir)).toBe(true)
+    expect(await verdict(linkedDir)).toBe('directory_outside_workspace')
+    // With no link at all: an alternates entry naming a state directory, or the git dir.
+    for (const nominated of ['rebase-merge', '']) {
+      const repo = freshRepo()
+      fs.mkdirSync(path.join(repo, '.git', 'rebase-merge'))
+      fs.linkSync(notes, path.join(repo, '.git', 'rebase-merge', 'head-name'))
+      fs.writeFileSync(
+        path.join(repo, '.git', 'objects', 'info', 'alternates'),
+        `${path.join(repo, '.git', nominated)}\n`
+      )
+      expect(leaks(repo)).toBe(true)
+      expect(await verdict(repo)).toBe('directory_outside_workspace')
+    }
+    // A planted submodule store.
+    const planted = freshRepo()
+    const module = path.join(planted, '.git', 'modules', 'x')
+    fs.mkdirSync(path.join(module, 'objects', 'zz'), { recursive: true })
+    fs.writeFileSync(path.join(module, 'HEAD'), 'ref: refs/heads/main\n')
+    fs.linkSync(notes, path.join(module, 'objects', 'zz', 'head-name'))
+    fs.symlinkSync(path.join(module, 'objects', 'zz'), path.join(planted, '.git', 'rebase-merge'))
+    expect(leaks(planted)).toBe(true)
+    expect(await verdict(planted)).toBe('directory_outside_workspace')
+    // A name git writes in a store, read through a link from git state.
+    const named = freshRepo()
+    const loose = path.join(named, '.git', 'objects', 'ab', 'c'.repeat(38))
+    fs.mkdirSync(path.dirname(loose), { recursive: true })
+    fs.linkSync(notes, loose)
+    fs.mkdirSync(path.join(named, '.git', 'rebase-merge'))
+    fs.symlinkSync(loose, path.join(named, '.git', 'rebase-merge', 'head-name'))
+    expect(leaks(named)).toBe(true)
+    expect(await verdict(named)).toBe('directory_outside_workspace')
+  })
+
   it('a link into protected state is refused', async () => {
     const repo = freshRepo()
     const state = path.join(fx.root, '.clerum-state')
@@ -304,6 +348,31 @@ describe('git_read repository links (P2–P4)', () => {
       .some(entry => fs.statSync(path.join(entry.parentPath, entry.name)).nlink > 1)
     expect(linked).toBe(true)
     expect(await verdict(cloned)).toBe('ok')
+
+    // A repacked source: the clone hard-links its packs, their reverse
+    // indexes, the multi-pack index and its bitmap, and the commit-graph.
+    gitw(repo, 'repack', '-q', '-a', '-d', '--write-midx', '-b')
+    gitw(repo, 'commit-graph', 'write', '--reachable')
+    const repacked = path.join(fx.root, `clone-p${counter}`)
+    gitw(fx.root, 'clone', '-q', '--local', repo, repacked)
+    const repackedObjects = path.join(repacked, '.git', 'objects')
+    const linkedNames = fs
+      .readdirSync(repackedObjects, { recursive: true, withFileTypes: true })
+      .filter(entry => entry.isFile())
+      .map(entry => path.join(entry.parentPath, entry.name))
+      .filter(file => fs.statSync(file).nlink > 1)
+      .map(file => path.relative(repackedObjects, file).replace(/[0-9a-f]{40,64}/, '<hash>'))
+    expect(linkedNames).toEqual(
+      expect.arrayContaining([
+        'info/commit-graph',
+        'pack/multi-pack-index',
+        'pack/multi-pack-index-<hash>.bitmap',
+        'pack/pack-<hash>.idx',
+        'pack/pack-<hash>.pack',
+        'pack/pack-<hash>.rev',
+      ])
+    )
+    expect(await verdict(repacked)).toBe('ok')
   })
 
   it('a hard link outside an object store is refused wherever an objects segment appears', async () => {

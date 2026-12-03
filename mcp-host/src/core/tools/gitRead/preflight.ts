@@ -352,6 +352,25 @@ export function checkAlternates(
   return accepted
 }
 
+/** A SHA-1 or SHA-256 object name in a store file name. */
+const STORE_HASH = '[0-9a-f]{40}(?:[0-9a-f]{24})?'
+
+/**
+ * Names git writes in an object store, relative to the store: loose objects,
+ * packs and the files beside them, the multi-pack index (single or
+ * incremental) and the files git maintains under info/.
+ */
+const STORE_FILE = new RegExp(
+  `^(?:${[
+    '[0-9a-f]{2}/[0-9a-f]{38}(?:[0-9a-f]{24})?',
+    `pack/pack-${STORE_HASH}\\.(?:pack|idx|rev|bitmap|keep|promisor|mtimes)`,
+    `pack/multi-pack-index(?:-${STORE_HASH}\\.(?:bitmap|rev))?`,
+    `pack/multi-pack-index\\.d/multi-pack-index-(?:chain|${STORE_HASH}\\.(?:midx|bitmap|rev))`,
+    'info/(?:packs|commit-graph)',
+    `info/commit-graphs/(?:commit-graph-chain|graph-${STORE_HASH}\\.graph)`,
+  ].join('|')})$`
+)
+
 /**
  * P4: walks the git dir, the common dir and every object store with `lstat`.
  * Every symlink must resolve inside the root and not into protected state,
@@ -366,10 +385,12 @@ export function checkAlternates(
  * only confined and not walked. Git must then never reach hooks by another
  * name: a link from elsewhere that resolves into a hooks directory, or a git
  * dir or store inside one, is refused (`repository_link`), since git would
- * read the unjudged hooks links as state. A link to a directory is walked by its
- * realpath. A file outside an object store (`objects/`) with more than one
- * hard link is refused: its other names are not visible. One seen-set ends
- * cycles; one budget bounds the whole walk.
+ * read the unjudged hooks links as state. A link to a directory is walked by
+ * its realpath. A file with more than one hard link is refused: its other
+ * names are not visible. A store file under a name git writes there
+ * (`STORE_FILE`) is exempt, since `git clone --local` links those, unless a
+ * link from outside every store reaches it: git would then read it under the
+ * link's state name. One seen-set ends cycles; one budget bounds the whole walk.
  *
  * The walk is asynchronous, one directory read at a time, so a large
  * repository does not block the event loop that serves every other
@@ -398,11 +419,15 @@ export async function walkRepositoryLinks(
     .filter(root => !objectStores.includes(root))
     .map(root => path.join(root, 'hooks'))
   const underHooks = (file: string): boolean => hookDirs.some(dir => isInside(file, dir))
-  // Files inside an object store may be hard links (`git clone --local`
-  // links objects, packs and objects/info); git reads them as store data.
-  const inStore = (real: string): boolean => objectStores.some(store => isInside(real, store))
-  const linkedElsewhere = async (real: string): Promise<boolean> =>
-    !inStore(real) && (await fs.promises.lstat(real)).nlink > 1
+  // Store files may be hard links (`git clone --local` links objects, packs
+  // and objects/info), but only under a name git writes in a store: git may
+  // read any other name there as state (an alternates entry can name a state
+  // directory as a store, SEC-2).
+  const storeFile = (real: string): boolean =>
+    objectStores.some(
+      store => isWithinDirectory(real, store) && STORE_FILE.test(path.relative(store, real))
+    )
+  const inStore = (file: string): boolean => objectStores.some(store => isInside(file, store))
   const walk = async (dir: string): Promise<void> => {
     if (Date.now() > deadline) throw new GitReadRefusal('timeout')
     const real = kernelPath(dir)
@@ -423,8 +448,10 @@ export async function walkRepositoryLinks(
         }
         confine(target, realRoot)
         if (underHooks(child)) continue
-        if ((await fs.promises.stat(target)).isDirectory()) await walk(target)
-        else if (await linkedElsewhere(target)) {
+        const stat = await fs.promises.stat(target)
+        if (stat.isDirectory()) await walk(target)
+        else if (stat.nlink > 1 && !(inStore(child) && storeFile(target))) {
+          // A link from outside every store gives its target a state name.
           throw new GitReadRefusal('directory_outside_workspace')
         }
         // After the checks above, so an outside link anywhere keeps its answer.
@@ -434,7 +461,7 @@ export async function walkRepositoryLinks(
         }
       } else if (dirent.isDirectory()) {
         await walk(child)
-      } else if (await linkedElsewhere(child)) {
+      } else if (!storeFile(child) && (await fs.promises.lstat(child)).nlink > 1) {
         throw new GitReadRefusal('directory_outside_workspace')
       }
     }
