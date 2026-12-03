@@ -212,10 +212,11 @@ To find and fix the channels that break the rule:
      Slack data is its reply settings. It names a channel only
      when another channel whose workspace it could read is in the same
      workspace. A channel whose workspace it cannot read is skipped: no bot
-     token or a failed `auth.test` (refused, timed out or without a `team_id`)
-     logs
-     `slack_shared_workspace_startup_auth_test_failed`, any other failure to read
-     the channel's Secret logs `slack_shared_workspace_startup_channel_unreadable`,
+     token or a failed `auth.test` (refused, timed out, or without a
+     `team_id`) logs `slack_shared_workspace_startup_auth_test_failed`; a
+     failure to read the channel's Secret, or a network failure before Slack
+     answers (`err: fetch failed`: check DNS and egress from control-api to
+     Slack, not RBAC), logs `slack_shared_workspace_startup_channel_unreadable`;
      and both count in `unreadableChannels`. The log is complete only when the
      `slack_shared_workspace_startup_check` line shows `unreadableChannels: 0`.
      When listing the channels fails, control-api logs
@@ -588,6 +589,7 @@ decodes to the channel that was hit, which is how you catch a wrong Request URL.
 | `409 slack_signing_secret_missing`               | The URL points at a channel whose Secret has no `slack-signing-secret`, almost always the wrong channel's Request URL                                                                  |
 | `409 slack_bot_token_missing` | The channel's Secret has no `slack-bot-token`. Messages and mentions sent to the app are refused until the Bot User OAuth token is saved on the channel. control-api reads the bot token only for those, so the `url_verification` handshake and button clicks are not refused with this error. Slack treats each refusal as a failed delivery and retries it. For an app that receives 1,000 or more events per hour, Slack can disable the app's event subscriptions when more than 95% of deliveries fail within 60 minutes; they must then be re-enabled by hand in the Slack app's settings after the token is saved. Apps under 1,000 events per hour are not disabled automatically |
 | `502 slack_auth_test_failed` | Slack's `auth.test` refused the bot token or did not answer within 3 seconds. `providerError` says which: Slack's own error (for example `invalid_auth`), `http_<status>`, `timeout`, or `missing_user_id`. Re-copy the Bot User OAuth token; a reinstall can issue a new one |
+| `500` from the signature check on a message or mention | control-api could not reach Slack's `auth.test` (DNS, refused connection, TLS, or blocked egress). The control-api log has the error as `event: unhandled_error` with `err: fetch failed`. Check egress from control-api to Slack; the bot token is not the cause |
 | `502 slack_bot_user_id_missing` | control-api's verify response lacks the bot user id: the reader runs a newer release than control-api. That happens when the reader is deployed before control-api, or when control-api is rolled back and the reader is not. Only messages and mentions from people are refused, `verify` codes included; deploy control-api at the reader's release (see [Upgrade order](#upgrade-order)) |
 | `502 channel_ref_missing` | control-api answered the signature check with a 200 that has no `communicationChannelRef`. The reader refuses every request to that URL, including the `url_verification` challenge and button clicks, instead of passing on a message that no `channel-reader` would accept. control-api itself never sends such an answer: a channel without `hostRef` or `credentialsSecretRef` gets `409 slack_target_not_ready`. Check that `WORKFLOW_APPROVAL_READER_CONTROL_API_BASE_URL` points at control-api |
 | `502 control_api_target_incomplete` | As `channel_ref_missing`, for the other field the reader needs from that answer, `hostRef`. The reader log names the missing field; the response body does not |
