@@ -2132,6 +2132,14 @@ describe('Slack bot identity, mentions and per-channel dedupe', () => {
     hostRef: 'host-a-no-token',
     name: 'slack-a-no-token',
   }
+  // Bot A's app on a target whose bot identity check fails, then passes: the test sets
+  // its identity answer per delivery.
+  const TARGET_A_RETRY: FakeSlackTarget = {
+    ...TARGET_A,
+    targetId: 'slack:bot-a-retry',
+    hostRef: 'host-a-retry',
+    name: 'slack-a-retry',
+  }
   // A target whose signing secret does not match: control-api answers 401.
   const TARGET_A_BAD_SIGNATURE: FakeSlackTarget = {
     ...TARGET_A,
@@ -2264,6 +2272,7 @@ describe('Slack bot identity, mentions and per-channel dedupe', () => {
         TARGET_B_OPEN,
         TARGET_NO_ID,
         TARGET_A_NO_TOKEN,
+        TARGET_A_RETRY,
         TARGET_A_BAD_SIGNATURE,
         TARGET_A_OPEN_ALIAS,
         TARGET_NO_HOST_REF,
@@ -2882,6 +2891,44 @@ describe('Slack bot identity, mentions and per-channel dedupe', () => {
     expect(verifyCallsFor(TARGET_A)).toBe(2)
   })
 
+  // The event is marked as seen only after the bot identity check passed, so Slack's
+  // retry of a delivery the reader refused is processed, once.
+  it('a retry after a failed bot identity check is processed', async () => {
+    const payload = slackHumanEvent({
+      eventType: 'message',
+      text: `${mention(BOT_A_USER_ID)} hi`,
+      ts: nextTs(),
+    })
+    controlApi.setSlackIdentityResponse(TARGET_A_RETRY.targetId, {
+      status: 502,
+      body: { error: 'slack_auth_test_failed', providerError: 'invalid_auth' },
+    })
+    const refused = await deliverSlack(TARGET_A_RETRY, payload)
+    expect(refused).toEqual({ status: 502, body: { error: 'slack_auth_test_failed' } })
+    expect(verifyRequestsFor(TARGET_A_RETRY).map(request => request.botIdentity)).toEqual([
+      'required',
+    ])
+    await new Promise(resolve => setTimeout(resolve, 30))
+    expect(channelReader.handoffs).toHaveLength(0)
+
+    controlApi.setSlackIdentityResponse(TARGET_A_RETRY.targetId, {
+      status: 200,
+      body: slackVerifySuccessBody(TARGET_A_RETRY, 'required'),
+    })
+    const processed = await deliverSlack(TARGET_A_RETRY, payload)
+    expect(processed).toEqual({ status: 200, body: { ok: true } })
+    const handoffs = await waitForHandoffs(channelReader, 1)
+    expect(handoffs).toHaveLength(1)
+    expect(handoffs[0]!.host).toBe(TARGET_A_RETRY.hostRef)
+    expect(handoffs[0]!.body).toMatchObject({ kind: 'slack.message', content: 'hi' })
+
+    const again = await deliverSlack(TARGET_A_RETRY, payload)
+    expect(again).toEqual({ status: 200, body: { ok: true, ignored: true } })
+    expect(verifyCallsFor(TARGET_A_RETRY)).toBe(3)
+    await new Promise(resolve => setTimeout(resolve, 30))
+    expect(channelReader.handoffs).toHaveLength(1)
+  })
+
   it('a button click is not treated as an unhandled event', async () => {
     const payload = {
       type: 'block_actions',
@@ -3384,5 +3431,183 @@ describe('Slack bot identity, mentions and per-channel dedupe', () => {
     expect(
       handoffs.map(handoff => [handoff.host, handoff.body.content, handoff.body.mentionedTargetBot])
     ).toEqual(contexts.map(context => [context.target.hostRef, context.content, true]))
+  })
+
+  // Slack also writes a mention as `<@ID|label>`. It is the same user as `<@ID>`.
+  describe('labelled own mention', () => {
+    const OWN_LABELLED = `<@${BOT_A_USER_ID}|bot-a>`
+    const commandHandoff = { kind: 'slack.message', content: '/approve', mentionedTargetBot: true }
+    const chatHandoff = { kind: 'slack.message', content: 'hi', mentionedTargetBot: true }
+    const enrollmentHandoff = { kind: 'slack.enrollment', nonce: '123456' }
+
+    it('counts as the own mention wherever the exact form counts', async () => {
+      const rows: Array<{
+        name: string
+        deliveries: Array<{
+          target: FakeSlackTarget
+          eventType: SlackEventType
+          text: string
+          channel?: string
+          accepted: boolean
+        }>
+        expected: Array<{ host: string; body: Record<string, unknown> }>
+      }> = [
+        {
+          name: 'exact-form control',
+          deliveries: [
+            {
+              target: TARGET_A,
+              eventType: 'message',
+              text: `${mention(BOT_A_USER_ID)} /approve`,
+              accepted: true,
+            },
+          ],
+          expected: [{ host: TARGET_A.hostRef, body: commandHandoff }],
+        },
+        {
+          name: 'leading command mention in a channel',
+          deliveries: [
+            { target: TARGET_A, eventType: 'message', text: `${OWN_LABELLED} /approve`, accepted: true },
+          ],
+          expected: [{ host: TARGET_A.hostRef, body: commandHandoff }],
+        },
+        {
+          name: 'command mention after the command',
+          deliveries: [
+            { target: TARGET_A, eventType: 'message', text: `/approve ${OWN_LABELLED}`, accepted: true },
+          ],
+          expected: [{ host: TARGET_A.hostRef, body: commandHandoff }],
+        },
+        {
+          name: 'leading command mention in a DM',
+          deliveries: [
+            {
+              target: TARGET_A,
+              eventType: 'message',
+              text: `${OWN_LABELLED} /approve`,
+              channel: SLACK_DM_CHANNEL_ID,
+              accepted: true,
+            },
+          ],
+          expected: [
+            {
+              host: TARGET_A.hostRef,
+              body: { ...commandHandoff, providerChannelId: SLACK_DM_CHANNEL_ID },
+            },
+          ],
+        },
+        {
+          name: 'leading chat mention, message',
+          deliveries: [
+            { target: TARGET_A, eventType: 'message', text: `${OWN_LABELLED} hi`, accepted: true },
+          ],
+          expected: [{ host: TARGET_A.hostRef, body: chatHandoff }],
+        },
+        {
+          name: 'leading chat mention, app_mention',
+          deliveries: [
+            { target: TARGET_A, eventType: 'app_mention', text: `${OWN_LABELLED} hi`, accepted: true },
+          ],
+          expected: [{ host: TARGET_A.hostRef, body: chatHandoff }],
+        },
+        {
+          name: 'verify in a channel, flag on',
+          deliveries: [
+            {
+              target: TARGET_A,
+              eventType: 'message',
+              text: `${OWN_LABELLED} verify 123456`,
+              accepted: true,
+            },
+          ],
+          expected: [{ host: TARGET_A.hostRef, body: enrollmentHandoff }],
+        },
+        {
+          name: 'verify in a channel, flag off',
+          deliveries: [
+            {
+              target: TARGET_A_OPEN,
+              eventType: 'message',
+              text: `${OWN_LABELLED} verify 123456`,
+              accepted: true,
+            },
+          ],
+          expected: [{ host: TARGET_A_OPEN.hostRef, body: enrollmentHandoff }],
+        },
+        {
+          name: 'a longer id is another user',
+          deliveries: [
+            {
+              target: TARGET_A,
+              eventType: 'message',
+              text: `<@${BOT_A_USER_ID}X> hi`,
+              accepted: false,
+            },
+            {
+              target: TARGET_A,
+              eventType: 'message',
+              text: `<@${BOT_A_USER_ID}X|bot-x> hi`,
+              accepted: false,
+            },
+            // Witness: the own id is accepted by the same target.
+            { target: TARGET_A, eventType: 'message', text: `${OWN_LABELLED} hi`, accepted: true },
+          ],
+          expected: [{ host: TARGET_A.hostRef, body: chatHandoff }],
+        },
+      ]
+      let ran = 0
+      for (const row of rows) {
+        channelReader.handoffs.length = 0
+        controlApi.slackVerifyCalls.length = 0
+        for (const delivery of row.deliveries) {
+          const response = await deliverHuman(
+            delivery.target,
+            delivery.eventType,
+            delivery.text,
+            nextTs(),
+            delivery.channel
+          )
+          expect(response, `${row.name}: ${delivery.text}`).toEqual(
+            delivery.accepted
+              ? { status: 200, body: { ok: true } }
+              : { status: 200, body: { ok: true, ignored: true } }
+          )
+        }
+        expect(controlApi.slackVerifyCalls, row.name).toHaveLength(row.deliveries.length)
+        await waitForHandoffs(channelReader, row.expected.length)
+        // Exactly the expected hand-offs: an enrolment is never also handed off as a message.
+        expect(channelReader.handoffs, row.name).toHaveLength(row.expected.length)
+        for (const [index, expected] of row.expected.entries()) {
+          expect(channelReader.handoffs[index]!.host, row.name).toBe(expected.host)
+          expect(channelReader.handoffs[index]!.body, row.name).toMatchObject(expected.body)
+        }
+        ran += 1
+      }
+      expect(ran).toBe(rows.length)
+    })
+
+    it('a labelled mention of another bot before verify is not handed off', async () => {
+      const ignored = await deliverHuman(
+        TARGET_A_OPEN,
+        'message',
+        '<@UOTHER|x> verify 123456',
+        nextTs()
+      )
+      expect(ignored).toEqual({ status: 200, body: { ok: true, ignored: true } })
+
+      // Witness: the same text with the own id is handed off by the same target.
+      const enrolled = await deliverHuman(
+        TARGET_A_OPEN,
+        'message',
+        `${OWN_LABELLED} verify 123456`,
+        nextTs()
+      )
+      expect(enrolled).toEqual({ status: 200, body: { ok: true } })
+      expect(verifyCallsFor(TARGET_A_OPEN)).toBe(2)
+      const handoffs = await waitForHandoffs(channelReader, 1)
+      expect(handoffs).toHaveLength(1)
+      expect(handoffs[0]!.host).toBe(TARGET_A_OPEN.hostRef)
+      expect(handoffs[0]!.body).toMatchObject(enrollmentHandoff)
+    })
   })
 })

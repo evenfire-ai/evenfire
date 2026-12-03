@@ -705,4 +705,130 @@ describe('decisionHandler', () => {
       expect(ran).toBe(rows.length)
     })
   })
+
+  // Slack also writes a mention as `<@ID|label>`. It is the same user as `<@ID>`.
+  describe('labelled own mention', () => {
+    const OWN = '<@UBOTA>'
+    const OWN_LABELLED = '<@UBOTA|bot-a>'
+    const OTHER_LABELLED = '<@UOTHER|x>'
+    const options = { botUserId: 'UBOTA' }
+    let sequence = 0
+    const event = (eventType: 'message' | 'app_mention', text: string) => {
+      sequence += 1
+      return {
+        type: 'event_callback',
+        team_id: 'T123',
+        event: {
+          type: eventType,
+          user: 'U123',
+          channel: 'C123',
+          text,
+          ts: `1710000400.${String(sequence).padStart(6, '0')}`,
+        },
+      }
+    }
+
+    it('leads a verify command as the exact form does', () => {
+      // Exact-form control.
+      expect(
+        normalizeSlackEventEnrollment(event('message', `${OWN} verify 123456`), options)
+      ).toMatchObject({ medium: 'slack', nonce: '123456' })
+      expect(
+        normalizeSlackEventEnrollment(event('message', `${OWN_LABELLED} verify 123456`), options)
+      ).toMatchObject({ medium: 'slack', nonce: '123456', providerChannelId: 'C123' })
+      // An enrolment is never also a message to hand to the agent.
+      expect(
+        normalizeSlackEventMessage(event('message', `${OWN_LABELLED} verify 123456`), options)
+      ).toBeNull()
+      // Witness: the message path reads a labelled mention that leads other text.
+      expect(
+        normalizeSlackEventMessage(event('message', `${OWN_LABELLED} hi`), options)
+      ).toMatchObject({ content: `${OWN_LABELLED} hi` })
+    })
+
+    it('a labelled mention of another bot before verify is neither an enrolment nor a message', () => {
+      const text = `${OTHER_LABELLED} verify 123456`
+      expect(normalizeSlackEventEnrollment(event('message', text), options)).toBeNull()
+      expect(normalizeSlackEventMessage(event('message', text), options)).toBeNull()
+      // Witness: the same mention before other text is a message.
+      expect(
+        normalizeSlackEventMessage(event('message', `${OTHER_LABELLED} hi`), options)
+      ).toMatchObject({ content: `${OTHER_LABELLED} hi` })
+    })
+
+    it('is stripped where the exact form is stripped', () => {
+      const rows: Array<{
+        name: string
+        eventType: 'message' | 'app_mention'
+        stripLeadingMention: boolean
+        text: string
+        content: string
+      }> = [
+        {
+          name: 'exact app_mention',
+          eventType: 'app_mention',
+          stripLeadingMention: false,
+          text: `${OWN} hi`,
+          content: 'hi',
+        },
+        {
+          name: 'labelled app_mention',
+          eventType: 'app_mention',
+          stripLeadingMention: false,
+          text: `${OWN_LABELLED} hi`,
+          content: 'hi',
+        },
+        {
+          name: 'labelled accepted message',
+          eventType: 'message',
+          stripLeadingMention: true,
+          text: `${OWN_LABELLED}  hi `,
+          content: 'hi',
+        },
+        {
+          name: 'labelled message without the strip option',
+          eventType: 'message',
+          stripLeadingMention: false,
+          text: `${OWN_LABELLED} hi`,
+          content: `${OWN_LABELLED} hi`,
+        },
+        {
+          name: 'labelled mention of another bot',
+          eventType: 'app_mention',
+          stripLeadingMention: false,
+          text: `${OTHER_LABELLED} hi`,
+          content: `${OTHER_LABELLED} hi`,
+        },
+      ]
+      let ran = 0
+      for (const row of rows) {
+        const result = normalizeSlackEventMessage(event(row.eventType, row.text), {
+          ...options,
+          stripLeadingMention: row.stripLeadingMention,
+        })
+        expect(result?.content, row.name).toBe(row.content)
+        ran += 1
+      }
+      expect(ran).toBe(rows.length)
+    })
+
+    it('a longer id that starts with the own id is another user', () => {
+      expect(
+        normalizeSlackEventEnrollment(event('message', '<@UBOTAX> verify 123456'), options)
+      ).toBeNull()
+      expect(
+        normalizeSlackEventEnrollment(event('message', '<@UBOTAX|bot-x> verify 123456'), options)
+      ).toBeNull()
+      expect(
+        normalizeSlackEventMessage(event('app_mention', '<@UBOTAX> hi'), options)?.content
+      ).toBe('<@UBOTAX> hi')
+      expect(
+        normalizeSlackEventMessage(event('app_mention', '<@UBOTAX|bot-x> hi'), options)?.content
+      ).toBe('<@UBOTAX|bot-x> hi')
+      // Witness: the own id enrols through the same function.
+      expect(
+        normalizeSlackEventEnrollment(event('message', `${OWN} verify 123456`), options)
+      ).toMatchObject({ nonce: '123456' })
+    })
+  })
 })

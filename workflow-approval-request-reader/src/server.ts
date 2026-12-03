@@ -42,6 +42,7 @@ import {
   submitMcpHostDecision,
   submitMcpHostEnrollment,
 } from './mcpHostClient.js'
+import { mentionsOwnBot, startsWithOwnMention, withoutOwnMentions } from './slackMention.js'
 import { verifyTeamsAuthorization } from './teamsAuth.js'
 import { isToolApprovalActionValue } from './toolApprovalAction.js'
 
@@ -322,16 +323,12 @@ function slackEventText(payload: unknown): string {
   return asString(asRecord(asRecord(payload).event).text)
 }
 
-function slackOwnMention(botUserId: string): string {
-  return `<@${botUserId}>`
-}
-
-/** True when the event text starts with the target's own mention, then whitespace or the end. */
+/**
+ * True when the event text starts with the target's own mention (`<@ID>` or
+ * `<@ID|label>`), then whitespace or the end.
+ */
 function slackEventStartsWithMention(payload: unknown, botUserId: string): boolean {
-  const text = slackEventText(payload)
-  const ownMention = slackOwnMention(botUserId)
-  if (!text.startsWith(ownMention)) return false
-  return text.length === ownMention.length || /\s/.test(text.charAt(ownMention.length))
+  return startsWithOwnMention(slackEventText(payload), botUserId)
 }
 
 const SLACK_APPROVAL_COMMAND_WITH_TARGET_RE =
@@ -340,20 +337,20 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 
 /**
  * The text a command is read from: the event text with every mention of the
- * target's own bot removed, whitespace runs collapsed and the ends trimmed. A
- * mention of another id stays, so it never turns into a command here.
+ * target's own bot (`<@ID>` or `<@ID|label>`) removed, whitespace runs collapsed
+ * and the ends trimmed. A mention of another id stays, so it never turns into a
+ * command here.
  */
 function slackCommandText(payload: unknown, botUserId: string): string {
-  return slackEventText(payload)
-    .split(slackOwnMention(botUserId))
-    .join(' ')
-    .replace(/\s+/g, ' ')
-    .trim()
+  return withoutOwnMentions(slackEventText(payload), botUserId).replace(/\s+/g, ' ').trim()
 }
 
-/** True when the event text contains the target's own mention, in any position. */
+/**
+ * True when the event text contains the target's own mention (`<@ID>` or
+ * `<@ID|label>`), in any position.
+ */
 function slackEventMentionsTargetBot(payload: unknown, botUserId: string): boolean {
-  return slackEventText(payload).includes(slackOwnMention(botUserId))
+  return mentionsOwnBot(slackEventText(payload), botUserId)
 }
 
 /**
