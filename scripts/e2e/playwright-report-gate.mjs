@@ -3,7 +3,7 @@
 // lane whose tests were all skipped or filtered out cannot report PASS.
 //
 // Usage: node scripts/e2e/playwright-report-gate.mjs <label> <report.json>
-import { readFileSync } from 'node:fs'
+import { readFileSync, realpathSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 
 const COUNTERS = ['expected', 'unexpected', 'skipped', 'flaky']
@@ -23,6 +23,9 @@ function main([label, reportPath]) {
   return pass ? 0 : 1
 }
 
-if (process.argv[1] === fileURLToPath(import.meta.url)) {
+// Node resolves symlinks in import.meta.url but not in argv[1]. Comparing with
+// the real path of argv[1] keeps a symlinked invocation from silently doing
+// nothing and exiting 0.
+if (process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
   process.exitCode = main(process.argv.slice(2))
 }

@@ -544,8 +544,12 @@ async function main() {
   return 0
 }
 
+// Node resolves symlinks in import.meta.url but not in argv[1]. Comparing with
+// the real path of argv[1] keeps a symlinked invocation from silently doing
+// nothing and exiting 0.
 const invokedDirectly =
-  process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url))
+  process.argv[1] &&
+  fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(import.meta.url))
 
 if (invokedDirectly) {
   main()

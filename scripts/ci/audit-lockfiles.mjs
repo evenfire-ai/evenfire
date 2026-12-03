@@ -14,7 +14,7 @@
 //   audit-lockfiles.mjs [--baseline <file>] [--lockfile <dir>]... [--today YYYY-MM-DD]
 //   audit-lockfiles.mjs --update-baseline --tracking <url> --expires YYYY-MM-DD
 import { execFileSync, spawn } from 'node:child_process'
-import { appendFileSync, readFileSync, writeFileSync } from 'node:fs'
+import { appendFileSync, readFileSync, realpathSync, writeFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import process from 'node:process'
 import { fileURLToPath } from 'node:url'
@@ -287,7 +287,10 @@ async function main() {
   process.exit(failed ? 1 : 0)
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+// Node resolves symlinks in import.meta.url but not in argv[1]. Comparing with
+// the real path of argv[1] keeps a symlinked invocation from silently doing
+// nothing and exiting 0.
+if (process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
   main().catch(error => {
     console.error(`audit-lockfiles: ${error.stack ?? error.message}`)
     process.exit(1)

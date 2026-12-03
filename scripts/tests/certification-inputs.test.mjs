@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import test from 'node:test'
@@ -348,4 +349,20 @@ test('the T2 runbook documents how to prepare every pinned producer input', () =
   for (const name of names) assert.ok(section.includes(name), `runbook subsection must name ${name}`)
   for (const [id] of producers)
     assert.ok(section.includes(`build-producer --producer ${id}`), `runbook subsection must build ${id}`)
+})
+
+test('the CLI rejects invalid input when invoked through a symlinked path', () => {
+  // Node resolves symlinks in import.meta.url but not in argv[1]; an entry-point guard that
+  // compared them verbatim skipped main() and exited 0 without checking anything.
+  const dir = mkdtempSync(join(tmpdir(), 'certification-inputs-symlink-'))
+  try {
+    const alias = join(dir, 'certification-inputs-link.mjs')
+    symlinkSync(cli, alias)
+    const result = spawnSync(process.execPath, [alias, 'not-a-command'], { encoding: 'utf8', timeout: 30000 })
+    assert.equal(result.error, undefined)
+    assert.notEqual(result.status, 0, 'a symlinked CLI must still run its checks')
+    assert.match(result.stderr, /CERTIFICATION_INPUT_ERROR: usage: certification-inputs\.mjs/)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
 })
