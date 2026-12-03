@@ -2,7 +2,7 @@
 # EvenDrive web links from it must treat a loopback base as unconfigured
 # unless its flag is set: outside a developer machine such a link points
 # nowhere. This patch sets the flags that HCC and WRC forward, one per
-# Deployment; other services carry their own flag elsewhere.
+# Deployment; other services may carry their own flag elsewhere.
 # Development only — never copy it into a shared or production overlay.
 apiVersion: apps/v1
 kind: Deployment
