@@ -103,6 +103,12 @@ const TELEGRAM_BOT_A: TelegramGroupBot = {
   botId: 1001,
   username: 'bot_a',
 }
+/** Bot A again, received through a second CommunicationChannel that holds the same bot token. */
+const TELEGRAM_BOT_A2: TelegramGroupBot = {
+  channelName: 'telegram-a2',
+  botId: 1001,
+  username: 'bot_a',
+}
 const TELEGRAM_BOT_B: TelegramGroupBot = {
   channelName: 'telegram-b',
   botId: 1002,
@@ -264,7 +270,7 @@ function editsOf(adapter: ChannelAdapter, messageId: string): EditCall[] {
   return vi.mocked(adapter.editMessage).mock.calls.filter(call => call[1] === messageId)
 }
 
-describe('pending tool approvals are scoped to the receiving CommunicationChannel', () => {
+describe('pending tool approvals are scoped to the receiving bot', () => {
   it("a mentioned /approve to bot A decides A's approval and leaves B's pending", async () => {
     const { reader, rpc } = readerFor('slack')
     await primeSlackApproval(reader, rpc, SLACK_BOT_A, 'approval-a')
@@ -359,6 +365,23 @@ describe('pending tool approvals are scoped to the receiving CommunicationChanne
     await reader.handleMessages([telegramGroupMessage(TELEGRAM_BOT_B, 74, '/approve@bot_b')])
 
     expect(approvedRequestIds(rpc)).toEqual(['approval-a', 'approval-b'])
+  })
+
+  it('channels that share a bot share its pending approval', async () => {
+    const { reader, rpc, sent } = readerFor('telegram')
+
+    vi.mocked(rpc.sendMessage).mockResolvedValueOnce(waitingApproval('approval-a', 'task-a'))
+    await reader.handleMessages([telegramGroupMessage(TELEGRAM_BOT_A, 81, 'run the tool')])
+    expect(rpc.sendMessage).toHaveBeenCalledTimes(1)
+
+    // Another bot id is another bot: its addressed command finds nothing pending.
+    await reader.handleMessages([telegramGroupMessage(TELEGRAM_BOT_B, 82, '/approve@bot_b')])
+    expect(sent.at(-1)?.content).toBe(NO_PENDING_REPLY)
+    expect(rpc.sendApproval).not.toHaveBeenCalled()
+
+    // Bot A through its second channel decides the approval raised through the first.
+    await reader.handleMessages([telegramGroupMessage(TELEGRAM_BOT_A2, 83, '/approve@bot_a')])
+    expect(approvedRequestIds(rpc)).toEqual(['approval-a'])
   })
 
   it('a pending approval and a command without a provider target still match', async () => {

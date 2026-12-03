@@ -1884,8 +1884,9 @@ export class ChannelReader {
     if (msg.channelType !== 'telegram' && !workspaceId) return
 
     // Scope the limiter by provider identity: workspace, user and provider
-    // conversation. Unlike pendingApprovalChannelScope, the key leaves out the
-    // receiving CommunicationChannel on purpose: the limiter only throttles this
+    // conversation. The key leaves out the receiving bot and its
+    // CommunicationChannel on purpose (pendingApprovalChannelScope keeps the bot
+    // for Telegram and the channel otherwise): the limiter only throttles this
     // notice, so two bots in one conversation send one notice per user per TTL.
     // The SEND still targets msg.channelId, which is what replyChannelId hands
     // every other outbound Slack call; only the dedupe identity is provider-scoped.
@@ -1967,10 +1968,13 @@ export class ChannelReader {
     const conversationScope = `${msg.channelType}:${msg.providerIdentity?.providerChannelId || msg.channelId}`
     // One channel-reader serves every CommunicationChannel of its Host, so two
     // bots in one Slack conversation or Telegram group each raise their own
-    // pending approval for the same user. Scope the entry to the receiving
-    // channel so a command or button sent to one bot never decides or replaces
-    // the other bot's approval.
+    // pending approval for the same user. Scope the entry to the receiving bot:
+    // on Telegram its bot id, because channels that share a bot token are one
+    // bot; elsewhere the receiving channel.
     const providerTarget = msg.providerIdentity?.providerTarget
+    if (msg.channelType === 'telegram' && providerTarget?.providerBotId) {
+      return `${conversationScope}:bot:${providerTarget.providerBotId}`
+    }
     if (providerTarget) {
       return `${conversationScope}:${providerTarget.communicationChannelNamespace}/${providerTarget.communicationChannelName}`
     }
