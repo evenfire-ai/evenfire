@@ -91,8 +91,10 @@ export interface AgentConfig {
 
   // Lifetime of a pending approval (ms), from CLERUM_PENDING_APPROVAL_TTL_HOURS
   // (main.ts passes it). Each pause is stamped once with
-  // `now + min(approvalLifetimeMs, approvalTimeout when > 0)`. It has no
-  // default: a pause on an agent built without it throws.
+  // `now + min(approvalLifetimeMs, approvalTimeout when > 0)`. The 168 h
+  // default lives in config.ts only. This field deliberately has none, so an
+  // agent built without it throws on its first pause instead of silently
+  // ignoring the operator's CLERUM_PENDING_APPROVAL_TTL_HOURS.
   approvalLifetimeMs?: number
 }
 
