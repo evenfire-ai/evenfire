@@ -1,5 +1,6 @@
 import {
   DESKTOP_ENVIRONMENT_DEEP_LINK_HOST,
+  DESKTOP_LOGIN_DEEP_LINK_HOST,
   DESKTOP_SETUP_DEEP_LINK_HOST,
   parseDesktopEnvironmentDeepLink,
   parseDesktopSetupDeepLink,
@@ -19,6 +20,11 @@ type EvenfireDeepLinkRouterOptions<TWindow extends RendererTarget> = {
   appProtocol: string
   focusMainWindow: () => void
   getWindow: () => TWindow | null
+  /**
+   * Main's `desktop-login` handler (D8), a built-in route. The router calls it synchronously and
+   * does nothing else with the link: no send, no focus, no queue, no log.
+   */
+  handleDesktopLoginLink: EvenfireDeepLinkHandler
   isRendererReady: () => boolean
   logout: () => Promise<unknown>
   maxPendingUrls?: number
@@ -50,6 +56,23 @@ export function createEvenfireDeepLinkRouter<TWindow extends RendererTarget>(
     return window
   }
 
+  /**
+   * The lower-cased host when `rawUrl` is an app-protocol URL; otherwise null. `handle` and
+   * `enqueuePending` both classify through it, so they agree on every host in any letter case.
+   */
+  const appLinkHost = (rawUrl: string): string | null => {
+    let parsed: URL
+    try {
+      parsed = new URL(rawUrl)
+    } catch {
+      // Not a URL, so no link this router serves: it is dropped, as before. It is not logged,
+      // because the string may carry a code or a token (D18).
+      return null
+    }
+    if (parsed.protocol !== `${appProtocol}:`) return null
+    return parsed.hostname.toLowerCase()
+  }
+
   const reportDroppedPendingUrl = (dropped: string | undefined): void => {
     if (!options.onPendingUrlDropped) return
     let host = 'unknown'
@@ -67,6 +90,11 @@ export function createEvenfireDeepLinkRouter<TWindow extends RendererTarget>(
   }
 
   const enqueuePending = (rawUrl: string): void => {
+    // A desktop-login link is never queued (D8, A3-31): it carries a code, and it would take the
+    // slot of a queued setup link. The links main.ts queues are the ones the app was launched
+    // with, and no attempt (kept in memory only) can be waiting for those.
+    // So it is never evicted either, and `onPendingUrlDropped` never sees one.
+    if (appLinkHost(rawUrl) === DESKTOP_LOGIN_DEEP_LINK_HOST) return
     if (pendingEvenfireUrls.includes(rawUrl)) return
     pendingEvenfireUrls.push(rawUrl)
     if (pendingEvenfireUrls.length > maxPendingUrls) {
@@ -132,20 +160,15 @@ export function createEvenfireDeepLinkRouter<TWindow extends RendererTarget>(
   addRoute('logout', logout)
   addRoute(DESKTOP_ENVIRONMENT_DEEP_LINK_HOST, sendDesktopEnvironmentSetup)
   addRoute(DESKTOP_SETUP_DEEP_LINK_HOST, sendDesktopSetupToken)
+  addRoute(DESKTOP_LOGIN_DEEP_LINK_HOST, options.handleDesktopLoginLink)
   for (const [host, handler] of Object.entries(options.routes)) {
     addRoute(host, handler)
   }
 
   const handle = (rawUrl: string): void => {
-    let parsed: URL
-    try {
-      parsed = new URL(rawUrl)
-    } catch {
-      return
-    }
-    if (parsed.protocol !== `${appProtocol}:`) return
-
-    routes.get(parsed.hostname.toLowerCase())?.(rawUrl)
+    const host = appLinkHost(rawUrl)
+    if (host === null) return
+    routes.get(host)?.(rawUrl)
   }
 
   const drainPending = (): void => {
