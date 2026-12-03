@@ -34,7 +34,7 @@ import {
   communicationChannelInitialTab,
   createCommunicationChannelDraft,
   hasSlackConfig,
-  hasSlackConfigForRequestUrl,
+  hasSlackProviderConfig,
   hasTeamsConfig,
   hasTeamsConfigForRequestUrl,
   hasTelegramConfig,
@@ -252,7 +252,7 @@ export default function EditCommunicationChannelPage() {
   // handle the draft only inherited from the clerum.io/slack-bot-label
   // annotation is not Slack config, which is why this is not hasSlackConfig.
   const slackRequestUrl =
-    draft && hasSlackConfigForRequestUrl(draft)
+    draft && hasSlackProviderConfig(draft)
       ? slackWebhookUrlForChannelName(
           item?.metadata?.name?.trim() || name,
           item?.metadata?.namespace
@@ -508,7 +508,7 @@ export default function EditCommunicationChannelPage() {
             <form className="cu-channel-create-panel" onSubmit={handleSave}>
               {/* Outside the per-step blocks, so it shows on load whatever the
                   step and the provider tab. */}
-              {hasSlackConfig(draft) && draft.slackReplyOnlyWhenMentioned !== true ? (
+              {hasSlackProviderConfig(draft) && draft.slackReplyOnlyWhenMentioned !== true ? (
                 <SlackReplyToAllWarning />
               ) : null}
               <CreateStepFlow

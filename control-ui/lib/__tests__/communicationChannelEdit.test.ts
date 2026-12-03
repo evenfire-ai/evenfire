@@ -3,7 +3,7 @@ import {
   buildCommunicationChannelSpec,
   communicationChannelInitialTab,
   createCommunicationChannelDraft,
-  hasSlackConfigForRequestUrl,
+  hasSlackProviderConfig,
 } from '../communicationChannelEdit'
 import type { CommunicationChannelItem } from '../communicationChannels'
 
@@ -70,10 +70,11 @@ describe('communication channel edit helpers', () => {
     expect(draft.telegramBotHandle).toBe('legacy_bot')
   })
 
-  it('keeps the Slack label annotation out of the Request URL gate and nowhere else', () => {
-    // Only the Request URL and the app manifest ignore an annotation-only bot
-    // handle. The field it fills, the tab the page opens on, and the saved spec
-    // all still honour it, so this pins the split rather than the exclusion alone.
+  it('keeps the Slack label annotation out of the Slack provider gate and the saved spec', () => {
+    // An annotation-only bot handle is not a Slack provider: the Request URL, the
+    // app manifest, the reply-to-all warning and the saved spec all ignore it.
+    // The field it fills and the tab the page opens on still honour it, so this
+    // pins the split rather than the exclusion alone.
     const item = channel({
       metadata: {
         name: 'label-only',
@@ -86,18 +87,84 @@ describe('communication channel edit helpers', () => {
 
     expect(draft.slackBotHandle).toBe('Evenfire')
     expect(draft.slackBotHandleFromAnnotation).toBe(true)
-    expect(hasSlackConfigForRequestUrl(draft)).toBe(false)
+    expect(hasSlackProviderConfig(draft)).toBe(false)
     expect(communicationChannelInitialTab(item)).toBe('slack')
     expect(buildCommunicationChannelSpec(draft)).toEqual({
       hostRef: 'chatllm',
       access: { users: [], teams: [] },
-      slack: [],
-      slackSettings: {
-        botHandle: 'Evenfire',
-        replyOnlyWhenMentioned: false,
-        replyInThreads: false,
-      },
     })
+  })
+
+  it('saves a Telegram channel that carries a Slack label without Slack settings', () => {
+    // Writing slackSettings from the label would make control-api count this
+    // Telegram channel as a Slack channel that replies to all messages.
+    const draft = createCommunicationChannelDraft(
+      channel({
+        metadata: {
+          name: 'telegram-labelled',
+          namespace: 'channels',
+          annotations: { 'clerum.io/slack-bot-label': 'Evenfire' },
+        },
+        spec: {
+          hostRef: 'chatllm',
+          access: { users: [], teams: [] },
+          telegramSettings: { botHandle: '@ops_bot', replyOnlyWhenMentioned: false },
+        },
+      })
+    )
+
+    expect(draft.slackBotHandle).toBe('Evenfire')
+    const spec = buildCommunicationChannelSpec(draft)
+    // Witness: the spec was built with the Telegram provider.
+    expect(spec.hostRef).toBe('chatllm')
+    expect(spec.access).toEqual({ users: [], teams: [] })
+    expect(spec.telegram).toEqual([])
+    expect(spec.telegramSettings?.botHandle).toBe('@ops_bot')
+    expect(spec).not.toHaveProperty('slack')
+    expect(spec).not.toHaveProperty('slackSettings')
+  })
+
+  it('a Slack provider keeps a label-only handle in the saved spec', () => {
+    const label = { 'clerum.io/slack-bot-label': 'Evenfire' }
+    const group = { channelId: 'C1', workspaceId: 'T1', userIds: ['U1'] }
+
+    // Slack groups and the label, no stored handle.
+    const withGroups = createCommunicationChannelDraft(
+      channel({
+        metadata: { name: 'slack-groups', namespace: 'channels', annotations: label },
+        spec: { hostRef: 'chatllm', slack: [group] },
+      })
+    )
+    expect(withGroups.slackBotHandleFromAnnotation).toBe(true)
+    expect(hasSlackProviderConfig(withGroups)).toBe(true)
+    const groupsSpec = buildCommunicationChannelSpec(withGroups)
+    expect(groupsSpec.slack).toEqual([group])
+    expect(groupsSpec.slackSettings?.botHandle).toBe('Evenfire')
+
+    // A stored workspace id and the label.
+    const withWorkspace = createCommunicationChannelDraft(
+      channel({
+        metadata: { name: 'slack-workspace', namespace: 'channels', annotations: label },
+        spec: { hostRef: 'chatllm', slackSettings: { workspaceId: 'T1' } },
+      })
+    )
+    expect(withWorkspace.slackBotHandleFromAnnotation).toBe(true)
+    expect(hasSlackProviderConfig(withWorkspace)).toBe(true)
+    const workspaceSpec = buildCommunicationChannelSpec(withWorkspace)
+    expect(workspaceSpec.slackSettings?.botHandle).toBe('Evenfire')
+    expect(workspaceSpec.slackSettings?.workspaceId).toBe('T1')
+
+    // The label draft once the operator typed into the App Name field, which
+    // clears the annotation flag.
+    const labelOnly = createCommunicationChannelDraft(
+      channel({
+        metadata: { name: 'label-only', namespace: 'channels', annotations: label },
+        spec: { hostRef: 'chatllm' },
+      })
+    )
+    const typed = { ...labelOnly, slackBotHandleFromAnnotation: false }
+    expect(hasSlackProviderConfig(typed)).toBe(true)
+    expect(buildCommunicationChannelSpec(typed).slackSettings?.botHandle).toBe('Evenfire')
   })
 
   it('counts a Slack bot handle that came from the spec, not the annotation', () => {
@@ -114,7 +181,8 @@ describe('communication channel edit helpers', () => {
 
     expect(draft.slackBotHandle).toBe('Evenfire')
     expect(draft.slackBotHandleFromAnnotation).toBe(false)
-    expect(hasSlackConfigForRequestUrl(draft)).toBe(true)
+    expect(hasSlackProviderConfig(draft)).toBe(true)
+    expect(buildCommunicationChannelSpec(draft).slackSettings?.botHandle).toBe('Evenfire')
   })
 
   it('omits inactive provider settings from the saved spec', () => {
