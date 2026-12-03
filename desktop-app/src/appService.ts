@@ -2002,7 +2002,7 @@ export class AppService {
         else console.debug('[profile-origin] saved profiles were not fully read; retain skipped')
       }
     } catch (error) {
-      console.debug('[profile-origin] could not list known environments', {
+      console.warn('[profile-origin] could not list known environments', {
         reason: error instanceof Error ? error.name : 'unknown',
       })
     }

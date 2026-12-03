@@ -226,6 +226,25 @@ describe('a refused origin drops the stored one (ESC-5g)', () => {
   })
 })
 
+describe('startup when the environments cannot be listed', () => {
+  it('warns, skips retain and still refreshes the active REST', async () => {
+    const { harness, service } = await harnessFor()
+    stubProfileOriginFetch({ [REST_A]: ORIGIN[REST_A] })
+    vi.spyOn(harness.runtimeConfig, 'getKnownDesktopRestEndpoints').mockImplementation(() => {
+      throw new Error('synthetic bug')
+    })
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    const debug = vi.spyOn(console, 'debug').mockImplementation(() => undefined)
+
+    await service.initialize()
+
+    const listing = '[profile-origin] could not list known environments'
+    expect(warn).toHaveBeenCalledWith(listing, { reason: 'Error' })
+    expect(debug).not.toHaveBeenCalledWith(listing, expect.anything())
+    await expectCopiedLinkEventually(service, ORIGIN[REST_A])
+  })
+})
+
 describe('the refresh never holds startup or login (ESC-6)', () => {
   it('ESC-6: restore finishes while the refresh never answers', async () => {
     const { service } = await harnessFor()

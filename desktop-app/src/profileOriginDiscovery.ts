@@ -122,14 +122,14 @@ export function refreshProfileOrigin(
     inFlight.add(restKey)
     return fetchAndStore(restKey, client, timeoutMs)
       .catch(error => {
-        console.debug('[profile-origin] discovery failed', {
+        console.warn('[profile-origin] discovery failed', {
           ...restLogFields(restKey),
           reason: failureReason(error),
         })
       })
       .finally(() => inFlight.delete(restKey))
   } catch (error) {
-    console.debug('[profile-origin] discovery skipped', { reason: failureReason(error) })
+    console.warn('[profile-origin] discovery skipped', { reason: failureReason(error) })
     return Promise.resolve()
   }
 }
@@ -154,7 +154,7 @@ export function retainProfileOriginsForRestUrls(restUrls: Iterable<string>): voi
     }
     retainProfileOrigins(restKeys)
   } catch (error) {
-    console.debug('[profile-origin] retain skipped', { reason: failureReason(error) })
+    console.warn('[profile-origin] retain skipped', { reason: failureReason(error) })
   }
 }
 

@@ -714,6 +714,30 @@ describe('discovered Profile UI origin: logs', () => {
     }
   }
 
+  it('an unexpected error in discovery or retain is a warning, not a debug line', async () => {
+    const lines = captureLogs()
+    await useProfile(REST_A)
+
+    await refreshWithBrokenStore(REST_A)
+    const restKey = vi.spyOn(modules.store, 'profileOriginRestKey').mockImplementation(() => {
+      throw new Error('synthetic bug')
+    })
+    await expect(refresh(REST_A)).resolves.toBeUndefined()
+    restKey.mockRestore()
+    const retain = vi.spyOn(modules.store, 'retainProfileOrigins').mockImplementation(() => {
+      throw new Error('synthetic bug')
+    })
+    expect(() => modules.discovery.retainProfileOriginsForRestUrls([REST_A])).not.toThrow()
+    retain.mockRestore()
+
+    for (const message of ['discovery failed', 'discovery skipped', 'retain skipped']) {
+      expect(
+        linesWith(lines, message).map(line => line.level),
+        message
+      ).toEqual(['warn'])
+    }
+  })
+
   it('no discovery log names the REST, only its kind and a hash', async () => {
     const plainRest = 'http://api.plain.example.test'
     const loopbackRest = 'http://127.0.0.1:4919'
