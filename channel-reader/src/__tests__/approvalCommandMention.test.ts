@@ -52,8 +52,8 @@ function rpcClient(): NonNullable<ChannelReaderOptions['rpcClient']> {
     sendMessage: vi.fn(async () => completedResponse),
     getBaseUrl: vi.fn(() => 'http://mcp-host.test'),
     getTaskResult: vi.fn(async () => completedResponse),
-    sendApproval: vi.fn(async () => ({ success: true })),
-    sendDenial: vi.fn(async () => ({ success: true })),
+    sendApproval: vi.fn(async () => ({ success: true as const })),
+    sendDenial: vi.fn(async () => ({ success: true as const })),
     sendWorkflowApprovalDecision: vi.fn(async () => ({ success: true })),
     resolveWorkflowApproval: vi.fn(async () => ({
       approvalRequestId: WORKFLOW_APPROVAL_REQUEST_ID,
@@ -516,9 +516,9 @@ describe('Teams and Telegram text approval commands', () => {
         adapters: new Map([[channelType, adapter]]),
       })
       vi.mocked(rpc.sendMessage).mockResolvedValueOnce(waitingApproval)
-      await reader.handleMessages([message('prime', 'run the tool')])
+      await reader.handleMessages([message('prime', 'run the tool')], 'await')
 
-      await reader.handleMessages([message('bare', '/approve')])
+      await reader.handleMessages([message('bare', '/approve')], 'await')
 
       expect(rpc.authorizeProviderMessage).toHaveBeenCalledTimes(2)
       expect(rpc.sendApproval).toHaveBeenCalledOnce()

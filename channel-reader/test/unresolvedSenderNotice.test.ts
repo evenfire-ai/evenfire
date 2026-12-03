@@ -215,10 +215,13 @@ function buildReader(options: BuildReaderOptions = {}) {
     workspaceId = 'T1',
     providerChannelId = channelId
   ): Promise<ProviderMessageOutcome[]> =>
-    reader.handleMessages([buildMessage(channelId, userId, workspaceId, providerChannelId)])
+    reader.handleMessages(
+      [buildMessage(channelId, userId, workspaceId, providerChannelId)],
+      'await'
+    )
 
   const deliverBatch = async (messages: Message[]): Promise<ProviderMessageOutcome[]> =>
-    reader.handleMessages(messages)
+    reader.handleMessages(messages, 'await')
 
   const runSweep = (): void => {
     ;(reader as unknown as { cleanupStaleApprovals(): void }).cleanupStaleApprovals()

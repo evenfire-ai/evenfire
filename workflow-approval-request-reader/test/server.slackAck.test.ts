@@ -3,6 +3,7 @@
 // reader, the real control-api and channel-reader clients, and fake control-api and
 // channel-reader servers on loopback ports chosen at run time.
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
+import { readFileSync } from 'node:fs'
 import http from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { SLACK_ACK_BUDGET_MS, type ReaderConfig } from '../src/config.js'
@@ -72,11 +73,23 @@ const TARGET_CAPTURE_TWINS: FakeSlackTarget = {
   name: 'slack-ack-capture-twins',
 }
 
-const TRANSIENT: FakeResponse = { status: 503, body: { ok: false, error: 'transient' } }
-const IN_FLIGHT: FakeResponse = {
-  status: 503,
-  body: { ok: false, error: 'provider_event_in_flight' },
+// channel-reader's own hand-off answers, produced by its real hand-off server in
+// channel-reader/src/__tests__/handoffResponseFixtures.test.ts; the reader keeps no copy.
+function channelReaderAnswer(name: string): FakeResponse {
+  return JSON.parse(
+    readFileSync(
+      new URL(
+        `../../channel-reader/src/__tests__/fixtures/slack-handoff-response-${name}.json`,
+        import.meta.url
+      ),
+      'utf8'
+    )
+  ) as FakeResponse
 }
+
+const TRANSIENT = channelReaderAnswer('transient')
+const IN_FLIGHT = channelReaderAnswer('in-flight')
+const ENROLLMENT_ADAPTER_UNAVAILABLE = channelReaderAnswer('enrollment-adapter-unavailable')
 const OK: FakeResponse = { status: 200, body: { ok: true } }
 const RETRY_ANSWER: WebhookAnswer = { status: 503, body: { error: 'channel_reader_retry' } }
 const ACCEPTED: WebhookAnswer = { status: 200, body: { ok: true } }
@@ -371,9 +384,13 @@ describe('Slack acknowledgement after the channel-reader handoff', () => {
     })
 
     // R38: a transient enrollment handoff answers 503 and its entry is deleted.
+    // The answer is the one channel-reader gives an enrollment whose channel has
+    // no Slack adapter.
     channelReader.handoffs.length = 0
     channelReader.endings.length = 0
-    channelReader.setResponder((_handoff, index) => (index === 0 ? TRANSIENT : OK))
+    channelReader.setResponder((_handoff, index) =>
+      index === 0 ? ENROLLMENT_ADAPTER_UNAVAILABLE : OK
+    )
     const enrollment = slackHumanEvent({
       eventType: 'message',
       text: `${mention(BOT_A_USER_ID)} verify 135791`,
@@ -388,7 +405,7 @@ describe('Slack acknowledgement after the channel-reader handoff', () => {
     ])
     expect(warnEntries('slack_handoff_transient')[2]).toMatchObject({
       status: 503,
-      error: 'transient',
+      error: 'slack_adapter_unavailable',
     })
   })
 

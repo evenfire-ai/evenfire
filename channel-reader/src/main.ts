@@ -113,6 +113,13 @@ type ProviderMessageAttemptOutcome = 'handled' | 'transient'
  * or `in_flight` when another attempt of the same event was still running.
  */
 export type ProviderMessageOutcome = ProviderMessageAttemptOutcome | 'in_flight'
+/** How handleMessages runs a tool-approval action value once it is authorized. */
+export type ToolApprovalActionMode = 'await' | 'detach'
+/**
+ * What handleApprovalCommand replies when the approve or deny call threw and
+ * its outcome is unknown: the neutral copy, or the failure text.
+ */
+type ToolApprovalUnknownOutcomeCopy = 'neutral' | 'failure'
 
 /** Stale approval entries are cleaned up after this interval. */
 const PENDING_APPROVAL_TTL_MS = 10 * 60 * 1000 // 10 minutes
@@ -130,6 +137,22 @@ const UNRESOLVED_NOTICE_COPY_TEAMS =
   "I can't accept messages from this Teams account. If you haven't linked it yet on the " +
   'profile UI, open Social channels > Teams and choose Connect Microsoft Teams. ' +
   'If you think you should already have access, contact your admin.'
+/**
+ * Reply to a Slack enrollment whose confirm has no known outcome: the call
+ * threw, or the answer is not one of the chain's refusals. The nonce may
+ * already be consumed, so the reply states neither success nor failure.
+ */
+/**
+ * Reply to a detached tool-approval click whose approve or deny call threw:
+ * mcp-host may have applied the choice, so the reply states neither.
+ */
+const TOOL_APPROVAL_UNCONFIRMED_COPY =
+  'I could not confirm whether your choice was applied. If this task continues or ' +
+  'finishes here, it was applied. If it is still waiting for approval, choose again.'
+const SLACK_ENROLLMENT_UNCONFIRMED_COPY =
+  'I could not confirm whether this Slack account was linked. On the profile UI, open ' +
+  'Social channels > Slack to check. If it is not linked there, request a new code and ' +
+  'send it again.'
 
 /**
  * Profile UI tab that owns the Connect button for a provider.
@@ -550,7 +573,8 @@ export class ChannelReader {
   /**
    * Recently processed provider events keyed by the stable provider event id
    * (scoped to the receiving CommunicationChannel when the message names one),
-   * or by channel message identity.
+   * or by channel message identity. Slack enrollment hand-offs keep their own
+   * `enrollment:` marks here, written when the confirm call starts.
    */
   private processedProviderEvents: Map<string, ProcessedProviderEvent> = new Map()
   /** Unresolved-sender notices already sent, keyed by workspace + user + channel. */
@@ -1210,6 +1234,12 @@ export class ChannelReader {
       const message = this.slackMessageFromHandoff(request)
       if (!message) return { ok: false, status: 400, error: 'invalid_slack_message_handoff' }
       if (request.workflowRunId) {
+        // Without the Slack adapter the result could not be posted: refuse the
+        // hand-off as retryable instead of answering ok for a delivery that
+        // would do nothing.
+        if (!this.adapterForMessage(message)) {
+          return { ok: false, status: 503, error: 'slack_adapter_unavailable' }
+        }
         // The delivery posts its own failure text to the user, so the hand-off
         // is answered at once and the delivery runs detached.
         void this.deliverProviderWorkflowResult(message, request.workflowRunId).catch(err =>
@@ -1217,7 +1247,9 @@ export class ChannelReader {
         )
         return { ok: true }
       }
-      const [outcome] = await this.handleMessages([message])
+      // A tool-approval click is answered once authorized; its approve or deny
+      // call runs detached and reports its own result to the user.
+      const [outcome] = await this.handleMessages([message], 'detach')
       switch (outcome) {
         case 'handled':
           return { ok: true }
@@ -1249,7 +1281,7 @@ export class ChannelReader {
       if (request.workflowRunId) {
         await this.deliverProviderWorkflowResult(message, request.workflowRunId)
       } else {
-        await this.handleMessages([message])
+        await this.handleMessages([message], 'await')
       }
       return { ok: true }
     }
@@ -1393,6 +1425,27 @@ export class ChannelReader {
     }
     const confirmSlackLinkSession = this.rpcClient.confirmSlackLinkSession.bind(this.rpcClient)
 
+    // One mark per provider event and receiving CommunicationChannel: "a confirm
+    // call was started for this event". The reader hands an event off again
+    // after a late answer, and a second confirm of the same nonce would be
+    // refused as consumed while the account is linked. A hand-off without an
+    // event id has no mark and confirms every time.
+    const providerEventId = handoff.providerEventId?.trim()
+    const enrollmentKey = providerEventId
+      ? `enrollment:${providerTarget.communicationChannelNamespace}/${providerTarget.communicationChannelName}:${providerEventId}`
+      : null
+    if (enrollmentKey && this.processedProviderEvents.has(enrollmentKey)) {
+      console.warn(
+        JSON.stringify({
+          level: 'warn',
+          msg: 'slack_enrollment_duplicate_ignored',
+          communicationChannelNamespace: providerTarget.communicationChannelNamespace,
+          communicationChannelName: providerTarget.communicationChannelName,
+        })
+      )
+      return { ok: true }
+    }
+
     // The hand-off is accepted once it is valid and has an adapter. The confirm
     // and the reply run detached: the reply reports the confirm's result to the
     // user, so answering after the confirm only risks a Slack retry of a nonce
@@ -1403,22 +1456,49 @@ export class ChannelReader {
           ? await adapter.getConversationMetadata(handoff.providerChannelId, handoff.providerUserId)
           : {}
 
-      const result = await confirmSlackLinkSession({
-        nonce: handoff.nonce,
-        providerUserId: handoff.providerUserId,
-        providerWorkspaceId: handoff.providerWorkspaceId,
-        providerChannelId: handoff.providerChannelId,
-        providerChannelType:
-          handoff.providerChannelType ?? conversationMetadata.providerChannelType ?? null,
-        providerChannelTitle:
-          handoff.providerChannelTitle ?? conversationMetadata.providerChannelTitle ?? null,
-        providerTarget,
-      })
+      // Checked and written with no await before the confirm call: a hand-off
+      // of the same event accepted while this one read the metadata ends here.
+      // A block that fails before this point leaves no mark, so a later
+      // hand-off of the event runs.
+      if (enrollmentKey) {
+        if (this.processedProviderEvents.has(enrollmentKey)) return
+        this.processedProviderEvents.set(enrollmentKey, { seenAt: Date.now(), state: 'done' })
+      }
+      const profileUrl = config.profileUiUrl?.trim()
+      const unconfirmedCopy = profileUrl
+        ? `${SLACK_ENROLLMENT_UNCONFIRMED_COPY} ${profileSocialChannelUrl(profileUrl, 'slack')}`
+        : SLACK_ENROLLMENT_UNCONFIRMED_COPY
+      let result: Awaited<ReturnType<typeof confirmSlackLinkSession>>
+      try {
+        result = await confirmSlackLinkSession({
+          nonce: handoff.nonce,
+          providerUserId: handoff.providerUserId,
+          providerWorkspaceId: handoff.providerWorkspaceId,
+          providerChannelId: handoff.providerChannelId,
+          providerChannelType:
+            handoff.providerChannelType ?? conversationMetadata.providerChannelType ?? null,
+          providerChannelTitle:
+            handoff.providerChannelTitle ?? conversationMetadata.providerChannelTitle ?? null,
+          providerTarget,
+        })
+      } catch (err) {
+        // The call threw or timed out, possibly after control-api consumed the
+        // nonce: the outcome is unknown, so the reply says so.
+        logCaughtError('error', 'slack_enrollment_confirm_unanswered', err)
+        await adapter.sendMessage(
+          handoff.providerChannelId,
+          unconfirmedCopy,
+          handoff.responseThreadTs || undefined
+        )
+        return
+      }
       await adapter.sendMessage(
         handoff.providerChannelId,
         result.ok
           ? 'Slack identity confirmed.'
-          : 'Slack verification failed. Check that the code is active and try again.',
+          : result.refused
+            ? 'Slack verification failed. Check that the code is active and try again.'
+            : unconfirmedCopy,
         handoff.responseThreadTs || undefined
       )
     })().catch(err => logCaughtError('error', 'slack_enrollment_handoff_failed', err))
@@ -1664,7 +1744,7 @@ export class ChannelReader {
 
     if (allMessages.length > 0) {
       console.log(`[Main] Received ${allMessages.length} message(s)`)
-      await this.handleMessages(allMessages)
+      await this.handleMessages(allMessages, 'await')
     }
 
     // Deliver any pending cron task results
@@ -1685,8 +1765,17 @@ export class ChannelReader {
    * Intercepts /approve and /deny commands when an approval is pending. On Slack,
    * outside a 1:1 DM, a text approval command that does not mention the receiving
    * bot gets a notice and decides nothing.
+   *
+   * `toolApprovalActions` says how a tool-approval action value (a button click)
+   * runs once authorized: `'await'` runs it inside the attempt and reports a
+   * failed approve or deny call as a failure; `'detach'` starts it, ends the
+   * attempt as handled, and reports a call that threw with
+   * TOOL_APPROVAL_UNCONFIRMED_COPY. Only the Slack hand-off detaches.
    */
-  async handleMessages(messages: Message[]): Promise<ProviderMessageOutcome[]> {
+  async handleMessages(
+    messages: Message[],
+    toolApprovalActions: ToolApprovalActionMode
+  ): Promise<ProviderMessageOutcome[]> {
     const outcomes: ProviderMessageOutcome[] = []
     for (const msg of messages) {
       console.log('\n' + '-'.repeat(50))
@@ -1727,7 +1816,7 @@ export class ChannelReader {
       // settles done and still propagates to the caller.
       let outcome: ProviderMessageAttemptOutcome = 'handled'
       try {
-        outcome = await this.handleMessageAttempt(msg)
+        outcome = await this.handleMessageAttempt(msg, toolApprovalActions)
       } finally {
         if (providerEventKey) this.settleProviderEvent(providerEventKey, outcome)
       }
@@ -1751,13 +1840,17 @@ export class ChannelReader {
   }
 
   /** Runs one message that owns its dedupe entry; resolves to the attempt's outcome. */
-  private async handleMessageAttempt(msg: Message): Promise<ProviderMessageAttemptOutcome> {
+  private async handleMessageAttempt(
+    msg: Message,
+    toolApprovalActions: ToolApprovalActionMode
+  ): Promise<ProviderMessageAttemptOutcome> {
     if (msg.providerIdentity && this.rpcClient.authorizeProviderMessage) {
       const authorization = await this.rpcClient.authorizeProviderMessage(msg.providerIdentity)
       if (!authorization.authorized && authorization.reason === 'error') {
-        // The authorization could not be decided (mcp-host unreachable, a non-ok
-        // answer, or mcp-host's own 'error' reason). A later attempt can still
-        // complete the message, so release the event and send no notice.
+        // The authorization could not be decided (mcp-host unreachable, a
+        // retryable status 429/502/503/504, or mcp-host's own 'error' reason). A
+        // later attempt can still complete the message, so release the event and
+        // send no notice. Any other non-ok status is a definitive refusal.
         console.warn(
           `[Main] Authorization of ${msg.channelType} message from ${msg.sender} in ${msg.channelId} failed; releasing it for a retry`
         )
@@ -1786,9 +1879,23 @@ export class ChannelReader {
       return 'handled'
     }
     if (toolApprovalAction) {
+      if (toolApprovalActions === 'detach') {
+        // The click is decided once authorized: the event is done and the
+        // command reports its own result, so a slow approve call cannot hold
+        // the hand-off past the reader's budget.
+        void this.handleApprovalCommand(
+          msg,
+          toolApprovalAction.command,
+          'neutral',
+          toolApprovalAction.actionToken,
+          toolApprovalAction.shellAction
+        ).catch(err => logCaughtError('error', 'slack_tool_approval_click_failed', err))
+        return 'handled'
+      }
       await this.handleApprovalCommand(
         msg,
         toolApprovalAction.command,
+        'failure',
         toolApprovalAction.actionToken,
         toolApprovalAction.shellAction
       )
@@ -1823,7 +1930,11 @@ export class ChannelReader {
       return 'handled'
     }
     if (isToolApprovalTextCommand) {
-      await this.handleApprovalCommand(msg, trimmed.replace(/^\\/, '/') as ToolApprovalDecision)
+      await this.handleApprovalCommand(
+        msg,
+        trimmed.replace(/^\\/, '/') as ToolApprovalDecision,
+        'failure'
+      )
       return 'handled'
     }
 
@@ -2824,6 +2935,7 @@ export class ChannelReader {
   private async handleApprovalCommand(
     msg: Message,
     command: ToolApprovalDecision,
+    unknownOutcomeCopy: ToolApprovalUnknownOutcomeCopy,
     actionToken?: string,
     shellAction?: ShellAction
   ): Promise<void> {
@@ -2862,6 +2974,9 @@ export class ChannelReader {
         this.pendingApprovals.delete(approvalKey)
         await pending.updateStatusAfterDecision?.('Denied. The tool will not be executed.')
         await this.sendReply(msg, 'Denied. The tool will not be executed.')
+      } else if (result.outcomeUnknown && unknownOutcomeCopy === 'neutral') {
+        // The pending approval stays stored, so the user can choose again.
+        await this.sendReply(msg, TOOL_APPROVAL_UNCONFIRMED_COPY)
       } else {
         await this.sendReply(msg, `Failed to send denial: ${result.error ?? 'unknown error'}`)
       }
@@ -2889,7 +3004,13 @@ export class ChannelReader {
           pending.channelId
         )
     if (!result.success) {
-      await this.sendReply(msg, `Failed to send approval: ${result.error ?? 'unknown error'}`)
+      // The pending approval stays stored, so the user can choose again.
+      await this.sendReply(
+        msg,
+        result.outcomeUnknown && unknownOutcomeCopy === 'neutral'
+          ? TOOL_APPROVAL_UNCONFIRMED_COPY
+          : `Failed to send approval: ${result.error ?? 'unknown error'}`
+      )
       return
     }
 
@@ -2946,7 +3067,10 @@ export class ChannelReader {
   }
 
   /**
-   * Remove stale pending approval entries.
+   * Remove stale pending approvals, done provider event entries and unresolved
+   * notice records. An in-flight provider event entry is never removed here:
+   * its seenAt is the start of a running attempt, and only that attempt's
+   * settle ends it (settleProviderEvent).
    */
   private cleanupStaleApprovals(): void {
     const now = Date.now()
@@ -2957,6 +3081,7 @@ export class ChannelReader {
       }
     }
     for (const [key, processed] of this.processedProviderEvents) {
+      if (processed.state === 'in_flight') continue
       if (now - processed.seenAt > PROVIDER_EVENT_DEDUPE_TTL_MS) {
         this.processedProviderEvents.delete(key)
       }
