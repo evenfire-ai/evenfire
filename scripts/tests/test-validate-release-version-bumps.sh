@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# validate-release-version-bumps.mjs on real merges in a throwaway repository, its
-# service list against the roots the pre-commit hook bumps, and its required CI steps.
+# validate-release-version-bumps.mjs in throwaway repositories: service counters move only in a
+# release preparation and never go down, the roots it checks are packageRoots, and its required
+# CI steps.
 set -euo pipefail
 
 REPO_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd -P)"
@@ -41,70 +42,16 @@ expect_run() { # <name> <want-exit> <want-output> <args...>
   fi
 }
 
-mkdir -p "$WORK/repo/scripts/release"
-cd "$WORK/repo"
-git_q init -q -b dev
-cp "$REPO_ROOT/scripts/release/validate-release-version-bumps.mjs" scripts/release/
-for root in control-api control-ui workflow-recipes; do write_package "$root" 0.1.1; done
-mkdir -p control-api/src control-ui/app workflow-recipes/tests/e2e
-echo one >control-api/src/config.ts
-echo one >control-ui/app/page.tsx
-echo one >control-api/README.md
-echo one >workflow-recipes/tests/e2e/flow.ts
-commit_all 'base'
-
-# Two branches reach the same next version with different code; the merge is clean.
-git_q checkout -q -b feature
-echo feature >control-api/src/config.ts
-write_package control-api 0.1.2
-commit_all 'feature'
-git_q checkout -q dev
-echo other >control-api/src/other.ts
-write_package control-api 0.1.2
-commit_all 'dev moves too'
-dev_tip="$(git rev-parse HEAD)"
-git_q merge -q --no-edit feature
-[ "$(git rev-parse HEAD^1)" = "$dev_tip" ] || { echo "FAIL: fixture merge is not a merge commit" >&2; exit 1; }
-git_q tag collision
-
-expect_run 'a clean version collision fails with --all-services' 1 \
-  'control-api code changed but control-api/package.json stayed at 0.1.2' --previous HEAD^1 --all-services
-# The push leg's mode covers only the release packages, so it stays green on the same merge.
-expect_run 'the default mode does not check the other services' 0 'are valid' --previous HEAD^1
-
-# The same merge with a version of its own passes.
-write_package control-api 0.1.3
-commit_all 'bump'
-expect_run 'a version above the base passes' 0 'are valid' --previous "$dev_tip" --all-services
-
-# Directories that differ per service, and files that are not shipped code.
-checkpoint="$(git rev-parse HEAD)"
-echo two >control-ui/app/page.tsx
-commit_all 'ui change'
-expect_run 'a UI service without src/ is covered' 1 \
-  'control-ui code changed but control-ui/package.json stayed at 0.1.1' --previous "$checkpoint" --all-services
-
-checkpoint="$(git rev-parse HEAD)"
-echo two >control-api/README.md
-echo two >workflow-recipes/tests/e2e/flow.ts
-commit_all 'not shipped code'
-expect_run 'files outside the shipped code need no bump' 0 'are valid' --previous "$checkpoint" --all-services
-
-# Fail loud: a service without a package.json cannot pass as unchanged.
-checkpoint="$(git rev-parse HEAD)"
-mv control-api/package.json control-api/package.json.moved
-echo three >control-api/src/config.ts
-commit_all 'code without a package'
-expect_run 'a missing package.json fails instead of passing' 1 \
-  '::error::control-api/package.json is missing at HEAD' --previous "$checkpoint" --all-services
-
-new_fixture() { # <dir> <root...>: a repository with the validator and these packages at 0.1.9
+new_fixture() { # <dir> <root...>: the validator, these packages at 0.1.9 and desktop-app at 0.12.1
   local dir="$WORK/$1" root
   shift
   mkdir -p "$dir/scripts/release"
   cd "$dir"
   git_q init -q -b dev
-  cp "$REPO_ROOT/scripts/release/validate-release-version-bumps.mjs" scripts/release/
+  cp "$REPO_ROOT/scripts/release/"{validate-release-version-bumps,service-counter-roots}.mjs scripts/release/
+  mkdir -p scripts/prettier
+  cp "$REPO_ROOT/scripts/prettier/paths.mjs" scripts/prettier/
+  write_package desktop-app 0.12.1
   for root in "$@"; do
     write_package "$root" 0.1.9
     mkdir -p "$root/src"
@@ -113,448 +60,269 @@ new_fixture() { # <dir> <root...>: a repository with the validator and these pac
   commit_all 'base'
 }
 
-# Versions are ordered numerically: 0.1.10 is above 0.1.9, a lower one reissues numbers.
-new_fixture order control-api rpc-proxy
-checkpoint="$(git rev-parse HEAD)"
+# Branches no longer bump service counters. scripts/release/bump-service-counters.mjs does, in the
+# release preparation: the change that raises desktop-app's version.
+new_fixture branch control-api control-ui
 echo two >control-api/src/code.ts
-write_package control-api 0.1.10
-commit_all 'bump past nine'
-expect_run 'a version above the base passes in numeric order' 0 'are valid' --previous "$checkpoint" --all-services
+echo two >control-ui/src/code.ts
+commit_all 'code with no bump'
+expect_run 'code changed with no bump passes' 0 \
+  'Service counters are valid.' --previous HEAD^ --all-services
 
 checkpoint="$(git rev-parse HEAD)"
 echo three >control-api/src/code.ts
-write_package control-api 0.1.9
-commit_all 'code and a lower version'
-expect_run 'a version below the base fails' 1 \
-  'control-api/package.json went down from 0.1.10 to 0.1.9' --previous "$checkpoint" --all-services
+write_package control-api 0.1.10
+commit_all 'a counter raised on a branch'
+expect_run 'a non-release counter change fails with the reset hint' 1 \
+  '::error::control-api/package.json version changed from 0.1.9 to 0.1.10 outside a release preparation. Service counters are bumped only by scripts/release/bump-service-counters.mjs at release. Reset it with: (cd control-api && npm version --no-git-tag-version 0.1.9)' \
+  --previous "$checkpoint" --all-services
+# The hint works: with it applied, the same change passes.
+(cd control-api && npm version --no-git-tag-version 0.1.9 >/dev/null)
+commit_all 'reset as the hint says'
+expect_run 'the reset hint clears the failure' 0 'are valid' --previous "$checkpoint" --all-services
 
+# The same counter raise beside a raise of desktop-app's version is a release preparation.
+checkpoint="$(git rev-parse HEAD)"
+write_package control-api 0.1.10
+write_package desktop-app 0.12.2
+commit_all 'a release preparation'
+expect_run 'a release preparation may raise counters' 0 'are valid' --previous "$checkpoint" --all-services
+# Only a raise makes one: desktop-app going down does not.
+checkpoint="$(git rev-parse HEAD)"
+write_package control-api 0.1.11
+write_package desktop-app 0.12.1
+commit_all 'a counter raised beside a lower desktop-app version'
+expect_run 'desktop-app going down is not a release preparation' 1 \
+  '::error::control-api/package.json version changed from 0.1.10 to 0.1.11 outside a release preparation' \
+  --previous "$checkpoint" --all-services
+checkpoint="$(git rev-parse HEAD)"
+write_package control-api 0.1.10
+write_package desktop-app 0.12.2
+commit_all 'a release preparation that lowers a counter'
+expect_run 'a release preparation may not lower a counter' 1 \
+  '::error::control-api/package.json went from 0.1.11 to 0.1.10; service counters never go down' \
+  --previous "$checkpoint" --all-services
+# A counter that goes down gets the reset hint too. control-api is not in the release manifest, so
+# its line ends at the npm command.
+down_line="$(node scripts/release/validate-release-version-bumps.mjs --previous "$checkpoint" --all-services 2>&1 | grep '^::error::control-api/' || true)"
+if [ "$down_line" = '::error::control-api/package.json went from 0.1.11 to 0.1.10; service counters never go down. Reset it with: (cd control-api && npm version --no-git-tag-version 0.1.11)' ]; then
+  pass
+else
+  fail "a counter that goes down has no reset hint: [$down_line]"
+fi
+
+# The push leg runs without --all-services. After a merge there is no branch left to reset, so it
+# refuses only a counter that goes down. 0.1.10 is above 0.1.9: versions are ordered as numbers.
+new_fixture push control-api rpc-proxy
+checkpoint="$(git rev-parse HEAD)"
+write_package control-api 0.1.10
+commit_all 'a raise past nine'
+expect_run 'push mode allows a raise' 0 'are valid' --previous "$checkpoint"
+# Witness: the same change fails with --all-services, so the run above read the raise.
+expect_run 'the raise push mode allows fails with --all-services' 1 \
+  '::error::control-api/package.json version changed from 0.1.9 to 0.1.10 outside a release preparation' \
+  --previous "$checkpoint" --all-services
 checkpoint="$(git rev-parse HEAD)"
 write_package rpc-proxy 0.1.8
-commit_all 'only a lower version'
-expect_run 'a lower version with no code change fails' 1 \
-  'rpc-proxy/package.json went down from 0.1.9 to 0.1.8' --previous "$checkpoint" --all-services
-# The push leg's mode compares for equality only: it has no branch left to fix.
-checkpoint="$(git rev-parse HEAD)"
-echo two >rpc-proxy/src/code.ts
-write_package rpc-proxy 0.1.7
-commit_all 'code and a lower version on a release package'
-expect_run 'the default mode does not order versions' 0 'are valid' --previous "$checkpoint"
+commit_all 'a lower counter'
+expect_run 'push mode rejects a lower' 1 \
+  '::error::rpc-proxy/package.json went from 0.1.9 to 0.1.8; service counters never go down' \
+  --previous "$checkpoint"
 
-# A version this check cannot order is refused with an annotation. The patterns are anchored on
-# both ends, so neither form reads as the x.y.z inside it.
-new_fixture unorderable control-api
-for version in 0.2.0-rc.1 v0.2.0; do
-  checkpoint="$(git rev-parse HEAD)"
-  echo "$version" >control-api/src/code.ts
-  write_package control-api "$version"
-  commit_all "move to $version"
-  expect_run "$version is refused" 1 \
-    "::error::cannot order control-api/package.json" --previous "$checkpoint" --all-services
-done
-# A version that did not move needs no ordering: a change beside it asks for a bump, as for any other.
+# packages/workflow-sdk carries a prerelease. A release preparation raises it and keeps the suffix.
+new_fixture prerelease packages/workflow-sdk
+write_package packages/workflow-sdk 1.0.37-beta.0
+commit_all 'a prerelease counter'
 checkpoint="$(git rev-parse HEAD)"
-echo three >control-api/src/code.ts
-commit_all 'code at a version this check cannot order'
-expect_run 'an unorderable version that did not move is an ordinary missing bump' 1 \
-  '::error::control-api code changed but control-api/package.json stayed at v0.2.0' --previous "$checkpoint" --all-services
-# The base's version can be the one this check cannot order.
+write_package packages/workflow-sdk 1.0.38-beta.0
+write_package desktop-app 0.12.2
+commit_all 'a release preparation raising the prerelease counter'
+expect_run 'a prerelease counter is ordered' 0 'are valid' --previous "$checkpoint" --all-services
+# Witnesses: the check reads that counter, and refuses it going down or moving to a version it
+# cannot order against the base.
 checkpoint="$(git rev-parse HEAD)"
-echo four >control-api/src/code.ts
-write_package control-api 0.2.1
-commit_all 'move off a version this check cannot order'
-expect_run 'a version moving off an unorderable one is refused' 1 \
-  '::error::cannot order control-api/package.json: v0.2.0 to 0.2.1' --previous "$checkpoint" --all-services
-
-# A version is quoted in the annotation as one message: a newline in it cannot start a second
-# workflow command.
-new_fixture hostile-version control-api
-checkpoint="$(git rev-parse HEAD)"
-echo two >control-api/src/code.ts
-node -e 'require("fs").writeFileSync("control-api/package.json", JSON.stringify({ name: "control-api", version: "1.0.1\n::warning title=injected::pwn" }) + "\n")'
-commit_all 'a version with a newline'
-expect_run 'a newline in a version stays inside the annotation' 1 \
-  '::error::cannot order control-api/package.json: 0.1.9 to 1.0.1%0A::warning title=injected::pwn' \
+write_package packages/workflow-sdk 1.0.37-beta.0
+write_package desktop-app 0.12.3
+commit_all 'a release preparation lowering the prerelease counter'
+expect_run 'a lower prerelease counter fails' 1 \
+  '::error::packages/workflow-sdk/package.json went from 1.0.38-beta.0 to 1.0.37-beta.0; service counters never go down' \
   --previous "$checkpoint" --all-services
-commands="$(node scripts/release/validate-release-version-bumps.mjs --previous "$checkpoint" --all-services 2>&1 | grep -c '^::' || true)"
-if [ "$commands" -eq 1 ]; then pass; else fail "a hostile version printed $commands workflow commands, want 1"; fi
+checkpoint="$(git rev-parse HEAD)"
+write_package packages/workflow-sdk 1.0.37-rc.0
+write_package desktop-app 0.12.4
+commit_all 'a release preparation moving to another prerelease'
+expect_run 'a counter the check cannot order fails' 1 \
+  '::error::packages/workflow-sdk/package.json went from 1.0.37-beta.0 to 1.0.37-rc.0; service counters never go down' \
+  --previous "$checkpoint" --all-services
 
-# A service the base does not have has no version to collide with, so one pull request can add
-# it and list it. mcp-proxy stands for the new root: the validator's copy lists it.
+# A branch that merges dev after a release preparation carries dev's counters. Its own commits
+# change none, so its merge into dev passes.
+new_fixture catch-up control-api
+git_q checkout -q -b feature
+echo feature >control-api/src/code.ts
+commit_all 'feature work'
+git_q checkout -q dev
+write_package control-api 0.1.10
+write_package desktop-app 0.12.2
+commit_all 'a release preparation'
+git_q checkout -q feature
+git_q merge -q --no-edit dev
+echo more >control-api/src/more.ts
+commit_all 'more feature work after the catch-up'
+git_q checkout -q dev
+git_q merge -q --no-ff --no-edit feature
+expect_run 'catch-up after a release preparation passes' 0 'are valid' --previous HEAD^1 --all-services
+# Witness, and the merge the shallow clone below reads: a counter the branch raises itself after
+# the catch-up still fails.
+git_q checkout -q feature
+write_package control-api 0.1.11
+commit_all 'a counter raised after the catch-up'
+git_q checkout -q dev
+dev_tip="$(git rev-parse HEAD)"
+git_q merge -q --no-ff --no-edit feature
+[ "$(git rev-parse HEAD^1)" = "$dev_tip" ] || { echo "FAIL: fixture merge is not a merge commit" >&2; exit 1; }
+git_q tag counter-merge
+expect_run 'a counter the branch raises after the catch-up fails' 1 \
+  '::error::control-api/package.json version changed from 0.1.10 to 0.1.11 outside a release preparation' \
+  --previous HEAD^1 --all-services
+
+# The release manifest carries external-rest-api's and rpc-proxy's versions, so resetting one of
+# them also restores the manifest, from the base commit: CI passes --previous HEAD^1, which names
+# another commit on the author's branch.
+new_fixture manifest-reset control-api rpc-proxy
+mkdir -p external-rest-api/src
+echo "rpcProxyVersion: '0.1.9'" >external-rest-api/src/releaseManifest.ts
+commit_all 'a release manifest'
+checkpoint="$(git rev-parse HEAD)"
+write_package control-api 0.1.10
+write_package rpc-proxy 0.1.10
+echo "rpcProxyVersion: '0.1.10'" >external-rest-api/src/releaseManifest.ts
+commit_all 'raise a manifest counter and another'
+expect_run 'resetting a release manifest counter also restores the manifest' 1 \
+  "::error::rpc-proxy/package.json version changed from 0.1.9 to 0.1.10 outside a release preparation. Service counters are bumped only by scripts/release/bump-service-counters.mjs at release. Reset it with: (cd rpc-proxy && npm version --no-git-tag-version 0.1.9), then restore the release manifest: git checkout $checkpoint -- external-rest-api/src/releaseManifest.ts" \
+  --previous HEAD^ --all-services
+# Another root's hint stays as it was: its line ends at the npm command.
+control_line="$(node scripts/release/validate-release-version-bumps.mjs --previous HEAD^ --all-services 2>&1 | grep '^::error::control-api/' || true)"
+if [ "$control_line" = '::error::control-api/package.json version changed from 0.1.9 to 0.1.10 outside a release preparation. Service counters are bumped only by scripts/release/bump-service-counters.mjs at release. Reset it with: (cd control-api && npm version --no-git-tag-version 0.1.9)' ]; then
+  pass
+else
+  fail "a root outside the release manifest got another hint: [$control_line]"
+fi
+# Both hints, followed as printed, leave a change that passes with the manifest as it was.
+(cd control-api && npm version --no-git-tag-version 0.1.9 >/dev/null)
+(cd rpc-proxy && npm version --no-git-tag-version 0.1.9 >/dev/null)
+git_q checkout "$checkpoint" -- external-rest-api/src/releaseManifest.ts
+commit_all 'reset as the hints say'
+expect_run 'following the manifest hint passes' 0 'are valid' --previous "$checkpoint" --all-services
+if git diff --quiet "$checkpoint" HEAD -- external-rest-api/src/releaseManifest.ts; then
+  pass
+else
+  fail "following the hint left the release manifest changed: $(git diff "$checkpoint" HEAD -- external-rest-api/src/releaseManifest.ts)"
+fi
+# A release manifest counter that goes down gets the same two hints, and they clear the failure.
+checkpoint="$(git rev-parse HEAD)"
+write_package rpc-proxy 0.1.8
+echo "rpcProxyVersion: '0.1.8'" >external-rest-api/src/releaseManifest.ts
+commit_all 'lower a manifest counter'
+expect_run 'a lower release manifest counter gets the reset and manifest hints' 1 \
+  "::error::rpc-proxy/package.json went from 0.1.9 to 0.1.8; service counters never go down. Reset it with: (cd rpc-proxy && npm version --no-git-tag-version 0.1.9), then restore the release manifest: git checkout $checkpoint -- external-rest-api/src/releaseManifest.ts" \
+  --previous HEAD^
+(cd rpc-proxy && npm version --no-git-tag-version 0.1.9 >/dev/null)
+git_q checkout "$checkpoint" -- external-rest-api/src/releaseManifest.ts
+commit_all 'reset as the went-down hints say'
+expect_run 'following the went-down hints passes' 0 'are valid' --previous "$checkpoint" --all-services
+
+# Fail loud: a root the base has cannot pass as unchanged by losing its package.json.
+new_fixture missing control-api
+checkpoint="$(git rev-parse HEAD)"
+mv control-api/package.json control-api/package.json.moved
+commit_all 'a root without its package.json'
+expect_run 'a missing package.json still fails' 1 \
+  '::error::control-api/package.json is missing at HEAD; restore it, or remove control-api from packageRoots in scripts/prettier/paths.mjs' \
+  --previous "$checkpoint" --all-services
+expect_run 'a missing package.json fails in push mode too' 1 \
+  '::error::control-api/package.json is missing at HEAD' --previous "$checkpoint"
+
+# A root the base does not have has no counter to compare, so one change can add it. mcp-proxy
+# stands for the new root: it is in packageRoots.
 new_fixture new-service control-api
 checkpoint="$(git rev-parse HEAD)"
 write_package mcp-proxy 0.1.1
 mkdir -p mcp-proxy/src
 echo one >mcp-proxy/src/code.ts
-commit_all 'a new listed service'
-expect_run 'a listed service the base does not have passes' 0 'are valid' --previous "$checkpoint" --all-services
-# Witness: that diff was read, and a service the base has is still checked beside the new one.
-echo two >control-api/src/code.ts
-commit_all 'code in a service the base has'
-expect_run 'a service the base has is still checked beside a new one' 1 \
-  'control-api code changed but control-api/package.json stayed at 0.1.9' --previous "$checkpoint" --all-services
-# A rename with the list left as it was fails: the list would silently stop covering the service.
+commit_all 'a new counter root'
+expect_run 'a counter root the base does not have passes' 0 'are valid' --previous "$checkpoint" --all-services
+# Witness: a root the base has is still checked beside the new one.
+write_package control-api 0.1.10
+commit_all 'a raise beside the new root'
+expect_run 'a root the base has is still checked beside a new one' 1 \
+  '::error::control-api/package.json version changed from 0.1.9 to 0.1.10 outside a release preparation' \
+  --previous "$checkpoint" --all-services
+# A rename that leaves packageRoots as it was fails: the check would stop covering the root.
 checkpoint="$(git rev-parse HEAD)"
 git_q mv mcp-proxy mcp-gateway
-commit_all 'rename a listed service'
-expect_run 'renaming a listed service without editing the list fails' 1 \
+commit_all 'rename a counter root'
+expect_run 'renaming a counter root without editing packageRoots fails' 1 \
   '::error::mcp-proxy/package.json is missing at HEAD' --previous "$checkpoint" --all-services
 
-# A rename counts on both sides.
-new_fixture renames control-api
-echo one >control-api/src/renamed.ts
-echo other >control-api/src/moved.ts
-commit_all 'files to rename'
+# A version is quoted in the annotation as one message: a newline in it cannot start a second
+# workflow command. The check cannot order it, so it fails once, as going down, and not again as a
+# change outside a release preparation.
+new_fixture hostile-version control-api
 checkpoint="$(git rev-parse HEAD)"
-git_q mv control-api/src/renamed.ts control-api/src/renamed.test.ts
-commit_all 'a source file becomes a test name'
-expect_run 'a source file renamed to a test name needs a bump' 1 \
-  'control-api code changed but control-api/package.json stayed at 0.1.9' --previous "$checkpoint" --all-services
-checkpoint="$(git rev-parse HEAD)"
-mkdir -p packages/moved
-git_q mv control-api/src/moved.ts packages/moved/moved.ts
-commit_all 'a source file leaves the service'
-expect_run 'a file moved out of a service needs a bump' 1 \
-  'control-api code changed but control-api/package.json stayed at 0.1.9' --previous "$checkpoint" --all-services
+node -e 'require("fs").writeFileSync("control-api/package.json", JSON.stringify({ name: "control-api", version: "1.0.1\n::warning title=injected::pwn" }) + "\n")'
+commit_all 'a version with a newline'
+expect_run 'a newline in a version stays inside the annotation' 1 \
+  '::error::control-api/package.json went from 0.1.9 to 1.0.1%0A::warning title=injected::pwn; service counters never go down' \
+  --previous "$checkpoint" --all-services
+commands="$(node scripts/release/validate-release-version-bumps.mjs --previous "$checkpoint" --all-services 2>&1 | grep -c '^::' || true)"
+if [ "$commands" -eq 1 ]; then pass; else fail "a hostile version printed $commands workflow commands, want 1"; fi
 
-# git quotes a path with a non-ASCII character or a double quote; the check reads it as it is.
-new_fixture quoted-paths control-api
-for name in 'café.ts' 'a"b.ts'; do
-  echo one >"control-api/src/$name"
-  commit_all "add control-api/src/$name"
-  expect_run "control-api/src/$name needs a bump" 1 \
-    'control-api code changed but control-api/package.json stayed at 0.1.9' --previous HEAD^ --all-services
-done
-
-# Test files beside the code need no bump; the code beside them does.
-new_fixture tests-beside control-api control-ui workflow-recipes
-mkdir -p control-ui/components/__tests__/fixtures
-echo one >control-ui/components/__tests__/fixtures/card.ts
-commit_all 'a fixture'
-checkpoint="$(git rev-parse HEAD)"
-mkdir -p control-api/test control-ui/e2e
-echo two >control-api/src/code.test.ts
-echo two >control-api/src/code.spec.tsx
-echo two >control-api/test/route.ts
-echo two >control-ui/components/__tests__/fixtures/card.ts
-echo two >control-ui/e2e/flow.ts
-echo two >workflow-recipes/src/run.testFixtures.ts
-commit_all 'test files only'
-expect_run 'test files under a service directory need no bump' 0 'are valid' --previous "$checkpoint" --all-services
-# Witness: the same directory's code still fails, so the run above read these paths.
-echo two >control-api/src/code.ts
-commit_all 'the code beside them'
-expect_run 'code beside those test files still needs a bump' 1 \
-  'control-api code changed but control-api/package.json stayed at 0.1.9' --previous "$checkpoint" --all-services
-# The test names apply at the service's root, not to a directory that ships.
-new_fixture test-named-source control-api
-mkdir -p control-api/src/test
-echo one >control-api/src/test/helper.ts
-commit_all 'a helper under src'
-checkpoint="$(git rev-parse HEAD)"
-echo two >control-api/src/test/helper.ts
-commit_all 'change the helper'
-expect_run 'a directory named test under src still counts' 1 \
-  'control-api code changed but control-api/package.json stayed at 0.1.9' --previous "$checkpoint" --all-services
-# A package.json edit that leaves the version alone changes what npm installs in the image.
-checkpoint="$(git rev-parse HEAD)"
-printf '{ "name": "control-api", "version": "0.1.9", "dependencies": {} }\n' >control-api/package.json
-commit_all 'a dependency line at the same version'
-expect_run 'a package.json change at the same version needs a bump' 1 \
-  'control-api code changed but control-api/package.json stayed at 0.1.9' --previous "$checkpoint" --all-services
-
-# Dev-only files at a service's root need no bump. Each red row is the witness for the green row
-# before it, in the same fixture: the same name one directory down still needs a bump. A root with
-# a slash in it is here too, because the exclusion reads the path relative to the root.
-new_fixture dev-only control-api channel-reader control-ui host-context-controller mcp-host \
-  mcp-servers/doc-generator profile-ui workflow-recipes
-expect_dev_only() { # <root> <path under the root>
-  local root="$1" path="$2"
-  mkdir -p "$(dirname "$root/$path")" "$(dirname "$root/src/$path")"
-  echo one >"$root/$path"
-  commit_all "add $root/$path"
-  expect_run "$root/$path needs no bump" 0 'are valid' --previous HEAD^ --all-services
-  echo one >"$root/src/$path"
-  commit_all "add $root/src/$path"
-  expect_run "$root/src/$path needs a bump" 1 \
-    "$root code changed but $root/package.json stayed at 0.1.9" --previous HEAD^ --all-services
-}
-expect_dev_only control-api Makefile
-expect_dev_only channel-reader makefile
-expect_dev_only mcp-servers/doc-generator Makefile
-expect_dev_only control-api vitest.config.ts
-expect_dev_only profile-ui vitest.config.mts
-expect_dev_only host-context-controller .env.example
-expect_dev_only control-api scripts/tool.mjs
-expect_dev_only mcp-host scripts/tool.mjs
-expect_dev_only workflow-recipes scripts/tool.sh
-# scripts/ counts in a service that does not keep dev tools there.
-for root in control-ui profile-ui; do
-  mkdir -p "$root/scripts"
-  echo one >"$root/scripts/tool.ts"
-  commit_all "add $root/scripts/tool.ts"
-  expect_run "$root/scripts/tool.ts needs a bump" 1 \
-    "$root code changed but $root/package.json stayed at 0.1.9" --previous HEAD^ --all-services
-done
-
-# The release script writes this file, so a change to it alone needs no bump. Code beside it does.
-new_fixture release-manifest external-rest-api
-echo one >external-rest-api/src/releaseManifest.ts
-commit_all 'a manifest'
-checkpoint="$(git rev-parse HEAD)"
-echo two >external-rest-api/src/releaseManifest.ts
-commit_all 'the manifest moves'
-expect_run 'the release manifest alone needs no bump' 0 'are valid' --previous "$checkpoint" --all-services
-echo two >external-rest-api/src/code.ts
-commit_all 'code beside the manifest'
-expect_run 'code beside the release manifest needs a bump' 1 \
-  'external-rest-api code changed but external-rest-api/package.json stayed at 0.1.9' --previous "$checkpoint" --all-services
-
-# A revert merges into a version below the base, and git revert runs no hook. The check refuses
-# it until the pull request sets the version above the base: the next hook bump would otherwise
-# issue a number that already named the reverted code.
-new_fixture revert control-api
-git_q checkout -q -b feature
-echo two >control-api/src/code.ts
-write_package control-api 0.1.10
-commit_all 'the change to revert'
-git_q checkout -q dev
-git_q merge -q --no-ff --no-edit feature
-merged="$(git rev-parse HEAD)"
-git_q checkout -q -b revert-it
-git_q revert --no-edit -m 1 "$merged" >/dev/null
-git_q checkout -q dev
-git_q merge -q --no-ff --no-edit revert-it
-expect_run 'a clean revert fails until the version is above the base' 1 \
-  'control-api/package.json went down from 0.1.10 to 0.1.9; set it above the base' --previous HEAD^1 --all-services
-write_package control-api 0.1.11
-commit_all 'set the version above the base'
-expect_run 'a revert with the version above the base passes' 0 'are valid' --previous "$merged" --all-services
-
-# Pinned by behavior: a change to each shipped path of each service must fail, naming that
-# service only. This table is separate from the validator's list on purpose. Every service also
-# ships COMMON_SHIPPED. The check counts a service's files apart from its exclusions, so a path
-# that stops counting here means an exclusion reached something an image needs. A directory is
-# probed with a .ts file, so the kinds an exclusion could reach by name are listed as real files
-# too: a stylesheet, images, Dockerfile variants the release builds, and build ignore files.
-SERVICES='channel-reader src .dockerignore
-control-api src Dockerfile.dockerignore
-control-ui app components lib public next.config.js app/globals.css public/brand/logo.svg
-external-rest-api src
-host-context-controller src
-mcp-host src 50-mcp-host-service Dockerfile.full
-mcp-proxy src
-mcp-servers/doc-generator src
-mcp-servers/web-search src
-profile-ui app lib public next.config.js public/brand/logo.png
-rpc-proxy src
-stdio-bridge src
-workflow-recipes src Dockerfile.coordinator'
-COMMON_SHIPPED='Dockerfile package-lock.json tsconfig.json'
-
-# Roots the hook bumps that the check leaves out, each for the reason given.
-#   mcp-servers: the root package of airtable, mongodb and playwright, which wrap upstream images.
-#   packages/workflow-sdk: a prerelease version this check cannot order.
-#   tests/**, workflow-recipes/tests/e2e: test code.
-EXCLUDED_ROOTS='mcp-servers
-packages/workflow-sdk
-tests/e2e
-tests/e2e/fixtures
-tests/e2e/fixtures/mock-mcp-server
-tests/e2e/fixtures/mock-secrets-server
-tests/e2e/fixtures/mock-stdio-mcp-server
-tests/e2e/playwright
-workflow-recipes/tests/e2e'
-
-# Every root the hook bumps is in one of the two lists, and neither names anything else.
-hook_roots="$(node --input-type=module -e \
+# The roots the check covers are counterRoots(), which is packageRoots in scripts/prettier/paths.mjs,
+# in both modes: each root raised outside a release preparation is named once with
+# --all-services, and each root lowered is named once without it.
+package_roots="$(node --input-type=module -e \
   "const { packageRoots } = await import(process.argv[1]); console.log(packageRoots.join('\\n'))" \
-  "$REPO_ROOT/scripts/prettier/paths.mjs")"
-listed_roots="$( { printf '%s\n' "$SERVICES" | cut -d' ' -f1; printf '%s\n' "$EXCLUDED_ROOTS"; } | LC_ALL=C sort)"
-if [ -n "$hook_roots" ] && [ "$(printf '%s\n' "$hook_roots" | LC_ALL=C sort)" = "$listed_roots" ]; then
-  pass
-else
-  fail "the hook's packageRoots differ from this test's lists; in the same change, add the root to SERVICES and the validator, or to EXCLUDED_ROOTS with a reason: $(diff <(printf '%s\n' "$hook_roots" | LC_ALL=C sort) <(printf '%s\n' "$listed_roots") || true)"
-fi
-
-while read -r root paths; do
-  # The real tree has what the table says: a package with an orderable version, and each path.
-  version="$(node -p 'require(process.argv[1]).version' "$REPO_ROOT/$root/package.json")"
-  if printf '%s' "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
-    pass
-  else
-    fail "$root/package.json has version '$version', which the check cannot order"
-  fi
-  for path in $paths $COMMON_SHIPPED; do
-    if [ -n "$(git -C "$REPO_ROOT" ls-files -- "$root/$path" | head -n 1)" ]; then
-      pass
-    else
-      fail "$root/$path has no tracked files, so this table no longer describes the service"
-    fi
-  done
-done <<<"$SERVICES"
-
-shipped_file() { # <root> <path>: the path itself, or a file inside it when the real tree has a directory there
-  if [ -d "$REPO_ROOT/$1/$2" ]; then printf '%s/%s/shipped.ts' "$1" "$2"; else printf '%s/%s' "$1" "$2"; fi
-}
-
-mkdir -p "$WORK/pin/scripts/release"
-cd "$WORK/pin"
-git_q init -q -b dev
-cp "$REPO_ROOT/scripts/release/validate-release-version-bumps.mjs" scripts/release/
-while read -r root paths; do
-  write_package "$root" 0.1.1
-  for path in $paths $COMMON_SHIPPED; do
-    file="$(shipped_file "$root" "$path")"
-    mkdir -p "$(dirname "$file")"
-    echo one >"$file"
-  done
-done <<<"$SERVICES"
-commit_all 'base'
-while read -r root paths; do
-  for path in $paths $COMMON_SHIPPED; do
-    file="$(shipped_file "$root" "$path")"
-    echo two >"$file"
-    commit_all "change $file"
-    expect_run "$file is covered" 1 \
-      "$root code changed but $root/package.json stayed at 0.1.1" --previous HEAD^ --all-services
-    errors="$(node scripts/release/validate-release-version-bumps.mjs --previous HEAD^ --all-services 2>&1 | grep -c '::error::' || true)"
-    if [ "$errors" -eq 1 ]; then pass; else fail "$file: $errors errors, want 1"; fi
-    echo one >"$file"
-    commit_all "restore $file"
-  done
-done <<<"$SERVICES"
-
-# The hook bumps every service that declares a shared runtime package, so the check asks for the
-# same bumps: both read the declarations from package.json. The fixture services declare exactly
-# what the real ones declare, so a consumer added on any branch is expected here with no edit.
-hook_shared="$(sed -n 's/^const SHARED_RUNTIME_PACKAGE_ROOTS = \[\(.*\)\]$/\1/p' "$REPO_ROOT/scripts/precommit/bump-staged-package-versions.mjs")"
-check_shared="$(sed -n 's/^const SHARED_RUNTIME_PACKAGES = \[\(.*\)\]$/\1/p' "$REPO_ROOT/scripts/release/validate-release-version-bumps.mjs")"
-if [ -n "$hook_shared" ] && [ "$hook_shared" = "$check_shared" ]; then
-  pass
-else
-  fail "the hook's shared runtime packages [$hook_shared] differ from the check's [$check_shared]"
-fi
-shared_packages="$(printf '%s\n' "$hook_shared" | tr -d "' " | tr ',' '\n' | sed 's|^packages/||')"
-for shared in $shared_packages; do
-  shared_consumers="$(while read -r root _; do
-    node -e '
-      const manifest = require(process.argv[1])
-      const declared = Object.entries(manifest.dependencies ?? {})
-      const shared = new RegExp(`^file:(\\.\\./)+packages/${process.argv[3]}$`)
-      const hit = declared.find(([, spec]) => shared.test(spec))
-      if (hit) console.log(`${process.argv[2]} ${hit[0]} ${hit[1]}`)
-    ' "$REPO_ROOT/$root/package.json" "$root" "$shared"
-  done <<<"$SERVICES")"
-  while read -r root name spec; do
-    [ -n "$root" ] || continue
-    node -e '
-      const fs = require("fs")
-      const [file, name, spec] = process.argv.slice(1)
-      const manifest = JSON.parse(fs.readFileSync(file, "utf8"))
-      manifest.dependencies = { ...(manifest.dependencies ?? {}), [name]: spec }
-      fs.writeFileSync(file, JSON.stringify(manifest) + "\n")
-    ' "$root/package.json" "$name" "$spec"
-  done <<<"$shared_consumers"
-  mkdir -p "packages/$shared"
-  echo one >"packages/$shared/index.cjs"
-  commit_all "the shared package $shared and its consumers"
-  echo two >"packages/$shared/index.cjs"
-  commit_all "change the shared package $shared"
-  shared_output="$(node scripts/release/validate-release-version-bumps.mjs --previous HEAD^ --all-services 2>&1 || true)"
-  shared_named="$(printf '%s\n' "$shared_output" | sed -n 's/^::error::\(.*\) code changed but .*/\1/p' | LC_ALL=C sort)"
-  shared_expected="$(printf '%s\n' "$shared_consumers" | awk 'NF { print $1 }' | LC_ALL=C sort)"
-  if [ -n "$shared_expected" ] && [ "$shared_named" = "$shared_expected" ]; then
-    pass
-  else
-    fail "packages/$shared: the check names [$shared_named], the services declaring it are [$shared_expected]"
-  fi
-done
-
-# One rule per service in both modes. The default mode checks fewer services, never other files,
-# so for each service it checks, every change gets the same verdict from both modes. The services
-# come from the default mode itself: a service added to it is probed here with no edit.
-run_mode() { # <args...>: MODE_NAMED, the services the check names; a run it cannot read fails
-  local exit_code=0 output errors named
-  output="$(node scripts/release/validate-release-version-bumps.mjs --previous HEAD^ "$@" 2>&1)" || exit_code=$?
-  MODE_NAMED="$(printf '%s\n' "$output" | sed -n 's/^::error::\(.*\) code changed but .*/\1/p' | LC_ALL=C sort | tr '\n' ' ')"
+  "$REPO_ROOT/scripts/prettier/paths.mjs" | LC_ALL=C sort)"
+root_count="$(printf '%s\n' "$package_roots" | wc -l | tr -d ' ')"
+expect_named() { # <name> <message after "<root>/package.json "> <args...>: the check names every root once
+  local name="$1" message="$2" output named errors
+  shift 2
+  output="$(node scripts/release/validate-release-version-bumps.mjs "$@" 2>&1)" || true
+  named="$(printf '%s\n' "$output" | grep -F -- "$message" | sed -n 's|^::error::\(.*\)/package\.json .*|\1|p' | LC_ALL=C sort || true)"
   errors="$(printf '%s\n' "$output" | grep -c '^::error::' || true)"
-  named="$(printf '%s' "$MODE_NAMED" | wc -w)"
-  if [ "$exit_code" -eq 0 ] && [ -z "$MODE_NAMED" ] && printf '%s' "$output" | grep -qF 'are valid'; then
-    return 0
-  elif [ "$exit_code" -eq 1 ] && [ -n "$MODE_NAMED" ] && [ "$errors" -eq $((named)) ]; then
-    return 0
-  fi
-  MODE_NAMED="unreadable run (exit $exit_code): $output"
-  return 1
-}
-while read -r root _; do
-  mkdir -p "$root/src"
-  echo derive >"$root/src/cross-mode-derive.ts"
-done <<<"$SERVICES"
-commit_all 'a file in every service'
-default_services=''
-if run_mode; then default_services="$MODE_NAMED"; fi
-if [ "$default_services" = 'external-rest-api rpc-proxy ' ]; then
-  pass
-else
-  fail "the default mode checks [$default_services], want the services releaseManifest.ts publishes"
-fi
-in_default() { # <services...>: those the default mode checks, in order
-  local service
-  for service in "$@"; do
-    case " $default_services" in *" $service "*) printf '%s ' "$service" ;; esac
-  done
-}
-# Kinds beyond the table's paths and COMMON_SHIPPED: the files each mode used to treat apart.
-CROSS_MODE_KINDS='src/cross.ts src/test/helper.ts Dockerfile.dockerignore
-tsconfig.jwt-contract-tests.json scripts/tool.mjs test/t.ts tests/t.ts e2e/t.ts
-src/x.test.ts src/x.spec.tsx src/__tests__/x.ts src/x.testFixtures.ts README.md src/notes.md
-Makefile makefile vitest.config.ts .env.example'
-cross_files=''
-for root in $default_services; do
-  table_paths="$(printf '%s\n' "$SERVICES" | awk -v root="$root" '$1 == root { $1 = ""; print }')"
-  for path in $table_paths $COMMON_SHIPPED; do cross_files="$cross_files $(shipped_file "$root" "$path")"; done
-  for path in $CROSS_MODE_KINDS; do cross_files="$cross_files $root/$path"; done
-  cross_files="$cross_files $root/package.json"
-done
-# A test file under packages/jwt-key-policy/ counts in neither mode; index.cjs counts in both for
-# the services that declare the package.
-cross_files="$cross_files packages/jwt-key-policy/index.cjs packages/jwt-key-policy/test/crypto-identity.test.cjs external-rest-api/src/releaseManifest.ts"
-agreed_red=0
-agreed_green=0
-probe=0
-for file in $cross_files; do
-  probe=$((probe + 1))
-  mkdir -p "$(dirname "$file")"
-  case "$file" in
-    */package.json) # A dependency edit at the same version; the shared declarations stay.
-      node -e '
-        const fs = require("fs")
-        const [file, probe] = process.argv.slice(1)
-        const manifest = JSON.parse(fs.readFileSync(file, "utf8"))
-        manifest.dependencies = { ...(manifest.dependencies ?? {}), probe }
-        fs.writeFileSync(file, JSON.stringify(manifest) + "\n")
-      ' "$file" "$probe" ;;
-    *) echo "cross $probe" >"$file" ;;
-  esac
-  commit_all "cross-mode $file"
-  if ! run_mode; then fail "$file, default mode: $MODE_NAMED"; continue; fi
-  default_named="$MODE_NAMED"
-  if ! run_mode --all-services; then fail "$file, --all-services: $MODE_NAMED"; continue; fi
-  # shellcheck disable=SC2086 # One word per service.
-  all_named="$(in_default $MODE_NAMED)"
-  if [ "$default_named" != "$all_named" ]; then
-    fail "$file: the default mode names [$default_named], --all-services names [$all_named] of the services both check"
-  else
+  if [ "$root_count" -gt 0 ] && [ "$named" = "$package_roots" ] && [ "$errors" -eq "$root_count" ]; then
     pass
-    if [ -n "$default_named" ]; then agreed_red=$((agreed_red + 1)); else agreed_green=$((agreed_green + 1)); fi
+  else
+    fail "$name: $errors errors for $root_count roots; named roots differ from packageRoots: $(diff <(printf '%s\n' "$package_roots") <(printf '%s\n' "$named") || true)"
   fi
-done
-# Witness: both verdicts occurred, so the agreement above is not two runs that read nothing.
-if [ "$agreed_red" -gt 0 ] && [ "$agreed_green" -gt 0 ]; then
+}
+# shellcheck disable=SC2086 # One word per root.
+new_fixture roots $package_roots
+for root in $package_roots; do write_package "$root" 0.1.10; done
+commit_all 'raise every counter'
+expect_named 'every counter root is checked with --all-services' \
+  'version changed from 0.1.9 to 0.1.10 outside a release preparation' --previous HEAD^ --all-services
+for root in $package_roots; do write_package "$root" 0.1.8; done
+commit_all 'lower every counter'
+expect_named 'every counter root is checked in push mode' \
+  'went from 0.1.10 to 0.1.8; service counters never go down' --previous HEAD^
+
+# Every counter root in the real tree has a version the check can order, so a release can raise it.
+# shellcheck disable=SC2016 # JavaScript source.
+if unorderable="$(node --input-type=module -e '
+  const { readFileSync } = await import("node:fs")
+  const [repo] = process.argv.slice(1)
+  const { packageRoots } = await import(`${repo}/scripts/prettier/paths.mjs`)
+  const { compareVersions } = await import(`${repo}/scripts/release/service-counter-roots.mjs`)
+  for (const root of packageRoots) {
+    const { version } = JSON.parse(readFileSync(`${repo}/${root}/package.json`, "utf8"))
+    if (compareVersions(version, version) !== 0) console.log(`${root}: ${version}`)
+  }
+' "$REPO_ROOT" 2>&1)" && [ -z "$unorderable" ]; then
   pass
 else
-  fail "cross-mode probes: $agreed_red agreed on a missing bump, $agreed_green on none; want both"
+  fail "counter roots in the real tree with a version the check cannot order: $unorderable"
 fi
 
 # The CI steps: in the job the dev ruleset requires, with no filter that could skip them, exactly
@@ -603,14 +371,15 @@ if depth="$(RUBYOPT=--disable=gems ruby -ryaml -e '
   puts depth
 ' "$REPO_ROOT/.github/workflows/ci-public.yml" 2>&1)"; then
   pass
-  git_q -c advice.detachedHead=false clone -q --depth "$depth" --branch collision "file://$WORK/repo" "$WORK/shallow"
+  git_q -c advice.detachedHead=false clone -q --depth "$depth" --branch counter-merge "file://$WORK/catch-up" "$WORK/shallow"
   cd "$WORK/shallow"
   expect_run "the job's fetch depth ($depth) is enough to read the merge base" 1 \
-    'control-api code changed but control-api/package.json stayed at 0.1.2' --previous HEAD^1 --all-services
+    '::error::control-api/package.json version changed from 0.1.10 to 0.1.11 outside a release preparation' \
+    --previous HEAD^1 --all-services
 else
   fail "ci-public.yml: $depth"
 fi
 
 printf 'validate-release-version-bumps: %d checks, %d failed\n' "$TESTS_RUN" "$TESTS_FAILED"
-[ "$TESTS_RUN" -eq 322 ] || { echo "FAIL: expected 322 checks, ran $TESTS_RUN" >&2; exit 1; }
+[ "$TESTS_RUN" -eq 33 ] || { echo "FAIL: expected 33 checks, ran $TESTS_RUN" >&2; exit 1; }
 [ "$TESTS_FAILED" -eq 0 ]
