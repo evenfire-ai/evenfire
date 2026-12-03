@@ -201,6 +201,13 @@ To find and fix the channels that break the rule:
      line that counts `slackChannels`, `unreadableChannels`,
      `violatingChannels` and `workspaceMismatches`.
 
+     A channel whose stored `workspaceId` differs from its bot token's
+     `team_id` also logs one error,
+     `event: slack_shared_workspace_startup_workspace_mismatch`, with
+     `channel`, `storedWorkspaceId` and `workspace` (the token's `team_id`).
+     Correct the channel's workspace id, or save the bot token of the right
+     workspace.
+
      ```bash
      kubectl -n control-plane logs deploy/control-api | grep slack_shared_workspace
      ```
