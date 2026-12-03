@@ -4477,6 +4477,10 @@
   },
   {
     "suite": "gitRead.repositoryLinks.integration.test.ts",
-    "fullName": "git_read repository links (P2–P4) a second hard link is exempt only under a store name and from inside a store (SEC-2)"
+    "fullName": "git_read repository links (P2–P4) a second hard link is exempt only under a store name and never behind a link (SEC-2)"
+  },
+  {
+    "suite": "gitRead.repositoryLinks.integration.test.ts",
+    "fullName": "git_read repository links (P2–P4) git state never reaches an object store, by a link or by where a store sits (SEC-2)"
   }
 ]

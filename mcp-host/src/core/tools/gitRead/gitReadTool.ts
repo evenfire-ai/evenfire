@@ -49,7 +49,7 @@ export const GIT_READ_REFUSALS: Readonly<Record<GitReadRefusalCategory, string>>
   index_path_unsafe:
     "This repository's index names a path outside the worktree, or one that is not UTF-8, so git_read does not read the worktree. Name a revision (for example HEAD) to read committed content.",
   repository_link:
-    "A file or directory in this repository's .git links to a place outside the repository's git directories or into its hooks, so git_read does not read it. Run git with shell_exec instead; the user may be asked to approve it.",
+    "A link or an object store in this repository's .git leads outside the repository's git directories, into its hooks or object store, or onto its git state, so git_read does not read it. Run git with shell_exec instead; the user may be asked to approve it.",
   worktree_link:
     "A directory in this repository's worktree is a link, so git_read does not search the worktree. Name a revision (for example HEAD) to search committed content.",
 }

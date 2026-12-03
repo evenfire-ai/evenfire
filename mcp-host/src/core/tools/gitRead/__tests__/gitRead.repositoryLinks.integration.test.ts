@@ -214,11 +214,12 @@ describe('git_read repository links (P2–P4)', () => {
     expect(await verdict(hookRepo)).toBe('ok')
   })
 
-  it('a second hard link is exempt only under a store name and from inside a store (SEC-2)', async () => {
+  it('a second hard link is exempt only under a store name and never behind a link (SEC-2)', async () => {
     const notes = path.join(fx.root, `notes-s${++counter}.txt`)
     fs.writeFileSync(notes, 'FIRST-FIXTURE-LINE\nSECOND-FIXTURE-LINE\n')
     const leaks = (repo: string): boolean =>
       controlGit(fx.root, repo, 'status').out.includes('SECOND-FIXTURE-LINE')
+    const looseName = path.join('ab', 'c'.repeat(38))
     // A hard link under objects/, read through a linked rebase-merge.
     const linkedDir = freshRepo()
     fs.mkdirSync(path.join(linkedDir, '.git', 'objects', 'zz'))
@@ -226,18 +227,6 @@ describe('git_read repository links (P2–P4)', () => {
     fs.symlinkSync('objects/zz', path.join(linkedDir, '.git', 'rebase-merge'))
     expect(leaks(linkedDir)).toBe(true)
     expect(await verdict(linkedDir)).toBe('directory_outside_workspace')
-    // With no link at all: an alternates entry naming a state directory, or the git dir.
-    for (const nominated of ['rebase-merge', '']) {
-      const repo = freshRepo()
-      fs.mkdirSync(path.join(repo, '.git', 'rebase-merge'))
-      fs.linkSync(notes, path.join(repo, '.git', 'rebase-merge', 'head-name'))
-      fs.writeFileSync(
-        path.join(repo, '.git', 'objects', 'info', 'alternates'),
-        `${path.join(repo, '.git', nominated)}\n`
-      )
-      expect(leaks(repo)).toBe(true)
-      expect(await verdict(repo)).toBe('directory_outside_workspace')
-    }
     // A planted submodule store.
     const planted = freshRepo()
     const module = path.join(planted, '.git', 'modules', 'x')
@@ -247,15 +236,96 @@ describe('git_read repository links (P2–P4)', () => {
     fs.symlinkSync(path.join(module, 'objects', 'zz'), path.join(planted, '.git', 'rebase-merge'))
     expect(leaks(planted)).toBe(true)
     expect(await verdict(planted)).toBe('directory_outside_workspace')
-    // A name git writes in a store, read through a link from git state.
+    // A name git writes in a store, read through a link from git state, or
+    // through a link inside the store that a linked rebase-merge reaches.
     const named = freshRepo()
-    const loose = path.join(named, '.git', 'objects', 'ab', 'c'.repeat(38))
+    const loose = path.join(named, '.git', 'objects', looseName)
     fs.mkdirSync(path.dirname(loose), { recursive: true })
     fs.linkSync(notes, loose)
     fs.mkdirSync(path.join(named, '.git', 'rebase-merge'))
     fs.symlinkSync(loose, path.join(named, '.git', 'rebase-merge', 'head-name'))
     expect(leaks(named)).toBe(true)
     expect(await verdict(named)).toBe('directory_outside_workspace')
+    const inStore = freshRepo()
+    fs.mkdirSync(path.join(inStore, '.git', 'objects', 'ab'))
+    fs.mkdirSync(path.join(inStore, '.git', 'objects', 'zz'))
+    fs.linkSync(notes, path.join(inStore, '.git', 'objects', looseName))
+    fs.symlinkSync(
+      path.join('..', looseName),
+      path.join(inStore, '.git', 'objects', 'zz', 'head-name')
+    )
+    fs.symlinkSync('objects/zz', path.join(inStore, '.git', 'rebase-merge'))
+    expect(leaks(inStore)).toBe(true)
+    expect(await verdict(inStore)).toBe('directory_outside_workspace')
+  })
+
+  it('git state never reaches an object store, by a link or by where a store sits (SEC-2)', async () => {
+    const notes = path.join(fx.root, `notes-p${++counter}.txt`)
+    fs.writeFileSync(notes, 'FIRST-FIXTURE-LINE\nSECOND-FIXTURE-LINE\n')
+    const idLine = path.join(fx.root, `id-p${counter}.txt`)
+    const id = `${'0123456789abcdef'.repeat(2)}01234567`
+    fs.writeFileSync(idLine, `${id}\nrest\n`)
+    const looseName = path.join('ab', 'c'.repeat(38))
+    const leaks = (repo: string): boolean =>
+      controlGit(fx.root, repo, 'status').out.includes('SECOND-FIXTURE-LINE')
+    // Refs take any name, and rev-parse prints a ref file's first line.
+    const printsId = (repo: string, ref: string): boolean =>
+      controlGit(fx.root, repo, 'rev-parse', ref, '--').out.includes(id)
+    const alternate = (repo: string, store: string): void =>
+      fs.writeFileSync(path.join(repo, '.git', 'objects', 'info', 'alternates'), `${store}\n`)
+    // An alternates entry naming a state directory or the git dir, with a
+    // hard-linked state file, or with a state file linked to a store name.
+    for (const nominated of ['rebase-merge', '']) {
+      const repo = freshRepo()
+      fs.mkdirSync(path.join(repo, '.git', 'rebase-merge'))
+      fs.linkSync(notes, path.join(repo, '.git', 'rebase-merge', 'head-name'))
+      alternate(repo, path.join(repo, '.git', nominated))
+      expect(leaks(repo)).toBe(true)
+      expect(await verdict(repo)).toBe('repository_link')
+    }
+    const linkedState = freshRepo()
+    fs.mkdirSync(path.join(linkedState, '.git', 'objects', 'ab'))
+    fs.linkSync(notes, path.join(linkedState, '.git', 'objects', looseName))
+    fs.mkdirSync(path.join(linkedState, '.git', 'rebase-merge'))
+    fs.symlinkSync(
+      path.join('..', 'objects', looseName),
+      path.join(linkedState, '.git', 'rebase-merge', 'head-name')
+    )
+    alternate(linkedState, path.join(linkedState, '.git', 'rebase-merge'))
+    expect(leaks(linkedState)).toBe(true)
+    expect(await verdict(linkedState)).toBe('repository_link')
+    // An alternates entry naming a ref directory: a store name is a ref name.
+    const refStore = freshRepo()
+    fs.mkdirSync(path.join(refStore, '.git', 'refs', 'heads', 'ab'))
+    fs.linkSync(idLine, path.join(refStore, '.git', 'refs', 'heads', looseName))
+    alternate(refStore, path.join(refStore, '.git', 'refs', 'heads'))
+    expect(printsId(refStore, `refs/heads/${looseName}`)).toBe(true)
+    expect(await verdict(refStore)).toBe('repository_link')
+    // The primary store linked onto a ref directory.
+    const primary = freshRepo()
+    const heads = path.join(primary, '.git', 'refs', 'heads')
+    fs.cpSync(path.join(primary, '.git', 'objects'), heads, { recursive: true })
+    fs.rmSync(path.join(primary, '.git', 'objects'), { recursive: true })
+    fs.symlinkSync(heads, path.join(primary, '.git', 'objects'))
+    fs.mkdirSync(path.join(heads, 'ab'), { recursive: true })
+    fs.linkSync(idLine, path.join(heads, looseName))
+    expect(printsId(primary, `refs/heads/${looseName}`)).toBe(true)
+    expect(await verdict(primary)).toBe('repository_link')
+    // A ref directory linked into the store, or above a submodule store.
+    const intoStore = freshRepo()
+    fs.mkdirSync(path.join(intoStore, '.git', 'objects', 'ab'))
+    fs.linkSync(idLine, path.join(intoStore, '.git', 'objects', looseName))
+    fs.symlinkSync('../../objects/ab', path.join(intoStore, '.git', 'refs', 'heads', 'ab'))
+    expect(printsId(intoStore, `refs/heads/${looseName}`)).toBe(true)
+    expect(await verdict(intoStore)).toBe('repository_link')
+    const aboveStore = freshRepo()
+    const module = path.join(aboveStore, '.git', 'modules', 'x')
+    fs.mkdirSync(path.join(module, 'objects', 'ab'), { recursive: true })
+    fs.writeFileSync(path.join(module, 'HEAD'), 'ref: refs/heads/main\n')
+    fs.linkSync(idLine, path.join(module, 'objects', looseName))
+    fs.symlinkSync('../../modules/x', path.join(aboveStore, '.git', 'refs', 'heads', 'up'))
+    expect(printsId(aboveStore, `refs/heads/up/objects/${looseName}`)).toBe(true)
+    expect(await verdict(aboveStore)).toBe('repository_link')
   })
 
   it('a link into protected state is refused', async () => {
@@ -328,7 +398,8 @@ describe('git_read repository links (P2–P4)', () => {
 
   it('a link cycle under .git is walked once', async () => {
     const repo = freshRepo()
-    fs.symlinkSync(path.join(repo, '.git'), path.join(repo, '.git', 'loop'))
+    // Not above hooks or objects: a link there is refused (SEC-1).
+    fs.symlinkSync(path.join(repo, '.git', 'info'), path.join(repo, '.git', 'info', 'loop'))
     expect(await verdict(repo)).toBe('ok')
   })
 

@@ -385,12 +385,17 @@ const STORE_FILE = new RegExp(
  * only confined and not walked. Git must then never reach hooks by another
  * name: a link from elsewhere that resolves into a hooks directory, or a git
  * dir or store inside one, is refused (`repository_link`), since git would
- * read the unjudged hooks links as state. A link to a directory is walked by
- * its realpath. A file with more than one hard link is refused: its other
- * names are not visible. A store file under a name git writes there
- * (`STORE_FILE`) is exempt, since `git clone --local` links those, unless a
- * link from outside every store reaches it: git would then read it under the
- * link's state name. One seen-set ends cycles; one budget bounds the whole walk.
+ * read the unjudged hooks links as state. `repository_link` is decided after the whole walk, so every
+ * other refusal keeps its answer. Object stores are judged as store data,
+ * so the same holds for them: a link from outside every store that resolves
+ * into, onto or above a store is refused, except a git dir's own `objects`
+ * entry linked onto its store (where a store may sit is checked before the
+ * walk: `checkStorePlacement`). A link to a directory is walked by its
+ * realpath. A file with more than one hard link is refused: its other names
+ * are not visible. A store file under a name git writes there (`STORE_FILE`)
+ * is exempt, since `git clone --local` links those, but never behind a link,
+ * which gives it another name. One seen-set ends cycles; one budget bounds the
+ * whole walk.
  *
  * The walk is asynchronous, one directory read at a time, so a large
  * repository does not block the event loop that serves every other
@@ -428,6 +433,22 @@ export async function walkRepositoryLinks(
       store => isWithinDirectory(real, store) && STORE_FILE.test(path.relative(store, real))
     )
   const inStore = (file: string): boolean => objectStores.some(store => isInside(file, store))
+  // A realpath at, inside or above `dir`.
+  const reaches = (target: string, dir: string): boolean =>
+    isInside(target, dir) || isWithinDirectory(dir, target)
+  // A link from outside every store into, onto or above a store would give
+  // store files a state name, and they are judged as store data (SEC-2). The
+  // one exception is a git dir's own `objects` entry linked onto its store.
+  const storeEntries = roots
+    .filter(root => !objectStores.includes(root))
+    .map(root => path.join(root, 'objects'))
+  const storeExposedBy = (child: string, target: string): boolean =>
+    !inStore(child) &&
+    !(storeEntries.includes(child) && objectStores.includes(target)) &&
+    objectStores.some(store => reaches(target, store))
+  // `repository_link` is decided after the whole walk, so any other refusal
+  // the walk finds keeps its answer whatever order the directories list in.
+  let linkRefused = false
   const walk = async (dir: string): Promise<void> => {
     if (Date.now() > deadline) throw new GitReadRefusal('timeout')
     const real = kernelPath(dir)
@@ -450,14 +471,18 @@ export async function walkRepositoryLinks(
         if (underHooks(child)) continue
         const stat = await fs.promises.stat(target)
         if (stat.isDirectory()) await walk(target)
-        else if (stat.nlink > 1 && !(inStore(child) && storeFile(target))) {
-          // A link from outside every store gives its target a state name.
+        else if (stat.nlink > 1) {
+          // A link gives its target another name, which git may read as
+          // state, so a store file's exemption never holds behind one (SEC-2).
           throw new GitReadRefusal('directory_outside_workspace')
         }
-        // After the checks above, so an outside link anywhere keeps its answer.
         // A link into hooks would expose links the walk only confined (SEC-1).
-        if (underHooks(target) || !allowedTargets(child).some(root => isInside(target, root))) {
-          throw new GitReadRefusal('repository_link')
+        if (
+          underHooks(target) ||
+          storeExposedBy(child, target) ||
+          !allowedTargets(child).some(root => isInside(target, root))
+        ) {
+          linkRefused = true
         }
       } else if (dirent.isDirectory()) {
         await walk(child)
@@ -468,7 +493,37 @@ export async function walkRepositoryLinks(
   }
   for (const dir of dirs) await walk(dir)
   // A git dir or store inside hooks would have its own links exempt (SEC-1).
-  if (roots.some(underHooks)) throw new GitReadRefusal('repository_link')
+  if (linkRefused || roots.some(underHooks)) throw new GitReadRefusal('repository_link')
+}
+
+/**
+ * P5b: no object store sits on git state. The walk judges store files as
+ * store data, so a store at or above the git dir or the common dir, or an
+ * alternate on a state directory (`.git/refs/heads`), would let git read a
+ * store file by a state name (SEC-2). The primary store is `<common
+ * dir>/objects` or outside the git dirs; an alternate inside the git dirs must
+ * be inside the primary or a submodule store. Submodule stores are found only
+ * as real `objects` directories under `<common dir>/modules`.
+ */
+export function checkStorePlacement(
+  gitDirs: readonly string[],
+  commonDir: string,
+  objects: string,
+  alternates: readonly string[],
+  submoduleStores: readonly string[]
+): void {
+  const onGitState = (store: string): boolean => gitDirs.some(dir => isInside(store, dir))
+  const misplaced =
+    [objects, ...alternates, ...submoduleStores].some(store =>
+      gitDirs.some(dir => isInside(dir, store))
+    ) ||
+    (onGitState(objects) && objects !== path.join(commonDir, 'objects')) ||
+    alternates.some(
+      store =>
+        onGitState(store) &&
+        ![objects, ...submoduleStores].some(owner => isWithinDirectory(store, owner))
+    )
+  if (misplaced) throw new GitReadRefusal('repository_link')
 }
 
 /** Directories the submodule store scan visits at most. */
@@ -895,11 +950,10 @@ export async function runPreflight(ctx: PreflightContext): Promise<PreflightResu
     if (ctx.params.subcommand === 'worktree_list') {
       await checkLinkedWorktrees(run, { gitDir, topLevel: top }, realRoot, ctx.timeoutMs)
     }
-    const stores = [
-      objects,
-      ...checkAlternates(objects, realRoot),
-      ...submoduleObjectStores(commonDir),
-    ]
+    const alternates = [...checkAlternates(objects, realRoot)]
+    const submoduleStores = submoduleObjectStores(commonDir)
+    checkStorePlacement([gitDir, commonDir], commonDir, objects, alternates, submoduleStores)
+    const stores = [objects, ...alternates, ...submoduleStores]
     await walkRepositoryLinks([gitDir, commonDir, ...stores], realRoot, stores, {
       deadline: Date.now() + ctx.timeoutMs,
       linkRoots: [gitDir, commonDir, objects],
