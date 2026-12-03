@@ -550,7 +550,8 @@ export class ChannelReader {
   /**
    * Recently processed provider events keyed by the stable provider event id
    * (scoped to the receiving CommunicationChannel when the message names one),
-   * or by channel message identity.
+   * or by channel message identity. Slack enrollment hand-offs keep their own
+   * `enrollment:` marks here, written when the confirm call starts.
    */
   private processedProviderEvents: Map<string, ProcessedProviderEvent> = new Map()
   /** Unresolved-sender notices already sent, keyed by workspace + user + channel. */
@@ -1393,6 +1394,27 @@ export class ChannelReader {
     }
     const confirmSlackLinkSession = this.rpcClient.confirmSlackLinkSession.bind(this.rpcClient)
 
+    // One mark per provider event and receiving CommunicationChannel: "a confirm
+    // call was started for this event". The reader hands an event off again
+    // after a late answer, and a second confirm of the same nonce would be
+    // refused as consumed while the account is linked. A hand-off without an
+    // event id has no mark and confirms every time.
+    const providerEventId = handoff.providerEventId?.trim()
+    const enrollmentKey = providerEventId
+      ? `enrollment:${providerTarget.communicationChannelNamespace}/${providerTarget.communicationChannelName}:${providerEventId}`
+      : null
+    if (enrollmentKey && this.processedProviderEvents.has(enrollmentKey)) {
+      console.warn(
+        JSON.stringify({
+          level: 'warn',
+          msg: 'slack_enrollment_duplicate_ignored',
+          communicationChannelNamespace: providerTarget.communicationChannelNamespace,
+          communicationChannelName: providerTarget.communicationChannelName,
+        })
+      )
+      return { ok: true }
+    }
+
     // The hand-off is accepted once it is valid and has an adapter. The confirm
     // and the reply run detached: the reply reports the confirm's result to the
     // user, so answering after the confirm only risks a Slack retry of a nonce
@@ -1403,6 +1425,14 @@ export class ChannelReader {
           ? await adapter.getConversationMetadata(handoff.providerChannelId, handoff.providerUserId)
           : {}
 
+      // Checked and written with no await before the confirm call: a hand-off
+      // of the same event accepted while this one read the metadata ends here.
+      // A block that fails before this point leaves no mark, so a later
+      // hand-off of the event runs.
+      if (enrollmentKey) {
+        if (this.processedProviderEvents.has(enrollmentKey)) return
+        this.processedProviderEvents.set(enrollmentKey, { seenAt: Date.now(), state: 'done' })
+      }
       const result = await confirmSlackLinkSession({
         nonce: handoff.nonce,
         providerUserId: handoff.providerUserId,

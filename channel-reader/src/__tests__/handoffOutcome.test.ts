@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { SlackAdapter } from '../channels/slack'
 import type {
   SlackEnrollmentHandoff,
   SlackMessageHandoff,
@@ -660,5 +661,160 @@ describe('Slack hand-offs that report their own failures', () => {
       .filter(line => line.includes('"msg":"slack_enrollment_handoff_failed"'))
     expect(failureLines).toHaveLength(1)
     expect(unreachable.sent).toHaveLength(0)
+  })
+
+  it('one enrollment event is confirmed once', async () => {
+    quietLogs()
+    const confirmPath = '/v1/runtime/workflow-approval-mediums/link-sessions/confirm'
+    const confirmed = 'Slack identity confirmed.'
+    const eventId = 'slack:T0FIXTURE:D0FIXTURE:enroll-1'
+    const duplicateLines = (): string[] =>
+      vi
+        .mocked(console.warn)
+        .mock.calls.map(call => String(call[0]))
+        .filter(line => line.includes('"msg":"slack_enrollment_duplicate_ignored"'))
+
+    // R132: the same event handed off again after the first confirm started is
+    // answered ok and starts nothing.
+    const late = harness()
+    const confirmation = deferred<Response>()
+    late.host.confirm = () => confirmation.promise
+    await expect(
+      late.reader.handleSlackHandoff(enrollmentHandoff({ providerEventId: eventId }))
+    ).resolves.toEqual({ ok: true })
+    expect(late.host.count(confirmPath)).toBe(1)
+    await expect(
+      late.reader.handleSlackHandoff(enrollmentHandoff({ providerEventId: eventId }))
+    ).resolves.toEqual({ ok: true })
+    confirmation.resolve(json(200, { ok: true }))
+    await flush()
+    expect(late.host.count(confirmPath)).toBe(1)
+    expect(late.sent.map(reply => reply.content)).toEqual([confirmed])
+    expect(duplicateLines()).toHaveLength(1)
+
+    // R132: two hand-offs of one event accepted while both still read the
+    // conversation metadata: the second block ends before its confirm.
+    const reading = harness()
+    const metadata = deferred<{ providerChannelType?: string }>()
+    const readingSent: string[] = []
+    const slackAdapter = Object.assign(Object.create(SlackAdapter.prototype) as SlackAdapter, {
+      channelType: 'slack' as const,
+      getConversationMetadata: vi.fn(() => metadata.promise),
+      sendMessage: vi.fn(async (_channelId: string, content: string) => {
+        readingSent.push(content)
+        return 'sent'
+      }),
+    })
+    ;(reading.reader as unknown as { adapters: Map<string, ChannelAdapter> }).adapters.set(
+      'slack',
+      slackAdapter
+    )
+    await expect(
+      reading.reader.handleSlackHandoff(enrollmentHandoff({ providerEventId: eventId }))
+    ).resolves.toEqual({ ok: true })
+    await expect(
+      reading.reader.handleSlackHandoff(enrollmentHandoff({ providerEventId: eventId }))
+    ).resolves.toEqual({ ok: true })
+    // Liveness witness: both blocks were started and read the metadata.
+    expect(slackAdapter.getConversationMetadata).toHaveBeenCalledTimes(2)
+    expect(reading.host.count(confirmPath)).toBe(0)
+    metadata.resolve({ providerChannelType: 'im' })
+    await flush()
+    expect(reading.host.count(confirmPath)).toBe(1)
+    expect(readingSent).toEqual([confirmed])
+
+    // R131: a 503 before accept writes no mark, so the retry confirms.
+    const retried = harness({ withAdapter: false })
+    await expect(
+      retried.reader.handleSlackHandoff(enrollmentHandoff({ providerEventId: eventId }))
+    ).resolves.toEqual({ ok: false, status: 503, error: 'slack_adapter_unavailable' })
+    expect(retried.entries.size).toBe(0)
+    ;(retried.reader as unknown as { adapters: Map<string, ChannelAdapter> }).adapters.set(
+      'slack',
+      retried.adapter
+    )
+    await expect(
+      retried.reader.handleSlackHandoff(enrollmentHandoff({ providerEventId: eventId }))
+    ).resolves.toEqual({ ok: true })
+    await flush()
+    expect(retried.host.count(confirmPath)).toBe(1)
+    expect(retried.sent.map(reply => reply.content)).toEqual([confirmed])
+
+    // R139: hand-offs without an event id have no mark and confirm every time.
+    const noEventId = harness()
+    await noEventId.reader.handleSlackHandoff(enrollmentHandoff())
+    await noEventId.reader.handleSlackHandoff(enrollmentHandoff())
+    await flush()
+    expect(noEventId.host.count(confirmPath)).toBe(2)
+    expect(noEventId.entries.size).toBe(0)
+
+    // R138: the code sent again is a new event id: the confirm runs again.
+    const resent = harness()
+    await resent.reader.handleSlackHandoff(enrollmentHandoff({ providerEventId: eventId }))
+    await flush()
+    await resent.reader.handleSlackHandoff(
+      enrollmentHandoff({ providerEventId: 'slack:T0FIXTURE:D0FIXTURE:enroll-2' })
+    )
+    await flush()
+    expect(resent.host.count(confirmPath)).toBe(2)
+
+    // R146: one event handed off by two CommunicationChannels of one Host
+    // confirms once per channel; a repeat on one of them adds none.
+    const two = harness()
+    const sentBy: Record<string, string[]> = { a: [], b: [] }
+    const channelAdapter = (name: 'a' | 'b'): ChannelAdapter => ({
+      channelType: 'slack',
+      connect: vi.fn(async () => undefined),
+      disconnect: vi.fn(async () => undefined),
+      fetchMessages: vi.fn(async () => []),
+      sendMessage: vi.fn(async (_channelId: string, content: string) => {
+        sentBy[name]!.push(content)
+        return 'sent'
+      }),
+      editMessage: vi.fn(async () => undefined),
+    })
+    const internals = two.reader as unknown as {
+      adapters: Map<string, ChannelAdapter>
+      adapterKeysByCommunicationChannel: Map<string, string>
+    }
+    internals.adapters.set('slack:a', channelAdapter('a'))
+    internals.adapters.set('slack:b', channelAdapter('b'))
+    internals.adapterKeysByCommunicationChannel.set('slack:channels/slack-a', 'slack:a')
+    internals.adapterKeysByCommunicationChannel.set('slack:channels/slack-b', 'slack:b')
+    const onChannel = (name: string): SlackEnrollmentHandoff =>
+      enrollmentHandoff({
+        providerEventId: eventId,
+        providerTarget: {
+          hostRef: 'test-host',
+          communicationChannelNamespace: 'channels',
+          communicationChannelName: name,
+        },
+      })
+    await two.reader.handleSlackHandoff(onChannel('slack-a'))
+    await two.reader.handleSlackHandoff(onChannel('slack-b'))
+    await flush()
+    const confirmRefs = (): unknown[] =>
+      two.host.requests
+        .filter(request => request.path === confirmPath)
+        .map(
+          request => (request.body as { communicationChannelRef: string }).communicationChannelRef
+        )
+    expect(confirmRefs()).toEqual(['channels/slack-a', 'channels/slack-b'])
+    expect(sentBy).toEqual({ a: [confirmed], b: [confirmed] })
+    await expect(two.reader.handleSlackHandoff(onChannel('slack-a'))).resolves.toEqual({
+      ok: true,
+    })
+    await flush()
+    expect(confirmRefs()).toHaveLength(2)
+    expect(sentBy).toEqual({ a: [confirmed], b: [confirmed] })
+    // The repeat on slack-a was refused at accept.
+    expect(duplicateLines()).toHaveLength(2)
+
+    // The marks are done entries keyed by the receiving channel and event id.
+    expect(late.entries.get(`enrollment:channels/${TARGET}:${eventId}`)?.state).toBe('done')
+    expect([...two.entries.entries()]).toEqual([
+      [`enrollment:channels/slack-a:${eventId}`, expect.objectContaining({ state: 'done' })],
+      [`enrollment:channels/slack-b:${eventId}`, expect.objectContaining({ state: 'done' })],
+    ])
   })
 })
