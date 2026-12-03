@@ -256,7 +256,7 @@ local key data.
 - `CONTROL_API_DESKTOP_EXTERNAL_REST_API_BASE_URL`: desktop runtime external-rest-api URL registered with invitation flows.
 - `CONTROL_API_DESKTOP_RPC_PROXY_BASE_URL`: desktop runtime rpc-proxy URL registered with invitation flows.
 - `CONTROL_API_DESKTOP_PROFILE_UI_BASE_URL`: profile-ui URL used for invitation links, desktop setup and EvenDrive share links (`GET /api/v1/gfs/links`).
-- `CONTROL_API_ALLOW_LOOPBACK_PROFILE_UI`: local dev clusters only. When exactly `true`, share links may use a Profile UI base that only the opening machine reaches (loopback, `localhost`); otherwise such a base makes `GET /api/v1/gfs/links` answer 503.
+- `CONTROL_API_ALLOW_LOOPBACK_PROFILE_UI`: local dev clusters only. When `true` (surrounding whitespace ignored; any other value, including `TRUE` or `1`, leaves it off), share links may use a Profile UI base that only the opening machine reaches (loopback, `localhost`); otherwise such a base makes `GET /api/v1/gfs/links` answer 503.
 - `CONTROL_API_DESKTOP_APP_NAME`: desktop app name associated with invitation flow configs.
 
 Issuance and image controls:

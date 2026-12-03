@@ -904,10 +904,10 @@ export const config: Config = {
   desktopProfileUiBaseUrl:
     process.env.CONTROL_API_DESKTOP_PROFILE_UI_BASE_URL || 'http://127.0.0.1:3001',
   // Lets share links point at a Profile UI that only the opening machine can
-  // reach (local dev clusters). Only the literal 'true' enables it, and any
-  // other value degrades to off instead of failing boot: a typo must cost the
-  // links, never the whole control plane.
-  allowLoopbackProfileUi: process.env.CONTROL_API_ALLOW_LOOPBACK_PROFILE_UI === 'true',
+  // reach (local dev clusters). Only 'true' enables it (surrounding whitespace
+  // ignored, as in HCC and WRC), and any other value degrades to off instead of
+  // failing boot: a typo must cost the links, never the whole control plane.
+  allowLoopbackProfileUi: process.env.CONTROL_API_ALLOW_LOOPBACK_PROFILE_UI?.trim() === 'true',
   desktopAppName: process.env.CONTROL_API_DESKTOP_APP_NAME || 'Evenfire',
   // Narrow, explicit elevation switch. Missing/false is intentionally OFF;
   // this must not inherit registry, password-seeding, or generic deploy mode.

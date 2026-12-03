@@ -20,13 +20,16 @@ describe(KEY, () => {
     expect(config.allowLoopbackProfileUi).toBe(false)
   })
 
-  it('enables only on the exact value true', async () => {
-    process.env[KEY] = 'true'
-    const { config } = await import('../src/config.js')
-    expect(config.allowLoopbackProfileUi).toBe(true)
-  })
+  it.each(['true', ' true', 'true ', '\ttrue\n'])(
+    'enables on %j (true, surrounding whitespace ignored)',
+    async value => {
+      process.env[KEY] = value
+      const { config } = await import('../src/config.js')
+      expect(config.allowLoopbackProfileUi).toBe(true)
+    }
+  )
 
-  it.each(['', 'TRUE', '1', 'yes', 'false', ' true'])(
+  it.each(['', ' ', 'TRUE', 'True', '1', 'yes', 'false', 't rue', 'true1'])(
     'treats %j as disabled without failing boot',
     async value => {
       process.env[KEY] = value
