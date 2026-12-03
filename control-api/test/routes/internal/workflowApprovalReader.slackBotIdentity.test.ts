@@ -164,6 +164,27 @@ async function withRawSlackAnswer(
   }
 }
 
+/**
+ * Points the Slack API root at a port that was just listened on and closed,
+ * so a request to it fails before Slack answers. The URL is built from the
+ * port the closed listener was given; the root is restored afterwards.
+ */
+async function withClosedSlackPort(run: (root: string) => Promise<void>): Promise<void> {
+  const closed = createServer()
+  closed.listen(0, '127.0.0.1')
+  await once(closed, 'listening')
+  const { port } = closed.address() as AddressInfo
+  await new Promise<void>(resolve => closed.close(() => resolve()))
+  const root = `http://127.0.0.1:${port}/api`
+  const previous = config.workflowApprovalSlackApiRoot
+  config.workflowApprovalSlackApiRoot = root
+  try {
+    await run(root)
+  } finally {
+    config.workflowApprovalSlackApiRoot = previous
+  }
+}
+
 describe('verify-signature reads the target bot identity with auth.test when required', () => {
   let gateway: MockGateway
   let app: ReturnType<typeof createApp>
@@ -293,6 +314,25 @@ describe('verify-signature reads the target bot identity with auth.test when req
       })
     }
   )
+
+  it('a network failure before Slack answers auth.test answers 500', async () => {
+    const targetId = await seedSlackTarget(gateway)
+    const fetchSpy = vi.spyOn(globalThis, 'fetch')
+    try {
+      await withClosedSlackPort(async root => {
+        const res = await verifySignature(app, targetId)
+
+        // A connection that never reached Slack is not a Slack verdict on
+        // the token: it is thrown and answered by the error handler.
+        expect(res.status).toBe(500)
+        // Witness: the one request went to auth.test on the closed port.
+        expect(fetchSpy).toHaveBeenCalledTimes(1)
+        expect(fetchSpy.mock.calls[0]![0]).toBe(`${root}/auth.test`)
+      })
+    } finally {
+      fetchSpy.mockRestore()
+    }
+  })
 
   it('the success body carries botUserId and keeps every base field', async () => {
     const targetId = await seedSlackTarget(gateway)

@@ -172,6 +172,27 @@ async function withRawSlackAnswer(
   }
 }
 
+/**
+ * Points the Slack API root at a port that was just listened on and closed,
+ * so a request to it fails before Slack answers. The URL is built from the
+ * port the closed listener was given; the root is restored afterwards.
+ */
+async function withClosedSlackPort(run: (root: string) => Promise<void>): Promise<void> {
+  const closed = createServer()
+  closed.listen(0, '127.0.0.1')
+  await once(closed, 'listening')
+  const { port } = closed.address() as AddressInfo
+  await new Promise<void>(resolve => closed.close(() => resolve()))
+  const root = `http://127.0.0.1:${port}/api`
+  const previous = config.workflowApprovalSlackApiRoot
+  config.workflowApprovalSlackApiRoot = root
+  try {
+    await run(root)
+  } finally {
+    config.workflowApprovalSlackApiRoot = previous
+  }
+}
+
 describe('startup report of the shared-workspace mention rule', () => {
   it('no flag-false channel: no auth.test and one info line', async () => {
     const { gateway, tokens } = cluster([
@@ -379,6 +400,40 @@ describe('startup report of the shared-workspace mention rule', () => {
       expectNoToken([token])
     }
   )
+
+  it('a network failure before Slack answers auth.test is an unreadable channel with fetch failed', async () => {
+    const c = fakeSlackChannelCluster()
+    const token = fixtureBotToken('a')
+    c.addSlackSecret('a-credentials', token)
+    c.addChannel('a', slackSpec({ flag: false, secret: 'a-credentials' }))
+    const fetchSpy = vi.spyOn(globalThis, 'fetch')
+
+    await withClosedSlackPort(async root => {
+      await runSlackSharedWorkspaceStartupCheck(c.gateway as unknown as K8sGateway)
+
+      // Witness: the one request went to auth.test on the closed port.
+      expect(fetchSpy).toHaveBeenCalledTimes(1)
+      expect(fetchSpy.mock.calls[0]![0]).toBe(`${root}/auth.test`)
+    })
+
+    expect(errorEvents()).toEqual([
+      {
+        event: 'slack_shared_workspace_startup_channel_unreadable',
+        channel: 'channels/a',
+        err: 'fetch failed',
+      },
+    ])
+    expect(infoEvents()).toEqual([
+      {
+        event: 'slack_shared_workspace_startup_check',
+        slackChannels: 1,
+        unreadableChannels: 1,
+        violatingChannels: 0,
+        workspaceMismatches: 0,
+      },
+    ])
+    expectNoToken([token])
+  })
 
   it('a failed peer list: one error and no info line', async () => {
     const { gateway } = cluster([{ name: 'a', flag: false, workspace: T1 }])
