@@ -37,6 +37,13 @@ const PUBLISHED = {
 const PROFILE_UI_PORT = 3001
 const LOOPBACK_PROFILE_UI = `http://127.0.0.1:${PROFILE_UI_PORT}`
 const PUBLISHED_LOG = 'Workflow outputs published to EvenDrive'
+const LOCAL_ONLY_WARNING = {
+  message: 'Ignoring the profile-ui base: it is local-only and the loopback flag is off',
+  context: {
+    variable: COORDINATOR_PROFILE_UI_ENV.baseUrl,
+    flag: COORDINATOR_PROFILE_UI_ENV.allowLoopback,
+  },
+}
 
 function buildDeps(drives: string[] = ['main']): RuntimeDependencies {
   return {
@@ -132,15 +139,7 @@ describe('coordinator log of the outputs it published', () => {
     const { outputs, warnings } = await publishedLog({ base: LOOPBACK_PROFILE_UI })
 
     expect(outputs).toEqual([PUBLISHED])
-    expect(warnings).toEqual([
-      {
-        message: 'Ignoring the profile-ui base: it is local-only and the loopback flag is off',
-        context: {
-          variable: COORDINATOR_PROFILE_UI_ENV.baseUrl,
-          flag: COORDINATOR_PROFILE_UI_ENV.allowLoopback,
-        },
-      },
-    ])
+    expect(warnings).toEqual([LOCAL_ONLY_WARNING])
   })
 
   it('emits the loopback webLink when the flag is exactly "true"', async () => {
@@ -158,15 +157,30 @@ describe('coordinator log of the outputs it published', () => {
       const { outputs, warnings } = await publishedLog({ base: LOOPBACK_PROFILE_UI, flag })
 
       expect(outputs).toEqual([PUBLISHED])
-      expect(warnings).toHaveLength(1)
+      expect(warnings).toEqual([LOCAL_ONLY_WARNING])
     }
   )
 
-  it('treats other local-only hosts as loopback too', async () => {
-    const { outputs } = await publishedLog({ base: 'http://wiki.localhost' })
+  describe.each(['http://wiki.localhost', 'http://0.0.0.0:3001', 'http://[::1]:3001'])(
+    'with the other local-only host %s',
+    base => {
+      it('refuses it like loopback: no webLink, the local-only warning', async () => {
+        const { outputs, warnings } = await publishedLog({ base })
 
-    expect(outputs).toEqual([PUBLISHED])
-  })
+        expect(outputs).toEqual([PUBLISHED])
+        expect(warnings).toEqual([LOCAL_ONLY_WARNING])
+      })
+
+      it('emits its webLink when the flag is exactly "true"', async () => {
+        const { outputs, warnings } = await publishedLog({ base, flag: 'true' })
+
+        const [entry] = outputs as Array<typeof PUBLISHED & { webLink?: string }>
+        expect(entry!.webLink?.startsWith(`${base}/`)).toBe(true)
+        expect(parseGfsResourceLink(entry!.webLink!)).toEqual({ uri: PUBLISHED.gfsUri })
+        expect(warnings).toEqual([])
+      })
+    }
+  )
 
   it('ignores an invalid base with a warning that does not echo the value', async () => {
     const { outputs, warnings } = await publishedLog({
