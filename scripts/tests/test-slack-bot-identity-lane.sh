@@ -30,10 +30,10 @@ pass() { passed=$((passed + 1)); echo "PASS: $*"; }
 fail() { failed=$((failed + 1)); echo "FAIL: $*" >&2; }
 
 # SLACK_LANE_TEST_CASES, when set, limits the stub cases to the named ones
-# (S20a S20 S21 S23 S38 S39a S39b S39c S39d S40 S41 S43 S44); the other checks
-# always run. An unknown name is refused, so a mistyped selection cannot pass
-# with no case.
-known_cases=' S20a S20 S21 S23 S38 S39a S39b S39c S39d S40 S41 S43 S44 '
+# (S20a S20 S21 S23 S38 S39a S39b S39c S39d S39e S40 S41 S43 S44); the other
+# checks always run. An unknown name is refused, so a mistyped selection cannot
+# pass with no case.
+known_cases=' S20a S20 S21 S23 S38 S39a S39b S39c S39d S39e S40 S41 S43 S44 '
 for selected in ${SLACK_LANE_TEST_CASES:-}; do
   case "$known_cases" in
     *" $selected "*) ;;
@@ -338,7 +338,7 @@ L_REV_READ='-n channels get deployment channel-reader-chatllm -o jsonpath={.spec
 REV_READ_SUB='get deployment channel-reader-chatllm -o'
 FAIL_LINE='FAIL: cleanup did not restore the profile; inspect it before the next run'
 RESTORING='cleanup: restoring the profile'
-STILL_CARRIES="cleanup: channel-reader-chatllm still carries the lane's credentials revision"
+STILL_CARRIES="cleanup: channel-reader-chatllm did not return to the credentials revision it had before the run"
 EMPTY_STATE='{"env":"","objects":{},"revision":"rev-before","counters":{}}'
 # The bound of the lane's settle wait, a literal in the lane's source.
 HANDOFF_READY="$(awk -F= '$1 == "HANDOFF_READY_SECONDS" { print $2; exit }' "$LANE")"
@@ -444,17 +444,17 @@ window_span_at_least() {
 }
 no_change_calls() { ! grep -Eq '^start (-n [^ ]+ )?(create|apply|set|delete) ' "$CALLS"; }
 one_start() { [ "$(grep -c '^start ' "$CALLS" || true)" -eq 1 ]; }
-# restored <yes|no>: RESTORED for a run that changed everything; yes when the
-# run recorded the lane's credentials revision.
+# restored <yes|no>: RESTORED for a run that changed everything; yes also
+# requires channel-reader's credentials revision to be the pre-run one.
 restored() {
   state_is env '""' && state_is objects '{}' &&
-    { [ "$1" = no ] || ! state_is revision '"rev-lane"'; } &&
+    { [ "$1" = no ] || state_is revision '"rev-before"'; } &&
     [ "$(last_line_no "done $L_CAPI_ROLLOUT")" -gt 0 ] &&
     [ "$(last_line_no "done $L_CR_ROLLOUT")" -gt 0 ]
 }
 expected_cleanup_done() {
   printf 'done %s\n' "$L_DEL_A" "$L_SEC_A" "$L_DEL_B" "$L_SEC_B" "$L_SEC_APPS" "$L_UNSET" \
-    "$L_CAPI_ROLLOUT" "$L_ROOT_READ" "$L_DEL_F" "$L_DEL_CM" "$L_CR_ROLLOUT"
+    "$L_CAPI_ROLLOUT" "$L_ROOT_READ" "$L_DEL_F" "$L_DEL_CM" "$L_REV_READ" "$L_CR_ROLLOUT"
 }
 cleanup_done_lines() {
   L="start $L_DEL_A" awk '$0 == ENVIRON["L"] { on = 1 } on && /^done /' "$CALLS"
@@ -553,13 +553,15 @@ for shell in $shells; do
     case_end
   fi
 
-  # S39: mode B, the run recorded the lane's revision; cleanup waits for HCC's patch.
+  # S39: mode B, setup settled on the lane's revision; cleanup waits until HCC
+  # puts back the revision read before the run (rev-before).
   # Revision read occurrences: 1 precondition, 2 settle loop, 3 and later cleanup.
   if want_case S39a; then
-    stub_case "$shell" S39a B "$EMPTY_STATE" "revision=rev-after 5 $REV_READ_SUB"
+    stub_case "$shell" S39a B "$EMPTY_STATE" "revision=rev-lane 3 $REV_READ_SUB" \
+      "revision=rev-before 5 $REV_READ_SUB"
     check 'S39a exit 2' exit_is 2
     check 'S39a die message' has "$CASE/out.txt" 'the replay did not complete'
-    check 'S39a no still-carries line' lacks "$CLEANUP_LOG" 'still carries'
+    check 'S39a no did-not-return line' lacks "$CLEANUP_LOG" "$STILL_CARRIES"
     check 'S39a no FAIL line' lacks "$CLEANUP_LOG" "$FAIL_LINE"
     check 'S39a RESTORED' restored yes
     check 'S39a witness: three cleanup revision reads done' count_is 5 "$CALLS" "done $L_REV_READ"
@@ -569,9 +571,9 @@ for shell in $shells; do
   fi
 
   if want_case S39b; then
-    stub_case "$shell" S39b B "$EMPTY_STATE"
+    stub_case "$shell" S39b B "$EMPTY_STATE" "revision=rev-lane 3 $REV_READ_SUB"
     check 'S39b exit 2' exit_is 2
-    check 'S39b still-carries line' has "$CLEANUP_LOG" "$STILL_CARRIES"
+    check 'S39b did-not-return line' has "$CLEANUP_LOG" "$STILL_CARRIES"
     check 'S39b FAIL line' has "$CLEANUP_LOG" "$FAIL_LINE"
     check "S39b the state keeps the lane's revision" state_is revision '"rev-lane"'
     check 'S39b witness: at least two cleanup revision reads done' count_at_least 4 "$CALLS" "done $L_REV_READ"
@@ -582,9 +584,10 @@ for shell in $shells; do
   fi
 
   if want_case S39c; then
-    stub_case "$shell" S39c B "$EMPTY_STATE" 'revision=rev-after 3 rollout status deployment/channel-reader-chatllm'
+    stub_case "$shell" S39c B "$EMPTY_STATE" "revision=rev-lane 3 $REV_READ_SUB" \
+      'revision=rev-before 3 rollout status deployment/channel-reader-chatllm'
     check 'S39c exit 2' exit_is 2
-    check 'S39c still-carries line' has "$CLEANUP_LOG" "$STILL_CARRIES"
+    check 'S39c did-not-return line' has "$CLEANUP_LOG" "$STILL_CARRIES"
     check 'S39c FAIL line' has "$CLEANUP_LOG" "$FAIL_LINE"
     check 'S39c RESTORED at the end' restored yes
     check 'S39c witness: at least two cleanup revision reads done' count_at_least 4 "$CALLS" "done $L_REV_READ"
@@ -602,6 +605,23 @@ for shell in $shells; do
     check 'S39d witness: the failed read ran' count_is 1 "$CALLS" "fail $L_REV_READ"
     check 'S39d witness: the setup read recorded the revision' setup_revision_reads 2
     check 'S39d witness: cleanup ran' has "$CLEANUP_LOG" "$RESTORING"
+    case_end
+  fi
+
+  # S39e: the first cleanup read finds a revision that is neither the lane's nor
+  # the pre-run one (HCC has not finished); cleanup keeps waiting until the
+  # pre-run revision is back.
+  if want_case S39e; then
+    stub_case "$shell" S39e B "$EMPTY_STATE" "revision=rev-mid 3 $REV_READ_SUB" \
+      "revision=rev-before 5 $REV_READ_SUB"
+    check 'S39e exit 2' exit_is 2
+    check 'S39e die message' has "$CASE/out.txt" 'the replay did not complete'
+    check 'S39e three cleanup revision reads done' count_is 5 "$CALLS" "done $L_REV_READ"
+    check 'S39e no did-not-return line' lacks "$CLEANUP_LOG" "$STILL_CARRIES"
+    check 'S39e no FAIL line' lacks "$CLEANUP_LOG" "$FAIL_LINE"
+    check 'S39e RESTORED' restored yes
+    check 'S39e witness: the setup read recorded the revision' setup_revision_reads 2
+    check 'S39e witness: cleanup ran' has "$CLEANUP_LOG" "$RESTORING"
     case_end
   fi
 
@@ -649,7 +669,7 @@ for shell in $shells; do
   if want_case S43; then
     stub_case "$shell" S43 C \
       "{\"env\":\"\",\"objects\":{},\"revision\":\"rev-before\",\"counters\":{},\"windowLateAfterSeconds\":$LATE_AFTER}" \
-      "revision=rev-after 5 $REV_READ_SUB"
+      "revision=rev-lane 3 $REV_READ_SUB" "revision=rev-before 5 $REV_READ_SUB"
     check 'S43 exit 1' exit_is 1
     check 'S43 red scenario' has "$CASE/out.txt" 'SCENARIO FAIL'
     check 'S43 LANE_EXIT=1' has "$CASE/out.txt" 'LANE_EXIT=1'
@@ -671,7 +691,8 @@ for shell in $shells; do
   # suite. The time check covers the window reads, from the first to the last,
   # and checks the lower edge only.
   if want_case S44; then
-    stub_case "$shell" S44 C "$EMPTY_STATE" "revision=rev-after 5 $REV_READ_SUB" \
+    stub_case "$shell" S44 C "$EMPTY_STATE" "revision=rev-lane 3 $REV_READ_SUB" \
+      "revision=rev-before 5 $REV_READ_SUB" \
       'fail=97 30 logs channel-reader-pod --since-time'
     check 'S44 exit 1' exit_is 1
     check 'S44 red scenario' has "$CASE/out.txt" 'SCENARIO FAIL'

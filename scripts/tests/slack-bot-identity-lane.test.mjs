@@ -393,12 +393,15 @@ const LINES = {
   unset: `-n control-plane set env deployment/control-api -c control-api ${ROOT_ENV}-`,
   capiRollout: '-n control-plane rollout status deployment/control-api --timeout=90s',
   crRollout: '-n channels rollout status deployment/channel-reader-chatllm --timeout=90s',
+  crRevisionRead:
+    '-n channels get deployment channel-reader-chatllm -o jsonpath={.spec.template.metadata.annotations.clerum\\.io/credentials-revision}',
   fakeRollout: '-n channels rollout status deployment/fake-slack-provider --timeout=120s',
 }
 
-// The 11 calls of cleanup in stub mode A: name, verb class, command line
-// (without the context) and its occurrence in the run. The root read also runs
-// once in the preconditions; every other line runs only in cleanup.
+// The 12 calls of cleanup in stub mode A: name, verb class, command line
+// (without the context) and its occurrence in the run. The root read and the
+// credentials revision read also run once in the preconditions; every other
+// line runs only in cleanup.
 const CLEANUP_CALLS = [
   ['delete channel lane-slack-a', 'delete', '-n channels delete communicationchannel lane-slack-a --ignore-not-found --timeout=20s', 1],
   ['delete secret cc-lane-slack-a-credentials', 'delete', '-n channels delete secret cc-lane-slack-a-credentials --ignore-not-found', 1],
@@ -410,6 +413,7 @@ const CLEANUP_CALLS = [
   ['root read', 'get', LINES.rootRead, 2],
   ['delete -f', 'delete', `delete -f ${path.join(laneRealDir, 'manifests.yaml')} --ignore-not-found --timeout=20s`, 1],
   ['delete configmap', 'delete', '-n channels delete configmap fake-slack-provider --ignore-not-found', 1],
+  ['channel-reader revision read', 'get', LINES.crRevisionRead, 2],
   ['channel-reader rollout', 'rollout-status', LINES.crRollout, 1],
 ].map(([name, verbClass, line, occurrence]) => ({ name, verbClass, line, occurrence }))
 
@@ -570,7 +574,7 @@ function s22Cases() {
 
 test('S22: one graceful signal inside a cleanup call does not stop the restore', { concurrency: 6 }, async t => {
   const cases = s22Cases()
-  assert.equal(cases.length, 20)
+  assert.equal(cases.length, 21)
   await Promise.all(
     shells.flatMap(shell =>
       cases.map(({ call, signal }) => {

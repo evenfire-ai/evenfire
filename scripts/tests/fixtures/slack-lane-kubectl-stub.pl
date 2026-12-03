@@ -22,9 +22,9 @@
 #                          (written by the test)
 #   SLACK_LANE_STUB_TABLE  the probe table
 #   SLACK_LANE_STUB_MODE   A: `rollout status deployment/fake-slack-provider`
-#                          fails, so cleanup runs with every run flag true and
-#                          no lane revision. B: setup completes and the replay
-#                          fails, so cleanup runs with the lane revision set.
+#                          fails, so cleanup runs with every run flag true
+#                          before the settle wait. B: setup completes and the
+#                          replay fails, so cleanup runs after the settle wait.
 #                          C: setup completes as in B, the replay prints
 #                          `replay.json`, and each read of the replay window's
 #                          channel-reader log prints `channel-reader.log`;
@@ -330,6 +330,11 @@ if ($line =~ /^-n control-plane get deployment control-api -o jsonpath=\S*$root_
 } elsif ($line =~ /^-n channels delete (communicationchannel) (\S+) --ignore-not-found --timeout=20s$/
   || $line =~ /^-n channels delete (secret|configmap) (\S+) --ignore-not-found$/) {
   delete $state->{objects}{"$1/$2"};
+  # HCC derives channel-reader's credentials revision from the Secrets the
+  # Host's channels reference: once no lane channel is left, it is the pre-run
+  # value again.
+  $state->{revision} = 'rev-before'
+    unless grep { m{^communicationchannel/lane-slack-} } keys %{ $state->{objects} };
 } elsif ($line =~ /^delete -f (\S+) --ignore-not-found --timeout=20s$/) {
   delete $state->{objects}{$_} for manifest_objects($1);
 } else {
