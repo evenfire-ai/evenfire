@@ -78,6 +78,17 @@ interface Real {
   statusMessageId: string
   pendingCalls: Array<Promise<unknown>>
   unexpectedRejections: unknown[]
+  /** Reads issued so far, in issue order; a read's serial is its position. */
+  readsIssued: number
+  /** The serial of the read whose answer was handed to the run last. */
+  lastAnsweredRead: number
+  /**
+   * F7: the reads issued before the latest decision the Host accepted. An
+   * answer from one of them must write no entry.
+   */
+  decisionCutoff: number
+  /** Entries this run wrote from a read issued before an accepted decision. */
+  staleEntries: Array<{ requestId: string; read: number; cutoff: number }>
 }
 
 function hostAnswer(answer: Answer): HostAnswer {
@@ -127,10 +138,16 @@ async function setup(s: fc.Scheduler, channelType: ChannelType): Promise<Real> {
     statusMessageId: `${channelType}-bot-1`,
     pendingCalls: [],
     unexpectedRejections: [],
+    readsIssued: 0,
+    lastAnsweredRead: 0,
+    decisionCutoff: 0,
+    staleEntries: [],
   }
   const rpc = run.rpc as unknown as Record<string, unknown>
   rpc.getTaskResult = vi.fn(() => {
     run.host.reads += 1
+    r.readsIssued += 1
+    const serial = r.readsIssued
     // The answer is the Host's state when the read is issued.
     let value: HostAnswer | Error
     try {
@@ -139,13 +156,33 @@ async function setup(s: fc.Scheduler, channelType: ChannelType): Promise<Real> {
       value = err as Error
     }
     return boundary(r, () => {
+      // The run handles this answer in the microtasks that follow, before the
+      // scheduler releases anything else.
+      r.lastAnsweredRead = serial
       if (value instanceof Error) throw value
       return value
     })
   })
+  // F7 at the entry write: deliverApprovalPrompt writes the entry synchronously
+  // after the answer it renders.
+  const entries = run.reader.pendingApprovals
+  const setEntry = entries.set.bind(entries)
+  entries.set = (key, value) => {
+    if (value.taskId === TASK_ID && r.lastAnsweredRead <= r.decisionCutoff) {
+      r.staleEntries.push({
+        requestId: value.requestId,
+        read: r.lastAnsweredRead,
+        cutoff: r.decisionCutoff,
+      })
+    }
+    return setEntry(key, value)
+  }
   const decision = () =>
     boundary(r, () => {
       if (r.outcome === 'throws') throw new Error('decision transport failed')
+      // The run records an accepted decision before its next await (X20), so
+      // every read issued until now predates it.
+      if (r.outcome === 'accepts') r.decisionCutoff = r.readsIssued
       return r.outcome === 'accepts'
         ? { success: true }
         : { success: false, error: 'approval refused' }
@@ -174,15 +211,28 @@ async function setup(s: fc.Scheduler, channelType: ChannelType): Promise<Real> {
   return r
 }
 
-/** The run shows an undecided prompt: the token is set (inferred at rest). */
+/**
+ * The run shows an undecided prompt: the token is set (inferred at rest). The
+ * token is set only when the prompt's own edit is applied, so the last status
+ * edit the run issued must carry buttons and must be the one the channel
+ * applied: a rejected prompt edit leaves the token unset and the poll running.
+ */
 function paused(m: Model, r: Real): boolean {
-  const lastStatus = r.outputs.filter(o => o.status).at(-1)
+  const lastIssued = r.run.fake.edits.filter(edit => edit.messageId === r.statusMessageId).at(-1)
   const entry = r.run.entry()
-  return Boolean(lastStatus?.buttons && entry?.taskId === TASK_ID && !m.terminalSeen)
+  return Boolean(
+    lastIssued &&
+    hasButtons(lastIssued.options) &&
+    r.run.fake.applied.includes(lastIssued) &&
+    entry?.taskId === TASK_ID &&
+    !m.terminalSeen
+  )
 }
 
 function checkAtRest(r: Real): void {
   expect(r.unexpectedRejections).toEqual([])
+  // F7: an answer read before an accepted decision writes no entry.
+  expect(r.staleEntries).toEqual([])
   // L5: no decision is in flight at rest.
   for (const entry of r.run.reader.pendingApprovals.values()) {
     expect(entry.decisionsInFlight).toBe(0)
@@ -200,6 +250,9 @@ function checkAtRest(r: Real): void {
 }
 
 type Cmd = fc.AsyncCommand<Model, Real>
+
+/** Liveness witness: HostEvent commands that ran the F11 and L6 checks. */
+let pausedHostEvents = 0
 
 /**
  * Keeps a handler call's promise. Only a decision whose Host call throws may
@@ -302,9 +355,24 @@ class Decide implements Cmd {
 
 class HostEvent implements Cmd {
   check = (m: Readonly<Model>) => !m.streamClosed
-  async run(_m: Model, r: Real) {
+  async run(m: Model, r: Real) {
+    const wasPaused = r.s.count() === 0 && paused(m, r)
+    const reads = r.run.host.reads
+    const cancels = r.run.rpc.cancelTask.mock.calls.length
+    const outputs = r.outputs.length
     r.run.stream.options.onHostProgressEvent?.()
     await settle()
+    if (wasPaused) {
+      pausedHostEvents += 1
+      // F11 and L6: the event proves the Host is not paused. The recovery drops
+      // the run's entry with no channel edit and no Host call, and one poll
+      // loop reads again.
+      expect(r.run.entry()).toBeUndefined()
+      expect(r.outputs.length).toBe(outputs)
+      expect(r.run.rpc.cancelTask.mock.calls.length).toBe(cancels)
+      await vi.advanceTimersByTimeAsync(2_001)
+      expect(r.run.host.reads).toBe(reads + 1)
+    }
   }
   toString = () => 'HostEvent'
 }
@@ -425,6 +493,7 @@ describe('approval pause model', () => {
     let runs = 0
     let pausedEndings = 0
     let runningEndings = 0
+    pausedHostEvents = 0
     await fc.assert(
       fc.asyncProperty(
         fc.scheduler(),
@@ -483,18 +552,24 @@ describe('approval pause model', () => {
           await r.run.sweep()
           await settle()
           expect(r.run.entryCount()).toBe(0)
-          const lastStatus = r.outputs.filter(o => o.status).at(-1)
-          expect(lastStatus?.buttons ?? false).toBe(false)
+          // The run's last write to the status message carries no buttons. The
+          // provider may reject that write (R22, X18 log it), so the check reads
+          // the edits the run issued, not the ones the channel applied.
+          const lastStatus = r.run.fake.edits
+            .filter(edit => edit.messageId === r.statusMessageId)
+            .at(-1)
+          expect(lastStatus ? hasButtons(lastStatus.options) : false).toBe(false)
           if (wasPaused) expect(lastStatus?.content).toBe(APPROVAL_EXPIRED_TEXT)
           checkAtRest(r)
           runs += 1
         }
       ),
-      { numRuns: 120 }
+      { numRuns: 300, seed: 1515 }
     )
-    expect(runs).toBe(120)
+    expect(runs).toBe(300)
     // Liveness witnesses: both endings were reached.
     expect(pausedEndings).toBeGreaterThan(0)
     expect(runningEndings).toBeGreaterThan(0)
+    expect(pausedHostEvents).toBeGreaterThan(0)
   }, 300_000)
 })
