@@ -137,8 +137,10 @@ host-context-controller and workflow-recipes read `CONTROL_API_DESKTOP_PROFILE_U
 `control-api-config` and forward it, as the origin for EvenDrive web links, to the mcp-host pods they
 create. Alongside it they forward a loopback flag only from `HCC_MCP_HOST_ALLOW_LOOPBACK_PROFILE_UI` /
 `WRC_ALLOW_LOOPBACK_PROFILE_UI`, which only the minikube overlays set. The controllers validate neither
-value: whatever consumes them in the pod must treat a loopback value (`127.0.0.1`, `::1`, `localhost`) as
-unconfigured unless that flag reaches it. Do not set
+value: whatever consumes them in the pod must treat a local-only origin, one that only reaches the machine
+opening the link, as unconfigured unless that flag reaches it. That covers more than the obvious hosts: for
+example any `*.localhost` name, all of `127.0.0.0/8` and `0.0.0.0/8`, not just `127.0.0.1`, `::1` and
+`localhost`. Do not set
 those flags in your overlay; set the profile-ui URL instead. Because base ships a loopback value, the first
 rollout of a host-context-controller and workflow-recipes that forward it restarts every Host pod and
 recreates the eager Plugin Workload SDK mcp-host pods once.
