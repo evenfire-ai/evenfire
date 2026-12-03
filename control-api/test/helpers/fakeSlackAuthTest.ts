@@ -19,7 +19,7 @@ export type FakeSlackAuthTest = {
   baseUrl: string
   requests: Array<{ path: string; token: string }>
   answer(token: string, answer: FakeAuthTestAnswer): void
-  identity(token: string, teamId: string, userId?: string): void
+  identity(token: string, teamId: string, userId: string): void
   reset(): void
   close(): Promise<void>
 }
@@ -78,7 +78,7 @@ export async function startFakeSlackAuthTest(): Promise<FakeSlackAuthTest> {
     answer(token, answer) {
       answers.set(token, answer)
     },
-    identity(token, teamId, userId = `U${teamId.slice(1)}BOT`) {
+    identity(token, teamId, userId) {
       answers.set(token, { kind: 'identity', teamId, userId })
     },
     reset() {
