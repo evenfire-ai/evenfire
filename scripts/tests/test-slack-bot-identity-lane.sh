@@ -30,10 +30,10 @@ pass() { passed=$((passed + 1)); echo "PASS: $*"; }
 fail() { failed=$((failed + 1)); echo "FAIL: $*" >&2; }
 
 # SLACK_LANE_TEST_CASES, when set, limits the stub cases to the named ones
-# (S20a S20 S21 S23 S38 S39a S39b S39c S39d S39e S40 S41 S43 S44); the other
+# (S20a S20 S21 S23 S38 S39a S39b S39c S39d S39e S40 S41 S43 S44 S45); the other
 # checks always run. An unknown name is refused, so a mistyped selection cannot
 # pass with no case.
-known_cases=' S20a S20 S21 S23 S38 S39a S39b S39c S39d S39e S40 S41 S43 S44 '
+known_cases=' S20a S20 S21 S23 S38 S39a S39b S39c S39d S39e S40 S41 S43 S44 S45 '
 for selected in ${SLACK_LANE_TEST_CASES:-}; do
   case "$known_cases" in
     *" $selected "*) ;;
@@ -319,7 +319,8 @@ done
 
 # ---------------------------------------------------------------------------
 # Cleanup cases with the stateful stub (S20, S21, S23, S38, S39, S40), the
-# settle wait's bound (S41), and the log wait and the verdict (S43, S44).
+# settle wait's bound (S41), the log wait and the verdict (S43, S44), and a
+# failed setup step (S45).
 # ---------------------------------------------------------------------------
 ROOT_ENV=WORKFLOW_APPROVAL_SLACK_API_ROOT
 L_ROOT_READ="-n control-plane get deployment control-api -o jsonpath={.spec.template.spec.containers[?(@.name==\"control-api\")].env[?(@.name==\"$ROOT_ENV\")].value}"
@@ -452,6 +453,9 @@ window_span_at_least() {
     "$CASE/stub/state.json" "$1"
 }
 no_change_calls() { ! grep -Eq '^start (-n [^ ]+ )?(create|apply|set|delete) ' "$CALLS"; }
+# no_unknown_calls: the stub modelled every call. A call it does not model ends
+# with exit 98, which a lane read with `>/dev/null 2>&1 &&` would hide.
+no_unknown_calls() { ! grep -q '^unknown ' "$CALLS"; }
 one_start() { [ "$(grep -c '^start ' "$CALLS" || true)" -eq 1 ]; }
 # restored <yes|no>: RESTORED for a run that changed everything; yes also
 # requires channel-reader's credentials revision to be the pre-run one.
@@ -493,6 +497,7 @@ for shell in $shells; do
     check 'S20 no second attempt' lacks "$CLEANUP_LOG" 'running it again'
     check 'S20 witness: cleanup ran' has "$CLEANUP_LOG" "$RESTORING"
     check 'S20 witness: setup set the env' setup_set_done
+    check 'S20 the stub modelled every call' no_unknown_calls
     case_end
   fi
 
@@ -550,6 +555,53 @@ for shell in $shells; do
     case_end
   fi
 
+  # S38 lane objects: a Secret or the ConfigMap left by an earlier run is
+  # refused before setup, so cleanup deletes nothing the run did not create.
+  if want_case S38; then
+    stub_case "$shell" S38-secret-apps A '{"env":"","objects":{"secret/fake-slack-provider-apps":true},"revision":"rev-before","counters":{}}'
+    check 'S38 secret-apps: exit 2' exit_is 2
+    check 'S38 secret-apps: die message' has "$CASE/out.txt" \
+      'secret fake-slack-provider-apps already exists; a previous run did not clean up'
+    check 'S38 secret-apps: no create, apply, set or delete' no_change_calls
+    check 'S38 secret-apps: no FAIL line' lacks "$CLEANUP_LOG" "$FAIL_LINE"
+    check 'S38 secret-apps: the Secret is left as found' state_is objects '{"secret/fake-slack-provider-apps":true}'
+    check 'S38 secret-apps: witness: cleanup ran' has "$CLEANUP_LOG" "$RESTORING"
+    check 'S38 secret-apps: witness: the refusing read ran' \
+      count_is 1 "$CALLS" 'done -n channels get secret fake-slack-provider-apps'
+    check 'S38 secret-apps: the stub modelled every call' no_unknown_calls
+    case_end
+  fi
+
+  if want_case S38; then
+    stub_case "$shell" S38-secret-channel A '{"env":"","objects":{"secret/cc-lane-slack-b-credentials":true},"revision":"rev-before","counters":{}}'
+    check 'S38 secret-channel: exit 2' exit_is 2
+    check 'S38 secret-channel: die message' has "$CASE/out.txt" \
+      'secret cc-lane-slack-b-credentials already exists; a previous run did not clean up'
+    check 'S38 secret-channel: no create, apply, set or delete' no_change_calls
+    check 'S38 secret-channel: no FAIL line' lacks "$CLEANUP_LOG" "$FAIL_LINE"
+    check 'S38 secret-channel: the Secret is left as found' state_is objects '{"secret/cc-lane-slack-b-credentials":true}'
+    check 'S38 secret-channel: witness: cleanup ran' has "$CLEANUP_LOG" "$RESTORING"
+    check 'S38 secret-channel: witness: the refusing read ran' \
+      count_is 1 "$CALLS" 'done -n channels get secret cc-lane-slack-b-credentials'
+    check 'S38 secret-channel: the stub modelled every call' no_unknown_calls
+    case_end
+  fi
+
+  if want_case S38; then
+    stub_case "$shell" S38-configmap A '{"env":"","objects":{"configmap/fake-slack-provider":true},"revision":"rev-before","counters":{}}'
+    check 'S38 configmap: exit 2' exit_is 2
+    check 'S38 configmap: die message' has "$CASE/out.txt" \
+      'configmap fake-slack-provider already exists; a previous run did not clean up'
+    check 'S38 configmap: no create, apply, set or delete' no_change_calls
+    check 'S38 configmap: no FAIL line' lacks "$CLEANUP_LOG" "$FAIL_LINE"
+    check 'S38 configmap: the ConfigMap is left as found' state_is objects '{"configmap/fake-slack-provider":true}'
+    check 'S38 configmap: witness: cleanup ran' has "$CLEANUP_LOG" "$RESTORING"
+    check 'S38 configmap: witness: the refusing read ran' \
+      count_is 1 "$CALLS" 'done -n channels get configmap fake-slack-provider'
+    check 'S38 configmap: the stub modelled every call' no_unknown_calls
+    case_end
+  fi
+
   if want_case S38; then
     stub_case "$shell" S38-reader A '{"env":"","objects":{},"revision":"rev-before","channelReaderNotReady":true,"counters":{}}'
     check 'S38 reader: exit 2' exit_is 2
@@ -583,6 +635,7 @@ for shell in $shells; do
     stub_case "$shell" S39b B "$EMPTY_STATE" "revision=rev-lane 3 $REV_READ_SUB"
     check 'S39b exit 2' exit_is 2
     check 'S39b did-not-return line' has "$CLEANUP_LOG" "$STILL_CARRIES"
+    check 'S39b the line names both revisions' has "$CLEANUP_LOG" "$STILL_CARRIES (now rev-lane, before the run rev-before)"
     check 'S39b FAIL line' has "$CLEANUP_LOG" "$FAIL_LINE"
     check "S39b the state keeps the lane's revision" state_is revision '"rev-lane"'
     check 'S39b witness: at least two cleanup revision reads done' count_at_least 4 "$CALLS" "done $L_REV_READ"
@@ -717,6 +770,74 @@ for shell in $shells; do
     check 'S44 RESTORED' restored yes
     check 'S44 no FAIL line' lacks "$CLEANUP_LOG" "$FAIL_LINE"
     check 'S44 witness: cleanup ran' has "$CLEANUP_LOG" "$RESTORING"
+    case_end
+  fi
+
+  # S45: a setup step that fails exits 2 with its own message (the header's
+  # harness failure), not with the failed command's status. Each case fails one
+  # setup call once; cleanup still runs.
+  if want_case S45; then
+    stub_case "$shell" S45a A "$EMPTY_STATE" 'fail=1 1 get pods -A'
+    check 'S45a exit 2' exit_is 2
+    check 'S45a die message' has "$CASE/out.txt" 'FAIL: cannot list the images running in the cluster'
+    check 'S45a no create, apply, set or delete' no_change_calls
+    check 'S45a witness: the failed call ran' prefix_count_is 1 "$CALLS" 'fail get pods -A '
+    check 'S45a witness: cleanup ran' has "$CLEANUP_LOG" "$RESTORING"
+    check 'S45a the stub modelled every call' no_unknown_calls
+    case_end
+
+    stub_case "$shell" S45b A "$EMPTY_STATE" 'fail=1 1 create -f -'
+    check 'S45b exit 2' exit_is 2
+    check 'S45b die message' has "$CASE/out.txt" 'FAIL: cannot create the lane channels and their Secrets'
+    check 'S45b witness: the failed call ran' prefix_count_is 1 "$CALLS" 'fail create -f -'
+    check 'S45b witness: cleanup ran' has "$CLEANUP_LOG" "$RESTORING"
+    check 'S45b the stub modelled every call' no_unknown_calls
+    case_end
+
+    stub_case "$shell" S45c A "$EMPTY_STATE" 'fail=1 1 create configmap fake-slack-provider'
+    check 'S45c exit 2' exit_is 2
+    check 'S45c die message' has "$CASE/out.txt" 'FAIL: cannot create configmap fake-slack-provider'
+    check 'S45c witness: the failed call ran' \
+      prefix_count_is 1 "$CALLS" 'fail -n channels create configmap fake-slack-provider '
+    check 'S45c witness: cleanup ran' has "$CLEANUP_LOG" "$RESTORING"
+    check 'S45c the stub modelled every call' no_unknown_calls
+    case_end
+
+    stub_case "$shell" S45d A "$EMPTY_STATE" 'fail=1 1 apply -f'
+    check 'S45d exit 2' exit_is 2
+    check 'S45d die message' has "$CASE/out.txt" \
+      "FAIL: cannot apply $ROOT/scripts/e2e/fake-slack-provider/manifests.yaml"
+    check 'S45d witness: the failed call ran' prefix_count_is 1 "$CALLS" 'fail apply -f '
+    check 'S45d witness: cleanup ran' has "$CLEANUP_LOG" "$RESTORING"
+    check 'S45d the stub modelled every call' no_unknown_calls
+    case_end
+
+    # The substring matches setup's `set env …=http…`, not cleanup's unset.
+    stub_case "$shell" S45e A "$EMPTY_STATE" "fail=1 1 $ROOT_ENV=http"
+    check 'S45e exit 2' exit_is 2
+    check 'S45e die message' has "$CASE/out.txt" "FAIL: cannot set $ROOT_ENV on control-api"
+    check 'S45e witness: the failed call ran' prefix_count_is 1 "$CALLS" "fail $L_SETUP_SET_PREFIX"
+    check 'S45e witness: cleanup ran' has "$CLEANUP_LOG" "$RESTORING"
+    check 'S45e the stub modelled every call' no_unknown_calls
+    case_end
+
+    # Revision read occurrences: 1 precondition, 2 the settle loop's first read.
+    stub_case "$shell" S45f B "$EMPTY_STATE" "fail=1 2 $REV_READ_SUB"
+    check 'S45f exit 2' exit_is 2
+    check 'S45f die message' has "$CASE/out.txt" 'FAIL: cannot read deployment/channel-reader-chatllm'
+    check 'S45f witness: the failed call ran' prefix_count_is 1 "$CALLS" "fail $L_REV_READ"
+    check 'S45f witness: the precondition read was done' setup_revision_reads 1
+    check 'S45f witness: cleanup ran' has "$CLEANUP_LOG" "$RESTORING"
+    check 'S45f the stub modelled every call' no_unknown_calls
+    case_end
+
+    stub_case "$shell" S45g B "$EMPTY_STATE" 'fail=1 1 restartCount'
+    check 'S45g exit 2' exit_is 2
+    check 'S45g die message' has "$CASE/out.txt" 'FAIL: cannot read the restart count of channel-reader-pod'
+    check 'S45g witness: the failed call ran' \
+      prefix_count_is 1 "$CALLS" 'fail -n channels get pod channel-reader-pod -o jsonpath={.status.containerStatuses[0].restartCount}'
+    check 'S45g witness: cleanup ran' has "$CLEANUP_LOG" "$RESTORING"
+    check 'S45g the stub modelled every call' no_unknown_calls
     case_end
   fi
 done

@@ -145,7 +145,8 @@ require_safe_kube_context || exit 2
 RUN_EPOCH="$(date +%s)"
 RUN_DIR="$SLACK_LANE_EVIDENCE_DIR/run-$(date -u +%Y%m%dT%H%M%SZ)"
 mkdir "$RUN_DIR" || die "cannot create $RUN_DIR"
-EXPECTED_TOTAL="$(expected_provider_events)"
+EXPECTED_TOTAL="$(expected_provider_events)" ||
+  die 'cannot read the expected Provider Event count from envelopes.json'
 FAKE_ORIGIN="http://${FAKE}.${CHANNELS_NS}.svc.cluster.local:${FAKE_PORT}"
 READER_ORIGIN="http://${READER_SERVICE}.${CHANNELS_NS}.svc.cluster.local:${READER_PORT}"
 
@@ -323,7 +324,7 @@ cleanup() {
       IFS= read -r current <"$revision_file"
       [ "$current" = "$revision_before" ] && break
       if [ "$SECONDS" -ge "$loop_end" ]; then
-        cleanup_say "cleanup: $CHANNEL_READER did not return to the credentials revision it had before the run"
+        cleanup_say "cleanup: $CHANNEL_READER did not return to the credentials revision it had before the run (now ${current:0:12}, before the run ${revision_before:0:12})"
         failed=1
         break
       fi
@@ -362,15 +363,25 @@ for name in $LANE_CHANNELS; do
   kctl -n "$CHANNELS_NS" get communicationchannel "$name" >/dev/null 2>&1 &&
     die "communicationchannel $name already exists; a previous run did not clean up"
 done
+kctl -n "$CHANNELS_NS" get secret "$FAKE_APPS_SECRET" >/dev/null 2>&1 &&
+  die "secret $FAKE_APPS_SECRET already exists; a previous run did not clean up"
+for name in $LANE_CHANNELS; do
+  kctl -n "$CHANNELS_NS" get secret "cc-${name}-credentials" >/dev/null 2>&1 &&
+    die "secret cc-${name}-credentials already exists; a previous run did not clean up"
+done
+kctl -n "$CHANNELS_NS" get configmap "$FAKE" >/dev/null 2>&1 &&
+  die "configmap $FAKE already exists; a previous run did not clean up"
 kctl -n "$CHANNELS_NS" get deployment "$FAKE" >/dev/null 2>&1 &&
   die "deployment $FAKE already exists; a previous run did not clean up"
 kctl -n "$CHANNELS_NS" rollout status "deployment/$CHANNEL_READER" --timeout="$ROLLOUT_TIMEOUT" ||
   die "$CHANNEL_READER is not Ready before the run"
 revision_before="$(kctl -n "$CHANNELS_NS" get deployment "$CHANNEL_READER" -o jsonpath='{.spec.template.metadata.annotations.clerum\.io/credentials-revision}')" ||
   die "cannot read deployment/$CHANNEL_READER"
-fake_image="$(awk '$1 == "image:" { print $2; exit }' "$LANE_DIR/manifests.yaml")"
+fake_image="$(awk '$1 == "image:" { print $2; exit }' "$LANE_DIR/manifests.yaml")" ||
+  die "cannot read $LANE_DIR/manifests.yaml"
 [ -n "$fake_image" ] || die 'manifests.yaml names no image'
-running_images="$(kctl get pods -A -o jsonpath='{range .items[*]}{range .spec.containers[*]}{.image}{"\n"}{end}{end}')"
+running_images="$(kctl get pods -A -o jsonpath='{range .items[*]}{range .spec.containers[*]}{.image}{"\n"}{end}{end}')" ||
+  die 'cannot list the images running in the cluster'
 printf '%s\n' "$running_images" | grep -Fx "$fake_image" >/dev/null ||
   die "no pod in the cluster runs $fake_image; the lane does not pull new images"
 ok "preconditions hold on $KUBECONTEXT"
@@ -378,15 +389,18 @@ ok "preconditions hold on $KUBECONTEXT"
 header 'Setup'
 CREATED_OBJECTS=true
 node "$LANE_DIR/lane-objects.cjs" "$LANE_DIR/envelopes.json" "$CHANNELS_NS" "$HOST_REF" "$READER_ORIGIN" |
-  kctl create -f - >/dev/null
+  kctl create -f - >/dev/null ||
+  die 'cannot create the lane channels and their Secrets'
 CREATED_MANIFESTS=true
 kctl -n "$CHANNELS_NS" create configmap "$FAKE" \
   --from-file=server.cjs="$LANE_DIR/server.cjs" \
-  --from-file=envelopes.json="$LANE_DIR/envelopes.json" >/dev/null
-kctl apply -f "$LANE_DIR/manifests.yaml" >/dev/null
+  --from-file=envelopes.json="$LANE_DIR/envelopes.json" >/dev/null ||
+  die "cannot create configmap $FAKE"
+kctl apply -f "$LANE_DIR/manifests.yaml" >/dev/null || die "cannot apply $LANE_DIR/manifests.yaml"
 CONTROL_API_PATCHED=true
 kctl -n "$CONTROL_PLANE_NS" set env "deployment/$CONTROL_API" -c "$CONTROL_API" \
-  "${SLACK_ROOT_ENV}=${FAKE_ORIGIN}/api" >/dev/null
+  "${SLACK_ROOT_ENV}=${FAKE_ORIGIN}/api" >/dev/null ||
+  die "cannot set $SLACK_ROOT_ENV on $CONTROL_API"
 kctl -n "$CHANNELS_NS" rollout status "deployment/$FAKE" --timeout="$ROLLOUT_TIMEOUT" ||
   die "$FAKE did not become Ready"
 kctl -n "$CONTROL_PLANE_NS" rollout status "deployment/$CONTROL_API" --timeout="$ROLLOUT_TIMEOUT" ||
@@ -405,7 +419,8 @@ settle_end=$((SECONDS + HANDOFF_READY_SECONDS))
 while [ "$SECONDS" -lt "$settle_end" ]; do
   if kctl -n "$CHANNELS_NS" rollout status "deployment/$CHANNEL_READER" --timeout=10s >/dev/null 2>&1; then
     pod="$(ready_pod_name "$CHANNELS_NS" "$CHANNEL_READER_SELECTOR" || true)"
-    revision="$(kctl -n "$CHANNELS_NS" get deployment "$CHANNEL_READER" -o jsonpath='{.spec.template.metadata.annotations.clerum\.io/credentials-revision}')"
+    revision="$(kctl -n "$CHANNELS_NS" get deployment "$CHANNEL_READER" -o jsonpath='{.spec.template.metadata.annotations.clerum\.io/credentials-revision}')" ||
+      die "cannot read deployment/$CHANNEL_READER"
     # grep reads the whole log (no -q), so pipefail never sees a SIGPIPE writer.
     if [ -n "$pod" ] && [ -n "$revision" ] && [ "$revision" != "$revision_before" ] &&
       [ "$(kctl -n "$CHANNELS_NS" get pod "$pod" -o jsonpath='{.metadata.annotations.clerum\.io/credentials-revision}')" = "$revision" ] &&
@@ -417,7 +432,8 @@ while [ "$SECONDS" -lt "$settle_end" ]; do
   sleep 5
 done
 [ -n "$channel_reader_pod" ] || die "$CHANNEL_READER did not settle with the lane channels in ${HANDOFF_READY_SECONDS}s"
-restarts_before="$(kctl -n "$CHANNELS_NS" get pod "$channel_reader_pod" -o jsonpath='{.status.containerStatuses[0].restartCount}')"
+restarts_before="$(kctl -n "$CHANNELS_NS" get pod "$channel_reader_pod" -o jsonpath='{.status.containerStatuses[0].restartCount}')" ||
+  die "cannot read the restart count of $channel_reader_pod"
 ok "$CHANNEL_READER settled on $channel_reader_pod"
 
 header 'Replay'
@@ -432,7 +448,8 @@ collect_logs() {
 log_wait_end=$((SECONDS + LOG_WAIT_SECONDS))
 while :; do
   collect_logs || die "cannot read $CHANNEL_READER logs"
-  seen="$(node "$LANE_DIR/evaluate.cjs" count "$RUN_DIR/replay.json" "$RUN_DIR/channel-reader.log")"
+  seen="$(node "$LANE_DIR/evaluate.cjs" count "$RUN_DIR/replay.json" "$RUN_DIR/channel-reader.log")" ||
+    die 'cannot count the Provider Event lines'
   [ "$seen" -ge "$EXPECTED_TOTAL" ] && break
   [ "$SECONDS" -ge "$log_wait_end" ] && break
   sleep 5
