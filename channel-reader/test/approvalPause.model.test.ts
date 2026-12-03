@@ -188,6 +188,8 @@ interface Real {
    * plus DEADLINE.
    */
   deadlineMovedAt: number
+  /** The run left a pause with no status edit (a recovery): its prompt stays on screen. */
+  recoveredFromPause: boolean
   violations: string[]
 }
 
@@ -281,6 +283,7 @@ function recover(r: Real): void {
   if (r.m.phase.kind !== 'paused') return
   r.m.phase = { kind: 'running' }
   r.deadlineMovedAt = Date.now()
+  r.recoveredFromPause = true
   witness.recoveries += 1
 }
 
@@ -343,6 +346,7 @@ async function setup(s: fc.Scheduler, channelType: ChannelType, m: Model): Promi
     repromptedAfterAccept: new Set(),
     sleeps,
     deadlineMovedAt: Date.now(),
+    recoveredFromPause: false,
     violations: [],
   }
   const rpc = run.rpc as unknown as Record<string, unknown>
@@ -1122,7 +1126,7 @@ describe('approval pause model', () => {
               .filter(edit => edit.messageId === r.statusMessageId)
               .at(-1)
             const lastHasButtons = lastStatus ? hasButtons(lastStatus.options) : false
-            if (m.phase.kind === 'running') {
+            if (m.phase.kind === 'running' && r.recoveredFromPause) {
               if (lastHasButtons) witness.stalePromptEndings += 1
             } else {
               expect(lastHasButtons).toBe(false)
