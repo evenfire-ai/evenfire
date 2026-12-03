@@ -682,3 +682,86 @@ describe('discovered Profile UI origin: retain', () => {
     ).toBe(false)
   })
 })
+
+describe('discovered Profile UI origin: logs', () => {
+  const CONSOLE_METHODS = ['debug', 'info', 'log', 'warn', 'error'] as const
+  type LogLine = { level: (typeof CONSOLE_METHODS)[number]; args: unknown[] }
+
+  function captureLogs(): LogLine[] {
+    const lines: LogLine[] = []
+    for (const level of CONSOLE_METHODS) {
+      vi.spyOn(console, level).mockImplementation((...args: unknown[]) => {
+        lines.push({ level, args })
+      })
+    }
+    return lines
+  }
+
+  function linesWith(lines: LogLine[], message: string): LogLine[] {
+    return lines.filter(line => String(line.args[0]).includes(message))
+  }
+
+  /** Stands in for a programming error past the request: no server answer reaches the outer catch. */
+  async function refreshWithBrokenStore(rest: string): Promise<void> {
+    const setOrigin = vi.spyOn(modules.store, 'setProfileOrigin').mockImplementation(() => {
+      throw new Error('synthetic bug')
+    })
+    try {
+      handler = answerWith({ [rest]: ORIGIN_A })
+      await refresh(rest)
+    } finally {
+      setOrigin.mockRestore()
+    }
+  }
+
+  it('no discovery log names the REST, only its kind and a hash', async () => {
+    const plainRest = 'http://api.plain.example.test'
+    const loopbackRest = 'http://127.0.0.1:4919'
+    const lines = captureLogs()
+
+    await useProfile(plainRest)
+    await refresh(plainRest)
+
+    await useProfile(REST_A)
+    handler = async () => {
+      throw new TypeError('fetch failed')
+    }
+    await refresh(REST_A)
+    handler = async () => jsonResponse(desktopEnvironmentBody(REST_B, ORIGIN_B))
+    await refresh(REST_A)
+    handler = answerWith({ [REST_A]: 'http://portal.alpha.example.test' })
+    await refresh(REST_A)
+    await refreshWithBrokenStore(REST_A)
+
+    await useProfile(loopbackRest)
+    handler = async () => {
+      throw new TypeError('fetch failed')
+    }
+    await refresh(loopbackRest)
+
+    const logged = JSON.stringify(lines.map(line => line.args))
+    for (const rest of [plainRest, REST_A, loopbackRest]) {
+      expect(logged).not.toContain(new URL(rest).host)
+    }
+    const remoteLines = [
+      'discovery request failed',
+      'not from the requested REST',
+      'refused by the trust policy',
+      'discovery failed',
+    ].map(message => {
+      const [line] = linesWith(lines, message)
+      expect(line?.args[1], message).toMatchObject({
+        restKind: 'remote',
+        restId: expect.any(String),
+      })
+      return line?.args[1] as { restId: string }
+    })
+    expect(new Set(remoteLines.map(fields => fields.restId)).size).toBe(1)
+    const [plainLine] = linesWith(lines, 'not asking a plain-http REST')
+    expect(plainLine?.args[1]).toMatchObject({ restKind: 'remote' })
+    expect((plainLine?.args[1] as { restId: string }).restId).not.toBe(remoteLines[0]?.restId)
+    expect(linesWith(lines, 'discovery request failed').at(-1)?.args[1]).toMatchObject({
+      restKind: 'loopback',
+    })
+  })
+})

@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { AuthClient } from './authClient.js'
 import { config, isDesktopRuntimeConfigured, isLoopbackDesktopRestEndpoint } from './config.js'
 import { sameDesktopRestEndpoint } from './desktopEnvironmentUrl.js'
@@ -21,6 +22,17 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value && typeof value === 'object' && !Array.isArray(value))
 }
 
+/**
+ * What a log may say about a REST. The URL itself can name a self-hosted private host, so logs carry
+ * only whether it is loopback and a short hash that tells entries apart without revealing the host.
+ */
+function restLogFields(restKey: string): { restKind: 'loopback' | 'remote'; restId: string } {
+  return {
+    restKind: isLoopbackDesktopRestEndpoint(restKey) ? 'loopback' : 'remote',
+    restId: createHash('sha256').update(restKey).digest('hex').slice(0, 12),
+  }
+}
+
 function failureReason(error: unknown): string {
   if (isRecord(error) && typeof error.status === 'number') return `status ${error.status}`
   if (error instanceof Error) return error.name
@@ -37,7 +49,7 @@ async function fetchAndStore(
     body = await client.getDesktopEnvironmentAt(restKey, { timeoutMs })
   } catch (error) {
     console.debug('[profile-origin] discovery request failed', {
-      restKey,
+      ...restLogFields(restKey),
       reason: failureReason(error),
     })
     return
@@ -47,7 +59,10 @@ async function fetchAndStore(
     typeof body.externalRestApiBaseUrl !== 'string' ||
     !sameDesktopRestEndpoint(body.externalRestApiBaseUrl, restKey)
   ) {
-    console.debug('[profile-origin] discovery answer is not from the requested REST', { restKey })
+    console.debug(
+      '[profile-origin] discovery answer is not from the requested REST',
+      restLogFields(restKey)
+    )
     return
   }
   // A server that predates the field leaves it out. During a rollout an old pod can answer between
@@ -63,9 +78,10 @@ async function fetchAndStore(
   if (!origin) {
     // The server no longer publishes an origin this desktop can use. Keeping the previous one
     // would leave it in shared links with no expiry, so a refusal counts as `null`.
-    console.warn('[profile-origin] published origin refused by the trust policy; entry dropped', {
-      restKey,
-    })
+    console.warn(
+      '[profile-origin] published origin refused by the trust policy; entry dropped',
+      restLogFields(restKey)
+    )
     deleteProfileOrigin(restKey)
     return
   }
@@ -93,9 +109,10 @@ export function refreshProfileOrigin(
     ) {
       if (protocol === 'http:' && !warnedHttpRest.has(restKey)) {
         warnedHttpRest.add(restKey)
-        console.warn('[profile-origin] not asking a plain-http REST for its Profile UI origin', {
-          restKey,
-        })
+        console.warn(
+          '[profile-origin] not asking a plain-http REST for its Profile UI origin',
+          restLogFields(restKey)
+        )
       }
       return Promise.resolve()
     }
@@ -106,7 +123,7 @@ export function refreshProfileOrigin(
     return fetchAndStore(restKey, client, timeoutMs)
       .catch(error => {
         console.debug('[profile-origin] discovery failed', {
-          restKey,
+          ...restLogFields(restKey),
           reason: failureReason(error),
         })
       })
