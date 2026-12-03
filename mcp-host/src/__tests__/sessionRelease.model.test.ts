@@ -136,6 +136,10 @@ interface Real {
   transientMessageIds: Set<string>
   connectAnswered: Set<string>
   inflightDecisions: number
+  /** Outcome of every decision a command issued without awaiting it. */
+  decisionResults: Array<{ ending: string; success: boolean }>
+  /** Rejections of promises the run does not await (turns, decisions, boot). */
+  asyncErrors: string[]
   counter: number
   suspensions: number
   rt: Runtime
@@ -406,7 +410,11 @@ function buildRuntime(real: Omit<Real, 'rt'>): Runtime {
       taskLifecycle: lifecycle,
     })
       .execute()
-      .catch(() => undefined)
+      // Not awaited: the turn ends under the scheduler. A rejection is
+      // recorded and fails the run at the next rest.
+      .catch((error: unknown) => {
+        real.asyncErrors.push(`execute: ${String(error)}`)
+      })
   }
   return { ...runtime, sessionProcessor, scheduler, send } as Runtime
 }
@@ -475,6 +483,9 @@ async function quiesce(real: Real): Promise<void> {
 
 function checkInvariants(m: Model, real: Real): void {
   expect(real.fcScheduler.count()).toBe(0)
+  // No detached promise of the run rejected, and every decision was accepted.
+  expect(real.asyncErrors).toEqual([])
+  expect(real.decisionResults.filter(decision => !decision.success)).toEqual([])
   const processor = processorInternals(real.rt.sessionProcessor)
   const executors = [...agentInternals(real.rt.agent).activeExecutors.values()]
   const waitingKeys = executors
@@ -651,10 +662,17 @@ class EndWaitingCmd implements fc.AsyncCommand<Model, Real> {
         this.ending === 'approve'
           ? real.rt.agent.handleApproval(userId, requestId, false, channelType, channelId)
           : real.rt.agent.handleDenial(userId, requestId, channelType, channelId)
+      // The decision is not awaited, so the scheduler orders its resume against
+      // later commands; its outcome is recorded and asserted at rest.
       void decision
-        .then(result => {
-          expect(result).toMatchObject({ success: true })
-        })
+        .then(
+          result => {
+            real.decisionResults.push({ ending: this.ending, success: result.success })
+          },
+          (error: unknown) => {
+            real.asyncErrors.push(`decision ${this.ending}: ${String(error)}`)
+          }
+        )
         .finally(() => {
           real.inflightDecisions--
         })
@@ -746,9 +764,14 @@ class ColdBootCmd implements fc.AsyncCommand<Model, Real> {
     real.llmPending.clear()
     real.rt = buildRuntime(real)
     real.inflightDecisions++
-    void real.rt.agent.bootstrap().finally(() => {
-      real.inflightDecisions--
-    })
+    void real.rt.agent
+      .bootstrap()
+      .catch((error: unknown) => {
+        real.asyncErrors.push(`bootstrap: ${String(error)}`)
+      })
+      .finally(() => {
+        real.inflightDecisions--
+      })
     await settle(real)
     checkInvariants(m, real)
   }
@@ -771,6 +794,8 @@ function createReal(
     transientMessageIds: new Set<string>(),
     connectAnswered: new Set<string>(),
     inflightDecisions: 0,
+    decisionResults: [] as Real['decisionResults'],
+    asyncErrors: [] as string[],
     counter: 0,
     suspensions: 0,
   }
