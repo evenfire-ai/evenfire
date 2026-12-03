@@ -966,6 +966,37 @@ assert_prepare_release_fails_loudly_when_no_row_can_be_written() {
   rm -rf "$d"
 }
 
+# A coordinate write that fails part-way through the cut leaves the counter files and the earlier
+# coordinates written. The refusal names every one of them, in a discard command that, followed
+# verbatim, leaves the tree as committed, rather than a raw stack trace.
+assert_a_failed_coordinate_write_names_what_was_written() {
+  local d out rc checkout_cmd changed problems=""
+  d="$(mktemp -d)"
+  make_changed_fixture "$d"
+  # The ghcr pin, the last coordinate written, cannot be written; committed, so the tree is clean.
+  gut_ghcr_component "$d"
+  ( cd "$d" && git add deploy && git -c user.email=t@t -c user.name=t commit -qm "gut the ghcr pin" )
+  out="$( cd "$d" && node scripts/release/prepare-release.mjs --version 0.6.0 --release-id t 2>&1 )"; rc=$?
+  [ "$rc" -ne 0 ] || problems+="the cut succeeded over a component with no pin row; "
+  grep -q 'ghcr-images/kustomization.yaml' <<< "$out" || problems+="the refusal does not name the ghcr file: ${out}; "
+  checkout_cmd="$(grep -o 'git checkout -- [^`]*' <<< "$out")"
+  for f in external-rest-api/package.json desktop-app/package.json desktop-app/package-lock.json; do
+    grep -q -- "$f" <<< "$checkout_cmd" || problems+="the discard command omits ${f}: ${out}; "
+  done
+  if [ -n "$checkout_cmd" ]; then
+    # shellcheck disable=SC2086 # One word per path.
+    ( cd "$d" && $checkout_cmd )
+    changed="$(git -C "$d" diff --name-only HEAD)"
+    [ -z "$changed" ] || problems+="following the discard command left ${changed//$'\n'/ }; "
+  fi
+  if [ -z "$problems" ]; then
+    pass "a failed coordinate write names every file written so far, in a discard command that undoes them"
+  else
+    fail "$problems"
+  fi
+  rm -rf "$d"
+}
+
 # A guard that scanned zero rows is a broken guard, not a passing one. A
 # component whose images list was gutted must fail, not read as agreement.
 assert_a_component_with_no_rows_is_rejected() {
@@ -1074,12 +1105,13 @@ assert_a_half_cut_release_can_be_completed_by_rerunning() {
 # reverted the version and left the pin bumped -- a tree still half-cut,
 # produced by the command offered to un-cut it.
 
-# Mutation coverage: hardcode the old two-file list back (the ghcr path
-# disappears from both the prose and the checkout command), or invert the
-# filter to `c => !c.write` (the checkout command names releaseManifest fields
-# that are not files at all). Both are caught -- the assertion pins the EXACT
-# path set the writer touches, in the checkout command specifically, not merely
-# "the string appears somewhere".
+# Mutation coverage: hardcode the old two-file list back, or leave a written
+# coordinate's path out of the list (the ghcr path disappears from both the
+# prose and the checkout command), or invert writtenCoordinatePaths()'s filter
+# to `c => !c.write` (it then throws on the releaseManifest rows, which name no
+# file, and the cut stops with no recovery command). All are caught -- the
+# assertion pins the EXACT path set the writer touches, in the checkout command
+# specifically, not merely "the string appears somewhere".
 assert_a_half_cut_release_names_every_file_the_writer_touched() {
   local d out checkout_cmd problems=""
   d="$(mktemp -d)"
@@ -1194,6 +1226,7 @@ assert_validate_release_tag_catches_a_stale_pin
 assert_the_pointer_check_does_not_require_the_artifact_to_exist
 assert_a_mixed_tag_component_is_rejected
 assert_prepare_release_fails_loudly_when_no_row_can_be_written
+assert_a_failed_coordinate_write_names_what_was_written
 assert_a_component_with_no_rows_is_rejected
 assert_a_half_cut_release_names_every_file_the_writer_touched
 assert_a_write_coordinate_without_a_path_stops_the_cut_before_any_write
