@@ -7,6 +7,9 @@
 #   - the reader's HTTP answer to every delivery (recorded by the fake pod);
 #   - channel-reader's `Provider Event:` and `Duplicate provider message
 #     ignored` lines for this run's event ids, read with the literal context.
+# The lane sets up no pending approval and asserts nothing about channel-reader's
+# approval-command mention gate: `Provider Event:` is logged before that gate
+# runs. channel-reader/src/__tests__/approvalCommandMention.test.ts covers it.
 # control-api is pointed at the fake pod through WORKFLOW_APPROVAL_SLACK_API_ROOT
 # for the run, so auth.test resolves each app's bot identity.
 #
