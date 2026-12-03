@@ -28,11 +28,17 @@ export function counterRoots() {
   return [...packageRoots].sort()
 }
 
+// A file counts only for the innermost counter root that holds it: a change under
+// mcp-servers/web-search is that root's, not mcp-servers'.
 export function codeChangedFor(root, files, dependsOnJwtPolicy) {
   const prefixes = [`${root}/`, ...(dependsOnJwtPolicy ? [JWT_KEY_POLICY] : [])]
-  const ignoredPrefixes = [...TEST_DIRECTORIES, ...(DEV_DIRECTORIES[root] ?? [])].map(
-    directory => `${root}/${directory}`
-  )
+  const nestedRoots = counterRoots().filter(other => other.startsWith(`${root}/`))
+  const ignoredPrefixes = [
+    ...[...TEST_DIRECTORIES, ...(DEV_DIRECTORIES[root] ?? [])].map(
+      directory => `${root}/${directory}`
+    ),
+    ...nestedRoots.map(nested => `${nested}/`),
+  ]
   return files.some(filePath => {
     if (filePath === RELEASE_MANIFEST) return false
     if (ignoredPrefixes.some(prefix => filePath.startsWith(prefix))) return false

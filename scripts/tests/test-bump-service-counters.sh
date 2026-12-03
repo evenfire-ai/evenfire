@@ -369,15 +369,17 @@ else
   fail "a package.json or lockfile edit counts as code: exit $STATUS, output [$OUT], control-api/package.json: $(cat control-api/package.json)"
 fi
 
-# Roots nest (mcp-servers/web-search inside mcp-servers). codeChangedFor counts a file for every
-# root it sits under, so a change in a nested root also bumps the root around it.
-new_fixture nested mcp-servers mcp-servers/web-search mcp-servers/doc-generator
+# Roots nest (mcp-servers/web-search inside mcp-servers; tests/e2e/fixtures/mock-mcp-server inside
+# tests/e2e/fixtures inside tests/e2e). A file counts only for the innermost root that holds it.
+new_fixture nested mcp-servers mcp-servers/web-search mcp-servers/doc-generator \
+  tests/e2e tests/e2e/fixtures tests/e2e/fixtures/mock-mcp-server
 checkpoint="$(git rev-parse HEAD)"
 echo two >mcp-servers/web-search/src/code.ts
-commit_all 'web-search code'
+echo two >tests/e2e/fixtures/mock-mcp-server/src/code.ts
+commit_all 'web-search and mock-mcp-server code'
 run_bump --since "$checkpoint"
-expect_out 'a nested root change bumps it and the roots around it' 0 \
-  $'mcp-servers/package.json: 0.1.9 -> 0.1.10\nmcp-servers/web-search/package.json: 0.1.9 -> 0.1.10'
+expect_out 'a nested root change bumps only that root' 0 \
+  $'mcp-servers/web-search/package.json: 0.1.9 -> 0.1.10\ntests/e2e/fixtures/mock-mcp-server/package.json: 0.1.9 -> 0.1.10'
 
 # Refusals: nothing is written when a counter file has changes the run did not make, or when the
 # run cannot finish what it computes.

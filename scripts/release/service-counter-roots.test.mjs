@@ -46,6 +46,33 @@ test('codeChangedFor counts a src change', () => {
   assert.equal(codeChangedFor('control-api', ['external-rest-api/src/app.ts'], false), false)
 })
 
+test('codeChangedFor counts a file only for its innermost counter root', () => {
+  // The real nesting in packageRoots: mcp-servers holds mcp-servers/web-search, and tests/e2e
+  // holds tests/e2e/fixtures, which holds tests/e2e/fixtures/mock-mcp-server.
+  for (const root of [
+    'mcp-servers',
+    'mcp-servers/web-search',
+    'tests/e2e',
+    'tests/e2e/fixtures',
+    'tests/e2e/fixtures/mock-mcp-server',
+  ]) {
+    assert.ok(packageRoots.includes(root), `${root} is no longer in packageRoots`)
+  }
+  const innermost = {
+    'mcp-servers/web-search/src/index.ts': 'mcp-servers/web-search',
+    'mcp-servers/utils/client.ts': 'mcp-servers',
+    'tests/e2e/fixtures/mock-mcp-server/src/server.ts': 'tests/e2e/fixtures/mock-mcp-server',
+    'tests/e2e/fixtures/secret-manager.ts': 'tests/e2e/fixtures',
+    'tests/e2e/helpers.ts': 'tests/e2e',
+  }
+  for (const [file, root] of Object.entries(innermost)) {
+    const counted = counterRoots().filter(candidate => codeChangedFor(candidate, [file], false))
+    assert.deepEqual(counted, [root], file)
+  }
+  // The jwt-key-policy rule is unchanged for a root that holds another.
+  assert.equal(codeChangedFor('mcp-servers', ['packages/jwt-key-policy/index.cjs'], true), true)
+})
+
 test('codeChangedFor counts packages/jwt-key-policy only for consumers', () => {
   const files = ['packages/jwt-key-policy/src/index.ts']
   assert.equal(codeChangedFor('control-api', files, true), true)
