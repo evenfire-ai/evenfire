@@ -2753,7 +2753,19 @@ export class ChannelReader {
           const runEntry = this.pendingApprovals.get(this.pendingApprovalKey(msg))
           const shown =
             undecidedRequestId ?? (runEntry?.taskId === taskId ? runEntry.requestId : undefined)
-          if (named) {
+          if (named && named.requestId !== suspended.requestId && !notificationRendered) {
+            // Cell 1 with no description for the named request: the event's tool
+            // name and shell card describe another request, so no prompt is posted.
+            console.error(
+              JSON.stringify({
+                level: 'error',
+                msg: 'approval_prompt_description_missing',
+                taskId,
+                requestId: named.requestId,
+                eventRequestId: suspended.requestId,
+              })
+            )
+          } else if (named) {
             // Cell 1: prompt the request the Host names.
             await deliverApprovalPrompt({
               requestId: named.requestId,

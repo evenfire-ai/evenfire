@@ -15,6 +15,7 @@ import {
   type ChannelReaderClass,
   type HostAnswer,
   type Run,
+  TASK_ID,
   TIMED_OUT_TEXT,
   buildReader,
   channelMessage,
@@ -1810,5 +1811,34 @@ describe('approval pause', () => {
       expect(run.rpc.cancelTask).not.toHaveBeenCalled()
       await expectBPrompted(run)
     })
+  })
+
+  // Addendum A1-2 (E39): the read names B with no description and the event names
+  // A. The event's tool name and shell card describe A, so no prompt is posted.
+  it('a read that names another request without a description posts no prompt and logs', async () => {
+    const run = await startRun(ChannelReader)
+    run.host.answer = () => waitingAnswer(B, { expiresAt: EXP_B, notification: '' })
+
+    await run.suspended(A, EXP_A)
+
+    expect(run.rpc.getTaskResult).toHaveBeenCalledTimes(1)
+    expect(jsonLines(logs.error, 'approval_prompt_description_missing')).toEqual([
+      {
+        level: 'error',
+        msg: 'approval_prompt_description_missing',
+        taskId: TASK_ID,
+        requestId: B,
+        eventRequestId: A,
+      },
+    ])
+    expect(run.fake.promptEdits()).toEqual([])
+    for (const text of [...run.fake.editTexts(), ...run.fake.sent.map(sent => sent.content)]) {
+      expect(text).not.toContain(B)
+      expect(text).not.toContain(STEP.toolName)
+    }
+    expect(run.entryCount()).toBe(0)
+    // No token was set: the poll loop keeps reading.
+    run.host.answer = pendingAnswer
+    await expectReadsRising(run)
   })
 })
