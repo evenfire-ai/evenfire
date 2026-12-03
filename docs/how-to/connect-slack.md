@@ -256,10 +256,16 @@ signature of every Slack request, the handshake included. The handshake does
 not need the bot token. control-api reads the app's bot user with Slack's
 `auth.test` only for a message or an `app_mention` that a person sent, because
 the reader needs the bot user id to tell whether that message mentions this
-app. Button clicks and other Slack events do not need it either. A reachable
-URL therefore verifies on its own when the signing secret is right. A missing
-or refused bot token shows up later, when such a message arrives: it is
-answered `409 slack_bot_token_missing` or `502 slack_auth_test_failed`.
+app. control-api keeps the bot user id it read for 10 minutes per bot token,
+in memory in each control-api process, so most messages make no `auth.test`
+call; a failed read is never kept, and a new bot token is read on its first
+message. Button clicks and other Slack events do not need it either. A
+reachable URL therefore verifies on its own when the signing secret is right. A
+missing or refused bot token shows up later, when such a message arrives: it is
+answered `409 slack_bot_token_missing` or `502 slack_auth_test_failed`. A token
+that Slack revokes after control-api read it keeps passing this check for up to
+10 minutes; in that window the message reaches the agent and the reply fails
+when it is posted.
 
 The URL is per channel, and the page renders the URL of whichever channel you
 are looking at. Copying from the wrong channel's page is the single easiest
@@ -609,7 +615,7 @@ decodes to the channel that was hit, which is how you catch a wrong Request URL.
 | Slack: "didn't respond with the challenge value" | Read the reader log. The `targetId` tells you which channel Slack actually hit, and the status tells you why it failed                                                                 |
 | `409 slack_signing_secret_missing`               | The URL points at a channel whose Secret has no `slack-signing-secret`, almost always the wrong channel's Request URL                                                                  |
 | `409 slack_bot_token_missing` | The channel's Secret has no `slack-bot-token`. Messages and mentions sent to the app are refused until the Bot User OAuth token is saved on the channel. control-api reads the bot token only for those, so the `url_verification` handshake and button clicks are not refused with this error. Slack treats each refusal as a failed delivery and retries it. For an app that receives 1,000 or more events per hour, Slack can disable the app's event subscriptions when more than 95% of deliveries fail within 60 minutes; they must then be re-enabled by hand in the Slack app's settings after the token is saved. Apps under 1,000 events per hour are not disabled automatically |
-| `502 slack_auth_test_failed` | Slack's `auth.test` refused the bot token, did not answer within 3 seconds, or answered with something that is not Slack's JSON. `providerError` says which: Slack's own error (for example `invalid_auth`), `http_<status>` (a non-2xx answer, or a 2xx answer whose body is not Slack's JSON), `timeout`, or `missing_user_id`. It is in the reader log line `control-api slack target signature verify non-2xx`. For a Slack error, re-copy the Bot User OAuth token; a reinstall can issue a new one. For `http_<status>` or `timeout`, check what sits between control-api and Slack |
+| `502 slack_auth_test_failed` | Slack's `auth.test` refused the bot token, did not answer within 3 seconds, or answered with something that is not Slack's JSON. `providerError` says which: Slack's own error (for example `invalid_auth`), `http_<status>` (a non-2xx answer, or a 2xx answer whose body is not Slack's JSON), `timeout`, or `missing_user_id`. It is in the reader log line `control-api slack target signature verify non-2xx`. For a Slack error, re-copy the Bot User OAuth token; a reinstall can issue a new one. For `http_<status>` or `timeout`, check what sits between control-api and Slack. A bot user id read in the last 10 minutes is reused, so this error can appear up to 10 minutes after a token is revoked, and it stops on the first message after a working token is saved |
 | `500` from the signature check on a message or mention | control-api could not reach Slack's `auth.test` (DNS, refused connection, TLS, or blocked egress). The control-api log has the error as `event: unhandled_error` with `err: fetch failed`. Check egress from control-api to Slack; the bot token is not the cause |
 | `502 slack_bot_user_id_missing` | control-api's verify response lacks the bot user id: the reader runs a newer release than control-api. That happens when the reader is deployed before control-api, or when control-api is rolled back and the reader is not. Only messages and mentions from people are refused, `verify` codes included; deploy control-api at the reader's release (see [Upgrade order](#upgrade-order)) |
 | `502 channel_ref_missing` | control-api answered the signature check with a 200 that has no `communicationChannelRef`. The reader refuses every request to that URL, including the `url_verification` challenge and button clicks, instead of passing on a message that no `channel-reader` would accept. control-api itself never sends such an answer: a channel without `hostRef` or `credentialsSecretRef` gets `409 slack_target_not_ready`. Check that `WORKFLOW_APPROVAL_READER_CONTROL_API_BASE_URL` points at control-api |

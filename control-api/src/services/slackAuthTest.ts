@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { config } from '../config.js'
 
 /**
@@ -37,10 +38,11 @@ function isTimeout(err: unknown): boolean {
 
 /**
  * One `auth.test` call for a bot token, aborted after 3000 ms. No retry and no
- * cache: the caller decides on every request. `providerError` is Slack's
- * `error` for `ok: false`, `http_<status>` for a non-2xx answer or for a 2xx
- * answer whose body is not a JSON object, or `timeout`. A network failure
- * other than the timeout is thrown to the caller.
+ * cache here: the startup check calls it once per channel, and the
+ * verify-signature route calls it through `createSlackBotUserIdCache`.
+ * `providerError` is Slack's `error` for `ok: false`, `http_<status>` for a
+ * non-2xx answer or for a 2xx answer whose body is not a JSON object, or
+ * `timeout`. A network failure other than the timeout is thrown to the caller.
  */
 export async function slackAuthTest(botToken: string): Promise<SlackAuthTestResult> {
   let status: number
@@ -79,4 +81,49 @@ export async function slackAuthTest(botToken: string): Promise<SlackAuthTestResu
     return { ok: false, providerError: nonEmptyString(body.error) ?? `http_${status}` }
   }
   return { ok: true, userId: nonEmptyString(body.user_id), teamId: nonEmptyString(body.team_id) }
+}
+
+export const SLACK_BOT_USER_ID_TTL_MS = 10 * 60_000
+export const SLACK_BOT_USER_ID_MAX_ENTRIES = 1000
+
+export type SlackBotUserIdResult =
+  | { ok: true; userId: string }
+  | { ok: false; providerError: string }
+
+export type SlackBotUserIdCache = { resolve(botToken: string): Promise<SlackBotUserIdResult> }
+
+/**
+ * The bot user id of a Slack bot token, kept in memory for `ttlMs` after a
+ * successful `auth.test`. The key is the sha256 of the token, so the token is
+ * not held and a rotated token is another key. A failed read, a thrown
+ * network error and an answer without a user id are never kept. Two requests
+ * that miss together each call Slack and store the same value. At most
+ * `maxEntries` are kept; the oldest is dropped first.
+ */
+export function createSlackBotUserIdCache(options: {
+  ttlMs: number
+  maxEntries: number
+  authTest: (botToken: string) => Promise<SlackAuthTestResult>
+}): SlackBotUserIdCache {
+  // Insertion order is expiry order: every entry gets the same ttl and a key
+  // is deleted before it is set again.
+  const entries = new Map<string, { userId: string; expiresAt: number }>()
+  return {
+    async resolve(botToken) {
+      const key = createHash('sha256').update(botToken).digest('hex')
+      const hit = entries.get(key)
+      if (hit && hit.expiresAt > Date.now()) return { ok: true, userId: hit.userId }
+      const result = await options.authTest(botToken)
+      if (!result.ok) return result
+      if (!result.userId) return { ok: false, providerError: 'missing_user_id' }
+      const now = Date.now()
+      entries.delete(key)
+      for (const [oldKey, old] of entries) {
+        if (old.expiresAt > now && entries.size < options.maxEntries) break
+        entries.delete(oldKey)
+      }
+      entries.set(key, { userId: result.userId, expiresAt: now + options.ttlMs })
+      return { ok: true, userId: result.userId }
+    },
+  }
 }

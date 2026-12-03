@@ -7,7 +7,12 @@ import {
   requireInternalService,
   requireInternalToken,
 } from '../../middleware/internalServiceAuth.js'
-import { slackAuthTest } from '../../services/slackAuthTest.js'
+import {
+  SLACK_BOT_USER_ID_MAX_ENTRIES,
+  SLACK_BOT_USER_ID_TTL_MS,
+  createSlackBotUserIdCache,
+  slackAuthTest,
+} from '../../services/slackAuthTest.js'
 import { tryDecodeSlackTargetId } from '../../utils/slackTargetId.js'
 import { tryDecodeTeamsTargetId } from '../../utils/teamsTargetId.js'
 
@@ -413,6 +418,11 @@ function teamsConversationRepliesInThreads(
 
 export function createInternalWorkflowApprovalReaderRouter(gateway: K8sGateway): Router {
   const router = Router()
+  const slackBotUserIds = createSlackBotUserIdCache({
+    ttlMs: SLACK_BOT_USER_ID_TTL_MS,
+    maxEntries: SLACK_BOT_USER_ID_MAX_ENTRIES,
+    authTest: slackAuthTest,
+  })
 
   router.get(
     '/internal/workflow-approval-reader/channel-ref',
@@ -705,18 +715,18 @@ export function createInternalWorkflowApprovalReaderRouter(gateway: K8sGateway):
         // The reader accepts only a mention of this target's own bot, so a
         // request whose handling reads the bot's user id needs it. A target
         // whose identity cannot be read is refused; there is no fallback
-        // identity.
+        // identity. The id is read through a cache per bot token (10 minutes,
+        // successful reads only).
         const botToken = decodeSecretString(resolved.secret, 'slack-bot-token')
         if (!botToken) {
           res.status(409).json({ error: 'slack_bot_token_missing' })
           return
         }
-        const identity = await slackAuthTest(botToken)
-        if (!identity.ok || !identity.userId) {
-          res.status(502).json({
-            error: 'slack_auth_test_failed',
-            providerError: identity.ok ? 'missing_user_id' : identity.providerError,
-          })
+        const identity = await slackBotUserIds.resolve(botToken)
+        if (!identity.ok) {
+          res
+            .status(502)
+            .json({ error: 'slack_auth_test_failed', providerError: identity.providerError })
           return
         }
         res.status(200).json({ ...verified, botUserId: identity.userId })
