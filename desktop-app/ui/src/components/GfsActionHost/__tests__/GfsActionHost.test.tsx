@@ -772,8 +772,10 @@ describe('GfsActionHost — move', () => {
       )
     )
 
-    h.open(target, 'move')
-    await screen.findByRole('dialog', { name: /move/i })
+    // CI runs 46950047092, 46920996982 and 46797995828 failed the wait below
+    // after about 4s with the dialog still open: the Escape was pressed before
+    // the dialog registered its listener (see openMove).
+    await openMove(h, target)
     fireEvent.keyDown(document.body, { key: 'Escape' })
 
     await waitFor(() => expect(dialog()).toBeNull())
