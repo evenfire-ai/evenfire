@@ -188,6 +188,9 @@ export interface MessageResponse {
     alwaysApproveAllowed?: false
     /** Shell card buttons. Omitted when this suspension is not a shell card. */
     shellCard?: ShellCardDescriptor
+    /** Epoch ms at which the pause expires: the same stamp as the SSE
+     *  `suspended.expiresAt` and the stored row. */
+    expiresAt?: number
   }
 }
 

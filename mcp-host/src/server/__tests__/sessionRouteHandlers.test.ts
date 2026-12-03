@@ -53,6 +53,7 @@ async function suspendConnectRequired(
     { id: 'tc_1', name: 'monday__list_boards', arguments: { limit: 5 } },
     { mcpServerName: 'monday' }
   )
+  approval.expiresAt = Date.now() + 604_800_000
   await convManager.suspendForApproval(conv, approval)
 }
 
@@ -63,6 +64,7 @@ async function suspendGenericApproval(
   const conv = await convManager.getOrCreate(key)
   await convManager.startTurn(conv, 'run it', 'task-approve')
   await convManager.suspendForApproval(conv, {
+    expiresAt: Date.now() + 604_800_000,
     request_id: 'req-approve',
     tool_name: 'shell_exec',
     parameters: {},
@@ -106,6 +108,7 @@ describe('createSessionRouteHandlers — U5 connect_required projection on the r
     const conv = await convManager.getOrCreate('user-A:rpc:agent-x:chat-shell')
     await convManager.startTurn(conv, 'pwd', 'task-shell')
     await convManager.suspendForApproval(conv, {
+      expiresAt: Date.now() + 604_800_000,
       request_id: 'req-shell',
       tool_name: 'shell_exec',
       parameters: { command: 'pwd' },
@@ -300,7 +303,12 @@ describe('createSessionRouteHandlers — Always approve eligibility on every vie
     )
     const decision = gate.beforeTool('cron_manage', { action })
     if (typeof decision !== 'object') throw new Error('expected a suspension')
-    return { ...decision.approval, tool_call_id: 'tc-1', task_budget: BUDGET }
+    return {
+      ...decision.approval,
+      tool_call_id: 'tc-1',
+      task_budget: BUDGET,
+      expiresAt: Date.now() + 604_800_000,
+    }
   }
 
   async function views(handle: StoreHandle, chatId: string) {

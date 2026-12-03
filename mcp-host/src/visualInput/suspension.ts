@@ -70,5 +70,6 @@ export function projectGfsApproval(approval: PendingApproval): PendingApproval {
     ...(approval.mcpServerName ? { mcpServerName: approval.mcpServerName } : {}),
     ...(approval.reask ? { reask: approval.reask } : {}),
     ...(approval.shellCard ? { shellCard: approval.shellCard } : {}),
+    ...(approval.expiresAt !== undefined ? { expiresAt: approval.expiresAt } : {}),
   }
 }

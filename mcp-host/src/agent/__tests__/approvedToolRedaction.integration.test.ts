@@ -188,6 +188,7 @@ async function start(
       autoStart: false,
       taskDelay: 0,
       approvalTimeout: 0,
+      approvalLifetimeMs: 604_800_000,
     },
     onApprovalNeeded: vi.fn(),
     onComplete: vi.fn(),

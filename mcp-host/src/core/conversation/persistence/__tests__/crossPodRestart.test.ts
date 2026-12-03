@@ -102,6 +102,7 @@ describe('Cross-pod-restart resume — P.3 invariant #3', () => {
     await managerA.startTurn(convA, message.content, task.id, task.traceContext ?? null)
     expect(convA.traceContext).toEqual(traceContext)
     await managerA.suspendForApproval(convA, {
+      expiresAt: Date.now() + 604_800_000,
       request_id: 'req-cross-pod',
       tool_name: 'shell_exec',
       tool_call_id: 'tc-cross-pod',
@@ -193,6 +194,7 @@ describe('Cross-pod-restart resume — P.3 invariant #3', () => {
     })
     await managerA.startTurn(convA, sourceMessage.content, 'legacy-task')
     await managerA.suspendForApproval(convA, {
+      expiresAt: Date.now() + 604_800_000,
       request_id: 'req-v1-restart',
       tool_name: 'shell_exec',
       tool_call_id: 'tc-v1-restart',
@@ -261,6 +263,7 @@ describe('Cross-pod-restart resume — P.3 invariant #3', () => {
     })
     await manager.startTurn(conv, 'needs approval', 'task-corrupt-authority')
     await manager.suspendForApproval(conv, {
+      expiresAt: Date.now() + 604_800_000,
       request_id: 'req-corrupt-authority',
       tool_name: 'shell_exec',
       tool_call_id: 'tc-corrupt-authority',
@@ -317,6 +320,7 @@ describe('Cross-pod-restart resume — P.3 invariant #3', () => {
     const convA = await managerA.getOrCreate(sessionKey)
     await managerA.startTurn(convA, 'do safe thing', 'test-task')
     await managerA.suspendForApproval(convA, {
+      expiresAt: Date.now() + 604_800_000,
       request_id: 'req-approve',
       tool_name: 'shell_exec',
       tool_call_id: 'tc-approve',
@@ -355,6 +359,7 @@ describe('Cross-pod-restart resume — P.3 invariant #3', () => {
     })
     await manager.startTurn(conv, 'needs approval', 'task-unsafe-owner')
     await manager.suspendForApproval(conv, {
+      expiresAt: Date.now() + 604_800_000,
       request_id: 'req-unsafe-owner',
       tool_name: 'shell_exec',
       tool_call_id: 'tc-unsafe-owner',

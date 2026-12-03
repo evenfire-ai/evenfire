@@ -310,6 +310,7 @@ describe('LM1 the loopInjected marker survives the approval context snapshot', (
     const conv = await manager.getOrCreate('user-lm1:rpc:agent:default')
     await manager.startTurn(conv, 'Clean up the build directory.', 'task-lm1')
     await store.store.persistSuspend(conv, {
+      expiresAt: Date.now() + 604_800_000,
       ...outcome.approval,
       task_budget: {
         elapsedActiveMs: 0,

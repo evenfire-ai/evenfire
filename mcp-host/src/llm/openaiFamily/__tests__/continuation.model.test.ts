@@ -725,6 +725,8 @@ class World {
     await manager.startTurn(conversation, PROMPT, `task-${run.id}`)
     // The executor stamps its budget on every pause; the reader requires it.
     approval.task_budget = new TaskExecutionBudget(300_000, 60).pause()
+    // It also stamps the pause's expiry; persistSuspend requires it.
+    approval.expiresAt = Date.now() + 604_800_000
     await manager.suspendForApproval(conversation, approval)
     const s7 = conversation.pending_approval!
     const reread = await new ConversationManager(
