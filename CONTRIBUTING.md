@@ -58,11 +58,7 @@ green for every changed service. PRs without tests may be closed.
 
 `core.hooksPath` is `.githooks`:
 
-- **pre-commit** runs `npm run version:staged`, then `npm run format:staged`,
-  then `npm run style-rules:staged`.
-  - `version:staged` bumps the patch version in the `package.json` of each
-    package (from `packageRoots` in `scripts/prettier/paths.mjs`) whose files
-    you staged.
+- **pre-commit** runs `npm run format:staged`, then `npm run style-rules:staged`.
   - `format:staged` runs Prettier on your staged files that fall inside the
     Prettier targets in `scripts/prettier/paths.mjs`.
   - `style-rules:staged` checks staged frontend files against the style rules.
@@ -71,29 +67,27 @@ green for every changed service. PRs without tests may be closed.
   [Conventional Commits](https://www.conventionalcommits.org/), for example
   `fix(mcp-host): ...` or `docs: ...`. Body line length is not limited.
 
-### The pre-commit hook may edit your commit
-
-Two behaviours surprise people:
-
-- **Your commit can gain files you did not stage.** Changing source under
-  `external-rest-api/` or `rpc-proxy/` bumps that package's `package.json`
-  patch version, and because `external-rest-api/src/releaseManifest.ts`
-  declares those versions, the manifest is regenerated and staged to match.
-  That is intended: CI rejects a manifest that disagrees with the packages.
-  `desktop-app` is deliberately exempt — its version is the release version,
-  set only by `scripts/release/prepare-release.mjs`.
-- **A commit can be refused while `releaseManifest.ts` has unstaged changes**,
-  even if your commit is unrelated to it. The hook will not regenerate a file
-  you are mid-edit on. Stage or discard that file and commit again.
-
 Every refusal names the file and the fix. If you need to bypass the hook to
-get unstuck, say so in the PR rather than leaving it silent. A commit made
-without the hook leaves its services' versions where they were, and the
-required version check on pull requests into `dev` then fails with
-`code changed but <service>/package.json stayed at <version>`. To fix it, make
-a commit in that service with the hook on, or set the version above the base's
-with `npm version` (see
-[Releases and upgrades](docs/deploy/releases-and-upgrades.md)).
+get unstuck, say so in the PR rather than leaving it silent.
+
+### Do not change service versions in a feature PR
+
+The hook does not touch `package.json` versions. Each service's `version`
+(its service counter) is raised once per release by
+`scripts/release/prepare-release.mjs`, not by feature commits, and
+`external-rest-api/src/releaseManifest.ts` is regenerated there too. The
+required version check on pull requests into `dev` fails with
+`<service>/package.json version changed … outside a release preparation` if
+your branch changes a service counter, and also if a counter goes down. To fix
+it, reset the version rather than bumping it:
+
+```bash
+(cd <service> && npm version --no-git-tag-version <version on dev>)
+```
+
+For `external-rest-api` and `rpc-proxy`, also restore
+`external-rest-api/src/releaseManifest.ts` with `git checkout <dev sha> -- external-rest-api/src/releaseManifest.ts`.
+See [Releases and upgrades](docs/deploy/releases-and-upgrades.md).
 
 ## Branches and pull requests
 
