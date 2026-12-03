@@ -400,8 +400,8 @@ provider response:
 The routes need no authentication, so each cause logs at most one line a
 minute. A cause is the event with its `reason`, `detail`, `errorClass` and
 `attemptReason`. The next line for a cause carries `suppressed`, the number of
-lines skipped since the last one, when that number is above zero, unless the
-cause stays quiet for two minutes, when the count is dropped. An unavailable
+lines skipped since the last one, when that number is above zero. A count
+still pending two minutes after the cause's last line can be dropped. An unavailable
 provider, a cancelled operation, a storage failure and an unexpected error
 (`oidc_unavailable`) log no line here.
 
