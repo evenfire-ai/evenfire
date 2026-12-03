@@ -57,10 +57,11 @@ export interface Config {
 
   /**
    * Silence cap for one Slack, Telegram, or Teams progress run. It resets
-   * while mcp-host still reports the task pending or waiting for approval,
-   * and while progress events arrive. It does not cover email. When it fires,
-   * the reader edits the acknowledgement to an error and asks mcp-host to
-   * cancel. Cancel does not free the conversation if that executor never
+   * while mcp-host still reports the task pending, and while progress events
+   * arrive. It is not armed while an approval prompt waits for the user: the
+   * approval's own expiry ends that wait. It does not cover email. When it
+   * fires, the reader edits the acknowledgement to an error and asks mcp-host
+   * to cancel. Cancel does not free the conversation if that executor never
    * settles. Override with CLERUM_CHANNEL_RUN_TIMEOUT_MS. Default is 5 minutes.
    */
   channelRunTimeoutMs: number

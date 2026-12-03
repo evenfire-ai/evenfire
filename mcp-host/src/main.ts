@@ -139,7 +139,7 @@ import { McpStatusHeartbeat } from './mcp/statusHeartbeat'
 import { startMcpInitializationInBackground } from './mcpBackgroundInit'
 import {
   IncomingMessageHandler,
-  PendingTaskEntry,
+  createPendingTaskResults,
   projectTaskResultApproval,
 } from './messageHandler'
 import {
@@ -336,13 +336,13 @@ const knownNativeToolNames: Set<string> = new Set(
  * that went through the approval flow. Channel-reader polls GET /task/:id/result
  * to retrieve these.
  *
- * - "completed": final response ready for delivery
- * - "waiting_approval": another tool needs approval (multi-approval flow)
+ * - "completed" / "failed": final response ready for delivery, kept 10 minutes
+ *   from `storedAt`
+ * - "waiting_approval": another tool needs approval (multi-approval flow),
+ *   kept until the approval's `expiresAt` and dropped when the task ends
+ *   (#1515 X25, see createPendingTaskResults)
  */
-const pendingTaskResults = new ResultStore<PendingTaskEntry>(
-  10 * 60 * 1000,
-  entry => entry.storedAt
-)
+const pendingTaskResults = createPendingTaskResults()
 
 /**
  * Stores cron task results for channel-reader to poll via GET /cron/results.
@@ -1897,7 +1897,6 @@ async function initializeConversationStore(): Promise<ConversationStoreHandle | 
     stallTimeoutMs: config.dbWorkerStallTimeoutMs,
     checkpointEveryWrites: config.dbCheckpointEveryWrites,
     heartbeatMs: config.dbWorkerHeartbeatMs,
-    pendingApprovalTtlMs: config.pendingApprovalTtlMs,
     barrierMode,
     onPersistFailure: exitOnPersistFailure(() => isShuttingDown, {
       // Flush buffered usage and governed-run events before the exit 1.
@@ -1954,6 +1953,7 @@ function createAgent(queue: MessageQueue, lifecycle: TaskLifecycle): AgentStateM
     autoStart: true,
     taskDelay: config.agentTaskDelay,
     approvalTimeout: config.agentApprovalTimeout,
+    approvalLifetimeMs: config.pendingApprovalTtlMs,
   })
 
   // R2 — inject the per-task model resolver. Closes over the module globals
@@ -2440,7 +2440,8 @@ async function handleTaskResult(
     // verified owner — from here the entry is recoverability cache, not
     // pending work. Stamp it (idempotent, NO delete: repeat polls keep
     // replaying it for the TTL) so the stateless pendingResults gauge unpins
-    // now instead of blocking suspend for the full 10-min TTL.
+    // now instead of blocking suspend for the full 10-min TTL of a terminal
+    // result.
     markResultDelivered(result)
     // Desktop can have multiple task-result readers for the same turn: the
     // tracker, stream recovery, and the chat renderer can all reconcile the

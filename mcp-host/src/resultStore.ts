@@ -1,13 +1,19 @@
 /**
- * TTL-based Map store for pending results.
+ * Map store for pending results with lazy expiry.
  * Replaces duplicate cleanup logic in main.ts.
+ *
+ * An entry expires `ttlMs` after `getTimestamp(entry)`, unless the optional
+ * `getExpiresAt` returns a number for it: that entry expires once `now` is
+ * past that epoch ms instead (#1515 X25: a stored `waiting_approval` answer
+ * lives until its approval's expiry stamp).
  */
 export class ResultStore<T> {
   private store = new Map<string, T>()
 
   constructor(
     private readonly ttlMs: number,
-    private readonly getTimestamp: (entry: T) => number
+    private readonly getTimestamp: (entry: T) => number,
+    private readonly getExpiresAt?: (entry: T) => number | undefined
   ) {}
 
   set(id: string, entry: T): void {
@@ -62,7 +68,10 @@ export class ResultStore<T> {
   private cleanup(): void {
     const now = Date.now()
     for (const [id, entry] of this.store) {
-      if (now - this.getTimestamp(entry) > this.ttlMs) {
+      const expiresAt = this.getExpiresAt?.(entry)
+      const expired =
+        expiresAt !== undefined ? now > expiresAt : now - this.getTimestamp(entry) > this.ttlMs
+      if (expired) {
         this.store.delete(id)
       }
     }

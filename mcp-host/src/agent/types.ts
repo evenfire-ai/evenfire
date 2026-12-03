@@ -84,8 +84,16 @@ export interface AgentConfig {
   // Processing delay between tasks (ms)
   taskDelay: number
 
-  // Timeout for approval responses (ms). 0 = no timeout.
+  // Timeout for approval responses (ms). 0 = no timeout shorter than
+  // `approvalLifetimeMs`; a positive value shorter than the lifetime sets the
+  // approval's expiry instead.
   approvalTimeout: number
+
+  // Lifetime of a pending approval (ms), from CLERUM_PENDING_APPROVAL_TTL_HOURS
+  // (main.ts passes it). Each pause is stamped once with
+  // `now + min(approvalLifetimeMs, approvalTimeout when > 0)`. It has no
+  // default: a pause on an agent built without it throws.
+  approvalLifetimeMs?: number
 }
 
 /**
@@ -96,7 +104,32 @@ export const DEFAULT_AGENT_CONFIG: AgentConfig = {
   maxToolCallsPerTask: 1000,
   autoStart: true,
   taskDelay: 3, // 3ms minimum between task dispatches
-  approvalTimeout: 0, // 0 = no in-memory auto-deny; the request stays available until resolved. Override via CLERUM_APPROVAL_TIMEOUT
+  approvalTimeout: 0, // 0 = the approval lives for approvalLifetimeMs. Override via CLERUM_APPROVAL_TIMEOUT
+}
+
+/**
+ * How long a pause started now lives: `approvalLifetimeMs`, or `approvalTimeout`
+ * when that is positive and shorter. The executor adds it to `Date.now()` once
+ * per pause (X13). A missing or non-positive lifetime, or a negative timeout, is
+ * a wiring defect and throws.
+ */
+export function approvalPauseLifetimeMs(
+  config: Pick<AgentConfig, 'approvalLifetimeMs' | 'approvalTimeout'>
+): number {
+  const { approvalLifetimeMs, approvalTimeout } = config
+  if (
+    typeof approvalLifetimeMs !== 'number' ||
+    !Number.isFinite(approvalLifetimeMs) ||
+    approvalLifetimeMs <= 0
+  ) {
+    throw new Error(
+      `approvalLifetimeMs must be a positive number of ms (CLERUM_PENDING_APPROVAL_TTL_HOURS), got ${String(approvalLifetimeMs)}`
+    )
+  }
+  if (!Number.isFinite(approvalTimeout) || approvalTimeout < 0) {
+    throw new Error(`approvalTimeout must be 0 or a positive number of ms, got ${approvalTimeout}`)
+  }
+  return approvalTimeout > 0 ? Math.min(approvalLifetimeMs, approvalTimeout) : approvalLifetimeMs
 }
 
 /**

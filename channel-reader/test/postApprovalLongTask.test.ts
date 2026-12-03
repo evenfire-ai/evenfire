@@ -130,7 +130,7 @@ describe('post-approval long-running task (Bug A regression — issue #296)', ()
 
     // User approves
     await reader.handleMessages([makeMessage('/approve', 'msg-approve-long')])
-    expect(sentReplies.some(r => r.content.includes('Approved'))).toBe(true)
+    expect(editedContents.some(c => c.includes('Approved'))).toBe(true)
 
     // Simulate 10 minutes of post-approval work — far past the old 4-min cap.
     // The stream keeps firing progress events; channel-reader keeps editing.

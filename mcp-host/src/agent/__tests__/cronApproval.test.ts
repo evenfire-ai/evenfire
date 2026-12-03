@@ -150,7 +150,10 @@ describe('Cron approval scope — differential contract (issue #529)', () => {
     queue = new MessageQueue()
     queue.setLifecycle(lifecycle)
     scheduler = new CronScheduler(queue)
-    agent = new AgentStateMachine(queue, lifecycle, { autoStart: false })
+    agent = new AgentStateMachine(queue, lifecycle, {
+      autoStart: false,
+      approvalLifetimeMs: 604_800_000,
+    })
     agent.setLLMProvider({
       completeSingleTurn: vi.fn(),
       completeSingleTurnWithTools: vi.fn(),
@@ -244,7 +247,10 @@ describe('Cron approval scope — differential contract (issue #529)', () => {
     expect(channelApprovalCount).toBeGreaterThan(0)
 
     agent.stop()
-    agent = new AgentStateMachine(queue, lifecycle, { autoStart: false })
+    agent = new AgentStateMachine(queue, lifecycle, {
+      autoStart: false,
+      approvalLifetimeMs: 604_800_000,
+    })
     agent.setLLMProvider({
       completeSingleTurn: vi.fn(),
       completeSingleTurnWithTools: vi.fn(),

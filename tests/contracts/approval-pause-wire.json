@@ -1,0 +1,40 @@
+{
+  "suspended": {
+    "taskId": "00000000-0000-4000-8000-000000000001",
+    "requestId": "req-wire-async",
+    "displayName": "Shell",
+    "reason": "approval_required",
+    "expiresAt": 1780920000000,
+    "alwaysApproveAllowed": false,
+    "inputPreview": {
+      "text": "ls",
+      "truncated": false
+    }
+  },
+  "pollAnswer": {
+    "success": true,
+    "status": "waiting_approval",
+    "approval": {
+      "taskId": "00000000-0000-4000-8000-000000000001",
+      "requestId": "req-wire-async",
+      "userId": "user-1",
+      "notification": "Tool `shell_exec` requires approval. Parameters: {\"command\":\"ls\"}. Request ID: req-wire-async. Please approve via CLI: POST /v1/runtime/approvals/approve",
+      "alwaysApproveAllowed": false,
+      "expiresAt": 1780920000000
+    },
+    "model": "test-model"
+  },
+  "syncResponse": {
+    "success": true,
+    "status": "waiting_approval",
+    "approval": {
+      "taskId": "00000000-0000-4000-8000-000000000002",
+      "requestId": "req-wire-sync",
+      "userId": "user-1",
+      "notification": "Tool `shell_exec` requires approval. Parameters: {\"command\":\"ls\"}. Request ID: req-wire-sync. Please approve via CLI: POST /v1/runtime/approvals/approve",
+      "alwaysApproveAllowed": false,
+      "expiresAt": 1780920000000
+    },
+    "model": "test-model"
+  }
+}

@@ -77,6 +77,11 @@ export interface MessageResponse {
     alwaysApproveAllowed?: false
     /** Present on an auto shell card. Absent means today's approve / always / deny buttons. */
     shellCard?: ShellCardDescriptor
+    /**
+     * When the Host ends this approval, in epoch milliseconds. The stamp belongs
+     * to this requestId. Absent from an older Host.
+     */
+    expiresAt?: number
   }
 }
 
@@ -264,14 +269,7 @@ export class RPCClient {
       if (response.status === 204 || response.status === 404) return
       throw new Error(`HTTP ${response.status}`)
     } catch (error) {
-      console.error(
-        JSON.stringify({
-          level: 'error',
-          msg: 'task_cancel_failed',
-          taskId,
-          code: error instanceof Error ? error.message : 'unknown',
-        })
-      )
+      logCaughtError('error', 'task_cancel_failed', error, { taskId })
       throw error
     }
   }

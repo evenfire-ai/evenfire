@@ -137,7 +137,7 @@ describe('post-approval progress feedback (Bug B regression)', () => {
     )
 
     // 3. User replies /approve. handleApprovalCommand sends the approval and
-    //    the "Approved." reply, then returns. Stream stays open.
+    //    edits the status message to "Approved.", then returns. Stream stays open.
     rpcClient.getTaskResult.mockClear() // Reset so later assertions on terminal-fetch are clear.
     await reader.handleMessages([makeMessage('/approve', 'msg-approve')])
     expect(rpcClient.sendApproval).toHaveBeenCalledWith(
@@ -147,7 +147,7 @@ describe('post-approval progress feedback (Bug B regression)', () => {
       'telegram',
       'tg-chat-1'
     )
-    expect(sentReplies.some(r => r.content.includes('Approved'))).toBe(true)
+    expect(editedContents.some(c => c.includes('Approved'))).toBe(true)
     expect(stream.closed).toBe(false) // ← The critical assertion: stream NOT closed.
 
     // 4. SSE fires three tool_start/tool_complete events post-approval.

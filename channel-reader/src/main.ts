@@ -2,7 +2,7 @@ import { randomBytes } from 'node:crypto'
 import http from 'node:http'
 import { validateCommunicationChannelConfig } from './channelConfigValidation'
 import { EmailAdapter, SlackAdapter, TeamsAdapter, TelegramAdapter } from './channels'
-import { deliverSlackAnswer, slackFailureReason } from './channels/slackDelivery'
+import { deliverSlackAnswer } from './channels/slackDelivery'
 import { channelRunErrorText } from './channels/slackText'
 import { config } from './config'
 import { CredentialsResolver, DevCredentialsResolver, ResolvedCredentials } from './credentials'
@@ -90,23 +90,73 @@ interface PendingApprovalState {
   channelType: 'telegram' | 'email' | 'slack' | 'teams'
   channelId: string
   originalMessage: Message
-  createdAt: Date
+  /**
+   * When the Host ends this approval, in epoch milliseconds, from the payload
+   * that carried the request id. Null when the payload had none (older Host):
+   * the entry is then never swept.
+   */
+  expiresAt: number | null
+  /**
+   * Decision requests to the Host for this entry that have not returned. The
+   * expiry sweep skips the entry while it is above 0: the Host's verdict decides.
+   */
+  decisionsInFlight: number
   actionToken: string
   /**
    * False when the Host card cannot store a lasting grant. Absent means the
    * card may. Matches the wire: the field is sent only when it is false.
    */
   alwaysApproveAllowed?: false
-  startResultPollingFallback?: () => void
+  /**
+   * Marks that the user's decision on this task was recorded. A result read
+   * issued before it must not re-show the prompt (R855). Set only by the
+   * per-task progress flow, which owns the decision epoch.
+   */
+  recordApprovalDecision?: () => void
+  /**
+   * Closes the run's prompt at the approval's expiry: the status edit shows
+   * APPROVAL_EXPIRED_TEXT and the run ends. Set only by the progress flow.
+   */
+  closePrompt?: () => Promise<void>
+  /**
+   * The id of the posted prompt message on a sync-site entry, which the expiry
+   * close edits. Unset while the post is pending, when it failed, and on run
+   * entries (the run's status message carries their prompt).
+   */
+  messageId?: string
   updateStatusAfterDecision?: (content: string) => Promise<void>
+}
+
+/**
+ * The Host expiry of one approval payload. A payload without one comes from an
+ * older Host: the entry keeps `null` and is never swept, and the gap is logged.
+ */
+function approvalExpiry(approval: {
+  taskId: string
+  requestId: string
+  expiresAt?: number
+}): number | null {
+  if (typeof approval.expiresAt === 'number' && Number.isFinite(approval.expiresAt)) {
+    return approval.expiresAt
+  }
+  console.error(
+    JSON.stringify({
+      level: 'error',
+      msg: 'approval_expiry_missing',
+      taskId: approval.taskId,
+      requestId: approval.requestId,
+    })
+  )
+  return null
 }
 
 interface ProcessedProviderEvent {
   seenAt: number
 }
 
-/** Stale approval entries are cleaned up after this interval. */
-const PENDING_APPROVAL_TTL_MS = 10 * 60 * 1000 // 10 minutes
+/** Shown in place of an approval prompt once the Host expiry has passed (D1202E). */
+const APPROVAL_EXPIRED_TEXT =
+  "This approval request expired, so I didn't run it. Ask again if you still need it."
 const RESULT_POLL_FALLBACK_INTERVAL_MS = 2 * 1000
 const RESULT_POLL_FALLBACK_TIMEOUT_MS = 30 * 60 * 1000
 /** Telegram and Slack can redeliver the same provider event while poll offsets settle. */
@@ -564,7 +614,9 @@ export class ChannelReader {
       getChannels: () => this.channels,
       getAdapterForChannel: (medium, channelRef) =>
         this.adapterForCommunicationChannelRef(medium, channelRef),
-      sendReply: (message, content) => this.sendReply(message, content),
+      sendReply: async (message, content) => {
+        await this.sendReply(message, content)
+      },
     })
   }
 
@@ -1623,8 +1675,8 @@ export class ChannelReader {
     // authenticated control-plane caller for the control-api hop.
     await this.workflowApprovalCoordinator.pollNotifications()
 
-    // Clean up stale pending approvals and provider event dedupe keys.
-    this.cleanupStaleApprovals()
+    // Close expired pending approvals; drop stale provider event dedupe keys.
+    await this.cleanupStaleApprovals()
 
     return allMessages
   }
@@ -1729,19 +1781,26 @@ export class ChannelReader {
             console.log(`[Main] Tool approval needed (task: ${taskId}, request: ${requestId})`)
             const approvalKey = this.pendingApprovalKey(msg)
             const actionToken = newToolApprovalActionToken()
-            this.pendingApprovals.set(approvalKey, {
+            const entry: PendingApprovalState = {
               taskId,
               requestId,
               userId,
               channelType: msg.channelType,
               channelId: msg.channelId,
               originalMessage: msg,
-              createdAt: new Date(),
+              expiresAt: approvalExpiry(response.approval),
+              decisionsInFlight: 0,
               actionToken,
               ...lastingGrantState(response.approval),
-            })
+            }
+            this.pendingApprovals.set(approvalKey, entry)
             const prompt = renderedApprovalPrompt(msg.channelType, response.approval, actionToken)
-            await this.sendReply(msg, prompt.notification, undefined, prompt.options)
+            entry.messageId = await this.sendReply(
+              msg,
+              prompt.notification,
+              undefined,
+              prompt.options
+            )
           } else if (response.success && response.response) {
             console.log('[Main] mcp-host response:')
             console.log(`[Main]   Model: ${response.model}`)
@@ -1767,19 +1826,26 @@ export class ChannelReader {
           console.log(`[Main] Tool approval needed (task: ${taskId}, request: ${requestId})`)
           const approvalKey = this.pendingApprovalKey(msg)
           const actionToken = newToolApprovalActionToken()
-          this.pendingApprovals.set(approvalKey, {
+          const entry: PendingApprovalState = {
             taskId,
             requestId,
             userId,
             channelType: msg.channelType,
             channelId: msg.channelId,
             originalMessage: msg,
-            createdAt: new Date(),
+            expiresAt: approvalExpiry(response.approval),
+            decisionsInFlight: 0,
             actionToken,
             ...lastingGrantState(response.approval),
-          })
+          }
+          this.pendingApprovals.set(approvalKey, entry)
           const prompt = renderedApprovalPrompt(msg.channelType, response.approval, actionToken)
-          await this.sendReply(msg, prompt.notification, undefined, prompt.options)
+          entry.messageId = await this.sendReply(
+            msg,
+            prompt.notification,
+            undefined,
+            prompt.options
+          )
         } else if (response.success && response.response) {
           console.log('[Main] mcp-host response:')
           console.log(`[Main]   Model: ${response.model}`)
@@ -2012,8 +2078,9 @@ export class ChannelReader {
    * - On `tool_start`/`tool_complete` after approval: keeps editing the
    *   bubble with progress.
    * - On `terminal`: fetch final response via getTaskResult, edit bubble.
-   * - After approval: keep relying on SSE, with a task-result polling fallback
-   *   if the stream closes or misses the terminal event.
+   * - Every run also reads the task result every 2 s, in case the stream
+   *   closes or misses the terminal event. The reads stop while an approval
+   *   prompt waits for the user and restart after the decision.
    * - No waitForTaskResult. No drainApprovalCommands.
    */
   private async handleMessageWithProgress(
@@ -2031,19 +2098,21 @@ export class ChannelReader {
         console.log(`[Main] Tool approval needed (task: ${taskId}, request: ${requestId})`)
         const approvalKey = this.pendingApprovalKey(msg)
         const actionToken = newToolApprovalActionToken()
-        this.pendingApprovals.set(approvalKey, {
+        const entry: PendingApprovalState = {
           taskId,
           requestId,
           userId,
           channelType: msg.channelType,
           channelId: msg.channelId,
           originalMessage: msg,
-          createdAt: new Date(),
+          expiresAt: approvalExpiry(response.approval),
+          decisionsInFlight: 0,
           actionToken,
           ...lastingGrantState(response.approval),
-        })
+        }
+        this.pendingApprovals.set(approvalKey, entry)
         const prompt = renderedApprovalPrompt(msg.channelType, response.approval, actionToken)
-        await this.sendReply(msg, prompt.notification, undefined, prompt.options)
+        entry.messageId = await this.sendReply(msg, prompt.notification, undefined, prompt.options)
       } else if (response.success && response.response) {
         await this.sendReply(msg, response.response, response.attachments)
       } else if (response.error) {
@@ -2095,7 +2164,8 @@ export class ChannelReader {
       const editStatus = (
         content: string,
         mustSucceed = false,
-        options?: SendMessageOptions
+        options?: SendMessageOptions,
+        onApplied?: () => void
       ): Promise<void> => {
         const operation = statusEditQueue.then(async () => {
           try {
@@ -2103,15 +2173,11 @@ export class ChannelReader {
               ...options,
               runId: taskId,
             })
+            // Runs inside the queued operation, right after the channel took the
+            // edit, so a later queued edit or a token read sees its effect.
+            onApplied?.()
           } catch (err) {
-            console.error(
-              JSON.stringify({
-                level: 'error',
-                msg: 'status_edit_failed',
-                taskId,
-                code: err instanceof Error ? err.message : 'unknown',
-              })
-            )
+            logCaughtError('error', 'status_edit_failed', err, { taskId })
             if (mustSucceed) throw err
           }
         })
@@ -2123,13 +2189,32 @@ export class ChannelReader {
       let terminalDeliveryStarted = false
       let completionAnnounced = false
       let finalDeliveryInFlight: Promise<boolean> | null = null
-      let resultPollingFallbackStarted = false
+      // True while a result poll loop runs. The loop clears it when it exits.
+      let pollLoopActive = false
       let approvalPromptDelivered = false
+      // The request id of the approval prompt the chat shows and the user has
+      // not decided. Set only after the prompt edit succeeded; while it is set
+      // the run makes no Host read and no run-timer cancel.
+      let undecidedRequestId: string | undefined
+      // Latched by a Host terminal (event or read). No prompt starts after it,
+      // and a prompt already queued drops its entry when it lands.
+      let hostTerminalSeen = false
+      let approvalDecisionEpoch = 0
+      // Bumped synchronously by handleApprovalCommand when a decision on this
+      // task is recorded. A read captures the epoch before it is issued, and an
+      // answer read under an older epoch does not render the prompt (R855).
+      const recordApprovalDecision = () => {
+        approvalDecisionEpoch += 1
+      }
+      // Each Host read takes the next order when it is issued; the entry keeps
+      // the order of the read that wrote it. An answer from an older read does
+      // not replace the prompt the chat shows.
+      let nextReadOrder = 0
+      let entryReadOrder = 0
       let stream: { close: () => void; steps: ProgressStep[] } | undefined
       const closeStream = () => stream?.close()
       const streamSteps = () => stream?.steps ?? []
       let runTimer: ReturnType<typeof setTimeout> | undefined
-      let pollIntervalMs = RESULT_POLL_FALLBACK_INTERVAL_MS
       let pollDeadline = Date.now() + RESULT_POLL_FALLBACK_TIMEOUT_MS
 
       const clearRunTimer = () => {
@@ -2138,6 +2223,8 @@ export class ChannelReader {
       }
       const armRunTimer = () => {
         clearRunTimer()
+        // A prompt the user has not decided is not a stuck run.
+        if (undecidedRequestId !== undefined) return
         runTimer = setTimeout(() => {
           void failRun('timed out')
         }, this.runTimeoutMs)
@@ -2152,21 +2239,42 @@ export class ChannelReader {
         resetPollDeadline()
         return true
       }
-      // A pending or waiting_approval result only changes how often we poll.
-      // Progress events and an approval decision move the deadline.
-      const noteHostStillRunning = (status: string) => {
-        if (status === 'waiting_approval') pollIntervalMs = 30_000
-        else pollIntervalMs = RESULT_POLL_FALLBACK_INTERVAL_MS
+      // A pending or waiting_approval answer re-arms the run timer, except while
+      // an approval prompt waits (armRunTimer returns then). Progress events and
+      // an approval decision also move the poll deadline.
+      const noteHostStillRunning = () => {
         armRunTimer()
       }
 
-      const failRun = async (reason: string): Promise<void> => {
-        if (finalDelivered || terminalDeliveryStarted || completionAnnounced) return
+      // The token as read once every queued status edit has settled and the
+      // queue is unchanged, so the read observes each prompt edit queued before it.
+      const tokenAfterStatusEdits = async (): Promise<string | undefined> => {
+        let settled = statusEditQueue
+        await settled
+        while (settled !== statusEditQueue) {
+          settled = statusEditQueue
+          await settled
+        }
+        return undecidedRequestId
+      }
+
+      // Resolves 'latched' when it returned at entry because a terminal delivery
+      // started or the Host announced completion; the poll loop then ends the run.
+      const failRun = async (reason: string): Promise<'latched' | undefined> => {
+        if (finalDelivered) return
+        if (terminalDeliveryStarted || completionAnnounced) return 'latched'
+        // A decision accepted while the read below is in flight moves the epoch;
+        // that run is the user's again, not a stuck one.
+        const failRunEpoch = approvalDecisionEpoch
         try {
           const delivered = await deliverFinalResult()
           if (delivered) return
+          if ((await tokenAfterStatusEdits()) !== undefined) return
+          if (approvalDecisionEpoch !== failRunEpoch) return
         } catch (err) {
           logCaughtError('error', 'result_poll_failed', err, { taskId })
+          if ((await tokenAfterStatusEdits()) !== undefined) return
+          if (approvalDecisionEpoch !== failRunEpoch) return
           // The host was unreachable. Keep polling until the deadline so a
           // later completed answer can replace the apology.
           if (Date.now() < pollDeadline) {
@@ -2197,14 +2305,7 @@ export class ChannelReader {
               { runId: taskId }
             )
           } catch (err) {
-            console.error(
-              JSON.stringify({
-                level: 'error',
-                msg: 'terminal_status_failed',
-                taskId,
-                code: err instanceof Error ? err.message : 'unknown',
-              })
-            )
+            logCaughtError('error', 'terminal_status_failed', err, { taskId })
           }
         }
         this.clearPendingApprovalForTask(msg, taskId)
@@ -2224,11 +2325,36 @@ export class ChannelReader {
         alwaysApproveAllowed?: false
         shellCard?: ShellCardDescriptor
         notificationRendered: boolean
+        /** The Host expiry carried with `requestId`; undefined from an older Host. */
+        expiresAt: number | undefined
+        /** `approvalDecisionEpoch` as captured before the read being rendered was issued. */
+        readEpoch: number
+        /** The order the read being rendered took when it was issued. */
+        readOrder: number
       }): Promise<void> => {
-        if (finalDelivered || terminalDeliveryStarted) return
+        // A read issued before the user's decision reports the approval that
+        // decision consumed (R855).
+        if (params.readEpoch !== approvalDecisionEpoch) {
+          console.log(
+            `[Main] Ignoring an approval prompt read before the decision (task: ${taskId}, request: ${params.requestId})`
+          )
+          return
+        }
+        if (params.readOrder < entryReadOrder) {
+          console.log(
+            `[Main] Ignoring an approval prompt read before the current prompt (task: ${taskId}, request: ${params.requestId})`
+          )
+          return
+        }
+        if (finalDelivered || terminalDeliveryStarted || hostTerminalSeen) return
         const approvalKey = this.pendingApprovalKey(msg)
         const existing = this.pendingApprovals.get(approvalKey)
         if (approvalPromptDelivered && existing?.requestId === params.requestId) return
+        // One undecided approval per task: a prompt for another request from a
+        // current read means the one the token names was decided (X19).
+        if (undecidedRequestId !== undefined && undecidedRequestId !== params.requestId) {
+          recoverPauseView()
+        }
 
         approvalPromptDelivered = true
         acceptProgressUpdates = false
@@ -2238,39 +2364,86 @@ export class ChannelReader {
             : newToolApprovalActionToken()
 
         console.log(`[Main] Tool approval needed (task: ${taskId}, request: ${params.requestId})`)
-        this.pendingApprovals.set(approvalKey, {
+        const entry: PendingApprovalState = {
           taskId,
           requestId: params.requestId,
           userId: params.userId,
           channelType: msg.channelType,
           channelId: msg.channelId,
           originalMessage: msg,
-          createdAt: new Date(),
+          expiresAt: approvalExpiry({
+            taskId,
+            requestId: params.requestId,
+            expiresAt: params.expiresAt,
+          }),
+          decisionsInFlight: 0,
           actionToken,
           ...lastingGrantState(params),
-          startResultPollingFallback,
+          recordApprovalDecision,
+          closePrompt: expireApprovalPrompt,
           updateStatusAfterDecision: content => {
-            pollIntervalMs = RESULT_POLL_FALLBACK_INTERVAL_MS
+            undecidedRequestId = undefined
             resetPollDeadline()
             acceptProgressUpdates = true
             armRunTimer()
+            // The loop stopped on the token; the decision restarts it.
+            startResultPollingFallback()
             return editStatus(content)
           },
-        })
+        }
+        this.pendingApprovals.set(approvalKey, entry)
+        entryReadOrder = params.readOrder
         clearRunTimer()
         const notification = withShellCardNotice(params.notification, params.shellCard)
-        await editStatus(
-          notification,
-          false,
-          toolApprovalMessageOptions(
-            msg.channelType,
+        try {
+          await editStatus(
             notification,
-            actionToken,
-            lastingGrantAllowed(params),
-            params.shellCard,
-            params.notificationRendered
+            true,
+            toolApprovalMessageOptions(
+              msg.channelType,
+              notification,
+              actionToken,
+              lastingGrantAllowed(params),
+              params.shellCard,
+              params.notificationRendered
+            ),
+            () => {
+              // The chat shows this prompt now. A run that ended, or a
+              // decision or close that removed this entry during the edit,
+              // leaves the token unset. After a Host terminal nothing waits on
+              // this prompt: drop the entry this call wrote.
+              if (finalDelivered) return
+              if (this.pendingApprovals.get(approvalKey) !== entry) return
+              if (hostTerminalSeen) {
+                this.pendingApprovals.delete(approvalKey)
+                return
+              }
+              undecidedRequestId = params.requestId
+              clearRunTimer()
+            }
           )
-        )
+        } catch (err) {
+          logCaughtError('error', 'approval_prompt_edit_failed', err, {
+            taskId,
+            requestId: params.requestId,
+          })
+        }
+      }
+
+      // The approval expired (Host terminal approval_timeout, or the sweep at
+      // expiresAt): replace the prompt with the expiry text and end the run.
+      // The Host already ended the task, so no cancel is sent. Rejects when the
+      // close edit fails; the caller logs it.
+      const expireApprovalPrompt = async (): Promise<void> => {
+        if (finalDelivered || terminalDeliveryStarted) return
+        finalDelivered = true
+        undecidedRequestId = undefined
+        clearRunTimer()
+        const closing = editStatus(APPROVAL_EXPIRED_TEXT, true)
+        this.clearPendingApprovalForTask(msg, taskId)
+        closeStream()
+        resolveOnce()
+        await closing
       }
 
       const deliverFinalResult = async (): Promise<boolean> => {
@@ -2278,11 +2451,14 @@ export class ChannelReader {
         if (finalDelivered) return true
 
         finalDeliveryInFlight = (async () => {
+          // Captured before the read is issued (R855).
+          const readEpoch = approvalDecisionEpoch
+          const readOrder = (nextReadOrder += 1)
           const result = await this.rpcClient.getTaskResult(taskId, msg)
           if (finalDelivered) return true
           if (!result || typeof result.status !== 'string') return false
           if (result.status === 'waiting_approval' && result.approval) {
-            noteHostStillRunning(result.status)
+            noteHostStillRunning()
             await deliverApprovalPrompt({
               requestId: result.approval.requestId,
               userId: result.approval.userId,
@@ -2290,16 +2466,20 @@ export class ChannelReader {
               notificationRendered: Boolean(result.approval.notification),
               shellCard: readShellCard(result.approval.shellCard),
               ...lastingGrantState(result.approval),
+              expiresAt: result.approval.expiresAt,
+              readEpoch,
+              readOrder,
             })
             return false
           }
           if (result.status === 'pending' || result.status === 'waiting_approval') {
-            noteHostStillRunning(result.status)
+            noteHostStillRunning()
             return false
           }
           // Commit before any Slack edit so the silence timer cannot replace the answer.
           // A throw clears the latch so a later poll can retry.
           terminalDeliveryStarted = true
+          hostTerminalSeen = true
           clearRunTimer()
           acceptProgressUpdates = false
 
@@ -2345,15 +2525,7 @@ export class ChannelReader {
                       )
                     },
                     onApiError: (err, op) => {
-                      console.error(
-                        JSON.stringify({
-                          level: 'error',
-                          msg: 'slack_api_error',
-                          taskId,
-                          op,
-                          code: slackFailureReason(err),
-                        })
-                      )
+                      logCaughtError('error', 'slack_api_error', err, { taskId, op })
                     },
                   },
                   finalText
@@ -2416,14 +2588,7 @@ export class ChannelReader {
                     { runId: taskId }
                   )
                 } catch (err) {
-                  console.error(
-                    JSON.stringify({
-                      level: 'error',
-                      msg: 'terminal_status_failed',
-                      taskId,
-                      code: err instanceof Error ? err.message : 'unknown',
-                    })
-                  )
+                  logCaughtError('error', 'terminal_status_failed', err, { taskId })
                 }
               }
               finalDelivered = true
@@ -2469,35 +2634,65 @@ export class ChannelReader {
       }
 
       const startResultPollingFallback = () => {
-        if (resultPollingFallbackStarted) return
-        resultPollingFallbackStarted = true
+        if (pollLoopActive) return
+        pollLoopActive = true
         resetPollDeadline()
 
         void (async () => {
-          while (!finalDelivered) {
-            await new Promise<void>(resolve => {
-              const timer = setTimeout(resolve, pollIntervalMs)
-              timer.unref?.()
-            })
-            if (finalDelivered) return
-            if (Date.now() >= pollDeadline) {
-              await failRun('timed out')
+          try {
+            await pollResults()
+          } finally {
+            pollLoopActive = false
+          }
+        })()
+      }
+
+      // No Host read is made while an approval waits for the user: the loop
+      // exits on the token, leaves the stream open, and the decision restarts it.
+      const pollResults = async (): Promise<void> => {
+        while (!finalDelivered && undecidedRequestId === undefined) {
+          await new Promise<void>(resolve => {
+            const timer = setTimeout(resolve, RESULT_POLL_FALLBACK_INTERVAL_MS)
+            timer.unref?.()
+          })
+          if (finalDelivered || undecidedRequestId !== undefined) return
+          if (Date.now() >= pollDeadline) {
+            const ended = await failRun('timed out')
+            if (finalDelivered || ended === 'latched') {
               closeStream()
               resolveOnce()
               return
             }
-            try {
-              const delivered = await deliverFinalResult()
-              if (delivered) {
-                closeStream()
-                resolveOnce()
-                return
-              }
-            } catch (err) {
-              logCaughtError('error', 'result_poll_failed', err, { taskId })
-            }
+            // An undecided prompt stops the loop and leaves the stream open.
+            if (undecidedRequestId !== undefined) return
+            // failRun returned with the run live (a decision during its read,
+            // or a deadline reset during it): keep reading.
+            continue
           }
-        })()
+          try {
+            const delivered = await deliverFinalResult()
+            if (delivered) {
+              closeStream()
+              resolveOnce()
+              return
+            }
+          } catch (err) {
+            logCaughtError('error', 'result_poll_failed', err, { taskId })
+          }
+        }
+      }
+
+      // The run shows a prompt the Host no longer waits on: drop the pause view
+      // and hand the run back to the poll loop. No edit and no Host call here;
+      // every caller checks first that the token is set (X24).
+      const recoverPauseView = () => {
+        undecidedRequestId = undefined
+        this.clearPendingApprovalForTask(msg, taskId)
+        approvalPromptDelivered = false
+        acceptProgressUpdates = true
+        startResultPollingFallback()
+        resetPollDeadline()
+        armRunTimer()
       }
 
       stream = createProgressStream({
@@ -2511,6 +2706,9 @@ export class ChannelReader {
         },
         onActivity: () => {
           noteRunActivity()
+        },
+        onHostProgressEvent: () => {
+          if (undecidedRequestId !== undefined) recoverPauseView()
         },
         onSuspended: async suspended => {
           // Approval needed. Fetch the server-formatted notification (which
@@ -2526,34 +2724,107 @@ export class ChannelReader {
           let notificationRendered = false
           let grantState: { alwaysApproveAllowed?: false } = {}
           let shellCard = readShellCard(suspended.shellCard)
+          // Captured before the read is issued; the fallback render uses it too (R855).
+          const readEpoch = approvalDecisionEpoch
+          const readOrder = (nextReadOrder += 1)
+          // The request the Host waits on, when the read names one, with the
+          // expiry that travels with that id.
+          let named: { requestId: string; expiresAt: number | undefined } | undefined
+          let readThrew = false
           try {
             const result = await this.rpcClient.getTaskResult(taskId, msg)
             if (
               result.success &&
               result.status === 'waiting_approval' &&
-              result.approval?.notification
+              result.approval?.requestId
             ) {
-              notification = result.approval.notification
-              notificationRendered = true
-              grantState = lastingGrantState(result.approval)
-              shellCard = readShellCard(result.approval.shellCard)
+              named = {
+                requestId: result.approval.requestId,
+                expiresAt: result.approval.expiresAt,
+              }
+              if (result.approval.notification) {
+                notification = result.approval.notification
+                notificationRendered = true
+                grantState = lastingGrantState(result.approval)
+                shellCard = readShellCard(result.approval.shellCard)
+              }
             }
           } catch (err) {
+            readThrew = true
             logCaughtError('error', 'approval_notification_fetch_failed', err, { taskId })
           }
-          await deliverApprovalPrompt({
-            requestId: suspended.requestId,
-            userId: msg.sender,
-            notification,
-            notificationRendered,
-            shellCard,
-            ...grantState,
-          })
+          // Decide on the state after the read: the token and the entry may
+          // have changed while it was in flight. S is what the run shows.
+          const runEntry = this.pendingApprovals.get(this.pendingApprovalKey(msg))
+          const shown =
+            undecidedRequestId ?? (runEntry?.taskId === taskId ? runEntry.requestId : undefined)
+          if (named && named.requestId !== suspended.requestId && !notificationRendered) {
+            // Cell 1 with no description for the named request: the event's tool
+            // name and shell card describe another request, so no prompt is posted.
+            console.error(
+              JSON.stringify({
+                level: 'error',
+                msg: 'approval_prompt_description_missing',
+                taskId,
+                requestId: named.requestId,
+                eventRequestId: suspended.requestId,
+              })
+            )
+          } else if (named) {
+            // Cell 1: prompt the request the Host names.
+            await deliverApprovalPrompt({
+              requestId: named.requestId,
+              userId: msg.sender,
+              notification,
+              notificationRendered,
+              shellCard,
+              ...grantState,
+              expiresAt: named.expiresAt,
+              readEpoch,
+              readOrder,
+            })
+          } else if (shown === undefined || shown === suspended.requestId) {
+            // Cell 2: no prompt shown, or this event's own: the generic prompt.
+            await deliverApprovalPrompt({
+              requestId: suspended.requestId,
+              userId: msg.sender,
+              notification,
+              notificationRendered,
+              shellCard,
+              ...grantState,
+              expiresAt: suspended.expiresAt,
+              readEpoch,
+              readOrder,
+            })
+          } else if (
+            readThrew &&
+            undecidedRequestId !== undefined &&
+            undecidedRequestId !== suspended.requestId
+          ) {
+            // Cell 3: the run shows another request and the Host could not be
+            // read; this event proves that request is no longer the pause.
+            recoverPauseView()
+          }
+          // Cell 4: the run shows another request; the loop or the next event decides.
           // Release handleMessages's for loop. The stream stays open; the next
           // tool_start/tool_complete/suspended/terminal events keep firing.
           resolveOnce()
         },
         onTerminal: async terminal => {
+          // The Host ended the task: no approval is undecided, and no prompt
+          // edit still in flight may pause the run again.
+          hostTerminalSeen = true
+          undecidedRequestId = undefined
+          if (terminal.status === 'completed' && terminal.reason === 'approval_timeout') {
+            try {
+              await expireApprovalPrompt()
+            } catch (err) {
+              logCaughtError('error', 'approval_expiry_close_failed', err, { taskId })
+            }
+            closeStream()
+            resolveOnce()
+            return
+          }
           // A terminal result already being posted must not be replaced by a
           // later cancelled or timeout event. failRun uses the same flag.
           if (finalDelivered || terminalDeliveryStarted) {
@@ -2565,9 +2836,11 @@ export class ChannelReader {
             acceptProgressUpdates = false
             finalDelivered = true
             clearRunTimer()
-            const timedOut =
-              terminal.status === 'timeout' || terminal.reason === 'channel_run_timeout'
-            await editStatus(timedOut ? channelRunErrorText('timed out') : 'Request cancelled.')
+            await editStatus(
+              terminal.status === 'timeout'
+                ? channelRunErrorText('timed out')
+                : 'Request cancelled.'
+            )
             this.clearPendingApprovalForTask(msg, taskId)
           } else if (terminal.status === 'failed' && terminal.error) {
             acceptProgressUpdates = false
@@ -2641,20 +2914,29 @@ export class ChannelReader {
             }
             // Path A: still queued/processing \u2192 keep polling for the result,
             // don't mislabel it as a connection loss.
+            // A prompt the user has not decided stays.
+            if ((await tokenAfterStatusEdits()) !== undefined) {
+              resolveOnce()
+              return
+            }
             await editStatus('Still processing \u2014 taking longer than usual\u2026')
             startResultPollingFallback()
             resolveOnce()
             return
           }
-          // Genuine transport/network failure.
+          // Genuine transport/network failure. A prompt the user has not
+          // decided stays.
+          if ((await tokenAfterStatusEdits()) !== undefined) {
+            resolveOnce()
+            return
+          }
           await editStatus('\u26a0\ufe0f Lost connection to processing stream.')
           resolveOnce()
         },
       })
       armRunTimer()
-      // Webhook-origin Slack/Teams requests can lose the terminal SSE while still
-      // receiving normal tool progress. Keep webhook-origin chats backed up by polling;
-      // Telegram keeps the narrower existing fallbacks below.
+      // A stream can lose the terminal event while still delivering tool
+      // progress, so every Slack, Teams and Telegram run is backed by result reads.
       if (
         msg.channelType === 'slack' ||
         msg.channelType === 'teams' ||
@@ -2670,8 +2952,9 @@ export class ChannelReader {
    *
    * Since the SSE stream opened by handleMessageWithProgress is still running
    * (it stays open until the task's terminal event), this function only needs
-   * to (a) submit the decision to mcp-host and (b) send a user-facing
-   * acknowledgment. The SSE stream will surface subsequent state transitions
+   * to (a) submit the decision to mcp-host and (b) acknowledge it once: on the
+   * run's status message, or with a reply for a sync-site approval. The SSE
+   * stream will surface subsequent state transitions
    * (multi-approval, completion) on its own.
    *
    * For cron tasks: results continue to arrive via pollCronResults on the next
@@ -2706,63 +2989,85 @@ export class ChannelReader {
 
     const { requestId, userId } = pending
 
-    if (command === '/deny') {
-      console.log(`[Main] User denied approval (request: ${requestId})`)
-      const result = await this.rpcClient.sendDenial(
-        userId,
-        requestId,
-        pending.channelType,
-        pending.channelId
-      )
-      if (result.success) {
-        this.pendingApprovals.delete(approvalKey)
-        await pending.updateStatusAfterDecision?.('Denied. The tool will not be executed.')
-        await this.sendReply(msg, 'Denied. The tool will not be executed.')
-      } else {
-        await this.sendReply(msg, `Failed to send denial: ${result.error ?? 'unknown error'}`)
-      }
-      return
-    }
-
-    // /approve or /approve always
-    const alwaysApprove = command === '/approve always'
-    console.log(`[Main] User approved (request: ${requestId}, always: ${alwaysApprove})`)
-
-    const result = shellAction
-      ? await this.rpcClient.sendApproval(
+    // Counted until every return or throw below, so the expiry sweep leaves an
+    // entry alone while the Host has not answered a decision on it.
+    pending.decisionsInFlight += 1
+    try {
+      if (command === '/deny') {
+        console.log(`[Main] User denied approval (request: ${requestId})`)
+        const result = await this.rpcClient.sendDenial(
           userId,
           requestId,
-          alwaysApprove,
-          pending.channelType,
-          pending.channelId,
-          { shellAction }
-        )
-      : await this.rpcClient.sendApproval(
-          userId,
-          requestId,
-          alwaysApprove,
           pending.channelType,
           pending.channelId
         )
-    if (!result.success) {
-      await this.sendReply(msg, `Failed to send approval: ${result.error ?? 'unknown error'}`)
+        if (result.success) {
+          // Right after the RPC succeeds, before any further await: a read in flight
+          // must not re-show the prompt (R855).
+          pending.recordApprovalDecision?.()
+          this.pendingApprovals.delete(approvalKey)
+          await this.acknowledgeDecision(msg, pending, 'Denied. The tool will not be executed.')
+        } else {
+          await this.sendReply(msg, `Failed to send denial: ${result.error ?? 'unknown error'}`)
+        }
+        return
+      }
+
+      // /approve or /approve always
+      const alwaysApprove = command === '/approve always'
+      console.log(`[Main] User approved (request: ${requestId}, always: ${alwaysApprove})`)
+
+      const result = shellAction
+        ? await this.rpcClient.sendApproval(
+            userId,
+            requestId,
+            alwaysApprove,
+            pending.channelType,
+            pending.channelId,
+            { shellAction }
+          )
+        : await this.rpcClient.sendApproval(
+            userId,
+            requestId,
+            alwaysApprove,
+            pending.channelType,
+            pending.channelId
+          )
+      if (!result.success) {
+        await this.sendReply(msg, `Failed to send approval: ${result.error ?? 'unknown error'}`)
+        return
+      }
+
+      // Right after the RPC succeeds, before any further await: a read in flight
+      // must not re-show the prompt (R855).
+      pending.recordApprovalDecision?.()
+      this.pendingApprovals.delete(approvalKey)
+      // The Host ignores a lasting grant on an exact-invocation card. Do not tell
+      // the user one was stored when this card was marked unable to store it.
+      const acknowledgement =
+        alwaysApprove && pending.alwaysApproveAllowed !== false
+          ? 'Approved (always for this tool). Processing...'
+          : 'Approved. Processing...'
+      await this.acknowledgeDecision(msg, pending, acknowledgement)
+    } finally {
+      pending.decisionsInFlight -= 1
+    }
+  }
+
+  /**
+   * Acknowledges an accepted decision once: a run entry edits its status
+   * message (a failed edit is logged there), a sync-site entry gets a reply.
+   */
+  private async acknowledgeDecision(
+    msg: Message,
+    pending: PendingApprovalState,
+    text: string
+  ): Promise<void> {
+    if (pending.updateStatusAfterDecision) {
+      await pending.updateStatusAfterDecision(text)
       return
     }
-
-    this.pendingApprovals.delete(approvalKey)
-    // The Host ignores a lasting grant on an exact-invocation card. Do not tell
-    // the user one was stored when this card was marked unable to store it.
-    const acknowledgement =
-      alwaysApprove && pending.alwaysApproveAllowed !== false
-        ? 'Approved (always for this tool). Processing...'
-        : 'Approved. Processing...'
-    await pending.updateStatusAfterDecision?.(acknowledgement)
-    await this.sendReply(msg, acknowledgement)
-
-    // The SSE stream opened by handleMessageWithProgress remains the primary
-    // delivery path. The fallback starts only after approval, so a stream that
-    // closes before terminal cannot strand a completed task result.
-    pending.startResultPollingFallback?.()
+    await this.sendReply(msg, text)
   }
 
   /**
@@ -2802,16 +3107,12 @@ export class ChannelReader {
   }
 
   /**
-   * Remove stale pending approval entries.
+   * Drop stale provider event and notice keys, then close every pending
+   * approval whose Host expiry has passed. An entry with no expiry (older
+   * Host) is never closed here.
    */
-  private cleanupStaleApprovals(): void {
+  private async cleanupStaleApprovals(): Promise<void> {
     const now = Date.now()
-    for (const [key, state] of this.pendingApprovals) {
-      if (now - state.createdAt.getTime() > PENDING_APPROVAL_TTL_MS) {
-        console.log(`[Main] Cleaning up stale approval: ${key}`)
-        this.pendingApprovals.delete(key)
-      }
-    }
     for (const [key, processed] of this.processedProviderEvents) {
       if (now - processed.seenAt > PROVIDER_EVENT_DEDUPE_TTL_MS) {
         this.processedProviderEvents.delete(key)
@@ -2827,26 +3128,66 @@ export class ChannelReader {
     if (this.unresolvedNoticesSent.size < UNRESOLVED_NOTICE_GLOBAL_CAP) {
       this.unresolvedNoticeCapLogged = false
     }
+    for (const [key, state] of this.pendingApprovals) {
+      if (state.expiresAt === null || now < state.expiresAt) continue
+      if (state.decisionsInFlight > 0) continue
+      console.log(`[Main] Closing expired approval: ${key}`)
+      this.pendingApprovals.delete(key)
+      try {
+        await this.closeExpiredApproval(state)
+      } catch (err) {
+        logCaughtError('error', 'approval_expiry_close_failed', err, {
+          taskId: state.taskId,
+          requestId: state.requestId,
+        })
+      }
+    }
   }
 
   /**
-   * Send a reply back to the original channel.
+   * Shows the expiry on one expired approval's prompt. The entry is already
+   * removed. A run entry closes through its run; a sync-site entry gets one
+   * edit of its prompt message; an email entry, or one whose prompt was never
+   * posted, has nothing to edit. Throws when the edit fails or no adapter
+   * serves the channel; the sweep logs it.
+   */
+  private async closeExpiredApproval(state: PendingApprovalState): Promise<void> {
+    if (state.closePrompt) {
+      await state.closePrompt()
+      return
+    }
+    if (state.channelType === 'email' || state.messageId === undefined) return
+    const adapter = this.adapterForMessage(state.originalMessage)
+    if (!adapter) {
+      throw new Error(`No adapter for ${state.channelType} to close an expired approval`)
+    }
+    await adapter.editMessage(
+      this.replyChannelId(state.originalMessage),
+      state.messageId,
+      APPROVAL_EXPIRED_TEXT,
+      { runId: state.taskId }
+    )
+  }
+
+  /**
+   * Send a reply back to the original channel. Resolves the posted message's
+   * id when the adapter returns one; undefined when nothing was posted.
    */
   async sendReply(
     originalMessage: Message,
     replyContent: string,
     attachments?: Attachment[],
     options?: SendMessageOptions
-  ): Promise<void> {
+  ): Promise<string | undefined> {
     const adapter = this.adapterForMessage(originalMessage)
     if (!adapter) {
       console.warn(`[Main] No adapter found for ${originalMessage.channelType}, cannot send reply`)
-      return
+      return undefined
     }
 
     try {
       console.log(`[Main] Sending reply to ${originalMessage.channelType}...`)
-      await adapter.sendMessage(
+      const messageId = await adapter.sendMessage(
         this.replyChannelId(originalMessage),
         replyContent,
         this.replyTargetMessageId(originalMessage),
@@ -2854,8 +3195,10 @@ export class ChannelReader {
         options
       )
       console.log(`[Main] Reply sent successfully`)
+      return messageId
     } catch (err) {
       logCaughtError('error', 'reply_send_failed', err)
+      return undefined
     }
   }
 

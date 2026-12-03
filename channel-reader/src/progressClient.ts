@@ -9,6 +9,8 @@ export interface SuspendedEventData {
   displayName: string
   reason?: string
   shellCard?: ShellCardDescriptor
+  /** When the Host ends this approval, in epoch milliseconds. Absent from an older Host. */
+  expiresAt?: number
 }
 
 export interface TerminalEventData {
@@ -32,6 +34,12 @@ export interface ProgressStreamOptions {
   onError: (error: string) => void
   /** Liveness signal. Must not append a step or edit the chat. */
   onActivity?: () => void
+  /**
+   * A tool_start, tool_complete or heartbeat event of the task was received.
+   * The Host emits none while it waits on an approval, so the caller may treat
+   * it as proof that no approval is pending. Not called on a debounced flush.
+   */
+  onHostProgressEvent?: () => void
   source?: ChannelReaderRuntimeSource
   debounceMs?: number
 }
@@ -48,6 +56,7 @@ export function createProgressStream(options: ProgressStreamOptions): {
     onTerminal,
     onError,
     onActivity,
+    onHostProgressEvent,
     source,
     debounceMs = 300,
   } = options
@@ -144,6 +153,7 @@ export function createProgressStream(options: ProgressStreamOptions): {
               totalSteps: Number(d.totalSteps ?? 0),
               state: 'running',
             })
+            if (!closed) onHostProgressEvent?.()
             scheduleFlush()
           } else if (parsed.event === 'tool_complete') {
             const d = parsed.data as Record<string, unknown>
@@ -153,9 +163,11 @@ export function createProgressStream(options: ProgressStreamOptions): {
               target.durationMs = typeof d.durationMs === 'number' ? d.durationMs : undefined
               target.errorSummary = typeof d.errorSummary === 'string' ? d.errorSummary : undefined
             }
+            if (!closed) onHostProgressEvent?.()
             scheduleFlush()
           } else if (parsed.event === 'tool_progress' || parsed.event === 'llm_in_progress') {
             // Heartbeats prove the run is alive. They are not chat progress.
+            if (!closed) onHostProgressEvent?.()
             if (!closed) onActivity?.()
           } else if (parsed.event === 'suspended') {
             // Approval needed — flush any pending progress, surface the event to

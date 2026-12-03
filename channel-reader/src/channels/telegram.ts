@@ -588,6 +588,7 @@ export class TelegramAdapter implements ChannelAdapter {
   ): Promise<string | undefined> {
     if (!this.bot) {
       console.warn('[Telegram] Bot not connected, cannot send message')
+      if (options?.runId) throw new Error('telegram_not_connected')
       return
     }
 
@@ -612,7 +613,10 @@ export class TelegramAdapter implements ChannelAdapter {
     content: string,
     options?: SendMessageOptions
   ): Promise<void> {
-    if (!this.bot) return
+    if (!this.bot) {
+      if (options?.runId) throw new Error('telegram_not_connected')
+      return
+    }
     try {
       const text =
         content.length > TELEGRAM_MAX_LENGTH
@@ -629,11 +633,13 @@ export class TelegramAdapter implements ChannelAdapter {
         reply_markup: { inline_keyboard: inlineKeyboard ?? [] },
       })
     } catch (err) {
-      // Ignore "message is not modified" errors (Telegram returns 400 if text unchanged)
+      // Telegram answers 400 "message is not modified" when the text is unchanged:
+      // the chat already shows it, so that one stays silent. Every other failure
+      // reaches the caller, as on Slack.
       const msg = err instanceof Error ? err.message : String(err)
-      if (!msg.includes('message is not modified')) {
-        logCaughtError('error', 'telegram_edit_failed', msg, { messageId })
-      }
+      if (msg.includes('message is not modified')) return
+      logCaughtError('error', 'telegram_edit_failed', err, { messageId })
+      throw err
     }
   }
 }

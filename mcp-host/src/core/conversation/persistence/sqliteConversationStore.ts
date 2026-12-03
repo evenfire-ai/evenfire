@@ -174,12 +174,7 @@ export interface SqliteConversationStoreOptions {
    *  evicted — for instrumentation. The pinning logic itself prevents the
    *  eviction; this is just for telemetry. */
   onPinnedBlocked?: (key: string) => void
-  /** TTL applied to persisted pending approval rows (`pending_approvals.expires_at`).
-   *  Defaults to 7 days when omitted, matching the previous hardcoded value. */
-  pendingApprovalTtlMs?: number
 }
-
-const DEFAULT_PENDING_APPROVAL_TTL_MS = 7 * 24 * 3600 * 1000
 
 interface SessionOrdinalState {
   nextOrdinal: number
@@ -1086,6 +1081,12 @@ export class SqliteConversationStore implements ConversationStore {
 
   async persistSuspend(conv: Conversation, approval: PendingApproval): Promise<void> {
     approval = copyPendingApprovalDisplayNameOverride(approval, projectGfsApproval(approval))
+    // The row stores the pause's single stamp (X13); the store never invents
+    // its own expiry, so an unstamped approval is a producer defect.
+    const expiresAt = approval.expiresAt
+    if (typeof expiresAt !== 'number' || !Number.isFinite(expiresAt)) {
+      throw new Error(`Cannot persist approval ${approval.request_id} without an expiry stamp`)
+    }
     if (conv.pending_approval?.request_id === approval.request_id) {
       conv.pending_approval = approval
     }
@@ -1113,8 +1114,7 @@ export class SqliteConversationStore implements ConversationStore {
       intent_summary: approval.intent_summary ?? null,
       source_message: approval.sourceMessage ? JSON.stringify(approval.sourceMessage) : null,
       registered_at: now / 1000,
-      expires_at:
-        (now + (this.opts.pendingApprovalTtlMs ?? DEFAULT_PENDING_APPROVAL_TTL_MS)) / 1000,
+      expires_at: expiresAt / 1000,
       trace_context: approval.traceContext ? JSON.stringify(approval.traceContext) : null,
       // U5 — durable connect_required discriminator + oauth server, so a
       // cold restart rehydrates the reactive-consent suspension (never a generic

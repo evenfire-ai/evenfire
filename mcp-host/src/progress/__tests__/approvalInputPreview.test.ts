@@ -64,7 +64,12 @@ describe('approval input preview', () => {
     }
     const original = structuredClone(parameters)
     reporter.subscribe(event => events.push(event))
-    reporter.emitSuspended('Shell', 'preview-request', { toolName: 'shell_exec', parameters })
+    reporter.emitSuspended('Shell', 'preview-request', {
+      toolName: 'shell_exec',
+      parameters,
+      // The pause's expiry stamp (#1515 X13); emitSuspended refuses a pause without one.
+      expiresAt: 1_800_000_000_000,
+    })
 
     expect(events).toHaveLength(1)
     const event = events[0]

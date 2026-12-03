@@ -99,7 +99,10 @@ describe('AgentStateMachine -- approval handling', () => {
     // Wire lifecycle into queue so queue.completeTask calls lifecycle.transition('completed'),
     // which SseProgressReporter catches to emit terminal event (Phase D.2).
     queue.setLifecycle(lifecycle)
-    agent = new AgentStateMachine(queue, lifecycle, { autoStart: false })
+    agent = new AgentStateMachine(queue, lifecycle, {
+      autoStart: false,
+      approvalLifetimeMs: 604_800_000,
+    })
     const mockProvider = {
       completeSingleTurn: vi.fn(),
       completeSingleTurnWithTools: vi.fn(),
@@ -586,6 +589,7 @@ describe('AgentStateMachine -- approval handling', () => {
     const shortTimeoutAgent = new AgentStateMachine(shortTimeoutQueue, new TaskLifecycle(), {
       autoStart: false,
       approvalTimeout: 100, // 100ms
+      approvalLifetimeMs: 604_800_000,
     })
     const mockProvider = {
       completeSingleTurn: vi.fn(),
@@ -615,9 +619,10 @@ describe('AgentStateMachine -- approval handling', () => {
 
     await vi.waitFor(() => {
       expect(shortTimeoutAgent.getState()).toBe('idle')
+      // #1515 X16: the timeout answers with the expiry sentence, not a user denial.
       expect(task.responseCallback).toHaveBeenCalledWith(
         expect.objectContaining({
-          response: expect.stringContaining('denied'),
+          response: expect.stringContaining('expired'),
         })
       )
     })
