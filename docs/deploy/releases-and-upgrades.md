@@ -5,7 +5,7 @@ to read before you upgrade.
 
 ## Version numbers
 
-evenfire uses two kinds of version number. They mean different things.
+evenfire uses three version numbers, in two kinds: the release (which the Desktop App shares) and the per-service counter. They mean different things.
 
 | Version                     | Where it lives                                                                                  | What it means                                                                                                                               |
 | --------------------------- | ----------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -75,7 +75,8 @@ differ only in test modules no production module imports.
 Services without a counter (`workflow-approval-request-reader`,
 `gfs-controller`, `workspace-files-controller`, `webhook-gateway`,
 `webhook-proxy`, `codex-llm-proxy`, `grok-llm-proxy`), and images with no
-`package.json` (`nginx-egress-proxy`, `hooks/reference-guardrail-hook`), are not
+`package.json` (for example `nginx-egress-proxy`, `hooks/reference-guardrail-hook`,
+`mcp-servers/airtable` and `mcp-servers/playwright`), are not
 covered.
 
 #### Service version in an image
@@ -93,9 +94,11 @@ equal the `EVENFIRE_SERVICE_VERSION` of the image it describes, read from that
 image. The repository does not produce this record.
 
 **A revert fails this check on purpose.** `git revert` and GitHub's Revert button
-can lower a counter that a release raised, and the check reports `went down`. In the
-revert pull request, set each package the error names back to the base's version
-(or above it), with the `npm version` command above.
+can lower a counter that a release raised, and the check reports `service counters never go down`. A revert that
+changes a counter at all also fails the check on a pull request into `dev`, so in the
+revert pull request set each package the error names back to exactly the base's
+version, with the `npm version --no-git-tag-version` command above, and for
+`external-rest-api` and `rpc-proxy` restore the release manifest as the error says.
 
 **If the check itself is wrong**, fix it in the pull request that needs it. The check
 runs from the merge result, workflow and script included, so a corrected
