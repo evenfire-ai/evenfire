@@ -82,7 +82,10 @@ EOF
   # claims to test. Pinned to v<desktopVersion> so a fixture that is coherent
   # for the desktop coordinates is coherent for this one too.
   make_ghcr_component "$d" "v$dv"
-  ( cd "$d" && git init -q . && git add -A && git -c user.email=t@t -c user.name=t commit -qm init )
+  # prepare-release bumps the counters of services changed since the last v* tag, so every
+  # fixture carries one, on the initial commit: a fixture that changes no service bumps nothing.
+  ( cd "$d" && git init -q . && git add -A && git -c user.email=t@t -c user.name=t commit -qm init \
+      && git tag v0.0.1 )
 }
 
 manifest_field() {
@@ -299,6 +302,40 @@ assert_prepare_release_writes_every_coordinate() {
     fi
   else
     fail "prepare-release.mjs exited non-zero"
+  fi
+  rm -rf "$d"
+}
+
+# Counters are raised at the release, not on a branch: prepare-release bumps every service whose
+# code changed since the last v* tag before it writes the coordinates, and the manifest it then
+# regenerates carries the bumped counters.
+assert_prepare_release_bumps_changed_service_counters() {
+  local d out pv ev rv mev mrv problems=""
+  d="$(mktemp -d)"
+  make_fixture "$d" 0.5.0 0.1.60 0.1.51 0.5.0 0.1.252 0.1.60 0.1.51
+  cp -R "$REPO_ROOT/scripts" "$d/scripts"
+  # external-rest-api changes after the tag; rpc-proxy does not.
+  echo 'export const changed = true' > "$d/external-rest-api/src/changed.ts"
+  ( cd "$d" && git add external-rest-api/src/changed.ts \
+      && git -c user.email=t@t -c user.name=t commit -qm "change external-rest-api" )
+
+  out="$( cd "$d" && node scripts/release/prepare-release.mjs \
+        --version 0.6.0 --release-id test-2222222 2>&1 )" || problems+="prepare-release exited non-zero: ${out}; "
+  pv="$(node -e 'console.log(require(process.argv[1]).version)' "$d/desktop-app/package.json")"
+  ev="$(node -e 'console.log(require(process.argv[1]).version)' "$d/external-rest-api/package.json")"
+  rv="$(node -e 'console.log(require(process.argv[1]).version)' "$d/rpc-proxy/package.json")"
+  mev="$(manifest_field "$d" externalRestApiVersion)"
+  mrv="$(manifest_field "$d" rpcProxyVersion)"
+  [ "$ev" = "0.1.61" ] || problems+="external-rest-api counter is ${ev}, expected 0.1.61; "
+  [ "$mev" = "$ev" ] || problems+="manifest externalRestApiVersion ${mev} does not follow package.json ${ev}; "
+  [ "$rv" = "0.1.51" ] && [ "$mrv" = "0.1.51" ] || problems+="unchanged rpc-proxy moved: package ${rv}, manifest ${mrv}; "
+  [ "$pv" = "0.6.0" ] || problems+="desktop-app is ${pv}, expected 0.6.0; "
+  grep -q 'bumped external-rest-api 0.1.60 -> 0.1.61' <<< "$out" || problems+="the bump is not reported: ${out}; "
+
+  if [ -z "$problems" ]; then
+    pass "prepare-release bumps changed service counters and the manifest follows"
+  else
+    fail "$problems"
   fi
   rm -rf "$d"
 }
@@ -940,6 +977,7 @@ assert_unreadable_manifest_does_not_synthesize_a_floor
 assert_previous_ref_does_not_revert_a_raised_floor
 assert_ordering_check_fails_against_unpatched_script
 assert_prepare_release_writes_every_coordinate
+assert_prepare_release_bumps_changed_service_counters
 assert_prepare_release_leaves_a_same_string_dependency_alone
 assert_prepare_release_rejects_a_non_greater_version
 assert_prepare_release_rejects_a_bad_version_shape

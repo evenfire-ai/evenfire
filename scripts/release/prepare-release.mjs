@@ -4,9 +4,13 @@
 // duplicating its renderer.
 //
 //   node scripts/release/prepare-release.mjs --version 0.6.0 --release-id <id> \
-//        [--minimum-desktop-version 0.6.0]
+//        [--minimum-desktop-version 0.6.0] [--since <ref>]
+//
+// Before any coordinate is written it raises, once, the counter of every service whose code
+// changed since <ref> (default: the highest v* tag), through bumpServiceCounters.
 import { execFileSync, execFileSync as run } from 'node:child_process'
 import process from 'node:process'
+import { bumpServiceCounters, latestReleaseTag } from './bump-service-counters.mjs'
 import {
   COORDINATES,
   SEMVER_RE,
@@ -43,6 +47,7 @@ function die(message) {
 const version = argValue('--version')
 const releaseId = argValue('--release-id')
 const minimumDesktopVersion = argValue('--minimum-desktop-version')
+const since = argValue('--since')
 
 if (!SEMVER_RE.test(version)) {
   die(`--version must be MAJOR.MINOR.PATCH, got: ${version || '(missing)'}`)
@@ -75,14 +80,34 @@ if (compareVersions(version, current) <= 0) {
   die(`--version ${version} is not greater than the current desktop version ${current}`)
 }
 
+// Service counters are raised here, at the release, and never on a branch. This runs before any
+// coordinate is written so a refusal (uncommitted counter files, an edited manifest, no release
+// tag) leaves the tree untouched. The manifest call below picks the bumped counters up from
+// package.json. A failure inside it still reports whatever this wrote, in bumpedPaths.
+let bumpedPaths = []
+try {
+  const result = bumpServiceCounters({ cwd: ROOT, since: since || latestReleaseTag(ROOT) })
+  bumpedPaths = result.files
+  for (const { root, from, to } of result.bumped) {
+    console.log(`bumped ${root} ${from} -> ${to}`)
+  }
+} catch (error) {
+  die(error.message)
+}
+
 // Resolved BEFORE the first write, so a coordinate table that cannot describe
 // what it is about to touch stops the cut instead of producing a half-cut tree
 // plus a recovery instruction that would not fully undo it.
 let writtenPaths
 try {
-  writtenPaths = writtenCoordinatePaths()
+  writtenPaths = [...bumpedPaths, ...writtenCoordinatePaths()]
 } catch (error) {
-  die(error.message)
+  // The counter bump above has already written bumpedPaths.
+  die(
+    bumpedPaths.length
+      ? `${error.message}\nThe counter bump already wrote ${bumpedPaths.join(', ')}; discard with \`git checkout -- ${bumpedPaths.join(' ')}\` or re-run once the cause is fixed.`
+      : error.message
+  )
 }
 
 for (const coordinate of COORDINATES) {
@@ -109,7 +134,8 @@ try {
   // ghcr pin, so following the discard command reverted the version and left
   // the pin bumped -- still half-cut, by the command offered to un-cut it.
   die(
-    `The release cut wrote ${writtenPaths.join(', ')} to ${version}, ` +
+    `The release cut wrote ${writtenPaths.join(', ')} ` +
+      `(the desktop coordinates at ${version}, the counter files at their bumped versions), ` +
       `then the manifest update failed (${error.message}).\n` +
       `The tree is half-cut. Either re-run this same command once the cause is fixed ` +
       `(it compares against the last committed version, so re-running is safe), ` +
