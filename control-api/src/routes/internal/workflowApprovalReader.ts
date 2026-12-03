@@ -7,6 +7,7 @@ import {
   requireInternalService,
   requireInternalToken,
 } from '../../middleware/internalServiceAuth.js'
+import { createSlackBotIdentityCache } from '../../services/slackBotIdentityCache.js'
 import { slackAuthTest } from '../../services/slackSharedWorkspaceCheck.js'
 import { tryDecodeSlackTargetId } from '../../utils/slackTargetId.js'
 import { tryDecodeTeamsTargetId } from '../../utils/teamsTargetId.js'
@@ -413,6 +414,8 @@ function teamsConversationRepliesInThreads(
 
 export function createInternalWorkflowApprovalReaderRouter(gateway: K8sGateway): Router {
   const router = Router()
+  // One cache per router, so each app (and each test app) starts empty.
+  const slackBotIdentityCache = createSlackBotIdentityCache()
 
   router.get(
     '/internal/workflow-approval-reader/channel-ref',
@@ -703,12 +706,20 @@ export function createInternalWorkflowApprovalReaderRouter(gateway: K8sGateway):
         }
 
         // The reader accepts only a mention of this target's own bot, so a
-        // request whose handling reads the bot's user id needs it. A target
-        // whose identity cannot be read is refused; there is no fallback
-        // identity.
+        // request whose handling reads the bot's user id needs it. The id a
+        // successful auth.test returned is kept per bot token for five minutes
+        // (slackBotIdentityCache), so a warm request makes no Slack call and a
+        // token revoked within that window keeps its identity until expiry.
+        // A target whose identity cannot be read and is not cached is
+        // refused; there is no fallback identity.
         const botToken = decodeSecretString(resolved.secret, 'slack-bot-token')
         if (!botToken) {
           res.status(409).json({ error: 'slack_bot_token_missing' })
+          return
+        }
+        const cachedBotUserId = slackBotIdentityCache.get(botToken)
+        if (cachedBotUserId) {
+          res.status(200).json({ ...verified, botUserId: cachedBotUserId })
           return
         }
         const identity = await slackAuthTest(botToken)
@@ -719,6 +730,7 @@ export function createInternalWorkflowApprovalReaderRouter(gateway: K8sGateway):
           })
           return
         }
+        slackBotIdentityCache.set(botToken, identity.userId)
         res.status(200).json({ ...verified, botUserId: identity.userId })
       } catch (err) {
         next(err)
