@@ -530,6 +530,18 @@ group("shell syntax parts") do |errors|
   errors << "'Run bash -n on all .sh files' is in #{bash_n}, want shell-syntax-part-1" unless bash_n == ["shell-syntax-part-1"]
 end
 
+group("the workflow concurrency") do |errors|
+  concurrency = doc["concurrency"]
+  want_group = "${{ github.event_name == 'pull_request' && format('{0}-pr-{1}', github.workflow, github.event.pull_request.number) || format('{0}-{1}', github.workflow, github.run_id) }}"
+  want_cancel = "${{ github.event_name == 'pull_request' }}"
+  if !concurrency.is_a?(Hash)
+    errors << "no workflow-level concurrency block"
+  else
+    errors << "concurrency group is #{concurrency["group"].inspect}, want #{want_group.inspect}" unless concurrency["group"] == want_group
+    errors << "concurrency cancel-in-progress is #{concurrency["cancel-in-progress"].inspect}, want #{want_cancel.inspect}" unless concurrency["cancel-in-progress"] == want_cancel
+  end
+end
+
 exit($failed ? 1 : 0)
 RUBY
 
@@ -551,7 +563,8 @@ fi
 cat >"$WORK/mutate.rb" <<'RUBY'
 src, dst, job, old, new = ARGV
 text = File.read(src)
-segment = text[/^  #{Regexp.escape(job)}:\n.*?(?=^  \S|\z)/m]
+# job "-" targets the whole file (workflow-level keys).
+segment = job == "-" ? text : text[/^  #{Regexp.escape(job)}:\n.*?(?=^  \S|\z)/m]
 abort("job #{job} not found") unless segment
 abort("old text not found in #{job}: #{old.inspect}") unless segment.include?(old)
 # Block forms: a String replacement would read the backslashes in a job's shell text as
@@ -637,6 +650,10 @@ mutation 'a shell step skipped' 'has an if: false' shell-syntax-part-1 $'      -
 mutation 'another step beside the Minikube contract' 'shell-syntax-part-3 steps are' shell-syntax-part-3 $'        run: bash scripts/tests/test-minikube-t2-contract.sh\n' $'        run: bash scripts/tests/test-minikube-t2-contract.sh\n\n      - name: Test the image manifest\n        run: bash scripts/tests/test-images-manifest.sh\n'
 mutation 'a shell part without full history' 'does not start with a full-history checkout' shell-syntax-part-2 'fetch-depth: 0' 'fetch-depth: 1'
 mutation 'shell gate step softened' 'a gate step has continue-on-error' shell-syntax-gate $'      - name: Every part succeeded\n' $'      - name: Every part succeeded\n        continue-on-error: true\n'
+mutation 'concurrency never cancels' 'concurrency cancel-in-progress is' - $'cancel-in-progress: ${{ github.event_name == \'pull_request\' }}' 'cancel-in-progress: false'
+mutation 'concurrency cancels everything' 'concurrency cancel-in-progress is' - $'cancel-in-progress: ${{ github.event_name == \'pull_request\' }}' 'cancel-in-progress: true'
+mutation 'concurrency block removed' 'no workflow-level concurrency block' - $'concurrency:\n  group: ${{ github.event_name == \'pull_request\' && format(\'{0}-pr-{1}\', github.workflow, github.event.pull_request.number) || format(\'{0}-{1}\', github.workflow, github.run_id) }}\n  cancel-in-progress: ${{ github.event_name == \'pull_request\' }}\n' ''
+mutation 'pushes to main share a group' 'concurrency group is' - $'|| format(\'{0}-{1}\', github.workflow, github.run_id) }}' $'|| \'ci-main\' }}'
 
 if [ "$MUTATIONS_FAILED" -ne 0 ]; then
   echo "FAIL - $MUTATIONS_FAILED mutation case(s) did not behave" >&2
