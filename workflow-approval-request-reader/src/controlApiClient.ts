@@ -370,7 +370,8 @@ export async function resolveTeamsTarget(
     channelName: readString(body.channelName),
     channelNamespace: readString(body.channelNamespace),
   }
-  // `appId` is not checked here: the server refuses an empty one with 409 teams_app_id_missing.
+  // `appId` is not checked here. control-api answers an empty one with `409 teams_target_not_ready`;
+  // a 200 without one is refused by this package's handler with `409 teams_app_id_missing`.
   const incomplete = refuseIncompleteTarget('control-api teams target resolve', params.targetId, {
     hostRef: target.hostRef,
     communicationChannelRef: target.communicationChannelRef,
