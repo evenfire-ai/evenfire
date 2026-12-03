@@ -324,7 +324,7 @@ cleanup() {
       IFS= read -r current <"$revision_file"
       [ "$current" = "$revision_before" ] && break
       if [ "$SECONDS" -ge "$loop_end" ]; then
-        cleanup_say "cleanup: $CHANNEL_READER did not return to the credentials revision it had before the run"
+        cleanup_say "cleanup: $CHANNEL_READER did not return to the credentials revision it had before the run (now ${current:0:12}, before the run ${revision_before:0:12})"
         failed=1
         break
       fi

@@ -635,6 +635,7 @@ for shell in $shells; do
     stub_case "$shell" S39b B "$EMPTY_STATE" "revision=rev-lane 3 $REV_READ_SUB"
     check 'S39b exit 2' exit_is 2
     check 'S39b did-not-return line' has "$CLEANUP_LOG" "$STILL_CARRIES"
+    check 'S39b the line names both revisions' has "$CLEANUP_LOG" "$STILL_CARRIES (now rev-lane, before the run rev-before)"
     check 'S39b FAIL line' has "$CLEANUP_LOG" "$FAIL_LINE"
     check "S39b the state keeps the lane's revision" state_is revision '"rev-lane"'
     check 'S39b witness: at least two cleanup revision reads done' count_at_least 4 "$CALLS" "done $L_REV_READ"
