@@ -787,7 +787,7 @@ minikube-sync-codex-subscription-url: ## Resolve branch Control UI URL and sync 
 	@bash scripts/minikube/sync-codex-subscription-control-ui-url.sh --context=$(MINIKUBE_PROFILE)
 
 .PHONY: minikube-sync-external-rest-api-cors-origin
-minikube-sync-external-rest-api-cors-origin: ## Align profiles/external-rest-api EXTERNAL_REST_API_CORS_ORIGIN with a branch profile's Profile UI
+minikube-sync-external-rest-api-cors-origin: ## Align profiles/external-rest-api CORS origin and the desktop discovery URLs (Profile UI, REST, rpc-proxy) with a branch profile's ports
 	@bash scripts/minikube/sync-external-rest-api-cors-origin.sh --context=$(MINIKUBE_PROFILE)
 
 # ── Minikube Port Forwards ──────────────────────────────────────────
