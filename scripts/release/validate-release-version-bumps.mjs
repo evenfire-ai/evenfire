@@ -47,6 +47,16 @@ function previousCommit() {
   return git(['rev-parse', '--verify', `${previousRef}^{commit}`])
 }
 
+// How to put a counter back to the base's version, and for a counter the release manifest carries,
+// how to restore the manifest too. The base as a commit: CI passes HEAD^1, which on the author's
+// branch names another commit.
+function resetHint(root, previousVersion) {
+  const manifestHint = RELEASE_MANIFEST_ROOTS.includes(root)
+    ? `, then restore the release manifest: git checkout ${previousCommit()} -- ${RELEASE_MANIFEST}`
+    : ''
+  return `Reset it with: (cd ${root} && npm version --no-git-tag-version ${previousVersion})${manifestHint}`
+}
+
 // A release preparation raises desktop-app's version. A change that lowers it, leaves it, or
 // adds or removes the file is not one.
 function isReleasePreparation() {
@@ -84,17 +94,13 @@ for (const root of counterRoots()) {
   const order = compareVersions(currentVersion, previousVersion)
   if (order === -1 || order === null) {
     failures.push(
-      `${packagePath} went from ${previousVersion} to ${currentVersion}; service counters never go down`
+      `${packagePath} went from ${previousVersion} to ${currentVersion}; service counters never go down. ${resetHint(root, previousVersion)}`
     )
     continue
   }
   if (allServices && !releasePreparation) {
-    // The base as a commit: CI passes HEAD^1, which on the author's branch names another commit.
-    const manifestHint = RELEASE_MANIFEST_ROOTS.includes(root)
-      ? `, then restore the release manifest: git checkout ${previousCommit()} -- ${RELEASE_MANIFEST}`
-      : ''
     failures.push(
-      `${packagePath} version changed from ${previousVersion} to ${currentVersion} outside a release preparation. Service counters are bumped only by scripts/release/bump-service-counters.mjs at release. Reset it with: (cd ${root} && npm version --no-git-tag-version ${previousVersion})${manifestHint}`
+      `${packagePath} version changed from ${previousVersion} to ${currentVersion} outside a release preparation. Service counters are bumped only by scripts/release/bump-service-counters.mjs at release. ${resetHint(root, previousVersion)}`
     )
   }
 }

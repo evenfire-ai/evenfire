@@ -102,6 +102,14 @@ commit_all 'a release preparation that lowers a counter'
 expect_run 'a release preparation may not lower a counter' 1 \
   '::error::control-api/package.json went from 0.1.11 to 0.1.10; service counters never go down' \
   --previous "$checkpoint" --all-services
+# A counter that goes down gets the reset hint too. control-api is not in the release manifest, so
+# its line ends at the npm command.
+down_line="$(node scripts/release/validate-release-version-bumps.mjs --previous "$checkpoint" --all-services 2>&1 | grep '^::error::control-api/' || true)"
+if [ "$down_line" = '::error::control-api/package.json went from 0.1.11 to 0.1.10; service counters never go down. Reset it with: (cd control-api && npm version --no-git-tag-version 0.1.11)' ]; then
+  pass
+else
+  fail "a counter that goes down has no reset hint: [$down_line]"
+fi
 
 # The push leg runs without --all-services. After a merge there is no branch left to reset, so it
 # refuses only a counter that goes down. 0.1.10 is above 0.1.9: versions are ordered as numbers.
@@ -211,6 +219,18 @@ if git diff --quiet "$checkpoint" HEAD -- external-rest-api/src/releaseManifest.
 else
   fail "following the hint left the release manifest changed: $(git diff "$checkpoint" HEAD -- external-rest-api/src/releaseManifest.ts)"
 fi
+# A release manifest counter that goes down gets the same two hints, and they clear the failure.
+checkpoint="$(git rev-parse HEAD)"
+write_package rpc-proxy 0.1.8
+echo "rpcProxyVersion: '0.1.8'" >external-rest-api/src/releaseManifest.ts
+commit_all 'lower a manifest counter'
+expect_run 'a lower release manifest counter gets the reset and manifest hints' 1 \
+  "::error::rpc-proxy/package.json went from 0.1.9 to 0.1.8; service counters never go down. Reset it with: (cd rpc-proxy && npm version --no-git-tag-version 0.1.9), then restore the release manifest: git checkout $checkpoint -- external-rest-api/src/releaseManifest.ts" \
+  --previous HEAD^
+(cd rpc-proxy && npm version --no-git-tag-version 0.1.9 >/dev/null)
+git_q checkout "$checkpoint" -- external-rest-api/src/releaseManifest.ts
+commit_all 'reset as the went-down hints say'
+expect_run 'following the went-down hints passes' 0 'are valid' --previous "$checkpoint" --all-services
 
 # Fail loud: a root the base has cannot pass as unchanged by losing its package.json.
 new_fixture missing control-api
@@ -361,5 +381,5 @@ else
 fi
 
 printf 'validate-release-version-bumps: %d checks, %d failed\n' "$TESTS_RUN" "$TESTS_FAILED"
-[ "$TESTS_RUN" -eq 30 ] || { echo "FAIL: expected 30 checks, ran $TESTS_RUN" >&2; exit 1; }
+[ "$TESTS_RUN" -eq 33 ] || { echo "FAIL: expected 33 checks, ran $TESTS_RUN" >&2; exit 1; }
 [ "$TESTS_FAILED" -eq 0 ]
