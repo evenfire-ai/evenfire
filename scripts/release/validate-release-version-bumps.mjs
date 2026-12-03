@@ -1,55 +1,23 @@
 #!/usr/bin/env node
 import { execFileSync } from 'node:child_process'
-import {
-  DEV_ONLY_ROOT_FILE,
-  JWT_KEY_POLICY,
-  NOT_LOADED,
-  RELEASE_MANIFEST,
-  TEST_DIRECTORIES,
-} from './service-counter-roots.mjs'
+import { compareVersions, counterRoots } from './service-counter-roots.mjs'
 
 const previousRef = argValue('--previous')
 const currentRef = argValue('--current') || 'HEAD'
 const allServices = process.argv.includes('--all-services')
 
-// Every service this check covers, with the rule in service-counter-roots.mjs for each, whatever the mode. The
-// default mode, which the push leg runs too, checks the services whose versions RELEASE_MANIFEST
-// publishes. --all-services checks all of them: two branches from one base can reach the same
-// next version, and that line then merges cleanly. A clean merge runs no pre-commit hook, so
-// nothing else notices that one version now names two different trees. Comparing a pull
-// request's merge result with its base catches it. The push leg cannot use this: after such a
-// merge it would fail with no branch to fix.
-// scripts/tests/test-validate-release-version-bumps.sh pins this list against the roots the
-// pre-commit hook bumps, and both modes against each other. The rule constants live in
-// service-counter-roots.mjs; that test and test-jwt-policy-version-consumers.sh run a copy of
-// this file in a fixture, so they copy that module and scripts/prettier/paths.mjs with it.
-// SERVICES names the services whose scripts/ is dev-only as well.
-const SERVICES = [
-  { root: 'channel-reader' },
-  { root: 'control-api', sharedPrefixes: [JWT_KEY_POLICY], devDirectories: ['scripts/'] },
-  { root: 'control-ui' },
-  { root: 'external-rest-api', sharedPrefixes: [JWT_KEY_POLICY], inReleaseManifest: true },
-  { root: 'host-context-controller' },
-  { root: 'mcp-host', devDirectories: ['scripts/'] },
-  { root: 'mcp-proxy' },
-  { root: 'mcp-servers/doc-generator' },
-  { root: 'mcp-servers/web-search' },
-  { root: 'profile-ui' },
-  { root: 'rpc-proxy', sharedPrefixes: [JWT_KEY_POLICY], inReleaseManifest: true },
-  { root: 'stdio-bridge' },
-  { root: 'workflow-recipes', devDirectories: ['scripts/'] },
-].map(({ root, sharedPrefixes = [], devDirectories = [], inReleaseManifest = false }) => ({
-  name: root,
-  inReleaseManifest,
-  packagePath: `${root}/package.json`,
-  codePrefixes: [`${root}/`, ...sharedPrefixes],
-  ignoredFiles: [RELEASE_MANIFEST],
-  ignoredPrefixes: [...TEST_DIRECTORIES, ...devDirectories].map(
-    directory => `${root}/${directory}`
-  ),
-  ignoredPattern: NOT_LOADED,
-  ignoredRootFile: DEV_ONLY_ROOT_FILE,
-}))
+// Service counters, the package.json versions of the roots counterRoots() returns, move only at
+// release: scripts/release/bump-service-counters.mjs raises them in the release preparation, the
+// change that raises desktop-app's version. Branches leave them alone, so two branches can no
+// longer reach the same number for different code.
+// In both modes a counter never goes down, or moves to a version this check cannot order against
+// the base: a lower number would name a tree it has already named.
+// --all-services, which the required repo-hygiene job runs on a pull request's merge result
+// against dev's tip, also refuses any other counter change outside a release preparation. The
+// push leg runs without it: after a merge there is no branch left to reset.
+// The tests that run a copy of this file in a fixture copy service-counter-roots.mjs and
+// scripts/prettier/paths.mjs with it.
+const RELEASE_VERSION_PATH = 'desktop-app/package.json'
 
 function argValue(name) {
   const index = process.argv.indexOf(name)
@@ -72,35 +40,15 @@ function packageVersionAt(ref, filePath) {
   return String(JSON.parse(raw).version || '')
 }
 
-function changedFiles() {
-  if (!previousRef || /^0+$/.test(previousRef)) return []
-  // --no-renames lists both sides, so a file renamed to a test name or moved out of a service
-  // still counts as that service's file going away. -z prints each path as it is: without it, git
-  // quotes a path with a non-ASCII character or a double quote, and the quote hides its service.
-  return git(['diff', '-z', '--no-renames', '--name-only', `${previousRef}..${currentRef}`])
-    .split('\0')
-    .filter(Boolean)
-}
-
-function codeChanged(project, files) {
-  return files.some(filePath => {
-    if (project.ignoredFiles.includes(filePath)) return false
-    if (project.ignoredPrefixes.some(prefix => filePath.startsWith(prefix))) return false
-    if (project.ignoredPattern.test(filePath)) return false
-    if (
-      filePath.startsWith(`${project.name}/`) &&
-      project.ignoredRootFile.test(filePath.slice(project.name.length + 1))
-    ) {
-      return false
-    }
-    return project.codePrefixes.some(prefix => filePath.startsWith(prefix))
-  })
-}
-
-// [major, minor, patch], or null for a version this check cannot order.
-function versionParts(version) {
-  const match = /^(\d+)\.(\d+)\.(\d+)$/.exec(version)
-  return match ? match.slice(1).map(Number) : null
+// A release preparation raises desktop-app's version. A change that lowers it, leaves it, or
+// adds or removes the file is not one.
+function isReleasePreparation() {
+  if (!existsAt(previousRef, RELEASE_VERSION_PATH) || !existsAt(currentRef, RELEASE_VERSION_PATH)) {
+    return false
+  }
+  const previousVersion = packageVersionAt(previousRef, RELEASE_VERSION_PATH)
+  const currentVersion = packageVersionAt(currentRef, RELEASE_VERSION_PATH)
+  return compareVersions(currentVersion, previousVersion) === 1
 }
 
 if (!previousRef || /^0+$/.test(previousRef)) {
@@ -108,47 +56,34 @@ if (!previousRef || /^0+$/.test(previousRef)) {
   process.exit(0)
 }
 
-const files = changedFiles()
+const releasePreparation = allServices && isReleasePreparation()
 const failures = []
 
-for (const project of allServices ? SERVICES : SERVICES.filter(s => s.inReleaseManifest)) {
-  if (!codeChanged(project, files)) continue
-
-  if (!existsAt(currentRef, project.packagePath)) {
+for (const root of counterRoots()) {
+  const packagePath = `${root}/package.json`
+  // A root the base does not have yet has no counter to compare, so one change can add it.
+  if (!existsAt(previousRef, packagePath)) continue
+  if (!existsAt(currentRef, packagePath)) {
     failures.push(
-      `${project.packagePath} is missing at ${currentRef}; restore it, or remove ${project.name} from this script's list`
+      `${packagePath} is missing at ${currentRef}; restore it, or remove ${root} from packageRoots in scripts/prettier/paths.mjs`
     )
     continue
   }
-  // A service the base does not have yet has no version to collide with, so one pull request
-  // can add or rename a service and list it here.
-  if (!existsAt(previousRef, project.packagePath)) continue
 
-  const previousVersion = packageVersionAt(previousRef, project.packagePath)
-  const currentVersion = packageVersionAt(currentRef, project.packagePath)
-  if (previousVersion === currentVersion) {
+  const previousVersion = packageVersionAt(previousRef, packagePath)
+  const currentVersion = packageVersionAt(currentRef, packagePath)
+  if (previousVersion === currentVersion) continue
+
+  const order = compareVersions(currentVersion, previousVersion)
+  if (order === -1 || order === null) {
     failures.push(
-      `${project.name} code changed but ${project.packagePath} stayed at ${currentVersion}`
+      `${packagePath} went from ${previousVersion} to ${currentVersion}; service counters never go down`
     )
     continue
   }
-  // The default mode runs on the push leg too: a lower version there has no branch left to fix.
-  if (!allServices) continue
-
-  // A lower version makes the next hook bump issue a number that already named another tree.
-  // That is as true of a revert as of a version conflict resolved to the lower side.
-  const parts = versionParts(currentVersion)
-  const baseParts = versionParts(previousVersion)
-  if (!parts || !baseParts) {
+  if (allServices && !releasePreparation) {
     failures.push(
-      `cannot order ${project.packagePath}: ${previousVersion} to ${currentVersion}; this check needs x.y.z`
-    )
-    continue
-  }
-  const index = parts.findIndex((part, i) => part !== baseParts[i])
-  if (index >= 0 && parts[index] < baseParts[index]) {
-    failures.push(
-      `${project.packagePath} went down from ${previousVersion} to ${currentVersion}; set it above the base`
+      `${packagePath} version changed from ${previousVersion} to ${currentVersion} outside a release preparation. Service counters are bumped only by scripts/release/bump-service-counters.mjs at release. Reset it with: (cd ${root} && npm version --no-git-tag-version ${previousVersion})`
     )
   }
 }
