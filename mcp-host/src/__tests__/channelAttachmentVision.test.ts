@@ -4,6 +4,7 @@ import * as fs from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import * as os from 'node:os'
 import * as path from 'node:path'
+import { Readable } from 'node:stream'
 import { buildAttachmentFileReference, classifyBytes } from '@clerum/gfs-interaction-policy'
 import { VISUAL_LIMITS, parseCodexCompletionRequest } from '@clerum/llm-provider-attempt-contract'
 import { createIncomingAdmission } from '../agent/incomingAdmission'
@@ -40,7 +41,11 @@ import { canonicalRefusalCode } from '../llm/imageSource'
 import { IncomingMessageHandler, type PendingTaskEntry } from '../messageHandler'
 import { MessageQueue } from '../queue/messageQueue'
 import { ResultStore } from '../resultStore'
-import type { IncomingMessage } from '../server/types'
+import {
+  ChannelAttachmentIngestTracker,
+  createChannelAttachmentIngestHandler,
+} from '../server/channelAttachmentIngest'
+import type { ChannelAttachmentIngestMetadataV1, IncomingMessage } from '../server/types'
 import { SessionProcessor, resolveCanonicalSessionKey } from '../session'
 import { resolveVisualDeliveryLimits } from '../visualInput/deliveryLimits'
 import { projectGfsApproval } from '../visualInput/suspension'
@@ -116,9 +121,9 @@ const HARNESS_CHANNEL_ID = '19:room@thread.tacv2'
 
 /**
  * Channel vision harness on the real producer path (the T-BR20 shape): a temp
- * sqlite `ConversationStore` + `ChannelAttachmentStore`, images stored with
- * `putStream` and recorded with `insertChannelAttachment` (the call the ingest
- * route makes, `main.ts` `insertAttachment`), turns sent through
+ * sqlite `ConversationStore` + `ChannelAttachmentStore`, images stored and
+ * recorded by the real ingest handler (`createChannelAttachmentIngestHandler`,
+ * with the `insertAttachment` dependency `main.ts` gives it), turns sent through
  * `IncomingMessageHandler` -> `TaskExecutor`, provider request captured at the
  * LLM boundary.
  */
@@ -189,56 +194,66 @@ async function createChannelVisionHarness(provider: {
     channelId: HARNESS_CHANNEL_ID,
   })
 
-  /** Store one image the way the ingest route does; returns its attachment id. */
+  /**
+   * Store one image through the real ingest handler (the producer the route
+   * calls); returns its attachment id. The handler computes the stored name,
+   * the file reference, the dimensions and `visual_valid` from the bytes.
+   */
+  const ingestTracker = new ChannelAttachmentIngestTracker()
   const seedImage = async (input: {
     bytes: Buffer
     filename: string
     mediaType: 'image/png' | 'image/jpeg'
     createdAt: number
+    providerAttachmentId?: string
   }): Promise<string> => {
-    const put = await putTestBuffer(attachmentStore, {
-      bytes: input.bytes,
-      linkedUserId: HARNESS_LINKED_USER,
+    const seedId = randomUUID().slice(0, 8)
+    // One handler per seed: its clock (milliseconds) drives `created_at`, and
+    // `ttlHours: 1` keeps `expires_at = createdAt + 3600`.
+    const ingest = createChannelAttachmentIngestHandler({
+      store: attachmentStore,
+      insertAttachment: row => storeHandle.store.insertChannelAttachment!(row),
+      resolveCallerContext: async () => ({ targetUserId: HARNESS_LINKED_USER }),
+      tracker: ingestTracker,
+      sessionStoreMode: 'sqlite',
+      now: () => input.createdAt * 1000,
+      ttlHours: 1,
     })
-    const classification = classifyBytes({
-      bytes: input.bytes,
-      totalByteLength: input.bytes.length,
-      declaredMediaType: input.mediaType,
+    // The insert deduplicates on (session, user, provider event, provider
+    // attachment), so every seed gets its own message id and attachment id.
+    const metadata: ChannelAttachmentIngestMetadataV1 = {
+      channelType: 'teams',
+      channelId: HARNESS_CHANNEL_ID,
+      sender: HARNESS_SENDER,
+      messageId: `seed-${seedId}`,
+      providerIdentity: {
+        medium: 'teams',
+        providerUserId: HARNESS_SENDER,
+        providerWorkspaceId: 'tenant-1',
+        providerChannelId: HARNESS_CHANNEL_ID,
+        providerChannelType: 'channel',
+      },
+      providerAttachmentId: input.providerAttachmentId ?? `patt-${seedId}`,
       filename: input.filename,
-    })
-    const name = normalizeChannelFilename(input.filename, classification.class, 'vision')
-    const ref = buildAttachmentFileReference({
-      attachmentId: put.attachmentId,
-      messageId: `seed-${put.attachmentId}`,
-      name,
       declaredMediaType: input.mediaType,
-      byteLength: put.byteLength,
-      digestHex: put.sha256,
-      classification,
+    }
+    const res = await ingest({
+      metadata,
+      stream: Readable.from([input.bytes]),
+      caller: {
+        caller: 'channel-reader',
+        channelType: 'teams',
+        channelId: HARNESS_CHANNEL_ID,
+        sender: HARNESS_SENDER,
+      },
     })
-    if (!ref.ok) throw new Error(ref.message)
-    const framing = validateStrictChannelImageContainer(
-      input.bytes,
-      input.mediaType === 'image/png' ? 'png' : 'jpeg'
-    )
-    await storeHandle.store.insertChannelAttachment!({
-      attachment_id: put.attachmentId,
-      session_key: sessionKey,
-      linked_user_id: HARNESS_LINKED_USER,
-      provider_event_id: `evt-${randomUUID().slice(0, 8)}`,
-      provider_attachment_id: `patt-${randomUUID().slice(0, 8)}`,
-      storage_rel_path: put.storageRelPath,
-      sha256: put.sha256,
-      byte_length: put.byteLength,
-      file_reference_json: JSON.stringify(ref.value),
-      width: framing.width,
-      height: framing.height,
-      visual_valid: framing.visualValid ? 1 : 0,
-      created_at: input.createdAt,
-      expires_at: input.createdAt + 3600,
-      status: 'ready',
-    })
-    return put.attachmentId
+    if (res.status !== 200 || !res.body.ok) {
+      throw new Error(`seedImage: ingest answered ${res.status} ${JSON.stringify(res.body)}`)
+    }
+    if (res.body.deduplicated) {
+      throw new Error(`seedImage: ingest deduplicated ${metadata.providerAttachmentId}`)
+    }
+    return res.body.attachmentId
   }
 
   /** Send one channel turn; returns the last user message of the captured provider request. */
@@ -289,7 +304,7 @@ async function createChannelVisionHarness(provider: {
     await fs.rm(tmpDir, { recursive: true, force: true })
   }
 
-  return { attachmentStore, capturedMessages, seedImage, runTurn, shutdown }
+  return { attachmentStore, storeHandle, capturedMessages, seedImage, runTurn, shutdown }
 }
 
 function imageParts(msg: ChatMessage): Array<Extract<MessageContentPart, { type: 'image' }>> {
@@ -1248,9 +1263,31 @@ describe('X12 & projectGfsApproval — channel_retained vision projection, limit
             filename: `current-${i}.png`,
             mediaType: 'image/png',
             createdAt: now - 10 + i,
+            providerAttachmentId: `patt-h2t2-current-${i}`,
           })
         )
       }
+      // Producer witness (R2-L5): the rows were written by the ingest handler,
+      // which stored the seed's provider attachment id and computed the
+      // framing verdict and the dimensions from the bytes.
+      const seededRows = harness.storeHandle.worker.db
+        .prepare(
+          `SELECT attachment_id, provider_attachment_id, visual_valid, width, height, created_at, expires_at
+             FROM conversation_attachments WHERE provider_attachment_id LIKE 'patt-h2t2-current-%'
+            ORDER BY provider_attachment_id ASC`
+        )
+        .all()
+      expect(seededRows).toEqual(
+        currentIds.map((attachmentId, i) => ({
+          attachment_id: attachmentId,
+          provider_attachment_id: `patt-h2t2-current-${i}`,
+          visual_valid: 1,
+          width: expect.any(Number),
+          height: expect.any(Number),
+          created_at: now - 10 + i,
+          expires_at: now - 10 + i + 3600,
+        }))
+      )
       const readForOwner = vi.spyOn(harness.attachmentStore, 'readForOwner')
 
       const userMsg = await harness.runTurn({
