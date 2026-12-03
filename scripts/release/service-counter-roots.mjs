@@ -4,7 +4,9 @@ import { packageRoots } from '../prettier/paths.mjs'
 // preparation script and validate-release-version-bumps.mjs both read this file, so the rule is
 // stated once.
 
-export const JWT_KEY_POLICY = 'packages/jwt-key-policy/'
+// Prebuilt runtime packages a service ships through a `file:` dependency. A change to one counts
+// for every root whose package.json declares it, because it reaches that root's image.
+export const SHARED_RUNTIME_PACKAGES = ['packages/jwt-key-policy/', 'packages/desktop-app-links/']
 export const RELEASE_MANIFEST = 'external-rest-api/src/releaseManifest.ts'
 
 // Test code and Markdown under a service. A running service loads neither, so a change to them
@@ -30,8 +32,9 @@ export function counterRoots() {
 
 // A file counts only for the innermost counter root that holds it: a change under
 // mcp-servers/web-search is that root's, not mcp-servers'.
-export function codeChangedFor(root, files, dependsOnJwtPolicy) {
-  const prefixes = [`${root}/`, ...(dependsOnJwtPolicy ? [JWT_KEY_POLICY] : [])]
+// sharedPackages: the SHARED_RUNTIME_PACKAGES the root declares (sharedRuntimePackagesOf).
+export function codeChangedFor(root, files, sharedPackages = []) {
+  const prefixes = [`${root}/`, ...sharedPackages]
   const nestedRoots = counterRoots().filter(other => other.startsWith(`${root}/`))
   const ignoredPrefixes = [
     ...[...TEST_DIRECTORIES, ...(DEV_DIRECTORIES[root] ?? [])].map(
@@ -53,19 +56,21 @@ export function codeChangedFor(root, files, dependsOnJwtPolicy) {
   })
 }
 
-// True when a `file:` dependency of the package resolves, from its root, to jwt-key-policy.
-export function dependsOnJwtPolicy(packageJson, root) {
-  const target = JWT_KEY_POLICY.replace(/\/$/, '')
-  return Object.values(packageJson?.dependencies ?? {}).some(spec => {
-    if (typeof spec !== 'string' || !spec.startsWith('file:')) return false
+// The SHARED_RUNTIME_PACKAGES that a `file:` dependency of the package resolves to, from its root.
+export function sharedRuntimePackagesOf(packageJson, root) {
+  const declared = new Set()
+  for (const spec of Object.values(packageJson?.dependencies ?? {})) {
+    if (typeof spec !== 'string' || !spec.startsWith('file:')) continue
     const resolved = []
     for (const part of `${root}/${spec.slice(5)}`.split('/')) {
       if (part === '' || part === '.') continue
       if (part === '..') resolved.pop()
       else resolved.push(part)
     }
-    return resolved.join('/') === target
-  })
+    const prefix = `${resolved.join('/')}/`
+    if (SHARED_RUNTIME_PACKAGES.includes(prefix)) declared.add(prefix)
+  }
+  return [...declared]
 }
 
 const VERSION = /^(\d+)\.(\d+)\.(\d+)(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$/

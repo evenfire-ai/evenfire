@@ -2034,6 +2034,15 @@ jobs:
             minikube-ghcr=/tmp/clerum-minikube-ghcr.yaml \
             minikube-no-uis-ghcr=/tmp/clerum-minikube-no-uis-ghcr.yaml
 
+      - name: Only minikube overlays publish a profile-ui base from external-rest-api
+        run: |
+          bash scripts/tests/test-external-rest-api-profile-ui-base-render.sh \
+            base=/tmp/clerum-base.yaml \
+            minikube=/tmp/clerum-minikube.yaml \
+            minikube-no-uis=/tmp/clerum-minikube-no-uis.yaml \
+            minikube-ghcr=/tmp/clerum-minikube-ghcr.yaml \
+            minikube-no-uis-ghcr=/tmp/clerum-minikube-no-uis-ghcr.yaml
+
       - name: Validate NP-08 caller-bound HCC contract
         run: |
           bash scripts/tests/test-np08-render-contract.sh \
