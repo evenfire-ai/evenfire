@@ -91,6 +91,8 @@ spec:
                       type: boolean
                       description: >
                         If true, group and supergroup messages must mention or reply to the bot.
+                        Typed approval commands follow the rule described for
+                        spec.telegram[].replyOnlyWhenMentioned.
                 telegram:
                   type: array
                   description: List of confirmed Telegram conversations.
