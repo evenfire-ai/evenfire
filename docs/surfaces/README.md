@@ -62,7 +62,7 @@ Channel users — people talking to an agent over Telegram, Slack, or email —
 never touch any of these UIs. Their messages reach the platform through
 `channel-reader`, and when a tool call needs a human decision, the approval
 arrives right in that same conversation: a typed command (`/approve` /
-`/deny`) on any channel (on Slack, `@bot /approve` works in every conversation; without the mention a command works only in a 1:1 DM, typed with a backslash: `\approve`, `\deny`) (in a Telegram group or supergroup, a typed approval command decides when its text names the receiving bot, for example `/approve@<bot username>`; a bare command, or one sent as a reply, gets a notice and decides nothing), plus inline Approve/Deny buttons on Telegram and
+`/deny`) on any channel (on Slack, `@bot /approve` works in every conversation; without the mention a command works only in a 1:1 DM, typed with a backslash: `\approve`, `\deny`) (in a Telegram group or supergroup, a typed approval command decides when its text names the receiving bot, for example `/approve@<bot username>`; a command that names no bot gets a notice and decides nothing, also when it is sent as a reply), plus inline Approve/Deny buttons on Telegram and
 Slack. See [Configure approvals](../how-to/configure-approvals.md).
 
 ## Next
