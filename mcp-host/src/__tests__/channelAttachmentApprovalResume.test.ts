@@ -1346,9 +1346,6 @@ describe('Channel attachment approval resume, revocation, races & scoping (S38, 
       executor: task => agent.executeTask(task),
     })
     agent.setSessionProcessor(sessionProcessor)
-    // As initializeAgent does (main.ts), the agent shares main's task result
-    // store, so the reconcile purges the entries the result route serves.
-    agent.setPendingTaskResults(mainRpcTestSeams.pendingTaskResults())
 
     mainRpcTestSeams.setAgent(agent)
     mainRpcTestSeams.setMessageQueue(queue)
@@ -2121,15 +2118,17 @@ describe('Channel attachment approval resume, revocation, races & scoping (S38, 
       ).run(nowSec, nowSec)
 
       const dispatcher = createDispatcher(db)
-      dispatch(
-        {
-          kind: 'update_session_state',
-          sessionId: 'sess-ended-r2a03',
-          state: 'idle',
-        },
-        dispatcher
-      )
-      dispatch(
+      await expect(
+        dispatch(
+          {
+            kind: 'update_session_state',
+            sessionId: 'sess-ended-r2a03',
+            state: 'idle',
+          },
+          dispatcher
+        )
+      ).resolves.toEqual({ ok: true })
+      await dispatch(
         {
           kind: 'update_session_state',
           sessionId: 'sess-live-r2a03',

@@ -1980,6 +1980,7 @@ function createAgent(queue: MessageQueue, lifecycle: TaskLifecycle): AgentStateM
   // reads the live policy + sticky failover state. Null when no policy.
   created.setFailoverSupport(currentFailoverSupport)
   created.setShellClassifierProvider(shellClassifierCaller)
+  created.setPendingTaskResults(pendingTaskResults)
   return created
 }
 
@@ -2195,7 +2196,6 @@ async function initializeAgent(): Promise<void> {
     maxFileBytes: config.channelAttachmentMaxBytes,
   })
   agent.setChannelAttachmentStore(channelAttachmentStore)
-  agent.setPendingTaskResults(pendingTaskResults)
   if (channelAttachmentStore.isAvailable() && conversationStoreHandle) {
     const activeAttachmentStore = channelAttachmentStore
     const activeConversationStore = conversationStoreHandle.store
@@ -4359,10 +4359,6 @@ export const mainRpcTestSeams = {
   },
   setTaskLifecycle(next: TaskLifecycle | null): void {
     taskLifecycle = next
-  },
-  /** Main's task result store, which initializeAgent hands to the agent. */
-  pendingTaskResults(): ResultStore<PendingTaskEntry> {
-    return pendingTaskResults
   },
   failoverEngine(): FailoverEngine | null {
     return failoverEngine
