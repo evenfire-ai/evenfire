@@ -1029,8 +1029,10 @@ async function atRest(r: Real): Promise<void> {
 
 /**
  * S8 (a): a stored answer that is not delivered when the run is quiet is
- * allowed only on R5d, R43, R44, R49, R52, R64 and R66. The cause is taken
- * from the last loop's stop and the events around it.
+ * allowed only on R5d, R43, R44, R49, R52, R64, R66, R76, R85 and R89. The
+ * cause is taken from the last loop's stop and the events around it. S8 (g):
+ * a `cancelled` or `timeout` text that reached no write is counted first as
+ * R75c, with or without a stored answer.
  */
 function checkUndelivered(r: Real): void {
   // S8 (g): a `cancelled` or `timeout` text that reached no write is never shown (R75c).
