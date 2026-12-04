@@ -462,6 +462,16 @@ function toolApprovalMessageOptions(
   return undefined
 }
 
+/**
+ * The mcp-host session a message belongs to: the four fields rpcClient sends
+ * with it, from which mcp-host builds its session key
+ * `<sender>:<channelType>:<channelId>[:<threadId>]`
+ * (mcp-host/src/agent/taskExecutor.ts:491-503).
+ */
+function mcpHostSessionOf(msg: Message): string {
+  return JSON.stringify([msg.sender, msg.channelType, msg.channelId, msg.threadId ?? ''])
+}
+
 /** The prompt for a synchronous waiting approval; `msg` is the message it answers. */
 function renderedApprovalPrompt(
   msg: Message,
@@ -2110,26 +2120,32 @@ export class ChannelReader {
   }
 
   /**
-   * Store the entry of a prompt sent in reply to `msg`. On email, whose prompts
-   * have no buttons, the entries of other tasks in the same slot are deleted
-   * first, so a slot holds one entry there. The entry is moved to the end of
-   * the store, which keeps store order equal to recency for
-   * latestPendingApprovalInSlot.
+   * Store the entry of a prompt sent in reply to `msg`, after deleting the
+   * entries of other tasks that it retires:
+   * - those of the same mcp-host session, under every bot scope. mcp-host runs
+   *   one task per session and locks the session while its request waits, so
+   *   a new prompt in the session proves the earlier requests are resolved.
+   *   An entry of the same task under another bot scope is the other copy of
+   *   a duplicate delivery and stays.
+   * - on email, whose prompts have no buttons, those of the same slot, so a
+   *   slot holds one entry there.
+   * The entry is moved to the end of the store, which keeps store order equal
+   * to recency for latestPendingApprovalInSlot.
    */
   private storePendingApproval(msg: Message, entry: PendingApprovalState): void {
-    if (msg.channelType === 'email') this.deleteOtherTasksInSlot(msg, entry.taskId)
-    const key = this.pendingApprovalStoreKey(msg, entry.taskId)
-    this.pendingApprovals.delete(key)
-    this.pendingApprovals.set(key, entry)
-  }
-
-  private deleteOtherTasksInSlot(msg: Message, taskId: string): void {
+    const session = mcpHostSessionOf(msg)
     const slot = this.pendingApprovalKey(msg)
     for (const [key, pending] of this.pendingApprovals) {
-      if (pending.taskId !== taskId && this.pendingApprovalKey(pending.originalMessage) === slot) {
+      if (pending.taskId === entry.taskId) continue
+      const other = pending.originalMessage
+      if (mcpHostSessionOf(other) === session) this.pendingApprovals.delete(key)
+      else if (msg.channelType === 'email' && this.pendingApprovalKey(other) === slot) {
         this.pendingApprovals.delete(key)
       }
     }
+    const key = this.pendingApprovalStoreKey(msg, entry.taskId)
+    this.pendingApprovals.delete(key)
+    this.pendingApprovals.set(key, entry)
   }
 
   /** Delete the entry of `taskId` stored for the bot that received `msg`. */

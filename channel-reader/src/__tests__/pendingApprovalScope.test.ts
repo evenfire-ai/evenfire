@@ -215,6 +215,27 @@ async function primeSlackApproval(
   ).resolves.toEqual({ ok: true })
 }
 
+/**
+ * One chat message seen by bots A and B in one Slack conversation and thread.
+ * mcp-host answers the second delivery with the task id of the first
+ * (mcp-host/src/messageHandler.ts:414-421): the two bots are two deliveries
+ * into one mcp-host session, so both prompts carry one task and one request.
+ */
+async function primeSlackApprovalThroughBothBots(
+  reader: ChannelReader,
+  rpc: ReturnType<typeof rpcClient>,
+  requestId: string
+): Promise<void> {
+  for (const bot of [SLACK_BOT_A, SLACK_BOT_B]) {
+    vi.mocked(rpc.sendMessage).mockResolvedValueOnce(
+      waitingApproval(requestId, `task-${requestId}`)
+    )
+    await expect(
+      reader.handleSlackHandoff(slackHandoff(bot, `prime-${requestId}`, 'run the tool', true))
+    ).resolves.toEqual({ ok: true })
+  }
+}
+
 function approvedRequestIds(rpc: ReturnType<typeof rpcClient>): unknown[] {
   return vi.mocked(rpc.sendApproval).mock.calls.map(call => call[1])
 }
@@ -275,29 +296,40 @@ function editsOf(adapter: ChannelAdapter, messageId: string): EditCall[] {
 describe('pending tool approvals are scoped to the receiving bot', () => {
   it("a mentioned /approve to bot A decides A's approval and leaves B's pending", async () => {
     const { reader, rpc } = readerFor('slack')
+    // One mcp-host session holds one waiting request, so bot B's request of
+    // another task can only be raised after A's is decided.
     await primeSlackApproval(reader, rpc, SLACK_BOT_A, 'approval-a')
-    await primeSlackApproval(reader, rpc, SLACK_BOT_B, 'approval-b')
-    expect(rpc.sendMessage).toHaveBeenCalledTimes(2)
 
     await reader.handleSlackHandoff(slackHandoff(SLACK_BOT_A, 'approve-a', '/approve', true))
 
     expect(approvedRequestIds(rpc)).toEqual(['approval-a'])
 
+    await primeSlackApproval(reader, rpc, SLACK_BOT_B, 'approval-b')
+    expect(rpc.sendMessage).toHaveBeenCalledTimes(2)
     await reader.handleSlackHandoff(slackHandoff(SLACK_BOT_B, 'approve-b', '/approve', true))
 
     expect(approvedRequestIds(rpc)).toEqual(['approval-a', 'approval-b'])
   })
 
   it("bot B's pending approval does not replace bot A's", async () => {
-    const { reader, rpc } = readerFor('slack')
-    await primeSlackApproval(reader, rpc, SLACK_BOT_A, 'approval-a')
-    await primeSlackApproval(reader, rpc, SLACK_BOT_B, 'approval-b')
+    const { reader, rpc, sent } = readerFor('slack')
+    await primeSlackApprovalThroughBothBots(reader, rpc, 'approval-shared')
 
     await reader.handleSlackHandoff(slackHandoff(SLACK_BOT_B, 'deny-b', '/deny', true))
-    expect(vi.mocked(rpc.sendDenial).mock.calls.map(call => call[1])).toEqual(['approval-b'])
+    expect(vi.mocked(rpc.sendDenial).mock.calls.map(call => call[1])).toEqual(['approval-shared'])
 
+    // A's entry was not replaced by B's prompt and survived B's decision: A's
+    // command reaches mcp-host, which refuses it because the request is
+    // already decided.
+    vi.mocked(rpc.sendApproval).mockResolvedValueOnce({
+      success: false,
+      error: 'No pending approval for request approval-shared',
+    })
     await reader.handleSlackHandoff(slackHandoff(SLACK_BOT_A, 'approve-a', '/approve', true))
-    expect(approvedRequestIds(rpc)).toEqual(['approval-a'])
+    expect(approvedRequestIds(rpc)).toEqual(['approval-shared'])
+    expect(sent.at(-1)?.content).toBe(
+      'Failed to send approval: No pending approval for request approval-shared'
+    )
   })
 
   it("a mentioned /approve to bot A decides nothing when only bot B's approval is pending", async () => {
@@ -318,16 +350,18 @@ describe('pending tool approvals are scoped to the receiving bot', () => {
 
   it("a button press picks the receiving channel's pending approval", async () => {
     const { reader, rpc, sent } = readerFor('slack')
+    // One mcp-host session holds one waiting request, so bot B's request of
+    // another task can only be raised after A's is decided.
     await primeSlackApproval(reader, rpc, SLACK_BOT_A, 'approval-a')
     const approveA = approveButtonValue(sent.at(-1))
-    await primeSlackApproval(reader, rpc, SLACK_BOT_B, 'approval-b')
-    const approveB = approveButtonValue(sent.at(-1))
-    expect(approveA).not.toBe(approveB)
 
     await reader.handleSlackHandoff(slackHandoff(SLACK_BOT_A, 'button-a', approveA, false))
 
     expect(approvedRequestIds(rpc)).toEqual(['approval-a'])
 
+    await primeSlackApproval(reader, rpc, SLACK_BOT_B, 'approval-b')
+    const approveB = approveButtonValue(sent.at(-1))
+    expect(approveA).not.toBe(approveB)
     await reader.handleSlackHandoff(slackHandoff(SLACK_BOT_B, 'button-b', approveB, false))
 
     expect(approvedRequestIds(rpc)).toEqual(['approval-a', 'approval-b'])
@@ -335,9 +369,10 @@ describe('pending tool approvals are scoped to the receiving bot', () => {
 
   it("bot A's approve button token sent through bot B decides nothing", async () => {
     const { reader, rpc, sent } = readerFor('slack')
-    await primeSlackApproval(reader, rpc, SLACK_BOT_A, 'approval-a')
-    const approveA = approveButtonValue(sent.at(-1))
-    await primeSlackApproval(reader, rpc, SLACK_BOT_B, 'approval-b')
+    await primeSlackApprovalThroughBothBots(reader, rpc, 'approval-a')
+    // The first prompt is bot A's.
+    const approveA = approveButtonValue(sent.at(-2))
+    expect(approveA).not.toBe(approveButtonValue(sent.at(-1)))
 
     await reader.handleSlackHandoff(slackHandoff(SLACK_BOT_B, 'button-cross', approveA, false))
 
@@ -354,16 +389,18 @@ describe('pending tool approvals are scoped to the receiving bot', () => {
   it('two bots in one Telegram group each decide their own pending approval', async () => {
     const { reader, rpc } = readerFor('telegram')
 
+    // One mcp-host session holds one waiting request, so bot B's request of
+    // another task can only be raised after A's is decided.
     vi.mocked(rpc.sendMessage).mockResolvedValueOnce(waitingApproval('approval-a', 'task-a'))
     await reader.handleMessages([telegramGroupMessage(TELEGRAM_BOT_A, 71, 'run the tool')])
-    vi.mocked(rpc.sendMessage).mockResolvedValueOnce(waitingApproval('approval-b', 'task-b'))
-    await reader.handleMessages([telegramGroupMessage(TELEGRAM_BOT_B, 72, 'run the tool')])
-    expect(rpc.sendMessage).toHaveBeenCalledTimes(2)
 
     await reader.handleMessages([telegramGroupMessage(TELEGRAM_BOT_A, 73, '/approve@bot_a')])
 
     expect(approvedRequestIds(rpc)).toEqual(['approval-a'])
 
+    vi.mocked(rpc.sendMessage).mockResolvedValueOnce(waitingApproval('approval-b', 'task-b'))
+    await reader.handleMessages([telegramGroupMessage(TELEGRAM_BOT_B, 72, 'run the tool')])
+    expect(rpc.sendMessage).toHaveBeenCalledTimes(2)
     await reader.handleMessages([telegramGroupMessage(TELEGRAM_BOT_B, 74, '/approve@bot_b')])
 
     expect(approvedRequestIds(rpc)).toEqual(['approval-a', 'approval-b'])
@@ -479,7 +516,15 @@ describe('pending tool approvals are scoped to the receiving bot', () => {
         // A task that is processing, or unknown (mcp-host/src/main.ts:2508-2512).
         return { success: true, status: 'pending' }
       })
+      const decided = new Set<string>()
       vi.mocked(rpc.sendApproval).mockImplementation(async (_userId, requestId) => {
+        // mcp-host deletes the entry of a decided request
+        // (mcp-host/src/agent/stateMachine.ts:1230), so a second decision of
+        // it is refused (:1204-1206).
+        if (decided.has(requestId)) {
+          return { success: false, error: `No pending approval for request ${requestId}` }
+        }
+        decided.add(requestId)
         for (const task of tasks.values()) {
           if (task.requestId === requestId) task.state = 'running'
         }
@@ -535,35 +580,42 @@ describe('pending tool approvals are scoped to the receiving bot', () => {
     }
 
     it('Slack entries written when the progress stream suspends are scoped to the receiving bot', async () => {
-      const { reader, rpc, adapter } = readerFor('slack')
+      const { reader, rpc, adapter, sent } = readerFor('slack')
       answerAsMcpHost(rpc)
+      // One chat message seen by both bots: mcp-host answers the second
+      // delivery with the task of the first (mcp-host/src/messageHandler.ts:414-421).
       await primeAsync(
         reader,
         rpc,
         adapter,
-        slackHandoff(SLACK_BOT_A, 'prime-approval-a', 'run the tool', true),
-        'approval-a'
+        slackHandoff(SLACK_BOT_A, 'prime-approval', 'run the tool', true),
+        'approval-shared'
       )
       await primeAsync(
         reader,
         rpc,
         adapter,
-        slackHandoff(SLACK_BOT_B, 'prime-approval-b', 'run the tool', true),
-        'approval-b'
+        slackHandoff(SLACK_BOT_B, 'prime-approval', 'run the tool', true),
+        'approval-shared'
       )
 
       await reader.handleSlackHandoff(slackHandoff(SLACK_BOT_A, 'approve-a', '/approve', true))
 
-      expect(approvedRequestIds(rpc)).toEqual(['approval-a'])
+      expect(approvedRequestIds(rpc)).toEqual(['approval-shared'])
 
+      // B's command decides B's own entry, which A's decision left in place;
+      // mcp-host refuses it because the request is already decided.
       await reader.handleSlackHandoff(slackHandoff(SLACK_BOT_B, 'approve-b', '/approve', true))
 
-      expect(approvedRequestIds(rpc)).toEqual(['approval-a', 'approval-b'])
-      // Both entries came from the async path: one stream per task, opened on
-      // the producer's URL, after an async send.
+      expect(approvedRequestIds(rpc)).toEqual(['approval-shared', 'approval-shared'])
+      expect(sent.at(-1)?.content).toBe(
+        'Failed to send approval: No pending approval for request approval-shared'
+      )
+      // Both entries came from the async path: one stream per delivery,
+      // opened on the producer's URL, after an async send.
       expect(fetchStub.mock.calls.map(call => String(call[0]))).toEqual([
-        progressStreamUrl('task-approval-a'),
-        progressStreamUrl('task-approval-b'),
+        progressStreamUrl('task-approval-shared'),
+        progressStreamUrl('task-approval-shared'),
       ])
       expect(vi.mocked(rpc.sendMessage).mock.calls.map(call => call[1])).toEqual([
         expect.objectContaining({ async: true }),
@@ -572,15 +624,15 @@ describe('pending tool approvals are scoped to the receiving bot', () => {
     })
 
     it('Slack entries written by the synchronous fallback are scoped to the receiving bot', async () => {
-      const { reader, rpc, adapter } = readerFor('slack')
+      const { reader, rpc, adapter, sent } = readerFor('slack')
       answerAsMcpHost(rpc)
       const consoleError = vi.spyOn(console, 'error').mockImplementation(() => undefined)
       const statusPostErrors: Error[] = []
 
-      for (const [bot, requestId] of [
-        [SLACK_BOT_A, 'approval-a'],
-        [SLACK_BOT_B, 'approval-b'],
-      ] as const) {
+      // One chat message seen by both bots: mcp-host answers the second
+      // delivery with the task of the first (mcp-host/src/messageHandler.ts:414-421).
+      for (const bot of [SLACK_BOT_A, SLACK_BOT_B]) {
+        const requestId = 'approval-shared'
         const taskId = `task-${requestId}`
         // mcp-host accepts the async send, the status post fails, and
         // channel-reader resends synchronously (main.ts handleMessages fallback).
@@ -597,11 +649,16 @@ describe('pending tool approvals are scoped to the receiving bot', () => {
 
       await reader.handleSlackHandoff(slackHandoff(SLACK_BOT_A, 'approve-a', '/approve', true))
 
-      expect(approvedRequestIds(rpc)).toEqual(['approval-a'])
+      expect(approvedRequestIds(rpc)).toEqual(['approval-shared'])
 
+      // B's command decides B's own entry, which A's decision left in place;
+      // mcp-host refuses it because the request is already decided.
       await reader.handleSlackHandoff(slackHandoff(SLACK_BOT_B, 'approve-b', '/approve', true))
 
-      expect(approvedRequestIds(rpc)).toEqual(['approval-a', 'approval-b'])
+      expect(approvedRequestIds(rpc)).toEqual(['approval-shared', 'approval-shared'])
+      expect(sent.at(-1)?.content).toBe(
+        'Failed to send approval: No pending approval for request approval-shared'
+      )
       // Witnesses that each entry came from the fallback write: an async send,
       // the logged fallback, then a synchronous resend.
       expect(vi.mocked(rpc.sendMessage).mock.calls.map(call => call[1]?.async === true)).toEqual([
@@ -661,8 +718,10 @@ describe('pending tool approvals are scoped to the receiving bot', () => {
     }
 
     it("Teams card buttons decide the receiving bot's entry written when the progress stream suspends", async () => {
-      const { reader, rpc, adapter } = readerFor('teams')
+      const { reader, rpc, adapter, sent } = readerFor('teams')
       answerAsMcpHost(rpc)
+      // One chat message seen by both bots: mcp-host answers the second
+      // delivery with the task of the first (mcp-host/src/messageHandler.ts:414-421).
       // Each approve value is read once, from the first edit of that bot's
       // status message right after its own prime. A later read could pick up
       // a token a poll registered again (main.ts deliverApprovalPrompt).
@@ -670,16 +729,16 @@ describe('pending tool approvals are scoped to the receiving bot', () => {
         reader,
         rpc,
         adapter,
-        teamsHandoff(TEAMS_BOT_A, 'prime-activity-a', 'run the tool'),
-        'approval-a'
+        teamsHandoff(TEAMS_BOT_A, 'prime-activity', 'run the tool'),
+        'approval-shared'
       )
       const approveA = teamsApproveValue(primeA.prompt)
       const primeB = await primeAsync(
         reader,
         rpc,
         adapter,
-        teamsHandoff(TEAMS_BOT_B, 'prime-activity-b', 'run the tool'),
-        'approval-b'
+        teamsHandoff(TEAMS_BOT_B, 'prime-activity', 'run the tool'),
+        'approval-shared'
       )
       const approveB = teamsApproveValue(primeB.prompt)
       expect(primeA.statusMessageId).not.toBe(primeB.statusMessageId)
@@ -691,16 +750,21 @@ describe('pending tool approvals are scoped to the receiving bot', () => {
         reader.handleTeamsHandoff(teamsHandoff(TEAMS_BOT_A, 'button-activity-a', approveA))
       ).resolves.toEqual({ ok: true })
 
-      expect(approvedRequestIds(rpc)).toEqual(['approval-a'])
+      expect(approvedRequestIds(rpc)).toEqual(['approval-shared'])
 
+      // B's button decides B's own entry, which A's decision left in place;
+      // mcp-host refuses it because the request is already decided.
       await expect(
         reader.handleTeamsHandoff(teamsHandoff(TEAMS_BOT_B, 'button-activity-b', approveB))
       ).resolves.toEqual({ ok: true })
 
-      expect(approvedRequestIds(rpc)).toEqual(['approval-a', 'approval-b'])
+      expect(approvedRequestIds(rpc)).toEqual(['approval-shared', 'approval-shared'])
+      expect(sent.at(-1)?.content).toBe(
+        'Failed to send approval: No pending approval for request approval-shared'
+      )
       expect(fetchStub.mock.calls.map(call => String(call[0]))).toEqual([
-        progressStreamUrl('task-approval-a'),
-        progressStreamUrl('task-approval-b'),
+        progressStreamUrl('task-approval-shared'),
+        progressStreamUrl('task-approval-shared'),
       ])
       expect(vi.mocked(rpc.sendMessage).mock.calls.map(call => call[1])).toEqual([
         expect.objectContaining({ async: true }),

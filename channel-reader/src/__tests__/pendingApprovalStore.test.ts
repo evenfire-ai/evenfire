@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { buildTelegramOperationalMessage } from '../channels/telegramOperationalMessage'
-import type { TeamsMessageHandoff } from '../handoffServer'
+import type { SlackMessageHandoff, TeamsMessageHandoff } from '../handoffServer'
 import { ChannelReader, type ChannelReaderOptions } from '../main'
 import type { MessageResponse } from '../rpcClient'
 import type {
@@ -67,6 +67,13 @@ const SENDER: TelegramUser = {
 }
 const PRIVATE_CHAT: TelegramChat = { id: 123456, type: 'private', first_name: 'Fixture' }
 const BASIC_GROUP: TelegramChat = { id: -4242001, type: 'group', title: 'Fixture group' }
+const FORUM: TelegramChat = {
+  id: -1009001,
+  type: 'supergroup',
+  title: 'Fixture forum',
+  is_forum: true,
+}
+const TOPIC_T = 11
 /** Two reply-chain thread ids of a chat that is not a forum (hypothesis H1). */
 const REPLY_THREAD_ID = 4242
 const OTHER_REPLY_THREAD_ID = 4343
@@ -543,6 +550,163 @@ function email(messageId: string, content: string, inReplyTo?: string): Message 
     rawData: { subject: 'Fixture', body: content },
   }
 }
+
+/**
+ * A Slack message in the thread `responseThreadTs` of channel C0FIXTURE, in
+ * the shape pendingApprovalScope.test.ts builds for the Slack approval
+ * reader's handoff.
+ */
+function slackThreadHandoff(
+  eventSuffix: string,
+  content: string,
+  mentionedTargetBot: boolean
+): SlackMessageHandoff {
+  return {
+    kind: 'slack.message',
+    content,
+    providerUserId: 'U0FIXTUREUSER',
+    providerWorkspaceId: 'T0FIXTURE',
+    providerChannelId: 'C0FIXTURE',
+    providerEventId: `slack:T0FIXTURE:C0FIXTURE:${eventSuffix}`,
+    providerMessageTs: '1764500000.000100',
+    responseThreadTs: '1764500000.000001',
+    providerTarget: {
+      hostRef: 'test-host',
+      communicationChannelNamespace: 'channels',
+      communicationChannelName: 'slack-a',
+    },
+    mentionedTargetBot,
+  }
+}
+
+/** A Teams channel message in the thread of root post `root-post-1`. */
+function teamsChannelThreadHandoff(activityId: string, content: string): TeamsMessageHandoff {
+  return {
+    kind: 'teams.message',
+    content,
+    providerUserId: 'teams-user-1',
+    providerWorkspaceId: 'tenant-1',
+    providerChannelId: '19:channel-1@thread.tacv2',
+    providerConversationId: '19:channel-1@thread.tacv2;messageid=root-post-1',
+    providerReplyToMessageId: 'root-post-1',
+    providerChannelType: 'channel',
+    providerEventId: `teams:tenant-1:19:channel-1@thread.tacv2:${activityId}`,
+    providerMessageId: activityId,
+    serviceUrl: 'https://smba.trafficmanager.net/amer/',
+    providerTarget: {
+      hostRef: 'test-host',
+      communicationChannelNamespace: 'channels',
+      communicationChannelName: 'teams-a',
+    },
+  }
+}
+
+// ── S11: a new prompt retires the earlier entries of its session ─────────────
+
+/**
+ * One conversation where a sender raises two prompts in one mcp-host session:
+ * the first task's request was resolved (the session lock let the second task
+ * start), so only the second prompt is live.
+ */
+type SessionCase = {
+  name: string
+  trigger: (h: Harness, n: 1 | 2) => Promise<Prompt>
+  typeCommand: (h: Harness) => Promise<unknown>
+  press: (h: Harness, value: string) => Promise<unknown>
+}
+
+function telegramSessionCase(
+  name: string,
+  chat: TelegramChat,
+  options: UpdateOptions,
+  bots: { first: TelegramBot; second: TelegramBot },
+  command: string
+): SessionCase {
+  const triggers: TelegramUpdateMessage[] = []
+  return {
+    name,
+    trigger: async (h, n) => {
+      const message = update(chat, `run tool ${n}`, options)
+      triggers.push(message)
+      const bot = n === 1 ? bots.first : bots.second
+      return triggerTelegram(h, bot, message, `task-${n}`, `approval-${n}`)
+    },
+    typeCommand: h => telegramText(h, bots.second, update(chat, command, options)),
+    press: (h, value) => telegramPress(h, bots.first, triggers[0], value),
+  }
+}
+
+const SESSION_CASES: SessionCase[] = [
+  telegramSessionCase(
+    'Telegram private chat',
+    PRIVATE_CHAT,
+    {},
+    { first: BOT_A, second: BOT_A },
+    '/approve'
+  ),
+  telegramSessionCase(
+    'Telegram forum topic',
+    FORUM,
+    { topic: TOPIC_T },
+    { first: BOT_A, second: BOT_A },
+    '/approve@bot_a'
+  ),
+  telegramSessionCase(
+    'two bots in one Telegram group, no thread',
+    BASIC_GROUP,
+    {},
+    { first: BOT_A, second: BOT_B },
+    '/approve@bot_b'
+  ),
+  {
+    name: 'Slack thread',
+    trigger: (h, n) =>
+      triggerWaiting(
+        h,
+        () =>
+          h.reader.handleSlackHandoff(slackThreadHandoff(`trigger-${n}`, `run tool ${n}`, true)),
+        `task-${n}`,
+        `approval-${n}`,
+        'U0FIXTUREUSER'
+      ),
+    typeCommand: h => h.reader.handleSlackHandoff(slackThreadHandoff('command', '/approve', true)),
+    press: (h, value) => h.reader.handleSlackHandoff(slackThreadHandoff('press', value, false)),
+  },
+  {
+    name: 'Teams channel thread',
+    trigger: (h, n) =>
+      triggerWaiting(
+        h,
+        () =>
+          h.reader.handleTeamsHandoff(teamsChannelThreadHandoff(`trigger-${n}`, `run tool ${n}`)),
+        `task-${n}`,
+        `approval-${n}`,
+        'teams-user-1'
+      ),
+    typeCommand: h => h.reader.handleTeamsHandoff(teamsChannelThreadHandoff('command', '/approve')),
+    press: (h, value) => h.reader.handleTeamsHandoff(teamsChannelThreadHandoff('press', value)),
+  },
+]
+
+describe('S11: a second prompt of another task in the same session', () => {
+  it.each(SESSION_CASES.map(c => [c.name, c] as const))(
+    '%s: a typed command decides request 2, and the button of prompt 1 gets the miss reply',
+    async (_name, sessionCase) => {
+      const h = harness()
+      const prompt1 = await sessionCase.trigger(h, 1)
+      await sessionCase.trigger(h, 2)
+
+      await sessionCase.typeCommand(h)
+      expect(decisions(h)).toEqual([['approve', 'approval-2']])
+
+      const before = h.replies.length
+      await sessionCase.press(h, approveButton(prompt1))
+      // Liveness witness: the press reached the handler, which answered it.
+      expect(h.replies.slice(before).map(reply => reply.content)).toEqual([NO_PENDING_REPLY])
+      expect(decisions(h)).toEqual([['approve', 'approval-2']])
+    }
+  )
+})
 
 // ── S12: two sessions in one slot ────────────────────────────────────────────
 

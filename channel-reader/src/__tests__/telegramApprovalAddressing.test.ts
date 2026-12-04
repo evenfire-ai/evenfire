@@ -279,6 +279,35 @@ async function prime(
   await h.reader.handleMessages([msg!])
 }
 
+/**
+ * Raise one pending tool approval through both bots from one chat message
+ * that mentions both, so it passes each bot's mention filter. mcp-host answers
+ * the second delivery with the task of the first
+ * (mcp-host/src/messageHandler.ts:414-421): two bots in one group are two
+ * deliveries into one mcp-host session, so both entries hold one task and one
+ * request.
+ */
+async function primeBothBots(
+  h: Harness,
+  requestId: string,
+  options: { replyOnlyWhenMentioned?: boolean } = {}
+): Promise<void> {
+  nextMessageId += 2
+  const message = update(nextMessageId, '@bot_a @bot_b run the tool')
+  const copies = [BOT_A, BOT_B].map(bot =>
+    buildThrough(bot, message, options.replyOnlyWhenMentioned ?? false)
+  )
+  expect(copies.every(copy => copy !== null)).toBe(true)
+  vi.mocked(h.rpc.sendMessage)
+    .mockResolvedValueOnce(waitingApproval(requestId))
+    .mockResolvedValueOnce(waitingApproval(requestId))
+  await h.reader.handleMessages(copies as Message[])
+  expect(h.replies.slice(-2)).toEqual([
+    { bot: 'telegram-a', content: 'The agent wants to run a tool.' },
+    { bot: 'telegram-b', content: 'The agent wants to run a tool.' },
+  ])
+}
+
 const USERNAME_BY_CHANNEL: Record<string, string> = {
   [BOT_A.channelName]: BOT_A.username,
   [BOT_B.channelName]: BOT_B.username,
@@ -304,8 +333,7 @@ const RM_VALUES = [false, true] as const
 describe('Telegram group approval commands must address the receiving bot', () => {
   it('one bare command through two bots decides nothing', async () => {
     const h = harness()
-    await prime(h, BOT_A, 'approval-a')
-    await prime(h, BOT_B, 'approval-b')
+    await primeBothBots(h, 'approval-shared')
     expect(h.rpc.authorizeProviderMessage).toHaveBeenCalledTimes(2)
 
     const command = update(80, '/approve always')
@@ -333,8 +361,7 @@ describe('Telegram group approval commands must address the receiving bot', () =
     let casesRun = 0
     for (const replyOnlyWhenMentioned of RM_VALUES) {
       const h = harness()
-      await prime(h, BOT_A, 'approval-a', { replyOnlyWhenMentioned })
-      await prime(h, BOT_B, 'approval-b', { replyOnlyWhenMentioned })
+      await primeBothBots(h, 'approval-shared', { replyOnlyWhenMentioned })
 
       const command = update(81, '/Approve@Bot_A always')
       expect(command.entities).toEqual([{ type: 'bot_command', offset: 0, length: 14 }])
@@ -345,7 +372,7 @@ describe('Telegram group approval commands must address the receiving bot', () =
 
       await h.reader.handleMessages([copyA!])
 
-      expect(approvals(h)).toEqual([['approval-a', true]])
+      expect(approvals(h)).toEqual([['approval-shared', true]])
       expect(h.replies.at(-1)).toEqual({
         bot: 'telegram-a',
         content: 'Approved (always for this tool). Processing...',
@@ -368,8 +395,7 @@ describe('Telegram group approval commands must address the receiving bot', () =
       for (const [targetName, replyTo] of replyTargets) {
         const label = `rM ${replyOnlyWhenMentioned}, reply to ${targetName}`
         const h = harness()
-        await prime(h, BOT_A, 'approval-a', { replyOnlyWhenMentioned })
-        await prime(h, BOT_B, 'approval-b', { replyOnlyWhenMentioned })
+        await primeBothBots(h, 'approval-shared', { replyOnlyWhenMentioned })
 
         const command = update(82, '/approve', { replyTo })
         const copyA = buildThrough(BOT_A, command, replyOnlyWhenMentioned)
@@ -393,7 +419,7 @@ describe('Telegram group approval commands must address the receiving bot', () =
         expect(addressedA?.mentionedTargetBot, label).toBe(true)
         expect(addressedB, label).toBeNull()
         await h.reader.handleMessages([addressedA!])
-        expect(approvals(h), label).toEqual([['approval-a', false]])
+        expect(approvals(h), label).toEqual([['approval-shared', false]])
         casesRun += 1
       }
     }
