@@ -318,9 +318,13 @@ stay approval-required by default regardless of what is set here. See
 | Telegram / Slack | Mobile / chat-native approve-deny |
 | Control plane APIs | Automation and integration tests |
 
-Tool approvals from chat do not arrive as signed callbacks. channel-reader
-polls Telegram (long polling) and Slack with the bot's own token, and drops
-messages from senders the channel does not allow. Workflow approvals are
+Tool approvals typed in Telegram do not arrive as signed callbacks:
+channel-reader polls Telegram (long polling) with the bot's own token.
+channel-reader does not poll Slack: a Slack message, a typed approval command
+included, arrives at the workflow approval reader's webhook, which has
+control-api check Slack's HMAC signature and then hands the message to
+channel-reader. In both cases channel-reader drops messages from senders the
+channel does not allow. Workflow approvals are
 different: the workflow approval reader takes inbound callbacks and checks
 Telegram's webhook secret token, Slack's HMAC signature, or Teams'
 authorization. Wiring a chat surface up:

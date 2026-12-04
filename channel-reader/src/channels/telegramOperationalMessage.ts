@@ -1,5 +1,6 @@
+import { parseApprovalTextCommand } from '../approvalTextCommand'
 import type { Message, ProviderTargetIdentity, TelegramProviderChatType } from '../types'
-import { isAllowedSender, isInlineApprovalCommand } from './base'
+import { isAllowedSender } from './base'
 import { withTelegramBotIdentity } from './telegramProviderTarget'
 import { type TelegramEntity, messageAddressesBotInGroup } from './telegramVerification'
 
@@ -14,6 +15,12 @@ export function buildTelegramOperationalMessage(params: {
   messageId: number | string
   date: number
   threadId?: number | string
+  /**
+   * The Bot API `is_topic_message` of the message: true when it was sent to a
+   * forum topic. Required at every call site because the callback path builds
+   * its raw message without that field.
+   */
+  isTopicMessage: boolean
   rawMessage: Record<string, unknown>
   allowedSenders: Set<string> | null | undefined
   expectedChatType?: TelegramProviderChatType
@@ -80,7 +87,27 @@ export function buildTelegramOperationalMessage(params: {
     )
     return null
   }
-  if (params.requireMention && !isInlineApprovalCommand(params.text)) {
+  // In a group or supergroup several of our bots can receive one update, so a
+  // typed approval command is classified by the bot its text names, whatever
+  // replyOnlyWhenMentioned says: the `@username` suffix on the command word, or
+  // a leading mention of this bot. A reply to a message names nobody. A command
+  // that names nobody reaches handleMessages, which answers it with a notice; a
+  // suffix that names another username is dropped here.
+  let mentionedTargetBot: boolean | undefined
+  const approvalCommand =
+    params.chatType === 'private'
+      ? null
+      : parseApprovalTextCommand(params.text, params.botUsernameLower || null)
+  if (approvalCommand) {
+    const addressed = approvalCommand.addressedUsername
+    if (addressed !== null && addressed !== params.botUsernameLower) {
+      console.log(
+        `[Telegram] Ignoring approval command addressed to @${addressed} chat=${params.chatId}`
+      )
+      return null
+    }
+    mentionedTargetBot = addressed !== null || approvalCommand.leadingOwnMention
+  } else if (params.requireMention) {
     if (params.chatType !== 'private' && params.botId == null) {
       console.warn(
         `[Telegram] replyOnlyWhenMentioned: bot id not available yet; dropping group message chat=${params.chatId}`
@@ -106,6 +133,35 @@ export function buildTelegramOperationalMessage(params: {
     }
   }
 
+  const threadId = params.threadId === undefined ? undefined : String(params.threadId)
+  // Only a forum topic separates conversations in a group. A
+  // `message_thread_id` without the topic flag is a reply chain.
+  const telegramForumTopicId = params.isTopicMessage && threadId ? threadId : undefined
+  const replyTo = params.rawMessage.reply_to_message as
+    | {
+        message_id?: number | string | null
+        from?: { id?: number; username?: string }
+      }
+    | undefined
+  const replyToMessageId = replyTo?.message_id
+  const telegramReplyToMessageId =
+    replyToMessageId === undefined || replyToMessageId === null
+      ? undefined
+      : String(replyToMessageId)
+  // A message in a forum topic that replies to nothing carries the topic's
+  // root as its reply; that root is not a message the user chose to answer.
+  const repliesToTopicRoot =
+    telegramForumTopicId !== undefined && telegramReplyToMessageId === telegramForumTopicId
+  const replyFrom = replyTo?.from
+  const replyFromOwnBot =
+    replyFrom !== undefined &&
+    (params.botId != null
+      ? replyFrom.id === params.botId
+      : params.botUsernameLower !== '' &&
+        (replyFrom.username ?? '').toLowerCase() === params.botUsernameLower)
+  const telegramReplyToOwnBot =
+    telegramReplyToMessageId !== undefined && replyFromOwnBot && !repliesToTopicRoot
+
   return {
     channelType: 'telegram',
     channelId: params.chatId,
@@ -113,7 +169,10 @@ export function buildTelegramOperationalMessage(params: {
     content: params.text,
     timestamp: new Date(params.date * 1000),
     messageId: String(params.messageId),
-    threadId: params.threadId === undefined ? undefined : String(params.threadId),
+    threadId,
+    ...(telegramForumTopicId === undefined ? {} : { telegramForumTopicId }),
+    ...(telegramReplyToMessageId === undefined ? {} : { telegramReplyToMessageId }),
+    ...(telegramReplyToOwnBot ? { telegramReplyToOwnBot: true as const } : {}),
     providerIdentity: {
       medium: 'telegram',
       providerUserId: params.senderId,
@@ -128,5 +187,6 @@ export function buildTelegramOperationalMessage(params: {
       ),
     },
     rawData: params.rawMessage,
+    ...(mentionedTargetBot === undefined ? {} : { mentionedTargetBot }),
   }
 }
