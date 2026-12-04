@@ -128,11 +128,10 @@ export interface Config {
   agentMaxToolCallsPerTask: number
   agentMaxQueueSize: number
   agentApprovalTimeout: number
-  // T2.1 — lifetime of a pending approval (CLERUM_PENDING_APPROVAL_TTL_HOURS,
-  // 1 to 596 h, default 7d). It reaches `AgentConfig.approvalLifetimeMs`, and
-  // each pause is stamped once with `now + min(lifetime, agentApprovalTimeout
-  // when > 0)`: the durable row, the live timer and the wire carry that stamp.
-  // Independent from `spilloverTtlMs` (blob retention).
+  // T2.1 — TTL for persisted pending approval rows (rows live in SQLite until
+  // a human resolves them; this caps how long an unresolved row survives a
+  // pod restart). Default 7d. Independent from `agentApprovalTimeout`
+  // (in-flight wait) and `spilloverTtlMs` (blob retention).
   pendingApprovalTtlMs: number
 
   // Approval system (default ON; tools advertise requiresApproval()).
@@ -355,9 +354,6 @@ const MAX_TIMER_DELAY_MS = 2_147_483_647
  * shell call at runtime (#1021).
  */
 const MAX_TOOL_TIMEOUT_MS = MAX_TIMER_DELAY_MS - SHELL_TIMEOUT_CLEANUP_MS
-
-/** Largest approval lifetime, in whole hours, whose ms value fits a Node.js timer. */
-const MAX_PENDING_APPROVAL_TTL_HOURS = Math.floor(MAX_TIMER_DELAY_MS / (3600 * 1000))
 
 function getExecutionLimit(
   key: string,
@@ -1090,26 +1086,16 @@ export const config: Config = {
   agentMaxTaskDuration: getExecutionLimit('CLERUM_AGENT_MAX_TASK_DURATION', 86400000),
   agentMaxToolCallsPerTask: getExecutionLimit('CLERUM_AGENT_MAX_TOOL_CALLS', 1000),
   agentMaxQueueSize: parseInt(getEnv('CLERUM_AGENT_MAX_QUEUE_SIZE', '100')!, 10),
-  // 0 = no shorter timeout (default): an unresolved approval lives for
-  // `pendingApprovalTtlMs`. A positive value shorter than that lifetime ends the
-  // approval earlier. Either way each pause gets one expiry, stamped once, that
-  // the durable row, the live timer and the wire all carry. A suspended session
-  // only blocks its OWN session's next tasks (it frees the global concurrency
-  // slot in SessionProcessor). Whole ms from 0 to the Node.js timer range;
-  // anything else stops the Host at config load.
+  // 0 = disabled (default): an unresolved approval never auto-denies in memory,
+  // so the request stays available no matter how long the human takes. A
+  // suspended session only blocks its OWN session's next tasks (it frees the
+  // global concurrency slot in SessionProcessor), and the durable pending row is
+  // still bounded by `pendingApprovalTtlMs` (7d) + the boot-time reaper.
+  // Whole ms from 0 to the Node.js timer range; anything else stops the Host at
+  // config load.
   agentApprovalTimeout: getExecutionLimit('CLERUM_APPROVAL_TIMEOUT', 0, true),
-  // Whole hours from 1 to 596: the lifetime arms a Node.js timer, whose range
-  // ends at 2^31-1 ms (596 h fits, 597 h does not). Anything else stops the
-  // Host at config load.
   pendingApprovalTtlMs:
-    getExecutionLimit(
-      'CLERUM_PENDING_APPROVAL_TTL_HOURS',
-      168,
-      false,
-      MAX_PENDING_APPROVAL_TTL_HOURS
-    ) *
-    3600 *
-    1000, // 7d default
+    parseInt(getEnv('CLERUM_PENDING_APPROVAL_TTL_HOURS', '168')!, 10) * 3600 * 1000, // 7d default
 
   // Workflow step iteration limit — max LLM↔tool rounds per step before forced wrap-up.
   // Override per step via CRD spec.steps[].maxIterations. Default 50.
@@ -1134,9 +1120,8 @@ export const config: Config = {
   //
   // Approval timeouts and the new `approval_expired` route are INDEPENDENT
   // failure modes (P.3 §4.4):
-  //   - every pause has a timer armed in registerApproval at its expiry stamp
-  //     (`now + min(lifetime, approvalTimeout when > 0)`); on expiry the task
-  //     ends `completed` with `reason='approval_timeout'`.
+  //   - `AgentConfig.approvalTimeout` ticks from registerApproval; on expiry
+  //     the executor is auto-denied with `reason='approval_timeout'`.
   //   - `approval_expired` fires only on resume, when a spillover ref in the
   //     snapshot is gone. The user clicked Approve in time — the underlying
   //     data simply no longer exists. T1.5 will add CLERUM_SPILLOVER_TTL_HOURS
