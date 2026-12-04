@@ -131,6 +131,14 @@ const AMBIGUOUS_APPROVAL_COMMAND_NOTICE_TELEGRAM =
   'or reply to that message with the command.'
 const AMBIGUOUS_APPROVAL_COMMAND_NOTICE =
   'More than one approval is waiting here. Use the buttons on the approval message you mean.'
+/**
+ * The reply to a Telegram typed approval command sent as a reply to a message
+ * of the receiving bot that is not the prompt of a waiting approval of this
+ * sender, while at least one approval of this sender waits in this chat.
+ */
+const NOT_WAITING_PROMPT_COMMAND_NOTICE_TELEGRAM =
+  'The message you replied to has no approval waiting. Use the buttons on a current ' +
+  'approval message, or reply to that message with the command.'
 const NO_PENDING_APPROVAL_REPLY =
   'No pending approval found. Send a message first that triggers a tool requiring approval.'
 
@@ -2151,28 +2159,36 @@ export class ChannelReader {
    * cannot say which prompt the user means:
    * - a Telegram command sent as a reply to the prompt of a live entry of this
    *   sender and bot decides that entry;
-   * - any other command, a reply to another message included, decides the
-   *   slot's entry when the slot holds exactly one, and nothing when it holds
-   *   more than one.
+   * - a Telegram command sent as a reply to any other message of this bot (an
+   *   approval message already decided, a status or an answer) decides
+   *   nothing while an entry of this sender and bot waits: the user meant that
+   *   message, not another approval;
+   * - any other command, a reply to a user's message or the forum topic root
+   *   included, decides the slot's entry when the slot holds exactly one, and
+   *   nothing when it holds more than one.
    */
   private pendingApprovalForTypedCommand(
     msg: Message
   ):
     | { kind: 'entry'; key: string; pending: PendingApprovalState }
     | { kind: 'none' }
-    | { kind: 'ambiguous' } {
+    | { kind: 'ambiguous' }
+    | { kind: 'not-waiting-prompt' } {
     const repliedTo = msg.channelType === 'telegram' ? msg.telegramReplyToMessageId : undefined
     if (repliedTo) {
       const channelScope = this.pendingApprovalChannelScope(msg)
+      let waitingForSender = false
       for (const [key, pending] of this.pendingApprovals) {
         if (
-          pending.promptMessageId === repliedTo &&
-          pending.originalMessage.sender === msg.sender &&
-          this.pendingApprovalChannelScope(pending.originalMessage) === channelScope
+          pending.originalMessage.sender !== msg.sender ||
+          this.pendingApprovalChannelScope(pending.originalMessage) !== channelScope
         ) {
-          return { kind: 'entry', key, pending }
+          continue
         }
+        if (pending.promptMessageId === repliedTo) return { kind: 'entry', key, pending }
+        waitingForSender = true
       }
+      if (msg.telegramReplyToOwnBot && waitingForSender) return { kind: 'not-waiting-prompt' }
     }
     const slot = this.pendingApprovalKey(msg)
     const inSlot: Array<[string, PendingApprovalState]> = []
@@ -2757,6 +2773,13 @@ export class ChannelReader {
             ? AMBIGUOUS_APPROVAL_COMMAND_NOTICE_TELEGRAM
             : AMBIGUOUS_APPROVAL_COMMAND_NOTICE
         )
+        return
+      }
+      if (typed.kind === 'not-waiting-prompt') {
+        console.log(
+          `[Main] Typed approval command for ${contextualKey} replies to a message that is not a waiting prompt; deciding none`
+        )
+        await this.sendReply(msg, NOT_WAITING_PROMPT_COMMAND_NOTICE_TELEGRAM)
         return
       }
       matched = typed.kind === 'entry' ? [typed.key, typed.pending] : null

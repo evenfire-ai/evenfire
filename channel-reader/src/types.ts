@@ -186,6 +186,15 @@ export interface Message {
    * mcp-host.
    */
   telegramReplyToMessageId?: string
+  /**
+   * Telegram only: true when this message replies to a message the receiving
+   * bot sent (`reply_to_message.from` is the bot: its id, or its username when
+   * the id is not known), other than the root of the message's forum topic.
+   * A typed approval command sent as such a reply decides only the entry whose
+   * prompt it replies to. Set by `buildTelegramOperationalMessage`;
+   * channel-reader-local, never sent to mcp-host.
+   */
+  telegramReplyToOwnBot?: true
 }
 
 export interface TelegramInlineKeyboardButton {

@@ -112,6 +112,11 @@ let nextMessageId = 500
 type UpdateOptions = {
   /** A reply to a message of this user. */
   replyTo?: TelegramUser
+  /**
+   * The id of the message replied to; by default the message before this
+   * one, which is never a prompt (the adapter's ids start at 90001).
+   */
+  replyToMessageId?: number
   /** `message_thread_id` with no topic flag: the thread of a reply. */
   replyThreadId?: number
   /** A forum topic: `message_thread_id` with `is_topic_message`. */
@@ -144,7 +149,7 @@ function update(
   if (options.topicFlagOnly) message.is_topic_message = true
   if (options.replyTo) {
     message.reply_to_message = {
-      message_id: nextMessageId - 1,
+      message_id: options.replyToMessageId ?? nextMessageId - 1,
       from: options.replyTo,
       chat,
       date: 1764499990,
@@ -343,20 +348,28 @@ function fakeAdapter(channelType: ChannelAdapter['channelType']): ChannelAdapter
     fetchMessages: vi.fn(async () => []),
     sendMessage: vi.fn(async () => {
       posts += 1
-      return `${channelType}-message-${posts}`
+      // Telegram message ids are integers; a typed reply to a prompt carries
+      // its id as reply_to_message.message_id.
+      return channelType === 'telegram' ? String(90000 + posts) : `${channelType}-message-${posts}`
     }),
     editMessage: vi.fn(async () => undefined),
   }
 }
 
-type Reply = { bot: string; content: string; options?: SendMessageOptions }
+type Reply = {
+  bot: string
+  content: string
+  options?: SendMessageOptions
+  /** The id the adapter gave the message. */
+  messageId?: string
+}
 type ReaderInternals = {
   sendReply: (
     msg: Message,
     content: string,
     attachments?: unknown,
     options?: SendMessageOptions
-  ) => Promise<void>
+  ) => Promise<string | undefined>
 }
 
 /**
@@ -381,12 +394,15 @@ function harness() {
   const replies: Reply[] = []
   const sendReply = internals.sendReply.bind(reader)
   internals.sendReply = async (msg, content, attachments, options) => {
-    replies.push({
+    const reply: Reply = {
       bot: msg.providerIdentity?.providerTarget?.communicationChannelName ?? '',
       content,
       ...(options ? { options } : {}),
-    })
-    return sendReply(msg, content, attachments, options)
+    }
+    replies.push(reply)
+    const messageId = await sendReply(msg, content, attachments, options)
+    if (messageId !== undefined) reply.messageId = messageId
+    return messageId
   }
   return { reader, rpc, adapters, replies }
 }
@@ -402,7 +418,7 @@ function decisions(h: Harness): Array<[string, unknown]> {
   ]
 }
 
-type Prompt = { content: string; options?: SendMessageOptions }
+type Prompt = { content: string; options?: SendMessageOptions; messageId?: string }
 
 /**
  * Deliver a trigger through `bot`; mcp-host answers the synchronous send with
@@ -463,7 +479,12 @@ async function triggerThroughStream(
   // Liveness witness: deliverApprovalPrompt edited the status message.
   await vi.waitFor(() => expect(editsOfStatus().length).toBeGreaterThan(0))
   const [, , content, options] = editsOfStatus()[0]
-  return { content, ...(options ? { options } : {}), edits: () => editsOfStatus().length }
+  return {
+    content,
+    ...(options ? { options } : {}),
+    messageId: statusMessageId,
+    edits: () => editsOfStatus().length,
+  }
 }
 
 /** Deliver one chat message through each listed bot; returns the copies the producer kept. */
@@ -811,10 +832,10 @@ const SERVER_TEXTS: Array<{ name: string; text: (u: string) => string }> = [
   },
 ]
 
-/** A way the prompt of bot A reaches the chat: returns the prompt text. */
+/** A way the prompt of bot A reaches the chat: returns the prompt. */
 type PromptSource = {
   name: string
-  prompt: (h: Harness, triggerMessage: TelegramUpdateMessage, requestId: string) => Promise<string>
+  prompt: (h: Harness, triggerMessage: TelegramUpdateMessage, requestId: string) => Promise<Prompt>
 }
 
 const PROMPT_SOURCES: PromptSource[] = [
@@ -822,52 +843,55 @@ const PROMPT_SOURCES: PromptSource[] = [
     (source): PromptSource => ({
       name: `server text (${source.name})`,
       prompt: async (h, triggerMessage, requestId) =>
-        (await trigger(h, BOT_A, triggerMessage, requestId, source.text(BOT_A.username))).content,
+        trigger(h, BOT_A, triggerMessage, requestId, source.text(BOT_A.username)),
     })
   ),
   {
     name: 'fallback prompt',
     prompt: async (h, triggerMessage, requestId) =>
-      (
-        await triggerThroughStream(h, 'telegram', () => type(h, [BOT_A], triggerMessage), {
-          requestId,
-          userId: 'telegram-user-fixture',
-          serverText: null,
-        })
-      ).content,
+      triggerThroughStream(h, 'telegram', () => type(h, [BOT_A], triggerMessage), {
+        requestId,
+        userId: 'telegram-user-fixture',
+        serverText: null,
+      }),
   },
   {
     name: 'shell card on the server text',
     prompt: async (h, triggerMessage, requestId) =>
-      (
-        await trigger(
-          h,
-          BOT_A,
-          triggerMessage,
-          requestId,
-          SERVER_TEXTS[2].text(BOT_A.username),
-          SHELL_CARD
-        )
-      ).content,
+      trigger(
+        h,
+        BOT_A,
+        triggerMessage,
+        requestId,
+        SERVER_TEXTS[2].text(BOT_A.username),
+        SHELL_CARD
+      ),
   },
   {
     name: 'shell card on the fallback prompt',
     prompt: async (h, triggerMessage, requestId) =>
-      (
-        await triggerThroughStream(h, 'telegram', () => type(h, [BOT_A], triggerMessage), {
-          requestId,
-          userId: 'telegram-user-fixture',
-          serverText: null,
-          shellCard: SHELL_CARD,
-        })
-      ).content,
+      triggerThroughStream(h, 'telegram', () => type(h, [BOT_A], triggerMessage), {
+        requestId,
+        userId: 'telegram-user-fixture',
+        serverText: null,
+        shellCard: SHELL_CARD,
+      }),
   },
 ]
 
 type TypeBackForm = {
   name: string
   trigger: () => TelegramUpdateMessage
-  command: (text: string) => TelegramUpdateMessage
+  /** The command, typed after `prompt` reached the chat; a reply answers that prompt. */
+  command: (text: string, prompt: Prompt) => TelegramUpdateMessage
+}
+
+/** The id of a Telegram prompt, as reply_to_message.message_id carries it. */
+function promptId(prompt: Prompt): number {
+  const id = Number(prompt.messageId)
+  if (!Number.isInteger(id))
+    throw new Error(`the prompt has no Telegram message id: ${prompt.messageId}`)
+  return id
 }
 
 const TYPE_BACK_FORMS: TypeBackForm[] = [
@@ -879,13 +903,18 @@ const TYPE_BACK_FORMS: TypeBackForm[] = [
   {
     name: 'a reply with no thread id',
     trigger: () => update(SUPERGROUP, 'run the tool', { replyTo: botUser(BOT_A) }),
-    command: text => update(SUPERGROUP, text, { replyTo: botUser(BOT_A) }),
+    command: (text, prompt) =>
+      update(SUPERGROUP, text, { replyTo: botUser(BOT_A), replyToMessageId: promptId(prompt) }),
   },
   {
     name: `a reply with thread id ${REPLY_THREAD_ID} and no topic flag`,
     trigger: () => update(SUPERGROUP, 'run the tool', { replyTo: botUser(BOT_A) }),
-    command: text =>
-      update(SUPERGROUP, text, { replyTo: botUser(BOT_A), replyThreadId: REPLY_THREAD_ID }),
+    command: (text, prompt) =>
+      update(SUPERGROUP, text, {
+        replyTo: botUser(BOT_A),
+        replyToMessageId: promptId(prompt),
+        replyThreadId: REPLY_THREAD_ID,
+      }),
   },
   {
     name: `a new message after a trigger sent as a reply with thread id ${REPLY_THREAD_ID}`,
@@ -903,7 +932,9 @@ describe('S7: a command taught by a Telegram group prompt decides when typed bac
     for (const form of TYPE_BACK_FORMS) {
       it(`${source.name}, each command typed as ${form.name}`, async () => {
         // The prompt a trigger of this form receives; its commands are typed back below.
-        const taught = taughtCommands(await source.prompt(harness(), form.trigger(), 'req-probe'))
+        const taught = taughtCommands(
+          (await source.prompt(harness(), form.trigger(), 'req-probe')).content
+        )
         // The test fails when the extraction is empty.
         expect(taught.length).toBeGreaterThan(0)
         for (const command of taught) expect(command.endsWith(`@${BOT_A.username}`)).toBe(true)
@@ -911,8 +942,8 @@ describe('S7: a command taught by a Telegram group prompt decides when typed bac
         for (const command of taught) {
           const h = harness()
           // Only bot A has a pending: one mcp-host session cannot hold two waiting requests.
-          await source.prompt(h, form.trigger(), 'req-a')
-          const delivery = await type(h, [BOT_A, BOT_B], form.command(command))
+          const prompt = await source.prompt(h, form.trigger(), 'req-a')
+          const delivery = await type(h, [BOT_A, BOT_B], form.command(command, prompt))
           expect(delivery.dropped).toEqual([BOT_B])
           expect(decisions(h)).toEqual([
             [command.startsWith('/approve') ? 'approve' : 'deny', 'req-a'],
@@ -927,20 +958,28 @@ describe('S7: a command taught by a Telegram group prompt decides when typed bac
 // ── S8: private chat ─────────────────────────────────────────────────────────
 
 describe('S8: a bare command in a private chat decides', () => {
-  const forms: Array<{ name: string; options: UpdateOptions }> = [
-    { name: 'a new message', options: {} },
-    { name: 'a reply with no thread id', options: { replyTo: botUser(BOT_A) } },
+  // A reply answers the prompt itself.
+  const forms: Array<{ name: string; options: (prompt: Prompt) => UpdateOptions }> = [
+    { name: 'a new message', options: () => ({}) },
+    {
+      name: 'a reply with no thread id',
+      options: prompt => ({ replyTo: botUser(BOT_A), replyToMessageId: promptId(prompt) }),
+    },
     {
       name: `a reply with thread id ${REPLY_THREAD_ID}`,
-      options: { replyTo: botUser(BOT_A), replyThreadId: REPLY_THREAD_ID },
+      options: prompt => ({
+        replyTo: botUser(BOT_A),
+        replyToMessageId: promptId(prompt),
+        replyThreadId: REPLY_THREAD_ID,
+      }),
     },
   ]
   for (const form of forms) {
     for (const command of ['/approve', '/deny'] as const) {
       it(`${command} sent as ${form.name}`, async () => {
         const h = harness()
-        await trigger(h, BOT_A, update(PRIVATE_CHAT, 'run the tool'), 'req-private')
-        await type(h, [BOT_A], update(PRIVATE_CHAT, command, form.options))
+        const prompt = await trigger(h, BOT_A, update(PRIVATE_CHAT, 'run the tool'), 'req-private')
+        await type(h, [BOT_A], update(PRIVATE_CHAT, command, form.options(prompt)))
         expect(decisions(h)).toEqual([[command === '/approve' ? 'approve' : 'deny', 'req-private']])
       })
     }

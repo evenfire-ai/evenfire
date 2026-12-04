@@ -61,6 +61,9 @@ const AMBIGUOUS_NOTICE_TELEGRAM =
   'or reply to that message with the command.'
 const AMBIGUOUS_NOTICE =
   'More than one approval is waiting here. Use the buttons on the approval message you mean.'
+const NOT_WAITING_PROMPT_NOTICE_TELEGRAM =
+  'The message you replied to has no approval waiting. Use the buttons on a current ' +
+  'approval message, or reply to that message with the command.'
 function refusal(kind: Decision, requestId: string): string {
   const verb = kind === 'approve' ? 'approval' : 'denial'
   return `Failed to send ${verb}: No pending approval for request ${requestId}`
@@ -679,15 +682,16 @@ function modelClear(model: Model, scope: string, taskId: string): void {
   model.entries = model.entries.filter(e => !(e.scope === scope && e.taskId === taskId))
 }
 /**
- * What a typed command decides: an entry, nothing (the miss reply), or
- * nothing with the ambiguity notice.
+ * What a typed command decides: an entry, nothing (the miss reply), nothing
+ * with the ambiguity notice, or nothing with the notice for a Telegram reply
+ * to a message of the bot that is not a waiting prompt.
  */
-type TypedTarget = Entry | undefined | 'ambiguous'
+type TypedTarget = Entry | undefined | 'ambiguous' | 'notWaitingPrompt'
 /**
  * A typed command that is not a reply to a live prompt decides the slot's
  * entry when the slot holds exactly one, and nothing when it holds several.
  */
-function countRuleTarget(model: Model, slot: string): TypedTarget {
+function countRuleTarget(model: Model, slot: string): Exclude<TypedTarget, 'notWaitingPrompt'> {
   const inSlot = model.entries.filter(e => e.slot === slot)
   if (inSlot.length > 1) return 'ambiguous'
   return inSlot[0]
@@ -895,6 +899,16 @@ async function runDecision(
     ])
     expectIO(model, 1, 0)
     bump(model, 'ambiguousNotices')
+    return
+  }
+  if (expected === 'notWaitingPrompt') {
+    // R1: a Telegram reply to a message of this bot that is not the prompt of
+    // a waiting entry decides nothing while an entry of the bot scope waits.
+    if (!typed || !isTelegram(kind)) throw new Error('only a typed Telegram reply gets it')
+    expect(decided).toEqual([])
+    expect(replies.map(r => r.content)).toEqual([NOT_WAITING_PROMPT_NOTICE_TELEGRAM])
+    expectIO(model, 1, 0)
+    bump(model, 'notWaitingPromptNotices')
     return
   }
   if (!expected) {
@@ -1256,7 +1270,13 @@ class TypeTaughtCommand implements Cmd {
             model.tasks.some(t => t.id === e.taskId && t.copies.includes(replied))
         )
       : undefined
-    const expected = live ?? countRuleTarget(model, slotOf(scope, where.slotThread))
+    // A reply to a message of this bot that is not a live prompt decides
+    // nothing while an entry of this bot scope waits (R1).
+    const expected: TypedTarget =
+      live ??
+      (replied && model.entries.some(e => e.scope === scope)
+        ? 'notWaitingPrompt'
+        : countRuleTarget(model, slotOf(scope, where.slotThread)))
     const payload = typedCommand(
       this.kind,
       bot,
@@ -1967,6 +1987,7 @@ const COVERAGE_WITNESSES = [
   'decisionRpcs',
   'missReplies',
   'ambiguousNotices',
+  'notWaitingPromptNotices',
   'replyToPromptDecisions',
   'refusals',
   'buttonDecisions',

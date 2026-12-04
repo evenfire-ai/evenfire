@@ -99,13 +99,19 @@ commands, and a bare command decides.
 
 When several approval messages wait for you in one chat (in a forum, in one
 topic), send the command as a reply to the approval message you mean: it
-decides that approval. A command sent as a new message, or as a reply to any
-other message, decides nothing and gets the notice "More than one approval is
-waiting here. Use the buttons on the approval message you mean, or reply to
-that message with the command."; every approval keeps waiting, and the buttons
-on each approval message decide that approval. When only one approval waits for
-you, a command decides it however you send it, also as a reply to an approval
-message that was already decided. The confirmation of a typed command names the
+decides that approval. A command sent as a new message, or as a reply to a
+message the bot did not send, decides nothing and gets the notice "More than one
+approval is waiting here. Use the buttons on the approval message you mean, or
+reply to that message with the command."; every approval keeps waiting, and the
+buttons on each approval message decide that approval. When only one approval
+waits for you, a command sent as a new message, or as a reply to a message the
+bot did not send, decides it. A command sent as a reply to any other message of
+the bot, for example an approval message that was already decided, decides
+nothing while an approval waits for you, and gets the notice "The message you
+replied to has no approval waiting. Use the buttons on a current approval
+message, or reply to that message with the command."; every approval keeps
+waiting. In a forum topic, a message that replies to nothing counts as a new
+message. The confirmation of a typed command names the
 tool, for example "Approved `Shell`. Processing...", when the tool's display
 name came with the approval request; otherwise it reads "Approved.
 Processing...".

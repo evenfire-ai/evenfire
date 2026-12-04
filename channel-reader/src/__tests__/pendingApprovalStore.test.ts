@@ -27,6 +27,9 @@ const AMBIGUOUS_REPLY_TELEGRAM =
   'or reply to that message with the command.'
 const AMBIGUOUS_REPLY =
   'More than one approval is waiting here. Use the buttons on the approval message you mean.'
+const NOT_WAITING_PROMPT_REPLY_TELEGRAM =
+  'The message you replied to has no approval waiting. Use the buttons on a current ' +
+  'approval message, or reply to that message with the command.'
 const SERVER_TEXT = 'The agent wants to run a tool.'
 
 // ── Bot API updates ──────────────────────────────────────────────────────────
@@ -181,7 +184,15 @@ function providerTarget(bot: TelegramBot) {
  * thread id and topic flag included.
  */
 function buildThrough(bot: TelegramBot, message: TelegramUpdateMessage): Message | null {
-  return buildTelegramOperationalMessage({
+  return buildTelegramOperationalMessage(producerParams(bot, message))
+}
+
+/** The producer parameters the Telegram text handler passes for `message` received by `bot`. */
+function producerParams(
+  bot: TelegramBot,
+  message: TelegramUpdateMessage
+): Parameters<typeof buildTelegramOperationalMessage>[0] {
+  return {
     text: message.text,
     chatId: String(message.chat.id),
     chatType: message.chat.type,
@@ -200,7 +211,7 @@ function buildThrough(bot: TelegramBot, message: TelegramUpdateMessage): Message
     botId: bot.botId,
     botUsernameLower: bot.username,
     providerTarget: providerTarget(bot),
-  })
+  }
 }
 
 let nextCallbackId = 9000
@@ -1625,7 +1636,7 @@ describe('S19: a typed command in a group slot that holds the prompts of two ses
   it.each([
     ['a new message', () => update(SUPERGROUP, '/approve@bot_a')],
     [
-      'a reply to a message that is not a prompt',
+      'a reply to a message the bot did not send',
       () => update(SUPERGROUP, '/approve@bot_a', { replyTo: SENDER }),
     ],
   ])(
@@ -1664,18 +1675,131 @@ describe('S19: a typed command in a group slot that holds the prompts of two ses
     expect(decisions(h)).toEqual([['approve', 'approval-1']])
   })
 
-  it('a reply to a prompt already decided follows the count rule: one entry left decides it', async () => {
+  it('a reply to a prompt already decided decides nothing while another entry waits, and says so', async () => {
     const h = harness()
-    const { prompt1 } = await twoStreamedPrompts(h)
+    const { prompt1, prompt2 } = await twoStreamedPrompts(h)
     await telegramText(h, BOT_A, replyTo(prompt1, REPLY_THREAD_ID))
     expect(decisions(h)).toEqual([['approve', 'approval-1']])
     expect(storedEntries(h)).toBe(1)
 
-    await telegramText(h, BOT_A, replyTo(prompt1, REPLY_THREAD_ID))
+    const again = await telegramText(h, BOT_A, replyTo(prompt1, REPLY_THREAD_ID))
+    expect(again.map(reply => reply.content)).toEqual([NOT_WAITING_PROMPT_REPLY_TELEGRAM])
+    expect(decisions(h)).toEqual([['approve', 'approval-1']])
+    expect(storedEntries(h)).toBe(1)
+
+    // Liveness witness: the entry that stayed is decided by a reply to its own prompt.
+    await telegramText(h, BOT_A, replyTo(prompt2, OTHER_REPLY_THREAD_ID, '/deny@bot_a'))
     expect(decisions(h)).toEqual([
       ['approve', 'approval-1'],
-      ['approve', 'approval-2'],
+      ['deny', 'approval-2'],
     ])
+    expect(storedEntries(h)).toBe(0)
+
+    // With nothing waiting, the same reply gets the miss reply.
+    const none = await telegramText(h, BOT_A, replyTo(prompt1, REPLY_THREAD_ID))
+    expect(none.map(reply => reply.content)).toEqual([NO_PENDING_REPLY])
+  })
+
+  it('with one entry, a reply to a message of a user follows the count rule and decides it', async () => {
+    const h = harness()
+    tasks.set('task-1', {
+      requestId: 'approval-1',
+      userId: String(SENDER.id),
+      serverText: SERVER_TEXT,
+    })
+    await triggerTelegramThroughStream(h, BOT_A, update(SUPERGROUP, 'run the tool'), 'task-1')
+
+    const typed = await telegramText(
+      h,
+      BOT_A,
+      update(SUPERGROUP, '/approve@bot_a', { replyTo: SENDER })
+    )
+    expect(typed.map(reply => reply.content)).toEqual(['Approved `Shell`. Processing...'])
+    expect(decisions(h)).toEqual([['approve', 'approval-1']])
+  })
+
+  it('with one entry, a command whose reply is the forum topic root follows the count rule and decides it', async () => {
+    const h = harness()
+    tasks.set('task-1', {
+      requestId: 'approval-1',
+      userId: String(SENDER.id),
+      serverText: SERVER_TEXT,
+    })
+    await triggerTelegramThroughStream(
+      h,
+      BOT_A,
+      update(FORUM, 'run the tool', { topic: TOPIC_T }),
+      'task-1'
+    )
+
+    // A message in a topic that replies to nothing carries the topic root,
+    // here one the bot sent, as its reply.
+    const typed = await telegramText(
+      h,
+      BOT_A,
+      update(FORUM, '/approve@bot_a', {
+        topic: TOPIC_T,
+        replyTo: botUser(BOT_A),
+        replyToMessageId: String(TOPIC_T),
+      })
+    )
+    expect(typed.map(reply => reply.content)).toEqual(['Approved `Shell`. Processing...'])
+    expect(decisions(h)).toEqual([['approve', 'approval-1']])
+  })
+
+  it.each([
+    {
+      name: 'from this bot, by id',
+      botId: BOT_A.botId,
+      from: botUser(BOT_A),
+      topic: false,
+      want: true,
+    },
+    {
+      name: 'from this bot, by username when the id is not known',
+      botId: null,
+      from: botUser(BOT_A),
+      topic: false,
+      want: true,
+    },
+    {
+      name: 'from another bot',
+      botId: BOT_A.botId,
+      from: botUser(BOT_B),
+      topic: false,
+      want: false,
+    },
+    {
+      name: 'from another bot, by username',
+      botId: null,
+      from: botUser(BOT_B),
+      topic: false,
+      want: false,
+    },
+    { name: 'from a user', botId: BOT_A.botId, from: SENDER, topic: false, want: false },
+    {
+      name: 'the forum topic root from this bot',
+      botId: BOT_A.botId,
+      from: botUser(BOT_A),
+      topic: true,
+      want: false,
+    },
+  ])('the producer marks a reply $name: $want', ({ botId, from, topic, want }) => {
+    const message = topic
+      ? update(FORUM, '/approve@bot_a', {
+          topic: TOPIC_T,
+          replyTo: from,
+          replyToMessageId: String(TOPIC_T),
+        })
+      : update(SUPERGROUP, '/approve@bot_a', { replyTo: from })
+    const msg = buildTelegramOperationalMessage({
+      ...producerParams(BOT_A, message),
+      botId,
+    })
+    if (!msg) throw new Error('the producer dropped the command')
+    // Liveness witness: the producer read the reply.
+    expect(msg.telegramReplyToMessageId).toBe(String(message.reply_to_message?.message_id))
+    expect(msg.telegramReplyToOwnBot === true).toBe(want)
   })
 })
 
