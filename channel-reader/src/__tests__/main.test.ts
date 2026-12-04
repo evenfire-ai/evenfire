@@ -914,7 +914,13 @@ describe('ChannelReader Teams final delivery', () => {
         'Final answer',
         { runId: 'teams-task-1' }
       )
-      expect(sendMessage).toHaveBeenLastCalledWith('conversation-1', 'Final answer', 'activity-1')
+      expect(sendMessage).toHaveBeenLastCalledWith(
+        'conversation-1',
+        'Final answer',
+        'activity-1',
+        undefined,
+        { runId: 'teams-task-1' }
+      )
       expect(closeStream).toHaveBeenCalledOnce()
     } finally {
       consoleError.mockRestore()

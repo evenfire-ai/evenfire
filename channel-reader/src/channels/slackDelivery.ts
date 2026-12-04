@@ -8,13 +8,14 @@ export interface SlackAnswerDelivery {
   onApiError: (err: unknown, op: 'chat.update' | 'chat.postMessage' | 'files.upload') => void
 }
 
-export type SlackAnswerResult = 'delivered' | 'error'
+export type SlackAnswerResult = 'delivered' | 'error' | 'unposted'
 
 /**
  * Edit the acknowledgement with the first chunk and send the rest as
- * follow-up messages or snippet files. Any Slack API failure ends in an
- * error edit (or a posted error when the acknowledgement can no longer be
- * edited) so the "Processing" message cannot stay up.
+ * follow-up messages or snippet files. A Slack API failure ends in an error
+ * edit, or a posted error when the acknowledgement can no longer be edited,
+ * and the result is `'error'`. When no Slack call succeeded the result is
+ * `'unposted'`: the "Processing" message stays and the caller retries.
  */
 export async function deliverSlackAnswer(
   delivery: SlackAnswerDelivery,
@@ -48,10 +49,12 @@ export async function deliverSlackAnswer(
       ].filter((part): part is SlackFollowUp => part !== null)
 
   let followUpsDelivered = true
+  let followUpsWritten = 0
   for (const part of pending) {
     try {
       if (part.kind === 'message') await delivery.post(part.text)
       else await delivery.uploadSnippet(part.filename, part.text)
+      followUpsWritten += 1
     } catch (err) {
       noteFailure(err)
       delivery.onApiError(err, part.kind === 'message' ? 'chat.postMessage' : 'files.upload')
@@ -91,6 +94,7 @@ export async function deliverSlackAnswer(
       await delivery.post(errorText)
     } catch (postErr) {
       delivery.onApiError(postErr, 'chat.postMessage')
+      if (followUpsWritten === 0) return 'unposted'
     }
   }
   return 'error'
