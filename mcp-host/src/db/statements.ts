@@ -107,8 +107,6 @@ export function prepareStatements(db: Database): PreparedStatements {
     updateSessionState: db.prepare(`
       UPDATE sessions
          SET state = @state,
-             ended_at = COALESCE(@ended_at, ended_at),
-             end_reason = COALESCE(@end_reason, end_reason),
              active_task_id = COALESCE(@active_task_id, active_task_id),
              active_trace_context = CASE
                WHEN @clear_active_trace_context = 1 THEN NULL

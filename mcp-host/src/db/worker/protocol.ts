@@ -268,8 +268,6 @@ export type WorkerOp =
       kind: 'update_session_state'
       sessionId: string
       state: string
-      endedAt?: number | null
-      endReason?: string | null
       /**
        * D.1 — undefined = keep current active_task_id (COALESCE),
        * a string = set it, null = clear it (dedicated statement).

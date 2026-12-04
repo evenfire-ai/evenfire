@@ -484,7 +484,7 @@ describe('Channel attachment & identity isolation (S68, S72, S77, S78, S82, S88)
 
     try {
       const cm = pod1.agent.getConversationManager()
-      // 1) Desktop rpc chat: complete Turn 1, suspend Turn 2, cancel Turn 2 (stamps ended_at while state='idle')
+      // 1) Desktop rpc chat: complete Turn 1, suspend Turn 2, cancel Turn 2 (state returns to 'idle', no end stamp, #1700)
       const deskConv = await cm.getOrCreate(desktopKey, {
         userId: 'desktop-user-77',
         channelType: 'rpc',

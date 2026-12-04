@@ -742,8 +742,9 @@ describe('X2 & X3 — ChannelAttachmentStore, SQLite migration 020, and worker o
     expect(ftsUserA).toHaveLength(1)
     expect(ftsUserA[0]!.session_id).toBe(sessionA.id)
 
-    // S77: Desktop rpc chat that cancelled during approval has ended_at set while state='idle'
-    // and MUST remain visible to selectSessionBySessionKey and selectSessionSummariesByPrefix.
+    // S77: a Desktop rpc chat row as an older version wrote it before #1700: cancelled during
+    // approval, so ended_at and end_reason are set while state='idle'. It
+    // MUST remain visible to selectSessionBySessionKey and selectSessionSummariesByPrefix.
     const desktopKey = 'desktop-user-1:rpc:agent-a:chat-99'
     const desktopSession = makeSessionRow({
       id: 'sess-desktop-1',

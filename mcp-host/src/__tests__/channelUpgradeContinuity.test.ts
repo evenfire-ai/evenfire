@@ -265,7 +265,11 @@ describe('Channel conversation continuity across migration 020 and relink (S100,
     const applied = storeHandle.worker.db
       .prepare('SELECT name FROM migrations_meta ORDER BY rowid')
       .all() as Array<{ name: string }>
-    expect(applied.map(r => r.name)).toEqual([...PRE020_MIGRATIONS, '020-conversation-attachments'])
+    expect(applied.map(r => r.name)).toEqual([
+      ...PRE020_MIGRATIONS,
+      '020-conversation-attachments',
+      '021-clear-cancelled-end-stamps',
+    ])
 
     const queue = new MessageQueue()
     const lifecycle = new TaskLifecycle()
