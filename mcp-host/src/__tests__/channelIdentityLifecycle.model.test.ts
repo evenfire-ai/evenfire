@@ -528,19 +528,18 @@ class DecideCmd implements fc.AsyncCommand<Model, Real> {
         : real.rt.agent.handleDenial(sender, pending.requestId, 'telegram', chat)
     )
     await settle(real)
-    const live = m.live[this.idx]
-    // S-1 / S-2: a resumed turn follows a resolution to the bound id.
-    checkGatedCalls(real.log.slice(start), this.idx, LINKED[pending.bound])
-    if (live === 'transient') {
-      expect(res).toMatchObject({ success: false, status: 503 })
-    } else if (live === 'revoked' || live !== pending.bound) {
-      expect(res).toMatchObject({ success: false, status: 403, cancelled: true })
-      endModelSession(m, key)
-    } else {
-      expect(res).toMatchObject({ success: true })
-      s.pending = null
-      await observeTurn(m, real, key)
-    }
+    // As on dev, a decision runs no live identity check: it succeeds whatever
+    // the live id is, and a changed identity is retired by `Reconcile` instead.
+    expect(res).toMatchObject({ success: true })
+    // S-1 / S-2: the resumed turn follows the resolution that admitted it (no
+    // other turn of this sender runs while its approval waits).
+    const admittedResolve = real.log
+      .slice(0, start)
+      .filter(e => e.t === 'resolve' && e.sender === this.idx)
+      .slice(-1)
+    checkGatedCalls([...admittedResolve, ...real.log.slice(start)], this.idx, LINKED[pending.bound])
+    s.pending = null
+    await observeTurn(m, real, key)
     return checkInvariants(m, real)
   }
   toString(): string {

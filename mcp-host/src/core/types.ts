@@ -228,9 +228,9 @@ export type ResumeSourceMessage = Pick<
   /** Only the team scope survives; the channel's raw payload is not persisted. */
   metadata?: { teamId: string }
   attachments?: ResumeFileAttachment[]
-  /** Issue #1640 (X11) — originating verified linked user ID for warm/cold approval verification. */
+  /** Issue #1640 (X11) — originating verified linked user ID; a cold boot restores it as `admittedLinkedUserId` for the channel reconcile's identity scope. */
   linkedUserId?: string
-  /** Issue #1640 (X11) — minimal allowlisted provider identity for live re-verification on resume. */
+  /** Issue #1640 (X11) — minimal allowlisted provider identity; the channel reconcile's identity scope reads it on a rehydrated approval. */
   providerIdentity?: HostIncomingMessage['providerIdentity']
 }
 
@@ -845,7 +845,6 @@ export type AgentEventType =
   | 'tool:approval_needed'
   | 'tool:approval_granted'
   | 'tool:approval_denied'
-  | 'tool:approval_revoked'
   | 'loop:iteration'
   | 'loop:completed'
   | 'llm:completed'

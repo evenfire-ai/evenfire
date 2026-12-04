@@ -712,19 +712,16 @@ class ResolvePendingApprovalCmd implements fc.AsyncCommand<ReferenceModel, RealS
         ? await r.agent.handleApproval(PROVIDER_USER, pa.requestId, false, 'slack', CHANNEL_C1)
         : await r.agent.handleDenial(PROVIDER_USER, pa.requestId, 'slack', CHANNEL_C1)
 
-    const identityMatches = m.liveLinkedUserId !== null && m.liveLinkedUserId === pa.linkedUserId
-    if (!identityMatches) {
-      // SF3 / R47 / R48 / R64: fails closed 403 { cancelled: true }!
-      expect(res).toMatchObject({ success: false, status: 403, cancelled: true })
-    } else {
-      expect(res.success).toBe(true)
-      if (this.action === 'approve') {
-        await vi.waitFor(() => {
-          expect(r.agent.getPendingApprovals()).toHaveLength(0)
-          const conv = r.agent.getConversationManager().getSessionByKey(SESSION_KEY_C1)
-          expect(conv?.state).toBe(ConversationState.Idle)
-        })
-      }
+    // As on dev, a decision runs no live identity check: it succeeds whatever
+    // the live identity is. A changed identity is retired by the channel
+    // reconcile, not at decide time.
+    expect(res.success).toBe(true)
+    if (this.action === 'approve') {
+      await vi.waitFor(() => {
+        expect(r.agent.getPendingApprovals()).toHaveLength(0)
+        const conv = r.agent.getConversationManager().getSessionByKey(SESSION_KEY_C1)
+        expect(conv?.state).toBe(ConversationState.Idle)
+      })
     }
     m.pendingApproval = null
     await assertInvariants(m, r)

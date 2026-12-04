@@ -314,7 +314,11 @@ export class IncomingMessageHandler {
       this.deps.agent.on('tool:approval_needed', onApproval)
 
       // Listener that clears the stored waiting_approval entry once the
-      // approval is granted, denied, or revoked (`X11`, `R63`).
+      // approval is granted or denied. Without this, GET /tasks/:id/result
+      // keeps returning the obsolete notification (with the now-consumed
+      // requestId) until either a *new* approval fires (overwriting the entry)
+      // or the task fully completes — which makes channel-reader's poll loop
+      // believe the same approval is still needed and re-prompt the user.
       const onApprovalConsumed = (event: { data: unknown }) => {
         const data = event.data as Record<string, unknown>
         if (data.taskId !== this.task.id) return
@@ -326,7 +330,6 @@ export class IncomingMessageHandler {
       }
       this.deps.agent.on('tool:approval_granted', onApprovalConsumed)
       this.deps.agent.on('tool:approval_denied', onApprovalConsumed)
-      this.deps.agent.on('tool:approval_revoked', onApprovalConsumed)
 
       // Clean up listeners when task completes, fails, or is cancelled
       const cleanup = (event: { task?: { id: string; error?: TaskError } }) => {
@@ -334,7 +337,6 @@ export class IncomingMessageHandler {
         this.deps.agent?.removeListener('tool:approval_needed', onApproval)
         this.deps.agent?.removeListener('tool:approval_granted', onApprovalConsumed)
         this.deps.agent?.removeListener('tool:approval_denied', onApprovalConsumed)
-        this.deps.agent?.removeListener('tool:approval_revoked', onApprovalConsumed)
         this.deps.messageQueue.off('task:completed', cleanup)
         this.deps.messageQueue.off('task:failed', onFinalFailure)
         this.deps.messageQueue.off('task:cancelled', onCancelled)
@@ -608,7 +610,6 @@ export class IncomingMessageHandler {
     if (this.deps.agent) {
       this.deps.agent.on('tool:approval_granted', this.onApprovalConsumed)
       this.deps.agent.on('tool:approval_denied', this.onApprovalConsumed)
-      this.deps.agent.on('tool:approval_revoked', this.onApprovalConsumed)
     }
 
     // Completion listener
@@ -688,7 +689,6 @@ export class IncomingMessageHandler {
     if (this.onApprovalConsumed) {
       this.deps.agent?.removeListener('tool:approval_granted', this.onApprovalConsumed)
       this.deps.agent?.removeListener('tool:approval_denied', this.onApprovalConsumed)
-      this.deps.agent?.removeListener('tool:approval_revoked', this.onApprovalConsumed)
       this.onApprovalConsumed = null
     }
     if (this.onComplete) {

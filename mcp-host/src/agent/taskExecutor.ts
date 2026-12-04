@@ -601,22 +601,6 @@ export class TaskExecutor {
     }
   }
 
-  /**
-   * Issue #1640 (X11, R47/R48) — clear cached caller context & tool registry
-   * on warm/cold approval resume and record the freshly verified
-   * `liveLinkedUserId`. Workspace and GFS caller root stay keyed by sender.
-   */
-  resetCachedIdentityForResume(liveContext: WorkflowCallerContext): void {
-    this.toolRegistryPromise = null
-    this.workflowCallerContextOverride = liveContext
-    this.workflowAccessDeniedResponse = null
-    this.workflowAccessDeniedReason = null
-    const liveLinkedUserId = liveContext.targetUserId?.trim()
-    if (liveLinkedUserId) {
-      this.resolvedLinkedUserId = liveLinkedUserId
-    }
-  }
-
   /** The AbortSignal for this executor's loop. Used by Task 3 tests. */
   get signal(): AbortSignal {
     return this.abortController.signal

@@ -17,8 +17,8 @@ import { allowlistProviderIdentity, isExternalChannelType } from '../workflow/ch
  * - `imageModel`: the visual model the turn was pinned to.
  * - `authorityV2`: the non-bearer binding needed to revalidate a resumed v2 action.
  * - `linkedUserId`, allowlisted `providerIdentity`, `channelAttachmentIds`:
- *   live identity re-verification on warm/cold approval resume and retained
- *   channel attachment lookup (`X11`).
+ *   the identity scope a channel reconcile matches on a rehydrated approval,
+ *   and retained channel attachment lookup (`X11`).
  * - file attachments (metadata) and `fileReferenceResolutions`: the version pins
  *   and attachment lines. Image attachments are dropped (their content lives in
  *   the frozen snapshot) and inline bytes (dataBase64) never persist.

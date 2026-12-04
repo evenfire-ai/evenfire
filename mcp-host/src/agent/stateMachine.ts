@@ -75,12 +75,10 @@ import { GovernedRunReporter, UsageReporter } from '../usage/usageReporter.js'
 import {
   type ChannelReconcileFilter,
   allowlistProviderIdentity,
-  classifyAuthorizationFailureDetailed,
   isExternalChannelType,
   matchesChannelReconcileTarget,
   workspaceOrTargetKeyForIdentity,
 } from '../workflow/channelIdentity'
-import { resolveProviderWorkflowCallerContext } from '../workflow/providerWorkflowCallerContextClient'
 import { resolveCallerRootBinding } from '../workspace/callerRootBinding'
 import type { ScopedWorkspaceProvider } from '../workspace/scopedWorkspace'
 import { APPROVAL_NOTIFICATION_PARAMETER_LIMIT } from './approvalNotificationLimit'
@@ -193,15 +191,6 @@ type ApprovalDecisionBinding = {
   providerIdentity?: ProviderIdentity
 }
 
-export interface ApprovalDecisionResult {
-  success: boolean
-  error?: string
-  status?: number
-  cancelled?: boolean
-  retryable?: boolean
-  code?: 'denial_not_saved'
-}
-
 /** Server-validated (provider, model) pair that a visual send is pinned to. */
 interface VisualSelectionSnapshot {
   provider: string
@@ -303,8 +292,7 @@ export class AgentStateMachine extends EventEmitter {
   private gfsWorkspaceProvider: ScopedWorkspaceProvider | undefined
   private gfsDownloadStore: GfsDownloadStore | undefined
   // Issue #1640 (X3/X10/X11) — Host-owned channel attachment store, live
-  // caller-context resolver, pending-task result cache for identity purge, and
-  // per-requestId approval decision serialization guard.
+  // caller-context resolver, and pending-task result cache for identity purge.
   private channelAttachmentStore: ChannelAttachmentStore | undefined
   private pendingTaskResults: ResultStore<PendingTaskEntry> | undefined
   private resolveChannelCallerContext:
@@ -313,7 +301,6 @@ export class AgentStateMachine extends EventEmitter {
         traceContext?: Task['traceContext']
       ) => Promise<WorkflowCallerContext | null>)
     | undefined
-  private inFlightApprovalDecisions = new Set<string>()
 
   // T1.5 — Tool-result spillover store. Undefined when the feature flag is
   // off; populated from main.ts and propagated into each TaskExecutor.
@@ -1342,158 +1329,22 @@ export class AgentStateMachine extends EventEmitter {
   }
 
   /**
-   * Issue #1640 (X11, R39/R47/R48/R54/R63/R64): live-verify external channel
-   * approval identity against the originating `linkedUserId` before consuming
-   * or resuming a suspended approval.
-   */
-  private async verifyExternalApprovalIdentity(
-    entry: {
-      taskId: string
-      binding: ApprovalDecisionBinding
-    },
-    executor: TaskExecutor
-  ): Promise<
-    | { outcome: 'skip' }
-    | { outcome: 'matched'; liveContext: WorkflowCallerContext }
-    | { outcome: 'transient_error' }
-    | {
-        outcome: 'revoked' | 'mismatch'
-        error: 'approval_identity_revoked' | 'approval_identity_mismatch'
-        endReason: 'identity_revoked' | 'identity_changed'
-      }
-  > {
-    if (!isExternalChannelType(entry.binding.channelType)) {
-      return { outcome: 'skip' }
-    }
-    const expectedLinkedUserId =
-      entry.binding.linkedUserId ??
-      executor.linkedUserId ??
-      executor.sourceTask.admittedLinkedUserId ??
-      executor.sourceTask.sourceMessage?.admittedLinkedUserId
-    const providerIdentity =
-      entry.binding.providerIdentity ??
-      allowlistProviderIdentity(executor.sourceTask.sourceMessage?.providerIdentity)
-
-    // Legacy unit tests without providerIdentity or linkedUserId keep their
-    // existing non-identity-bound approval path. Whenever either field exists
-    // (all real external channel traffic and rehydrated migration-020 rows),
-    // both are required and live verification is mandatory.
-    if (!expectedLinkedUserId && !providerIdentity) {
-      return { outcome: 'skip' }
-    }
-    if (!expectedLinkedUserId || !providerIdentity) {
-      return {
-        outcome: 'revoked',
-        error: 'approval_identity_revoked',
-        endReason: 'identity_revoked',
-      }
-    }
-
-    const src = executor.sourceTask.sourceMessage
-    const verifyMessage: IncomingMessage = {
-      content: '',
-      channelType: providerIdentity.medium,
-      channelId: src?.channelId ?? providerIdentity.providerChannelId,
-      sender: src?.sender ?? providerIdentity.providerUserId,
-      timestamp: new Date().toISOString(),
-      messageId: src?.messageId ?? `approval-verify-${entry.taskId}`,
-      hostRef: src?.hostRef ?? providerIdentity.providerTarget?.hostRef ?? '',
-      ...(src?.threadId !== undefined ? { threadId: src.threadId } : {}),
-      providerIdentity,
-    }
-    const resolver =
-      this.resolveChannelCallerContext ??
-      ((message: IncomingMessage, traceContext?: Task['traceContext']) =>
-        resolveProviderWorkflowCallerContext(message, key => process.env[key], traceContext))
-
-    try {
-      const liveContext = await resolver(verifyMessage, executor.sourceTask.traceContext)
-      const liveLinkedUserId = liveContext?.targetUserId?.trim() ?? ''
-      if (!liveLinkedUserId) {
-        return {
-          outcome: 'revoked',
-          error: 'approval_identity_revoked',
-          endReason: 'identity_revoked',
-        }
-      }
-      if (liveLinkedUserId !== expectedLinkedUserId) {
-        return {
-          outcome: 'mismatch',
-          error: 'approval_identity_mismatch',
-          endReason: 'identity_changed',
-        }
-      }
-      return { outcome: 'matched', liveContext: liveContext! }
-    } catch (err) {
-      const kind = classifyAuthorizationFailureDetailed(err)
-      if (kind === 'account_unresolved' || kind === 'channel_access_denied') {
-        return {
-          outcome: 'revoked',
-          error: 'approval_identity_revoked',
-          endReason: 'identity_revoked',
-        }
-      }
-      logger.warn(
-        {
-          taskId: entry.taskId,
-          channelType: entry.binding.channelType,
-          err,
-        },
-        'Transient error verifying external-channel approval identity'
-      )
-      return { outcome: 'transient_error' }
-    }
-  }
-
-  /**
-   * Issue #1640 (X11, R48/R54/R63/R75/R85): atomically retire an obsolete
-   * external-channel pending approval without disclosing approval metadata or
-   * emitting approved/denied trace events. Caller MUST have already cleared
-   * `entry.timerId` and deleted `requestId` from `this.approvalMap`.
-   */
-  private async cancelObsoleteApproval(
-    requestId: string,
-    entry: {
-      taskId: string
-      binding: ApprovalDecisionBinding
-    },
-    executor: TaskExecutor,
-    endReason: 'identity_revoked' | 'identity_changed'
-  ): Promise<void> {
-    this.activeExecutors.delete(entry.taskId)
-    const sessionKey =
-      entry.binding.sessionKey ?? resolveCanonicalSessionKey(executor.sourceTask.sourceMessage)
-    await this.conversationManager.getStore().endObsoleteApprovalSession({
-      sessionKey,
-      requestId,
-      endReason,
-    })
-    this.promptCache?.drop(sessionKey)
-    this.pendingTaskResults?.delete(entry.taskId)
-    this.emitEvent('tool:approval_revoked', {
-      taskId: entry.taskId,
-      requestId,
-    })
-    this.lifecycle.transition(entry.taskId, 'cancelled', endReason)
-    this.lifecycle.purgeRecord(entry.taskId)
-    this.queue.purgeTask(entry.taskId)
-    executor.abortForIdentity(endReason)
-    this.releaseSessionForTask(executor.sourceTask, executor.sessionKey)
-  }
-
-  /**
    * Issue #1640 (X11, R74/R80/R82/R85/R88): scoped reconciliation when a
    * provider identity is unlinked (404 -> workspace/target-wide), loses access
    * to one channel (403 -> channel-scoped), or relinks to a new linkedUserId.
    *
-   * Strict non-dispatching order:
+   * Strict non-dispatching order (the steps keep their earlier numbers; the
+   * per-target step is step 4):
    * 1. Purge matching queued tasks in SessionProcessor and non-active TaskLifecycle
    *    records BEFORE unwinding active work (so releasing an active session
    *    cannot dispatch a stale User A queued task).
    * 2. Purge matching entries in `pendingTaskResults` (all statuses).
-   * 3. Cancel matching `approvalMap` entries via CAS + `cancelObsoleteApproval`.
-   * 4. Abort matching in-flight `processing` executors, await bounded unwind,
-   *    and commit `endObsoleteApprovalSession` AFTER unwind settles.
+   * 4. Synchronously select the matching `processing` executors and the matching
+   *    `waiting_approval` executors that still hold an `approvalMap` entry; mark
+   *    each cancelled and aborted, and retire each waiting target's approval
+   *    entries. Then, per target, await a bounded unwind (processing targets
+   *    only) and commit `endObsoleteApprovalSession` BEFORE releasing the
+   *    session key.
    */
   async reconcileChannelIdentity(filter: ChannelReconcileFilter): Promise<void> {
     const endReason: 'identity_revoked' | 'identity_changed' =
@@ -1525,7 +1376,7 @@ export class AgentStateMachine extends EventEmitter {
     }
 
     // Purge matching pending/terminal lifecycle records (active processing /
-    // waiting_approval records are unwound in steps 3 and 4).
+    // waiting_approval records are unwound in step 4).
     const purgedLifecycle = this.lifecycle.purgeMatchingRecords(
       record =>
         record.status !== 'processing' &&
@@ -1567,81 +1418,69 @@ export class AgentStateMachine extends EventEmitter {
       }
     }
 
-    // Step 2b (R2A-01): synchronously mark every matching processing executor
-    // aborted BEFORE Step 3 suspends on async DB I/O so no concurrent task
-    // across another chat can finish `suspendForApproval` and enter
-    // `approvalMap` during the Step 3 -> Step 4 TOCTOU window. Retain their
-    // references so Step 4 still tears down their SQLite sessions and caches
-    // even if `run()`'s `finally` removes them from `activeExecutors` while
-    // Step 3 awaits.
-    const preAbortedExecutors = new Map<
+    // Step 4: select every target synchronously, with no await, so no decision,
+    // approval timeout or overlapping reconcile acts on a target between its
+    // selection and its retirement. A processing target stays in
+    // `activeExecutors` until its `run()` unwinds below. A waiting target is
+    // retired here: its approval timers and `approvalMap` entries are cleared
+    // and it leaves `activeExecutors`, so a decision on it misses the lookup and
+    // an overlapping reconcile does not select it again. A waiting executor
+    // whose entry a decision has already consumed (a denial in flight) is not a
+    // target: that decision owns it. The references are retained so the loop
+    // below still ends the SQLite session and drops the caches.
+    const targets = new Map<
       string,
-      { executor: TaskExecutor; sessionKey: string; obsoleteSessionId: string | undefined }
+      {
+        executor: TaskExecutor
+        sessionKey: string
+        obsoleteSessionId: string | undefined
+        suspended: boolean
+      }
     >()
-    for (const [taskId, executor] of this.activeExecutors.entries()) {
-      if (executor.executorState !== 'processing') continue
+    for (const [taskId, executor] of Array.from(this.activeExecutors.entries())) {
+      const state = executor.executorState
+      if (state !== 'processing' && state !== 'waiting_approval') continue
       if (!matchesChannelReconcileTarget(executor.identityScope, filter)) continue
-      const sessionKey =
-        executor.sessionKey ?? resolveCanonicalSessionKey(executor.sourceTask.sourceMessage)
-      const obsoleteSessionId =
-        executor.conversationId ?? this.conversationManager.getSessionByKey(sessionKey)?.id
-      preAbortedExecutors.set(taskId, { executor, sessionKey, obsoleteSessionId })
-      executor.abortForIdentity(endReason)
-      this.lifecycle.transition(taskId, 'cancelled', endReason)
-    }
-
-    // Step 3: Cancel matching waiting approvals via CAS.
-    for (const [requestId, entry] of Array.from(this.approvalMap.entries())) {
+      const suspended = state === 'waiting_approval'
       if (
-        !matchesChannelReconcileTarget(
-          {
-            medium: entry.binding.providerIdentity?.medium ?? entry.binding.channelType,
-            providerUserId: entry.binding.providerIdentity?.providerUserId ?? entry.binding.userId,
-            linkedUserId: entry.binding.linkedUserId,
-            workspaceOrTargetKey: entry.binding.workspaceOrTargetKey,
-            providerChannelId: entry.binding.providerChannelId ?? entry.binding.channelId,
-          },
-          filter
-        )
+        suspended &&
+        !Array.from(this.approvalMap.values()).some(entry => entry.taskId === taskId)
       ) {
         continue
       }
-      if (this.approvalMap.get(requestId) !== entry) continue
-      const executor = this.activeExecutors.get(entry.taskId)
-      if (!executor || executor.executorState !== 'waiting_approval') continue
-      if (entry.timerId) clearTimeout(entry.timerId)
-      this.approvalMap.delete(requestId)
-      await this.cancelObsoleteApproval(requestId, entry, executor, endReason)
-    }
-
-    // Step 4: Abort matching in-flight processing executors (including any
-    // pre-aborted in Step 2b whose `run()` unwound during Step 3), await
-    // unwind, commit `endObsoleteApprovalSession` for the aborted session
-    // BEFORE releasing `suspendedSessions`, and guard against ending a newer
-    // session.
-    const step4Targets = new Map(preAbortedExecutors)
-    for (const [taskId, executor] of Array.from(this.activeExecutors.entries())) {
-      if (step4Targets.has(taskId)) continue
-      if (executor.executorState !== 'processing') continue
-      if (!matchesChannelReconcileTarget(executor.identityScope, filter)) continue
       const sessionKey =
         executor.sessionKey ?? resolveCanonicalSessionKey(executor.sourceTask.sourceMessage)
       const obsoleteSessionId =
         executor.conversationId ?? this.conversationManager.getSessionByKey(sessionKey)?.id
-      step4Targets.set(taskId, { executor, sessionKey, obsoleteSessionId })
+      this.lifecycle.transition(taskId, 'cancelled', endReason)
+      if (suspended) {
+        for (const [reqId, approvalEntry] of Array.from(this.approvalMap.entries())) {
+          if (approvalEntry.taskId !== taskId) continue
+          if (approvalEntry.timerId) clearTimeout(approvalEntry.timerId)
+          this.approvalMap.delete(reqId)
+        }
+        this.activeExecutors.delete(taskId)
+      }
+      executor.abortForIdentity(endReason)
+      targets.set(taskId, { executor, sessionKey, obsoleteSessionId, suspended })
     }
-    for (const [taskId, target] of step4Targets.entries()) {
-      const { executor, sessionKey } = target
+
+    // Step 4, per target: await a bounded unwind of a processing target (a suspended
+    // target's `run()` has already returned), commit `endObsoleteApprovalSession`
+    // for the aborted session BEFORE releasing `suspendedSessions`, and never end
+    // a newer session under the same key.
+    for (const [taskId, target] of targets.entries()) {
+      const { executor, sessionKey, suspended } = target
       const obsoleteSessionId =
         target.obsoleteSessionId ??
         executor.conversationId ??
         this.conversationManager.getSessionByKey(sessionKey)?.id
-      executor.abortForIdentity(endReason)
-      this.lifecycle.transition(taskId, 'cancelled', endReason)
-      await Promise.race([
-        executor.waitForCompletion(),
-        new Promise<void>(resolve => setTimeout(resolve, 5_000)),
-      ])
+      if (!suspended) {
+        await Promise.race([
+          executor.waitForCompletion(),
+          new Promise<void>(resolve => setTimeout(resolve, 5_000)),
+        ])
+      }
       for (const [reqId, approvalEntry] of Array.from(this.approvalMap.entries())) {
         if (approvalEntry.taskId !== taskId) continue
         if (approvalEntry.timerId) clearTimeout(approvalEntry.timerId)
@@ -1682,10 +1521,7 @@ export class AgentStateMachine extends EventEmitter {
     channelType?: string,
     channelId?: string,
     shellAction?: ShellAction
-  ): Promise<ApprovalDecisionResult> {
-    if (this.inFlightApprovalDecisions.has(requestId)) {
-      return { success: false, status: 409, error: 'approval_decision_in_flight' }
-    }
+  ): Promise<{ success: boolean; error?: string }> {
     const entry = this.approvalMap.get(requestId)
     if (!entry) {
       return { success: false, error: `No pending approval for request ${requestId}` }
@@ -1710,54 +1546,9 @@ export class AgentStateMachine extends EventEmitter {
       return { success: false, error: bindingError }
     }
 
-    this.inFlightApprovalDecisions.add(requestId)
-    let verification: Awaited<ReturnType<AgentStateMachine['verifyExternalApprovalIdentity']>>
-    try {
-      verification = await this.verifyExternalApprovalIdentity(entry, executor)
-      if (verification.outcome === 'transient_error') {
-        return {
-          success: false,
-          status: 503,
-          retryable: true,
-          error: 'approval_identity_check_unavailable',
-        }
-      }
-
-      // Synchronous post-await CAS (`R75`): confirm the exact entry & executor
-      // are still waiting before taking ownership of the decision.
-      if (
-        this.approvalMap.get(requestId) !== entry ||
-        this.activeExecutors.get(entry.taskId) !== executor ||
-        executor.executorState !== 'waiting_approval'
-      ) {
-        return { success: false, status: 409, error: 'approval_no_longer_pending' }
-      }
-      if (entry.expiresAt !== undefined && entry.expiresAt <= Date.now()) {
-        this.handleApprovalTimeout(requestId)
-        return { success: false, error: 'Approval request has expired' }
-      }
-
-      // Clear timeout and consume approvalMap entry synchronously before any
-      // further awaits so concurrent approve/deny/timeout/reconcile races lose CAS.
-      if (entry.timerId) clearTimeout(entry.timerId)
-      this.approvalMap.delete(requestId)
-
-      if (verification.outcome === 'revoked' || verification.outcome === 'mismatch') {
-        await this.cancelObsoleteApproval(requestId, entry, executor, verification.endReason)
-        return {
-          success: false,
-          status: 403,
-          cancelled: true,
-          error: verification.error,
-        }
-      }
-
-      if (verification.outcome === 'matched') {
-        executor.resetCachedIdentityForResume(verification.liveContext)
-      }
-    } finally {
-      this.inFlightApprovalDecisions.delete(requestId)
-    }
+    // Clear timeout
+    if (entry.timerId) clearTimeout(entry.timerId)
+    this.approvalMap.delete(requestId)
 
     // Emit approval granted event via emitEvent so it reaches BOTH the Node
     // EventEmitter (where messageHandler.onApprovalConsumed subscribes to
@@ -1789,8 +1580,9 @@ export class AgentStateMachine extends EventEmitter {
     })
 
     // Resume execution (fire and forget).
-    // Session release happens in onComplete/onFail callbacks and in the `.finally`
-    // safety net if resume unwinds after an identity abort (`R85`).
+    // Session release happens in onComplete/onFail callbacks. A user cancel or
+    // an identity abort unwinds the resume without calling either, so the
+    // `.finally` below releases the session then.
     // The effective mode is the live answer-time value, not the mode that
     // opened the card: a ceiling, switch or approver-policy change made while
     // the card waited applies. rpc is the desktop surface; every other channel
@@ -1835,10 +1627,7 @@ export class AgentStateMachine extends EventEmitter {
     requestId: string,
     channelType?: string,
     channelId?: string
-  ): Promise<ApprovalDecisionResult> {
-    if (this.inFlightApprovalDecisions.has(requestId)) {
-      return { success: false, status: 409, error: 'approval_decision_in_flight' }
-    }
+  ): Promise<{ success: boolean; error?: string; code?: 'denial_not_saved' }> {
     const entry = this.approvalMap.get(requestId)
     if (!entry) {
       return { success: false, error: `No pending approval for request ${requestId}` }
@@ -1863,51 +1652,9 @@ export class AgentStateMachine extends EventEmitter {
       return { success: false, error: bindingError }
     }
 
-    this.inFlightApprovalDecisions.add(requestId)
-    try {
-      const verification = await this.verifyExternalApprovalIdentity(entry, executor)
-      if (verification.outcome === 'transient_error') {
-        return {
-          success: false,
-          status: 503,
-          retryable: true,
-          error: 'approval_identity_check_unavailable',
-        }
-      }
-
-      // Synchronous post-await CAS (`R75`).
-      if (
-        this.approvalMap.get(requestId) !== entry ||
-        this.activeExecutors.get(entry.taskId) !== executor ||
-        executor.executorState !== 'waiting_approval'
-      ) {
-        return { success: false, status: 409, error: 'approval_no_longer_pending' }
-      }
-      if (entry.expiresAt !== undefined && entry.expiresAt <= Date.now()) {
-        this.handleApprovalTimeout(requestId)
-        return { success: false, error: 'Approval request has expired' }
-      }
-
-      // Clear timeout and consume entry synchronously before any further awaits.
-      if (entry.timerId) clearTimeout(entry.timerId)
-      this.approvalMap.delete(requestId)
-
-      if (verification.outcome === 'revoked' || verification.outcome === 'mismatch') {
-        await this.cancelObsoleteApproval(requestId, entry, executor, verification.endReason)
-        return {
-          success: false,
-          status: 403,
-          cancelled: true,
-          error: verification.error,
-        }
-      }
-
-      if (verification.outcome === 'matched') {
-        executor.resetCachedIdentityForResume(verification.liveContext)
-      }
-    } finally {
-      this.inFlightApprovalDecisions.delete(requestId)
-    }
+    // Clear timeout
+    if (entry.timerId) clearTimeout(entry.timerId)
+    this.approvalMap.delete(requestId)
 
     const pendingApproval = executor.pendingApproval
     const toolName = pendingApproval?.tool_name || 'unknown'
