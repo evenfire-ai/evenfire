@@ -6,20 +6,25 @@ interface CapturedStream {
   onActivity?: () => void
   onSuspended: import('../src/progressClient').ProgressStreamOptions['onSuspended']
   onTerminal: import('../src/progressClient').ProgressStreamOptions['onTerminal']
+  onError: import('../src/progressClient').ProgressStreamOptions['onError']
+  close: ReturnType<typeof vi.fn>
 }
 const streamCalls: CapturedStream[] = []
 const deliveredSteps: Array<{ displayName: string; state: 'success' }> = []
 
 vi.mock('../src/progressClient', () => ({
   createProgressStream: (options: import('../src/progressClient').ProgressStreamOptions) => {
+    const close = vi.fn()
     streamCalls.push({
       onProgress: options.onProgress,
       onActivity: options.onActivity,
       onSuspended: options.onSuspended,
       onTerminal: options.onTerminal,
+      onError: options.onError,
+      close,
     })
     return {
-      close: vi.fn(),
+      close,
       get steps() {
         return deliveredSteps
       },
@@ -27,11 +32,54 @@ vi.mock('../src/progressClient', () => ({
   },
 }))
 
+// A WebClient mock shaped like the one in test/channels/slack.test.ts, so a
+// real SlackAdapter can run with no network.
+const slackClients = vi.hoisted(
+  () =>
+    [] as Array<{
+      auth: { test: ReturnType<typeof vi.fn> }
+      chat: { postMessage: ReturnType<typeof vi.fn>; update: ReturnType<typeof vi.fn> }
+      files: { uploadV2: ReturnType<typeof vi.fn> }
+    }>
+)
+
+vi.mock('@slack/web-api', () => ({
+  WebClient: vi.fn().mockImplementation(function () {
+    let posted = 0
+    const client = {
+      auth: {
+        test: vi.fn().mockResolvedValue({
+          user: 'clerum_bot',
+          user_id: 'U_BOT888',
+          team_id: 'T123',
+          ok: true,
+        }),
+      },
+      chat: {
+        postMessage: vi.fn().mockImplementation(async () => {
+          posted += 1
+          return { ts: `1234567890.00000${posted}`, ok: true }
+        }),
+        update: vi.fn().mockResolvedValue({ ok: true }),
+      },
+      files: {
+        uploadV2: vi.fn().mockResolvedValue({ ok: true }),
+      },
+    }
+    slackClients.push(client)
+    return client
+  }),
+}))
+
 let ChannelReader: typeof import('../src/main').ChannelReader
+let SlackAdapter: typeof import('../src/channels/slack').SlackAdapter
+let channelRunErrorText: typeof import('../src/channels/slackText').channelRunErrorText
 
 beforeAll(async () => {
   process.env.CLERUM_DEV_MODE = 'true'
   ;({ ChannelReader } = await import('../src/main'))
+  ;({ SlackAdapter } = await import('../src/channels/slack'))
+  ;({ channelRunErrorText } = await import('../src/channels/slackText'))
 })
 
 function slackMessage(content: string): Message {
@@ -58,6 +106,10 @@ function reader(options: {
   edit?: ChannelAdapter['editMessage']
   send?: ChannelAdapter['sendMessage']
   getTaskResult?: () => Promise<unknown>
+  /** Register the adapter so replies (decision acknowledgements) reach it. */
+  registerAdapter?: boolean
+  /** Use this adapter instead of the plain fake. */
+  adapter?: ChannelAdapter
 }) {
   const rpc = {
     sendMessage: vi.fn(async () => ({
@@ -74,10 +126,11 @@ function reader(options: {
     ),
     getBaseUrl: () => 'http://mcp-host.test',
     sendApproval: vi.fn(async () => ({ success: true })),
+    sendDenial: vi.fn(async () => ({ success: true })),
   }
   const editMessage = options.edit ?? vi.fn(async () => undefined)
   const sendMessage = options.send ?? vi.fn(async () => 'status-1')
-  const adapter: ChannelAdapter = {
+  const adapter: ChannelAdapter = options.adapter ?? {
     channelType: 'slack',
     connect: vi.fn(async () => undefined),
     disconnect: vi.fn(async () => undefined),
@@ -88,7 +141,7 @@ function reader(options: {
   const instance = new ChannelReader({
     rpcClient: rpc as never,
     notificationDeliveryClient: null,
-    adapters: new Map(),
+    adapters: options.registerAdapter ? new Map([['slack', adapter]]) : new Map(),
   })
   return { instance, rpc, editMessage, sendMessage, adapter }
 }
@@ -98,6 +151,75 @@ function progressHandle(instance: InstanceType<typeof ChannelReader>) {
     handleMessageWithProgress(message: Message, channelAdapter: ChannelAdapter): Promise<void>
   }
 }
+
+function internals(instance: InstanceType<typeof ChannelReader>) {
+  return instance as unknown as {
+    pendingApprovals: Map<string, { requestId: string; actionToken: string }>
+    cleanupStaleApprovals(): void
+  }
+}
+
+/** A later Slack event from the same user in the same channel. */
+function slackEvent(content: string, eventSuffix: string): Message {
+  const base = slackMessage(content)
+  const messageId = `1710000000.0001${eventSuffix}`
+  return {
+    ...base,
+    messageId,
+    providerIdentity: {
+      ...base.providerIdentity!,
+      providerEventId: `slack:T123:D123:${messageId}`,
+    },
+  }
+}
+
+function deferred<T>() {
+  let resolve!: (value: T) => void
+  let reject!: (reason: unknown) => void
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res
+    reject = rej
+  })
+  return { promise, resolve, reject }
+}
+
+function jsonLines(spy: ReturnType<typeof vi.spyOn>, msg: string): Array<Record<string, unknown>> {
+  return spy.mock.calls
+    .map(call => String(call[0]))
+    .filter(line => line.startsWith('{'))
+    .map(line => JSON.parse(line) as Record<string, unknown>)
+    .filter(line => line.msg === msg)
+}
+
+const MINUTE = 60 * 1000
+const PROMPT = 'Tool `shell_exec` requires approval.'
+
+function waitingApproval(requestId = 'approval-1') {
+  return {
+    success: true,
+    status: 'waiting_approval' as const,
+    approval: {
+      taskId: 'task-long',
+      requestId,
+      userId: 'U123',
+      notification: PROMPT,
+    },
+  }
+}
+
+const pendingResult = { success: true, status: 'pending' as const }
+
+function completedResult(response: string) {
+  return { success: true, status: 'completed' as const, response }
+}
+
+const suspendedEvent = {
+  taskId: 'task-long',
+  requestId: 'approval-1',
+  toolName: 'shell_exec',
+  displayName: 'Shell',
+  reason: 'approval_required',
+} as const
 
 describe('Slack long replies', () => {
   afterEach(() => {
@@ -430,5 +552,504 @@ describe('Slack long replies', () => {
         .map(call => String(call[1]))
         .some(value => value.includes("couldn't finish"))
     ).toBe(true)
+  })
+})
+
+const LOST_CONNECTION = '⚠️ Lost connection to processing stream.'
+const STILL_PROCESSING = 'Still processing — taking longer than usual…'
+const NO_PENDING_APPROVAL =
+  'No pending approval found. Send a message first that triggers a tool requiring approval.'
+
+function editTexts(editMessage: ReturnType<typeof vi.fn>): string[] {
+  return editMessage.mock.calls.map(call => String(call[2]))
+}
+
+function deadlineLines(warn: ReturnType<typeof vi.spyOn>) {
+  return jsonLines(warn, 'result_poll_deadline_reached')
+}
+
+describe('Slack runs with an approval or a long reply', () => {
+  afterEach(() => {
+    streamCalls.length = 0
+    slackClients.length = 0
+    vi.clearAllTimers()
+    vi.useRealTimers()
+  })
+
+  it('an approval older than 10 minutes is swept and a click answers "No pending approval found"', async () => {
+    vi.useFakeTimers()
+    let pausedAt: number | null = null
+    // The Host answers waiting_approval for 10 minutes after it stored the
+    // pause, then pending, as dev's Host does.
+    const { instance, rpc, editMessage, sendMessage, adapter } = reader({
+      registerAdapter: true,
+      getTaskResult: async () =>
+        pausedAt !== null && Date.now() - pausedAt < 10 * MINUTE
+          ? waitingApproval()
+          : pendingResult,
+    })
+    const state = internals(instance)
+
+    await progressHandle(instance).handleMessageWithProgress(
+      slackMessage('Run a long tool'),
+      adapter
+    )
+    pausedAt = Date.now()
+    await streamCalls.at(-1)!.onSuspended(suspendedEvent)
+
+    // Liveness: the prompt edit was seen before the sweep.
+    const prompt = editMessage.mock.calls.at(-1)!
+    expect(String(prompt[2])).toContain(PROMPT)
+    const blocks =
+      (prompt[3] as { slackBlocks?: Array<{ elements?: Array<{ value?: string }> }> } | undefined)
+        ?.slackBlocks ?? []
+    const approveValue = blocks
+      .flatMap(block => block.elements ?? [])
+      .map(element => element.value)
+      .find(value => value?.startsWith('tool:a:'))
+    expect(approveValue).toEqual(expect.any(String))
+    expect([...state.pendingApprovals.values()].map(entry => entry.requestId)).toEqual([
+      'approval-1',
+    ])
+
+    await vi.advanceTimersByTimeAsync(10 * MINUTE + 2_000)
+    state.cleanupStaleApprovals()
+    expect(state.pendingApprovals.size).toBe(0)
+
+    const repliesBefore = sendMessage.mock.calls.length
+    await instance.handleMessages([slackEvent(approveValue!, '01')])
+
+    expect(sendMessage.mock.calls.slice(repliesBefore).map(call => String(call[1]))).toEqual([
+      NO_PENDING_APPROVAL,
+    ])
+    expect(rpc.sendApproval).not.toHaveBeenCalled()
+  }, 30_000)
+
+  it('stops reading at the poll deadline during an undecided approval, logs once, and still delivers a later terminal', async () => {
+    vi.useFakeTimers()
+    let pausedAt: number | null = null
+    let done = false
+    const getTaskResult = vi.fn(async () => {
+      if (done) return completedResult('Answer after the deadline')
+      if (pausedAt !== null && Date.now() - pausedAt < 10 * MINUTE) return waitingApproval()
+      return pendingResult
+    })
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    const { instance, editMessage, adapter } = reader({ getTaskResult })
+
+    try {
+      await progressHandle(instance).handleMessageWithProgress(
+        slackMessage('Run a long tool'),
+        adapter
+      )
+      const stream = streamCalls.at(-1)!
+      await vi.advanceTimersByTimeAsync(MINUTE)
+      pausedAt = Date.now()
+      await stream.onSuspended(suspendedEvent)
+      expect(editTexts(editMessage).at(-1)).toContain(PROMPT)
+
+      await vi.advanceTimersByTimeAsync(28 * MINUTE)
+      const readsBeforeDeadline = getTaskResult.mock.calls.length
+      // Liveness: the loop read the Host while the approval was undecided.
+      expect(readsBeforeDeadline).toBeGreaterThan(0)
+      expect(deadlineLines(warn)).toHaveLength(0)
+
+      await vi.advanceTimersByTimeAsync(2 * MINUTE)
+      expect(deadlineLines(warn)).toEqual([
+        { level: 'warn', msg: 'result_poll_deadline_reached', taskId: 'task-long' },
+      ])
+      const readsAtDeadline = getTaskResult.mock.calls.length
+      expect(readsAtDeadline).toBeGreaterThan(readsBeforeDeadline)
+
+      await vi.advanceTimersByTimeAsync(30 * MINUTE)
+      expect(getTaskResult.mock.calls.length).toBe(readsAtDeadline)
+      expect(deadlineLines(warn)).toHaveLength(1)
+
+      done = true
+      await stream.onTerminal({ taskId: 'task-long', status: 'completed' })
+      expect(editTexts(editMessage).at(-1)).toBe('Answer after the deadline')
+    } finally {
+      warn.mockRestore()
+    }
+  }, 30_000)
+
+  it.each([
+    { decision: '\\approve', answer: 'The tool ran.', call: 'sendApproval' as const },
+    { decision: '\\deny', answer: 'The tool was not run.', call: 'sendDenial' as const },
+  ])(
+    'a decision moves the poll deadline ($call)',
+    async ({ decision, answer, call }) => {
+      vi.useFakeTimers()
+      const startedAt = Date.now()
+      let decided = false
+      // No stream event reaches the reader in this run: only the loop reads.
+      const getTaskResult = vi.fn(async () => {
+        const elapsed = Date.now() - startedAt
+        if (!decided) return elapsed >= 20 * MINUTE ? waitingApproval() : pendingResult
+        return elapsed >= 31 * MINUTE ? completedResult(answer) : pendingResult
+      })
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      const { instance, rpc, editMessage, adapter } = reader({
+        getTaskResult,
+        registerAdapter: true,
+      })
+
+      try {
+        await progressHandle(instance).handleMessageWithProgress(
+          slackMessage('Run a long tool'),
+          adapter
+        )
+        await vi.advanceTimersByTimeAsync(21 * MINUTE)
+        expect(editTexts(editMessage).at(-1)).toContain(PROMPT)
+
+        await vi.advanceTimersByTimeAsync(8 * MINUTE)
+        decided = true
+        await instance.handleMessages([slackEvent(decision, '02')])
+        expect(rpc[call]).toHaveBeenCalledTimes(1)
+
+        await vi.advanceTimersByTimeAsync(MINUTE)
+        const readsAtMinute30 = getTaskResult.mock.calls.length
+        await vi.advanceTimersByTimeAsync(MINUTE + 2_000)
+
+        expect(getTaskResult.mock.calls.length).toBeGreaterThan(readsAtMinute30)
+        expect(editTexts(editMessage).at(-1)).toBe(answer)
+        expect(deadlineLines(warn)).toHaveLength(0)
+      } finally {
+        warn.mockRestore()
+      }
+    },
+    30_000
+  )
+
+  it('an approve restarts a loop that stopped at the deadline', async () => {
+    vi.useFakeTimers()
+    const startedAt = Date.now()
+    let approved = false
+    // No stream event reaches the reader in this run: only the loop reads.
+    const getTaskResult = vi.fn(async () => {
+      if (approved) return completedResult('The tool ran after the restart.')
+      return Date.now() - startedAt >= 25 * MINUTE ? waitingApproval() : pendingResult
+    })
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    const { instance, rpc, editMessage, adapter } = reader({
+      getTaskResult,
+      registerAdapter: true,
+    })
+
+    try {
+      await progressHandle(instance).handleMessageWithProgress(
+        slackMessage('Run a long tool'),
+        adapter
+      )
+      await vi.advanceTimersByTimeAsync(26 * MINUTE)
+      expect(editTexts(editMessage).at(-1)).toContain(PROMPT)
+
+      await vi.advanceTimersByTimeAsync(5 * MINUTE)
+      const readsAtStop = getTaskResult.mock.calls.length
+      await vi.advanceTimersByTimeAsync(MINUTE)
+      // Liveness: the loop stopped at its deadline before the approve.
+      expect(deadlineLines(warn)).toHaveLength(1)
+      expect(getTaskResult.mock.calls.length).toBe(readsAtStop)
+
+      approved = true
+      await instance.handleMessages([slackEvent('\\approve', '03')])
+      expect(rpc.sendApproval).toHaveBeenCalledTimes(1)
+      await vi.advanceTimersByTimeAsync(2_000)
+
+      expect(getTaskResult.mock.calls.length).toBeGreaterThan(readsAtStop)
+      expect(editTexts(editMessage).at(-1)).toBe('The tool ran after the restart.')
+    } finally {
+      warn.mockRestore()
+    }
+  }, 30_000)
+
+  describe('a stream error replaces an undecided prompt as on dev', () => {
+    it('case 1: a transport error with the prompt on screen', async () => {
+      vi.useFakeTimers()
+      const errors = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+      const { instance, editMessage, adapter } = reader({
+        getTaskResult: async () => waitingApproval(),
+      })
+
+      try {
+        await progressHandle(instance).handleMessageWithProgress(
+          slackMessage('Run a long tool'),
+          adapter
+        )
+        const stream = streamCalls.at(-1)!
+        await stream.onSuspended(suspendedEvent)
+        // Liveness: the prompt edit was attempted first.
+        expect(editTexts(editMessage).at(-1)).toContain(PROMPT)
+
+        await stream.onError('socket hang up')
+
+        // Liveness: the error reached onError.
+        expect(jsonLines(errors, 'progress_stream_failed')).toHaveLength(1)
+        expect(editTexts(editMessage).at(-1)).toBe(LOST_CONNECTION)
+        expect(
+          [...internals(instance).pendingApprovals.values()].map(entry => entry.requestId)
+        ).toEqual(['approval-1'])
+      } finally {
+        errors.mockRestore()
+      }
+    })
+
+    it('case 2: task_not_found_or_expired after the loop stopped at its deadline', async () => {
+      vi.useFakeTimers()
+      const startedAt = Date.now()
+      let hostDown = false
+      const getTaskResult = vi.fn(async () => {
+        if (hostDown) throw new Error('host unreachable')
+        return Date.now() - startedAt >= 25 * MINUTE ? waitingApproval() : pendingResult
+      })
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      const errors = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+      const { instance, editMessage, adapter } = reader({ getTaskResult })
+
+      try {
+        await progressHandle(instance).handleMessageWithProgress(
+          slackMessage('Run a long tool'),
+          adapter
+        )
+        const stream = streamCalls.at(-1)!
+        await vi.advanceTimersByTimeAsync(25 * MINUTE)
+        await stream.onSuspended(suspendedEvent)
+        // Liveness: the prompt edit was attempted first.
+        expect(editTexts(editMessage).at(-1)).toContain(PROMPT)
+
+        await vi.advanceTimersByTimeAsync(6 * MINUTE)
+        expect(deadlineLines(warn)).toHaveLength(1)
+        const readsAtStop = getTaskResult.mock.calls.length
+
+        hostDown = true
+        await stream.onError('task_not_found_or_expired')
+
+        // Liveness: the error reached onError, and its read rejected.
+        expect(jsonLines(errors, 'progress_stream_failed')).toHaveLength(1)
+        expect(jsonLines(errors, 'task_reconcile_failed')).toHaveLength(1)
+        expect(getTaskResult.mock.calls.length).toBe(readsAtStop + 1)
+        expect(editTexts(editMessage).at(-1)).toBe(STILL_PROCESSING)
+
+        // The loop had stopped: a read after the edit witnesses the restart.
+        await vi.advanceTimersByTimeAsync(2_000)
+        expect(getTaskResult.mock.calls.length).toBeGreaterThan(readsAtStop + 1)
+        expect(editTexts(editMessage).at(-1)).toBe(STILL_PROCESSING)
+        expect(
+          [...internals(instance).pendingApprovals.values()].map(entry => entry.requestId)
+        ).toEqual(['approval-1'])
+      } finally {
+        warn.mockRestore()
+        errors.mockRestore()
+      }
+    }, 30_000)
+
+    it('case 3: the prompt edit fails, then a transport error', async () => {
+      vi.useFakeTimers()
+      const promptEdit = deferred<void>()
+      const editMessage = vi.fn(
+        async (_channelId: string, _messageId: string, content: string): Promise<void> => {
+          if (content.includes(PROMPT)) return promptEdit.promise
+        }
+      )
+      const errors = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+      const { instance, adapter } = reader({
+        edit: editMessage,
+        getTaskResult: async () => waitingApproval(),
+      })
+
+      try {
+        await progressHandle(instance).handleMessageWithProgress(
+          slackMessage('Run a long tool'),
+          adapter
+        )
+        const stream = streamCalls.at(-1)!
+        const handling = Promise.resolve(stream.onSuspended(suspendedEvent))
+        await vi.advanceTimersByTimeAsync(0)
+        // Liveness: the prompt edit was attempted first.
+        expect(editTexts(editMessage).filter(text => text.includes(PROMPT))).toHaveLength(1)
+
+        const erroring = Promise.resolve(stream.onError('socket hang up'))
+        await vi.advanceTimersByTimeAsync(0)
+        promptEdit.reject(new Error('chat.update failed'))
+        await handling
+        await erroring
+
+        // Liveness: the error reached onError.
+        expect(jsonLines(errors, 'progress_stream_failed')).toHaveLength(1)
+        expect(jsonLines(errors, 'status_edit_failed')).toHaveLength(1)
+        expect(editTexts(editMessage).at(-1)).toBe(LOST_CONNECTION)
+        expect(
+          [...internals(instance).pendingApprovals.values()].map(entry => entry.requestId)
+        ).toEqual(['approval-1'])
+      } finally {
+        errors.mockRestore()
+      }
+    })
+  })
+
+  it('a prompt read during a chunked delivery is not shown', async () => {
+    vi.useFakeTimers()
+    const answer = `${'review '.repeat(900)}end`
+    const heldRead = deferred<unknown>()
+    let reads = 0
+    const getTaskResult = vi.fn(() => {
+      reads += 1
+      return reads === 1 ? heldRead.promise : Promise.resolve(completedResult(answer))
+    })
+    const heldPost = deferred<string>()
+    let postHeld = false
+    let postReleased = false
+    const sendMessage = vi.fn(async (_channelId: string, content: string) => {
+      if (content.includes('Processing')) return 'status-1'
+      if (!postHeld) {
+        postHeld = true
+        return heldPost.promise
+      }
+      return 'ts-later'
+    })
+    const { instance, editMessage, adapter } = reader({ getTaskResult, send: sendMessage })
+
+    await progressHandle(instance).handleMessageWithProgress(
+      slackMessage('Write a long answer'),
+      adapter
+    )
+    const stream = streamCalls.at(-1)!
+    let suspendedSettled = false
+    const suspending = Promise.resolve(stream.onSuspended(suspendedEvent)).then(() => {
+      suspendedSettled = true
+    })
+    expect(getTaskResult).toHaveBeenCalledTimes(1)
+
+    // The loop reads the answer and its delivery holds the post of piece two.
+    await vi.advanceTimersByTimeAsync(2_000)
+    expect(postHeld).toBe(true)
+
+    heldRead.resolve(waitingApproval())
+    await suspending
+    // Liveness: the held onSuspended read resolved with waiting_approval while
+    // the piece post was held.
+    await expect(getTaskResult.mock.results[0]!.value).resolves.toEqual(waitingApproval())
+    expect(suspendedSettled).toBe(true)
+    expect(postReleased).toBe(false)
+
+    postReleased = true
+    heldPost.resolve('ts-2')
+    await vi.advanceTimersByTimeAsync(0)
+
+    const edits = editTexts(editMessage)
+    expect(edits.some(text => text.includes(PROMPT))).toBe(false)
+    const posted = sendMessage.mock.calls.slice(1).map(call => String(call[1]))
+    expect(posted.length).toBeGreaterThan(0)
+    expect([edits.at(-1), ...posted].join('')).toBe(answer)
+  })
+
+  it('a cancelled terminal during a chunked delivery adds no edit', async () => {
+    vi.useFakeTimers()
+    const answer = `${'review '.repeat(1_500)}end`
+    const heldPost = deferred<string>()
+    let posts = 0
+    const sendMessage = vi.fn(async (_channelId: string, content: string) => {
+      if (content.includes('Processing')) return 'status-1'
+      posts += 1
+      if (posts === 2) return heldPost.promise
+      return `ts-${posts}`
+    })
+    const { instance, editMessage, adapter } = reader({ response: answer, send: sendMessage })
+
+    await progressHandle(instance).handleMessageWithProgress(
+      slackMessage('Write a long answer'),
+      adapter
+    )
+    const stream = streamCalls.at(-1)!
+    // The loop reads the answer; its delivery edits the first piece, posts the
+    // second and holds the third.
+    await vi.advanceTimersByTimeAsync(2_000)
+    // Liveness: the delivery had posted a piece before the terminal.
+    expect(posts).toBe(2)
+    const editsBeforeTerminal = editTexts(editMessage)
+    expect(editsBeforeTerminal).toHaveLength(1)
+    expect(stream.close).not.toHaveBeenCalled()
+
+    await stream.onTerminal({ taskId: 'task-long', status: 'cancelled', reason: 'user_requested' })
+    // Liveness: the terminal reached onTerminal, which closed the stream.
+    expect(stream.close).toHaveBeenCalledTimes(1)
+    expect(editTexts(editMessage)).toEqual(editsBeforeTerminal)
+
+    heldPost.resolve('ts-2')
+    await vi.advanceTimersByTimeAsync(0)
+
+    const edits = editTexts(editMessage)
+    expect(edits.some(text => text.includes('Request cancelled'))).toBe(false)
+    const posted = sendMessage.mock.calls.slice(1).map(call => String(call[1]))
+    expect(posted).toHaveLength(2)
+    expect([edits.at(-1), ...posted].join('')).toBe(answer)
+  })
+
+  it('uploads an oversize fence through a real SlackAdapter and posts no fence', async () => {
+    vi.useFakeTimers()
+    const paragraph = 'Here is the generated module.'
+    const fence = '```\n' + 'const alpha = 1\n'.repeat(320) + '```'
+    expect(fence.length).toBeGreaterThan(5_000)
+    const answer = `${paragraph}\n\n${fence}`
+    const slack = new SlackAdapter(null)
+    await slack.connect({ slackBotToken: 'xoxb-fake-test-token' })
+    const client = slackClients.at(-1)!
+    // Production builds a SlackAdapter for every Slack channel (main.ts
+    // initializeAdapters: `new SlackAdapter(slackVerificationClient)`).
+    const { instance } = reader({ response: answer, adapter: slack })
+
+    await progressHandle(instance).handleMessageWithProgress(
+      slackMessage('Write the module'),
+      slack
+    )
+    await vi.advanceTimersByTimeAsync(2_000)
+
+    // Liveness: the plan had a snippet, and chat.update carried the first piece.
+    const updates = client.chat.update.mock.calls.map(call => String(call[0].text))
+    expect(updates.at(-1)).toContain(paragraph)
+    expect(updates.some(text => text.includes('const alpha = 1'))).toBe(false)
+
+    expect(client.files.uploadV2).toHaveBeenCalledTimes(1)
+    const upload = client.files.uploadV2.mock.calls[0]![0] as {
+      file_uploads: Array<{ file: Buffer; filename: string }>
+    }
+    expect(upload.file_uploads).toHaveLength(1)
+    expect(upload.file_uploads[0]!.filename).toBe('reply-part-2.txt')
+    expect(upload.file_uploads[0]!.file.toString('utf8')).toContain(fence)
+
+    const posts = client.chat.postMessage.mock.calls.map(call => String(call[0].text))
+    expect(posts.some(text => text.includes('const alpha = 1'))).toBe(false)
+  })
+
+  it('an oversize fence on a non-Slack adapter ends in the error text', async () => {
+    vi.useFakeTimers()
+    const paragraph = 'Here is the generated module.'
+    const fence = '```\n' + 'const alpha = 1\n'.repeat(320) + '```'
+    const answer = `${paragraph}\n\n${fence}`
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+    // A mock adapter: production cannot pair a Slack message with it.
+    const { instance, editMessage, sendMessage, adapter } = reader({ response: answer })
+
+    try {
+      await progressHandle(instance).handleMessageWithProgress(
+        slackMessage('Write the module'),
+        adapter
+      )
+      await vi.advanceTimersByTimeAsync(2_000)
+
+      // Liveness: deliverSlackAnswer reached the snippet after the
+      // acknowledgement edit.
+      const edits = editTexts(editMessage)
+      expect(edits.some(text => text.includes(paragraph))).toBe(true)
+
+      const sends = sendMessage.mock.calls.map(call => String(call[1]))
+      expect(sends.some(text => text.includes('const alpha = 1'))).toBe(false)
+      expect(jsonLines(errors, 'slack_api_error')).toEqual([
+        expect.objectContaining({ taskId: 'task-long', op: 'files.upload' }),
+      ])
+      expect([...edits, ...sends]).toContain(channelRunErrorText('Slack slack_adapter_required'))
+    } finally {
+      errors.mockRestore()
+    }
   })
 })
