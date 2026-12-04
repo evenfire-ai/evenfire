@@ -2164,7 +2164,9 @@ export class ChannelReader {
           startResultPollingFallback,
           updateStatusAfterDecision: content => {
             resetPollDeadline()
-            acceptProgressUpdates = true
+            // A decision that lands after the answer, or while it is being
+            // posted, must not turn progress edits back on.
+            if (!finalDelivered && !terminalDeliveryStarted) acceptProgressUpdates = true
             return editStatus(content)
           },
         })
