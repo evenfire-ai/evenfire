@@ -2326,7 +2326,9 @@ export class ChannelReader {
             return true
           } catch (err) {
             terminalDeliveryStarted = false
-            acceptProgressUpdates = true
+            // A throw after the answer was posted (the attachment send) must
+            // not let a later progress event replace the answer.
+            if (!finalDelivered) acceptProgressUpdates = true
             throw err
           }
         })()
