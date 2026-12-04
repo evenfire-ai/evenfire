@@ -2060,6 +2060,25 @@ export class ChannelReader {
     return [this.pendingApprovalChannelScope(msg), threadId, msg.sender].join(':')
   }
 
+  /**
+   * The entry a typed command decides: of the entries whose prompt answered a
+   * message in the command's slot, the one stored last. A typed command carries
+   * no token, so it cannot say which prompt it answers; the most recent prompt
+   * is the one the user saw last. Entries stored in the same millisecond keep
+   * their store order: the later one wins.
+   */
+  private latestPendingApprovalInSlot(msg: Message): [string, PendingApprovalState] | null {
+    const slot = this.pendingApprovalKey(msg)
+    let latest: [string, PendingApprovalState] | null = null
+    for (const [key, pending] of this.pendingApprovals) {
+      if (this.pendingApprovalKey(pending.originalMessage) !== slot) continue
+      if (!latest || pending.createdAt.getTime() >= latest[1].createdAt.getTime()) {
+        latest = [key, pending]
+      }
+    }
+    return latest
+  }
+
   private pendingApprovalByActionToken(
     msg: Message,
     actionToken: string
@@ -2567,12 +2586,7 @@ export class ChannelReader {
     const contextualKey = this.pendingApprovalKey(msg)
     const matched = actionToken
       ? this.pendingApprovalByActionToken(msg, actionToken)
-      : this.pendingApprovals.has(contextualKey)
-        ? ([contextualKey, this.pendingApprovals.get(contextualKey)!] as [
-            string,
-            PendingApprovalState,
-          ])
-        : null
+      : this.latestPendingApprovalInSlot(msg)
     const approvalKey = matched?.[0] ?? contextualKey
     const pending = matched?.[1]
 
