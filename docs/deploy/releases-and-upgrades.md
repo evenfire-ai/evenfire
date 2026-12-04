@@ -785,6 +785,16 @@ channel-reader and an old mcp-host, a message whose files all fail before
 upload loses the per-file failure notice. Text-only messages are unaffected by
 the image order.
 
+During the rollout in the order above there are two short-lived effects.
+Between the mcp-host and channel-reader rollouts, if control-api becomes
+unreachable between the authorization of a channel message and its admission,
+the old channel-reader drops that message with no reply (its log shows
+`Failed to process message: HTTP 503`); the user resends it. Between the
+channel-reader and workflow-approval-request-reader rollouts, an old
+result-download button (posted by a release built before mid-July 2026)
+accepts one click per message for 10 minutes; another person's click in that
+time is ignored and can be repeated after the rollout.
+
 A Slack app built by hand that lacks the `message.channels` and `message.groups`
 bot event subscriptions, or the `channels:history` and `groups:history` bot
 scopes those events need, stops answering mentions in channels and private
