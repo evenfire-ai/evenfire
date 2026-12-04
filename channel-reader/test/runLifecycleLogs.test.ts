@@ -13,6 +13,14 @@
  * - Once the answer is on the status message, an attachment send that throws
  *   leaves it there: no progress edit, also after a later decision, and no
  *   status line from onTerminal or onError.
+ * - While the answer is being written or after it, no status write reaches the
+ *   status message: a decision is acknowledged only by its reply, and a stream
+ *   failure shows no "Lost connection" notice. Before any answer the
+ *   acknowledgement edit is shown.
+ * - A terminal text that reached no confirmed channel write does not end the
+ *   run: a Host error text, a Slack answer of which no call succeeded and a
+ *   `failed` event text are retried by the next poll while the Host returns the
+ *   result. An event text whose edit fails is posted as a new message.
  * - Result reads around a live run and the poll deadline.
  *
  * Mocks only at the boundary: the Host client, the progress stream factory and
@@ -61,6 +69,10 @@ const ANSWER = 'The tool ran and the report is ready.'
 const SYNCING = 'Final response is still syncing.'
 const STILL_PROCESSING = 'Still processing — taking longer than usual…'
 const APPROVED = 'Approved. Processing...'
+const DENIED = 'Denied. The tool will not be executed.'
+const CANCELLED = 'Request cancelled.'
+const LOST_CONNECTION = '⚠️ Lost connection to processing stream.'
+const TOOL_FAILED = 'the tool failed'
 const STEP = {
   toolCallId: 'call-1',
   toolName: 'shell_exec',
@@ -100,6 +112,48 @@ function jsonLines(
 
 function secretError(prefix: string): Error {
   return new Error(`${prefix} for ${SECRET}`)
+}
+
+/** The shape @slack/web-api throws for a platform error, rethrown by callSlack. */
+function slackPlatformError(code: string): Error {
+  return Object.assign(new Error(`An API error occurred: ${code}`), {
+    code: 'slack_webapi_platform_error',
+    data: { ok: false, error: code },
+  })
+}
+
+/** A Telegram Bot API rejection, as telegramEditFailure.test.ts builds it. */
+function telegramError(): Error {
+  return Object.assign(new Error('Too Many Requests: retry after 5'), { error_code: 429 })
+}
+
+/** The Host's stored result of a failed task. */
+function hostErrorResult(message: string): HostAnswer {
+  return { success: false, status: 'failed', error: { message } }
+}
+
+/** A `failed` terminal event with an error, as the Host's reporter emits it. */
+function failedTerminal(run: Run, message: string): Promise<void> {
+  return run.stream.emitTerminal({
+    taskId: TASK_ID,
+    status: 'failed',
+    error: { code: 'tool_failed', message, retryable: false, provider: 'mcp-host' },
+  })
+}
+
+/**
+ * `adapter.sendMessage` calls whose content is `text`, counted on the spy, so a
+ * rejected send counts as an attempt (the fake records only sends that succeed).
+ */
+function sendCalls(run: Run, text: string): number {
+  return vi.mocked(run.fake.adapter.sendMessage).mock.calls.filter(call => call[1] === text).length
+}
+
+/** Plain-text log lines that contain `text`. */
+function logLines(spy: { mock: { calls: unknown[][] } }, text: string): string[] {
+  return spy.mock.calls
+    .map(call => call[0])
+    .filter((line): line is string => typeof line === 'string' && line.includes(text))
 }
 
 /** One line for `msg`, in the logCaughtError shape, with the secret redacted. */
@@ -198,13 +252,14 @@ async function runNearDeadline() {
 
 describe('run lifecycle logs', () => {
   let errors: ReturnType<typeof vi.spyOn>
+  let logs: ReturnType<typeof vi.spyOn>
   let warns: ReturnType<typeof vi.spyOn>
 
   beforeEach(() => {
     vi.useFakeTimers()
     vi.setSystemTime(NOW)
     errors = vi.spyOn(console, 'error').mockImplementation(() => undefined)
-    vi.spyOn(console, 'log').mockImplementation(() => undefined)
+    logs = vi.spyOn(console, 'log').mockImplementation(() => undefined)
     warns = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
   })
 
@@ -231,20 +286,30 @@ describe('run lifecycle logs', () => {
       expectSummaryLine(errors, 'status_edit_failed', { code: 'Error' })
     })
 
-    it('terminal_status_failed: a Host error result can be neither edited nor posted', async () => {
+    it('a Host error result that can be neither edited nor posted is retried on the next poll', async () => {
       const run = await startRun(ChannelReader)
-      run.host.answer = () => ({
-        success: false,
-        status: 'failed',
-        error: { message: 'the tool failed' },
-      })
+      const errorText = channelRunErrorText(TOOL_FAILED)
+      run.host.answer = () => hostErrorResult(TOOL_FAILED)
       run.fake.failNextEdit(secretError('chat.update failed'))
       failNextSend(run, secretError('chat.postMessage failed'))
 
-      await vi.advanceTimersByTimeAsync(2_000)
+      await vi.advanceTimersByTimeAsync(POLL)
 
+      // Both writes were attempted: the edit, then the fallback post, and both rejected.
+      expect(run.fake.editTexts()).toEqual([errorText])
+      expect(sendCalls(run, errorText)).toBe(1)
       expect(run.host.reads).toBe(1)
-      expectSummaryLine(errors, 'terminal_status_failed', { code: 'Error' })
+      expect(jsonLines(errors, 'result_poll_failed')).toHaveLength(1)
+      expectSummaryLine(errors, 'result_poll_failed', { code: 'Error' })
+      expect(logLines(logs, 'Final error delivered')).toHaveLength(0)
+      expect(jsonLines(errors, 'terminal_status_failed')).toHaveLength(0)
+
+      await vi.advanceTimersByTimeAsync(POLL)
+
+      expect(run.host.reads).toBe(2)
+      expect(run.fake.lastEdit()?.content).toBe(errorText)
+      expect(run.fake.lastApplied()?.content).toBe(errorText)
+      expect(logLines(logs, 'Final error delivered')).toHaveLength(1)
     })
 
     it('slack_api_error: the answer edit fails with a Slack API error', async () => {
@@ -407,9 +472,11 @@ describe('run lifecycle logs', () => {
       await settle()
 
       expect(onProgress).toHaveBeenCalledTimes(1)
-      expect(run.fake.editTexts().slice(answerAt + 1)).toEqual([APPROVED])
+      // The decision was acknowledged by its reply, not by a status edit.
+      expect(sendCalls(run, APPROVED)).toBe(1)
+      expect(run.fake.editTexts().slice(answerAt + 1)).toEqual([])
       expect(progressEdits(run)).toHaveLength(0)
-      expect([APPROVED, ANSWER]).toContain(run.fake.lastEdit()?.content)
+      expect(run.fake.lastEdit()?.content).toBe(ANSWER)
       expect(run.stream.close).toHaveBeenCalled()
     })
 
@@ -451,7 +518,9 @@ describe('run lifecycle logs', () => {
       run.stream.emitProgress([STEP_DONE])
       await settle()
 
-      expect(run.fake.editTexts()).toContain(APPROVED)
+      // The decision was acknowledged by its reply, not by a status edit.
+      expect(sendCalls(run, APPROVED)).toBe(1)
+      expect(run.fake.editTexts()).not.toContain(APPROVED)
       expect(onProgress).toHaveBeenCalledTimes(1)
       expect(progressEdits(run)).toHaveLength(0)
 
@@ -504,6 +573,314 @@ describe('run lifecycle logs', () => {
       expect(run.fake.editTexts()).not.toContain(STILL_PROCESSING)
       expect(run.fake.lastEdit()?.content).toBe(ANSWER)
     })
+  })
+
+  describe('a decision acknowledged during or after the answer replies and leaves the status', () => {
+    const DENIAL_ANSWER = 'The tool did not run because the request was denied.'
+
+    it("a deny answered after the loop delivered the Host's denial text", async () => {
+      const denial = deferred<{ success: boolean }>()
+      const run = await startRun(ChannelReader, {
+        channelType: 'telegram',
+        sendDenial: () => denial.promise,
+      })
+      run.host.answer = () => waitingAnswer(A)
+      await vi.advanceTimersByTimeAsync(POLL)
+      expect(run.fake.promptEdits()).toHaveLength(1)
+      const deciding = run.decide('/deny')
+      await settle()
+      expect(run.rpc.sendDenial).toHaveBeenCalledTimes(1)
+      run.host.answer = () => completedAnswer(DENIAL_ANSWER)
+
+      await vi.advanceTimersByTimeAsync(POLL)
+
+      const answerAt = run.fake.editTexts().indexOf(DENIAL_ANSWER)
+      expect(answerAt).toBeGreaterThanOrEqual(0)
+
+      denial.resolve({ success: true })
+      await deciding
+      await settle()
+
+      // The decision ran to its reply: the acknowledgement went out as a message.
+      expect(run.rpc.sendDenial).toHaveBeenCalledTimes(1)
+      expect(sendCalls(run, DENIED)).toBe(1)
+      expect(run.fake.editTexts().slice(answerAt + 1)).toEqual([])
+      expect(run.fake.lastEdit()?.content).toBe(DENIAL_ANSWER)
+      expect(run.fake.lastApplied()?.content).toBe(DENIAL_ANSWER)
+      expect(run.entryCount()).toBe(0)
+    })
+
+    it("an approve answered while the loop's Slack delivery is between pieces", async () => {
+      const PART_1 = 'alpha '.repeat(500).trim()
+      const PART_2 = 'omega '.repeat(500).trim()
+      const approval = deferred<{ success: boolean }>()
+      const run = await startRun(ChannelReader, { sendApproval: () => approval.promise })
+      run.host.answer = () => waitingAnswer(A)
+      await vi.advanceTimersByTimeAsync(POLL)
+      expect(run.fake.promptEdits()).toHaveLength(1)
+      const deciding = run.decide('/approve')
+      await settle()
+      expect(run.rpc.sendApproval).toHaveBeenCalledTimes(1)
+      // Hold the first follow-up post: the delivery stops between its pieces.
+      const post = deferred<void>()
+      const send = vi.mocked(run.fake.adapter.sendMessage)
+      const original = send.getMockImplementation()
+      if (!original) throw new Error('the fake adapter has no sendMessage implementation')
+      send.mockImplementationOnce(async (...args) => {
+        await post.promise
+        return original(...args)
+      })
+      run.host.answer = () => completedAnswer(`${PART_1}\n\n${PART_2}`)
+
+      await vi.advanceTimersByTimeAsync(POLL)
+
+      const firstPiece = run.fake.lastEdit()?.content ?? ''
+      expect(firstPiece.startsWith('alpha')).toBe(true)
+      expect(firstPiece).not.toContain('omega')
+      expect(String(send.mock.calls.at(-1)?.[1])).toContain('omega')
+      const answerAt = run.fake.editTexts().indexOf(firstPiece)
+
+      approval.resolve({ success: true })
+      await deciding
+      post.resolve()
+      await settle()
+
+      // The decision ran to its reply, and the delivery posted its second piece.
+      expect(run.rpc.sendApproval).toHaveBeenCalledTimes(1)
+      expect(sendCalls(run, APPROVED)).toBe(1)
+      expect(run.fake.sent.some(sent => sent.content.includes('omega'))).toBe(true)
+      expect(run.fake.editTexts().slice(answerAt + 1)).toEqual([])
+      expect(run.fake.lastEdit()?.content).toBe(firstPiece)
+      expect(run.entryCount()).toBe(0)
+    })
+
+    it('an approve answered before any answer edits the status (control)', async () => {
+      const run = await startRun(ChannelReader, { channelType: 'telegram' })
+      run.host.answer = () => waitingAnswer(A)
+      await vi.advanceTimersByTimeAsync(POLL)
+      expect(run.fake.promptEdits()).toHaveLength(1)
+      run.host.answer = pendingAnswer
+
+      await run.decide('/approve')
+      await settle()
+
+      expect(run.rpc.sendApproval).toHaveBeenCalledTimes(1)
+      expect(run.fake.editTexts().filter(text => text === APPROVED)).toHaveLength(1)
+      expect(run.fake.lastApplied()?.content).toBe(APPROVED)
+      expect(sendCalls(run, APPROVED)).toBe(1)
+    })
+  })
+
+  describe('a stream failure during or after the answer leaves the answer on the status', () => {
+    it("a transport error while the loop's final edit is held", async () => {
+      const run = await startRun(ChannelReader, { channelType: 'telegram' })
+      run.host.answer = () => completedAnswer(ANSWER)
+      const gate = run.fake.holdNextEdit()
+      await vi.advanceTimersByTimeAsync(POLL)
+      expect(run.fake.lastEdit()?.content).toBe(ANSWER)
+      expect(run.fake.applied).toHaveLength(0)
+      expect(run.stream.closed).toBe(false)
+
+      // Not awaited: on a run that queues the notice, the handler waits behind the held edit.
+      const failing = run.stream.emitError('socket hang up')
+      await settle()
+      gate.resolve()
+      await failing
+      await settle()
+
+      expect(jsonLines(errors, 'progress_stream_failed')).toHaveLength(1)
+      expect(run.fake.editTexts()).not.toContain(LOST_CONNECTION)
+      expect(run.fake.lastEdit()?.content).toBe(ANSWER)
+      expect(run.fake.lastApplied()?.content).toBe(ANSWER)
+    })
+
+    it('a transport error after the answer whose attachment send rejected', async () => {
+      const run = await startRun(ChannelReader, { channelType: 'telegram' })
+      const attachmentSends = failAttachmentSends(run)
+      run.host.answer = () => answerWithAttachment()
+
+      await vi.advanceTimersByTimeAsync(POLL)
+
+      expect(run.fake.lastEdit()?.content).toBe(ANSWER)
+      expect(attachmentSends()).toBe(1)
+      expect(jsonLines(errors, 'result_poll_failed')).toHaveLength(1)
+      // The throw kept the loop from closing the stream.
+      expect(run.stream.closed).toBe(false)
+
+      await run.stream.emitError('socket hang up')
+      await vi.advanceTimersByTimeAsync(2 * POLL)
+
+      expect(jsonLines(errors, 'progress_stream_failed')).toHaveLength(1)
+      expect(run.fake.editTexts()).not.toContain(LOST_CONNECTION)
+      expect(run.fake.lastEdit()?.content).toBe(ANSWER)
+    })
+  })
+
+  describe('a terminal event text is delivered only when a write is confirmed', () => {
+    const ERROR_TEXT = `Error: ${TOOL_FAILED}`
+
+    it('a failed terminal whose edit and post reject is retried from the stored error result', async () => {
+      const run = await startRun(ChannelReader, { channelType: 'telegram' })
+      await vi.advanceTimersByTimeAsync(POLL)
+      expect(run.host.reads).toBe(1)
+      run.host.answer = () => hostErrorResult(TOOL_FAILED)
+      run.fake.failNextEdit(telegramError())
+      failNextSend(run, telegramError())
+
+      await failedTerminal(run, TOOL_FAILED)
+      await settle()
+
+      // The edit was attempted and failed.
+      expect(run.fake.editTexts()).toEqual([ERROR_TEXT])
+      expect(jsonLines(errors, 'status_edit_failed')).toHaveLength(1)
+      expect(jsonLines(errors, 'terminal_status_failed')).toHaveLength(1)
+      expect(sendCalls(run, ERROR_TEXT)).toBe(1)
+      const reads = run.host.reads
+
+      await vi.advanceTimersByTimeAsync(POLL)
+
+      expect(run.host.reads).toBeGreaterThan(reads)
+      expect(run.fake.lastEdit()?.content).toBe(ERROR_TEXT)
+      expect(run.fake.lastApplied()?.content).toBe(ERROR_TEXT)
+    })
+
+    it('a cancelled terminal whose edit rejects posts "Request cancelled."', async () => {
+      const run = await startRun(ChannelReader, { channelType: 'telegram' })
+      // The loop reads while the run is live.
+      await vi.advanceTimersByTimeAsync(POLL)
+      expect(run.host.reads).toBe(1)
+      run.fake.failNextEdit(telegramError())
+
+      await run.terminal('cancelled')
+      await settle()
+
+      // The edit was attempted and failed.
+      expect(run.fake.editTexts()).toEqual([CANCELLED])
+      expect(jsonLines(errors, 'status_edit_failed')).toHaveLength(1)
+      expect(sendCalls(run, CANCELLED)).toBe(1)
+      expect(run.fake.sent.some(sent => sent.content === CANCELLED)).toBe(true)
+      expect(jsonLines(errors, 'terminal_status_failed')).toHaveLength(0)
+      // Delivered: no read on later ticks.
+      await expectReadsConstant(run, 5 * POLL)
+      expect(run.host.reads).toBe(1)
+    })
+
+    it('a cancelled terminal whose edit and post reject keeps the loop reading', async () => {
+      const run = await startRun(ChannelReader, { channelType: 'telegram' })
+      await vi.advanceTimersByTimeAsync(POLL)
+      expect(run.host.reads).toBe(1)
+      run.fake.failNextEdit(telegramError())
+      failNextSend(run, telegramError())
+
+      await run.terminal('cancelled')
+      await settle()
+
+      // The edit was attempted and failed.
+      expect(run.fake.editTexts()).toEqual([CANCELLED])
+      expect(jsonLines(errors, 'status_edit_failed')).toHaveLength(1)
+      expect(jsonLines(errors, 'terminal_status_failed')).toHaveLength(1)
+      expect(sendCalls(run, CANCELLED)).toBe(1)
+      const edits = run.fake.edits.length
+      const sends = vi.mocked(run.fake.adapter.sendMessage).mock.calls.length
+
+      // The Host stored nothing for a cancelled task: the loop reads `pending`.
+      await expectReadsRising(run, 3)
+
+      expect(run.fake.edits).toHaveLength(edits)
+      expect(vi.mocked(run.fake.adapter.sendMessage).mock.calls).toHaveLength(sends)
+    })
+
+    it('a failed terminal whose edit is held while a loop tick reads the error result', async () => {
+      const run = await startRun(ChannelReader, { channelType: 'telegram' })
+      await vi.advanceTimersByTimeAsync(POLL)
+      run.host.answer = () => hostErrorResult(TOOL_FAILED)
+      const gate = run.fake.holdNextEdit()
+
+      // Not awaited: the handler waits on the held edit.
+      const terminal = failedTerminal(run, TOOL_FAILED)
+      await settle()
+      expect(run.fake.editTexts()).toEqual([ERROR_TEXT])
+      const reads = run.host.reads
+
+      await vi.advanceTimersByTimeAsync(2 * POLL)
+
+      // The loop read the stored error result during the hold.
+      expect(run.host.reads).toBeGreaterThan(reads)
+
+      gate.resolve()
+      await terminal
+      await vi.advanceTimersByTimeAsync(2 * POLL)
+
+      expect(run.fake.editTexts().filter(text => text === ERROR_TEXT)).toHaveLength(1)
+      expect(sendCalls(run, ERROR_TEXT)).toBe(0)
+      expect(run.fake.lastApplied()?.content).toBe(ERROR_TEXT)
+    })
+  })
+
+  it('a terminal text that cannot be written is retried each poll until the Host stops returning the result', async () => {
+    const run = await startRun(ChannelReader, { channelType: 'telegram' })
+    // The Host stores the answer now and drops it 10 minutes later.
+    const storedAt = Date.now()
+    let resultReads = 0
+    run.host.answer = () => {
+      if (Date.now() - storedAt < 10 * MIN) {
+        resultReads += 1
+        return completedAnswer(ANSWER)
+      }
+      return pendingAnswer()
+    }
+    const edit = vi.mocked(run.fake.adapter.editMessage)
+    const send = vi.mocked(run.fake.adapter.sendMessage)
+    edit.mockRejectedValue(telegramError())
+    send.mockRejectedValue(telegramError())
+    const sendsAtStart = send.mock.calls.length
+
+    await vi.advanceTimersByTimeAsync(10 * MIN - 1)
+
+    // Every read that returned the result made one failing delivery: an edit, then a post.
+    expect(resultReads).toBeGreaterThan(0)
+    expect(edit.mock.calls).toHaveLength(resultReads)
+    expect(send.mock.calls.length - sendsAtStart).toBe(resultReads)
+    expect(jsonLines(errors, 'result_poll_failed')).toHaveLength(resultReads)
+    expect(jsonLines(warns, 'result_poll_deadline_reached')).toHaveLength(0)
+    const sends = send.mock.calls.length
+    const reads = run.host.reads
+
+    await vi.advanceTimersByTimeAsync(DEADLINE)
+
+    // The Host answers `pending` now: the loop reads, writes nothing, and stops at its deadline.
+    expect(run.host.reads).toBeGreaterThan(reads)
+    expect(edit.mock.calls).toHaveLength(resultReads)
+    expect(send.mock.calls).toHaveLength(sends)
+    expect(jsonLines(errors, 'result_poll_failed')).toHaveLength(resultReads)
+    expect(jsonLines(warns, 'result_poll_deadline_reached')).toHaveLength(1)
+  })
+
+  it('a Slack answer of which nothing was posted is retried on the next poll', async () => {
+    const run = await startRun(ChannelReader)
+    run.host.answer = () => completedAnswer(ANSWER)
+    // Every Slack call of the first delivery rejects: the answer's edit, its
+    // post, the error text's edit and the error text's post.
+    run.fake.failNextEdit(slackPlatformError('ratelimited'))
+    failNextSend(run, slackPlatformError('ratelimited'))
+    run.fake.failNextEdit(slackPlatformError('ratelimited'))
+    failNextSend(run, slackPlatformError('ratelimited'))
+
+    await vi.advanceTimersByTimeAsync(POLL)
+
+    // The four calls were made and failed.
+    expect(jsonLines(errors, 'slack_api_error')).toHaveLength(4)
+    expect(run.host.reads).toBe(1)
+    expect(jsonLines(errors, 'slack_answer_incomplete')).toHaveLength(0)
+    expect(jsonLines(errors, 'result_poll_failed')).toHaveLength(1)
+
+    await vi.advanceTimersByTimeAsync(POLL)
+
+    expect(run.host.reads).toBe(2)
+    expect(run.fake.lastEdit()?.content).toBe(ANSWER)
+    expect(run.fake.lastApplied()?.content).toBe(ANSWER)
+    // The only post of the answer is the one that rejected in the first tick.
+    expect(sendCalls(run, ANSWER)).toBe(1)
   })
 
   describe('result reads around a live run and the poll deadline', () => {
