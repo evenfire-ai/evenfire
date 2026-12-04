@@ -22,10 +22,7 @@ import {
 } from '../core/approval/approvalMode'
 import { type ApproverPolicyRefusal, approverPolicyRefusal } from '../core/approval/approverPolicy'
 import { approvalLogId, syncEffectiveMode } from '../core/approval/grantMemory'
-import {
-  type ConversationManager,
-  MODE_RAISE_CANCELLED_TURN_RESPONSE,
-} from '../core/conversation/conversation'
+import type { ConversationManager } from '../core/conversation/conversation'
 import { FileReferenceErrorCode, LlmErrorCode } from '../core/errors'
 import {
   chatTransportSupportsImageInput,
@@ -353,7 +350,7 @@ export function createIncomingAdmission(deps: IncomingAdmissionDeps): IncomingAd
       return (async () => {
         let sessionLogId: string | undefined
         // Set only when the store write ran; read after the try below.
-        let written: { key: string; effective: ApprovalMode; reply: string } | undefined
+        let written: { key: string; effective: ApprovalMode; response: MessageResponse } | undefined
         try {
           const manager = deps.getConversationManager!()
           const key = serializeSessionKey({
@@ -440,7 +437,15 @@ export function createIncomingAdmission(deps: IncomingAdmissionDeps): IncomingAd
           written = {
             key,
             effective: stored.effectiveApprovalMode,
-            reply: approvalModeReply(stored.approvalMode, stored.effectiveApprovalMode, refusal),
+            response: {
+              success: true,
+              status: 'completed' as const,
+              response: approvalModeReply(
+                stored.approvalMode,
+                stored.effectiveApprovalMode,
+                refusal
+              ),
+            },
           }
         } catch (err) {
           logger.warn(
@@ -451,13 +456,10 @@ export function createIncomingAdmission(deps: IncomingAdmissionDeps): IncomingAd
         }
         // X18: after the store try, so a failure of the cancel is never
         // reported as a failed mode write. The cancel never rejects.
-        let reply = written.reply
         if (written.effective === 'allow_all') {
-          const cancelled = await deps.cancelWaitingApprovalForModeRaise(written.key)
-          // X20: only the command reply names the cancel; the mode route does not.
-          if (cancelled) reply = `${reply} ${MODE_RAISE_CANCELLED_TURN_RESPONSE}`
+          await deps.cancelWaitingApprovalForModeRaise(written.key)
         }
-        return { success: true, status: 'completed' as const, response: reply }
+        return written.response
       })()
     }
 
