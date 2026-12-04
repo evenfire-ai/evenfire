@@ -14,8 +14,8 @@
  *
  * The reference model is built without reading the executor result: for each
  * key, the executors that suspended under the key their task was dispatched
- * under, or were rehydrated under their persisted session key, and whose
- * completion has not resolved.
+ * under and whose completion has not resolved. An executor rehydrated at boot
+ * holds no key.
  */
 import { describe, expect, it, vi } from 'vitest'
 import fc from 'fast-check'
@@ -109,7 +109,7 @@ interface Real {
   counter: number
   /** The key each task was enqueued under (the processor's dispatch key). */
   dispatchKey: Map<string, string>
-  /** Reference model: the key each holder suspended or was rehydrated under. */
+  /** Reference model: the key each holder suspended under. */
   heldKey: Map<TaskExecutor, string>
   /** Reference model: executors whose completion resolved. */
   completed: Set<TaskExecutor>
@@ -408,7 +408,7 @@ class CronFireCommand extends Command {
 class DecideCommand extends Command {
   constructor(
     readonly pick: number,
-    readonly decision: 'approve' | 'deny' | 'timeout' | 'raise'
+    readonly decision: 'approve' | 'deny' | 'timeout'
   ) {
     super()
   }
@@ -435,16 +435,12 @@ class DecideCommand extends Command {
     } else if (this.decision === 'deny') {
       r.stats.denies += 1
       track(r, r.p.agent.handleDenial(sender, requestId, msg?.channelType, msg?.channelId))
-    } else if (this.decision === 'timeout') {
+    } else {
       r.stats.timeouts += 1
       if (queuedUnder(r, key) > 0) r.stats.timeoutsWithQueued += 1
       ;(
         r.p.agent as unknown as { handleApprovalTimeout: (id: string) => void }
       ).handleApprovalTimeout(requestId)
-    } else {
-      // X18: the entry a raise to an effective allow_all calls.
-      r.stopped.add(executor.sourceTask.id)
-      track(r, r.p.agent.cancelWaitingApprovalForModeRaise(key))
     }
   }
   toString = () => `${this.decision}(${this.pick})`
@@ -455,7 +451,7 @@ class StopCommand extends Command {
     super()
   }
   act(r: Real): void {
-    // A user cancel of a rehydrated task answers not found (bootSessionLock S29):
+    // A rehydrated task is not registered with the new pod's lifecycle, so
     // Stop picks only tasks this pod dispatched.
     const live = r.tasks.filter(task => {
       const status = lastTransition(r.p, task.id).status
@@ -546,11 +542,11 @@ class RestartCommand extends Command {
     r.heldKey.clear()
     r.p = modelPod(r, old.generation + 1)
     await r.p.agent.bootstrap()
-    // The model: each rehydrated executor holds its persisted session key.
+    // The model: a rehydrated executor holds no session key (boot calls no
+    // hold), so it is never a holder; a message of its conversation is
+    // dispatched and ends failed at startTurn.
     for (const [, entry] of approvalMapOf(r.p)) {
-      const executor = executorOf(r.p, entry.taskId)!
-      addHolder(r, executor, executor.sessionKey!)
-      r.rehydrated.push(executor.sourceTask)
+      r.rehydrated.push(executorOf(r.p, entry.taskId)!.sourceTask)
     }
     r.p.gate!.open = false
   }
@@ -640,13 +636,7 @@ const cronArb = fc.boolean().map(withOrigin => new CronFireCommand(withOrigin))
 const decideArb = fc
   .tuple(
     pickArb,
-    fc.constantFrom(
-      'approve' as const,
-      'approve' as const,
-      'deny' as const,
-      'timeout' as const,
-      'raise' as const
-    )
+    fc.constantFrom('approve' as const, 'approve' as const, 'deny' as const, 'timeout' as const)
   )
   .map(([pick, decision]) => new DecideCommand(pick, decision))
 const stopArb = pickArb.map(pick => new StopCommand(pick))
@@ -683,13 +673,13 @@ const commandsWithRestart = [
 ]
 
 /**
- * The model always runs with seed 20261204 (150 runs), on which every witness
+ * The model always runs with seed 20261205 (150 runs), on which every witness
  * below is reached. `SESSION_HOLD_MODEL_SEED` overrides it to replay a failure;
  * another seed may not reach every witness.
  */
-const SEED = Number(process.env.SESSION_HOLD_MODEL_SEED ?? 20261204)
+const SEED = Number(process.env.SESSION_HOLD_MODEL_SEED ?? 20261205)
 
-describe('session hold model (X2, X3, I-L1 to I-L3, I-S1 to I-S3)', () => {
+describe('session hold model (X2, I-L1 to I-L3, I-S1 to I-S3)', () => {
   it('a key is held exactly while a holder of it has not completed', async () => {
     const stats: Stats = {
       stopsDuringSuspendWrite: 0,

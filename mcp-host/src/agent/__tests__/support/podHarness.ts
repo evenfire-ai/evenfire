@@ -1,5 +1,5 @@
 /**
- * The pod harness of the session-lock and X18 scenario tests: a real
+ * The pod harness of the session-hold scenario and model tests: a real
  * `AgentStateMachine`, `TaskLifecycle`, `MessageQueue`, `SessionProcessor`,
  * approval gate and SQLite store, with the LLM and the HTTP tool's network
  * call doubled. A recording wrapper on the store records every persist call,
@@ -7,18 +7,16 @@
  * below the store, at the persist queue, so the store's own failure path runs.
  *
  * A test file that uses it calls `usePodHarness()` at its top level and
- * declares the `core/net/ssrf` mock (see `approvalModeRaiseCancel.test.ts`).
+ * declares the `core/net/ssrf` mock (see `sessionHold.scenarios.test.ts`).
  * It lives outside any `*.test.ts` file so a test file can import it without
  * registering another file's suites, hooks and module mocks.
  */
 import { afterEach, beforeEach, expect, vi } from 'vitest'
-import Database from 'better-sqlite3'
 import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import { config as appConfig } from '../../../config'
 import type { ApprovalMode } from '../../../core/approval/approvalMode'
-import { MODE_RAISE_CANCELLED_TURN_RESPONSE } from '../../../core/conversation/conversation'
 import {
   type StoreHandle,
   createInProcessWorker,
@@ -36,19 +34,16 @@ import { TaskLifecycle } from '../../../lifecycle/taskLifecycle'
 import type { SingleTurnProvider } from '../../../llm/types'
 import { MessageQueue } from '../../../queue'
 import type { Task } from '../../../queue/types'
-import type { IncomingMessage, MessageResponse } from '../../../server/types'
+import type { IncomingMessage } from '../../../server/types'
 import { SessionProcessor, serializeSessionKey } from '../../../session'
-import { type IncomingAdmission, createIncomingAdmission } from '../../incomingAdmission'
 import { AgentStateMachine } from '../../stateMachine'
-import { REQUEST_CANCELLED_TEXT, type TaskExecutor } from '../../taskExecutor'
+import type { TaskExecutor } from '../../taskExecutor'
 
 const usage = { input_tokens: 1, output_tokens: 1, total_tokens: 2 }
-export const CHAT = 'chat-raise'
+export const CHAT = 'chat-hold'
 export const AGENT_NAME = 'desk-agent'
 export const CANCEL_LITERAL = '[Task cancelled by user before completion]'
-/** The usual reply of a command that stores allow_all with an effective allow_all. */
-export const ALLOW_ALL_REPLY = 'Approval mode is allow_all. Effective mode is allow_all.'
-export const HOST_REF = 'raise-host'
+export const HOST_REF = 'hold-host'
 
 export function policy(
   ceiling: ApprovalMode = 'allow_all',
@@ -82,7 +77,7 @@ export function usePodHarness(): void {
   beforeEach(() => {
     appConfig.enableApproval = true
     vi.mocked(requestPinned).mockClear()
-    dir = fs.mkdtempSync(path.join(os.tmpdir(), 'clerum-raise-cancel-'))
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), 'clerum-session-hold-'))
     dbPath = path.join(dir, 'state.db')
   })
 
@@ -112,11 +107,6 @@ export function setHarnessDbPath(next: string): void {
 /** Drops a handle the caller closed itself (a crash) from the cleanup list. */
 export function forgetHandle(handle: StoreHandle): void {
   handles.splice(handles.indexOf(handle), 1)
-}
-
-/** The next value of the global sequence that orders persist calls and their settling. */
-export function nextSeq(): number {
-  return ++seq
 }
 
 /** The URL the HTTP tool of message `text` calls: one per message, so a run is attributable. */
@@ -204,7 +194,6 @@ const PERSIST_METHODS = [
   'persistTurnComplete',
   'persistTurnCancel',
   'persistTurnFail',
-  'persistApprovalMode',
   'persistSuspend',
   'persistApprovalResolved',
 ] as const
@@ -231,12 +220,7 @@ export interface Pod {
   faults: Faults
   /** When set, `persistApprovalResolved` hands its promise here (hold or scheduler). */
   holdResolution?: (promise: Promise<void>) => Promise<void>
-  /** When set, `persistApprovalMode` hands its promise here. */
-  holdModeWrite?: (promise: Promise<void>) => Promise<void>
   holds: Map<string, Promise<void>>
-  admission: IncomingAdmission
-  /** The admission's dispatch of an ordinary message; unset, a dispatch throws. */
-  dispatch?: (msg: IncomingMessage) => MessageResponse
   /** Counts restarts in the model test; 1 for every other pod. */
   generation: number
   /** Set by a crash: the pod makes no further persist call and no held write returns. */
@@ -323,9 +307,6 @@ export function pod(
       if (method === 'persistApprovalResolved' && p.holdResolution) {
         result = p.holdResolution(result)
       }
-      if (method === 'persistApprovalMode' && p.holdModeWrite) {
-        result = p.holdModeWrite(result)
-      }
       return result.then(
         value => {
           record.settled = 'resolved'
@@ -373,28 +354,6 @@ export function pod(
   })
   if (opts.withProcessor !== false) agent.setSessionProcessor(processor)
   agent.start()
-  const admission = createIncomingAdmission({
-    limits: { maxCount: 4, maxBytes: 1_000_000, maxFileBytes: 1_000_000 },
-    queueReady: () => true,
-    degradedReason: () => null,
-    hostProvider: () => 'claude',
-    getConversationByKey: async () => undefined,
-    resolveTaskModel: () => null,
-    resolveImageInput: () => undefined,
-    applySessionModelSelection: async () => {
-      throw new Error('a mode command never selects a model')
-    },
-    dispatch: msg => {
-      if (!p.dispatch) throw new Error('a mode command is never dispatched as a task')
-      return p.dispatch(msg)
-    },
-    fileReferenceGfs: () => ({ status: 'unsupported' }),
-    logger: { info: () => undefined, warn: () => undefined },
-    getConversationManager: () => agent.getConversationManager(),
-    approvalSnapshot: () => agent.approvalSnapshot(),
-    cancelWaitingApprovalForModeRaise: sessionKey =>
-      agent.cancelWaitingApprovalForModeRaise(sessionKey),
-  })
   Object.assign(p, {
     agent,
     lifecycle,
@@ -409,7 +368,6 @@ export function pod(
     runEvents,
     faults,
     holds,
-    admission,
     generation: opts.generation ?? 1,
   })
   return p
@@ -428,7 +386,7 @@ export function telegram(sender: string, content: string): IncomingMessage {
     channelId: CHAT,
     sender,
     timestamp: new Date().toISOString(),
-    messageId: `raise-${counter}`,
+    messageId: `hold-${counter}`,
     hostRef: HOST_REF,
     traceContext: trace(),
   }
@@ -444,7 +402,7 @@ export function rpc(userSub: string, chatId: string, content: string): IncomingM
     threadId: chatId,
     sender: userSub,
     timestamp: new Date().toISOString(),
-    messageId: `raise-${counter}`,
+    messageId: `hold-${counter}`,
     hostRef: HOST_REF,
     traceContext: trace(),
   }
@@ -479,14 +437,6 @@ export function send(p: Pod, msg: IncomingMessage): Task {
   expect(p.queue.admit(task)).toEqual({ admitted: true })
   p.processor.enqueue(keyOf(msg), task)
   return task
-}
-
-export function command(sender: string, mode: 'manual' | 'auto' | 'allow-all'): IncomingMessage {
-  return telegram(sender, `approval-mode ${mode}`)
-}
-
-export async function admitCommand(p: Pod, msg: IncomingMessage): Promise<MessageResponse> {
-  return await p.admission(msg)
 }
 
 export function executorOf(p: Pod, taskId: string): TaskExecutor | undefined {
@@ -552,15 +502,6 @@ export async function expectQueuedNotStarted(p: Pod, task: Task): Promise<void> 
   expect(lastTransition(p, task.id).status).toBe('pending')
 }
 
-export function readDb<T>(sql: string, ...params: unknown[]): T[] {
-  const db = new Database(dbPath, { readonly: true, fileMustExist: true })
-  try {
-    return db.prepare(sql).all(...params) as T[]
-  } finally {
-    db.close()
-  }
-}
-
 export function persistsOf(p: Pod, conversationId: string, ...methods: string[]): PersistRecord[] {
   return p.persists.filter(
     r => r.conversationId === conversationId && (methods.length === 0 || methods.includes(r.method))
@@ -571,80 +512,6 @@ export function conversationOf(p: Pod, sessionKey: string): Conversation {
   const conv = p.agent.getConversationManager().getSessionByKey(sessionKey)
   expect(conv).toBeDefined()
   return conv!
-}
-
-/**
- * The common outcome of a cancel: the request is gone and the task ended
- * cancelled, nothing ran its tool, the conversation is Idle and the session is
- * released. Returns the recorded resolution.
- */
-export async function expectCancelled(
-  p: Pod,
-  sessionKey: string,
-  card: { task: Task; requestId: string; executor: TaskExecutor; turn: Turn },
-  opts: { live: boolean }
-): Promise<PersistRecord> {
-  const conv = conversationOf(p, sessionKey)
-  expect(p.agent.getPendingApprovals().map(a => a.requestId)).not.toContain(card.requestId)
-  expect(approvalMapOf(p).has(card.requestId)).toBe(false)
-  expect(executorOf(p, card.task.id)).toBeUndefined()
-  expect(toolRunsFor(card.task.sourceMessage!.content)).toBe(0)
-  // The session is released; a queued message may already hold the conversation.
-  expect(conv.pending_approval?.request_id).not.toBe(card.requestId)
-  expect(conv.activeTaskId).not.toBe(card.task.id)
-  expect(isSuspended(p, sessionKey)).toBe(false)
-
-  const resolutions = persistsOf(p, conv.id, 'persistApprovalResolved').filter(
-    r => r.args[0] === card.requestId
-  )
-  expect(resolutions).toHaveLength(1)
-  const [resolution] = resolutions
-  expect(resolution.args).toEqual([card.requestId, 'deny'])
-  expect(resolution.state).toBe(ConversationState.Idle)
-  const boundary = persistsOf(p, conv.id, 'persistTurnCancel')
-  expect(boundary.length).toBeGreaterThan(0)
-  // Turn boundary first, resolution second.
-  expect(boundary[boundary.length - 1].seq).toBeLessThan(resolution.seq)
-  // In memory, the cancelled turn holds the synthetic response.
-  expect(card.turn.response).toBe(MODE_RAISE_CANCELLED_TURN_RESPONSE)
-
-  expect(card.executor.executorState).toBe('completed')
-  await expect(
-    Promise.race([
-      card.executor.waitForCompletion().then(() => 'resolved'),
-      new Promise(resolve => setTimeout(() => resolve('timed out'), 2_000)),
-    ])
-  ).resolves.toBe('resolved')
-  if (opts.live) {
-    expect(lastTransition(p, card.task.id)).toEqual({
-      status: 'cancelled',
-      reason: 'user_requested',
-    })
-    expect(p.responses.get(card.task.id)).toContain(REQUEST_CANCELLED_TEXT)
-    expect(p.completed).not.toContain(card.task.id)
-    const runId = card.task.traceContext!.runId
-    // Witness: the cancelled task's own run events were recorded under its run id.
-    expect(p.runEvents.some(e => e.runId === runId && e.eventType === 'run_start')).toBe(true)
-    expect(
-      p.runEvents.some(
-        e => e.runId === runId && e.eventType === 'run_end' && e.status === 'succeeded'
-      )
-    ).toBe(false)
-  }
-  return resolution
-}
-
-/** The queued message ran to completion, with its own task:completed and succeeded run_end. */
-export async function expectQueuedRan(p: Pod, task: Task): Promise<void> {
-  await expectCompleted(p, task)
-  const runId = task.traceContext!.runId
-  await vi.waitFor(() =>
-    expect(
-      p.runEvents.some(
-        e => e.runId === runId && e.eventType === 'run_end' && e.status === 'succeeded'
-      )
-    ).toBe(true)
-  )
 }
 
 /** Holds the SQLite worker's messages until released, in posting order. */

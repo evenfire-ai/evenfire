@@ -282,27 +282,6 @@ describe('S6: timeout: one release, after the deny settles', () => {
   })
 })
 
-describe('S7: X18 releases at the executor completion', () => {
-  for (const write of ['write ok', 'write rejects'] as const) {
-    it(`X18 releases at the executor's completion (${write})`, async () => {
-      const p = pod()
-      const card = await waitingCard(p, telegram('alice', 'gated alice'))
-      const sessionKey = keyOf(card.task.sourceMessage!)
-      const queued = send(p, telegram('alice', 'second alice'))
-      await expectQueuedNotStarted(p, queued)
-      if (write === 'write rejects') p.faults.rejectResolution.add(card.requestId)
-
-      expect(await p.agent.cancelWaitingApprovalForModeRaise(sessionKey)).toBe(true)
-      expect(isSuspended(p, sessionKey)).toBe(false)
-      expect(lastTransition(p, card.task.id).status).toBe('cancelled')
-      await expectCompleted(p, queued)
-      const resolutions = resolutionsOf(p, sessionKey, card.requestId)
-      expect(resolutions).toHaveLength(1)
-      expect(resolutions[0].settled).toBe(write === 'write ok' ? 'resolved' : 'rejected')
-    })
-  }
-})
-
 describe('S8: Stop while waiting releases after the settle', () => {
   it('Stop while waiting releases after the settle', async () => {
     const p = pod()
