@@ -586,11 +586,18 @@ export class TaskExecutor {
    * revocation or unlink->relink. Unlike ordinary cancellation, identity-abort
    * skips `cancelTurn` / `persistTurnCancel` (never resurrecting an ended
    * session back to `'idle'`) and suppresses response/error disclosure.
+   * It writes no lifecycle transition: the reconcile that calls it does.
    */
   abortForIdentity(reason: 'identity_revoked' | 'identity_changed'): void {
+    const suspended = this.state === 'waiting_approval'
     this.identityAbortReason = reason
     if (!this.abortController.signal.aborted) {
       this.abortController.abort(new Error(reason))
+    }
+    if (suspended) {
+      // A suspended run has already returned, so its finally block will not
+      // re-enter. Join owner release and completion explicitly, as abort() does.
+      void this.settleGfsRetentionOwner().then(() => this.resolveCompletion?.())
     }
   }
 
