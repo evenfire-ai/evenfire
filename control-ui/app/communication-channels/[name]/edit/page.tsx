@@ -284,7 +284,7 @@ export default function EditCommunicationChannelPage() {
     // one: that would make it unreachable through all three provider tabs.
     // "Has a provider" is read from the spec a save would write, so the guard
     // and the PUT body cannot disagree: a provider the save would drop does not
-    // count, and a stale annotation alone is not a provider.
+    // count, so a stale Slack label on a spec without Slack settings is not one.
     const hasProvider = (value: DraftState) => {
       const providerSpec = buildCommunicationChannelSpec(value)
       return Boolean(providerSpec.telegram || providerSpec.slack || providerSpec.teams)
