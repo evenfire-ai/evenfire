@@ -2195,9 +2195,7 @@ export class ChannelReader {
           startResultPollingFallback,
           updateStatusAfterDecision: content => {
             resetPollDeadline()
-            // A decision that lands after the answer, or while it is being
-            // posted, must not turn progress edits back on.
-            if (!finalDelivered && !terminalDeliveryStarted) acceptProgressUpdates = true
+            acceptProgressUpdates = true
             return editStatus(content, 'status')
           },
         })
@@ -2322,9 +2320,7 @@ export class ChannelReader {
             return true
           } catch (err) {
             terminalDeliveryStarted = false
-            // A throw after the answer was posted (the attachment send) must
-            // not let a later progress event replace the answer.
-            if (!finalDelivered) acceptProgressUpdates = true
+            acceptProgressUpdates = true
             throw err
           }
         })()
@@ -2483,15 +2479,13 @@ export class ChannelReader {
               }
             } catch (err) {
               logCaughtError('error', 'terminal_result_fetch_failed', err, { taskId })
-              // A throw after the answer was posted (the attachment send)
-              // leaves the answer on screen: no restart, no status edit.
-              if (!finalDelivered) {
-                startResultPollingFallback()
-                await editStatus(
-                  formatFinalMessage(streamSteps(), 'Final response is still syncing.'),
-                  'status'
-                )
-              }
+              // After the answer the status edit is refused by editStatus and the
+              // loop exits at once.
+              startResultPollingFallback()
+              await editStatus(
+                formatFinalMessage(streamSteps(), 'Final response is still syncing.'),
+                'status'
+              )
             }
           }
           // Belt-and-braces close: the SSE IIFE closes itself on terminal
