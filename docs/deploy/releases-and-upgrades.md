@@ -795,6 +795,32 @@ result-download button (posted by a release built before mid-July 2026)
 accepts one click per message for 10 minutes; another person's click in that
 time is ignored and can be repeated after the rollout.
 
+This release changes which messages share an agent session, and sessions are
+not migrated. A conversation in progress in a Slack direct message with
+`replyInThreads: true`, a Teams personal or group chat, a thread in a Slack
+channel, private channel or group DM with `replyInThreads` false or unset, or a
+Teams channel thread continues in a new session, without its earlier turns.
+Slack direct messages with `replyInThreads` false or unset keep their session.
+
+- Slack direct messages and Teams personal or group chats: one session per
+  sender for the whole chat. Before, in Teams chats and in Slack direct
+  messages with `replyInThreads: true`, the session followed the message's
+  reply target, so a new message could start a session of its own (in Slack,
+  every new top-level message did). Slack direct messages with
+  `replyInThreads` false or unset already had one session per sender.
+- Slack channels, private channels and group DMs with `replyInThreads` false or
+  unset: a message inside a thread uses that thread's own session, and the
+  agent's reply is posted in that thread. Before, it shared the sender's channel
+  session. Workflow-approval decision notices still post at the top level.
+- Teams channels: one session per sender and thread, keyed by the thread's root
+  post.
+
+The Teams channel change starts when mcp-host rolls (step 1): from then on a
+Teams channel thread continues in a new session. The Slack direct message and
+Teams personal or group chat changes start when channel-reader rolls (step 2).
+The Slack channel thread change starts when workflow-approval-request-reader
+rolls (step 3).
+
 A Slack app built by hand that lacks the `message.channels` and `message.groups`
 bot event subscriptions, or the `channels:history` and `groups:history` bot
 scopes those events need, stops answering mentions in channels and private
