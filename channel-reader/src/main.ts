@@ -2234,22 +2234,15 @@ export class ChannelReader {
                       if (!messageTs) throw new Error('slack_post_failed')
                     },
                     uploadSnippet: async (filename, text) => {
-                      if (adapter instanceof SlackAdapter) {
-                        await adapter.uploadTextSnippet(
-                          responseChannelId,
-                          text,
-                          filename,
-                          this.replyTargetMessageId(msg),
-                          taskId
-                        )
-                        return
+                      if (!(adapter instanceof SlackAdapter)) {
+                        throw new Error('slack_adapter_required')
                       }
-                      await adapter.sendMessage(
+                      await adapter.uploadTextSnippet(
                         responseChannelId,
                         text,
+                        filename,
                         this.replyTargetMessageId(msg),
-                        undefined,
-                        { runId: taskId }
+                        taskId
                       )
                     },
                     onApiError: (err, op) => {
