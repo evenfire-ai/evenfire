@@ -88,8 +88,11 @@ to its buttons: a tool approval ends with "Send /approve@<bot username> or
 /deny@<bot username>, or use the buttons.", and a workflow approval with "Send
 /approve@<bot username> to continue or /deny@<bot username> to cancel, or use
 the buttons.". When the bot's username is not known, the approval message ends
-with "Use the approval buttons to continue or cancel." instead. A command that
-names the bot decides whether you send it as a reply to the approval message
+with "Use the approval buttons to continue or cancel." instead. When several
+bots of the group receive the message that asks for the approval, the approval
+message each bot posts never teaches another bot's commands: it names the bot
+that posts it, or ends with "Use the approval buttons to continue or cancel.".
+A command that names the bot decides whether you send it as a reply to the approval message
 or as a new message. In a forum supergroup, send it in the topic of the
 approval message. In a private chat the approval message shows the bare
 commands, and a bare command decides.

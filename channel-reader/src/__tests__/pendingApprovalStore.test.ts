@@ -999,6 +999,37 @@ describe('S33: one chat message through bots A and B, one task id', () => {
     expect(pressBAgain.map(reply => reply.content)).toEqual([NO_PENDING_REPLY])
     expect(decisions(h)).toHaveLength(2)
   })
+
+  it("B's prompt teaches /approve@bot_b although mcp-host wrote the sentence for bot_a (R4-L1)", async () => {
+    const h = harness()
+    // mcp-host writes the prompt once, for the bot whose copy started the task
+    // (stateMachine.ts:1135-1140), and returns the same text to B
+    // (mcp-host/src/main.ts:2464-2478).
+    const toolSentenceForBotA = (
+      JSON.parse(
+        readFileSync(
+          resolve(__dirname, '../../../tests/contracts/telegram-group-approval-sentences.json'),
+          'utf8'
+        )
+      ) as { botUsername: string; toolSentence: string }
+    ).toolSentence
+    const head = 'Tool `shell_exec` requires approval. Parameters: {"command":"ls"}. '
+    tasks.set('task-shared', {
+      requestId: 'approval-shared',
+      userId: String(SENDER.id),
+      serverText: `${head}${toolSentenceForBotA}`,
+    })
+    const chatMessage = update(BASIC_GROUP, 'run the tool')
+    const promptA = await triggerTelegramThroughStream(h, BOT_A, chatMessage, 'task-shared')
+    const promptB = await triggerTelegramThroughStream(h, BOT_B, chatMessage, 'task-shared')
+    expect(promptA.content).toBe(`${head}${toolSentenceForBotA}`)
+    expect(promptB.content).toBe(`${head}Send /approve@bot_b or /deny@bot_b, or use the buttons.`)
+
+    // The command B's prompt teaches, typed as a new message, decides through B.
+    const typed = await telegramText(h, BOT_B, update(BASIC_GROUP, '/approve@bot_b'))
+    expect(decisions(h)).toEqual([['approve', 'approval-shared']])
+    expect(typed.map(reply => reply.content)).toEqual(['Approved `Shell`. Processing...'])
+  })
 })
 
 // ── S16: a refusal with the code removes the stale entry ─────────────────────

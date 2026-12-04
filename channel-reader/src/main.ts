@@ -1,10 +1,13 @@
 import { randomBytes } from 'node:crypto'
 import http from 'node:http'
 import {
+  TELEGRAM_GROUP_BUTTONS_ONLY_SENTENCE,
   type ToolApprovalDecision,
   parseApprovalTextCommand,
   telegramGroupApprovalCommandNotice,
   telegramGroupApprovalCommands,
+  telegramGroupPromptForReceivingBot,
+  telegramGroupToolApprovalSentence,
 } from './approvalTextCommand'
 import { validateCommunicationChannelConfig } from './channelConfigValidation'
 import { EmailAdapter, SlackAdapter, TeamsAdapter, TelegramAdapter } from './channels'
@@ -287,10 +290,13 @@ function readShellCard(value: unknown): ShellCardDescriptor | undefined {
  * a typed command decides only when it names the receiving bot, so a prompt
  * there teaches `/approve@<username>`; when the bot's username is not known it
  * teaches the buttons only. Everywhere else prompts keep their bare commands.
+ * mcp-host writes one prompt per task for the bot that started it, so a prompt
+ * another bot of the same group posts is rewritten for the receiving bot
+ * (approvalPromptText).
  */
 type PromptCommandAddressing =
   | { kind: 'not-telegram-group' }
-  | { kind: 'telegram-group'; commands: { approve: string; deny: string } }
+  | { kind: 'telegram-group'; username: string; commands: { approve: string; deny: string } }
   | { kind: 'telegram-group-without-username' }
 
 function promptCommandAddressing(msg: Message): PromptCommandAddressing {
@@ -300,7 +306,7 @@ function promptCommandAddressing(msg: Message): PromptCommandAddressing {
   }
   const username = msg.providerIdentity?.providerTarget?.providerBotUsername?.trim()
   return username
-    ? { kind: 'telegram-group', commands: telegramGroupApprovalCommands(username) }
+    ? { kind: 'telegram-group', username, commands: telegramGroupApprovalCommands(username) }
     : { kind: 'telegram-group-without-username' }
 }
 
@@ -326,6 +332,28 @@ function withShellCardNotice(
   if (notification.includes(sentence)) return notification
   const trimmed = notification.trimEnd()
   return trimmed ? `${trimmed} ${sentence}` : sentence
+}
+
+/**
+ * The text of an approval prompt posted in reply to `msg`. In a Telegram group
+ * the group sentence mcp-host wrote for another bot is first replaced with the
+ * sentence for the receiving bot (telegramGroupPromptForReceivingBot); then the
+ * shell card sentence is appended (withShellCardNotice).
+ */
+function approvalPromptText(
+  notification: string,
+  shellCard: ShellCardDescriptor | undefined,
+  msg: Message
+): string {
+  const addressing = promptCommandAddressing(msg)
+  const addressed =
+    addressing.kind === 'not-telegram-group'
+      ? notification
+      : telegramGroupPromptForReceivingBot(
+          notification,
+          addressing.kind === 'telegram-group' ? addressing.username : null
+        )
+  return withShellCardNotice(addressed, shellCard, msg)
 }
 
 /** Absent on the wire means the card may store a grant. Only explicit false hides it. */
@@ -518,7 +546,7 @@ function renderedApprovalPrompt(
   actionToken: string
 ): { notification: string; options?: SendMessageOptions } {
   const shellCard = readShellCard(approval.shellCard)
-  const notification = withShellCardNotice(approval.notification, shellCard, msg)
+  const notification = approvalPromptText(approval.notification, shellCard, msg)
   return {
     notification,
     options: toolApprovalMessageOptions(
@@ -2424,7 +2452,7 @@ export class ChannelReader {
             return editStatus(content)
           },
         })
-        const notification = withShellCardNotice(params.notification, params.shellCard, msg)
+        const notification = approvalPromptText(params.notification, params.shellCard, msg)
         await editStatus(
           notification,
           false,
@@ -2560,14 +2588,15 @@ export class ChannelReader {
           // Approval needed. Fetch the server-formatted notification (which
           // includes tool parameters) once. If the cache hasn't been written
           // yet (sub-ms micro-race), fall back to a generic notification.
-          // In a Telegram group it uses mcp-host's group sentences.
+          // In a Telegram group it uses the group sentences for the receiving
+          // bot, the same text mcp-host writes.
           const addressing = promptCommandAddressing(msg)
           let notification =
             `Tool \`${suspended.toolName}\` requires approval. ` +
             (addressing.kind === 'telegram-group'
-              ? `Send ${addressing.commands.approve} or ${addressing.commands.deny}, or use the buttons.`
+              ? telegramGroupToolApprovalSentence(addressing.username)
               : addressing.kind === 'telegram-group-without-username'
-                ? 'Use the approval buttons to continue or cancel.'
+                ? TELEGRAM_GROUP_BUTTONS_ONLY_SENTENCE
                 : msg.channelType === 'slack'
                   ? `Reply \\approve or \\deny to this message.`
                   : msg.channelType === 'teams'
