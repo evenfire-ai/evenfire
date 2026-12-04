@@ -4,6 +4,7 @@ import {
   type ToolApprovalDecision,
   parseApprovalTextCommand,
   telegramGroupApprovalCommandNotice,
+  telegramGroupApprovalCommands,
 } from './approvalTextCommand'
 import { validateCommunicationChannelConfig } from './channelConfigValidation'
 import { EmailAdapter, SlackAdapter, TeamsAdapter, TelegramAdapter } from './channels'
@@ -109,6 +110,11 @@ interface ProcessedProviderEvent {
 
 /** Stale approval entries are cleaned up after this interval. */
 const PENDING_APPROVAL_TTL_MS = 10 * 60 * 1000 // 10 minutes
+/**
+ * The code mcp-host sends with a refused decision for a request that can no
+ * longer be decided: unknown, no longer waiting, or expired.
+ */
+const APPROVAL_NOT_PENDING_CODE = 'approval_not_pending'
 const RESULT_POLL_FALLBACK_INTERVAL_MS = 2 * 1000
 const RESULT_POLL_FALLBACK_TIMEOUT_MS = 30 * 60 * 1000
 /** Telegram and Slack can redeliver the same provider event while poll offsets settle. */
@@ -248,10 +254,51 @@ function readShellCard(value: unknown): ShellCardDescriptor | undefined {
   }
 }
 
-function withShellCardNotice(notification: string, shellCard?: ShellCardDescriptor): string {
-  if (!shellCard || notification.includes(SHELL_CARD_ONCE_NOTICE)) return notification
+/**
+ * How the approval commands are named in a prompt sent in reply to a message.
+ * In a Telegram group or supergroup several of our bots can share the chat and
+ * a typed command decides only when it names the receiving bot, so a prompt
+ * there teaches `/approve@<username>`; when the bot's username is not known it
+ * teaches the buttons only. Everywhere else prompts keep their bare commands.
+ */
+type PromptCommandAddressing =
+  | { kind: 'not-telegram-group' }
+  | { kind: 'telegram-group'; commands: { approve: string; deny: string } }
+  | { kind: 'telegram-group-without-username' }
+
+function promptCommandAddressing(msg: Message): PromptCommandAddressing {
+  const chatType = msg.providerIdentity?.providerChannelType
+  if (msg.channelType !== 'telegram' || (chatType !== 'group' && chatType !== 'supergroup')) {
+    return { kind: 'not-telegram-group' }
+  }
+  const username = msg.providerIdentity?.providerTarget?.providerBotUsername?.trim()
+  return username
+    ? { kind: 'telegram-group', commands: telegramGroupApprovalCommands(username) }
+    : { kind: 'telegram-group-without-username' }
+}
+
+/**
+ * The prompt text of a shell card: the notification with the sentence that
+ * teaches the one-time command appended once. In a Telegram group the sentence
+ * names the receiving bot (`/approve@<u> allows this command once.`); when the
+ * bot's username is not known nothing is appended and the buttons remain.
+ * `msg` is the message the prompt answers.
+ */
+function withShellCardNotice(
+  notification: string,
+  shellCard: ShellCardDescriptor | undefined,
+  msg: Message
+): string {
+  if (!shellCard) return notification
+  const addressing = promptCommandAddressing(msg)
+  if (addressing.kind === 'telegram-group-without-username') return notification
+  const sentence =
+    addressing.kind === 'telegram-group'
+      ? `${addressing.commands.approve} allows this command once.`
+      : SHELL_CARD_ONCE_NOTICE
+  if (notification.includes(sentence)) return notification
   const trimmed = notification.trimEnd()
-  return trimmed ? `${trimmed} ${SHELL_CARD_ONCE_NOTICE}` : SHELL_CARD_ONCE_NOTICE
+  return trimmed ? `${trimmed} ${sentence}` : sentence
 }
 
 /** Absent on the wire means the card may store a grant. Only explicit false hides it. */
@@ -420,8 +467,19 @@ function toolApprovalMessageOptions(
   return undefined
 }
 
+/**
+ * The mcp-host session a message belongs to: the four fields rpcClient sends
+ * with it, from which mcp-host builds its session key
+ * `<sender>:<channelType>:<channelId>[:<threadId>]`
+ * (mcp-host/src/agent/taskExecutor.ts:491-503).
+ */
+function mcpHostSessionOf(msg: Message): string {
+  return JSON.stringify([msg.sender, msg.channelType, msg.channelId, msg.threadId ?? ''])
+}
+
+/** The prompt for a synchronous waiting approval; `msg` is the message it answers. */
 function renderedApprovalPrompt(
-  channelType: Message['channelType'],
+  msg: Message,
   approval: {
     notification: string
     alwaysApproveAllowed?: false
@@ -430,11 +488,11 @@ function renderedApprovalPrompt(
   actionToken: string
 ): { notification: string; options?: SendMessageOptions } {
   const shellCard = readShellCard(approval.shellCard)
-  const notification = withShellCardNotice(approval.notification, shellCard)
+  const notification = withShellCardNotice(approval.notification, shellCard, msg)
   return {
     notification,
     options: toolApprovalMessageOptions(
-      channelType,
+      msg.channelType,
       notification,
       actionToken,
       lastingGrantAllowed(approval),
@@ -525,7 +583,11 @@ export class ChannelReader {
   private credentialsResolver: {
     resolve(cc: CommunicationChannelCRD): Promise<ResolvedCredentials>
   } | null
-  /** Pending approvals keyed by provider conversation/thread and sender. */
+  /**
+   * Pending approvals keyed by the receiving bot's scope and the task id
+   * (pendingApprovalStoreKey). Insertion order is recency: storePendingApproval
+   * moves a re-stored entry to the end.
+   */
   private pendingApprovals: Map<string, PendingApprovalState> = new Map()
   /**
    * Recently processed provider events keyed by the stable provider event id
@@ -1784,9 +1846,8 @@ export class ChannelReader {
           if (response.success && response.status === 'waiting_approval' && response.approval) {
             const { taskId, requestId, userId } = response.approval
             console.log(`[Main] Tool approval needed (task: ${taskId}, request: ${requestId})`)
-            const approvalKey = this.pendingApprovalKey(msg)
             const actionToken = newToolApprovalActionToken()
-            this.pendingApprovals.set(approvalKey, {
+            this.storePendingApproval(msg, {
               taskId,
               requestId,
               userId,
@@ -1797,7 +1858,7 @@ export class ChannelReader {
               actionToken,
               ...lastingGrantState(response.approval),
             })
-            const prompt = renderedApprovalPrompt(msg.channelType, response.approval, actionToken)
+            const prompt = renderedApprovalPrompt(msg, response.approval, actionToken)
             await this.sendReply(msg, prompt.notification, undefined, prompt.options)
           } else if (response.success && response.response) {
             console.log('[Main] mcp-host response:')
@@ -1822,9 +1883,8 @@ export class ChannelReader {
         if (response.success && response.status === 'waiting_approval' && response.approval) {
           const { taskId, requestId, userId } = response.approval
           console.log(`[Main] Tool approval needed (task: ${taskId}, request: ${requestId})`)
-          const approvalKey = this.pendingApprovalKey(msg)
           const actionToken = newToolApprovalActionToken()
-          this.pendingApprovals.set(approvalKey, {
+          this.storePendingApproval(msg, {
             taskId,
             requestId,
             userId,
@@ -1835,7 +1895,7 @@ export class ChannelReader {
             actionToken,
             ...lastingGrantState(response.approval),
           })
-          const prompt = renderedApprovalPrompt(msg.channelType, response.approval, actionToken)
+          const prompt = renderedApprovalPrompt(msg, response.approval, actionToken)
           await this.sendReply(msg, prompt.notification, undefined, prompt.options)
         } else if (response.success && response.response) {
           console.log('[Main] mcp-host response:')
@@ -2001,7 +2061,12 @@ export class ChannelReader {
 
   private pendingApprovalKey(msg: Message): string {
     let threadId = ''
-    if (msg.channelType === 'telegram' || msg.channelType === 'slack') {
+    if (msg.channelType === 'telegram') {
+      // The forum topic only: a reply-chain `message_thread_id` is set on some
+      // messages of a conversation and not on others, so a command sent as a
+      // new message and its prompt would land in different slots.
+      threadId = msg.telegramForumTopicId || ''
+    } else if (msg.channelType === 'slack') {
       threadId = msg.threadId || ''
     } else if (
       msg.channelType === 'teams' &&
@@ -2010,6 +2075,25 @@ export class ChannelReader {
       threadId = msg.threadId || ''
     }
     return [this.pendingApprovalChannelScope(msg), threadId, msg.sender].join(':')
+  }
+
+  /**
+   * The entry a typed command decides: of the entries whose prompt answered a
+   * message in the command's slot, the one stored last. A typed command carries
+   * no token, so it cannot say which prompt it answers; the most recent prompt
+   * is the one the user saw last. Entries stored in the same millisecond keep
+   * their store order: the later one wins.
+   */
+  private latestPendingApprovalInSlot(msg: Message): [string, PendingApprovalState] | null {
+    const slot = this.pendingApprovalKey(msg)
+    let latest: [string, PendingApprovalState] | null = null
+    for (const [key, pending] of this.pendingApprovals) {
+      if (this.pendingApprovalKey(pending.originalMessage) !== slot) continue
+      if (!latest || pending.createdAt.getTime() >= latest[1].createdAt.getTime()) {
+        latest = [key, pending]
+      }
+    }
+    return latest
   }
 
   private pendingApprovalByActionToken(
@@ -2029,16 +2113,49 @@ export class ChannelReader {
     return null
   }
 
-  private clearPendingApprovalForTask(msg: Message, taskId: string): void {
-    const channelScope = this.pendingApprovalChannelScope(msg)
+  /**
+   * The store key of an entry: the receiving bot's scope and the task id. The
+   * task id alone is not unique across bots: when two of our bots forward one
+   * chat message, mcp-host answers the second delivery with the task id of the
+   * first (mcp-host/src/messageHandler.ts:414-421), and each bot keeps its own
+   * entry for that task.
+   */
+  private pendingApprovalStoreKey(msg: Message, taskId: string): string {
+    return JSON.stringify([this.pendingApprovalChannelScope(msg), taskId])
+  }
+
+  /**
+   * Store the entry of a prompt sent in reply to `msg`, after deleting the
+   * entries of other tasks that it retires:
+   * - those of the same mcp-host session, under every bot scope. mcp-host runs
+   *   one task per session and locks the session while its request waits, so
+   *   a new prompt in the session proves the earlier requests are resolved.
+   *   An entry of the same task under another bot scope is the other copy of
+   *   a duplicate delivery and stays.
+   * - on email, whose prompts have no buttons, those of the same slot, so a
+   *   slot holds one entry there.
+   * The entry is moved to the end of the store, which keeps store order equal
+   * to recency for latestPendingApprovalInSlot.
+   */
+  private storePendingApproval(msg: Message, entry: PendingApprovalState): void {
+    const session = mcpHostSessionOf(msg)
+    const slot = this.pendingApprovalKey(msg)
     for (const [key, pending] of this.pendingApprovals) {
-      if (
-        pending.taskId === taskId &&
-        this.pendingApprovalChannelScope(pending.originalMessage) === channelScope
-      ) {
+      if (pending.taskId === entry.taskId) continue
+      const other = pending.originalMessage
+      if (mcpHostSessionOf(other) === session) this.pendingApprovals.delete(key)
+      else if (msg.channelType === 'email' && this.pendingApprovalKey(other) === slot) {
         this.pendingApprovals.delete(key)
       }
     }
+    const key = this.pendingApprovalStoreKey(msg, entry.taskId)
+    this.pendingApprovals.delete(key)
+    this.pendingApprovals.set(key, entry)
+  }
+
+  /** Delete the entry of `taskId` stored for the bot that received `msg`. */
+  private clearPendingApprovalForTask(msg: Message, taskId: string): void {
+    this.pendingApprovals.delete(this.pendingApprovalStoreKey(msg, taskId))
   }
 
   private replyTargetMessageId(msg: Message): string | undefined {
@@ -2110,9 +2227,8 @@ export class ChannelReader {
       if (response.success && response.status === 'waiting_approval' && response.approval) {
         const { taskId, requestId, userId } = response.approval
         console.log(`[Main] Tool approval needed (task: ${taskId}, request: ${requestId})`)
-        const approvalKey = this.pendingApprovalKey(msg)
         const actionToken = newToolApprovalActionToken()
-        this.pendingApprovals.set(approvalKey, {
+        this.storePendingApproval(msg, {
           taskId,
           requestId,
           userId,
@@ -2123,7 +2239,7 @@ export class ChannelReader {
           actionToken,
           ...lastingGrantState(response.approval),
         })
-        const prompt = renderedApprovalPrompt(msg.channelType, response.approval, actionToken)
+        const prompt = renderedApprovalPrompt(msg, response.approval, actionToken)
         await this.sendReply(msg, prompt.notification, undefined, prompt.options)
       } else if (response.success && response.response) {
         await this.sendReply(msg, response.response, response.attachments)
@@ -2203,8 +2319,7 @@ export class ChannelReader {
         shellCard?: ShellCardDescriptor
         notificationRendered: boolean
       }): Promise<void> => {
-        const approvalKey = this.pendingApprovalKey(msg)
-        const existing = this.pendingApprovals.get(approvalKey)
+        const existing = this.pendingApprovals.get(this.pendingApprovalStoreKey(msg, taskId))
         if (approvalPromptDelivered && existing?.requestId === params.requestId) return
 
         approvalPromptDelivered = true
@@ -2215,7 +2330,7 @@ export class ChannelReader {
             : newToolApprovalActionToken()
 
         console.log(`[Main] Tool approval needed (task: ${taskId}, request: ${params.requestId})`)
-        this.pendingApprovals.set(approvalKey, {
+        this.storePendingApproval(msg, {
           taskId,
           requestId: params.requestId,
           userId: params.userId,
@@ -2231,7 +2346,7 @@ export class ChannelReader {
             return editStatus(content)
           },
         })
-        const notification = withShellCardNotice(params.notification, params.shellCard)
+        const notification = withShellCardNotice(params.notification, params.shellCard, msg)
         await editStatus(
           notification,
           false,
@@ -2367,13 +2482,19 @@ export class ChannelReader {
           // Approval needed. Fetch the server-formatted notification (which
           // includes tool parameters) once. If the cache hasn't been written
           // yet (sub-ms micro-race), fall back to a generic notification.
+          // In a Telegram group it uses mcp-host's group sentences.
+          const addressing = promptCommandAddressing(msg)
           let notification =
             `Tool \`${suspended.toolName}\` requires approval. ` +
-            (msg.channelType === 'slack'
-              ? `Reply \\approve or \\deny to this message.`
-              : msg.channelType === 'teams'
-                ? `Reply approve or deny to this message.`
-                : `Reply /approve or /deny to this message.`)
+            (addressing.kind === 'telegram-group'
+              ? `Send ${addressing.commands.approve} or ${addressing.commands.deny}, or use the buttons.`
+              : addressing.kind === 'telegram-group-without-username'
+                ? 'Use the approval buttons to continue or cancel.'
+                : msg.channelType === 'slack'
+                  ? `Reply \\approve or \\deny to this message.`
+                  : msg.channelType === 'teams'
+                    ? `Reply approve or deny to this message.`
+                    : `Reply /approve or /deny to this message.`)
           let notificationRendered = false
           let grantState: { alwaysApproveAllowed?: false } = {}
           let shellCard = readShellCard(suspended.shellCard)
@@ -2513,12 +2634,7 @@ export class ChannelReader {
     const contextualKey = this.pendingApprovalKey(msg)
     const matched = actionToken
       ? this.pendingApprovalByActionToken(msg, actionToken)
-      : this.pendingApprovals.has(contextualKey)
-        ? ([contextualKey, this.pendingApprovals.get(contextualKey)!] as [
-            string,
-            PendingApprovalState,
-          ])
-        : null
+      : this.latestPendingApprovalInSlot(msg)
     const approvalKey = matched?.[0] ?? contextualKey
     const pending = matched?.[1]
 
@@ -2542,10 +2658,13 @@ export class ChannelReader {
         pending.channelId
       )
       if (result.success) {
-        this.pendingApprovals.delete(approvalKey)
+        this.deletePendingApprovalIfHolds(approvalKey, requestId)
         await pending.updateStatusAfterDecision?.('Denied. The tool will not be executed.')
         await this.sendReply(msg, 'Denied. The tool will not be executed.')
       } else {
+        if (result.code === APPROVAL_NOT_PENDING_CODE) {
+          this.deletePendingApprovalIfHolds(approvalKey, requestId)
+        }
         await this.sendReply(msg, `Failed to send denial: ${result.error ?? 'unknown error'}`)
       }
       return
@@ -2572,11 +2691,16 @@ export class ChannelReader {
           pending.channelId
         )
     if (!result.success) {
+      // mcp-host will never decide this request: forget it, so the next
+      // command reaches the live request of the slot.
+      if (result.code === APPROVAL_NOT_PENDING_CODE) {
+        this.deletePendingApprovalIfHolds(approvalKey, requestId)
+      }
       await this.sendReply(msg, `Failed to send approval: ${result.error ?? 'unknown error'}`)
       return
     }
 
-    this.pendingApprovals.delete(approvalKey)
+    this.deletePendingApprovalIfHolds(approvalKey, requestId)
     // The Host ignores a lasting grant on an exact-invocation card. Do not tell
     // the user one was stored when this card was marked unable to store it.
     const acknowledgement =
@@ -2590,6 +2714,18 @@ export class ChannelReader {
     // delivery path. The fallback starts only after approval, so a stream that
     // closes before terminal cannot strand a completed task result.
     pending.startResultPollingFallback?.()
+  }
+
+  /**
+   * Delete the entry under `approvalKey` only while it still holds `requestId`.
+   * The decision RPC is awaited, and during that wait the same task can store
+   * its next request under the same key; that newer entry must stay. Used
+   * after a decision succeeds and after mcp-host refuses one as not pending.
+   */
+  private deletePendingApprovalIfHolds(approvalKey: string, requestId: string): void {
+    if (this.pendingApprovals.get(approvalKey)?.requestId === requestId) {
+      this.pendingApprovals.delete(approvalKey)
+    }
   }
 
   /**
