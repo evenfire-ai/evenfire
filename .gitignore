@@ -67,6 +67,9 @@ internal-scripts/
 # Desktop app build artifacts
 desktop-app/dist/
 desktop-app/ui-dist/
+desktop-app/dist-web-poc/
+desktop-app/ui-dist-web-poc/
+desktop-app/.web-poc-data/
 desktop-app/out/
 desktop-app/release/
 desktop-app/.vite/

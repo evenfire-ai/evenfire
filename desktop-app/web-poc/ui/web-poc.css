@@ -1,0 +1,17 @@
+/* Evenfire Web App POC overrides — hides desktop-only chrome & Apps on Web */
+
+/* Hide Electron window controls (min/max/close & macOS traffic lights) */
+.window-titlebar__controls {
+  display: none !important;
+}
+
+/* Remove Electron drag regions so normal browser interaction works */
+.window-titlebar,
+.window-titlebar * {
+  -webkit-app-region: no-drag !important;
+}
+
+/* Locked decision: hide Apps (EvenPages / EvenTasks) on Web initially */
+[data-testid='nav-sandbox-ui'] {
+  display: none !important;
+}

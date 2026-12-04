@@ -10,6 +10,8 @@
     "build": "npm run build:main && npm run build:renderer",
     "build:main": "tsc -p tsconfig.json",
     "build:renderer": "vite build --config ui/vite.config.ts",
+    "build:web-poc": "node ./web-poc/build-bff.mjs && vite build --config ui/vite.web-poc.config.ts",
+    "start:web-poc": "node ./dist-web-poc/server.mjs",
     "verify:electron": "node ./scripts/verify-electron-runtime.mjs",
     "icons:generate": "node ./scripts/generate-adaptive-icons.mjs",
     "test": "vitest run",
