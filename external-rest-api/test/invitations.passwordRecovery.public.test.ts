@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { type Server, createServer } from 'node:http'
+import { type IncomingMessage, type Server, createServer } from 'node:http'
 import { type AddressInfo } from 'node:net'
 import request from 'supertest'
 import { createApp } from '../src/app.js'
@@ -59,17 +59,37 @@ describe('password reset preview authority failures', () => {
     })
   }
 
+  type UpstreamTraffic = { previews: number; resetPosts: number; log: string[] }
+
+  /**
+   * Classify a request by what it is, not by arrival: only a GET for this attempt's proof is
+   * the preview, and any POST is a one-use reset. Unrelated traffic that reaches the stub's
+   * port is recorded but cannot change the counts (#1250). The log, with the proof
+   * redacted, is attached to the count assertions so a real duplicate is diagnosable.
+   */
+  function recordUpstream(req: IncomingMessage, traffic: UpstreamTraffic): void {
+    const path = (req.url || '').split('?')[0]!
+    traffic.log.push(
+      `${req.method} ${path.replaceAll(encodeURIComponent(recoveryProof), '<proof>')}`
+    )
+    if (req.method === 'POST') traffic.resetPosts += 1
+    else if (
+      req.method === 'GET' &&
+      path.endsWith(`/external/invitations/token/${encodeURIComponent(recoveryProof)}`)
+    ) {
+      traffic.previews += 1
+    }
+  }
+
   async function lookupInvitation() {
     return request(createApp()).get(`/api/v1/invitations/token/${recoveryProof}`)
   }
 
   it('sanitizes a non-JSON preview failure before any one-use reset POST', async () => {
-    let previewRequests = 0
-    let resetPosts = 0
+    const traffic: UpstreamTraffic = { previews: 0, resetPosts: 0, log: [] }
     let requestedPath = ''
     await startUpstream((req, res) => {
-      if (req.method === 'POST') resetPosts += 1
-      previewRequests += 1
+      recordUpstream(req, traffic)
       requestedPath = req.url || ''
       res.writeHead(502, { 'content-type': 'text/html' })
       res.end('<html>gateway unavailable</html>')
@@ -84,16 +104,14 @@ describe('password reset preview authority failures', () => {
     expect(response.headers['retry-after']).toBe('2')
     expect(response.headers['cache-control']).toContain('no-store')
     expect(requestedPath).toContain(encodeURIComponent(recoveryProof))
-    expect(previewRequests).toBe(1)
-    expect(resetPosts).toBe(0)
+    expect(traffic.previews, traffic.log.join('; ')).toBe(1)
+    expect(traffic.resetPosts, traffic.log.join('; ')).toBe(0)
   })
 
   it('sanitizes a rejected preview transport and never submits the one-use reset POST', async () => {
-    let previewRequests = 0
-    let resetPosts = 0
+    const traffic: UpstreamTraffic = { previews: 0, resetPosts: 0, log: [] }
     await startUpstream((req, res) => {
-      if (req.method === 'POST') resetPosts += 1
-      previewRequests += 1
+      recordUpstream(req, traffic)
       req.socket.destroy()
       res.destroy()
     })
@@ -105,8 +123,8 @@ describe('password reset preview authority failures', () => {
     expect(response.status).toBe(503)
     expect(response.body).toEqual({ error: 'authority_unavailable', retryAfterSeconds: 2 })
     expect(response.headers['retry-after']).toBe('2')
-    expect(previewRequests).toBe(1)
-    expect(resetPosts).toBe(0)
+    expect(traffic.previews, traffic.log.join('; ')).toBe(1)
+    expect(traffic.resetPosts, traffic.log.join('; ')).toBe(0)
   })
 
   it('sanitizes failures from the public invitation-preview route too', async () => {

@@ -1531,7 +1531,9 @@ realPg('Spec 043 persistence, migration, atomicity and fencing design acceptance
     let outcome: unknown
     try {
       const completion = completePasswordEvaluation(capture, true, lease)
-      await blackhole.commitForwarded
+      // Fail the client only after PostgreSQL answered the COMMIT, so the rows read
+      // below are the committed state rather than a race with the commit (#1442).
+      await blackhole.commitReplied
       blackhole.failClientAfterCommitForwarded()
       outcome = await completion.then(
         () => new Error('completion unexpectedly acknowledged a withheld COMMIT reply'),
