@@ -342,7 +342,7 @@ function hostErrorText(channel: ChannelType): string {
   return channel === 'slack' ? channelRunErrorText(HOST_ERROR) : `Error: ${HOST_ERROR}`
 }
 
-/** `onTerminal`'s text for a `failed` event (`src/main.ts:2461-2465`). */
+/** `onTerminal`'s text for a `failed` event (`src/main.ts:2458-2462`). */
 function failedEventText(channel: ChannelType): string {
   return channel === 'slack' ? channelRunErrorText(TERMINAL_ERROR) : `Error: ${TERMINAL_ERROR}`
 }
@@ -381,7 +381,10 @@ function isFinalText(r: Real, content: string): boolean {
   )
 }
 
-/** The model's delivered state: a confirmed answer write, or the run ended (`:661`). */
+/**
+ * The model's delivered state: a confirmed answer write, or the run ended (an
+ * event text was confirmed, or the reader logged `slack_answer_incomplete`).
+ */
 function modelDelivered(r: Real): boolean {
   return r.answerShown || r.ended
 }
@@ -429,7 +432,7 @@ function markConfirmed(r: Real, content: string, where: 'status' | 'post'): void
   r.m.confirmedWrites += 1
   if (r.firstConfirmedSeq === undefined) r.firstConfirmedSeq = ++r.seq
   if (isEventText(r, content)) {
-    // `:606-608`: the run ended once an event text is confirmed.
+    // The run ended once an event text is confirmed (`src/main.ts:2448`, `:2463`).
     r.ended = true
     r.latch = false
     if (where === 'post') cause(r, 'R84')
@@ -634,7 +637,7 @@ function onLog(r: Real, line: unknown): void {
       return
     case 'terminal_status_failed':
       // `onTerminal`'s event text reached no write (Y5): the latch clears and
-      // the run is not delivered (`:404-407`).
+      // the run is not delivered (`src/main.ts:2450-2453`, `:2465-2468`).
       r.terminalStatusFailedLogs += 1
       if (r.write?.source === 'event') {
         witness.eventWritesFailed += 1
@@ -857,7 +860,7 @@ async function setup(s: fc.Scheduler, channel: ChannelType, m: Model): Promise<R
       witness.acceptedDecisions += 1
       r.accepted.push({ seq, command })
       r.lastDecision = command
-      // Y1 (`:682`): the acknowledgement edit is refused when the decision's
+      // Y1 (`src/main.ts:2100-2102`): the acknowledgement edit is refused when the decision's
       // answer is handled under the latch or after the run was delivered.
       if (r.latch || r.answerShown || r.ended) {
         r.ackRefused += 1
@@ -1076,7 +1079,7 @@ function checkUndelivered(r: Real): void {
       // R89 (E37): R80 in the tick that crossed the deadline. The read resolved
       // with the stored answer while an event text was written, the tick
       // returned at the deadline (`main.ts:2367-2373`), then that event write
-      // failed (`:2451-2454`, `:2466-2469`) and cleared the latch; nothing retries.
+      // failed (`:2450-2453`, `:2465-2468`) and cleared the latch; nothing retries.
       cause(r, 'R89')
     } else {
       violation(r, 'S8 (a): the stopping tick read a stored answer and did not deliver it')
@@ -1176,7 +1179,7 @@ class Terminal implements Cmd {
             },
           })
         : r.run.terminal(this.status)
-    // `onTerminal` returns at `:2444` (closing the stream before any await) when
+    // `onTerminal` returns at `src/main.ts:2434-2438` (closing the stream before any await) when
     // the run is delivered or under the latch; otherwise an event status takes
     // the event-text branch, which sets the latch synchronously (Y5).
     const tookBranch = !wasClosed && stream.close.mock.calls.length === closesBefore
