@@ -1156,8 +1156,8 @@ export class SqliteConversationStore implements ConversationStore {
           kind: 'update_session_state',
           sessionId: conv.id,
           state: conv.state,
-          endedAt: decision === 'cancel' ? Date.now() / 1000 : undefined,
-          endReason: decision === 'cancel' ? 'cancelled' : undefined,
+          // No end stamp: every caller leaves the session live (idle), and the
+          // retention sweep deletes any session that carries one (#1700).
           // D.1 — approve resumes the SAME task (→ Processing): preserve.
           // deny/cancel are terminal (→ Idle): clear the in-flight task.
           activeTaskId: decision === 'approve' ? undefined : null,
