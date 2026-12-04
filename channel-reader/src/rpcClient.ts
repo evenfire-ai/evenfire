@@ -77,11 +77,6 @@ export interface MessageResponse {
     alwaysApproveAllowed?: false
     /** Present on an auto shell card. Absent means today's approve / always / deny buttons. */
     shellCard?: ShellCardDescriptor
-    /**
-     * When the Host ends this approval, in epoch milliseconds. The stamp belongs
-     * to this requestId. Absent from an older Host.
-     */
-    expiresAt?: number
   }
 }
 

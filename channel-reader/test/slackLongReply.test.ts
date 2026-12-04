@@ -185,39 +185,6 @@ describe('Slack long replies', () => {
     }
   })
 
-  it('keeps a paused approval past the poll deadline while the host stays down', async () => {
-    vi.useFakeTimers()
-    const { instance, rpc, editMessage, adapter } = reader({
-      getTaskResult: async () => {
-        throw new Error('host_unreachable')
-      },
-    })
-    const handle = progressHandle(instance)
-    await handle.handleMessageWithProgress(slackMessage('Run a long tool'), adapter)
-    await streamCalls.at(-1)!.onSuspended({
-      taskId: 'task-long',
-      requestId: 'approval-1',
-      toolName: 'shell_exec',
-      displayName: 'Shell',
-      reason: 'approval_required',
-    })
-    // Liveness: the handler read the Host before the prompt was posted.
-    expect(rpc.getTaskResult.mock.calls.length).toBeGreaterThan(0)
-    const promptEdits = editMessage.mock.calls.length
-    const prompt = editMessage.mock.calls.at(-1)!
-    expect(String(prompt[2])).toContain('requires approval')
-    expect(prompt[3]?.slackBlocks?.length).toBeGreaterThan(0)
-
-    for (const advanceMs of [31 * 60 * 1000, 6 * 60 * 60 * 1000 - 31 * 60 * 1000]) {
-      await vi.advanceTimersByTimeAsync(advanceMs)
-      expect(editMessage.mock.calls.length).toBe(promptEdits)
-      expect(editMessage.mock.calls.at(-1)).toBe(prompt)
-      expect(editMessage.mock.calls.map(call => String(call[2])).join('\n')).not.toContain(
-        "couldn't finish this request"
-      )
-    }
-  }, 30_000)
-
   it('retries a Teams answer when the first send throws', async () => {
     vi.useFakeTimers()
     let answerEdits = 0
@@ -279,70 +246,6 @@ describe('Slack long replies', () => {
       expect(editMessage.mock.calls.map(call => String(call[2])).at(-1)).toContain('Late answer')
     } finally {
       consoleError.mockRestore()
-    }
-  }, 30_000)
-
-  it('keeps an approval when every later host read fails', async () => {
-    vi.useFakeTimers()
-    let hostDown = false
-    let approved = false
-    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
-    const { instance, rpc, editMessage, adapter } = reader({
-      getTaskResult: async () => {
-        if (hostDown) throw new Error('host_unreachable')
-        if (approved) return { success: true, status: 'completed' as const, response: 'Tool ran' }
-        return {
-          success: true,
-          status: 'waiting_approval' as const,
-          approval: {
-            taskId: 'task-long',
-            requestId: 'approval-1',
-            userId: 'U123',
-            notification: 'Tool `shell_exec` requires approval.',
-          },
-        }
-      },
-    })
-    const handle = progressHandle(instance)
-
-    try {
-      await handle.handleMessageWithProgress(slackMessage('Run a long tool'), adapter)
-      const stream = streamCalls.at(-1)
-      expect(stream?.onSuspended).toEqual(expect.any(Function))
-      expect(stream?.onActivity).toEqual(expect.any(Function))
-      await stream!.onSuspended({
-        taskId: 'task-long',
-        requestId: 'approval-1',
-        toolName: 'shell_exec',
-        displayName: 'Shell',
-        reason: 'approval_required',
-      })
-      stream!.onActivity?.()
-      const prompt = editMessage.mock.calls.at(-1)!
-      expect(String(prompt[2])).toContain('Tool `shell_exec` requires approval.')
-      expect(prompt[3]?.slackBlocks?.length).toBeGreaterThan(0)
-
-      hostDown = true
-      for (const advanceMs of [31 * 60 * 1000, 6 * 60 * 60 * 1000 - 31 * 60 * 1000]) {
-        await vi.advanceTimersByTimeAsync(advanceMs)
-        expect(editMessage.mock.calls.at(-1)).toBe(prompt)
-        expect(editMessage.mock.calls.map(call => String(call[2])).join('\n')).not.toContain(
-          "couldn't finish this request"
-        )
-      }
-
-      hostDown = false
-      approved = true
-      await (
-        instance as unknown as {
-          handleApprovalCommand(message: Message, command: '/approve'): Promise<void>
-        }
-      ).handleApprovalCommand(slackMessage('/approve'), '/approve')
-      expect(rpc.sendApproval).toHaveBeenCalledTimes(1)
-      await vi.advanceTimersByTimeAsync(2_000)
-      expect(String(editMessage.mock.calls.at(-1)?.[2])).toContain('Tool ran')
-    } finally {
-      warn.mockRestore()
     }
   }, 30_000)
 

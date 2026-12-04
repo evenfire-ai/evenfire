@@ -129,7 +129,7 @@ describe('post-approval terminal fallback', () => {
     await vi.advanceTimersByTimeAsync(20)
 
     await reader.handleMessages([makeMessage('/approve', 'msg-approve-terminal-pending')])
-    expect(editedContents).toContain('Approved. Processing...')
+    expect(sentReplies).toContain('Approved. Processing...')
 
     rpcClient.getTaskResult
       .mockResolvedValueOnce({

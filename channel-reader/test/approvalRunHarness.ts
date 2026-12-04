@@ -1,7 +1,7 @@
 /**
- * Shared harness for the approval pause and approval lifetime tests: a real
- * ChannelReader run with mocks only at the boundary (the Host client, the
- * progress stream factory and the channel adapter).
+ * Shared harness for reader run tests: a real ChannelReader run with mocks
+ * only at the boundary (the Host client, the progress stream factory and the
+ * channel adapter).
  *
  * Each test file mocks '../src/progressClient' with an async factory that
  * returns `fakeCreateProgressStream` from this module, then imports
@@ -13,7 +13,7 @@ import type {
   SuspendedEventData,
   TerminalEventData,
 } from '../src/progressClient'
-import type { ChannelAdapter, Message, SendMessageOptions } from '../src/types'
+import type { ChannelAdapter, Message, ProgressStep, SendMessageOptions } from '../src/types'
 
 export interface Deferred<T> {
   promise: Promise<T>
@@ -31,16 +31,51 @@ export function deferred<T>(): Deferred<T> {
   return { promise, resolve, reject }
 }
 
+/**
+ * One progress stream the reader opened. `close` is the handle the reader
+ * calls. The emit helpers stand for the stream's events and honour `close()`
+ * as `createProgressStream` does: once it was called they deliver nothing.
+ * The real stream flushes pending tool progress right before a terminal
+ * event; a test models that with `emitProgress` and then `emitTerminal`.
+ * Calls made directly on `options` are not gated.
+ */
 export interface CapturedStream {
   options: ProgressStreamOptions
   close: ReturnType<typeof vi.fn>
+  readonly closed: boolean
+  emitProgress(steps: ProgressStep[]): void
+  emitActivity(): void
+  emitSuspended(data: SuspendedEventData): Promise<void>
+  emitTerminal(data: TerminalEventData): Promise<void>
+  emitError(error: string): Promise<void>
 }
 
 export const streams: CapturedStream[] = []
 
 export function fakeCreateProgressStream(options: ProgressStreamOptions) {
-  const close = vi.fn()
-  streams.push({ options, close })
+  let closed = false
+  const close = vi.fn(() => {
+    closed = true
+  })
+  // The reader's handlers are async; the option types declare them as void.
+  const emitAsync = (emit: () => void): Promise<void> =>
+    closed ? Promise.resolve() : (emit() as unknown as Promise<void>)
+  streams.push({
+    options,
+    close,
+    get closed() {
+      return closed
+    },
+    emitProgress: steps => {
+      if (!closed) options.onProgress(steps)
+    },
+    emitActivity: () => {
+      if (!closed) options.onActivity?.()
+    },
+    emitSuspended: data => emitAsync(() => options.onSuspended(data)),
+    emitTerminal: data => emitAsync(() => options.onTerminal(data)),
+    emitError: error => emitAsync(() => options.onError(error)),
+  })
   return {
     close,
     get steps() {
@@ -51,8 +86,6 @@ export function fakeCreateProgressStream(options: ProgressStreamOptions) {
 
 export type ChannelType = 'slack' | 'teams' | 'telegram'
 
-export const APPROVAL_EXPIRED_TEXT =
-  "This approval request expired, so I didn't run it. Ask again if you still need it."
 export const TIMED_OUT_TEXT = "couldn't finish this request (timed out)"
 export const TASK_ID = 'task-pause'
 export const SENDER = 'user-1'
@@ -77,7 +110,6 @@ export interface ApprovalPayload {
   requestId: string
   userId: string
   notification: string
-  expiresAt?: number
   alwaysApproveAllowed?: false
 }
 
@@ -99,20 +131,19 @@ export function completedAnswer(response: string): HostAnswer {
 
 export function approvalPayload(
   requestId: string,
-  options: { expiresAt?: number; notification?: string; taskId?: string; userId?: string } = {}
+  options: { notification?: string; taskId?: string; userId?: string } = {}
 ): ApprovalPayload {
   return {
     taskId: options.taskId ?? TASK_ID,
     requestId,
     userId: options.userId ?? SENDER,
     notification: options.notification ?? `Tool \`shell_exec\` requires approval for ${requestId}.`,
-    ...(options.expiresAt === undefined ? {} : { expiresAt: options.expiresAt }),
   }
 }
 
 export function waitingAnswer(
   requestId: string,
-  options: { expiresAt?: number; notification?: string } = {}
+  options: { notification?: string } = {}
 ): HostAnswer {
   return {
     success: true,
@@ -121,14 +152,13 @@ export function waitingAnswer(
   }
 }
 
-export function suspendedEvent(requestId: string, expiresAt?: number): SuspendedEventData {
+export function suspendedEvent(requestId: string): SuspendedEventData {
   return {
     taskId: TASK_ID,
     requestId,
     toolName: 'shell_exec',
     displayName: 'Shell',
     reason: 'approval_required',
-    ...(expiresAt === undefined ? {} : { expiresAt }),
   }
 }
 
@@ -270,16 +300,14 @@ export interface ReaderInternals {
     command: '/approve' | '/approve always' | '/deny',
     actionToken?: string
   ): Promise<void>
-  cleanupStaleApprovals(): Promise<void>
+  cleanupStaleApprovals(): void
   pendingApprovals: Map<
     string,
     {
       taskId: string
       requestId: string
-      expiresAt: number | null
-      decisionsInFlight: number
+      createdAt: Date
       actionToken: string
-      messageId?: string
     }
   >
 }
@@ -333,30 +361,6 @@ export function buildReader(
 
 export type ReaderContext = ReturnType<typeof buildReader>
 
-/** Where a sync-site approval entry is written. */
-export type SyncSite = 'no-task-id' | 'progress-failed' | 'email'
-
-/**
- * Writes one sync-site approval entry through `handleMessages`: the Host answers
- * the message with `waiting_approval` and the Reader posts the prompt as a reply.
- * `no-task-id` is the progress flow's answer with no task id (main.ts, the entry
- * in handleMessageWithProgress); `progress-failed` is the synchronous retry after
- * the progress flow threw; `email` is the email flow.
- */
-export async function syncPrompt(
-  ctx: ReaderContext,
-  message: Message,
-  approval: ApprovalPayload,
-  site: SyncSite
-): Promise<void> {
-  const waiting = { success: true, status: 'waiting_approval', approval }
-  if (site === 'progress-failed') {
-    ctx.rpc.sendMessage.mockRejectedValueOnce(new Error('async send failed'))
-  }
-  ctx.rpc.sendMessage.mockResolvedValueOnce(waiting)
-  await ctx.reader.handleMessages([message])
-}
-
 export interface RunOptions extends ReaderOptions {
   channelType?: ChannelType
   /** Further adapters the reader serves, for entries on other channels. */
@@ -387,14 +391,13 @@ export async function startRun(ChannelReader: ChannelReaderClass, options: RunOp
     approvalKey,
     decide: (command: '/approve' | '/approve always' | '/deny') =>
       reader.handleApprovalCommand(channelMessage(channelType, command), command),
-    suspended: (requestId: string, expiresAt?: number) =>
-      stream.options.onSuspended(suspendedEvent(requestId, expiresAt)) as unknown as Promise<void>,
+    suspended: (requestId: string) => stream.emitSuspended(suspendedEvent(requestId)),
     terminal: (status: TerminalEventData['status'], reason?: string) =>
-      stream.options.onTerminal({
+      stream.emitTerminal({
         taskId: TASK_ID,
         status,
         ...(reason === undefined ? {} : { reason }),
-      }) as unknown as Promise<void>,
+      }),
   }
 }
 
