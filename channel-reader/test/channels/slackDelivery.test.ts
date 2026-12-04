@@ -40,6 +40,42 @@ describe('deliverSlackAnswer', () => {
     expect(errors).toContain('chat.postMessage')
   })
 
+  it('returns unposted when no call succeeds', async () => {
+    // The disconnected SlackAdapter's own error (channels/slack.ts editMessage,
+    // and sendMessage with a runId): every call is refused before the Slack API.
+    const notConnected = () => new Error('slack_not_connected')
+    const answer = 'A short answer that no Slack call can write.'
+    const edit = vi.fn(async (_text: string) => {
+      throw notConnected()
+    })
+    const post = vi.fn(async (_text: string) => {
+      throw notConnected()
+    })
+    const uploadSnippet = vi.fn(async (_filename: string, _text: string) => {
+      throw notConnected()
+    })
+    const onApiError = vi.fn((_err: unknown, _op: string) => undefined)
+
+    const result = await deliverSlackAnswer(
+      { taskId: 'task-unposted', edit, post, uploadSnippet, onApiError },
+      answer
+    )
+
+    // Witness: the four calls were made and each failure was reported.
+    expect(onApiError).toHaveBeenCalledTimes(4)
+    expect(onApiError.mock.calls.map(call => call[1])).toEqual([
+      'chat.update',
+      'chat.postMessage',
+      'chat.update',
+      'chat.postMessage',
+    ])
+    const errorText = channelRunErrorText('Slack slack_not_connected')
+    expect(edit.mock.calls.map(call => call[0])).toEqual([answer, errorText])
+    expect(post.mock.calls.map(call => call[0])).toEqual([answer, errorText])
+    expect(uploadSnippet).not.toHaveBeenCalled()
+    expect(result).toBe('unposted')
+  })
+
   it('posts an error after a follow-up fails so the acknowledgement is not left as the only state', async () => {
     const edits: string[] = []
     const posts: string[] = []

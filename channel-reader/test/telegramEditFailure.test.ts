@@ -6,7 +6,9 @@
  * With `editMessageText` rejecting, every terminal text that the run must show
  * (the final answer, the error text, "Done.") is sent once as a new message
  * (S54); a failed progress edit is logged and the run goes on (S55). With the
- * adapter disconnected the error text logs terminal_status_failed (S54). The
+ * adapter disconnected no terminal text (the answer, the error text, "Done.")
+ * is marked delivered: the edit and the send both throw telegram_not_connected,
+ * result_poll_failed is logged, and the next poll reads the result again. The
  * reader never cancels the task.
  *
  * A failed approval prompt edit is logged, the entry stays for a typed
@@ -253,13 +255,66 @@ describe('telegram runs whose status edits fail', () => {
       return run
     }
 
+    /**
+     * The status edit was attempted and refused before the Bot API: at least one
+     * status_edit_failed line, and every one carries telegram_not_connected (each
+     * tick writes one).
+     */
     function expectNotConnectedEdit(): void {
-      expect(jsonLines(errors, 'status_edit_failed')).toEqual([
-        expect.objectContaining({ taskId: TASK_ID, message: 'telegram_not_connected' }),
-      ])
+      const editFailures = jsonLines(errors, 'status_edit_failed')
+      expect(editFailures.length).toBeGreaterThan(0)
+      for (const line of editFailures) {
+        expect(line).toMatchObject({ taskId: TASK_ID, message: 'telegram_not_connected' })
+      }
     }
 
-    it('the error text logs terminal_status_failed', async () => {
+    function notConnectedPollFailures(): Array<Record<string, unknown>> {
+      return jsonLines(errors, 'result_poll_failed').filter(
+        line => line.taskId === TASK_ID && line.message === 'telegram_not_connected'
+      )
+    }
+
+    /**
+     * Two poll ticks over a terminal result that neither the edit nor the send
+     * can write: each tick logs result_poll_failed, nothing is logged as
+     * delivered, and the second tick reads the result again.
+     */
+    async function expectRetriedOnNextPoll(run: TelegramRun, deliveredLog: string) {
+      await vi.advanceTimersByTimeAsync(POLL)
+      await settle()
+
+      // Witnesses: the edit ran and the adapter threw before any Bot API call.
+      expectNotConnectedEdit()
+      expect(run.bot.api.editMessageText).not.toHaveBeenCalled()
+      expect(run.bot.api.sendMessage).toHaveBeenCalledTimes(1)
+      expect(run.ctx.host.reads).toBe(1)
+      expect(textLines(logs, deliveredLog)).toBe(0)
+      expect(jsonLines(errors, 'result_poll_failed')).toHaveLength(1)
+      expect(notConnectedPollFailures()).toHaveLength(1)
+
+      await vi.advanceTimersByTimeAsync(POLL)
+      await settle()
+
+      expectNotConnectedEdit()
+      expect(run.ctx.host.reads).toBe(2)
+      expect(jsonLines(errors, 'result_poll_failed')).toHaveLength(2)
+      expect(notConnectedPollFailures()).toHaveLength(2)
+      expect(textLines(logs, deliveredLog)).toBe(0)
+      expect(run.bot.api.editMessageText).not.toHaveBeenCalled()
+      expect(run.bot.api.sendMessage).toHaveBeenCalledTimes(1)
+    }
+
+    it.each<[string, () => HostAnswer]>([
+      ['the final answer', () => completedAnswer(ANSWER)],
+      ['"Done."', () => ({ success: true, status: 'completed' })],
+    ])('%s is not marked delivered and the next poll reads again', async (_name, answer) => {
+      const run = await disconnectedRun()
+      run.ctx.host.answer = answer
+
+      await expectRetriedOnNextPoll(run, DELIVERED_LOG)
+    })
+
+    it('the error text is not marked delivered and the next poll reads again', async () => {
       const run = await disconnectedRun()
       run.ctx.host.answer = (): HostAnswer => ({
         success: false,
@@ -267,13 +322,8 @@ describe('telegram runs whose status edits fail', () => {
         error: { message: TOOL_ERROR },
       })
 
-      await vi.advanceTimersByTimeAsync(POLL)
-
-      expectNotConnectedEdit()
-      expect(jsonLines(errors, 'terminal_status_failed')).toEqual([
-        expect.objectContaining({ taskId: TASK_ID, message: 'telegram_not_connected' }),
-      ])
-      expect(run.bot.api.editMessageText).not.toHaveBeenCalled()
+      await expectRetriedOnNextPoll(run, `Final error delivered for task ${TASK_ID} via telegram`)
+      expect(jsonLines(errors, 'terminal_status_failed')).toHaveLength(0)
     })
   })
 
