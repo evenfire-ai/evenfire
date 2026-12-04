@@ -2607,7 +2607,6 @@ export class ChannelReader {
    * - On `terminal`: fetch final response via getTaskResult, edit bubble.
    * - After approval: keep relying on SSE, with a task-result polling fallback
    *   if the stream closes or misses the terminal event.
-   * - Slack and Teams run that poll from task creation, every 2 s.
    * - No waitForTaskResult. No drainApprovalCommands.
    */
   private async handleMessageWithProgress(
@@ -3111,9 +3110,8 @@ export class ChannelReader {
         },
       })
       // Webhook-origin Slack/Teams requests can lose the terminal SSE while still
-      // receiving normal tool progress. Keep webhook-origin chats backed up by polling
-      // from creation, every 2 s. Telegram starts the poll only on the fallbacks above
-      // and after approval.
+      // receiving normal tool progress. Keep webhook-origin chats backed up by polling;
+      // Telegram keeps the narrower existing fallbacks below.
       if (msg.channelType === 'slack' || msg.channelType === 'teams') {
         startResultPollingFallback()
       }
