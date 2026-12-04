@@ -233,6 +233,15 @@ export class SessionProcessor extends EventEmitter {
   }
 
   /**
+   * Lock a session whose request is already waiting, so no task of that
+   * session starts until the request is resolved. Boot calls it for every
+   * rehydrated request; `releaseSuspendedSession` removes the lock.
+   */
+  lockSuspendedSession(sessionKey: string): void {
+    this.suspendedSessions.add(sessionKey)
+  }
+
+  /**
    * Release a suspended session (called when approval resolves).
    * Allows queued tasks for that session to proceed.
    */
