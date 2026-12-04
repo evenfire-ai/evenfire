@@ -165,7 +165,6 @@ describe('Cron approval scope — differential contract (issue #529)', () => {
       lifecycle,
       executor: async (task: Task) => agent.executeTask(task),
     })
-    agent.setSessionProcessor(sessionProcessor)
 
     wireCronDispatch(scheduler, {
       sessionProcessor,
@@ -257,7 +256,6 @@ describe('Cron approval scope — differential contract (issue #529)', () => {
       lifecycle,
       executor: async (task: Task) => agent.executeTask(task),
     })
-    agent.setSessionProcessor(sessionProcessor)
     wireCronDispatch(scheduler, {
       sessionProcessor,
       pendingCronResults,

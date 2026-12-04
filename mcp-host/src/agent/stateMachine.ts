@@ -63,7 +63,7 @@ import { ensureReporter } from '../progress/sseProgressReporter'
 import { MessageQueue, Task } from '../queue'
 import type { TaskError } from '../queue/types'
 import type { RuntimeActionCheckpoint } from '../runtime/actionAuthority'
-import { type SessionHold, SessionProcessor, serializeSessionKey } from '../session'
+import { type SessionHold, serializeSessionKey } from '../session'
 import { parseSessionKey } from '../session/types'
 import { ApprovalPromptHistoryClient } from '../usage/approvalPromptHistoryClient.js'
 import { GovernedRunReporter, UsageReporter } from '../usage/usageReporter.js'
@@ -204,7 +204,6 @@ export class AgentStateMachine extends EventEmitter {
   private queue: MessageQueue
   private llmProvider: SingleTurnProvider | null = null
   private mcpManager: McpManager | null = null
-  private sessionProcessor: SessionProcessor | null = null
   private cronScheduler: CronScheduler | null = null
   private config: AgentConfig
 
@@ -447,14 +446,6 @@ export class AgentStateMachine extends EventEmitter {
   setMcpManager(manager: McpManager): void {
     this.mcpManager = manager
     logger.info({ component: 'Agent' }, 'MCP manager set')
-  }
-
-  /**
-   * Set the session processor for concurrent session-based dispatch.
-   */
-  setSessionProcessor(processor: SessionProcessor): void {
-    this.sessionProcessor = processor
-    logger.info({ component: 'Agent' }, 'Session processor set')
   }
 
   /**

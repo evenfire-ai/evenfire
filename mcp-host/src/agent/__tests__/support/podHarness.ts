@@ -235,7 +235,6 @@ export function pod(
   opts: {
     ttlMs?: number
     config?: ApprovalConfig
-    withProcessor?: boolean
     /** A log shared with another pod (the model test's restarts). */
     persists?: PersistRecord[]
     /** A store handle built by the caller (the model test's crashable worker). */
@@ -352,7 +351,6 @@ export function pod(
     },
     lifecycle,
   })
-  if (opts.withProcessor !== false) agent.setSessionProcessor(processor)
   agent.start()
   Object.assign(p, {
     agent,
