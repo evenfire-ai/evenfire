@@ -154,7 +154,7 @@ function clearSessionAuth(session: BffSession): void {
 
 function requireToken(session: BffSession): string {
   if (!session.sessionToken) {
-    throw new ApiError(401, 'Not signed in.')
+    throw new ApiError('Not signed in.', 401, '')
   }
   return session.sessionToken
 }
@@ -346,13 +346,23 @@ function sendJson(res: ServerResponse, status: number, body: unknown): void {
 }
 
 function sendError(res: ServerResponse, error: unknown): void {
-  const status = error instanceof ApiError ? error.status : 500
+  const rawStatus = error instanceof ApiError ? error.status : 500
+  const status =
+    typeof rawStatus === 'number' &&
+    Number.isInteger(rawStatus) &&
+    rawStatus >= 100 &&
+    rawStatus <= 599
+      ? rawStatus
+      : 500
   const message = error instanceof Error ? error.message : String(error)
-  const code = error instanceof ApiError ? error.code : undefined
   if (status >= 500) {
     console.error('[web-bff] Error:', error)
   }
-  sendJson(res, status, { error: message, code, status })
+  if (!res.headersSent) {
+    sendJson(res, status, { error: message, status })
+  } else if (!res.writableEnded) {
+    res.end()
+  }
 }
 
 function startSse(res: ServerResponse): {
@@ -532,10 +542,10 @@ async function handleBff(req: IncomingMessage, res: ServerResponse, url: URL): P
       .toLowerCase()
     const password = String(body.password || '')
     if (!email || !password) {
-      throw new ApiError(400, 'Email and password are required.')
+      throw new ApiError('Email and password are required.', 400, '')
     }
     if (!isWebEnvironmentConfigured()) {
-      throw new ApiError(400, 'No Evenfire server URL is configured.')
+      throw new ApiError('No Evenfire server URL is configured.', 400, '')
     }
     // Re-run discovery if rpcProxyBaseUrl wasn't resolved yet
     if (!config.rpcProxyBaseUrl) {
