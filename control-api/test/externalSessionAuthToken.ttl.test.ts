@@ -40,7 +40,7 @@ describe('V1 external session lifetime', () => {
     const signed = jwt.decode(token) as jwt.JwtPayload
 
     expect(signed.exp! - signed.iat!).toBe(2_592_000)
-    now.mockReturnValue((issuedAt + 8 * 86_400) * 1000)
+    now.mockReturnValue((issuedAt + 604_800 + 1) * 1000)
     expect(verifyExternalSessionToken(token)).not.toBeNull()
     now.mockReturnValue((issuedAt + 2_592_000 - 1) * 1000)
     expect(verifyExternalSessionToken(token)).not.toBeNull()
