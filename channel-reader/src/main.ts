@@ -568,7 +568,11 @@ export class ChannelReader {
   private credentialsResolver: {
     resolve(cc: CommunicationChannelCRD): Promise<ResolvedCredentials>
   } | null
-  /** Pending approvals keyed by provider conversation/thread and sender. */
+  /**
+   * Pending approvals keyed by the receiving bot's scope and the task id
+   * (pendingApprovalStoreKey). Insertion order is recency: storePendingApproval
+   * moves a re-stored entry to the end.
+   */
   private pendingApprovals: Map<string, PendingApprovalState> = new Map()
   /**
    * Recently processed provider events keyed by the stable provider event id
@@ -1827,9 +1831,8 @@ export class ChannelReader {
           if (response.success && response.status === 'waiting_approval' && response.approval) {
             const { taskId, requestId, userId } = response.approval
             console.log(`[Main] Tool approval needed (task: ${taskId}, request: ${requestId})`)
-            const approvalKey = this.pendingApprovalKey(msg)
             const actionToken = newToolApprovalActionToken()
-            this.pendingApprovals.set(approvalKey, {
+            this.storePendingApproval(msg, {
               taskId,
               requestId,
               userId,
@@ -1865,9 +1868,8 @@ export class ChannelReader {
         if (response.success && response.status === 'waiting_approval' && response.approval) {
           const { taskId, requestId, userId } = response.approval
           console.log(`[Main] Tool approval needed (task: ${taskId}, request: ${requestId})`)
-          const approvalKey = this.pendingApprovalKey(msg)
           const actionToken = newToolApprovalActionToken()
-          this.pendingApprovals.set(approvalKey, {
+          this.storePendingApproval(msg, {
             taskId,
             requestId,
             userId,
@@ -2096,16 +2098,43 @@ export class ChannelReader {
     return null
   }
 
-  private clearPendingApprovalForTask(msg: Message, taskId: string): void {
-    const channelScope = this.pendingApprovalChannelScope(msg)
+  /**
+   * The store key of an entry: the receiving bot's scope and the task id. The
+   * task id alone is not unique across bots: when two of our bots forward one
+   * chat message, mcp-host answers the second delivery with the task id of the
+   * first (mcp-host/src/messageHandler.ts:414-421), and each bot keeps its own
+   * entry for that task.
+   */
+  private pendingApprovalStoreKey(msg: Message, taskId: string): string {
+    return JSON.stringify([this.pendingApprovalChannelScope(msg), taskId])
+  }
+
+  /**
+   * Store the entry of a prompt sent in reply to `msg`. On email, whose prompts
+   * have no buttons, the entries of other tasks in the same slot are deleted
+   * first, so a slot holds one entry there. The entry is moved to the end of
+   * the store, which keeps store order equal to recency for
+   * latestPendingApprovalInSlot.
+   */
+  private storePendingApproval(msg: Message, entry: PendingApprovalState): void {
+    if (msg.channelType === 'email') this.deleteOtherTasksInSlot(msg, entry.taskId)
+    const key = this.pendingApprovalStoreKey(msg, entry.taskId)
+    this.pendingApprovals.delete(key)
+    this.pendingApprovals.set(key, entry)
+  }
+
+  private deleteOtherTasksInSlot(msg: Message, taskId: string): void {
+    const slot = this.pendingApprovalKey(msg)
     for (const [key, pending] of this.pendingApprovals) {
-      if (
-        pending.taskId === taskId &&
-        this.pendingApprovalChannelScope(pending.originalMessage) === channelScope
-      ) {
+      if (pending.taskId !== taskId && this.pendingApprovalKey(pending.originalMessage) === slot) {
         this.pendingApprovals.delete(key)
       }
     }
+  }
+
+  /** Delete the entry of `taskId` stored for the bot that received `msg`. */
+  private clearPendingApprovalForTask(msg: Message, taskId: string): void {
+    this.pendingApprovals.delete(this.pendingApprovalStoreKey(msg, taskId))
   }
 
   private replyTargetMessageId(msg: Message): string | undefined {
@@ -2177,9 +2206,8 @@ export class ChannelReader {
       if (response.success && response.status === 'waiting_approval' && response.approval) {
         const { taskId, requestId, userId } = response.approval
         console.log(`[Main] Tool approval needed (task: ${taskId}, request: ${requestId})`)
-        const approvalKey = this.pendingApprovalKey(msg)
         const actionToken = newToolApprovalActionToken()
-        this.pendingApprovals.set(approvalKey, {
+        this.storePendingApproval(msg, {
           taskId,
           requestId,
           userId,
@@ -2270,8 +2298,7 @@ export class ChannelReader {
         shellCard?: ShellCardDescriptor
         notificationRendered: boolean
       }): Promise<void> => {
-        const approvalKey = this.pendingApprovalKey(msg)
-        const existing = this.pendingApprovals.get(approvalKey)
+        const existing = this.pendingApprovals.get(this.pendingApprovalStoreKey(msg, taskId))
         if (approvalPromptDelivered && existing?.requestId === params.requestId) return
 
         approvalPromptDelivered = true
@@ -2282,7 +2309,7 @@ export class ChannelReader {
             : newToolApprovalActionToken()
 
         console.log(`[Main] Tool approval needed (task: ${taskId}, request: ${params.requestId})`)
-        this.pendingApprovals.set(approvalKey, {
+        this.storePendingApproval(msg, {
           taskId,
           requestId: params.requestId,
           userId: params.userId,
