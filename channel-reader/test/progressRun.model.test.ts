@@ -10,21 +10,38 @@
  * with later commands.
  *
  * The reference model has no pause, no decision epoch and no read order. It
- * keeps: delivered or not, the latch, the run's entry with its age, the loop
- * (running, or stopped at its deadline) and an estimate of the deadline. It is
- * built from what the boundary observes: reads and their owners, channel
- * calls, the reader's log lines and the loop's sleeps.
+ * keeps: delivered or not, the latch (set by a delivery a read started or by
+ * `onTerminal` writing an event text), the confirmed terminal writes (count),
+ * the run's entry with its age, the loop (running, or stopped at its deadline),
+ * an estimate of the deadline and the stored result with its age. It is built
+ * from what the boundary observes: reads and their owners, channel calls and
+ * their outcomes, the reader's log lines and the loop's sleeps. Whether the
+ * reader marked the run delivered is taken from its own log lines ("Final
+ * result delivered", "Final error delivered", `slack_answer_incomplete`) and
+ * from an event-text handler that ended without `terminal_status_failed`, never
+ * from the model's write counters.
  *
- * The C4 invariants L1, L1b, L2, S-a, S-b, S-c, S-d, S-f and K1 are checked at
- * rest (no held promise) after every command and at the end of every run.
- * S8's one rule: each out-of-scope path it names (R5d, R6, R43, R44, R45, R46,
- * R49, R51, R52, R61, R62, R63, R64, R65, R66) is allowed and counted per
- * cause, keyed on the triggering events the boundary observed; anything else
- * fails, including any edit after the answer on the R50 path (X27).
+ * The C4 invariants L1, L1b, L2, L3, S-a, S-b, S-c, S-d, S-f, S-g, S-h, K1 and
+ * K3 are checked at rest (no held promise) after every command and at the end
+ * of every run. S8's one rule: each out-of-scope path it names (R5d, R6, R43,
+ * R44, R49, R51, R52, R61, R62, R63, R64, R66, R74b, R75c, R76, R78, R79, R84,
+ * R85) is allowed and counted per cause, keyed on the triggering events the
+ * boundary observed; anything else fails. R45, R46, R65 and R88 (a decision
+ * acknowledgement or "Lost connection" edit after a terminal text was written)
+ * are failures, as is any edit after the answer on the R50 path (X27).
  *
  * The Host stores a pause when it suspends and answers `pending` for it ten
- * minutes later, as dev's Host does. The sweep runs after every time advance,
+ * minutes later, as dev's Host does; it drops a stored terminal result ten
+ * minutes after storing it the same way (`mcp-host/src/resultStore.ts`). The
+ * channel can fail one call (`FailNext`), every call of a kind for several
+ * ticks (`FailSwitch`), or be disconnected for the rest of the run, as the real
+ * adapters are after `disconnect()`. The sweep runs after every time advance,
  * standing in for the reader's poll cycle; a standalone sweep command stays.
+ *
+ * The upload switch fails the answer's attachment send, the only upload-kind
+ * call this harness reaches: the fake adapter is not a `SlackAdapter`, so a
+ * snippet upload throws `slack_adapter_required` before any adapter call (R39),
+ * and the model's answer plans no snippet.
  */
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import fc from 'fast-check'
@@ -103,8 +120,6 @@ const CAUSES = [
   'R6',
   'R43',
   'R44',
-  'R45',
-  'R46',
   'R49',
   'R51',
   'R52',
@@ -112,8 +127,14 @@ const CAUSES = [
   'R62',
   'R63',
   'R64',
-  'R65',
   'R66',
+  'R74b',
+  'R75c',
+  'R76',
+  'R78',
+  'R79',
+  'R84',
+  'R85',
 ] as const
 type Cause = (typeof CAUSES)[number]
 /** Runs in which each S8 cause was observed, over both seeds. */
@@ -135,13 +156,33 @@ const witness = {
   attachmentFailuresAfterAnswer: 0,
   terminalCatchAfterAnswer: 0,
   sweptEntries: 0,
+  /** S-a: status edits checked after a confirmed terminal write. */
+  editsAfterTerminalChecked: 0,
+  /** Y1: acknowledgement edits the model expects the gate to refuse. */
+  refusedAcknowledgements: 0,
+  /** Y1: a transport error after the latch or the answer, whose notice S-a forbids. */
+  transportErrorsAfterLatch: 0,
+  /** S-g: runs the reader marked delivered. */
+  readerDeliveries: 0,
+  /** L3: loop reads that returned a terminal result with the latch clear. */
+  owedAttempts: 0,
+  /** Y5: event texts `onTerminal` started to write. */
+  eventWrites: 0,
+  /** Y5: event-text writes that reached no channel write. */
+  eventWritesFailed: 0,
+  /** Y5 (R80): a read that returned a terminal result while an event text was written. */
+  readsDuringEventWrite: 0,
+  /** Y2: channel calls made on a disconnected adapter. */
+  disconnectedCalls: 0,
+  /** Y3, Y4: deliveries that reached no write and cleared the latch. */
+  failedDeliveries: 0,
 }
 
 type Stored =
   | { kind: 'pending' }
   | { kind: 'waiting'; requestId: string; storedAt: number }
-  | { kind: 'completed'; attachment: boolean }
-  | { kind: 'error' }
+  | { kind: 'completed'; attachment: boolean; storedAt: number }
+  | { kind: 'error'; storedAt: number }
 
 type ReadOwner = 'loop' | 'handler' | 'terminal' | 'onError'
 
@@ -151,9 +192,26 @@ interface ReadRecord {
   /** The loop generation that issued it (loop reads only). */
   gen: number
   answer: 'pending' | 'waiting' | 'final' | 'throws'
+  /** `pending` because the Host dropped the stored terminal result (R76). */
+  expired: boolean
   released: boolean
   /** A `completed` terminal arrived while this loop read was in flight and shared it. */
   sharedByTerminal: boolean
+}
+
+/**
+ * A terminal write in progress: a delivery that a read started, or an event
+ * text `onTerminal` writes. Open while the model latch is (or was) set and the
+ * reader has not ended it; closed when the reader marks the run delivered or
+ * the write fails.
+ */
+interface OpenWrite {
+  source: 'read' | 'event'
+  status?: TerminalStatus
+  /** A decision was answered during it, so its acknowledgement edit was refused (R78). */
+  ackRefused: boolean
+  /** A transport error arrived during it (R79). */
+  transport: boolean
 }
 
 interface TickFailure {
@@ -179,6 +237,10 @@ interface Model {
   /** Estimate of the poll deadline; only drives `Advance('beforeDeadline')`. */
   deadline: number
   entryAge: number | undefined
+  /** Confirmed channel writes of a terminal text (S-g). */
+  confirmedWrites: number
+  /** Age of the stored terminal result; the Host answers `pending` from 10 minutes. */
+  storedAge: number | undefined
 }
 
 interface Real {
@@ -195,6 +257,33 @@ interface Real {
   storedFinalSeq: number | undefined
   readsThrow: boolean
   fail: { edit: boolean; send: boolean; attachment: boolean; ackEdit: boolean; ackReply: boolean }
+  /** Failure switches that stay on across ticks until turned off (every call of the kind fails). */
+  stuck: { edit: boolean; post: boolean; upload: boolean }
+  /** The run's adapter was disconnected: it stays so for the run (the closure keeps it). */
+  disconnected: boolean
+  /** The reader marked the run delivered (its own log lines; S-g). */
+  readerDelivered: boolean
+  write: OpenWrite | undefined
+  /** A terminal-text channel call was made in the current write (K3 groups). */
+  attemptOpen: boolean
+  attemptGroups: number
+  /** Channel calls carrying a terminal text (attempts, counted at the call). */
+  terminalCalls: number
+  /** Reads that returned a terminal result to `deliverFinalResult` (K3). */
+  terminalReadsToDeliver: number
+  eventBranches: number
+  /** L3: a loop read that returned a terminal result owes an attempt before the next loop read. */
+  owed: { seq: number; callsAtRead: number } | undefined
+  firstConfirmedSeq: number | undefined
+  slackErrorConfirmed: boolean
+  /** A `cancelled` or `timeout` event text that reached no write (R75c). */
+  cancelledUnwritten: boolean
+  /** A `failed` event text that reached no write while no loop ran (R85). */
+  failedUnwrittenSeq: number | undefined
+  /** A loop or terminal read saw the stored terminal result dropped by the Host (R76). */
+  sawExpired: boolean
+  terminalStatusFailedLogs: number
+  ackRefused: number
   reads: ReadRecord[]
   lastAnsweredRead: ReadRecord | undefined
   loopGen: number
@@ -246,8 +335,104 @@ function hostErrorText(channel: ChannelType): string {
   return channel === 'slack' ? channelRunErrorText(HOST_ERROR) : `Error: ${HOST_ERROR}`
 }
 
+/** `onTerminal`'s text for a `failed` event (`src/main.ts:2461-2465`). */
+function failedEventText(channel: ChannelType): string {
+  return channel === 'slack' ? channelRunErrorText(TERMINAL_ERROR) : `Error: ${TERMINAL_ERROR}`
+}
+
+const CANCELLED_TEXT = 'Request cancelled.'
+const TIMED_OUT = channelRunErrorText('timed out')
+const ERROR_TEXT_PREFIX = channelRunErrorText('x').split('(')[0] as string
+
+/** The text of a `cancelled`, `timeout` or `failed` terminal event. */
+function isEventText(r: Real, content: string): boolean {
+  return (
+    content === CANCELLED_TEXT || content === TIMED_OUT || content === failedEventText(r.channel)
+  )
+}
+
+/** The error text `deliverSlackAnswer` writes when the answer could not be posted. */
+function isSlackDeliveryErrorText(r: Real, content: string): boolean {
+  return (
+    r.channel === 'slack' &&
+    content.startsWith(ERROR_TEXT_PREFIX) &&
+    !isEventText(r, content) &&
+    content !== hostErrorText(r.channel)
+  )
+}
+
+/**
+ * A terminal text (C0): the answer or one of its Slack pieces, the Host error
+ * text, the Slack delivery error text, or an event text.
+ */
 function isFinalText(r: Real, content: string): boolean {
-  return content.includes(ANSWER) || content === hostErrorText(r.channel)
+  return (
+    content.includes(ANSWER) ||
+    content === hostErrorText(r.channel) ||
+    isEventText(r, content) ||
+    isSlackDeliveryErrorText(r, content)
+  )
+}
+
+/** The model's delivered state: a confirmed answer write, or the run ended (`:661`). */
+function modelDelivered(r: Real): boolean {
+  return r.answerShown || r.ended
+}
+
+function openWrite(r: Real, write: OpenWrite): void {
+  r.write = write
+  r.latch = true
+  r.attemptOpen = false
+}
+
+/** The write ended: delivered, or failed so the latch clears. */
+function closeWrite(r: Real): void {
+  r.write = undefined
+  r.latch = false
+  r.latchTerminal = false
+  r.attemptOpen = false
+}
+
+function onReaderDelivered(r: Real): void {
+  if (!r.readerDelivered) witness.readerDeliveries += 1
+  r.readerDelivered = true
+  closeWrite(r)
+}
+
+/** A channel call carrying a terminal text was made (an attempt; L3, K3, S-h). */
+function noteTerminalCall(r: Real, content: string): void {
+  r.terminalCalls += 1
+  r.owed = undefined
+  if (!r.attemptOpen) {
+    r.attemptGroups += 1
+    r.attemptOpen = true
+  }
+  // S-h: one terminal write at a time. An event text belongs to `onTerminal`'s
+  // write, every other terminal text to a delivery a read started.
+  const source = isEventText(r, content) ? 'event' : 'read'
+  if (!r.write) {
+    if (!r.readerDelivered) violation(r, `S-h: terminal text with no write open: ${content}`)
+  } else if (r.write.source !== source) {
+    violation(r, `S-h: ${source} text during the ${r.write.source} write: ${content}`)
+  }
+}
+
+/** A channel write of a terminal text resolved (a confirmed write, C0). */
+function markConfirmed(r: Real, content: string, where: 'status' | 'post'): void {
+  r.m.confirmedWrites += 1
+  if (r.firstConfirmedSeq === undefined) r.firstConfirmedSeq = ++r.seq
+  if (isEventText(r, content)) {
+    // `:606-608`: the run ended once an event text is confirmed.
+    r.ended = true
+    r.latch = false
+    if (where === 'post') cause(r, 'R84')
+    return
+  }
+  if (isSlackDeliveryErrorText(r, content)) {
+    r.slackErrorConfirmed = true
+    return
+  }
+  markAnswer(r, where)
 }
 
 function violation(r: Real, text: string): void {
@@ -288,12 +473,25 @@ function hostAnswer(r: Real): HostAnswer | Error {
       if (Date.now() - stored.storedAt >= ENTRY_TTL) return pendingAnswer()
       return waitingAnswer(stored.requestId)
     case 'completed':
+    case 'error':
+      // The Host drops a stored result ten minutes after storing it (R76;
+      // `mcp-host/src/main.ts:336-339`, `mcp-host/src/resultStore.ts:62-68`).
+      if (Date.now() - stored.storedAt >= ENTRY_TTL) return pendingAnswer()
+      if (stored.kind === 'error') {
+        return { success: false, status: 'failed', error: { message: HOST_ERROR } }
+      }
       return stored.attachment
         ? ({ ...completedAnswer(ANSWER), attachments: [ATTACHMENT] } as HostAnswer)
         : completedAnswer(ANSWER)
-    case 'error':
-      return { success: false, status: 'failed', error: { message: HOST_ERROR } }
   }
+}
+
+function storedExpired(r: Real): boolean {
+  const stored = r.stored
+  return (
+    (stored.kind === 'completed' || stored.kind === 'error') &&
+    Date.now() - stored.storedAt >= ENTRY_TTL
+  )
 }
 
 function setStored(r: Real, stored: Stored): void {
@@ -303,6 +501,16 @@ function setStored(r: Real, stored: Stored): void {
     r.m.storedFinal = true
     r.storedFinalSeq = ++r.seq
   }
+}
+
+/** The error a disconnected adapter's `editMessage` throws, as the real adapters do. */
+function disconnectedEditError(
+  r: Real,
+  options: { runId?: string } | undefined
+): Error | undefined {
+  if (r.channel === 'teams') return new Error('teams_credentials_missing')
+  if (r.channel === 'slack') return new Error('slack_not_connected')
+  return options?.runId ? new Error('telegram_not_connected') : undefined
 }
 
 /** A boundary promise: held by the scheduler, or settled at once in the epilogue. */
@@ -339,26 +547,27 @@ function markAnswer(r: Real, where: 'status' | 'post'): void {
   else r.answerPosted = true
 }
 
-/** S-a and S8 (b): a status edit issued after the answer reached the channel. */
-function checkEditAfterAnswer(r: Real, content: string): void {
-  if (ACK_TEXTS.includes(content)) {
-    cause(r, 'R45')
+/**
+ * S-a and S8 (b): a status edit issued after the first confirmed write of a
+ * terminal text. Only a later edit of the same Slack delivery is allowed (R28:
+ * the answer was posted because the first edit failed; the status then says so,
+ * or shows the delivery error). The acknowledgement (R45, R88) and "Lost
+ * connection" (R46, R65) are failures.
+ */
+function checkEditAfterTerminal(r: Real, content: string): void {
+  witness.editsAfterTerminalChecked += 1
+  if (
+    r.channel === 'slack' &&
+    r.write?.source === 'read' &&
+    !r.readerDelivered &&
+    (content === SLACK_RECOVERY || isSlackDeliveryErrorText(r, content))
+  ) {
     return
   }
-  if (content === LOST) {
-    const duringDelivery = r.transportErrorSeq !== undefined && r.transportErrorSeq < r.answerSeq
-    cause(r, duringDelivery ? 'R46' : 'R65')
-    return
-  }
-  // Slack's recovery path (R28, in scope): the answer was posted because the
-  // first edit failed; the status then says so, or shows the delivery error.
-  if (r.channel === 'slack' && r.answerPosted && !r.answerOnStatus) {
-    if (content === SLACK_RECOVERY) return
-    if (content.startsWith(channelRunErrorText('x').split('(')[0] as string)) {
-      if (content !== channelRunErrorText('timed out')) return
-    }
-  }
-  violation(r, `S-a / S8 (b): status edit after the answer: ${JSON.stringify(content)}`)
+  violation(
+    r,
+    `S-a / S8 (b): status edit after a terminal text was written: ${JSON.stringify(content)}`
+  )
 }
 
 function onLog(r: Real, line: unknown): void {
@@ -392,23 +601,50 @@ function onLog(r: Real, line: unknown): void {
     case 'task_reconcile_failed': {
       if (r.answerShown && msg !== 'result_poll_failed') witness.terminalCatchAfterAnswer += 1
       let failure: TickFailure = { kind: 'read', terminalDuring: false }
-      if (r.latch) {
-        // The delivery threw before the answer: the run cleared the latch.
+      if (r.write?.source === 'read' && !r.readerDelivered) {
+        // The delivery threw before the run was delivered: the run cleared the latch.
         failure = { kind: 'delivery', terminalDuring: r.latchTerminal }
-        r.latch = false
-        r.latchTerminal = false
+        witness.failedDeliveries += 1
+        if (r.write.ackRefused) cause(r, 'R78')
+        if (r.write.transport) cause(r, 'R79')
+        closeWrite(r)
       }
       if (msg === 'result_poll_failed' && r.tickFailure === undefined) r.tickFailure = failure
       return
     }
     case 'slack_answer_incomplete':
-    case 'terminal_status_failed':
-      // Both end the run (L1; C3 R66 "not this row").
+      // The Slack delivery ended the run with its error text (L1, R74, R74b).
       r.ended = true
-      r.latch = false
+      if (!r.answerShown && r.slackErrorConfirmed) cause(r, 'R74b')
+      onReaderDelivered(r)
+      return
+    case 'terminal_status_failed':
+      // `onTerminal`'s event text reached no write (Y5): the latch clears and
+      // the run is not delivered (`:404-407`).
+      r.terminalStatusFailedLogs += 1
+      if (r.write?.source === 'event') {
+        witness.eventWritesFailed += 1
+        if (r.write.status === 'failed') {
+          if (r.stoppedGen === r.loopGen) r.failedUnwrittenSeq = ++r.seq
+        } else {
+          r.cancelledUnwritten = true
+        }
+      }
+      closeWrite(r)
       return
     default:
       return
+  }
+}
+
+/** The reader's `console.log` lines that follow `finalDelivered = true`. */
+function onInfo(r: Real, line: unknown): void {
+  if (typeof line !== 'string') return
+  if (
+    line.startsWith(`[Main] Final result delivered for task ${TASK_ID}`) ||
+    line.startsWith(`[Main] Final error delivered for task ${TASK_ID}`)
+  ) {
+    onReaderDelivered(r)
   }
 }
 
@@ -437,6 +673,23 @@ function newReal(s: fc.Scheduler, channel: ChannelType, m: Model): Real {
     storedFinalSeq: undefined,
     readsThrow: false,
     fail: { edit: false, send: false, attachment: false, ackEdit: false, ackReply: false },
+    stuck: { edit: false, post: false, upload: false },
+    disconnected: false,
+    readerDelivered: false,
+    write: undefined,
+    attemptOpen: false,
+    attemptGroups: 0,
+    terminalCalls: 0,
+    terminalReadsToDeliver: 0,
+    eventBranches: 0,
+    owed: undefined,
+    firstConfirmedSeq: undefined,
+    slackErrorConfirmed: false,
+    cancelledUnwritten: false,
+    failedUnwrittenSeq: undefined,
+    sawExpired: false,
+    terminalStatusFailedLogs: 0,
+    ackRefused: 0,
     reads: [],
     lastAnsweredRead: undefined,
     loopGen: 0,
@@ -488,7 +741,19 @@ async function setup(s: fc.Scheduler, channel: ChannelType, m: Model): Promise<R
   rpc.getTaskResult = vi.fn(() => {
     run.host.reads += 1
     const owner = readOwner(r)
+    const expired = !r.readsThrow && storedExpired(r)
     const value = hostAnswer(r)
+    if (owner === 'loop') {
+      // L3: the loop read before this one returned a terminal result with the
+      // latch clear, so its tick had to attempt a terminal write before this read.
+      if (r.owed)
+        violation(
+          r,
+          `L3: loop read ${r.owed.seq} returned a terminal result and no write was attempted`
+        )
+      r.owed = undefined
+    }
+    if (expired && owner !== 'handler') r.sawExpired = true
     const record: ReadRecord = {
       seq: ++r.seq,
       owner,
@@ -501,6 +766,7 @@ async function setup(s: fc.Scheduler, channel: ChannelType, m: Model): Promise<R
             : value.status === 'waiting_approval'
               ? 'waiting'
               : 'final',
+      expired,
       released: false,
       sharedByTerminal: false,
     }
@@ -519,9 +785,19 @@ async function setup(s: fc.Scheduler, channel: ChannelType, m: Model): Promise<R
       record.released = true
       r.lastAnsweredRead = record
       if (value instanceof Error) throw value
-      // The run sets the latch synchronously after a final answer it delivers.
-      if (record.answer === 'final' && owner !== 'handler' && !r.answerShown && !r.ended) {
-        r.latch = true
+      if (record.answer === 'final' && owner !== 'handler') {
+        r.terminalReadsToDeliver += 1
+        if (r.write?.source === 'event') {
+          // R80, Y5: `deliverFinalResult` returns at its latch check; no attempt.
+          witness.readsDuringEventWrite += 1
+        } else if (!modelDelivered(r) && !r.readerDelivered && !r.write) {
+          // The run sets the latch synchronously after a terminal result it delivers.
+          openWrite(r, { source: 'read', ackRefused: false, transport: false })
+          if (owner === 'loop') {
+            witness.owedAttempts += 1
+            r.owed = { seq: record.seq, callsAtRead: r.terminalCalls }
+          }
+        }
       }
       return value
     })
@@ -535,8 +811,11 @@ async function setup(s: fc.Scheduler, channel: ChannelType, m: Model): Promise<R
     if (value.taskId !== TASK_ID) return setEntry(key, value)
     witness.entryWrites += 1
     r.promptWritten = true
-    if (r.answerShown || r.ended) {
+    if (r.answerShown || r.ended || r.readerDelivered) {
       violation(r, `S-a: prompt for ${value.requestId} queued after the answer`)
+    } else if (r.cancelledUnwritten) {
+      // R75c (G1R4-01): a prompt after a `cancelled` text that reached no write.
+      cause(r, 'R75c')
     }
     if (r.latch) violation(r, `S-d: prompt for ${value.requestId} queued under the latch`)
     const read = r.lastAnsweredRead
@@ -561,6 +840,13 @@ async function setup(s: fc.Scheduler, channel: ChannelType, m: Model): Promise<R
       witness.acceptedDecisions += 1
       r.accepted.push({ seq, command })
       r.lastDecision = command
+      // Y1 (`:682`): the acknowledgement edit is refused when the decision's
+      // answer is handled under the latch or after the run was delivered.
+      if (r.latch || r.answerShown || r.ended || r.readerDelivered) {
+        r.ackRefused += 1
+        witness.refusedAcknowledgements += 1
+        if (r.write?.source === 'read' && !modelDelivered(r)) r.write.ackRefused = true
+      }
       if (requestId !== undefined) r.decidedSeq.set(requestId, seq)
       // M2 moves the deadline of a running loop.
       r.m.deadline = Date.now() + DEADLINE
@@ -592,61 +878,76 @@ async function setup(s: fc.Scheduler, channel: ChannelType, m: Model): Promise<R
     ]
     const isStatus = messageId === r.statusMessageId
     const isAck = ACK_TEXTS.includes(content)
+    const terminal = isStatus && isFinalText(r, content)
+    // The real adapters throw on a disconnected client before any provider call
+    // (`channels/slack.ts:778`, `channels/telegram.ts:617` with `runId`,
+    // `channels/teams.ts:195-198`).
+    const disconnectedError = r.disconnected ? disconnectedEditError(r, options) : undefined
     if (isStatus) {
       // S-f: every status edit belongs to this run's task.
       if (options?.runId !== TASK_ID) violation(r, `S-f: status edit for ${options?.runId}`)
-      if (r.answerShown) checkEditAfterAnswer(r, content)
+      if (r.m.confirmedWrites > 0) checkEditAfterTerminal(r, content)
       if (isAck) r.ackEditCalls += 1
       if ((content.includes(SYNCING) || content === STILL) && r.stoppedGen !== r.loopGen) {
         r.restartRequestGen = r.loopGen
       }
-      if (
-        content === 'Request cancelled.' ||
-        content === channelRunErrorText('timed out') ||
-        content.includes(TERMINAL_ERROR)
-      ) {
-        r.ended = true
-      }
+      if (terminal) noteTerminalCall(r, content)
     }
+    if (r.disconnected) witness.disconnectedCalls += 1
     return boundary(r, async () => {
-      let fails = false
-      if (isStatus && isAck && r.fail.ackEdit) {
+      let error: Error | undefined = disconnectedError
+      if (!error && isStatus && r.stuck.edit) error = new Error('edit rejected by the provider')
+      if (!error && isStatus && isAck && r.fail.ackEdit) {
         r.fail.ackEdit = false
-        r.ackEditFails += 1
-        fails = true
-      } else if (isStatus && !isAck && r.fail.edit) {
+        error = new Error('edit rejected by the provider')
+      } else if (!error && isStatus && !isAck && r.fail.edit) {
         r.fail.edit = false
-        fails = true
+        error = new Error('edit rejected by the provider')
       }
-      if (fails) r.run.fake.failNextEdit(new Error('edit rejected by the provider'))
+      if (error && isAck) r.ackEditFails += 1
+      if (error) r.run.fake.failNextEdit(error)
       await edit(...args)
-      if (isStatus && isFinalText(r, content)) markAnswer(r, 'status')
+      if (terminal) markConfirmed(r, content, 'status')
     })
   })
   const send = adapter.sendMessage as (...args: unknown[]) => Promise<string>
   adapter.sendMessage = vi.fn((...args: unknown[]) => {
     const content = String(args[1])
     const attachments = args[3]
+    const options = args[4] as { runId?: string } | undefined
     const isAttachment = Array.isArray(attachments) && attachments.length > 0
     const isAck = ACK_TEXTS.includes(content)
+    const terminal = !isAttachment && isFinalText(r, content)
+    const disconnected = r.disconnected
     if (isAck) r.ackReplyCalls += 1
+    if (terminal) noteTerminalCall(r, content)
+    if (disconnected) witness.disconnectedCalls += 1
     return boundary(r, async () => {
-      if (isAttachment && r.fail.attachment) {
+      if (disconnected) {
+        // Slack and Telegram throw only for a run-scoped send (`runId`) and
+        // otherwise return no id without sending (`channels/slack.ts:600-604`,
+        // `channels/telegram.ts:589-592`); Teams has no credentials left.
+        if (isAck) r.ackReplyFails += 1
+        if (r.channel === 'teams') throw new Error('teams_credentials_missing')
+        if (options?.runId) throw new Error(`${r.channel}_not_connected`)
+        return undefined
+      }
+      if (isAttachment && (r.fail.attachment || r.stuck.upload)) {
         r.fail.attachment = false
         if (r.answerShown) witness.attachmentFailuresAfterAnswer += 1
         throw new Error('attachment send rejected')
       }
-      if (isAck && r.fail.ackReply) {
+      if (isAck && (r.fail.ackReply || r.stuck.post)) {
         r.fail.ackReply = false
         r.ackReplyFails += 1
         throw new Error('reply rejected')
       }
-      if (!isAttachment && !isAck && r.fail.send) {
+      if (!isAttachment && !isAck && (r.fail.send || r.stuck.post)) {
         r.fail.send = false
         throw new Error('post rejected')
       }
       const id = await send(...args)
-      if (!isAttachment && isFinalText(r, content)) markAnswer(r, 'post')
+      if (terminal) markConfirmed(r, content, 'post')
       return id
     })
   })
@@ -663,6 +964,11 @@ function syncModel(r: Real): void {
   m.loopRunning = r.stoppedGen !== r.loopGen
   const entry = runEntry(r)
   m.entryAge = entry ? Date.now() - entry.createdAt.getTime() : undefined
+  const stored = r.stored
+  m.storedAge =
+    stored.kind === 'completed' || stored.kind === 'error'
+      ? Date.now() - stored.storedAt
+      : undefined
 }
 
 function checkAtRest(r: Real): void {
@@ -677,11 +983,24 @@ function checkAtRest(r: Real): void {
   if (m.entryAge !== undefined) expect(m.entryAge).toBeLessThanOrEqual(ENTRY_TTL)
   // S-a: after the answer (or the run's end) the run's entry is absent.
   if (m.delivered) expect(runEntry(r)).toBeUndefined()
-  // L2: each accepted decision makes one acknowledgement edit attempt and one
-  // reply attempt; when both fail nothing is visible (R62).
-  expect(r.ackEditCalls).toBe(r.accepted.length)
+  // S-g: the reader marks the run delivered only after a confirmed terminal write.
+  if (r.readerDelivered) {
+    expect(m.confirmedWrites, 'S-g: delivered with no confirmed terminal write').toBeGreaterThan(0)
+  }
+  // L1: a confirmed terminal write ends the run with `finalDelivered`.
+  if (m.confirmedWrites > 0) {
+    expect(r.readerDelivered, 'L1: a confirmed terminal write did not end the run').toBe(true)
+  }
+  // L3: a loop read that returned a terminal result with the latch clear led to an attempt.
+  expect(r.owed, 'L3: no terminal write attempted after a terminal read').toBeUndefined()
+  // K3: delivery attempts are bounded by the terminal reads plus the event texts.
+  expect(r.attemptGroups, 'K3').toBeLessThanOrEqual(r.terminalReadsToDeliver + r.eventBranches)
+  // L2: each accepted decision makes one reply attempt, and one acknowledgement
+  // edit attempt unless Y1 refused it (R45, R78, R88); when the edit fails or is
+  // refused and the reply fails, nothing of it is visible (R62).
+  expect(r.ackEditCalls).toBe(r.accepted.length - r.ackRefused)
   expect(r.ackReplyCalls).toBe(r.accepted.length)
-  if (r.ackEditFails > 0 && r.ackReplyFails > 0) cause(r, 'R62')
+  if (r.ackReplyFails > 0 && (r.ackEditFails > 0 || r.ackRefused > 0)) cause(r, 'R62')
 }
 
 async function atRest(r: Real): Promise<void> {
@@ -695,6 +1014,8 @@ async function atRest(r: Real): Promise<void> {
  * from the last loop's stop and the events around it.
  */
 function checkUndelivered(r: Real): void {
+  // S8 (g): a `cancelled` or `timeout` text that reached no write is never shown (R75c).
+  if (r.cancelledUnwritten && !r.answerShown && !r.ended) cause(r, 'R75c')
   if (!r.m.storedFinal || r.answerShown || r.ended) return
   const stop = r.lastStop
   if (!stop || stop.gen !== r.loopGen) {
@@ -705,6 +1026,16 @@ function checkUndelivered(r: Real): void {
   const late = r.restartDuty.find(d => d.seq > stop.seq)
   if (late) {
     violation(r, `S8 (a): ${late.what} after the last loop stop did not deliver or restart`)
+    return
+  }
+  // R76: the Host stopped returning the result before a write was confirmed.
+  if (r.sawExpired) {
+    cause(r, 'R76')
+    return
+  }
+  // R85: a `failed` text reached no write after the loop stopped; nothing retries it.
+  if (r.failedUnwrittenSeq !== undefined && r.failedUnwrittenSeq > stop.seq) {
+    cause(r, 'R85')
     return
   }
   const storedSeq = r.storedFinalSeq ?? 0
@@ -789,13 +1120,19 @@ class Terminal implements Cmd {
   check = (m: Readonly<Model>) => m.streamOpen
   async run(m: Model, r: Real) {
     if (this.hostAfter !== 'keep') storeFinal(r, this.hostAfter)
+    // The Host stores a failed task's error result before it emits the event
+    // (C2 Host row; `mcp-host/src/agent/stateMachine.ts:1756-1762`).
+    else if (this.status === 'failed') storeFinal(r, 'error')
     m.streamOpen = false
     const readsBefore = r.reads.length
     const latched = r.latch
     if (latched) r.latchTerminal = true
+    const stream = r.run.stream
+    const wasClosed = stream.closed
+    const closesBefore = stream.close.mock.calls.length
     const call =
       this.status === 'failed'
-        ? r.run.stream.emitTerminal({
+        ? stream.emitTerminal({
             taskId: TASK_ID,
             status: 'failed',
             error: {
@@ -806,6 +1143,25 @@ class Terminal implements Cmd {
             },
           })
         : r.run.terminal(this.status)
+    // `onTerminal` returns at `:2444` (closing the stream before any await) when
+    // the run is delivered or under the latch; otherwise an event status takes
+    // the event-text branch, which sets the latch synchronously (Y5).
+    const tookBranch = !wasClosed && stream.close.mock.calls.length === closesBefore
+    if (this.status !== 'completed' && tookBranch) {
+      if (r.write) violation(r, `S-h: an event text started during the ${r.write.source} write`)
+      witness.eventWrites += 1
+      r.eventBranches += 1
+      openWrite(r, { source: 'event', status: this.status, ackRefused: false, transport: false })
+      const failedBefore = r.terminalStatusFailedLogs
+      track(
+        r,
+        call.then(() => {
+          // The handler ended: without `terminal_status_failed` the reader set
+          // `finalDelivered` (at the base before the edit, with Y5 after it).
+          if (r.terminalStatusFailedLogs === failedBefore) onReaderDelivered(r)
+        })
+      )
+    }
     if (this.status === 'completed' && !latched && !r.answerShown && !r.ended) {
       r.restartDuty.push({ seq: ++r.seq, what: 'a completed terminal' })
       if (r.reads.length === readsBefore) {
@@ -820,8 +1176,9 @@ class Terminal implements Cmd {
 }
 
 function storeFinal(r: Real, kind: Exclude<HostAfter, 'keep'>): void {
-  if (kind === 'error') setStored(r, { kind: 'error' })
-  else setStored(r, { kind: 'completed', attachment: kind === 'completedAttachment' })
+  const storedAt = Date.now()
+  if (kind === 'error') setStored(r, { kind: 'error', storedAt })
+  else setStored(r, { kind: 'completed', attachment: kind === 'completedAttachment', storedAt })
 }
 
 class StreamError implements Cmd {
@@ -831,7 +1188,15 @@ class StreamError implements Cmd {
     m.streamOpen = false
     const stream = r.run.stream
     if (this.kind === 'transport') {
-      if (!stream.closed) r.transportErrorSeq = ++r.seq
+      if (!stream.closed) {
+        r.transportErrorSeq = ++r.seq
+        // Y1 refuses "Lost connection" under the latch or after the run was
+        // delivered (R46, R65); S-a fails any such edit after a terminal text.
+        if (r.latch || modelDelivered(r) || r.readerDelivered) {
+          witness.transportErrorsAfterLatch += 1
+        }
+        if (r.write?.source === 'read' && !modelDelivered(r)) r.write.transport = true
+      }
       track(r, stream.emitError('Progress stream error'))
       await atRest(r)
       return
@@ -943,6 +1308,30 @@ class FailNext implements Cmd {
     } else r.fail[this.kind] = true
   }
   toString = () => `FailNext(${this.kind})`
+}
+
+type SwitchKind = 'edit' | 'post' | 'upload'
+/** Every channel call of a kind fails while the switch is on, across ticks (R72, R73, R76). */
+class FailSwitch implements Cmd {
+  constructor(
+    readonly kind: SwitchKind,
+    readonly on: boolean
+  ) {}
+  check = () => true
+  async run(_m: Model, r: Real) {
+    r.stuck[this.kind] = this.on
+  }
+  toString = () => `FailSwitch(${this.kind}, ${this.on ? 'on' : 'off'})`
+}
+
+/** The run's adapter is disconnected (`restart()` or shutdown); the closure keeps it (R71, R77). */
+class Disconnect implements Cmd {
+  check = () => true
+  async run(_m: Model, r: Real) {
+    r.disconnected = true
+    await r.run.fake.adapter.disconnect()
+  }
+  toString = () => 'Disconnect'
 }
 
 class Release implements Cmd {
@@ -1109,6 +1498,119 @@ const PREFIXES: Record<string, () => Cmd[]> = {
     new Decide('/approve', 'accepts'),
     new Drain(),
   ],
+  // R71 (Y2): the run's adapter is disconnected when the answer is read.
+  disconnected: () => [
+    new Disconnect(),
+    new HostStores('completed'),
+    new Advance('2s'),
+    new Drain(),
+    new Advance('2s'),
+    new Drain(),
+  ],
+  // R72, R73 (Y3, Y4): every edit and post of a delivery fails; the next poll retries.
+  deliveryUnwritable: () => [
+    new FailSwitch('edit', true),
+    new FailSwitch('post', true),
+    new HostStores('error'),
+    new Advance('2s'),
+    new Drain(),
+    new FailSwitch('edit', false),
+    new FailSwitch('post', false),
+    new Advance('2s'),
+    new Drain(),
+  ],
+  // R74b: the answer's edit and post fail; the Slack error text is written.
+  slackErrorTextOnly: () => [
+    new FailNext('edit'),
+    new FailNext('send'),
+    new HostStores('completed'),
+    new Advance('2s'),
+    new Drain(),
+  ],
+  // R75a (Y5): a failed event text reaches no write; the loop reads the stored error.
+  failedEventUnwritten: () => [
+    new FailNext('edit'),
+    new FailNext('send'),
+    new Terminal('failed', 'keep'),
+    new Drain(),
+    new Advance('2s'),
+    new Drain(),
+  ],
+  // R75b, R84: a cancelled text whose edit fails is posted.
+  cancelledEventPosted: () => [
+    new FailNext('edit'),
+    new Terminal('cancelled', 'keep'),
+    new Drain(),
+  ],
+  // R75c (G1R4-01): a cancelled text reaches no write; a prompt and a decision follow.
+  cancelledEventUnwritten: () => [
+    new FailSwitch('edit', true),
+    new FailSwitch('post', true),
+    new Suspended(),
+    new Terminal('cancelled', 'keep'),
+    new Drain(),
+    new FailSwitch('edit', false),
+    new FailSwitch('post', false),
+    new Decide('/approve', 'accepts'),
+    new Drain(),
+  ],
+  // R76: the channel rejects every write for longer than the Host keeps the result.
+  unwritableTenMinutes: () => [
+    new FailSwitch('edit', true),
+    new FailSwitch('post', true),
+    new HostStores('completed'),
+    new Advance('2s'),
+    new Drain(),
+    new Advance('10min'),
+    new Drain(),
+    new Advance('2s'),
+    new Drain(),
+    new FailSwitch('edit', false),
+    new FailSwitch('post', false),
+  ],
+  // R78: a decision answered while a delivery is in flight; that delivery throws.
+  decisionDuringFailingDelivery: () => [
+    new Suspended(),
+    new Drain(),
+    new FailNext('edit'),
+    new FailNext('send'),
+    new HostStores('completed'),
+    new Advance('2s'),
+    new Release(),
+    new Decide('/approve', 'accepts'),
+    new Drain(),
+  ],
+  // R79: a transport error while a delivery is in flight; that delivery throws.
+  transportDuringFailingDelivery: () => [
+    new FailNext('edit'),
+    new FailNext('send'),
+    new HostStores('completed'),
+    new Advance('2s'),
+    new Release(),
+    new StreamError('transport'),
+    new Drain(),
+  ],
+  // R80 (Y5): a loop read returns the stored error while the failed text is written.
+  readDuringEventWrite: () => [new Terminal('failed', 'keep'), new Advance('2s'), new Drain()],
+  // R85: a failed text reaches no write after the loop stopped at its deadline.
+  failedAfterStop: () => [
+    new Advance('beforeDeadline'),
+    new Drain(),
+    new Advance('2s'),
+    new Drain(),
+    new FailNext('edit'),
+    new FailNext('send'),
+    new Terminal('failed', 'keep'),
+    new Drain(),
+  ],
+  // R88: a decision answered while a cancelled text is written.
+  decisionDuringEventWrite: () => [
+    new Suspended(),
+    new Drain(),
+    new Terminal('cancelled', 'keep'),
+    new Decide('/approve', 'accepts'),
+    new Drain(),
+  ],
 }
 
 function commands() {
@@ -1144,8 +1646,12 @@ function commands() {
       fc
         .constantFrom<FailKind>('edit', 'send', 'attachment', 'ackBoth')
         .map(kind => new FailNext(kind)),
+      fc
+        .tuple(fc.constantFrom<SwitchKind>('edit', 'post', 'upload'), fc.boolean())
+        .map(([kind, on]) => new FailSwitch(kind, on)),
       fc.constant(new Release()),
-      fc.constant(new Release()),
+      // A disconnect ends every later delivery of the run, so it is drawn rarely.
+      fc.integer({ min: 0, max: 9 }).map((n): Cmd => (n === 0 ? new Disconnect() : new Release())),
       fc.constant(new Drain()),
     ],
     { maxCommands: 30 }
@@ -1161,6 +1667,8 @@ function newModel(): Model {
     loopRunning: true,
     deadline: Date.now() + DEADLINE,
     entryAge: undefined,
+    confirmedWrites: 0,
+    storedAge: undefined,
   }
 }
 
@@ -1176,7 +1684,10 @@ describe('progress run model', () => {
     }
     vi.spyOn(console, 'error').mockImplementation(forward)
     vi.spyOn(console, 'warn').mockImplementation(forward)
-    vi.spyOn(console, 'log').mockImplementation(() => undefined)
+    // The reader's "Final result/error delivered" lines are the reader-delivered witness.
+    vi.spyOn(console, 'log').mockImplementation((...args: unknown[]) => {
+      if (current) onInfo(current, args[0])
+    })
     // Observes the poll loop's sleeps: `src/main.ts` sets no other timer of
     // this length. A sleep created inside `startResultPollingFallback` is the
     // first tick of a new loop.
@@ -1264,6 +1775,8 @@ describe('progress run model', () => {
               ackEdit: false,
               ackReply: false,
             }
+            // A disconnected adapter stays disconnected: the closure keeps it.
+            r.stuck = { edit: false, post: false, upload: false }
             r.nextOutcome = 'accepts'
             await drain(r)
             checkAtRest(r)
