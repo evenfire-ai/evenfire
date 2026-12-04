@@ -2088,11 +2088,18 @@ export class ChannelReader {
       let statusEditQueue: Promise<void> = Promise.resolve()
       let acceptProgressUpdates = true
 
+      // 'final' writes a terminal text: always queued, a failure is rethrown.
+      // 'status' is any other write: refused once the run's terminal text is
+      // being written or was delivered, checked here at the call; a failure is
+      // logged and swallowed.
       const editStatus = (
         content: string,
-        mustSucceed = false,
+        kind: 'status' | 'final',
         options?: SendMessageOptions
       ): Promise<void> => {
+        if (kind === 'status' && (finalDelivered || terminalDeliveryStarted)) {
+          return Promise.resolve()
+        }
         const operation = statusEditQueue.then(async () => {
           try {
             await adapter.editMessage(responseChannelId, statusMessageId, content, {
@@ -2101,11 +2108,35 @@ export class ChannelReader {
             })
           } catch (err) {
             logCaughtError('error', 'status_edit_failed', err, { taskId })
-            if (mustSucceed) throw err
+            if (kind === 'final') throw err
           }
         })
         statusEditQueue = operation.catch(() => undefined)
         return operation
+      }
+
+      // Every send of the run carries its runId, so a send that fails throws.
+      const sendForRun = (
+        content: string,
+        attachments?: Attachment[]
+      ): Promise<string | undefined> =>
+        adapter.sendMessage(
+          responseChannelId,
+          content,
+          this.replyTargetMessageId(msg),
+          attachments,
+          { runId: taskId }
+        )
+
+      // A terminal text goes to the status message, or as a new message when
+      // that edit fails. A failed send rejects: the text reached no write.
+      const writeTerminalText = async (text: string): Promise<void> => {
+        try {
+          await editStatus(text, 'final')
+        } catch {
+          // editStatus already logged status_edit_failed; post the text instead.
+          await sendForRun(text)
+        }
       }
 
       let finalDelivered = false
@@ -2164,16 +2195,14 @@ export class ChannelReader {
           startResultPollingFallback,
           updateStatusAfterDecision: content => {
             resetPollDeadline()
-            // A decision that lands after the answer, or while it is being
-            // posted, must not turn progress edits back on.
-            if (!finalDelivered && !terminalDeliveryStarted) acceptProgressUpdates = true
-            return editStatus(content)
+            acceptProgressUpdates = true
+            return editStatus(content, 'status')
           },
         })
         const notification = withShellCardNotice(params.notification, params.shellCard)
         await editStatus(
           notification,
-          false,
+          'status',
           toolApprovalMessageOptions(
             msg.channelType,
             notification,
@@ -2192,6 +2221,9 @@ export class ChannelReader {
         finalDeliveryInFlight = (async () => {
           const result = await this.rpcClient.getTaskResult(taskId, msg)
           if (finalDelivered) return true
+          // This flight sets the latch only below, so a set latch here means
+          // onTerminal is writing an event text.
+          if (terminalDeliveryStarted) return false
           if (!result || typeof result.status !== 'string') return false
           if (result.status === 'waiting_approval' && result.approval) {
             await deliverApprovalPrompt({
@@ -2207,9 +2239,9 @@ export class ChannelReader {
           if (result.status === 'pending' || result.status === 'waiting_approval') {
             return false
           }
-          // Commit before any channel edit so a later cancelled or timeout event
-          // cannot replace the answer.
-          // A throw clears the latch so a later poll can retry.
+          // Commit before any channel edit so no status write can replace the
+          // terminal text. A terminal text that reached no channel write throws:
+          // the catch clears the latch and the next poll retries.
           terminalDeliveryStarted = true
           acceptProgressUpdates = false
 
@@ -2224,15 +2256,9 @@ export class ChannelReader {
                 const outcome = await deliverSlackAnswer(
                   {
                     taskId,
-                    edit: text => editStatus(text, true),
+                    edit: text => editStatus(text, 'final'),
                     post: async text => {
-                      const messageTs = await adapter.sendMessage(
-                        responseChannelId,
-                        text,
-                        this.replyTargetMessageId(msg),
-                        undefined,
-                        { runId: taskId }
-                      )
+                      const messageTs = await sendForRun(text)
                       if (!messageTs) throw new Error('slack_post_failed')
                     },
                     uploadSnippet: async (filename, text) => {
@@ -2253,6 +2279,7 @@ export class ChannelReader {
                   },
                   finalText
                 )
+                if (outcome === 'unposted') throw new Error('slack_answer_unposted')
                 if (outcome === 'error') {
                   finalDelivered = true
                   this.clearPendingApprovalForTask(msg, taskId)
@@ -2266,61 +2293,26 @@ export class ChannelReader {
                   return true
                 }
               } else {
-                try {
-                  await editStatus(finalText, true)
-                } catch {
-                  await adapter.sendMessage(
-                    responseChannelId,
-                    finalText,
-                    this.replyTargetMessageId(msg)
-                  )
-                }
+                await writeTerminalText(finalText)
               }
               finalDelivered = true
               this.clearPendingApprovalForTask(msg, taskId)
               console.log(`[Main] Final result delivered for task ${taskId} via ${msg.channelType}`)
               if (result.attachments && result.attachments.length > 0) {
-                await adapter.sendMessage(
-                  responseChannelId,
-                  '',
-                  this.replyTargetMessageId(msg),
-                  result.attachments
-                )
+                await sendForRun('', result.attachments)
               }
             } else if (result.error) {
               const errorText =
                 msg.channelType === 'slack'
                   ? channelRunErrorText(result.error.message ?? 'unknown error')
                   : `Error: ${result.error.message ?? 'Unknown error'}`
-              try {
-                await editStatus(errorText, true)
-              } catch {
-                try {
-                  await adapter.sendMessage(
-                    responseChannelId,
-                    errorText,
-                    this.replyTargetMessageId(msg),
-                    undefined,
-                    { runId: taskId }
-                  )
-                } catch (err) {
-                  logCaughtError('error', 'terminal_status_failed', err, { taskId })
-                }
-              }
+              await writeTerminalText(errorText)
               finalDelivered = true
               this.clearPendingApprovalForTask(msg, taskId)
               console.log(`[Main] Final error delivered for task ${taskId} via ${msg.channelType}`)
             } else {
               const finalText = formatFinalMessage(streamSteps(), 'Done.')
-              try {
-                await editStatus(finalText, true)
-              } catch {
-                await adapter.sendMessage(
-                  responseChannelId,
-                  finalText,
-                  this.replyTargetMessageId(msg)
-                )
-              }
+              await writeTerminalText(finalText)
               finalDelivered = true
               this.clearPendingApprovalForTask(msg, taskId)
               console.log(`[Main] Final result delivered for task ${taskId} via ${msg.channelType}`)
@@ -2328,9 +2320,7 @@ export class ChannelReader {
             return true
           } catch (err) {
             terminalDeliveryStarted = false
-            // A throw after the answer was posted (the attachment send) must
-            // not let a later progress event replace the answer.
-            if (!finalDelivered) acceptProgressUpdates = true
+            acceptProgressUpdates = true
             throw err
           }
         })()
@@ -2392,7 +2382,7 @@ export class ChannelReader {
         onProgress: (steps: ProgressStep[]) => {
           // Tool progress is activity: it moves the poll deadline.
           if (!noteRunActivity()) return
-          void editStatus(formatProgressUpdate(steps))
+          void editStatus(formatProgressUpdate(steps), 'status')
         },
         onActivity: () => {
           noteRunActivity()
@@ -2448,22 +2438,34 @@ export class ChannelReader {
           }
           if (terminal.status === 'cancelled' || terminal.status === 'timeout') {
             acceptProgressUpdates = false
-            finalDelivered = true
-            await editStatus(
-              terminal.status === 'timeout'
-                ? channelRunErrorText('timed out')
-                : 'Request cancelled.'
-            )
-            this.clearPendingApprovalForTask(msg, taskId)
+            terminalDeliveryStarted = true
+            try {
+              await writeTerminalText(
+                terminal.status === 'timeout'
+                  ? channelRunErrorText('timed out')
+                  : 'Request cancelled.'
+              )
+              finalDelivered = true
+              this.clearPendingApprovalForTask(msg, taskId)
+            } catch (err) {
+              terminalDeliveryStarted = false
+              logCaughtError('error', 'terminal_status_failed', err, { taskId })
+            }
           } else if (terminal.status === 'failed' && terminal.error) {
             acceptProgressUpdates = false
-            finalDelivered = true
-            await editStatus(
-              msg.channelType === 'slack'
-                ? channelRunErrorText(terminal.error.message)
-                : `Error: ${terminal.error.message}`
-            )
-            this.clearPendingApprovalForTask(msg, taskId)
+            terminalDeliveryStarted = true
+            try {
+              await writeTerminalText(
+                msg.channelType === 'slack'
+                  ? channelRunErrorText(terminal.error.message)
+                  : `Error: ${terminal.error.message}`
+              )
+              finalDelivered = true
+              this.clearPendingApprovalForTask(msg, taskId)
+            } catch (err) {
+              terminalDeliveryStarted = false
+              logCaughtError('error', 'terminal_status_failed', err, { taskId })
+            }
           } else {
             // The host already said this run completed: fetch the answer.
             try {
@@ -2471,19 +2473,19 @@ export class ChannelReader {
               if (!delivered) {
                 startResultPollingFallback()
                 await editStatus(
-                  formatFinalMessage(streamSteps(), 'Final response is still syncing.')
+                  formatFinalMessage(streamSteps(), 'Final response is still syncing.'),
+                  'status'
                 )
               }
             } catch (err) {
               logCaughtError('error', 'terminal_result_fetch_failed', err, { taskId })
-              // A throw after the answer was posted (the attachment send)
-              // leaves the answer on screen: no restart, no status edit.
-              if (!finalDelivered) {
-                startResultPollingFallback()
-                await editStatus(
-                  formatFinalMessage(streamSteps(), 'Final response is still syncing.')
-                )
-              }
+              // After the answer the status edit is refused by editStatus and the
+              // loop exits at once.
+              startResultPollingFallback()
+              await editStatus(
+                formatFinalMessage(streamSteps(), 'Final response is still syncing.'),
+                'status'
+              )
             }
           }
           // Belt-and-braces close: the SSE IIFE closes itself on terminal
@@ -2527,13 +2529,13 @@ export class ChannelReader {
             }
             // Path A: still queued/processing \u2192 keep polling for the result,
             // don't mislabel it as a connection loss.
-            await editStatus('Still processing \u2014 taking longer than usual\u2026')
+            await editStatus('Still processing \u2014 taking longer than usual\u2026', 'status')
             startResultPollingFallback()
             resolveOnce()
             return
           }
           // Genuine transport/network failure.
-          await editStatus('\u26a0\ufe0f Lost connection to processing stream.')
+          await editStatus('\u26a0\ufe0f Lost connection to processing stream.', 'status')
           resolveOnce()
         },
       })
