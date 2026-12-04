@@ -20,12 +20,6 @@ const APPROVAL_MODES = new Set<ApprovalMode>(['manual', 'auto', 'allow_all'])
 export interface SessionApprovalModeDeps {
   convManager: ConversationManager
   approvalSnapshot: () => ApprovalConfigSnapshot
-  /**
-   * X18: cancels the waiting request of a session that allow_all would run.
-   * Never rejects. The route result does not change with its answer: Desktop
-   * clears its card on the cancelled terminal.
-   */
-  cancelWaitingApprovalForModeRaise: (sessionKey: string) => Promise<boolean>
 }
 
 function isApprovalMode(value: string): value is ApprovalMode {
@@ -62,8 +56,5 @@ export async function applySessionApprovalMode(
     'route',
     userSub
   )
-  if (stored.effectiveApprovalMode === 'allow_all') {
-    await deps.cancelWaitingApprovalForModeRaise(key)
-  }
   return { ok: true, ...stored }
 }

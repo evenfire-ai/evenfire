@@ -400,13 +400,6 @@ function unansweredBatchResults(snapshot: ChatMessage[], results: ToolResult[]):
   return current.filter(result => open.has(result.tool_call_id))
 }
 
-/**
- * The result text of a task whose waiting request a mode raise cancelled
- * (X18). It is the text channel-reader shows for a cancelled terminal, so the
- * stored result and the terminal show the same message whichever arrives first.
- */
-export const REQUEST_CANCELLED_TEXT = 'Request cancelled.'
-
 export class TaskExecutor {
   private readonly responseSafety: BasicSafety
   readonly taskId: string
@@ -1187,33 +1180,6 @@ export class TaskExecutor {
       this.state = 'completed'
       await this.settleGfsRetentionOwner()
       this.deps.onComplete(this.task)
-      this.resolveCompletion?.()
-    }
-  }
-
-  /**
-   * X18: a raise by the user to an effective allow_all cancels this waiting
-   * request. The conversation is resolved as a deny with no denial recorded
-   * and its turn ends as cancelled. The `finally` runs even when the durable
-   * write rejects: the channel gets `REQUEST_CANCELLED_TEXT`, the executor
-   * completes, its retention owner is settled and its completion resolved.
-   * It never calls `onComplete` or `onFail`: the caller releases the session
-   * and moves the task to cancelled.
-   */
-  async cancelWaitingApprovalForModeRaise(): Promise<void> {
-    if (this.state !== 'waiting_approval' || !this.conversation) {
-      throw new Error(`Cannot cancel the waiting request: executor is ${this.state}`)
-    }
-    try {
-      await this.deps.conversationManager.cancelWaitingApprovalForModeRaise(this.conversation)
-    } finally {
-      if (this.task.responseCallback) {
-        this.task.responseCallback({ response: REQUEST_CANCELLED_TEXT }).catch(err => {
-          logger.error({ taskId: this.taskId, err }, 'Failed to send the cancelled result')
-        })
-      }
-      this.state = 'completed'
-      await this.settleGfsRetentionOwner()
       this.resolveCompletion?.()
     }
   }

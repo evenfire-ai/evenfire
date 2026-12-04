@@ -39,8 +39,7 @@ const AUTO_EXACT_CAUSES = new Set<GateCause>([
   'guardrail_ask',
 ])
 
-/** The tool class the decision table reads. Also the cron rule of the mode-raise cancel (X18). */
-export function toolClass(toolName: string): 'shell' | 'http' | 'cron' | 'other' {
+function toolClass(toolName: string): 'shell' | 'http' | 'cron' | 'other' {
   if (toolName === 'shell_exec') return 'shell'
   if (toolName === 'http_request') return 'http'
   if (toolName === 'cron_manage') return 'cron'
