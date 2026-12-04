@@ -3067,6 +3067,145 @@ describe('user read proxy via gfsc (GET /external/gfs/proxy/:rid)', () => {
     )
   })
 
+  it('preserves producer version and binary content on download', async () => {
+    auth()
+    // Captured from GfsReadServer's successful content test at the implementation base.
+    const producer = JSON.parse(
+      readFileSync(new URL('./fixtures/gfs/content-response.json', import.meta.url), 'utf8')
+    ) as {
+      status: number
+      headers: Record<string, string>
+      bodyBase64: string
+    }
+    const bytes = Buffer.from(producer.bodyBase64, 'base64')
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        async () =>
+          new Response(bytes, {
+            status: producer.status,
+            headers: producer.headers,
+          })
+      )
+    )
+    const res = await request(await buildApp())
+      .get(readPath)
+      .set('x-user-session-token', 'sess')
+    expect(res.status).toBe(producer.status)
+    expect(res.headers['content-type']).toBe(producer.headers['Content-Type'])
+    expect(res.headers['content-length']).toBe(producer.headers['Content-Length'])
+    expect(res.body).toEqual(bytes)
+    expect(res.headers['x-gfs-version']).toBe(producer.headers['X-Gfs-Version'])
+  })
+
+  it('does not invent a download version when upstream omits it', async () => {
+    auth()
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => new Response('old', { headers: { 'content-type': 'text/plain' } }))
+    )
+    const res = await request(await buildApp())
+      .get(readPath)
+      .set('x-user-session-token', 'sess')
+    expect(res.status).toBe(200)
+    expect(res.text).toBe('old')
+    expect(res.headers['x-gfs-version']).toBeUndefined()
+  })
+
+  it('removes version evidence when the upstream stream fails before sending bytes', async () => {
+    auth()
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        async () =>
+          new Response(
+            new ReadableStream({
+              pull(controller) {
+                controller.error(new Error('stream failed'))
+              },
+            }),
+            { headers: { 'x-gfs-version': '2' } }
+          )
+      )
+    )
+    const res = await request(await buildApp())
+      .get(readPath)
+      .set('x-user-session-token', 'sess')
+    expect(res.status).toBe(502)
+    expect(res.body).toEqual({ error: 'gfsc upstream error' })
+    expect(res.headers['x-gfs-version']).toBeUndefined()
+  })
+
+  it('does not forward version evidence on redirects', async () => {
+    auth()
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        async () =>
+          new Response(null, {
+            status: 302,
+            headers: { 'x-gfs-version': '2' },
+          })
+      )
+    )
+    const res = await request(await buildApp())
+      .get(readPath)
+      .set('x-user-session-token', 'sess')
+    expect(res.status).toBe(302)
+    expect(res.headers['x-gfs-version']).toBeUndefined()
+  })
+
+  it('does not relay version evidence on upstream errors', async () => {
+    auth()
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        async () =>
+          new Response('{"error":"missing"}', {
+            status: 404,
+            headers: { 'content-type': 'application/json', 'x-gfs-version': '2' },
+          })
+      )
+    )
+    const res = await request(await buildApp())
+      .get(readPath)
+      .set('x-user-session-token', 'sess')
+    expect(res.status).toBe(404)
+    expect(res.body).toEqual({ error: 'missing' })
+    expect(res.headers['x-gfs-version']).toBeUndefined()
+  })
+
+  it.each([
+    '/external/gfs/resolve?uri=gfs%3A%2F%2Fmain%2Ffoo',
+    `/external/gfs/resources/${R}/children`,
+  ])('does not relay version evidence on unrelated read %s', async path => {
+    auth()
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        async () =>
+          new Response('{"ok":true}', {
+            headers: { 'content-type': 'application/json', 'x-gfs-version': '2' },
+          })
+      )
+    )
+    const res = await request(await buildApp())
+      .get(path)
+      .set('x-user-session-token', 'sess')
+    expect(res.status).toBe(200)
+    expect(res.body).toEqual({ ok: true })
+    expect(res.headers['x-gfs-version']).toBeUndefined()
+  })
+
+  it('rejects unauthenticated downloads before contacting upstream', async () => {
+    const fetchMock = vi.fn()
+    vi.stubGlobal('fetch', fetchMock)
+    const res = await request(await buildApp()).get(readPath)
+    expect(res.status).toBe(401)
+    expect(fetchMock).not.toHaveBeenCalled()
+    expect(res.headers['x-gfs-version']).toBeUndefined()
+  })
+
   it('returns 504 gfsc_timeout on a REAL header-deadline abort (AbortError, signal.aborted)', async () => {
     auth()
     ;(config as { gfscProxyTimeoutMs: number }).gfscProxyTimeoutMs = 20
