@@ -161,12 +161,22 @@ the user authorizes. See [OAuth connectors](../how-to/connect-oauth-connector.md
 `EXTERNAL_REST_API_DESKTOP_PROFILE_UI_BASE_URL` is an `env` entry on the
 `external-rest-api` Deployment (namespace `profiles`), not a `control-api-config`
 key: that ConfigMap lives in `control-plane` and a Pod cannot read a ConfigMap
-from another namespace. Set it to the same origin as
-`CONTROL_API_DESKTOP_PROFILE_UI_BASE_URL`; nothing keeps the two in sync for
-you (on a local Minikube branch profile the setup script rewrites only this
-one, to the branch's Profile UI port, together with
-`EXTERNAL_REST_API_PUBLIC_BASE_URL` and `EXTERNAL_REST_API_DESKTOP_RPC_PROXY_BASE_URL`,
-to the branch's forwarded ports). external-rest-api publishes it as
+from another namespace. It **must** be the same origin as
+`CONTROL_API_DESKTOP_PROFILE_UI_BASE_URL`, and nothing in your overlay keeps
+the two in sync for you. If they diverge, the Desktop App opens share links on
+the Profile UI of `EXTERNAL_REST_API_DESKTOP_PROFILE_UI_BASE_URL`, while the
+links that control-api (invitations, EvenDrive links), the agents' mcp-host
+pods and workflow recipes build point at the one in `control-api-config`, so
+the same user lands on two different Profile UIs. If you also set
+`CLERUM_PROFILE_UI_URL` in `clerum-channel-reader-config` (namespace
+`channels`, optional: the link in the notice sent to an unverified Slack
+sender), use that same origin too. On a local Minikube branch profile the
+deploy scripts generate all three from the branch's own Profile UI port
+(`deploy/overlays/minikube/patches/profile-ui-origin.yaml` for control-api-config
+and the channel-reader config, and a rewrite of the external-rest-api
+Deployment right after each overlay apply, together with
+`EXTERNAL_REST_API_PUBLIC_BASE_URL` and `EXTERNAL_REST_API_DESKTOP_RPC_PROXY_BASE_URL`
+for the branch's forwarded ports). external-rest-api publishes it as
 `profileUiBaseUrl` in `GET /api/v1/desktop/environment`, and the Desktop App
 uses it to open EvenDrive share links. Base leaves it unset. Unset or blank,
 the response carries `profileUiBaseUrl: null` silently; any other value that is

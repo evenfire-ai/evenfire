@@ -434,8 +434,8 @@ apply_image_tag_override() {
 apply_image_tag_override
 
 ACTIVE_MINIKUBE_DEPLOY_DIR="${BRANCH_PROFILE_DEPLOY_DIR:-${PROJECT_DIR}/deploy}"
-# The kustomize dir is where the generated k8s-api-ip.yaml lands and where
-# patches/k8s-api-ip.yaml.template lives. It NEVER moves; only the render dir
+# The kustomize dir is where the generated k8s-api-ip.yaml and
+# profile-ui-origin.yaml land and where their templates live. It NEVER moves; only the render dir
 # switches between the plain and the -ghcr overlay.
 ACTIVE_MINIKUBE_KUSTOMIZE_DIR="${ACTIVE_MINIKUBE_DEPLOY_DIR}/overlays/minikube"
 if [ "$IMAGE_SOURCE" = ghcr ]; then
@@ -1171,6 +1171,11 @@ if [ "$RESET_DB" = true ]; then
   case "$CONTROL_DB_RESET_RESUME" in
     true|1|yes) RESET_STORAGE_ARGS+=(--resume) ;;
   esac
+  # Resolve the profile's Profile UI origin before the destructive step: a
+  # profile whose origin cannot be resolved stops here with its PVC intact.
+  # Step 6b writes the patch again (idempotent) for every render that follows.
+  bash "${PROJECT_DIR}/scripts/minikube/render-profile-ui-origin-patch.sh" ensure \
+    --context "${PROFILE}" --overlay-dir "${ACTIVE_MINIKUBE_KUSTOMIZE_DIR}"
   log "Resetting postgres database (--reset-db)..."
   CONTEXT="${PROFILE}" bash "${PROJECT_DIR}/deploy/scripts/reset-control-db-storage.sh" "${RESET_STORAGE_ARGS[@]}"
   RESET_REPLICA_STATE="$($KC -n control-plane get configmap control-db-reset-state -o \
@@ -1208,21 +1213,25 @@ fi
 # 6b. Deploy via kustomize
 log "Refreshing minikube K8s API endpoint CIDRs..."
 CONTEXT="${PROFILE}" OVERLAY_DIR="${ACTIVE_MINIKUBE_KUSTOMIZE_DIR}" "${PROJECT_DIR}/deploy/scripts/minikube-detect-k8s-api-ip.sh"
-# patches/k8s-api-ip.yaml is GENERATED and gitignored -- overlays/minikube
-# commits only the .template -- and overlays/minikube-ghcr renders ../minikube,
-# which patches with it.
+bash "${PROJECT_DIR}/scripts/minikube/render-profile-ui-origin-patch.sh" ensure \
+  --context "${PROFILE}" --overlay-dir "${ACTIVE_MINIKUBE_KUSTOMIZE_DIR}"
+# patches/k8s-api-ip.yaml and patches/profile-ui-origin.yaml are GENERATED and
+# gitignored -- overlays/minikube commits only their .template files -- and
+# overlays/minikube-ghcr renders ../minikube, which patches with both.
 #
 # With MINIKUBE_IMAGE_TAG set, ACTIVE_MINIKUBE_KUSTOMIZE_DIR is the mktemp COPY
-# (apply_image_tag_override), so the line above writes the patch THERE and the
-# working tree never gets one. Every later consumer renders from the working
+# (apply_image_tag_override), so the lines above write the patches THERE and the
+# working tree never gets them. Every later consumer renders from the working
 # tree, or from image-mode.sh's own fresh copy of it: the next
 # `make minikube-pre-gate-sync` renders the control-api migration overlay
-# BEFORE `make minikube-deploy-all` regenerates the patch, and kustomize dies
-# with an evalsymlink error naming a file nothing ever wrote. Generate it in the
-# working tree too whenever the active dir is not the working tree.
+# BEFORE `make minikube-deploy-all` regenerates the patches, and kustomize dies
+# with an evalsymlink error naming a file nothing ever wrote. Generate them in
+# the working tree too whenever the active dir is not the working tree.
 PROJECT_MINIKUBE_KUSTOMIZE_DIR="${PROJECT_DIR}/deploy/overlays/minikube"
 if [ "$ACTIVE_MINIKUBE_KUSTOMIZE_DIR" != "$PROJECT_MINIKUBE_KUSTOMIZE_DIR" ]; then
   CONTEXT="${PROFILE}" OVERLAY_DIR="${PROJECT_MINIKUBE_KUSTOMIZE_DIR}" "${PROJECT_DIR}/deploy/scripts/minikube-detect-k8s-api-ip.sh"
+  bash "${PROJECT_DIR}/scripts/minikube/render-profile-ui-origin-patch.sh" ensure \
+    --context "${PROFILE}" --overlay-dir "${PROJECT_MINIKUBE_KUSTOMIZE_DIR}"
 fi
 ok "Minikube K8s API CIDRs refreshed"
 
@@ -1818,6 +1827,25 @@ if [ "$WRITER_RECOVERY_STATE_LOADED" = true ] &&
   writer_recovery_state_clear
 fi
 
+# A diagnostic before each full apply: the generated patch about to be applied
+# names this profile and carries its Profile UI origin.
+check_profile_ui_origin_patch() {
+  bash "${PROJECT_DIR}/scripts/minikube/render-profile-ui-origin-patch.sh" check \
+    --context "${PROFILE}" --overlay-dir "${ACTIVE_MINIKUBE_KUSTOMIZE_DIR}"
+}
+
+# Every complete overlay apply merges profiles/external-rest-api back to the
+# overlay's literal Profile UI origin. Rewrite it to the branch profile's own
+# ports as soon as it is safe: right after the normal and reset applies, so a
+# setup that stops later still leaves it equal to control-api-config; on the
+# fenced writer-recovery path only after the writers are restored, so a setup
+# that stops in between leaves it on port 3001 until the resumed run (which
+# always reaches this write again) or the next deploy. No-op without a branch
+# profile ports.env.
+write_external_rest_api_origin() {
+  bash "${SCRIPT_DIR}/sync-external-rest-api-cors-origin.sh" --context="${PROFILE}" --write-era-only
+}
+
 log "Applying kustomize overlay (${ACTIVE_MINIKUBE_RENDER_DIR})..."
 if [ "$RESET_DB" = true ]; then
   # Keep control-api scaled to zero until migrations and role restoration are
@@ -1826,7 +1854,9 @@ if [ "$RESET_DB" = true ]; then
 elif [ "$WRITER_RECOVERY" = true ]; then
   log "Deferring the full kustomize overlay until control-api/runtime roles converge"
 else
+  check_profile_ui_origin_patch
   $KC kustomize "$ACTIVE_MINIKUBE_RENDER_DIR" | $KC apply -f -
+  write_external_rest_api_origin
 fi
 ok "Kustomize overlay applied or safely deferred"
 
@@ -1836,7 +1866,9 @@ if [ "$RESET_DB" = true ]; then
   CONTEXT="${PROFILE}" bash "${PROJECT_DIR}/deploy/scripts/converge-control-db-after-reset.sh" \
     --overlay "$ACTIVE_MINIKUBE_RENDER_DIR" \
     --job-name control-api-db-migrate-reset
+  check_profile_ui_origin_patch
   $KC kustomize "$ACTIVE_MINIKUBE_RENDER_DIR" | $KC apply -f -
+  write_external_rest_api_origin
   # The overlay declares ordinary one-replica defaults. Reassert the exact
   # pre-reset operating counts after applying it; credentials are verified and
   # HCC is restored by convergence before this safe rollout boundary.
@@ -1900,6 +1932,9 @@ else
     log "Control-api/runtime roles are Ready — reconciling GFS after the fenced overlay"
     reconcile_existing_gfs_credentials
     restore_partial_non_api_writers
+    # Not right after the fenced apply: the external-rest-api rollout wait (up
+    # to 180 s) must not run while the control-plane writers are held at zero.
+    write_external_rest_api_origin
     ok "Fenced recovery overlay applied after runtime-role readiness; writers restored explicitly"
   else
     $KC scale deployment/control-api -n control-plane --replicas=1 >/dev/null
@@ -1939,18 +1974,18 @@ log "Re-applying inter-service tokens after kustomize deploy..."
 CONTEXT="${PROFILE}" bash "${PROJECT_DIR}/deploy/scripts/apply-inter-service-tokens.sh"
 ok "Inter-service tokens re-applied after kustomize deploy"
 
-# 6d. Align the profile's External REST browser origin with its Profile UI.
-# The base manifest pins EXTERNAL_REST_API_CORS_ORIGIN to http://localhost:3001,
-# while a branch profile serves Profile UI on a generated port; external-rest-api
-# rejects cookie-bearing POSTs whose Origin is not configured, so the profile
-# password login returned 403 on every branch profile (review C-8, OD-8). The
-# value belongs to the branch-profile harness, so it is re-asserted here after
-# every overlay apply: a later `kubectl apply` would otherwise merge the field
-# back to the manifest literal. Non-branch profiles have no persisted ports.env
-# and the sync exits without touching the cluster.
-log "Aligning the Profile UI browser origin on profiles/external-rest-api..."
-bash "${SCRIPT_DIR}/sync-external-rest-api-cors-origin.sh" --context="${PROFILE}"
-ok "External REST browser origin aligned for the branch profile (no-op otherwise)"
+# 6d. Verify, read-only, that the applied render carries the profile's Profile
+# UI origin: control-api-config, the channel-reader config and the origin
+# annotation on control-api, HCC and workflow-recipes. They come from the
+# generated patch rendered in 6b; profiles/external-rest-api, which the overlay
+# cannot follow, was rewritten right after each overlay apply above. Nothing is
+# written here. Non-branch profiles have no persisted ports.env and the check
+# exits without touching the cluster; an applied overlay older than the
+# generated patch is reported and skipped.
+log "Verifying the Profile UI origin carried by the applied overlay..."
+bash "${SCRIPT_DIR}/sync-external-rest-api-cors-origin.sh" --context="${PROFILE}" \
+  --verify-cluster-origin --overlay-dir "${ACTIVE_MINIKUBE_KUSTOMIZE_DIR}"
+ok "Profile UI origin verified for the branch profile (no-op otherwise)"
 
 # 6e. Deploy CRD instances. The seed selects context1's initial connectors;
 # later runs preserve those selections while applying its other fields.
