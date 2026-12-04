@@ -20,9 +20,10 @@
 #      both ignore-file candidates of each build (`<Dockerfile>.dockerignore` and
 #      `<context>/.dockerignore`, listed as exact paths whether or not they exist), the
 #      repository paths its steps and matrix name (with `$GITHUB_WORKSPACE` and
-#      `${{ github.workspace }}` read as the repository root, and `bash -c` scripts parsed
-#      again, each with a working directory of its own), the host side of each docker
-#      `-v`/`--volume`/`--mount` mount, the files those scripts source, the transitive `file:`
+#      `${{ github.workspace }}` read as the repository root, `$PWD`, `${PWD}` and `$(pwd)` as
+#      the directory the command runs in, and `bash -c` scripts parsed again, each with a
+#      working directory of its own), the host side of each docker `-v`/`--volume`/`--mount`
+#      mount, the files those scripts source, the transitive `file:`
 #      dependencies (and `file:` overrides) of each npm install (`npm ci` and its aliases;
 #      workspaces in the installed package, and an npm command the check cannot read, fail it;
 #      npm ignores a dependency's workspaces), the workflow file itself and the setup-node
@@ -152,6 +153,9 @@ GLOB_CHARS = /[*?\[]/.freeze
 # repository root, so a path under it resolves against the root whatever directory a command
 # runs in.
 WS_MARK = "__GITHUB_WORKSPACE__".freeze
+# $PWD, ${PWD} and $(pwd) expand to this marker, which each command replaces with the directory
+# it runs in (the step's working directory, then each cd), as a path under WS_MARK.
+PWD_MARK = "__PWD__".freeze
 
 # Resolves rel against base (both repository-relative) without touching the file system.
 # Returns "." for the root, or nil for an absolute path or one that leaves the repository.
@@ -230,7 +234,9 @@ def dollar(text, i, vars)
     [value, j + 1, []]
   elsif nxt == "("
     j = matching_paren(text, i + 1)
-    ["$(...)", j + 1, shell_commands(text[(i + 2)...j].to_s, vars)]
+    inner = text[(i + 2)...j].to_s
+    return [PWD_MARK, j + 1, []] if inner.strip =~ /\Apwd(\s+-[LP]+)?\z/
+    ["$(...)", j + 1, shell_commands(inner, vars)]
   elsif nxt.to_s =~ /[A-Za-z_]/
     name = text[(i + 1)..-1][/\A[A-Za-z_][A-Za-z0-9_]*/]
     [vars.key?(name) ? vars[name].to_s : "$#{name}", i + 1 + name.length, []]
@@ -688,7 +694,7 @@ def derive_inputs(rel, doc, job)
       errors << "#{where} holds a matrix expression the check cannot expand: #{out}" if out =~ /\$\{\{[^}]*\bmatrix\b/
       out
     end
-    env = { "GITHUB_WORKSPACE" => WS_MARK }
+    env = { "GITHUB_WORKSPACE" => WS_MARK, "PWD" => PWD_MARK }
     wf_env.each do |k, v|
       env[k.to_s] = expand.call(v, "env.#{k} of the workflow")
       scan_words(inputs, env[k.to_s], "named in env.#{k} of the workflow")
@@ -757,6 +763,10 @@ def derive_inputs(rel, doc, job)
         cmd, scope = cmds[ci]
         ci += 1
         cwd = scope[:cwd]
+        # $PWD is the directory this command runs in; after a cd the check cannot resolve, it
+        # stays a variable, so the words that hold it name no repository path.
+        here = cwd.nil? ? "$PWD" : (cwd == "." ? WS_MARK : "#{WS_MARK}/#{cwd}")
+        cmd = cmd.map { |w| w.gsub(PWD_MARK, here) }
         script = shell_c_script(cmd)
         if script
           inner = { cwd: cwd }
@@ -1757,6 +1767,34 @@ expect_rejected 'want only run.working-directory, the one default the check deri
 
 begin_case 'npm workspaces in a transitive file: dependency'
 apply json-set packages/image-policy/package.json workspaces '["nonexistent/*"]'
+expect_passes
+
+begin_case 'a directory a docker -v names under the PWD variable'
+apply create scripts/lib/x.sh $'#!/usr/bin/env bash\n'
+# shellcheck disable=SC2016 # a literal shell variable, expanded by the check.
+apply wf-add-step "$NODE_WF" node-runtime-images '{name: Pwd mount, run: "docker run --rm -v \"$PWD/scripts/lib:/x\" alpine true"}'
+expect_rejected "scripts/lib (mounted by the run: of step 'Pwd mount') is not covered; want scripts/lib/**"
+
+begin_case 'a directory a docker -v names under the braced PWD variable'
+apply create scripts/lib/x.sh $'#!/usr/bin/env bash\n'
+# shellcheck disable=SC2016 # a literal shell variable, expanded by the check.
+apply wf-add-step "$NODE_WF" node-runtime-images '{name: Pwd mount, run: "docker run --rm -v \"${PWD}/scripts/lib:/x\" alpine true"}'
+expect_rejected "scripts/lib (mounted by the run: of step 'Pwd mount') is not covered; want scripts/lib/**"
+
+begin_case 'a directory a docker -v names under a pwd substitution after cd'
+apply create scripts/lib/x.sh $'#!/usr/bin/env bash\n'
+# shellcheck disable=SC2016 # a literal command substitution, expanded by the check.
+apply wf-add-step "$NODE_WF" node-runtime-images '{name: Pwd mount, run: "cd scripts && docker run --rm -v \"$(pwd)/lib:/x\" alpine true"}'
+expect_rejected "scripts/lib (mounted by the run: of step 'Pwd mount') is not covered; want scripts/lib/**"
+
+begin_case 'the whole checkout mounted through the PWD variable'
+# shellcheck disable=SC2016 # a literal shell variable, expanded by the check.
+apply wf-add-step "$NODE_WF" node-runtime-images '{name: Root pwd mount, run: "docker run --rm -v \"$PWD:/w\" alpine true"}'
+expect_rejected "the whole repository (mounted by the run: of step 'Root pwd mount') is an input, which no pattern can scope"
+
+begin_case 'the PWD variable in a working directory names that directory'
+# shellcheck disable=SC2016 # a literal shell variable, expanded by the check.
+apply wf-add-step "$EGRESS_WF" nginx-egress-proxy-tls '{name: Hcc pwd mount, working-directory: host-context-controller, run: "docker run --rm -v \"$PWD:/w\" alpine true"}'
 expect_passes
 
 if [ "$CASES_FAILED" -ne 0 ]; then
