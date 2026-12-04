@@ -4,6 +4,14 @@ export interface CaughtErrorSummary {
   name: string
   code: string
   message: string
+  cause?: string
+}
+
+/** The string `code` of a nested object, or '' when there is none. */
+function nestedCode(parent: unknown): string {
+  if (!parent || typeof parent !== 'object') return ''
+  const code = (parent as { code?: unknown }).code
+  return typeof code === 'string' ? code : ''
 }
 
 export function caughtErrorSummary(err: unknown): CaughtErrorSummary {
@@ -16,10 +24,16 @@ export function caughtErrorSummary(err: unknown): CaughtErrorSummary {
   const code = typeof record?.code === 'string' ? record.code : ''
   const name = err instanceof Error ? err.name : 'Error'
   const rawMessage = err instanceof Error ? err.message : typeof err === 'string' ? err : 'unknown'
+  // The code of a wrapped lower-level failure: undici's `fetch failed` keeps
+  // it in `cause.code`, a grammY HttpError in `error.code`. Only the code is
+  // read: the wrapped message of a grammY error holds the request URL with the
+  // bot token.
+  const wrappedCode = nestedCode(record?.cause) || nestedCode(record?.error)
   return {
     name,
     code: slackCode || code || name,
     message: rawMessage.replace(SECRET_TEXT, '[redacted]').slice(0, 300),
+    ...(wrappedCode ? { cause: wrappedCode.replace(SECRET_TEXT, '[redacted]').slice(0, 120) } : {}),
   }
 }
 
