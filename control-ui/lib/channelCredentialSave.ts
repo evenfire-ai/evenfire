@@ -24,7 +24,8 @@ export function credentialStateIsDirty(state: SecretEditState | undefined): bool
  * stays refused, and so does a blank replacement.
  *
  * `storedKeys` is the key list from `GET .../credentials`, or null when that
- * read failed or has not landed; null makes no key writable.
+ * read failed or has not landed; null adds no writable key beyond those of the
+ * configured providers.
  */
 export function buildCredentialOperationPlan(
   states: CredentialEditStates,

@@ -377,8 +377,8 @@ export default function EditCommunicationChannelPage() {
         ...(authoritativeSpec.teams || authoritativeSpec.teamsSettings ? (['teams'] as const) : []),
         ...(authoritativeSpec.email ? (['email'] as const) : []),
       ]
-      // The stored key list is the last one this page read; this save re-reads
-      // the channel but not the keys.
+      // The stored key list predates this save: it is re-read only after the
+      // credential writes below.
       const validatedPlan = buildCredentialOperationPlan(
         credentialEditStates,
         authoritativeTypes,
