@@ -2,7 +2,7 @@ import { type CustomFetch, type FetchBody } from 'openid-client'
 import { pinnedFetch } from '../http/pinnedFetch.js'
 import { resolveValidatedOAuthEndpoint } from '../http/validateMcpServerSpec.js'
 import { checkAsEndpointsSameSite, registrableSite } from '../oauth/discovery.js'
-import type { OidcProviderConfiguration } from './configuration.js'
+import { GOOGLE_SHARED_ISSUER, type OidcProviderConfiguration } from './configuration.js'
 import {
   OidcAttemptRejectedError,
   OidcCallerCancelledError,
@@ -37,7 +37,7 @@ export const OIDC_REQUEST_TIMEOUT_MS = 15_000
 const OIDC_CROSS_SITE_PROVIDER_ENDPOINTS: Readonly<
   Record<string, Readonly<{ tokenEndpoint: string; jwksUri: string }>>
 > = Object.freeze({
-  'https://accounts.google.com': Object.freeze({
+  [GOOGLE_SHARED_ISSUER]: Object.freeze({
     tokenEndpoint: 'https://oauth2.googleapis.com/token',
     jwksUri: 'https://www.googleapis.com/oauth2/v3/certs',
   }),

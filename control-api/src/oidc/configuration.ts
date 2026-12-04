@@ -57,9 +57,12 @@ const ENTRA_MULTI_TENANT_AUTHORITIES: ReadonlySet<string> = new Set([
 
 /**
  * Google's shared issuer signs in every Google account, so it needs the `hd`
- * (hosted domain) claim to narrow sign-in to one Workspace domain.
+ * (hosted domain) claim to narrow sign-in to one Workspace domain. The member
+ * rules and the client-authentication guard match its host; the transport pins
+ * Google's token and key URLs for this exact issuer.
  */
-const GOOGLE_SHARED_ISSUER_HOST = 'accounts.google.com'
+export const GOOGLE_SHARED_ISSUER = 'https://accounts.google.com'
+const GOOGLE_SHARED_ISSUER_HOST = new URL(GOOGLE_SHARED_ISSUER).hostname
 
 const GUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 const DEFAULT_REQUIRED_CLAIM_NAME = 'roles'
