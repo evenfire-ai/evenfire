@@ -148,20 +148,21 @@ export class SpilloverReadTool implements Tool {
     linked_user_id?: string | null
     session_key?: string | null
   }): boolean {
-    // A blob without a linked id is unbound (or written by an older version),
-    // never another user's: only a bound blob is refused on a linked-id or
-    // session mismatch.
     const scopeLinked = this.scope?.linkedUserId ?? null
     const blobLinked = blob.linked_user_id ?? null
-    if (blobLinked !== null && blobLinked !== scopeLinked) return false
     const scopeSession = this.scope?.sessionKey ?? null
     const blobSession = blob.session_key ?? null
-    if (scopeSession !== null && blobSession !== null && scopeSession !== blobSession) {
-      return false
+    if (scopeLinked === null) {
+      // Desktop, rpc, cron and unlinked turns: a blob bound to a linked channel
+      // user stays that user's; an unbound blob reads as before.
+      if (blobLinked !== null) return false
+      return scopeSession === null || blobSession === null || blobSession === scopeSession
     }
-    if (blobLinked !== null && scopeSession !== null && blobSession !== scopeSession) {
-      return false
-    }
-    return true
+    // A linked channel turn reads only blobs its own linked turns wrote: the
+    // tool loop stamps the linked id and session key on every blob of a linked
+    // turn (taskExecutor `spilloverScope`), so an unbound blob was written by a
+    // Desktop, rpc, cron or unlinked turn, or by an older version.
+    if (blobLinked !== scopeLinked) return false
+    return scopeSession === null || blobSession === scopeSession
   }
 }

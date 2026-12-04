@@ -1,10 +1,12 @@
 /**
- * S105 (R111-R114): a spillover blob without a linked id is unbound (or was
- * written by an older version) and is readable under a bound scope; a blob
- * bound to one linked id is refused for another id, for no scope and for
+ * S105 / R2-L2: a linked channel scope reads only blobs bound to its own
+ * linked id and session; an unbound blob (written by a Desktop, rpc, cron or
+ * unlinked turn, or by an older version) is refused to it and stays readable
+ * with no scope; a bound blob is refused for another id, for no scope and for
  * another session.
  */
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { createHash } from 'crypto'
 import * as fs from 'fs/promises'
 import * as os from 'os'
 import * as path from 'path'
@@ -28,13 +30,14 @@ describe('S105: spillover read scope', () => {
       ttlMs: 60_000,
       gcIntervalMs: 0,
     })
+    // Written the way the tool loop writes a blob for a turn without a linked
+    // id: neither linkedUserId nor sessionKey is passed.
     const unbound = await storage.maybePersist({
-      taskId: 'task-unbound',
+      taskId: 'task-desktop',
       toolCallId: 'call-1',
       toolName: 'file_read',
       content: 'UNBOUND-BLOB-CONTENT',
       isError: false,
-      sessionKey: KEY,
     })
     const boundA = await storage.maybePersist({
       taskId: 'task-a',
@@ -58,8 +61,64 @@ describe('S105: spillover read scope', () => {
     return new SpilloverReadTool(storage, scope).execute({ ref })
   }
 
-  it('reads an unbound blob under a bound scope (R111)', async () => {
+  it('R2-L2 · refuses an unbound blob under a linked scope', async () => {
     const out = await read(unboundRef, { linkedUserId: 'linked-b', sessionKey: KEY })
+    expect(out.is_error).toBe(true)
+    expect(out.content).toBe(`Error: spillover blob ${unboundRef} not found or expired.`)
+    expect(out.content).not.toContain('UNBOUND-BLOB-CONTENT')
+
+    // Witness: the scope's own bound blob is still served.
+    const own = await read(boundARef, { linkedUserId: 'linked-a', sessionKey: KEY })
+    expect(own.is_error).toBe(false)
+    expect(own.content).toBe('A-BOUND-BLOB-CONTENT')
+  })
+
+  it('R2-L2 · refuses an unbound blob under a linked scope without a session key', async () => {
+    const out = await read(unboundRef, { linkedUserId: 'linked-b', sessionKey: null })
+    expect(out.is_error).toBe(true)
+    expect(out.content).toBe(`Error: spillover blob ${unboundRef} not found or expired.`)
+    expect(out.content).not.toContain('UNBOUND-BLOB-CONTENT')
+
+    // Witness: the same blob is served with no scope.
+    const unscoped = await read(unboundRef, undefined)
+    expect(unscoped.is_error).toBe(false)
+    expect(unscoped.content).toBe('UNBOUND-BLOB-CONTENT')
+  })
+
+  it('R2-L2 · refuses a blob written by an older version under a linked scope and serves it with no scope', async () => {
+    // The blob shape an older version wrote: no linked_user_id, no session_key.
+    const content = 'OLD-VERSION-BLOB-CONTENT'
+    const blob = {
+      version: 1,
+      tool_call_id: 'call-1',
+      tool_name: 'file_read',
+      task_id: 'task-old',
+      created_at_ms: Date.now(),
+      byte_size: Buffer.byteLength(content, 'utf8'),
+      line_count: 1,
+      content_type: 'text',
+      fingerprint_sha256: createHash('sha256').update(content, 'utf8').digest('hex'),
+      content,
+    }
+    await fs.mkdir(path.join(workspace, 'spillover', 'task-old'), { recursive: true })
+    await fs.writeFile(
+      path.join(workspace, 'spillover', 'task-old', 'call-1.json'),
+      JSON.stringify(blob)
+    )
+    const oldRef = 'spillover://task-old/call-1.json'
+
+    const linked = await read(oldRef, { linkedUserId: 'linked-a', sessionKey: KEY })
+    expect(linked.is_error).toBe(true)
+    expect(linked.content).toBe(`Error: spillover blob ${oldRef} not found or expired.`)
+
+    // Witness: the blob is on disk and readable with no scope.
+    const unscoped = await read(oldRef, undefined)
+    expect(unscoped.is_error).toBe(false)
+    expect(unscoped.content).toBe(content)
+  })
+
+  it('serves an unbound blob with no scope (Desktop, rpc, cron and unlinked turns)', async () => {
+    const out = await read(unboundRef, undefined)
     expect(out.is_error).toBe(false)
     expect(out.content).toBe('UNBOUND-BLOB-CONTENT')
   })
