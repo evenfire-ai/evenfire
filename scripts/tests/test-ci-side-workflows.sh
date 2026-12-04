@@ -20,13 +20,13 @@
 #      `<context>/.dockerignore`, listed as exact paths whether or not they exist), the
 #      repository paths its steps and matrix name (with `$GITHUB_WORKSPACE` and
 #      `${{ github.workspace }}` read as the repository root, and `bash -c` scripts parsed
-#      again), the host side of each docker `-v`/`--volume`/`--mount` mount, the files those
-#      scripts source, the transitive `file:` dependencies (and `file:` overrides) of each npm
-#      install (`npm ci` and its aliases; workspaces, and an npm command the check cannot read,
-#      fail it), the workflow file itself and the setup-node version file. Each job's minimum
-#      inputs, as the spec lists them, are pinned in MINIMUM_INPUTS: that covers what a script
-#      reads at runtime but the spec names, such as nginx-egress-proxy/ and the bundled-React
-#      advisory table.
+#      again, each with a working directory of its own), the host side of each docker
+#      `-v`/`--volume`/`--mount` mount, the files those scripts source, the transitive `file:`
+#      dependencies (and `file:` overrides) of each npm install (`npm ci` and its aliases;
+#      workspaces, and an npm command the check cannot read, fail it), the workflow file itself
+#      and the setup-node version file. Each job's minimum inputs, as the spec lists them, are
+#      pinned in MINIMUM_INPUTS: that covers what a script reads at runtime but the spec names,
+#      such as nginx-egress-proxy/ and the bundled-React advisory table.
 # Other files a script reads at runtime are not derived: the unfiltered push run on dev covers
 # them.
 # This runs in the required repo-hygiene job, so a red pin blocks the merge.
@@ -736,15 +736,22 @@ def derive_inputs(rel, doc, job)
       end
       next unless step["run"]
       text = expand.call(step["run"], "the run: of step '#{label}'")
-      cwd = wd
-      cmds = shell_commands(text, senv)
+      # Each command carries the scope it runs in: the step's shell, or the shell of a
+      # `bash -c '<script>'` (or sh, dash, zsh, ksh). That script is shell text of its own, run
+      # in a shell of its own: it starts in the directory of the command that runs it, and a
+      # `cd` inside it moves only the script's later commands, never the step's.
+      top = { cwd: wd }
+      cmds = shell_commands(text, senv).map { |c| [c, top] }
       ci = 0
       while ci < cmds.length
-        cmd = cmds[ci]
+        cmd, scope = cmds[ci]
         ci += 1
-        # The script of `bash -c '<script>'` (or sh, dash, zsh) is shell text of its own.
+        cwd = scope[:cwd]
         script = shell_c_script(cmd)
-        cmds.insert(ci, *shell_commands(script, senv)) if script
+        if script
+          inner = { cwd: cwd }
+          cmds.insert(ci, *shell_commands(script, senv).map { |c| [c, inner] })
+        end
         cmd.each do |w|
           next if w == "<" || w == ">"
           word_paths(w, [".", cwd]).each { |p| inputs.add(:file, p, "named in the run: of step '#{label}'", scan: true) }
@@ -763,7 +770,7 @@ def derive_inputs(rel, doc, job)
           target = cmd[1].to_s
           # A directory the check cannot resolve is outside the repository or built at runtime;
           # later commands then resolve their words against the root only.
-          cwd = target.empty? || target.include?("$") ? nil : lexical(target, cwd || ".")
+          scope[:cwd] = target.empty? || target.include?("$") ? nil : lexical(target, cwd || ".")
           next
         end
         npm = cmd.index("npm")
@@ -1696,6 +1703,16 @@ begin_case 'docker/build-push-action with no context builds from the root'
 # shellcheck disable=SC2016 # a literal GitHub expression, not a shell one.
 apply wf-replace-step "$NODE_WF" node-runtime-images 'Build the final runtime image' '{name: Build the final runtime image, uses: docker/build-push-action@v6, with: {file: "${{ matrix.variant.dockerfile }}", load: true, tags: runtime-smoke}}'
 expect_rejected 'side-node-image-runtime.yml inputs: server.js (COPY source in hooks/reference-guardrail-hook/Dockerfile, context .) is not covered'
+
+begin_case 'a cd inside a sh -c script leaves the step directory alone'
+apply wf-replace-step "$EGRESS_WF" nginx-egress-proxy-tls 'Install host-context-controller dependencies' "{name: Install host-context-controller dependencies, working-directory: host-context-controller, run: \"docker run --rm alpine sh -c 'cd /app && true'\\nnpm ci\"}"
+apply json-add-dependency host-context-controller/package.json @clerum/display-field file:../packages/display-field
+expect_rejected 'packages/display-field (file: dependency of host-context-controller) is not covered'
+
+begin_case 'a cd inside a bash -c script moves the later commands of that script'
+apply create scripts/tests/new-smoke.cjs $'process.exit(0);\n'
+apply wf-add-step "$NODE_WF" node-runtime-images "{name: New smoke, run: \"bash -c 'cd scripts/tests && node new-smoke.cjs'\"}"
+expect_rejected "scripts/tests/new-smoke.cjs (named in the run: of step 'New smoke') is not covered"
 
 if [ "$CASES_FAILED" -ne 0 ]; then
   echo "FAIL - $CASES_FAILED mutation case(s) did not behave" >&2
