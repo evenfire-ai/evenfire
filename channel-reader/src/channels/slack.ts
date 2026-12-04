@@ -87,6 +87,17 @@ function describeSlackLookupError(err: unknown): string {
   return `slack error: ${slackError}, code: ${code}`
 }
 
+// Only the error name and the network error code, never the raw error object: a
+// message or cause can name the private file URL.
+function describeSlackDownloadError(err: unknown): string {
+  if (!(err instanceof Error)) return 'error: none, code: none'
+  const cause = (err as { cause?: { code?: unknown } }).cause
+  const causeCode = typeof cause?.code === 'string' ? cause.code : null
+  const errCode = (err as { code?: unknown }).code
+  const ownCode = typeof errCode === 'string' ? errCode : null
+  return `error: ${err.name}, code: ${causeCode ?? ownCode ?? 'none'}`
+}
+
 function looksLikeSlackLoginHtml(bytes: Buffer): boolean {
   const head = bytes.subarray(0, 4096).toString('utf8').toLowerCase()
   return (
@@ -1145,7 +1156,8 @@ export class SlackAdapter implements ChannelAdapter {
         filename,
         declaredMediaType,
       }
-    } catch {
+    } catch (err) {
+      console.warn(`[Slack] File download failed (${describeSlackDownloadError(err)})`)
       return {
         ok: false,
         code: 'provider_download_failed',
