@@ -1186,8 +1186,13 @@ export class TaskExecutor {
 
       this.state = 'completed'
       await this.settleGfsRetentionOwner()
-      this.deps.onComplete(this.task)
-      this.resolveCompletion?.()
+      // The completion resolves even when onComplete throws: it is what ends
+      // this executor's hold on its session. The throw still reaches the caller.
+      try {
+        this.deps.onComplete(this.task)
+      } finally {
+        this.resolveCompletion?.()
+      }
     }
   }
 
