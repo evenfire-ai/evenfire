@@ -9,7 +9,7 @@ import { MessageQueue, Task, TaskResponsePayload } from './queue'
 import type { TaskError } from './queue'
 import { ResultStore } from './resultStore'
 import type { IncomingMessage, MessageResponse } from './server'
-import { parseBackgroundPrefix, serializeSessionKey } from './session'
+import { serializeSessionKey } from './session'
 import type { SessionProcessor } from './session'
 
 export interface PendingTaskEntry {
@@ -144,7 +144,6 @@ export class IncomingMessageHandler {
   private task: Task
   private resolve!: (response: MessageResponse) => void
   private timeout: ReturnType<typeof setTimeout> | null = null
-  private backgroundSessionKey: string | null = null
 
   // Bound listener refs for cleanup
   private onApprovalNeeded: ((event: { data: unknown }) => void) | null = null
@@ -156,32 +155,16 @@ export class IncomingMessageHandler {
     private readonly message: IncomingMessage,
     private readonly deps: MessageHandlerDeps
   ) {
-    const { isBackground, content } = parseBackgroundPrefix(message.content)
-    const effectiveMessage = isBackground ? { ...message, content } : message
-
     const responseCallback = this.handleResponse.bind(this)
-    this.task = deps.messageQueue.createTaskFromMessage(
-      effectiveMessage,
-      responseCallback,
-      'normal'
-    )
+    this.task = deps.messageQueue.createTaskFromMessage(message, responseCallback, 'normal')
 
     // Reporter creation lives in TaskExecutor.buildLoopConfig — single
     // construction site so SSE redaction wiring can't drift between callers.
     // SSE clients connecting before the agent dequeues block in
     // progressReporterRegistry.waitFor(taskId, 180s) until taskExecutor registers.
-
-    if (isBackground && deps.sessionProcessor) {
-      this.backgroundSessionKey = `bg-${this.task.id}`
-    }
   }
 
   execute(): Promise<MessageResponse> {
-    // Background tasks always return immediately
-    if (this.backgroundSessionKey) {
-      return Promise.resolve(this.executeAsync())
-    }
-
     return new Promise<MessageResponse>(resolve => {
       this.resolve = resolve
 
@@ -205,14 +188,12 @@ export class IncomingMessageHandler {
       // Dispatch to SessionProcessor if available
       if (this.deps.sessionProcessor) {
         const msg = this.message
-        const sessionKey =
-          this.backgroundSessionKey ??
-          serializeSessionKey({
-            userId: msg.sender,
-            channelType: msg.channelType,
-            channelId: msg.channelId || 'default',
-            threadId: msg.threadId,
-          })
+        const sessionKey = serializeSessionKey({
+          userId: msg.sender,
+          channelType: msg.channelType,
+          channelId: msg.channelId || 'default',
+          threadId: msg.threadId,
+        })
         this.deps.sessionProcessor.enqueue(sessionKey, this.task)
       }
 
@@ -329,14 +310,12 @@ export class IncomingMessageHandler {
     // Dispatch to SessionProcessor if available
     if (this.deps.sessionProcessor) {
       const msg = this.message
-      const sessionKey =
-        this.backgroundSessionKey ??
-        serializeSessionKey({
-          userId: msg.sender,
-          channelType: msg.channelType,
-          channelId: msg.channelId,
-          threadId: msg.threadId,
-        })
+      const sessionKey = serializeSessionKey({
+        userId: msg.sender,
+        channelType: msg.channelType,
+        channelId: msg.channelId,
+        threadId: msg.threadId,
+      })
       this.deps.sessionProcessor.enqueue(sessionKey, this.task)
     }
 

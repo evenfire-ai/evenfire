@@ -40,17 +40,3 @@ export function parseSessionKey(key: string): SessionKey | null {
     threadId: threadId === 'default' ? undefined : threadId,
   }
 }
-
-/**
- * Check if a message starts with /bg and extract the instruction.
- */
-export function parseBackgroundPrefix(content: string): {
-  isBackground: boolean
-  content: string
-} {
-  const match = content.match(/^\/bg\s+(.+)/s)
-  if (match && match[1].trim()) {
-    return { isBackground: true, content: match[1].trim() }
-  }
-  return { isBackground: false, content }
-}

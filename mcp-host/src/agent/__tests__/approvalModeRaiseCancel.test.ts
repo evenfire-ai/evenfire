@@ -448,15 +448,15 @@ export function keyOf(msg: IncomingMessage): string {
   })
 }
 
-/** Admits a message and enqueues its task under `queueKey` (the session key by default). */
-export function send(p: Pod, msg: IncomingMessage, queueKey = keyOf(msg)): Task {
+/** Admits a message and enqueues its task under its session key. */
+export function send(p: Pod, msg: IncomingMessage): Task {
   const responses: Array<string | undefined> = []
   const task = p.queue.createTaskFromMessage(msg, async payload => {
     responses.push(payload.response)
   })
   p.responses.set(task.id, responses)
   expect(p.queue.admit(task)).toEqual({ admitted: true })
-  p.processor.enqueue(queueKey, task)
+  p.processor.enqueue(keyOf(msg), task)
   return task
 }
 
@@ -487,11 +487,10 @@ export function isSuspended(p: Pod, sessionKey: string): boolean {
 /** Sends a gated message and waits until its task waits on a card; returns the ids. */
 export async function waitingCard(
   p: Pod,
-  msg: IncomingMessage,
-  queueKey?: string
+  msg: IncomingMessage
 ): Promise<{ task: Task; requestId: string; executor: TaskExecutor; turn: Turn }> {
   const before = new Set(p.agent.getPendingApprovals().map(a => a.requestId))
-  const task = send(p, msg, queueKey)
+  const task = send(p, msg)
   await vi.waitFor(() =>
     expect(p.agent.getPendingApprovals().some(a => !before.has(a.requestId))).toBe(true)
   )
@@ -840,92 +839,6 @@ describe('S27: the durable resolution of a cancel fails (X18)', () => {
       }
     })
   }
-})
-
-/** A promise the test resolves by hand. */
-function deferred(): { promise: Promise<void>; release: () => void } {
-  let release!: () => void
-  const promise = new Promise<void>(resolve => {
-    release = resolve
-  })
-  return { promise, release }
-}
-
-describe('S34: a new turn starts while the cancel of a /bg task awaits its resolution (X18, R71)', () => {
-  it('the cancelled turn and the new turn have distinct numbers and the row ends active for the new turn', async () => {
-    const p = pod()
-    const bgMsg = telegram('dora', 'gated dora background')
-    const card = await waitingCard(p, bgMsg, `bg-${counter}`)
-    const sessionKey = keyOf(bgMsg)
-    const conv = conversationOf(p, sessionKey)
-    // The new turn is not locked out by the /bg task: it queues under the conversation key.
-    const heldResolution = deferred()
-    p.holdResolution = async result => {
-      await heldResolution.promise
-      return result
-    }
-    const heldLlm = deferred()
-    p.holds.set('new turn dora', heldLlm.promise)
-
-    const commandDone = admitCommand(p, command('dora', 'allow-all'))
-    await vi.waitFor(() =>
-      expect(persistsOf(p, conv.id, 'persistApprovalResolved')).toHaveLength(1)
-    )
-    const newTurn = send(p, telegram('dora', 'new turn dora'))
-    // While the resolution is held, the new message starts its turn.
-    await vi.waitFor(() => expect(persistsOf(p, conv.id, 'persistTurnStart').length).toBe(2))
-    expect(p.started).toContain(newTurn.id)
-    expect(persistsOf(p, conv.id, 'persistApprovalResolved')[0].settled).toBeUndefined()
-
-    heldResolution.release()
-    expect(await commandDone).toMatchObject({ success: true })
-    expect(lastTransition(p, card.task.id)).toEqual({
-      status: 'cancelled',
-      reason: 'user_requested',
-    })
-    // The new turn's start write was recorded after the two cancel writes.
-    const cancelWrite = persistsOf(p, conv.id, 'persistTurnCancel')
-    const resolution = persistsOf(p, conv.id, 'persistApprovalResolved')
-    const starts = persistsOf(p, conv.id, 'persistTurnStart')
-    expect(cancelWrite).toHaveLength(1)
-    expect(starts[1].seq).toBeGreaterThan(cancelWrite[0].seq)
-    expect(starts[1].seq).toBeGreaterThan(resolution[0].seq)
-    await vi.waitFor(() => expect(cancelWrite[0].settled).toBe('resolved'))
-    await vi.waitFor(() => expect(resolution[0].settled).toBe('resolved'))
-    await vi.waitFor(() => expect(starts[1].settled).toBe('resolved'))
-
-    // At rest, with the new turn still in its LLM call: the row is active for the new task.
-    const row = readDb<{ state: string; active_task_id: string | null }>(
-      'SELECT state, active_task_id FROM sessions WHERE id = ?',
-      conv.id
-    )
-    expect(row).toEqual([{ state: 'processing', active_task_id: newTurn.id }])
-    const cancelRows = readDb<{ turn_number: number }>(
-      'SELECT turn_number FROM messages WHERE session_id = ? AND content = ?',
-      conv.id,
-      CANCEL_LITERAL
-    )
-    expect(cancelRows).toHaveLength(1)
-    const newUserRows = readDb<{ turn_number: number }>(
-      "SELECT turn_number FROM messages WHERE session_id = ? AND role = 'user' AND content LIKE ?",
-      conv.id,
-      '%new turn dora'
-    )
-    expect(newUserRows).toHaveLength(1)
-    expect(newUserRows[0].turn_number).not.toBe(cancelRows[0].turn_number)
-
-    heldLlm.release()
-    await expectCompleted(p, newTurn)
-    await vi.waitFor(() =>
-      expect(
-        readDb<{ turn_number: number }>(
-          "SELECT turn_number FROM messages WHERE session_id = ? AND role = 'assistant' AND content = ?",
-          conv.id,
-          'done: new turn dora'
-        )
-      ).toEqual([{ turn_number: newUserRows[0].turn_number }])
-    )
-  })
 })
 
 /** The card still waits: listed, mapped, its executor waiting and its session locked. */

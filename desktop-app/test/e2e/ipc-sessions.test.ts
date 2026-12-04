@@ -419,48 +419,6 @@ describe('Session isolation e2e', () => {
       expect(bobResp.length).toBeGreaterThan(0)
     }, 60_000)
 
-    it('11. /bg background task does not block interactive session', async () => {
-      const interactiveSession = randomUUID()
-
-      // Send a /bg task — should return immediately with taskId (async)
-      const bgPayload: Record<string, unknown> = {
-        content:
-          '/bg List 10 popular programming languages with a one-sentence description for each.',
-        channelType: 'rpc',
-        sender: 'e2e-test',
-        threadId: randomUUID(), // threadId doesn't matter — /bg creates ephemeral session
-      }
-      const bgResult = (await invoke('rpc:invokeHostMessage', {
-        hostRef: E2E_HOST_REF,
-        payload: bgPayload,
-        hostRefs: [E2E_HOST_REF],
-        options: { async: true },
-      })) as { taskId?: string; status?: string }
-
-      // /bg should return immediately with pending status
-      expect(bgResult.taskId).toBeTruthy()
-
-      // NOW send an interactive message — should not be blocked by the /bg task
-      const interactiveResponse = await sendAndWait(
-        'Say exactly: INTERACTIVE_OK',
-        interactiveSession
-      )
-
-      // Interactive response came back while /bg is potentially still running
-      expect(interactiveResponse.toUpperCase()).toContain('INTERACTIVE_OK')
-
-      // Background task should also eventually complete
-      await waitForIdle(E2E_HOST_REF, 45_000)
-      const bgTaskResult = (await invoke('rpc:getTaskResult', {
-        hostRef: E2E_HOST_REF,
-        taskId: bgResult.taskId,
-        hostRefs: [E2E_HOST_REF],
-      })) as { response?: string } | null
-
-      expect(bgTaskResult?.response).toBeTruthy()
-      expect(bgTaskResult!.response!.length).toBeGreaterThan(50)
-    }, 60_000)
-
     it('12. approval on one session does not block another session', async () => {
       const approvalSession = randomUUID()
       const freeSession = randomUUID()

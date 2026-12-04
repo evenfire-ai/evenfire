@@ -226,11 +226,11 @@ function lastTransition(p: Pod, taskId: string): string | undefined {
 /** Pod A suspends one real task on an HTTP card and stops; returns its ids. */
 async function suspendedOnPodA(
   sender: string,
-  opts: { ttlMs?: number; background?: boolean } = {}
+  opts: { ttlMs?: number } = {}
 ): Promise<{ taskId: string; requestId: string }> {
   const a = pod({ ttlMs: opts.ttlMs })
   const msg = message(sender, `gated ${sender}`)
-  const task = send(a, msg, opts.background ? `bg-${sender}` : undefined)
+  const task = send(a, msg)
   await vi.waitFor(() => expect(a.agent.getPendingApprovals()).toHaveLength(1))
   const [pending] = a.agent.getPendingApprovals()
   expect(pending.userId).toBe(sender)
@@ -320,18 +320,6 @@ describe('S28: boot locks the session of every rehydrated request (X21)', () => 
     expect(processor.pendingSessionCount).toBe(0)
     const other = send(b, message('erin', 'hello'))
     await expectCompleted(b, other)
-  })
-
-  it('a rehydrated background task locks its conversation key', async () => {
-    const { requestId } = await suspendedOnPodA('frank', { background: true })
-    const b = pod()
-    await b.agent.bootstrap()
-    const next = send(b, message('frank', 'hello in the conversation'))
-    await expectQueuedNotStarted(b, next)
-    expect(await b.agent.handleDenial('frank', requestId, 'telegram', CHAT)).toEqual({
-      success: true,
-    })
-    await expectCompleted(b, next)
   })
 
   it('a rehydrated task without a source message locks the anonymous key', async () => {
