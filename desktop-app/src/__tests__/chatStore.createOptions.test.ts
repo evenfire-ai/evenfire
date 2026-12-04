@@ -83,3 +83,44 @@ describe('index validator and origin', () => {
     expect(chats.find(chat => chat.id === 'kept')?.origin).toBe('local')
   })
 })
+
+describe('only real activity moves updatedAt', () => {
+  const OPENED_AT = '2026-01-02T03:04:05.000Z'
+  const message = (id: string, timestamp: number) => ({
+    id,
+    role: 'user' as const,
+    content: id,
+    timestamp,
+  })
+
+  it('keeps updatedAt when a hydration replaces the transcript with what the server had', async () => {
+    await store.createChat('agent-1', 'opened', { updatedAt: OPENED_AT })
+
+    await store.replaceMessages('agent-1', 'opened', [message('turn-1-user', 1)])
+
+    const chat = (await openStore().getIndex('agent-1')).chats.find(c => c.id === 'opened')
+    expect(chat?.updatedAt).toBe(OPENED_AT)
+    // Witness: the write did land.
+    expect(chat?.messageCount).toBe(1)
+  })
+
+  it('moves updatedAt when the user sends a message', async () => {
+    await store.createChat('agent-1', 'sent', { updatedAt: OPENED_AT })
+
+    await store.upsertMessages('agent-1', 'sent', [message('local-user', Date.now())])
+
+    const chat = (await openStore().getIndex('agent-1')).chats.find(c => c.id === 'sent')
+    expect(Date.parse(chat!.updatedAt)).toBeGreaterThan(Date.parse(OPENED_AT))
+  })
+
+  it('refuses to recreate a chat deleted locally, also with a catalog title', async () => {
+    await store.createChat('agent-1', 'gone')
+    await store.deleteChat('agent-1', 'gone', SCOPE)
+
+    await expect(
+      store.createChat('agent-1', 'gone', { title: 'Deleted', updatedAt: OPENED_AT })
+    ).rejects.toThrow('Chat was deleted locally')
+    // Witness: a live chat from the same page is created with its title.
+    expect((await store.createChat('agent-1', 'live', { title: 'Live' })).title).toBe('Live')
+  })
+})

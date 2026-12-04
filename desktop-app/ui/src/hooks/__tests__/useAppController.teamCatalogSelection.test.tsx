@@ -384,15 +384,15 @@ describe('useAppController agent selection and sending do not depend on the team
       })
       await waitFor(() => expect(app.result.current.selectedAgent).toBe('agent-y'))
       if (held) {
-        // The server denies agent-x's chat list, which holds it. The guarded
+        // The host denies a transcript of agent-x, which holds it. The guarded
         // handlers refuse a held agent, so only the snapshot restore can name it.
-        const denial = await ipcHostAccessDenied('rpc:listSessions')
-        clerum.rpc.listSessions.mockImplementation(async (hostRef: string) => {
+        const denial = await ipcHostAccessDenied('rpc:loadSessionMessages')
+        clerum.rpc.loadSessionMessages.mockImplementation(async (hostRef: string) => {
           if (hostRef === 'agent-x') throw denial
-          return { items: [] } as never
+          return { agent: hostRef, chatId: '', turns: [] } as never
         })
         act(() => {
-          app.result.current.handleSelectChatAgent('agent-x', { selectLatest: false })
+          app.result.current.handleSelectChatAgent('agent-x', { chatId: 'x-chat' })
         })
         await waitFor(() => expect(app.result.current.isHostAccessBlocked('agent-x')).toBe(true))
         act(() => {
@@ -426,42 +426,23 @@ describe('useAppController agent selection and sending do not depend on the team
         ? productionCatalog('team-a', TEAM_A_AGENT)
         : productionCatalog('team-b', 'team-b-only-agent')
 
-    const listSessionsCallsFor = (agent: string, fromCall: number) =>
+    // The session catalog is read again in the new team (the `all` feed).
+    const allHeadsSince = (fromCall: number) =>
       vi
-        .mocked(window.clerum.rpc.listSessions)
+        .mocked(window.clerum.catalog.listSessions)
         .mock.calls.slice(fromCall)
-        .filter(([hostRef]) => hostRef === agent)
+        .filter(([query]) => (query as { agent?: string } | undefined)?.agent === undefined)
 
-    it('deselects and holds the agent when the server denies its chat list after a switch', async () => {
+    it('keeps and sends to the agent when the server allows it after a switch', async () => {
       const { moveToTeamB } = installTeamSession(teamScopedCatalog)
       const app = await bootInTeamAWithAgent(TEAM_A_AGENT)
-      const denial = await ipcHostAccessDenied('rpc:listSessions')
-      const listSessions = vi.mocked(window.clerum.rpc.listSessions)
-      const callsBeforeSwitch = listSessions.mock.calls.length
-      listSessions.mockImplementation(async (hostRef: string) => {
-        if (hostRef === TEAM_A_AGENT) throw denial
-        return { items: [] } as never
-      })
-
-      await moveToTeamB(app, 'team.switch')
-
-      await waitFor(() => expect(app.result.current.selectedAgent).toBeNull())
-      expect(app.result.current.isHostAccessBlocked(TEAM_A_AGENT)).toBe(true)
-      expect(listSessionsCallsFor(TEAM_A_AGENT, callsBeforeSwitch).length).toBeGreaterThan(0)
-    })
-
-    it('keeps and sends to the agent when the server allows its chat list after a switch', async () => {
-      const { moveToTeamB } = installTeamSession(teamScopedCatalog)
-      const app = await bootInTeamAWithAgent(TEAM_A_AGENT)
-      const callsBeforeSwitch = vi.mocked(window.clerum.rpc.listSessions).mock.calls.length
+      const callsBeforeSwitch = vi.mocked(window.clerum.catalog.listSessions).mock.calls.length
       const panel = renderControllerComposer(app)
       unmountPanel = panel.unmount
 
       await moveToTeamB(app, 'team.switch')
 
-      await waitFor(() =>
-        expect(listSessionsCallsFor(TEAM_A_AGENT, callsBeforeSwitch).length).toBeGreaterThan(0)
-      )
+      await waitFor(() => expect(allHeadsSince(callsBeforeSwitch).length).toBeGreaterThan(0))
       expect(app.result.current.selectedAgent).toBe(TEAM_A_AGENT)
       expect(app.result.current.isHostAccessBlocked(TEAM_A_AGENT)).toBe(false)
       await expectComposerSends(app, panel, TEAM_A_AGENT, 'send after the server allowed the read')

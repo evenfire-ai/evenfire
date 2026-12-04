@@ -1,10 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import {
-  TITLE_ELLIPSIS,
-  agentChatPlaceholder,
-  remotePlaceholder,
-  truncateTitle,
-} from '@lib/chatTitle'
+import { TITLE_ELLIPSIS, agentChatPlaceholder, truncateTitle } from '@lib/chatTitle'
 
 describe('truncateTitle (spec 15 §2.4)', () => {
   it('returns the input unchanged when at or under the 60 code-point budget', () => {
@@ -54,10 +49,6 @@ describe('truncateTitle (spec 15 §2.4)', () => {
 })
 
 describe('placeholders (spec 15 §2.2 case B)', () => {
-  it('remotePlaceholder uses the first 8 chars of the chat id', () => {
-    expect(remotePlaceholder('abcdefgh-1234-5678')).toBe('Remote · abcdefgh')
-  })
-
   it('agentChatPlaceholder uses the first 8 chars of the chat id', () => {
     expect(agentChatPlaceholder('abcdefgh-1234-5678')).toBe('Chat abcdefgh')
   })

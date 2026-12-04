@@ -18,8 +18,9 @@ import {
   mergeCatalogFeedPage,
 } from '@lib/catalogFeedMerge'
 import type { CatalogFeedRow } from '@lib/catalogFeedMerge.types'
+import { resolveSessionTitle } from '@lib/resolveSessionTitle'
 import type { CatalogSessionItem, ChatTombstoneListing } from '../../../../src/types'
-import type { IssuedCatalogSessionsPage } from '../useChatStore'
+import { type IssuedCatalogSessionsPage, nextCatalogSequence } from '../useChatStore'
 import type {
   CatalogDeferredHead,
   CatalogFacadeIntent,
@@ -28,6 +29,7 @@ import type {
   CatalogFeedView,
   CatalogFeedsDeps,
   CatalogHeadToken,
+  CatalogLocalEntry,
   CatalogLocalIndex,
   CatalogLocalMask,
   CatalogTailToken,
@@ -93,6 +95,7 @@ function newMask(generation: number): CatalogLocalMask {
     ready: false,
     tombstones: new Set(),
     localRows: new Map(),
+    localEntries: new Map(),
     failedAgents: new Set(),
   }
 }
@@ -115,7 +118,7 @@ function laterInstant(a: string | null, b: string | null): string | null {
   return (parseInstant(b) ?? 0) > (parseInstant(a) ?? 0) ? b : a
 }
 
-function localRowFrom(agent: string, entry: CatalogLocalIndex['entries'][number]): CatalogFeedRow {
+function localRowFrom(agent: string, entry: CatalogLocalEntry): CatalogFeedRow {
   const localActivityAt = parseInstant(entry.updatedAt)
   return {
     agent,
@@ -148,6 +151,8 @@ function withLocalFields(row: CatalogFeedRow, local: CatalogFeedRow): CatalogFee
 
 export interface CatalogFeeds {
   enterScope: (scope: { generation: number; scope: string; sameUser: boolean }) => void
+  /** Signed out: every feed and the mask empty, nothing is requested until a scope is entered. */
+  leaveScope: () => void
   setLoadMenuData: (loaded: boolean) => void
   mountFeed: (key: CatalogFeedKey) => () => void
   requestHead: (
@@ -166,6 +171,26 @@ export interface CatalogFeeds {
   feedState: (key: CatalogFeedKey) => Readonly<CatalogFeedState> | undefined
   mask: () => Readonly<CatalogLocalMask>
   retryAfterUntil: () => number | null
+  /** Local activity on a chat: stamps it and lists it in every feed that holds its agent. */
+  bumpActivity: (agent: string, chatId: string, at: number) => void
+  /** A chat created on this device. */
+  appendNewEntry: (agent: string, meta: CatalogLocalEntry) => void
+  /** A server session opened here; joins only its agent's feed when missing. */
+  upsertHydratedEntry: (agent: string, meta: CatalogLocalEntry, title: string) => void
+  /** A row for a chat opened before its feed lists it. */
+  upsertProvisionalEntry: (agent: string, chatId: string, title: string) => void
+  applyTitle: (agent: string, chatId: string, title: string) => void
+  markUnread: (agent: string, chatId: string) => void
+  clearUnread: (agent: string, chatId: string) => void
+  removeRow: (agent: string, chatId: string) => void
+  /** A revoked host: its rows leave every feed until a head brings them back. */
+  hideAgent: (agent: string) => void
+  /** Folds a facade's local index into the feeds and returns the facade's view. */
+  facadeMerged: (agent: string, index: CatalogLocalIndex) => CatalogFeedRow[]
+  /** The server's activity for a chat, from any feed that lists it in chain. */
+  serverActivityAt: (agent: string, chatId: string) => number | null
+  /** The catalog's title for a chat, from any feed that lists it in chain. */
+  catalogTitle: (agent: string, chatId: string) => string | null
   /**
    * Terminal: requests still in flight settle without effect and every later
    * call is a no-op. A consumer that mounts again creates a new engine.
@@ -190,6 +215,9 @@ export function createCatalogFeeds(deps: CatalogFeedsDeps): CatalogFeeds {
   let retryAfterVersion = 0
   let tombstoneTimer: unknown = null
   let tombstoneAttempt = 0
+  // The access list a scope starts with is only trusted once menu data loaded:
+  // until then it may still be the previous identity's agents.
+  let localReadPending = false
 
   const isCurrent = (token: { generation: number; scope: string }) =>
     token.generation === generation && token.scope === scope
@@ -585,27 +613,35 @@ export function createCatalogFeeds(deps: CatalogFeedsDeps): CatalogFeeds {
     feed.rows = [...byKey.values()].sort(compareCatalogFeedRows)
   }
 
-  const readLocalIndexes = (forGeneration: number) => {
-    const forScope = scope
-    for (const agent of deps.getAgentNames()) {
-      deps.readLocalIndex(agent).then(
-        index => {
-          if (forGeneration !== generation || forScope !== scope) return
-          for (const chatId of index.deletedChatIds) mask.tombstones.add(`${agent}:${chatId}`)
-          for (const entry of index.entries) {
-            const row = localRowFrom(agent, entry)
-            mask.localRows.set(catalogFeedRowKey(row), row)
-          }
-          for (const feed of feeds.values()) {
-            if (feedIncludes(feed.key, agent)) addLocalRows(feed, agent)
-          }
-          deps.onChange()
-        },
-        // An unreadable index only loses the local paint of that agent; the
-        // catalog still lists its sessions.
-        () => undefined
-      )
+  const applyLocalIndex = (agent: string, index: CatalogLocalIndex) => {
+    for (const chatId of index.deletedChatIds) mask.tombstones.add(`${agent}:${chatId}`)
+    for (const entry of index.entries) {
+      const row = localRowFrom(agent, entry)
+      mask.localRows.set(catalogFeedRowKey(row), row)
+      mask.localEntries.set(catalogFeedRowKey(row), entry)
     }
+    for (const feed of feeds.values()) {
+      if (feedIncludes(feed.key, agent)) addLocalRows(feed, agent)
+    }
+  }
+
+  const readLocalIndex = (agent: string, forGeneration: number) => {
+    const forScope = scope
+    deps.readLocalIndex(agent).then(
+      index => {
+        if (disposed || forGeneration !== generation || forScope !== scope) return
+        applyLocalIndex(agent, index)
+        deps.onChange()
+      },
+      // An unreadable index only loses the local paint of that agent; the
+      // catalog still lists its sessions.
+      () => undefined
+    )
+  }
+
+  const readLocalIndexes = (forGeneration: number) => {
+    localReadPending = false
+    for (const agent of deps.getAgentNames()) readLocalIndex(agent, forGeneration)
   }
 
   const enterScope: CatalogFeeds['enterScope'] = next => {
@@ -621,10 +657,27 @@ export function createCatalogFeeds(deps: CatalogFeedsDeps): CatalogFeeds {
     mask = newMask(generation)
     knownAgentNames = [...deps.getAgentNames()]
     readTombstones(generation)
-    readLocalIndexes(generation)
+    if (loadMenuData) readLocalIndexes(generation)
+    else localReadPending = true
     for (const feed of feeds.values()) {
       if (isMounted(feed.key)) requestHead(feed.key, { forced: true })
     }
+    deps.onChange()
+  }
+
+  const leaveScope: CatalogFeeds['leaveScope'] = () => {
+    if (disposed) return
+    generation = -1
+    scope = ''
+    if (tombstoneTimer !== null) deps.clearTimer(tombstoneTimer)
+    tombstoneTimer = null
+    tombstoneAttempt = 0
+    localReadPending = false
+    clearRetryWindow()
+    deps.raiseSnapshotFloor()
+    for (const key of feeds.keys()) feeds.set(key, newFeedState(key))
+    mask = newMask(generation)
+    knownAgentNames = []
     deps.onChange()
   }
 
@@ -633,6 +686,7 @@ export function createCatalogFeeds(deps: CatalogFeedsDeps): CatalogFeeds {
     const rising = loaded && !loadMenuData
     loadMenuData = loaded
     if (!rising) return
+    if (localReadPending && generation >= 0) readLocalIndexes(generation)
     for (const feed of feeds.values()) {
       if (isMounted(feed.key) && !hasPublishedHead(feed)) requestHead(feed.key, { forced: true })
     }
@@ -673,7 +727,11 @@ export function createCatalogFeeds(deps: CatalogFeedsDeps): CatalogFeeds {
     const names = deps.getAgentNames()
     const current = new Set(names)
     const removed = knownAgentNames.filter(agent => !current.has(agent))
+    const added = names.filter(agent => !knownAgentNames.includes(agent))
     knownAgentNames = [...names]
+    if (!localReadPending && generation >= 0) {
+      for (const agent of added) readLocalIndex(agent, generation)
+    }
     if (removed.length > 0) {
       const gone = new Set(removed)
       for (const agent of removed) feeds.delete(`agent:${agent}`)
@@ -810,6 +868,254 @@ export function createCatalogFeeds(deps: CatalogFeedsDeps): CatalogFeeds {
     }
   }
 
+  // ─── Live mutators ───
+  //
+  // They write every feed whose filter holds the row (`all` and the agent's own
+  // feed), mounted or not, and never a tombstoned chat or a held host's.
+
+  const feedsOf = (agent: string) => {
+    const own = feeds.get(`agent:${agent}`)
+    const all = feeds.get('all')
+    return [own, all].filter((feed): feed is CatalogFeedState => feed !== undefined)
+  }
+
+  const findRow = (feed: CatalogFeedState, agent: string, chatId: string) =>
+    feed.rows.find(row => row.agent === agent && row.chatId === chatId)
+
+  // Outside a scope (signed out) there is no list to write: a late mutator from
+  // the previous session must not leave a row for the next one.
+  const mayWrite = (agent: string, chatId: string) =>
+    !disposed && generation >= 0 && !deps.isHostAccessBlocked(agent) && !isTombstoned(agent, chatId)
+
+  const replaceRow = (feed: CatalogFeedState, next: CatalogFeedRow) => {
+    const key = catalogFeedRowKey(next)
+    feed.rows = [...feed.rows.filter(row => catalogFeedRowKey(row) !== key), next].sort(
+      compareCatalogFeedRows
+    )
+  }
+
+  /**
+   * Local activity (a send, a reply, a new chat) on a row. Feeds that lack it
+   * get a copy of it out of chain, so it stays listed as a local candidate
+   * until the catalog reports it. Without any copy there is nothing to insert.
+   */
+  const stampActivity = (
+    agent: string,
+    chatId: string,
+    at: number,
+    update: (row: CatalogFeedRow, existed: boolean) => Partial<CatalogFeedRow>,
+    seed: CatalogFeedRow | null = null
+  ) => {
+    if (!mayWrite(agent, chatId)) return
+    const targets = feedsOf(agent)
+    const source =
+      targets.map(feed => findRow(feed, agent, chatId)).find(row => row !== undefined) ?? seed
+    if (!source) return
+    const seq = nextCatalogSequence()
+    for (const feed of targets) {
+      const existing = findRow(feed, agent, chatId)
+      const base: CatalogFeedRow = existing ?? {
+        ...source,
+        chainId: null,
+        serverActivityAt: null,
+      }
+      replaceRow(feed, {
+        ...base,
+        ...update(base, existing !== undefined),
+        localActivityAt: maxOrNull(base.localActivityAt, at),
+        localActivitySeq: seq,
+        lastActivityAt: maxOrNull(base.lastActivityAt, at),
+      })
+    }
+    deps.onChange()
+  }
+
+  const bumpActivity: CatalogFeeds['bumpActivity'] = (agent, chatId, at) =>
+    stampActivity(agent, chatId, at, row => ({ messageCount: row.messageCount + 1 }))
+
+  const appendNewEntry: CatalogFeeds['appendNewEntry'] = (agent, meta) => {
+    const at = parseInstant(meta.updatedAt) ?? deps.now()
+    const fresh: CatalogFeedRow = {
+      ...localRowFrom(agent, meta),
+      origin: meta.origin ?? 'local',
+    }
+    stampActivity(
+      agent,
+      meta.id,
+      at,
+      (row, existed) => (existed ? hydrationFields(feedFor(agent), row, meta.title, meta) : {}),
+      fresh
+    )
+  }
+
+  const feedFor = (agent: string) => feeds.get(`agent:${agent}`) ?? feeds.get('all') ?? null
+
+  /**
+   * A local entry over a row the feed already has. The local index is not
+   * corrected by the catalog any more, so its title only wins while a local
+   * rename is pending or newer than the page that brought the row.
+   */
+  const hydrationFields = (
+    feed: CatalogFeedState | null,
+    row: CatalogFeedRow,
+    title: string,
+    entry: { updatedAt: string; messageCount: number }
+  ): Partial<CatalogFeedRow> => {
+    const resolved = resolveSessionTitle({
+      inCache: true,
+      localTitle: title,
+      serverTitle: row.title,
+      pendingRename: deps.renameState(row.agent, row.chatId, feed?.lastHeadIssueSeq ?? 0),
+      placeholder: deps.placeholderFor(row.chatId),
+    })
+    return {
+      title: resolved.title,
+      lastActivityAt: maxOrNull(row.lastActivityAt, parseInstant(entry.updatedAt)),
+      messageCount: Math.max(row.messageCount, entry.messageCount),
+    }
+  }
+
+  const upsertHydratedEntry: CatalogFeeds['upsertHydratedEntry'] = (agent, meta, title) => {
+    if (!mayWrite(agent, meta.id)) return
+    for (const feed of feedsOf(agent)) {
+      const existing = findRow(feed, agent, meta.id)
+      if (existing) {
+        replaceRow(feed, {
+          ...existing,
+          ...hydrationFields(feed, existing, title, meta),
+          provisional: false,
+        })
+      } else if (feed.key !== 'all') {
+        // Opening is not activity: the row joins its agent's feed out of chain
+        // and unstamped, and the next head keeps it only if it is listed.
+        replaceRow(feed, { ...localRowFrom(agent, meta), title, localActivityAt: null })
+      }
+    }
+    deps.onChange()
+  }
+
+  const upsertProvisionalEntry: CatalogFeeds['upsertProvisionalEntry'] = (agent, chatId, title) => {
+    if (!mayWrite(agent, chatId)) return
+    const feed = feeds.get(`agent:${agent}`)
+    if (!feed) return
+    const existing = findRow(feed, agent, chatId)
+    if (existing) {
+      if (title) replaceRow(feed, { ...existing, title })
+    } else {
+      replaceRow(feed, {
+        agent,
+        chatId,
+        title,
+        lastActivityAt: null,
+        chainId: null,
+        serverActivityAt: null,
+        localActivityAt: null,
+        localActivitySeq: null,
+        origin: null,
+        messageCount: 0,
+        unreadTerminal: false,
+        lastTerminalAt: null,
+        provisional: true,
+      })
+    }
+    deps.onChange()
+  }
+
+  /** A title written as today (auto-titles): no precedence, never an insert. */
+  const applyTitle: CatalogFeeds['applyTitle'] = (agent, chatId, title) => {
+    if (!title || !mayWrite(agent, chatId)) return
+    for (const feed of feedsOf(agent)) {
+      const existing = findRow(feed, agent, chatId)
+      if (existing) replaceRow(feed, { ...existing, title })
+    }
+    deps.onChange()
+  }
+
+  const setUnread = (agent: string, chatId: string, unread: boolean) => {
+    if (!mayWrite(agent, chatId)) return
+    let changed = false
+    for (const feed of feedsOf(agent)) {
+      const existing = findRow(feed, agent, chatId)
+      if (existing && existing.unreadTerminal !== unread) {
+        replaceRow(feed, { ...existing, unreadTerminal: unread })
+        changed = true
+      }
+    }
+    if (changed) deps.onChange()
+  }
+
+  const removeRow: CatalogFeeds['removeRow'] = (agent, chatId) => {
+    if (disposed) return
+    for (const feed of feedsOf(agent)) {
+      feed.rows = feed.rows.filter(row => row.agent !== agent || row.chatId !== chatId)
+    }
+    deps.onChange()
+  }
+
+  const hideAgent: CatalogFeeds['hideAgent'] = agent => {
+    if (disposed) return
+    for (const feed of feeds.values()) feed.rows = feed.rows.filter(row => row.agent !== agent)
+    deps.onChange()
+  }
+
+  // ─── Facade ───
+
+  /**
+   * What a facade load returns for an agent: before any head, the local index
+   * (minus tombstones) as the provisional view; after one, the feed's rows in
+   * their order plus the local entries older than the loaded range, so an old
+   * active chat is still found. Local entries inside the loaded range that the
+   * catalog does not list (and are not local candidates) stay out.
+   */
+  const facadeMerged: CatalogFeeds['facadeMerged'] = (agent, index) => {
+    applyLocalIndex(agent, index)
+    const key: CatalogFeedKey = `agent:${agent}`
+    const feed = feeds.get(key)
+    const locals = index.entries
+      .filter(entry => !isTombstoned(agent, entry.id))
+      .map(entry => localRowFrom(agent, entry))
+    if (!feed || !hasPublishedHead(feed)) {
+      deps.onChange()
+      return locals.sort(compareCatalogFeedRows)
+    }
+    const rows = visibleRows(key)
+    const keys = new Set(rows.map(catalogFeedRowKey))
+    const inChain = feed.rows.filter(row => row.chainId === feed.chain.id)
+    const oldestLoaded =
+      feed.chain.status === 'end'
+        ? Number.NEGATIVE_INFINITY
+        : inChain.reduce(
+            (oldest, row) => Math.min(oldest, row.lastActivityAt ?? Number.POSITIVE_INFINITY),
+            Number.POSITIVE_INFINITY
+          )
+    const beyond = locals.filter(
+      row => !keys.has(catalogFeedRowKey(row)) && (row.lastActivityAt ?? 0) < oldestLoaded
+    )
+    deps.onChange()
+    return [...rows, ...beyond].sort(compareCatalogFeedRows)
+  }
+
+  const serverActivityAt: CatalogFeeds['serverActivityAt'] = (agent, chatId) => {
+    let best: number | null = null
+    for (const feed of feedsOf(agent)) {
+      const row = findRow(feed, agent, chatId)
+      if (row && row.chainId === feed.chain.id) best = maxOrNull(best, row.serverActivityAt)
+    }
+    return best
+  }
+
+  const catalogTitle: CatalogFeeds['catalogTitle'] = (agent, chatId) => {
+    for (const feed of feedsOf(agent).reverse()) {
+      const row = findRow(feed, agent, chatId)
+      // A session the server has not titled shows the placeholder, which is
+      // not a title to store: the first turn names it instead.
+      if (row && row.chainId === feed.chain.id) {
+        return row.title === deps.placeholderFor(chatId) ? null : row.title
+      }
+    }
+    return null
+  }
+
   const dispose = () => {
     // Requests in flight still settle; their settle must not write state, drain
     // or notify a consumer that is gone.
@@ -822,6 +1128,7 @@ export function createCatalogFeeds(deps: CatalogFeedsDeps): CatalogFeeds {
 
   return {
     enterScope,
+    leaveScope,
     setLoadMenuData,
     mountFeed,
     requestHead,
@@ -831,6 +1138,18 @@ export function createCatalogFeeds(deps: CatalogFeedsDeps): CatalogFeeds {
     retryTail,
     visibleRows,
     catalogFeed,
+    bumpActivity,
+    appendNewEntry,
+    upsertHydratedEntry,
+    upsertProvisionalEntry,
+    applyTitle,
+    markUnread: (agent, chatId) => setUnread(agent, chatId, true),
+    clearUnread: (agent, chatId) => setUnread(agent, chatId, false),
+    removeRow,
+    hideAgent,
+    facadeMerged,
+    serverActivityAt,
+    catalogTitle,
     feedState: key => feeds.get(key),
     mask: () => mask,
     retryAfterUntil: () => retryAfterUntil,

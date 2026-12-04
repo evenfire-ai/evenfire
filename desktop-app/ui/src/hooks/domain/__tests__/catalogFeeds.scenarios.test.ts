@@ -330,6 +330,35 @@ describe('cursor chains', () => {
     expect(h.feeds.catalogFeed('all').failureRow).toBeNull()
   })
 
+  it('S-117: an agent added with its history spread through `all` is reachable by scrolling', async () => {
+    h = await createFeedsHarness({ agents: ['a'] })
+    const ofA = sessions('a', 150, T0)
+    // B's sessions interleave with A's from the top to below the loaded rows.
+    const ofB = Array.from(
+      { length: 200 },
+      (_, n) => sessions('b', 1, T0 - n * 45_000 - 7_000, `b-${String(n).padStart(3, '0')}`)[0]!
+    )
+    h.server.setRows([...ofA, ...ofB])
+    await h.start(['all'])
+    for (let page = 0; page < 2; page += 1) {
+      h.feeds.loadMore('all')
+      await h.settle()
+    }
+    // Three pages loaded; B's rows in them are not listed yet.
+    expect(h.visibleKeys('all').every(key => key.startsWith('a:'))).toBe(true)
+
+    h.authority.agentNames = ['a', 'b']
+    h.feeds.agentNamesChanged()
+    await h.settle()
+    // Scroll until the chain ends.
+    for (let page = 0; page < 20 && h.feeds.catalogFeed('all').hasMore; page += 1) {
+      h.feeds.loadMore('all')
+      await h.settle()
+    }
+
+    expect(h.visibleKeys('all')).toEqual(keysOf([...ofA, ...ofB].sort(serverOrder)))
+  })
+
   it('S-107: a tail of an agent removed and added again is not adopted', async () => {
     h = await createFeedsHarness({ agents: ['r'] })
     const catalog = sessions('r', 120)

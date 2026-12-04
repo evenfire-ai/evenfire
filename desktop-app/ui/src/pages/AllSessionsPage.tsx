@@ -143,7 +143,7 @@ export function AllSessionsPage({ agentFilter, onAgentFilterChange }: AllSession
                           {agentLabels[session.agentRef] ?? session.agentRef}
                         </span>
                         <span className="da-grid__cell da-grid__cell--right all-sessions-row__time">
-                          {formatRelativeTime(session.updatedAt)}
+                          {session.updatedAt ? formatRelativeTime(session.updatedAt) : '—'}
                         </span>
                       </button>
                     </div>

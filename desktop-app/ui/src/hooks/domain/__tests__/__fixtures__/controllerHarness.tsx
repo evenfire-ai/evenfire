@@ -1,7 +1,7 @@
 import { type ReactNode, useLayoutEffect } from 'react'
-import { vi } from 'vitest'
+import { expect, vi } from 'vitest'
 import { AgentTaskTrackerProvider } from '@contexts/AgentTaskTrackerContext'
-import { act, renderHook } from '@testing-library/react'
+import { act, renderHook, waitFor } from '@testing-library/react'
 import type { HostAuthorityHoldKind } from '../../../../lib/hostAuthorityStore'
 import type { Tone } from '../../../../uiTypes'
 import { useAgentChatController } from '../../useAgentChatController'
@@ -154,4 +154,21 @@ export function renderController(
     },
     spies,
   }
+}
+
+/**
+ * Waits until every local index read the controller started has settled and
+ * its continuation ran: the list shows its local paint. Before menu data is
+ * loaded no catalog head leaves, so `chatListLoading` stays true for an agent
+ * with no local chats and cannot serve as this signal.
+ */
+export async function waitForLocalIndexRead(): Promise<void> {
+  const getIndex = (window.clerum.chat.getIndex as unknown as ReturnType<typeof vi.fn>).mock
+  await waitFor(() => {
+    expect(getIndex.calls.length).toBeGreaterThan(0)
+    expect(getIndex.settledResults.every(result => result.type !== 'incomplete')).toBe(true)
+  })
+  await act(async () => {
+    await new Promise(resolve => setTimeout(resolve, 0))
+  })
 }

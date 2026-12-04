@@ -2415,33 +2415,6 @@ export function registerIpcHandlers(service: AppService, logout: () => Promise<n
     }
   )
 
-  ipcMain.handle(
-    'chat:reconcileSessions',
-    async (
-      event,
-      payload: {
-        agentRef: string
-        sessions?: Array<{ chatId?: unknown; lastActivityAt?: unknown; title?: unknown }>
-      }
-    ) => {
-      assertTrustedSender(event)
-      const agentRef = sanitizeString(payload?.agentRef)
-      if (!agentRef) throw new Error('agentRef is required')
-      const sessions = Array.isArray(payload?.sessions)
-        ? payload.sessions
-            .map(session => ({
-              chatId: sanitizeString(session?.chatId),
-              lastActivityAt:
-                typeof session?.lastActivityAt === 'string' ? session.lastActivityAt : undefined,
-              title:
-                typeof session?.title === 'string' ? session.title.trim() || undefined : undefined,
-            }))
-            .filter(session => Boolean(session.chatId))
-        : []
-      return requireChatStore().upsertServerSessions(agentRef, sessions)
-    }
-  )
-
   ipcMain.handle('chat:getIndex', async (event, payload: { agentRef: string }) => {
     assertTrustedSender(event)
     const agentRef = sanitizeString(payload?.agentRef)

@@ -13,10 +13,10 @@ import {
   renderAppController,
 } from '../domain/__tests__/__fixtures__/appControllerHarness'
 import {
+  catalogRows,
   deferred,
   localIndex,
   serverSessionMessages,
-  serverSessions,
 } from '../domain/__tests__/__fixtures__/catalogFixtures'
 import {
   ipcGenericForbidden,
@@ -57,7 +57,13 @@ async function boot(options: { agentNames?: string[] } = {}) {
         ])
       : localIndex([])
   )
-  clerum.rpc.listSessions.mockResolvedValue(serverSessions([]))
+  // The session catalog lists the chats the index holds.
+  clerum.catalogServer.setRows(
+    catalogRows([
+      { agent: AGENT, chatId: 'c1', title: 'one' },
+      { agent: AGENT, chatId: 'c2', title: 'two' },
+    ])
+  )
   const app = renderAppController()
   await waitFor(() => expect(app.result.current.isAuthenticated).toBe(true))
   await waitFor(() => expect(app.result.current.initialExperienceLoading).toBe(false))
@@ -473,7 +479,7 @@ describe('C4 · wake-aware opening', () => {
     clerum.chat.getIndex.mockImplementation(async (agentRef: string) =>
       agentRef === AGENT ? localIndex([{ id: 'c1', title: 'one' }]) : localIndex([])
     )
-    clerum.rpc.listSessions.mockResolvedValue(serverSessions([]))
+    clerum.catalogServer.setRows(catalogRows([{ agent: AGENT, chatId: 'c1', title: 'one' }]))
     // The first opening ends offline on a 404 of an idle host: its
     // availability wake is still unspent.
     clerum.rpc.loadSessionMessages.mockImplementationOnce(async () => {
@@ -636,7 +642,7 @@ describe('C4 · wake-aware opening', () => {
     clerum.chat.getIndex.mockImplementation(async (agentRef: string) =>
       agentRef === AGENT ? localIndex([{ id: 'c1', title: 'one' }]) : localIndex([])
     )
-    clerum.rpc.listSessions.mockResolvedValue(serverSessions([]))
+    clerum.catalogServer.setRows(catalogRows([{ agent: AGENT, chatId: 'c1', title: 'one' }]))
     // An always-on answer keeps the host idle, so each availability error
     // reaches the idle branch, which spends the opening's one wake.
     const alwaysOn = await ipcWakeAnswer('not-stateless')
@@ -886,20 +892,7 @@ describe('E16 · offline renames retried by a proof of life', () => {
     expect(clerum.rpc.renameSession).toHaveBeenCalledTimes(1)
   })
 
-  it('witness: the per-page flush alone retries the offline rename', async () => {
-    const { clerum, app } = await offlineRename()
-    clerum.rpc.listSessions.mockResolvedValue(
-      serverSessions([{ agent: AGENT, chatId: 'c1', title: 'old' }])
-    )
-    const now = Date.now()
-    vi.spyOn(Date, 'now').mockReturnValue(now + 6_000)
-    act(() => {
-      app.result.current.handleSelectChatAgent(AGENT)
-    })
-    await waitFor(() => expect(clerum.rpc.renameSession).toHaveBeenCalledTimes(2))
-  })
-
-  it('coexists with the per-page flush of the catalog loader: one PATCH while one is in flight', async () => {
+  it('coexists with a catalog page that lists the chat: one PATCH while one is in flight', async () => {
     const { clerum, app } = await offlineRename()
     const patch = deferred<{ title: string }>()
     clerum.rpc.renameSession.mockImplementation(() => patch.promise)
@@ -910,19 +903,17 @@ describe('E16 · offline renames retried by a proof of life', () => {
       )
     })
     await waitFor(() => expect(clerum.rpc.renameSession).toHaveBeenCalledTimes(2))
-    // The loader's page of this host lists the chat and flushes its renames.
-    clerum.rpc.listSessions.mockResolvedValue(
-      serverSessions([{ agent: AGENT, chatId: 'c1', title: 'old' }])
-    )
-    const pageReads = clerum.rpc.listSessions.mock.calls.length
-    // Past the renderer's 5 s catalog cache, so the selection reads a page.
+    // A catalog page of this host lists the chat and flushes its renames.
+    clerum.catalogServer.setRows(catalogRows([{ agent: AGENT, chatId: 'c1', title: 'old' }]))
+    const pageReads = clerum.catalog.listSessions.mock.calls.length
+    // Past the feeds' 30 s head cooldown, so the selection reads a page.
     const now = Date.now()
-    vi.spyOn(Date, 'now').mockReturnValue(now + 6_000)
+    vi.spyOn(Date, 'now').mockReturnValue(now + 31_000)
     act(() => {
       app.result.current.handleSelectChatAgent(AGENT)
     })
     await waitFor(() =>
-      expect(clerum.rpc.listSessions.mock.calls.length).toBeGreaterThan(pageReads)
+      expect(clerum.catalog.listSessions.mock.calls.length).toBeGreaterThan(pageReads)
     )
     await act(async () => {
       await new Promise(resolve => setTimeout(resolve, 20))

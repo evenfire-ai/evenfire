@@ -71,20 +71,28 @@ export interface CatalogLocalMask {
   tombstones: Set<string>
   /** Local index rows by key; painted until a head is published. */
   localRows: Map<string, CatalogFeedRow>
+  /** The index entries those rows came from, by key, with the fields a row does not carry. */
+  localEntries: Map<string, CatalogLocalEntry>
   /** Agents whose index could not be read; their rows are held back like a held Host's. */
   failedAgents: Set<string>
 }
 
+export interface CatalogLocalEntry {
+  id: string
+  title: string
+  createdAt?: string
+  updatedAt: string
+  messageCount: number
+  /** Activity aggregates the index persists, so the panel need not read transcripts. */
+  errorCount?: number
+  toolCallCount?: number
+  unreadTerminal?: boolean
+  lastTerminalAt?: string
+  origin?: 'local'
+}
+
 export interface CatalogLocalIndex {
-  entries: ReadonlyArray<{
-    id: string
-    title: string
-    updatedAt: string
-    messageCount: number
-    unreadTerminal?: boolean
-    lastTerminalAt?: string
-    origin?: 'local'
-  }>
+  entries: ReadonlyArray<CatalogLocalEntry>
   deletedChatIds: readonly string[]
 }
 

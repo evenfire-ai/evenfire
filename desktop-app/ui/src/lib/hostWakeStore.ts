@@ -77,6 +77,11 @@ export interface HostWakeStore {
   getVersion: () => number
   /** Fires on every accepted proof of life, with the host it was for. */
   subscribeHostAlive: (listener: (agentRef: string) => void) => () => void
+  /**
+   * The store's clock reading of the host's last accepted proof of life, or
+   * null. Only comparable with another reading of the same store.
+   */
+  lastAliveAt: (agentRef: string) => number | null
   dispose: () => void
 }
 
@@ -285,6 +290,7 @@ export function createHostWakeStore(deps: HostWakeStoreDeps): HostWakeStore {
 
   return {
     hostWakePhase: agentRef => phaseOf(hosts.get(agentRef)),
+    lastAliveAt: agentRef => hosts.get(agentRef)?.lastAliveAt ?? null,
     requestWake,
     noteHostAlive,
     scopeGeneration: () => generation,

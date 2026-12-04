@@ -9,7 +9,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { act, cleanup, waitFor } from '@testing-library/react'
 import { resetComposerDraftStore } from '@lib/composerDraftStore'
-import { localIndex, serverSessions } from './__fixtures__/catalogFixtures'
+import { CATALOG_NOW, catalogRows, localIndex } from './__fixtures__/catalogFixtures'
 import { renderController } from './__fixtures__/controllerHarness'
 import { type MockClerum, installMockClerum, uninstallMockClerum } from './__fixtures__/mockClerum'
 
@@ -43,9 +43,7 @@ async function openServerOnlyChat(
   indexTitle: string
 ) {
   clerum.chat.getIndex.mockResolvedValue(localIndex([]))
-  clerum.rpc.listSessions.mockResolvedValue(
-    serverSessions([{ agent: host, chatId: CHAT_ID, title: serverTitle }])
-  )
+  clerum.catalogServer.setRows(catalogRows([{ agent: host, chatId: CHAT_ID, title: serverTitle }]))
   const createChat = clerum.chat.create.getMockImplementation()
   if (!createChat) throw new Error('mockClerum chat.create has no implementation')
   clerum.chat.create.mockImplementation(async (agentRef: string, chatId: string) => ({
@@ -82,9 +80,13 @@ async function openServerOnlyChat(
     await controller.result.current.switchToChat(host, CHAT_ID)
   })
 
-  // Witness: the hydration ran — the chat was created in the index and its
-  // turn-1 history is the visible transcript.
-  expect(clerum.chat.create).toHaveBeenCalledWith(host, CHAT_ID)
+  // Witness: the hydration ran — the chat was created in the index with the
+  // catalog's title and activity, and its turn-1 history is the visible
+  // transcript.
+  expect(clerum.chat.create).toHaveBeenCalledWith(host, CHAT_ID, {
+    ...(serverTitle ? { title: serverTitle } : {}),
+    updatedAt: CATALOG_NOW,
+  })
   expect(controller.result.current.activeChatId).toBe(CHAT_ID)
   expect(controller.result.current.chatMessages.map(message => message.content)).toContain(
     FIRST_MESSAGE

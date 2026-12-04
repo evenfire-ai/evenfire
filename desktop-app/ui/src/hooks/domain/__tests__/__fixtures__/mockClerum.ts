@@ -3,6 +3,7 @@ import { mkdtempSync } from 'node:fs'
 import { join } from 'node:path'
 import { ChatStore } from '../../../../../../src/chatStore'
 import type {
+  ChatAuthorityScope,
   ChatCreateOptions,
   ChatDeleteFence,
   ChatIndex,
@@ -10,6 +11,7 @@ import type {
   ReplaceChatMessagesOptions,
   WakeHostResult,
 } from '../../../../../../src/types'
+import { type FakeCatalogServer, createFakeCatalogServer } from './fakeCatalogServer'
 import type {} from './mockClerumStoreRoot'
 
 /**
@@ -56,7 +58,11 @@ interface ChatMock {
   getLastActive: Fn
   setLastActive: Fn
   getIndex: Fn
-  reconcileServerSessions: Fn
+  listTombstones: Fn
+}
+
+interface CatalogMock {
+  listSessions: Fn
 }
 
 interface RpcMock {
@@ -79,6 +85,12 @@ interface RpcMock {
 export interface MockClerum {
   chat: ChatMock
   rpc: RpcMock
+  catalog: CatalogMock
+  /**
+   * The session catalog behind `catalog.listSessions`: pages are encoded by the
+   * contract's producer. Empty until a test adds rows.
+   */
+  catalogServer: FakeCatalogServer
   /** Fire a task-progress SSE event to the handler registered for `taskId`. */
   emitTaskProgress: (taskId: string, event: unknown) => void
   /** Fire a host-activity SSE event to the handler registered for `hostRef`. */
@@ -159,7 +171,25 @@ export function installMockClerum(): MockClerum {
       onboardingDismissed: false,
       chats: [],
     })),
-    reconcileServerSessions: vi.fn(async () => 0),
+    // Main lists the tombstones of the identity the store is bound to. This
+    // store is bound by the first delete (the fence carries the scope); before
+    // that it has no deletions to list, which is what main answers for an
+    // identity without tombstones.
+    listTombstones: vi.fn(async () => {
+      try {
+        return await store.listTombstones()
+      } catch (error) {
+        if (error instanceof Error && error.message === 'Not authenticated') {
+          return { tombstones: [], failedAgents: [] }
+        }
+        throw error
+      }
+    }),
+  }
+
+  const catalogServer = createFakeCatalogServer()
+  const catalog = {
+    listSessions: vi.fn(catalogServer.listSessions),
   }
 
   const rpc = {
@@ -208,6 +238,8 @@ export function installMockClerum(): MockClerum {
   const clerum = {
     chat,
     rpc,
+    catalog,
+    catalogServer,
     emitTaskProgress(taskId: string, event: unknown) {
       const handler = progressHandlers.get(taskId)
       if (!handler) throw new Error(`No task-progress handler registered for taskId="${taskId}"`)
@@ -244,4 +276,25 @@ export function installMockClerum(): MockClerum {
 
 export function uninstallMockClerum(): void {
   delete (window as { clerum?: unknown }).clerum
+}
+
+/**
+ * The session catalog namespaces for a test that builds its own bridge: an
+ * empty catalog served by the fake catalog server, and the tombstone listing of
+ * a real `ChatStore` bound to `scope` on its own directory (no deletions).
+ */
+export function catalogBridgeFor(scope: ChatAuthorityScope) {
+  const root = inject('mockClerumStoreRoot')
+  const storeDir = mkdtempSync(join(root, 'catalog-'))
+  const store = new ChatStore(storeDir)
+  store.setAuthorityScope(scope)
+  const catalogServer = createFakeCatalogServer()
+  return {
+    /** The store's directory, to damage an agent's index on disk. */
+    storeDir,
+    store,
+    catalogServer,
+    catalog: { listSessions: vi.fn(catalogServer.listSessions) },
+    listTombstones: vi.fn(() => store.listTombstones()),
+  }
 }

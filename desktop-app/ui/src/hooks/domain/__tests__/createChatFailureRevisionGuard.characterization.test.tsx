@@ -2,7 +2,7 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { act, waitFor } from '@testing-library/react'
 import { deferred } from './__fixtures__/catalogFixtures'
-import { renderController } from './__fixtures__/controllerHarness'
+import { renderController, waitForLocalIndexRead } from './__fixtures__/controllerHarness'
 import { type MockClerum, installMockClerum, uninstallMockClerum } from './__fixtures__/mockClerum'
 
 let clerum: MockClerum
@@ -28,7 +28,7 @@ describe('failed New chat selection ownership', () => {
     ])
     const targetIndex = await clerum.readIndex('agent-x')
     const controller = renderController({ navItem: 'agents', loadMenuData: false })
-    await waitFor(() => expect(controller.result.current.chatListLoading).toBe(false))
+    await waitForLocalIndexRead()
 
     const indexCallCount = clerum.chat.getIndex.mock.calls.length
     const heldIndex = deferred<Awaited<ReturnType<typeof clerum.chat.getIndex>>>()
@@ -63,7 +63,7 @@ describe('failed New chat selection ownership', () => {
       await createPromise.catch(error => expect(error).toBe(createError))
       heldIndex.resolve(targetIndex)
     })
-    await waitFor(() => expect(controller.result.current.chatListLoading).toBe(false))
+    await waitForLocalIndexRead()
     await waitFor(() => expect(controller.result.current.chatMessagesLoading).toBe(false))
 
     expect(controller.result.current.activeChatId).toBe('newer-click')

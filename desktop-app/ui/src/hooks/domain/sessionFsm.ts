@@ -643,42 +643,7 @@ export interface SessionFsmStore {
 }
 
 /**
- * The session-summary shape from `listSessions().items[number]` — the subset of
- * fields the badge projection seeds from.
- */
-export interface SeedSessionSummary {
-  chatId: string
-  state?: SessionLifecycleState
-  activeTaskId?: string
-  pendingApproval?: PendingApprovalLite
-  tokens?: SessionTokensLite
-}
-
-/**
- * Seed the per-chat badge projection for one agent's server sessions by
- * dispatching a `SERVER_SNAPSHOT` per chat. Shared by the two sidebar loaders
- * (useChatListController cross-agent + useAgentChatController per-agent); D4 /
- * §4.1 R2 owns "a snapshot never degrades a live task". SERVER_SNAPSHOT emits no
- * effects, so a bare dispatch is safe.
- */
-export function seedSessionSnapshots(
-  fsm: SessionFsmStore,
-  agentRef: string,
-  sessions: readonly SeedSessionSummary[]
-): void {
-  for (const session of sessions) {
-    fsm.dispatch(makeTaskKey(agentRef, session.chatId), {
-      type: 'SERVER_SNAPSHOT',
-      state: session.state ?? 'idle',
-      activeTaskId: session.activeTaskId,
-      pendingApproval: session.pendingApproval,
-      tokens: session.tokens,
-    })
-  }
-}
-
-/**
- * Seed the badges of one published catalog page. Unlike `seedSessionSnapshots`,
+ * Seed the badges of one published catalog page. Unlike a `SERVER_SNAPSHOT`,
  * a catalog row may lower a phase, so it only lands on an entry this device has
  * left alone for the outbox grace (see `reduceCatalogSnapshot`).
  *

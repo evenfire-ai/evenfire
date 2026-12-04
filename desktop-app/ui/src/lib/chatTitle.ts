@@ -5,7 +5,7 @@
  * controllers:
  *  - `truncateTitle`: the auto-title truncation, previously copy-pasted in
  *    `useAgentChatController` (twice) with a bug (see below);
- *  - the sidebar placeholders for a server-only session with no title yet.
+ *  - the sidebar placeholder for a server-only session with no title yet.
  */
 
 /** Auto-title length budget, measured in Unicode code points (not UTF-16 units). */
@@ -54,16 +54,8 @@ function shortChatId(chatId: string): string {
 }
 
 /**
- * Placeholder for a cross-agent ("Latest sessions") server-only session that has
- * no title yet (spec 15 §2.2 case B).
- */
-export function remotePlaceholder(chatId: string): string {
-  return `Remote · ${shortChatId(chatId)}`
-}
-
-/**
- * Placeholder for an agent-scoped server-only session that has no title yet
- * (spec 15 §2.2 case B).
+ * Placeholder for a server-only session that has no title yet (spec 15 §2.2
+ * case B), the same in every list so a chat reads the same wherever it shows.
  */
 export function agentChatPlaceholder(chatId: string): string {
   return `Chat ${shortChatId(chatId)}`

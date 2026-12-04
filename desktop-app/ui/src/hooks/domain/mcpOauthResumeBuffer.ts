@@ -13,7 +13,7 @@
  * merge, ordering or conflict resolution. A completion that found no targets is
  * kept (keyed by `mcpServerName`, with a wall-clock deadline). It stays buffered
  * until its deadline — it is NOT removed on the first match — because the real
- * cold-start seam (`seedSessionSnapshots`) dispatches ONE session per snapshot
+ * cold-start seam (`seedCatalogSnapshots`) dispatches ONE session per snapshot
  * (one store notification each), so sibling conversations suspended on the SAME
  * server surface across SEPARATE drains. Removing the entry on the first match
  * would resume only the sessions already seeded at that instant and silently drop
