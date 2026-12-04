@@ -2131,18 +2131,12 @@ export class ChannelReader {
    * Store the entry of a prompt sent in reply to `msg`, after deleting the
    * entries of other tasks that it retires:
    * - those of the same mcp-host session, under every bot scope. While the
-   *   Host runs, mcp-host runs one foreground task per session and locks the
-   *   session while its request waits, so a new prompt in the session proves
-   *   the earlier foreground requests of that session are resolved. After an
-   *   mcp-host restart, a request it reloads does not lock its session; a new
-   *   message of that session then fails when mcp-host starts its turn, so no
-   *   second prompt appears. A `/bg` task runs under its own session key and
-   *   that lock does not hold it: when a `/bg` task and another task of the
-   *   same sender, chat and thread both wait, the later prompt deletes the
-   *   earlier entry while its request still waits, and the earlier prompt's
-   *   button gets the "No pending approval found" reply (the same result as
-   *   when a slot held one entry and the later prompt overwrote it).
-   *   An entry of the same task under another bot scope is the other copy of
+   *   Host runs, mcp-host runs one task per session and locks the session
+   *   while its request waits, so a new prompt in the session proves the
+   *   earlier requests of that session are resolved. After an mcp-host
+   *   restart, a request it reloads does not lock its session; a new message
+   *   of that session then fails when mcp-host starts its turn, so no second
+   *   prompt appears. An entry of the same task under another bot scope is the other copy of
    *   a duplicate delivery and stays.
    * - on email, whose prompts have no buttons, those of the same slot, so a
    *   slot holds one entry there.
