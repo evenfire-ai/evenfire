@@ -11,7 +11,9 @@
 #   - the log wait, the read after its settle sleep and the verdict's exit
 #     code (S43, S44), with the stub's mode C: it replays results and
 #     channel-reader logs that the lane's own producers build once per run.
-# Also checks the Makefile target and the image the fake provider reuses.
+# Also checks the stateful stub's own answers to a create over an existing
+# object and to a read of a missing channel, against kubectl's text, and
+# checks the Makefile target and the image the fake provider reuses.
 # The signal cases of cleanup are in slack-bot-identity-lane.test.mjs.
 set -euo pipefail
 
@@ -484,6 +486,80 @@ unset_done_before_root_read() {
   read_start="$(last_line_no "start $L_ROOT_READ")"
   [ "$unset_done" -gt 0 ] && [ "$read_start" -gt "$unset_done" ]
 }
+
+# stub_direct <name> <state json> <stdin file> <kubectl args...>
+# Runs the stateful stub once, without the lane, so the stub's own answers can
+# be checked against kubectl's. Sets CASE, CASE_RC, CASE_LABEL and CALLS; the
+# stub's stderr is "$CASE/err.txt".
+stub_direct() {
+  local name="$1" state="$2" input="$3"
+  shift 3
+  CASE="$WORK/cases/stub-$name"
+  mkdir "$CASE" "$CASE/stub"
+  printf '%s\n' "$state" >"$CASE/stub/state.json"
+  : >"$CASE/stub/actions"
+  CASE_RC=0
+  env -i HOME="$HOME" PATH="$PATH" SLACK_LANE_STUB_DIR="$CASE/stub" SLACK_LANE_STUB_TABLE="$PROBE_TABLE" \
+    SLACK_LANE_STUB_MODE=A SLACK_LANE_STUB_IMAGE="$fake_image" "$WORK/sbin/kubectl" --context "$CONTEXT" "$@" \
+    <"$input" >"$CASE/out.txt" 2>"$CASE/err.txt" || CASE_RC=$?
+  CASE_LABEL="stub $name"
+  CASE_FAILED=0
+  CALLS="$CASE/calls.txt"
+  sed "s/^\([a-z]*\) --context $CONTEXT /\1 /" "$CASE/stub/calls.log" >"$CALLS"
+}
+stub_direct_end() {
+  if [ "$CASE_FAILED" -ne 0 ]; then
+    {
+      echo "    --- $CASE_LABEL: exit $CASE_RC; stderr:"
+      sed 's/^/    /' "$CASE/err.txt"
+      echo '    --- stub log:'
+      sed 's/^/    /' "$CALLS"
+      echo '    --- state.json:'
+      sed 's/^/    /' "$CASE/stub/state.json"
+    } >&2
+  fi
+}
+
+# The stub answers a create over an existing object as kubectl does: `create -f`
+# creates every other item, prints one AlreadyExists error per existing item
+# and exits 1 (kubectl's create builder continues on error); `create configmap`
+# exits 1 with its own prefix. Resource names in the errors are
+# <plural>[.<group>], as the API server writes them. These checks always run.
+cat >"$WORK/cases/stub-create-list.json" <<'JSON'
+{"apiVersion":"v1","kind":"List","items":[
+{"apiVersion":"v1","kind":"Secret","metadata":{"name":"fake-slack-provider-apps","namespace":"channels"}},
+{"apiVersion":"clerum.io/v1alpha1","kind":"CommunicationChannel","metadata":{"name":"lane-slack-a","namespace":"channels"}},
+{"apiVersion":"clerum.io/v1alpha1","kind":"CommunicationChannel","metadata":{"name":"lane-slack-b","namespace":"channels"}}]}
+JSON
+stub_direct create-list '{"env":"","objects":{"communicationchannel/lane-slack-a":true,"secret/fake-slack-provider-apps":true},"revision":"rev-before","counters":{}}' \
+  "$WORK/cases/stub-create-list.json" create -f -
+check 'exit 1' exit_is 1
+check 'AlreadyExists for the existing Secret' has "$CASE/err.txt" \
+  'Error from server (AlreadyExists): error when creating "STDIN": secrets "fake-slack-provider-apps" already exists'
+check 'AlreadyExists for the existing channel' has "$CASE/err.txt" \
+  'Error from server (AlreadyExists): error when creating "STDIN": communicationchannels.clerum.io "lane-slack-a" already exists'
+check 'no error for the new channel' lacks "$CASE/err.txt" '"lane-slack-b"'
+check 'the new channel is created, the others kept' state_is objects \
+  '{"communicationchannel/lane-slack-a":true,"communicationchannel/lane-slack-b":true,"secret/fake-slack-provider-apps":true}'
+check 'witness: the call ran to its end' count_is 1 "$CALLS" 'done create -f -'
+stub_direct_end
+
+stub_direct create-configmap '{"env":"","objects":{"configmap/fake-slack-provider":true},"revision":"rev-before","counters":{}}' \
+  /dev/null -n channels create configmap fake-slack-provider --from-file=server.cjs=server.cjs
+check 'exit 1' exit_is 1
+check 'already exists error' has "$CASE/err.txt" \
+  'error: failed to create configmap: configmaps "fake-slack-provider" already exists'
+check 'the ConfigMap is kept' state_is objects '{"configmap/fake-slack-provider":true}'
+check 'witness: the call ran to its end' \
+  prefix_count_is 1 "$CALLS" 'done -n channels create configmap fake-slack-provider '
+stub_direct_end
+
+stub_direct get-channel "$EMPTY_STATE" /dev/null -n channels get communicationchannel lane-slack-a
+check 'exit 1' exit_is 1
+check 'NotFound names the CRD resource' has "$CASE/err.txt" \
+  'Error from server (NotFound): communicationchannels.clerum.io "lane-slack-a" not found'
+check 'witness: the call ran to its end' count_is 1 "$CALLS" 'done -n channels get communicationchannel lane-slack-a'
+stub_direct_end
 
 for shell in $shells; do
   # S20: mode A, no signal. cleanup undoes every change, in order, once each.

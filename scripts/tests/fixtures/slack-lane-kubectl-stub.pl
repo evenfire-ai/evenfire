@@ -240,6 +240,18 @@ sub manifest_objects {
   return @objects;
 }
 
+# The resource name the API server puts in its NotFound and AlreadyExists
+# messages: the plural, then `.<group>` for a resource outside the core group
+# (apimachinery's GroupResource.String). The CRD's group is clerum.io
+# (charts/clerum-crds/crds/communicationchannel.yaml).
+sub resource_of {
+  my ($kind) = @_;
+  return 'communicationchannels.clerum.io' if $kind eq 'communicationchannel';
+  return 'secrets' if $kind eq 'secret';
+  return 'configmaps' if $kind eq 'configmap';
+  fatal("no resource name for kind '$kind'");
+}
+
 my $state = read_state();
 my $status = 0;
 my $out = '';
@@ -252,7 +264,7 @@ if ($line =~ /^-n control-plane get deployment control-api -o jsonpath=\S*$root_
   my ($kind, $name) = ($1, $2);
   if (!$state->{objects}{"$kind/$name"}) {
     $status = 1;
-    $err = qq{Error from server (NotFound): ${kind}s "$name" not found\n};
+    $err = sprintf qq{Error from server (NotFound): %s "%s" not found\n}, resource_of($kind), $name;
   } else {
     $out = "$name\n";
   }
@@ -279,14 +291,32 @@ if ($line =~ /^-n control-plane get deployment control-api -o jsonpath=\S*$root_
 } elsif ($line =~ /^get pods -A -o jsonpath=/) {
   $out = "$image\n";
 } elsif ($line eq 'create -f -') {
+  # kubectl creates each item it can and reports each one that already exists
+  # (its create builder continues on error), then exits 1.
   my $list = JSON::PP->new->decode($stdin);
   for my $item (@{ $list->{items} }) {
-    $state->{objects}{ lc($item->{kind}) . '/' . $item->{metadata}{name} } = JSON::PP::true;
+    my $kind = lc $item->{kind};
+    my $name = $item->{metadata}{name};
+    if ($state->{objects}{"$kind/$name"}) {
+      $status = 1;
+      $err .= sprintf qq{Error from server (AlreadyExists): error when creating "STDIN": %s "%s" already exists\n},
+        resource_of($kind), $name;
+    } else {
+      $state->{objects}{"$kind/$name"} = JSON::PP::true;
+    }
   }
-  # HCC rolls channel-reader for the new channels' credentials.
-  $state->{revision} = 'rev-lane';
+  # HCC derives channel-reader's credentials revision from the Secrets the
+  # Host's channels reference, so it rolls channel-reader while a lane channel
+  # exists.
+  $state->{revision} = 'rev-lane'
+    if grep { m{^communicationchannel/lane-slack-} } keys %{ $state->{objects} };
 } elsif ($line =~ /^-n channels create configmap fake-slack-provider /) {
-  $state->{objects}{'configmap/fake-slack-provider'} = JSON::PP::true;
+  if ($state->{objects}{'configmap/fake-slack-provider'}) {
+    $status = 1;
+    $err = qq{error: failed to create configmap: configmaps "fake-slack-provider" already exists\n};
+  } else {
+    $state->{objects}{'configmap/fake-slack-provider'} = JSON::PP::true;
+  }
 } elsif ($line =~ /^apply -f (\S+)$/) {
   $state->{objects}{$_} = JSON::PP::true for manifest_objects($1);
 } elsif ($line =~ m{^-n control-plane set env deployment/control-api -c control-api $root_env=(\S+)$}) {
@@ -350,6 +380,8 @@ if ($line =~ /^-n control-plane get deployment control-api -o jsonpath=\S*$root_
 
 print STDOUT $out;
 print STDERR $err;
-write_state($state) if $status == 0;
+# A failed call changes nothing, except `create -f -`, which keeps the items it
+# created.
+write_state($state) if $status == 0 || $line eq 'create -f -';
 append_log("done $logged");
 exit $status;
