@@ -2394,14 +2394,7 @@ export class ChannelReader {
         toolDisplayName?: string
       }): Promise<void> => {
         const existing = this.pendingApprovals.get(this.pendingApprovalStoreKey(msg, taskId))
-        if (approvalPromptDelivered && existing?.requestId === params.requestId) {
-          // The task result delivered this prompt first; the `suspended` event
-          // that follows still carries the tool's display name.
-          if (!existing.toolDisplayName && params.toolDisplayName) {
-            existing.toolDisplayName = params.toolDisplayName
-          }
-          return
-        }
+        if (approvalPromptDelivered && existing?.requestId === params.requestId) return
 
         approvalPromptDelivered = true
         acceptProgressUpdates = false
