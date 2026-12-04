@@ -1053,10 +1053,11 @@ describe('SlackAdapter — sendMessage()', () => {
     }
   })
 
-  it('retries a ratelimited Slack call and returns when the next attempt succeeds', async () => {
+  it('a ratelimited Slack call is made once and rethrown', async () => {
     const adapter = new SlackAdapter()
     await adapter.connect({ slackBotToken: TEST_TOKEN })
     const client = slackState.instances[0]!
+    const armedSecondAnswer = { ok: true, ts: 'armed-second-answer' }
     client.chat.update
       .mockRejectedValueOnce(
         Object.assign(new Error('ratelimited'), {
@@ -1064,12 +1065,33 @@ describe('SlackAdapter — sendMessage()', () => {
           retryAfter: 0,
         })
       )
-      .mockResolvedValueOnce({ ok: true, ts: '1234567890.000001' })
+      .mockResolvedValueOnce(armedSecondAnswer)
 
-    await expect(
-      adapter.editMessage('C12345', '1234567890.000001', 'hello', { runId: 'task-1' })
-    ).resolves.toBeUndefined()
-    expect(client.chat.update).toHaveBeenCalledTimes(2)
+    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+    try {
+      await expect(
+        adapter.editMessage('C12345', '1234567890.000001', 'hello', { runId: 'task-1' })
+      ).rejects.toThrow('ratelimited')
+      expect(client.chat.update).toHaveBeenCalledTimes(1)
+      const apiErrors = consoleError.mock.calls
+        .map(call => String(call[0]))
+        .filter(line => line.includes('"slack_api_error"'))
+        .map(line => JSON.parse(line) as Record<string, unknown>)
+      expect(apiErrors).toEqual([
+        {
+          level: 'error',
+          msg: 'slack_api_error',
+          taskId: 'task-1',
+          op: 'chat.update',
+          messageTs: '1234567890.000001',
+          code: 'ratelimited',
+        },
+      ])
+    } finally {
+      consoleError.mockRestore()
+    }
+    // Liveness: the second answer is still armed, so nothing retried the call.
+    await expect(client.chat.update()).resolves.toBe(armedSecondAnswer)
   })
 
   it('uploads a text snippet through files.uploadV2 and does not post it', async () => {
