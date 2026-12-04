@@ -67,7 +67,7 @@ import { MessageQueue, Task } from '../queue'
 import type { TaskError } from '../queue/types'
 import type { ResultStore } from '../resultStore'
 import type { RuntimeActionCheckpoint } from '../runtime/actionAuthority'
-import type { IncomingMessage, ProviderIdentity } from '../server/types'
+import type { IncomingMessage } from '../server/types'
 import { SessionProcessor, resolveCanonicalSessionKey } from '../session'
 import { parseSessionKey } from '../session/types'
 import { ApprovalPromptHistoryClient } from '../usage/approvalPromptHistoryClient.js'
@@ -185,10 +185,6 @@ type ApprovalDecisionBinding = {
   channelType?: string
   channelId?: string
   sessionKey?: string
-  linkedUserId?: string
-  workspaceOrTargetKey?: string
-  providerChannelId?: string
-  providerIdentity?: ProviderIdentity
 }
 
 /** Server-validated (provider, model) pair that a visual send is pinned to. */
@@ -785,27 +781,14 @@ export class AgentStateMachine extends EventEmitter {
 
   private buildApprovalBinding(
     sourceMessage: Task['sourceMessage'] | undefined,
-    sessionKey?: string,
-    linkedUserId?: string,
-    fallback?: { userId?: string; channelType?: string; channelId?: string }
+    sessionKey?: string
   ): ApprovalDecisionBinding {
     const parsed = sessionKey ? parseSessionKey(sessionKey) : null
-    const allowlistedIdentity = allowlistProviderIdentity(sourceMessage?.providerIdentity)
-    const resolvedLinkedUserId =
-      linkedUserId?.trim() || sourceMessage?.admittedLinkedUserId?.trim() || undefined
     return {
-      userId: sourceMessage?.sender ?? fallback?.userId ?? parsed?.userId,
-      channelType: sourceMessage?.channelType ?? fallback?.channelType ?? parsed?.channelType,
-      channelId: sourceMessage?.channelId ?? fallback?.channelId ?? parsed?.channelId,
+      userId: sourceMessage?.sender ?? parsed?.userId,
+      channelType: sourceMessage?.channelType ?? parsed?.channelType,
+      channelId: sourceMessage?.channelId ?? parsed?.channelId,
       sessionKey,
-      ...(resolvedLinkedUserId ? { linkedUserId: resolvedLinkedUserId } : {}),
-      ...(allowlistedIdentity
-        ? {
-            workspaceOrTargetKey: workspaceOrTargetKeyForIdentity(allowlistedIdentity),
-            providerChannelId: allowlistedIdentity.providerChannelId,
-            providerIdentity: allowlistedIdentity,
-          }
-        : {}),
     }
   }
 
@@ -996,16 +979,7 @@ export class AgentStateMachine extends EventEmitter {
         registeredAt: new Date(now),
         expiresAt: entry.expiresAt,
         timerId: this.makeApprovalTimeout(entry.request_id, entry.expiresAt, now),
-        binding: this.buildApprovalBinding(
-          sourceMessage,
-          entry.session_key,
-          persistedLinkedUserId,
-          {
-            userId: entry.user_id,
-            channelType: entry.channel_type,
-            channelId: entry.channel_id,
-          }
-        ),
+        binding: this.buildApprovalBinding(sourceMessage, entry.session_key),
       })
       // Issue #1640 (X9/R52): mark the session suspended on cold boot so new
       // messages for the same session queue behind the rehydrated approval
@@ -1227,18 +1201,12 @@ export class AgentStateMachine extends EventEmitter {
       this.config.approvalTimeout > 0 ? now + this.config.approvalTimeout : undefined
     const timerId = this.makeApprovalTimeout(requestId, expiresAt, now)
 
-    const sessionKey = resolveCanonicalSessionKey(task.sourceMessage)
-    const linkedUserId =
-      this.activeExecutors.get(taskId)?.linkedUserId ??
-      task.admittedLinkedUserId ??
-      task.sourceMessage?.admittedLinkedUserId
-
     this.approvalMap.set(requestId, {
       taskId,
       timerId,
       registeredAt: new Date(now),
       expiresAt,
-      binding: this.buildApprovalBinding(task.sourceMessage, sessionKey, linkedUserId),
+      binding: this.buildApprovalBinding(task.sourceMessage),
     })
     this.enqueueTaskTrace(
       task,

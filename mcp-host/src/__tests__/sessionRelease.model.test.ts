@@ -196,6 +196,25 @@ function laneKey(m: Model, lane: Lane): string {
   return `system:cron:${jobId}:default`
 }
 
+/** The user an in-process origin-less cron approval is decided as (its binding has no user). */
+const CRON_DECISION_USER = 'operator-fixture'
+/** The user part of the origin-less cron key `laneKey` builds (`system:cron:<job>:default`). */
+const CRON_KEY_USER = 'system'
+
+/**
+ * The user a decision on the task is sent as, taken from the test's own lanes:
+ * a channel lane decides as its sender, rpc as its sender, the origin-backed
+ * cron job as its origin's sender. An origin-less cron approval created in this
+ * runtime binds no user, so any user decides it; after a cold boot its binding
+ * user is parsed from the persisted key, the user part of the key built above.
+ */
+function decisionUser(m: Model, task: ModelTask): string {
+  if (task.lane === 'ch0' || task.lane === 'ch1') return CHANNELS[task.lane].sender
+  if (task.lane === 'rpc') return RPC.sender
+  if (task.lane === 'cronOrigin') return CRON_ORIGIN.sender
+  return task.gen === m.gen ? CRON_DECISION_USER : CRON_KEY_USER
+}
+
 function modelKey(m: Model, key: string): ModelKey {
   let k = m.keys.get(key)
   if (!k) {
@@ -654,9 +673,10 @@ class EndWaitingCmd implements fc.AsyncCommand<Model, Real> {
     real.rt.runningTaskByKey.set(target.key, target.taskId)
 
     if (this.ending === 'approve' || this.ending === 'deny') {
-      // The decision user and channel are read from the approval's binding.
-      const { userId, channelType, channelId } = entry.binding
-      if (!userId) throw new Error(`approval ${requestId} has no binding user`)
+      // The decision user comes from the test's lane; the channel is the
+      // approval binding's.
+      const userId = decisionUser(m, target)
+      const { channelType, channelId } = entry.binding
       real.inflightDecisions++
       const decision =
         this.ending === 'approve'

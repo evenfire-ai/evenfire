@@ -79,7 +79,7 @@ describe('resolveCronTaskSessionKey', () => {
   })
 
   // M8-T1 (R1-M8): the cron key of an origin-backed task equals the canonical
-  // key that approval binding, cancel and release recompute from the origin.
+  // key that cancel and release recompute from the origin.
   const channelTypes = ['teams', 'slack', 'telegram'] as const
   const channelIds = [
     '19:abc@thread.tacv2;messageid=1700',

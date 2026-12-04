@@ -1318,6 +1318,12 @@ describe('Channel attachment continuity, formats, titles, cold restart & limits 
 describe('R1-L20: a cron suspension is released under the executor session key (L20-T1..T6)', () => {
   const TOOL = 'monday__list_boards'
   const ANONYMOUS_KEY = 'anonymous:internal:default:default'
+  /**
+   * The user an origin-less cron approval is decided as. Its binding carries no
+   * user (`buildApprovalBinding(task.sourceMessage)`), so a decision is accepted
+   * from any user; the tests name one instead of reading the system under test.
+   */
+  const CRON_DECISION_USER = 'operator-fixture'
   let tmpDir: string
   let dbPath: string
 
@@ -1455,6 +1461,9 @@ describe('R1-L20: a cron suspension is released under the executor session key (
         if (!userId) throw new Error(`No binding user for approval ${requestId}`)
         return userId
       },
+      /** The pending approval's binding, as registered. */
+      bindingOf: (requestId: string): { userId?: string } | undefined =>
+        internals.approvalMap.get(requestId)?.binding,
       executorOf: (taskId: string) => internals.activeExecutors.get(taskId),
       /** Origin-less job (no origin argument), fired once; resolves when its task has suspended. */
       fireAndSuspend: async (jobId: string): Promise<{ task: Task; requestId: string }> => {
@@ -1575,10 +1584,11 @@ describe('R1-L20: a cron suspension is released under the executor session key (
       const second = pod.scheduler.triggerJob(jobId)!
       expect(pod.started.map(entry => entry.taskId)).toEqual([first.task.id])
 
-      // In process the binding's user is parsed from the canonical key.
-      const decisionUser = pod.bindingUser(first.requestId)
-      expect(decisionUser).toBe('anonymous')
-      const denied = await pod.h.agent.handleDenial(decisionUser, first.requestId)
+      // An origin-less cron approval's binding carries no user, so any user
+      // may decide it.
+      expect(pod.bindingOf(first.requestId)).toBeDefined()
+      expect(pod.bindingOf(first.requestId)!.userId).toBeUndefined()
+      const denied = await pod.h.agent.handleDenial(CRON_DECISION_USER, first.requestId)
       expect(denied.success).toBe(true)
 
       await waitFor(
@@ -1647,11 +1657,7 @@ describe('R1-L20: a cron suspension is released under the executor session key (
       const second = pod.scheduler.triggerJob(jobId)!
       expect(pod.started.map(entry => entry.taskId)).toEqual([first.task.id])
 
-      const approved = await pod.h.agent.handleApproval(
-        pod.bindingUser(first.requestId),
-        first.requestId,
-        false
-      )
+      const approved = await pod.h.agent.handleApproval(CRON_DECISION_USER, first.requestId, false)
       expect(approved.success).toBe(true)
 
       await waitFor(
@@ -1688,11 +1694,7 @@ describe('R1-L20: a cron suspension is released under the executor session key (
       const { jobId, cronKey } = createOriginlessJob(pod)
       const first = await pod.fireAndSuspend(jobId)
 
-      const approved = await pod.h.agent.handleApproval(
-        pod.bindingUser(first.requestId),
-        first.requestId,
-        false
-      )
+      const approved = await pod.h.agent.handleApproval(CRON_DECISION_USER, first.requestId, false)
       expect(approved.success).toBe(true)
       await waitFor(() => resumedCallEntered, 'the resumed model call to be held open')
 

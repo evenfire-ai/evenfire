@@ -558,11 +558,6 @@ export class TaskExecutor {
     return this.task
   }
 
-  /** Issue #1640 — live verified linked user ID for external channel turns. */
-  get linkedUserId(): string | undefined {
-    return this.resolvedLinkedUserId
-  }
-
   /** Issue #1640 (X11) — identity scope for `reconcileChannelIdentity`. */
   get identityScope(): ChannelIdentityScopedRecord {
     const msg = this.task.sourceMessage
