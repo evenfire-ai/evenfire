@@ -95,7 +95,6 @@ const ACK_TEXTS = [
 ]
 const SYNCING = 'Final response is still syncing.'
 const STILL = 'Still processing — taking longer than usual…'
-const LOST = '⚠️ Lost connection to processing stream.'
 const SLACK_RECOVERY = 'The answer is in the following message.'
 const ATTACHMENT = {
   id: 'att-model-1',

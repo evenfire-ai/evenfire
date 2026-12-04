@@ -898,7 +898,6 @@ describe('Slack runs with an approval or a long reply', () => {
     })
     const heldPost = deferred<string>()
     let postHeld = false
-    let postReleased = false
     const sendMessage = vi.fn(async (_channelId: string, content: string) => {
       if (content.includes('Processing')) return 'status-1'
       if (!postHeld) {
@@ -930,9 +929,7 @@ describe('Slack runs with an approval or a long reply', () => {
     // the piece post was held.
     await expect(getTaskResult.mock.results[0]!.value).resolves.toEqual(waitingApproval())
     expect(suspendedSettled).toBe(true)
-    expect(postReleased).toBe(false)
 
-    postReleased = true
     heldPost.resolve('ts-2')
     await vi.advanceTimersByTimeAsync(0)
 
