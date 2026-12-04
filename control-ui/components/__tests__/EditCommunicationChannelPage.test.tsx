@@ -1586,6 +1586,125 @@ describe('EditCommunicationChannelPage label-seeded Slack channels (R3-M2)', () 
   })
 })
 
+describe('EditCommunicationChannelPage consecutive conversation deletes (R4-L8)', () => {
+  const CHANNEL = 'slack-label-two-groups'
+  const SLACK_ALPHA = { channelId: 'C1', workspaceId: 'T1', userIds: ['U1'], title: 'Alpha' }
+  const SLACK_BETA = { channelId: 'C2', workspaceId: 'T1', userIds: ['U1'], title: 'Beta' }
+
+  /**
+   * A server that stores what each PUT writes and answers every later read with
+   * it, as control-api does. The channel has Telegram and two Slack
+   * conversations, the legacy Slack label annotation, and no slackSettings.
+   */
+  function mockStoredChannel() {
+    navigation.params = { name: CHANNEL }
+    let storedSpec: ChannelSpec = {
+      access: { users: [], teams: [] },
+      hostRef: 'agent-a',
+      telegram: [{ channelId: 'fixture-chat', title: 'Fixture chat', chatType: 'private' }],
+      telegramSettings: { botHandle: '@fixture_bot', replyOnlyWhenMentioned: false },
+      slack: [SLACK_ALPHA, SLACK_BETA],
+    }
+    vi.mocked(api.apiGet).mockImplementation(async path => {
+      if (path === '/api/v1/admin/hosts') {
+        return { items: [{ metadata: { name: 'agent-a' } }] }
+      }
+      if (path === `/api/v1/admin/communication-channels/${CHANNEL}`) {
+        return {
+          item: {
+            metadata: { name: CHANNEL, namespace: 'channels', annotations: STALE_SLACK_LABEL },
+            spec: storedSpec,
+          },
+        }
+      }
+      return { items: [] }
+    })
+    vi.mocked(api.apiSend).mockImplementation(async (method, path, body) => {
+      if (method === 'PUT' && path === `/api/v1/admin/communication-channels/${CHANNEL}`) {
+        storedSpec = (body as { spec: ChannelSpec }).spec
+      }
+      return {}
+    })
+  }
+
+  async function deleteSlackConversation(title: string) {
+    const user = userEvent.setup()
+    await user.click(screen.getByRole('button', { name: `Actions for ${title}` }))
+    await user.click(screen.getByRole('menuitem', { name: 'Delete' }))
+    await user.click(await screen.findByRole('button', { name: 'Delete conversation' }))
+    await waitFor(() =>
+      expect(screen.queryByRole('button', { name: `Actions for ${title}` })).toBeNull()
+    )
+  }
+
+  function putSpecs(): ChannelSpec[] {
+    return vi
+      .mocked(api.apiSend)
+      .mock.calls.filter(([method]) => method === 'PUT')
+      .map(([, , body]) => (body as { spec: ChannelSpec }).spec)
+  }
+
+  /** Deletes Alpha, optionally reloads the page, deletes Beta; returns both PUT specs. */
+  async function deleteBothConversations(reloadBetween: boolean): Promise<ChannelSpec[]> {
+    mockStoredChannel()
+    await renderLoadedPage()
+    selectProvider('Slack')
+    await deleteSlackConversation('Alpha')
+    if (reloadBetween) {
+      cleanup()
+      await renderLoadedPage()
+      selectProvider('Slack')
+    }
+    await deleteSlackConversation('Beta')
+    await waitFor(() => expect(putSpecs()).toHaveLength(2))
+    return putSpecs()
+  }
+
+  it('keeps Slack in the second delete of one page session, as a reload between the deletes does', async () => {
+    const [firstInSession, secondInSession] = await deleteBothConversations(false)
+    // Witness: the first PUT is the one that writes the label as Slack settings.
+    expect(firstInSession.slack).toEqual([SLACK_BETA])
+    expect(firstInSession).toHaveProperty('slackSettings.botHandle', 'Evenfire')
+
+    cleanup()
+    vi.clearAllMocks()
+    const [, secondAfterReload] = await deleteBothConversations(true)
+
+    expect(secondAfterReload.slack).toEqual([])
+    expect(secondAfterReload).toHaveProperty('slackSettings.botHandle', 'Evenfire')
+    expect(secondInSession).toEqual(secondAfterReload)
+  })
+
+  it('says the delete was saved when the read-back fails, and refuses another delete until Save refreshes', async () => {
+    mockStoredChannel()
+    await renderLoadedPage()
+    selectProvider('Slack')
+    const loadReads = vi.mocked(api.apiGet).mock.calls.length
+    vi.mocked(api.apiGet).mockRejectedValueOnce(new Error('read failed'))
+
+    await deleteSlackConversation('Alpha')
+
+    expect(
+      await screen.findByText(
+        'Channel settings were saved, but the authoritative refresh failed. Retry Save to refresh before changing the channel again.'
+      )
+    ).toBeVisible()
+    // Witness: the delete was written and then read back once.
+    expect(putSpecs()).toHaveLength(1)
+    expect(vi.mocked(api.apiGet).mock.calls.length).toBe(loadReads + 1)
+
+    const user = userEvent.setup()
+    await user.click(screen.getByRole('button', { name: 'Actions for Beta' }))
+    await user.click(screen.getByRole('menuitem', { name: 'Delete' }))
+
+    expect(
+      await screen.findByText('Retry Save to refresh the channel before deleting a conversation.')
+    ).toBeVisible()
+    expect(screen.queryByRole('button', { name: 'Delete conversation' })).toBeNull()
+    expect(putSpecs()).toHaveLength(1)
+  })
+})
+
 describe('EditCommunicationChannelPage stored credentials of an unconfigured provider (CX-3)', () => {
   const CHANNEL = 'slack-label-stored-keys'
 

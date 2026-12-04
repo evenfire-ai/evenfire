@@ -299,8 +299,19 @@ export default function EditCommunicationChannelPage() {
    * Keep its validation aligned with Save through draftValidationError, so a
    * conversation action cannot persist a value Save would refuse.
    *
+   * After the PUT the channel is read back, as handleSave does, and the draft
+   * and saved draft are rebuilt from what the server now stores. Copying
+   * nextDraft instead kept the flags createCommunicationChannelDraft derived
+   * from the spec loaded with the page (slackSettingsPersisted,
+   * slackBotHandleFromAnnotation): on a channel whose Slack handle comes from
+   * the clerum.io/slack-bot-label annotation, the first delete writes
+   * slackSettings, but a second delete in the same page session still read the
+   * handle as a leftover label and dropped Slack from the CR.
+   *
    * Returns false when nothing was persisted, so callers do not navigate away
    * from an unsaved page -- neither on a rejected value nor on a failed PUT.
+   * When the PUT succeeded and only the read-back failed it returns true, says
+   * so, and leaves a refresh pending that Save performs.
    */
   async function persistDraft(nextDraft: DraftState, successMessage: string): Promise<boolean> {
     const spec = buildCommunicationChannelSpec(nextDraft)
@@ -311,15 +322,35 @@ export default function EditCommunicationChannelPage() {
     }
     setSaving(true)
     setSaveError('')
+    let persisted = false
     try {
       await apiSend('PUT', `/api/v1/admin/communication-channels/${encodeURIComponent(name)}`, {
         spec,
       })
-      setDraft(nextDraft)
-      setSavedDraft(nextDraft)
+      persisted = true
+      const channelResponse = await apiGet(
+        `/api/v1/admin/communication-channels/${encodeURIComponent(name)}`
+      )
+      const storedItem = extractChannel(channelResponse, name)
+      if (!storedItem) throw new Error(`Communication channel ${name} was not found.`)
+      const storedDraft = createCommunicationChannelDraft(storedItem)
+      setItem(storedItem)
+      setDraft(storedDraft)
+      setSavedDraft(storedDraft)
       showToast(successMessage, { tone: 'success' })
       return true
     } catch (error) {
+      if (persisted) {
+        // The write landed; only the read-back failed. Show the change that was
+        // written and leave the refresh to Save, which re-reads the channel.
+        setDraft(nextDraft)
+        setSavedDraft(nextDraft)
+        setSaveRefreshPending(true)
+        setSaveError(
+          'Channel settings were saved, but the authoritative refresh failed. Retry Save to refresh before changing the channel again.'
+        )
+        return true
+      }
       setSaveError(error instanceof Error ? error.message : 'Failed to save communication channel')
       return false
     } finally {
@@ -467,6 +498,12 @@ export default function EditCommunicationChannelPage() {
 
   async function deleteConversation(conversation: CommunicationChannelConversation) {
     if (!draft || saving) return
+    // A pending refresh means the saved draft may not match the stored channel,
+    // and a delete builds its full-spec PUT from that draft.
+    if (saveRefreshPending) {
+      setSaveError('Retry Save to refresh the channel before deleting a conversation.')
+      return
+    }
     const shouldDelete = await confirm({
       title: 'Delete Conversation',
       message: 'Delete this confirmed conversation from the communication channel?',
