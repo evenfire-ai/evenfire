@@ -1856,8 +1856,12 @@ export class AgentStateMachine extends EventEmitter {
           // forget by design (the lifecycle subscriber is sync); the retry
           // timer drains pending failures.
           this.tryClearPendingApproval(sessionKey)
-          // The abort settles the retention owner and resolves the completion,
-          // which ends the session hold (SessionProcessor).
+          // The executor's completion ends the session hold (SessionProcessor).
+          // While the executor waits on the card, abort() settles the retention
+          // owner and resolves the completion. During a resume the card can be
+          // set while the executor is not waiting yet (before the approval is
+          // consumed, or while a new card is written): the resume's finally
+          // resolves it once the resume stops on the abort.
           executor.abort()
           this.activeExecutors.delete(ev.taskId) // explicit — no finally will run
           return
