@@ -1220,6 +1220,9 @@ export class ChannelReader {
     // - Slack DM (`D...`): ALWAYS undefined (single 1:1 session even with replyInThreads: true)
     // - Slack channel (`C...`/`G...`) with replyInThreads: false: inbound threadTs || undefined
     // - Slack channel (`C...`/`G...`) with replyInThreads: true: inbound threadTs || responseThreadTs || messageTs
+    // Replies: `responseThreadTs` when the producer sent one; otherwise, in a channel with
+    // replyInThreads: false, the inbound thread (the session's thread), so a message sent
+    // in a thread is answered in that thread; otherwise top level.
     const sessionThreadId = isDm
       ? undefined
       : replyInThreads
@@ -1235,7 +1238,7 @@ export class ChannelReader {
       timestamp: Number.isFinite(timestampMs) ? new Date(timestampMs) : new Date(),
       messageId: messageTs,
       ...(sessionThreadId ? { threadId: sessionThreadId } : {}),
-      replyToMessageId: responseThreadTs,
+      replyToMessageId: responseThreadTs ?? (!isDm && !replyInThreads ? inboundThreadTs : null),
       slackEventKind,
       ...(attachments.length > 0 ? { attachments } : {}),
       ...(handoffErrors.length > 0 ? { attachmentIngestErrors: handoffErrors } : {}),

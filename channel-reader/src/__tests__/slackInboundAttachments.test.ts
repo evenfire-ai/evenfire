@@ -696,7 +696,8 @@ describe('Slack inbound attachments (X7)', () => {
     expect(rpc.ingestChannelAttachment).toHaveBeenCalledTimes(1)
     expect(sentMsgs).toHaveLength(1)
     expect(sentMsgs[0]!.threadId).toBe('T1')
-    expect(sentMsgs[0]!.replyToMessageId).toBeNull()
+    // R1-M3 (b): with replyInThreads:false the reply goes to the inbound thread.
+    expect(sentMsgs[0]!.replyToMessageId).toBe('T1')
     expect(sentMsgs[0]!.channelAttachmentIds).toEqual(['att-F_THREAD_PDF'])
   })
 
