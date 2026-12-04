@@ -1,7 +1,14 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
-import { parseApprovalTextCommand, telegramGroupApprovalCommands } from '../approvalTextCommand'
+import {
+  TELEGRAM_GROUP_BUTTONS_ONLY_SENTENCE,
+  parseApprovalTextCommand,
+  telegramGroupApprovalCommands,
+  telegramGroupPromptForReceivingBot,
+  telegramGroupToolApprovalSentence,
+  telegramGroupWorkflowApprovalSentence,
+} from '../approvalTextCommand'
 import { buildTelegramOperationalMessage } from '../channels/telegramOperationalMessage'
 import type { SlackMessageHandoff, TeamsMessageHandoff } from '../handoffServer'
 import { ChannelReader, type ChannelReaderOptions } from '../main'
@@ -105,6 +112,11 @@ let nextMessageId = 500
 type UpdateOptions = {
   /** A reply to a message of this user. */
   replyTo?: TelegramUser
+  /**
+   * The id of the message replied to; by default the message before this
+   * one, which is never a prompt (the adapter's ids start at 90001).
+   */
+  replyToMessageId?: number
   /** `message_thread_id` with no topic flag: the thread of a reply. */
   replyThreadId?: number
   /** A forum topic: `message_thread_id` with `is_topic_message`. */
@@ -137,7 +149,7 @@ function update(
   if (options.topicFlagOnly) message.is_topic_message = true
   if (options.replyTo) {
     message.reply_to_message = {
-      message_id: nextMessageId - 1,
+      message_id: options.replyToMessageId ?? nextMessageId - 1,
       from: options.replyTo,
       chat,
       date: 1764499990,
@@ -336,20 +348,28 @@ function fakeAdapter(channelType: ChannelAdapter['channelType']): ChannelAdapter
     fetchMessages: vi.fn(async () => []),
     sendMessage: vi.fn(async () => {
       posts += 1
-      return `${channelType}-message-${posts}`
+      // Telegram message ids are integers; a typed reply to a prompt carries
+      // its id as reply_to_message.message_id.
+      return channelType === 'telegram' ? String(90000 + posts) : `${channelType}-message-${posts}`
     }),
     editMessage: vi.fn(async () => undefined),
   }
 }
 
-type Reply = { bot: string; content: string; options?: SendMessageOptions }
+type Reply = {
+  bot: string
+  content: string
+  options?: SendMessageOptions
+  /** The id the adapter gave the message. */
+  messageId?: string
+}
 type ReaderInternals = {
   sendReply: (
     msg: Message,
     content: string,
     attachments?: unknown,
     options?: SendMessageOptions
-  ) => Promise<void>
+  ) => Promise<string | undefined>
 }
 
 /**
@@ -374,12 +394,15 @@ function harness() {
   const replies: Reply[] = []
   const sendReply = internals.sendReply.bind(reader)
   internals.sendReply = async (msg, content, attachments, options) => {
-    replies.push({
+    const reply: Reply = {
       bot: msg.providerIdentity?.providerTarget?.communicationChannelName ?? '',
       content,
       ...(options ? { options } : {}),
-    })
-    return sendReply(msg, content, attachments, options)
+    }
+    replies.push(reply)
+    const messageId = await sendReply(msg, content, attachments, options)
+    if (messageId !== undefined) reply.messageId = messageId
+    return messageId
   }
   return { reader, rpc, adapters, replies }
 }
@@ -395,7 +418,7 @@ function decisions(h: Harness): Array<[string, unknown]> {
   ]
 }
 
-type Prompt = { content: string; options?: SendMessageOptions }
+type Prompt = { content: string; options?: SendMessageOptions; messageId?: string }
 
 /**
  * Deliver a trigger through `bot`; mcp-host answers the synchronous send with
@@ -456,7 +479,12 @@ async function triggerThroughStream(
   // Liveness witness: deliverApprovalPrompt edited the status message.
   await vi.waitFor(() => expect(editsOfStatus().length).toBeGreaterThan(0))
   const [, , content, options] = editsOfStatus()[0]
-  return { content, ...(options ? { options } : {}), edits: () => editsOfStatus().length }
+  return {
+    content,
+    ...(options ? { options } : {}),
+    messageId: statusMessageId,
+    edits: () => editsOfStatus().length,
+  }
 }
 
 /** Deliver one chat message through each listed bot; returns the copies the producer kept. */
@@ -804,10 +832,10 @@ const SERVER_TEXTS: Array<{ name: string; text: (u: string) => string }> = [
   },
 ]
 
-/** A way the prompt of bot A reaches the chat: returns the prompt text. */
+/** A way the prompt of bot A reaches the chat: returns the prompt. */
 type PromptSource = {
   name: string
-  prompt: (h: Harness, triggerMessage: TelegramUpdateMessage, requestId: string) => Promise<string>
+  prompt: (h: Harness, triggerMessage: TelegramUpdateMessage, requestId: string) => Promise<Prompt>
 }
 
 const PROMPT_SOURCES: PromptSource[] = [
@@ -815,52 +843,55 @@ const PROMPT_SOURCES: PromptSource[] = [
     (source): PromptSource => ({
       name: `server text (${source.name})`,
       prompt: async (h, triggerMessage, requestId) =>
-        (await trigger(h, BOT_A, triggerMessage, requestId, source.text(BOT_A.username))).content,
+        trigger(h, BOT_A, triggerMessage, requestId, source.text(BOT_A.username)),
     })
   ),
   {
     name: 'fallback prompt',
     prompt: async (h, triggerMessage, requestId) =>
-      (
-        await triggerThroughStream(h, 'telegram', () => type(h, [BOT_A], triggerMessage), {
-          requestId,
-          userId: 'telegram-user-fixture',
-          serverText: null,
-        })
-      ).content,
+      triggerThroughStream(h, 'telegram', () => type(h, [BOT_A], triggerMessage), {
+        requestId,
+        userId: 'telegram-user-fixture',
+        serverText: null,
+      }),
   },
   {
     name: 'shell card on the server text',
     prompt: async (h, triggerMessage, requestId) =>
-      (
-        await trigger(
-          h,
-          BOT_A,
-          triggerMessage,
-          requestId,
-          SERVER_TEXTS[2].text(BOT_A.username),
-          SHELL_CARD
-        )
-      ).content,
+      trigger(
+        h,
+        BOT_A,
+        triggerMessage,
+        requestId,
+        SERVER_TEXTS[2].text(BOT_A.username),
+        SHELL_CARD
+      ),
   },
   {
     name: 'shell card on the fallback prompt',
     prompt: async (h, triggerMessage, requestId) =>
-      (
-        await triggerThroughStream(h, 'telegram', () => type(h, [BOT_A], triggerMessage), {
-          requestId,
-          userId: 'telegram-user-fixture',
-          serverText: null,
-          shellCard: SHELL_CARD,
-        })
-      ).content,
+      triggerThroughStream(h, 'telegram', () => type(h, [BOT_A], triggerMessage), {
+        requestId,
+        userId: 'telegram-user-fixture',
+        serverText: null,
+        shellCard: SHELL_CARD,
+      }),
   },
 ]
 
 type TypeBackForm = {
   name: string
   trigger: () => TelegramUpdateMessage
-  command: (text: string) => TelegramUpdateMessage
+  /** The command, typed after `prompt` reached the chat; a reply answers that prompt. */
+  command: (text: string, prompt: Prompt) => TelegramUpdateMessage
+}
+
+/** The id of a Telegram prompt, as reply_to_message.message_id carries it. */
+function promptId(prompt: Prompt): number {
+  const id = Number(prompt.messageId)
+  if (!Number.isInteger(id))
+    throw new Error(`the prompt has no Telegram message id: ${prompt.messageId}`)
+  return id
 }
 
 const TYPE_BACK_FORMS: TypeBackForm[] = [
@@ -872,13 +903,18 @@ const TYPE_BACK_FORMS: TypeBackForm[] = [
   {
     name: 'a reply with no thread id',
     trigger: () => update(SUPERGROUP, 'run the tool', { replyTo: botUser(BOT_A) }),
-    command: text => update(SUPERGROUP, text, { replyTo: botUser(BOT_A) }),
+    command: (text, prompt) =>
+      update(SUPERGROUP, text, { replyTo: botUser(BOT_A), replyToMessageId: promptId(prompt) }),
   },
   {
     name: `a reply with thread id ${REPLY_THREAD_ID} and no topic flag`,
     trigger: () => update(SUPERGROUP, 'run the tool', { replyTo: botUser(BOT_A) }),
-    command: text =>
-      update(SUPERGROUP, text, { replyTo: botUser(BOT_A), replyThreadId: REPLY_THREAD_ID }),
+    command: (text, prompt) =>
+      update(SUPERGROUP, text, {
+        replyTo: botUser(BOT_A),
+        replyToMessageId: promptId(prompt),
+        replyThreadId: REPLY_THREAD_ID,
+      }),
   },
   {
     name: `a new message after a trigger sent as a reply with thread id ${REPLY_THREAD_ID}`,
@@ -896,7 +932,9 @@ describe('S7: a command taught by a Telegram group prompt decides when typed bac
     for (const form of TYPE_BACK_FORMS) {
       it(`${source.name}, each command typed as ${form.name}`, async () => {
         // The prompt a trigger of this form receives; its commands are typed back below.
-        const taught = taughtCommands(await source.prompt(harness(), form.trigger(), 'req-probe'))
+        const taught = taughtCommands(
+          (await source.prompt(harness(), form.trigger(), 'req-probe')).content
+        )
         // The test fails when the extraction is empty.
         expect(taught.length).toBeGreaterThan(0)
         for (const command of taught) expect(command.endsWith(`@${BOT_A.username}`)).toBe(true)
@@ -904,8 +942,8 @@ describe('S7: a command taught by a Telegram group prompt decides when typed bac
         for (const command of taught) {
           const h = harness()
           // Only bot A has a pending: one mcp-host session cannot hold two waiting requests.
-          await source.prompt(h, form.trigger(), 'req-a')
-          const delivery = await type(h, [BOT_A, BOT_B], form.command(command))
+          const prompt = await source.prompt(h, form.trigger(), 'req-a')
+          const delivery = await type(h, [BOT_A, BOT_B], form.command(command, prompt))
           expect(delivery.dropped).toEqual([BOT_B])
           expect(decisions(h)).toEqual([
             [command.startsWith('/approve') ? 'approve' : 'deny', 'req-a'],
@@ -920,20 +958,28 @@ describe('S7: a command taught by a Telegram group prompt decides when typed bac
 // ── S8: private chat ─────────────────────────────────────────────────────────
 
 describe('S8: a bare command in a private chat decides', () => {
-  const forms: Array<{ name: string; options: UpdateOptions }> = [
-    { name: 'a new message', options: {} },
-    { name: 'a reply with no thread id', options: { replyTo: botUser(BOT_A) } },
+  // A reply answers the prompt itself.
+  const forms: Array<{ name: string; options: (prompt: Prompt) => UpdateOptions }> = [
+    { name: 'a new message', options: () => ({}) },
+    {
+      name: 'a reply with no thread id',
+      options: prompt => ({ replyTo: botUser(BOT_A), replyToMessageId: promptId(prompt) }),
+    },
     {
       name: `a reply with thread id ${REPLY_THREAD_ID}`,
-      options: { replyTo: botUser(BOT_A), replyThreadId: REPLY_THREAD_ID },
+      options: prompt => ({
+        replyTo: botUser(BOT_A),
+        replyToMessageId: promptId(prompt),
+        replyThreadId: REPLY_THREAD_ID,
+      }),
     },
   ]
   for (const form of forms) {
     for (const command of ['/approve', '/deny'] as const) {
       it(`${command} sent as ${form.name}`, async () => {
         const h = harness()
-        await trigger(h, BOT_A, update(PRIVATE_CHAT, 'run the tool'), 'req-private')
-        await type(h, [BOT_A], update(PRIVATE_CHAT, command, form.options))
+        const prompt = await trigger(h, BOT_A, update(PRIVATE_CHAT, 'run the tool'), 'req-private')
+        await type(h, [BOT_A], update(PRIVATE_CHAT, command, form.options(prompt)))
         expect(decisions(h)).toEqual([[command === '/approve' ? 'approve' : 'deny', 'req-private']])
       })
     }
@@ -1105,6 +1151,190 @@ describe('the Telegram group sentences equal the shared fixture', () => {
       expect(parseApprovalTextCommand(token, fixture.botUsername)).toMatchObject({
         kind: 'tool',
         addressedUsername: fixture.botUsername,
+      })
+    }
+  })
+})
+
+// ── R4-L1: a prompt mcp-host wrote for another bot of the same group ─────────
+
+/**
+ * The prompts mcp-host writes in a group for the fixture bot (bot_a), in the
+ * shapes mcp-host's own test expects
+ * (mcp-host/src/agent/__tests__/telegramGroupApprovalNotification.test.ts).
+ * mcp-host writes one prompt per task and returns the same text to every bot
+ * of the group that attaches to the task (mcp-host/src/main.ts:2464-2478).
+ */
+const TOOL_HEAD = 'Tool `shell_exec` requires approval. Parameters: {"command":"ls"}. '
+const WORKFLOW_HEAD = 'Approval needed to run workflow nightly-report. '
+const TOOL_TEXT_FOR_BOT_A = `${TOOL_HEAD}${GROUP_APPROVAL_SENTENCES.toolSentence}`
+const WORKFLOW_TEXT_FOR_BOT_A = `${WORKFLOW_HEAD}${GROUP_APPROVAL_SENTENCES.workflowSentence}`
+
+describe('R4-L1: each bot posts the group sentence for itself', () => {
+  const fixture = GROUP_APPROVAL_SENTENCES
+
+  it('the sentence builders write the fixture sentences', () => {
+    expect(telegramGroupToolApprovalSentence(fixture.botUsername)).toBe(fixture.toolSentence)
+    expect(telegramGroupWorkflowApprovalSentence(fixture.botUsername)).toBe(
+      fixture.workflowSentence
+    )
+    expect(TELEGRAM_GROUP_BUTTONS_ONLY_SENTENCE).toBe(fixture.buttonsOnlySentence)
+  })
+
+  for (const form of [
+    { name: 'tool', text: TOOL_TEXT_FOR_BOT_A, head: TOOL_HEAD },
+    { name: 'workflow', text: WORKFLOW_TEXT_FOR_BOT_A, head: WORKFLOW_HEAD },
+  ]) {
+    it(`${form.name} prompt through the stream: A keeps its sentence, B gets its own`, async () => {
+      const h = harness()
+      const task = { requestId: `req-${form.name}`, userId: 'user-fixture', serverText: form.text }
+      const deliverThrough = (bot: TelegramBot) => () => {
+        const msg = buildThrough(bot, update(SUPERGROUP, 'run the tool'))
+        if (!msg) throw new Error('the trigger was dropped by the producer')
+        return h.reader.handleMessages([msg])
+      }
+      const promptA = await triggerThroughStream(h, 'telegram', deliverThrough(BOT_A), task)
+      const promptB = await triggerThroughStream(h, 'telegram', deliverThrough(BOT_B), task)
+      // Liveness witness: A's prompt is mcp-host's text, unchanged.
+      expect(promptA.content).toBe(form.text)
+      expect(promptB.content).toBe(form.text.split('@bot_a').join('@bot_b'))
+      expect(promptB.content.startsWith(form.head)).toBe(true)
+      expect(taughtCommands(promptB.content)).toEqual(['/approve@bot_b', '/deny@bot_b'])
+    })
+  }
+
+  it('the synchronous prompt of B names bot_b; A keeps the text', async () => {
+    const h = harness()
+    const promptA = await trigger(
+      h,
+      BOT_A,
+      update(SUPERGROUP, 'run the tool', { replyTo: botUser(BOT_A) }),
+      'req-sync-a',
+      TOOL_TEXT_FOR_BOT_A
+    )
+    const promptB = await trigger(
+      h,
+      BOT_B,
+      update(SUPERGROUP, 'run the tool', { replyTo: botUser(BOT_B) }),
+      'req-sync-b',
+      TOOL_TEXT_FOR_BOT_A
+    )
+    expect(promptA.content).toBe(TOOL_TEXT_FOR_BOT_A)
+    expect(promptB.content).toBe(
+      `${TOOL_HEAD}Send /approve@bot_b or /deny@bot_b, or use the buttons.`
+    )
+  })
+
+  it('with a shell card, B gets its own group sentence and one shell sentence for bot_b', async () => {
+    const h = harness()
+    const prompt = await triggerThroughStream(
+      h,
+      'telegram',
+      () => {
+        const msg = buildThrough(BOT_B, update(SUPERGROUP, 'run the tool'))
+        if (!msg) throw new Error('the trigger was dropped by the producer')
+        return h.reader.handleMessages([msg])
+      },
+      {
+        requestId: 'req-shell-b',
+        userId: 'user-fixture',
+        serverText: TOOL_TEXT_FOR_BOT_A,
+        shellCard: SHELL_CARD,
+      }
+    )
+    expect(prompt.content).toBe(
+      `${TOOL_HEAD}Send /approve@bot_b or /deny@bot_b, or use the buttons. ` +
+        '/approve@bot_b allows this command once.'
+    )
+    expect(shellSentenceCount(prompt.content)).toBe(1)
+  })
+
+  it('a bot with no known username posts the buttons-only sentence', async () => {
+    const h = harness()
+    const prompt = await triggerThroughStream(
+      h,
+      'telegram',
+      () => {
+        const msg = buildThrough(
+          BOT_NO_USERNAME,
+          update(SUPERGROUP, 'run the tool', { replyTo: botUser(BOT_NO_USERNAME) })
+        )
+        if (!msg) throw new Error('the trigger was dropped by the producer')
+        return h.reader.handleMessages([msg])
+      },
+      { requestId: 'req-no-username', userId: 'user-fixture', serverText: TOOL_TEXT_FOR_BOT_A }
+    )
+    expect(prompt.content).toBe(`${TOOL_HEAD}${fixture.buttonsOnlySentence}`)
+  })
+
+  it('a private chat prompt is posted as mcp-host wrote it', async () => {
+    const h = harness()
+    const prompt = await trigger(
+      h,
+      BOT_B,
+      update(PRIVATE_CHAT, 'run the tool'),
+      'req-private',
+      TOOL_TEXT_FOR_BOT_A
+    )
+    expect(prompt.content).toBe(TOOL_TEXT_FOR_BOT_A)
+  })
+
+  describe('telegramGroupPromptForReceivingBot changes only the trailing sentence', () => {
+    const toolForB = 'Send /approve@bot_b or /deny@bot_b, or use the buttons.'
+    const rows: Array<{ name: string; text: string; receiving: string | null; expected: string }> =
+      [
+        {
+          name: 'the parameters hold the bot_a sentence; only the tail changes',
+          text: `Tool \`x\` requires approval. Parameters: {"note":"${fixture.toolSentence}"}. ${fixture.toolSentence}`,
+          receiving: 'bot_b',
+          expected: `Tool \`x\` requires approval. Parameters: {"note":"${fixture.toolSentence}"}. ${toolForB}`,
+        },
+        {
+          name: 'the sentence is the whole text',
+          text: fixture.toolSentence,
+          receiving: 'bot_b',
+          expected: toolForB,
+        },
+        {
+          name: 'the sentence names the receiving bot in another case',
+          text: TOOL_TEXT_FOR_BOT_A,
+          receiving: 'BOT_A',
+          expected: TOOL_TEXT_FOR_BOT_A,
+        },
+        {
+          name: 'text follows the sentence',
+          text: `${TOOL_TEXT_FOR_BOT_A} More.`,
+          receiving: 'bot_b',
+          expected: `${TOOL_TEXT_FOR_BOT_A} More.`,
+        },
+        {
+          name: 'no whitespace before the sentence',
+          text: `Parameters: none.${fixture.toolSentence}`,
+          receiving: 'bot_b',
+          expected: `Parameters: none.${fixture.toolSentence}`,
+        },
+        {
+          name: 'the commands name two different bots',
+          text: `${TOOL_HEAD}Send /approve@bot_c or /deny@bot_a, or use the buttons.`,
+          receiving: 'bot_b',
+          expected: `${TOOL_HEAD}Send /approve@bot_c or /deny@bot_a, or use the buttons.`,
+        },
+        {
+          name: 'the buttons-only sentence names no bot',
+          text: `${TOOL_HEAD}${fixture.buttonsOnlySentence}`,
+          receiving: 'bot_b',
+          expected: `${TOOL_HEAD}${fixture.buttonsOnlySentence}`,
+        },
+        {
+          name: 'a CLI-only prompt',
+          text: `${TOOL_HEAD}Request ID: req-1. Please approve via CLI: POST /v1/runtime/approvals/approve`,
+          receiving: 'bot_b',
+          expected: `${TOOL_HEAD}Request ID: req-1. Please approve via CLI: POST /v1/runtime/approvals/approve`,
+        },
+      ]
+    for (const row of rows) {
+      it(row.name, () => {
+        expect(telegramGroupPromptForReceivingBot(row.text, row.receiving)).toBe(row.expected)
       })
     }
   })

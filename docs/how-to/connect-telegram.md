@@ -88,15 +88,33 @@ to its buttons: a tool approval ends with "Send /approve@<bot username> or
 /deny@<bot username>, or use the buttons.", and a workflow approval with "Send
 /approve@<bot username> to continue or /deny@<bot username> to cancel, or use
 the buttons.". When the bot's username is not known, the approval message ends
-with "Use the approval buttons to continue or cancel." instead. A command that
-names the bot decides whether you send it as a reply to the approval message
+with "Use the approval buttons to continue or cancel." instead. When several
+bots of the group receive the message that asks for the approval, the approval
+message each bot posts never teaches another bot's commands: it names the bot
+that posts it, or ends with "Use the approval buttons to continue or cancel.".
+A command that names the bot decides whether you send it as a reply to the approval message
 or as a new message. In a forum supergroup, send it in the topic of the
 approval message. In a private chat the approval message shows the bare
 commands, and a bare command decides.
 
 When several approval messages wait for you in one chat (in a forum, in one
-topic), a typed command decides one of them, normally the most recent; use the
-buttons on the message you mean.
+topic), send the command as a reply to the approval message you mean: it
+decides that approval. A command sent as a new message, or as a reply to a
+message the bot did not send, decides nothing and gets the notice "More than one
+approval is waiting here. Use the buttons on the approval message you mean, or
+reply to that message with the command."; every approval keeps waiting, and the
+buttons on each approval message decide that approval. When only one approval
+waits for you, a command sent as a new message, or as a reply to a message the
+bot did not send, decides it. A command sent as a reply to any other message of
+the bot, for example an approval message that was already decided, decides
+nothing while an approval waits for you, and gets the notice "The message you
+replied to has no approval waiting. Use the buttons on a current approval
+message, or reply to that message with the command."; every approval keeps
+waiting. In a forum topic, a message that replies to nothing counts as a new
+message. The confirmation of a typed command names the
+tool, for example "Approved `Shell`. Processing...", when the tool's display
+name came with the approval request; otherwise it reads "Approved.
+Processing...".
 
 ## Upgrade order
 
@@ -121,8 +139,9 @@ service is deployed:
   request no longer waits, its answer carries no `approval_not_pending` code,
   so `channel-reader` keeps that request until its 10-minute cleanup, the end
   of the task, or a new approval message in the same conversation removes it.
-  Until then a typed command can pick that request again and gets the same
-  refusal.
+  Until then a typed command that replies to that approval message, or that is
+  sent while that request is the only one waiting, picks it again and gets the
+  same refusal.
 
 ## Troubleshooting
 

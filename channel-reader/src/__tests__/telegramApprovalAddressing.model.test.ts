@@ -17,6 +17,10 @@ function telegramNotice(username: string): string {
 const NO_PENDING_REPLY =
   'No pending approval found. Send a message first that triggers a tool requiring approval.'
 const APPROVED_REPLY = 'Approved. Processing...'
+/** The reply to a typed command sent as a reply to a message of this bot that is not a waiting prompt. */
+const NOT_WAITING_PROMPT_REPLY =
+  'The message you replied to has no approval waiting. Use the buttons on a current ' +
+  'approval message, or reply to that message with the command.'
 const WORKFLOW_APPROVAL_REQUEST_ID = '0b9d2f1e-4c3a-4b8e-9f00-5a1c2d3e4f50'
 /** One millisecond past PENDING_APPROVAL_TTL_MS (`main.ts`, 10 minutes). */
 const PAST_PENDING_APPROVAL_TTL_MS = 10 * 60 * 1000 + 1
@@ -98,6 +102,7 @@ type Outcome =
   | 'decide'
   | 'refused'
   | 'noPending'
+  | 'notWaitingPrompt'
   | 'notice'
   | 'dropped'
   | 'chat'
@@ -235,8 +240,13 @@ function addressee(receiver: BotName, label: FormLabel): 'this' | 'other' | 'non
   return 'none'
 }
 
-/** Reference model: the outcome of one copy, applied to the model's state in order. */
-function expectedOutcome(model: Model, receiver: BotName, label: FormLabel) {
+/**
+ * Reference model: the outcome of one copy, applied to the model's state in
+ * order. A reply to the receiving bot replies to message id - 1, never to a
+ * prompt (the prompts' ids come from the adapter), so it is a reply to a
+ * message of this bot that is not a waiting prompt.
+ */
+function expectedOutcome(model: Model, receiver: BotName, label: FormLabel, replyTo: ReplyTarget) {
   const form = FORMS[label]
   // A leading mention of another bot is not an approval command for this bot.
   if (form.kind === 'chat' || (form.leadingMention !== null && form.leadingMention !== receiver)) {
@@ -250,6 +260,9 @@ function expectedOutcome(model: Model, receiver: BotName, label: FormLabel) {
   // one, because a new task of the session retires the earlier ones.
   const entry = model.entries.find(candidate => candidate.bot === receiver)
   if (!entry) return { outcome: 'noPending' as const, requestId: null }
+  // The user answered another message of this bot: nothing is decided and the
+  // entry stays.
+  if (replyTo === receiver) return { outcome: 'notWaitingPrompt' as const, requestId: null }
   const requestId = entry.requestId
   model.decided.push(requestId)
   // Either way the entry goes: a decision removes it, and so does mcp-host's
@@ -478,7 +491,7 @@ class UpdateCommand implements fc.AsyncCommand<Model, Real> {
     for (const bot of this.receivers) {
       const tag = bot === 'A' ? this.tagForA : TAG_FOR_B
       const key = copyKey(tag, messageId)
-      const expected = expectedOutcome(model, bot, this.label)
+      const expected = expectedOutcome(model, bot, this.label, this.replyTo)
       model.copies.push({ key, bot, tag, ...expected })
       if (expected.outcome === 'notice') {
         if (this.replyTo === bot) model.noticesForReplyTo.thisBot += 1
@@ -616,6 +629,7 @@ function violationsAtRest(model: Model, real: Real): string[] {
       notices: replies.filter(content => content === telegramNotice(BOTS[copy.bot].username))
         .length,
       noPending: replies.filter(content => content === NO_PENDING_REPLY).length,
+      notWaitingPrompt: replies.filter(content => content === NOT_WAITING_PROMPT_REPLY).length,
       approved: replies.filter(content => content === APPROVED_REPLY).length,
       refused: replies.filter(
         content => copy.requestId !== null && content === refusedReply(copy.requestId)
@@ -630,6 +644,7 @@ function violationsAtRest(model: Model, real: Real): string[] {
       workflow: copy.outcome === 'workflow' ? 1 : 0,
       notices: copy.outcome === 'notice' ? 1 : 0,
       noPending: copy.outcome === 'noPending' ? 1 : 0,
+      notWaitingPrompt: copy.outcome === 'notWaitingPrompt' ? 1 : 0,
       approved: copy.outcome === 'decide' ? 1 : 0,
       refused: copy.outcome === 'refused' ? 1 : 0,
       // A workflow decision's reply comes from the coordinator; every other
@@ -643,7 +658,7 @@ function violationsAtRest(model: Model, real: Real): string[] {
     }
     if (
       copy.outcome === 'workflow' &&
-      got.notices + got.noPending + got.approved + got.refused > 0
+      got.notices + got.noPending + got.notWaitingPrompt + got.approved + got.refused > 0
     ) {
       violations.push(`workflow copy ${copy.key} got a tool approval reply`)
     }
@@ -712,6 +727,7 @@ describe('Telegram group approval addressing model', () => {
       decidesAcrossChannelsOfBotA: 0,
       primesThroughBothBots: 0,
       noPendingReplies: 0,
+      notWaitingPromptReplies: 0,
       notices: 0,
       dropped: 0,
       chats: 0,
@@ -779,6 +795,9 @@ describe('Telegram group approval addressing model', () => {
               count => count === 2
             ).length
             coverage.noPendingReplies += outcomes.filter(outcome => outcome === 'noPending').length
+            coverage.notWaitingPromptReplies += outcomes.filter(
+              outcome => outcome === 'notWaitingPrompt'
+            ).length
             coverage.notices += outcomes.filter(outcome => outcome === 'notice').length
             coverage.dropped += outcomes.filter(outcome => outcome === 'dropped').length
             coverage.chats += outcomes.filter(outcome => outcome === 'chat').length

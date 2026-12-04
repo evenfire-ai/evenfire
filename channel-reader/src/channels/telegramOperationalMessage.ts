@@ -137,6 +137,30 @@ export function buildTelegramOperationalMessage(params: {
   // Only a forum topic separates conversations in a group. A
   // `message_thread_id` without the topic flag is a reply chain.
   const telegramForumTopicId = params.isTopicMessage && threadId ? threadId : undefined
+  const replyTo = params.rawMessage.reply_to_message as
+    | {
+        message_id?: number | string | null
+        from?: { id?: number; username?: string }
+      }
+    | undefined
+  const replyToMessageId = replyTo?.message_id
+  const telegramReplyToMessageId =
+    replyToMessageId === undefined || replyToMessageId === null
+      ? undefined
+      : String(replyToMessageId)
+  // A message in a forum topic that replies to nothing carries the topic's
+  // root as its reply; that root is not a message the user chose to answer.
+  const repliesToTopicRoot =
+    telegramForumTopicId !== undefined && telegramReplyToMessageId === telegramForumTopicId
+  const replyFrom = replyTo?.from
+  const replyFromOwnBot =
+    replyFrom !== undefined &&
+    (params.botId != null
+      ? replyFrom.id === params.botId
+      : params.botUsernameLower !== '' &&
+        (replyFrom.username ?? '').toLowerCase() === params.botUsernameLower)
+  const telegramReplyToOwnBot =
+    telegramReplyToMessageId !== undefined && replyFromOwnBot && !repliesToTopicRoot
 
   return {
     channelType: 'telegram',
@@ -147,6 +171,8 @@ export function buildTelegramOperationalMessage(params: {
     messageId: String(params.messageId),
     threadId,
     ...(telegramForumTopicId === undefined ? {} : { telegramForumTopicId }),
+    ...(telegramReplyToMessageId === undefined ? {} : { telegramReplyToMessageId }),
+    ...(telegramReplyToOwnBot ? { telegramReplyToOwnBot: true as const } : {}),
     providerIdentity: {
       medium: 'telegram',
       providerUserId: params.senderId,
