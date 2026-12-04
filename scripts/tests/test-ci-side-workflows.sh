@@ -4,7 +4,8 @@
 # `pull_request.paths` list), and in full on every push to dev and main. A required check in a
 # path-filtered workflow reports no check at all when the workflow does not run, and a missing
 # input skips a side job on the pull request that breaks it. The check fails when:
-#   1. ci-public.yml defines a side job again, by id or by name;
+#   1. ci-public.yml defines a side job again, by id or by name, or its Repo hygiene job stops
+#      running this test as a plain step (once, with no if or continue-on-error);
 #   2. a side workflow has another job, a required check name, triggers other than
 #      pull_request/push/workflow_dispatch, a branches filter on pull_request, a path filter on
 #      push, push branches other than [dev, main], a concurrency block other than
@@ -822,6 +823,35 @@ group("rule 1: ci-public.yml holds no side job") do |errors|
   end
 end
 
+# The required Repo hygiene job runs this test as a plain step: once, in that job only, with no
+# key (if, continue-on-error, shell, env, working-directory) that could skip or soften it, in a
+# job with no if or continue-on-error. Without that step no pull request enforces these rules.
+SELF_COMMAND = "bash scripts/tests/test-ci-side-workflows.sh".freeze
+group("rule 1: the Repo hygiene job runs this test") do |errors|
+  doc, problem = load_workflow(CI_PUBLIC)
+  if doc.nil?
+    errors << problem
+    next
+  end
+  jobs = doc["jobs"].is_a?(Hash) ? doc["jobs"] : {}
+  steps_of = ->(job) { job.is_a?(Hash) && job["steps"].is_a?(Array) ? job["steps"].select { |s| s.is_a?(Hash) } : [] }
+  holders = jobs.select { |_, job| steps_of.call(job).any? { |s| s["run"].to_s.include?("test-ci-side-workflows.sh") } }.keys
+  errors << "test-ci-side-workflows.sh runs in the jobs #{holders.inspect}, want only [\"repo-hygiene\"]" unless holders == ["repo-hygiene"]
+  hygiene = jobs["repo-hygiene"]
+  if !hygiene.is_a?(Hash)
+    errors << "ci-public.yml has no repo-hygiene job"
+    next
+  end
+  errors << "job repo-hygiene is named #{hygiene["name"].inspect}, want a name starting with \"Repo hygiene\"" unless hygiene["name"].to_s.start_with?("Repo hygiene")
+  soft = hygiene.keys.map(&:to_s) & %w[if continue-on-error]
+  errors << "job repo-hygiene has #{soft.inspect}, which could skip or soften this test" unless soft.empty?
+  mine = steps_of.call(hygiene).select { |s| s["run"] == SELF_COMMAND }
+  errors << "repo-hygiene runs #{SELF_COMMAND.inspect} in #{mine.size} steps, want 1" unless mine.size == 1
+  mine.each do |s|
+    errors << "the repo-hygiene step that runs this test has the keys #{s.keys.map(&:to_s).sort.inspect}, want [\"name\", \"run\"]" unless s.keys.map(&:to_s).sort == %w[name run]
+  end
+end
+
 # ─── Rules 2 to 4, per side workflow ────────────────────────────────────────────────────────────
 SIDE.each do |rel, job_id, name_prefix|
   file = File.basename(rel)
@@ -1107,6 +1137,20 @@ when "wf-replace-step" # <workflow> <job id> <step name> <YAML step>
   abort("#{rel} job #{id} has no step named #{name}") unless at
   job["steps"][at] = YAML.load(step)
   write_wf(rel, doc)
+when "wf-remove-step", "wf-set-step" # <workflow> <job id> <step name> [<key> <YAML value>]
+  rel, id, name, key, value = args
+  doc, = load_wf(rel)
+  job = (doc["jobs"] || {})[id]
+  abort("#{rel} has no job #{id}") unless job.is_a?(Hash) && job["steps"].is_a?(Array)
+  at = job["steps"].index { |s| s.is_a?(Hash) && s["name"] == name }
+  abort("#{rel} job #{id} has no step named #{name}") unless at
+  if op == "wf-remove-step"
+    job["steps"].delete_at(at)
+  else
+    abort("#{rel}: step #{name} already has #{key}") if job["steps"][at].key?(key)
+    job["steps"][at][key] = YAML.load(value)
+  end
+  write_wf(rel, doc)
 when "insert-after" # <file> <anchor line> <new line>
   rel, anchor, line = args
   path = File.join(ROOT, rel)
@@ -1209,6 +1253,18 @@ expect_rejected 'ci-public.yml defines the side job node-runtime-images'
 begin_case 'a side job name in ci-public.yml'
 apply wf-add-job "$CI_PUBLIC" egress-copy 'Egress proxy TLS (amd64)'
 expect_rejected 'ci-public.yml job egress-copy is named "Egress proxy TLS (amd64)", a side job name'
+
+begin_case 'the Repo hygiene step that runs this test removed'
+apply wf-remove-step "$CI_PUBLIC" repo-hygiene 'Test the side workflows'
+expect_rejected 'repo-hygiene runs "bash scripts/tests/test-ci-side-workflows.sh" in 0 steps, want 1'
+
+begin_case 'the Repo hygiene step that runs this test may fail'
+apply wf-set-step "$CI_PUBLIC" repo-hygiene 'Test the side workflows' continue-on-error 'true'
+expect_rejected 'the repo-hygiene step that runs this test has the keys ["continue-on-error", "name", "run"], want ["name", "run"]'
+
+begin_case 'the Repo hygiene job given an if'
+apply wf-set "$CI_PUBLIC" jobs.repo-hygiene.if 'false'
+expect_rejected 'job repo-hygiene has ["if"], which could skip or soften this test'
 
 # Rule 2: the workflows' shape.
 begin_case 'a required check in a side workflow'
