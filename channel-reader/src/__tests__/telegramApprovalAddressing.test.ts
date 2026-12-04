@@ -61,6 +61,10 @@ type TelegramUpdateMessage = {
   date: number
   text: string
   entities?: TelegramEntity[]
+  /** The forum topic, or the thread of a reply. */
+  message_thread_id?: number | string
+  /** True only for a message sent to a forum topic. */
+  is_topic_message?: true
   reply_to_message?: {
     message_id: number
     from: TelegramUser
@@ -129,7 +133,8 @@ function update(
 
 /**
  * The producer call the Telegram adapter makes for a text message, with the
- * field mapping of channels/telegram.ts (handler for `message:text`).
+ * field mapping of channels/telegram.ts (handler for `message:text`), thread
+ * id and topic flag included.
  */
 function buildThrough(
   bot: TelegramBot,
@@ -146,8 +151,8 @@ function buildThrough(
     hasSenderChat: false,
     messageId: message.message_id,
     date: message.date,
-    // The update carries no is_topic_message: not a forum topic message.
-    isTopicMessage: false,
+    threadId: message.message_thread_id,
+    isTopicMessage: message.is_topic_message === true,
     rawMessage: message as unknown as Record<string, unknown>,
     allowedSenders: null,
     expectedChatType: message.chat.type as TelegramProviderChatType,
