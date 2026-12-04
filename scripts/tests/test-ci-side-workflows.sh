@@ -1643,6 +1643,60 @@ begin_case 'the whole build context copied'
 apply insert-after mcp-host/Dockerfile "$HOST_COPY_ANCHOR" 'COPY . /tmp/all'
 expect_rejected 'the whole repository (COPY source in mcp-host/Dockerfile, context .) is an input, which no pattern can scope'
 
+# Clauses the review fixes added: each case pins one parser branch.
+begin_case 'the test run from another ci-public.yml job too'
+apply wf-add-step "$CI_PUBLIC" desktop-app-gate '{name: Side workflows again, run: bash scripts/tests/test-ci-side-workflows.sh}'
+expect_rejected 'want only ["repo-hygiene"]'
+
+begin_case 'a directory a docker --volume= names'
+apply create scripts/newdir/data.txt $'x\n'
+apply wf-add-step "$NODE_WF" node-runtime-images '{name: New volume, run: "docker run --rm --volume=./scripts/newdir:/x alpine true"}'
+expect_rejected "scripts/newdir (mounted by the run: of step 'New volume') is not covered"
+
+begin_case 'a directory a docker --mount= names'
+apply create scripts/newdir/data.txt $'x\n'
+apply wf-add-step "$NODE_WF" node-runtime-images '{name: New mount, run: "docker run --rm --mount=type=bind,source=./scripts/newdir,target=/x alpine true"}'
+expect_rejected "scripts/newdir (mounted by the run: of step 'New mount') is not covered"
+
+begin_case 'a directory a docker --mount src= names'
+apply create scripts/newdir/data.txt $'x\n'
+apply wf-add-step "$NODE_WF" node-runtime-images '{name: New mount, run: "docker run --rm --mount type=bind,src=./scripts/newdir,target=/x alpine true"}'
+expect_rejected "scripts/newdir (mounted by the run: of step 'New mount') is not covered"
+
+begin_case 'npm -C X ci'
+apply wf-replace-step "$EGRESS_WF" nginx-egress-proxy-tls 'Install host-context-controller dependencies' '{name: Install host-context-controller dependencies, run: npm -C host-context-controller ci}'
+apply json-add-dependency host-context-controller/package.json @clerum/display-field file:../packages/display-field
+expect_rejected 'packages/display-field (file: dependency of host-context-controller) is not covered'
+
+begin_case 'a script run through bash -ec'
+apply create scripts/tests/new-smoke.cjs $'process.exit(0);\n'
+apply wf-add-step "$NODE_WF" node-runtime-images "{name: New smoke, run: \"bash -ec 'node scripts/tests/new-smoke.cjs'\"}"
+expect_rejected "scripts/tests/new-smoke.cjs (named in the run: of step 'New smoke') is not covered"
+
+begin_case 'a script run through bash -euo pipefail -c'
+apply create scripts/tests/new-smoke.cjs $'process.exit(0);\n'
+apply wf-add-step "$NODE_WF" node-runtime-images "{name: New smoke, run: \"bash -euo pipefail -c 'node scripts/tests/new-smoke.cjs'\"}"
+expect_rejected "scripts/tests/new-smoke.cjs (named in the run: of step 'New smoke') is not covered"
+
+begin_case 'a RUN --mount bind mount of the whole context'
+apply insert-after mcp-host/Dockerfile "$HOST_COPY_ANCHOR" 'RUN --mount=type=bind,target=/ctx ls /ctx'
+expect_rejected 'the whole repository (RUN --mount source in mcp-host/Dockerfile, context .) is an input'
+
+begin_case 'a nested file: override'
+apply json-set host-context-controller/package.json overrides '{"some-package": {"@clerum/display-field": "file:../packages/display-field"}}'
+expect_rejected 'packages/display-field (file: dependency of host-context-controller) is not covered'
+
+begin_case 'a docker/build-push-action build context'
+apply create scripts/newdir/data.txt $'x\n'
+# shellcheck disable=SC2016 # literal GitHub expressions, not shell ones.
+apply wf-replace-step "$NODE_WF" node-runtime-images 'Build the final runtime image' '{name: Build the final runtime image, uses: docker/build-push-action@v6, with: {file: "${{ matrix.variant.dockerfile }}", context: "${{ matrix.variant.context }}", build-contexts: "extra=scripts/newdir", load: true, tags: runtime-smoke}}'
+expect_rejected "scripts/newdir (build context extra=scripts/newdir of step 'Build the final runtime image') is not covered"
+
+begin_case 'docker/build-push-action with no context builds from the root'
+# shellcheck disable=SC2016 # a literal GitHub expression, not a shell one.
+apply wf-replace-step "$NODE_WF" node-runtime-images 'Build the final runtime image' '{name: Build the final runtime image, uses: docker/build-push-action@v6, with: {file: "${{ matrix.variant.dockerfile }}", load: true, tags: runtime-smoke}}'
+expect_rejected 'side-node-image-runtime.yml inputs: server.js (COPY source in hooks/reference-guardrail-hook/Dockerfile, context .) is not covered'
+
 if [ "$CASES_FAILED" -ne 0 ]; then
   echo "FAIL - $CASES_FAILED mutation case(s) did not behave" >&2
   exit 1
