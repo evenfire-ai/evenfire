@@ -24,10 +24,11 @@
 #      again, each with a working directory of its own), the host side of each docker
 #      `-v`/`--volume`/`--mount` mount, the files those scripts source, the transitive `file:`
 #      dependencies (and `file:` overrides) of each npm install (`npm ci` and its aliases;
-#      workspaces, and an npm command the check cannot read, fail it), the workflow file itself
-#      and the setup-node version file. Each job's minimum inputs, as the spec lists them, are
-#      pinned in MINIMUM_INPUTS: that covers what a script reads at runtime but the spec names,
-#      such as nginx-egress-proxy/ and the bundled-React advisory table.
+#      workspaces in the installed package, and an npm command the check cannot read, fail it;
+#      npm ignores a dependency's workspaces), the workflow file itself and the setup-node
+#      version file. Each job's minimum inputs, as the spec lists them, are pinned in
+#      MINIMUM_INPUTS: that covers what a script reads at runtime but the spec names, such as
+#      nginx-egress-proxy/ and the bundled-React advisory table.
 # Other files a script reads at runtime are not derived: the unfiltered push run on dev covers
 # them.
 # This runs in the required repo-hygiene job, so a red pin blocks the merge.
@@ -850,6 +851,7 @@ def derive_inputs(rel, doc, job)
     errors << "#{p} (#{i[:reason]}) is a Dockerfile that no recognised build in this job reads (docker build, docker buildx build, docker/build-push-action); its COPY sources cannot be derived"
   end
   # Transitive file: dependencies of each directory a step installs.
+  installed = npm_dirs.map(&:first)
   seen = {}
   queue = npm_dirs.uniq
   until queue.empty?
@@ -867,7 +869,9 @@ def derive_inputs(rel, doc, job)
       errors << "#{manifest} does not parse: #{e.message}"
       next
     end
-    if pkg.key?("workspaces")
+    # npm reads workspaces only from the package it installs, never from a dependency's
+    # package.json, so a file: dependency's workspaces are not inputs.
+    if pkg.key?("workspaces") && installed.include?(dir)
       errors << "#{manifest} declares npm workspaces, which the check cannot derive"
     end
     specs = []
@@ -1750,6 +1754,10 @@ expect_rejected "scripts/newdir (named in working-directory of step 'Run egress 
 begin_case 'a job default shell'
 apply wf-set "$EGRESS_WF" jobs.nginx-egress-proxy-tls.defaults '{run: {shell: "bash {0}"}}'
 expect_rejected 'want only run.working-directory, the one default the check derives'
+
+begin_case 'npm workspaces in a transitive file: dependency'
+apply json-set packages/image-policy/package.json workspaces '["nonexistent/*"]'
+expect_passes
 
 if [ "$CASES_FAILED" -ne 0 ]; then
   echo "FAIL - $CASES_FAILED mutation case(s) did not behave" >&2
