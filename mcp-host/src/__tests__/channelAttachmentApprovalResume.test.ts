@@ -1346,9 +1346,6 @@ describe('Channel attachment approval resume, revocation, races & scoping (S38, 
       executor: task => agent.executeTask(task),
     })
     agent.setSessionProcessor(sessionProcessor)
-    // As initializeAgent does (main.ts), the agent shares main's task result
-    // store, so the reconcile purges the entries the result route serves.
-    agent.setPendingTaskResults(mainRpcTestSeams.pendingTaskResults())
 
     mainRpcTestSeams.setAgent(agent)
     mainRpcTestSeams.setMessageQueue(queue)
