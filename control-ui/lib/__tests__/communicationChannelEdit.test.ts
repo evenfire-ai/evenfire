@@ -4,6 +4,7 @@ import {
   communicationChannelInitialTab,
   createCommunicationChannelDraft,
   hasSlackProviderConfig,
+  hasSlackSpecConfig,
 } from '../communicationChannelEdit'
 import type { CommunicationChannelItem } from '../communicationChannels'
 
@@ -185,6 +186,59 @@ describe('communication channel edit helpers', () => {
     expect(buildCommunicationChannelSpec(draft).slackSettings?.botHandle).toBe('Evenfire')
   })
 
+  it('keeps the Slack settings of a label-seeded channel whose spec carries them (R3-M2)', () => {
+    // control-api counts a channel with any Slack setting as Slack. Dropping the
+    // settings on save removed its Slack provider and lost every flag toggled
+    // on it. The Request URL gate still ignores the annotation.
+    const draft = createCommunicationChannelDraft(
+      channel({
+        metadata: {
+          name: 'slack-legacy',
+          namespace: 'channels',
+          annotations: { 'clerum.io/slack-bot-label': 'Evenfire' },
+        },
+        spec: {
+          hostRef: 'chatllm',
+          slackSettings: { replyOnlyWhenMentioned: true, replyInThreads: true },
+        },
+      })
+    )
+
+    expect(draft.slackBotHandleFromAnnotation).toBe(true)
+    expect(draft.slackSettingsPersisted).toBe(true)
+    expect(hasSlackSpecConfig(draft)).toBe(true)
+    expect(hasSlackProviderConfig(draft)).toBe(false)
+    const spec = buildCommunicationChannelSpec(draft)
+    expect(spec.slack).toEqual([])
+    expect(spec.slackSettings).toEqual({
+      botHandle: 'Evenfire',
+      replyOnlyWhenMentioned: true,
+      replyInThreads: true,
+    })
+  })
+
+  it('treats an empty slackSettings object as no Slack settings, as control-api does', () => {
+    const draft = createCommunicationChannelDraft(
+      channel({
+        metadata: {
+          name: 'slack-empty-settings',
+          namespace: 'channels',
+          annotations: { 'clerum.io/slack-bot-label': 'Evenfire' },
+        },
+        spec: { hostRef: 'chatllm', slackSettings: {} },
+      })
+    )
+
+    // Witness: the label reached the draft.
+    expect(draft.slackBotHandle).toBe('Evenfire')
+    expect(draft.slackSettingsPersisted).toBe(false)
+    expect(hasSlackSpecConfig(draft)).toBe(false)
+    expect(buildCommunicationChannelSpec(draft)).toEqual({
+      hostRef: 'chatllm',
+      access: { users: [], teams: [] },
+    })
+  })
+
   it('omits inactive provider settings from the saved spec', () => {
     const spec = buildCommunicationChannelSpec({
       accessTeamIds: [],
@@ -195,6 +249,7 @@ describe('communication channel edit helpers', () => {
       slackBotHandle: 'Eventfire Test App',
       slackReplyOnlyWhenMentioned: false,
       slackReplyInThreads: false,
+      slackSettingsPersisted: false,
       slackWorkspaceId: '',
       teams: [],
       teamsAppName: '',
@@ -231,6 +286,7 @@ describe('communication channel edit helpers', () => {
       slackBotHandle: '',
       slackReplyOnlyWhenMentioned: true,
       slackReplyInThreads: true,
+      slackSettingsPersisted: false,
       slackWorkspaceId: '',
       teams: [],
       teamsAppName: '',

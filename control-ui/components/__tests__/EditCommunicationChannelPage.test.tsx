@@ -1510,3 +1510,133 @@ describe('EditCommunicationChannelPage Slack reply-to-all warning', () => {
     expect(screen.queryByText(REPLY_TO_ALL_WARNING)).not.toBeInTheDocument()
   })
 })
+
+describe('EditCommunicationChannelPage label-seeded Slack channels (R3-M2)', () => {
+  /** Written out, not imported: this copy is what the operator sees. */
+  const LAST_PROVIDER_ERROR = 'Keep at least one channel provider configured before saving.'
+
+  it('saves a Slack flag toggled on a label-seeded channel whose spec carries Slack settings', async () => {
+    // control-api counts this channel as Slack. The save used to drop its
+    // slackSettings, so a toggled flag built the same spec and nothing was saved.
+    vi.stubEnv('NEXT_PUBLIC_WORKFLOW_APPROVAL_READER_BASE_URL', 'https://webhook.example.com')
+    mockChannel(
+      'slack-legacy',
+      { slackSettings: { replyOnlyWhenMentioned: true, replyInThreads: true } },
+      STALE_SLACK_LABEL
+    )
+    await renderLoadedPage()
+    selectProvider('Slack')
+
+    // The Request URL and the manifest still ignore the annotation (V-01).
+    expect(screen.getByLabelText(/Slack App Name/)).toHaveValue('Evenfire')
+    expect(screen.getByText('Available once this channel has a Slack App Name')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Copy' })).toBeDisabled()
+    expect(screen.queryByText(/^https:\/\/webhook\.example\.com\/webhooks\/slack\//)).toBeNull()
+    expect(screen.queryByText('Slack App Manifest')).not.toBeInTheDocument()
+
+    fireEvent.click(screen.getByRole('button', { name: 'Slack reply location' }))
+    fireEvent.click(screen.getByRole('option', { name: 'In the conversation' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Save changes' }))
+
+    await waitFor(() => expect(api.apiSend).toHaveBeenCalled())
+    const [method, path, body] = vi.mocked(api.apiSend).mock.calls[0] as [
+      string,
+      string,
+      { spec: ChannelSpec },
+    ]
+    expect(method).toBe('PUT')
+    expect(path).toBe('/api/v1/admin/communication-channels/slack-legacy')
+    expect(body.spec.slackSettings).toEqual({
+      botHandle: 'Evenfire',
+      replyOnlyWhenMentioned: true,
+      replyInThreads: false,
+    })
+  })
+
+  it('refuses to delete the last Slack conversation of a label-seeded channel', async () => {
+    // The guard used to count the leftover label as a provider while the save
+    // dropped it, so the delete PUT a spec with no provider at all.
+    mockChannel(
+      'slack-label-groups',
+      { slack: [{ channelId: 'C1', workspaceId: 'T1', userIds: ['U1'], title: 'General' }] },
+      STALE_SLACK_LABEL
+    )
+    await renderLoadedPage()
+    const user = userEvent.setup()
+
+    await user.click(screen.getByRole('button', { name: 'Actions for General' }))
+    await user.click(screen.getByRole('menuitem', { name: 'Delete' }))
+    await user.click(await screen.findByRole('button', { name: 'Delete conversation' }))
+
+    // Witness: only draftValidationError produces this copy.
+    expect(await screen.findByText(LAST_PROVIDER_ERROR)).toBeVisible()
+    expect(api.apiSend).not.toHaveBeenCalled()
+  })
+
+  it('refuses to save a Telegram channel with a stale Slack label once its bot handle is cleared', async () => {
+    mockChannel(LABELLED_TELEGRAM_CHANNEL, LABELLED_TELEGRAM_SPEC, STALE_SLACK_LABEL)
+    await renderLoadedPage()
+
+    fireEvent.change(screen.getByLabelText(/Telegram bot handle/), { target: { value: '' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Save changes' }))
+
+    // Witness: only draftValidationError produces this copy.
+    expect(await screen.findByText(LAST_PROVIDER_ERROR)).toBeVisible()
+    expect(api.apiSend).not.toHaveBeenCalled()
+  })
+})
+
+describe('EditCommunicationChannelPage stored credentials of an unconfigured provider (CX-3)', () => {
+  const CHANNEL = 'slack-label-stored-keys'
+
+  /** Answers the channel read with the stale Slack label, and the key-list read
+   *  with a Secret that holds a Slack bot token. */
+  function mockLabelledChannelWithStoredKeys() {
+    navigation.params = { name: CHANNEL }
+    vi.mocked(api.apiGet).mockImplementation(async path => {
+      if (path === '/api/v1/admin/hosts') {
+        return { items: [{ metadata: { name: 'agent-a' } }] }
+      }
+      if (path === `/api/v1/admin/communication-channels/${CHANNEL}/credentials`) {
+        return { name: CHANNEL, keys: ['slack-bot-token'] }
+      }
+      if (path === `/api/v1/admin/communication-channels/${CHANNEL}`) {
+        return {
+          item: {
+            metadata: { name: CHANNEL, namespace: 'channels', annotations: STALE_SLACK_LABEL },
+            spec: {
+              access: { users: [], teams: [] },
+              hostRef: 'agent-a',
+              credentialsSecretRef: { name: `cc-${CHANNEL}-credentials` },
+            },
+          },
+        }
+      }
+      return { items: [] }
+    })
+  }
+
+  it('clears a stored Slack key on a label-seeded channel with no Slack settings', async () => {
+    // The page does not count this channel as Slack (R2-L4), but its Secret
+    // holds a Slack token and the credentials API accepts the delete. Refusing
+    // it at Save left the operator no way to remove the token from the page.
+    mockLabelledChannelWithStoredKeys()
+    await renderLoadedPage()
+    selectProvider('Slack')
+
+    const clear = screen.getByRole('button', { name: 'Clear Slack Bot User OAuth Token' })
+    await waitFor(() => expect(clear).toBeEnabled())
+    fireEvent.click(clear)
+    fireEvent.click(screen.getByRole('button', { name: 'Save changes' }))
+
+    await waitFor(() =>
+      expect(api.apiSend).toHaveBeenCalledWith(
+        'DELETE',
+        `/api/v1/admin/communication-channels/${CHANNEL}/credentials/slack-bot-token`
+      )
+    )
+    // The channel spec did not change, so the only write is the delete.
+    expect(api.apiSend).toHaveBeenCalledTimes(1)
+    expect(screen.queryByText(/credential changes are no longer valid/i)).not.toBeInTheDocument()
+  })
+})

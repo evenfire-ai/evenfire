@@ -33,11 +33,9 @@ import {
   buildCommunicationChannelSpec,
   communicationChannelInitialTab,
   createCommunicationChannelDraft,
-  hasSlackConfig,
   hasSlackProviderConfig,
-  hasTeamsConfig,
+  hasSlackSpecConfig,
   hasTeamsConfigForRequestUrl,
-  hasTelegramConfig,
 } from '@lib/communicationChannelEdit'
 import { type CommunicationChannelProvider } from '@lib/communicationChannelProviders'
 import {
@@ -251,6 +249,8 @@ export default function EditCommunicationChannelPage() {
   // non-Slack channel is kept: no Slack config in the draft, no URL. A bot
   // handle the draft only inherited from the clerum.io/slack-bot-label
   // annotation is not Slack config, which is why this is not hasSlackConfig.
+  // It is not hasSlackSpecConfig either: that one counts the annotation when the
+  // spec carries Slack settings, so the save keeps them; this gate does not.
   const slackRequestUrl =
     draft && hasSlackProviderConfig(draft)
       ? slackWebhookUrlForChannelName(
@@ -282,8 +282,13 @@ export default function EditCommunicationChannelPage() {
     // Legacy email-only/providerless records remain editable through their URL.
     // Once a record has a supported provider, an edit must not remove its last
     // one: that would make it unreachable through all three provider tabs.
-    const hasProvider = (value: DraftState) =>
-      hasTelegramConfig(value) || hasSlackConfig(value) || hasTeamsConfig(value)
+    // "Has a provider" is read from the spec a save would write, so the guard
+    // and the PUT body cannot disagree: a provider the save would drop does not
+    // count, so a stale Slack label on a spec without Slack settings is not one.
+    const hasProvider = (value: DraftState) => {
+      const providerSpec = buildCommunicationChannelSpec(value)
+      return Boolean(providerSpec.telegram || providerSpec.slack || providerSpec.teams)
+    }
     return savedDraft && hasProvider(savedDraft) && !hasProvider(nextDraft)
       ? 'Keep at least one channel provider configured before saving.'
       : null
@@ -326,7 +331,11 @@ export default function EditCommunicationChannelPage() {
     event.preventDefault()
     if (!draft || saving) return
     const spec = buildCommunicationChannelSpec(draft)
-    const plan = buildCredentialOperationPlan(credentialEditStates, validCredentialChannelTypes)
+    const plan = buildCredentialOperationPlan(
+      credentialEditStates,
+      validCredentialChannelTypes,
+      storedCredentialKeys ?? null
+    )
     const validationError = draftValidationError(draft)
     if (validationError || plan.invalidLabels.length) {
       setSaveError(
@@ -368,7 +377,13 @@ export default function EditCommunicationChannelPage() {
         ...(authoritativeSpec.teams || authoritativeSpec.teamsSettings ? (['teams'] as const) : []),
         ...(authoritativeSpec.email ? (['email'] as const) : []),
       ]
-      const validatedPlan = buildCredentialOperationPlan(credentialEditStates, authoritativeTypes)
+      // The stored key list predates this save: it is re-read only after the
+      // credential writes below.
+      const validatedPlan = buildCredentialOperationPlan(
+        credentialEditStates,
+        authoritativeTypes,
+        storedCredentialKeys ?? null
+      )
       if (validatedPlan.invalidLabels.length) {
         setItem(authoritativeItem)
         setDraft(authoritativeDraft)
@@ -508,7 +523,7 @@ export default function EditCommunicationChannelPage() {
             <form className="cu-channel-create-panel" onSubmit={handleSave}>
               {/* Outside the per-step blocks, so it shows on load whatever the
                   step and the provider tab. */}
-              {hasSlackProviderConfig(draft) && draft.slackReplyOnlyWhenMentioned !== true ? (
+              {hasSlackSpecConfig(draft) && draft.slackReplyOnlyWhenMentioned !== true ? (
                 <SlackReplyToAllWarning />
               ) : null}
               <CreateStepFlow

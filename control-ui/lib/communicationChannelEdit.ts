@@ -23,6 +23,14 @@ export type CommunicationChannelDraftState = {
    * history, and anything the operator types clears the flag.
    */
   slackBotHandleFromAnnotation?: boolean
+  /**
+   * True when the loaded spec already carried Slack settings: `slackSettings`
+   * is an object holding `workspaceId`, `botHandle`, `replyOnlyWhenMentioned`
+   * or `replyInThreads`. control-api counts such a channel as a Slack channel
+   * (`hasSlackProviderEnabled`), so the annotation-seeded handle is its Slack
+   * App Name, not a leftover label. Required, so a hand-built draft has to say.
+   */
+  slackSettingsPersisted: boolean
   slackReplyOnlyWhenMentioned: boolean
   slackReplyInThreads: boolean
   slackWorkspaceId: string
@@ -79,21 +87,20 @@ export function hasSlackConfig(
 }
 
 /**
- * Gate for what only a real Slack provider has: the Request URL, the app
- * manifest, the edit page's reply-to-all warning, and the Slack settings a save
- * writes.
+ * Gate for the Slack Request URL and the app manifest, and for nothing else.
  *
  * `hasSlackConfig` counts a `slackBotHandle` seeded from the
  * `clerum.io/slack-bot-label` annotation, which is how a Telegram-only channel
  * carrying a stale label rendered a copyable Request URL and a full manifest for
- * a Slack app that does not exist, warned that it replied to all messages, and
- * was saved with Slack settings that made control-api count it as a Slack
- * channel. An annotation is a leftover label, not a declaration that this
- * channel has a Slack provider.
+ * a Slack app that does not exist. An annotation is a leftover label, not a
+ * declaration that this channel has a Slack provider, so this gate ignores it
+ * even when the spec carries Slack settings: the URL and the manifest wait for
+ * Slack conversations, a workspace id, or a handle from the spec or typed into
+ * the open draft.
  *
- * The annotation still fills the visible App Name field and still decides which
- * tab the edit page opens on. Only those four wait for a real Slack provider,
- * whether persisted or typed into the open draft.
+ * The reply-to-all warning and the Slack settings a save writes read
+ * `hasSlackSpecConfig` instead. The annotation still fills the visible App Name
+ * field and still decides which tab the edit page opens on.
  */
 export function hasSlackProviderConfig(
   draft: Pick<
@@ -110,6 +117,50 @@ export function hasSlackProviderConfig(
     ...draft,
     slackBotHandle: draft.slackBotHandleFromAnnotation ? '' : draft.slackBotHandle,
   })
+}
+
+/**
+ * Gate for the Slack provider the saved spec carries: the `slack` and
+ * `slackSettings` a save writes, and the edit page's reply-to-all warning. The
+ * page's last-provider guard and its valid credential types derive from the
+ * spec this gate shapes.
+ *
+ * It differs from `hasSlackProviderConfig` in one case: a handle seeded from the
+ * `clerum.io/slack-bot-label` annotation counts when the loaded spec already
+ * carried Slack settings (`slackSettingsPersisted`). control-api counts such a
+ * channel as Slack, so dropping its settings on save would silently remove its
+ * Slack provider, and a flag toggled on it would never be saved. Without
+ * persisted settings the annotation is still a leftover label: a Telegram-only
+ * channel carrying it is saved without Slack settings and does not warn.
+ */
+export function hasSlackSpecConfig(
+  draft: Pick<
+    CommunicationChannelDraftState,
+    | 'slack'
+    | 'slackBotHandle'
+    | 'slackBotHandleFromAnnotation'
+    | 'slackSettingsPersisted'
+    | 'slackReplyInThreads'
+    | 'slackReplyOnlyWhenMentioned'
+    | 'slackWorkspaceId'
+  >
+): boolean {
+  return hasSlackConfig({
+    ...draft,
+    slackBotHandle:
+      draft.slackBotHandleFromAnnotation && !draft.slackSettingsPersisted
+        ? ''
+        : draft.slackBotHandle,
+  })
+}
+
+/** The same test as control-api `hasSlackProviderEnabled` applies to settings. */
+function specCarriesSlackSettings(settings: unknown): boolean {
+  if (!settings || typeof settings !== 'object' || Array.isArray(settings)) return false
+  const record = settings as Record<string, unknown>
+  return ['workspaceId', 'botHandle', 'replyOnlyWhenMentioned', 'replyInThreads'].some(
+    key => record[key] !== undefined
+  )
 }
 
 export function hasTeamsConfig(
@@ -176,6 +227,7 @@ export function createCommunicationChannelDraft(
     slack: spec.slack || [],
     slackBotHandle: slackBotHandleFromSpec || slackBotHandleFromLabel,
     slackBotHandleFromAnnotation: !slackBotHandleFromSpec && Boolean(slackBotHandleFromLabel),
+    slackSettingsPersisted: specCarriesSlackSettings(spec.slackSettings),
     slackReplyOnlyWhenMentioned: spec.slackSettings?.replyOnlyWhenMentioned === true,
     slackReplyInThreads: spec.slackSettings?.replyInThreads === true,
     slackWorkspaceId: spec.slackSettings?.workspaceId || '',
@@ -237,7 +289,7 @@ export const COMMUNICATION_CHANNEL_SPEC_FIELD_HANDLING = {
 
 export function buildCommunicationChannelSpec(draft: CommunicationChannelDraftState) {
   const telegramEnabled = hasTelegramConfig(draft)
-  const slackEnabled = hasSlackProviderConfig(draft)
+  const slackEnabled = hasSlackSpecConfig(draft)
   const teamsEnabled = hasTeamsConfig(draft)
   return {
     hostRef: draft.hostRef.trim(),
