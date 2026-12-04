@@ -214,7 +214,7 @@ describe('telegram runs whose status edits fail', () => {
       editsFail(run)
       run.ctx.host.answer = (): HostAnswer => ({
         success: false,
-        status: 'failed',
+        status: 'completed',
         error: { message: TOOL_ERROR },
       })
 
@@ -318,7 +318,7 @@ describe('telegram runs whose status edits fail', () => {
       const run = await disconnectedRun()
       run.ctx.host.answer = (): HostAnswer => ({
         success: false,
-        status: 'failed',
+        status: 'completed',
         error: { message: TOOL_ERROR },
       })
 

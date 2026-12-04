@@ -488,7 +488,8 @@ function hostAnswer(r: Real): HostAnswer | Error {
       // `mcp-host/src/main.ts:336-339`, `mcp-host/src/resultStore.ts:62-68`).
       if (Date.now() - stored.storedAt >= ENTRY_TTL) return pendingAnswer()
       if (stored.kind === 'error') {
-        return { success: false, status: 'failed', error: { message: HOST_ERROR } }
+        // The Host's wire answer for a failed task (`mcp-host/src/main.ts:2486-2493`).
+        return { success: false, status: 'completed', error: { message: HOST_ERROR } }
       }
       return stored.attachment
         ? ({ ...completedAnswer(ANSWER), attachments: [ATTACHMENT] } as HostAnswer)

@@ -129,9 +129,12 @@ function telegramError(): Error {
   return Object.assign(new Error('Too Many Requests: retry after 5'), { error_code: 429 })
 }
 
-/** The Host's stored result of a failed task. */
+/**
+ * The Host's answer to a result read for a failed task: `completed`, with
+ * `success: false` and `error` (`mcp-host/src/main.ts:2486-2493`).
+ */
 function hostErrorResult(message: string): HostAnswer {
-  return { success: false, status: 'failed', error: { message } }
+  return { success: false, status: 'completed', error: { message } }
 }
 
 /** A `failed` terminal event with an error, as the Host's reporter emits it. */
