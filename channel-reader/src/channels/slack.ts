@@ -796,30 +796,20 @@ export class SlackAdapter implements ChannelAdapter {
     messageTs: string | undefined,
     fn: () => Promise<T>
   ): Promise<T> {
-    let attempt = 0
-    for (;;) {
-      try {
-        return await fn()
-      } catch (err) {
-        const code = slackErrorCode(err)
-        const delayMs = rateLimitDelayMs(err)
-        if ((code === 'ratelimited' || delayMs !== null) && attempt < 3) {
-          attempt += 1
-          await new Promise(resolve => setTimeout(resolve, delayMs ?? slackRetryAfterMs(err)))
-          continue
-        }
-        console.error(
-          JSON.stringify({
-            level: 'error',
-            msg: 'slack_api_error',
-            taskId: runId ?? null,
-            op,
-            messageTs: messageTs ?? null,
-            code,
-          })
-        )
-        throw err
-      }
+    try {
+      return await fn()
+    } catch (err) {
+      console.error(
+        JSON.stringify({
+          level: 'error',
+          msg: 'slack_api_error',
+          taskId: runId ?? null,
+          op,
+          messageTs: messageTs ?? null,
+          code: slackErrorCode(err),
+        })
+      )
+      throw err
     }
   }
 
@@ -839,31 +829,4 @@ export class SlackAdapter implements ChannelAdapter {
       )
     }
   }
-}
-
-function rateLimitDelayMs(err: unknown): number | null {
-  const candidates = [err]
-  if (err && typeof err === 'object' && 'originalError' in err) {
-    candidates.push((err as { originalError?: unknown }).originalError)
-  }
-  for (const candidate of candidates) {
-    if (!candidate || typeof candidate !== 'object') continue
-    const retryAfter = (candidate as { retryAfter?: unknown }).retryAfter
-    if (typeof retryAfter === 'number' && Number.isFinite(retryAfter)) {
-      return Math.min(5_000, Math.max(0, retryAfter * 1_000))
-    }
-    if (slackErrorCode(candidate) === 'ratelimited') return slackRetryAfterMs(candidate)
-  }
-  return null
-}
-
-function slackRetryAfterMs(err: unknown): number {
-  if (
-    err &&
-    typeof err === 'object' &&
-    typeof (err as { retryAfter?: unknown }).retryAfter === 'number'
-  ) {
-    return Math.min(5_000, Math.max(0, (err as { retryAfter: number }).retryAfter) * 1_000)
-  }
-  return 1_000
 }
