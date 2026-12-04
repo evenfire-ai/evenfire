@@ -228,7 +228,11 @@ export interface SendMessageOptions {
   telegramInlineKeyboard?: TelegramInlineKeyboardButton[][]
   slackBlocks?: SlackBlock[]
   /**
-   * Task id of a run. With it a send or edit that fails throws; it is also
+   * Task id of a run. With it the Slack and Telegram adapters throw where they
+   * would otherwise return quietly: a disconnected client, an unresolved Slack
+   * channel, or a Slack post that returns no message timestamp. A failed
+   * document upload is still logged and not thrown; a failed Telegram image
+   * send throws, as on `dev`, and Teams and email do not read it. It is also
    * stamped on Slack API error logs.
    */
   runId?: string

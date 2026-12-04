@@ -2115,7 +2115,7 @@ export class ChannelReader {
         return operation
       }
 
-      // Every send of the run carries its runId, so a send that fails throws.
+      // Every send of the run carries its runId: Slack and Telegram throw when they cannot send the text.
       const sendForRun = (
         content: string,
         attachments?: Attachment[]
@@ -2129,7 +2129,7 @@ export class ChannelReader {
         )
 
       // A terminal text goes to the status message, or as a new message when
-      // that edit fails. A failed send rejects: the text reached no write.
+      // that edit fails. A failed send rejects; Telegram may already have sent some chunks.
       const writeTerminalText = async (text: string): Promise<void> => {
         try {
           await editStatus(text, 'final')
