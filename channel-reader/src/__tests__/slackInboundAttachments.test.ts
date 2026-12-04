@@ -1399,8 +1399,16 @@ describe('R2-L1 · Slack files.info runs on a bounded client', () => {
     await adapter.connect({ slackBotToken: SLACK_TOKEN })
 
     expect(vi.mocked(WebClient).mock.calls).toEqual([
-      [SLACK_TOKEN],
-      [SLACK_TOKEN, { timeout: 15000, retryConfig: { retries: 0 }, rejectRateLimitedCalls: true }],
+      [SLACK_TOKEN, { attachOriginalToWebAPIRequestError: false }],
+      [
+        SLACK_TOKEN,
+        {
+          attachOriginalToWebAPIRequestError: false,
+          timeout: 15000,
+          retryConfig: { retries: 0 },
+          rejectRateLimitedCalls: true,
+        },
+      ],
     ])
     expect(slackState.instances).toHaveLength(2)
     const [shared, fileInfo] = slackState.instances as [
@@ -1450,8 +1458,8 @@ describe('RD7 · a failed Slack files.info lookup logs its reason', () => {
     const client = slackState.instances[1]!
     const fetchMock = vi.fn()
     vi.stubGlobal('fetch', fetchMock)
-    // The raw error carries the token, the file URL, the file id and the filename,
-    // so logging the error object or its message would fail the leak checks below.
+    // The raw error carries fixture values that the checks below must not find in the
+    // log, so logging the error object or its message would fail them.
     client.files.info.mockRejectedValueOnce(
       Object.assign(
         new Error(`An API error occurred: file_not_found (${SLACK_TOKEN} ${RD7_FILE_URL})`),

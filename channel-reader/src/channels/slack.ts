@@ -33,12 +33,20 @@ const SLACK_DOWNLOAD_TIMEOUT_MS = 30_000
 const SLACK_MAX_REDIRECTS = 3
 const SLACK_FILE_INFO_TIMEOUT_MS = 15_000
 /**
+ * Options every Slack client of this adapter is built with. A request error
+ * (`slack_webapi_request_error`) then carries no `original`, the HTTP client's
+ * error object with the full request config.
+ */
+export const SLACK_WEB_CLIENT_OPTIONS = { attachOriginalToWebAPIRequestError: false } as const
+/**
  * Options of the client that runs `files.info` during an attachment download.
- * The shared client keeps the SDK defaults (no timeout, ten retries, waits out
- * HTTP 429), which can hold a transfer slot for minutes; this one gives up
- * after 15 s, never retries and rejects a rate-limited call at once (R2-L1).
+ * The shared client keeps the SDK's timeout, retry and rate-limit defaults (no
+ * timeout, ten retries, waits out HTTP 429), which can hold a transfer slot for
+ * minutes; this one gives up after 15 s, never retries and rejects a
+ * rate-limited call at once (R2-L1).
  */
 export const SLACK_FILE_INFO_CLIENT_OPTIONS = {
+  ...SLACK_WEB_CLIENT_OPTIONS,
   timeout: SLACK_FILE_INFO_TIMEOUT_MS,
   retryConfig: { retries: 0 },
   rejectRateLimitedCalls: true,
@@ -69,9 +77,8 @@ function isSlackMissingScopeError(err: unknown): boolean {
   return false
 }
 
-// Only the Slack error code and the SDK error code: never the raw error. A request
-// error carries the HTTP client's original error (`original`), whose request config
-// holds the `Authorization: Bearer` header and the request parameters (the file id).
+// Only the Slack error code and the SDK error code, never the raw error object: a
+// file id or filename carried in an error's data is not written either.
 function describeSlackLookupError(err: unknown): string {
   if (!err || typeof err !== 'object') return 'slack error: none, code: none'
   const record = err as { code?: unknown; data?: { error?: unknown } | null }
@@ -280,7 +287,7 @@ export class SlackAdapter implements ChannelAdapter {
     }
 
     this.defaultProviderTarget = credentials?.providerTarget ?? null
-    this.client = new WebClient(token)
+    this.client = new WebClient(token, SLACK_WEB_CLIENT_OPTIONS)
     this.fileInfoClient = new WebClient(token, SLACK_FILE_INFO_CLIENT_OPTIONS)
     this.botToken = token
 
