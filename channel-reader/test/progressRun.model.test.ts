@@ -842,7 +842,7 @@ async function setup(s: fc.Scheduler, channel: ChannelType, m: Model): Promise<R
       r.lastDecision = command
       // Y1 (`:682`): the acknowledgement edit is refused when the decision's
       // answer is handled under the latch or after the run was delivered.
-      if (r.latch || r.answerShown || r.ended || r.readerDelivered) {
+      if (r.latch || r.answerShown || r.ended) {
         r.ackRefused += 1
         witness.refusedAcknowledgements += 1
         if (r.write?.source === 'read' && !modelDelivered(r)) r.write.ackRefused = true
