@@ -172,7 +172,7 @@ SELECT t.id, t.provider, t.model
 ```
 
 Logout revokes only the token it receives. A V1 token issued before a team
-switch stays valid until its own expiry (at most 7 days, 604800 s), as on `dev`. A new
+switch stays valid until its own expiry (30 days by default, 2592000 s). A new
 Desktop build against the old External REST removes a rejected stored token as
 before this release.
 
@@ -490,8 +490,8 @@ also blocks acceptance even when the 0158 receipt exists.
   still recorded and budgeted by user, recipe, Host and LLM secret.
 - A Google user who has only a pending invitation gets a session without a team
   until they accept the invitation.
-- Users who set or changed their password in the 7 days before the migration
-  must sign in again (see the `0138` bullet above).
+- Users with a session affected by a password event before the migration must
+  sign in again (see the `0138` bullet above).
 
 ## Variables this release does not read
 
