@@ -7,6 +7,14 @@ function slackError(code: string): Error {
   return Object.assign(error, { data: { error: code } })
 }
 
+/** The shape @slack/web-api throws for a platform error, rethrown by callSlack. */
+function slackPlatformError(code: string): Error {
+  return Object.assign(new Error(`An API error occurred: ${code}`), {
+    code: 'slack_webapi_platform_error',
+    data: { ok: false, error: code },
+  })
+}
+
 describe('deliverSlackAnswer', () => {
   it('edits the acknowledgement to an error when post and update both fail, and reports that failure', async () => {
     const edits: string[] = []
@@ -309,5 +317,37 @@ describe('deliverSlackAnswer', () => {
     const uploaded = uploadSnippet.mock.calls[0]?.[1] ?? ''
     expect(Buffer.from(uploaded, 'utf8').equals(Buffer.from(fence, 'utf8'))).toBe(true)
     expect(edits[0]).toContain('x &lt; y')
+  })
+
+  it('escapes the failure reason in the error text it edits', async () => {
+    const answer = 'A short answer that fits in one piece.'
+    const escaped =
+      "⚠️ Sorry, I couldn't finish this request (Slack upstream said &lt;!here&gt; &amp; more). Try again or ask for a shorter answer."
+    const edits: string[] = []
+    const posts: string[] = []
+    let editCalls = 0
+    const result = await deliverSlackAnswer(
+      {
+        taskId: 'task-escaped-error',
+        edit: async value => {
+          editCalls += 1
+          edits.push(value)
+          if (editCalls === 1) throw new Error('upstream said <!here> & more')
+        },
+        post: async value => {
+          posts.push(value)
+          throw slackPlatformError('internal_error')
+        },
+        uploadSnippet: vi.fn(),
+        onApiError: () => undefined,
+      },
+      answer
+    )
+
+    expect(edits).toEqual([answer, escaped])
+    // Witness: the acknowledgement was posted and that post failed.
+    expect(posts).toEqual([answer])
+    expect([...edits, ...posts].some(value => value.includes('<!here>'))).toBe(false)
+    expect(result).toBe('error')
   })
 })

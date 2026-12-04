@@ -35,9 +35,14 @@ export interface SlackReplyPlan {
   followUps: SlackFollowUp[]
 }
 
+/**
+ * The run error text. `reason` is cut to 180 characters, then escaped for
+ * Slack. Slack callers pass any reason; the timeout text (`'timed out'`) also
+ * goes to Teams and Telegram and has no escapable character.
+ */
 export function channelRunErrorText(reason: string): string {
   const clean = reason.replace(/\s+/g, ' ').trim().slice(0, 180) || 'unknown error'
-  return `⚠️ Sorry, I couldn't finish this request (${clean}). Try again or ask for a shorter answer.`
+  return `⚠️ Sorry, I couldn't finish this request (${escapeSlackText(clean)}). Try again or ask for a shorter answer.`
 }
 
 /**

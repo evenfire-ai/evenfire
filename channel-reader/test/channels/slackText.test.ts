@@ -5,6 +5,7 @@ import {
   SLACK_CHAT_UPDATE_TEXT_LIMIT,
   SLACK_SECTION_TEXT_LIMIT,
   type SlackReplyPlan,
+  channelRunErrorText,
   planSlackReply,
   splitSlackText,
 } from '../../src/channels/slackText'
@@ -439,5 +440,29 @@ describe('planSlackReply escaping', () => {
       { kind: 'snippet', filename: 'reply-part-3.txt', text: `${fence}\n` },
       { kind: 'message', text: '\nx &lt;y&gt; &amp; z' },
     ])
+  })
+})
+
+describe('channelRunErrorText', () => {
+  it('escapes the reason for Slack', () => {
+    expect(channelRunErrorText('<!channel> a & b <@U123>')).toBe(
+      "⚠️ Sorry, I couldn't finish this request (&lt;!channel&gt; a &amp; b &lt;@U123&gt;). Try again or ask for a shorter answer."
+    )
+  })
+
+  it('cuts the raw reason to 180 characters before it escapes it', () => {
+    const text = channelRunErrorText('&'.repeat(400))
+    expect(text).toMatch(/^[^&]*(&amp;){180}[^&]*$/)
+    expect(text.length).toBeLessThanOrEqual(SLACK_CHAT_UPDATE_TEXT_LIMIT)
+  })
+
+  it('collapses whitespace runs in the reason', () => {
+    expect(channelRunErrorText('the tool   failed  twice')).toBe(
+      "⚠️ Sorry, I couldn't finish this request (the tool failed twice). Try again or ask for a shorter answer."
+    )
+  })
+
+  it('names an unknown error when the reason is blank', () => {
+    expect(channelRunErrorText('   ')).toContain('(unknown error)')
   })
 })

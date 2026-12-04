@@ -397,6 +397,53 @@ describe('run lifecycle logs', () => {
     }
   )
 
+  describe('the Slack run error text carries the reason escaped', () => {
+    const HOST_ERROR = 'provider said <!channel> & <@U1>'
+
+    it('a Host error result is shown escaped on Slack', async () => {
+      const run = await startRun(ChannelReader)
+      run.host.answer = () => hostErrorResult(HOST_ERROR)
+
+      await vi.advanceTimersByTimeAsync(POLL)
+
+      expect(run.host.reads).toBe(1)
+      expect(run.fake.lastApplied()?.content).toBe(
+        "⚠️ Sorry, I couldn't finish this request (provider said &lt;!channel&gt; &amp; &lt;@U1&gt;). Try again or ask for a shorter answer."
+      )
+    })
+
+    it.each(['teams', 'telegram'] as const)(
+      'a Host error result is shown raw on %s',
+      async channelType => {
+        const run = await startRun(ChannelReader, { channelType })
+        run.host.answer = () => hostErrorResult(HOST_ERROR)
+
+        await vi.advanceTimersByTimeAsync(POLL)
+
+        expect(run.host.reads).toBe(1)
+        expect(run.fake.lastApplied()?.content).toBe(`Error: ${HOST_ERROR}`)
+      }
+    )
+
+    it('a failed event text whose edit rejects is posted escaped', async () => {
+      const run = await startRun(ChannelReader)
+      const escaped =
+        "⚠️ Sorry, I couldn't finish this request (&lt;!channel&gt; down). Try again or ask for a shorter answer."
+      const raw =
+        "⚠️ Sorry, I couldn't finish this request (<!channel> down). Try again or ask for a shorter answer."
+      run.fake.failNextEdit(slackPlatformError('ratelimited'))
+
+      await failedTerminal(run, '<!channel> down')
+      await settle()
+
+      // Witness: the edit was attempted with the same escaped text, and failed.
+      expect(run.fake.editTexts()).toEqual([escaped])
+      expect(jsonLines(errors, 'status_edit_failed')).toHaveLength(1)
+      expect(sendCalls(run, escaped)).toBe(1)
+      expect(sendCalls(run, raw)).toBe(0)
+    })
+  })
+
   it("a completed terminal with reason approval_timeout delivers the Host's answer", async () => {
     const HOST_TEXT = 'The approval request timed out, so the tool did not run.'
     const run = await startRun(ChannelReader)
