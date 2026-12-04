@@ -216,7 +216,6 @@ function completedResult(response: string) {
 const suspendedEvent = {
   taskId: 'task-long',
   requestId: 'approval-1',
-  toolName: 'shell_exec',
   displayName: 'Shell',
   reason: 'approval_required',
 } as const
