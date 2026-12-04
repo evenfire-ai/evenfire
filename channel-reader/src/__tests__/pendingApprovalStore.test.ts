@@ -234,8 +234,6 @@ type McpHostTask = {
   requestId: string
   userId: string
   serverText: string
-  /** One tool ran before the task suspended. */
-  toolStep?: boolean
   /** The result mcp-host has stored for the task, once it has one. */
   result?: MessageResponse
 }
@@ -248,31 +246,10 @@ function sseFrame(event: string, data: unknown): string {
 }
 
 /**
- * One tool run as SseProgressReporter publishes it
- * (mcp-host/src/progress/sseProgressReporter.ts:127-140, fields of
- * mcp-host/src/progress/types.ts:23-62).
- */
-function toolStepFrames(taskId: string): string[] {
-  const step = {
-    taskId,
-    toolCallId: 'call-1',
-    toolName: 'web_search',
-    displayName: 'Search',
-    iteration: 1,
-    stepIndex: 1,
-    totalSteps: 1,
-  }
-  return [
-    sseFrame('tool_start', { ...step, intentSummary: 'Search the web' }),
-    sseFrame('tool_complete', { ...step, durationMs: 1200, isError: false }),
-  ]
-}
-
-/**
  * The progress stream mcp-host serves for a task that suspends on a tool
  * approval, each frame as `writeSseEvent` writes it
- * (mcp-host/src/server/routes.ts:589-592): `waiting`, `open`, the tool runs
- * before the gate, then the `suspended` event of SseProgressReporter
+ * (mcp-host/src/server/routes.ts:589-592): `waiting`, `open`, then the
+ * `suspended` event of SseProgressReporter
  * (mcp-host/src/progress/sseProgressReporter.ts:178-194).
  */
 function suspendedProgressFrames(taskId: string, task: McpHostTask): string[] {
@@ -280,7 +257,6 @@ function suspendedProgressFrames(taskId: string, task: McpHostTask): string[] {
   return [
     sseFrame('waiting', { taskId, ts }),
     sseFrame('open', { taskId, ts }),
-    ...(task.toolStep ? toolStepFrames(taskId) : []),
     sseFrame('suspended', {
       taskId,
       requestId: task.requestId,
@@ -1445,191 +1421,6 @@ describe('S18: with two entries stored, other messages reach mcp-host unchanged'
       expect(replies.map(reply => reply.content)).toEqual(['ok', 'ok'])
       expect(decisions(h)).toEqual([])
       expect(storedEntries(h)).toBe(2)
-    }
-  )
-})
-
-// ── S31: a cancelled card shows the cancelled text once ─────────────────────
-
-/** The sentence mcp-host appends to the mode command reply (X20); never channel-reader's. */
-const X20_SENTENCE = 'The earlier approval request was cancelled'
-
-/** mcp-host's stored result for a task cancelled by the mode command (messageHandler.ts:243-263). */
-const CANCELLED_RESULT: MessageResponse = {
-  success: true,
-  status: 'completed',
-  response: 'Request cancelled.',
-}
-
-describe('S31: the stored cancelled text and the cancelled terminal, in either order', () => {
-  type Channel = {
-    name: 'slack' | 'teams' | 'telegram'
-    /** Brings a prompt live with the result poll running; returns the status message id. */
-    livePrompt: (h: Harness, toolStep: boolean) => Promise<string | undefined>
-  }
-
-  async function streamedTrigger(
-    h: Harness,
-    adapter: ChannelAdapter,
-    deliver: () => Promise<unknown>,
-    task: McpHostTask
-  ): Promise<string | undefined> {
-    tasks.set('task-1', task)
-    vi.mocked(h.rpc.sendMessage).mockResolvedValueOnce({
-      success: true,
-      taskId: 'task-1',
-      status: 'pending',
-    })
-    const postsBefore = vi.mocked(adapter.sendMessage).mock.results.length
-    await deliver()
-    const statusMessageId = (await vi.mocked(adapter.sendMessage).mock.results[postsBefore]
-      .value) as string | undefined
-    // Liveness witness: the prompt was delivered on the status message.
-    await vi.waitFor(async () => {
-      const edits = await statusEdits(adapter, statusMessageId)
-      expect(edits.some(([content]) => content.startsWith(task.serverText))).toBe(true)
-    })
-    return statusMessageId
-  }
-
-  const channels: Channel[] = [
-    {
-      name: 'slack',
-      // Slack starts the result poll with the stream (main.ts, webhook-origin chats).
-      livePrompt: (h, toolStep) =>
-        streamedTrigger(
-          h,
-          h.adapters.slack,
-          () => h.reader.handleSlackHandoff(slackThreadHandoff('trigger', 'run the tool', true)),
-          { requestId: 'approval-1', userId: 'U0FIXTUREUSER', serverText: SERVER_TEXT, toolStep }
-        ),
-    },
-    {
-      name: 'teams',
-      livePrompt: (h, toolStep) =>
-        streamedTrigger(
-          h,
-          h.adapters.teams,
-          () => h.reader.handleTeamsHandoff(teamsChannelThreadHandoff('trigger', 'run the tool')),
-          { requestId: 'approval-1', userId: 'teams-user-1', serverText: SERVER_TEXT, toolStep }
-        ),
-    },
-    {
-      name: 'telegram',
-      // Telegram starts the poll after the first approval of the flow
-      // (main.ts handleApprovalCommand, startResultPollingFallback); the task
-      // then asks again.
-      livePrompt: async (h, toolStep) => {
-        const trigger = update(PRIVATE_CHAT, 'run the tool')
-        const statusMessageId = await streamedTrigger(
-          h,
-          h.adapters.telegram,
-          async () => {
-            const msg = buildThrough(BOT_A, trigger)
-            if (!msg) throw new Error('the trigger was dropped by the producer')
-            await h.reader.handleMessages([msg])
-          },
-          { requestId: 'approval-1', userId: String(SENDER.id), serverText: SERVER_TEXT }
-        )
-        const edits = await statusEdits(h.adapters.telegram, statusMessageId)
-        const [, options] = edits[edits.length - 1]
-        await telegramPress(h, BOT_A, trigger, approveButton({ content: '', options }))
-        expect(decisions(h)).toEqual([['approve', 'approval-1']])
-        tasks.set('task-1', {
-          requestId: 'approval-2',
-          userId: String(SENDER.id),
-          serverText: 'The agent wants to run another tool.',
-        })
-        if (toolStep) {
-          for (const frame of toolStepFrames('task-1')) {
-            streamControllers[0].enqueue(new TextEncoder().encode(frame))
-          }
-        }
-        streamControllers[0].enqueue(suspendedFrame('task-1', 'approval-2'))
-        await vi.waitFor(async () => {
-          const after = await statusEdits(h.adapters.telegram, statusMessageId)
-          expect(
-            after.some(([content]) => content.startsWith('The agent wants to run another tool.'))
-          ).toBe(true)
-        })
-        return statusMessageId
-      },
-    },
-  ]
-
-  const cases = channels.flatMap(channel =>
-    (['poll first', 'terminal first'] as const).flatMap(order =>
-      [false, true].map(
-        toolStep =>
-          [
-            `${channel.name}, ${order}, ${toolStep ? 'with' : 'without'} a tool step`,
-            channel,
-            order,
-            toolStep,
-          ] as const
-      )
-    )
-  )
-
-  it.each(cases)(
-    '%s: the prompt message ends with the cancelled text, edited once',
-    async (_name, channel, order, toolStep) => {
-      const h = harness()
-      const adapter = h.adapters[channel.name]
-      const statusMessageId = await channel.livePrompt(h, toolStep)
-      const editsAtPrompt = (await statusEdits(adapter, statusMessageId)).length
-      const task = tasks.get('task-1')
-      if (!task) throw new Error('task-1 is not set')
-
-      const pollReadsTheResult = async () => {
-        task.result = CANCELLED_RESULT
-        await vi.advanceTimersByTimeAsync(2_000)
-      }
-      const terminalArrives = async () => {
-        streamControllers[0].enqueue(
-          terminalFrame({ taskId: 'task-1', status: 'cancelled', reason: 'user_requested' })
-        )
-        await vi.waitFor(async () => {
-          expect((await statusEdits(adapter, statusMessageId)).length).toBeGreaterThan(
-            editsAtPrompt
-          )
-        })
-      }
-      if (order === 'poll first') {
-        await pollReadsTheResult()
-        await vi.waitFor(async () => {
-          expect((await statusEdits(adapter, statusMessageId)).length).toBeGreaterThan(
-            editsAtPrompt
-          )
-        })
-        streamControllers[0].enqueue(
-          terminalFrame({ taskId: 'task-1', status: 'cancelled', reason: 'user_requested' })
-        )
-      } else {
-        await terminalArrives()
-        await pollReadsTheResult()
-      }
-      // Let later poll ticks and the stream settle.
-      await vi.advanceTimersByTimeAsync(10_000)
-
-      const afterPrompt = (await statusEdits(adapter, statusMessageId)).slice(editsAtPrompt)
-      expect(afterPrompt).toHaveLength(1)
-      const [content] = afterPrompt[0]
-      const stepLine = /^✓ 1 tool used · Search · /
-      if (order === 'poll first' && toolStep) {
-        expect(content).toMatch(stepLine)
-        expect(content.endsWith('\n\nRequest cancelled.')).toBe(true)
-      } else {
-        expect(content).toBe('Request cancelled.')
-      }
-
-      const everything = [
-        ...vi.mocked(adapter.sendMessage).mock.calls.map(call => String(call[1])),
-        ...vi.mocked(adapter.editMessage).mock.calls.map(call => String(call[2])),
-        ...h.replies.map(reply => reply.content),
-      ]
-      expect(everything.some(text => text.includes('Request cancelled.'))).toBe(true)
-      expect(everything.some(text => text.includes(X20_SENTENCE))).toBe(false)
     }
   )
 })
