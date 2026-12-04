@@ -138,6 +138,21 @@ describe('planSlackReply', () => {
     expect(plan.followUps).toEqual([{ kind: 'snippet', filename: 'reply-part-2.txt', text: fence }])
   })
 
+  it('uses a placeholder acknowledgement when the answer opens with an oversize fence', () => {
+    const fence = '```\n' + 'x'.repeat(4_992) + '\n```'
+    expect(fence.length).toBe(5_000)
+    const plan = planSlackReply(`${fence}\n\nAfter the code.`)
+    expect(plan.acknowledgementIsPlaceholder).toBe(true)
+    expect(plan.acknowledgement.length).toBeLessThanOrEqual(SLACK_CHAT_UPDATE_TEXT_LIMIT)
+    expect(plan.acknowledgement).not.toContain('x'.repeat(20))
+    // The fence span ends after the line break that follows its closing marker.
+    expect(plan.followUps[0]).toEqual({
+      kind: 'snippet',
+      filename: 'reply-part-1.txt',
+      text: `${fence}\n`,
+    })
+  })
+
   it('does not close a fence on an info-string line', () => {
     const text = '```\nexample\n```python\nprint(1)\n```\n'
     const parts = splitSlackText(text, 20)

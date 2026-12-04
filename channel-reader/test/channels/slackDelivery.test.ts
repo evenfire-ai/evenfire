@@ -122,4 +122,66 @@ describe('deliverSlackAnswer', () => {
     expect(posts.join('\n')).not.toContain(fence)
     expect(posts.join('\n')).not.toContain('x'.repeat(100))
   })
+
+  it('edits a short placeholder and uploads the fence when the answer opens with an oversize fence', async () => {
+    const fence = '```\n' + 'x'.repeat(4_992) + '\n```'
+    expect(fence.length).toBe(5_000)
+    const edit = vi.fn(async (_text: string) => undefined)
+    const post = vi.fn(async (_text: string) => undefined)
+    const uploadSnippet = vi.fn(async (_filename: string, _text: string) => undefined)
+    const result = await deliverSlackAnswer(
+      { taskId: 'task-fence-first', edit, post, uploadSnippet, onApiError: () => undefined },
+      `${fence}\n\nAfter the code.`
+    )
+
+    expect(result).toBe('delivered')
+    expect(edit).toHaveBeenCalledTimes(1)
+    expect(edit.mock.calls[0]?.[0].length).toBeLessThanOrEqual(4000)
+    expect(edit.mock.calls[0]?.[0]).not.toContain('x'.repeat(20))
+    expect(uploadSnippet).toHaveBeenCalledTimes(1)
+    // The fence span ends after the line break that follows its closing marker.
+    expect(uploadSnippet.mock.calls[0]).toEqual(['reply-part-1.txt', `${fence}\n`])
+    expect(post.mock.calls.map(call => call[0]).join('\n')).not.toContain('x'.repeat(20))
+  })
+
+  it('recovers the acknowledgement with a pointer edit when the first edit fails and the posts succeed', async () => {
+    const text = `${'review '.repeat(700)}end`
+    const events: string[] = []
+    const edits: string[] = []
+    const posts: string[] = []
+    const apiErrors: string[] = []
+    let editCalls = 0
+    const result = await deliverSlackAnswer(
+      {
+        taskId: 'task-recovery',
+        edit: async value => {
+          editCalls += 1
+          events.push('edit')
+          edits.push(value)
+          if (editCalls === 1) throw slackError('msg_too_long')
+        },
+        post: async value => {
+          events.push('post')
+          posts.push(value)
+        },
+        uploadSnippet: vi.fn(),
+        onApiError: (_err, op) => {
+          apiErrors.push(op)
+        },
+      },
+      text
+    )
+
+    expect(result).toBe('delivered')
+    expect(edits).toHaveLength(2)
+    const acknowledgement = edits[0]!
+    expect(acknowledgement.length).toBeGreaterThan(0)
+    expect(acknowledgement.length).toBeLessThanOrEqual(4000)
+    expect(edits).toEqual([acknowledgement, 'The answer is in the following message.'])
+    expect(posts[0]).toBe(acknowledgement)
+    expect(posts.join('')).toBe(text)
+    // Liveness: the posts ran between the failed edit and the pointer edit.
+    expect(events).toEqual(['edit', ...posts.map(() => 'post'), 'edit'])
+    expect(apiErrors).toEqual(['chat.update'])
+  })
 })
