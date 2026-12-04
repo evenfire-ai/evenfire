@@ -118,9 +118,11 @@ export async function hydrateActiveChannelAttachments(params: {
     }
   }
   // The store returns the newest rows first; reverse to ascending for callers.
-  // A re-fetched row is not always older than the whole window (the list can
-  // have left it out as expired, not by the limit), so the merged rows are
-  // sorted with the statement's own key instead of being prepended.
+  // The list and each by-id read are separate store operations: the expiry term
+  // uses the same nowEpoch, but the status term and the session and approval pin
+  // terms are read again and can differ between them. The merged rows are
+  // therefore sorted with the list statement's own key (created_at,
+  // attachment_id) instead of assuming a re-fetched row is older than the window.
   const rows =
     refetched.length === 0
       ? windowRows.reverse()
