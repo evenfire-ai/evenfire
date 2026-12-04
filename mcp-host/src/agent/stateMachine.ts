@@ -75,7 +75,6 @@ import { GovernedRunReporter, UsageReporter } from '../usage/usageReporter.js'
 import {
   type ChannelReconcileFilter,
   allowlistProviderIdentity,
-  isExternalChannelType,
   matchesChannelReconcileTarget,
   workspaceOrTargetKeyForIdentity,
 } from '../workflow/channelIdentity'
@@ -156,9 +155,6 @@ export interface RehydratedApproval {
   request_id: string
   task_id: string
   session_key?: string
-  channel_type?: string
-  user_id?: string
-  channel_id?: string
   approval: PendingApproval
   expiresAt?: number
   /**
@@ -887,7 +883,6 @@ export class AgentStateMachine extends EventEmitter {
 
     // PHASE 2 — reconstruct live executors before SessionProcessor accepts work.
     const rehydrated = await this.coldStartLoader.loadPendingApprovals(now)
-    let rehydratedCount = 0
     for (const entry of rehydrated) {
       if (!entry.session_key) throw new Error('rehydrated approval is missing its session key')
       // The persisted message has no inline file bytes (ResumeSourceMessage).
@@ -896,66 +891,13 @@ export class AgentStateMachine extends EventEmitter {
       const sourceMessage = entry.source_message as
         | (Task['sourceMessage'] & { linkedUserId?: string })
         | undefined
-      const parsedKey = parseSessionKey(entry.session_key)
-      const effectiveChannelType =
-        sourceMessage?.channelType ?? entry.channel_type ?? parsedKey?.channelType
+      // The persisted `linkedUserId` becomes the server-owned
+      // `admittedLinkedUserId` on the task and its message (X111).
       const persistedLinkedUserId =
         typeof sourceMessage?.linkedUserId === 'string' &&
         sourceMessage.linkedUserId.trim().length > 0
           ? sourceMessage.linkedUserId.trim()
           : undefined
-      const persistedIdentity = allowlistProviderIdentity(sourceMessage?.providerIdentity)
-
-      // Issue #1640 (X9, X103): an external-channel approval is rehydrated only
-      // when it carries both `linkedUserId` and `providerIdentity`, because
-      // approve/deny is live-verified against them. Desktop `rpc` approvals are
-      // untouched. The other external shapes:
-      // - a pre-migration-020 row (source message present, neither field, as
-      //   MB's `sourceMessageForResume` wrote it): the approval is discarded and
-      //   the session kept idle under the same id (owner decision D4);
-      // - no source message, or exactly one of the two fields (written by no
-      //   released version): the session and the approval are reaped.
-      if (isExternalChannelType(effectiveChannelType)) {
-        const hasLinkedUserIdField =
-          sourceMessage?.linkedUserId !== undefined && sourceMessage.linkedUserId !== null
-        const hasProviderIdentityField =
-          sourceMessage?.providerIdentity !== undefined && sourceMessage.providerIdentity !== null
-        if (sourceMessage && !hasLinkedUserIdField && !hasProviderIdentityField) {
-          const conv = await this.conversationManager.getSessionByKeyAsync(entry.session_key)
-          if (!conv || conv.pending_approval?.request_id !== entry.request_id) {
-            throw new Error(
-              `pre-020 pending approval ${entry.request_id} is not held by session ${entry.session_key}`
-            )
-          }
-          await this.conversationManager.clearPendingApproval(entry.session_key)
-          logger.warn(
-            {
-              requestId: entry.request_id,
-              sessionKey: entry.session_key,
-              channelType: effectiveChannelType,
-            },
-            'Discarded pre-migration-020 external-channel pending approval on boot; session kept'
-          )
-          continue
-        }
-        if (!persistedLinkedUserId || !persistedIdentity) {
-          await this.conversationManager.getStore().endObsoleteApprovalSession({
-            sessionKey: entry.session_key,
-            requestId: entry.request_id,
-            endReason: 'legacy_approval_reaped',
-          })
-          this.promptCache?.drop(entry.session_key)
-          logger.warn(
-            {
-              requestId: entry.request_id,
-              sessionKey: entry.session_key,
-              channelType: effectiveChannelType,
-            },
-            'Reaped legacy external-channel pending approval missing linkedUserId/providerIdentity on boot'
-          )
-          continue
-        }
-      }
 
       const task: Task = {
         id: entry.task_id,
@@ -981,14 +923,9 @@ export class AgentStateMachine extends EventEmitter {
         timerId: this.makeApprovalTimeout(entry.request_id, entry.expiresAt, now),
         binding: this.buildApprovalBinding(sourceMessage, entry.session_key),
       })
-      // Issue #1640 (X9/R52): mark the session suspended on cold boot so new
-      // messages for the same session queue behind the rehydrated approval
-      // instead of racing it or triggering concurrent turns.
-      this.sessionProcessor?.markSuspended(entry.session_key)
-      rehydratedCount += 1
     }
-    if (rehydratedCount > 0)
-      logger.info({ count: rehydratedCount }, 'Pending approval executors rehydrated')
+    if (rehydrated.length > 0)
+      logger.info({ count: rehydrated.length }, 'Pending approval executors rehydrated')
   }
 
   /**

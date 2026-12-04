@@ -1,12 +1,10 @@
 /**
- * Issue #1640 R1-H3 (owner decisions D1, D4): an external-channel conversation
+ * Issue #1640 R1-H3 (owner decision D1): an external-channel conversation
  * stays keyed by its sender across the migration-020 upgrade and across a
  * relink of the sender to another Evenfire user.
  *
  * - S100 (R100): a session written before migration 020 survives the first
  *   message after the upgrade (same id, one more turn).
- * - S101 (R101, R104, R175-R178, R440): boot discards a pre-020 pending
- *   approval and keeps its session idle under the same id.
  * - S108 (R117): a relink keeps the session and hides A-bound data from B.
  *
  * The pre-020 rows come from MB's code path (see the fixture header), not from
@@ -20,8 +18,6 @@ import type * as http from 'node:http'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import { buildAttachmentFileReference, classifyBytes } from '@clerum/gfs-interaction-policy'
-import { sourceMessageForResume } from '../agent/sourceMessageForResume'
-import type { ColdStartLoader } from '../agent/stateMachine'
 import { AgentStateMachine } from '../agent/stateMachine'
 import { config } from '../config'
 import { InMemoryConversationStore } from '../core/conversation/conversationStore'
@@ -49,7 +45,6 @@ import {
   PRE020_CAPTURED_AT,
   PRE020_IDLE_ROWS,
   PRE020_MIGRATIONS,
-  PRE020_PENDING_ROWS,
   PRE020_SESSION_KEY,
   PRE020_SOURCE_MESSAGE,
   type Pre020Rows,
@@ -61,7 +56,6 @@ vi.mock('../workflow/providerWorkflowCallerContextClient', () => ({
 
 const SENDER = PRE020_SOURCE_MESSAGE.sender
 const CHAT = PRE020_SOURCE_MESSAGE.channelId
-const PRE020_REQUEST_ID = 'req-mb-pre020-1'
 
 const TIME_COLUMNS: Record<string, readonly string[]> = {
   sessions: ['started_at', 'last_activity_at', 'ended_at'],
@@ -125,15 +119,6 @@ function fixtureSessionId(rows: Pre020Rows): string {
   const sessions = rows.sessions ?? []
   expect(sessions).toHaveLength(1)
   return sessions[0]!.id as string
-}
-
-function withSourceMessage(rows: Pre020Rows, sourceMessage: Record<string, unknown>): Pre020Rows {
-  const approvals = rows.pending_approvals ?? []
-  expect(approvals).toHaveLength(1)
-  return {
-    ...rows,
-    pending_approvals: [{ ...approvals[0]!, source_message: JSON.stringify(sourceMessage) }],
-  }
 }
 
 type StoreKind = 'sqlite' | 'dual'
@@ -200,7 +185,6 @@ function buildRuntime(opts: { dbPath: string; kind: StoreKind; liveUser: { curre
     memory,
     store,
     agent,
-    loader,
     resolver,
     llm,
     sessionProcessor,
@@ -241,7 +225,7 @@ function sessionRows(db: Database.Database, sessionKey: string) {
   }>
 }
 
-describe('Channel conversation continuity across migration 020 and relink (S100, S101, S108)', () => {
+describe('Channel conversation continuity across migration 020 and relink (S100, S108)', () => {
   let tmpDir: string
   let dbPath: string
   const origEnableApproval = config.enableApproval
@@ -387,174 +371,6 @@ describe('Channel conversation continuity across migration 020 and relink (S100,
       await agent.stop()
       await storeHandle.shutdown()
     }
-  })
-
-  describe.each<StoreKind>(['sqlite', 'dual'])('S101 on the %s store', kind => {
-    it('boot discards a pre-020 approval and keeps its session', async () => {
-      buildPre020Db(dbPath, PRE020_PENDING_ROWS)
-      const preSessionId = fixtureSessionId(PRE020_PENDING_ROWS)
-      const liveUser = { current: 'linked-700100' }
-      const rt = buildRuntime({ dbPath, kind, liveUser })
-      const loadSpy = vi.spyOn(rt.loader, 'loadPendingApprovals')
-      const markSuspended = vi.spyOn(rt.sessionProcessor, 'markSuspended')
-      try {
-        await rt.agent.bootstrap()
-
-        // Witness: the loader returned the pre-020 row, so the branch ran.
-        const listed = await loadSpy.mock.results[0]!.value
-        expect(listed.map((e: { request_id: string }) => e.request_id)).toEqual([PRE020_REQUEST_ID])
-
-        const db = rt.storeHandle.worker.db
-        expect(
-          db
-            .prepare('SELECT count(*) AS cnt FROM pending_approvals WHERE request_id = ?')
-            .get(PRE020_REQUEST_ID)
-        ).toEqual({ cnt: 0 })
-        expect(
-          sessionRows(db, PRE020_SESSION_KEY).map(r => ({ id: r.id, state: r.state }))
-        ).toEqual([{ id: preSessionId, state: 'idle' }])
-        expect(rt.agent.getPendingApprovals()).toEqual([])
-        expect(markSuspended).not.toHaveBeenCalledWith(PRE020_SESSION_KEY)
-        if (rt.memory) {
-          const inMemory = rt.memory.get(PRE020_SESSION_KEY)
-          expect(inMemory?.id).toBe(preSessionId)
-          expect(inMemory?.state).toBe('idle')
-          expect(inMemory?.pending_approval).toBeUndefined()
-        }
-
-        await expect(
-          rt.agent.handleApproval(SENDER, PRE020_REQUEST_ID, false, 'telegram', CHAT)
-        ).resolves.toMatchObject({
-          success: false,
-          error: `No pending approval for request ${PRE020_REQUEST_ID}`,
-        })
-
-        // A message from the sender runs as a turn on the kept session.
-        const res = await rt.send(
-          message('Hello again after the upgrade', 'tg-upgrade-3', 'linked-700100')
-        )
-        expect(res.success).toBe(true)
-        expect(rt.resolver).toHaveBeenCalledTimes(1)
-        expect(rt.llm).toHaveBeenCalledTimes(1)
-        await rt.storeHandle.persistQueue.drainSessionKey(PRE020_SESSION_KEY)
-        const after = sessionRows(db, PRE020_SESSION_KEY)
-        expect(after.map(r => ({ id: r.id, state: r.state }))).toEqual([
-          { id: preSessionId, state: 'idle' },
-        ])
-        const lastUser = db
-          .prepare(
-            "SELECT content FROM messages WHERE session_id = ? AND role = 'user' ORDER BY ordinal DESC LIMIT 1"
-          )
-          .get(preSessionId) as { content: string }
-        expect(lastUser.content).toBe('Hello again after the upgrade')
-      } finally {
-        await rt.shutdown()
-      }
-    })
-
-    it('a pre-020 approval written by an origin-backed cron task is discarded the same way (R440)', async () => {
-      const cronQueue = new MessageQueue()
-      const cronTask = cronQueue.createTaskFromCron('job-weekly', 'Run the weekly report', {
-        channelType: 'telegram',
-        channelId: CHAT,
-        sender: SENDER,
-      } as never)
-      const cronSource = sourceMessageForResume(cronTask.sourceMessage)
-      expect(cronSource).toBeDefined()
-      expect(cronSource).not.toHaveProperty('linkedUserId')
-      expect(cronSource).not.toHaveProperty('providerIdentity')
-      buildPre020Db(dbPath, withSourceMessage(PRE020_PENDING_ROWS, cronSource as never))
-      const preSessionId = fixtureSessionId(PRE020_PENDING_ROWS)
-      const rt = buildRuntime({ dbPath, kind, liveUser: { current: 'linked-700100' } })
-      const loadSpy = vi.spyOn(rt.loader, 'loadPendingApprovals')
-      try {
-        await rt.agent.bootstrap()
-        expect(loadSpy).toHaveBeenCalledTimes(1)
-        const db = rt.storeHandle.worker.db
-        expect(
-          sessionRows(db, PRE020_SESSION_KEY).map(r => ({ id: r.id, state: r.state }))
-        ).toEqual([{ id: preSessionId, state: 'idle' }])
-        expect(db.prepare('SELECT count(*) AS cnt FROM pending_approvals').get()).toEqual({
-          cnt: 0,
-        })
-        // The cron run is not resumed: no executor ran and no approval is live.
-        expect(rt.llm).not.toHaveBeenCalled()
-        expect(rt.agent.getPendingApprovals()).toEqual([])
-      } finally {
-        await rt.shutdown()
-      }
-    })
-
-    it('a row with exactly one identity field is reaped (session ended)', async () => {
-      const source = {
-        ...PRE020_SOURCE_MESSAGE,
-        timestamp: new Date().toISOString(),
-        linkedUserId: 'linked-700100',
-      }
-      buildPre020Db(dbPath, withSourceMessage(PRE020_PENDING_ROWS, source))
-      const preSessionId = fixtureSessionId(PRE020_PENDING_ROWS)
-      const rt = buildRuntime({ dbPath, kind, liveUser: { current: 'linked-700100' } })
-      try {
-        await rt.agent.bootstrap()
-        const db = rt.storeHandle.worker.db
-        expect(sessionRows(db, PRE020_SESSION_KEY)).toEqual([
-          expect.objectContaining({
-            id: preSessionId,
-            state: 'ended',
-            end_reason: 'legacy_approval_reaped',
-          }),
-        ])
-        expect(db.prepare('SELECT count(*) AS cnt FROM pending_approvals').get()).toEqual({
-          cnt: 0,
-        })
-      } finally {
-        await rt.shutdown()
-      }
-    })
-
-    it('a rejected store write makes bootstrap reject', async () => {
-      buildPre020Db(dbPath, PRE020_PENDING_ROWS)
-      const rt = buildRuntime({ dbPath, kind, liveUser: { current: 'linked-700100' } })
-      const write = vi
-        .spyOn(rt.store, 'persistApprovalResolved')
-        .mockRejectedValueOnce(new Error('simulated store write failure'))
-      try {
-        await expect(rt.agent.bootstrap()).rejects.toThrow('simulated store write failure')
-        expect(write).toHaveBeenCalledTimes(1)
-        expect(
-          rt.storeHandle.worker.db
-            .prepare('SELECT count(*) AS cnt FROM pending_approvals WHERE request_id = ?')
-            .get(PRE020_REQUEST_ID)
-        ).toEqual({ cnt: 1 })
-      } finally {
-        await rt.shutdown()
-      }
-    })
-
-    it('a listed approval whose session does not hold that request makes bootstrap reject', async () => {
-      buildPre020Db(dbPath, PRE020_PENDING_ROWS)
-      const rt = buildRuntime({ dbPath, kind, liveUser: { current: 'linked-700100' } })
-      const real = rt.loader.loadPendingApprovals.bind(rt.loader)
-      const listed = vi.fn(async (now: number) =>
-        (await real(now)).map(entry => ({ ...entry, request_id: 'req-not-held-by-session' }))
-      )
-      const loader: ColdStartLoader = {
-        loadPendingApprovals: listed,
-        reapProcessingSessions: rt.loader.reapProcessingSessions.bind(rt.loader),
-        reapExpiredAwaitingApprovalSessions: rt.loader.reapExpiredAwaitingApprovalSessions.bind(
-          rt.loader
-        ),
-      }
-      rt.agent.setColdStartLoader(loader)
-      try {
-        await expect(rt.agent.bootstrap()).rejects.toThrow(
-          `pre-020 pending approval req-not-held-by-session is not held by session ${PRE020_SESSION_KEY}`
-        )
-        expect(listed).toHaveBeenCalledTimes(1)
-      } finally {
-        await rt.shutdown()
-      }
-    })
   })
 
   it('S108: relink keeps the session and hides bound data', async () => {

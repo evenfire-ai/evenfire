@@ -1,5 +1,5 @@
 /**
- * Issue #1640 R1-H3 (owner decisions D1, D4), S128: model-based test of the
+ * Issue #1640 R1-H3 (owner decision D1), S128: model-based test of the
  * channel identity lifecycle. `fc.commands` drives C2 events for two senders
  * and two linked ids; `fc.scheduler()` orders the identity resolver and the LLM
  * stubs, so a live-id change can land before or after the pre-session gate.
@@ -138,7 +138,8 @@ interface ModelSession {
   id: string | null
   /** Every id ever observed under the key (S-5: an ended id never returns). */
   seen: Set<string>
-  pending: { requestId: string; bound: Bound } | null
+  /** `bound` is null for the pre-020 approval, which carries no linked user id. */
+  pending: { requestId: string; bound: Bound | null } | null
 }
 
 interface Model {
@@ -429,13 +430,15 @@ async function checkInvariants(m: Model, real: Real): Promise<void> {
     expect(pendingIds).toEqual(s.pending ? [s.pending.requestId] : [])
   }
   if (real.kind !== 'memory' && m.fixtureSessionId !== null) {
-    // L-1: after boot no pre-020 approval exists.
+    // L-1: the pre-020 approval row exists exactly while the model holds it pending.
+    const legacyPending =
+      m.sessions.get(PRE020_SESSION_KEY)?.pending?.requestId === PRE020_REQUEST_ID
     const db = real.rt.storeHandle!.worker.db
     expect(
       db
         .prepare('SELECT count(*) AS cnt FROM pending_approvals WHERE request_id = ?')
         .get(PRE020_REQUEST_ID)
-    ).toEqual({ cnt: 0 })
+    ).toEqual({ cnt: legacyPending ? 1 : 0 })
   }
 }
 
@@ -513,12 +516,16 @@ class DecideCmd implements fc.AsyncCommand<Model, Real> {
     readonly decision: 'approve' | 'deny'
   ) {}
   check(m: Model): boolean {
-    return modelSession(m, chatKey(this.idx)).pending !== null
+    // A decision on the pre-020 approval resumes a turn whose history has no
+    // S128 marker, which the LLM stub refuses; S110-W5 covers that decision.
+    const pending = modelSession(m, chatKey(this.idx)).pending
+    return pending !== null && pending.bound !== null
   }
   async run(m: Model, real: Real): Promise<void> {
     const key = chatKey(this.idx)
     const s = modelSession(m, key)
     const pending = s.pending!
+    const bound = pending.bound!
     const { sender, chat } = SENDERS[this.idx]
     const start = real.log.length
     const res = await drive(
@@ -537,7 +544,7 @@ class DecideCmd implements fc.AsyncCommand<Model, Real> {
       .slice(0, start)
       .filter(e => e.t === 'resolve' && e.sender === this.idx)
       .slice(-1)
-    checkGatedCalls([...admittedResolve, ...real.log.slice(start)], this.idx, LINKED[pending.bound])
+    checkGatedCalls([...admittedResolve, ...real.log.slice(start)], this.idx, LINKED[bound])
     s.pending = null
     await observeTurn(m, real, key)
     return checkInvariants(m, real)
@@ -569,7 +576,13 @@ class ReconcileCmd implements fc.AsyncCommand<Model, Real> {
     )
     await settle(real)
     const s = modelSession(m, chatKey(this.idx))
-    if (s.pending && (this.to === 'revoked' || this.to !== s.pending.bound)) {
+    // The pre-020 approval has no provider identity, so no reconcile filter
+    // matches it (C3 row R4): it stays pending.
+    if (
+      s.pending &&
+      s.pending.bound !== null &&
+      (this.to === 'revoked' || this.to !== s.pending.bound)
+    ) {
       endModelSession(m, chatKey(this.idx))
     }
     return checkInvariants(m, real)
@@ -648,9 +661,9 @@ class CronFireCmd implements fc.AsyncCommand<Model, Real> {
 }
 
 /**
- * The reference `Restart` rule: a pre-020 approval (no identity fields) is
- * dropped and its session stays idle under the same id; an approval with both
- * fields stays pending. A memory store loses everything.
+ * The reference `Restart` rule, as on dev: every persisted approval stays
+ * pending, the pre-020 one (no identity fields) included. A memory store loses
+ * everything.
  */
 function applyRestartRule(m: Model): void {
   if (m.kind === 'memory') {
@@ -685,8 +698,8 @@ async function createReal(
     model.sessions.set(PRE020_SESSION_KEY, {
       id,
       seen: new Set([id]),
-      // The pre-020 approval is dropped by the boot below (D4).
-      pending: null,
+      // The boot below rehydrates the pre-020 approval, as on dev.
+      pending: initial === 'fixture_pending' ? { requestId: PRE020_REQUEST_ID, bound: null } : null,
     })
   }
   const base = {

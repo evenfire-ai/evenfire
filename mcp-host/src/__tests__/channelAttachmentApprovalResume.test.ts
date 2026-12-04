@@ -159,7 +159,7 @@ async function seedAttachment(params: {
   return { attachmentId: put.attachmentId, sessionKey }
 }
 
-describe('Channel attachment approval resume, revocation, races, scoping & legacy boot reap (S38, S39, S62, S74, S76, S79, S80, S85-S87)', () => {
+describe('Channel attachment approval resume, revocation, races & scoping (S38, S39, S62, S74, S76, S79, S80, S85, S87)', () => {
   let tmpDir: string
   let dbPath: string
   const origEnableApproval = config.enableApproval
@@ -1159,133 +1159,6 @@ describe('Channel attachment approval resume, revocation, races, scoping & legac
     }
   })
 
-  it('S86 (S101 rpc half): AgentStateMachine.bootstrap discards a pre-migration-020 external-channel pending approval and keeps its session idle, while Desktop rpc approvals rehydrate intact', async () => {
-    const pod = buildPod({
-      dbPath,
-      tmpDir,
-      resolveCaller: async msg => ({
-        targetUserId: 'linked-user-b',
-        conversationId: msg.channelId,
-      }),
-      llmResponder: async () => ({ content: 'User B m2 ran immediately' }),
-    })
-
-    try {
-      const db = pod.storeHandle.worker.db
-      const now = Math.floor(Date.now() / 1000)
-      const tgKey = 'u-legacy-tg:telegram:chat-86:default'
-      const rpcKey = 'desk-user-86:rpc:agent-1:chat-86'
-
-      // Seed legacy external-channel session & pending_approvals WITHOUT linkedUserId/providerIdentity
-      db.prepare(
-        `INSERT INTO sessions (
-          id, session_key, source, user_id, channel_type, channel_id, started_at, last_activity_at,
-          turn_count, message_count, tool_call_count, input_tokens, output_tokens,
-          cache_read_tokens, cache_write_tokens, cache_tokens_reported, state, active_task_id, approval_mode, linked_user_id
-        ) VALUES ('sess-tg-86', ?, 'telegram', 'u-legacy-tg', 'telegram', 'chat-86', ?, ?, 1, 1, 0, 0, 0, 0, 0, 0, 'awaiting_approval', 'task-tg-86', 'manual', NULL)`
-      ).run(tgKey, now - 60, now - 60)
-      db.prepare(
-        `INSERT INTO pending_approvals (
-          request_id, session_id, task_id, tool_name, tool_call_id, parameters, description,
-          context_snapshot, source_message, task_budget, registered_at, expires_at
-        ) VALUES ('req-tg-86', 'sess-tg-86', 'task-tg-86', 'shell_exec', 'tc-1', '{}', 'legacy', '[]', ?, 'legacy', ?, ?)`
-      ).run(
-        JSON.stringify({
-          content: 'legacy',
-          channelType: 'telegram',
-          channelId: 'chat-86',
-          sender: 'u-legacy-tg',
-          timestamp: new Date().toISOString(),
-          messageId: 'm-leg',
-          hostRef: 'ns/host',
-        }),
-        now - 60,
-        now + 3600
-      )
-
-      // Seed Desktop rpc session & pending_approvals (must rehydrate normally!)
-      db.prepare(
-        `INSERT INTO sessions (
-          id, session_key, source, user_id, channel_type, channel_id, thread_id, started_at, last_activity_at,
-          turn_count, message_count, tool_call_count, input_tokens, output_tokens,
-          cache_read_tokens, cache_write_tokens, cache_tokens_reported, state, active_task_id, approval_mode, linked_user_id
-        ) VALUES ('sess-rpc-86', ?, 'rpc', 'desk-user-86', 'rpc', 'agent-1', 'chat-86', ?, ?, 1, 1, 0, 0, 0, 0, 0, 0, 'awaiting_approval', 'task-rpc-86', 'manual', NULL)`
-      ).run(rpcKey, now - 60, now - 60)
-      db.prepare(
-        `INSERT INTO pending_approvals (
-          request_id, session_id, task_id, tool_name, tool_call_id, parameters, description,
-          context_snapshot, source_message, task_budget, registered_at, expires_at
-        ) VALUES ('req-rpc-86', 'sess-rpc-86', 'task-rpc-86', 'shell_exec', 'tc-2', '{}', 'desktop', ?, ?, ?, ?, ?)`
-      ).run(
-        JSON.stringify([{ role: 'user', content: 'desktop task' }]),
-        JSON.stringify({
-          content: 'desktop task',
-          channelType: 'rpc',
-          channelId: 'agent-1',
-          threadId: 'chat-86',
-          sender: 'desk-user-86',
-          timestamp: new Date().toISOString(),
-          messageId: 'm-rpc',
-          hostRef: 'ns/host',
-        }),
-        JSON.stringify({
-          elapsedActiveMs: 0,
-          iterationsUsed: 1,
-          durationMs: 86_400_000,
-          maxIterations: 1000,
-        }),
-        now - 60,
-        now + 3600
-      )
-      // Give Desktop approval a valid task_budget via context/legacy_budget? Note: reconstructPendingApproval sets legacy_budget: true when task_budget is absent!
-
-      await pod.agent.bootstrap()
-
-      // The pre-020 Telegram approval was discarded and its session kept idle
-      // under the same id (owner decision D4); Desktop rpc approval rehydrated!
-      const pending = pod.agent.getPendingApprovals()
-      expect(pending.map(p => p.requestId)).toEqual(['req-rpc-86'])
-
-      const tgSession = db
-        .prepare('SELECT state, end_reason FROM sessions WHERE id = ?')
-        .get('sess-tg-86') as { state: string; end_reason: string | null }
-      // The discard resolves the approval as a cancel: state idle, as for a
-      // cancel during approval (S77), never `ended`.
-      expect(tgSession).toEqual({ state: 'idle', end_reason: 'cancelled' })
-
-      const tgPendingCount = (
-        db
-          .prepare("SELECT count(*) AS cnt FROM pending_approvals WHERE request_id = 'req-tg-86'")
-          .get() as {
-          cnt: number
-        }
-      ).cnt
-      expect(tgPendingCount).toBe(0)
-
-      // User B's m2 on chat-86 runs immediately without deadlock, on the kept session.
-      const m2 = await pod.send({
-        content: 'User B turn after the pre-020 approval was discarded',
-        channelType: 'telegram',
-        channelId: 'chat-86',
-        sender: 'u-legacy-tg',
-        timestamp: new Date().toISOString(),
-        messageId: 'm-86-userb',
-        hostRef: 'ns/host-appr',
-        admittedLinkedUserId: 'linked-user-b',
-        providerIdentity: makeIdentity('telegram', 'u-legacy-tg', 'chat-86'),
-      })
-      expect(m2.success).toBe(true)
-      expect(m2.response).toBe('User B m2 ran immediately')
-      const tgRows = db
-        .prepare('SELECT id, state FROM sessions WHERE session_key = ? ORDER BY rowid ASC')
-        .all(tgKey) as Array<{ id: string; state: string }>
-      expect(tgRows).toEqual([{ id: 'sess-tg-86', state: 'idle' }])
-    } finally {
-      // Desktop rpc approval req-rpc-86 is intentionally left rehydrated in this test.
-      await pod.coldCrash()
-    }
-  })
-
   it('S87: approved resume past attachment TTL reads pinned attachment while sessions.state = processing after approve() deletes pending_approvals, and rejects once idle', async () => {
     const toolOutputs: Record<string, string> = {}
     let attId = ''
@@ -1940,8 +1813,7 @@ describe('Channel attachment approval resume, revocation, races, scoping & legac
     }
   })
 
-  it('T-BR08-a & T-BR08-b: bootstrap() reaps legacy colon-bearing Teams approval with source_message=NULL while preserving rpc approval, and parseSessionKey handles Teams & colon-bearing threadIds', async () => {
-    // --- T-BR08-b: parseSessionKey unit tests ---
+  it('T-BR08-b: parseSessionKey handles Teams and colon-bearing threadIds', () => {
     expect(parseSessionKey('29:aad:teams:19:room@thread.tacv2:default')).toEqual({
       userId: '29:aad',
       channelType: 'teams',
@@ -1967,82 +1839,6 @@ describe('Channel attachment approval resume, revocation, races, scoping & legac
       threadId: 't:1',
     })
     expect(parseSessionKey('foo:bar')).toBeNull()
-
-    // --- T-BR08-a: cold-boot reap of legacy Teams approval with source_message = NULL ---
-    const pod = buildPod({
-      dbPath,
-      tmpDir,
-      resolveCaller: async msg => ({
-        targetUserId: 'linked-user-a',
-        conversationId: msg.channelId,
-      }),
-    })
-    try {
-      const db = pod.storeHandle.worker.db
-      const now = Math.floor(Date.now() / 1000)
-      const teamsKey = '29:aad-user-1:teams:19:abc@thread.tacv2:default'
-      const rpcKey = 'desk-user-br08:rpc:agent-1:chat-br08'
-
-      db.prepare(
-        `INSERT INTO sessions (
-          id, session_key, source, user_id, channel_type, channel_id, started_at, last_activity_at,
-          turn_count, message_count, tool_call_count, input_tokens, output_tokens,
-          cache_read_tokens, cache_write_tokens, cache_tokens_reported, state, active_task_id, approval_mode, linked_user_id
-        ) VALUES ('sess-teams-br08', ?, 'teams', '29:aad-user-1', 'teams', '19:abc@thread.tacv2', ?, ?, 1, 1, 0, 0, 0, 0, 0, 0, 'awaiting_approval', 'task-teams-br08', 'manual', NULL)`
-      ).run(teamsKey, now - 60, now - 60)
-      db.prepare(
-        `INSERT INTO pending_approvals (
-          request_id, session_id, task_id, tool_name, tool_call_id, parameters, description,
-          context_snapshot, source_message, task_budget, registered_at, expires_at
-        ) VALUES ('req-teams-br08', 'sess-teams-br08', 'task-teams-br08', 'shell_exec', 'tc-1', '{}', 'legacy teams', '[]', NULL, 'legacy', ?, ?)`
-      ).run(now - 60, now + 3600)
-
-      // Sibling Desktop rpc approval (liveness witness: MUST survive bootstrap)
-      db.prepare(
-        `INSERT INTO sessions (
-          id, session_key, source, user_id, channel_type, channel_id, thread_id, started_at, last_activity_at,
-          turn_count, message_count, tool_call_count, input_tokens, output_tokens,
-          cache_read_tokens, cache_write_tokens, cache_tokens_reported, state, active_task_id, approval_mode, linked_user_id
-        ) VALUES ('sess-rpc-br08', ?, 'rpc', 'desk-user-br08', 'rpc', 'agent-1', 'chat-br08', ?, ?, 1, 1, 0, 0, 0, 0, 0, 0, 'awaiting_approval', 'task-rpc-br08', 'manual', NULL)`
-      ).run(rpcKey, now - 60, now - 60)
-      db.prepare(
-        `INSERT INTO pending_approvals (
-          request_id, session_id, task_id, tool_name, tool_call_id, parameters, description,
-          context_snapshot, source_message, task_budget, registered_at, expires_at
-        ) VALUES ('req-rpc-br08', 'sess-rpc-br08', 'task-rpc-br08', 'shell_exec', 'tc-2', '{}', 'desktop', ?, ?, ?, ?, ?)`
-      ).run(
-        JSON.stringify([{ role: 'user', content: 'desktop task' }]),
-        JSON.stringify({
-          content: 'desktop task',
-          channelType: 'rpc',
-          channelId: 'agent-1',
-          threadId: 'chat-br08',
-          sender: 'desk-user-br08',
-          timestamp: new Date().toISOString(),
-          messageId: 'm-rpc-br08',
-          hostRef: 'ns/host',
-        }),
-        JSON.stringify({
-          elapsedActiveMs: 0,
-          iterationsUsed: 1,
-          durationMs: 86_400_000,
-          maxIterations: 1000,
-        }),
-        now - 60,
-        now + 3600
-      )
-
-      await pod.agent.bootstrap()
-
-      // Legacy Teams row reaped; Desktop rpc approval preserved!
-      expect(pod.agent.getPendingApprovals().map(p => p.requestId)).toEqual(['req-rpc-br08'])
-      const teamsRow = db
-        .prepare('SELECT state, end_reason FROM sessions WHERE id = ?')
-        .get('sess-teams-br08') as { state: string; end_reason: string }
-      expect(teamsRow).toEqual({ state: 'ended', end_reason: 'legacy_approval_reaped' })
-    } finally {
-      await pod.coldCrash()
-    }
   })
 
   it('T-R2A-01, T-R2A-02 & T-R2A-03: reconcile aborts processing tasks before its first await, completeWithStaticResponse guards identity abort, and SQLite refuses ended-session resurrection', async () => {

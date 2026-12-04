@@ -510,7 +510,6 @@ describe('S110-W: a reconcile ends waiting approvals in step 4', () => {
         }
         pod = buildApprovalPod(dbPath, live)
         await pod.agent.bootstrap()
-        await pod.waitSuspended(keyW)
       }
       try {
         expect(pod.agent.getPendingApprovals().map(p => p.requestId)).toEqual([requestId])
@@ -518,15 +517,22 @@ describe('S110-W: a reconcile ends waiting approvals in step 4', () => {
         expect(waitingRow).toBeDefined()
 
         // A turn admitted under the new link queues behind the suspended key.
+        // A cold boot rehydrates the approval without suspending its key (as on
+        // dev), so only the warm mode queues a turn.
         live.set(W_A, 'linked-b')
-        const queued = pod.send(wMessage(W_A, W_A1, 'after relink', 'm-w1-2', 'linked-b'))
-        await vi.waitFor(() =>
-          expect(
-            (
-              pod.sessionProcessor as unknown as { sessionQueues: Map<string, unknown[]> }
-            ).sessionQueues.get(keyW)
-          ).toHaveLength(1)
-        )
+        const queued =
+          mode === 'warm'
+            ? pod.send(wMessage(W_A, W_A1, 'after relink', 'm-w1-2', 'linked-b'))
+            : null
+        if (queued) {
+          await vi.waitFor(() =>
+            expect(
+              (
+                pod.sessionProcessor as unknown as { sessionQueues: Map<string, unknown[]> }
+              ).sessionQueues.get(keyW)
+            ).toHaveLength(1)
+          )
+        }
 
         const endOp = vi.spyOn(pod.store, 'endObsoleteApprovalSession')
         const boundedWait = vi.spyOn(TaskExecutor.prototype, 'waitForCompletion')
@@ -545,14 +551,14 @@ describe('S110-W: a reconcile ends waiting approvals in step 4', () => {
           error: `No pending approval for request ${requestId}`,
         })
         // The key is released: the queued turn runs.
-        expect(await queued).toMatchObject({ success: true })
+        if (queued) expect(await queued).toMatchObject({ success: true })
         const rows = await pod.rows(keyW)
         expect(rows[0]).toEqual({
           id: waitingRow!.id,
           state: 'ended',
           end_reason: 'identity_changed',
         })
-        expect(rows.slice(1).map(r => r.state)).toEqual(['idle'])
+        expect(rows.slice(1).map(r => r.state)).toEqual(mode === 'warm' ? ['idle'] : [])
       } finally {
         await pod.shutdown()
       }
@@ -695,6 +701,84 @@ describe('S110-W: a reconcile ends waiting approvals in step 4', () => {
       // Liveness witness: the same run ended the processing target P too.
       expect(endedIds).toContain(rowP!.id)
       expect((await pod.rows(keyW))[0]).toMatchObject({ state: 'ended' })
+    } finally {
+      await pod.shutdown()
+    }
+  })
+
+  it('S110-W5 a pre-020 identity-less approval is rehydrated and kept as on dev', async () => {
+    const live = new Map<string, string | null>([[W_A, 'linked-a']])
+    let pod = buildApprovalPod(dbPath, live)
+    const legacy = await pod.send(wMessage(W_A, W_A1, 'SUSPEND w5l', 'm-w5-l', 'linked-a'))
+    const current = await pod.send(wMessage(W_A, W_A2, 'SUSPEND w5c', 'm-w5-c', 'linked-a'))
+    expect(legacy.status).toBe('waiting_approval')
+    expect(current.status).toBe('waiting_approval')
+    const legacyId = legacy.approval!.requestId
+    const currentId = current.approval!.requestId
+    const keyL = wKey(W_A, W_A1)
+    const keyC = wKey(W_A, W_A2)
+    await pod.waitSuspended(keyL)
+    await pod.waitSuspended(keyC)
+    await pod.crash()
+
+    // The legacy row takes the shape written before migration 020: a source
+    // message with neither identity field.
+    const raw = new Database(dbPath)
+    try {
+      const row = raw
+        .prepare('SELECT source_message FROM pending_approvals WHERE request_id = ?')
+        .get(legacyId) as { source_message: string }
+      const source = JSON.parse(row.source_message) as Record<string, unknown>
+      expect(source.linkedUserId).toBe('linked-a')
+      expect(source.providerIdentity).toMatchObject({ providerUserId: W_A })
+      delete source.linkedUserId
+      delete source.providerIdentity
+      raw
+        .prepare('UPDATE pending_approvals SET source_message = ? WHERE request_id = ?')
+        .run(JSON.stringify(source), legacyId)
+    } finally {
+      raw.close()
+    }
+
+    pod = buildApprovalPod(dbPath, live)
+    try {
+      await pod.agent.bootstrap()
+      // Boot rehydrates both approvals; the pre-020 one is not discarded.
+      expect(
+        pod.agent
+          .getPendingApprovals()
+          .map(p => p.requestId)
+          .sort()
+      ).toEqual([legacyId, currentId].sort())
+      const [rowL] = (await pod.rows(keyL)).filter(r => r.state !== 'ended')
+      const [rowC] = (await pod.rows(keyC)).filter(r => r.state !== 'ended')
+      expect(rowL).toBeDefined()
+      expect(rowC).toBeDefined()
+
+      const endOp = vi.spyOn(pod.store, 'endObsoleteApprovalSession')
+      live.set(W_A, null)
+      await pod.agent.reconcileChannelIdentity(wFilter(W_A, null))
+      // Liveness witness: the same reconcile ended the post-020 approval of the sender.
+      expect(endOp.mock.calls.map(([arg]) => arg.sessionId)).toEqual([rowC!.id])
+      expect((await pod.rows(keyC))[0]).toMatchObject({
+        id: rowC!.id,
+        state: 'ended',
+        end_reason: 'identity_revoked',
+      })
+      // No reconcile filter matches the pre-020 approval: it stays pending.
+      expect(pod.agent.getPendingApprovals().map(p => p.requestId)).toEqual([legacyId])
+      expect(await pod.rows(keyL)).toEqual([rowL])
+
+      // An approve resumes it on the same session.
+      const llmCallsBefore = pod.llm.mock.calls.length
+      expect(await pod.agent.handleApproval(W_A, legacyId, false, 'telegram', W_A1)).toMatchObject({
+        success: true,
+      })
+      await vi.waitFor(async () =>
+        expect(await pod.rows(keyL)).toEqual([{ ...rowL!, state: 'idle' }])
+      )
+      expect(pod.llm.mock.calls.length).toBeGreaterThan(llmCallsBefore)
+      expect(pod.agent.getPendingApprovals()).toEqual([])
     } finally {
       await pod.shutdown()
     }

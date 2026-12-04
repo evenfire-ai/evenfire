@@ -9,7 +9,10 @@
  * `SessionProcessor`, `MessageQueue`, `CronScheduler`, cron dispatch and SQLite
  * store; stubs only for the LLM provider, the MCP `callTool` and the identity
  * resolver. At rest (nothing scheduled, no executor processing) the run checks
- * L-1, L-2, S-1, S-2 and S-5 against a reference model.
+ * L-1, L-2, S-1, S-2 and S-5 against a reference model. As on dev, a cold boot
+ * rehydrates every persisted approval without marking its key suspended, so S-1
+ * covers the approvals suspended in the running process, and no message is
+ * enqueued onto a key whose waiting approval was rehydrated.
  *
  * Outside the scope, as the spec states: `/bg` tasks (no command), a timeout
  * while another task is queued under the key (the timeout run checks L-1 and
@@ -520,11 +523,13 @@ function checkInvariants(m: Model, real: Real): void {
   }
   if (real.approvalTimeout !== undefined) return
 
-  // S-1: a waiting executor's key is suspended.
-  for (const key of waitingKeys) expect(suspended).toContain(key)
-  // L-1, L-2 and S-1 against the reference model.
+  // L-1, L-2 and S-1 against the reference model. S-1: the key of an approval
+  // suspended in this process is suspended; a rehydrated approval's key is not.
   const modelWaiting = [...m.keys].flatMap(([key, k]) => (k.waiting ? [key] : []))
-  expect([...suspended].sort()).toEqual([...modelWaiting].sort())
+  const modelSuspended = [...m.keys].flatMap(([key, k]) =>
+    k.waiting && k.waiting.gen === m.gen ? [key] : []
+  )
+  expect([...suspended].sort()).toEqual([...modelSuspended].sort())
   expect([...waitingKeys].sort()).toEqual([...modelWaiting].sort())
   for (const [key, k] of m.keys) {
     expect((processor.sessionQueues.get(key) ?? []).map(t => t.id)).toEqual(
@@ -559,7 +564,13 @@ class EnqueueCmd implements fc.AsyncCommand<Model, Real> {
     readonly lane: Lane,
     readonly plan: Plan | 'identity_fail'
   ) {}
-  check(): boolean {
+  check(m: Model): boolean {
+    // A key whose waiting approval was rehydrated is not suspended (as on
+    // dev), so a message enqueued onto it would race the pending approval.
+    if (this.lane !== 'cron0' && this.lane !== 'cron1') {
+      const waiting = m.keys.get(laneKey(m, this.lane))?.waiting
+      if (waiting && waiting.gen !== m.gen) return false
+    }
     // Only an external-channel message passes the pre-session identity gate.
     return this.plan !== 'identity_fail' || this.lane === 'ch0' || this.lane === 'ch1'
   }
@@ -770,14 +781,8 @@ class ColdBootCmd implements fc.AsyncCommand<Model, Real> {
     await settle(real)
     checkInvariants(m, real)
     await crashRuntime(real.rt)
-    // The reference rule: waiting tasks survive, queues do not. The waiting
-    // task of the origin-backed cron job does not survive either: its origin
-    // is an external channel and its persisted source message carries no
-    // linked user id and no provider identity, so boot discards or reaps it.
-    for (const k of m.keys.values()) {
-      k.queue = []
-      if (k.waiting?.lane === 'cronOrigin') k.waiting = null
-    }
+    // The reference rule, as on dev: every waiting task survives, queues do not.
+    for (const k of m.keys.values()) k.queue = []
     m.jobs = { cron0: null, cron1: null, cronOrigin: null }
     m.gen++
     real.plans.clear()
