@@ -2118,15 +2118,17 @@ describe('Channel attachment approval resume, revocation, races & scoping (S38, 
       ).run(nowSec, nowSec)
 
       const dispatcher = createDispatcher(db)
-      dispatch(
-        {
-          kind: 'update_session_state',
-          sessionId: 'sess-ended-r2a03',
-          state: 'idle',
-        },
-        dispatcher
-      )
-      dispatch(
+      await expect(
+        dispatch(
+          {
+            kind: 'update_session_state',
+            sessionId: 'sess-ended-r2a03',
+            state: 'idle',
+          },
+          dispatcher
+        )
+      ).resolves.toEqual({ ok: true })
+      await dispatch(
         {
           kind: 'update_session_state',
           sessionId: 'sess-live-r2a03',
