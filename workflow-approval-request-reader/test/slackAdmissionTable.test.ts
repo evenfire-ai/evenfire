@@ -97,8 +97,9 @@ async function waitForCount(items: unknown[], expected: number): Promise<void> {
 }
 
 // ---------------------------------------------------------------------------
-// Envelope builder. The key set of each shape is the one Slack sent in recorded
-// Events API deliveries; every id, name, URL and text below is generic.
+// Envelope builder. Each shape's key set was written by hand to match Slack Events API
+// deliveries as the author observed them. No capture file is committed, so the
+// repository cannot verify these shapes. Every id, name, URL and text below is generic.
 // ---------------------------------------------------------------------------
 
 type Ids = { eventId: string; ts: string; clientMsgId: string }
@@ -127,7 +128,7 @@ type Shape =
   | 'thread_broadcast'
   | 'app_mention_thread_broadcast'
 
-// Authorization entry as recorded: the app's bot user in the target's workspace.
+// Authorization entry as observed: the app's bot user in the target's workspace.
 const AUTH_BOT = {
   enterprise_id: null,
   is_bot: true,
@@ -135,21 +136,21 @@ const AUTH_BOT = {
   team_id: 'T123',
   user_id: BOT,
 }
-// Not recorded: every recorded delivery carried authorizations[].user_id.
+// Not observed: every observed delivery carried authorizations[].user_id.
 const AUTH_WITHOUT_USER_ID = {
   enterprise_id: null,
   is_bot: true,
   is_enterprise_install: false,
   team_id: 'T123',
 }
-// Not recorded: an authorization entry without the is_bot key.
+// Not observed: an authorization entry without the is_bot key.
 const AUTH_WITHOUT_IS_BOT = {
   enterprise_id: null,
   is_enterprise_install: false,
   team_id: 'T123',
   user_id: BOT,
 }
-// Not recorded: the only authorization belongs to another workspace and its bot.
+// Not observed: the only authorization belongs to another workspace and its bot.
 const AUTH_FOREIGN_TEAM = {
   enterprise_id: null,
   is_bot: true,
@@ -233,7 +234,7 @@ function twoFiles(options: { starred?: boolean } = {}): Array<Record<string, unk
   ]
 }
 
-// Thread root as recorded inside a thread_broadcast event; the app_mention copy's root
+// Thread root as observed inside a thread_broadcast event; the app_mention copy's root
 // also carries `subscribed`.
 function threadRoot(threadTs: string, appMention: boolean): Record<string, unknown> {
   return {
@@ -265,7 +266,7 @@ function slackEvent(input: {
   edited?: boolean
 }): Record<string, unknown> {
   const { shape, channel, text, ids } = input
-  // DM channel type was not recorded.
+  // DM channel type was not observed.
   const channelType = channel.startsWith('D') ? 'im' : channel.startsWith('G') ? 'group' : 'channel'
   const base = {
     blocks: richTextBlocks(text),
@@ -324,21 +325,21 @@ function slackEvent(input: {
         type: 'message',
       }
     case 'me_message':
-      // Not recorded: Slack sends /me posts as subtype me_message.
+      // Not observed: Slack sends /me posts as subtype me_message.
       return { ...message, subtype: 'me_message' }
     case 'channel_join':
-      // Not recorded.
+      // Not observed.
       return { ...message, subtype: 'channel_join' }
     case 'bot_message':
-      // Not recorded: a post made by an app carries bot_id.
+      // Not observed: a post made by an app carries bot_id.
       return { ...message, bot_id: 'B0FIXTURE01' }
     case 'thread_broadcast': {
-      // A thread reply also sent to the channel, as recorded: no `team` on the event.
+      // A thread reply also sent to the channel, as observed: no `team` on the event.
       const threadTs = input.threadTs ?? '1710004000.000001'
       return {
         ...base,
         channel_type: channelType,
-        // Not recorded: files on a reply also sent to the channel.
+        // Not observed: files on a reply also sent to the channel.
         ...(input.files ? { files: input.files } : {}),
         root: threadRoot(threadTs, false),
         subtype: 'thread_broadcast',
@@ -347,7 +348,7 @@ function slackEvent(input: {
       }
     }
     case 'app_mention_thread_broadcast': {
-      // The app_mention copy of the same reply, as recorded: same subtype, no `team`.
+      // The app_mention copy of the same reply, as observed: same subtype, no `team`.
       const threadTs = input.threadTs ?? '1710004000.000001'
       return {
         ...base,
@@ -377,7 +378,7 @@ function slackEnvelope(input: {
   return {
     api_app_id: 'A0FIXTURE01',
     authorizations: input.authorizations ?? [AUTH_BOT],
-    // Deliveries of app_mention events were recorded without the two context_* keys.
+    // Deliveries of app_mention events were observed without the two context_* keys.
     ...(isAppMention ? {} : { context_enterprise_id: null, context_team_id: 'T123' }),
     event: slackEvent(input),
     event_context: '4-fixture-event-context',
@@ -792,7 +793,7 @@ const ADMISSION_ROWS: AdmissionRow[] = [
     admitted: null,
   },
   {
-    // Not recorded: no delivery of an app_mention in a DM was captured. The row above is
+    // Not observed: no delivery of an app_mention in a DM was observed. The row above is
     // refused by normalizeSlackMessage; this one carries `edited`, passes it and reaches
     // the DM branch of slackCanUseEvent.
     title: 'mention required, DM, edited app_mention: refused',
@@ -917,7 +918,7 @@ it('the handoff body for a file message with a stripped mention equals the contr
 })
 
 it('an edited app_mention is admitted in a mention-gated channel', async () => {
-  // Shape of a recorded edit that added a mention: an app_mention that carries
+  // Shape of an observed edit that added a mention: an app_mention that carries
   // `edited`, with the original post's ts and client_msg_id.
   const ids = nextIds()
   const edited = slackEnvelope({
