@@ -108,9 +108,10 @@ See [Releases and upgrades](docs/deploy/releases-and-upgrades.md).
   an effect's result before the effect has run. Those tests otherwise fail
   only now and then. See "Tests that read an effect too early" in
   [desktop-app/README.md](desktop-app/README.md).
-- CI also gates dependency advisories: `npm audit` for every lockfile against
-  a reviewed baseline, on every pull request. A check of the React copy
-  bundled inside `next` and a Trivy scan of the Next.js app images run from
+- CI also runs three dependency checks; none is a required check. `npm audit`
+  checks every lockfile against a reviewed baseline on every pull request. A
+  check of the React copy bundled inside `next` and a Trivy scan of the
+  Next.js app images run from
   `.github/workflows/side-next-app-supply-chain.yml`: on a pull request only
   when it changes the Next.js apps or their other inputs, and in full on every
   push to `dev` and `main`. Lockfile scanners cannot see the React inside
