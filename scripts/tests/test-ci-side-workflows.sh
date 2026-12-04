@@ -1189,6 +1189,13 @@ when "wf-set" # <workflow> <dotted key> <YAML value>
   abort("#{rel}: #{dotted} is already #{new_value.inspect}") if parent[key] == new_value
   parent[key] = new_value
   write_wf(rel, doc)
+when "wf-delete" # <workflow> <dotted key>
+  rel, dotted = args
+  doc, = load_wf(rel)
+  parent, key = dig_parent(doc, dotted)
+  abort("#{rel}: #{dotted} is missing") unless parent.key?(key)
+  parent.delete(key)
+  write_wf(rel, doc)
 when "wf-add-path", "wf-remove-path" # <workflow> <pattern>
   rel, pattern = args
   doc, = load_wf(rel)
@@ -1395,6 +1402,46 @@ apply wf-set "$NEXT_WF" concurrency.group '${{ github.workflow }}'
 # shellcheck disable=SC2016 # a literal GitHub expression, not a shell one.
 expect_rejected 'concurrency group is "${{ github.workflow }}"'
 
+begin_case 'pull_request filtered by branches-ignore'
+apply wf-set "$NEXT_WF" on.pull_request.branches-ignore '[main]'
+expect_rejected 'pull_request has a branches filter (branches-ignore: ["main"])'
+
+begin_case 'push filtered by paths-ignore'
+apply wf-set "$NODE_WF" on.push.paths-ignore '["docs/**"]'
+expect_rejected 'push has a path filter (paths-ignore: ["docs/**"])'
+
+begin_case 'pull_request filtered by type'
+apply wf-set "$NEXT_WF" on.pull_request.types '[opened]'
+expect_rejected 'pull_request has ["types"], want only paths'
+
+begin_case 'push of tags'
+apply wf-set "$NODE_WF" on.push.tags '["v*"]'
+expect_rejected 'push has ["tags"], want only branches'
+
+begin_case 'workflow_dispatch with inputs'
+apply wf-set "$EGRESS_WF" on.workflow_dispatch '{inputs: {x: {type: string}}}'
+expect_rejected 'workflow_dispatch is {'
+
+begin_case 'a second job with an ordinary name'
+apply wf-add-job "$EGRESS_WF" extra Extra
+expect_rejected 'the jobs are ["nginx-egress-proxy-tls", "extra"], want only ["nginx-egress-proxy-tls"]'
+
+begin_case 'the side job renamed'
+apply wf-set "$EGRESS_WF" jobs.nginx-egress-proxy-tls.name 'Other'
+expect_rejected 'job nginx-egress-proxy-tls is named "Other", want a name starting with "Egress proxy TLS ("'
+
+begin_case 'push runs cancelled too'
+apply wf-set "$EGRESS_WF" concurrency.cancel-in-progress 'true'
+expect_rejected 'concurrency cancel-in-progress is true, want'
+
+begin_case 'the concurrency block removed'
+apply wf-delete "$NODE_WF" concurrency
+expect_rejected 'no workflow-level concurrency block'
+
+begin_case 'a concurrency key beyond group and cancel-in-progress'
+apply wf-set "$NEXT_WF" concurrency.extra 'x'
+expect_rejected 'concurrency has ["extra"], want only group and cancel-in-progress'
+
 # Rule 3: exact paths and <dir>/** only.
 begin_case 'a glob pattern'
 apply wf-add-path "$NODE_WF" 'mcp-host/*.json'
@@ -1521,6 +1568,56 @@ begin_case 'a new directory a docker --mount names'
 apply create scripts/newdir/data.txt $'x\n'
 apply wf-add-step "$NODE_WF" node-runtime-images '{name: New mount, run: "docker run --rm --mount type=bind,source=./scripts/newdir,target=/x alpine true"}'
 expect_rejected "scripts/newdir (mounted by the run: of step 'New mount') is not covered; want scripts/newdir/**"
+
+begin_case 'the context ignore-file candidate dropped'
+apply wf-remove-path "$NEXT_WF" .dockerignore
+expect_rejected '.dockerignore (ignore-file candidate for control-ui/Dockerfile, context .) is not listed'
+
+begin_case 'the workflow file itself dropped'
+apply wf-remove-path "$EGRESS_WF" .github/workflows/side-egress-proxy-tls.yml
+expect_rejected '.github/workflows/side-egress-proxy-tls.yml (the workflow file itself) is not covered'
+
+begin_case 'a transitive file: dependency'
+apply json-add-dependency packages/image-policy/package.json @clerum/display-field file:../display-field
+expect_rejected 'packages/display-field (file: dependency of packages/image-policy) is not covered'
+
+begin_case 'a new local action'
+apply create .github/actions/local-x/action.yml $'name: x\nruns: {using: composite, steps: []}\n'
+apply wf-add-step "$NODE_WF" node-runtime-images '{name: Local action, uses: ./.github/actions/local-x}'
+expect_rejected ".github/actions/local-x (local action used by step 'Local action') is not covered"
+
+begin_case 'a new working directory'
+apply create scripts/newdir/data.txt $'x\n'
+apply wf-add-step "$NODE_WF" node-runtime-images '{name: In newdir, working-directory: scripts/newdir, run: "true"}'
+expect_rejected "scripts/newdir (named in working-directory of step 'In newdir') is not covered"
+
+begin_case 'a script named after cd'
+apply create scripts/tests/new-smoke.cjs $'process.exit(0);\n'
+apply wf-add-step "$NODE_WF" node-runtime-images '{name: New smoke, run: "cd scripts/tests && node new-smoke.cjs"}'
+expect_rejected "scripts/tests/new-smoke.cjs (named in the run: of step 'New smoke') is not covered"
+
+begin_case 'a file sourced through an unknown variable'
+# shellcheck disable=SC2016 # a literal shell variable, read by the check.
+apply insert-after scripts/tests/test-nginx-egress-proxy-tls.sh '#!/usr/bin/env bash' 'source "$UNKNOWN/x.sh"'
+# shellcheck disable=SC2016 # a literal shell variable, read by the check.
+expect_rejected 'sources $UNKNOWN/x.sh, which resolves to no repository file'
+
+begin_case 'a matrix expression the check cannot expand'
+# shellcheck disable=SC2016 # a literal GitHub expression, not a shell one.
+apply wf-add-step "$NODE_WF" node-runtime-images "{name: Odd matrix, run: \"echo \${{ matrix['arch'] }}\"}"
+expect_rejected "the run: of step 'Odd matrix' holds a matrix expression the check cannot expand"
+
+begin_case 'a docker build with two contexts'
+apply wf-add-step "$NODE_WF" node-runtime-images '{name: Two contexts, run: "docker build -t x mcp-host scripts"}'
+expect_rejected "the docker build in step 'Two contexts' has the context arguments [\"mcp-host\", \"scripts\"], want one directory"
+
+begin_case 'npm ci where there is no package.json'
+apply wf-add-step "$EGRESS_WF" nginx-egress-proxy-tls '{name: No manifest, working-directory: scripts/tests, run: npm ci}'
+expect_rejected "npm installs in scripts/tests (step 'No manifest'), which has no package.json"
+
+begin_case 'the whole build context copied'
+apply insert-after mcp-host/Dockerfile "$HOST_COPY_ANCHOR" 'COPY . /tmp/all'
+expect_rejected 'the whole repository (COPY source in mcp-host/Dockerfile, context .) is an input, which no pattern can scope'
 
 if [ "$CASES_FAILED" -ne 0 ]; then
   echo "FAIL - $CASES_FAILED mutation case(s) did not behave" >&2
