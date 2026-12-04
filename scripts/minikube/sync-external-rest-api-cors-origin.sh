@@ -1,6 +1,30 @@
 #!/usr/bin/env bash
-# Align the profiles/external-rest-api browser origin with a branch profile's
-# Profile UI origin.
+# Align the profiles/external-rest-api browser origin and the URLs it publishes
+# to the desktop with a branch profile's own ports.
+#
+# The Profile UI origin is also written to
+# EXTERNAL_REST_API_DESKTOP_PROFILE_UI_BASE_URL, which external-rest-api
+# publishes as profileUiBaseUrl in GET /api/v1/desktop/environment. The minikube
+# overlay sets it to port 3001
+# (deploy/overlays/minikube/patches/external-rest-api-profile-ui-base.yaml);
+# left there, a branch profile would tell the desktop to open share links on a
+# Profile UI that is not the one it serves.
+#
+# The same response publishes externalRestApiBaseUrl
+# (EXTERNAL_REST_API_PUBLIC_BASE_URL) and rpcProxyBaseUrl
+# (EXTERNAL_REST_API_DESKTOP_RPC_PROXY_BASE_URL). deploy/base pins them to the
+# default port-forwards 8091 and 8094, but a branch profile forwards
+# external-rest-api and rpc-proxy on its own generated ports. The desktop drops
+# a discovery answer whose externalRestApiBaseUrl is not the REST it called, and
+# refuses a desktop sign-in code whose environment (also publicBaseUrl) is not
+# the one it started with, so both are rewritten to the profile's
+# EXTERNAL_REST_API_URL and RPC_PROXY_URL. All four values change in one patch
+# and one rollout.
+#
+# The overlay allows two origins (http://localhost:3001 and
+# http://127.0.0.1:3001) so the published one is accepted by this same pod. A
+# branch profile replaces that list with its single Profile UI origin, which is
+# also the origin it publishes, so the published origin stays allowed.
 #
 # WHY THIS EXISTS
 # The base manifest pins EXTERNAL_REST_API_CORS_ORIGIN to the default local
@@ -28,11 +52,12 @@
 # the reconcile after every apply is what keeps it.
 #
 # ORIGIN SOURCE
-# The origin comes only from the branch profile's own ports.env: PROFILE_UI_URL
-# first, then http://127.0.0.1:${PROFILE_UI_PORT}. An ambient PROFILE_UI_URL
-# (operator shell, wrapper, dotenv) must not diverge from that file, so a
-# disagreement is refused before any cluster call instead of being written onto
-# the profile Deployment.
+# Every value comes only from the branch profile's own ports.env: PROFILE_UI_URL
+# first, then http://127.0.0.1:${PROFILE_UI_PORT}; likewise EXTERNAL_REST_API_URL
+# / EXTERNAL_REST_API_PORT and RPC_PROXY_URL / RPC_PROXY_PORT. An ambient
+# PROFILE_UI_URL (operator shell, wrapper, dotenv) must not diverge from that
+# file, so a disagreement is refused before any cluster call instead of being
+# written onto the profile Deployment.
 #
 # NOT A BRANCH PROFILE -> NO-OP
 # A branch-owned profile always carries a persisted ports.env written by
@@ -49,6 +74,9 @@
 set -euo pipefail
 
 ENV_NAME="EXTERNAL_REST_API_CORS_ORIGIN"
+PROFILE_UI_BASE_ENV_NAME="EXTERNAL_REST_API_DESKTOP_PROFILE_UI_BASE_URL"
+PUBLIC_BASE_ENV_NAME="EXTERNAL_REST_API_PUBLIC_BASE_URL"
+RPC_PROXY_BASE_ENV_NAME="EXTERNAL_REST_API_DESKTOP_RPC_PROXY_BASE_URL"
 NAMESPACE="profiles"
 DEPLOYMENT="external-rest-api"
 CONTAINER="external-rest-api"
@@ -77,12 +105,16 @@ Options:
   --context <name>     Kubernetes context / Minikube profile (default: MINIKUBE_PROFILE)
   --ports-env <path>   Branch profile ports.env (default: CLERUM_PROFILE_PORTS_ENV or
                        $HOME/.cache/clerum/minikube-profiles/<profile>/ports.env)
-  --dry-run            Print the resolved Profile UI origin without patching the cluster
+  --dry-run            Print the resolved origins without patching the cluster
   -h, --help           Show this help
 
-The Deployment env value is resolved from the branch profile ports.env:
+Both EXTERNAL_REST_API_CORS_ORIGIN and EXTERNAL_REST_API_DESKTOP_PROFILE_UI_BASE_URL
+are set to the Profile UI origin, resolved from the branch profile ports.env:
   1. PROFILE_UI_URL from ports.env
   2. http://127.0.0.1:${PROFILE_UI_PORT} from the same file
+EXTERNAL_REST_API_PUBLIC_BASE_URL and EXTERNAL_REST_API_DESKTOP_RPC_PROXY_BASE_URL
+are set the same way from EXTERNAL_REST_API_URL / EXTERNAL_REST_API_PORT and
+RPC_PROXY_URL / RPC_PROXY_PORT.
 
 An ambient PROFILE_UI_URL that disagrees with that file is refused. Without a
 branch profile ports.env this is a no-op. Shared or protected contexts are
@@ -167,11 +199,11 @@ fi
 is_shared_or_protected_profile "${PROFILE}" &&
   die "refusing shared or protected context ${PROFILE}: a branch profile ports file is not its owner"
 
-resolve_profile_ui_origin() {
-  local origin port
-  origin="$(read_ports_env_value PROFILE_UI_URL)"
+resolve_ports_env_origin() {
+  local url_key="$1" port_key="$2" origin port
+  origin="$(read_ports_env_value "${url_key}")"
   if [[ -z "${origin}" ]]; then
-    port="$(read_ports_env_value PROFILE_UI_PORT)"
+    port="$(read_ports_env_value "${port_key}")"
     if [[ "${port}" =~ ^[0-9]{2,5}$ ]]; then
       origin="http://127.0.0.1:${port}"
     fi
@@ -180,23 +212,23 @@ resolve_profile_ui_origin() {
 }
 
 validate_origin() {
-  local origin="$1"
+  local label="$1" origin="$2"
   # Exactly what a browser sends in the Origin header: scheme, host and an
   # optional port. No wildcard, no path, no list, no whitespace.
   [[ "${origin}" =~ ^https?://[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?(:[0-9]{2,5})?$ ]] ||
-    die "refusing an unusable browser origin: ${origin}"
+    die "refusing an unusable ${label}: ${origin}"
 }
 
-# The env var is a literal value in the profile Deployment (see
-# deploy/base/profiles/external-rest-api.yaml), so the live value can be read
-# back and compared before writing.
-current_cors_origin() {
-  local jsonpath
-  jsonpath="{.spec.template.spec.containers[?(@.name==\"${CONTAINER}\")].env[?(@.name==\"${ENV_NAME}\")].value}"
+# All four env vars are literal values in the profile Deployment (see
+# deploy/base/profiles/external-rest-api.yaml and the minikube overlay patch),
+# so the live values can be read back and compared before writing.
+current_env_value() {
+  local name="$1" jsonpath
+  jsonpath="{.spec.template.spec.containers[?(@.name==\"${CONTAINER}\")].env[?(@.name==\"${name}\")].value}"
   "${KCTL[@]}" get deployment "${DEPLOYMENT}" -n "${NAMESPACE}" -o "jsonpath=${jsonpath}"
 }
 
-PROFILE_UI_ORIGIN="$(resolve_profile_ui_origin)"
+PROFILE_UI_ORIGIN="$(resolve_ports_env_origin PROFILE_UI_URL PROFILE_UI_PORT)"
 
 # The branch profile owns its Profile UI port. Refuse an ambient value that
 # disagrees with the file before any cluster call instead of writing it onto
@@ -207,10 +239,22 @@ fi
 
 [[ -n "${PROFILE_UI_ORIGIN}" ]] ||
   die "could not resolve PROFILE_UI_URL from ${PORTS_ENV}; the profile UI login origin is unknown"
-validate_origin "${PROFILE_UI_ORIGIN}"
+validate_origin 'browser origin' "${PROFILE_UI_ORIGIN}"
+
+EXTERNAL_REST_API_ORIGIN="$(resolve_ports_env_origin EXTERNAL_REST_API_URL EXTERNAL_REST_API_PORT)"
+[[ -n "${EXTERNAL_REST_API_ORIGIN}" ]] ||
+  die "could not resolve EXTERNAL_REST_API_URL from ${PORTS_ENV}; the desktop would drop every discovery answer"
+validate_origin 'External REST API URL' "${EXTERNAL_REST_API_ORIGIN}"
+
+RPC_PROXY_ORIGIN="$(resolve_ports_env_origin RPC_PROXY_URL RPC_PROXY_PORT)"
+[[ -n "${RPC_PROXY_ORIGIN}" ]] ||
+  die "could not resolve RPC_PROXY_URL from ${PORTS_ENV}; the desktop would be sent to the default rpc-proxy port"
+validate_origin 'RPC proxy URL' "${RPC_PROXY_ORIGIN}"
 
 log "Profile: ${PROFILE}"
 log "Profile UI origin: ${PROFILE_UI_ORIGIN}"
+log "External REST API URL: ${EXTERNAL_REST_API_ORIGIN}"
+log "RPC proxy URL: ${RPC_PROXY_ORIGIN}"
 
 if [[ "${DRY_RUN}" == "true" ]]; then
   log "Dry run complete; cluster unchanged"
@@ -223,18 +267,32 @@ if ! "${KCTL[@]}" get deployment "${DEPLOYMENT}" -n "${NAMESPACE}" >/dev/null 2>
   die "missing ${NAMESPACE}/${DEPLOYMENT}; apply the minikube overlay before syncing the profile UI origin"
 fi
 
-current_origin="$(current_cors_origin || true)"
-if [[ "${current_origin}" == "${PROFILE_UI_ORIGIN}" ]]; then
-  log "${NAMESPACE}/${DEPLOYMENT} ${ENV_NAME} already matches ${PROFILE_UI_ORIGIN}"
+SYNC_ENV_NAMES=("${ENV_NAME}" "${PROFILE_UI_BASE_ENV_NAME}" "${PUBLIC_BASE_ENV_NAME}" "${RPC_PROXY_BASE_ENV_NAME}")
+SYNC_ENV_VALUES=("${PROFILE_UI_ORIGIN}" "${PROFILE_UI_ORIGIN}" "${EXTERNAL_REST_API_ORIGIN}" "${RPC_PROXY_ORIGIN}")
+
+in_sync=true
+env_entries=""
+previous_values=""
+for i in "${!SYNC_ENV_NAMES[@]}"; do
+  name="${SYNC_ENV_NAMES[$i]}"
+  wanted="${SYNC_ENV_VALUES[$i]}"
+  current="$(current_env_value "${name}" || true)"
+  [[ "${current}" == "${wanted}" ]] || in_sync=false
+  env_entries+="${env_entries:+,}$(printf '{"name":"%s","value":"%s"}' "${name}" "${wanted}")"
+  previous_values+="${previous_values:+, }${name} (was '${current:-<unset>}')"
+done
+
+if [[ "${in_sync}" == "true" ]]; then
+  log "${NAMESPACE}/${DEPLOYMENT} ${SYNC_ENV_NAMES[*]} already match the branch profile"
   exit 0
 fi
 
-# Strategic merge so the env entry is replaced BY NAME and every other env
+# Strategic merge so each env entry is replaced BY NAME and every other env
 # entry the overlay manages stays untouched.
-patch_payload="$(printf '{"spec":{"template":{"spec":{"containers":[{"name":"%s","env":[{"name":"%s","value":"%s"}]}]}}}}' \
-  "${CONTAINER}" "${ENV_NAME}" "${PROFILE_UI_ORIGIN}")"
+patch_payload="$(printf '{"spec":{"template":{"spec":{"containers":[{"name":"%s","env":[%s]}]}}}}' \
+  "${CONTAINER}" "${env_entries}")"
 
-log "Patching ${NAMESPACE}/${DEPLOYMENT} ${ENV_NAME} (was '${current_origin:-<unset>}')"
+log "Patching ${NAMESPACE}/${DEPLOYMENT} ${previous_values}"
 "${KCTL[@]}" patch deployment "${DEPLOYMENT}" -n "${NAMESPACE}" \
   --type=strategic --patch "${patch_payload}" >/dev/null
 
@@ -242,4 +300,4 @@ log "Waiting for the ${NAMESPACE}/${DEPLOYMENT} rollout"
 "${KCTL[@]}" rollout status "deployment/${DEPLOYMENT}" -n "${NAMESPACE}" \
   --timeout="${ROLLOUT_TIMEOUT_SECONDS}s" >/dev/null
 
-log "Profile UI origin synced on ${NAMESPACE}/${DEPLOYMENT}"
+log "Branch profile origins synced on ${NAMESPACE}/${DEPLOYMENT}"

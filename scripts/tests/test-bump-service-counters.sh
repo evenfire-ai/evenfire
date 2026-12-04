@@ -185,6 +185,39 @@ else
   fail "the real manifest follows the jwt consumers: $output"
 fi
 
+# A desktop-app-links change bumps the roots that declare it, read from the real package.json
+# files: external-rest-api, whose desktop discovery imports it, and profile-ui. control-ui and
+# rpc-proxy do not declare it and keep their counters.
+new_fixture links
+for root in control-ui external-rest-api profile-ui rpc-proxy desktop-app packages/desktop-app-links; do
+  mkdir -p "$root"
+  cp "$REPO_ROOT/$root/package.json" "$root/"
+done
+cp "$REPO_ROOT/external-rest-api/src/releaseManifest.ts" external-rest-api/src/
+echo 'module.exports = { revision: 1 }' >packages/desktop-app-links/index.cjs
+commit_all 'the real package manifests'
+checkpoint="$(git rev-parse HEAD)"
+echo 'module.exports = { revision: 2 }' >packages/desktop-app-links/index.cjs
+commit_all 'a desktop-app-links change'
+want=''
+for root in external-rest-api profile-ui; do
+  version="$(version_of "$root")"
+  want="$want${want:+$'\n'}$root/package.json: $version -> $(next_patch "$version")"
+done
+run_bump --since "$checkpoint"
+expect_out 'a desktop-app-links change bumps its consumers' 0 "$want"
+want_changed='external-rest-api/package.json external-rest-api/src/releaseManifest.ts profile-ui/package.json'
+if [ "$(changed)" = "$want_changed" ]; then
+  pass
+else
+  fail "a desktop-app-links change leaves non-consumers alone: changed [$(changed)], want [$want_changed]"
+fi
+if output="$(node scripts/release/update-desktop-release-manifest.mjs --validate-only 2>&1)"; then
+  pass
+else
+  fail "the real manifest follows the desktop-app-links consumers: $output"
+fi
+
 # packages/workflow-sdk carries a prerelease. A bump raises the patch and keeps the suffix, and the
 # raised counter orders above the release's, so a second run leaves it.
 new_fixture prerelease packages/workflow-sdk
@@ -636,5 +669,5 @@ else
 fi
 
 printf 'bump-service-counters: %d checks, %d failed\n' "$TESTS_RUN" "$TESTS_FAILED"
-[ "$TESTS_RUN" -eq 50 ] || { echo "FAIL: expected 50 checks, ran $TESTS_RUN" >&2; exit 1; }
+[ "$TESTS_RUN" -eq 53 ] || { echo "FAIL: expected 53 checks, ran $TESTS_RUN" >&2; exit 1; }
 [ "$TESTS_FAILED" -eq 0 ]
