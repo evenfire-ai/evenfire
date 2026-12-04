@@ -2055,7 +2055,6 @@ export class ChannelReader {
               if (providerEventKey) {
                 this.processedProviderEvents.set(providerEventKey, { seenAt: Date.now() })
               }
-              this.clearPendingApprovalForSender(msg)
               await this.sendUnresolvedSenderNotice(msg)
             }
             console.warn(
@@ -2543,19 +2542,6 @@ export class ChannelReader {
     for (const [key, pending] of this.pendingApprovals) {
       if (
         pending.taskId === taskId &&
-        this.pendingApprovalChannelScope(pending.originalMessage) === channelScope
-      ) {
-        pending.stopResultPollingFallback?.()
-        this.pendingApprovals.delete(key)
-      }
-    }
-  }
-
-  private clearPendingApprovalForSender(msg: Message): void {
-    const channelScope = this.pendingApprovalChannelScope(msg)
-    for (const [key, pending] of this.pendingApprovals) {
-      if (
-        pending.originalMessage.sender === msg.sender &&
         this.pendingApprovalChannelScope(pending.originalMessage) === channelScope
       ) {
         pending.stopResultPollingFallback?.()
