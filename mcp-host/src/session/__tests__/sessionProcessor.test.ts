@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { TaskLifecycle } from '../../lifecycle/taskLifecycle'
 import type { Task } from '../../queue/types'
-import { SessionProcessor } from '../sessionProcessor'
+import { type SessionHold, SessionProcessor } from '../sessionProcessor'
 
 function createTask(id: string, sender: string = 'user-1'): Task {
   return {
@@ -26,13 +26,13 @@ function createTask(id: string, sender: string = 'user-1'): Task {
 describe('SessionProcessor', () => {
   let processor: SessionProcessor
   let executedTasks: string[]
-  let executor: (task: Task) => Promise<boolean>
+  let executor: (task: Task) => Promise<SessionHold | false>
   let lifecycle: TaskLifecycle
 
   beforeEach(() => {
     executedTasks = []
     lifecycle = new TaskLifecycle()
-    executor = async (task: Task): Promise<boolean> => {
+    executor = async (task: Task): Promise<SessionHold | false> => {
       executedTasks.push(task.id)
       return false
     }
@@ -42,7 +42,7 @@ describe('SessionProcessor', () => {
   it('should process a single task', async () => {
     const lc = new TaskLifecycle()
     const done = new Promise<void>(resolve => {
-      executor = async (task): Promise<boolean> => {
+      executor = async (task): Promise<SessionHold | false> => {
         executedTasks.push(task.id)
         resolve()
         return false
@@ -66,7 +66,7 @@ describe('SessionProcessor', () => {
       resolveT2 = r
     })
 
-    executor = async (task): Promise<boolean> => {
+    executor = async (task): Promise<SessionHold | false> => {
       order.push(`start:${task.id}`)
       if (task.id === 't1') {
         await new Promise(r => setTimeout(r, 50))
@@ -99,7 +99,7 @@ describe('SessionProcessor', () => {
       resolveAll = r
     })
 
-    executor = async (task): Promise<boolean> => {
+    executor = async (task): Promise<SessionHold | false> => {
       running.push(task.id)
       maxConcurrent = Math.max(maxConcurrent, running.length)
       await new Promise(r => setTimeout(r, 50))
@@ -132,7 +132,7 @@ describe('SessionProcessor', () => {
       resolveAll = r
     })
 
-    executor = async (task): Promise<boolean> => {
+    executor = async (task): Promise<SessionHold | false> => {
       running.push(task.id)
       maxConcurrent = Math.max(maxConcurrent, running.length)
       await new Promise(r => setTimeout(r, 30))
@@ -164,7 +164,7 @@ describe('SessionProcessor', () => {
       resolveAll = r
     })
 
-    executor = async (task): Promise<boolean> => {
+    executor = async (task): Promise<SessionHold | false> => {
       if (task.id === 't1') throw new Error('boom')
       completed++
       if (completed === 1) resolveAll()
@@ -224,7 +224,7 @@ describe('SessionProcessor dispatch spacing', () => {
   it('does not dispatch a task cancelled during the delay', async () => {
     vi.useFakeTimers()
     const lifecycle = new TaskLifecycle()
-    const execute = vi.fn(async () => false)
+    const execute = vi.fn(async (): Promise<SessionHold | false> => false)
     const processor = new SessionProcessor({
       maxConcurrent: 2,
       taskDelayMs: 100,
@@ -241,5 +241,129 @@ describe('SessionProcessor dispatch spacing', () => {
     await vi.advanceTimersByTimeAsync(100)
     expect(execute).toHaveBeenCalledTimes(1)
     expect(vi.getTimerCount()).toBe(0)
+  })
+})
+
+describe('SessionProcessor session holds', () => {
+  function held(processor: SessionProcessor, key: string): boolean {
+    return (processor as unknown as { suspendedSessions: Set<string> }).suspendedSessions.has(key)
+  }
+
+  /** Drains the microtask queue (and one macrotask turn). */
+  async function drain(): Promise<void> {
+    await new Promise(resolve => setImmediate(resolve))
+  }
+
+  function deferred(): { promise: Promise<void>; resolve: () => void } {
+    let resolve!: () => void
+    const promise = new Promise<void>(r => {
+      resolve = r
+    })
+    return { promise, resolve }
+  }
+
+  function setup(executor: (task: Task) => Promise<SessionHold | false>) {
+    const lifecycle = new TaskLifecycle()
+    const execute = vi.fn(executor)
+    const processor = new SessionProcessor({ maxConcurrent: 3, executor: execute, lifecycle })
+    const enqueue = (key: string, id: string): Task => {
+      const task = createTask(id)
+      lifecycle.register(task)
+      processor.enqueue(key, task)
+      return task
+    }
+    const ran = () => execute.mock.calls.map(([task]) => task.id)
+    return { processor, lifecycle, execute, enqueue, ran }
+  }
+
+  it('a hold whose completion is already resolved', async () => {
+    const { processor, enqueue, ran } = setup(async task =>
+      task.id === 'a1' ? { until: Promise.resolve() } : false
+    )
+    enqueue('k1', 'a1')
+    enqueue('k1', 'a2')
+    // Witness: the first task was dispatched; the second waits behind it.
+    expect(ran()).toEqual(['a1'])
+    await drain()
+    expect(held(processor, 'k1')).toBe(false)
+    expect(ran()).toEqual(['a1', 'a2'])
+  })
+
+  it('a task enqueued between the resolution and the release', async () => {
+    const hold = deferred()
+    const { processor, enqueue, ran } = setup(async task =>
+      task.id === 'a1' ? { until: hold.promise } : false
+    )
+    enqueue('k1', 'a1')
+    await drain()
+    expect(held(processor, 'k1')).toBe(true)
+    expect(ran()).toEqual(['a1'])
+    // Same tick: the completion resolves and a message of the session arrives
+    // before the release callback has run.
+    hold.resolve()
+    enqueue('k1', 'b1')
+    expect(ran()).toEqual(['a1'])
+    await drain()
+    expect(held(processor, 'k1')).toBe(false)
+    // The release dispatched it, once.
+    expect(ran()).toEqual(['a1', 'b1'])
+    await drain()
+    expect(ran()).toEqual(['a1', 'b1'])
+  })
+
+  it('false and a rejection hold nothing', async () => {
+    const { processor, enqueue, ran } = setup(async task => {
+      if (task.id === 'r1') throw new Error('executor failed')
+      return false
+    })
+    const failed: string[] = []
+    processor.on('task:failed', (e: { task: Task }) => failed.push(e.task.id))
+    enqueue('k1', 'f1')
+    enqueue('k1', 'f2')
+    await drain()
+    expect(ran()).toEqual(['f1', 'f2'])
+    expect(held(processor, 'k1')).toBe(false)
+    enqueue('k2', 'r1')
+    enqueue('k2', 'r2')
+    await drain()
+    // Witness: the rejection was observed; the next task of its session ran.
+    expect(failed).toEqual(['r1'])
+    expect(ran()).toEqual(['f1', 'f2', 'r1', 'r2'])
+    expect(held(processor, 'k2')).toBe(false)
+  })
+
+  it('`holdSuspendedSession(key, until)` holds until `until` resolves', async () => {
+    const hold = deferred()
+    const { processor, enqueue, ran } = setup(async () => false)
+    processor.holdSuspendedSession('k1', hold.promise)
+    enqueue('k1', 'h1')
+    enqueue('k2', 'o1')
+    await drain()
+    // Witness: the processor dispatched the other session's task.
+    expect(ran()).toEqual(['o1'])
+    expect(held(processor, 'k1')).toBe(true)
+    hold.resolve()
+    await drain()
+    expect(held(processor, 'k1')).toBe(false)
+    expect(ran()).toEqual(['o1', 'h1'])
+  })
+
+  it('a suspended task holds the key it was dispatched under', async () => {
+    const hold = deferred()
+    const { processor, enqueue, execute, ran } = setup(async task =>
+      task.id === 's1' ? { until: hold.promise } : false
+    )
+    enqueue('k1', 's1')
+    enqueue('k1', 's2')
+    enqueue('k2', 'o1')
+    await drain()
+    expect(held(processor, 'k1')).toBe(true)
+    expect(execute).toHaveBeenCalledTimes(2)
+    expect(ran()).toEqual(['s1', 'o1'])
+    hold.resolve()
+    await drain()
+    expect(execute).toHaveBeenCalledTimes(3)
+    expect(ran()).toEqual(['s1', 'o1', 's2'])
+    expect(held(processor, 'k1')).toBe(false)
   })
 })

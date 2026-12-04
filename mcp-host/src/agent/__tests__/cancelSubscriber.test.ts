@@ -101,7 +101,7 @@ describe('AgentStateMachine cancel subscriber', () => {
   })
 
   // ── 2. Waiting-approval branch ──────────────────────────────────────────────
-  it('waiting_approval branch: clears timer, approvalMap, pending_approval, releases session, aborts, deletes executor', () => {
+  it('waiting_approval branch: clears timer, approvalMap, pending_approval, aborts, deletes executor', () => {
     const timerId = setTimeout(() => {}, 60_000)
 
     const task = makeTask('t2')
@@ -121,7 +121,6 @@ describe('AgentStateMachine cancel subscriber', () => {
     ;(agent as any).approvalMap.set('r2', { taskId: 't2', timerId, registeredAt: new Date() })
 
     const cancelSpy = vi.spyOn(agent.getConversationManager(), 'cancelTurnBySessionKey')
-    const releaseSpy = vi.spyOn(agent as any, 'releaseSessionForTask').mockImplementation(() => {})
 
     lc.register(task as any)
     lc.transition('t2', 'processing', 'dispatched')
@@ -132,8 +131,6 @@ describe('AgentStateMachine cancel subscriber', () => {
     expect((agent as any).approvalMap.has('r2')).toBe(false)
     // conversationManager.cancelTurnBySessionKey called (BUG-9: was clearPendingApproval)
     expect(cancelSpy).toHaveBeenCalled()
-    // session released
-    expect(releaseSpy).toHaveBeenCalled()
     // abort called
     expect(mockExecutor.abort).toHaveBeenCalledOnce()
     // executor deleted (no finally will run for a suspended executor)

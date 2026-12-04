@@ -4,15 +4,25 @@ import type { TaskLifecycle } from '../lifecycle/taskLifecycle'
 import { logger } from '../logger'
 import type { Task } from '../queue/types'
 
+/**
+ * A task that suspended on an approval request holds its session until
+ * `until` resolves, when the task's executor ends. An object, not a bare
+ * promise: a promise resolved with a promise would adopt it.
+ */
+export interface SessionHold {
+  until: Promise<void>
+}
+
 export interface SessionProcessorConfig {
   maxConcurrent: number
   /** Minimum interval between task dispatches, not between tool iterations. */
   taskDelayMs?: number
   /**
-   * Execute a task. Returns true if the session should stay locked
-   * (e.g., task is awaiting approval), false if the session is free.
+   * Execute a task. Resolves to a `SessionHold` when the task suspended
+   * (awaiting approval): no other task of the session starts until the hold's
+   * `until` resolves. Resolves to `false` when the session is free.
    */
-  executor: (task: Task) => Promise<boolean>
+  executor: (task: Task) => Promise<SessionHold | false>
   /** Required for check-before-dispatch tombstone pattern (spec §4.3, §5.1). */
   lifecycle: TaskLifecycle
   /**
@@ -209,13 +219,14 @@ export class SessionProcessor extends EventEmitter {
   private runExecutor(sessionKey: string, task: Task): void {
     this.config
       .executor(task)
-      .then(suspended => {
+      .then(hold => {
         // TaskLifecycle is now authoritative — removed task.status === 'cancelled' band-aid (spec §4.3)
-        if (suspended) {
-          // Task is awaiting approval — keep session locked so no new tasks
-          // can corrupt the conversation. Move from active to suspended.
+        if (hold) {
+          // Task is awaiting approval — hold the key it was dispatched under
+          // until its executor ends, so no new task can corrupt the
+          // conversation. Move from active to suspended.
           this.activeSessions.delete(sessionKey)
-          this.suspendedSessions.add(sessionKey)
+          this.holdSuspendedSession(sessionKey, hold.until)
           this.emit('task:suspended', { sessionKey, task })
         } else {
           this.activeSessions.delete(sessionKey)
@@ -233,21 +244,20 @@ export class SessionProcessor extends EventEmitter {
   }
 
   /**
-   * Lock a session whose request is already waiting, so no task of that
-   * session starts until the request is resolved. Boot calls it for every
-   * rehydrated request; `releaseSuspendedSession` removes the lock.
+   * Hold a session whose task waits on an approval request: no task of that
+   * session starts until `until` resolves, which happens when the holder's
+   * executor ends (resume, deny, cancel or abort). The hold is then removed
+   * and the session's queued tasks may start. A suspended dispatch and boot,
+   * for every rehydrated request, are the two callers; nothing else removes
+   * a hold. One holder per key at a time: a task of the key is dispatched only
+   * when the key is neither active nor held.
    */
-  lockSuspendedSession(sessionKey: string): void {
+  holdSuspendedSession(sessionKey: string, until: Promise<void>): void {
     this.suspendedSessions.add(sessionKey)
-  }
-
-  /**
-   * Release a suspended session (called when approval resolves).
-   * Allows queued tasks for that session to proceed.
-   */
-  releaseSuspendedSession(sessionKey: string): void {
-    this.suspendedSessions.delete(sessionKey)
-    this.tryProcessNext()
+    void until.then(() => {
+      this.suspendedSessions.delete(sessionKey)
+      this.tryProcessNext()
+    })
   }
 
   /**

@@ -305,8 +305,8 @@ describe('S28: boot locks the session of every rehydrated request (X21)', () => 
     await expect(b.agent.bootstrap()).resolves.toBeUndefined()
     // Witness: the request was rehydrated, so the lock step was reached.
     expect(b.agent.getPendingApprovals().map(x => x.requestId)).toEqual([requestId])
-    // A processor set after boot holds no lock: the release of a lock nobody
-    // took is a no-op, and a message of another session runs.
+    // A processor set after boot holds nothing: boot had no processor to hold
+    // the session in, and a message of another session runs.
     const processor = new SessionProcessor({
       maxConcurrent: 4,
       executor: task => {

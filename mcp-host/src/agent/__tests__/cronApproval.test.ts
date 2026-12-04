@@ -9,7 +9,7 @@ import { runToolUseLoop } from '../../core/orchestration/toolUseLoop'
 import { TaskLifecycle } from '../../lifecycle/taskLifecycle'
 import { MessageQueue } from '../../queue/messageQueue'
 import type { Task } from '../../queue/types'
-import { SessionProcessor } from '../../session'
+import { SessionProcessor, serializeSessionKey } from '../../session'
 import { type PendingCronResult, wireCronDispatch } from '../cronDispatch'
 import { CronScheduler } from '../cronScheduler'
 import { AgentStateMachine } from '../stateMachine'
@@ -277,5 +277,87 @@ describe('Cron approval scope — differential contract (issue #529)', () => {
     expect(approvalGateConstructs.unified).toBe(unifiedBeforeCron)
     expect(approvalGateConstructs.approval).toBe(approvalBeforeCron)
     expect(pendingCronResults.has(`${cronTask!.id}:approval`)).toBe(false)
+  })
+
+  describe('session holds of a cron card (X2)', () => {
+    function heldKeys(): string[] {
+      return [
+        ...(sessionProcessor as unknown as { suspendedSessions: Set<string> }).suspendedSessions,
+      ]
+    }
+
+    function startedTasks(): string[] {
+      const started: string[] = []
+      sessionProcessor.on('task:started', (e: { task: Task }) => started.push(e.task.id))
+      return started
+    }
+
+    it('a cron card with origin holds and releases its key', async () => {
+      // The result the stateless cron_manage gate produces for a cron task.
+      ;(runToolUseLoop as ReturnType<typeof vi.fn>)
+        .mockResolvedValueOnce(needApprovalResult)
+        .mockResolvedValue(successResult)
+      const started = startedTasks()
+      const key = serializeSessionKey({
+        userId: origin.sender,
+        channelType: origin.channelType,
+        channelId: origin.channelId,
+      })
+
+      const job = scheduler.createJob('Gated', '0 * * * *', 'gated run', undefined, origin)
+      const cronTask = scheduler.triggerJob(job!.id)!
+      await vi.waitFor(() =>
+        expect(agent.getPendingApprovals().map(a => a.requestId)).toEqual(['req-gated-1'])
+      )
+      expect(heldKeys()).toEqual([key])
+
+      const channelTask: Task = {
+        ...createChannelTask(origin.sender),
+        id: 'channel-same-key',
+        sourceMessage: {
+          ...createChannelTask(origin.sender).sourceMessage!,
+          channelId: origin.channelId,
+        },
+      }
+      lifecycle.register(channelTask)
+      sessionProcessor.enqueue(key, channelTask)
+      await new Promise(resolve => setTimeout(resolve, 50))
+      expect(started).toEqual([cronTask.id])
+
+      expect(
+        await agent.handleApproval(
+          origin.sender,
+          'req-gated-1',
+          false,
+          origin.channelType,
+          origin.channelId
+        )
+      ).toEqual({ success: true })
+      await vi.waitFor(() => expect(lifecycle.get(channelTask.id)?.status).toBe('completed'))
+      expect(lifecycle.get(cronTask.id)?.status).toBe('completed')
+      expect(started).toEqual([cronTask.id, channelTask.id])
+      expect(heldKeys()).toEqual([])
+    })
+
+    it('a cron card without origin releases its job key', async () => {
+      ;(runToolUseLoop as ReturnType<typeof vi.fn>)
+        .mockResolvedValueOnce(needApprovalResult)
+        .mockResolvedValue(successResult)
+      const started = startedTasks()
+
+      const job = scheduler.createJob('Gated anonymous', '0 * * * *', 'gated run')
+      const first = scheduler.triggerJob(job!.id)!
+      await vi.waitFor(() =>
+        expect(agent.getPendingApprovals().map(a => a.requestId)).toEqual(['req-gated-1'])
+      )
+      expect(heldKeys()).toEqual([`system:cron:${job!.id}:default`])
+
+      expect(await agent.handleDenial('any-user', 'req-gated-1')).toEqual({ success: true })
+      expect(heldKeys()).toEqual([])
+      const second = scheduler.triggerJob(job!.id)!
+      await vi.waitFor(() => expect(lifecycle.get(second.id)?.status).toBe('completed'))
+      expect(started).toEqual([first.id, second.id])
+      expect(runToolUseLoop).toHaveBeenCalledTimes(2)
+    })
   })
 })
