@@ -1225,7 +1225,6 @@ describe('Channel attachment continuity, formats, titles, cold restart & limits 
  */
 describe('R1-L20: a cron suspension is released under the executor session key (L20-T2..T6)', () => {
   const TOOL = 'monday__list_boards'
-  const ANONYMOUS_KEY = 'anonymous:internal:default:default'
   /**
    * The user an origin-less cron approval is decided as. Its binding carries no
    * user (`buildApprovalBinding(task.sourceMessage)`), so a decision is accepted
