@@ -118,6 +118,8 @@ const CAUSES = [
 type Cause = (typeof CAUSES)[number]
 /** Runs in which each S8 cause was observed, over both seeds. */
 const causeCounts = Object.fromEntries(CAUSES.map(c => [c, 0])) as Record<Cause, number>
+/** Loop stops whose tick joined a delivery already in flight, over both seeds. */
+let joinedStoppingTicks = 0
 
 /** Liveness witnesses, per seed: each check ran on inputs that could break it. */
 const witness = {
@@ -203,6 +205,8 @@ interface Real {
   pendingSleeps: number
   lastStop: LoopStop | undefined
   tickFailure: TickFailure | undefined
+  /** `seq` when the current loop tick woke from its sleep. */
+  tickStartSeq: number
   latch: boolean
   latchTerminal: boolean
   answerShown: boolean
@@ -367,9 +371,17 @@ function onLog(r: Real, line: unknown): void {
   }
   switch (msg) {
     case 'result_poll_deadline_reached': {
-      const lastLoopRead = [...r.reads]
+      // The read the stopping tick awaited: its own, or, when it joined the
+      // delivery already in flight, the last non-handler read issued before it woke.
+      let lastLoopRead = [...r.reads]
         .reverse()
-        .find(read => read.owner === 'loop' && read.gen === r.loopGen)
+        .find(read => read.owner === 'loop' && read.seq > r.tickStartSeq)
+      if (!lastLoopRead) {
+        lastLoopRead = [...r.reads]
+          .reverse()
+          .find(read => read.owner !== 'handler' && read.seq < r.tickStartSeq)
+        joinedStoppingTicks += 1
+      }
       r.stoppedGen = r.loopGen
       r.lastStop = { seq: ++r.seq, gen: r.loopGen, lastLoopRead, tickFailure: r.tickFailure }
       witness.deadlineLogs += 1
@@ -435,6 +447,7 @@ function newReal(s: fc.Scheduler, channel: ChannelType, m: Model): Real {
     pendingSleeps: 0,
     lastStop: undefined,
     tickFailure: undefined,
+    tickStartSeq: 0,
     latch: false,
     latchTerminal: false,
     answerShown: false,
@@ -495,7 +508,6 @@ async function setup(s: fc.Scheduler, channel: ChannelType, m: Model): Promise<R
     if (owner === 'loop') {
       witness.loopReads += 1
       r.loopReads += 1
-      r.tickFailure = undefined
       // S-c, L1b: a stopped loop reads nothing until a restart request starts a new one.
       if (r.stoppedGen === r.loopGen) violation(r, 'S-c: a loop read after its deadline log')
     } else if (owner === 'handler') {
@@ -1188,6 +1200,9 @@ describe('progress run model', () => {
       owner.pendingSleeps += 1
       return fakeSetTimeout(() => {
         owner.pendingSleeps -= 1
+        // A tick starts: its failure and the read it awaits are its own.
+        owner.tickFailure = undefined
+        owner.tickStartSeq = ++owner.seq
         fn(...rest)
       }, ms)
     }) as typeof setTimeout
@@ -1208,7 +1223,8 @@ describe('progress run model', () => {
     process.stdout.write(
       `S8 cause counts over the seeds: ${JSON.stringify(causeCounts)}\n` +
         `S8 causes reached: ${reached.join(', ') || 'none'}\n` +
-        `S8 causes not reached: ${notReached.join(', ') || 'none'}\n`
+        `S8 causes not reached: ${notReached.join(', ') || 'none'}\n` +
+        `Loop stops whose tick joined an in-flight delivery: ${joinedStoppingTicks}\n`
     )
   })
 
