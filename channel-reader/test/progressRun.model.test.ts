@@ -1745,6 +1745,9 @@ describe('progress run model', () => {
     'holds the run invariants under any order of events and resolutions (seed %i)',
     async seed => {
       let runs = 0
+      const causesBefore = { ...causeCounts }
+      // Wall time per seed (the clock is faked; hrtime is not).
+      const startedAt = process.hrtime.bigint()
       await fc.assert(
         fc.asyncProperty(
           fc.scheduler(),
@@ -1810,6 +1813,13 @@ describe('progress run model', () => {
         { numRuns: NUM_RUNS, seed }
       )
       expect(runs).toBe(NUM_RUNS)
+      const seedCauses = Object.fromEntries(CAUSES.map(c => [c, causeCounts[c] - causesBefore[c]]))
+      const seconds = Number(process.hrtime.bigint() - startedAt) / 1e9
+      process.stdout.write(
+        `Seed ${seed}: ${runs} runs in ${seconds.toFixed(1)} s\n` +
+          `Seed ${seed} S8 cause counts: ${JSON.stringify(seedCauses)}\n` +
+          `Seed ${seed} witnesses: ${JSON.stringify(witness)}\n`
+      )
       // Liveness witnesses: each check ran on inputs that could break it.
       for (const [name, count] of Object.entries(witness)) {
         expect(count, `witness ${name}`).toBeGreaterThan(0)
