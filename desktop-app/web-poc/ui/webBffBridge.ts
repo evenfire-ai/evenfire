@@ -88,27 +88,30 @@ export function installWebBffBridge(): void {
       },
       getDependenciesHealth: () => bffGet('/auth/health'),
       getRuntimeConfigState: () => bffGet('/auth/runtime-config'),
-      selectRuntimeConfig: () => bffGet('/auth/runtime-config'),
-      selectRuntimeConfigForHandoff: async () => ({
-        selected: true,
-        state: await bffGet('/auth/runtime-config'),
-      }),
+      selectRuntimeConfig: (optionId: string) =>
+        bffPost('/auth/runtime-config/select', { optionId }),
+      selectRuntimeConfigForHandoff: async (optionId: string) => {
+        const runtimeConfigState = await bffPost('/auth/runtime-config/select', { optionId })
+        return { runtimeConfigState, sessionGeneration: 1 }
+      },
       clearRuntimeConfigSelection: () => bffGet('/auth/runtime-config'),
       saveRuntimeConfig: (cfg: {
         appName?: string
         externalRestApiBaseUrl: string
         rpcProxyBaseUrl?: string
       }) => bffPost('/auth/runtime-config', cfg),
-      deleteRuntimeConfig: () => bffGet('/auth/runtime-config'),
+      deleteRuntimeConfig: (optionId: string) =>
+        bffPost('/auth/runtime-config/delete', { optionId }),
       googleLogin: () => Promise.reject(new Error('Use email and password in this local Web POC.')),
       passwordLogin: (email: string, password: string) =>
         bffPost('/auth/password-login', { email, password }),
       getLoginMethods: () => bffGet('/auth/login-methods'),
       startBrowserSignIn: () =>
-        Promise.resolve({ ok: false, error: 'Browser OIDC is disabled in local Web POC.' }),
-      cancelBrowserSignIn: () => Promise.resolve({ state: 'idle' }),
-      getBrowserSignInState: () => Promise.resolve({ state: 'idle' }),
-      acknowledgeBrowserSignInResult: () => Promise.resolve({ state: 'idle' }),
+        Promise.reject(new Error('Browser OIDC is disabled in local Web POC.')),
+      cancelBrowserSignIn: () => Promise.resolve({ attemptId: null, phase: 'idle' as const }),
+      getBrowserSignInState: () => Promise.resolve({ attemptId: null, phase: 'idle' as const }),
+      acknowledgeBrowserSignInResult: () =>
+        Promise.resolve({ attemptId: null, phase: 'idle' as const }),
       onBrowserSignInChanged: noopUnsub,
       diagnoseLoginBackend: () => Promise.resolve(null),
       probeLocalhostReachable: () => Promise.resolve(false),

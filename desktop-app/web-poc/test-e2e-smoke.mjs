@@ -209,7 +209,7 @@ try {
   const cookie = rcRes.headers.get('set-cookie').split(';')[0]
   const rc = await rcRes.json()
   assert.equal(rc.configured, true)
-  assert.equal(rc.activeConfig.rpcProxyBaseUrl, `http://127.0.0.1:${RPCP_PORT}`)
+  assert.equal(rc.currentConfig.rpcProxyBaseUrl, `http://127.0.0.1:${RPCP_PORT}`)
 
   // 2. Password login (verifies HttpOnly cookie session, NO bearer token exposed in body!)
   const loginRes = await fetch(`http://127.0.0.1:${BFF_PORT}/bff/auth/password-login`, {
@@ -223,10 +223,16 @@ try {
   assert.equal(login.token, undefined, 'Bearer token must NEVER leak to browser')
 
   // 3. Access catalog & agents
+  const catalog = await (
+    await fetch(`http://127.0.0.1:${BFF_PORT}/bff/access/catalog`, { headers: { cookie } })
+  ).json()
+  assert.ok(Array.isArray(catalog.userAgentNames))
+  assert.ok(Array.isArray(catalog.teamAgentNames))
+  assert.equal(catalog.agentNames[0], 'evenfire-assistant')
   const agents = await (
     await fetch(`http://127.0.0.1:${BFF_PORT}/bff/agents/mine`, { headers: { cookie } })
   ).json()
-  assert.equal(agents[0].agentName, 'evenfire-assistant')
+  assert.equal(agents[0].name, 'evenfire-assistant')
 
   // 4. Prewarm on stateful host (canonical RpcProxyClient handles 409 not-stateless gracefully!)
   const prewarm = await (

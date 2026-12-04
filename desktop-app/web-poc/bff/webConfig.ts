@@ -3,8 +3,12 @@
  * so canonical `AuthClient`, `RpcProxyClient`, `httpClient`, and `GfsClient` run in
  * plain Node.js with zero Electron dependencies.
  */
-import { createHash } from 'node:crypto'
-import type { DesktopRuntimeConfig, DesktopRuntimeConfigState } from '../../src/types.js'
+import { createHash, randomUUID } from 'node:crypto'
+import type {
+  DesktopRuntimeConfig,
+  DesktopRuntimeConfigOption,
+  DesktopRuntimeConfigState,
+} from '../../src/types.js'
 
 export interface WebBffConfig {
   externalRestApiBaseUrl: string
@@ -19,6 +23,14 @@ function normalizeBaseUrl(raw: string): string {
   return raw.trim().replace(/\/+$/, '')
 }
 
+function hostLabel(url: string): string {
+  try {
+    return new URL(url).host
+  } catch {
+    return url
+  }
+}
+
 export const config: WebBffConfig = {
   externalRestApiBaseUrl: normalizeBaseUrl(
     process.env.EVENFIRE_REST_API_URL || process.env.EXTERNAL_REST_API_BASE_URL || ''
@@ -31,6 +43,9 @@ export const config: WebBffConfig = {
   requestTimeoutMs: Number(process.env.EVENFIRE_REQUEST_TIMEOUT_MS || 20_000),
   gfsUploadTimeoutMs: Number(process.env.EVENFIRE_GFS_UPLOAD_TIMEOUT_MS || 60_000),
 }
+
+const savedOptions: DesktopRuntimeConfigOption[] = []
+let activeOptionId: string | null = null
 
 export function isWebEnvironmentConfigured(): boolean {
   return Boolean(config.externalRestApiBaseUrl)
@@ -51,30 +66,52 @@ export function getWebEnvKey(): string {
 
 export function getRuntimeConfigState(): DesktopRuntimeConfigState {
   const configured = isWebEnvironmentConfigured()
-  const activeOptionId = configured ? 'web-env-primary' : null
-  const activeConfig: DesktopRuntimeConfig = {
-    appName: config.appName,
-    externalRestApiBaseUrl: config.externalRestApiBaseUrl,
-    rpcProxyBaseUrl: config.rpcProxyBaseUrl || undefined,
-  }
-  const options = configured
-    ? [
-        {
-          id: 'web-env-primary',
-          label: config.appName,
-          source: 'saved' as const,
-          deletable: false,
-          config: activeConfig,
-        },
-      ]
-    : []
+  const isLocalhost = /^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?(\/|$)/i.test(
+    config.externalRestApiBaseUrl
+  )
+  const currentConfig: DesktopRuntimeConfig | undefined = configured
+    ? {
+        appName: config.appName,
+        externalRestApiBaseUrl: config.externalRestApiBaseUrl,
+        rpcProxyBaseUrl: config.rpcProxyBaseUrl || undefined,
+      }
+    : undefined
 
   return {
     configured,
-    activeOptionId,
-    activeConfig,
-    options,
+    isLocalhost,
+    selectorVisible: true,
+    activeOptionId: configured ? activeOptionId : null,
+    currentConfig,
+    envKey: getWebEnvKey(),
+    storagePath: 'web-bff',
+    options: [...savedOptions],
   }
+}
+
+export function selectEnvironmentOption(optionId: string): DesktopRuntimeConfigState {
+  const found = savedOptions.find(o => o.id === optionId)
+  if (!found) {
+    throw new Error(`Unknown environment option: ${optionId}`)
+  }
+  activeOptionId = found.id
+  config.externalRestApiBaseUrl = found.externalRestApiBaseUrl
+  config.rpcProxyBaseUrl = found.rpcProxyBaseUrl
+  config.appName = found.appName
+  return getRuntimeConfigState()
+}
+
+export function deleteEnvironmentOption(optionId: string): DesktopRuntimeConfigState {
+  const idx = savedOptions.findIndex(o => o.id === optionId)
+  if (idx >= 0) savedOptions.splice(idx, 1)
+  if (activeOptionId === optionId) {
+    const next = savedOptions[0] || null
+    activeOptionId = next ? next.id : null
+    config.externalRestApiBaseUrl = next ? next.externalRestApiBaseUrl : ''
+    config.rpcProxyBaseUrl = next ? next.rpcProxyBaseUrl : ''
+    config.appName = next ? next.appName : 'Evenfire'
+  }
+  return getRuntimeConfigState()
 }
 
 export async function configureEnvironment(
@@ -123,15 +160,33 @@ export async function configureEnvironment(
     }
   }
 
+  const finalAppName = discoveredAppName || 'Evenfire'
   config.externalRestApiBaseUrl = normalizedRest
-  if (discoveredRpc) {
-    config.rpcProxyBaseUrl = discoveredRpc
-  }
-  if (discoveredAppName) {
-    config.appName = discoveredAppName
-  }
+  config.rpcProxyBaseUrl = discoveredRpc
+  config.appName = finalAppName
   if (discoveredProfileUi) {
     config.profileUiBaseUrl = discoveredProfileUi
+  }
+
+  const existing = savedOptions.find(o => o.externalRestApiBaseUrl === normalizedRest)
+  const label = `${finalAppName} (${hostLabel(normalizedRest)})`
+  if (existing) {
+    existing.label = label
+    existing.appName = finalAppName
+    existing.rpcProxyBaseUrl = discoveredRpc
+    activeOptionId = existing.id
+  } else {
+    const id = `web-env-${randomUUID().slice(0, 8)}`
+    savedOptions.push({
+      id,
+      label,
+      source: 'file',
+      configPath: null,
+      externalRestApiBaseUrl: normalizedRest,
+      rpcProxyBaseUrl: discoveredRpc,
+      appName: finalAppName,
+    })
+    activeOptionId = id
   }
 
   console.log(

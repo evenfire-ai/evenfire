@@ -12,6 +12,7 @@
 }
 
 /* Locked decision: hide Apps (EvenPages / EvenTasks) on Web initially */
-[data-testid='nav-sandbox-ui'] {
+[data-testid='nav-sandbox-ui'],
+*:has(> [data-testid='nav-sandbox-ui']) {
   display: none !important;
 }

@@ -40,9 +40,11 @@ import type {
 import {
   config,
   configureEnvironment,
+  deleteEnvironmentOption,
   getRuntimeConfigState,
   getWebEnvKey,
   isWebEnvironmentConfigured,
+  selectEnvironmentOption,
 } from './webConfig.js'
 
 const PORT = Number(process.env.WEB_POC_PORT || process.env.PORT || 8888)
@@ -185,6 +187,20 @@ async function withRpcToken<T>(
   }
 }
 
+function dedupeStrings(values?: readonly string[]): string[] {
+  if (!Array.isArray(values)) return []
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const raw of values) {
+    const s = String(raw || '').trim()
+    if (s && !seen.has(s)) {
+      seen.add(s)
+      out.push(s)
+    }
+  }
+  return out
+}
+
 async function buildAccessCatalog(session: BffSession): Promise<AccessCatalog> {
   const token = requireToken(session)
   session.rpcTokens.clear()
@@ -192,62 +208,114 @@ async function buildAccessCatalog(session: BffSession): Promise<AccessCatalog> {
     session.me = await authClient.getMe(token)
   }
   const me = session.me
-  const [myContexts, myAgents, teamContexts, teamAgents] = await Promise.all([
-    authClient.getMyContexts(token).catch(() => ({ contextIds: [], items: [] })),
-    authClient.getMyAgents(token).catch(() => ({ agentNames: [], items: [] })),
-    me.teamId
-      ? authClient.getTeamContexts(token).catch(() => ({ contextIds: [], items: [] }))
-      : Promise.resolve({ contextIds: [], items: [] }),
-    me.teamId
-      ? authClient.getTeamAgents(token).catch(() => ({ agentNames: [], items: [] }))
-      : Promise.resolve({ agentNames: [], items: [] }),
+  const currentTeamId = String(me.teamId || '').trim()
+  const [userContexts, userAgents, teamContexts, teamAgents] = await Promise.all([
+    authClient.getMyContexts(token).catch(() => ({ contextIds: [] as string[] })),
+    authClient.getMyAgents(token).catch(() => ({ agentNames: [] as string[], agents: [] })),
+    currentTeamId
+      ? authClient.getTeamContexts(token).catch(() => ({ contextIds: [] as string[] }))
+      : Promise.resolve({ contextIds: [] as string[] }),
+    currentTeamId
+      ? authClient.getTeamAgents(token).catch(() => ({ agentNames: [] as string[], agents: [] }))
+      : Promise.resolve({ agentNames: [] as string[], agents: [] }),
   ])
 
-  const contextSet = new Set<string>()
-  const agentSet = new Set<string>()
+  const userContextIds = dedupeStrings(userContexts.contextIds)
+  const teamContextIds = dedupeStrings(teamContexts.contextIds)
+  const contextIds = dedupeStrings([...userContextIds, ...teamContextIds])
+
+  const userAgentNames = dedupeStrings(userAgents.agentNames)
+  const teamAgentNames = dedupeStrings(teamAgents.agentNames)
+  const agentNames = dedupeStrings([...userAgentNames, ...teamAgentNames])
+
   const mcpServersByAgent: Record<string, string[]> = {}
-  const agentMcpServers: Record<string, string[]> = {}
-  const contextMcpServers: Record<string, string[]> = {}
-  const agentContextByName: Record<string, string> = {}
-  const agentProviderByName: Record<string, string> = {}
+  const agentMcpServers: Record<string, Array<{ name: string }>> = {}
+  const contextMcpServers: Record<string, Array<{ name: string }>> = {}
+  const agentContextByName: Record<string, string | null> = {}
+  const agentProviderByName: Record<string, string | null> = {}
   const agentDisplayByName: Record<string, string> = {}
 
-  for (const id of [...(myContexts.contextIds || []), ...(teamContexts.contextIds || [])]) {
-    if (id) contextSet.add(id)
+  const upsertScoped = (
+    target: Record<string, Array<{ name: string }>>,
+    key: string,
+    names: string[]
+  ) => {
+    const existing = (target[key] ?? []).map(e => e.name)
+    target[key] = dedupeStrings([...existing, ...names]).map(name => ({ name }))
   }
-  for (const item of [...(myContexts.items || []), ...(teamContexts.items || [])]) {
-    if (item.contextId) {
-      contextSet.add(item.contextId)
-      if (Array.isArray(item.mcpServers)) {
-        contextMcpServers[item.contextId] = item.mcpServers
+
+  const collectAgents = (
+    list?: Array<{
+      name?: string
+      agentName?: string
+      displayName?: string | null
+      contextRef?: string | null
+      contextId?: string | null
+      provider?: string | null
+      model?: { provider?: string | null } | null
+      mcpServers?: Array<string | { name?: string }>
+    }>
+  ) => {
+    if (!Array.isArray(list)) return
+    for (const a of list) {
+      const name = String(a?.name || a?.agentName || '').trim()
+      if (!name) continue
+      if (!agentNames.includes(name)) agentNames.push(name)
+      const display = typeof a?.displayName === 'string' ? a.displayName.trim() : ''
+      if (display && !agentDisplayByName[name]) agentDisplayByName[name] = display
+      const ctxRef =
+        typeof a?.contextRef === 'string' && a.contextRef.trim()
+          ? a.contextRef.trim()
+          : typeof a?.contextId === 'string' && a.contextId.trim()
+            ? a.contextId.trim()
+            : null
+      if (!(name in agentContextByName) || agentContextByName[name] == null) {
+        agentContextByName[name] = ctxRef
+      }
+      const prov =
+        typeof a?.provider === 'string'
+          ? a.provider.trim()
+          : typeof a?.model?.provider === 'string'
+            ? a.model.provider.trim()
+            : ''
+      if (prov && (!(name in agentProviderByName) || agentProviderByName[name] == null)) {
+        agentProviderByName[name] = prov
+      }
+      const incoming = Array.isArray(a?.mcpServers)
+        ? a.mcpServers
+            .map(s => (typeof s === 'string' ? s.trim() : String(s?.name || '').trim()))
+            .filter(Boolean)
+        : []
+      const merged = dedupeStrings([...(mcpServersByAgent[name] ?? []), ...incoming])
+      mcpServersByAgent[name] = merged
+      if (merged.length) {
+        upsertScoped(agentMcpServers, name, merged)
+        if (ctxRef) upsertScoped(contextMcpServers, ctxRef, merged)
       }
     }
   }
-  for (const name of [...(myAgents.agentNames || []), ...(teamAgents.agentNames || [])]) {
-    if (name) {
-      agentSet.add(name)
-      if (!agentDisplayByName[name]) agentDisplayByName[name] = name
-    }
-  }
-  for (const item of [...(myAgents.items || []), ...(teamAgents.items || [])]) {
-    const name = item.agentName
-    if (!name) continue
-    agentSet.add(name)
-    if (Array.isArray(item.mcpServers)) {
-      mcpServersByAgent[name] = item.mcpServers
-      agentMcpServers[name] = item.mcpServers
-    }
-    if (item.contextId) agentContextByName[name] = item.contextId
-    if (item.provider) agentProviderByName[name] = item.provider
-    agentDisplayByName[name] = item.displayName || agentDisplayByName[name] || name
+
+  collectAgents((userAgents as { agents?: never[] }).agents)
+  collectAgents((teamAgents as { agents?: never[] }).agents)
+
+  for (const name of agentNames) {
+    if (!agentDisplayByName[name]) agentDisplayByName[name] = name
+    if (!(name in agentContextByName)) agentContextByName[name] = null
+    if (!(name in mcpServersByAgent)) mcpServersByAgent[name] = []
   }
 
   const catalog: AccessCatalog = {
-    contextIds: [...contextSet].sort(),
-    agentNames: [...agentSet].sort(),
-    mcpServersByAgent,
+    userId: me.id,
+    teamId: currentTeamId || null,
+    userContextIds,
+    userAgentNames,
+    teamContextIds,
+    teamAgentNames,
+    contextIds,
+    agentNames,
     agentMcpServers,
     contextMcpServers,
+    mcpServersByAgent,
     agentContextByName,
     agentProviderByName,
     agentDisplayByName,
@@ -377,12 +445,24 @@ async function handleBff(req: IncomingMessage, res: ServerResponse, url: URL): P
     return sendJson(res, 200, state)
   }
 
+  if (method === 'POST' && route === '/auth/runtime-config/select') {
+    const body = await readJsonBody<{ optionId: string }>(req)
+    clearSessionAuth(session)
+    return sendJson(res, 200, selectEnvironmentOption(body.optionId))
+  }
+
+  if (method === 'POST' && route === '/auth/runtime-config/delete') {
+    const body = await readJsonBody<{ optionId: string }>(req)
+    clearSessionAuth(session)
+    return sendJson(res, 200, deleteEnvironmentOption(body.optionId))
+  }
+
   if (method === 'GET' && route === '/auth/login-methods') {
     return sendJson(res, 200, {
       model: {
-        kind: 'ready',
+        kind: 'methods',
+        provider: null,
         password: true,
-        oidc: null,
       },
       generation: session.sessionGeneration,
     })
@@ -523,13 +603,14 @@ async function handleBff(req: IncomingMessage, res: ServerResponse, url: URL): P
 
   if (method === 'GET' && route === '/agents/mine') {
     const catalog = session.cachedCatalog || (await buildAccessCatalog(session))
-    const agents: AgentWithMcpServers[] = catalog.agentNames.map(agentName => ({
-      agentName,
-      displayName: catalog.agentDisplayByName?.[agentName] || agentName,
-      mcpServers:
-        catalog.agentMcpServers?.[agentName] || catalog.mcpServersByAgent?.[agentName] || [],
-      contextId: catalog.agentContextByName?.[agentName],
-      provider: catalog.agentProviderByName?.[agentName],
+    const agents: AgentWithMcpServers[] = catalog.agentNames.map(name => ({
+      name,
+      displayName: catalog.agentDisplayByName?.[name] || name,
+      contextRef: catalog.agentContextByName?.[name] ?? null,
+      provider: catalog.agentProviderByName?.[name] ?? null,
+      mcpServers: (catalog.mcpServersByAgent?.[name] || []).map(serverName => ({
+        name: serverName,
+      })),
     }))
     return sendJson(res, 200, agents)
   }
