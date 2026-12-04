@@ -433,7 +433,6 @@ export interface ConversationStore {
   endObsoleteApprovalSession(params: {
     sessionId?: string
     sessionKey?: string
-    requestId?: string
     endReason: string
     endedAt?: number
   }): Promise<EndObsoleteApprovalSessionResult>
@@ -659,7 +658,6 @@ export class InMemoryConversationStore implements ConversationStore {
   async endObsoleteApprovalSession(params: {
     sessionId?: string
     sessionKey?: string
-    requestId?: string
     endReason: string
     endedAt?: number
   }): Promise<EndObsoleteApprovalSessionResult> {

@@ -422,7 +422,6 @@ export type WorkerOp =
       kind: 'end_obsolete_approval_session'
       sessionId?: string
       sessionKey?: string
-      requestId?: string
       endedAt: number
       endReason: string
     }

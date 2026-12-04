@@ -440,7 +440,6 @@ export class DualConversationStore implements ConversationStore {
   async endObsoleteApprovalSession(params: {
     sessionId?: string
     sessionKey?: string
-    requestId?: string
     endReason: string
     endedAt?: number
   }) {

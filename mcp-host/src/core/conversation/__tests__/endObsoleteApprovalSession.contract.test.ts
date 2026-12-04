@@ -114,7 +114,7 @@ describe.each<StoreKind>(['memory', 'sqlite', 'dual'])(
         const conv = await h.manager.getOrCreate(KEY)
         const result = await h.store.endObsoleteApprovalSession!({
           sessionId: conv.id,
-          endReason: 'legacy_approval_reaped',
+          endReason: 'identity_changed',
         })
         expect(result).toEqual({ ended: true, sessionId: conv.id })
         expect(await idsUnder(h, KEY)).toEqual(h.sides.map(() => undefined))

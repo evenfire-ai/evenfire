@@ -422,7 +422,6 @@ describe('DualConversationStore — dual-write parity', () => {
       expect(memory.get(sessionKey)?.id).toBe(convB.id)
       const ended = await dual.endObsoleteApprovalSession({
         sessionKey,
-        requestId: 'req-dual-b',
         endReason: 'identity_revoked',
       })
       expect(ended).toEqual({ ended: true, sessionId: convB.id })
