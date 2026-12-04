@@ -290,9 +290,11 @@ before this release.
 - `0138` treats every V1 session issued at or before the second of a user's
   `password_set_at` as issued before that password event, and rejects it. The
   previous release kept existing sessions when a password was set or changed,
-  and a V1 session lasts 7 days (604800 s). So a user whose password was set or
-  changed within 7 days before the migration loses the sessions issued up to
-  that second and must sign in again. If the release serving before the
+  and the default V1 session lifetime depends on the release serving before
+  the migration: 30 days (2592000 s) in current releases, or 7 days (604800 s)
+  in earlier releases. A user whose password was set or changed within that
+  lifetime before the migration loses sessions issued up to that second and
+  must sign in again. Explicit lifetime overrides can change this window. If the release serving before the
   migration predates the seven-day V1 lifetime, its sessions last 12 hours and
   only password changes in the 12 hours before the migration are affected. This includes the session issued in the same second
   when a first password was set from an invitation, and the session from which
