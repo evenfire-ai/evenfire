@@ -2223,6 +2223,9 @@ export class ChannelReader {
         finalDeliveryInFlight = (async () => {
           const result = await this.rpcClient.getTaskResult(taskId, msg)
           if (finalDelivered) return true
+          // This flight sets the latch only below, so a set latch here means
+          // onTerminal is writing an event text.
+          if (terminalDeliveryStarted) return false
           if (!result || typeof result.status !== 'string') return false
           if (result.status === 'waiting_approval' && result.approval) {
             await deliverApprovalPrompt({
@@ -2439,24 +2442,34 @@ export class ChannelReader {
           }
           if (terminal.status === 'cancelled' || terminal.status === 'timeout') {
             acceptProgressUpdates = false
-            finalDelivered = true
-            await editStatus(
-              terminal.status === 'timeout'
-                ? channelRunErrorText('timed out')
-                : 'Request cancelled.',
-              'final'
-            )
-            this.clearPendingApprovalForTask(msg, taskId)
+            terminalDeliveryStarted = true
+            try {
+              await writeTerminalText(
+                terminal.status === 'timeout'
+                  ? channelRunErrorText('timed out')
+                  : 'Request cancelled.'
+              )
+              finalDelivered = true
+              this.clearPendingApprovalForTask(msg, taskId)
+            } catch (err) {
+              terminalDeliveryStarted = false
+              logCaughtError('error', 'terminal_status_failed', err, { taskId })
+            }
           } else if (terminal.status === 'failed' && terminal.error) {
             acceptProgressUpdates = false
-            finalDelivered = true
-            await editStatus(
-              msg.channelType === 'slack'
-                ? channelRunErrorText(terminal.error.message)
-                : `Error: ${terminal.error.message}`,
-              'final'
-            )
-            this.clearPendingApprovalForTask(msg, taskId)
+            terminalDeliveryStarted = true
+            try {
+              await writeTerminalText(
+                msg.channelType === 'slack'
+                  ? channelRunErrorText(terminal.error.message)
+                  : `Error: ${terminal.error.message}`
+              )
+              finalDelivered = true
+              this.clearPendingApprovalForTask(msg, taskId)
+            } catch (err) {
+              terminalDeliveryStarted = false
+              logCaughtError('error', 'terminal_status_failed', err, { taskId })
+            }
           } else {
             // The host already said this run completed: fetch the answer.
             try {
