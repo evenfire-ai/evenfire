@@ -5,7 +5,8 @@
  *
  * - S100 (R100): a session written before migration 020 survives the first
  *   message after the upgrade (same id, one more turn).
- * - S108 (R117): a relink keeps the session and hides A-bound data from B.
+ * - S108 (R117): a relink keeps the session, sends its earlier turns to the
+ *   model and hides A-bound data from B.
  *
  * The pre-020 rows come from MB's code path (see the fixture header), not from
  * hand-written SQL.
@@ -373,7 +374,7 @@ describe('Channel conversation continuity across migration 020 and relink (S100,
     }
   })
 
-  it('S108: relink keeps the session and hides bound data', async () => {
+  it('S108: relink keeps the session, sends its earlier turns to the model and hides bound data', async () => {
     const liveUser = { current: 'linked-a' }
     const rt = buildRuntime({ dbPath, kind: 'sqlite', liveUser })
     const sessionKey = resolveCanonicalSessionKey({
@@ -405,6 +406,11 @@ describe('Channel conversation continuity across migration 020 and relink (S100,
       expect(t3.success).toBe(true)
       expect(listing.mock.calls.at(-1)!.slice(0, 2)).toEqual([sessionKey, 'linked-b'])
       expect(await listing.mock.results.at(-1)!.value).toEqual([])
+      // Named decision "Identity model": B continues the sender's idle session, so B's
+      // model request carries the earlier turns. Witness first: this is B's request.
+      const bRequest = JSON.stringify(rt.llm.mock.calls.at(-1)![0])
+      expect(bRequest).toContain('Turn B after relink')
+      expect(bRequest).toContain('ALPHA-S108-SENTINEL')
 
       await rt.storeHandle.persistQueue.drainSessionKey(sessionKey)
       const afterRelink = sessionRows(rt.storeHandle.worker.db, sessionKey)
