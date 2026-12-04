@@ -110,6 +110,11 @@ interface ProcessedProviderEvent {
 
 /** Stale approval entries are cleaned up after this interval. */
 const PENDING_APPROVAL_TTL_MS = 10 * 60 * 1000 // 10 minutes
+/**
+ * The code mcp-host sends with a refused decision for a request that can no
+ * longer be decided: unknown, no longer waiting, or expired.
+ */
+const APPROVAL_NOT_PENDING_CODE = 'approval_not_pending'
 const RESULT_POLL_FALLBACK_INTERVAL_MS = 2 * 1000
 const RESULT_POLL_FALLBACK_TIMEOUT_MS = 30 * 60 * 1000
 /** Telegram and Slack can redeliver the same provider event while poll offsets settle. */
@@ -2657,6 +2662,9 @@ export class ChannelReader {
         await pending.updateStatusAfterDecision?.('Denied. The tool will not be executed.')
         await this.sendReply(msg, 'Denied. The tool will not be executed.')
       } else {
+        if (result.code === APPROVAL_NOT_PENDING_CODE) {
+          this.deletePendingApprovalIfHolds(approvalKey, requestId)
+        }
         await this.sendReply(msg, `Failed to send denial: ${result.error ?? 'unknown error'}`)
       }
       return
@@ -2683,6 +2691,11 @@ export class ChannelReader {
           pending.channelId
         )
     if (!result.success) {
+      // mcp-host will never decide this request: forget it, so the next
+      // command reaches the live request of the slot.
+      if (result.code === APPROVAL_NOT_PENDING_CODE) {
+        this.deletePendingApprovalIfHolds(approvalKey, requestId)
+      }
       await this.sendReply(msg, `Failed to send approval: ${result.error ?? 'unknown error'}`)
       return
     }
@@ -2706,7 +2719,8 @@ export class ChannelReader {
   /**
    * Delete the entry under `approvalKey` only while it still holds `requestId`.
    * The decision RPC is awaited, and during that wait the same task can store
-   * its next request under the same key; that newer entry must stay.
+   * its next request under the same key; that newer entry must stay. Used
+   * after a decision succeeds and after mcp-host refuses one as not pending.
    */
   private deletePendingApprovalIfHolds(approvalKey: string, requestId: string): void {
     if (this.pendingApprovals.get(approvalKey)?.requestId === requestId) {

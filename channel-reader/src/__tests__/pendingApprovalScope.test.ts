@@ -319,17 +319,23 @@ describe('pending tool approvals are scoped to the receiving bot', () => {
     expect(vi.mocked(rpc.sendDenial).mock.calls.map(call => call[1])).toEqual(['approval-shared'])
 
     // A's entry was not replaced by B's prompt and survived B's decision: A's
-    // command reaches mcp-host, which refuses it because the request is
-    // already decided.
+    // command reaches mcp-host, which refuses it with the code of X13 because
+    // the request is already decided.
     vi.mocked(rpc.sendApproval).mockResolvedValueOnce({
       success: false,
       error: 'No pending approval for request approval-shared',
+      code: 'approval_not_pending',
     })
     await reader.handleSlackHandoff(slackHandoff(SLACK_BOT_A, 'approve-a', '/approve', true))
     expect(approvedRequestIds(rpc)).toEqual(['approval-shared'])
     expect(sent.at(-1)?.content).toBe(
       'Failed to send approval: No pending approval for request approval-shared'
     )
+
+    // The refusal removed A's entry: the next command finds nothing.
+    await reader.handleSlackHandoff(slackHandoff(SLACK_BOT_A, 'approve-a-2', '/approve', true))
+    expect(sent.at(-1)?.content).toBe(NO_PENDING_REPLY)
+    expect(approvedRequestIds(rpc)).toEqual(['approval-shared'])
   })
 
   it("a mentioned /approve to bot A decides nothing when only bot B's approval is pending", async () => {
@@ -520,9 +526,13 @@ describe('pending tool approvals are scoped to the receiving bot', () => {
       vi.mocked(rpc.sendApproval).mockImplementation(async (_userId, requestId) => {
         // mcp-host deletes the entry of a decided request
         // (mcp-host/src/agent/stateMachine.ts:1230), so a second decision of
-        // it is refused (:1204-1206).
+        // it is refused (:1204-1206) with the code of X13.
         if (decided.has(requestId)) {
-          return { success: false, error: `No pending approval for request ${requestId}` }
+          return {
+            success: false,
+            error: `No pending approval for request ${requestId}`,
+            code: 'approval_not_pending',
+          }
         }
         decided.add(requestId)
         for (const task of tasks.values()) {

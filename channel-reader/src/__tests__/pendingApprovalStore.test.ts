@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { buildTelegramOperationalMessage } from '../channels/telegramOperationalMessage'
 import type { SlackMessageHandoff, TeamsMessageHandoff } from '../handoffServer'
 import { ChannelReader, type ChannelReaderOptions } from '../main'
-import type { MessageResponse } from '../rpcClient'
+import { type ApprovalDecisionResult, type MessageResponse, RPCClient } from '../rpcClient'
 import type {
   ChannelAdapter,
   Message,
@@ -260,15 +260,34 @@ function suspendedProgressFrames(taskId: string, task: McpHostTask): string[] {
 
 let tasks: Map<string, McpHostTask>
 let streamControllers: ReadableStreamDefaultController<Uint8Array>[]
+/**
+ * mcp-host's answers to the approve route, in order, for the tests that send
+ * decisions through the real RPCClient. The route answers a refused decision
+ * with HTTP 200 and the handler's result as JSON (mcp-host/src/server/routes.ts:919-920);
+ * an Error stands for a fetch that throws.
+ */
+let approveRouteAnswers: Array<ApprovalDecisionResult | Error>
+
+const APPROVE_ROUTE_URL = 'http://mcp-host.test/v1/runtime/approvals/approve'
 
 beforeEach(() => {
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] })
   tasks = new Map()
   streamControllers = []
+  approveRouteAnswers = []
   vi.stubGlobal(
     'fetch',
     vi.fn<typeof fetch>(async input => {
       const url = input instanceof Request ? input.url : String(input)
+      if (url === APPROVE_ROUTE_URL) {
+        const answer = approveRouteAnswers.shift()
+        if (answer === undefined) throw new Error('the test has no answer for the approve route')
+        if (answer instanceof Error) throw answer
+        return new Response(JSON.stringify(answer), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      }
       const match = PROGRESS_STREAM_URL_RE.exec(url)
       const taskId = match ? decodeURIComponent(match[1]) : undefined
       const task = taskId ? tasks.get(taskId) : undefined
@@ -866,9 +885,12 @@ describe('S33: one chat message through bots A and B, one task id', () => {
     expect(decisions(h)).toEqual([['approve', 'approval-shared']])
     expect(pressA.map(reply => reply.content)).toEqual(['Approved. Processing...'])
 
+    // mcp-host already decided the request, so it refuses B's decision with
+    // the code of X13.
     vi.mocked(h.rpc.sendApproval).mockResolvedValueOnce({
       success: false,
       error: 'No pending approval for request approval-shared',
+      code: 'approval_not_pending',
     })
     const pressB = await telegramPress(h, BOT_B, chatMessage, approveButton(promptB))
     expect(decisions(h)).toEqual([
@@ -877,6 +899,177 @@ describe('S33: one chat message through bots A and B, one task id', () => {
     ])
     expect(pressB.map(reply => reply.content)).toEqual([
       'Failed to send approval: No pending approval for request approval-shared',
+    ])
+
+    // B's entry was removed: its button now reaches the handler, which finds
+    // nothing and makes no RPC.
+    const pressBAgain = await telegramPress(h, BOT_B, chatMessage, approveButton(promptB))
+    expect(pressBAgain.map(reply => reply.content)).toEqual([NO_PENDING_REPLY])
+    expect(decisions(h)).toHaveLength(2)
+  })
+})
+
+// ── S16: a refusal with the code removes the stale entry ─────────────────────
+
+/** Send the reader's approvals through the real RPCClient and the approve route. */
+function sendApprovalsThroughRpcClient(h: Harness): void {
+  const client = new RPCClient('http://mcp-host.test')
+  vi.mocked(h.rpc.sendApproval).mockImplementation((...args) => client.sendApproval(...args))
+}
+
+describe('S16: a decision refused as not pending removes its stale entry', () => {
+  // A private chat with two reply-chain sessions in one slot (as in S12). The
+  // older prompt is live; mcp-host can no longer decide the most recent one.
+  async function staleMostRecentEntry(h: Harness): Promise<void> {
+    const live = update(PRIVATE_CHAT, 'run the first tool', {
+      replyTo: SENDER,
+      replyThreadId: REPLY_THREAD_ID,
+    })
+    const stale = update(PRIVATE_CHAT, 'run the second tool', {
+      replyTo: SENDER,
+      replyThreadId: OTHER_REPLY_THREAD_ID,
+    })
+    await triggerTelegram(h, BOT_A, live, 'task-1', 'approval-1')
+    await triggerTelegram(h, BOT_A, stale, 'task-2', 'approval-2')
+    sendApprovalsThroughRpcClient(h)
+  }
+  const typeApprove = (h: Harness) => telegramText(h, BOT_A, update(PRIVATE_CHAT, '/approve'))
+
+  it.each([
+    ['not pending', 'No pending approval for request approval-2'],
+    ['expired', 'Approval request has expired'],
+  ])(
+    'refused as %s, with the code: the failure reply once, then the next command decides the live request',
+    async (_name, error) => {
+      const h = harness()
+      await staleMostRecentEntry(h)
+      approveRouteAnswers.push({ success: false, error, code: 'approval_not_pending' })
+      approveRouteAnswers.push({ success: true })
+
+      const first = await typeApprove(h)
+      expect(first.map(reply => reply.content)).toEqual([`Failed to send approval: ${error}`])
+      const second = await typeApprove(h)
+      expect(second.map(reply => reply.content)).toEqual(['Approved. Processing...'])
+      expect(decisions(h)).toEqual([
+        ['approve', 'approval-2'],
+        ['approve', 'approval-1'],
+      ])
+      expect(approveRouteAnswers).toEqual([])
+    }
+  )
+
+  it('a denial refused with the code removes the stale entry the same way', async () => {
+    const h = harness()
+    await staleMostRecentEntry(h)
+    vi.mocked(h.rpc.sendDenial).mockResolvedValueOnce({
+      success: false,
+      error: 'No pending approval for request approval-2',
+      code: 'approval_not_pending',
+    })
+    approveRouteAnswers.push({ success: true })
+
+    const denial = await telegramText(h, BOT_A, update(PRIVATE_CHAT, '/deny'))
+    expect(denial.map(reply => reply.content)).toEqual([
+      'Failed to send denial: No pending approval for request approval-2',
+    ])
+    const approval = await typeApprove(h)
+    expect(approval.map(reply => reply.content)).toEqual(['Approved. Processing...'])
+    expect(decisions(h)).toEqual([
+      ['approve', 'approval-1'],
+      ['deny', 'approval-2'],
+    ])
+  })
+
+  it.each([
+    [
+      'an answer without the code',
+      { success: false, error: 'No pending approval for request approval-2' },
+      'Failed to send approval: No pending approval for request approval-2',
+    ],
+    [
+      'a thrown fetch',
+      new Error('connect ECONNREFUSED'),
+      'Failed to send approval: connect ECONNREFUSED',
+    ],
+  ])('control, %s: the entry stays', async (_name, answer, reply) => {
+    const h = harness()
+    await staleMostRecentEntry(h)
+    approveRouteAnswers.push(answer, answer)
+
+    const first = await typeApprove(h)
+    expect(first.map(r => r.content)).toEqual([reply])
+    const second = await typeApprove(h)
+    expect(second.map(r => r.content)).toEqual([reply])
+    // The second command reached mcp-host with the same request: the entry stayed.
+    expect(decisions(h)).toEqual([
+      ['approve', 'approval-2'],
+      ['approve', 'approval-2'],
+    ])
+    expect(approveRouteAnswers).toEqual([])
+  })
+
+  it('late refusal: the entry of request 2 stays, and its button decides', async () => {
+    const h = harness()
+    tasks.set('task-1', {
+      requestId: 'approval-1',
+      userId: String(SENDER.id),
+      serverText: SERVER_TEXT,
+    })
+    const trigger = update(PRIVATE_CHAT, 'run the tool')
+    const prompt1 = await triggerTelegramThroughStream(h, BOT_A, trigger, 'task-1')
+
+    // Two decisions for request 1 are in flight.
+    const answers: Array<(result: ApprovalDecisionResult) => void> = []
+    vi.mocked(h.rpc.sendApproval).mockImplementation(
+      () => new Promise(resolve => answers.push(resolve))
+    )
+    // The two presses overlap, so their replies are read from the shared log.
+    const repliesBefore = h.replies.length
+    const press1 = telegramPress(h, BOT_A, trigger, approveButton(prompt1))
+    const press2 = telegramPress(h, BOT_A, trigger, approveButton(prompt1))
+    await vi.waitFor(() => expect(answers).toHaveLength(2))
+
+    answers[0]({ success: true })
+    await press1
+    expect(h.replies.slice(repliesBefore).map(reply => reply.content)).toEqual([
+      'Approved. Processing...',
+    ])
+
+    // The task asks again and stores request 2 under the same key.
+    tasks.set('task-1', {
+      requestId: 'approval-2',
+      userId: String(SENDER.id),
+      serverText: SERVER_TEXT,
+    })
+    streamControllers[0].enqueue(suspendedFrame('task-1', 'approval-2'))
+    const promptEdits = () =>
+      vi
+        .mocked(h.adapters.telegram.editMessage)
+        .mock.calls.filter(call => /tool:a:/.test(JSON.stringify(call[3] ?? {})))
+    await vi.waitFor(() => expect(promptEdits()).toHaveLength(2))
+    const [, , content2, options2] = promptEdits()[1]
+    const prompt2: Prompt = { content: content2, ...(options2 ? { options: options2 } : {}) }
+
+    // The second decision of request 1 is refused with the code.
+    answers[1]({
+      success: false,
+      error: 'No pending approval for request approval-1',
+      code: 'approval_not_pending',
+    })
+    await press2
+    expect(h.replies.slice(repliesBefore).map(reply => reply.content)).toEqual([
+      'Approved. Processing...',
+      'Failed to send approval: No pending approval for request approval-1',
+    ])
+    expect(storedEntries(h)).toBe(1)
+
+    vi.mocked(h.rpc.sendApproval).mockImplementation(async () => ({ success: true }))
+    const press3 = await telegramPress(h, BOT_A, trigger, approveButton(prompt2))
+    expect(press3.map(reply => reply.content)).toEqual(['Approved. Processing...'])
+    expect(decisions(h)).toEqual([
+      ['approve', 'approval-1'],
+      ['approve', 'approval-1'],
+      ['approve', 'approval-2'],
     ])
   })
 })

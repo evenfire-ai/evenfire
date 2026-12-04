@@ -253,12 +253,13 @@ function expectedOutcome(model: Model, receiver: BotName, label: FormLabel) {
   if (!entry) return { outcome: 'noPending' as const, requestId: null }
   const requestId = entry.requestId
   model.decided.push(requestId)
-  // The other bot's copy of a duplicate delivery already decided it: mcp-host
-  // refuses, and the entry stays.
+  // Either way the entry goes: a decision removes it, and so does mcp-host's
+  // refusal with the code (X13) when the other bot's copy of a duplicate
+  // delivery already decided the request.
+  model.entries = model.entries.filter(candidate => candidate !== entry)
   if (model.resolved.includes(requestId)) return { outcome: 'refused' as const, requestId }
   model.resolved.push(requestId)
   if (model.waitingRequestId === requestId) model.waitingRequestId = null
-  model.entries = model.entries.filter(candidate => candidate !== entry)
   return { outcome: 'decide' as const, requestId }
 }
 
@@ -319,12 +320,16 @@ class Real {
       getTaskResult: vi.fn(async () => completedResponse),
       // mcp-host decides in arrival order; it deletes a decided request's
       // entry (stateMachine.ts:1230), so a second decision is refused
-      // (:1204-1206).
+      // (:1204-1206) with the code of X13.
       sendApproval: vi.fn((_userId: string, requestId: string) => {
         this.approvedRequestIds.push(requestId)
         if (this.resolvedRequestIds.has(requestId)) {
           return scheduled(
-            { success: false, error: `No pending approval for request ${requestId}` },
+            {
+              success: false,
+              error: `No pending approval for request ${requestId}`,
+              code: 'approval_not_pending',
+            },
             `approve ${requestId}`
           )
         }
