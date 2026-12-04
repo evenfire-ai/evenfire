@@ -458,7 +458,10 @@ only when the Host card can store a lasting grant
 
 In auto, a `shell_exec` call that the shell classifier did not approve posts
 the shell card instead (`shellCardMessageOptions`). Its text ends with
-"/approve allows this command once."
+"/approve allows this command once." In a Telegram group or supergroup that
+sentence names the bot: "/approve@<bot username> allows this command once.";
+when the bot's username is not known, no sentence is added and the buttons
+remain.
 
 | Button                 | Value      | Effect on the conversation                                                                                                                                                            |
 | ---------------------- | ---------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
