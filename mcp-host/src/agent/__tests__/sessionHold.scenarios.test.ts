@@ -364,6 +364,53 @@ describe('S10: Stop after the approval is consumed', () => {
   })
 })
 
+describe('S12: Stop during the connect suspension write of a resume', () => {
+  // The approved MCP tool answers with an OAuth 401 marker, and the Stop lands
+  // while the resume writes the connect suspension. The card is already set in
+  // RAM, so the cancel subscriber cancels the turn and drops the executor. The
+  // executor was not waiting yet when abort() ran, so only the resume's finally
+  // can end the hold: it does, because the run was aborted. (A Stop during the
+  // tool call itself aborts the call, and no connect card is written.)
+  it('the stopped resume ends the hold after it waits again', async () => {
+    const p = pod()
+    const callTool = vi.fn(async () => ({
+      toolName: MCP_TOOL,
+      result: 'MCP server monday-server auth failed (401)',
+      isError: true,
+      connectRequired: { mcpServerName: 'monday-server' },
+    }))
+    p.agent.setMcpManager({ ...mcpManager(), callTool } as never)
+    const card = await waitingCard(p, telegram('alice', 'mcp alice'))
+    const sessionKey = keyOf(card.task.sourceMessage!)
+    const queued = send(p, telegram('alice', 'second alice'))
+    await expectQueuedNotStarted(p, queued)
+
+    const write = held()
+    let suspendCalls = 0
+    const persistSuspend = p.store.persistSuspend.bind(p.store)
+    p.store.persistSuspend = ((...args: Parameters<typeof persistSuspend>) => {
+      suspendCalls += 1
+      const result = persistSuspend(...args)
+      return write.promise.then(() => result)
+    }) as typeof p.store.persistSuspend
+
+    expect(await approve(p, card)).toEqual({ success: true })
+    await vi.waitFor(() => expect(suspendCalls).toBe(1))
+    const conv = conversationOf(p, sessionKey)
+    expect(conv.pending_approval?.reason).toBe('connect_required')
+    stop(p, card.task)
+    expect(lastTransition(p, card.task.id).status).toBe('cancelled')
+    expect(isSuspended(p, sessionKey)).toBe(true)
+
+    write.release()
+    await vi.waitFor(() => expect(isSuspended(p, sessionKey)).toBe(false))
+    await expectCompleted(p, queued)
+    expect(p.agent.getPendingApprovals()).toEqual([])
+    expect(conversationOf(p, sessionKey).pending_approval).toBeUndefined()
+    expect(callTool).toHaveBeenCalledTimes(1)
+  })
+})
+
 describe('S11: Stop during the suspension write', () => {
   it('Stop during the suspension write', async () => {
     const p = pod()
