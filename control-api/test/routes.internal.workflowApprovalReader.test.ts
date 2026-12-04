@@ -543,6 +543,33 @@ describe('Slack target proxy routes', () => {
     }
   )
 
+  it.each(slackProxyRoutes)(
+    'a 2xx answer whose body stream fails answers 500 through the error handler ($route)',
+    async ({ route, slackMethod, body }) => {
+      // A 2xx whose body cannot be read is not a provider verdict: the read
+      // error is not a SyntaxError, so slackWebApiAnswer rethrows it and the
+      // route hands it to the error handler instead of answering 502.
+      const fetchMock = vi.fn().mockResolvedValue(
+        new Response(
+          new ReadableStream({
+            start(controller) {
+              controller.error(new Error('socket reset'))
+            },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        )
+      )
+      vi.stubGlobal('fetch', fetchMock)
+
+      const res = await postSlackProxy(route, body)
+
+      expect(res.status).toBe(500)
+      expect(res.body.error).toBe('Internal Server Error')
+      expect(fetchMock).toHaveBeenCalledTimes(1)
+      expect(fetchMock.mock.calls[0]?.[0]).toContain(slackMethod)
+    }
+  )
+
   it('sends a Slack message through chat.postMessage and answers its ts', async () => {
     const fetchMock = vi.fn().mockResolvedValue(
       new Response(JSON.stringify({ ok: true, ts: '1710000000.000003' }), {
