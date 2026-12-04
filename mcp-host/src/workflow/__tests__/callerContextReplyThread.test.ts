@@ -16,7 +16,7 @@ import { resolveProviderWorkflowCallerContext } from '../providerWorkflowCallerC
 import { gateStep } from '../userApprovalRequester'
 import {
   SLACK_CHANNEL_THREADED_REPLY,
-  SLACK_CHANNEL_THREAD_TOP_LEVEL_REPLY,
+  SLACK_CHANNEL_TOP_LEVEL_MESSAGE,
   SLACK_DM_THREADED_REPLY,
   TEAMS_CHANNEL_THREAD,
   TEAMS_PERSONAL_CHAT_REPLY,
@@ -144,10 +144,11 @@ describe('caller context reply thread (X110)', () => {
     })
   })
 
-  it('S115: a null reply thread binds no thread even though the session thread is set', async () => {
+  it('S115: a top-level channel message with a null reply thread binds no thread', async () => {
     vi.stubGlobal('fetch', fetchMock)
-    const message = asIncoming(SLACK_CHANNEL_THREAD_TOP_LEVEL_REPLY)
-    expect(message.threadId).toBe('1700000000.000100')
+    const message = asIncoming(SLACK_CHANNEL_TOP_LEVEL_MESSAGE)
+    expect(message.threadId).toBeUndefined()
+    expect(message.replyThreadId).toBeNull()
     const context = await callerContext(message)
 
     expect(context).not.toHaveProperty('sourceThreadId')

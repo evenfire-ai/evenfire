@@ -2,14 +2,14 @@
  * Issue #1640 R1-M3, X110 and D16, X707: message bodies channel-reader sends to
  * mcp-host, copied from the output of the real channel-reader payload builders
  * (`slackMessageFromHandoff` / `teamsMessageFromHandoff` + `RPCClient.sendMessage`)
- * in `channel-reader/src/__tests__/slackSessionThread.test.ts` (S113, S114) and
+ * in `channel-reader/src/__tests__/slackSessionThread.test.ts` (S113-b, S114) and
  * `channel-reader/src/__tests__/teamsReplyThread.test.ts` (D16-T1), which assert
  * the same bodies with `toEqual`. Not hand-written: copy any change from those
  * tests.
  */
 
-/** S113: Slack channel, `replyInThreads:false`, message inside a thread. */
-export const SLACK_CHANNEL_THREAD_TOP_LEVEL_REPLY: Record<string, unknown> = {
+/** S113-b: Slack channel, `replyInThreads:false`, top-level message. */
+export const SLACK_CHANNEL_TOP_LEVEL_MESSAGE: Record<string, unknown> = {
   content: 'run the report',
   channelType: 'slack',
   channelId: 'C123',
@@ -17,7 +17,6 @@ export const SLACK_CHANNEL_THREAD_TOP_LEVEL_REPLY: Record<string, unknown> = {
   timestamp: '2023-11-14T22:13:20.000Z',
   messageId: '1700000000.000200',
   hostRef: 'test-host',
-  threadId: '1700000000.000100',
   replyThreadId: null,
   metadata: {},
   providerIdentity: {
