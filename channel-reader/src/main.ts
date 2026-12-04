@@ -2088,11 +2088,18 @@ export class ChannelReader {
       let statusEditQueue: Promise<void> = Promise.resolve()
       let acceptProgressUpdates = true
 
+      // 'final' writes a terminal text: always queued, a failure is rethrown.
+      // 'status' is any other write: refused once the run's terminal text is
+      // being written or was delivered, checked here at the call; a failure is
+      // logged and swallowed.
       const editStatus = (
         content: string,
-        mustSucceed = false,
+        kind: 'status' | 'final',
         options?: SendMessageOptions
       ): Promise<void> => {
+        if (kind === 'status' && (finalDelivered || terminalDeliveryStarted)) {
+          return Promise.resolve()
+        }
         const operation = statusEditQueue.then(async () => {
           try {
             await adapter.editMessage(responseChannelId, statusMessageId, content, {
@@ -2101,7 +2108,7 @@ export class ChannelReader {
             })
           } catch (err) {
             logCaughtError('error', 'status_edit_failed', err, { taskId })
-            if (mustSucceed) throw err
+            if (kind === 'final') throw err
           }
         })
         statusEditQueue = operation.catch(() => undefined)
@@ -2167,13 +2174,13 @@ export class ChannelReader {
             // A decision that lands after the answer, or while it is being
             // posted, must not turn progress edits back on.
             if (!finalDelivered && !terminalDeliveryStarted) acceptProgressUpdates = true
-            return editStatus(content)
+            return editStatus(content, 'status')
           },
         })
         const notification = withShellCardNotice(params.notification, params.shellCard)
         await editStatus(
           notification,
-          false,
+          'status',
           toolApprovalMessageOptions(
             msg.channelType,
             notification,
@@ -2224,7 +2231,7 @@ export class ChannelReader {
                 const outcome = await deliverSlackAnswer(
                   {
                     taskId,
-                    edit: text => editStatus(text, true),
+                    edit: text => editStatus(text, 'final'),
                     post: async text => {
                       const messageTs = await adapter.sendMessage(
                         responseChannelId,
@@ -2267,7 +2274,7 @@ export class ChannelReader {
                 }
               } else {
                 try {
-                  await editStatus(finalText, true)
+                  await editStatus(finalText, 'final')
                 } catch {
                   await adapter.sendMessage(
                     responseChannelId,
@@ -2293,7 +2300,7 @@ export class ChannelReader {
                   ? channelRunErrorText(result.error.message ?? 'unknown error')
                   : `Error: ${result.error.message ?? 'Unknown error'}`
               try {
-                await editStatus(errorText, true)
+                await editStatus(errorText, 'final')
               } catch {
                 try {
                   await adapter.sendMessage(
@@ -2313,7 +2320,7 @@ export class ChannelReader {
             } else {
               const finalText = formatFinalMessage(streamSteps(), 'Done.')
               try {
-                await editStatus(finalText, true)
+                await editStatus(finalText, 'final')
               } catch {
                 await adapter.sendMessage(
                   responseChannelId,
@@ -2392,7 +2399,7 @@ export class ChannelReader {
         onProgress: (steps: ProgressStep[]) => {
           // Tool progress is activity: it moves the poll deadline.
           if (!noteRunActivity()) return
-          void editStatus(formatProgressUpdate(steps))
+          void editStatus(formatProgressUpdate(steps), 'status')
         },
         onActivity: () => {
           noteRunActivity()
@@ -2452,7 +2459,8 @@ export class ChannelReader {
             await editStatus(
               terminal.status === 'timeout'
                 ? channelRunErrorText('timed out')
-                : 'Request cancelled.'
+                : 'Request cancelled.',
+              'final'
             )
             this.clearPendingApprovalForTask(msg, taskId)
           } else if (terminal.status === 'failed' && terminal.error) {
@@ -2461,7 +2469,8 @@ export class ChannelReader {
             await editStatus(
               msg.channelType === 'slack'
                 ? channelRunErrorText(terminal.error.message)
-                : `Error: ${terminal.error.message}`
+                : `Error: ${terminal.error.message}`,
+              'final'
             )
             this.clearPendingApprovalForTask(msg, taskId)
           } else {
@@ -2471,7 +2480,8 @@ export class ChannelReader {
               if (!delivered) {
                 startResultPollingFallback()
                 await editStatus(
-                  formatFinalMessage(streamSteps(), 'Final response is still syncing.')
+                  formatFinalMessage(streamSteps(), 'Final response is still syncing.'),
+                  'status'
                 )
               }
             } catch (err) {
@@ -2481,7 +2491,8 @@ export class ChannelReader {
               if (!finalDelivered) {
                 startResultPollingFallback()
                 await editStatus(
-                  formatFinalMessage(streamSteps(), 'Final response is still syncing.')
+                  formatFinalMessage(streamSteps(), 'Final response is still syncing.'),
+                  'status'
                 )
               }
             }
@@ -2527,13 +2538,13 @@ export class ChannelReader {
             }
             // Path A: still queued/processing \u2192 keep polling for the result,
             // don't mislabel it as a connection loss.
-            await editStatus('Still processing \u2014 taking longer than usual\u2026')
+            await editStatus('Still processing \u2014 taking longer than usual\u2026', 'status')
             startResultPollingFallback()
             resolveOnce()
             return
           }
           // Genuine transport/network failure.
-          await editStatus('\u26a0\ufe0f Lost connection to processing stream.')
+          await editStatus('\u26a0\ufe0f Lost connection to processing stream.', 'status')
           resolveOnce()
         },
       })
