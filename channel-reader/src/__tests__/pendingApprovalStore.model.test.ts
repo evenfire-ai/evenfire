@@ -29,6 +29,10 @@ vi.hoisted(() => {
  * Each command runs to rest. The gaps G6, G7 and G10 are walked by composite
  * commands that launch two operations together and let the scheduler order
  * their promises; each composite accepts only a closed set of outcomes.
+ * LateDuplicate delivers a group trigger to the second bot after the first
+ * bot's prompt is stored (S33), and PollFirstTerminal lets the result poll
+ * deliver before the stream's terminal frame is read. At rest, the store
+ * equals the model and every adapter send and edit is one the model expects.
  */
 
 const NO_PENDING_REPLY =
@@ -298,7 +302,13 @@ function sseFrame(event: string, data: unknown): Uint8Array {
 
 type Reply = { label: string; content: string }
 type Tracked = { done: boolean }
-type McpTask = { waiting: string | null; rendered: boolean; result?: MessageResponse }
+type McpTask = {
+  waiting: string | null
+  rendered: boolean
+  result?: MessageResponse
+  /** The task reached a terminal state; its reporter no longer replays `suspended`. */
+  done?: boolean
+}
 
 class Real {
   readonly reader: ChannelReader
@@ -313,6 +323,10 @@ class Real {
   readonly errors: unknown[] = []
   /** Called when a decision RPC's answer reaches the reader. */
   onDecisionReturn: ((requestId: string, success: boolean) => void) | null = null
+  /** Called when the reader sends a result's attachments (after finalDelivered is set). */
+  onAttachmentSend: (() => void) | null = null
+  /** Reads the reader made of each task's streams: the source's `pull` calls. */
+  readonly pulls = new Map<string, number>()
 
   constructor(readonly s: fc.Scheduler) {
     const sched = <T>(value: T, label: string): Promise<T> =>
@@ -388,8 +402,10 @@ class Real {
         connect: vi.fn(async () => undefined),
         disconnect: vi.fn(async () => undefined),
         fetchMessages: vi.fn(async () => []),
-        sendMessage: vi.fn(() => {
+        sendMessage: vi.fn((...args: unknown[]) => {
           posts += 1
+          const attachments = args[3] as unknown[] | undefined
+          if (attachments && attachments.length > 0) this.onAttachmentSend?.()
           return sched(`${channelType}-message-${posts}`, `${channelType}.sendMessage`)
         }),
         editMessage: vi.fn(() => sched(undefined, `${channelType}.editMessage`)),
@@ -429,6 +445,22 @@ class Real {
             this.streams.set(taskId, list)
             controller.enqueue(sseFrame('waiting', { taskId, ts }))
             controller.enqueue(sseFrame('open', { taskId, ts }))
+            // A late subscriber gets the sticky `suspended` of a task that waits
+            // (mcp-host/src/progress/sseProgressReporter.ts:108-119).
+            const task = this.mcp.get(taskId)
+            if (task && !task.done && task.waiting) {
+              controller.enqueue(
+                sseFrame('suspended', {
+                  taskId,
+                  requestId: task.waiting,
+                  displayName: 'Shell',
+                  reason: 'approval_required',
+                })
+              )
+            }
+          },
+          pull: () => {
+            this.pulls.set(taskId, (this.pulls.get(taskId) ?? 0) + 1)
           },
         })
         return new Response(body, { status: 200, headers: { 'content-type': 'text/event-stream' } })
@@ -471,6 +503,15 @@ class Real {
     return [...map.values()]
       .map(entry => `${scopeOfMessage(entry.originalMessage)}|${entry.taskId}|${entry.requestId}`)
       .sort()
+  }
+
+  /** Every adapter send and edit made so far. */
+  io(): { sends: number; edits: number } {
+    const adapters = Object.values(this.adapters)
+    return {
+      sends: adapters.reduce((n, a) => n + vi.mocked(a.sendMessage).mock.calls.length, 0),
+      edits: adapters.reduce((n, a) => n + vi.mocked(a.editMessage).mock.calls.length, 0),
+    }
   }
 
   storeHolds(scope: string, taskId: string, requestId: string): boolean {
@@ -539,6 +580,8 @@ type Copy = {
   statusId?: string
   tokens: string[]
   triggerPending: Tracked | null
+  /** An approval of this copy's entry started its result poll (main.ts:2716). */
+  pollStarted?: boolean
 }
 type Task = {
   id: string
@@ -559,10 +602,22 @@ type Entry = {
   token?: string
 }
 type Coverage = Record<string, number>
-type Model = { tasks: Task[]; entries: Entry[]; coverage: Coverage; nextId: number }
+type Model = {
+  tasks: Task[]
+  entries: Entry[]
+  coverage: Coverage
+  nextId: number
+  /** Every adapter send and edit the model expects so far. */
+  io: { sends: number; edits: number }
+}
 
 function bump(model: Model, name: string, by = 1): void {
   model.coverage[name] = (model.coverage[name] ?? 0) + by
+}
+/** Record the adapter sends and edits the model expects a command to make. */
+function expectIO(model: Model, sends: number, edits: number): void {
+  model.io.sends += sends
+  model.io.edits += edits
 }
 
 /** Store a prompt: retire the other tasks' entries of its session (and on email, of its slot). */
@@ -639,6 +694,11 @@ function violationsAtRest(model: Model, real: Real): string[] {
   if (JSON.stringify(expected) !== JSON.stringify(actual)) {
     // S-E (no other entry removed), L4 (no entry after exit) and the reference model.
     violations.push(`store: expected ${JSON.stringify(expected)} got ${JSON.stringify(actual)}`)
+  }
+  // No unsolicited output: every adapter send and edit is one the model expects.
+  const io = real.io()
+  if (io.sends !== model.io.sends || io.edits !== model.io.edits) {
+    violations.push(`io: expected ${JSON.stringify(model.io)} got ${JSON.stringify(io)}`)
   }
   for (const entry of model.entries) {
     const task = taskOf(model, entry.taskId)
@@ -744,12 +804,18 @@ function predictedSuccess(model: Model, entry: Entry): boolean {
   const task = taskOf(model, entry.taskId)
   return task.state === 'waiting' && task.requestId === entry.requestId
 }
-function applyDecision(model: Model, entry: Entry, success: boolean): void {
+function applyDecision(model: Model, entry: Entry, success: boolean, decision: Decision): void {
   modelDecide(model, entry.scope, entry.taskId, entry.requestId)
+  const task = taskOf(model, entry.taskId)
+  // The reply to the command, and on success the status edit of a stream
+  // task (updateStatusAfterDecision, main.ts:2662 and :2710).
+  expectIO(model, 1, success && task.kind !== 'email' ? 1 : 0)
   if (success) {
-    const task = taskOf(model, entry.taskId)
     task.state = 'running'
     task.requestId = null
+    // An approval starts the copy's result poll (main.ts:2716); a denial does not.
+    const copy = task.copies.find(c => c.scope === entry.scope)
+    if (decision === 'approve' && task.kind !== 'email' && copy) copy.pollStarted = true
   }
 }
 
@@ -778,6 +844,7 @@ async function runDecision(
     // S-D, no entry: the miss text and nothing else.
     expect(decided).toEqual([])
     expect(replies.map(r => r.content)).toEqual([NO_PENDING_REPLY])
+    expectIO(model, 1, 0)
     bump(model, 'missReplies')
     return
   }
@@ -789,7 +856,7 @@ async function runDecision(
   ])
   bump(model, 'decisionRpcs')
   if (!success) bump(model, 'refusals')
-  applyDecision(model, expected, success)
+  applyDecision(model, expected, success, decision)
 }
 
 // ── Commands ─────────────────────────────────────────────────────────────────
@@ -889,6 +956,7 @@ class TriggerCommand implements Cmd {
       expect(real.replies.slice(repliesBefore).map(r => r.content)).toEqual([SERVER_TEXT])
       const slot = slotOf(EMAIL_SCOPE, '')
       task.copies.push({ scope: EMAIL_SCOPE, bot: null, slot, tokens: [], triggerPending: null })
+      expectIO(model, 1, 0)
       task.state = 'waiting'
       task.requestId = requestId
       task.everSuspended = true
@@ -950,6 +1018,7 @@ class TriggerCommand implements Cmd {
         tokens: [],
         triggerPending: isTelegram(kind) ? triggerPending : null,
       })
+      expectIO(model, 1, 0)
     }
     // S-F: the trigger reaches mcp-host once per receiving bot.
     expect(vi.mocked(real.rpc.sendMessage).mock.calls.length).toBe(sendsBefore + bots.length)
@@ -996,32 +1065,42 @@ async function recordPrompts(
   task.state = 'waiting'
   task.requestId = requestId
   task.everSuspended = true
-  for (const copy of task.copies) {
-    const edits = await statusEdits(real, task.kind, copy.statusId ?? '')
-    const prompt = edits.filter(edit => edit.token !== null).at(-1)
-    // Liveness witness: the prompt of the new request reached the status message.
-    expect(prompt?.token).toBeTruthy()
-    const token = prompt?.token ?? ''
-    expect(copy.tokens).not.toContain(token)
-    copy.tokens.push(token)
-    if (copy.bot && GROUP_KINDS.includes(task.kind)) {
-      expect(taughtCommandViolations(prompt?.content ?? '', copy.bot)).toEqual([])
-      if (!(prompt?.content ?? '').startsWith(SERVER_TEXT)) bump(model, 'groupFallbackPrompts')
-    }
-    modelStore(
-      model,
-      {
-        scope: copy.scope,
-        taskId: task.id,
-        requestId,
-        slot: copy.slot,
-        session: task.session,
-        token,
-      },
-      false
-    )
-    if (copy.triggerPending) expect(copy.triggerPending.done).toBe(true)
+  for (const copy of task.copies) await recordPrompt(model, real, task, copy, requestId)
+}
+
+/** Record one copy's prompt of `requestId` in the model. */
+async function recordPrompt(
+  model: Model,
+  real: Real,
+  task: Task,
+  copy: Copy,
+  requestId: string
+): Promise<void> {
+  const edits = await statusEdits(real, task.kind, copy.statusId ?? '')
+  const prompt = edits.filter(edit => edit.token !== null).at(-1)
+  // Liveness witness: the prompt of the new request reached the status message.
+  expect(prompt?.token).toBeTruthy()
+  const token = prompt?.token ?? ''
+  expect(copy.tokens).not.toContain(token)
+  copy.tokens.push(token)
+  expectIO(model, 0, 1)
+  if (copy.bot && GROUP_KINDS.includes(task.kind)) {
+    expect(taughtCommandViolations(prompt?.content ?? '', copy.bot)).toEqual([])
+    if (!(prompt?.content ?? '').startsWith(SERVER_TEXT)) bump(model, 'groupFallbackPrompts')
   }
+  modelStore(
+    model,
+    {
+      scope: copy.scope,
+      taskId: task.id,
+      requestId,
+      slot: copy.slot,
+      session: task.session,
+      token,
+    },
+    false
+  )
+  if (copy.triggerPending) expect(copy.triggerPending.done).toBe(true)
 }
 
 /** DeliverPrompt (task) and Resuspend (task): the task asks for approval. */
@@ -1129,6 +1208,7 @@ class TypeBareCommand implements Cmd {
       this.kind === 'slack' ? SLACK_NOTICE : telegramNotice(BOTS[this.bot].username),
     ])
     expect(vi.mocked(real.rpc.sendMessage).mock.calls.length).toBe(sendsBefore)
+    expectIO(model, 1, 0)
     bump(model, 'notices')
   }
 
@@ -1246,6 +1326,7 @@ class TerminalCommand implements Cmd {
     const mcpTask = real.mcp.get(task.id)
     if (!mcpTask) throw new Error(`mcp-host has no ${task.id}`)
     mcpTask.waiting = null
+    mcpTask.done = true
     if (this.status === 'completed')
       mcpTask.result = { success: true, status: 'completed', response: 'All done.' }
     const editsBefore = await Promise.all(
@@ -1269,6 +1350,7 @@ class TerminalCommand implements Cmd {
       const edits = await statusEdits(real, task.kind, copy.statusId ?? '')
       // Liveness witness: the terminal reached each copy's status message.
       expect(edits.slice(editsBefore[i].length).map(e => e.content)).toContain(text)
+      expectIO(model, 0, 1)
       modelClear(model, copy.scope, task.id)
       if (copy.triggerPending) expect(copy.triggerPending.done).toBe(true)
     }
@@ -1315,6 +1397,7 @@ class OrdinaryMessageCommand implements Cmd {
     expect((sends[sendsBefore][0] as Message).content).toBe(text)
     expect(real.decisions.slice(decisionsBefore)).toEqual([])
     expect(real.replies.slice(repliesBefore).map(r => r.content)).toEqual(['ok'])
+    expectIO(model, 1, 0)
     bump(model, 'ordinaryMessages')
   }
 
@@ -1370,7 +1453,7 @@ class PressWhileTaskAsksAgainCommand implements Cmd {
       { kind: 'approve', requestId: r1, success: true },
     ])
     expect(real.replies.slice(repliesBefore).map(r => r.content)).toEqual([ACK.approve])
-    applyDecision(model, entry, true)
+    applyDecision(model, entry, true, 'approve')
     await recordPrompts(model, real, task, r2)
     bump(model, 'g6')
   }
@@ -1458,6 +1541,12 @@ class SecondDecisionWhileTaskAsksAgainCommand implements Cmd {
     }
     expect(replies.filter(r => r === refusal('approve', r1)).length).toBe(decided.length - 1)
     for (const copy of task.copies) modelDecide(model, copy.scope, task.id, r1)
+    // Two replies; the decided press also edits its copy's status and starts its poll.
+    expectIO(model, 2, 1)
+    const ackLabel = real.replies.slice(repliesBefore).find(r => r.content === ACK.approve)?.label
+    const winner = task.copies.find(c => c.scope.split('@')[0] === ackLabel)
+    if (!winner) throw new Error('no copy matches the approved reply')
+    winner.pollStarted = true
     task.state = 'running'
     task.requestId = null
     await recordPrompts(model, real, task, r2)
@@ -1525,7 +1614,7 @@ class TypeWhileTaskAsksAgainCommand implements Cmd {
       await recordPrompts(model, real, task, r2)
       const entry = model.entries.find(e => e.scope === copy.scope && e.taskId === task.id)
       if (!entry) throw new Error('the new prompt is not in the model')
-      applyDecision(model, entry, true)
+      applyDecision(model, entry, true, this.decision)
       bump(model, 'g7:after')
       return
     }
@@ -1533,13 +1622,14 @@ class TypeWhileTaskAsksAgainCommand implements Cmd {
     if (!before) {
       expect(decided).toEqual([])
       expect(replies).toEqual([NO_PENDING_REPLY])
+      expectIO(model, 1, 0)
     } else {
       const success = predictedSuccess(model, before)
       expect(decided).toEqual([{ kind: this.decision, requestId: before.requestId, success }])
       expect(replies).toEqual([
         success ? ACK[this.decision] : refusal(this.decision, before.requestId),
       ])
-      applyDecision(model, before, success)
+      applyDecision(model, before, success, this.decision)
     }
     await recordPrompts(model, real, task, r2)
     bump(model, 'g7:before')
@@ -1547,6 +1637,183 @@ class TypeWhileTaskAsksAgainCommand implements Cmd {
 
   toString(): string {
     return `TypeWhileTaskAsksAgain(#${this.index}, ${this.decision})`
+  }
+}
+
+/**
+ * LateDuplicate (task): the chat message that started a task through one bot
+ * reaches the second bot only after the first bot's prompt is stored (S33).
+ * mcp-host answers the duplicate with the same task, and the late subscriber
+ * gets the task's sticky `suspended`, so the second bot stores a prompt with
+ * the same task id and request id.
+ */
+class LateDuplicateCommand implements Cmd {
+  constructor(readonly index: Pick) {}
+
+  private eligible(model: Model): Task[] {
+    return model.tasks.filter(task => {
+      const first = task.copies[0]
+      return (
+        GROUP_KINDS.includes(task.kind) &&
+        task.copies.length === 1 &&
+        task.state === 'waiting' &&
+        first.bot !== null &&
+        !botBlocked(model, first.bot === 'A' ? 'B' : 'A') &&
+        model.entries.some(
+          e => e.scope === first.scope && e.taskId === task.id && e.requestId === task.requestId
+        )
+      )
+    })
+  }
+
+  check(model: Readonly<Model>): boolean {
+    return this.eligible(model as Model).length > 0
+  }
+
+  async run(model: Model, real: Real): Promise<void> {
+    const task = pick(this.eligible(model), this.index)
+    const first = task.copies[0]
+    const update = first.update
+    if (!isTelegram(task.kind) || !update) throw new Error('late duplicate of a non-Telegram task')
+    const bot: BotName = first.bot === 'A' ? 'B' : 'A'
+    const requestId = task.requestId ?? ''
+    const firstEntry = model.entries.find(e => e.scope === first.scope && e.taskId === task.id)
+    real.sendAnswers.push({ success: true, taskId: task.id, status: 'pending' })
+    const adapter = real.adapters.telegram
+    const postsBefore = vi.mocked(adapter.sendMessage).mock.results.length
+    const sendsBefore = vi.mocked(real.rpc.sendMessage).mock.calls.length
+    const triggerPending = real.launch(
+      deliverToReader(real, task.kind, buildThrough(bot, update)),
+      false
+    )
+    await settle(real)
+    // S-F: the duplicate reaches mcp-host once, and its status message is posted.
+    expect(vi.mocked(real.rpc.sendMessage).mock.calls.length).toBe(sendsBefore + 1)
+    const posts = vi.mocked(adapter.sendMessage).mock.results
+    expect(posts.length).toBe(postsBefore + 1)
+    const statusId = (await posts[postsBefore].value) as string
+    const scope = telegramScope(task.kind, bot)
+    const copy: Copy = {
+      scope,
+      bot,
+      slot: slotOf(scope, task.kind === 'tg-forum' ? String(update.message_thread_id) : ''),
+      update,
+      statusId,
+      tokens: [],
+      triggerPending,
+    }
+    expectIO(model, 1, 0)
+    task.copies.push(copy)
+    // The replayed `suspended` stores the second bot's prompt for the same request.
+    await recordPrompt(model, real, task, copy, requestId)
+    // Reference model (S33, X16): the second bot's prompt of the same task
+    // does not replace the first bot's entry; the session retires only the
+    // entries of other tasks. Both bots hold the request.
+    expect(model.entries).toContain(firstEntry)
+    expect(model.entries.filter(e => e.taskId === task.id).map(e => e.scope)).toEqual([
+      first.scope,
+      scope,
+    ])
+    bump(model, 'lateDuplicates')
+  }
+
+  toString(): string {
+    return `LateDuplicate(#${this.index})`
+  }
+}
+
+/** RESULT_POLL_FALLBACK_INTERVAL_MS (main.ts:118). */
+const RESULT_POLL_INTERVAL_MS = 2 * 1000
+const RESULT_ATTACHMENT = {
+  id: 'attachment-1',
+  kind: 'file' as const,
+  mimeType: 'text/plain',
+  encoding: 'base64' as const,
+  dataBase64: 'aGk=',
+  filename: 'result.txt',
+}
+
+function terminalFrame(taskId: string, status: 'completed' | 'failed' | 'cancelled'): Uint8Array {
+  return sseFrame('terminal', {
+    taskId,
+    status,
+    ...(status === 'failed'
+      ? { error: { code: 'llm_error', message: 'boom', retryable: false, provider: 'fixture' } }
+      : {}),
+  })
+}
+
+/**
+ * PollFirstTerminal (task, status): after an approval the result poll
+ * delivers the final result, and the stream's terminal frame is read while
+ * the poll still sends the result's attachments. The frame finds
+ * finalDelivered set (onTerminal guard, main.ts:2529) and adds nothing.
+ */
+class PollFirstTerminalCommand implements Cmd {
+  constructor(
+    readonly index: Pick,
+    readonly status: 'completed' | 'failed' | 'cancelled'
+  ) {}
+
+  private eligible(model: Model): Task[] {
+    // Advancing the clock fires every started poll of the run: none may find
+    // a task that waits, and only the chosen task has a result to deliver.
+    const polling = model.tasks.filter(t => t.state !== 'done' && t.copies.some(c => c.pollStarted))
+    if (polling.some(t => t.state === 'waiting')) return []
+    return polling.filter(t => t.state === 'running' && t.copies.length === 1)
+  }
+
+  check(model: Readonly<Model>): boolean {
+    return this.eligible(model as Model).length > 0
+  }
+
+  async run(model: Model, real: Real): Promise<void> {
+    const task = pick(this.eligible(model), this.index)
+    const copy = task.copies[0]
+    const mcpTask = real.mcp.get(task.id)
+    if (!mcpTask) throw new Error(`mcp-host has no ${task.id}`)
+    mcpTask.waiting = null
+    mcpTask.done = true
+    mcpTask.result = {
+      success: true,
+      status: 'completed',
+      response: 'All done.',
+      attachments: [RESULT_ATTACHMENT],
+    }
+    const editsBefore = await statusEdits(real, task.kind, copy.statusId ?? '')
+    let pullsAtFrame: number | null = null
+    real.onAttachmentSend = () => {
+      // The poll has delivered the result and set finalDelivered; the
+      // terminal frame arrives before the poll closes the stream.
+      pullsAtFrame = real.pulls.get(task.id) ?? 0
+      real.enqueue(task.id, terminalFrame(task.id, this.status))
+    }
+    vi.advanceTimersByTime(RESULT_POLL_INTERVAL_MS)
+    await settle(real)
+    real.onAttachmentSend = null
+    // Liveness witness: the poll delivered the result and sent its attachments.
+    expect(pullsAtFrame).not.toBeNull()
+    const edits = await statusEdits(real, task.kind, copy.statusId ?? '')
+    // The status shows the poll's result once; the frame edits nothing.
+    expect(edits.slice(editsBefore.length).map(e => e.content)).toEqual(['All done.'])
+    if (copy.triggerPending) expect(copy.triggerPending.done).toBe(true)
+    // The frame was read after the poll's delivery: the source was pulled again.
+    if ((real.pulls.get(task.id) ?? 0) > (pullsAtFrame ?? 0)) {
+      bump(model, 'pollFirst:frameReadAfterDelivery')
+      // Only a cancelled or failed frame would edit the status without the
+      // guard; a completed frame returns early in deliverFinalResult.
+      if (this.status !== 'completed') bump(model, 'pollFirst:guardObservable')
+    }
+    // The final edit and the attachments message.
+    expectIO(model, 1, 1)
+    modelClear(model, copy.scope, task.id)
+    task.state = 'done'
+    task.requestId = null
+    bump(model, 'pollFirst')
+  }
+
+  toString(): string {
+    return `PollFirstTerminal(#${this.index}, ${this.status})`
   }
 }
 
@@ -1566,6 +1833,10 @@ const whereArb: fc.Arbitrary<Where> = fc.record({
 
 const triggerArb = fc
   .tuple(fc.constantFrom(...KINDS), botsArb, pickArb, fc.boolean(), fc.boolean())
+  .map(args => new TriggerCommand(...args))
+/** A trigger that reuses a free session, so a new task retires an earlier task's entry (X16). */
+const reuseTriggerArb = fc
+  .tuple(fc.constantFrom(...KINDS), botsArb, pickArb, fc.boolean(), fc.constant(true))
   .map(args => new TriggerCommand(...args))
 
 const COVERAGE_WITNESSES = [
@@ -1592,6 +1863,10 @@ const COVERAGE_WITNESSES = [
   'g10:refusalKeptR2',
   'g7:before',
   'g7:after',
+  'lateDuplicates',
+  'pollFirst',
+  'pollFirst:frameReadAfterDelivery',
+  'pollFirst:guardObservable',
   ...KINDS.map(kind => `trigger:${kind}`),
 ]
 
@@ -1613,6 +1888,8 @@ describe('pending-approval store: model-based (C6, concurrent-state module)', ()
               triggerArb,
               triggerArb,
               triggerArb,
+              reuseTriggerArb,
+              reuseTriggerArb,
               pickArb.map(index => new SuspendCommand(false, index)),
               pickArb.map(index => new SuspendCommand(false, index)),
               pickArb.map(index => new SuspendCommand(false, index)),
@@ -1655,11 +1932,30 @@ describe('pending-approval store: model-based (C6, concurrent-state module)', ()
               fc
                 .tuple(pickArb, decisionArb)
                 .map(args => new TypeWhileTaskAsksAgainCommand(...args)),
+              pickArb.map(index => new LateDuplicateCommand(index)),
+              fc
+                .tuple(
+                  pickArb,
+                  fc.constantFrom<'completed' | 'failed' | 'cancelled'>(
+                    'completed',
+                    'failed',
+                    'cancelled'
+                  )
+                )
+                .map(args => new PollFirstTerminalCommand(...args)),
             ],
             { maxCommands: 40, size: 'max' }
           ),
           async (s, commands) => {
-            const model: Model = { tasks: [], entries: [], coverage: {}, nextId: 0 }
+            // Polls of an earlier run must not fire in this one.
+            vi.clearAllTimers()
+            const model: Model = {
+              tasks: [],
+              entries: [],
+              coverage: {},
+              nextId: 0,
+              io: { sends: 0, edits: 0 },
+            }
             const real = new Real(s)
             // Each command runs to rest, so the store is checked after every one.
             const checked = [...commands].map(command => ({
