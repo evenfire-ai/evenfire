@@ -549,6 +549,8 @@ function telegramPrivateChatMessage(messageId: number, text: string): Message {
     hasSenderChat: false,
     messageId,
     date: rawMessage.date,
+    // The update carries no is_topic_message: not a forum topic message.
+    isTopicMessage: false,
     rawMessage,
     allowedSenders: null,
     expectedChatType: 'private',

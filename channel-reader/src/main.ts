@@ -2001,7 +2001,12 @@ export class ChannelReader {
 
   private pendingApprovalKey(msg: Message): string {
     let threadId = ''
-    if (msg.channelType === 'telegram' || msg.channelType === 'slack') {
+    if (msg.channelType === 'telegram') {
+      // The forum topic only: a reply-chain `message_thread_id` is set on some
+      // messages of a conversation and not on others, so a command sent as a
+      // new message and its prompt would land in different slots.
+      threadId = msg.telegramForumTopicId || ''
+    } else if (msg.channelType === 'slack') {
       threadId = msg.threadId || ''
     } else if (
       msg.channelType === 'teams' &&

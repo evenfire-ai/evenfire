@@ -146,6 +146,8 @@ function buildThrough(
     hasSenderChat: false,
     messageId: message.message_id,
     date: message.date,
+    // The update carries no is_topic_message: not a forum topic message.
+    isTopicMessage: false,
     rawMessage: message as unknown as Record<string, unknown>,
     allowedSenders: null,
     expectedChatType: message.chat.type as TelegramProviderChatType,

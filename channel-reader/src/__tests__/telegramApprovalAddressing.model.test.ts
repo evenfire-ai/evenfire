@@ -178,6 +178,8 @@ function buildCopy(
     hasSenderChat: false,
     messageId,
     date: 1764500000,
+    // The update carries no is_topic_message: not a forum topic message.
+    isTopicMessage: false,
     rawMessage,
     allowedSenders: null,
     expectedChatType: 'supergroup',
