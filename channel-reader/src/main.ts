@@ -2278,6 +2278,7 @@ export class ChannelReader {
                   },
                   finalText
                 )
+                if (outcome === 'unposted') throw new Error('slack_answer_unposted')
                 if (outcome === 'error') {
                   finalDelivered = true
                   this.clearPendingApprovalForTask(msg, taskId)
