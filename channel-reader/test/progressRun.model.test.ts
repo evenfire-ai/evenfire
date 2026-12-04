@@ -25,7 +25,7 @@
  * K3 are checked at rest (no held promise) after every command and at the end
  * of every run. S8's one rule: each out-of-scope path it names (R5d, R6, R43,
  * R44, R49, R51, R52, R61, R62, R63, R64, R66, R74b, R75c, R76, R78, R79, R84,
- * R85) is allowed and counted per cause, keyed on the triggering events the
+ * R85, R89) is allowed and counted per cause, keyed on the triggering events the
  * boundary observed; anything else fails. R45, R46, R65 and R88 (a decision
  * acknowledgement or "Lost connection" edit after a terminal text was written)
  * are failures, as is any edit after the answer on the R50 path (X27).
@@ -135,6 +135,7 @@ const CAUSES = [
   'R79',
   'R84',
   'R85',
+  'R89',
 ] as const
 type Cause = (typeof CAUSES)[number]
 /** Runs in which each S8 cause was observed, over both seeds. */
@@ -197,6 +198,8 @@ interface ReadRecord {
   released: boolean
   /** A `completed` terminal arrived while this loop read was in flight and shared it. */
   sharedByTerminal: boolean
+  /** The event-text write this read resolved during with a terminal result (R80). */
+  duringEventWrite: OpenWrite | undefined
 }
 
 /**
@@ -212,6 +215,8 @@ interface OpenWrite {
   ackRefused: boolean
   /** A transport error arrived during it (R79). */
   transport: boolean
+  /** Event writes: the sequence number of its `terminal_status_failed` (R89). */
+  failedSeq?: number
 }
 
 interface TickFailure {
@@ -225,6 +230,8 @@ interface LoopStop {
   gen: number
   lastLoopRead: ReadRecord | undefined
   tickFailure: TickFailure | undefined
+  /** `lastLoopRead` was issued by the stopping tick itself, not joined from an earlier one. */
+  ownTick: boolean
 }
 
 /** The reference model: no pause, no decision epoch, no read order. */
@@ -585,6 +592,7 @@ function onLog(r: Real, line: unknown): void {
       let lastLoopRead = [...r.reads]
         .reverse()
         .find(read => read.owner === 'loop' && read.seq > r.tickStartSeq)
+      const ownTick = lastLoopRead !== undefined
       if (!lastLoopRead) {
         lastLoopRead = [...r.reads]
           .reverse()
@@ -592,7 +600,13 @@ function onLog(r: Real, line: unknown): void {
         joinedStoppingTicks += 1
       }
       r.stoppedGen = r.loopGen
-      r.lastStop = { seq: ++r.seq, gen: r.loopGen, lastLoopRead, tickFailure: r.tickFailure }
+      r.lastStop = {
+        seq: ++r.seq,
+        gen: r.loopGen,
+        lastLoopRead,
+        tickFailure: r.tickFailure,
+        ownTick,
+      }
       witness.deadlineLogs += 1
       return
     }
@@ -624,6 +638,7 @@ function onLog(r: Real, line: unknown): void {
       r.terminalStatusFailedLogs += 1
       if (r.write?.source === 'event') {
         witness.eventWritesFailed += 1
+        r.write.failedSeq = ++r.seq
         if (r.write.status === 'failed') {
           if (r.stoppedGen === r.loopGen) r.failedUnwrittenSeq = ++r.seq
         } else {
@@ -769,6 +784,7 @@ async function setup(s: fc.Scheduler, channel: ChannelType, m: Model): Promise<R
       expired,
       released: false,
       sharedByTerminal: false,
+      duringEventWrite: undefined,
     }
     r.reads.push(record)
     if (owner === 'loop') {
@@ -790,6 +806,7 @@ async function setup(s: fc.Scheduler, channel: ChannelType, m: Model): Promise<R
         if (r.write?.source === 'event') {
           // R80, Y5: `deliverFinalResult` returns at its latch check; no attempt.
           witness.readsDuringEventWrite += 1
+          record.duringEventWrite = r.write
         } else if (!modelDelivered(r) && !r.readerDelivered && !r.write) {
           // The run sets the latch synchronously after a terminal result it delivers.
           openWrite(r, { source: 'read', ackRefused: false, transport: false })
@@ -1047,6 +1064,18 @@ function checkUndelivered(r: Real): void {
     if (stop.tickFailure?.kind === 'read' || lastRead.answer === 'throws') cause(r, 'R66')
     else if (stop.tickFailure?.kind === 'delivery') {
       cause(r, stop.tickFailure.terminalDuring ? 'R49' : 'R66')
+    } else if (
+      stop.ownTick &&
+      stop.tickFailure === undefined &&
+      lastRead.owner === 'loop' &&
+      lastRead.duringEventWrite?.failedSeq !== undefined &&
+      lastRead.duringEventWrite.failedSeq > stop.seq
+    ) {
+      // R89 (E37): R80 in the tick that crossed the deadline. The read resolved
+      // with the stored answer while an event text was written, the tick
+      // returned at the deadline (`main.ts:2367-2373`), then that event write
+      // failed (`:2451-2454`, `:2466-2469`) and cleared the latch; nothing retries.
+      cause(r, 'R89')
     } else {
       violation(r, 'S8 (a): the stopping tick read a stored answer and did not deliver it')
     }
