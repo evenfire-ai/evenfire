@@ -145,20 +145,6 @@ admin forces to ask with `spec.approval.tools.<tool>: true`, a tool the user
 denied earlier in the chat, and a GFS download (`clerum__gfs_download`), which
 otherwise asks on every call. A guardrail `deny` still blocks in every mode.
 
-Setting your own mode to allow-all, with the `approval-mode` command or the
-Desktop mode picker, cancels an ordinary tool approval request that is waiting
-in that conversation, when the effective mode after the change is allow-all.
-The tool does not run and the task ends cancelled; send the request again to
-run it under allow-all. The command's reply then adds "The earlier approval
-request was cancelled; send it again to run it under allow-all." A raise that
-the ceiling or the channel cap holds below allow-all cancels nothing, and so
-does a raise to auto. These cards are not cancelled and still wait for a
-decision: a `cron_manage` card, and every card scoped to its one call. Those
-are a guardrail `ask` card, an OAuth connect card, every card shown while the
-conversation was in auto, and, from manual, the card that asks again for a tool
-the user denied (or for a tool that starts other tools while a denial is
-active) and the GFS download card.
-
 ### Ceiling
 
 `Host.spec.approval.modeCeiling` is `manual`, `auto`, or `allow_all`. Absent,

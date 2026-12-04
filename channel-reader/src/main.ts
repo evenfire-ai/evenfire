@@ -469,9 +469,12 @@ function toolApprovalMessageOptions(
 
 /**
  * The mcp-host session a message belongs to: the four fields rpcClient sends
- * with it, from which mcp-host builds its session key
- * `<sender>:<channelType>:<channelId>[:<threadId>]`
- * (mcp-host/src/agent/taskExecutor.ts:491-503).
+ * with it, from which `MessageHandler` (mcp-host/src/messageHandler.ts) builds
+ * its session key with `serializeSessionKey` (mcp-host/src/session/types.ts).
+ * That key always has four parts, `<sender>:<channelType>:<channelId>:<threadId>`,
+ * with `default` for an empty channel id or thread id. Only the grouping
+ * matters here, not the string; tests/contracts/mcp-host-session-key-vectors.json
+ * pins the cases both sides must group alike.
  */
 function mcpHostSessionOf(msg: Message): string {
   return JSON.stringify([msg.sender, msg.channelType, msg.channelId, msg.threadId ?? ''])
@@ -2127,9 +2130,18 @@ export class ChannelReader {
   /**
    * Store the entry of a prompt sent in reply to `msg`, after deleting the
    * entries of other tasks that it retires:
-   * - those of the same mcp-host session, under every bot scope. mcp-host runs
-   *   one task per session and locks the session while its request waits, so
-   *   a new prompt in the session proves the earlier requests are resolved.
+   * - those of the same mcp-host session, under every bot scope. While the
+   *   Host runs, mcp-host runs one foreground task per session and locks the
+   *   session while its request waits, so a new prompt in the session proves
+   *   the earlier foreground requests of that session are resolved. After an
+   *   mcp-host restart, a request it reloads does not lock its session; a new
+   *   message of that session then fails when mcp-host starts its turn, so no
+   *   second prompt appears. A `/bg` task runs under its own session key and
+   *   that lock does not hold it: when a `/bg` task and another task of the
+   *   same sender, chat and thread both wait, the later prompt deletes the
+   *   earlier entry while its request still waits, and the earlier prompt's
+   *   button gets the "No pending approval found" reply (the same result as
+   *   when a slot held one entry and the later prompt overwrote it).
    *   An entry of the same task under another bot scope is the other copy of
    *   a duplicate delivery and stays.
    * - on email, whose prompts have no buttons, those of the same slot, so a

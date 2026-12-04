@@ -579,6 +579,10 @@ ask for the bot identity as before, without reading it. control-ui goes after
 the reader because the Slack app manifest it generates subscribes to
 `app_home_opened`.
 
+A release that also changes the Telegram approval commands deploys `mcp-host`
+after `channel-reader`; see
+[Upgrade order in Connect Telegram](connect-telegram.md#upgrade-order).
+
 Each wrong order leaves a window until the missing service is deployed:
 
 - **New reader, old control-api.** The reader asks control-api for the bot's

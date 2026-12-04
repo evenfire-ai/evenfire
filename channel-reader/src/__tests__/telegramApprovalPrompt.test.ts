@@ -1,4 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
+import { parseApprovalTextCommand, telegramGroupApprovalCommands } from '../approvalTextCommand'
 import { buildTelegramOperationalMessage } from '../channels/telegramOperationalMessage'
 import type { SlackMessageHandoff, TeamsMessageHandoff } from '../handoffServer'
 import { ChannelReader, type ChannelReaderOptions } from '../main'
@@ -1017,5 +1020,92 @@ describe('S9: a typed command decides only in the forum topic of its prompt', ()
     )
     await type(h, [BOT_A], update(FORUM, approveA, { topic: String(TOPIC_T) }))
     expect(decisions(h)).toEqual([['approve', 'req-t']])
+  })
+})
+
+// ── The group sentences, against the fixture mcp-host's test also reads ─────
+
+type GroupApprovalSentences = {
+  botUsername: string
+  commands: { approve: string; deny: string }
+  toolSentence: string
+  workflowSentence: string
+  buttonsOnlySentence: string
+}
+
+const GROUP_APPROVAL_SENTENCES = JSON.parse(
+  readFileSync(
+    resolve(__dirname, '../../../tests/contracts/telegram-group-approval-sentences.json'),
+    'utf8'
+  )
+) as GroupApprovalSentences
+
+/** Every command in `sentence` that names a bot (`/approve@<bot>`, `/deny@<bot>`). */
+function addressedCommandTokens(sentence: string): string[] {
+  return [...sentence.matchAll(/\/(?:approve|deny)@[A-Za-z0-9_]+/g)].map(match => match[0])
+}
+
+describe('the Telegram group sentences equal the shared fixture', () => {
+  const fixture = GROUP_APPROVAL_SENTENCES
+
+  it('the fixture is written for the username of BOT_A', () => {
+    expect(fixture.botUsername).toBe(BOT_A.username)
+  })
+
+  it('telegramGroupApprovalCommands builds the fixture commands', () => {
+    expect(telegramGroupApprovalCommands(fixture.botUsername)).toEqual(fixture.commands)
+  })
+
+  it('the fallback prompt in a supergroup ends with the fixture tool sentence', async () => {
+    const h = harness()
+    const prompt = await triggerThroughStream(
+      h,
+      'telegram',
+      () => {
+        const msg = buildThrough(
+          BOT_A,
+          update(SUPERGROUP, 'run the tool', { replyTo: botUser(BOT_A) })
+        )
+        if (!msg) throw new Error('the trigger was dropped by the producer')
+        return h.reader.handleMessages([msg])
+      },
+      { requestId: 'req-fallback', userId: 'user-fixture', serverText: null }
+    )
+    expect(prompt.content.endsWith(` requires approval. ${fixture.toolSentence}`)).toBe(true)
+  })
+
+  it('the fallback prompt in a supergroup with no bot username ends with the fixture buttons sentence', async () => {
+    const h = harness()
+    const prompt = await triggerThroughStream(
+      h,
+      'telegram',
+      () => {
+        const msg = buildThrough(
+          BOT_NO_USERNAME,
+          update(SUPERGROUP, 'run the tool', { replyTo: botUser(BOT_NO_USERNAME) })
+        )
+        if (!msg) throw new Error('the trigger was dropped by the producer')
+        return h.reader.handleMessages([msg])
+      },
+      { requestId: 'req-fallback', userId: 'user-fixture', serverText: null }
+    )
+    expect(prompt.content.endsWith(` requires approval. ${fixture.buttonsOnlySentence}`)).toBe(true)
+  })
+
+  it('every command the fixture sentences teach parses as a tool command for the bot', () => {
+    const toolTokens = addressedCommandTokens(fixture.toolSentence)
+    const workflowTokens = addressedCommandTokens(fixture.workflowSentence)
+    // Count witness before the parse loop: each command sentence teaches approve and deny.
+    expect(toolTokens).toHaveLength(2)
+    expect(workflowTokens).toHaveLength(2)
+    expect(addressedCommandTokens(fixture.buttonsOnlySentence)).toHaveLength(0)
+    expect(toolTokens).toEqual([fixture.commands.approve, fixture.commands.deny])
+    expect(workflowTokens).toEqual([fixture.commands.approve, fixture.commands.deny])
+    for (const token of [...toolTokens, ...workflowTokens]) {
+      expect(parseApprovalTextCommand(token, fixture.botUsername)).toMatchObject({
+        kind: 'tool',
+        addressedUsername: fixture.botUsername,
+      })
+    }
   })
 })

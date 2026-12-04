@@ -105,11 +105,7 @@ function realHandler(
 ): SetApprovalModeHandler {
   return (userSub, agent, chatId, mode) =>
     applySessionApprovalMode(
-      {
-        convManager: manager,
-        approvalSnapshot: () => live,
-        cancelWaitingApprovalForModeRaise: async () => false,
-      },
+      { convManager: manager, approvalSnapshot: () => live },
       userSub,
       agent,
       chatId,

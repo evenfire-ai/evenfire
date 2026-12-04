@@ -32,14 +32,6 @@ import { mayStoreGrant } from './pendingApprovalView'
 import { userIdFromRpcPrefix } from './sessionKeyParts'
 
 /**
- * X20: the sentence that tells the user a raise to allow-all cancelled the
- * waiting request. The messaging command appends it to its reply, and the
- * cancelled turn holds it as its in-memory response.
- */
-export const MODE_RAISE_CANCELLED_TURN_RESPONSE =
-  'The earlier approval request was cancelled; send it again to run it under allow-all.'
-
-/**
  * Manages conversation state and turn tracking.
  *
  * State transitions:
@@ -764,45 +756,6 @@ export class ConversationManager {
     if (requestId) {
       await this.store.persistApprovalResolved(conversation, requestId, 'deny')
     }
-  }
-
-  /**
-   * X18: a raise by the user to an effective allow_all cancels the waiting
-   * request of this conversation. Follows the order of `deny` with no denial
-   * recorded. In memory first, before any await: Idle, request and task
-   * cleared, and the last turn answered with
-   * `MODE_RAISE_CANCELLED_TURN_RESPONSE`. Then, still before any await, the
-   * turn-boundary write of `cancelTurn`, called and not awaited: it reserves the
-   * next turn number synchronously, so a turn that starts while the resolution
-   * below is awaited gets the next number. Its rejection is logged. Then the
-   * awaited resolution with the deny decision, which writes the idle state and
-   * deletes the pending row.
-   */
-  async cancelWaitingApprovalForModeRaise(conversation: Conversation): Promise<void> {
-    const requestId = conversation.pending_approval?.request_id
-    if (conversation.state !== ConversationState.AwaitingApproval || !requestId) {
-      throw new ConversationError(
-        `Cannot cancel the waiting request: conversation is ${conversation.state}`,
-        ConversationErrorCode.InvalidTransition
-      )
-    }
-    conversation.state = ConversationState.Idle
-    conversation.pending_approval = undefined
-    conversation.activeTaskId = undefined
-    conversation.traceContext = null
-    conversation.updated_at = new Date()
-    const currentTurn = conversation.turns[conversation.turns.length - 1]
-    if (currentTurn) {
-      currentTurn.response = MODE_RAISE_CANCELLED_TURN_RESPONSE
-      currentTurn.completed_at = new Date()
-    }
-    Promise.resolve(this.store.persistTurnCancel(conversation)).catch(err => {
-      logger.error(
-        { err, session: approvalLogId(conversation.id) },
-        'Turn-boundary write of a mode-raise cancel failed'
-      )
-    })
-    await this.store.persistApprovalResolved(conversation, requestId, 'deny')
   }
 
   /**

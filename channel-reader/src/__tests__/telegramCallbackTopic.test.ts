@@ -136,3 +136,72 @@ describe("S10': a button press on a prompt in forum topic T carries topic T", ()
     expect(message.telegramForumTopicId).toBeUndefined()
   })
 })
+
+const TYPED_TEXT = 'please list the open invoices'
+
+/**
+ * A `message:text` update from the sender in the forum supergroup, in the
+ * shape grammy hands it to the handler: `ctx.message` carries the documented
+ * `message_thread_id` and `is_topic_message` fields (`@grammyjs/types`
+ * message.d.ts), and the handler also reads `ctx.from` and `ctx.chat`.
+ */
+function typedTextUpdate(thread: { message_thread_id?: number; is_topic_message?: true }) {
+  const from = {
+    id: Number(SENDER_ID),
+    is_bot: false,
+    first_name: 'Fixture',
+    username: 'fixture_user',
+  }
+  const chat = {
+    id: Number(FORUM_CHAT_ID),
+    type: 'supergroup' as const,
+    title: 'Fixture forum',
+    is_forum: true as const,
+  }
+  return {
+    from,
+    chat,
+    message: {
+      message_id: 78,
+      date: 1764500001,
+      chat,
+      from,
+      text: TYPED_TEXT,
+      ...thread,
+    },
+  }
+}
+
+async function typeThroughAdapter(thread: { message_thread_id?: number; is_topic_message?: true }) {
+  const adapter = new TelegramAdapter()
+  await adapter.connect({ telegramBotToken: '123456:AAFtest' })
+  const bot = grammy.instances[0]
+  const call = bot.on.mock.calls.find((c: unknown[]) => c[0] === 'message:text')
+  if (!call) throw new Error('message:text handler not registered on bot')
+  const handler = call[1] as (ctx: unknown) => void
+  // The first fetch registers the chat's sender list, type and provider target.
+  await adapter.fetchMessages(FORUM_CHAT_ID, new Set([SENDER_ID]), CHANNEL_OPTIONS)
+  handler(typedTextUpdate(thread))
+  const messages = await adapter.fetchMessages(FORUM_CHAT_ID, new Set([SENDER_ID]), CHANNEL_OPTIONS)
+  // Liveness witness: the typed update was mapped to exactly one Message with its text.
+  expect(messages).toHaveLength(1)
+  expect(messages[0].content).toBe(TYPED_TEXT)
+  return messages[0]
+}
+
+describe('a typed message in a forum supergroup keeps its topic and its raw thread id', () => {
+  it('a message in topic T (message_thread_id T, is_topic_message true) is in topic T', async () => {
+    const message = await typeThroughAdapter({
+      message_thread_id: TOPIC_T,
+      is_topic_message: true,
+    })
+    expect(message.telegramForumTopicId).toBe(String(TOPIC_T))
+    expect(message.threadId).toBe(String(TOPIC_T))
+  })
+
+  it('a message with a thread id and no is_topic_message keeps the thread id but is not in a topic', async () => {
+    const message = await typeThroughAdapter({ message_thread_id: TOPIC_T })
+    expect(message.telegramForumTopicId).toBeUndefined()
+    expect(message.threadId).toBe(String(TOPIC_T))
+  })
+})
