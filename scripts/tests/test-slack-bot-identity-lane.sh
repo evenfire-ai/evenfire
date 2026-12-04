@@ -888,6 +888,11 @@ for shell in $shells; do
     check 'S45a no create, apply, set or delete' no_change_calls
     check 'S45a witness: the failed call ran' prefix_count_is 1 "$CALLS" 'fail get pods -A '
     check 'S45a witness: cleanup ran' has "$CLEANUP_LOG" "$RESTORING"
+    check 'S45a no FAIL line' lacks "$CLEANUP_LOG" "$FAIL_LINE"
+    # No run flag is set yet, so nothing changed: the state is the one found.
+    check 'S45a the env is left as found' state_is env '""'
+    check 'S45a no object is left' state_is objects '{}'
+    check 'S45a the revision is left as found' state_is revision '"rev-before"'
     check 'S45a the stub modelled every call' no_unknown_calls
     case_end
 
@@ -896,6 +901,11 @@ for shell in $shells; do
     check 'S45b die message' has "$CASE/out.txt" 'FAIL: cannot create the lane channels and their Secrets'
     check 'S45b witness: the failed call ran' prefix_count_is 1 "$CALLS" 'fail create -f -'
     check 'S45b witness: cleanup ran' has "$CLEANUP_LOG" "$RESTORING"
+    check 'S45b no FAIL line' lacks "$CLEANUP_LOG" "$FAIL_LINE"
+    # The stub's fail= ends the create before it changes the state, so the
+    # call log shows that cleanup undid the create.
+    check 'S45b cleanup deleted the lane channels' count_is 1 "$CALLS" "done $L_DEL_A"
+    check "S45b cleanup waited for channel-reader's rollout" count_is 1 "$CALLS" "done $L_CR_ROLLOUT"
     check 'S45b the stub modelled every call' no_unknown_calls
     case_end
 
@@ -905,6 +915,10 @@ for shell in $shells; do
     check 'S45c witness: the failed call ran' \
       prefix_count_is 1 "$CALLS" 'fail -n channels create configmap fake-slack-provider '
     check 'S45c witness: cleanup ran' has "$CLEANUP_LOG" "$RESTORING"
+    check 'S45c no FAIL line' lacks "$CLEANUP_LOG" "$FAIL_LINE"
+    check 'S45c no object is left' state_is objects '{}'
+    check 'S45c the revision is the pre-run one' state_is revision '"rev-before"'
+    check 'S45c cleanup deleted the ConfigMap' count_is 1 "$CALLS" "done $L_DEL_CM"
     check 'S45c the stub modelled every call' no_unknown_calls
     case_end
 
@@ -914,6 +928,9 @@ for shell in $shells; do
       "FAIL: cannot apply $ROOT/scripts/e2e/fake-slack-provider/manifests.yaml"
     check 'S45d witness: the failed call ran' prefix_count_is 1 "$CALLS" 'fail apply -f '
     check 'S45d witness: cleanup ran' has "$CLEANUP_LOG" "$RESTORING"
+    check 'S45d no FAIL line' lacks "$CLEANUP_LOG" "$FAIL_LINE"
+    check 'S45d no object is left' state_is objects '{}'
+    check 'S45d cleanup deleted the manifests' count_is 1 "$CALLS" "done $L_DEL_F"
     check 'S45d the stub modelled every call' no_unknown_calls
     case_end
 
@@ -923,6 +940,12 @@ for shell in $shells; do
     check 'S45e die message' has "$CASE/out.txt" "FAIL: cannot set $ROOT_ENV on control-api"
     check 'S45e witness: the failed call ran' prefix_count_is 1 "$CALLS" "fail $L_SETUP_SET_PREFIX"
     check 'S45e witness: cleanup ran' has "$CLEANUP_LOG" "$RESTORING"
+    check 'S45e no FAIL line' lacks "$CLEANUP_LOG" "$FAIL_LINE"
+    check 'S45e no object is left' state_is objects '{}'
+    check 'S45e cleanup unset the env' count_is 1 "$CALLS" "done $L_UNSET"
+    check "S45e cleanup waited for control-api's rollout" count_is 1 "$CALLS" "done $L_CAPI_ROLLOUT"
+    check "S45e cleanup waited for channel-reader's rollout" count_is 1 "$CALLS" "done $L_CR_ROLLOUT"
+    check 'S45e RESTORED' restored yes
     check 'S45e the stub modelled every call' no_unknown_calls
     case_end
 
@@ -933,6 +956,8 @@ for shell in $shells; do
     check 'S45f witness: the failed call ran' prefix_count_is 1 "$CALLS" "fail $L_REV_READ"
     check 'S45f witness: the precondition read was done' setup_revision_reads 1
     check 'S45f witness: cleanup ran' has "$CLEANUP_LOG" "$RESTORING"
+    check 'S45f no FAIL line' lacks "$CLEANUP_LOG" "$FAIL_LINE"
+    check 'S45f RESTORED' restored yes
     check 'S45f the stub modelled every call' no_unknown_calls
     case_end
 
@@ -942,6 +967,8 @@ for shell in $shells; do
     check 'S45g witness: the failed call ran' \
       prefix_count_is 1 "$CALLS" 'fail -n channels get pod channel-reader-pod -o jsonpath={.status.containerStatuses[0].restartCount}'
     check 'S45g witness: cleanup ran' has "$CLEANUP_LOG" "$RESTORING"
+    check 'S45g no FAIL line' lacks "$CLEANUP_LOG" "$FAIL_LINE"
+    check 'S45g RESTORED' restored yes
     check 'S45g the stub modelled every call' no_unknown_calls
     case_end
   fi
