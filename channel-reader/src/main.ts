@@ -2115,6 +2115,19 @@ export class ChannelReader {
         return operation
       }
 
+      // Every send of the run carries its runId, so a send that fails throws.
+      const sendForRun = (
+        content: string,
+        attachments?: Attachment[]
+      ): Promise<string | undefined> =>
+        adapter.sendMessage(
+          responseChannelId,
+          content,
+          this.replyTargetMessageId(msg),
+          attachments,
+          { runId: taskId }
+        )
+
       let finalDelivered = false
       let terminalDeliveryStarted = false
       let finalDeliveryInFlight: Promise<boolean> | null = null
@@ -2233,13 +2246,7 @@ export class ChannelReader {
                     taskId,
                     edit: text => editStatus(text, 'final'),
                     post: async text => {
-                      const messageTs = await adapter.sendMessage(
-                        responseChannelId,
-                        text,
-                        this.replyTargetMessageId(msg),
-                        undefined,
-                        { runId: taskId }
-                      )
+                      const messageTs = await sendForRun(text)
                       if (!messageTs) throw new Error('slack_post_failed')
                     },
                     uploadSnippet: async (filename, text) => {
@@ -2276,23 +2283,14 @@ export class ChannelReader {
                 try {
                   await editStatus(finalText, 'final')
                 } catch {
-                  await adapter.sendMessage(
-                    responseChannelId,
-                    finalText,
-                    this.replyTargetMessageId(msg)
-                  )
+                  await sendForRun(finalText)
                 }
               }
               finalDelivered = true
               this.clearPendingApprovalForTask(msg, taskId)
               console.log(`[Main] Final result delivered for task ${taskId} via ${msg.channelType}`)
               if (result.attachments && result.attachments.length > 0) {
-                await adapter.sendMessage(
-                  responseChannelId,
-                  '',
-                  this.replyTargetMessageId(msg),
-                  result.attachments
-                )
+                await sendForRun('', result.attachments)
               }
             } else if (result.error) {
               const errorText =
@@ -2303,13 +2301,7 @@ export class ChannelReader {
                 await editStatus(errorText, 'final')
               } catch {
                 try {
-                  await adapter.sendMessage(
-                    responseChannelId,
-                    errorText,
-                    this.replyTargetMessageId(msg),
-                    undefined,
-                    { runId: taskId }
-                  )
+                  await sendForRun(errorText)
                 } catch (err) {
                   logCaughtError('error', 'terminal_status_failed', err, { taskId })
                 }
@@ -2322,11 +2314,7 @@ export class ChannelReader {
               try {
                 await editStatus(finalText, 'final')
               } catch {
-                await adapter.sendMessage(
-                  responseChannelId,
-                  finalText,
-                  this.replyTargetMessageId(msg)
-                )
+                await sendForRun(finalText)
               }
               finalDelivered = true
               this.clearPendingApprovalForTask(msg, taskId)
