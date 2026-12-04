@@ -12,10 +12,14 @@ export type SlackAnswerResult = 'delivered' | 'error' | 'unposted'
 
 /**
  * Edit the acknowledgement with the first chunk and send the rest as
- * follow-up messages or snippet files. When a Slack API failure leaves the
- * answer incomplete, the delivery attempts an error edit, or an error post
- * when the acknowledgement was already edited or that edit fails, and the
- * result is `'error'`. When no Slack call succeeded the result is
+ * follow-up messages or snippet files. When the acknowledgement edit fails,
+ * every piece of the answer is posted or uploaded as a new message and the
+ * acknowledgement is then edited to point to them; if that pointer edit
+ * fails, the failure is reported through `onApiError` and the result is still
+ * `'delivered'`, because every piece was written. When a Slack API failure
+ * leaves the answer incomplete, the delivery attempts an error edit, or an
+ * error post when the acknowledgement was already edited or that edit fails,
+ * and the result is `'error'`. When no Slack call succeeded the result is
  * `'unposted'` and the caller retries, unless the last call (the post of the
  * error text) failed with a permanent Slack error code: then the result is
  * `'error'` with nothing written. An `'unposted'` delivery edits nothing
@@ -72,11 +76,13 @@ export async function deliverSlackAnswer(
   if (!editedAcknowledgement && followUpsDelivered && pending.length > 0) {
     try {
       await delivery.edit('The answer is in the following message.')
-      return 'delivered'
     } catch (err) {
-      noteFailure(err)
+      // Every piece of the answer is posted or uploaded. Only this pointer on
+      // the status message failed, so the answer is delivered and the status
+      // message keeps its last content.
       delivery.onApiError(err, 'chat.update')
     }
+    return 'delivered'
   }
 
   const errorText = channelRunErrorText(reason)

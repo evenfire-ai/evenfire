@@ -966,6 +966,52 @@ describe('run lifecycle logs', () => {
     expect(jsonLines(warns, 'result_poll_deadline_reached')).toHaveLength(0)
   })
 
+  it.each(['message_not_found', 'cant_update_message'])(
+    'a Slack answer posted after the status message refused every edit (%s) is delivered with its attachments',
+    async code => {
+      const run = await startRun(ChannelReader)
+      run.host.answer = () => answerWithAttachment()
+      // The status message refuses the answer's edit, the pointer edit, and the
+      // error-text edit that the reviewed head made after them.
+      run.fake.failNextEdit(slackPlatformError(code))
+      run.fake.failNextEdit(slackPlatformError(code))
+      run.fake.failNextEdit(slackPlatformError(code))
+      const editsAtStart = run.fake.edits.length
+
+      await vi.advanceTimersByTimeAsync(POLL)
+
+      const send = vi.mocked(run.fake.adapter.sendMessage)
+      const attachmentSends = send.mock.calls.filter(
+        call => Array.isArray(call[3]) && call[3].length > 0
+      )
+      // Witnesses: one read, the answer posted after its edit failed, the
+      // pointer edit attempted, and both failed edits logged.
+      expect(run.host.reads).toBe(1)
+      expect(run.fake.editTexts().slice(editsAtStart)).toEqual([
+        ANSWER,
+        'The answer is in the following message.',
+      ])
+      expect(sendCalls(run, ANSWER)).toBe(1)
+      expect(jsonLines(errors, 'slack_api_error').map(line => line.op)).toEqual([
+        'chat.update',
+        'chat.update',
+      ])
+      expect(jsonLines(errors, 'status_edit_failed')).toHaveLength(2)
+      expect(attachmentSends).toHaveLength(1)
+      expect(attachmentSends[0]?.[3]).toEqual([ATTACHMENT])
+      expect(logLines(logs, 'Final result delivered')).toHaveLength(1)
+      expect(jsonLines(errors, 'slack_answer_incomplete')).toHaveLength(0)
+      expect(jsonLines(errors, 'result_poll_failed')).toHaveLength(0)
+      expect(run.fake.editTexts().some(text => text.includes("couldn't finish"))).toBe(false)
+      expect(send.mock.calls.some(call => String(call[1]).includes("couldn't finish"))).toBe(false)
+      expect(run.stream.close).toHaveBeenCalled()
+
+      await vi.advanceTimersByTimeAsync(DEADLINE)
+
+      expect(run.host.reads).toBe(1)
+    }
+  )
+
   describe('result reads around a live run and the poll deadline', () => {
     it('telegram delivers through the poll when the stream is silent', async () => {
       const run = await startRun(ChannelReader, { channelType: 'telegram' })

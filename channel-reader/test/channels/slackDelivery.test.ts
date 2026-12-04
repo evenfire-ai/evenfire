@@ -384,6 +384,73 @@ describe('deliverSlackAnswer', () => {
     expect(apiErrors).toEqual(['chat.update'])
   })
 
+  it.each(['message_not_found', 'cant_update_message'])(
+    'returns delivered when the acknowledgement edit and the pointer edit fail with %s and every piece was posted',
+    async code => {
+      const text = `${'review '.repeat(700)}end`
+      const edit = vi.fn(async (_text: string) => {
+        throw slackPlatformError(code)
+      })
+      const posts: string[] = []
+      const post = vi.fn(async (value: string) => {
+        posts.push(value)
+      })
+      const uploadSnippet = vi.fn(async (_f: string, _t: string) => undefined)
+      const onApiError = vi.fn((_err: unknown, _op: string) => undefined)
+
+      const result = await deliverSlackAnswer(
+        { taskId: 'task-pointer', edit, post, uploadSnippet, onApiError },
+        text
+      )
+
+      const acknowledgement = edit.mock.calls[0]?.[0] ?? ''
+      // Witnesses: every piece was posted, then the pointer edit was attempted
+      // and no further edit was made; both edit failures were reported.
+      expect(acknowledgement.length).toBeGreaterThan(0)
+      expect(posts.length).toBeGreaterThanOrEqual(2)
+      expect(posts.join('')).toBe(text)
+      expect(edit.mock.calls.map(call => call[0])).toEqual([
+        acknowledgement,
+        'The answer is in the following message.',
+      ])
+      expect(onApiError.mock.calls.map(call => call[1])).toEqual(['chat.update', 'chat.update'])
+      expect(posts.some(value => value.startsWith('⚠️'))).toBe(false)
+      expect(uploadSnippet).not.toHaveBeenCalled() // witness: the posts above
+      expect(result).toBe('delivered')
+    }
+  )
+
+  it('returns delivered when the placeholder edit and the pointer edit fail and the fence was uploaded', async () => {
+    const fence = '```\n' + 'x'.repeat(4_992) + '\n```'
+    const edit = vi.fn(async (_text: string) => {
+      throw slackPlatformError('message_not_found')
+    })
+    const post = vi.fn(async (_text: string) => undefined)
+    const uploadSnippet = vi.fn(async (_filename: string, _text: string) => undefined)
+    const onApiError = vi.fn((_err: unknown, _op: string) => undefined)
+
+    const result = await deliverSlackAnswer(
+      { taskId: 'task-fence-pointer', edit, post, uploadSnippet, onApiError },
+      `${fence}\n\nAfter the code.`
+    )
+
+    const placeholder = edit.mock.calls[0]?.[0] ?? ''
+    const posts = post.mock.calls.map(call => call[0])
+    // Witnesses: the fence was uploaded, the trailing text was posted, then the
+    // pointer edit was attempted and no further edit was made.
+    expect(placeholder.length).toBeGreaterThan(0)
+    expect(uploadSnippet.mock.calls).toEqual([['reply-part-1.txt', `${fence}\n`]])
+    expect(posts.join('')).toContain('After the code.')
+    expect(edit.mock.calls.map(call => call[0])).toEqual([
+      placeholder,
+      'The answer is in the following message.',
+    ])
+    expect(onApiError.mock.calls.map(call => call[1])).toEqual(['chat.update', 'chat.update'])
+    expect(posts).not.toContain(placeholder)
+    expect(posts.some(value => value.startsWith('⚠️'))).toBe(false)
+    expect(result).toBe('delivered')
+  })
+
   it('posts a mention in a later chunk escaped', async () => {
     const edits: string[] = []
     const posts: string[] = []
