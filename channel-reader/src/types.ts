@@ -227,7 +227,10 @@ export interface SendMessageOptions {
   parseMode?: 'telegram-html'
   telegramInlineKeyboard?: TelegramInlineKeyboardButton[][]
   slackBlocks?: SlackBlock[]
-  /** Task id stamped on Slack API error logs. */
+  /**
+   * Task id of a run. With it a send or edit that fails throws; it is also
+   * stamped on Slack API error logs.
+   */
   runId?: string
   teamsActions?: Array<{
     title: string
