@@ -12,9 +12,11 @@
 #      concurrency or continue-on-error), or a step condition that reads the event or ref;
 #   3. a `paths:` pattern is neither an exact repository path nor `<dir>/**`;
 #   4. an input derived from the job is not covered by its workflow's patterns. The inputs are
-#      the COPY/ADD sources of each Dockerfile it builds, both ignore-file candidates of each
-#      build (`<Dockerfile>.dockerignore` and `<context>/.dockerignore`, listed as exact paths
-#      whether or not they exist), the repository paths its steps and matrix name (with
+#      the COPY/ADD sources of each Dockerfile it builds with `docker build`, `docker buildx
+#      build` or `docker/build-push-action` (a Dockerfile the job names that none of these reads
+#      fails the check, since its sources cannot be derived), both ignore-file candidates of
+#      each build (`<Dockerfile>.dockerignore` and `<context>/.dockerignore`, listed as exact
+#      paths whether or not they exist), the repository paths its steps and matrix name (with
 #      `$GITHUB_WORKSPACE` and `${{ github.workspace }}` read as the repository root), the host
 #      side of each docker `-v`/`--volume`/`--mount` mount, the files those scripts source, the
 #      transitive `file:` dependencies of each `npm ci`, the workflow file itself and the
@@ -555,6 +557,30 @@ def sourced_files(script, errors)
   found.uniq
 end
 
+# The inputs of one image build: the Dockerfile, both ignore-file candidates, and its COPY/ADD
+# sources resolved against the context.
+def add_build(inputs, errors, df, context, label)
+  inputs.add(:file, df, "Dockerfile built by step '#{label}'")
+  inputs.add(:ignore, "#{df}.dockerignore", "ignore-file candidate for #{df}, context #{context}")
+  inputs.add(:ignore, context == "." ? ".dockerignore" : "#{context}/.dockerignore", "ignore-file candidate for #{df}, context #{context}")
+  copy_sources(df, errors).each do |src, op|
+    reason = "#{op} source in #{df}, context #{context}"
+    path = lexical(src.sub(%r{\A/+}, ""), context) || (src.sub(%r{\A/+}, "").empty? ? context : nil)
+    if path.nil?
+      errors << "#{df}: #{op} source #{src} leaves the build context #{context}"
+    elsif path =~ GLOB_CHARS
+      segs = path.split("/")
+      fixed = segs.take_while { |s| s !~ GLOB_CHARS }
+      matches = Dir.glob(path, File::FNM_DOTMATCH, base: ROOT)
+                   .reject { |f| f.end_with?("/.") || f.end_with?("/..") }
+                   .sort
+      inputs.add(:glob, path, reason, dir: fixed.empty? ? "." : fixed.join("/"), matches: matches)
+    else
+      inputs.add(path == "." ? :dir : :file, path, reason)
+    end
+  end
+end
+
 def derive_inputs(rel, doc, job)
   inputs = Inputs.new
   errors = inputs.errors
@@ -578,6 +604,7 @@ def derive_inputs(rel, doc, job)
   default_wd = ((job["defaults"] || {})["run"] || {})["working-directory"] ||
                ((doc["defaults"] || {})["run"] || {})["working-directory"]
   npm_dirs = []
+  built = {}
   combos.each do |combo|
     expand = lambda do |text, where|
       out = expand_matrix(text, combo).gsub(WORKSPACE_REF, ".")
@@ -618,6 +645,25 @@ def derive_inputs(rel, doc, job)
       if uses.start_with?("actions/setup-node@") && with["node-version-file"].is_a?(String)
         nvf = lexical(expand.call(with["node-version-file"], "with.node-version-file of step '#{label}'"), ".")
         inputs.add(:file, nvf, "node-version-file of step '#{label}'") if nvf
+      end
+      if uses =~ %r{\Adocker/build-push-action@}
+        # Paths are relative to the workspace. With no context the action builds the Git
+        # context of the checked-out commit, which is the repository root.
+        ctx_raw = with.key?("context") ? expand.call(with["context"], "with.context of step '#{label}'").strip : "."
+        df_raw = with.key?("file") ? expand.call(with["file"], "with.file of step '#{label}'").strip : nil
+        context = ctx_raw =~ %r{://|\{\{} ? nil : lexical(ctx_raw, ".")
+        df = df_raw ? lexical(df_raw, ".") : (context && lexical("Dockerfile", context))
+        if context.nil? || df.nil? || !File.file?(File.join(ROOT, df))
+          errors << "the build in step '#{label}' builds #{(df_raw || "Dockerfile").inspect} from #{ctx_raw.inspect}, which is not a repository Dockerfile and context"
+        else
+          add_build(inputs, errors, df, context, label)
+          built[df] = true
+        end
+        expand.call(with["build-contexts"].to_s, "with.build-contexts of step '#{label}'").split(/[\n,]/).each do |entry|
+          local = entry.split("=", 2)[1].to_s.strip
+          ctx = local.empty? || local =~ %r{\A[a-z-]+://} ? nil : lexical(local, ".")
+          inputs.add(:file, ctx, "build context #{entry.strip} of step '#{label}'") if ctx && ctx != "."
+        end
       end
       next unless step["run"]
       text = expand.call(step["run"], "the run: of step '#{label}'")
@@ -688,27 +734,20 @@ def derive_inputs(rel, doc, job)
           errors << "the docker build in step '#{label}' builds #{(dockerfile || "Dockerfile").inspect} from #{positional.first.inspect}, which is not a repository Dockerfile and context"
           next
         end
-        inputs.add(:file, df, "Dockerfile built by step '#{label}'")
-        inputs.add(:ignore, "#{df}.dockerignore", "ignore-file candidate for #{df}, context #{context}")
-        inputs.add(:ignore, context == "." ? ".dockerignore" : "#{context}/.dockerignore", "ignore-file candidate for #{df}, context #{context}")
-        copy_sources(df, errors).each do |src, op|
-          reason = "#{op} source in #{df}, context #{context}"
-          path = lexical(src.sub(%r{\A/+}, ""), context) || (src.sub(%r{\A/+}, "").empty? ? context : nil)
-          if path.nil?
-            errors << "#{df}: #{op} source #{src} leaves the build context #{context}"
-          elsif path =~ GLOB_CHARS
-            segs = path.split("/")
-            fixed = segs.take_while { |s| s !~ GLOB_CHARS }
-            matches = Dir.glob(path, File::FNM_DOTMATCH, base: ROOT)
-                         .reject { |f| f.end_with?("/.") || f.end_with?("/..") }
-                         .sort
-            inputs.add(:glob, path, reason, dir: fixed.empty? ? "." : fixed.join("/"), matches: matches)
-          else
-            inputs.add(path == "." ? :dir : :file, path, reason)
-          end
-        end
+        add_build(inputs, errors, df, context, label)
+        built[df] = true
       end
     end
+  end
+  # A Dockerfile the job names but no recognised build reads: its COPY sources would go
+  # underived, so the check fails instead of trusting the paths.
+  reported = {}
+  inputs.list.each do |i|
+    p = i[:path]
+    next unless i[:kind] == :file && i[:reason].start_with?("named in") && !built[p] && !reported[p]
+    next unless File.basename(p) =~ /\ADockerfile(\.[^.]+)*\z/ && !p.end_with?(".dockerignore") && File.file?(File.join(ROOT, p))
+    reported[p] = true
+    errors << "#{p} (#{i[:reason]}) is a Dockerfile that no recognised build in this job reads (docker build, docker buildx build, docker/build-push-action); its COPY sources cannot be derived"
   end
   # Transitive file: dependencies of each directory a step installs.
   seen = {}
@@ -1059,6 +1098,15 @@ when "wf-add-step" # <workflow> <job id> <YAML step>
   abort("#{rel} has no job #{id}") unless job.is_a?(Hash) && job["steps"].is_a?(Array)
   job["steps"] << YAML.load(step)
   write_wf(rel, doc)
+when "wf-replace-step" # <workflow> <job id> <step name> <YAML step>
+  rel, id, name, step = args
+  doc, = load_wf(rel)
+  job = (doc["jobs"] || {})[id]
+  abort("#{rel} has no job #{id}") unless job.is_a?(Hash) && job["steps"].is_a?(Array)
+  at = job["steps"].index { |s| s.is_a?(Hash) && s["name"] == name }
+  abort("#{rel} job #{id} has no step named #{name}") unless at
+  job["steps"][at] = YAML.load(step)
+  write_wf(rel, doc)
 when "insert-after" # <file> <anchor line> <new line>
   rel, anchor, line = args
   path = File.join(ROOT, rel)
@@ -1211,6 +1259,17 @@ expect_rejected 'pattern "mcp-host/*.json" is neither an exact path nor <dir>/**
 begin_case 'a new COPY source'
 apply insert-after mcp-host/Dockerfile "$HOST_COPY_ANCHOR" 'COPY packages/display-field ./packages/display-field'
 expect_rejected 'packages/display-field (COPY source in mcp-host/Dockerfile, context .) is not covered'
+
+begin_case 'a new COPY source in an image docker/build-push-action builds'
+# shellcheck disable=SC2016 # literal GitHub expressions, not shell ones.
+apply wf-replace-step "$NODE_WF" node-runtime-images 'Build the final runtime image' '{name: Build the final runtime image, uses: docker/build-push-action@v6, with: {file: "${{ matrix.variant.dockerfile }}", context: "${{ matrix.variant.context }}", load: true, tags: runtime-smoke}}'
+apply insert-after mcp-host/Dockerfile "$HOST_COPY_ANCHOR" 'COPY packages/image-policy ./x'
+expect_rejected 'packages/image-policy (COPY source in mcp-host/Dockerfile, context .) is not covered'
+
+begin_case 'a Dockerfile no recognised build reads'
+# shellcheck disable=SC2016 # literal GitHub expressions, not shell ones.
+apply wf-replace-step "$NODE_WF" node-runtime-images 'Build the final runtime image' '{name: Build the final runtime image, uses: some-org/other-builder@v1, with: {dockerfile: "${{ matrix.variant.dockerfile }}", context: "${{ matrix.variant.context }}"}}'
+expect_rejected 'mcp-host/Dockerfile (named in the matrix) is a Dockerfile that no recognised build in this job reads'
 
 begin_case 'a glob COPY source'
 apply create glob-fixture/a.json '{}'
