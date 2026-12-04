@@ -1132,7 +1132,12 @@ export class AgentStateMachine extends EventEmitter {
     // Build notification and emit event
     const msg = task.sourceMessage
     const userId = msg?.sender || 'anonymous'
-    const notificationMsg = this.buildApprovalNotification(approval, userId, msg?.channelType)
+    const notificationMsg = this.buildApprovalNotification(
+      approval,
+      userId,
+      msg?.channelType,
+      approvalPromptAddressing(msg)
+    )
     logger.info({ toolName: approval.tool_name }, 'Tool requires approval')
     this.emitEvent('tool:approval_needed', {
       taskId,
@@ -1721,9 +1726,10 @@ export class AgentStateMachine extends EventEmitter {
   private buildApprovalNotification(
     approval: PendingApproval,
     _userId: string,
-    channelType?: string
+    channelType: string | undefined,
+    addressing: ApprovalPromptAddressing
   ): string {
-    const body = approvalNotificationBody(this.approvalConfig, approval, channelType)
+    const body = approvalNotificationBody(this.approvalConfig, approval, channelType, addressing)
     return approval.reask ? `${reaskNotice(approval.reask)} ${body}` : body
   }
 
@@ -1980,10 +1986,49 @@ function reaskNotice(reask: 'denied' | 'denials_active'): string {
     : 'This tool can run other tools, and another tool was denied in this chat.'
 }
 
+/**
+ * Who a typed approval command must name. In a Telegram group or supergroup a
+ * command decides only when it names the receiving bot (`/approve@<bot>`), so
+ * the prompt teaches that form, or only the buttons when the bot username is
+ * unknown. Every other conversation keeps the bare sentences.
+ */
+export type ApprovalPromptAddressing =
+  | { kind: 'default' }
+  | { kind: 'telegram-group'; botUsername: string | null }
+
+export const DEFAULT_APPROVAL_PROMPT_ADDRESSING: ApprovalPromptAddressing = { kind: 'default' }
+
+/** The addressing of the approval prompt for the message that started the task. */
+export function approvalPromptAddressing(msg: Task['sourceMessage']): ApprovalPromptAddressing {
+  const identity = msg?.providerIdentity
+  if (msg?.channelType !== 'telegram' || !identity) return DEFAULT_APPROVAL_PROMPT_ADDRESSING
+  const chatType = identity.providerChannelType
+  if (chatType !== 'group' && chatType !== 'supergroup') return DEFAULT_APPROVAL_PROMPT_ADDRESSING
+  const username = identity.providerTarget?.providerBotUsername?.trim()
+  return { kind: 'telegram-group', botUsername: username ? username : null }
+}
+
+const APPROVAL_BUTTONS_ONLY_SENTENCE = 'Use the approval buttons to continue or cancel.'
+
+/** The group sentence of the workflow prompt. */
+function telegramGroupWorkflowSentence(botUsername: string | null): string {
+  return botUsername
+    ? `Send /approve@${botUsername} to continue or /deny@${botUsername} to cancel, or use the buttons.`
+    : APPROVAL_BUTTONS_ONLY_SENTENCE
+}
+
+/** The group sentence of the tool and stateless-cron prompts. */
+function telegramGroupToolSentence(botUsername: string | null): string {
+  return botUsername
+    ? `Send /approve@${botUsername} or /deny@${botUsername}, or use the buttons.`
+    : APPROVAL_BUTTONS_ONLY_SENTENCE
+}
+
 function approvalNotificationBody(
   approvalConfig: ApprovalConfig | null | undefined,
   approval: PendingApproval,
-  channelType?: string
+  channelType: string | undefined,
+  addressing: ApprovalPromptAddressing
 ): string {
   const workflowName =
     approval.tool_name === 'workflow_trigger' && typeof approval.parameters.name === 'string'
@@ -2001,9 +2046,11 @@ function approvalNotificationBody(
   if (workflowName && canApproveViaChannel) {
     return [
       `Approval needed to run workflow ${workflowName}.`,
-      channelType === 'slack'
-        ? 'Use the approval buttons to continue or cancel.'
-        : 'Reply /approve to continue or /deny to cancel.',
+      addressing.kind === 'telegram-group'
+        ? telegramGroupWorkflowSentence(addressing.botUsername)
+        : channelType === 'slack'
+          ? 'Use the approval buttons to continue or cancel.'
+          : 'Reply /approve to continue or /deny to cancel.',
     ].join(' ')
   }
 
@@ -2022,9 +2069,11 @@ function approvalNotificationBody(
       `${approval.description} ` +
       `Parameters: ${paramSummary}. ` +
       (canApproveViaChannel
-        ? channelType === 'slack'
-          ? 'Use the approval controls to continue or cancel.'
-          : 'Reply /approve or /deny to this message.'
+        ? addressing.kind === 'telegram-group'
+          ? telegramGroupToolSentence(addressing.botUsername)
+          : channelType === 'slack'
+            ? 'Use the approval controls to continue or cancel.'
+            : 'Reply /approve or /deny to this message.'
         : `Request ID: ${approval.request_id}. Please approve via CLI: POST /v1/runtime/approvals/approve`)
     )
   }
@@ -2033,9 +2082,11 @@ function approvalNotificationBody(
     return (
       `Tool \`${approval.tool_name}\` requires approval. ` +
       `Parameters: ${paramSummary}. ` +
-      (channelType === 'slack'
-        ? `Use the approval controls to continue or cancel.`
-        : `Reply /approve or /deny to this message.`)
+      (addressing.kind === 'telegram-group'
+        ? telegramGroupToolSentence(addressing.botUsername)
+        : channelType === 'slack'
+          ? `Use the approval controls to continue or cancel.`
+          : `Reply /approve or /deny to this message.`)
     )
   }
 
