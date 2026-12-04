@@ -7,8 +7,9 @@
 #   1. ci-public.yml defines a side job again, by id or by name;
 #   2. a side workflow has another job, a required check name, triggers other than
 #      pull_request/push/workflow_dispatch, a branches filter on pull_request, a path filter on
-#      push, push branches other than [dev, main], or a concurrency block other than
-#      ci-public.yml's;
+#      push, push branches other than [dev, main], a concurrency block other than
+#      ci-public.yml's, a job key the moved job does not use today (such as a job-level if,
+#      concurrency or continue-on-error), or a step condition that reads the event or ref;
 #   3. a `paths:` pattern is neither an exact repository path nor `<dir>/**`;
 #   4. an input derived from the job is not covered by its workflow's patterns. The inputs are
 #      the COPY/ADD sources of each Dockerfile it builds, both ignore-file candidates of each
@@ -92,6 +93,10 @@ MINIMUM_INPUTS = {
 }.freeze
 REQUIRED_PREFIXES = ["Build / test / typecheck (", "Repo hygiene"].freeze
 TRIGGERS = %w[pull_request push workflow_dispatch].freeze
+# The keys the three moved jobs use. Anything else (if, concurrency, continue-on-error, needs,
+# permissions) is a change to the job this test has not reviewed.
+JOB_KEYS = %w[name runs-on timeout-minutes strategy env steps].freeze
+EVENT_OR_REF = /\bgithub\.(event_name|event\b|ref\b|ref_name|ref_type|base_ref|head_ref)/.freeze
 PUSH_BRANCHES = %w[dev main].freeze
 # ci-public.yml's block (#1767): a newer push to a pull request cancels the older run; push runs
 # get a group of their own and are never cancelled.
@@ -841,6 +846,18 @@ SIDE.each do |rel, job_id, name_prefix|
     if job.is_a?(Hash) && !job["name"].to_s.start_with?(name_prefix)
       errors << "job #{job_id} is named #{job["name"].inspect}, want a name starting with #{name_prefix.inspect}"
     end
+    if job.is_a?(Hash)
+      # A job-level if, concurrency or continue-on-error could skip, cancel or soften the push
+      # run on dev and main, the net for every input this check cannot derive.
+      extra = job.keys.map(&:to_s) - JOB_KEYS
+      errors << "job #{job_id} has #{extra.inspect}, want only keys from #{JOB_KEYS.inspect}" unless extra.empty?
+      Array(job["steps"]).each_with_index do |step, idx|
+        cond = step.is_a?(Hash) ? step["if"].to_s : ""
+        next unless cond =~ EVENT_OR_REF
+        label = step["name"] || step["uses"] || "step #{idx + 1}"
+        errors << "step '#{label}' runs only when #{cond.inspect}; a step condition may read the matrix, not the event or ref, so every push run on dev and main runs every step"
+      end
+    end
   end
   next if doc.nil?
 
@@ -1165,6 +1182,19 @@ expect_rejected 'push branches are ["dev"], want ["dev", "main"]'
 begin_case 'a schedule trigger'
 apply wf-set "$EGRESS_WF" on.schedule '[{cron: "0 3 * * *"}]'
 expect_rejected 'the triggers are ["pull_request", "push", "schedule", "workflow_dispatch"]'
+
+begin_case 'a job-level if'
+apply wf-set "$EGRESS_WF" jobs.nginx-egress-proxy-tls.if "\"github.event_name == 'pull_request'\""
+expect_rejected 'job nginx-egress-proxy-tls has ["if"], want only keys from'
+
+begin_case 'a job-level concurrency block'
+# shellcheck disable=SC2016 # a literal GitHub expression, not a shell one.
+apply wf-set "$EGRESS_WF" jobs.nginx-egress-proxy-tls.concurrency '{group: "egress-${{ matrix.arch }}", cancel-in-progress: true}'
+expect_rejected 'job nginx-egress-proxy-tls has ["concurrency"], want only keys from'
+
+begin_case 'a step that runs only on pull requests'
+apply wf-add-step "$NODE_WF" node-runtime-images "{name: PR only, if: \"github.event_name == 'pull_request'\", run: 'true'}"
+expect_rejected "step 'PR only' runs only when \"github.event_name == 'pull_request'\""
 
 begin_case 'the concurrency group changed'
 # shellcheck disable=SC2016 # a literal GitHub expression, not a shell one.
