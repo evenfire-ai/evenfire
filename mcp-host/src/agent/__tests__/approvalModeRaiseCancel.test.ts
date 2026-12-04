@@ -786,8 +786,6 @@ interface ModelReal {
   /** Mode writes that answered an effective allow_all. */
   allowAllWrites: number
   inflight: Array<{ promise: Promise<unknown>; done: boolean }>
-  /** Each timeout the model fired, with the global sequence number at the call and its pod. */
-  timeouts: Array<{ requestId: string; seq: number; pod: number }>
   tasks: Task[]
   messages: number
   config: ApprovalConfig
@@ -807,10 +805,10 @@ interface ModelStats {
   startsAfterCancel: number
   /** Requests decided by a user after a restart rehydrated them. */
   rehydratedDecided: number
-  /** Lock checks skipped for the pre-existing timeout double release (out of scope). */
-  timeoutRaceSkips: number
-  /** Cancel-ordering checks skipped for the same pre-existing timeout double release. */
-  timeoutRaceStartSkips: number
+  /** Timeouts fired on a waiting request of the live pod. */
+  timeoutsFired: number
+  /** Of those, timeouts fired while a message of the same session was queued. */
+  timeoutsWithQueued: number
   restarts: number
   /** Restarts with at least one persist call the worker had not committed. */
   crashesWithUncommitted: number
@@ -957,7 +955,11 @@ class DecideCommand implements fc.AsyncCommand<ModelState, ModelReal> {
           r.p.agent.handleDenial(msg.sender, pending.requestId, msg.channelType, msg.channelId)
         )
       } else {
-        r.timeouts.push({ requestId: pending.requestId, seq: nextSeq(), pod: r.p.generation })
+        r.stats.timeoutsFired += 1
+        const queued = (
+          r.p.processor as unknown as { sessionQueues: Map<string, Task[]> }
+        ).sessionQueues.get(sessionKeyOf(this.session))
+        if (queued !== undefined && queued.length > 0) r.stats.timeoutsWithQueued += 1
         ;(
           r.p.agent as unknown as { handleApprovalTimeout: (id: string) => void }
         ).handleApprovalTimeout(pending.requestId)
@@ -1113,56 +1115,6 @@ async function toRest(r: ModelReal): Promise<void> {
   throw new Error('the system did not come to rest')
 }
 
-/**
- * Excluded by owner decision; a pre-existing defect at the reviewed head
- * b892ef4d98, tracked in a follow-up issue on the session-lock lifecycle. The
- * timeout path releases the session when it fires (`stateMachine.ts:1169`, in
- * `handleApprovalTimeout`) and again on completion (`stateMachine.ts:1673`, in
- * `onComplete`), and the lock is an owner-less Set
- * (`session/sessionProcessor.ts:46`). When the next task of the session
- * suspends between the two releases, the second one drops that task's lock.
- * The window: on the live pod, a task of the session suspended after a timeout
- * fired and before the timed-out request's resolution settled. Inside it, the
- * lock check of that session is skipped, and so is the cancel-ordering check
- * of a cancelled request suspended in it for a turn that started after the
- * late release; each skip is counted. A crashed pod's timeouts are not paired:
- * its in-memory lock died with it.
- */
-function lateTimeoutWindows(
-  r: ModelReal,
-  conversationId: string | undefined
-): Array<{ suspend: PersistRecord; lateRelease: number }> {
-  const windows: Array<{ suspend: PersistRecord; lateRelease: number }> = []
-  for (const timeout of r.timeouts) {
-    if (timeout.pod !== r.p.generation) continue
-    const resolution = r.persists.find(
-      x =>
-        x.method === 'persistApprovalResolved' &&
-        x.args[0] === timeout.requestId &&
-        x.pod === timeout.pod
-    )
-    if (!resolution || resolution.conversationId !== conversationId) continue
-    for (const suspend of r.persists) {
-      if (
-        suspend.method === 'persistSuspend' &&
-        suspend.conversationId === conversationId &&
-        suspend.seq > timeout.seq &&
-        suspend.seq < resolution.settledSeq!
-      ) {
-        windows.push({ suspend, lateRelease: resolution.settledSeq! })
-      }
-    }
-  }
-  return windows
-}
-
-function lateTimeoutRelease(r: ModelReal, session: ModelSession): boolean {
-  const conversationId = r.p.agent
-    .getConversationManager()
-    .getSessionByKey(sessionKeyOf(session))?.id
-  return lateTimeoutWindows(r, conversationId).length > 0
-}
-
 /** The invariants at rest (L5, L6, S-G, and no tool without its approval). */
 async function checkAtRest(r: ModelReal): Promise<void> {
   await toRest(r)
@@ -1235,10 +1187,6 @@ async function checkAtRest(r: ModelReal): Promise<void> {
 
   // A session is locked exactly while it has a waiting request.
   for (const session of ['tg', 'desk'] as const) {
-    if (lateTimeoutRelease(r, session)) {
-      r.stats.timeoutRaceSkips += 1
-      continue
-    }
     expect(isSuspended(r.p, sessionKeyOf(session)), `lock of ${session}`).toBe(
       pendingOf(r.p, session) !== undefined
     )
@@ -1265,23 +1213,7 @@ async function checkAtRest(r: ModelReal): Promise<void> {
         x.seq > resolution.seq
     )
     r.stats.startsAfterCancel += starts.length
-    // The pre-existing timeout double release (lateTimeoutWindows) drops the
-    // lock of a request suspended inside its window at the late release, whether
-    // or not a cancel is in flight: when that request is the cancelled one, a
-    // start after the late release and before the cancel settled is skipped and
-    // counted. Every other start is checked.
-    const lateRelease = lateTimeoutWindows(r, resolution.conversationId).find(
-      w => (w.suspend.args[0] as { request_id: string }).request_id === cancel.requestId
-    )?.lateRelease
     for (const start of starts) {
-      if (
-        lateRelease !== undefined &&
-        start.seq > lateRelease &&
-        start.seq < resolution.settledSeq!
-      ) {
-        r.stats.timeoutRaceStartSkips += 1
-        continue
-      }
       expect(start.seq, 'a turn started before the cancel resolution settled').toBeGreaterThan(
         resolution.settledSeq!
       )
@@ -1337,8 +1269,8 @@ describe('S26: model test of decisions, cancels, restarts and held writes (X18, 
       eligibleCancels: 0,
       startsAfterCancel: 0,
       rehydratedDecided: 0,
-      timeoutRaceSkips: 0,
-      timeoutRaceStartSkips: 0,
+      timeoutsFired: 0,
+      timeoutsWithQueued: 0,
       restarts: 0,
       crashesWithUncommitted: 0,
       lostWrites: 0,
@@ -1368,7 +1300,6 @@ describe('S26: model test of decisions, cancels, restarts and held writes (X18, 
             tag: `r${run}`,
             allowAllWrites: 0,
             inflight: [],
-            timeouts: [],
             tasks: [],
             messages: 0,
             stats,
@@ -1406,5 +1337,10 @@ describe('S26: model test of decisions, cancels, restarts and held writes (X18, 
     // deleted the pending row of a cancel whose resolution a crash lost (R62).
     expect(stats.crashesWithUncommitted).toBeGreaterThan(0)
     expect(stats.bootDeletedAfterCancel).toBeGreaterThan(0)
+    // Timeouts fired on waiting requests, some while a message of the same
+    // session was queued behind the request: the lock and cancel-ordering
+    // checks above ran over them with no exclusion.
+    expect(stats.timeoutsFired).toBeGreaterThan(0)
+    expect(stats.timeoutsWithQueued).toBeGreaterThan(0)
   }, 240_000)
 })
