@@ -2128,6 +2128,17 @@ export class ChannelReader {
           { runId: taskId }
         )
 
+      // A terminal text goes to the status message, or as a new message when
+      // that edit fails. A failed send rejects: the text reached no write.
+      const writeTerminalText = async (text: string): Promise<void> => {
+        try {
+          await editStatus(text, 'final')
+        } catch {
+          // editStatus already logged status_edit_failed; post the text instead.
+          await sendForRun(text)
+        }
+      }
+
       let finalDelivered = false
       let terminalDeliveryStarted = false
       let finalDeliveryInFlight: Promise<boolean> | null = null
@@ -2227,9 +2238,9 @@ export class ChannelReader {
           if (result.status === 'pending' || result.status === 'waiting_approval') {
             return false
           }
-          // Commit before any channel edit so a later cancelled or timeout event
-          // cannot replace the answer.
-          // A throw clears the latch so a later poll can retry.
+          // Commit before any channel edit so no status write can replace the
+          // terminal text. A terminal text that reached no channel write throws:
+          // the catch clears the latch and the next poll retries.
           terminalDeliveryStarted = true
           acceptProgressUpdates = false
 
@@ -2280,11 +2291,7 @@ export class ChannelReader {
                   return true
                 }
               } else {
-                try {
-                  await editStatus(finalText, 'final')
-                } catch {
-                  await sendForRun(finalText)
-                }
+                await writeTerminalText(finalText)
               }
               finalDelivered = true
               this.clearPendingApprovalForTask(msg, taskId)
@@ -2297,25 +2304,13 @@ export class ChannelReader {
                 msg.channelType === 'slack'
                   ? channelRunErrorText(result.error.message ?? 'unknown error')
                   : `Error: ${result.error.message ?? 'Unknown error'}`
-              try {
-                await editStatus(errorText, 'final')
-              } catch {
-                try {
-                  await sendForRun(errorText)
-                } catch (err) {
-                  logCaughtError('error', 'terminal_status_failed', err, { taskId })
-                }
-              }
+              await writeTerminalText(errorText)
               finalDelivered = true
               this.clearPendingApprovalForTask(msg, taskId)
               console.log(`[Main] Final error delivered for task ${taskId} via ${msg.channelType}`)
             } else {
               const finalText = formatFinalMessage(streamSteps(), 'Done.')
-              try {
-                await editStatus(finalText, 'final')
-              } catch {
-                await sendForRun(finalText)
-              }
+              await writeTerminalText(finalText)
               finalDelivered = true
               this.clearPendingApprovalForTask(msg, taskId)
               console.log(`[Main] Final result delivered for task ${taskId} via ${msg.channelType}`)
