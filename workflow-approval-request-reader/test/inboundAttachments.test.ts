@@ -891,14 +891,25 @@ describe('inbound attachments webhook normalization & handoff (X7 / X8)', () => 
       )
 
       await waitForCount(handoff.received, 3)
-      expect(handoff.received[0]!.body).toMatchObject({
+      // The handoffs are fired without awaiting each other; compare them in a fixed order.
+      const ordered = [...handoff.received].sort((a, b) => {
+        const left = String((a.body as { providerEventId?: string }).providerEventId)
+        const right = String((b.body as { providerEventId?: string }).providerEventId)
+        return left < right ? -1 : left > right ? 1 : 0
+      })
+      expect(ordered.map(r => (r.body as { providerEventId?: string }).providerEventId)).toEqual([
+        'slack:T123:C123:1710000500.000002',
+        'slack:T123:C123:trigger-s59-1',
+        'slack:T123:C123:trigger-s59-2',
+      ])
+      expect(ordered[0]!.body).toMatchObject({
         kind: 'slack.message',
         slackEventKind: 'event_callback',
         threadTs: '1710000500.000001',
         responseThreadTs: null,
         providerMessageTs: '1710000500.000002',
       })
-      expect(handoff.received[1]!.body).toMatchObject({
+      expect(ordered[1]!.body).toMatchObject({
         kind: 'slack.message',
         slackEventKind: 'block_actions',
         providerEventId: 'slack:T123:C123:trigger-s59-1',
@@ -906,7 +917,7 @@ describe('inbound attachments webhook normalization & handoff (X7 / X8)', () => 
         threadTs: '1710000500.000001',
         responseThreadTs: null,
       })
-      expect(handoff.received[2]!.body).toMatchObject({
+      expect(ordered[2]!.body).toMatchObject({
         kind: 'slack.message',
         slackEventKind: 'block_actions',
         providerEventId: 'slack:T123:C123:trigger-s59-2',
@@ -916,7 +927,7 @@ describe('inbound attachments webhook normalization & handoff (X7 / X8)', () => 
       })
       // D17-T3: the block_actions payload names the field slackEventKind and carries no other
       // key ending in "kind" (the pre-D17 name is gone from the wire).
-      for (const received of handoff.received.slice(1)) {
+      for (const received of ordered.slice(1)) {
         expect(
           Object.keys(received.body as Record<string, unknown>)
             .filter(key => /kind$/i.test(key))
