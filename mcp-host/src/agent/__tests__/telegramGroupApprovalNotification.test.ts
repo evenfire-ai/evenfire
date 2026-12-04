@@ -9,6 +9,8 @@
  * notification built from the task's source message.
  */
 import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
 import { STATELESS_CRON_APPROVAL_PROMPT } from '../../core/extensions/mcpApprovalGateController'
 import { runToolUseLoop } from '../../core/orchestration/toolUseLoop'
 import type { PendingApproval } from '../../core/types'
@@ -285,5 +287,57 @@ describe('S3: every other conversation keeps the sentences of R (X1)', () => {
     )
     const cron = await promptFor(group(), 'cron', 'cli_only')
     expect(cron).toMatch(/Please approve via CLI: POST \/v1\/runtime\/approvals\/approve$/)
+  })
+})
+
+/**
+ * The group sentences against tests/contracts/telegram-group-approval-sentences.json.
+ * channel-reader's test reads the same file for its fallback prompt and for
+ * the commands it parses back, so a sentence changed on one side only fails a
+ * test.
+ */
+type GroupApprovalSentences = {
+  botUsername: string
+  toolSentence: string
+  workflowSentence: string
+  buttonsOnlySentence: string
+}
+
+const GROUP_APPROVAL_SENTENCES = JSON.parse(
+  readFileSync(
+    resolve(__dirname, '../../../../tests/contracts/telegram-group-approval-sentences.json'),
+    'utf8'
+  )
+) as GroupApprovalSentences
+
+describe('the Telegram group sentences equal the shared fixture', () => {
+  const fixture = GROUP_APPROVAL_SENTENCES
+
+  it('generic and cron prompts in a supergroup end with the fixture tool sentence', async () => {
+    for (const variant of ['generic', 'cron'] as const) {
+      const text = await promptFor(
+        sourceMessage('telegram', telegramIdentity('supergroup', fixture.botUsername)),
+        variant
+      )
+      expect(text.endsWith(` ${fixture.toolSentence}`)).toBe(true)
+    }
+  })
+
+  it('the workflow prompt in a supergroup ends with the fixture workflow sentence', async () => {
+    const text = await promptFor(
+      sourceMessage('telegram', telegramIdentity('supergroup', fixture.botUsername)),
+      'workflow'
+    )
+    expect(text).toBe(`Approval needed to run workflow nightly-report. ${fixture.workflowSentence}`)
+  })
+
+  it('every variant in a supergroup with no bot username ends with the fixture buttons sentence', async () => {
+    for (const variant of ['generic', 'cron', 'workflow'] as const) {
+      const text = await promptFor(
+        sourceMessage('telegram', telegramIdentity('supergroup', null)),
+        variant
+      )
+      expect(text.endsWith(` ${fixture.buttonsOnlySentence}`)).toBe(true)
+    }
   })
 })
