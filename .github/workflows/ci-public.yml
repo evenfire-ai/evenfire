@@ -68,14 +68,16 @@ jobs:
           node-version-file: .nvmrc
       # In this job because dev's ruleset requires it, and it runs on every pull request with no
       # path filter. dev also requires branches to be up to date, so HEAD, the pull request's
-      # merge result, contains dev's tip. HEAD^1 is that tip, so this also sees a version line
-      # that merged cleanly into the same number on both sides.
+      # merge result, contains dev's tip. HEAD^1 is that tip. With --all-services a service counter
+      # may change only in a release preparation (a change that raises desktop-app's version), and
+      # never goes down.
       - name: Validate service versions against the merge base (pull requests into dev)
         if: github.event_name == 'pull_request' && github.base_ref == 'dev'
         run: node scripts/release/validate-release-version-bumps.mjs --previous HEAD^1 --all-services
       # Also here because the ruleset requires this job: this test pins the step above and the
-      # service list against the pre-commit hook's roots, so a red pin blocks the merge.
-      - name: Test the service version bump validator (pull requests into dev)
+      # service list against the counter roots in scripts/release/service-counter-roots.mjs, so a red pin
+      # blocks the merge.
+      - name: Test the service counter check (pull requests into dev)
         if: github.event_name == 'pull_request' && github.base_ref == 'dev'
         run: bash scripts/tests/test-validate-release-version-bumps.sh
 
@@ -1693,13 +1695,16 @@ jobs:
       - name: Test build-publish service version extraction
         run: bash scripts/tests/test-build-publish-service-version.sh
 
-      - name: Test precommit release-manifest exemption
-        run: bash scripts/tests/test-precommit-release-manifest-ignore.sh
+      - name: Test service counter roots
+        run: node scripts/tests/run-node-test-files.mjs scripts/release/service-counter-roots.test.mjs
+
+      - name: Test the release-time service counter bump (bump-service-counters.mjs)
+        run: bash scripts/tests/test-bump-service-counters.sh
 
       - name: Validate release manifest matches package versions
         run: node scripts/release/update-desktop-release-manifest.mjs --validate-only
 
-      - name: Validate service version bumps
+      - name: Validate service counters
         run: node scripts/release/validate-release-version-bumps.mjs --previous "${{ github.event.pull_request.base.sha || github.event.before }}"
 
       - name: Test the image manifest
@@ -1999,10 +2004,20 @@ jobs:
           kubectl kustomize deploy/overlays/minikube-no-uis > /tmp/clerum-minikube-no-uis.yaml
           kubectl kustomize deploy/overlays/minikube-ghcr > /tmp/clerum-minikube-ghcr.yaml
           kubectl kustomize deploy/overlays/minikube-no-uis-ghcr > /tmp/clerum-minikube-no-uis-ghcr.yaml
+          kubectl kustomize deploy/base > /tmp/clerum-base.yaml
 
       - name: Shipped overlays keep the HCC workspace layout merge on (#825)
         run: |
           bash scripts/tests/test-hcc-layout-merge-flag-render.sh \
+            minikube=/tmp/clerum-minikube.yaml \
+            minikube-no-uis=/tmp/clerum-minikube-no-uis.yaml \
+            minikube-ghcr=/tmp/clerum-minikube-ghcr.yaml \
+            minikube-no-uis-ghcr=/tmp/clerum-minikube-no-uis-ghcr.yaml
+
+      - name: Only minikube overlays let a loopback profile-ui base through
+        run: |
+          bash scripts/tests/test-profile-ui-loopback-flag-render.sh \
+            base=/tmp/clerum-base.yaml \
             minikube=/tmp/clerum-minikube.yaml \
             minikube-no-uis=/tmp/clerum-minikube-no-uis.yaml \
             minikube-ghcr=/tmp/clerum-minikube-ghcr.yaml \
@@ -2014,6 +2029,15 @@ jobs:
       - name: Minikube overlays keep the WRC egress overlap within the E2E gate bound
         run: |
           bash scripts/tests/test-wrc-egress-gate-overlap-render.sh \
+            minikube=/tmp/clerum-minikube.yaml \
+            minikube-no-uis=/tmp/clerum-minikube-no-uis.yaml \
+            minikube-ghcr=/tmp/clerum-minikube-ghcr.yaml \
+            minikube-no-uis-ghcr=/tmp/clerum-minikube-no-uis-ghcr.yaml
+
+      - name: Only minikube overlays publish a profile-ui base from external-rest-api
+        run: |
+          bash scripts/tests/test-external-rest-api-profile-ui-base-render.sh \
+            base=/tmp/clerum-base.yaml \
             minikube=/tmp/clerum-minikube.yaml \
             minikube-no-uis=/tmp/clerum-minikube-no-uis.yaml \
             minikube-ghcr=/tmp/clerum-minikube-ghcr.yaml \

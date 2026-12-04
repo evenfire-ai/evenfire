@@ -72,6 +72,24 @@ function fetchCount(harness: BrowserSignInHarness, method: string, path: string)
 }
 
 /**
+ * Splits the `/desktop/environment` reads by owner. The Profile UI origin discovery reads the same
+ * route on its own, with `redirect: 'error'`, and shares no state with the RPC discovery commit,
+ * so a bare path count would add both.
+ */
+function desktopEnvironmentReads(harness: BrowserSignInHarness): {
+  rpcDiscovery: number
+  profileOrigin: number
+} {
+  const reads = harness.fetches.filter(
+    record =>
+      record.value.method === 'GET' &&
+      new URL(record.value.url).pathname === '/api/v1/desktop/environment'
+  )
+  const profileOrigin = reads.filter(record => record.value.redirect === 'error').length
+  return { rpcDiscovery: reads.length - profileOrigin, profileOrigin }
+}
+
+/**
  * Runs `body`, then cleans the harness up. When `body` fails, its error is the one thrown, so
  * fast-check shrinks and reports the run's own failure; a cleanup failure after it is logged
  * beside it rather than put in its place.
@@ -627,7 +645,7 @@ describe('tier 0 baseline', () => {
     await service.getDependenciesHealth()
 
     // The signed-out discovery commit ran: it saved the discovered RPC URL on profile C.
-    expect(fetchCount(harness, 'GET', '/api/v1/desktop/environment')).toBe(1)
+    expect(desktopEnvironmentReads(harness)).toEqual({ rpcDiscovery: 1, profileOrigin: 1 })
     expect(service.getRuntimeConfigState().currentConfig).toMatchObject({
       externalRestApiBaseUrl: envs.C.restBaseUrl,
       rpcProxyBaseUrl: 'https://rpc-discovered.example.test',
@@ -650,7 +668,7 @@ describe('tier 0 baseline', () => {
 
     await legacy.service.getDependenciesHealth()
 
-    expect(fetchCount(legacy, 'GET', '/api/v1/desktop/environment')).toBe(1)
+    expect(desktopEnvironmentReads(legacy)).toEqual({ rpcDiscovery: 1, profileOrigin: 0 })
     expect(legacyConfig.getActiveRuntimeConfigOptionId()).toBe(slash?.id)
     expect(legacy.service.getSessionGeneration()).toBe(legacyGeneration)
   })
