@@ -242,7 +242,8 @@ describe('Slack inbound attachments (X7)', () => {
   it('S10 · resolves_slack_connect_check_file_info', async () => {
     const adapter = new SlackAdapter(null)
     await adapter.connect({ slackBotToken: SLACK_TOKEN })
-    const client = slackState.instances[0]!
+    // The second client is the bounded files.info client (R2-L1).
+    const client = slackState.instances[1]!
 
     const content = Buffer.from('slack-connect-doc-bytes')
     client.files.info.mockResolvedValueOnce({
@@ -285,7 +286,8 @@ describe('Slack inbound attachments (X7)', () => {
   it('S11 · detects_missing_files_read_scope_and_signin_html', async () => {
     const adapter = new SlackAdapter(null)
     await adapter.connect({ slackBotToken: SLACK_TOKEN })
-    const client = slackState.instances[0]!
+    // The second client is the bounded files.info client (R2-L1).
+    const client = slackState.instances[1]!
 
     // Case 1: files.info returns missing_scope
     client.files.info.mockRejectedValueOnce(
@@ -997,8 +999,9 @@ describe('Slack message handoff intake', () => {
     // Witness: both files were downloaded and the message was forwarded.
     expect(fetchMock.mock.calls.map(call => String(call[0]))).toEqual(urls)
     expect(rpc.sendMessage).toHaveBeenCalledTimes(1)
-    // The adapter has one Slack client, and it never read the conversation.
-    expect(slackState.instances).toHaveLength(1)
+    // The adapter has its shared Slack client and the files.info client (R2-L1),
+    // and the shared one never read the conversation.
+    expect(slackState.instances).toHaveLength(2)
     const client = slackState.instances[0]!
     expect(client.conversations.history).not.toHaveBeenCalled()
     expect(client.conversations.replies).not.toHaveBeenCalled()
@@ -1304,7 +1307,8 @@ describe('R1-L4 · the missing files:read text addresses the end user', () => {
   it('T-L4-a · both files.info paths give the user-facing text and never ask for a reinstall', async () => {
     const adapter = new SlackAdapter(null)
     await adapter.connect({ slackBotToken: SLACK_TOKEN })
-    const client = slackState.instances[0]!
+    // The second client is the bounded files.info client (R2-L1).
+    const client = slackState.instances[1]!
     const fetchMock = vi.fn()
     vi.stubGlobal('fetch', fetchMock)
 
@@ -1383,5 +1387,41 @@ describe('D17 · the Slack handoff field slackEventKind', () => {
     expect(keyed?.slackEventKind).toBe('block_actions')
     expect(unkeyed?.providerIdentity?.providerEventId).toBe('slack:T123:C123:d17-unkeyed')
     expect(unkeyed?.slackEventKind).toBe('event_callback')
+  })
+})
+
+describe('R2-L1 · Slack files.info runs on a bounded client', () => {
+  it('L1-T1 · connect builds a second client with the bounded options, and files.info runs only on it', async () => {
+    const { WebClient } = await import('@slack/web-api')
+    vi.mocked(WebClient).mockClear()
+    const adapter = new SlackAdapter(null)
+    await adapter.connect({ slackBotToken: SLACK_TOKEN })
+
+    expect(vi.mocked(WebClient).mock.calls).toEqual([
+      [SLACK_TOKEN],
+      [SLACK_TOKEN, { timeout: 15000, retryConfig: { retries: 0 }, rejectRateLimitedCalls: true }],
+    ])
+    expect(slackState.instances).toHaveLength(2)
+    const [shared, fileInfo] = slackState.instances as [
+      (typeof slackState.instances)[number],
+      (typeof slackState.instances)[number],
+    ]
+    fileInfo.files.info.mockResolvedValueOnce({ ok: false, error: 'file_not_found' })
+
+    const result = await adapter.downloadAttachment({
+      providerAttachmentId: 'F_L1',
+      filename: null,
+      declaredMediaType: null,
+      reportedSizeBytes: null,
+      downloadRef: { provider: 'slack', fileId: 'F_L1', fileAccess: 'check_file_info' },
+    })
+
+    expect(fileInfo.files.info).toHaveBeenCalledTimes(1)
+    expect(fileInfo.files.info).toHaveBeenCalledWith({ file: 'F_L1' })
+    expect(result).toMatchObject({ ok: false, code: 'provider_file_unavailable', retryable: false })
+    // Witness: the first instance is the live shared client (connect ran auth.test on it),
+    // and the download never used it.
+    expect(shared.auth.test).toHaveBeenCalledTimes(1)
+    expect(shared.files.info).not.toHaveBeenCalled()
   })
 })
