@@ -137,6 +137,13 @@ export function buildTelegramOperationalMessage(params: {
   // Only a forum topic separates conversations in a group. A
   // `message_thread_id` without the topic flag is a reply chain.
   const telegramForumTopicId = params.isTopicMessage && threadId ? threadId : undefined
+  const replyToMessageId = (
+    params.rawMessage.reply_to_message as { message_id?: number | string | null } | undefined
+  )?.message_id
+  const telegramReplyToMessageId =
+    replyToMessageId === undefined || replyToMessageId === null
+      ? undefined
+      : String(replyToMessageId)
 
   return {
     channelType: 'telegram',
@@ -147,6 +154,7 @@ export function buildTelegramOperationalMessage(params: {
     messageId: String(params.messageId),
     threadId,
     ...(telegramForumTopicId === undefined ? {} : { telegramForumTopicId }),
+    ...(telegramReplyToMessageId === undefined ? {} : { telegramReplyToMessageId }),
     providerIdentity: {
       medium: 'telegram',
       providerUserId: params.senderId,

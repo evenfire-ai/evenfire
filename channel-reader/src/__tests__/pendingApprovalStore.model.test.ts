@@ -43,7 +43,24 @@ const SLACK_NOTICE =
 function telegramNotice(username: string): string {
   return `In a group, approval commands must name this bot: send /approve@${username} or /deny@${username}, with no space before the @, or use the buttons on the approval message.`
 }
+/** The confirmation of a button press. */
 const ACK = { approve: 'Approved. Processing...', deny: 'Denied. The tool will not be executed.' }
+/**
+ * The confirmation of a typed command: it names the tool when the entry came
+ * from the progress stream, whose `suspended` event carries the display name
+ * `Shell` here; an email entry has no name.
+ */
+function typedAck(decision: Decision, entry: { scope: string }): string {
+  if (entry.scope === EMAIL_SCOPE) return ACK[decision]
+  return decision === 'approve'
+    ? 'Approved `Shell`. Processing...'
+    : 'Denied `Shell`. The tool will not be executed.'
+}
+const AMBIGUOUS_NOTICE_TELEGRAM =
+  'More than one approval is waiting here. Use the buttons on the approval message you mean, ' +
+  'or reply to that message with the command.'
+const AMBIGUOUS_NOTICE =
+  'More than one approval is waiting here. Use the buttons on the approval message you mean.'
 function refusal(kind: Decision, requestId: string): string {
   const verb = kind === 'approve' ? 'approval' : 'denial'
   return `Failed to send ${verb}: No pending approval for request ${requestId}`
@@ -126,7 +143,13 @@ let nextMessageId = 5000
 function telegramUpdate(
   chat: TelegramChat,
   text: string,
-  options: { topic?: number; replyChain?: number; replyTo?: TelegramUser }
+  options: {
+    topic?: number
+    replyChain?: number
+    replyTo?: TelegramUser
+    /** The `message_id` of the replied-to message; by default the previous update. */
+    replyToMessageId?: string
+  }
 ): TelegramUpdateMessage {
   nextMessageId += 1
   const message: TelegramUpdateMessage = {
@@ -146,7 +169,10 @@ function telegramUpdate(
   }
   if (options.replyTo) {
     message.reply_to_message = {
-      message_id: nextMessageId - 1,
+      message_id:
+        options.replyToMessageId === undefined
+          ? nextMessageId - 1
+          : Number(options.replyToMessageId),
       from: options.replyTo,
       chat,
       date: 1764499990,
@@ -406,7 +432,10 @@ class Real {
           posts += 1
           const attachments = args[3] as unknown[] | undefined
           if (attachments && attachments.length > 0) this.onAttachmentSend?.()
-          return sched(`${channelType}-message-${posts}`, `${channelType}.sendMessage`)
+          // Telegram message ids are numbers, returned as strings by the adapter.
+          const id =
+            channelType === 'telegram' ? String(90000 + posts) : `${channelType}-message-${posts}`
+          return sched(id, `${channelType}.sendMessage`)
         }),
         editMessage: vi.fn(() => sched(undefined, `${channelType}.editMessage`)),
       }
@@ -649,9 +678,19 @@ function modelDecide(model: Model, scope: string, taskId: string, requestId: str
 function modelClear(model: Model, scope: string, taskId: string): void {
   model.entries = model.entries.filter(e => !(e.scope === scope && e.taskId === taskId))
 }
-/** A typed command decides the most recent entry of its slot. */
-function latestInSlot(model: Model, slot: string): Entry | undefined {
-  return model.entries.filter(e => e.slot === slot).at(-1)
+/**
+ * What a typed command decides: an entry, nothing (the miss reply), or
+ * nothing with the ambiguity notice.
+ */
+type TypedTarget = Entry | undefined | 'ambiguous'
+/**
+ * A typed command that is not a reply to a live prompt decides the slot's
+ * entry when the slot holds exactly one, and nothing when it holds several.
+ */
+function countRuleTarget(model: Model, slot: string): TypedTarget {
+  const inSlot = model.entries.filter(e => e.slot === slot)
+  if (inSlot.length > 1) return 'ambiguous'
+  return inSlot[0]
 }
 function taskOf(model: Model, taskId: string): Task {
   const task = model.tasks.find(t => t.id === taskId)
@@ -762,6 +801,8 @@ function typedCommand(
     asReply?: boolean
     chain?: number
     emailThread?: string
+    /** The prompt message a Telegram reply answers. */
+    replyToMessageId?: string
   },
   form: 'taught' | 'bare'
 ): Message | SlackMessageHandoff | TeamsMessageHandoff {
@@ -777,6 +818,9 @@ function typedCommand(
           ? { replyChain: where.chain }
           : {}),
       ...(where.asReply ? { replyTo: botUser(bot) } : {}),
+      ...(where.asReply && where.replyToMessageId
+        ? { replyToMessageId: where.replyToMessageId }
+        : {}),
     }
     return buildThrough(bot, telegramUpdate(CHATS[kind], text, options))
   }
@@ -827,7 +871,8 @@ async function runDecision(
   payload: Message | SlackMessageHandoff | TeamsMessageHandoff,
   label: string,
   decision: Decision,
-  expected: Entry | undefined
+  expected: TypedTarget,
+  typed: boolean
 ): Promise<void> {
   const decisionsBefore = real.decisions.length
   const repliesBefore = real.replies.length
@@ -840,6 +885,18 @@ async function runDecision(
   expect(vi.mocked(real.rpc.sendMessage).mock.calls.length).toBe(sendsBefore)
   // C-1: at most one decision RPC and one reply.
   expect(replies.every(r => r.label === label)).toBe(true)
+  if (expected === 'ambiguous') {
+    // R4-M1: a typed command that no prompt ties to an entry, in a slot that
+    // holds several, decides nothing and points to the buttons.
+    if (!typed) throw new Error('a button press is never ambiguous')
+    expect(decided).toEqual([])
+    expect(replies.map(r => r.content)).toEqual([
+      isTelegram(kind) ? AMBIGUOUS_NOTICE_TELEGRAM : AMBIGUOUS_NOTICE,
+    ])
+    expectIO(model, 1, 0)
+    bump(model, 'ambiguousNotices')
+    return
+  }
   if (!expected) {
     // S-D, no entry: the miss text and nothing else.
     expect(decided).toEqual([])
@@ -852,7 +909,11 @@ async function runDecision(
   // L1, S-A, S-B, S-D: exactly one decision, for the entry the model holds.
   expect(decided).toEqual([{ kind: decision, requestId: expected.requestId, success }])
   expect(replies.map(r => r.content)).toEqual([
-    success ? ACK[decision] : refusal(decision, expected.requestId),
+    success
+      ? typed
+        ? typedAck(decision, expected)
+        : ACK[decision]
+      : refusal(decision, expected.requestId),
   ])
   bump(model, 'decisionRpcs')
   if (!success) bump(model, 'refusals')
@@ -1168,12 +1229,52 @@ class TypeTaughtCommand implements Cmd {
   }
 
   async run(model: Model, real: Real): Promise<void> {
-    const where = whereOf(this.kind, this.where)
+    const where: Omit<ReturnType<typeof whereOf>, 'topic'> & { topic: number } = whereOf(
+      this.kind,
+      this.where
+    )
     const bot = isTelegram(this.kind) ? this.bot : null
     const scope = scopeFor(this.kind, this.bot)
-    const expected = latestInSlot(model, slotOf(scope, where.slotThread))
-    const payload = typedCommand(this.kind, bot, this.decision, where, 'taught')
-    await runDecision(model, real, this.kind, payload, scope.split('@')[0], this.decision, expected)
+    // A Telegram reply goes to the status message of one of this bot's
+    // copies in this chat: the message its prompts are edited into.
+    const candidates =
+      isTelegram(this.kind) && where.asReply
+        ? model.tasks.flatMap(t =>
+            t.kind === this.kind ? t.copies.filter(c => c.scope === scope && c.statusId) : []
+          )
+        : []
+    const replied = candidates.length > 0 ? pick(candidates, this.where.chain) : undefined
+    if (replied && this.kind === 'tg-forum') {
+      // A reply stays in the replied-to message's topic.
+      where.topic = replied.update?.message_thread_id ?? where.topic
+      where.slotThread = String(where.topic)
+    }
+    const live = replied
+      ? model.entries.find(
+          e =>
+            e.scope === scope &&
+            model.tasks.some(t => t.id === e.taskId && t.copies.includes(replied))
+        )
+      : undefined
+    const expected = live ?? countRuleTarget(model, slotOf(scope, where.slotThread))
+    const payload = typedCommand(
+      this.kind,
+      bot,
+      this.decision,
+      { ...where, ...(replied ? { replyToMessageId: replied.statusId } : {}) },
+      'taught'
+    )
+    await runDecision(
+      model,
+      real,
+      this.kind,
+      payload,
+      scope.split('@')[0],
+      this.decision,
+      expected,
+      true
+    )
+    if (live) bump(model, 'replyToPromptDecisions')
   }
 
   toString(): string {
@@ -1254,7 +1355,8 @@ class PressButtonCommand implements Cmd {
       buttonPress(task.kind, copy, button),
       copy.scope.split('@')[0],
       this.decision,
-      expected
+      expected,
+      false
     )
     if (expected) bump(model, 'buttonDecisions')
   }
@@ -1301,7 +1403,8 @@ class RefuseAsNotPendingCommand implements Cmd {
       buttonPress(task.kind, copy, token),
       copy.scope.split('@')[0],
       'approve',
-      expected
+      expected,
+      false
     )
   }
 
@@ -1560,7 +1663,7 @@ class SecondDecisionWhileTaskAsksAgainCommand implements Cmd {
 
 /**
  * G7: the user types while the task asks again, between getTaskResult and
- * the store. The command decides the slot's most recent entry either before
+ * the store. The command follows the count rule on the slot either before
  * the new prompt is stored or after; nothing else is accepted.
  */
 class TypeWhileTaskAsksAgainCommand implements Cmd {
@@ -1586,7 +1689,12 @@ class TypeWhileTaskAsksAgainCommand implements Cmd {
 
   async run(model: Model, real: Real): Promise<void> {
     const { task, copy } = pick(this.eligible(model), this.index)
-    const before = latestInSlot(model, copy.slot)
+    const before = countRuleTarget(model, copy.slot)
+    // Entries the store of the new prompt leaves beside it in the slot: it
+    // retires the entries of the task's session (modelStore).
+    const besideAfter = model.entries.filter(
+      e => e.slot === copy.slot && e.taskId !== task.id && e.session !== task.session
+    ).length
     const where = {
       topic: copy.update?.is_topic_message ? copy.update.message_thread_id : undefined,
       thread: copy.slackThread,
@@ -1608,17 +1716,30 @@ class TypeWhileTaskAsksAgainCommand implements Cmd {
     expect(decided.length).toBeLessThanOrEqual(1)
     expect(replies).toHaveLength(1)
     if (decided.length === 1 && decided[0].requestId === r2) {
-      // After the store: the new prompt is the most recent of the slot.
+      // After the store: the new prompt is the slot's only entry.
+      expect(besideAfter).toBe(0)
       expect(decided[0]).toEqual({ kind: this.decision, requestId: r2, success: true })
-      expect(replies).toEqual([ACK[this.decision]])
       await recordPrompts(model, real, task, r2)
       const entry = model.entries.find(e => e.scope === copy.scope && e.taskId === task.id)
       if (!entry) throw new Error('the new prompt is not in the model')
+      expect(replies).toEqual([typedAck(this.decision, entry)])
       applyDecision(model, entry, true, this.decision)
       bump(model, 'g7:after')
       return
     }
-    // Before the store: the slot's most recent entry at the time, or the miss.
+    const notice = isTelegram(task.kind) ? AMBIGUOUS_NOTICE_TELEGRAM : AMBIGUOUS_NOTICE
+    if (replies[0] === notice) {
+      // Several entries in the slot before the store, or after it.
+      expect(before === 'ambiguous' || besideAfter > 0).toBe(true)
+      expect(decided).toEqual([])
+      expectIO(model, 1, 0)
+      await recordPrompts(model, real, task, r2)
+      bump(model, 'g7:ambiguous')
+      return
+    }
+    // Before the store: the slot's only entry at the time, or the miss.
+    expect(before).not.toBe('ambiguous')
+    if (before === 'ambiguous') throw new Error('unreachable')
     if (!before) {
       expect(decided).toEqual([])
       expect(replies).toEqual([NO_PENDING_REPLY])
@@ -1627,7 +1748,7 @@ class TypeWhileTaskAsksAgainCommand implements Cmd {
       const success = predictedSuccess(model, before)
       expect(decided).toEqual([{ kind: this.decision, requestId: before.requestId, success }])
       expect(replies).toEqual([
-        success ? ACK[this.decision] : refusal(this.decision, before.requestId),
+        success ? typedAck(this.decision, before) : refusal(this.decision, before.requestId),
       ])
       applyDecision(model, before, success, this.decision)
     }
@@ -1845,6 +1966,8 @@ const COVERAGE_WITNESSES = [
   'retiredBySession',
   'decisionRpcs',
   'missReplies',
+  'ambiguousNotices',
+  'replyToPromptDecisions',
   'refusals',
   'buttonDecisions',
   'olderButtonMisses',

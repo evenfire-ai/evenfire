@@ -22,6 +22,11 @@ afterEach(() => {
 
 const NO_PENDING_REPLY =
   'No pending approval found. Send a message first that triggers a tool requiring approval.'
+const AMBIGUOUS_REPLY_TELEGRAM =
+  'More than one approval is waiting here. Use the buttons on the approval message you mean, ' +
+  'or reply to that message with the command.'
+const AMBIGUOUS_REPLY =
+  'More than one approval is waiting here. Use the buttons on the approval message you mean.'
 const SERVER_TEXT = 'The agent wants to run a tool.'
 
 // ── Bot API updates ──────────────────────────────────────────────────────────
@@ -69,6 +74,7 @@ const SENDER: TelegramUser = {
 }
 const PRIVATE_CHAT: TelegramChat = { id: 123456, type: 'private', first_name: 'Fixture' }
 const BASIC_GROUP: TelegramChat = { id: -4242001, type: 'group', title: 'Fixture group' }
+const SUPERGROUP: TelegramChat = { id: -1009002, type: 'supergroup', title: 'Fixture supergroup' }
 const FORUM: TelegramChat = {
   id: -1009001,
   type: 'supergroup',
@@ -108,6 +114,11 @@ type UpdateOptions = {
   replyThreadId?: number
   /** A forum topic: `message_thread_id` with `is_topic_message`. */
   topic?: number
+  /**
+   * The `message_id` of the message `replyTo` sent; by default the previous
+   * update. A reply to a prompt passes the prompt's message id.
+   */
+  replyToMessageId?: string
 }
 
 function update(
@@ -133,7 +144,10 @@ function update(
   }
   if (options.replyTo) {
     message.reply_to_message = {
-      message_id: nextMessageId - 1,
+      message_id:
+        options.replyToMessageId === undefined
+          ? nextMessageId - 1
+          : Number(options.replyToMessageId),
       from: options.replyTo,
       chat,
       date: 1764499990,
@@ -392,20 +406,22 @@ function fakeAdapter(channelType: ChannelAdapter['channelType']): ChannelAdapter
     fetchMessages: vi.fn(async () => []),
     sendMessage: vi.fn(async () => {
       posts += 1
-      return `${channelType}-message-${posts}`
+      // Telegram message ids are numbers, which the adapter returns as
+      // strings (channels/telegramDelivery.ts); a reply carries the number.
+      return channelType === 'telegram' ? String(90000 + posts) : `${channelType}-message-${posts}`
     }),
     editMessage: vi.fn(async () => undefined),
   }
 }
 
-type Reply = { bot: string; content: string; options?: SendMessageOptions }
+type Reply = { bot: string; content: string; options?: SendMessageOptions; messageId?: string }
 type ReaderInternals = {
   sendReply: (
     msg: Message,
     content: string,
     attachments?: unknown,
     options?: SendMessageOptions
-  ) => Promise<void>
+  ) => Promise<string | undefined>
 }
 
 /**
@@ -431,12 +447,15 @@ function harness() {
   const replies: Reply[] = []
   const sendReply = internals.sendReply.bind(reader)
   internals.sendReply = async (msg, content, attachments, options) => {
-    replies.push({
+    const reply: Reply = {
       bot: msg.providerIdentity?.providerTarget?.communicationChannelName ?? msg.channelType,
       content,
       ...(options ? { options } : {}),
-    })
-    return sendReply(msg, content, attachments, options)
+    }
+    replies.push(reply)
+    const messageId = await sendReply(msg, content, attachments, options)
+    if (messageId) reply.messageId = messageId
+    return messageId
   }
   return { reader, rpc, adapters, replies }
 }
@@ -452,7 +471,8 @@ function decisions(h: Harness): Array<[string, unknown]> {
   ]
 }
 
-type Prompt = { content: string; options?: SendMessageOptions }
+/** A prompt as the reader posted it; `messageId` is the provider id of the prompt message. */
+type Prompt = { content: string; options?: SendMessageOptions; messageId?: string }
 
 function waitingApproval(taskId: string, requestId: string, userId: string): MessageResponse {
   return {
@@ -525,7 +545,7 @@ async function triggerTelegramThroughStream(
   // Liveness witness: deliverApprovalPrompt edited the status message.
   await vi.waitFor(() => expect(editsOfStatus().length).toBeGreaterThan(0))
   const [, , content, options] = editsOfStatus()[0]
-  return { content, ...(options ? { options } : {}) }
+  return { content, ...(options ? { options } : {}), messageId: statusMessageId }
 }
 
 /** Deliver `msg` and return the replies it produced. */
@@ -785,29 +805,70 @@ describe('S12: two prompts of two sessions in one slot', () => {
     expect(press2.map(reply => reply.content)).toEqual(['Approved. Processing...'])
   })
 
-  it('Telegram: a typed command decides the most recent prompt', async () => {
+  it('Telegram: a typed command that replies to no prompt decides nothing, and both entries stay', async () => {
     const h = harness()
-    await triggerTelegram(h, BOT_A, firstTrigger(), 'task-1', 'approval-1')
+    const first = firstTrigger()
+    const prompt1 = await triggerTelegram(h, BOT_A, first, 'task-1', 'approval-1')
     await triggerTelegram(h, BOT_A, secondTrigger(), 'task-2', 'approval-2')
 
-    await telegramText(h, BOT_A, update(PRIVATE_CHAT, '/approve'))
-    expect(decisions(h)).toEqual([['approve', 'approval-2']])
+    const typed = await telegramText(h, BOT_A, update(PRIVATE_CHAT, '/approve'))
+    expect(typed.map(reply => reply.content)).toEqual([AMBIGUOUS_REPLY_TELEGRAM])
+    expect(decisions(h)).toEqual([])
+    expect(storedEntries(h)).toBe(2)
+
+    // Liveness witness: the entries are live, and the button decides its own.
+    await telegramPress(h, BOT_A, first, approveButton(prompt1))
+    expect(decisions(h)).toEqual([['approve', 'approval-1']])
   })
 
-  it('Telegram: a typed command sent as a reply to the older prompt decides the most recent', async () => {
+  it('Telegram: a typed command sent as a reply to the older prompt decides that prompt', async () => {
     const h = harness()
-    await triggerTelegram(h, BOT_A, firstTrigger(), 'task-1', 'approval-1')
+    const prompt1 = await triggerTelegram(h, BOT_A, firstTrigger(), 'task-1', 'approval-1')
+    const prompt2 = await triggerTelegram(h, BOT_A, secondTrigger(), 'task-2', 'approval-2')
+    expect(prompt1.messageId).toBeDefined()
+    expect(prompt2.messageId).not.toBe(prompt1.messageId)
+
+    const typed = await telegramText(
+      h,
+      BOT_A,
+      update(PRIVATE_CHAT, '/approve', {
+        replyTo: botUser(BOT_A),
+        replyThreadId: REPLY_THREAD_ID,
+        replyToMessageId: prompt1.messageId,
+      })
+    )
+    expect(typed.map(reply => reply.content)).toEqual(['Approved. Processing...'])
+    expect(decisions(h)).toEqual([['approve', 'approval-1']])
+  })
+
+  it('Telegram: a reply to the prompt the synchronous fallback posted decides that prompt', async () => {
+    const h = harness()
+    const first = buildThrough(BOT_A, firstTrigger())
+    if (!first) throw new Error('the trigger was dropped by the producer')
+    // The asynchronous send fails, so the reader falls back to the
+    // synchronous send, which answers with the waiting approval.
+    vi.mocked(h.rpc.sendMessage)
+      .mockRejectedValueOnce(new Error('async send refused'))
+      .mockResolvedValueOnce(waitingApproval('task-1', 'approval-1', first.sender))
+    const fallback = await deliverAndCollect(h, () => h.reader.handleMessages([first]))
+    const prompt1 = fallback.find(reply => reply.content === SERVER_TEXT)
+    expect(prompt1?.messageId).toBeDefined()
     await triggerTelegram(h, BOT_A, secondTrigger(), 'task-2', 'approval-2')
+    expect(storedEntries(h)).toBe(2)
 
     await telegramText(
       h,
       BOT_A,
-      update(PRIVATE_CHAT, '/approve', { replyTo: botUser(BOT_A), replyThreadId: REPLY_THREAD_ID })
+      update(PRIVATE_CHAT, '/approve', {
+        replyTo: botUser(BOT_A),
+        replyThreadId: REPLY_THREAD_ID,
+        replyToMessageId: prompt1?.messageId,
+      })
     )
-    expect(decisions(h)).toEqual([['approve', 'approval-2']])
+    expect(decisions(h)).toEqual([['approve', 'approval-1']])
   })
 
-  it('Teams personal chat: each button decides its own request, and a typed command the most recent', async () => {
+  it('Teams personal chat: each button decides its own request', async () => {
     const h = harness()
     const prompt1 = await triggerWaiting(
       h,
@@ -833,7 +894,7 @@ describe('S12: two prompts of two sessions in one slot', () => {
     ])
   })
 
-  it('Teams personal chat: with both stored, a typed command decides the most recent', async () => {
+  it('Teams personal chat: with both stored, a typed command decides nothing and points to the buttons', async () => {
     const h = harness()
     await triggerWaiting(
       h,
@@ -842,7 +903,7 @@ describe('S12: two prompts of two sessions in one slot', () => {
       'approval-1',
       'teams-user-1'
     )
-    await triggerWaiting(
+    const prompt2 = await triggerWaiting(
       h,
       () => h.reader.handleTeamsHandoff(teamsPersonalHandoff('activity-2', 'run the second tool')),
       'task-2',
@@ -850,7 +911,15 @@ describe('S12: two prompts of two sessions in one slot', () => {
       'teams-user-1'
     )
 
-    await h.reader.handleTeamsHandoff(teamsPersonalHandoff('activity-3', '/approve'))
+    const typed = await deliverAndCollect(h, () =>
+      h.reader.handleTeamsHandoff(teamsPersonalHandoff('activity-3', '/approve'))
+    )
+    expect(typed.map(reply => reply.content)).toEqual([AMBIGUOUS_REPLY])
+    expect(decisions(h)).toEqual([])
+    expect(storedEntries(h)).toBe(2)
+
+    // Liveness witness: the button of prompt 2 still decides its request.
+    await h.reader.handleTeamsHandoff(teamsPersonalHandoff('activity-4', approveButton(prompt2)))
     expect(decisions(h)).toEqual([['approve', 'approval-2']])
   })
 })
@@ -942,8 +1011,10 @@ function sendApprovalsThroughRpcClient(h: Harness): void {
 
 describe('S16: a decision refused as not pending removes its stale entry', () => {
   // A private chat with two reply-chain sessions in one slot (as in S12). The
-  // older prompt is live; mcp-host can no longer decide the most recent one.
-  async function staleMostRecentEntry(h: Harness): Promise<void> {
+  // older prompt is live; mcp-host can no longer decide the newer one. A
+  // command that replies to the newer prompt decides its entry; once that
+  // entry is gone, a new command decides the only entry left.
+  async function staleNewerEntry(h: Harness): Promise<Prompt> {
     const live = update(PRIVATE_CHAT, 'run the first tool', {
       replyTo: SENDER,
       replyThreadId: REPLY_THREAD_ID,
@@ -953,10 +1024,26 @@ describe('S16: a decision refused as not pending removes its stale entry', () =>
       replyThreadId: OTHER_REPLY_THREAD_ID,
     })
     await triggerTelegram(h, BOT_A, live, 'task-1', 'approval-1')
-    await triggerTelegram(h, BOT_A, stale, 'task-2', 'approval-2')
+    const stalePrompt = await triggerTelegram(h, BOT_A, stale, 'task-2', 'approval-2')
     sendApprovalsThroughRpcClient(h)
+    return stalePrompt
   }
-  const typeApprove = (h: Harness) => telegramText(h, BOT_A, update(PRIVATE_CHAT, '/approve'))
+  const typeApprove = (h: Harness, replyTo?: Prompt) =>
+    telegramText(
+      h,
+      BOT_A,
+      update(
+        PRIVATE_CHAT,
+        '/approve',
+        replyTo
+          ? {
+              replyTo: botUser(BOT_A),
+              replyThreadId: OTHER_REPLY_THREAD_ID,
+              replyToMessageId: replyTo.messageId,
+            }
+          : {}
+      )
+    )
 
   it.each([
     ['not pending', 'No pending approval for request approval-2'],
@@ -965,11 +1052,11 @@ describe('S16: a decision refused as not pending removes its stale entry', () =>
     'refused as %s, with the code: the failure reply once, then the next command decides the live request',
     async (_name, error) => {
       const h = harness()
-      await staleMostRecentEntry(h)
+      const stalePrompt = await staleNewerEntry(h)
       approveRouteAnswers.push({ success: false, error, code: 'approval_not_pending' })
       approveRouteAnswers.push({ success: true })
 
-      const first = await typeApprove(h)
+      const first = await typeApprove(h, stalePrompt)
       expect(first.map(reply => reply.content)).toEqual([`Failed to send approval: ${error}`])
       const second = await typeApprove(h)
       expect(second.map(reply => reply.content)).toEqual(['Approved. Processing...'])
@@ -983,7 +1070,7 @@ describe('S16: a decision refused as not pending removes its stale entry', () =>
 
   it('a denial refused with the code removes the stale entry the same way', async () => {
     const h = harness()
-    await staleMostRecentEntry(h)
+    const stalePrompt = await staleNewerEntry(h)
     vi.mocked(h.rpc.sendDenial).mockResolvedValueOnce({
       success: false,
       error: 'No pending approval for request approval-2',
@@ -991,7 +1078,15 @@ describe('S16: a decision refused as not pending removes its stale entry', () =>
     })
     approveRouteAnswers.push({ success: true })
 
-    const denial = await telegramText(h, BOT_A, update(PRIVATE_CHAT, '/deny'))
+    const denial = await telegramText(
+      h,
+      BOT_A,
+      update(PRIVATE_CHAT, '/deny', {
+        replyTo: botUser(BOT_A),
+        replyThreadId: OTHER_REPLY_THREAD_ID,
+        replyToMessageId: stalePrompt.messageId,
+      })
+    )
     expect(denial.map(reply => reply.content)).toEqual([
       'Failed to send denial: No pending approval for request approval-2',
     ])
@@ -1016,12 +1111,12 @@ describe('S16: a decision refused as not pending removes its stale entry', () =>
     ],
   ])('control, %s: the entry stays', async (_name, answer, reply) => {
     const h = harness()
-    await staleMostRecentEntry(h)
+    const stalePrompt = await staleNewerEntry(h)
     approveRouteAnswers.push(answer, answer)
 
-    const first = await typeApprove(h)
+    const first = await typeApprove(h, stalePrompt)
     expect(first.map(r => r.content)).toEqual([reply])
-    const second = await typeApprove(h)
+    const second = await typeApprove(h, stalePrompt)
     expect(second.map(r => r.content)).toEqual([reply])
     // The second command reached mcp-host with the same request: the entry stayed.
     expect(decisions(h)).toEqual([
@@ -1305,7 +1400,7 @@ describe('S17: after the task asks again, ends or is cancelled, a prompt of anot
   ]
 
   it.each(events.map(event => [event.name, event] as const))(
-    '%s: a typed command decides the prompt of the other session',
+    '%s: a typed command that replies to the prompt of the other session decides it',
     async (_name, event) => {
       const h = harness()
       tasks.set('task-1', {
@@ -1319,9 +1414,23 @@ describe('S17: after the task asks again, ends or is cancelled, a prompt of anot
         .value as Promise<string | undefined>
 
       await event.happen(h, statusMessageId)
-      await triggerTelegram(h, BOT_A, otherSessionTrigger(), 'task-2', 'approval-2')
+      const otherPrompt = await triggerTelegram(
+        h,
+        BOT_A,
+        otherSessionTrigger(),
+        'task-2',
+        'approval-2'
+      )
 
-      await telegramText(h, BOT_A, update(PRIVATE_CHAT, '/approve'))
+      await telegramText(
+        h,
+        BOT_A,
+        update(PRIVATE_CHAT, '/approve', {
+          replyTo: botUser(BOT_A),
+          replyThreadId: OTHER_REPLY_THREAD_ID,
+          replyToMessageId: otherPrompt.messageId,
+        })
+      )
       expect(decisions(h)).toEqual([['approve', 'approval-2']])
 
       const second = await telegramText(h, BOT_A, update(PRIVATE_CHAT, '/approve'))
@@ -1425,6 +1534,118 @@ describe('S18: with two entries stored, other messages reach mcp-host unchanged'
       expect(storedEntries(h)).toBe(2)
     }
   )
+})
+
+// ── S19: which prompt a typed command decides in a shared slot ─────────────
+
+describe('S19: a typed command in a group slot that holds the prompts of two sessions', () => {
+  // A supergroup without topics: replies open reply-chain threads, which
+  // mcp-host keys its sessions on, while the slot has no topic part. Both
+  // tasks stream, so each prompt is an edit of its own status message.
+  const chainTrigger = (text: string, replyThreadId: number) =>
+    update(SUPERGROUP, text, { replyTo: SENDER, replyThreadId })
+
+  async function twoStreamedPrompts(h: Harness) {
+    for (const [taskId, requestId] of [
+      ['task-1', 'approval-1'],
+      ['task-2', 'approval-2'],
+    ] as const) {
+      tasks.set(taskId, { requestId, userId: String(SENDER.id), serverText: SERVER_TEXT })
+    }
+    const trigger1 = chainTrigger('run the first tool', REPLY_THREAD_ID)
+    const trigger2 = chainTrigger('run the second tool', OTHER_REPLY_THREAD_ID)
+    const prompt1 = await triggerTelegramThroughStream(h, BOT_A, trigger1, 'task-1')
+    const prompt2 = await triggerTelegramThroughStream(h, BOT_A, trigger2, 'task-2')
+    expect(prompt1.messageId).toBeDefined()
+    expect(prompt2.messageId).not.toBe(prompt1.messageId)
+    expect(storedEntries(h)).toBe(2)
+    return { trigger1, trigger2, prompt1, prompt2 }
+  }
+
+  const replyTo = (prompt: Prompt, replyThreadId: number, text = '/approve@bot_a') =>
+    update(SUPERGROUP, text, {
+      replyTo: botUser(BOT_A),
+      replyThreadId,
+      replyToMessageId: prompt.messageId,
+    })
+
+  it('a reply to prompt 1 decides request 1, and a reply to prompt 2 decides request 2', async () => {
+    const h = harness()
+    const { prompt1, prompt2 } = await twoStreamedPrompts(h)
+
+    const first = await telegramText(h, BOT_A, replyTo(prompt1, REPLY_THREAD_ID))
+    expect(first.map(reply => reply.content)).toEqual(['Approved `Shell`. Processing...'])
+    expect(decisions(h)).toEqual([['approve', 'approval-1']])
+
+    const second = await telegramText(
+      h,
+      BOT_A,
+      replyTo(prompt2, OTHER_REPLY_THREAD_ID, '/deny@bot_a')
+    )
+    expect(second.map(reply => reply.content)).toEqual([
+      'Denied `Shell`. The tool will not be executed.',
+    ])
+    expect(decisions(h)).toEqual([
+      ['approve', 'approval-1'],
+      ['deny', 'approval-2'],
+    ])
+  })
+
+  it.each([
+    ['a new message', () => update(SUPERGROUP, '/approve@bot_a')],
+    [
+      'a reply to a message that is not a prompt',
+      () => update(SUPERGROUP, '/approve@bot_a', { replyTo: SENDER }),
+    ],
+  ])(
+    '%s decides nothing and points to the buttons; each button then decides its own request',
+    async (_name, command) => {
+      const h = harness()
+      const { trigger1, trigger2, prompt1, prompt2 } = await twoStreamedPrompts(h)
+
+      const typed = await telegramText(h, BOT_A, command())
+      expect(typed.map(reply => reply.content)).toEqual([AMBIGUOUS_REPLY_TELEGRAM])
+      expect(decisions(h)).toEqual([])
+      expect(storedEntries(h)).toBe(2)
+      expect(h.rpc.sendMessage).toHaveBeenCalledTimes(2)
+
+      // Liveness witness: both entries are live, and each button decides its own.
+      await telegramPress(h, BOT_A, trigger1, approveButton(prompt1))
+      await telegramPress(h, BOT_A, trigger2, approveButton(prompt2))
+      expect(decisions(h)).toEqual([
+        ['approve', 'approval-1'],
+        ['approve', 'approval-2'],
+      ])
+    }
+  )
+
+  it('with one entry, a new message decides it and the confirmation names the tool', async () => {
+    const h = harness()
+    tasks.set('task-1', {
+      requestId: 'approval-1',
+      userId: String(SENDER.id),
+      serverText: SERVER_TEXT,
+    })
+    await triggerTelegramThroughStream(h, BOT_A, update(SUPERGROUP, 'run the tool'), 'task-1')
+
+    const typed = await telegramText(h, BOT_A, update(SUPERGROUP, '/approve@bot_a'))
+    expect(typed.map(reply => reply.content)).toEqual(['Approved `Shell`. Processing...'])
+    expect(decisions(h)).toEqual([['approve', 'approval-1']])
+  })
+
+  it('a reply to a prompt already decided follows the count rule: one entry left decides it', async () => {
+    const h = harness()
+    const { prompt1 } = await twoStreamedPrompts(h)
+    await telegramText(h, BOT_A, replyTo(prompt1, REPLY_THREAD_ID))
+    expect(decisions(h)).toEqual([['approve', 'approval-1']])
+    expect(storedEntries(h)).toBe(1)
+
+    await telegramText(h, BOT_A, replyTo(prompt1, REPLY_THREAD_ID))
+    expect(decisions(h)).toEqual([
+      ['approve', 'approval-1'],
+      ['approve', 'approval-2'],
+    ])
+  })
 })
 
 // ── The mcp-host session grouping, against the shared vectors ────────────────

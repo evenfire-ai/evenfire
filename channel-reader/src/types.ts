@@ -177,6 +177,15 @@ export interface Message {
    * channel-reader-local, never sent to mcp-host.
    */
   telegramForumTopicId?: string
+  /**
+   * Telegram only: the `message_id` of the message this one replies to
+   * (`reply_to_message`; in a forum topic, a message that replies to nothing
+   * carries the topic's root). A typed approval command sent as a reply to a
+   * prompt uses it to decide that prompt. Set by
+   * `buildTelegramOperationalMessage`; channel-reader-local, never sent to
+   * mcp-host.
+   */
+  telegramReplyToMessageId?: string
 }
 
 export interface TelegramInlineKeyboardButton {

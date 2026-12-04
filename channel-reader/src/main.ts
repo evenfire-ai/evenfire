@@ -100,9 +100,36 @@ interface PendingApprovalState {
    * card may. Matches the wire: the field is sent only when it is false.
    */
   alwaysApproveAllowed?: false
+  /**
+   * The provider message id of the prompt: the edited status message on the
+   * progress stream, the id the adapter returned for a prompt sent as a new
+   * message. A typed command sent as a reply to it decides this entry. Absent
+   * when the adapter returned no id, and on email.
+   */
+  promptMessageId?: string
+  /**
+   * The tool's display name from mcp-host's `suspended` event, named in the
+   * decision confirmation. Absent on the synchronous paths, whose
+   * `waiting_approval` payload carries no tool name.
+   */
+  toolDisplayName?: string
   startResultPollingFallback?: () => void
   updateStatusAfterDecision?: (content: string) => Promise<void>
 }
+
+/**
+ * The reply to a typed approval command that cannot be tied to one prompt
+ * while the conversation holds more than one waiting approval for the sender.
+ * Telegram can tie a command sent as a reply to the prompt; the other channels
+ * cannot, so their copy names only the buttons.
+ */
+const AMBIGUOUS_APPROVAL_COMMAND_NOTICE_TELEGRAM =
+  'More than one approval is waiting here. Use the buttons on the approval message you mean, ' +
+  'or reply to that message with the command.'
+const AMBIGUOUS_APPROVAL_COMMAND_NOTICE =
+  'More than one approval is waiting here. Use the buttons on the approval message you mean.'
+const NO_PENDING_APPROVAL_REPLY =
+  'No pending approval found. Send a message first that triggers a tool requiring approval.'
 
 interface ProcessedProviderEvent {
   seenAt: number
@@ -588,8 +615,7 @@ export class ChannelReader {
   } | null
   /**
    * Pending approvals keyed by the receiving bot's scope and the task id
-   * (pendingApprovalStoreKey). Insertion order is recency: storePendingApproval
-   * moves a re-stored entry to the end.
+   * (pendingApprovalStoreKey).
    */
   private pendingApprovals: Map<string, PendingApprovalState> = new Map()
   /**
@@ -641,7 +667,9 @@ export class ChannelReader {
       getChannels: () => this.channels,
       getAdapterForChannel: (medium, channelRef) =>
         this.adapterForCommunicationChannelRef(medium, channelRef),
-      sendReply: (message, content) => this.sendReply(message, content),
+      sendReply: async (message, content) => {
+        await this.sendReply(message, content)
+      },
     })
   }
 
@@ -1850,7 +1878,7 @@ export class ChannelReader {
             const { taskId, requestId, userId } = response.approval
             console.log(`[Main] Tool approval needed (task: ${taskId}, request: ${requestId})`)
             const actionToken = newToolApprovalActionToken()
-            this.storePendingApproval(msg, {
+            const entry: PendingApprovalState = {
               taskId,
               requestId,
               userId,
@@ -1860,9 +1888,16 @@ export class ChannelReader {
               createdAt: new Date(),
               actionToken,
               ...lastingGrantState(response.approval),
-            })
+            }
+            this.storePendingApproval(msg, entry)
             const prompt = renderedApprovalPrompt(msg, response.approval, actionToken)
-            await this.sendReply(msg, prompt.notification, undefined, prompt.options)
+            const promptMessageId = await this.sendReply(
+              msg,
+              prompt.notification,
+              undefined,
+              prompt.options
+            )
+            if (promptMessageId) entry.promptMessageId = promptMessageId
           } else if (response.success && response.response) {
             console.log('[Main] mcp-host response:')
             console.log(`[Main]   Model: ${response.model}`)
@@ -2081,22 +2116,44 @@ export class ChannelReader {
   }
 
   /**
-   * The entry a typed command decides: of the entries whose prompt answered a
-   * message in the command's slot, the one stored last. A typed command carries
-   * no token, so it cannot say which prompt it answers; the most recent prompt
-   * is the one the user saw last. Entries stored in the same millisecond keep
-   * their store order: the later one wins.
+   * The entry a typed command decides. A typed command carries no token, and
+   * one slot can hold the entries of several mcp-host sessions (mcp-host keys
+   * a session on the raw thread id, reply chain included; the Telegram slot is
+   * the forum topic only, and a Teams chat slot has no thread), so recency
+   * cannot say which prompt the user means:
+   * - a Telegram command sent as a reply to the prompt of a live entry of this
+   *   sender and bot decides that entry;
+   * - any other command, a reply to another message included, decides the
+   *   slot's entry when the slot holds exactly one, and nothing when it holds
+   *   more than one.
    */
-  private latestPendingApprovalInSlot(msg: Message): [string, PendingApprovalState] | null {
-    const slot = this.pendingApprovalKey(msg)
-    let latest: [string, PendingApprovalState] | null = null
-    for (const [key, pending] of this.pendingApprovals) {
-      if (this.pendingApprovalKey(pending.originalMessage) !== slot) continue
-      if (!latest || pending.createdAt.getTime() >= latest[1].createdAt.getTime()) {
-        latest = [key, pending]
+  private pendingApprovalForTypedCommand(
+    msg: Message
+  ):
+    | { kind: 'entry'; key: string; pending: PendingApprovalState }
+    | { kind: 'none' }
+    | { kind: 'ambiguous' } {
+    const repliedTo = msg.channelType === 'telegram' ? msg.telegramReplyToMessageId : undefined
+    if (repliedTo) {
+      const channelScope = this.pendingApprovalChannelScope(msg)
+      for (const [key, pending] of this.pendingApprovals) {
+        if (
+          pending.promptMessageId === repliedTo &&
+          pending.originalMessage.sender === msg.sender &&
+          this.pendingApprovalChannelScope(pending.originalMessage) === channelScope
+        ) {
+          return { kind: 'entry', key, pending }
+        }
       }
     }
-    return latest
+    const slot = this.pendingApprovalKey(msg)
+    const inSlot: Array<[string, PendingApprovalState]> = []
+    for (const [key, pending] of this.pendingApprovals) {
+      if (this.pendingApprovalKey(pending.originalMessage) === slot) inSlot.push([key, pending])
+    }
+    if (inSlot.length === 0) return { kind: 'none' }
+    if (inSlot.length > 1) return { kind: 'ambiguous' }
+    return { kind: 'entry', key: inSlot[0][0], pending: inSlot[0][1] }
   }
 
   private pendingApprovalByActionToken(
@@ -2146,8 +2203,6 @@ export class ChannelReader {
    *   a duplicate delivery and stays.
    * - on email, whose prompts have no buttons, those of the same slot, so a
    *   slot holds one entry there.
-   * The entry is moved to the end of the store, which keeps store order equal
-   * to recency for latestPendingApprovalInSlot.
    */
   private storePendingApproval(msg: Message, entry: PendingApprovalState): void {
     const session = mcpHostSessionOf(msg)
@@ -2160,9 +2215,7 @@ export class ChannelReader {
         this.pendingApprovals.delete(key)
       }
     }
-    const key = this.pendingApprovalStoreKey(msg, entry.taskId)
-    this.pendingApprovals.delete(key)
-    this.pendingApprovals.set(key, entry)
+    this.pendingApprovals.set(this.pendingApprovalStoreKey(msg, entry.taskId), entry)
   }
 
   /** Delete the entry of `taskId` stored for the bot that received `msg`. */
@@ -2240,7 +2293,7 @@ export class ChannelReader {
         const { taskId, requestId, userId } = response.approval
         console.log(`[Main] Tool approval needed (task: ${taskId}, request: ${requestId})`)
         const actionToken = newToolApprovalActionToken()
-        this.storePendingApproval(msg, {
+        const entry: PendingApprovalState = {
           taskId,
           requestId,
           userId,
@@ -2250,9 +2303,16 @@ export class ChannelReader {
           createdAt: new Date(),
           actionToken,
           ...lastingGrantState(response.approval),
-        })
+        }
+        this.storePendingApproval(msg, entry)
         const prompt = renderedApprovalPrompt(msg, response.approval, actionToken)
-        await this.sendReply(msg, prompt.notification, undefined, prompt.options)
+        const promptMessageId = await this.sendReply(
+          msg,
+          prompt.notification,
+          undefined,
+          prompt.options
+        )
+        if (promptMessageId) entry.promptMessageId = promptMessageId
       } else if (response.success && response.response) {
         await this.sendReply(msg, response.response, response.attachments)
       } else if (response.error) {
@@ -2330,9 +2390,18 @@ export class ChannelReader {
         alwaysApproveAllowed?: false
         shellCard?: ShellCardDescriptor
         notificationRendered: boolean
+        /** The `suspended` event's displayName; absent when the prompt comes from a task result. */
+        toolDisplayName?: string
       }): Promise<void> => {
         const existing = this.pendingApprovals.get(this.pendingApprovalStoreKey(msg, taskId))
-        if (approvalPromptDelivered && existing?.requestId === params.requestId) return
+        if (approvalPromptDelivered && existing?.requestId === params.requestId) {
+          // The task result delivered this prompt first; the `suspended` event
+          // that follows still carries the tool's display name.
+          if (!existing.toolDisplayName && params.toolDisplayName) {
+            existing.toolDisplayName = params.toolDisplayName
+          }
+          return
+        }
 
         approvalPromptDelivered = true
         acceptProgressUpdates = false
@@ -2352,6 +2421,10 @@ export class ChannelReader {
           createdAt: new Date(),
           actionToken,
           ...lastingGrantState(params),
+          // The prompt is an edit of the status message, so a reply to the
+          // prompt is a reply to that message.
+          promptMessageId: statusMessageId,
+          ...(params.toolDisplayName ? { toolDisplayName: params.toolDisplayName } : {}),
           startResultPollingFallback,
           updateStatusAfterDecision: content => {
             acceptProgressUpdates = true
@@ -2532,6 +2605,9 @@ export class ChannelReader {
             notificationRendered,
             shellCard,
             ...grantState,
+            ...(typeof suspended.displayName === 'string' && suspended.displayName.trim()
+              ? { toolDisplayName: suspended.displayName.trim() }
+              : {}),
           })
           // Release handleMessages's for loop. The stream stays open; the next
           // tool_start/tool_complete/suspended/terminal events keep firing.
@@ -2644,22 +2720,40 @@ export class ChannelReader {
     shellAction?: ShellAction
   ): Promise<void> {
     const contextualKey = this.pendingApprovalKey(msg)
-    const matched = actionToken
-      ? this.pendingApprovalByActionToken(msg, actionToken)
-      : this.latestPendingApprovalInSlot(msg)
+    let matched: [string, PendingApprovalState] | null
+    if (actionToken) {
+      matched = this.pendingApprovalByActionToken(msg, actionToken)
+    } else {
+      const typed = this.pendingApprovalForTypedCommand(msg)
+      if (typed.kind === 'ambiguous') {
+        console.log(
+          `[Main] Typed approval command for ${contextualKey} matches more than one pending approval; deciding none`
+        )
+        await this.sendReply(
+          msg,
+          msg.channelType === 'telegram'
+            ? AMBIGUOUS_APPROVAL_COMMAND_NOTICE_TELEGRAM
+            : AMBIGUOUS_APPROVAL_COMMAND_NOTICE
+        )
+        return
+      }
+      matched = typed.kind === 'entry' ? [typed.key, typed.pending] : null
+    }
     const approvalKey = matched?.[0] ?? contextualKey
     const pending = matched?.[1]
 
     if (!pending) {
       console.log(`[Main] No pending approval for ${approvalKey}`)
-      await this.sendReply(
-        msg,
-        'No pending approval found. Send a message first that triggers a tool requiring approval.'
-      )
+      await this.sendReply(msg, NO_PENDING_APPROVAL_REPLY)
       return
     }
 
     const { requestId, userId } = pending
+    // A typed command is not tied to a prompt by a token, so its confirmation
+    // names the tool it decided, when mcp-host gave the tool's display name. A
+    // button belongs to its prompt and keeps the short confirmation.
+    const toolLabel =
+      !actionToken && pending.toolDisplayName ? ` \`${pending.toolDisplayName}\`` : ''
 
     if (command === '/deny') {
       console.log(`[Main] User denied approval (request: ${requestId})`)
@@ -2671,8 +2765,9 @@ export class ChannelReader {
       )
       if (result.success) {
         this.deletePendingApprovalIfHolds(approvalKey, requestId)
-        await pending.updateStatusAfterDecision?.('Denied. The tool will not be executed.')
-        await this.sendReply(msg, 'Denied. The tool will not be executed.')
+        const denial = `Denied${toolLabel}. The tool will not be executed.`
+        await pending.updateStatusAfterDecision?.(denial)
+        await this.sendReply(msg, denial)
       } else {
         if (result.code === APPROVAL_NOT_PENDING_CODE) {
           this.deletePendingApprovalIfHolds(approvalKey, requestId)
@@ -2717,8 +2812,8 @@ export class ChannelReader {
     // the user one was stored when this card was marked unable to store it.
     const acknowledgement =
       alwaysApprove && pending.alwaysApproveAllowed !== false
-        ? 'Approved (always for this tool). Processing...'
-        : 'Approved. Processing...'
+        ? `Approved${toolLabel} (always for this tool). Processing...`
+        : `Approved${toolLabel}. Processing...`
     await pending.updateStatusAfterDecision?.(acknowledgement)
     await this.sendReply(msg, acknowledgement)
 
@@ -2805,23 +2900,25 @@ export class ChannelReader {
   }
 
   /**
-   * Send a reply back to the original channel.
+   * Send a reply back to the original channel. Returns the provider message id
+   * the adapter reports for the sent message, or undefined when it reports
+   * none or the send failed (the failure is logged here).
    */
   async sendReply(
     originalMessage: Message,
     replyContent: string,
     attachments?: Attachment[],
     options?: SendMessageOptions
-  ): Promise<void> {
+  ): Promise<string | undefined> {
     const adapter = this.adapterForMessage(originalMessage)
     if (!adapter) {
       console.warn(`[Main] No adapter found for ${originalMessage.channelType}, cannot send reply`)
-      return
+      return undefined
     }
 
     try {
       console.log(`[Main] Sending reply to ${originalMessage.channelType}...`)
-      await adapter.sendMessage(
+      const sentMessageId = await adapter.sendMessage(
         this.replyChannelId(originalMessage),
         replyContent,
         this.replyTargetMessageId(originalMessage),
@@ -2829,8 +2926,10 @@ export class ChannelReader {
         options
       )
       console.log(`[Main] Reply sent successfully`)
+      return sentMessageId
     } catch (err) {
       console.error(`[Main] Failed to send reply:`, err)
+      return undefined
     }
   }
 
