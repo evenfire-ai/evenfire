@@ -1281,7 +1281,6 @@ export class SqliteConversationStore implements ConversationStore {
   async endObsoleteApprovalSession(params: {
     sessionId?: string
     sessionKey?: string
-    requestId?: string
     endReason: string
     endedAt?: number
   }): Promise<EndObsoleteApprovalSessionResult> {
@@ -1293,7 +1292,6 @@ export class SqliteConversationStore implements ConversationStore {
         kind: 'end_obsolete_approval_session',
         ...(params.sessionId !== undefined ? { sessionId: params.sessionId } : {}),
         ...(params.sessionKey !== undefined ? { sessionKey: params.sessionKey } : {}),
-        ...(params.requestId !== undefined ? { requestId: params.requestId } : {}),
         endReason: params.endReason,
         endedAt: params.endedAt ?? Date.now() / 1000,
       },

@@ -1017,9 +1017,6 @@ export async function dispatch(op: WorkerOp, deps: DispatcherDeps): Promise<unkn
     case 'end_obsolete_approval_session':
       return withBusyRetry(() => {
         const tx = db.transaction((): EndObsoleteApprovalSessionResult => {
-          if (op.requestId) {
-            s.deletePendingApproval.run(op.requestId)
-          }
           const target = op.sessionId
             ? (s.selectSessionById.get(op.sessionId) as SessionRow | undefined)
             : op.sessionKey
