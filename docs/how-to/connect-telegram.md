@@ -94,6 +94,10 @@ or as a new message. In a forum supergroup, send it in the topic of the
 approval message. In a private chat the approval message shows the bare
 commands, and a bare command decides.
 
+When several approval messages wait for you in one chat (in a forum, in one
+topic), a typed command decides one of them, normally the most recent; use the
+buttons on the message you mean.
+
 ## Troubleshooting
 
 | Symptom                        | Check                                                                       |
