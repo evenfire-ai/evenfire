@@ -1544,13 +1544,13 @@ begin_case 'the directory the Next.js image checks mount dropped'
 apply wf-remove-path "$NEXT_WF" 'scripts/ci/**'
 expect_rejected "scripts/ci (mounted by the run: of step 'Check the React bundled inside next (runtime image)') is not covered; want scripts/ci/**"
 
-begin_case 'a step-named script under $GITHUB_WORKSPACE'
+begin_case 'a step-named script under the GITHUB_WORKSPACE variable'
 apply create scripts/tests/new-smoke.cjs $'process.exit(0);\n'
 # shellcheck disable=SC2016 # a literal shell variable, expanded by the check.
 apply wf-add-step "$NODE_WF" node-runtime-images '{name: New smoke, run: node "$GITHUB_WORKSPACE/scripts/tests/new-smoke.cjs"}'
 expect_rejected "scripts/tests/new-smoke.cjs (named in the run: of step 'New smoke') is not covered"
 
-begin_case 'a step-named script under ${{ github.workspace }}'
+begin_case 'a step-named script under the github.workspace expression'
 apply create scripts/tests/new-smoke.cjs $'process.exit(0);\n'
 # shellcheck disable=SC2016 # a literal GitHub expression, not a shell one.
 apply wf-add-step "$NODE_WF" node-runtime-images '{name: New smoke, run: "node ${{ github.workspace }}/scripts/tests/new-smoke.cjs"}'
