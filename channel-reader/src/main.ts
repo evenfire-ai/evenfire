@@ -4,6 +4,7 @@ import {
   type ToolApprovalDecision,
   parseApprovalTextCommand,
   telegramGroupApprovalCommandNotice,
+  telegramGroupApprovalCommands,
 } from './approvalTextCommand'
 import { validateCommunicationChannelConfig } from './channelConfigValidation'
 import { EmailAdapter, SlackAdapter, TeamsAdapter, TelegramAdapter } from './channels'
@@ -246,6 +247,29 @@ function readShellCard(value: unknown): ShellCardDescriptor | undefined {
     channelCommandOffered: card.channelCommandOffered,
     desktopCommandOffered: card.desktopCommandOffered,
   }
+}
+
+/**
+ * How the approval commands are named in a prompt sent in reply to a message.
+ * In a Telegram group or supergroup several of our bots can share the chat and
+ * a typed command decides only when it names the receiving bot, so a prompt
+ * there teaches `/approve@<username>`; when the bot's username is not known it
+ * teaches the buttons only. Everywhere else prompts keep their bare commands.
+ */
+type PromptCommandAddressing =
+  | { kind: 'not-telegram-group' }
+  | { kind: 'telegram-group'; commands: { approve: string; deny: string } }
+  | { kind: 'telegram-group-without-username' }
+
+function promptCommandAddressing(msg: Message): PromptCommandAddressing {
+  const chatType = msg.providerIdentity?.providerChannelType
+  if (msg.channelType !== 'telegram' || (chatType !== 'group' && chatType !== 'supergroup')) {
+    return { kind: 'not-telegram-group' }
+  }
+  const username = msg.providerIdentity?.providerTarget?.providerBotUsername?.trim()
+  return username
+    ? { kind: 'telegram-group', commands: telegramGroupApprovalCommands(username) }
+    : { kind: 'telegram-group-without-username' }
 }
 
 function withShellCardNotice(notification: string, shellCard?: ShellCardDescriptor): string {
@@ -2372,13 +2396,19 @@ export class ChannelReader {
           // Approval needed. Fetch the server-formatted notification (which
           // includes tool parameters) once. If the cache hasn't been written
           // yet (sub-ms micro-race), fall back to a generic notification.
+          // In a Telegram group it uses mcp-host's group sentences.
+          const addressing = promptCommandAddressing(msg)
           let notification =
             `Tool \`${suspended.toolName}\` requires approval. ` +
-            (msg.channelType === 'slack'
-              ? `Reply \\approve or \\deny to this message.`
-              : msg.channelType === 'teams'
-                ? `Reply approve or deny to this message.`
-                : `Reply /approve or /deny to this message.`)
+            (addressing.kind === 'telegram-group'
+              ? `Send ${addressing.commands.approve} or ${addressing.commands.deny}, or use the buttons.`
+              : addressing.kind === 'telegram-group-without-username'
+                ? 'Use the approval buttons to continue or cancel.'
+                : msg.channelType === 'slack'
+                  ? `Reply \\approve or \\deny to this message.`
+                  : msg.channelType === 'teams'
+                    ? `Reply approve or deny to this message.`
+                    : `Reply /approve or /deny to this message.`)
           let notificationRendered = false
           let grantState: { alwaysApproveAllowed?: false } = {}
           let shellCard = readShellCard(suspended.shellCard)

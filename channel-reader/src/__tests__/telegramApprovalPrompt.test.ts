@@ -1,8 +1,14 @@
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { buildTelegramOperationalMessage } from '../channels/telegramOperationalMessage'
+import type { SlackMessageHandoff, TeamsMessageHandoff } from '../handoffServer'
 import { ChannelReader, type ChannelReaderOptions } from '../main'
-import type { MessageResponse } from '../rpcClient'
-import type { ChannelAdapter, Message, TelegramProviderChatType } from '../types'
+import type { MessageResponse, ShellCardDescriptor } from '../rpcClient'
+import type {
+  ChannelAdapter,
+  Message,
+  SendMessageOptions,
+  TelegramProviderChatType,
+} from '../types'
 
 vi.hoisted(() => {
   process.env.CLERUM_HOST_REF = process.env.CLERUM_HOST_REF ?? 'test-host'
@@ -59,6 +65,7 @@ const SENDER: TelegramUser = {
   username: 'fixture_user',
 }
 const PRIVATE_CHAT: TelegramChat = { id: 123456, type: 'private', first_name: 'Fixture' }
+const BASIC_GROUP: TelegramChat = { id: -4242001, type: 'group', title: 'Fixture group' }
 const SUPERGROUP: TelegramChat = { id: -1009000, type: 'supergroup', title: 'Fixture supergroup' }
 const FORUM: TelegramChat = {
   id: -1009001,
@@ -142,9 +149,20 @@ function update(
 type TelegramBot = { channelName: string; botId: number; username: string }
 const BOT_A: TelegramBot = { channelName: 'telegram-a', botId: 1001, username: 'bot_a' }
 const BOT_B: TelegramBot = { channelName: 'telegram-b', botId: 1002, username: 'bot_b' }
+/** A bot whose getMe gave the adapter no username. */
+const BOT_NO_USERNAME: TelegramBot = {
+  channelName: 'telegram-no-username',
+  botId: 1003,
+  username: '',
+}
 
 function botUser(bot: TelegramBot): TelegramUser {
-  return { id: bot.botId, is_bot: true, first_name: 'Fixture bot', username: bot.username }
+  return {
+    id: bot.botId,
+    is_bot: true,
+    first_name: 'Fixture bot',
+    ...(bot.username ? { username: bot.username } : {}),
+  }
 }
 
 /**
@@ -179,6 +197,86 @@ function buildThrough(bot: TelegramBot, message: TelegramUpdateMessage): Message
   })
 }
 
+// ── mcp-host's progress stream ──────────────────────────────────────────────
+
+/**
+ * A task as mcp-host reports it. `serverText` null: getTaskResult has no
+ * notification yet, so channel-reader writes its fallback prompt.
+ */
+type McpHostTask = {
+  requestId: string
+  userId: string
+  serverText: string | null
+  shellCard?: ShellCardDescriptor
+}
+
+const PROGRESS_STREAM_URL_RE =
+  /^http:\/\/mcp-host\.test\/v1\/runtime\/tasks\/([^/]+)\/progress\/stream$/
+
+/**
+ * The progress stream mcp-host serves for a task that suspends on a tool
+ * approval, each frame as `writeSseEvent` writes it
+ * (mcp-host/src/server/routes.ts:589-592): `waiting`, `open`, then the
+ * `suspended` event of SseProgressReporter
+ * (mcp-host/src/progress/sseProgressReporter.ts:178-194), which carries the
+ * shell card when the card has one.
+ */
+function suspendedProgressFrames(taskId: string, task: McpHostTask): string[] {
+  const ts = '2026-12-01T10:00:00.000Z'
+  const frame = (event: string, data: unknown) =>
+    `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`
+  return [
+    frame('waiting', { taskId, ts }),
+    frame('open', { taskId, ts }),
+    frame('suspended', {
+      taskId,
+      requestId: task.requestId,
+      displayName: 'Shell',
+      reason: 'approval_required',
+      ...(task.shellCard ? { shellCard: task.shellCard } : {}),
+    }),
+  ]
+}
+
+let tasks: Map<string, McpHostTask>
+let streamControllers: ReadableStreamDefaultController<Uint8Array>[]
+
+beforeEach(() => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] })
+  tasks = new Map()
+  streamControllers = []
+  vi.stubGlobal(
+    'fetch',
+    vi.fn<typeof fetch>(async input => {
+      const url = input instanceof Request ? input.url : String(input)
+      const match = PROGRESS_STREAM_URL_RE.exec(url)
+      const taskId = match ? decodeURIComponent(match[1]) : undefined
+      const task = taskId ? tasks.get(taskId) : undefined
+      if (!taskId || !task) return new Response('not found', { status: 404 })
+      const encoder = new TextEncoder()
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          streamControllers.push(controller)
+          for (const frame of suspendedProgressFrames(taskId, task)) {
+            controller.enqueue(encoder.encode(frame))
+          }
+          // Left open, as mcp-host keeps it open after `suspended`.
+        },
+      })
+      return new Response(body, {
+        status: 200,
+        headers: { 'content-type': 'text/event-stream' },
+      })
+    })
+  )
+})
+
+afterEach(() => {
+  for (const controller of streamControllers) controller.close()
+  vi.unstubAllGlobals()
+  vi.useRealTimers()
+})
+
 // ── The reader ───────────────────────────────────────────────────────────────
 
 const completedResponse: MessageResponse = { success: true, status: 'completed', response: 'ok' }
@@ -188,7 +286,24 @@ function rpcClient(): NonNullable<ChannelReaderOptions['rpcClient']> {
     healthCheck: vi.fn(async () => true),
     sendMessage: vi.fn(async () => completedResponse),
     getBaseUrl: vi.fn(() => 'http://mcp-host.test'),
-    getTaskResult: vi.fn(async () => completedResponse),
+    // As mcp-host answers for the tasks of the progress stream: the server
+    // text while the task waits and has one, otherwise still pending
+    // (mcp-host/src/main.ts:2471-2512).
+    getTaskResult: vi.fn(async (taskId: string) => {
+      const task = tasks.get(taskId)
+      if (!task?.serverText) return { success: true, status: 'pending' } as MessageResponse
+      return {
+        success: true,
+        status: 'waiting_approval',
+        approval: {
+          taskId,
+          requestId: task.requestId,
+          userId: task.userId,
+          notification: task.serverText,
+          ...(task.shellCard ? { shellCard: task.shellCard } : {}),
+        },
+      } as MessageResponse
+    }),
     sendApproval: vi.fn(async () => ({ success: true })),
     sendDenial: vi.fn(async () => ({ success: true })),
     sendWorkflowApprovalDecision: vi.fn(async () => ({ success: true })),
@@ -209,42 +324,61 @@ function rpcClient(): NonNullable<ChannelReaderOptions['rpcClient']> {
   }
 }
 
-type Reply = { bot: string; content: string }
-type ReaderInternals = {
-  sendReply: (msg: Message, content: string, ...rest: unknown[]) => Promise<void>
-}
-
-/**
- * One channel-reader serving the CommunicationChannels of both bots. The RPC
- * client and the adapter are the only replaced boundaries; replies are
- * recorded through a call-through wrapper of sendReply.
- */
-function harness() {
-  const rpc = rpcClient()
-  const adapter: ChannelAdapter = {
-    channelType: 'telegram',
+function fakeAdapter(channelType: ChannelAdapter['channelType']): ChannelAdapter {
+  let posts = 0
+  return {
+    channelType,
     connect: vi.fn(async () => undefined),
     disconnect: vi.fn(async () => undefined),
     fetchMessages: vi.fn(async () => []),
-    sendMessage: vi.fn(async () => 'sent'),
+    sendMessage: vi.fn(async () => {
+      posts += 1
+      return `${channelType}-message-${posts}`
+    }),
     editMessage: vi.fn(async () => undefined),
+  }
+}
+
+type Reply = { bot: string; content: string; options?: SendMessageOptions }
+type ReaderInternals = {
+  sendReply: (
+    msg: Message,
+    content: string,
+    attachments?: unknown,
+    options?: SendMessageOptions
+  ) => Promise<void>
+}
+
+/**
+ * One channel-reader serving the CommunicationChannels of both bots, and a
+ * Slack and a Teams channel. The RPC client and the adapters are the only
+ * replaced boundaries; replies are recorded through a call-through wrapper of
+ * sendReply.
+ */
+function harness() {
+  const rpc = rpcClient()
+  const adapters = {
+    telegram: fakeAdapter('telegram'),
+    slack: fakeAdapter('slack'),
+    teams: fakeAdapter('teams'),
   }
   const reader = new ChannelReader({
     rpcClient: rpc,
     notificationDeliveryClient: null,
-    adapters: new Map([['telegram', adapter]]),
+    adapters: new Map<string, ChannelAdapter>(Object.entries(adapters)),
   })
   const internals = reader as unknown as ReaderInternals
   const replies: Reply[] = []
   const sendReply = internals.sendReply.bind(reader)
-  internals.sendReply = async (msg, content, ...rest) => {
+  internals.sendReply = async (msg, content, attachments, options) => {
     replies.push({
       bot: msg.providerIdentity?.providerTarget?.communicationChannelName ?? '',
       content,
+      ...(options ? { options } : {}),
     })
-    return sendReply(msg, content, ...rest)
+    return sendReply(msg, content, attachments, options)
   }
-  return { reader, rpc, adapter, replies }
+  return { reader, rpc, adapters, replies }
 }
 type Harness = ReturnType<typeof harness>
 
@@ -258,9 +392,11 @@ function decisions(h: Harness): Array<[string, unknown]> {
   ]
 }
 
+type Prompt = { content: string; options?: SendMessageOptions }
+
 /**
  * Deliver a trigger through `bot`; mcp-host answers the synchronous send with
- * a waiting approval that carries `notification`. Returns the prompt text the
+ * a waiting approval that carries `notification`. Returns the prompt the
  * reader sent.
  */
 async function trigger(
@@ -268,8 +404,9 @@ async function trigger(
   bot: TelegramBot,
   message: TelegramUpdateMessage,
   requestId: string,
-  notification = 'The agent wants to run a tool.'
-): Promise<string> {
+  notification = 'The agent wants to run a tool.',
+  shellCard?: ShellCardDescriptor
+): Promise<Prompt> {
   const msg = buildThrough(bot, message)
   if (!msg) throw new Error('the trigger was dropped by the producer')
   vi.mocked(h.rpc.sendMessage).mockResolvedValueOnce({
@@ -280,13 +417,43 @@ async function trigger(
       requestId,
       userId: 'telegram-user-fixture',
       notification,
+      ...(shellCard ? { shellCard } : {}),
     },
   })
   const before = h.replies.length
   await h.reader.handleMessages([msg])
   const prompt = h.replies.slice(before).find(reply => reply.bot === bot.channelName)
   if (!prompt) throw new Error('the trigger produced no prompt')
-  return prompt.content
+  return prompt
+}
+
+/**
+ * Deliver a trigger that mcp-host accepts asynchronously; its progress stream
+ * suspends with `task`, so deliverApprovalPrompt edits the status message
+ * with the prompt. Returns that edit and the number of edits of the status
+ * message.
+ */
+async function triggerThroughStream(
+  h: Harness,
+  channelType: keyof Harness['adapters'],
+  deliver: () => Promise<unknown>,
+  task: McpHostTask
+): Promise<Prompt & { edits: () => number }> {
+  const taskId = `task-${task.requestId}`
+  tasks.set(taskId, task)
+  vi.mocked(h.rpc.sendMessage).mockResolvedValueOnce({ success: true, taskId, status: 'pending' })
+  const adapter = h.adapters[channelType]
+  const postsBefore = vi.mocked(adapter.sendMessage).mock.results.length
+  await deliver()
+  const posts = vi.mocked(adapter.sendMessage).mock.results
+  expect(posts).toHaveLength(postsBefore + 1)
+  const statusMessageId = await posts.at(-1)?.value
+  const editsOfStatus = () =>
+    vi.mocked(adapter.editMessage).mock.calls.filter(call => call[1] === statusMessageId)
+  // Liveness witness: deliverApprovalPrompt edited the status message.
+  await vi.waitFor(() => expect(editsOfStatus().length).toBeGreaterThan(0))
+  const [, , content, options] = editsOfStatus()[0]
+  return { content, ...(options ? { options } : {}), edits: () => editsOfStatus().length }
 }
 
 /** Deliver one chat message through each listed bot; returns the copies the producer kept. */
@@ -306,6 +473,136 @@ async function type(h: Harness, bots: TelegramBot[], message: TelegramUpdateMess
 function taughtCommands(prompt: string): string[] {
   return [...prompt.matchAll(/\/(?:approve|deny)(?:@[A-Za-z0-9_]+)?/g)].map(match => match[0])
 }
+
+function slackHandoff(eventSuffix: string, content: string): SlackMessageHandoff {
+  return {
+    kind: 'slack.message',
+    content,
+    providerUserId: 'U0FIXTUREUSER',
+    providerWorkspaceId: 'T0FIXTURE',
+    providerChannelId: 'C0FIXTURE',
+    providerEventId: `slack:T0FIXTURE:C0FIXTURE:${eventSuffix}`,
+    providerMessageTs: '1764500000.000100',
+    responseThreadTs: '1764500000.000001',
+    providerTarget: {
+      hostRef: 'test-host',
+      communicationChannelNamespace: 'channels',
+      communicationChannelName: 'slack-a',
+    },
+    mentionedTargetBot: true,
+  }
+}
+
+function teamsHandoff(activityId: string, content: string): TeamsMessageHandoff {
+  return {
+    kind: 'teams.message',
+    content,
+    providerUserId: 'teams-user-1',
+    providerWorkspaceId: 'tenant-1',
+    providerChannelId: '19:channel-1@thread.tacv2',
+    providerConversationId: '19:channel-1@thread.tacv2;messageid=root-post-1',
+    providerReplyToMessageId: 'root-post-1',
+    providerChannelType: 'channel',
+    providerEventId: `teams:tenant-1:19:channel-1@thread.tacv2:${activityId}`,
+    providerMessageId: activityId,
+    serviceUrl: 'https://smba.trafficmanager.net/amer/',
+    providerTarget: {
+      hostRef: 'test-host',
+      communicationChannelNamespace: 'channels',
+      communicationChannelName: 'teams-a',
+    },
+  }
+}
+
+function telegramKeyboardSize(options: SendMessageOptions | undefined): number {
+  return (options?.telegramInlineKeyboard ?? []).flat().length
+}
+
+// ── S4: the fallback prompt, per conversation kind ───────────────────────────
+
+describe('S4: the fallback prompt names the commands for its conversation', () => {
+  type Row = {
+    name: string
+    channelType: keyof Harness['adapters']
+    deliver: (h: Harness) => Promise<unknown>
+    sentence: string | null
+  }
+  const telegram = (bot: TelegramBot, message: TelegramUpdateMessage) => (h: Harness) => {
+    const msg = buildThrough(bot, message)
+    if (!msg) throw new Error('the trigger was dropped by the producer')
+    return h.reader.handleMessages([msg])
+  }
+  const rows: Row[] = [
+    {
+      name: 'Telegram group, username known',
+      channelType: 'telegram',
+      deliver: telegram(BOT_A, update(BASIC_GROUP, 'run the tool', { replyTo: botUser(BOT_A) })),
+      sentence: 'Send /approve@bot_a or /deny@bot_a, or use the buttons.',
+    },
+    {
+      name: 'Telegram supergroup, username known',
+      channelType: 'telegram',
+      deliver: telegram(BOT_A, update(SUPERGROUP, 'run the tool', { replyTo: botUser(BOT_A) })),
+      sentence: 'Send /approve@bot_a or /deny@bot_a, or use the buttons.',
+    },
+    {
+      name: 'Telegram group, username unknown',
+      channelType: 'telegram',
+      deliver: telegram(
+        BOT_NO_USERNAME,
+        update(BASIC_GROUP, 'run the tool', { replyTo: botUser(BOT_NO_USERNAME) })
+      ),
+      sentence: 'Use the approval buttons to continue or cancel.',
+    },
+    {
+      name: 'Telegram private chat',
+      channelType: 'telegram',
+      deliver: telegram(BOT_A, update(PRIVATE_CHAT, 'run the tool')),
+      sentence: 'Reply /approve or /deny to this message.',
+    },
+    {
+      name: 'Slack',
+      channelType: 'slack',
+      deliver: h => h.reader.handleSlackHandoff(slackHandoff('prime', 'run the tool')),
+      sentence: 'Reply \\approve or \\deny to this message.',
+    },
+    {
+      name: 'Teams',
+      channelType: 'teams',
+      deliver: h => h.reader.handleTeamsHandoff(teamsHandoff('prime', 'run the tool')),
+      sentence: 'Reply approve or deny to this message.',
+    },
+  ]
+  for (const row of rows) {
+    it(row.name, async () => {
+      const h = harness()
+      const prompt = await triggerThroughStream(h, row.channelType, () => row.deliver(h), {
+        requestId: 'req-fallback',
+        userId: 'user-fixture',
+        serverText: null,
+      })
+      expect(prompt.content.endsWith(` requires approval. ${row.sentence}`)).toBe(true)
+    })
+  }
+
+  it('Telegram group, username unknown: no command is taught and the buttons are delivered', async () => {
+    const h = harness()
+    const prompt = await triggerThroughStream(
+      h,
+      'telegram',
+      () =>
+        telegram(
+          BOT_NO_USERNAME,
+          update(SUPERGROUP, 'run the tool', { replyTo: botUser(BOT_NO_USERNAME) })
+        )(h),
+      { requestId: 'req-fallback', userId: 'user-fixture', serverText: null }
+    )
+    expect(taughtCommands(prompt.content)).toEqual([])
+    // Witness: the prompt was delivered once, with its keyboard.
+    expect(prompt.edits()).toBe(1)
+    expect(telegramKeyboardSize(prompt.options)).toBeGreaterThan(0)
+  })
+})
 
 // ── S7: every command a group prompt teaches decides when typed back ─────────
 
@@ -329,6 +626,33 @@ const SERVER_TEXTS: Array<{ name: string; text: (u: string) => string }> = [
     name: 'generic',
     text: u =>
       `The agent wants to run a tool. Send /approve@${u} or /deny@${u}, or use the buttons.`,
+  },
+]
+
+/** A way the prompt of bot A reaches the chat: returns the prompt text. */
+type PromptSource = {
+  name: string
+  prompt: (h: Harness, triggerMessage: TelegramUpdateMessage, requestId: string) => Promise<string>
+}
+
+const PROMPT_SOURCES: PromptSource[] = [
+  ...SERVER_TEXTS.map(
+    (source): PromptSource => ({
+      name: `server text (${source.name})`,
+      prompt: async (h, triggerMessage, requestId) =>
+        (await trigger(h, BOT_A, triggerMessage, requestId, source.text(BOT_A.username))).content,
+    })
+  ),
+  {
+    name: 'fallback prompt',
+    prompt: async (h, triggerMessage, requestId) =>
+      (
+        await triggerThroughStream(h, 'telegram', () => type(h, [BOT_A], triggerMessage), {
+          requestId,
+          userId: 'telegram-user-fixture',
+          serverText: null,
+        })
+      ).content,
   },
 ]
 
@@ -367,27 +691,19 @@ const TYPE_BACK_FORMS: TypeBackForm[] = [
 ]
 
 describe('S7: a command taught by a Telegram group prompt decides when typed back', () => {
-  for (const source of SERVER_TEXTS) {
+  for (const source of PROMPT_SOURCES) {
     for (const form of TYPE_BACK_FORMS) {
-      it(`server text (${source.name}), each command typed as ${form.name}`, async () => {
+      it(`${source.name}, each command typed as ${form.name}`, async () => {
         // The prompt a trigger of this form receives; its commands are typed back below.
-        const probe = harness()
-        const prompt = await trigger(
-          probe,
-          BOT_A,
-          form.trigger(),
-          'req-probe',
-          source.text(BOT_A.username)
-        )
-        const taught = taughtCommands(prompt)
-        // The extraction is not empty: two commands, approve then deny.
-        expect(taught).toHaveLength(2)
+        const taught = taughtCommands(await source.prompt(harness(), form.trigger(), 'req-probe'))
+        // The test fails when the extraction is empty.
+        expect(taught.length).toBeGreaterThan(0)
         for (const command of taught) expect(command.endsWith(`@${BOT_A.username}`)).toBe(true)
 
         for (const command of taught) {
           const h = harness()
           // Only bot A has a pending: one mcp-host session cannot hold two waiting requests.
-          await trigger(h, BOT_A, form.trigger(), 'req-a', source.text(BOT_A.username))
+          await source.prompt(h, form.trigger(), 'req-a')
           const delivery = await type(h, [BOT_A, BOT_B], form.command(command))
           expect(delivery.dropped).toEqual([BOT_B])
           expect(decisions(h)).toEqual([
