@@ -1746,8 +1746,6 @@ describe('progress run model', () => {
     async seed => {
       let runs = 0
       const causesBefore = { ...causeCounts }
-      // Wall time per seed (the clock is faked; hrtime is not).
-      const startedAt = process.hrtime.bigint()
       await fc.assert(
         fc.asyncProperty(
           fc.scheduler(),
@@ -1814,9 +1812,9 @@ describe('progress run model', () => {
       )
       expect(runs).toBe(NUM_RUNS)
       const seedCauses = Object.fromEntries(CAUSES.map(c => [c, causeCounts[c] - causesBefore[c]]))
-      const seconds = Number(process.hrtime.bigint() - startedAt) / 1e9
+      // The fake timers also fake hrtime: the verbose reporter gives the time per seed.
       process.stdout.write(
-        `Seed ${seed}: ${runs} runs in ${seconds.toFixed(1)} s\n` +
+        `Seed ${seed}: ${runs} runs\n` +
           `Seed ${seed} S8 cause counts: ${JSON.stringify(seedCauses)}\n` +
           `Seed ${seed} witnesses: ${JSON.stringify(witness)}\n`
       )
