@@ -7,7 +7,8 @@ name: Next.js supply chain
 # main. scripts/tests/test-ci-side-workflows.sh, in the required Repo hygiene
 # job, pins these triggers and fails when the paths miss an input it can
 # derive: a Dockerfile, a COPY source, an ignore-file candidate, a path a step
-# names, a file: dependency of an installed package.
+# names or mounts, a file: dependency of an installed package. Both image
+# checks mount the whole scripts/ci directory, so scripts/ci/** is listed.
 on:
   pull_request:
     paths:
@@ -25,9 +26,7 @@ on:
       - packages/llm-providers/**
       - packages/workflow-recipe-capability-policy/**
       - scripts/qa-recorder/**
-      - scripts/ci/check-next-bundled-react.mjs
-      - scripts/ci/next-bundled-react-advisories.json
-      - scripts/ci/next-app-image.trivyignore.yaml
+      - scripts/ci/**
   push:
     branches: [dev, main]
   workflow_dispatch:

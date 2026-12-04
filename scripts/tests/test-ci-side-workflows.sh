@@ -13,9 +13,11 @@
 #   4. an input derived from the job is not covered by its workflow's patterns. The inputs are
 #      the COPY/ADD sources of each Dockerfile it builds, both ignore-file candidates of each
 #      build (`<Dockerfile>.dockerignore` and `<context>/.dockerignore`, listed as exact paths
-#      whether or not they exist), the repository paths its steps and matrix name, the files
-#      those scripts source, the transitive `file:` dependencies of each `npm ci`, the workflow
-#      file itself and the setup-node version file.
+#      whether or not they exist), the repository paths its steps and matrix name (with
+#      `$GITHUB_WORKSPACE` and `${{ github.workspace }}` read as the repository root), the host
+#      side of each docker `-v`/`--volume`/`--mount` mount, the files those scripts source, the
+#      transitive `file:` dependencies of each `npm ci`, the workflow file itself and the
+#      setup-node version file.
 # Files a script reads at runtime are not derived: the unfiltered push run on dev covers them.
 # This runs in the required repo-hygiene job, so a red pin blocks the merge.
 #
@@ -252,6 +254,7 @@ end
 
 # ─── Matrix ─────────────────────────────────────────────────────────────────────────────────────
 MATRIX_REF = /\$\{\{\s*matrix\.([A-Za-z0-9_.-]+)\s*\}\}/.freeze
+WORKSPACE_REF = /\$\{\{\s*github\.workspace\s*\}\}/.freeze
 
 def combos_of(job, errors)
   matrix = (job["strategy"] || {})["matrix"]
@@ -451,6 +454,27 @@ def word_paths(word, bases)
   found.uniq
 end
 
+# The host side of each mount in a docker command: the part of a -v/--volume value before its
+# first colon, and the source= (or src=) of a --mount value. An absolute host path or a named
+# volume resolves to no repository path and is dropped by word_paths.
+def mount_sources(cmd)
+  out = []
+  cmd.each_with_index do |w, k|
+    if %w[-v --volume].include?(w)
+      out << cmd[k + 1].to_s.split(":", 2)[0]
+    elsif w.start_with?("--volume=")
+      out << w.split("=", 2)[1].split(":", 2)[0]
+    elsif w == "--mount" || w.start_with?("--mount=")
+      value = w == "--mount" ? cmd[k + 1].to_s : w.split("=", 2)[1]
+      value.split(",").each do |kv|
+        key, v = kv.split("=", 2)
+        out << v if %w[source src].include?(key) && v
+      end
+    end
+  end
+  out.compact.reject(&:empty?)
+end
+
 def scan_words(inputs, text, reason)
   text.to_s.split(/\s+/).each do |w|
     word_paths(w.delete("\"'"), ["."]).each { |p| inputs.add(:file, p, reason, scan: true) }
@@ -508,11 +532,12 @@ def derive_inputs(rel, doc, job)
   npm_dirs = []
   combos.each do |combo|
     expand = lambda do |text, where|
-      out = expand_matrix(text, combo)
+      out = expand_matrix(text, combo).gsub(WORKSPACE_REF, ".")
       errors << "#{where} holds a matrix expression the check cannot expand: #{out}" if out =~ /\$\{\{[^}]*\bmatrix\b/
       out
     end
-    env = {}
+    # The checkout is the repository root, so $GITHUB_WORKSPACE/<path> names <path>.
+    env = { "GITHUB_WORKSPACE" => "." }
     wf_env.each { |k, v| env[k.to_s] = expand.call(v, "env.#{k} of the workflow") }
     job_env.each do |k, v|
       env[k.to_s] = expand.call(v, "env.#{k} of the job")
@@ -553,6 +578,11 @@ def derive_inputs(rel, doc, job)
         cmd.each do |w|
           next if w == "<" || w == ">"
           word_paths(w, [".", cwd]).each { |p| inputs.add(:file, p, "named in the run: of step '#{label}'", scan: true) }
+        end
+        if cmd.include?("docker")
+          mount_sources(cmd).each do |src|
+            word_paths(src, [".", cwd]).each { |p| inputs.add(:file, p, "mounted by the run: of step '#{label}'", scan: true) }
+          end
         end
         if cmd[0] == "cd"
           target = cmd[1].to_s
@@ -1141,6 +1171,27 @@ expect_rejected "scripts/tests/new-smoke.cjs (named in the run: of step 'New smo
 begin_case 'an existing step-named script dropped'
 apply wf-remove-path "$NODE_WF" scripts/tests/http-fixture-image-smoke.cjs
 expect_rejected "scripts/tests/http-fixture-image-smoke.cjs (named in the run: of step 'Verify HTTP payloads in the upgraded fixture images') is not covered"
+
+begin_case 'the directory the Next.js image checks mount dropped'
+apply wf-remove-path "$NEXT_WF" 'scripts/ci/**'
+expect_rejected "scripts/ci (mounted by the run: of step 'Check the React bundled inside next (runtime image)') is not covered; want scripts/ci/**"
+
+begin_case 'a step-named script under $GITHUB_WORKSPACE'
+apply create scripts/tests/new-smoke.cjs $'process.exit(0);\n'
+# shellcheck disable=SC2016 # a literal shell variable, expanded by the check.
+apply wf-add-step "$NODE_WF" node-runtime-images '{name: New smoke, run: node "$GITHUB_WORKSPACE/scripts/tests/new-smoke.cjs"}'
+expect_rejected "scripts/tests/new-smoke.cjs (named in the run: of step 'New smoke') is not covered"
+
+begin_case 'a step-named script under ${{ github.workspace }}'
+apply create scripts/tests/new-smoke.cjs $'process.exit(0);\n'
+# shellcheck disable=SC2016 # a literal GitHub expression, not a shell one.
+apply wf-add-step "$NODE_WF" node-runtime-images '{name: New smoke, run: "node ${{ github.workspace }}/scripts/tests/new-smoke.cjs"}'
+expect_rejected "scripts/tests/new-smoke.cjs (named in the run: of step 'New smoke') is not covered"
+
+begin_case 'a new directory a docker --mount names'
+apply create scripts/newdir/data.txt $'x\n'
+apply wf-add-step "$NODE_WF" node-runtime-images '{name: New mount, run: "docker run --rm --mount type=bind,source=./scripts/newdir,target=/x alpine true"}'
+expect_rejected "scripts/newdir (mounted by the run: of step 'New mount') is not covered; want scripts/newdir/**"
 
 if [ "$CASES_FAILED" -ne 0 ]; then
   echo "FAIL - $CASES_FAILED mutation case(s) did not behave" >&2
