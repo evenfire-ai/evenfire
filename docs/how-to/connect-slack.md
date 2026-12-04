@@ -372,11 +372,9 @@ the tool was allowlisted.
 
 Three properties of that token that produce confusing failures:
 
-- It lives in `channel-reader`'s memory until the approval expires on the
-  host: 7 days by default (`CLERUM_PENDING_APPROVAL_TTL_HOURS`), or earlier
-  when `CLERUM_APPROVAL_TIMEOUT` is shorter. The prompt then says the request
-  expired. Clicking after that returns "No pending approval found", and so does
-  clicking a prompt that landed after the run had already ended.
+- It lives in `channel-reader`'s memory with a 10-minute TTL
+  (`PENDING_APPROVAL_TTL_MS` in `channel-reader/src/main.ts`). Clicking later
+  returns "No pending approval found".
 - Any `channel-reader` restart wipes it, and **saving an edit to the channel in
   the Control UI restarts that pod**. Approve after such a save and the click is
   already dead.
@@ -402,12 +400,11 @@ fault that is not there. `channel-reader` logs the giveaway:
 
 The scope is one session, not the host. `pickNextReadySession` skips only
 suspended session keys, so other conversations keep running. Approving or
-denying releases it (`releaseSuspendedSession`). Every approval expires on the
-host, 7 days by default (`CLERUM_PENDING_APPROVAL_TTL_HOURS`; a shorter
-`CLERUM_APPROVAL_TIMEOUT` ends it earlier), so with a misconfigured Slack app the
-stall persists until then. A pod restart does not clear it sooner: the host
-restores the pending approval, and its boot reaper removes only approvals that
-have already expired.
+denying releases it (`releaseSuspendedSession`). Server-side expiry of the
+approval itself is off by default (`CLERUM_APPROVAL_TIMEOUT` is `0`), so with a
+misconfigured Slack app the stall persists until the durable pending row ages
+out, 7 days by default (`CLERUM_PENDING_APPROVAL_TTL_HOURS`), or the pod
+restarts and the boot reaper clears it.
 
 To clear a stuck request without waiting, deny it from inside the
 `channel-reader` pod, the only legitimate edge caller. The image has no curl,
@@ -460,7 +457,7 @@ decodes to the channel that was hit, which is how you catch a wrong Request URL.
 | Events arrive but replies fail                   | Bot token wrong or stale. A reinstall can issue a new `xoxb-`; update it on the channel                                                                                                |
 | Two identical app names when verifying           | Two channels on the host both have Slack enabled. Only one has credentials. Clear the Slack App Name on the wrong one                                                                  |
 | Approval buttons do nothing                      | Interactivity & Shortcuts has no Request URL. Slack blocks the click itself, so the reader log is completely silent. Its tooltip says "not configured to handle interactive responses" |
-| "No pending approval found" on click             | The approval expired on the host, the prompt landed after the run had already ended, or `channel-reader` restarted. Saving a channel edit in the Control UI restarts it              |
+| "No pending approval found" on click             | The 10-minute token expired, or `channel-reader` restarted. Saving a channel edit in the Control UI restarts it                                                                        |
 | Agent stopped responding to Slack entirely       | An unanswered approval suspended that conversation. Look for `Queue: N pending, 1 processing`, then approve, deny, or clear it as above                                                |
 
 More FAQ: [FAQ](../faq.md).
