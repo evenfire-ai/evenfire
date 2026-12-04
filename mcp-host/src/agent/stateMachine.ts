@@ -1205,20 +1205,32 @@ export class AgentStateMachine extends EventEmitter {
     channelType?: string,
     channelId?: string,
     shellAction?: ShellAction
-  ): Promise<{ success: boolean; error?: string }> {
+  ): Promise<{ success: boolean; error?: string; code?: 'approval_not_pending' }> {
     const entry = this.approvalMap.get(requestId)
     if (!entry) {
-      return { success: false, error: `No pending approval for request ${requestId}` }
+      return {
+        success: false,
+        error: `No pending approval for request ${requestId}`,
+        code: 'approval_not_pending',
+      }
     }
 
     const executor = this.activeExecutors.get(entry.taskId)
     if (!executor || executor.executorState !== 'waiting_approval') {
       this.approvalMap.delete(requestId)
-      return { success: false, error: 'Task is no longer awaiting approval' }
+      return {
+        success: false,
+        error: 'Task is no longer awaiting approval',
+        code: 'approval_not_pending',
+      }
     }
     if (entry.expiresAt !== undefined && entry.expiresAt <= Date.now()) {
       this.handleApprovalTimeout(requestId)
-      return { success: false, error: 'Approval request has expired' }
+      return {
+        success: false,
+        error: 'Approval request has expired',
+        code: 'approval_not_pending',
+      }
     }
     const bindingError = this.validateApprovalDecisionBinding(
       entry.binding,
@@ -1300,20 +1312,36 @@ export class AgentStateMachine extends EventEmitter {
     requestId: string,
     channelType?: string,
     channelId?: string
-  ): Promise<{ success: boolean; error?: string; code?: 'denial_not_saved' }> {
+  ): Promise<{
+    success: boolean
+    error?: string
+    code?: 'denial_not_saved' | 'approval_not_pending'
+  }> {
     const entry = this.approvalMap.get(requestId)
     if (!entry) {
-      return { success: false, error: `No pending approval for request ${requestId}` }
+      return {
+        success: false,
+        error: `No pending approval for request ${requestId}`,
+        code: 'approval_not_pending',
+      }
     }
 
     const executor = this.activeExecutors.get(entry.taskId)
     if (!executor || executor.executorState !== 'waiting_approval') {
       this.approvalMap.delete(requestId)
-      return { success: false, error: 'Task is no longer awaiting approval' }
+      return {
+        success: false,
+        error: 'Task is no longer awaiting approval',
+        code: 'approval_not_pending',
+      }
     }
     if (entry.expiresAt !== undefined && entry.expiresAt <= Date.now()) {
       this.handleApprovalTimeout(requestId)
-      return { success: false, error: 'Approval request has expired' }
+      return {
+        success: false,
+        error: 'Approval request has expired',
+        code: 'approval_not_pending',
+      }
     }
     const bindingError = this.validateApprovalDecisionBinding(
       entry.binding,
