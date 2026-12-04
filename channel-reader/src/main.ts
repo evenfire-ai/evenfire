@@ -3189,10 +3189,6 @@ export class ChannelReader {
         await pending.updateStatusAfterDecision?.('Denied. The tool will not be executed.')
         await this.sendReply(msg, 'Denied. The tool will not be executed.')
       } else {
-        if (result.cancelled === true) {
-          pending.stopResultPollingFallback?.()
-          this.pendingApprovals.delete(approvalKey)
-        }
         await this.sendReply(msg, `Failed to send denial: ${result.error ?? 'unknown error'}`)
       }
       return
@@ -3219,10 +3215,6 @@ export class ChannelReader {
           pending.channelId
         )
     if (!result.success) {
-      if (result.cancelled === true) {
-        pending.stopResultPollingFallback?.()
-        this.pendingApprovals.delete(approvalKey)
-      }
       await this.sendReply(msg, `Failed to send approval: ${result.error ?? 'unknown error'}`)
       return
     }

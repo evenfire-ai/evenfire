@@ -605,13 +605,7 @@ export class RPCClient {
     channelType: string,
     channelId: string,
     options?: { shellAction?: ShellAction }
-  ): Promise<{
-    success: boolean
-    error?: string
-    cancelled?: boolean
-    retryable?: boolean
-    status?: number
-  }> {
+  ): Promise<{ success: boolean; error?: string }> {
     console.log(`[RPC] Sending approval for request ${requestId}`)
     const shellAction = options?.shellAction
     const forwardedShellAction =
@@ -635,19 +629,7 @@ export class RPCClient {
           ...(forwardedShellAction ? { shellAction: forwardedShellAction } : {}),
         }),
       })
-      const body = (await response.json().catch(() => ({}))) as {
-        success?: boolean
-        error?: string
-        cancelled?: boolean
-        retryable?: boolean
-      }
-      return {
-        success: body.success === true && response.ok,
-        ...(body.error !== undefined ? { error: body.error } : {}),
-        ...(body.cancelled !== undefined ? { cancelled: body.cancelled } : {}),
-        ...(body.retryable !== undefined ? { retryable: body.retryable } : {}),
-        ...(response.ok ? {} : { status: response.status }),
-      }
+      return (await response.json()) as { success: boolean; error?: string }
     } catch (error) {
       console.error(`[RPC] Failed to send approval:`, error)
       return {
@@ -665,13 +647,7 @@ export class RPCClient {
     requestId: string,
     channelType: string,
     channelId: string
-  ): Promise<{
-    success: boolean
-    error?: string
-    cancelled?: boolean
-    retryable?: boolean
-    status?: number
-  }> {
+  ): Promise<{ success: boolean; error?: string }> {
     console.log(`[RPC] Sending denial for request ${requestId}`)
     try {
       const response = await fetch(`${this.baseUrl}/v1/runtime/approvals/deny`, {
@@ -688,19 +664,7 @@ export class RPCClient {
           channelId,
         }),
       })
-      const body = (await response.json().catch(() => ({}))) as {
-        success?: boolean
-        error?: string
-        cancelled?: boolean
-        retryable?: boolean
-      }
-      return {
-        success: body.success === true && response.ok,
-        ...(body.error !== undefined ? { error: body.error } : {}),
-        ...(body.cancelled !== undefined ? { cancelled: body.cancelled } : {}),
-        ...(body.retryable !== undefined ? { retryable: body.retryable } : {}),
-        ...(response.ok ? {} : { status: response.status }),
-      }
+      return (await response.json()) as { success: boolean; error?: string }
     } catch (error) {
       console.error(`[RPC] Failed to send denial:`, error)
       return {
