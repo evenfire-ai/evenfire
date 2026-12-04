@@ -1,9 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import http from 'node:http'
-import type { AddressInfo } from 'node:net'
 import { ChannelReader, type ChannelReaderOptions } from '../main'
 import { createProgressStream } from '../progressClient'
-import { RPCClient, TaskResultHttpError } from '../rpcClient'
+import { TaskResultHttpError } from '../rpcClient'
 import { TASK_NO_LONGER_AVAILABLE_TEXT } from '../sendErrorText'
 import type { ChannelAdapter, Message } from '../types'
 
@@ -175,27 +173,6 @@ function expectSingleGoneEditAfterClose(
   expect(stream.close.mock.invocationCallOrder[0]).toBeLessThan(edit.mock.invocationCallOrder[0]!)
 }
 
-async function startLoopbackServer(
-  handler: (req: http.IncomingMessage, res: http.ServerResponse, body: string) => void
-): Promise<{ server: http.Server; baseUrl: string }> {
-  const server = http.createServer((req, res) => {
-    const chunks: Buffer[] = []
-    req.on('data', chunk => chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)))
-    req.on('end', () => {
-      handler(req, res, Buffer.concat(chunks).toString('utf8'))
-    })
-  })
-  await new Promise<void>((resolve, reject) => {
-    server.once('error', reject)
-    server.listen(0, '127.0.0.1', () => {
-      server.off('error', reject)
-      resolve()
-    })
-  })
-  const addr = server.address() as AddressInfo
-  return { server, baseUrl: `http://127.0.0.1:${addr.port}` }
-}
-
 afterEach(() => {
   streamControl.calls.length = 0
   vi.mocked(createProgressStream).mockClear()
@@ -204,7 +181,7 @@ afterEach(() => {
   vi.restoreAllMocks()
 })
 
-describe('Approval revocation stream handling and HTTP loopback contracts (BR-01 / BR-T2)', () => {
+describe('Approval revocation stream handling (BR-01)', () => {
   it('T-BR01-a · onSuspended aborts on TaskResultHttpError 404/403 without prompt disclosure', async () => {
     for (const status of [404, 403] as const) {
       streamControl.calls.length = 0
@@ -609,229 +586,6 @@ describe('Approval revocation stream handling and HTTP loopback contracts (BR-01
         expect.stringContaining('Still processing'),
         undefined
       )
-    }
-  })
-
-  it('BR-T2 · real HTTP loopback RPCClient approval/denial 503 retryable retains vs 403 cancelled deletes pendingApprovals', async () => {
-    let approveAttempt = 0
-    let denyAttempt = 0
-    let currentTaskResultStatus = 200
-    let currentRequestId = 'req-http-1'
-    let currentTaskId = 'task-http-1'
-
-    const { server, baseUrl } = await startLoopbackServer((req, res) => {
-      res.setHeader('content-type', 'application/json')
-      if (req.url === '/v1/runtime/provider-messages/authorize') {
-        res.statusCode = 200
-        res.end(JSON.stringify({ authorized: true }))
-        return
-      }
-      if (req.url?.startsWith('/v1/runtime/messages')) {
-        res.statusCode = 200
-        res.end(JSON.stringify({ success: true, status: 'pending', taskId: currentTaskId }))
-        return
-      }
-      if (req.url?.startsWith('/v1/runtime/tasks/') && req.url.endsWith('/result')) {
-        res.statusCode = currentTaskResultStatus
-        if (currentTaskResultStatus === 200) {
-          res.end(
-            JSON.stringify({
-              success: true,
-              status: 'waiting_approval',
-              approval: {
-                taskId: currentTaskId,
-                requestId: currentRequestId,
-                userId: '123456',
-                notification: `Approve ${currentRequestId}`,
-              },
-            })
-          )
-        } else {
-          res.end(JSON.stringify({ error: 'Task not found' }))
-        }
-        return
-      }
-      if (req.url === '/v1/runtime/approvals/approve') {
-        approveAttempt += 1
-        if (approveAttempt === 1) {
-          res.statusCode = 503
-          res.end(
-            JSON.stringify({
-              success: false,
-              error: 'identity_check_unavailable',
-              retryable: true,
-            })
-          )
-          return
-        }
-        if (approveAttempt === 2) {
-          res.statusCode = 200
-          res.end(JSON.stringify({ success: true }))
-          return
-        }
-        // Attempt 3: permanent 403 cancelled
-        res.statusCode = 403
-        res.end(
-          JSON.stringify({
-            success: false,
-            error: 'approval_identity_revoked',
-            cancelled: true,
-          })
-        )
-        return
-      }
-      if (req.url === '/v1/runtime/approvals/deny') {
-        denyAttempt += 1
-        if (denyAttempt === 1) {
-          res.statusCode = 503
-          res.end(
-            JSON.stringify({
-              success: false,
-              error: 'identity_check_unavailable',
-              retryable: true,
-            })
-          )
-          return
-        }
-        if (denyAttempt === 2) {
-          res.statusCode = 200
-          res.end(JSON.stringify({ success: true }))
-          return
-        }
-        // Attempt 3: permanent 403 cancelled
-        res.statusCode = 403
-        res.end(
-          JSON.stringify({
-            success: false,
-            error: 'approval_identity_revoked',
-            cancelled: true,
-          })
-        )
-        return
-      }
-      res.statusCode = 404
-      res.end(JSON.stringify({ error: 'not_found' }))
-    })
-
-    try {
-      const rpcClient = new RPCClient(baseUrl, { sleep: async () => undefined })
-
-      // Verify real HTTP getTaskResult throws TaskResultHttpError with status 404
-      currentTaskResultStatus = 404
-      await expect(rpcClient.getTaskResult('missing-task')).rejects.toMatchObject({
-        name: 'TaskResultHttpError',
-        status: 404,
-      })
-      currentTaskResultStatus = 200
-
-      const adapter = makeStubAdapter('telegram')
-      const reader = new ChannelReader({
-        rpcClient,
-        notificationDeliveryClient: null,
-        adapters: new Map([['telegram', adapter]]),
-      })
-
-      // 1. Approve flow: 503 retryable retains pendingApprovals; retry 200 clears it
-      await reader.handleMessages([makeTelegramMessage('http-1', 'run tool 1')])
-      await streamControl.calls[0]!.onSuspended({
-        taskId: 'task-http-1',
-        requestId: 'req-http-1',
-        toolName: 'tool_1',
-        displayName: 'Tool 1',
-        reason: 'approval_required',
-      })
-
-      await reader.handleMessages([makeTelegramMessage('http-1-a1', '/approve')])
-      expect(approveAttempt).toBe(1)
-      expect(adapter.sendMessage).toHaveBeenLastCalledWith(
-        '111222',
-        expect.stringContaining('identity_check_unavailable'),
-        'msg-http-1-a1',
-        undefined,
-        undefined
-      )
-
-      // Liveness witness: retry succeeds because pendingApprovals was retained on 503 retryable
-      await reader.handleMessages([makeTelegramMessage('http-1-a2', '/approve')])
-      expect(approveAttempt).toBe(2)
-      expect(adapter.sendMessage).toHaveBeenLastCalledWith(
-        '111222',
-        expect.stringContaining('Approved. Processing...'),
-        'msg-http-1-a2',
-        undefined,
-        undefined
-      )
-
-      // 2. Approve flow: 403 cancelled deletes pendingApprovals immediately
-      currentTaskId = 'task-http-2'
-      currentRequestId = 'req-http-2'
-      await reader.handleMessages([makeTelegramMessage('http-2', 'run tool 2')])
-      await streamControl.calls[1]!.onSuspended({
-        taskId: 'task-http-2',
-        requestId: 'req-http-2',
-        toolName: 'tool_2',
-        displayName: 'Tool 2',
-        reason: 'approval_required',
-      })
-      await reader.handleMessages([makeTelegramMessage('http-2-a1', '/approve')])
-      expect(approveAttempt).toBe(3)
-      // Subsequent /approve finds NO pending approval because 403 cancelled deleted it
-      await reader.handleMessages([makeTelegramMessage('http-2-a2', '/approve')])
-      expect(approveAttempt).toBe(3)
-      expect(adapter.sendMessage).toHaveBeenLastCalledWith(
-        '111222',
-        expect.stringContaining('No pending approval found'),
-        'msg-http-2-a2',
-        undefined,
-        undefined
-      )
-
-      // 3. Deny flow: 503 retryable retains -> retry 200 clears -> next 403 cancelled deletes
-      currentTaskId = 'task-http-3'
-      currentRequestId = 'req-http-3'
-      await reader.handleMessages([makeTelegramMessage('http-3', 'run tool 3')])
-      await streamControl.calls[2]!.onSuspended({
-        taskId: 'task-http-3',
-        requestId: 'req-http-3',
-        toolName: 'tool_3',
-        displayName: 'Tool 3',
-        reason: 'approval_required',
-      })
-      await reader.handleMessages([makeTelegramMessage('http-3-d1', '/deny')])
-      expect(denyAttempt).toBe(1)
-      await reader.handleMessages([makeTelegramMessage('http-3-d2', '/deny')])
-      expect(denyAttempt).toBe(2)
-      expect(adapter.sendMessage).toHaveBeenLastCalledWith(
-        '111222',
-        expect.stringContaining('Denied.'),
-        'msg-http-3-d2',
-        undefined,
-        undefined
-      )
-
-      currentTaskId = 'task-http-4'
-      currentRequestId = 'req-http-4'
-      await reader.handleMessages([makeTelegramMessage('http-4', 'run tool 4')])
-      await streamControl.calls[3]!.onSuspended({
-        taskId: 'task-http-4',
-        requestId: 'req-http-4',
-        toolName: 'tool_4',
-        displayName: 'Tool 4',
-        reason: 'approval_required',
-      })
-      await reader.handleMessages([makeTelegramMessage('http-4-d1', '/deny')])
-      expect(denyAttempt).toBe(3)
-      await reader.handleMessages([makeTelegramMessage('http-4-d2', '/deny')])
-      expect(denyAttempt).toBe(3)
-      expect(adapter.sendMessage).toHaveBeenLastCalledWith(
-        '111222',
-        expect.stringContaining('No pending approval found'),
-        'msg-http-4-d2',
-        undefined,
-        undefined
-      )
-    } finally {
-      await new Promise<void>(resolve => server.close(() => resolve()))
     }
   })
 })

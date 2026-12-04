@@ -103,12 +103,6 @@ interface PendingApprovalState {
   alwaysApproveAllowed?: false
   startResultPollingFallback?: () => void
   stopResultPollingFallback?: () => void
-  /**
-   * Marks that the user's decision on this task was recorded. A result read
-   * issued before it must not re-show the prompt (R855). Set only by the
-   * per-task progress flow, which owns the decision epoch.
-   */
-  recordApprovalDecision?: () => void
   updateStatusAfterDecision?: (content: string) => Promise<void>
 }
 
@@ -1226,6 +1220,9 @@ export class ChannelReader {
     // - Slack DM (`D...`): ALWAYS undefined (single 1:1 session even with replyInThreads: true)
     // - Slack channel (`C...`/`G...`) with replyInThreads: false: inbound threadTs || undefined
     // - Slack channel (`C...`/`G...`) with replyInThreads: true: inbound threadTs || responseThreadTs || messageTs
+    // Replies: `responseThreadTs` when the producer sent one; otherwise, in a channel with
+    // replyInThreads: false, the inbound thread (the session's thread), so a message sent
+    // in a thread is answered in that thread; otherwise top level.
     const sessionThreadId = isDm
       ? undefined
       : replyInThreads
@@ -1241,7 +1238,7 @@ export class ChannelReader {
       timestamp: Number.isFinite(timestampMs) ? new Date(timestampMs) : new Date(),
       messageId: messageTs,
       ...(sessionThreadId ? { threadId: sessionThreadId } : {}),
-      replyToMessageId: responseThreadTs,
+      replyToMessageId: responseThreadTs ?? (!isDm && !replyInThreads ? inboundThreadTs : null),
       slackEventKind,
       ...(attachments.length > 0 ? { attachments } : {}),
       ...(handoffErrors.length > 0 ? { attachmentIngestErrors: handoffErrors } : {}),
@@ -2061,7 +2058,6 @@ export class ChannelReader {
               if (providerEventKey) {
                 this.processedProviderEvents.set(providerEventKey, { seenAt: Date.now() })
               }
-              this.clearPendingApprovalForSender(msg)
               await this.sendUnresolvedSenderNotice(msg)
             }
             console.warn(
@@ -2557,19 +2553,6 @@ export class ChannelReader {
     }
   }
 
-  private clearPendingApprovalForSender(msg: Message): void {
-    const channelScope = this.pendingApprovalChannelScope(msg)
-    for (const [key, pending] of this.pendingApprovals) {
-      if (
-        pending.originalMessage.sender === msg.sender &&
-        this.pendingApprovalChannelScope(pending.originalMessage) === channelScope
-      ) {
-        pending.stopResultPollingFallback?.()
-        this.pendingApprovals.delete(key)
-      }
-    }
-  }
-
   private replyTargetMessageId(msg: Message): string | undefined {
     if (msg.channelType === 'slack') {
       return msg.replyToMessageId !== undefined ? msg.replyToMessageId || undefined : msg.threadId
@@ -2621,14 +2604,12 @@ export class ChannelReader {
    * - On `suspended`: register pending approval, edit bubble with the
    *   notification (fetched once from getTaskResult; falls back to a generic
    *   message if the cache hasn't been written yet — the sub-millisecond
-   *   micro-race in mcp-host's taskExecutor.ts:472-485), unless the user
-   *   decided on this task while that read was in flight (R855).
+   *   micro-race in mcp-host's taskExecutor.ts:472-485).
    * - On `tool_start`/`tool_complete` after approval: keeps editing the
    *   bubble with progress.
    * - On `terminal`: fetch final response via getTaskResult, edit bubble.
    * - After approval: keep relying on SSE, with a task-result polling fallback
    *   if the stream closes or misses the terminal event.
-   * - Slack and Teams run that poll from task creation, every 2 s.
    * - No waitForTaskResult. No drainApprovalCommands.
    */
   private async handleMessageWithProgress(
@@ -2736,13 +2717,6 @@ export class ChannelReader {
       let resultPollingFallbackStarted = false
       let resultPollingCancelled = false
       let approvalPromptDelivered = false
-      let approvalDecisionEpoch = 0
-      // Bumped synchronously by handleApprovalCommand when a decision on this
-      // task is recorded. A read captures the epoch before it is issued, and an
-      // answer read under an older epoch does not render the prompt (R855).
-      const recordApprovalDecision = () => {
-        approvalDecisionEpoch += 1
-      }
 
       const stopResultPollingFallback = () => {
         resultPollingCancelled = true
@@ -2755,17 +2729,7 @@ export class ChannelReader {
         alwaysApproveAllowed?: false
         shellCard?: ShellCardDescriptor
         notificationRendered: boolean
-        /** `approvalDecisionEpoch` as captured before the read being rendered was issued. */
-        readEpoch: number
       }): Promise<void> => {
-        // A read issued before the user's decision reports the approval that
-        // decision consumed (R855).
-        if (params.readEpoch !== approvalDecisionEpoch) {
-          console.log(
-            `[Main] Ignoring an approval prompt read before the decision (task: ${taskId}, request: ${params.requestId})`
-          )
-          return
-        }
         const approvalKey = this.pendingApprovalKey(msg)
         const existing = this.pendingApprovals.get(approvalKey)
         if (approvalPromptDelivered && existing?.requestId === params.requestId) return
@@ -2790,7 +2754,6 @@ export class ChannelReader {
           ...lastingGrantState(params),
           startResultPollingFallback,
           stopResultPollingFallback,
-          recordApprovalDecision,
           updateStatusAfterDecision: content => {
             acceptProgressUpdates = true
             return editStatus(content)
@@ -2811,13 +2774,9 @@ export class ChannelReader {
         )
       }
 
-      // Renders one task-result answer. `readEpoch` is `approvalDecisionEpoch` as
-      // captured before the read that produced `result` was issued (R855).
-      // Returns true once the task has a final outcome.
-      const deliverTaskOutcome = async (
-        result: MessageResponse,
-        readEpoch: number
-      ): Promise<boolean> => {
+      // Renders one task-result answer. Returns true once the task has a final
+      // outcome.
+      const deliverTaskOutcome = async (result: MessageResponse): Promise<boolean> => {
         if (result.status === 'waiting_approval' && result.approval) {
           await deliverApprovalPrompt({
             requestId: result.approval.requestId,
@@ -2826,7 +2785,6 @@ export class ChannelReader {
             notificationRendered: Boolean(result.approval.notification),
             shellCard: readShellCard(result.approval.shellCard),
             ...lastingGrantState(result.approval),
-            readEpoch,
           })
           return false
         }
@@ -2901,10 +2859,8 @@ export class ChannelReader {
         if (finalDeliveryInFlight) return finalDeliveryInFlight
 
         finalDeliveryInFlight = (async () => {
-          // Captured before the read is issued (R855).
-          const readEpoch = approvalDecisionEpoch
           const result = await this.rpcClient.getTaskResult(taskId, msg)
-          return deliverTaskOutcome(result, readEpoch)
+          return deliverTaskOutcome(result)
         })()
 
         try {
@@ -2996,8 +2952,6 @@ export class ChannelReader {
           let abortWithoutPrompt = false
           // A final answer read here is rendered below instead of the prompt.
           let heldOutcome: MessageResponse | null = null
-          // Captured before the read is issued; the fallback render uses it too (R855).
-          const readEpoch = approvalDecisionEpoch
           try {
             const result = await this.rpcClient.getTaskResult(taskId, msg)
             if (finalDelivered) {
@@ -3049,7 +3003,7 @@ export class ChannelReader {
             stopResultPollingFallback()
             stream.close()
             try {
-              await deliverTaskOutcome(heldOutcome, readEpoch)
+              await deliverTaskOutcome(heldOutcome)
             } catch (err) {
               console.error(
                 `[Main] Failed to deliver the result read at approval time for task ${taskId}:`,
@@ -3066,7 +3020,6 @@ export class ChannelReader {
             notificationRendered,
             shellCard,
             ...grantState,
-            readEpoch,
           })
           // Release handleMessages's for loop. The stream stays open; the next
           // tool_start/tool_complete/suspended/terminal events keep firing.
@@ -3160,9 +3113,8 @@ export class ChannelReader {
         },
       })
       // Webhook-origin Slack/Teams requests can lose the terminal SSE while still
-      // receiving normal tool progress. Keep webhook-origin chats backed up by polling
-      // from creation, every 2 s. Telegram starts the poll only on the fallbacks above
-      // and after approval.
+      // receiving normal tool progress. Keep webhook-origin chats backed up by polling;
+      // Telegram keeps the narrower existing fallbacks below.
       if (msg.channelType === 'slack' || msg.channelType === 'teams') {
         startResultPollingFallback()
       }
@@ -3220,17 +3172,10 @@ export class ChannelReader {
         pending.channelId
       )
       if (result.success) {
-        // Right after the RPC succeeds, before any further await: a read in flight
-        // must not re-show the prompt (R855).
-        pending.recordApprovalDecision?.()
         this.pendingApprovals.delete(approvalKey)
         await pending.updateStatusAfterDecision?.('Denied. The tool will not be executed.')
         await this.sendReply(msg, 'Denied. The tool will not be executed.')
       } else {
-        if (result.cancelled === true) {
-          pending.stopResultPollingFallback?.()
-          this.pendingApprovals.delete(approvalKey)
-        }
         await this.sendReply(msg, `Failed to send denial: ${result.error ?? 'unknown error'}`)
       }
       return
@@ -3257,17 +3202,10 @@ export class ChannelReader {
           pending.channelId
         )
     if (!result.success) {
-      if (result.cancelled === true) {
-        pending.stopResultPollingFallback?.()
-        this.pendingApprovals.delete(approvalKey)
-      }
       await this.sendReply(msg, `Failed to send approval: ${result.error ?? 'unknown error'}`)
       return
     }
 
-    // Right after the RPC succeeds, before any further await: a read in flight
-    // must not re-show the prompt (R855).
-    pending.recordApprovalDecision?.()
     this.pendingApprovals.delete(approvalKey)
     // The Host ignores a lasting grant on an exact-invocation card. Do not tell
     // the user one was stored when this card was marked unable to store it.
@@ -3280,10 +3218,9 @@ export class ChannelReader {
 
     // The SSE stream opened by handleMessageWithProgress remains the primary
     // delivery path. Slack and Teams poll from task creation, so the start below
-    // is a no-op for them; a read in flight at the decision has its stale prompt
-    // dropped by the decision epoch (R855). A Telegram task usually has no poll
-    // running here, so its poll starts now, so a stream that closes before
-    // terminal cannot strand a completed task result.
+    // is a no-op for them. A Telegram task usually has no poll running here, so
+    // its poll starts now, so a stream that closes before terminal cannot strand
+    // a completed task result.
     pending.startResultPollingFallback?.()
   }
 

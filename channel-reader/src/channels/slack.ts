@@ -31,6 +31,18 @@ const SLACK_CHANNEL_NAME_CACHE_MAX = 1000
 const SLACK_USER_CACHE_MAX = 5000
 const SLACK_DOWNLOAD_TIMEOUT_MS = 30_000
 const SLACK_MAX_REDIRECTS = 3
+const SLACK_FILE_INFO_TIMEOUT_MS = 15_000
+/**
+ * Options of the client that runs `files.info` during an attachment download.
+ * The shared client keeps the SDK defaults (no timeout, ten retries, waits out
+ * HTTP 429), which can hold a transfer slot for minutes; this one gives up
+ * after 15 s, never retries and rejects a rate-limited call at once (R2-L1).
+ */
+export const SLACK_FILE_INFO_CLIENT_OPTIONS = {
+  timeout: SLACK_FILE_INFO_TIMEOUT_MS,
+  retryConfig: { retries: 0 },
+  rejectRateLimitedCalls: true,
+}
 
 export function isAllowedSlackDownloadHost(url: URL): boolean {
   if (url.protocol !== 'https:' || url.username || url.password) return false
@@ -55,6 +67,17 @@ function isSlackMissingScopeError(err: unknown): boolean {
   if (record.data?.error === 'missing_scope') return true
   if (typeof record.message === 'string' && /missing_scope/i.test(record.message)) return true
   return false
+}
+
+// Only the Slack error code and the SDK error code: never the raw error. A request
+// error carries the HTTP client's original error (`original`), whose request config
+// holds the `Authorization: Bearer` header and the request parameters (the file id).
+function describeSlackLookupError(err: unknown): string {
+  if (!err || typeof err !== 'object') return 'slack error: none, code: none'
+  const record = err as { code?: unknown; data?: { error?: unknown } | null }
+  const slackError = typeof record.data?.error === 'string' ? record.data.error : 'none'
+  const code = typeof record.code === 'string' ? record.code : 'none'
+  return `slack error: ${slackError}, code: ${code}`
 }
 
 function looksLikeSlackLoginHtml(bytes: Buffer): boolean {
@@ -189,6 +212,8 @@ export class SlackAdapter implements ChannelAdapter {
   readonly channelType = 'slack' as const
 
   private client: WebClient | null = null
+  /** Bounded client for `files.info` only (R2-L1); set and cleared with `client`. */
+  private fileInfoClient: WebClient | null = null
   private botToken: string | null = null
   private lastTimestamps: Map<string, string> = new Map()
   private userCache: Map<string, string> = new Map()
@@ -211,6 +236,7 @@ export class SlackAdapter implements ChannelAdapter {
 
   private resetConnectionState(): void {
     this.client = null
+    this.fileInfoClient = null
     this.botToken = null
     this.botUserId = null
     this.teamId = null
@@ -255,6 +281,7 @@ export class SlackAdapter implements ChannelAdapter {
 
     this.defaultProviderTarget = credentials?.providerTarget ?? null
     this.client = new WebClient(token)
+    this.fileInfoClient = new WebClient(token, SLACK_FILE_INFO_CLIENT_OPTIONS)
     this.botToken = token
 
     try {
@@ -265,6 +292,7 @@ export class SlackAdapter implements ChannelAdapter {
     } catch (error) {
       console.error('[Slack] Failed to connect:', error)
       this.client = null
+      this.fileInfoClient = null
       this.botToken = null
       this.botUserId = null
       this.teamId = null
@@ -834,8 +862,8 @@ export class SlackAdapter implements ChannelAdapter {
       }
     }
 
-    // Snapshot client and token synchronously before any await (R20).
-    const snapshotClient = this.client
+    // Snapshot the files.info client and the token synchronously before any await (R20).
+    const fileInfoClient = this.fileInfoClient
     const snapshotToken = this.botToken
 
     if (!snapshotToken) {
@@ -876,7 +904,7 @@ export class SlackAdapter implements ChannelAdapter {
     let declaredMediaType = descriptor.declaredMediaType
 
     if (ref.fileAccess === 'check_file_info' || (!downloadUrl && ref.fileId)) {
-      if (!snapshotClient?.files?.info) {
+      if (!fileInfoClient?.files?.info) {
         return {
           ok: false,
           code: 'provider_file_unavailable',
@@ -885,7 +913,7 @@ export class SlackAdapter implements ChannelAdapter {
         }
       }
       try {
-        const info = (await snapshotClient.files.info({ file: ref.fileId })) as {
+        const info = (await fileInfoClient.files.info({ file: ref.fileId })) as {
           ok?: boolean
           error?: string
           file?: Record<string, unknown>
@@ -944,6 +972,7 @@ export class SlackAdapter implements ChannelAdapter {
             retryable: false,
           }
         }
+        console.warn(`[Slack] files.info lookup failed (${describeSlackLookupError(err)})`)
         return {
           ok: false,
           code: 'provider_file_unavailable',

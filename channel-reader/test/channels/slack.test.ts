@@ -85,11 +85,11 @@ beforeEach(() => {
 // ── connect() ─────────────────────────────────────────────────────────────────
 
 describe('SlackAdapter — connect()', () => {
-  it('creates a WebClient with the configured token', async () => {
+  it('creates the shared and the file-info WebClient with the configured token', async () => {
     const adapter = new SlackAdapter()
     await adapter.connect({ slackBotToken: TEST_TOKEN })
 
-    expect(slackState.instances).toHaveLength(1)
+    expect(slackState.instances).toHaveLength(2)
   })
 
   it('calls auth.test() to verify connection', async () => {
@@ -128,6 +128,19 @@ describe('SlackAdapter — connect()', () => {
     // After a failed auth.test(), client is nullified → fetchMessages returns []
     const messages = await adapter.fetchMessages('general', new Set(['user1']))
     expect(messages).toEqual([])
+    // The token is cleared too, so a files.info download reports not connected.
+    const download = await adapter.downloadAttachment({
+      providerAttachmentId: 'F_AFTER_AUTH_FAILURE',
+      filename: null,
+      declaredMediaType: null,
+      reportedSizeBytes: null,
+      downloadRef: {
+        provider: 'slack',
+        fileId: 'F_AFTER_AUTH_FAILURE',
+        fileAccess: 'check_file_info',
+      },
+    })
+    expect(download).toMatchObject({ ok: false, code: 'provider_not_connected' })
   })
 })
 

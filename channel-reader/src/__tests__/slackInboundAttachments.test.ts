@@ -242,7 +242,8 @@ describe('Slack inbound attachments (X7)', () => {
   it('S10 · resolves_slack_connect_check_file_info', async () => {
     const adapter = new SlackAdapter(null)
     await adapter.connect({ slackBotToken: SLACK_TOKEN })
-    const client = slackState.instances[0]!
+    // The second client is the bounded files.info client (R2-L1).
+    const client = slackState.instances[1]!
 
     const content = Buffer.from('slack-connect-doc-bytes')
     client.files.info.mockResolvedValueOnce({
@@ -285,7 +286,8 @@ describe('Slack inbound attachments (X7)', () => {
   it('S11 · detects_missing_files_read_scope_and_signin_html', async () => {
     const adapter = new SlackAdapter(null)
     await adapter.connect({ slackBotToken: SLACK_TOKEN })
-    const client = slackState.instances[0]!
+    // The second client is the bounded files.info client (R2-L1).
+    const client = slackState.instances[1]!
 
     // Case 1: files.info returns missing_scope
     client.files.info.mockRejectedValueOnce(
@@ -694,7 +696,8 @@ describe('Slack inbound attachments (X7)', () => {
     expect(rpc.ingestChannelAttachment).toHaveBeenCalledTimes(1)
     expect(sentMsgs).toHaveLength(1)
     expect(sentMsgs[0]!.threadId).toBe('T1')
-    expect(sentMsgs[0]!.replyToMessageId).toBeNull()
+    // R1-M3 (b): with replyInThreads:false the reply goes to the inbound thread.
+    expect(sentMsgs[0]!.replyToMessageId).toBe('T1')
     expect(sentMsgs[0]!.channelAttachmentIds).toEqual(['att-F_THREAD_PDF'])
   })
 
@@ -997,8 +1000,9 @@ describe('Slack message handoff intake', () => {
     // Witness: both files were downloaded and the message was forwarded.
     expect(fetchMock.mock.calls.map(call => String(call[0]))).toEqual(urls)
     expect(rpc.sendMessage).toHaveBeenCalledTimes(1)
-    // The adapter has one Slack client, and it never read the conversation.
-    expect(slackState.instances).toHaveLength(1)
+    // The adapter has its shared Slack client and the files.info client (R2-L1),
+    // and the shared one never read the conversation.
+    expect(slackState.instances).toHaveLength(2)
     const client = slackState.instances[0]!
     expect(client.conversations.history).not.toHaveBeenCalled()
     expect(client.conversations.replies).not.toHaveBeenCalled()
@@ -1304,7 +1308,8 @@ describe('R1-L4 · the missing files:read text addresses the end user', () => {
   it('T-L4-a · both files.info paths give the user-facing text and never ask for a reinstall', async () => {
     const adapter = new SlackAdapter(null)
     await adapter.connect({ slackBotToken: SLACK_TOKEN })
-    const client = slackState.instances[0]!
+    // The second client is the bounded files.info client (R2-L1).
+    const client = slackState.instances[1]!
     const fetchMock = vi.fn()
     vi.stubGlobal('fetch', fetchMock)
 
@@ -1383,5 +1388,137 @@ describe('D17 · the Slack handoff field slackEventKind', () => {
     expect(keyed?.slackEventKind).toBe('block_actions')
     expect(unkeyed?.providerIdentity?.providerEventId).toBe('slack:T123:C123:d17-unkeyed')
     expect(unkeyed?.slackEventKind).toBe('event_callback')
+  })
+})
+
+describe('R2-L1 · Slack files.info runs on a bounded client', () => {
+  it('L1-T1 · connect builds a second client with the bounded options, and files.info runs only on it', async () => {
+    const { WebClient } = await import('@slack/web-api')
+    vi.mocked(WebClient).mockClear()
+    const adapter = new SlackAdapter(null)
+    await adapter.connect({ slackBotToken: SLACK_TOKEN })
+
+    expect(vi.mocked(WebClient).mock.calls).toEqual([
+      [SLACK_TOKEN],
+      [SLACK_TOKEN, { timeout: 15000, retryConfig: { retries: 0 }, rejectRateLimitedCalls: true }],
+    ])
+    expect(slackState.instances).toHaveLength(2)
+    const [shared, fileInfo] = slackState.instances as [
+      (typeof slackState.instances)[number],
+      (typeof slackState.instances)[number],
+    ]
+    fileInfo.files.info.mockResolvedValueOnce({ ok: false, error: 'file_not_found' })
+
+    const result = await adapter.downloadAttachment({
+      providerAttachmentId: 'F_L1',
+      filename: null,
+      declaredMediaType: null,
+      reportedSizeBytes: null,
+      downloadRef: { provider: 'slack', fileId: 'F_L1', fileAccess: 'check_file_info' },
+    })
+
+    expect(fileInfo.files.info).toHaveBeenCalledTimes(1)
+    expect(fileInfo.files.info).toHaveBeenCalledWith({ file: 'F_L1' })
+    expect(result).toMatchObject({ ok: false, code: 'provider_file_unavailable', retryable: false })
+    // Witness: the first instance is the live shared client (connect ran auth.test on it),
+    // and the download never used it.
+    expect(shared.auth.test).toHaveBeenCalledTimes(1)
+    expect(shared.files.info).not.toHaveBeenCalled()
+  })
+})
+
+describe('RD7 · a failed Slack files.info lookup logs its reason', () => {
+  const RD7_FILE_URL = 'https://files.slack.com/files-pri/T123-F_RD7/rd7-report.pdf'
+
+  const rd7Descriptor = (fileId: string): ProviderAttachmentDescriptorV1 => ({
+    providerAttachmentId: fileId,
+    filename: 'rd7-report.pdf',
+    declaredMediaType: 'application/pdf',
+    reportedSizeBytes: 100,
+    downloadRef: {
+      provider: 'slack',
+      fileId,
+      fileAccess: 'check_file_info',
+      urlPrivateDownload: RD7_FILE_URL,
+    },
+  })
+
+  it('RD7-T1 · a non-scope failure keeps its result and warns once with only the error codes', async () => {
+    const adapter = new SlackAdapter(null)
+    await adapter.connect({ slackBotToken: SLACK_TOKEN })
+    // The second client is the bounded files.info client (R2-L1).
+    const client = slackState.instances[1]!
+    const fetchMock = vi.fn()
+    vi.stubGlobal('fetch', fetchMock)
+    // The raw error carries the token, the file URL, the file id and the filename,
+    // so logging the error object or its message would fail the leak checks below.
+    client.files.info.mockRejectedValueOnce(
+      Object.assign(
+        new Error(`An API error occurred: file_not_found (${SLACK_TOKEN} ${RD7_FILE_URL})`),
+        {
+          code: 'slack_webapi_platform_error',
+          data: {
+            ok: false,
+            error: 'file_not_found',
+            token: SLACK_TOKEN,
+            url: RD7_FILE_URL,
+            file: 'F_RD7_GONE',
+            name: 'rd7-report.pdf',
+          },
+        }
+      )
+    )
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+
+    const result = await adapter.downloadAttachment(rd7Descriptor('F_RD7_GONE'))
+
+    expect(client.files.info).toHaveBeenCalledTimes(1)
+    expect(result).toEqual({
+      ok: false,
+      code: 'provider_file_unavailable',
+      message: 'Slack files.info lookup failed for this attachment.',
+      retryable: false,
+    })
+    expect(fetchMock).not.toHaveBeenCalled()
+    expect(warn).toHaveBeenCalledTimes(1)
+    const args = warn.mock.calls[0]!
+    for (const arg of args) expect(typeof arg).toBe('string')
+    const logged = args.join(' ')
+    expect(logged).toContain('[Slack]')
+    expect(logged).toContain('file_not_found')
+    expect(logged).toContain('slack_webapi_platform_error')
+    for (const secret of [SLACK_TOKEN, RD7_FILE_URL, 'F_RD7_GONE', 'rd7-report.pdf']) {
+      expect(logged).not.toContain(secret)
+    }
+  })
+
+  it('RD7-T2 · a missing-scope failure returns the scope result and logs no lookup warning', async () => {
+    const adapter = new SlackAdapter(null)
+    await adapter.connect({ slackBotToken: SLACK_TOKEN })
+    // The second client is the bounded files.info client (R2-L1).
+    const client = slackState.instances[1]!
+    const fetchMock = vi.fn()
+    vi.stubGlobal('fetch', fetchMock)
+    client.files.info.mockRejectedValueOnce(
+      Object.assign(new Error('An API error occurred: missing_scope'), {
+        code: 'slack_webapi_platform_error',
+        data: { ok: false, error: 'missing_scope' },
+      })
+    )
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+
+    const result = await adapter.downloadAttachment(rd7Descriptor('F_RD7_SCOPE'))
+
+    // Liveness: the lookup ran and the catch returned the missing-scope result.
+    expect(client.files.info).toHaveBeenCalledTimes(1)
+    expect(result).toEqual({
+      ok: false,
+      code: 'slack_files_read_scope_missing',
+      message:
+        'Slack app is missing the files:read scope. Ask your Slack workspace admin to add the files:read scope to this Slack app.',
+      retryable: false,
+    })
+    expect(fetchMock).not.toHaveBeenCalled()
+    expect(warn).not.toHaveBeenCalled()
   })
 })
