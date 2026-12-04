@@ -1,9 +1,14 @@
 import { readFileSync } from 'node:fs'
+import type http from 'node:http'
+import type { AddressInfo } from 'node:net'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { handoffSlackMessageToChannelReader } from '../src/channelReaderClient.js'
 import type { ReaderConfig } from '../src/config.js'
 import { resolveTeamsTarget, verifySlackTargetSignature } from '../src/controlApiClient.js'
-import { normalizeSlackEventMessage } from '../src/decisionHandler.js'
+import {
+  startFakeChannelReader,
+  startFakeControlApi,
+  waitForHandoffs,
+} from './helpers/fakeBoundaries.js'
 
 // The 200 bodies control-api's verify-signature route returns, for a request with
 // `botIdentity: 'required'` and for one with `not_required`; its own route tests
@@ -165,63 +170,110 @@ describe('bodies exchanged with the real producers and consumers', () => {
     expect(init.method).toBe('GET')
   })
 
-  it('posts the slack.message hand-off body channel-reader consumes', async () => {
-    // The target and the bot user id come from control-api's verify-signature body,
-    // read by the real client, and are composed the way server.ts builds its Slack target.
-    const fetchMock = vi
-      .fn()
-      .mockResolvedValueOnce({
-        ok: true,
-        status: 200,
-        json: async () => readBody(CONTROL_API_VERIFY_SIGNATURE_BODY),
+  // The hand-off is composed by the real server: control-api's verify-signature body
+  // and the Slack request bytes go in over HTTP, and the body channel-reader receives
+  // comes out. Row 1 is the shared request fixture, whose mention leads the text. Row 2
+  // moves the mention to the end, so a server that only counted or stripped a leading
+  // mention would hand off a different body for it.
+  it.each([
+    ['the shared request fixture (leading mention)', '<@U0FIXTUREA> /approve', false],
+    ['the fixture with the mention after the command', '/approve <@U0FIXTUREA>', true],
+  ] as const)(
+    'the server hands off the slack.message body channel-reader consumes, for %s',
+    async (_name, eventText, rewriteText) => {
+      const fixture = readBody(VERIFY_SIGNATURE_REQUEST_BODY_REQUIRED)
+      const fixturePayload = JSON.parse(
+        Buffer.from(String(fixture.rawBodyBase64), 'base64').toString('utf8')
+      ) as { event: { text: string } }
+      let rawBody = Buffer.from(String(fixture.rawBodyBase64), 'base64')
+      if (rewriteText) {
+        fixturePayload.event.text = eventText
+        rawBody = Buffer.from(JSON.stringify(fixturePayload))
+      }
+      expect(fixturePayload.event.text).toBe(eventText)
+
+      // Each row gets its own server module: both rows carry the same event id, and the
+      // module-level dedupe would otherwise ignore the second delivery.
+      vi.resetModules()
+      const { createServer } = await import('../src/server.js')
+      const controlApi = await startFakeControlApi({
+        slackTargets: [
+          {
+            targetId: 'slack:target-a',
+            hostRef: 'agent-a',
+            namespace: 'channels',
+            name: 'slack-app',
+            botUserId: 'U0FIXTUREA',
+            providerWorkspaceId: 'T0FIXTURE1',
+            replyOnlyWhenMentioned: true,
+            replyInThreads: true,
+          },
+        ],
       })
-      .mockResolvedValueOnce({ ok: true, status: 200, json: async () => ({}) })
-    vi.stubGlobal('fetch', fetchMock)
-    const verified = await verifySlackTargetSignature(cfg(), {
-      ...verifyRequest,
-      botIdentity: 'required',
-    })
-    if (!verified.ok) throw new Error(`verify-signature fixture refused: ${verified.error}`)
+      controlApi.setSlackVerifyResponse('slack:target-a', {
+        status: 200,
+        body: readBody(CONTROL_API_VERIFY_SIGNATURE_BODY),
+      })
+      const channelReader = await startFakeChannelReader()
+      const readerConfig: ReaderConfig = {
+        port: 0,
+        mcpHostBaseUrl: '',
+        mcpHostRef: '',
+        mcpHostTargets: [],
+        enabledMedia: new Set(['slack']),
+        mcpHostTimeoutMs: 5000,
+        mcpHostMessageTimeoutMs: 120_000,
+        rateLimitWindowMs: 60_000,
+        rateLimitMaxRequests: 120,
+        controlApiBaseUrl: controlApi.baseUrl,
+        controlApiToken: 'test-token',
+        controlApiTimeoutMs: 4000,
+        channelReaderUrlTemplate: channelReader.urlTemplate,
+        channelReaderHandoffToken: 'test-token',
+        channelReaderHandoffTimeoutMs: 4000,
+      }
+      const reader: http.Server = createServer(readerConfig)
+      try {
+        await new Promise<void>(resolve => reader.listen(0, '127.0.0.1', resolve))
+        const readerUrl = new URL('http://127.0.0.1')
+        readerUrl.port = String((reader.address() as AddressInfo).port)
+        readerUrl.pathname = `/webhooks/slack/${encodeURIComponent('slack:target-a')}`
 
-    const payload = {
-      type: 'event_callback',
-      team_id: 'T0FIXTURE1',
-      event_id: 'Ev0FIXTURE1',
-      event: {
-        type: 'app_mention',
-        user: 'U0FIXTUREUSER',
-        channel: 'C0FIXTURE1',
-        text: '<@U0FIXTUREA> /approve',
-        ts: '1764500000.000100',
-      },
+        const response = await fetch(readerUrl, {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'x-slack-request-timestamp': String(fixture.timestamp),
+            'x-slack-signature': String(fixture.signature),
+          },
+          body: rawBody,
+        })
+        const responseBody = (await response.json()) as Record<string, unknown>
+        expect(response.status).toBe(200)
+        expect(responseBody).toEqual({ ok: true })
+        expect(responseBody).not.toHaveProperty('ignored')
+
+        const handoffs = await waitForHandoffs(channelReader, 1)
+        expect(handoffs).toHaveLength(1)
+        expect(handoffs[0]!.host).toBe('agent-a')
+        expect(handoffs[0]!.path).toBe('/internal/slack/handoff')
+        expect(handoffs[0]!.body).toEqual(
+          JSON.parse(readFileSync(SLACK_MESSAGE_HANDOFF_BODY, 'utf8'))
+        )
+        expect(controlApi.slackVerifyRequests).toEqual([
+          {
+            targetId: 'slack:target-a',
+            botIdentity: 'required',
+            timestamp: fixture.timestamp,
+            signature: fixture.signature,
+          },
+        ])
+      } finally {
+        reader.closeAllConnections()
+        await new Promise<void>(resolve => reader.close(() => resolve()))
+        await controlApi.close()
+        await channelReader.close()
+      }
     }
-    const command = normalizeSlackEventMessage(payload, {
-      botUserId: verified.botUserId,
-      stripLeadingMention: true,
-    })
-    expect(command).not.toBeNull()
-
-    await expect(
-      handoffSlackMessageToChannelReader(
-        cfg(),
-        {
-          targetId: verifyRequest.targetId,
-          hostRef: verified.hostRef,
-          communicationChannelRef: verified.communicationChannelRef,
-          providerWorkspaceId: verified.providerWorkspaceId,
-          replyInThreads: verified.replyInThreads === true,
-          replyOnlyWhenMentioned: verified.replyOnlyWhenMentioned === true,
-        },
-        command!,
-        true
-      )
-    ).resolves.toEqual({ ok: true })
-
-    expect(fetchMock).toHaveBeenCalledTimes(2)
-    const [url, init] = fetchMock.mock.calls[1]! as [string, RequestInit]
-    expect(url).toBe('http://channel-reader-agent-a:8099/internal/slack/handoff')
-    expect(JSON.parse(String(init.body))).toEqual(
-      JSON.parse(readFileSync(SLACK_MESSAGE_HANDOFF_BODY, 'utf8'))
-    )
-  })
+  )
 })
