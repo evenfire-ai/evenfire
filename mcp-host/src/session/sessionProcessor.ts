@@ -246,10 +246,10 @@ export class SessionProcessor extends EventEmitter {
   /**
    * Hold a session whose task waits on an approval request: no task of that
    * session starts until `until` resolves, which happens when the holder's
-   * executor ends (resume, deny, cancel or abort). The hold is then removed
-   * and the session's queued tasks may start. A suspended dispatch and boot,
-   * for every rehydrated request, are the two callers; nothing else removes
-   * a hold. One holder per key at a time: a task of the key is dispatched only
+   * executor ends (resume, deny, timeout, cancel or abort). The hold is then
+   * removed and the session's queued tasks may start. A suspended dispatch is
+   * the only caller (a request rehydrated at boot holds no key); nothing else
+   * removes a hold. One holder per key at a time: a task of the key is dispatched only
    * when the key is neither active nor held.
    */
   holdSuspendedSession(sessionKey: string, until: Promise<void>): void {

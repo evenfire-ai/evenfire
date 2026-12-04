@@ -1761,9 +1761,6 @@ export class AgentStateMachine extends EventEmitter {
   }
 
   /**
-  }
-
-  /**
    * Handle task failure — the single delivery point for user-visible errors.
    */
   private handleTaskFailure(task: Task, error: TaskError, attachments?: Attachment[]): void {
