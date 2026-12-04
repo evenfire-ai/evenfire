@@ -882,11 +882,9 @@ export class AgentStateMachine extends EventEmitter {
       })
       // X21: the request waits, so its session stays held as it was before
       // the restart, until this executor ends; a new message of the session
-      // queues instead of failing at startTurn.
-      this.sessionProcessor?.holdSuspendedSession(
-        this.suspendedSessionKeyForTask(task),
-        executor.waitForCompletion()
-      )
+      // queues instead of failing at startTurn. The key is the one the row was
+      // stored under, the key the session's tasks are dispatched under.
+      this.sessionProcessor?.holdSuspendedSession(entry.session_key, executor.waitForCompletion())
     }
     if (rehydrated.length > 0)
       logger.info({ count: rehydrated.length }, 'Pending approval executors rehydrated')
@@ -1819,17 +1817,6 @@ export class AgentStateMachine extends EventEmitter {
       }
     }
     return undefined
-  }
-
-  /** The session key boot holds for a rehydrated task, derived from its source message. */
-  private suspendedSessionKeyForTask(task: Task): string {
-    const msg = task.sourceMessage
-    return serializeSessionKey({
-      userId: msg?.sender || 'anonymous',
-      channelType: msg?.channelType || 'internal',
-      channelId: msg?.channelId || 'default',
-      threadId: msg?.threadId,
-    })
   }
 
   /**

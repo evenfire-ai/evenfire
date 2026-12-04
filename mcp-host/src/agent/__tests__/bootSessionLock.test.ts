@@ -322,7 +322,7 @@ describe('S28: boot locks the session of every rehydrated request (X21)', () => 
     await expectCompleted(b, other)
   })
 
-  it('a rehydrated task without a source message locks the anonymous key', async () => {
+  it('a rehydrated task without a source message locks its persisted key', async () => {
     // A row without a source message, written through the real store.
     const a = makeSqliteStore({ dbPath, cacheSize: 4 })
     const managerA = new ConversationManager(a.store)
@@ -357,6 +357,55 @@ describe('S28: boot locks the session of every rehydrated request (X21)', () => 
     await expectQueuedNotStarted(b, queued)
     expect(await b.agent.handleDenial('anonymous', 'req-anonymous')).toEqual({ success: true })
     await vi.waitFor(() => expect(b.started).toContain(queued.id))
+  })
+
+  it('a rehydrated cron task without origin holds its persisted key', async () => {
+    // A cron task without origin runs under its job's key; its row carries no
+    // source message, written through the real store.
+    const a = makeSqliteStore({ dbPath, cacheSize: 4 })
+    const managerA = new ConversationManager(a.store)
+    const jobKey = serializeSessionKey({
+      userId: 'system',
+      channelType: 'cron',
+      channelId: 'job-weekly',
+    })
+    const conv = await managerA.getOrCreate(jobKey, {
+      userId: 'system',
+      channelType: 'cron',
+      channelId: 'job-weekly',
+    })
+    await managerA.startTurn(conv, 'weekly report', 'task-cron')
+    await managerA.suspendForApproval(conv, {
+      request_id: 'req-cron',
+      tool_name: 'http_request',
+      parameters: { url: 'https://example.test/boot-lock' },
+      description: 'HTTP request',
+      tool_call_id: 'tc-cron',
+      context_snapshot: [],
+      authorization_scope: 'turn_tools',
+      task_budget: { elapsedActiveMs: 0, iterationsUsed: 1, durationMs: 30_000, maxIterations: 6 },
+    })
+    await a.shutdown()
+
+    const b = pod()
+    await b.agent.bootstrap()
+    expect(b.agent.getPendingApprovals().map(x => x.requestId)).toEqual(['req-cron'])
+    expect(jobKey).toBe('system:cron:job-weekly:default')
+    const held = (b.processor as unknown as { suspendedSessions: Set<string> }).suspendedSessions
+    expect([...held]).toEqual([jobKey])
+
+    const anonymousKey = serializeSessionKey({
+      userId: 'anonymous',
+      channelType: 'internal',
+      channelId: 'default',
+    })
+    const anonymous = send(b, message('anonymous', 'runs while the card waits'), anonymousKey)
+    await expectCompleted(b, anonymous)
+    const queued = send(b, message('system', 'queued under the job key'), jobKey)
+    await expectQueuedNotStarted(b, queued)
+    expect(await b.agent.handleDenial('system', 'req-cron')).toEqual({ success: true })
+    await expectCompleted(b, queued)
+    expect([...held]).toEqual([])
   })
 })
 
