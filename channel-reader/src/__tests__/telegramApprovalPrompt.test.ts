@@ -604,6 +604,178 @@ describe('S4: the fallback prompt names the commands for its conversation', () =
   })
 })
 
+// ── S5: the shell-card sentence, per conversation kind ───────────────────────
+
+const SHELL_CARD: ShellCardDescriptor = {
+  channelCommandOffered: true,
+  desktopCommandOffered: false,
+}
+const SHELL_SERVER_TEXT = 'The agent wants to run Shell.'
+
+function shellSentenceCount(text: string): number {
+  return text.split('allows this command once.').length - 1
+}
+
+/** The labels of a Telegram keyboard, row by row flattened. */
+function telegramButtonLabels(options: SendMessageOptions | undefined): string[] {
+  return (options?.telegramInlineKeyboard ?? []).flat().map(button => button.text)
+}
+
+describe('S5: the shell-card sentence names the command for its conversation', () => {
+  type Row = {
+    name: string
+    bot: TelegramBot
+    message: () => TelegramUpdateMessage
+    serverText: string
+    /** The one sentence the prompt must hold, or null for none. */
+    sentence: string | null
+  }
+  const rows: Row[] = [
+    {
+      name: 'Telegram group, username known',
+      bot: BOT_A,
+      message: () => update(BASIC_GROUP, 'run the tool', { replyTo: botUser(BOT_A) }),
+      serverText: SHELL_SERVER_TEXT,
+      sentence: '/approve@bot_a allows this command once.',
+    },
+    {
+      name: 'Telegram supergroup, username known',
+      bot: BOT_A,
+      message: () => update(SUPERGROUP, 'run the tool', { replyTo: botUser(BOT_A) }),
+      serverText: SHELL_SERVER_TEXT,
+      sentence: '/approve@bot_a allows this command once.',
+    },
+    {
+      name: 'Telegram supergroup, the server text already holds the sentence',
+      bot: BOT_A,
+      message: () => update(SUPERGROUP, 'run the tool', { replyTo: botUser(BOT_A) }),
+      serverText: `${SHELL_SERVER_TEXT} /approve@bot_a allows this command once.`,
+      sentence: '/approve@bot_a allows this command once.',
+    },
+    {
+      name: 'Telegram group, username unknown',
+      bot: BOT_NO_USERNAME,
+      message: () => update(BASIC_GROUP, 'run the tool', { replyTo: botUser(BOT_NO_USERNAME) }),
+      serverText: SHELL_SERVER_TEXT,
+      sentence: null,
+    },
+    {
+      name: 'Telegram private chat',
+      bot: BOT_A,
+      message: () => update(PRIVATE_CHAT, 'run the tool'),
+      serverText: SHELL_SERVER_TEXT,
+      sentence: '/approve allows this command once.',
+    },
+    {
+      name: 'Telegram private chat, the server text already holds the sentence',
+      bot: BOT_A,
+      message: () => update(PRIVATE_CHAT, 'run the tool'),
+      serverText: `${SHELL_SERVER_TEXT} /approve allows this command once.`,
+      sentence: '/approve allows this command once.',
+    },
+  ]
+
+  function expectSentence(prompt: Prompt, row: Pick<Row, 'sentence'>) {
+    if (row.sentence === null) {
+      expect(shellSentenceCount(prompt.content)).toBe(0)
+      // Witness: the prompt was delivered with the shell-card keyboard.
+      expect(telegramButtonLabels(prompt.options)).toContain('Allow once')
+      return
+    }
+    expect(shellSentenceCount(prompt.content)).toBe(1)
+    expect(prompt.content.split(row.sentence)).toHaveLength(2)
+  }
+
+  for (const row of rows) {
+    it(`${row.name}: the synchronous prompt`, async () => {
+      const h = harness()
+      const prompt = await trigger(
+        h,
+        row.bot,
+        row.message(),
+        'req-shell',
+        row.serverText,
+        SHELL_CARD
+      )
+      expectSentence(prompt, row)
+    })
+
+    it(`${row.name}: the prompt of the progress stream`, async () => {
+      const h = harness()
+      const msg = buildThrough(row.bot, row.message())
+      if (!msg) throw new Error('the trigger was dropped by the producer')
+      const prompt = await triggerThroughStream(
+        h,
+        'telegram',
+        () => h.reader.handleMessages([msg]),
+        {
+          requestId: 'req-shell',
+          userId: 'user-fixture',
+          serverText: row.serverText,
+          shellCard: SHELL_CARD,
+        }
+      )
+      expectSentence(prompt, row)
+    })
+  }
+
+  it('Telegram group, username unknown: the fallback prompt of a shell card gets no sentence', async () => {
+    const h = harness()
+    const msg = buildThrough(
+      BOT_NO_USERNAME,
+      update(SUPERGROUP, 'run the tool', { replyTo: botUser(BOT_NO_USERNAME) })
+    )
+    if (!msg) throw new Error('the trigger was dropped by the producer')
+    const prompt = await triggerThroughStream(h, 'telegram', () => h.reader.handleMessages([msg]), {
+      requestId: 'req-shell',
+      userId: 'user-fixture',
+      serverText: null,
+      shellCard: SHELL_CARD,
+    })
+    expectSentence(prompt, { sentence: null })
+  })
+
+  const otherChannels: Array<{
+    name: string
+    channelType: 'slack' | 'teams'
+    deliver: (h: Harness) => Promise<unknown>
+  }> = [
+    {
+      name: 'Slack',
+      channelType: 'slack',
+      deliver: h => h.reader.handleSlackHandoff(slackHandoff('prime', 'run the tool')),
+    },
+    {
+      name: 'Teams',
+      channelType: 'teams',
+      deliver: h => h.reader.handleTeamsHandoff(teamsHandoff('prime', 'run the tool')),
+    },
+  ]
+  for (const channel of otherChannels) {
+    for (const serverText of [
+      SHELL_SERVER_TEXT,
+      `${SHELL_SERVER_TEXT} /approve allows this command once.`,
+    ]) {
+      it(`${channel.name}: "${serverText}"`, async () => {
+        const h = harness()
+        const prompt = await triggerThroughStream(
+          h,
+          channel.channelType,
+          () => channel.deliver(h),
+          {
+            requestId: 'req-shell',
+            userId: 'user-fixture',
+            serverText,
+            shellCard: SHELL_CARD,
+          }
+        )
+        expect(shellSentenceCount(prompt.content)).toBe(1)
+        expect(prompt.content.endsWith(' /approve allows this command once.')).toBe(true)
+      })
+    }
+  }
+})
+
 // ── S7: every command a group prompt teaches decides when typed back ─────────
 
 /**
@@ -651,6 +823,32 @@ const PROMPT_SOURCES: PromptSource[] = [
           requestId,
           userId: 'telegram-user-fixture',
           serverText: null,
+        })
+      ).content,
+  },
+  {
+    name: 'shell card on the server text',
+    prompt: async (h, triggerMessage, requestId) =>
+      (
+        await trigger(
+          h,
+          BOT_A,
+          triggerMessage,
+          requestId,
+          SERVER_TEXTS[2].text(BOT_A.username),
+          SHELL_CARD
+        )
+      ).content,
+  },
+  {
+    name: 'shell card on the fallback prompt',
+    prompt: async (h, triggerMessage, requestId) =>
+      (
+        await triggerThroughStream(h, 'telegram', () => type(h, [BOT_A], triggerMessage), {
+          requestId,
+          userId: 'telegram-user-fixture',
+          serverText: null,
+          shellCard: SHELL_CARD,
         })
       ).content,
   },

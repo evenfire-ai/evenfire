@@ -272,10 +272,28 @@ function promptCommandAddressing(msg: Message): PromptCommandAddressing {
     : { kind: 'telegram-group-without-username' }
 }
 
-function withShellCardNotice(notification: string, shellCard?: ShellCardDescriptor): string {
-  if (!shellCard || notification.includes(SHELL_CARD_ONCE_NOTICE)) return notification
+/**
+ * The prompt text of a shell card: the notification with the sentence that
+ * teaches the one-time command appended once. In a Telegram group the sentence
+ * names the receiving bot (`/approve@<u> allows this command once.`); when the
+ * bot's username is not known nothing is appended and the buttons remain.
+ * `msg` is the message the prompt answers.
+ */
+function withShellCardNotice(
+  notification: string,
+  shellCard: ShellCardDescriptor | undefined,
+  msg: Message
+): string {
+  if (!shellCard) return notification
+  const addressing = promptCommandAddressing(msg)
+  if (addressing.kind === 'telegram-group-without-username') return notification
+  const sentence =
+    addressing.kind === 'telegram-group'
+      ? `${addressing.commands.approve} allows this command once.`
+      : SHELL_CARD_ONCE_NOTICE
+  if (notification.includes(sentence)) return notification
   const trimmed = notification.trimEnd()
-  return trimmed ? `${trimmed} ${SHELL_CARD_ONCE_NOTICE}` : SHELL_CARD_ONCE_NOTICE
+  return trimmed ? `${trimmed} ${sentence}` : sentence
 }
 
 /** Absent on the wire means the card may store a grant. Only explicit false hides it. */
@@ -444,8 +462,9 @@ function toolApprovalMessageOptions(
   return undefined
 }
 
+/** The prompt for a synchronous waiting approval; `msg` is the message it answers. */
 function renderedApprovalPrompt(
-  channelType: Message['channelType'],
+  msg: Message,
   approval: {
     notification: string
     alwaysApproveAllowed?: false
@@ -454,11 +473,11 @@ function renderedApprovalPrompt(
   actionToken: string
 ): { notification: string; options?: SendMessageOptions } {
   const shellCard = readShellCard(approval.shellCard)
-  const notification = withShellCardNotice(approval.notification, shellCard)
+  const notification = withShellCardNotice(approval.notification, shellCard, msg)
   return {
     notification,
     options: toolApprovalMessageOptions(
-      channelType,
+      msg.channelType,
       notification,
       actionToken,
       lastingGrantAllowed(approval),
@@ -1821,7 +1840,7 @@ export class ChannelReader {
               actionToken,
               ...lastingGrantState(response.approval),
             })
-            const prompt = renderedApprovalPrompt(msg.channelType, response.approval, actionToken)
+            const prompt = renderedApprovalPrompt(msg, response.approval, actionToken)
             await this.sendReply(msg, prompt.notification, undefined, prompt.options)
           } else if (response.success && response.response) {
             console.log('[Main] mcp-host response:')
@@ -1859,7 +1878,7 @@ export class ChannelReader {
             actionToken,
             ...lastingGrantState(response.approval),
           })
-          const prompt = renderedApprovalPrompt(msg.channelType, response.approval, actionToken)
+          const prompt = renderedApprovalPrompt(msg, response.approval, actionToken)
           await this.sendReply(msg, prompt.notification, undefined, prompt.options)
         } else if (response.success && response.response) {
           console.log('[Main] mcp-host response:')
@@ -2152,7 +2171,7 @@ export class ChannelReader {
           actionToken,
           ...lastingGrantState(response.approval),
         })
-        const prompt = renderedApprovalPrompt(msg.channelType, response.approval, actionToken)
+        const prompt = renderedApprovalPrompt(msg, response.approval, actionToken)
         await this.sendReply(msg, prompt.notification, undefined, prompt.options)
       } else if (response.success && response.response) {
         await this.sendReply(msg, response.response, response.attachments)
@@ -2260,7 +2279,7 @@ export class ChannelReader {
             return editStatus(content)
           },
         })
-        const notification = withShellCardNotice(params.notification, params.shellCard)
+        const notification = withShellCardNotice(params.notification, params.shellCard, msg)
         await editStatus(
           notification,
           false,
