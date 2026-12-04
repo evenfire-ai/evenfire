@@ -86,6 +86,7 @@ interface Stats {
   timeouts: number
   timeoutsWithQueued: number
   denies: number
+  /** Approvals whose handler answered success: the request was consumed and the run resumed. */
   approvesResumed: number
   secondCards: number
   cronCardsWithOrigin: number
@@ -421,9 +422,16 @@ class DecideCommand extends Command {
     const msg = executor.sourceTask.sourceMessage
     const sender = msg?.sender ?? 'system'
     if (this.decision === 'approve') {
-      r.stats.approvesResumed += 1
       r.lastApproved = executor.sourceTask.id
-      track(r, r.p.agent.handleApproval(sender, requestId, false, msg?.channelType, msg?.channelId))
+      track(
+        r,
+        r.p.agent
+          .handleApproval(sender, requestId, false, msg?.channelType, msg?.channelId)
+          .then(result => {
+            // The approval was consumed and the run resumed.
+            if (result.success) r.stats.approvesResumed += 1
+          })
+      )
     } else if (this.decision === 'deny') {
       r.stats.denies += 1
       track(r, r.p.agent.handleDenial(sender, requestId, msg?.channelType, msg?.channelId))
