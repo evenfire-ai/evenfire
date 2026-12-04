@@ -2474,10 +2474,14 @@ export class ChannelReader {
               }
             } catch (err) {
               logCaughtError('error', 'terminal_result_fetch_failed', err, { taskId })
-              startResultPollingFallback()
-              await editStatus(
-                formatFinalMessage(streamSteps(), 'Final response is still syncing.')
-              )
+              // A throw after the answer was posted (the attachment send)
+              // leaves the answer on screen: no restart, no status edit.
+              if (!finalDelivered) {
+                startResultPollingFallback()
+                await editStatus(
+                  formatFinalMessage(streamSteps(), 'Final response is still syncing.')
+                )
+              }
             }
           }
           // Belt-and-braces close: the SSE IIFE closes itself on terminal
@@ -2511,6 +2515,13 @@ export class ChannelReader {
               }
             } catch (err) {
               logCaughtError('error', 'task_reconcile_failed', err, { taskId })
+            }
+            // A throw after the answer was posted (the attachment send)
+            // leaves the answer on screen: close as the delivered path does.
+            if (finalDelivered) {
+              closeStream()
+              resolveOnce()
+              return
             }
             // Path A: still queued/processing \u2192 keep polling for the result,
             // don't mislabel it as a connection loss.
