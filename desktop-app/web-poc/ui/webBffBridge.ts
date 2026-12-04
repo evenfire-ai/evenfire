@@ -1,3 +1,5 @@
+import { normalizeGfsResourceUri } from '@clerum/desktop-app-links'
+
 /**
  * Thin Web BFF Adapter for `desktop-app/ui/src` (Option A + D1 POC).
  *
@@ -67,11 +69,106 @@ function bffSse<T>(path: string, onEvent: (event: T) => void): Promise<AsyncUnsu
   return Promise.resolve(stop)
 }
 
+async function downloadGfs(uri: string, maxBytes?: number, preview = false) {
+  const response = await fetch(`/bff/gfs/${preview ? 'preview' : 'download'}`, {
+    method: 'POST',
+    credentials: 'include',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ uri, maxBytes }),
+  })
+  if (!response.ok) {
+    const error = await response.json().catch(() => ({}))
+    throw new Error(error.error || `File download failed (${response.status})`)
+  }
+  const resource = JSON.parse(decodeURIComponent(response.headers.get('x-gfs-resource') || ''))
+  return { resource, bytes: await response.arrayBuffer() }
+}
+
+// Browser-owned files use opaque handles, never local filesystem paths.
+const selectedFiles = new Map<string, File>()
+const selectedFileHandles = new WeakMap<File, string>()
+function retainBrowserFile(file: File): string {
+  let handle = selectedFileHandles.get(file)
+  if (!handle) {
+    handle = `browser-file:${crypto.randomUUID()}`
+    selectedFileHandles.set(file, handle)
+  }
+  selectedFiles.set(handle, file)
+  return handle
+}
+async function startBrowserUpload(
+  operation: 'create' | 'replace',
+  target: string,
+  name: string | undefined,
+  fileHandle: string,
+  drive = 'main',
+  ifMatch?: number,
+  resumeUploadId?: string
+) {
+  if (resumeUploadId) {
+    const snapshot = await bffPost<{ session: unknown }>('/gfs/upload-resume', {
+      uploadId: resumeUploadId,
+    })
+    return snapshot.session
+  }
+  const file = selectedFiles.get(fileHandle)
+  if (!file) throw new Error('Please select the file again to upload it.')
+  const params = new URLSearchParams({
+    operation,
+    target,
+    name: name || file.name,
+    drive,
+    size: String(file.size),
+  })
+  if (ifMatch !== undefined) params.set('ifMatch', String(ifMatch))
+  const response = await fetch(`/bff/gfs/upload-source?${params}`, {
+    method: 'POST',
+    credentials: 'include',
+    headers: { 'content-type': 'application/octet-stream' },
+    body: file,
+  })
+  const result = await response.json()
+  if (!response.ok) throw new Error(result.error || 'Could not upload the selected file.')
+  selectedFiles.delete(fileHandle)
+  return result
+}
+async function finishBrowserUpload(
+  operation: 'create' | 'replace',
+  target: string,
+  name: string | undefined,
+  fileHandle: string,
+  drive?: string,
+  ifMatch?: number
+) {
+  const session = await startBrowserUpload(operation, target, name, fileHandle, drive, ifMatch)
+  for (;;) {
+    const snapshot = await bffPost<{
+      state: string
+      session: {
+        uploadId: string
+        state: string
+        resultResourceId?: string
+        resultVersion?: number
+      }
+      error?: string
+    }>('/gfs/upload-snapshot', { uploadId: session.uploadId })
+    if (!snapshot) throw new Error('Upload session ended. Please retry.')
+    if (snapshot.state === 'completed') return snapshot.session
+    if (['failed', 'aborted', 'suspended_auth'].includes(snapshot.state))
+      throw new Error(snapshot.error || `Upload ${snapshot.state}.`)
+    await new Promise(resolve => setTimeout(resolve, 300))
+  }
+}
+
 const noopUnsub = (): Unsub => () => {}
 
 export function installWebBffBridge(): void {
   const sessionClearedListeners = new Set<() => void>()
   let userNavGen = 1
+  const incomingUri = normalizeGfsResourceUri(new URL(location.href).searchParams.get('gfs') || '')
+  let pendingFileLinks = incomingUri
+    ? [{ id: 1, uri: incomingUri, userNavigationGenerationAtActivation: userNavGen }]
+    : []
 
   const clerum = {
     // ---------------- SHORTCUTS ----------------
@@ -373,34 +470,46 @@ export function installWebBffBridge(): void {
         userNavGen += 1
         return userNavGen
       },
-      listPendingDeepLinks: () => Promise.resolve([]),
-      clearPendingDeepLinks: () => Promise.resolve(undefined),
-      acknowledgeDeepLink: () => Promise.resolve(undefined),
+      listPendingDeepLinks: () => Promise.resolve({ links: [...pendingFileLinks] }),
+      clearPendingDeepLinks: () => {
+        const count = pendingFileLinks.length
+        pendingFileLinks = []
+        return Promise.resolve(count)
+      },
+      acknowledgeDeepLink: (id: number) => {
+        pendingFileLinks = pendingFileLinks.filter(link => link.id !== id)
+        return Promise.resolve(true)
+      },
       onDeepLink: noopUnsub,
       copyDeepLink: async (uri: string) => {
-        await navigator.clipboard?.writeText(uri).catch(() => {})
-        return { copied: true }
+        const canonical = normalizeGfsResourceUri(uri)
+        if (!canonical) throw new Error('Invalid file link.')
+        const url = new URL('/app', location.origin)
+        url.searchParams.set('gfs', canonical)
+        await navigator.clipboard.writeText(url.href)
+        return { url: url.href }
       },
-      listAccessible: (opts?: { drive?: string; cursor?: string }) =>
-        bffPost('/gfs/list-accessible', opts || {}).catch(() => ({ items: [], nextCursor: null })),
-      listChildren: (resourceId: string, opts?: { drive?: string; cursor?: string }) =>
-        bffPost('/gfs/list-children', { resourceId, ...(opts || {}) }).catch(() => ({
-          items: [],
-          nextCursor: null,
-        })),
+      listAccessible: (drive?: string, cursor?: string) =>
+        bffPost('/gfs/list-accessible', { drive, cursor }),
+      listChildren: (resourceId: string, drive?: string, cursor?: string) =>
+        bffPost('/gfs/list-children', { resourceId, drive, cursor }),
       resolve: (uri: string) => bffPost('/gfs/resolve', { uri }),
-      resolveForNavigation: (uri: string) => bffPost('/gfs/resolve', { uri }),
-      affordances: () =>
-        Promise.resolve({
-          canCreateChild: false,
-          canRename: false,
-          canMove: false,
-          canDelete: false,
-          canManageAccess: false,
-          canReplace: false,
-        }),
-      download: () => Promise.reject(new Error('EvenDrive file download coming in Phase 2.')),
-      downloadPreview: () => Promise.reject(new Error('EvenDrive preview coming in Phase 2.')),
+      resolveForNavigation: async (uri: string) => {
+        const generation = userNavGen
+        try {
+          const resource = await bffPost('/gfs/resolve', { uri })
+          return generation === userNavGen
+            ? { status: 'resolved', resource }
+            : { status: 'superseded' }
+        } catch {
+          return { status: 'unavailable' }
+        }
+      },
+      affordances: (resourceId: string, drive?: string) =>
+        bffPost('/gfs/affordances', { resourceId, drive }),
+      download: (uri: string, options?: { maxBytes?: number }) =>
+        downloadGfs(uri, options?.maxBytes),
+      downloadPreview: (uri: string, maxBytes: number) => downloadGfs(uri, maxBytes, true),
       zipStream: {
         start: () => Promise.reject(new Error('Folder zip coming in Phase 2.')),
         append: () => Promise.resolve(undefined),
@@ -410,35 +519,85 @@ export function installWebBffBridge(): void {
       },
       createFolder: () => Promise.reject(new Error('EvenDrive writes coming in Phase 2.')),
       createFile: () => Promise.reject(new Error('EvenDrive writes coming in Phase 2.')),
-      createFileFromPath: () => Promise.reject(new Error('EvenDrive writes coming in Phase 2.')),
-      startFileUpload: () => Promise.reject(new Error('EvenDrive uploads coming in Phase 2.')),
-      startFileReplace: () => Promise.reject(new Error('EvenDrive uploads coming in Phase 2.')),
-      getUploadSnapshot: () => Promise.resolve(null),
-      listUploadSessions: () => Promise.resolve([]),
-      pauseUpload: () => Promise.resolve(null),
-      resumeUpload: () => Promise.resolve(null),
-      cancelUpload: () => Promise.resolve(null),
+      createFileFromPath: (parent: string, name: string, handle: string, drive?: string) =>
+        finishBrowserUpload('create', parent, name, handle, drive),
+      startFileUpload: (
+        parent: string,
+        name: string,
+        handle: string,
+        drive?: string,
+        resumeUploadId?: string
+      ) => startBrowserUpload('create', parent, name, handle, drive, undefined, resumeUploadId),
+      startFileReplace: (
+        target: string,
+        handle: string,
+        drive?: string,
+        ifMatch?: number,
+        resumeUploadId?: string
+      ) => startBrowserUpload('replace', target, undefined, handle, drive, ifMatch, resumeUploadId),
+      getUploadSnapshot: (uploadId: string) => bffPost('/gfs/upload-snapshot', { uploadId }),
+      listUploadSessions: () => bffPost('/gfs/upload-list'),
+      pauseUpload: (uploadId: string) => bffPost('/gfs/upload-pause', { uploadId }),
+      resumeUpload: (uploadId: string) => bffPost('/gfs/upload-resume', { uploadId }),
+      cancelUpload: (uploadId: string) => bffPost('/gfs/upload-cancel', { uploadId }),
       replaceFile: () => Promise.reject(new Error('EvenDrive writes coming in Phase 2.')),
-      replaceFileFromPath: () => Promise.reject(new Error('EvenDrive writes coming in Phase 2.')),
-      getPathForFile: () => '',
+      replaceFileFromPath: (target: string, handle: string, drive?: string, ifMatch?: number) =>
+        finishBrowserUpload('replace', target, undefined, handle, drive, ifMatch),
+      getPathForFile: retainBrowserFile,
       renameResource: () => Promise.reject(new Error('EvenDrive writes coming in Phase 2.')),
       moveResource: () => Promise.reject(new Error('EvenDrive writes coming in Phase 2.')),
-      deleteResource: () => Promise.reject(new Error('EvenDrive writes coming in Phase 2.')),
-      grant: () => Promise.reject(new Error('EvenDrive grants coming in Phase 2.')),
-      listGrants: () => Promise.resolve({ items: [] }),
-      revokeGrant: () => Promise.reject(new Error('EvenDrive grants coming in Phase 2.')),
-      listShares: () => Promise.resolve({ items: [] }),
-      revokeShare: () => Promise.reject(new Error('EvenDrive shares coming in Phase 2.')),
-      createShare: () => Promise.reject(new Error('EvenDrive shares coming in Phase 2.')),
+      deleteResource: (resourceId: string, drive?: string, ifMatch?: number) =>
+        bffPost('/gfs/delete', { resourceId, drive, ifMatch }),
+      grant: (
+        resourceId: string,
+        subjectKeys: string[],
+        bits: string[],
+        drive?: string,
+        inherit?: boolean
+      ) => bffPost('/gfs/grant', { resourceId, subjectKeys, bits, drive, inherit }),
+      listGrants: (resourceId: string, drive?: string) =>
+        bffPost('/gfs/list-grants', { resourceId, drive }),
+      revokeGrant: (id: string) => bffPost('/gfs/revoke-grant', { id }),
+      listShares: (resourceId: string, drive?: string) =>
+        bffPost('/gfs/list-shares', { resourceId, drive }),
+      revokeShare: (id: string) => bffPost('/gfs/revoke-share', { id }),
+      createShare: (resourceId: string, subjectKeys: string[], drive?: string) =>
+        bffPost('/gfs/create-share', { resourceId, subjectKeys, drive }),
     },
 
     gfsWatch: {
-      open: () =>
-        Promise.resolve({
+      open: async (onEvent: (event: unknown) => void, initial: unknown) => {
+        const id = crypto.randomUUID()
+        let stopped = false
+        let current = initial
+        let readyResolve: () => void = () => {}
+        const ready = new Promise<void>(resolve => {
+          readyResolve = resolve
+        })
+        const stop = await bffSse<{ type: string }>(`/gfs/watch?id=${id}`, event => {
+          if (event.type === 'web.ready') {
+            readyResolve()
+            if (!stopped)
+              void bffPost('/gfs/watch-subscriptions', { id, request: current }).catch(() =>
+                onEvent({ type: 'accessChanged' })
+              )
+          } else onEvent(event)
+        })
+        return {
           sessionExpired: false,
-          setSubscriptions: () => Promise.resolve(undefined),
-          close: () => Promise.resolve(undefined),
-        }),
+          setSubscriptions: async (request: unknown) => {
+            current = request
+            await ready
+            if (stopped) return { sessionExpired: false }
+            return bffPost('/gfs/watch-subscriptions', { id, request })
+          },
+          close: async () => {
+            stopped = true
+            readyResolve()
+            await stop()
+          },
+        }
+      },
     },
 
     // ---------------- DESKTOP-ONLY STUBS (APPS HIDDEN ON WEB) ----------------
@@ -563,7 +722,7 @@ export function installWebBffBridge(): void {
       },
       openAdminConsole: async (): Promise<string> => {
         const res = await bffGet<{ url: string }>('/web-poc/admin-console-url')
-        window.open(res.url, '_blank', 'noopener,noreferrer')
+        window.location.assign(res.url)
         return res.url
       },
     }),

@@ -11215,6 +11215,17 @@ td.cu-registry-description {
   width: 100%;
 }
 
+.cu-sidebar__item--open-app {
+  background: rgba(var(--cu-accent-rgb), 0.1);
+  border-color: rgba(var(--cu-accent-rgb), 0.16);
+  color: var(--cu-text);
+}
+
+.cu-sidebar__item--open-app:hover {
+  background: var(--cu-accent-muted);
+  border-color: rgba(var(--cu-accent-rgb), 0.3);
+}
+
 .cu-sidebar__group {
   display: grid;
   gap: var(--cu-space-1);

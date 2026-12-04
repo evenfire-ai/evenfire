@@ -37,6 +37,9 @@ import type {
   TeamMember,
   TeamSummary,
 } from '../../src/types.js'
+import { proxyAdminRequest, proxyConsoleRequest } from './consoleProxy.js'
+import { closeGfsWatches, handleGfsRoute } from './gfsRoutes.js'
+import { stopGfsUploads } from './gfsUploads.js'
 import {
   config,
   configureEnvironment,
@@ -142,6 +145,8 @@ function getChatStore(session: BffSession): ChatStore {
 }
 
 function clearSessionAuth(session: BffSession): void {
+  void stopGfsUploads(session.sid)
+  closeGfsWatches(session.sid)
   session.sessionToken = null
   session.me = null
   session.cachedCatalog = null
@@ -439,7 +444,7 @@ async function handleBff(req: IncomingMessage, res: ServerResponse, url: URL): P
 
   // ---------------- RUNTIME CONFIG & AUTH ----------------
   if (method === 'GET' && route === '/web-poc/admin-console-url') {
-    return sendJson(res, 200, { url: getAdminConsoleUrl() })
+    return sendJson(res, 200, { url: '/console', environmentUrl: getAdminConsoleUrl() })
   }
 
   if (method === 'GET' && route === '/auth/runtime-config') {
@@ -593,6 +598,8 @@ async function handleBff(req: IncomingMessage, res: ServerResponse, url: URL): P
     const token = requireToken(session)
     const { teamId } = await readJsonBody<{ teamId: string }>(req)
     const switched = await authClient.switchTeam(token, teamId)
+    void stopGfsUploads(session.sid)
+    closeGfsWatches(session.sid)
     session.sessionToken = switched.token
     session.me = await authClient.getMe(switched.token)
     session.rpcTokens.clear()
@@ -617,17 +624,8 @@ async function handleBff(req: IncomingMessage, res: ServerResponse, url: URL): P
   }
 
   if (method === 'GET' && route === '/agents/mine') {
-    const catalog = session.cachedCatalog || (await buildAccessCatalog(session))
-    const agents: AgentWithMcpServers[] = catalog.agentNames.map(name => ({
-      name,
-      displayName: catalog.agentDisplayByName?.[name] || name,
-      contextRef: catalog.agentContextByName?.[name] ?? null,
-      provider: catalog.agentProviderByName?.[name] ?? null,
-      mcpServers: (catalog.mcpServersByAgent?.[name] || []).map(serverName => ({
-        name: serverName,
-      })),
-    }))
-    return sendJson(res, 200, agents)
+    const result = await authClient.getMyAgents(requireToken(session))
+    return sendJson(res, 200, result.agents || [])
   }
 
   // ---------------- RPC PROXY (CANONICAL RpcProxyClient + RpcTokenManager) ----------------
@@ -1253,6 +1251,31 @@ async function handleBff(req: IncomingMessage, res: ServerResponse, url: URL): P
     }
   }
 
+  // These file operations reuse the canonical desktop GFS protocol client.
+  if (
+    url.pathname.startsWith('/bff/gfs/') &&
+    !['/gfs/list-accessible', '/gfs/list-children', '/gfs/resolve'].includes(route)
+  ) {
+    const tokenAtStart = requireToken(session)
+    const baseAtStart = config.externalRestApiBaseUrl
+    return handleGfsRoute(req, res, url, {
+      sid: session.sid,
+      token: requireToken(session),
+      client: gfsClient,
+      baseUrl: () => config.externalRestApiBaseUrl,
+      assertCurrent: () => {
+        if (
+          !session.sessionToken ||
+          session.sessionToken !== tokenAtStart ||
+          config.externalRestApiBaseUrl !== baseAtStart
+        )
+          throw new Error('Upload canceled because the workspace changed.')
+      },
+      readBody: () => readJsonBody(req),
+      json: value => sendJson(res, 200, value),
+    })
+  }
+
   // ---------------- BASIC READ-ONLY EVENDRIVE (GFS) ----------------
   if (method === 'POST' && route === '/gfs/list-accessible') {
     const token = requireToken(session)
@@ -1311,11 +1334,57 @@ async function handleBff(req: IncomingMessage, res: ServerResponse, url: URL): P
 
 const server = http.createServer((req, res) => {
   const url = new URL(req.url || '/', `http://${req.headers.host || `${HOST}:${PORT}`}`)
+  if (url.pathname.startsWith('/admin-upstream/')) {
+    proxyAdminRequest(req, res, url, getAdminConsoleUrl())
+    return
+  }
+  if (
+    url.pathname === '/control-api' ||
+    url.pathname.startsWith('/control-api/') ||
+    url.pathname === '/brand' ||
+    url.pathname.startsWith('/brand/')
+  ) {
+    req.url = '/console' + req.url
+    proxyConsoleRequest(req, res)
+    return
+  }
+  if (url.pathname === '/console' || url.pathname.startsWith('/console/')) {
+    proxyConsoleRequest(req, res)
+    return
+  }
   if (url.pathname.startsWith('/bff/')) {
     void handleBff(req, res, url).catch(err => sendError(res, err))
     return
   }
   serveStatic(req, res, url.pathname)
+})
+
+// Forward Next dev's HMR WebSocket without exposing the internal console port.
+server.on('upgrade', (req, socket, head) => {
+  if (!(req.url || '').startsWith('/console/')) {
+    socket.destroy()
+    return
+  }
+  const target = new URL(process.env.WEB_POC_CONSOLE_LOCAL_URL || 'http://127.0.0.1:18889')
+  const upstream = http.request(new URL(req.url || '/', target), {
+    headers: { ...req.headers, host: target.host },
+  })
+  upstream.on('upgrade', (response, upstreamSocket, upstreamHead) => {
+    socket.write(`HTTP/1.1 ${response.statusCode} Switching Protocols\r\n`)
+    for (const [name, value] of Object.entries(response.headers)) {
+      if (value) socket.write(`${name}: ${Array.isArray(value) ? value.join(', ') : value}\r\n`)
+    }
+    socket.write('\r\n')
+    if (head.length) upstreamSocket.write(head)
+    if (upstreamHead.length) socket.write(upstreamHead)
+    socket.pipe(upstreamSocket).pipe(socket)
+    socket.on('error', () => upstreamSocket.destroy())
+    upstreamSocket.on('error', () => socket.destroy())
+    socket.on('close', () => upstreamSocket.destroy())
+  })
+  upstream.on('error', () => socket.destroy())
+  upstream.on('response', () => socket.destroy())
+  upstream.end()
 })
 
 async function boot(): Promise<void> {
@@ -1330,4 +1399,7 @@ async function boot(): Promise<void> {
   })
 }
 
+process.once('SIGTERM', () => {
+  void stopGfsUploads().finally(() => process.exit(0))
+})
 void boot()

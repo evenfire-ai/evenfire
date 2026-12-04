@@ -813,7 +813,7 @@ export function SidebarNav({
                           </svg>
                         }
                       >
-                        Admin Console ↗
+                        Admin Console
                       </MenuItem>
                     )
                   })()}

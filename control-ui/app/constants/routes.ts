@@ -188,3 +188,6 @@ export const CONTROL_ROUTES = {
     complete: (query?: ControlRouteQuery) => withQuery('/admin-password-resets/complete', query),
   },
 } as const
+
+// Cross-application navigation uses a native anchor to avoid the console basePath.
+export const WEB_APP_ROOT = '/app'

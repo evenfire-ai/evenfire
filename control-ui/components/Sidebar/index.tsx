@@ -4,11 +4,12 @@ import { useState } from 'react'
 import Image from 'next/image'
 import Link from 'next/link'
 import { usePathname } from 'next/navigation'
+import { WEB_APP_ROOT } from '@constants/routes'
 import packageJson from '../../package.json'
 import { IconChevronRight } from '../icons'
 import { activeSidebarChildHref } from './activeChild'
 import { SIDEBAR_TABS, SIDEBAR_TAB_ORDER } from './constants'
-import { IconLogout } from './icons'
+import { IconLogout, IconOpenApp } from './icons'
 import type { SidebarItem, SidebarProps, SidebarTab } from './types'
 
 export function Sidebar({ currentTab, isOpen = false, onNavigate, onLogout }: SidebarProps) {
@@ -118,6 +119,18 @@ export function Sidebar({ currentTab, isOpen = false, onNavigate, onLogout }: Si
         })}
       </nav>
       <div className="cu-sidebar__footer">
+        {process.env.NEXT_PUBLIC_EVENFIRE_WEB_POC === '1' && (
+          <a
+            href={WEB_APP_ROOT}
+            className="cu-sidebar__item cu-sidebar__item--utility cu-sidebar__item--open-app"
+            onClick={onNavigate}
+          >
+            <span className="cu-sidebar__icon">
+              <IconOpenApp />
+            </span>
+            <span className="cu-sidebar__label">Open app</span>
+          </a>
+        )}
         <Link
           href={settings.href}
           className="cu-sidebar__item cu-sidebar__item--utility"

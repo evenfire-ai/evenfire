@@ -5,26 +5,144 @@
  * paginated messages, invokeHostMessage, SSE task progress stream, and task result),
  * then verifies the real built `dist-web-poc/server.mjs` against it!
  */
+import { build } from 'esbuild'
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
+import { webcrypto } from 'node:crypto'
 import http from 'node:http'
+import vm from 'node:vm'
 
 const ERA_PORT = 18891
 const RPCP_PORT = 18894
-const BFF_PORT = 18888
+const BFF_PORT = Number(process.env.WEB_POC_SMOKE_PORT || 18888)
 
+let mockUploadSession
+const uploadedParts = []
 const mockEra = http.createServer((req, res) => {
   const url = new URL(req.url, `http://127.0.0.1:${ERA_PORT}`)
   const chunks = []
   req.on('data', c => chunks.push(c))
   req.on('end', () => {
-    const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString()) : {}
+    const raw = Buffer.concat(chunks)
+    const body =
+      chunks.length && req.headers['content-type'] !== 'application/offset+octet-stream'
+        ? JSON.parse(raw.toString())
+        : {}
 
     // Verify BFF strips browser Origin / Sec-Fetch-Site so browserMutationGuard NEVER 403s
     assert.equal(req.headers.origin, undefined, 'BFF must not forward Origin header')
     assert.equal(req.headers['sec-fetch-site'], undefined, 'BFF must not forward Sec-Fetch-Site')
 
     res.setHeader('content-type', 'application/json')
+    if (url.pathname.startsWith('/api/v1/me/gfs/')) {
+      assert.equal(req.headers.authorization, 'Bearer mock-session-bearer-token')
+      if (url.pathname.includes('/denied/') || body.resourceId === 'denied') {
+        res.statusCode = 403
+        return res.end(JSON.stringify({ error: 'Forbidden' }))
+      }
+      if (url.pathname.endsWith('/capabilities'))
+        return res.end(
+          JSON.stringify({
+            upload: {
+              resumableV2: {
+                enabled: true,
+                maxFileBytes: 1024 * 1024,
+                maxConcurrentPartsPerSession: 1,
+              },
+            },
+          })
+        )
+      if (url.pathname.endsWith('/uploads') && req.method === 'POST') {
+        mockUploadSession = {
+          uploadId: '91919191-9191-4191-8191-919191919191',
+          drive: 'main',
+          operation: body.operation,
+          expectedBytes: body.sizeBytes,
+          partBytes: 4,
+          partCount: Math.ceil(body.sizeBytes / 4),
+          state: 'initiated',
+          committedBytes: 0,
+          contiguousBytes: 0,
+          committedPartCount: 0,
+          activePartCount: 0,
+          expiresAt: new Date(Date.now() + 60000).toISOString(),
+        }
+        return res.end(JSON.stringify({ ok: true, data: mockUploadSession }))
+      }
+      if (url.pathname.includes('/parts/') && req.method === 'PUT') {
+        uploadedParts.push({ part: Number(req.headers['upload-part-number']), bytes: raw })
+        assert.equal(Number(req.headers['upload-chunk-length']), raw.length)
+        return res.end(JSON.stringify({ ok: true }))
+      }
+      if (url.pathname.endsWith('/complete')) {
+        mockUploadSession = {
+          ...mockUploadSession,
+          state: 'completed',
+          committedBytes: mockUploadSession.expectedBytes,
+          resultResourceId: '12345678-1234-1234-1234-123456789abc',
+          resultVersion: 2,
+        }
+        return res.end(JSON.stringify({ ok: true, data: mockUploadSession }))
+      }
+      if (url.pathname.includes('/resources/') && req.method === 'DELETE') {
+        assert.equal(body.ifMatch, 7)
+        return res.end(
+          JSON.stringify({
+            ok: true,
+            data: { deleted: true, resourceId: '12345678-1234-1234-1234-123456789abc' },
+          })
+        )
+      }
+      if (url.pathname.endsWith('/affordances')) {
+        if (url.pathname.includes('/read-only/'))
+          return res.end(JSON.stringify({ held: ['read'], isOperator: false }))
+        return res.end(
+          JSON.stringify({ held: ['read', 'write', 'manage_acl', 'share'], isOperator: false })
+        )
+      }
+      if (url.pathname.endsWith('/resolve')) {
+        return res.end(
+          JSON.stringify({
+            ok: true,
+            data: {
+              drive: 'main',
+              resourceId: '12345678-1234-1234-1234-123456789abc',
+              gfsUri: 'gfs://main/12345678123412341234123456789abc',
+              name: 'hello.txt',
+              kind: 'file',
+              version: 1,
+            },
+          })
+        )
+      }
+      if (url.pathname.includes('/proxy/')) {
+        res.setHeader('content-type', 'text/plain')
+        return res.end('hello from EvenDrive')
+      }
+      if (url.pathname.endsWith('/grants') || url.pathname.endsWith('/shares')) {
+        if (req.method === 'GET')
+          return res.end(
+            JSON.stringify({
+              items: [
+                {
+                  id: '12345678-1234-1234-1234-123456789abc',
+                  permissions: ['read'],
+                  subject: { type: 'user', id: 'reader' },
+                },
+              ],
+            })
+          )
+        assert.deepEqual(
+          body.subjects,
+          body.subjects[0].type === 'host'
+            ? [{ type: 'host', id: '1st:mcp-host/evenfire-assistant' }]
+            : [{ type: 'user', id: 'reader' }]
+        )
+        assert.deepEqual(body.permissions, ['read'])
+        return res.end(JSON.stringify({ ok: true }))
+      }
+      if (req.method === 'DELETE') return res.end(JSON.stringify({ ok: true }))
+    }
     if (url.pathname === '/health') return res.end(JSON.stringify({ status: 'ok' }))
     if (url.pathname === '/api/v1/desktop/environment') {
       return res.end(
@@ -65,6 +183,15 @@ const mockEra = http.createServer((req, res) => {
       return res.end(
         JSON.stringify({
           agentNames: ['evenfire-assistant'],
+          agents: [
+            {
+              name: 'evenfire-assistant',
+              displayName: 'Evenfire Assistant',
+              contextRef: null,
+              mcpServers: [],
+              gfsSubject: { type: 'host', id: '1st:mcp-host/evenfire-assistant' },
+            },
+          ],
           items: [
             {
               agentName: 'evenfire-assistant',
@@ -304,6 +431,195 @@ try {
   ).json()
   assert.equal(result.response.content, 'Real web chat reply confirmed, Miguel!')
 
+  // Real canonical GFS client through the same cookie-authenticated BFF.
+  const postFile = (operation, body) =>
+    fetch(`http://127.0.0.1:${BFF_PORT}/bff/gfs/${operation}`, {
+      method: 'POST',
+      headers: { cookie, 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+    })
+  const resourceId = '12345678-1234-1234-1234-123456789abc'
+  const uri = 'gfs://main/12345678123412341234123456789abc'
+  const permissions = await (await postFile('affordances', { resourceId })).json()
+  const readOnly = await (await postFile('affordances', { resourceId: 'read-only' })).json()
+  assert.equal(readOnly.canDelegate, false)
+  assert.deepEqual(readOnly.grantableBits, [])
+  assert.equal((await postFile('affordances', { resourceId: 'denied' })).status, 403)
+  assert.equal(
+    (
+      await postFile('grant', {
+        resourceId: 'denied',
+        subjectKeys: ['user:reader'],
+        bits: ['read'],
+      })
+    ).status,
+    403
+  )
+  assert.equal(permissions.canDelegate, true)
+  assert.equal(permissions.canCreateShare, true)
+  assert.deepEqual(permissions.grantableBits, ['read', 'write', 'manage_acl', 'share'])
+  for (const operation of ['preview', 'download']) {
+    const download = await postFile(operation, { uri, maxBytes: 1024 })
+    assert.equal(download.status, 200)
+    assert.equal(
+      JSON.parse(decodeURIComponent(download.headers.get('x-gfs-resource'))).name,
+      'hello.txt'
+    )
+    assert.equal(await download.text(), 'hello from EvenDrive')
+  }
+  assert.equal((await postFile('preview', { uri, maxBytes: 100 * 1024 * 1024 + 1 })).status, 400)
+  assert.equal((await postFile('preview', { uri, maxBytes: 2 })).status, 413)
+  for (const operation of ['list-grants', 'list-shares']) {
+    const rows = await (await postFile(operation, { resourceId })).json()
+    assert.ok(Array.isArray(rows), 'ACL bridge must return an array, not an items envelope')
+    assert.equal(rows[0].permissions[0], 'read')
+  }
+  for (const operation of ['grant', 'create-share']) {
+    assert.equal(
+      (await postFile(operation, { resourceId, subjectKeys: ['user:reader'], bits: ['read'] }))
+        .status,
+      200
+    )
+  }
+  for (const operation of ['revoke-grant', 'revoke-share'])
+    assert.equal((await postFile(operation, { id: resourceId })).status, 200)
+  const crossSite = await fetch(`http://127.0.0.1:${BFF_PORT}/bff/gfs/grant`, {
+    method: 'POST',
+    headers: { cookie, origin: 'https://foreign.example', 'content-type': 'application/json' },
+    body: '{}',
+  })
+  assert.equal(crossSite.status, 403)
+  const anonymous = await fetch(`http://127.0.0.1:${BFF_PORT}/bff/gfs/affordances`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ resourceId }),
+  })
+  assert.equal(anonymous.status, 401)
+  // Browser watch connections are isolated by BFF session and cleaned up.
+  const watchId = 'smoke-watch'
+  const stream = await fetch(`http://127.0.0.1:${BFF_PORT}/bff/gfs/watch?id=${watchId}`, {
+    headers: { cookie },
+    signal: AbortSignal.timeout(5000),
+  })
+  assert.equal(stream.status, 200)
+  const reader = stream.body.getReader()
+  assert.match(new TextDecoder().decode((await reader.read()).value), /web.ready/)
+  assert.equal(
+    (
+      await postFile('watch-subscriptions', {
+        id: watchId,
+        request: { userId: 'user-miguel', keys: [] },
+      })
+    ).status,
+    200
+  )
+  assert.equal((await postFile('watch-close', { id: watchId })).status, 200)
+  assert.equal((await reader.read()).done, true)
+  const reopened = await fetch(`http://127.0.0.1:${BFF_PORT}/bff/gfs/watch?id=${watchId}`, {
+    headers: { cookie },
+    signal: AbortSignal.timeout(5000),
+  })
+  assert.equal(reopened.status, 200, 'closing a watch releases its owner id')
+  await postFile('watch-close', { id: watchId })
+  await reopened.body.cancel()
+  const agentTargets = await (
+    await fetch(`http://127.0.0.1:${BFF_PORT}/bff/agents/mine`, { headers: { cookie } })
+  ).json()
+  assert.deepEqual(agentTargets[0].gfsSubject, {
+    type: 'host',
+    id: '1st:mcp-host/evenfire-assistant',
+  })
+  assert.equal(
+    (
+      await postFile('grant', {
+        resourceId,
+        subjectKeys: ['host:1st:mcp-host/evenfire-assistant'],
+        bits: ['read'],
+      })
+    ).status,
+    200
+  )
+  const deleted = await (await postFile('delete', { resourceId, drive: 'main', ifMatch: 7 })).json()
+  assert.equal(deleted.deleted, true)
+  const bytes = Buffer.from('browser drag and drop')
+  const params = new URLSearchParams({
+    operation: 'create',
+    target: resourceId,
+    name: 'dropped.txt',
+    drive: 'main',
+    size: String(bytes.length),
+  })
+  const uploadResponse = await fetch(
+    `http://127.0.0.1:${BFF_PORT}/bff/gfs/upload-source?${params}`,
+    {
+      method: 'POST',
+      headers: { cookie, 'content-type': 'application/octet-stream' },
+      body: bytes,
+    }
+  )
+  const upload = await uploadResponse.json()
+  assert.equal(uploadResponse.status, 200, JSON.stringify(upload))
+  let snapshot
+  for (let attempt = 0; attempt < 100; attempt++) {
+    snapshot = await (await postFile('upload-snapshot', { uploadId: upload.uploadId })).json()
+    if (snapshot.state === 'completed' || snapshot.state === 'failed') break
+    await new Promise(resolve => setTimeout(resolve, 20))
+  }
+  assert.equal(snapshot.state, 'completed', JSON.stringify(snapshot))
+  assert.equal(snapshot.session.resultVersion, 2)
+  assert.deepEqual(
+    Buffer.concat(uploadedParts.sort((a, b) => a.part - b.part).map(part => part.bytes)),
+    bytes
+  )
+  // Exercise the actual browser adapter with a File, not a filesystem path.
+  uploadedParts.length = 0
+  const adapter = await build({
+    entryPoints: ['web-poc/ui/webBffBridge.ts'],
+    bundle: true,
+    write: false,
+    platform: 'browser',
+    format: 'iife',
+    globalName: 'WebAdapter',
+  })
+  const window = { addEventListener() {} }
+  const browser = vm.createContext({
+    window,
+    location: new URL(`http://127.0.0.1:${BFF_PORT}/app`),
+    URL,
+    URLSearchParams,
+    File,
+    Blob,
+    crypto: webcrypto,
+    setTimeout,
+    clearTimeout,
+    navigator: {},
+    fetch: (path, options = {}) =>
+      fetch(new URL(path, `http://127.0.0.1:${BFF_PORT}`), {
+        ...options,
+        headers: { ...options.headers, cookie },
+      }),
+  })
+  vm.runInContext(adapter.outputFiles[0].text, browser)
+  vm.runInContext('WebAdapter.installWebBffBridge()', browser)
+  const selected = new File([bytes], 'dragged-browser.txt')
+  const opaqueHandle = window.clerum.gfs.getPathForFile(selected)
+  assert.match(opaqueHandle, /^browser-file:/)
+  const browserUpload = await window.clerum.gfs.createFileFromPath(
+    resourceId,
+    selected.name,
+    opaqueHandle,
+    'main'
+  )
+  assert.equal(browserUpload.state, 'completed')
+  assert.deepEqual(
+    Buffer.concat(uploadedParts.sort((a, b) => a.part - b.part).map(part => part.bytes)),
+    bytes
+  )
+  const browserDelete = await window.clerum.gfs.deleteResource(resourceId, 'main', 7)
+  assert.equal(browserDelete.deleted, true)
+  console.log('BROWSER FILE ADAPTER HANDOFF CHECK PASSED!')
+  console.log('DELETE, AGENT SHARING & MULTIPART BROWSER UPLOAD CHECKS PASSED!')
+  console.log('EVENDRIVE PREVIEW, DOWNLOAD, PERMISSIONS, SHARING, LIMITS & AUTH CHECKS PASSED!')
   console.log('ALL 7 END-TO-END WEB BFF CHECKS PASSED!')
 } finally {
   bff.kill()

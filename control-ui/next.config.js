@@ -3,6 +3,8 @@ const path = require('path')
 /** @type {import('next').NextConfig} */
 const nextConfig = {
   reactStrictMode: true,
+  // Local unified-web POC only; deployed console keeps its existing paths.
+  basePath: process.env.EVENFIRE_WEB_POC === '1' ? '/console' : '',
   transpilePackages: ['@clerum/frontend-components'],
   experimental: {
     globalNotFound: true,
