@@ -331,7 +331,11 @@ export default function EditCommunicationChannelPage() {
     event.preventDefault()
     if (!draft || saving) return
     const spec = buildCommunicationChannelSpec(draft)
-    const plan = buildCredentialOperationPlan(credentialEditStates, validCredentialChannelTypes)
+    const plan = buildCredentialOperationPlan(
+      credentialEditStates,
+      validCredentialChannelTypes,
+      storedCredentialKeys ?? null
+    )
     const validationError = draftValidationError(draft)
     if (validationError || plan.invalidLabels.length) {
       setSaveError(
@@ -373,7 +377,13 @@ export default function EditCommunicationChannelPage() {
         ...(authoritativeSpec.teams || authoritativeSpec.teamsSettings ? (['teams'] as const) : []),
         ...(authoritativeSpec.email ? (['email'] as const) : []),
       ]
-      const validatedPlan = buildCredentialOperationPlan(credentialEditStates, authoritativeTypes)
+      // The stored key list is the last one this page read; this save re-reads
+      // the channel but not the keys.
+      const validatedPlan = buildCredentialOperationPlan(
+        credentialEditStates,
+        authoritativeTypes,
+        storedCredentialKeys ?? null
+      )
       if (validatedPlan.invalidLabels.length) {
         setItem(authoritativeItem)
         setDraft(authoritativeDraft)

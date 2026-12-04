@@ -1585,3 +1585,58 @@ describe('EditCommunicationChannelPage label-seeded Slack channels (R3-M2)', () 
     expect(api.apiSend).not.toHaveBeenCalled()
   })
 })
+
+describe('EditCommunicationChannelPage stored credentials of an unconfigured provider (CX-3)', () => {
+  const CHANNEL = 'slack-label-stored-keys'
+
+  /** Answers the channel read with the stale Slack label, and the key-list read
+   *  with a Secret that holds a Slack bot token. */
+  function mockLabelledChannelWithStoredKeys() {
+    navigation.params = { name: CHANNEL }
+    vi.mocked(api.apiGet).mockImplementation(async path => {
+      if (path === '/api/v1/admin/hosts') {
+        return { items: [{ metadata: { name: 'agent-a' } }] }
+      }
+      if (path === `/api/v1/admin/communication-channels/${CHANNEL}/credentials`) {
+        return { name: CHANNEL, keys: ['slack-bot-token'] }
+      }
+      if (path === `/api/v1/admin/communication-channels/${CHANNEL}`) {
+        return {
+          item: {
+            metadata: { name: CHANNEL, namespace: 'channels', annotations: STALE_SLACK_LABEL },
+            spec: {
+              access: { users: [], teams: [] },
+              hostRef: 'agent-a',
+              credentialsSecretRef: { name: `cc-${CHANNEL}-credentials` },
+            },
+          },
+        }
+      }
+      return { items: [] }
+    })
+  }
+
+  it('clears a stored Slack key on a label-seeded channel with no Slack settings', async () => {
+    // The page does not count this channel as Slack (R2-L4), but its Secret
+    // holds a Slack token and the credentials API accepts the delete. Refusing
+    // it at Save left the operator no way to remove the token from the page.
+    mockLabelledChannelWithStoredKeys()
+    await renderLoadedPage()
+    selectProvider('Slack')
+
+    const clear = screen.getByRole('button', { name: 'Clear Slack Bot User OAuth Token' })
+    await waitFor(() => expect(clear).toBeEnabled())
+    fireEvent.click(clear)
+    fireEvent.click(screen.getByRole('button', { name: 'Save changes' }))
+
+    await waitFor(() =>
+      expect(api.apiSend).toHaveBeenCalledWith(
+        'DELETE',
+        `/api/v1/admin/communication-channels/${CHANNEL}/credentials/slack-bot-token`
+      )
+    )
+    // The channel spec did not change, so the only write is the delete.
+    expect(api.apiSend).toHaveBeenCalledTimes(1)
+    expect(screen.queryByText(/credential changes are no longer valid/i)).not.toBeInTheDocument()
+  })
+})
