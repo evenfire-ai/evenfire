@@ -15,7 +15,9 @@ export type SlackAnswerResult = 'delivered' | 'error' | 'unposted'
  * follow-up messages or snippet files. A Slack API failure ends in an error
  * edit, or a posted error when the acknowledgement can no longer be edited,
  * and the result is `'error'`. When no Slack call succeeded the result is
- * `'unposted'`: the "Processing" message stays and the caller retries.
+ * `'unposted'` and the caller retries. An `'unposted'` delivery edits nothing
+ * itself: the result loop leaves the status message as it is, and the
+ * terminal-event and stream-error callers write their own status text over it.
  */
 export async function deliverSlackAnswer(
   delivery: SlackAnswerDelivery,
