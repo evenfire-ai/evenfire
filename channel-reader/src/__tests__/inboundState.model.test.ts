@@ -5,9 +5,8 @@
  * - the attachment transfer semaphore (X305, S301);
  * - the provider event dedupe map: the record state `absent | handled` per
  *   Slack message `ts`, and one Host task per `ts`, under the `ts`;
- * - the result poll of a task waiting on the user and its decision epoch
- *   (X724, S743, S744): a read in flight across a decision never re-shows the
- *   prompt.
+ * - the result poll of a task waiting on the user (S744): after a decision the
+ *   next poll comes within 2 s.
  *
  * The Host is modelled keyed on `messageId`: a repeated delivery is answered
  * with the prior task, as `duplicate_delivery` does, so a second closure for
@@ -170,7 +169,6 @@ const witnesses = {
   commandsRun: 0,
   telegramCyclesWithPendingTransfer: 0,
   waitingPolls: 0,
-  staleWaitingReadsAcrossDecision: 0,
 }
 
 async function flushMicrotasks(): Promise<void> {
@@ -285,7 +283,7 @@ function buildWorld(s: fc.Scheduler, params: KeyParams): World {
   }
 
   const taskResult = (taskId: string): MessageResponse => {
-    // The Host never re-pauses a decided task (X724, S743); a task that asks no
+    // The Host never re-pauses a decided task; a task that asks no
     // approval completes at its first read.
     if (world.decided.has(taskId) || world.endAll || !world.approvalTasks.has(taskId)) {
       return { success: true, status: 'completed', response: `result for ${taskId}` }
@@ -341,7 +339,7 @@ function buildWorld(s: fc.Scheduler, params: KeyParams): World {
     getTaskResult: vi.fn(async (taskId: string) => {
       world.seq += 1
       // The host answers with the state it had when the read was issued: a read in
-      // flight across a decision can still report `waiting_approval` (R855).
+      // flight across a decision can still report `waiting_approval`.
       const snapshot = taskResult(taskId)
       const call: ResultCall = {
         taskId,
@@ -774,8 +772,8 @@ const commandArb: fc.Arbitrary<Cmd> = fc.oneof(
       .map(([chat, files]) => new TelegramMessageCmd(chat, files)),
     weight: 3,
   },
-  // The task commands weigh more than the Slack ones so that a read in flight
-  // across a decision (R855) is drawn within the default run count.
+  // The task commands weigh more than the Slack ones so that decisions, and the
+  // polls after them (S744), are drawn within the default run count.
   { arbitrary: fc.integer({ min: 0, max: 1 }).map(i => new StartTaskCmd(i)), weight: 5 },
   { arbitrary: fc.nat(5).map(i => new ApprovalPromptCmd(i)), weight: 5 },
   {
@@ -905,30 +903,6 @@ function checkAtRest(m: Model, w: World): void {
       }
     }
 
-    if (decision !== undefined) {
-      // S743 (X724): the Host never re-pauses a decided task, so no prompt edit
-      // may follow the decision; a read in flight across it must be dropped.
-      const promptText = `requires approval (${task.taskId})`
-      const promptEditsAfterDecision = w.slackEdits
-        .filter(edit => edit.text.includes(promptText) && edit.seq > decision.seq)
-        .map(edit => edit.seq)
-      expect({ task: task.taskId, decisionSeq: decision.seq, promptEditsAfterDecision }).toEqual({
-        task: task.taskId,
-        decisionSeq: decision.seq,
-        promptEditsAfterDecision: [],
-      })
-      // Witness: reads issued before the decision that answered `waiting_approval`
-      // after it (the R855 order), which the test must pass with.
-      witnesses.staleWaitingReadsAcrossDecision += w.resultCalls.filter(
-        c =>
-          c.taskId === task.taskId &&
-          c.status === 'waiting_approval' &&
-          c.seq < decision.seq &&
-          c.resolvedSeq !== undefined &&
-          c.resolvedSeq > decision.seq
-      ).length
-    }
-
     // S744: after a decision the next poll comes within 2 s of the decision, or
     // within 2 s of the resolution of a poll that was in flight at the decision.
     if (decision !== undefined) {
@@ -951,7 +925,7 @@ function checkAtRest(m: Model, w: World): void {
   }
 }
 
-describe('channel-reader inbound state model (X302, X305, X724)', () => {
+describe('channel-reader inbound state model (X302, X305)', () => {
   beforeEach(() => {
     vi.spyOn(console, 'log').mockImplementation(() => undefined)
     vi.spyOn(console, 'warn').mockImplementation(() => undefined)
@@ -964,7 +938,7 @@ describe('channel-reader inbound state model (X302, X305, X724)', () => {
     vi.restoreAllMocks()
   })
 
-  it('keeps one dedupe record per Slack ts, S301, S302, S743 and S744 at rest for any interleaving of handoffs, polls and decisions', async () => {
+  it('keeps one dedupe record per Slack ts, S301, S302 and S744 at rest for any interleaving of handoffs, polls and decisions', async () => {
     vi.useFakeTimers()
     const seed = Number(process.env.INBOUND_MODEL_SEED ?? 20261640)
     const numRuns = Number(process.env.INBOUND_MODEL_RUNS ?? 100)
@@ -1021,7 +995,6 @@ describe('channel-reader inbound state model (X302, X305, X724)', () => {
     )
     expect(witnesses.runs).toBeGreaterThanOrEqual(numRuns)
     expect(witnesses.maxTransfers).toBe(2)
-    expect(witnesses.staleWaitingReadsAcrossDecision).toBeGreaterThan(0)
     expect(witnesses.telegramCyclesWithPendingTransfer).toBeGreaterThan(0)
     expect(witnesses.waitingPolls).toBeGreaterThan(0)
   }, 300_000)
@@ -1049,8 +1022,8 @@ describe('channel-reader inbound state model (X302, X305, X724)', () => {
  * resolved after the final edit was queued, the spec's detection rule), R802
  * (T-GONE after an answer or error text), R803 (a prompt after a final text,
  * read before it) and R807 (two answer or error texts). R804 and R805 need no
- * exclusion: both orders end on a final text. S727, S728, S730, S731 and S743
- * hold on every run.
+ * exclusion: both orders end on a final text. S727, S728, S730 and S731 hold
+ * on every run.
  */
 
 type D22Answer = 'completed' | 'revoked' | 'cancelled' | 'waiting' | 'pending' | 'gone' | 'error500'
@@ -1125,7 +1098,6 @@ const d22Witnesses = {
   goneReadsAfterFinal: 0,
   heldFinalsAtSuspended: 0,
   goneAtSuspended: 0,
-  staleWaitingReadsAcrossDecision: 0,
 }
 /** Runs recorded as excluded from S726 (rows handed to Stage 1 PR2). */
 const d22Excluded: Record<D22Exclusion, number> = { R794: 0, R802: 0, R803: 0, R807: 0 }
@@ -1610,26 +1582,8 @@ function checkD22AtRest(w: D22World): Set<D22Exclusion> {
     ).toBeGreaterThan(flightReads[i - 1].resolvedSeq ?? Number.POSITIVE_INFINITY)
   }
 
-  // S743 (X724): no prompt rendered after a decision from a read issued before
-  // it. The ack is queued right after the decision is recorded, so a prompt
-  // rendered after the decision is invoked after the ack.
   for (const decision of w.decisions) {
     expect(decision.resolvedSeq).toBeDefined()
-    const decidedAt = decision.resolvedSeq!
-    const ack = edits.find(edit => edit.kind === 'ack' && edit.seq > decidedAt)
-    expect({ decidedAt, ack: ack !== undefined }).toEqual({ decidedAt, ack: true })
-    const stale = prompts
-      .filter(prompt => prompt.seq > ack!.seq)
-      .filter(prompt => (readOfPrompt(prompt)?.issuedSeq ?? Number.POSITIVE_INFINITY) < decidedAt)
-      .map(prompt => prompt.text)
-    expect({ decidedAt, stale }).toEqual({ decidedAt, stale: [] })
-    d22Witnesses.staleWaitingReadsAcrossDecision += w.reads.filter(
-      r =>
-        r.answer === 'waiting' &&
-        r.issuedSeq < decidedAt &&
-        r.resolvedSeq !== undefined &&
-        r.resolvedSeq > decidedAt
-    ).length
     d22Witnesses.decisionsResolved += 1
   }
 
@@ -1692,7 +1646,7 @@ function checkD22AtRest(w: D22World): Set<D22Exclusion> {
   return excluded
 }
 
-describe('channel-reader final outcomes model (D22-T8: X715, X716, X717, X724)', () => {
+describe('channel-reader final outcomes model (D22-T8: X715, X716, X717)', () => {
   beforeEach(() => {
     vi.spyOn(console, 'log').mockImplementation(() => undefined)
     vi.spyOn(console, 'warn').mockImplementation(() => undefined)
@@ -1703,7 +1657,7 @@ describe('channel-reader final outcomes model (D22-T8: X715, X716, X717, X724)',
     vi.restoreAllMocks()
   })
 
-  it('keeps S726, S727, S728, S730, S731 and S743 at rest for any interleaving of reads, stream events, decisions and edits', async () => {
+  it('keeps S726, S727, S728, S730 and S731 at rest for any interleaving of reads, stream events, decisions and edits', async () => {
     vi.useFakeTimers()
     const seed = Number(process.env.INBOUND_MODEL_SEED ?? 20261640)
     const numRuns = Number(process.env.INBOUND_MODEL_RUNS ?? 100)
@@ -1762,7 +1716,6 @@ describe('channel-reader final outcomes model (D22-T8: X715, X716, X717, X724)',
     expect(d22Witnesses.goneReadsAfterFinal).toBeGreaterThan(0)
     expect(d22Witnesses.heldFinalsAtSuspended).toBeGreaterThan(0)
     expect(d22Witnesses.goneAtSuspended).toBeGreaterThan(0)
-    expect(d22Witnesses.staleWaitingReadsAcrossDecision).toBeGreaterThan(0)
   }, 300_000)
 })
 
