@@ -188,6 +188,7 @@
       "source_paths": [
         "workflow-recipes/**",
         "packages/action-context-contracts/**",
+        "packages/desktop-app-links/**",
         "packages/workflow-runtime-core/**",
         "packages/workflow-sdk/**",
         "packages/workflow-recipe-capability-policy/**",
@@ -211,6 +212,7 @@
       "source_paths": [
         "workflow-recipes/**",
         "packages/action-context-contracts/**",
+        "packages/desktop-app-links/**",
         "packages/workflow-runtime-core/**",
         "packages/workflow-sdk/**",
         "packages/workflow-recipe-capability-policy/**",
@@ -233,6 +235,7 @@
       "source_paths": [
         "workflow-recipes/**",
         "packages/action-context-contracts/**",
+        "packages/desktop-app-links/**",
         "packages/workflow-runtime-core/**",
         "packages/workflow-sdk/**",
         "packages/workflow-recipe-capability-policy/**",
@@ -256,6 +259,7 @@
       "source_paths": [
         "workflow-recipes/**",
         "packages/action-context-contracts/**",
+        "packages/desktop-app-links/**",
         "packages/workflow-runtime-core/**",
         "packages/workflow-sdk/**",
         "packages/workflow-recipe-capability-policy/**",
