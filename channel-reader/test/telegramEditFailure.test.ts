@@ -8,6 +8,11 @@
  * (S54); a failed progress edit is logged and the run goes on (S55). With the
  * adapter disconnected the error text logs terminal_status_failed (S54). The
  * reader never cancels the task.
+ *
+ * A failed approval prompt edit is logged, the entry stays for a typed
+ * decision, and the loop polls to its deadline with no apology. A delivery
+ * whose final edit and fallback send both reject leaves the run able to show a
+ * prompt for another request, and the next poll delivers the answer.
  */
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { ChannelAdapter } from '../src/types'
@@ -19,7 +24,10 @@ import {
   completedAnswer,
   deferred,
   settle,
+  startRun,
   streams,
+  suspendedEvent,
+  waitingAnswer,
 } from './approvalRunHarness'
 
 const grammy = vi.hoisted(() => ({
@@ -73,6 +81,11 @@ beforeAll(async () => {
 })
 
 const POLL = 2_000
+const MIN = 60 * 1000
+/** The poll deadline of a run (RESULT_POLL_FALLBACK_TIMEOUT_MS). */
+const DEADLINE = 30 * MIN
+const A = 'approval-A'
+const B = 'approval-B'
 const NOW = new Date('2026-12-01T10:00:00.000Z').getTime()
 const TASK_ID = 'task-pause'
 const ANSWER = 'The report is ready'
@@ -111,6 +124,7 @@ function rateLimited(): Error {
 describe('telegram runs whose status edits fail', () => {
   let errors: ReturnType<typeof vi.spyOn>
   let logs: ReturnType<typeof vi.spyOn>
+  let warnings: ReturnType<typeof vi.spyOn>
 
   beforeEach(() => {
     vi.useFakeTimers()
@@ -118,7 +132,7 @@ describe('telegram runs whose status edits fail', () => {
     grammy.instances.length = 0
     errors = vi.spyOn(console, 'error').mockImplementation(() => undefined)
     logs = vi.spyOn(console, 'log').mockImplementation(() => undefined)
-    vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    warnings = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
   })
 
   afterEach(() => {
@@ -282,5 +296,154 @@ describe('telegram runs whose status edits fail', () => {
     expect(String(run.bot.api.editMessageText.mock.calls[1]?.[2])).toContain(ANSWER)
     expect(run.bot.api.sendMessage).toHaveBeenCalledTimes(1)
     expect(textLines(logs, DELIVERED_LOG)).toBe(1)
+  })
+
+  /** The read count rises on each of the next `times` poll intervals. */
+  async function expectReadsRising(host: { reads: number }, times = 3): Promise<void> {
+    for (let i = 0; i < times; i += 1) {
+      const before = host.reads
+      await vi.advanceTimersByTimeAsync(POLL)
+      expect(host.reads).toBeGreaterThan(before)
+    }
+  }
+
+  /** The text and the keyboard row count of an editMessageText call. */
+  function editCall(call: unknown[] | undefined): { text: string; keyboardRows: number } {
+    const extra = call?.[3] as { reply_markup?: { inline_keyboard?: unknown[] } } | undefined
+    return {
+      text: String(call?.[2]),
+      keyboardRows: extra?.reply_markup?.inline_keyboard?.length ?? 0,
+    }
+  }
+
+  describe('a failed prompt edit is logged and the entry stays for a typed decision', () => {
+    it('on Slack, a typed /approve reaches sendApproval', async () => {
+      const run = await startRun(ChannelReader)
+      await vi.advanceTimersByTimeAsync(POLL)
+      run.host.answer = () => waitingAnswer(A)
+      run.fake.failNextEdit(new Error('chat.update failed'))
+
+      await run.suspended(A)
+
+      expect(run.fake.promptEdits()).toHaveLength(1)
+      expect(run.fake.applied).toHaveLength(0)
+      expect(jsonLines(errors, 'status_edit_failed')).toEqual([
+        expect.objectContaining({ taskId: TASK_ID, message: 'chat.update failed' }),
+      ])
+      expect(run.entry()?.requestId).toBe(A)
+      await expectReadsRising(run.host)
+
+      await run.decide('/approve')
+
+      expect(run.rpc.sendApproval).toHaveBeenCalledTimes(1)
+      expect(run.rpc.sendApproval.mock.calls[0]?.[1]).toBe(A)
+      expect(run.fake.promptEdits()).toHaveLength(1)
+    })
+
+    /** A Telegram run whose prompt edit for A fails, polling after the failure. */
+    async function failedTelegramPrompt(failure: '429' | 'disconnected') {
+      const run = await telegramRun()
+      await vi.advanceTimersByTimeAsync(POLL)
+      expect(run.ctx.host.reads).toBe(1)
+      if (failure === '429') editsFail(run)
+      else await run.telegram.disconnect()
+      run.ctx.host.answer = () => waitingAnswer(A)
+
+      await run.stream.emitSuspended(suspendedEvent(A))
+
+      const editFailures = jsonLines(errors, 'status_edit_failed')
+      expect(editFailures).toEqual([expect.objectContaining({ taskId: TASK_ID })])
+      if (failure === '429') {
+        expect(run.bot.api.editMessageText).toHaveBeenCalledTimes(1)
+        const prompt = editCall(run.bot.api.editMessageText.mock.calls[0])
+        expect(prompt.text).toContain(`for ${A}`)
+        expect(prompt.keyboardRows).toBeGreaterThan(0)
+        expect(jsonLines(errors, 'telegram_edit_failed')).toHaveLength(1)
+      } else {
+        // The edit path ran and refused before the Bot API: the witness is its
+        // logged error.
+        expect(editFailures[0]).toMatchObject({ message: 'telegram_not_connected' })
+        expect(run.bot.api.editMessageText).not.toHaveBeenCalled()
+      }
+      expect(run.ctx.entries()).toEqual([expect.objectContaining({ requestId: A })])
+      await expectReadsRising(run.ctx.host)
+      return run
+    }
+
+    it.each(['429', 'disconnected'] as const)(
+      'on Telegram (%s), the loop polls to the deadline and sends no apology',
+      async failure => {
+        const run = await failedTelegramPrompt(failure)
+        const editCalls = run.bot.api.editMessageText.mock.calls.length
+
+        await vi.advanceTimersByTimeAsync(DEADLINE + MIN)
+
+        expect(jsonLines(warnings, 'result_poll_deadline_reached')).toEqual([
+          expect.objectContaining({ taskId: TASK_ID }),
+        ])
+        const reads = run.ctx.host.reads
+        expect(reads).toBeGreaterThan(800)
+        await vi.advanceTimersByTimeAsync(10 * MIN)
+        expect(run.ctx.host.reads).toBe(reads)
+        // The status message is the only send and the prompt edit the only edit.
+        expect(run.bot.api.sendMessage).toHaveBeenCalledTimes(1)
+        expect(run.bot.api.editMessageText).toHaveBeenCalledTimes(editCalls)
+        expect(jsonLines(errors, 'status_edit_failed')).toHaveLength(1)
+        expect(jsonLines(errors, 'terminal_status_failed')).toHaveLength(0)
+      }
+    )
+
+    it('on Telegram, a typed /approve reaches sendApproval after a failed prompt edit', async () => {
+      const run = await failedTelegramPrompt('429')
+
+      await run.ctx.reader.handleApprovalCommand(channelMessage('telegram', '/approve'), '/approve')
+
+      expect(run.ctx.rpc.sendApproval).toHaveBeenCalledTimes(1)
+      expect(run.ctx.rpc.sendApproval.mock.calls[0]?.[1]).toBe(A)
+    })
+  })
+
+  it('after a delivery that throws, a prompt for another request is shown', async () => {
+    const run = await telegramRun()
+    run.ctx.host.answer = () => waitingAnswer(A)
+    await run.stream.emitSuspended(suspendedEvent(A))
+    const promptA = editCall(run.bot.api.editMessageText.mock.calls.at(-1))
+    expect(promptA.text).toContain(`for ${A}`)
+    expect(promptA.keyboardRows).toBeGreaterThan(0)
+
+    // The first delivery: the final edit and its fallback send both reject.
+    run.bot.api.editMessageText.mockRejectedValueOnce(rateLimited())
+    run.bot.api.sendMessage.mockRejectedValueOnce(rateLimited())
+    const sendsBefore = run.bot.api.sendMessage.mock.calls.length
+    run.ctx.host.answer = () => completedAnswer(ANSWER)
+    await vi.advanceTimersByTimeAsync(POLL)
+    await settle()
+
+    expect(jsonLines(errors, 'result_poll_failed')).toEqual([
+      expect.objectContaining({ taskId: TASK_ID }),
+    ])
+    expect(editCall(run.bot.api.editMessageText.mock.calls.at(-1)).text).toContain(ANSWER)
+    expect(sentTexts(run).slice(sendsBefore)).toEqual([expect.stringContaining(ANSWER)])
+    expect(jsonLines(errors, 'telegram_send_failed')).toHaveLength(1)
+    expect(textLines(logs, DELIVERED_LOG)).toBe(0)
+
+    // A prompt for request B arrives before the next poll.
+    run.ctx.host.answer = () => waitingAnswer(B)
+    await run.stream.emitSuspended(suspendedEvent(B))
+
+    const promptB = editCall(run.bot.api.editMessageText.mock.calls.at(-1))
+    expect(promptB.text).toContain(`for ${B}`)
+    expect(promptB.keyboardRows).toBeGreaterThan(0)
+    expect(run.ctx.entries()).toEqual([expect.objectContaining({ requestId: B })])
+
+    // The next poll delivers the answer.
+    run.ctx.host.answer = () => completedAnswer(ANSWER)
+    await vi.advanceTimersByTimeAsync(POLL)
+    await settle()
+
+    expect(editCall(run.bot.api.editMessageText.mock.calls.at(-1)).text).toContain(ANSWER)
+    expect(textLines(logs, DELIVERED_LOG)).toBe(1)
+    expect(sentTexts(run).slice(sendsBefore)).toHaveLength(1)
+    expect(jsonLines(errors, 'result_poll_failed')).toHaveLength(1)
   })
 })
