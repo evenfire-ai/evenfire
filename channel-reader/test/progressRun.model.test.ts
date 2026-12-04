@@ -998,8 +998,10 @@ function checkAtRest(r: Real): void {
   // L2: each accepted decision makes one reply attempt, and one acknowledgement
   // edit attempt unless Y1 refused it (R45, R78, R88); when the edit fails or is
   // refused and the reply fails, nothing of it is visible (R62).
-  expect(r.ackEditCalls).toBe(r.accepted.length - r.ackRefused)
-  expect(r.ackReplyCalls).toBe(r.accepted.length)
+  expect(r.ackEditCalls, 'L2: acknowledgement edits (Y1 refuses them under the latch)').toBe(
+    r.accepted.length - r.ackRefused
+  )
+  expect(r.ackReplyCalls, 'L2: acknowledgement replies').toBe(r.accepted.length)
   if (r.ackReplyFails > 0 && (r.ackEditFails > 0 || r.ackRefused > 0)) cause(r, 'R62')
 }
 
