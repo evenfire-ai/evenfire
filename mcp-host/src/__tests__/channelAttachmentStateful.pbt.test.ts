@@ -970,7 +970,7 @@ class ConcurrentApprovalRaceCmd implements fc.AsyncCommand<ReferenceModel, RealS
       await Promise.all([p1, p2])
 
       if (this.rival === 'double_click' && decision2) {
-        // At most one of two concurrent clicks can succeed; the other returns 409 or already consumed.
+        // At most one of two concurrent clicks can succeed; the other returns { success: false } (no pending approval, or the task is no longer awaiting approval).
         expect(decision1.success && decision2.success).toBe(false)
       }
       if (this.rival === 'cancel' || this.rival === 'reconcile_relink') {
