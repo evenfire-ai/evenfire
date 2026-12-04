@@ -359,20 +359,28 @@ header 'Preconditions'
 current_root="$(control_api_slack_root)" || die "cannot read deployment/$CONTROL_API"
 [ -z "$current_root" ] ||
   die "$SLACK_ROOT_ENV is already set on $CONTROL_API; the lane owns it for the run"
+# Every leftover check runs before the lane refuses, so one refusal names each
+# object an earlier run left, with the command that deletes it.
+leftovers=''
+note_leftover() {
+  leftovers="$leftovers
+$1 $2 already exists; a previous run did not clean up. Delete it with: kubectl --context $KUBECONTEXT -n $CHANNELS_NS delete $1 $2"
+}
 for name in $LANE_CHANNELS; do
   kctl -n "$CHANNELS_NS" get communicationchannel "$name" >/dev/null 2>&1 &&
-    die "communicationchannel $name already exists; a previous run did not clean up"
+    note_leftover communicationchannel "$name"
 done
 kctl -n "$CHANNELS_NS" get secret "$FAKE_APPS_SECRET" >/dev/null 2>&1 &&
-  die "secret $FAKE_APPS_SECRET already exists; a previous run did not clean up"
+  note_leftover secret "$FAKE_APPS_SECRET"
 for name in $LANE_CHANNELS; do
   kctl -n "$CHANNELS_NS" get secret "cc-${name}-credentials" >/dev/null 2>&1 &&
-    die "secret cc-${name}-credentials already exists; a previous run did not clean up"
+    note_leftover secret "cc-${name}-credentials"
 done
 kctl -n "$CHANNELS_NS" get configmap "$FAKE" >/dev/null 2>&1 &&
-  die "configmap $FAKE already exists; a previous run did not clean up"
+  note_leftover configmap "$FAKE"
 kctl -n "$CHANNELS_NS" get deployment "$FAKE" >/dev/null 2>&1 &&
-  die "deployment $FAKE already exists; a previous run did not clean up"
+  note_leftover deployment "$FAKE"
+[ -z "$leftovers" ] || die "the profile holds objects from an earlier run:$leftovers"
 kctl -n "$CHANNELS_NS" rollout status "deployment/$CHANNEL_READER" --timeout="$ROLLOUT_TIMEOUT" ||
   die "$CHANNEL_READER is not Ready before the run"
 revision_before="$(kctl -n "$CHANNELS_NS" get deployment "$CHANNEL_READER" -o jsonpath='{.spec.template.metadata.annotations.clerum\.io/credentials-revision}')" ||

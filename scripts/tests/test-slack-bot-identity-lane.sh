@@ -678,6 +678,35 @@ for shell in $shells; do
     case_end
   fi
 
+  # S38 many: three leftovers give one refusal that names each of them with
+  # the command that deletes it.
+  if want_case S38; then
+    many_state='{"env":"","objects":{"communicationchannel/lane-slack-a":true,"configmap/fake-slack-provider":true,"secret/fake-slack-provider-apps":true},"revision":"rev-before","counters":{}}'
+    stub_case "$shell" S38-many A "$many_state"
+    check 'S38 many: exit 2' exit_is 2
+    check 'S38 many: one refusal' prefix_count_is 1 "$CASE/out.txt" 'FAIL: '
+    check 'S38 many: the refusal heads the list' has "$CASE/out.txt" \
+      'FAIL: the profile holds objects from an earlier run:'
+    for leftover in 'communicationchannel lane-slack-a' 'secret fake-slack-provider-apps' \
+      'configmap fake-slack-provider'; do
+      check "S38 many: names $leftover" has "$CASE/out.txt" \
+        "$leftover already exists; a previous run did not clean up"
+      check "S38 many: delete command for $leftover" has "$CASE/out.txt" \
+        "Delete it with: kubectl --context $CONTEXT -n channels delete $leftover"
+    done
+    check 'S38 many: no create, apply, set or delete' no_change_calls
+    check 'S38 many: no FAIL line' lacks "$CLEANUP_LOG" "$FAIL_LINE"
+    check 'S38 many: the objects are left as found' state_is objects \
+      '{"communicationchannel/lane-slack-a":true,"configmap/fake-slack-provider":true,"secret/fake-slack-provider-apps":true}'
+    check 'S38 many: witness: cleanup ran' has "$CLEANUP_LOG" "$RESTORING"
+    check 'S38 many: witness: the checks ran past the first leftover' \
+      count_is 1 "$CALLS" 'done -n channels get configmap fake-slack-provider'
+    check 'S38 many: witness: the last check ran' \
+      count_is 1 "$CALLS" 'done -n channels get deployment fake-slack-provider'
+    check 'S38 many: the stub modelled every call' no_unknown_calls
+    case_end
+  fi
+
   if want_case S38; then
     stub_case "$shell" S38-reader A '{"env":"","objects":{},"revision":"rev-before","channelReaderNotReady":true,"counters":{}}'
     check 'S38 reader: exit 2' exit_is 2
