@@ -9,8 +9,9 @@
 #   2. a side workflow has another job, a required check name, triggers other than
 #      pull_request/push/workflow_dispatch, a branches filter on pull_request, a path filter on
 #      push, push branches other than [dev, main], a concurrency block other than
-#      ci-public.yml's, a job key the moved job does not use today (such as a job-level if,
-#      concurrency or continue-on-error), or a step condition that reads the event or ref;
+#      ci-public.yml's, a job key other than the moved job's keys, permissions and a defaults
+#      block that sets only run.working-directory (such as a job-level if, concurrency or
+#      continue-on-error), or a step condition that reads the event or ref;
 #   3. a `paths:` pattern is neither an exact repository path nor `<dir>/**`;
 #   4. an input derived from the job is not covered by its workflow's patterns. The inputs are
 #      the COPY/ADD sources (and RUN --mount bind sources) of each Dockerfile it builds with
@@ -99,9 +100,13 @@ MINIMUM_INPUTS = {
 }.freeze
 REQUIRED_PREFIXES = ["Build / test / typecheck (", "Repo hygiene"].freeze
 TRIGGERS = %w[pull_request push workflow_dispatch].freeze
-# The keys the three moved jobs use. Anything else (if, concurrency, continue-on-error, needs,
-# permissions) is a change to the job this test has not reviewed.
-JOB_KEYS = %w[name runs-on timeout-minutes strategy env steps].freeze
+# The keys the three moved jobs use, plus two that cannot skip, cancel or soften the job:
+# permissions (a missing permission fails a step, loudly) and defaults, when it sets only
+# run.working-directory, which the derivation reads (a default shell is not: the check parses
+# every run: as bash, and a shell without -e would let a failing command pass). Anything else
+# (if, concurrency, continue-on-error, needs) is a change to the job this test has not
+# reviewed.
+JOB_KEYS = %w[name runs-on timeout-minutes strategy env steps permissions defaults].freeze
 EVENT_OR_REF = /\bgithub\.(event_name|event\b|ref\b|ref_name|ref_type|base_ref|head_ref)/.freeze
 PUSH_BRANCHES = %w[dev main].freeze
 # ci-public.yml's block (#1767): a newer push to a pull request cancels the older run; push runs
@@ -668,8 +673,12 @@ def derive_inputs(rel, doc, job)
   steps = job["steps"] || []
   wf_env = doc["env"].is_a?(Hash) ? doc["env"] : {}
   job_env = job["env"].is_a?(Hash) ? job["env"] : {}
-  default_wd = ((job["defaults"] || {})["run"] || {})["working-directory"] ||
-               ((doc["defaults"] || {})["run"] || {})["working-directory"]
+  # A step's working-directory, else the job's default, else the workflow's. Rule 2 allows a
+  # job-level defaults block only when it sets nothing but this.
+  default_wd = [job, doc].map do |holder|
+    d = holder["defaults"]
+    d.is_a?(Hash) && d["run"].is_a?(Hash) ? d["run"]["working-directory"] : nil
+  end.compact.first
   npm_dirs = []
   built = {}
   combos.each do |combo|
@@ -1020,6 +1029,13 @@ SIDE.each do |rel, job_id, name_prefix|
       # run on dev and main, the net for every input this check cannot derive.
       extra = job.keys.map(&:to_s) - JOB_KEYS
       errors << "job #{job_id} has #{extra.inspect}, want only keys from #{JOB_KEYS.inspect}" unless extra.empty?
+      if job.key?("defaults")
+        d = job["defaults"]
+        run = d.is_a?(Hash) ? d["run"] : nil
+        unless d.is_a?(Hash) && d.keys == ["run"] && run.is_a?(Hash) && run.keys == ["working-directory"] && run["working-directory"].is_a?(String)
+          errors << "job #{job_id} has defaults #{d.inspect}, want only run.working-directory, the one default the check derives"
+        end
+      end
       Array(job["steps"]).each_with_index do |step, idx|
         cond = step.is_a?(Hash) ? step["if"].to_s : ""
         next unless cond =~ EVENT_OR_REF
@@ -1713,6 +1729,27 @@ begin_case 'a cd inside a bash -c script moves the later commands of that script
 apply create scripts/tests/new-smoke.cjs $'process.exit(0);\n'
 apply wf-add-step "$NODE_WF" node-runtime-images "{name: New smoke, run: \"bash -c 'cd scripts/tests && node new-smoke.cjs'\"}"
 expect_rejected "scripts/tests/new-smoke.cjs (named in the run: of step 'New smoke') is not covered"
+
+begin_case 'permissions on a side job'
+apply wf-set "$EGRESS_WF" jobs.nginx-egress-proxy-tls.permissions '{contents: read}'
+expect_passes
+
+begin_case 'a job-level continue-on-error'
+apply wf-set "$EGRESS_WF" jobs.nginx-egress-proxy-tls.continue-on-error 'true'
+expect_rejected 'job nginx-egress-proxy-tls has ["continue-on-error"], want only keys from'
+
+begin_case 'a job default working directory'
+apply wf-set "$EGRESS_WF" jobs.nginx-egress-proxy-tls.defaults '{run: {working-directory: host-context-controller}}'
+expect_passes
+
+begin_case 'a job default working directory is an input'
+apply create scripts/newdir/data.txt $'x\n'
+apply wf-set "$EGRESS_WF" jobs.nginx-egress-proxy-tls.defaults '{run: {working-directory: scripts/newdir}}'
+expect_rejected "scripts/newdir (named in working-directory of step 'Run egress proxy TLS contract') is not covered"
+
+begin_case 'a job default shell'
+apply wf-set "$EGRESS_WF" jobs.nginx-egress-proxy-tls.defaults '{run: {shell: "bash {0}"}}'
+expect_rejected 'want only run.working-directory, the one default the check derives'
 
 if [ "$CASES_FAILED" -ne 0 ]; then
   echo "FAIL - $CASES_FAILED mutation case(s) did not behave" >&2
