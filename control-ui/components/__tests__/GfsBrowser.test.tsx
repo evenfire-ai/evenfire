@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { EventEmitter } from 'node:events'
+import { buildGfsResourceLinks } from '@clerum/desktop-app-links'
 import { normalizeGfsResourceName } from '@clerum/gfs-interaction-policy'
 import { GFS_FILE_UPLOAD_PROTOCOL_MAX_BYTES } from '@constants/gfsFileUpload'
 import { GFS_IMAGE_PREVIEW_MAX_BYTES } from '@constants/gfsImagePreview'
@@ -31,7 +32,8 @@ import {
   closeActiveEntityChangeStreams,
   streamEntityChanges,
 } from '../../../control-api/src/routes/entityChangeStream.js'
-import { toResolveView } from '../../../control-api/src/routes/gfs/resolve.js'
+import { linksToHttp } from '../../../control-api/src/routes/gfs/links.js'
+import { resolveUriToHttp, toResolveView } from '../../../control-api/src/routes/gfs/resolve.js'
 import { GfsBrowser } from '../GfsBrowser'
 import { ToastProvider } from '../Toast'
 
@@ -59,6 +61,10 @@ vi.mock('@lib/api', () => ({
   isSilentApiError: () => false,
   putGfsGrant: vi.fn(),
 }))
+
+// Keeps the never-answering links request from stalling the suite for the
+// production timeout; the abort path is the same at any duration.
+vi.mock('@constants/gfsShareLink', () => ({ GFS_SHARE_LINK_TIMEOUT_MS: 50 }))
 
 vi.mock('@lib/gfsFileUpload', async importOriginal => ({
   ...(await importOriginal<typeof import('@lib/gfsFileUpload')>()),
@@ -292,6 +298,109 @@ function listedFolder(resourceId: string, name: string, path: string, version: n
   })
 }
 
+const PROFILE_UI_BASE = 'https://profile.example.test'
+const actualApi = await vi.importActual<typeof import('@lib/api')>('@lib/api')
+
+function listedFile(resourceId: string, name: string) {
+  return toChildView('main', {
+    resourceId,
+    name,
+    kind: 'file',
+    pathCache: `/${name}`,
+    bytes: 1,
+    version: 1,
+    updatedAt: '2026-09-28T00:00:00.000Z',
+  })
+}
+
+type ShareLinksRoute =
+  | { base: string; allowLocalOnly?: boolean; answerAfter?: Promise<void> }
+  | { networkError: true }
+  | { status: 401 }
+  | { neverAnswers: true }
+
+/**
+ * Serve `/api/v1/gfs/links` through the real control-ui client over a fetch
+ * that answers with control-api's own route producer, so the status and body
+ * the browser sees are what the backend emits for that configuration.
+ */
+function serveShareLinks(route: ShareLinksRoute): void {
+  const streamFetch = globalThis.fetch
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(String(input), 'http://control-ui.test')
+      if (!url.pathname.endsWith('/api/v1/gfs/links')) return streamFetch(input, init)
+      if ('networkError' in route) throw new TypeError('Failed to fetch')
+      if ('neverAnswers' in route) {
+        return new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener(
+            'abort',
+            () => reject(new DOMException('The operation was aborted.', 'AbortError')),
+            { once: true }
+          )
+        })
+      }
+      if ('status' in route) {
+        return new Response(JSON.stringify({ error: 'unauthorized' }), { status: route.status })
+      }
+      await route.answerAfter
+      const result = linksToHttp(
+        url.searchParams.get('uri') ?? undefined,
+        route.base,
+        route.allowLocalOnly ?? false
+      )
+      return new Response(JSON.stringify(result.body), {
+        status: result.status,
+        headers: { 'content-type': 'application/json' },
+      })
+    })
+  )
+}
+
+class FakeClipboardItem {
+  constructor(readonly items: Record<string, Promise<Blob>>) {}
+}
+
+function readBlob(blob: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader()
+    reader.onload = () => resolve(String(reader.result))
+    reader.onerror = () => reject(reader.error)
+    reader.readAsText(blob)
+  })
+}
+
+const originalClipboardDescriptor = Object.getOwnPropertyDescriptor(navigator, 'clipboard')
+
+function restoreClipboard() {
+  if (originalClipboardDescriptor) {
+    Object.defineProperty(navigator, 'clipboard', originalClipboardDescriptor)
+  } else {
+    delete (navigator as { clipboard?: unknown }).clipboard
+  }
+}
+
+function stubClipboard() {
+  const writeText = vi.fn(async (_text: string) => undefined)
+  Object.defineProperty(navigator, 'clipboard', {
+    configurable: true,
+    value: { writeText },
+  })
+  return writeText
+}
+
+async function copyLinkOf(resourceName: string) {
+  await openResourceMenu(resourceName)
+  fireEvent.click(screen.getByRole('menuitem', { name: 'Share' }))
+  fireEvent.click(
+    within(screen.getByRole('menu', { name: `Share options for ${resourceName}` })).getByRole(
+      'menuitem',
+      { name: 'Copy link' }
+    )
+  )
+}
+
 describe('GfsBrowser', () => {
   beforeEach(() => {
     controlApiProducer.isEntityChangeCursor.mockImplementation((value: string) =>
@@ -388,6 +497,7 @@ describe('GfsBrowser', () => {
   afterEach(() => {
     closeActiveEntityChangeStreams()
     vi.unstubAllGlobals()
+    restoreClipboard()
   })
 
   it('loads the root tree and renders directories + files', async () => {
@@ -3941,6 +4051,190 @@ describe('GfsBrowser', () => {
 
     expect(await screen.findByText('Showing the first 1 item.')).toBeTruthy()
     expect(screen.getByRole('button', { name: 'Load more' })).toBeTruthy()
+  })
+
+  describe('Copy link', () => {
+    const report = listedFile('44444444-4444-4444-4444-444444444444', 'report.md')
+
+    function renderWithRoot(items: unknown[]) {
+      mockApiGet.mockImplementation(
+        async (
+          path: string,
+          query?: Record<string, string | undefined>,
+          options?: Parameters<typeof actualApi.apiGet>[2]
+        ) => {
+          if (path === '/api/v1/gfs/links') return actualApi.apiGet(path, query, options)
+          if (path === '/api/v1/gfs/tree') return { items, nextCursor: null }
+          return { items: [], nextCursor: null }
+        }
+      )
+      renderBrowser()
+    }
+
+    it('copies the web link and says a link was copied when control-api can mint one', async () => {
+      serveShareLinks({ base: PROFILE_UI_BASE })
+      const writeText = stubClipboard()
+      renderWithRoot([report])
+
+      await copyLinkOf('report.md')
+
+      const { webLink } = buildGfsResourceLinks(PROFILE_UI_BASE, report.gfsUri)
+      expect(await screen.findByText('EvenDrive link copied.')).toBeTruthy()
+      expect(writeText).toHaveBeenCalledTimes(1)
+      expect(writeText).toHaveBeenCalledWith(webLink)
+      expect(screen.queryByText('EvenDrive ID copied.')).toBeNull()
+    })
+
+    it.each<[string, ShareLinksRoute]>([
+      ['the Profile UI base is unconfigured (503)', { base: '' }],
+      ['the Profile UI base is local-only (503)', { base: 'http://127.0.0.1:3001' }],
+      ['the request fails on the network', { networkError: true }],
+      ['the session expired (401)', { status: 401 }],
+    ])('copies the gfs:// ID and says so when %s', async (_label, route) => {
+      serveShareLinks(route)
+      const writeText = stubClipboard()
+      renderWithRoot([report])
+
+      await copyLinkOf('report.md')
+
+      expect(await screen.findByText('EvenDrive ID copied.')).toBeTruthy()
+      expect(writeText).toHaveBeenCalledTimes(1)
+      expect(writeText).toHaveBeenCalledWith(report.gfsUri)
+      expect(screen.queryByText('EvenDrive link copied.')).toBeNull()
+    })
+
+    it('writes to the clipboard inside the click, before control-api answers', async () => {
+      // Safari only accepts a clipboard write that starts inside the user
+      // gesture, so the write must be issued before the links request settles.
+      let answer: () => void = () => undefined
+      serveShareLinks({
+        base: PROFILE_UI_BASE,
+        answerAfter: new Promise<void>(resolve => {
+          answer = resolve
+        }),
+      })
+      vi.stubGlobal('ClipboardItem', FakeClipboardItem)
+      const write = vi.fn(async (_items: FakeClipboardItem[]) => undefined)
+      const writeText = vi.fn(async (_text: string) => undefined)
+      Object.defineProperty(navigator, 'clipboard', {
+        configurable: true,
+        value: { write, writeText },
+      })
+      renderWithRoot([report])
+
+      await copyLinkOf('report.md')
+
+      expect(write).toHaveBeenCalledTimes(1)
+      expect(screen.queryByText('EvenDrive link copied.')).toBeNull()
+      answer()
+
+      const { webLink } = buildGfsResourceLinks(PROFILE_UI_BASE, report.gfsUri)
+      expect(await screen.findByText('EvenDrive link copied.')).toBeTruthy()
+      const [item] = write.mock.calls[0]![0]
+      expect(await readBlob(await item!.items['text/plain']!)).toBe(webLink)
+      expect(writeText).not.toHaveBeenCalled()
+    })
+
+    it('gives up on a control-api that never answers and copies the gfs:// ID', async () => {
+      serveShareLinks({ neverAnswers: true })
+      const writeText = stubClipboard()
+      renderWithRoot([report])
+
+      await copyLinkOf('report.md')
+
+      expect(await screen.findByText('EvenDrive ID copied.')).toBeTruthy()
+      expect(writeText).toHaveBeenCalledWith(report.gfsUri)
+      expect(screen.queryByText('EvenDrive link copied.')).toBeNull()
+    })
+
+    it('copies the gfs:// ID when control-api rejects the URI (400)', async () => {
+      // A non-canonical rid is the shape the route answers `uri_invalid` for.
+      const legacy = child('legacy.md', 'file', 7)
+      serveShareLinks({ base: PROFILE_UI_BASE })
+      const writeText = stubClipboard()
+      renderWithRoot([legacy])
+
+      await copyLinkOf('legacy.md')
+
+      expect(await screen.findByText('EvenDrive ID copied.')).toBeTruthy()
+      expect(writeText).toHaveBeenCalledWith(legacy.gfsUri)
+      expect(screen.queryByText('EvenDrive link copied.')).toBeNull()
+    })
+
+    it('reports a failed clipboard write without claiming anything was copied', async () => {
+      serveShareLinks({ base: PROFILE_UI_BASE })
+      Object.defineProperty(navigator, 'clipboard', {
+        configurable: true,
+        value: { writeText: vi.fn(async () => Promise.reject(new Error('denied'))) },
+      })
+      renderWithRoot([report])
+
+      await copyLinkOf('report.md')
+
+      expect(await screen.findByText('Could not copy to the clipboard.')).toBeTruthy()
+      expect(screen.queryByText('EvenDrive link copied.')).toBeNull()
+      expect(screen.queryByText('EvenDrive ID copied.')).toBeNull()
+    })
+  })
+
+  describe('Open EvenDrive link', () => {
+    const folder = listedFolder('55555555-5555-5555-5555-555555555555', 'shared', '/shared', 3)
+    const resolvedShared = {
+      resourceId: folder.resourceId,
+      drive: 'main',
+      name: folder.name,
+      kind: 'directory',
+      pathCache: folder.path,
+      bytes: 0,
+      version: folder.version,
+      updatedAt: folder.updatedAt,
+    }
+    const resolveStore = {
+      getByRid: async (_drive: string, rid: string) => (rid === folder.rid ? resolvedShared : null),
+      getByPath: async () => null,
+    }
+    const links = buildGfsResourceLinks(PROFILE_UI_BASE, folder.gfsUri)
+
+    it.each([
+      ['gfs:// ID', folder.gfsUri],
+      ['Profile UI web link', links.webLink],
+      ['evenfire:// link', links.deepLink],
+    ])('opens the folder from a pasted %s', async (_label, pasted) => {
+      const other = listedFolder('66666666-6666-6666-6666-666666666666', 'other', '/other', 1)
+      mockApiGet.mockImplementation(
+        async (path: string, query?: Record<string, string | undefined>) => {
+          if (path === '/api/v1/gfs/tree') return { items: [other], nextCursor: null }
+          if (path === '/api/v1/gfs/resolve') {
+            const result = await resolveUriToHttp(resolveStore, query?.uri)
+            if (result.status !== 200) throw new Error(`resolve ${result.status}`)
+            return result.body
+          }
+          return { items: [], nextCursor: null }
+        }
+      )
+      renderBrowser()
+
+      fireEvent.click(await screen.findByRole('button', { name: 'other' }))
+      const breadcrumb = screen.getByRole('navigation', { name: 'Breadcrumb' })
+      fireEvent.click(await within(breadcrumb).findByRole('button', { name: 'Actions for other' }))
+      fireEvent.click(screen.getByRole('menuitem', { name: 'Open EvenDrive link' }))
+      const dialog = await screen.findByRole('dialog', { name: 'Open EvenDrive link' })
+      expect(dialog.textContent).toContain('web link')
+      expect(dialog.textContent).toContain('evenfire://')
+      expect(within(dialog).getByLabelText('EvenDrive link').getAttribute('placeholder')).toContain(
+        '/open/files?uri='
+      )
+      fireEvent.change(within(dialog).getByLabelText('EvenDrive link'), {
+        target: { value: pasted },
+      })
+      fireEvent.click(within(dialog).getByRole('button', { name: 'Open' }))
+
+      await waitFor(() =>
+        expect(within(breadcrumb).getByRole('button', { name: 'shared' })).toBeTruthy()
+      )
+      expect(mockApiGet).toHaveBeenCalledWith('/api/v1/gfs/resolve', { uri: pasted })
+      expect(screen.queryByRole('dialog', { name: 'Open EvenDrive link' })).toBeNull()
+    })
   })
 })
 
