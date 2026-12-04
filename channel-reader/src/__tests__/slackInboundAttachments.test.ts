@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createRequire } from 'node:module'
+import net from 'node:net'
 import type { AddressInfo } from 'node:net'
 import path from 'node:path'
 import { SlackAdapter } from '../channels/slack'
@@ -1399,8 +1400,16 @@ describe('R2-L1 · Slack files.info runs on a bounded client', () => {
     await adapter.connect({ slackBotToken: SLACK_TOKEN })
 
     expect(vi.mocked(WebClient).mock.calls).toEqual([
-      [SLACK_TOKEN],
-      [SLACK_TOKEN, { timeout: 15000, retryConfig: { retries: 0 }, rejectRateLimitedCalls: true }],
+      [SLACK_TOKEN, { attachOriginalToWebAPIRequestError: false }],
+      [
+        SLACK_TOKEN,
+        {
+          attachOriginalToWebAPIRequestError: false,
+          timeout: 15000,
+          retryConfig: { retries: 0 },
+          rejectRateLimitedCalls: true,
+        },
+      ],
     ])
     expect(slackState.instances).toHaveLength(2)
     const [shared, fileInfo] = slackState.instances as [
@@ -1450,8 +1459,8 @@ describe('RD7 · a failed Slack files.info lookup logs its reason', () => {
     const client = slackState.instances[1]!
     const fetchMock = vi.fn()
     vi.stubGlobal('fetch', fetchMock)
-    // The raw error carries the token, the file URL, the file id and the filename,
-    // so logging the error object or its message would fail the leak checks below.
+    // The raw error carries fixture values that the checks below must not find in the
+    // log, so logging the error object or its message would fail them.
     client.files.info.mockRejectedValueOnce(
       Object.assign(
         new Error(`An API error occurred: file_not_found (${SLACK_TOKEN} ${RD7_FILE_URL})`),
@@ -1520,5 +1529,114 @@ describe('RD7 · a failed Slack files.info lookup logs its reason', () => {
     })
     expect(fetchMock).not.toHaveBeenCalled()
     expect(warn).not.toHaveBeenCalled()
+  })
+})
+
+describe('CR-02 · a failed Slack file download logs its reason', () => {
+  const CR02_FILE_URL = 'https://files.slack.com/files-pri/T123-F_CR02/cr02-report.pdf'
+
+  // A direct private URL with no files.info step, so the download hop is the first call.
+  const cr02Descriptor: ProviderAttachmentDescriptorV1 = {
+    providerAttachmentId: 'F_CR02',
+    filename: 'cr02-report.pdf',
+    declaredMediaType: 'application/pdf',
+    reportedSizeBytes: 100,
+    downloadRef: {
+      provider: 'slack',
+      fileId: 'F_CR02',
+      fileAccess: 'visible',
+      urlPrivateDownload: CR02_FILE_URL,
+    },
+  }
+
+  function listenLocal(server: net.Server): Promise<string> {
+    return new Promise<string>((resolve, reject) => {
+      server.once('error', reject)
+      server.listen(0, '127.0.0.1', () => {
+        server.off('error', reject)
+        const { address, port } = server.address() as AddressInfo
+        resolve(`http://${address}:${port}/f`)
+      })
+    })
+  }
+
+  function closeLocal(server: net.Server): Promise<void> {
+    return new Promise<void>(resolve => server.close(() => resolve()))
+  }
+
+  // Real undici rejections, taken before fetch is stubbed.
+  async function refusedRejection(realFetch: typeof fetch): Promise<unknown> {
+    const server = net.createServer()
+    const url = await listenLocal(server)
+    await closeLocal(server)
+    return realFetch(url).catch((e: unknown) => e)
+  }
+
+  async function timeoutRejection(realFetch: typeof fetch): Promise<unknown> {
+    const sockets: net.Socket[] = []
+    const server = net.createServer(socket => {
+      sockets.push(socket)
+    })
+    const url = await listenLocal(server)
+    try {
+      return await realFetch(url, { signal: AbortSignal.timeout(50) }).catch((e: unknown) => e)
+    } finally {
+      for (const socket of sockets) socket.destroy()
+      await closeLocal(server)
+    }
+  }
+
+  async function downloadWithRejectedFetch(rejection: unknown) {
+    const adapter = new SlackAdapter(null)
+    await adapter.connect({ slackBotToken: SLACK_TOKEN })
+    const fetchMock = vi.fn().mockRejectedValueOnce(rejection)
+    vi.stubGlobal('fetch', fetchMock)
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+
+    const result = await adapter.downloadAttachment(cr02Descriptor)
+
+    expect(result).toEqual({
+      ok: false,
+      code: 'provider_download_failed',
+      message: 'Network error while downloading Slack file.',
+      retryable: true,
+    })
+    // Liveness: the download hop ran once against the Slack URL with its header.
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(fetchMock).toHaveBeenCalledWith(
+      CR02_FILE_URL,
+      expect.objectContaining({
+        headers: expect.objectContaining({ authorization: expect.any(String) }),
+      })
+    )
+    expect(warn).toHaveBeenCalledTimes(1)
+    const args = warn.mock.calls[0]!
+    for (const arg of args) expect(typeof arg).toBe('string')
+    const logged = args.join(' ')
+    for (const value of [SLACK_TOKEN, 'Bearer', CR02_FILE_URL, 'F_CR02', 'cr02-report.pdf']) {
+      expect(logged).not.toContain(value)
+    }
+    return logged
+  }
+
+  it('CR02-T1 · a refused connection keeps its result and warns once with the error name and code', async () => {
+    const rejection = await refusedRejection(globalThis.fetch)
+    expect(rejection).toBeInstanceOf(TypeError)
+
+    const logged = await downloadWithRejectedFetch(rejection)
+
+    expect(logged).toContain('[Slack]')
+    expect(logged).toContain('TypeError')
+    expect(logged).toContain('ECONNREFUSED')
+  })
+
+  it('CR02-T2 · a timed-out download keeps its result and warns once with the error name', async () => {
+    const rejection = await timeoutRejection(globalThis.fetch)
+    expect((rejection as Error).name).toBe('TimeoutError')
+
+    const logged = await downloadWithRejectedFetch(rejection)
+
+    expect(logged).toContain('[Slack]')
+    expect(logged).toContain('TimeoutError')
   })
 })
