@@ -107,6 +107,13 @@ describe('logCaughtError', () => {
     })
 
     it('adds no cause key when the error wraps nothing', () => {
+      // Witness: the same error is logged with a cause once it wraps a failure with a code.
+      const wrapping = logged(
+        Object.assign(new Error('plain'), { cause: { code: 'ECONNREFUSED' } })
+      )
+      expect(wrapping.line.cause).toBe('ECONNREFUSED')
+      vi.restoreAllMocks()
+
       const { line } = logged(new Error('plain'))
 
       expect(line.message).toBe('plain')
@@ -133,6 +140,11 @@ describe('logCaughtError', () => {
     })
 
     it('adds no cause key when the cause code is not a string', () => {
+      // Witness: the same code as a string is logged as cause.
+      const text = logged(Object.assign(new TypeError('fetch failed'), { cause: { code: '42' } }))
+      expect(text.line.cause).toBe('42')
+      vi.restoreAllMocks()
+
       const { line } = logged(Object.assign(new TypeError('fetch failed'), { cause: { code: 42 } }))
 
       expect(line.name).toBe('TypeError')
@@ -140,6 +152,13 @@ describe('logCaughtError', () => {
     })
 
     it('adds no cause key when the cause is not an object', () => {
+      // Witness: the same text as the code of an object cause is logged as cause.
+      const nested = logged(
+        Object.assign(new TypeError('fetch failed'), { cause: { code: 'text' } })
+      )
+      expect(nested.line.cause).toBe('text')
+      vi.restoreAllMocks()
+
       const { line } = logged(Object.assign(new TypeError('fetch failed'), { cause: 'text' }))
 
       expect(line.name).toBe('TypeError')
