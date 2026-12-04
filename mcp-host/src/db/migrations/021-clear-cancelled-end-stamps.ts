@@ -13,10 +13,11 @@
  * waiting, and still in use, was therefore deleted with its messages once the
  * stamp aged past the retention window.
  *
- * `'cancelled'` had one production writer, that cancel write. It never lands on
- * an `ended` row (`updateSessionState` skips them, and ending a row overwrites
- * the reason), so `state != 'ended'` excludes nothing that exists; it states
- * the intent. Both columns are cleared because the same write set both.
+ * `'cancelled'` had one production writer, that cancel write. The same write
+ * set `state` to the conversation's state, which is `idle` after a cancel, and
+ * ending a row later overwrites the reason, so no `ended` row carries
+ * `'cancelled'`: `state != 'ended'` excludes nothing that exists; it states the
+ * intent. Both columns are cleared because the same write set both.
  *
  * `down` is empty: a data repair has no inverse.
  */

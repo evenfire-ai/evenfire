@@ -1841,7 +1841,7 @@ describe('Channel attachment approval resume, revocation, races & scoping (S38, 
     expect(parseSessionKey('foo:bar')).toBeNull()
   })
 
-  it('T-R2A-01, T-R2A-02 & T-R2A-03: reconcile aborts processing tasks before its first await, completeWithStaticResponse guards identity abort, and SQLite refuses ended-session resurrection', async () => {
+  it('T-R2A-01, T-R2A-02 & T-R2A-03: reconcile aborts processing tasks before its first await, completeWithStaticResponse guards identity abort, and SQLite updateSessionState refuses ended-session resurrection', async () => {
     const pod = buildPod({
       dbPath,
       tmpDir,
