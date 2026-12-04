@@ -117,9 +117,6 @@ export interface SuspendedEvent {
   alwaysApproveAllowed?: false
   /** Shell card buttons. Omitted when this suspension is not a shell card. */
   shellCard?: ShellCardDescriptor
-  /** Epoch ms at which this pause expires: the pause's single stamp, the same
-   *  value as the stored row and the poll answer's `approval.expiresAt`. */
-  expiresAt: number
   /** Sanitized, bounded input for human review; never used to resume execution. */
   inputPreview?: ApprovalInputPreview
 }

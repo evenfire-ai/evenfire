@@ -78,10 +78,7 @@ describe('Gap 3 — tool:approval_granted via core SimpleEventEmitter', () => {
   beforeEach(() => {
     vi.clearAllMocks()
     queue = new MessageQueue()
-    agent = new AgentStateMachine(queue, new TaskLifecycle(), {
-      autoStart: false,
-      approvalLifetimeMs: 604_800_000,
-    })
+    agent = new AgentStateMachine(queue, new TaskLifecycle(), { autoStart: false })
     const mockProvider = {
       completeSingleTurn: vi.fn(),
       completeSingleTurnWithTools: vi.fn(),
@@ -173,10 +170,7 @@ describe('Gap 3 — tool:approval_denied via core SimpleEventEmitter', () => {
   beforeEach(() => {
     vi.clearAllMocks()
     queue = new MessageQueue()
-    agent = new AgentStateMachine(queue, new TaskLifecycle(), {
-      autoStart: false,
-      approvalLifetimeMs: 604_800_000,
-    })
+    agent = new AgentStateMachine(queue, new TaskLifecycle(), { autoStart: false })
     const mockProvider = {
       completeSingleTurn: vi.fn(),
       completeSingleTurnWithTools: vi.fn(),
@@ -226,10 +220,7 @@ describe('Gap 3 — state:changed via core SimpleEventEmitter', () => {
   beforeEach(() => {
     vi.clearAllMocks()
     queue = new MessageQueue()
-    agent = new AgentStateMachine(queue, new TaskLifecycle(), {
-      autoStart: false,
-      approvalLifetimeMs: 604_800_000,
-    })
+    agent = new AgentStateMachine(queue, new TaskLifecycle(), { autoStart: false })
     const mockProvider = {
       completeSingleTurn: vi.fn(),
       completeSingleTurnWithTools: vi.fn(),
@@ -295,10 +286,7 @@ describe('Gap 3 — task:completed via core SimpleEventEmitter', () => {
   beforeEach(() => {
     vi.clearAllMocks()
     queue = new MessageQueue()
-    agent = new AgentStateMachine(queue, new TaskLifecycle(), {
-      autoStart: false,
-      approvalLifetimeMs: 604_800_000,
-    })
+    agent = new AgentStateMachine(queue, new TaskLifecycle(), { autoStart: false })
     const mockProvider = {
       completeSingleTurn: vi.fn(),
       completeSingleTurnWithTools: vi.fn(),
@@ -394,10 +382,7 @@ describe('Gap 3 — task:completed via core SimpleEventEmitter', () => {
 describe('Gap 3 — complete AgentEventType coverage via getCoreEvents()', () => {
   it('should expose getCoreEvents() method that returns a SimpleEventEmitter', () => {
     const queue = new MessageQueue()
-    const agent = new AgentStateMachine(queue, new TaskLifecycle(), {
-      autoStart: false,
-      approvalLifetimeMs: 604_800_000,
-    })
+    const agent = new AgentStateMachine(queue, new TaskLifecycle(), { autoStart: false })
     const coreEvents = agent.getCoreEvents()
 
     expect(coreEvents).toBeDefined()
@@ -408,10 +393,7 @@ describe('Gap 3 — complete AgentEventType coverage via getCoreEvents()', () =>
 
   it('should accept subscriptions for all 14 AgentEventType values', () => {
     const queue = new MessageQueue()
-    const agent = new AgentStateMachine(queue, new TaskLifecycle(), {
-      autoStart: false,
-      approvalLifetimeMs: 604_800_000,
-    })
+    const agent = new AgentStateMachine(queue, new TaskLifecycle(), { autoStart: false })
     const coreEvents = agent.getCoreEvents()
 
     const allTypes: AgentEventType[] = [
@@ -461,10 +443,7 @@ describe('PR #291 follow-up — approval events reach Node EE subscribers', () =
   beforeEach(() => {
     vi.clearAllMocks()
     queue = new MessageQueue()
-    agent = new AgentStateMachine(queue, new TaskLifecycle(), {
-      autoStart: false,
-      approvalLifetimeMs: 604_800_000,
-    })
+    agent = new AgentStateMachine(queue, new TaskLifecycle(), { autoStart: false })
     const mockProvider = {
       completeSingleTurn: vi.fn(),
       completeSingleTurnWithTools: vi.fn(),

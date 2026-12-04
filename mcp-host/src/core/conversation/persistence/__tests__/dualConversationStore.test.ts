@@ -15,7 +15,6 @@ describe('DualConversationStore — dual-write parity', () => {
       const conv = await manager.getOrCreate('u-1:rpc:a:default')
       await manager.startTurn(conv, 'hello', 'test-task')
       await manager.suspendForApproval(conv, {
-        expiresAt: Date.now() + 604_800_000,
         request_id: 'req-parity',
         tool_name: 'shell_exec',
         tool_call_id: 'tc-parity',

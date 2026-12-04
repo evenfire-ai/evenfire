@@ -239,7 +239,6 @@ it('keeps the exact workspace receipt through same-batch image suspension, SQLit
       autoStart: true,
       taskDelay: 0,
       approvalTimeout: 30_000,
-      approvalLifetimeMs: 604_800_000,
     },
     coreEvents: new SimpleEventEmitter(),
     cronScheduler: null,

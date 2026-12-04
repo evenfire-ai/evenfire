@@ -76,7 +76,6 @@ describe('approval scope across a restart', () => {
     const g = gate()
     const approval = card(new ApprovalController(conv, g, { forcedApprovalGate: g }))
     await managerA.suspendForApproval(conv, {
-      expiresAt: Date.now() + 604_800_000,
       ...approval,
       tool_call_id: 'tc-1',
       task_budget: BUDGET,
@@ -117,7 +116,6 @@ describe('approval scope across a restart', () => {
         const conv = await manager.getOrCreate(SESSION_KEY)
         await manager.startTurn(conv, 'first', 'task-0')
         await manager.suspendForApproval(conv, {
-          expiresAt: Date.now() + 604_800_000,
           request_id: 'req-0',
           tool_name: 'shell_exec',
           parameters: { command: 'ls' },

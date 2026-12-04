@@ -24,7 +24,7 @@ export type CanonicalReason =
   | 'dispatched'
   | 'user_requested'
   | 'system_shutdown'
-  | 'approval_timeout' // a pending approval reached its expiry stamp (stateMachine handleApprovalTimeout)
+  | 'approval_timeout' // reserved — see spec §3.4
   | 'natural'
   | 'denied_by_user'
   | `error:${string}` // e.g. 'error:LLM_INSUFFICIENT_QUOTA'

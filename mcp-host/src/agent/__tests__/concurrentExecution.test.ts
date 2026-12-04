@@ -58,7 +58,6 @@ function setupAgent() {
     autoStart: false,
     taskDelay: 0,
     approvalTimeout: 5000,
-    approvalLifetimeMs: 604_800_000,
   })
   agent.setLLMProvider({
     completeSingleTurn: vi.fn(),

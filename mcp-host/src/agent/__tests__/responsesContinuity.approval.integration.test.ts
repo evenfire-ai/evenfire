@@ -160,7 +160,6 @@ async function suspended() {
       autoStart: true,
       taskDelay: 0,
       approvalTimeout: 30_000,
-      approvalLifetimeMs: 604_800_000,
     },
     coreEvents: new SimpleEventEmitter(),
     cronScheduler: null,
@@ -233,10 +232,7 @@ describe('T-P3 (R-36) a credential reload during the suspension', () => {
     const queue = new MessageQueue()
     const lifecycle = new TaskLifecycle()
     queue.setLifecycle(lifecycle)
-    const agent = new AgentStateMachine(queue, lifecycle, {
-      autoStart: false,
-      approvalLifetimeMs: 604_800_000,
-    })
+    const agent = new AgentStateMachine(queue, lifecycle, { autoStart: false })
     const original = officialDriver([FIXTURE, 'v1-text-gpt-6.1-terra'])
     const reloaded = officialDriver(['v1-text-gpt-6.1-terra'])
     const mcp = weatherServer()

@@ -802,16 +802,6 @@ export interface PendingApproval {
    * Not a database column.
    */
   shellCard?: ShellCardDescriptor
-  /**
-   * Epoch ms at which this pause expires. Stamped once by the executor when the
-   * pause starts (`now + min(approvalLifetimeMs, approvalTimeout when > 0)`) and
-   * carried unchanged to the stored row (`pending_approvals.expires_at`, in
-   * seconds), the live approval entry and its timer, the SSE `suspended` event
-   * and the `tool:approval_needed` event. Rebuilt from the row after a restart.
-   * The store, the live registration and the SSE event refuse an approval
-   * without it.
-   */
-  expiresAt?: number
 }
 
 // ─── Loop Types ─────────────────────────────────────────────

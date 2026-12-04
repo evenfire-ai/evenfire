@@ -183,7 +183,6 @@ import {
 import { sourceMessageForResume } from './sourceMessageForResume'
 import { TaskExecutionBudget, TaskLimitError } from './taskExecutionBudget'
 import { TurnTimingRecorder } from './turnTiming'
-import { approvalPauseLifetimeMs } from './types'
 import type { AgentConfig, ExecutorFailoverSupport } from './types'
 
 // The tools that take a referenced folder as `parentResourceId`.
@@ -194,10 +193,6 @@ const FOLDER_WRITE_TOOLS = [
   GFS_SAVE_ATTACHMENT_TOOL,
 ] as const
 const GFS_LIST_TOOL = 'clerum__gfs_list'
-
-/** X16 — the answer when an approval's timer ends its pause. */
-const APPROVAL_EXPIRED_MESSAGE =
-  "This approval request expired, so I didn't run it. Ask again if you still need it."
 
 export type ExecutorState = 'processing' | 'waiting_approval' | 'completed' | 'failed'
 
@@ -1164,29 +1159,18 @@ export class TaskExecutor {
    * A denial fails safe: if recording it throws, the call is still cancelled
    * and the task still completes, then the error is rethrown so the caller can
    * report that the denial was not saved.
-   *
-   * `cause: 'expired'` (X16) is the approval's timer ending the pause: the
-   * answer says the request expired instead of naming a user denial.
    */
-  async deny(options?: {
-    record?: boolean
-    userId?: string
-    cause?: 'user' | 'expired'
-  }): Promise<void> {
+  async deny(options?: { record?: boolean; userId?: string }): Promise<void> {
     if (this.state !== 'waiting_approval' || !this.conversation) return
 
     const toolName = this.conversation.pending_approval?.tool_name || 'unknown'
-    const { cause, ...denyOptions } = options ?? {}
     try {
-      await this.deps.conversationManager.deny(this.conversation, options ? denyOptions : undefined)
+      await this.deps.conversationManager.deny(this.conversation, options)
     } finally {
       // Terminal SSE event emitted automatically when onComplete → queue.completeTask
       // → lifecycle.transition('completed') fires (SseProgressReporter subscription).
 
-      const denialMessage =
-        cause === 'expired'
-          ? APPROVAL_EXPIRED_MESSAGE
-          : `Tool \`${toolName}\` was denied by the user. The operation was not performed.`
+      const denialMessage = `Tool \`${toolName}\` was denied by the user. The operation was not performed.`
       if (this.task.responseCallback) {
         this.task.responseCallback({ response: denialMessage }).catch(err => {
           logger.error({ taskId: this.taskId, err }, 'Failed to send denial')
@@ -1588,10 +1572,6 @@ export class TaskExecutor {
         // rebuilds the file-reference pins and attachment metadata. The inline
         // bytes (dataBase64) never persist.
         result.approval.sourceMessage = sourceMessageForResume(this.task.sourceMessage)
-        // X13 — the pause's single expiry stamp. The row, the live approval
-        // entry and its timer, the SSE `suspended` event and the
-        // `tool:approval_needed` event all carry this one value.
-        result.approval.expiresAt = Date.now() + approvalPauseLifetimeMs(this.deps.config)
         // Durable write FIRST: under sqlite/dual the suspend can reject. We
         // must not tell the client "suspended" (SSE) or register the approval
         // before the durable state lands — otherwise a rejected write leaves a
@@ -1629,7 +1609,6 @@ export class TaskExecutor {
               shellCard: wire.shellCard,
               toolName: result.approval.tool_name,
               parameters: result.approval.parameters,
-              expiresAt: result.approval.expiresAt,
             }
           )
         }

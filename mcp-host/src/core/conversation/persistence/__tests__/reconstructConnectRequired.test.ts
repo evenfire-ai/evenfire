@@ -45,7 +45,6 @@ async function roundTrip(approval: PendingApproval): Promise<{
   // persistSuspend requires.
   await manager.startTurn(conv, 'do the thing', 'task-1')
 
-  approval.expiresAt = Date.now() + 604_800_000
   approval.task_budget = {
     elapsedActiveMs: 0,
     iterationsUsed: 1,

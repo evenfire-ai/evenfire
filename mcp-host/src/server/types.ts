@@ -188,9 +188,6 @@ export interface MessageResponse {
     alwaysApproveAllowed?: false
     /** Shell card buttons. Omitted when this suspension is not a shell card. */
     shellCard?: ShellCardDescriptor
-    /** Epoch ms at which the pause expires: the same stamp as the SSE
-     *  `suspended.expiresAt` and the stored row. */
-    expiresAt?: number
   }
 }
 
@@ -491,14 +488,14 @@ export type CancelResult = 'cancelled' | 'already_terminal' | 'not_found'
 /**
  * Handler for POST /v1/runtime/tasks/:taskId/cancel.
  *
- * Receives the taskId and the requester user id from the trusted rpc-proxy
- * edge caller. Returns whether the task was cancelled, was already terminal,
- * or was not found.
+ * Receives the taskId, an optional requesterUserId (from request body,
+ * mirrors approve/deny pattern), and returns whether the task was found
+ * and cancelled, was already in a terminal state, or was not found at all.
  *
  * Ownership check: if the record carries a submittedBy identity AND
- * requesterUserId is provided AND they differ, the handler returns
- * 'not_found' (not 403: do not leak task existence). It stays open when
- * either side is absent.
+ * requesterUserId is provided AND they differ,
+ * the handler returns 'not_found' (not 403 — don't leak task existence).
+ * Fail-open when either side is absent for back-compat.
  */
 export type CancelHandler = (
   taskId: string,

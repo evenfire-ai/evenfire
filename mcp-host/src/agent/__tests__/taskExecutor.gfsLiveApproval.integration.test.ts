@@ -209,7 +209,6 @@ async function scenario(
       autoStart: true,
       taskDelay: 0,
       approvalTimeout: 30_000,
-      approvalLifetimeMs: 604_800_000,
     },
     coreEvents: new SimpleEventEmitter(),
     cronScheduler: new CronScheduler(new MessageQueue()),

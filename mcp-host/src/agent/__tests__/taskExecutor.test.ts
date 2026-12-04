@@ -206,7 +206,6 @@ function createDeps(overrides?: Partial<TaskExecutorDeps>): TaskExecutorDeps {
       autoStart: true,
       taskDelay: 0,
       approvalTimeout: 300000,
-      approvalLifetimeMs: 604_800_000,
     },
     modelName: 'test-model',
     approvalConfig: undefined,
@@ -4102,7 +4101,6 @@ describe('approval mode cancel during classify', () => {
         autoStart: false,
         taskDelay: 0,
         approvalTimeout: 0,
-        approvalLifetimeMs: 604_800_000,
       },
     })
     vi.mocked(runToolUseLoop).mockImplementation(realRunToolUseLoop)

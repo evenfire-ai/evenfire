@@ -80,7 +80,6 @@ describe('#666 R4-M2 — source message resume round-trip', () => {
       ],
     }
     const approval = {
-      expiresAt: Date.now() + 604_800_000,
       request_id: 'req-r4m2',
       tool_name: 'internal__do',
       parameters: {},
@@ -144,7 +143,6 @@ describe('#666 R4-M2 — source message resume round-trip', () => {
       providerIdentity: { provider: 'SENTINEL-666-identity' },
     } as unknown as Parameters<typeof sourceMessageForResume>[0]
     await handle.store.persistSuspend(conv, {
-      expiresAt: Date.now() + 604_800_000,
       request_id: 'req-real',
       tool_name: 'internal__do',
       parameters: {},
@@ -221,7 +219,6 @@ describe('#666 R4-M2 — source message resume round-trip', () => {
       ],
     } as unknown as Parameters<typeof sourceMessageForResume>[0]
     await manager.suspendForApproval(conv, {
-      expiresAt: Date.now() + 604_800_000,
       request_id: 'req-cold',
       tool_name: 'internal__do',
       parameters: {},
@@ -266,7 +263,6 @@ describe('#666 R4-M2 — source message resume round-trip', () => {
     const conv = await manager.getOrCreate(SESSION_KEY)
     await manager.startTurn(conv, 'read the notes', 'task-corrupt')
     await handle.store.persistSuspend(conv, {
-      expiresAt: Date.now() + 604_800_000,
       request_id: 'req-corrupt',
       tool_name: 'internal__do',
       parameters: {},
@@ -304,7 +300,6 @@ describe('#666 R4-M2 — source message resume round-trip', () => {
     const conv = await manager.getOrCreate(SESSION_KEY)
     await manager.startTurn(conv, 'legacy approval', 'task-legacy')
     await handle.store.persistSuspend(conv, {
-      expiresAt: Date.now() + 604_800_000,
       request_id: 'req-legacy',
       tool_name: 'internal__do',
       parameters: {},

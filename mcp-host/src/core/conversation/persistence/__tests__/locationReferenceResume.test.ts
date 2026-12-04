@@ -97,7 +97,6 @@ describe('folder reference across a cold restart', () => {
     })
     await manager.startTurn(conv, CONTENT, 'task-folder-resume')
     await manager.suspendForApproval(conv, {
-      expiresAt: Date.now() + 604_800_000,
       request_id: 'req-folder-resume',
       tool_name: 'internal__missing_tool',
       tool_call_id: 'tc-folder-resume',

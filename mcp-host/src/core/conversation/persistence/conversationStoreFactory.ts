@@ -34,6 +34,8 @@ export interface ConversationStoreFactoryOptions {
    * Set when the stateless lifecycle is enabled or `CLERUM_DB_BARRIER_MODE=full`.
    */
   barrierMode?: boolean
+  /** TTL for persisted pending-approval rows. Defaults to 7d inside the store. */
+  pendingApprovalTtlMs?: number
   /** Optional override for the compiled worker script path (used by tests). */
   workerScriptPath?: string
   /**
@@ -118,6 +120,7 @@ export function createConversationStore(
 
   const sqliteStore = new SqliteConversationStore(persistQueue, {
     cacheSize: opts.cacheSize,
+    pendingApprovalTtlMs: opts.pendingApprovalTtlMs,
   })
 
   if (opts.mode === 'sqlite') {

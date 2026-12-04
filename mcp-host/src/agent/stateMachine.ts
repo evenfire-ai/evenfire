@@ -217,9 +217,9 @@ export class AgentStateMachine extends EventEmitter {
     string,
     {
       taskId: string
-      timerId: ReturnType<typeof setTimeout>
+      timerId?: ReturnType<typeof setTimeout>
       registeredAt: Date
-      expiresAt: number
+      expiresAt?: number
       binding: ApprovalDecisionBinding
     }
   >()
@@ -782,22 +782,25 @@ export class AgentStateMachine extends EventEmitter {
     return null
   }
 
-  /**
-   * X14 — every pause has a live timer, armed from its single expiry stamp
-   * (the stamp already folds in `approvalTimeout`, see `approvalPauseLifetimeMs`).
-   * The lifetime is bounded at boot to 596 h, so the delay fits `setTimeout`.
-   */
   private makeApprovalTimeout(
     requestId: string,
-    expiresAt: number,
+    expiresAt: number | undefined,
     now: number
-  ): ReturnType<typeof setTimeout> {
-    return setTimeout(
-      () => {
+  ): ReturnType<typeof setTimeout> | undefined {
+    if (typeof expiresAt === 'number' && Number.isFinite(expiresAt)) {
+      return setTimeout(
+        () => {
+          this.handleApprovalTimeout(requestId)
+        },
+        Math.max(0, expiresAt - now)
+      )
+    }
+    if (this.config.approvalTimeout > 0) {
+      return setTimeout(() => {
         this.handleApprovalTimeout(requestId)
-      },
-      Math.max(0, expiresAt - now)
-    )
+      }, this.config.approvalTimeout)
+    }
+    return undefined
   }
 
   /**
@@ -852,12 +855,6 @@ export class AgentStateMachine extends EventEmitter {
     const rehydrated = await this.coldStartLoader.loadPendingApprovals(now)
     for (const entry of rehydrated) {
       if (!entry.session_key) throw new Error('rehydrated approval is missing its session key')
-      // X14 — the rebuilt pause keeps the row's stamp and its timer; a loader
-      // that surfaces no stamp is a defect, not a pause without an end.
-      const expiresAt = entry.expiresAt
-      if (typeof expiresAt !== 'number' || !Number.isFinite(expiresAt)) {
-        throw new Error(`Cannot rehydrate approval ${entry.request_id} without an expiry stamp`)
-      }
       // The persisted message has no inline file bytes (ResumeSourceMessage).
       // Task carries the wider incoming type; the readers of file attachments
       // check `dataBase64` at runtime (attachmentRead.ts) instead of assuming it.
@@ -878,8 +875,8 @@ export class AgentStateMachine extends EventEmitter {
       this.approvalMap.set(entry.request_id, {
         taskId: task.id,
         registeredAt: new Date(now),
-        expiresAt,
-        timerId: this.makeApprovalTimeout(entry.request_id, expiresAt, now),
+        expiresAt: entry.expiresAt,
+        timerId: this.makeApprovalTimeout(entry.request_id, entry.expiresAt, now),
         binding: this.buildApprovalBinding(sourceMessage, entry.session_key),
       })
     }
@@ -1093,13 +1090,8 @@ export class AgentStateMachine extends EventEmitter {
     approval: PendingApproval
   ): void {
     const now = Date.now()
-    // X13 — the executor stamped this pause once; the live entry and its timer
-    // take that stamp (a re-registration of the same request after a failed
-    // renewal keeps it). An unstamped approval is a producer defect.
-    const expiresAt = approval.expiresAt
-    if (typeof expiresAt !== 'number' || !Number.isFinite(expiresAt)) {
-      throw new Error(`Cannot register approval ${requestId} without an expiry stamp`)
-    }
+    const expiresAt =
+      this.config.approvalTimeout > 0 ? now + this.config.approvalTimeout : undefined
     const timerId = this.makeApprovalTimeout(requestId, expiresAt, now)
 
     this.approvalMap.set(requestId, {
@@ -1148,9 +1140,6 @@ export class AgentStateMachine extends EventEmitter {
       requestId: approval.request_id,
       userId,
       notification: notificationMsg,
-      // X15 — the pause's single stamp (epoch ms), so the stored approval and
-      // the poll answer carry the same expiry as the row and the stream.
-      expiresAt,
       // U5 — carry the connect discriminator and the grant eligibility down the
       // polling chain (messageHandler → pendingTaskResults → handleTaskResult),
       // from the same projection as the SSE `suspended` event.
@@ -1159,8 +1148,7 @@ export class AgentStateMachine extends EventEmitter {
   }
 
   /**
-   * Handle approval timeout: end the pause with the expiry answer (X16, the
-   * executor's `expired` cause) and clean up.
+   * Handle approval timeout: auto-deny the executor and clean up.
    */
   private handleApprovalTimeout(requestId: string): void {
     const entry = this.approvalMap.get(requestId)
@@ -1186,8 +1174,7 @@ export class AgentStateMachine extends EventEmitter {
     // downstream queue.completeTask become AlreadyTerminal no-ops.
     this.lifecycle.transition(entry.taskId, 'completed', 'approval_timeout')
 
-    // deny() propagates the expiry answer via responseCallback (X16: the
-    // `expired` cause, so the user is not told they denied it). Downstream
+    // deny() propagates denialMessage via responseCallback. Downstream
     // queue.completeTask → lifecycle.transition('completed', 'natural') is
     // AlreadyTerminal no-op. onComplete's activeExecutors.delete is a no-op
     // (already deleted above).
@@ -1197,7 +1184,7 @@ export class AgentStateMachine extends EventEmitter {
     // timeout handler returns promptly; errors are logged. Wrap in
     // Promise.resolve so legacy synchronous test doubles (which return void)
     // still flow through the same path.
-    Promise.resolve(executor.deny({ record: false, cause: 'expired' })).catch(err => {
+    Promise.resolve(executor.deny({ record: false })).catch(err => {
       logger.error({ err: err }, `executor.deny() raised after timeout:`)
     })
   }
@@ -1224,7 +1211,7 @@ export class AgentStateMachine extends EventEmitter {
       this.approvalMap.delete(requestId)
       return { success: false, error: 'Task is no longer awaiting approval' }
     }
-    if (entry.expiresAt <= Date.now()) {
+    if (entry.expiresAt !== undefined && entry.expiresAt <= Date.now()) {
       this.handleApprovalTimeout(requestId)
       return { success: false, error: 'Approval request has expired' }
     }
@@ -1319,7 +1306,7 @@ export class AgentStateMachine extends EventEmitter {
       this.approvalMap.delete(requestId)
       return { success: false, error: 'Task is no longer awaiting approval' }
     }
-    if (entry.expiresAt <= Date.now()) {
+    if (entry.expiresAt !== undefined && entry.expiresAt <= Date.now()) {
       this.handleApprovalTimeout(requestId)
       return { success: false, error: 'Approval request has expired' }
     }

@@ -117,7 +117,6 @@ describe('approval mode live config', () => {
     const agent = new AgentStateMachine(queue, lifecycle, {
       autoStart: false,
       approvalTimeout: 0,
-      approvalLifetimeMs: 604_800_000,
       maxTaskDuration: 30_000,
       maxToolCallsPerTask: 6,
       taskDelay: 0,
@@ -195,7 +194,6 @@ describe('approval mode live config', () => {
     const agent = new AgentStateMachine(queue, lifecycle, {
       autoStart: false,
       approvalTimeout: 0,
-      approvalLifetimeMs: 604_800_000,
       maxTaskDuration: 30_000,
       maxToolCallsPerTask: 6,
       taskDelay: 0,
@@ -253,7 +251,6 @@ describe('approval mode live config', () => {
     const agent = new AgentStateMachine(queue, lifecycle, {
       autoStart: false,
       approvalTimeout: 0,
-      approvalLifetimeMs: 604_800_000,
       maxTaskDuration: 30_000,
       maxToolCallsPerTask: 4,
       taskDelay: 0,
@@ -334,7 +331,6 @@ describe('approval mode live config', () => {
     const agent = new AgentStateMachine(queue, lifecycle, {
       autoStart: false,
       approvalTimeout: 0,
-      approvalLifetimeMs: 604_800_000,
       maxTaskDuration: 30_000,
       maxToolCallsPerTask: 4,
       taskDelay: 0,
@@ -485,7 +481,6 @@ describe('approver policy on a running channel session', () => {
     const agent = new AgentStateMachine(queue, lifecycle, {
       autoStart: false,
       approvalTimeout: 0,
-      approvalLifetimeMs: 604_800_000,
       maxTaskDuration: 30_000,
       maxToolCallsPerTask: 4,
       taskDelay: 0,
@@ -669,7 +664,6 @@ describe('approval config warnings', () => {
     return new AgentStateMachine(queue, lifecycle, {
       autoStart: false,
       approvalTimeout: 0,
-      approvalLifetimeMs: 604_800_000,
       maxTaskDuration: 30_000,
       maxToolCallsPerTask: 6,
       taskDelay: 0,

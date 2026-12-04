@@ -159,42 +159,30 @@ export class SseProgressReporter implements ProgressReporter {
   }
 
   // P1-1: takes only the server-derived displayName (not the raw tool_name).
-  // U5: an absent `reason` is the 'approval_required' gate. reason===
-  // 'connect_required' carries the oauth mcpServerName so the desktop can open
-  // the connect flow. `expiresAt` is the pause's single stamp (X13); an event
-  // without it throws, so no client ever sees a pause with no expiry.
+  // U5: `options` is ADDITIVE — absent → the legacy 'approval_required' gate,
+  // byte-identical to before. reason==='connect_required' carries the oauth
+  // mcpServerName so the desktop can open the connect flow.
   emitSuspended(
     displayName: string,
     requestId: string,
-    options: {
+    options?: {
       reason?: 'approval_required' | 'connect_required'
       mcpServerName?: string
       alwaysApproveAllowed?: false
       shellCard?: ShellCardDescriptor
       toolName?: string
       parameters?: Record<string, unknown>
-      expiresAt: number | undefined
     }
   ): void {
-    const expiresAt = options.expiresAt
-    if (typeof expiresAt !== 'number' || !Number.isFinite(expiresAt)) {
-      throw new Error(`Cannot emit suspended for ${requestId} without an expiry stamp`)
-    }
     if (this.completed) return
-    const reason = options.reason ?? 'approval_required'
-    const data: SuspendedEvent = {
-      taskId: this.taskId,
-      requestId,
-      displayName,
-      reason,
-      expiresAt,
-    }
+    const reason = options?.reason ?? 'approval_required'
+    const data: SuspendedEvent = { taskId: this.taskId, requestId, displayName, reason }
     if (reason === 'connect_required') {
-      if (options.mcpServerName) data.mcpServerName = options.mcpServerName
+      if (options?.mcpServerName) data.mcpServerName = options.mcpServerName
     }
-    if (options.alwaysApproveAllowed === false) data.alwaysApproveAllowed = false
-    if (options.shellCard) data.shellCard = options.shellCard
-    if (reason === 'approval_required' && options.toolName && options.parameters) {
+    if (options?.alwaysApproveAllowed === false) data.alwaysApproveAllowed = false
+    if (options?.shellCard) data.shellCard = options.shellCard
+    if (reason === 'approval_required' && options?.toolName && options.parameters) {
       const toolName = options.toolName
       const preview = projectApprovalInputPreview(
         toolName,

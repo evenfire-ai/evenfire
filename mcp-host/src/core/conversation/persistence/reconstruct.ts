@@ -206,9 +206,6 @@ export function reconstructPendingApproval(row: PendingApprovalRow): PendingAppr
     // NOT degrade a reactive-consent suspension into a generic approval.
     reason: normalizeConnectReason(row.reason),
     mcpServerName: row.mcp_server_name ?? undefined,
-    // The pause's single expiry stamp, stored in seconds; a re-registration of
-    // this request after a restart keeps it (X13).
-    expiresAt: row.expires_at * 1000,
   }
 }
 

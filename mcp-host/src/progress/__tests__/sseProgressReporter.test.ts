@@ -17,10 +17,6 @@ import type {
   ToolStartEvent,
 } from '../types.js'
 
-// The pause's expiry stamp the executor sets (#1515 X13); emitSuspended refuses
-// a pause without one.
-const STAMP = 1_800_000_000_000
-
 describe('SseProgressReporter', () => {
   it('delivers tool_start events to subscribers', () => {
     const reporter = new SseProgressReporter('task-1', undefined, NoopSafety)
@@ -141,7 +137,7 @@ describe('SseProgressReporter', () => {
     const received: ProgressEvent[] = []
     reporter.subscribe(e => received.push(e))
 
-    reporter.emitSuspended('Shell', 'req-42', { expiresAt: STAMP })
+    reporter.emitSuspended('Shell', 'req-42')
 
     expect(received).toHaveLength(1)
     expect(received[0]).toEqual({
@@ -151,7 +147,6 @@ describe('SseProgressReporter', () => {
         requestId: 'req-42',
         displayName: 'Shell',
         reason: 'approval_required',
-        expiresAt: STAMP,
       },
     })
   })
@@ -164,7 +159,6 @@ describe('SseProgressReporter', () => {
     reporter.emitSuspended('Monday', 'req-connect', {
       reason: 'connect_required',
       mcpServerName: 'monday',
-      expiresAt: STAMP,
     })
 
     expect(received).toHaveLength(1)
@@ -176,7 +170,6 @@ describe('SseProgressReporter', () => {
         displayName: 'Monday',
         reason: 'connect_required',
         mcpServerName: 'monday',
-        expiresAt: STAMP,
       },
     })
   })
@@ -186,14 +179,13 @@ describe('SseProgressReporter', () => {
     const received: ProgressEvent[] = []
     reporter.subscribe(e => received.push(e))
 
-    reporter.emitSuspended('Shell', 'req-42', { reason: 'approval_required', expiresAt: STAMP })
+    reporter.emitSuspended('Shell', 'req-42', { reason: 'approval_required' })
 
     expect(received[0].data).toEqual({
       taskId: 'task-1',
       requestId: 'req-42',
       displayName: 'Shell',
       reason: 'approval_required',
-      expiresAt: STAMP,
     })
     // connect-only fields are absent for the default gate.
     expect('mcpServerName' in received[0].data).toBe(false)
@@ -205,7 +197,7 @@ describe('SseProgressReporter', () => {
     const received: ProgressEvent[] = []
     reporter.subscribe(e => received.push(e))
 
-    reporter.emitSuspended('Shell', 'req-42', { expiresAt: STAMP })
+    reporter.emitSuspended('Shell', 'req-42')
 
     expect(JSON.stringify(received[0])).not.toContain('toolName')
   })
@@ -214,7 +206,7 @@ describe('SseProgressReporter', () => {
     const reporter = new SseProgressReporter('task-1', undefined, NoopSafety)
 
     // Suspend is published before any (re)connected subscriber attaches.
-    reporter.emitSuspended('Shell', 'req-42', { expiresAt: STAMP })
+    reporter.emitSuspended('Shell', 'req-42')
 
     const late: ProgressEvent[] = []
     reporter.subscribe(e => late.push(e))
@@ -227,14 +219,13 @@ describe('SseProgressReporter', () => {
         requestId: 'req-42',
         displayName: 'Shell',
         reason: 'approval_required',
-        expiresAt: STAMP,
       },
     })
   })
 
   it('P1 sticky replay: replayed payload is the same redacted payload published live (no raw tool_name)', () => {
     const reporter = new SseProgressReporter('task-1', undefined, NoopSafety)
-    reporter.emitSuspended('Shell', 'req-42', { expiresAt: STAMP })
+    reporter.emitSuspended('Shell', 'req-42')
 
     const late: ProgressEvent[] = []
     reporter.subscribe(e => late.push(e))
@@ -248,7 +239,7 @@ describe('SseProgressReporter', () => {
     // First gate suspends, resumes (reportToolStart clears the sticky), then a
     // SECOND tool in the same turn needs approval. A late subscriber must see
     // the CURRENT pending approval (req-2 / Fetch), never the resolved first one.
-    reporter.emitSuspended('Shell', 'req-1', { expiresAt: STAMP })
+    reporter.emitSuspended('Shell', 'req-1')
     reporter.reportToolStart({
       taskId: 'task-1',
       toolCallId: 'c1',
@@ -259,7 +250,7 @@ describe('SseProgressReporter', () => {
       stepIndex: 0,
       totalSteps: 2,
     })
-    reporter.emitSuspended('Fetch', 'req-2', { expiresAt: STAMP })
+    reporter.emitSuspended('Fetch', 'req-2')
 
     const late: ProgressEvent[] = []
     reporter.subscribe(e => late.push(e))
@@ -272,14 +263,13 @@ describe('SseProgressReporter', () => {
         requestId: 'req-2',
         displayName: 'Fetch',
         reason: 'approval_required',
-        expiresAt: STAMP,
       },
     })
   })
 
   it('P1 cleanup: after the approval resolves (reportToolStart), a late subscriber does NOT get a stale suspended', () => {
     const reporter = new SseProgressReporter('task-1', undefined, NoopSafety)
-    reporter.emitSuspended('Shell', 'req-42', { expiresAt: STAMP })
+    reporter.emitSuspended('Shell', 'req-42')
 
     // Gate resolved → the approved tool starts executing, loop resumes.
     reporter.reportToolStart({
@@ -302,7 +292,7 @@ describe('SseProgressReporter', () => {
 
   it('P1 cleanup: after the approval resolves (reportLlmInProgress), a late subscriber does NOT get a stale suspended', () => {
     const reporter = new SseProgressReporter('task-1', undefined, NoopSafety)
-    reporter.emitSuspended('Shell', 'req-42', { expiresAt: STAMP })
+    reporter.emitSuspended('Shell', 'req-42')
 
     // Gate resolved → tool result fed back to the model, LLM resumes.
     reporter.reportLlmInProgress({ taskId: 'task-1', iteration: 1 } as any)
@@ -317,7 +307,7 @@ describe('SseProgressReporter', () => {
     const lc = new TaskLifecycle()
     const reporter = new SseProgressReporter('task-1', lc, NoopSafety)
 
-    reporter.emitSuspended('Shell', 'req-42', { expiresAt: STAMP })
+    reporter.emitSuspended('Shell', 'req-42')
 
     lc.register({ id: 'task-1' } as any)
     lc.transition('task-1', 'processing', 'dispatched')

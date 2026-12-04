@@ -23,7 +23,6 @@ describe('IronClaw identity invariant: pinned sessions survive LRU pressure', ()
       const pinnedConv = await manager.getOrCreate(pinnedKey)
       await manager.startTurn(pinnedConv, 'do dangerous', 'test-task')
       await manager.suspendForApproval(pinnedConv, {
-        expiresAt: Date.now() + 604_800_000,
         request_id: 'req-pinned',
         tool_name: 'shell_exec',
         tool_call_id: 'tc-pinned',
