@@ -72,9 +72,23 @@ export function parseApprovalTextCommand(
 }
 
 /**
+ * The approve and deny commands that name one bot in a Telegram group or
+ * supergroup: the command word with the bot's `@username` suffix and no space
+ * before the @. `botUsername` is the bot's username without the @. Every group
+ * sentence that teaches a command is built from these two strings.
+ */
+export function telegramGroupApprovalCommands(botUsername: string): {
+  approve: string
+  deny: string
+} {
+  return { approve: `/approve@${botUsername}`, deny: `/deny@${botUsername}` }
+}
+
+/**
  * The reply to a typed approval command in a Telegram group or supergroup that
  * names no bot. `botUsername` is the receiving bot's username without the @.
  */
 export function telegramGroupApprovalCommandNotice(botUsername: string): string {
-  return `In a group, approval commands must name this bot: add @${botUsername} right after the command word, for example /approve@${botUsername}, or use the buttons on the approval message.`
+  const { approve, deny } = telegramGroupApprovalCommands(botUsername)
+  return `In a group, approval commands must name this bot: send ${approve} or ${deny}, with no space before the @, or use the buttons on the approval message.`
 }

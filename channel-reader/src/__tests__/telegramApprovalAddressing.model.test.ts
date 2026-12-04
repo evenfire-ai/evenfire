@@ -12,7 +12,7 @@ vi.hoisted(() => {
 
 /** The reply of the receiving bot to a group approval command that names no bot. */
 function telegramNotice(username: string): string {
-  return `In a group, approval commands must name this bot: add @${username} right after the command word, for example /approve@${username}, or use the buttons on the approval message.`
+  return `In a group, approval commands must name this bot: send /approve@${username} or /deny@${username}, with no space before the @, or use the buttons on the approval message.`
 }
 const NO_PENDING_REPLY =
   'No pending approval found. Send a message first that triggers a tool requiring approval.'
