@@ -135,6 +135,7 @@ function makeAdmission(
     fileReferenceGfs,
     logger: { info, warn },
     approvalSnapshot: () => ({ effective: undefined, hostSpec: undefined }),
+    cancelWaitingApprovalForModeRaise: async () => false,
     ...overrides,
   }
   return {

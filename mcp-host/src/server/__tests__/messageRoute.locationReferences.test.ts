@@ -82,6 +82,7 @@ function route() {
     fileReferenceGfs: () => ({ status: 'unsupported' }),
     logger: { info: vi.fn(), warn: vi.fn() },
     approvalSnapshot: () => ({ effective: undefined, hostSpec: undefined }),
+    cancelWaitingApprovalForModeRaise: async () => false,
   })
   return { dispatch, handlers: makeHandlers({ messageHandler }) }
 }

@@ -24,6 +24,7 @@ import {
   readModeCeiling,
 } from '../core/approval/approvalMode'
 import { approverPolicyIsInvalid } from '../core/approval/approverPolicy'
+import { toolClass } from '../core/approval/decideApproval'
 import { approvalLogId, syncEffectiveMode } from '../core/approval/grantMemory'
 import type { ShellAction } from '../core/approval/shellCard'
 import type { ShellClassifierCaller } from '../core/approval/shellClassifier'
@@ -879,6 +880,10 @@ export class AgentStateMachine extends EventEmitter {
         timerId: this.makeApprovalTimeout(entry.request_id, entry.expiresAt, now),
         binding: this.buildApprovalBinding(sourceMessage, entry.session_key),
       })
+      // X21: the request waits, so its session stays locked as it was before
+      // the restart; a new message of the session queues instead of failing
+      // at startTurn.
+      this.lockSessionForTask(task)
     }
     if (rehydrated.length > 0)
       logger.info({ count: rehydrated.length }, 'Pending approval executors rehydrated')
@@ -1132,7 +1137,12 @@ export class AgentStateMachine extends EventEmitter {
     // Build notification and emit event
     const msg = task.sourceMessage
     const userId = msg?.sender || 'anonymous'
-    const notificationMsg = this.buildApprovalNotification(approval, userId, msg?.channelType)
+    const notificationMsg = this.buildApprovalNotification(
+      approval,
+      userId,
+      msg?.channelType,
+      approvalPromptAddressing(msg)
+    )
     logger.info({ toolName: approval.tool_name }, 'Tool requires approval')
     this.emitEvent('tool:approval_needed', {
       taskId,
@@ -1200,20 +1210,32 @@ export class AgentStateMachine extends EventEmitter {
     channelType?: string,
     channelId?: string,
     shellAction?: ShellAction
-  ): Promise<{ success: boolean; error?: string }> {
+  ): Promise<{ success: boolean; error?: string; code?: 'approval_not_pending' }> {
     const entry = this.approvalMap.get(requestId)
     if (!entry) {
-      return { success: false, error: `No pending approval for request ${requestId}` }
+      return {
+        success: false,
+        error: `No pending approval for request ${requestId}`,
+        code: 'approval_not_pending',
+      }
     }
 
     const executor = this.activeExecutors.get(entry.taskId)
     if (!executor || executor.executorState !== 'waiting_approval') {
       this.approvalMap.delete(requestId)
-      return { success: false, error: 'Task is no longer awaiting approval' }
+      return {
+        success: false,
+        error: 'Task is no longer awaiting approval',
+        code: 'approval_not_pending',
+      }
     }
     if (entry.expiresAt !== undefined && entry.expiresAt <= Date.now()) {
       this.handleApprovalTimeout(requestId)
-      return { success: false, error: 'Approval request has expired' }
+      return {
+        success: false,
+        error: 'Approval request has expired',
+        code: 'approval_not_pending',
+      }
     }
     const bindingError = this.validateApprovalDecisionBinding(
       entry.binding,
@@ -1295,20 +1317,36 @@ export class AgentStateMachine extends EventEmitter {
     requestId: string,
     channelType?: string,
     channelId?: string
-  ): Promise<{ success: boolean; error?: string; code?: 'denial_not_saved' }> {
+  ): Promise<{
+    success: boolean
+    error?: string
+    code?: 'denial_not_saved' | 'approval_not_pending'
+  }> {
     const entry = this.approvalMap.get(requestId)
     if (!entry) {
-      return { success: false, error: `No pending approval for request ${requestId}` }
+      return {
+        success: false,
+        error: `No pending approval for request ${requestId}`,
+        code: 'approval_not_pending',
+      }
     }
 
     const executor = this.activeExecutors.get(entry.taskId)
     if (!executor || executor.executorState !== 'waiting_approval') {
       this.approvalMap.delete(requestId)
-      return { success: false, error: 'Task is no longer awaiting approval' }
+      return {
+        success: false,
+        error: 'Task is no longer awaiting approval',
+        code: 'approval_not_pending',
+      }
     }
     if (entry.expiresAt !== undefined && entry.expiresAt <= Date.now()) {
       this.handleApprovalTimeout(requestId)
-      return { success: false, error: 'Approval request has expired' }
+      return {
+        success: false,
+        error: 'Approval request has expired',
+        code: 'approval_not_pending',
+      }
     }
     const bindingError = this.validateApprovalDecisionBinding(
       entry.binding,
@@ -1721,10 +1759,64 @@ export class AgentStateMachine extends EventEmitter {
   private buildApprovalNotification(
     approval: PendingApproval,
     _userId: string,
-    channelType?: string
+    channelType: string | undefined,
+    addressing: ApprovalPromptAddressing
   ): string {
-    const body = approvalNotificationBody(this.approvalConfig, approval, channelType)
+    const body = approvalNotificationBody(this.approvalConfig, approval, channelType, addressing)
     return approval.reask ? `${reaskNotice(approval.reask)} ${body}` : body
+  }
+
+  /**
+   * X18: called by the approval-mode command and the Desktop mode route after
+   * their write returned an effective allow_all. When the session has a waiting
+   * request that allow_all would run (an eligible card), the request is
+   * cancelled: the tool does not run, the conversation is Idle, the session is
+   * released and the task ends cancelled. Never rejects: every error is logged.
+   * Returns whether a request was cancelled.
+   */
+  async cancelWaitingApprovalForModeRaise(sessionKey: string): Promise<boolean> {
+    let cancelled = false
+    try {
+      const waiting = this.findWaitingApprovalForSession(sessionKey)
+      if (!waiting || !isCancellableOnModeRaise(waiting.executor.pendingApproval)) return false
+      const { requestId, entry, executor } = waiting
+      if (entry.timerId) clearTimeout(entry.timerId)
+      this.approvalMap.delete(requestId)
+      this.activeExecutors.delete(entry.taskId)
+      cancelled = true
+      try {
+        await executor.cancelWaitingApprovalForModeRaise()
+      } catch (err) {
+        logger.error(
+          { err, taskId: entry.taskId, requestId },
+          'Mode-raise cancel could not store the resolution of the waiting request'
+        )
+      } finally {
+        this.releaseSessionForTask(executor.sourceTask)
+        this.lifecycle.transition(entry.taskId, 'cancelled', 'user_requested')
+      }
+      return true
+    } catch (err) {
+      logger.error({ err }, 'Mode-raise cancel of the waiting request failed')
+      return cancelled
+    }
+  }
+
+  /** The request of the session that waits now, with its executor. */
+  private findWaitingApprovalForSession(sessionKey: string):
+    | {
+        requestId: string
+        entry: { taskId: string; timerId?: ReturnType<typeof setTimeout> }
+        executor: TaskExecutor
+      }
+    | undefined {
+    for (const [requestId, entry] of this.approvalMap) {
+      const executor = this.activeExecutors.get(entry.taskId)
+      if (executor?.sessionKey === sessionKey && executor.executorState === 'waiting_approval') {
+        return { requestId, entry, executor }
+      }
+    }
+    return undefined
   }
 
   /**
@@ -1732,14 +1824,28 @@ export class AgentStateMachine extends EventEmitter {
    */
   private releaseSessionForTask(task: Task): void {
     if (!this.sessionProcessor?.releaseSuspendedSession) return
+    this.sessionProcessor.releaseSuspendedSession(this.suspendedSessionKeyForTask(task))
+  }
+
+  /**
+   * Lock the session of a task whose request is waiting (X21: boot). Same key
+   * and same guard as `releaseSessionForTask`, so the lock and its release
+   * cannot disagree.
+   */
+  private lockSessionForTask(task: Task): void {
+    if (!this.sessionProcessor?.lockSuspendedSession) return
+    this.sessionProcessor.lockSuspendedSession(this.suspendedSessionKeyForTask(task))
+  }
+
+  /** The session key a suspended task locks and releases. */
+  private suspendedSessionKeyForTask(task: Task): string {
     const msg = task.sourceMessage
-    const sessionKey = serializeSessionKey({
+    return serializeSessionKey({
       userId: msg?.sender || 'anonymous',
       channelType: msg?.channelType || 'internal',
       channelId: msg?.channelId || 'default',
       threadId: msg?.threadId,
     })
-    this.sessionProcessor.releaseSuspendedSession(sessionKey)
   }
 
   /**
@@ -1980,10 +2086,63 @@ function reaskNotice(reask: 'denied' | 'denials_active'): string {
     : 'This tool can run other tools, and another tool was denied in this chat.'
 }
 
+/**
+ * X18: a waiting request a raise to allow_all cancels. Only a card that
+ * allow_all would run: an ordinary card (`turn_tools`), not a cron tool, and
+ * not a connect request.
+ */
+function isCancellableOnModeRaise(approval: PendingApproval | undefined): boolean {
+  return (
+    approval !== undefined &&
+    approval.authorization_scope === 'turn_tools' &&
+    toolClass(approval.tool_name) !== 'cron' &&
+    approval.reason !== 'connect_required'
+  )
+}
+
+/**
+ * Who a typed approval command must name. In a Telegram group or supergroup a
+ * command decides only when it names the receiving bot (`/approve@<bot>`), so
+ * the prompt teaches that form, or only the buttons when the bot username is
+ * unknown. Every other conversation keeps the bare sentences.
+ */
+export type ApprovalPromptAddressing =
+  | { kind: 'default' }
+  | { kind: 'telegram-group'; botUsername: string | null }
+
+export const DEFAULT_APPROVAL_PROMPT_ADDRESSING: ApprovalPromptAddressing = { kind: 'default' }
+
+/** The addressing of the approval prompt for the message that started the task. */
+export function approvalPromptAddressing(msg: Task['sourceMessage']): ApprovalPromptAddressing {
+  const identity = msg?.providerIdentity
+  if (msg?.channelType !== 'telegram' || !identity) return DEFAULT_APPROVAL_PROMPT_ADDRESSING
+  const chatType = identity.providerChannelType
+  if (chatType !== 'group' && chatType !== 'supergroup') return DEFAULT_APPROVAL_PROMPT_ADDRESSING
+  const username = identity.providerTarget?.providerBotUsername?.trim()
+  return { kind: 'telegram-group', botUsername: username ? username : null }
+}
+
+const APPROVAL_BUTTONS_ONLY_SENTENCE = 'Use the approval buttons to continue or cancel.'
+
+/** The group sentence of the workflow prompt. */
+function telegramGroupWorkflowSentence(botUsername: string | null): string {
+  return botUsername
+    ? `Send /approve@${botUsername} to continue or /deny@${botUsername} to cancel, or use the buttons.`
+    : APPROVAL_BUTTONS_ONLY_SENTENCE
+}
+
+/** The group sentence of the tool and stateless-cron prompts. */
+function telegramGroupToolSentence(botUsername: string | null): string {
+  return botUsername
+    ? `Send /approve@${botUsername} or /deny@${botUsername}, or use the buttons.`
+    : APPROVAL_BUTTONS_ONLY_SENTENCE
+}
+
 function approvalNotificationBody(
   approvalConfig: ApprovalConfig | null | undefined,
   approval: PendingApproval,
-  channelType?: string
+  channelType: string | undefined,
+  addressing: ApprovalPromptAddressing
 ): string {
   const workflowName =
     approval.tool_name === 'workflow_trigger' && typeof approval.parameters.name === 'string'
@@ -2001,9 +2160,11 @@ function approvalNotificationBody(
   if (workflowName && canApproveViaChannel) {
     return [
       `Approval needed to run workflow ${workflowName}.`,
-      channelType === 'slack'
-        ? 'Use the approval buttons to continue or cancel.'
-        : 'Reply /approve to continue or /deny to cancel.',
+      addressing.kind === 'telegram-group'
+        ? telegramGroupWorkflowSentence(addressing.botUsername)
+        : channelType === 'slack'
+          ? 'Use the approval buttons to continue or cancel.'
+          : 'Reply /approve to continue or /deny to cancel.',
     ].join(' ')
   }
 
@@ -2022,9 +2183,11 @@ function approvalNotificationBody(
       `${approval.description} ` +
       `Parameters: ${paramSummary}. ` +
       (canApproveViaChannel
-        ? channelType === 'slack'
-          ? 'Use the approval controls to continue or cancel.'
-          : 'Reply /approve or /deny to this message.'
+        ? addressing.kind === 'telegram-group'
+          ? telegramGroupToolSentence(addressing.botUsername)
+          : channelType === 'slack'
+            ? 'Use the approval controls to continue or cancel.'
+            : 'Reply /approve or /deny to this message.'
         : `Request ID: ${approval.request_id}. Please approve via CLI: POST /v1/runtime/approvals/approve`)
     )
   }
@@ -2033,9 +2196,11 @@ function approvalNotificationBody(
     return (
       `Tool \`${approval.tool_name}\` requires approval. ` +
       `Parameters: ${paramSummary}. ` +
-      (channelType === 'slack'
-        ? `Use the approval controls to continue or cancel.`
-        : `Reply /approve or /deny to this message.`)
+      (addressing.kind === 'telegram-group'
+        ? telegramGroupToolSentence(addressing.botUsername)
+        : channelType === 'slack'
+          ? `Use the approval controls to continue or cancel.`
+          : `Reply /approve or /deny to this message.`)
     )
   }
 
