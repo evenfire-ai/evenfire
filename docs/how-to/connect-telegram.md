@@ -71,16 +71,28 @@ signature-checked and authorized before a decision is applied. See
 
 In a group or supergroup, a typed `/approve` or `/deny`, the workflow forms
 `/approve <recipe>` and `/deny <recipe>` included, decides when its text names
-the receiving bot, for example `/approve@<bot username>`. A command that names
-no bot gets a notice that shows the form to use, and decides nothing. Sending a
-command as a reply to a message, the bot's own included, does not address the
-bot: a command that names no bot gets the same notice when it is sent as a
-reply. `/approve@<another bot>` is ignored. A message that starts with another
-bot's mention (`@<another bot> /approve`) is not an approval command: it is an
-ordinary message, so it never decides an approval. The approval message still
-ends with "Reply /approve or /deny to this message."; in a group, use
-`/approve@<bot username>` or the buttons instead. In a private chat a bare
-command decides.
+the receiving bot, for example `/approve@<bot username>`, with no space before
+the @. A command that names no bot decides nothing and gets a notice that shows
+both forms: "In a group, approval commands must name this bot: send
+/approve@<bot username> or /deny@<bot username>, with no space before the @,
+or use the buttons on the approval message.", where `<bot username>` is the
+receiving bot's username. Sending a command as a reply to a message, the bot's
+own included, does not address the bot: a command that names no bot gets the
+same notice when it is sent as a reply. `/approve@<another bot>` is ignored. A
+message that starts with another bot's mention (`@<another bot> /approve`) is
+not an approval command: it is an ordinary message, so it never decides an
+approval.
+
+In a group, the approval message names the bot and shows the two commands next
+to its buttons: a tool approval ends with "Send /approve@<bot username> or
+/deny@<bot username>, or use the buttons.", and a workflow approval with "Send
+/approve@<bot username> to continue or /deny@<bot username> to cancel, or use
+the buttons.". When the bot's username is not known, the approval message ends
+with "Use the approval buttons to continue or cancel." instead. A command that
+names the bot decides whether you send it as a reply to the approval message
+or as a new message. In a forum supergroup, send it in the topic of the
+approval message. In a private chat the approval message shows the bare
+commands, and a bare command decides.
 
 ## Troubleshooting
 
