@@ -5,8 +5,9 @@
  * Until #1700 (a), `persistApprovalResolved(..., 'cancel')` wrote
  * `ended_at = now` and `end_reason = 'cancelled'` on a session that its callers
  * had just returned to `idle`. The stamp survived every later state write
- * (`updateSessionState` keeps both columns through `COALESCE`), and the
- * retention sweep deletes any session with an end stamp older than its cutoff
+ * (`updateSessionState` kept both columns through `COALESCE` until it stopped
+ * taking an end stamp), and the retention sweep deletes any session with an
+ * end stamp older than its cutoff
  * (`sweepClosedSessionMessages` / `sweepClosedSessionsEmpty`, and
  * `sweepEndedSessions` on `ended_at` alone). A session cancelled once while
  * waiting, and still in use, was therefore deleted with its messages once the

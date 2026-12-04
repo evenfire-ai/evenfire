@@ -151,8 +151,6 @@ export async function dispatch(op: WorkerOp, deps: DispatcherDeps): Promise<unkn
           s.updateSessionState.run({
             id: op.sessionId,
             state: op.state,
-            ended_at: op.endedAt ?? null,
-            end_reason: op.endReason ?? null,
             active_task_id: op.activeTaskId ?? null,
             active_trace_context: op.activeTraceContext ?? null,
             clear_active_trace_context: op.activeTraceContext === null ? 1 : 0,
@@ -246,8 +244,6 @@ export async function dispatch(op: WorkerOp, deps: DispatcherDeps): Promise<unkn
               s.updateSessionState.run({
                 id: sess.id,
                 state: 'idle',
-                ended_at: null,
-                end_reason: null,
                 active_task_id: null,
                 active_trace_context: null,
                 clear_active_trace_context: 1,
@@ -372,8 +368,6 @@ export async function dispatch(op: WorkerOp, deps: DispatcherDeps): Promise<unkn
               s.updateSessionState.run({
                 id: sess.id,
                 state: 'idle',
-                ended_at: null,
-                end_reason: null,
                 active_task_id: null,
                 active_trace_context: null,
                 clear_active_trace_context: 1,
@@ -609,8 +603,6 @@ export async function dispatch(op: WorkerOp, deps: DispatcherDeps): Promise<unkn
           s.updateSessionState.run({
             id: op.sessionId,
             state: op.state,
-            ended_at: null,
-            end_reason: null,
             active_task_id: op.activeTaskId ?? null,
             active_trace_context: op.activeTraceContext ?? null,
             clear_active_trace_context: op.activeTraceContext === null ? 1 : 0,
