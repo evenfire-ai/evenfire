@@ -879,10 +879,6 @@ export class AgentStateMachine extends EventEmitter {
         timerId: this.makeApprovalTimeout(entry.request_id, entry.expiresAt, now),
         binding: this.buildApprovalBinding(sourceMessage, entry.session_key),
       })
-      // X21: the request waits, so its session stays locked as it was before
-      // the restart; a new message of the session queues instead of failing
-      // at startTurn.
-      this.lockSessionForTask(task)
     }
     if (rehydrated.length > 0)
       logger.info({ count: rehydrated.length }, 'Pending approval executors rehydrated')
@@ -1770,28 +1766,14 @@ export class AgentStateMachine extends EventEmitter {
    */
   private releaseSessionForTask(task: Task): void {
     if (!this.sessionProcessor?.releaseSuspendedSession) return
-    this.sessionProcessor.releaseSuspendedSession(this.suspendedSessionKeyForTask(task))
-  }
-
-  /**
-   * Lock the session of a task whose request is waiting (X21: boot). Same key
-   * and same guard as `releaseSessionForTask`, so the lock and its release
-   * cannot disagree.
-   */
-  private lockSessionForTask(task: Task): void {
-    if (!this.sessionProcessor?.lockSuspendedSession) return
-    this.sessionProcessor.lockSuspendedSession(this.suspendedSessionKeyForTask(task))
-  }
-
-  /** The session key a suspended task locks and releases. */
-  private suspendedSessionKeyForTask(task: Task): string {
     const msg = task.sourceMessage
-    return serializeSessionKey({
+    const sessionKey = serializeSessionKey({
       userId: msg?.sender || 'anonymous',
       channelType: msg?.channelType || 'internal',
       channelId: msg?.channelId || 'default',
       threadId: msg?.threadId,
     })
+    this.sessionProcessor.releaseSuspendedSession(sessionKey)
   }
 
   /**
