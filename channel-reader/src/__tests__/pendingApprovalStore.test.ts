@@ -1,4 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
 import { buildTelegramOperationalMessage } from '../channels/telegramOperationalMessage'
 import type { SlackMessageHandoff, TeamsMessageHandoff } from '../handoffServer'
 import { ChannelReader, type ChannelReaderOptions } from '../main'
@@ -1421,6 +1423,104 @@ describe('S18: with two entries stored, other messages reach mcp-host unchanged'
       expect(replies.map(reply => reply.content)).toEqual(['ok', 'ok'])
       expect(decisions(h)).toEqual([])
       expect(storedEntries(h)).toBe(2)
+    }
+  )
+})
+
+// ── The mcp-host session grouping, against the shared vectors ────────────────
+
+/** The four Message fields channel-reader sends to mcp-host for one message. */
+type SessionFields = {
+  sender: string
+  channelType: Message['channelType']
+  channelId: string
+  threadId?: string
+}
+
+type SessionKeyVectors = {
+  pairs: Array<{
+    label: string
+    a: SessionFields
+    b: SessionFields
+    sameSession: boolean
+    contractOnly?: string
+  }>
+}
+
+// mcp-host's own test reads the same file against serializeSessionKey.
+const SESSION_KEY_VECTORS = JSON.parse(
+  readFileSync(
+    resolve(__dirname, '../../../tests/contracts/mcp-host-session-key-vectors.json'),
+    'utf8'
+  )
+) as SessionKeyVectors
+
+/**
+ * A message built by hand from the vector's fields. The thread id is set
+ * exactly as the vector gives it (an omitted key stays absent), which no
+ * adapter does for an empty string; that row is contract-only.
+ */
+function vectorMessage(fields: SessionFields, content: string, messageId: string): Message {
+  return {
+    channelType: fields.channelType,
+    channelId: fields.channelId,
+    sender: fields.sender,
+    content,
+    timestamp: new Date('2026-12-01T10:00:00.000Z'),
+    messageId,
+    ...('threadId' in fields ? { threadId: fields.threadId } : {}),
+    rawData: {},
+  }
+}
+
+describe('a new prompt retires the entries of its mcp-host session, as the shared vectors group them', () => {
+  it('has the pairs to check', () => {
+    expect(SESSION_KEY_VECTORS.pairs.length).toBeGreaterThanOrEqual(6)
+    expect(SESSION_KEY_VECTORS.pairs.some(pair => pair.sameSession)).toBe(true)
+    expect(SESSION_KEY_VECTORS.pairs.some(pair => !pair.sameSession)).toBe(true)
+  })
+
+  it.each(SESSION_KEY_VECTORS.pairs.map(pair => [pair.label, pair] as const))(
+    '%s: the first button is refused as not found exactly when the two share a session',
+    async (_label, pair) => {
+      const h = harness()
+      const promptA = await triggerWaiting(
+        h,
+        () => h.reader.handleMessages([vectorMessage(pair.a, 'run tool 1', 'vector-trigger-a')]),
+        'task-1',
+        'approval-1',
+        pair.a.sender
+      )
+      const promptB = await triggerWaiting(
+        h,
+        () => h.reader.handleMessages([vectorMessage(pair.b, 'run tool 2', 'vector-trigger-b')]),
+        'task-2',
+        'approval-2',
+        pair.b.sender
+      )
+
+      const pressA = await deliverAndCollect(h, () =>
+        h.reader.handleMessages([vectorMessage(pair.a, approveButton(promptA), 'vector-press-a')])
+      )
+      if (pair.sameSession) {
+        // Liveness witness: the press reached the handler, which answered it.
+        expect(pressA.map(reply => reply.content)).toEqual([NO_PENDING_REPLY])
+        expect(decisions(h)).toEqual([])
+      } else {
+        expect(decisions(h)).toEqual([['approve', 'approval-1']])
+      }
+
+      await deliverAndCollect(h, () =>
+        h.reader.handleMessages([vectorMessage(pair.b, approveButton(promptB), 'vector-press-b')])
+      )
+      expect(decisions(h)).toEqual(
+        pair.sameSession
+          ? [['approve', 'approval-2']]
+          : [
+              ['approve', 'approval-1'],
+              ['approve', 'approval-2'],
+            ]
+      )
     }
   )
 })

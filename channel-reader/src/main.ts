@@ -469,9 +469,12 @@ function toolApprovalMessageOptions(
 
 /**
  * The mcp-host session a message belongs to: the four fields rpcClient sends
- * with it, from which mcp-host builds its session key
- * `<sender>:<channelType>:<channelId>[:<threadId>]`
- * (mcp-host/src/agent/taskExecutor.ts:491-503).
+ * with it, from which `MessageHandler` (mcp-host/src/messageHandler.ts) builds
+ * its session key with `serializeSessionKey` (mcp-host/src/session/types.ts).
+ * That key always has four parts, `<sender>:<channelType>:<channelId>:<threadId>`,
+ * with `default` for an empty channel id or thread id. Only the grouping
+ * matters here, not the string; tests/contracts/mcp-host-session-key-vectors.json
+ * pins the cases both sides must group alike.
  */
 function mcpHostSessionOf(msg: Message): string {
   return JSON.stringify([msg.sender, msg.channelType, msg.channelId, msg.threadId ?? ''])
