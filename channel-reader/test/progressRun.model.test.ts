@@ -88,10 +88,18 @@ const HOST_ERROR = 'model host error'
 const TERMINAL_ERROR = 'model terminal failure'
 const SEEDS = [1515, 20261203] as const
 const NUM_RUNS = 1500
+// A typed command names the tool it decided when the entry holds the display
+// name (`src/main.ts` handleApprovalCommand, `toolLabel`). A prompt from the
+// suspended event stores it (`Shell`, `suspendedEvent` in approvalRunHarness.ts);
+// a prompt from a task result read by the loop stores none
+// (`deliverApprovalPrompt`'s `toolDisplayName`), so both forms occur.
 const ACK_TEXTS = [
   'Approved. Processing...',
   'Approved (always for this tool). Processing...',
   'Denied. The tool will not be executed.',
+  'Approved `Shell`. Processing...',
+  'Approved `Shell` (always for this tool). Processing...',
+  'Denied `Shell`. The tool will not be executed.',
 ]
 const SYNCING = 'Final response is still syncing.'
 const STILL = 'Still processing — taking longer than usual…'
