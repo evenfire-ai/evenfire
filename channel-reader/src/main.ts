@@ -2721,7 +2721,7 @@ export class ChannelReader {
           // bot, the same text mcp-host writes.
           const addressing = promptCommandAddressing(msg)
           let notification =
-            `Tool \`${suspended.toolName}\` requires approval. ` +
+            `Tool \`${suspended.displayName}\` requires approval. ` +
             (addressing.kind === 'telegram-group'
               ? telegramGroupToolApprovalSentence(addressing.username)
               : addressing.kind === 'telegram-group-without-username'
@@ -2732,7 +2732,9 @@ export class ChannelReader {
                     ? `Reply approve or deny to this message.`
                     : `Reply /approve or /deny to this message.`)
           let notificationRendered = false
-          let grantState: { alwaysApproveAllowed?: false } = {}
+          // The event itself says when the card must not offer a lasting grant,
+          // so a failed task-result read below does not offer one.
+          let grantState = lastingGrantState(suspended)
           let shellCard = readShellCard(suspended.shellCard)
           try {
             const result = await this.rpcClient.getTaskResult(taskId, msg)

@@ -156,7 +156,6 @@ export function suspendedEvent(requestId: string): SuspendedEventData {
   return {
     taskId: TASK_ID,
     requestId,
-    toolName: 'shell_exec',
     displayName: 'Shell',
     reason: 'approval_required',
   }
