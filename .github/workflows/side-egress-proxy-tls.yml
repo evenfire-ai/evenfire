@@ -7,7 +7,8 @@ name: Egress proxy TLS
 # hygiene job, pins these triggers and fails when the paths miss an input it
 # can derive: a path a step names, a file the test script sources, a file:
 # dependency of host-context-controller. The script builds nginx-egress-proxy
-# itself, so that directory is listed by hand.
+# itself, out of the check's sight, so the test pins that directory in its
+# list of minimum inputs.
 on:
   pull_request:
     paths:

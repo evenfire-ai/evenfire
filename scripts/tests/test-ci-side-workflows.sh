@@ -17,8 +17,11 @@
 #      `$GITHUB_WORKSPACE` and `${{ github.workspace }}` read as the repository root), the host
 #      side of each docker `-v`/`--volume`/`--mount` mount, the files those scripts source, the
 #      transitive `file:` dependencies of each `npm ci`, the workflow file itself and the
-#      setup-node version file.
-# Files a script reads at runtime are not derived: the unfiltered push run on dev covers them.
+#      setup-node version file. Each job's minimum inputs, as the spec lists them, are pinned in
+#      MINIMUM_INPUTS: that covers what a script reads at runtime but the spec names, such as
+#      nginx-egress-proxy/ and the bundled-React advisory table.
+# Other files a script reads at runtime are not derived: the unfiltered push run on dev covers
+# them.
 # This runs in the required repo-hygiene job, so a red pin blocks the merge.
 #
 # Usage: test-ci-side-workflows.sh [--root <dir>]
@@ -57,6 +60,36 @@ SIDE = [
   [".github/workflows/side-egress-proxy-tls.yml", "nginx-egress-proxy-tls", "Egress proxy TLS ("]
 ].freeze
 SIDE_NAMES = ["Node image runtime", "Next.js supply chain", "Egress proxy TLS"].freeze
+# The spec's per-job minimum inputs, as [pattern, why]. Most are also derived below. These are
+# pinned because a script reads some of them at runtime, out of the check's sight: the egress
+# test builds nginx-egress-proxy/ and check-next-bundled-react.mjs reads the advisory table.
+# Each must name an existing repository path and stay covered by the workflow's patterns.
+SPEC_MINIMUM = "a minimum input the spec names for this job".freeze
+MINIMUM_INPUTS = {
+  ".github/workflows/side-node-image-runtime.yml" => [
+    ["mcp-host/**", SPEC_MINIMUM],
+    ["scripts/tests/http-fixture-image-smoke.cjs", SPEC_MINIMUM]
+  ],
+  ".github/workflows/side-next-app-supply-chain.yml" => [
+    ["control-ui/**", SPEC_MINIMUM],
+    ["profile-ui/**", SPEC_MINIMUM],
+    ["scripts/qa-recorder/**", SPEC_MINIMUM],
+    ["scripts/ci/check-next-bundled-react.mjs", SPEC_MINIMUM],
+    ["scripts/ci/next-bundled-react-advisories.json", "read at runtime by scripts/ci/check-next-bundled-react.mjs"],
+    ["scripts/ci/next-app-image.trivyignore.yaml", SPEC_MINIMUM],
+    [".dockerignore", SPEC_MINIMUM]
+  ],
+  ".github/workflows/side-egress-proxy-tls.yml" => [
+    ["nginx-egress-proxy/**", "built at runtime by scripts/tests/test-nginx-egress-proxy-tls.sh"],
+    ["host-context-controller/**", SPEC_MINIMUM],
+    ["packages/codex-catalog-projection/**", SPEC_MINIMUM],
+    ["packages/image-policy/**", SPEC_MINIMUM],
+    ["packages/llm-providers/**", SPEC_MINIMUM],
+    ["packages/network-policy-core/**", SPEC_MINIMUM],
+    ["packages/workflow-recipe-capability-policy/**", SPEC_MINIMUM],
+    ["scripts/tests/test-nginx-egress-proxy-tls.sh", SPEC_MINIMUM]
+  ]
+}.freeze
 REQUIRED_PREFIXES = ["Build / test / typecheck (", "Repo hygiene"].freeze
 TRIGGERS = %w[pull_request push workflow_dispatch].freeze
 PUSH_BRANCHES = %w[dev main].freeze
@@ -521,6 +554,16 @@ def derive_inputs(rel, doc, job)
   inputs = Inputs.new
   errors = inputs.errors
   inputs.add(:file, rel, "the workflow file itself")
+  MINIMUM_INPUTS.fetch(rel, []).each do |pattern, why|
+    kind, path = pattern_kind(pattern)
+    if kind.nil?
+      errors << "the minimum input #{pattern} is neither an exact path nor <dir>/**"
+    elsif kind == :dir ? !dir?(path) : !File.file?(File.join(ROOT, path))
+      errors << "the minimum input #{pattern} (#{why}) names no repository #{kind == :dir ? "directory" : "file"}; update MINIMUM_INPUTS and the paths"
+    else
+      inputs.add(kind == :dir ? :dir : :file, path, why)
+    end
+  end
   combos = combos_of(job, errors)
   matrix = (job["strategy"] || {})["matrix"]
   scalars(matrix).each { |v| scan_words(inputs, v, "named in the matrix") }
@@ -1012,6 +1055,10 @@ when "create" # <file> <content>
   rel, content = args
   abort("#{rel} already exists in the copy") if File.exist?(File.join(ROOT, rel))
   File.write(writable(rel), content)
+when "delete" # <file>
+  rel, = args
+  abort("#{rel} is not a file in the copy") unless File.file?(File.join(ROOT, rel))
+  File.delete(writable(rel))
 when "json-add-dependency" # <package.json> <name> <spec>
   rel, name, spec = args
   path = File.join(ROOT, rel)
@@ -1187,6 +1234,14 @@ apply create scripts/tests/new-smoke.cjs $'process.exit(0);\n'
 # shellcheck disable=SC2016 # a literal GitHub expression, not a shell one.
 apply wf-add-step "$NODE_WF" node-runtime-images '{name: New smoke, run: "node ${{ github.workspace }}/scripts/tests/new-smoke.cjs"}'
 expect_rejected "scripts/tests/new-smoke.cjs (named in the run: of step 'New smoke') is not covered"
+
+begin_case 'the directory the egress test builds dropped'
+apply wf-remove-path "$EGRESS_WF" 'nginx-egress-proxy/**'
+expect_rejected 'nginx-egress-proxy (built at runtime by scripts/tests/test-nginx-egress-proxy-tls.sh) is not covered; want nginx-egress-proxy/**'
+
+begin_case 'a minimum input that no longer exists'
+apply delete scripts/ci/next-bundled-react-advisories.json
+expect_rejected 'the minimum input scripts/ci/next-bundled-react-advisories.json (read at runtime by scripts/ci/check-next-bundled-react.mjs) names no repository file'
 
 begin_case 'a new directory a docker --mount names'
 apply create scripts/newdir/data.txt $'x\n'
