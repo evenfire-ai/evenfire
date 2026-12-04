@@ -504,6 +504,7 @@ describe('handleMessageRoute — acceptedAttachmentIds through the real admissio
       fileReferenceGfs: () => ({ status: 'unsupported' }),
       logger: { info: vi.fn(), warn: vi.fn() },
       approvalSnapshot: () => ({ effective: undefined, hostSpec: undefined }),
+      cancelWaitingApprovalForModeRaise: async () => false,
     })
     return { dispatch, handlers: makeHandlers({ messageHandler }) }
   }
@@ -614,6 +615,7 @@ describe('handleMessageRoute — structured file references (#666)', () => {
       fileReferenceGfs: () => ({ status: 'unsupported' }),
       logger: { info: vi.fn(), warn: vi.fn() },
       approvalSnapshot: () => ({ effective: undefined, hostSpec: undefined }),
+      cancelWaitingApprovalForModeRaise: async () => false,
     })
     return { dispatch, handlers: makeHandlers({ messageHandler }) }
   }

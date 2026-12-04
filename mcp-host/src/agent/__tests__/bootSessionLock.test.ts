@@ -408,6 +408,22 @@ describe('S29: every resolution of a rehydrated request releases its lock (X21)'
     expect(vi.mocked(requestPinned)).not.toHaveBeenCalled()
   })
 
+  it('the cancel of a raise to allow_all releases the lock (X18)', async () => {
+    const { requestId } = await suspendedOnPodA('kate')
+    const b = pod()
+    await b.agent.bootstrap()
+    const next = send(b, message('kate', 'after the mode-raise cancel'))
+    await expectQueuedNotStarted(b, next)
+    expect(await b.agent.cancelWaitingApprovalForModeRaise(conversationKey('kate'))).toBe(true)
+    await expectCompleted(b, next)
+    // Witness: the request was resolved once, as a deny, and its tool never ran.
+    expect(b.persists.filter(x => x.method === 'persistApprovalResolved').map(x => x.args)).toEqual(
+      [[requestId, 'deny']]
+    )
+    expect(b.agent.getPendingApprovals()).toEqual([])
+    expect(vi.mocked(requestPinned)).not.toHaveBeenCalled()
+  })
+
   it('the user cancel route answers not found and the session stays locked', async () => {
     const { taskId, requestId } = await suspendedOnPodA('jack')
     const b = pod()

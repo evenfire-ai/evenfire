@@ -2357,6 +2357,8 @@ const prepareIncomingMessage = createIncomingAdmission({
   dispatch: dispatchIncomingMessage,
   getConversationManager: () => agent!.getConversationManager(),
   approvalSnapshot: () => agent!.approvalSnapshot(),
+  cancelWaitingApprovalForModeRaise: sessionKey =>
+    agent!.cancelWaitingApprovalForModeRaise(sessionKey),
   fileReferenceGfs: fileReferenceGfsGate,
   gfsSurfaceRuntimeCapability: message => {
     const callerRootBinding = resolveCallerRootBinding(gfsWorkspaceProvider, message)
@@ -3103,6 +3105,8 @@ async function startRPCServer(): Promise<void> {
       {
         convManager: agent!.getConversationManager(),
         approvalSnapshot: () => agent!.approvalSnapshot(),
+        cancelWaitingApprovalForModeRaise: sessionKey =>
+          agent!.cancelWaitingApprovalForModeRaise(sessionKey),
       },
       userSub,
       agentName,

@@ -24,6 +24,7 @@ import {
   readModeCeiling,
 } from '../core/approval/approvalMode'
 import { approverPolicyIsInvalid } from '../core/approval/approverPolicy'
+import { toolClass } from '../core/approval/decideApproval'
 import { approvalLogId, syncEffectiveMode } from '../core/approval/grantMemory'
 import type { ShellAction } from '../core/approval/shellCard'
 import type { ShellClassifierCaller } from '../core/approval/shellClassifier'
@@ -1766,6 +1767,59 @@ export class AgentStateMachine extends EventEmitter {
   }
 
   /**
+   * X18: called by the approval-mode command and the Desktop mode route after
+   * their write returned an effective allow_all. When the session has a waiting
+   * request that allow_all would run (an eligible card), the request is
+   * cancelled: the tool does not run, the conversation is Idle, the session is
+   * released and the task ends cancelled. Never rejects: every error is logged.
+   * Returns whether a request was cancelled.
+   */
+  async cancelWaitingApprovalForModeRaise(sessionKey: string): Promise<boolean> {
+    let cancelled = false
+    try {
+      const waiting = this.findWaitingApprovalForSession(sessionKey)
+      if (!waiting || !isCancellableOnModeRaise(waiting.executor.pendingApproval)) return false
+      const { requestId, entry, executor } = waiting
+      if (entry.timerId) clearTimeout(entry.timerId)
+      this.approvalMap.delete(requestId)
+      this.activeExecutors.delete(entry.taskId)
+      cancelled = true
+      try {
+        await executor.cancelWaitingApprovalForModeRaise()
+      } catch (err) {
+        logger.error(
+          { err, taskId: entry.taskId, requestId },
+          'Mode-raise cancel could not store the resolution of the waiting request'
+        )
+      } finally {
+        this.releaseSessionForTask(executor.sourceTask)
+        this.lifecycle.transition(entry.taskId, 'cancelled', 'user_requested')
+      }
+      return true
+    } catch (err) {
+      logger.error({ err }, 'Mode-raise cancel of the waiting request failed')
+      return cancelled
+    }
+  }
+
+  /** The request of the session that waits now, with its executor. */
+  private findWaitingApprovalForSession(sessionKey: string):
+    | {
+        requestId: string
+        entry: { taskId: string; timerId?: ReturnType<typeof setTimeout> }
+        executor: TaskExecutor
+      }
+    | undefined {
+    for (const [requestId, entry] of this.approvalMap) {
+      const executor = this.activeExecutors.get(entry.taskId)
+      if (executor?.sessionKey === sessionKey && executor.executorState === 'waiting_approval') {
+        return { requestId, entry, executor }
+      }
+    }
+    return undefined
+  }
+
+  /**
    * Release a suspended session in the SessionProcessor after approval resolves.
    */
   private releaseSessionForTask(task: Task): void {
@@ -2030,6 +2084,20 @@ function reaskNotice(reask: 'denied' | 'denials_active'): string {
   return reask === 'denied'
     ? 'You denied this tool earlier in this chat.'
     : 'This tool can run other tools, and another tool was denied in this chat.'
+}
+
+/**
+ * X18: a waiting request a raise to allow_all cancels. Only a card that
+ * allow_all would run: an ordinary card (`turn_tools`), not a cron tool, and
+ * not a connect request.
+ */
+function isCancellableOnModeRaise(approval: PendingApproval | undefined): boolean {
+  return (
+    approval !== undefined &&
+    approval.authorization_scope === 'turn_tools' &&
+    toolClass(approval.tool_name) !== 'cron' &&
+    approval.reason !== 'connect_required'
+  )
 }
 
 /**

@@ -116,6 +116,7 @@ function makeAdmission(
     fileReferenceGfs: () => ({ status: 'unsupported' }),
     logger,
     approvalSnapshot: () => ({ effective: undefined, hostSpec: undefined }),
+    cancelWaitingApprovalForModeRaise: async () => false,
     ...overrides,
   }
   const spies: Spies = {

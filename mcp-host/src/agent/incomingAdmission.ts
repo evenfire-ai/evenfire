@@ -104,6 +104,12 @@ export interface IncomingAdmissionDeps {
    * not at wiring time.
    */
   approvalSnapshot: () => ApprovalConfigSnapshot
+  /**
+   * X18: cancels the waiting request of a session that allow_all would run.
+   * Called after a mode write that returned an effective allow_all. Never
+   * rejects; resolves to whether a request was cancelled.
+   */
+  cancelWaitingApprovalForModeRaise: (sessionKey: string) => Promise<boolean>
 }
 
 const MESSAGING_CHANNELS = new Set(['telegram', 'email', 'slack', 'teams'])
@@ -343,6 +349,8 @@ export function createIncomingAdmission(deps: IncomingAdmissionDeps): IncomingAd
       if (!deps.getConversationManager) return approvalModeStoreFailure(deps.hostProvider())
       return (async () => {
         let sessionLogId: string | undefined
+        // Set only when the store write ran; read after the try below.
+        let written: { key: string; effective: ApprovalMode; response: MessageResponse } | undefined
         try {
           const manager = deps.getConversationManager!()
           const key = serializeSessionKey({
@@ -426,10 +434,18 @@ export function createIncomingAdmission(deps: IncomingAdmissionDeps): IncomingAd
           const refusal: ApprovalModeRefusal | null =
             command !== 'manual' && channelSwitch !== 'allow_all' ? 'channel' : null
           if (refusal) logCommandRefusal(refusal, 'stored manual')
-          return {
-            success: true,
-            status: 'completed' as const,
-            response: approvalModeReply(stored.approvalMode, stored.effectiveApprovalMode, refusal),
+          written = {
+            key,
+            effective: stored.effectiveApprovalMode,
+            response: {
+              success: true,
+              status: 'completed' as const,
+              response: approvalModeReply(
+                stored.approvalMode,
+                stored.effectiveApprovalMode,
+                refusal
+              ),
+            },
           }
         } catch (err) {
           logger.warn(
@@ -438,6 +454,12 @@ export function createIncomingAdmission(deps: IncomingAdmissionDeps): IncomingAd
           )
           return approvalModeStoreFailure(deps.hostProvider())
         }
+        // X18: after the store try, so a failure of the cancel is never
+        // reported as a failed mode write. The cancel never rejects.
+        if (written.effective === 'allow_all') {
+          await deps.cancelWaitingApprovalForModeRaise(written.key)
+        }
+        return written.response
       })()
     }
 
