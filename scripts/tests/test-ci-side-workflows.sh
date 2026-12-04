@@ -1,0 +1,1148 @@
+#!/usr/bin/env bash
+# Pins the three side workflows: Node image runtime, Next.js supply chain and Egress proxy TLS.
+# Each runs on a pull request only when the pull request changes one of its inputs (its
+# `pull_request.paths` list), and in full on every push to dev and main. A required check in a
+# path-filtered workflow reports no check at all when the workflow does not run, and a missing
+# input skips a side job on the pull request that breaks it. The check fails when:
+#   1. ci-public.yml defines a side job again, by id or by name;
+#   2. a side workflow has another job, a required check name, triggers other than
+#      pull_request/push/workflow_dispatch, a branches filter on pull_request, a path filter on
+#      push, push branches other than [dev, main], or a concurrency block other than
+#      ci-public.yml's;
+#   3. a `paths:` pattern is neither an exact repository path nor `<dir>/**`;
+#   4. an input derived from the job is not covered by its workflow's patterns. The inputs are
+#      the COPY/ADD sources of each Dockerfile it builds, both ignore-file candidates of each
+#      build (`<Dockerfile>.dockerignore` and `<context>/.dockerignore`, listed as exact paths
+#      whether or not they exist), the repository paths its steps and matrix name, the files
+#      those scripts source, the transitive `file:` dependencies of each `npm ci`, the workflow
+#      file itself and the setup-node version file.
+# Files a script reads at runtime are not derived: the unfiltered push run on dev covers them.
+# This runs in the required repo-hygiene job, so a red pin blocks the merge.
+#
+# Usage: test-ci-side-workflows.sh [--root <dir>]
+# With --root it checks only that tree. Without it, it checks this repository, then copies the
+# repository files into a temporary root, applies each mutation there and requires the check to
+# fail with that mutation's own message. The real files are never edited.
+set -euo pipefail
+
+REPO_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd -P)"
+WORK="$(mktemp -d)"
+trap 'rm -rf "$WORK"' EXIT
+
+usage() { echo "usage: $0 [--root <dir>]" >&2; exit 2; }
+
+ROOT="$REPO_ROOT"
+EXPLICIT_ROOT=0
+if [ "$#" -eq 2 ] && [ "$1" = "--root" ]; then
+  [ -d "$2" ] || { echo "FAIL - root not found: $2" >&2; exit 1; }
+  ROOT="$(cd -- "$2" && pwd -P)"
+  EXPLICIT_ROOT=1
+elif [ "$#" -ne 0 ]; then
+  usage
+fi
+
+# The check. Prints `ok   - <group>` per passing group and `FAIL - <message>` per violation.
+cat >"$WORK/check.rb" <<'RUBY'
+require "yaml"
+require "json"
+
+ROOT = File.expand_path(ARGV.fetch(0))
+CI_PUBLIC = ".github/workflows/ci-public.yml".freeze
+# [workflow file, job id, job name prefix]
+SIDE = [
+  [".github/workflows/side-node-image-runtime.yml", "node-runtime-images", "Node image runtime ("],
+  [".github/workflows/side-next-app-supply-chain.yml", "next-app-supply-chain", "Next.js supply chain ("],
+  [".github/workflows/side-egress-proxy-tls.yml", "nginx-egress-proxy-tls", "Egress proxy TLS ("]
+].freeze
+SIDE_NAMES = ["Node image runtime", "Next.js supply chain", "Egress proxy TLS"].freeze
+REQUIRED_PREFIXES = ["Build / test / typecheck (", "Repo hygiene"].freeze
+TRIGGERS = %w[pull_request push workflow_dispatch].freeze
+PUSH_BRANCHES = %w[dev main].freeze
+# ci-public.yml's block (#1767): a newer push to a pull request cancels the older run; push runs
+# get a group of their own and are never cancelled.
+CONCURRENCY = {
+  "group" => "${{ github.event_name == 'pull_request' && format('{0}-pr-{1}', github.workflow, github.event.pull_request.number) || format('{0}-{1}', github.workflow, github.run_id) }}",
+  "cancel-in-progress" => "${{ github.event_name == 'pull_request' }}"
+}.freeze
+
+$failed = false
+def group(label)
+  errors = []
+  yield errors
+  if errors.empty?
+    puts "ok   - #{label}"
+  else
+    $failed = true
+    errors.each { |e| puts "FAIL - #{label}: #{e}" }
+  end
+end
+
+# Returns [doc, nil] or [nil, message]. A missing or broken file is a failure, never a skip.
+def load_workflow(rel)
+  path = File.join(ROOT, rel)
+  return [nil, "the workflow file #{rel} does not exist"] unless File.file?(path)
+  doc = YAML.load_file(path)
+  return [nil, "#{rel} is not a YAML mapping"] unless doc.is_a?(Hash)
+  [doc, nil]
+rescue Psych::Exception => e
+  [nil, "#{rel} does not parse: #{e.message}"]
+end
+
+# YAML 1.1 reads the key `on` as the boolean true.
+def triggers_of(doc)
+  doc.key?("on") ? doc["on"] : doc[true]
+end
+
+# ─── Paths ──────────────────────────────────────────────────────────────────────────────────────
+GLOB_CHARS = /[*?\[]/.freeze
+
+# Resolves rel against base (both repository-relative) without touching the file system.
+# Returns "." for the root, or nil for an absolute path or one that leaves the repository.
+def lexical(rel, base = ".")
+  return nil if rel.nil? || rel.empty? || rel.start_with?("/")
+  parts = base.nil? || base == "." ? [] : base.split("/")
+  rel.split("/").each do |seg|
+    next if seg.empty? || seg == "."
+    if seg == ".."
+      return nil if parts.empty?
+      parts.pop
+    else
+      parts << seg
+    end
+  end
+  parts.empty? ? "." : parts.join("/")
+end
+
+def exists?(rel)
+  !rel.nil? && rel != "." && File.exist?(File.join(ROOT, rel))
+end
+
+def dir?(rel)
+  File.directory?(File.join(ROOT, rel))
+end
+
+def exact_path?(s)
+  return false if s.empty? || s.start_with?("/") || s.end_with?("/")
+  return false if s =~ /[*?+\[\]!{}\\]/ || s =~ /\s/
+  s.split("/", -1).none? { |seg| seg.empty? || seg == "." || seg == ".." }
+end
+
+# [:exact, path], [:dir, dir] for `<dir>/**`, or nil when the pattern is neither.
+def pattern_kind(p)
+  return nil unless p.is_a?(String)
+  if p.end_with?("/**")
+    d = p[0...-3]
+    return exact_path?(d) ? [:dir, d] : nil
+  end
+  exact_path?(p) ? [:exact, p] : nil
+end
+
+# ─── Shell text ─────────────────────────────────────────────────────────────────────────────────
+def matching_paren(text, k)
+  depth = 0
+  while k < text.length
+    ch = text[k]
+    if ch == "'"
+      k = text.index("'", k + 1) || text.length
+    elsif ch == "\\"
+      k += 1
+    elsif ch == "("
+      depth += 1
+    elsif ch == ")"
+      depth -= 1
+      return k if depth.zero?
+    end
+    k += 1
+  end
+  text.length
+end
+
+# Expands the `$` at text[i]. Returns [value, next index, commands of a command substitution].
+# Unknown variables stay literal, so a word that holds one never counts as a repository path.
+def dollar(text, i, vars)
+  nxt = text[i + 1]
+  if nxt == "{"
+    j = text.index("}", i + 2)
+    return ["$", i + 1, []] unless j
+    name = text[(i + 2)...j]
+    value = name =~ /\A[A-Za-z_][A-Za-z0-9_]*\z/ && vars.key?(name) ? vars[name].to_s : text[i..j]
+    [value, j + 1, []]
+  elsif nxt == "("
+    j = matching_paren(text, i + 1)
+    ["$(...)", j + 1, shell_commands(text[(i + 2)...j].to_s, vars)]
+  elsif nxt.to_s =~ /[A-Za-z_]/
+    name = text[(i + 1)..-1][/\A[A-Za-z_][A-Za-z0-9_]*/]
+    [vars.key?(name) ? vars[name].to_s : "$#{name}", i + 1 + name.length, []]
+  else
+    ["$", i + 1, []]
+  end
+end
+
+# Splits shell text into commands (arrays of words). Quotes are removed, $VAR and ${VAR} are
+# expanded from vars, a command substitution becomes a command of its own, and a redirection is
+# the word "<" or ">" followed by its target.
+def shell_commands(text, vars)
+  cmds = [[]]
+  extra = []
+  word = nil
+  i = 0
+  n = text.length
+  flush = lambda do
+    cmds.last << word if word
+    word = nil
+  end
+  while i < n
+    c = text[i]
+    if c == "\\"
+      word = (word || "") + text[i + 1].to_s unless text[i + 1] == "\n"
+      i += 2
+    elsif c == "'"
+      j = text.index("'", i + 1) || n
+      word = (word || "") + text[(i + 1)...j].to_s
+      i = j + 1
+    elsif c == '"'
+      j = i + 1
+      buf = +""
+      while j < n && text[j] != '"'
+        if text[j] == "\\" && j + 1 < n
+          buf << text[j + 1]
+          j += 2
+        elsif text[j] == "$"
+          value, j, subs = dollar(text, j, vars)
+          buf << value
+          extra.concat(subs)
+        else
+          buf << text[j]
+          j += 1
+        end
+      end
+      word = (word || "") + buf
+      i = j + 1
+    elsif c == "$"
+      value, i, subs = dollar(text, i, vars)
+      word = (word || "") + value
+      extra.concat(subs)
+    elsif c == " " || c == "\t" || c == "\r"
+      flush.call
+      i += 1
+    elsif c == "<" || c == ">"
+      word = nil if word && word =~ /\A\d+\z/ # the descriptor in 2>
+      flush.call
+      cmds.last << c
+      i += 1
+      i += 1 while i < n && (text[i] == "<" || text[i] == ">")
+      if text[i] == "&"
+        i += 1
+        i += 1 while i < n && text[i] =~ /[0-9-]/
+      end
+    elsif "\n;&|()`".include?(c)
+      flush.call
+      cmds << [] unless cmds.last.empty?
+      i += 1
+    elsif c == "#" && word.nil?
+      i += 1 while i < n && text[i] != "\n"
+    else
+      word = (word || "") + c
+      i += 1
+    end
+  end
+  flush.call
+  (cmds + extra).reject(&:empty?)
+end
+
+# ─── Matrix ─────────────────────────────────────────────────────────────────────────────────────
+MATRIX_REF = /\$\{\{\s*matrix\.([A-Za-z0-9_.-]+)\s*\}\}/.freeze
+
+def combos_of(job, errors)
+  matrix = (job["strategy"] || {})["matrix"]
+  return [{}] if matrix.nil?
+  unless matrix.is_a?(Hash)
+    errors << "the matrix is #{matrix.inspect}, not a mapping: its values cannot be derived"
+    return [{}]
+  end
+  keys = matrix.keys - %w[include exclude]
+  combos = [{}]
+  keys.each do |k|
+    values = matrix[k].is_a?(Array) ? matrix[k] : [matrix[k]]
+    combos = combos.flat_map { |c| values.map { |v| c.merge(k => v) } }
+  end
+  Array(matrix["exclude"]).each do |ex|
+    combos.reject! { |c| ex.all? { |k, v| c[k] == v || (v.is_a?(Hash) && c[k].is_a?(Hash) && v.all? { |kk, vv| c[k][kk] == vv }) } }
+  end
+  # GitHub's include: extend every combination whose original values the entry does not
+  # overwrite; an entry that extends none becomes a combination of its own.
+  Array(matrix["include"]).each do |inc|
+    matched = false
+    combos.each do |c|
+      next unless inc.all? { |k, v| !keys.include?(k) || c[k] == v }
+      c.merge!(inc)
+      matched = true
+    end
+    combos << inc.dup unless matched
+  end
+  combos.empty? ? [{}] : combos
+end
+
+# A key the combination lacks expands to the empty string, as GitHub evaluates it.
+def expand_matrix(text, combo)
+  text.to_s.gsub(MATRIX_REF) do
+    value = Regexp.last_match(1).split(".").reduce(combo) { |acc, k| acc.is_a?(Hash) ? acc[k] : nil }
+    value.is_a?(Hash) || value.is_a?(Array) ? JSON.generate(value) : value.to_s
+  end
+end
+
+def scalars(value, out = [])
+  case value
+  when Hash then value.each_value { |v| scalars(v, out) }
+  when Array then value.each { |v| scalars(v, out) }
+  when nil then nil
+  else out << value.to_s
+  end
+  out
+end
+
+# ─── Dockerfiles ────────────────────────────────────────────────────────────────────────────────
+# Logical instructions: continuations joined, comments and here-document bodies dropped.
+def dockerfile_instructions(text, df_rel, errors)
+  lines = text.split("\n", -1)
+  escape = "\\"
+  lines.each do |l|
+    m = l.match(/\A#\s*([A-Za-z]+)\s*=\s*(\S+)\s*\z/)
+    break unless m
+    escape = m[2] if m[1].downcase == "escape"
+  end
+  out = []
+  cur = nil
+  heredocs = []
+  lines.each do |line|
+    unless heredocs.empty?
+      strip_tabs, delim = heredocs.first
+      heredocs.shift if (strip_tabs ? line.sub(/\A\t+/, "") : line) == delim
+      next
+    end
+    stripped = line.strip
+    next if stripped.start_with?("#")
+    next if stripped.empty?
+    cur = cur.nil? ? +"" : cur
+    if line.rstrip.end_with?(escape)
+      cur << line.rstrip[0...-escape.length] << " "
+      next
+    end
+    cur << line
+    # A here-document marker; `<<<` is a here-string, not a marker.
+    cur.scan(/(?<!<)<<(-?)(["']?)([A-Za-z_][A-Za-z0-9_]*)\2/) { heredocs << [Regexp.last_match(1) == "-", Regexp.last_match(3)] }
+    out << cur
+    cur = nil
+  end
+  out << cur if cur
+  errors << "#{df_rel}: the here-document #{heredocs.first[1]} never ends; the instructions after it cannot be read" unless heredocs.empty?
+  out
+end
+
+# The COPY/ADD sources a Dockerfile takes from its build context, as [source, instruction].
+def copy_sources(df_rel, errors)
+  text = File.read(File.join(ROOT, df_rel))
+  defaults = {}
+  sources = []
+  dockerfile_instructions(text, df_rel, errors).each do |ins|
+    m = ins.match(/\A\s*([A-Za-z]+)\s+(.*)\z/m)
+    next unless m
+    op = m[1].upcase
+    rest = m[2].strip
+    if op == "ARG"
+      rest.split(/\s+/).each do |a|
+        k, v = a.split("=", 2)
+        defaults[k] = v.delete("\"'") unless v.nil?
+      end
+      next
+    end
+    next unless op == "COPY" || op == "ADD"
+    flags = []
+    while rest.start_with?("--")
+      flag, rest = rest.split(/\s+/, 2)
+      flags << flag
+      rest = rest.to_s.strip
+    end
+    # --from= copies from a stage or an image, not from the build context.
+    next if flags.any? { |f| f.start_with?("--from") }
+    parts = nil
+    if rest.start_with?("[")
+      begin
+        parts = JSON.parse(rest)
+      rescue JSON::ParserError
+        parts = nil # Docker reads text that is not a JSON array as the shell form.
+      end
+    end
+    parts = rest.split(/\s+/) unless parts.is_a?(Array)
+    if parts.length < 2
+      errors << "#{df_rel}: #{op} #{rest} has no source and destination"
+      next
+    end
+    parts[0...-1].each do |src|
+      src = src.to_s
+      next if src.start_with?("<<") # a here-document
+      next if op == "ADD" && src =~ %r{\A(https?://|git://|git@)}
+      expanded = src.gsub(/\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)/) do
+        name = Regexp.last_match(1) || Regexp.last_match(2)
+        defaults.fetch(name, "$#{name}")
+      end
+      if expanded.include?("$")
+        errors << "#{df_rel}: #{op} source #{src} holds a variable with no default; its input cannot be derived"
+        next
+      end
+      sources << [expanded, op]
+    end
+  end
+  sources
+end
+
+DOCKER_VALUE_FLAGS = %w[
+  -f --file -t --tag --build-arg --build-context --cache-from --cache-to --label --target
+  --platform --progress --secret --ssh --network --output -o --iidfile --metadata-file
+  --add-host --cgroup-parent --cpu-period --cpu-quota --cpu-shares -c --cpuset-cpus
+  --cpuset-mems --isolation --memory -m --memory-swap --shm-size --ulimit --annotation --attest
+  --sbom --provenance --builder --allow --call --no-cache-filter
+].freeze
+
+# The arguments after `docker build` (or `docker buildx build`, `docker image build`), or nil.
+def docker_build_args(cmd)
+  at = cmd.index("docker")
+  return nil unless at
+  rest = cmd[(at + 1)..-1]
+  return rest[1..-1] if rest[0] == "build"
+  return rest[2..-1] if %w[buildx image builder].include?(rest[0]) && rest[1] == "build"
+  nil
+end
+
+# ─── Inputs ─────────────────────────────────────────────────────────────────────────────────────
+class Inputs
+  attr_reader :list, :errors
+
+  def initialize
+    @list = []
+    @seen = {}
+    @errors = []
+  end
+
+  # kind: :file, :dir, :glob or :ignore. A path that is a directory is always a :dir.
+  def add(kind, path, reason, extra = {})
+    kind = :dir if kind == :file && dir?(path)
+    key = [kind, path, reason]
+    return if @seen[key]
+    @seen[key] = true
+    @list << { kind: kind, path: path, reason: reason }.merge(extra)
+  end
+end
+
+# Words that name repository paths, resolved against each base (the repository root and the
+# directory the command runs in). `KEY=value` and `--flag=value` words are also read as value.
+def word_paths(word, bases)
+  candidates = [word]
+  candidates << word.split("=", 2)[1] if word.include?("=")
+  found = []
+  candidates.each do |c|
+    next if c.nil? || c.empty? || c.include?("$") || c =~ GLOB_CHARS
+    bases.uniq.each do |b|
+      next if b.nil?
+      p = lexical(c, b)
+      found << p if exists?(p)
+    end
+  end
+  found.uniq
+end
+
+def scan_words(inputs, text, reason)
+  text.to_s.split(/\s+/).each do |w|
+    word_paths(w.delete("\"'"), ["."]).each { |p| inputs.add(:file, p, reason, scan: true) }
+  end
+end
+
+def shell_script?(rel)
+  return true if rel =~ /\.(sh|bash)\z/
+  first = File.open(File.join(ROOT, rel), &:gets).to_s
+  first.start_with?("#!") && first =~ /\b(ba|da|k|z)?sh\b/
+end
+
+SOURCE_LINE = /(?:\A|[;&|({]|\bthen|\bdo|\belse)\s*(?:source|\.)\s+("[^"]*"|'[^']*'|[^\s;&|)]+)/.freeze
+
+# Files a shell script sources, resolved against the repository root and the script's directory.
+def sourced_files(script, errors)
+  found = []
+  File.read(File.join(ROOT, script)).each_line.with_index(1) do |line, n|
+    next if line.lstrip.start_with?("#")
+    line.scan(SOURCE_LINE) do |m|
+      raw = m[0].delete("\"'")
+      rest = raw.dup
+      prefixed = false
+      while (cut = rest[%r{\A(\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$[A-Za-z_][A-Za-z0-9_]*|\$\([^)]*\))/}])
+        rest = rest[cut.length..-1]
+        prefixed = true
+      end
+      hits = []
+      unless rest.empty? || rest.include?("$") || rest.start_with?("/")
+        bases = prefixed ? [File.dirname(script), "."] : [".", File.dirname(script)]
+        hits = bases.map { |b| lexical(rest, b) }.compact.uniq.select { |p| File.file?(File.join(ROOT, p)) }
+      end
+      if hits.empty?
+        errors << "#{script}:#{n} sources #{raw}, which resolves to no repository file; its input cannot be derived"
+      else
+        found.concat(hits)
+      end
+    end
+  end
+  found.uniq
+end
+
+def derive_inputs(rel, doc, job)
+  inputs = Inputs.new
+  errors = inputs.errors
+  inputs.add(:file, rel, "the workflow file itself")
+  combos = combos_of(job, errors)
+  matrix = (job["strategy"] || {})["matrix"]
+  scalars(matrix).each { |v| scan_words(inputs, v, "named in the matrix") }
+  steps = job["steps"] || []
+  wf_env = doc["env"].is_a?(Hash) ? doc["env"] : {}
+  job_env = job["env"].is_a?(Hash) ? job["env"] : {}
+  default_wd = ((job["defaults"] || {})["run"] || {})["working-directory"] ||
+               ((doc["defaults"] || {})["run"] || {})["working-directory"]
+  npm_dirs = []
+  combos.each do |combo|
+    expand = lambda do |text, where|
+      out = expand_matrix(text, combo)
+      errors << "#{where} holds a matrix expression the check cannot expand: #{out}" if out =~ /\$\{\{[^}]*\bmatrix\b/
+      out
+    end
+    env = {}
+    wf_env.each { |k, v| env[k.to_s] = expand.call(v, "env.#{k} of the workflow") }
+    job_env.each do |k, v|
+      env[k.to_s] = expand.call(v, "env.#{k} of the job")
+      scan_words(inputs, env[k.to_s], "named in env.#{k} of the job")
+    end
+    steps.each_with_index do |step, idx|
+      label = step["name"] || step["uses"] || "step #{idx + 1}"
+      senv = env.dup
+      (step["env"] || {}).each do |k, v|
+        senv[k.to_s] = expand.call(v, "env.#{k} of step '#{label}'")
+        scan_words(inputs, senv[k.to_s], "named in env.#{k} of step '#{label}'")
+      end
+      wd_raw = step["working-directory"] || default_wd
+      wd = "."
+      if wd_raw
+        wd_text = expand.call(wd_raw, "working-directory of step '#{label}'")
+        scan_words(inputs, wd_text, "named in working-directory of step '#{label}'")
+        wd = lexical(wd_text.strip, ".")
+      end
+      with = step["with"].is_a?(Hash) ? step["with"] : {}
+      with.each do |k, v|
+        next if v.is_a?(Hash) || v.is_a?(Array)
+        scan_words(inputs, expand.call(v, "with.#{k} of step '#{label}'"), "named in with.#{k} of step '#{label}'")
+      end
+      uses = step["uses"].to_s
+      if uses.start_with?("./")
+        action = lexical(uses, ".")
+        inputs.add(:file, action, "local action used by step '#{label}'") if action
+      end
+      if uses.start_with?("actions/setup-node@") && with["node-version-file"].is_a?(String)
+        nvf = lexical(expand.call(with["node-version-file"], "with.node-version-file of step '#{label}'"), ".")
+        inputs.add(:file, nvf, "node-version-file of step '#{label}'") if nvf
+      end
+      next unless step["run"]
+      text = expand.call(step["run"], "the run: of step '#{label}'")
+      cwd = wd
+      shell_commands(text, senv).each do |cmd|
+        cmd.each do |w|
+          next if w == "<" || w == ">"
+          word_paths(w, [".", cwd]).each { |p| inputs.add(:file, p, "named in the run: of step '#{label}'", scan: true) }
+        end
+        if cmd[0] == "cd"
+          target = cmd[1].to_s
+          # A directory the check cannot resolve is outside the repository or built at runtime;
+          # later commands then resolve their words against the root only.
+          cwd = target.empty? || target.include?("$") ? nil : lexical(target, cwd || ".")
+          next
+        end
+        npm = cmd.index("npm")
+        if npm && %w[ci clean-install ic install-clean isntall-clean install i].include?(cmd[npm + 1])
+          prefix_at = cmd.index("--prefix")
+          prefix = prefix_at ? cmd[prefix_at + 1] : cmd.map { |w| w[/\A--prefix=(.+)\z/, 1] }.compact.first
+          dir = prefix ? lexical(prefix, cwd || ".") : cwd
+          npm_dirs << [dir, label] if dir
+        end
+        args = docker_build_args(cmd)
+        next unless args
+        dockerfile = nil
+        positional = []
+        k = 0
+        while k < args.length
+          a = args[k]
+          break if a == "<" || a == ">"
+          if a.start_with?("--") && a.include?("=")
+            key, value = a.split("=", 2)
+            dockerfile = value if key == "--file"
+            if key == "--build-context"
+              local = value.split("=", 2)[1].to_s
+              ctx = local =~ %r{\A[a-z-]+://} ? nil : lexical(local, cwd || ".")
+              inputs.add(:file, ctx, "build context #{value} of step '#{label}'") if ctx && ctx != "."
+            end
+            k += 1
+          elsif DOCKER_VALUE_FLAGS.include?(a)
+            dockerfile = args[k + 1] if a == "-f" || a == "--file"
+            if a == "--build-context"
+              local = args[k + 1].to_s.split("=", 2)[1].to_s
+              ctx = local =~ %r{\A[a-z-]+://} ? nil : lexical(local, cwd || ".")
+              inputs.add(:file, ctx, "build context #{args[k + 1]} of step '#{label}'") if ctx && ctx != "."
+            end
+            k += 2
+          elsif a.start_with?("-") && a != "-"
+            k += 1
+          else
+            positional << a
+            k += 1
+          end
+        end
+        if positional.length != 1 || positional.first == "-"
+          errors << "the docker build in step '#{label}' has the context arguments #{positional.inspect}, want one directory"
+          next
+        end
+        context = lexical(positional.first, cwd || ".")
+        df = dockerfile ? lexical(dockerfile, cwd || ".") : lexical("Dockerfile", context)
+        if context.nil? || df.nil? || !File.file?(File.join(ROOT, df))
+          errors << "the docker build in step '#{label}' builds #{(dockerfile || "Dockerfile").inspect} from #{positional.first.inspect}, which is not a repository Dockerfile and context"
+          next
+        end
+        inputs.add(:file, df, "Dockerfile built by step '#{label}'")
+        inputs.add(:ignore, "#{df}.dockerignore", "ignore-file candidate for #{df}, context #{context}")
+        inputs.add(:ignore, context == "." ? ".dockerignore" : "#{context}/.dockerignore", "ignore-file candidate for #{df}, context #{context}")
+        copy_sources(df, errors).each do |src, op|
+          reason = "#{op} source in #{df}, context #{context}"
+          path = lexical(src.sub(%r{\A/+}, ""), context) || (src.sub(%r{\A/+}, "").empty? ? context : nil)
+          if path.nil?
+            errors << "#{df}: #{op} source #{src} leaves the build context #{context}"
+          elsif path =~ GLOB_CHARS
+            segs = path.split("/")
+            fixed = segs.take_while { |s| s !~ GLOB_CHARS }
+            matches = Dir.glob(path, File::FNM_DOTMATCH, base: ROOT)
+                         .reject { |f| f.end_with?("/.") || f.end_with?("/..") }
+                         .sort
+            inputs.add(:glob, path, reason, dir: fixed.empty? ? "." : fixed.join("/"), matches: matches)
+          else
+            inputs.add(path == "." ? :dir : :file, path, reason)
+          end
+        end
+      end
+    end
+  end
+  # Transitive file: dependencies of each directory a step installs.
+  seen = {}
+  queue = npm_dirs.uniq
+  until queue.empty?
+    dir, origin = queue.shift
+    next if seen[dir]
+    seen[dir] = true
+    manifest = dir == "." ? "package.json" : "#{dir}/package.json"
+    unless File.file?(File.join(ROOT, manifest))
+      errors << "npm installs in #{dir} (step '#{origin}'), which has no package.json"
+      next
+    end
+    begin
+      pkg = JSON.parse(File.read(File.join(ROOT, manifest)))
+    rescue JSON::ParserError => e
+      errors << "#{manifest} does not parse: #{e.message}"
+      next
+    end
+    %w[dependencies devDependencies optionalDependencies peerDependencies].each do |field|
+      (pkg[field] || {}).each do |name, spec|
+        next unless spec.to_s.start_with?("file:")
+        target = lexical(spec.to_s.sub(/\Afile:/, ""), dir)
+        if target.nil? || target == "."
+          errors << "#{manifest}: #{name} is #{spec}, which is not a repository path below the root"
+          next
+        end
+        inputs.add(:file, target, "file: dependency of #{dir}")
+        queue << [target, origin] if dir?(target)
+      end
+    end
+  end
+  # Files sourced by any script named above, and by the files they source.
+  scanned = {}
+  k = 0
+  while k < inputs.list.length
+    entry = inputs.list[k]
+    k += 1
+    next unless entry[:scan] && entry[:kind] == :file && !scanned[entry[:path]]
+    scanned[entry[:path]] = true
+    next unless shell_script?(entry[:path])
+    sourced_files(entry[:path], errors).each do |p|
+      inputs.add(:file, p, "sourced by #{entry[:path]}", scan: true)
+    end
+  end
+  inputs
+end
+
+def covered_file?(p, exact, dirs)
+  exact.include?(p) || dirs.any? { |d| p.start_with?("#{d}/") }
+end
+
+def covered_dir?(p, dirs)
+  dirs.any? { |d| p == d || p.start_with?("#{d}/") }
+end
+
+# ─── Rule 1: ci-public.yml holds no side job ────────────────────────────────────────────────────
+group("rule 1: ci-public.yml holds no side job") do |errors|
+  doc, problem = load_workflow(CI_PUBLIC)
+  if doc.nil?
+    errors << problem
+    next
+  end
+  side_ids = SIDE.map { |s| s[1] }
+  (doc["jobs"] || {}).each do |id, job|
+    name = job.is_a?(Hash) ? job["name"].to_s : ""
+    if side_ids.include?(id)
+      errors << "ci-public.yml defines the side job #{id}; it belongs in its own workflow"
+    elsif (prefix = SIDE_NAMES.find { |p| name.start_with?(p) })
+      errors << "ci-public.yml job #{id} is named #{name.inspect}, a side job name (#{prefix})"
+    end
+  end
+end
+
+# ─── Rules 2 to 4, per side workflow ────────────────────────────────────────────────────────────
+SIDE.each do |rel, job_id, name_prefix|
+  file = File.basename(rel)
+  doc = nil
+  group("rule 2: #{file} shape") do |errors|
+    doc, problem = load_workflow(rel)
+    if doc.nil?
+      errors << problem
+      next
+    end
+    on = triggers_of(doc)
+    if !on.is_a?(Hash)
+      errors << "the triggers are #{on.inspect}, want a mapping of #{TRIGGERS.inspect}"
+    else
+      keys = on.keys.map(&:to_s).sort
+      errors << "the triggers are #{keys.inspect}, want #{TRIGGERS.inspect}" unless keys == TRIGGERS
+      pr = on["pull_request"]
+      if !pr.is_a?(Hash)
+        errors << "pull_request is #{pr.inspect}, want a paths list"
+      else
+        %w[branches branches-ignore].each do |k|
+          errors << "pull_request has a branches filter (#{k}: #{pr[k].inspect}); pull requests into every base must be scoped alike" if pr.key?(k)
+        end
+        other = pr.keys.map(&:to_s) - %w[paths branches branches-ignore]
+        errors << "pull_request has #{other.inspect}, want only paths" unless other.empty?
+        errors << "pull_request.paths is #{pr["paths"].inspect}, want a non-empty list" unless pr["paths"].is_a?(Array) && !pr["paths"].empty?
+      end
+      push = on["push"]
+      if !push.is_a?(Hash)
+        errors << "push is #{push.inspect}, want branches #{PUSH_BRANCHES.inspect}"
+      else
+        %w[paths paths-ignore].each do |k|
+          errors << "push has a path filter (#{k}: #{push[k].inspect}); every push to dev and main must run the job in full" if push.key?(k)
+        end
+        other = push.keys.map(&:to_s) - %w[branches paths paths-ignore]
+        errors << "push has #{other.inspect}, want only branches" unless other.empty?
+        branches = push["branches"]
+        errors << "push branches are #{branches.inspect}, want #{PUSH_BRANCHES.inspect}" unless branches.is_a?(Array) && branches.map(&:to_s).sort == PUSH_BRANCHES
+      end
+      dispatch = on["workflow_dispatch"]
+      errors << "workflow_dispatch is #{dispatch.inspect}, want no settings" unless dispatch.nil? || dispatch == {}
+    end
+    concurrency = doc["concurrency"]
+    if !concurrency.is_a?(Hash)
+      errors << "no workflow-level concurrency block"
+    else
+      errors << "concurrency group is #{concurrency["group"].inspect}, want #{CONCURRENCY["group"].inspect}" unless concurrency["group"] == CONCURRENCY["group"]
+      errors << "concurrency cancel-in-progress is #{concurrency["cancel-in-progress"].inspect}, want #{CONCURRENCY["cancel-in-progress"].inspect}" unless concurrency["cancel-in-progress"] == CONCURRENCY["cancel-in-progress"]
+      other = concurrency.keys - CONCURRENCY.keys
+      errors << "concurrency has #{other.inspect}, want only group and cancel-in-progress" unless other.empty?
+    end
+    jobs = doc["jobs"].is_a?(Hash) ? doc["jobs"] : {}
+    errors << "the jobs are #{jobs.keys.inspect}, want only [#{job_id.inspect}]" unless jobs.keys == [job_id]
+    jobs.each do |id, job|
+      name = job.is_a?(Hash) ? job["name"].to_s : ""
+      REQUIRED_PREFIXES.each do |p|
+        errors << "job #{id} is named #{name.inspect}, which starts with the required check prefix #{p.inspect}" if name.start_with?(p)
+      end
+    end
+    job = jobs[job_id]
+    if job.is_a?(Hash) && !job["name"].to_s.start_with?(name_prefix)
+      errors << "job #{job_id} is named #{job["name"].inspect}, want a name starting with #{name_prefix.inspect}"
+    end
+  end
+  next if doc.nil?
+
+  patterns = Array((triggers_of(doc).is_a?(Hash) && triggers_of(doc)["pull_request"].is_a?(Hash)) ? triggers_of(doc)["pull_request"]["paths"] : nil)
+  exact = []
+  dirs = []
+  group("rule 3: #{file} path patterns") do |errors|
+    patterns.each do |p|
+      kind = pattern_kind(p)
+      if kind.nil?
+        errors << "pattern #{p.inspect} is neither an exact path nor <dir>/**"
+      elsif kind[0] == :exact
+        exact << kind[1]
+      else
+        dirs << kind[1]
+      end
+    end
+  end
+
+  job = (doc["jobs"] || {})[job_id]
+  next unless job.is_a?(Hash)
+  group("rule 4: #{file} inputs") do |errors|
+    inputs = derive_inputs(rel, doc, job)
+    errors.concat(inputs.errors.uniq)
+    inputs.list.each do |i|
+      p = i[:path]
+      case i[:kind]
+      when :ignore
+        errors << "#{p} (#{i[:reason]}) is not listed; an ignore-file candidate must be listed as this exact path" unless exact.include?(p)
+      when :file
+        errors << "#{p} (#{i[:reason]}) is not covered; want #{p}, or <dir>/** for one of its directories" unless covered_file?(p, exact, dirs)
+      when :dir
+        if p == "."
+          errors << "the whole repository (#{i[:reason]}) is an input, which no pattern can scope"
+        elsif !covered_dir?(p, dirs)
+          errors << "#{p} (#{i[:reason]}) is not covered; want #{p}/** or an ancestor's"
+        end
+      when :glob
+        next if covered_dir?(i[:dir], dirs) && i[:dir] != "."
+        uncovered = i[:matches].reject { |m| dir?(m) ? covered_dir?(m, dirs) : covered_file?(m, exact, dirs) }
+        next if !i[:matches].empty? && uncovered.empty?
+        errors << "#{p} (#{i[:reason]}) is not covered; want #{i[:dir]}/** or an ancestor's, or each current match (uncovered: #{(i[:matches].empty? ? ["no current match"] : uncovered).join(", ")})"
+      end
+    end
+  end
+end
+
+exit($failed ? 1 : 0)
+RUBY
+
+run_check() { RUBYOPT=--disable=gems ruby "$WORK/check.rb" "$1"; }
+
+if ! run_check "$ROOT"; then
+  echo "FAIL - $ROOT breaks the side-workflow rules above" >&2
+  exit 1
+fi
+
+if [ "$EXPLICIT_ROOT" -eq 1 ]; then
+  echo "ok   - explicit root: mutation cases skipped"
+  exit 0
+fi
+
+# The mutation root: a copy of the files git sees in the working tree (tracked, plus untracked
+# files that are not ignored), so a change that is not committed yet is checked as it stands.
+cat >"$WORK/copy.rb" <<'RUBY'
+require "fileutils"
+src, dst = ARGV.map { |p| File.expand_path(p) }
+list = IO.popen(["git", "-C", src, "ls-files", "-z", "--cached", "--others", "--exclude-standard"], &:read)
+abort("git ls-files failed in #{src}") unless $?.success?
+made = {}
+list.split("\0").uniq.each do |rel|
+  s = File.join(src, rel)
+  # A path deleted in the working tree, or a submodule, is not part of the tree being checked.
+  next unless File.file?(s)
+  d = File.join(dst, rel)
+  dir = File.dirname(d)
+  FileUtils.mkdir_p(dir) unless made[dir]
+  made[dir] = true
+  FileUtils.cp(s, d)
+end
+RUBY
+
+# Mutations. Each case edits the copy, runs the check and restores the copy from backups the
+# edit recorded. An edit whose target is missing (a pattern that is not listed, an anchor line
+# that is gone) is itself a failure, so a case cannot silently stop applying.
+cat >"$WORK/mutate.rb" <<'RUBY'
+require "yaml"
+require "json"
+require "fileutils"
+root, state, op, *args = ARGV
+ROOT = File.expand_path(root)
+STATE = File.expand_path(state)
+MANIFEST = File.join(STATE, "manifest")
+FileUtils.mkdir_p(File.join(STATE, "backup"))
+
+def record(line)
+  File.open(MANIFEST, "a") { |f| f.puts(line) }
+end
+
+# The absolute path of rel inside the copy, recorded (and backed up) before its first change.
+def writable(rel)
+  abort("bad path #{rel}") if rel.start_with?("/") || rel.split("/").include?("..")
+  parts = rel.split("/")
+  (1...parts.length).each do |k|
+    d = parts[0...k].join("/")
+    next if File.directory?(File.join(ROOT, d))
+    Dir.mkdir(File.join(ROOT, d))
+    record("dir\t#{d}")
+  end
+  path = File.join(ROOT, rel)
+  abort("#{path} leaves the copy") unless File.realpath(File.dirname(path)).start_with?(File.realpath(ROOT) + "/") || File.realpath(File.dirname(path)) == File.realpath(ROOT)
+  done = File.exist?(MANIFEST) && File.readlines(MANIFEST).any? { |l| l.split("\t")[1] == rel && l.start_with?("file\t") }
+  unless done
+    if File.exist?(path)
+      backup = File.join(STATE, "backup", rel.gsub("/", "%"))
+      FileUtils.cp(path, backup)
+      record("file\t#{rel}\t#{backup}")
+    else
+      record("file\t#{rel}\t-")
+    end
+  end
+  path
+end
+
+def load_wf(rel)
+  path = File.join(ROOT, rel)
+  abort("#{rel} does not exist in the copy") unless File.file?(path)
+  [YAML.load_file(path), path]
+end
+
+def on_key(doc)
+  doc.key?("on") ? "on" : true
+end
+
+def dig_parent(doc, dotted)
+  keys = dotted.split(".")
+  keys[0] = on_key(doc) if keys[0] == "on"
+  parent = keys[0...-1].reduce(doc) do |acc, k|
+    abort("#{dotted}: #{k} is missing") unless acc.is_a?(Hash) && acc[k].is_a?(Hash)
+    acc[k]
+  end
+  [parent, keys.last]
+end
+
+def paths_of(doc, rel)
+  pr = (doc[on_key(doc)] || {})["pull_request"]
+  abort("#{rel} has no pull_request.paths list") unless pr.is_a?(Hash) && pr["paths"].is_a?(Array)
+  pr["paths"]
+end
+
+def write_wf(rel, doc)
+  File.write(writable(rel), YAML.dump(doc))
+end
+
+case op
+when "restore"
+  lines = File.exist?(MANIFEST) ? File.readlines(MANIFEST).map(&:chomp) : []
+  lines.select { |l| l.start_with?("file\t") }.each do |l|
+    _, rel, backup = l.split("\t")
+    path = File.join(ROOT, rel)
+    if backup == "-"
+      File.delete(path) if File.exist?(path)
+    else
+      FileUtils.cp(backup, path)
+    end
+  end
+  lines.select { |l| l.start_with?("dir\t") }.reverse_each { |l| Dir.rmdir(File.join(ROOT, l.split("\t")[1])) }
+  FileUtils.rm_rf([MANIFEST, File.join(STATE, "backup")])
+when "wf-add-job" # <workflow> <job id> <job name>
+  rel, id, name = args
+  doc, = load_wf(rel)
+  abort("#{rel} already has job #{id}") if (doc["jobs"] || {}).key?(id)
+  doc["jobs"][id] = { "name" => name, "runs-on" => "ubuntu-latest", "steps" => [{ "run" => "true" }] }
+  write_wf(rel, doc)
+when "wf-set" # <workflow> <dotted key> <YAML value>
+  rel, dotted, value = args
+  doc, = load_wf(rel)
+  parent, key = dig_parent(doc, dotted)
+  new_value = YAML.load(value)
+  abort("#{rel}: #{dotted} is already #{new_value.inspect}") if parent[key] == new_value
+  parent[key] = new_value
+  write_wf(rel, doc)
+when "wf-add-path", "wf-remove-path" # <workflow> <pattern>
+  rel, pattern = args
+  doc, = load_wf(rel)
+  paths = paths_of(doc, rel)
+  if op == "wf-add-path"
+    abort("#{rel} already lists #{pattern}") if paths.include?(pattern)
+    paths << pattern
+  else
+    abort("#{rel} does not list #{pattern}") unless paths.include?(pattern)
+    paths.delete(pattern)
+  end
+  write_wf(rel, doc)
+when "wf-add-step" # <workflow> <job id> <YAML step>
+  rel, id, step = args
+  doc, = load_wf(rel)
+  job = (doc["jobs"] || {})[id]
+  abort("#{rel} has no job #{id}") unless job.is_a?(Hash) && job["steps"].is_a?(Array)
+  job["steps"] << YAML.load(step)
+  write_wf(rel, doc)
+when "insert-after" # <file> <anchor line> <new line>
+  rel, anchor, line = args
+  path = File.join(ROOT, rel)
+  abort("#{rel} does not exist in the copy") unless File.file?(path)
+  lines = File.read(path).split("\n", -1)
+  at = lines.index(anchor)
+  abort("#{rel} has no line #{anchor.inspect}") unless at
+  lines.insert(at + 1, line)
+  File.write(writable(rel), lines.join("\n"))
+when "create" # <file> <content>
+  rel, content = args
+  abort("#{rel} already exists in the copy") if File.exist?(File.join(ROOT, rel))
+  File.write(writable(rel), content)
+when "json-add-dependency" # <package.json> <name> <spec>
+  rel, name, spec = args
+  path = File.join(ROOT, rel)
+  abort("#{rel} does not exist in the copy") unless File.file?(path)
+  pkg = JSON.parse(File.read(path))
+  deps = (pkg["dependencies"] ||= {})
+  abort("#{rel} already depends on #{name}") if deps.key?(name)
+  deps[name] = spec
+  File.write(writable(rel), JSON.pretty_generate(pkg) + "\n")
+else
+  abort("unknown mutation #{op}")
+end
+RUBY
+
+COPY_ROOT="$WORK/root"
+STATE="$WORK/state"
+if ! RUBYOPT=--disable=gems ruby "$WORK/copy.rb" "$REPO_ROOT" "$COPY_ROOT"; then
+  echo "FAIL - could not copy the repository files into $COPY_ROOT" >&2
+  exit 1
+fi
+if ! run_check "$COPY_ROOT" >"$WORK/copy.out" 2>&1; then
+  echo "FAIL - the copy of the repository fails the check although the repository passes: $(grep '^FAIL' "$WORK/copy.out" | head -3)" >&2
+  exit 1
+fi
+
+CASES_FAILED=0
+CASE_NAME=""
+CASE_APPLIED=1
+begin_case() { CASE_NAME="$1"; CASE_APPLIED=1; }
+apply() { # <mutation> <args...>
+  local out
+  [ "$CASE_APPLIED" -eq 1 ] || return 0
+  if ! out="$(RUBYOPT=--disable=gems ruby "$WORK/mutate.rb" "$COPY_ROOT" "$STATE" "$@" 2>&1)"; then
+    echo "FAIL - case '$CASE_NAME' did not apply: $out" >&2
+    CASE_APPLIED=0
+    CASES_FAILED=$((CASES_FAILED + 1))
+  fi
+}
+restore_copy() {
+  if ! RUBYOPT=--disable=gems ruby "$WORK/mutate.rb" "$COPY_ROOT" "$STATE" restore; then
+    echo "FAIL - could not restore the copy after case '$CASE_NAME'" >&2
+    exit 1
+  fi
+}
+expect_rejected() { # <expected violation substring>
+  local want="$1"
+  if [ "$CASE_APPLIED" -eq 1 ]; then
+    if run_check "$COPY_ROOT" >"$WORK/case.out" 2>&1; then
+      echo "FAIL - case '$CASE_NAME' passed the check" >&2
+      CASES_FAILED=$((CASES_FAILED + 1))
+    elif ! grep -qF -- "$want" "$WORK/case.out"; then
+      echo "FAIL - case '$CASE_NAME' was rejected for another reason, want '$want': $(grep '^FAIL' "$WORK/case.out" | head -3)" >&2
+      CASES_FAILED=$((CASES_FAILED + 1))
+    else
+      echo "ok   - case '$CASE_NAME' is rejected with '$want'"
+    fi
+  fi
+  restore_copy
+}
+expect_passes() {
+  if [ "$CASE_APPLIED" -eq 1 ]; then
+    if run_check "$COPY_ROOT" >"$WORK/case.out" 2>&1; then
+      echo "ok   - case '$CASE_NAME' passes"
+    else
+      echo "FAIL - case '$CASE_NAME' should pass: $(grep '^FAIL' "$WORK/case.out" | head -3)" >&2
+      CASES_FAILED=$((CASES_FAILED + 1))
+    fi
+  fi
+  restore_copy
+}
+
+CI_PUBLIC=.github/workflows/ci-public.yml
+NODE_WF=.github/workflows/side-node-image-runtime.yml
+NEXT_WF=.github/workflows/side-next-app-supply-chain.yml
+EGRESS_WF=.github/workflows/side-egress-proxy-tls.yml
+HOST_COPY_ANCHOR='COPY packages/action-context-contracts ./packages/action-context-contracts'
+
+# Rule 1: the side jobs stay out of ci-public.yml.
+begin_case 'node-runtime-images left in ci-public.yml'
+apply wf-add-job "$CI_PUBLIC" node-runtime-images 'Node image runtime (host-alpine, amd64)'
+expect_rejected 'ci-public.yml defines the side job node-runtime-images'
+
+begin_case 'a side job name in ci-public.yml'
+apply wf-add-job "$CI_PUBLIC" egress-copy 'Egress proxy TLS (amd64)'
+expect_rejected 'ci-public.yml job egress-copy is named "Egress proxy TLS (amd64)", a side job name'
+
+# Rule 2: the workflows' shape.
+begin_case 'a required check in a side workflow'
+apply wf-add-job "$EGRESS_WF" build-test 'Build / test / typecheck (x)'
+expect_rejected 'job build-test is named "Build / test / typecheck (x)", which starts with the required check prefix'
+
+begin_case 'pull_request filtered by branch'
+apply wf-set "$NEXT_WF" on.pull_request.branches '[dev]'
+expect_rejected 'pull_request has a branches filter'
+
+begin_case 'push filtered by path'
+apply wf-set "$NODE_WF" on.push.paths '["mcp-host/**"]'
+expect_rejected 'push has a path filter'
+
+begin_case 'push to dev only'
+apply wf-set "$EGRESS_WF" on.push.branches '[dev]'
+expect_rejected 'push branches are ["dev"], want ["dev", "main"]'
+
+begin_case 'a schedule trigger'
+apply wf-set "$EGRESS_WF" on.schedule '[{cron: "0 3 * * *"}]'
+expect_rejected 'the triggers are ["pull_request", "push", "schedule", "workflow_dispatch"]'
+
+begin_case 'the concurrency group changed'
+# shellcheck disable=SC2016 # a literal GitHub expression, not a shell one.
+apply wf-set "$NEXT_WF" concurrency.group '${{ github.workflow }}'
+# shellcheck disable=SC2016 # a literal GitHub expression, not a shell one.
+expect_rejected 'concurrency group is "${{ github.workflow }}"'
+
+# Rule 3: exact paths and <dir>/** only.
+begin_case 'a glob pattern'
+apply wf-add-path "$NODE_WF" 'mcp-host/*.json'
+expect_rejected 'pattern "mcp-host/*.json" is neither an exact path nor <dir>/**'
+
+# Rule 4: every derived input is covered.
+begin_case 'a new COPY source'
+apply insert-after mcp-host/Dockerfile "$HOST_COPY_ANCHOR" 'COPY packages/display-field ./packages/display-field'
+expect_rejected 'packages/display-field (COPY source in mcp-host/Dockerfile, context .) is not covered'
+
+begin_case 'a glob COPY source'
+apply create glob-fixture/a.json '{}'
+apply create glob-fixture/b.json '{}'
+apply insert-after mcp-host/Dockerfile "$HOST_COPY_ANCHOR" 'COPY glob-fixture/*.json ./'
+apply wf-add-path "$NODE_WF" glob-fixture/a.json
+expect_rejected 'glob-fixture/*.json (COPY source in mcp-host/Dockerfile, context .) is not covered; want glob-fixture/** or an ancestor'"'"'s, or each current match (uncovered: glob-fixture/b.json)'
+
+begin_case 'a glob COPY source with each current match listed'
+apply create glob-fixture/a.json '{}'
+apply create glob-fixture/b.json '{}'
+apply insert-after mcp-host/Dockerfile "$HOST_COPY_ANCHOR" 'COPY glob-fixture/*.json ./'
+apply wf-add-path "$NODE_WF" glob-fixture/a.json
+apply wf-add-path "$NODE_WF" glob-fixture/b.json
+expect_passes
+
+begin_case 'the Dockerfile ignore-file candidate dropped'
+apply wf-remove-path "$NEXT_WF" control-ui/Dockerfile.dockerignore
+expect_rejected 'control-ui/Dockerfile.dockerignore (ignore-file candidate for control-ui/Dockerfile, context .) is not listed'
+
+begin_case 'a new file: dependency'
+apply json-add-dependency host-context-controller/package.json @clerum/display-field file:../packages/display-field
+expect_rejected 'packages/display-field (file: dependency of host-context-controller) is not covered'
+
+begin_case 'a newly sourced file'
+apply create scripts/lib/x.sh $'#!/usr/bin/env bash\n'
+apply insert-after scripts/tests/test-nginx-egress-proxy-tls.sh '#!/usr/bin/env bash' 'source scripts/lib/x.sh'
+expect_rejected 'scripts/lib/x.sh (sourced by scripts/tests/test-nginx-egress-proxy-tls.sh) is not covered'
+
+begin_case 'a new step-named script'
+apply create scripts/tests/new-smoke.cjs $'process.exit(0);\n'
+apply wf-add-step "$NODE_WF" node-runtime-images '{name: New smoke, run: node scripts/tests/new-smoke.cjs}'
+expect_rejected "scripts/tests/new-smoke.cjs (named in the run: of step 'New smoke') is not covered"
+
+begin_case 'an existing step-named script dropped'
+apply wf-remove-path "$NODE_WF" scripts/tests/http-fixture-image-smoke.cjs
+expect_rejected "scripts/tests/http-fixture-image-smoke.cjs (named in the run: of step 'Verify HTTP payloads in the upgraded fixture images') is not covered"
+
+if [ "$CASES_FAILED" -ne 0 ]; then
+  echo "FAIL - $CASES_FAILED mutation case(s) did not behave" >&2
+  exit 1
+fi
