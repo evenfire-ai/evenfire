@@ -47,6 +47,23 @@ export const config: WebBffConfig = {
 const savedOptions: DesktopRuntimeConfigOption[] = []
 let activeOptionId: string | null = null
 
+export function getAdminConsoleUrl(): string {
+  const explicit = (process.env.EVENFIRE_ADMIN_CONSOLE_URL || '').trim()
+  if (explicit) return explicit
+  if (!config.externalRestApiBaseUrl) return 'https://app.dev.evenfire.ai/'
+  try {
+    const parsed = new URL(config.externalRestApiBaseUrl)
+    if (parsed.hostname === 'api.dev.evenfire.ai') return 'https://app.dev.evenfire.ai/'
+    if (parsed.hostname === 'api.prod.evenfire.ai') return 'https://app.prod.evenfire.ai/'
+    if (parsed.hostname.startsWith('api.')) {
+      return `${parsed.protocol}//app.${parsed.hostname.slice(4)}/`
+    }
+    return `${parsed.origin}/`
+  } catch {
+    return 'https://app.dev.evenfire.ai/'
+  }
+}
+
 export function isWebEnvironmentConfigured(): boolean {
   return Boolean(config.externalRestApiBaseUrl)
 }

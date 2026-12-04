@@ -554,4 +554,20 @@ export function installWebBffBridge(): void {
     configurable: false,
     writable: false,
   })
+
+  Object.defineProperty(window, '__EVENFIRE_WEB_POC__', {
+    value: Object.freeze({
+      getAdminConsoleUrl: async (): Promise<string> => {
+        const res = await bffGet<{ url: string }>('/web-poc/admin-console-url')
+        return res.url
+      },
+      openAdminConsole: async (): Promise<string> => {
+        const res = await bffGet<{ url: string }>('/web-poc/admin-console-url')
+        window.open(res.url, '_blank', 'noopener,noreferrer')
+        return res.url
+      },
+    }),
+    configurable: false,
+    writable: false,
+  })
 }

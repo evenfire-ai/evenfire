@@ -777,6 +777,47 @@ export function SidebarNav({
                     Settings
                   </MenuItem>
 
+                  {(() => {
+                    const webPoc = (
+                      window as unknown as {
+                        __EVENFIRE_WEB_POC__?: { openAdminConsole: () => Promise<string> }
+                      }
+                    ).__EVENFIRE_WEB_POC__
+                    if (!webPoc) return null
+                    return (
+                      <MenuItem
+                        data-testid="nav-admin-console"
+                        className="sidebar-settings-menu-item sidebar-settings-route"
+                        onClick={() => {
+                          updateSettingsMenuOpen(false)
+                          closeCompactMenu()
+                          void webPoc.openAdminConsole()
+                        }}
+                        role="menuitem"
+                        leadingIcon={
+                          <svg
+                            width="16"
+                            height="16"
+                            viewBox="0 0 24 24"
+                            fill="none"
+                            stroke="currentColor"
+                            strokeWidth="1.8"
+                            strokeLinecap="round"
+                            strokeLinejoin="round"
+                            aria-hidden="true"
+                          >
+                            <rect x="3" y="3" width="7" height="7" rx="1.5" />
+                            <rect x="14" y="3" width="7" height="7" rx="1.5" />
+                            <rect x="14" y="14" width="7" height="7" rx="1.5" />
+                            <rect x="3" y="14" width="7" height="7" rx="1.5" />
+                          </svg>
+                        }
+                      >
+                        Admin Console ↗
+                      </MenuItem>
+                    )
+                  })()}
+
                   <MenuItem
                     data-testid="logout-btn"
                     className="sidebar-settings-menu-item sidebar-settings-route logout-link"

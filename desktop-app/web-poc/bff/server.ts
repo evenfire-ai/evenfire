@@ -41,6 +41,7 @@ import {
   config,
   configureEnvironment,
   deleteEnvironmentOption,
+  getAdminConsoleUrl,
   getRuntimeConfigState,
   getWebEnvKey,
   isWebEnvironmentConfigured,
@@ -427,6 +428,10 @@ async function handleBff(req: IncomingMessage, res: ServerResponse, url: URL): P
   const method = (req.method || 'GET').toUpperCase()
 
   // ---------------- RUNTIME CONFIG & AUTH ----------------
+  if (method === 'GET' && route === '/web-poc/admin-console-url') {
+    return sendJson(res, 200, { url: getAdminConsoleUrl() })
+  }
+
   if (method === 'GET' && route === '/auth/runtime-config') {
     return sendJson(res, 200, getRuntimeConfigState())
   }
