@@ -76,6 +76,43 @@ describe('deliverSlackAnswer', () => {
     expect(result).toBe('unposted')
   })
 
+  it('returns error when a follow-up was posted and every later call fails', async () => {
+    const text = `${'review '.repeat(700)}end`
+    const edit = vi.fn(async (_text: string) => {
+      throw slackError('ratelimited')
+    })
+    let posts = 0
+    const post = vi.fn(async (_text: string) => {
+      posts += 1
+      if (posts > 1) throw slackError('ratelimited')
+    })
+    const uploadSnippet = vi.fn(async (_f: string, _t: string) => undefined)
+    const onApiError = vi.fn((_err: unknown, _op: string) => undefined)
+
+    const result = await deliverSlackAnswer(
+      { taskId: 'task-partial', edit, post, uploadSnippet, onApiError },
+      text
+    )
+
+    const firstPiece = edit.mock.calls[0]?.[0] ?? ''
+    const errorText = channelRunErrorText('Slack ratelimited')
+    // Witness: the first piece was posted after its edit failed.
+    expect(firstPiece.length).toBeGreaterThan(0)
+    expect(text.startsWith(firstPiece)).toBe(true)
+    expect(post.mock.calls[0]?.[0]).toBe(firstPiece)
+    expect(post).toHaveBeenCalledTimes(3) // first piece, second piece, error text
+    expect(post.mock.calls.at(-1)?.[0]).toBe(errorText)
+    expect(edit.mock.calls.map(c => c[0])).toEqual([firstPiece, errorText])
+    expect(onApiError.mock.calls.map(c => c[1])).toEqual([
+      'chat.update',
+      'chat.postMessage',
+      'chat.update',
+      'chat.postMessage',
+    ])
+    expect(uploadSnippet).not.toHaveBeenCalled() // witness: the three posts above
+    expect(result).toBe('error')
+  })
+
   it('posts an error after a follow-up fails so the acknowledgement is not left as the only state', async () => {
     const edits: string[] = []
     const posts: string[] = []
