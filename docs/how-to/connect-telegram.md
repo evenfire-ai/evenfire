@@ -98,6 +98,32 @@ When several approval messages wait for you in one chat (in a forum, in one
 topic), a typed command decides one of them, normally the most recent; use the
 buttons on the message you mean.
 
+## Upgrade order
+
+A release that changes the Telegram approval commands deploys `channel-reader`
+before `mcp-host` (the Host pods). Each order leaves a window until the second
+service is deployed:
+
+- **New `mcp-host`, old `channel-reader`.** In a group or supergroup the
+  approval message teaches `/approve@<bot username>` and
+  `/deny@<bot username>`. A `channel-reader` from before that release does not
+  read those forms as approval commands, so a typed `/approve@<bot username>`
+  or `/deny@<bot username>` decides nothing: it reaches the agent as an
+  ordinary message, or is ignored when the chat requires a mention and the
+  command is not a reply to the bot. The Approve and Deny buttons keep working.
+- **New `channel-reader`, old `mcp-host`** (the window this order leaves). The
+  approval message keeps its earlier text with the bare commands: a tool
+  approval ends with "Reply /approve or /deny to this message.", and a
+  workflow approval with "Reply /approve to continue or /deny to cancel.". In a
+  group or supergroup a bare command decides nothing and gets the notice quoted
+  in [Approvals over Telegram](#approvals-over-telegram); a command that names
+  the bot decides. When the old `mcp-host` refuses a decision because the
+  request no longer waits, its answer carries no `approval_not_pending` code,
+  so `channel-reader` keeps that request until its 10-minute cleanup, the end
+  of the task, or a new approval message in the same conversation removes it.
+  Until then a typed command can pick that request again and gets the same
+  refusal.
+
 ## Troubleshooting
 
 | Symptom                        | Check                                                                       |
