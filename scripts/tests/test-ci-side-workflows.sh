@@ -142,10 +142,19 @@ end
 # ─── Paths ──────────────────────────────────────────────────────────────────────────────────────
 GLOB_CHARS = /[*?\[]/.freeze
 
+# $GITHUB_WORKSPACE and ${{ github.workspace }} expand to this marker: the checkout is the
+# repository root, so a path under it resolves against the root whatever directory a command
+# runs in.
+WS_MARK = "__GITHUB_WORKSPACE__".freeze
+
 # Resolves rel against base (both repository-relative) without touching the file system.
 # Returns "." for the root, or nil for an absolute path or one that leaves the repository.
 def lexical(rel, base = ".")
   return nil if rel.nil? || rel.empty? || rel.start_with?("/")
+  if rel == WS_MARK || rel.start_with?("#{WS_MARK}/")
+    rel = rel[WS_MARK.length..-1]
+    base = "."
+  end
   parts = base.nil? || base == "." ? [] : base.split("/")
   rel.split("/").each do |seg|
     next if seg.empty? || seg == "."
@@ -665,12 +674,11 @@ def derive_inputs(rel, doc, job)
   built = {}
   combos.each do |combo|
     expand = lambda do |text, where|
-      out = expand_matrix(text, combo).gsub(WORKSPACE_REF, ".")
+      out = expand_matrix(text, combo).gsub(WORKSPACE_REF, WS_MARK)
       errors << "#{where} holds a matrix expression the check cannot expand: #{out}" if out =~ /\$\{\{[^}]*\bmatrix\b/
       out
     end
-    # The checkout is the repository root, so $GITHUB_WORKSPACE/<path> names <path>.
-    env = { "GITHUB_WORKSPACE" => "." }
+    env = { "GITHUB_WORKSPACE" => WS_MARK }
     wf_env.each do |k, v|
       env[k.to_s] = expand.call(v, "env.#{k} of the workflow")
       scan_words(inputs, env[k.to_s], "named in env.#{k} of the workflow")
@@ -743,6 +751,11 @@ def derive_inputs(rel, doc, job)
         end
         if cmd.include?("docker")
           mount_sources(cmd).each do |src|
+            # A mount of the checkout itself makes every repository file an input.
+            if !src.include?("$") && lexical(src, cwd || ".") == "."
+              inputs.add(:dir, ".", "mounted by the run: of step '#{label}'")
+              next
+            end
             word_paths(src, [".", cwd]).each { |p| inputs.add(:file, p, "mounted by the run: of step '#{label}'", scan: true) }
           end
         end
@@ -1563,6 +1576,17 @@ expect_rejected 'nginx-egress-proxy (built at runtime by scripts/tests/test-ngin
 begin_case 'a minimum input that no longer exists'
 apply delete scripts/ci/next-bundled-react-advisories.json
 expect_rejected 'the minimum input scripts/ci/next-bundled-react-advisories.json (read at runtime by scripts/ci/check-next-bundled-react.mjs) names no repository file'
+
+begin_case 'the whole checkout mounted'
+# shellcheck disable=SC2016 # a literal shell variable, expanded by the check.
+apply wf-add-step "$NODE_WF" node-runtime-images "{name: Root mount, run: 'docker run --rm -v \"\$GITHUB_WORKSPACE:/w\" alpine true'}"
+expect_rejected "the whole repository (mounted by the run: of step 'Root mount') is an input, which no pattern can scope"
+
+begin_case 'a script named after cd into the workspace from a working directory'
+apply create scripts/tests/new-smoke.cjs $'process.exit(0);\n'
+# shellcheck disable=SC2016 # a literal shell variable, expanded by the check.
+apply wf-add-step "$EGRESS_WF" nginx-egress-proxy-tls '{name: Cd smoke, working-directory: host-context-controller, run: cd "$GITHUB_WORKSPACE/scripts/tests" && node new-smoke.cjs}'
+expect_rejected "scripts/tests/new-smoke.cjs (named in the run: of step 'Cd smoke') is not covered"
 
 begin_case 'a new directory a docker --mount names'
 apply create scripts/newdir/data.txt $'x\n'
