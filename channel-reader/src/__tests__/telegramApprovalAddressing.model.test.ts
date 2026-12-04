@@ -12,7 +12,7 @@ vi.hoisted(() => {
 
 /** The reply of the receiving bot to a group approval command that names no bot. */
 function telegramNotice(username: string): string {
-  return `In a group, approval commands must name this bot: add @${username} right after the command word, for example /approve@${username}, or use the buttons on the approval message.`
+  return `In a group, approval commands must name this bot: send /approve@${username} or /deny@${username}, with no space before the @, or use the buttons on the approval message.`
 }
 const NO_PENDING_REPLY =
   'No pending approval found. Send a message first that triggers a tool requiring approval.'
@@ -94,20 +94,47 @@ const FORM_LABELS = Object.keys(FORMS) as FormLabel[]
 const REPLY_TARGETS = ['none', 'A', 'B', 'person', 'thirdPartyBot'] as const
 type ReplyTarget = (typeof REPLY_TARGETS)[number]
 
-type Outcome = 'prime' | 'decide' | 'noPending' | 'notice' | 'dropped' | 'chat' | 'workflow'
+type Outcome =
+  | 'prime'
+  | 'decide'
+  | 'refused'
+  | 'noPending'
+  | 'notice'
+  | 'dropped'
+  | 'chat'
+  | 'workflow'
+
+/** mcp-host's answer to a second decision of one request (stateMachine.ts:1204-1206, :1230). */
+function refusedReply(requestId: string): string {
+  return `Failed to send approval: No pending approval for request ${requestId}`
+}
 
 type Copy = {
   key: string
   bot: BotName
   tag: string
   outcome: Outcome
-  /** The request id a decide copy approves. */
+  /** The request id a decide or refused copy sends, or a prime copy raises. */
   requestId: string | null
 }
 
+/**
+ * Every message of the model is from one sender in one supergroup with no
+ * thread, so all of them belong to one mcp-host session
+ * (`<sender>:telegram:<chatId>`). mcp-host runs one task per session and
+ * locks it while its request waits: a new task starts only after the waiting
+ * request is decided. A chat message forwarded by both bots is one task: the
+ * second delivery gets the task of the first (messageHandler.ts:414-421).
+ */
 type Model = {
-  pending: Record<BotName, string | null>
+  /** The request the session waits on; a prime is generated only when null. */
+  waitingRequestId: string | null
+  /** Requests mcp-host has decided; a later decision of one is refused. */
+  resolved: string[]
+  /** The reader's entries: one per bot scope and task (X8), the latest task of the session only (X16). */
+  entries: Array<{ bot: BotName; requestId: string }>
   copies: Copy[]
+  /** Every decision RPC, in order, with the request it carries. */
   decided: string[]
   slackHandoffs: Array<{ key: string; label: 'tool' | 'workflow' }>
   expiriesThatClearedAnApproval: number
@@ -178,6 +205,8 @@ function buildCopy(
     hasSenderChat: false,
     messageId,
     date: 1764500000,
+    // The update carries no is_topic_message: not a forum topic message.
+    isTopicMessage: false,
     rawMessage,
     allowedSenders: null,
     expectedChatType: 'supergroup',
@@ -207,7 +236,7 @@ function addressee(receiver: BotName, label: FormLabel): 'this' | 'other' | 'non
   return 'none'
 }
 
-/** Reference model: the outcome of one copy, applied to the pending state in order. */
+/** Reference model: the outcome of one copy, applied to the model's state in order. */
 function expectedOutcome(model: Model, receiver: BotName, label: FormLabel) {
   const form = FORMS[label]
   // A leading mention of another bot is not an approval command for this bot.
@@ -218,10 +247,19 @@ function expectedOutcome(model: Model, receiver: BotName, label: FormLabel) {
   if (to === 'other') return { outcome: 'dropped' as const, requestId: null }
   if (to === 'none') return { outcome: 'notice' as const, requestId: null }
   if (form.kind === 'workflow') return { outcome: 'workflow' as const, requestId: null }
-  const requestId = model.pending[receiver]
-  if (requestId === null) return { outcome: 'noPending' as const, requestId: null }
-  model.pending[receiver] = null
+  // A typed command decides the receiving bot's entry; each bot holds at most
+  // one, because a new task of the session retires the earlier ones.
+  const entry = model.entries.find(candidate => candidate.bot === receiver)
+  if (!entry) return { outcome: 'noPending' as const, requestId: null }
+  const requestId = entry.requestId
   model.decided.push(requestId)
+  // Either way the entry goes: a decision removes it, and so does mcp-host's
+  // refusal with the code (X13) when the other bot's copy of a duplicate
+  // delivery already decided the request.
+  model.entries = model.entries.filter(candidate => candidate !== entry)
+  if (model.resolved.includes(requestId)) return { outcome: 'refused' as const, requestId }
+  model.resolved.push(requestId)
+  if (model.waitingRequestId === requestId) model.waitingRequestId = null
   return { outcome: 'decide' as const, requestId }
 }
 
@@ -240,6 +278,8 @@ class Real {
   nextMessageId = 100
   /** The request id mcp-host answers for each prime, by copy key; every other forward completes. */
   readonly primeRequestIds = new Map<string, string>()
+  /** Requests mcp-host has decided; it refuses a second decision of one. */
+  readonly resolvedRequestIds = new Set<string>()
   readonly reader: ChannelReader
 
   constructor(readonly scheduler: fc.Scheduler) {
@@ -278,8 +318,22 @@ class Real {
       }),
       getBaseUrl: vi.fn(() => 'http://mcp-host.test'),
       getTaskResult: vi.fn(async () => completedResponse),
+      // mcp-host decides in arrival order; it deletes a decided request's
+      // entry (stateMachine.ts:1230), so a second decision is refused
+      // (:1204-1206) with the code of X13.
       sendApproval: vi.fn((_userId: string, requestId: string) => {
         this.approvedRequestIds.push(requestId)
+        if (this.resolvedRequestIds.has(requestId)) {
+          return scheduled(
+            {
+              success: false,
+              error: `No pending approval for request ${requestId}`,
+              code: 'approval_not_pending',
+            },
+            `approve ${requestId}`
+          )
+        }
+        this.resolvedRequestIds.add(requestId)
         return scheduled({ success: true }, `approve ${requestId}`)
       }),
       sendDenial: vi.fn((_userId: string, requestId: string) =>
@@ -361,14 +415,20 @@ class Real {
   }
 }
 
+/**
+ * A message that starts a task waiting on a tool approval, received by one bot
+ * or by both. Through both, it is one task with one request, and each bot
+ * sends its own prompt.
+ */
 class PrimeCommand implements fc.AsyncCommand<Model, Real> {
   constructor(
-    private readonly bot: BotName,
+    private readonly receivers: BotName[],
     private readonly tagForA: TagForA
   ) {}
 
-  check(): boolean {
-    return true
+  // The session lock: no new task while the session's request waits.
+  check(model: Readonly<Model>): boolean {
+    return model.waitingRequestId === null
   }
 
   // A prime is a Telegram message, so it waits for the decisions ahead of it in
@@ -376,25 +436,26 @@ class PrimeCommand implements fc.AsyncCommand<Model, Real> {
   async run(model: Model, real: Real): Promise<void> {
     real.nextMessageId += 2
     const messageId = real.nextMessageId
-    const tag = this.bot === 'A' ? this.tagForA : TAG_FOR_B
     const requestId = `approval-${messageId}`
-    model.pending[this.bot] = requestId
-    model.copies.push({
-      key: copyKey(tag, messageId),
-      bot: this.bot,
-      tag,
-      outcome: 'prime',
-      requestId,
-    })
-    const message = buildCopy(this.bot, tag, messageId, 'run the tool', BOTS[this.bot].user)
-    real.builderResults.set(copyKey(tag, messageId), message !== null)
-    if (message === null) return
-    real.primeRequestIds.set(copyKey(tag, messageId), requestId)
-    real.enqueueTelegram(() => real.reader.handleMessages([message]))
+    model.waitingRequestId = requestId
+    // The new task retires every entry of the session's earlier tasks (X16).
+    model.entries = this.receivers.map(bot => ({ bot, requestId }))
+    const messages: Message[] = []
+    for (const bot of this.receivers) {
+      const tag = bot === 'A' ? this.tagForA : TAG_FOR_B
+      const key = copyKey(tag, messageId)
+      model.copies.push({ key, bot, tag, outcome: 'prime', requestId })
+      const message = buildCopy(bot, tag, messageId, '@bot_a @bot_b run the tool', null)
+      real.builderResults.set(key, message !== null)
+      if (message === null) continue
+      real.primeRequestIds.set(key, requestId)
+      messages.push(message)
+    }
+    real.enqueueTelegram(() => real.reader.handleMessages(messages))
   }
 
   toString(): string {
-    return `Prime(${this.bot},${this.bot === 'A' ? this.tagForA : TAG_FOR_B})`
+    return `Prime([${this.receivers.join('')}],${this.tagForA})`
   }
 }
 
@@ -489,10 +550,11 @@ class ExpireCommand implements fc.AsyncCommand<Model, Real> {
     return true
   }
 
+  // The reader forgets its entries; mcp-host's request is not decided by
+  // that, so the session stays locked.
   async run(model: Model, real: Real): Promise<void> {
-    if (model.pending.A !== null || model.pending.B !== null)
-      model.expiriesThatClearedAnApproval += 1
-    model.pending = { A: null, B: null }
+    if (model.entries.length > 0) model.expiriesThatClearedAnApproval += 1
+    model.entries = []
     real.enqueueTelegram(async () => real.expireNow())
   }
 
@@ -556,6 +618,9 @@ function violationsAtRest(model: Model, real: Real): string[] {
         .length,
       noPending: replies.filter(content => content === NO_PENDING_REPLY).length,
       approved: replies.filter(content => content === APPROVED_REPLY).length,
+      refused: replies.filter(
+        content => copy.requestId !== null && content === refusedReply(copy.requestId)
+      ).length,
       replies: replies.length,
     }
     const reached = copy.outcome !== 'dropped'
@@ -567,6 +632,7 @@ function violationsAtRest(model: Model, real: Real): string[] {
       notices: copy.outcome === 'notice' ? 1 : 0,
       noPending: copy.outcome === 'noPending' ? 1 : 0,
       approved: copy.outcome === 'decide' ? 1 : 0,
+      refused: copy.outcome === 'refused' ? 1 : 0,
       // A workflow decision's reply comes from the coordinator; every other
       // reaching copy gets exactly one reply and a dropped copy none.
       replies: copy.outcome === 'dropped' ? 0 : copy.outcome === 'workflow' ? got.replies : 1,
@@ -576,13 +642,16 @@ function violationsAtRest(model: Model, real: Real): string[] {
         `copy ${JSON.stringify(copy)}: got ${JSON.stringify(got)}, want ${JSON.stringify(want)}`
       )
     }
-    if (copy.outcome === 'workflow' && got.notices + got.noPending + got.approved > 0) {
+    if (
+      copy.outcome === 'workflow' &&
+      got.notices + got.noPending + got.approved + got.refused > 0
+    ) {
       violations.push(`workflow copy ${copy.key} got a tool approval reply`)
     }
   }
 
-  // Every decision, in order, is the one the model decided: no other bot's
-  // approval, no stale entry, and nothing decided by a Slack hand-off.
+  // Every decision RPC, in order, carries the request the model chose: the
+  // receiving bot's own entry, and nothing sent by a Slack hand-off.
   if (JSON.stringify(real.approvedRequestIds) !== JSON.stringify(model.decided)) {
     violations.push(
       `approvals ${JSON.stringify(real.approvedRequestIds)} != ${JSON.stringify(model.decided)}`
@@ -633,10 +702,16 @@ describe('Telegram group approval addressing model', () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
     const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
     let runs = 0
-    // Volume witnesses: every outcome and interleaving the invariants cover was exercised.
+    // Volume witnesses: every outcome and interleaving the invariants cover was
+    // exercised. A refused second decision needs a prime through both bots
+    // and then a decision through each before the next prime; under the
+    // session lock it occurs in about one of four 200-run batches, so it is
+    // checked when it occurs and pinned deterministically by the shared-request
+    // tests of pendingApprovalStore.test.ts (S33) and pendingApprovalScope.test.ts.
     const coverage = {
       decides: 0,
       decidesAcrossChannelsOfBotA: 0,
+      primesThroughBothBots: 0,
       noPendingReplies: 0,
       notices: 0,
       dropped: 0,
@@ -656,7 +731,7 @@ describe('Telegram group approval addressing model', () => {
           fc.commands(
             [
               fc
-                .tuple(fc.constantFrom(...BOT_NAMES), fc.constantFrom(...TAGS_FOR_A))
+                .tuple(receiversArbitrary, fc.constantFrom(...TAGS_FOR_A))
                 .map(args => new PrimeCommand(...args) as fc.AsyncCommand<Model, Real>),
               fc
                 .tuple(
@@ -678,7 +753,9 @@ describe('Telegram group approval addressing model', () => {
           ),
           async (s, commands) => {
             const model: Model = {
-              pending: { A: null, B: null },
+              waitingRequestId: null,
+              resolved: [],
+              entries: [],
               copies: [],
               decided: [],
               slackHandoffs: [],
@@ -692,6 +769,16 @@ describe('Telegram group approval addressing model', () => {
             runs += 1
             const outcomes = model.copies.map(copy => copy.outcome)
             coverage.decides += outcomes.filter(outcome => outcome === 'decide').length
+            const primeKeysByRequest = new Map<string | null, number>()
+            for (const copy of model.copies.filter(c => c.outcome === 'prime')) {
+              primeKeysByRequest.set(
+                copy.requestId,
+                (primeKeysByRequest.get(copy.requestId) ?? 0) + 1
+              )
+            }
+            coverage.primesThroughBothBots += [...primeKeysByRequest.values()].filter(
+              count => count === 2
+            ).length
             coverage.noPendingReplies += outcomes.filter(outcome => outcome === 'noPending').length
             coverage.notices += outcomes.filter(outcome => outcome === 'notice').length
             coverage.dropped += outcomes.filter(outcome => outcome === 'dropped').length

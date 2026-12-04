@@ -15,6 +15,12 @@ export function buildTelegramOperationalMessage(params: {
   messageId: number | string
   date: number
   threadId?: number | string
+  /**
+   * The Bot API `is_topic_message` of the message: true when it was sent to a
+   * forum topic. Required at every call site because the callback path builds
+   * its raw message without that field.
+   */
+  isTopicMessage: boolean
   rawMessage: Record<string, unknown>
   allowedSenders: Set<string> | null | undefined
   expectedChatType?: TelegramProviderChatType
@@ -127,6 +133,11 @@ export function buildTelegramOperationalMessage(params: {
     }
   }
 
+  const threadId = params.threadId === undefined ? undefined : String(params.threadId)
+  // Only a forum topic separates conversations in a group. A
+  // `message_thread_id` without the topic flag is a reply chain.
+  const telegramForumTopicId = params.isTopicMessage && threadId ? threadId : undefined
+
   return {
     channelType: 'telegram',
     channelId: params.chatId,
@@ -134,7 +145,8 @@ export function buildTelegramOperationalMessage(params: {
     content: params.text,
     timestamp: new Date(params.date * 1000),
     messageId: String(params.messageId),
-    threadId: params.threadId === undefined ? undefined : String(params.threadId),
+    threadId,
+    ...(telegramForumTopicId === undefined ? {} : { telegramForumTopicId }),
     providerIdentity: {
       medium: 'telegram',
       providerUserId: params.senderId,

@@ -168,6 +168,15 @@ export interface Message {
    * Kept off providerIdentity, which is forwarded verbatim to mcp-host.
    */
   mentionedTargetBot?: boolean
+  /**
+   * Telegram only: the forum topic the message was sent in, which is its
+   * `message_thread_id` when `is_topic_message` is true. Absent for every
+   * other message, including replies that carry a reply-chain
+   * `message_thread_id`. `threadId` keeps the raw `message_thread_id`, which
+   * mcp-host keys its session on. Set by `buildTelegramOperationalMessage`;
+   * channel-reader-local, never sent to mcp-host.
+   */
+  telegramForumTopicId?: string
 }
 
 export interface TelegramInlineKeyboardButton {
