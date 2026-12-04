@@ -13,17 +13,20 @@
 #      concurrency or continue-on-error), or a step condition that reads the event or ref;
 #   3. a `paths:` pattern is neither an exact repository path nor `<dir>/**`;
 #   4. an input derived from the job is not covered by its workflow's patterns. The inputs are
-#      the COPY/ADD sources of each Dockerfile it builds with `docker build`, `docker buildx
-#      build` or `docker/build-push-action` (a Dockerfile the job names that none of these reads
-#      fails the check, since its sources cannot be derived), both ignore-file candidates of
-#      each build (`<Dockerfile>.dockerignore` and `<context>/.dockerignore`, listed as exact
-#      paths whether or not they exist), the repository paths its steps and matrix name (with
-#      `$GITHUB_WORKSPACE` and `${{ github.workspace }}` read as the repository root), the host
-#      side of each docker `-v`/`--volume`/`--mount` mount, the files those scripts source, the
-#      transitive `file:` dependencies of each `npm ci`, the workflow file itself and the
-#      setup-node version file. Each job's minimum inputs, as the spec lists them, are pinned in
-#      MINIMUM_INPUTS: that covers what a script reads at runtime but the spec names, such as
-#      nginx-egress-proxy/ and the bundled-React advisory table.
+#      the COPY/ADD sources (and RUN --mount bind sources) of each Dockerfile it builds with
+#      `docker build`, `docker buildx build` or `docker/build-push-action` (a Dockerfile the job
+#      names that none of these reads fails the check, since its sources cannot be derived),
+#      both ignore-file candidates of each build (`<Dockerfile>.dockerignore` and
+#      `<context>/.dockerignore`, listed as exact paths whether or not they exist), the
+#      repository paths its steps and matrix name (with `$GITHUB_WORKSPACE` and
+#      `${{ github.workspace }}` read as the repository root, and `bash -c` scripts parsed
+#      again), the host side of each docker `-v`/`--volume`/`--mount` mount, the files those
+#      scripts source, the transitive `file:` dependencies (and `file:` overrides) of each npm
+#      install (`npm ci` and its aliases; workspaces, and an npm command the check cannot read,
+#      fail it), the workflow file itself and the setup-node version file. Each job's minimum
+#      inputs, as the spec lists them, are pinned in MINIMUM_INPUTS: that covers what a script
+#      reads at runtime but the spec names, such as nginx-egress-proxy/ and the bundled-React
+#      advisory table.
 # Other files a script reads at runtime are not derived: the unfiltered push run on dev covers
 # them.
 # This runs in the required repo-hygiene job, so a red pin blocks the merge.
@@ -383,7 +386,8 @@ def dockerfile_instructions(text, df_rel, errors)
   out
 end
 
-# The COPY/ADD sources a Dockerfile takes from its build context, as [source, instruction].
+# The sources a Dockerfile takes from its build context, as [source, kind]: COPY/ADD sources,
+# and the source of each RUN --mount bind mount without from=.
 def copy_sources(df_rel, errors)
   text = File.read(File.join(ROOT, df_rel))
   defaults = {}
@@ -400,41 +404,53 @@ def copy_sources(df_rel, errors)
       end
       next
     end
-    next unless op == "COPY" || op == "ADD"
+    next unless %w[COPY ADD RUN].include?(op)
     flags = []
     while rest.start_with?("--")
       flag, rest = rest.split(/\s+/, 2)
       flags << flag
       rest = rest.to_s.strip
     end
-    # --from= copies from a stage or an image, not from the build context.
-    next if flags.any? { |f| f.start_with?("--from") }
-    parts = nil
-    if rest.start_with?("[")
-      begin
-        parts = JSON.parse(rest)
-      rescue JSON::ParserError
-        parts = nil # Docker reads text that is not a JSON array as the shell form.
+    candidates = []
+    if op == "RUN"
+      # A bind mount (the default --mount type) without from= reads the build context; its
+      # source defaults to the context root.
+      flags.each do |f|
+        next unless f.start_with?("--mount=")
+        opts = f.sub("--mount=", "").split(",").map { |kv| a = kv.split("=", 2); [a[0], a[1]] }.to_h
+        next unless opts.fetch("type", "bind") == "bind" && !opts.key?("from")
+        candidates << [opts["source"] || opts["src"] || ".", "RUN --mount"]
       end
+    else
+      # --from= copies from a stage or an image, not from the build context.
+      next if flags.any? { |f| f.start_with?("--from") }
+      parts = nil
+      if rest.start_with?("[")
+        begin
+          parts = JSON.parse(rest)
+        rescue JSON::ParserError
+          parts = nil # Docker reads text that is not a JSON array as the shell form.
+        end
+      end
+      parts = rest.split(/\s+/) unless parts.is_a?(Array)
+      if parts.length < 2
+        errors << "#{df_rel}: #{op} #{rest} has no source and destination"
+        next
+      end
+      candidates = parts[0...-1].map { |src| [src.to_s, op] }
     end
-    parts = rest.split(/\s+/) unless parts.is_a?(Array)
-    if parts.length < 2
-      errors << "#{df_rel}: #{op} #{rest} has no source and destination"
-      next
-    end
-    parts[0...-1].each do |src|
-      src = src.to_s
+    candidates.each do |src, kind|
       next if src.start_with?("<<") # a here-document
-      next if op == "ADD" && src =~ %r{\A(https?://|git://|git@)}
+      next if kind == "ADD" && src =~ %r{\A(https?://|git://|git@)}
       expanded = src.gsub(/\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)/) do
         name = Regexp.last_match(1) || Regexp.last_match(2)
         defaults.fetch(name, "$#{name}")
       end
       if expanded.include?("$")
-        errors << "#{df_rel}: #{op} source #{src} holds a variable with no default; its input cannot be derived"
+        errors << "#{df_rel}: #{kind} source #{src} holds a variable with no default; its input cannot be derived"
         next
       end
-      sources << [expanded, op]
+      sources << [expanded, kind]
     end
   end
   sources
@@ -493,6 +509,21 @@ def word_paths(word, bases)
     end
   end
   found.uniq
+end
+
+# The script argument of `bash -c <script>` (or sh, dash, zsh, ksh, with -c in a flag cluster
+# such as -ec), or nil.
+def shell_c_script(cmd)
+  at = cmd.index { |w| %w[bash sh dash zsh ksh].include?(File.basename(w)) }
+  return nil unless at
+  k = at + 1
+  has_c = false
+  while k < cmd.length && cmd[k] =~ /\A[-+]/
+    has_c ||= cmd[k] =~ /\A-[A-Za-z]*c[A-Za-z]*\z/
+    # -o (alone or ending a cluster such as -euo) takes the option name as its value.
+    k += cmd[k] =~ /\A[-+][A-Za-z]*o\z/ ? 2 : 1
+  end
+  has_c && k < cmd.length ? cmd[k] : nil
 end
 
 # The host side of each mount in a docker command: the part of a -v/--volume value before its
@@ -558,6 +589,32 @@ def sourced_files(script, errors)
   found.uniq
 end
 
+# npm subcommands that install a package's dependencies (with their aliases), and others that a
+# CI step runs without installing.
+NPM_INSTALL = %w[
+  ci clean-install ic install-clean isntall-clean install i add in ins inst insta instal isnt
+  isnta isntal isntall install-ci-test cit clean-install-test sit install-test it
+].freeze
+NPM_OTHER = %w[
+  run run-script rum urn test t tst exec x pack publish version view info show audit ls list
+  config c cache prune rebuild rb explain query help start stop restart
+].freeze
+# Global options that take a value, so the word after them is not the subcommand.
+NPM_VALUE_OPTIONS = %w[--prefix -C --workspace -w --loglevel --registry --cache --userconfig --globalconfig].freeze
+
+# [subcommand, --prefix value] of the npm command whose `npm` word is cmd[at]. Options before the
+# subcommand are skipped; --prefix (or -C) may come before or after it.
+def npm_command(cmd, at)
+  k = at + 1
+  k += NPM_VALUE_OPTIONS.include?(cmd[k]) ? 2 : 1 while k < cmd.length && cmd[k].start_with?("-")
+  prefix = nil
+  cmd[(at + 1)..-1].each_with_index do |w, j|
+    prefix ||= cmd[at + 2 + j] if w == "--prefix" || w == "-C"
+    prefix ||= w.split("=", 2)[1] if w.start_with?("--prefix=")
+  end
+  [cmd[k], prefix]
+end
+
 # The inputs of one image build: the Dockerfile, both ignore-file candidates, and its COPY/ADD
 # sources resolved against the context.
 def add_build(inputs, errors, df, context, label)
@@ -614,7 +671,10 @@ def derive_inputs(rel, doc, job)
     end
     # The checkout is the repository root, so $GITHUB_WORKSPACE/<path> names <path>.
     env = { "GITHUB_WORKSPACE" => "." }
-    wf_env.each { |k, v| env[k.to_s] = expand.call(v, "env.#{k} of the workflow") }
+    wf_env.each do |k, v|
+      env[k.to_s] = expand.call(v, "env.#{k} of the workflow")
+      scan_words(inputs, env[k.to_s], "named in env.#{k} of the workflow")
+    end
     job_env.each do |k, v|
       env[k.to_s] = expand.call(v, "env.#{k} of the job")
       scan_words(inputs, env[k.to_s], "named in env.#{k} of the job")
@@ -669,7 +729,14 @@ def derive_inputs(rel, doc, job)
       next unless step["run"]
       text = expand.call(step["run"], "the run: of step '#{label}'")
       cwd = wd
-      shell_commands(text, senv).each do |cmd|
+      cmds = shell_commands(text, senv)
+      ci = 0
+      while ci < cmds.length
+        cmd = cmds[ci]
+        ci += 1
+        # The script of `bash -c '<script>'` (or sh, dash, zsh) is shell text of its own.
+        script = shell_c_script(cmd)
+        cmds.insert(ci, *shell_commands(script, senv)) if script
         cmd.each do |w|
           next if w == "<" || w == ">"
           word_paths(w, [".", cwd]).each { |p| inputs.add(:file, p, "named in the run: of step '#{label}'", scan: true) }
@@ -687,11 +754,14 @@ def derive_inputs(rel, doc, job)
           next
         end
         npm = cmd.index("npm")
-        if npm && %w[ci clean-install ic install-clean isntall-clean install i].include?(cmd[npm + 1])
-          prefix_at = cmd.index("--prefix")
-          prefix = prefix_at ? cmd[prefix_at + 1] : cmd.map { |w| w[/\A--prefix=(.+)\z/, 1] }.compact.first
-          dir = prefix ? lexical(prefix, cwd || ".") : cwd
-          npm_dirs << [dir, label] if dir
+        if npm
+          sub, prefix = npm_command(cmd, npm)
+          if NPM_INSTALL.include?(sub)
+            dir = prefix ? lexical(prefix, cwd || ".") : cwd
+            npm_dirs << [dir, label] if dir
+          elsif !NPM_OTHER.include?(sub) && cmd[(npm + 1)..-1].any? { |w| NPM_INSTALL.include?(w) }
+            errors << "the npm command #{cmd[npm..-1].join(" ").inspect} in step '#{label}' has the subcommand #{sub.inspect}, which the check does not know; it cannot tell whether it installs"
+          end
         end
         args = docker_build_args(cmd)
         next unless args
@@ -768,17 +838,27 @@ def derive_inputs(rel, doc, job)
       errors << "#{manifest} does not parse: #{e.message}"
       next
     end
+    if pkg.key?("workspaces")
+      errors << "#{manifest} declares npm workspaces, which the check cannot derive"
+    end
+    specs = []
     %w[dependencies devDependencies optionalDependencies peerDependencies].each do |field|
-      (pkg[field] || {}).each do |name, spec|
-        next unless spec.to_s.start_with?("file:")
-        target = lexical(spec.to_s.sub(/\Afile:/, ""), dir)
-        if target.nil? || target == "."
-          errors << "#{manifest}: #{name} is #{spec}, which is not a repository path below the root"
-          next
-        end
-        inputs.add(:file, target, "file: dependency of #{dir}")
-        queue << [target, origin] if dir?(target)
+      (pkg[field] || {}).each { |name, spec| specs << [name, spec] }
+    end
+    # overrides nest: a value is a spec or a mapping of further overrides.
+    walk = lambda do |h|
+      h.each { |name, spec| spec.is_a?(Hash) ? walk.call(spec) : specs << [name, spec] }
+    end
+    walk.call(pkg["overrides"]) if pkg["overrides"].is_a?(Hash)
+    specs.each do |name, spec|
+      next unless spec.to_s.start_with?("file:")
+      target = lexical(spec.to_s.sub(/\Afile:/, ""), dir)
+      if target.nil? || target == "."
+        errors << "#{manifest}: #{name} is #{spec}, which is not a repository path below the root"
+        next
       end
+      inputs.add(:file, target, "file: dependency of #{dir}")
+      queue << [target, origin] if dir?(target)
     end
   end
   # Files sourced by any script named above, and by the files they source.
@@ -1168,14 +1248,23 @@ when "delete" # <file>
   rel, = args
   abort("#{rel} is not a file in the copy") unless File.file?(File.join(ROOT, rel))
   File.delete(writable(rel))
-when "json-add-dependency" # <package.json> <name> <spec>
-  rel, name, spec = args
+when "json-add-dependency" # <package.json> <name> <spec> [<field>, default dependencies]
+  rel, name, spec, field = args
+  field ||= "dependencies"
   path = File.join(ROOT, rel)
   abort("#{rel} does not exist in the copy") unless File.file?(path)
   pkg = JSON.parse(File.read(path))
-  deps = (pkg["dependencies"] ||= {})
-  abort("#{rel} already depends on #{name}") if deps.key?(name)
+  deps = (pkg[field] ||= {})
+  abort("#{rel} already has #{name} in #{field}") if deps.key?(name)
   deps[name] = spec
+  File.write(writable(rel), JSON.pretty_generate(pkg) + "\n")
+when "json-set" # <package.json> <top-level key> <JSON value>
+  rel, key, value = args
+  path = File.join(ROOT, rel)
+  abort("#{rel} does not exist in the copy") unless File.file?(path)
+  pkg = JSON.parse(File.read(path))
+  abort("#{rel} already has #{key}") if pkg.key?(key)
+  pkg[key] = JSON.parse(value)
   File.write(writable(rel), JSON.pretty_generate(pkg) + "\n")
 else
   abort("unknown mutation #{op}")
@@ -1327,6 +1416,10 @@ begin_case 'a Dockerfile no recognised build reads'
 apply wf-replace-step "$NODE_WF" node-runtime-images 'Build the final runtime image' '{name: Build the final runtime image, uses: some-org/other-builder@v1, with: {dockerfile: "${{ matrix.variant.dockerfile }}", context: "${{ matrix.variant.context }}"}}'
 expect_rejected 'mcp-host/Dockerfile (named in the matrix) is a Dockerfile that no recognised build in this job reads'
 
+begin_case 'a RUN --mount bind source'
+apply insert-after mcp-host/Dockerfile "$HOST_COPY_ANCHOR" 'RUN --mount=type=bind,source=packages/image-policy,target=/tmp/ip ls /tmp/ip'
+expect_rejected 'packages/image-policy (RUN --mount source in mcp-host/Dockerfile, context .) is not covered'
+
 begin_case 'a glob COPY source'
 apply create glob-fixture/a.json '{}'
 apply create glob-fixture/b.json '{}'
@@ -1350,6 +1443,32 @@ begin_case 'a new file: dependency'
 apply json-add-dependency host-context-controller/package.json @clerum/display-field file:../packages/display-field
 expect_rejected 'packages/display-field (file: dependency of host-context-controller) is not covered'
 
+begin_case 'npm ci after a global --prefix option'
+apply wf-replace-step "$EGRESS_WF" nginx-egress-proxy-tls 'Install host-context-controller dependencies' '{name: Install host-context-controller dependencies, run: npm --prefix host-context-controller ci}'
+apply json-add-dependency host-context-controller/package.json @clerum/display-field file:../packages/display-field
+expect_rejected 'packages/display-field (file: dependency of host-context-controller) is not covered'
+
+begin_case 'npm cit'
+apply wf-replace-step "$EGRESS_WF" nginx-egress-proxy-tls 'Install host-context-controller dependencies' '{name: Install host-context-controller dependencies, working-directory: host-context-controller, run: npm cit}'
+apply json-add-dependency host-context-controller/package.json @clerum/display-field file:../packages/display-field
+expect_rejected 'packages/display-field (file: dependency of host-context-controller) is not covered'
+
+begin_case 'an npm command the check cannot read'
+apply wf-add-step "$EGRESS_WF" nginx-egress-proxy-tls '{name: Odd install, run: npm --unknown-option value ci}'
+expect_rejected "the npm command \"npm --unknown-option value ci\" in step 'Odd install' has the subcommand \"value\", which the check does not know"
+
+begin_case 'npm run and npm test are not installs'
+apply wf-add-step "$EGRESS_WF" nginx-egress-proxy-tls '{name: Scripts, working-directory: host-context-controller, run: npm run ci && npm --silent test}'
+expect_passes
+
+begin_case 'a file: override'
+apply json-add-dependency host-context-controller/package.json @clerum/display-field file:../packages/display-field overrides
+expect_rejected 'packages/display-field (file: dependency of host-context-controller) is not covered'
+
+begin_case 'npm workspaces in an installed package'
+apply json-set host-context-controller/package.json workspaces '["sub"]'
+expect_rejected 'host-context-controller/package.json declares npm workspaces, which the check cannot derive'
+
 begin_case 'a newly sourced file'
 apply create scripts/lib/x.sh $'#!/usr/bin/env bash\n'
 apply insert-after scripts/tests/test-nginx-egress-proxy-tls.sh '#!/usr/bin/env bash' 'source scripts/lib/x.sh'
@@ -1358,6 +1477,16 @@ expect_rejected 'scripts/lib/x.sh (sourced by scripts/tests/test-nginx-egress-pr
 begin_case 'a new step-named script'
 apply create scripts/tests/new-smoke.cjs $'process.exit(0);\n'
 apply wf-add-step "$NODE_WF" node-runtime-images '{name: New smoke, run: node scripts/tests/new-smoke.cjs}'
+expect_rejected "scripts/tests/new-smoke.cjs (named in the run: of step 'New smoke') is not covered"
+
+begin_case 'a path named in the workflow env'
+apply create scripts/tests/new-smoke.cjs $'process.exit(0);\n'
+apply wf-set "$NODE_WF" env '{SMOKE: scripts/tests/new-smoke.cjs}'
+expect_rejected 'scripts/tests/new-smoke.cjs (named in env.SMOKE of the workflow) is not covered'
+
+begin_case 'a script run through bash -c'
+apply create scripts/tests/new-smoke.cjs $'process.exit(0);\n'
+apply wf-add-step "$NODE_WF" node-runtime-images "{name: New smoke, run: \"bash -c 'node scripts/tests/new-smoke.cjs'\"}"
 expect_rejected "scripts/tests/new-smoke.cjs (named in the run: of step 'New smoke') is not covered"
 
 begin_case 'an existing step-named script dropped'
