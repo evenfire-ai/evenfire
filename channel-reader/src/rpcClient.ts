@@ -80,6 +80,19 @@ export interface MessageResponse {
   }
 }
 
+/**
+ * mcp-host's answer to a tool approval or denial, as the approve and deny
+ * routes send it. `code` is `approval_not_pending` when the request can no
+ * longer be decided (unknown, no longer waiting, or expired), and
+ * `denial_not_saved` when the denied call was cancelled and its request
+ * consumed, but the denial could not be stored.
+ */
+export interface ApprovalDecisionResult {
+  success: boolean
+  error?: string
+  code?: string
+}
+
 export interface WorkflowApprovalDecisionPayload {
   approvalRequestId: string
   decision: 'approve' | 'deny'
@@ -287,7 +300,7 @@ export class RPCClient {
     channelType: string,
     channelId: string,
     options?: { shellAction?: ShellAction }
-  ): Promise<{ success: boolean; error?: string }> {
+  ): Promise<ApprovalDecisionResult> {
     console.log(`[RPC] Sending approval for request ${requestId}`)
     const shellAction = options?.shellAction
     const forwardedShellAction =
@@ -311,7 +324,7 @@ export class RPCClient {
           ...(forwardedShellAction ? { shellAction: forwardedShellAction } : {}),
         }),
       })
-      return (await response.json()) as { success: boolean; error?: string }
+      return (await response.json()) as ApprovalDecisionResult
     } catch (error) {
       logCaughtError('error', 'rpc_approval_failed', error)
       return {
@@ -329,7 +342,7 @@ export class RPCClient {
     requestId: string,
     channelType: string,
     channelId: string
-  ): Promise<{ success: boolean; error?: string }> {
+  ): Promise<ApprovalDecisionResult> {
     console.log(`[RPC] Sending denial for request ${requestId}`)
     try {
       const response = await fetch(`${this.baseUrl}/v1/runtime/approvals/deny`, {
@@ -346,7 +359,7 @@ export class RPCClient {
           channelId,
         }),
       })
-      return (await response.json()) as { success: boolean; error?: string }
+      return (await response.json()) as ApprovalDecisionResult
     } catch (error) {
       logCaughtError('error', 'rpc_denial_failed', error)
       return {

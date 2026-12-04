@@ -15,6 +15,8 @@ export type SlackMessageHandoff = {
   providerMessageTs: string
   responseThreadTs?: string | null
   providerTarget: ProviderTargetIdentity
+  /** True only when the event text contains the receiving bot's own mention. */
+  mentionedTargetBot: boolean
   rawData?: Record<string, unknown>
 }
 

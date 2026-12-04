@@ -161,6 +161,40 @@ export interface Message {
   threadId?: string
   providerIdentity?: ProviderIdentity
   rawData?: Record<string, unknown>
+  /**
+   * Whether the message addresses the bot of the receiving CommunicationChannel.
+   * Slack: as reported by the approval reader's hand-off. Telegram groups and
+   * supergroups: set by `buildTelegramOperationalMessage` for approval commands.
+   * Kept off providerIdentity, which is forwarded verbatim to mcp-host.
+   */
+  mentionedTargetBot?: boolean
+  /**
+   * Telegram only: the forum topic the message was sent in, which is its
+   * `message_thread_id` when `is_topic_message` is true. Absent for every
+   * other message, including replies that carry a reply-chain
+   * `message_thread_id`. `threadId` keeps the raw `message_thread_id`, which
+   * mcp-host keys its session on. Set by `buildTelegramOperationalMessage`;
+   * channel-reader-local, never sent to mcp-host.
+   */
+  telegramForumTopicId?: string
+  /**
+   * Telegram only: the `message_id` of the message this one replies to
+   * (`reply_to_message`; in a forum topic, a message that replies to nothing
+   * carries the topic's root). A typed approval command sent as a reply to a
+   * prompt uses it to decide that prompt. Set by
+   * `buildTelegramOperationalMessage`; channel-reader-local, never sent to
+   * mcp-host.
+   */
+  telegramReplyToMessageId?: string
+  /**
+   * Telegram only: true when this message replies to a message the receiving
+   * bot sent (`reply_to_message.from` is the bot: its id, or its username when
+   * the id is not known), other than the root of the message's forum topic.
+   * A typed approval command sent as such a reply decides only the entry whose
+   * prompt it replies to. Set by `buildTelegramOperationalMessage`;
+   * channel-reader-local, never sent to mcp-host.
+   */
+  telegramReplyToOwnBot?: true
 }
 
 export interface TelegramInlineKeyboardButton {

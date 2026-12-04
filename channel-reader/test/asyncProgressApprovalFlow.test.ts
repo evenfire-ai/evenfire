@@ -215,7 +215,10 @@ describe('async progress flow — SSE-driven approval', () => {
       'telegram',
       'tg-chat-1'
     )
-    expect(sentReplies.map(r => r.content)).toContain('Approved. Processing...')
+    // A typed command's confirmation names the tool with the event's displayName.
+    expect(sentReplies.map(r => r.content)).toContain(
+      'Approved `Mcp-tavily-remote · tavily_research`. Processing...'
+    )
     expect(stream.closed).toBe(false)
 
     // 3. SSE eventually fires terminal: completed. channel-reader fetches the final
@@ -306,7 +309,9 @@ describe('async progress flow — SSE-driven approval', () => {
     await vi.advanceTimersByTimeAsync(20)
 
     await reader.handleMessages([makeMessage('/approve', 'msg-approve-fallback')])
-    expect(sentReplies.map(r => r.content)).toContain('Approved. Processing...')
+    expect(sentReplies.map(r => r.content)).toContain(
+      'Approved `HTTP · http_request`. Processing...'
+    )
 
     const attachment: import('../src/types').Attachment = {
       id: 'artifact-1',
@@ -471,10 +476,8 @@ describe('async progress flow — SSE-driven approval', () => {
       'telegram',
       'tg-chat-1'
     )
-    expect(sentReplies.map(reply => reply.content)).toContain('Approved. Processing...')
-    expect(sentReplies.map(reply => reply.content)).not.toContain(
-      'Approved (always for this tool). Processing...'
-    )
+    expect(sentReplies.map(reply => reply.content)).toContain('Approved `Shell`. Processing...')
+    expect(sentReplies.some(reply => reply.content.includes('(always for this tool)'))).toBe(false)
   })
 
   it('omits Slack Always approve when the Host cannot store a grant', async () => {
@@ -882,7 +885,7 @@ describe('async progress flow — SSE-driven approval', () => {
     })
     await vi.advanceTimersByTimeAsync(20)
     await reader.handleMessages([makeMessage('/approve', 'msg-poll-approve-1')])
-    expect(sentReplies).toContain('Approved. Processing...')
+    expect(sentReplies).toContain('Approved `HTTP · http_request`. Processing...')
 
     // SSE stays silent; the polling fallback finds a second, exact-invocation card.
     rpcClient.getTaskResult.mockResolvedValue({
@@ -914,9 +917,13 @@ describe('async progress flow — SSE-driven approval', () => {
       'telegram',
       'tg-chat-1'
     )
-    // One plain acknowledgement per approval: the second card was answered too.
-    expect(sentReplies.filter(reply => reply === 'Approved. Processing...')).toHaveLength(2)
-    expect(sentReplies).not.toContain('Approved (always for this tool). Processing...')
+    // One acknowledgement without a grant per approval: the second card was
+    // answered too. The second card came from the task result, which carries
+    // no display name, so its confirmation names no tool.
+    expect(sentReplies.filter(reply => reply.startsWith('Approved'))).toEqual([
+      'Approved `HTTP · http_request`. Processing...',
+      'Approved. Processing...',
+    ])
 
     streamCalls[0].fireTerminal({ taskId: 'task-poll-reask-1', status: 'cancelled' })
   }
@@ -984,7 +991,9 @@ describe('async progress flow — SSE-driven approval', () => {
       'telegram',
       'tg-chat-1'
     )
-    expect(sentReplies).toContain('Approved (always for this tool). Processing...')
+    expect(sentReplies).toContain(
+      'Approved `HTTP · http_request` (always for this tool). Processing...'
+    )
     streamCalls[0].fireTerminal({ taskId: 'task-always-1', status: 'cancelled' })
   })
 
@@ -1393,6 +1402,6 @@ describe('async progress flow — SSE-driven approval', () => {
       'telegram',
       'tg-chat-1'
     )
-    expect(sentReplies.map(r => r.content)).toContain('Denied. The tool will not be executed.')
+    expect(sentReplies.map(r => r.content)).toContain('Denied `X`. The tool will not be executed.')
   })
 })

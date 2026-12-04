@@ -59,6 +59,7 @@ type TelegramCallbackQueryMessage = {
   message_id?: number | string
   date?: number
   message_thread_id?: number | string
+  is_topic_message?: boolean
   chat?: { id?: number | string; type?: string }
 }
 
@@ -394,6 +395,7 @@ export class TelegramAdapter implements ChannelAdapter {
       messageId,
       date,
       threadId: callbackMessage?.message_thread_id,
+      isTopicMessage: callbackMessage?.is_topic_message === true,
       rawMessage,
       allowedSenders: this.allowedSendersByChat.get(chatId),
       expectedChatType: this.telegramChatTypeByChat.get(chatId),
@@ -565,6 +567,7 @@ export class TelegramAdapter implements ChannelAdapter {
       messageId: ctx.message.message_id,
       date: ctx.message.date,
       threadId: ctx.message.message_thread_id,
+      isTopicMessage: ctx.message.is_topic_message === true,
       rawMessage: ctx.message as unknown as Record<string, unknown>,
       allowedSenders: this.allowedSendersByChat.get(chatId),
       expectedChatType: this.telegramChatTypeByChat.get(chatId),
