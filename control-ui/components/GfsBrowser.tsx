@@ -48,6 +48,7 @@ import {
   handleControlUIUnauthorized,
   isSilentApiError,
 } from '@lib/api'
+import { copyPendingTextToClipboard } from '@lib/clipboard'
 import { createCoalescedRevalidation } from '@lib/coalescedRevalidation'
 import {
   ENTITY_CHANGE_MAX_FRAME_CHARS,
@@ -84,6 +85,7 @@ import { resolveGfsHierarchy } from '@lib/gfsHierarchyRevalidation'
 import { gfsImagePreviewMimeType } from '@lib/gfsImagePreview'
 import { GfsLoadArbiter } from '@lib/gfsLoadArbitration'
 import { isGfsMarkdownPreviewFile } from '@lib/gfsMarkdownPreview'
+import { resolveGfsShareCopy } from '@lib/gfsShareLink'
 import { isGfsVideoFile } from '@lib/gfsVideoFile'
 import { gfsVideoPreviewMimeType } from '@lib/gfsVideoPreview'
 import { GfsGrantPanel } from './GfsGrantPanel'
@@ -1341,11 +1343,15 @@ export function GfsBrowser(): React.JSX.Element {
   }
 
   async function copyGfsUri(uri: string): Promise<void> {
+    const copy = resolveGfsShareCopy(uri)
     try {
-      await navigator.clipboard.writeText(uri)
-      showToast('EvenDrive link copied.', { tone: 'success' })
+      await copyPendingTextToClipboard(copy.then(({ text }) => text))
+      const { kind } = await copy
+      showToast(kind === 'web_link' ? 'EvenDrive link copied.' : 'EvenDrive ID copied.', {
+        tone: 'success',
+      })
     } catch {
-      showToast('Could not copy the EvenDrive link.', { tone: 'error' })
+      showToast('Could not copy to the clipboard.', { tone: 'error' })
     }
   }
 
@@ -2646,8 +2652,9 @@ export function GfsBrowser(): React.JSX.Element {
     }
   }
 
-  /** "Open EvenDrive link": resolve a pasted gfs:// URI through control-api
-   * and navigate the breadcrumb straight to that folder, mirroring Desktop. */
+  /** "Open EvenDrive link": resolve a pasted EvenDrive link (gfs:// ID, web
+   * link or evenfire:// link) through control-api and navigate the breadcrumb
+   * straight to that folder, mirroring Desktop. */
   async function openEvenDriveLink(uri: string): Promise<void> {
     setOpenLinkError(null)
     setOpenLinkResolving(true)
