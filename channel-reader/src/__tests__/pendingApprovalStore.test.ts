@@ -880,3 +880,67 @@ describe('S33: one chat message through bots A and B, one task id', () => {
     ])
   })
 })
+
+// ── S13: the task asks again while its decision RPC is in flight ─────────────
+
+/** The `suspended` frame mcp-host writes when a task asks for another approval. */
+function suspendedFrame(taskId: string, requestId: string): Uint8Array {
+  const data = { taskId, requestId, displayName: 'Shell', reason: 'approval_required' }
+  return new TextEncoder().encode(`event: suspended\ndata: ${JSON.stringify(data)}\n\n`)
+}
+
+function storedEntries(h: Harness): number {
+  return (h.reader as unknown as { pendingApprovals: Map<string, unknown> }).pendingApprovals.size
+}
+
+describe('S13: a decision RPC in flight while the same task asks again', () => {
+  it('the delete after the RPC keeps the newer request, and its button decides it', async () => {
+    const h = harness()
+    tasks.set('task-1', {
+      requestId: 'approval-1',
+      userId: String(SENDER.id),
+      serverText: SERVER_TEXT,
+    })
+    const trigger = update(PRIVATE_CHAT, 'run the tool')
+    const prompt1 = await triggerTelegramThroughStream(h, BOT_A, trigger, 'task-1')
+
+    let resolveFirstDecision: (result: { success: boolean }) => void = () => undefined
+    vi.mocked(h.rpc.sendApproval).mockImplementationOnce(
+      () =>
+        new Promise(resolve => {
+          resolveFirstDecision = resolve
+        })
+    )
+    const press1 = telegramPress(h, BOT_A, trigger, approveButton(prompt1))
+    await vi.waitFor(() => expect(h.rpc.sendApproval).toHaveBeenCalledTimes(1))
+
+    // The approved tool ran, and the task asks again on its open stream while
+    // the first decision RPC has not answered yet.
+    tasks.set('task-1', {
+      requestId: 'approval-2',
+      userId: String(SENDER.id),
+      serverText: SERVER_TEXT,
+    })
+    expect(streamControllers).toHaveLength(1)
+    streamControllers[0].enqueue(suspendedFrame('task-1', 'approval-2'))
+    const promptEdits = () =>
+      vi
+        .mocked(h.adapters.telegram.editMessage)
+        .mock.calls.filter(call => /tool:a:/.test(JSON.stringify(call[3] ?? {})))
+    await vi.waitFor(() => expect(promptEdits()).toHaveLength(2))
+    const [, , content2, options2] = promptEdits()[1]
+    const prompt2: Prompt = { content: content2, ...(options2 ? { options: options2 } : {}) }
+    expect(approveButton(prompt2)).not.toBe(approveButton(prompt1))
+
+    resolveFirstDecision({ success: true })
+    expect((await press1).map(reply => reply.content)).toEqual(['Approved. Processing...'])
+    expect(storedEntries(h)).toBe(1)
+
+    const press2 = await telegramPress(h, BOT_A, trigger, approveButton(prompt2))
+    expect(decisions(h)).toEqual([
+      ['approve', 'approval-1'],
+      ['approve', 'approval-2'],
+    ])
+    expect(press2.map(reply => reply.content)).toEqual(['Approved. Processing...'])
+  })
+})

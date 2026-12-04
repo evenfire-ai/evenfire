@@ -2653,7 +2653,7 @@ export class ChannelReader {
         pending.channelId
       )
       if (result.success) {
-        this.pendingApprovals.delete(approvalKey)
+        this.deletePendingApprovalIfHolds(approvalKey, requestId)
         await pending.updateStatusAfterDecision?.('Denied. The tool will not be executed.')
         await this.sendReply(msg, 'Denied. The tool will not be executed.')
       } else {
@@ -2687,7 +2687,7 @@ export class ChannelReader {
       return
     }
 
-    this.pendingApprovals.delete(approvalKey)
+    this.deletePendingApprovalIfHolds(approvalKey, requestId)
     // The Host ignores a lasting grant on an exact-invocation card. Do not tell
     // the user one was stored when this card was marked unable to store it.
     const acknowledgement =
@@ -2701,6 +2701,17 @@ export class ChannelReader {
     // delivery path. The fallback starts only after approval, so a stream that
     // closes before terminal cannot strand a completed task result.
     pending.startResultPollingFallback?.()
+  }
+
+  /**
+   * Delete the entry under `approvalKey` only while it still holds `requestId`.
+   * The decision RPC is awaited, and during that wait the same task can store
+   * its next request under the same key; that newer entry must stay.
+   */
+  private deletePendingApprovalIfHolds(approvalKey: string, requestId: string): void {
+    if (this.pendingApprovals.get(approvalKey)?.requestId === requestId) {
+      this.pendingApprovals.delete(approvalKey)
+    }
   }
 
   /**
