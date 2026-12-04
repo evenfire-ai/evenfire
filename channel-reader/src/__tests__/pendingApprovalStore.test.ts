@@ -1700,6 +1700,60 @@ describe('S19: a typed command in a group slot that holds the prompts of two ses
     expect(none.map(reply => reply.content)).toEqual([NO_PENDING_REPLY])
   })
 
+  it('with two entries, a reply to a message of the bot that is no prompt decides nothing and says so', async () => {
+    const h = harness()
+    const { trigger1, trigger2, prompt1, prompt2 } = await twoStreamedPrompts(h)
+
+    // The replied message is the bot's, and not one of its prompts.
+    const typed = await telegramText(
+      h,
+      BOT_A,
+      update(SUPERGROUP, '/approve@bot_a', { replyTo: botUser(BOT_A) })
+    )
+    expect(typed.map(reply => reply.content)).toEqual([NOT_WAITING_PROMPT_REPLY_TELEGRAM])
+    expect(decisions(h)).toEqual([])
+    expect(storedEntries(h)).toBe(2)
+
+    // Liveness witness: both entries are live, and each button decides its own.
+    await telegramPress(h, BOT_A, trigger1, approveButton(prompt1))
+    await telegramPress(h, BOT_A, trigger2, approveButton(prompt2))
+    expect(decisions(h)).toEqual([
+      ['approve', 'approval-1'],
+      ['approve', 'approval-2'],
+    ])
+  })
+
+  it('in a forum, a reply to a message of the bot in another topic than the waiting entry says so and decides nothing', async () => {
+    const h = harness()
+    tasks.set('task-1', {
+      requestId: 'approval-1',
+      userId: String(SENDER.id),
+      serverText: SERVER_TEXT,
+    })
+    await triggerTelegramThroughStream(
+      h,
+      BOT_A,
+      update(FORUM, 'run the tool', { topic: TOPIC_T }),
+      'task-1'
+    )
+
+    // The entry waits in topic T; the command replies to a message of the bot
+    // in another topic (not that topic's root). The scope is the chat and the
+    // bot, so the notice points to the current approval message.
+    const typed = await telegramText(
+      h,
+      BOT_A,
+      update(FORUM, '/approve@bot_a', { topic: TOPIC_T + 1, replyTo: botUser(BOT_A) })
+    )
+    expect(typed.map(reply => reply.content)).toEqual([NOT_WAITING_PROMPT_REPLY_TELEGRAM])
+    expect(decisions(h)).toEqual([])
+    expect(storedEntries(h)).toBe(1)
+
+    // Liveness witness: a command in the entry's own topic decides it.
+    await telegramText(h, BOT_A, update(FORUM, '/approve@bot_a', { topic: TOPIC_T }))
+    expect(decisions(h)).toEqual([['approve', 'approval-1']])
+  })
+
   it('with one entry, a reply to a message of a user follows the count rule and decides it', async () => {
     const h = harness()
     tasks.set('task-1', {
