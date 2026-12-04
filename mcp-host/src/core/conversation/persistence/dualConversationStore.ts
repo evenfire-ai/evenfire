@@ -254,8 +254,6 @@ export class DualConversationStore implements ConversationStore {
         ...durable,
         ...entry,
         channelType: entry.channelType ?? durable?.channelType,
-        userId: entry.userId ?? durable?.userId,
-        channelId: entry.channelId ?? durable?.channelId,
         sourceMessage: entry.sourceMessage ?? durable?.sourceMessage,
         expiresAt: entry.expiresAt ?? durable?.expiresAt,
       })

@@ -411,14 +411,12 @@ describe('DualConversationStore — dual-write parity', () => {
         context_snapshot: [],
       })
 
-      // Also verify loadAllPendingApprovals preserves ownership metadata across dual overlay.
+      // Also verify loadAllPendingApprovals preserves the listing's channel type across dual overlay.
       const pendingListings = await dual.loadAllPendingApprovals()
       expect(pendingListings).toHaveLength(1)
       expect(pendingListings[0]).toMatchObject({
         sessionKey,
         channelType: 'slack',
-        userId: 'U_DUAL',
-        channelId: 'C_DUAL',
       })
 
       expect(memory.get(sessionKey)?.id).toBe(convB.id)

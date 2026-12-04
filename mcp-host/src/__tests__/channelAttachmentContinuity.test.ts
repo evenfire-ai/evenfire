@@ -349,7 +349,7 @@ async function createHarness(opts: {
   }
 }
 
-describe('Channel attachment continuity, formats, titles, cold restart & limits (S2, S25, S27, S32, S34-S37, S46, S52, S53)', () => {
+describe('Channel attachment continuity, formats, titles, cold restart & limits (S2, S25, S27, S32, S34-S37, S46, S53)', () => {
   let tmpDir: string
   let dbPath: string
   const origEnableApproval = config.enableApproval
@@ -1050,98 +1050,6 @@ describe('Channel attachment continuity, formats, titles, cold restart & limits 
     }
   )
 
-  it('S52: cold-restart SessionProcessor.markSuspended queues attachment-only follow-up behind rehydrated approval without crashing startTurn', async () => {
-    config.enableApproval = true
-    const eventsOrder: string[] = []
-    let approvalRequestId = ''
-
-    // Pod 1: create a turn that suspends on approval, then shut down.
-    const pod1 = await createHarness({
-      tmpDir,
-      dbPath,
-      llmResponder: async () => ({
-        content: null,
-        tool_calls: [
-          { id: 'tc-shell-1', name: 'shell_exec', arguments: { command: 'echo hello-s52' } },
-        ],
-        finish_reason: FinishReason.ToolUse,
-      }),
-    })
-    pod1.agent.setApprovalConfig({
-      defaultPolicy: 'allow_all',
-      tools: { shell_exec: true },
-    } as never)
-    try {
-      const t1 = await pod1.sendChannelMessage({
-        content: 'Run echo hello-s52',
-        channelId: 'chat-52',
-      })
-      expect(t1.success).toBe(true)
-      expect(t1.status).toBe('waiting_approval')
-      approvalRequestId = t1.approval!.requestId
-    } finally {
-      await pod1.coldCrash()
-    }
-
-    // Pod 2: cold restart -> bootstrap() rehydrates approval AND calls sessionProcessor.markSuspended(sessionKey).
-    const pod2 = await createHarness({
-      tmpDir,
-      dbPath,
-      llmResponder: async () => {
-        eventsOrder.push('approval_resumed_llm')
-        return { content: 'Approval turn finished' }
-      },
-    })
-    pod2.agent.setApprovalConfig({
-      defaultPolicy: 'allow_all',
-      tools: { shell_exec: true },
-    } as never)
-    try {
-      await pod2.agent.bootstrap()
-      expect(pod2.agent.getPendingApprovals()).toHaveLength(1)
-
-      const queuedFileId = await pod2.ingestFile({
-        bytes: Buffer.from('queued after restart'),
-        filename: 'queued.txt',
-        declaredMediaType: 'text/plain',
-        channelId: 'chat-52',
-      })
-
-      // Send attachment-only message BEFORE approving -> must queue cleanly (no ConversationError!).
-      const queuedPromise = pod2
-        .sendChannelMessage({
-          content: '',
-          channelId: 'chat-52',
-          channelAttachmentIds: [queuedFileId],
-        })
-        .then(res => {
-          eventsOrder.push('attachment_only_completed')
-          return res
-        })
-
-      // Allow microtasks to settle; queued attachment-only message must still be waiting on approval.
-      await new Promise(resolve => setTimeout(resolve, 40))
-      expect(eventsOrder).toEqual([])
-
-      // Now approve the rehydrated approval -> resumed turn finishes FIRST, then queued attachment-only executes!
-      const approved = await pod2.agent.handleApproval(
-        'tg-user-1',
-        approvalRequestId,
-        false,
-        'telegram',
-        'chat-52'
-      )
-      expect(approved.success).toBe(true)
-
-      const queuedRes = await queuedPromise
-      expect(queuedRes.success).toBe(true)
-      expect(queuedRes.response).toContain('queued.txt')
-      expect(eventsOrder).toEqual(['approval_resumed_llm', 'attachment_only_completed'])
-    } finally {
-      await pod2.shutdown()
-    }
-  })
-
   it(
     'S53: oversized PDF (> 11 MiB) ingests with documentReadOverLimit=true, flags <turn-context>, and clerum__document_read returns document_limits_exceeded (source_bytes)',
     { timeout: 30_000 },
@@ -1315,9 +1223,15 @@ describe('Channel attachment continuity, formats, titles, cold restart & limits 
  * `McpManager.callTool` classifies it: `connectRequired`), as in
  * `agent/__tests__/cronSessionKeyRelease.test.ts`.
  */
-describe('R1-L20: a cron suspension is released under the executor session key (L20-T1..T6)', () => {
+describe('R1-L20: a cron suspension is released under the executor session key (L20-T2..T6)', () => {
   const TOOL = 'monday__list_boards'
   const ANONYMOUS_KEY = 'anonymous:internal:default:default'
+  /**
+   * The user an origin-less cron approval is decided as. Its binding carries no
+   * user (`buildApprovalBinding(task.sourceMessage)`), so a decision is accepted
+   * from any user; the tests name one instead of reading the system under test.
+   */
+  const CRON_DECISION_USER = 'operator-fixture'
   let tmpDir: string
   let dbPath: string
 
@@ -1413,7 +1327,6 @@ describe('R1-L20: a cron suspension is released under the executor session key (
     })
 
     const release = vi.spyOn(h.sessionProcessor, 'releaseSuspendedSession')
-    const markSuspended = vi.spyOn(h.sessionProcessor, 'markSuspended')
     const started: Array<{ taskId: string; sessionKey: string }> = []
     const suspended: Array<{ taskId: string; sessionKey: string }> = []
     const completed: string[] = []
@@ -1442,19 +1355,15 @@ describe('R1-L20: a cron suspension is released under the executor session key (
       scheduler,
       callTool,
       release,
-      markSuspended,
       started,
       suspended,
       completed,
       failed,
       suspendedSet: () =>
         (h.sessionProcessor as unknown as { suspendedSessions: Set<string> }).suspendedSessions,
-      /** The user id of the pending approval's binding: the only user a decision is accepted from. */
-      bindingUser: (requestId: string): string => {
-        const userId = internals.approvalMap.get(requestId)?.binding.userId
-        if (!userId) throw new Error(`No binding user for approval ${requestId}`)
-        return userId
-      },
+      /** The pending approval's binding, as registered. */
+      bindingOf: (requestId: string): { userId?: string } | undefined =>
+        internals.approvalMap.get(requestId)?.binding,
       executorOf: (taskId: string) => internals.activeExecutors.get(taskId),
       /** Origin-less job (no origin argument), fired once; resolves when its task has suspended. */
       fireAndSuspend: async (jobId: string): Promise<{ task: Task; requestId: string }> => {
@@ -1471,11 +1380,6 @@ describe('R1-L20: a cron suspension is released under the executor session key (
       stop: async () => {
         scheduler.stop()
         await h.shutdown()
-      },
-      /** Abrupt pod kill: the store closes with the pending approval row in place. */
-      crash: async () => {
-        scheduler.stop()
-        await h.coldCrash()
       },
     }
   }
@@ -1495,47 +1399,6 @@ describe('R1-L20: a cron suspension is released under the executor session key (
       runtime.release.mock.calls.map(() => cronKey)
     )
   }
-
-  it('L20-T1: after a cold restart a decision ends the rehydrated cron suspension and releases the cron key', async () => {
-    const pod1 = await createCronRuntime()
-    let cronKey = ''
-    let requestId = ''
-    try {
-      const job = createOriginlessJob(pod1)
-      cronKey = job.cronKey
-      const first = await pod1.fireAndSuspend(job.jobId)
-      requestId = first.requestId
-      // The suspension is recorded under the cron key, not the canonical key.
-      expect(pod1.suspended).toEqual([{ taskId: first.task.id, sessionKey: cronKey }])
-      expect(cronKey).not.toBe(ANONYMOUS_KEY)
-    } finally {
-      await pod1.crash()
-    }
-
-    // Cron jobs live only in memory: the second runtime has no job, so no
-    // second fire exists after the restart.
-    const pod2 = await createCronRuntime()
-    try {
-      await pod2.h.agent.bootstrap()
-      // Witness: boot rehydrated the approval and marked the persisted cron key.
-      expect(pod2.markSuspended).toHaveBeenCalledWith(cronKey)
-      expect([...pod2.suspendedSet()]).toEqual([cronKey])
-      expect(pod2.h.agent.getPendingApprovals().map(p => p.requestId)).toEqual([requestId])
-      expect(pod2.scheduler.getAllJobs()).toEqual([])
-
-      // After a cold boot the binding's user is parsed from the persisted key.
-      const decisionUser = pod2.bindingUser(requestId)
-      expect(decisionUser).toBe('system')
-      const denied = await pod2.h.agent.handleDenial(decisionUser, requestId)
-      expect(denied.success).toBe(true)
-
-      await waitFor(() => pod2.suspendedSet().size === 0, 'the cron key to be released')
-      expectEveryReleaseUnder(pod2, cronKey)
-      expect(pod2.h.agent.getPendingApprovals()).toEqual([])
-    } finally {
-      await pod2.stop()
-    }
-  })
 
   it('L20-T2: in process, an approval timeout releases the cron key twice and the next fire of the job runs', async () => {
     // The timeout path exists in process only with an approval timeout > 0.
@@ -1575,10 +1438,11 @@ describe('R1-L20: a cron suspension is released under the executor session key (
       const second = pod.scheduler.triggerJob(jobId)!
       expect(pod.started.map(entry => entry.taskId)).toEqual([first.task.id])
 
-      // In process the binding's user is parsed from the canonical key.
-      const decisionUser = pod.bindingUser(first.requestId)
-      expect(decisionUser).toBe('anonymous')
-      const denied = await pod.h.agent.handleDenial(decisionUser, first.requestId)
+      // An origin-less cron approval's binding carries no user, so any user
+      // may decide it.
+      expect(pod.bindingOf(first.requestId)).toBeDefined()
+      expect(pod.bindingOf(first.requestId)!.userId).toBeUndefined()
+      const denied = await pod.h.agent.handleDenial(CRON_DECISION_USER, first.requestId)
       expect(denied.success).toBe(true)
 
       await waitFor(
@@ -1647,11 +1511,7 @@ describe('R1-L20: a cron suspension is released under the executor session key (
       const second = pod.scheduler.triggerJob(jobId)!
       expect(pod.started.map(entry => entry.taskId)).toEqual([first.task.id])
 
-      const approved = await pod.h.agent.handleApproval(
-        pod.bindingUser(first.requestId),
-        first.requestId,
-        false
-      )
+      const approved = await pod.h.agent.handleApproval(CRON_DECISION_USER, first.requestId, false)
       expect(approved.success).toBe(true)
 
       await waitFor(
@@ -1688,11 +1548,7 @@ describe('R1-L20: a cron suspension is released under the executor session key (
       const { jobId, cronKey } = createOriginlessJob(pod)
       const first = await pod.fireAndSuspend(jobId)
 
-      const approved = await pod.h.agent.handleApproval(
-        pod.bindingUser(first.requestId),
-        first.requestId,
-        false
-      )
+      const approved = await pod.h.agent.handleApproval(CRON_DECISION_USER, first.requestId, false)
       expect(approved.success).toBe(true)
       await waitFor(() => resumedCallEntered, 'the resumed model call to be held open')
 

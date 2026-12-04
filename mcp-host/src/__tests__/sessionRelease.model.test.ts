@@ -9,7 +9,10 @@
  * `SessionProcessor`, `MessageQueue`, `CronScheduler`, cron dispatch and SQLite
  * store; stubs only for the LLM provider, the MCP `callTool` and the identity
  * resolver. At rest (nothing scheduled, no executor processing) the run checks
- * L-1, L-2, S-1, S-2 and S-5 against a reference model.
+ * L-1, L-2, S-1, S-2 and S-5 against a reference model. As on dev, a cold boot
+ * rehydrates every persisted approval without marking its key suspended, so S-1
+ * covers the approvals suspended in the running process, and no message is
+ * enqueued onto a key whose waiting approval was rehydrated.
  *
  * Outside the scope, as the spec states: `/bg` tasks (no command), a timeout
  * while another task is queued under the key (the timeout run checks L-1 and
@@ -194,6 +197,25 @@ function laneKey(m: Model, lane: Lane): string {
   const jobId = m.jobs[lane]
   if (!jobId) throw new Error(`no job for ${lane} in this runtime`)
   return `system:cron:${jobId}:default`
+}
+
+/** The user an in-process origin-less cron approval is decided as (its binding has no user). */
+const CRON_DECISION_USER = 'operator-fixture'
+/** The user part of the origin-less cron key `laneKey` builds (`system:cron:<job>:default`). */
+const CRON_KEY_USER = 'system'
+
+/**
+ * The user a decision on the task is sent as, taken from the test's own lanes:
+ * a channel lane decides as its sender, rpc as its sender, the origin-backed
+ * cron job as its origin's sender. An origin-less cron approval created in this
+ * runtime binds no user, so any user decides it; after a cold boot its binding
+ * user is parsed from the persisted key, the user part of the key built above.
+ */
+function decisionUser(m: Model, task: ModelTask): string {
+  if (task.lane === 'ch0' || task.lane === 'ch1') return CHANNELS[task.lane].sender
+  if (task.lane === 'rpc') return RPC.sender
+  if (task.lane === 'cronOrigin') return CRON_ORIGIN.sender
+  return task.gen === m.gen ? CRON_DECISION_USER : CRON_KEY_USER
 }
 
 function modelKey(m: Model, key: string): ModelKey {
@@ -501,11 +523,13 @@ function checkInvariants(m: Model, real: Real): void {
   }
   if (real.approvalTimeout !== undefined) return
 
-  // S-1: a waiting executor's key is suspended.
-  for (const key of waitingKeys) expect(suspended).toContain(key)
-  // L-1, L-2 and S-1 against the reference model.
+  // L-1, L-2 and S-1 against the reference model. S-1: the key of an approval
+  // suspended in this process is suspended; a rehydrated approval's key is not.
   const modelWaiting = [...m.keys].flatMap(([key, k]) => (k.waiting ? [key] : []))
-  expect([...suspended].sort()).toEqual([...modelWaiting].sort())
+  const modelSuspended = [...m.keys].flatMap(([key, k]) =>
+    k.waiting && k.waiting.gen === m.gen ? [key] : []
+  )
+  expect([...suspended].sort()).toEqual([...modelSuspended].sort())
   expect([...waitingKeys].sort()).toEqual([...modelWaiting].sort())
   for (const [key, k] of m.keys) {
     expect((processor.sessionQueues.get(key) ?? []).map(t => t.id)).toEqual(
@@ -540,7 +564,13 @@ class EnqueueCmd implements fc.AsyncCommand<Model, Real> {
     readonly lane: Lane,
     readonly plan: Plan | 'identity_fail'
   ) {}
-  check(): boolean {
+  check(m: Model): boolean {
+    // A key whose waiting approval was rehydrated is not suspended (as on
+    // dev), so a message enqueued onto it would race the pending approval.
+    if (this.lane !== 'cron0' && this.lane !== 'cron1') {
+      const waiting = m.keys.get(laneKey(m, this.lane))?.waiting
+      if (waiting && waiting.gen !== m.gen) return false
+    }
     // Only an external-channel message passes the pre-session identity gate.
     return this.plan !== 'identity_fail' || this.lane === 'ch0' || this.lane === 'ch1'
   }
@@ -654,9 +684,10 @@ class EndWaitingCmd implements fc.AsyncCommand<Model, Real> {
     real.rt.runningTaskByKey.set(target.key, target.taskId)
 
     if (this.ending === 'approve' || this.ending === 'deny') {
-      // The decision user and channel are read from the approval's binding.
-      const { userId, channelType, channelId } = entry.binding
-      if (!userId) throw new Error(`approval ${requestId} has no binding user`)
+      // The decision user comes from the test's lane; the channel is the
+      // approval binding's.
+      const userId = decisionUser(m, target)
+      const { channelType, channelId } = entry.binding
       real.inflightDecisions++
       const decision =
         this.ending === 'approve'
@@ -750,14 +781,8 @@ class ColdBootCmd implements fc.AsyncCommand<Model, Real> {
     await settle(real)
     checkInvariants(m, real)
     await crashRuntime(real.rt)
-    // The reference rule: waiting tasks survive, queues do not. The waiting
-    // task of the origin-backed cron job does not survive either: its origin
-    // is an external channel and its persisted source message carries no
-    // linked user id and no provider identity, so boot discards or reaps it.
-    for (const k of m.keys.values()) {
-      k.queue = []
-      if (k.waiting?.lane === 'cronOrigin') k.waiting = null
-    }
+    // The reference rule, as on dev: every waiting task survives, queues do not.
+    for (const k of m.keys.values()) k.queue = []
     m.jobs = { cron0: null, cron1: null, cronOrigin: null }
     m.gen++
     real.plans.clear()

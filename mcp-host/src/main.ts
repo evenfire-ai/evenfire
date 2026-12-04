@@ -2803,14 +2803,9 @@ async function handleTaskResult(
 /**
  * Phase 6: Handle approval/denial decisions from /approve and /deny endpoints.
  */
-async function handleApprovalDecision(decision: ApprovalDecision): Promise<{
-  success: boolean
-  error?: string
-  status?: number
-  cancelled?: boolean
-  retryable?: boolean
-  code?: 'denial_not_saved'
-}> {
+async function handleApprovalDecision(
+  decision: ApprovalDecision
+): Promise<{ success: boolean; error?: string }> {
   if (!agent) {
     return { success: false, error: 'Agent not initialized' }
   }
@@ -4364,6 +4359,10 @@ export const mainRpcTestSeams = {
   },
   setTaskLifecycle(next: TaskLifecycle | null): void {
     taskLifecycle = next
+  },
+  /** Main's task result store, which initializeAgent hands to the agent. */
+  pendingTaskResults(): ResultStore<PendingTaskEntry> {
+    return pendingTaskResults
   },
   failoverEngine(): FailoverEngine | null {
     return failoverEngine

@@ -558,11 +558,6 @@ export class TaskExecutor {
     return this.task
   }
 
-  /** Issue #1640 — live verified linked user ID for external channel turns. */
-  get linkedUserId(): string | undefined {
-    return this.resolvedLinkedUserId
-  }
-
   /** Issue #1640 (X11) — identity scope for `reconcileChannelIdentity`. */
   get identityScope(): ChannelIdentityScopedRecord {
     const msg = this.task.sourceMessage
@@ -586,27 +581,18 @@ export class TaskExecutor {
    * revocation or unlink->relink. Unlike ordinary cancellation, identity-abort
    * skips `cancelTurn` / `persistTurnCancel` (never resurrecting an ended
    * session back to `'idle'`) and suppresses response/error disclosure.
+   * It writes no lifecycle transition: the reconcile that calls it does.
    */
   abortForIdentity(reason: 'identity_revoked' | 'identity_changed'): void {
+    const suspended = this.state === 'waiting_approval'
     this.identityAbortReason = reason
     if (!this.abortController.signal.aborted) {
       this.abortController.abort(new Error(reason))
     }
-  }
-
-  /**
-   * Issue #1640 (X11, R47/R48) — clear cached caller context & tool registry
-   * on warm/cold approval resume and record the freshly verified
-   * `liveLinkedUserId`. Workspace and GFS caller root stay keyed by sender.
-   */
-  resetCachedIdentityForResume(liveContext: WorkflowCallerContext): void {
-    this.toolRegistryPromise = null
-    this.workflowCallerContextOverride = liveContext
-    this.workflowAccessDeniedResponse = null
-    this.workflowAccessDeniedReason = null
-    const liveLinkedUserId = liveContext.targetUserId?.trim()
-    if (liveLinkedUserId) {
-      this.resolvedLinkedUserId = liveLinkedUserId
+    if (suspended) {
+      // A suspended run has already returned, so its finally block will not
+      // re-enter. Join owner release and completion explicitly, as abort() does.
+      void this.settleGfsRetentionOwner().then(() => this.resolveCompletion?.())
     }
   }
 

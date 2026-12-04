@@ -16,8 +16,9 @@ import { AgentStateMachine } from '../agent/stateMachine'
 import { TaskExecutor } from '../agent/taskExecutor'
 import { config } from '../config'
 import { makeSqliteStore } from '../core/conversation/persistence/__tests__/testHelpers'
+import { SqliteColdStartLoader } from '../core/conversation/persistence/sqliteColdStartLoader'
 import type { WorkflowCallerContext } from '../core/tools/workflowShared'
-import { FinishReason } from '../core/types'
+import { type ChatMessage, FinishReason } from '../core/types'
 import { TaskLifecycle } from '../lifecycle/taskLifecycle'
 import { IncomingMessageHandler, type PendingTaskEntry } from '../messageHandler'
 import { MessageQueue } from '../queue/messageQueue'
@@ -219,6 +220,631 @@ describe('S110: Step 4 with no session id ends the session only on revocation', 
       expect(sessionRows(dbPath, sessionKey)).toEqual(expectedRows(sessionId))
     } finally {
       await pod2.shutdown()
+    }
+  })
+})
+
+// ---------------------------------------------------------------------------
+// S110-W: a reconcile ends waiting approvals in step 4 (X2). A waiting target
+// is selected with the processing targets before the first await, leaves the
+// decision maps at once, and is never given the bounded wait.
+// ---------------------------------------------------------------------------
+
+const W_GATED_TOOL = 'srv__w_gate'
+const W_A = 'tg-w-700500'
+const W_B = 'tg-w-700600'
+const W_A1 = 'chat-w-a1'
+const W_A2 = 'chat-w-a2'
+const W_B1 = 'chat-w-b1'
+
+function wIdentity(sender: string, chat: string): ProviderIdentity {
+  return {
+    medium: 'telegram',
+    providerUserId: sender,
+    providerChannelId: chat,
+    providerTarget: {
+      hostRef: 'ns/host-rec',
+      communicationChannelNamespace: 'channels',
+      communicationChannelName: 'telegram-bot',
+    },
+  }
+}
+
+function wMessage(
+  sender: string,
+  chat: string,
+  content: string,
+  messageId: string,
+  linked: string
+): IncomingMessage {
+  return {
+    content,
+    channelType: 'telegram',
+    channelId: chat,
+    sender,
+    timestamp: new Date().toISOString(),
+    messageId,
+    hostRef: 'ns/host-rec',
+    admittedLinkedUserId: linked,
+    providerIdentity: wIdentity(sender, chat),
+  }
+}
+
+function wKey(sender: string, chat: string): string {
+  return resolveCanonicalSessionKey({ sender, channelType: 'telegram', channelId: chat })
+}
+
+function wFilter(sender: string, liveLinkedUserId: string | null) {
+  return {
+    medium: 'telegram' as const,
+    workspaceOrTargetKey: workspaceOrTargetKeyForIdentity(wIdentity(sender, W_A1)) ?? null,
+    providerUserId: sender,
+    channelScope: null,
+    liveLinkedUserId,
+  }
+}
+
+interface Gate {
+  entered: Promise<void>
+  release: () => void
+}
+
+function makeGate(): Gate & { enter: () => void; wait: Promise<void> } {
+  let enter!: () => void
+  const entered = new Promise<void>(resolve => {
+    enter = resolve
+  })
+  let release!: () => void
+  const wait = new Promise<void>(resolve => {
+    release = resolve
+  })
+  return { entered, enter, release, wait }
+}
+
+/**
+ * The LLM answers by the marker in the turn's message: `SUSPEND` calls the
+ * gated tool, `HOLD` waits on the test's gate, anything else replies. A call
+ * that follows a tool result (a resumed turn) always replies.
+ */
+function buildApprovalPod(
+  dbPath: string,
+  live: Map<string, string | null>,
+  opts: { approvalTimeout?: number } = {}
+) {
+  const storeHandle = makeSqliteStore({ dbPath })
+  const queue = new MessageQueue()
+  const lifecycle = new TaskLifecycle()
+  queue.setLifecycle(lifecycle)
+  const pendingTaskResults = new ResultStore<PendingTaskEntry>(10 * 60 * 1000, e => e.storedAt)
+  const agent = new AgentStateMachine(queue, lifecycle, {
+    autoStart: false,
+    approvalTimeout: opts.approvalTimeout ?? 0,
+    channelCallerContextResolver: async (msg: IncomingMessage) => {
+      const linked = live.get(msg.sender) ?? null
+      return linked ? { targetUserId: linked, conversationId: msg.channelId } : null
+    },
+  })
+  agent.setConversationStore(storeHandle.store)
+  agent.setPendingTaskResults(pendingTaskResults)
+  agent.setApprovalConfig({ defaultPolicy: 'allow_all', tools: { [W_GATED_TOOL]: true } } as never)
+  const holds = new Map<string, ReturnType<typeof makeGate>>()
+  const llm = vi.fn(async (messages: ChatMessage[]) => {
+    const last = messages[messages.length - 1]
+    const reply = (content: string) => ({
+      content,
+      tool_calls: null,
+      usage: { input_tokens: 10, output_tokens: 5, total_tokens: 15 },
+      finish_reason: FinishReason.Stop,
+    })
+    if (last?.role === 'tool') return reply('resumed reply')
+    const text = typeof last?.content === 'string' ? last.content : ''
+    if (text.includes('SUSPEND')) {
+      return {
+        content: null,
+        tool_calls: [{ id: `tc-${text.replace(/\W/g, '')}`, name: W_GATED_TOOL, arguments: {} }],
+        usage: { input_tokens: 10, output_tokens: 5, total_tokens: 15 },
+        finish_reason: FinishReason.ToolUse,
+      }
+    }
+    const hold = [...holds.entries()].find(([marker]) => text.includes(marker))?.[1]
+    if (hold) {
+      hold.enter()
+      await hold.wait
+    }
+    return reply('pod reply')
+  })
+  agent.setLLMProvider(
+    {
+      completeSingleTurn: vi.fn(),
+      completeSingleTurnWithTools: llm,
+      getProviderType: () => 'openai' as const,
+    } as never,
+    'gpt-4o'
+  )
+  agent.setMcpManager({
+    getAllTools: () => [
+      {
+        name: W_GATED_TOOL,
+        description: 'S110-W approval-gated tool',
+        inputSchema: { type: 'object', properties: {} },
+        serverName: 'srv',
+      },
+    ],
+    callTool: vi.fn(async () => ({ content: [{ type: 'text', text: 'w-gate-ok' }] })),
+  } as never)
+  const sessionProcessor = new SessionProcessor({
+    maxConcurrent: 4,
+    lifecycle,
+    executor: task => agent.executeTask(task),
+  })
+  agent.setSessionProcessor(sessionProcessor)
+  agent.setColdStartLoader(new SqliteColdStartLoader(storeHandle.store))
+  const send = (msg: IncomingMessage) =>
+    new IncomingMessageHandler(msg, {
+      messageQueue: queue,
+      agent,
+      pendingTaskResults,
+      getModel: () => 'gpt-4o',
+      sanitizeAttachments: a => a,
+      sessionProcessor,
+      taskLifecycle: lifecycle,
+    }).execute()
+  /** A HOLD turn: resolves once its LLM call is held. */
+  const hold = (marker: string) => {
+    const gate = makeGate()
+    holds.set(marker, gate)
+    return gate
+  }
+  const store = agent.getConversationManager().getStore()
+  const executors = () =>
+    (agent as unknown as { activeExecutors: Map<string, TaskExecutor> }).activeExecutors
+  /** Waits until the suspended run of `key` has returned to the SessionProcessor. */
+  const waitSuspended = async (key: string) => {
+    await vi.waitFor(() =>
+      expect(
+        (sessionProcessor as unknown as { suspendedSessions: Set<string> }).suspendedSessions.has(
+          key
+        )
+      ).toBe(true)
+    )
+  }
+  const rows = async (key: string) => {
+    await storeHandle.persistQueue.drainSessionKey(key)
+    return storeHandle.worker.db
+      .prepare('SELECT id, state, end_reason FROM sessions WHERE session_key = ? ORDER BY rowid')
+      .all(key) as Array<{ id: string; state: string; end_reason: string | null }>
+  }
+  /** Abrupt end: the waiting approval stays persisted for the next boot. */
+  const crash = async () => {
+    const approvalMap = (agent as unknown as { approvalMap: Map<string, { timerId?: unknown }> })
+      .approvalMap
+    for (const entry of approvalMap.values()) {
+      if (entry.timerId) clearTimeout(entry.timerId as ReturnType<typeof setTimeout>)
+    }
+    approvalMap.clear()
+    await storeHandle.shutdown()
+  }
+  return {
+    storeHandle,
+    agent,
+    lifecycle,
+    sessionProcessor,
+    store,
+    llm,
+    send,
+    hold,
+    executors,
+    waitSuspended,
+    rows,
+    crash,
+    shutdown: async () => {
+      await agent.stop()
+      await storeHandle.shutdown()
+    },
+  }
+}
+
+type ApprovalPod = ReturnType<typeof buildApprovalPod>
+
+/** Holds the first `endObsoleteApprovalSession` call; later calls run through. */
+function holdFirstEndOp(pod: ApprovalPod) {
+  const gate = makeGate()
+  const original = pod.store.endObsoleteApprovalSession!.bind(pod.store)
+  const spy = vi.spyOn(pod.store, 'endObsoleteApprovalSession')
+  spy.mockImplementationOnce(async (...args) => {
+    gate.enter()
+    await gate.wait
+    return original(...args)
+  })
+  return { gate, spy }
+}
+
+function executorTaskIds(spy: { mock: { contexts: unknown[] } }): string[] {
+  return spy.mock.contexts.map(ctx => (ctx as TaskExecutor).sourceTask.id)
+}
+
+describe('S110-W: a reconcile ends waiting approvals in step 4', () => {
+  let tmpDir: string
+  let dbPath: string
+  const origEnableApproval = config.enableApproval
+
+  beforeEach(async () => {
+    tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'clerum-reconcile-waiting-'))
+    dbPath = path.join(tmpDir, 'state.db')
+    config.enableApproval = true
+  })
+
+  afterEach(async () => {
+    config.enableApproval = origEnableApproval
+    vi.restoreAllMocks()
+    await fs.rm(tmpDir, { recursive: true, force: true })
+  })
+
+  it.each<['warm' | 'cold']>([['warm'], ['cold']])(
+    "S110-W1 a reconcile ends a waiting approval's session without waiting (%s)",
+    async mode => {
+      const live = new Map<string, string | null>([[W_A, 'linked-a']])
+      const keyW = wKey(W_A, W_A1)
+      let pod = buildApprovalPod(dbPath, live)
+      const suspended = await pod.send(wMessage(W_A, W_A1, 'SUSPEND w1', 'm-w1-1', 'linked-a'))
+      expect(suspended.status).toBe('waiting_approval')
+      const requestId = suspended.approval!.requestId
+      await pod.waitSuspended(keyW)
+      if (mode === 'cold') {
+        await pod.crash()
+        // The persisted row carries both identity fields the reconcile matches on.
+        const raw = new Database(dbPath, { readonly: true })
+        try {
+          const row = raw
+            .prepare('SELECT source_message FROM pending_approvals WHERE request_id = ?')
+            .get(requestId) as { source_message: string }
+          const source = JSON.parse(row.source_message) as Record<string, unknown>
+          expect(source.linkedUserId).toBe('linked-a')
+          expect(source.providerIdentity).toMatchObject({
+            medium: 'telegram',
+            providerUserId: W_A,
+            providerChannelId: W_A1,
+          })
+        } finally {
+          raw.close()
+        }
+        pod = buildApprovalPod(dbPath, live)
+        await pod.agent.bootstrap()
+      }
+      try {
+        expect(pod.agent.getPendingApprovals().map(p => p.requestId)).toEqual([requestId])
+        const [waitingRow] = (await pod.rows(keyW)).filter(r => r.state !== 'ended')
+        expect(waitingRow).toBeDefined()
+
+        // A turn admitted under the new link queues behind the suspended key.
+        // A cold boot rehydrates the approval without suspending its key (as on
+        // dev), so only the warm mode queues a turn.
+        live.set(W_A, 'linked-b')
+        const queued =
+          mode === 'warm'
+            ? pod.send(wMessage(W_A, W_A1, 'after relink', 'm-w1-2', 'linked-b'))
+            : null
+        if (queued) {
+          await vi.waitFor(() =>
+            expect(
+              (
+                pod.sessionProcessor as unknown as { sessionQueues: Map<string, unknown[]> }
+              ).sessionQueues.get(keyW)
+            ).toHaveLength(1)
+          )
+        }
+
+        const endOp = vi.spyOn(pod.store, 'endObsoleteApprovalSession')
+        const boundedWait = vi.spyOn(TaskExecutor.prototype, 'waitForCompletion')
+        await pod.agent.reconcileChannelIdentity(wFilter(W_A, 'linked-b'))
+
+        // Liveness witness: the end op ran once, for the waiting session's id.
+        expect(endOp.mock.calls).toEqual([
+          [{ sessionKey: keyW, sessionId: waitingRow!.id, endReason: 'identity_changed' }],
+        ])
+        // No bounded wait for a waiting target.
+        expect(boundedWait).not.toHaveBeenCalled()
+        boundedWait.mockRestore()
+        expect(pod.agent.getPendingApprovals()).toEqual([])
+        expect(await pod.agent.handleApproval(W_A, requestId, false, 'telegram', W_A1)).toEqual({
+          success: false,
+          error: `No pending approval for request ${requestId}`,
+        })
+        // The key is released: the queued turn runs.
+        if (queued) expect(await queued).toMatchObject({ success: true })
+        const rows = await pod.rows(keyW)
+        expect(rows[0]).toEqual({
+          id: waitingRow!.id,
+          state: 'ended',
+          end_reason: 'identity_changed',
+        })
+        expect(rows.slice(1).map(r => r.state)).toEqual(mode === 'warm' ? ['idle'] : [])
+      } finally {
+        await pod.shutdown()
+      }
+    }
+  )
+
+  it('S110-W2 a decision on a waiting target while the reconcile awaits a processing target misses the lookup', async () => {
+    const live = new Map<string, string | null>([
+      [W_A, 'linked-a'],
+      [W_B, 'linked-b'],
+    ])
+    const pod = buildApprovalPod(dbPath, live)
+    try {
+      const holdP = pod.hold('HOLD-P')
+      const turnP = pod.send(wMessage(W_A, W_A2, 'HOLD-P turn', 'm-w2-p', 'linked-a'))
+      await holdP.entered
+      const w = await pod.send(wMessage(W_A, W_A1, 'SUSPEND w2', 'm-w2-w', 'linked-a'))
+      const z = await pod.send(wMessage(W_B, W_B1, 'SUSPEND z2', 'm-w2-z', 'linked-b'))
+      expect(w.status).toBe('waiting_approval')
+      expect(z.status).toBe('waiting_approval')
+      await pod.waitSuspended(wKey(W_A, W_A1))
+      await pod.waitSuspended(wKey(W_B, W_B1))
+      const wTaskId = w.approval!.taskId
+      const zTaskId = z.approval!.taskId
+
+      const { gate } = holdFirstEndOp(pod)
+      const resume = vi.spyOn(TaskExecutor.prototype, 'resumeAfterApproval')
+      live.set(W_A, null)
+      const reconcile = pod.agent.reconcileChannelIdentity(wFilter(W_A, null))
+      holdP.release()
+      // The reconcile is held in P's end op, its first target.
+      await gate.entered
+      // The pre-pass already retired W: an approval nobody can decide is not
+      // listed as pending while the reconcile is still running. Z is (witness).
+      const pendingInWindow = pod.agent.getPendingApprovals().map(p => p.requestId)
+      expect(pendingInWindow).not.toContain(w.approval!.requestId)
+      expect(pendingInWindow).toContain(z.approval!.requestId)
+
+      const decisionW = await pod.agent.handleApproval(
+        W_A,
+        w.approval!.requestId,
+        false,
+        'telegram',
+        W_A1
+      )
+      const decisionZ = await pod.agent.handleApproval(
+        W_B,
+        z.approval!.requestId,
+        false,
+        'telegram',
+        W_B1
+      )
+      gate.release()
+      await reconcile
+      await turnP
+
+      expect(decisionW).toEqual({
+        success: false,
+        error: `No pending approval for request ${w.approval!.requestId}`,
+      })
+      // Liveness witness: Z, outside the filter, is approved and resumed in the same window.
+      expect(decisionZ).toEqual({ success: true })
+      expect(executorTaskIds(resume)).toEqual([zTaskId])
+      expect(executorTaskIds(resume)).not.toContain(wTaskId)
+    } finally {
+      await pod.shutdown()
+    }
+  })
+
+  it("S110-W3 a waiting target's approval timeout during the reconcile writes no denial", async () => {
+    const live = new Map<string, string | null>([
+      [W_A, 'linked-a'],
+      [W_B, 'linked-b'],
+    ])
+    const pod = buildApprovalPod(dbPath, live, { approvalTimeout: 300 })
+    try {
+      const holdP = pod.hold('HOLD-P')
+      const turnP = pod.send(wMessage(W_A, W_A2, 'HOLD-P turn', 'm-w3-p', 'linked-a'))
+      await holdP.entered
+      const w = await pod.send(wMessage(W_A, W_A1, 'SUSPEND w3', 'm-w3-w', 'linked-a'))
+      const z = await pod.send(wMessage(W_B, W_B1, 'SUSPEND z3', 'm-w3-z', 'linked-b'))
+      expect(w.status).toBe('waiting_approval')
+      expect(z.status).toBe('waiting_approval')
+      const wTaskId = w.approval!.taskId
+      const zTaskId = z.approval!.taskId
+
+      const { gate } = holdFirstEndOp(pod)
+      const deny = vi.spyOn(TaskExecutor.prototype, 'deny')
+      live.set(W_A, null)
+      const reconcile = pod.agent.reconcileChannelIdentity(wFilter(W_A, null))
+      holdP.release()
+      await gate.entered
+      // Liveness witness: Z's timeout (registered after W's) denies Z inside the window.
+      await vi.waitFor(() => expect(executorTaskIds(deny)).toContain(zTaskId), {
+        timeout: 3_000,
+      })
+      gate.release()
+      await reconcile
+      await turnP
+
+      expect(executorTaskIds(deny)).toEqual([zTaskId])
+      expect(executorTaskIds(deny)).not.toContain(wTaskId)
+      const [rowW] = await pod.rows(wKey(W_A, W_A1))
+      expect(rowW).toMatchObject({ state: 'ended', end_reason: 'identity_revoked' })
+    } finally {
+      await pod.shutdown()
+    }
+  })
+
+  it('S110-W4 overlapping reconciles end a waiting approval once', async () => {
+    const live = new Map<string, string | null>([[W_A, 'linked-a']])
+    const pod = buildApprovalPod(dbPath, live)
+    try {
+      const holdP = pod.hold('HOLD-P')
+      const turnP = pod.send(wMessage(W_A, W_A2, 'HOLD-P turn', 'm-w4-p', 'linked-a'))
+      await holdP.entered
+      const w = await pod.send(wMessage(W_A, W_A1, 'SUSPEND w4', 'm-w4-w', 'linked-a'))
+      expect(w.status).toBe('waiting_approval')
+      const keyW = wKey(W_A, W_A1)
+      const keyP = wKey(W_A, W_A2)
+      await pod.waitSuspended(keyW)
+      const [rowW] = (await pod.rows(keyW)).filter(r => r.state !== 'ended')
+      const [rowP] = (await pod.rows(keyP)).filter(r => r.state !== 'ended')
+
+      const { gate, spy: endOp } = holdFirstEndOp(pod)
+      const release = vi.spyOn(pod.sessionProcessor, 'releaseSuspendedSession')
+      live.set(W_A, null)
+      const first = pod.agent.reconcileChannelIdentity(wFilter(W_A, null))
+      holdP.release()
+      await gate.entered
+      // The second reconcile starts while the first is held in P's end op.
+      const second = pod.agent.reconcileChannelIdentity(wFilter(W_A, null))
+      gate.release()
+      await Promise.all([first, second])
+      await turnP
+
+      const endedIds = endOp.mock.calls.map(([arg]) => arg.sessionId)
+      expect(endedIds.filter(id => id === rowW!.id)).toHaveLength(1)
+      expect(release.mock.calls.filter(([key]) => key === keyW)).toHaveLength(1)
+      // Liveness witness: the same run ended the processing target P too.
+      expect(endedIds).toContain(rowP!.id)
+      expect((await pod.rows(keyW))[0]).toMatchObject({ state: 'ended' })
+    } finally {
+      await pod.shutdown()
+    }
+  })
+
+  it('S110-W5 a pre-020 identity-less approval is rehydrated and kept as on dev', async () => {
+    const live = new Map<string, string | null>([[W_A, 'linked-a']])
+    let pod = buildApprovalPod(dbPath, live)
+    const legacy = await pod.send(wMessage(W_A, W_A1, 'SUSPEND w5l', 'm-w5-l', 'linked-a'))
+    const current = await pod.send(wMessage(W_A, W_A2, 'SUSPEND w5c', 'm-w5-c', 'linked-a'))
+    expect(legacy.status).toBe('waiting_approval')
+    expect(current.status).toBe('waiting_approval')
+    const legacyId = legacy.approval!.requestId
+    const currentId = current.approval!.requestId
+    const keyL = wKey(W_A, W_A1)
+    const keyC = wKey(W_A, W_A2)
+    await pod.waitSuspended(keyL)
+    await pod.waitSuspended(keyC)
+    await pod.crash()
+
+    // The legacy row takes the shape written before migration 020: a source
+    // message with neither identity field.
+    const raw = new Database(dbPath)
+    try {
+      const row = raw
+        .prepare('SELECT source_message FROM pending_approvals WHERE request_id = ?')
+        .get(legacyId) as { source_message: string }
+      const source = JSON.parse(row.source_message) as Record<string, unknown>
+      expect(source.linkedUserId).toBe('linked-a')
+      expect(source.providerIdentity).toMatchObject({ providerUserId: W_A })
+      delete source.linkedUserId
+      delete source.providerIdentity
+      raw
+        .prepare('UPDATE pending_approvals SET source_message = ? WHERE request_id = ?')
+        .run(JSON.stringify(source), legacyId)
+    } finally {
+      raw.close()
+    }
+
+    pod = buildApprovalPod(dbPath, live)
+    try {
+      await pod.agent.bootstrap()
+      // Boot rehydrates both approvals; the pre-020 one is not discarded.
+      expect(
+        pod.agent
+          .getPendingApprovals()
+          .map(p => p.requestId)
+          .sort()
+      ).toEqual([legacyId, currentId].sort())
+      const [rowL] = (await pod.rows(keyL)).filter(r => r.state !== 'ended')
+      const [rowC] = (await pod.rows(keyC)).filter(r => r.state !== 'ended')
+      expect(rowL).toBeDefined()
+      expect(rowC).toBeDefined()
+
+      const endOp = vi.spyOn(pod.store, 'endObsoleteApprovalSession')
+      live.set(W_A, null)
+      await pod.agent.reconcileChannelIdentity(wFilter(W_A, null))
+      // Liveness witness: the same reconcile ended the post-020 approval of the sender.
+      expect(endOp.mock.calls.map(([arg]) => arg.sessionId)).toEqual([rowC!.id])
+      expect((await pod.rows(keyC))[0]).toMatchObject({
+        id: rowC!.id,
+        state: 'ended',
+        end_reason: 'identity_revoked',
+      })
+      // No reconcile filter matches the pre-020 approval: it stays pending.
+      expect(pod.agent.getPendingApprovals().map(p => p.requestId)).toEqual([legacyId])
+      expect(await pod.rows(keyL)).toEqual([rowL])
+
+      // An approve resumes it on the same session.
+      const llmCallsBefore = pod.llm.mock.calls.length
+      expect(await pod.agent.handleApproval(W_A, legacyId, false, 'telegram', W_A1)).toMatchObject({
+        success: true,
+      })
+      await vi.waitFor(async () =>
+        expect(await pod.rows(keyL)).toEqual([{ ...rowL!, state: 'idle' }])
+      )
+      expect(pod.llm.mock.calls.length).toBeGreaterThan(llmCallsBefore)
+      expect(pod.agent.getPendingApprovals()).toEqual([])
+    } finally {
+      await pod.shutdown()
+    }
+  })
+
+  it('S110-W6 a denial in flight is not taken by the reconcile', async () => {
+    const live = new Map<string, string | null>([[W_A, 'linked-a']])
+    const pod = buildApprovalPod(dbPath, live)
+    try {
+      const w = await pod.send(wMessage(W_A, W_A1, 'SUSPEND w6', 'm-w6-w', 'linked-a'))
+      const v = await pod.send(wMessage(W_A, W_A2, 'SUSPEND v6', 'm-w6-v', 'linked-a'))
+      expect(w.status).toBe('waiting_approval')
+      expect(v.status).toBe('waiting_approval')
+      const keyW = wKey(W_A, W_A1)
+      const keyV = wKey(W_A, W_A2)
+      await pod.waitSuspended(keyW)
+      await pod.waitSuspended(keyV)
+      const [rowW] = (await pod.rows(keyW)).filter(r => r.state !== 'ended')
+      const [rowV] = (await pod.rows(keyV)).filter(r => r.state !== 'ended')
+
+      // Count W's deliveries on the task object its executor answers through.
+      const executorW = pod.executors().get(w.approval!.taskId)!
+      const deliveries: string[] = []
+      const deliver = executorW.sourceTask.responseCallback!
+      executorW.sourceTask.responseCallback = async payload => {
+        deliveries.push(payload.response ?? '')
+        return deliver(payload)
+      }
+
+      // Hold W's denial write.
+      const gate = makeGate()
+      const persistResolved = pod.store.persistApprovalResolved.bind(pod.store)
+      vi.spyOn(pod.store, 'persistApprovalResolved').mockImplementation(async (...args) => {
+        if (args[2] === 'deny') {
+          gate.enter()
+          await gate.wait
+        }
+        return persistResolved(...args)
+      })
+      const endOp = vi.spyOn(pod.store, 'endObsoleteApprovalSession')
+      const release = vi.spyOn(pod.sessionProcessor, 'releaseSuspendedSession')
+
+      const denial = pod.agent.handleDenial(W_A, w.approval!.requestId, 'telegram', W_A1)
+      await gate.entered
+      live.set(W_A, null)
+      await pod.agent.reconcileChannelIdentity(wFilter(W_A, null))
+      // The reconcile leaves W's key to the denial. (The denial releases it
+      // from both `onComplete` and `handleDenial`, as on dev; a release of a
+      // key that is no longer suspended changes nothing.)
+      expect(release.mock.calls.filter(([key]) => key === keyW)).toHaveLength(0)
+      gate.release()
+      expect(await denial).toEqual({ success: true })
+
+      expect(deliveries.filter(text => text.includes('was denied by the user'))).toHaveLength(1)
+      expect(endOp.mock.calls.map(([arg]) => arg.sessionId)).not.toContain(rowW!.id)
+      expect((await pod.rows(keyW))[0]).toMatchObject({ id: rowW!.id, state: 'idle' })
+      expect(release.mock.calls.filter(([key]) => key === keyW).length).toBeGreaterThan(0)
+      // Liveness witness: the same reconcile ended V, still decidable.
+      expect(endOp.mock.calls.map(([arg]) => arg.sessionId)).toEqual([rowV!.id])
+      expect((await pod.rows(keyV))[0]).toMatchObject({
+        id: rowV!.id,
+        state: 'ended',
+        end_reason: 'identity_revoked',
+      })
+    } finally {
+      await pod.shutdown()
     }
   })
 })

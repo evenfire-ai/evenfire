@@ -12,9 +12,9 @@
  * - Witness: the same body with `providerIdentity` goes through the executor's
  *   pre-session identity gate, whose resolver returns `u1`, and the listing runs
  *   with `u1`, never with `victim`.
- * - R144: the other three readers of a source message (approval rehydration,
- *   the approval binding and the resume snapshot) ignore the raw field, and
- *   bind `admittedLinkedUserId` when it is present.
+ * - R144: the other two readers of a source message (approval rehydration and
+ *   the resume snapshot) ignore the raw field, and bind `admittedLinkedUserId`
+ *   when it is present.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { Request, Response } from 'express'
@@ -205,7 +205,6 @@ describe('client-supplied linkedUserId never binds the turn (S119)', () => {
       expect(Object.prototype.hasOwnProperty.call(handed[0], 'linkedUserId')).toBe(false)
       expect(rt.executors).toHaveBeenCalledTimes(1)
       const executor = rt.executors.mock.results[0]!.value as TaskExecutor
-      expect(executor.linkedUserId).toBeUndefined()
       expect(executor.identityScope.linkedUserId).toBeNull()
       // Witness: the turn ran.
       expect(rt.llm).toHaveBeenCalledTimes(1)
@@ -223,7 +222,7 @@ describe('client-supplied linkedUserId never binds the turn (S119)', () => {
       expect(rt.listing.mock.calls[0]![0]).toBe(sessionKey)
       expect(rt.listing.mock.calls[0]![1]).toBe(RESOLVED)
       const bound = rt.executors.mock.results[1]!.value as TaskExecutor
-      expect(bound.linkedUserId).toBe(RESOLVED)
+      expect(bound.identityScope.linkedUserId).toBe(RESOLVED)
     } finally {
       await rt.shutdown()
     }
@@ -239,7 +238,6 @@ describe('client-supplied linkedUserId never binds the turn (S119)', () => {
       expect(
         (executor.sourceTask.sourceMessage as { linkedUserId?: string } | undefined)?.linkedUserId
       ).toBe(CLIENT_CLAIM)
-      expect(executor.linkedUserId).toBeUndefined()
       expect(executor.identityScope.linkedUserId).toBeNull()
       // Witness: the turn ran.
       expect(rt.llm).toHaveBeenCalledTimes(1)
@@ -249,7 +247,7 @@ describe('client-supplied linkedUserId never binds the turn (S119)', () => {
     }
   })
 
-  it('R144: approval rehydration, the approval binding and the resume snapshot ignore the raw field', async () => {
+  it('R144: approval rehydration and the resume snapshot ignore the raw field', async () => {
     const rt = buildRuntime({ dbPath, tmpDir })
     try {
       await rt.send(body('m-s119-4', false) as unknown as IncomingMessage)
@@ -264,33 +262,21 @@ describe('client-supplied linkedUserId never binds the turn (S119)', () => {
       await expect(executor.rehydrateWaitingApproval(sessionKey, noSuchApproval)).rejects.toThrow(
         'persisted approval does not match its active conversation task'
       )
-      expect(executor.linkedUserId).toBeUndefined()
-
-      // AgentStateMachine.buildApprovalBinding with no explicit id.
-      const binder = rt.agent as unknown as {
-        buildApprovalBinding: (
-          sourceMessage: IncomingMessage,
-          sessionKey?: string
-        ) => { userId?: string; linkedUserId?: string }
-      }
-      const binding = binder.buildApprovalBinding(forged, sessionKey)
-      expect(binding.userId).toBe(SENDER)
-      expect(binding.linkedUserId).toBeUndefined()
+      expect(executor.identityScope.linkedUserId).toBeNull()
 
       // sourceMessageForResume with no explicit id.
       const snapshot = sourceMessageForResume(forged)
       expect(snapshot?.sender).toBe(SENDER)
       expect(snapshot?.linkedUserId).toBeUndefined()
 
-      // Witnesses: the server-owned field binds each of the three.
+      // Witnesses: the server-owned field binds both.
       const admitted = { ...forged, admittedLinkedUserId: RESOLVED }
-      expect(binder.buildApprovalBinding(admitted, sessionKey).linkedUserId).toBe(RESOLVED)
       expect(sourceMessageForResume(admitted)?.linkedUserId).toBe(RESOLVED)
       executor.sourceTask.admittedLinkedUserId = RESOLVED
       await expect(executor.rehydrateWaitingApproval(sessionKey, noSuchApproval)).rejects.toThrow(
         'persisted approval does not match its active conversation task'
       )
-      expect(executor.linkedUserId).toBe(RESOLVED)
+      expect(executor.identityScope.linkedUserId).toBe(RESOLVED)
     } finally {
       await rt.shutdown()
     }

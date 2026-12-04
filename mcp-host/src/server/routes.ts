@@ -1136,8 +1136,7 @@ export async function handleApprovalRoute(
       '[Server] from for request'
     )
     const result = await handlers.approvalHandler(decision)
-    const { status, ...body } = result
-    json(res, typeof status === 'number' ? status : 200, body)
+    json(res, 200, result)
   } catch (error) {
     logger.error(
       { detail: approved ? 'approval' : 'denial', err: error },

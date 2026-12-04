@@ -12,8 +12,8 @@ export function resolveCronTaskSessionKey(task: Task): SessionKey {
       userId: msg.sender,
       channelType: msg.channelType,
       // The canonical chat key strips a Teams `messageid=` suffix, so the cron
-      // key does too: enqueue, run, approval binding, cancel and release all
-      // use one key, and the job shares its origin's chat session.
+      // key does too: enqueue, run, cancel and release all use one key, and
+      // the job shares its origin's chat session.
       channelId: normalizeSessionChannelId(msg.channelType, msg.channelId),
       threadId: msg.threadId,
     }

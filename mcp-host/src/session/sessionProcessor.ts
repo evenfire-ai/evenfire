@@ -242,16 +242,6 @@ export class SessionProcessor extends EventEmitter {
   }
 
   /**
-   * Mark a session as suspended (called during cold-boot approval rehydration
-   * in `AgentStateMachine.bootstrap()` so incoming messages queue behind the
-   * rehydrated approval instead of racing `ConversationManager.startTurn()`,
-   * `X9`, `R52`).
-   */
-  markSuspended(sessionKey: string): void {
-    this.suspendedSessions.add(sessionKey)
-  }
-
-  /**
    * Synchronously remove queued tasks matching `predicate` across all session
    * queues WITHOUT triggering dispatch (`tryProcessNext()`). Used by
    * `AgentStateMachine.reconcileChannelIdentity` so obsolete queued User A

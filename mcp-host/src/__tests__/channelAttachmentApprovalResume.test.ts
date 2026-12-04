@@ -48,6 +48,24 @@ const HEALTHY_STATFS = async () => ({
   bavail: (50n * 1024n * 1024n * 1024n) / 4096n,
 })
 
+/**
+ * Waits until the run that suspended on an approval has returned to the
+ * SessionProcessor. In production a decision follows a person reading the
+ * card, long after the run returned; an in-process test that decides in the
+ * same tick would land in the run's tail instead.
+ */
+async function waitForSuspendedRun(
+  sessionProcessor: SessionProcessor,
+  msg: Pick<IncomingMessage, 'sender' | 'channelType' | 'channelId' | 'threadId'>
+): Promise<void> {
+  const key = resolveCanonicalSessionKey(msg)
+  await vi.waitFor(() =>
+    expect(
+      (sessionProcessor as unknown as { suspendedSessions: Set<string> }).suspendedSessions.has(key)
+    ).toBe(true)
+  )
+}
+
 function makeIdentity(
   medium: 'telegram' | 'slack' | 'teams',
   userId: string,
@@ -141,7 +159,7 @@ async function seedAttachment(params: {
   return { attachmentId: put.attachmentId, sessionKey }
 }
 
-describe('Channel attachment approval resume, revocation, CAS races, scoping & legacy boot reap (S38, S39, S47, S48, S54, S62-S64, S74-S76, S79, S80, S85-S87)', () => {
+describe('Channel attachment approval resume, revocation, races & scoping (S38, S39, S62, S74, S76, S79, S80, S85, S87)', () => {
   let tmpDir: string
   let dbPath: string
   const origEnableApproval = config.enableApproval
@@ -530,224 +548,6 @@ describe('Channel attachment approval resume, revocation, CAS races, scoping & l
     }
   })
 
-  it('S47, S48, S54, S63 & S64: warm/cold revoked or relinked approve/deny returns 403 {cancelled:true}, emits only tool:approval_revoked, guards transient 5xx (503 retryable) and concurrent double-click (409)', async () => {
-    let brokerMode: 'userA' | 'userB' | 'revoked' | 'error503' | 'hold' = 'userA'
-    let releaseHold!: () => void
-    const holdPromise = new Promise<void>(resolve => {
-      releaseHold = resolve
-    })
-    let nextShouldSuspend = true
-
-    const mcpSpy = vi.fn(async () => ({ content: [{ type: 'text', text: 'SHOULD-NOT-RUN' }] }))
-    const pod = buildPod({
-      dbPath,
-      tmpDir,
-      mcpCallTool: mcpSpy,
-      resolveCaller: async msg => {
-        if (brokerMode === 'hold') {
-          await holdPromise
-          return { targetUserId: 'linked-user-a', conversationId: msg.channelId }
-        }
-        if (brokerMode === 'error503') {
-          throw new WorkflowBrokerRequestError(503, 'service_unavailable', 'broker down')
-        }
-        if (brokerMode === 'revoked') {
-          throw new WorkflowBrokerRequestError(404, 'medium_account_not_found', 'revoked')
-        }
-        return {
-          targetUserId: brokerMode === 'userA' ? 'linked-user-a' : 'linked-user-b',
-          conversationId: msg.channelId,
-        }
-      },
-      llmResponder: async (_messages, idx) => {
-        if (nextShouldSuspend) {
-          nextShouldSuspend = false
-          return {
-            content: null,
-            tool_calls: [
-              { id: `tc-g-${idx}`, name: 'srv__gated_action', arguments: { note: 'secret' } },
-            ],
-            finish_reason: FinishReason.ToolUse,
-          }
-        }
-        return { content: `clean-turn-${idx}` }
-      },
-    })
-
-    const grantedEvents: unknown[] = []
-    const deniedEvents: unknown[] = []
-    const revokedEvents: unknown[] = []
-    pod.agent.on('tool:approval_granted', e => grantedEvents.push(e))
-    pod.agent.on('tool:approval_denied', e => deniedEvents.push(e))
-    pod.agent.on('tool:approval_revoked', e => revokedEvents.push(e))
-
-    try {
-      // 1) Suspend Turn 1 as User A (via executeAsync so pendingTaskResults is populated for S63!)
-      const async1 = pod.sendAsync({
-        content: 'USERA-PROMPT-CONFIDENTIAL-63',
-        channelType: 'slack',
-        channelId: 'D_APPR_1',
-        sender: 'u-prov',
-        timestamp: new Date().toISOString(),
-        messageId: 'm-s47-1',
-        hostRef: 'ns/host-appr',
-        admittedLinkedUserId: 'linked-user-a',
-        providerIdentity: makeIdentity('slack', 'u-prov', 'D_APPR_1', 'T_WS'),
-      })
-      await vi.waitFor(() => {
-        expect(pod.pendingTaskResults.get(async1.taskId!)?.status).toBe('waiting_approval')
-      })
-      const req1 = pod.pendingTaskResults.get(async1.taskId!)!.approval!.requestId
-
-      // S54: Transient broker 5xx returns 503 retryable WITHOUT cancelling pending_approvals!
-      brokerMode = 'error503'
-      const transientRes = await pod.agent.handleApproval(
-        'u-prov',
-        req1,
-        false,
-        'slack',
-        'D_APPR_1'
-      )
-      expect(transientRes).toMatchObject({
-        success: false,
-        status: 503,
-        retryable: true,
-        error: 'approval_identity_check_unavailable',
-      })
-      expect(pod.agent.getPendingApprovals()).toHaveLength(1)
-
-      // S64: Concurrent double-click on same requestId -> 2nd returns 409 approval_decision_in_flight
-      brokerMode = 'hold'
-      const firstClick = pod.agent.handleApproval('u-prov', req1, true, 'slack', 'D_APPR_1')
-      const secondClick = await pod.agent.handleApproval('u-prov', req1, true, 'slack', 'D_APPR_1')
-      expect(secondClick).toMatchObject({
-        success: false,
-        status: 409,
-        error: 'approval_decision_in_flight',
-      })
-      // Switch to revoked while held? Wait — let's release hold and test S47 on next suspension, or switch before release:
-      // Let's release hold so we test S47 cleanly on a dedicated revoked approval!
-      // Actually we can reject hold by replacing brokerMode before resolving? No, hold returns userA.
-      // Let's test S47 first by aborting? Even simpler: let firstClick finish on a separate req, OR let's test S47 right now on req1:
-      // Wait: hold returns userA -> so let's instead make hold check a second flag! Let's finish firstClick? No, mcpSpy shouldn't run in S47.
-      // Wait: we already know firstClick is suspended at await holdPromise and returns userA. Let's inspect!
-      // Better yet: releaseHold() -> firstClick succeeds (liveness witness!), THEN suspend Turn 2 for S47 revoked and Turn 3 for S48/S63/S64!
-      releaseHold()
-      const firstClickRes = await firstClick
-      expect(firstClickRes.success).toBe(true)
-      await vi.waitFor(() => {
-        expect(pod.pendingTaskResults.get(async1.taskId!)?.status).toBe('completed')
-      })
-      expect(mcpSpy).toHaveBeenCalledTimes(1)
-      expect(grantedEvents).toHaveLength(1)
-
-      // Reset spies for strict S47 / S48 / S63 / S64 negative assertions (with previous run as liveness witness!).
-      mcpSpy.mockClear()
-      grantedEvents.length = 0
-      deniedEvents.length = 0
-      revokedEvents.length = 0
-
-      // 2) S47: Suspend on fresh session, revoke User A, click Approve -> 403 {cancelled:true}, 0 grants, 0 tool executions!
-      brokerMode = 'userA'
-      nextShouldSuspend = true
-      const s47Async = pod.sendAsync({
-        content: 'USERA-REVOKED-TURN',
-        channelType: 'slack',
-        channelId: 'D_S47',
-        sender: 'u-prov',
-        timestamp: new Date().toISOString(),
-        messageId: 'm-s47-2',
-        hostRef: 'ns/host-appr',
-        admittedLinkedUserId: 'linked-user-a',
-        providerIdentity: makeIdentity('slack', 'u-prov', 'D_S47', 'T_WS'),
-      })
-      await vi.waitFor(() => {
-        expect(pod.pendingTaskResults.get(s47Async.taskId!)?.status).toBe('waiting_approval')
-      })
-      const reqS47 = pod.pendingTaskResults.get(s47Async.taskId!)!.approval!.requestId
-      const resolverCallsBefore = pod.resolverSpy.mock.calls.length
-
-      brokerMode = 'revoked'
-      const revokedClick = await pod.agent.handleApproval('u-prov', reqS47, true, 'slack', 'D_S47')
-      expect(revokedClick).toMatchObject({
-        success: false,
-        status: 403,
-        cancelled: true,
-        error: 'approval_identity_revoked',
-      })
-      expect(pod.resolverSpy.mock.calls.length).toBeGreaterThan(resolverCallsBefore)
-      expect(grantedEvents).toHaveLength(0)
-      expect(revokedEvents).toHaveLength(1)
-      expect(mcpSpy).toHaveBeenCalledTimes(0)
-      expect(pod.pendingTaskResults.get(s47Async.taskId!)).toBeUndefined()
-      const pendingRowsAfter47 = (
-        pod.storeHandle.worker.db
-          .prepare('SELECT count(*) AS cnt FROM pending_approvals')
-          .get() as {
-          cnt: number
-        }
-      ).cnt
-      expect(pendingRowsAfter47).toBe(0)
-
-      // 3) S48, S63 & S64: Suspend as User A, relink to User B, User B clicks DENY -> 403 {cancelled:true}, 0 tool:approval_denied,
-      // PromptCache dropped, S_A ended, User B Turn 2 runs clean with 0 User A Turn 1 prompts!
-      brokerMode = 'userA'
-      nextShouldSuspend = true
-      const s64Key = resolveCanonicalSessionKey({
-        sender: 'u-prov',
-        channelType: 'slack',
-        channelId: 'D_S64',
-      })
-      const s64Async = pod.sendAsync({
-        content: 'USERA-SECRET-DENY-PROMPT-64',
-        channelType: 'slack',
-        channelId: 'D_S64',
-        sender: 'u-prov',
-        timestamp: new Date().toISOString(),
-        messageId: 'm-s64-1',
-        hostRef: 'ns/host-appr',
-        admittedLinkedUserId: 'linked-user-a',
-        providerIdentity: makeIdentity('slack', 'u-prov', 'D_S64', 'T_WS'),
-      })
-      await vi.waitFor(() => {
-        expect(pod.pendingTaskResults.get(s64Async.taskId!)?.status).toBe('waiting_approval')
-      })
-      const reqS64 = pod.pendingTaskResults.get(s64Async.taskId!)!.approval!.requestId
-      pod.promptCache.set(s64Key, { stableHash: 'stale-a', parts: null } as never)
-
-      brokerMode = 'userB'
-      const denyRes = await pod.agent.handleDenial('u-prov', reqS64, 'slack', 'D_S64')
-      expect(denyRes).toMatchObject({
-        success: false,
-        status: 403,
-        cancelled: true,
-        error: 'approval_identity_mismatch',
-      })
-      expect(deniedEvents).toHaveLength(0)
-      expect(revokedEvents).toHaveLength(2)
-      expect(pod.pendingTaskResults.get(s64Async.taskId!)).toBeUndefined()
-      expect(pod.promptCache.has(s64Key)).toBe(false)
-
-      // User B immediately sends Turn 2 on D_S64 -> succeeds with zero InvalidTransition and 0 User A prompts!
-      const userBTurn = await pod.send({
-        content: 'Hello from User B after obsolete approval cancelled',
-        channelType: 'slack',
-        channelId: 'D_S64',
-        sender: 'u-prov',
-        timestamp: new Date().toISOString(),
-        messageId: 'm-s64-userb',
-        hostRef: 'ns/host-appr',
-        admittedLinkedUserId: 'linked-user-b',
-        providerIdentity: makeIdentity('slack', 'u-prov', 'D_S64', 'T_WS'),
-      })
-      expect(userBTurn.success).toBe(true)
-      const lastPrompt = JSON.stringify(pod.capturedPrompts[pod.capturedPrompts.length - 1]!)
-      expect(lastPrompt).not.toContain('USERA-SECRET-DENY-PROMPT-64')
-    } finally {
-      await pod.shutdown()
-    }
-  })
-
   it('S62: Teams channel thread releases normalized suspendedSessions across approve, deny, cancel, and revocation branches', async () => {
     let liveUser: string | null = 'linked-teams-a'
     const rawChannelId = '19:room@thread.tacv2;messageid=555'
@@ -792,6 +592,12 @@ describe('Channel attachment approval resume, revocation, CAS races, scoping & l
       nextShouldSuspend = true
       const r1 = await sendTeams('Branch 1 approve', 't-approve')
       expect(r1.status).toBe('waiting_approval')
+      await waitForSuspendedRun(pod.sessionProcessor, {
+        sender: 'teams-u1',
+        channelType: 'teams',
+        channelId: rawChannelId,
+        threadId: 't-approve',
+      })
       const a1 = await pod.agent.handleApproval(
         'teams-u1',
         r1.approval!.requestId,
@@ -807,6 +613,12 @@ describe('Channel attachment approval resume, revocation, CAS races, scoping & l
       nextShouldSuspend = true
       const r2 = await sendTeams('Branch 2 deny', 't-deny')
       expect(r2.status).toBe('waiting_approval')
+      await waitForSuspendedRun(pod.sessionProcessor, {
+        sender: 'teams-u1',
+        channelType: 'teams',
+        channelId: rawChannelId,
+        threadId: 't-deny',
+      })
       const d2 = await pod.agent.handleDenial(
         'teams-u1',
         r2.approval!.requestId,
@@ -825,11 +637,21 @@ describe('Channel attachment approval resume, revocation, CAS races, scoping & l
       const f3 = await sendTeams('Followup 3', 't-cancel')
       expect(f3.success).toBe(true)
 
-      // Branch 4: X11 revocation releases suspended session
+      // Branch 4: X11 relink. The reconcile ends the waiting approval and
+      // releases the suspended session; the card can no longer be decided.
       nextShouldSuspend = true
       const r4 = await sendTeams('Branch 4 revoke', 't-revoke')
       expect(r4.status).toBe('waiting_approval')
       liveUser = 'linked-teams-b'
+      await pod.agent.reconcileChannelIdentity({
+        medium: 'teams',
+        workspaceOrTargetKey: workspaceOrTargetKeyForIdentity(
+          makeIdentity('teams', 'teams-u1', rawChannelId, 'tenant-1')
+        ),
+        providerUserId: 'teams-u1',
+        channelScope: null,
+        liveLinkedUserId: 'linked-teams-b',
+      })
       const rev4 = await pod.agent.handleApproval(
         'teams-u1',
         r4.approval!.requestId,
@@ -837,7 +659,10 @@ describe('Channel attachment approval resume, revocation, CAS races, scoping & l
         'teams',
         rawChannelId
       )
-      expect(rev4).toMatchObject({ success: false, status: 403, cancelled: true })
+      expect(rev4).toEqual({
+        success: false,
+        error: `No pending approval for request ${r4.approval!.requestId}`,
+      })
       const f4 = await sendTeams('Followup 4 User B', 't-revoke')
       expect(f4.success).toBe(true)
     } finally {
@@ -928,90 +753,6 @@ describe('Channel attachment approval resume, revocation, CAS races, scoping & l
       })
       expect(m2.success).toBe(true)
       expect(m2.response).toContain('after-reconcile')
-    } finally {
-      await pod.shutdown()
-    }
-  })
-
-  it('S75: post-await CAS returns 409 approval_no_longer_pending with 0 side effects when lifecycle cancel fires during identity await, leaving Turn 2 untouched', async () => {
-    let releaseIdentityAwait!: () => void
-    const identityGate = new Promise<void>(resolve => {
-      releaseIdentityAwait = resolve
-    })
-    let shouldHold = false
-
-    const pod = buildPod({
-      dbPath,
-      tmpDir,
-      resolveCaller: async msg => {
-        if (shouldHold) {
-          shouldHold = false
-          await identityGate
-        }
-        return { targetUserId: 'linked-user-a', conversationId: msg.channelId }
-      },
-      llmResponder: async (_messages, idx) => {
-        if (idx === 0) {
-          return {
-            content: null,
-            tool_calls: [{ id: 'tc-75', name: 'srv__gated_action', arguments: { note: 'race' } }],
-            finish_reason: FinishReason.ToolUse,
-          }
-        }
-        return { content: 'Turn 2 completed untouched' }
-      },
-    })
-
-    const grantedEvents: unknown[] = []
-    pod.agent.on('tool:approval_granted', e => grantedEvents.push(e))
-
-    try {
-      const t1 = await pod.send({
-        content: 'Suspend for CAS race',
-        channelType: 'telegram',
-        channelId: 'chat-75',
-        sender: 'u-75',
-        timestamp: new Date().toISOString(),
-        messageId: 'm-75-1',
-        hostRef: 'ns/host-appr',
-        admittedLinkedUserId: 'linked-user-a',
-        providerIdentity: makeIdentity('telegram', 'u-75', 'chat-75'),
-      })
-      expect(t1.status).toBe('waiting_approval')
-      const reqId = t1.approval!.requestId
-      const taskId = t1.approval!.taskId
-
-      // Start handleApproval and suspend it inside await resolveCaller
-      shouldHold = true
-      const racingApproval = pod.agent.handleApproval('u-75', reqId, false, 'telegram', 'chat-75')
-
-      // While suspended at await, cancel taskId via lifecycle AND start Turn 2!
-      await new Promise(resolve => setTimeout(resolve, 20))
-      pod.lifecycle.transition(taskId, 'cancelled', 'user_requested')
-
-      const turn2 = await pod.send({
-        content: 'Fresh Turn 2 while race pending',
-        channelType: 'telegram',
-        channelId: 'chat-75',
-        sender: 'u-75',
-        timestamp: new Date().toISOString(),
-        messageId: 'm-75-2',
-        hostRef: 'ns/host-appr',
-        admittedLinkedUserId: 'linked-user-a',
-        providerIdentity: makeIdentity('telegram', 'u-75', 'chat-75'),
-      })
-      expect(turn2.success).toBe(true)
-      expect(turn2.response).toBe('Turn 2 completed untouched')
-
-      // Now release the racing identity await -> post-await CAS MUST return 409 with 0 side effects!
-      releaseIdentityAwait()
-      const raceResult = await racingApproval
-      expect(raceResult).toMatchObject({
-        success: false,
-        status: 409,
-        error: 'approval_no_longer_pending',
-      })
-      expect(grantedEvents).toHaveLength(0)
     } finally {
       await pod.shutdown()
     }
@@ -1362,6 +1103,11 @@ describe('Channel attachment approval resume, revocation, CAS races, scoping & l
         providerIdentity: makeIdentity('slack', 'u-85b', 'D_85B', 'W85'),
       })
       expect(susp.status).toBe('waiting_approval')
+      await waitForSuspendedRun(pod.sessionProcessor, {
+        sender: 'u-85b',
+        channelType: 'slack',
+        channelId: 'D_85B',
+      })
       const session85B = pod.storeHandle.worker.db
         .prepare('SELECT id FROM sessions WHERE session_key = ?')
         .get(keyB) as { id: string }
@@ -1410,133 +1156,6 @@ describe('Channel attachment approval resume, revocation, CAS races, scoping & l
       expect(userB_B.response).toBe('User B m2 clean after resume abort')
     } finally {
       await pod.shutdown()
-    }
-  })
-
-  it('S86 (S101 rpc half): AgentStateMachine.bootstrap discards a pre-migration-020 external-channel pending approval and keeps its session idle, while Desktop rpc approvals rehydrate intact', async () => {
-    const pod = buildPod({
-      dbPath,
-      tmpDir,
-      resolveCaller: async msg => ({
-        targetUserId: 'linked-user-b',
-        conversationId: msg.channelId,
-      }),
-      llmResponder: async () => ({ content: 'User B m2 ran immediately' }),
-    })
-
-    try {
-      const db = pod.storeHandle.worker.db
-      const now = Math.floor(Date.now() / 1000)
-      const tgKey = 'u-legacy-tg:telegram:chat-86:default'
-      const rpcKey = 'desk-user-86:rpc:agent-1:chat-86'
-
-      // Seed legacy external-channel session & pending_approvals WITHOUT linkedUserId/providerIdentity
-      db.prepare(
-        `INSERT INTO sessions (
-          id, session_key, source, user_id, channel_type, channel_id, started_at, last_activity_at,
-          turn_count, message_count, tool_call_count, input_tokens, output_tokens,
-          cache_read_tokens, cache_write_tokens, cache_tokens_reported, state, active_task_id, approval_mode, linked_user_id
-        ) VALUES ('sess-tg-86', ?, 'telegram', 'u-legacy-tg', 'telegram', 'chat-86', ?, ?, 1, 1, 0, 0, 0, 0, 0, 0, 'awaiting_approval', 'task-tg-86', 'manual', NULL)`
-      ).run(tgKey, now - 60, now - 60)
-      db.prepare(
-        `INSERT INTO pending_approvals (
-          request_id, session_id, task_id, tool_name, tool_call_id, parameters, description,
-          context_snapshot, source_message, task_budget, registered_at, expires_at
-        ) VALUES ('req-tg-86', 'sess-tg-86', 'task-tg-86', 'shell_exec', 'tc-1', '{}', 'legacy', '[]', ?, 'legacy', ?, ?)`
-      ).run(
-        JSON.stringify({
-          content: 'legacy',
-          channelType: 'telegram',
-          channelId: 'chat-86',
-          sender: 'u-legacy-tg',
-          timestamp: new Date().toISOString(),
-          messageId: 'm-leg',
-          hostRef: 'ns/host',
-        }),
-        now - 60,
-        now + 3600
-      )
-
-      // Seed Desktop rpc session & pending_approvals (must rehydrate normally!)
-      db.prepare(
-        `INSERT INTO sessions (
-          id, session_key, source, user_id, channel_type, channel_id, thread_id, started_at, last_activity_at,
-          turn_count, message_count, tool_call_count, input_tokens, output_tokens,
-          cache_read_tokens, cache_write_tokens, cache_tokens_reported, state, active_task_id, approval_mode, linked_user_id
-        ) VALUES ('sess-rpc-86', ?, 'rpc', 'desk-user-86', 'rpc', 'agent-1', 'chat-86', ?, ?, 1, 1, 0, 0, 0, 0, 0, 0, 'awaiting_approval', 'task-rpc-86', 'manual', NULL)`
-      ).run(rpcKey, now - 60, now - 60)
-      db.prepare(
-        `INSERT INTO pending_approvals (
-          request_id, session_id, task_id, tool_name, tool_call_id, parameters, description,
-          context_snapshot, source_message, task_budget, registered_at, expires_at
-        ) VALUES ('req-rpc-86', 'sess-rpc-86', 'task-rpc-86', 'shell_exec', 'tc-2', '{}', 'desktop', ?, ?, ?, ?, ?)`
-      ).run(
-        JSON.stringify([{ role: 'user', content: 'desktop task' }]),
-        JSON.stringify({
-          content: 'desktop task',
-          channelType: 'rpc',
-          channelId: 'agent-1',
-          threadId: 'chat-86',
-          sender: 'desk-user-86',
-          timestamp: new Date().toISOString(),
-          messageId: 'm-rpc',
-          hostRef: 'ns/host',
-        }),
-        JSON.stringify({
-          elapsedActiveMs: 0,
-          iterationsUsed: 1,
-          durationMs: 86_400_000,
-          maxIterations: 1000,
-        }),
-        now - 60,
-        now + 3600
-      )
-      // Give Desktop approval a valid task_budget via context/legacy_budget? Note: reconstructPendingApproval sets legacy_budget: true when task_budget is absent!
-
-      await pod.agent.bootstrap()
-
-      // The pre-020 Telegram approval was discarded and its session kept idle
-      // under the same id (owner decision D4); Desktop rpc approval rehydrated!
-      const pending = pod.agent.getPendingApprovals()
-      expect(pending.map(p => p.requestId)).toEqual(['req-rpc-86'])
-
-      const tgSession = db
-        .prepare('SELECT state, end_reason FROM sessions WHERE id = ?')
-        .get('sess-tg-86') as { state: string; end_reason: string | null }
-      // The discard resolves the approval as a cancel: state idle, as for a
-      // cancel during approval (S77), never `ended`.
-      expect(tgSession).toEqual({ state: 'idle', end_reason: 'cancelled' })
-
-      const tgPendingCount = (
-        db
-          .prepare("SELECT count(*) AS cnt FROM pending_approvals WHERE request_id = 'req-tg-86'")
-          .get() as {
-          cnt: number
-        }
-      ).cnt
-      expect(tgPendingCount).toBe(0)
-
-      // User B's m2 on chat-86 runs immediately without deadlock, on the kept session.
-      const m2 = await pod.send({
-        content: 'User B turn after the pre-020 approval was discarded',
-        channelType: 'telegram',
-        channelId: 'chat-86',
-        sender: 'u-legacy-tg',
-        timestamp: new Date().toISOString(),
-        messageId: 'm-86-userb',
-        hostRef: 'ns/host-appr',
-        admittedLinkedUserId: 'linked-user-b',
-        providerIdentity: makeIdentity('telegram', 'u-legacy-tg', 'chat-86'),
-      })
-      expect(m2.success).toBe(true)
-      expect(m2.response).toBe('User B m2 ran immediately')
-      const tgRows = db
-        .prepare('SELECT id, state FROM sessions WHERE session_key = ? ORDER BY rowid ASC')
-        .all(tgKey) as Array<{ id: string; state: string }>
-      expect(tgRows).toEqual([{ id: 'sess-tg-86', state: 'idle' }])
-    } finally {
-      // Desktop rpc approval req-rpc-86 is intentionally left rehydrated in this test.
-      await pod.coldCrash()
     }
   })
 
@@ -1727,6 +1346,9 @@ describe('Channel attachment approval resume, revocation, CAS races, scoping & l
       executor: task => agent.executeTask(task),
     })
     agent.setSessionProcessor(sessionProcessor)
+    // As initializeAgent does (main.ts), the agent shares main's task result
+    // store, so the reconcile purges the entries the result route serves.
+    agent.setPendingTaskResults(mainRpcTestSeams.pendingTaskResults())
 
     mainRpcTestSeams.setAgent(agent)
     mainRpcTestSeams.setMessageQueue(queue)
@@ -1885,196 +1507,6 @@ describe('Channel attachment approval resume, revocation, CAS races, scoping & l
         success: false,
         status: 'cancelled',
       })
-    } finally {
-      await rpcServer.stop()
-      await agent.stop()
-      await storeHandle.shutdown()
-    }
-  })
-
-  it('BR-T2 (mcp-host): real HTTP POST /v1/runtime/approvals/{approve,deny} returns 503 retryable (retaining approval), 409 in-flight, and 403 {cancelled:true} on revocation', async () => {
-    config.enableApproval = true
-    config.serverPort = 0
-
-    let brokerMode: 'userA' | 'revoked' | 'error503' | 'hold' = 'userA'
-    let releaseHold!: () => void
-    let holdPromise = new Promise<void>(resolve => {
-      releaseHold = resolve
-    })
-
-    const storeHandle = makeSqliteStore({ dbPath })
-    const queue = new MessageQueue()
-    const lifecycle = new TaskLifecycle()
-    queue.setLifecycle(lifecycle)
-    const agent = new AgentStateMachine(queue, lifecycle, {
-      autoStart: false,
-      channelCallerContextResolver: async msg => {
-        if (brokerMode === 'hold') {
-          await holdPromise
-          return { targetUserId: 'linked-user-a', conversationId: msg.channelId }
-        }
-        if (brokerMode === 'error503') {
-          throw new WorkflowBrokerRequestError(503, 'upstream_down', '503')
-        }
-        if (brokerMode === 'revoked') {
-          throw new WorkflowBrokerRequestError(404, 'medium_account_not_found', 'revoked')
-        }
-        return { targetUserId: 'linked-user-a', conversationId: msg.channelId }
-      },
-    })
-    agent.setConversationStore(storeHandle.store)
-    agent.setApprovalConfig({
-      defaultPolicy: 'allow_all',
-      tools: { shell_exec: true },
-    } as never)
-
-    let nextSuspend = true
-    agent.setLLMProvider(
-      {
-        completeSingleTurn: vi.fn(),
-        completeSingleTurnWithTools: vi.fn(async () => {
-          if (nextSuspend) {
-            nextSuspend = false
-            return {
-              content: null,
-              tool_calls: [
-                { id: 'tc-brt2', name: 'shell_exec', arguments: { command: 'echo ok' } },
-              ],
-              usage: { input_tokens: 10, output_tokens: 5, total_tokens: 15 },
-              finish_reason: FinishReason.ToolUse,
-            }
-          }
-          return {
-            content: 'done',
-            tool_calls: null,
-            usage: { input_tokens: 10, output_tokens: 5, total_tokens: 15 },
-            finish_reason: FinishReason.Stop,
-          }
-        }),
-        getProviderType: () => 'openai' as const,
-      } as never,
-      'gpt-4o'
-    )
-    agent.setMcpManager({ getAllTools: () => [], callTool: vi.fn() } as never)
-    const sessionProcessor = new SessionProcessor({
-      maxConcurrent: 4,
-      lifecycle,
-      executor: task => agent.executeTask(task),
-    })
-    agent.setSessionProcessor(sessionProcessor)
-
-    mainRpcTestSeams.setAgent(agent)
-    mainRpcTestSeams.setMessageQueue(queue)
-    mainRpcTestSeams.setTaskLifecycle(lifecycle)
-    const rpcServer = await mainRpcTestSeams.startRPCServer()
-    const addr = (rpcServer as unknown as { server: http.Server }).server.address()
-    if (!addr || typeof addr === 'string') throw new Error('Expected TCP port')
-    const baseUrl = `http://127.0.0.1:${addr.port}`
-
-    const pendingTaskResults = new ResultStore<PendingTaskEntry>(10 * 60 * 1000, e => e.storedAt)
-    agent.setPendingTaskResults(pendingTaskResults)
-
-    const suspendTurn = async (channelId: string) => {
-      nextSuspend = true
-      const handler = new IncomingMessageHandler(
-        {
-          content: `run in ${channelId}`,
-          channelType: 'telegram',
-          channelId,
-          sender: 'u-brt2',
-          timestamp: new Date().toISOString(),
-          messageId: `m-${channelId}-${randomUUID().slice(0, 6)}`,
-          hostRef: config.hostName,
-          admittedLinkedUserId: 'linked-user-a',
-          providerIdentity: makeIdentity('telegram', 'u-brt2', channelId),
-        },
-        {
-          messageQueue: queue,
-          agent,
-          pendingTaskResults,
-          getModel: () => 'gpt-4o',
-          sanitizeAttachments: a => a,
-          sessionProcessor,
-          taskLifecycle: lifecycle,
-        }
-      )
-      const res = await handler.execute()
-      expect(res.status).toBe('waiting_approval')
-      return res.approval!.requestId
-    }
-
-    const postDecision = (action: 'approve' | 'deny', requestId: string, channelId: string) =>
-      fetch(`${baseUrl}/v1/runtime/approvals/${action}`, {
-        method: 'POST',
-        headers: {
-          'content-type': 'application/json',
-          'x-clerum-edge-caller': 'channel-reader',
-          'x-clerum-edge-host-ref': config.hostName,
-          'x-clerum-edge-channel-type': 'telegram',
-          'x-clerum-edge-channel-id': channelId,
-          'x-clerum-edge-sender': 'u-brt2',
-        },
-        body: JSON.stringify({
-          userId: 'u-brt2',
-          requestId,
-          channelType: 'telegram',
-          channelId,
-          ...(action === 'approve' ? { alwaysApprove: false } : {}),
-        }),
-      })
-
-    try {
-      // 1) 503 retryable retains approval, 409 blocks concurrent double-click, then retry succeeds (liveness witness).
-      const req1 = await suspendTurn('chat-brt2-1')
-      brokerMode = 'error503'
-      const res503 = await postDecision('approve', req1, 'chat-brt2-1')
-      expect(res503.status).toBe(503)
-      expect(await res503.json()).toMatchObject({
-        success: false,
-        retryable: true,
-        error: 'approval_identity_check_unavailable',
-      })
-      expect(agent.getPendingApprovals().map(a => a.requestId)).toContain(req1)
-
-      brokerMode = 'hold'
-      const firstReqPromise = postDecision('approve', req1, 'chat-brt2-1')
-      await new Promise(resolve => setTimeout(resolve, 25))
-      const res409 = await postDecision('approve', req1, 'chat-brt2-1')
-      expect(res409.status).toBe(409)
-      expect(await res409.json()).toMatchObject({
-        success: false,
-        error: 'approval_decision_in_flight',
-      })
-      releaseHold()
-      const firstRes = await firstReqPromise
-      expect(firstRes.status).toBe(200)
-      expect(await firstRes.json()).toMatchObject({ success: true })
-
-      // 2) Revoked approval on /approve -> 403 { success: false, cancelled: true }
-      brokerMode = 'userA'
-      const req2 = await suspendTurn('chat-brt2-2')
-      brokerMode = 'revoked'
-      const res403Approve = await postDecision('approve', req2, 'chat-brt2-2')
-      expect(res403Approve.status).toBe(403)
-      expect(await res403Approve.json()).toMatchObject({
-        success: false,
-        cancelled: true,
-        error: 'approval_identity_revoked',
-      })
-      expect(agent.getPendingApprovals().map(a => a.requestId)).not.toContain(req2)
-
-      // 3) Revoked approval on /deny -> 403 { success: false, cancelled: true }
-      brokerMode = 'userA'
-      const req3 = await suspendTurn('chat-brt2-3')
-      brokerMode = 'revoked'
-      const res403Deny = await postDecision('deny', req3, 'chat-brt2-3')
-      expect(res403Deny.status).toBe(403)
-      expect(await res403Deny.json()).toMatchObject({
-        success: false,
-        cancelled: true,
-        error: 'approval_identity_revoked',
-      })
-      expect(agent.getPendingApprovals().map(a => a.requestId)).not.toContain(req3)
     } finally {
       await rpcServer.stop()
       await agent.stop()
@@ -2381,8 +1813,7 @@ describe('Channel attachment approval resume, revocation, CAS races, scoping & l
     }
   })
 
-  it('T-BR08-a & T-BR08-b: bootstrap() reaps legacy colon-bearing Teams approval with source_message=NULL while preserving rpc approval, and parseSessionKey handles Teams & colon-bearing threadIds', async () => {
-    // --- T-BR08-b: parseSessionKey unit tests ---
+  it('T-BR08-b: parseSessionKey handles Teams and colon-bearing threadIds', () => {
     expect(parseSessionKey('29:aad:teams:19:room@thread.tacv2:default')).toEqual({
       userId: '29:aad',
       channelType: 'teams',
@@ -2408,85 +1839,9 @@ describe('Channel attachment approval resume, revocation, CAS races, scoping & l
       threadId: 't:1',
     })
     expect(parseSessionKey('foo:bar')).toBeNull()
-
-    // --- T-BR08-a: cold-boot reap of legacy Teams approval with source_message = NULL ---
-    const pod = buildPod({
-      dbPath,
-      tmpDir,
-      resolveCaller: async msg => ({
-        targetUserId: 'linked-user-a',
-        conversationId: msg.channelId,
-      }),
-    })
-    try {
-      const db = pod.storeHandle.worker.db
-      const now = Math.floor(Date.now() / 1000)
-      const teamsKey = '29:aad-user-1:teams:19:abc@thread.tacv2:default'
-      const rpcKey = 'desk-user-br08:rpc:agent-1:chat-br08'
-
-      db.prepare(
-        `INSERT INTO sessions (
-          id, session_key, source, user_id, channel_type, channel_id, started_at, last_activity_at,
-          turn_count, message_count, tool_call_count, input_tokens, output_tokens,
-          cache_read_tokens, cache_write_tokens, cache_tokens_reported, state, active_task_id, approval_mode, linked_user_id
-        ) VALUES ('sess-teams-br08', ?, 'teams', '29:aad-user-1', 'teams', '19:abc@thread.tacv2', ?, ?, 1, 1, 0, 0, 0, 0, 0, 0, 'awaiting_approval', 'task-teams-br08', 'manual', NULL)`
-      ).run(teamsKey, now - 60, now - 60)
-      db.prepare(
-        `INSERT INTO pending_approvals (
-          request_id, session_id, task_id, tool_name, tool_call_id, parameters, description,
-          context_snapshot, source_message, task_budget, registered_at, expires_at
-        ) VALUES ('req-teams-br08', 'sess-teams-br08', 'task-teams-br08', 'shell_exec', 'tc-1', '{}', 'legacy teams', '[]', NULL, 'legacy', ?, ?)`
-      ).run(now - 60, now + 3600)
-
-      // Sibling Desktop rpc approval (liveness witness: MUST survive bootstrap)
-      db.prepare(
-        `INSERT INTO sessions (
-          id, session_key, source, user_id, channel_type, channel_id, thread_id, started_at, last_activity_at,
-          turn_count, message_count, tool_call_count, input_tokens, output_tokens,
-          cache_read_tokens, cache_write_tokens, cache_tokens_reported, state, active_task_id, approval_mode, linked_user_id
-        ) VALUES ('sess-rpc-br08', ?, 'rpc', 'desk-user-br08', 'rpc', 'agent-1', 'chat-br08', ?, ?, 1, 1, 0, 0, 0, 0, 0, 0, 'awaiting_approval', 'task-rpc-br08', 'manual', NULL)`
-      ).run(rpcKey, now - 60, now - 60)
-      db.prepare(
-        `INSERT INTO pending_approvals (
-          request_id, session_id, task_id, tool_name, tool_call_id, parameters, description,
-          context_snapshot, source_message, task_budget, registered_at, expires_at
-        ) VALUES ('req-rpc-br08', 'sess-rpc-br08', 'task-rpc-br08', 'shell_exec', 'tc-2', '{}', 'desktop', ?, ?, ?, ?, ?)`
-      ).run(
-        JSON.stringify([{ role: 'user', content: 'desktop task' }]),
-        JSON.stringify({
-          content: 'desktop task',
-          channelType: 'rpc',
-          channelId: 'agent-1',
-          threadId: 'chat-br08',
-          sender: 'desk-user-br08',
-          timestamp: new Date().toISOString(),
-          messageId: 'm-rpc-br08',
-          hostRef: 'ns/host',
-        }),
-        JSON.stringify({
-          elapsedActiveMs: 0,
-          iterationsUsed: 1,
-          durationMs: 86_400_000,
-          maxIterations: 1000,
-        }),
-        now - 60,
-        now + 3600
-      )
-
-      await pod.agent.bootstrap()
-
-      // Legacy Teams row reaped; Desktop rpc approval preserved!
-      expect(pod.agent.getPendingApprovals().map(p => p.requestId)).toEqual(['req-rpc-br08'])
-      const teamsRow = db
-        .prepare('SELECT state, end_reason FROM sessions WHERE id = ?')
-        .get('sess-teams-br08') as { state: string; end_reason: string }
-      expect(teamsRow).toEqual({ state: 'ended', end_reason: 'legacy_approval_reaped' })
-    } finally {
-      await pod.coldCrash()
-    }
   })
 
-  it('T-R2A-01, T-R2A-02 & T-R2A-03: reconcile pre-aborts processing tasks before Step 3 await, completeWithStaticResponse guards identity abort, and SQLite refuses ended-session resurrection', async () => {
+  it('T-R2A-01, T-R2A-02 & T-R2A-03: reconcile aborts processing tasks before its first await, completeWithStaticResponse guards identity abort, and SQLite refuses ended-session resurrection', async () => {
     const pod = buildPod({
       dbPath,
       tmpDir,
@@ -2522,7 +1877,7 @@ describe('Channel attachment approval resume, revocation, CAS races, scoping & l
         }
       ).conversationManager
 
-      // --- T-R2A-01: Step 3 -> Step 4 TOCTOU race across two chats of the same user ---
+      // --- T-R2A-01: a chat that suspends while the reconcile awaits, across two chats of the same user ---
       // Chat 1 enters waiting_approval (liveness witness: approval registered).
       const chat1Res = await pod.send({
         content: 'Run approval tool on chat 1',
@@ -2567,21 +1922,22 @@ describe('Channel attachment approval resume, revocation, CAS races, scoping & l
       })
       await chat2InSuspendPromise
 
-      // Gate Step 3's endObsoleteApprovalSession on Chat 1 so Chat 2 finishes suspendForApproval
-      // WHILE Step 3 is mid-await.
+      // Gate the reconcile's first endObsoleteApprovalSession (Chat 1, a waiting
+      // approval, so no bounded wait comes before it) so Chat 2 finishes
+      // suspendForApproval WHILE the reconcile is mid-await.
       const store = cm.getStore()
       const origEndObsolete = store.endObsoleteApprovalSession!.bind(store)
-      let step3Entered!: () => void
-      const step3EnteredPromise = new Promise<void>(r => {
-        step3Entered = r
+      let endOpEntered!: () => void
+      const endOpEnteredPromise = new Promise<void>(r => {
+        endOpEntered = r
       })
-      let releaseStep3!: () => void
-      const step3Gate = new Promise<void>(r => {
-        releaseStep3 = r
+      let releaseEndOp!: () => void
+      const endOpGate = new Promise<void>(r => {
+        releaseEndOp = r
       })
       vi.spyOn(store, 'endObsoleteApprovalSession').mockImplementationOnce(async (...a) => {
-        step3Entered()
-        await step3Gate
+        endOpEntered()
+        await endOpGate
         return origEndObsolete(...a)
       })
 
@@ -2595,13 +1951,13 @@ describe('Channel attachment approval resume, revocation, CAS races, scoping & l
         channelScope: null,
         liveLinkedUserId: 'linked-user-b',
       })
-      await step3EnteredPromise
+      await endOpEnteredPromise
 
-      // Release Chat 2's suspendForApproval BEFORE Step 3 finishes!
-      // Step 2b already marked Chat 2 aborted synchronously, so Chat 2 MUST NOT register an approval.
+      // Release Chat 2's suspendForApproval BEFORE the end op finishes!
+      // The reconcile already aborted Chat 2 synchronously, so Chat 2 MUST NOT register an approval.
       releaseChat2Suspend()
       await new Promise(r => setTimeout(r, 25))
-      releaseStep3()
+      releaseEndOp()
 
       await reconcilePromise
       await chat2Promise.catch(() => undefined)
