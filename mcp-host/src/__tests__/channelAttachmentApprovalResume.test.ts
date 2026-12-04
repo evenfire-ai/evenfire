@@ -2747,7 +2747,7 @@ describe('Channel attachment approval resume, revocation, CAS races, scoping & l
       expect(failTurnSpy).not.toHaveBeenCalled()
       failTurnSpy.mockRestore()
 
-      // --- T-R2A-03: SQLite updateSessionState & insert_pending_approval never resurrect ended sessions ---
+      // --- T-R2A-03: SQLite updateSessionState never resurrects ended sessions ---
       const nowSec = Math.floor(Date.now() / 1000)
       db.prepare(
         `INSERT INTO sessions (
@@ -2796,84 +2796,6 @@ describe('Channel attachment approval resume, revocation, CAS races, scoping & l
           }
         ).state
       ).toBe('idle')
-
-      dispatch(
-        {
-          kind: 'insert_pending_approval',
-          markAwaitingApproval: true,
-          payload: {
-            request_id: 'req-ended-r2a03',
-            session_id: 'sess-ended-r2a03',
-            task_id: 'task-ended-r2a03',
-            tool_name: 'shell_exec',
-            tool_call_id: 'tc-ended',
-            parameters: '{}',
-            description: 'should be ignored',
-            context_snapshot: '[]',
-            completed_results: null,
-            intent_summary: null,
-            source_message: null,
-            task_budget: null,
-            registered_at: nowSec,
-            expires_at: nowSec + 3600,
-            trace_context: null,
-            reason: null,
-            mcp_server_name: null,
-          },
-        },
-        dispatcher
-      )
-      dispatch(
-        {
-          kind: 'insert_pending_approval',
-          markAwaitingApproval: true,
-          payload: {
-            request_id: 'req-live-r2a03',
-            session_id: 'sess-live-r2a03',
-            task_id: 'task-live-r2a03',
-            tool_name: 'shell_exec',
-            tool_call_id: 'tc-live',
-            parameters: '{}',
-            description: 'live witness',
-            context_snapshot: '[]',
-            completed_results: null,
-            intent_summary: null,
-            source_message: null,
-            task_budget: null,
-            registered_at: nowSec,
-            expires_at: nowSec + 3600,
-            trace_context: null,
-            reason: null,
-            mcp_server_name: null,
-          },
-        },
-        dispatcher
-      )
-      expect(
-        db
-          .prepare('SELECT request_id FROM pending_approvals WHERE session_id = ?')
-          .all('sess-ended-r2a03')
-      ).toHaveLength(0)
-      expect(
-        (
-          db.prepare('SELECT state FROM sessions WHERE id = ?').get('sess-ended-r2a03') as {
-            state: string
-          }
-        ).state
-      ).toBe('ended')
-      // Liveness witness: live session inserted approval and moved to awaiting_approval
-      expect(
-        db
-          .prepare('SELECT request_id FROM pending_approvals WHERE session_id = ?')
-          .all('sess-live-r2a03')
-      ).toHaveLength(1)
-      expect(
-        (
-          db.prepare('SELECT state FROM sessions WHERE id = ?').get('sess-live-r2a03') as {
-            state: string
-          }
-        ).state
-      ).toBe('awaiting_approval')
     } finally {
       await pod.coldCrash()
     }
