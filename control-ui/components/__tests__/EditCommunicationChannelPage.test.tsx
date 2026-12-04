@@ -1675,7 +1675,7 @@ describe('EditCommunicationChannelPage consecutive conversation deletes (R4-L8)'
     expect(secondInSession).toEqual(secondAfterReload)
   })
 
-  it('says the delete was saved when the read-back fails, and refuses another delete until Save refreshes', async () => {
+  it('says the delete was saved when the read-back fails', async () => {
     mockStoredChannel()
     await renderLoadedPage()
     selectProvider('Slack')
@@ -1692,16 +1692,6 @@ describe('EditCommunicationChannelPage consecutive conversation deletes (R4-L8)'
     // Witness: the delete was written and then read back once.
     expect(putSpecs()).toHaveLength(1)
     expect(vi.mocked(api.apiGet).mock.calls.length).toBe(loadReads + 1)
-
-    const user = userEvent.setup()
-    await user.click(screen.getByRole('button', { name: 'Actions for Beta' }))
-    await user.click(screen.getByRole('menuitem', { name: 'Delete' }))
-
-    expect(
-      await screen.findByText('Retry Save to refresh the channel before deleting a conversation.')
-    ).toBeVisible()
-    expect(screen.queryByRole('button', { name: 'Delete conversation' })).toBeNull()
-    expect(putSpecs()).toHaveLength(1)
   })
 })
 

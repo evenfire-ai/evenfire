@@ -498,12 +498,6 @@ export default function EditCommunicationChannelPage() {
 
   async function deleteConversation(conversation: CommunicationChannelConversation) {
     if (!draft || saving) return
-    // A pending refresh means the saved draft may not match the stored channel,
-    // and a delete builds its full-spec PUT from that draft.
-    if (saveRefreshPending) {
-      setSaveError('Retry Save to refresh the channel before deleting a conversation.')
-      return
-    }
     const shouldDelete = await confirm({
       title: 'Delete Conversation',
       message: 'Delete this confirmed conversation from the communication channel?',
