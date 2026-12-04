@@ -184,4 +184,57 @@ describe('deliverSlackAnswer', () => {
     expect(events).toEqual(['edit', ...posts.map(() => 'post'), 'edit'])
     expect(apiErrors).toEqual(['chat.update'])
   })
+
+  it('posts a mention in a later chunk escaped', async () => {
+    const edits: string[] = []
+    const posts: string[] = []
+    const text = `${'review '.repeat(700)}<!here> end`
+    const result = await deliverSlackAnswer(
+      {
+        taskId: 'task-escape',
+        edit: async value => {
+          edits.push(value)
+        },
+        post: async value => {
+          posts.push(value)
+        },
+        uploadSnippet: vi.fn(),
+        onApiError: () => undefined,
+      },
+      text
+    )
+
+    expect(result).toBe('delivered')
+    // Liveness: the mention is in a follow-up post, not in the edited first chunk.
+    expect(posts.length).toBeGreaterThan(0)
+    expect(edits[0]).not.toContain('here')
+    expect(posts.some(value => value.includes('&lt;!here&gt;'))).toBe(true)
+    expect(posts.some(value => value.includes('<!here>'))).toBe(false)
+  })
+
+  it('uploads the raw fence and posts escaped text', async () => {
+    const fence = '```\nif (a < b && c > d) {\n' + 'x'.repeat(5_000) + '\n}\n```'
+    const edits: string[] = []
+    const uploadSnippet = vi.fn(async (_filename: string, _text: string) => undefined)
+    const result = await deliverSlackAnswer(
+      {
+        taskId: 'task-raw-fence',
+        edit: async value => {
+          edits.push(value)
+        },
+        post: async () => undefined,
+        uploadSnippet,
+        onApiError: () => undefined,
+      },
+      `x < y\n\n${fence}`
+    )
+
+    expect(result).toBe('delivered')
+    // Liveness: the snippet was uploaded once, and the fence holds characters Slack escapes.
+    expect(uploadSnippet).toHaveBeenCalledTimes(1)
+    expect(fence).toMatch(/[&<>]/)
+    const uploaded = uploadSnippet.mock.calls[0]?.[1] ?? ''
+    expect(Buffer.from(uploaded, 'utf8').equals(Buffer.from(fence, 'utf8'))).toBe(true)
+    expect(edits[0]).toContain('x &lt; y')
+  })
 })

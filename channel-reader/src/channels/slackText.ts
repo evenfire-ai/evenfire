@@ -8,6 +8,11 @@
  * the plain `text` field and are packed under the update limit so Slack never
  * has to split them. A fenced block that cannot fit is left whole and uploaded
  * as a snippet.
+ *
+ * Slack reads `&`, `<` and `>` in message text as control characters
+ * (`<!channel>`, `<@U…>`, `<url|label>`), so message text is sent with those
+ * three escaped, and the limit applies to the escaped length. A snippet is
+ * uploaded as a file and keeps the raw text.
  */
 export const SLACK_CHAT_UPDATE_TEXT_LIMIT = 4_000
 export const SLACK_CHAT_POST_TEXT_LIMIT = 40_000
@@ -17,12 +22,13 @@ const SLACK_FOLLOWUP_MESSAGE_CAP = 8
 const ANSWER_CONTINUES =
   'The answer is too long for one Slack edit. The rest is in the following message.'
 
+/** A `message` text is escaped for Slack; a `snippet` text is the raw answer text. */
 export type SlackFollowUp =
   | { kind: 'message'; text: string }
   | { kind: 'snippet'; filename: string; text: string }
 
 export interface SlackReplyPlan {
-  /** Always short enough for `chat.update`. */
+  /** Escaped for Slack, and always short enough for `chat.update`. */
   acknowledgement: string
   /** True when `acknowledgement` is a stand-in and the real text starts in `followUps`. */
   acknowledgementIsPlaceholder: boolean
@@ -35,66 +41,98 @@ export function channelRunErrorText(reason: string): string {
 }
 
 /**
- * Split `text` on paragraph, line, or word boundaries.
+ * Split raw `text` on paragraph, line, or word boundaries.
+ * Every piece is measured by its sent length (`sentLength`), so a cut never
+ * falls inside an escaped entity and no piece grows past `limit` once escaped.
  * A fenced code block is never cut. When the fence itself is longer than
- * `limit`, it is returned as its own piece.
+ * `limit` as sent, it is returned as its own piece.
  * Joining the pieces with '' restores `text`.
  */
 export function splitSlackText(text: string, limit: number): string[] {
   if (!Number.isInteger(limit) || limit < 1) {
     throw new Error('Slack text limit must be a positive integer')
   }
-  if (text.length <= limit) return [text]
+  if (sentLength(text) <= limit) return [text]
 
   const chunks: string[] = []
   let current = ''
+  let currentSent = 0
+  const append = (piece: string) => {
+    current += piece
+    currentSent += sentLength(piece)
+  }
   const emit = () => {
     if (current.length === 0) return
     chunks.push(current)
     current = ''
+    currentSent = 0
   }
 
   for (const token of tokenize(text)) {
     if (token.code) {
-      if (token.text.length > limit) {
+      const tokenSent = sentLength(token.text)
+      if (tokenSent > limit) {
         emit()
         chunks.push(token.text)
         continue
       }
-      if (current.length > 0 && current.length + token.text.length > limit) emit()
-      current += token.text
+      if (current.length > 0 && currentSent + tokenSent > limit) emit()
+      append(token.text)
       continue
     }
 
     let rest = token.text
     while (rest.length > 0) {
-      const room = limit - current.length
+      const room = limit - currentSent
       if (room <= 0) {
         emit()
         continue
       }
-      if (rest.length <= room) {
-        current += rest
+      if (sentLength(rest) <= room) {
+        append(rest)
         break
       }
-      const splitAt = findBoundary(rest, room)
+      const splitAt = findBoundary(rest, sentPrefixEnd(rest, room))
       if (splitAt <= 0) {
         if (current.length > 0) {
           emit()
           continue
         }
-        const cut = Math.max(1, codePointCut(rest, limit))
+        const cut = Math.max(1, codePointCut(rest, sentPrefixEnd(rest, limit)))
         chunks.push(rest.slice(0, cut))
         rest = rest.slice(cut)
         continue
       }
-      current += rest.slice(0, splitAt)
+      append(rest.slice(0, splitAt))
       rest = rest.slice(splitAt)
       emit()
     }
   }
   emit()
   return absorbBlankPieces(chunks)
+}
+
+/**
+ * Escape the three characters Slack reads as control characters in message
+ * text. `&` goes first so the entities written for `<` and `>` stay intact.
+ */
+function escapeSlackText(text: string): string {
+  return text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+}
+
+/** The length of raw `text` once it is escaped for a Slack message. */
+function sentLength(text: string): number {
+  return escapeSlackText(text).length
+}
+
+/** The length of the longest prefix of raw `text` whose sent length is at most `budget`. */
+function sentPrefixEnd(text: string, budget: number): number {
+  let used = 0
+  for (let index = 0; index < text.length; index += 1) {
+    used += sentLength(text[index]!)
+    if (used > budget) return index
+  }
+  return text.length
 }
 
 /**
@@ -122,6 +160,12 @@ function absorbBlankPieces(chunks: string[]): string[] {
   return out
 }
 
+/**
+ * Plan the delivery of raw answer `text`. The split, the message-or-snippet
+ * decision and the follow-up cap all work on the raw pieces; the
+ * acknowledgement and the message texts are escaped last, and snippet texts
+ * stay raw.
+ */
 export function planSlackReply(text: string): SlackReplyPlan {
   const pieces = splitSlackText(text, SLACK_CHAT_UPDATE_TEXT_LIMIT).filter(
     piece => piece.length > 0
@@ -131,23 +175,31 @@ export function planSlackReply(text: string): SlackReplyPlan {
   }
 
   const asFollowUp = (piece: string, index: number): SlackFollowUp =>
-    piece.length <= SLACK_CHAT_UPDATE_TEXT_LIMIT
+    sentLength(piece) <= SLACK_CHAT_UPDATE_TEXT_LIMIT
       ? { kind: 'message', text: piece }
       : { kind: 'snippet', filename: `reply-part-${index + 1}.txt`, text: piece }
 
   const first = pieces[0]!
-  if (first.length <= SLACK_CHAT_UPDATE_TEXT_LIMIT) {
+  if (sentLength(first) <= SLACK_CHAT_UPDATE_TEXT_LIMIT) {
     return {
-      acknowledgement: first,
+      acknowledgement: escapeSlackText(first),
       acknowledgementIsPlaceholder: false,
-      followUps: capFollowUps(pieces.slice(1).map((piece, index) => asFollowUp(piece, index + 1))),
+      followUps: escapeMessages(
+        capFollowUps(pieces.slice(1).map((piece, index) => asFollowUp(piece, index + 1)))
+      ),
     }
   }
   return {
     acknowledgement: ANSWER_CONTINUES,
     acknowledgementIsPlaceholder: true,
-    followUps: capFollowUps(pieces.map((piece, index) => asFollowUp(piece, index))),
+    followUps: escapeMessages(capFollowUps(pieces.map((piece, index) => asFollowUp(piece, index)))),
   }
+}
+
+function escapeMessages(followUps: SlackFollowUp[]): SlackFollowUp[] {
+  return followUps.map(part =>
+    part.kind === 'message' ? { kind: 'message', text: escapeSlackText(part.text) } : part
+  )
 }
 
 function capFollowUps(followUps: SlackFollowUp[]): SlackFollowUp[] {

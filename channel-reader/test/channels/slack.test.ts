@@ -1117,6 +1117,24 @@ describe('SlackAdapter — sendMessage()', () => {
     )
     expect(client.chat.postMessage).not.toHaveBeenCalled()
   })
+
+  it("uploads a snippet's bytes unescaped", async () => {
+    const adapter = new SlackAdapter()
+    await adapter.connect({ slackBotToken: TEST_TOKEN })
+    const client = slackState.instances[0]!
+    const rawFence = '```\nif (a < b && c > d) {\n' + 'x'.repeat(5_000) + '\n}\n```'
+    // Liveness: the fence holds characters Slack escapes in message text.
+    expect(rawFence).toMatch(/[&<>]/)
+
+    await adapter.uploadTextSnippet('C12345', rawFence, 'reply-part-2.txt', '170.0001', 'task-raw')
+
+    expect(client.files.uploadV2).toHaveBeenCalledTimes(1)
+    const upload = client.files.uploadV2.mock.calls[0]?.[0] as {
+      file_uploads: Array<{ file: Buffer }>
+    }
+    expect(upload.file_uploads).toHaveLength(1)
+    expect(upload.file_uploads[0]?.file.equals(Buffer.from(rawFence, 'utf8'))).toBe(true)
+  })
 })
 
 // ── channelType ───────────────────────────────────────────────────────────────
