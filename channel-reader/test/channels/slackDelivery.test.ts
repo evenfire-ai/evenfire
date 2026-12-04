@@ -48,7 +48,7 @@ describe('deliverSlackAnswer', () => {
     expect(errors).toContain('chat.postMessage')
   })
 
-  it('returns unposted when no call succeeds', async () => {
+  it('returns unposted when no call succeeds and the last failure is not permanent', async () => {
     // The disconnected SlackAdapter's own error (channels/slack.ts editMessage,
     // and sendMessage with a runId): every call is refused before the Slack API.
     const notConnected = () => new Error('slack_not_connected')
@@ -82,6 +82,124 @@ describe('deliverSlackAnswer', () => {
     expect(post.mock.calls.map(call => call[0])).toEqual([answer, errorText])
     expect(uploadSnippet).not.toHaveBeenCalled()
     expect(result).toBe('unposted')
+  })
+
+  describe('when no call succeeds, the last failure decides', () => {
+    const answer = 'A short answer that no Slack call can write.'
+    const allOps = ['chat.update', 'chat.postMessage', 'chat.update', 'chat.postMessage']
+
+    /** Every edit rejects with `editError`, every post with `postError`. */
+    async function deliverRejected(editError: () => Error, postError: () => Error) {
+      const edit = vi.fn(async (_text: string) => {
+        throw editError()
+      })
+      const post = vi.fn(async (_text: string) => {
+        throw postError()
+      })
+      const uploadSnippet = vi.fn(async (_filename: string, _text: string) => {
+        throw postError()
+      })
+      const onApiError = vi.fn((_err: unknown, _op: string) => undefined)
+      const result = await deliverSlackAnswer(
+        { taskId: 'task-last-failure', edit, post, uploadSnippet, onApiError },
+        answer
+      )
+      return { result, edit, post, uploadSnippet, onApiError }
+    }
+
+    it.each([
+      'not_in_channel',
+      'channel_not_found',
+      'is_archived',
+      'invalid_auth',
+      'account_inactive',
+      'token_revoked',
+      'missing_scope',
+    ])('returns error when every call fails with the permanent code %s', async code => {
+      const { result, edit, post, uploadSnippet, onApiError } = await deliverRejected(
+        () => slackPlatformError(code),
+        () => slackPlatformError(code)
+      )
+
+      const errorText = channelRunErrorText(`Slack ${code}`)
+      // Witness: the four calls were made and each failure was reported.
+      expect(onApiError.mock.calls.map(call => call[1])).toEqual(allOps)
+      expect(edit.mock.calls.map(call => call[0])).toEqual([answer, errorText])
+      expect(post.mock.calls.map(call => call[0])).toEqual([answer, errorText])
+      expect(uploadSnippet).not.toHaveBeenCalled()
+      expect(result).toBe('error')
+    })
+
+    it('returns unposted when every call fails with internal_error', async () => {
+      const { result, edit, post, uploadSnippet, onApiError } = await deliverRejected(
+        () => slackPlatformError('internal_error'),
+        () => slackPlatformError('internal_error')
+      )
+
+      const errorText = channelRunErrorText('Slack internal_error')
+      // Witness: the four calls were made and each failure was reported.
+      expect(onApiError.mock.calls.map(call => call[1])).toEqual(allOps)
+      expect(edit.mock.calls.map(call => call[0])).toEqual([answer, errorText])
+      expect(post.mock.calls.map(call => call[0])).toEqual([answer, errorText])
+      expect(uploadSnippet).not.toHaveBeenCalled()
+      expect(result).toBe('unposted')
+    })
+
+    it('returns unposted when only the snippet upload fails with a permanent code', async () => {
+      const fence = '```\n' + 'x'.repeat(4_992) + '\n```'
+      expect(fence.length).toBe(5_000)
+      const edit = vi.fn(async (_text: string) => {
+        throw slackPlatformError('internal_error')
+      })
+      const post = vi.fn(async (_text: string) => {
+        throw slackPlatformError('internal_error')
+      })
+      const uploadSnippet = vi.fn(async (_filename: string, _text: string) => {
+        throw slackPlatformError('missing_scope')
+      })
+      const onApiError = vi.fn((_err: unknown, _op: string) => undefined)
+
+      const result = await deliverSlackAnswer(
+        { taskId: 'task-upload-scope', edit, post, uploadSnippet, onApiError },
+        `${fence}\n\nAfter the code.`
+      )
+
+      const errorText = channelRunErrorText('Slack internal_error')
+      // Witness: the placeholder edit, the upload, then the error text's edit and post.
+      expect(onApiError.mock.calls.map(call => call[1])).toEqual([
+        'chat.update',
+        'files.upload',
+        'chat.update',
+        'chat.postMessage',
+      ])
+      expect(edit).toHaveBeenCalledTimes(2)
+      const placeholder = edit.mock.calls[0]?.[0] ?? ''
+      expect(placeholder.length).toBeGreaterThan(0)
+      expect(placeholder.length).toBeLessThanOrEqual(4000)
+      expect(placeholder).not.toContain('x'.repeat(20))
+      expect(edit.mock.calls[1]?.[0]).toBe(errorText)
+      expect(post.mock.calls.map(call => call[0])).toEqual([errorText])
+      expect(uploadSnippet).toHaveBeenCalledTimes(1)
+      expect(uploadSnippet.mock.calls[0]?.[0]).toBe('reply-part-1.txt')
+      expect(result).toBe('unposted')
+    })
+
+    it('returns error when the edits fail with message_not_found and the posts with is_archived', async () => {
+      // message_not_found is a chat.update code outside the permanent set, and
+      // it is the first failure: the last failure, not the first, decides.
+      const { result, edit, post, uploadSnippet, onApiError } = await deliverRejected(
+        () => slackPlatformError('message_not_found'),
+        () => slackPlatformError('is_archived')
+      )
+
+      const errorText = channelRunErrorText('Slack message_not_found')
+      // Witness: the four calls were made and each failure was reported.
+      expect(onApiError.mock.calls.map(call => call[1])).toEqual(allOps)
+      expect(edit.mock.calls.map(call => call[0])).toEqual([answer, errorText])
+      expect(post.mock.calls.map(call => call[0])).toEqual([answer, errorText])
+      expect(uploadSnippet).not.toHaveBeenCalled()
+      expect(result).toBe('error')
+    })
   })
 
   it('returns error when a follow-up was posted and every later call fails', async () => {

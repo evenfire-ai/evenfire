@@ -20,7 +20,9 @@
  * - A terminal text that reached no confirmed channel write does not end the
  *   run: a Host error text, a Slack answer of which no call succeeded and a
  *   `failed` event text are retried by the next poll while the Host returns the
- *   result. An event text whose edit fails is posted as a new message.
+ *   result. An event text whose edit fails is posted as a new message. The
+ *   exception is a Slack answer whose last call failed with a permanent Slack
+ *   error code: it is attempted once and ends the run with nothing written.
  * - Result reads around a live run and the poll deadline.
  *
  * Mocks only at the boundary: the Host client, the progress stream factory and
@@ -903,7 +905,7 @@ describe('run lifecycle logs', () => {
     expect(jsonLines(warns, 'result_poll_deadline_reached')).toHaveLength(1)
   })
 
-  it('a Slack answer of which nothing was posted is retried on the next poll', async () => {
+  it('a Slack answer of which nothing was posted, on a failure that can clear, is retried on the next poll', async () => {
     const run = await startRun(ChannelReader)
     run.host.answer = () => completedAnswer(ANSWER)
     // Every Slack call of the first delivery rejects: the answer's edit, its
@@ -928,6 +930,37 @@ describe('run lifecycle logs', () => {
     expect(run.fake.lastApplied()?.content).toBe(ANSWER)
     // The only post of the answer is the one that rejected in the first tick.
     expect(sendCalls(run, ANSWER)).toBe(1)
+  })
+
+  it('a Slack answer refused with a permanent code is attempted once and ends the run', async () => {
+    const run = await startRun(ChannelReader)
+    run.host.answer = () => completedAnswer(ANSWER)
+    const code = 'channel_not_found' // documented for chat.update and chat.postMessage
+    run.fake.failNextEdit(slackPlatformError(code))
+    failNextSend(run, slackPlatformError(code))
+    run.fake.failNextEdit(slackPlatformError(code))
+    failNextSend(run, slackPlatformError(code))
+    const editsAtStart = run.fake.edits.length
+
+    await vi.advanceTimersByTimeAsync(POLL)
+
+    const errorText = channelRunErrorText(`Slack ${code}`)
+    // Witness: one read, four failed calls, one delivery attempt.
+    expect(run.host.reads).toBe(1)
+    expect(jsonLines(errors, 'slack_api_error')).toHaveLength(4)
+    expect(run.fake.editTexts().slice(editsAtStart)).toEqual([ANSWER, errorText])
+    expect(sendCalls(run, ANSWER)).toBe(1)
+    expect(sendCalls(run, errorText)).toBe(1)
+    expect(jsonLines(errors, 'slack_answer_incomplete')).toHaveLength(1)
+    expect(jsonLines(errors, 'result_poll_failed')).toHaveLength(0)
+    expect(run.stream.close).toHaveBeenCalled()
+
+    await vi.advanceTimersByTimeAsync(DEADLINE)
+
+    expect(run.host.reads).toBe(1)
+    expect(run.fake.edits).toHaveLength(editsAtStart + 2)
+    expect(sendCalls(run, ANSWER)).toBe(1)
+    expect(jsonLines(warns, 'result_poll_deadline_reached')).toHaveLength(0)
   })
 
   describe('result reads around a live run and the poll deadline', () => {

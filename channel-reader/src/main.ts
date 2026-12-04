@@ -2240,8 +2240,8 @@ export class ChannelReader {
             return false
           }
           // Commit before any channel edit so no status write can replace the
-          // terminal text. A terminal text that reached no channel write throws:
-          // the catch clears the latch and the next poll retries.
+          // terminal text. A text that reached no channel write throws and the next poll
+          // retries; a Slack answer refused with a permanent error code ends the run.
           terminalDeliveryStarted = true
           acceptProgressUpdates = false
 

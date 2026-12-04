@@ -12,10 +12,13 @@ export type SlackAnswerResult = 'delivered' | 'error' | 'unposted'
 
 /**
  * Edit the acknowledgement with the first chunk and send the rest as
- * follow-up messages or snippet files. A Slack API failure ends in an error
- * edit, or a posted error when the acknowledgement can no longer be edited,
- * and the result is `'error'`. When no Slack call succeeded the result is
- * `'unposted'` and the caller retries. An `'unposted'` delivery edits nothing
+ * follow-up messages or snippet files. When a Slack API failure leaves the
+ * answer incomplete, the delivery attempts an error edit, or an error post
+ * when the acknowledgement was already edited or that edit fails, and the
+ * result is `'error'`. When no Slack call succeeded the result is
+ * `'unposted'` and the caller retries, unless the last call (the post of the
+ * error text) failed with a permanent Slack error code: then the result is
+ * `'error'` with nothing written. An `'unposted'` delivery edits nothing
  * itself: the result loop leaves the status message as it is, and the
  * terminal-event and stream-error callers write their own status text over it.
  */
@@ -96,10 +99,29 @@ export async function deliverSlackAnswer(
       await delivery.post(errorText)
     } catch (postErr) {
       delivery.onApiError(postErr, 'chat.postMessage')
-      if (followUpsWritten === 0) return 'unposted'
+      if (followUpsWritten === 0 && !isPermanentSlackError(postErr)) return 'unposted'
     }
   }
   return 'error'
+}
+
+/**
+ * Slack error codes that a later attempt cannot clear: the channel is gone,
+ * archived or closed to the app, or the token is no longer valid or lacks the
+ * scope. `chat.postMessage` documents all seven.
+ */
+const SLACK_PERMANENT_ERROR_CODES: ReadonlySet<string> = new Set([
+  'not_in_channel',
+  'channel_not_found',
+  'is_archived',
+  'invalid_auth',
+  'account_inactive',
+  'token_revoked',
+  'missing_scope',
+])
+
+function isPermanentSlackError(err: unknown): boolean {
+  return SLACK_PERMANENT_ERROR_CODES.has(slackErrorCode(err))
 }
 
 export function slackFailureReason(err: unknown): string {

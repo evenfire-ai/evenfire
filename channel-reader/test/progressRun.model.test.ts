@@ -37,6 +37,7 @@
  * ticks (`FailSwitch`), or be disconnected for the rest of the run, as the real
  * adapters are after `disconnect()`. The sweep runs after every time advance,
  * standing in for the reader's poll cycle; a standalone sweep command stays.
+ * No generated failure carries a permanent Slack error code.
  *
  * The upload switch fails the answer's attachment send, the only upload-kind
  * call this harness reaches: the fake adapter is not a `SlackAdapter`, so a
@@ -630,7 +631,9 @@ function onLog(r: Real, line: unknown): void {
       return
     }
     case 'slack_answer_incomplete':
-      // The Slack delivery ended the run with its error text (L1, R74, R74b).
+      // The Slack delivery ended the run after a piece or its error text was
+      // written (L1, R74, R74b). The fake channel raises no permanent Slack
+      // error code, so a run that ends with nothing written is not generated here.
       r.ended = true
       if (!r.answerShown && r.slackErrorConfirmed) cause(r, 'R74b')
       onReaderDelivered(r)
@@ -1004,6 +1007,7 @@ function checkAtRest(r: Real): void {
   // S-a: after the answer (or the run's end) the run's entry is absent.
   if (m.delivered) expect(runEntry(r)).toBeUndefined()
   // S-g: the reader marks the run delivered only after a confirmed terminal write.
+  // The exception, a Slack answer refused with a permanent error code, is pinned in slackDelivery.test.ts.
   if (r.readerDelivered) {
     expect(m.confirmedWrites, 'S-g: delivered with no confirmed terminal write').toBeGreaterThan(0)
   }
