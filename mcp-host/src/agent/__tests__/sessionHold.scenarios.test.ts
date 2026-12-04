@@ -18,6 +18,7 @@ import {
   CANCEL_LITERAL,
   MCP_TOOL,
   type Pod,
+  approvalMapOf,
   conversationOf,
   executorOf,
   expectCompleted,
@@ -371,6 +372,10 @@ describe('S12: Stop during the connect suspension write of a resume', () => {
   // executor was not waiting yet when abort() ran, so only the resume's finally
   // can end the hold: it does, because the run was aborted. (A Stop during the
   // tool call itself aborts the call, and no connect card is written.)
+  // The write's caller then registers the card anyway: it is sent to the
+  // channel and stays in the approval map until someone answers it, and the
+  // answer is "no longer awaiting approval". The same happens to a first
+  // suspension (S11).
   it('the stopped resume ends the hold after it waits again', async () => {
     const p = pod()
     const callTool = vi.fn(async () => ({
@@ -384,6 +389,10 @@ describe('S12: Stop during the connect suspension write of a resume', () => {
     const sessionKey = keyOf(card.task.sourceMessage!)
     const queued = send(p, telegram('alice', 'second alice'))
     await expectQueuedNotStarted(p, queued)
+    const announced: string[] = []
+    p.agent.on('tool:approval_needed', (e: { data: { taskId: string } }) =>
+      announced.push(e.data.taskId)
+    )
 
     const write = held()
     let suspendCalls = 0
@@ -408,6 +417,15 @@ describe('S12: Stop during the connect suspension write of a resume', () => {
     expect(p.agent.getPendingApprovals()).toEqual([])
     expect(conversationOf(p, sessionKey).pending_approval).toBeUndefined()
     expect(callTool).toHaveBeenCalledTimes(1)
+
+    expect(announced).toEqual([card.task.id])
+    const left = [...approvalMapOf(p).entries()].filter(([, e]) => e.taskId === card.task.id)
+    expect(left).toHaveLength(1)
+    const msg = card.task.sourceMessage!
+    expect(
+      await p.agent.handleApproval(msg.sender, left[0][0], false, msg.channelType, msg.channelId)
+    ).toMatchObject({ success: false, error: 'Task is no longer awaiting approval' })
+    expect(approvalMapOf(p).has(left[0][0])).toBe(false)
   })
 })
 
