@@ -40,7 +40,6 @@ const BOTS = {
   },
 } as const
 type BotName = keyof typeof BOTS
-const BOT_NAMES = ['A', 'B'] as const satisfies readonly BotName[]
 const TAGS_FOR_A = ['telegram-a', 'telegram-a2'] as const
 type TagForA = (typeof TAGS_FOR_A)[number]
 const TAG_FOR_B = 'telegram-b'
