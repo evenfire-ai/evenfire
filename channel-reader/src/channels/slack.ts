@@ -69,6 +69,17 @@ function isSlackMissingScopeError(err: unknown): boolean {
   return false
 }
 
+// Only the Slack error code and the SDK error code: never the raw error. A request
+// error carries the HTTP client's original error (`original`), whose request config
+// holds the `Authorization: Bearer` header and the request parameters (the file id).
+function describeSlackLookupError(err: unknown): string {
+  if (!err || typeof err !== 'object') return 'slack error: none, code: none'
+  const record = err as { code?: unknown; data?: { error?: unknown } | null }
+  const slackError = typeof record.data?.error === 'string' ? record.data.error : 'none'
+  const code = typeof record.code === 'string' ? record.code : 'none'
+  return `slack error: ${slackError}, code: ${code}`
+}
+
 function looksLikeSlackLoginHtml(bytes: Buffer): boolean {
   const head = bytes.subarray(0, 4096).toString('utf8').toLowerCase()
   return (
@@ -961,6 +972,7 @@ export class SlackAdapter implements ChannelAdapter {
             retryable: false,
           }
         }
+        console.warn(`[Slack] files.info lookup failed (${describeSlackLookupError(err)})`)
         return {
           ok: false,
           code: 'provider_file_unavailable',
