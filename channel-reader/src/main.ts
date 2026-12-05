@@ -62,6 +62,7 @@ import {
   parseWorkflowApprovalDecisionCallback,
   parseWorkflowApprovalDecisionCommand,
 } from './workflowApprovalDecision'
+import { hasSlackChannelConfig } from './workflowApprovalProviderChannels'
 
 // Only import k8s client in production mode
 let CommunicationChannelWatcher: typeof import('./k8sClient').CommunicationChannelWatcher
@@ -699,12 +700,6 @@ function providerTargetFromChannel(
   const communicationChannelNamespace = channelCRD.namespace?.trim()
   if (!hostRef || !communicationChannelName || !communicationChannelNamespace) return null
   return { hostRef, communicationChannelNamespace, communicationChannelName }
-}
-
-function hasSlackChannelConfig(spec: CommunicationChannelSpec): boolean {
-  if (spec.slack && spec.slack.length > 0) return true
-  const settings = spec.slackSettings
-  return !!(settings?.workspaceId?.trim() || settings?.botHandle?.trim())
 }
 
 function hasTeamsChannelConfig(spec: CommunicationChannelSpec): boolean {

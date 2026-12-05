@@ -33,6 +33,7 @@ function adapter(channelType: 'telegram' | 'slack' | 'teams') {
     fetchMessages: vi.fn(),
     sendMessage,
     editMessage: vi.fn(),
+    ...(channelType === 'slack' ? { connectedTeamId: () => 'T123' } : {}),
   } satisfies ChannelAdapter
 }
 

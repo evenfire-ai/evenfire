@@ -323,6 +323,16 @@ export class SlackAdapter implements ChannelAdapter {
     this.resetConnectionState()
   }
 
+  /**
+   * The workspace (`team_id`) the bot token's `auth.test` returned at connect,
+   * or null when the adapter is not connected or `auth.test` failed. The
+   * workflow approval claim polls this workspace for the adapter's
+   * CommunicationChannel.
+   */
+  connectedTeamId(): string | null {
+    return this.teamId
+  }
+
   async fetchMessages(
     channelId: string,
     allowedSenders: Set<string>,

@@ -28,6 +28,17 @@ type WorkflowApprovalNotificationClient = Pick<
   'fetchDeliveries' | 'acknowledge' | 'fail'
 >
 
+/**
+ * The `auth.test` workspace of a Slack adapter, or null when the adapter does
+ * not report one (not connected, `auth.test` failed, or not a SlackAdapter).
+ */
+function connectedSlackTeamId(adapter: ChannelAdapter): string | null {
+  const reader = (adapter as { connectedTeamId?: unknown }).connectedTeamId
+  if (typeof reader !== 'function') return null
+  const teamId: unknown = reader.call(adapter)
+  return typeof teamId === 'string' && teamId.trim() ? teamId.trim() : null
+}
+
 export type WorkflowApprovalCoordinatorOptions = {
   rpcClient: WorkflowApprovalRpcClient
   notificationDeliveryClient: WorkflowApprovalNotificationClient | null
@@ -174,15 +185,45 @@ export class WorkflowApprovalCoordinator {
           }) ?? this.getAdapters().get(medium)
         if (!adapter) continue
 
-        let deliveries: NotificationDelivery[]
-        try {
-          deliveries = await this.notificationDeliveryClient.fetchDeliveries({
+        let claim: Parameters<WorkflowApprovalNotificationClient['fetchDeliveries']>[0]
+        if (medium === 'slack') {
+          // A Slack group claims by the channel's ref in the workspace its own
+          // bot token belongs to (auth.test team_id), never spec.slack[].workspaceId.
+          const communicationChannelRef = providerChannelGroup.communicationChannelRef
+          const teamId = connectedSlackTeamId(adapter)
+          if (!communicationChannelRef || !teamId) {
+            logCaughtError(
+              'warn',
+              'workflow_notification_group_skipped',
+              new Error('Slack adapter has no auth.test team_id'),
+              {
+                medium,
+                communicationChannel: `${providerChannelGroup.communicationChannelNamespace}/${providerChannelGroup.communicationChannelName}`,
+              }
+            )
+            continue
+          }
+          claim = {
+            medium,
+            providerChannelIds: [],
+            providerWorkspaceId: teamId,
+            communicationChannelRef,
+            hostRef: providerChannelGroup.hostRef,
+            limit: config.notificationDeliveryPollLimit,
+          }
+        } else {
+          claim = {
             medium,
             providerChannelIds: providerChannelGroup.providerChannelIds,
             providerWorkspaceId: providerChannelGroup.providerWorkspaceId,
             hostRef: providerChannelGroup.hostRef,
             limit: config.notificationDeliveryPollLimit,
-          })
+          }
+        }
+
+        let deliveries: NotificationDelivery[]
+        try {
+          deliveries = await this.notificationDeliveryClient.fetchDeliveries(claim)
         } catch (err) {
           logCaughtError('error', 'workflow_notification_fetch_failed', err, { medium })
           continue

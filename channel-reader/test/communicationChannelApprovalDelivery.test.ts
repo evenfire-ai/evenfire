@@ -1,11 +1,14 @@
-import { describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { telegramWorkflowApprovalCallbackData } from '../src/telegramCallbackData'
 import type { ChannelAdapter, CommunicationChannelCRD } from '../src/types'
 import {
   ChannelReader,
+  bindChannelAdapter,
   makeChannel,
   makeMessage,
   makeRpcClient,
+  makeSlackAdapter,
+  structuredLogLines,
 } from './communicationChannelApprovalHarness'
 
 describe('CommunicationChannel approval delivery path', () => {
@@ -260,7 +263,7 @@ describe('CommunicationChannel approval delivery path', () => {
     expect(rpcClient.sendWorkflowApprovalDecision).not.toHaveBeenCalled()
   })
 
-  it('logs when legacy Slack configs cannot claim workflow approval notifications', async () => {
+  it('does not poll, and logs, a Slack channel whose adapter has no auth.test team_id (R115)', async () => {
     const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
     const adapter: ChannelAdapter = {
       channelType: 'slack',
@@ -295,12 +298,199 @@ describe('CommunicationChannel approval delivery path', () => {
 
       await reader.pollCycle()
 
-      expect(notificationDeliveryClient.fetchDeliveries).not.toHaveBeenCalled()
-      expect(warnSpy).toHaveBeenCalledWith(
-        expect.stringContaining('workspace/tenant id is required for workflow approval delivery')
-      )
+      // Witness: the poll loop reached this channel's group and logged the skip
+      // through the service logger (logCaughtError's structured line).
+      expect(structuredLogLines(warnSpy, 'workflow_notification_group_skipped')).toEqual([
+        expect.objectContaining({
+          level: 'warn',
+          medium: 'slack',
+          communicationChannel: 'channels/legacy-slack',
+          message: 'Slack adapter has no auth.test team_id',
+        }),
+      ])
+      expect(notificationDeliveryClient.fetchDeliveries).toHaveBeenCalledTimes(0)
     } finally {
       warnSpy.mockRestore()
+    }
+  })
+})
+
+// T25, channel-reader half (R67-R69, R115, X23): one claim group per Slack
+// CommunicationChannel, scoped by the channel's ref and the workspace its own
+// adapter's auth.test returned; Teams groups keep their conversation lists.
+describe('workflow approval claim groups (T25)', () => {
+  afterEach(() => {
+    vi.restoreAllMocks()
+  })
+
+  const slackA: CommunicationChannelCRD = {
+    name: 'slack-a',
+    namespace: 'channels',
+    spec: {
+      hostRef: 'chatllm',
+      // A stale stored workspace (R115): the claim must not use it.
+      slack: [{ channelId: 'C123', workspaceId: 'T-STALE', userIds: ['U123'] }],
+    },
+  }
+  const slackB: CommunicationChannelCRD = {
+    name: 'slack-b',
+    namespace: 'channels',
+    // No spec.slack[] entries at all (R69: email-linked approvers only).
+    spec: { hostRef: 'chatllm', slackSettings: { botHandle: 'evenfire-b' } },
+  }
+  const teams: CommunicationChannelCRD = {
+    name: 'teams-a',
+    namespace: 'channels',
+    spec: {
+      hostRef: 'chatllm',
+      teams: [{ channelId: '19:room-1@thread.tacv2', tenantId: 'tenant-1' }],
+    },
+  }
+
+  function readerFor(params: {
+    channels: CommunicationChannelCRD[]
+    adapters: Array<[string, ChannelAdapter]>
+    bindings: Array<['slack' | 'teams', CommunicationChannelCRD, string]>
+  }) {
+    const notificationDeliveryClient = {
+      fetchDeliveries: vi.fn(async () => []),
+      acknowledge: vi.fn(async () => undefined),
+      fail: vi.fn(async () => undefined),
+    }
+    const reader = new ChannelReader({
+      rpcClient: makeRpcClient(),
+      notificationDeliveryClient,
+      adapters: new Map(params.adapters),
+      channels: params.channels,
+      sleep: async () => undefined,
+    })
+    for (const [medium, channel, key] of params.bindings) {
+      bindChannelAdapter(reader, medium, channel, key)
+    }
+    return { reader, notificationDeliveryClient }
+  }
+
+  it("polls each Slack CC by its ref and its adapter's team_id, with no conversation list", async () => {
+    const adapterA = makeSlackAdapter('T123')
+    const adapterB = makeSlackAdapter('T456')
+    const teamsAdapter: ChannelAdapter = {
+      channelType: 'teams',
+      connect: vi.fn(),
+      disconnect: vi.fn(),
+      fetchMessages: vi.fn(async () => []),
+      sendMessage: vi.fn(),
+      editMessage: vi.fn(),
+    }
+    const { reader, notificationDeliveryClient } = readerFor({
+      channels: [slackA, slackB, teams],
+      adapters: [
+        ['slack:a', adapterA],
+        ['slack:b', adapterB],
+        ['teams', teamsAdapter],
+      ],
+      bindings: [
+        ['slack', slackA, 'slack:a'],
+        ['slack', slackB, 'slack:b'],
+        ['teams', teams, 'teams'],
+      ],
+    })
+
+    await reader.pollCycle()
+
+    expect(adapterA.connectedTeamId).toHaveBeenCalled()
+    expect(adapterB.connectedTeamId).toHaveBeenCalled()
+    expect(notificationDeliveryClient.fetchDeliveries).toHaveBeenCalledTimes(3)
+    expect(notificationDeliveryClient.fetchDeliveries).toHaveBeenCalledWith({
+      medium: 'slack',
+      providerChannelIds: [],
+      providerWorkspaceId: 'T123',
+      communicationChannelRef: 'channels/slack-a',
+      hostRef: 'chatllm',
+      limit: expect.any(Number),
+    })
+    expect(notificationDeliveryClient.fetchDeliveries).toHaveBeenCalledWith({
+      medium: 'slack',
+      providerChannelIds: [],
+      providerWorkspaceId: 'T456',
+      communicationChannelRef: 'channels/slack-b',
+      hostRef: 'chatllm',
+      limit: expect.any(Number),
+    })
+    expect(notificationDeliveryClient.fetchDeliveries).toHaveBeenCalledWith({
+      medium: 'teams',
+      providerChannelIds: ['19:room-1@thread.tacv2'],
+      providerWorkspaceId: 'tenant-1',
+      hostRef: 'chatllm',
+      limit: expect.any(Number),
+    })
+  })
+
+  it('skips only the Slack CC whose adapter reports no team_id, with one log line', async () => {
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    const adapterA = makeSlackAdapter('T123')
+    const adapterB = makeSlackAdapter(null)
+    const { reader, notificationDeliveryClient } = readerFor({
+      channels: [slackA, slackB],
+      adapters: [
+        ['slack:a', adapterA],
+        ['slack:b', adapterB],
+      ],
+      bindings: [
+        ['slack', slackA, 'slack:a'],
+        ['slack', slackB, 'slack:b'],
+      ],
+    })
+
+    await reader.pollCycle()
+
+    // Witness for the skipped group: its adapter was asked, and the skip logged.
+    expect(adapterB.connectedTeamId).toHaveBeenCalled()
+    expect(structuredLogLines(warnSpy, 'workflow_notification_group_skipped')).toEqual([
+      expect.objectContaining({
+        medium: 'slack',
+        communicationChannel: 'channels/slack-b',
+        message: 'Slack adapter has no auth.test team_id',
+      }),
+    ])
+    expect(notificationDeliveryClient.fetchDeliveries).toHaveBeenCalledTimes(1)
+    expect(notificationDeliveryClient.fetchDeliveries).toHaveBeenCalledWith(
+      expect.objectContaining({ communicationChannelRef: 'channels/slack-a' })
+    )
+    expect(notificationDeliveryClient.fetchDeliveries).not.toHaveBeenCalledWith(
+      expect.objectContaining({ communicationChannelRef: 'channels/slack-b' })
+    )
+  })
+
+  it('posts the Slack claim to mcp-host with the ref and workspace (rpcClient body)', async () => {
+    const fetchMock = vi.fn(
+      async () => new Response(JSON.stringify({ deliveries: [] }), { status: 200 })
+    )
+    vi.stubGlobal('fetch', fetchMock)
+    try {
+      // Loaded after the harness's beforeAll sets dev mode, as main is.
+      const { RPCClient } = await import('../src/rpcClient')
+      const client = new RPCClient('http://mcp-host.test')
+      await client.fetchDeliveries({
+        medium: 'slack',
+        providerChannelIds: [],
+        providerWorkspaceId: 'T123',
+        communicationChannelRef: 'channels/slack-a',
+        hostRef: 'chatllm',
+        limit: 10,
+      })
+      expect(fetchMock).toHaveBeenCalledTimes(1)
+      const [url, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit]
+      expect(url).toBe('http://mcp-host.test/v1/runtime/workflow-approval-notifications/claim')
+      expect(JSON.parse(String(init.body))).toEqual({
+        medium: 'slack',
+        providerChannelIds: [],
+        providerWorkspaceId: 'T123',
+        communicationChannelRef: 'channels/slack-a',
+        hostRef: 'chatllm',
+        limit: 10,
+      })
+    } finally {
+      vi.unstubAllGlobals()
     }
   })
 })

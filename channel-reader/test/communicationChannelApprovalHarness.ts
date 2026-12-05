@@ -1,5 +1,5 @@
 import { beforeAll, vi } from 'vitest'
-import type { CommunicationChannelCRD, Message } from '../src/types'
+import type { ChannelAdapter, CommunicationChannelCRD, Message } from '../src/types'
 
 export let ChannelReader: typeof import('../src/main').ChannelReader
 
@@ -44,4 +44,58 @@ export function makeRpcClient(overrides: Record<string, unknown> = {}) {
     acknowledgeCronResult: vi.fn(),
     ...overrides,
   }
+}
+
+/**
+ * A Slack adapter stub reporting `teamId` as its auth.test workspace, the way
+ * SlackAdapter.connectedTeamId does after connect. `null` stands for an
+ * adapter whose auth.test failed or that is not connected.
+ */
+export function makeSlackAdapter(teamId: string | null): ChannelAdapter & {
+  connectedTeamId: () => string | null
+} {
+  return {
+    channelType: 'slack',
+    connect: vi.fn(),
+    disconnect: vi.fn(),
+    fetchMessages: vi.fn(async () => []),
+    sendMessage: vi.fn(async () => 'sent-1'),
+    editMessage: vi.fn(),
+    connectedTeamId: vi.fn(() => teamId),
+  }
+}
+
+/**
+ * Binds `adapterKey` to a CommunicationChannel, as ChannelReader.initialize
+ * does for each channel it starts an adapter for, so the coordinator polls
+ * each channel with its own adapter rather than the default one.
+ */
+export function bindChannelAdapter(
+  reader: unknown,
+  medium: 'telegram' | 'slack' | 'teams',
+  channel: { namespace: string; name: string },
+  adapterKey: string
+): void {
+  ;(
+    reader as { adapterKeysByCommunicationChannel: Map<string, string> }
+  ).adapterKeysByCommunicationChannel.set(
+    `${medium}:${channel.namespace}/${channel.name}`,
+    adapterKey
+  )
+}
+
+/** The structured lines logCaughtError wrote through `spy` with message `msg`. */
+export function structuredLogLines(
+  spy: { mock: { calls: unknown[][] } },
+  msg: string
+): Array<Record<string, unknown>> {
+  return spy.mock.calls
+    .map(call => {
+      try {
+        return JSON.parse(String(call[0])) as Record<string, unknown>
+      } catch {
+        return null
+      }
+    })
+    .filter((line): line is Record<string, unknown> => line !== null && line.msg === msg)
 }
