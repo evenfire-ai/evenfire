@@ -1,0 +1,958 @@
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
+import { execFileSync } from 'node:child_process'
+import { randomBytes, randomUUID } from 'node:crypto'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { Pool } from 'pg'
+import { CONTROL_API_MIGRATIONS, type DbClient, initDb } from '../src/db.js'
+import { EXTERNAL_CHANNEL_IDENTITIES_MIGRATION } from '../src/migrations/migrationRunner.js'
+import { disableVerifiedMediumAccount } from '../src/services/workflowApprovalMediumIdentityService.js'
+import { endPoolAndWaitForClients } from './helpers/realPostgresTeardown.js'
+import './realPostgres.requirement.ts'
+
+// T18 and T19 of the External Channels PR04 spec: migration 0161 on real
+// PostgreSQL, through initDb's own runner, against a fresh database and against
+// databases at 0160 seeded with approval-medium rows.
+
+const routeTestState = vi.hoisted(() => ({ databasePool: null as unknown }))
+
+// The admin unlink (E4) runs through the module pool; bind it to the database
+// under test.
+vi.mock('../src/db.js', async importOriginal => {
+  const actual = await importOriginal<typeof import('../src/db.js')>()
+  const testPool = new Proxy(
+    {},
+    {
+      get(_target, property) {
+        const target = routeTestState.databasePool
+        if (!target || typeof target !== 'object') {
+          throw new Error('realpg_test_database_pool_not_bound')
+        }
+        const value = Reflect.get(target, property, target)
+        return typeof value === 'function' ? value.bind(target) : value
+      },
+    }
+  )
+  return {
+    ...actual,
+    pool: testPool,
+    corePool: testPool,
+    rateLimitPool: testPool,
+    withTransaction: <T>(work: (db: DbClient) => Promise<T>) =>
+      actual.withTransaction(work, testPool as unknown as Pool),
+  }
+})
+
+const adminUrl = process.env.CONTROL_API_REAL_PG_ADMIN_URL
+const describeRealPostgres = adminUrl ? describe : describe.skip
+
+function databaseUrl(baseUrl: string, database: string): string {
+  const url = new URL(baseUrl)
+  url.pathname = `/${database}`
+  return url.toString()
+}
+
+type IdentityRow = {
+  id: string
+  user_id: string
+  medium: string
+  provider_scope_id: string
+  provider_account_id: string
+  origin: string
+  created_at: Date
+  disabled_at: Date | null
+  disabled_reason: string | null
+}
+
+type AccountRow = {
+  id: string
+  user_id: string
+  medium: string
+  disabled_at: Date | null
+  projected?: boolean
+}
+
+const migration0161 = () => {
+  const migration = CONTROL_API_MIGRATIONS.find(
+    candidate => candidate.version === EXTERNAL_CHANNEL_IDENTITIES_MIGRATION
+  )
+  if (!migration) throw new Error('0161 is not registered')
+  return migration
+}
+
+describeRealPostgres('migration 0161 external channel identities (real PostgreSQL)', () => {
+  let adminPool: Pool
+  const pools: Pool[] = []
+  const databases: string[] = []
+
+  async function createDatabase(prefix: string): Promise<Pool> {
+    const database = `${prefix}_${randomBytes(6).toString('hex')}`
+    await adminPool.query(`CREATE DATABASE "${database}"`)
+    databases.push(database)
+    const pool = new Pool({ connectionString: databaseUrl(adminUrl!, database) })
+    pools.push(pool)
+    return pool
+  }
+
+  async function runInitDb(pool: Pool): Promise<void> {
+    await initDb({ connect: () => pool.connect() })
+  }
+
+  // A database whose schema is exactly the one 0160 leaves: initDb runs every
+  // registered migration, with 0161's body replaced by nothing, and 0161's
+  // receipt is then removed so the next initDb applies the real 0161.
+  async function databaseAt0160(prefix: string): Promise<Pool> {
+    const pool = await createDatabase(prefix)
+    const migration = migration0161()
+    const realApply = migration.apply
+    migration.apply = async () => {}
+    try {
+      await runInitDb(pool)
+    } finally {
+      migration.apply = realApply
+    }
+    await pool.query('DELETE FROM schema_migrations WHERE version = $1', [
+      EXTERNAL_CHANNEL_IDENTITIES_MIGRATION,
+    ])
+    const state = await schemaState(pool)
+    expect(state).toEqual({
+      identities: false,
+      unmatched: false,
+      projected: false,
+      lowerEmailIndex: false,
+      slackChannelIndex: false,
+      receipt: false,
+    })
+    return pool
+  }
+
+  async function schemaState(pool: Pool) {
+    const { rows } = await pool.query<{
+      identities: boolean
+      unmatched: boolean
+      projected: boolean
+      lower_email_index: boolean
+      slack_channel_index: boolean
+      receipt: boolean
+    }>(
+      `SELECT to_regclass('public.external_channel_identities') IS NOT NULL AS identities,
+              to_regclass('public.external_channel_unmatched_senders') IS NOT NULL AS unmatched,
+              EXISTS (
+                SELECT 1 FROM information_schema.columns
+                 WHERE table_name = 'workflow_approval_medium_accounts'
+                   AND column_name = 'projected'
+              ) AS projected,
+              to_regclass('public.users_lower_email_idx') IS NOT NULL AS lower_email_index,
+              to_regclass('public.idx_wama_active_provider_channel_identity') IS NOT NULL
+                AS slack_channel_index,
+              EXISTS (SELECT 1 FROM schema_migrations WHERE version = $1) AS receipt`,
+      [EXTERNAL_CHANNEL_IDENTITIES_MIGRATION]
+    )
+    const row = rows[0]!
+    return {
+      identities: row.identities,
+      unmatched: row.unmatched,
+      projected: row.projected,
+      lowerEmailIndex: row.lower_email_index,
+      slackChannelIndex: row.slack_channel_index,
+      receipt: row.receipt,
+    }
+  }
+
+  async function insertUser(pool: Pool, id: string): Promise<void> {
+    await pool.query(`INSERT INTO users(id, email, name) VALUES ($1, $2, 'migration 0161')`, [
+      id,
+      `${id}@example.test`,
+    ])
+  }
+
+  // A retired user as users_lifecycle_state_check requires it: a retirement
+  // operation row, then the user in the retired state that names it.
+  async function insertRetiredUser(pool: Pool, id: string, retiredBy: string): Promise<void> {
+    const operation = await pool.query<{ id: string }>(
+      `INSERT INTO desktop_user_retirement_operations(
+         actor_type, actor_desktop_user_id, target_user_id, idempotency_key_hash,
+         request_fingerprint, reason
+       ) VALUES ('platform_user', $1, $2, repeat('a', 64), repeat('b', 64), 'fixture retirement')
+       RETURNING id`,
+      [retiredBy, id]
+    )
+    await pool.query(
+      `INSERT INTO users(
+         id, email, name, lifecycle_state, retired_at, retirement_reason, retired_by_type,
+         retired_by_desktop_user_id, retirement_operation_id
+       ) VALUES ($1, $2, 'migration 0161 retired', 'retired', now(), 'fixture retirement',
+                 'platform_user', $3, $4)`,
+      [id, `${id}@example.test`, retiredBy, operation.rows[0]!.id]
+    )
+  }
+
+  async function insertAccount(
+    pool: Pool,
+    row: {
+      userId: string
+      medium: 'slack' | 'teams'
+      providerUserId: string
+      workspace: string | null
+      channel: string
+      ref: string | null
+      createdAt?: string
+      disabledAt?: string | null
+    }
+  ): Promise<string> {
+    const { rows } = await pool.query<{ id: string }>(
+      `INSERT INTO workflow_approval_medium_accounts(
+         user_id, medium, provider_user_id, provider_workspace_id, provider_channel_id,
+         communication_channel_ref, verified_at, created_at, disabled_at
+       ) VALUES ($1, $2, $3, $4, $5, $6, now(), COALESCE($7::timestamptz, now()), $8::timestamptz)
+       RETURNING id`,
+      [
+        row.userId,
+        row.medium,
+        row.providerUserId,
+        row.workspace,
+        row.channel,
+        row.ref,
+        row.createdAt ?? null,
+        row.disabledAt ?? null,
+      ]
+    )
+    return rows[0]!.id
+  }
+
+  async function preferAccount(pool: Pool, userId: string, accountId: string): Promise<void> {
+    await pool.query(
+      `INSERT INTO user_notification_preferences(user_id, preferred_medium, preferred_account_id)
+       VALUES ($1, 'slack', $2)`,
+      [userId, accountId]
+    )
+  }
+
+  async function identities(pool: Pool): Promise<IdentityRow[]> {
+    const { rows } = await pool.query<IdentityRow>(
+      `SELECT id, user_id, medium, provider_scope_id, provider_account_id, origin, created_at,
+              disabled_at, disabled_reason
+         FROM external_channel_identities
+        ORDER BY provider_scope_id, provider_account_id, user_id`
+    )
+    return rows
+  }
+
+  // At 0160 the table has no `projected` column yet.
+  async function accounts(pool: Pool, at0160 = false): Promise<Map<string, AccountRow>> {
+    const projected = at0160 ? '' : ', projected'
+    const { rows } = await pool.query<AccountRow>(
+      `SELECT id, user_id, medium, disabled_at${projected} FROM workflow_approval_medium_accounts`
+    )
+    return new Map(rows.map(row => [row.id, row]))
+  }
+
+  beforeAll(async () => {
+    adminPool = new Pool({ connectionString: adminUrl })
+  })
+
+  afterAll(async () => {
+    try {
+      for (const pool of pools) await endPoolAndWaitForClients(pool)
+      for (const database of databases) {
+        await adminPool.query(
+          `SELECT pg_terminate_backend(pid) FROM pg_stat_activity
+            WHERE datname = $1 AND pid <> pg_backend_pid()`,
+          [database]
+        )
+        await adminPool.query(`DROP DATABASE IF EXISTS "${database}"`)
+      }
+    } finally {
+      await adminPool?.end()
+    }
+  })
+
+  it('G-mig: initDb applies 0161 on a fresh database', async () => {
+    const pool = await createDatabase('mig0161_fresh')
+    await runInitDb(pool)
+
+    expect(await schemaState(pool)).toEqual({
+      identities: true,
+      unmatched: true,
+      projected: true,
+      lowerEmailIndex: true,
+      slackChannelIndex: true,
+      receipt: true,
+    })
+    expect(await identities(pool)).toEqual([])
+  }, 120_000)
+
+  it('T18 (R45, R47, R48, R49, R50): backfills Slack identities from a seeded 0160 database', async () => {
+    const pool = await databaseAt0160('mig0161_seeded')
+    const team = 'T0161'
+    const userA = randomUUID()
+    const userB = randomUUID()
+    const retiredUser = randomUUID()
+    const missingUser = randomUUID()
+    await insertUser(pool, userA)
+    await insertUser(pool, userB)
+    await insertRetiredUser(pool, retiredUser, userA)
+
+    // R45: one user's active rows in two conversations of one key.
+    const k1First = await insertAccount(pool, {
+      userId: userA,
+      medium: 'slack',
+      providerUserId: 'U-K1',
+      workspace: team,
+      channel: 'D-K1-A',
+      ref: 'ns/cc-a',
+      createdAt: '2026-01-01T00:00:00Z',
+    })
+    const k1Second = await insertAccount(pool, {
+      userId: userA,
+      medium: 'slack',
+      providerUserId: 'U-K1',
+      workspace: team,
+      channel: 'D-K1-B',
+      ref: 'ns/cc-b',
+      createdAt: '2026-02-01T00:00:00Z',
+    })
+    // R47 and the R49 "only a row 0161 disabled" variant: an active NULL-ref row,
+    // B's preferred account.
+    const nullRef = await insertAccount(pool, {
+      userId: userB,
+      medium: 'slack',
+      providerUserId: 'U-K2',
+      workspace: team,
+      channel: 'D-K2',
+      ref: null,
+    })
+    await preferAccount(pool, userB, nullRef)
+    // R47: an active row with no workspace, A's preferred account.
+    const nullWorkspace = await insertAccount(pool, {
+      userId: userA,
+      medium: 'slack',
+      providerUserId: 'U-K3',
+      workspace: null,
+      channel: 'D-K3',
+      ref: 'ns/cc-a',
+    })
+    await preferAccount(pool, userA, nullWorkspace)
+    // R48: Teams rows, one with a NULL ref, one disabled.
+    const teamsNullRef = await insertAccount(pool, {
+      userId: userA,
+      medium: 'teams',
+      providerUserId: 'aad-K4',
+      workspace: 'tenant-1',
+      channel: 'conv-K4-a',
+      ref: null,
+    })
+    const teamsWithRef = await insertAccount(pool, {
+      userId: userB,
+      medium: 'teams',
+      providerUserId: 'aad-K4b',
+      workspace: 'tenant-1',
+      channel: 'conv-K4-b',
+      ref: 'ns/teams-cc',
+    })
+    const teamsDisabled = await insertAccount(pool, {
+      userId: userB,
+      medium: 'teams',
+      providerUserId: 'aad-K4c',
+      workspace: 'tenant-1',
+      channel: 'conv-K4-c',
+      ref: 'ns/teams-cc',
+      disabledAt: '2026-03-01T00:00:00Z',
+    })
+    // R49, active user: two rows disabled at different times.
+    await insertAccount(pool, {
+      userId: userA,
+      medium: 'slack',
+      providerUserId: 'U-K5',
+      workspace: team,
+      channel: 'D-K5-a',
+      ref: 'ns/cc-a',
+      createdAt: '2025-01-01T00:00:00Z',
+      disabledAt: '2025-06-01T00:00:00Z',
+    })
+    await insertAccount(pool, {
+      userId: userA,
+      medium: 'slack',
+      providerUserId: 'U-K5',
+      workspace: team,
+      channel: 'D-K5-b',
+      ref: null,
+      createdAt: '2025-02-01T00:00:00Z',
+      disabledAt: '2025-07-01T00:00:00Z',
+    })
+    // R49, retired user.
+    await insertAccount(pool, {
+      userId: retiredUser,
+      medium: 'slack',
+      providerUserId: 'U-K6',
+      workspace: team,
+      channel: 'D-K6',
+      ref: 'ns/cc-a',
+      disabledAt: '2025-08-01T00:00:00Z',
+    })
+    // R49, user that no longer exists.
+    await insertAccount(pool, {
+      userId: missingUser,
+      medium: 'slack',
+      providerUserId: 'U-K7',
+      workspace: team,
+      channel: 'D-K7',
+      ref: 'ns/cc-a',
+      disabledAt: '2025-08-02T00:00:00Z',
+    })
+    // R49, two users' rows of one key.
+    await insertAccount(pool, {
+      userId: userA,
+      medium: 'slack',
+      providerUserId: 'U-K8',
+      workspace: team,
+      channel: 'D-K8-a',
+      ref: 'ns/cc-a',
+      disabledAt: '2025-09-01T00:00:00Z',
+    })
+    await insertAccount(pool, {
+      userId: retiredUser,
+      medium: 'slack',
+      providerUserId: 'U-K8',
+      workspace: team,
+      channel: 'D-K8-b',
+      ref: 'ns/cc-b',
+      disabledAt: '2025-09-02T00:00:00Z',
+    })
+    // R49, a key with an active row: the disabled row of another user gives none.
+    await insertAccount(pool, {
+      userId: userB,
+      medium: 'slack',
+      providerUserId: 'U-K9',
+      workspace: team,
+      channel: 'D-K9-b',
+      ref: 'ns/cc-b',
+      disabledAt: '2025-10-01T00:00:00Z',
+    })
+    const k9Active = await insertAccount(pool, {
+      userId: userA,
+      medium: 'slack',
+      providerUserId: 'U-K9',
+      workspace: team,
+      channel: 'D-K9-a',
+      ref: 'ns/cc-a',
+      createdAt: '2025-11-01T00:00:00Z',
+    })
+    // A disabled row with no workspace forms no key.
+    await insertAccount(pool, {
+      userId: userB,
+      medium: 'slack',
+      providerUserId: 'U-K10',
+      workspace: null,
+      channel: 'D-K10',
+      ref: 'ns/cc-a',
+      disabledAt: '2025-10-02T00:00:00Z',
+    })
+    const before = await accounts(pool, true)
+
+    await runInitDb(pool)
+
+    expect(await schemaState(pool)).toEqual({
+      identities: true,
+      unmatched: true,
+      projected: true,
+      lowerEmailIndex: true,
+      slackChannelIndex: true,
+      receipt: true,
+    })
+    const after = await accounts(pool)
+    const backfilled = await identities(pool)
+    const summary = backfilled.map(row => ({
+      user: row.user_id,
+      medium: row.medium,
+      scope: row.provider_scope_id,
+      account: row.provider_account_id,
+      origin: row.origin,
+      disabledAt: row.disabled_at?.toISOString() ?? null,
+      reason: row.disabled_reason,
+    }))
+    const expected = [
+      // R45: one active code identity for K1.
+      {
+        user: userA,
+        medium: 'slack',
+        scope: team,
+        account: 'U-K1',
+        origin: 'code',
+        disabledAt: null,
+        reason: null,
+      },
+      // R49 active user: the latest disabled_at of that user's rows.
+      {
+        user: userA,
+        medium: 'slack',
+        scope: team,
+        account: 'U-K5',
+        origin: 'code',
+        disabledAt: '2025-07-01T00:00:00.000Z',
+        reason: 'user_unlink',
+      },
+      {
+        user: retiredUser,
+        medium: 'slack',
+        scope: team,
+        account: 'U-K6',
+        origin: 'code',
+        disabledAt: '2025-08-01T00:00:00.000Z',
+        reason: 'retire',
+      },
+      {
+        user: missingUser,
+        medium: 'slack',
+        scope: team,
+        account: 'U-K7',
+        origin: 'code',
+        disabledAt: '2025-08-02T00:00:00.000Z',
+        reason: 'retire',
+      },
+      {
+        user: userA,
+        medium: 'slack',
+        scope: team,
+        account: 'U-K8',
+        origin: 'code',
+        disabledAt: '2025-09-01T00:00:00.000Z',
+        reason: 'user_unlink',
+      },
+      {
+        user: retiredUser,
+        medium: 'slack',
+        scope: team,
+        account: 'U-K8',
+        origin: 'code',
+        disabledAt: '2025-09-02T00:00:00.000Z',
+        reason: 'retire',
+      },
+      {
+        user: userA,
+        medium: 'slack',
+        scope: team,
+        account: 'U-K9',
+        origin: 'code',
+        disabledAt: null,
+        reason: null,
+      },
+    ]
+    const byKey = (row: (typeof expected)[number]) => `${row.scope}/${row.account}/${row.user}`
+    expect([...summary].sort((x, y) => byKey(x).localeCompare(byKey(y)))).toEqual(
+      [...expected].sort((x, y) => byKey(x).localeCompare(byKey(y)))
+    )
+    // The active identity keeps the key's first link time.
+    expect(backfilled.find(row => row.provider_account_id === 'U-K1')!.created_at).toEqual(
+      new Date('2026-01-01T00:00:00Z')
+    )
+    // No Teams identity, and no identity for the keys 0161 disabled or the
+    // workspace-less row (R47, R48, R49 last variant).
+    expect(backfilled.filter(row => row.medium === 'teams')).toEqual([])
+    expect(backfilled.map(row => row.provider_account_id)).not.toContain('U-K2')
+    expect(backfilled.map(row => row.provider_account_id)).not.toContain('U-K3')
+    expect(backfilled.map(row => row.provider_account_id)).not.toContain('U-K10')
+
+    // R47: both legacy Slack rows disabled, and their preferred pointers cleared.
+    expect(before.get(nullRef)!.disabled_at).toBeNull()
+    expect(after.get(nullRef)!.disabled_at).not.toBeNull()
+    expect(before.get(nullWorkspace)!.disabled_at).toBeNull()
+    expect(after.get(nullWorkspace)!.disabled_at).not.toBeNull()
+    const pointers = await pool.query<{ user_id: string; preferred_account_id: string | null }>(
+      `SELECT user_id, preferred_account_id FROM user_notification_preferences
+        WHERE user_id = ANY($1::uuid[]) ORDER BY user_id`,
+      [[userA, userB]]
+    )
+    expect(pointers.rows).toHaveLength(2)
+    for (const row of pointers.rows) expect(row.preferred_account_id).toBeNull()
+    // Every other row keeps its state; every row is not projected.
+    for (const [id, row] of after) {
+      expect(row.projected).toBe(false)
+      if (id === nullRef || id === nullWorkspace) continue
+      expect(row.disabled_at).toEqual(before.get(id)!.disabled_at)
+    }
+    // R48: Teams rows untouched.
+    expect(after.get(teamsNullRef)!.disabled_at).toBeNull()
+    expect(after.get(teamsWithRef)!.disabled_at).toBeNull()
+    expect(after.get(teamsDisabled)!.disabled_at).toEqual(new Date('2026-03-01T00:00:00Z'))
+    expect(after.get(k1First)!.disabled_at).toBeNull()
+    expect(after.get(k1Second)!.disabled_at).toBeNull()
+    expect(after.get(k9Active)!.disabled_at).toBeNull()
+
+    // R50: a rerun of 0161 keeps every identity, adds none, and gives the
+    // key whose only row the first run disabled no identity.
+    await pool.query('DELETE FROM schema_migrations WHERE version = $1', [
+      EXTERNAL_CHANNEL_IDENTITIES_MIGRATION,
+    ])
+    await runInitDb(pool)
+    expect((await schemaState(pool)).receipt).toBe(true)
+    expect(await identities(pool)).toEqual(backfilled)
+    expect(await accounts(pool)).toEqual(after)
+  }, 180_000)
+
+  it('T18 (X02, X07): the indexes 0161 creates', async () => {
+    const pool = await createDatabase('mig0161_indexes')
+    await runInitDb(pool)
+    const user = randomUUID()
+    const other = randomUUID()
+    await insertUser(pool, user)
+    await insertUser(pool, other)
+
+    const definitions = await pool.query<{ indexname: string; indexdef: string }>(
+      `SELECT indexname, indexdef FROM pg_indexes
+        WHERE indexname = ANY($1::text[]) ORDER BY indexname`,
+      [
+        [
+          'idx_wama_active_provider_identity',
+          'idx_wama_active_provider_channel_identity',
+          'users_lower_email_idx',
+          'idx_eci_active_provider_key',
+        ],
+      ]
+    )
+    expect(definitions.rows.map(row => row.indexname)).toEqual([
+      'idx_eci_active_provider_key',
+      'idx_wama_active_provider_channel_identity',
+      'idx_wama_active_provider_identity',
+      'users_lower_email_idx',
+    ])
+    const definition = (name: string) =>
+      definitions.rows.find(row => row.indexname === name)!.indexdef
+    expect(definition('users_lower_email_idx')).not.toContain('UNIQUE')
+    expect(definition('users_lower_email_idx')).toContain('lower(email)')
+
+    // Slack: one account has one active row per External channel ref.
+    await insertAccount(pool, {
+      userId: user,
+      medium: 'slack',
+      providerUserId: 'U-X02',
+      workspace: 'T-X02',
+      channel: 'D-X02',
+      ref: 'ns/cc-a',
+    })
+    await insertAccount(pool, {
+      userId: user,
+      medium: 'slack',
+      providerUserId: 'U-X02',
+      workspace: 'T-X02',
+      channel: 'D-X02',
+      ref: 'ns/cc-b',
+    })
+    await expect(
+      insertAccount(pool, {
+        userId: user,
+        medium: 'slack',
+        providerUserId: 'U-X02',
+        workspace: 'T-X02',
+        channel: 'D-X02',
+        ref: 'ns/cc-a',
+      })
+    ).rejects.toMatchObject({
+      code: '23505',
+      constraint: 'idx_wama_active_provider_channel_identity',
+    })
+    // Teams keeps the per-conversation key: another ref still conflicts.
+    await insertAccount(pool, {
+      userId: user,
+      medium: 'teams',
+      providerUserId: 'aad-X02',
+      workspace: 'tenant-X02',
+      channel: 'conv-X02',
+      ref: 'ns/teams-a',
+    })
+    await expect(
+      insertAccount(pool, {
+        userId: user,
+        medium: 'teams',
+        providerUserId: 'aad-X02',
+        workspace: 'tenant-X02',
+        channel: 'conv-X02',
+        ref: 'ns/teams-b',
+      })
+    ).rejects.toMatchObject({ code: '23505', constraint: 'idx_wama_active_provider_identity' })
+
+    // One active identity per provider key; disabled ones do not count.
+    const insertIdentity = (userId: string, disabled: boolean) =>
+      pool.query(
+        `INSERT INTO external_channel_identities(
+           user_id, medium, provider_scope_id, provider_account_id, origin, disabled_at,
+           disabled_reason
+         ) VALUES ($1, 'slack', 'T-X01', 'U-X01', 'code',
+                   CASE WHEN $2 THEN now() END, CASE WHEN $2 THEN 'user_unlink' END)`,
+        [userId, disabled]
+      )
+    await insertIdentity(user, true)
+    await insertIdentity(other, true)
+    await insertIdentity(user, false)
+    await expect(insertIdentity(other, false)).rejects.toMatchObject({
+      code: '23505',
+      constraint: 'idx_eci_active_provider_key',
+    })
+    // disabled_reason is set exactly when disabled_at is.
+    await expect(
+      pool.query(
+        `INSERT INTO external_channel_identities(
+           user_id, medium, provider_scope_id, provider_account_id, origin, disabled_reason
+         ) VALUES ($1, 'slack', 'T-X01', 'U-X01b', 'code', 'retire')`,
+        [user]
+      )
+    ).rejects.toMatchObject({ code: '23514' })
+    await expect(
+      pool.query(
+        `INSERT INTO external_channel_identities(
+           user_id, medium, provider_scope_id, provider_account_id, origin, disabled_at
+         ) VALUES ($1, 'slack', 'T-X01', 'U-X01c', 'code', now())`,
+        [user]
+      )
+    ).rejects.toMatchObject({ code: '23514' })
+    expect(
+      (
+        await pool.query(
+          `SELECT COUNT(*)::int AS count FROM external_channel_identities
+            WHERE provider_account_id = 'U-X01'`
+        )
+      ).rows[0]
+    ).toEqual({ count: 3 })
+  }, 120_000)
+
+  it('T18 (R46): a Slack key held by two users aborts 0161 with the count only, and the rerun after an admin unlink completes', async () => {
+    const pool = await databaseAt0160('mig0161_conflict')
+    const userA = randomUUID()
+    const userB = randomUUID()
+    await insertUser(pool, userA)
+    await insertUser(pool, userB)
+    const team = 'T-R46-team'
+    const providerUser = 'U-R46-account'
+    await insertAccount(pool, {
+      userId: userA,
+      medium: 'slack',
+      providerUserId: providerUser,
+      workspace: team,
+      channel: 'D-R46-a',
+      ref: 'ns/cc-r46-a',
+    })
+    const rowB = await insertAccount(pool, {
+      userId: userB,
+      medium: 'slack',
+      providerUserId: providerUser,
+      workspace: team,
+      channel: 'D-R46-b',
+      ref: 'ns/cc-r46-b',
+    })
+    // A NULL-ref row 0161 disables before it counts the conflict: the
+    // witness that the abort rolled back 0161's own writes.
+    const nullRef = await insertAccount(pool, {
+      userId: userA,
+      medium: 'slack',
+      providerUserId: 'U-R46-legacy',
+      workspace: team,
+      channel: 'D-R46-legacy',
+      ref: null,
+    })
+
+    let failure: unknown
+    try {
+      await runInitDb(pool)
+    } catch (error) {
+      failure = error
+    }
+    expect(failure).toBeInstanceOf(Error)
+    const message = (failure as Error).message
+    expect(message).toContain(
+      `${EXTERNAL_CHANNEL_IDENTITIES_MIGRATION} aborted: 1 Slack account(s) have active approval-medium rows of more than one user`
+    )
+    for (const identifier of [userA, userB, team, providerUser, 'ns/cc-r46', 'D-R46']) {
+      expect(message).not.toContain(identifier)
+    }
+    expect(await schemaState(pool)).toEqual({
+      identities: false,
+      unmatched: false,
+      projected: false,
+      lowerEmailIndex: false,
+      slackChannelIndex: false,
+      receipt: false,
+    })
+    const legacy = await pool.query<{ disabled_at: Date | null }>(
+      'SELECT disabled_at FROM workflow_approval_medium_accounts WHERE id = $1',
+      [nullRef]
+    )
+    expect(legacy.rows).toEqual([{ disabled_at: null }])
+
+    // E4, the admin unlink, on one of the two rows; then the rerun completes.
+    routeTestState.databasePool = pool
+    try {
+      expect(await disableVerifiedMediumAccount({ userId: userB, accountId: rowB })).toBe(true)
+    } finally {
+      routeTestState.databasePool = null
+    }
+    await runInitDb(pool)
+    expect((await schemaState(pool)).receipt).toBe(true)
+    const backfilled = await identities(pool)
+    expect(
+      backfilled.map(row => ({
+        user: row.user_id,
+        account: row.provider_account_id,
+        reason: row.disabled_reason,
+      }))
+    ).toEqual([{ user: userA, account: providerUser, reason: null }])
+  }, 180_000)
+
+  describe('T19 (R52): runtime role access to the new tables', () => {
+    function deploymentRelationQuery(profileFile: string): string {
+      const script = readFileSync(
+        new URL('../../deploy/scripts/run-control-api-db-migration.sh', import.meta.url),
+        'utf8'
+      )
+      const start = script.indexOf('\nruntime_access_contract_values() {')
+      const end = script.indexOf('\nverify_trace_maintenance_access_contract() {', start)
+      if (start < 0 || end < 0) throw new Error('Deployment runtime access verifier is missing')
+      const output = execFileSync(
+        'bash',
+        [
+          '-c',
+          `set -euo pipefail
+RUNTIME_ACCESS_PROFILES_FILE="$1"
+RUNTIME_SEQUENCE_ACCESS_PROFILES_FILE="$2"
+die() { printf '%s\\n' "$*" >&2; exit 1; }
+assert_db_query_equals() { printf '%s\\0' "$3"; }
+${script.slice(start, end)}
+verify_runtime_access_contract`,
+          'deployment-runtime-access',
+          profileFile,
+          fileURLToPath(
+            new URL(
+              '../../deploy/scripts/control-api-runtime-sequence-access-profiles.tsv',
+              import.meta.url
+            )
+          ),
+        ],
+        { encoding: 'utf8', timeout: 10_000 }
+      )
+      const queries = output.split('\0').filter(Boolean)
+      expect(queries).toHaveLength(2)
+      return queries[0]!
+    }
+
+    const profileFile = fileURLToPath(
+      new URL('../../deploy/scripts/control-api-runtime-access-profiles.tsv', import.meta.url)
+    )
+
+    it('lets control_api_runtime select, insert, update and delete', async () => {
+      const pool = await createDatabase('mig0161_runtime')
+      await runInitDb(pool)
+      const client = await pool.connect()
+      try {
+        await client.query('BEGIN')
+        await client.query('SET LOCAL ROLE control_api_runtime')
+        const user = randomUUID()
+        const inserted = await client.query<{ id: string }>(
+          `INSERT INTO external_channel_identities(
+             user_id, medium, provider_scope_id, provider_account_id, origin
+           ) VALUES ($1, 'slack', 'T-T19', 'U-T19', 'email') RETURNING id`,
+          [user]
+        )
+        const id = inserted.rows[0]!.id
+        await client.query(
+          `UPDATE external_channel_identities
+              SET disabled_at = now(), disabled_reason = 'user_unlink' WHERE id = $1`,
+          [id]
+        )
+        const selected = await client.query(
+          'SELECT disabled_reason FROM external_channel_identities WHERE id = $1',
+          [id]
+        )
+        expect(selected.rows).toEqual([{ disabled_reason: 'user_unlink' }])
+        expect(
+          (await client.query('DELETE FROM external_channel_identities WHERE id = $1', [id]))
+            .rowCount
+        ).toBe(1)
+
+        await client.query(
+          `INSERT INTO external_channel_unmatched_senders(
+             communication_channel_ref, medium, provider_scope_id, provider_account_id,
+             provider_email, attempt_count, first_seen_at, last_seen_at, looked_up_at
+           ) VALUES ('ns/cc', 'slack', 'T-T19', 'U-T19', NULL, 1, now(), now(), now())`
+        )
+        await client.query(
+          `UPDATE external_channel_unmatched_senders
+              SET attempt_count = attempt_count + 1 WHERE provider_account_id = 'U-T19'`
+        )
+        const unmatched = await client.query(
+          `SELECT attempt_count FROM external_channel_unmatched_senders
+            WHERE provider_account_id = 'U-T19'`
+        )
+        expect(unmatched.rows).toEqual([{ attempt_count: 2 }])
+        expect(
+          (
+            await client.query(
+              `DELETE FROM external_channel_unmatched_senders WHERE provider_account_id = 'U-T19'`
+            )
+          ).rowCount
+        ).toBe(1)
+        await client.query('ROLLBACK')
+      } catch (error) {
+        await client.query('ROLLBACK')
+        throw error
+      } finally {
+        client.release()
+      }
+
+      const privileges = await pool.query<{ relation: string; privileges: string[] }>(
+        `SELECT relation, ARRAY(
+                  SELECT privilege FROM unnest(ARRAY[
+                    'SELECT', 'INSERT', 'UPDATE', 'DELETE', 'TRUNCATE', 'REFERENCES', 'TRIGGER'
+                  ]) privilege
+                   WHERE has_table_privilege('control_api_runtime', relation, privilege)
+                ) AS privileges
+           FROM unnest(ARRAY['external_channel_identities',
+                             'external_channel_unmatched_senders']) relation
+          ORDER BY relation`
+      )
+      expect(privileges.rows).toEqual([
+        {
+          relation: 'external_channel_identities',
+          privileges: ['SELECT', 'INSERT', 'UPDATE', 'DELETE'],
+        },
+        {
+          relation: 'external_channel_unmatched_senders',
+          privileges: ['SELECT', 'INSERT', 'UPDATE', 'DELETE'],
+        },
+      ])
+    }, 120_000)
+
+    it('passes the deployment access contract with each new table legacy_dml, and fails with one line removed', async () => {
+      const profile = readFileSync(profileFile, 'utf8')
+      for (const relation of [
+        'external_channel_identities',
+        'external_channel_unmatched_senders',
+      ]) {
+        expect(profile.split('\n')).toContain(`${relation}\tlegacy_dml`)
+      }
+      const pool = await createDatabase('mig0161_contract')
+      await runInitDb(pool)
+      const violations = async (sql: string) =>
+        Number((await pool.query({ text: sql, rowMode: 'array' })).rows[0][0])
+
+      expect(await violations(deploymentRelationQuery(profileFile))).toBe(0)
+
+      const directory = mkdtempSync(join(tmpdir(), 'mig0161-profile-'))
+      try {
+        for (const relation of [
+          'external_channel_identities',
+          'external_channel_unmatched_senders',
+        ]) {
+          const trimmed = join(directory, `${relation}.tsv`)
+          const lines = profile.split('\n')
+          const kept = lines.filter(line => line !== `${relation}\tlegacy_dml`)
+          expect(kept).toHaveLength(lines.length - 1)
+          writeFileSync(trimmed, kept.join('\n'))
+          expect(await violations(deploymentRelationQuery(trimmed))).toBe(1)
+        }
+      } finally {
+        rmSync(directory, { recursive: true, force: true })
+      }
+    }, 120_000)
+  })
+})
