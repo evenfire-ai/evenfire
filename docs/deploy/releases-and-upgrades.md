@@ -195,8 +195,10 @@ prepare-release.mjs ──► release-prep commit ──► tag vX.Y.Z
        run builds its images. A manual run makes no lookup and builds every
        image.
      - Each manifest merge pushes `:latest` as well as `sha-<7 chars>`.
-     - The infra dispatch is sent. It is a GitHub API call too, so while the
-       API fails, the dispatch fails and the run does not succeed.
+     - The infra dispatch is sent, so a superseded re-run dispatches its older
+       commit. It uses `INFRA_DISPATCH_TOKEN`, not the token the check uses, so
+       it can succeed while the check fails; in a full GitHub API outage it
+       fails too and the run does not succeed.
    - **A stuck run.** A normal run takes under 20 minutes. If a Build & Publish
      run has waited more than about 30 minutes behind another, the running one
      is stuck: cancel it, and the waiting run starts.
