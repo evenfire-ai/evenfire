@@ -55,6 +55,12 @@ on:
 # manual run. A replaced push's images ship with the next push's run, which
 # diffs against the last push whose run succeeded. A replaced manual run must be
 # started again.
+#
+# Because runs wait for each other here, every job sets timeout-minutes: one
+# hung job would otherwise hold every later dev build for GitHub's 6-hour
+# default. Each limit is at least 3x the longest job of its kind in 95
+# successful dev push runs from 2026-11-06 to 2026-12-05 (detect 0.4 min,
+# build-push 15.0, merge 3.3, notify-infra 0.25).
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: false
@@ -75,6 +81,7 @@ jobs:
   detect:
     name: Detect changed images
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     # Publishing targets ghcr.io/evenfire-ai/*, which forks cannot write to.
     # Guarding the entry job cascades: build-push needs detect, merge needs
     # build-push, notify-infra needs merge, so a fork skips the whole
@@ -337,6 +344,7 @@ jobs:
   build-push:
     name: Build & push (${{ matrix.image }}-${{ matrix.arch }})
     runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
+    timeout-minutes: 45
     needs: detect
     permissions:
       contents: read
@@ -650,6 +658,7 @@ jobs:
   merge:
     name: Merge manifest (${{ matrix.image }})
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     needs: [detect, build-push]
     permissions:
       contents: read
@@ -847,6 +856,7 @@ jobs:
   notify-infra:
     name: Dispatch images-published
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     # Must be `merge`, not `build-push`: the built-image markers live in the
     # merge job now (a manifest list, not a lone per-arch digest, is what
     # makes an image real). If this pointed at build-push, it would become a
