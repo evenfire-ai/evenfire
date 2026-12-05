@@ -40,7 +40,7 @@ import { MessageQueue } from '../queue/messageQueue'
 import type { Task } from '../queue/types'
 import { ResultStore } from '../resultStore'
 import type { IncomingMessage, ProviderIdentity } from '../server/types'
-import { SessionProcessor, resolveCanonicalSessionKey } from '../session'
+import { SessionProcessor } from '../session'
 
 type ChannelLane = 'ch0' | 'ch1'
 type CronLane = 'cron0' | 'cron1' | 'cronOrigin'
@@ -180,20 +180,15 @@ function processorInternals(processor: SessionProcessor) {
 
 function laneKey(m: Model, lane: Lane): string {
   if (lane === 'ch0' || lane === 'ch1') {
-    return resolveCanonicalSessionKey({
-      sender: CHANNELS[lane].sender,
-      channelType: 'telegram',
-      channelId: CHANNELS[lane].chat,
-    })
+    // X25: the session of the turn's CommunicationChannel (channels/telegram-bot).
+    return `${CHANNELS[lane].sender}:telegram:${CHANNELS[lane].chat}|cc=channels/telegram-bot:default`
   }
   if (lane === 'rpc') {
-    return resolveCanonicalSessionKey({
-      sender: RPC.sender,
-      channelType: 'rpc',
-      channelId: RPC.channelId,
-    })
+    return `${RPC.sender}:rpc:${RPC.channelId}:default`
   }
-  if (lane === 'cronOrigin') return resolveCanonicalSessionKey(CRON_ORIGIN)
+  // The origin carries no CommunicationChannel target: the base key.
+  if (lane === 'cronOrigin')
+    return `${CRON_ORIGIN.sender}:telegram:${CRON_ORIGIN.channelId}:default`
   const jobId = m.jobs[lane]
   if (!jobId) throw new Error(`no job for ${lane} in this runtime`)
   return `system:cron:${jobId}:default`

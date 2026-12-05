@@ -29,7 +29,7 @@ import { IncomingMessageHandler, type PendingTaskEntry } from '../messageHandler
 import { MessageQueue } from '../queue/messageQueue'
 import { ResultStore } from '../resultStore'
 import type { IncomingMessage, ProviderIdentity } from '../server/types'
-import { SessionProcessor, normalizeSessionChannelId, resolveCanonicalSessionKey } from '../session'
+import { SessionProcessor, normalizeSessionChannelId } from '../session'
 import { resolveProviderWorkflowCallerContext } from '../workflow/providerWorkflowCallerContextClient'
 import { ScopedWorkspaceProvider } from '../workspace/scopedWorkspace'
 
@@ -227,11 +227,8 @@ describe('Channel attachment & identity isolation (S68, S72, S77, S78, S82, S88)
       }),
     })
 
-    const sessionKey = resolveCanonicalSessionKey({
-      sender: 'U_PROV',
-      channelType: 'slack',
-      channelId: 'D_ISO_1',
-    })
+    // X25: the session of the identity's CommunicationChannel (channels/slack-chan).
+    const sessionKey = 'U_PROV:slack:D_ISO_1|cc=channels/slack-chan:default'
 
     try {
       // Turn 1 as User A
@@ -857,11 +854,8 @@ describe('Channel attachment & identity isolation (S68, S72, S77, S78, S82, S88)
 
     try {
       // (a) User A owns idle session on (telegram, chat-br03) with approval_mode = 'auto'.
-      const keyA = resolveCanonicalSessionKey({
-        sender: 'tg-br03',
-        channelType: 'telegram',
-        channelId: 'chat-br03',
-      })
+      // These messages carry no provider identity: the base key.
+      const keyA = 'tg-br03:telegram:chat-br03:default'
       const convA = await manager.getOrCreate(keyA, {
         userId: 'tg-br03',
         channelType: 'telegram',
@@ -918,11 +912,7 @@ describe('Channel attachment & identity isolation (S68, S72, S77, S78, S82, S88)
       ])
 
       // (b) First message on a brand-new chat is approval-mode manual -> row stamped linked_user_id = 'user-b'.
-      const freshKey = resolveCanonicalSessionKey({
-        sender: 'tg-br03-new',
-        channelType: 'telegram',
-        channelId: 'chat-br03-fresh',
-      })
+      const freshKey = 'tg-br03-new:telegram:chat-br03-fresh:default'
       const freshRes = await admit({
         content: 'approval-mode manual',
         channelType: 'telegram',
@@ -1203,11 +1193,8 @@ describe('Channel attachment & identity isolation (S68, S72, S77, S78, S82, S88)
     const stack = makeStack({ dbPath, tmpDir, liveUserRef: liveUser })
 
     try {
-      const abortKey = resolveCanonicalSessionKey({
-        sender: 'U_BR11_ABORT',
-        channelType: 'slack',
-        channelId: 'D_BR11_ABORT',
-      })
+      // X25: the session of slackIdentity's CommunicationChannel (channels/slack-chan).
+      const abortKey = 'U_BR11_ABORT:slack:D_BR11_ABORT|cc=channels/slack-chan:default'
       const setSpy = vi.spyOn(stack.promptCache, 'set')
       let enteredRead!: () => void
       const enteredReadPromise = new Promise<void>(resolve => {

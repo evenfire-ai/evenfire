@@ -54,7 +54,7 @@ import { MessageQueue } from '../queue/messageQueue'
 import type { Task, TaskResponsePayload } from '../queue/types'
 import { ResultStore } from '../resultStore'
 import type { IncomingMessage, ProviderIdentity } from '../server/types'
-import { SessionProcessor, resolveCanonicalSessionKey } from '../session'
+import { SessionProcessor } from '../session'
 import { workspaceOrTargetKeyForIdentity } from '../workflow/channelIdentity'
 
 type Sender = 'A' | 'B'
@@ -92,11 +92,8 @@ function identity(lane: ChannelLaneId): ProviderIdentity {
 
 function channelKey(lane: ChannelLaneId): string {
   const { sender, chat } = CHANNEL_LANES[lane]
-  return resolveCanonicalSessionKey({
-    sender: SENDER_IDS[sender],
-    channelType: 'telegram',
-    channelId: chat,
-  })
+  // X25: the session of the turn's CommunicationChannel (channels/telegram-bot).
+  return `${SENDER_IDS[sender]}:telegram:${chat}|cc=channels/telegram-bot:default`
 }
 
 interface LaneModel {

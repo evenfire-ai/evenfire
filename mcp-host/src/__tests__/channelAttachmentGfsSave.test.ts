@@ -36,7 +36,7 @@ import { IncomingMessageHandler, type PendingTaskEntry } from '../messageHandler
 import { MessageQueue } from '../queue/messageQueue'
 import { ResultStore } from '../resultStore'
 import type { IncomingMessage, ProviderIdentity } from '../server/types'
-import { SessionProcessor, resolveCanonicalSessionKey } from '../session'
+import { SessionProcessor } from '../session'
 import { channelAttachmentStoreDir, putTestBuffer } from './channelAttachmentTestHelpers'
 
 const HEALTHY_STATFS = async () => ({
@@ -142,11 +142,8 @@ async function seedAttachment(params: {
   const sender = params.sender ?? 'tg-user-1'
   const channelId = params.channelId ?? 'chat-gfs'
   const linkedUserId = params.linkedUserId ?? 'linked-user-a'
-  const sessionKey = resolveCanonicalSessionKey({
-    sender,
-    channelType: 'telegram',
-    channelId,
-  })
+  // X25: the session of the turn identity's CommunicationChannel (channels/tg).
+  const sessionKey = `${sender}:telegram:${channelId}|cc=channels/tg:default`
   const put = await putTestBuffer(params.store, { bytes: params.bytes, linkedUserId })
   const classification = classifyBytes({
     bytes: params.bytes,

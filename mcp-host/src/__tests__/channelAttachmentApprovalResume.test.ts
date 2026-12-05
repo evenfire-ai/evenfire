@@ -32,7 +32,7 @@ import { progressReporterRegistry } from '../progress/sseProgressReporter'
 import { MessageQueue } from '../queue/messageQueue'
 import { ResultStore } from '../resultStore'
 import type { IncomingMessage, ProviderIdentity } from '../server/types'
-import { SessionProcessor, resolveCanonicalSessionKey } from '../session'
+import { SessionProcessor } from '../session'
 import { parseSessionKey } from '../session/types'
 import { workspaceOrTargetKeyForIdentity } from '../workflow/channelIdentity'
 import { resolveProviderWorkflowCallerContext } from '../workflow/providerWorkflowCallerContextClient'
@@ -54,11 +54,7 @@ const HEALTHY_STATFS = async () => ({
  * card, long after the run returned; an in-process test that decides in the
  * same tick would land in the run's tail instead.
  */
-async function waitForSuspendedRun(
-  sessionProcessor: SessionProcessor,
-  msg: Pick<IncomingMessage, 'sender' | 'channelType' | 'channelId' | 'threadId'>
-): Promise<void> {
-  const key = resolveCanonicalSessionKey(msg)
+async function waitForSuspendedRun(sessionProcessor: SessionProcessor, key: string): Promise<void> {
   await vi.waitFor(() =>
     expect(
       (sessionProcessor as unknown as { suspendedSessions: Set<string> }).suspendedSessions.has(key)
@@ -103,12 +99,9 @@ async function seedAttachment(params: {
   const sender = params.sender ?? 'u-prov'
   const channelId = params.channelId ?? 'chat-appr'
   const linkedUserId = params.linkedUserId ?? 'linked-user-a'
-  const sessionKey = resolveCanonicalSessionKey({
-    sender,
-    channelType: medium,
-    channelId,
-    threadId: params.threadId,
-  })
+  // X25: the session of makeIdentity's CommunicationChannel (channels/<medium>-bot).
+  // Callers seed Telegram rows only, so no Teams channel id normalisation applies.
+  const sessionKey = `${sender}:${medium}:${channelId}|cc=channels/${medium}-bot:${params.threadId ?? 'default'}`
   const put = await putTestBuffer(params.store, { bytes: params.bytes, linkedUserId })
   const classification = classifyBytes({
     bytes: params.bytes,
@@ -592,12 +585,10 @@ describe('Channel attachment approval resume, revocation, races & scoping (S38, 
       nextShouldSuspend = true
       const r1 = await sendTeams('Branch 1 approve', 't-approve')
       expect(r1.status).toBe('waiting_approval')
-      await waitForSuspendedRun(pod.sessionProcessor, {
-        sender: 'teams-u1',
-        channelType: 'teams',
-        channelId: rawChannelId,
-        threadId: 't-approve',
-      })
+      await waitForSuspendedRun(
+        pod.sessionProcessor,
+        'teams-u1:teams:19:room@thread.tacv2|cc=channels/teams-bot:t-approve'
+      )
       const a1 = await pod.agent.handleApproval(
         'teams-u1',
         r1.approval!.requestId,
@@ -613,12 +604,10 @@ describe('Channel attachment approval resume, revocation, races & scoping (S38, 
       nextShouldSuspend = true
       const r2 = await sendTeams('Branch 2 deny', 't-deny')
       expect(r2.status).toBe('waiting_approval')
-      await waitForSuspendedRun(pod.sessionProcessor, {
-        sender: 'teams-u1',
-        channelType: 'teams',
-        channelId: rawChannelId,
-        threadId: 't-deny',
-      })
+      await waitForSuspendedRun(
+        pod.sessionProcessor,
+        'teams-u1:teams:19:room@thread.tacv2|cc=channels/teams-bot:t-deny'
+      )
       const d2 = await pod.agent.handleDenial(
         'teams-u1',
         r2.approval!.requestId,
@@ -926,11 +915,7 @@ describe('Channel attachment approval resume, revocation, races & scoping (S38, 
       const admittedTask = queue.getTask(taskId)!
       expect(admittedTask).toBeDefined()
       sessionProcessor.enqueue(
-        resolveCanonicalSessionKey({
-          sender: 'u-79',
-          channelType: 'telegram',
-          channelId: 'chat-79',
-        }),
+        'u-79:telegram:chat-79|cc=channels/telegram-bot:default',
         admittedTask
       )
 
@@ -1024,11 +1009,7 @@ describe('Channel attachment approval resume, revocation, races & scoping (S38, 
 
     try {
       // Variant (a): abort during TaskExecutor.run()
-      const keyA = resolveCanonicalSessionKey({
-        sender: 'u-85a',
-        channelType: 'slack',
-        channelId: 'D_85A',
-      })
+      const keyA = 'u-85a:slack:D_85A|cc=channels/slack-bot:default'
       const runPromiseA = pod.send({
         content: 'Long processing User A turn',
         channelType: 'slack',
@@ -1087,11 +1068,7 @@ describe('Channel attachment approval resume, revocation, races & scoping (S38, 
       slowEnteredPromise = new Promise<void>(resolve => {
         slowLlmEntered = resolve
       })
-      const keyB = resolveCanonicalSessionKey({
-        sender: 'u-85b',
-        channelType: 'slack',
-        channelId: 'D_85B',
-      })
+      const keyB = 'u-85b:slack:D_85B|cc=channels/slack-bot:default'
       const susp = await pod.send({
         content: 'Suspend for 85b',
         channelType: 'slack',
@@ -1104,11 +1081,7 @@ describe('Channel attachment approval resume, revocation, races & scoping (S38, 
         providerIdentity: makeIdentity('slack', 'u-85b', 'D_85B', 'W85'),
       })
       expect(susp.status).toBe('waiting_approval')
-      await waitForSuspendedRun(pod.sessionProcessor, {
-        sender: 'u-85b',
-        channelType: 'slack',
-        channelId: 'D_85B',
-      })
+      await waitForSuspendedRun(pod.sessionProcessor, keyB)
       const session85B = pod.storeHandle.worker.db
         .prepare('SELECT id FROM sessions WHERE session_key = ?')
         .get(keyB) as { id: string }
@@ -1387,11 +1360,7 @@ describe('Channel attachment approval resume, revocation, races & scoping (S38, 
       const taskId = body.taskId!
       const admitted = queue.getTask(taskId)!
       sessionProcessor.enqueue(
-        resolveCanonicalSessionKey({
-          sender: 'u-brt1',
-          channelType: 'telegram',
-          channelId,
-        }),
+        `u-brt1:telegram:${channelId}|cc=channels/telegram-bot:default`,
         admitted
       )
       return taskId
@@ -1546,11 +1515,7 @@ describe('Channel attachment approval resume, revocation, races & scoping (S38, 
         providerIdentity: makeIdentity('slack', 'u-br07', 'D_BR07_WITNESS', 'W07'),
       })
       expect(witnessRes.status).toBe('waiting_approval')
-      const witnessKey = resolveCanonicalSessionKey({
-        sender: 'u-br07',
-        channelType: 'slack',
-        channelId: 'D_BR07_WITNESS',
-      })
+      const witnessKey = 'u-br07:slack:D_BR07_WITNESS|cc=channels/slack-bot:default'
       const witnessRow = pod.storeHandle.worker.db
         .prepare('SELECT state FROM sessions WHERE session_key = ?')
         .get(witnessKey) as { state: string }
@@ -1625,11 +1590,7 @@ describe('Channel attachment approval resume, revocation, races & scoping (S38, 
       expect(suspendSpy).toHaveBeenCalledTimes(1)
       expect(emitSuspendedSpy).toHaveBeenCalledTimes(0)
       expect(approvalNeededEvents).toHaveLength(0)
-      const racedKey = resolveCanonicalSessionKey({
-        sender: 'u-br07-a',
-        channelType: 'slack',
-        channelId: 'D_BR07_A',
-      })
+      const racedKey = 'u-br07-a:slack:D_BR07_A|cc=channels/slack-bot:default'
       const racedRow = pod.storeHandle.worker.db
         .prepare('SELECT state FROM sessions WHERE session_key = ?')
         .get(racedKey) as { state: string }
@@ -1963,16 +1924,8 @@ describe('Channel attachment approval resume, revocation, races & scoping (S38, 
 
       expect(chat2ApprovalEvents).toHaveLength(0)
       expect(pod.agent.getPendingApprovals()).toHaveLength(0)
-      const chat1Key = resolveCanonicalSessionKey({
-        sender: 'u-r2a-1',
-        channelType: 'slack',
-        channelId: 'C_R2A_1',
-      })
-      const chat2Key = resolveCanonicalSessionKey({
-        sender: 'u-r2a-1',
-        channelType: 'slack',
-        channelId: 'C_R2A_2',
-      })
+      const chat1Key = 'u-r2a-1:slack:C_R2A_1|cc=channels/slack-bot:default'
+      const chat2Key = 'u-r2a-1:slack:C_R2A_2|cc=channels/slack-bot:default'
       expect(
         (
           db.prepare('SELECT state FROM sessions WHERE session_key = ?').get(chat1Key) as {

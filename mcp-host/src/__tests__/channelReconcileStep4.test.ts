@@ -24,7 +24,7 @@ import { IncomingMessageHandler, type PendingTaskEntry } from '../messageHandler
 import { MessageQueue } from '../queue/messageQueue'
 import { ResultStore } from '../resultStore'
 import type { IncomingMessage, ProviderIdentity } from '../server/types'
-import { SessionProcessor, resolveCanonicalSessionKey } from '../session'
+import { SessionProcessor } from '../session'
 import { workspaceOrTargetKeyForIdentity } from '../workflow/channelIdentity'
 
 const SENDER = 'tg-rec-700400'
@@ -129,11 +129,8 @@ describe('S110: Step 4 with no session id ends the session only on revocation', 
   let tmpDir: string
   let dbPath: string
   const origEnableApproval = config.enableApproval
-  const sessionKey = resolveCanonicalSessionKey({
-    sender: SENDER,
-    channelType: 'telegram',
-    channelId: CHAT,
-  })
+  // X25: the session of the turn's CommunicationChannel (channels/telegram-bot).
+  const sessionKey = `${SENDER}:telegram:${CHAT}|cc=channels/telegram-bot:default`
 
   beforeEach(async () => {
     tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'clerum-reconcile-step4-'))
@@ -271,7 +268,8 @@ function wMessage(
 }
 
 function wKey(sender: string, chat: string): string {
-  return resolveCanonicalSessionKey({ sender, channelType: 'telegram', channelId: chat })
+  // X25: the session of the turn's CommunicationChannel (channels/telegram-bot).
+  return `${sender}:telegram:${chat}|cc=channels/telegram-bot:default`
 }
 
 function wFilter(sender: string, liveLinkedUserId: string | null) {

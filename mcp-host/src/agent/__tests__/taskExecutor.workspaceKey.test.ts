@@ -21,7 +21,7 @@ import { IncomingMessageHandler, type PendingTaskEntry } from '../../messageHand
 import { MessageQueue } from '../../queue/messageQueue'
 import { ResultStore } from '../../resultStore'
 import type { IncomingMessage, ProviderIdentity } from '../../server/types'
-import { SessionProcessor, resolveCanonicalSessionKey } from '../../session'
+import { SessionProcessor } from '../../session'
 import { ScopedWorkspaceProvider } from '../../workspace/scopedWorkspace'
 import { deriveUserKey } from '../../workspace/userKey'
 import { AgentStateMachine } from '../stateMachine'
@@ -214,11 +214,8 @@ describe('External turn workspace and GFS root keyed by sender (S106, S107)', ()
       expect(out.success).toBe(true)
 
       // Witness: the turn ran with the admitted linked id bound.
-      const sessionKey = resolveCanonicalSessionKey({
-        sender: SENDER,
-        channelType: 'telegram',
-        channelId: CHAT,
-      })
+      // X25: the session of the turn's CommunicationChannel (channels/telegram-bot).
+      const sessionKey = `${SENDER}:telegram:${CHAT}|cc=channels/telegram-bot:default`
       expect(listing).toHaveBeenCalledWith(
         sessionKey,
         LINKED,

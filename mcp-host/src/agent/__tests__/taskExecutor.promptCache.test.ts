@@ -17,7 +17,7 @@ import { IncomingMessageHandler, type PendingTaskEntry } from '../../messageHand
 import { MessageQueue } from '../../queue/messageQueue'
 import { ResultStore } from '../../resultStore'
 import type { IncomingMessage } from '../../server/types'
-import { SessionProcessor, resolveCanonicalSessionKey } from '../../session'
+import { SessionProcessor } from '../../session'
 import { ScopedWorkspace, ScopedWorkspaceProvider } from '../../workspace/scopedWorkspace'
 import { AgentStateMachine } from '../stateMachine'
 
@@ -116,11 +116,8 @@ describe('S112: prompt cache across a relink', () => {
       }).execute()
     const snapshot = vi.spyOn(ScopedWorkspace.prototype, 'snapshotDailyLogs')
     const setSpy = vi.spyOn(promptCache, 'set')
-    const sessionKey = resolveCanonicalSessionKey({
-      sender: SENDER,
-      channelType: 'telegram',
-      channelId: CHAT,
-    })
+    // X25: the session of the turn's CommunicationChannel (channels/telegram-bot).
+    const sessionKey = `${SENDER}:telegram:${CHAT}|cc=channels/telegram-bot:default`
 
     try {
       const first = await send(message('Turn under A', 'm-s112-a', 'linked-cache-a'))
