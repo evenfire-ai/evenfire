@@ -11,6 +11,8 @@ import {
 } from './approvalTextCommand'
 import { validateCommunicationChannelConfig } from './channelConfigValidation'
 import { EmailAdapter, SlackAdapter, TeamsAdapter, TelegramAdapter } from './channels'
+import { deliverSlackAnswer } from './channels/slackDelivery'
+import { channelRunErrorText } from './channels/slackText'
 import { config } from './config'
 import { CredentialsResolver, DevCredentialsResolver, ResolvedCredentials } from './credentials'
 import {
@@ -34,6 +36,7 @@ import {
   type ShellAction,
   type ShellCardDescriptor,
 } from './rpcClient'
+import { logCaughtError } from './safeLog'
 import { type TraceContextV1, mintChannelTraceContext } from './traceContext'
 import {
   Attachment,
@@ -1907,7 +1910,7 @@ export class ChannelReader {
         try {
           await this.handleMessageWithProgress(runtimeMsg, adapter, traceContext)
         } catch (err) {
-          console.error(`[Main] Progress flow failed, falling back:`, err)
+          logCaughtError('error', 'progress_flow_failed', err)
           // Fall back to synchronous
           const response = await this.rpcClient.sendMessage(runtimeMsg, { traceContext })
           if (response.success && response.status === 'waiting_approval' && response.approval) {
@@ -2313,8 +2316,9 @@ export class ChannelReader {
    * - On `tool_start`/`tool_complete` after approval: keeps editing the
    *   bubble with progress.
    * - On `terminal`: fetch final response via getTaskResult, edit bubble.
-   * - After approval: keep relying on SSE, with a task-result polling fallback
-   *   if the stream closes or misses the terminal event.
+   * - Every Slack, Teams and Telegram run also reads the task result every
+   *   2 s, in case the stream closes or misses the terminal event, until the
+   *   30-minute poll deadline.
    * - No waitForTaskResult. No drainApprovalCommands.
    */
   private async handleMessageWithProgress(
@@ -2399,27 +2403,78 @@ export class ChannelReader {
       let statusEditQueue: Promise<void> = Promise.resolve()
       let acceptProgressUpdates = true
 
+      // 'final' writes a terminal text: always queued, a failure is rethrown.
+      // 'status' is any other write: refused once the run's terminal text is
+      // being written or was delivered, checked here at the call; a failure is
+      // logged and swallowed.
       const editStatus = (
         content: string,
-        mustSucceed = false,
+        kind: 'status' | 'final',
         options?: SendMessageOptions
       ): Promise<void> => {
+        if (kind === 'status' && (finalDelivered || terminalDeliveryStarted)) {
+          return Promise.resolve()
+        }
         const operation = statusEditQueue.then(async () => {
           try {
-            await adapter.editMessage(responseChannelId, statusMessageId, content, options)
+            await adapter.editMessage(responseChannelId, statusMessageId, content, {
+              ...options,
+              runId: taskId,
+            })
           } catch (err) {
-            console.error(`[Main] Failed to edit status message for task ${taskId}:`, err)
-            if (mustSucceed) throw err
+            logCaughtError('error', 'status_edit_failed', err, { taskId })
+            if (kind === 'final') throw err
           }
         })
         statusEditQueue = operation.catch(() => undefined)
         return operation
       }
 
+      // Every send of the run carries its runId: Slack and Telegram throw when they cannot send the text.
+      const sendForRun = (
+        content: string,
+        attachments?: Attachment[]
+      ): Promise<string | undefined> =>
+        adapter.sendMessage(
+          responseChannelId,
+          content,
+          this.replyTargetMessageId(msg),
+          attachments,
+          { runId: taskId }
+        )
+
+      // A terminal text goes to the status message, or as a new message when
+      // that edit fails. A failed send rejects; Telegram may already have sent some chunks.
+      const writeTerminalText = async (text: string): Promise<void> => {
+        try {
+          await editStatus(text, 'final')
+        } catch {
+          // editStatus already logged status_edit_failed; post the text instead.
+          await sendForRun(text)
+        }
+      }
+
       let finalDelivered = false
+      let terminalDeliveryStarted = false
       let finalDeliveryInFlight: Promise<boolean> | null = null
-      let resultPollingFallbackStarted = false
+      // True while a result poll loop runs. The loop clears it when it exits.
+      let pollLoopActive = false
       let approvalPromptDelivered = false
+      let stream: { close: () => void; steps: ProgressStep[] } | undefined
+      const closeStream = () => stream?.close()
+      const streamSteps = () => stream?.steps ?? []
+      // The reader never ends a run: the Host owns its end. Progress events and
+      // an approval decision move the poll deadline; past it the reader stops
+      // reading and the stream stays open for a later terminal event.
+      let pollDeadline = Date.now() + RESULT_POLL_FALLBACK_TIMEOUT_MS
+      const resetPollDeadline = () => {
+        pollDeadline = Date.now() + RESULT_POLL_FALLBACK_TIMEOUT_MS
+      }
+      const noteRunActivity = (): boolean => {
+        if (!acceptProgressUpdates) return false
+        resetPollDeadline()
+        return true
+      }
 
       const deliverApprovalPrompt = async (params: {
         requestId: string
@@ -2431,6 +2486,7 @@ export class ChannelReader {
         /** The `suspended` event's displayName; absent when the prompt comes from a task result. */
         toolDisplayName?: string
       }): Promise<void> => {
+        if (finalDelivered || terminalDeliveryStarted) return
         const existing = this.pendingApprovals.get(this.pendingApprovalStoreKey(msg, taskId))
         if (approvalPromptDelivered && existing?.requestId === params.requestId) return
 
@@ -2458,14 +2514,15 @@ export class ChannelReader {
           ...(params.toolDisplayName ? { toolDisplayName: params.toolDisplayName } : {}),
           startResultPollingFallback,
           updateStatusAfterDecision: content => {
+            resetPollDeadline()
             acceptProgressUpdates = true
-            return editStatus(content)
+            return editStatus(content, 'status')
           },
         })
         const notification = approvalPromptText(params.notification, params.shellCard, msg)
         await editStatus(
           notification,
-          false,
+          'status',
           toolApprovalMessageOptions(
             msg.channelType,
             notification,
@@ -2478,11 +2535,16 @@ export class ChannelReader {
       }
 
       const deliverFinalResult = async (): Promise<boolean> => {
-        if (finalDelivered) return true
         if (finalDeliveryInFlight) return finalDeliveryInFlight
+        if (finalDelivered) return true
 
         finalDeliveryInFlight = (async () => {
           const result = await this.rpcClient.getTaskResult(taskId, msg)
+          if (finalDelivered) return true
+          // This flight sets the latch only below, so a set latch here means
+          // onTerminal is writing an event text.
+          if (terminalDeliveryStarted) return false
+          if (!result || typeof result.status !== 'string') return false
           if (result.status === 'waiting_approval' && result.approval) {
             await deliverApprovalPrompt({
               requestId: result.approval.requestId,
@@ -2497,60 +2559,90 @@ export class ChannelReader {
           if (result.status === 'pending' || result.status === 'waiting_approval') {
             return false
           }
+          // Commit before any channel edit so no status write can replace the
+          // terminal text. A text that reached no channel write throws and the next poll
+          // retries; a Slack answer refused with a permanent error code ends the run.
+          terminalDeliveryStarted = true
           acceptProgressUpdates = false
 
-          if (result.success && result.response) {
-            const finalText = formatFinalMessage(stream.steps, result.response)
-            try {
-              await editStatus(finalText, true)
-            } catch {
-              await adapter.sendMessage(
-                responseChannelId,
-                finalText,
-                this.replyTargetMessageId(msg)
+          try {
+            if (result.success && result.response) {
+              const finalText = formatFinalMessage(
+                stream?.steps ?? [],
+                result.response,
+                msg.channelType === 'slack' ? { truncateAt: null } : undefined
               )
+              if (msg.channelType === 'slack') {
+                const outcome = await deliverSlackAnswer(
+                  {
+                    taskId,
+                    edit: text => editStatus(text, 'final'),
+                    post: async text => {
+                      const messageTs = await sendForRun(text)
+                      if (!messageTs) throw new Error('slack_post_failed')
+                    },
+                    uploadSnippet: async (filename, text) => {
+                      if (!(adapter instanceof SlackAdapter)) {
+                        throw new Error('slack_adapter_required')
+                      }
+                      await adapter.uploadTextSnippet(
+                        responseChannelId,
+                        text,
+                        filename,
+                        this.replyTargetMessageId(msg),
+                        taskId
+                      )
+                    },
+                    onApiError: (err, op) => {
+                      logCaughtError('error', 'slack_api_error', err, { taskId, op })
+                    },
+                  },
+                  finalText
+                )
+                if (outcome === 'unposted') throw new Error('slack_answer_unposted')
+                if (outcome === 'error') {
+                  finalDelivered = true
+                  this.clearPendingApprovalForTask(msg, taskId)
+                  console.error(
+                    JSON.stringify({
+                      level: 'error',
+                      msg: 'slack_answer_incomplete',
+                      taskId,
+                    })
+                  )
+                  return true
+                }
+              } else {
+                await writeTerminalText(finalText)
+              }
+              finalDelivered = true
+              this.clearPendingApprovalForTask(msg, taskId)
+              console.log(`[Main] Final result delivered for task ${taskId} via ${msg.channelType}`)
+              if (result.attachments && result.attachments.length > 0) {
+                await sendForRun('', result.attachments)
+              }
+            } else if (result.error) {
+              const errorText =
+                msg.channelType === 'slack'
+                  ? channelRunErrorText(result.error.message ?? 'unknown error')
+                  : `Error: ${result.error.message ?? 'Unknown error'}`
+              await writeTerminalText(errorText)
+              finalDelivered = true
+              this.clearPendingApprovalForTask(msg, taskId)
+              console.log(`[Main] Final error delivered for task ${taskId} via ${msg.channelType}`)
+            } else {
+              const finalText = formatFinalMessage(streamSteps(), 'Done.')
+              await writeTerminalText(finalText)
+              finalDelivered = true
+              this.clearPendingApprovalForTask(msg, taskId)
+              console.log(`[Main] Final result delivered for task ${taskId} via ${msg.channelType}`)
             }
-            finalDelivered = true
-            this.clearPendingApprovalForTask(msg, taskId)
-            console.log(`[Main] Final result delivered for task ${taskId} via ${msg.channelType}`)
-            if (result.attachments && result.attachments.length > 0) {
-              await adapter.sendMessage(
-                responseChannelId,
-                '',
-                this.replyTargetMessageId(msg),
-                result.attachments
-              )
-            }
-          } else if (result.error) {
-            const errorText = `Error: ${result.error.message ?? 'Unknown error'}`
-            try {
-              await editStatus(errorText, true)
-            } catch {
-              await adapter.sendMessage(
-                responseChannelId,
-                errorText,
-                this.replyTargetMessageId(msg)
-              )
-            }
-            finalDelivered = true
-            this.clearPendingApprovalForTask(msg, taskId)
-            console.log(`[Main] Final error delivered for task ${taskId} via ${msg.channelType}`)
-          } else {
-            const finalText = formatFinalMessage(stream.steps, 'Done.')
-            try {
-              await editStatus(finalText, true)
-            } catch {
-              await adapter.sendMessage(
-                responseChannelId,
-                finalText,
-                this.replyTargetMessageId(msg)
-              )
-            }
-            finalDelivered = true
-            this.clearPendingApprovalForTask(msg, taskId)
-            console.log(`[Main] Final result delivered for task ${taskId} via ${msg.channelType}`)
+            return true
+          } catch (err) {
+            terminalDeliveryStarted = false
+            acceptProgressUpdates = true
+            throw err
           }
-          return true
         })()
 
         try {
@@ -2561,38 +2653,59 @@ export class ChannelReader {
       }
 
       const startResultPollingFallback = () => {
-        if (resultPollingFallbackStarted) return
-        resultPollingFallbackStarted = true
+        if (pollLoopActive) return
+        pollLoopActive = true
+        resetPollDeadline()
 
         void (async () => {
-          const deadline = Date.now() + RESULT_POLL_FALLBACK_TIMEOUT_MS
-          while (!finalDelivered && Date.now() < deadline) {
-            await new Promise(resolve => setTimeout(resolve, RESULT_POLL_FALLBACK_INTERVAL_MS))
-            if (finalDelivered) return
-            try {
-              const delivered = await deliverFinalResult()
-              if (delivered) {
-                stream.close()
-                resolveOnce()
-                return
-              }
-            } catch (err) {
-              console.error(`[Main] result polling fallback failed for task ${taskId}:`, err)
-            }
-          }
-          if (!finalDelivered) {
-            console.warn(`[Main] Result polling fallback timed out for task ${taskId}`)
+          try {
+            await pollResults()
+          } finally {
+            pollLoopActive = false
           }
         })()
       }
 
-      const stream = createProgressStream({
+      const pollResults = async (): Promise<void> => {
+        while (!finalDelivered) {
+          await new Promise<void>(resolve => {
+            const timer = setTimeout(resolve, RESULT_POLL_FALLBACK_INTERVAL_MS)
+            timer.unref?.()
+          })
+          if (finalDelivered) return
+          try {
+            const delivered = await deliverFinalResult()
+            if (delivered) {
+              closeStream()
+              resolveOnce()
+              return
+            }
+          } catch (err) {
+            logCaughtError('error', 'result_poll_failed', err, { taskId })
+          }
+          if (finalDelivered) return
+          if (Date.now() >= pollDeadline) {
+            // No cancel and no message: the Host ends the run, and the open
+            // stream still delivers a later terminal event.
+            console.warn(
+              JSON.stringify({ level: 'warn', msg: 'result_poll_deadline_reached', taskId })
+            )
+            return
+          }
+        }
+      }
+
+      stream = createProgressStream({
         mcpHostUrl: this.rpcClient.getBaseUrl(),
         taskId,
         source: msg,
         onProgress: (steps: ProgressStep[]) => {
-          if (!acceptProgressUpdates) return
-          void editStatus(formatProgressUpdate(steps))
+          // Tool progress is activity: it moves the poll deadline.
+          if (!noteRunActivity()) return
+          void editStatus(formatProgressUpdate(steps), 'status')
+        },
+        onActivity: () => {
+          noteRunActivity()
         },
         onSuspended: async suspended => {
           // Approval needed. Fetch the server-formatted notification (which
@@ -2602,7 +2715,7 @@ export class ChannelReader {
           // bot, the same text mcp-host writes.
           const addressing = promptCommandAddressing(msg)
           let notification =
-            `Tool \`${suspended.toolName}\` requires approval. ` +
+            `Tool \`${suspended.displayName}\` requires approval. ` +
             (addressing.kind === 'telegram-group'
               ? telegramGroupToolApprovalSentence(addressing.username)
               : addressing.kind === 'telegram-group-without-username'
@@ -2613,7 +2726,9 @@ export class ChannelReader {
                     ? `Reply approve or deny to this message.`
                     : `Reply /approve or /deny to this message.`)
           let notificationRendered = false
-          let grantState: { alwaysApproveAllowed?: false } = {}
+          // The event itself says when the card must not offer a lasting grant,
+          // so a failed task-result read below does not offer one.
+          let grantState = lastingGrantState(suspended)
           let shellCard = readShellCard(suspended.shellCard)
           try {
             const result = await this.rpcClient.getTaskResult(taskId, msg)
@@ -2628,7 +2743,7 @@ export class ChannelReader {
               shellCard = readShellCard(result.approval.shellCard)
             }
           } catch (err) {
-            console.error(`[Main] Failed to fetch approval notification for task ${taskId}:`, err)
+            logCaughtError('error', 'approval_notification_fetch_failed', err, { taskId })
           }
           await deliverApprovalPrompt({
             requestId: suspended.requestId,
@@ -2646,35 +2761,63 @@ export class ChannelReader {
           resolveOnce()
         },
         onTerminal: async terminal => {
-          if (finalDelivered) {
-            stream.close()
+          // A terminal result already being posted must not be replaced by a
+          // later cancelled or timeout event.
+          if (finalDelivered || terminalDeliveryStarted) {
+            closeStream()
             resolveOnce()
             return
           }
-          if (terminal.status === 'cancelled') {
+          if (terminal.status === 'cancelled' || terminal.status === 'timeout') {
             acceptProgressUpdates = false
-            finalDelivered = true
-            await editStatus('Request cancelled.')
-            this.clearPendingApprovalForTask(msg, taskId)
+            terminalDeliveryStarted = true
+            try {
+              await writeTerminalText(
+                terminal.status === 'timeout'
+                  ? channelRunErrorText('timed out')
+                  : 'Request cancelled.'
+              )
+              finalDelivered = true
+              this.clearPendingApprovalForTask(msg, taskId)
+            } catch (err) {
+              terminalDeliveryStarted = false
+              logCaughtError('error', 'terminal_status_failed', err, { taskId })
+            }
           } else if (terminal.status === 'failed' && terminal.error) {
             acceptProgressUpdates = false
-            finalDelivered = true
-            await editStatus(`Error: ${terminal.error.message}`)
-            this.clearPendingApprovalForTask(msg, taskId)
+            terminalDeliveryStarted = true
+            try {
+              await writeTerminalText(
+                msg.channelType === 'slack'
+                  ? channelRunErrorText(terminal.error.message)
+                  : `Error: ${terminal.error.message}`
+              )
+              finalDelivered = true
+              this.clearPendingApprovalForTask(msg, taskId)
+            } catch (err) {
+              terminalDeliveryStarted = false
+              logCaughtError('error', 'terminal_status_failed', err, { taskId })
+            }
           } else {
-            // status === 'completed' (or unknown — treat as completed)
+            // The host already said this run completed: fetch the answer.
             try {
               const delivered = await deliverFinalResult()
               if (!delivered) {
                 startResultPollingFallback()
                 await editStatus(
-                  formatFinalMessage(stream.steps, 'Final response is still syncing.')
+                  formatFinalMessage(streamSteps(), 'Final response is still syncing.'),
+                  'status'
                 )
               }
             } catch (err) {
-              console.error(`[Main] terminal(completed) result fetch failed:`, err)
+              logCaughtError('error', 'terminal_result_fetch_failed', err, { taskId })
+              // After the answer the status edit is refused by editStatus and the
+              // loop exits at once.
               startResultPollingFallback()
-              await editStatus(formatFinalMessage(stream.steps, 'Final response is still syncing.'))
+              await editStatus(
+                formatFinalMessage(streamSteps(), 'Final response is still syncing.'),
+                'status'
+              )
             }
           }
           // Belt-and-braces close: the SSE IIFE closes itself on terminal
@@ -2682,11 +2825,11 @@ export class ChannelReader {
           // that doesn't auto-close — and an explicit close here is harmless
           // (close() is idempotent) and matches the spec's "closes the stream"
           // language for onTerminal.
-          stream.close()
+          closeStream()
           resolveOnce()
         },
         onError: async (error: string) => {
-          console.error(`[Main] Progress stream error: ${error}`)
+          logCaughtError('error', 'progress_stream_failed', error, { taskId })
           // `task_not_found_or_expired` is NOT a transport failure: mcp-host is
           // healthy. It means the reporter was never registered within the 180s
           // wait (queue saturation \u2014 task may still be processing) or was evicted
@@ -2698,7 +2841,7 @@ export class ChannelReader {
               // Path B: the answer is already computed + stored \u2192 deliver it.
               const delivered = await deliverFinalResult()
               if (delivered) {
-                stream.close()
+                closeStream()
                 resolveOnce()
                 return
               }
@@ -2707,27 +2850,34 @@ export class ChannelReader {
                 return
               }
             } catch (err) {
-              console.error(
-                `[Main] reconcile after task_not_found_or_expired failed for task ${taskId}:`,
-                err
-              )
+              logCaughtError('error', 'task_reconcile_failed', err, { taskId })
+            }
+            // A throw after the answer was posted (the attachment send)
+            // leaves the answer on screen: close as the delivered path does.
+            if (finalDelivered) {
+              closeStream()
+              resolveOnce()
+              return
             }
             // Path A: still queued/processing \u2192 keep polling for the result,
             // don't mislabel it as a connection loss.
-            await editStatus('Still processing \u2014 taking longer than usual\u2026')
+            await editStatus('Still processing \u2014 taking longer than usual\u2026', 'status')
             startResultPollingFallback()
             resolveOnce()
             return
           }
           // Genuine transport/network failure.
-          await editStatus('\u26a0\ufe0f Lost connection to processing stream.')
+          await editStatus('\u26a0\ufe0f Lost connection to processing stream.', 'status')
           resolveOnce()
         },
       })
-      // Webhook-origin Slack/Teams requests can lose the terminal SSE while still
-      // receiving normal tool progress. Keep webhook-origin chats backed up by polling;
-      // Telegram keeps the narrower existing fallbacks below.
-      if (msg.channelType === 'slack' || msg.channelType === 'teams') {
+      // A stream can lose the terminal event while still delivering tool
+      // progress, so every Slack, Teams and Telegram run is backed by result reads.
+      if (
+        msg.channelType === 'slack' ||
+        msg.channelType === 'teams' ||
+        msg.channelType === 'telegram'
+      ) {
         startResultPollingFallback()
       }
     })
@@ -2856,9 +3006,9 @@ export class ChannelReader {
     await pending.updateStatusAfterDecision?.(acknowledgement)
     await this.sendReply(msg, acknowledgement)
 
-    // The SSE stream opened by handleMessageWithProgress remains the primary
-    // delivery path. The fallback starts only after approval, so a stream that
-    // closes before terminal cannot strand a completed task result.
+    // A progress run on Slack, Teams or Telegram starts the result loop when it
+    // starts. A loop that stopped at its deadline restarts here; a running loop
+    // keeps reading. Entries from the synchronous paths have no loop.
     pending.startResultPollingFallback?.()
   }
 
@@ -2906,7 +3056,7 @@ export class ChannelReader {
       }
     } catch (err) {
       // Silent — cron results are best-effort, don't break poll loop
-      console.error('[Main] Failed to poll cron results:', err)
+      logCaughtError('error', 'cron_poll_failed', err)
     }
   }
 
@@ -2967,7 +3117,7 @@ export class ChannelReader {
       console.log(`[Main] Reply sent successfully`)
       return sentMessageId
     } catch (err) {
-      console.error(`[Main] Failed to send reply:`, err)
+      logCaughtError('error', 'reply_send_failed', err)
       return undefined
     }
   }
@@ -3071,10 +3221,7 @@ export class ChannelReader {
         try {
           await this.restart()
         } catch (err) {
-          console.error(
-            '[Main] Restart failed (will retry on next cycle if CRD watch keeps needsRestart):',
-            err instanceof Error ? err.message : err
-          )
+          logCaughtError('error', 'reader_restart_failed', err)
         }
       }
 
@@ -3139,7 +3286,7 @@ async function main(): Promise<void> {
 
 if (require.main === module) {
   main().catch(error => {
-    console.error('[Main] Fatal error:', error)
+    logCaughtError('error', 'fatal', error)
     process.exit(1)
   })
 }
