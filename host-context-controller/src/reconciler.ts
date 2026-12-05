@@ -1,3 +1,4 @@
+// side-workflow proof: host-context-controller change, do not merge
 /**
  * McpServer Reconciler - manages Kubernetes Deployments and Services
  * based on McpServer CRD state.
