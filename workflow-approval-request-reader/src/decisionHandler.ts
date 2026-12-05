@@ -803,8 +803,9 @@ export function normalizeTelegramEnrollment(payload: unknown): ReaderEnrollmentC
 }
 
 /**
- * A `verify <code>` command in a Slack message (a payload with message identity,
- * see `slackEventReadsBotUserId`). Null for every other payload.
+ * A `verify <code>` command in a Slack `message` or `app_mention` event with no
+ * subtype or a file share (`SLACK_ENROLLMENT_SUBTYPES`). Null for every other
+ * payload, a thread reply also sent to the channel (`thread_broadcast`) included.
  */
 export function normalizeSlackEventEnrollment(
   payload: unknown,
