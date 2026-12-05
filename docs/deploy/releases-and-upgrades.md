@@ -420,7 +420,7 @@ Read the notes for every release you skip over, not only the target release.
 | [HCC McpServer verdict changes](#hcc-mcpserver-verdict-changes)                    | You alert, filter or report on HCC's McpServer conditions, NetworkPolicy pass results, Secret informer metrics or log lines.                                                                                                                                                                                                                                                                                                                                                                                                                         |
 | [Numeric settings in plain digits](#numeric-settings-in-plain-digits)              | You set one of twelve HCC or mcp-host numeric variables to anything but plain digits, or `CLERUM_DYNAMIC_TOOLS_THRESHOLD` to an invalid value. The pod no longer starts.                                                                                                                                                                                                                                                                                                                                                                             |
 | [Desktop floor for the GFS watch](#desktop-floor-for-the-gfs-watch)                | You cut the first release that serves the GFS watch. Pass `--minimum-desktop-version` equal to that release, or older Desktop Apps lose live updates.                                                                                                                                                                                                                                                                                                                                                                                                |
-| [Channel attachments rollout order](#channel-attachments-rollout-order)            | You upgrade to the release with channel attachments. Roll mcp-host, then channel-reader, then workflow-approval-request-reader, and give `clerum-channel-reader-config` its two queue keys before or with the channel-reader image. A Slack app built by hand that is subscribed only to `app_mention` stops answering in channels, private channels and group DMs until it has the `message.channels`, `message.groups` and `message.mpim` subscriptions with their `*:history` scopes and is reinstalled; nothing is logged for the ignored event. |
+| [Channel attachments rollout order](#channel-attachments-rollout-order)            | You upgrade to the release with channel attachments. Roll mcp-host, then channel-reader, then workflow-approval-request-reader, and give `clerum-channel-reader-config` its two queue keys before or with the channel-reader image.                                                                                                                                                                                                                                                                                                                  |
 | [File-read hooks and `json_transform`](#file-read-hooks-and-json_transform)        | A `preToolUse` hook enforces your file-read policy by matching `file_read`. It does not see `json_transform {file}` reads.                                                                                                                                                                                                                                                                                                                                                                                                                           |
 
 #### Snippet runner Node permissions
@@ -863,22 +863,13 @@ Teams personal or group chat changes start when channel-reader rolls (step 2).
 The Slack channel thread change starts when workflow-approval-request-reader
 rolls (step 3).
 
-A Slack app built by hand that lacks the `message.channels` and `message.groups`
-bot event subscriptions, or the `channels:history` and `groups:history` bot
-scopes those events need, stops answering mentions in channels and private
-channels after this upgrade: an app subscribed only to `app_mention` does not
-answer new posts there. Subscribe to the events under **Event Subscriptions**
-and add the scopes together with `files:read` (see "Upgrading to file
-attachments" in the Slack how-to), then reinstall the app once (**Settings →
-Install App → Reinstall to Workspace**) and re-check the bot token. One
-reinstall grants every scope and event added before it; a scope added later
-needs another reinstall. Group DMs need `message.mpim` and `mpim:history` in
-the same way. Apps installed from the generated manifest already have the
-subscriptions and the history scopes.
-While workflow-approval-request-reader itself rolls
-to this release, a post that mentions the app after other text, or a mention
-with a file, can go unanswered, or be answered without its files, when Slack's
-two copies reach the old and the new pod; resend it.
+A Slack app installed before this release lacks the `files:read` bot scope:
+add it and reinstall the app (see "Upgrading to file attachments" in the Slack
+how-to). Until then text messages work and every shared file is reported to the
+user as not readable.
+While workflow-approval-request-reader itself rolls to this release, a Slack
+post with a file that a pod of the previous release receives can be answered
+without its files, because that release does not read Slack files; resend it.
 
 `clerum-channel-reader-config` gets `CLERUM_CONVERSATION_QUEUE_MAX_DEPTH` and
 `CLERUM_CONVERSATION_QUEUE_MAX_TOTAL` before, or together with, the new
