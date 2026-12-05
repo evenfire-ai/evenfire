@@ -46,7 +46,8 @@ const LIST_SQL = `
      WHERE $2::uuid IS NOT NULL AND ta.team_id = $2::uuid)
   SELECT s.host_ref, s.chat_id, s.title_ct, s.title_nonce, s.title_key_version,
          floor(EXTRACT(EPOCH FROM s.last_activity_at) * 1000)::bigint::text AS last_activity_ms,
-         s.turn_count, s.message_count, s.state, s.active_task_id, s.pending_approval
+         s.turn_count, s.message_count, s.state, s.active_task_id, s.pending_approval,
+         s.pending_connect_server, s.pending_connect_request_id
     FROM session_catalog s
    WHERE s.user_id = $1::uuid AND s.deleted_at IS NULL
      AND s.host_ref IN (SELECT agent_name FROM allowed)
@@ -72,6 +73,8 @@ type ListRow = {
   state: string | null
   active_task_id: string | null
   pending_approval: boolean
+  pending_connect_server: string | null
+  pending_connect_request_id: string | null
 }
 
 /**
@@ -115,6 +118,10 @@ export async function listSessionCatalogPage(
     state: row.state,
     activeTaskId: row.active_task_id,
     pendingApproval: row.pending_approval,
+    pendingConnect:
+      row.pending_connect_server === null
+        ? null
+        : { mcpServerName: row.pending_connect_server, requestId: row.pending_connect_request_id! },
   }))
   return { kind: 'page', page: buildSessionCatalogPage(rows, { ...query, limit: request.limit }) }
 }
