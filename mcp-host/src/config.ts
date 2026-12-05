@@ -1114,7 +1114,9 @@ export const config: Config = {
   // suspended session only blocks its OWN session's next tasks (it frees the
   // global concurrency slot in SessionProcessor), and the durable pending row is
   // still bounded by `pendingApprovalTtlMs` (7d) + the boot-time reaper.
-  agentApprovalTimeout: parseInt(getEnv('CLERUM_APPROVAL_TIMEOUT', '0')!, 10),
+  // Whole ms from 0 to the Node.js timer range; anything else stops the Host at
+  // config load.
+  agentApprovalTimeout: getExecutionLimit('CLERUM_APPROVAL_TIMEOUT', 0, true),
   pendingApprovalTtlMs:
     parseInt(getEnv('CLERUM_PENDING_APPROVAL_TTL_HOURS', '168')!, 10) * 3600 * 1000, // 7d default
 

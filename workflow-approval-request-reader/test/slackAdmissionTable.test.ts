@@ -1,8 +1,8 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { readFileSync } from 'node:fs'
 import { createServer as createHttpServer } from 'node:http'
 import type http from 'node:http'
 import type { AddressInfo } from 'node:net'
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { ReaderConfig } from '../src/config.js'
 
 vi.mock('../src/controlApiClient.js', () => ({
@@ -26,6 +26,18 @@ const SLACK_HEADERS = {
   'x-slack-signature': 'v0=fixture-signature',
 }
 const BOT = 'UBOTID'
+
+const BOT_USER_ID = BOT
+/**
+ * The mocked verify-signature answer for a target. Like control-api, it carries the bot
+ * user id only when the reader asks for it with `botIdentity: 'required'`.
+ */
+function slackTargetAnswer(target: Record<string, unknown>) {
+  return async (_cfg: unknown, params: { botIdentity: string }) => ({
+    ...target,
+    botUserId: params.botIdentity === 'required' ? BOT_USER_ID : null,
+  })
+}
 
 type CapturedHandoff = { path: string; body: Record<string, unknown> }
 
@@ -136,37 +148,6 @@ const AUTH_BOT = {
   team_id: 'T123',
   user_id: BOT,
 }
-// Not observed: every observed delivery carried authorizations[].user_id.
-const AUTH_WITHOUT_USER_ID = {
-  enterprise_id: null,
-  is_bot: true,
-  is_enterprise_install: false,
-  team_id: 'T123',
-}
-// Not observed: an authorization entry without the is_bot key.
-const AUTH_WITHOUT_IS_BOT = {
-  enterprise_id: null,
-  is_enterprise_install: false,
-  team_id: 'T123',
-  user_id: BOT,
-}
-// Not observed: the only authorization belongs to another workspace and its bot.
-const AUTH_FOREIGN_TEAM = {
-  enterprise_id: null,
-  is_bot: true,
-  is_enterprise_install: false,
-  team_id: 'T0FOREIGN',
-  user_id: 'U0FOREIGNBOT',
-}
-// An authorization of the target's workspace whose user is not a bot.
-const AUTH_NOT_BOT = {
-  enterprise_id: null,
-  is_bot: false,
-  is_enterprise_install: false,
-  team_id: 'T123',
-  user_id: 'U0HUMAN01',
-}
-
 function richTextBlocks(text: string): Array<Record<string, unknown>> {
   const elements: Array<Record<string, string>> = []
   for (const part of text.split(/(<@[A-Z0-9]+>)/)) {
@@ -282,7 +263,11 @@ function slackEvent(input: {
     case 'message':
       return message
     case 'thread_reply':
-      return { ...message, parent_user_id: 'U123', thread_ts: input.threadTs ?? '1710004000.000001' }
+      return {
+        ...message,
+        parent_user_id: 'U123',
+        thread_ts: input.threadTs ?? '1710004000.000001',
+      }
     case 'file_share':
       return {
         ...base,
@@ -417,16 +402,18 @@ afterEach(() => {
 // The target is resolved on every webhook request, so a case can switch the mode
 // between two posts on the same server.
 function setTargetMode(replyOnlyWhenMentioned: boolean): void {
-  verifySlackTargetSignature.mockResolvedValue({
-    ok: true,
-    hostRef: 'test-host',
-    communicationChannelRef: 'channels/slack-cc',
-    providerWorkspaceId: 'T123',
-    replyInThreads: false,
-    replyOnlyWhenMentioned,
-    channelName: 'slack-cc',
-    channelNamespace: 'channels',
-  })
+  verifySlackTargetSignature.mockImplementation(
+    slackTargetAnswer({
+      ok: true,
+      hostRef: 'test-host',
+      communicationChannelRef: 'channels/slack-cc',
+      providerWorkspaceId: 'T123',
+      replyInThreads: false,
+      replyOnlyWhenMentioned,
+      channelName: 'slack-cc',
+      channelNamespace: 'channels',
+    })
+  )
 }
 
 async function withServer(
@@ -474,7 +461,10 @@ function post(
 // The message the target admits on the same server, posted after every refused envelope:
 // a plain message when no mention is required or in a DM, a message that mentions the bot
 // in a mention-gated channel.
-function livenessPost(replyOnlyWhenMentioned: boolean, channel: string): Post & { content: string } {
+function livenessPost(
+  replyOnlyWhenMentioned: boolean,
+  channel: string
+): Post & { content: string } {
   const mentionGated = replyOnlyWhenMentioned && !channel.startsWith('D')
   const text = mentionGated ? `<@${BOT}> liveness check` : 'liveness check'
   return { ...post('ok', { shape: 'message', channel, text }), content: 'liveness check' }
@@ -538,21 +528,27 @@ const ADMISSION_ROWS: AdmissionRow[] = [
     title: 'no mention required, channel, app_mention: refused',
     replyOnlyWhenMentioned: M0,
     channel: 'C123',
-    posts: () => [post('ignored', { shape: 'app_mention', channel: 'C123', text: `<@${BOT}> hola` })],
+    posts: () => [
+      post('ignored', { shape: 'app_mention', channel: 'C123', text: `<@${BOT}> hola` }),
+    ],
     admitted: null,
   },
   {
     title: 'no mention required, private channel, app_mention: refused',
     replyOnlyWhenMentioned: M0,
     channel: 'G123',
-    posts: () => [post('ignored', { shape: 'app_mention', channel: 'G123', text: `<@${BOT}> hola` })],
+    posts: () => [
+      post('ignored', { shape: 'app_mention', channel: 'G123', text: `<@${BOT}> hola` }),
+    ],
     admitted: null,
   },
   {
     title: 'no mention required, DM, app_mention: refused',
     replyOnlyWhenMentioned: M0,
     channel: 'D123',
-    posts: () => [post('ignored', { shape: 'app_mention', channel: 'D123', text: `<@${BOT}> hola` })],
+    posts: () => [
+      post('ignored', { shape: 'app_mention', channel: 'D123', text: `<@${BOT}> hola` }),
+    ],
     admitted: null,
   },
   {
@@ -586,25 +582,46 @@ const ADMISSION_ROWS: AdmissionRow[] = [
     admitted: { kind: 'slack.message', content: 'hola', attachments: 0 },
   },
   {
-    title: 'mention required, channel, message with a trailing bot mention: mention stripped',
+    // #1699: a message is admitted only when it starts with the bot mention; the
+    // app_mention copy of the same post is admitted and keeps a later mention.
+    title:
+      'mention required, channel, post with a trailing bot mention: the app_mention copy, mention kept',
     replyOnlyWhenMentioned: M1,
     channel: 'C123',
-    posts: () => [post('ok', { shape: 'message', channel: 'C123', text: `hola <@${BOT}>` })],
-    admitted: { kind: 'slack.message', content: 'hola', attachments: 0 },
+    posts: () => {
+      const message = nextIds()
+      const appMention = { ...nextIds(), ts: message.ts, clientMsgId: message.clientMsgId }
+      return [
+        post('ignored', { shape: 'message', channel: 'C123', text: `hola <@${BOT}>` }, message),
+        post('ok', { shape: 'app_mention', channel: 'C123', text: `hola <@${BOT}>` }, appMention),
+      ]
+    },
+    admitted: { kind: 'slack.message', content: `hola <@${BOT}>`, attachments: 0 },
   },
   {
-    title: 'mention required, private channel, message with a leading bot mention: mention stripped',
+    title:
+      'mention required, private channel, message with a leading bot mention: mention stripped',
     replyOnlyWhenMentioned: M1,
     channel: 'G123',
     posts: () => [post('ok', { shape: 'message', channel: 'G123', text: `<@${BOT}> hola` })],
     admitted: { kind: 'slack.message', content: 'hola', attachments: 0 },
   },
   {
-    title: 'mention required, private channel, message with a trailing bot mention: mention stripped',
+    // #1699: a message is admitted only when it starts with the bot mention; the
+    // app_mention copy of the same post is admitted and keeps a later mention.
+    title:
+      'mention required, private channel, post with a trailing bot mention: the app_mention copy, mention kept',
     replyOnlyWhenMentioned: M1,
     channel: 'G123',
-    posts: () => [post('ok', { shape: 'message', channel: 'G123', text: `hola <@${BOT}>` })],
-    admitted: { kind: 'slack.message', content: 'hola', attachments: 0 },
+    posts: () => {
+      const message = nextIds()
+      const appMention = { ...nextIds(), ts: message.ts, clientMsgId: message.clientMsgId }
+      return [
+        post('ignored', { shape: 'message', channel: 'G123', text: `hola <@${BOT}>` }, message),
+        post('ok', { shape: 'app_mention', channel: 'G123', text: `hola <@${BOT}>` }, appMention),
+      ]
+    },
+    admitted: { kind: 'slack.message', content: `hola <@${BOT}>`, attachments: 0 },
   },
   {
     title: 'mention required, channel, thread reply with a bot mention: stripped, thread kept',
@@ -626,7 +643,8 @@ const ADMISSION_ROWS: AdmissionRow[] = [
     },
   },
   {
-    title: 'mention required, channel, file_share whose text is only the bot mention: files, empty content',
+    title:
+      'mention required, channel, file_share whose text is only the bot mention: files, empty content',
     replyOnlyWhenMentioned: M1,
     channel: 'C123',
     posts: () => [post('ok', { shape: 'file_share', channel: 'C123', text: `<@${BOT}>` })],
@@ -661,30 +679,32 @@ const ADMISSION_ROWS: AdmissionRow[] = [
     admitted: { kind: 'slack.message', content: '/deny', attachments: 0 },
   },
   {
-    title: 'mention required, channel, app_mention: refused',
+    title: 'mention required, channel, app_mention: one handoff, leading mention stripped',
     replyOnlyWhenMentioned: M1,
     channel: 'C123',
-    posts: () => [post('ignored', { shape: 'app_mention', channel: 'C123', text: `<@${BOT}> hola` })],
-    admitted: null,
+    posts: () => [post('ok', { shape: 'app_mention', channel: 'C123', text: `<@${BOT}> hola` })],
+    admitted: { kind: 'slack.message', content: 'hola', attachments: 0 },
   },
   {
-    title: 'mention required, private channel, app_mention: refused',
+    title: 'mention required, private channel, app_mention: one handoff, leading mention stripped',
     replyOnlyWhenMentioned: M1,
     channel: 'G123',
-    posts: () => [post('ignored', { shape: 'app_mention', channel: 'G123', text: `<@${BOT}> hola` })],
-    admitted: null,
+    posts: () => [post('ok', { shape: 'app_mention', channel: 'G123', text: `<@${BOT}> hola` })],
+    admitted: { kind: 'slack.message', content: 'hola', attachments: 0 },
   },
   {
-    title: 'mention required, channel, app_mention with files: refused',
+    title:
+      'mention required, channel, app_mention with files: attachment handoff, mention stripped',
     replyOnlyWhenMentioned: M1,
     channel: 'C123',
     posts: () => [
-      post('ignored', { shape: 'app_mention_files', channel: 'C123', text: `<@${BOT}> look` }),
+      post('ok', { shape: 'app_mention_files', channel: 'C123', text: `<@${BOT}> look` }),
     ],
-    admitted: null,
+    admitted: { kind: 'slack.attachment-message.v1', content: 'look', attachments: 2 },
   },
   {
-    title: 'mention required, channel, post that is only the bot mention: message and app_mention refused',
+    title:
+      'mention required, channel, post that is only the bot mention: message and app_mention refused',
     replyOnlyWhenMentioned: M1,
     channel: 'C123',
     posts: () => {
@@ -698,54 +718,20 @@ const ADMISSION_ROWS: AdmissionRow[] = [
     admitted: null,
   },
   {
-    title: 'mention required, channel, no authorization user id, leading mention: message admitted, app_mention refused',
+    // Both copies of one post share the client_msg_id, so the first one is handed off
+    // and the other is dropped as a duplicate.
+    title:
+      'mention required, channel, post with a leading bot mention: app_mention and message copies give one handoff',
     replyOnlyWhenMentioned: M1,
     channel: 'C123',
     posts: () => {
       const message = nextIds()
       const appMention = { ...nextIds(), ts: message.ts, clientMsgId: message.clientMsgId }
-      const authorizations = [AUTH_WITHOUT_USER_ID]
       return [
-        post(
-          'ignored',
-          { shape: 'app_mention', channel: 'C123', text: `<@${BOT}> hola`, authorizations },
-          appMention
-        ),
-        post(
-          'ok',
-          { shape: 'message', channel: 'C123', text: `<@${BOT}> hola`, authorizations },
-          message
-        ),
+        post('ok', { shape: 'app_mention', channel: 'C123', text: `<@${BOT}> hola` }, appMention),
+        post('ignored', { shape: 'message', channel: 'C123', text: `<@${BOT}> hola` }, message),
       ]
     },
-    admitted: { kind: 'slack.message', content: 'hola', attachments: 0 },
-  },
-  {
-    title: 'mention required, channel, no authorization user id, trailing mention: refused',
-    replyOnlyWhenMentioned: M1,
-    channel: 'C123',
-    posts: () => [
-      post('ignored', {
-        shape: 'message',
-        channel: 'C123',
-        text: `hola <@${BOT}>`,
-        authorizations: [AUTH_WITHOUT_USER_ID],
-      }),
-    ],
-    admitted: null,
-  },
-  {
-    title: 'mention required, channel, authorization without is_bot, trailing mention: mention stripped',
-    replyOnlyWhenMentioned: M1,
-    channel: 'C123',
-    posts: () => [
-      post('ok', {
-        shape: 'message',
-        channel: 'C123',
-        text: `hola <@${BOT}>`,
-        authorizations: [AUTH_WITHOUT_IS_BOT],
-      }),
-    ],
     admitted: { kind: 'slack.message', content: 'hola', attachments: 0 },
   },
   {
@@ -761,7 +747,9 @@ const ADMISSION_ROWS: AdmissionRow[] = [
     title: 'mention required, channel, me_message with a bot mention: refused',
     replyOnlyWhenMentioned: M1,
     channel: 'C123',
-    posts: () => [post('ignored', { shape: 'me_message', channel: 'C123', text: `<@${BOT}> waves` })],
+    posts: () => [
+      post('ignored', { shape: 'me_message', channel: 'C123', text: `<@${BOT}> waves` }),
+    ],
     admitted: null,
   },
   {
@@ -786,28 +774,27 @@ const ADMISSION_ROWS: AdmissionRow[] = [
     admitted: { kind: 'slack.attachment-message.v1', content: 'see files', attachments: 2 },
   },
   {
-    title: 'mention required, DM, app_mention: refused',
+    title: 'mention required, DM, app_mention: one handoff, leading mention stripped',
     replyOnlyWhenMentioned: M1,
     channel: 'D123',
-    posts: () => [post('ignored', { shape: 'app_mention', channel: 'D123', text: `<@${BOT}> hola` })],
-    admitted: null,
+    posts: () => [post('ok', { shape: 'app_mention', channel: 'D123', text: `<@${BOT}> hola` })],
+    admitted: { kind: 'slack.message', content: 'hola', attachments: 0 },
   },
   {
-    // Not observed: no delivery of an app_mention in a DM was observed. The row above is
-    // refused by normalizeSlackMessage; this one carries `edited`, passes it and reaches
-    // the DM branch of slackCanUseEvent.
-    title: 'mention required, DM, edited app_mention: refused',
+    // Not observed: Slack documents that DM messages are not dispatched via app_mention.
+    // The DM branch of slackCanUseEvent admits one, edited or not.
+    title: 'mention required, DM, edited app_mention: one handoff, leading mention stripped',
     replyOnlyWhenMentioned: M1,
     channel: 'D123',
     posts: () => [
-      post('ignored', {
+      post('ok', {
         shape: 'app_mention',
         channel: 'D123',
         text: `<@${BOT}> hola edited`,
         edited: true,
       }),
     ],
-    admitted: null,
+    admitted: { kind: 'slack.message', content: 'hola edited', attachments: 0 },
   },
   {
     title: 'mention required, channel, retry of the same envelope: one handoff',
@@ -851,7 +838,10 @@ describe('admission table: mode × channel × event × subtype × bot id', () =>
 
       expect(posts.every(item => item.answer === 'ignored')).toBe(true)
       const liveness = livenessPost(row.replyOnlyWhenMentioned, row.channel)
-      expect(await postSlack(server, liveness.envelope)).toEqual({ status: 200, body: { ok: true } })
+      expect(await postSlack(server, liveness.envelope)).toEqual({
+        status: 200,
+        body: { ok: true },
+      })
       await waitForCount(received, 1)
       expect(received).toHaveLength(1)
       expect(received[0]!.body.providerMessageTs).toBe(liveness.ts)
@@ -905,8 +895,12 @@ it('the handoff body for a file message with a stripped mention equals the contr
     await waitForCount(received, 2)
 
     expect(received).toHaveLength(2)
-    const fileBody = received.find(item => item.body.providerMessageTs === '1710009000.000002')!.body
-    const plainBody = received.find(item => item.body.providerMessageTs === '1710009000.000001')!.body
+    const fileBody = received.find(
+      item => item.body.providerMessageTs === '1710009000.000002'
+    )!.body
+    const plainBody = received.find(
+      item => item.body.providerMessageTs === '1710009000.000001'
+    )!.body
     expect(fileBody).toEqual(fileVector)
     expect(plainBody).toEqual(plainVector)
     expect(fileBody.slackEventKind).toBe('event_callback')
@@ -917,15 +911,15 @@ it('the handoff body for a file message with a stripped mention equals the contr
   })
 })
 
-it('an edited app_mention is admitted in a mention-gated channel', async () => {
+it('an app_mention is admitted in a mention-gated channel only, and its edit is the same post', async () => {
   // Shape of an observed edit that added a mention: an app_mention that carries
   // `edited`, with the original post's ts and client_msg_id.
   const ids = nextIds()
   const edited = slackEnvelope({
     shape: 'app_mention',
     channel: 'C123',
-    // A user mention first and the bot mention later, so the bot-id strip and the
-    // leading-mention strip give different content.
+    // A user mention first and the bot mention later: #1699 removes only a leading
+    // bot mention, so the content keeps both.
     text: `<@U0OTHER> please <@${BOT}> summarize`,
     ids,
     edited: true,
@@ -950,23 +944,23 @@ it('an edited app_mention is admitted in a mention-gated channel', async () => {
     })
 
     setTargetMode(M1)
-    expect(await postSlack(server, notEdited)).toEqual({
-      status: 200,
-      body: { ok: true, ignored: true },
-    })
+    expect(await postSlack(server, notEdited)).toEqual({ status: 200, body: { ok: true } })
     expect(await postSlack(server, mentionOnly)).toEqual({
       status: 200,
       body: { ok: true, ignored: true },
     })
-    expect(await postSlack(server, edited)).toEqual({ status: 200, body: { ok: true } })
+    // The edit carries the original post's client_msg_id: one provider event, one handoff.
+    expect(await postSlack(server, edited)).toEqual({
+      status: 200,
+      body: { ok: true, ignored: true },
+    })
 
     await waitForCount(received, 1)
     expect(received).toHaveLength(1)
     const body = received[0]!.body
-    expect(body.content).toBe('<@U0OTHER> please summarize')
     expect(body).toMatchObject({
       kind: 'slack.message',
-      content: '<@U0OTHER> please summarize',
+      content: `<@U0OTHER> please <@${BOT}> summarize`,
       providerChannelId: 'C123',
       providerMessageTs: ids.ts,
       providerEventId: `slack:T123:C123:${ids.clientMsgId}`,
@@ -974,92 +968,6 @@ it('an edited app_mention is admitted in a mention-gated channel', async () => {
     })
     expect('slackEventType' in body).toBe(false)
     expect(received.some(item => item.body.providerMessageTs === mentionOnlyIds.ts)).toBe(false)
-  })
-})
-
-it('an authorization of another team does not decide the mention gate', async () => {
-  const cases = {
-    foreignLeading: post('ok', {
-      shape: 'message',
-      channel: 'C123',
-      text: `<@${BOT}> hola`,
-      authorizations: [AUTH_FOREIGN_TEAM],
-    }),
-    foreignTrailing: post('ignored', {
-      shape: 'message',
-      channel: 'C123',
-      text: `hola <@${BOT}>`,
-      authorizations: [AUTH_FOREIGN_TEAM],
-    }),
-    targetTrailing: post('ok', {
-      shape: 'message',
-      channel: 'C123',
-      text: `hola <@${BOT}>`,
-      authorizations: [AUTH_BOT],
-    }),
-    foreignOtherLeading: post('ok', {
-      shape: 'message',
-      channel: 'C123',
-      text: '<@UOTHER> hola',
-      authorizations: [AUTH_FOREIGN_TEAM],
-    }),
-    foreignOtherVerify: post('ok', {
-      shape: 'message',
-      channel: 'C123',
-      text: '<@UOTHER> verify 123456',
-      authorizations: [AUTH_FOREIGN_TEAM],
-    }),
-    notBotLeading: post('ok', {
-      shape: 'message',
-      channel: 'C123',
-      text: `<@${BOT}> hola`,
-      authorizations: [AUTH_NOT_BOT],
-    }),
-    notBotTrailing: post('ignored', {
-      shape: 'message',
-      channel: 'C123',
-      text: `hola <@${BOT}>`,
-      authorizations: [AUTH_NOT_BOT],
-    }),
-  }
-
-  await withServer(M1, async ({ server, received }) => {
-    for (const item of Object.values(cases)) {
-      expect(await postSlack(server, item.envelope)).toEqual({
-        status: 200,
-        body: item.answer === 'ok' ? { ok: true } : { ok: true, ignored: true },
-      })
-    }
-
-    await waitForCount(received, 5)
-    expect(received).toHaveLength(5)
-    const byTs = (ts: string) => received.filter(item => item.body.providerMessageTs === ts)
-
-    // The leading cases arrived on the same server and target as the refused ones.
-    expect(byTs(cases.foreignLeading.ts)).toHaveLength(1)
-    expect(byTs(cases.foreignLeading.ts)[0]!.body).toMatchObject({
-      kind: 'slack.message',
-      content: 'hola',
-    })
-    expect(byTs(cases.targetTrailing.ts)[0]!.body).toMatchObject({
-      kind: 'slack.message',
-      content: 'hola',
-    })
-    expect(byTs(cases.foreignOtherLeading.ts)[0]!.body).toMatchObject({
-      kind: 'slack.message',
-      content: 'hola',
-    })
-    expect(byTs(cases.foreignOtherVerify.ts)[0]!.body).toMatchObject({
-      kind: 'slack.enrollment',
-      nonce: '123456',
-    })
-    expect(byTs(cases.notBotLeading.ts)[0]!.body).toMatchObject({
-      kind: 'slack.message',
-      content: 'hola',
-    })
-    expect(byTs(cases.foreignTrailing.ts)).toHaveLength(0)
-    expect(byTs(cases.notBotTrailing.ts)).toHaveLength(0)
-    for (const item of received) expect('slackEventType' in item.body).toBe(false)
   })
 })
 
@@ -1118,9 +1026,10 @@ it('thread_broadcast is admitted like a message', async () => {
 
   await withServer(M1, async ({ server, received }) => {
     const mentionIds = nextIds()
-    // Slack delivers the same reply a second time as an app_mention with its own event id.
+    // Slack delivers the same reply a second time as an app_mention with its own event id
+    // and the same client_msg_id: the first copy is handed off, the second is a duplicate.
     const appMentionCopy = post(
-      'ignored',
+      'ok',
       {
         shape: 'app_mention_thread_broadcast',
         channel: 'C123',
@@ -1136,7 +1045,7 @@ it('thread_broadcast is admitted like a message', async () => {
       threadTs,
     })
     const withMention = post(
-      'ok',
+      'ignored',
       { shape: 'thread_broadcast', channel: 'C123', text: `<@${BOT}> hello channel`, threadTs },
       mentionIds
     )
@@ -1147,7 +1056,7 @@ it('thread_broadcast is admitted like a message', async () => {
       })
     }
 
-    // The mentioned reply arrived on the same server that refused the other two.
+    // The mentioned reply arrived once, on the same server that refused the other two.
     await waitForCount(received, 1)
     expect(received).toHaveLength(1)
     expect(received[0]!.body).toMatchObject({
@@ -1165,13 +1074,20 @@ it('thread_broadcast is admitted like a message', async () => {
 it('enrollment verdicts are unchanged', async () => {
   await withServer(M1, async ({ server, received }) => {
     const admitted = [
-      { item: post('ok', { shape: 'message', channel: 'D123', text: 'verify 111111' }), nonce: '111111' },
+      {
+        item: post('ok', { shape: 'message', channel: 'D123', text: 'verify 111111' }),
+        nonce: '111111',
+      },
       {
         item: post('ok', { shape: 'message', channel: 'C123', text: `<@${BOT}> verify 222222` }),
         nonce: '222222',
       },
       {
-        item: post('ok', { shape: 'app_mention', channel: 'C123', text: `<@${BOT}> verify 333333` }),
+        item: post('ok', {
+          shape: 'app_mention',
+          channel: 'C123',
+          text: `<@${BOT}> verify 333333`,
+        }),
         nonce: '333333',
       },
       {

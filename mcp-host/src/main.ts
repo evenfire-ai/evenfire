@@ -2803,9 +2803,11 @@ async function handleTaskResult(
 /**
  * Phase 6: Handle approval/denial decisions from /approve and /deny endpoints.
  */
-async function handleApprovalDecision(
-  decision: ApprovalDecision
-): Promise<{ success: boolean; error?: string }> {
+async function handleApprovalDecision(decision: ApprovalDecision): Promise<{
+  success: boolean
+  error?: string
+  code?: 'denial_not_saved' | 'approval_not_pending'
+}> {
   if (!agent) {
     return { success: false, error: 'Agent not initialized' }
   }

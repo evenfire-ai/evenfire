@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { format } from 'node:util'
 // ── Import under test ─────────────────────────────────────────────────────────
 
 import { SlackAdapter } from '../../src/channels/slack.js'
@@ -141,6 +142,32 @@ describe('SlackAdapter — connect()', () => {
       },
     })
     expect(download).toMatchObject({ ok: false, code: 'provider_not_connected' })
+  })
+
+  it('logs a connect failure without the request headers', async () => {
+    const marker = 'xoxb-probe-marker-not-a-secret'
+    const transportError = Object.assign(new Error('connect ECONNREFUSED'), {
+      code: 'slack_webapi_request_error',
+      original: { request: { _header: `Authorization: Bearer ${marker}\r\n` } },
+    })
+    const { WebClient } = await import('@slack/web-api')
+    vi.mocked(WebClient).mockImplementationOnce(function () {
+      const instance = {
+        auth: { test: vi.fn().mockRejectedValue(transportError) },
+        conversations: { history: vi.fn(), list: vi.fn() },
+        users: { info: vi.fn() },
+        chat: { postMessage: vi.fn() },
+      }
+      slackState.instances.push(instance as never)
+      return instance as never
+    })
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+    const adapter = new SlackAdapter()
+    await adapter.connect({ slackBotToken: marker })
+    const printed = errorSpy.mock.calls.map(call => format(...call)).join('\n')
+    expect(printed).toContain('slack_webapi_request_error')
+    expect(printed).not.toContain(marker)
+    expect(printed).not.toMatch(/authorization:\s*bearer/i)
   })
 })
 
@@ -872,6 +899,28 @@ describe('SlackAdapter — sendMessage()', () => {
     })
   })
 
+  it('logs a Slack API error with the run id and rejects the edit', async () => {
+    const adapter = new SlackAdapter()
+    await adapter.connect({ slackBotToken: TEST_TOKEN })
+    const client = slackState.instances[0]!
+    client.chat.update.mockRejectedValueOnce(
+      Object.assign(new Error('msg_too_long'), { data: { error: 'msg_too_long' } })
+    )
+    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+
+    try {
+      await expect(
+        adapter.editMessage('C12345', '1234567890.000001', 'x'.repeat(5000), { runId: 'task-long' })
+      ).rejects.toThrow('msg_too_long')
+      const logged = consoleError.mock.calls.map(call => String(call[0])).join('\n')
+      expect(logged).toContain('task-long')
+      expect(logged).toContain('msg_too_long')
+      expect(logged).toContain('chat.update')
+    } finally {
+      consoleError.mockRestore()
+    }
+  })
+
   it('uploads workflow result documents to Slack files', async () => {
     const adapter = new SlackAdapter()
     await adapter.connect({ slackBotToken: TEST_TOKEN })
@@ -983,6 +1032,121 @@ describe('SlackAdapter — sendMessage()', () => {
       })
     )
     expect(client.files.uploadV2).not.toHaveBeenCalled()
+  })
+
+  it('throws when a run reply cannot be posted and stays soft without a run id', async () => {
+    const disconnected = new SlackAdapter()
+    await expect(
+      disconnected.sendMessage('C12345', 'hello', undefined, undefined, { runId: 'task-1' })
+    ).rejects.toThrow('slack_not_connected')
+    await expect(disconnected.sendMessage('C12345', 'hello')).resolves.toBeUndefined()
+
+    const adapter = new SlackAdapter()
+    await adapter.connect({ slackBotToken: TEST_TOKEN })
+    const client = slackState.instances[0]!
+    client.chat.postMessage.mockResolvedValueOnce({ ok: true })
+    await expect(
+      adapter.sendMessage('C12345', 'hello', undefined, undefined, { runId: 'task-1' })
+    ).rejects.toThrow('slack_post_failed')
+    client.chat.postMessage.mockResolvedValueOnce({ ok: true })
+    await expect(adapter.sendMessage('C12345', 'hello')).resolves.toBeUndefined()
+
+    await expect(
+      adapter.sendMessage('C12345', '   ', undefined, undefined, { runId: 'task-1' })
+    ).resolves.toBeUndefined()
+
+    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+    try {
+      await expect(
+        adapter.sendMessage('general', 'hello', undefined, undefined, { runId: 'task-1' })
+      ).rejects.toThrow('slack_channel_unresolved')
+      await expect(adapter.sendMessage('general', 'hello')).resolves.toBeUndefined()
+    } finally {
+      consoleError.mockRestore()
+    }
+  })
+
+  it('a ratelimited Slack call is made once and rethrown', async () => {
+    const adapter = new SlackAdapter()
+    await adapter.connect({ slackBotToken: TEST_TOKEN })
+    const client = slackState.instances[0]!
+    const armedSecondAnswer = { ok: true, ts: 'armed-second-answer' }
+    client.chat.update
+      .mockRejectedValueOnce(
+        Object.assign(new Error('ratelimited'), {
+          data: { error: 'ratelimited' },
+          retryAfter: 0,
+        })
+      )
+      .mockResolvedValueOnce(armedSecondAnswer)
+
+    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+    try {
+      await expect(
+        adapter.editMessage('C12345', '1234567890.000001', 'hello', { runId: 'task-1' })
+      ).rejects.toThrow('ratelimited')
+      expect(client.chat.update).toHaveBeenCalledTimes(1)
+      const apiErrors = consoleError.mock.calls
+        .map(call => String(call[0]))
+        .filter(line => line.includes('"slack_api_error"'))
+        .map(line => JSON.parse(line) as Record<string, unknown>)
+      expect(apiErrors).toEqual([
+        {
+          level: 'error',
+          msg: 'slack_api_error',
+          taskId: 'task-1',
+          op: 'chat.update',
+          messageTs: '1234567890.000001',
+          code: 'ratelimited',
+        },
+      ])
+    } finally {
+      consoleError.mockRestore()
+    }
+    // Liveness: the second answer is still armed, so nothing retried the call.
+    await expect(client.chat.update()).resolves.toBe(armedSecondAnswer)
+  })
+
+  it('uploads a text snippet through files.uploadV2 and does not post it', async () => {
+    const adapter = new SlackAdapter()
+    await adapter.connect({ slackBotToken: TEST_TOKEN })
+    const client = slackState.instances[0]!
+    const fence = '```\n' + 'x'.repeat(5_000) + '\n```'
+
+    await adapter.uploadTextSnippet('C12345', fence, 'reply-part-1.txt', '170.0001', 'task-long')
+
+    expect(client.files.uploadV2).toHaveBeenCalledWith(
+      expect.objectContaining({
+        channel_id: 'C12345',
+        thread_ts: '170.0001',
+        file_uploads: [
+          expect.objectContaining({
+            filename: 'reply-part-1.txt',
+            title: 'reply-part-1.txt',
+            file: Buffer.from(fence, 'utf8'),
+          }),
+        ],
+      })
+    )
+    expect(client.chat.postMessage).not.toHaveBeenCalled()
+  })
+
+  it("uploads a snippet's bytes unescaped", async () => {
+    const adapter = new SlackAdapter()
+    await adapter.connect({ slackBotToken: TEST_TOKEN })
+    const client = slackState.instances[0]!
+    const rawFence = '```\nif (a < b && c > d) {\n' + 'x'.repeat(5_000) + '\n}\n```'
+    // Liveness: the fence holds characters Slack escapes in message text.
+    expect(rawFence).toMatch(/[&<>]/)
+
+    await adapter.uploadTextSnippet('C12345', rawFence, 'reply-part-2.txt', '170.0001', 'task-raw')
+
+    expect(client.files.uploadV2).toHaveBeenCalledTimes(1)
+    const upload = client.files.uploadV2.mock.calls[0]?.[0] as {
+      file_uploads: Array<{ file: Buffer }>
+    }
+    expect(upload.file_uploads).toHaveLength(1)
+    expect(upload.file_uploads[0]?.file.equals(Buffer.from(rawFence, 'utf8'))).toBe(true)
   })
 })
 

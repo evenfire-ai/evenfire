@@ -12,6 +12,8 @@ const BOT_SCOPES = [
   'files:read',
   'files:write',
   'users:read',
+  // Labels the app as an agent in Slack and gives it the agent entry point.
+  'assistant:write',
 ]
 
 const BOT_EVENTS = [
@@ -20,7 +22,16 @@ const BOT_EVENTS = [
   'message.groups',
   'message.im',
   'message.mpim',
+  // Slack asks agent apps to subscribe to it. The reader acknowledges it and does
+  // nothing else.
+  'app_home_opened',
 ]
+
+/**
+ * Slack requires `agent_description` whenever `agent_view` is present, at most 300
+ * characters.
+ */
+const AGENT_DESCRIPTION = 'Answers messages and requests workflow approvals in Slack.'
 
 /**
  * A double-quoted YAML scalar, always. Quoting only what looks unsafe leaves the
@@ -54,6 +65,11 @@ export function canGenerateSlackAppManifest(requestUrl: string | null | undefine
  * events URL leaves approval buttons silently dead, because Slack blocks the
  * click client-side and nothing reaches the cluster.
  *
+ * The app is created as an agent app (`agent_view` plus `assistant:write`). Slack
+ * says "New apps can only use `agent_view`"; the legacy `assistant_view` is not
+ * used. Agent conversations happen in the Messages tab, which `app_home` keeps
+ * enabled.
+ *
  * `requestUrl` must be absolute. Slack rejects a relative `request_url`, so
  * callers render a warning instead of a manifest when they only have a path.
  */
@@ -69,6 +85,8 @@ features:
   bot_user:
     display_name: ${name}
     always_online: false
+  agent_view:
+    agent_description: ${yamlScalar(AGENT_DESCRIPTION)}
 oauth_config:
   scopes:
     bot:

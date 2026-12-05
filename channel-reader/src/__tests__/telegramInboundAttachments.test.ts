@@ -1192,7 +1192,7 @@ describe('Telegram reset flushes buffered albums (R1-L8)', () => {
     await expect(adapter.connect({ telegramBotToken: TEST_TOKEN })).rejects.toThrow(
       'Telegram bot did not report startup'
     )
-    expect(errorSpy).toHaveBeenCalledWith('[Telegram] Failed to initialize bot:', expect.any(Error))
+    expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining('"msg":"telegram_init_failed"'))
     expect(errorSpy).not.toHaveBeenCalledWith('[Telegram] Failed to start bot:', expect.anything())
     expect(vi.getTimerCount()).toBe(0)
 

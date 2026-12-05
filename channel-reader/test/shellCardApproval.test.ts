@@ -291,7 +291,6 @@ describe('shell card approval handler', () => {
       streamCalls[0]!.fireSuspended({
         taskId: `task-flag-${channel}`,
         requestId: `approval-flag-${channel}`,
-        toolName: 'shell_exec',
         displayName: 'Shell',
         reason: 'approval_required',
         shellCard: { channelCommandOffered: false, desktopCommandOffered: true },
@@ -358,7 +357,6 @@ describe('shell card approval handler', () => {
       streamCalls[0]!.fireSuspended({
         taskId,
         requestId: `approval-${taskId}`,
-        toolName: 'shell_exec',
         displayName: 'Shell',
         reason: 'approval_required',
         shellCard: OFFERED,

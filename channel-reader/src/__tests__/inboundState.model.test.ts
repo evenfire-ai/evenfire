@@ -26,6 +26,7 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import fc from 'fast-check'
+import { channelRunErrorText } from '../channels/slackText'
 import { config } from '../config'
 import type { SlackMessageHandoff } from '../handoffServer'
 import { ChannelReader, type ChannelReaderOptions } from '../main'
@@ -77,7 +78,11 @@ const PROVIDER_TARGET = {
 const EVENT_KEYS = 6
 const eventSender = (k: number) => `U${k % 3}`
 const eventTs = (k: number) => `1764500000.00010${k}`
-const eventDedupeKey = (k: number) => `provider:slack:T1:C1:${eventTs(k)}`
+// The approval reader gives every copy of one post one event id (client_msg_id,
+// else ts: normalizeSlackMessage in workflow-approval-request-reader/src/
+// decisionHandler.ts); the record is scoped to the receiving channel
+// (providerEventDedupeKey in src/main.ts).
+const eventDedupeKey = (k: number) => `provider:channels/slack-cc:ev-${k}-message`
 /** Task senders are disjoint from event senders: an unresolved event clears its sender's approval. */
 const TASK_SENDERS = ['UT0', 'UT1'] as const
 const TELEGRAM_CHATS = [
@@ -459,6 +464,7 @@ function messageHandoff(k: number, params: KeyParams): SlackMessageHandoff {
   )
   return {
     kind: descriptors.length > 0 ? 'slack.attachment-message.v1' : 'slack.message',
+    mentionedTargetBot: false,
     content: params.text[k],
     providerUserId: eventSender(k),
     providerWorkspaceId: 'T1',
@@ -479,6 +485,7 @@ function textHandoff(
 ): SlackMessageHandoff {
   return {
     kind: 'slack.message',
+    mentionedTargetBot: false,
     content,
     providerUserId: sender,
     providerWorkspaceId: 'T1',
@@ -488,6 +495,18 @@ function textHandoff(
     slackEventKind: 'event_callback',
     providerTarget: PROVIDER_TARGET,
   }
+}
+
+// An approval command in a shared Slack channel decides only when it addresses the
+// bot (#1699): the reader hands it off with the leading mention stripped and
+// `mentionedTargetBot: true`, as in the reader's slack-message-handoff-body fixture.
+function decisionHandoff(
+  sender: string,
+  ts: string,
+  command: string,
+  eventId: string
+): SlackMessageHandoff {
+  return { ...textHandoff(sender, ts, command, eventId), mentionedTargetBot: true }
 }
 
 type Cmd = fc.AsyncCommand<Model, World>
@@ -532,8 +551,8 @@ class RedeliverCmd implements Cmd {
 }
 
 /**
- * Another `message` handoff for the same post under its own event id (a Slack
- * retry served by another webhook replica): the same `ts`, one file descriptor,
+ * Another `message` handoff for the same post (a Slack retry served by another
+ * webhook replica): the post's event id and `ts`, one file descriptor,
  * delivered through `handleSlackHandoff`.
  */
 class SlackSameTsCmd implements Cmd {
@@ -547,11 +566,12 @@ class SlackSameTsCmd implements Cmd {
     applySlackDelivery(m, this.k, true)
     const handoff: SlackMessageHandoff = {
       kind: 'slack.attachment-message.v1',
+      mentionedTargetBot: false,
       content: '',
       providerUserId: eventSender(this.k),
       providerWorkspaceId: 'T1',
       providerChannelId: 'C1',
-      providerEventId: `ev-${this.k}-same-ts`,
+      providerEventId: `ev-${this.k}-message`,
       providerMessageTs: eventTs(this.k),
       slackEventKind: 'event_callback',
       attachments: Array.from({ length: count }, (_, i) => slackDescriptor(`F${this.k}-s${i}`)),
@@ -668,7 +688,6 @@ class ApprovalPromptCmd implements Cmd {
       onSuspended({
         taskId: task.taskId,
         requestId: `req-${task.taskId}`,
-        toolName: 'send_email',
         displayName: 'Send email',
       })
     )
@@ -701,7 +720,9 @@ class DecideCmd implements Cmd {
     const ts = `1764700000.${String(m.nextTs).padStart(6, '0')}`
     const decided = new Promise<void>(resolve => w.decisionWaiters.set(task.taskId, resolve))
     expect(
-      await w.reader.handleSlackHandoff(textHandoff(task.sender, ts, this.command, `decide-${ts}`))
+      await w.reader.handleSlackHandoff(
+        decisionHandoff(task.sender, ts, this.command, `decide-${ts}`)
+      )
     ).toEqual({ ok: true })
     await w.s.waitFor(decided)
     await flushMicrotasks()
@@ -1326,7 +1347,6 @@ class D22SuspendedCmd implements D22Cmd {
       options.onSuspended({
         taskId: w.taskId,
         requestId: `req-${w.taskId}`,
-        toolName: `tool_${event}`,
         displayName: `Tool ${event}`,
       })
     )
@@ -1399,7 +1419,7 @@ class D22DecideCmd implements D22Cmd {
     const ts = `1764950000.${String(w.seq).padStart(6, '0')}`
     expect(
       await w.reader.handleSlackHandoff(
-        textHandoff(D22_SENDER, ts, this.command, `d22-decide-${ts}`)
+        decisionHandoff(D22_SENDER, ts, this.command, `d22-decide-${ts}`)
       )
     ).toEqual({ ok: true })
     await flushMicrotasks()
@@ -1482,12 +1502,21 @@ type D22Edit =
   | { kind: 'other' }
 type D22LoggedEdit = { text: string; seq: number } & D22Edit
 
+const D22_REVOKED_TEXT_RE = new RegExp(
+  `^${channelRunErrorText('Revoked READ_NUMBER')
+    .replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+    .replace('READ_NUMBER', '(\\d+)')}$`
+)
+
 function classifyD22Edit(text: string): D22Edit {
   let match = /^answer (\d+)$/.exec(text)
   if (match) return { kind: 'final', cause: 'answer', read: Number(match[1]) }
-  match = /^Error: Revoked (\d+)$/.exec(text)
+  // A Slack run error is rendered by channelRunErrorText, never as `Error: …`.
+  match = D22_REVOKED_TEXT_RE.exec(text)
   if (match) return { kind: 'final', cause: 'error', read: Number(match[1]) }
-  if (text === `Error: ${D22_FAILED_ERROR.message}`) return { kind: 'final', cause: 'error' }
+  if (text === channelRunErrorText(D22_FAILED_ERROR.message)) {
+    return { kind: 'final', cause: 'error' }
+  }
   if (text === 'Request cancelled.') return { kind: 'final', cause: 'cancelled' }
   if (text === TASK_NO_LONGER_AVAILABLE_TEXT) return { kind: 'final', cause: 'gone' }
   match = /Approval needed \(read (\d+)\)/.exec(text)
@@ -2032,6 +2061,7 @@ class QsHandoffCmd implements QsCmd {
     if (key.medium === 'slack') {
       const handoff: SlackMessageHandoff = {
         kind: 'slack.message',
+        mentionedTargetBot: false,
         content: `message ${w.seq}`,
         providerUserId: key.sender,
         providerWorkspaceId: 'T1',

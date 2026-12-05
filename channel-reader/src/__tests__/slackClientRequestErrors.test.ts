@@ -73,15 +73,15 @@ describe('CR-01 · Slack client options and error logging', () => {
     const adapter = new SlackAdapter(null)
     await adapter.connect({ slackBotToken: SLACK_FIXTURE_TOKEN })
 
-    // Liveness: the connect catch ran and logged the SDK request error.
+    // Liveness: the connect catch ran and logged the SDK request error once,
+    // as one structured line (logCaughtError in src/safeLog.ts).
     expect(errorSpy).toHaveBeenCalledTimes(1)
     const args = errorSpy.mock.calls[0]!
-    expect(args[0]).toBe('[Slack] Failed to connect:')
-    const err = args[1] as Error & { code?: unknown }
-    expect(err).toBeInstanceOf(Error)
-    expect(err.code).toBe('slack_webapi_request_error')
-
-    expect(err).not.toHaveProperty('original')
+    expect(args).toHaveLength(1)
+    const line = JSON.parse(String(args[0])) as Record<string, unknown>
+    expect(line.msg).toBe('slack_connect_failed')
+    expect(line.code).toBe('slack_webapi_request_error')
+    expect(line).not.toHaveProperty('original')
     expectFixtureValuesAbsent(util.format(...args))
     for (const arg of args) expectFixtureValuesAbsent(util.inspect(arg, { depth: null }))
   })
@@ -119,7 +119,11 @@ describe('CR-01 · Slack client options and error logging', () => {
       expect(postMessageRequests).toBe(1)
       expect(errorSpy).toHaveBeenCalledTimes(1)
       const args = errorSpy.mock.calls[0]!
-      expect(args[0]).toBe('[Slack] Failed to send message:')
+      expect(args).toHaveLength(1)
+      const line = JSON.parse(String(args[0])) as Record<string, unknown>
+      expect(line.msg).toBe('slack_api_error')
+      expect(line.op).toBe('chat.postMessage')
+      expect(line.code).toBe('slack_webapi_request_error')
 
       expect(err).toBeInstanceOf(Error)
       expect(err.code).toBe('slack_webapi_request_error')

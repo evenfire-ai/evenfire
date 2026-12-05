@@ -71,6 +71,7 @@ async function postHandoff(
       cfg.channelReaderHandoffTimeoutMs
     )
     if (!response.ok) {
+      // Read only for a non-2xx answer, to name the error; an unparseable body falls back to the status.
       const responseBody = (await response.json().catch(() => ({}))) as { error?: string }
       return {
         ok: false,
@@ -88,10 +89,16 @@ async function postHandoff(
   }
 }
 
+/**
+ * `mentionedTargetBot` is true when the Slack event text contains the target's own
+ * mention in any position. channel-reader acts on a mentioned text approval command,
+ * and on a bare one in a 1:1 DM; it answers a bare one elsewhere with a notice.
+ */
 export async function handoffSlackMessageToChannelReader(
   cfg: ReaderConfig,
   target: SlackTargetHandoffContext,
-  command: ReaderMessageCommand
+  command: ReaderMessageCommand,
+  mentionedTargetBot: boolean
 ): Promise<{ ok: true } | { ok: false; status?: number; error: string }> {
   const channelRef = splitCommunicationChannelRef(target.communicationChannelRef)
   if (!channelRef) return { ok: false, status: 400, error: 'invalid_communication_channel_ref' }
@@ -112,6 +119,7 @@ export async function handoffSlackMessageToChannelReader(
     responseThreadTs,
     ...(command.slackEventKind ? { slackEventKind: command.slackEventKind } : {}),
     ...(hasAttachments ? { attachments: command.attachments } : {}),
+    mentionedTargetBot,
     providerTarget: {
       hostRef: target.hostRef,
       communicationChannelNamespace: channelRef.namespace,

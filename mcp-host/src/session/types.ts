@@ -31,6 +31,7 @@ export function normalizeSessionChannelId(
 
 /**
  * Serialize a SessionKey to a string for use as a Map key.
+ * channel-reader mirrors this grouping in mcpHostSessionOf (channel-reader/src/main.ts).
  */
 export function serializeSessionKey(key: SessionKey): string {
   return `${key.userId}:${key.channelType}:${key.channelId || 'default'}:${key.threadId || 'default'}`

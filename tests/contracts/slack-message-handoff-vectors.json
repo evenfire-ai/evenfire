@@ -9,6 +9,7 @@
     "providerMessageTs": "1710009000.000001",
     "threadTs": null,
     "responseThreadTs": null,
+    "mentionedTargetBot": true,
     "slackEventKind": "event_callback",
     "providerTarget": {
       "hostRef": "test-host",
@@ -26,6 +27,7 @@
     "providerMessageTs": "1710009000.000002",
     "threadTs": null,
     "responseThreadTs": null,
+    "mentionedTargetBot": true,
     "slackEventKind": "event_callback",
     "attachments": [
       {

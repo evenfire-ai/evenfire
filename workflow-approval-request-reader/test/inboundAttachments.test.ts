@@ -9,7 +9,11 @@ import {
   handoffTeamsMessageToChannelReader,
 } from '../src/channelReaderClient.js'
 import type { ReaderConfig } from '../src/config.js'
-import { normalizeSlackMessage, normalizeTeamsMessage } from '../src/decisionHandler.js'
+import {
+  normalizeSlackActionMessage,
+  normalizeSlackEventMessage,
+  normalizeTeamsMessage,
+} from '../src/decisionHandler.js'
 
 vi.mock('../src/controlApiClient.js', () => ({
   resolveTeamsTarget: vi.fn(),
@@ -118,6 +122,18 @@ async function waitForCount(items: unknown[], expected: number): Promise<void> {
   })
 }
 
+const BOT_USER_ID = 'UBOTID'
+/**
+ * The mocked verify-signature answer for a target. Like control-api, it carries the bot
+ * user id only when the reader asks for it with `botIdentity: 'required'`.
+ */
+function slackTargetAnswer(target: Record<string, unknown>) {
+  return async (_cfg: unknown, params: { botIdentity: string }) => ({
+    ...target,
+    botUserId: params.botIdentity === 'required' ? BOT_USER_ID : null,
+  })
+}
+
 const SLACK_HEADERS = {
   'x-slack-request-timestamp': '1710000000',
   'x-slack-signature': 'v0=verified-by-mock',
@@ -145,16 +161,18 @@ describe('inbound attachments webhook normalization & handoff (X7 / X8)', () => 
     sendSlackTargetMessage.mockResolvedValue({ ok: true })
     sendTeamsTargetMessage.mockResolvedValue({ ok: true })
 
-    verifySlackTargetSignature.mockResolvedValue({
-      ok: true,
-      hostRef: 'host-1',
-      communicationChannelRef: 'channels/slack-app',
-      providerWorkspaceId: 'T123',
-      replyInThreads: false,
-      replyOnlyWhenMentioned: false,
-      channelName: 'slack-app',
-      channelNamespace: 'channels',
-    })
+    verifySlackTargetSignature.mockImplementation(
+      slackTargetAnswer({
+        ok: true,
+        hostRef: 'host-1',
+        communicationChannelRef: 'channels/slack-app',
+        providerWorkspaceId: 'T123',
+        replyInThreads: false,
+        replyOnlyWhenMentioned: false,
+        channelName: 'slack-app',
+        channelNamespace: 'channels',
+      })
+    )
     resolveTeamsTarget.mockResolvedValue({
       ok: true,
       hostRef: 'host-1',
@@ -255,6 +273,7 @@ describe('inbound attachments webhook normalization & handoff (X7 / X8)', () => 
         threadTs: '1710000099.000001',
         responseThreadTs: null,
         slackEventKind: 'event_callback',
+        mentionedTargetBot: false,
         attachments: [
           {
             providerAttachmentId: 'F_PDF_1',
@@ -334,16 +353,18 @@ describe('inbound attachments webhook normalization & handoff (X7 / X8)', () => 
   })
 
   it('preserves_slack_empty_text_and_mention_only_file_share', async () => {
-    verifySlackTargetSignature.mockResolvedValue({
-      ok: true,
-      hostRef: 'host-1',
-      communicationChannelRef: 'channels/slack-app',
-      providerWorkspaceId: 'T123',
-      replyInThreads: false,
-      replyOnlyWhenMentioned: true,
-      channelName: 'slack-app',
-      channelNamespace: 'channels',
-    })
+    verifySlackTargetSignature.mockImplementation(
+      slackTargetAnswer({
+        ok: true,
+        hostRef: 'host-1',
+        communicationChannelRef: 'channels/slack-app',
+        providerWorkspaceId: 'T123',
+        replyInThreads: false,
+        replyOnlyWhenMentioned: true,
+        channelName: 'slack-app',
+        channelNamespace: 'channels',
+      })
+    )
 
     const handoff = await startHandoffReceiver()
     const server = createServer(makeConfig(handoff.urlTemplate))
@@ -460,23 +481,28 @@ describe('inbound attachments webhook normalization & handoff (X7 / X8)', () => 
     }
   })
 
-  it('accepts_slack_non_leading_mention_on_file_share', async () => {
+  it('accepts_slack_non_leading_mention_on_file_share_through_the_app_mention_copy', async () => {
     const handoff = await startHandoffReceiver()
     const server = createServer(makeConfig(handoff.urlTemplate))
     await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
 
     try {
-      // Case A: botUserId resolved from signed payload.authorizations[].user_id
-      verifySlackTargetSignature.mockResolvedValueOnce({
-        ok: true,
-        hostRef: 'host-1',
-        communicationChannelRef: 'channels/slack-app',
-        providerWorkspaceId: 'T123',
-        replyInThreads: false,
-        replyOnlyWhenMentioned: true,
-        channelName: 'slack-app',
-        channelNamespace: 'channels',
-      })
+      // Case A: under #1699 a message is admitted only when it starts with the bot
+      // mention; the app_mention copy of the post carries a later mention and its files.
+      // `files` on app_mention is declared by @slack/types (AppMentionEvent.files); no
+      // captured delivery of one was available.
+      verifySlackTargetSignature.mockImplementationOnce(
+        slackTargetAnswer({
+          ok: true,
+          hostRef: 'host-1',
+          communicationChannelRef: 'channels/slack-app',
+          providerWorkspaceId: 'T123',
+          replyInThreads: false,
+          replyOnlyWhenMentioned: true,
+          channelName: 'slack-app',
+          channelNamespace: 'channels',
+        })
+      )
       const authPayloadRes = await postWebhook(
         server,
         'slack',
@@ -487,8 +513,7 @@ describe('inbound attachments webhook normalization & handoff (X7 / X8)', () => 
           event_id: 'Ev-s50-auth-1',
           authorizations: [{ team_id: 'T123', user_id: 'UBOTID', is_bot: true }],
           event: {
-            type: 'message',
-            subtype: 'file_share',
+            type: 'app_mention',
             user: 'U123',
             channel: 'C123',
             text: 'please analyze <@UBOTID>',
@@ -510,16 +535,18 @@ describe('inbound attachments webhook normalization & handoff (X7 / X8)', () => 
       expect(authPayloadRes).toEqual({ status: 200, body: { ok: true } })
 
       // Case C (negative with liveness witness): message mentioning <@UOTHER> is ignored
-      verifySlackTargetSignature.mockResolvedValueOnce({
-        ok: true,
-        hostRef: 'host-1',
-        communicationChannelRef: 'channels/slack-app',
-        providerWorkspaceId: 'T123',
-        replyInThreads: false,
-        replyOnlyWhenMentioned: true,
-        channelName: 'slack-app',
-        channelNamespace: 'channels',
-      })
+      verifySlackTargetSignature.mockImplementationOnce(
+        slackTargetAnswer({
+          ok: true,
+          hostRef: 'host-1',
+          communicationChannelRef: 'channels/slack-app',
+          providerWorkspaceId: 'T123',
+          replyInThreads: false,
+          replyOnlyWhenMentioned: true,
+          channelName: 'slack-app',
+          channelNamespace: 'channels',
+        })
+      )
       const otherMentionRes = await postWebhook(
         server,
         'slack',
@@ -554,7 +581,7 @@ describe('inbound attachments webhook normalization & handoff (X7 / X8)', () => 
       expect(handoff.received).toHaveLength(1)
       expect(handoff.received[0]!.body).toMatchObject({
         kind: 'slack.attachment-message.v1',
-        content: 'please analyze',
+        content: 'please analyze <@UBOTID>',
         attachments: [
           expect.objectContaining({ providerAttachmentId: 'F_S50_1', filename: 'report.pdf' }),
         ],
@@ -566,22 +593,24 @@ describe('inbound attachments webhook normalization & handoff (X7 / X8)', () => 
   })
 
   it('gates_and_strips_with_the_same_bot_mention_pattern_R1_L5', async () => {
-    verifySlackTargetSignature.mockResolvedValue({
-      ok: true,
-      hostRef: 'host-1',
-      communicationChannelRef: 'channels/slack-app',
-      providerWorkspaceId: 'T123',
-      replyInThreads: false,
-      replyOnlyWhenMentioned: true,
-      channelName: 'slack-app',
-      channelNamespace: 'channels',
-    })
+    verifySlackTargetSignature.mockImplementation(
+      slackTargetAnswer({
+        ok: true,
+        hostRef: 'host-1',
+        communicationChannelRef: 'channels/slack-app',
+        providerWorkspaceId: 'T123',
+        replyInThreads: false,
+        replyOnlyWhenMentioned: true,
+        channelName: 'slack-app',
+        channelNamespace: 'channels',
+      })
+    )
     const handoff = await startHandoffReceiver()
     const server = createServer(makeConfig(handoff.urlTemplate))
     await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
 
     try {
-      // Label form of the bot mention: the gate accepts it and the strip removes it.
+      // Label form of the leading bot mention: the gate accepts it and the strip removes it.
       const labelRes = await postWebhook(
         server,
         'slack',
@@ -595,7 +624,7 @@ describe('inbound attachments webhook normalization & handoff (X7 / X8)', () => 
             type: 'message',
             user: 'U123',
             channel: 'C123',
-            text: 'ask <@UBOTID|evenfire> now',
+            text: '<@UBOTID|evenfire> ask now',
             ts: '1710000950.000001',
           },
         }),
@@ -615,7 +644,7 @@ describe('inbound attachments webhook normalization & handoff (X7 / X8)', () => 
             type: 'message',
             user: 'U123',
             channel: 'C123',
-            text: 'ask <@UBOTIDX> now',
+            text: '<@UBOTIDX> ask now',
             ts: '1710000950.000002',
           },
         }),
@@ -640,16 +669,18 @@ describe('inbound attachments webhook normalization & handoff (X7 / X8)', () => 
   })
 
   it('preserves_indentation_and_inner_whitespace_when_stripping_slack_bot_mention_R1_H1', async () => {
-    verifySlackTargetSignature.mockResolvedValue({
-      ok: true,
-      hostRef: 'host-1',
-      communicationChannelRef: 'channels/slack-app',
-      providerWorkspaceId: 'T123',
-      replyInThreads: false,
-      replyOnlyWhenMentioned: true,
-      channelName: 'slack-app',
-      channelNamespace: 'channels',
-    })
+    verifySlackTargetSignature.mockImplementation(
+      slackTargetAnswer({
+        ok: true,
+        hostRef: 'host-1',
+        communicationChannelRef: 'channels/slack-app',
+        providerWorkspaceId: 'T123',
+        replyInThreads: false,
+        replyOnlyWhenMentioned: true,
+        channelName: 'slack-app',
+        channelNamespace: 'channels',
+      })
+    )
     const handoff = await startHandoffReceiver()
     const server = createServer(makeConfig(handoff.urlTemplate))
     await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
@@ -681,14 +712,15 @@ describe('inbound attachments webhook normalization & handoff (X7 / X8)', () => 
       expect(caseA).toEqual({ status: 200, body: { ok: true } })
       await waitForCount(handoff.received, 1)
 
-      // Case B: channel message with an accepted mention (replyOnlyWhenMentioned: true).
+      // Case B: a mention later in the post arrives as the app_mention copy (#1699), which
+      // keeps that mention; indentation and inner whitespace stay.
       const caseB = await postWebhook(
         server,
         'slack',
         SLACK_TARGET_ID,
         slackEvent(
           'Ev-r1h1-b',
-          'message',
+          'app_mention',
           'build this <@UBOTID> please:\nall:\n\tgo build  ./...\n',
           '1710000960.000002'
         ),
@@ -697,12 +729,17 @@ describe('inbound attachments webhook normalization & handoff (X7 / X8)', () => 
       expect(caseB).toEqual({ status: 200, body: { ok: true } })
       await waitForCount(handoff.received, 2)
 
-      // Case C: a mention alone on a middle line leaves that line empty, neighbours untouched.
+      // Case C: a mention alone on a middle line stays, neighbours untouched.
       const caseC = await postWebhook(
         server,
         'slack',
         SLACK_TARGET_ID,
-        slackEvent('Ev-r1h1-c', 'message', 'see table\n<@UBOTID>\n| a  | b |', '1710000960.000003'),
+        slackEvent(
+          'Ev-r1h1-c',
+          'app_mention',
+          'see table\n<@UBOTID>\n| a  | b |',
+          '1710000960.000003'
+        ),
         SLACK_HEADERS
       )
       expect(caseC).toEqual({ status: 200, body: { ok: true } })
@@ -715,8 +752,8 @@ describe('inbound attachments webhook normalization & handoff (X7 / X8)', () => 
       )
       expect(contentByTs).toEqual({
         '1710000960.000001': 'fix this:\n```\ndef f(x):\n    if x:\n        return  1\n```',
-        '1710000960.000002': 'build this please:\nall:\n\tgo build  ./...',
-        '1710000960.000003': 'see table\n\n| a  | b |',
+        '1710000960.000002': 'build this <@UBOTID> please:\nall:\n\tgo build  ./...',
+        '1710000960.000003': 'see table\n<@UBOTID>\n| a  | b |',
       })
     } finally {
       await new Promise<void>(resolve => server.close(() => resolve()))
@@ -725,16 +762,18 @@ describe('inbound attachments webhook normalization & handoff (X7 / X8)', () => 
   })
 
   it('keys_slack_webhook_dedupe_on_event_id_so_a_retry_is_dropped_and_a_distinct_event_is_forwarded', async () => {
-    verifySlackTargetSignature.mockResolvedValue({
-      ok: true,
-      hostRef: 'host-1',
-      communicationChannelRef: 'channels/slack-app',
-      providerWorkspaceId: 'T123',
-      replyInThreads: false,
-      replyOnlyWhenMentioned: true,
-      channelName: 'slack-app',
-      channelNamespace: 'channels',
-    })
+    verifySlackTargetSignature.mockImplementation(
+      slackTargetAnswer({
+        ok: true,
+        hostRef: 'host-1',
+        communicationChannelRef: 'channels/slack-app',
+        providerWorkspaceId: 'T123',
+        replyInThreads: false,
+        replyOnlyWhenMentioned: true,
+        channelName: 'slack-app',
+        channelNamespace: 'channels',
+      })
+    )
 
     const handoff = await startHandoffReceiver()
     const server = createServer(makeConfig(handoff.urlTemplate))
@@ -825,16 +864,18 @@ describe('inbound attachments webhook normalization & handoff (X7 / X8)', () => 
   })
 
   it('populates_slack_thread_ts_even_when_reply_in_threads_is_false_and_tags_event_kind', async () => {
-    verifySlackTargetSignature.mockResolvedValue({
-      ok: true,
-      hostRef: 'host-1',
-      communicationChannelRef: 'channels/slack-app',
-      providerWorkspaceId: 'T123',
-      replyInThreads: false,
-      replyOnlyWhenMentioned: true,
-      channelName: 'slack-app',
-      channelNamespace: 'channels',
-    })
+    verifySlackTargetSignature.mockImplementation(
+      slackTargetAnswer({
+        ok: true,
+        hostRef: 'host-1',
+        communicationChannelRef: 'channels/slack-app',
+        providerWorkspaceId: 'T123',
+        replyInThreads: false,
+        replyOnlyWhenMentioned: true,
+        channelName: 'slack-app',
+        channelNamespace: 'channels',
+      })
+    )
 
     const handoff = await startHandoffReceiver()
     const server = createServer(makeConfig(handoff.urlTemplate))
@@ -1334,32 +1375,38 @@ describe('inbound attachments webhook normalization & handoff (X7 / X8)', () => 
     }
 
     try {
-      const slackTextCmd = normalizeSlackMessage({
-        type: 'event_callback',
-        team_id: 'T123',
-        event_id: 'Ev-s69-slack-text',
-        event: {
-          type: 'message',
-          user: 'U123',
-          channel: 'C123',
-          text: 'hello text only',
-          ts: '1710000600.000001',
+      const slackTextCmd = normalizeSlackEventMessage(
+        {
+          type: 'event_callback',
+          team_id: 'T123',
+          event_id: 'Ev-s69-slack-text',
+          event: {
+            type: 'message',
+            user: 'U123',
+            channel: 'C123',
+            text: 'hello text only',
+            ts: '1710000600.000001',
+          },
         },
-      })!
-      const slackAttachCmd = normalizeSlackMessage({
-        type: 'event_callback',
-        team_id: 'T123',
-        event_id: 'Ev-s69-slack-attach',
-        event: {
-          type: 'message',
-          subtype: 'file_share',
-          user: 'U123',
-          channel: 'C123',
-          text: 'with file',
-          ts: '1710000600.000002',
-          files: [{ id: 'F_S69_1', name: 'doc.pdf', mimetype: 'application/pdf', size: 100 }],
+        { botUserId: 'UBOTID' }
+      )!
+      const slackAttachCmd = normalizeSlackEventMessage(
+        {
+          type: 'event_callback',
+          team_id: 'T123',
+          event_id: 'Ev-s69-slack-attach',
+          event: {
+            type: 'message',
+            subtype: 'file_share',
+            user: 'U123',
+            channel: 'C123',
+            text: 'with file',
+            ts: '1710000600.000002',
+            files: [{ id: 'F_S69_1', name: 'doc.pdf', mimetype: 'application/pdf', size: 100 }],
+          },
         },
-      })!
+        { botUserId: 'UBOTID' }
+      )!
       const teamsTextCmd = normalizeTeamsMessage({
         type: 'message',
         id: 'teams-s69-text',
@@ -1390,11 +1437,17 @@ describe('inbound attachments webhook normalization & handoff (X7 / X8)', () => 
         ],
       })!
 
-      const slackTextRes = await handoffSlackMessageToChannelReader(cfg, slackTarget, slackTextCmd)
+      const slackTextRes = await handoffSlackMessageToChannelReader(
+        cfg,
+        slackTarget,
+        slackTextCmd,
+        false
+      )
       const slackAttachRes = await handoffSlackMessageToChannelReader(
         cfg,
         slackTarget,
-        slackAttachCmd
+        slackAttachCmd,
+        false
       )
       const teamsTextRes = await handoffTeamsMessageToChannelReader(cfg, teamsTarget, teamsTextCmd)
       const teamsAttachRes = await handoffTeamsMessageToChannelReader(
@@ -1427,7 +1480,7 @@ describe('inbound attachments webhook normalization & handoff (X7 / X8)', () => 
     }
   })
 
-  it('emits_no_slack_event_type_and_no_command_for_an_unedited_app_mention_T_BR02_a', async () => {
+  it('emits_no_slack_event_type_for_a_message_an_app_mention_or_a_block_action_T_BR02_a', async () => {
     const handoff = await startHandoffReceiver()
     const cfg = makeConfig(handoff.urlTemplate)
     const slackTarget: SlackTargetHandoffContext = {
@@ -1440,32 +1493,38 @@ describe('inbound attachments webhook normalization & handoff (X7 / X8)', () => 
     }
 
     try {
-      const plainMessageCmd = normalizeSlackMessage({
-        type: 'event_callback',
-        team_id: 'T123',
-        event_id: 'Ev-br02-msg-1',
-        event: {
-          type: 'message',
-          user: 'U123',
-          channel: 'C123',
-          text: 'plain text message',
-          ts: '1710000700.000001',
+      const plainMessageCmd = normalizeSlackEventMessage(
+        {
+          type: 'event_callback',
+          team_id: 'T123',
+          event_id: 'Ev-br02-msg-1',
+          event: {
+            type: 'message',
+            user: 'U123',
+            channel: 'C123',
+            text: 'plain text message',
+            ts: '1710000700.000001',
+          },
         },
-      })
-      const appMentionCmd = normalizeSlackMessage({
-        type: 'event_callback',
-        team_id: 'T123',
-        event_id: 'Ev-br02-mention-1',
-        authorizations: [{ team_id: 'T123', user_id: 'UBOTID' }],
-        event: {
-          type: 'app_mention',
-          user: 'U123',
-          channel: 'C123',
-          text: '<@UBOTID> check this',
-          ts: '1710000700.000002',
+        { botUserId: 'UBOTID' }
+      )
+      const appMentionCmd = normalizeSlackEventMessage(
+        {
+          type: 'event_callback',
+          team_id: 'T123',
+          event_id: 'Ev-br02-mention-1',
+          authorizations: [{ team_id: 'T123', user_id: 'UBOTID' }],
+          event: {
+            type: 'app_mention',
+            user: 'U123',
+            channel: 'C123',
+            text: '<@UBOTID> check this',
+            ts: '1710000700.000002',
+          },
         },
-      })
-      const blockActionCmd = normalizeSlackMessage({
+        { botUserId: 'UBOTID' }
+      )
+      const blockActionCmd = normalizeSlackActionMessage({
         type: 'block_actions',
         trigger_id: 'trigger-br02-1',
         user: { id: 'U123' },
@@ -1475,19 +1534,21 @@ describe('inbound attachments webhook normalization & handoff (X7 / X8)', () => 
         actions: [{ value: 'tool:a:aaaaaaaaaaaaaaaa' }],
       })
 
-      // An unedited app_mention produces no command: its message copy carries the post.
-      expect(appMentionCmd).toBeNull()
+      // #1699: an app_mention gives a command; it shares its post's provider event id with
+      // the message copy, and the reader's dedupe keeps one.
+      expect(appMentionCmd).toMatchObject({ content: 'check this' })
+      expect('slackEventType' in appMentionCmd!).toBe(false)
       expect(plainMessageCmd).not.toBeNull()
       expect(blockActionCmd).not.toBeNull()
       expect('slackEventType' in plainMessageCmd!).toBe(false)
       expect('slackEventType' in blockActionCmd!).toBe(false)
 
-      expect(await handoffSlackMessageToChannelReader(cfg, slackTarget, plainMessageCmd!)).toEqual({
-        ok: true,
-      })
-      expect(await handoffSlackMessageToChannelReader(cfg, slackTarget, blockActionCmd!)).toEqual({
-        ok: true,
-      })
+      expect(
+        await handoffSlackMessageToChannelReader(cfg, slackTarget, plainMessageCmd!, false)
+      ).toEqual({ ok: true })
+      expect(
+        await handoffSlackMessageToChannelReader(cfg, slackTarget, blockActionCmd!, false)
+      ).toEqual({ ok: true })
 
       expect(handoff.received).toHaveLength(2)
       expect(handoff.received[0]!.body).toMatchObject({
@@ -1507,22 +1568,24 @@ describe('inbound attachments webhook normalization & handoff (X7 / X8)', () => 
   })
 
   it('ignores_mention_only_posts_and_unhandled_slack_event_callbacks_T_BR14_a', async () => {
-    verifySlackTargetSignature.mockResolvedValue({
-      ok: true,
-      hostRef: 'host-1',
-      communicationChannelRef: 'channels/slack-app',
-      providerWorkspaceId: 'T123',
-      replyInThreads: false,
-      replyOnlyWhenMentioned: true,
-      channelName: 'slack-app',
-      channelNamespace: 'channels',
-    })
+    verifySlackTargetSignature.mockImplementation(
+      slackTargetAnswer({
+        ok: true,
+        hostRef: 'host-1',
+        communicationChannelRef: 'channels/slack-app',
+        providerWorkspaceId: 'T123',
+        replyInThreads: false,
+        replyOnlyWhenMentioned: true,
+        channelName: 'slack-app',
+        channelNamespace: 'channels',
+      })
+    )
 
-    // Direct unit check on normalizeSlackMessage:
+    // Direct unit check on normalizeSlackEventMessage:
     // - app_mention with only <@UBOTID> and no files returns null
     // - message with only <@UBOTID>, stripped, and no files returns null
     // - message with empty text and 0 attachments still returns null
-    const normalizedMentionOnly = normalizeSlackMessage(
+    const normalizedMentionOnly = normalizeSlackEventMessage(
       {
         type: 'event_callback',
         team_id: 'T123',
@@ -1536,10 +1599,10 @@ describe('inbound attachments webhook normalization & handoff (X7 / X8)', () => 
           ts: '1710000800.000001',
         },
       },
-      { stripLeadingMention: true, stripBotUserId: 'UBOTID' }
+      { botUserId: 'UBOTID', stripLeadingMention: true }
     )
     expect(normalizedMentionOnly).toBeNull()
-    const normalizedMentionOnlyMessage = normalizeSlackMessage(
+    const normalizedMentionOnlyMessage = normalizeSlackEventMessage(
       {
         type: 'event_callback',
         team_id: 'T123',
@@ -1553,21 +1616,24 @@ describe('inbound attachments webhook normalization & handoff (X7 / X8)', () => 
           ts: '1710000800.000003',
         },
       },
-      { stripLeadingMention: true, stripBotUserId: 'UBOTID' }
+      { botUserId: 'UBOTID', stripLeadingMention: true }
     )
     expect(normalizedMentionOnlyMessage).toBeNull()
-    const normalizedEmptyMessage = normalizeSlackMessage({
-      type: 'event_callback',
-      team_id: 'T123',
-      event_id: 'Ev-br14-unit-empty-msg',
-      event: {
-        type: 'message',
-        user: 'U123',
-        channel: 'C123',
-        text: '',
-        ts: '1710000800.000002',
+    const normalizedEmptyMessage = normalizeSlackEventMessage(
+      {
+        type: 'event_callback',
+        team_id: 'T123',
+        event_id: 'Ev-br14-unit-empty-msg',
+        event: {
+          type: 'message',
+          user: 'U123',
+          channel: 'C123',
+          text: '',
+          ts: '1710000800.000002',
+        },
       },
-    })
+      { botUserId: 'UBOTID' }
+    )
     expect(normalizedEmptyMessage).toBeNull()
 
     const handoff = await startHandoffReceiver()
@@ -1726,9 +1792,9 @@ describe('inbound attachments webhook normalization & handoff (X7 / X8)', () => 
         providerMessageTs: '1710000800.000014',
       })
       expect('slackEventType' in handoff.received[0]!.body).toBe(false)
-      expect(
-        handoff.received.some(r => r.body.providerMessageTs === '1710000800.000010')
-      ).toBe(false)
+      expect(handoff.received.some(r => r.body.providerMessageTs === '1710000800.000010')).toBe(
+        false
+      )
       expect(mcpHost.received).toHaveLength(1)
       expect(mcpHost.received[0]!.path).toBe('/v1/runtime/workflow-approvals/decide')
       expect(mcpHost.received[0]!.body).toMatchObject({
@@ -1747,16 +1813,18 @@ describe('inbound attachments webhook normalization & handoff (X7 / X8)', () => 
   })
 
   it('notifies_user_on_unsupported_handoff_kind_during_rolling_upgrade_T_BR17_a', async () => {
-    verifySlackTargetSignature.mockResolvedValue({
-      ok: true,
-      hostRef: 'host-1',
-      communicationChannelRef: 'channels/slack-app',
-      providerWorkspaceId: 'T123',
-      replyInThreads: true,
-      replyOnlyWhenMentioned: false,
-      channelName: 'slack-app',
-      channelNamespace: 'channels',
-    })
+    verifySlackTargetSignature.mockImplementation(
+      slackTargetAnswer({
+        ok: true,
+        hostRef: 'host-1',
+        communicationChannelRef: 'channels/slack-app',
+        providerWorkspaceId: 'T123',
+        replyInThreads: true,
+        replyOnlyWhenMentioned: false,
+        channelName: 'slack-app',
+        channelNamespace: 'channels',
+      })
+    )
 
     let handoffReply: { status: number; body: unknown } = {
       status: 400,

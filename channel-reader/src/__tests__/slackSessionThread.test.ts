@@ -62,6 +62,7 @@ function slackMessage(reader: ChannelReader, handoff: SlackMessageHandoff): Mess
 function handoff(overrides: Partial<SlackMessageHandoff>): SlackMessageHandoff {
   return {
     kind: 'slack.message',
+    mentionedTargetBot: false,
     content: 'run the report',
     providerUserId: 'U123',
     providerWorkspaceId: 'T123',

@@ -1,5 +1,6 @@
 import { timingSafeEqual } from 'node:crypto'
 import http from 'node:http'
+import { logCaughtError } from './safeLog'
 import type {
   ChannelAttachmentIngestError,
   ProviderAttachmentDescriptorV1,
@@ -22,6 +23,8 @@ export type SlackMessageHandoff = {
   slackEventKind?: 'event_callback' | 'block_actions'
   attachments?: ProviderAttachmentDescriptorV1[]
   providerTarget: ProviderTargetIdentity
+  /** True only when the event text contains the receiving bot's own mention. */
+  mentionedTargetBot: boolean
   rawData?: Record<string, unknown>
 }
 
@@ -203,7 +206,7 @@ export function createChannelReaderHandoffServer(
         writeJson(res, 400, { error: 'invalid_json' })
         return
       }
-      console.error('[Handoff] Unhandled error:', err instanceof Error ? err.message : err)
+      logCaughtError('error', 'handoff_failed', err)
       writeJson(res, 500, { error: 'internal_error' })
     }
   })

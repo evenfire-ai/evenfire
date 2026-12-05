@@ -164,7 +164,7 @@ afterEach(() => {
 })
 
 describe('Slack inbound attachments (X7)', () => {
-  it('S9 · two message handoffs for one ts run once', async () => {
+  it('S9 · two message handoffs of one post run once', async () => {
     const adapter = new SlackAdapter(null)
     await adapter.connect({ slackBotToken: SLACK_TOKEN })
 
@@ -185,6 +185,7 @@ describe('Slack inbound attachments (X7)', () => {
     // One post with a file, delivered by one webhook replica.
     const withFile: SlackMessageHandoff = {
       kind: 'slack.attachment-message.v1',
+      mentionedTargetBot: false,
       content: 'analyze this',
       providerUserId: 'U123',
       providerWorkspaceId: 'T123',
@@ -210,14 +211,18 @@ describe('Slack inbound attachments (X7)', () => {
       ],
       providerTarget: PROVIDER_TARGET,
     }
-    // A second handoff for the same `ts` under another event id, without the file.
+    // A second handoff of the same post, without the file. The approval reader
+    // builds one event id per post (client_msg_id, else ts: normalizeSlackMessage
+    // in workflow-approval-request-reader/src/decisionHandler.ts), so both copies
+    // carry it.
     const sameTs: SlackMessageHandoff = {
       kind: 'slack.message',
+      mentionedTargetBot: false,
       content: 'analyze this',
       providerUserId: 'U123',
       providerWorkspaceId: 'T123',
       providerChannelId: 'C123',
-      providerEventId: 'slack:T123:C123:Ev2',
+      providerEventId: 'slack:T123:C123:Ev1',
       providerMessageTs: '1700001001.000100',
       threadTs: null,
       responseThreadTs: null,
@@ -230,7 +235,7 @@ describe('Slack inbound attachments (X7)', () => {
     await reader.flushConversationQueues()
 
     expect(warn).toHaveBeenCalledWith(
-      '[Main] Duplicate provider message ignored: provider:slack:T123:C123:1700001001.000100'
+      '[Main] Duplicate provider message ignored: provider:channels/slack-cc:slack:T123:C123:Ev1'
     )
     // Witness: the first handoff ingested its file and was forwarded once.
     expect(rpc.ingestChannelAttachment).toHaveBeenCalledTimes(1)
@@ -376,6 +381,7 @@ describe('Slack inbound attachments (X7)', () => {
 
     await reader.handleSlackHandoff({
       kind: 'slack.attachment-message.v1',
+      mentionedTargetBot: false,
       content: 'read these',
       providerUserId: 'U123',
       providerWorkspaceId: 'T123',
@@ -537,6 +543,7 @@ describe('Slack inbound attachments (X7)', () => {
     // (a) Slack DM (`D999`) with replyInThreads: true -> m1 (PDF, slow) + m2 (fast follow-up)
     await reader.handleSlackHandoff({
       kind: 'slack.attachment-message.v1',
+      mentionedTargetBot: false,
       content: '',
       providerUserId: 'U1',
       providerWorkspaceId: 'T123',
@@ -563,6 +570,7 @@ describe('Slack inbound attachments (X7)', () => {
     })
     await reader.handleSlackHandoff({
       kind: 'slack.message',
+      mentionedTargetBot: false,
       content: 'summarize it',
       providerUserId: 'U1',
       providerWorkspaceId: 'T123',
@@ -588,6 +596,7 @@ describe('Slack inbound attachments (X7)', () => {
     // (b) Slack channel (`C123`) with replyInThreads: true -> top-level m1 (ts=2001) + thread reply m3 (thread_ts=2001)
     await reader.handleSlackHandoff({
       kind: 'slack.attachment-message.v1',
+      mentionedTargetBot: false,
       content: 'upload',
       providerUserId: 'U1',
       providerWorkspaceId: 'T123',
@@ -614,6 +623,7 @@ describe('Slack inbound attachments (X7)', () => {
     })
     await reader.handleSlackHandoff({
       kind: 'slack.message',
+      mentionedTargetBot: false,
       content: 'follow up in thread',
       providerUserId: 'U1',
       providerWorkspaceId: 'T123',
@@ -668,6 +678,7 @@ describe('Slack inbound attachments (X7)', () => {
 
     await reader.handleSlackHandoff({
       kind: 'slack.attachment-message.v1',
+      mentionedTargetBot: false,
       content: 'analyze thread file',
       providerUserId: 'U1',
       providerWorkspaceId: 'T123',
@@ -754,6 +765,7 @@ describe('Slack inbound attachments (X7)', () => {
     // Register first pending approval via real onSuspended progress stream flow
     await reader.handleSlackHandoff({
       kind: 'slack.message',
+      mentionedTargetBot: false,
       content: 'run two tools',
       providerUserId: 'U1',
       providerWorkspaceId: 'T123',
@@ -780,6 +792,7 @@ describe('Slack inbound attachments (X7)', () => {
     // Click #1 on status bubble T_bubble
     await reader.handleSlackHandoff({
       kind: 'slack.message',
+      mentionedTargetBot: false,
       content: firstApproveAction,
       providerUserId: 'U1',
       providerWorkspaceId: 'T123',
@@ -808,6 +821,7 @@ describe('Slack inbound attachments (X7)', () => {
     // Click #2 on the EXACT SAME status bubble `providerMessageTs: 'T_bubble'` with distinct trigger_id
     await reader.handleSlackHandoff({
       kind: 'slack.message',
+      mentionedTargetBot: false,
       content: secondApproveAction,
       providerUserId: 'U1',
       providerWorkspaceId: 'T123',
@@ -1016,6 +1030,7 @@ describe('Slack message handoff intake', () => {
     // sends: no `slackEventKind`, no `slackEventType`.
     const olderReaderBody: SlackMessageHandoff = {
       kind: 'slack.message',
+      mentionedTargetBot: false,
       content: 'hello from an older reader',
       providerUserId: 'U123',
       providerWorkspaceId: 'T123',
@@ -1073,7 +1088,7 @@ describe('Slack message handoff intake', () => {
     // Witness: the first delivery passed authorization, the second was a duplicate.
     expect(rpc.authorizeProviderMessage).toHaveBeenCalledTimes(1)
     expect(warn).toHaveBeenCalledWith(
-      '[Main] Duplicate provider message ignored: provider:telegram:424242:9101'
+      '[Main] Duplicate provider message ignored: provider:channels/telegram-cc:telegram:424242:9101'
     )
     expect(rpc.sendMessage).not.toHaveBeenCalled()
   })
@@ -1143,7 +1158,7 @@ describe('Slack message handoff intake', () => {
     }
   })
 
-  it('a second handoff for one ts is dropped while the record is live and runs after it expires', async () => {
+  it('a second handoff of one post is dropped while the record is live and runs after it expires', async () => {
     vi.useFakeTimers({ toFake: ['Date'] })
     try {
       vi.setSystemTime(new Date('2026-12-01T10:00:00.000Z'))
@@ -1151,23 +1166,16 @@ describe('Slack message handoff intake', () => {
       const { rpc, reader, sent } = await connectedSlackReader()
       const warn = vi.spyOn(console, 'warn')
       const ts = plainMessage.providerMessageTs
-      const second: SlackMessageHandoff = {
-        ...plainMessage,
-        providerEventId: 'slack:T123:C123:EvSameTsSecond',
-        content: 'hello again',
-      }
-      const third: SlackMessageHandoff = {
-        ...plainMessage,
-        providerEventId: 'slack:T123:C123:EvSameTsThird',
-        content: 'hello later',
-      }
+      // Redeliveries of the same post carry its event id.
+      const second: SlackMessageHandoff = { ...plainMessage, content: 'hello again' }
+      const third: SlackMessageHandoff = { ...plainMessage, content: 'hello later' }
 
       expect(await reader.handleSlackHandoff(plainMessage)).toEqual({ ok: true })
       await reader.flushConversationQueues()
       expect(await reader.handleSlackHandoff(second)).toEqual({ ok: true })
       await reader.flushConversationQueues()
       expect(warn).toHaveBeenCalledWith(
-        `[Main] Duplicate provider message ignored: provider:slack:T123:C123:${ts}`
+        `[Main] Duplicate provider message ignored: provider:channels/slack-cc:${plainMessage.providerEventId}`
       )
       expect(rpc.sendMessage).toHaveBeenCalledTimes(1)
 
@@ -1177,7 +1185,7 @@ describe('Slack message handoff intake', () => {
       expect(await reader.handleSlackHandoff(third)).toEqual({ ok: true })
       await reader.flushConversationQueues()
 
-      // Witnesses: the first and the third handoff were forwarded under the `ts`.
+      // Witnesses: the first and the third handoff were forwarded, each with the post's `ts`.
       expect(rpc.sendMessage).toHaveBeenCalledTimes(2)
       expect(sent().map(message => [message.messageId, message.content])).toEqual([
         [ts, 'hello'],
@@ -1205,6 +1213,7 @@ describe('R1-L7 · an invalid handoff descriptor becomes a per-file error', () =
   function handoffWith(invalidEntry: unknown, bytes: number): SlackMessageHandoff {
     return {
       kind: 'slack.attachment-message.v1',
+      mentionedTargetBot: false,
       content: 'read these',
       providerUserId: 'U123',
       providerWorkspaceId: 'T123',
@@ -1348,6 +1357,7 @@ describe('D17 · the Slack handoff field slackEventKind', () => {
   ): SlackMessageHandoff {
     return {
       kind: 'slack.message',
+      mentionedTargetBot: false,
       content: 'plain text, not a tool approval action',
       providerUserId: 'U123',
       providerWorkspaceId: 'T123',

@@ -4,6 +4,7 @@
 import { Bot, Context } from 'grammy'
 import { config } from '../config'
 import { RPCClient } from '../rpcClient'
+import { logCaughtError } from '../safeLog'
 import {
   type TelegramCallbackAction,
   type TelegramToolApprovalDecision,
@@ -90,6 +91,7 @@ interface PendingMediaGroupItem {
   messageId: number | string
   date: number
   threadId?: number | string
+  isTopicMessage: boolean
   rawMessage: TelegramIncomingMessageLike
 }
 
@@ -301,6 +303,7 @@ type TelegramCallbackQueryMessage = {
   message_id?: number | string
   date?: number
   message_thread_id?: number | string
+  is_topic_message?: boolean
   chat?: { id?: number | string; type?: string }
 }
 
@@ -426,7 +429,7 @@ export class TelegramAdapter implements ChannelAdapter {
         throw earlyFailure
       }
     } catch (err) {
-      console.error('[Telegram] Failed to initialize bot:', err)
+      logCaughtError('error', 'telegram_init_failed', err)
       this.resetConnectionState()
       throw err
     }
@@ -553,7 +556,7 @@ export class TelegramAdapter implements ChannelAdapter {
     try {
       await ctx.answerCallbackQuery?.({ text, show_alert: showAlert })
     } catch (err) {
-      console.warn('[Telegram] Failed to answer callback query:', err)
+      logCaughtError('warn', 'telegram_callback_failed', err)
     }
   }
 
@@ -650,6 +653,7 @@ export class TelegramAdapter implements ChannelAdapter {
       messageId,
       date,
       threadId: callbackMessage?.message_thread_id,
+      isTopicMessage: callbackMessage?.is_topic_message === true,
       rawMessage,
       allowedSenders: this.allowedSendersByChat.get(chatId),
       expectedChatType: this.telegramChatTypeByChat.get(chatId),
@@ -808,6 +812,7 @@ export class TelegramAdapter implements ChannelAdapter {
       messageId: first.messageId,
       date: first.date,
       threadId: first.threadId,
+      isTopicMessage: first.isTopicMessage,
       attachments: combinedAttachments,
       rawMessage,
       allowedSenders: this.allowedSendersByChat.get(entry.chatId),
@@ -913,10 +918,7 @@ export class TelegramAdapter implements ChannelAdapter {
           }
         })
         .catch(err => {
-          console.error(
-            '[Telegram] Verification command handler failed:',
-            err instanceof Error ? err.message : err
-          )
+          logCaughtError('error', 'telegram_verification_failed', err)
         })
       return
     }
@@ -937,6 +939,7 @@ export class TelegramAdapter implements ChannelAdapter {
         messageId: rawMsg.message_id ?? Date.now(),
         date: rawMsg.date ?? Math.floor(Date.now() / 1000),
         threadId: rawMsg.message_thread_id,
+        isTopicMessage: rawMsg.is_topic_message === true,
         rawMessage: rawMsg,
       }
 
@@ -989,6 +992,7 @@ export class TelegramAdapter implements ChannelAdapter {
       messageId: rawMsg.message_id ?? Date.now(),
       date: rawMsg.date ?? Math.floor(Date.now() / 1000),
       threadId: rawMsg.message_thread_id,
+      isTopicMessage: rawMsg.is_topic_message === true,
       attachments,
       rawMessage: rawMsg,
       allowedSenders: this.allowedSendersByChat.get(chatId),
@@ -1270,6 +1274,7 @@ export class TelegramAdapter implements ChannelAdapter {
   ): Promise<string | undefined> {
     if (!this.bot) {
       console.warn('[Telegram] Bot not connected, cannot send message')
+      if (options?.runId) throw new Error('telegram_not_connected')
       return
     }
 
@@ -1283,7 +1288,7 @@ export class TelegramAdapter implements ChannelAdapter {
         options
       )
     } catch (err) {
-      console.error('[Telegram] Failed to send message:', err)
+      logCaughtError('error', 'telegram_send_failed', err)
       throw err
     }
   }
@@ -1294,7 +1299,10 @@ export class TelegramAdapter implements ChannelAdapter {
     content: string,
     options?: SendMessageOptions
   ): Promise<void> {
-    if (!this.bot) return
+    if (!this.bot) {
+      if (options?.runId) throw new Error('telegram_not_connected')
+      return
+    }
     try {
       const text =
         content.length > TELEGRAM_MAX_LENGTH
@@ -1311,11 +1319,13 @@ export class TelegramAdapter implements ChannelAdapter {
         reply_markup: { inline_keyboard: inlineKeyboard ?? [] },
       })
     } catch (err) {
-      // Ignore "message is not modified" errors (Telegram returns 400 if text unchanged)
+      // Telegram answers 400 "message is not modified" when the text is unchanged:
+      // the chat already shows it, so that one stays silent. Every other failure
+      // reaches the caller, as on Slack.
       const msg = err instanceof Error ? err.message : String(err)
-      if (!msg.includes('message is not modified')) {
-        console.error(`[Telegram] Failed to edit message ${messageId}:`, msg)
-      }
+      if (msg.includes('message is not modified')) return
+      logCaughtError('error', 'telegram_edit_failed', err, { messageId })
+      throw err
     }
   }
 }

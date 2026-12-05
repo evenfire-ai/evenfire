@@ -309,6 +309,7 @@ describe('ChannelReader inbound concurrency, auth ordering, retries & revocation
     // Handoff 1 (slow PDF download) returns HTTP 200 immediately once enqueued
     const h1: SlackMessageHandoff = {
       kind: 'slack.attachment-message.v1',
+      mentionedTargetBot: false,
       content: '',
       providerUserId: 'U1',
       providerWorkspaceId: 'T1',
@@ -321,6 +322,7 @@ describe('ChannelReader inbound concurrency, auth ordering, retries & revocation
     }
     const h2: SlackMessageHandoff = {
       kind: 'slack.message',
+      mentionedTargetBot: false,
       content: 'summarize it',
       providerUserId: 'U1',
       providerWorkspaceId: 'T1',
@@ -1242,7 +1244,8 @@ describe('ChannelReader inbound concurrency, auth ordering, retries & revocation
       status: 'pending',
     })
     expect(caseC.editCalls).toHaveLength(1)
-    expect(String(caseC.editCalls[0]?.[2])).toContain('clerum__gfs_save_attachment')
+    // The fallback prompt names the tool by the event's display name.
+    expect(String(caseC.editCalls[0]?.[2])).toContain('Save Attachment')
     expect(caseC.pendingSize).toBe(1)
     expect(caseC.streamClosed).toBe(0)
   })
@@ -1351,6 +1354,7 @@ describe('ChannelReader inbound concurrency, auth ordering, retries & revocation
 
       const handoff: SlackMessageHandoff = {
         kind: 'slack.message',
+        mentionedTargetBot: false,
         content: 'in-flight work',
         providerUserId: 'U1',
         providerWorkspaceId: 'T1',
@@ -1436,6 +1440,7 @@ describe('ChannelReader inbound concurrency, auth ordering, retries & revocation
       expect(
         await reader.handleSlackHandoff({
           kind: 'slack.message',
+          mentionedTargetBot: false,
           content: 'stuck work',
           providerUserId: 'U1',
           providerWorkspaceId: 'T1',
@@ -1543,6 +1548,7 @@ describe('ChannelReader inbound concurrency, auth ordering, retries & revocation
       })
       const makeHandoff = (idx: number): SlackMessageHandoff => ({
         kind: 'slack.message',
+        mentionedTargetBot: false,
         content: `msg-${idx}`,
         providerUserId: 'U1',
         providerWorkspaceId: 'T1',
@@ -1622,6 +1628,7 @@ describe('ChannelReader inbound concurrency, auth ordering, retries & revocation
       // 200 slack.attachment-message.v1
       const slackPayload: SlackMessageHandoff = {
         kind: 'slack.attachment-message.v1',
+        mentionedTargetBot: false,
         content: 'slack file',
         providerUserId: 'U1',
         providerWorkspaceId: 'T1',
@@ -1779,6 +1786,7 @@ describe('ChannelReader conversation queue saturation: notice, total bound, one 
     slackSeq += 1
     return {
       kind: 'slack.message',
+      mentionedTargetBot: overrides.mentionedTargetBot ?? false,
       content: `message ${slackSeq} in ${channel}`,
       providerUserId: 'U1',
       providerWorkspaceId: 'T1',

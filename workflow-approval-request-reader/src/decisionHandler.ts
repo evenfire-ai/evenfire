@@ -1,3 +1,8 @@
+import {
+  SLACK_ANY_MENTION_SOURCE,
+  ownMentionLengthAt,
+  withoutLeadingOwnMention,
+} from './slackMention.js'
 import { isToolApprovalActionValue } from './toolApprovalAction.js'
 
 export type ApprovalDecision = 'approve' | 'deny'
@@ -119,8 +124,14 @@ export type ReaderTeamsFileConsentCommand = {
 }
 
 export type SlackMessageNormalizeOptions = {
+  /** The receiving target's bot user id: only its own mention is ever removed. */
+  botUserId: string
   stripLeadingMention?: boolean
-  stripBotUserId?: string | null
+}
+
+export type SlackEnrollmentNormalizeOptions = {
+  /** The receiving target's bot user id: only its own mention may lead a verify command. */
+  botUserId: string
 }
 
 const APPROVAL_COMMAND_RE =
@@ -528,6 +539,14 @@ function slackMessageIdentity(
   }
 }
 
+/**
+ * True when the payload is a Slack message the reader matches against the target
+ * bot's mentions: the only payloads for which control-api must read the bot's user id.
+ */
+export function slackEventReadsBotUserId(payload: unknown): boolean {
+  return slackMessageIdentity(payload, SLACK_MESSAGE_SUBTYPES) !== null
+}
+
 function slackDownloadActionIdentity(payload: unknown): ReaderMessageCommand | null {
   const body = asRecord(payload)
   if (asString(body.type) !== 'block_actions') return null
@@ -609,55 +628,22 @@ function slackToolApprovalActionIdentity(payload: unknown): ReaderMessageCommand
   }
 }
 
-function escapeRegExp(value: string): string {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-}
-
 /**
- * The one Slack bot-mention pattern (`<@ID>` or `<@ID|label>`). The server's mention gate
- * and the content strip both build on it, so a mention the gate accepts is the mention the
- * strip removes.
+ * Removes a leading mention of the target's own bot (`<@ID>` or `<@ID|label>`); any
+ * other leading mention stays.
  */
-export function slackBotMentionPattern(botUserId: string): string {
-  return `<@${escapeRegExp(botUserId)}(?:\\|[^>]*)?>`
-}
-
-export function slackTextMentionsBot(text: string, botUserId: string): boolean {
-  return new RegExp(slackBotMentionPattern(botUserId), 'i').test(text)
-}
-
-function stripLeadingSlackMention(text: string): string {
-  return text.replace(/^<@[A-Z0-9]+(?:\|[^>]*)?>\s*/i, '').trim()
-}
-
-// Removes only the bot mention tokens and the spaces or tabs next to them; every other
-// line, indentation and inner space of the message is kept as the user wrote it.
-function stripSlackBotMention(text: string, botUserId: string): string {
-  // (?<![ \t]) starts every attempt at the beginning of a whitespace run, so a long run of
-  // spaces with no mention is scanned once (linear), not once per position (quadratic).
-  const mention = new RegExp(`(?<![ \\t])[ \\t]*${slackBotMentionPattern(botUserId)}[ \\t]*`, 'gi')
-  return text
-    .replace(mention, (match: string, offset: number, source: string) => {
-      const before = offset === 0 ? '\n' : source[offset - 1]
-      const after = offset + match.length >= source.length ? '\n' : source[offset + match.length]
-      // Between two words on one line keep one separating space; at a line edge drop it.
-      return before === '\n' || after === '\n' || after === '\r' ? '' : ' '
-    })
-    .trim()
+function stripLeadingSlackMention(text: string, botUserId: string): string {
+  return withoutLeadingOwnMention(text, botUserId).trim()
 }
 
 function slackMessageContent(
   payload: unknown,
   text: string,
-  options: SlackMessageNormalizeOptions = {}
+  options: SlackMessageNormalizeOptions
 ): string {
-  const shouldStrip =
-    asString(slackEvent(payload).type) === 'app_mention' ||
-    options.stripLeadingMention ||
-    Boolean(asString(options.stripBotUserId))
-  if (!shouldStrip) return text.trim()
-  const botUserId = asString(options.stripBotUserId)
-  return botUserId ? stripSlackBotMention(text, botUserId) : stripLeadingSlackMention(text)
+  return asString(slackEvent(payload).type) === 'app_mention' || options.stripLeadingMention
+    ? stripLeadingSlackMention(text, options.botUserId)
+    : text.trim()
 }
 
 function parseApprovalCommand(value: unknown): {
@@ -816,22 +802,39 @@ export function normalizeTelegramEnrollment(payload: unknown): ReaderEnrollmentC
   }
 }
 
-export function normalizeSlackEnrollment(payload: unknown): ReaderEnrollmentCommand | null {
-  const body = asRecord(payload)
+/**
+ * A `verify <code>` command in a Slack message (a payload with message identity,
+ * see `slackEventReadsBotUserId`). Null for every other payload.
+ */
+export function normalizeSlackEventEnrollment(
+  payload: unknown,
+  options: SlackEnrollmentNormalizeOptions
+): ReaderEnrollmentCommand | null {
   const message = slackMessageIdentity(payload, SLACK_ENROLLMENT_SUBTYPES)
-  if (message) {
-    const match = message.text.match(/^(?:<@[A-Z0-9]+>\s*)?\/?verify\s+(\d{6})$/i)
-    if (!match) return null
-    return {
-      medium: 'slack',
-      nonce: match[1],
-      providerUserId: message.userId,
-      providerWorkspaceId: message.teamId,
-      providerChannelId: message.channelId,
-      providerEventId: `slack:${message.teamId}:${message.channelId}:${message.eventId}`,
-    }
+  if (!message) return null
+  // A verify command may start with the target's own mention (`<@ID>` or
+  // `<@ID|label>`), never another one's.
+  const ownMentionLength = ownMentionLengthAt(message.text, 0, options.botUserId)
+  const command =
+    ownMentionLength > 0 ? message.text.slice(ownMentionLength).trimStart() : message.text
+  const match = command.match(/^\/?verify\s+(\d{6})$/i)
+  if (!match) return null
+  return {
+    medium: 'slack',
+    nonce: match[1],
+    providerUserId: message.userId,
+    providerWorkspaceId: message.teamId,
+    providerChannelId: message.channelId,
+    providerEventId: `slack:${message.teamId}:${message.channelId}:${message.eventId}`,
   }
+}
 
+/**
+ * A click on a `workflow_approval_link:<code>` action. It reads no mention, so it needs
+ * no bot user id. The server calls it only for payloads without message identity.
+ */
+export function normalizeSlackActionEnrollment(payload: unknown): ReaderEnrollmentCommand | null {
+  const body = asRecord(payload)
   const actions = Array.isArray(body.actions) ? body.actions : []
   const action = asRecord(actions[0])
   const raw = asString(action.value ?? action.action_id)
@@ -884,26 +887,35 @@ export function normalizeSlackUrlVerification(payload: unknown): string | null {
   return asString(body.challenge) || null
 }
 
-export function normalizeSlackMessage(
-  payload: unknown,
-  options: SlackMessageNormalizeOptions = {}
-): ReaderMessageCommand | null {
+/**
+ * A tool approval or download click (`block_actions`). It reads no mention, so it
+ * needs no bot user id.
+ */
+export function normalizeSlackActionMessage(payload: unknown): ReaderMessageCommand | null {
   const toolApprovalAction = slackToolApprovalActionIdentity(payload)
   if (toolApprovalAction) return toolApprovalAction
-  const downloadAction = slackDownloadActionIdentity(payload)
-  if (downloadAction) return downloadAction
+  return slackDownloadActionIdentity(payload)
+}
 
+/** A `verify <code>` command, bare or behind a leading mention of any user, labelled or not. */
+const SLACK_VERIFY_COMMAND_RE = new RegExp(
+  `^(?:${SLACK_ANY_MENTION_SOURCE}\\s*)?\\/?verify\\s+\\d{6}$`,
+  'i'
+)
+
+/**
+ * A Slack message (a payload with message identity, see `slackEventReadsBotUserId`)
+ * to hand to the agent. Null for every other payload and for a `verify <code>`
+ * command, bare or behind a leading mention of any user: behind the target's own
+ * mention it is enrolment, behind anyone else's it is not ours.
+ */
+export function normalizeSlackEventMessage(
+  payload: unknown,
+  options: SlackMessageNormalizeOptions
+): ReaderMessageCommand | null {
   const message = slackMessageIdentity(payload, SLACK_MESSAGE_SUBTYPES)
   if (!message) return null
-  if (message.eventType === 'app_mention') {
-    // Slack sends a new post that mentions the app twice, as `message` and as
-    // `app_mention`; the `message` copy is the one that produces the message. An edit
-    // that adds a mention has no `message` copy that is admitted (it arrives as
-    // `message_changed`), so only an `app_mention` that carries `edited` goes on.
-    const edited = slackEvent(payload).edited
-    if (!edited || typeof edited !== 'object' || Array.isArray(edited)) return null
-  }
-  if (message.text && /^(?:<@[A-Z0-9]+>\s*)?\/?verify\s+\d{6}$/i.test(message.text)) return null
+  if (SLACK_VERIFY_COMMAND_RE.test(message.text)) return null
   const content = slackMessageContent(payload, message.text, options)
   if (!content && message.attachments.length === 0) return null
   return {
@@ -1044,7 +1056,7 @@ export function normalizeProviderEnrollment(
     case 'telegram':
       return normalizeTelegramEnrollment(payload)
     case 'slack':
-      return normalizeSlackEnrollment(payload)
+      throw new Error('Slack payloads are normalized by the event and action functions')
     case 'teams':
       return normalizeTeamsEnrollment(payload)
     default:
@@ -1070,12 +1082,11 @@ export function normalizeProviderDecision(
 
 export function normalizeProviderMessage(
   medium: string,
-  payload: unknown,
-  options: SlackMessageNormalizeOptions = {}
+  payload: unknown
 ): ReaderMessageCommand | null {
   switch (medium.toLowerCase()) {
     case 'slack':
-      return normalizeSlackMessage(payload, options)
+      throw new Error('Slack payloads are normalized by the event and action functions')
     case 'teams':
       return normalizeTeamsMessage(payload)
     default:

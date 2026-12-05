@@ -296,9 +296,8 @@ describe('Approval revocation stream handling (BR-01)', () => {
       reason: 'approval_required',
     })
     expect(errAdapter.editMessage).toHaveBeenCalledTimes(1)
-    expect(String(vi.mocked(errAdapter.editMessage).mock.calls[0]?.[2])).toContain(
-      'clerum__fallback_tool'
-    )
+    // The fallback prompt names the tool by the event's display name.
+    expect(String(vi.mocked(errAdapter.editMessage).mock.calls[0]?.[2])).toContain('Fallback Tool')
   })
 
   it('T-BR01-b · onSuspended aborts when finalDelivered flips before or during getTaskResult', async () => {
@@ -584,7 +583,7 @@ describe('Approval revocation stream handling (BR-01)', () => {
         '111222',
         'status-msg-1',
         expect.stringContaining('Still processing'),
-        undefined
+        expect.anything()
       )
     }
   })
@@ -655,8 +654,9 @@ describe('D22 · final outcomes of the per-task handler (X715, X716, X717)', () 
     await vi.advanceTimersByTimeAsync(10_000)
     expect(adapter.editMessage).toHaveBeenCalledTimes(1)
     expect(vi.mocked(adapter.editMessage).mock.calls[0]?.[2]).toBe('Request cancelled.')
-    // Witness: the deferred fetch resolved into the poll (which closed the stream) and the poll stopped.
-    expect(stream.close).toHaveBeenCalledTimes(3)
+    // Witness: the deferred fetch resolved into the poll (which closed the stream
+    // once) after the terminal's own close, and the poll stopped.
+    expect(stream.close).toHaveBeenCalledTimes(2)
     expect(rpc.getTaskResult).toHaveBeenCalledTimes(1)
   })
 
@@ -692,7 +692,7 @@ describe('D22 · final outcomes of the per-task handler (X715, X716, X717)', () 
     expect(stream.close).toHaveBeenCalledTimes(2)
   })
 
-  it('D22-T2 (g) · a Teams edit of T-GONE that throws is logged, posts nothing, and the handler resolves', async () => {
+  it('D22-T2 (g) · a Teams edit of T-GONE that throws is logged, T-GONE is posted instead, and the handler resolves', async () => {
     vi.useFakeTimers()
     const errors = vi.spyOn(console, 'error').mockImplementation(() => undefined)
     const editMessage = vi.fn(async (_c: string, _m: string, content: string) => {
@@ -709,12 +709,11 @@ describe('D22 · final outcomes of the per-task handler (X715, X716, X717)', () 
     await expect(stream.onSuspended(suspendedEvent('d22-t2g'))).resolves.toBeUndefined()
     expect(editMessage).toHaveBeenCalledTimes(1)
     expect(editMessage.mock.calls[0]?.[2]).toBe(TASK_NO_LONGER_AVAILABLE_TEXT)
-    expect(errors).toHaveBeenCalledWith(
-      expect.stringContaining('Failed to edit status message'),
-      expect.any(Error)
-    )
-    // Only the initial status message was posted.
-    expect(adapter.sendMessage).toHaveBeenCalledTimes(1)
+    expect(errors).toHaveBeenCalledWith(expect.stringContaining('"msg":"status_edit_failed"'))
+    // A terminal text whose edit fails is posted as a new message
+    // (writeTerminalText in src/main.ts): the status message, then T-GONE.
+    expect(adapter.sendMessage).toHaveBeenCalledTimes(2)
+    expect(vi.mocked(adapter.sendMessage).mock.calls[1]?.[1]).toBe(TASK_NO_LONGER_AVAILABLE_TEXT)
     expect(stream.close).toHaveBeenCalledTimes(1)
   })
 
@@ -744,7 +743,7 @@ describe('D22 · final outcomes of the per-task handler (X715, X716, X717)', () 
     expect(pendingApprovalCount(reader)).toBe(0)
   })
 
-  it('D22-T3 (c) · onSuspended renders a completed answer, stops the poll and closes the stream once', async () => {
+  it('D22-T3 (c) · onSuspended renders a completed answer; the poll shares that render and reads nothing more', async () => {
     vi.useFakeTimers()
     const renderEdit = deferred<undefined>()
     const editMessage = vi.fn(async (_c: string, _m: string, content: string) => {
@@ -770,7 +769,9 @@ describe('D22 · final outcomes of the per-task handler (X715, X716, X717)', () 
     expect(rpc.getTaskResult).toHaveBeenCalledTimes(1)
     expect(editMessage).toHaveBeenCalledTimes(1)
     expect(editMessage.mock.calls[0]?.[2]).toBe('answer text')
-    expect(stream.close).toHaveBeenCalledTimes(1)
+    // onSuspended closes before the render; the poll, which awaited the same
+    // delivery (finalDeliveryInFlight), closes after it.
+    expect(stream.close).toHaveBeenCalledTimes(2)
     expect(pendingApprovalCount(reader)).toBe(0)
   })
 
@@ -828,7 +829,7 @@ describe('D22 · final outcomes of the per-task handler (X715, X716, X717)', () 
       await expect(stream.onSuspended(suspendedEvent('d22-t3f1'))).resolves.toBeUndefined()
       expect(rpc.getTaskResult).toHaveBeenCalledTimes(1)
       const renderFailures = errors.mock.calls.filter(c =>
-        String(c[0]).includes('Failed to deliver the result read at approval time')
+        String(c[0]).includes('"msg":"held_outcome_delivery_failed"')
       )
       expect(renderFailures).toHaveLength(1)
       expect(stream.close).toHaveBeenCalledTimes(1)

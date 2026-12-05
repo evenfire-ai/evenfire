@@ -227,52 +227,58 @@ describe('External REST OIDC member sign-in', () => {
     expect(malformed.status).toBe(503)
   })
 
-  // 6001 round trips. The timeout stays well under the limiter's 60 s window, so the
-  // whole run counts against one window.
-  it('rotating X-Forwarded-For values still hit the per-socket ceiling (6000)', async ({
-    onTestFinished,
-  }) => {
-    controlApi.mockResolvedValue({
-      data: { redirectUri: CONFIG_URI, memberAuthenticationActivated: false },
-      status: 200,
-    } as never)
-    const ceiling = OIDC_PER_SOCKET_LIMIT
-    const app = express()
-    app.set('trust proxy', 1)
-    app.use('/api/v1', createOidcProfileFlowRouter())
-    // One listener and one keep-alive connection for every request. Passing the app to
-    // request() would open a new listener and socket per request, which does not fit the
-    // timeout on a loaded machine and leaves thousands of sockets in TIME_WAIT. The
-    // per-socket limiter keys on the peer address (socketKey in oidcProfileFlow.ts), so
-    // every request still lands on the same key.
-    const server = http.createServer(app)
-    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
-    const agent = new http.Agent({ keepAlive: true, maxSockets: 1 })
-    // When the test ends, timed out or not, stop the loop and close the connection, so
-    // no request from this test can reach the next one's mocks.
-    let finished = false
-    onTestFinished(async () => {
-      finished = true
-      agent.destroy()
-      await new Promise<void>(resolve => server.close(() => resolve()))
-    })
-    const send = (i: number) =>
-      request(server)
-        .get('/api/v1/oidc/profile-flow/configuration')
-        .agent(agent)
-        .set(
-          'X-Forwarded-For',
-          `198.${51 + Math.floor(i / 62500)}.${Math.floor(i / 250) % 250}.${(i % 250) + 1}`
-        )
-    for (let i = 0; i < ceiling; i++) {
-      if (finished) return
-      const ok = await send(i)
-      if (ok.status !== 200) throw new Error(`request ${i} unexpectedly ${ok.status}`)
+  // 6001 sequential round trips: about 1 s alone, but more than the default 5 s when the
+  // suite's other workers share the CPU, so this test carries its own bound.
+  it(
+    'rotating X-Forwarded-For values still hit the per-socket ceiling (6000)',
+    { timeout: 60_000 },
+    async ({ onTestFinished }) => {
+      controlApi.mockResolvedValue({
+        data: { redirectUri: CONFIG_URI, memberAuthenticationActivated: false },
+        status: 200,
+      } as never)
+      const ceiling = OIDC_PER_SOCKET_LIMIT
+      const app = express()
+      app.set('trust proxy', 1)
+      app.use('/api/v1', createOidcProfileFlowRouter())
+      // One listening server and one kept-alive connection for all the requests. Passing the
+      // Express app to supertest would start a server and open a connection per request, and
+      // 6000 of them exhaust the ephemeral ports (EADDRNOTAVAIL) on a busy host. The ceiling is
+      // keyed on the socket's remote address, which every connection from this host shares.
+      const server = http.createServer(app)
+      let connections = 0
+      server.on('connection', () => {
+        connections += 1
+      })
+      await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+      const agent = new http.Agent({ keepAlive: true, maxSockets: 1 })
+      // When the test ends, timed out or not, stop the loop and close the connection, so
+      // no request from this test can reach the next one's mocks.
+      let finished = false
+      onTestFinished(async () => {
+        finished = true
+        agent.destroy()
+        await new Promise<void>(resolve => server.close(() => resolve()))
+      })
+      const send = (i: number) =>
+        request(server)
+          .get('/api/v1/oidc/profile-flow/configuration')
+          .agent(agent)
+          .set(
+            'X-Forwarded-For',
+            `198.${51 + Math.floor(i / 62500)}.${Math.floor(i / 250) % 250}.${(i % 250) + 1}`
+          )
+      for (let i = 0; i < ceiling; i++) {
+        if (finished) return
+        const ok = await send(i)
+        if (ok.status !== 200) throw new Error(`request ${i} unexpectedly ${ok.status}`)
+      }
+      const limited = await send(ceiling)
+      expect(limited.status).toBe(429)
+      expect(controlApi).toHaveBeenCalledTimes(ceiling)
+      expect(connections).toBe(1)
     }
-    const limited = await send(ceiling)
-    expect(limited.status).toBe(429)
-    expect(controlApi).toHaveBeenCalledTimes(ceiling)
-  }, 30_000)
+  )
 
   it('the control-api call carries the browser IP that Profile UI forwarded', async () => {
     controlApi.mockImplementation(realControlApiRequest)
