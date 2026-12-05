@@ -1041,6 +1041,171 @@ describe('Channel attachment approval resume, revocation, races & scoping (S38, 
     }
   })
 
+  it('T46 (X25, R139): a cold boot loads the pending approval of a per-CC session, and its decision completes', async () => {
+    const responder = async (messages: ChatMessage[]) => {
+      const last = messages[messages.length - 1]
+      if (last?.role === 'user' && last.content.includes('GATE')) {
+        return {
+          content: null,
+          tool_calls: [{ id: `tc-${randomUUID()}`, name: 'srv__gated_action', arguments: {} }],
+          finish_reason: FinishReason.ToolUse,
+        }
+      }
+      return { content: 'done-46' }
+    }
+    const resolveCaller = async (msg: IncomingMessage) => ({
+      targetUserId: 'linked-user-a',
+      conversationId: msg.channelId,
+    })
+    const keyA = 'S46:slack:C46|cc=channels/slack-bot:default'
+    const pod1 = buildPod({ dbPath, tmpDir, resolveCaller, llmResponder: responder })
+    let requestId: string
+    try {
+      const suspended = await pod1.send({
+        content: 'GATE before the restart',
+        channelType: 'slack',
+        channelId: 'C46',
+        sender: 'S46',
+        timestamp: new Date().toISOString(),
+        messageId: 'm-46-1',
+        hostRef: 'ns/host-appr',
+        admittedLinkedUserId: 'linked-user-a',
+        providerIdentity: makeIdentity('slack', 'S46', 'C46', 'W46'),
+      })
+      expect(suspended.status).toBe('waiting_approval')
+      requestId = suspended.approval!.requestId
+    } finally {
+      await pod1.coldCrash()
+    }
+
+    const pod2 = buildPod({ dbPath, tmpDir, resolveCaller, llmResponder: responder })
+    try {
+      const row = pod2.storeHandle.worker.db
+        .prepare('SELECT session_key, channel_id FROM sessions WHERE session_key = ?')
+        .get(keyA) as { session_key: string; channel_id: string }
+      // The key's channel part equals the channel_id column, so boot does not skip the row.
+      expect(row).toEqual({ session_key: keyA, channel_id: 'C46|cc=channels/slack-bot' })
+      expect(parseSessionKey(row.session_key)?.channelId).toBe(row.channel_id)
+
+      await pod2.agent.bootstrap()
+      expect(pod2.agent.getPendingApprovals().map(p => p.requestId)).toEqual([requestId])
+
+      const decision = await pod2.agent.handleApproval('S46', requestId, false, 'slack', 'C46')
+      expect(decision.success).toBe(true)
+      await vi.waitFor(() => expect(pod2.mcpCallTool).toHaveBeenCalledTimes(1))
+      await vi.waitFor(() =>
+        expect(
+          (
+            pod2.storeHandle.worker.db
+              .prepare('SELECT state FROM sessions WHERE session_key = ?')
+              .get(keyA) as { state: string }
+          ).state
+        ).toBe('idle')
+      )
+    } finally {
+      await pod2.shutdown()
+    }
+  })
+
+  it('T52 (X25, R145): a base-key task paused before the deploy resumes from its stored row and releases its own session, while a new message through CC A runs in the per-CC session', async () => {
+    const responder = async (messages: ChatMessage[]) => {
+      const last = messages[messages.length - 1]
+      if (last?.role === 'user' && last.content.includes('GATE')) {
+        return {
+          content: null,
+          tool_calls: [{ id: `tc-${randomUUID()}`, name: 'srv__gated_action', arguments: {} }],
+          finish_reason: FinishReason.ToolUse,
+        }
+      }
+      return { content: 'done-52' }
+    }
+    const resolveCaller = async (msg: IncomingMessage) => ({
+      targetUserId: 'linked-user-a',
+      conversationId: msg.channelId,
+    })
+    const baseKey = 'S52:slack:C52:default'
+    const keyA = 'S52:slack:C52|cc=channels/slack-bot:default'
+    const identityA = makeIdentity('slack', 'S52', 'C52', 'W52')
+    const pod1 = buildPod({ dbPath, tmpDir, resolveCaller, llmResponder: responder })
+    let requestId: string
+    try {
+      const suspended = await pod1.send({
+        content: 'GATE before the deploy',
+        channelType: 'slack',
+        channelId: 'C52',
+        sender: 'S52',
+        timestamp: new Date().toISOString(),
+        messageId: 'm-52-old',
+        hostRef: 'ns/host-appr',
+        admittedLinkedUserId: 'linked-user-a',
+        providerIdentity: identityA,
+      })
+      expect(suspended.status).toBe('waiting_approval')
+      requestId = suspended.approval!.requestId
+    } finally {
+      await pod1.coldCrash()
+    }
+
+    const pod2 = buildPod({ dbPath, tmpDir, resolveCaller, llmResponder: responder })
+    const db = pod2.storeHandle.worker.db
+    const oldRow = () =>
+      db
+        .prepare(
+          'SELECT id, session_key, user_id, channel_type, channel_id, linked_user_id, state FROM sessions WHERE session_key = ?'
+        )
+        .get(baseKey)
+    try {
+      // Before the deploy mcp-host keyed this message without its providerTarget: the
+      // stored message carries the target, and the row holds the base key and base
+      // columns the earlier writer wrote.
+      expect(
+        db
+          .prepare('UPDATE sessions SET session_key = ?, channel_id = ? WHERE session_key = ?')
+          .run(baseKey, 'C52', keyA).changes
+      ).toBe(1)
+      const before = oldRow()
+      expect(before).toMatchObject({
+        session_key: baseKey,
+        channel_id: 'C52',
+        state: 'awaiting_approval',
+      })
+      await pod2.agent.bootstrap()
+      expect(pod2.agent.getPendingApprovals().map(p => p.requestId)).toEqual([requestId])
+
+      // A new message through CC A runs in its own session without waiting on the old one.
+      const fresh = pod2.sendAsync({
+        content: 'plain after the deploy',
+        channelType: 'slack',
+        channelId: 'C52',
+        sender: 'S52',
+        timestamp: new Date().toISOString(),
+        messageId: 'm-52-new',
+        hostRef: 'ns/host-appr',
+        admittedLinkedUserId: 'linked-user-a',
+        providerIdentity: identityA,
+      })
+      await vi.waitFor(() => expect(pod2.lifecycle.getStatus(fresh.taskId!)).toBe('completed'))
+      expect(pod2.mcpCallTool).toHaveBeenCalledTimes(0)
+      expect(
+        db.prepare('SELECT session_key FROM sessions WHERE session_key = ?').get(keyA)
+      ).toEqual({ session_key: keyA })
+      // Boot and rehydration did not rewrite the stored row.
+      expect(oldRow()).toEqual(before)
+
+      const decision = await pod2.agent.handleApproval('S52', requestId, false, 'slack', 'C52')
+      expect(decision.success).toBe(true)
+      await vi.waitFor(() => expect(pod2.mcpCallTool).toHaveBeenCalledTimes(1))
+      // Resume and release use the stored key: the old session is released and idle.
+      await vi.waitFor(() => expect((oldRow() as { state: string }).state).toBe('idle'))
+      expect(
+        (pod2.sessionProcessor as unknown as { suspendedSessions: Set<string> }).suspendedSessions
+          .size
+      ).toBe(0)
+    } finally {
+      await pod2.shutdown()
+    }
+  })
+
   it('S76: TaskExecutor.run fails closed via completeWithoutSession on revoked non-workflow channel message (0 LLM calls, 0 DB writes) and fails retryably on transient 5xx', async () => {
     let mode: 'revoked' | 'error500' | 'ok' = 'revoked'
     const pod = buildPod({
