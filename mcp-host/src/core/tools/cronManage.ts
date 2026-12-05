@@ -171,11 +171,16 @@ export class CronManageTool implements Tool {
     if (!schedule) return this.error('Missing required parameter: schedule', startTime)
     if (!task) return this.error('Missing required parameter: task', startTime)
 
+    // The origin carries the creating message's provider target (alone, never
+    // its `providerIdentity`), so the job's turns derive the session channel id
+    // of the CommunicationChannel the job was created through.
+    const providerTarget = this.sourceMessage?.providerIdentity?.providerTarget
     const origin = this.sourceMessage
       ? {
           channelType: this.sourceMessage.channelType,
           channelId: this.sourceMessage.channelId,
           sender: this.sourceMessage.sender,
+          ...(providerTarget ? { providerTarget } : {}),
         }
       : undefined
 

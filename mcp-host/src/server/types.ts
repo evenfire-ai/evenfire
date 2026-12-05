@@ -114,6 +114,13 @@ export interface IncomingMessage {
   admittedLinkedUserId?: string
   metadata?: Record<string, unknown>
   providerIdentity?: ProviderIdentity
+  /**
+   * Cron turns only: the origin's provider target, carried without a
+   * `providerIdentity` so the identity gates stay off. Only
+   * `resolveCronTaskSessionKey` reads it, for `source: 'cron'` tasks; a channel
+   * message's key reads `providerIdentity.providerTarget` and ignores this field.
+   */
+  providerTarget?: ProviderIdentity['providerTarget']
   traceContext?: TraceContextV1 | null
   /**
    * R2 — optional per-session model that rides WITH the message. Because a
