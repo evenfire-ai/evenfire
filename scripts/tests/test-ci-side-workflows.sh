@@ -6,12 +6,15 @@
 # input skips a side job on the pull request that breaks it. The check fails when:
 #   1. ci-public.yml defines a side job again, by id or by name, or its Repo hygiene job stops
 #      running this test as a plain step (once, with no if or continue-on-error);
-#   2. a side workflow has another job, a required check name, triggers other than
-#      pull_request/push/workflow_dispatch, a branches filter on pull_request, a path filter on
-#      push, push branches other than [dev, main], a concurrency block other than
-#      ci-public.yml's, a job key other than the moved job's keys, permissions and a defaults
-#      block that sets only run.working-directory (such as a job-level if, concurrency or
-#      continue-on-error), or a step condition that reads the event or ref;
+#   2. a side workflow has a job other than the moved job and notify-failure, a required check
+#      name, triggers other than pull_request/push/workflow_dispatch, a branches filter on
+#      pull_request, a path filter on push, push branches other than [dev, main], a concurrency
+#      block other than ci-public.yml's, a job key other than the moved job's keys, permissions
+#      and a defaults block that sets only run.working-directory (such as a job-level if,
+#      concurrency or continue-on-error), or a step condition that reads the event or ref; or
+#      its notify-failure job is missing or differs in any key or value from the pinned call of
+#      notify-push-failure.yml (which posts one Telegram message for a push run on dev or main
+#      with a failed or cancelled job, and never runs on pull_request or workflow_dispatch);
 #   3. a `paths:` pattern is neither an exact repository path nor `<dir>/**`;
 #   4. an input derived from the job is not covered by its workflow's patterns. The inputs are
 #      the COPY/ADD sources (and RUN --mount bind sources) of each Dockerfile it builds with
@@ -26,7 +29,9 @@
 #      mount, the files those scripts source, the transitive `file:`
 #      dependencies (and `file:` overrides) of each npm install (`npm ci` and its aliases;
 #      workspaces in the installed package, and an npm command the check cannot read, fail it;
-#      npm ignores a dependency's workspaces), the workflow file itself and the setup-node
+#      npm ignores a dependency's workspaces), the workflow file itself, the reusable workflow
+#      the notify-failure job calls (GitHub loads it whenever the side workflow runs; its one
+#      step reads no repository file, as test-notify-push-failure.sh pins) and the setup-node
 #      version file. Each job's minimum inputs, as the spec lists them, are pinned in
 #      MINIMUM_INPUTS: that covers what a script reads at runtime but the spec names, such as
 #      nginx-egress-proxy/ and the bundled-React advisory table.
@@ -117,6 +122,31 @@ CONCURRENCY = {
   "group" => "${{ github.event_name == 'pull_request' && format('{0}-pr-{1}', github.workflow, github.event.pull_request.number) || format('{0}-{1}', github.workflow, github.run_id) }}",
   "cancel-in-progress" => "${{ github.event_name == 'pull_request' }}"
 }.freeze
+# The second and last job of every side workflow. It needs the moved job and calls
+# notify-push-failure.yml, which posts one Telegram message to the deploy channel. It runs only
+# for a push to dev or main, never on pull_request or workflow_dispatch, and only when the moved
+# job failed or was cancelled: GitHub reports a job that reached its timeout-minutes as
+# cancelled, so failure() alone would miss it. always() keeps GitHub from adding success(). It
+# gets a read-only token and the two Telegram secrets by name, not secrets: inherit. Every key
+# and value is pinned; build-publish.yml's notify-failure job, pinned by
+# test-build-publish-run-guards.sh, is the same call.
+NOTIFY_ID = "notify-failure".freeze
+NOTIFY_WORKFLOW = ".github/workflows/notify-push-failure.yml".freeze
+NOTIFY_IF = "${{ always() && github.event_name == 'push' && (github.ref == 'refs/heads/dev' || github.ref == 'refs/heads/main') " \
+  "&& (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')) }}".freeze
+def notify_job(side_job_id)
+  {
+    "name" => "Notify push failure",
+    "needs" => [side_job_id],
+    "if" => NOTIFY_IF,
+    "permissions" => { "actions" => "read", "contents" => "read" },
+    "uses" => "./#{NOTIFY_WORKFLOW}",
+    "secrets" => {
+      "TELEGRAM_DEPLOY_BOT_TOKEN" => "${{ secrets.TELEGRAM_DEPLOY_BOT_TOKEN }}",
+      "TELEGRAM_DEPLOY_CHAT_ID" => "${{ secrets.TELEGRAM_DEPLOY_CHAT_ID }}"
+    }
+  }
+end
 
 $failed = false
 def group(label)
@@ -664,6 +694,14 @@ def derive_inputs(rel, doc, job)
   inputs = Inputs.new
   errors = inputs.errors
   inputs.add(:file, rel, "the workflow file itself")
+  # GitHub loads a called workflow whenever its caller runs, so a pull request that breaks it
+  # must run the side workflow. Its one step reads no repository file (test-notify-push-failure.sh
+  # pins that), so the file is its only input.
+  notify = doc["jobs"].is_a?(Hash) ? doc["jobs"][NOTIFY_ID] : nil
+  if notify.is_a?(Hash) && notify["uses"].to_s.start_with?("./")
+    called = lexical(notify["uses"].to_s, ".")
+    inputs.add(:file, called, "the reusable workflow job #{NOTIFY_ID} calls") if called
+  end
   MINIMUM_INPUTS.fetch(rel, []).each do |pattern, why|
     kind, path = pattern_kind(pattern)
     if kind.nil?
@@ -1027,7 +1065,20 @@ SIDE.each do |rel, job_id, name_prefix|
       errors << "concurrency has #{other.inspect}, want only group and cancel-in-progress" unless other.empty?
     end
     jobs = doc["jobs"].is_a?(Hash) ? doc["jobs"] : {}
-    errors << "the jobs are #{jobs.keys.inspect}, want only [#{job_id.inspect}]" unless jobs.keys == [job_id]
+    want_jobs = [job_id, NOTIFY_ID]
+    errors << "the jobs are #{jobs.keys.inspect}, want only #{want_jobs.inspect}" unless jobs.keys.sort == want_jobs.sort
+    notify = jobs[NOTIFY_ID]
+    if notify.is_a?(Hash)
+      want = notify_job(job_id)
+      keys = notify.keys.map(&:to_s).sort
+      errors << "job #{NOTIFY_ID} has the keys #{keys.inspect}, want #{want.keys.sort.inspect}" unless keys == want.keys.sort
+      want.each do |k, v|
+        next unless notify.key?(k)
+        errors << "job #{NOTIFY_ID} #{k} is #{notify[k].inspect}, want #{v.inspect}" unless notify[k] == v
+      end
+    elsif jobs.key?(NOTIFY_ID)
+      errors << "job #{NOTIFY_ID} is #{notify.inspect}, want the call of #{NOTIFY_WORKFLOW}"
+    end
     jobs.each do |id, job|
       name = job.is_a?(Hash) ? job["name"].to_s : ""
       REQUIRED_PREFIXES.each do |p|
@@ -1474,7 +1525,64 @@ expect_rejected 'workflow_dispatch is {'
 
 begin_case 'a second job with an ordinary name'
 apply wf-add-job "$EGRESS_WF" extra Extra
-expect_rejected 'the jobs are ["nginx-egress-proxy-tls", "extra"], want only ["nginx-egress-proxy-tls"]'
+expect_rejected 'the jobs are ["nginx-egress-proxy-tls", "notify-failure", "extra"], want only ["nginx-egress-proxy-tls", "notify-failure"]'
+
+# Rule 2: the notify-failure job, one Telegram message for a failed push run on dev or main.
+begin_case 'a second notify job'
+apply wf-add-job "$NODE_WF" notify-again 'Notify push failure'
+expect_rejected 'the jobs are ["node-runtime-images", "notify-failure", "notify-again"], want only ["node-runtime-images", "notify-failure"]'
+
+begin_case 'the notify job removed'
+apply wf-delete "$NODE_WF" jobs.notify-failure
+expect_rejected 'the jobs are ["node-runtime-images"], want only ["node-runtime-images", "notify-failure"]'
+
+begin_case 'the notify job runs on pull requests and manual runs'
+apply wf-set "$NEXT_WF" jobs.notify-failure.if "\"\${{ always() && github.event_name != 'merge_group' && (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')) }}\""
+expect_rejected "job notify-failure if is \"\${{ always() && github.event_name != 'merge_group'"
+
+begin_case 'the notify job on feature branch pushes'
+apply wf-set "$NEXT_WF" jobs.notify-failure.if "\"\${{ always() && github.event_name == 'push' && (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')) }}\""
+expect_rejected 'job notify-failure if is'
+
+begin_case 'the notify job misses a timed-out job'
+apply wf-set "$EGRESS_WF" jobs.notify-failure.if "\"\${{ failure() && github.event_name == 'push' && (github.ref == 'refs/heads/dev' || github.ref == 'refs/heads/main') }}\""
+expect_rejected "job notify-failure if is \"\${{ failure() && github.event_name == 'push'"
+
+begin_case 'the notify job with extra steps'
+apply wf-set "$EGRESS_WF" jobs.notify-failure.steps '[{run: "true"}]'
+expect_rejected 'job notify-failure has the keys ["if", "name", "needs", "permissions", "secrets", "steps", "uses"]'
+
+begin_case 'the notify job may fail'
+apply wf-set "$NODE_WF" jobs.notify-failure.continue-on-error 'true'
+expect_rejected 'job notify-failure has the keys ["continue-on-error", "if", "name", "needs", "permissions", "secrets", "uses"]'
+
+begin_case 'the notify job needs nothing'
+apply wf-delete "$NODE_WF" jobs.notify-failure.needs
+expect_rejected 'job notify-failure has the keys ["if", "name", "permissions", "secrets", "uses"]'
+
+begin_case 'the notify job needs another job'
+apply wf-set "$NEXT_WF" jobs.notify-failure.needs '[node-runtime-images]'
+expect_rejected 'job notify-failure needs is ["node-runtime-images"], want ["next-app-supply-chain"]'
+
+begin_case 'the notify job inherits every secret'
+apply wf-set "$EGRESS_WF" jobs.notify-failure.secrets 'inherit'
+expect_rejected 'job notify-failure secrets is "inherit"'
+
+begin_case 'the notify job gets a write token'
+apply wf-set "$NODE_WF" jobs.notify-failure.permissions '{actions: read, contents: write}'
+# Ruby 3.4 prints a Hash with spaces around =>, so the message is matched up to its brace.
+expect_rejected 'job notify-failure permissions is {'
+
+begin_case 'the notify job calls another workflow'
+apply wf-set "$NEXT_WF" jobs.notify-failure.uses './.github/workflows/notify-pr-merged.yml'
+expect_rejected 'job notify-failure uses is "./.github/workflows/notify-pr-merged.yml"'
+
+begin_case 'the notify job as a job of its own steps'
+apply wf-delete "$EGRESS_WF" jobs.notify-failure.uses
+apply wf-delete "$EGRESS_WF" jobs.notify-failure.secrets
+apply wf-set "$EGRESS_WF" jobs.notify-failure.runs-on 'ubuntu-latest'
+apply wf-set "$EGRESS_WF" jobs.notify-failure.steps '[{run: "true"}]'
+expect_rejected 'job notify-failure has the keys ["if", "name", "needs", "permissions", "runs-on", "steps"]'
 
 begin_case 'the side job renamed'
 apply wf-set "$EGRESS_WF" jobs.nginx-egress-proxy-tls.name 'Other'
@@ -1637,6 +1745,10 @@ expect_rejected '.dockerignore (ignore-file candidate for control-ui/Dockerfile,
 begin_case 'the workflow file itself dropped'
 apply wf-remove-path "$EGRESS_WF" .github/workflows/side-egress-proxy-tls.yml
 expect_rejected '.github/workflows/side-egress-proxy-tls.yml (the workflow file itself) is not covered'
+
+begin_case 'the reusable workflow the notify job calls dropped'
+apply wf-remove-path "$NEXT_WF" .github/workflows/notify-push-failure.yml
+expect_rejected '.github/workflows/notify-push-failure.yml (the reusable workflow job notify-failure calls) is not covered'
 
 begin_case 'a transitive file: dependency'
 apply json-add-dependency packages/image-policy/package.json @clerum/display-field file:../display-field
