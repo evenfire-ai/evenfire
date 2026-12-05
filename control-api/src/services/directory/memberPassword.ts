@@ -165,6 +165,11 @@ export async function setInvitationPasswordForUser(
         await db.query(`RELEASE SAVEPOINT ${PASSWORD_SETUP_USER_SAVEPOINT}`)
         return { error: userRefusal }
       }
+      // Releasing before the error returns below is safe: reaching this line
+      // means user.id === trimmedUserId, so ensureInvitationUser resolved the
+      // caller's existing account and inserted no new user (at most that
+      // account's missing profiles row). A new refusal that can follow the
+      // insert of a new user belongs above this release, not below it.
       await db.query(`RELEASE SAVEPOINT ${PASSWORD_SETUP_USER_SAVEPOINT}`)
       const passwordHash = await bcrypt.hash(trimmedPassword, 12)
       const lifecycleVersion = await updateActivePasswordHash(db, user.id, passwordHash)
