@@ -186,7 +186,7 @@ test('an API error publishes with a warning', () => {
   assert.equal(
     decision.message,
     'The superseded-run check failed (gh api exited 1: HTTP 502: Server Error); ' +
-      'publishing as before this check existed.'
+      'going on as if this run were not superseded.'
   )
   assert.deepEqual(deps.calls.listRuns, ['dev'])
   assert.deepEqual(deps.calls.compare, [])
@@ -373,7 +373,7 @@ test('run prints the verdict on stdout and the reason on stderr', () => {
   assert.equal(out.text, 'publish\n')
   assert.equal(
     err.text,
-    '::warning title=Superseded-run check failed::The superseded-run check failed (rate limit 100%25 used); publishing as before this check existed.\n'
+    '::warning title=Superseded-run check failed::The superseded-run check failed (rate limit 100%25 used); going on as if this run were not superseded.\n'
   )
 
   // A broken invocation also fails open.

@@ -173,7 +173,7 @@ export function decide({ ref, sha, listRuns, compare }) {
       level: 'warning',
       message:
         `The superseded-run check failed (${firstLine(error?.message ?? error)}); ` +
-        'publishing as before this check existed.',
+        'going on as if this run were not superseded.',
     }
   }
 }
@@ -229,7 +229,7 @@ export function run({
     decision = {
       verdict: 'publish',
       level: 'warning',
-      message: `The superseded-run check failed (${firstLine(error?.message ?? error)}); publishing as before this check existed.`,
+      message: `The superseded-run check failed (${firstLine(error?.message ?? error)}); going on as if this run were not superseded.`,
     }
   }
   stderr.write(`${ANNOTATION[decision.level](decision.message)}\n`)

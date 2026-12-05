@@ -176,8 +176,8 @@ prepare-release.mjs ──► release-prep commit ──► tag vX.Y.Z
    builds its images again.
    - **Superseded runs.** A run on `dev` is superseded when a push run that
      succeeded has already published a newer commit that contains this run's
-     commit. It never moves `:latest` and never dispatches the infra deploy,
-     so the dev pins stay on the newer build. A first run, or a re-run of all
+     commit. It does not move `:latest` or dispatch the infra deploy, so the
+     dev pins stay on the newer build. A first run, or a re-run of all
      jobs, ends green without building anything; its "Resolve build mode"
      step names the newer run. "Re-run failed jobs" and a single-job re-run
      do not run that step again, so each manifest merge and the infra
@@ -187,8 +187,16 @@ prepare-release.mjs ──► release-prep commit ──► tag vX.Y.Z
      nothing to `:latest`, and while it waits it can replace the waiting run
      for `dev`'s tip. Push again, or run the workflow on `dev` with
      `build_all`.
-     If the check itself fails, for example on a GitHub API error, the run
-     prints a warning and publishes as before.
+     If the check cannot decide, for example on a GitHub API error, it prints
+     a warning and each job goes on as if the run were not superseded:
+     - On a push run, "Resolve build mode" goes on to look up the last push
+       run that succeeded, which also calls the GitHub API. If that lookup
+       fails, the run fails before it builds anything, and the next push's
+       run builds its images. A manual run makes no lookup and builds every
+       image.
+     - Each manifest merge pushes `:latest` as well as `sha-<7 chars>`.
+     - The infra dispatch is sent. It is a GitHub API call too, so while the
+       API fails, the dispatch fails and the run does not succeed.
    - **A stuck run.** A normal run takes under 20 minutes. If a Build & Publish
      run has waited more than about 30 minutes behind another, the running one
      is stuck: cancel it, and the waiting run starts.

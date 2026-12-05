@@ -72,7 +72,7 @@ GUARD = [
   'exit 0',
   ';;',
   'publish) ;;',
-  '*) echo "::warning::The superseded-run check did not answer; publishing as before." ;;',
+  '*) echo "::warning::The superseded-run check did not answer; going on as if this run were not superseded." ;;',
   'esac'
 ].freeze
 FILTER_IF = "steps.base.outputs.force_all != 'true' && steps.base.outputs.superseded != 'true'".freeze
@@ -97,7 +97,7 @@ RECHECK_BODY = [
   'superseded) echo "superseded=true" >> "$GITHUB_OUTPUT" ;;',
   'publish) echo "superseded=false" >> "$GITHUB_OUTPUT" ;;',
   '*)',
-  'echo "::warning::The superseded-run check did not answer; publishing as before."',
+  'echo "::warning::The superseded-run check did not answer; going on as if this run were not superseded."',
   'echo "superseded=false" >> "$GITHUB_OUTPUT"',
   ';;',
   'esac'

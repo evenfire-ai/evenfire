@@ -213,8 +213,14 @@ jobs:
           # main's hotfix and build_all runs go on as before. It runs before
           # the manual-run exit below, so a re-run of an old build_all on dev
           # stops too. A superseded run builds nothing and ends green; the
-          # script prints why. If the check cannot decide, it warns and the run
-          # publishes as before, so a GitHub API outage cannot stop dev builds.
+          # script prints why. If the check cannot decide (an API error, an
+          # unexpected answer, a crash), it warns and the step goes on as it
+          # did before the check existed, so the check alone never stops a run
+          # that would have published without it. It does not keep a push run
+          # going through a GitHub API outage: the base lookup below calls the
+          # API too, and a failed lookup fails this step, so the run builds
+          # nothing and the next push's run builds its images. A manual run
+          # makes no base lookup and builds everything.
           # A partial re-run does not run this step again, so merge and
           # notify-infra run the same check before they publish.
           verdict="$(node scripts/ci/check-superseded-publish.mjs --repo "$REPO" --ref "$GITHUB_REF" --sha "$GITHUB_SHA")" || verdict="error"
@@ -225,7 +231,7 @@ jobs:
               exit 0
               ;;
             publish) ;;
-            *) echo "::warning::The superseded-run check did not answer; publishing as before." ;;
+            *) echo "::warning::The superseded-run check did not answer; going on as if this run were not superseded." ;;
           esac
           if [ "$EVENT" != "push" ]; then
             # build_all=true, or a manual run with no push to diff against —
@@ -815,8 +821,10 @@ jobs:
           sparse-checkout-cone-mode: false
           persist-credentials: false
 
-      # Same body in notify-infra. A check that cannot decide warns and the
-      # run publishes as before.
+      # Same body in notify-infra. A check that cannot decide (an API error,
+      # an unexpected answer, a crash) warns and writes superseded=false, so
+      # this leg pushes :latest as it did before the check existed, even for
+      # a superseded run. A failed checkout above still fails the leg.
       - name: Check for a newer published run
         id: newer
         if: ${{ steps.select.outputs.build == 'true' }}
@@ -830,7 +838,7 @@ jobs:
             superseded) echo "superseded=true" >> "$GITHUB_OUTPUT" ;;
             publish) echo "superseded=false" >> "$GITHUB_OUTPUT" ;;
             *)
-              echo "::warning::The superseded-run check did not answer; publishing as before."
+              echo "::warning::The superseded-run check did not answer; going on as if this run were not superseded."
               echo "superseded=false" >> "$GITHUB_OUTPUT"
               ;;
           esac
@@ -957,7 +965,13 @@ jobs:
           sparse-checkout-cone-mode: false
           persist-credentials: false
 
-      # Same body as merge's.
+      # Same body as merge's. A check that cannot decide warns and writes
+      # superseded=false, so the dispatch below is sent as it was before the
+      # check existed. The dispatch calls the GitHub API too: while the API
+      # fails, the dispatch fails and so does this job (the nightly reconcile
+      # in the infra repo is the safety net). The marker download below may
+      # fail (continue-on-error); then the job finds no marker and ends green
+      # without a dispatch. A failed checkout above still fails the job.
       - name: Check for a newer published run
         id: newer
         env:
@@ -970,7 +984,7 @@ jobs:
             superseded) echo "superseded=true" >> "$GITHUB_OUTPUT" ;;
             publish) echo "superseded=false" >> "$GITHUB_OUTPUT" ;;
             *)
-              echo "::warning::The superseded-run check did not answer; publishing as before."
+              echo "::warning::The superseded-run check did not answer; going on as if this run were not superseded."
               echo "superseded=false" >> "$GITHUB_OUTPUT"
               ;;
           esac
