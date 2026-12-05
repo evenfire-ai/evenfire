@@ -118,9 +118,7 @@ describe('InvitationClient provider sign-in', () => {
     expect(form.getAttribute('action')).toBe(PROFILE_ROUTES.oidcStart)
     expect(form.getAttribute('method')?.toLowerCase()).toBe('post')
     expect(button.getAttribute('type')).toBe('submit')
-    // The secondary variant: no primary modifier.
-    expect(button).toHaveClass('cu-btn')
-    expect(button).not.toHaveClass('cu-btn--primary')
+    expect(button).toHaveClass('cu-btn', 'cu-btn--primary', 'cu-btn--block')
   })
 
   it('posts the invitation token to /api/oidc/start', async () => {

@@ -524,13 +524,14 @@ export function InvitationClient({
             busy={busy}
             submitting={submitting}
             onAcceptAction={handleAcceptAction}
+            oidcAvailable={Boolean(oidcMethod && providerSignInOffered)}
           />
         )}
 
         {oidcMethod && providerSignInOffered ? (
           <form method="post" action={PROFILE_ROUTES.oidcStart}>
             <input type="hidden" name="invitationToken" value={invitationToken} />
-            <Button type="submit" variant="secondary" className="cu-btn--block">
+            <Button type="submit" className="cu-btn--block">
               Continue with {oidcMethod.label}
             </Button>
           </form>
