@@ -47,11 +47,12 @@
  * JSON remains for review.
  */
 import assert from 'node:assert/strict'
-import { promises as fs, realpathSync } from 'node:fs'
+import { promises as fs } from 'node:fs'
 import { arch, cpus, loadavg, platform, tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { performance } from 'node:perf_hooks'
-import { fileURLToPath, pathToFileURL } from 'node:url'
+import { fileURLToPath } from 'node:url'
+import { isMainModule } from '../../scripts/ci/is-main-module.mjs'
 import {
   FULL_CHAT,
   FULL_MESSAGES,
@@ -363,21 +364,7 @@ export async function main(args = process.argv.slice(2)) {
   }
 }
 
-// Node resolves symlinks in import.meta.url but not in argv[1]. Comparing with
-// the real path of argv[1] keeps a symlinked invocation from silently doing
-// nothing and exiting 0.
-function invokedAsMain() {
-  if (!process.argv[1]) return false
-  try {
-    return import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href
-  } catch (error) {
-    // argv[1] is not a file (node -e, stdin): this module was imported, not run.
-    if (error.code === 'ENOENT') return false
-    throw error
-  }
-}
-
-if (invokedAsMain()) {
+if (isMainModule(import.meta.url)) {
   main().catch(error => {
     // Keep arbitrary imported error text and identifiers out of benchmark logs.
     process.stderr.write(

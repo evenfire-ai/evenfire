@@ -17,12 +17,11 @@ import {
   existsSync,
   readFileSync,
   readdirSync,
-  realpathSync,
   statSync,
   writeFileSync,
 } from 'node:fs'
 import { join } from 'node:path'
-import { pathToFileURL } from 'node:url'
+import { isMainModule } from './is-main-module.mjs'
 
 /** One message per needed job whose result is not "success". */
 export function needsViolations(needs) {
@@ -231,21 +230,7 @@ function runReports(args) {
   )
 }
 
-// Node resolves symlinks in import.meta.url but not in argv[1]. Comparing with
-// the real path of argv[1] keeps a symlinked invocation from silently doing
-// nothing and exiting 0.
-function invokedAsMain() {
-  if (!process.argv[1]) return false
-  try {
-    return import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href
-  } catch (error) {
-    // argv[1] is not a file (node -e, stdin): this module was imported, not run.
-    if (error.code === 'ENOENT') return false
-    throw error
-  }
-}
-
-if (invokedAsMain()) {
+if (isMainModule(import.meta.url)) {
   const [mode, ...args] = process.argv.slice(2)
   if (mode === 'needs') {
     let needs

@@ -32,6 +32,7 @@ import { execFileSync, spawnSync } from 'node:child_process'
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { isMainModule } from '../../../scripts/ci/is-main-module.mjs'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 const APP_ROOT = path.resolve(HERE, '..', '..')
@@ -544,23 +545,7 @@ async function main() {
   return 0
 }
 
-// Node resolves symlinks in import.meta.url but not in argv[1]. Comparing with
-// the real path of argv[1] keeps a symlinked invocation from silently doing
-// nothing and exiting 0.
-function invokedAsMain() {
-  if (!process.argv[1]) return false
-  try {
-    return fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(import.meta.url))
-  } catch (error) {
-    // argv[1] is not a file (node -e, stdin): this module was imported, not run.
-    if (error.code === 'ENOENT') return false
-    throw error
-  }
-}
-
-const invokedDirectly = invokedAsMain()
-
-if (invokedDirectly) {
+if (isMainModule(import.meta.url)) {
   main()
     .then(code => {
       process.exitCode = code

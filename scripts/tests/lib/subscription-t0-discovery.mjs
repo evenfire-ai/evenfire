@@ -1,6 +1,6 @@
-import { lstatSync, readdirSync, readFileSync, realpathSync } from 'node:fs'
+import { lstatSync, readdirSync, readFileSync } from 'node:fs'
 import path from 'node:path'
-import { pathToFileURL } from 'node:url'
+import { isMainModule } from '../../ci/is-main-module.mjs'
 
 export const namedRoots = [
   'control-api', 'mcp-host', 'workflow-recipes', 'host-context-controller',
@@ -362,21 +362,7 @@ export function auditSubscriptionDiscovery(provider, root, registered) {
   return { provider, roots, candidates: candidates.sort((a, b) => a.file.localeCompare(b.file)), violations }
 }
 
-// Node resolves symlinks in import.meta.url but not in argv[1]. Comparing with
-// the real path of argv[1] keeps a symlinked invocation from silently doing
-// nothing and exiting 0.
-function invokedAsMain() {
-  if (!process.argv[1]) return false
-  try {
-    return import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href
-  } catch (error) {
-    // argv[1] is not a file (node -e, stdin): this module was imported, not run.
-    if (error.code === 'ENOENT') return false
-    throw error
-  }
-}
-
-if (invokedAsMain()) {
+if (isMainModule(import.meta.url)) {
   const [provider, root, registryFile, outputMode] = process.argv.slice(2)
   if (!provider || !root || !registryFile || (outputMode && outputMode !== '--json')) {
     console.error('usage: subscription-t0-discovery.mjs <grok|codex> <root> <registered-file> [--json]')

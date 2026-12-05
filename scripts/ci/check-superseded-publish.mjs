@@ -25,9 +25,8 @@
 // which is what the run did before this check existed. It exits 0 in every
 // case.
 import { spawnSync } from 'node:child_process'
-import { realpathSync } from 'node:fs'
 import process from 'node:process'
-import { fileURLToPath } from 'node:url'
+import { isMainModule } from './is-main-module.mjs'
 
 export const CHECKED_REF = 'refs/heads/dev'
 export const WORKFLOW_FILE = 'build-publish.yml'
@@ -237,18 +236,6 @@ export function run({
   return decision
 }
 
-// Node resolves symlinks in import.meta.url but not in argv[1]. Comparing with
-// the real path of argv[1] keeps a symlinked invocation from doing nothing.
-function invokedAsMain() {
-  if (!process.argv[1]) return false
-  try {
-    return realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)
-  } catch (error) {
-    if (error.code === 'ENOENT') return false
-    throw error
-  }
-}
-
-if (invokedAsMain()) {
+if (isMainModule(import.meta.url)) {
   run({ argv: process.argv.slice(2) })
 }

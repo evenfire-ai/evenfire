@@ -1,7 +1,8 @@
 import { spawnSync } from 'node:child_process'
 import fs from 'node:fs'
 import path from 'node:path'
-import { fileURLToPath, pathToFileURL } from 'node:url'
+import { fileURLToPath } from 'node:url'
+import { isMainModule } from '../ci/is-main-module.mjs'
 import {
   APPROVED_TOOLS_ELECTRON_CHECK_TIMEOUT_MS,
   APPROVED_TOOLS_PLAYWRIGHT_SPAWN_GRACE_MS,
@@ -221,21 +222,7 @@ function main() {
   }
 }
 
-// Node resolves symlinks in import.meta.url but not in argv[1]. Comparing with
-// the real path of argv[1] keeps a symlinked invocation from silently doing
-// nothing and exiting 0.
-function invokedAsMain() {
-  if (!process.argv[1]) return false
-  try {
-    return import.meta.url === pathToFileURL(fs.realpathSync(process.argv[1])).href
-  } catch (error) {
-    // argv[1] is not a file (node -e, stdin): this module was imported, not run.
-    if (error.code === 'ENOENT') return false
-    throw error
-  }
-}
-
-if (invokedAsMain()) {
+if (isMainModule(import.meta.url)) {
   try {
     main()
   } catch (error) {

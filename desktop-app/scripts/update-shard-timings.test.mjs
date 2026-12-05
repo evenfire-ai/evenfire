@@ -17,6 +17,7 @@ import { fileURLToPath } from 'node:url'
 import { timingsFromReports } from './update-shard-timings.mjs'
 
 const SCRIPT = fileURLToPath(new URL('./update-shard-timings.mjs', import.meta.url))
+const IS_MAIN_HELPER = fileURLToPath(new URL('../../scripts/ci/is-main-module.mjs', import.meta.url))
 const ROOT = '/work/desktop-app'
 
 function file(name, startTime, endTime) {
@@ -137,9 +138,11 @@ test('without --out the CLI writes testSupport/shard-timings.json beside its scr
     // not in the committed desktop-app/testSupport/shard-timings.json.
     const copy = join(dir, 'checkout', 'desktop-app')
     mkdirSync(join(copy, 'scripts'), { recursive: true })
+    mkdirSync(join(dir, 'checkout', 'scripts', 'ci'), { recursive: true })
     mkdirSync(join(copy, 'testSupport'))
     const script = join(copy, 'scripts', 'update-shard-timings.mjs')
     copyFileSync(SCRIPT, script)
+    copyFileSync(IS_MAIN_HELPER, join(dir, 'checkout', 'scripts', 'ci', 'is-main-module.mjs'))
     const run = spawnSync(
       process.execPath,
       [script, '--root', runnerRoot, '--source', 'from test', reportPath],

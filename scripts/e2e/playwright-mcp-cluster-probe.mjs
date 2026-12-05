@@ -16,6 +16,7 @@ import {
 import { createRequire } from 'node:module'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { isMainModule } from '../ci/is-main-module.mjs'
 
 const root = realpathSync(fileURLToPath(new URL('../..', import.meta.url)))
 const image =
@@ -717,14 +718,4 @@ async function main() {
   }
 }
 
-function invokedAsMain() {
-  if (!process.argv[1]) return false
-  try {
-    return realpathSync(fileURLToPath(import.meta.url)) === realpathSync(process.argv[1])
-  } catch (error) {
-    if (error.code === 'ENOENT') return false
-    throw error
-  }
-}
-
-if (invokedAsMain()) await main()
+if (isMainModule(import.meta.url)) await main()

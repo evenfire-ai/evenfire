@@ -225,6 +225,7 @@ function withMinikubeSelectionFixture(run) {
     for (const file of [
       'scripts/ci/password-recovery-suite-contract.mjs',
       'scripts/ci/assert-pinned-vitest-suites.mjs',
+      'scripts/ci/is-main-module.mjs',
       'tests/contracts/password-recovery-suites.json',
     ])
       copyFileSync(join(root, file), join(fixture, file))

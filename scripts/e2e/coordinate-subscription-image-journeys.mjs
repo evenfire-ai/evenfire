@@ -7,8 +7,9 @@ import path from 'node:path'
 import { spawn } from 'node:child_process'
 import { Readable } from 'node:stream'
 import { createRequire } from 'node:module'
-import { fileURLToPath, pathToFileURL } from 'node:url'
+import { fileURLToPath } from 'node:url'
 import { isDeepStrictEqual } from 'node:util'
+import { isMainModule } from '../ci/is-main-module.mjs'
 import { prepare, run as command } from './prepare-subscription-image-admission.mjs'
 import { run as seed, parseOptions, Channel, buildAuthorizeMemoryCompanionBundle,
   openAuthorizeAdmissionPressure } from '../tests/measure-control-api-authorize-memory.mjs'
@@ -741,19 +742,5 @@ async function main() {
   for (const field of Object.keys(privateMaterial)) delete privateMaterial[field]
   process.stdout.write(JSON.stringify(result) + '\n')
 }
-// Node resolves symlinks in import.meta.url but not in argv[1]. Comparing with
-// the real path of argv[1] keeps a symlinked invocation from silently doing
-// nothing and exiting 0.
-function invokedAsMain() {
-  if (!process.argv[1]) return false
-  try {
-    return import.meta.url === pathToFileURL(fs.realpathSync(process.argv[1])).href
-  } catch (error) {
-    // argv[1] is not a file (node -e, stdin): this module was imported, not run.
-    if (error.code === 'ENOENT') return false
-    throw error
-  }
-}
-
-if (invokedAsMain())
+if (isMainModule(import.meta.url))
   main().catch(() => { process.stderr.write('SUBSCRIPTION_IMAGE_COORDINATOR_FAILED\n'); process.exitCode = 1 })

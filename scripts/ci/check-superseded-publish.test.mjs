@@ -10,6 +10,7 @@ import {
   listSuccessfulPushRuns,
   run,
 } from './check-superseded-publish.mjs'
+import './is-main-module.test.mjs'
 
 const SCRIPT = fileURLToPath(new URL('./check-superseded-publish.mjs', import.meta.url))
 // Copied from the REST API, trimmed to these fields: GET
