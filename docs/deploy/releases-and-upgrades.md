@@ -180,7 +180,7 @@ prepare-release.mjs ──► release-prep commit ──► tag vX.Y.Z
      dev pins stay on the newer build. A first run, or a re-run of all
      jobs, ends green without building anything; its "Resolve build mode"
      step names the newer run. "Re-run failed jobs" and a single-job re-run
-     do not run that step again, so each manifest merge and the infra
+     do not run that step again unless detect itself is re-run, so each manifest merge and the infra
      dispatch check again: the failed legs still rebuild, each manifest
      merge still pushes `sha-<7 chars>` but not `:latest`, and the dispatch
      is skipped. So do not re-run a replaced or older run: once a newer run

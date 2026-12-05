@@ -9,8 +9,8 @@
 // start out of order.
 //
 // build-publish.yml runs this in detect, merge and notify-infra. "Re-run failed
-// jobs" and a single-job re-run do not run detect again (they reuse its first
-// outputs), but merge and notify-infra run in every re-run. Those jobs have no
+// jobs" and a single-job re-run do not run detect again unless detect itself
+// failed or is the job re-run (they reuse its first outputs), but merge and notify-infra run in every re-run. Those jobs have no
 // git history, so the check reads ancestry from the compare API, not git.
 //
 // Only refs/heads/dev is checked. main never builds on push, and its hotfix and

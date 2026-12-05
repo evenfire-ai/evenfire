@@ -223,7 +223,8 @@ jobs:
           # the API too, and a failed lookup fails this step, so the run builds
           # nothing and the next push's run builds its images. A manual run
           # makes no base lookup and builds everything.
-          # A partial re-run does not run this step again, so merge and
+          # A partial re-run does not run this step again (unless detect itself
+          # failed or is the job re-run), so merge and
           # notify-infra run the same check before they publish. A superseded
           # partial re-run still rebuilds its failed legs and pushes their
           # sha-<7> tags; it withholds only :latest and the infra dispatch.
@@ -813,8 +814,8 @@ jobs:
           echo "$IMAGE: build=$build"
 
       # The superseded-run check again (see Resolve build mode). "Re-run failed
-      # jobs" and a single-job re-run do not run detect again: they reuse its
-      # first outputs. This job and notify-infra run in every re-run, so they
+      # jobs" and a single-job re-run do not run detect again unless detect
+      # itself failed or is the job re-run: they reuse its first outputs. This job and notify-infra run in every re-run, so they
       # check before they publish. The script reads only the GitHub API, so
       # one checked-out file is enough.
       - name: Check out the superseded-run check

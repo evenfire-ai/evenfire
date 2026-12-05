@@ -14,7 +14,8 @@
 #      rely on finding no built-image marker: download-artifact lists every attempt of the run,
 #      so a re-run of all jobs still finds the markers an earlier attempt uploaded.
 #   5. merge and notify-infra run the check again before they publish. "Re-run failed jobs" and
-#      a single-job re-run do not run detect again (they reuse its first outputs), but merge and
+#      a single-job re-run do not run detect again unless it is the job re-run (they reuse its
+#      first outputs), but merge and
 #      notify-infra run in every re-run. A superseded merge pushes sha-<7> without :latest, and
 #      notify-infra skips the dispatch. Both step bodies are run against a stub node command.
 #   6. Those superseded outputs gate the publishing steps. Resolve build mode's outputs for a
