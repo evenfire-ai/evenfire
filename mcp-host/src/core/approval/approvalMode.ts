@@ -114,8 +114,9 @@ function isMessagingChannelType(value: string | undefined): value is MessagingCh
  * type is manual.
  *
  * Not an effective-mode input: use `readChannelCap`, which adds the approver
- * policy. Only the messaging command reads the switch alone, to decide what
- * it stores and whether its reply names the channel.
+ * policy. Only the approval-mode command, which only email sessions can send,
+ * uses the switch alone (`setApprovalMode` with writer `command`), to decide
+ * what it stores and whether its reply names the channel.
  */
 export function readChannelSwitch(
   snapshot: ApprovalConfigSnapshot,
@@ -147,8 +148,8 @@ export function readChannelSwitch(
  * Under an explicit `cli_only` or `designated_approvers` (read from
  * `effective`), a messaging-channel session whose owner the policy does not
  * allow is capped at manual, whatever it stored and whenever it stored it.
- * The rule is `approverPolicyRefusal`, the same one the messaging command
- * applies to a raise. An unset policy and `channel_users` add nothing. `rpc`
+ * The rule is `approverPolicyRefusal`, the same one the email approval-mode
+ * command applies to a raise. An unset policy and `channel_users` add nothing. `rpc`
  * is never limited by the policy. An unknown or empty owner is no approver.
  */
 export function readChannelCap(
@@ -227,7 +228,9 @@ export function raisesApprovalMode(stored: ApprovalMode, requested: ApprovalMode
 }
 
 /**
- * Effective mode is min(stored, ceiling, channel cap). The cap is
+ * Effective mode is min(requested, ceiling, channel cap). The first argument
+ * is the requested mode (`requestedApprovalMode`): allow_all for Telegram,
+ * Slack and Teams, the stored mode for every other channel. The cap is
  * `readChannelCap`, which carries the approver policy.
  */
 export function effectiveApprovalMode(

@@ -421,6 +421,9 @@ const HostLifecycleSchema = z
  * Validate a Host spec before it reaches the K8s API.
  *
  * - `spec.approval`: modeCeiling and per-channel allowModeChange, plus the existing policy fields.
+ *   Their shape only: the refusal of a change that caps an active Telegram,
+ *   Slack or Teams channel is `hostApprovalLockIssue`, which the routes call
+ *   after this check.
  * - `spec.lifecycle` (stateless agents): optional object carrying a boolean
  *   `stateless`; absent means disabled (the admin facade full-replaces the CR,
  *   so Control UI must echo the full spec it read).

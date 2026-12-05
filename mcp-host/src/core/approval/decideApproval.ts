@@ -56,7 +56,11 @@ function nameGranted(input: {
   return input.grants.task.has(input.toolName) || input.grants.always.has(input.toolName)
 }
 
-/** Manual column. Cron always reports `C1`; other tools report `M1` or `M2`. */
+/**
+ * Manual column. `decideApproval` also sends `cron_manage` here in every
+ * mode, except in Telegram, Slack and Teams at allow_all. Cron always reports
+ * `C1` here; other tools report `M1` or `M2`.
+ */
 function manualColumn(
   input: {
     toolName: string
@@ -87,7 +91,10 @@ const shellCard: ModeDecision = {
 /**
  * Pure decision table. `CANCELLED` is `A4` before any other cell, including a
  * second read that would be manual or `admin_forced`. Any other verdict is
- * used only when this call is still `A3`.
+ * used only when this call is still `A3`. In Telegram, Slack and Teams at
+ * allow_all no cell is a card except `U1`: a guardrail ask is `X3` (deny), a
+ * stateless schedule call is `X4` (deny), and any other `cron_manage` call is
+ * `X1` (run).
  */
 export function decideApproval(input: {
   mode: ApprovalMode
@@ -129,8 +136,8 @@ export function decideApproval(input: {
   // An unknown mode is manual. Falling through would use the auto column.
   if (input.mode !== 'auto' && input.mode !== 'allow_all') return manualColumn(input, false)
   if (input.mode === 'allow_all') {
-    // A guardrail ask is the operator's rule: allow-all still shows its exact
-    // card. Every other cause runs.
+    // Outside Telegram, Slack and Teams a guardrail ask is the operator's rule:
+    // allow-all shows its exact card. Every other cause runs.
     if (input.cause === 'guardrail_ask') {
       return { kind: 'card', cell: 'X2', scope: 'exact_invocation' }
     }

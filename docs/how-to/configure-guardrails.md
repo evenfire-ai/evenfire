@@ -34,7 +34,8 @@ How a tool call is decided:
    `no_decision` and the call follows the normal path.
 4. The result is applied:
    - `deny` returns `Blocked by guardrail policy (<reason>)` to the model.
-   - `ask` suspends the call for approval.
+   - `ask` suspends the call for approval. In a Telegram, Slack or Teams
+     session at allow-all the call is refused instead (see below).
    - `allow` and `no_decision` go on to the normal [approval gate](configure-approvals.md).
 
 Because of step 3, adding a single `deny` rule turns **every other** tool
@@ -69,8 +70,12 @@ policy as `file_read` rules, which cover those reads.
   `file_read` rules for a file the call reads (`json_transform {file}`), it
   adds `: file_read rules apply to the files this call reads`. You approve it
   on the usual surfaces. Once it is approved, the call runs without a second
-  prompt from `spec.approval`. The card shows in every approval mode, including auto and
-  allow-all, and offers no Always option.
+  prompt from `spec.approval`. The card offers no Always option and shows in
+  auto and allow-all too, except in a Telegram, Slack or Teams session at
+  allow-all. Those sessions have no approval step, so there the call is
+  refused: the tool does not run, and the model gets `Blocked by guardrail
+  policy (<reason>): "<tool>" needs an approval and this channel has no
+  approval step.`
 - Tasks started by a person's message (Desktop App chat or a messaging
   channel; task source `channel`) are interactive. `cron` and `internal`
   tasks are **unattended**. In an unattended run an `ask` becomes

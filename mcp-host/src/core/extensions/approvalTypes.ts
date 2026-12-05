@@ -62,8 +62,9 @@ export interface ApprovalConfig {
    */
   tools?: Record<string, boolean>
   /**
-   * Ceiling for a stored approval mode. Readers accept only manual, auto, and
-   * allow_all; an absent or any other value is manual.
+   * Highest approval mode a session may run. Readers accept only manual, auto,
+   * and allow_all. Absent on a loaded Host is allow_all (`readModeCeiling`);
+   * any other present value is manual.
    */
   modeCeiling?: string
   /**
