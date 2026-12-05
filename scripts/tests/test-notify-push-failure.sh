@@ -7,9 +7,9 @@
 #      the two Telegram secrets (both optional), or it reads a secret it does not declare, by
 #      index, or all of them at once;
 #   2. its token gets more than actions: read and contents: read;
-#   3. it has another job or step, its job loses the 5-minute timeout or gains a key, its step
-#      runs an action (such as a checkout), its env changes, or its script holds ${{ }} text, where
-#      a commit message or job name would run as shell;
+#   3. it has another job or step, its job loses the 5-minute timeout or its if: always(), or
+#      gains a key, its step runs an action (such as a checkout), its env changes, or its script
+#      holds ${{ }} text, where a commit message or job name would run as shell;
 #   4. its step, run against stub gh and curl commands, does not send exactly one message that
 #      names the workflow, branch, short commit and subject, every failed, cancelled and timed-out
 #      job of the run (at most 30, HTML-escaped) and the run URL; does not send it without the job
@@ -46,8 +46,11 @@ SECRETS = %w[TELEGRAM_DEPLOY_BOT_TOKEN TELEGRAM_DEPLOY_CHAT_ID].freeze
 TRIGGERS = { "workflow_call" => { "secrets" => SECRETS.map { |s| [s, { "required" => false }] }.to_h } }.freeze
 PERMISSIONS = { "actions" => "read", "contents" => "read" }.freeze
 JOB_ID = "notify".freeze
-JOB_KEYS = %w[name runs-on steps timeout-minutes].freeze
+JOB_KEYS = %w[if name runs-on steps timeout-minutes].freeze
 TIMEOUT = 5
+# The caller's if decides whether the job runs. Without an if of its own the job gets an implicit
+# success(), which GitHub may judge against the caller's needs, failed whenever it runs.
+JOB_IF = "${{ always() }}".freeze
 STEP_KEYS = %w[env name run].freeze
 STEP_ENV = {
   "GH_TOKEN" => "${{ github.token }}",
@@ -111,11 +114,12 @@ group("one job, one step, values through env") do |errors|
   errors << "the jobs are #{jobs.keys.inspect}, want only [#{JOB_ID.inspect}]" unless jobs.keys == [JOB_ID]
   job = jobs[JOB_ID]
   next unless job.is_a?(Hash)
-  # A job-level permissions block, if, continue-on-error or concurrency is a change this test has
-  # not reviewed.
+  # A job-level permissions block, continue-on-error or concurrency is a change this test has not
+  # reviewed.
   errors << "job #{JOB_ID} has the keys #{job.keys.map(&:to_s).sort.inspect}, want #{JOB_KEYS.inspect}" unless job.keys.map(&:to_s).sort == JOB_KEYS
   # Build & Publish runs wait for each other: a hung message would hold the next dev build.
   errors << "job #{JOB_ID} timeout-minutes is #{job["timeout-minutes"].inspect}, want #{TIMEOUT}" unless job["timeout-minutes"] == TIMEOUT
+  errors << "job #{JOB_ID} if is #{job["if"].inspect}, want #{JOB_IF.inspect}" unless job["if"] == JOB_IF
   steps = job["steps"].is_a?(Array) ? job["steps"] : []
   if steps.length != 1
     errors << "job #{JOB_ID} has #{steps.length} steps, want one step that runs the script and no action"
@@ -357,8 +361,10 @@ mutation() { # <name> <expected violation substring> <workflow|ci> <old> <new>
   mutation 'no permissions block' 'the permissions are nil' workflow $'permissions:\n  actions: read\n  contents: read\n' ''
 
   # 3. One job with a timeout, one step, values through env.
-  mutation 'a job-level permissions block' 'job notify has the keys ["name", "permissions", "runs-on", "steps", "timeout-minutes"]' workflow $'    timeout-minutes: 5\n' $'    timeout-minutes: 5\n    permissions:\n      actions: write\n'
+  mutation 'a job-level permissions block' 'job notify has the keys ["if", "name", "permissions", "runs-on", "steps", "timeout-minutes"]' workflow $'    timeout-minutes: 5\n' $'    timeout-minutes: 5\n    permissions:\n      actions: write\n'
   mutation 'the timeout removed' 'job notify timeout-minutes is nil, want 5' workflow $'    timeout-minutes: 5\n' ''
+  mutation 'the job if removed' 'job notify if is nil, want "${{ always() }}"' workflow $'    if: ${{ always() }}\n' ''
+  mutation 'the job only after success' 'job notify if is "${{ success() }}", want "${{ always() }}"' workflow 'if: ${{ always() }}' 'if: ${{ success() }}'
   mutation 'the timeout raised' 'job notify timeout-minutes is 60, want 5' workflow 'timeout-minutes: 5' 'timeout-minutes: 60'
   mutation 'a checkout step' 'job notify has 2 steps' workflow $'      - name: Send the failure message\n' $'      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4\n      - name: Send the failure message\n'
   mutation 'a second job' 'the jobs are ["notify", "extra"]' workflow $'          echo "Sent the failure message to Telegram."\n' $'          echo "Sent the failure message to Telegram."\n\n  extra:\n    runs-on: ubuntu-latest\n    steps:\n      - run: "true"\n'

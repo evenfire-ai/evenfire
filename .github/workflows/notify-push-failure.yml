@@ -39,6 +39,11 @@ jobs:
     # Build & Publish runs wait for each other, so a hung message would hold
     # the next dev build.
     timeout-minutes: 5
+    # The calling job's if decides whether this runs at all. Without an if,
+    # a job gets an implicit success(), which GitHub may judge against the
+    # caller's needs: those have failed whenever this runs, so the message
+    # would be skipped exactly when it is due. always() rules that out.
+    if: ${{ always() }}
     steps:
       - name: Send the failure message
         # Every value reaches the shell through env, never as ${{ }} text in
