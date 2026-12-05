@@ -149,7 +149,7 @@ describe('InvitationClient provider sign-in', () => {
         const accept = panelControl()
         expect(form.compareDocumentPosition(accept) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
         expect(button).toHaveClass('cu-btn--primary', 'cu-btn--block')
-        expect(accept).toHaveClass('cu-btn')
+        expect(accept).toHaveClass('cu-btn', 'cu-btn--block')
         expect(accept).not.toHaveClass('cu-btn--primary')
       }
       const fields = form.querySelectorAll<HTMLInputElement>('input')
@@ -248,6 +248,9 @@ describe('InvitationClient provider sign-in', () => {
 
     await expectConfigurationFetchedOnce()
     expect(screen.getByRole('button', { name: 'Accept invitation' })).toHaveClass('cu-btn--primary')
+    expect(screen.getByRole('button', { name: 'Accept invitation' })).not.toHaveClass(
+      'cu-btn--block'
+    )
     expect(screen.queryByRole('button', { name: /Continue with/ })).toBeNull()
     expect(screen.queryByRole('alert')).toBeNull()
   })
