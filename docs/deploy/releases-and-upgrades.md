@@ -419,8 +419,8 @@ These defaults apply only where a variable is unset. Check the env of your
 Deployments against each item before you upgrade.
 
 - **Session lifetimes.** Shared V1 session tokens now default to 30 days
-  (previous development default: 7 days); Profile session cookies also default
-  to 30 days (previously 7 days). Set
+  and Profile session cookies also default to 30 days. Both defaulted to
+  12 hours in v0.12.1 and 7 days on development after #1356. Set
   `EXTERNAL_REST_API_PROFILE_SESSION_COOKIE_TTL_SECONDS` to retain a different
   cookie lifetime. The Control API administrator session defaults to 7 days
   (previously 1 hour); `CONTROL_API_ADMIN_JWT_TTL_SECONDS` overrides it, and
