@@ -6,6 +6,7 @@ import request from 'supertest'
 import { config } from '../src/config.js'
 import { createAdminResourcesRouter } from '../src/routes/admin/resources.js'
 import { K8sConflictError, ResourceService } from '../src/services/resourceService.js'
+import { addTelegramTargetAssociation } from '../src/services/workflowApprovalMediumTelegramTargetAssociationService.js'
 import { MockGateway } from './mockGateway.js'
 
 function decodeKubernetesData(snapshot: { data?: Record<string, string> }): Record<string, string> {
@@ -993,6 +994,222 @@ describe('routes/resources', () => {
           },
         })
         .expect(200)
+    })
+  })
+
+  // ── Host approval lock (Telegram, Slack and Teams sessions run at allow_all) ──
+
+  describe('Host approval lock while a Telegram, Slack or Teams channel is active', () => {
+    const ACTIVE = 'while a Telegram, Slack or Teams channel is active for this Host'
+    const lockingApproval = {
+      modeCeiling: 'manual',
+      defaultPolicy: 'cli_only',
+      channels: { telegram: { allowModeChange: false } },
+    }
+    const lockErrors = [
+      {
+        field: 'spec.approval.modeCeiling',
+        message: `spec.approval.modeCeiling cannot be lowered ${ACTIVE}`,
+      },
+      {
+        field: 'spec.approval.defaultPolicy',
+        message: `spec.approval.defaultPolicy cannot restrict approvers ${ACTIVE}`,
+      },
+      {
+        field: 'spec.approval.channels.telegram.allowModeChange',
+        message: `spec.approval.channels.telegram.allowModeChange cannot be false ${ACTIVE}`,
+      },
+    ]
+
+    class FailingChannelListGateway extends MockGateway {
+      failChannelList = false
+
+      override async listResource(
+        plural: Parameters<MockGateway['listResource']>[0],
+        namespace?: string
+      ): Promise<unknown[]> {
+        if (plural === 'communicationchannels' && this.failChannelList) {
+          throw new Error('communicationchannels list failed')
+        }
+        return super.listResource(plural, namespace)
+      }
+    }
+
+    function makeApp(gateway: MockGateway) {
+      const app = express()
+      app.use(express.json())
+      app.use(createAdminResourcesRouter(gateway as never))
+      return app
+    }
+
+    function hostWrites(spy: { mock: { calls: unknown[][] } }) {
+      return spy.mock.calls.filter(call => call[0] === 'hosts')
+    }
+
+    function channelLists(spy: { mock: { calls: unknown[][] } }) {
+      return spy.mock.calls.filter(call => call[0] === 'communicationchannels')
+    }
+
+    // A CommunicationChannel the way control-api stores it: created through the
+    // admin route (empty provider arrays), then confirmed by the Telegram
+    // target-association producer, which appends the conversation entry.
+    async function confirmTelegramChannel(
+      app: express.Express,
+      gateway: MockGateway,
+      hostName: string
+    ) {
+      const channelName = `${hostName}-telegram`
+      await request(app)
+        .post('/admin/communication-channels')
+        .send({ metadata: { name: channelName }, spec: { hostRef: hostName, telegram: [] } })
+        .expect(201)
+      await addTelegramTargetAssociation(
+        gateway as never,
+        {
+          id: `telegram:${channelName}`,
+          medium: 'telegram',
+          agentName: hostName,
+          channelName,
+          channelNamespace: config.communicationChannelsNamespace,
+          botLabel: 'Release bot',
+          botUsername: null,
+          botDeepLink: null,
+          replyOnlyWhenMentioned: false,
+          status: 'ready',
+        },
+        {
+          userId: 'user-1',
+          providerUserId: 'telegram-user-1',
+          providerChannelId: '-1001234567890',
+          providerChannelType: 'group',
+          providerChannelTitle: 'Release room',
+        }
+      )
+    }
+
+    async function seedEmailOnlyChannel(gateway: MockGateway, hostName: string) {
+      await gateway.createResource(
+        'communicationchannels',
+        {
+          metadata: { name: `${hostName}-email` },
+          spec: {
+            hostRef: hostName,
+            email: [{ channelId: 'support-inbox', emails: ['ops@example.com'] }],
+          },
+        },
+        config.communicationChannelsNamespace
+      )
+    }
+
+    it('PUT and POST hosts return 422 with the field', async () => {
+      const gateway = new MockGateway('mcp-server')
+      const app = makeApp(gateway)
+      const update = vi.spyOn(gateway, 'updateResource')
+      const create = vi.spyOn(gateway, 'createResource')
+
+      await request(app)
+        .post('/admin/hosts')
+        .send({ metadata: { name: 'agent-locked' }, spec: { contextRef: 'c1' } })
+        .expect(201)
+      await confirmTelegramChannel(app, gateway, 'agent-locked')
+      update.mockClear()
+      const refusedPut = await request(app)
+        .put('/admin/hosts/agent-locked')
+        .send({ spec: { contextRef: 'c1', approval: lockingApproval } })
+        .expect(422)
+      expect(refusedPut.body).toEqual({ errors: lockErrors })
+      expect(hostWrites(update)).toHaveLength(0)
+      const storedLocked = (await gateway.getResource(
+        'hosts',
+        'agent-locked',
+        config.hostsNamespace
+      )) as { spec: Record<string, unknown> }
+      expect(storedLocked.spec.approval).toBeUndefined()
+
+      // POST: a new Host named by an already confirmed Telegram channel.
+      await confirmTelegramChannel(app, gateway, 'agent-new')
+      create.mockClear()
+      const lists = vi.spyOn(gateway, 'listResource')
+      const refusedPost = await request(app)
+        .post('/admin/hosts')
+        .send({
+          metadata: { name: 'agent-new' },
+          spec: { contextRef: 'c1', approval: lockingApproval },
+        })
+        .expect(422)
+      expect(refusedPost.body).toEqual({ errors: lockErrors })
+      expect(hostWrites(create)).toHaveLength(0)
+      // The create path reads the one channels namespace, never '*'.
+      expect(channelLists(lists)).toEqual([
+        ['communicationchannels', config.communicationChannelsNamespace],
+      ])
+      lists.mockRestore()
+
+      // Witness: the same requests on a Host with no channel, and on a Host whose
+      // only channel entries are Email, are written.
+      await seedEmailOnlyChannel(gateway, 'agent-email')
+      for (const hostName of ['agent-plain', 'agent-email']) {
+        create.mockClear()
+        await request(app)
+          .post('/admin/hosts')
+          .send({
+            metadata: { name: hostName },
+            spec: { contextRef: 'c1', approval: lockingApproval },
+          })
+          .expect(201)
+        expect(hostWrites(create)).toHaveLength(1)
+      }
+      for (const hostName of ['agent-plain-update', 'agent-email-update']) {
+        if (hostName === 'agent-email-update') await seedEmailOnlyChannel(gateway, hostName)
+        await request(app)
+          .post('/admin/hosts')
+          .send({ metadata: { name: hostName }, spec: { contextRef: 'c1' } })
+          .expect(201)
+        update.mockClear()
+        await request(app)
+          .put(`/admin/hosts/${hostName}`)
+          .send({ spec: { contextRef: 'c1', approval: lockingApproval } })
+          .expect(200)
+        expect(hostWrites(update)).toHaveLength(1)
+      }
+    })
+
+    it('a failed channel list stops the Host write', async () => {
+      const gateway = new FailingChannelListGateway('mcp-server')
+      const app = makeApp(gateway)
+      await request(app)
+        .post('/admin/hosts')
+        .send({ metadata: { name: 'agent-list' }, spec: { contextRef: 'c1' } })
+        .expect(201)
+      await confirmTelegramChannel(app, gateway, 'agent-list')
+      const list = vi.spyOn(gateway, 'listResource')
+      const update = vi.spyOn(gateway, 'updateResource')
+
+      // Control: with a working list the same PUT is refused with 422.
+      await request(app)
+        .put('/admin/hosts/agent-list')
+        .send({ spec: { contextRef: 'c1', approval: { modeCeiling: 'manual' } } })
+        .expect(422)
+      expect(channelLists(list)).toEqual([
+        ['communicationchannels', config.communicationChannelsNamespace],
+      ])
+
+      list.mockClear()
+      update.mockClear()
+      gateway.failChannelList = true
+      const res = await request(app)
+        .put('/admin/hosts/agent-list')
+        .send({ spec: { contextRef: 'c1', approval: { modeCeiling: 'manual' } } })
+      expect(res.status).toBeGreaterThanOrEqual(500)
+      expect(channelLists(list)).toEqual([
+        ['communicationchannels', config.communicationChannelsNamespace],
+      ])
+      expect(channelLists(list).some(call => call[1] === '*')).toBe(false)
+      expect(hostWrites(update)).toHaveLength(0)
+      const stored = (await gateway.getResource('hosts', 'agent-list', config.hostsNamespace)) as {
+        spec: Record<string, unknown>
+      }
+      expect(stored.spec.approval).toBeUndefined()
     })
   })
 
