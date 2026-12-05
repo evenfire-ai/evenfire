@@ -596,9 +596,9 @@ describe('unresolved notice link', () => {
     const { deliver, sendMessage } = buildReader({ medium: 'teams', profileUiUrl: undefined })
     await deliver()
     expect(sendMessage.mock.calls[0][1]).toBe(
-      "I can't accept messages from this Teams account. If you haven't linked it yet on the " +
-        'profile UI, open Social channels > Teams and choose Connect Microsoft Teams. ' +
-        'If you think you should already have access, contact your admin.'
+      "I can't accept messages from this Teams account. Contact your organization's admin. " +
+        'If you use Evenfire with a different email, link this account from your Evenfire ' +
+        'profile: Social channels > Teams.'
     )
     expect(sendMessage.mock.calls[0][1]).not.toContain('undefined')
     expect(sendMessage.mock.calls[0][1]).not.toContain('/channels')
@@ -609,12 +609,48 @@ describe('unresolved notice link', () => {
     await deliver('C1', 'U1')
     const text = sendEphemeral.mock.calls[0][2]
     expect(text).toBe(
-      "I can't accept messages from this Slack account. If you haven't linked it yet on the " +
-        'profile UI, open Social channels > Slack and choose Connect Slack. ' +
-        'If you think you should already have access, contact your admin.'
+      "I can't accept messages from this Slack account. Contact your organization's admin. " +
+        'If you use Evenfire with a different email, link this account from your Evenfire ' +
+        'profile: Social channels > Slack.'
     )
     expect(text).not.toContain('undefined')
     // No profile URL configured means no dangling path fragment either.
     expect(text).not.toContain('/channels')
+  })
+})
+
+// T23 (R64, X14): one notice for every refused Slack or Teams sender, worded
+// the same on both media apart from the provider name, and naming no email.
+describe('unresolved sender notice copy (T23)', () => {
+  const slackCopy =
+    "I can't accept messages from this Slack account. Contact your organization's admin. " +
+    'If you use Evenfire with a different email, link this account from your Evenfire ' +
+    'profile: Social channels > Slack.'
+
+  it('sends the Slack copy once, with no email address in it', async () => {
+    const { deliver, sendEphemeral, authorizeProviderMessage } = buildReader({
+      medium: 'slack',
+      profileUiUrl: undefined,
+    })
+    await deliver('C1', 'U1')
+    expect(authorizeProviderMessage).toHaveBeenCalledTimes(1)
+    expect(sendEphemeral).toHaveBeenCalledTimes(1)
+    const text = String(sendEphemeral.mock.calls[0][2])
+    expect(text).toBe(slackCopy)
+    expect(text).not.toContain('@')
+  })
+
+  it('sends the Teams copy once: the Slack copy with Teams in both places, no email', async () => {
+    const { deliver, sendMessage, authorizeProviderMessage } = buildReader({
+      medium: 'teams',
+      profileUiUrl: undefined,
+    })
+    await deliver('C1', 'U1')
+    expect(authorizeProviderMessage).toHaveBeenCalledTimes(1)
+    expect(sendMessage).toHaveBeenCalledTimes(1)
+    const text = String(sendMessage.mock.calls[0][1])
+    expect(text).toBe(slackCopy.split('Slack').join('Teams'))
+    expect(text).not.toContain('Slack')
+    expect(text).not.toContain('@')
   })
 })

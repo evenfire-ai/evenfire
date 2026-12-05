@@ -62,6 +62,7 @@ import {
   parseWorkflowApprovalDecisionCallback,
   parseWorkflowApprovalDecisionCommand,
 } from './workflowApprovalDecision'
+import { hasSlackChannelConfig } from './workflowApprovalProviderChannels'
 
 // Only import k8s client in production mode
 let CommunicationChannelWatcher: typeof import('./k8sClient').CommunicationChannelWatcher
@@ -169,14 +170,16 @@ const RESULT_POLL_FALLBACK_TIMEOUT_MS = 30 * 60 * 1000
 const PROVIDER_EVENT_DEDUPE_TTL_MS = 10 * 60 * 1000 // 10 minutes
 /** One "you are not linked" notice per Slack user per conversation per day. */
 const UNRESOLVED_NOTICE_TTL_MS = 24 * 60 * 60 * 1000 // 24 hours
+// One notice for every refused Slack or Teams sender: no matching email, not
+// linked, or removed. It names no email address, the sender's or anyone else's.
 const UNRESOLVED_NOTICE_COPY =
-  "I can't accept messages from this Slack account. If you haven't linked it yet on the " +
-  'profile UI, open Social channels > Slack and choose Connect Slack. ' +
-  'If you think you should already have access, contact your admin.'
+  "I can't accept messages from this Slack account. Contact your organization's admin. " +
+  'If you use Evenfire with a different email, link this account from your Evenfire ' +
+  'profile: Social channels > Slack.'
 const UNRESOLVED_NOTICE_COPY_TEAMS =
-  "I can't accept messages from this Teams account. If you haven't linked it yet on the " +
-  'profile UI, open Social channels > Teams and choose Connect Microsoft Teams. ' +
-  'If you think you should already have access, contact your admin.'
+  "I can't accept messages from this Teams account. Contact your organization's admin. " +
+  'If you use Evenfire with a different email, link this account from your Evenfire ' +
+  'profile: Social channels > Teams.'
 
 /**
  * Profile UI tab that owns the Connect button for a provider.
@@ -648,16 +651,46 @@ function toolApprovalMessageOptions(
 }
 
 /**
- * The mcp-host session a message belongs to: the four fields rpcClient sends
- * with it, from which `MessageHandler` (mcp-host/src/messageHandler.ts) builds
- * its session key with `serializeSessionKey` (mcp-host/src/session/types.ts).
- * That key always has four parts, `<sender>:<channelType>:<channelId>:<threadId>`,
- * with `default` for an empty channel id or thread id. Only the grouping
- * matters here, not the string; tests/contracts/mcp-host-session-key-vectors.json
- * pins the cases both sides must group alike.
+ * The CommunicationChannel part of a message's mcp-host session: `ns/name` of
+ * its `providerIdentity.providerTarget` on Slack, Teams and Telegram when the
+ * target's hostRef, namespace and name are all non-blank; '' otherwise.
+ */
+function mcpHostSessionChannelRefOf(msg: Message): string {
+  if (
+    msg.channelType !== 'slack' &&
+    msg.channelType !== 'teams' &&
+    msg.channelType !== 'telegram'
+  ) {
+    return ''
+  }
+  const target = msg.providerIdentity?.providerTarget
+  const hostRef = target?.hostRef?.trim()
+  const namespace = target?.communicationChannelNamespace?.trim()
+  const name = target?.communicationChannelName?.trim()
+  if (!hostRef || !namespace || !name) return ''
+  return `${namespace}/${name}`
+}
+
+/**
+ * The mcp-host session a message belongs to, grouped by five fields: sender,
+ * channel type, channel id, thread id, and the CommunicationChannel ref of
+ * its `providerTarget`. This matches the mcp-host session key of the X25
+ * contract: the four fields rpcClient sends, with `|cc=<namespace>/<name>`
+ * added to the session channel id on Slack, Teams and Telegram when the
+ * message's `providerTarget` has a non-blank hostRef, namespace and name. Two
+ * bots (two CommunicationChannels) in one conversation are then two sessions
+ * for one sender. Only the grouping matters here, not the string;
+ * tests/contracts/mcp-host-session-key-vectors.json pins pairs both sides must
+ * group alike.
  */
 function mcpHostSessionOf(msg: Message): string {
-  return JSON.stringify([msg.sender, msg.channelType, msg.channelId, msg.threadId ?? ''])
+  return JSON.stringify([
+    msg.sender,
+    msg.channelType,
+    msg.channelId,
+    msg.threadId ?? '',
+    mcpHostSessionChannelRefOf(msg),
+  ])
 }
 
 /** The prompt for a synchronous waiting approval; `msg` is the message it answers. */
@@ -697,12 +730,6 @@ function providerTargetFromChannel(
   const communicationChannelNamespace = channelCRD.namespace?.trim()
   if (!hostRef || !communicationChannelName || !communicationChannelNamespace) return null
   return { hostRef, communicationChannelNamespace, communicationChannelName }
-}
-
-function hasSlackChannelConfig(spec: CommunicationChannelSpec): boolean {
-  if (spec.slack && spec.slack.length > 0) return true
-  const settings = spec.slackSettings
-  return !!(settings?.workspaceId?.trim() || settings?.botHandle?.trim())
 }
 
 function hasTeamsChannelConfig(spec: CommunicationChannelSpec): boolean {
@@ -859,6 +886,8 @@ export class ChannelReader {
       getChannels: () => this.channels,
       getAdapterForChannel: (medium, channelRef) =>
         this.adapterForCommunicationChannelRef(medium, channelRef),
+      getBoundAdapterForChannel: (medium, channelRef) =>
+        this.boundAdapterForCommunicationChannelRef(medium, channelRef),
       sendReply: async (message, content) => {
         await this.sendReply(message, content)
       },
@@ -1252,6 +1281,22 @@ export class ChannelReader {
         adapterKey
       )
     }
+  }
+
+  /**
+   * The initialized adapter bound to this CommunicationChannel, or undefined;
+   * never the medium's default adapter. A Slack workflow approval claim takes
+   * its workspace from the adapter that polls it, so the default adapter would
+   * claim with another channel's workspace.
+   */
+  private boundAdapterForCommunicationChannelRef(
+    channelType: ChannelType,
+    channel: CommunicationChannelRef
+  ): ChannelAdapter | undefined {
+    const adapterKey = this.adapterKeysByCommunicationChannel.get(
+      this.communicationChannelAdapterMapKey(channelType, channel)
+    )
+    return adapterKey ? this.adapters.get(adapterKey) : undefined
   }
 
   private adapterForCommunicationChannelRef(

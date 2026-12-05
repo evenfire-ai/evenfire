@@ -33,6 +33,7 @@ function adapter(channelType: 'telegram' | 'slack' | 'teams') {
     fetchMessages: vi.fn(),
     sendMessage,
     editMessage: vi.fn(),
+    ...(channelType === 'slack' ? { connectedTeamId: () => 'T123' } : {}),
   } satisfies ChannelAdapter
 }
 
@@ -85,6 +86,7 @@ function coordinatorFor(params: {
     rpcClient: { sendWorkflowApprovalDecision: vi.fn(), resolveWorkflowApproval: vi.fn() },
     notificationDeliveryClient,
     getAdapters: () => new Map([[params.medium, params.adapter]]),
+    getBoundAdapterForChannel: () => params.adapter,
     getChannels: () => channels,
     sendReply: vi.fn(),
   })

@@ -40,6 +40,7 @@ function adapter(channelType: 'telegram' | 'slack'): ChannelAdapter {
     fetchMessages: vi.fn(async () => []),
     sendMessage: vi.fn(async () => 'sent-1'),
     editMessage: vi.fn(),
+    ...(channelType === 'slack' ? { connectedTeamId: () => 'T123' } : {}),
   }
 }
 
@@ -165,6 +166,7 @@ describe('workflow.run.completed notification delivery', () => {
       rpcClient: { sendWorkflowApprovalDecision: vi.fn() },
       notificationDeliveryClient,
       getAdapters: () => new Map([['slack', slack]]),
+      getBoundAdapterForChannel: () => slack,
       getChannels: () => [
         {
           name: 'slack',
@@ -181,7 +183,12 @@ describe('workflow.run.completed notification delivery', () => {
     await coordinator.pollNotifications()
 
     expect(notificationDeliveryClient.fetchDeliveries).toHaveBeenCalledWith(
-      expect.objectContaining({ medium: 'slack', providerWorkspaceId: 'T123' })
+      expect.objectContaining({
+        medium: 'slack',
+        providerWorkspaceId: 'T123',
+        communicationChannelRef: 'channels/slack',
+        providerChannelIds: [],
+      })
     )
     expect(slack.sendMessage).toHaveBeenCalledWith(
       'C123',

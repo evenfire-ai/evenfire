@@ -128,6 +128,7 @@ describe('caller context reply thread (X110)', () => {
       providerChannelId: 'D123',
       providerWorkspaceId: 'T123',
       providerThreadId: '1700000000.000200',
+      communicationChannelRef: 'channels/slack-cc',
     })
   })
 
@@ -141,6 +142,7 @@ describe('caller context reply thread (X110)', () => {
       providerChannelId: 'C123',
       providerWorkspaceId: 'T123',
       providerThreadId: '1700000000.000100',
+      communicationChannelRef: 'channels/slack-cc',
     })
   })
 
@@ -158,6 +160,7 @@ describe('caller context reply thread (X110)', () => {
       medium: 'slack',
       providerChannelId: 'C123',
       providerWorkspaceId: 'T123',
+      communicationChannelRef: 'channels/slack-cc',
     })
   })
 
@@ -176,6 +179,7 @@ describe('caller context reply thread (X110)', () => {
       providerChannelId: 'personal-conversation-1',
       providerWorkspaceId: 'tenant-1',
       providerThreadId: 'chat-reply-1',
+      communicationChannelRef: 'channels/teams-cc',
     })
   })
 
@@ -217,5 +221,63 @@ describe('caller context reply thread (X110)', () => {
     const context = await callerContext(message)
 
     expect(context.sourceThreadId).toBe(threadId)
+  })
+})
+
+// T38 (E11, X23): the caller context carries the CommunicationChannel ref from
+// the message's providerTarget, and workflow_trigger writes it into the
+// providerBinding the delivery claim later matches against the polling channel.
+describe('binding communicationChannelRef (T38)', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals()
+    fetchMock.mockReset()
+    mockedGateStep.mockReset()
+  })
+
+  it('writes ns/name from the providerTarget into providerBinding.communicationChannelRef', async () => {
+    vi.stubGlobal('fetch', fetchMock)
+    const context = await callerContext(asIncoming(SLACK_CHANNEL_TOP_LEVEL_MESSAGE))
+
+    expect(context.communicationChannelRef).toBe('channels/slack-cc')
+    const binding = (await triggerBinding(context)) as Record<string, unknown>
+    expect(binding.medium).toBe('slack')
+    expect(binding.communicationChannelRef).toBe('channels/slack-cc')
+  })
+
+  it.each([
+    [
+      'no providerTarget',
+      (identity: Record<string, unknown>) => {
+        delete identity.providerTarget
+      },
+    ],
+    [
+      'a providerTarget with a blank name',
+      (identity: Record<string, unknown>) => {
+        identity.providerTarget = {
+          hostRef: 'test-host',
+          communicationChannelNamespace: 'channels',
+          communicationChannelName: '  ',
+        }
+      },
+    ],
+  ])('leaves the field absent for %s', async (_label, mutate) => {
+    vi.stubGlobal('fetch', fetchMock)
+    const body = JSON.parse(JSON.stringify(SLACK_CHANNEL_TOP_LEVEL_MESSAGE)) as Record<
+      string,
+      unknown
+    >
+    mutate(body.providerIdentity as Record<string, unknown>)
+    const context = await callerContext(asIncoming(body))
+
+    expect(context).not.toHaveProperty('communicationChannelRef')
+    const binding = (await triggerBinding(context)) as Record<string, unknown>
+    // Witness: the binding object was written, for the message's conversation.
+    expect(binding).toEqual({
+      medium: 'slack',
+      providerChannelId: 'C123',
+      providerWorkspaceId: 'T123',
+    })
+    expect(binding).not.toHaveProperty('communicationChannelRef')
   })
 })

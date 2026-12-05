@@ -15,6 +15,14 @@ export type WorkflowCallerContext = {
   providerUserId?: string
   providerWorkspaceId?: string | null
   providerChannelId?: string
+  /**
+   * `<namespace>/<name>` of the CommunicationChannel the message arrived
+   * through, from its `providerTarget`. Absent when the message carries no
+   * target with both parts. `workflow_trigger` writes it into
+   * `providerBinding`, and the delivery claim matches it against the ref of
+   * the channel that polls.
+   */
+  communicationChannelRef?: string
   providerEventId?: string
   sourceThreadId?: string
   sourceMessageId?: string
