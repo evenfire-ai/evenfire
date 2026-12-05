@@ -126,6 +126,45 @@ test('no newer successful run: publish', () => {
   assert.deepEqual(empty.calls.compare, [])
 })
 
+// The run list asks the API for completed successful push runs on dev, and
+// decide() skips any other row itself. Each row below is run 46479660529
+// (b9951db, a green push run on dev that contains 3cc3d26) with one field
+// changed, so only one of decide()'s checks can skip it. Unchanged, the row
+// supersedes 3cc3d26 (the control in each test).
+const NEWER_GREEN_RUN = RUNS.find(r => r.id === 46479660529)
+
+function expectSkipped(change) {
+  const control = recorder({ runs: [NEWER_GREEN_RUN] })
+  assert.equal(decide({ ref: CHECKED_REF, sha: SHA_3CC3, ...control }).verdict, 'superseded')
+  assert.deepEqual(control.calls.compare, [[SHA_3CC3, SHA_B995]])
+
+  const deps = recorder({ runs: [{ ...NEWER_GREEN_RUN, ...change }] })
+  const decision = decide({ ref: CHECKED_REF, sha: SHA_3CC3, ...deps })
+  assert.equal(decision.verdict, 'publish')
+  assert.equal(decision.level, 'info')
+  assert.equal(
+    decision.message,
+    'No newer successful push run on dev contains 3cc3d26; publishing.'
+  )
+  assert.deepEqual(deps.calls.listRuns, ['dev'])
+  // Skipped before any compare call.
+  assert.deepEqual(deps.calls.compare, [])
+}
+
+test('a newer run that has not completed does not supersede', () => {
+  // A run in progress has not finished publishing its commit and may still
+  // fail. Only status changes, so the status check alone must skip it.
+  expectSkipped({ status: 'in_progress' })
+})
+
+test('a newer manual run does not supersede', () => {
+  expectSkipped({ event: 'workflow_dispatch' })
+})
+
+test('a newer run on another branch does not supersede', () => {
+  expectSkipped({ head_branch: 'main' })
+})
+
 test('a diverged run is not newer: the next run is compared', () => {
   // Only after a force push could a dev run's commit diverge from a green run.
   const deps = recorder()
