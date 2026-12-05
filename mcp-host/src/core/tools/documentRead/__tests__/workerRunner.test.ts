@@ -460,6 +460,34 @@ describe('document reader child runner', () => {
     await control()
   })
 
+  it('keeps the cancellation result when OOM marking fails during teardown', async () => {
+    let rejectMark!: (error: Error) => void
+    const mark = vi.fn(
+      () =>
+        new Promise<void>((_, reject) => {
+          rejectMark = reject
+        })
+    )
+    vi.spyOn(oomScore, 'oomVictimMarker').mockReturnValueOnce(mark)
+    const controller = new AbortController()
+    const reason = new Error('cancelled while marking the reader')
+    const pending = runDocumentJob(job(await valuesWorkbook(witnessCode())), controller.signal)
+    const cancelled = expect(pending).rejects.toBe(reason)
+    const child = await liveChild()
+    expect(mark).toHaveBeenCalledExactlyOnceWith(child.pid)
+    const exited = once(child, 'exit')
+    const kill = vi.spyOn(child, 'kill')
+    const send = vi.spyOn(child, 'send')
+
+    controller.abort(reason)
+    rejectMark(new Error('late OOM marking failure'))
+    await cancelled
+    await exited
+    expect(kill).toHaveBeenCalledExactlyOnceWith('SIGKILL')
+    expect(send).not.toHaveBeenCalled()
+    await nextJobStartsAndSettles()
+  })
+
   it('maps an external SIGKILL of a sent child to heap between real controls', async () => {
     await control()
     vi.mocked(spawn).mockClear()
