@@ -2640,6 +2640,38 @@ describe('TaskExecutor abort', () => {
     expect(executor.signal.aborted).toBe(true)
   })
 
+  it('deny resolves its completion when onComplete throws', async () => {
+    ;(runToolUseLoop as ReturnType<typeof vi.fn>).mockResolvedValueOnce({
+      type: 'need_approval',
+      approval: {
+        request_id: 'req-deny-throw',
+        tool_name: 'shell_exec',
+        parameters: { command: 'ls' },
+        description: 'Shell command',
+        tool_call_id: 'tc_deny_throw',
+        context_snapshot: [{ role: 'user', content: 'hello' }],
+      },
+    })
+    const deps = createDeps()
+    const thrown = new Error('onComplete failed')
+    deps.onComplete = vi.fn(() => {
+      throw thrown
+    })
+    const executor = new TaskExecutor(createTask('Run a command'), deps)
+    await executor.run()
+    expect(executor.executorState).toBe('waiting_approval')
+
+    await expect(executor.deny({ userId: 'user-1' })).rejects.toBe(thrown)
+
+    expect(deps.onComplete).toHaveBeenCalledOnce()
+    await expect(
+      Promise.race([
+        executor.waitForCompletion().then(() => 'resolved'),
+        new Promise(resolve => setTimeout(() => resolve('timed out'), 2_000)),
+      ])
+    ).resolves.toBe('resolved')
+  })
+
   it('REVIEW-1: abort() driving the lifecycle transition (idempotent defense)', () => {
     // Guard against a future caller bypassing the lifecycle subscriber.
     // In the v2 flow, abort() is called by the subscriber AFTER the transition

@@ -451,7 +451,7 @@ export class TaskExecutor {
    */
   private turnTiming: TurnTimingRecorder | null = null
 
-  // Completion tracking for graceful shutdown
+  // Completion tracking: ends the session hold and lets a shutdown wait for the executor
   private resolveCompletion: (() => void) | null = null
   private completionPromise: Promise<void>
 
@@ -540,8 +540,10 @@ export class TaskExecutor {
   }
 
   /**
-   * Returns a promise that resolves when the executor finishes (completed, failed, or denied).
-   * Used by AgentStateMachine.stop() to await graceful shutdown.
+   * Returns a promise that resolves when the executor finishes (completed, failed, denied,
+   * cancelled or aborted). It ends the session hold of a suspended task (the SessionProcessor
+   * removes the hold when it resolves) and is awaited by AgentStateMachine.stop() for a
+   * graceful shutdown.
    */
   waitForCompletion(): Promise<void> {
     return this.completionPromise
@@ -1179,8 +1181,13 @@ export class TaskExecutor {
 
       this.state = 'completed'
       await this.settleGfsRetentionOwner()
-      this.deps.onComplete(this.task)
-      this.resolveCompletion?.()
+      // The completion resolves even when onComplete throws: it is what ends
+      // this executor's hold on its session. The throw still reaches the caller.
+      try {
+        this.deps.onComplete(this.task)
+      } finally {
+        this.resolveCompletion?.()
+      }
     }
   }
 

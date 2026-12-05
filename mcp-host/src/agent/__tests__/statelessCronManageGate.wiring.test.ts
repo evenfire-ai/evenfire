@@ -150,7 +150,6 @@ describe('taskExecutor wiring — cron×stateless cronManageGateOnly (FIX 1)', (
       lifecycle,
       executor: async (task: Task) => agent.executeTask(task),
     })
-    agent.setSessionProcessor(sessionProcessor)
     wireCronDispatch(scheduler, {
       sessionProcessor,
       pendingCronResults,

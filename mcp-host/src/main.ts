@@ -2137,7 +2137,6 @@ async function initializeAgent(): Promise<void> {
         }
       : {}),
   })
-  agent.setSessionProcessor(sessionProcessor)
 
   wireCronDispatch(cronScheduler, {
     sessionProcessor,

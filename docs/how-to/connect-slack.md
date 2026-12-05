@@ -538,14 +538,15 @@ confirmed, and no app acts on a command meant for another one.
 
 When a tool needs approval the session is suspended, and every later message in
 that same conversation queues behind it
-(`mcp-host/src/session/sessionProcessor.ts:196-204`). The reported symptom is
+(`mcp-host/src/session/sessionProcessor.ts:224-230`). The reported symptom is
 "the agent stopped responding", which sends people hunting for a connection
 fault that is not there. `channel-reader` logs the giveaway:
 `Queue: 3 pending, 1 processing`.
 
 The scope is one session, not the host. `pickNextReadySession` skips only
-suspended session keys, so other conversations keep running. Approving or
-denying releases it (`releaseSuspendedSession`). Server-side expiry of the
+suspended session keys, so other conversations keep running. The hold ends
+when the suspended task's executor completes: after a denial, after the run an
+approval resumes, or after a cancel (`holdSuspendedSession`). Server-side expiry of the
 approval itself is off by default (`CLERUM_APPROVAL_TIMEOUT` is `0`), so with a
 misconfigured Slack app the stall persists until the durable pending row ages
 out, 7 days by default (`CLERUM_PENDING_APPROVAL_TTL_HOURS`), or the pod

@@ -219,7 +219,7 @@ async function primeSlackApproval(
 /**
  * One chat message seen by bots A and B in one Slack conversation and thread.
  * mcp-host answers the second delivery with the task id of the first
- * (mcp-host/src/messageHandler.ts:414-421): the two bots are two deliveries
+ * (mcp-host/src/messageHandler.ts:393-400): the two bots are two deliveries
  * into one mcp-host session, so both prompts carry one task and one request.
  */
 async function primeSlackApprovalThroughBothBots(
@@ -545,7 +545,7 @@ describe('pending tool approvals are scoped to the receiving bot', () => {
 
     /**
      * Primes one pending approval the way production does: mcp-host accepts
-     * the async send (mcp-host/src/messageHandler.ts:343-347) and its progress
+     * the async send (mcp-host/src/messageHandler.ts:322-326) and its progress
      * stream suspends, so channel-reader registers the entry in
      * deliverApprovalPrompt. Returns the status message id and the first edit
      * of that status message, which carries the prompt.
@@ -594,7 +594,7 @@ describe('pending tool approvals are scoped to the receiving bot', () => {
       const { reader, rpc, adapter, sent } = readerFor('slack')
       answerAsMcpHost(rpc)
       // One chat message seen by both bots: mcp-host answers the second
-      // delivery with the task of the first (mcp-host/src/messageHandler.ts:414-421).
+      // delivery with the task of the first (mcp-host/src/messageHandler.ts:393-400).
       await primeAsync(
         reader,
         rpc,
@@ -641,7 +641,7 @@ describe('pending tool approvals are scoped to the receiving bot', () => {
       const statusPostErrors: Error[] = []
 
       // One chat message seen by both bots: mcp-host answers the second
-      // delivery with the task of the first (mcp-host/src/messageHandler.ts:414-421).
+      // delivery with the task of the first (mcp-host/src/messageHandler.ts:393-400).
       for (const bot of [SLACK_BOT_A, SLACK_BOT_B]) {
         const requestId = 'approval-shared'
         const taskId = `task-${requestId}`
@@ -734,7 +734,7 @@ describe('pending tool approvals are scoped to the receiving bot', () => {
       const { reader, rpc, adapter, sent } = readerFor('teams')
       answerAsMcpHost(rpc)
       // One chat message seen by both bots: mcp-host answers the second
-      // delivery with the task of the first (mcp-host/src/messageHandler.ts:414-421).
+      // delivery with the task of the first (mcp-host/src/messageHandler.ts:393-400).
       // Each approve value is read once, from the first edit of that bot's
       // status message right after its own prime. A later read could pick up
       // a token a poll registered again (main.ts deliverApprovalPrompt).

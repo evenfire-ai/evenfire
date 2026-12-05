@@ -19,6 +19,7 @@
  */
 import { describe, expect, it, vi } from 'vitest'
 import type { AddressInfo } from 'net'
+import type { SessionHold } from '../session'
 import { withRpcProxyEdgeTestAuthentication } from './rpcProxyEdgeTestHeaders'
 
 // ---------------------------------------------------------------------------
@@ -203,12 +204,12 @@ describe('Integration contract C: Cancel-pending tombstone (enqueue-after-cancel
 
     const lc = new TaskLifecycle()
 
-    let resolveBlocker!: (value: boolean) => void
-    const blockerDone = new Promise<boolean>(r => {
+    let resolveBlocker!: (value: false) => void
+    const blockerDone = new Promise<false>(r => {
       resolveBlocker = r
     })
 
-    const executorFn = vi.fn((task: any) => {
+    const executorFn = vi.fn((task: any): Promise<SessionHold | false> => {
       // First call = blocker; returns a promise we control.
       // Second call = the to-be-cancelled task — should never happen.
       if (task.id === 'ic-c-blocker') return blockerDone

@@ -12,6 +12,7 @@ import type { ProgressEvent } from '../../progress/types'
 import { MessageQueue } from '../../queue/messageQueue'
 import type { Task } from '../../queue/types'
 import { ResultStore } from '../../resultStore'
+import type { SessionHold } from '../../session'
 import { projectGfsApproval } from '../../visualInput/suspension'
 import { handleApprovalRoute } from '../routes'
 import type { IncomingMessage } from '../types'
@@ -183,7 +184,7 @@ describe('shell card approval route', () => {
     return conv
   }
 
-  function suspend(task: Task, approval: PendingApproval): Promise<boolean> {
+  function suspend(task: Task, approval: PendingApproval): Promise<SessionHold | false> {
     vi.mocked(runToolUseLoop).mockResolvedValueOnce({ type: 'need_approval', approval })
     queue.enqueue(task)
     queue.dequeue()
@@ -276,7 +277,7 @@ describe('shell card approval route', () => {
           shellCard: BOTH_FLAGS,
         }
       )
-      expect(await suspend(task, approval)).toBe(true)
+      expect(await suspend(task, approval)).toEqual({ until: expect.any(Promise) })
       conversationFor(task).approval_mode = 'auto'
 
       const posted = await answerAndRun(
@@ -338,7 +339,7 @@ describe('shell card approval route', () => {
           }
         )
       )
-    ).toBe(true)
+    ).toEqual({ until: expect.any(Promise) })
     conversationFor(task).approval_mode = 'auto'
 
     const posted = await answerAndRun(
@@ -373,7 +374,7 @@ describe('shell card approval route', () => {
           }
         )
       )
-    ).toBe(true)
+    ).toEqual({ until: expect.any(Promise) })
     conversationFor(task).approval_mode = 'auto'
 
     await answerAndRun(
@@ -403,7 +404,7 @@ describe('shell card approval route', () => {
           }
         )
       )
-    ).toBe(true)
+    ).toEqual({ until: expect.any(Promise) })
     conversationFor(task).approval_mode = 'auto'
 
     const posted = await answerAndRun(task, { ...bodyFixture, shellAction: 'command' }, 'desktop')
@@ -434,7 +435,7 @@ describe('shell card approval route', () => {
           }
         )
       )
-    ).toBe(true)
+    ).toEqual({ until: expect.any(Promise) })
     conversationFor(task).approval_mode = 'auto'
 
     await answerAndRun(task, bodyFixture, 'desktop')
@@ -459,7 +460,7 @@ describe('shell card approval route', () => {
           }
         )
       )
-    ).toBe(true)
+    ).toEqual({ until: expect.any(Promise) })
     conversationFor(task).approval_mode = 'auto'
 
     await answerAndRun(
@@ -489,7 +490,7 @@ describe('shell card approval route', () => {
           }
         )
       )
-    ).toBe(true)
+    ).toEqual({ until: expect.any(Promise) })
     const conv = conversationFor(task)
     expect(conv.channel_type).toBe('telegram')
     conv.approval_mode = 'auto'
@@ -528,7 +529,7 @@ describe('shell card approval route', () => {
           }
         )
       )
-    ).toBe(true)
+    ).toEqual({ until: expect.any(Promise) })
     const conv = conversationFor(task)
     expect(conv.channel_type).toBe('telegram')
     expect(conv.user_id).toBe('user-1')
@@ -564,7 +565,7 @@ describe('shell card approval route', () => {
           }
         )
       )
-    ).toBe(true)
+    ).toEqual({ until: expect.any(Promise) })
     const conv = conversationFor(task)
     conv.approval_mode = 'auto'
     conv.auto_shell_grants = { wholeTool: true, commands: new Set(['printf keep']) }
@@ -600,7 +601,7 @@ describe('shell card approval route', () => {
         task,
         card('req-http-auto', 'http_request', { url: 'https://example.test/auto' })
       )
-    ).toBe(true)
+    ).toEqual({ until: expect.any(Promise) })
     const conv = conversationFor(task)
     conv.approval_mode = 'auto'
     const live = policy('allow_all', true)
@@ -617,7 +618,7 @@ describe('shell card approval route', () => {
     const task = taskFor('rpc', 'host-1')
     expect(
       await suspend(task, card('req-http', 'http_request', { url: 'https://example.test/once' }))
-    ).toBe(true)
+    ).toEqual({ until: expect.any(Promise) })
     const conv = conversationFor(task)
     conv.approval_mode = 'allow_all'
     const live = policy('allow_all', true)
@@ -635,7 +636,9 @@ describe('shell card approval route', () => {
 
   it('Always on a waiting MCP turn_tools card stores nothing after the mode is allow_all', async () => {
     const task = taskFor('rpc', 'host-1')
-    expect(await suspend(task, card('req-mcp', 'docs__lookup', { query: 'shell card' }))).toBe(true)
+    expect(await suspend(task, card('req-mcp', 'docs__lookup', { query: 'shell card' }))).toEqual({
+      until: expect.any(Promise),
+    })
     const conv = conversationFor(task)
     conv.approval_mode = 'allow_all'
     const live = policy('allow_all', true)
@@ -652,7 +655,7 @@ describe('shell card approval route', () => {
     const task = taskFor('rpc', 'host-1')
     expect(
       await suspend(task, card('req-http-manual', 'http_request', { url: 'https://example.test' }))
-    ).toBe(true)
+    ).toEqual({ until: expect.any(Promise) })
 
     await answerAndRun(task, { requestId: 'req-http-manual', alwaysApprove: true }, 'desktop')
 
@@ -667,7 +670,7 @@ describe('shell card approval route', () => {
         task,
         card('req-cron', 'cron_manage', { action: 'create' }, { authorization_scope: 'turn_tools' })
       )
-    ).toBe(true)
+    ).toEqual({ until: expect.any(Promise) })
     const conv = conversationFor(task)
     conv.approval_mode = 'allow_all'
     const live = policy('allow_all', true)
@@ -692,7 +695,7 @@ describe('shell card approval route', () => {
           { authorization_scope: 'exact_invocation' }
         )
       )
-    ).toBe(true)
+    ).toEqual({ until: expect.any(Promise) })
     const conv = conversationFor(task)
     conv.approval_mode = 'allow_all'
     const live = policy('allow_all', true)

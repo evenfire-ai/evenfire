@@ -283,7 +283,7 @@ async function prime(
  * Raise one pending tool approval through both bots from one chat message
  * that mentions both, so it passes each bot's mention filter. mcp-host answers
  * the second delivery with the task of the first
- * (mcp-host/src/messageHandler.ts:414-421): two bots in one group are two
+ * (mcp-host/src/messageHandler.ts:393-400): two bots in one group are two
  * deliveries into one mcp-host session, so both entries hold one task and one
  * request.
  */

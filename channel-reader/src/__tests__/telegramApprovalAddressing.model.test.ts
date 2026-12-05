@@ -128,7 +128,7 @@ type Copy = {
  * (`<sender>:telegram:<chatId>`). mcp-host runs one task per session and
  * locks it while its request waits: a new task starts only after the waiting
  * request is decided. A chat message forwarded by both bots is one task: the
- * second delivery gets the task of the first (messageHandler.ts:414-421).
+ * second delivery gets the task of the first (messageHandler.ts:393-400).
  */
 type Model = {
   /** The request the session waits on; a prime is generated only when null. */

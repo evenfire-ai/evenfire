@@ -63,7 +63,7 @@ import { ensureReporter } from '../progress/sseProgressReporter'
 import { MessageQueue, Task } from '../queue'
 import type { TaskError } from '../queue/types'
 import type { RuntimeActionCheckpoint } from '../runtime/actionAuthority'
-import { SessionProcessor, serializeSessionKey } from '../session'
+import { type SessionHold, serializeSessionKey } from '../session'
 import { parseSessionKey } from '../session/types'
 import { ApprovalPromptHistoryClient } from '../usage/approvalPromptHistoryClient.js'
 import { GovernedRunReporter, UsageReporter } from '../usage/usageReporter.js'
@@ -204,7 +204,6 @@ export class AgentStateMachine extends EventEmitter {
   private queue: MessageQueue
   private llmProvider: SingleTurnProvider | null = null
   private mcpManager: McpManager | null = null
-  private sessionProcessor: SessionProcessor | null = null
   private cronScheduler: CronScheduler | null = null
   private config: AgentConfig
 
@@ -447,14 +446,6 @@ export class AgentStateMachine extends EventEmitter {
   setMcpManager(manager: McpManager): void {
     this.mcpManager = manager
     logger.info({ component: 'Agent' }, 'MCP manager set')
-  }
-
-  /**
-   * Set the session processor for concurrent session-based dispatch.
-   */
-  setSessionProcessor(processor: SessionProcessor): void {
-    this.sessionProcessor = processor
-    logger.info({ component: 'Agent' }, 'Session processor set')
   }
 
   /**
@@ -1171,7 +1162,6 @@ export class AgentStateMachine extends EventEmitter {
     // terminal would see stale entries.
     this.approvalMap.delete(requestId)
     this.activeExecutors.delete(entry.taskId)
-    this.releaseSessionForTask(executor.sourceTask)
 
     // Now fire the lifecycle transition. Subscribers see clean coordinator state.
     // Distinguishes timeout-triggered denial from user-triggered denial in the
@@ -1276,7 +1266,7 @@ export class AgentStateMachine extends EventEmitter {
     })
 
     // Resume execution (fire and forget).
-    // Session release happens in onComplete/onFail callbacks.
+    // The session hold ends when the executor completes (SessionProcessor).
     // The effective mode is the live answer-time value, not the mode that
     // opened the card: a ceiling, switch or approver-policy change made while
     // the card waited applies. rpc is the desktop surface; every other channel
@@ -1395,7 +1385,6 @@ export class AgentStateMachine extends EventEmitter {
       logger.error({ err: err, requestId, taskId: entry.taskId }, `executor.deny() failed:`)
     }
     this.activeExecutors.delete(entry.taskId)
-    this.releaseSessionForTask(executor.sourceTask)
 
     if (!saved) {
       // A terminal outcome, not a retryable failure: the call is cancelled and
@@ -1529,9 +1518,10 @@ export class AgentStateMachine extends EventEmitter {
   /**
    * Execute a single task by delegating to a TaskExecutor.
    * Creates executor, registers callbacks, and awaits run().
-   * Returns true if the task is suspended (awaiting approval), false otherwise.
+   * Resolves to a session hold when the task is suspended (awaiting approval):
+   * the hold ends when the executor completes. Resolves to false otherwise.
    */
-  public async executeTask(task: Task): Promise<boolean> {
+  public async executeTask(task: Task): Promise<SessionHold | false> {
     logger.info({ taskId: task.id }, 'Dispatching task')
 
     if (!this.llmProvider) {
@@ -1640,6 +1630,8 @@ export class AgentStateMachine extends EventEmitter {
     }
 
     return executor.executorState === 'waiting_approval'
+      ? { until: executor.waitForCompletion() }
+      : false
   }
 
   private createTaskExecutor(
@@ -1703,7 +1695,6 @@ export class AgentStateMachine extends EventEmitter {
       onComplete: t => {
         this.enqueueTaskTrace(t, 'run_end', `task:${t.id}:end`, { status: 'succeeded' })
         this.activeExecutors.delete(t.id)
-        this.releaseSessionForTask(t)
         this.queue.completeTask(t)
         this.emitEvent('task:completed', { task: t })
       },
@@ -1713,7 +1704,6 @@ export class AgentStateMachine extends EventEmitter {
           error_class: error.code,
         })
         this.activeExecutors.delete(t.id)
-        this.releaseSessionForTask(t)
         this.handleTaskFailure(t, error, attachments)
       },
     })
@@ -1759,21 +1749,6 @@ export class AgentStateMachine extends EventEmitter {
   ): string {
     const body = approvalNotificationBody(this.approvalConfig, approval, channelType, addressing)
     return approval.reask ? `${reaskNotice(approval.reask)} ${body}` : body
-  }
-
-  /**
-   * Release a suspended session in the SessionProcessor after approval resolves.
-   */
-  private releaseSessionForTask(task: Task): void {
-    if (!this.sessionProcessor?.releaseSuspendedSession) return
-    const msg = task.sourceMessage
-    const sessionKey = serializeSessionKey({
-      userId: msg?.sender || 'anonymous',
-      channelType: msg?.channelType || 'internal',
-      channelId: msg?.channelId || 'default',
-      threadId: msg?.threadId,
-    })
-    this.sessionProcessor.releaseSuspendedSession(sessionKey)
   }
 
   /**
@@ -1881,8 +1856,13 @@ export class AgentStateMachine extends EventEmitter {
           // forget by design (the lifecycle subscriber is sync); the retry
           // timer drains pending failures.
           this.tryClearPendingApproval(sessionKey)
-          this.releaseSessionForTask(executor.sourceTask)
-          executor.abort() // defensive; no-op while suspended
+          // The executor's completion ends the session hold (SessionProcessor).
+          // While the executor waits on the card, abort() settles the retention
+          // owner and resolves the completion. During a resume the card can be
+          // set while the executor is not waiting yet (before the approval is
+          // consumed, or while a new card is written): the resume's finally
+          // resolves it once the resume stops on the abort.
+          executor.abort()
           this.activeExecutors.delete(ev.taskId) // explicit — no finally will run
           return
         }

@@ -973,7 +973,7 @@ describe('S33: one chat message through bots A and B, one task id', () => {
   it("the prompt of B does not replace the entry of A; A's button decides and B's is refused", async () => {
     const h = harness()
     // mcp-host answers the second delivery of one chat message with the task
-    // id of the first (mcp-host/src/messageHandler.ts:414-421); both progress
+    // id of the first (mcp-host/src/messageHandler.ts:393-400); both progress
     // streams suspend on the same request.
     tasks.set('task-shared', {
       requestId: 'approval-shared',
