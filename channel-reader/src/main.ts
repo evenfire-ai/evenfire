@@ -856,6 +856,8 @@ export class ChannelReader {
       getChannels: () => this.channels,
       getAdapterForChannel: (medium, channelRef) =>
         this.adapterForCommunicationChannelRef(medium, channelRef),
+      getBoundAdapterForChannel: (medium, channelRef) =>
+        this.boundAdapterForCommunicationChannelRef(medium, channelRef),
       sendReply: async (message, content) => {
         await this.sendReply(message, content)
       },
@@ -1249,6 +1251,22 @@ export class ChannelReader {
         adapterKey
       )
     }
+  }
+
+  /**
+   * The initialized adapter bound to this CommunicationChannel, or undefined;
+   * never the medium's default adapter. A Slack workflow approval claim takes
+   * its workspace from the adapter that polls it, so the default adapter would
+   * claim with another channel's workspace.
+   */
+  private boundAdapterForCommunicationChannelRef(
+    channelType: ChannelType,
+    channel: CommunicationChannelRef
+  ): ChannelAdapter | undefined {
+    const adapterKey = this.adapterKeysByCommunicationChannel.get(
+      this.communicationChannelAdapterMapKey(channelType, channel)
+    )
+    return adapterKey ? this.adapters.get(adapterKey) : undefined
   }
 
   private adapterForCommunicationChannelRef(

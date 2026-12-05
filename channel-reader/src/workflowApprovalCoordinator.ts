@@ -47,6 +47,15 @@ export type WorkflowApprovalCoordinatorOptions = {
     medium: NotificationDeliveryMedium,
     channelRef: { namespace: string; name: string }
   ) => ChannelAdapter | undefined
+  /**
+   * The adapter bound to this CommunicationChannel, never a default adapter.
+   * Slack polling uses only this lookup; a Slack channel without one is not
+   * polled.
+   */
+  getBoundAdapterForChannel?: (
+    medium: NotificationDeliveryMedium,
+    channelRef: { namespace: string; name: string }
+  ) => ChannelAdapter | undefined
   getChannels: () => CommunicationChannelCRD[]
   sendReply: (message: Message, content: string) => Promise<void>
 }
@@ -76,6 +85,12 @@ export class WorkflowApprovalCoordinator {
         channelRef: { namespace: string; name: string }
       ) => ChannelAdapter | undefined)
     | null
+  private readonly getBoundAdapterForChannel:
+    | ((
+        medium: NotificationDeliveryMedium,
+        channelRef: { namespace: string; name: string }
+      ) => ChannelAdapter | undefined)
+    | null
   private readonly getChannels: () => CommunicationChannelCRD[]
   private readonly sendReply: (message: Message, content: string) => Promise<void>
   private readonly pendingWorkflowApprovals = new WorkflowApprovalPendingApprovals()
@@ -85,6 +100,7 @@ export class WorkflowApprovalCoordinator {
     this.notificationDeliveryClient = options.notificationDeliveryClient
     this.getAdapters = options.getAdapters
     this.getAdapterForChannel = options.getAdapterForChannel ?? null
+    this.getBoundAdapterForChannel = options.getBoundAdapterForChannel ?? null
     this.getChannels = options.getChannels
     this.sendReply = options.sendReply
   }
@@ -178,12 +194,31 @@ export class WorkflowApprovalCoordinator {
       if (providerChannelGroups.length === 0) continue
 
       for (const providerChannelGroup of providerChannelGroups) {
-        const adapter =
-          this.getAdapterForChannel?.(medium, {
-            namespace: providerChannelGroup.communicationChannelNamespace,
-            name: providerChannelGroup.communicationChannelName,
-          }) ?? this.getAdapters().get(medium)
-        if (!adapter) continue
+        const channelRef = {
+          namespace: providerChannelGroup.communicationChannelNamespace,
+          name: providerChannelGroup.communicationChannelName,
+        }
+        const communicationChannel = `${channelRef.namespace}/${channelRef.name}`
+        let adapter: ChannelAdapter | undefined
+        if (medium === 'slack') {
+          // The Slack claim's workspace comes from the polling adapter, so only
+          // the adapter bound to this channel may poll it; the medium's default
+          // adapter belongs to another channel and another workspace.
+          adapter = this.getBoundAdapterForChannel?.(medium, channelRef)
+          if (!adapter) {
+            logCaughtError(
+              'warn',
+              'workflow_notification_group_skipped',
+              new Error('Slack CommunicationChannel has no initialized adapter of its own'),
+              { medium, communicationChannel }
+            )
+            continue
+          }
+        } else {
+          adapter =
+            this.getAdapterForChannel?.(medium, channelRef) ?? this.getAdapters().get(medium)
+          if (!adapter) continue
+        }
 
         let claim: Parameters<WorkflowApprovalNotificationClient['fetchDeliveries']>[0]
         if (medium === 'slack') {
@@ -196,10 +231,7 @@ export class WorkflowApprovalCoordinator {
               'warn',
               'workflow_notification_group_skipped',
               new Error('Slack adapter has no auth.test team_id'),
-              {
-                medium,
-                communicationChannel: `${providerChannelGroup.communicationChannelNamespace}/${providerChannelGroup.communicationChannelName}`,
-              }
+              { medium, communicationChannel }
             )
             continue
           }

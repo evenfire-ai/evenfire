@@ -295,6 +295,7 @@ describe('CommunicationChannel approval delivery path', () => {
         channels: [legacySlackChannel],
         sleep: async () => undefined,
       })
+      bindChannelAdapter(reader, 'slack', legacySlackChannel, 'slack')
 
       await reader.pollCycle()
 
@@ -460,6 +461,58 @@ describe('workflow approval claim groups (T25)', () => {
       expect.objectContaining({ communicationChannelRef: 'channels/slack-b' })
     )
   })
+
+  // Security finding (automated review): a Slack CC without an initialized
+  // adapter of its own must not claim with the default adapter's workspace.
+  it.each([
+    ['no adapter key', [] as Array<['slack', CommunicationChannelCRD, string]>],
+    [
+      'an adapter key that is not initialized',
+      [['slack', slackB, 'slack:b']] as Array<['slack', CommunicationChannelCRD, string]>,
+    ],
+  ])(
+    'does not poll a Slack CC with %s under the default adapter workspace',
+    async (_label, bindingB) => {
+      const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      const adapterA = makeSlackAdapter('T123')
+      const defaultAdapter = makeSlackAdapter('T-DEFAULT')
+      const { reader, notificationDeliveryClient } = readerFor({
+        channels: [slackA, slackB],
+        adapters: [
+          ['slack:a', adapterA],
+          ['slack', defaultAdapter],
+        ],
+        bindings: [['slack', slackA, 'slack:a'], ...bindingB],
+      })
+
+      await reader.pollCycle()
+
+      // Witness: CC A was polled with its own adapter's workspace.
+      expect(notificationDeliveryClient.fetchDeliveries).toHaveBeenCalledTimes(1)
+      expect(notificationDeliveryClient.fetchDeliveries).toHaveBeenCalledWith({
+        medium: 'slack',
+        providerChannelIds: [],
+        providerWorkspaceId: 'T123',
+        communicationChannelRef: 'channels/slack-a',
+        hostRef: 'chatllm',
+        limit: expect.any(Number),
+      })
+      expect(structuredLogLines(warnSpy, 'workflow_notification_group_skipped')).toEqual([
+        expect.objectContaining({
+          medium: 'slack',
+          communicationChannel: 'channels/slack-b',
+          message: 'Slack CommunicationChannel has no initialized adapter of its own',
+        }),
+      ])
+      expect(notificationDeliveryClient.fetchDeliveries).not.toHaveBeenCalledWith(
+        expect.objectContaining({ communicationChannelRef: 'channels/slack-b' })
+      )
+      expect(notificationDeliveryClient.fetchDeliveries).not.toHaveBeenCalledWith(
+        expect.objectContaining({ providerWorkspaceId: 'T-DEFAULT' })
+      )
+      expect(defaultAdapter.connectedTeamId).not.toHaveBeenCalled()
+    }
+  )
 
   it('posts the Slack claim to mcp-host with the ref and workspace (rpcClient body)', async () => {
     const fetchMock = vi.fn(

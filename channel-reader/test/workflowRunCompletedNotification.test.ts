@@ -166,6 +166,7 @@ describe('workflow.run.completed notification delivery', () => {
       rpcClient: { sendWorkflowApprovalDecision: vi.fn() },
       notificationDeliveryClient,
       getAdapters: () => new Map([['slack', slack]]),
+      getBoundAdapterForChannel: () => slack,
       getChannels: () => [
         {
           name: 'slack',

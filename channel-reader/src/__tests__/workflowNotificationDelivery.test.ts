@@ -86,6 +86,7 @@ function coordinatorFor(params: {
     rpcClient: { sendWorkflowApprovalDecision: vi.fn(), resolveWorkflowApproval: vi.fn() },
     notificationDeliveryClient,
     getAdapters: () => new Map([[params.medium, params.adapter]]),
+    getBoundAdapterForChannel: () => params.adapter,
     getChannels: () => channels,
     sendReply: vi.fn(),
   })
