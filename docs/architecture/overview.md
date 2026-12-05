@@ -490,6 +490,8 @@ for each CommunicationChannel CRD:
 | `CLERUM_EMAIL_SMTP_HOST`       | No        | `{IMAP_HOST}` | SMTP server                              |
 | `CLERUM_EMAIL_SMTP_PORT`       | No        | `587`         | SMTP port (TLS)                          |
 | `CLERUM_POLL_INTERVAL_SECONDS` | No        | `2`           | Seconds between polling cycles           |
+| `CLERUM_CONVERSATION_QUEUE_MAX_DEPTH` | Yes | - (`64` in the ConfigMap) | Max messages queued or running per conversation |
+| `CLERUM_CONVERSATION_QUEUE_MAX_TOTAL` | Yes | - (`256` in the ConfigMap) | Max messages queued or running across all conversations; at least the depth |
 
 ### Dependencies
 
@@ -1401,6 +1403,8 @@ npm run dev
 cd channel-reader
 CLERUM_DEV_MODE=true \
 CLERUM_HOST_REF=chatllm \
+CLERUM_CONVERSATION_QUEUE_MAX_DEPTH=64 \
+CLERUM_CONVERSATION_QUEUE_MAX_TOTAL=256 \
 CLERUM_MCP_HOST_URL=http://localhost:8080 \
 CLERUM_TELEGRAM_BOT_TOKEN=123456:ABC... \
 CLERUM_CHANNEL='{"hostRef":"chatllm","telegram":[{"channelId":"test","userIds":["123456789"]}]}' \
@@ -1733,6 +1737,7 @@ CLERUM_DEV_MODE=true CLERUM_ENABLE_APPROVAL=true OPENAI_API_KEY=sk-... npm run d
 
 # Terminal 2: Start channel-reader with Telegram
 cd channel-reader
+CLERUM_CONVERSATION_QUEUE_MAX_DEPTH=64 CLERUM_CONVERSATION_QUEUE_MAX_TOTAL=256 \
 CLERUM_DEV_MODE=true CLERUM_HOST_REF=chatllm CLERUM_MCP_HOST_URL=http://localhost:8080 \
 CLERUM_CHANNEL='{"hostRef":"chatllm","telegram":[{"channelId":"test","userIds":["YOUR_USER_ID"]}]}' \
 CLERUM_TELEGRAM_BOT_TOKEN=your_token npm run dev

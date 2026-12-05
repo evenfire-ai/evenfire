@@ -1,11 +1,16 @@
+import { timingSafeEqual } from 'node:crypto'
 import http from 'node:http'
 import { logCaughtError } from './safeLog'
-import type { ProviderTargetIdentity } from './types'
+import type {
+  ChannelAttachmentIngestError,
+  ProviderAttachmentDescriptorV1,
+  ProviderTargetIdentity,
+} from './types'
 
 const MAX_HANDOFF_BODY_BYTES = 256 * 1024
 
 export type SlackMessageHandoff = {
-  kind: 'slack.message'
+  kind: 'slack.message' | 'slack.attachment-message.v1'
   content: string
   workflowRunId?: string
   providerUserId: string
@@ -13,7 +18,10 @@ export type SlackMessageHandoff = {
   providerChannelId: string
   providerEventId: string
   providerMessageTs: string
+  threadTs?: string | null
   responseThreadTs?: string | null
+  slackEventKind?: 'event_callback' | 'block_actions'
+  attachments?: ProviderAttachmentDescriptorV1[]
   providerTarget: ProviderTargetIdentity
   /** True only when the event text contains the receiving bot's own mention. */
   mentionedTargetBot: boolean
@@ -37,18 +45,21 @@ export type SlackEnrollmentHandoff = {
 export type SlackHandoffRequest = SlackMessageHandoff | SlackEnrollmentHandoff
 
 export type TeamsMessageHandoff = {
-  kind: 'teams.message'
+  kind: 'teams.message' | 'teams.attachment-message.v1'
   content: string
   workflowRunId?: string
   providerUserId: string
   providerWorkspaceId: string
   providerChannelId: string
   providerConversationId: string
+  providerThreadRootId?: string | null
   providerReplyToMessageId?: string | null
   providerChannelType?: string | null
   providerEventId: string
   providerMessageId: string
   serviceUrl: string
+  attachments?: ProviderAttachmentDescriptorV1[]
+  attachmentIngestErrors?: ChannelAttachmentIngestError[]
   providerTarget: ProviderTargetIdentity
   rawData?: Record<string, unknown>
 }
@@ -145,6 +156,12 @@ function bearerToken(req: http.IncomingMessage): string {
   return match?.[1]?.trim() || ''
 }
 
+function safeEqual(a: string, b: string): boolean {
+  const aBuf = Buffer.from(a)
+  const bBuf = Buffer.from(b)
+  return aBuf.length === bBuf.length && timingSafeEqual(aBuf, bBuf)
+}
+
 export function createChannelReaderHandoffServer(
   handler: SlackHandoffHandler,
   token: string
@@ -163,7 +180,7 @@ export function createChannelReaderHandoffServer(
         return
       }
 
-      if (!token || bearerToken(req) !== token) {
+      if (!token || !safeEqual(bearerToken(req), token)) {
         writeJson(res, 401, { error: 'unauthorized' })
         return
       }

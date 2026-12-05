@@ -5,6 +5,7 @@ import { buildTelegramOperationalMessage } from '../channels/telegramOperational
 import type { SlackMessageHandoff, TeamsMessageHandoff } from '../handoffServer'
 import { ChannelReader, type ChannelReaderOptions } from '../main'
 import type { MessageResponse } from '../rpcClient'
+import { awaitQueuedHandoffs } from '../testSupport/awaitQueuedHandoffs'
 import type {
   ChannelAdapter,
   Message,
@@ -277,7 +278,7 @@ function slackHandoff(content: string, mentioned: boolean, thread: string): Slac
   }
 }
 
-/** A Teams personal chat: every activity is its own thread and mcp-host session. */
+/** A Teams personal chat: one mcp-host session (channel-reader sets no thread id). */
 function teamsHandoff(content: string): { handoff: TeamsMessageHandoff; activityId: string } {
   nextEventId += 1
   const activityId = `activity-${nextEventId}`
@@ -455,6 +456,7 @@ class Real {
       notificationDeliveryClient: null,
       adapters: new Map<string, ChannelAdapter>(Object.entries(this.adapters)),
     })
+    awaitQueuedHandoffs(this.reader)
     const internals = this.reader as unknown as {
       sendReply: (msg: Message, content: string, ...rest: unknown[]) => Promise<void>
     }
@@ -985,7 +987,7 @@ class TriggerCommand implements Cmd {
       ])
     } else if (kind === 'slack')
       sessionKey = JSON.stringify(['slack', pick([...SLACK_THREADS], sp)])
-    else if (kind === 'teams') sessionKey = JSON.stringify(['teams', `next-${model.nextId}`])
+    else if (kind === 'teams') sessionKey = JSON.stringify(['teams', 'personal-chat'])
     else sessionKey = JSON.stringify(['email', pick([...EMAIL_THREADS], sp) ?? ''])
     return { bots, sessionKey }
   }
@@ -1075,7 +1077,6 @@ class TriggerCommand implements Cmd {
         payload = teams.handoff
         scope = TEAMS_SCOPE
         slot = slotOf(scope, '')
-        task.session = JSON.stringify(['teams', teams.activityId])
       }
       // The trigger's handleMessages resolves when the task suspends or ends.
       const triggerPending = real.launch(deliverToReader(real, kind, payload), false)
@@ -1984,6 +1985,21 @@ const triggerArb = fc
 const reuseTriggerArb = fc
   .tuple(fc.constantFrom(...KINDS), botsArb, pickArb, fc.boolean(), fc.constant(true))
   .map(args => new TriggerCommand(...args))
+/**
+ * A typed command, not a reply, in a Telegram chat without topics. Only there does
+ * one slot hold entries of several sessions (one session per reply chain): a Teams
+ * personal chat is one session (X8), a forum topic and a Slack thread are each their
+ * own slot, and an email prompt retires the other entries of its slot. Weighting it
+ * keeps the ambiguity notice reached in every run.
+ */
+const sharedSlotTypeTaughtArb = fc
+  .tuple(
+    fc.constantFrom<Kind>('tg-private', 'tg-group', 'tg-supergroup'),
+    botArb,
+    decisionArb,
+    whereArb.map(where => ({ ...where, asReply: false }))
+  )
+  .map(args => new TypeTaughtCommand(...args))
 
 const COVERAGE_WITNESSES = [
   'slotSharedAcrossSessions',
@@ -2047,6 +2063,7 @@ describe('pending-approval store: model-based (C6, concurrent-state module)', ()
               fc
                 .tuple(fc.constantFrom(...KINDS), botArb, decisionArb, whereArb)
                 .map(args => new TypeTaughtCommand(...args)),
+              sharedSlotTypeTaughtArb,
               fc
                 .tuple(
                   fc.constantFrom<'tg-group' | 'tg-supergroup' | 'tg-forum' | 'slack'>(

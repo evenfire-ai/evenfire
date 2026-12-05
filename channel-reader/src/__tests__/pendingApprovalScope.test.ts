@@ -4,6 +4,7 @@ import type { SlackMessageHandoff, TeamsMessageHandoff } from '../handoffServer'
 import { ChannelReader, type ChannelReaderOptions } from '../main'
 import type { MessageResponse } from '../rpcClient'
 import { caughtErrorSummary } from '../safeLog'
+import { awaitQueuedHandoffs } from '../testSupport/awaitQueuedHandoffs'
 import type { ChannelAdapter, Message, ProviderTargetIdentity } from '../types'
 
 vi.hoisted(() => {
@@ -86,6 +87,7 @@ function readerFor(channelType: ChannelAdapter['channelType']) {
     notificationDeliveryClient: null,
     adapters: new Map([[channelType, adapter]]),
   })
+  awaitQueuedHandoffs(reader)
   return { reader, rpc, adapter, sent }
 }
 
@@ -566,9 +568,9 @@ describe('pending tool approvals are scoped to the receiving bot', () => {
       })
       const postsBefore = vi.mocked(adapter.sendMessage).mock.calls.length
       const delivered =
-        handoff.kind === 'slack.message'
-          ? reader.handleSlackHandoff(handoff)
-          : reader.handleTeamsHandoff(handoff)
+        'serviceUrl' in handoff
+          ? reader.handleTeamsHandoff(handoff)
+          : reader.handleSlackHandoff(handoff)
       await expect(delivered).resolves.toEqual({ ok: true })
 
       const posts = vi.mocked(adapter.sendMessage).mock

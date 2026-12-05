@@ -377,13 +377,15 @@ describe('decisionHandler', () => {
   })
 
   // S25: only the target's own mention may lead a verify command.
-  it('a verify command led by another bot\'s mention is not an enrolment', () => {
+  it("a verify command led by another bot's mention is not an enrolment", () => {
     const event = (text: string) => ({
       type: 'event_callback',
       team_id: 'T123',
       event: { type: 'message', user: 'U123', channel: 'C123', text, ts: '1710000300.000001' },
     })
-    expect(normalizeSlackEventEnrollment(event('<@UB> verify 123456'), { botUserId: 'UA' })).toBeNull()
+    expect(
+      normalizeSlackEventEnrollment(event('<@UB> verify 123456'), { botUserId: 'UA' })
+    ).toBeNull()
     expect(
       normalizeSlackEventEnrollment(event('<@UA> verify 123456'), { botUserId: 'UA' })
     ).toMatchObject({ medium: 'slack', nonce: '123456', providerChannelId: 'C123' })
@@ -412,7 +414,7 @@ describe('decisionHandler', () => {
       team_id: 'T123',
       event_id: 'Ev-envelope-1',
       event: {
-        type: 'app_mention',
+        type: 'message',
         user: 'U123',
         channel: 'C123',
         text: '<@UAPP> hello',
@@ -425,6 +427,79 @@ describe('decisionHandler', () => {
       providerEventId: 'slack:T123:C123:1710000000.000001',
       providerMessageTs: '1710000000.000001',
     })
+  })
+
+  it('an app_mention and its message copy give one command under one provider event id', () => {
+    // Key set of a captured Socket Mode app_mention envelope; every value is synthetic.
+    const appMention = {
+      token: 'fixture-verification-token',
+      team_id: 'T123',
+      api_app_id: 'A0FIXTURE01',
+      event: {
+        user: 'U123',
+        type: 'app_mention',
+        ts: '1710000980.000001',
+        client_msg_id: '00000000-0000-4000-8000-0000000000b1',
+        text: '<@UBOTID> hola',
+        team: 'T123',
+        blocks: [
+          {
+            type: 'rich_text',
+            block_id: 'blk01',
+            elements: [
+              {
+                type: 'rich_text_section',
+                elements: [
+                  { type: 'user', user_id: 'UBOTID' },
+                  { type: 'text', text: ' hola' },
+                ],
+              },
+            ],
+          },
+        ],
+        channel: 'C123',
+        event_ts: '1710000980.000001',
+      },
+      type: 'event_callback',
+      event_id: 'Ev0FIXTUREB1',
+      event_time: 1710000980,
+      authorizations: [
+        {
+          enterprise_id: null,
+          team_id: 'T123',
+          user_id: 'UBOTID',
+          is_bot: true,
+          is_enterprise_install: false,
+        },
+      ],
+      is_ext_shared_channel: false,
+      event_context: '4-fixture-event-context',
+    }
+    const strip = { botUserId: 'UBOTID', stripLeadingMention: true }
+
+    // Slack sends a post that mentions the app as `message` and as `app_mention`
+    // with the same client_msg_id: both copies normalize to the same provider
+    // event id, so the reader's dedupe hands off one of them.
+    const mentionCommand = normalizeSlackEventMessage(appMention, { botUserId: 'UBOTID' })
+    expect(mentionCommand).toMatchObject({
+      content: 'hola',
+      providerEventId: 'slack:T123:C123:00000000-0000-4000-8000-0000000000b1',
+    })
+
+    const sameEnvelopeAsMessage = {
+      ...appMention,
+      event: { ...appMention.event, type: 'message' },
+    }
+    const command = normalizeSlackEventMessage(sameEnvelopeAsMessage, strip)
+    expect(command?.providerEventId).toBe(mentionCommand?.providerEventId)
+    expect(command).toMatchObject({
+      medium: 'slack',
+      content: 'hola',
+      providerEventId: 'slack:T123:C123:00000000-0000-4000-8000-0000000000b1',
+      providerMessageTs: '1710000980.000001',
+      slackEventKind: 'event_callback',
+    })
+    expect('slackEventType' in (command as object)).toBe(false)
   })
 
   it('normalizes Slack workflow result button clicks as download messages', () => {
@@ -552,37 +627,34 @@ describe('decisionHandler', () => {
     ).toBeNull()
   })
 
-  it.each(['c', 's'])(
-    'normalizes a Teams tool:%s payload and hands it off',
-    async code => {
-      const { teamsIsToolApprovalAction } = await import('../src/server.js')
-      const action = `tool:${code}:abcdefghijklmnop`
-      const payload = {
-        type: 'message',
-        id: `button-activity-tool-${code}`,
-        text: '',
-        value: { action },
-        serviceUrl: 'https://smba.trafficmanager.net/amer/',
-        from: { id: 'teams-user-1' },
-        conversation: {
-          id: '19:channel-1@thread.tacv2',
-          conversationType: 'channel',
-          tenantId: 'tenant-1',
-        },
-        replyToId: 'root-post-1',
-        channelData: {
-          tenant: { id: 'tenant-1' },
-          channel: { id: '19:channel-1@thread.tacv2' },
-        },
-      }
-      const labeled = { ...payload, text: 'Allow this command' }
-
-      expect(teamsIsToolApprovalAction(payload)).toBe(true)
-      expect(teamsIsToolApprovalAction(labeled)).toBe(true)
-      expect(normalizeTeamsMessage(payload)?.content).toBe(action)
-      expect(normalizeTeamsMessage(labeled)?.content).toBe(action)
+  it.each(['c', 's'])('normalizes a Teams tool:%s payload and hands it off', async code => {
+    const { teamsIsToolApprovalAction } = await import('../src/server.js')
+    const action = `tool:${code}:abcdefghijklmnop`
+    const payload = {
+      type: 'message',
+      id: `button-activity-tool-${code}`,
+      text: '',
+      value: { action },
+      serviceUrl: 'https://smba.trafficmanager.net/amer/',
+      from: { id: 'teams-user-1' },
+      conversation: {
+        id: '19:channel-1@thread.tacv2',
+        conversationType: 'channel',
+        tenantId: 'tenant-1',
+      },
+      replyToId: 'root-post-1',
+      channelData: {
+        tenant: { id: 'tenant-1' },
+        channel: { id: '19:channel-1@thread.tacv2' },
+      },
     }
-  )
+    const labeled = { ...payload, text: 'Allow this command' }
+
+    expect(teamsIsToolApprovalAction(payload)).toBe(true)
+    expect(teamsIsToolApprovalAction(labeled)).toBe(true)
+    expect(normalizeTeamsMessage(payload)?.content).toBe(action)
+    expect(normalizeTeamsMessage(labeled)?.content).toBe(action)
+  })
 
   it.each(['a', 'l', 'd'])('still normalizes a Teams tool:%s action', code => {
     const action = `tool:${code}:abcdefghijklmnop`
@@ -619,7 +691,7 @@ describe('decisionHandler', () => {
       })
     ).toBeNull()
   })
-  describe('strips only the target\'s own leading mention', () => {
+  describe("strips only the target's own leading mention", () => {
     const OWN = '<@UBOTA>'
     const OTHER_BOT = '<@UBOTB>'
     const HUMAN = '<@U123>'
@@ -830,5 +902,149 @@ describe('decisionHandler', () => {
         normalizeSlackEventEnrollment(event('message', `${OWN} verify 123456`), options)
       ).toMatchObject({ nonce: '123456' })
     })
+  })
+})
+
+describe('Slack bot mention strip: the leading mention only (#1699)', () => {
+  function slackPayload(type: string, channel: string, text: string): unknown {
+    return {
+      type: 'event_callback',
+      team_id: 'T123',
+      event_id: 'Ev-r1h1-unit',
+      authorizations: [{ team_id: 'T123', user_id: 'UBOTID', is_bot: true }],
+      event: { type, user: 'U123', channel, text, ts: '1710000970.000001' },
+    }
+  }
+
+  const STRIP = { botUserId: 'UBOTID', stripLeadingMention: true }
+
+  // The #1699 rule removes the bot's leading mention only; a mention later in the
+  // text stays in the content. Indentation and inner whitespace are kept.
+  it.each([
+    ['R200', '<@UBOTID> hello', 'hello'],
+    ['R202', 'please <@UBOTID> do it', 'please <@UBOTID> do it'],
+    ['R203', 'please analyze <@UBOTID>', 'please analyze <@UBOTID>'],
+    ['R204', '<@UBOTID> a  b', 'a  b'],
+    ['R205', '<@UBOTID> fix:\n    if x:\n        return  1', 'fix:\n    if x:\n        return  1'],
+    ['R206', 'x <@UBOTID> y:\nall:\n\tgo build  ./...', 'x <@UBOTID> y:\nall:\n\tgo build  ./...'],
+    ['R207', '<@UBOTID|evenfire> hi', 'hi'],
+    ['R208', '<@UOTHER> hi <@UBOTID>', '<@UOTHER> hi <@UBOTID>'],
+    ['R209', '<@UBOTID>\n\nhello', 'hello'],
+    ['R210', '<@UBOTID><@UBOTID> hi', '<@UBOTID> hi'],
+    ['R211', 'hi<@UBOTID>there', 'hi<@UBOTID>there'],
+    ['R212', 'fix <@UBOTID>\nnext', 'fix <@UBOTID>\nnext'],
+  ])('%s removes only the leading bot mention from %j', (_row, text, expected) => {
+    expect(normalizeSlackEventMessage(slackPayload('message', 'C123', text), STRIP)).toMatchObject({
+      content: expected,
+    })
+  })
+
+  it('R201 gives no command for a post whose text is only the bot mention', () => {
+    expect(
+      normalizeSlackEventMessage(slackPayload('app_mention', 'C123', '<@UBOTID>'), STRIP)
+    ).toBeNull()
+    expect(
+      normalizeSlackEventMessage(slackPayload('message', 'C123', '<@UBOTID>'), STRIP)
+    ).toBeNull()
+    // The same payload with text after the mention still produces a command.
+    expect(
+      normalizeSlackEventMessage(slackPayload('message', 'C123', '<@UBOTID> hello'), STRIP)
+    ).toMatchObject({ content: 'hello' })
+  })
+
+  it('R213 leaves a DM message without strip options to the plain trim', () => {
+    expect(
+      normalizeSlackEventMessage(slackPayload('message', 'D123', '  a  b '), {
+        botUserId: 'UBOTID',
+      })
+    ).toMatchObject({
+      content: 'a  b',
+    })
+  })
+
+  it('S203 strips a mention before a 200_000-blank run in linear time and keeps the run', () => {
+    const text = '<@UBOTID> a' + ' '.repeat(200_000) + 'b'
+    const started = performance.now()
+    const message = normalizeSlackEventMessage(slackPayload('message', 'C123', text), STRIP)
+    const elapsedMs = performance.now() - started
+    // Measured figure for the evidence log (G2-X200-cost records both variants).
+    console.info(`S203 elapsed ${elapsedMs.toFixed(1)} ms`)
+    expect(message?.content).toEqual('a' + ' '.repeat(200_000) + 'b')
+    expect(message?.content).toHaveLength(200_002)
+    expect(elapsedMs).toBeLessThan(1000)
+  })
+})
+
+describe('Slack file names', () => {
+  // A file object with the recorded file_share key set; only id, name and title vary.
+  function slackFile(id: string, name: string, title: string): Record<string, unknown> {
+    return {
+      created: 1710000000,
+      display_as_bot: false,
+      edit_link: `https://fixture-workspace.slack.com/files/U123/${id}/file/edit`,
+      editable: true,
+      external_type: '',
+      file_access: 'visible',
+      filetype: 'text',
+      has_rich_preview: false,
+      id,
+      is_external: false,
+      is_modified_by_ai: false,
+      is_public: false,
+      lines: 1,
+      lines_more: 0,
+      mimetype: 'text/plain',
+      mode: 'snippet',
+      name,
+      permalink: `https://fixture-workspace.slack.com/files/U123/${id}/file`,
+      permalink_public: `https://slack-files.com/T123-${id}-fixture`,
+      pretty_type: 'Plain Text',
+      preview: 'fixture text',
+      preview_highlight: '<div>fixture text</div>',
+      preview_is_truncated: false,
+      public_url_shared: false,
+      size: 12,
+      skipped_shares: true,
+      timestamp: 1710000000,
+      title,
+      url_private: `https://files.slack.com/files-pri/T123-${id}/file`,
+      url_private_download: `https://files.slack.com/files-pri/T123-${id}/download/file`,
+      user: 'U123',
+      user_team: 'T123',
+      username: '',
+    }
+  }
+
+  it('a Slack file takes its trimmed name, else its trimmed title', () => {
+    const command = normalizeSlackEventMessage(
+      {
+        type: 'event_callback',
+        team_id: 'T123',
+        event_id: 'Ev0FILENAMES01',
+        event: {
+          type: 'message',
+          subtype: 'file_share',
+          user: 'U123',
+          channel: 'D123',
+          channel_type: 'im',
+          text: '',
+          ts: '1710000980.000001',
+          event_ts: '1710000980.000001',
+          client_msg_id: '00000000-0000-4000-8000-0000000000c1',
+          files: [
+            slackFile('F0FIXTURE11', '   ', ' Report Q3 '),
+            slackFile('F0FIXTURE12', ' a.txt ', 'A text file'),
+            slackFile('F0FIXTURE13', '  ', '  '),
+          ],
+        },
+      },
+      { botUserId: 'UBOTID' }
+    )
+    // Same values as the Channel Reader's former file extractor gave for these files.
+    expect(command?.attachments?.map(item => [item.providerAttachmentId, item.filename])).toEqual([
+      ['F0FIXTURE11', 'Report Q3'],
+      ['F0FIXTURE12', 'a.txt'],
+      ['F0FIXTURE13', null],
+    ])
   })
 })

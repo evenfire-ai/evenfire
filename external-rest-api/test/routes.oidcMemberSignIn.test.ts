@@ -232,7 +232,7 @@ describe('External REST OIDC member sign-in', () => {
   it(
     'rotating X-Forwarded-For values still hit the per-socket ceiling (6000)',
     { timeout: 60_000 },
-    async () => {
+    async ({ onTestFinished }) => {
       controlApi.mockResolvedValue({
         data: { redirectUri: CONFIG_URI, memberAuthenticationActivated: false },
         status: 200,
@@ -252,6 +252,14 @@ describe('External REST OIDC member sign-in', () => {
       })
       await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
       const agent = new http.Agent({ keepAlive: true, maxSockets: 1 })
+      // When the test ends, timed out or not, stop the loop and close the connection, so
+      // no request from this test can reach the next one's mocks.
+      let finished = false
+      onTestFinished(async () => {
+        finished = true
+        agent.destroy()
+        await new Promise<void>(resolve => server.close(() => resolve()))
+      })
       const send = (i: number) =>
         request(server)
           .get('/api/v1/oidc/profile-flow/configuration')
@@ -260,19 +268,15 @@ describe('External REST OIDC member sign-in', () => {
             'X-Forwarded-For',
             `198.${51 + Math.floor(i / 62500)}.${Math.floor(i / 250) % 250}.${(i % 250) + 1}`
           )
-      try {
-        for (let i = 0; i < ceiling; i++) {
-          const ok = await send(i)
-          if (ok.status !== 200) throw new Error(`request ${i} unexpectedly ${ok.status}`)
-        }
-        const limited = await send(ceiling)
-        expect(limited.status).toBe(429)
-        expect(controlApi).toHaveBeenCalledTimes(ceiling)
-        expect(connections).toBe(1)
-      } finally {
-        agent.destroy()
-        await new Promise<void>(resolve => server.close(() => resolve()))
+      for (let i = 0; i < ceiling; i++) {
+        if (finished) return
+        const ok = await send(i)
+        if (ok.status !== 200) throw new Error(`request ${i} unexpectedly ${ok.status}`)
       }
+      const limited = await send(ceiling)
+      expect(limited.status).toBe(429)
+      expect(controlApi).toHaveBeenCalledTimes(ceiling)
+      expect(connections).toBe(1)
     }
   )
 

@@ -732,6 +732,11 @@ describe('CreateCommunicationChannelPage — Slack app manifest', () => {
     // approval buttons dead with nothing in the logs.
     expect(manifest.textContent?.match(/request_url:/g) ?? []).toHaveLength(2)
     expect(manifest.textContent).toContain('https://webhook.example.com/webhooks/slack/')
+    // Apps installed before file attachments need files:read and a reinstall (R1-L4); the
+    // hint sits in the same field as the manifest that carries the scope.
+    expect(manifest.textContent).toContain('- files:read')
+    const reinstallHint = screen.getByText(/reinstall the app to the workspace/i)
+    expect(manifest.closest('.cu-field')).toContainElement(reinstallHint)
   })
 
   it('points the Request URL at the channel the create actually writes', async () => {
