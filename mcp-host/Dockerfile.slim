@@ -19,10 +19,14 @@ COPY packages/gfs-interaction-policy ./packages/gfs-interaction-policy
 COPY packages/action-context-contracts ./packages/action-context-contracts
 
 # Install dependencies (file: deps resolve to ../packages/llm-providers and
-# ../packages/llm-provider-attempt-contract)
+# ../packages/llm-provider-attempt-contract). This stage only compiles
+# TypeScript: the runtime stage takes dist/ and installs its own dependencies.
+# Install scripts are skipped here because better-sqlite3's install script
+# downloads a musl binary from GitHub that nothing in this stage uses, and a
+# failed download failed the whole build.
 COPY mcp-host/package*.json ./mcp-host/
 WORKDIR /app/mcp-host
-RUN npm ci
+RUN npm ci --ignore-scripts
 
 # Copy source code
 COPY mcp-host/tsconfig.json mcp-host/tsconfig.build.json ./

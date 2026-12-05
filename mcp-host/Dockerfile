@@ -12,6 +12,19 @@ FROM node:24.22.3-alpine@sha256:116b800c3754b440ee0aa3ed2f20f5bf3d99a554bfd9adee
 
 WORKDIR /app
 
+# better-sqlite3's install script downloads a prebuilt musl binary from GitHub
+# and, when GitHub answers that download with an error, falls back to compiling
+# with node-gyp. This toolchain makes that fallback work; it stays in this
+# stage. It comes before the COPY lines below so that a change under packages/
+# does not invalidate this layer.
+RUN apk add --no-cache python3 make g++
+# node-gyp also needs the Node headers, and downloads them from nodejs.org
+# unless it is pointed at a directory that has them. The base image ships them
+# under /usr/local/include/node, so the fallback compiles with no download.
+# This is node-gyp's own setting; npm warns that it does not know
+# npm_config_nodedir.
+ENV npm_package_config_node_gyp_nodedir=/usr/local
+
 # Shared prebuilt data-only package (no build step — ships index.cjs + .d.ts).
 COPY packages/llm-providers ./packages/llm-providers
 COPY packages/llm-provider-attempt-contract ./packages/llm-provider-attempt-contract
@@ -21,7 +34,8 @@ COPY packages/gfs-interaction-policy ./packages/gfs-interaction-policy
 COPY packages/action-context-contracts ./packages/action-context-contracts
 
 # Install dependencies (file: deps resolve to ../packages/llm-providers and
-# ../packages/llm-provider-attempt-contract)
+# ../packages/llm-provider-attempt-contract). This stage's node_modules ships
+# in the image, so better-sqlite3's install script must run here.
 COPY mcp-host/package*.json ./mcp-host/
 WORKDIR /app/mcp-host
 RUN npm ci
