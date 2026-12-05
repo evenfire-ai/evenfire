@@ -1985,6 +1985,21 @@ const triggerArb = fc
 const reuseTriggerArb = fc
   .tuple(fc.constantFrom(...KINDS), botsArb, pickArb, fc.boolean(), fc.constant(true))
   .map(args => new TriggerCommand(...args))
+/**
+ * A typed command, not a reply, in a Telegram chat without topics. Only there does
+ * one slot hold entries of several sessions (one session per reply chain): a Teams
+ * personal chat is one session (X8), a forum topic and a Slack thread are each their
+ * own slot, and an email prompt retires the other entries of its slot. Weighting it
+ * keeps the ambiguity notice reached in every run.
+ */
+const sharedSlotTypeTaughtArb = fc
+  .tuple(
+    fc.constantFrom<Kind>('tg-private', 'tg-group', 'tg-supergroup'),
+    botArb,
+    decisionArb,
+    whereArb.map(where => ({ ...where, asReply: false }))
+  )
+  .map(args => new TypeTaughtCommand(...args))
 
 const COVERAGE_WITNESSES = [
   'slotSharedAcrossSessions',
@@ -2048,6 +2063,7 @@ describe('pending-approval store: model-based (C6, concurrent-state module)', ()
               fc
                 .tuple(fc.constantFrom(...KINDS), botArb, decisionArb, whereArb)
                 .map(args => new TypeTaughtCommand(...args)),
+              sharedSlotTypeTaughtArb,
               fc
                 .tuple(
                   fc.constantFrom<'tg-group' | 'tg-supergroup' | 'tg-forum' | 'slack'>(
