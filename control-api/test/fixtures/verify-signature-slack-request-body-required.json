@@ -1,0 +1,6 @@
+{
+  "timestamp": "1764500000",
+  "signature": "v0=fake-fixture-signature",
+  "rawBodyBase64": "eyJ0eXBlIjoiZXZlbnRfY2FsbGJhY2siLCJ0ZWFtX2lkIjoiVDBGSVhUVVJFMSIsImV2ZW50X2lkIjoiRXYwRklYVFVSRTEiLCJldmVudCI6eyJ0eXBlIjoiYXBwX21lbnRpb24iLCJ1c2VyIjoiVTBGSVhUVVJFVVNFUiIsImNoYW5uZWwiOiJDMEZJWFRVUkUxIiwidGV4dCI6IjxAVTBGSVhUVVJFQT4gL2FwcHJvdmUiLCJ0cyI6IjE3NjQ1MDAwMDAuMDAwMTAwIn19",
+  "botIdentity": "required"
+}
