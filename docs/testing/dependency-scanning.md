@@ -98,3 +98,5 @@ Because the job runs on a pull request only when its inputs change, a newly
 published finding or an expired ignore entry usually fails the next push run on
 `dev` first, not a pull request. Fix it as above in a pull request of its own;
 that pull request changes an input, so the scan runs on it.
+
+<!-- side-workflow proof: docs-only change, do not merge -->
