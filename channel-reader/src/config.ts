@@ -50,6 +50,14 @@ export interface Config {
   attachmentMaxCount: number
   attachmentMaxBytes: number
 
+  // Inbound channel attachment ingest limits (issue #1640)
+  channelAttachmentMaxBytes: number
+  channelAttachmentMaxCount: number
+  // Per-conversation FIFO queue bound and the total bound across conversations
+  // (required keys CLERUM_CONVERSATION_QUEUE_MAX_DEPTH and CLERUM_CONVERSATION_QUEUE_MAX_TOTAL)
+  perConversationQueueMaxDepth: number
+  conversationQueueMaxTotal: number
+
   // Internal handoff endpoint used by workflow-approval-request-reader after
   // provider signature verification. Empty token disables the listener.
   channelReaderHandoffPort: number
@@ -87,6 +95,35 @@ function getEnvInt(key: string, defaultValue: number): number {
 }
 
 /**
+ * Read a required positive integer. Only plain decimal digits without a leading
+ * zero or sign are accepted (no prefix parse, no exponent, no surrounding
+ * spaces), and the value must be a safe integer; anything else, or a missing
+ * key, throws at module load naming the key.
+ */
+function getRequiredPositiveInt(key: string): number {
+  const value = process.env[key]
+  if (value === undefined || !/^[1-9][0-9]*$/.test(value)) {
+    throw new Error(
+      `[Config] ${key} must be set to a positive integer (got ${value === undefined ? 'nothing' : JSON.stringify(value)})`
+    )
+  }
+  const parsed = Number(value)
+  if (!Number.isSafeInteger(parsed)) {
+    throw new Error(`[Config] ${key} must be a safe integer (got ${JSON.stringify(value)})`)
+  }
+  return parsed
+}
+
+const perConversationQueueMaxDepth = getRequiredPositiveInt('CLERUM_CONVERSATION_QUEUE_MAX_DEPTH')
+const conversationQueueMaxTotal = getRequiredPositiveInt('CLERUM_CONVERSATION_QUEUE_MAX_TOTAL')
+if (conversationQueueMaxTotal < perConversationQueueMaxDepth) {
+  throw new Error(
+    `[Config] CLERUM_CONVERSATION_QUEUE_MAX_TOTAL (${conversationQueueMaxTotal}) must be at least ` +
+      `CLERUM_CONVERSATION_QUEUE_MAX_DEPTH (${perConversationQueueMaxDepth})`
+  )
+}
+
+/**
  * Parse CLERUM_CHANNEL JSON for dev mode.
  */
 function parseDevChannelConfig(): CommunicationChannelSpec | undefined {
@@ -108,6 +145,31 @@ function parseDevChannelConfig(): CommunicationChannelSpec | undefined {
     console.error('[Config] Raw value (first 50 chars):', channelJson.substring(0, 50))
     return undefined
   }
+}
+
+export const DEFAULT_CHANNEL_ATTACHMENT_MAX_BYTES = 11_534_336
+export const MAX_CHANNEL_ATTACHMENT_MAX_BYTES = 20_971_520
+export const DEFAULT_CHANNEL_ATTACHMENT_MAX_COUNT = 10
+export const MAX_CHANNEL_ATTACHMENT_MAX_COUNT = 10
+
+export function clampChannelAttachmentMaxBytes(value: number | undefined): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) {
+    return DEFAULT_CHANNEL_ATTACHMENT_MAX_BYTES
+  }
+  const truncated = Math.trunc(value)
+  if (truncated < 1) return 1
+  if (truncated > MAX_CHANNEL_ATTACHMENT_MAX_BYTES) return MAX_CHANNEL_ATTACHMENT_MAX_BYTES
+  return truncated
+}
+
+export function clampChannelAttachmentMaxCount(value: number | undefined): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) {
+    return DEFAULT_CHANNEL_ATTACHMENT_MAX_COUNT
+  }
+  const truncated = Math.trunc(value)
+  if (truncated < 1) return 1
+  if (truncated > MAX_CHANNEL_ATTACHMENT_MAX_COUNT) return MAX_CHANNEL_ATTACHMENT_MAX_COUNT
+  return truncated
 }
 
 const devMode = getEnvBool('CLERUM_DEV_MODE', false)
@@ -165,6 +227,14 @@ export const config: Config = {
   enableResponseAttachments: getEnvBool('CLERUM_ENABLE_RESPONSE_ATTACHMENTS', true),
   attachmentMaxCount: getEnvInt('CLERUM_ATTACHMENT_MAX_COUNT', 3),
   attachmentMaxBytes: getEnvInt('CLERUM_ATTACHMENT_MAX_BYTES', 52_428_800),
+  channelAttachmentMaxBytes: clampChannelAttachmentMaxBytes(
+    getEnvInt('CLERUM_CHANNEL_ATTACHMENT_MAX_BYTES', DEFAULT_CHANNEL_ATTACHMENT_MAX_BYTES)
+  ),
+  channelAttachmentMaxCount: clampChannelAttachmentMaxCount(
+    getEnvInt('CLERUM_CHANNEL_ATTACHMENT_MAX_COUNT', DEFAULT_CHANNEL_ATTACHMENT_MAX_COUNT)
+  ),
+  perConversationQueueMaxDepth,
+  conversationQueueMaxTotal,
   channelReaderHandoffPort: getEnvInt('CLERUM_CHANNEL_READER_HANDOFF_PORT', 8099),
   channelReaderHandoffToken: getEnv('CLERUM_CHANNEL_READER_HANDOFF_TOKEN', '')!,
 }

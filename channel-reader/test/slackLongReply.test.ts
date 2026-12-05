@@ -988,8 +988,12 @@ describe('Slack runs with an approval or a long reply', () => {
     expect(fence.length).toBeGreaterThan(5_000)
     const answer = `${paragraph}\n\n${fence}`
     const slack = new SlackAdapter(null)
+    const clientsBefore = slackClients.length
     await slack.connect({ slackBotToken: 'xoxb-fake-test-token' })
-    const client = slackClients.at(-1)!
+    // connect builds the chat client first, then the client that reads file
+    // details (SlackAdapter.connect in src/channels/slack.ts).
+    expect(slackClients.length).toBe(clientsBefore + 2)
+    const client = slackClients[clientsBefore]!
     // Production builds a SlackAdapter for every Slack channel (main.ts
     // initializeAdapters: `new SlackAdapter(slackVerificationClient)`).
     const { instance } = reader({ response: answer, adapter: slack })

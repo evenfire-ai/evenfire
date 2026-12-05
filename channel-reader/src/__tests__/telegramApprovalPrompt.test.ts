@@ -13,6 +13,7 @@ import { buildTelegramOperationalMessage } from '../channels/telegramOperational
 import type { SlackMessageHandoff, TeamsMessageHandoff } from '../handoffServer'
 import { ChannelReader, type ChannelReaderOptions } from '../main'
 import type { MessageResponse, ShellCardDescriptor } from '../rpcClient'
+import { awaitQueuedHandoffs } from '../testSupport/awaitQueuedHandoffs'
 import type {
   ChannelAdapter,
   Message,
@@ -390,6 +391,7 @@ function harness() {
     notificationDeliveryClient: null,
     adapters: new Map<string, ChannelAdapter>(Object.entries(adapters)),
   })
+  awaitQueuedHandoffs(reader)
   const internals = reader as unknown as ReaderInternals
   const replies: Reply[] = []
   const sendReply = internals.sendReply.bind(reader)

@@ -132,7 +132,15 @@ beforeEach(() => {
 
 /** A fresh state machine per prompt, so no earlier suspended task holds the session. */
 function newAgent(): AgentStateMachine {
-  const agent = new AgentStateMachine(new MessageQueue(), new TaskLifecycle(), { autoStart: false })
+  // A channel message with a provider identity resolves its linked user before the
+  // session loads (TaskExecutor.resolveExternalChannelPreSessionIdentity); the sender is linked.
+  const agent = new AgentStateMachine(new MessageQueue(), new TaskLifecycle(), {
+    autoStart: false,
+    channelCallerContextResolver: async msg => ({
+      targetUserId: msg.sender,
+      conversationId: msg.channelId,
+    }),
+  })
   agent.setLLMProvider({
     completeSingleTurn: vi.fn(),
     completeSingleTurnWithTools: vi.fn(),

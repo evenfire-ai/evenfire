@@ -26,6 +26,7 @@ send to link your account.
    | `app_mentions:read`                                                | receiving `app_mention` events                                      |
    | `channels:history`, `groups:history`, `im:history`, `mpim:history` | receiving `message` events from channels, private channels, and DMs |
    | `chat:write`                                                       | posting and editing replies (`chat.postMessage`, `chat.update`)     |
+   | `files:read`                                                       | downloading files users share with the bot (`url_private_download`) |
    | `files:write`                                                      | delivering workflow result documents (`files.uploadV2`)             |
    | `channels:read`, `groups:read`, `im:read`, `mpim:read`             | reading conversation metadata at link time (`conversations.info`)   |
    | `users:read`                                                       | naming DM conversations at link time (`users.info`)                 |
@@ -83,6 +84,7 @@ oauth_config:
       - im:read
       - mpim:read
       - chat:write
+      - files:read
       - files:write
       - users:read
       - assistant:write
@@ -295,6 +297,13 @@ granted, and without a reinstall the subscription is accepted while no message
 event ever arrives. If you are repairing such an app, reinstall deliberately
 rather than waiting to be asked: **Settings → Install App → Reinstall to
 Workspace**, then re-check the bot token, since a reinstall can issue a new one.
+
+**Upgrading to file attachments.** Apps installed before this release lack
+`files:read`. Add it under **OAuth & Permissions → Bot Token Scopes** (or
+re-apply the generated manifest), then **Settings → Install App → Reinstall to
+Workspace**, and re-check the bot token, since a reinstall can issue a new one.
+Until then text messages work and every shared file is reported to the user as
+not readable.
 
 ## On minikube (quickstart stack)
 
@@ -635,6 +644,7 @@ decodes to the channel that was hit, which is how you catch a wrong Request URL.
 | `Ignoring unauthorized slack message`            | The conversation is not confirmed. Run the `verify` flow first, chat is gated on a linked identity                                                                                     |
 | App answers only when tagged                     | `replyOnlyWhenMentioned` is on by default, and thread replies are not exempt                                                                                                           |
 | Missing message events                           | Subscribe to `message.channels` / `message.groups` / `message.im` / `message.mpim` and `app_mention`                                                                                   |
+| Every file shared with the app is reported as not readable | The app lacks the `files:read` bot scope (apps installed before file attachments). Add it under **OAuth & Permissions → Bot Token Scopes** or re-apply the generated manifest, then **Settings → Install App → Reinstall to Workspace**, and re-check the bot token |
 | `verify` never lands                             | Sent with a leading slash (`/verify`), so Slack intercepted it. Send `verify 123456`                                                                                                   |
 | Verification fails                               | Code expired or already used; issue a new one from the Profile UI                                                                                                                      |
 | Events arrive but replies fail                   | Bot token wrong or stale. A reinstall can issue a new `xoxb-`; update it on the channel                                                                                                |

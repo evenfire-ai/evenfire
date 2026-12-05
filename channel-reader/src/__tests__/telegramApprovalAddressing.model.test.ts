@@ -4,6 +4,7 @@ import { buildTelegramOperationalMessage } from '../channels/telegramOperational
 import type { SlackMessageHandoff } from '../handoffServer'
 import { ChannelReader, type ChannelReaderOptions } from '../main'
 import type { MessageResponse } from '../rpcClient'
+import { awaitQueuedHandoffs } from '../testSupport/awaitQueuedHandoffs'
 import type { ChannelAdapter, Message, ProviderIdentity } from '../types'
 
 vi.hoisted(() => {
@@ -390,6 +391,7 @@ class Real {
         ['slack', adapter('slack')],
       ]),
     })
+    awaitQueuedHandoffs(this.reader)
     const internals = this.reader as unknown as {
       sendReply: (msg: Message, content: string, ...rest: unknown[]) => Promise<void>
       workflowApprovalCoordinator: {
