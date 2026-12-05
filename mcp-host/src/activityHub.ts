@@ -1,3 +1,4 @@
+// side-workflow proof: mcp-host change, do not merge
 import type { AuthorityBindingV2 } from '@clerum/action-context-contracts'
 import type {
   ActivitySnapshotVisibility,
