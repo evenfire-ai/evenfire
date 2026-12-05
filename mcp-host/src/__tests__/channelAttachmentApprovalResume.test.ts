@@ -190,6 +190,8 @@ describe('Channel attachment approval resume, revocation, races & scoping (S38, 
     }>
     mcpCallTool?: ReturnType<typeof vi.fn>
     approvalTools?: Record<string, boolean>
+    /** main.ts's own map, for scenarios that poll through handleTaskResult. */
+    pendingTaskResults?: ResultStore<PendingTaskEntry>
   }) {
     const storeHandle = makeSqliteStore({ dbPath: opts.dbPath })
     const attachmentStore = new ChannelAttachmentStore({
@@ -204,7 +206,8 @@ describe('Channel attachment approval resume, revocation, races & scoping (S38, 
     const queue = new MessageQueue()
     const lifecycle = new TaskLifecycle()
     queue.setLifecycle(lifecycle)
-    const pendingTaskResults = new ResultStore<PendingTaskEntry>(10 * 60 * 1000, e => e.storedAt)
+    const pendingTaskResults =
+      opts.pendingTaskResults ?? new ResultStore<PendingTaskEntry>(10 * 60 * 1000, e => e.storedAt)
     const resolverSpy = vi.fn(opts.resolveCaller)
     const agent = new AgentStateMachine(queue, lifecycle, {
       autoStart: false,
@@ -747,6 +750,176 @@ describe('Channel attachment approval resume, revocation, races & scoping (S38, 
       await pod.shutdown()
     }
   })
+
+  // T42 (X26, R134): a 403 `communication_channel_access_denied` for CommunicationChannel A
+  // ends A's records only. control-api answers that 403 from
+  // control-api/src/routes/mcp-host/user-approval-requests.routes.ts:929 and :950
+  // (`code: 'communication_channel_access_denied'`, pinned by
+  // control-api/test/routes.mcp-host.user-approval-requests.test.ts:1536); the broker
+  // client turns it into WorkflowBrokerRequestError(403, code, message), as S80 above does.
+  it.each([['authorize'], ['handleIncomingMessage'], ['task-result poll']] as const)(
+    'T42: a 403 for CommunicationChannel A at the %s site ends A and keeps every record of CC B',
+    async site => {
+      config.serverPort = 0
+      // main.ts's own result map, so the poll site reads A's entry.
+      const mainAgent = mainRpcTestSeams.createAgent(new MessageQueue(), new TaskLifecycle())
+      const mainPendingTaskResults = (
+        mainAgent as unknown as { pendingTaskResults: ResultStore<PendingTaskEntry> }
+      ).pendingTaskResults
+      await mainAgent.stop()
+      const pod = buildPod({
+        dbPath,
+        tmpDir,
+        pendingTaskResults: mainPendingTaskResults,
+        resolveCaller: async msg => ({
+          targetUserId: 'linked-user-a',
+          conversationId: msg.channelId,
+        }),
+        llmResponder: async messages => {
+          const last = messages[messages.length - 1]
+          if (last?.role === 'user' && last.content.includes('GATE')) {
+            return {
+              content: null,
+              tool_calls: [{ id: `tc-${randomUUID()}`, name: 'srv__gated_action', arguments: {} }],
+              finish_reason: FinishReason.ToolUse,
+            }
+          }
+          return { content: 'done-42' }
+        },
+      })
+      mainRpcTestSeams.setAgent(pod.agent)
+      mainRpcTestSeams.setMessageQueue(pod.queue)
+      mainRpcTestSeams.setTaskLifecycle(pod.lifecycle)
+      const rpcServer = await mainRpcTestSeams.startRPCServer()
+      const rawServer = (rpcServer as unknown as { server: http.Server }).server
+      const addr = rawServer.address()
+      if (!addr || typeof addr === 'string') throw new Error('Expected TCP port')
+      const baseUrl = `http://127.0.0.1:${addr.port}`
+
+      const identityA = makeIdentity('slack', 'S42', 'C42', 'W42')
+      const identityB: ProviderIdentity = {
+        ...identityA,
+        providerTarget: { ...identityA.providerTarget!, communicationChannelName: 'slack-bot-b' },
+      }
+      const keyA = 'S42:slack:C42|cc=channels/slack-bot:default'
+      const keyB = 'S42:slack:C42|cc=channels/slack-bot-b:default'
+      const message = (
+        messageId: string,
+        content: string,
+        providerIdentity: ProviderIdentity,
+        threadId?: string
+      ): IncomingMessage => ({
+        content,
+        channelType: 'slack',
+        channelId: 'C42',
+        sender: 'S42',
+        ...(threadId ? { threadId } : {}),
+        timestamp: new Date().toISOString(),
+        messageId,
+        hostRef: config.hostName,
+        admittedLinkedUserId: 'linked-user-a',
+        providerIdentity,
+      })
+      const db = pod.storeHandle.worker.db
+      const sessionState = (key: string) =>
+        (
+          db.prepare('SELECT state FROM sessions WHERE session_key = ?').get(key) as
+            | { state: string }
+            | undefined
+        )?.state
+      const approvalOf = (taskId: string | undefined) => {
+        const entry = mainPendingTaskResults.get(taskId!)
+        return entry?.status === 'waiting_approval' ? entry.approval?.requestId : undefined
+      }
+
+      try {
+        // Through A: a pending approval.
+        const a = pod.sendAsync(message('m-42-a', 'GATE a', identityA))
+        await waitForSuspendedRun(pod.sessionProcessor, keyA)
+        await vi.waitFor(() => expect(approvalOf(a.taskId)).toBeDefined())
+        const reqA = approvalOf(a.taskId)!
+        // Through B, distinct message ids: a waiting executor (b1), a queued task behind it
+        // (b2), and a completed task in another thread, which leaves a terminal lifecycle
+        // record and a pendingTaskResults entry (b3).
+        const b1 = pod.sendAsync(message('m-42-b1', 'GATE b1', identityB))
+        await waitForSuspendedRun(pod.sessionProcessor, keyB)
+        await vi.waitFor(() => expect(approvalOf(b1.taskId)).toBeDefined())
+        const reqB = approvalOf(b1.taskId)!
+        const b2 = pod.sendAsync(message('m-42-b2', 'plain b2', identityB))
+        const b3 = pod.sendAsync(message('m-42-b3', 'plain b3', identityB, 't42-b3'))
+        await vi.waitFor(() => expect(pod.lifecycle.getStatus(b3.taskId!)).toBe('completed'))
+        expect(sessionState(keyA)).toBe('awaiting_approval')
+
+        const bRecords = () => ({
+          b1Approval: pod.agent.getPendingApprovals().some(p => p.requestId === reqB),
+          b1Result: mainPendingTaskResults.get(b1.taskId!)?.status,
+          b2Status: pod.lifecycle.getStatus(b2.taskId!),
+          b3Status: pod.lifecycle.getStatus(b3.taskId!),
+          b3Result: mainPendingTaskResults.get(b3.taskId!)?.status,
+        })
+        const bBefore = bRecords()
+        expect(bBefore).toEqual({
+          b1Approval: true,
+          b1Result: 'waiting_approval',
+          b2Status: 'pending',
+          b3Status: 'completed',
+          b3Result: 'completed',
+        })
+
+        const edgeHeaders = {
+          'content-type': 'application/json',
+          'x-clerum-edge-caller': 'channel-reader',
+          'x-clerum-edge-host-ref': config.hostName,
+          'x-clerum-edge-channel-type': 'slack',
+          'x-clerum-edge-channel-id': 'C42',
+          'x-clerum-edge-sender': 'S42',
+        }
+        vi.mocked(resolveProviderWorkflowCallerContext).mockRejectedValueOnce(
+          new WorkflowBrokerRequestError(403, 'communication_channel_access_denied', 'denied A')
+        )
+        if (site === 'authorize') {
+          expect(await handleProviderMessageAuthorization({ providerIdentity: identityA })).toEqual(
+            { authorized: false, reason: 'unresolved' }
+          )
+        } else if (site === 'handleIncomingMessage') {
+          const res = await fetch(`${baseUrl}/v1/runtime/messages?async=true`, {
+            method: 'POST',
+            headers: edgeHeaders,
+            body: JSON.stringify(message('m-42-a2', 'again through A', identityA)),
+          })
+          const body = (await res.json()) as { error?: { code: string } }
+          expect(body.error?.code).toBe('CHANNEL_IDENTITY_UNRESOLVED')
+        } else {
+          const res = await fetch(`${baseUrl}/v1/runtime/tasks/${a.taskId}/result`, {
+            headers: edgeHeaders,
+          })
+          const body = (await res.json()) as { error?: { code: string } }
+          expect(body.error?.code).toBe('approval_identity_revoked')
+        }
+        // Witness: the site asked the broker once and got the 403.
+        expect(vi.mocked(resolveProviderWorkflowCallerContext)).toHaveBeenCalledTimes(1)
+
+        // A ended: approval gone, executor retired, session ended.
+        expect(pod.agent.getPendingApprovals().map(p => p.requestId)).not.toContain(reqA)
+        expect(pod.lifecycle.get(a.taskId!)).toBeNull()
+        expect(mainPendingTaskResults.get(a.taskId!)).toBeUndefined()
+        expect(sessionState(keyA)).toBe('ended')
+        // Every B record kept.
+        expect(bRecords()).toEqual(bBefore)
+        expect(sessionState(keyB)).toBe('awaiting_approval')
+
+        // B's approval is decided afterwards and runs to completion, then b2 runs.
+        const decision = await pod.agent.handleApproval('S42', reqB, false, 'slack', 'C42')
+        expect(decision.success).toBe(true)
+        await vi.waitFor(() => expect(pod.lifecycle.getStatus(b1.taskId!)).toBe('completed'))
+        await vi.waitFor(() => expect(pod.lifecycle.getStatus(b2.taskId!)).toBe('completed'))
+        expect(pod.mcpCallTool).toHaveBeenCalledTimes(1)
+      } finally {
+        await rpcServer.stop()
+        await pod.shutdown()
+      }
+    }
+  )
 
   it('S76: TaskExecutor.run fails closed via completeWithoutSession on revoked non-workflow channel message (0 LLM calls, 0 DB writes) and fails retryably on transient 5xx', async () => {
     let mode: 'revoked' | 'error500' | 'ok' = 'revoked'
