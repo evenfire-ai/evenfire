@@ -721,3 +721,94 @@ describe('approval config warnings', () => {
     }
   })
 })
+
+describe('answering a parked card', () => {
+  /**
+   * Parks an ordinary http_request card under a manual ceiling, raises the
+   * ceiling to allow_all, and answers the card with always-approve.
+   */
+  async function parkRaiseAndAnswer(channelType: 'rpc' | 'slack') {
+    const lifecycle = new TaskLifecycle()
+    const queue = new MessageQueue()
+    queue.setLifecycle(lifecycle)
+    const batches: Array<ToolCall[] | null> = [[http(`http-${channelType}`)], null]
+    const provider: SingleTurnProvider = {
+      getProviderType: () => 'claude',
+      classifyError: () => {
+        throw new Error('unused')
+      },
+      completeSingleTurn: vi.fn(async () => ({
+        content: 'APPROVE',
+        usage,
+        finish_reason: FinishReason.Stop,
+      })),
+      completeSingleTurnWithTools: vi.fn(async () => {
+        const calls = batches.shift()
+        if (!calls) {
+          return { content: 'done', tool_calls: null, usage, finish_reason: FinishReason.Stop }
+        }
+        return { content: null, tool_calls: calls, usage, finish_reason: FinishReason.ToolUse }
+      }),
+    }
+    const agent = new AgentStateMachine(queue, lifecycle, {
+      autoStart: false,
+      approvalTimeout: 0,
+      maxTaskDuration: 30_000,
+      maxToolCallsPerTask: 6,
+      taskDelay: 0,
+    })
+    agent.setLLMProvider(provider, 'claude-test')
+    agent.setApprovalConfig(policy('manual'), policy('manual'), true)
+    const parked = task(`park-${channelType}`, 'live-user', channelType)
+    const conversation = await agent
+      .getConversationManager()
+      .getOrCreate(resolveTaskSessionKey(parked), {
+        userId: 'live-user',
+        channelType,
+        approvalMode: 'manual',
+      })
+    queue.enqueue(parked)
+    await agent.executeTask(queue.dequeue()!)
+    const pending = agent.getPendingApprovals()
+    expect(pending).toEqual([expect.objectContaining({ toolName: 'http_request' })])
+    expect(vi.mocked(requestPinned)).not.toHaveBeenCalled()
+
+    agent.setApprovalConfig(policy('allow_all'), policy('allow_all'), true)
+    const info = vi.spyOn(logger, 'info')
+    try {
+      const answer = await agent.handleApproval(
+        'live-user',
+        pending[0]!.requestId,
+        true,
+        channelType,
+        'live-channel'
+      )
+      expect(answer).toEqual({ success: true })
+      await vi.waitFor(() => expect(vi.mocked(requestPinned)).toHaveBeenCalledTimes(1))
+      const ignored = info.mock.calls
+        .map(call => call[0] as { event?: string; effectiveMode?: string })
+        .filter(fields => fields.event === 'always_approve_ignored')
+      return { conversation, ignored }
+    } finally {
+      info.mockRestore()
+    }
+  }
+
+  it('answering a parked Slack card reads the requested mode', async () => {
+    const slack = await parkRaiseAndAnswer('slack')
+    // The frozen call ran once; the grant is not stored at allow_all.
+    expect(vi.mocked(requestPinned)).toHaveBeenCalledTimes(1)
+    expect(slack.conversation.approval_mode).toBe('manual')
+    expect(slack.conversation.auto_approved_tools.has('http_request')).toBe(false)
+    expect(slack.ignored).toEqual([
+      expect.objectContaining({ reason: 'mode_not_manual', effectiveMode: 'allow_all' }),
+    ])
+
+    vi.mocked(requestPinned).mockClear()
+    // An rpc session stored manual answers at manual and stores the grant.
+    const rpc = await parkRaiseAndAnswer('rpc')
+    expect(vi.mocked(requestPinned)).toHaveBeenCalledTimes(1)
+    expect(rpc.conversation.auto_approved_tools.has('http_request')).toBe(true)
+    expect(rpc.ignored).toEqual([])
+  })
+})

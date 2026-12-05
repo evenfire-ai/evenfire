@@ -1068,10 +1068,12 @@ describe('grant memory through admission', () => {
     const high = effectiveApprovalMode('auto', 'allow_all', 'allow_all')
     syncEffectiveMode(conversation, high)
     expect(conversation.auto_shell_grants.wholeTool).toBe(false)
+    // Slack asks for allow_all; the auto ceiling keeps the session at auto.
     const next = await drive({
       mode: 'auto',
       channelType: 'slack',
       sender: 'cap-user',
+      ceiling: 'auto',
       manager,
       calls: [shell('sh-restored', 'printf admission-ok')],
     })
@@ -1529,6 +1531,8 @@ describe('L2 and L4', () => {
           storedMode: () => 'allow_all' as const,
           ceiling: () => 'allow_all' as const,
           channelCap: () => 'allow_all' as const,
+          channelType: () => 'rpc',
+          statelessLifecycle: () => false,
           classifierAvailable: () => true,
           classify: async () => 'APPROVE' as const,
         },

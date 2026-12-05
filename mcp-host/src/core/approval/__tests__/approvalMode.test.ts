@@ -8,6 +8,7 @@ import {
   parseApprovalModeCommand,
   readChannelCap,
   readModeCeiling,
+  requestedApprovalMode,
 } from '../approvalMode'
 
 /** A session owner. No snapshot in these readers sets a policy that limits one. */
@@ -466,7 +467,7 @@ describe('sessions that stored a raise run it once the ceiling is absent', () =>
     stored: unknown
   ): ReturnType<typeof effectiveApprovalMode> {
     return effectiveApprovalMode(
-      normalizeApprovalMode(stored),
+      requestedApprovalMode(channel, stored),
       readModeCeiling(snapshot),
       readChannelCap(snapshot, channel, OWNER)
     )
@@ -475,6 +476,10 @@ describe('sessions that stored a raise run it once the ceiling is absent', () =>
   it('runs an rpc session at the allow_all it stored', () => {
     expect(readModeCeiling(absentCeiling)).toBe('allow_all')
     expect(run(absentCeiling, 'rpc', 'allow_all')).toBe('allow_all')
+  })
+
+  it('runs a Telegram session that stored auto by the old command at allow_all', () => {
+    expect(run(absentCeiling, 'telegram', 'auto')).toBe('allow_all')
   })
 
   it('keeps email at manual with no switch, and runs the stored auto when the switch is on', () => {
@@ -487,5 +492,60 @@ describe('sessions that stored a raise run it once the ceiling is absent', () =>
       },
     }
     expect(run(emailOn, 'email', 'auto')).toBe('auto')
+  })
+})
+
+describe('Telegram, Slack and Teams ask for allow_all whatever is stored', () => {
+  const STORED: readonly unknown[] = ['manual', 'auto', 'allow_all', undefined, 'x']
+
+  it('asks for allow_all on a fixed channel and for the stored mode elsewhere', () => {
+    for (const stored of STORED) {
+      for (const channel of ['telegram', 'slack', 'teams']) {
+        expect(requestedApprovalMode(channel, stored)).toBe('allow_all')
+      }
+      for (const channel of ['rpc', 'email', undefined]) {
+        expect(requestedApprovalMode(channel, stored)).toBe(normalizeApprovalMode(stored))
+      }
+    }
+  })
+
+  it('stays under the ceiling and the channel cap', () => {
+    const requested = requestedApprovalMode('telegram', 'manual')
+    expect(effectiveApprovalMode(requested, 'auto', 'allow_all')).toBe('auto')
+
+    const switchOff: ApprovalConfigSnapshot = {
+      effective: { defaultPolicy: 'channel_users', channels: {} },
+      hostSpec: {
+        defaultPolicy: 'channel_users',
+        channels: { telegram: { enabled: true, allowModeChange: false } },
+      },
+      hostLoaded: true,
+    }
+    const switchCap = readChannelCap(switchOff, 'telegram', OWNER)
+    expect(switchCap).toBe('manual')
+    expect(effectiveApprovalMode(requested, readModeCeiling(switchOff), switchCap)).toBe('manual')
+
+    const cliOnly = policySnap('cli_only')
+    const policyCap = readChannelCap(cliOnly, 'slack', APPROVER.slack)
+    expect(policyCap).toBe('manual')
+    expect(
+      effectiveApprovalMode(requestedApprovalMode('slack', 'allow_all'), 'allow_all', policyCap)
+    ).toBe('manual')
+  })
+
+  it('runs two Telegram group sessions of one chat at allow_all, each under its owner cap', () => {
+    const open = policySnap('channel_users')
+    for (const owner of [APPROVER.telegram, NON_APPROVER.telegram]) {
+      expect(
+        effectiveApprovalMode(
+          requestedApprovalMode('telegram', 'manual'),
+          readModeCeiling(open),
+          readChannelCap(open, 'telegram', owner)
+        )
+      ).toBe('allow_all')
+    }
+    const designated = policySnap('designated_approvers')
+    expect(readChannelCap(designated, 'telegram', APPROVER.telegram)).toBe('allow_all')
+    expect(readChannelCap(designated, 'telegram', NON_APPROVER.telegram)).toBe('manual')
   })
 })

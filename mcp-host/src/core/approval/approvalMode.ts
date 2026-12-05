@@ -65,6 +65,25 @@ export function readModeCeiling(snapshot: ApprovalConfigSnapshot): ApprovalMode 
   return normalizeApprovalMode(hostSpec.modeCeiling)
 }
 
+/**
+ * Channels whose sessions run at a fixed requested mode of allow_all. They
+ * have no approval step: the ceiling and the channel cap still lower them.
+ */
+export const FIXED_MODE_CHANNEL_TYPES: ReadonlySet<string> = new Set(['telegram', 'slack', 'teams'])
+
+/**
+ * The mode a session asks for, before the ceiling and the channel cap.
+ * Telegram, Slack and Teams ask for allow_all whatever is stored; every other
+ * channel asks for its stored mode.
+ */
+export function requestedApprovalMode(
+  channelType: string | undefined,
+  stored: unknown
+): ApprovalMode {
+  if (channelType !== undefined && FIXED_MODE_CHANNEL_TYPES.has(channelType)) return 'allow_all'
+  return normalizeApprovalMode(stored)
+}
+
 const MESSAGING_CHANNEL_TYPES = ['telegram', 'email', 'slack', 'teams'] as const
 type MessagingChannelType = (typeof MESSAGING_CHANNEL_TYPES)[number]
 

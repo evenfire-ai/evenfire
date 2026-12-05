@@ -444,7 +444,10 @@ describe('shell card approval route', () => {
   })
 
   it('command from a channel whose flag is false resolves to once', async () => {
-    openAuto()
+    // Telegram asks for allow_all; the auto ceiling keeps the effective mode at
+    // auto, so the card's channel flag decides.
+    const live = policy('auto', true)
+    agent.setApprovalConfig(live, live, true)
     const task = taskFor('telegram', 'C-1')
     expect(
       await suspend(

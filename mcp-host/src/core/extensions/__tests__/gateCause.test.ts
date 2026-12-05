@@ -428,6 +428,7 @@ describe('config-arrival sweep', () => {
 
     agent.setApprovalConfig(open, policy('allow_all', true), true)
     expect(changed.auto_shell_grants.wholeTool).toBe(false)
-    expect(changed.last_effective_approval_mode).toBe('auto')
+    // A Slack session asks for allow_all whatever it stored.
+    expect(changed.last_effective_approval_mode).toBe('allow_all')
   })
 })

@@ -236,6 +236,8 @@ async function runAdmitted(command: string) {
     storedMode: () => 'allow_all',
     ceiling: () => 'allow_all',
     channelCap: () => 'allow_all',
+    channelType: () => 'rpc',
+    statelessLifecycle: () => false,
     classifierAvailable: () => false,
     classify: async () => 'ESCALATE',
   }

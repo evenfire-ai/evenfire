@@ -19,9 +19,9 @@ import { CompositeToolRegistry, McpToolRegistryAdapter } from '../core/adapters/
 import {
   type ApprovalConfigSnapshot,
   type ApprovalMode,
-  normalizeApprovalMode,
   readChannelCap,
   readModeCeiling,
+  requestedApprovalMode,
 } from '../core/approval/approvalMode'
 import type { ApprovalModeInputs } from '../core/approval/gateCause'
 import { approvalLogId } from '../core/approval/grantMemory'
@@ -2864,7 +2864,8 @@ export class TaskExecutor {
 
   private approvalModeInputs(conversation: Conversation): ApprovalModeInputs {
     return {
-      storedMode: () => normalizeApprovalMode(conversation.approval_mode),
+      storedMode: () =>
+        requestedApprovalMode(conversation.channel_type ?? undefined, conversation.approval_mode),
       ceiling: () => readModeCeiling(this.approvalSnapshot()),
       channelCap: () =>
         readChannelCap(
@@ -2872,6 +2873,8 @@ export class TaskExecutor {
           conversation.channel_type ?? undefined,
           conversation.user_id
         ),
+      channelType: () => conversation.channel_type ?? undefined,
+      statelessLifecycle: () => appConfig.statelessLifecycle,
       classifierAvailable: args => {
         const caller = this.classifierCaller()
         return isClassifierAvailable(caller.providerType, caller.modelName, args)

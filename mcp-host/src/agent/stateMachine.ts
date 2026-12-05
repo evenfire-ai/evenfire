@@ -19,9 +19,9 @@ import {
   type ApprovalConfigSnapshot,
   approvalModeConfigWarnings,
   effectiveApprovalMode,
-  normalizeApprovalMode,
   readChannelCap,
   readModeCeiling,
+  requestedApprovalMode,
 } from '../core/approval/approvalMode'
 import { approverPolicyIsInvalid } from '../core/approval/approverPolicy'
 import { approvalLogId, syncEffectiveMode } from '../core/approval/grantMemory'
@@ -756,9 +756,12 @@ export class AgentStateMachine extends EventEmitter {
     const snapshot = this.approvalSnapshot()
     const ceiling = readModeCeiling(snapshot)
     for (const { conversation } of this.conversationManager.getStore().listByPrefix('')) {
-      const stored = normalizeApprovalMode(conversation.approval_mode)
+      const requested = requestedApprovalMode(
+        conversation.channel_type ?? undefined,
+        conversation.approval_mode
+      )
       const effective = effectiveApprovalMode(
-        stored,
+        requested,
         ceiling,
         readChannelCap(snapshot, conversation.channel_type ?? undefined, conversation.user_id)
       )
@@ -768,7 +771,7 @@ export class AgentStateMachine extends EventEmitter {
         {
           event: 'L2',
           session: approvalLogId(conversation.id),
-          storedMode: stored,
+          storedMode: requested,
           previousEffectiveMode: synced.previous,
           effectiveApprovalMode: effective,
         },
@@ -1525,7 +1528,7 @@ export class AgentStateMachine extends EventEmitter {
       : undefined
     const live = this.approvalSnapshot()
     const effectiveMode = effectiveApprovalMode(
-      normalizeApprovalMode(conversation?.approval_mode),
+      requestedApprovalMode(conversation?.channel_type, conversation?.approval_mode),
       readModeCeiling(live),
       readChannelCap(live, conversation?.channel_type, conversation?.user_id)
     )
