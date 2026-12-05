@@ -972,9 +972,10 @@ jobs:
       # superseded=false, so the dispatch below is sent as it was before the
       # check existed. The dispatch calls the GitHub API too: while the API
       # fails, the dispatch fails and so does this job (the nightly reconcile
-      # in the infra repo is the safety net). The marker download below may
-      # fail (continue-on-error); then the job finds no marker and ends green
-      # without a dispatch. A failed checkout above still fails the job.
+      # in the infra repo is the safety net). A failed marker download below
+      # does not fail the job (continue-on-error): the dispatch step sends the
+      # markers that did land, and with none it ends green without a
+      # dispatch. A failed checkout above still fails the job.
       - name: Check for a newer published run
         id: newer
         env:
