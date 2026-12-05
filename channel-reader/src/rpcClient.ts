@@ -7,6 +7,7 @@ import type {
   NotificationDelivery,
   NotificationDeliveryMedium,
 } from './notificationDeliveryClient'
+import { logCaughtError } from './safeLog'
 import type { TraceContextV1 } from './traceContext'
 import { Message, ProviderIdentity } from './types'
 import type { Attachment, ProviderTargetIdentity } from './types'
@@ -77,6 +78,19 @@ export interface MessageResponse {
     /** Present on an auto shell card. Absent means today's approve / always / deny buttons. */
     shellCard?: ShellCardDescriptor
   }
+}
+
+/**
+ * mcp-host's answer to a tool approval or denial, as the approve and deny
+ * routes send it. `code` is `approval_not_pending` when the request can no
+ * longer be decided (unknown, no longer waiting, or expired), and
+ * `denial_not_saved` when the denied call was cancelled and its request
+ * consumed, but the denial could not be stored.
+ */
+export interface ApprovalDecisionResult {
+  success: boolean
+  error?: string
+  code?: string
 }
 
 export interface WorkflowApprovalDecisionPayload {
@@ -237,7 +251,7 @@ export class RPCClient {
 
       return result
     } catch (error) {
-      console.error(`[RPC] Failed to send message:`, error)
+      logCaughtError('error', 'rpc_send_failed', error)
       return {
         success: false,
         error: {
@@ -271,10 +285,7 @@ export class RPCClient {
         ? { authorized: false, reason: body.reason }
         : { authorized: false }
     } catch (error) {
-      console.warn(
-        '[RPC] Provider message authorization failed closed:',
-        error instanceof Error ? error.message : error
-      )
+      logCaughtError('warn', 'provider_authorization_failed', error)
       return { authorized: false }
     }
   }
@@ -289,7 +300,7 @@ export class RPCClient {
     channelType: string,
     channelId: string,
     options?: { shellAction?: ShellAction }
-  ): Promise<{ success: boolean; error?: string }> {
+  ): Promise<ApprovalDecisionResult> {
     console.log(`[RPC] Sending approval for request ${requestId}`)
     const shellAction = options?.shellAction
     const forwardedShellAction =
@@ -313,9 +324,9 @@ export class RPCClient {
           ...(forwardedShellAction ? { shellAction: forwardedShellAction } : {}),
         }),
       })
-      return (await response.json()) as { success: boolean; error?: string }
+      return (await response.json()) as ApprovalDecisionResult
     } catch (error) {
-      console.error(`[RPC] Failed to send approval:`, error)
+      logCaughtError('error', 'rpc_approval_failed', error)
       return {
         success: false,
         error: error instanceof Error ? error.message : 'Unknown error',
@@ -331,7 +342,7 @@ export class RPCClient {
     requestId: string,
     channelType: string,
     channelId: string
-  ): Promise<{ success: boolean; error?: string }> {
+  ): Promise<ApprovalDecisionResult> {
     console.log(`[RPC] Sending denial for request ${requestId}`)
     try {
       const response = await fetch(`${this.baseUrl}/v1/runtime/approvals/deny`, {
@@ -348,9 +359,9 @@ export class RPCClient {
           channelId,
         }),
       })
-      return (await response.json()) as { success: boolean; error?: string }
+      return (await response.json()) as ApprovalDecisionResult
     } catch (error) {
-      console.error(`[RPC] Failed to send denial:`, error)
+      logCaughtError('error', 'rpc_denial_failed', error)
       return {
         success: false,
         error: error instanceof Error ? error.message : 'Unknown error',
@@ -384,7 +395,7 @@ export class RPCClient {
       }
       return body
     } catch (error) {
-      console.error(`[RPC] Failed to send workflow approval decision:`, error)
+      logCaughtError('error', 'rpc_workflow_decision_failed', error)
       return {
         success: false,
         error: error instanceof Error ? error.message : 'Unknown error',
@@ -487,7 +498,7 @@ export class RPCClient {
       }
       return body
     } catch (error) {
-      console.error('[RPC] Failed to download workflow result:', error)
+      logCaughtError('error', 'rpc_workflow_download_failed', error)
       return {
         success: false,
         error: {

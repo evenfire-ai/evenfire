@@ -4,6 +4,7 @@
 import { WebClient } from '@slack/web-api'
 import { config } from '../config'
 import { RPCClient } from '../rpcClient'
+import { logCaughtError } from '../safeLog'
 import {
   AdapterCredentials,
   Attachment,
@@ -14,6 +15,7 @@ import {
   SendMessageOptions,
 } from '../types'
 import { isAllowedSender, isInlineApprovalCommand, isWorkflowApprovalDecisionCommand } from './base'
+import { slackErrorCode } from './slackDelivery'
 import {
   type SlackVerificationClient,
   handleSlackVerificationCommand,
@@ -218,7 +220,7 @@ export class SlackAdapter implements ChannelAdapter {
       this.teamId = typeof response.team_id === 'string' ? response.team_id : null
       console.log(`[Slack] Connected as @${response.user}`)
     } catch (error) {
-      console.error('[Slack] Failed to connect:', error)
+      logCaughtError('error', 'slack_connect_failed', error)
       this.client = null
       this.botUserId = null
       this.teamId = null
@@ -328,10 +330,7 @@ export class SlackAdapter implements ChannelAdapter {
                 }
               })
               .catch(err => {
-                console.error(
-                  '[Slack] Verification command handler failed:',
-                  err instanceof Error ? err.message : err
-                )
+                logCaughtError('error', 'slack_verification_failed', err)
               })
             console.log(
               `[Slack] Verification command received - channel: ${resolvedChannelId}, sender: ${userId}, text: "${logText.substring(0, 50)}..."`
@@ -416,7 +415,7 @@ export class SlackAdapter implements ChannelAdapter {
         }
       }
     } catch (error) {
-      console.error('[Slack] API error:', error)
+      logCaughtError('error', 'slack_history_failed', error)
     }
 
     return messages
@@ -600,6 +599,7 @@ export class SlackAdapter implements ChannelAdapter {
   ): Promise<string | undefined> {
     if (!this.client) {
       console.warn('[Slack] Not connected, cannot send message')
+      if (options?.runId) throw new Error('slack_not_connected')
       return undefined
     }
 
@@ -607,6 +607,7 @@ export class SlackAdapter implements ChannelAdapter {
       const resolvedChannelId = await this.resolveChannelId(channelId)
       if (!resolvedChannelId) {
         console.error(`[Slack] Could not resolve channel ${channelId}`)
+        if (options?.runId) throw new Error('slack_channel_unresolved')
         return undefined
       }
 
@@ -650,13 +651,20 @@ export class SlackAdapter implements ChannelAdapter {
         documentAttachments.length === 0 ||
         unsupportedAttachmentCount > 0
       ) {
-        const result = await this.client.chat.postMessage({
-          channel: resolvedChannelId,
-          text: hasText ? contentWithUnsupportedAttachmentNote : fallbackText,
-          thread_ts: replyToMessageId,
-          ...(hasBlocks ? { blocks: slackBlocks as never } : {}),
-        })
+        const result = await this.callSlack(
+          'chat.postMessage',
+          options?.runId,
+          replyToMessageId,
+          () =>
+            this.client!.chat.postMessage({
+              channel: resolvedChannelId,
+              text: hasText ? contentWithUnsupportedAttachmentNote : fallbackText,
+              thread_ts: replyToMessageId,
+              ...(hasBlocks ? { blocks: slackBlocks as never } : {}),
+            })
+        )
         messageTs = result.ts
+        if (options?.runId && !messageTs) throw new Error('slack_post_failed')
       }
 
       if (documentAttachments.length > 0) {
@@ -678,7 +686,9 @@ export class SlackAdapter implements ChannelAdapter {
               title: filename,
             })
           } catch (err) {
-            console.warn(`[Slack] Failed to decode document attachment ${attachment.id}:`, err)
+            logCaughtError('warn', 'slack_attachment_decode_failed', err, {
+              attachmentId: attachment.id,
+            })
           }
         }
 
@@ -694,32 +704,69 @@ export class SlackAdapter implements ChannelAdapter {
             )
             return messageTs
           } catch (err) {
-            console.warn('[Slack] Failed to deliver document attachments:', err)
+            logCaughtError('warn', 'slack_attachment_upload_failed', err)
           }
         }
 
         if (messageTs) {
-          await this.client.chat.postMessage({
-            channel: resolvedChannelId,
-            text: 'Generated document attachments could not be delivered.',
-            thread_ts: replyToMessageId,
-          })
+          await this.callSlack('chat.postMessage', options?.runId, replyToMessageId, () =>
+            this.client!.chat.postMessage({
+              channel: resolvedChannelId,
+              text: 'Generated document attachments could not be delivered.',
+              thread_ts: replyToMessageId,
+            })
+          )
           return messageTs
         }
-        const fallback = await this.client.chat.postMessage({
-          channel: resolvedChannelId,
-          text: 'Generated document attachments could not be delivered.',
-          thread_ts: replyToMessageId,
-        })
+        const fallback = await this.callSlack(
+          'chat.postMessage',
+          options?.runId,
+          replyToMessageId,
+          () =>
+            this.client!.chat.postMessage({
+              channel: resolvedChannelId,
+              text: 'Generated document attachments could not be delivered.',
+              thread_ts: replyToMessageId,
+            })
+        )
+        if (options?.runId && !fallback.ts) throw new Error('slack_post_failed')
         return fallback.ts
       }
 
       console.log(`[Slack] Sent reply to channel ${channelId}`)
       return messageTs
     } catch (err) {
-      console.error('[Slack] Failed to send message:', err)
       throw err
     }
+  }
+
+  /**
+   * Upload a reply piece that must stay intact, such as a fenced code block
+   * longer than `chat.update` allows.
+   */
+  async uploadTextSnippet(
+    channelId: string,
+    content: string,
+    filename: string,
+    threadTs?: string,
+    runId?: string
+  ): Promise<void> {
+    if (!this.client) throw new Error('slack_not_connected')
+    const resolvedChannelId = await this.resolveChannelId(channelId)
+    if (!resolvedChannelId) throw new Error('slack_channel_unresolved')
+    await this.callSlack('files.upload', runId, threadTs, () =>
+      this.client!.files.uploadV2({
+        channel_id: resolvedChannelId,
+        ...(threadTs ? { thread_ts: threadTs } : {}),
+        file_uploads: [
+          {
+            file: Buffer.from(content, 'utf8'),
+            filename,
+            title: filename,
+          },
+        ],
+      })
+    )
   }
 
   async editMessage(
@@ -728,29 +775,41 @@ export class SlackAdapter implements ChannelAdapter {
     content: string,
     options?: SendMessageOptions
   ): Promise<void> {
-    if (!this.client) {
-      console.warn('[Slack] Not connected, cannot edit message')
-      return
-    }
+    if (!this.client) throw new Error('slack_not_connected')
 
-    try {
-      const resolvedChannelId = await this.resolveChannelId(channelId)
-      if (!resolvedChannelId) {
-        console.error(`[Slack] Could not resolve channel ${channelId}`)
-        return
-      }
+    const resolvedChannelId = await this.resolveChannelId(channelId)
+    if (!resolvedChannelId) throw new Error('slack_channel_unresolved')
 
-      await this.client.chat.update({
+    await this.callSlack('chat.update', options?.runId, messageId, () =>
+      this.client!.chat.update({
         channel: resolvedChannelId,
         ts: messageId,
         text: content,
         blocks: (options?.slackBlocks ?? []) as never,
       })
+    )
+  }
+
+  private async callSlack<T>(
+    op: 'chat.update' | 'chat.postMessage' | 'files.upload',
+    runId: string | undefined,
+    messageTs: string | undefined,
+    fn: () => Promise<T>
+  ): Promise<T> {
+    try {
+      return await fn()
     } catch (err) {
       console.error(
-        `[Slack] Failed to edit message ${messageId}:`,
-        err instanceof Error ? err.message : String(err)
+        JSON.stringify({
+          level: 'error',
+          msg: 'slack_api_error',
+          taskId: runId ?? null,
+          op,
+          messageTs: messageTs ?? null,
+          code: slackErrorCode(err),
+        })
       )
+      throw err
     }
   }
 

@@ -684,7 +684,7 @@ describe('CreateCommunicationChannelPage — provider setup', () => {
 /**
  * The cold start: a Slack channel cannot be created without a bot token, and the
  * bot token does not exist until a Slack app has been installed — but installing
- * one needs the scopes, the five events, and both Request URLs, none of which the
+ * one needs the scopes, the six events, and both Request URLs, none of which the
  * create page offered. The manifest carries all of it, and the Request URL is
  * derivable from the channel name alone, so it can be handed over here rather
  * than only after the channel exists.
@@ -1052,4 +1052,78 @@ it('keeps access in step three and preserves provider credentials when going bac
   fireEvent.click(screen.getByRole('button', { name: 'Continue' }))
   fireEvent.click(screen.getByRole('button', { name: 'Create channel' }))
   await waitFor(() => expect(api.apiSend).toHaveBeenCalled())
+})
+
+/**
+ * Slack apps that share a workspace must all reply only when mentioned.
+ * control-api saves either setting and reports the rule at start, so the page
+ * warns inside the Slack panel once the new channel would reply to all
+ * messages, and the create goes through.
+ */
+describe('CreateCommunicationChannelPage — Slack reply-to-all warning', () => {
+  /** Written out, not imported: the copy is the change. */
+  const REPLY_TO_ALL_WARNING =
+    'This app replies to every message in its conversations. Slack apps that share a workspace must all reply only when mentioned; otherwise one message is answered by several apps.'
+  const RUNBOOK_URL =
+    'https://github.com/evenfire-ai/evenfire/blob/main/docs/how-to/connect-slack.md#several-slack-apps-in-one-workspace'
+  const WORKSPACE_SENTENCE = 'The workspace is detected when a user verifies a Slack conversation.'
+
+  it('create with replies to all messages', async () => {
+    render(
+      <ToastProvider>
+        <CreateCommunicationChannelPage />
+      </ToastProvider>
+    )
+    await fillStep1AndContinue()
+    selectProvider('Slack')
+
+    // Default: only when mentioned, no warning.
+    expect(screen.getByRole('button', { name: 'Slack reply behavior' })).toHaveTextContent(
+      'Only when mentioned'
+    )
+    expect(screen.queryByText(REPLY_TO_ALL_WARNING)).not.toBeInTheDocument()
+
+    // All messages with an empty Slack App Name: no Slack config yet, no warning.
+    fireEvent.click(screen.getByRole('button', { name: 'Slack reply behavior' }))
+    fireEvent.click(screen.getByRole('option', { name: 'All messages' }))
+    expect(screen.getByRole('button', { name: 'Slack reply behavior' })).toHaveTextContent(
+      'All messages'
+    )
+    expect(screen.getByPlaceholderText('Your Slack App')).toHaveValue('')
+    expect(screen.queryByText(REPLY_TO_ALL_WARNING)).not.toBeInTheDocument()
+
+    fireEvent.change(screen.getByPlaceholderText('Your Slack App'), {
+      target: { value: 'Support Bot' },
+    })
+    expect(screen.getByText(REPLY_TO_ALL_WARNING)).toBeVisible()
+    expect(
+      screen.getByRole('link', { name: 'Several Slack apps in one workspace' })
+    ).toHaveAttribute('href', RUNBOOK_URL)
+    expect(
+      screen.getByText(
+        'Install your Slack app in the workspace, then paste the Signing Secret and Bot User OAuth token. ' +
+          'The workspace is detected when a user verifies a Slack conversation.'
+      )
+    ).toBeInTheDocument()
+    expect(screen.getByText(WORKSPACE_SENTENCE, { exact: false })).toBeInTheDocument()
+
+    fireEvent.change(screen.getByLabelText('Slack Signing Secret'), {
+      target: { value: 'fake-signing-secret' },
+    })
+    fireEvent.change(screen.getByLabelText('Slack Bot User OAuth Token'), {
+      target: { value: 'xoxb-fake-test-token' },
+    })
+    submitFromProviderStep()
+
+    await waitFor(() => expect(mockPush).toHaveBeenCalledTimes(1))
+    expect(api.apiSend).toHaveBeenCalledTimes(1)
+    const [method, path, body] = vi.mocked(api.apiSend).mock.calls[0] as [
+      string,
+      string,
+      { spec: { slackSettings?: { replyOnlyWhenMentioned?: boolean } } },
+    ]
+    expect(method).toBe('POST')
+    expect(path).toBe('/api/v1/admin/communication-channels')
+    expect(body.spec.slackSettings?.replyOnlyWhenMentioned).toBe(false)
+  })
 })
