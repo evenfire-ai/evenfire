@@ -74,6 +74,8 @@ export const PR2_MIGRATION_VERSIONS = Object.freeze([
   '0156_workflow_authorization_pause',
 ])
 
+export const EXTERNAL_CHANNEL_IDENTITIES_MIGRATION = '0161_external_channel_identities'
+
 export const RUNNER_MIGRATION_VERSIONS = Object.freeze([
   ...PR1_MIGRATION_VERSIONS,
   ...PR2_MIGRATION_VERSIONS,
@@ -81,6 +83,7 @@ export const RUNNER_MIGRATION_VERSIONS = Object.freeze([
   GOVERNED_TRACE_RETENTION_HARDENING_MIGRATION,
   OIDC_MEMBER_LINK_MIGRATION,
   OIDC_DESKTOP_SIGN_IN_MIGRATION,
+  EXTERNAL_CHANNEL_IDENTITIES_MIGRATION,
 ] as const)
 
 export type MigrationDescriptor = {
