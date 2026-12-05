@@ -1,14 +1,12 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
-import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import {
   CHECKED_REF,
+  compareCommits,
   decide,
-  isAncestor,
   listSuccessfulPushRuns,
   run,
 } from './check-superseded-publish.mjs'
@@ -25,18 +23,30 @@ const FIXTURE_TEXT = readFileSync(
 )
 const RUNS = JSON.parse(FIXTURE_TEXT).workflow_runs
 
-// dev's history for those commits, oldest first (git merge-base --is-ancestor
-// in a full clone): each is an ancestor of every later one.
-const HISTORY = [
+// dev's history for those commits, oldest first: each is an ancestor of every
+// later one.
+const [SHA_660D, SHA_3CC3, SHA_B995, SHA_500D] = [
   '660d9fca6b60650888f30106979a80324c65baae', // run 46460070769, success
   '3cc3d26aa34ece9b3f1fe1f72eb560cdd7fc8471', // run 46468868582, success
   'b9951db516a0da28855518013fd2c18a598c713e', // run 46479660529, success
   '500d88b0ff732b0200a498b41345c8efdad6b5cf', // run 46536038721, failure
 ]
-const [SHA_660D, SHA_3CC3, SHA_B995, SHA_500D] = HISTORY
+// The head of the unmerged branch build/playwright-mcp-security-candidate,
+// which forked from dev before these commits: diverged from each of them.
+const SHA_9A46 = '9a461918d4ac0538a9891d872d6f27630c0e25e3'
+// Copied from the API, read 2026-12-05: `gh api -X GET
+// repos/evenfire-ai/evenfire/compare/<base>...<head> -f per_page=1 --jq .status`.
+const COMPARE = {
+  [`${SHA_3CC3}...${SHA_B995}`]: 'ahead',
+  [`${SHA_B995}...${SHA_3CC3}`]: 'behind',
+  [`${SHA_500D}...${SHA_B995}`]: 'behind',
+  [`${SHA_9A46}...${SHA_B995}`]: 'diverged',
+  [`${SHA_9A46}...${SHA_3CC3}`]: 'diverged',
+  [`${SHA_9A46}...${SHA_660D}`]: 'diverged',
+}
 
-function recorder({ runs = RUNS, listError, ancestorError } = {}) {
-  const calls = { listRuns: [], isAncestor: [] }
+function recorder({ runs = RUNS, listError, compareError, compareAnswer } = {}) {
+  const calls = { listRuns: [], compare: [] }
   return {
     calls,
     listRuns(branch) {
@@ -44,13 +54,13 @@ function recorder({ runs = RUNS, listError, ancestorError } = {}) {
       if (listError) throw listError
       return runs
     },
-    isAncestor(ancestor, descendant) {
-      calls.isAncestor.push([ancestor, descendant])
-      if (ancestorError) throw ancestorError
-      const a = HISTORY.indexOf(ancestor)
-      const d = HISTORY.indexOf(descendant)
-      assert.ok(a >= 0 && d >= 0, `unknown commit in ${ancestor} ${descendant}`)
-      return a <= d
+    compare(base, head) {
+      calls.compare.push([base, head])
+      if (compareError) throw compareError
+      if (compareAnswer) return compareAnswer
+      const status = COMPARE[`${base}...${head}`]
+      assert.ok(status, `no recorded compare status for ${base}...${head}`)
+      return status
     },
   }
 }
@@ -79,8 +89,8 @@ test('a newer successful push run that contains this commit supersedes it', () =
     /^Push run 46479660529 already published b9951db, which contains 3cc3d26\./
   )
   assert.deepEqual(deps.calls.listRuns, ['dev'])
-  // The failed run 46536038721 (500d88b) is skipped before any ancestry check.
-  assert.deepEqual(deps.calls.isAncestor, [[SHA_3CC3, SHA_B995]])
+  // The failed run 46536038721 (500d88b) is skipped before any compare call.
+  assert.deepEqual(deps.calls.compare, [[SHA_3CC3, SHA_B995]])
 })
 
 test('a newer run that failed does not supersede', () => {
@@ -91,11 +101,9 @@ test('a newer run that failed does not supersede', () => {
   assert.equal(decision.verdict, 'publish')
   assert.equal(decision.level, 'info')
   assert.deepEqual(deps.calls.listRuns, ['dev'])
-  // Its own commit and the failed run are skipped; the older green runs are checked.
-  assert.deepEqual(deps.calls.isAncestor, [
-    [SHA_B995, SHA_3CC3],
-    [SHA_B995, SHA_660D],
-  ])
+  // Its own commit and the failed run are skipped. The next green run,
+  // 3cc3d26, is behind b9951db, so the older 660d9fc is never compared.
+  assert.deepEqual(deps.calls.compare, [[SHA_B995, SHA_3CC3]])
 })
 
 test('no newer successful run: publish', () => {
@@ -108,16 +116,27 @@ test('no newer successful run: publish', () => {
     decision.message,
     'No newer successful push run on dev contains 500d88b; publishing.'
   )
-  assert.deepEqual(deps.calls.isAncestor, [
-    [SHA_500D, SHA_B995],
-    [SHA_500D, SHA_3CC3],
-    [SHA_500D, SHA_660D],
-  ])
+  // The newest green run, b9951db, is behind 500d88b: one compare call.
+  assert.deepEqual(deps.calls.compare, [[SHA_500D, SHA_B995]])
 
   // The first push run on a branch: nothing has succeeded yet.
   const empty = recorder({ runs: [] })
   assert.equal(decide({ ref: CHECKED_REF, sha: SHA_500D, ...empty }).verdict, 'publish')
   assert.deepEqual(empty.calls.listRuns, ['dev'])
+  assert.deepEqual(empty.calls.compare, [])
+})
+
+test('a diverged run is not newer: the next run is compared', () => {
+  // Only after a force push could a dev run's commit diverge from a green run.
+  const deps = recorder()
+  const decision = decide({ ref: CHECKED_REF, sha: SHA_9A46, ...deps })
+  assert.equal(decision.verdict, 'publish')
+  assert.equal(decision.level, 'info')
+  assert.deepEqual(deps.calls.compare, [
+    [SHA_9A46, SHA_B995],
+    [SHA_9A46, SHA_3CC3],
+    [SHA_9A46, SHA_660D],
+  ])
 })
 
 test('an API error publishes with a warning', () => {
@@ -131,18 +150,18 @@ test('an API error publishes with a warning', () => {
       'publishing as before this check existed.'
   )
   assert.deepEqual(deps.calls.listRuns, ['dev'])
-  assert.deepEqual(deps.calls.isAncestor, [])
+  assert.deepEqual(deps.calls.compare, [])
 })
 
-test('a git error publishes with a warning, never reads as "not an ancestor"', () => {
+test('a compare error publishes with a warning, never reads as "not newer"', () => {
   const deps = recorder({
-    ancestorError: new Error('git merge-base exited 128: Not a valid commit'),
+    compareError: new Error('gh api compare exited 1: gh: Not Found (HTTP 404)'),
   })
   const decision = decide({ ref: CHECKED_REF, sha: SHA_3CC3, ...deps })
   assert.equal(decision.verdict, 'publish')
   assert.equal(decision.level, 'warning')
-  assert.match(decision.message, /git merge-base exited 128: Not a valid commit/)
-  assert.deepEqual(deps.calls.isAncestor, [[SHA_3CC3, SHA_B995]])
+  assert.match(decision.message, /gh api compare exited 1: gh: Not Found \(HTTP 404\)/)
+  assert.deepEqual(deps.calls.compare, [[SHA_3CC3, SHA_B995]])
 })
 
 test('a short or missing commit publishes with a warning', () => {
@@ -222,39 +241,58 @@ test('listSuccessfulPushRuns throws on a failed call or an unexpected body', () 
   )
 })
 
-test('isAncestor maps git exit 0 and 1, and throws on any other exit', () => {
-  const dir = mkdtempSync(join(tmpdir(), 'superseded-publish-'))
-  try {
-    const git = (args, input) => {
-      const result = spawnSync(
-        'git',
-        ['-C', dir, '-c', 'commit.gpgsign=false', '-c', 'core.hooksPath=/dev/null', ...args],
-        {
-          encoding: 'utf8',
-          input,
-          env: {
-            ...process.env,
-            GIT_AUTHOR_NAME: 'fixture',
-            GIT_AUTHOR_EMAIL: 'fixture@example.invalid',
-            GIT_COMMITTER_NAME: 'fixture',
-            GIT_COMMITTER_EMAIL: 'fixture@example.invalid',
-          },
-        }
-      )
-      assert.equal(result.status, 0, result.stderr)
-      return result.stdout.trim()
-    }
-    git(['init', '-q'])
-    const tree = git(['mktree'], '')
-    const first = git(['commit-tree', tree, '-m', 'first'])
-    const second = git(['commit-tree', tree, '-p', first, '-m', 'second'])
-    const inRepo = (command, args, options) => spawnSync(command, ['-C', dir, ...args], options)
-    assert.equal(isAncestor(first, second, { run: inRepo }), true)
-    assert.equal(isAncestor(second, first, { run: inRepo }), false)
-    assert.throws(() => isAncestor('0'.repeat(40), second, { run: inRepo }), /exited 128/)
-  } finally {
-    rmSync(dir, { recursive: true, force: true })
+test('compareCommits asks the compare API for the status only', () => {
+  const seen = []
+  const status = compareCommits({
+    repo: 'evenfire-ai/evenfire',
+    base: SHA_3CC3,
+    head: SHA_B995,
+    run(command, args) {
+      seen.push([command, ...args])
+      return { status: 0, stdout: 'ahead\n', stderr: '' }
+    },
+  })
+  assert.equal(status, 'ahead')
+  assert.deepEqual(seen, [
+    [
+      'gh',
+      'api',
+      '-X',
+      'GET',
+      `repos/evenfire-ai/evenfire/compare/${SHA_3CC3}...${SHA_B995}`,
+      '-f',
+      'per_page=1',
+      '--jq',
+      '.status',
+    ],
+  ])
+  for (const answer of ['behind', 'identical', 'diverged']) {
+    const got = compareCommits({
+      repo: 'o/r',
+      base: SHA_3CC3,
+      head: SHA_B995,
+      run: () => ({ status: 0, stdout: `${answer}\n`, stderr: '' }),
+    })
+    assert.equal(got, answer)
   }
+})
+
+test('compareCommits throws on a failed call or an unknown status', () => {
+  const args = { repo: 'o/r', base: '0'.repeat(40), head: SHA_B995 }
+  // A commit the repository does not have is a 404, not "not newer".
+  const notFound = () => ({ status: 1, stdout: '', stderr: 'gh: Not Found (HTTP 404)\nmore' })
+  assert.throws(
+    () => compareCommits({ ...args, run: notFound }),
+    /^Error: gh api compare exited 1: gh: Not Found \(HTTP 404\)$/
+  )
+  for (const stdout of ['', 'null\n', 'Ahead\n']) {
+    assert.throws(
+      () => compareCommits({ ...args, run: () => ({ status: 0, stdout, stderr: '' }) }),
+      /the compare API answered/
+    )
+  }
+  const missing = () => ({ error: Object.assign(new Error('spawn gh ENOENT'), { code: 'ENOENT' }) })
+  assert.throws(() => compareCommits({ ...args, run: missing }), /ENOENT/)
 })
 
 test('run prints the verdict on stdout and the reason on stderr', () => {
@@ -268,14 +306,17 @@ test('run prints the verdict on stdout and the reason on stderr', () => {
       assert.equal(repo, 'evenfire-ai/evenfire')
       return deps.listRuns(branch)
     },
-    isAncestor: deps.isAncestor,
+    compare: (repo, base, head) => {
+      assert.equal(repo, 'evenfire-ai/evenfire')
+      return deps.compare(base, head)
+    },
     stdout: out,
     stderr: err,
   })
   assert.equal(out.text, 'superseded\n')
   assert.match(
     err.text,
-    /^::notice title=Superseded Build & Publish run::Push run 46479660529 already published b9951db, which contains 3cc3d26\. This run builds and publishes nothing: no :latest, no dev pins, no infra dispatch\./
+    /^::notice title=Superseded Build & Publish run::Push run 46479660529 already published b9951db, which contains 3cc3d26\. This run does not move :latest or the dev pins and does not dispatch the infra deploy\./
   )
 
   // An API error: publish, with a warning whose % and line break are escaped.
@@ -286,7 +327,7 @@ test('run prints the verdict on stdout and the reason on stderr', () => {
     listRuns: () => {
       throw new Error('rate limit 100% used')
     },
-    isAncestor: deps.isAncestor,
+    compare: deps.compare,
     stdout: out,
     stderr: err,
   })

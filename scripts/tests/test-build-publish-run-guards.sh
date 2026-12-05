@@ -12,7 +12,11 @@
 #   4. notify-infra needs detect and is skipped when detect found the run superseded. It cannot
 #      rely on finding no built-image marker: download-artifact lists every attempt of the run,
 #      so a re-run of all jobs still finds the markers an earlier attempt uploaded.
-#   5. The required Repo hygiene job runs this test and the check's unit tests, so a red pin
+#   5. merge and notify-infra run the check again before they publish. "Re-run failed jobs" and
+#      a single-job re-run do not run detect again (they reuse its first outputs), but merge and
+#      notify-infra run in every re-run. A superseded merge pushes sha-<7> without :latest, and
+#      notify-infra skips the dispatch. Both step bodies are run against a stub node command.
+#   6. The required Repo hygiene job runs this test and the check's unit tests, so a red pin
 #      blocks the merge.
 #
 # Usage: test-build-publish-run-guards.sh [build-publish.yml ci-public.yml check-superseded-publish.mjs]
@@ -61,6 +65,36 @@ NOTIFY_NEEDS = %w[detect merge].freeze
 NOTIFY_IF = "${{ !inputs.hotfix_images && (github.event_name != 'workflow_dispatch' || inputs.build_all) " \
   "&& needs.detect.outputs.superseded != 'true' }}".freeze
 SCRIPT_REF = "export const CHECKED_REF = 'refs/heads/dev'".freeze
+SELECT_GATE = "${{ steps.select.outputs.build == 'true' }}".freeze
+CHECKOUT_STEP = "Check out the superseded-run check".freeze
+CHECKOUT_WITH = {
+  "sparse-checkout" => "scripts/ci/check-superseded-publish.mjs",
+  "sparse-checkout-cone-mode" => false,
+  "persist-credentials" => false
+}.freeze
+RECHECK_STEP = "Check for a newer published run".freeze
+RECHECK_ENV = { "GH_TOKEN" => "${{ github.token }}", "REPO" => "${{ github.repository }}" }.freeze
+RECHECK_BODY = [
+  "set -euo pipefail",
+  'verdict="$(node scripts/ci/check-superseded-publish.mjs --repo "$REPO" --ref "$GITHUB_REF" --sha "$GITHUB_SHA")" || verdict="error"',
+  'case "$verdict" in',
+  'superseded) echo "superseded=true" >> "$GITHUB_OUTPUT" ;;',
+  'publish) echo "superseded=false" >> "$GITHUB_OUTPUT" ;;',
+  '*)',
+  'echo "::warning::The superseded-run check did not answer; publishing as before."',
+  'echo "superseded=false" >> "$GITHUB_OUTPUT"',
+  ';;',
+  'esac'
+].freeze
+# job => [permissions, the if of the checkout and check steps, the step that publishes]
+RECHECK_JOBS = {
+  "merge" => [{ "contents" => "read", "packages" => "write", "actions" => "read" }, SELECT_GATE, "Create the manifest list"],
+  "notify-infra" => [{ "contents" => "read", "actions" => "read" }, nil, "Fire repository_dispatch to the infra repo"]
+}.freeze
+TAG_SUPERSEDED_ENV = "${{ steps.newer.outputs.superseded }}".freeze
+LATEST_IF = 'if [ -z "$HOTFIX_IMAGES" ] && [ "$SUPERSEDED" != "true" ]; then'.freeze
+LATEST_TAG = 'tags+=(-t "$IMG:latest")'.freeze
+DISPATCH_IF = "${{ steps.newer.outputs.superseded != 'true' && env.DISPATCH_REPO != '' && env.DISPATCH_TOKEN != '' }}".freeze
 CI_RUNS = [
   "node scripts/tests/run-node-test-files.mjs scripts/ci/check-superseded-publish.test.mjs",
   "bash scripts/tests/test-build-publish-run-guards.sh"
@@ -164,6 +198,50 @@ group("notify-infra is skipped when detect found the run superseded") do |errors
   errors << "notify-infra if is #{notify["if"].inspect}, want #{NOTIFY_IF.inspect}" unless notify["if"] == NOTIFY_IF
 end
 
+group("merge and notify-infra check again before they publish") do |errors|
+  RECHECK_JOBS.each do |id, (permissions, gate, publish_name)|
+    job = jobs[id] || {}
+    errors << "#{id} permissions are #{job["permissions"].inspect}, want #{permissions.inspect}" unless job["permissions"] == permissions
+    steps = job.fetch("steps", [])
+    index = lambda do |name|
+      found = steps.each_index.select { |i| steps[i]["name"] == name }
+      errors << "want one #{id} step #{name.inspect}, found #{found.length}" unless found.length == 1
+      found.first
+    end
+    checkout_at = index.call(CHECKOUT_STEP)
+    check_at = index.call(RECHECK_STEP)
+    publish_at = index.call(publish_name)
+    next unless checkout_at && check_at && publish_at
+    unless checkout_at < check_at && check_at < publish_at
+      errors << "#{id} must run #{CHECKOUT_STEP.inspect}, then #{RECHECK_STEP.inspect}, then #{publish_name.inspect}"
+    end
+    checkout = steps[checkout_at]
+    errors << "#{id} #{CHECKOUT_STEP.inspect} uses #{checkout["uses"].inspect}" unless checkout["uses"].to_s.start_with?("actions/checkout@")
+    errors << "#{id} #{CHECKOUT_STEP.inspect} with is #{checkout["with"].inspect}, want #{CHECKOUT_WITH.inspect}" unless checkout["with"] == CHECKOUT_WITH
+    check = steps[check_at]
+    errors << "#{id} #{RECHECK_STEP.inspect} id is #{check["id"].inspect}, want \"newer\"" unless check["id"] == "newer"
+    errors << "#{id} #{RECHECK_STEP.inspect} env is #{check["env"].inspect}, want #{RECHECK_ENV.inspect}" unless check["env"] == RECHECK_ENV
+    [checkout, check].each do |step|
+      errors << "#{id} #{step["name"].inspect} if is #{step["if"].inspect}, want #{gate.inspect}" unless step["if"] == gate
+      errors << "#{id} #{step["name"].inspect} has continue-on-error" if step.key?("continue-on-error")
+    end
+    commands = check["run"].to_s.lines.map(&:strip).reject { |l| l.empty? || l.start_with?("#") }
+    errors << "#{id} #{RECHECK_STEP.inspect} runs #{commands.inspect}, want #{RECHECK_BODY.inspect}" unless commands == RECHECK_BODY
+    publish = steps[publish_at]
+    if id == "merge"
+      env = publish["env"] || {}
+      errors << "merge #{publish_name.inspect} SUPERSEDED env is #{env["SUPERSEDED"].inspect}, want #{TAG_SUPERSEDED_ENV.inspect}" unless env["SUPERSEDED"] == TAG_SUPERSEDED_ENV
+      lines = publish["run"].to_s.lines.map(&:strip)
+      at = lines.index(LATEST_IF)
+      unless at && lines[at + 1] == LATEST_TAG && lines.count(LATEST_TAG) == 1
+        errors << "merge #{publish_name.inspect} does not hold #{LATEST_TAG.inspect} only under #{LATEST_IF.inspect}"
+      end
+    elsif publish["if"] != DISPATCH_IF
+      errors << "notify-infra dispatch if is #{publish["if"].inspect}, want #{DISPATCH_IF.inspect}"
+    end
+  end
+end
+
 group("Repo hygiene runs this test and the check's unit tests") do |errors|
   ci_jobs = YAML.load_file(ci_path).fetch("jobs")
   hygiene = ci_jobs["repo-hygiene"] || {}
@@ -202,6 +280,15 @@ printf 'gh %s\n' "$*" >>"$STUB_LOG"
 SH
 chmod +x "$WORK/stubs/node" "$WORK/stubs/gh"
 
+extract_run() { # <build-publish.yml> <job> <step name> <out file>
+  RUBYOPT=--disable=gems ruby -ryaml -e '
+    steps = ((YAML.load_file(ARGV[0])["jobs"] || {})[ARGV[1]] || {})["steps"] || []
+    step = steps.find { |s| s["name"] == ARGV[2] }
+    abort("no #{ARGV[1]} #{ARGV[2]} run body") unless step && step["run"].is_a?(String)
+    File.write(ARGV[3], step["run"])
+  ' "$1" "$2" "$3" "$4" 2>"$WORK/extract.err"
+}
+
 run_resolve() { # <body file> <stub node mode> <event>; leaves out, outputs and stub.log in $WORK
   : >"$WORK/outputs"
   : >"$WORK/stub.log"
@@ -214,12 +301,7 @@ run_resolve() { # <body file> <stub node mode> <event>; leaves out, outputs and 
 
 check_behaviour() { # <build-publish.yml>
   local body="$WORK/resolve.sh" failed=0 rc want_argv
-  if ! RUBYOPT=--disable=gems ruby -ryaml -e '
-      steps = ((YAML.load_file(ARGV[0])["jobs"] || {})["detect"] || {})["steps"] || []
-      step = steps.find { |s| s["name"] == "Resolve build mode" }
-      abort("no Resolve build mode run body") unless step && step["run"].is_a?(String)
-      File.write(ARGV[1], step["run"])
-    ' "$1" "$body" 2>"$WORK/extract.err"; then
+  if ! extract_run "$1" detect "Resolve build mode" "$body"; then
     echo "FAIL - behaviour: $(cat "$WORK/extract.err")"
     return 1
   fi
@@ -267,10 +349,43 @@ check_behaviour() { # <build-publish.yml>
   return "$failed"
 }
 
+# merge and notify-infra: the check step writes superseded=true only on a `superseded` answer.
+check_recheck_behaviour() { # <build-publish.yml>
+  local failed=0 rc job mode want body want_argv
+  want_argv="node scripts/ci/check-superseded-publish.mjs --repo evenfire-ai/evenfire --ref refs/heads/dev --sha $FAKE_SHA"
+  rfail() { echo "FAIL - behaviour: $*"; failed=1; }
+  for job in merge notify-infra; do
+    body="$WORK/recheck-$job.sh"
+    if ! extract_run "$1" "$job" "Check for a newer published run" "$body"; then
+      rfail "$(cat "$WORK/extract.err")"
+      continue
+    fi
+    for mode in superseded publish crash unknown; do
+      case "$mode" in
+        superseded) want=superseded=true ;;
+        *) want=superseded=false ;;
+      esac
+      rc=0; run_resolve "$body" "$mode" push || rc=$?
+      [ "$rc" -eq 0 ] || rfail "$job: a check answering $mode must end the step green, it exited $rc: $(head -3 "$WORK/out")"
+      [ "$(cat "$WORK/outputs")" = "$want" ] ||
+        rfail "$job: a check answering $mode must write $want only, wrote: $(tr '\n' ' ' <"$WORK/outputs")"
+      [ "$(cat "$WORK/stub.log")" = "$want_argv" ] ||
+        rfail "$job: the check must run once as '$want_argv', the calls were '$(tr '\n' ' ' <"$WORK/stub.log")'"
+      case "$mode" in
+        crash | unknown) grep -q '::warning::' "$WORK/out" || rfail "$job: a check answering $mode must print a ::warning::" ;;
+        *) ! grep -q '::warning::' "$WORK/out" || rfail "$job: a check answering $mode printed a warning" ;;
+      esac
+    done
+  done
+  [ "$failed" -eq 0 ] && echo "ok   - behaviour: merge and notify-infra check again and fail open"
+  return "$failed"
+}
+
 run_check() { # <build-publish.yml> <ci-public.yml> <check-superseded-publish.mjs>
   local rc=0
   RUBYOPT=--disable=gems ruby -ryaml "$WORK/check.rb" "$1" "$2" "$3" || rc=1
   check_behaviour "$1" || rc=1
+  check_recheck_behaviour "$1" || rc=1
   return "$rc"
 }
 
@@ -370,7 +485,25 @@ mutation 'notify-infra does not need detect' 'notify-infra needs is "merge"' wor
 # shellcheck disable=SC2016 # literal ${{ }} from the workflow.
 mutation 'notify-infra dispatches for a superseded run' 'notify-infra if is "${{ !inputs.hotfix_images && (github.event_name != '"'"'workflow_dispatch'"'"' || inputs.build_all) }}"' workflow notify-infra " && needs.detect.outputs.superseded != 'true'" ''
 
-# 5. Repo hygiene runs the pin and the unit tests.
+# 5. merge and notify-infra check again before they publish.
+mutation 'merge cannot read runs' 'merge permissions are' workflow merge $'      actions: read\n' ''
+mutation 'notify-infra cannot read runs' 'notify-infra permissions are' workflow notify-infra $'      actions: read\n' ''
+# shellcheck disable=SC2016 # literal ${{ }} from the workflow.
+mutation 'the merge check has no token' 'merge "Check for a newer published run" env is' workflow merge $'          GH_TOKEN: ${{ github.token }}\n' ''
+mutation 'the merge check answers under another id' 'merge "Check for a newer published run" id is "fresh"' workflow merge $'        id: newer\n' $'        id: fresh\n'
+mutation 'the checkout keeps the token' 'merge "Check out the superseded-run check" with is' workflow merge 'persist-credentials: false' 'persist-credentials: true'
+# shellcheck disable=SC2016 # literal ${{ }} from the workflow.
+mutation 'merge ignores the check' 'merge "Create the manifest list" SUPERSEDED env is nil' workflow merge $'          SUPERSEDED: ${{ steps.newer.outputs.superseded }}\n' ''
+# shellcheck disable=SC2016 # literal shell text from the workflow.
+mutation 'merge tags :latest when superseded' 'merge "Create the manifest list" does not hold' workflow merge ' && [ "$SUPERSEDED" != "true" ]' ''
+mutation 'notify-infra dispatches when superseded' 'notify-infra dispatch if is' workflow notify-infra "steps.newer.outputs.superseded != 'true' && " ''
+mutation 'the merge check fails closed' 'merge: a check answering crash must end the step green, it exited 1' workflow merge ' || verdict="error"' ''
+# shellcheck disable=SC2016 # literal shell text from the workflow.
+mutation 'an unknown answer in notify-infra reads as superseded' 'notify-infra: a check answering unknown must write superseded=false only' workflow notify-infra $'              echo "superseded=false" >> "$GITHUB_OUTPUT"\n              ;;' $'              echo "superseded=true" >> "$GITHUB_OUTPUT"\n              ;;'
+# shellcheck disable=SC2016 # literal shell text from the workflow.
+mutation 'notify-infra checks another ref' 'notify-infra: the check must run once as' workflow notify-infra '--ref "$GITHUB_REF"' '--ref refs/heads/main'
+
+# 6. Repo hygiene runs the pin and the unit tests.
 mutation 'this test removed from Repo hygiene' 'repo-hygiene runs "bash scripts/tests/test-build-publish-run-guards.sh" in 0 steps, want 1' ci repo-hygiene $'      - name: Test the build-publish run guards\n        run: bash scripts/tests/test-build-publish-run-guards.sh\n' ''
 mutation 'the unit tests may fail' 'has the keys ["continue-on-error", "name", "run"]' ci repo-hygiene $'      - name: Test the build-publish superseded-run check\n' $'      - name: Test the build-publish superseded-run check\n        continue-on-error: true\n'
 mutation 'the unit tests skipped' 'has the keys ["if", "name", "run"]' ci repo-hygiene $'      - name: Test the build-publish superseded-run check\n' $'      - name: Test the build-publish superseded-run check\n        if: false\n'

@@ -64,6 +64,7 @@ TAG_ENV = {
     "IMG_REF": "${{ env.REGISTRY }}/${{ env.NAMESPACE }}/${{ matrix.image }}",
     "SHORT_SHA": "${{ steps.shortsha.outputs.sha }}",
     "HOTFIX_IMAGES": HOTFIX_EXPR,
+    "SUPERSEDED": "${{ steps.newer.outputs.superseded }}",
 }
 NOTIFY_IF = (
     "${{ !inputs.hotfix_images && "
@@ -444,7 +445,7 @@ def case_tag_env_exact() -> None:
     check("${{" not in str(step.get("run")), "tag step run body contains an inline ${{ }} expression")
 
 
-def run_tag_step(hotfix: str) -> tuple[list, str]:
+def run_tag_step(hotfix: str, superseded: str = "false") -> tuple[list, str]:
     """Run the manifest-list body against a docker stub; return (argv, image ref)."""
     step = require_step("merge", TAG_STEP)
     image = f"hotfix-mode-test-{uuid.uuid4().hex[:12]}"
@@ -465,7 +466,12 @@ def run_tag_step(hotfix: str) -> tuple[list, str]:
             docker.chmod(0o755)
             rc, out, _ = run_step(
                 step,
-                {"IMG_REF": img_ref, "SHORT_SHA": "abc1234", "HOTFIX_IMAGES": hotfix},
+                {
+                    "IMG_REF": img_ref,
+                    "SHORT_SHA": "abc1234",
+                    "HOTFIX_IMAGES": hotfix,
+                    "SUPERSEDED": superseded,
+                },
                 path_prefix=stub_dir,
             )
     finally:
@@ -504,9 +510,23 @@ def case_latest_skipped_in_hotfix() -> None:
 
 
 def case_latest_present_normally() -> None:
-    argv, img_ref = run_tag_step("")
+    # "" is a check step that wrote no answer: the run publishes as before.
+    for superseded in ("false", ""):
+        argv, img_ref = run_tag_step("", superseded)
+        check_common_tag_args(argv, img_ref)
+        check(
+            f"{img_ref}:latest" in flag_values(argv, "-t"),
+            f"normal run (SUPERSEDED={superseded!r}) must push :latest: {argv}",
+        )
+
+
+def case_latest_skipped_when_superseded() -> None:
+    # A partial re-run of a superseded dev run: a newer push run already moved
+    # :latest, and the re-run must not move it back.
+    argv, img_ref = run_tag_step("", "true")
     check_common_tag_args(argv, img_ref)
-    check(f"{img_ref}:latest" in flag_values(argv, "-t"), f"normal run must push :latest: {argv}")
+    check(not any(arg.endswith(":latest") for arg in argv), f"superseded run must not push :latest: {argv}")
+    check(flag_values(argv, "-t") == [f"{img_ref}:sha-abc1234"], f"superseded run must push sha-<7> only: {argv}")
 
 
 # ─── notify-infra ───────────────────────────────────────────────────────────
@@ -569,6 +589,7 @@ CASES = [
     ("tag_env_exact", case_tag_env_exact),
     ("latest_skipped_in_hotfix", case_latest_skipped_in_hotfix),
     ("latest_present_normally", case_latest_present_normally),
+    ("latest_skipped_when_superseded", case_latest_skipped_when_superseded),
     ("notify_if_exact", case_notify_if_exact),
     ("ci_public_runs_test", case_ci_public_runs_test),
 ]

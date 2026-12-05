@@ -8,6 +8,11 @@
 // It happens when an older or replaced run is re-run, or when two waiting runs
 // start out of order.
 //
+// build-publish.yml runs this in detect, merge and notify-infra. "Re-run failed
+// jobs" and a single-job re-run do not run detect again (they reuse its first
+// outputs), but merge and notify-infra run in every re-run. Those jobs have no
+// git history, so the check reads ancestry from the compare API, not git.
+//
 // Only refs/heads/dev is checked. main never builds on push, and its hotfix and
 // build_all runs must not stop because main's tip is an ancestor of dev's
 // newest green run after a main-to-dev back-merge.
@@ -16,8 +21,9 @@
 //
 // Prints one word on stdout, `superseded` or `publish`, and its reason on
 // stderr as a GitHub workflow command. It fails open: if it cannot decide (an
-// API or git error), it prints a ::warning:: and `publish`, which is what the
-// run did before this check existed. It exits 0 in every case.
+// API error or an unexpected answer), it prints a ::warning:: and `publish`,
+// which is what the run did before this check existed. It exits 0 in every
+// case.
 import { spawnSync } from 'node:child_process'
 import { realpathSync } from 'node:fs'
 import process from 'node:process'
@@ -30,6 +36,8 @@ export const WORKFLOW_FILE = 'build-publish.yml'
 // re-run keeps its place). 20 is far more than a re-run can fall behind.
 export const RUNS_TO_CHECK = 20
 const SHA_RE = /^[0-9a-f]{40}$/
+// The `status` of GET repos/{repo}/compare/{base}...{head}.
+const COMPARE_STATUSES = new Set(['ahead', 'behind', 'identical', 'diverged'])
 
 function firstLine(text) {
   return (
@@ -71,22 +79,40 @@ export function listSuccessfulPushRuns({ repo, branch, run = spawnSync }) {
   return body.workflow_runs
 }
 
-// `git merge-base --is-ancestor` exits 0 for an ancestor and 1 for not one.
-// Anything else (an unknown commit, no repository) is an error, never a "no".
-export function isAncestor(ancestor, descendant, { run = spawnSync } = {}) {
-  const result = run('git', ['merge-base', '--is-ancestor', ancestor, descendant], {
-    encoding: 'utf8',
-  })
-  if (result.error) throw result.error
-  if (result.status === 0) return true
-  if (result.status === 1) return false
-  throw new Error(
-    `git merge-base --is-ancestor ${ancestor} ${descendant} exited ${result.status}: ${firstLine(result.stderr)}`
+// How `head` relates to `base`, from the compare API: `ahead` (base is an
+// ancestor of head), `behind` (head is an ancestor of base), `identical` or
+// `diverged`. A failed call or any other answer (an unknown commit is a 404)
+// is an error, never a "not newer". per_page=1 keeps the commit list short;
+// only the status is read.
+export function compareCommits({ repo, base, head, run = spawnSync }) {
+  const result = run(
+    'gh',
+    [
+      'api',
+      '-X',
+      'GET',
+      `repos/${repo}/compare/${base}...${head}`,
+      '-f',
+      'per_page=1',
+      '--jq',
+      '.status',
+    ],
+    { encoding: 'utf8' }
   )
+  if (result.error) throw result.error
+  if (result.status !== 0) {
+    throw new Error(`gh api compare exited ${result.status}: ${firstLine(result.stderr)}`)
+  }
+  const status = String(result.stdout ?? '').trim()
+  if (!COMPARE_STATUSES.has(status)) {
+    throw new Error(`the compare API answered ${JSON.stringify(status)} for ${base}...${head}`)
+  }
+  return status
 }
 
 // Returns { verdict: 'superseded' | 'publish', level: 'notice' | 'warning' | 'info', message, by? }.
-export function decide({ ref, sha, listRuns, isAncestor: ancestorOf }) {
+// `compare(base, head)` answers with a compare API status.
+export function decide({ ref, sha, listRuns, compare }) {
   if (ref !== CHECKED_REF) {
     return {
       verdict: 'publish',
@@ -116,18 +142,25 @@ export function decide({ ref, sha, listRuns, isAncestor: ancestorOf }) {
       if (!SHA_RE.test(String(candidate.head_sha))) {
         throw new Error(`run ${candidate.id} has no full head SHA`)
       }
-      if (ancestorOf(sha, candidate.head_sha)) {
+      const status = compare(sha, candidate.head_sha)
+      if (status === 'ahead') {
         return {
           verdict: 'superseded',
           level: 'notice',
           by: candidate,
           message:
             `Push run ${candidate.id} already published ${candidate.head_sha.slice(0, 7)}, ` +
-            `which contains ${sha.slice(0, 7)}. This run builds and publishes nothing: ` +
-            'no :latest, no dev pins, no infra dispatch. To publish again, push to dev ' +
+            `which contains ${sha.slice(0, 7)}. This run does not move :latest or the dev ` +
+            'pins and does not dispatch the infra deploy. To publish again, push to dev ' +
             'or run Build & Publish on dev with build_all.',
         }
       }
+      // This commit already contains this green run's commit, and every older
+      // green run is older still on dev's one-line history, so none of them
+      // can contain this commit. Stopping here keeps a normal run to one
+      // compare call per check; merge runs the check once per built image.
+      if (status === 'behind') break
+      // `diverged` (or `identical`): not newer, so look at the next run.
     }
     return {
       verdict: 'publish',
@@ -179,7 +212,7 @@ const ANNOTATION = {
 export function run({
   argv,
   listRuns = (repo, branch) => listSuccessfulPushRuns({ repo, branch }),
-  isAncestor: ancestorOf = isAncestor,
+  compare = (repo, base, head) => compareCommits({ repo, base, head }),
   stdout = process.stdout,
   stderr = process.stderr,
 }) {
@@ -190,7 +223,7 @@ export function run({
       ref,
       sha,
       listRuns: branch => listRuns(repo, branch),
-      isAncestor: ancestorOf,
+      compare: (base, head) => compare(repo, base, head),
     })
   } catch (error) {
     decision = {
