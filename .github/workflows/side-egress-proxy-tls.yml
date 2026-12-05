@@ -72,7 +72,6 @@ jobs:
     if: ${{ always() && github.event_name == 'push' && (github.ref == 'refs/heads/dev' || github.ref == 'refs/heads/main') && (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')) }}
     permissions:
       actions: read
-      contents: read
     uses: ./.github/workflows/notify-push-failure.yml
     secrets:
       TELEGRAM_DEPLOY_BOT_TOKEN: ${{ secrets.TELEGRAM_DEPLOY_BOT_TOKEN }}

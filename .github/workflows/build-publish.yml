@@ -79,8 +79,8 @@ concurrency:
 # get read-only, so a compromised action in those jobs cannot push images to
 # ghcr. detect, merge and notify-infra also get actions: read (repo-wide Actions
 # read access). They use it only to list this workflow's runs: the superseded-run
-# check, and detect's base lookup. notify-failure gets contents: read and
-# actions: read, to list the jobs of its own run.
+# check, and detect's base lookup. notify-failure gets only actions: read, to
+# list the jobs of its own run; it checks out nothing.
 permissions:
   contents: read
 
@@ -1050,7 +1050,6 @@ jobs:
     if: ${{ always() && github.event_name == 'push' && (github.ref == 'refs/heads/dev' || github.ref == 'refs/heads/main') && (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')) }}
     permissions:
       actions: read
-      contents: read
     uses: ./.github/workflows/notify-push-failure.yml
     secrets:
       TELEGRAM_DEPLOY_BOT_TOKEN: ${{ secrets.TELEGRAM_DEPLOY_BOT_TOKEN }}

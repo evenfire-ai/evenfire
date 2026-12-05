@@ -138,7 +138,7 @@ NOTIFY_FAILURE_JOB = {
   "name" => "Notify push failure",
   "if" => "${{ always() && github.event_name == 'push' && (github.ref == 'refs/heads/dev' || github.ref == 'refs/heads/main') " \
     "&& (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')) }}",
-  "permissions" => { "actions" => "read", "contents" => "read" },
+  "permissions" => { "actions" => "read" },
   "uses" => "./.github/workflows/notify-push-failure.yml",
   "secrets" => {
     "TELEGRAM_DEPLOY_BOT_TOKEN" => "${{ secrets.TELEGRAM_DEPLOY_BOT_TOKEN }}",
@@ -713,7 +713,8 @@ mutation 'notify-failure misses a timed-out job' 'notify-failure if is "${{ fail
 mutation 'notify-failure misses cancelled jobs' 'notify-failure if is' workflow notify-failure " || contains(needs.*.result, 'cancelled')" ''
 mutation 'notify-failure inherits every secret' 'notify-failure secrets is "inherit"' workflow notify-failure $'    secrets:\n      TELEGRAM_DEPLOY_BOT_TOKEN: ${{ secrets.TELEGRAM_DEPLOY_BOT_TOKEN }}\n      TELEGRAM_DEPLOY_CHAT_ID: ${{ secrets.TELEGRAM_DEPLOY_CHAT_ID }}\n' $'    secrets: inherit\n'
 # Ruby 3.4 prints a Hash with spaces around =>, so the message is matched up to its brace.
-mutation 'notify-failure gets a write token' 'notify-failure permissions is {' workflow notify-failure $'      contents: read\n' $'      contents: write\n'
+mutation 'notify-failure gets a write token' 'notify-failure permissions is {' workflow notify-failure $'      actions: read\n' $'      actions: write\n'
+mutation 'notify-failure gets contents: read again' 'notify-failure permissions is {' workflow notify-failure $'      actions: read\n' $'      actions: read\n      contents: read\n'
 mutation 'notify-failure calls another workflow' 'notify-failure uses is "./.github/workflows/notify-pr-merged.yml"' workflow notify-failure 'uses: ./.github/workflows/notify-push-failure.yml' 'uses: ./.github/workflows/notify-pr-merged.yml'
 mutation 'notify-failure as a job of its own steps' 'notify-failure has the keys ["if", "name", "needs", "permissions", "runs-on", "secrets", "steps"]' workflow notify-failure '    uses: ./.github/workflows/notify-push-failure.yml' $'    runs-on: ubuntu-latest\n    steps:\n      - run: "true"'
 

@@ -6,7 +6,8 @@
 #   1. the workflow can start any other way than workflow_call, its call declares anything but
 #      the two Telegram secrets (both optional), or it reads a secret it does not declare, by
 #      index, or all of them at once;
-#   2. its token gets more than actions: read and contents: read;
+#   2. its token gets anything but actions: read: the step lists the run's jobs and checks out
+#      nothing;
 #   3. it has another job or step, its job loses the 5-minute timeout or its if: always(), or
 #      gains a key, its step runs an action (such as a checkout), its env changes, or its script
 #      holds ${{ }} text, where a commit message or job name would run as shell;
@@ -45,7 +46,7 @@ require "yaml"
 
 SECRETS = %w[TELEGRAM_DEPLOY_BOT_TOKEN TELEGRAM_DEPLOY_CHAT_ID].freeze
 TRIGGERS = { "workflow_call" => { "secrets" => SECRETS.map { |s| [s, { "required" => false }] }.to_h } }.freeze
-PERMISSIONS = { "actions" => "read", "contents" => "read" }.freeze
+PERMISSIONS = { "actions" => "read" }.freeze
 JOB_ID = "notify".freeze
 JOB_KEYS = %w[if name runs-on steps timeout-minutes].freeze
 TIMEOUT = 5
@@ -384,8 +385,9 @@ mutation() { # <name> <expected violation substring> <workflow|ci> <old> <new>
   mutation 'a secret read by index' 'reads secrets as a whole or by index' workflow '${{ secrets.TELEGRAM_DEPLOY_CHAT_ID }}' "\${{ secrets['TELEGRAM_DEPLOY_CHAT_ID'] }}"
 
   # 2. A read-only token.
-  mutation 'contents: write' 'the permissions are' workflow $'permissions:\n  actions: read\n  contents: read\n' $'permissions:\n  actions: read\n  contents: write\n'
-  mutation 'no permissions block' 'the permissions are nil' workflow $'permissions:\n  actions: read\n  contents: read\n' ''
+  mutation 'contents: write' 'the permissions are' workflow $'permissions:\n  actions: read\n' $'permissions:\n  actions: read\n  contents: write\n'
+  mutation 'contents: read granted again' 'the permissions are' workflow $'permissions:\n  actions: read\n' $'permissions:\n  actions: read\n  contents: read\n'
+  mutation 'no permissions block' 'the permissions are nil' workflow $'permissions:\n  actions: read\n' ''
 
   # 3. One job with a timeout, one step, values through env.
   mutation 'a job-level permissions block' 'job notify has the keys ["if", "name", "permissions", "runs-on", "steps", "timeout-minutes"]' workflow $'    timeout-minutes: 5\n' $'    timeout-minutes: 5\n    permissions:\n      actions: write\n'

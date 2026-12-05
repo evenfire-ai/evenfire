@@ -139,7 +139,7 @@ def notify_job(side_job_id)
     "name" => "Notify push failure",
     "needs" => [side_job_id],
     "if" => NOTIFY_IF,
-    "permissions" => { "actions" => "read", "contents" => "read" },
+    "permissions" => { "actions" => "read" },
     "uses" => "./#{NOTIFY_WORKFLOW}",
     "secrets" => {
       "TELEGRAM_DEPLOY_BOT_TOKEN" => "${{ secrets.TELEGRAM_DEPLOY_BOT_TOKEN }}",
@@ -1570,6 +1570,11 @@ expect_rejected 'job notify-failure secrets is "inherit"'
 
 begin_case 'the notify job gets a write token'
 apply wf-set "$NODE_WF" jobs.notify-failure.permissions '{actions: read, contents: write}'
+# Ruby 3.4 prints a Hash with spaces around =>, so the message is matched up to its brace.
+expect_rejected 'job notify-failure permissions is {'
+
+begin_case 'the notify job gets contents: read again'
+apply wf-set "$EGRESS_WF" jobs.notify-failure.permissions '{actions: read, contents: read}'
 # Ruby 3.4 prints a Hash with spaces around =>, so the message is matched up to its brace.
 expect_rejected 'job notify-failure permissions is {'
 

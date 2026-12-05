@@ -26,11 +26,11 @@ on:
       TELEGRAM_DEPLOY_CHAT_ID:
         required: false
 
-# Read-only. actions: read lists the jobs of the calling run. The calling job
-# grants the same two: a called workflow cannot hold more than its caller.
+# Read-only, and only what the step uses: actions: read lists the jobs of the
+# calling run. There is no checkout, so no contents. The calling job grants the
+# same: a called workflow cannot hold more than its caller.
 permissions:
   actions: read
-  contents: read
 
 jobs:
   notify:
