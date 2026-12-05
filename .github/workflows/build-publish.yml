@@ -54,10 +54,10 @@ on:
 # run per group, in no guaranteed order), whether it comes from a push or a
 # manual run. A replaced push's images ship with the next push's run, which
 # diffs against the last push whose run succeeded. A replaced manual run must be
-# started again. Do not re-run a replaced or older run: a newer push run that
-# succeeded already published its commit, so it stops as superseded (see Resolve
-# build mode), and while it waits it can replace a newer waiting run. Push
-# again or run build_all on dev instead.
+# started again. Do not re-run a replaced or older run: once a newer push run
+# has succeeded, that run already published its commit and the re-run stops as
+# superseded (see Resolve build mode), and while it waits it can replace a newer
+# waiting run. Push again or run build_all on dev instead.
 #
 # Because runs wait for each other here, every job sets timeout-minutes: one
 # hung job would otherwise hold every later dev build for GitHub's 6-hour

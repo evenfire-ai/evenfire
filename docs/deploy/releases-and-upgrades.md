@@ -168,6 +168,26 @@ prepare-release.mjs ──► release-prep commit ──► tag vX.Y.Z
    `sha-<7 chars>` and `latest`. The manifest list records the commit it was
    built from in the `org.opencontainers.image.revision` annotation. Pushes to
    `main` do not build images.
+
+   Because runs on a branch wait for each other, every job has a time limit:
+   10 minutes to detect changed images, 45 for each per-architecture build, 15
+   for each manifest merge and 10 for the infra dispatch. A job that reaches
+   its limit is cancelled and the run does not succeed, so the next push's run
+   builds its images again.
+   - **Superseded runs.** A run on `dev` is superseded when a push run that
+     succeeded has already published a newer commit that contains this run's
+     commit. It ends green without building or publishing anything: no
+     `:latest`, no dev pins, no infra dispatch. Its "Resolve build mode" step
+     names the newer run. So do not re-run a replaced or older run: once a
+     newer run has succeeded it publishes nothing, and while it waits it can
+     replace the waiting run for `dev`'s tip. Push again, or run the workflow
+     on `dev` with `build_all`.
+     If the check itself fails, for example on a GitHub API error, the run
+     prints a warning and publishes as before.
+   - **A stuck run.** A normal run takes under 20 minutes. If a Build & Publish
+     run has waited more than about 30 minutes behind another, the running one
+     is stuck: cancel it, and the waiting run starts.
+
 2. **Cut the release.** A maintainer runs:
 
    ```bash
