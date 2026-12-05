@@ -4,6 +4,8 @@ on:
   push:
     branches: [main, master]
   pull_request:
+  # dev's merge queue: the required checks must report on each queued merge result.
+  merge_group:
 
 # A newer push to the same pull request cancels the older run: a superseded run
 # only wastes runners. Pushes to main/master never share a group (the group is
@@ -69,23 +71,38 @@ jobs:
       - name: Test the side workflows
         run: bash scripts/tests/test-ci-side-workflows.sh
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
-        if: github.event_name == 'pull_request' && github.base_ref == 'dev'
+        if: (github.event_name == 'pull_request' && github.base_ref == 'dev') || (github.event_name == 'merge_group' && github.event.merge_group.base_ref == 'refs/heads/dev')
         with:
           node-version-file: .nvmrc
-      # In this job because dev's ruleset requires it, and it runs on every pull request with no
-      # path filter. dev also requires branches to be up to date, so HEAD, the pull request's
-      # merge result, contains dev's tip. HEAD^1 is that tip. With --all-services a service counter
-      # may change only in a release preparation (a change that raises desktop-app's version), and
-      # never goes down.
-      - name: Validate service versions against the merge base (pull requests into dev)
-        if: github.event_name == 'pull_request' && github.base_ref == 'dev'
+      # In this job because dev's ruleset requires it, and it runs on every pull request and
+      # merge group with no path filter. HEAD is a merge result. On a pull request, it merges
+      # the branch into dev's tip at the time of the run. In dev's merge queue, it merges the
+      # branch onto dev's tip or onto the entry queued ahead of it, and it is the commit dev
+      # moves to. HEAD^1 is that base. With --all-services a service counter may change only
+      # in a release preparation (a change that raises desktop-app's version), and never goes
+      # down. In the queue this holds only while dev's ruleset merges with merge commits (or
+      # squash) and requires every entry to pass: a rebase can make HEAD^1 one of the pull
+      # request's own commits, and a queue that requires only its last entry to pass can merge
+      # an entry whose check failed.
+      - name: Validate service versions against the merge base (into dev)
+        if: (github.event_name == 'pull_request' && github.base_ref == 'dev') || (github.event_name == 'merge_group' && github.event.merge_group.base_ref == 'refs/heads/dev')
         run: node scripts/release/validate-release-version-bumps.mjs --previous HEAD^1 --all-services
       # Also here because the ruleset requires this job: this test pins the step above and the
       # service list against the counter roots in scripts/release/service-counter-roots.mjs, so a red pin
       # blocks the merge.
-      - name: Test the service counter check (pull requests into dev)
-        if: github.event_name == 'pull_request' && github.base_ref == 'dev'
+      - name: Test the service counter check (into dev)
+        if: (github.event_name == 'pull_request' && github.base_ref == 'dev') || (github.event_name == 'merge_group' && github.event.merge_group.base_ref == 'refs/heads/dev')
         run: bash scripts/tests/test-validate-release-version-bumps.sh
+      # Also here because the ruleset requires this job: build-publish.yml's detect, merge and
+      # notify-infra jobs use this script to keep a run whose commit a newer push run on dev
+      # already published from moving :latest and the dev pins back. A red test blocks the merge.
+      - name: Test the build-publish superseded-run check
+        run: node scripts/tests/run-node-test-files.mjs scripts/ci/check-superseded-publish.test.mjs
+      # Also here because the ruleset requires this job: this test pins build-publish.yml's job
+      # timeouts, its one-run-per-branch concurrency and the superseded-run check, and that this
+      # job runs both tests, so a red pin blocks the merge.
+      - name: Test the build-publish run guards
+        run: bash scripts/tests/test-build-publish-run-guards.sh
 
   # ─── sharded test suites ──────────────────────────────────────────────────
   # desktop-app, mcp-host and control-api are the slowest suites, so each one
@@ -1303,9 +1320,12 @@ jobs:
   # ─── Registry contract — boot evenfire-registry and drive the real client ──
   # Catches wire-format drift in clerumRegistryClient.ts before merge. Requires
   # CROSS_REPO_READ_TOKEN (a fine-grained PAT with Contents:read on the sibling
-  # registry repo). When the secret is absent — every fork PR, and any repo
-  # where ops has not provisioned it — the job short-circuits with a warning
-  # instead of failing, exactly like the monorepo gate.
+  # registry repo). When the secret is absent — a pull_request run from a fork,
+  # and any repo where ops has not provisioned it — the job short-circuits with
+  # a warning instead of failing, exactly like the monorepo gate. A merge group
+  # run is not a fork run, so it can hold the secret with a fork's code merged
+  # in. The steps below run that code (npm ci, npm test), so the registry
+  # checkout does not leave the token in its .git/config.
   registry-contract:
     name: Registry contract (consumer → registry)
     runs-on: ubuntu-latest
@@ -1344,6 +1364,7 @@ jobs:
           repository: keyper-labs/evenfire-registry
           path: evenfire-registry
           token: ${{ secrets.CROSS_REPO_READ_TOKEN }}
+          persist-credentials: false
 
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         if: steps.token_check.outputs.skip != 'true'
@@ -1599,7 +1620,7 @@ jobs:
         run: node scripts/release/update-desktop-release-manifest.mjs --validate-only
 
       - name: Validate service counters
-        run: node scripts/release/validate-release-version-bumps.mjs --previous "${{ github.event.pull_request.base.sha || github.event.before }}"
+        run: node scripts/release/validate-release-version-bumps.mjs --previous "${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}"
 
       - name: Test the image manifest
         run: bash scripts/tests/test-images-manifest.sh
