@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import fc from 'fast-check'
+import { channelRunErrorText } from '../channels/slackText'
 import { buildTelegramOperationalMessage } from '../channels/telegramOperationalMessage'
 import type { SlackMessageHandoff, TeamsMessageHandoff } from '../handoffServer'
 import { ChannelReader, type ChannelReaderOptions } from '../main'
@@ -1466,9 +1467,13 @@ class TerminalCommand implements Cmd {
       })
     )
     await settle(real)
-    const text = { completed: 'All done.', failed: 'Error: boom', cancelled: 'Request cancelled.' }[
-      this.status
-    ]
+    // A failed run on Slack shows the run error text (main.ts onTerminal,
+    // channelRunErrorText); the other channels show `Error: <message>`.
+    const text = {
+      completed: 'All done.',
+      failed: task.kind === 'slack' ? channelRunErrorText('boom') : 'Error: boom',
+      cancelled: 'Request cancelled.',
+    }[this.status]
     for (const [i, copy] of task.copies.entries()) {
       const edits = await statusEdits(real, task.kind, copy.statusId ?? '')
       // Liveness witness: the terminal reached each copy's status message.

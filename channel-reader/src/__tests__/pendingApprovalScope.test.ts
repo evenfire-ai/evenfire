@@ -3,6 +3,7 @@ import { buildTelegramOperationalMessage } from '../channels/telegramOperational
 import type { SlackMessageHandoff, TeamsMessageHandoff } from '../handoffServer'
 import { ChannelReader, type ChannelReaderOptions } from '../main'
 import type { MessageResponse } from '../rpcClient'
+import { caughtErrorSummary } from '../safeLog'
 import type { ChannelAdapter, Message, ProviderTargetIdentity } from '../types'
 
 vi.hoisted(() => {
@@ -677,13 +678,15 @@ describe('pending tool approvals are scoped to the receiving bot', () => {
         true,
         false,
       ])
+      // The fallback logs through logCaughtError (safeLog.ts): one JSON line
+      // with the error's summary, not the raw error.
       expect(
-        consoleError.mock.calls.filter(
-          call => call[0] === '[Main] Progress flow failed, falling back:'
-        )
+        consoleError.mock.calls
+          .filter(call => String(call[0]).includes('"msg":"progress_flow_failed"'))
+          .map(call => JSON.parse(String(call[0])))
       ).toEqual([
-        ['[Main] Progress flow failed, falling back:', statusPostErrors[0]],
-        ['[Main] Progress flow failed, falling back:', statusPostErrors[1]],
+        { level: 'error', msg: 'progress_flow_failed', ...caughtErrorSummary(statusPostErrors[0]) },
+        { level: 'error', msg: 'progress_flow_failed', ...caughtErrorSummary(statusPostErrors[1]) },
       ])
       // No progress stream opened, so no entry came from deliverApprovalPrompt.
       expect(fetchStub).not.toHaveBeenCalled()

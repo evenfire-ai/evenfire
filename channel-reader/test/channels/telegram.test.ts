@@ -1502,3 +1502,105 @@ describe('TelegramAdapter — channelType', () => {
     expect(adapter.channelType).toBe('telegram')
   })
 })
+
+// ── editMessage / sendMessage failure contract (X18, S53) ──
+
+describe('TelegramAdapter — edit and send failure contract', () => {
+  async function connectedWithEdit(editMessageText: ReturnType<typeof vi.fn>) {
+    const adapter = new TelegramAdapter()
+    await adapter.connect({ telegramBotToken: TEST_TOKEN })
+    const bot = grammy.instances[0]!
+    ;(bot.api as typeof bot.api & { editMessageText: typeof editMessageText }).editMessageText =
+      editMessageText
+    return adapter
+  }
+
+  function loggedLines(spy: { mock: { calls: unknown[][] } }): Array<Record<string, unknown>> {
+    return spy.mock.calls
+      .map(call => {
+        try {
+          return JSON.parse(String(call[0])) as Record<string, unknown>
+        } catch {
+          return null
+        }
+      })
+      .filter((line): line is Record<string, unknown> => line !== null)
+  }
+
+  it.each([
+    [
+      'a 429 error',
+      Object.assign(new Error('Too Many Requests: retry after 5'), { error_code: 429 }),
+    ],
+    ['a network error', new Error('Network request for editMessageText failed')],
+  ])('editMessage rethrows a provider error (%s)', async (_label, providerError) => {
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+    try {
+      const editMessageText = vi.fn().mockRejectedValue(providerError)
+      const adapter = await connectedWithEdit(editMessageText)
+
+      await expect(
+        adapter.editMessage('111222', '77', 'Approval needed', { runId: 'task-1' })
+      ).rejects.toBe(providerError)
+
+      expect(editMessageText).toHaveBeenCalledTimes(1)
+      const failures = loggedLines(errorSpy).filter(line => line.msg === 'telegram_edit_failed')
+      expect(failures).toHaveLength(1)
+      expect(failures[0]).toMatchObject({ messageId: '77', message: providerError.message })
+    } finally {
+      errorSpy.mockRestore()
+    }
+  })
+
+  it('message is not modified stays silent', async () => {
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+    try {
+      const editMessageText = vi
+        .fn()
+        .mockRejectedValue(
+          new Error("Call to 'editMessageText' failed! (400: Bad Request: message is not modified)")
+        )
+      const adapter = await connectedWithEdit(editMessageText)
+
+      await expect(
+        adapter.editMessage('111222', '77', 'Same text', { runId: 'task-1' })
+      ).resolves.toBeUndefined()
+
+      expect(editMessageText).toHaveBeenCalledTimes(1)
+      expect(errorSpy).not.toHaveBeenCalled()
+    } finally {
+      errorSpy.mockRestore()
+    }
+  })
+
+  it('a null bot throws telegram_not_connected when runId is set', async () => {
+    const adapter = new TelegramAdapter()
+    await adapter.connect({ telegramBotToken: TEST_TOKEN })
+    expect(grammy.instances).toHaveLength(1)
+    await adapter.disconnect()
+    expect(grammy.instances[0]!.stop).toHaveBeenCalledTimes(1)
+
+    await expect(
+      adapter.editMessage('111222', '77', 'Approval needed', { runId: 'task-1' })
+    ).rejects.toThrow('telegram_not_connected')
+    await expect(
+      adapter.sendMessage('111222', 'Sorry', undefined, undefined, { runId: 'task-1' })
+    ).rejects.toThrow('telegram_not_connected')
+    expect(grammy.instances[0]!.api.sendMessage).not.toHaveBeenCalled()
+  })
+
+  it('a null bot without runId keeps its behaviour', async () => {
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    try {
+      const adapter = new TelegramAdapter()
+
+      await expect(adapter.sendMessage('111222', 'Should not send')).resolves.toBeUndefined()
+      await expect(adapter.editMessage('111222', '77', 'Text')).resolves.toBeUndefined()
+
+      expect(warnSpy).toHaveBeenCalledWith('[Telegram] Bot not connected, cannot send message')
+      expect(grammy.instances).toHaveLength(0)
+    } finally {
+      warnSpy.mockRestore()
+    }
+  })
+})
