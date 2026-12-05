@@ -651,16 +651,46 @@ function toolApprovalMessageOptions(
 }
 
 /**
- * The mcp-host session a message belongs to: the four fields rpcClient sends
- * with it, from which `MessageHandler` (mcp-host/src/messageHandler.ts) builds
- * its session key with `serializeSessionKey` (mcp-host/src/session/types.ts).
- * That key always has four parts, `<sender>:<channelType>:<channelId>:<threadId>`,
- * with `default` for an empty channel id or thread id. Only the grouping
- * matters here, not the string; tests/contracts/mcp-host-session-key-vectors.json
- * pins the cases both sides must group alike.
+ * The CommunicationChannel part of a message's mcp-host session: `ns/name` of
+ * its `providerIdentity.providerTarget` on Slack, Teams and Telegram when the
+ * target's hostRef, namespace and name are all non-blank; '' otherwise.
+ */
+function mcpHostSessionChannelRefOf(msg: Message): string {
+  if (
+    msg.channelType !== 'slack' &&
+    msg.channelType !== 'teams' &&
+    msg.channelType !== 'telegram'
+  ) {
+    return ''
+  }
+  const target = msg.providerIdentity?.providerTarget
+  const hostRef = target?.hostRef?.trim()
+  const namespace = target?.communicationChannelNamespace?.trim()
+  const name = target?.communicationChannelName?.trim()
+  if (!hostRef || !namespace || !name) return ''
+  return `${namespace}/${name}`
+}
+
+/**
+ * The mcp-host session a message belongs to, grouped by five fields: sender,
+ * channel type, channel id, thread id, and the CommunicationChannel ref of
+ * its `providerTarget`. This matches the mcp-host session key of the X25
+ * contract: the four fields rpcClient sends, with `|cc=<namespace>/<name>`
+ * added to the session channel id on Slack, Teams and Telegram when the
+ * message's `providerTarget` has a non-blank hostRef, namespace and name. Two
+ * bots (two CommunicationChannels) in one conversation are then two sessions
+ * for one sender. Only the grouping matters here, not the string;
+ * tests/contracts/mcp-host-session-key-vectors.json pins pairs both sides must
+ * group alike.
  */
 function mcpHostSessionOf(msg: Message): string {
-  return JSON.stringify([msg.sender, msg.channelType, msg.channelId, msg.threadId ?? ''])
+  return JSON.stringify([
+    msg.sender,
+    msg.channelType,
+    msg.channelId,
+    msg.threadId ?? '',
+    mcpHostSessionChannelRefOf(msg),
+  ])
 }
 
 /** The prompt for a synchronous waiting approval; `msg` is the message it answers. */

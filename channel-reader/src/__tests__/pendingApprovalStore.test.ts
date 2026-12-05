@@ -730,13 +730,8 @@ const SESSION_CASES: SessionCase[] = [
     { first: BOT_A, second: BOT_A },
     '/approve@bot_a'
   ),
-  telegramSessionCase(
-    'two bots in one Telegram group, no thread',
-    BASIC_GROUP,
-    {},
-    { first: BOT_A, second: BOT_B },
-    '/approve@bot_b'
-  ),
+  // Two bots in one Telegram group are two CommunicationChannels and so two
+  // mcp-host sessions (X25); T50 below pins that B's prompt keeps A's entry.
   {
     name: 'Slack thread',
     trigger: (h, n) =>
@@ -1923,6 +1918,100 @@ describe('a new prompt retires the entries of its mcp-host session, as the share
               ['approve', 'approval-2'],
             ]
       )
+    }
+  )
+})
+
+// ── T50: one mcp-host session per CommunicationChannel (X25, R143) ──────────
+
+/** A Telegram trigger through `bot` whose providerTarget name is replaced by `name`. */
+async function triggerTelegramWithTargetName(
+  h: Harness,
+  bot: TelegramBot,
+  message: TelegramUpdateMessage,
+  name: string,
+  taskId: string,
+  requestId: string
+): Promise<Prompt> {
+  const built = buildThrough(bot, message)
+  const identity = built?.providerIdentity
+  if (!built || !identity?.providerTarget) throw new Error('the producer set no target')
+  const msg: Message = {
+    ...built,
+    providerIdentity: {
+      ...identity,
+      providerTarget: { ...identity.providerTarget, communicationChannelName: name },
+    },
+  }
+  return triggerWaiting(h, () => h.reader.handleMessages([msg]), taskId, requestId, msg.sender)
+}
+
+describe('T50: storePendingApproval retires only the entries of the same CommunicationChannel', () => {
+  it("bot B's prompt keeps bot A's entry; A's second prompt retires only A's first", async () => {
+    const h = harness()
+    const triggerA1 = update(BASIC_GROUP, 'run tool 1')
+    const promptA1 = await triggerTelegram(h, BOT_A, triggerA1, 'task-a1', 'approval-a1')
+    expect(storedEntries(h)).toBe(1)
+
+    const triggerB1 = update(BASIC_GROUP, 'run tool 2')
+    const promptB1 = await triggerTelegram(h, BOT_B, triggerB1, 'task-b1', 'approval-b1')
+    // Same sender, chat and thread, another CommunicationChannel: A's entry stays.
+    expect(storedEntries(h)).toBe(2)
+
+    const triggerA2 = update(BASIC_GROUP, 'run tool 3')
+    const promptA2 = await triggerTelegram(h, BOT_A, triggerA2, 'task-a2', 'approval-a2')
+    expect(storedEntries(h)).toBe(2)
+
+    // A's first entry is gone: its button reaches the handler and gets the miss reply.
+    const pressA1 = await telegramPress(h, BOT_A, triggerA1, approveButton(promptA1))
+    expect(pressA1.map(reply => reply.content)).toEqual([NO_PENDING_REPLY])
+    expect(decisions(h)).toEqual([])
+
+    // B's entry was kept, and A's second is present.
+    await telegramPress(h, BOT_B, triggerB1, approveButton(promptB1))
+    expect(decisions(h)).toEqual([['approve', 'approval-b1']])
+    await telegramPress(h, BOT_A, triggerA2, approveButton(promptA2))
+    expect(decisions(h)).toEqual([
+      ['approve', 'approval-b1'],
+      ['approve', 'approval-a2'],
+    ])
+  })
+
+  it.each([
+    ['one CommunicationChannel twice', 'telegram-a', 'telegram-a', true],
+    ['two CommunicationChannels', 'telegram-a', 'telegram-b', false],
+    ['two targets with a blank name (no CommunicationChannel part)', ' ', '', true],
+  ] as const)(
+    '%s: the second prompt retires the first exactly when both share a session',
+    async (_label, firstName, secondName, sameSession) => {
+      const h = harness()
+      const trigger1 = update(BASIC_GROUP, 'run tool 1')
+      const prompt1 = await triggerTelegramWithTargetName(
+        h,
+        BOT_A,
+        trigger1,
+        firstName,
+        'task-1',
+        'approval-1'
+      )
+      await triggerTelegramWithTargetName(
+        h,
+        BOT_A,
+        update(BASIC_GROUP, 'run tool 2'),
+        secondName,
+        'task-2',
+        'approval-2'
+      )
+      expect(storedEntries(h)).toBe(sameSession ? 1 : 2)
+
+      const press = await telegramPress(h, BOT_A, trigger1, approveButton(prompt1))
+      if (sameSession) {
+        // Liveness witness: the press reached the handler, which answered it.
+        expect(press.map(reply => reply.content)).toEqual([NO_PENDING_REPLY])
+        expect(decisions(h)).toEqual([])
+      } else {
+        expect(decisions(h)).toEqual([['approve', 'approval-1']])
+      }
     }
   )
 })
