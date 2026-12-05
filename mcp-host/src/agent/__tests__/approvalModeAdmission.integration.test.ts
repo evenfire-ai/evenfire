@@ -145,6 +145,8 @@ interface DriveResult {
   executor: TaskExecutor
   manager: ConversationManager
   holder: PolicyHolder
+  /** The scheduler the task ran with; absent when the helper wires none. */
+  scheduler?: CronScheduler
 }
 
 async function drive(options: DriveOptions): Promise<DriveResult> {
@@ -269,6 +271,7 @@ async function drive(options: DriveOptions): Promise<DriveResult> {
     executor,
     manager,
     holder,
+    scheduler,
   }
 }
 
@@ -1012,6 +1015,84 @@ describe('approval mode admission', () => {
     expect(card.approval?.tool_name).toBe('http_request')
     expect(card.classifyCalls).toBe(0)
     expect(vi.mocked(requestPinned)).not.toHaveBeenCalled()
+  })
+})
+
+describe('fixed-channel wiring through TaskExecutor', () => {
+  /** The text as the model reads it inside the serialized turn. */
+  function asSeen(text: string): string {
+    return JSON.stringify(text).slice(1, -1)
+  }
+
+  it('a Slack task stored manual carries its channel, requested mode and stateless flag', async () => {
+    const askShell: GuardrailsConfig = {
+      rules: [
+        {
+          id: 'ask-shell',
+          action: 'ask',
+          match: { tool: { provenance: 'native', name: 'shell_exec' } },
+        },
+      ],
+    }
+    // Prints fixed-ran, a string the call itself does not contain.
+    const command = "printf '%s-%s' fixed ran"
+    const slackShell = await drive({
+      mode: 'manual',
+      channelType: 'slack',
+      ceiling: 'allow_all',
+      calls: [shell('sh-slack-ask', command)],
+      guardrails: askShell,
+    })
+    expect(slackShell.approval).toBeUndefined()
+    expect(slackShell.completed).toBe(true)
+    const slackShellTurn = JSON.stringify(slackShell.messages)
+    expect(slackShellTurn).toContain(
+      asSeen(
+        'Blocked by guardrail policy (rule:ask-shell): "shell_exec" needs an approval and this ' +
+          'channel has no approval step.'
+      )
+    )
+    expect(slackShellTurn).not.toContain('fixed-ran')
+    const rpcShell = await drive({
+      mode: 'allow_all',
+      channelType: 'rpc',
+      ceiling: 'allow_all',
+      calls: [shell('sh-rpc-ask', command)],
+      guardrails: askShell,
+    })
+    expect(rpcShell.approval?.tool_name).toBe('shell_exec')
+
+    appConfig.statelessLifecycle = true
+    appConfig.nativeTool.statelessLifecycle = true
+    process.env[STATELESS_ALLOW_CRON_MANAGE_ENV] = 'true'
+    const create: ToolCall = {
+      id: 'cron-slack',
+      name: 'cron_manage',
+      arguments: { action: 'create', name: 'job', schedule: '0 0 * * *', task: 'ping' },
+    }
+    const slackCron = await drive({
+      mode: 'manual',
+      channelType: 'slack',
+      ceiling: 'allow_all',
+      stateless: true,
+      calls: [create],
+    })
+    expect(slackCron.approval).toBeUndefined()
+    expect(JSON.stringify(slackCron.messages)).toContain(
+      asSeen(
+        'Blocked: "cron_manage" cannot create or enable a scheduled task on a stateless agent ' +
+          'from this channel.'
+      )
+    )
+    expect(slackCron.scheduler?.getAllJobs()).toEqual([])
+    const rpcCron = await drive({
+      mode: 'allow_all',
+      channelType: 'rpc',
+      ceiling: 'allow_all',
+      stateless: true,
+      calls: [{ ...create, id: 'cron-rpc' }],
+    })
+    expect(rpcCron.approval?.tool_name).toBe('cron_manage')
   })
 })
 

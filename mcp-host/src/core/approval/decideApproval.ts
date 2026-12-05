@@ -1,4 +1,4 @@
-import type { ApprovalMode } from './approvalMode'
+import { type ApprovalMode, FIXED_MODE_CHANNEL_TYPES } from './approvalMode'
 import type { GateCause } from './gateCause'
 import type { ShellVerdict } from './shellClassifier'
 
@@ -15,6 +15,8 @@ export type CellId =
   | 'A6'
   | 'X1'
   | 'X2'
+  | 'X3'
+  | 'X4'
   | 'U1'
 
 export type ModeDecision =
@@ -22,6 +24,7 @@ export type ModeDecision =
   | { kind: 'card'; cell: CellId; scope: 'exact_invocation' | 'as_produced'; shellCard?: true }
   | { kind: 'classify'; cell: 'A3' }
   | { kind: 'stop'; cell: 'A4' }
+  | { kind: 'deny'; cell: 'X3' | 'X4' }
 
 const MANUAL_GRANT_CAUSES = new Set<GateCause>(['ordinary', 'admin_forced'])
 const EXACT_CARD_CAUSES = new Set<GateCause>([
@@ -88,8 +91,12 @@ const shellCard: ModeDecision = {
  */
 export function decideApproval(input: {
   mode: ApprovalMode
+  /** The session's `channel_type`. */
+  channelType: string | undefined
   toolName: string
   cause: GateCause | undefined
+  /** A `cron_manage` `create` or `enable` call on a Host with `statelessLifecycle`. */
+  statelessCronSchedule: boolean
   grants: {
     task: ReadonlySet<string>
     always: ReadonlySet<string>
@@ -106,6 +113,18 @@ export function decideApproval(input: {
   if (input.cause === 'none') return { kind: 'run', cell: 'N1' }
 
   const tool = toolClass(input.toolName)
+  if (
+    input.mode === 'allow_all' &&
+    input.channelType !== undefined &&
+    FIXED_MODE_CHANNEL_TYPES.has(input.channelType)
+  ) {
+    // Telegram, Slack and Teams in allow_all have no approval step. A guardrail
+    // ask is refused first, then a schedule a stateless Host would keep alive;
+    // every other cron_manage call runs.
+    if (input.cause === 'guardrail_ask') return { kind: 'deny', cell: 'X3' }
+    if (input.statelessCronSchedule) return { kind: 'deny', cell: 'X4' }
+    if (tool === 'cron') return { kind: 'run', cell: 'X1' }
+  }
   if (tool === 'cron') return manualColumn(input, true)
   // An unknown mode is manual. Falling through would use the auto column.
   if (input.mode !== 'auto' && input.mode !== 'allow_all') return manualColumn(input, false)
