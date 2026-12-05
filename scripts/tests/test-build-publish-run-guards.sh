@@ -16,7 +16,12 @@
 #      a single-job re-run do not run detect again (they reuse its first outputs), but merge and
 #      notify-infra run in every re-run. A superseded merge pushes sha-<7> without :latest, and
 #      notify-infra skips the dispatch. Both step bodies are run against a stub node command.
-#   6. The required Repo hygiene job runs this test and the check's unit tests, so a red pin
+#   6. Those superseded outputs gate the publishing steps. Resolve build mode's outputs for a
+#      superseded run make merge's "Select this image" pick build=false, which skips "Create the
+#      manifest list". That step's body, run against a stub docker command, pushes :latest only
+#      when the check did not answer superseded. It is the only step that runs imagetools, and
+#      the gated dispatch step is the only one that calls the dispatches API.
+#   7. The required Repo hygiene job runs this test and the check's unit tests, so a red pin
 #      blocks the merge.
 #
 # Usage: test-build-publish-run-guards.sh [build-publish.yml ci-public.yml check-superseded-publish.mjs]
@@ -26,7 +31,18 @@ set -euo pipefail
 
 REPO_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd -P)"
 WORK="$(mktemp -d)"
-trap 'rm -rf "$WORK"' EXIT
+# "Create the manifest list" reads its per-arch digests from /tmp/digests by image name. The
+# behaviour check uses an image name of its own there and removes its two files on exit.
+DIGESTS=/tmp/digests
+TAG_IMAGE="run-guards-test-$$-${RANDOM}"
+DIGESTS_CREATED=0
+cleanup() {
+  rm -f "$DIGESTS/$TAG_IMAGE-amd64" "$DIGESTS/$TAG_IMAGE-arm64"
+  # rmdir fails when something else has put a file there since; that directory stays.
+  if [ "$DIGESTS_CREATED" -eq 1 ]; then rmdir "$DIGESTS" 2>/dev/null || true; fi
+  rm -rf "$WORK"
+}
+trap cleanup EXIT
 
 if [ "$#" -ne 0 ] && [ "$#" -ne 3 ]; then
   echo "usage: $0 [build-publish.yml ci-public.yml check-superseded-publish.mjs]" >&2
@@ -95,6 +111,12 @@ TAG_SUPERSEDED_ENV = "${{ steps.newer.outputs.superseded }}".freeze
 LATEST_IF = 'if [ -z "$HOTFIX_IMAGES" ] && [ "$SUPERSEDED" != "true" ]; then'.freeze
 LATEST_TAG = 'tags+=(-t "$IMG:latest")'.freeze
 DISPATCH_IF = "${{ steps.newer.outputs.superseded != 'true' && env.DISPATCH_REPO != '' && env.DISPATCH_TOKEN != '' }}".freeze
+TAG_STEP = "Create the manifest list".freeze
+# [pattern, the one job/step whose run commands may match it]
+PUBLISHERS = [
+  [/imagetools/, "merge/#{TAG_STEP}"],
+  [%r{/dispatches}, "notify-infra/Fire repository_dispatch to the infra repo"]
+].freeze
 CI_RUNS = [
   "node scripts/tests/run-node-test-files.mjs scripts/ci/check-superseded-publish.test.mjs",
   "bash scripts/tests/test-build-publish-run-guards.sh"
@@ -242,6 +264,24 @@ group("merge and notify-infra check again before they publish") do |errors|
   end
 end
 
+group("only the gated steps tag :latest or dispatch") do |errors|
+  # A run detect finds superseded tags nothing because this step waits for "Select this image"
+  # (the behaviour check runs select on detect's superseded outputs).
+  tag = (jobs.dig("merge", "steps") || []).find { |s| s["name"] == TAG_STEP }
+  unless tag && tag["if"] == SELECT_GATE
+    errors << "merge #{TAG_STEP.inspect} if is #{tag && tag["if"].inspect}, want #{SELECT_GATE.inspect}"
+  end
+  # Another step that tags or dispatches would bypass both gates.
+  PUBLISHERS.each do |pattern, want|
+    holders = jobs.flat_map do |id, job|
+      (job["steps"] || []).select do |s|
+        s["run"].to_s.lines.map(&:strip).any? { |l| !l.start_with?("#") && l.match?(pattern) }
+      end.map { |s| "#{id}/#{s["name"]}" }
+    end
+    errors << "the steps whose commands match #{pattern.inspect} are #{holders.inspect}, want [#{want.inspect}]" unless holders == [want]
+  end
+end
+
 group("Repo hygiene runs this test and the check's unit tests") do |errors|
   ci_jobs = YAML.load_file(ci_path).fetch("jobs")
   hygiene = ci_jobs["repo-hygiene"] || {}
@@ -278,7 +318,19 @@ cat >"$WORK/stubs/gh" <<'SH'
 #!/bin/sh
 printf 'gh %s\n' "$*" >>"$STUB_LOG"
 SH
-chmod +x "$WORK/stubs/node" "$WORK/stubs/gh"
+# One `call` line per run, then one `arg <value>` line per argument.
+cat >"$WORK/stubs/docker" <<'SH'
+#!/bin/sh
+echo call >>"$STUB_LOG"
+for arg in "$@"; do printf 'arg %s\n' "$arg" >>"$STUB_LOG"; done
+SH
+chmod +x "$WORK/stubs/node" "$WORK/stubs/gh" "$WORK/stubs/docker"
+
+TAG_STEP_NAME="Create the manifest list"
+# mkdir fails when the directory is already there; a write below fails on any other cause.
+if mkdir "$DIGESTS" 2>/dev/null; then DIGESTS_CREATED=1; fi
+printf 'sha256:%064d' 1 >"$DIGESTS/$TAG_IMAGE-amd64"
+printf 'sha256:%064d' 2 >"$DIGESTS/$TAG_IMAGE-arm64"
 
 extract_run() { # <build-publish.yml> <job> <step name> <out file>
   RUBYOPT=--disable=gems ruby -ryaml -e '
@@ -381,11 +433,90 @@ check_recheck_behaviour() { # <build-publish.yml>
   return "$failed"
 }
 
+run_select() { # <body file> <FORCE_ALL> <CHANGED>; leaves out and outputs in $WORK
+  : >"$WORK/outputs"
+  env -i PATH="$WORK/stubs:/usr/bin:/bin" HOME="$WORK" GITHUB_OUTPUT="$WORK/outputs" \
+    HOTFIX_IMAGES= IMAGE=control-api FORCE_ALL="$2" CHANGED="$3" \
+    bash --noprofile --norc -eo pipefail "$1" >"$WORK/out" 2>&1
+}
+
+run_tag() { # <body file> <SUPERSEDED>; leaves out and stub.log in $WORK
+  : >"$WORK/stub.log"
+  env -i PATH="$WORK/stubs:/usr/bin:/bin" HOME="$WORK" GITHUB_SHA="$FAKE_SHA" \
+    IMG_REF="ghcr.io/evenfire-ai/$TAG_IMAGE" SHORT_SHA=0123456 HOTFIX_IMAGES= SUPERSEDED="$2" \
+    STUB_LOG="$WORK/stub.log" \
+    bash --noprofile --norc -eo pipefail "$1" >"$WORK/out" 2>&1
+}
+
+# The superseded outputs gate what is published: detect's leave every merge leg unselected, and
+# the merge check's keep :latest where it is.
+check_publish_gates() { # <build-publish.yml>
+  local failed=0 rc force_all build superseded want_tags got_tags calls
+  local resolve="$WORK/gates-resolve.sh" select="$WORK/gates-select.sh" tag="$WORK/gates-tag.sh"
+  gfail() { echo "FAIL - behaviour: $*"; failed=1; }
+  if ! extract_run "$1" detect "Resolve build mode" "$resolve" ||
+    ! extract_run "$1" merge "Select this image" "$select" ||
+    ! extract_run "$1" merge "$TAG_STEP_NAME" "$tag"; then
+    echo "FAIL - behaviour: $(cat "$WORK/extract.err")"
+    return 1
+  fi
+
+  # Resolve build mode's force_all for a superseded run, with no changed paths (Detect changed
+  # paths is skipped), must leave the leg unselected. The control: a publishing manual run's
+  # force_all selects it, so select does read force_all.
+  for superseded in true false; do
+    rc=0
+    if [ "$superseded" = true ]; then
+      run_resolve "$resolve" superseded push || rc=$?
+    else
+      run_resolve "$resolve" publish workflow_dispatch || rc=$?
+    fi
+    if [ "$rc" -ne 0 ]; then
+      gfail "Resolve build mode exited $rc: $(head -3 "$WORK/out")"
+      continue
+    fi
+    force_all="$(sed -n 's/^force_all=//p' "$WORK/outputs")"
+    rc=0; run_select "$select" "$force_all" "" || rc=$?
+    build="$(sed -n 's/^build=//p' "$WORK/outputs")"
+    if [ "$superseded" = true ]; then
+      [ "$rc" -eq 0 ] && [ "$build" = false ] ||
+        gfail "with a superseded run's outputs (force_all=$force_all, no changed paths), merge's Select this image must pick build=false, it exited $rc and wrote build=$build"
+    else
+      [ "$rc" -eq 0 ] && [ "$build" = true ] ||
+        gfail "with a publishing manual run's outputs (force_all=$force_all), merge's Select this image must pick build=true, it exited $rc and wrote build=$build"
+    fi
+  done
+
+  # The merge check's answer: true keeps :latest where it is; false, or no answer, tags it.
+  for superseded in true false ""; do
+    want_tags="-t ghcr.io/evenfire-ai/$TAG_IMAGE:sha-0123456"
+    [ "$superseded" = true ] || want_tags="$want_tags -t ghcr.io/evenfire-ai/$TAG_IMAGE:latest"
+    rc=0; run_tag "$tag" "$superseded" || rc=$?
+    if [ "$rc" -ne 0 ]; then
+      gfail "$TAG_STEP_NAME with SUPERSEDED='$superseded' exited $rc: $(head -3 "$WORK/out")"
+      continue
+    fi
+    calls="$(awk '$0 == "call" { n++ } END { print n + 0 }' "$WORK/stub.log")"
+    [ "$calls" -eq 1 ] || gfail "$TAG_STEP_NAME with SUPERSEDED='$superseded' must call docker once, it called it $calls times"
+    # Every -t value, in order, as "-t <tag> -t <tag>".
+    got_tags="$(awk 'substr($0, 1, 4) == "arg " { a = substr($0, 5); if (prev == "-t") { printf "%s-t %s", (n++ ? " " : ""), a }; prev = a }' "$WORK/stub.log")"
+    [ "$got_tags" = "$want_tags" ] ||
+      gfail "$TAG_STEP_NAME with SUPERSEDED='$superseded' must tag '$want_tags', it tagged '$got_tags'"
+    if [ "$superseded" = true ] && grep -q ':latest$' "$WORK/stub.log"; then
+      gfail "$TAG_STEP_NAME with SUPERSEDED=true must not name :latest in any argument: $(grep ':latest$' "$WORK/stub.log" | tr '\n' ' ')"
+    fi
+  done
+
+  [ "$failed" -eq 0 ] && echo "ok   - behaviour: a superseded run selects no image, and a superseded merge keeps :latest"
+  return "$failed"
+}
+
 run_check() { # <build-publish.yml> <ci-public.yml> <check-superseded-publish.mjs>
   local rc=0
   RUBYOPT=--disable=gems ruby -ryaml "$WORK/check.rb" "$1" "$2" "$3" || rc=1
   check_behaviour "$1" || rc=1
   check_recheck_behaviour "$1" || rc=1
+  check_publish_gates "$1" || rc=1
   return "$rc"
 }
 
@@ -503,7 +634,26 @@ mutation 'an unknown answer in notify-infra reads as superseded' 'notify-infra: 
 # shellcheck disable=SC2016 # literal shell text from the workflow.
 mutation 'notify-infra checks another ref' 'notify-infra: the check must run once as' workflow notify-infra '--ref "$GITHUB_REF"' '--ref refs/heads/main'
 
-# 6. Repo hygiene runs the pin and the unit tests.
+# 6. The superseded outputs gate the publishing steps.
+# shellcheck disable=SC2016 # literal shell text from the workflow.
+mutation 'merge tags :latest in its first tags line' "Create the manifest list with SUPERSEDED='true' must tag" workflow merge 'tags=(-t "$IMG:sha-$SHORT_SHA")' 'tags=(-t "$IMG:sha-$SHORT_SHA" -t "$IMG:latest")'
+# shellcheck disable=SC2016 # literal shell text from the workflow.
+mutation 'merge overrides the check answer' "Create the manifest list with SUPERSEDED='true' must tag" workflow merge $'          tags=(-t "$IMG:sha-$SHORT_SHA")\n' $'          SUPERSEDED=false\n          tags=(-t "$IMG:sha-$SHORT_SHA")\n'
+# shellcheck disable=SC2016 # literal shell text from the workflow.
+mutation 'merge bypasses the check with || true' "Create the manifest list with SUPERSEDED='true' must tag" workflow merge '[ "$SUPERSEDED" != "true" ]; then' '{ [ "$SUPERSEDED" != "true" ] || true; }; then'
+# shellcheck disable=SC2016 # literal shell text from the workflow.
+mutation 'merge tags :latest in a second imagetools call' "Create the manifest list with SUPERSEDED='true' must call docker once" workflow merge $'            "$IMG@$ARM64_DIGEST"\n' $'            "$IMG@$ARM64_DIGEST"\n          docker buildx imagetools create -t "$IMG:latest" "$IMG:sha-$SHORT_SHA"\n'
+# shellcheck disable=SC2016 # literal ${{ }} from the workflow.
+mutation 'Create the manifest list without the select gate' 'merge "Create the manifest list" if is nil' workflow merge $'      - name: Create the manifest list\n        if: ${{ steps.select.outputs.build == \'true\' }}\n' $'      - name: Create the manifest list\n'
+# shellcheck disable=SC2016 # literal shell text from the workflow.
+mutation 'merge selects every image with || true' "with a superseded run's outputs (force_all=false, no changed paths), merge's Select this image must pick build=false" workflow merge '[ "$FORCE_ALL" = "true" ]; then' '[ "$FORCE_ALL" = "true" ] || true; then'
+mutation 'another merge step runs imagetools' '"merge/Retag latest"' workflow merge $'          if-no-files-found: warn\n' $'          if-no-files-found: warn\n\n      - name: Retag latest\n        run: docker buildx imagetools create -t ghcr.io/evenfire-ai/x:latest ghcr.io/evenfire-ai/x:sha-0123456\n'
+mutation 'notify-infra bypasses detect with || true' 'notify-infra if is' workflow notify-infra " && needs.detect.outputs.superseded != 'true' }}" " && (needs.detect.outputs.superseded != 'true' || true) }}"
+mutation 'the dispatch bypasses the check with || true' 'notify-infra dispatch if is' workflow notify-infra "steps.newer.outputs.superseded != 'true' && " "(steps.newer.outputs.superseded != 'true' || true) && "
+# shellcheck disable=SC2016 # literal shell text for the added step.
+mutation 'another notify-infra step dispatches' '"notify-infra/Dispatch again"' workflow notify-infra $'          echo "dispatched images-published for: $IMAGES"\n' $'          echo "dispatched images-published for: $IMAGES"\n\n      - name: Dispatch again\n        run: curl -sS -X POST "https://api.github.com/repos/$DISPATCH_REPO/dispatches"\n'
+
+# 7. Repo hygiene runs the pin and the unit tests.
 mutation 'this test removed from Repo hygiene' 'repo-hygiene runs "bash scripts/tests/test-build-publish-run-guards.sh" in 0 steps, want 1' ci repo-hygiene $'      - name: Test the build-publish run guards\n        run: bash scripts/tests/test-build-publish-run-guards.sh\n' ''
 mutation 'the unit tests may fail' 'has the keys ["continue-on-error", "name", "run"]' ci repo-hygiene $'      - name: Test the build-publish superseded-run check\n' $'      - name: Test the build-publish superseded-run check\n        continue-on-error: true\n'
 mutation 'the unit tests skipped' 'has the keys ["if", "name", "run"]' ci repo-hygiene $'      - name: Test the build-publish superseded-run check\n' $'      - name: Test the build-publish superseded-run check\n        if: false\n'
