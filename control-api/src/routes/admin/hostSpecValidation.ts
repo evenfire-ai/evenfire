@@ -1033,3 +1033,149 @@ async function validateLlmPolicy(
 
   return null
 }
+
+/**
+ * Channel arrays of a CommunicationChannel whose sessions mcp-host runs at a
+ * fixed `allow_all` approval mode: `spec.telegram`, `spec.slack`, `spec.teams`
+ * (charts/clerum-crds/crds/communicationchannel.yaml). Email is not one of them.
+ */
+const FIXED_MODE_CHANNEL_KEYS = ['telegram', 'slack', 'teams'] as const
+
+const ACTIVE_FIXED_MODE_CHANNEL_SUFFIX =
+  'while a Telegram, Slack or Teams channel is active for this Host'
+
+/** The one gateway read `hasActiveFixedModeChannel` needs. */
+export interface CommunicationChannelLister {
+  listResource(plural: 'communicationchannels', namespace: string): Promise<unknown[]>
+}
+
+/**
+ * True when a CommunicationChannel in `namespace` belongs to `hostName`
+ * (`spec.hostRef` is the Host's metadata.name, as in hostOverviewService) and
+ * has a non-empty `spec.telegram`, `spec.slack` or `spec.teams` array. Empty
+ * arrays and Email entries do not count.
+ *
+ * The namespace is required and explicit: `listResource(plural, '*')` skips a
+ * namespace whose list fails, while a named namespace lets the error reach the
+ * caller, so a failed read stops the Host write instead of passing it.
+ */
+export async function hasActiveFixedModeChannel(
+  gateway: CommunicationChannelLister,
+  namespace: string,
+  hostName: string
+): Promise<boolean> {
+  const items = await gateway.listResource('communicationchannels', namespace)
+  return items.some(item => {
+    if (!isPlainObject(item) || !isPlainObject(item.spec)) return false
+    const spec = item.spec
+    if (spec.hostRef !== hostName) return false
+    return FIXED_MODE_CHANNEL_KEYS.some(key => {
+      const entries = spec[key]
+      return Array.isArray(entries) && entries.length > 0
+    })
+  })
+}
+
+export interface HostApprovalLockInput {
+  /** The spec being written; it has already passed `validateHostSpec`. */
+  incoming: Record<string, unknown>
+  /** The stored spec on update; `undefined` on create (the unset baseline). */
+  stored: Record<string, unknown> | undefined
+  /** The Host's metadata.name, handed to the lookup. */
+  hostName: string
+  /** Called once, and only when the write makes a candidate change. */
+  hasActiveFixedModeChannel: (hostName: string) => Promise<boolean>
+}
+
+/** `spec.approval` when it is a plain object; any other value reads as unset. */
+function approvalBlock(
+  spec: Record<string, unknown> | undefined
+): Record<string, unknown> | undefined {
+  const approval = spec?.approval
+  return isPlainObject(approval) ? approval : undefined
+}
+
+/**
+ * Ceiling rank as mcp-host reads it: unset is `allow_all`, and a present value
+ * that is not a mode (`null` included) is `manual`.
+ */
+function ceilingRank(approval: Record<string, unknown> | undefined): number {
+  const ceiling = approval?.modeCeiling === undefined ? 'allow_all' : approval.modeCeiling
+  switch (ceiling) {
+    case 'allow_all':
+      return 2
+    case 'auto':
+      return 1
+    default:
+      return 0
+  }
+}
+
+/** Unset (absent, null, empty) and `channel_users` are open; every other value restricts. */
+function isRestrictingApproverPolicy(approval: Record<string, unknown> | undefined): boolean {
+  const policy = approval?.defaultPolicy
+  return policy !== undefined && policy !== null && policy !== '' && policy !== 'channel_users'
+}
+
+/**
+ * Whether the channel's mode switch is already off in this approval block:
+ * `allowModeChange: false`, or a present `channels` or channel entry that is not
+ * a plain object (mcp-host caps that channel at manual).
+ */
+function channelSwitchOff(
+  approval: Record<string, unknown> | undefined,
+  channel: (typeof FIXED_MODE_CHANNEL_KEYS)[number]
+): boolean {
+  const channels = approval?.channels
+  if (channels === undefined) return false
+  if (!isPlainObject(channels)) return true
+  const entry = channels[channel]
+  if (entry === undefined) return false
+  if (!isPlainObject(entry)) return true
+  return entry.allowModeChange === false
+}
+
+/**
+ * Refuse a Host write that lowers `spec.approval.modeCeiling`, introduces a
+ * restricting `defaultPolicy`, or sets `allowModeChange: false` for Telegram,
+ * Slack or Teams while one of the Host's Telegram, Slack or Teams channels is
+ * active. mcp-host runs those sessions at `allow_all`; each of these changes
+ * would cap them. Only a change for the worse against `stored` is a candidate,
+ * so a Host that already stores such a value re-saves unchanged. With no
+ * candidate the channel list is not read.
+ */
+export async function hostApprovalLockIssue(
+  input: HostApprovalLockInput
+): Promise<{ errors: Array<{ field: string; message: string }> } | null> {
+  const incoming = approvalBlock(input.incoming)
+  const stored = approvalBlock(input.stored)
+  const errors: Array<{ field: string; message: string }> = []
+
+  if (ceilingRank(incoming) < ceilingRank(stored)) {
+    const field = 'spec.approval.modeCeiling'
+    errors.push({
+      field,
+      message: `${field} cannot be lowered ${ACTIVE_FIXED_MODE_CHANNEL_SUFFIX}`,
+    })
+  }
+  if (isRestrictingApproverPolicy(incoming) && !isRestrictingApproverPolicy(stored)) {
+    const field = 'spec.approval.defaultPolicy'
+    errors.push({
+      field,
+      message: `${field} cannot restrict approvers ${ACTIVE_FIXED_MODE_CHANNEL_SUFFIX}`,
+    })
+  }
+  for (const channel of FIXED_MODE_CHANNEL_KEYS) {
+    if (channelSwitchOff(incoming, channel) && !channelSwitchOff(stored, channel)) {
+      const field = `spec.approval.channels.${channel}.allowModeChange`
+      errors.push({
+        field,
+        message: `${field} cannot be false ${ACTIVE_FIXED_MODE_CHANNEL_SUFFIX}`,
+      })
+    }
+  }
+
+  if (errors.length === 0) return null
+  if (!(await input.hasActiveFixedModeChannel(input.hostName))) return null
+  return { errors }
+}
