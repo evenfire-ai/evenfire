@@ -324,6 +324,14 @@ incremental_classify_path() {
       incremental_add_target external-rest-api profiles external-rest-api
       incremental_add_target rpc-proxy rpc-proxy rpc-proxy
       ;;
+    packages/desktop-app-links/*)
+      # The external-rest-api and profile-ui Dockerfiles COPY this package
+      # (desktop discovery and the desktop hand-off links), so a package-only
+      # change rebuilds exactly those two images. desktop-app also depends on
+      # it but ships no cluster image.
+      incremental_add_target external-rest-api profiles external-rest-api
+      incremental_add_target profile-ui profiles profile-ui
+      ;;
     packages/gfs-interaction-policy/*)
       # Control UI imports the GFS naming policy and mcp-host imports the
       # FileReference v1 contract and byte classifier; both Dockerfiles COPY
