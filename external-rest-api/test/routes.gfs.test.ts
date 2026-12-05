@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import express from 'express'
+import { readFileSync } from 'node:fs'
 import request from 'supertest'
 import { type ExternalGfsEdgeLimits, createGfsRouter } from '../src/routes/gfs.js'
 
@@ -736,6 +737,118 @@ describe('routes/gfs /me/gfs/* (user session passthrough → /external/gfs/*)', 
         extraHeaders: expect.objectContaining({ 'x-request-id': REQUEST_ID }),
       }
     )
+  })
+
+  it('preserves the producer-bound Control API download version and bytes', async () => {
+    // Captured from the real Control API route fed by the GFS producer fixture.
+    const upstream = JSON.parse(
+      readFileSync(
+        new URL('./fixtures/gfs/control-api-content-response.json', import.meta.url),
+        'utf8'
+      )
+    ) as {
+      status: number
+      headers: Record<string, string>
+      bodyBase64: string
+    }
+    const bytes = Buffer.from(upstream.bodyBase64, 'base64')
+    clientMock.controlApiStreamRequest.mockResolvedValue(
+      new Response(bytes, { status: upstream.status, headers: upstream.headers })
+    )
+    const res = await request(buildApp())
+      .get('/me/gfs/proxy/abc?drive=main')
+      .set('authorization', 'Bearer sess-xyz')
+    expect(res.status).toBe(upstream.status)
+    expect(res.headers['content-type']).toBe(upstream.headers['content-type'])
+    expect(res.headers['content-length']).toBe(upstream.headers['content-length'])
+    expect(res.body).toEqual(bytes)
+    expect(res.headers['x-gfs-version']).toBe(upstream.headers['x-gfs-version'])
+  })
+
+  it('preserves downloads without inventing absent version metadata', async () => {
+    clientMock.controlApiStreamRequest.mockResolvedValue(
+      new Response('old', {
+        headers: {
+          'content-type': 'text/plain',
+          'content-disposition': 'attachment; filename="old.txt"',
+        },
+      })
+    )
+    const res = await request(buildApp())
+      .get('/me/gfs/proxy/abc')
+      .set('authorization', 'Bearer sess-xyz')
+    expect(res.status).toBe(200)
+    expect(res.text).toBe('old')
+    expect(res.headers['content-disposition']).toBe('attachment; filename="old.txt"')
+    expect(res.headers['x-gfs-version']).toBeUndefined()
+  })
+
+  it('does not forward version evidence on download errors', async () => {
+    clientMock.controlApiStreamRequest.mockRejectedValue(
+      new ControlApiError('missing', 404, { error: 'missing' }, { 'x-gfs-version': '2' })
+    )
+    const res = await request(buildApp())
+      .get('/me/gfs/proxy/abc')
+      .set('authorization', 'Bearer sess-xyz')
+    expect(res.status).toBe(404)
+    expect(res.body).toEqual({ error: 'missing' })
+    expect(res.headers['x-gfs-version']).toBeUndefined()
+  })
+
+  it('does not forward version evidence on non-success responses', async () => {
+    clientMock.controlApiStreamRequest.mockResolvedValue(
+      new Response(null, { status: 302, headers: { 'x-gfs-version': '2' } })
+    )
+    const res = await request(buildApp())
+      .get('/me/gfs/proxy/abc')
+      .set('authorization', 'Bearer sess-xyz')
+    expect(res.status).toBe(302)
+    expect(res.headers['x-gfs-version']).toBeUndefined()
+  })
+
+  it('clears version evidence when a stream fails before any response bytes', async () => {
+    clientMock.controlApiStreamRequest.mockResolvedValue(
+      new Response(
+        new ReadableStream({
+          pull(controller) {
+            controller.error(new Error('stream failed'))
+          },
+        }),
+        { headers: { 'x-gfs-version': '2' } }
+      )
+    )
+    const app = buildApp()
+    let observed: unknown = 'not reached'
+    app.use(
+      (error: Error, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
+        observed = res.getHeader('x-gfs-version')
+      }
+    )
+    await expect(
+      request(app).get('/me/gfs/proxy/abc').set('authorization', 'Bearer sess-xyz')
+    ).rejects.toThrow()
+    expect(observed).toBeUndefined()
+  })
+
+  it('does not forward version evidence on unrelated streams', async () => {
+    clientMock.controlApiStreamRequest.mockResolvedValue(
+      new Response('{"ok":true}', {
+        headers: { 'content-type': 'application/json', 'x-gfs-version': '2' },
+      })
+    )
+    const res = await request(buildApp())
+      .get('/me/gfs/capabilities?drive=main')
+      .set('authorization', 'Bearer sess-xyz')
+    expect(res.status).toBe(200)
+    expect(res.body).toEqual({ ok: true })
+    expect(res.headers['x-gfs-version']).toBeUndefined()
+  })
+
+  it('rejects an unauthenticated download before contacting Control API', async () => {
+    const res = await request(buildApp()).get('/me/gfs/proxy/abc')
+    expect(res.status).toBe(401)
+    expect(clientMock.controlApiStreamRequest).not.toHaveBeenCalled()
+    expect(res.headers['x-gfs-version']).toBeUndefined()
   })
 
   it('forwards user resource mutations to control-api on the session plane', async () => {

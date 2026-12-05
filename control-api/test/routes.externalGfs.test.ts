@@ -3098,6 +3098,124 @@ describe('user read proxy via gfsc (GET /external/gfs/proxy/:rid)', () => {
     expect(res.headers['x-gfs-version']).toBe(producer.headers['X-Gfs-Version'])
   })
 
+  it('relays producer bytes and version through both live HTTP handlers', async () => {
+    auth()
+    const producer = JSON.parse(
+      readFileSync(new URL('./fixtures/gfs/content-response.json', import.meta.url), 'utf8')
+    ) as {
+      status: number
+      headers: Record<string, string>
+      bodyBase64: string
+    }
+    const server = (await buildApp()).listen(0, '127.0.0.1')
+    let gfsServer: import('node:http').Server | undefined
+    try {
+      await once(server, 'listening')
+      const address = server.address()
+      if (!address || typeof address === 'string') throw new Error('missing server address')
+      const { createServer } = await import('node:http')
+      const { Readable } = await import('node:stream')
+      const { GfsServingHandler } = await import('../../gfs-controller/src/api/serve.js')
+      const { RateLimiter } = await import('../../gfs-controller/src/quota/rateLimit.js')
+      // Same resource, permissions and blob fixture as the GFS serving test.
+      const resource = {
+        resourceId: 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa',
+        drive: 'main',
+        parentResourceId: 'bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb',
+        name: 'report.pdf',
+        kind: 'file' as const,
+        pathCache: '/docs/report.pdf',
+        version: 2,
+        bytes: 11,
+        blobKey: null,
+        contentSha256: null,
+        deletedAt: null,
+        updatedAt: '2026-01-01T00:00:00.000Z',
+      }
+      const handler = new GfsServingHandler({
+        verifyToken: () => ({
+          sub: 'user-1',
+          drive: 'main',
+          scopes: ['gfs.read'],
+          pathBindings: [],
+          iat: 0,
+          exp: 0,
+        }),
+        resolveContext: async () => ({
+          drive: 'main',
+          subjects: ['user:user-1'],
+          isOperator: false,
+          primarySubject: 'user-1',
+        }),
+        authorize: async () => ({ allowed: true }),
+        audit: { record: async () => undefined },
+        store: { getResource: async () => resource, listChildren: async () => [resource] },
+        blobs: { read: async () => Readable.from(Buffer.from('hello world')) },
+        rateLimit: {
+          reads: new RateLimiter({ limit: 1000000, windowMs: 60000 }),
+          writes: new RateLimiter({ limit: 1000000, windowMs: 60000 }),
+        },
+      })
+      gfsServer = createServer((req, res) => {
+        void handler.tryHandle(req, res)
+      })
+      gfsServer.listen(0, '127.0.0.1')
+      await once(gfsServer, 'listening')
+      const gfsAddress = gfsServer.address()
+      if (!gfsAddress || typeof gfsAddress === 'string')
+        throw new Error('missing GFS server address')
+      const originalFetch = globalThis.fetch
+      const producerFetch = vi.fn((url: string, init?: RequestInit) =>
+        originalFetch(
+          `http://${gfsAddress.address}:${gfsAddress.port}${new URL(url).pathname}${new URL(url).search}`,
+          init
+        )
+      )
+      vi.stubGlobal('fetch', (url: string | URL | Request, init?: RequestInit) => {
+        if (String(url).startsWith(config.gfscBaseUrl)) return producerFetch(String(url), init)
+        return originalFetch(url, init)
+      })
+      vi.doMock('../../external-rest-api/src/config.js', () => ({
+        config: {
+          controlApiBaseUrl: `http://${address.address}:${address.port}`,
+          controlApiServiceToken: 'synthetic-test-token',
+          controlApiServiceName: 'external-rest-api',
+          gfsUploadRequestPerMinute: 120,
+          externalGfsEdgeAggregateRlPerMin: 120,
+          externalGfsEdgeAuthenticatedIpRlPerMin: 120,
+          externalGfsEdgeTokenIpRlPerMin: 120,
+        },
+      }))
+      vi.doMock('../../external-rest-api/src/middleware/auth.js', () => ({
+        requireAuth: (_req: unknown, _res: unknown, next: () => void) => next(),
+        extractAuthToken: () => 'sess',
+      }))
+      const { createGfsRouter } = await import('../../external-rest-api/src/routes/gfs.js')
+      const edge = express()
+      edge.use(createGfsRouter({ edgeRequestLimit: 120 }))
+      const res = await request(edge).get(`/me/gfs/proxy/${R}?drive=main`)
+      expect(res.status).toBe(200)
+      expect(res.headers['content-length']).toBe(producer.headers['Content-Length'])
+      expect(res.headers['x-gfs-version']).toBe(producer.headers['X-Gfs-Version'])
+      expect(res.body).toEqual(Buffer.from(producer.bodyBase64, 'base64'))
+      expect(producerFetch).toHaveBeenCalledTimes(1)
+      expect(mockVerifyExternalSessionToken).toHaveBeenCalled()
+    } finally {
+      server.closeAllConnections()
+      gfsServer?.closeAllConnections()
+      if (server.listening)
+        await new Promise<void>((resolve, reject) =>
+          server.close(err => (err ? reject(err) : resolve()))
+        )
+      if (gfsServer?.listening)
+        await new Promise<void>((resolve, reject) =>
+          gfsServer!.close(err => (err ? reject(err) : resolve()))
+        )
+      vi.doUnmock('../../external-rest-api/src/config.js')
+      vi.doUnmock('../../external-rest-api/src/middleware/auth.js')
+    }
+  })
+
   it('does not invent a download version when upstream omits it', async () => {
     auth()
     vi.stubGlobal(
