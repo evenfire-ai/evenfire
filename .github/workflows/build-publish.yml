@@ -899,8 +899,8 @@ jobs:
           ARM64_DIGEST="$(cat "/tmp/digests/${IMAGE}-arm64")"
           # A hotfix build pushes sha-<7> only. :latest keeps pointing at the
           # last dev build, which is what release image resolution promotes.
-          # A superseded run pushes sha-<7> only too: :latest stays on the
-          # newer run's build.
+          # A run this job's check finds superseded (a partial re-run) pushes
+          # sha-<7> only too: :latest stays on the newer run's build.
           tags=(-t "$IMG:sha-$SHORT_SHA")
           if [ -z "$HOTFIX_IMAGES" ] && [ "$SUPERSEDED" != "true" ]; then
             tags+=(-t "$IMG:latest")
