@@ -429,6 +429,8 @@ export interface WorkflowApprovalNotificationClaim {
   medium: WorkflowApprovalNotificationMedium
   providerChannelIds: string[]
   providerWorkspaceId?: string | null
+  /** `<namespace>/<name>` of the polling CommunicationChannel; Slack claims only. */
+  communicationChannelRef?: string | null
   hostRef: string
   limit: number
 }
