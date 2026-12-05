@@ -136,7 +136,7 @@ const RUNTIME_FIELDS: Record<LlmProvider, RuntimeProviderFields> = {
     baseURL: 'https://dashscope-intl.aliyuncs.com/compatible-mode/v1',
     tokenizer: 'fallback',
   },
-  vertex: { defaultModel: 'gemini-2.5-pro', tokenizer: 'fallback' },
+  vertex: { defaultModel: 'gemini-3.8-flash', tokenizer: 'fallback' },
   // Bedrock's default model uses the Bedrock model id of a current Claude
   // (runtime-specific id, distinct from the native `claude` id).
   bedrock: { defaultModel: 'anthropic.claude-sonnet-4-6-v1:0', tokenizer: 'fallback' },
@@ -150,7 +150,7 @@ const RUNTIME_FIELDS: Record<LlmProvider, RuntimeProviderFields> = {
     tokenizer: 'fallback',
   },
   gemini: {
-    defaultModel: 'gemini-2.5-flash',
+    defaultModel: 'gemini-3.8-flash',
     baseURL: 'https://generativelanguage.googleapis.com/v1beta/openai/',
     tokenizer: 'fallback',
   },

@@ -65,7 +65,7 @@ returns key names only). To rotate a key, re-enter it.
    - `VERTEX_LOCATION` — the region, e.g. `us-central1` (optional; provider
      default applies if unset).
 4. Set the Host `spec.model.provider: vertex` and pick a Vertex model from the
-   allowlist (e.g. `gemini-2.5-pro`).
+   allowlist (e.g. `gemini-3.8-flash`).
 
 ## 3. Configuring Amazon Bedrock
 

@@ -72,7 +72,7 @@ profile (`compatibleProfile`).
 | Z.AI          | `zai`        | `zai-api-key`        | `glm-5.1`                                           |
 | Bailian       | `bailian`    | `bailian-api-key`    | `qwen3-coder-plus`                                  |
 | OpenRouter    | `openrouter` | `openrouter-api-key` | `anthropic/claude-sonnet-latest`                    |
-| Google Gemini | `gemini`     | `gemini-api-key`     | `gemini-2.5-flash`                                  |
+| Google Gemini | `gemini`     | `gemini-api-key`     | `gemini-3.8-flash`                                  |
 | DeepSeek      | `deepseek`   | `deepseek-api-key`   | `deepseek-v4-flash`                                 |
 | Groq          | `groq`       | `groq-api-key`       | `llama-3.3-70b-versatile`                           |
 | Together AI   | `together`   | `together-api-key`   | `meta-llama/Llama-3.3-70B-Instruct-Turbo`           |
