@@ -103,6 +103,12 @@ jobs:
       # job runs both tests, so a red pin blocks the merge.
       - name: Test the build-publish run guards
         run: bash scripts/tests/test-build-publish-run-guards.sh
+      # Also here because the ruleset requires this job: this test pins notify-push-failure.yml,
+      # which Build & Publish and the side workflows call to report a failed push run on dev or
+      # main to the deploy channel, and runs its script against stub commands, so a red pin
+      # blocks the merge.
+      - name: Test the push failure notification
+        run: bash scripts/tests/test-notify-push-failure.sh
 
   # ─── sharded test suites ──────────────────────────────────────────────────
   # desktop-app, mcp-host and control-api are the slowest suites, so each one
