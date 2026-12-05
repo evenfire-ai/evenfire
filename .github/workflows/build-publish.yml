@@ -75,8 +75,9 @@ concurrency:
 # (build-push pushes per-arch digests, merge pushes the combined manifest
 # list). detect (runs the third-party paths-filter action) and notify-infra
 # get read-only, so a compromised action in those jobs cannot push images to
-# ghcr. detect, merge and notify-infra also get actions: read, which only lets
-# the superseded-run check list this workflow's runs.
+# ghcr. detect, merge and notify-infra also get actions: read (repo-wide Actions
+# read access). They use it only to list this workflow's runs: the superseded-run
+# check, and detect's base lookup.
 permissions:
   contents: read
 
