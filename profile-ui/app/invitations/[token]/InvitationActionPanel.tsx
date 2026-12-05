@@ -195,6 +195,7 @@ export function InvitationActionPanel(props: InvitationActionPanelProps) {
         <div className={props.oidcAvailable ? 'stack' : undefined}>
           <Button
             type="button"
+            variant={props.oidcAvailable ? 'secondary' : 'primary'}
             disabled={props.busy}
             onClick={props.onAcceptAction}
             onPointerDown={props.onAcceptAction}
