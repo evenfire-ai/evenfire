@@ -67,7 +67,8 @@ TAG_ENV = {
 }
 NOTIFY_IF = (
     "${{ !inputs.hotfix_images && "
-    "(github.event_name != 'workflow_dispatch' || inputs.build_all) }}"
+    "(github.event_name != 'workflow_dispatch' || inputs.build_all) && "
+    "needs.detect.outputs.superseded != 'true' }}"
 )
 PYYAML_GUARD = (
     "python3 -c 'import yaml' 2>/dev/null || python3 -m pip install --user --quiet pyyaml"
@@ -514,7 +515,10 @@ def case_latest_present_normally() -> None:
 def case_notify_if_exact() -> None:
     job = jobs(WF).get("notify-infra") or {}
     check(job.get("if") == NOTIFY_IF, f"notify-infra if: want {NOTIFY_IF!r}, got {job.get('if')!r}")
-    check(job.get("needs") == "merge", f"notify-infra must still need merge, got {job.get('needs')!r}")
+    check(
+        job.get("needs") == ["detect", "merge"],
+        f"notify-infra must need detect and merge, got {job.get('needs')!r}",
+    )
 
 
 # ─── ci-public.yml ──────────────────────────────────────────────────────────

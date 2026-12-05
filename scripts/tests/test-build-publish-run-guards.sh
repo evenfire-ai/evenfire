@@ -9,7 +9,10 @@
 #      (scripts/ci/check-superseded-publish.mjs): a run whose commit a newer green push run on dev
 #      already published builds nothing, and a check that cannot decide warns and publishes.
 #      The step body is also run against stub node and gh commands.
-#   4. The required Repo hygiene job runs this test and the check's unit tests, so a red pin
+#   4. notify-infra needs detect and is skipped when detect found the run superseded. It cannot
+#      rely on finding no built-image marker: download-artifact lists every attempt of the run,
+#      so a re-run of all jobs still finds the markers an earlier attempt uploaded.
+#   5. The required Repo hygiene job runs this test and the check's unit tests, so a red pin
 #      blocks the merge.
 #
 # Usage: test-build-publish-run-guards.sh [build-publish.yml ci-public.yml check-superseded-publish.mjs]
@@ -53,6 +56,10 @@ GUARD = [
   'esac'
 ].freeze
 FILTER_IF = "steps.base.outputs.force_all != 'true' && steps.base.outputs.superseded != 'true'".freeze
+SUPERSEDED_OUTPUT = "${{ steps.base.outputs.superseded }}".freeze
+NOTIFY_NEEDS = %w[detect merge].freeze
+NOTIFY_IF = "${{ !inputs.hotfix_images && (github.event_name != 'workflow_dispatch' || inputs.build_all) " \
+  "&& needs.detect.outputs.superseded != 'true' }}".freeze
 SCRIPT_REF = "export const CHECKED_REF = 'refs/heads/dev'".freeze
 CI_RUNS = [
   "node scripts/tests/run-node-test-files.mjs scripts/ci/check-superseded-publish.test.mjs",
@@ -145,6 +152,16 @@ group("Resolve build mode starts with the superseded-run check") do |errors|
   errors << "detect has continue-on-error" if detect.key?("continue-on-error")
   script = File.read(script_path)
   errors << "#{script_path} does not contain #{SCRIPT_REF.inspect}" unless script.lines.map(&:strip).include?(SCRIPT_REF)
+end
+
+group("notify-infra is skipped when detect found the run superseded") do |errors|
+  outputs = (jobs["detect"] || {})["outputs"] || {}
+  unless outputs["superseded"] == SUPERSEDED_OUTPUT
+    errors << "detect outputs.superseded is #{outputs["superseded"].inspect}, want #{SUPERSEDED_OUTPUT.inspect}"
+  end
+  notify = jobs["notify-infra"] || {}
+  errors << "notify-infra needs is #{notify["needs"].inspect}, want #{NOTIFY_NEEDS.inspect}" unless notify["needs"] == NOTIFY_NEEDS
+  errors << "notify-infra if is #{notify["if"].inspect}, want #{NOTIFY_IF.inspect}" unless notify["if"] == NOTIFY_IF
 end
 
 group("Repo hygiene runs this test and the check's unit tests") do |errors|
@@ -346,7 +363,14 @@ mutation 'Resolve build mode skipped on manual runs' 'Resolve build mode has an 
 mutation 'detect cannot read runs' 'detect permissions.actions is nil' workflow detect $'      actions: read\n' ''
 mutation 'the script checks main' "does not contain \"export const CHECKED_REF = 'refs/heads/dev'\"" script - "export const CHECKED_REF = 'refs/heads/dev'" "export const CHECKED_REF = 'refs/heads/main'"
 
-# 4. Repo hygiene runs the pin and the unit tests.
+# 4. notify-infra skips a superseded run.
+# shellcheck disable=SC2016 # literal ${{ }} from the workflow.
+mutation 'detect does not export superseded' 'detect outputs.superseded is nil' workflow detect $'      superseded: ${{ steps.base.outputs.superseded }}\n' ''
+mutation 'notify-infra does not need detect' 'notify-infra needs is "merge"' workflow notify-infra $'    needs: [detect, merge]\n' $'    needs: merge\n'
+# shellcheck disable=SC2016 # literal ${{ }} from the workflow.
+mutation 'notify-infra dispatches for a superseded run' 'notify-infra if is "${{ !inputs.hotfix_images && (github.event_name != '"'"'workflow_dispatch'"'"' || inputs.build_all) }}"' workflow notify-infra " && needs.detect.outputs.superseded != 'true'" ''
+
+# 5. Repo hygiene runs the pin and the unit tests.
 mutation 'this test removed from Repo hygiene' 'repo-hygiene runs "bash scripts/tests/test-build-publish-run-guards.sh" in 0 steps, want 1' ci repo-hygiene $'      - name: Test the build-publish run guards\n        run: bash scripts/tests/test-build-publish-run-guards.sh\n' ''
 mutation 'the unit tests may fail' 'has the keys ["continue-on-error", "name", "run"]' ci repo-hygiene $'      - name: Test the build-publish superseded-run check\n' $'      - name: Test the build-publish superseded-run check\n        continue-on-error: true\n'
 mutation 'the unit tests skipped' 'has the keys ["if", "name", "run"]' ci repo-hygiene $'      - name: Test the build-publish superseded-run check\n' $'      - name: Test the build-publish superseded-run check\n        if: false\n'

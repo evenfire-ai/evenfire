@@ -97,6 +97,7 @@ jobs:
       actions: read
     outputs:
       force_all: ${{ steps.base.outputs.force_all }}
+      superseded: ${{ steps.base.outputs.superseded }}
       channel-reader: ${{ steps.filter.outputs.channel-reader }}
       workflow-approval-request-reader: ${{ steps.filter.outputs.workflow-approval-request-reader }}
       control-api: ${{ steps.filter.outputs.control-api }}
@@ -259,7 +260,10 @@ jobs:
 
       # Skipped for a superseded run too: with no changed image and force_all
       # false, every "Select this image" picks build=false, so merge tags
-      # nothing and notify-infra finds no built image and does not dispatch.
+      # nothing. notify-infra is skipped on detect's superseded output, not on
+      # finding no built-image marker: download-artifact lists the artifacts of
+      # every attempt of the run, so a re-run of all jobs still finds the
+      # markers an earlier attempt uploaded.
       - name: Detect changed paths
         id: filter
         if: steps.base.outputs.force_all != 'true' && steps.base.outputs.superseded != 'true'
@@ -693,7 +697,7 @@ jobs:
     # `matrix` context is unavailable in a job-level `if`). This is a
     # deliberate choice, not an oversight: it preserves today's exact
     # behavior on an all-unchanged push. Every leg's steps skip, but the job
-    # itself still runs and succeeds, so notify-infra (needs: merge) still
+    # itself still runs and succeeds, so notify-infra (it needs merge) still
     # runs too and takes its own "no images built" no-op branch — exactly
     # what happens today when build-push is all-unchanged. Gating `merge` at
     # the job level instead would make an all-unchanged push SKIP the job
@@ -889,11 +893,14 @@ jobs:
     # sibling of merge instead of a dependent, download zero markers, and
     # take the "no images built" no-op branch below on every push that
     # actually built something — failing GREEN with no ghcr mirror and no
-    # clerum-dev apply.
-    needs: merge
+    # clerum-dev apply. It also needs detect for the superseded output.
+    needs: [detect, merge]
     # Never for a hotfix build: those images are main-only and reach prod
-    # through the infra repo's hotfix lane, not the dev deploy.
-    if: ${{ !inputs.hotfix_images && (github.event_name != 'workflow_dispatch' || inputs.build_all) }}
+    # through the infra repo's hotfix lane, not the dev deploy. Never for a
+    # run detect found superseded: the built-image markers of an earlier
+    # attempt are still in the run (kept for a day, and every attempt sees
+    # them), so it would dispatch this run's older commit.
+    if: ${{ !inputs.hotfix_images && (github.event_name != 'workflow_dispatch' || inputs.build_all) && needs.detect.outputs.superseded != 'true' }}
     steps:
       - name: Collect built-image markers
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
