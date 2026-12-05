@@ -3,7 +3,7 @@ import type { SlackMessageHandoff } from '../handoffServer'
 import { ChannelReader, type ChannelReaderOptions } from '../main'
 import type { MessageResponse } from '../rpcClient'
 import { awaitQueuedHandoffs } from '../testSupport/awaitQueuedHandoffs'
-import type { Message, ProviderTargetIdentity } from '../types'
+import type { ChannelAdapter, Message, ProviderTargetIdentity } from '../types'
 
 vi.hoisted(() => {
   process.env.CLERUM_HOST_REF = process.env.CLERUM_HOST_REF ?? 'test-host'
@@ -52,6 +52,9 @@ function target(name: string): ProviderTargetIdentity {
 }
 
 const SLACK_EVENT_ID = 'slack:T0FIXTURE:C0FIXTURE:client-msg-fixture-1'
+/** The notice main.ts sends for an approval command that does not mention the bot. */
+const SLACK_MENTION_NOTICE =
+  'Approval commands must mention this bot. Send it again starting with a mention of me, for example: @bot /approve'
 
 function slackHandoff(channelName: string): SlackMessageHandoff {
   return {
@@ -161,6 +164,47 @@ describe('ChannelReader provider event dedupe across CommunicationChannels', () 
       '[Main] Duplicate provider message ignored: provider:channels/telegram-b:telegram:-1009000:77',
     ])
     expect(providerEventLines(log)).toHaveLength(3)
+  })
+
+  it('answers a bare approval command in a shared Slack channel once: a redelivery gets no second notice', async () => {
+    const log = vi.spyOn(console, 'log').mockImplementation(() => undefined)
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    const rpc = rpcClient()
+    const sent: string[] = []
+    const adapter: ChannelAdapter = {
+      channelType: 'slack',
+      connect: vi.fn(async () => undefined),
+      disconnect: vi.fn(async () => undefined),
+      fetchMessages: vi.fn(async () => []),
+      sendMessage: vi.fn(async (_channelId: string, content: string) => {
+        sent.push(content)
+        return `sent-${sent.length}`
+      }),
+      editMessage: vi.fn(async () => undefined),
+    }
+    const reader = new ChannelReader({
+      rpcClient: rpc,
+      notificationDeliveryClient: null,
+      adapters: new Map([['slack', adapter]]),
+    })
+    awaitQueuedHandoffs(reader)
+    // C0FIXTURE is a channel, not a 1:1 DM: a command that does not mention the
+    // bot decides nothing and is answered with the mention notice.
+    const bare: SlackMessageHandoff = { ...slackHandoff('slack-a'), content: '/approve' }
+
+    await expect(reader.handleSlackHandoff(bare)).resolves.toEqual({ ok: true })
+    await expect(reader.handleSlackHandoff(bare)).resolves.toEqual({ ok: true })
+
+    expect(sent).toEqual([SLACK_MENTION_NOTICE])
+    expect(rpc.sendApproval).not.toHaveBeenCalled()
+    expect(rpc.sendMessage).not.toHaveBeenCalled()
+    expect(duplicateWarnings(warn)).toEqual([
+      `[Main] Duplicate provider message ignored: provider:channels/slack-a:${SLACK_EVENT_ID}`,
+    ])
+    // Liveness witness: both deliveries entered handleMessages, and the first
+    // was authorized before it got the notice.
+    expect(providerEventLines(log)).toHaveLength(2)
+    expect(rpc.authorizeProviderMessage).toHaveBeenCalledTimes(1)
   })
 
   it('keeps the target-free key for a provider message without a target', async () => {
