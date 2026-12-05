@@ -20,6 +20,43 @@ function ndjsonStream(lines: unknown[]): ReadableStream<Uint8Array> {
   })
 }
 
+describe('AuthClient.updateNotificationPreferences', () => {
+  beforeEach(() => {
+    vi.restoreAllMocks()
+  })
+
+  it('sends the opt-in marker in the preferences PUT body', async () => {
+    const saved = { preferredMedium: null, channelFallbackEnabled: true, verifiedMedia: [] }
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      statusText: 'OK',
+      headers: new Headers(),
+      text: async () => JSON.stringify(saved),
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const body = {
+      preferredMedium: null,
+      channelFallbackEnabled: true,
+      channelFallbackOptIn: true,
+    } as const
+
+    await expect(
+      new AuthClient().updateNotificationPreferences('session-token', body)
+    ).resolves.toEqual(saved)
+
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    const [requestUrl, init] = fetchMock.mock.calls[0] as [string, RequestInit]
+    expect(requestUrl).toBe('http://rest/api/v1/me/notification-preferences')
+    expect(init.method).toBe('PUT')
+    expect(JSON.parse(String(init.body))).toStrictEqual({
+      preferredMedium: null,
+      channelFallbackEnabled: true,
+      channelFallbackOptIn: true,
+    })
+  })
+})
+
 describe('AuthClient.openWorkflowNotificationStream', () => {
   beforeEach(() => {
     vi.restoreAllMocks()

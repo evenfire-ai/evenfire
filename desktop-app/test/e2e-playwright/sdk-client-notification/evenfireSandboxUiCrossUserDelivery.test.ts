@@ -28,6 +28,7 @@ import {
 import { E2E_EMAIL, EXT_API, RECIPE_NS, clearSession, launchAndLogin, loginAs } from '../workflowUi'
 import { expectDesktopSdkNotificationInBell } from './desktopSdkClientNotification'
 import {
+  enableChannelFallback,
   expireNotificationGraceWindow,
   fetchNotificationDeliveryRow,
   notificationGraceSecondsRemaining,
@@ -287,6 +288,8 @@ test.describe('Evenfire sandbox-ui — cross-user SDK notification delivery', ()
         expect(recipientId).toMatch(/^[0-9a-f-]{36}$/)
         ensureUserCanAccessAgent(recipientId, HOST_REF)
         resetUserNotificationPreferences(recipientId)
+        // The fallback is off without a preferences row: test2 opts in through the product PUT.
+        await enableChannelFallback(recipient.userToken, recipientId)
         purgeStaleSdkNotifications(recipientId)
         // Real challenge/confirm enrollment so the verified medium account exists.
         await enrollTelegramMedium(recipient.userToken, recipientId, TELEGRAM_BINDING)

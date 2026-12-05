@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { cleanup, render, screen } from '@testing-library/react'
+import { cleanup, render, screen, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import {
   DESKTOP_COMMANDS,
@@ -212,6 +212,119 @@ describe('SettingsPage', () => {
     }
     expect(screen.queryByRole('button', { name: /save|reset/i })).toBeNull()
     expect(screen.queryByRole('textbox')).toBeNull()
+  })
+
+  it('sends the opt-in marker only when the checkbox is turned on against the held value', async () => {
+    const renderChannelFallback = async (channelFallbackEnabled: boolean) => {
+      const onSave = vi.fn<SettingsPageProps['onSaveChannelNotificationPreferences']>(
+        async () => undefined
+      )
+      const user = userEvent.setup()
+      render(
+        <AuthContext.Provider value={makeAuthValue()}>
+          <SettingsPage
+            {...defaultSettingsProps}
+            channelNotificationPreferences={{
+              preferredMedium: null,
+              channelFallbackEnabled,
+              verifiedMedia: ['telegram', 'slack'],
+            }}
+            onSaveChannelNotificationPreferences={onSave}
+          />
+        </AuthContext.Provider>
+      )
+      await user.click(screen.getByRole('tab', { name: 'Notifications' }))
+      const section = within(screen.getByRole('region', { name: 'Channel fallback' }))
+      const checkbox = section.getByRole('checkbox', {
+        name: 'Allow Telegram/Slack fallback when desktop delivery is unavailable',
+      }) as HTMLInputElement
+      return { onSave, user, section, checkbox }
+    }
+
+    // Held false: checking the box sends the marker.
+    {
+      const { onSave, user, section, checkbox } = await renderChannelFallback(false)
+      expect(checkbox.checked).toBe(false)
+      await user.click(checkbox)
+      await user.click(section.getByRole('button', { name: 'Save changes' }))
+      expect(onSave).toHaveBeenCalledTimes(1)
+      expect(onSave.mock.calls[0]![0]).toStrictEqual({
+        preferredMedium: null,
+        channelFallbackEnabled: true,
+        channelFallbackOptIn: true,
+      })
+      cleanup()
+    }
+
+    // Held true: a medium-only save does not send the marker.
+    {
+      const { onSave, user, section, checkbox } = await renderChannelFallback(true)
+      expect(checkbox.checked).toBe(true)
+      await user.selectOptions(
+        section.getByRole('combobox', { name: 'Preferred fallback channel' }),
+        'slack'
+      )
+      await user.click(section.getByRole('button', { name: 'Save changes' }))
+      expect(onSave).toHaveBeenCalledTimes(1)
+      expect(onSave.mock.calls[0]![0]).toStrictEqual({
+        preferredMedium: 'slack',
+        channelFallbackEnabled: true,
+      })
+      cleanup()
+    }
+
+    // Held true: unchecking sends false without the marker.
+    {
+      const { onSave, user, section, checkbox } = await renderChannelFallback(true)
+      await user.click(checkbox)
+      await user.click(section.getByRole('button', { name: 'Save changes' }))
+      expect(onSave).toHaveBeenCalledTimes(1)
+      expect(onSave.mock.calls[0]![0]).toStrictEqual({
+        preferredMedium: null,
+        channelFallbackEnabled: false,
+      })
+      cleanup()
+    }
+
+    // Held true: unchecking then checking again leaves nothing to save.
+    {
+      const { onSave, user, section, checkbox } = await renderChannelFallback(true)
+      await user.click(checkbox)
+      expect(section.getByRole('button', { name: 'Save changes' })).toBeTruthy()
+      await user.click(checkbox)
+      expect(checkbox.checked).toBe(true)
+      expect(section.queryByRole('button', { name: 'Save changes' })).toBeNull()
+      expect(onSave).not.toHaveBeenCalled()
+    }
+  })
+
+  it('the fallback checkbox shows the loaded server value', async () => {
+    const user = userEvent.setup()
+    const renderWith = (channelFallbackEnabled: boolean) => (
+      <AuthContext.Provider value={makeAuthValue()}>
+        <SettingsPage
+          {...defaultSettingsProps}
+          channelNotificationPreferences={{
+            preferredMedium: null,
+            channelFallbackEnabled,
+            verifiedMedia: ['telegram'],
+          }}
+        />
+      </AuthContext.Provider>
+    )
+    const { rerender } = render(renderWith(true))
+    await user.click(screen.getByRole('tab', { name: 'Notifications' }))
+    const checkboxName = 'Allow Telegram/Slack fallback when desktop delivery is unavailable'
+
+    expect((screen.getByRole('checkbox', { name: checkboxName }) as HTMLInputElement).checked).toBe(
+      true
+    )
+
+    rerender(renderWith(false))
+
+    expect((screen.getByRole('checkbox', { name: checkboxName }) as HTMLInputElement).checked).toBe(
+      false
+    )
   })
 
   it('opens Shortcuts when requested by a registered command', () => {

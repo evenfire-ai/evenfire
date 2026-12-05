@@ -38,6 +38,8 @@ const ACCOUNT_B: TelegramMediumBinding = {
 const PREFERRED_ACCOUNT_SELECT = '#preferred-notification-account'
 const NO_EXTERNAL_CHANNELS_NOTE =
   'No external channels are connected. Connect one under Social channels.'
+const PLUGIN_NOTIFICATION_FALLBACK_LABEL = 'Also send plugin notifications to my external channel'
+const PLUGIN_NOTIFICATION_FALLBACK_ON_TOAST = 'External delivery of plugin notifications turned on.'
 
 async function loginProfileUi(page: Page): Promise<void> {
   // profile-ui uses a real email+password sign-in (LoginPanel), not a dev login.
@@ -143,6 +145,21 @@ function storedPreferredAccountId(userId: string): string {
       FROM user_notification_preferences
      WHERE user_id = ${sqlLiteral(userId)};
   `)
+}
+
+/** The stored fallback value as text, or '' when the user has no preferences row. */
+function storedChannelFallbackEnabled(userId: string): string {
+  return profilesSql(`
+    SELECT COALESCE(channel_fallback_enabled::text, '')
+      FROM user_notification_preferences
+     WHERE user_id = ${sqlLiteral(userId)};
+  `)
+}
+
+function pluginNotificationFallbackCheckbox(page: Page) {
+  // The label element also holds the description, so the accessible name contains
+  // this text rather than equalling it.
+  return page.getByRole('checkbox', { name: PLUGIN_NOTIFICATION_FALLBACK_LABEL })
 }
 
 function resetNotificationPreferences(userId: string): void {
@@ -289,7 +306,8 @@ test.describe.serial('Profile UI preferred delivery account picker (Telegram)', 
         )
       expect((await preferredOptionLabels(profilePage)).length).toBe(3)
 
-      // Default is Automatico (most-recent by backend COALESCE) until the user picks.
+      // Default is Automatico (backend routes to the most recently verified active
+      // account) until the user picks.
       await expect(preferredAccountSelect(profilePage)).toHaveValue('')
       expect(storedPreferredAccountId(userId)).toBe('')
 
@@ -389,7 +407,8 @@ test.describe.serial('Profile UI preferred delivery account picker (Telegram)', 
         .toEqual(['Automatic (most recent channel)', preferredAccountOptionLabel(ACCOUNT_B)])
       await expect(preferredAccountSelect(profilePage)).toHaveValue('')
 
-      // With only B left, B is the de-facto default delivery channel (backend COALESCE),
+      // With only B left, B is the de-facto default delivery channel (backend routes to the
+      // most recently verified active account),
       // while the UI still shows Automatico until an explicit pick.
       const remainingLabels = await preferredOptionLabels(profilePage)
       expect(remainingLabels).not.toContainEqual(preferredAccountOptionLabel(ACCOUNT_A))
@@ -459,6 +478,63 @@ test.describe.serial('Profile UI preferred delivery account picker (Telegram)', 
       if (userId) resetNotificationPreferences(userId)
       cleanupTelegramMediumBinding(ACCOUNT_A)
       cleanupTelegramMediumBinding(ACCOUNT_B)
+      teardownFakeTelegram()
+    }
+  })
+
+  test('plugin notification fallback: off by default, turning it on persists', async ({
+    browser,
+  }) => {
+    // Fail-fast: same bounded fixture waits as the scenarios above.
+    test.setTimeout(240_000)
+    const profileUiBaseUrl = requireProfileUiBaseUrl()
+    let profilePage: Page | null = null
+    let userId = ''
+
+    try {
+      await clearSession()
+      removeTelegramCommunicationChannel()
+      cleanupTelegramMediumBinding(ACCOUNT_A)
+
+      await prepareFakeTelegram()
+      const session = await loginAs(E2E_EMAIL)
+      userId = session.userId
+      resetNotificationPreferences(userId)
+      await enrollTelegramMedium(session.userToken, userId, ACCOUNT_A)
+
+      nameEnrolledAccounts(userId)
+      profilePage = await browser.newPage({ baseURL: profileUiBaseUrl })
+      await loginProfileUi(profilePage)
+      await openApprovalChannels(profilePage, profileUiBaseUrl)
+
+      // No preferences row: the fallback is off by default.
+      expect(storedChannelFallbackEnabled(userId)).toBe('')
+      expect(storedPreferredAccountId(userId)).toBe('')
+      const fallbackCheckbox = pluginNotificationFallbackCheckbox(profilePage)
+      await expect(fallbackCheckbox).toBeVisible({ timeout: 30_000 })
+      await expect(fallbackCheckbox).toBeEnabled()
+      await expect(fallbackCheckbox).not.toBeChecked()
+
+      // Turning it on sends the opt-in marker; a PUT without it would be refused
+      // with 409 and leave the user without a preferences row.
+      await fallbackCheckbox.click()
+      await expect(profilePage.getByText(PLUGIN_NOTIFICATION_FALLBACK_ON_TOAST)).toBeVisible({
+        timeout: 30_000,
+      })
+      await expect(fallbackCheckbox).toBeChecked()
+      await expect
+        .poll(() => storedChannelFallbackEnabled(userId), {
+          timeout: 30_000,
+          intervals: [500, 1_000, 2_000],
+          message: 'turning the plugin notification fallback on should persist true',
+        })
+        .toBe('true')
+      // The toggle does not send a preferred account, so none is stored.
+      expect(storedPreferredAccountId(userId)).toBe('')
+    } finally {
+      if (profilePage) await profilePage.close().catch(() => undefined)
+      if (userId) resetNotificationPreferences(userId)
+      cleanupTelegramMediumBinding(ACCOUNT_A)
       teardownFakeTelegram()
     }
   })

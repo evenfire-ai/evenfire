@@ -354,11 +354,12 @@ export async function disableVerifiedMediumAccount(params: {
     const disabled = (result.rowCount ?? 0) > 0
     if (disabled) {
       // Lifecycle cleanup: if this account was the user's preferred delivery
-      // instance, clear it so routing degrades to the automatic default instead
-      // of silently blocking delivery under the strict (no-fallback) policy.
+      // instance, clear both the preferred account and the preferred medium, so
+      // routing goes to the user's most recently verified active account until
+      // the user picks again. Rows naming another account or none are untouched.
       await db.query(
         `UPDATE user_notification_preferences
-            SET preferred_account_id = NULL, updated_at = NOW()
+            SET preferred_account_id = NULL, preferred_medium = NULL, updated_at = NOW()
           WHERE user_id = $1 AND preferred_account_id = $2`,
         [params.userId, params.accountId]
       )

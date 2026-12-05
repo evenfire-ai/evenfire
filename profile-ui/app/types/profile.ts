@@ -74,6 +74,11 @@ export type NotificationPreferences = {
 
 export type UpdateNotificationPreferencesInput = {
   preferredMedium: NotificationPreferenceMedium | null
-  preferredAccountId: string | null
+  // An absent key keeps the stored preferred account.
+  preferredAccountId?: string | null
   channelFallbackEnabled: boolean
+  // Sent only by a user action that turns the channel fallback on; the server
+  // refuses `channelFallbackEnabled: true` without it unless the stored value
+  // is already true.
+  channelFallbackOptIn?: true
 }

@@ -4,6 +4,7 @@ import { useEffect, useMemo, useState } from 'react'
 import { useRouter } from 'next/navigation'
 import { SingleValueEditDialog } from '@clerum/frontend-components'
 import { Button } from '@components/Button'
+import { CheckboxField } from '@components/CheckboxField'
 import { useProfileAccess } from '@components/ProfileAccessContext'
 import { ProfileBodySkeleton } from '@components/ProfileBodySkeleton'
 import { ProfileShell } from '@components/ProfileShell'
@@ -38,6 +39,7 @@ export function ApprovalChannelsContent() {
   const [error, setError] = useState('')
   const [editingPreferred, setEditingPreferred] = useState(false)
   const [preferredEditError, setPreferredEditError] = useState('')
+  const [fallbackError, setFallbackError] = useState('')
 
   const activeAccounts = useMemo(() => {
     const authorizedTargetIds = new Set(targets.map(target => target.id))
@@ -110,10 +112,39 @@ export function ApprovalChannelsContent() {
     } catch (err) {
       const message = err instanceof Error ? err.message : ''
       setPreferredEditError(
-        message.includes('preferred_account_not_found')
-          ? 'That channel is no longer available. Pick another or leave Automatic.'
-          : 'Could not update the preferred channel.'
+        message.includes('channel_fallback_opt_in_required')
+          ? 'Your notification settings changed since this page loaded. Cancel, refresh the page, and try again.'
+          : message.includes('preferred_account_not_found')
+            ? 'That channel is no longer available. Pick another or leave Automatic.'
+            : 'Could not update the preferred channel.'
       )
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function changeChannelFallback(nextEnabled: boolean) {
+    if (!preferences) return
+    setBusy(true)
+    setFallbackError('')
+    try {
+      // No preferredAccountId key: the server keeps the stored account. The
+      // opt-in marker is sent only when this click turns the fallback on.
+      const next = await updateNotificationPreferences({
+        preferredMedium: preferences.preferredMedium,
+        channelFallbackEnabled: nextEnabled,
+        ...(nextEnabled ? { channelFallbackOptIn: true } : {}),
+      })
+      setPreferences(next)
+      showToast(
+        nextEnabled
+          ? 'External delivery of plugin notifications turned on.'
+          : 'External delivery of plugin notifications turned off.',
+        { tone: 'success' }
+      )
+    } catch {
+      // The failure is shown inline; the checkbox keeps the last server value.
+      setFallbackError('Could not update external delivery of plugin notifications.')
     } finally {
       setBusy(false)
     }
@@ -171,6 +202,24 @@ export function ApprovalChannelsContent() {
                 </div>
               </div>
             )}
+          </section>
+        ) : null}
+
+        {state === 'ready' && preferences ? (
+          <section className="section settings-section">
+            <h2 className="section-title">Plugin notifications</h2>
+            <CheckboxField
+              checked={preferences.channelFallbackEnabled}
+              disabled={busy}
+              label="Also send plugin notifications to my external channel"
+              description="Plugin notifications go to the Desktop app first. When this is on, a notification the Desktop app does not confirm in time is also sent to your preferred channel. Approval notifications are not affected."
+              onChange={event => void changeChannelFallback(event.target.checked)}
+            />
+            {fallbackError ? (
+              <div className="message message--error" role="alert">
+                {fallbackError}
+              </div>
+            ) : null}
           </section>
         ) : null}
 

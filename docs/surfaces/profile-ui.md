@@ -82,7 +82,9 @@ for what breaks without it.
 - `/channels/[network]` — Social channels and provider connect/verification
   for Telegram, Slack, and Teams.
 - `/settings` → `/settings/profile`; `/settings/approval-channels` — preferred
-  approval-channel settings.
+  approval-channel settings, and the plugin notification fallback control
+  (**Also send plugin notifications to my external channel**), which is off by
+  default.
 - `/members`, `/members/[userId]`, and `/members/invite` — team membership
   management.
 - `/connected-accounts` — linked-account preferences.
