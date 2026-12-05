@@ -98,6 +98,11 @@ jobs:
       # so :latest and the dev pins cannot move back. A red test blocks the merge.
       - name: Test the build-publish superseded-run check
         run: node scripts/tests/run-node-test-files.mjs scripts/ci/check-superseded-publish.test.mjs
+      # Also here because the ruleset requires this job: this test pins build-publish.yml's job
+      # timeouts, its one-run-per-branch concurrency and the superseded-run check, and that this
+      # job runs both tests, so a red pin blocks the merge.
+      - name: Test the build-publish run guards
+        run: bash scripts/tests/test-build-publish-run-guards.sh
 
   # ─── sharded test suites ──────────────────────────────────────────────────
   # desktop-app, mcp-host and control-api are the slowest suites, so each one

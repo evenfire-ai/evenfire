@@ -1,0 +1,357 @@
+#!/usr/bin/env bash
+# Pins the guards that keep Build & Publish (build-publish.yml) from stalling dev's builds or
+# moving :latest and the dev pins back:
+#   1. Every job sets timeout-minutes. Runs wait for each other (one per branch), so one hung job
+#      under GitHub's 6-hour default would hold every later dev build.
+#   2. The workflow-level concurrency block runs one run per workflow and ref and never cancels
+#      a run in progress, so two runs cannot finish out of order.
+#   3. "Resolve build mode" starts with the superseded-run check
+#      (scripts/ci/check-superseded-publish.mjs): a run whose commit a newer green push run on dev
+#      already published builds nothing, and a check that cannot decide warns and publishes.
+#      The step body is also run against stub node and gh commands.
+#   4. The required Repo hygiene job runs this test and the check's unit tests, so a red pin
+#      blocks the merge.
+#
+# Usage: test-build-publish-run-guards.sh [build-publish.yml ci-public.yml check-superseded-publish.mjs]
+# With paths it checks only those files. Without them it checks the repository's files, then
+# applies mutations to copies and requires the check to fail on each one.
+set -euo pipefail
+
+REPO_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd -P)"
+WORK="$(mktemp -d)"
+trap 'rm -rf "$WORK"' EXIT
+
+if [ "$#" -ne 0 ] && [ "$#" -ne 3 ]; then
+  echo "usage: $0 [build-publish.yml ci-public.yml check-superseded-publish.mjs]" >&2
+  exit 2
+fi
+WORKFLOW="${1:-$REPO_ROOT/.github/workflows/build-publish.yml}"
+CI_PUBLIC="${2:-$REPO_ROOT/.github/workflows/ci-public.yml}"
+SCRIPT="${3:-$REPO_ROOT/scripts/ci/check-superseded-publish.mjs}"
+for f in "$WORKFLOW" "$CI_PUBLIC" "$SCRIPT"; do
+  [ -f "$f" ] || { echo "FAIL - file not found: $f" >&2; exit 1; }
+done
+
+# The static check. Prints `ok   - <group>` per passing group and `FAIL - <group>: <message>`
+# per violation.
+cat >"$WORK/check.rb" <<'RUBY'
+require "yaml"
+
+TIMEOUTS = { "detect" => 10, "build-push" => 45, "merge" => 15, "notify-infra" => 10 }.freeze
+MAX_TIMEOUT = 60
+GROUP = "${{ github.workflow }}-${{ github.ref }}".freeze
+GUARD = [
+  'verdict="$(node scripts/ci/check-superseded-publish.mjs --repo "$REPO" --ref "$GITHUB_REF" --sha "$GITHUB_SHA")" || verdict="error"',
+  'case "$verdict" in',
+  'superseded)',
+  'echo "force_all=false" >> "$GITHUB_OUTPUT"',
+  'echo "superseded=true" >> "$GITHUB_OUTPUT"',
+  'exit 0',
+  ';;',
+  'publish) ;;',
+  '*) echo "::warning::The superseded-run check did not answer; publishing as before." ;;',
+  'esac'
+].freeze
+FILTER_IF = "steps.base.outputs.force_all != 'true' && steps.base.outputs.superseded != 'true'".freeze
+SCRIPT_REF = "export const CHECKED_REF = 'refs/heads/dev'".freeze
+CI_RUNS = [
+  "node scripts/tests/run-node-test-files.mjs scripts/ci/check-superseded-publish.test.mjs",
+  "bash scripts/tests/test-build-publish-run-guards.sh"
+].freeze
+
+$failed = false
+def group(label)
+  errors = []
+  yield errors
+  if errors.empty?
+    puts "ok   - #{label}"
+  else
+    $failed = true
+    errors.each { |e| puts "FAIL - #{label}: #{e}" }
+  end
+end
+
+workflow_path, ci_path, script_path = ARGV
+doc = YAML.load_file(workflow_path)
+jobs = doc.fetch("jobs")
+
+group("every job has a timeout") do |errors|
+  jobs.each do |id, job|
+    limit = job["timeout-minutes"]
+    if limit.nil?
+      errors << "job #{id} has no timeout-minutes"
+      next
+    end
+    unless limit.is_a?(Integer) && limit.between?(1, MAX_TIMEOUT)
+      errors << "job #{id} timeout-minutes is #{limit.inspect}, want an integer from 1 to #{MAX_TIMEOUT}"
+    end
+    if TIMEOUTS.key?(id) && limit != TIMEOUTS[id]
+      errors << "job #{id} timeout-minutes is #{limit.inspect}, want #{TIMEOUTS[id]}"
+    end
+    # A job that may fail lets the run go on after its timeout as if it had passed.
+    errors << "job #{id} has continue-on-error" if job.key?("continue-on-error")
+  end
+  (TIMEOUTS.keys - jobs.keys).each { |id| errors << "no job #{id}" }
+end
+
+group("one run per branch, never cancelled") do |errors|
+  block = doc["concurrency"]
+  if block.nil?
+    errors << "no workflow-level concurrency block"
+  elsif !block.is_a?(Hash)
+    errors << "concurrency is #{block.inspect}, want a group and cancel-in-progress"
+  else
+    errors << "concurrency group is #{block["group"].inspect}, want #{GROUP.inspect}" unless block["group"] == GROUP
+    unless block.key?("cancel-in-progress") && block["cancel-in-progress"] == false
+      errors << "concurrency cancel-in-progress is #{block["cancel-in-progress"].inspect}, want false"
+    end
+    extra = block.keys - %w[group cancel-in-progress]
+    errors << "concurrency has other keys: #{extra}" unless extra.empty?
+  end
+  jobs.each { |id, job| errors << "job #{id} sets its own concurrency" if job.key?("concurrency") }
+end
+
+group("Resolve build mode starts with the superseded-run check") do |errors|
+  detect = jobs["detect"] || {}
+  steps = detect.fetch("steps", [])
+  perms = detect["permissions"] || {}
+  # The check lists this workflow's runs; without actions: read every call fails and the check
+  # only ever warns.
+  errors << "detect permissions.actions is #{perms["actions"].inspect}, want \"read\"" unless perms["actions"] == "read"
+  resolve = steps.select { |s| s["name"] == "Resolve build mode" }
+  if resolve.length != 1
+    errors << "want one detect step 'Resolve build mode', found #{resolve.length}"
+  else
+    step = resolve.first
+    errors << "Resolve build mode id is #{step["id"].inspect}, want \"base\"" unless step["id"] == "base"
+    errors << "Resolve build mode has an if: #{step["if"].inspect}" if step.key?("if")
+    errors << "Resolve build mode has continue-on-error" if step.key?("continue-on-error")
+    env = step["env"] || {}
+    errors << "Resolve build mode env REPO is #{env["REPO"].inspect}" unless env["REPO"] == "${{ github.repository }}"
+    errors << "Resolve build mode env GH_TOKEN is #{env["GH_TOKEN"].inspect}" unless env["GH_TOKEN"] == "${{ github.token }}"
+    commands = step["run"].to_s.lines.map(&:strip).reject { |l| l.empty? || l.start_with?("#") }
+    want = ["set -euo pipefail"] + GUARD
+    unless commands.first(want.length) == want
+      errors << "Resolve build mode does not start with set -euo pipefail and then the superseded-run check; " \
+        "its first commands are #{commands.first(want.length).inspect}"
+    end
+  end
+  filter = steps.select { |s| s["name"] == "Detect changed paths" }
+  if filter.length != 1
+    errors << "want one detect step 'Detect changed paths', found #{filter.length}"
+  elsif filter.first["if"] != FILTER_IF
+    errors << "Detect changed paths if is #{filter.first["if"].inspect}, want #{FILTER_IF.inspect}"
+  end
+  errors << "detect has continue-on-error" if detect.key?("continue-on-error")
+  script = File.read(script_path)
+  errors << "#{script_path} does not contain #{SCRIPT_REF.inspect}" unless script.lines.map(&:strip).include?(SCRIPT_REF)
+end
+
+group("Repo hygiene runs this test and the check's unit tests") do |errors|
+  ci_jobs = YAML.load_file(ci_path).fetch("jobs")
+  hygiene = ci_jobs["repo-hygiene"] || {}
+  CI_RUNS.each do |command|
+    holders = ci_jobs.select { |_, job| job.fetch("steps", []).any? { |s| s["run"] == command } }.keys
+    errors << "#{command.inspect} runs in #{holders}, want only [\"repo-hygiene\"]" unless holders == ["repo-hygiene"]
+    mine = hygiene.fetch("steps", []).select { |s| s["run"] == command }
+    errors << "repo-hygiene runs #{command.inspect} in #{mine.length} steps, want 1" unless mine.length == 1
+    mine.each do |s|
+      errors << "the repo-hygiene step #{s["name"].inspect} has the keys #{s.keys.sort}, want [\"name\", \"run\"]" unless s.keys.sort == %w[name run]
+    end
+  end
+end
+
+exit($failed ? 1 : 0)
+RUBY
+
+# The behaviour check: run the "Resolve build mode" body the way the runner does, with stub
+# node and gh commands on PATH and only the env the body reads.
+FAKE_SHA=0123456789abcdef0123456789abcdef01234567
+mkdir -p "$WORK/stubs"
+cat >"$WORK/stubs/node" <<'SH'
+#!/bin/sh
+printf 'node %s\n' "$*" >>"$STUB_LOG"
+case "$STUB_NODE_MODE" in
+  superseded) echo superseded ;;
+  publish) echo publish ;;
+  unknown) echo maybe ;;
+  crash) echo 'TypeError: stub crash' >&2; exit 1 ;;
+esac
+SH
+# An empty run list: a push with no green run before it builds everything.
+cat >"$WORK/stubs/gh" <<'SH'
+#!/bin/sh
+printf 'gh %s\n' "$*" >>"$STUB_LOG"
+SH
+chmod +x "$WORK/stubs/node" "$WORK/stubs/gh"
+
+run_resolve() { # <body file> <stub node mode> <event>; leaves out, outputs and stub.log in $WORK
+  : >"$WORK/outputs"
+  : >"$WORK/stub.log"
+  env -i PATH="$WORK/stubs:/usr/bin:/bin" HOME="$WORK" \
+    GITHUB_OUTPUT="$WORK/outputs" GITHUB_SHA="$FAKE_SHA" GITHUB_REF=refs/heads/dev \
+    EVENT="$3" BUILD_ALL=false REPO=evenfire-ai/evenfire BRANCH=dev \
+    STUB_NODE_MODE="$2" STUB_LOG="$WORK/stub.log" \
+    bash --noprofile --norc -eo pipefail "$1" >"$WORK/out" 2>&1
+}
+
+check_behaviour() { # <build-publish.yml>
+  local body="$WORK/resolve.sh" failed=0 rc want_argv
+  if ! RUBYOPT=--disable=gems ruby -ryaml -e '
+      steps = ((YAML.load_file(ARGV[0])["jobs"] || {})["detect"] || {})["steps"] || []
+      step = steps.find { |s| s["name"] == "Resolve build mode" }
+      abort("no Resolve build mode run body") unless step && step["run"].is_a?(String)
+      File.write(ARGV[1], step["run"])
+    ' "$1" "$body" 2>"$WORK/extract.err"; then
+    echo "FAIL - behaviour: $(cat "$WORK/extract.err")"
+    return 1
+  fi
+  bfail() { echo "FAIL - behaviour: $*"; failed=1; }
+
+  # A push run, and a manual run (a re-run of an old build_all on dev): both must stop.
+  local event
+  want_argv="node scripts/ci/check-superseded-publish.mjs --repo evenfire-ai/evenfire --ref refs/heads/dev --sha $FAKE_SHA"
+  for event in push workflow_dispatch; do
+    rc=0; run_resolve "$body" superseded "$event" || rc=$?
+    [ "$rc" -eq 0 ] || bfail "a superseded $event run must end the step green, it exited $rc: $(head -3 "$WORK/out")"
+    [ "$(cat "$WORK/outputs")" = "$(printf 'force_all=false\nsuperseded=true')" ] ||
+      bfail "a superseded $event run must write force_all=false and superseded=true only, wrote: $(tr '\n' ' ' <"$WORK/outputs")"
+    ! grep -q '^gh ' "$WORK/stub.log" || bfail "a superseded $event run must stop before the base lookup, but it called gh"
+    [ "$(head -1 "$WORK/stub.log")" = "$want_argv" ] ||
+      bfail "the check must run first as '$want_argv', the first call was '$(head -1 "$WORK/stub.log")'"
+  done
+
+  rc=0; run_resolve "$body" publish push || rc=$?
+  [ "$rc" -eq 0 ] || bfail "a publishing push run exited $rc: $(head -3 "$WORK/out")"
+  grep -q '^gh run list' "$WORK/stub.log" || bfail "a publishing push run must go on to the base lookup"
+  [ "$(cat "$WORK/outputs")" = "force_all=true" ] ||
+    bfail "a publishing push run with no green run before it must write force_all=true, wrote: $(tr '\n' ' ' <"$WORK/outputs")"
+
+  rc=0; run_resolve "$body" publish workflow_dispatch || rc=$?
+  [ "$rc" -eq 0 ] || bfail "a publishing manual run exited $rc: $(head -3 "$WORK/out")"
+  [ "$(cat "$WORK/outputs")" = "force_all=true" ] ||
+    bfail "a publishing manual run must write force_all=true, wrote: $(tr '\n' ' ' <"$WORK/outputs")"
+  ! grep -q '::warning::' "$WORK/out" || bfail "a publishing run printed a warning: $(grep '::warning::' "$WORK/out")"
+
+  local mode label
+  for mode in crash unknown; do
+    case "$mode" in
+      crash) label="a check that crashes" ;;
+      *) label="a check with an unknown answer" ;;
+    esac
+    rc=0; run_resolve "$body" "$mode" workflow_dispatch || rc=$?
+    [ "$rc" -eq 0 ] || bfail "$label must warn and publish, the step exited $rc: $(head -3 "$WORK/out")"
+    grep -q '::warning::' "$WORK/out" || bfail "$label must print a ::warning::"
+    [ "$(cat "$WORK/outputs")" = "force_all=true" ] ||
+      bfail "$label must publish as before (force_all=true), wrote: $(tr '\n' ' ' <"$WORK/outputs")"
+  done
+
+  [ "$failed" -eq 0 ] && echo "ok   - behaviour: Resolve build mode stops a superseded run and fails open"
+  return "$failed"
+}
+
+run_check() { # <build-publish.yml> <ci-public.yml> <check-superseded-publish.mjs>
+  local rc=0
+  RUBYOPT=--disable=gems ruby -ryaml "$WORK/check.rb" "$1" "$2" "$3" || rc=1
+  check_behaviour "$1" || rc=1
+  return "$rc"
+}
+
+if ! run_check "$WORKFLOW" "$CI_PUBLIC" "$SCRIPT"; then
+  echo "FAIL - the files above break the Build & Publish run guards" >&2
+  exit 1
+fi
+
+if [ "$#" -eq 3 ]; then
+  echo "ok   - explicit paths: mutation cases skipped"
+  exit 0
+fi
+
+# Mutations: each is applied to a copy of one file and the check must fail on it. A mutation
+# whose old text is not in the named job is itself a failure, so the cases cannot silently stop
+# applying when the files change.
+cat >"$WORK/mutate.rb" <<'RUBY'
+src, dst, job, old, new = ARGV
+text = File.read(src)
+# job "-" targets the whole file (workflow-level keys, or the script).
+segment = job == "-" ? text : text[/^  #{Regexp.escape(job)}:\n.*?(?=^  \S|\z)/m]
+abort("job #{job} not found") unless segment
+abort("old text not found in #{job}: #{old.inspect}") unless segment.include?(old)
+# Block forms: a String replacement would read the backslashes in shell text as back-references.
+File.write(dst, text.sub(segment) { segment.sub(old) { new } })
+RUBY
+
+MUTATIONS_FAILED=0
+mutation() { # <name> <expected violation substring> <workflow|ci|script> <job or -> <old> <new>
+  local name="$1" want="$2" target="$3" job="$4" old="$5" new="$6" src out
+  local wf="$WORKFLOW" ci="$CI_PUBLIC" sc="$SCRIPT"
+  case "$target" in
+    workflow) src="$WORKFLOW"; wf="$WORK/mutated-build-publish.yml" ;;
+    ci) src="$CI_PUBLIC"; ci="$WORK/mutated-ci-public.yml" ;;
+    script) src="$SCRIPT"; sc="$WORK/mutated-check-superseded-publish.mjs" ;;
+    *) echo "FAIL - mutation '$name' names an unknown target $target" >&2; MUTATIONS_FAILED=$((MUTATIONS_FAILED + 1)); return ;;
+  esac
+  local dst
+  case "$target" in workflow) dst="$wf" ;; ci) dst="$ci" ;; script) dst="$sc" ;; esac
+  if ! out="$(RUBYOPT=--disable=gems ruby "$WORK/mutate.rb" "$src" "$dst" "$job" "$old" "$new" 2>&1)"; then
+    echo "FAIL - mutation '$name' did not apply: $out" >&2
+    MUTATIONS_FAILED=$((MUTATIONS_FAILED + 1))
+    return
+  fi
+  if run_check "$wf" "$ci" "$sc" >"$WORK/mutated.out" 2>&1; then
+    echo "FAIL - mutation '$name' passed the check" >&2
+    MUTATIONS_FAILED=$((MUTATIONS_FAILED + 1))
+  elif ! grep -qF -- "$want" "$WORK/mutated.out"; then
+    echo "FAIL - mutation '$name' was rejected for another reason, want '$want': $(grep '^FAIL' "$WORK/mutated.out" | head -3)" >&2
+    MUTATIONS_FAILED=$((MUTATIONS_FAILED + 1))
+  else
+    echo "ok   - mutation '$name' is rejected with '$want'"
+  fi
+}
+
+# 1. Job timeouts.
+mutation 'detect without a timeout' 'job detect has no timeout-minutes' workflow detect $'    timeout-minutes: 10\n' ''
+mutation 'build-push without a timeout' 'job build-push has no timeout-minutes' workflow build-push $'    timeout-minutes: 45\n' ''
+mutation 'merge back at the 6-hour default' 'job merge timeout-minutes is 360, want an integer from 1 to 60' workflow merge 'timeout-minutes: 15' 'timeout-minutes: 360'
+mutation 'notify-infra without a timeout' 'job notify-infra has no timeout-minutes' workflow notify-infra $'    timeout-minutes: 10\n' ''
+mutation 'build-push timeout raised' 'job build-push timeout-minutes is 60, want 45' workflow build-push 'timeout-minutes: 45' 'timeout-minutes: 60'
+mutation 'a new job without a timeout' 'job extra has no timeout-minutes' workflow notify-infra $'          echo "dispatched images-published for: $IMAGES"\n' $'          echo "dispatched images-published for: $IMAGES"\n\n  extra:\n    runs-on: ubuntu-latest\n    steps:\n      - run: "true"\n'
+mutation 'a timed-out job may fail' 'job merge has continue-on-error' workflow merge $'    timeout-minutes: 15\n' $'    timeout-minutes: 15\n    continue-on-error: true\n'
+
+# 2. One run per branch.
+mutation 'concurrency cancels in progress' 'concurrency cancel-in-progress is true, want false' workflow - $'  cancel-in-progress: false\n' $'  cancel-in-progress: true\n'
+mutation 'concurrency without cancel-in-progress' 'concurrency cancel-in-progress is nil, want false' workflow - $'  cancel-in-progress: false\n' ''
+# shellcheck disable=SC2016 # literal ${{ }} and shell text from the workflow.
+mutation 'concurrency group per run' 'concurrency group is "${{ github.workflow }}-${{ github.run_id }}"' workflow - $'  group: ${{ github.workflow }}-${{ github.ref }}\n' $'  group: ${{ github.workflow }}-${{ github.run_id }}\n'
+# shellcheck disable=SC2016 # literal ${{ }} and shell text from the workflow.
+mutation 'concurrency group without the ref' 'concurrency group is "${{ github.workflow }}"' workflow - $'  group: ${{ github.workflow }}-${{ github.ref }}\n' $'  group: ${{ github.workflow }}\n'
+mutation 'concurrency block removed' 'no workflow-level concurrency block' workflow - $'concurrency:\n  group: ${{ github.workflow }}-${{ github.ref }}\n  cancel-in-progress: false\n' ''
+mutation 'a job-level concurrency' 'job merge sets its own concurrency' workflow merge $'    timeout-minutes: 15\n' $'    timeout-minutes: 15\n    concurrency:\n      group: merge\n      cancel-in-progress: true\n'
+
+# 3. The superseded-run check.
+# shellcheck disable=SC2016 # the workflow text holds literal shell variables.
+GUARD_TEXT=$'          verdict="$(node scripts/ci/check-superseded-publish.mjs --repo "$REPO" --ref "$GITHUB_REF" --sha "$GITHUB_SHA")" || verdict="error"\n'
+mutation 'superseded check removed' 'does not start with set -euo pipefail and then the superseded-run check' workflow detect "$GUARD_TEXT" ''
+mutation 'superseded check removed (behaviour)' 'the check must run first' workflow detect "$GUARD_TEXT" $'          verdict=publish\n'
+# shellcheck disable=SC2016
+mutation 'the manual-run exit ahead of the check' 'a superseded workflow_dispatch run must write force_all=false and superseded=true only' workflow detect $'          set -euo pipefail\n          # A run must not publish' $'          set -euo pipefail\n          if [ "$EVENT" != "push" ]; then echo "force_all=true" >> "$GITHUB_OUTPUT"; exit 0; fi\n          # A run must not publish'
+mutation 'a superseded run goes on to build' 'a superseded push run must stop before the base lookup' workflow detect $'              echo "superseded=true" >> "$GITHUB_OUTPUT"\n              exit 0\n' $'              echo "superseded=true" >> "$GITHUB_OUTPUT"\n'
+mutation 'a crashed check fails the step' 'a check that crashes must warn and publish, the step exited 1' workflow detect ' || verdict="error"' ''
+mutation 'an unknown answer is read as superseded' 'a check with an unknown answer must publish as before' workflow detect $'            publish) ;;\n            *) echo' $'            publish) ;;\n            *) echo "superseded=true" >> "$GITHUB_OUTPUT"; echo'
+# shellcheck disable=SC2016 # literal ${{ }} and shell text from the workflow.
+mutation 'the check is told another ref' 'the check must run first as' workflow detect '--ref "$GITHUB_REF"' '--ref refs/heads/main'
+mutation 'a superseded run still diffs' 'Detect changed paths if is "steps.base.outputs.force_all != '"'"'true'"'"'"' workflow detect " && steps.base.outputs.superseded != 'true'" ''
+mutation 'Resolve build mode may fail' 'Resolve build mode has continue-on-error' workflow detect $'        id: base\n' $'        id: base\n        continue-on-error: true\n'
+mutation 'Resolve build mode skipped on manual runs' 'Resolve build mode has an if:' workflow detect $'        id: base\n' $'        id: base\n        if: github.event_name == \'push\'\n'
+mutation 'detect cannot read runs' 'detect permissions.actions is nil' workflow detect $'      actions: read\n' ''
+mutation 'the script checks main' "does not contain \"export const CHECKED_REF = 'refs/heads/dev'\"" script - "export const CHECKED_REF = 'refs/heads/dev'" "export const CHECKED_REF = 'refs/heads/main'"
+
+# 4. Repo hygiene runs the pin and the unit tests.
+mutation 'this test removed from Repo hygiene' 'repo-hygiene runs "bash scripts/tests/test-build-publish-run-guards.sh" in 0 steps, want 1' ci repo-hygiene $'      - name: Test the build-publish run guards\n        run: bash scripts/tests/test-build-publish-run-guards.sh\n' ''
+mutation 'the unit tests may fail' 'has the keys ["continue-on-error", "name", "run"]' ci repo-hygiene $'      - name: Test the build-publish superseded-run check\n' $'      - name: Test the build-publish superseded-run check\n        continue-on-error: true\n'
+mutation 'the unit tests skipped' 'has the keys ["if", "name", "run"]' ci repo-hygiene $'      - name: Test the build-publish superseded-run check\n' $'      - name: Test the build-publish superseded-run check\n        if: false\n'
+
+if [ "$MUTATIONS_FAILED" -ne 0 ]; then
+  echo "FAIL - $MUTATIONS_FAILED mutation case(s) did not behave" >&2
+  exit 1
+fi
