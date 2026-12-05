@@ -181,12 +181,12 @@ prepare-release.mjs ──► release-prep commit ──► tag vX.Y.Z
      jobs, ends green without building anything; its "Resolve build mode"
      step names the newer run. "Re-run failed jobs" and a single-job re-run
      do not run that step again, so each manifest merge and the infra
-     dispatch check again: the failed legs still rebuild, the merge pushes
-     `sha-<7 chars>` only, and the dispatch is skipped. So do not re-run a
-     replaced or older run: once a newer run has succeeded it publishes
-     nothing to `:latest`, and while it waits it can replace the waiting run
-     for `dev`'s tip. Push again, or run the workflow on `dev` with
-     `build_all`.
+     dispatch check again: the failed legs still rebuild, each manifest
+     merge still pushes `sha-<7 chars>` but not `:latest`, and the dispatch
+     is skipped. So do not re-run a replaced or older run: once a newer run
+     has succeeded, the re-run does not move `:latest` or the dev pins, and
+     while it waits it can replace the waiting run for `dev`'s tip. Push
+     again, or run the workflow on `dev` with `build_all`.
      If the check cannot decide, for example on a GitHub API error, it prints
      a warning and each job goes on as if the run were not superseded:
      - On a push run, "Resolve build mode" goes on to look up the last push

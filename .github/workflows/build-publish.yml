@@ -56,8 +56,9 @@ on:
 # diffs against the last push whose run succeeded. A replaced manual run must be
 # started again. Do not re-run a replaced or older run: once a newer push run
 # has succeeded, that run already published its commit, so the re-run is
-# superseded and moves neither :latest nor the dev pins (see Resolve build mode;
-# merge and notify-infra check again for a partial re-run), and while it waits
+# superseded. It moves neither :latest nor the dev pins (see Resolve build mode;
+# merge and notify-infra check again for a partial re-run), but a partial
+# re-run still rebuilds its failed legs and pushes sha-<7> tags. While it waits
 # it can replace a newer waiting run. Push again or run build_all on dev
 # instead.
 #
@@ -212,17 +213,19 @@ jobs:
           # runs start out of order. The script checks refs/heads/dev only, so
           # main's hotfix and build_all runs go on as before. It runs before
           # the manual-run exit below, so a re-run of an old build_all on dev
-          # stops too. A superseded run builds nothing and ends green; the
-          # script prints why. If the check cannot decide (an API error, an
-          # unexpected answer, a crash), it warns and the step goes on as it
-          # did before the check existed, so the check alone never stops a run
-          # that would have published without it. It does not keep a push run
-          # going through a GitHub API outage: the base lookup below calls the
-          # API too, and a failed lookup fails this step, so the run builds
+          # stops too. A run this step finds superseded builds nothing and ends
+          # green; the script prints why. If the check cannot decide (an API
+          # error, an unexpected answer, a crash), it warns and the step goes on
+          # as it did before the check existed, so the check alone never stops a
+          # run that would have published without it. It does not keep a push
+          # run going through a GitHub API outage: the base lookup below calls
+          # the API too, and a failed lookup fails this step, so the run builds
           # nothing and the next push's run builds its images. A manual run
           # makes no base lookup and builds everything.
           # A partial re-run does not run this step again, so merge and
-          # notify-infra run the same check before they publish.
+          # notify-infra run the same check before they publish. A superseded
+          # partial re-run still rebuilds its failed legs and pushes their
+          # sha-<7> tags; it withholds only :latest and the infra dispatch.
           verdict="$(node scripts/ci/check-superseded-publish.mjs --repo "$REPO" --ref "$GITHUB_REF" --sha "$GITHUB_SHA")" || verdict="error"
           case "$verdict" in
             superseded)
@@ -269,12 +272,12 @@ jobs:
           echo "force_all=false" >> "$GITHUB_OUTPUT"
           echo "base=$BASE" >> "$GITHUB_OUTPUT"
 
-      # Skipped for a superseded run too: with no changed image and force_all
-      # false, every "Select this image" picks build=false, so merge tags
-      # nothing. notify-infra is skipped on detect's superseded output, not on
-      # finding no built-image marker: download-artifact lists the artifacts of
-      # every attempt of the run, so a re-run of all jobs still finds the
-      # markers an earlier attempt uploaded.
+      # Skipped when Resolve build mode finds the run superseded too: with no
+      # changed image and force_all false, every "Select this image" picks
+      # build=false, so merge tags nothing. notify-infra is skipped on detect's
+      # superseded output, not on finding no built-image marker:
+      # download-artifact lists the artifacts of every attempt of the run, so a
+      # re-run of all jobs still finds the markers an earlier attempt uploaded.
       - name: Detect changed paths
         id: filter
         if: steps.base.outputs.force_all != 'true' && steps.base.outputs.superseded != 'true'
@@ -692,7 +695,7 @@ jobs:
 
   # Combines the two per-arch digests from build-push into one multi-platform
   # manifest list per image, and pushes the sha-<7> tag plus latest (a hotfix
-  # build or a superseded run pushes sha-<7> only). This is
+  # build, or a superseded partial re-run, pushes sha-<7> only). This is
   # also where the built-image marker now lives (moved from build-push): the
   # marker means "this image is real", which is only true once the manifest
   # list exists — a lone amd64 or arm64 digest is not a publishable image.

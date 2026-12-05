@@ -94,9 +94,8 @@ jobs:
         if: (github.event_name == 'pull_request' && github.base_ref == 'dev') || (github.event_name == 'merge_group' && github.event.merge_group.base_ref == 'refs/heads/dev')
         run: bash scripts/tests/test-validate-release-version-bumps.sh
       # Also here because the ruleset requires this job: build-publish.yml's detect, merge and
-      # notify-infra jobs use this script to stop a run whose commit a newer push run on dev
-      # already published, so :latest and the dev pins cannot move back. A red test blocks the
-      # merge.
+      # notify-infra jobs use this script to keep a run whose commit a newer push run on dev
+      # already published from moving :latest and the dev pins back. A red test blocks the merge.
       - name: Test the build-publish superseded-run check
         run: node scripts/tests/run-node-test-files.mjs scripts/ci/check-superseded-publish.test.mjs
       # Also here because the ruleset requires this job: this test pins build-publish.yml's job

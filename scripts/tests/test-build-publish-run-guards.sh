@@ -7,7 +7,8 @@
 #      a run in progress, so two runs cannot finish out of order.
 #   3. "Resolve build mode" starts with the superseded-run check
 #      (scripts/ci/check-superseded-publish.mjs): a run whose commit a newer green push run on dev
-#      already published builds nothing, and a check that cannot decide warns and publishes.
+#      already published builds nothing when this step finds it, and a check that cannot decide
+#      warns and goes on.
 #      The step body is also run against stub node and gh commands.
 #   4. notify-infra needs detect and is skipped when detect found the run superseded. It cannot
 #      rely on finding no built-image marker: download-artifact lists every attempt of the run,
