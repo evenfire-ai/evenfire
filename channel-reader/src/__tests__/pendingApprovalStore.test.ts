@@ -2014,4 +2014,45 @@ describe('T50: storePendingApproval retires only the entries of the same Communi
       }
     }
   )
+
+  it.each([
+    ['one Slack CommunicationChannel twice', 'slack-a', true],
+    ['two Slack CommunicationChannels', 'slack-b', false],
+  ] as const)(
+    '%s in one thread: the second prompt retires the first exactly when both share a session',
+    async (_label, secondName, sameSession) => {
+      const h = harness()
+      const prompt1 = await triggerWaiting(
+        h,
+        () => h.reader.handleSlackHandoff(slackThreadHandoff('trigger-1', 'run tool 1', true)),
+        'task-1',
+        'approval-1',
+        'U0FIXTUREUSER'
+      )
+      const second = slackThreadHandoff('trigger-2', 'run tool 2', true)
+      await triggerWaiting(
+        h,
+        () =>
+          h.reader.handleSlackHandoff({
+            ...second,
+            providerTarget: { ...second.providerTarget, communicationChannelName: secondName },
+          }),
+        'task-2',
+        'approval-2',
+        'U0FIXTUREUSER'
+      )
+      expect(storedEntries(h)).toBe(sameSession ? 1 : 2)
+
+      const press = await deliverAndCollect(h, () =>
+        h.reader.handleSlackHandoff(slackThreadHandoff('press-1', approveButton(prompt1), false))
+      )
+      if (sameSession) {
+        // Liveness witness: the press reached the handler, which answered it.
+        expect(press.map(reply => reply.content)).toEqual([NO_PENDING_REPLY])
+        expect(decisions(h)).toEqual([])
+      } else {
+        expect(decisions(h)).toEqual([['approve', 'approval-1']])
+      }
+    }
+  )
 })
