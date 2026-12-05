@@ -32,8 +32,10 @@ root with code changes since the previous release. It syncs each
 `package-lock.json` and regenerates `external-rest-api/src/releaseManifest.ts`,
 so one change carries the counters and the Desktop version. The roots are the
 `packageRoots` in `scripts/prettier/paths.mjs`, and a change counts only for its
-innermost root. `packages/jwt-key-policy/` counts for the roots that declare it
-as a `file:` dependency. Rerunning it for the same release bumps nothing more.
+innermost root. A shared runtime package (`packages/jwt-key-policy/`,
+`packages/desktop-app-links/`, the `SHARED_RUNTIME_PACKAGES` in
+`scripts/release/service-counter-roots.mjs`) counts for the roots that declare
+it as a `file:` dependency. Rerunning it for the same release bumps nothing more.
 
 A release `X.Y.0` runs this step unless you pass `--no-service-counters`. The
 version alone does not say where a patch release (`X.Y.Z`, Z > 0) is cut, so

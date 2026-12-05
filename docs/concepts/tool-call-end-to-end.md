@@ -44,7 +44,8 @@ what is waiting:
 ```
 
 The prompt surfaces wherever the user already is — inline Approve/Deny buttons on
-Telegram (or `/approve <target>`), a Slack Approve button, or the desktop app's
+Telegram (or `/approve <target>`; in a group it must address the bot, e.g.
+`/approve@<bot> <target>`), a Slack Approve button, or the desktop app's
 in-chat gate; pending approvals survive pod restarts.
 
 ## Related

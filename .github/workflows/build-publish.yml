@@ -262,6 +262,7 @@ jobs:
             external-rest-api:
               - 'external-rest-api/**'
               - 'packages/jwt-key-policy/**'
+              - 'packages/desktop-app-links/**'
             host-context-controller:
               - 'host-context-controller/**'
               - 'packages/workflow-recipe-capability-policy/**'
@@ -295,6 +296,7 @@ jobs:
             workflow-recipes:
               - 'workflow-recipes/**'
               - 'packages/action-context-contracts/**'
+              - 'packages/desktop-app-links/**'
               - 'packages/workflow-runtime-core/**'
               - 'packages/workflow-sdk/**'
               - 'packages/workflow-recipe-capability-policy/**'

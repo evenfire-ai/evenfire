@@ -102,12 +102,21 @@ See [Releases and upgrades](docs/deploy/releases-and-upgrades.md).
   matrix. desktop-app, mcp-host and control-api run their tests in shard jobs
   behind one gate job each, which carries the service's
   `Build / test / typecheck (<service>)` check.
-- CI also gates dependency advisories: `npm audit` for every lockfile against
-  a reviewed baseline, a check of the React copy bundled inside `next`, and a
-  Trivy scan of the Next.js app images. Lockfile scanners cannot see the
-  React inside `next`. See
-  [dependency scanning](docs/testing/dependency-scanning.md) for why, and for
-  what to do when one of these checks fails.
+- Pull requests that touch `desktop-app` also run the desktop suite a second
+  time with a stall after every React Scheduler task
+  (`.github/workflows/desktop-scheduler-stall.yml`). It catches tests that read
+  an effect's result before the effect has run. Those tests otherwise fail
+  only now and then. See "Tests that read an effect too early" in
+  [desktop-app/README.md](desktop-app/README.md).
+- CI also runs three dependency checks; none is a required check. `npm audit`
+  checks every lockfile against a reviewed baseline on every pull request. A
+  check of the React copy bundled inside `next` and a Trivy scan of the
+  Next.js app images run from
+  `.github/workflows/side-next-app-supply-chain.yml`: on a pull request only
+  when it changes the Next.js apps or their other inputs, and in full on every
+  push to `dev` and `main`. Lockfile scanners cannot see the React inside
+  `next`. See [dependency scanning](docs/testing/dependency-scanning.md) for
+  why, and for what to do when one of these checks fails.
 
 ## Desktop App (Electron)
 
