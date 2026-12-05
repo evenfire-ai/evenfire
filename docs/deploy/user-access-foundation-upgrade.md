@@ -172,7 +172,7 @@ SELECT t.id, t.provider, t.model
 ```
 
 Logout revokes only the token it receives. A V1 token issued before a team
-switch stays valid until its own expiry (at most 7 days, 604800 s), as on `dev`. A new
+switch stays valid until its own expiry (30 days by default, 2592000 s). A new
 Desktop build against the old External REST removes a rejected stored token as
 before this release.
 
@@ -287,17 +287,12 @@ before this release.
   - Rows the old image inserts after the migration Job and until the rollout
     completes keep `enabled_managed_by = 'operator'`: the catalog prune never
     touches them, which is the safe side.
-- `0138` treats every V1 session issued at or before the second of a user's
-  `password_set_at` as issued before that password event, and rejects it. The
-  previous release kept existing sessions when a password was set or changed,
-  and a V1 session lasts 7 days (604800 s). So a user whose password was set or
-  changed within 7 days before the migration loses the sessions issued up to
-  that second and must sign in again. If the release serving before the
-  migration predates the seven-day V1 lifetime, its sessions last 12 hours and
-  only password changes in the 12 hours before the migration are affected. This includes the session issued in the same second
-  when a first password was set from an invitation, and the session from which
-  a user changed their password in Profile UI. No other session is affected by
-  the backfill.
+- `0138` rejects V1 sessions issued at or before the second of a user's
+  `password_set_at`. The prior tagged release used a 12-hour default V1
+  lifetime. Development deployments that adopted the seven-day default before
+  `0138` could have a seven-day window. Affected users must sign in again,
+  including when the session was issued in the same second as the password
+  event. The 30-day default was introduced after this migration.
 - `0141_gfs_resource_changed_notify` creates (or replaces) the function
   `gfs_resource_changed_notify()` and the `AFTER INSERT OR UPDATE OR DELETE`
   row trigger of the same name on the existing table `gfs_resources`, in one
@@ -495,8 +490,8 @@ also blocks acceptance even when the 0158 receipt exists.
   still recorded and budgeted by user, recipe, Host and LLM secret.
 - A Google user who has only a pending invitation gets a session without a team
   until they accept the invitation.
-- Users who set or changed their password in the 7 days before the migration
-  must sign in again (see the `0138` bullet above).
+- Users with a session affected by a password event before the migration must
+  sign in again (see the `0138` bullet above).
 
 ## Variables this release does not read
 
