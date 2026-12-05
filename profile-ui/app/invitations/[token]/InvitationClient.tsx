@@ -474,6 +474,15 @@ export function InvitationClient({
           </div>
         ) : null}
 
+        {oidcMethod && providerSignInOffered ? (
+          <form method="post" action={PROFILE_ROUTES.oidcStart}>
+            <input type="hidden" name="invitationToken" value={invitationToken} />
+            <Button type="submit" className="cu-btn--block">
+              Continue with {oidcMethod.label}
+            </Button>
+          </form>
+        ) : null}
+
         {panelMode === 'link-error' ? (
           <InvitationActionPanel mode="link-error" loginHref={profileLoginHref} />
         ) : panelMode === 'password-updated' ? (
@@ -527,15 +536,6 @@ export function InvitationClient({
             oidcAvailable={Boolean(oidcMethod && providerSignInOffered)}
           />
         )}
-
-        {oidcMethod && providerSignInOffered ? (
-          <form method="post" action={PROFILE_ROUTES.oidcStart}>
-            <input type="hidden" name="invitationToken" value={invitationToken} />
-            <Button type="submit" className="cu-btn--block">
-              Continue with {oidcMethod.label}
-            </Button>
-          </form>
-        ) : null}
       </section>
     </main>
   )

@@ -113,8 +113,8 @@ describe('InvitationClient provider sign-in', () => {
     await expectConfigurationFetchedOnce()
     const signIn = screen.getByRole('link', { name: 'Sign in' })
     expect(signIn.getAttribute('href')).toBe(PROFILE_ROUTES.login({}))
-    // Below the action panel.
-    expect(signIn.compareDocumentPosition(form) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    // Above the action panel.
+    expect(form.compareDocumentPosition(signIn) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
     expect(form.getAttribute('action')).toBe(PROFILE_ROUTES.oidcStart)
     expect(form.getAttribute('method')?.toLowerCase()).toBe('post')
     expect(button.getAttribute('type')).toBe('submit')
@@ -145,6 +145,10 @@ describe('InvitationClient provider sign-in', () => {
       const { button, form } = await findProviderForm()
       await expectConfigurationFetchedOnce()
       expect(panelControl()).toBeInTheDocument()
+      if (mode === 'accept') {
+        const accept = panelControl()
+        expect(form.compareDocumentPosition(accept) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+      }
       const fields = form.querySelectorAll<HTMLInputElement>('input')
       expect(fields, mode).toHaveLength(1)
       expect(fields[0]?.type, mode).toBe('hidden')
