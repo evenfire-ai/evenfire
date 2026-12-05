@@ -499,11 +499,40 @@ describe('main approval-mode writers and approvals over HTTP', () => {
     expect(stored?.approval_mode).toBe('auto')
   })
 
-  it('a messaging approval-mode command stores the mode through main admission', async () => {
+  /** Posts one channel message through main's runtime route. */
+  async function postChannelMessage(
+    baseUrl: string,
+    channel: { type: 'slack' | 'email'; id: string; sender: string },
+    body: Record<string, unknown>,
+    query = ''
+  ) {
+    return fetch(`${baseUrl}/v1/runtime/messages${query}`, {
+      method: 'POST',
+      headers: {
+        'x-clerum-edge-caller': 'channel-reader',
+        'x-clerum-edge-host-ref': HOST,
+        'x-clerum-edge-channel-type': channel.type,
+        'x-clerum-edge-channel-id': channel.id,
+        'x-clerum-edge-sender': channel.sender,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({
+        channelType: channel.type,
+        channelId: channel.id,
+        threadId: 'thread-1',
+        sender: channel.sender,
+        timestamp: new Date().toISOString(),
+        ...body,
+      }),
+    })
+  }
+
+  it('a Slack approval-mode text is a task through main admission and stores nothing', async () => {
     fake.primaryKeySlot = 'claude-api-key'
     const loaded = await loadMain()
     const { MessageQueue } = await import('../queue')
-    loaded.main.mainRpcTestSeams.setMessageQueue(new MessageQueue())
+    const queue = new MessageQueue()
+    loaded.main.mainRpcTestSeams.setMessageQueue(queue)
     await loaded.main.onHostChange(
       host({
         approval: {
@@ -514,27 +543,49 @@ describe('main approval-mode writers and approvals over HTTP', () => {
       })
     )
     const harness = await startServer(loaded)
+    const setApprovalMode = vi.spyOn(loaded.agent.getConversationManager(), 'setApprovalMode')
 
-    const res = await fetch(`${harness.baseUrl}/v1/runtime/messages`, {
-      method: 'POST',
-      headers: {
-        'x-clerum-edge-caller': 'channel-reader',
-        'x-clerum-edge-host-ref': HOST,
-        'x-clerum-edge-channel-type': 'slack',
-        'x-clerum-edge-channel-id': 'C1',
-        'x-clerum-edge-sender': 'slack-user',
-        'content-type': 'application/json',
-      },
-      body: JSON.stringify({
-        content: 'approval-mode auto',
-        channelType: 'slack',
-        channelId: 'C1',
-        threadId: 'thread-1',
-        sender: 'slack-user',
-        messageId: 'msg-mode-1',
-        timestamp: new Date().toISOString(),
-      }),
+    const res = await postChannelMessage(
+      harness.baseUrl,
+      { type: 'slack', id: 'C1', sender: 'slack-user' },
+      { content: 'approval-mode auto', messageId: 'msg-mode-1' },
+      '?async=true'
+    )
+
+    expect(res.status).toBe(200)
+    const body = (await res.json()) as { success: boolean; taskId?: string }
+    expect(body).toMatchObject({ success: true, taskId: expect.any(String) })
+    expect(queue.getTask(body.taskId!)).toMatchObject({
+      sourceMessage: { channelType: 'slack', content: 'approval-mode auto' },
     })
+    expect(setApprovalMode).not.toHaveBeenCalled()
+  })
+
+  it('an email approval-mode command stores the mode through main admission', async () => {
+    fake.primaryKeySlot = 'claude-api-key'
+    const loaded = await loadMain()
+    const { MessageQueue } = await import('../queue')
+    loaded.main.mainRpcTestSeams.setMessageQueue(new MessageQueue())
+    await loaded.main.onHostChange(
+      host({
+        approval: {
+          defaultPolicy: 'channel_users',
+          channels: { email: { enabled: true, allowModeChange: true } },
+          modeCeiling: 'auto',
+        },
+      })
+    )
+    const harness = await startServer(loaded)
+
+    const res = await postChannelMessage(
+      harness.baseUrl,
+      { type: 'email', id: 'inbox-1', sender: 'mail-user@example.test' },
+      {
+        content: 'approval-mode auto\n',
+        messageId: 'msg-mode-1',
+        metadata: { subject: 'approval-mode auto', body: '' },
+      }
+    )
 
     expect(res.status).toBe(200)
     expect(await res.json()).toMatchObject({
@@ -545,9 +596,9 @@ describe('main approval-mode writers and approvals over HTTP', () => {
     const { serializeSessionKey } = await import('../session')
     const stored = loaded.agent.getConversationManager().getSessionByKey(
       serializeSessionKey({
-        userId: 'slack-user',
-        channelType: 'slack',
-        channelId: 'C1',
+        userId: 'mail-user@example.test',
+        channelType: 'email',
+        channelId: 'inbox-1',
         threadId: 'thread-1',
       })
     )

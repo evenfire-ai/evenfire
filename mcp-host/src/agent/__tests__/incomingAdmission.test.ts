@@ -752,6 +752,25 @@ describe('approval mode writers at admission', () => {
     for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true })
   })
 
+  /**
+   * An approval-mode text from Telegram, Slack or Teams is an ordinary
+   * message: it is dispatched as written and stores nothing.
+   */
+  async function expectOrdinaryMessage(
+    live: ApprovalConfigSnapshot,
+    sent: IncomingMessage
+  ): Promise<void> {
+    const manager = new ConversationManager()
+    const setApprovalMode = vi.spyOn(manager, 'setApprovalMode')
+    const { admit, spies } = admitWith(manager, live)
+    const response = await admit(sent)
+    expect(response).toMatchObject({ success: true, taskId: 't-1' })
+    expect(spies.dispatch).toHaveBeenCalledTimes(1)
+    expect(spies.dispatch.mock.calls[0]?.[0].content).toBe(sent.content)
+    expect(setApprovalMode).not.toHaveBeenCalled()
+    expect(manager.getStore().listByPrefix('')).toHaveLength(0)
+  }
+
   it('stores auto from a first message that also carries a model, before the turn', async () => {
     const manager = new ConversationManager()
     const info = vi.spyOn(logger, 'info').mockImplementation(() => undefined)
@@ -901,10 +920,10 @@ describe('approval mode writers at admission', () => {
     const { admit, spies } = admitWith(manager)
     const response = await admit(
       message({
-        channelType: 'slack',
-        channelId: 'C1',
+        channelType: 'email',
+        channelId: 'inbox-1',
         threadId: 'thread-1',
-        sender: 'slack-user',
+        sender: 'mail-user@example.test',
         content: '  Approval-Mode auto  ',
       })
     )
@@ -916,27 +935,39 @@ describe('approval mode writers at admission', () => {
       response: 'Approval mode is auto. Effective mode is auto.',
     })
     const key = serializeSessionKey({
-      userId: 'slack-user',
-      channelType: 'slack',
-      channelId: 'C1',
+      userId: 'mail-user@example.test',
+      channelType: 'email',
+      channelId: 'inbox-1',
       threadId: 'thread-1',
     })
     const conv = manager.getSessionByKey(key)
     expect(conv?.state).toBe(ConversationState.Idle)
     expect(conv?.turns).toEqual([])
     expect(conv?.approval_mode).toBe('auto')
-    expect(conv?.channel_type).toBe('slack')
+    expect(conv?.channel_type).toBe('email')
+
+    // The same text from Slack is an ordinary message.
+    await expectOrdinaryMessage(
+      OPEN_CEILING,
+      message({
+        channelType: 'slack',
+        channelId: 'C1',
+        threadId: 'thread-1',
+        sender: 'slack-user',
+        content: '  Approval-Mode auto  ',
+      })
+    )
   })
 
-  it('stores allow-all on Teams when allowModeChange is true', async () => {
+  it('stores allow-all on email when allowModeChange is true', async () => {
     const manager = new ConversationManager()
     const { admit, spies } = admitWith(manager, OPEN_CEILING)
     const response = await admit(
       message({
-        channelType: 'teams',
-        channelId: 'team-1',
-        sender: 'teams-user',
-        messageId: 'msg-teams-open',
+        channelType: 'email',
+        channelId: 'inbox-1',
+        sender: 'mail-user@example.test',
+        messageId: 'msg-email-open',
         content: 'approval-mode allow-all',
       })
     )
@@ -948,19 +979,58 @@ describe('approval mode writers at admission', () => {
     expect(
       manager.getSessionByKey(
         serializeSessionKey({
-          userId: 'teams-user',
-          channelType: 'teams',
-          channelId: 'team-1',
+          userId: 'mail-user@example.test',
+          channelType: 'email',
+          channelId: 'inbox-1',
           threadId: 'chat-1',
         })
       )?.approval_mode
     ).toBe('allow_all')
+
+    // The same text from Teams is an ordinary message.
+    await expectOrdinaryMessage(
+      OPEN_CEILING,
+      message({
+        channelType: 'teams',
+        channelId: 'team-1',
+        sender: 'teams-user',
+        messageId: 'msg-teams-open',
+        content: 'approval-mode allow-all',
+      })
+    )
   })
 
   it('stores manual when allowModeChange is false', async () => {
     const manager = new ConversationManager()
     const { admit, spies } = admitWith(manager, UNSET_CHANNELS)
-    const slack = await admit(
+    const email = await admit(
+      message({
+        channelType: 'email',
+        channelId: 'inbox-1',
+        sender: 'mail-user@example.test',
+        content: 'approval-mode allow-all',
+      })
+    )
+    expect(spies.dispatch).not.toHaveBeenCalled()
+    expect(email).toMatchObject({
+      success: true,
+      response:
+        'Approval mode is manual. Effective mode is manual. This channel is limited to manual.',
+    })
+    expect(
+      manager.getSessionByKey(
+        serializeSessionKey({
+          userId: 'mail-user@example.test',
+          channelType: 'email',
+          channelId: 'inbox-1',
+          threadId: 'chat-1',
+        })
+      )?.approval_mode
+    ).toBe('manual')
+
+    // The same text from Slack or Teams is an ordinary message.
+    await expectOrdinaryMessage(
+      UNSET_CHANNELS,
       message({
         channelType: 'slack',
         channelId: 'C1',
@@ -968,7 +1038,8 @@ describe('approval mode writers at admission', () => {
         content: 'approval-mode allow-all',
       })
     )
-    const teams = await admit(
+    await expectOrdinaryMessage(
+      UNSET_CHANNELS,
       message({
         channelType: 'teams',
         channelId: 'team-1',
@@ -977,40 +1048,9 @@ describe('approval mode writers at admission', () => {
         content: 'approval-mode allow-all',
       })
     )
-    expect(spies.dispatch).not.toHaveBeenCalled()
-    expect(slack).toMatchObject({
-      success: true,
-      response:
-        'Approval mode is manual. Effective mode is manual. This channel is limited to manual.',
-    })
-    expect(teams).toMatchObject({
-      success: true,
-      response:
-        'Approval mode is manual. Effective mode is manual. This channel is limited to manual.',
-    })
-    expect(
-      manager.getSessionByKey(
-        serializeSessionKey({
-          userId: 'slack-user',
-          channelType: 'slack',
-          channelId: 'C1',
-          threadId: 'chat-1',
-        })
-      )?.approval_mode
-    ).toBe('manual')
-    expect(
-      manager.getSessionByKey(
-        serializeSessionKey({
-          userId: 'teams-user',
-          channelType: 'teams',
-          channelId: 'team-1',
-          threadId: 'chat-1',
-        })
-      )?.approval_mode
-    ).toBe('manual')
   })
 
-  it('raises Telegram but keeps email manual when allowModeChange is absent', async () => {
+  it('dispatches the Telegram text and keeps email manual when allowModeChange is absent', async () => {
     const manager = new ConversationManager()
     const absent: ApprovalConfigSnapshot = {
       effective: OPEN_CEILING.effective,
@@ -1039,11 +1079,21 @@ describe('approval mode writers at admission', () => {
         content: 'approval-mode allow-all',
       })
     )
-    expect(spies.dispatch).not.toHaveBeenCalled()
-    expect(telegram).toMatchObject({
-      success: true,
-      response: 'Approval mode is allow_all. Effective mode is allow_all.',
-    })
+    // Telegram: an ordinary message. Email: the command, still off by default.
+    expect(spies.dispatch).toHaveBeenCalledTimes(1)
+    expect(spies.dispatch.mock.calls[0]?.[0].channelType).toBe('telegram')
+    expect(spies.dispatch.mock.calls[0]?.[0].content).toBe('approval-mode allow-all')
+    expect(telegram).toMatchObject({ success: true, taskId: 't-1' })
+    expect(
+      manager.getSessionByKey(
+        serializeSessionKey({
+          userId: 'tg-user',
+          channelType: 'telegram',
+          channelId: 'tg-1',
+          threadId: 'chat-1',
+        })
+      )
+    ).toBeUndefined()
     expect(email).toMatchObject({
       success: true,
       response:
@@ -1064,18 +1114,18 @@ describe('approval mode writers at admission', () => {
   it('reads the cap from the stored channel type, never from the key', async () => {
     const manager = new ConversationManager()
     const key = serializeSessionKey({
-      userId: 'slack-user',
-      channelType: 'slack',
-      channelId: 'C1',
+      userId: 'mail-user@example.test',
+      channelType: 'email',
+      channelId: 'inbox-1',
       threadId: 'chat-1',
     })
-    await manager.getOrCreate(key, { userId: 'slack-user' })
+    await manager.getOrCreate(key, { userId: 'mail-user@example.test' })
     const { admit, spies } = admitWith(manager, OPEN_CEILING)
     const response = await admit(
       message({
-        channelType: 'slack',
-        channelId: 'C1',
-        sender: 'slack-user',
+        channelType: 'email',
+        channelId: 'inbox-1',
+        sender: 'mail-user@example.test',
         content: 'approval-mode auto',
       })
     )
@@ -1101,10 +1151,10 @@ describe('approval mode writers at admission', () => {
     try {
       const response = await admit(
         message({
-          channelType: 'slack',
-          channelId: 'C1',
+          channelType: 'email',
+          channelId: 'inbox-1',
           threadId: 'thread-1',
-          sender: 'slack-user',
+          sender: 'mail-user@example.test',
           content: 'approval-mode auto',
         })
       )
@@ -1120,9 +1170,9 @@ describe('approval mode writers at admission', () => {
       expect(spies.dispatch).not.toHaveBeenCalled()
       const conv = manager.getSessionByKey(
         serializeSessionKey({
-          userId: 'slack-user',
-          channelType: 'slack',
-          channelId: 'C1',
+          userId: 'mail-user@example.test',
+          channelType: 'email',
+          channelId: 'inbox-1',
           threadId: 'thread-1',
         })
       )
@@ -1199,19 +1249,19 @@ describe('approval mode writers at admission', () => {
       try {
         const response = await admit(
           message({
-            channelType: 'slack',
-            channelId: 'C1',
+            channelType: 'email',
+            channelId: 'inbox-1',
             threadId: 'thread-1',
-            sender: 'slack-user',
+            sender: 'mail-user@example.test',
             content: 'approval-mode auto',
           })
         )
         expect(response).toMatchObject({ success: false })
         const conv = manager.getSessionByKey(
           serializeSessionKey({
-            userId: 'slack-user',
-            channelType: 'slack',
-            channelId: 'C1',
+            userId: 'mail-user@example.test',
+            channelType: 'email',
+            channelId: 'inbox-1',
             threadId: 'thread-1',
           })
         )
@@ -1242,9 +1292,9 @@ describe('approval mode writers at admission', () => {
     const { admit, spies } = admitWith(manager)
     const empty = await admit(
       message({
-        channelType: 'slack',
+        channelType: 'email',
         channelId: '  ',
-        sender: 'slack-user',
+        sender: 'mail-user@example.test',
         content: 'approval-mode auto',
       })
     )
@@ -1335,6 +1385,12 @@ describe('approval mode writers at admission', () => {
 type MessagingChannel = 'telegram' | 'slack' | 'teams' | 'email'
 
 const POLICY_CHANNELS: readonly MessagingChannel[] = ['telegram', 'slack', 'teams', 'email']
+
+/** Email is the only channel where approval-mode is a command. */
+const COMMAND_CHANNELS: readonly MessagingChannel[] = ['email']
+
+/** Telegram, Slack and Teams run at allow_all; approval-mode is an ordinary message there. */
+const FIXED_CHANNELS = ['telegram', 'slack', 'teams'] as const
 
 /** Each approver entry is the sender id that channel reports to mcp-host. */
 const APPROVER: Record<MessagingChannel, string> = {
@@ -1439,7 +1495,7 @@ describe('approver policy on a messaging-channel mode raise', () => {
     }
   }
 
-  it.each(POLICY_CHANNELS)(
+  it.each(COMMAND_CHANNELS)(
     'designated_approvers: a %s raise by a listed approver stores allow_all',
     async channel => {
       const run = policyRun(policySnapshot('designated_approvers'))
@@ -1456,7 +1512,7 @@ describe('approver policy on a messaging-channel mode raise', () => {
     }
   )
 
-  it.each(POLICY_CHANNELS)(
+  it.each(COMMAND_CHANNELS)(
     'designated_approvers: a %s raise by a sender not in approvers is refused and stores nothing',
     async channel => {
       const run = policyRun(policySnapshot('designated_approvers'))
@@ -1490,7 +1546,7 @@ describe('approver policy on a messaging-channel mode raise', () => {
     expect(run.setApprovalMode).not.toHaveBeenCalled()
   })
 
-  it.each(POLICY_CHANNELS)(
+  it.each(COMMAND_CHANNELS)(
     'cli_only: a %s raise is refused and stores nothing, even from a listed approver',
     async channel => {
       const run = policyRun(policySnapshot('cli_only'))
@@ -1507,14 +1563,33 @@ describe('approver policy on a messaging-channel mode raise', () => {
     }
   )
 
+  it.each(
+    (['designated_approvers', 'cli_only', 'channel_users'] as const).flatMap(policy =>
+      FIXED_CHANNELS.map(channel => [policy, channel] as const)
+    )
+  )(
+    '%s: approval-mode from %s is an ordinary message and stores nothing',
+    async (policy, channel) => {
+      const run = policyRun(policySnapshot(policy))
+      await run.seed(channel, APPROVER[channel], 'auto')
+
+      const response = await run.command(channel, APPROVER[channel], 'allow-all')
+
+      expect(response).toMatchObject({ success: true, taskId: 't-1' })
+      expect(run.spies.dispatch).toHaveBeenCalledTimes(1)
+      expect(run.spies.dispatch.mock.calls[0]?.[0].content).toBe('approval-mode allow-all')
+      expect(run.stored(channel, APPROVER[channel])).toBe('auto')
+      expect(run.setApprovalMode).not.toHaveBeenCalled()
+      expect(run.refusals()).toEqual([])
+    }
+  )
+
   // Lowering and keeping always store the requested mode. The policy does not
   // allow this sender, so it caps the effective mode at manual.
   it.each([
-    ['cli_only', 'telegram'],
-    ['cli_only', 'teams'],
-    ['designated_approvers', 'slack'],
+    ['cli_only', 'email'],
     ['designated_approvers', 'email'],
-    ['not-a-policy', 'telegram'],
+    ['not-a-policy', 'email'],
   ] as const)('%s: %s may always lower the mode or keep it', async (policy, channel) => {
     const run = policyRun(policySnapshot(policy))
     const sender = NON_APPROVER[channel]
@@ -1540,7 +1615,7 @@ describe('approver policy on a messaging-channel mode raise', () => {
     expect(run.warn).not.toHaveBeenCalled()
   })
 
-  it.each(POLICY_CHANNELS)(
+  it.each(COMMAND_CHANNELS)(
     'designated_approvers: a %s non-approver who resends a pre-staged allow-all keeps it stored and runs manual',
     async channel => {
       const run = policyRun(policySnapshot('designated_approvers'))
@@ -1574,10 +1649,10 @@ describe('approver policy on a messaging-channel mode raise', () => {
 
   it('leaves a stored auto unchanged when a non-approver asks for allow-all', async () => {
     const run = policyRun(policySnapshot('designated_approvers'))
-    const sender = NON_APPROVER.telegram
-    await run.seed('telegram', sender, 'auto')
+    const sender = NON_APPROVER.email
+    await run.seed('email', sender, 'auto')
 
-    const response = await run.command('telegram', sender, 'allow-all')
+    const response = await run.command('email', sender, 'allow-all')
 
     expect(response).toEqual({
       success: true,
@@ -1587,13 +1662,13 @@ describe('approver policy on a messaging-channel mode raise', () => {
     })
     expect(run.refusals()).toEqual([
       expect.objectContaining({
-        channel: 'telegram',
+        channel: 'email',
         requested: 'allow_all',
         reason: 'not_approver',
       }),
     ])
     expect(run.refusalMessages()).toEqual(['Approval mode command refused; stored mode unchanged'])
-    expect(run.stored('telegram', sender)).toBe('auto')
+    expect(run.stored('email', sender)).toBe('auto')
     expect(run.setApprovalMode).not.toHaveBeenCalled()
     expect(run.l1()).toEqual([])
   })
@@ -1607,10 +1682,10 @@ describe('approver policy on a messaging-channel mode raise', () => {
     async (_label, policy) => {
       const run = policyRun(policySnapshot(policy))
 
-      const response = await run.command('slack', APPROVER.slack, 'allow-all')
+      const response = await run.command('email', APPROVER.email, 'allow-all')
 
       expect(response).toMatchObject({ success: true, response: REFUSAL_REPLY.policy_invalid })
-      expect(run.stored('slack', APPROVER.slack)).toBe('manual')
+      expect(run.stored('email', APPROVER.email)).toBe('manual')
       expect(run.refusals()).toEqual([expect.objectContaining({ reason: 'policy_invalid' })])
       expect(run.setApprovalMode).not.toHaveBeenCalled()
       expect(run.warn).toHaveBeenCalledWith(
@@ -1630,87 +1705,98 @@ describe('approver policy on a messaging-channel mode raise', () => {
   ])('leaves a raise open when the policy is %s', async (_label, policy) => {
     const run = policyRun(policySnapshot(policy))
 
-    const response = await run.command('telegram', NON_APPROVER.telegram, 'allow-all')
+    const response = await run.command('email', NON_APPROVER.email, 'allow-all')
 
     expect(response).toMatchObject({
       response: 'Approval mode is allow_all. Effective mode is allow_all.',
     })
-    expect(run.stored('telegram', NON_APPROVER.telegram)).toBe('allow_all')
+    expect(run.stored('email', NON_APPROVER.email)).toBe('allow_all')
     expect(run.refusals()).toEqual([])
     expect(run.warn).not.toHaveBeenCalled()
   })
 
-  it('reads the policy in force when the Host CR has no approval block', async () => {
+  // The email switch is read from the Host CR only, so the Host block turns it
+  // on and names no policy; the policy comes from the config in force.
+  it('reads the policy in force when the Host CR block names no policy', async () => {
     const configMap = policySnapshot('designated_approvers').effective
-    const run = policyRun({ effective: configMap, hostSpec: undefined, hostLoaded: false })
+    const hostSpec = {
+      channels: { email: { enabled: true, allowModeChange: true } },
+    } as unknown as ApprovalConfig
+    const run = policyRun({ effective: configMap, hostSpec, hostLoaded: true })
 
-    const response = await run.command('telegram', NON_APPROVER.telegram, 'allow-all')
+    const response = await run.command('email', NON_APPROVER.email, 'allow-all')
 
     expect(response).toMatchObject({ response: REFUSAL_REPLY.not_approver })
-    expect(run.stored('telegram', NON_APPROVER.telegram)).toBe('manual')
+    expect(run.stored('email', NON_APPROVER.email)).toBe('manual')
   })
 
   it('designated_approvers: a block with no enabled key lets a listed approver raise', async () => {
     const run = policyRun(
       policySnapshot('designated_approvers', {
-        telegram: { approvers: [APPROVER.telegram], allowModeChange: true },
+        email: { approvers: [APPROVER.email], allowModeChange: true },
       })
     )
 
-    const response = await run.command('telegram', APPROVER.telegram, 'allow-all')
+    const response = await run.command('email', APPROVER.email, 'allow-all')
 
     expect(response).toMatchObject({
       success: true,
       response: 'Approval mode is allow_all. Effective mode is allow_all.',
     })
-    expect(run.stored('telegram', APPROVER.telegram)).toBe('allow_all')
+    expect(run.stored('email', APPROVER.email)).toBe('allow_all')
     expect(run.refusals()).toEqual([])
   })
 
   it('designated_approvers: a block with no enabled key still refuses a non-approver', async () => {
     const run = policyRun(
       policySnapshot('designated_approvers', {
-        telegram: { approvers: [APPROVER.telegram], allowModeChange: true },
+        email: { approvers: [APPROVER.email], allowModeChange: true },
       })
     )
 
-    const response = await run.command('telegram', NON_APPROVER.telegram, 'allow-all')
+    const response = await run.command('email', NON_APPROVER.email, 'allow-all')
 
     expect(response).toMatchObject({ success: true, response: REFUSAL_REPLY.not_approver })
-    expect(run.stored('telegram', NON_APPROVER.telegram)).toBe('manual')
+    expect(run.stored('email', NON_APPROVER.email)).toBe('manual')
   })
 
   it.each([
     [
       'the channel is disabled',
-      { telegram: { enabled: false, approvers: [APPROVER.telegram], allowModeChange: true } },
+      { email: { enabled: false, approvers: [APPROVER.email], allowModeChange: true } },
     ],
     [
       'enabled is not a boolean',
-      { telegram: { enabled: 'true', approvers: [APPROVER.telegram], allowModeChange: true } },
+      { email: { enabled: 'true', approvers: [APPROVER.email], allowModeChange: true } },
     ],
     [
       'approvers is a string',
-      { telegram: { enabled: true, approvers: `${APPROVER.telegram}9`, allowModeChange: true } },
+      { email: { enabled: true, approvers: `${APPROVER.email}9`, allowModeChange: true } },
     ],
     [
       'approvers holds a non-string',
-      { telegram: { enabled: true, approvers: [111111111], allowModeChange: true } },
+      // An array entry coerces to the listed address; it must still not match.
+      { email: { enabled: true, approvers: [[APPROVER.email]], allowModeChange: true } },
     ],
   ])('designated_approvers: refuses a listed sender when %s', async (_label, channels) => {
     const run = policyRun(policySnapshot('designated_approvers', channels))
 
-    const response = await run.command('telegram', APPROVER.telegram, 'allow-all')
+    const response = await run.command('email', APPROVER.email, 'allow-all')
 
     expect(response).toMatchObject({ success: true, response: REFUSAL_REPLY.not_approver })
-    expect(run.stored('telegram', APPROVER.telegram)).toBe('manual')
+    expect(run.stored('email', APPROVER.email)).toBe('manual')
   })
 
-  it('designated_approvers: refuses a raise, not a store failure, when channels is absent', async () => {
-    const approval = { defaultPolicy: 'designated_approvers' } as unknown as ApprovalConfig
+  // Email reaches the policy check only when its own block turns the switch on,
+  // so the block is present and lists no approvers.
+  it('designated_approvers: refuses a raise, not a store failure, when the email block lists no approvers', async () => {
+    const approval = {
+      defaultPolicy: 'designated_approvers',
+      channels: { email: { enabled: true, allowModeChange: true } },
+    } as unknown as ApprovalConfig
     const run = policyRun({ effective: approval, hostSpec: approval, hostLoaded: true })
 
-    const response = await run.command('telegram', APPROVER.telegram, 'allow-all')
+    const response = await run.command('email', APPROVER.email, 'allow-all')
 
     expect(response).toEqual({
       success: true,
@@ -1718,30 +1804,31 @@ describe('approver policy on a messaging-channel mode raise', () => {
       response:
         'Approval mode is manual. Effective mode is manual. Only a designated approver can raise the mode.',
     })
-    expect(run.stored('telegram', APPROVER.telegram)).toBe('manual')
+    expect(run.stored('email', APPROVER.email)).toBe('manual')
   })
 
-  it('designated_approvers: refuses every Teams raise when the Host lists no Teams approvers', async () => {
+  it('designated_approvers: refuses every email raise when the Host lists no email approvers', async () => {
     const run = policyRun(
       policySnapshot('designated_approvers', {
         telegram: { enabled: true, approvers: [APPROVER.telegram], allowModeChange: true },
+        email: { enabled: true, allowModeChange: true },
       })
     )
 
-    const response = await run.command('teams', APPROVER.teams, 'auto')
+    const response = await run.command('email', APPROVER.email, 'auto')
 
     expect(response).toMatchObject({ response: REFUSAL_REPLY.not_approver })
-    expect(run.stored('teams', APPROVER.teams)).toBe('manual')
+    expect(run.stored('email', APPROVER.email)).toBe('manual')
   })
 
   it('keeps the channel refusal first when allowModeChange is off', async () => {
     const run = policyRun(
       policySnapshot('designated_approvers', {
-        slack: { enabled: true, approvers: [APPROVER.slack], allowModeChange: false },
+        email: { enabled: true, approvers: [APPROVER.email], allowModeChange: false },
       })
     )
 
-    const response = await run.command('slack', NON_APPROVER.slack, 'auto')
+    const response = await run.command('email', NON_APPROVER.email, 'auto')
 
     expect(response).toMatchObject({
       response:
@@ -1770,5 +1857,127 @@ describe('approver policy on a messaging-channel mode raise', () => {
     ])
     expect(JSON.stringify(refusals)).not.toContain(NON_APPROVER.email)
     expect(JSON.stringify(refusals)).not.toContain('email-chat')
+  })
+})
+
+describe('approval-mode is a command only on email', () => {
+  function run() {
+    const manager = new ConversationManager()
+    const setApprovalMode = vi.spyOn(manager, 'setApprovalMode')
+    const { admit, spies } = makeAdmission({
+      getConversationManager: () => manager,
+      approvalSnapshot: () => OPEN_CEILING,
+    })
+    return {
+      admit,
+      spies,
+      setApprovalMode,
+      sessions: () => manager.getStore().listByPrefix(''),
+    }
+  }
+
+  // A Telegram group message reaches the Host with the leading bot mention
+  // already stripped by channel-reader.
+  it.each([
+    ['telegram private chat', message({ channelType: 'telegram', channelId: '555000111' })],
+    [
+      'telegram group',
+      message({
+        channelType: 'telegram',
+        channelId: '-1001234567890',
+        providerIdentity: {
+          medium: 'telegram',
+          providerUserId: 'user-1',
+          providerChannelId: '-1001234567890',
+          providerChannelType: 'group',
+        },
+      }),
+    ],
+    [
+      'telegram supergroup',
+      message({
+        channelType: 'telegram',
+        channelId: '-1009876543210',
+        providerIdentity: {
+          medium: 'telegram',
+          providerUserId: 'user-1',
+          providerChannelId: '-1009876543210',
+          providerChannelType: 'supergroup',
+        },
+      }),
+    ],
+    ['slack', message({ channelType: 'slack', channelId: 'C123' })],
+    ['teams', message({ channelType: 'teams', channelId: '19:team-chat' })],
+  ])('%s: approval-mode allow-all reaches the message handler', async (_label, base) => {
+    const { admit, spies, setApprovalMode, sessions } = run()
+
+    const response = await admit({ ...base, content: 'approval-mode allow-all' })
+
+    expect(spies.dispatch).toHaveBeenCalledTimes(1)
+    expect(spies.dispatch.mock.calls[0]?.[0]).toMatchObject({
+      channelType: base.channelType,
+      content: 'approval-mode allow-all',
+    })
+    expect(response).toMatchObject({ success: true, taskId: 't-1' })
+    expect(setApprovalMode).not.toHaveBeenCalled()
+    expect(sessions()).toHaveLength(0)
+  })
+
+  it('email: the command in the subject stores the mode and replies', async () => {
+    const { admit, spies, setApprovalMode } = run()
+
+    const response = await admit(
+      message({
+        channelType: 'email',
+        channelId: 'inbox-1',
+        sender: 'mail-user@example.test',
+        content: 'approval-mode allow-all\n',
+        metadata: { subject: 'approval-mode allow-all', body: '' },
+      })
+    )
+
+    expect(setApprovalMode).toHaveBeenCalledTimes(1)
+    expect(response).toMatchObject({ success: true })
+    expect((response as { response?: string }).response).toMatch(/^Approval mode is /)
+    expect(spies.dispatch).not.toHaveBeenCalled()
+  })
+
+  it('rpc: approval-mode allow-all reaches the message handler', async () => {
+    const { admit, spies, setApprovalMode } = run()
+
+    await admit(message({ content: 'approval-mode allow-all' }))
+
+    expect(spies.dispatch).toHaveBeenCalledTimes(1)
+    expect(spies.dispatch.mock.calls[0]?.[0].content).toBe('approval-mode allow-all')
+    expect(setApprovalMode).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    ['cli', 'cli', 'chat-1'],
+    ['desktop', 'desktop', 'chat-1'],
+    ['an unknown string', 'pager', 'chat-1'],
+    ['email with a blank channel id', 'email', '  '],
+  ])('%s: the command is refused as an invalid message', async (_label, channelType, channelId) => {
+    const { admit, spies, setApprovalMode, sessions } = run()
+
+    const response = await admit(
+      message({
+        channelType: channelType as IncomingMessage['channelType'],
+        channelId,
+        content: 'approval-mode auto',
+        metadata: { subject: 'approval-mode auto', body: '' },
+      })
+    )
+
+    expect(response).toMatchObject({
+      success: false,
+      error: {
+        code: 'INVALID_MESSAGE',
+        message: 'The approval-mode command needs a known channel and channel id.',
+      },
+    })
+    expect(spies.dispatch).not.toHaveBeenCalled()
+    expect(setApprovalMode).not.toHaveBeenCalled()
+    expect(sessions()).toHaveLength(0)
   })
 })

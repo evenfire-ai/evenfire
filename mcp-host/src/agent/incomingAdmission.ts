@@ -12,6 +12,7 @@
 import {
   type ApprovalConfigSnapshot,
   type ApprovalMode,
+  FIXED_MODE_CHANNEL_TYPES,
   effectiveApprovalMode,
   normalizeApprovalMode,
   parseApprovalModeCommand,
@@ -33,7 +34,6 @@ import { logger } from '../logger'
 import type { TaskError } from '../queue/types'
 import type { IncomingMessage, MessageResponse, SetModelResult } from '../server/types'
 import { normalizeSessionChannelId, resolveCanonicalSessionKey } from '../session/types.js'
-import { isExternalChannelType } from '../workflow/channelIdentity'
 import type { FileReferenceGfsAccess } from './fileReferenceGfsGate'
 import {
   type FileReferenceCheckFailure,
@@ -107,8 +107,6 @@ export interface IncomingAdmissionDeps {
   approvalSnapshot: () => ApprovalConfigSnapshot
 }
 
-const MESSAGING_CHANNELS = new Set(['telegram', 'email', 'slack', 'teams'])
-
 function emailCommandText(message: IncomingMessage): string {
   const metadata = message.metadata
   if (metadata && (typeof metadata.subject === 'string' || typeof metadata.body === 'string')) {
@@ -119,9 +117,15 @@ function emailCommandText(message: IncomingMessage): string {
   return message.content
 }
 
-/** rpc is never a command. Email matches the subject and body joined by a newline. */
+/**
+ * rpc, Telegram, Slack and Teams are never a command: the fixed channels run
+ * at allow_all whatever is stored. Email matches the subject and body joined
+ * by a newline.
+ */
 function approvalCommand(message: IncomingMessage): ApprovalMode | null {
-  if (message.channelType === 'rpc') return null
+  if (message.channelType === 'rpc' || FIXED_MODE_CHANNEL_TYPES.has(message.channelType)) {
+    return null
+  }
   const text = message.channelType === 'email' ? emailCommandText(message) : message.content
   return parseApprovalModeCommand(text)
 }
@@ -330,10 +334,7 @@ export function createIncomingAdmission(deps: IncomingAdmissionDeps): IncomingAd
 
     const command = approvalCommand(normalizedMessage)
     if (command) {
-      if (
-        !normalizedMessage.channelId.trim() ||
-        !MESSAGING_CHANNELS.has(normalizedMessage.channelType)
-      ) {
+      if (!normalizedMessage.channelId.trim() || normalizedMessage.channelType !== 'email') {
         return {
           success: false,
           error: {
@@ -350,10 +351,6 @@ export function createIncomingAdmission(deps: IncomingAdmissionDeps): IncomingAd
         try {
           const manager = deps.getConversationManager!()
           const key = resolveCanonicalSessionKey(normalizedMessage)
-          const isExternalChannel = isExternalChannelType(normalizedMessage.channelType)
-          const admittedLinkedUserId = isExternalChannel
-            ? normalizedMessage.admittedLinkedUserId?.trim() || undefined
-            : undefined
           const { conversation } = await manager.getOrCreateDetailed(key, {
             userId: normalizedMessage.sender,
             channelType: normalizedMessage.channelType,
@@ -363,7 +360,6 @@ export function createIncomingAdmission(deps: IncomingAdmissionDeps): IncomingAd
             ),
             threadId: normalizedMessage.threadId,
             source: normalizedMessage.channelType,
-            ...(admittedLinkedUserId ? { linkedUserId: admittedLinkedUserId } : {}),
           })
           sessionLogId = approvalLogId(conversation.id)
           const live = deps.approvalSnapshot()

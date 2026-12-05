@@ -832,9 +832,14 @@ describe('Channel attachment & identity isolation (S68, S72, S77, S78, S82, S88)
     }
   })
 
-  it('S111 (T-BR03): external-channel /mode on a session bound to another linked id stores the mode on the same session, and a fresh session is stamped with linked_user_id', async () => {
+  it('S111 (T-BR03): a Telegram approval-mode text on a session bound to another linked id is an ordinary message and changes no session', async () => {
     const storeHandle = makeSqliteStore({ dbPath })
     const manager = new ConversationManager(storeHandle.store)
+    const dispatch = vi.fn(async (_message: IncomingMessage) => ({
+      success: true as const,
+      status: 'completed' as const,
+      response: 'dispatched',
+    }))
     const admit = createIncomingAdmission({
       limits: { maxCount: 10, maxBytes: 16 * 1024 * 1024, maxFileBytes: 11 * 1024 * 1024 },
       queueReady: () => true,
@@ -849,7 +854,7 @@ describe('Channel attachment & identity isolation (S68, S72, S77, S78, S82, S88)
         model: 'gpt-4o',
         modelSelectionRevision: 1,
       }),
-      dispatch: async () => ({ success: true, status: 'completed', response: 'dispatched' }),
+      dispatch,
       fileReferenceGfs: () => ({ status: 'unsupported' }),
       getConversationManager: () => manager,
       approvalSnapshot: () => ({
@@ -894,8 +899,8 @@ describe('Channel attachment & identity isolation (S68, S72, S77, S78, S82, S88)
         .get(convA.id) as { approval_mode: string }
       expect(before.approval_mode).toBe('auto')
 
-      // Relinked User B sends approval-mode manual: the session is keyed by
-      // sender (owner decision D1), so the mode lands on the same session.
+      // Relinked User B sends approval-mode manual. Telegram runs at allow_all,
+      // so the text is dispatched as written and the session is not touched.
       const resB = await admit({
         content: 'approval-mode manual',
         channelType: 'telegram',
@@ -906,7 +911,12 @@ describe('Channel attachment & identity isolation (S68, S72, S77, S78, S82, S88)
         hostRef: 'ns/host-iso',
         admittedLinkedUserId: 'user-b',
       })
-      expect(resB.success).toBe(true)
+      expect(resB).toMatchObject({ success: true, response: 'dispatched' })
+      expect(dispatch).toHaveBeenCalledTimes(1)
+      expect(dispatch.mock.calls[0]?.[0]).toMatchObject({
+        content: 'approval-mode manual',
+        channelType: 'telegram',
+      })
       await storeHandle.persistQueue.drainSessionKey(keyA)
 
       const rowsA = storeHandle.worker.db
@@ -926,11 +936,12 @@ describe('Channel attachment & identity isolation (S68, S72, S77, S78, S82, S88)
           state: 'idle',
           end_reason: null,
           linked_user_id: 'user-a',
-          approval_mode: 'manual',
+          approval_mode: 'auto',
         },
       ])
 
-      // (b) First message on a brand-new chat is approval-mode manual -> row stamped linked_user_id = 'user-b'.
+      // (b) First message on a brand-new chat is approval-mode manual: dispatched,
+      // and admission creates no session row for it.
       const freshKey = resolveCanonicalSessionKey({
         sender: 'tg-br03-new',
         channelType: 'telegram',
@@ -946,11 +957,17 @@ describe('Channel attachment & identity isolation (S68, S72, S77, S78, S82, S88)
         hostRef: 'ns/host-iso',
         admittedLinkedUserId: 'user-b',
       })
-      expect(freshRes.success).toBe(true)
+      expect(freshRes).toMatchObject({ success: true, response: 'dispatched' })
+      expect(dispatch).toHaveBeenCalledTimes(2)
+      expect(dispatch.mock.calls[1]?.[0]).toMatchObject({
+        content: 'approval-mode manual',
+        channelId: 'chat-br03-fresh',
+      })
+      await storeHandle.persistQueue.drainSessionKey(freshKey)
       const freshRow = storeHandle.worker.db
         .prepare('SELECT state, linked_user_id FROM sessions WHERE session_key = ?')
-        .get(freshKey) as { state: string; linked_user_id: string | null }
-      expect(freshRow).toEqual({ state: 'idle', linked_user_id: 'user-b' })
+        .get(freshKey)
+      expect(freshRow).toBeUndefined()
     } finally {
       await storeHandle.shutdown()
     }
