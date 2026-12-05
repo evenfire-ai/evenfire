@@ -4,9 +4,11 @@ import * as fs from 'node:fs/promises'
 import type * as http from 'node:http'
 import * as os from 'node:os'
 import * as path from 'node:path'
+import { Readable } from 'node:stream'
 import { buildAttachmentFileReference, classifyBytes } from '@clerum/gfs-interaction-policy'
 import { AgentStateMachine } from '../agent/stateMachine'
 import { TaskLimitError } from '../agent/taskExecutionBudget'
+import type { TaskExecutor } from '../agent/taskExecutor'
 import { config } from '../config'
 import {
   type StoreHandle,
@@ -31,6 +33,10 @@ import { IncomingMessageHandler, type PendingTaskEntry } from '../messageHandler
 import { progressReporterRegistry } from '../progress/sseProgressReporter'
 import { MessageQueue } from '../queue/messageQueue'
 import { ResultStore } from '../resultStore'
+import {
+  ChannelAttachmentIngestTracker,
+  createChannelAttachmentIngestHandler,
+} from '../server/channelAttachmentIngest'
 import type { IncomingMessage, ProviderIdentity } from '../server/types'
 import { SessionProcessor } from '../session'
 import { parseSessionKey } from '../session/types'
@@ -920,6 +926,120 @@ describe('Channel attachment approval resume, revocation, races & scoping (S38, 
       }
     }
   )
+
+  it('T47 (X25, R140): one task of CC A reads its attachment, suspends, is decided, releases its session, and the next message through A runs', async () => {
+    const pod = buildPod({
+      dbPath,
+      tmpDir,
+      resolveCaller: async msg => ({
+        targetUserId: 'linked-user-a',
+        conversationId: msg.channelId,
+      }),
+      llmResponder: async messages => {
+        const last = messages[messages.length - 1]
+        if (last?.role === 'user' && last.content.includes('GATE')) {
+          return {
+            content: null,
+            tool_calls: [{ id: `tc-${randomUUID()}`, name: 'srv__gated_action', arguments: {} }],
+            finish_reason: FinishReason.ToolUse,
+          }
+        }
+        return { content: 'done-47' }
+      },
+    })
+    const identityA = makeIdentity('slack', 'S47', 'C47', 'W47')
+    const keyA = 'S47:slack:C47|cc=channels/slack-bot:default'
+    const hydrations: Array<{ key: string; ids: string[] }> = []
+    const listActive = pod.storeHandle.store.listActiveChannelAttachments!.bind(
+      pod.storeHandle.store
+    )
+    pod.storeHandle.store.listActiveChannelAttachments = async (key, linkedUserId, limit, now) => {
+      const rows = await listActive(key, linkedUserId, limit, now)
+      hydrations.push({ key, ids: rows.map(row => row.attachment_id) })
+      return rows
+    }
+    const executors = (pod.agent as unknown as { activeExecutors: Map<string, TaskExecutor> })
+      .activeExecutors
+    try {
+      const ingest = createChannelAttachmentIngestHandler({
+        store: pod.attachmentStore,
+        insertAttachment: row => pod.storeHandle.store.insertChannelAttachment!(row),
+        resolveCallerContext: async () => ({ targetUserId: 'linked-user-a' }),
+        tracker: new ChannelAttachmentIngestTracker(),
+        sessionStoreMode: 'sqlite',
+      })
+      const ingestRes = await ingest({
+        metadata: {
+          channelType: 'slack',
+          channelId: 'C47',
+          sender: 'S47',
+          messageId: 'm-47-1',
+          providerIdentity: identityA,
+          providerAttachmentId: 'slack-att-47',
+          filename: 'notes.txt',
+          declaredMediaType: 'text/plain',
+        },
+        stream: Readable.from([Buffer.from('T47 attachment body')]),
+        caller: { caller: 'channel-reader', channelType: 'slack', channelId: 'C47', sender: 'S47' },
+      })
+      expect(ingestRes.status).toBe(200)
+      const attachmentId = (ingestRes.body as { attachmentId: string }).attachmentId
+      // Ingest key.
+      expect(
+        pod.storeHandle.worker.db
+          .prepare('SELECT session_key FROM conversation_attachments WHERE attachment_id = ?')
+          .get(attachmentId)
+      ).toEqual({ session_key: keyA })
+
+      const first = pod.sendAsync({
+        content: 'GATE read the notes',
+        channelType: 'slack',
+        channelId: 'C47',
+        sender: 'S47',
+        timestamp: new Date().toISOString(),
+        messageId: 'm-47-1',
+        hostRef: 'ns/host-appr',
+        admittedLinkedUserId: 'linked-user-a',
+        providerIdentity: identityA,
+        channelAttachmentIds: [attachmentId],
+      })
+      // Enqueue key: the SessionProcessor holds A's key suspended.
+      await waitForSuspendedRun(pod.sessionProcessor, keyA)
+      // Executor key.
+      expect(executors.get(first.taskId!)?.sessionKey).toBe(keyA)
+      // The task read its attachment through its own key.
+      expect(hydrations.filter(h => h.ids.includes(attachmentId))).toHaveLength(1)
+      expect(hydrations[0]).toEqual({ key: keyA, ids: [attachmentId] })
+
+      const pending = pod.agent.getPendingApprovals()
+      expect(pending).toHaveLength(1)
+      const decision = await pod.agent.handleApproval(
+        'S47',
+        pending[0]!.requestId,
+        false,
+        'slack',
+        'C47'
+      )
+      expect(decision.success).toBe(true)
+      await vi.waitFor(() => expect(pod.lifecycle.getStatus(first.taskId!)).toBe('completed'))
+      expect(pod.mcpCallTool).toHaveBeenCalledTimes(1)
+
+      const second = pod.sendAsync({
+        content: 'plain follow-up',
+        channelType: 'slack',
+        channelId: 'C47',
+        sender: 'S47',
+        timestamp: new Date().toISOString(),
+        messageId: 'm-47-2',
+        hostRef: 'ns/host-appr',
+        admittedLinkedUserId: 'linked-user-a',
+        providerIdentity: identityA,
+      })
+      await vi.waitFor(() => expect(pod.lifecycle.getStatus(second.taskId!)).toBe('completed'))
+    } finally {
+      await pod.shutdown()
+    }
+  })
 
   it('S76: TaskExecutor.run fails closed via completeWithoutSession on revoked non-workflow channel message (0 LLM calls, 0 DB writes) and fails retryably on transient 5xx', async () => {
     let mode: 'revoked' | 'error500' | 'ok' = 'revoked'
