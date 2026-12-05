@@ -209,6 +209,7 @@ import {
 import { VISUAL_INPUT_LIMITS } from './visualInput/policy'
 import {
   classifyAuthorizationFailureDetailed,
+  communicationChannelRefForIdentity,
   isExternalChannelType,
   workspaceOrTargetKeyForIdentity,
 } from './workflow/channelIdentity'
@@ -2453,6 +2454,8 @@ async function handleIncomingMessage(
           providerUserId: identity.providerUserId,
           channelScope: kind === 'channel_access_denied' ? identity.providerChannelId : null,
           liveLinkedUserId: null,
+          communicationChannelRef:
+            kind === 'channel_access_denied' ? communicationChannelRefForIdentity(identity) : null,
         })
         return {
           success: false,
@@ -2725,6 +2728,10 @@ async function handleTaskResult(
             providerUserId: identity.providerUserId,
             channelScope: kind === 'channel_access_denied' ? identity.providerChannelId : null,
             liveLinkedUserId: null,
+            communicationChannelRef:
+              kind === 'channel_access_denied'
+                ? communicationChannelRefForIdentity(identity)
+                : null,
           })
           return {
             success: false,
@@ -2932,6 +2939,7 @@ export async function handleProviderMessageAuthorization(
         providerUserId: identity.providerUserId,
         channelScope: identity.providerChannelId,
         liveLinkedUserId: null,
+        communicationChannelRef: communicationChannelRefForIdentity(identity),
       })
     }
     logger.warn(

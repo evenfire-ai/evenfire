@@ -406,6 +406,9 @@ export function createChannelAttachmentIngestHandler(
         channelType: metadata.channelType,
         channelId: metadata.channelId,
         threadId: metadata.sessionThreadId,
+        // The executor's key reads the identity's provider target, so the
+        // ingest key must too, or the task cannot read its own attachments.
+        providerIdentity: metadata.providerIdentity,
       })
 
       const maxBytes = Math.min(

@@ -75,6 +75,7 @@ import { GovernedRunReporter, UsageReporter } from '../usage/usageReporter.js'
 import {
   type ChannelReconcileFilter,
   allowlistProviderIdentity,
+  communicationChannelRefForIdentity,
   matchesChannelReconcileTarget,
   workspaceOrTargetKeyForIdentity,
 } from '../workflow/channelIdentity'
@@ -1273,6 +1274,7 @@ export class AgentStateMachine extends EventEmitter {
             linkedUserId: task.admittedLinkedUserId ?? msg.admittedLinkedUserId,
             workspaceOrTargetKey: workspaceOrTargetKeyForIdentity(identity),
             providerChannelId: identity?.providerChannelId ?? msg.channelId,
+            communicationChannelRef: communicationChannelRefForIdentity(identity),
           },
           filter
         )
@@ -1298,6 +1300,7 @@ export class AgentStateMachine extends EventEmitter {
             linkedUserId: record.linkedUserId,
             workspaceOrTargetKey: record.workspaceOrTargetKey,
             providerChannelId: record.providerChannelId ?? record.submittedChannelId,
+            communicationChannelRef: communicationChannelRefForIdentity(record.providerIdentity),
           },
           filter
         ),
@@ -1319,6 +1322,7 @@ export class AgentStateMachine extends EventEmitter {
               linkedUserId: entry.linkedUserId,
               workspaceOrTargetKey: entry.workspaceOrTargetKey,
               providerChannelId: entry.providerChannelId ?? entry.source.channelId,
+              communicationChannelRef: communicationChannelRefForIdentity(entry.providerIdentity),
             },
             filter
           )
@@ -1410,7 +1414,8 @@ export class AgentStateMachine extends EventEmitter {
         })
       } else if (filter.liveLinkedUserId === null) {
         // Revocation only: an `identity_changed` reconcile with no session id
-        // ends nothing, because the session is keyed by sender (owner decision D1).
+        // ends nothing, because the session is keyed by sender and
+        // CommunicationChannel, not by linked user (owner decision D1).
         await store.endObsoleteApprovalSession({
           sessionKey,
           endReason,

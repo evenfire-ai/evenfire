@@ -172,16 +172,17 @@ import {
 } from '../runtime/actionAuthority'
 import type { IncomingMessage } from '../server/types'
 import {
-  normalizeSessionChannelId,
   resolveCanonicalSessionKey,
   resolveCronTaskSessionKey,
   serializeSessionKey,
 } from '../session'
+import { sessionChannelIdFor } from '../session/types'
 import { GovernedRunReporter, UsageReporter } from '../usage/usageReporter.js'
 import { buildChannelImageDemotionNotice } from '../visualInput/channelImageProjection'
 import {
   type ChannelIdentityScopedRecord,
   classifyAuthorizationFailureDetailed,
+  communicationChannelRefForIdentity,
   isExternalChannelType,
   workspaceOrTargetKeyForIdentity,
 } from '../workflow/channelIdentity'
@@ -568,6 +569,7 @@ export class TaskExecutor {
       workspaceOrTargetKey: workspaceOrTargetKeyForIdentity(identity) ?? null,
       providerUserId: identity?.providerUserId ?? msg?.sender ?? null,
       providerChannelId: identity?.providerChannelId ?? msg?.channelId ?? null,
+      communicationChannelRef: communicationChannelRefForIdentity(identity),
       linkedUserId:
         this.resolvedLinkedUserId ??
         this.task.admittedLinkedUserId ??
@@ -614,7 +616,13 @@ export class TaskExecutor {
     this.conversation = await this.deps.conversationManager.getOrCreate(sessionKey, {
       userId: message?.sender,
       channelType: message?.channelType,
-      channelId: normalizeSessionChannelId(message?.channelType, message?.channelId),
+      // Columns are written only when this creates the row; a stored row (an
+      // old-format key included) is loaded as is under the stored `sessionKey`.
+      channelId: sessionChannelIdFor(
+        message?.channelType,
+        message?.channelId,
+        message?.providerIdentity?.providerTarget
+      ),
       threadId: message?.threadId,
       source: message?.channelType,
       ...(persistedLinkedUserId ? { linkedUserId: persistedLinkedUserId } : {}),
@@ -699,7 +707,12 @@ export class TaskExecutor {
         userId: cronSession?.userId ?? msg?.sender,
         channelType: cronSession?.channelType ?? msg?.channelType,
         channelId:
-          cronSession?.channelId ?? normalizeSessionChannelId(msg?.channelType, msg?.channelId),
+          cronSession?.channelId ??
+          sessionChannelIdFor(
+            msg?.channelType,
+            msg?.channelId,
+            msg?.providerIdentity?.providerTarget
+          ),
         threadId: cronSession?.threadId ?? msg?.threadId,
         source: cronSession?.channelType ?? msg?.channelType,
         // R2 — record the effective model served (resolved by the agent from the
@@ -2004,9 +2017,10 @@ export class TaskExecutor {
       }
     }
 
-    // The session, workspace and GFS caller root stay keyed by sender (owner
-    // decision D1): a linked-id change neither rotates the session nor moves
-    // the workspace. The verified id scopes linked data (attachments, search).
+    // The session stays keyed by sender and CommunicationChannel, and the
+    // workspace and GFS caller root by (sender, medium) (owner decision D1): a
+    // linked-id change neither rotates the session nor moves the workspace.
+    // The verified id scopes linked data (attachments, search).
     this.resolvedLinkedUserId = liveLinkedUserId
     return { kind: 'proceed' }
   }
