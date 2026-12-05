@@ -266,7 +266,7 @@ group("merge and notify-infra check again before they publish") do |errors|
   end
 end
 
-group("only the gated steps tag :latest or dispatch") do |errors|
+group("only the gated steps run imagetools or call the dispatches API") do |errors|
   # A run detect finds superseded tags nothing because this step waits for "Select this image"
   # (the behaviour check runs select on detect's superseded outputs).
   tag = (jobs.dig("merge", "steps") || []).find { |s| s["name"] == TAG_STEP }
