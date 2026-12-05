@@ -169,14 +169,16 @@ const RESULT_POLL_FALLBACK_TIMEOUT_MS = 30 * 60 * 1000
 const PROVIDER_EVENT_DEDUPE_TTL_MS = 10 * 60 * 1000 // 10 minutes
 /** One "you are not linked" notice per Slack user per conversation per day. */
 const UNRESOLVED_NOTICE_TTL_MS = 24 * 60 * 60 * 1000 // 24 hours
+// One notice for every refused Slack or Teams sender: no matching email, not
+// linked, or removed. It names no email address, the sender's or anyone else's.
 const UNRESOLVED_NOTICE_COPY =
-  "I can't accept messages from this Slack account. If you haven't linked it yet on the " +
-  'profile UI, open Social channels > Slack and choose Connect Slack. ' +
-  'If you think you should already have access, contact your admin.'
+  "I can't accept messages from this Slack account. Contact your organization's admin. " +
+  'If you use Evenfire with a different email, link this account from your Evenfire ' +
+  'profile: Social channels > Slack.'
 const UNRESOLVED_NOTICE_COPY_TEAMS =
-  "I can't accept messages from this Teams account. If you haven't linked it yet on the " +
-  'profile UI, open Social channels > Teams and choose Connect Microsoft Teams. ' +
-  'If you think you should already have access, contact your admin.'
+  "I can't accept messages from this Teams account. Contact your organization's admin. " +
+  'If you use Evenfire with a different email, link this account from your Evenfire ' +
+  'profile: Social channels > Teams.'
 
 /**
  * Profile UI tab that owns the Connect button for a provider.
