@@ -73,12 +73,18 @@ every pull request:
   disagrees with the package versions.
 - `validate-release-version-bumps.mjs` fails if a counter goes down.
 
-On pull requests into `dev`, the required check `Repo hygiene (no internal working
-artifacts)` runs the same script with `--previous HEAD^1 --all-services` against
-the merge result. With `--all-services`, a counter may change only in a release
-preparation, that is, a change that raises `desktop-app/package.json`'s version.
-Any other change to a counter fails with `version changed … outside a release
-preparation`. To fix it, reset the version and do not bump it:
+On pull requests into `dev` and in `dev`'s merge queue, the required check `Repo
+hygiene (no internal working artifacts)` runs the same script with `--previous HEAD^1
+--all-services` against the merge result's first parent. In the merge queue that
+result is the commit `dev` moves to, built on `dev`'s tip or on the pull request
+queued ahead of it. That relies on two queue settings in `dev`'s ruleset: merge
+commits (or squash), and every entry must pass. A rebase can make the first parent
+one of the pull request's own commits, and a queue that requires only its last entry
+to pass can merge an entry whose check failed. With `--all-services`, a counter may
+change only in a release preparation, that is, a change that raises
+`desktop-app/package.json`'s version. Any other change to a counter fails with
+`version changed … outside a release preparation`. To fix it, reset the version and
+do not bump it:
 
 ```bash
 (cd <service> && npm version --no-git-tag-version <version on the base>)
@@ -139,9 +145,10 @@ preparation.
 
 ## How a release is made
 
-Images are built by `build-publish.yml`: automatically on every push to `dev`,
-or when a maintainer runs that workflow by hand (`workflow_dispatch`, optionally
-with `build_all`). A release never rebuilds them. It copies images that were
+Images are built by `build-publish.yml`: automatically on pushes to `dev`, or
+when a maintainer runs that workflow by hand (`workflow_dispatch`, optionally
+with `build_all`). It runs one at a time on a branch, so a push whose run is
+replaced while waiting builds nothing; the next push's run builds its images. A release never rebuilds them. It copies images that were
 already built to the release tag.
 
 ```text
@@ -154,13 +161,48 @@ prepare-release.mjs ──► release-prep commit ──► tag vX.Y.Z
                                      release-images.yml ──► :vX.Y.Z (and :stable)
 ```
 
-1. **Continuous builds.** On every push to `dev`,
+1. **Continuous builds.** On a push to `dev`,
    [`build-publish.yml`](../../.github/workflows/build-publish.yml) rebuilds only
-   the images whose source paths changed. Each image is built natively for
+   the images whose source paths changed since the last push whose run succeeded. Each image is built natively for
    `linux/amd64` and `linux/arm64` and merged into one manifest list tagged
    `sha-<7 chars>` and `latest`. The manifest list records the commit it was
    built from in the `org.opencontainers.image.revision` annotation. Pushes to
    `main` do not build images.
+
+   Because runs on a branch wait for each other, every job has a time limit:
+   10 minutes to detect changed images, 45 for each per-architecture build, 15
+   for each manifest merge and 10 for the infra dispatch. A job that reaches
+   its limit is cancelled and the run does not succeed, so the next push's run
+   builds its images again.
+   - **Superseded runs.** A run on `dev` is superseded when a push run that
+     succeeded has already published a newer commit that contains this run's
+     commit. It does not move `:latest` or dispatch the infra deploy, so the
+     dev pins stay on the newer build. A first run, or a re-run of all
+     jobs, ends green without building anything; its "Resolve build mode"
+     step names the newer run. "Re-run failed jobs" and a single-job re-run
+     do not run that step again unless detect itself is re-run, so each manifest merge and the infra
+     dispatch check again: the failed legs still rebuild, each manifest
+     merge still pushes `sha-<7 chars>` but not `:latest`, and the dispatch
+     is skipped. So do not re-run a replaced or older run: once a newer run
+     has succeeded, the re-run does not move `:latest` or the dev pins, and
+     while it waits it can replace the waiting run for `dev`'s tip. Push
+     again, or run the workflow on `dev` with `build_all`.
+     If the check cannot decide, for example on a GitHub API error, it prints
+     a warning and each job goes on as if the run were not superseded:
+     - On a push run, "Resolve build mode" goes on to look up the last push
+       run that succeeded, which also calls the GitHub API. If that lookup
+       fails, the run fails before it builds anything, and the next push's
+       run builds its images. A manual run makes no lookup and builds every
+       image.
+     - Each manifest merge pushes `:latest` as well as `sha-<7 chars>`.
+     - The infra dispatch is sent, so a superseded re-run dispatches its older
+       commit. It uses `INFRA_DISPATCH_TOKEN`, not the token the check uses, so
+       it can succeed while the check fails; in a full GitHub API outage it
+       fails too and the run does not succeed.
+   - **A stuck run.** A normal run takes under 20 minutes. If a Build & Publish
+     run has waited more than about 30 minutes behind another, the running one
+     is stuck: cancel it, and the waiting run starts.
+
 2. **Cut the release.** A maintainer runs:
 
    ```bash
