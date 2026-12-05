@@ -12,10 +12,11 @@
 #      holds ${{ }} text, where a commit message or job name would run as shell;
 #   4. its step, run against stub gh and curl commands, does not send exactly one message that
 #      names the workflow, branch, short commit and subject, every failed, cancelled and timed-out
-#      job of the run (at most 30, HTML-escaped) and the run URL; does not send it without the job
-#      names when the jobs API fails, or without them when they are too long; does not end green
-#      with a warning and no request when a Telegram secret is missing; or ends green when Telegram
-#      refuses the message;
+#      job of the run (at most 30, HTML-escaped) and the run URL, with every form value sent by
+#      --data-urlencode; does not send it without the job names when the jobs API fails, or
+#      without them when they are too long; does not end green with a warning and no request when
+#      a Telegram secret is missing; or ends green when Telegram refuses the message with an HTTP
+#      400, on which the stub curl, like curl, exits 0 unless the step asks it to fail;
 #   5. the required Repo hygiene job stops running this test as a plain step.
 #
 # Usage: test-notify-push-failure.sh [notify-push-failure.yml ci-public.yml]
@@ -175,19 +176,41 @@ case "$STUB_GH_MODE" in
   *) cat "$STUB_GH_PAGES" ;;
 esac
 SH
-# One `curl` line per call, then one `arg <value>` line per argument; the message text goes to
-# its own file because it spans lines.
+# One `curl` line per call, then one line per argument: `data <flag> <value>` for a form value
+# and the flag before it, `arg <value>` for anything else. The message text goes to its own file
+# because it spans lines, and its line reads `data <flag> text`. Like curl, the stub exits 0 on
+# Telegram's HTTP 400 and prints the body; it exits 22 only with --fail, --fail-with-body or -f.
+# Runners run it with dash, so it stays POSIX sh.
 cat >"$WORK/stubs/curl" <<'SH'
 #!/bin/sh
 echo curl >>"$STUB_LOG"
+fail=false
+flag=""
 for arg in "$@"; do
+  if [ -n "$flag" ]; then
+    case "$arg" in
+      text=*) printf '%s' "${arg#text=}" >"$STUB_TEXT"; printf 'data %s text\n' "$flag" >>"$STUB_LOG" ;;
+      *) printf 'data %s %s\n' "$flag" "$arg" >>"$STUB_LOG" ;;
+    esac
+    flag=""
+    continue
+  fi
   case "$arg" in
-    text=*) printf '%s' "${arg#text=}" >"$STUB_TEXT" ;;
+    -d | --data | --data-ascii | --data-binary | --data-raw | --data-urlencode | -F | --form | --form-string) flag="$arg" ;;
+    --fail | --fail-with-body) fail=true; printf 'arg %s\n' "$arg" >>"$STUB_LOG" ;;
+    --*) printf 'arg %s\n' "$arg" >>"$STUB_LOG" ;;
+    -*f*) fail=true; printf 'arg %s\n' "$arg" >>"$STUB_LOG" ;;
     *) printf 'arg %s\n' "$arg" >>"$STUB_LOG" ;;
   esac
 done
 case "$STUB_CURL_MODE" in
-  refuse) echo '{"ok":false,"error_code":400,"description":"Bad Request: cannot parse entities"}'; exit 22 ;;
+  refuse)
+    echo '{"ok":false,"error_code":400,"description":"Bad Request: cannot parse entities"}'
+    if [ "$fail" = true ]; then
+      echo 'curl: (22) The requested URL returned error: 400' >&2
+      exit 22
+    fi
+    ;;
   *) echo '{"ok":true}' ;;
 esac
 SH
@@ -248,8 +271,12 @@ check_behaviour() { # <notify-push-failure.yml>
     bfail "the step must list the jobs once as '$GH_ARGV', the calls were '$(grep '^gh ' "$WORK/stub.log" | tr '\n' ' ')'"
   calls="$(curl_calls)"
   [ "$calls" -eq 1 ] || bfail "a run with failed jobs must send one message, it called curl $calls times"
-  for request_arg in "arg $TELEGRAM_URL" 'arg chat_id=fake-chat-id' 'arg parse_mode=HTML' 'arg disable_web_page_preview=true'; do
-    grep -qxF -- "$request_arg" "$WORK/stub.log" || bfail "the request must carry '${request_arg#arg }'"
+  grep -qxF -- "arg $TELEGRAM_URL" "$WORK/stub.log" || bfail "the request must go to '$TELEGRAM_URL'"
+  # -d sends a value as it is: the & of every &amp; and &lt;, and any & or + in a commit subject,
+  # would split or garble the form body.
+  for request_arg in 'chat_id=fake-chat-id' 'text' 'parse_mode=HTML' 'disable_web_page_preview=true'; do
+    grep -qxF -- "data --data-urlencode $request_arg" "$WORK/stub.log" ||
+      bfail "the request must send '$request_arg' with --data-urlencode, it sent: $(grep '^data ' "$WORK/stub.log" | tr '\n' ' ')"
   done
   cmp -s "$WORK/text" "$WORK/want-full.txt" ||
     bfail "a run with failed, cancelled and timed-out jobs must send:
@@ -384,6 +411,8 @@ mutation() { # <name> <expected violation substring> <workflow|ci> <old> <new>
   mutation 'the first attempt only' "the step must list the jobs once as '$GH_ARGV'" workflow 'jobs?filter=latest&per_page=100' 'jobs?filter=all&per_page=100'
   mutation 'a jobs API error fails the step' 'when the jobs API fails the step must still send the message and end green' workflow $'            listed=false\n' $'            exit 1\n'
   mutation 'a refused message ends green' 'a message Telegram refuses must fail the step, it ended green' workflow $'            printf \'%s\\n\' "$MSG"\n            exit 1\n' $'            printf \'%s\\n\' "$MSG"\n            exit 0\n'
+  mutation 'a refused message is not detected' 'a message Telegram refuses must fail the step, it ended green' workflow 'curl --fail-with-body -sS ' 'curl -sS '
+  mutation 'the text is sent with -d' "the request must send 'text' with --data-urlencode" workflow '--data-urlencode "text=${MSG}"' '-d "text=${MSG}"'
   mutation 'the job list not capped' 'with 35 failed jobs the message must count 35, name the first 30' workflow 'MAX_JOBS=30' 'MAX_JOBS=100'
   mutation 'no length guard' "job names past Telegram's 4096-character limit must be left out" workflow '-gt 4000' '-gt 400000'
 
