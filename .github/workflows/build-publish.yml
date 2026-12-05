@@ -54,7 +54,10 @@ on:
 # run per group, in no guaranteed order), whether it comes from a push or a
 # manual run. A replaced push's images ship with the next push's run, which
 # diffs against the last push whose run succeeded. A replaced manual run must be
-# started again.
+# started again. Do not re-run a replaced or older run: a newer push run that
+# succeeded already published its commit, so it stops as superseded (see Resolve
+# build mode), and while it waits it can replace a newer waiting run. Push
+# again or run build_all on dev instead.
 #
 # Because runs wait for each other here, every job sets timeout-minutes: one
 # hung job would otherwise hold every later dev build for GitHub's 6-hour
@@ -199,6 +202,25 @@ jobs:
           BRANCH: ${{ github.ref_name }}
         run: |
           set -euo pipefail
+          # A run must not publish a commit that a newer push run on dev has
+          # already published: :latest and the dev pins would move back. That
+          # happens when an older or replaced run is re-run, or when waiting
+          # runs start out of order. The script checks refs/heads/dev only, so
+          # main's hotfix and build_all runs go on as before. It runs before
+          # the manual-run exit below, so a re-run of an old build_all on dev
+          # stops too. A superseded run builds nothing and ends green; the
+          # script prints why. If the check cannot decide, it warns and the run
+          # publishes as before, so a GitHub API outage cannot stop dev builds.
+          verdict="$(node scripts/ci/check-superseded-publish.mjs --repo "$REPO" --ref "$GITHUB_REF" --sha "$GITHUB_SHA")" || verdict="error"
+          case "$verdict" in
+            superseded)
+              echo "force_all=false" >> "$GITHUB_OUTPUT"
+              echo "superseded=true" >> "$GITHUB_OUTPUT"
+              exit 0
+              ;;
+            publish) ;;
+            *) echo "::warning::The superseded-run check did not answer; publishing as before." ;;
+          esac
           if [ "$EVENT" != "push" ]; then
             # build_all=true, or a manual run with no push to diff against —
             # build everything (only build_all dispatches the infra deploy)
@@ -210,8 +232,9 @@ jobs:
           # dispatches, so diffing against the previous push strands every
           # image that run should have shipped until someone runs build_all.
           # Only push runs count: a manual run without build_all publishes but
-          # never dispatches. GITHUB_SHA is skipped so a rerun of a green run still
-          # rebuilds against the publish before it. Assigned before the loop so
+          # never dispatches. GITHUB_SHA is skipped so a rerun of the newest green
+          # run still rebuilds against the publish before it (a rerun of an older
+          # one stopped above as superseded). Assigned before the loop so
           # a failed lookup fails this step instead of reading as "no runs".
           SHAS="$(gh run list --repo "$REPO" --workflow build-publish.yml \
             --branch "$BRANCH" --event push --status success --limit 20 \
@@ -234,9 +257,12 @@ jobs:
           echo "force_all=false" >> "$GITHUB_OUTPUT"
           echo "base=$BASE" >> "$GITHUB_OUTPUT"
 
+      # Skipped for a superseded run too: with no changed image and force_all
+      # false, every "Select this image" picks build=false, so merge tags
+      # nothing and notify-infra finds no built image and does not dispatch.
       - name: Detect changed paths
         id: filter
-        if: steps.base.outputs.force_all != 'true'
+        if: steps.base.outputs.force_all != 'true' && steps.base.outputs.superseded != 'true'
         # SHA-pinned (v4): third-party, individual-maintainer action — pin so a
         # hijacked tag can't run arbitrary code in a job that has repo write.
         uses: dorny/paths-filter@7b450fff21473bca461d4b92ce414b9d0420d706 # v4
