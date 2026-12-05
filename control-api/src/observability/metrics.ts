@@ -851,6 +851,13 @@ export const sessionCatalogTitleUnavailableTotal = getOrCreateCounter({
   labelNames: [] as string[],
 })
 
+// No data labels: the server name and request id never leave the row.
+export const sessionCatalogPendingConnectDroppedTotal = getOrCreateCounter({
+  name: 'session_catalog_pending_connect_dropped_total',
+  help: 'Session catalog pendingConnect values stored as absent because they failed validation, by path.',
+  labelNames: ['path'] as const as Array<'path'>,
+})
+
 // The count lives in the database, not in this process: every replica reports
 // the same value, so dashboards aggregate it with max, never sum. /metrics is
 // unauthenticated, so a scrape reuses the last read for SOURCE_TTL_MS instead

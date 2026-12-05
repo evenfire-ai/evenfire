@@ -19,6 +19,7 @@ import { type Logger, rootLogger } from '../../observability/logger.js'
 import {
   sessionCatalogEpochAdoptedTotal,
   sessionCatalogIngestDroppedTotal,
+  sessionCatalogPendingConnectDroppedTotal,
   sessionCatalogRebuildTotal,
   sessionCatalogResultAnnotationFailedTotal,
   sessionCatalogTitleUnavailableTotal,
@@ -557,11 +558,13 @@ const SNAPSHOT_ROW_SQL = `
       host_ref, user_id, chat_id, host_epoch, version,
       title_ct, title_nonce, title_key_version, started_at, last_activity_at,
       turn_count, message_count, state, active_task_id, pending_approval,
+      pending_connect_server, pending_connect_request_id,
       deleted_at, rebuild_mark, updated_at
     )
     VALUES ($1, $2::uuid, $3, $4, $5::bigint,
             $7::bytea, $8::bytea, $9, ${msToTimestamptz('$10')}, ${msToTimestamptz('$11')},
             $12, $13, $14, $15, $16,
+            $17, $18,
             NULL, $6, now())
     ON CONFLICT (host_ref, user_id, chat_id) DO UPDATE SET
       ${[
@@ -575,6 +578,8 @@ const SNAPSHOT_ROW_SQL = `
         'state',
         'active_task_id',
         'pending_approval',
+        'pending_connect_server',
+        'pending_connect_request_id',
         'deleted_at',
         'host_epoch',
         'version',
@@ -614,11 +619,13 @@ async function writeSnapshotRow(
     row.state,
     row.activeTaskId,
     row.pendingApproval,
+    row.pendingConnect?.mcpServerName ?? null,
+    row.pendingConnect?.requestId ?? null,
   ])
   return (result.rows[0] as { fields_written: boolean }).fields_written
 }
 
-type RowsResult = { dropped: number; titlesStoredAbsent: number }
+type RowsResult = { dropped: number; titlesStoredAbsent: number; pendingConnectsDropped: number }
 
 async function applyRows(
   ctx: PhaseContext,
@@ -632,12 +639,14 @@ async function applyRows(
 
   const snapshotVersion = Number(row.snapshot_version)
   const maxPages = deps.maxPagesPerRebuild ?? MAX_PAGES_PER_REBUILD
+  // A repeated page (a retry after a lost answer) rewrites the same rows, so
+  // what it stores as absent was already counted the first time.
+  const newPage = !row.pages_received.includes(phase.pageSeq)
   const problem: PageProblem | null =
     pageProblem ??
     (() => {
       const rowIndex = phase.rows.findIndex(r => r.version < snapshotVersion)
       if (rowIndex >= 0) return { status: 400, rowIndex, reason: 'version_below_snapshot' }
-      const newPage = !row.pages_received.includes(phase.pageSeq)
       if (newPage && row.pages_received.length >= maxPages) {
         return { status: 400, reason: 'too_many_pages' }
       }
@@ -671,7 +680,10 @@ async function applyRows(
         ? encryptTitle(titleCrypto, snapshotRow, snapshotRow.title)
         : null
     const fieldsWritten = await writeSnapshotRow(db, row.snapshot_epoch!, mark, snapshotRow, title)
-    if (fieldsWritten && withheld) rowsResult.titlesStoredAbsent += 1
+    if (fieldsWritten && withheld && newPage) rowsResult.titlesStoredAbsent += 1
+    if (fieldsWritten && newPage && snapshotRow.pendingConnectDropped !== null) {
+      rowsResult.pendingConnectsDropped += 1
+    }
     maxAccepted = Math.max(maxAccepted ?? 0, snapshotRow.version)
   }
 
@@ -771,7 +783,7 @@ export async function applySessionCatalogRebuildPhase(
   deps: SessionCatalogRebuildDeps
 ): Promise<RebuildPhaseOutcome> {
   const transitions = newTransitions()
-  const rowsResult: RowsResult = { dropped: 0, titlesStoredAbsent: 0 }
+  const rowsResult: RowsResult = { dropped: 0, titlesStoredAbsent: 0, pendingConnectsDropped: 0 }
   const { phase } = input
   const outcome = await withTransaction(async db => {
     const host = await lockSessionCatalogHost(db, hostRef, { create: false })
@@ -815,6 +827,16 @@ export async function applySessionCatalogRebuildPhase(
   }
   if (rowsResult.titlesStoredAbsent > 0) {
     sessionCatalogTitleUnavailableTotal.inc(rowsResult.titlesStoredAbsent)
+  }
+  if (rowsResult.pendingConnectsDropped > 0) {
+    sessionCatalogPendingConnectDroppedTotal.inc(
+      { path: 'rebuild' },
+      rowsResult.pendingConnectsDropped
+    )
+    logFor(deps).warn(
+      { hostRef, reason: 'pending_connect_invalid', count: rowsResult.pendingConnectsDropped },
+      'session catalog stored pendingConnect as absent'
+    )
   }
   await afterCommit(hostRef, transitions, deps)
   return outcome

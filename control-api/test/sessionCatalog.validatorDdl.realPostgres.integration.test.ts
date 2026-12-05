@@ -80,6 +80,24 @@ const epochIds = edge(
 )
 const epochSeqs = edge(['1', '999999999999999', '42'], ['9999999999999999', '01', '0', '-1'])
 const pendingApprovals = edge<unknown>([true, false], ['true', 0])
+// Every pendingConnect, valid or not, keeps the event valid: the property
+// checks that what the validator keeps is what the DDL stores.
+const pendingServers = edge<unknown>(
+  ['github', 'x'.repeat(253), EMOJI.repeat(253)],
+  ['', 'x'.repeat(254), EMOJI.repeat(254), 'a\u0000b', 'bell\u0007', '\uD800', 7, undefined]
+)
+const pendingRequestIds = edge<unknown>(
+  ['r', 'x'.repeat(256), EMOJI.repeat(256)],
+  ['', 'x'.repeat(257), EMOJI.repeat(257), 'a\u0000b', 'line\nbreak', null]
+)
+const pendingConnects = fc.oneof(
+  fc.constantFrom(undefined, null, 'github', ['github', 'r']),
+  fc.record({
+    mcpServerName: pendingServers,
+    requestId: pendingRequestIds,
+    extra: fc.constantFrom(undefined, { nested: true }),
+  })
+)
 
 describeRealPostgres('session catalog validator ⊆ DDL (P-3) on real PostgreSQL', () => {
   const database = `session_catalog_${randomBytes(6).toString('hex')}`
@@ -124,6 +142,8 @@ describeRealPostgres('session catalog validator ⊆ DDL (P-3) on real PostgreSQL
 
   it('every event the validator accepts is written by the ingest without a DB error', async () => {
     let accepted = 0
+    let pendingStored = 0
+    let pendingDropped = 0
     await fc.assert(
       fc.asyncProperty(
         fc.record({
@@ -137,6 +157,7 @@ describeRealPostgres('session catalog validator ⊆ DDL (P-3) on real PostgreSQL
           state: nullableStrings(64),
           activeTaskId: nullableStrings(256),
           pendingApproval: pendingApprovals,
+          pendingConnect: pendingConnects,
           upperCaseUser: fc.boolean(),
           epochId: epochIds,
           epochSeq: epochSeqs,
@@ -160,6 +181,12 @@ describeRealPostgres('session catalog validator ⊆ DDL (P-3) on real PostgreSQL
               pendingApproval: input.pendingApproval as boolean,
             },
           })
+          // Set on the wire, not through the projection, so malformed shapes
+          // (a string, an array, extra keys) reach the validator as sent.
+          if (input.kind === 'upsert' && input.pendingConnect !== undefined) {
+            ;(event.fields as unknown as Record<string, unknown>).pendingConnect =
+              input.pendingConnect
+          }
           const parsed = parseIngestBatch({
             hostEpoch: `${input.epochId}.${input.epochSeq}`,
             events: [event],
@@ -193,6 +220,15 @@ describeRealPostgres('session catalog validator ⊆ DDL (P-3) on real PostgreSQL
               activeTaskId: parsedEvent.activeTaskId,
             })
           }
+          expect(await db.pendingConnects(hostRef)).toEqual([
+            {
+              chatId: parsedEvent.chatId,
+              server: parsedEvent.pendingConnect?.mcpServerName ?? null,
+              requestId: parsedEvent.pendingConnect?.requestId ?? null,
+            },
+          ])
+          if (parsedEvent.pendingConnect !== null) pendingStored += 1
+          if (parsedEvent.pendingConnectDropped !== null) pendingDropped += 1
           const title = decryptTitle(
             TEST_TITLE_KEY,
             { hostRef, userId, chatId: parsedEvent.chatId },
@@ -209,6 +245,8 @@ describeRealPostgres('session catalog validator ⊆ DDL (P-3) on real PostgreSQL
     )
     // The generator must actually reach the write path, not only rejections.
     expect(accepted).toBeGreaterThan(50)
+    expect(pendingStored).toBeGreaterThan(5)
+    expect(pendingDropped).toBeGreaterThan(5)
   }, 120_000)
 
   it('rejects in the validator what the DDL rejects at the timestamp and integer limits', async () => {
@@ -289,6 +327,48 @@ describeRealPostgres('session catalog validator ⊆ DDL (P-3) on real PostgreSQL
       }
       expect(accepted(batchOf({ [field]: '' }).raw), `${field} empty`).toBe(false)
       await expect(forcedWrite({ [field]: '' })).rejects.toMatchObject({ code: '23514' })
+    }
+
+    // pendingConnect: the validator drops what the DDL refuses, so a forced
+    // write of a dropped value must fail in the DDL, and the kept limits pass.
+    const pair = (mcpServerName: unknown, requestId: unknown) => ({
+      pendingApproval: true,
+      pendingConnect: { mcpServerName, requestId },
+    })
+    for (const unit of ['x', EMOJI]) {
+      await expect(forcedWrite(pair(unit.repeat(253), unit.repeat(256)))).resolves.toMatchObject({
+        kind: 'processed',
+      })
+      await expect(forcedWrite(pair(unit.repeat(254), 'r'))).rejects.toMatchObject({
+        code: '23514',
+      })
+      await expect(forcedWrite(pair('s', unit.repeat(257)))).rejects.toMatchObject({
+        code: '23514',
+      })
+    }
+    await expect(forcedWrite(pair('', 'r'))).rejects.toMatchObject({ code: '23514' })
+    await expect(forcedWrite(pair('s', ''))).rejects.toMatchObject({ code: '23514' })
+    // Half a pair, or a pair without a pending approval, never reaches a row.
+    await expect(forcedWrite(pair('s', null))).rejects.toMatchObject({ code: '23514' })
+    await expect(forcedWrite(pair(null, 'r'))).rejects.toMatchObject({ code: '23514' })
+    await expect(
+      forcedWrite({
+        pendingApproval: false,
+        pendingConnect: { mcpServerName: 's', requestId: 'r' },
+      })
+    ).rejects.toMatchObject({ code: '23514' })
+    for (const [server, request, approval] of [
+      ['s', null, true],
+      ['x'.repeat(254), 'r', true],
+      ['s', 'r', false],
+    ] as const) {
+      const { raw } = batchOf({ pendingApproval: approval })
+      ;(raw.events[0].fields as unknown as Record<string, unknown>).pendingConnect = {
+        mcpServerName: server,
+        requestId: request,
+      }
+      const parsed = parseIngestBatch(raw)
+      expect(parsed.ok && parsed.batch.events[0].pendingConnect).toBe(null)
     }
 
     expect(accepted(batchOf({ chatId: 'a\u0000b' }).raw)).toBe(false)

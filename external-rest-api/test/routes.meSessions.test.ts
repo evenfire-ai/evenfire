@@ -102,9 +102,10 @@ function page() {
         lastActivityAt: 1_700_000_000_123,
         turnCount: 2,
         messageCount: 4,
-        state: 'idle',
+        state: 'awaiting_approval',
         activeTaskId: null,
-        pendingApproval: false,
+        pendingApproval: true,
+        pendingConnect: { mcpServerName: 'github', requestId: 'req-1' },
       },
       {
         hostRef: 'agent-a',
@@ -153,6 +154,10 @@ describe('GET/DELETE/POST /me/sessions (C9 pass-through)', () => {
       .expect(200)
 
     expect(res.body).toEqual(body)
+    expect(res.body.items[0].pendingConnect).toEqual({
+      mcpServerName: 'github',
+      requestId: 'req-1',
+    })
     expect(contract.parseSessionCatalogPage(res.body)).toMatchObject({ ok: true, dropped: 0 })
     const { url, init } = call()
     expect(init.method).toBe('GET')
