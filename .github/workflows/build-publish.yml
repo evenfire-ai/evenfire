@@ -66,7 +66,9 @@ on:
 # hung job would otherwise hold every later dev build for GitHub's 6-hour
 # default. Each limit is at least 3x the longest job of its kind in 95
 # successful dev push runs from 2026-11-06 to 2026-12-05 (detect 0.4 min,
-# build-push 15.0, merge 3.3, notify-infra 0.25).
+# build-push 15.0, merge 3.3, notify-infra 0.25). notify-failure calls a
+# reusable workflow, where GitHub does not allow timeout-minutes; the job it
+# calls sets its own (5 minutes).
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: false
@@ -77,7 +79,8 @@ concurrency:
 # get read-only, so a compromised action in those jobs cannot push images to
 # ghcr. detect, merge and notify-infra also get actions: read (repo-wide Actions
 # read access). They use it only to list this workflow's runs: the superseded-run
-# check, and detect's base lookup.
+# check, and detect's base lookup. notify-failure gets contents: read and
+# actions: read, to list the jobs of its own run.
 permissions:
   contents: read
 
@@ -1033,3 +1036,22 @@ jobs:
             "https://api.github.com/repos/$DISPATCH_REPO/dispatches" \
             -d "$payload"
           echo "dispatched images-published for: $IMAGES"
+
+  # One Telegram message to the deploy channel when a push run on dev or main
+  # has a failed or cancelled job. Once dev's merge queue is on, push runs on
+  # dev belong to github-merge-queue[bot], so GitHub's own failure email
+  # reaches nobody. GitHub reports a job that reached its timeout-minutes as
+  # cancelled, so failure() alone would miss it. It never runs on
+  # workflow_dispatch (a hotfix or build_all run). It needs every other job,
+  # so it runs last and sees them all. See notify-push-failure.yml.
+  notify-failure:
+    name: Notify push failure
+    needs: [detect, build-push, merge, notify-infra]
+    if: ${{ always() && github.event_name == 'push' && (github.ref == 'refs/heads/dev' || github.ref == 'refs/heads/main') && (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')) }}
+    permissions:
+      actions: read
+      contents: read
+    uses: ./.github/workflows/notify-push-failure.yml
+    secrets:
+      TELEGRAM_DEPLOY_BOT_TOKEN: ${{ secrets.TELEGRAM_DEPLOY_BOT_TOKEN }}
+      TELEGRAM_DEPLOY_CHAT_ID: ${{ secrets.TELEGRAM_DEPLOY_CHAT_ID }}
