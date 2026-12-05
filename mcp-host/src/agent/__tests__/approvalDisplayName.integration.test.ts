@@ -184,7 +184,7 @@ async function runApproval(options: {
     approvalConfig: approvalPolicy(TOOL_NAME),
     approvalConfigProvider: () => {
       const policy = approvalPolicy(TOOL_NAME)
-      return { effective: policy, hostSpec: policy }
+      return { effective: policy, hostSpec: policy, hostLoaded: true }
     },
     coreEvents: { emit: () => {}, on: () => {}, off: () => {} } as never,
     cronScheduler: scheduler,
@@ -221,7 +221,7 @@ function sessionRoutes(manager: ConversationManager) {
     getConversationManager: () => manager,
     redactTitle: text => text,
     redactToolError: (_tool, text) => text,
-    approvalSnapshot: () => ({ effective: undefined, hostSpec: undefined }),
+    approvalSnapshot: () => ({ effective: undefined, hostSpec: undefined, hostLoaded: false }),
     sessionModel: () => ({ providerType: 'unknown', modelName: 'unknown' }),
   })
 }

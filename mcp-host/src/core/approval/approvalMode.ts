@@ -15,10 +15,14 @@ export type ApprovalMode = 'manual' | 'auto' | 'allow_all'
  * `config.approvalConfig` as `hostSpec`. The ceiling and the channel switch
  * read `hostSpec` only. The approver policy reads `effective`, as approval
  * notifications do.
+ *
+ * `hostLoaded` is true once the Host CR was read, and in dev mode, where the
+ * env config is the source. Until then the ceiling reads manual.
  */
 export interface ApprovalConfigSnapshot {
   effective: ApprovalConfig | undefined
   hostSpec: ApprovalConfig | undefined
+  hostLoaded: boolean
 }
 
 const APPROVAL_MODE_RANK: Record<ApprovalMode, number> = {
@@ -45,9 +49,20 @@ export function normalizeApprovalMode(value: unknown): ApprovalMode {
   return 'manual'
 }
 
-/** Ceiling from `hostSpec` only. An env-only policy is manual. */
+/**
+ * Ceiling from `hostSpec` only; an env-only policy does not set it. On a
+ * loaded Host an absent `modeCeiling` (or an absent `spec.approval`) reads
+ * allow_all. A Host not read yet, a `hostSpec` that is not an object, and a
+ * present value that is not a mode read manual.
+ */
 export function readModeCeiling(snapshot: ApprovalConfigSnapshot): ApprovalMode {
-  return normalizeApprovalMode(snapshot.hostSpec?.modeCeiling)
+  if (!snapshot.hostLoaded) return 'manual'
+  // A dev-mode env config can carry anything. Read as unknown.
+  const hostSpec: unknown = snapshot.hostSpec
+  if (hostSpec === undefined) return 'allow_all'
+  if (!isPlainObject(hostSpec)) return 'manual'
+  if (hostSpec.modeCeiling === undefined) return 'allow_all'
+  return normalizeApprovalMode(hostSpec.modeCeiling)
 }
 
 const MESSAGING_CHANNEL_TYPES = ['telegram', 'email', 'slack', 'teams'] as const

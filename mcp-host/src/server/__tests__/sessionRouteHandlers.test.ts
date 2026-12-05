@@ -15,8 +15,8 @@ import type { ToolRegistry } from '../../core/interfaces'
 import { BasicSafety } from '../../core/safety/safety'
 import { createSessionRouteHandlers } from '../sessionRouteHandlers'
 
-/** No Host approval config: every session reads manual. */
-const noApprovalConfig = () => ({ effective: undefined, hostSpec: undefined })
+/** No Host read yet: every session reads manual. */
+const noApprovalConfig = () => ({ effective: undefined, hostSpec: undefined, hostLoaded: false })
 /** No Host model, as main.ts reports it: no classifier. */
 const noHostModel = () => ({ providerType: 'unknown', modelName: 'unknown' })
 
@@ -431,5 +431,41 @@ describe('createSessionRouteHandlers — classifier pair while failover serves (
     })
     const list = await handleSessionsList('user-1', {})
     expect(list.items[0]!.shellClassifierAvailable).toBe(false)
+  })
+})
+
+describe('createSessionRouteHandlers — approval mode view', () => {
+  it('a session view reports the allow_all ceiling of a loaded Host that sets none', async () => {
+    const convManager = new ConversationManager()
+    let hostLoaded = true
+    const { handleSessionsList } = createSessionRouteHandlers({
+      getConversationManager: () => convManager,
+      redactToolError: (_toolName, rawError) => rawError,
+      redactTitle: rawTitle => rawTitle,
+      approvalSnapshot: () => ({ effective: undefined, hostSpec: undefined, hostLoaded }),
+      sessionModel: noHostModel,
+    })
+    const conv = await convManager.getOrCreate('user-A:rpc:agent-x:chat-1', {
+      channelType: 'rpc',
+      approvalMode: 'auto',
+    })
+    await convManager.startTurn(conv, 'q', 'task')
+    await convManager.completeTurn(conv, 'a')
+
+    const loaded = await handleSessionsList('user-A', {})
+    expect(loaded.items).toHaveLength(1)
+    expect(loaded.items[0]).toMatchObject({
+      approvalMode: 'auto',
+      modeCeiling: 'allow_all',
+      effectiveApprovalMode: 'auto',
+    })
+
+    hostLoaded = false
+    const unread = await handleSessionsList('user-A', {})
+    expect(unread.items[0]).toMatchObject({
+      approvalMode: 'auto',
+      modeCeiling: 'manual',
+      effectiveApprovalMode: 'manual',
+    })
   })
 })

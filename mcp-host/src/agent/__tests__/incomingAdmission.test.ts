@@ -115,7 +115,7 @@ function makeAdmission(
     })),
     fileReferenceGfs: () => ({ status: 'unsupported' }),
     logger,
-    approvalSnapshot: () => ({ effective: undefined, hostSpec: undefined }),
+    approvalSnapshot: () => ({ effective: undefined, hostSpec: undefined, hostLoaded: false }),
     ...overrides,
   }
   const spies: Spies = {
@@ -688,6 +688,7 @@ const OPEN_CEILING: ApprovalConfigSnapshot = {
     },
     modeCeiling: 'allow_all',
   },
+  hostLoaded: true,
 }
 
 const UNSET_CHANNELS: ApprovalConfigSnapshot = {
@@ -702,6 +703,7 @@ const UNSET_CHANNELS: ApprovalConfigSnapshot = {
     },
     modeCeiling: 'allow_all',
   },
+  hostLoaded: true,
 }
 
 function l1Calls(info: Mock): Array<[Record<string, unknown>, string]> {
@@ -1017,6 +1019,7 @@ describe('approval mode writers at admission', () => {
         channels: { telegram: { enabled: true }, email: { enabled: true } },
         modeCeiling: 'allow_all',
       },
+      hostLoaded: true,
     }
     const { admit, spies } = admitWith(manager, absent)
     const telegram = await admit(
@@ -1367,7 +1370,7 @@ function policySnapshot(
     modeCeiling: 'allow_all',
     channels,
   } as unknown as ApprovalConfig
-  return { effective: approval, hostSpec: approval }
+  return { effective: approval, hostSpec: approval, hostLoaded: true }
 }
 
 const REFUSAL_REPLY = {
@@ -1639,7 +1642,7 @@ describe('approver policy on a messaging-channel mode raise', () => {
 
   it('reads the policy in force when the Host CR has no approval block', async () => {
     const configMap = policySnapshot('designated_approvers').effective
-    const run = policyRun({ effective: configMap, hostSpec: undefined })
+    const run = policyRun({ effective: configMap, hostSpec: undefined, hostLoaded: false })
 
     const response = await run.command('telegram', NON_APPROVER.telegram, 'allow-all')
 
@@ -1705,7 +1708,7 @@ describe('approver policy on a messaging-channel mode raise', () => {
 
   it('designated_approvers: refuses a raise, not a store failure, when channels is absent', async () => {
     const approval = { defaultPolicy: 'designated_approvers' } as unknown as ApprovalConfig
-    const run = policyRun({ effective: approval, hostSpec: approval })
+    const run = policyRun({ effective: approval, hostSpec: approval, hostLoaded: true })
 
     const response = await run.command('telegram', APPROVER.telegram, 'allow-all')
 

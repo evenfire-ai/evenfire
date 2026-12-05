@@ -403,10 +403,14 @@ describe('Channel attachment & identity isolation (S68, S72, S77, S78, S82, S88)
         finish_reason: FinishReason.ToolUse,
       }),
     })
-    pod1.agent.setApprovalConfig({
-      defaultPolicy: 'allow_all',
-      tools: { shell_exec: true },
-    } as never)
+    pod1.agent.setApprovalConfig(
+      {
+        defaultPolicy: 'allow_all',
+        tools: { shell_exec: true },
+      } as never,
+      undefined,
+      false
+    )
 
     try {
       const res = await pod1.send({
@@ -449,10 +453,14 @@ describe('Channel attachment & identity isolation (S68, S72, S77, S78, S82, S88)
       liveUserRef: liveUser,
       llmResponder: async () => ({ content: 'Teams approval resumed cleanly' }),
     })
-    pod2.agent.setApprovalConfig({
-      defaultPolicy: 'allow_all',
-      tools: { shell_exec: true },
-    } as never)
+    pod2.agent.setApprovalConfig(
+      {
+        defaultPolicy: 'allow_all',
+        tools: { shell_exec: true },
+      } as never,
+      undefined,
+      false
+    )
     try {
       const listings = await pod2.storeHandle.store.loadAllPendingApprovals()
       expect(listings).toHaveLength(1)
@@ -747,10 +755,14 @@ describe('Channel attachment & identity isolation (S68, S72, S77, S78, S82, S88)
         return { content: 'User B m3 clean reply' }
       },
     })
-    stackB.agent.setApprovalConfig({
-      defaultPolicy: 'allow_all',
-      tools: { shell_exec: true },
-    } as never)
+    stackB.agent.setApprovalConfig(
+      {
+        defaultPolicy: 'allow_all',
+        tools: { shell_exec: true },
+      } as never,
+      undefined,
+      false
+    )
 
     try {
       const m1Res = await stackB.send({
@@ -851,6 +863,7 @@ describe('Channel attachment & identity isolation (S68, S72, S77, S78, S82, S88)
           modeCeiling: 'allow_all',
           channels: { telegram: { enabled: true, allowModeChange: true } },
         },
+        hostLoaded: true,
       }),
       logger: { info: vi.fn(), warn: vi.fn() },
     })
@@ -1013,10 +1026,14 @@ describe('Channel attachment & identity isolation (S68, S72, S77, S78, S82, S88)
         liveUser ? { targetUserId: liveUser, conversationId: msg.channelId } : null,
     })
     agent.setConversationStore(storeHandle.store)
-    agent.setApprovalConfig({
-      defaultPolicy: 'allow_all',
-      tools: { shell_exec: true },
-    } as never)
+    agent.setApprovalConfig(
+      {
+        defaultPolicy: 'allow_all',
+        tools: { shell_exec: true },
+      } as never,
+      undefined,
+      false
+    )
 
     let llmCalls = 0
     agent.setLLMProvider(

@@ -405,10 +405,11 @@ describe('main session reads: failover and the published approval spec', () => {
     const loaded = await loadMain()
     const { config } = await import('../config')
     config.devMode = false
+    // The env ceiling is manual, so a reader that took it would answer manual.
     config.approvalConfig = {
       defaultPolicy: 'channel_users',
       channels: {},
-      modeCeiling: 'allow_all',
+      modeCeiling: 'manual',
     }
     await loaded.main.onHostChange(host({ approval: undefined }))
     const harness = await startServer(loaded)
@@ -417,9 +418,11 @@ describe('main session reads: failover and the published approval spec', () => {
     expect(loaded.agent.approvalSnapshot()).toEqual({
       effective: config.approvalConfig,
       hostSpec: undefined,
+      hostLoaded: true,
     })
+    // The seeded session stores manual, so the effective mode stays manual.
     expect(await listedSession(harness)).toMatchObject({
-      modeCeiling: 'manual',
+      modeCeiling: 'allow_all',
       effectiveApprovalMode: 'manual',
     })
   })

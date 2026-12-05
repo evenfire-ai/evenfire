@@ -340,6 +340,7 @@ async function runShellTask(command: string, cron: boolean): Promise<TaskRun> {
         modeCeiling: 'manual',
         channels: {},
       },
+      hostLoaded: true,
     }),
     coreEvents: new SimpleEventEmitter(),
     cronScheduler: scheduler,

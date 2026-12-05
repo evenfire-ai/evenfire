@@ -259,7 +259,7 @@ describe('shell card approval route', () => {
 
   function openAuto() {
     const live = policy('allow_all', true)
-    agent.setApprovalConfig(live, live)
+    agent.setApprovalConfig(live, live, true)
   }
 
   it.each(['once', 'command', 'shell'] as const)(
@@ -495,7 +495,7 @@ describe('shell card approval route', () => {
     conv.approval_mode = 'auto'
     openAuto()
     const closed = policy('allow_all', false)
-    agent.setApprovalConfig(closed, closed)
+    agent.setApprovalConfig(closed, closed, true)
 
     await answerAndRun(
       task,
@@ -513,7 +513,7 @@ describe('shell card approval route', () => {
       modeCeiling: 'allow_all',
       channels: { telegram: { enabled: true, approvers: ids, allowModeChange: true } },
     })
-    agent.setApprovalConfig(approvers(['user-1']), approvers(['user-1']))
+    agent.setApprovalConfig(approvers(['user-1']), approvers(['user-1']), true)
     const task = taskFor('telegram', 'C-1')
     expect(
       await suspend(
@@ -533,7 +533,7 @@ describe('shell card approval route', () => {
     expect(conv.channel_type).toBe('telegram')
     expect(conv.user_id).toBe('user-1')
     conv.approval_mode = 'auto'
-    agent.setApprovalConfig(approvers(['user-2']), approvers(['user-2']))
+    agent.setApprovalConfig(approvers(['user-2']), approvers(['user-2']), true)
 
     const posted = await answerAndRun(
       task,
@@ -604,7 +604,7 @@ describe('shell card approval route', () => {
     const conv = conversationFor(task)
     conv.approval_mode = 'auto'
     const live = policy('allow_all', true)
-    agent.setApprovalConfig(live, live)
+    agent.setApprovalConfig(live, live, true)
 
     await answerAndRun(task, { requestId: 'req-http-auto', alwaysApprove: true }, 'desktop')
 
@@ -621,7 +621,7 @@ describe('shell card approval route', () => {
     const conv = conversationFor(task)
     conv.approval_mode = 'allow_all'
     const live = policy('allow_all', true)
-    agent.setApprovalConfig(live, live)
+    agent.setApprovalConfig(live, live, true)
 
     await answerAndRun(task, { requestId: 'req-http', alwaysApprove: true }, 'desktop')
 
@@ -639,7 +639,7 @@ describe('shell card approval route', () => {
     const conv = conversationFor(task)
     conv.approval_mode = 'allow_all'
     const live = policy('allow_all', true)
-    agent.setApprovalConfig(live, live)
+    agent.setApprovalConfig(live, live, true)
 
     await answerAndRun(task, { requestId: 'req-mcp', alwaysApprove: true }, 'desktop')
 
@@ -671,7 +671,7 @@ describe('shell card approval route', () => {
     const conv = conversationFor(task)
     conv.approval_mode = 'allow_all'
     const live = policy('allow_all', true)
-    agent.setApprovalConfig(live, live)
+    agent.setApprovalConfig(live, live, true)
 
     await answerAndRun(task, { requestId: 'req-cron', alwaysApprove: false }, 'desktop')
 
@@ -696,7 +696,7 @@ describe('shell card approval route', () => {
     const conv = conversationFor(task)
     conv.approval_mode = 'allow_all'
     const live = policy('allow_all', true)
-    agent.setApprovalConfig(live, live)
+    agent.setApprovalConfig(live, live, true)
 
     await answerAndRun(task, { requestId: 'req-cron-forced', alwaysApprove: true }, 'desktop')
 

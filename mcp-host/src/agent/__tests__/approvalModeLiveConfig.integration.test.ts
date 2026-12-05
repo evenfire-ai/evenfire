@@ -122,7 +122,7 @@ describe('approval mode live config', () => {
       taskDelay: 0,
     })
     agent.setLLMProvider(provider, 'claude-test')
-    agent.setApprovalConfig(policy('allow_all'), policy('allow_all'))
+    agent.setApprovalConfig(policy('allow_all'), policy('allow_all'), true)
     const first = task('ceil-1', 'live-user', 'rpc')
     const conversation = await agent
       .getConversationManager()
@@ -139,7 +139,7 @@ describe('approval mode live config', () => {
     expect(vi.mocked(requestPinned)).toHaveBeenCalledTimes(1)
     expect(agent.getPendingApprovals()).toHaveLength(0)
 
-    agent.setApprovalConfig(policy('manual'), policy('manual'))
+    agent.setApprovalConfig(policy('manual'), policy('manual'), true)
     batches.push([http('http-manual')])
     const manual = task('ceil-2', 'live-user', 'rpc')
     queue.enqueue(manual)
@@ -150,7 +150,7 @@ describe('approval mode live config', () => {
     expect(vi.mocked(requestPinned)).toHaveBeenCalledTimes(1)
     await agent.getConversationManager().deny(conversation)
 
-    agent.setApprovalConfig(policy('allow_all', { http_request: true }), policy('allow_all'))
+    agent.setApprovalConfig(policy('allow_all', { http_request: true }), policy('allow_all'), true)
     batches.push([http('http-forced')])
     const forced = task('ceil-3', 'live-user', 'rpc')
     queue.enqueue(forced)
@@ -164,7 +164,7 @@ describe('approval mode live config', () => {
     conversation.approval_mode = 'manual'
     conversation.last_effective_approval_mode = 'manual'
     agent.setGfsDownloadStore({ isAvailable: () => true } as never)
-    agent.setApprovalConfig(policy('allow_all'), policy('allow_all'))
+    agent.setApprovalConfig(policy('allow_all'), policy('allow_all'), true)
     batches.push([{ id: 'gfs-live', name: 'clerum__gfs_download', arguments: { drive: 'w' } }])
     const live = task('ceil-4', 'live-user', 'rpc')
     queue.enqueue(live)
@@ -175,7 +175,7 @@ describe('approval mode live config', () => {
     })
     await agent.getConversationManager().deny(conversation)
 
-    agent.setApprovalConfig(policy('allow_all', { shell_exec: false }), policy('allow_all'))
+    agent.setApprovalConfig(policy('allow_all', { shell_exec: false }), policy('allow_all'), true)
     batches.push(
       [{ id: 'shell-off', name: 'shell_exec', arguments: { command: 'printf admission-ok' } }],
       null
@@ -222,9 +222,9 @@ describe('approval mode live config', () => {
       }),
     }
     agent.setLLMProvider(provider, 'claude-test')
-    agent.setApprovalConfig(policy('allow_all'), policy('allow_all'))
+    agent.setApprovalConfig(policy('allow_all'), policy('allow_all'), true)
     vi.mocked(requestPinned).mockImplementation(async () => {
-      agent.setApprovalConfig(policy('allow_all'), policy('manual'))
+      agent.setApprovalConfig(policy('allow_all'), policy('manual'), true)
       return { statusCode: 200, body: 'http-ok' }
     })
     const first = task('batch-task', 'batch-user', 'rpc')
@@ -296,7 +296,7 @@ describe('approval mode live config', () => {
         },
       ],
     })
-    agent.setApprovalConfig(policy('allow_all'), policy('allow_all'))
+    agent.setApprovalConfig(policy('allow_all'), policy('allow_all'), true)
     const first = task('hook-task', 'hook-user', 'rpc')
     const conversation = await agent
       .getConversationManager()
@@ -309,7 +309,7 @@ describe('approval mode live config', () => {
     queue.enqueue(first)
     const running = agent.executeTask(queue.dequeue()!)
     await vi.waitFor(() => expect(release).toBeTypeOf('function'))
-    agent.setApprovalConfig(policy('allow_all'), policy('manual'))
+    agent.setApprovalConfig(policy('allow_all'), policy('manual'), true)
     release!(new Response('{"decision":"allow"}', { status: 200 }))
     await running
     expect(vi.mocked(requestPinned)).not.toHaveBeenCalled()
@@ -362,7 +362,7 @@ describe('approval mode live config', () => {
         })
     )
     const publish = (next: HostCRD) => {
-      agent.setApprovalConfig(next.spec.approval, next.spec.approval)
+      agent.setApprovalConfig(next.spec.approval, next.spec.approval, true)
     }
     const first = task('stale-task', 'stale-user', 'rpc')
     const conversation = await agent
@@ -531,7 +531,7 @@ describe('approver policy on a running channel session', () => {
     const info = vi.spyOn(logger, 'info').mockImplementation(() => undefined)
     try {
       const { agent, seed, runHttp } = newRun()
-      agent.setApprovalConfig(approverPolicy(undefined), approverPolicy(undefined))
+      agent.setApprovalConfig(approverPolicy(undefined), approverPolicy(undefined), true)
       const staged = channelTask('staged-1', 'staged-user', 'telegram')
       const conversation = await seed(staged, 'allow_all')
 
@@ -547,7 +547,7 @@ describe('approver policy on a running channel session', () => {
       info.mockClear()
 
       const designated = approverPolicy('designated_approvers', { telegram: ['approver-1'] })
-      agent.setApprovalConfig(designated, designated)
+      agent.setApprovalConfig(designated, designated, true)
 
       // The sweep lowers it like a ceiling drop: grants cleared, one L2.
       expect(conversation.last_effective_approval_mode).toBe('manual')
@@ -578,7 +578,7 @@ describe('approver policy on a running channel session', () => {
   it('a listed approver keeps allow_all until removed from approvers, then runs manual at the next tool call', async () => {
     const { agent, seed, runHttp } = newRun()
     const listed = approverPolicy('designated_approvers', { slack: ['U0LISTED'] })
-    agent.setApprovalConfig(listed, listed)
+    agent.setApprovalConfig(listed, listed, true)
     const first = channelTask('revoke-1', 'U0LISTED', 'slack')
     const conversation = await seed(first, 'allow_all')
 
@@ -587,7 +587,7 @@ describe('approver policy on a running channel session', () => {
     expect(conversation.pending_approval).toBeUndefined()
 
     const removed = approverPolicy('designated_approvers', { slack: ['U0SOMEONE'] })
-    agent.setApprovalConfig(removed, removed)
+    agent.setApprovalConfig(removed, removed, true)
 
     await runHttp(channelTask('revoke-2', 'U0LISTED', 'slack'), 'revoke-removed')
     expect(vi.mocked(requestPinned)).toHaveBeenCalledTimes(1)
@@ -599,7 +599,7 @@ describe('approver policy on a running channel session', () => {
   it('cli_only lowers every messaging session and leaves an rpc session at its mode', async () => {
     const { agent, seed, runHttp } = newRun()
     const open = approverPolicy('channel_users')
-    agent.setApprovalConfig(open, open)
+    agent.setApprovalConfig(open, open, true)
     const channels = ['telegram', 'slack', 'teams', 'email'] as const
     const sessions = await Promise.all(
       channels.map(async channel => {
@@ -621,7 +621,7 @@ describe('approver policy on a running channel session', () => {
       teams: ['teams-owner'],
       email: ['email-owner'],
     })
-    agent.setApprovalConfig(cliOnly, cliOnly)
+    agent.setApprovalConfig(cliOnly, cliOnly, true)
 
     expect(sessions.map(conversation => conversation.last_effective_approval_mode)).toEqual([
       'manual',
@@ -638,16 +638,16 @@ describe('approver policy on a running channel session', () => {
   it('channel_users and an unset policy leave a non-listed channel owner at allow_all', async () => {
     const { agent, seed, runHttp } = newRun()
     const designated = approverPolicy('designated_approvers', { telegram: ['someone-else'] })
-    agent.setApprovalConfig(designated, designated)
+    agent.setApprovalConfig(designated, designated, true)
     const first = channelTask('open-1', 'open-owner', 'telegram')
     const conversation = await seed(first, 'allow_all')
     conversation.last_effective_approval_mode = 'allow_all'
-    agent.setApprovalConfig(designated, designated)
+    agent.setApprovalConfig(designated, designated, true)
     expect(conversation.last_effective_approval_mode).toBe('manual')
 
     for (const [index, policy] of (['channel_users', undefined] as const).entries()) {
       const config = approverPolicy(policy, { telegram: ['someone-else'] })
-      agent.setApprovalConfig(config, config)
+      agent.setApprovalConfig(config, config, true)
       expect(conversation.last_effective_approval_mode).toBe('allow_all')
       await runHttp(channelTask(`open-${index + 2}`, 'open-owner', 'telegram'), `open-${index}`)
       expect(vi.mocked(requestPinned)).toHaveBeenCalledTimes(index + 1)
@@ -686,7 +686,7 @@ describe('approval config warnings', () => {
         modeCeiling: 'yolo',
         channels: { telegram: false, slack: { allowModeChange: 'false' } },
       } as unknown as ApprovalConfig
-      agent.setApprovalConfig(policy('allow_all'), malformed)
+      agent.setApprovalConfig(policy('allow_all'), malformed, true)
       expect(invalidFields(warn)).toEqual([
         'modeCeiling',
         'channels.telegram',
@@ -694,7 +694,7 @@ describe('approval config warnings', () => {
       ])
 
       warn.mockClear()
-      agent.setApprovalConfig(policy('allow_all'), policy('allow_all'))
+      agent.setApprovalConfig(policy('allow_all'), policy('allow_all'), true)
       expect(invalidFields(warn)).toEqual([])
     } finally {
       warn.mockRestore()
@@ -709,12 +709,12 @@ describe('approval config warnings', () => {
         ...policy('allow_all'),
         defaultPolicy: 'admins_only',
       } as unknown as ApprovalConfig
-      agent.setApprovalConfig(unknown, policy('allow_all'))
+      agent.setApprovalConfig(unknown, policy('allow_all'), true)
       expect(invalidFields(warn)).toEqual(['defaultPolicy'])
       expect(JSON.stringify(warn.mock.calls)).not.toContain('admins_only')
 
       warn.mockClear()
-      agent.setApprovalConfig(policy('allow_all'), policy('allow_all'))
+      agent.setApprovalConfig(policy('allow_all'), policy('allow_all'), true)
       expect(invalidFields(warn)).toEqual([])
     } finally {
       warn.mockRestore()

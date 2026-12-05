@@ -25,10 +25,18 @@ function policy(ceiling: 'manual' | 'allow_all', allowModeChange: boolean): Appr
 async function race(e1Approval: ApprovalConfig, e2Approval: ApprovalConfig) {
   const gate = createHostEventGate()
   let currentHost: HostCRD | null = null
-  let snapshot: ApprovalConfigSnapshot = { effective: undefined, hostSpec: undefined }
+  let snapshot: ApprovalConfigSnapshot = {
+    effective: undefined,
+    hostSpec: undefined,
+    hostLoaded: false,
+  }
   const setApprovalConfig = vi.fn(
-    (config: ApprovalConfig | undefined, hostSpec?: ApprovalConfig) => {
-      snapshot = { effective: config, hostSpec }
+    (
+      config: ApprovalConfig | undefined,
+      hostSpec: ApprovalConfig | undefined,
+      hostLoaded: boolean
+    ) => {
+      snapshot = { effective: config, hostSpec, hostLoaded }
     }
   )
   const releases: Array<() => void> = []
@@ -40,10 +48,10 @@ async function race(e1Approval: ApprovalConfig, e2Approval: ApprovalConfig) {
   )
   const commitHost = vi.fn((next: HostCRD) => {
     currentHost = next
-    setApprovalConfig(next.spec.approval, next.spec.approval)
+    setApprovalConfig(next.spec.approval, next.spec.approval, true)
   })
   const publishApproval = vi.fn((next: HostCRD) => {
-    setApprovalConfig(next.spec.approval, next.spec.approval)
+    setApprovalConfig(next.spec.approval, next.spec.approval, true)
   })
   const e1 = host('e1', e1Approval)
   const e2 = host('e2', e2Approval)

@@ -23,6 +23,7 @@ describe('approval mode readers', () => {
         defaultPolicy: 'cli_only',
         channels: channels === null ? (null as unknown as ApprovalConfig['channels']) : channels,
       },
+      hostLoaded: true,
     }
   }
 
@@ -39,12 +40,22 @@ describe('approval mode readers', () => {
     const env: ApprovalConfig = {
       defaultPolicy: 'channel_users',
       channels: {},
-      modeCeiling: 'allow_all',
+      modeCeiling: 'manual',
     }
-    expect(readModeCeiling({ effective: env, hostSpec: undefined })).toBe('manual') // env ignored
-    expect(readModeCeiling({ effective: x, hostSpec: { ...x, modeCeiling: 'allow_all' } })).toBe(
+    // env ignored: a loaded Host with no spec.approval has no ceiling.
+    expect(readModeCeiling({ effective: env, hostSpec: undefined, hostLoaded: true })).toBe(
       'allow_all'
     )
+    expect(readModeCeiling({ effective: env, hostSpec: undefined, hostLoaded: false })).toBe(
+      'manual'
+    )
+    expect(
+      readModeCeiling({
+        effective: x,
+        hostSpec: { ...x, modeCeiling: 'allow_all' },
+        hostLoaded: true,
+      })
+    ).toBe('allow_all')
     expect(
       readChannelCap(snap({ email: { enabled: true, allowModeChange: true } }), 'email', OWNER)
     ).toBe('allow_all')
@@ -71,7 +82,11 @@ describe('approval mode readers', () => {
   // The raw value a dev-mode CLERUM_APPROVAL_CONFIG, or any path that skips the
   // apiserver schema, can carry. Cast through unknown on purpose.
   function rawSnap(approval: Record<string, unknown> | undefined): ApprovalConfigSnapshot {
-    return { effective: undefined, hostSpec: approval as unknown as ApprovalConfig }
+    return {
+      effective: undefined,
+      hostSpec: approval as unknown as ApprovalConfig,
+      hostLoaded: true,
+    }
   }
 
   it.each([
@@ -161,7 +176,7 @@ function policySnap(
     modeCeiling: 'allow_all',
     channels,
   } as unknown as ApprovalConfig
-  return { effective: approval, hostSpec: approval }
+  return { effective: approval, hostSpec: approval, hostLoaded: true }
 }
 
 describe('approver policy in the channel cap', () => {
@@ -259,7 +274,11 @@ describe('approver policy in the channel cap', () => {
   it('designated_approvers caps without throwing when channels is absent or malformed', () => {
     const absent = { defaultPolicy: 'designated_approvers' } as unknown as ApprovalConfig
     expect(
-      readChannelCap({ effective: absent, hostSpec: undefined }, 'telegram', APPROVER.telegram)
+      readChannelCap(
+        { effective: absent, hostSpec: undefined, hostLoaded: false },
+        'telegram',
+        APPROVER.telegram
+      )
     ).toBe('manual')
     const stringApprovers = {
       telegram: { enabled: true, approvers: `${APPROVER.telegram}9`, allowModeChange: true },
@@ -287,11 +306,15 @@ describe('approver policy in the channel cap', () => {
     const configMap = policySnap('designated_approvers').effective
     // A ConfigMap policy with no Host spec: the switch keeps its default.
     expect(
-      readChannelCap({ effective: configMap, hostSpec: undefined }, 'telegram', APPROVER.telegram)
+      readChannelCap(
+        { effective: configMap, hostSpec: undefined, hostLoaded: false },
+        'telegram',
+        APPROVER.telegram
+      )
     ).toBe('allow_all')
     expect(
       readChannelCap(
-        { effective: configMap, hostSpec: undefined },
+        { effective: configMap, hostSpec: undefined, hostLoaded: false },
         'telegram',
         NON_APPROVER.telegram
       )
@@ -299,7 +322,11 @@ describe('approver policy in the channel cap', () => {
     // A Host spec policy that is not the one in force adds nothing.
     expect(
       readChannelCap(
-        { effective: policySnap('channel_users').effective, hostSpec: configMap },
+        {
+          effective: policySnap('channel_users').effective,
+          hostSpec: configMap,
+          hostLoaded: true,
+        },
         'telegram',
         NON_APPROVER.telegram
       )
@@ -357,5 +384,108 @@ describe('approval mode config warnings', () => {
       'channels.email.allowModeChange',
       'channels.slack.allowModeChange',
     ])
+  })
+})
+
+describe('ceiling default', () => {
+  function loaded(hostSpec: unknown): ApprovalConfigSnapshot {
+    return { effective: undefined, hostSpec: hostSpec as ApprovalConfig, hostLoaded: true }
+  }
+
+  it('reads allow_all on a loaded Host that sets no ceiling, and each mode as itself', () => {
+    expect(readModeCeiling(loaded(undefined))).toBe('allow_all')
+    expect(readModeCeiling(loaded({}))).toBe('allow_all')
+    for (const mode of ['manual', 'auto', 'allow_all'] as const) {
+      expect(readModeCeiling(loaded({ modeCeiling: mode }))).toBe(mode)
+    }
+  })
+
+  it('reads manual for a present ceiling that is not a mode', () => {
+    for (const ceiling of [null, 'ALLOW_ALL', 7]) {
+      const spec = { modeCeiling: ceiling }
+      expect(readModeCeiling(loaded(spec))).toBe('manual')
+      // Witness: the same values are the ones an operator is warned about.
+      expect(
+        approvalModeConfigWarnings(spec as unknown as ApprovalConfig).map(w => w.field)
+      ).toEqual(['modeCeiling'])
+    }
+  })
+
+  it('reads manual for a hostSpec that is not an object', () => {
+    for (const hostSpec of [[], 'manual', 7, null]) {
+      expect(readModeCeiling(loaded(hostSpec))).toBe('manual')
+    }
+  })
+
+  it('ignores the effective policy: the ceiling and the switch come from the Host spec', () => {
+    const effective: ApprovalConfig = {
+      defaultPolicy: 'cli_only',
+      modeCeiling: 'manual',
+      channels: {},
+    }
+    const noSpec: ApprovalConfigSnapshot = { effective, hostSpec: undefined, hostLoaded: true }
+    expect(readModeCeiling(noSpec)).toBe('allow_all')
+    // The approver policy still reads `effective`: cli_only caps Slack.
+    expect(readChannelCap(noSpec, 'slack', OWNER)).toBe('manual')
+    expect(
+      readModeCeiling({
+        effective: { ...effective, modeCeiling: 'allow_all' },
+        hostSpec: { ...effective, defaultPolicy: 'channel_users', modeCeiling: 'manual' },
+        hostLoaded: true,
+      })
+    ).toBe('manual')
+  })
+})
+
+describe('an unread Host keeps the manual ceiling', () => {
+  it('reads manual until the Host is loaded, whatever the spec says', () => {
+    const spec: ApprovalConfig = {
+      defaultPolicy: 'channel_users',
+      channels: {},
+      modeCeiling: 'allow_all',
+    }
+    for (const hostSpec of [undefined, {} as ApprovalConfig, spec]) {
+      const unread: ApprovalConfigSnapshot = { effective: spec, hostSpec, hostLoaded: false }
+      expect(readModeCeiling(unread)).toBe('manual')
+      // The same snapshot with the flag flipped is the default or the spec's ceiling.
+      expect(readModeCeiling({ ...unread, hostLoaded: true })).toBe('allow_all')
+    }
+  })
+})
+
+describe('sessions that stored a raise run it once the ceiling is absent', () => {
+  const absentCeiling: ApprovalConfigSnapshot = {
+    effective: { defaultPolicy: 'channel_users', channels: {} },
+    hostSpec: { defaultPolicy: 'channel_users', channels: {} },
+    hostLoaded: true,
+  }
+
+  function run(
+    snapshot: ApprovalConfigSnapshot,
+    channel: string,
+    stored: unknown
+  ): ReturnType<typeof effectiveApprovalMode> {
+    return effectiveApprovalMode(
+      normalizeApprovalMode(stored),
+      readModeCeiling(snapshot),
+      readChannelCap(snapshot, channel, OWNER)
+    )
+  }
+
+  it('runs an rpc session at the allow_all it stored', () => {
+    expect(readModeCeiling(absentCeiling)).toBe('allow_all')
+    expect(run(absentCeiling, 'rpc', 'allow_all')).toBe('allow_all')
+  })
+
+  it('keeps email at manual with no switch, and runs the stored auto when the switch is on', () => {
+    expect(run(absentCeiling, 'email', 'auto')).toBe('manual')
+    const emailOn: ApprovalConfigSnapshot = {
+      ...absentCeiling,
+      hostSpec: {
+        defaultPolicy: 'channel_users',
+        channels: { email: { enabled: true, allowModeChange: true } },
+      },
+    }
+    expect(run(emailOn, 'email', 'auto')).toBe('auto')
   })
 })

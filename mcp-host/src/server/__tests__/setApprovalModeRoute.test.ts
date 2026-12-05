@@ -96,6 +96,7 @@ function snapshot(spec: ApprovalConfig | undefined): ApprovalConfigSnapshot {
       modeCeiling: 'allow_all',
     },
     hostSpec: spec,
+    hostLoaded: spec !== undefined,
   }
 }
 
@@ -483,7 +484,11 @@ describe('session reads project the live approval config', () => {
       approvalMode: 'allow_all',
     })
     const model = () => ({ providerType: 'claude', modelName: 'claude-sonnet-4-5' })
-    const absent = handlersFor(manager, { effective: undefined, hostSpec: undefined }, model)
+    const absent = handlersFor(
+      manager,
+      { effective: undefined, hostSpec: undefined, hostLoaded: false },
+      model
+    )
     const absentPage = await absent.handleSessionMessages(USER, AGENT, CHAT, {})
     expect(absentPage).toMatchObject({
       approvalMode: 'allow_all',
@@ -526,6 +531,7 @@ describe('session reads project the live approval config', () => {
         channels: { email: { enabled: true, allowModeChange: false } },
         modeCeiling: 'allow_all',
       },
+      hostLoaded: true,
     }
     const { handleSessionsList } = handlersFor(manager, live, () => ({
       providerType: 'unknown',
