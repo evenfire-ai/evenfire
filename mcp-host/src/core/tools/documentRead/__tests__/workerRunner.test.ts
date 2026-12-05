@@ -800,25 +800,29 @@ describe('document reader child runner', () => {
   ] as const)(
     'rejects an empty success (%s) as a defect with a real-child control',
     async (_name, kind, message) => {
-      const pdf = await textPdf([witnessCode()])
-      const jobs = {
-        xlsx: job(await valuesWorkbook(witnessCode())),
-        pdf_text: job(pdf, { kind: 'pdf_text', pages: null, start: { page: 1, charOffset: 0 } }),
-        pdf_visual: job(pdf, {
-          kind: 'pdf_visual',
-          pages: null,
-          maxDimension: 128,
-          maxPixelsPerCall: 128 * 128,
-          maxImageBytes: 1_048_576,
-          maxTotalImageBytes: 1_048_576,
-        }),
+      let documentJob: DocumentJob
+      if (kind === 'xlsx') {
+        documentJob = job(await valuesWorkbook(witnessCode()))
+      } else {
+        const pdf = await textPdf([witnessCode()])
+        documentJob =
+          kind === 'pdf_text'
+            ? job(pdf, { kind: 'pdf_text', pages: null, start: { page: 1, charOffset: 0 } })
+            : job(pdf, {
+                kind: 'pdf_visual',
+                pages: null,
+                maxDimension: 128,
+                maxPixelsPerCall: 128 * 128,
+                maxImageBytes: 1_048_576,
+                maxTotalImageBytes: 1_048_576,
+              })
       }
-      const pending = runDocumentJob(jobs[kind])
+      const pending = runDocumentJob(documentJob)
       const child = await liveChild()
       child.emit('message', message)
       await expect(pending).rejects.toThrow('Document reader worker failed')
       // Control: the same job's real child delivers non-empty content.
-      expect((await runDocumentJob(jobs[kind])).ok).toBe(true)
+      expect((await runDocumentJob(documentJob)).ok).toBe(true)
     }
   )
 

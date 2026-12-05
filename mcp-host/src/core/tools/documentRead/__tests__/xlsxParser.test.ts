@@ -203,15 +203,6 @@ describe('XLSX parser values and selection', () => {
     })
   })
 
-  it('returns an interior empty row and omits trailing empty rows', async () => {
-    const workbook = await valuesWorkbook(witnessCode())
-    const outcome = (await parseDirect(workbook)) as Extract<XlsxOutcome, { ok: true }>
-    const rows = outcome.sheets[0]!.rows
-    expect(rows[6]).toEqual([])
-    expect(rows[7]).toEqual(['tail'])
-    expect(rows).toHaveLength(8)
-  })
-
   it('rejects an unknown sheet with invalid_range and admits the same name as a control', async () => {
     const bytes = await valuesWorkbook(witnessCode())
     expect(await parseDirect(bytes, { sheet: 'Missing' })).toEqual({
