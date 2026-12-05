@@ -741,13 +741,17 @@ assert_copy_before_every_ci profile-ui/Dockerfile desktop-app-links frontend-com
 assert_copy_before_every_ci host-context-controller/Dockerfile \
   image-policy llm-providers network-policy-core workflow-recipe-capability-policy
 assert_copy_before_every_ci mcp-host/Dockerfile \
-  gfs-interaction-policy grok-provider-attempt-contract llm-provider-attempt-contract llm-providers
+  desktop-app-links gfs-interaction-policy grok-provider-attempt-contract \
+  llm-provider-attempt-contract llm-providers
 assert_copy_before_every_ci mcp-host/Dockerfile.desktop \
-  gfs-interaction-policy grok-provider-attempt-contract llm-provider-attempt-contract llm-providers
+  desktop-app-links gfs-interaction-policy grok-provider-attempt-contract \
+  llm-provider-attempt-contract llm-providers
 assert_copy_before_every_ci mcp-host/Dockerfile.full \
-  gfs-interaction-policy grok-provider-attempt-contract llm-provider-attempt-contract llm-providers
+  desktop-app-links gfs-interaction-policy grok-provider-attempt-contract \
+  llm-provider-attempt-contract llm-providers
 assert_copy_before_every_ci mcp-host/Dockerfile.slim \
-  gfs-interaction-policy grok-provider-attempt-contract llm-provider-attempt-contract llm-providers
+  desktop-app-links gfs-interaction-policy grok-provider-attempt-contract \
+  llm-provider-attempt-contract llm-providers
 
 # Discover the expected local-package image artifacts independently from real
 # package manifests, Dockerfiles, and executable local build targets. The

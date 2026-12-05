@@ -266,6 +266,7 @@ jobs:
               - 'packages/llm-providers/**'
               - 'packages/grok-provider-attempt-contract/**'
               - 'packages/gfs-interaction-policy/**'
+              - 'packages/desktop-app-links/**'
             mcp-proxy:
               - 'mcp-proxy/**'
             gfs-controller:

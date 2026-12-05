@@ -4,6 +4,7 @@ import * as os from 'node:os'
 import * as path from 'node:path'
 import { config } from '../config'
 import { FinishReason } from '../core/types'
+import { gfscProducer } from '../internalTools/__tests__/gfscProducer'
 import { createGfscClient } from '../internalTools/gfsClient'
 import type { SingleTurnProvider } from '../llm'
 import { getMcpHostJwtStateFilePath } from './mcpHostJwtState'
@@ -599,6 +600,80 @@ describe('WorkflowService internal-tools capability gate (#592)', () => {
     expect(result).toMatchObject({ stepId: 'gfs-client-fails', status: 'failed' })
     expect(result.error).toContain('maxRetryWaitMs')
     expect(provider.completeSingleTurnWithTools).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    ['links', 'https://profile.example.com'],
+    ['leaves unlinked', null],
+  ])('%s workflow GFS results with the configured profile-ui base', async (_label, base) => {
+    gfsGate.enabled = true
+    process.env.MCP_HOST_GFS_SCOPES = 'gfs.read'
+    const savedBase = config.profileUiBaseUrl
+    config.profileUiBaseUrl = base
+    const producer = await gfscProducer()
+    const rid = '0123456789abcdef0123456789abcdef'
+    gfsClient.stat.mockResolvedValue(
+      producer.ok(
+        producer.toView({
+          resourceId: rid,
+          drive: 'main',
+          parentResourceId: null,
+          name: 'note.txt',
+          kind: 'file',
+          pathCache: '/note.txt',
+          version: 1,
+          bytes: 4,
+          blobKey: null,
+          contentSha256: null,
+          deletedAt: null,
+          updatedAt: '2026-11-01T10:00:00.000Z',
+        })
+      )
+    )
+    const provider = makeProvider()
+    vi.mocked(provider.completeSingleTurnWithTools)
+      .mockResolvedValueOnce({
+        content: '',
+        tool_calls: [
+          {
+            id: 'gfs-stat-1',
+            name: 'clerum__gfs_stat',
+            arguments: { drive: 'main', resourceId: rid },
+          },
+        ],
+        usage: { input_tokens: 10, output_tokens: 5, total_tokens: 15 },
+        finish_reason: FinishReason.ToolUse,
+      })
+      .mockResolvedValueOnce({
+        content: 'Stat completed.',
+        tool_calls: [],
+        usage: { input_tokens: 10, output_tokens: 5, total_tokens: 15 },
+        finish_reason: FinishReason.Stop,
+      })
+    const service = new WorkflowService('recipe-1', {
+      llmFactory: () => provider,
+      mcpClientFactory: () => {
+        throw new Error('mcp client must not be created in this GFS link test')
+      },
+    })
+    service.configure({ provider: 'openai', apiKey: 'fake-api-key', model: 'gpt-4o' })
+
+    try {
+      const result = await service.executeStep({
+        stepId: 'gfs-stat-step',
+        instruction: 'Stat the granted file.',
+        allowedTools: { include: ['clerum__gfs_stat'] },
+      })
+      expect(result.status).toBe('completed')
+      const [, followUp] = vi.mocked(provider.completeSingleTurnWithTools).mock.calls
+      const toolResult = JSON.stringify(followUp?.[0])
+      // Witness: the stat result reached the model.
+      expect(toolResult).toContain(`gfs://main/${rid}`)
+      if (base) expect(toolResult).toContain(`${base}/open/files?uri=`)
+      else expect(toolResult).not.toContain('webLink')
+    } finally {
+      config.profileUiBaseUrl = savedBase
+    }
   })
 
   it('fails closed when toolChoice is required but no allowed tool is available', async () => {

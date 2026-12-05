@@ -146,6 +146,13 @@ those flags in your overlay; set the profile-ui URL instead. Because base ships 
 rollout of a host-context-controller and workflow-recipes that forward it restarts every Host pod and
 recreates the eager Plugin Workload SDK mcp-host pods once.
 
+In the pod they arrive as `MCP_HOST_PROFILE_UI_BASE_URL` and `MCP_HOST_ALLOW_LOOPBACK_PROFILE_UI`.
+host-context-controller and workflow-recipes govern both: do not put either in `mcp-host-config`, which
+reaches every Host pod, including those the controllers send no origin to, and so bypasses the
+controllers. With a usable origin, mcp-host adds a `webLink` next to each `gfsUri` in EvenDrive tool
+results (listings excepted) and tells the model to cite those links. An invalid value, or a local-only one
+without the flag, is ignored with a warning at startup, and the Host behaves as if none was set.
+
 Both controllers read `CONTROL_API_DESKTOP_PROFILE_UI_BASE_URL` when their container starts, and nothing
 restarts them when `control-api-config` changes. After changing that key later (for example, a new
 domain), restart host-context-controller and workflow-recipes, or the mcp-host pods keep receiving the old

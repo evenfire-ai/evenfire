@@ -83,7 +83,8 @@
         "packages/codex-catalog-projection/**",
         "packages/llm-providers/**",
         "packages/grok-provider-attempt-contract/**",
-        "packages/gfs-interaction-policy/**"
+        "packages/gfs-interaction-policy/**",
+        "packages/desktop-app-links/**"
       ],
       "published": true,
       "deployed_to_minikube": true
@@ -100,7 +101,8 @@
         "packages/codex-catalog-projection/**",
         "packages/llm-providers/**",
         "packages/grok-provider-attempt-contract/**",
-        "packages/gfs-interaction-policy/**"
+        "packages/gfs-interaction-policy/**",
+        "packages/desktop-app-links/**"
       ],
       "published": true,
       "deployed_to_minikube": true
@@ -117,7 +119,8 @@
         "packages/codex-catalog-projection/**",
         "packages/llm-providers/**",
         "packages/grok-provider-attempt-contract/**",
-        "packages/gfs-interaction-policy/**"
+        "packages/gfs-interaction-policy/**",
+        "packages/desktop-app-links/**"
       ],
       "published": true,
       "deployed_to_minikube": true
@@ -134,7 +137,8 @@
         "packages/codex-catalog-projection/**",
         "packages/llm-providers/**",
         "packages/grok-provider-attempt-contract/**",
-        "packages/gfs-interaction-policy/**"
+        "packages/gfs-interaction-policy/**",
+        "packages/desktop-app-links/**"
       ],
       "published": true,
       "deployed_to_minikube": false

@@ -7,10 +7,12 @@
  * come from the Host token the registry reads.
  */
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { parseGfsResourceLink } from '@clerum/desktop-app-links'
 import { buildGfsLocationReference } from '@clerum/gfs-interaction-policy'
 import { config as appConfig } from '../../config'
 import { ConversationManager } from '../../core/conversation/conversation'
 import { SimpleEventEmitter } from '../../core/orchestration/eventEmitter'
+import { gfsLinkInstruction } from '../../core/orchestration/turnContext'
 import { type ChatMessage, FinishReason, type ToolDefinition } from '../../core/types'
 import { TaskLifecycle } from '../../lifecycle/taskLifecycle'
 import type { SingleTurnProvider } from '../../llm/types'
@@ -218,5 +220,73 @@ describe('referenced_folder lines through a complete task', () => {
     expect(deps.onFail).not.toHaveBeenCalled()
     expect(executor.executorState).toBe('completed')
     expect(lastUserText(providerCalls[0]!)).toBe('Create a summary file here')
+  })
+})
+
+describe('EvenDrive links through a complete task', () => {
+  const BASE = 'https://profile.example.com'
+  const saved = {
+    enableApproval: appConfig.enableApproval,
+    dynamicToolsEnabled: appConfig.dynamicToolsEnabled,
+    promptCacheEnabled: appConfig.promptCacheEnabled,
+    profileUiBaseUrl: appConfig.profileUiBaseUrl,
+  }
+
+  afterEach(() => {
+    Object.assign(appConfig, saved)
+    if (previousAccess === undefined) delete process.env[ACCESS_ENV]
+    else process.env[ACCESS_ENV] = previousAccess
+  })
+
+  function configure(profileUiBaseUrl: string | null, scopes: string[] | null = null) {
+    Object.assign(appConfig, {
+      enableApproval: false,
+      dynamicToolsEnabled: false,
+      promptCacheEnabled: false,
+      profileUiBaseUrl,
+    })
+    if (scopes) process.env[ACCESS_ENV] = encodedClaims(scopes)
+    else delete process.env[ACCESS_ENV]
+  }
+
+  it('links an available folder and tells the model to cite the links it is given, without GFS tools', async () => {
+    configure(BASE)
+    const { providerCalls } = await runTask(await resolvedFolder())
+    const text = lastUserText(providerCalls[0]!)
+    const folderLine = text.split('\n').find(line => line.startsWith('referenced_folder:'))
+    const match = / webLink=("[^"]*")/.exec(folderLine ?? '')
+    expect(parseGfsResourceLink(JSON.parse(match?.[1] ?? '""') as string)?.uri).toBe(
+      `gfs://main/${RID}`
+    )
+    expect(text.split('\n')).toContain(gfsLinkInstruction(BASE))
+  })
+
+  it('with a base and GFS tools gives the instruction, even with the prompt cache off and nothing referenced', async () => {
+    configure(BASE, ['gfs.read'])
+    const { providerCalls, providerTools } = await runTask(undefined)
+    expect(providerTools[0]!.map(tool => tool.name)).toContain('clerum__gfs_stat')
+    const text = lastUserText(providerCalls[0]!)
+    expect(text.startsWith('<turn-context>')).toBe(true)
+    expect(text.split('\n')).toContain(gfsLinkInstruction(BASE))
+    expect(text.endsWith('Create a summary file here')).toBe(true)
+  })
+
+  it('with a base but no GFS tools and nothing referenced leaves the turn as it was', async () => {
+    configure(BASE)
+    const { deps, providerCalls, providerTools } = await runTask(undefined)
+    // Witness: the task ran without any GFS tool.
+    expect(deps.onFail).not.toHaveBeenCalled()
+    expect(providerTools[0]!.some(tool => tool.name.startsWith('clerum__gfs_'))).toBe(false)
+    expect(lastUserText(providerCalls[0]!)).toBe('Create a summary file here')
+  })
+
+  it('has neither the instruction nor a webLink without a base', async () => {
+    configure(null)
+    const { providerCalls } = await runTask(await resolvedFolder())
+    const text = lastUserText(providerCalls[0]!)
+    // Witness: the folder line reached the model.
+    expect(text).toContain('referenced_folder:')
+    expect(text).not.toContain('EvenDrive links always start')
+    expect(text).not.toContain('webLink')
   })
 })

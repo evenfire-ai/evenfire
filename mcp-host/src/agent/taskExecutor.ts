@@ -131,7 +131,7 @@ import type {
 import { ApprovalExpiredError } from '../core/types'
 import { prependTextToParts, textContentFromParts } from '../core/types'
 import type { UsageContext } from '../core/types'
-import { GFS_SAVE_ATTACHMENT_TOOL } from '../internalTools/gfs'
+import { GFS_SAVE_ATTACHMENT_TOOL, GFS_TOOL_NAMES } from '../internalTools/gfs'
 import type { GfsDownloadStore } from '../internalTools/gfsDownloadStore'
 import type { TaskLifecycle } from '../lifecycle/taskLifecycle'
 import type { SingleTurnProvider } from '../llm'
@@ -1410,14 +1410,19 @@ export class TaskExecutor {
       write: FOLDER_WRITE_TOOLS.some(name => loopConfig.toolRegistry.get(name) !== null),
       list: loopConfig.toolRegistry.get(GFS_LIST_TOOL) !== null,
     }
+    const gfsTools = GFS_TOOL_NAMES.some(name => loopConfig.toolRegistry.get(name) !== null)
+    // With a profile-ui base and GFS tools, the block carries the EvenDrive
+    // link instruction even when the turn holds nothing else. Reference lines
+    // that carry a link already bring the block through the reference checks.
     if (
       appConfig.promptCacheEnabled ||
       hasFileAttachments ||
       hasFileReferences ||
       hasLocationReferences ||
-      saveAvailable
+      saveAvailable ||
+      (appConfig.profileUiBaseUrl && gfsTools)
     ) {
-      this.prependTurnContextBlock(messages, saveAvailable, folderTools)
+      this.prependTurnContextBlock(messages, saveAvailable, folderTools, gfsTools)
     }
     if (this.turnTiming) {
       // buildLoopConfig assembles the tool registry (MCP schemas) and the
@@ -1442,7 +1447,8 @@ export class TaskExecutor {
   private prependTurnContextBlock(
     messages: ChatMessage[],
     saveAvailable: boolean,
-    folderTools: TurnContextFolderTools
+    folderTools: TurnContextFolderTools,
+    gfsTools: boolean
   ): void {
     for (let i = messages.length - 1; i >= 0; i--) {
       const m = messages[i]
@@ -1471,6 +1477,8 @@ export class TaskExecutor {
         ),
         folderTools,
         preparedGfsFiles: this.preparedGfsFiles,
+        profileUiBaseUrl: appConfig.profileUiBaseUrl,
+        gfsTools,
       })
       const isCron = this.task.cronJobId !== undefined
       if (m.contentParts && m.contentParts.length > 0) {

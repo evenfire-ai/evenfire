@@ -171,8 +171,8 @@ desktop_links_targets="$(
   printf '%s\n' ${INCREMENTAL_TARGETS[@]+"${INCREMENTAL_TARGETS[@]}"}
   printf 'full-build=%s\n' "${INCREMENTAL_FULL_IMAGE_BUILD}"
 )"
-if [[ "$desktop_links_targets" == $'external-rest-api|profiles|external-rest-api\nprofile-ui|profiles|profile-ui\nfull-build=false' ]]; then
-  pass "a desktop-app-links change reshadows external-rest-api and profile-ui"
+if [[ "$desktop_links_targets" == $'external-rest-api|profiles|external-rest-api\nmcp-host|mcp-host|chatllm\nprofile-ui|profiles|profile-ui\nfull-build=false' ]]; then
+  pass "a desktop-app-links change reshadows external-rest-api, mcp-host and profile-ui"
 else
   fail "desktop-app-links maps to the wrong consumers: ${desktop_links_targets:-<none>}"
 fi
