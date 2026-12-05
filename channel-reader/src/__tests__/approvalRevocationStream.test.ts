@@ -583,7 +583,7 @@ describe('Approval revocation stream handling (BR-01)', () => {
         '111222',
         'status-msg-1',
         expect.stringContaining('Still processing'),
-        expect.anything()
+        { runId: 'task-err-500' }
       )
     }
   })
