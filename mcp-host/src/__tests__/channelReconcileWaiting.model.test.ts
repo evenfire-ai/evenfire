@@ -1039,6 +1039,7 @@ describe('X2: channel reconcile over waiting and processing targets (model)', ()
         expect(approveW).toEqual({
           success: false,
           error: `No pending approval for request ${w.requestId}`,
+          code: 'approval_not_pending',
         })
         // A1 and B1 hold requests; pick 1 is B1.
         const approveZ = new DecideCmd(1, 'approve')

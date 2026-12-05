@@ -662,6 +662,7 @@ describe('Channel attachment approval resume, revocation, races & scoping (S38, 
       expect(rev4).toEqual({
         success: false,
         error: `No pending approval for request ${r4.approval!.requestId}`,
+        code: 'approval_not_pending',
       })
       const f4 = await sendTeams('Followup 4 User B', 't-revoke')
       expect(f4.success).toBe(true)

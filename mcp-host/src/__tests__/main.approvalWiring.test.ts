@@ -615,6 +615,7 @@ describe('main approval-mode writers and approvals over HTTP', () => {
     expect(await approveRes.json()).toEqual({
       success: false,
       error: 'No pending approval for request req-ts02-missing',
+      code: 'approval_not_pending',
     })
     expect(handleApproval).toHaveBeenCalledTimes(1)
     expect(handleApproval).toHaveBeenCalledWith(
@@ -636,6 +637,7 @@ describe('main approval-mode writers and approvals over HTTP', () => {
     expect(await denyRes.json()).toEqual({
       success: false,
       error: 'No pending approval for request req-ts02-missing',
+      code: 'approval_not_pending',
     })
     expect(handleDenial).toHaveBeenCalledTimes(1)
     expect(handleDenial).toHaveBeenCalledWith(USER, 'req-ts02-missing', 'rpc', HOST)

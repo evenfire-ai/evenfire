@@ -549,6 +549,7 @@ describe('S110-W: a reconcile ends waiting approvals in step 4', () => {
         expect(await pod.agent.handleApproval(W_A, requestId, false, 'telegram', W_A1)).toEqual({
           success: false,
           error: `No pending approval for request ${requestId}`,
+          code: 'approval_not_pending',
         })
         // The key is released: the queued turn runs.
         if (queued) expect(await queued).toMatchObject({ success: true })
@@ -618,6 +619,7 @@ describe('S110-W: a reconcile ends waiting approvals in step 4', () => {
       expect(decisionW).toEqual({
         success: false,
         error: `No pending approval for request ${w.approval!.requestId}`,
+        code: 'approval_not_pending',
       })
       // Liveness witness: Z, outside the filter, is approved and resumed in the same window.
       expect(decisionZ).toEqual({ success: true })
