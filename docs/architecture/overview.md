@@ -1641,7 +1641,7 @@ spec:
 
 ### Approval Flow Sequence (Channel-Based)
 
-The approval flow happens entirely within the user's communication channel (Telegram, Email, or Slack). No manual API calls required.
+The approval flow happens entirely within the user's communication channel. No manual API calls required. It applies to email, and to Telegram, Slack and Teams sessions that run below `allow_all`. Telegram, Slack and Teams sessions run at `allow_all` unless the Host ceiling or that sender's channel cap is lower. At `allow_all` they have no approval step: a guardrail `ask` and a `cron_manage` `create` or `enable` on a stateless Host are refused, and every other tool call runs with no approval message. The Telegram sequence below is the one for a session the ceiling or the Telegram cap keeps below `allow_all`.
 
 ```
 User (Telegram)          channel-reader              mcp-host
