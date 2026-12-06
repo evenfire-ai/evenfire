@@ -604,7 +604,17 @@ describeRealPostgres('External channel identity resolve (real PostgreSQL)', () =
       ok: false,
       error: 'medium_identity_already_bound',
     })
+    // Through a channel where the key has no account row, only the identity
+    // refuses Bob (X02 across conversations).
+    await expect(codeLink(bob, 'slack-c')).resolves.toEqual({
+      ok: false,
+      error: 'medium_identity_already_bound',
+    })
     expect(await identities()).toHaveLength(1)
+    expect((await accounts()).map(row => [row.user_id, row.communication_channel_ref])).toEqual([
+      [ana, 'channels/slack-a'],
+      [ana, 'channels/slack-b'],
+    ])
   })
 
   it('T16: unlinks disable the key; an admin removal or user unlink blocks the email match', async () => {
