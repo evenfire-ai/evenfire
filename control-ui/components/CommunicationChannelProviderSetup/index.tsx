@@ -356,6 +356,11 @@ export function CommunicationChannelProviderSetup({
               <span className="cu-field__hint">
                 The Request URLs point at <code>{normalizedChannelName}</code>.
               </span>
+              <span className="cu-field__hint">
+                Apps installed before file attachments lack <code>files:read</code>. After adding
+                it, reinstall the app to the workspace (Settings → Install App) so the bot token
+                gets the new scope.
+              </span>
             </div>
           ) : draft.slackBotHandle.trim() &&
             normalizedChannelName &&

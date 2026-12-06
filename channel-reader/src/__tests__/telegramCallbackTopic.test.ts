@@ -176,8 +176,10 @@ async function typeThroughAdapter(thread: { message_thread_id?: number; is_topic
   const adapter = new TelegramAdapter()
   await adapter.connect({ telegramBotToken: '123456:AAFtest' })
   const bot = grammy.instances[0]
-  const call = bot.on.mock.calls.find((c: unknown[]) => c[0] === 'message:text')
-  if (!call) throw new Error('message:text handler not registered on bot')
+  // The adapter takes every message update (text, photos and documents) in one
+  // 'message' handler.
+  const call = bot.on.mock.calls.find((c: unknown[]) => c[0] === 'message')
+  if (!call) throw new Error('message handler not registered on bot')
   const handler = call[1] as (ctx: unknown) => void
   // The first fetch registers the chat's sender list, type and provider target.
   await adapter.fetchMessages(FORUM_CHAT_ID, new Set([SENDER_ID]), CHANNEL_OPTIONS)

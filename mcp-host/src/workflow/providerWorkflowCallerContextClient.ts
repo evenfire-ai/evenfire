@@ -89,6 +89,11 @@ export async function resolveProviderWorkflowCallerContext(
   const userId = typeof record.userId === 'string' ? record.userId.trim() : ''
   if (!userId) return null
 
+  // #1640 R1-M3: the reply thread is `replyThreadId` when channel-reader sends
+  // the key (`null` = top-level); an older channel-reader sends only `threadId`.
+  const replyThread = message.replyThreadId !== undefined ? message.replyThreadId : message.threadId
+  const sourceThreadId = replyThread?.trim()
+
   return {
     targetUserId: userId,
     conversationId: conversationIdForMessage(message),
@@ -97,7 +102,7 @@ export async function resolveProviderWorkflowCallerContext(
     providerWorkspaceId: message.providerIdentity?.providerWorkspaceId ?? null,
     providerChannelId: message.providerIdentity?.providerChannelId,
     providerEventId: message.providerIdentity?.providerEventId,
-    ...(message.threadId?.trim() ? { sourceThreadId: message.threadId.trim() } : {}),
+    ...(sourceThreadId ? { sourceThreadId } : {}),
     sourceMessageId: message.messageId,
     sourceMessageContent: message.content,
   }

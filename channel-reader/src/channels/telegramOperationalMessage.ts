@@ -1,5 +1,10 @@
 import { parseApprovalTextCommand } from '../approvalTextCommand'
-import type { Message, ProviderTargetIdentity, TelegramProviderChatType } from '../types'
+import type {
+  Message,
+  ProviderAttachmentDescriptorV1,
+  ProviderTargetIdentity,
+  TelegramProviderChatType,
+} from '../types'
 import { isAllowedSender } from './base'
 import { withTelegramBotIdentity } from './telegramProviderTarget'
 import { type TelegramEntity, messageAddressesBotInGroup } from './telegramVerification'
@@ -15,6 +20,7 @@ export function buildTelegramOperationalMessage(params: {
   messageId: number | string
   date: number
   threadId?: number | string
+  attachments?: ProviderAttachmentDescriptorV1[]
   /**
    * The Bot API `is_topic_message` of the message: true when it was sent to a
    * forum topic. Required at every call site because the callback path builds
@@ -116,11 +122,17 @@ export function buildTelegramOperationalMessage(params: {
     }
     const replyToFromId = (params.rawMessage as { reply_to_message?: { from?: { id: number } } })
       .reply_to_message?.from?.id
+    const rawEntities = params.rawMessage.entities as TelegramEntity[] | undefined
+    const rawCaptionEntities = params.rawMessage.caption_entities as TelegramEntity[] | undefined
+    const entities =
+      rawEntities && rawCaptionEntities
+        ? [...rawEntities, ...rawCaptionEntities]
+        : (rawEntities ?? rawCaptionEntities)
     if (
       !messageAddressesBotInGroup(
         params.text,
         params.chatType,
-        params.rawMessage.entities as TelegramEntity[] | undefined,
+        entities,
         replyToFromId,
         params.botId,
         params.botUsernameLower
@@ -173,6 +185,9 @@ export function buildTelegramOperationalMessage(params: {
     ...(telegramForumTopicId === undefined ? {} : { telegramForumTopicId }),
     ...(telegramReplyToMessageId === undefined ? {} : { telegramReplyToMessageId }),
     ...(telegramReplyToOwnBot ? { telegramReplyToOwnBot: true as const } : {}),
+    ...(params.attachments && params.attachments.length > 0
+      ? { attachments: params.attachments }
+      : {}),
     providerIdentity: {
       medium: 'telegram',
       providerUserId: params.senderId,

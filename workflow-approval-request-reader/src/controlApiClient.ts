@@ -98,7 +98,8 @@ export async function canApprove(
   )
   url.searchParams.set('medium', params.medium)
   url.searchParams.set('providerUserId', params.providerUserId)
-  if (params.providerWorkspaceId) url.searchParams.set('providerWorkspaceId', params.providerWorkspaceId)
+  if (params.providerWorkspaceId)
+    url.searchParams.set('providerWorkspaceId', params.providerWorkspaceId)
   if (params.providerChannelId) url.searchParams.set('providerChannelId', params.providerChannelId)
   url.searchParams.set('channelAlias', params.channelAlias)
 
@@ -150,7 +151,8 @@ export async function resolveCommunicationChannelRef(
   const base = cfg.controlApiBaseUrl.replace(/\/+$/, '')
   const url = new URL('/api/v1/internal/workflow-approval-reader/channel-ref', base)
   url.searchParams.set('medium', params.medium)
-  if (params.providerWorkspaceId) url.searchParams.set('providerWorkspaceId', params.providerWorkspaceId)
+  if (params.providerWorkspaceId)
+    url.searchParams.set('providerWorkspaceId', params.providerWorkspaceId)
   if (params.providerChannelId) url.searchParams.set('providerChannelId', params.providerChannelId)
 
   let response: Response
@@ -188,7 +190,9 @@ export async function resolveCommunicationChannelRef(
     return { ok: false, error: body.error ?? 'channel_ref_resolve_failed' }
   }
   const ref = body.communicationChannelRef?.trim()
-  return ref ? { ok: true, communicationChannelRef: ref } : { ok: false, error: 'channel_ref_missing' }
+  return ref
+    ? { ok: true, communicationChannelRef: ref }
+    : { ok: false, error: 'channel_ref_missing' }
 }
 
 type SlackTargetVerificationParams = {
@@ -545,9 +549,7 @@ export function sendTeamsTargetMessage(
     )}/send-message`,
     {
       conversationId: params.conversationId,
-      ...(params.threadConversationId
-        ? { threadConversationId: params.threadConversationId }
-        : {}),
+      ...(params.threadConversationId ? { threadConversationId: params.threadConversationId } : {}),
       ...(params.replyToId ? { replyToId: params.replyToId } : {}),
       serviceUrl: params.serviceUrl,
       text: params.text,
