@@ -1,11 +1,13 @@
 import { createHash } from 'node:crypto'
 import { type DbClient, pool } from '../db.js'
+import type { K8sGateway } from '../k8s.js'
 import {
   type MediumIdentityInput,
   type VerifiedMediumAccount,
   findVerifiedMediumAccount,
   normalizeMediumIdentity,
 } from './workflowApprovalMediumIdentityService.js'
+import { userCanAccessSlackCommunicationChannel } from './workflowApprovalMediumSlackVerificationService.js'
 
 export type TelegramProviderChatType = 'private' | 'group' | 'supergroup' | 'channel'
 
@@ -205,4 +207,97 @@ export async function findVerifiedOperationalMediumAccount(
     ]
   )
   return (result.rows[0] as VerifiedMediumAccount | undefined) ?? null
+}
+
+export type SlackButtonDecisionMatch =
+  | { status: 'not_applicable' }
+  | { status: 'accepted'; userId: string }
+  | { status: 'refused'; reason: 'cross_bot_mismatch' | 'account_not_verified' }
+
+function channelAliasForRef(ref: string): string {
+  return createHash('sha256').update(ref).digest('hex').slice(0, CHANNEL_ALIAS_LEN)
+}
+
+// X23 (E280, E286): a Slack button decision whose request binding carries its
+// CommunicationChannel ref matches the clicker through an active external
+// channel identity in the click's workspace, not through a per-conversation
+// account row. One predicate for the advisory can-approve check (reader) and
+// the strict decision path. The strict path locks the identity FOR SHARE
+// before the awaited CommunicationChannel and access reads, and checks that
+// the CommunicationChannel's host is one of the caller's hostRefs; can-approve
+// (reader token) checks no host (`allowedHostRefs: null`). A request whose
+// binding has no ref is `not_applicable`: the caller keeps the base row check.
+export async function matchSlackButtonDecisionIdentity(params: {
+  db: DbClient
+  approvalRequestId: string
+  providerUserId: string
+  providerWorkspaceId: string | null
+  channelAlias: string
+  gateway: K8sGateway | undefined
+  lockIdentity: boolean
+  allowedHostRefs: readonly string[] | null
+}): Promise<SlackButtonDecisionMatch> {
+  const binding = await params.db.query(
+    `SELECT payload #>> '{metadata,workflowTrigger,providerBinding,communicationChannelRef}' AS "ref"
+       FROM workflow_approval_requests
+      WHERE id::text = $1
+        AND payload #>> '{metadata,workflowTrigger,providerBinding,medium}' = 'slack'`,
+    [params.approvalRequestId]
+  )
+  const bindingRef = (binding.rows[0] as { ref?: string | null } | undefined)?.ref?.trim() || null
+  if (!bindingRef) return { status: 'not_applicable' }
+
+  if (params.channelAlias.trim().toLowerCase() !== channelAliasForRef(bindingRef)) {
+    return { status: 'refused', reason: 'cross_bot_mismatch' }
+  }
+  if (!params.providerWorkspaceId) {
+    return { status: 'refused', reason: 'account_not_verified' }
+  }
+  const identity = await params.db.query(
+    `SELECT user_id AS "userId"
+       FROM external_channel_identities
+      WHERE medium = 'slack'
+        AND provider_scope_id = $1
+        AND provider_account_id = $2
+        AND disabled_at IS NULL
+      ${params.lockIdentity ? 'FOR SHARE' : ''}`,
+    [params.providerWorkspaceId, params.providerUserId]
+  )
+  const userId = (identity.rows[0] as { userId?: string } | undefined)?.userId
+  if (!userId) return { status: 'refused', reason: 'account_not_verified' }
+
+  // No gateway means the CommunicationChannel cannot be checked: refuse.
+  if (!params.gateway) return { status: 'refused', reason: 'account_not_verified' }
+  const slash = bindingRef.indexOf('/')
+  const channelNamespace = slash > 0 ? bindingRef.slice(0, slash) : ''
+  const channelName = slash > 0 ? bindingRef.slice(slash + 1) : ''
+  if (!channelNamespace || !channelName)
+    return { status: 'refused', reason: 'account_not_verified' }
+  let hostRef: string
+  try {
+    const channel = (await params.gateway.getResource(
+      'communicationchannels',
+      channelName,
+      channelNamespace
+    )) as { spec?: { hostRef?: unknown } }
+    hostRef = typeof channel.spec?.hostRef === 'string' ? channel.spec.hostRef.trim() : ''
+  } catch {
+    // A CommunicationChannel that cannot be read cannot vouch for the clicker:
+    // the decision is refused, as userCanAccessSlackCommunicationChannel does
+    // for the same read.
+    return { status: 'refused', reason: 'account_not_verified' }
+  }
+  if (!hostRef) return { status: 'refused', reason: 'account_not_verified' }
+  if (params.allowedHostRefs && !params.allowedHostRefs.includes(hostRef)) {
+    return { status: 'refused', reason: 'account_not_verified' }
+  }
+  const canAccess = await userCanAccessSlackCommunicationChannel({
+    gateway: params.gateway,
+    userId,
+    hostRef,
+    channelName,
+    channelNamespace,
+  })
+  if (!canAccess) return { status: 'refused', reason: 'account_not_verified' }
+  return { status: 'accepted', userId }
 }

@@ -263,11 +263,15 @@ describe('GET /api/v1/internal/workflow-approval-reader/approvals/:id/can-approv
 
   it('returns canApprove=true for Slack only when workspace, channel, and alias match', async () => {
     mockPoolQuery.mockResolvedValueOnce({ rows: [{ status: 'pending', isExpired: false }] })
+    // X23 binding read: a request whose binding has no ref keeps the row check.
+    mockPoolQuery.mockResolvedValueOnce({ rows: [] })
     mockPoolQuery.mockResolvedValueOnce({ rows: [{ communicationChannelRef: REF_A }] })
     const res = await authedGet(app, slackCanApproveUrl(ALIAS_A))
     expect(res.status).toBe(200)
     expect(res.body).toEqual({ canApprove: true })
-    const [, params] = mockPoolQuery.mock.calls[1]!
+    const [, bindingParams] = mockPoolQuery.mock.calls[1]!
+    expect(bindingParams).toEqual([UUID])
+    const [, params] = mockPoolQuery.mock.calls[2]!
     expect(params).toEqual(['slack', 'U123', 'T123', 'D123'])
   })
 })

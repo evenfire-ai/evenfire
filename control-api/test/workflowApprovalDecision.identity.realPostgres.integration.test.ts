@@ -1,12 +1,17 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
 import express from 'express'
+import jwt from 'jsonwebtoken'
 import { randomBytes } from 'node:crypto'
+import { createHash } from 'node:crypto'
 import { Pool } from 'pg'
 import request from 'supertest'
 import { type DbClient, initDb } from '../src/db.js'
 import { createUserApprovalRequestsRoutes } from '../src/routes/mcp-host/user-approval-requests.routes.js'
 import { DirectRunAttributionBindingService } from '../src/services/tracing/directRunAttributionBindingService.js'
+import { recordProviderApprovalDecision } from '../src/services/workflowApprovalProviderDecisionService.js'
 import { issueMcpHostControlJwt } from '../src/utils/auth/mcpHostJwtToken.js'
+import type { McpHostControlClaims } from '../src/utils/auth/mcpHostJwtToken.js'
+import { fakeSlackChannelCluster, slackSpec } from './helpers/fakeSlackChannelCluster.js'
 import { endPoolAndWaitForClients } from './helpers/realPostgresTeardown.js'
 import { MockGateway } from './mockGateway.js'
 import './realPostgres.requirement.ts'
@@ -431,5 +436,182 @@ describeRealPostgres('Slack approval decisions and text-reply resolve (X23, X02)
 
     expect(resolved.status).toBe(200)
     expect(resolved.body).toEqual({ approvalRequestId })
+  })
+
+  function aliasFor(ref: string): string {
+    return createHash('sha256').update(ref).digest('hex').slice(0, 16)
+  }
+
+  async function slackDecisionSetup() {
+    const s = scenario()
+    const userId = await createUser()
+    await pool.query(`INSERT INTO user_agents (user_id, agent_name) VALUES ($1, 'agent-a')`, [
+      userId,
+    ])
+    await pool.query(
+      `INSERT INTO user_workflow_triggers (user_id, recipe_namespace, recipe_name) VALUES ($1, $2, 'recipe')`,
+      [userId, SANDBOX_NS]
+    )
+    const identityId = await createIdentity({
+      userId,
+      workspaceId: s.workspaceId,
+      accountId: 'U-CLICK',
+    })
+    const cluster = fakeSlackChannelCluster()
+    const [namespace, name] = s.ref.split('/')
+    cluster.addChannel(
+      name,
+      { ...slackSpec({ flag: false, secret: `secret-${suffix()}` }), access: { users: [userId] } },
+      namespace
+    )
+    const binding: Binding = {
+      medium: 'slack',
+      providerChannelId: s.channelId,
+      providerWorkspaceId: s.workspaceId,
+      communicationChannelRef: s.ref,
+    }
+    const approvalRequestId = await createApproval({
+      hostRef: s.hostRef,
+      audience: { userId },
+      binding,
+    })
+    const claims = jwt.decode(controlToken(s.hostRef)) as McpHostControlClaims
+    return {
+      s,
+      userId,
+      identityId,
+      cluster,
+      approvalRequestId,
+      claims: { ...claims, hostRefs: [s.hostRef, 'agent-a'] },
+    }
+  }
+
+  async function decide(input: {
+    s: ReturnType<typeof scenario>
+    approvalRequestId: string
+    alias: string
+    claims: McpHostControlClaims
+    gateway: unknown
+  }) {
+    const providerEventId = `slack:${input.s.workspaceId}:${input.s.channelId}:evt-${suffix()}`
+    const result = await recordProviderApprovalDecision({
+      approvalRequestId: input.approvalRequestId,
+      mediumIdentity: {
+        medium: 'slack',
+        providerUserId: 'U-CLICK',
+        providerWorkspaceId: input.s.workspaceId,
+        providerChannelId: input.s.channelId,
+        providerTarget: { communicationChannelAlias: input.alias },
+      },
+      providerEventId,
+      decision: 'approve',
+      caller: input.claims,
+      gateway: input.gateway as never,
+      note: null,
+    })
+    const event = await pool.query<{ result: string | null }>(
+      `SELECT result FROM workflow_approval_provider_events WHERE provider_event_id = $1`,
+      [providerEventId]
+    )
+    return { result, eventResult: event.rows[0]?.result ?? null }
+  }
+
+  it('T35 (a): a Slack button whose binding has a ref is accepted through the identity, with no account row', async () => {
+    const setup = await slackDecisionSetup()
+    const { result, eventResult } = await decide({
+      ...setup,
+      alias: aliasFor(setup.s.ref),
+      gateway: setup.cluster.gateway,
+    })
+
+    expect(result).toMatchObject({ ok: true })
+    expect(eventResult).not.toBe('unverified_medium')
+    const status = await pool.query(`SELECT status FROM workflow_approval_requests WHERE id = $1`, [
+      setup.approvalRequestId,
+    ])
+    expect(status.rows[0].status).toBe('approved')
+    const rows = await pool.query(
+      `SELECT 1 FROM workflow_approval_medium_accounts WHERE user_id = $1`,
+      [setup.userId]
+    )
+    expect(rows.rowCount).toBe(0)
+  })
+
+  it('T35 (c): another ref alias, a disabled identity, SVS false, or a caller without the CC host is refused', async () => {
+    const refusals: Array<{ result: unknown; eventResult: string | null }> = []
+    {
+      const setup = await slackDecisionSetup()
+      refusals.push(
+        await decide({
+          ...setup,
+          alias: aliasFor(setup.s.otherRef),
+          gateway: setup.cluster.gateway,
+        })
+      )
+    }
+    {
+      const setup = await slackDecisionSetup()
+      await pool.query(
+        `UPDATE external_channel_identities SET disabled_at = now(), disabled_reason = 'user_unlink' WHERE id = $1`,
+        [setup.identityId]
+      )
+      refusals.push(
+        await decide({ ...setup, alias: aliasFor(setup.s.ref), gateway: setup.cluster.gateway })
+      )
+    }
+    {
+      const setup = await slackDecisionSetup()
+      await pool.query(`DELETE FROM user_agents WHERE user_id = $1`, [setup.userId])
+      refusals.push(
+        await decide({ ...setup, alias: aliasFor(setup.s.ref), gateway: setup.cluster.gateway })
+      )
+    }
+    {
+      const setup = await slackDecisionSetup()
+      refusals.push(
+        await decide({
+          ...setup,
+          claims: { ...setup.claims, hostRefs: [setup.s.hostRef] },
+          alias: aliasFor(setup.s.ref),
+          gateway: setup.cluster.gateway,
+        })
+      )
+    }
+
+    for (const refusal of refusals) {
+      expect(refusal.result).toEqual({
+        ok: false,
+        status: 403,
+        error: 'medium_identity_not_verified',
+      })
+      expect(refusal.eventResult).toBe('unverified_medium')
+    }
+    expect(refusals).toHaveLength(4)
+  })
+
+  it('T35 (d): a binding without a ref keeps the base row check (refused without a row)', async () => {
+    const s = scenario()
+    const userId = await createUser()
+    await createIdentity({ userId, workspaceId: s.workspaceId, accountId: 'U-CLICK' })
+    const approvalRequestId = await createApproval({
+      hostRef: s.hostRef,
+      audience: { userId },
+      binding: {
+        medium: 'slack',
+        providerChannelId: s.channelId,
+        providerWorkspaceId: s.workspaceId,
+      },
+    })
+    const claims = jwt.decode(controlToken(s.hostRef)) as McpHostControlClaims
+    const { result, eventResult } = await decide({
+      s,
+      approvalRequestId,
+      alias: aliasFor(s.ref),
+      claims: { ...claims, hostRefs: [s.hostRef, 'agent-a'] },
+      gateway: fakeSlackChannelCluster().gateway,
+    })
+
+    expect(result).toEqual({ ok: false, status: 403, error: 'medium_identity_not_verified' })
+    expect(eventResult).toBe('unverified_medium')
   })
 })
