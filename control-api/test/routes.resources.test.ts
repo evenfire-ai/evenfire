@@ -1211,6 +1211,85 @@ describe('routes/resources', () => {
       }
       expect(stored.spec.approval).toBeUndefined()
     })
+
+    it('PUT refuses an unknown spec.approval key and writes nothing', async () => {
+      const gateway = new MockGateway('mcp-server')
+      const app = makeApp(gateway)
+      await request(app)
+        .post('/admin/hosts')
+        .send({ metadata: { name: 'agent-typo' }, spec: { contextRef: 'c1' } })
+        .expect(201)
+      const update = vi.spyOn(gateway, 'updateResource')
+
+      const refused = await request(app)
+        .put('/admin/hosts/agent-typo')
+        .send({ spec: { contextRef: 'c1', approval: { modeCieling: 'manual' } } })
+        .expect(422)
+      expect(refused.body).toEqual({
+        errors: [{ field: 'spec.approval', message: expect.stringContaining('modeCieling') }],
+      })
+      expect(hostWrites(update)).toHaveLength(0)
+
+      // Witness: the correctly spelled key, with no active channel, is written.
+      await request(app)
+        .put('/admin/hosts/agent-typo')
+        .send({ spec: { contextRef: 'c1', approval: { modeCeiling: 'manual' } } })
+        .expect(200)
+      expect(hostWrites(update)).toHaveLength(1)
+      const stored = (await gateway.getResource('hosts', 'agent-typo', config.hostsNamespace)) as {
+        spec: Record<string, unknown>
+      }
+      expect(stored.spec.approval).toEqual({ modeCeiling: 'manual' })
+    })
+
+    // Contract pin: control-ui/app/hosts/[name]/page.tsx (persistApprovalTools)
+    // reads the Host, then PUTs { spec: { ...spec, approval: { ...approval, tools } } }.
+    // Every key the API returns under spec.approval must be accepted on that echo.
+    it('a Host saved the way Control UI saves it keeps every known approval key', async () => {
+      const gateway = new MockGateway('mcp-server')
+      const app = makeApp(gateway)
+      await request(app)
+        .post('/admin/hosts')
+        .send({
+          metadata: { name: 'agent-ui' },
+          spec: {
+            contextRef: 'c1',
+            approval: {
+              defaultPolicy: 'designated_approvers',
+              modeCeiling: 'auto',
+              shellClassifierModel: 'gpt-5.5',
+              channels: { telegram: { approvers: ['user-1'] } },
+              tools: { shell_exec: true },
+            },
+          },
+        })
+        .expect(201)
+      const update = vi.spyOn(gateway, 'updateResource')
+
+      const currentHost = (await request(app).get('/admin/hosts/agent-ui').expect(200)).body as {
+        spec: Record<string, unknown>
+      }
+      const currentApproval = (currentHost.spec?.approval as Record<string, unknown>) ?? {}
+      const tools = { shell_exec: false, file_read: true }
+      const nextSpec = {
+        ...currentHost.spec,
+        approval: { ...currentApproval, tools },
+      }
+      await request(app).put('/admin/hosts/agent-ui').send({ spec: nextSpec }).expect(200)
+      expect(hostWrites(update)).toHaveLength(1)
+
+      const stored = (await gateway.getResource('hosts', 'agent-ui', config.hostsNamespace)) as {
+        spec: { approval: Record<string, unknown> }
+      }
+      expect(Object.keys(stored.spec.approval).sort()).toEqual([
+        'channels',
+        'defaultPolicy',
+        'modeCeiling',
+        'shellClassifierModel',
+        'tools',
+      ])
+      expect(stored.spec.approval.tools).toEqual(tools)
+    })
   })
 
   describe('Host spec.lifecycle round-trip and validation', () => {
