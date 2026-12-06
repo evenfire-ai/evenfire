@@ -317,7 +317,8 @@ export async function listVerifiedMediumAccounts(
 }
 
 // Ownership + active guard in one query: the account must exist, belong to the
-// user, and not be disabled. Used to validate a preferred_account_id before it
+// user, and not be disabled. Rows the email link projected (X09) are not
+// selectable as a preferred account (R124). Used to validate a preferred_account_id before it
 // is persisted on user_notification_preferences.
 export async function getVerifiedMediumAccountById(
   userId: string,
@@ -334,7 +335,7 @@ export async function getVerifiedMediumAccountById(
             display_name AS "displayName",
             disabled_at AS "disabledAt"
        FROM workflow_approval_medium_accounts
-      WHERE id = $1 AND user_id = $2 AND disabled_at IS NULL
+      WHERE id = $1 AND user_id = $2 AND disabled_at IS NULL AND NOT projected
       LIMIT 1`,
     [accountId, userId]
   )
