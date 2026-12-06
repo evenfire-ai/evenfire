@@ -6,6 +6,8 @@ import * as os from 'node:os'
 import * as path from 'node:path'
 import { Readable } from 'node:stream'
 import { buildAttachmentFileReference, classifyBytes } from '@clerum/gfs-interaction-policy'
+import { type PendingCronResult, wireCronDispatch } from '../agent/cronDispatch'
+import { CronScheduler } from '../agent/cronScheduler'
 import { createIncomingAdmission } from '../agent/incomingAdmission'
 import { AgentStateMachine } from '../agent/stateMachine'
 import { TaskLimitError } from '../agent/taskExecutionBudget'
@@ -1207,6 +1209,167 @@ describe('Channel attachment approval resume, revocation, races & scoping (S38, 
       )
     } finally {
       await pod2.shutdown()
+    }
+  })
+
+  it("T49 (X25, R141), pod half: a cron job created through CC A runs in CC A's session, one created through CC B in CC B's, an origin-less job in system:cron, with no identity call on the cron turns", async () => {
+    const responder = async (messages: ChatMessage[]) => {
+      const last = messages[messages.length - 1]
+      const make = last?.role === 'user' ? last.content.match(/MAKE-CRON-(A|B)/) : null
+      if (make) {
+        return {
+          content: null,
+          tool_calls: [
+            {
+              id: `tc-${randomUUID()}`,
+              name: 'cron_manage',
+              arguments: {
+                action: 'create',
+                name: `t49-${make[1]}`,
+                schedule: '0 * * * *',
+                task: `t49-cron-turn-${make[1]}`,
+              },
+            },
+          ],
+          finish_reason: FinishReason.ToolUse,
+        }
+      }
+      return { content: 'done-49' }
+    }
+    const resolveCaller = async (msg: IncomingMessage) => ({
+      targetUserId: 'linked-user-a',
+      conversationId: msg.channelId,
+    })
+    const keyA = 'S49:slack:C49|cc=channels/slack-bot:default'
+    const keyB = 'S49:slack:C49|cc=channels/slack-bot-b:default'
+    const identityB: ProviderIdentity = {
+      ...makeIdentity('slack', 'S49', 'C49', 'W49'),
+      providerTarget: {
+        hostRef: 'ns/host-appr',
+        communicationChannelNamespace: 'channels',
+        communicationChannelName: 'slack-bot-b',
+      },
+    }
+    const pod = buildPod({ dbPath, tmpDir, resolveCaller, llmResponder: responder })
+    const scheduler = new CronScheduler(pod.queue)
+    pod.agent.setCronScheduler(scheduler)
+    const pendingCronResults = new Map<string, PendingCronResult>()
+    wireCronDispatch(scheduler, {
+      sessionProcessor: pod.sessionProcessor,
+      pendingCronResults,
+      sanitizeAttachments: attachments => attachments,
+    })
+    const db = pod.storeHandle.worker.db
+    const sessionIdOf = (key: string) =>
+      (db.prepare('SELECT id FROM sessions WHERE session_key = ?').get(key) as { id: string }).id
+    // A cron turn is stored as the user message `Scheduled task triggered: <job id>`
+    // (messageQueue.ts createTaskFromCron).
+    const sessionOfTurn = (jobId: string) =>
+      db
+        .prepare(
+          "SELECT s.session_key AS sessionKey, s.id AS sessionId FROM messages m JOIN sessions s ON s.id = m.session_id WHERE m.role = 'user' AND m.content = ?"
+        )
+        .all(`Scheduled task triggered: ${jobId}`) as Array<{
+        sessionKey: string
+        sessionId: string
+      }>
+    const waitForSessionState = (key: string, state: string) =>
+      vi.waitFor(() =>
+        expect(
+          (
+            db.prepare('SELECT state FROM sessions WHERE session_key = ?').get(key) as {
+              state: string
+            }
+          ).state
+        ).toBe(state)
+      )
+    try {
+      const viaA = await pod.send({
+        content: 'MAKE-CRON-A',
+        channelType: 'slack',
+        channelId: 'C49',
+        sender: 'S49',
+        timestamp: new Date().toISOString(),
+        messageId: 'm-49-a',
+        hostRef: 'ns/host-appr',
+        admittedLinkedUserId: 'linked-user-a',
+        providerIdentity: makeIdentity('slack', 'S49', 'C49', 'W49'),
+      })
+      // cron_manage is gated in manual mode (decideApproval.ts C1): approve the card.
+      expect(viaA.status).toBe('waiting_approval')
+      expect(
+        (await pod.agent.handleApproval('S49', viaA.approval!.requestId, false, 'slack', 'C49'))
+          .success
+      ).toBe(true)
+      await vi.waitFor(() => expect(scheduler.getAllJobs().map(job => job.name)).toEqual(['t49-A']))
+      await waitForSessionState(keyA, 'idle')
+      const viaB = await pod.send({
+        content: 'MAKE-CRON-B',
+        channelType: 'slack',
+        channelId: 'C49',
+        sender: 'S49',
+        timestamp: new Date().toISOString(),
+        messageId: 'm-49-b',
+        hostRef: 'ns/host-appr',
+        admittedLinkedUserId: 'linked-user-a',
+        providerIdentity: identityB,
+      })
+      expect(viaB.status).toBe('waiting_approval')
+      expect(
+        (await pod.agent.handleApproval('S49', viaB.approval!.requestId, false, 'slack', 'C49'))
+          .success
+      ).toBe(true)
+      await vi.waitFor(() =>
+        expect(scheduler.getAllJobs().map(job => job.name)).toEqual(['t49-A', 't49-B'])
+      )
+      await waitForSessionState(keyB, 'idle')
+
+      const jobs = scheduler.getAllJobs()
+      const jobA = jobs.find(job => job.name === 't49-A')!
+      const jobB = jobs.find(job => job.name === 't49-B')!
+      // cronManage.ts copies the creating message's CommunicationChannel target onto the origin.
+      expect(jobA.origin).toEqual({
+        channelType: 'slack',
+        channelId: 'C49',
+        sender: 'S49',
+        providerTarget: {
+          hostRef: 'ns/host-appr',
+          communicationChannelNamespace: 'channels',
+          communicationChannelName: 'slack-bot',
+        },
+      })
+      expect(jobB.origin?.providerTarget?.communicationChannelName).toBe('slack-bot-b')
+      const jobOriginLess = scheduler.createJob('t49-none', '0 * * * *', 't49-cron-turn-none')!
+      expect(jobOriginLess.origin).toBeUndefined()
+
+      const sessionA = sessionIdOf(keyA)
+      const sessionB = sessionIdOf(keyB)
+      expect(sessionA).not.toBe(sessionB)
+      const resolverCallsBeforeCron = pod.resolverSpy.mock.calls.length
+      // Witness: the two channel turns went through the identity resolver.
+      expect(resolverCallsBeforeCron).toBeGreaterThanOrEqual(2)
+
+      for (const job of [jobA, jobB, jobOriginLess]) {
+        expect(scheduler.triggerJob(job.id)).not.toBeNull()
+        await new Promise(resolve => setTimeout(resolve, 2))
+      }
+      await vi.waitFor(() => {
+        expect(sessionOfTurn(jobA.id)).toHaveLength(1)
+        expect(sessionOfTurn(jobB.id)).toHaveLength(1)
+        expect(sessionOfTurn(jobOriginLess.id)).toHaveLength(1)
+      })
+      expect(sessionOfTurn(jobA.id)).toEqual([{ sessionKey: keyA, sessionId: sessionA }])
+      expect(sessionOfTurn(jobB.id)).toEqual([{ sessionKey: keyB, sessionId: sessionB }])
+      expect(sessionOfTurn(jobOriginLess.id)[0]!.sessionKey).toBe(
+        `system:cron:${jobOriginLess.id}:default`
+      )
+      // The cron turns make no identity call.
+      expect(pod.resolverSpy).toHaveBeenCalledTimes(resolverCallsBeforeCron)
+      // Liveness: both origin-backed fires produced a result for their origin.
+      await vi.waitFor(() => expect(pendingCronResults.size).toBe(2))
+    } finally {
+      scheduler.stop()
+      await pod.shutdown()
     }
   })
 
