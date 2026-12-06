@@ -906,12 +906,12 @@ Before you upgrade:
    pending until the scope is added.
 2. Find Slack accounts linked to two Evenfire users and remove the extra links:
    [Before upgrading: Slack accounts linked to two users](../how-to/connect-slack.md#before-upgrading-slack-accounts-linked-to-two-users).
-   Migration 0161 stops on such an account, and control-api does not start
+   Migration `0161_external_channel_identities` stops on such an account, and control-api does not start
    until you roll it back, remove the links, and deploy again.
 
 Roll the images in this order:
 
-1. control-api. It applies migration 0161 before it serves. It runs one replica
+1. control-api. It applies migration `0161_external_channel_identities` before it serves. It runs one replica
    with the `Recreate` strategy, so no old control-api pod serves the migrated
    schema.
 2. channel-reader (`CONTEXT_MAPPER_CHANNEL_READER_IMAGE` on
