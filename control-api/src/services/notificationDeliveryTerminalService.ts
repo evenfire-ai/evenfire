@@ -103,38 +103,6 @@ export async function resolvePendingWorkflowApprovalDelivery(params: {
        FROM notification_deliveries nd
        JOIN workflow_approval_requests war
          ON war.id::text = nd.payload->>'approvalRequestId'
-       JOIN workflow_approval_medium_accounts wama
-         ON (
-              wama.user_id::text = nd.audience->>'userId'
-              OR EXISTS (
-                SELECT 1
-                  FROM team_members tm
-                 WHERE tm.team_id::text = nd.audience->>'teamId'
-                   AND tm.user_id = wama.user_id
-                   AND tm.status = 'active'
-              )
-            )
-        AND wama.medium = $1
-        AND ($4::text IS NULL OR wama.provider_workspace_id = $4)
-        AND wama.disabled_at IS NULL
-        AND (
-              (
-                $1 = 'telegram'
-                AND nd.payload #>> '{metadata,workflowTrigger,providerBinding,medium}' = 'telegram'
-                AND nd.payload #>> '{metadata,workflowTrigger,providerBinding,providerChannelId}' = $2
-              )
-              OR (
-                -- Case 2: telegram approval without a binding was delivered to
-                -- the user's account channel; match the response there.
-                $1 = 'telegram'
-                AND nd.payload #>> '{metadata,workflowTrigger,providerBinding,providerChannelId}' IS NULL
-                AND wama.provider_channel_id = $2
-              )
-              OR (
-                $1 <> 'telegram'
-                AND wama.provider_channel_id = $2
-              )
-            )
        JOIN workflow_approval_trigger_intents wati
          ON wati.approval_request_id = war.id
         AND wati.trigger_caller_key = $3
@@ -143,7 +111,44 @@ export async function resolvePendingWorkflowApprovalDelivery(params: {
         AND war.status = 'pending'
         AND war.expires_at > NOW()
         AND war.recipe_name = $5
-        AND wama.provider_user_id = $6
+        -- X02, R127: an approver with several active rows in the conversation
+        -- (one per bot) still matches each request once.
+        AND EXISTS (
+              SELECT 1
+                FROM workflow_approval_medium_accounts wama
+               WHERE (
+                  wama.user_id::text = nd.audience->>'userId'
+                  OR EXISTS (
+                    SELECT 1
+                      FROM team_members tm
+                     WHERE tm.team_id::text = nd.audience->>'teamId'
+                       AND tm.user_id = wama.user_id
+                       AND tm.status = 'active'
+                  )
+                )
+            AND wama.medium = $1
+            AND ($4::text IS NULL OR wama.provider_workspace_id = $4)
+            AND wama.disabled_at IS NULL
+            AND (
+                  (
+                    $1 = 'telegram'
+                    AND nd.payload #>> '{metadata,workflowTrigger,providerBinding,medium}' = 'telegram'
+                    AND nd.payload #>> '{metadata,workflowTrigger,providerBinding,providerChannelId}' = $2
+                  )
+                  OR (
+                    -- Case 2: telegram approval without a binding was delivered to
+                    -- the user's account channel; match the response there.
+                    $1 = 'telegram'
+                    AND nd.payload #>> '{metadata,workflowTrigger,providerBinding,providerChannelId}' IS NULL
+                    AND wama.provider_channel_id = $2
+                  )
+                  OR (
+                    $1 <> 'telegram'
+                    AND wama.provider_channel_id = $2
+                  )
+                )
+                 AND wama.provider_user_id = $6
+            )
       ORDER BY nd.created_at DESC
       LIMIT 2`,
     [medium, providerChannelId, hostRef, providerWorkspaceId, recipeName, providerUserId]
@@ -220,6 +225,12 @@ async function updateTerminalNotificationDelivery(
                          AND notification_deliveries.payload #>> '{metadata,workflowTrigger,providerBinding,providerChannelId}' = $3
                          AND notification_deliveries.payload #>> '{metadata,workflowTrigger,providerBinding,providerWorkspaceId}' = $5
                          AND wama.provider_channel_id = $3
+                         -- X23: a Slack binding with a ref is acknowledged
+                         -- through identities (clause below).
+                         AND (
+                               $2 <> 'slack'
+                               OR NULLIF(notification_deliveries.payload #>> '{metadata,workflowTrigger,providerBinding,communicationChannelRef}', '') IS NULL
+                             )
                        )
                      )
             )
@@ -269,6 +280,10 @@ async function updateTerminalNotificationDelivery(
                          AND war.payload #>> '{metadata,workflowTrigger,providerBinding,providerChannelId}' = $3
                          AND war.payload #>> '{metadata,workflowTrigger,providerBinding,providerWorkspaceId}' = $5
                          AND wama.provider_channel_id = $3
+                         AND (
+                               $2 <> 'slack'
+                               OR NULLIF(war.payload #>> '{metadata,workflowTrigger,providerBinding,communicationChannelRef}', '') IS NULL
+                             )
                        )
                      )
             )
@@ -314,8 +329,52 @@ async function updateTerminalNotificationDelivery(
                          $2 <> 'telegram'
                          AND notification_deliveries.payload->>'providerChannelId' = wama.provider_channel_id
                          AND wama.provider_channel_id = $3
+                         AND (
+                               $2 <> 'slack'
+                               OR NOT EXISTS (
+                                 SELECT 1
+                                   FROM workflow_approval_requests war
+                                  WHERE war.id::text = notification_deliveries.payload->>'approvalRequestId'
+                                    AND NULLIF(war.payload #>> '{metadata,workflowTrigger,providerBinding,communicationChannelRef}', '') IS NOT NULL
+                               )
+                             )
                        )
                      )
+            )
+          )
+          OR (
+            -- X23, R110: a Slack conversational delivery whose binding carries
+            -- its CommunicationChannel ref was claimed through an identity;
+            -- acknowledge and fail match the same identity, binding
+            -- conversation and workspace.
+            $2 = 'slack'
+            AND event_type IN ('approval.requested', 'approval.updated', 'workflow.run.completed')
+            AND EXISTS (
+              SELECT 1
+                FROM workflow_approval_requests war
+                JOIN workflow_approval_trigger_intents wati
+                  ON wati.approval_request_id = war.id
+                 AND wati.trigger_caller_key = $4
+                JOIN external_channel_identities i
+                  ON (
+                       i.user_id::text = notification_deliveries.audience->>'userId'
+                       OR EXISTS (
+                         SELECT 1
+                           FROM team_members tm
+                          WHERE tm.team_id::text = notification_deliveries.audience->>'teamId'
+                            AND tm.user_id = i.user_id
+                            AND tm.status = 'active'
+                       )
+                     )
+                 AND i.medium = 'slack'
+                 AND i.disabled_at IS NULL
+                 AND i.provider_account_id = $6
+                 AND i.provider_scope_id = war.payload #>> '{metadata,workflowTrigger,providerBinding,providerWorkspaceId}'
+               WHERE war.id::text = notification_deliveries.payload->>'approvalRequestId'
+                 AND war.payload #>> '{metadata,workflowTrigger,providerBinding,medium}' = 'slack'
+                 AND NULLIF(war.payload #>> '{metadata,workflowTrigger,providerBinding,communicationChannelRef}', '') IS NOT NULL
+                 AND war.payload #>> '{metadata,workflowTrigger,providerBinding,providerChannelId}' = $3
+                 AND war.payload #>> '{metadata,workflowTrigger,providerBinding,providerWorkspaceId}' = $5
             )
           )
           OR (

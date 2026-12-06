@@ -1,0 +1,875 @@
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
+import express from 'express'
+import jwt from 'jsonwebtoken'
+import { createHash, randomBytes } from 'node:crypto'
+import { Pool } from 'pg'
+import request from 'supertest'
+import { type DbClient, initDb } from '../src/db.js'
+import { createUserApprovalRequestsRoutes } from '../src/routes/mcp-host/user-approval-requests.routes.js'
+import { claimNotificationDeliveries } from '../src/services/notificationDeliveryQueueService.js'
+import { DirectRunAttributionBindingService } from '../src/services/tracing/directRunAttributionBindingService.js'
+import { recordProviderApprovalDecision } from '../src/services/workflowApprovalProviderDecisionService.js'
+import {
+  type McpHostControlClaims,
+  issueMcpHostControlJwt,
+} from '../src/utils/auth/mcpHostJwtToken.js'
+import { endPoolAndWaitForClients } from './helpers/realPostgresTeardown.js'
+import { MockGateway } from './mockGateway.js'
+import './realPostgres.requirement.ts'
+
+// External Channels PR04, X23 on real PostgreSQL: a Slack approval delivery is
+// claimed by the poller of the binding's CommunicationChannel and matched to
+// the approver through an active external channel identity in the binding
+// workspace (T25, T26, T28 of C6-and-gates-r11).
+
+const routeTestState = vi.hoisted(() => ({ databasePool: null as unknown }))
+
+vi.mock('../src/db.js', async importOriginal => {
+  const actual = await importOriginal<typeof import('../src/db.js')>()
+  const testPool = new Proxy(
+    {},
+    {
+      get(_target, property) {
+        const target = routeTestState.databasePool
+        if (!target || typeof target !== 'object') {
+          throw new Error('realpg_test_database_pool_not_bound')
+        }
+        const value = Reflect.get(target, property, target)
+        return typeof value === 'function' ? value.bind(target) : value
+      },
+    }
+  )
+  return {
+    ...actual,
+    pool: testPool,
+    corePool: testPool,
+    rateLimitPool: testPool,
+    withTransaction: <T>(work: (db: DbClient) => Promise<T>) =>
+      actual.withTransaction(work, testPool as unknown as Pool),
+  }
+})
+
+const adminUrl = process.env.CONTROL_API_REAL_PG_ADMIN_URL
+const describeRealPostgres = adminUrl ? describe : describe.skip
+
+function databaseUrl(baseUrl: string, database: string): string {
+  const url = new URL(baseUrl)
+  url.pathname = `/${database}`
+  return url.toString()
+}
+
+const SANDBOX_NS = 'sandbox-recipes'
+
+type Binding = {
+  medium: string
+  providerChannelId: string
+  providerWorkspaceId: string
+  communicationChannelRef?: string
+}
+
+type Audience = { userId: string } | { teamId: string }
+
+function suffix(): string {
+  return randomBytes(4).toString('hex')
+}
+
+describeRealPostgres('Slack approval delivery matched through identities (X23)', () => {
+  let adminPool: Pool
+  let pool: Pool
+  const database = `ndq_origin_identity_${randomBytes(6).toString('hex')}`
+
+  beforeAll(async () => {
+    adminPool = new Pool({ connectionString: adminUrl })
+    await adminPool.query(`CREATE DATABASE "${database}"`)
+    pool = new Pool({ connectionString: databaseUrl(adminUrl!, database) })
+    routeTestState.databasePool = pool
+    await initDb({ connect: () => pool.connect() })
+  })
+
+  afterAll(async () => {
+    try {
+      if (pool) await endPoolAndWaitForClients(pool)
+      await adminPool.query(`DROP DATABASE IF EXISTS "${database}"`)
+    } finally {
+      await adminPool?.end()
+    }
+  })
+
+  async function createUser(): Promise<string> {
+    const result = await pool.query<{ id: string }>(
+      `INSERT INTO users (email) VALUES ($1) RETURNING id`,
+      [`approver-${suffix()}@fixture.example.test`]
+    )
+    return result.rows[0].id
+  }
+
+  async function createTeam(members: Array<{ userId: string; status: 'active' | 'deleted' }>) {
+    const team = await pool.query<{ id: string }>(
+      `INSERT INTO teams (name) VALUES ($1) RETURNING id`,
+      [`team-${suffix()}`]
+    )
+    for (const member of members) {
+      await pool.query(
+        `INSERT INTO team_members (team_id, user_id, role, status) VALUES ($1, $2, 'member', $3)`,
+        [team.rows[0].id, member.userId, member.status]
+      )
+    }
+    return team.rows[0].id
+  }
+
+  async function createIdentity(input: {
+    userId: string
+    workspaceId: string
+    accountId: string
+    createdAt?: string
+    origin?: 'email' | 'code'
+  }): Promise<string> {
+    const result = await pool.query<{ id: string }>(
+      `INSERT INTO external_channel_identities
+         (user_id, medium, provider_scope_id, provider_account_id, origin, created_at)
+       VALUES ($1, 'slack', $2, $3, $4, COALESCE($5::timestamptz, now()))
+       RETURNING id`,
+      [
+        input.userId,
+        input.workspaceId,
+        input.accountId,
+        input.origin ?? 'email',
+        input.createdAt ?? null,
+      ]
+    )
+    return result.rows[0].id
+  }
+
+  async function createAccountRow(input: {
+    userId: string
+    workspaceId: string
+    accountId: string
+    channelId: string
+    ref: string
+  }): Promise<string> {
+    const result = await pool.query<{ id: string }>(
+      `INSERT INTO workflow_approval_medium_accounts
+         (user_id, medium, provider_user_id, provider_workspace_id, provider_channel_id,
+          communication_channel_ref, verified_at)
+       VALUES ($1, 'slack', $2, $3, $4, $5, now())
+       RETURNING id`,
+      [input.userId, input.accountId, input.workspaceId, input.channelId, input.ref]
+    )
+    return result.rows[0].id
+  }
+
+  async function createApproval(input: {
+    hostRef: string
+    audience: Audience
+    binding: Binding | null
+    status?: string
+    expired?: boolean
+  }): Promise<string> {
+    const payload = {
+      metadata: input.binding ? { workflowTrigger: { providerBinding: input.binding } } : {},
+    }
+    const result = await pool.query<{ id: string }>(
+      `INSERT INTO workflow_approval_requests
+         (recipe_namespace, recipe_name, expires_at, status, target_user_id, target_team_id,
+          payload, idempotency_key)
+       VALUES ($1, 'recipe', CASE WHEN $2 THEN now() - INTERVAL '1 minute' ELSE now() + INTERVAL '1 hour' END,
+               $3, $4, $5, $6, $7)
+       RETURNING id`,
+      [
+        SANDBOX_NS,
+        input.expired === true,
+        input.status ?? 'pending',
+        'userId' in input.audience ? input.audience.userId : null,
+        'teamId' in input.audience ? input.audience.teamId : null,
+        JSON.stringify(payload),
+        `idem-${suffix()}`,
+      ]
+    )
+    const approvalRequestId = result.rows[0].id
+    await pool.query(
+      `INSERT INTO workflow_approval_trigger_intents
+         (approval_request_id, trigger_namespace, trigger_name, trigger_caller_key)
+       VALUES ($1, $2, 'recipe', $3)`,
+      [approvalRequestId, SANDBOX_NS, input.hostRef]
+    )
+    return approvalRequestId
+  }
+
+  async function enqueue(input: {
+    eventType: string
+    audience: Audience
+    payload: Record<string, unknown>
+  }): Promise<string> {
+    const result = await pool.query<{ id: string }>(
+      `INSERT INTO notification_deliveries (event_type, dedupe_key, audience, payload, status)
+       VALUES ($1, $2, $3, $4, 'queued')
+       RETURNING id`,
+      [
+        input.eventType,
+        `dedupe-${suffix()}`,
+        JSON.stringify(input.audience),
+        JSON.stringify(input.payload),
+      ]
+    )
+    return result.rows[0].id
+  }
+
+  async function requestedDelivery(input: {
+    hostRef: string
+    audience: Audience
+    binding: Binding | null
+    expired?: boolean
+  }): Promise<string> {
+    const approvalRequestId = await createApproval(input)
+    // Same payload shape notificationEmitter.ts writes: the approval metadata,
+    // including the provider binding, is copied into the delivery payload.
+    return enqueue({
+      eventType: 'approval.requested',
+      audience: input.audience,
+      payload: {
+        approvalRequestId,
+        metadata: input.binding ? { workflowTrigger: { providerBinding: input.binding } } : {},
+      },
+    })
+  }
+
+  async function updatedDelivery(input: { hostRef: string; audience: Audience; binding: Binding }) {
+    const approvalRequestId = await createApproval({ ...input, status: 'approved' })
+    return enqueue({
+      eventType: 'approval.updated',
+      audience: input.audience,
+      payload: { approvalRequestId, status: 'approved' },
+    })
+  }
+
+  async function runCompletedDelivery(input: {
+    hostRef: string
+    audience: Audience
+    binding: Binding
+    expired?: boolean
+  }) {
+    const approvalRequestId = await createApproval({ ...input, status: 'consumed' })
+    const run = await pool.query<{ run_id: string }>(
+      `INSERT INTO workflow_runs
+         (recipe_namespace, recipe_name, phase, actor_type, trigger_source, approval_request_id)
+       VALUES ($1, 'recipe', 'Succeeded', 'user', 'onDemand', $2)
+       RETURNING run_id`,
+      [SANDBOX_NS, approvalRequestId]
+    )
+    return enqueue({
+      eventType: 'workflow.run.completed',
+      audience: input.audience,
+      payload: {
+        approvalRequestId,
+        workflowRunId: run.rows[0].run_id,
+        phase: 'Succeeded',
+        providerMedium: 'slack',
+        providerChannelId: input.binding.providerChannelId,
+        providerWorkspaceId: input.binding.providerWorkspaceId,
+      },
+    })
+  }
+
+  function claimSlack(input: {
+    ref: string
+    workspaceId: string
+    hostRef: string
+    limit?: number
+  }) {
+    return claimNotificationDeliveries({
+      medium: 'slack',
+      communicationChannelRef: input.ref,
+      providerWorkspaceId: input.workspaceId,
+      hostRef: input.hostRef,
+      limit: input.limit ?? 10,
+    })
+  }
+
+  function controlToken(hostRef: string): string {
+    const callerName = hostRef.slice(`${SANDBOX_NS}/`.length)
+    return issueMcpHostControlJwt(SANDBOX_NS, callerName, [hostRef], {
+      scopes: ['workflow:approval:resolve'],
+    }).token
+  }
+
+  function routeApp() {
+    const app = express()
+    app.use(express.json())
+    app.use(
+      createUserApprovalRequestsRoutes(
+        new MockGateway() as never,
+        new DirectRunAttributionBindingService(async work => {
+          const client = await pool.connect()
+          try {
+            return await work(client)
+          } finally {
+            client.release()
+          }
+        })
+      )
+    )
+    return app
+  }
+
+  function scenario() {
+    const id = suffix()
+    return {
+      hostRef: `${SANDBOX_NS}/caller-${id}`,
+      workspaceId: `T${id.toUpperCase()}`,
+      channelId: `C${id.toUpperCase()}`,
+      ref: `channels/slack-a-${id}`,
+      otherRef: `channels/slack-b-${id}`,
+    }
+  }
+
+  it('T25: each event type is claimed once by the binding ref through an email identity with no account row in the origin', async () => {
+    const s = scenario()
+    const userId = await createUser()
+    await createIdentity({ userId, workspaceId: s.workspaceId, accountId: 'U-EMAIL-1' })
+    const binding: Binding = {
+      medium: 'slack',
+      providerChannelId: s.channelId,
+      providerWorkspaceId: s.workspaceId,
+      communicationChannelRef: s.ref,
+    }
+    const audience = { userId }
+    const requested = await requestedDelivery({ hostRef: s.hostRef, audience, binding })
+    const completed = await runCompletedDelivery({ hostRef: s.hostRef, audience, binding })
+    const updated = await updatedDelivery({ hostRef: s.hostRef, audience, binding })
+
+    const claimed = await claimSlack({ ref: s.ref, workspaceId: s.workspaceId, hostRef: s.hostRef })
+
+    expect(claimed.map(row => row.id).sort()).toEqual([requested, completed, updated].sort())
+    for (const row of claimed) {
+      expect(row.medium).toBe('slack')
+      expect(row.providerChannelId).toBe(s.channelId)
+      expect(row.providerUserId).toBe('U-EMAIL-1')
+      expect(row.providerWorkspaceId).toBe(s.workspaceId)
+    }
+  })
+
+  it('T25: a team audience is claimed through the second active member, the only one with an identity', async () => {
+    const s = scenario()
+    const first = await createUser()
+    const second = await createUser()
+    const teamId = await createTeam([
+      { userId: first, status: 'active' },
+      { userId: second, status: 'active' },
+    ])
+    await createIdentity({ userId: second, workspaceId: s.workspaceId, accountId: 'U-TEAM-2' })
+    const delivery = await requestedDelivery({
+      hostRef: s.hostRef,
+      audience: { teamId },
+      binding: {
+        medium: 'slack',
+        providerChannelId: s.channelId,
+        providerWorkspaceId: s.workspaceId,
+        communicationChannelRef: s.ref,
+      },
+    })
+
+    const claimed = await claimSlack({ ref: s.ref, workspaceId: s.workspaceId, hostRef: s.hostRef })
+
+    expect(claimed).toHaveLength(1)
+    expect(claimed[0]).toMatchObject({
+      id: delivery,
+      providerUserId: 'U-TEAM-2',
+      providerChannelId: s.channelId,
+    })
+  })
+
+  it('T25: a code-linked approver with an account row in the origin is claimed once', async () => {
+    const s = scenario()
+    const userId = await createUser()
+    await createIdentity({
+      userId,
+      workspaceId: s.workspaceId,
+      accountId: 'U-CODE-1',
+      origin: 'code',
+    })
+    await createAccountRow({
+      userId,
+      workspaceId: s.workspaceId,
+      accountId: 'U-CODE-1',
+      channelId: s.channelId,
+      ref: s.ref,
+    })
+    const delivery = await requestedDelivery({
+      hostRef: s.hostRef,
+      audience: { userId },
+      binding: {
+        medium: 'slack',
+        providerChannelId: s.channelId,
+        providerWorkspaceId: s.workspaceId,
+        communicationChannelRef: s.ref,
+      },
+    })
+
+    const claimed = await claimSlack({ ref: s.ref, workspaceId: s.workspaceId, hostRef: s.hostRef })
+
+    expect(claimed).toEqual([
+      expect.objectContaining({
+        id: delivery,
+        providerUserId: 'U-CODE-1',
+        providerChannelId: s.channelId,
+      }),
+    ])
+  })
+
+  it('T26 (a): only the group of the binding ref claims; another CC on the same Host claims nothing', async () => {
+    const s = scenario()
+    const userId = await createUser()
+    await createIdentity({ userId, workspaceId: s.workspaceId, accountId: 'U-TWO-BOTS' })
+    // The approver's account row carries the other bot's ref in the origin.
+    await createAccountRow({
+      userId,
+      workspaceId: s.workspaceId,
+      accountId: 'U-TWO-BOTS',
+      channelId: s.channelId,
+      ref: s.otherRef,
+    })
+    const delivery = await requestedDelivery({
+      hostRef: s.hostRef,
+      audience: { userId },
+      binding: {
+        medium: 'slack',
+        providerChannelId: s.channelId,
+        providerWorkspaceId: s.workspaceId,
+        communicationChannelRef: s.ref,
+      },
+    })
+
+    const otherBot = await claimSlack({
+      ref: s.otherRef,
+      workspaceId: s.workspaceId,
+      hostRef: s.hostRef,
+    })
+    const bindingBot = await claimSlack({
+      ref: s.ref,
+      workspaceId: s.workspaceId,
+      hostRef: s.hostRef,
+    })
+
+    expect(otherBot).toHaveLength(0)
+    expect(bindingBot.map(row => row.id)).toEqual([delivery])
+  })
+
+  it('T26 (c): an identity in another workspace does not match; a matching delivery in the same poll does', async () => {
+    const s = scenario()
+    const foreign = await createUser()
+    const local = await createUser()
+    await createIdentity({
+      userId: foreign,
+      workspaceId: `${s.workspaceId}-OTHER`,
+      accountId: 'U-FOREIGN',
+    })
+    await createIdentity({ userId: local, workspaceId: s.workspaceId, accountId: 'U-LOCAL' })
+    const binding: Binding = {
+      medium: 'slack',
+      providerChannelId: s.channelId,
+      providerWorkspaceId: s.workspaceId,
+      communicationChannelRef: s.ref,
+    }
+    await requestedDelivery({ hostRef: s.hostRef, audience: { userId: foreign }, binding })
+    const witness = await requestedDelivery({
+      hostRef: s.hostRef,
+      audience: { userId: local },
+      binding,
+    })
+
+    const claimed = await claimSlack({ ref: s.ref, workspaceId: s.workspaceId, hostRef: s.hostRef })
+
+    expect(claimed.map(row => row.id)).toEqual([witness])
+  })
+
+  it('T26 (d): a binding without a ref is claimed only through the compatibility condition, with the base expiry check', async () => {
+    const s = scenario()
+    const withRow = await createUser()
+    const withoutRow = await createUser()
+    await createIdentity({ userId: withRow, workspaceId: s.workspaceId, accountId: 'U-COMPAT-ROW' })
+    await createIdentity({
+      userId: withoutRow,
+      workspaceId: s.workspaceId,
+      accountId: 'U-COMPAT-NOROW',
+    })
+    await createAccountRow({
+      userId: withRow,
+      workspaceId: s.workspaceId,
+      accountId: 'U-COMPAT-ROW',
+      channelId: s.channelId,
+      ref: s.ref,
+    })
+    const legacyBinding: Binding = {
+      medium: 'slack',
+      providerChannelId: s.channelId,
+      providerWorkspaceId: s.workspaceId,
+    }
+    const compat = await requestedDelivery({
+      hostRef: s.hostRef,
+      audience: { userId: withRow },
+      binding: legacyBinding,
+    })
+    await requestedDelivery({
+      hostRef: s.hostRef,
+      audience: { userId: withoutRow },
+      binding: legacyBinding,
+    })
+    await requestedDelivery({
+      hostRef: s.hostRef,
+      audience: { userId: withRow },
+      binding: legacyBinding,
+      expired: true,
+    })
+
+    const claimed = await claimSlack({ ref: s.ref, workspaceId: s.workspaceId, hostRef: s.hostRef })
+
+    expect(claimed).toEqual([
+      expect.objectContaining({
+        id: compat,
+        providerUserId: 'U-COMPAT-ROW',
+        providerChannelId: s.channelId,
+      }),
+    ])
+  })
+
+  it('T26 (g): a run.completed of a binding without a ref is claimed past war.expires_at (base check)', async () => {
+    const s = scenario()
+    const userId = await createUser()
+    await createAccountRow({
+      userId,
+      workspaceId: s.workspaceId,
+      accountId: 'U-COMPAT-RUN',
+      channelId: s.channelId,
+      ref: s.ref,
+    })
+    const delivery = await runCompletedDelivery({
+      hostRef: s.hostRef,
+      audience: { userId },
+      binding: {
+        medium: 'slack',
+        providerChannelId: s.channelId,
+        providerWorkspaceId: s.workspaceId,
+      },
+      expired: true,
+    })
+
+    const claimed = await claimSlack({ ref: s.ref, workspaceId: s.workspaceId, hostRef: s.hostRef })
+
+    expect(claimed.map(row => row.id)).toEqual([delivery])
+  })
+
+  it('T26 (e): a team audience gives one row per delivery, the oldest identity, and LIMIT counts deliveries', async () => {
+    const s = scenario()
+    const members = [await createUser(), await createUser(), await createUser()]
+    const teamId = await createTeam(members.map(userId => ({ userId, status: 'active' as const })))
+    await createIdentity({
+      userId: members[1],
+      workspaceId: s.workspaceId,
+      accountId: 'U-OLDEST',
+      createdAt: '2026-01-01T00:00:00Z',
+    })
+    await createIdentity({
+      userId: members[0],
+      workspaceId: s.workspaceId,
+      accountId: 'U-MIDDLE',
+      createdAt: '2026-02-01T00:00:00Z',
+    })
+    await createIdentity({
+      userId: members[2],
+      workspaceId: s.workspaceId,
+      accountId: 'U-NEWEST',
+      createdAt: '2026-03-01T00:00:00Z',
+    })
+    const binding: Binding = {
+      medium: 'slack',
+      providerChannelId: s.channelId,
+      providerWorkspaceId: s.workspaceId,
+      communicationChannelRef: s.ref,
+    }
+    const first = await requestedDelivery({ hostRef: s.hostRef, audience: { teamId }, binding })
+    const second = await requestedDelivery({ hostRef: s.hostRef, audience: { teamId }, binding })
+
+    const claimed = await claimSlack({
+      ref: s.ref,
+      workspaceId: s.workspaceId,
+      hostRef: s.hostRef,
+      limit: 2,
+    })
+
+    expect(claimed.map(row => row.id).sort()).toEqual([first, second].sort())
+    expect(claimed.map(row => row.providerUserId)).toEqual(['U-OLDEST', 'U-OLDEST'])
+  })
+
+  it('T26 (f): ack and fail through the real routes match the identity the claim delivered', async () => {
+    const s = scenario()
+    const userId = await createUser()
+    await createIdentity({ userId, workspaceId: s.workspaceId, accountId: 'U-ACK' })
+    const binding: Binding = {
+      medium: 'slack',
+      providerChannelId: s.channelId,
+      providerWorkspaceId: s.workspaceId,
+      communicationChannelRef: s.ref,
+    }
+    const acked = await requestedDelivery({ hostRef: s.hostRef, audience: { userId }, binding })
+    const failed = await requestedDelivery({ hostRef: s.hostRef, audience: { userId }, binding })
+    const token = controlToken(s.hostRef)
+    const app = routeApp()
+
+    const claimedResponse = await request(app)
+      .get('/workflow-approval-notifications/deliveries')
+      .query({
+        medium: 'slack',
+        providerWorkspaceId: s.workspaceId,
+        communicationChannelRef: s.ref,
+      })
+      .set('Authorization', `Bearer ${token}`)
+    expect(claimedResponse.status).toBe(200)
+    const claimed = claimedResponse.body.deliveries as Array<{
+      id: string
+      medium: string
+      providerUserId: string
+      providerChannelId: string
+      providerWorkspaceId: string
+    }>
+    expect(claimed.map(row => row.id).sort()).toEqual([acked, failed].sort())
+    const byId = new Map(claimed.map(row => [row.id, row]))
+    const fields = (id: string) => {
+      const row = byId.get(id)!
+      return {
+        medium: row.medium,
+        providerUserId: row.providerUserId,
+        providerChannelId: row.providerChannelId,
+        providerWorkspaceId: row.providerWorkspaceId,
+      }
+    }
+
+    const ack = await request(app)
+      .post(`/workflow-approval-notifications/deliveries/${acked}/ack`)
+      .send(fields(acked))
+      .set('Authorization', `Bearer ${token}`)
+    const fail = await request(app)
+      .post(`/workflow-approval-notifications/deliveries/${failed}/fail`)
+      .send({ ...fields(failed), error: 'slack_post_failed' })
+      .set('Authorization', `Bearer ${token}`)
+
+    expect(ack.status).toBe(204)
+    expect(fail.status).toBe(204)
+    const rows = await pool.query<{ id: string; status: string; attempts: number }>(
+      `SELECT id, status, attempts FROM notification_deliveries WHERE id = ANY($1::uuid[])`,
+      [[acked, failed]]
+    )
+    const state = new Map(rows.rows.map(row => [row.id, row]))
+    expect(state.get(acked)).toMatchObject({ status: 'sent', attempts: 1 })
+    expect(state.get(failed)).toMatchObject({ status: 'retrying', attempts: 1 })
+
+    await pool.query(
+      `UPDATE notification_deliveries SET next_attempt_at = now() - INTERVAL '1 minute' WHERE id = ANY($1::uuid[])`,
+      [[acked, failed]]
+    )
+    const reclaimed = await claimSlack({
+      ref: s.ref,
+      workspaceId: s.workspaceId,
+      hostRef: s.hostRef,
+    })
+    // The acked delivery is not re-posted; the failed one is retried.
+    expect(reclaimed.map(row => row.id)).toEqual([failed])
+  })
+
+  // T37: the same test runs on the base SHA and on the change; Teams keeps the
+  // base claim, ack, fail and decision behaviour in PR04 (R73, R108, R111).
+  describe('T37 Teams base comparison', () => {
+    async function teamsSetup() {
+      const s = scenario()
+      const tenant = `tenant-${suffix()}`
+      const conversation = `19:${suffix()}@thread.tacv2`
+      const userId = await createUser()
+      await pool.query(
+        `INSERT INTO user_workflow_triggers (user_id, recipe_namespace, recipe_name) VALUES ($1, $2, 'recipe')`,
+        [userId, SANDBOX_NS]
+      )
+      const binding: Binding = {
+        medium: 'teams',
+        providerChannelId: conversation,
+        providerWorkspaceId: tenant,
+      }
+      return { s, tenant, conversation, userId, binding }
+    }
+
+    async function teamsRow(userId: string, tenant: string, conversation: string, ref: string) {
+      await pool.query(
+        `INSERT INTO workflow_approval_medium_accounts
+           (user_id, medium, provider_user_id, provider_workspace_id, provider_channel_id,
+            communication_channel_ref, verified_at)
+         VALUES ($1, 'teams', 'aad-teams-user', $2, $3, $4, now())`,
+        [userId, tenant, conversation, ref]
+      )
+    }
+
+    it('T37 (a, b): Teams claim by poll-group conversations, then ack and fail through the real routes', async () => {
+      const { s, tenant, conversation, userId, binding } = await teamsSetup()
+      await teamsRow(userId, tenant, conversation, s.ref)
+      const acked = await requestedDelivery({ hostRef: s.hostRef, audience: { userId }, binding })
+
+      const unlisted = await claimNotificationDeliveries({
+        medium: 'teams',
+        providerChannelIds: [`19:${suffix()}@thread.tacv2`],
+        providerWorkspaceId: tenant,
+        hostRef: s.hostRef,
+      })
+      const listed = await claimNotificationDeliveries({
+        medium: 'teams',
+        providerChannelIds: [conversation],
+        providerWorkspaceId: tenant,
+        hostRef: s.hostRef,
+      })
+      expect(unlisted).toHaveLength(0)
+      expect(listed.map(row => row.id)).toEqual([acked])
+
+      const failed = await requestedDelivery({ hostRef: s.hostRef, audience: { userId }, binding })
+      const second = await claimNotificationDeliveries({
+        medium: 'teams',
+        providerChannelIds: [conversation],
+        providerWorkspaceId: tenant,
+        hostRef: s.hostRef,
+      })
+      expect(second.map(row => row.id)).toEqual([failed])
+
+      const app = routeApp()
+      const token = controlToken(s.hostRef)
+      const fields = {
+        medium: 'teams',
+        providerUserId: 'aad-teams-user',
+        providerChannelId: conversation,
+        providerWorkspaceId: tenant,
+      }
+      const ack = await request(app)
+        .post(`/workflow-approval-notifications/deliveries/${acked}/ack`)
+        .send(fields)
+        .set('Authorization', `Bearer ${token}`)
+      const fail = await request(app)
+        .post(`/workflow-approval-notifications/deliveries/${failed}/fail`)
+        .send({ ...fields, error: 'teams_post_failed' })
+        .set('Authorization', `Bearer ${token}`)
+      expect(ack.status).toBe(204)
+      expect(fail.status).toBe(204)
+      const rows = await pool.query<{ id: string; status: string; attempts: number }>(
+        `SELECT id, status, attempts FROM notification_deliveries WHERE id = ANY($1::uuid[])`,
+        [[acked, failed]]
+      )
+      const state = new Map(rows.rows.map(row => [row.id, row]))
+      expect(state.get(acked)).toMatchObject({ status: 'sent', attempts: 1 })
+      expect(state.get(failed)).toMatchObject({ status: 'retrying', attempts: 1 })
+    })
+
+    it('T37 (c): a Teams button decision without a row in C is refused; with the row it is recorded', async () => {
+      const alias = (ref: string) => createHash('sha256').update(ref).digest('hex').slice(0, 16)
+      const decide = async (setup: Awaited<ReturnType<typeof teamsSetup>>) => {
+        const approvalRequestId = await createApproval({
+          hostRef: setup.s.hostRef,
+          audience: { userId: setup.userId },
+          binding: setup.binding,
+        })
+        const providerEventId = `teams:${setup.tenant}:${setup.conversation}:evt-${suffix()}`
+        const claims = jwt.decode(controlToken(setup.s.hostRef)) as McpHostControlClaims
+        const result = await recordProviderApprovalDecision({
+          approvalRequestId,
+          mediumIdentity: {
+            medium: 'teams',
+            providerUserId: 'aad-teams-user',
+            providerWorkspaceId: setup.tenant,
+            providerChannelId: setup.conversation,
+            providerTarget: { communicationChannelAlias: alias(setup.s.ref) },
+          },
+          providerEventId,
+          decision: 'approve',
+          caller: claims,
+          gateway: new MockGateway() as never,
+          note: null,
+        })
+        const event = await pool.query<{ result: string | null }>(
+          `SELECT result FROM workflow_approval_provider_events WHERE provider_event_id = $1`,
+          [providerEventId]
+        )
+        return { result, eventResult: event.rows[0]?.result ?? null }
+      }
+
+      const withoutRow = await teamsSetup()
+      const refused = await decide(withoutRow)
+      const withRow = await teamsSetup()
+      await teamsRow(withRow.userId, withRow.tenant, withRow.conversation, withRow.s.ref)
+      const contrast = await decide(withRow)
+
+      expect(refused).toEqual({
+        result: { ok: false, status: 403, error: 'medium_identity_not_verified' },
+        eventResult: 'unverified_medium',
+      })
+      expect(contrast.result).toEqual({ ok: true, duplicate: false })
+    })
+  })
+
+  it('T28: a Slack claim without a ref is refused; another Host gets nothing; a lapsed delivery stays unclaimed', async () => {
+    const s = scenario()
+    const userId = await createUser()
+    await createIdentity({ userId, workspaceId: s.workspaceId, accountId: 'U-T28' })
+    const binding: Binding = {
+      medium: 'slack',
+      providerChannelId: s.channelId,
+      providerWorkspaceId: s.workspaceId,
+      communicationChannelRef: s.ref,
+    }
+    const lapsed = await requestedDelivery({ hostRef: s.hostRef, audience: { userId }, binding })
+    const live = await requestedDelivery({ hostRef: s.hostRef, audience: { userId }, binding })
+
+    await expect(
+      claimNotificationDeliveries({
+        medium: 'slack',
+        providerWorkspaceId: s.workspaceId,
+        providerChannelIds: [s.channelId],
+        hostRef: s.hostRef,
+      })
+    ).rejects.toThrow('communication_channel_ref_required')
+    const otherHost = await claimSlack({
+      ref: s.ref,
+      workspaceId: s.workspaceId,
+      hostRef: `${SANDBOX_NS}/another-${suffix()}`,
+    })
+    expect(otherHost).toHaveLength(0)
+
+    await pool.query(
+      `UPDATE workflow_approval_requests SET expires_at = now() - INTERVAL '1 minute'
+        WHERE id::text = (SELECT payload->>'approvalRequestId' FROM notification_deliveries WHERE id = $1)`,
+      [lapsed]
+    )
+    const claimed = await claimSlack({ ref: s.ref, workspaceId: s.workspaceId, hostRef: s.hostRef })
+
+    expect(claimed.map(row => row.id)).toEqual([live])
+  })
+
+  it('T28: the claim route answers 400 communication_channel_ref_required for a Slack poll without a ref (old mcp-host contract)', async () => {
+    const s = scenario()
+    const token = controlToken(s.hostRef)
+    const app = routeApp()
+
+    const refused = await request(app)
+      .get('/workflow-approval-notifications/deliveries')
+      .query({
+        medium: 'slack',
+        providerWorkspaceId: s.workspaceId,
+        providerChannelId: s.channelId,
+      })
+      .set('Authorization', `Bearer ${token}`)
+    const accepted = await request(app)
+      .get('/workflow-approval-notifications/deliveries')
+      .query({
+        medium: 'slack',
+        providerWorkspaceId: s.workspaceId,
+        communicationChannelRef: s.ref,
+      })
+      .set('Authorization', `Bearer ${token}`)
+
+    expect(refused.status).toBe(400)
+    expect(refused.body).toMatchObject({ error: 'communication_channel_ref_required' })
+    expect(accepted.status).toBe(200)
+    expect(accepted.body).toEqual({ deliveries: [] })
+  })
+})

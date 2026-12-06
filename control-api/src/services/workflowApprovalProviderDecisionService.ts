@@ -14,6 +14,7 @@ import { normalizeMediumIdentity } from './workflowApprovalMediumIdentityService
 import {
   type OperationalMediumIdentityInput,
   findVerifiedOperationalMediumAccount,
+  matchSlackButtonDecisionIdentity,
   normalizeTelegramProviderChannelType,
 } from './workflowApprovalMediumOperationalIdentityService.js'
 import { verifyTelegramOperationalChannelBinding } from './workflowApprovalTelegramChannelGateService.js'
@@ -315,14 +316,42 @@ export async function recordProviderApprovalDecision(
     }
 
     const eventRef = { db, medium: identity.medium, providerEventId }
-    const account = await findVerifiedOperationalMediumAccount(
-      {
-        ...identity,
-        providerChannelType: input.mediumIdentity.providerChannelType,
-        providerTarget: input.mediumIdentity.providerTarget,
-      },
-      db
-    )
+    // X23: a Slack button (alias only, no direct ref) for a request whose
+    // binding carries its CommunicationChannel ref is matched through the
+    // clicker's identity; every other decision keeps the account-row match.
+    const providerTarget = input.mediumIdentity.providerTarget
+    const slackButtonAlias =
+      identity.medium === 'slack' &&
+      !(providerTarget?.communicationChannelNamespace && providerTarget?.communicationChannelName)
+        ? providerTarget?.communicationChannelAlias?.trim() || null
+        : null
+    const slackMatch = slackButtonAlias
+      ? await matchSlackButtonDecisionIdentity({
+          db,
+          approvalRequestId: input.approvalRequestId,
+          providerUserId: identity.providerUserId,
+          providerWorkspaceId: identity.providerWorkspaceId,
+          channelAlias: slackButtonAlias,
+          gateway: input.gateway,
+          lockIdentity: true,
+          allowedHostRefs: input.caller.hostRefs ?? [],
+        })
+      : ({ status: 'not_applicable' } as const)
+    if (slackMatch.status === 'refused') {
+      await markProviderEvent({ ...eventRef, result: 'unverified_medium' })
+      return { ok: false, status: 403, error: 'medium_identity_not_verified' }
+    }
+    const account =
+      slackMatch.status === 'accepted'
+        ? { userId: slackMatch.userId, communicationChannelRef: null }
+        : await findVerifiedOperationalMediumAccount(
+            {
+              ...identity,
+              providerChannelType: input.mediumIdentity.providerChannelType,
+              providerTarget: input.mediumIdentity.providerTarget,
+            },
+            db
+          )
     if (!account) {
       await markProviderEvent({ ...eventRef, result: 'unverified_medium' })
       return { ok: false, status: 403, error: 'medium_identity_not_verified' }

@@ -19,9 +19,15 @@ export async function listVerifiedMediumAccountsWithPreference(
             communication_channel_ref AS "communicationChannelRef",
             display_name AS "displayName",
             disabled_at AS "disabledAt",
-            ROW_NUMBER() OVER (
-              ORDER BY updated_at DESC, created_at DESC, id
-            ) = 1 AS "isPreferred"
+            -- R124: a projected row (written by resolve, X09) is never the
+            -- preferred row; the most recent non-projected row is.
+            (
+              NOT projected
+              AND ROW_NUMBER() OVER (
+                PARTITION BY projected
+                ORDER BY updated_at DESC, created_at DESC, id
+              ) = 1
+            ) AS "isPreferred"
        FROM workflow_approval_medium_accounts
       WHERE user_id = $1
         AND ($2::boolean OR disabled_at IS NULL)
@@ -38,7 +44,7 @@ export async function preferVerifiedMediumAccount(params: {
   const result = await pool.query(
     `UPDATE workflow_approval_medium_accounts
         SET updated_at = NOW()
-      WHERE id = $1 AND user_id = $2 AND disabled_at IS NULL
+      WHERE id = $1 AND user_id = $2 AND disabled_at IS NULL AND NOT projected
       RETURNING id,
                 user_id AS "userId",
                 medium,
