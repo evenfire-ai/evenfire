@@ -473,7 +473,7 @@ describe('session reads project the live approval config', () => {
     expect(page).toMatchObject(expected)
   })
 
-  it('treats a Host with no spec.approval as manual and honors a dev-mode host spec', async () => {
+  it('treats a Host not read yet as manual and honors a dev-mode host spec', async () => {
     const manager = new ConversationManager(new InMemoryConversationStore())
     await manager.getOrCreate(rpcKey(), {
       userId: USER,
