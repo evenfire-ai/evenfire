@@ -100,6 +100,8 @@ async function seedAttachment(params: {
   threadId?: string
   linkedUserId?: string
   expiresAtEpoch?: number
+  /** A literal key for a row an earlier writer left (T51). */
+  sessionKey?: string
 }): Promise<{ attachmentId: string; sessionKey: string }> {
   const medium = params.medium ?? 'telegram'
   const sender = params.sender ?? 'u-prov'
@@ -107,7 +109,9 @@ async function seedAttachment(params: {
   const linkedUserId = params.linkedUserId ?? 'linked-user-a'
   // X25: the session of makeIdentity's CommunicationChannel (channels/<medium>-bot).
   // Callers seed Telegram rows only, so no Teams channel id normalisation applies.
-  const sessionKey = `${sender}:${medium}:${channelId}|cc=channels/${medium}-bot:${params.threadId ?? 'default'}`
+  const sessionKey =
+    params.sessionKey ??
+    `${sender}:${medium}:${channelId}|cc=channels/${medium}-bot:${params.threadId ?? 'default'}`
   const put = await putTestBuffer(params.store, { bytes: params.bytes, linkedUserId })
   const classification = classifyBytes({
     bytes: params.bytes,
@@ -1203,6 +1207,162 @@ describe('Channel attachment approval resume, revocation, races & scoping (S38, 
       ).toBe(0)
     } finally {
       await pod2.shutdown()
+    }
+  })
+
+  it('T51 (X25, R144): the first messages after the deploy open one new session per CC; the base-key session and its attachment stay with the old key', async () => {
+    const pod = buildPod({
+      dbPath,
+      tmpDir,
+      resolveCaller: async msg => ({
+        targetUserId: 'linked-user-a',
+        conversationId: msg.channelId,
+      }),
+    })
+    const baseKey = 'S51:slack:C51:default'
+    const keyA = 'S51:slack:C51|cc=channels/slack-bot:default'
+    const keyB = 'S51:slack:C51|cc=channels/slack-bot-b:default'
+    const identityA = makeIdentity('slack', 'S51', 'C51', 'W51')
+    const identityB: ProviderIdentity = {
+      ...identityA,
+      providerTarget: { ...identityA.providerTarget!, communicationChannelName: 'slack-bot-b' },
+    }
+    const { providerTarget: _target, ...identityBeforeDeploy } = identityA
+    const db = pod.storeHandle.worker.db
+    const sessionKeys = () =>
+      (
+        db.prepare('SELECT session_key FROM sessions ORDER BY session_key').all() as Array<{
+          session_key: string
+        }>
+      ).map(row => row.session_key)
+    const message = (messageId: string, providerIdentity: ProviderIdentity): IncomingMessage => ({
+      content: `plain ${messageId}`,
+      channelType: 'slack',
+      channelId: 'C51',
+      sender: 'S51',
+      timestamp: new Date().toISOString(),
+      messageId,
+      hostRef: 'ns/host-appr',
+      admittedLinkedUserId: 'linked-user-a',
+      providerIdentity,
+    })
+    try {
+      // Before the deploy: a base-key session that owns a channel attachment.
+      const old = await pod.send(message('m-51-old', identityBeforeDeploy))
+      expect(old.success).toBe(true)
+      const { attachmentId } = await seedAttachment({
+        store: pod.attachmentStore,
+        storeHandle: pod.storeHandle,
+        bytes: Buffer.from('T51 attachment of the base-key session'),
+        filename: 'old.txt',
+        declaredMediaType: 'text/plain',
+        sender: 'S51',
+        channelId: 'C51',
+        sessionKey: baseKey,
+      })
+      expect(sessionKeys()).toEqual([baseKey])
+      const baseSessionId = (
+        db.prepare('SELECT id FROM sessions WHERE session_key = ?').get(baseKey) as { id: string }
+      ).id
+
+      const viaA = await pod.send(message('m-51-a', identityA))
+      const viaB = await pod.send(message('m-51-b', identityB))
+      expect(viaA.success).toBe(true)
+      expect(viaB.success).toBe(true)
+      // +2 rows; the base-key row is still there and was not reused.
+      expect(sessionKeys()).toEqual([baseKey, keyA, keyB].sort())
+      expect(
+        (db.prepare('SELECT id FROM sessions WHERE session_key = ?').get(baseKey) as { id: string })
+          .id
+      ).toBe(baseSessionId)
+
+      const store = pod.storeHandle.store
+      const now = Date.now() / 1000
+      // Positive: the old key still reads its attachment.
+      expect(
+        (await store.listActiveChannelAttachments!(baseKey, 'linked-user-a', 20, now)).map(
+          row => row.attachment_id
+        )
+      ).toEqual([attachmentId])
+      // The new sessions do not.
+      expect(await store.listActiveChannelAttachments!(keyA, 'linked-user-a', 20, now)).toEqual([])
+      expect(
+        await store.getChannelAttachmentForOwner!(attachmentId, keyA, 'linked-user-a', now)
+      ).toBeNull()
+    } finally {
+      await pod.shutdown()
+    }
+  })
+
+  it('T54 (X25, R147): one provider event delivered through CC A and CC B admits one task in the first CC session, and a 403 for A ends it', async () => {
+    const pod = buildPod({
+      dbPath,
+      tmpDir,
+      resolveCaller: async msg => ({
+        targetUserId: 'linked-user-a',
+        conversationId: msg.channelId,
+      }),
+      llmResponder: async messages => {
+        const last = messages[messages.length - 1]
+        if (last?.role === 'user' && last.content.includes('GATE')) {
+          return {
+            content: null,
+            tool_calls: [{ id: `tc-${randomUUID()}`, name: 'srv__gated_action', arguments: {} }],
+            finish_reason: FinishReason.ToolUse,
+          }
+        }
+        return { content: 'done-54' }
+      },
+    })
+    mainRpcTestSeams.setAgent(pod.agent)
+    const identityA = makeIdentity('slack', 'S54', 'C54', 'W54')
+    const identityB: ProviderIdentity = {
+      ...identityA,
+      providerTarget: { ...identityA.providerTarget!, communicationChannelName: 'slack-bot-b' },
+    }
+    const keyA = 'S54:slack:C54|cc=channels/slack-bot:default'
+    const keyB = 'S54:slack:C54|cc=channels/slack-bot-b:default'
+    const event = (providerIdentity: ProviderIdentity): IncomingMessage => ({
+      content: 'GATE one event',
+      channelType: 'slack',
+      channelId: 'C54',
+      sender: 'S54',
+      timestamp: new Date().toISOString(),
+      messageId: 'evt-54',
+      hostRef: 'ns/host-appr',
+      admittedLinkedUserId: 'linked-user-a',
+      providerIdentity,
+    })
+    const db = pod.storeHandle.worker.db
+    try {
+      const first = pod.sendAsync(event(identityA))
+      await waitForSuspendedRun(pod.sessionProcessor, keyA)
+      const second = pod.sendAsync(event(identityB))
+      expect(second).toMatchObject({ status: 'pending', taskId: first.taskId })
+      expect(pod.lifecycle.get(first.taskId!)).not.toBeNull()
+      expect(pod.agent.getPendingApprovals()).toHaveLength(1)
+      expect(
+        db.prepare('SELECT session_key FROM sessions WHERE session_key = ?').get(keyB)
+      ).toBeUndefined()
+
+      vi.mocked(resolveProviderWorkflowCallerContext).mockRejectedValueOnce(
+        new WorkflowBrokerRequestError(403, 'communication_channel_access_denied', 'denied A')
+      )
+      expect(await handleProviderMessageAuthorization({ providerIdentity: identityA })).toEqual({
+        authorized: false,
+        reason: 'unresolved',
+      })
+      expect(pod.agent.getPendingApprovals()).toHaveLength(0)
+      expect(pod.lifecycle.get(first.taskId!)).toBeNull()
+      expect(
+        (
+          db.prepare('SELECT state FROM sessions WHERE session_key = ?').get(keyA) as {
+            state: string
+          }
+        ).state
+      ).toBe('ended')
+    } finally {
+      await pod.shutdown()
     }
   })
 
