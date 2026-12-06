@@ -288,11 +288,17 @@ before this release.
     completes keep `enabled_managed_by = 'operator'`: the catalog prune never
     touches them, which is the safe side.
 - `0138` rejects V1 sessions issued at or before the second of a user's
-  `password_set_at`. The prior tagged release used a 12-hour default V1
-  lifetime. Development deployments that adopted the seven-day default before
-  `0138` could have a seven-day window. Affected users must sign in again,
-  including when the session was issued in the same second as the password
-  event. The 30-day default was introduced after this migration.
+  `password_set_at`. Before this backfill, setting or changing a password did
+  not revoke the user's existing sessions. Affected users are those whose
+  password was first set or changed within the V1 session lifetime before the
+  migration: 12 hours for the prior tagged release, or seven days only for
+  development deployments that adopted the #1356 default before `0138`. Their
+  sessions issued at or before the password event's second are rejected and
+  they must sign in again. This includes the session issued in the same second
+  that an invited user first sets a password, and the Profile UI session a user
+  changes their password from. The backfill sets `valid_after` only for users
+  with `password_set_at`; no other users' sessions are affected. The 30-day
+  default was introduced after this migration.
 - `0141_gfs_resource_changed_notify` creates (or replaces) the function
   `gfs_resource_changed_notify()` and the `AFTER INSERT OR UPDATE OR DELETE`
   row trigger of the same name on the existing table `gfs_resources`, in one
@@ -490,8 +496,12 @@ also blocks acceptance even when the 0158 receipt exists.
   still recorded and budgeted by user, recipe, Host and LLM secret.
 - A Google user who has only a pending invitation gets a session without a team
   until they accept the invitation.
-- Users with a session affected by a password event before the migration must
-  sign in again (see the `0138` bullet above).
+- Tell users who first set or changed their password within 12 hours before
+  the migration (tagged-release installations), or within seven days only if a
+  development deployment had adopted #1356 before `0138`, that sessions issued
+  at or before that password event's second are invalidated and they must sign
+  in again. This covers invited users setting their first password and users
+  changing it in Profile UI; the backfill does not affect other sessions.
 
 ## Variables this release does not read
 
