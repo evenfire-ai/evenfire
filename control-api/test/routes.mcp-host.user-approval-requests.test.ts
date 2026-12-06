@@ -1940,6 +1940,7 @@ describe('User Approval Request Routes', () => {
         medium: 'telegram',
         providerChannelIds: ['telegram-chat-1'],
         providerWorkspaceId: null,
+        communicationChannelRef: null,
         hostRef: SANDBOX_CALLER,
         limit: '10',
       })
