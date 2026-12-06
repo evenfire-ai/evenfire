@@ -6,6 +6,7 @@ import * as os from 'node:os'
 import * as path from 'node:path'
 import { Readable } from 'node:stream'
 import { buildAttachmentFileReference, classifyBytes } from '@clerum/gfs-interaction-policy'
+import { createIncomingAdmission } from '../agent/incomingAdmission'
 import { AgentStateMachine } from '../agent/stateMachine'
 import { TaskLimitError } from '../agent/taskExecutionBudget'
 import type { TaskExecutor } from '../agent/taskExecutor'
@@ -1095,6 +1096,104 @@ describe('Channel attachment approval resume, revocation, races & scoping (S38, 
       expect(pod2.agent.getPendingApprovals().map(p => p.requestId)).toEqual([requestId])
 
       const decision = await pod2.agent.handleApproval('S46', requestId, false, 'slack', 'C46')
+      expect(decision.success).toBe(true)
+      await vi.waitFor(() => expect(pod2.mcpCallTool).toHaveBeenCalledTimes(1))
+      await vi.waitFor(() =>
+        expect(
+          (
+            pod2.storeHandle.worker.db
+              .prepare('SELECT state FROM sessions WHERE session_key = ?')
+              .get(keyA) as { state: string }
+          ).state
+        ).toBe('idle')
+      )
+    } finally {
+      await pod2.shutdown()
+    }
+  })
+
+  it('T46 (X25, R139), approval-mode command first: the session row the admission writer creates for CC A carries the per-CC channel id, so a cold boot loads its approval', async () => {
+    const responder = async (messages: ChatMessage[]) => {
+      const last = messages[messages.length - 1]
+      if (last?.role === 'user' && last.content.includes('GATE')) {
+        return {
+          content: null,
+          tool_calls: [{ id: `tc-${randomUUID()}`, name: 'srv__gated_action', arguments: {} }],
+          finish_reason: FinishReason.ToolUse,
+        }
+      }
+      return { content: 'done-46c' }
+    }
+    const resolveCaller = async (msg: IncomingMessage) => ({
+      targetUserId: 'linked-user-a',
+      conversationId: msg.channelId,
+    })
+    const keyA = 'S46C:slack:C46C|cc=channels/slack-bot:default'
+    const viaA = (content: string, messageId: string): IncomingMessage => ({
+      content,
+      channelType: 'slack',
+      channelId: 'C46C',
+      sender: 'S46C',
+      timestamp: new Date().toISOString(),
+      messageId,
+      hostRef: 'ns/host-appr',
+      admittedLinkedUserId: 'linked-user-a',
+      providerIdentity: makeIdentity('slack', 'S46C', 'C46C', 'W46C'),
+    })
+    const pod1 = buildPod({ dbPath, tmpDir, resolveCaller, llmResponder: responder })
+    const dispatchSpy = vi.fn((msg: IncomingMessage) => pod1.send(msg))
+    const admit = createIncomingAdmission({
+      limits: { maxCount: 10, maxBytes: 16 * 1024 * 1024, maxFileBytes: 11 * 1024 * 1024 },
+      queueReady: () => true,
+      degradedReason: () => null,
+      hostProvider: () => 'openai',
+      getConversationByKey: (key, userId) =>
+        pod1.agent.getConversationManager().getSessionByKeyForUserAsync(key, userId),
+      resolveTaskModel: () => ({ provider: { getProviderType: () => 'openai' }, model: 'gpt-4o' }),
+      resolveImageInput: () => undefined,
+      applySessionModelSelection: async () => {
+        throw new Error('T46 sends no model selection')
+      },
+      dispatch: dispatchSpy,
+      fileReferenceGfs: () => ({ status: 'unsupported' }),
+      logger: { info: vi.fn(), warn: vi.fn() },
+      getConversationManager: () => pod1.agent.getConversationManager(),
+      approvalSnapshot: () => pod1.agent.approvalSnapshot(),
+    })
+    let requestId: string
+    try {
+      // The command is the conversation's first message through CC A: the
+      // admission writer (incomingAdmission's approval-mode path) creates the row.
+      const command = await admit(viaA('approval-mode manual', 'm-46c-0'))
+      expect(command.success).toBe(true)
+      expect(dispatchSpy).toHaveBeenCalledTimes(0)
+      const created = pod1.storeHandle.worker.db
+        .prepare('SELECT session_key, channel_id, approval_mode FROM sessions WHERE user_id = ?')
+        .all('S46C') as Array<{ session_key: string; channel_id: string; approval_mode: string }>
+      expect(created).toEqual([
+        { session_key: keyA, channel_id: 'C46C|cc=channels/slack-bot', approval_mode: 'manual' },
+      ])
+
+      const suspended = await admit(viaA('GATE after the command', 'm-46c-1'))
+      expect(dispatchSpy).toHaveBeenCalledTimes(1)
+      expect(suspended.status).toBe('waiting_approval')
+      requestId = suspended.approval!.requestId
+      // The task reused the command's row: still one row for the sender.
+      expect(
+        pod1.storeHandle.worker.db
+          .prepare('SELECT COUNT(*) AS n FROM sessions WHERE user_id = ?')
+          .get('S46C')
+      ).toEqual({ n: 1 })
+    } finally {
+      await pod1.coldCrash()
+    }
+
+    const pod2 = buildPod({ dbPath, tmpDir, resolveCaller, llmResponder: responder })
+    try {
+      await pod2.agent.bootstrap()
+      expect(pod2.agent.getPendingApprovals().map(p => p.requestId)).toEqual([requestId])
+
+      const decision = await pod2.agent.handleApproval('S46C', requestId, false, 'slack', 'C46C')
       expect(decision.success).toBe(true)
       await vi.waitFor(() => expect(pod2.mcpCallTool).toHaveBeenCalledTimes(1))
       await vi.waitFor(() =>
