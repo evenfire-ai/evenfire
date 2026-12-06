@@ -6,6 +6,7 @@ import { Pool } from 'pg'
 import { config } from '../src/config.js'
 import { type DbClient, initDb } from '../src/db.js'
 import type { K8sGateway } from '../src/k8s.js'
+import { retireDesktopUser } from '../src/services/directory/users.js'
 import {
   disableCommunicationChannelAccounts,
   resolveExternalChannelSender,
@@ -805,5 +806,50 @@ describeRealPostgres('External channel identity resolve (real PostgreSQL)', () =
     await expect(resolve('slack-a')).resolves.toEqual({ ok: true, userId: ana })
     expect(slack.usersInfoCalls).toBe(1)
     expect((await identities())[0]?.origin).toBe('email')
+  })
+
+  it('T44 (X01 retire): retiring a user disables its identity and every row of the key', async () => {
+    const userId = await insertUser('retire-fixture@example.test')
+    const actorId = randomUUID()
+    await pool.query(
+      `INSERT INTO control_admin_users (id, username, password_hash, role, status)
+       VALUES ($1, $2, 'resolve-retire-fixture', 'admin', 'active')`,
+      [actorId, `retire-actor-${actorId}`]
+    )
+    // An active operator link makes the retirement keep the user row (outcome
+    // "retired"), so the identity and account rows survive to be read back.
+    await pool.query(
+      `INSERT INTO gfs_desktop_operator_links
+         (id, lineage_id, generation, user_id, control_admin_id, state, source, created_by, row_version)
+       VALUES (gen_random_uuid(), gen_random_uuid(), 1, $1::uuid, $2::uuid,
+               'active', 'initial_setup', $2::uuid, 1)`,
+      [userId, actorId]
+    )
+    await insertIdentity(userId, 'email')
+    await insertAccount(userId, `${NS}/slack-a`)
+    const projectedRow = await insertAccount(userId, `${NS}/slack-b`)
+    await pool.query(
+      `UPDATE workflow_approval_medium_accounts SET projected = true WHERE id = $1`,
+      [projectedRow]
+    )
+
+    const result = await retireDesktopUser(
+      { kind: 'control_admin', controlAdminId: actorId },
+      userId,
+      'slack identity retired with the account',
+      'resolve-retire-fixture-v1',
+      'resolve-retire-request-v1'
+    )
+
+    expect(result).toMatchObject({ id: userId, outcome: 'retired', replayed: false })
+    expect(await identities()).toEqual([
+      { user_id: userId, origin: 'email', disabled_reason: 'retire', active: false },
+    ])
+    expect(
+      (await accounts()).map(row => [row.communication_channel_ref, row.projected, row.active])
+    ).toEqual([
+      ['channels/slack-a', false, false],
+      ['channels/slack-b', true, false],
+    ])
   })
 })
