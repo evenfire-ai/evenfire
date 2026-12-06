@@ -1114,10 +1114,18 @@ function ceilingRank(approval: Record<string, unknown> | undefined): number {
   }
 }
 
-/** Unset (absent, null, empty) and `channel_users` are open; every other value restricts. */
-function isRestrictingApproverPolicy(approval: Record<string, unknown> | undefined): boolean {
+/**
+ * How far `defaultPolicy` restricts messaging-channel owners, as mcp-host reads
+ * it (`readApproverPolicy`): unset (absent, null, empty) and `channel_users` add
+ * no check (0), `designated_approvers` allows only listed approvers (1), and
+ * `cli_only` or any other value refuses every owner (2).
+ */
+function approverPolicyRank(approval: Record<string, unknown> | undefined): number {
   const policy = approval?.defaultPolicy
-  return policy !== undefined && policy !== null && policy !== '' && policy !== 'channel_users'
+  if (policy === undefined || policy === null || policy === '' || policy === 'channel_users') {
+    return 0
+  }
+  return policy === 'designated_approvers' ? 1 : 2
 }
 
 /**
@@ -1139,10 +1147,10 @@ function channelSwitchOff(
 }
 
 /**
- * Refuse a Host write that lowers `spec.approval.modeCeiling`, introduces a
- * restricting `defaultPolicy`, or sets `allowModeChange: false` for Telegram,
- * Slack or Teams while one of the Host's Telegram, Slack or Teams channels is
- * active. mcp-host runs those sessions at `allow_all`; each of these changes
+ * Refuse a Host write that lowers `spec.approval.modeCeiling`, raises
+ * `defaultPolicy` to a more restricting value, or sets `allowModeChange: false`
+ * for Telegram, Slack or Teams while one of the Host's Telegram, Slack or Teams
+ * channels is active. mcp-host runs those sessions at `allow_all`; each of these changes
  * would cap them. Only a change for the worse against `stored` is a candidate,
  * so a Host that already stores such a value re-saves unchanged. With no
  * candidate the channel list is not read.
@@ -1161,7 +1169,7 @@ export async function hostApprovalLockIssue(
       message: `${field} cannot be lowered ${ACTIVE_FIXED_MODE_CHANNEL_SUFFIX}`,
     })
   }
-  if (isRestrictingApproverPolicy(incoming) && !isRestrictingApproverPolicy(stored)) {
+  if (approverPolicyRank(incoming) > approverPolicyRank(stored)) {
     const field = 'spec.approval.defaultPolicy'
     errors.push({
       field,

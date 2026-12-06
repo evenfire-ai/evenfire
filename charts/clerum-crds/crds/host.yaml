@@ -301,9 +301,10 @@ spec:
                         a listed approver's sessions run above manual. Every
                         other such session runs as manual. A change applies at
                         each session's next tool call. control-api refuses a
-                        change from unset or channel_users to cli_only or
-                        designated_approvers while a Telegram, Slack or Teams
-                        channel of this Host is active.
+                        change to a more restricting value (unset or
+                        channel_users, then designated_approvers, then
+                        cli_only) while a Telegram, Slack or Teams channel of
+                        this Host is active.
                     modeCeiling:
                       type: string
                       enum:

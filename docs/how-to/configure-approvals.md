@@ -295,8 +295,9 @@ mode.
 While a Telegram, Slack or Teams channel of the Host is active (a
 CommunicationChannel whose `spec.hostRef` names the Host and whose `telegram`,
 `slack` or `teams` list is not empty), control-api answers 422 to a Host
-create or update that lowers `modeCeiling`, changes `defaultPolicy` from
-unset or `channel_users` to `cli_only` or `designated_approvers`, or sets
+create or update that lowers `modeCeiling`, moves `defaultPolicy` to a more
+restricting value (from unset or `channel_users` to `designated_approvers` or
+`cli_only`, or from `designated_approvers` to `cli_only`), or sets
 `allowModeChange: false` for Telegram, Slack or Teams. Each refused field
 gets its own message, for example
 `spec.approval.modeCeiling cannot be lowered while a Telegram, Slack or Teams channel is active for this Host`.
@@ -309,8 +310,14 @@ already stores such a value saves unchanged. The check does not cover:
 - a channel that becomes active between the check and the Host write;
 - two writes at once: an API write without `metadata.resourceVersion` that
   keeps a stored low value can revert a raise saved in between;
-- a change of `approvers`, or of a channel's `enabled`, on a Host whose stored
-  `defaultPolicy` is already `cli_only` or `designated_approvers`;
+- a change under a stored `designated_approvers` that removes an owner from a
+  channel's `approvers`, sets that channel's `enabled: false`, or removes
+  `channels` or that channel's block: the check compares `defaultPolicy`
+  values, does not read a channel's `approvers` or `enabled`, and does not
+  treat a missing `channels` or channel block as a change;
+- removing `spec.approval` while mcp-host's `CLERUM_APPROVAL_CONFIG` sets
+  `cli_only`, `designated_approvers` or a value mcp-host does not know:
+  mcp-host then applies that policy, and the check reads the Host CR only;
 - a channel in a namespace other than the one control-api lists
   CommunicationChannels in (its configured CommunicationChannel namespace):
   channel-reader watches every namespace, and the check lists only that one.

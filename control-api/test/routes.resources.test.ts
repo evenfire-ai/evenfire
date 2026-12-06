@@ -1348,6 +1348,18 @@ describe('routes/resources', () => {
         message: `spec.approval.channels.telegram.allowModeChange cannot be false ${ACTIVE}`,
       },
       {
+        stored: {
+          defaultPolicy: 'designated_approvers',
+          channels: { telegram: { approvers: ['user-1'] } },
+        },
+        worse: {
+          defaultPolicy: 'cli_only',
+          channels: { telegram: { approvers: ['user-1'] } },
+        },
+        field: 'spec.approval.defaultPolicy',
+        message: `spec.approval.defaultPolicy cannot restrict approvers ${ACTIVE}`,
+      },
+      {
         stored: { channels: { telegram: { allowModeChange: false } } },
         worse: { modeCeiling: 'auto', channels: { telegram: { allowModeChange: false } } },
         field: 'spec.approval.modeCeiling',

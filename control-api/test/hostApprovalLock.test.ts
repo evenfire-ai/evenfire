@@ -14,7 +14,7 @@ import { MockGateway } from './mockGateway.js'
 
 // While a Host has an active Telegram, Slack or Teams channel, mcp-host
 // runs those sessions at allow_all. control-api refuses a Host write that would
-// cap them again: a lower ceiling, a new restricting approver policy, or
+// cap them again: a lower ceiling, a more restricting approver policy, or
 // allowModeChange false for one of those channels. Only a change for the worse
 // against the stored spec is a candidate, and the channel list is read once,
 // only when there is one.
@@ -204,7 +204,7 @@ describe('hostApprovalLockIssue', () => {
     }
   })
 
-  it('a new restricting approver policy is refused', async () => {
+  it('a more restricting approver policy is refused', async () => {
     for (const storedPolicy of [undefined, null, 'channel_users', '']) {
       for (const incomingPolicy of ['cli_only', 'designated_approvers', 'bogus']) {
         const lookup = lookupReturning(true)
@@ -219,7 +219,6 @@ describe('hostApprovalLockIssue', () => {
     const accepted: Array<[unknown, unknown]> = [
       [{ defaultPolicy: 'cli_only' }, { defaultPolicy: 'cli_only' }],
       [{ defaultPolicy: 'cli_only' }, { defaultPolicy: 'designated_approvers' }],
-      [{ defaultPolicy: 'designated_approvers' }, { defaultPolicy: 'bogus' }],
       [{ defaultPolicy: 'cli_only' }, { defaultPolicy: 'channel_users' }],
       [{ defaultPolicy: 'cli_only' }, {}],
       [
@@ -242,6 +241,62 @@ describe('hostApprovalLockIssue', () => {
       await expect(lockIssue(spec(stored), spec(incoming), lookup)).resolves.toBeNull()
       expect(lookup).not.toHaveBeenCalled()
     }
+
+    // F-02: cli_only, or a value mcp-host does not know, refuses every owner;
+    // designated_approvers lets listed approvers through. Moving from
+    // designated_approvers to either is a change for the worse.
+    const designatedChannels = { telegram: { approvers: ['user-1'] } }
+    for (const incomingPolicy of ['cli_only', 'bogus']) {
+      const lookup = lookupReturning(true)
+      await expect(
+        lockIssue(
+          spec({ defaultPolicy: 'designated_approvers', channels: designatedChannels }),
+          spec({ defaultPolicy: incomingPolicy, channels: designatedChannels }),
+          lookup
+        )
+      ).resolves.toEqual({ errors: [POLICY_ERROR] })
+      expect(lookup).toHaveBeenCalledTimes(1)
+    }
+  })
+
+  it('approver policies are ranked: open, then designated_approvers, then cli_only or unknown', async () => {
+    const values: Record<string, unknown> = {
+      none: undefined,
+      empty: {},
+      blank: { defaultPolicy: '' },
+      null: { defaultPolicy: null },
+      channel_users: { defaultPolicy: 'channel_users' },
+      designated_approvers: { defaultPolicy: 'designated_approvers' },
+      cli_only: { defaultPolicy: 'cli_only' },
+      bogus: { defaultPolicy: 'bogus' },
+    }
+    const refusedFrom: Record<string, string[]> = {
+      none: ['designated_approvers', 'cli_only', 'bogus'],
+      empty: ['designated_approvers', 'cli_only', 'bogus'],
+      blank: ['designated_approvers', 'cli_only', 'bogus'],
+      null: ['designated_approvers', 'cli_only', 'bogus'],
+      channel_users: ['designated_approvers', 'cli_only', 'bogus'],
+      designated_approvers: ['cli_only', 'bogus'],
+      cli_only: [],
+      bogus: [],
+    }
+    let refusedCells = 0
+    for (const [storedName, stored] of Object.entries(values)) {
+      for (const [incomingName, incoming] of Object.entries(values)) {
+        const lookup = lookupReturning(true)
+        const result = await lockIssue(spec(stored), spec(incoming), lookup)
+        if (refusedFrom[storedName].includes(incomingName)) {
+          refusedCells += 1
+          expect(result, `${storedName} -> ${incomingName}`).toEqual({ errors: [POLICY_ERROR] })
+          expect(lookup).toHaveBeenCalledTimes(1)
+        } else {
+          expect(result, `${storedName} -> ${incomingName}`).toBeNull()
+          expect(lookup).not.toHaveBeenCalled()
+        }
+      }
+    }
+    // Witness: the refused half of the matrix ran.
+    expect(refusedCells).toBe(17)
   })
 
   it('allowModeChange false is refused for Telegram, Slack and Teams only', async () => {
@@ -309,6 +364,16 @@ describe('hostApprovalLockIssue', () => {
       expect(lookup).toHaveBeenCalledTimes(1)
       expect(lookup).toHaveBeenCalledWith(HOST)
     }
+
+    const raised = lookupReturning(false)
+    await expect(
+      lockIssue(
+        spec({ defaultPolicy: 'designated_approvers' }),
+        spec({ defaultPolicy: 'cli_only' }),
+        raised
+      )
+    ).resolves.toBeNull()
+    expect(raised).toHaveBeenCalledTimes(1)
   })
 
   it('create uses the unset baseline', async () => {
