@@ -2,15 +2,23 @@ import { createHash } from 'node:crypto'
 import { config } from '../config.js'
 
 /**
- * Slack's `auth.test` client: the bot identity (workspace and bot user) of a
- * Slack bot token. Used by the startup shared-workspace check and by the
- * reader's verify-signature route.
+ * Slack's `auth.test` client: the bot identity (workspace, bot user and
+ * granted scopes) of a Slack bot token, and the `users.info` email lookup.
+ * `slackAuthTest` has four callers: the startup shared-workspace check, the
+ * reader's verify-signature route (through `createSlackBotUserIdCache`), the
+ * email lookup of the External channel sender resolve, and the admin
+ * `slack-email-permission` route. The last two call it directly, never through
+ * the cache, and are the only readers of `scopes`.
  */
 
 const SLACK_AUTH_TEST_TIMEOUT_MS = 3000
 
 export type SlackAuthTestResult =
-  | { ok: true; userId: string | null; teamId: string | null }
+  | { ok: true; userId: string | null; teamId: string | null; scopes: string[] | null }
+  | { ok: false; providerError: string }
+
+export type SlackUsersInfoEmailResult =
+  | { ok: true; email: string | null; teamId: string | null }
   | { ok: false; providerError: string }
 
 function recordValue(value: unknown): Record<string, unknown> | null {
@@ -36,27 +44,33 @@ function isTimeout(err: unknown): boolean {
   return err instanceof Error && (err.name === 'TimeoutError' || err.name === 'AbortError')
 }
 
+type SlackCallAnswer =
+  | { ok: true; body: Record<string, unknown>; headers: Headers }
+  | { ok: false; providerError: string }
+
 /**
- * One `auth.test` call for a bot token, aborted after 3000 ms. No retry and no
- * cache here: the startup check calls it once per channel, and the
- * verify-signature route calls it through `createSlackBotUserIdCache`.
- * `providerError` is Slack's `error` for `ok: false`, `http_<status>` for a
- * non-2xx answer or for a 2xx answer whose body is not a JSON object, or
- * `timeout`. A network failure other than the timeout is thrown to the caller.
+ * One Slack Web API call, aborted after 3000 ms. `providerError` is Slack's
+ * `error` for `ok: false`, `http_<status>` for a non-2xx answer or for a 2xx
+ * answer whose body is not a JSON object, or `timeout`. A network failure
+ * other than the timeout is thrown to the caller.
  */
-export async function slackAuthTest(botToken: string): Promise<SlackAuthTestResult> {
+async function callSlack(
+  botToken: string,
+  method: 'auth.test' | 'users.info',
+  query?: URLSearchParams
+): Promise<SlackCallAnswer> {
   let status: number
+  let headers: Headers
   let parsed: unknown
   try {
-    const response = await fetch(
-      `${config.workflowApprovalSlackApiRoot.replace(/\/+$/, '')}/auth.test`,
-      {
-        method: 'POST',
-        headers: slackAuthHeaders(botToken),
-        signal: AbortSignal.timeout(SLACK_AUTH_TEST_TIMEOUT_MS),
-      }
-    )
+    const root = config.workflowApprovalSlackApiRoot.replace(/\/+$/, '')
+    const response = await fetch(`${root}/${method}${query ? `?${query.toString()}` : ''}`, {
+      method: method === 'auth.test' ? 'POST' : 'GET',
+      headers: slackAuthHeaders(botToken),
+      signal: AbortSignal.timeout(SLACK_AUTH_TEST_TIMEOUT_MS),
+    })
     status = response.status
+    headers = response.headers
     if (!response.ok) {
       await response.body?.cancel()
       return { ok: false, providerError: `http_${status}` }
@@ -80,7 +94,58 @@ export async function slackAuthTest(botToken: string): Promise<SlackAuthTestResu
   if (body.ok !== true) {
     return { ok: false, providerError: nonEmptyString(body.error) ?? `http_${status}` }
   }
-  return { ok: true, userId: nonEmptyString(body.user_id), teamId: nonEmptyString(body.team_id) }
+  return { ok: true, body, headers }
+}
+
+/**
+ * The bot token's granted scopes, from Slack's `x-oauth-scopes` response
+ * header (a comma-separated list). Null when the header is absent: the caller
+ * cannot tell which scopes the token holds.
+ */
+function grantedScopes(headers: Headers): string[] | null {
+  const raw = headers.get('x-oauth-scopes')
+  if (raw === null) return null
+  return raw
+    .split(',')
+    .map(scope => scope.trim())
+    .filter(Boolean)
+}
+
+/**
+ * One `auth.test` call for a bot token. No retry and no cache here: the
+ * startup check calls it once per channel, the verify-signature route calls it
+ * through `createSlackBotUserIdCache`, and the sender resolve and the
+ * permission route call it once per request. Errors as `callSlack`.
+ */
+export async function slackAuthTest(botToken: string): Promise<SlackAuthTestResult> {
+  const answer = await callSlack(botToken, 'auth.test')
+  if (!answer.ok) return answer
+  return {
+    ok: true,
+    userId: nonEmptyString(answer.body.user_id),
+    teamId: nonEmptyString(answer.body.team_id),
+    scopes: grantedScopes(answer.headers),
+  }
+}
+
+/**
+ * One `users.info` call for a Slack user: the user's `profile.email` (present
+ * only when the token holds `users:read.email`) and `user.team_id`. Errors as
+ * `callSlack`. Callers never log the body or the email.
+ */
+export async function slackUsersInfoEmail(
+  botToken: string,
+  userId: string
+): Promise<SlackUsersInfoEmailResult> {
+  const answer = await callSlack(botToken, 'users.info', new URLSearchParams({ user: userId }))
+  if (!answer.ok) return answer
+  const user = recordValue(answer.body.user)
+  const profile = recordValue(user?.profile)
+  return {
+    ok: true,
+    email: nonEmptyString(profile?.email),
+    teamId: nonEmptyString(user?.team_id),
+  }
 }
 
 export const SLACK_BOT_USER_ID_TTL_MS = 10 * 60_000
