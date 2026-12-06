@@ -16,6 +16,7 @@ import {
 } from './migrations/governedTraceRetentionHardening.js'
 import { migrationSessionBoundsSql } from './migrations/migrationExecutionPolicy.js'
 import {
+  EXTERNAL_CHANNEL_IDENTITIES_MIGRATION,
   LAST_DEV_MIGRATION_VERSION,
   applyPendingPr1Migrations,
 } from './migrations/migrationRunner.js'
@@ -3500,6 +3501,209 @@ async function applyControlAdminReplaceInviterAcceptGuard(db: DbClient): Promise
   `)
 }
 
+/**
+ * 0161: External channel identities (Slack email identity).
+ *
+ * - `external_channel_identities` maps one provider key (medium, Slack team or
+ *   Teams tenant, provider account) to exactly one user while active. `origin`
+ *   records how the link was made; `disabled_reason` is set exactly when
+ *   `disabled_at` is. `user_id` has no foreign key, as
+ *   `workflow_approval_medium_accounts.user_id` has none: a hard-deleted user's
+ *   disabled identity stays as history.
+ * - `external_channel_unmatched_senders` records senders the email lookup did
+ *   not match, per External channel ref and provider key.
+ * - `workflow_approval_medium_accounts.projected` marks account rows the email
+ *   link projects; code-confirmed rows keep the default `false`.
+ * - The active-account unique index excludes Slack; Slack gets its own unique
+ *   index that adds the channel ref, so one Slack account has one active row
+ *   per External channel.
+ * - `users_lower_email_idx` serves the case-insensitive email match.
+ *
+ * Backfill, Slack only (Teams rows are not read):
+ * 1. Earlier unlinks: for each Slack key that had disabled rows and no active
+ *    row before this migration, one disabled identity per user of those rows,
+ *    `retire` when that user is not active or no longer exists, else
+ *    `user_unlink`. Rows with no workspace form no key. It runs before step 2,
+ *    so a key whose only active row step 2 disables gets none.
+ * 2. Active Slack rows with no channel ref or no workspace cannot authorize;
+ *    they are disabled and any preferred pointer to them is cleared.
+ * 3. A Slack key with active rows of two users aborts the migration with the
+ *    number of such keys and no ids. The operator unlinks one and redeploys.
+ * 4. One active identity per Slack key with active rows, `origin = 'code'`.
+ *
+ * Every statement runs in the runner's one transaction with the receipt, so a
+ * committed identity table means the backfill committed with it. A rerun
+ * (receipt deleted) finds the table and re-applies only the idempotent DDL and
+ * grants: rerunning step 1 would count the rows step 2 disabled as earlier
+ * unlinks.
+ */
+async function applyExternalChannelIdentitiesSchema(db: DbClient): Promise<void> {
+  const existing = await db.query(
+    `SELECT to_regclass('public.external_channel_identities') IS NOT NULL AS present`
+  )
+  const backfilled = (existing.rows[0] as { present: boolean } | undefined)?.present === true
+
+  await db.query(`
+    CREATE TABLE IF NOT EXISTS external_channel_identities (
+      id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+      user_id UUID NOT NULL,
+      medium TEXT NOT NULL CHECK (medium IN ('slack', 'teams')),
+      provider_scope_id TEXT NOT NULL,
+      provider_account_id TEXT NOT NULL,
+      origin TEXT NOT NULL CHECK (origin IN ('email', 'code')),
+      created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+      disabled_at TIMESTAMPTZ NULL,
+      disabled_reason TEXT NULL
+        CHECK (disabled_reason IN ('user_unlink', 'admin_removal', 'retire')),
+      CONSTRAINT external_channel_identities_disabled_reason_state
+        CHECK ((disabled_at IS NULL) = (disabled_reason IS NULL))
+    );
+
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_eci_active_provider_key
+      ON external_channel_identities (medium, provider_scope_id, provider_account_id)
+      WHERE disabled_at IS NULL;
+
+    CREATE TABLE IF NOT EXISTS external_channel_unmatched_senders (
+      communication_channel_ref TEXT NOT NULL,
+      medium TEXT NOT NULL CHECK (medium IN ('slack', 'teams')),
+      provider_scope_id TEXT NOT NULL,
+      provider_account_id TEXT NOT NULL,
+      provider_email TEXT NULL,
+      attempt_count INTEGER NOT NULL CHECK (attempt_count > 0),
+      first_seen_at TIMESTAMPTZ NOT NULL,
+      last_seen_at TIMESTAMPTZ NOT NULL,
+      looked_up_at TIMESTAMPTZ NOT NULL,
+      PRIMARY KEY (communication_channel_ref, medium, provider_scope_id, provider_account_id)
+    );
+
+    ALTER TABLE workflow_approval_medium_accounts
+      ADD COLUMN IF NOT EXISTS projected BOOLEAN NOT NULL DEFAULT false;
+
+    DROP INDEX IF EXISTS idx_wama_active_provider_identity;
+    CREATE UNIQUE INDEX idx_wama_active_provider_identity
+      ON workflow_approval_medium_accounts (
+        medium,
+        provider_user_id,
+        COALESCE(provider_workspace_id, ''),
+        COALESCE(provider_channel_id, '')
+      )
+      WHERE disabled_at IS NULL AND medium <> 'slack';
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_wama_active_provider_channel_identity
+      ON workflow_approval_medium_accounts (
+        medium,
+        provider_user_id,
+        COALESCE(provider_workspace_id, ''),
+        COALESCE(provider_channel_id, ''),
+        COALESCE(communication_channel_ref, '')
+      )
+      WHERE disabled_at IS NULL AND medium = 'slack';
+
+    CREATE INDEX IF NOT EXISTS users_lower_email_idx ON users (lower(email));
+
+    REVOKE ALL PRIVILEGES ON TABLE external_channel_identities, external_channel_unmatched_senders
+      FROM PUBLIC;
+    REVOKE ALL PRIVILEGES ON TABLE external_channel_identities, external_channel_unmatched_senders
+      FROM trace_maintenance_runtime, workflow_recipes_runtime;
+    GRANT SELECT, INSERT, UPDATE, DELETE
+      ON TABLE external_channel_identities, external_channel_unmatched_senders
+      TO control_api_runtime;
+    REVOKE TRUNCATE, REFERENCES, TRIGGER
+      ON TABLE external_channel_identities, external_channel_unmatched_senders
+      FROM control_api_runtime;
+  `)
+
+  if (backfilled) return
+
+  // Step 1, read before step 2's disables.
+  await db.query(`
+    WITH slack_rows AS (
+      SELECT user_id, provider_workspace_id, provider_user_id, created_at, disabled_at
+        FROM workflow_approval_medium_accounts
+       WHERE medium = 'slack'
+         AND provider_workspace_id IS NOT NULL
+    ),
+    unlinked_keys AS (
+      SELECT provider_workspace_id, provider_user_id
+        FROM slack_rows
+       GROUP BY provider_workspace_id, provider_user_id
+      HAVING bool_and(disabled_at IS NOT NULL)
+    ),
+    unlinked_users AS (
+      SELECT rows.user_id,
+             rows.provider_workspace_id,
+             rows.provider_user_id,
+             MIN(rows.created_at) AS created_at,
+             MAX(rows.disabled_at) AS disabled_at
+        FROM slack_rows rows
+        JOIN unlinked_keys USING (provider_workspace_id, provider_user_id)
+       GROUP BY rows.user_id, rows.provider_workspace_id, rows.provider_user_id
+    )
+    INSERT INTO external_channel_identities (
+      user_id, medium, provider_scope_id, provider_account_id, origin,
+      created_at, disabled_at, disabled_reason
+    )
+    SELECT unlinked.user_id,
+           'slack',
+           unlinked.provider_workspace_id,
+           unlinked.provider_user_id,
+           'code',
+           unlinked.created_at,
+           unlinked.disabled_at,
+           CASE WHEN users.lifecycle_state = 'active' THEN 'user_unlink' ELSE 'retire' END
+      FROM unlinked_users unlinked
+      LEFT JOIN users ON users.id = unlinked.user_id;
+  `)
+
+  // Step 2.
+  await db.query(`
+    WITH disabled AS (
+      UPDATE workflow_approval_medium_accounts
+         SET disabled_at = now(), updated_at = now()
+       WHERE medium = 'slack'
+         AND disabled_at IS NULL
+         AND (communication_channel_ref IS NULL OR provider_workspace_id IS NULL)
+      RETURNING id
+    )
+    UPDATE user_notification_preferences
+       SET preferred_account_id = NULL, updated_at = now()
+     WHERE preferred_account_id = ANY(ARRAY(SELECT id FROM disabled));
+  `)
+
+  // Step 3: the database raises, so the abort and its count need no read back.
+  await db.query(`
+    DO $$
+    DECLARE
+      conflicting_keys integer;
+    BEGIN
+      SELECT COUNT(*) INTO conflicting_keys
+        FROM (
+          SELECT 1
+            FROM workflow_approval_medium_accounts
+           WHERE medium = 'slack'
+             AND disabled_at IS NULL
+           GROUP BY provider_workspace_id, provider_user_id
+          HAVING COUNT(DISTINCT user_id) > 1
+        ) conflicting;
+      IF conflicting_keys > 0 THEN
+        RAISE EXCEPTION '${EXTERNAL_CHANNEL_IDENTITIES_MIGRATION} aborted: % Slack account(s) have active approval-medium rows of more than one user. Unlink the Slack medium of all but one user per Slack account (admin unlink), then redeploy; see docs/how-to/connect-slack.md', conflicting_keys;
+      END IF;
+    END
+    $$;
+  `)
+
+  // Step 4.
+  await db.query(`
+    INSERT INTO external_channel_identities (
+      user_id, medium, provider_scope_id, provider_account_id, origin, created_at
+    )
+    SELECT user_id, 'slack', provider_workspace_id, provider_user_id, 'code', MIN(created_at)
+      FROM workflow_approval_medium_accounts
+     WHERE medium = 'slack'
+       AND disabled_at IS NULL
+     GROUP BY user_id, provider_workspace_id, provider_user_id;
+  `)
+}
+
 // Exported (read-only) as the canonical migration registry, and so the
 // migration-order invariant test can assert the array is monotonic by
 // version-string. initDb applies every version up to and including
@@ -6801,6 +7005,12 @@ export const CONTROL_API_MIGRATIONS: DbMigration[] = [
     // Its foreign key to users needs a lock on users, as 0159's does.
     version: OIDC_DESKTOP_SIGN_IN_MIGRATION,
     apply: applyOidcDesktopSignInSchema,
+    lockRetries: 2,
+  },
+  {
+    // users_lower_email_idx needs a lock on users, as 0159's and 0160's do.
+    version: EXTERNAL_CHANNEL_IDENTITIES_MIGRATION,
+    apply: applyExternalChannelIdentitiesSchema,
     lockRetries: 2,
   },
 ]
