@@ -2,7 +2,12 @@
  * Issue #1640 R1-L20 (L20-M): model-based test of the session suspend/release
  * key. `fc.commands` drives enqueues, decisions, cancels and cold boots over
  * two channel senders, one rpc sender, two origin-less cron jobs and one
- * origin-backed cron job; `fc.scheduler()` orders the LLM stub and the identity
+ * origin-backed cron job, plus the CommunicationChannel lanes of C6.3b (X25, X26):
+ * a Telegram group through CC A' and CC B' and a Slack conversation of workspace W
+ * through CC A and CC B. `Deny403` and `Unlink` reach the real
+ * `handleProviderMessageAuthorization` with the resolve client (PWC) mocked at
+ * its boundary; `SameEvent` delivers one provider event through CC A and CC B.
+ * `fc.scheduler()` orders the LLM stub and the identity
  * resolver, so a completion, a suspension and a release interleave across keys.
  *
  * Real `AgentStateMachine`, `TaskExecutor`, `ConversationManager`,
@@ -33,23 +38,43 @@ import {
   makeSqliteStore,
 } from '../core/conversation/persistence/__tests__/testHelpers'
 import { SqliteColdStartLoader } from '../core/conversation/persistence/sqliteColdStartLoader'
+import { WorkflowBrokerRequestError } from '../core/tools/workflowBrokerClient'
 import { type ChatMessage, FinishReason } from '../core/types'
 import { TaskLifecycle } from '../lifecycle/taskLifecycle'
+import { handleProviderMessageAuthorization, mainRpcTestSeams } from '../main'
 import { IncomingMessageHandler, type PendingTaskEntry } from '../messageHandler'
 import { MessageQueue } from '../queue/messageQueue'
 import type { Task } from '../queue/types'
 import { ResultStore } from '../resultStore'
-import type { IncomingMessage, ProviderIdentity } from '../server/types'
-import { SessionProcessor, resolveCanonicalSessionKey } from '../session'
+import type { IncomingMessage, MessageResponse, ProviderIdentity } from '../server/types'
+import { SessionProcessor } from '../session'
+import { parseSessionKey } from '../session/types'
+import { resolveProviderWorkflowCallerContext } from '../workflow/providerWorkflowCallerContextClient'
+import { deriveUserKey, deriveUserKeyFromSessionKey } from '../workspace/userKey'
 
-type ChannelLane = 'ch0' | 'ch1'
+// The resolve client is the HTTP boundary of the authorize handler (C6.3b).
+vi.mock('../workflow/providerWorkflowCallerContextClient', () => ({
+  resolveProviderWorkflowCallerContext: vi.fn(),
+}))
+
+type ChannelLane = 'ch0' | 'ch1' | 'ch0b' | 'sA' | 'sB'
 type CronLane = 'cron0' | 'cron1' | 'cronOrigin'
 type Lane = ChannelLane | 'rpc' | CronLane
 type Plan = 'reply' | 'suspend'
 
-const LANES: readonly Lane[] = ['ch0', 'ch1', 'rpc', 'cron0', 'cron1', 'cronOrigin']
+const LANES: readonly Lane[] = [
+  'ch0',
+  'ch1',
+  'ch0b',
+  'sA',
+  'sB',
+  'rpc',
+  'cron0',
+  'cron1',
+  'cronOrigin',
+]
 const CRON_LANES: readonly CronLane[] = ['cron0', 'cron1', 'cronOrigin']
-const MARKER = /l20m-(ch0|ch1|rpc|cron0|cron1|cronOrigin)\b/
+const MARKER = /l20m-(ch0b|ch0|ch1|sA|sB|rpc|cron0|cron1|cronOrigin)\b/
 /** An origin-less cron turn carries its job id, not the job's task text. */
 const CRON_MARKER = /Scheduled task triggered: ([0-9a-f-]{36})/
 /** Approval-gated for channel and rpc tasks (cron tasks are exempt from the interactive gate). */
@@ -60,24 +85,54 @@ const LINKED_USER = 'linked-l20m'
 const CHANNELS: Record<ChannelLane, { sender: string; chat: string }> = {
   ch0: { sender: 'tg-l20m-1', chat: 'chat-l20m-1' },
   ch1: { sender: 'tg-l20m-2', chat: 'chat-l20m-2' },
+  // ch0's conversation, delivered through a second CommunicationChannel (X25).
+  ch0b: { sender: 'tg-l20m-1', chat: 'chat-l20m-1' },
+  // One Slack conversation of workspace W through CC A and CC B (C6.3b).
+  sA: { sender: 'U-l20m-s', chat: 'C-l20m-s' },
+  sB: { sender: 'U-l20m-s', chat: 'C-l20m-s' },
 }
+const SLACK_WORKSPACE = 'W-l20m'
+const MEDIUM_OF: Record<ChannelLane, 'telegram' | 'slack'> = {
+  ch0: 'telegram',
+  ch1: 'telegram',
+  ch0b: 'telegram',
+  sA: 'slack',
+  sB: 'slack',
+}
+/** The CommunicationChannel each channel lane's messages arrive through. */
+const CC_OF: Record<ChannelLane, string> = {
+  ch0: 'telegram-bot',
+  ch1: 'telegram-bot',
+  ch0b: 'telegram-bot-b',
+  sA: 'slack-bot',
+  sB: 'slack-bot-b',
+}
+const isChannelLane = (lane: Lane): lane is ChannelLane =>
+  lane === 'ch0' || lane === 'ch1' || lane === 'ch0b' || lane === 'sA' || lane === 'sB'
 const RPC = { sender: 'rpc-l20m-user', channelId: 'rpc-l20m' }
 /** Origin of the origin-backed cron job: an external channel, with its own sender and chat. */
 const CRON_ORIGIN = {
   channelType: 'telegram',
   channelId: 'chat-l20m-cron',
   sender: 'tg-l20m-cron',
+  // cronManage.ts copies the creating message's CommunicationChannel target (X25, R141).
+  providerTarget: {
+    hostRef: 'ns/host-l20m',
+    communicationChannelNamespace: 'channels',
+    communicationChannelName: 'telegram-bot',
+  },
 } as const
 
 function identity(lane: ChannelLane): ProviderIdentity {
   return {
-    medium: 'telegram',
+    medium: MEDIUM_OF[lane],
     providerUserId: CHANNELS[lane].sender,
+    ...(MEDIUM_OF[lane] === 'slack' ? { providerWorkspaceId: SLACK_WORKSPACE } : {}),
     providerChannelId: CHANNELS[lane].chat,
     providerTarget: {
       hostRef: 'ns/host-l20m',
       communicationChannelNamespace: 'channels',
-      communicationChannelName: 'telegram-bot',
+      communicationChannelName: CC_OF[lane],
     },
   }
 }
@@ -111,6 +166,12 @@ interface Model {
   /** Tasks cancelled by a command. */
   cancelled: Set<string>
   taskKeys: Map<string, string>
+  /** Channel lanes whose records a reconcile ended (no further message is sent through them). */
+  revoked: Set<ChannelLane>
+  /** Tasks a reconcile ended. */
+  revokedTasks: Set<string>
+  /** Keys that held a record when a reconcile ended it: their session is ended. */
+  endedKeys: Set<string>
 }
 
 interface Runtime {
@@ -120,7 +181,7 @@ interface Runtime {
   lifecycle: TaskLifecycle
   sessionProcessor: SessionProcessor
   scheduler: CronScheduler
-  send: (msg: IncomingMessage) => void
+  send: (msg: IncomingMessage) => Promise<MessageResponse | undefined>
   /** `[task id, key passed to releaseSuspendedSession]`, in call order. */
   releases: Array<{ taskId: string; key: string }>
   failures: Array<{ taskId: string; message: string }>
@@ -145,6 +206,8 @@ interface Real {
   asyncErrors: string[]
   counter: number
   suspensions: number
+  /** Each SameEvent: the first delivery's task and the second delivery's response. */
+  sameEvents: Array<{ firstTaskId: string; response?: MessageResponse }>
   rt: Runtime
 }
 
@@ -179,21 +242,16 @@ function processorInternals(processor: SessionProcessor) {
 }
 
 function laneKey(m: Model, lane: Lane): string {
-  if (lane === 'ch0' || lane === 'ch1') {
-    return resolveCanonicalSessionKey({
-      sender: CHANNELS[lane].sender,
-      channelType: 'telegram',
-      channelId: CHANNELS[lane].chat,
-    })
+  if (isChannelLane(lane)) {
+    // X25: the session of the turn's CommunicationChannel.
+    return `${CHANNELS[lane].sender}:${MEDIUM_OF[lane]}:${CHANNELS[lane].chat}|cc=channels/${CC_OF[lane]}:default`
   }
   if (lane === 'rpc') {
-    return resolveCanonicalSessionKey({
-      sender: RPC.sender,
-      channelType: 'rpc',
-      channelId: RPC.channelId,
-    })
+    return `${RPC.sender}:rpc:${RPC.channelId}:default`
   }
-  if (lane === 'cronOrigin') return resolveCanonicalSessionKey(CRON_ORIGIN)
+  // The origin carries its CommunicationChannel target: the origin CC's session (R141).
+  if (lane === 'cronOrigin')
+    return `${CRON_ORIGIN.sender}:telegram:${CRON_ORIGIN.channelId}|cc=channels/telegram-bot:default`
   const jobId = m.jobs[lane]
   if (!jobId) throw new Error(`no job for ${lane} in this runtime`)
   return `system:cron:${jobId}:default`
@@ -212,7 +270,7 @@ const CRON_KEY_USER = 'system'
  * user is parsed from the persisted key, the user part of the key built above.
  */
 function decisionUser(m: Model, task: ModelTask): string {
-  if (task.lane === 'ch0' || task.lane === 'ch1') return CHANNELS[task.lane].sender
+  if (isChannelLane(task.lane)) return CHANNELS[task.lane].sender
   if (task.lane === 'rpc') return RPC.sender
   if (task.lane === 'cronOrigin') return CRON_ORIGIN.sender
   return task.gen === m.gen ? CRON_DECISION_USER : CRON_KEY_USER
@@ -421,22 +479,27 @@ function buildRuntime(real: Omit<Real, 'rt'>): Runtime {
     return (failTask as (...args: unknown[]) => void)(task, error, ...rest)
   })
 
-  const send = (msg: IncomingMessage) => {
-    void new IncomingMessageHandler(msg, {
-      messageQueue: queue,
-      agent,
-      pendingTaskResults,
-      getModel: () => 'gpt-4o',
-      sanitizeAttachments: a => a,
-      sessionProcessor,
-      taskLifecycle: lifecycle,
-    })
-      .execute()
-      // Not awaited: the turn ends under the scheduler. A rejection is
-      // recorded and fails the run at the next rest.
-      .catch((error: unknown) => {
-        real.asyncErrors.push(`execute: ${String(error)}`)
+  // The authorize handler reconciles through main.ts's agent.
+  mainRpcTestSeams.setAgent(agent)
+  const send = (msg: IncomingMessage): Promise<MessageResponse | undefined> => {
+    return (
+      new IncomingMessageHandler(msg, {
+        messageQueue: queue,
+        agent,
+        pendingTaskResults,
+        getModel: () => 'gpt-4o',
+        sanitizeAttachments: a => a,
+        sessionProcessor,
+        taskLifecycle: lifecycle,
       })
+        .execute()
+        // Not awaited: the turn ends under the scheduler. A rejection is
+        // recorded and fails the run at the next rest.
+        .catch((error: unknown) => {
+          real.asyncErrors.push(`execute: ${String(error)}`)
+          return undefined
+        })
+    )
   }
   return { ...runtime, sessionProcessor, scheduler, send } as Runtime
 }
@@ -521,6 +584,7 @@ function checkInvariants(m: Model, real: Real): void {
   for (const [key, queue] of processor.sessionQueues) {
     if (queue.length > 0) expect(waitingKeys).toContain(key)
   }
+  checkSessionPerCc(m, real)
   if (real.approvalTimeout !== undefined) return
 
   // L-1, L-2 and S-1 against the reference model. S-1: the key of an approval
@@ -543,7 +607,76 @@ function checkInvariants(m: Model, real: Real): void {
   // S-5: no dispatched task met a conversation that was not idle; the only
   // failures are the ones planned before a conversation exists (R26).
   expect(real.rt.failures.filter(f => /Cannot start turn/.test(f.message))).toEqual([])
-  expect(real.rt.failures.filter(f => !m.identityFailures.has(f.taskId))).toEqual([])
+  expect(
+    real.rt.failures.filter(f => !m.identityFailures.has(f.taskId) && !m.revokedTasks.has(f.taskId))
+  ).toEqual([])
+}
+
+/** Runs in which CC A and CC B of one conversation both admitted a turn (C6.3b witness). */
+const x25Witness = { runsWithTwoCcs: 0 }
+
+/**
+ * C6.3b, C4 "Session per CC (X25)" and "Two-bots", at rest, from the SQLite rows:
+ * every session row's key carries its `channel_id` column (R139); no session
+ * holds turns admitted through two CommunicationChannels; each per-CC key gives
+ * the user key of its sender and medium (R144).
+ */
+function checkSessionPerCc(m: Model, real: Real): void {
+  const db = real.rt.storeHandle.worker.db
+  const rows = db
+    .prepare('SELECT id, session_key, user_id, channel_type, channel_id FROM sessions')
+    .all() as Array<{
+    id: string
+    session_key: string
+    user_id: string
+    channel_type: string
+    channel_id: string
+  }>
+  const lanesOfSession = new Map<string, Set<string>>()
+  for (const turn of db
+    .prepare("SELECT session_id, content FROM messages WHERE role = 'user'")
+    .all() as Array<{ session_id: string; content: string | null }>) {
+    const lane = turn.content?.match(MARKER)?.[1]
+    if (!lane) continue
+    const lanes = lanesOfSession.get(turn.session_id) ?? new Set<string>()
+    lanes.add(lane)
+    lanesOfSession.set(turn.session_id, lanes)
+  }
+  let ccA = false
+  let ccB = false
+  for (const row of rows) {
+    if (row.channel_type === 'telegram' || row.channel_type === 'slack') {
+      expect(parseSessionKey(row.session_key)?.channelId).toBe(row.channel_id)
+      expect(deriveUserKeyFromSessionKey(row.session_key)).toBe(
+        deriveUserKey(row.user_id, row.channel_type)
+      )
+    }
+    const lanes = lanesOfSession.get(row.id) ?? new Set<string>()
+    expect(lanes.has('ch0') && lanes.has('ch0b')).toBe(false)
+    expect(lanes.has('sA') && lanes.has('sB')).toBe(false)
+    if (lanes.has('ch0')) {
+      ccA = true
+      expect(row.channel_id).toBe(`${CHANNELS.ch0.chat}|cc=channels/telegram-bot`)
+    }
+    if (lanes.has('ch0b')) {
+      ccB = true
+      expect(row.channel_id).toBe(`${CHANNELS.ch0b.chat}|cc=channels/telegram-bot-b`)
+    }
+  }
+  if (ccA && ccB) x25Witness.runsWithTwoCcs++
+  // X26 (R134, R132): every session that held a record a reconcile ended is ended.
+  for (const key of m.endedKeys) {
+    const row = rows.find(r => r.session_key === key)
+    expect(row).toBeDefined()
+    expect(
+      (db.prepare('SELECT state FROM sessions WHERE id = ?').get(row!.id) as { state: string })
+        .state
+    ).toBe('ended')
+  }
+  // R147: the second delivery of one event attached to the first task.
+  for (const event of real.sameEvents) {
+    expect(event.response?.taskId).toBe(event.firstTaskId)
+  }
 }
 
 /** Record the task the production enqueue line just queued, and its key. */
@@ -571,10 +704,15 @@ class EnqueueCmd implements fc.AsyncCommand<Model, Real> {
       const waiting = m.keys.get(laneKey(m, this.lane))?.waiting
       if (waiting && waiting.gen !== m.gen) return false
     }
+    if (isChannelLane(this.lane) && m.revoked.has(this.lane)) return false
     // Only an external-channel message passes the pre-session identity gate.
-    return this.plan !== 'identity_fail' || this.lane === 'ch0' || this.lane === 'ch1'
+    return this.plan !== 'identity_fail' || isChannelLane(this.lane)
   }
   async run(m: Model, real: Real): Promise<void> {
+    await this.runWithMessageId(m, real)
+  }
+  /** Runs the enqueue and returns the delivery's messageId. */
+  async runWithMessageId(m: Model, real: Real): Promise<string> {
     const lane = this.lane
     const n = real.counter++
     if (lane === 'cron0' || lane === 'cron1' || lane === 'cronOrigin') {
@@ -585,7 +723,9 @@ class EnqueueCmd implements fc.AsyncCommand<Model, Real> {
           '0 * * * *',
           `run l20m-${lane}`,
           undefined,
-          lane === 'cronOrigin' ? { ...CRON_ORIGIN } : undefined
+          lane === 'cronOrigin'
+            ? { ...CRON_ORIGIN, providerTarget: { ...CRON_ORIGIN.providerTarget } }
+            : undefined
         )
         if (!job) throw new Error('createJob returned null')
         m.jobs[lane] = job.id
@@ -607,10 +747,10 @@ class EnqueueCmd implements fc.AsyncCommand<Model, Real> {
     const messageId = `m-l20m-${n}`
     if (this.plan === 'identity_fail') real.transientMessageIds.add(messageId)
     const { taskId, key } = captureEnqueue(real, () => {
-      if (lane === 'ch0' || lane === 'ch1') {
+      if (isChannelLane(lane)) {
         real.rt.send({
           content: `Hello l20m-${lane} n${n}`,
-          channelType: 'telegram',
+          channelType: MEDIUM_OF[lane],
           channelId: CHANNELS[lane].chat,
           sender: CHANNELS[lane].sender,
           timestamp: new Date().toISOString(),
@@ -641,6 +781,7 @@ class EnqueueCmd implements fc.AsyncCommand<Model, Real> {
     if (this.plan === 'identity_fail') m.identityFailures.add(taskId)
     modelKey(m, key).queue.push(task)
     advance(m, key)
+    return messageId
   }
   toString(): string {
     return `Enqueue(${this.lane}, ${this.plan})`
@@ -760,6 +901,140 @@ class CancelRunningCmd implements fc.AsyncCommand<Model, Real> {
   }
 }
 
+/**
+ * Ends, in the model, every task of the given lanes' keys, as the reconcile
+ * ends their records; returns how many it ended.
+ */
+function endLaneTasks(m: Model, lanes: readonly ChannelLane[]): number {
+  let ended = 0
+  for (const lane of lanes) {
+    const key = laneKey(m, lane)
+    const k = m.keys.get(key)
+    if (!k) continue
+    const tasks = [...(k.waiting ? [k.waiting] : []), ...k.queue]
+    for (const task of tasks) m.revokedTasks.add(task.taskId)
+    if (tasks.length > 0) m.endedKeys.add(key)
+    ended += tasks.length
+    k.waiting = null
+    k.queue = []
+  }
+  for (const lane of lanes) m.revoked.add(lane)
+  return ended
+}
+
+/** Reconciles that ended at least one record, and revokes issued (C6.3b witness). */
+const reconcileWitness = { endingRecords: 0, revokes: 0 }
+
+/**
+ * A 403 `communication_channel_access_denied` for one CommunicationChannel,
+ * answered by the resolve client to the real authorize handler (X26). The
+ * filter carries the CC's ref: only that CC's records end. On Telegram the
+ * workspace-or-target key is the CC itself; on Slack both CCs share workspace W,
+ * so the ref alone separates them.
+ */
+class Deny403Cmd implements fc.AsyncCommand<Model, Real> {
+  constructor(readonly lane: ChannelLane) {}
+  check(m: Model): boolean {
+    return !m.revoked.has(this.lane)
+  }
+  async run(m: Model, real: Real): Promise<void> {
+    await settle(real)
+    checkInvariants(m, real)
+    const pwc = vi.mocked(resolveProviderWorkflowCallerContext)
+    pwc.mockReset()
+    // control-api's refusal: user-approval-requests.routes.ts answers 403 with this code.
+    pwc.mockRejectedValueOnce(
+      new WorkflowBrokerRequestError(403, 'communication_channel_access_denied', 'denied')
+    )
+    const answer = await handleProviderMessageAuthorization({
+      providerIdentity: identity(this.lane),
+    })
+    expect(answer).toEqual({ authorized: false, reason: 'unresolved' })
+    // Witness: the handler asked the resolve client once.
+    expect(pwc).toHaveBeenCalledTimes(1)
+    reconcileWitness.revokes++
+    if (endLaneTasks(m, [this.lane]) > 0) reconcileWitness.endingRecords++
+    await settle(real)
+  }
+  toString(): string {
+    return `Deny403(${this.lane})`
+  }
+}
+
+/**
+ * A 404 `medium_account_not_found` for the Slack sender (T41 (iii) at model
+ * level): the filter has no CC ref, so the records of CC A and CC B end.
+ */
+class UnlinkCmd implements fc.AsyncCommand<Model, Real> {
+  check(m: Model): boolean {
+    return !m.revoked.has('sA') || !m.revoked.has('sB')
+  }
+  async run(m: Model, real: Real): Promise<void> {
+    await settle(real)
+    checkInvariants(m, real)
+    const pwc = vi.mocked(resolveProviderWorkflowCallerContext)
+    pwc.mockReset()
+    pwc.mockRejectedValueOnce(
+      new WorkflowBrokerRequestError(404, 'medium_account_not_found', 'not linked')
+    )
+    const answer = await handleProviderMessageAuthorization({ providerIdentity: identity('sA') })
+    expect(answer).toEqual({ authorized: false, reason: 'unresolved' })
+    expect(pwc).toHaveBeenCalledTimes(1)
+    reconcileWitness.revokes++
+    if (endLaneTasks(m, ['sA', 'sB']) > 0) reconcileWitness.endingRecords++
+    await settle(real)
+  }
+  toString(): string {
+    return 'Unlink'
+  }
+}
+
+/**
+ * One provider event (one `messageId`) delivered through CC A and then CC B
+ * (R147): the delivery dedupe key carries no CC, so the second delivery
+ * attaches to the first task and admits nothing.
+ */
+class SameEventCmd implements fc.AsyncCommand<Model, Real> {
+  private readonly first: EnqueueCmd
+  constructor(readonly plan: Plan) {
+    this.first = new EnqueueCmd('sA', plan)
+  }
+  check(m: Model): boolean {
+    return !m.revoked.has('sB') && this.first.check(m)
+  }
+  async run(m: Model, real: Real): Promise<void> {
+    const messageId = await this.first.runWithMessageId(m, real)
+    // The first delivery's task: the last task recorded under CC A's key.
+    const taskId = [...m.taskKeys].filter(([, key]) => key === laneKey(m, 'sA')).at(-1)![0]
+    const enqueue = vi.spyOn(real.rt.sessionProcessor, 'enqueue')
+    const entry: Real['sameEvents'][number] = { firstTaskId: taskId }
+    real.sameEvents.push(entry)
+    try {
+      void real.rt
+        .send({
+          content: `Hello l20m-sA ${messageId} again`,
+          channelType: 'slack',
+          channelId: CHANNELS.sB.chat,
+          sender: CHANNELS.sB.sender,
+          timestamp: new Date().toISOString(),
+          messageId,
+          hostRef: 'ns/host-l20m',
+          admittedLinkedUserId: LINKED_USER,
+          providerIdentity: identity('sB'),
+        })
+        .then(response => {
+          entry.response = response
+        })
+      expect(enqueue).toHaveBeenCalledTimes(0)
+    } finally {
+      enqueue.mockRestore()
+    }
+  }
+  toString(): string {
+    return `SameEvent(sA,sB, ${this.plan})`
+  }
+}
+
 class DrainCmd implements fc.AsyncCommand<Model, Real> {
   check(): boolean {
     return true
@@ -823,6 +1098,7 @@ function createReal(
     asyncErrors: [] as string[],
     counter: 0,
     suspensions: 0,
+    sameEvents: [] as Real['sameEvents'],
   }
   const real = { ...base, rt: undefined as unknown as Runtime } as Real
   real.rt = buildRuntime(real)
@@ -833,6 +1109,9 @@ function createReal(
     identityFailures: new Set(),
     cancelled: new Set(),
     taskKeys: new Map(),
+    revoked: new Set(),
+    revokedTasks: new Set(),
+    endedKeys: new Set(),
   }
   return { real, model }
 }
@@ -864,6 +1143,10 @@ function commandArb(withTimeout: boolean) {
       // The timeout run leaves cancels out: it checks L-1 and L-2 only.
       ...(withTimeout ? [] : [fc.nat({ max: 5 }).map(i => new CancelRunningCmd(i))]),
       fc.constant(new DrainCmd()),
+      // C6.3b (X25, X26): revokes and one event through two CCs.
+      fc.constantFrom<ChannelLane>('sA', 'sB', 'ch0', 'ch0b').map(lane => new Deny403Cmd(lane)),
+      fc.constant(new UnlinkCmd()),
+      fc.constantFrom<Plan>('suspend', 'reply').map(plan => new SameEventCmd(plan)),
       fc.constant(new ColdBootCmd()),
     ],
     { maxCommands: 14 }
@@ -929,19 +1212,30 @@ describe('R1-L20 · L20-M: session suspend/release key model', () => {
     expect(suspensions).toBe(1)
   })
 
-  it('keeps L-1, L-2, S-1, S-2 and S-5 at rest', { timeout: 600_000 }, async () => {
-    let runsWithSuspension = 0
-    await fc.assert(
-      fc.asyncProperty(fc.scheduler(), commandArb(false), async (s, cmds) => {
-        const real = await runModel(s, cmds, undefined)
-        // Vacuity guard: a run in which nothing suspended proves nothing.
-        fc.pre(real.suspensions > 0)
-        runsWithSuspension++
-      }),
-      { numRuns: 60, seed: 16400020 }
-    )
-    expect(runsWithSuspension).toBeGreaterThan(0)
-  })
+  it(
+    'keeps L-1, L-2, S-1, S-2, S-5 and the X25 session-per-CC predicates at rest',
+    { timeout: 600_000 },
+    async () => {
+      let runsWithSuspension = 0
+      x25Witness.runsWithTwoCcs = 0
+      reconcileWitness.endingRecords = 0
+      reconcileWitness.revokes = 0
+      await fc.assert(
+        fc.asyncProperty(fc.scheduler(), commandArb(false), async (s, cmds) => {
+          const real = await runModel(s, cmds, undefined)
+          // Vacuity guard: a run in which nothing suspended proves nothing.
+          fc.pre(real.suspensions > 0)
+          runsWithSuspension++
+        }),
+        { numRuns: 60, seed: 16400020 }
+      )
+      expect(runsWithSuspension).toBeGreaterThan(0)
+      // C6.3b witness: some runs admitted turns through both CCs of one conversation.
+      expect(x25Witness.runsWithTwoCcs).toBeGreaterThan(0)
+      // C6.3b witness: some revokes ended at least one record.
+      expect(reconcileWitness.endingRecords).toBeGreaterThan(0)
+    }
+  )
 
   it(
     'with the approval timeout armed, keeps L-1 and L-2 at rest',

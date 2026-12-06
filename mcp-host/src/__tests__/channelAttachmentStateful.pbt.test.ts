@@ -34,7 +34,7 @@ import { IncomingMessageHandler, type PendingTaskEntry } from '../messageHandler
 import { MessageQueue } from '../queue/messageQueue'
 import { ResultStore } from '../resultStore'
 import type { IncomingMessage, ProviderIdentity } from '../server/types'
-import { SessionProcessor, resolveCanonicalSessionKey } from '../session'
+import { SessionProcessor } from '../session'
 import { resolveVisualDeliveryLimits } from '../visualInput/deliveryLimits'
 import { channelAttachmentStoreDir, putTestBuffer } from './channelAttachmentTestHelpers'
 
@@ -140,11 +140,8 @@ const PROVIDER_USER = 'pbt-u1'
 const CHANNEL_C1 = 'C1-pbt'
 const CHANNEL_C2 = 'C2-pbt'
 const WORKSPACE_W1 = 'W1-pbt'
-const SESSION_KEY_C1 = resolveCanonicalSessionKey({
-  sender: PROVIDER_USER,
-  channelType: 'slack',
-  channelId: CHANNEL_C1,
-})
+// X25: the session of pbtIdentity's CommunicationChannel (channels/slack-pbt).
+const SESSION_KEY_C1 = `${PROVIDER_USER}:slack:${CHANNEL_C1}|cc=channels/slack-pbt:default`
 
 function pbtIdentity(channelId = CHANNEL_C1): ProviderIdentity {
   return {

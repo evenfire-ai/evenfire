@@ -223,12 +223,9 @@ async function createHarness(opts: {
     const channelId = params.channelId ?? 'chat-101'
     const sender = params.sender ?? 'tg-user-1'
     const linkedUserId = params.linkedUserId ?? linkedMap[sender] ?? 'linked-user-a'
-    const sessionKey = resolveCanonicalSessionKey({
-      sender,
-      channelType,
-      channelId,
-      threadId: params.sessionThreadId,
-    })
+    // X25: the session of the identity's CommunicationChannel (channels/chan-<medium>).
+    // Callers ingest Telegram and Slack files only, so no Teams normalisation applies.
+    const sessionKey = `${sender}:${channelType}:${channelId}|cc=channels/chan-${channelType}:${params.sessionThreadId ?? 'default'}`
     const put = await putTestBuffer(attachmentStore, {
       bytes: params.bytes,
       linkedUserId,
@@ -412,11 +409,7 @@ describe('Channel attachment continuity, formats, titles, cold restart & limits 
       expect(turn1.response).toContain('file_too_large')
 
       // S46: Persisted non-empty "[User attached 2 file(s)]" marker in RAM and SQLite.
-      const sessionKey = resolveCanonicalSessionKey({
-        sender: 'tg-user-1',
-        channelType: 'telegram',
-        channelId: 'chat-101',
-      })
+      const sessionKey = 'tg-user-1:telegram:chat-101|cc=channels/chan-telegram:default'
       const conv = harness.agent.getConversationManager().getSessionByKey(sessionKey)!
       expect(conv.state).toBe(ConversationState.Idle)
       expect(conv.activeTaskId).toBeUndefined()
@@ -788,11 +781,7 @@ describe('Channel attachment continuity, formats, titles, cold restart & limits 
       // Turn 1: attachment-only -> title MUST remain null in RAM and SQLite.
       const t1 = await harness.sendChannelMessage({ content: '', channelAttachmentIds: [file1] })
       expect(t1.success).toBe(true)
-      const sessionKey = resolveCanonicalSessionKey({
-        sender: 'tg-user-1',
-        channelType: 'telegram',
-        channelId: 'chat-101',
-      })
+      const sessionKey = 'tg-user-1:telegram:chat-101|cc=channels/chan-telegram:default'
       const convAfterT1 = harness.agent.getConversationManager().getSessionByKey(sessionKey)!
       expect(convAfterT1.title).toBeUndefined()
       const dbTitle1 = harness.storeHandle.worker.db
@@ -1192,11 +1181,7 @@ describe('Channel attachment continuity, formats, titles, cold restart & limits 
       expect(turn1.success).toBe(true)
       expect(turn1.response).toContain('valid.txt')
 
-      const sessionKey = resolveCanonicalSessionKey({
-        sender: 'tg-user-1',
-        channelType: 'telegram',
-        channelId: 'chat-101',
-      })
+      const sessionKey = 'tg-user-1:telegram:chat-101|cc=channels/chan-telegram:default'
       const conv = harness.agent.getConversationManager().getSessionByKey(sessionKey)!
       expect(conv.turns[0]!.user_input).toBe('[User attached 1 file(s)]')
 

@@ -1,8 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import {
-  sessionPartsFromPrefixedKey,
-  userIdFromStructuredSessionKey,
-} from '../sessionKeyParts'
+import { sessionPartsFromPrefixedKey, userIdFromStructuredSessionKey } from '../sessionKeyParts'
 
 describe('sessionPartsFromPrefixedKey', () => {
   it('preserves scoped chat ids when the explicit agent matches the prefix', () => {
@@ -64,6 +61,46 @@ describe('userIdFromStructuredSessionKey', () => {
         channelType: null,
         channelId: 'agent-x',
         threadId: 'chat-1',
+      })
+    ).toBeNull()
+  })
+})
+
+describe('T45 (X25): the SQLite projection of a per-CommunicationChannel key', () => {
+  it('recovers the owner when the channel_id column carries the same |cc= suffix as the key', () => {
+    expect(
+      userIdFromStructuredSessionKey({
+        sessionKey: 'U1:slack:C1|cc=channels/cc-a:1700.1',
+        channelType: 'slack',
+        channelId: 'C1|cc=channels/cc-a',
+        threadId: '1700.1',
+      })
+    ).toBe('U1')
+    expect(
+      userIdFromStructuredSessionKey({
+        sessionKey: '29:aad-1:teams:19:room@thread.tacv2|cc=channels/cc-a:default',
+        channelType: 'teams',
+        channelId: '19:room@thread.tacv2|cc=channels/cc-a',
+        threadId: null,
+      })
+    ).toBe('29:aad-1')
+  })
+
+  it('refuses a per-CC key whose channel_id column holds the base id or another CC', () => {
+    expect(
+      userIdFromStructuredSessionKey({
+        sessionKey: 'U1:slack:C1|cc=channels/cc-a:default',
+        channelType: 'slack',
+        channelId: 'C1',
+        threadId: null,
+      })
+    ).toBeNull()
+    expect(
+      userIdFromStructuredSessionKey({
+        sessionKey: 'U1:slack:C1|cc=channels/cc-a:default',
+        channelType: 'slack',
+        channelId: 'C1|cc=channels/cc-b',
+        threadId: null,
       })
     ).toBeNull()
   })

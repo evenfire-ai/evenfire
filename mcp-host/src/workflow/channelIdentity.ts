@@ -1,5 +1,6 @@
 import { WorkflowBrokerRequestError } from '../core/tools/workflowBrokerClient'
 import type { ProviderIdentity } from '../server/types'
+import { communicationChannelRefOf } from '../session/types'
 
 export type ExternalChannelType = 'telegram' | 'slack' | 'teams'
 
@@ -110,6 +111,14 @@ export interface ChannelReconcileFilter {
   channelScope: string | null
   /** `null` = revoked (matches all in scope); string = resolved live user (matches `linkedUserId !== liveLinkedUserId`). */
   liveLinkedUserId: string | null
+  /**
+   * `<namespace>/<name>` of the denied CommunicationChannel. Set only for a
+   * `403 communication_channel_access_denied` (with `channelScope`), so the
+   * revoke ends the records of that CommunicationChannel and leaves those of
+   * another CommunicationChannel in the same provider conversation. Absent or
+   * `null` = every CommunicationChannel of the key.
+   */
+  communicationChannelRef?: string | null
 }
 
 export interface ChannelIdentityScopedRecord {
@@ -118,6 +127,18 @@ export interface ChannelIdentityScopedRecord {
   providerUserId?: string | null
   providerChannelId?: string | null
   linkedUserId?: string | null
+  /** `<namespace>/<name>` of the record's CommunicationChannel, or `null` when it names none. */
+  communicationChannelRef?: string | null
+}
+
+/**
+ * The CommunicationChannel ref of a record's provider identity: the same
+ * completeness test as the session channel id (`communicationChannelRefOf`).
+ */
+export function communicationChannelRefForIdentity(
+  identity: ProviderIdentity | undefined | null
+): string | null {
+  return communicationChannelRefOf(identity?.providerTarget)
 }
 
 /**
@@ -139,6 +160,12 @@ export function matchesChannelReconcileTarget(
   if (filter.channelScope !== null) {
     if (record.providerChannelId !== filter.channelScope) return false
   }
+
+  // CC-exact revoke: compared only when the filter names a CommunicationChannel;
+  // a record that names none still matches, as before the CC was recorded.
+  const filterRef = filter.communicationChannelRef ?? null
+  const recordRef = record.communicationChannelRef ?? null
+  if (filterRef !== null && recordRef !== null && recordRef !== filterRef) return false
 
   if (filter.liveLinkedUserId === null) {
     return true
