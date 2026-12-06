@@ -172,9 +172,9 @@ describeRealPostgres('External channel identity resolve (real PostgreSQL)', () =
   })
 
   afterAll(async () => {
-    config.workflowApprovalSlackApiRoot = previousRoot
-    await closeSlack?.()
     try {
+      config.workflowApprovalSlackApiRoot = previousRoot
+      await closeSlack?.()
       if (pool) await endPoolAndWaitForClients(pool)
       await adminPool.query(
         `SELECT pg_terminate_backend(pid) FROM pg_stat_activity
