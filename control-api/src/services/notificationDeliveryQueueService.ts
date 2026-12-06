@@ -813,7 +813,8 @@ export async function claimNotificationDeliveries(params: {
          -- channel (no providerBinding) — e.g. a recipe triggered by schedule
          -- or UI that requests approval mid-run. Routes to the user's preferred
          -- delivery instance (strict) or the most-recently-verified default.
-         -- Telegram-only: Slack routing is not fully developed yet, and a
+         -- Telegram-only: Slack is claimed only through a conversational
+         -- binding (the identity and compatibility branches above), and a
          -- Telegram approval WITHOUT a binding matches no other branch, so this
          -- does not overlap or change the conversational case 1.
          SELECT nd.id,
