@@ -15,7 +15,6 @@ vi.mock('../src/config.js', async () => {
   return {
     config: {
       ...actual.config,
-      sessionJwtPrivateKey: fixture.privateKey,
       adminJwtPrivateKey: fixture.privateKey,
     },
   }
