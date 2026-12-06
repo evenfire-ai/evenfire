@@ -275,6 +275,32 @@ describeRealPostgres('Slack approval delivery matched through identities (X23)',
     })
   }
 
+  function controlToken(hostRef: string): string {
+    const callerName = hostRef.slice(`${SANDBOX_NS}/`.length)
+    return issueMcpHostControlJwt(SANDBOX_NS, callerName, [hostRef], {
+      scopes: ['workflow:approval:resolve'],
+    }).token
+  }
+
+  function routeApp() {
+    const app = express()
+    app.use(express.json())
+    app.use(
+      createUserApprovalRequestsRoutes(
+        new MockGateway() as never,
+        new DirectRunAttributionBindingService(async work => {
+          const client = await pool.connect()
+          try {
+            return await work(client)
+          } finally {
+            client.release()
+          }
+        })
+      )
+    )
+    return app
+  }
+
   function scenario() {
     const id = suffix()
     return {
@@ -564,6 +590,81 @@ describeRealPostgres('Slack approval delivery matched through identities (X23)',
     expect(claimed.map(row => row.providerUserId)).toEqual(['U-OLDEST', 'U-OLDEST'])
   })
 
+  it('T26 (f): ack and fail through the real routes match the identity the claim delivered', async () => {
+    const s = scenario()
+    const userId = await createUser()
+    await createIdentity({ userId, workspaceId: s.workspaceId, accountId: 'U-ACK' })
+    const binding: Binding = {
+      medium: 'slack',
+      providerChannelId: s.channelId,
+      providerWorkspaceId: s.workspaceId,
+      communicationChannelRef: s.ref,
+    }
+    const acked = await requestedDelivery({ hostRef: s.hostRef, audience: { userId }, binding })
+    const failed = await requestedDelivery({ hostRef: s.hostRef, audience: { userId }, binding })
+    const token = controlToken(s.hostRef)
+    const app = routeApp()
+
+    const claimedResponse = await request(app)
+      .get('/workflow-approval-notifications/deliveries')
+      .query({
+        medium: 'slack',
+        providerWorkspaceId: s.workspaceId,
+        communicationChannelRef: s.ref,
+      })
+      .set('Authorization', `Bearer ${token}`)
+    expect(claimedResponse.status).toBe(200)
+    const claimed = claimedResponse.body.deliveries as Array<{
+      id: string
+      medium: string
+      providerUserId: string
+      providerChannelId: string
+      providerWorkspaceId: string
+    }>
+    expect(claimed.map(row => row.id).sort()).toEqual([acked, failed].sort())
+    const byId = new Map(claimed.map(row => [row.id, row]))
+    const fields = (id: string) => {
+      const row = byId.get(id)!
+      return {
+        medium: row.medium,
+        providerUserId: row.providerUserId,
+        providerChannelId: row.providerChannelId,
+        providerWorkspaceId: row.providerWorkspaceId,
+      }
+    }
+
+    const ack = await request(app)
+      .post(`/workflow-approval-notifications/deliveries/${acked}/ack`)
+      .send(fields(acked))
+      .set('Authorization', `Bearer ${token}`)
+    const fail = await request(app)
+      .post(`/workflow-approval-notifications/deliveries/${failed}/fail`)
+      .send({ ...fields(failed), error: 'slack_post_failed' })
+      .set('Authorization', `Bearer ${token}`)
+
+    expect(ack.status).toBe(204)
+    expect(fail.status).toBe(204)
+    const rows = await pool.query<{ id: string; status: string; attempts: number }>(
+      `SELECT id, status, attempts FROM notification_deliveries WHERE id = ANY($1::uuid[])`,
+      [[acked, failed]]
+    )
+    const state = new Map(rows.rows.map(row => [row.id, row]))
+    expect(state.get(acked)).toMatchObject({ status: 'sent', attempts: 1 })
+    expect(state.get(failed)).toMatchObject({ status: 'retrying', attempts: 1 })
+
+    await pool.query(
+      `UPDATE notification_deliveries SET next_attempt_at = now() - INTERVAL '1 minute' WHERE id = ANY($1::uuid[])`,
+      [[acked, failed]]
+    )
+    const reclaimed = await claimSlack({
+      ref: s.ref,
+      workspaceId: s.workspaceId,
+      hostRef: s.hostRef,
+    })
+    // The acked delivery is not re-posted; the failed one is retried.
+    expect(reclaimed.map(row => row.id)).toEqual([failed])
+  })
+
   it('T28: a Slack claim without a ref is refused; another Host gets nothing; a lapsed delivery stays unclaimed', async () => {
     const s = scenario()
     const userId = await createUser()
@@ -604,25 +705,8 @@ describeRealPostgres('Slack approval delivery matched through identities (X23)',
 
   it('T28: the claim route answers 400 communication_channel_ref_required for a Slack poll without a ref (old mcp-host contract)', async () => {
     const s = scenario()
-    const callerName = s.hostRef.slice(`${SANDBOX_NS}/`.length)
-    const token = issueMcpHostControlJwt(SANDBOX_NS, callerName, [s.hostRef], {
-      scopes: ['workflow:approval:resolve'],
-    }).token
-    const app = express()
-    app.use(express.json())
-    app.use(
-      createUserApprovalRequestsRoutes(
-        new MockGateway() as never,
-        new DirectRunAttributionBindingService(async work => {
-          const client = await pool.connect()
-          try {
-            return await work(client)
-          } finally {
-            client.release()
-          }
-        })
-      )
-    )
+    const token = controlToken(s.hostRef)
+    const app = routeApp()
 
     const refused = await request(app)
       .get('/workflow-approval-notifications/deliveries')
