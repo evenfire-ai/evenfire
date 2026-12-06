@@ -583,12 +583,16 @@ export async function listActiveSlackIdentities(
 /**
  * E5b: the caller unlinks one of its own active identities, which disables the
  * key (`user_unlink`). False when the identity is not the caller's or is not
- * active. Returns the disabled account rows for the association cleanup.
+ * active. Returns the key and its disabled account rows for the association
+ * cleanup.
  */
 export async function unlinkOwnSlackIdentity(params: {
   userId: string
   identityId: string
-}): Promise<Array<{ id: string; userId: string; providerChannelId: string | null }> | null> {
+}): Promise<{
+  key: SlackIdentityKey
+  rows: Array<{ id: string; userId: string; providerChannelId: string | null }>
+} | null> {
   return withTransaction(async db => {
     const result = await db.query(
       `SELECT provider_scope_id AS "providerScopeId",
@@ -600,7 +604,7 @@ export async function unlinkOwnSlackIdentity(params: {
     )
     const key = result.rows[0] as SlackIdentityKey | undefined
     if (!key) return null
-    return disableSlackIdentityKey(db, key, 'user_unlink')
+    return { key, rows: await disableSlackIdentityKey(db, key, 'user_unlink') }
   })
 }
 
