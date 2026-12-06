@@ -2,7 +2,8 @@
  * Issue #1640 R1-L20 (L20-M): model-based test of the session suspend/release
  * key. `fc.commands` drives enqueues, decisions, cancels and cold boots over
  * two channel senders, one rpc sender, two origin-less cron jobs and one
- * origin-backed cron job; `fc.scheduler()` orders the LLM stub and the identity
+ * origin-backed cron job, plus a second CommunicationChannel (CC B) of the first
+ * sender's conversation (C6.3b, X25); `fc.scheduler()` orders the LLM stub and the identity
  * resolver, so a completion, a suspension and a release interleave across keys.
  *
  * Real `AgentStateMachine`, `TaskExecutor`, `ConversationManager`,
@@ -41,15 +42,17 @@ import type { Task } from '../queue/types'
 import { ResultStore } from '../resultStore'
 import type { IncomingMessage, ProviderIdentity } from '../server/types'
 import { SessionProcessor } from '../session'
+import { parseSessionKey } from '../session/types'
+import { deriveUserKey, deriveUserKeyFromSessionKey } from '../workspace/userKey'
 
-type ChannelLane = 'ch0' | 'ch1'
+type ChannelLane = 'ch0' | 'ch1' | 'ch0b'
 type CronLane = 'cron0' | 'cron1' | 'cronOrigin'
 type Lane = ChannelLane | 'rpc' | CronLane
 type Plan = 'reply' | 'suspend'
 
-const LANES: readonly Lane[] = ['ch0', 'ch1', 'rpc', 'cron0', 'cron1', 'cronOrigin']
+const LANES: readonly Lane[] = ['ch0', 'ch1', 'ch0b', 'rpc', 'cron0', 'cron1', 'cronOrigin']
 const CRON_LANES: readonly CronLane[] = ['cron0', 'cron1', 'cronOrigin']
-const MARKER = /l20m-(ch0|ch1|rpc|cron0|cron1|cronOrigin)\b/
+const MARKER = /l20m-(ch0b|ch0|ch1|rpc|cron0|cron1|cronOrigin)\b/
 /** An origin-less cron turn carries its job id, not the job's task text. */
 const CRON_MARKER = /Scheduled task triggered: ([0-9a-f-]{36})/
 /** Approval-gated for channel and rpc tasks (cron tasks are exempt from the interactive gate). */
@@ -60,13 +63,29 @@ const LINKED_USER = 'linked-l20m'
 const CHANNELS: Record<ChannelLane, { sender: string; chat: string }> = {
   ch0: { sender: 'tg-l20m-1', chat: 'chat-l20m-1' },
   ch1: { sender: 'tg-l20m-2', chat: 'chat-l20m-2' },
+  // ch0's conversation, delivered through a second CommunicationChannel (X25).
+  ch0b: { sender: 'tg-l20m-1', chat: 'chat-l20m-1' },
 }
+/** The CommunicationChannel each channel lane's messages arrive through. */
+const CC_OF: Record<ChannelLane, string> = {
+  ch0: 'telegram-bot',
+  ch1: 'telegram-bot',
+  ch0b: 'telegram-bot-b',
+}
+const isChannelLane = (lane: Lane): lane is ChannelLane =>
+  lane === 'ch0' || lane === 'ch1' || lane === 'ch0b'
 const RPC = { sender: 'rpc-l20m-user', channelId: 'rpc-l20m' }
 /** Origin of the origin-backed cron job: an external channel, with its own sender and chat. */
 const CRON_ORIGIN = {
   channelType: 'telegram',
   channelId: 'chat-l20m-cron',
   sender: 'tg-l20m-cron',
+  // cronManage.ts copies the creating message's CommunicationChannel target (X25, R141).
+  providerTarget: {
+    hostRef: 'ns/host-l20m',
+    communicationChannelNamespace: 'channels',
+    communicationChannelName: 'telegram-bot',
+  },
 } as const
 
 function identity(lane: ChannelLane): ProviderIdentity {
@@ -77,7 +96,7 @@ function identity(lane: ChannelLane): ProviderIdentity {
     providerTarget: {
       hostRef: 'ns/host-l20m',
       communicationChannelNamespace: 'channels',
-      communicationChannelName: 'telegram-bot',
+      communicationChannelName: CC_OF[lane],
     },
   }
 }
@@ -179,16 +198,16 @@ function processorInternals(processor: SessionProcessor) {
 }
 
 function laneKey(m: Model, lane: Lane): string {
-  if (lane === 'ch0' || lane === 'ch1') {
-    // X25: the session of the turn's CommunicationChannel (channels/telegram-bot).
-    return `${CHANNELS[lane].sender}:telegram:${CHANNELS[lane].chat}|cc=channels/telegram-bot:default`
+  if (isChannelLane(lane)) {
+    // X25: the session of the turn's CommunicationChannel.
+    return `${CHANNELS[lane].sender}:telegram:${CHANNELS[lane].chat}|cc=channels/${CC_OF[lane]}:default`
   }
   if (lane === 'rpc') {
     return `${RPC.sender}:rpc:${RPC.channelId}:default`
   }
-  // The origin carries no CommunicationChannel target: the base key.
+  // The origin carries its CommunicationChannel target: the origin CC's session (R141).
   if (lane === 'cronOrigin')
-    return `${CRON_ORIGIN.sender}:telegram:${CRON_ORIGIN.channelId}:default`
+    return `${CRON_ORIGIN.sender}:telegram:${CRON_ORIGIN.channelId}|cc=channels/telegram-bot:default`
   const jobId = m.jobs[lane]
   if (!jobId) throw new Error(`no job for ${lane} in this runtime`)
   return `system:cron:${jobId}:default`
@@ -207,7 +226,7 @@ const CRON_KEY_USER = 'system'
  * user is parsed from the persisted key, the user part of the key built above.
  */
 function decisionUser(m: Model, task: ModelTask): string {
-  if (task.lane === 'ch0' || task.lane === 'ch1') return CHANNELS[task.lane].sender
+  if (isChannelLane(task.lane)) return CHANNELS[task.lane].sender
   if (task.lane === 'rpc') return RPC.sender
   if (task.lane === 'cronOrigin') return CRON_ORIGIN.sender
   return task.gen === m.gen ? CRON_DECISION_USER : CRON_KEY_USER
@@ -516,6 +535,7 @@ function checkInvariants(m: Model, real: Real): void {
   for (const [key, queue] of processor.sessionQueues) {
     if (queue.length > 0) expect(waitingKeys).toContain(key)
   }
+  checkSessionPerCc(real)
   if (real.approvalTimeout !== undefined) return
 
   // L-1, L-2 and S-1 against the reference model. S-1: the key of an approval
@@ -539,6 +559,59 @@ function checkInvariants(m: Model, real: Real): void {
   // failures are the ones planned before a conversation exists (R26).
   expect(real.rt.failures.filter(f => /Cannot start turn/.test(f.message))).toEqual([])
   expect(real.rt.failures.filter(f => !m.identityFailures.has(f.taskId))).toEqual([])
+}
+
+/** Runs in which CC A and CC B of one conversation both admitted a turn (C6.3b witness). */
+const x25Witness = { runsWithTwoCcs: 0 }
+
+/**
+ * C6.3b, C4 "Session per CC (X25)" and "Two-bots", at rest, from the SQLite rows:
+ * every session row's key carries its `channel_id` column (R139); no session
+ * holds turns admitted through two CommunicationChannels; each per-CC key gives
+ * the user key of its sender and medium (R144).
+ */
+function checkSessionPerCc(real: Real): void {
+  const db = real.rt.storeHandle.worker.db
+  const rows = db
+    .prepare('SELECT id, session_key, user_id, channel_type, channel_id FROM sessions')
+    .all() as Array<{
+    id: string
+    session_key: string
+    user_id: string
+    channel_type: string
+    channel_id: string
+  }>
+  const lanesOfSession = new Map<string, Set<string>>()
+  for (const turn of db
+    .prepare("SELECT session_id, content FROM messages WHERE role = 'user'")
+    .all() as Array<{ session_id: string; content: string | null }>) {
+    const lane = turn.content?.match(MARKER)?.[1]
+    if (!lane) continue
+    const lanes = lanesOfSession.get(turn.session_id) ?? new Set<string>()
+    lanes.add(lane)
+    lanesOfSession.set(turn.session_id, lanes)
+  }
+  let ccA = false
+  let ccB = false
+  for (const row of rows) {
+    if (row.channel_type === 'telegram') {
+      expect(parseSessionKey(row.session_key)?.channelId).toBe(row.channel_id)
+      expect(deriveUserKeyFromSessionKey(row.session_key)).toBe(
+        deriveUserKey(row.user_id, 'telegram')
+      )
+    }
+    const lanes = lanesOfSession.get(row.id) ?? new Set<string>()
+    expect(lanes.has('ch0') && lanes.has('ch0b')).toBe(false)
+    if (lanes.has('ch0')) {
+      ccA = true
+      expect(row.channel_id).toBe(`${CHANNELS.ch0.chat}|cc=channels/telegram-bot`)
+    }
+    if (lanes.has('ch0b')) {
+      ccB = true
+      expect(row.channel_id).toBe(`${CHANNELS.ch0b.chat}|cc=channels/telegram-bot-b`)
+    }
+  }
+  if (ccA && ccB) x25Witness.runsWithTwoCcs++
 }
 
 /** Record the task the production enqueue line just queued, and its key. */
@@ -567,7 +640,7 @@ class EnqueueCmd implements fc.AsyncCommand<Model, Real> {
       if (waiting && waiting.gen !== m.gen) return false
     }
     // Only an external-channel message passes the pre-session identity gate.
-    return this.plan !== 'identity_fail' || this.lane === 'ch0' || this.lane === 'ch1'
+    return this.plan !== 'identity_fail' || isChannelLane(this.lane)
   }
   async run(m: Model, real: Real): Promise<void> {
     const lane = this.lane
@@ -580,7 +653,9 @@ class EnqueueCmd implements fc.AsyncCommand<Model, Real> {
           '0 * * * *',
           `run l20m-${lane}`,
           undefined,
-          lane === 'cronOrigin' ? { ...CRON_ORIGIN } : undefined
+          lane === 'cronOrigin'
+            ? { ...CRON_ORIGIN, providerTarget: { ...CRON_ORIGIN.providerTarget } }
+            : undefined
         )
         if (!job) throw new Error('createJob returned null')
         m.jobs[lane] = job.id
@@ -602,7 +677,7 @@ class EnqueueCmd implements fc.AsyncCommand<Model, Real> {
     const messageId = `m-l20m-${n}`
     if (this.plan === 'identity_fail') real.transientMessageIds.add(messageId)
     const { taskId, key } = captureEnqueue(real, () => {
-      if (lane === 'ch0' || lane === 'ch1') {
+      if (isChannelLane(lane)) {
         real.rt.send({
           content: `Hello l20m-${lane} n${n}`,
           channelType: 'telegram',
@@ -924,19 +999,26 @@ describe('R1-L20 · L20-M: session suspend/release key model', () => {
     expect(suspensions).toBe(1)
   })
 
-  it('keeps L-1, L-2, S-1, S-2 and S-5 at rest', { timeout: 600_000 }, async () => {
-    let runsWithSuspension = 0
-    await fc.assert(
-      fc.asyncProperty(fc.scheduler(), commandArb(false), async (s, cmds) => {
-        const real = await runModel(s, cmds, undefined)
-        // Vacuity guard: a run in which nothing suspended proves nothing.
-        fc.pre(real.suspensions > 0)
-        runsWithSuspension++
-      }),
-      { numRuns: 60, seed: 16400020 }
-    )
-    expect(runsWithSuspension).toBeGreaterThan(0)
-  })
+  it(
+    'keeps L-1, L-2, S-1, S-2, S-5 and the X25 session-per-CC predicates at rest',
+    { timeout: 600_000 },
+    async () => {
+      let runsWithSuspension = 0
+      x25Witness.runsWithTwoCcs = 0
+      await fc.assert(
+        fc.asyncProperty(fc.scheduler(), commandArb(false), async (s, cmds) => {
+          const real = await runModel(s, cmds, undefined)
+          // Vacuity guard: a run in which nothing suspended proves nothing.
+          fc.pre(real.suspensions > 0)
+          runsWithSuspension++
+        }),
+        { numRuns: 60, seed: 16400020 }
+      )
+      expect(runsWithSuspension).toBeGreaterThan(0)
+      // C6.3b witness: some runs admitted turns through both CCs of one conversation.
+      expect(x25Witness.runsWithTwoCcs).toBeGreaterThan(0)
+    }
+  )
 
   it(
     'with the approval timeout armed, keeps L-1 and L-2 at rest',
