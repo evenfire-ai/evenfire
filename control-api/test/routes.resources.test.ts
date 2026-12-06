@@ -1212,6 +1212,39 @@ describe('routes/resources', () => {
       expect(stored.spec.approval).toBeUndefined()
     })
 
+    it('a failed channel list stops the Host create', async () => {
+      const gateway = new FailingChannelListGateway('mcp-server')
+      const app = makeApp(gateway)
+      // A confirmed Telegram channel already names the Host about to be created.
+      await confirmTelegramChannel(app, gateway, 'agent-create-list')
+      const list = vi.spyOn(gateway, 'listResource')
+      const create = vi.spyOn(gateway, 'createResource')
+      const createBody = {
+        metadata: { name: 'agent-create-list' },
+        spec: { contextRef: 'c1', approval: { modeCeiling: 'manual' } },
+      }
+
+      // Control: with a working list the same POST is refused with 422.
+      await request(app).post('/admin/hosts').send(createBody).expect(422)
+      expect(channelLists(list)).toEqual([
+        ['communicationchannels', config.communicationChannelsNamespace],
+      ])
+      expect(hostWrites(create)).toHaveLength(0)
+
+      list.mockClear()
+      create.mockClear()
+      gateway.failChannelList = true
+      const res = await request(app).post('/admin/hosts').send(createBody)
+      expect(res.status).toBeGreaterThanOrEqual(500)
+      expect(channelLists(list)).toEqual([
+        ['communicationchannels', config.communicationChannelsNamespace],
+      ])
+      expect(hostWrites(create)).toHaveLength(0)
+      await expect(
+        gateway.getResource('hosts', 'agent-create-list', config.hostsNamespace)
+      ).rejects.toThrow('hosts/agent-create-list not found')
+    })
+
     it('PUT refuses an unknown spec.approval key and writes nothing', async () => {
       const gateway = new MockGateway('mcp-server')
       const app = makeApp(gateway)
