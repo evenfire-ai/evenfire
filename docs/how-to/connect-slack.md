@@ -543,9 +543,16 @@ Once the mentions of this app are removed, the message must hold nothing but
 the command: a mention of another app or of a person makes it an ordinary
 message, not a command.
 
-`approval-mode manual`, `approval-mode auto` and `approval-mode allow-all` are
-not Slack commands: a Slack session runs at `allow_all`, up to the ceiling and
-the Slack cap, and that text reaches the agent as an ordinary message.
+In Slack the approval mode is fixed: a Slack session runs at `allow_all`, up
+to the ceiling and the Slack cap. A message that is exactly
+`approval-mode manual`, `approval-mode auto` or `approval-mode allow-all` is
+not sent to the agent and changes nothing; the Host answers
+`Approval mode is fixed at allow_all on this channel and cannot be changed. Effective mode is <mode>.`,
+where the mode is the lowest of `allow_all`, the Host ceiling and the sender's
+channel cap. In a channel set to **Only reply when mentioned**, the mention of
+this app that the channel requires is removed before that check. In a 1:1 DM,
+or in a channel that does not require the mention, `@bot approval-mode …` is
+not exactly the command and is sent to the agent as typed.
 
 Without the mention, in a channel or group DM, the app approves or denies nothing and
 replies to a confirmed sender:

@@ -232,8 +232,12 @@ Telegram, Slack and Teams sessions do not choose: each runs at the highest
 mode its column allows.
 
 The `approval-mode manual`, `approval-mode auto` and `approval-mode allow-all`
-command works on email only. In Telegram, Slack and Teams the same text is an
-ordinary message to the agent. On email the command may always store
+command changes the mode on email only. In Telegram, Slack and Teams the
+approval mode is fixed. A message that is exactly one of these commands is not
+sent to the agent and changes nothing; the Host answers
+`Approval mode is fixed at allow_all on this channel and cannot be changed. Effective mode is <mode>.`,
+where the mode is the lowest of `allow_all`, the Host ceiling and the sender's
+channel cap. On email the command may always store
 `manual`. It may store `auto` or `allow_all` only while the email switch is
 on. When the switch is off, the command stores `manual` and says the channel
 is limited to manual. Turning a switch off lowers every session on that
