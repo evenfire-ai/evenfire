@@ -437,10 +437,14 @@ spec:
                       description: >-
                         Per-tool approval overrides for native mcp-host tools.
                         Map of native tool name (e.g. http_request, shell_exec)
-                        to boolean: true forces approval, false skips approval.
-                        Absent entries fall through to each tool's built-in default.
-                        file_read: true also forces approval of json_transform calls
-                        that read a file; file_read: false never loosens json_transform.
+                        to boolean: true requires approval in manual and auto
+                        sessions; it does not add an approval step to a Telegram,
+                        Slack or Teams session running at allow_all. false skips
+                        approval. Absent entries fall through to each tool's
+                        built-in default. file_read: true also requires approval
+                        of json_transform calls that read a file, with the same
+                        limit for Telegram, Slack and Teams sessions at allow_all;
+                        file_read: false never loosens json_transform.
                         Out of scope: MCP tools (gated separately).
                       additionalProperties:
                         type: boolean

@@ -1641,7 +1641,7 @@ spec:
 
 ### Approval Flow Sequence (Channel-Based)
 
-The approval flow happens entirely within the user's communication channel (Telegram, Email, or Slack). No manual API calls required.
+The approval flow happens entirely within the user's communication channel. No manual API calls required. It applies to email, and to Telegram, Slack and Teams sessions that run below `allow_all`. Telegram, Slack and Teams sessions run at `allow_all` unless the Host ceiling or that sender's channel cap is lower. At `allow_all` they have no approval step: a guardrail `ask` and a `cron_manage` `create` or `enable` on a stateless Host are refused, and every other tool call runs with no approval message. The Telegram sequence below is the one for a session the ceiling or the Telegram cap keeps below `allow_all`.
 
 ```
 User (Telegram)          channel-reader              mcp-host
@@ -1710,9 +1710,9 @@ Every pending approval carries a durable `authorization_scope`. An ordinary card
 | `/approve`             | Run the approved call only                                                                                                             |
 | `/approve always`      | On an ordinary card, run the call and allowlist that exact tool name. On an exact-invocation card, run the call once and store nothing |
 | `/deny`                | Cancel the call, block that tool name until approved, and revoke its Always approve                                                    |
-| `approval-mode <mode>` | Email only. Set this conversation's approval mode to `manual`, `auto` or `allow-all`                                                   |
+| `approval-mode <mode>` | Email only: set this conversation's mode to `manual`, `auto` or `allow-all`. Telegram, Slack and Teams get the fixed-mode reply        |
 
-`approval-mode <mode>` works on email only. In Telegram, Slack and Teams the same text is an ordinary message to the agent: those sessions run at `allow_all`, up to the ceiling and the channel cap. The whole message must be the command, in any letter case; for email, the subject and body together. Lowering the mode always works. With email's `allowModeChange` off, the command stores `manual`. Under an explicit `defaultPolicy` of `cli_only` or `designated_approvers`, a raise from a sender the policy does not allow leaves the stored mode unchanged, and a session whose owner the policy does not allow runs as `manual` whatever it stored, including after a later change to `defaultPolicy` or `approvers`. The reply gives the stored and the effective mode.
+`approval-mode <mode>` changes the mode on email only. In Telegram, Slack and Teams the approval mode is fixed. A message that is exactly `approval-mode manual`, `approval-mode auto` or `approval-mode allow-all` is not sent to the agent and changes nothing; the Host answers `Approval mode is fixed at allow_all on this channel and cannot be changed. Effective mode is <mode>.`, where the mode is the lowest of `allow_all`, the Host ceiling and the sender's channel cap. The whole message must be the command, in any letter case; for email, the subject and body together. Lowering the mode always works. With email's `allowModeChange` off, the command stores `manual`. Under an explicit `defaultPolicy` of `cli_only` or `designated_approvers`, a raise from a sender the policy does not allow leaves the stored mode unchanged, and a session whose owner the policy does not allow runs as `manual` whatever it stored, including after a later change to `defaultPolicy` or `approvers`. The reply gives the stored and the effective mode.
 
 ### Architecture Components
 

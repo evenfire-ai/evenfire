@@ -35,9 +35,15 @@ minikube overlay sets `CLERUM_SESSION_STORE=sqlite`.
 
 1. Agent decides to call a tool.
 2. If policy requires approval, the task waits.
-3. A human approves or denies via desktop app, Slack, or Telegram (when
+3. A human approves or denies via desktop app, Slack, Telegram, or Teams (when
    configured).
 4. Runtime continues or aborts.
+
+Telegram, Slack and Teams sessions run at `allow_all` unless the Host ceiling
+or that sender's channel cap is lower. At `allow_all` they have no approval
+step: a guardrail `ask` and a `cron_manage` `create` or `enable` on a
+stateless Host are refused, and every other tool call runs with no approval
+message.
 
 ## Dev mode (no cluster)
 
@@ -232,8 +238,12 @@ Telegram, Slack and Teams sessions do not choose: each runs at the highest
 mode its column allows.
 
 The `approval-mode manual`, `approval-mode auto` and `approval-mode allow-all`
-command works on email only. In Telegram, Slack and Teams the same text is an
-ordinary message to the agent. On email the command may always store
+command changes the mode on email only. In Telegram, Slack and Teams the
+approval mode is fixed. A message that is exactly one of these commands is not
+sent to the agent and changes nothing; the Host answers
+`Approval mode is fixed at allow_all on this channel and cannot be changed. Effective mode is <mode>.`,
+where the mode is the lowest of `allow_all`, the Host ceiling and the sender's
+channel cap. On email the command may always store
 `manual`. It may store `auto` or `allow_all` only while the email switch is
 on. When the switch is off, the command stores `manual` and says the channel
 is limited to manual. Turning a switch off lowers every session on that
@@ -298,7 +308,12 @@ already stores such a value saves unchanged. The check does not cover:
 - a value set while no such channel was active, kept after one becomes active;
 - a channel that becomes active between the check and the Host write;
 - two writes at once: an API write without `metadata.resourceVersion` that
-  keeps a stored low value can revert a raise saved in between.
+  keeps a stored low value can revert a raise saved in between;
+- a change of `approvers`, or of a channel's `enabled`, on a Host whose stored
+  `defaultPolicy` is already `cli_only` or `designated_approvers`;
+- a channel in a namespace other than the one control-api lists
+  CommunicationChannels in (its configured CommunicationChannel namespace):
+  channel-reader watches every namespace, and the check lists only that one.
 
 In each of these cases the Telegram, Slack and Teams sessions run at the
 lower mode and show its cards. A channel entry that channel-reader does not
@@ -373,7 +388,7 @@ stay approval-required by default regardless of what is set here. See
 | Surface | Typical use |
 | --- | --- |
 | Desktop app | Operators watching live tasks |
-| Telegram / Slack | Mobile / chat-native approve-deny, for workflow approvals and for sessions the ceiling or channel cap keeps below `allow_all` |
+| Telegram / Slack / Teams | Mobile / chat-native approve-deny, for workflow approvals and for sessions the ceiling or channel cap keeps below `allow_all` |
 | Control plane APIs | Automation and integration tests |
 
 Tool approvals typed in Telegram do not arrive as signed callbacks:
@@ -386,7 +401,8 @@ channel does not allow. Workflow approvals are
 different: the workflow approval reader takes inbound callbacks and checks
 Telegram's webhook secret token, Slack's HMAC signature, or Teams'
 authorization. Wiring a chat surface up:
-[Connect Telegram](connect-telegram.md), [Connect Slack](connect-slack.md).
+[Connect Telegram](connect-telegram.md), [Connect Slack](connect-slack.md),
+[Connect Teams](connect-teams.md).
 
 ## Verify
 
