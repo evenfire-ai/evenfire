@@ -7,11 +7,12 @@ import { findVerifiedOperationalMediumAccount } from './workflowApprovalMediumOp
 import { userCanAccessSlackCommunicationChannel } from './workflowApprovalMediumSlackVerificationService.js'
 
 /**
- * External channel identities (migration 0161): one active identity maps a
- * Slack key (workspace, provider user) to one Evenfire user. This module holds
- * the Slack sender resolve (`resolveExternalChannelSender`, extracted from the
- * mcp-host resolve route), the email match, the unmatched-sender store and the
- * key-wide disablers the unlink, retire and channel-delete paths share.
+ * External channel identities (migration 0161_external_channel_identities): one
+ * active identity maps a Slack key (workspace, provider user) to one Evenfire
+ * user. This module holds the Slack sender resolve
+ * (`resolveExternalChannelSender`, extracted from the mcp-host resolve route),
+ * the email match, the unmatched-sender store and the key-wide disablers the
+ * unlink, retire and channel-delete paths share.
  *
  * Nothing here logs an email address, a token or a `users.info` body.
  */
@@ -82,9 +83,9 @@ function receivingChannel(target: ProviderTargetBindingInput | null | undefined)
  * Resolves a Slack sender to an Evenfire user for the mcp-host resolve route.
  *
  * When `providerTarget.hostRef` is not one of the caller's `hostRefs`, the
- * route answers as before 0161 (R126): the identity-only account lookup, the
- * account's channel ref equal to the receiving ref, and the access check; no
- * lookup and no write. Otherwise, in order: (1) an account row of the
+ * route answers as before 0161_external_channel_identities (R126): the
+ * identity-only account lookup, the account's channel ref equal to the
+ * receiving ref, and the access check; no lookup and no write. Otherwise, in order: (1) an account row of the
  * conversation, (2) an active identity of the key whose user is active,
  * (2b) a key blocked by a user or admin unlink, (3) an unmatched row of the
  * receiving channel looked up in the last day, (4) the Slack email lookup and
