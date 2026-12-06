@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest'
+import type { ReaderConfig } from '../src/config.js'
 import {
   canApprove,
   resolveCommunicationChannelRef,
@@ -7,7 +8,6 @@ import {
   sendTeamsTargetMessage,
   verifySlackTargetSignature,
 } from '../src/controlApiClient.js'
-import type { ReaderConfig } from '../src/config.js'
 
 const cfg = (overrides: Partial<ReaderConfig> = {}): ReaderConfig =>
   ({
@@ -582,9 +582,11 @@ describe('sendTeamsTargetMessage', () => {
     const fetchMock = vi.fn()
     vi.stubGlobal('fetch', fetchMock)
 
-    await expect(
-      sendTeamsTargetMessage(cfg({ controlApiToken: '' }), message)
-    ).resolves.toEqual({ ok: false, status: 503, error: 'control_api_not_configured' })
+    await expect(sendTeamsTargetMessage(cfg({ controlApiToken: '' }), message)).resolves.toEqual({
+      ok: false,
+      status: 503,
+      error: 'control_api_not_configured',
+    })
     expect(fetchMock).not.toHaveBeenCalled()
   })
 })

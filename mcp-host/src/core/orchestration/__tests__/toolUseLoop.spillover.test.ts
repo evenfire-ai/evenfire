@@ -110,6 +110,39 @@ describe('executeSingleTool — T1.5 spillover wiring', () => {
     expect(eventTypes).toContain('spillover:persisted')
   })
 
+  it('R2-L2 · stamps a linked turn blob with its spillover scope, and the same scope reads it back', async () => {
+    const KEY = 'u-spill:telegram:chat-1:default'
+    const big = 'L'.repeat(512)
+
+    const linked = await executeSingleTool(
+      { id: 'call-linked', name: 'file_read', arguments: {} },
+      {
+        ...configFor({ tools: [tool('file_read', big)], storage, taskId: 'task-linked' }),
+        spilloverScope: { linkedUserId: 'linked-a', sessionKey: KEY },
+      }
+    )
+    expect(linked.spillover_ref).toBe('spillover://task-linked/call-linked.json')
+    const linkedBlob = await storage.load(linked.spillover_ref!)
+    expect(linkedBlob?.linked_user_id).toBe('linked-a')
+    expect(linkedBlob?.session_key).toBe(KEY)
+    const readBack = await new SpilloverReadTool(storage, {
+      linkedUserId: 'linked-a',
+      sessionKey: KEY,
+    }).execute({ ref: linked.spillover_ref })
+    expect(readBack.is_error).toBe(false)
+    expect(readBack.content).toBe(big)
+
+    // Control: without a spillover scope the tool loop stamps neither field.
+    const unscoped = await executeSingleTool(
+      { id: 'call-unscoped', name: 'file_read', arguments: {} },
+      configFor({ tools: [tool('file_read', big)], storage, taskId: 'task-unscoped' })
+    )
+    const unscopedBlob = await storage.load(unscoped.spillover_ref!)
+    expect(unscopedBlob).not.toBeNull()
+    expect(unscopedBlob).not.toHaveProperty('linked_user_id')
+    expect(unscopedBlob).not.toHaveProperty('session_key')
+  })
+
   it('keeps a large discovered schema exact in spillover rather than flooding the next model request', async () => {
     const schema = {
       type: 'object',
