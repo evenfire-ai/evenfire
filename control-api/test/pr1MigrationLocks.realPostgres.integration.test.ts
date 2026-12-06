@@ -179,7 +179,8 @@ type MigrationRun = {
   commits: CommitSnapshot[]
   /** `pg_class.relfilenode` of llm_allowed_models before PR1; a rewrite changes it. */
   allowedModelsFilenodeBefore: number | null
-  // Tables committed when the last PR1 receipt commits: every table PR2 finds.
+  // Tables committed when the last PR1 receipt commits: every table a later
+  // migration finds.
   pr2PreExistingTables: Set<string>
   // Each transaction run after PR1, with the versions it records and the
   // statements it runs, and the locks each one holds just before it commits.
@@ -621,9 +622,9 @@ describeRealPostgres('PR1 migration locks on real PostgreSQL', () => {
     }
   })
 
-  it('builds no index on a pre-existing table inside a PR2 schema transaction', async () => {
-    // Liveness: PR2's transactions were recorded, including 0151's own table
-    // and the in-transaction index on it, which the pattern below must see.
+  it('builds no index on a pre-existing table inside a transaction after PR1, except the closed 0161 list', async () => {
+    // Liveness: the transactions after PR1 were recorded, including 0151's own
+    // table and the in-transaction index on it, which the pattern below must see.
     const transactionSql = fresh.pr2Transactions.flatMap(transaction => transaction.sql).join('\n')
     expect(transactionSql).toContain('CREATE TABLE IF NOT EXISTS workflow_authority_bindings')
     expect(fresh.pr2PreExistingTables.has('workflow_runs')).toBe(true)
