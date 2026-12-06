@@ -3,7 +3,10 @@ import { config } from '../../config.js'
 import { type DbClient, pool, withTransaction } from '../../db.js'
 import { rootLogger } from '../../observability/logger.js'
 import { loadOidcProviderConfiguration } from '../../oidc/configuration.js'
-import type { SlackIdentityKey } from '../externalChannelIdentityService.js'
+import {
+  type SlackIdentityKey,
+  disableSlackIdentityKey,
+} from '../externalChannelIdentityService.js'
 import {
   type GfsDesktopOperatorLifecycleActor,
   GfsDesktopOperatorLinkError,
@@ -418,14 +421,8 @@ async function disableWorkflowApprovalMedium(db: DbClient, userId: string): Prom
       FOR UPDATE`,
     [userId]
   )
-  if (identities.rows.length > 0) {
-    // Loaded here, not at module load: the identity service reaches this
-    // directory module back through the Slack channel access check, and a
-    // load-time import would close that cycle.
-    const { disableSlackIdentityKey } = await import('../externalChannelIdentityService.js')
-    for (const key of identities.rows as SlackIdentityKey[]) {
-      await disableSlackIdentityKey(db, key, 'retire')
-    }
+  for (const key of identities.rows as SlackIdentityKey[]) {
+    await disableSlackIdentityKey(db, key, 'retire')
   }
   await db.query(
     `UPDATE workflow_approval_medium_accounts
