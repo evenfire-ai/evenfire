@@ -1,6 +1,12 @@
 import { createHash, randomInt } from 'node:crypto'
 import { type DbClient, pool, withTransaction } from '../db.js'
 import {
+  type SlackIdentityKey,
+  deleteUnmatchedSendersOfKey,
+  insertIdentity,
+  selectIdentitiesOfKeyForUpdate,
+} from './externalChannelIdentityService.js'
+import {
   type MediumIdentityInput,
   type VerifiedMediumAccount,
   normalizeMediumIdentity,
@@ -124,9 +130,25 @@ export async function confirmMediumLinkSessionFromReader(params: {
   if (!nonce) return { ok: false, error: 'invalid_nonce' }
   if (!/^\d{6}$/.test(nonce)) return { ok: false, error: 'invalid_nonce' }
 
-  return withTransaction(async db =>
-    confirmMediumLinkSessionInTransaction(db, nonce, identity, params.validateSession)
-  )
+  try {
+    return await withTransaction(async db =>
+      confirmMediumLinkSessionInTransaction(db, nonce, identity, params.validateSession)
+    )
+  } catch (err) {
+    if (err instanceof ConfirmRolledBack) return err.result
+    throw err
+  }
+}
+
+/**
+ * Thrown inside the confirm transaction to roll back the identity write when
+ * the account write that follows it is refused; carries the refusal.
+ */
+class ConfirmRolledBack extends Error {
+  constructor(readonly result: { ok: false; error: string }) {
+    super(result.error)
+    this.name = 'ConfirmRolledBack'
+  }
 }
 
 async function confirmMediumLinkSessionInTransaction(
@@ -141,6 +163,23 @@ async function confirmMediumLinkSessionInTransaction(
   | { ok: true; account: VerifiedMediumAccount; replyInThreads: boolean | null }
   | { ok: false; error: string }
 > {
+  // Lock order shared with the retire and the email match: the session's
+  // user `FOR SHARE` before the session `FOR UPDATE` (X01).
+  const peek = await db.query(
+    `SELECT user_id AS "userId"
+       FROM workflow_approval_medium_challenges
+      WHERE medium = $1
+        AND provider_user_id = $2
+        AND code_hash = $3`,
+    [identity.medium, LINK_SESSION_PROVIDER_USER_ID, nonceHash(nonce)]
+  )
+  const peekUserId = (peek.rows[0] as { userId: string } | undefined)?.userId
+  if (!peekUserId) return { ok: false, error: 'link_session_not_found' }
+  const activeUser = await db.query(
+    `SELECT 1 FROM users WHERE id = $1 AND lifecycle_state = 'active' FOR SHARE`,
+    [peekUserId]
+  )
+  if ((activeUser.rowCount ?? 0) === 0) return { ok: false, error: 'link_session_not_found' }
   const session = await db.query(
     `SELECT id,
             user_id AS "userId",
@@ -167,7 +206,7 @@ async function confirmMediumLinkSessionInTransaction(
         consumedAt: string | null
       }
     | undefined
-  if (!row) return { ok: false, error: 'link_session_not_found' }
+  if (!row || row.userId !== peekUserId) return { ok: false, error: 'link_session_not_found' }
   if (row.consumedAt) return { ok: false, error: 'link_session_consumed' }
   if (row.isExpired) return { ok: false, error: 'link_session_expired' }
   if (
@@ -187,8 +226,20 @@ async function confirmMediumLinkSessionInTransaction(
     const validation = await validateSession(row.userId, identity)
     if (!validation.ok) return validation
   }
+  let identityWritten = false
+  if (identity.medium === 'slack' && identity.providerWorkspaceId) {
+    const identityResult = await writeCodeIdentity(db, row.userId, {
+      providerScopeId: identity.providerWorkspaceId,
+      providerAccountId: identity.providerUserId,
+    })
+    if (!identityResult.ok) return identityResult
+    identityWritten = identityResult.written
+  }
   const accountResult = await upsertVerifiedMediumAccount(db, row.userId, identity)
-  if (!accountResult.ok) return accountResult
+  if (!accountResult.ok) {
+    if (identityWritten) throw new ConfirmRolledBack(accountResult)
+    return accountResult
+  }
   await db.query(
     `UPDATE workflow_approval_medium_challenges
         SET consumed_at = NOW()
@@ -196,6 +247,42 @@ async function confirmMediumLinkSessionInTransaction(
     [row.id]
   )
   return { ok: true, account: accountResult.account, replyInThreads: row.replyInThreads }
+}
+
+/**
+ * X01: the Slack key's identity for a code confirm, before the account write.
+ * Another user's active identity refuses the confirm; this user's is kept;
+ * this user's `user_unlink` row is re-activated with `origin = 'code'`;
+ * otherwise a new `origin = 'code'` identity is inserted. A write deletes the
+ * key's unmatched rows in every channel.
+ */
+async function writeCodeIdentity(
+  db: DbClient,
+  userId: string,
+  key: SlackIdentityKey
+): Promise<{ ok: true; written: boolean } | { ok: false; error: 'medium_identity_already_bound' }> {
+  const rows = await selectIdentitiesOfKeyForUpdate(db, key)
+  const active = rows.find(candidate => candidate.disabledAt === null)
+  if (active) {
+    if (active.userId !== userId) return { ok: false, error: 'medium_identity_already_bound' }
+    return { ok: true, written: false }
+  }
+  const unlinked = rows.find(
+    candidate => candidate.userId === userId && candidate.disabledReason === 'user_unlink'
+  )
+  if (unlinked) {
+    await db.query(
+      `UPDATE external_channel_identities
+          SET disabled_at = NULL, disabled_reason = NULL, origin = 'code'
+        WHERE id = $1`,
+      [unlinked.id]
+    )
+  } else {
+    const holder = await insertIdentity(db, key, userId, 'code')
+    if (holder !== userId) return { ok: false, error: 'medium_identity_already_bound' }
+  }
+  await deleteUnmatchedSendersOfKey(db, key)
+  return { ok: true, written: true }
 }
 
 async function upsertVerifiedMediumAccount(
@@ -216,8 +303,8 @@ async function upsertVerifiedMediumAccount(
   try {
     const account = await db.query(
       `INSERT INTO workflow_approval_medium_accounts
-         (user_id, medium, provider_user_id, provider_workspace_id, provider_channel_id, communication_channel_ref, verified_at)
-       VALUES ($1, $2, $3, $4, $5, $6, NOW())
+         (user_id, medium, provider_user_id, provider_workspace_id, provider_channel_id, communication_channel_ref, verified_at, projected)
+       VALUES ($1, $2, $3, $4, $5, $6, NOW(), false)
        RETURNING id,
                  user_id AS "userId",
                  medium,
@@ -251,9 +338,15 @@ async function upsertVerifiedMediumAccount(
   }
 }
 
+// Slack rows are unique per External channel (X02); every other medium per
+// conversation.
 function isActiveProviderIdentityConflict(err: unknown): boolean {
   const pgErr = err as { code?: string; constraint?: string }
-  return pgErr.code === '23505' && pgErr.constraint === 'idx_wama_active_provider_identity'
+  return (
+    pgErr.code === '23505' &&
+    (pgErr.constraint === 'idx_wama_active_provider_identity' ||
+      pgErr.constraint === 'idx_wama_active_provider_channel_identity')
+  )
 }
 
 async function selectExistingVerifiedMediumAccount(
@@ -275,6 +368,7 @@ async function selectExistingVerifiedMediumAccount(
         AND provider_user_id = $2
         AND COALESCE(provider_workspace_id, '') = COALESCE($3, '')
         AND COALESCE(provider_channel_id, '') = COALESCE($4, '')
+        AND (medium <> 'slack' OR COALESCE(communication_channel_ref, '') = COALESCE($5, ''))
         AND disabled_at IS NULL
       FOR UPDATE`,
     [
@@ -282,6 +376,7 @@ async function selectExistingVerifiedMediumAccount(
       identity.providerUserId,
       identity.providerWorkspaceId,
       identity.providerChannelId,
+      identity.communicationChannelRef,
     ]
   )
 }
@@ -300,6 +395,7 @@ async function refreshExistingVerifiedMediumAccount(
     `UPDATE workflow_approval_medium_accounts
         SET verified_at = NOW(),
             communication_channel_ref = $2,
+            projected = false,
             updated_at = NOW()
       WHERE id = $1
      RETURNING id,
