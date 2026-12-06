@@ -7,6 +7,7 @@ import {
   createRateLimitEnforcer,
   rateLimitMiddleware,
 } from '../../middleware/rateLimitMiddleware.js'
+import { resolveExternalChannelSender } from '../../services/externalChannelIdentityService.js'
 import {
   acknowledgeNotificationDelivery,
   claimNotificationDeliveries,
@@ -34,7 +35,6 @@ import {
 import {
   addSlackTargetAssociation,
   resolveSlackCommunicationChannelTarget,
-  userCanAccessSlackCommunicationChannel,
 } from '../../services/workflowApprovalMediumSlackVerificationService.js'
 import {
   addTeamsTargetAssociation,
@@ -877,78 +877,79 @@ export function createUserApprovalRequestsRoutes(
             providerTarget,
           } = parsedIdentity.identity
 
-          // Resolve the account by provider identity first. The current channel,
-          // bot binding, and user access are enforced below against providerTarget;
-          // keeping the account lookup identity-only avoids the legacy NULL channel
-          // reference lockout while still failing closed on current authorization.
-          const account = await findVerifiedOperationalMediumAccount(
-            {
-              medium,
-              providerUserId,
-              providerWorkspaceId,
-              providerChannelId: providerChannelId!,
-              providerChannelType,
-              providerTarget,
-            },
-            undefined,
-            { channelBinding: 'identity-only' }
-          )
-          if (!account) {
-            return res.status(404).json({ error: 'medium_account_not_found' })
-          }
-
-          if (medium === 'telegram') {
-            const binding = await verifyTelegramOperationalChannelBinding({
-              gateway,
-              providerChannelId: providerChannelId!,
-              providerChannelType,
-              providerTarget,
-              communicationChannelRef: account.communicationChannelRef,
-              accountUserId: account.userId,
-              providerUserId,
-              requireAccountMatch: false,
-            })
-            if (!binding.ok) {
-              return res.status(403).json({ error: binding.error })
-            }
-            const hostRef = providerTarget?.hostRef?.trim() || ''
-            const channelName = providerTarget?.communicationChannelName?.trim() || ''
-            const channelNamespace = providerTarget?.communicationChannelNamespace?.trim() || ''
-            if (
-              !hostRef ||
-              !channelName ||
-              !channelNamespace ||
-              !(await userCanAccessTelegramCommunicationChannel({
-                gateway,
-                userId: account.userId,
-                hostRef,
-                channelName,
-                channelNamespace,
-              }))
-            ) {
-              return res.status(403).json({ error: 'communication_channel_access_denied' })
-            }
-          }
+          // Slack senders resolve through the External channel identity (account
+          // row, identity, email lookup); see resolveExternalChannelSender.
+          let resolvedUserId: string
           if (medium === 'slack') {
-            const hostRef = providerTarget?.hostRef?.trim() || ''
-            const channelName = providerTarget?.communicationChannelName?.trim() || ''
-            const channelNamespace = providerTarget?.communicationChannelNamespace?.trim() || ''
-            const accountRef = account.communicationChannelRef || ''
-            if (
-              !hostRef ||
-              !channelName ||
-              !channelNamespace ||
-              accountRef !== `${channelNamespace}/${channelName}` ||
-              !(await userCanAccessSlackCommunicationChannel({
-                gateway,
-                userId: account.userId,
-                hostRef,
-                channelName,
-                channelNamespace,
-              }))
-            ) {
-              return res.status(403).json({ error: 'communication_channel_access_denied' })
+            const resolved = await resolveExternalChannelSender(
+              {
+                callerHostRefs: caller.claims.hostRefs,
+                providerUserId,
+                providerWorkspaceId,
+                providerChannelId: providerChannelId!,
+                providerChannelType,
+                providerTarget,
+              },
+              { gateway }
+            )
+            if (!resolved.ok) {
+              return res.status(resolved.status).json({ error: resolved.error })
             }
+            resolvedUserId = resolved.userId
+          } else {
+            // Resolve the account by provider identity first. The current channel,
+            // bot binding, and user access are enforced below against providerTarget;
+            // keeping the account lookup identity-only avoids the legacy NULL channel
+            // reference lockout while still failing closed on current authorization.
+            const account = await findVerifiedOperationalMediumAccount(
+              {
+                medium,
+                providerUserId,
+                providerWorkspaceId,
+                providerChannelId: providerChannelId!,
+                providerChannelType,
+                providerTarget,
+              },
+              undefined,
+              { channelBinding: 'identity-only' }
+            )
+            if (!account) {
+              return res.status(404).json({ error: 'medium_account_not_found' })
+            }
+
+            if (medium === 'telegram') {
+              const binding = await verifyTelegramOperationalChannelBinding({
+                gateway,
+                providerChannelId: providerChannelId!,
+                providerChannelType,
+                providerTarget,
+                communicationChannelRef: account.communicationChannelRef,
+                accountUserId: account.userId,
+                providerUserId,
+                requireAccountMatch: false,
+              })
+              if (!binding.ok) {
+                return res.status(403).json({ error: binding.error })
+              }
+              const hostRef = providerTarget?.hostRef?.trim() || ''
+              const channelName = providerTarget?.communicationChannelName?.trim() || ''
+              const channelNamespace = providerTarget?.communicationChannelNamespace?.trim() || ''
+              if (
+                !hostRef ||
+                !channelName ||
+                !channelNamespace ||
+                !(await userCanAccessTelegramCommunicationChannel({
+                  gateway,
+                  userId: account.userId,
+                  hostRef,
+                  channelName,
+                  channelNamespace,
+                }))
+              ) {
+                return res.status(403).json({ error: 'communication_channel_access_denied' })
+              }
+            }
+            resolvedUserId = account.userId
           }
 
           const traceBindingResult = await bindVerifiedProviderTraceAttribution({
@@ -956,14 +957,14 @@ export function createUserApprovalRequestsRoutes(
             callerHostRef: callerKey,
             providerHostRef: providerTarget?.hostRef,
             identityIssuer: config.jwtIssuer,
-            accountUserId: account.userId,
+            accountUserId: resolvedUserId,
             service: directRunAttributionBindingService,
           })
           if (traceBindingResult === 'host_mismatch') {
             return res.status(403).json({ error: 'trace_binding_host_mismatch' })
           }
 
-          return res.status(200).json({ userId: account.userId })
+          return res.status(200).json({ userId: resolvedUserId })
         } catch (err) {
           next(err)
         }
