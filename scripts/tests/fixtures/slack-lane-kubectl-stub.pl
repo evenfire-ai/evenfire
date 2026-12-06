@@ -41,6 +41,14 @@
 #                          never open them.
 #   SLACK_LANE_STUB_IMAGE  the image `get pods -A` reports as running
 #
+# control-postgres: the stub answers the lane's four psql command lines, with the
+# fixture's team, human and email written out, and no other. `state.json` may
+# set `db`; each key it omits has the T2 seed's value: `fixtureUsers` 1 (active
+# users with the fixture email), `laneIdentities` 0 and `laneUnmatched` 0 (rows
+# of the fixture's team), `emailLinkOrigin` "email" (the origin the email-link
+# read returns once `replayed` is set; null: no row). The cleanup delete adds 1
+# to `db.cleanups` and zeroes the counts.
+#
 # `actions` has one line per action: `<action> <occurrence> <command substring>`.
 # The occurrence counts the calls whose command line (after `--context <name>`)
 # contains the substring, from 1. Actions:
@@ -257,6 +265,22 @@ my $status = 0;
 my $out = '';
 my $err = '';
 my $root_env = 'WORKFLOW_APPROVAL_SLACK_API_ROOT';
+my $psql = '-n control-plane exec deployment/control-postgres -- psql -U postgres -d profiles -tA -v ON_ERROR_STOP=1 -c ';
+my $team = q{'T00000001'};
+my $email = q{'admin@evenfire.local'};
+my %sql = (
+  laneRows => "SELECT (SELECT count(*) FROM external_channel_identities WHERE provider_scope_id = $team), "
+    . "(SELECT count(*) FROM external_channel_unmatched_senders WHERE provider_scope_id = $team)",
+  fixtureUsers => "SELECT count(*) FROM users WHERE lower(email) = lower($email) AND lifecycle_state = 'active'",
+  emailLink => 'SELECT i.origin FROM external_channel_identities i JOIN users u ON u.id = i.user_id '
+    . "WHERE i.medium = 'slack' AND i.provider_scope_id = $team AND i.provider_account_id = 'U00000001' "
+    . "AND i.disabled_at IS NULL AND lower(u.email) = lower($email)",
+  cleanup => "DELETE FROM external_channel_identities WHERE provider_scope_id = $team; "
+    . "DELETE FROM external_channel_unmatched_senders WHERE provider_scope_id = $team; "
+    . "DELETE FROM workflow_approval_medium_accounts WHERE medium = 'slack' AND provider_workspace_id = $team AND projected",
+);
+my %db_seed = (fixtureUsers => 1, laneIdentities => 0, laneUnmatched => 0, emailLinkOrigin => 'email');
+my $db = { %db_seed, %{ $state->{db} // {} } };
 
 if ($line =~ /^-n control-plane get deployment control-api -o jsonpath=\S*$root_env/) {
   $out = $state->{env};
@@ -373,6 +397,18 @@ if ($line =~ /^-n control-plane get deployment control-api -o jsonpath=\S*$root_
     unless grep { m{^communicationchannel/lane-slack-} } keys %{ $state->{objects} };
 } elsif ($line =~ /^delete -f (\S+) --ignore-not-found --timeout=20s$/) {
   delete $state->{objects}{$_} for manifest_objects($1);
+} elsif ($line eq "$psql$sql{laneRows}") {
+  $out = "$db->{laneIdentities}|$db->{laneUnmatched}\n";
+} elsif ($line eq "$psql$sql{fixtureUsers}") {
+  $out = "$db->{fixtureUsers}\n";
+} elsif ($line eq "$psql$sql{emailLink}") {
+  $out = "$db->{emailLinkOrigin}\n" if $state->{replayed} && defined $db->{emailLinkOrigin};
+} elsif ($line eq "$psql$sql{cleanup}") {
+  $out = "DELETE 0\n";
+  $db->{cleanups} = ($db->{cleanups} // 0) + 1;
+  $db->{laneIdentities} = 0;
+  $db->{laneUnmatched} = 0;
+  $state->{db} = $db;
 } else {
   append_log("unknown $logged");
   fatal("unknown command line '$line'");
