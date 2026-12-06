@@ -451,16 +451,19 @@ export async function removeSlackAssociations(params: {
   }
 }
 
+/**
+ * The Profile targets of each Slack account: the target of the account's
+ * External channel (`communication_channel_ref`), when the user can still see
+ * it (X24). A row the email link projected carries no provider user in the
+ * channel's `spec.slack[].userIds`, so the ref, not that list, decides; a
+ * deleted channel leaves no target.
+ */
 export async function attachSlackTargetsToAccounts(
   gateway: K8sGateway,
   userId: string,
   accounts: VerifiedMediumAccount[]
 ): Promise<Array<VerifiedMediumAccount & { targets?: SlackApprovalTarget[] }>> {
   const targets = await listSlackApprovalTargets({ gateway, userId })
-  const channels = (await gateway.listResource(
-    'communicationchannels',
-    '*'
-  )) as CommunicationChannelResource[]
   const targetByName = new Map(
     targets.items.map(target => [`${target.channelNamespace}/${target.channelName}`, target])
   )
@@ -473,24 +476,12 @@ export async function attachSlackTargetsToAccounts(
     ) {
       return account.medium === 'slack' ? { ...account, targets: [] } : account
     }
-    const matched: SlackApprovalTarget[] = []
-    for (const channel of channels) {
-      const key = `${optionalString(channel.metadata?.namespace)}/${optionalString(channel.metadata?.name)}`
-      const target = targetByName.get(key)
-      if (!target) continue
-      if (account.communicationChannelRef && account.communicationChannelRef !== key) continue
-      const groups = normalizeSlackGroups(channel.spec?.slack)
-      const group = groups.find(
-        group =>
-          optionalString(group.channelId) === account.providerChannelId &&
-          optionalString(group.workspaceId) === account.providerWorkspaceId &&
-          (group.userIds ?? []).includes(account.providerUserId)
-      )
-      if (group) matched.push(target)
-    }
+    const target = account.communicationChannelRef
+      ? targetByName.get(account.communicationChannelRef)
+      : undefined
     return {
       ...account,
-      targets: matched,
+      targets: target ? [target] : [],
     }
   })
 }

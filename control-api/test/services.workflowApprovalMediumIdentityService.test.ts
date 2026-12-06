@@ -400,7 +400,10 @@ describe('workflowApprovalMediumIdentityService', () => {
         ],
         rowCount: 1,
       } as any)
-      // disable runs inside withTransaction: UPDATE the account (rowCount 1) ...
+      // disable runs inside withTransaction: the Slack-key read finds no Slack
+      // row (a Telegram account keeps the one-row disable) ...
+      .mockResolvedValueOnce({ rows: [], rowCount: 0 } as any)
+      // ... UPDATE the account (rowCount 1) ...
       .mockResolvedValueOnce({ rows: [], rowCount: 1 } as any)
       // ... then the preferred_account_id lifecycle cleanup.
       .mockResolvedValueOnce({ rows: [], rowCount: 0 } as any)
@@ -421,7 +424,8 @@ describe('workflowApprovalMediumIdentityService', () => {
       disableVerifiedMediumAccount({ userId: 'user-1', accountId: 'account-1' })
     ).resolves.toBe(true)
     // Lifecycle cleanup query targets user_notification_preferences.
-    expect(String(mockedQuery.mock.calls[3]![0])).toContain('user_notification_preferences')
+    expect(String(mockedQuery.mock.calls[2]![0])).toContain("medium = 'slack'")
+    expect(String(mockedQuery.mock.calls[4]![0])).toContain('user_notification_preferences')
   })
 
   it('can list disabled medium accounts only when explicitly requested', async () => {

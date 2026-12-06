@@ -193,4 +193,46 @@ describe('token-leak redaction', () => {
     expect(lines[2]).toContain('"method":"GET"')
     for (const line of lines) expect(line).not.toContain(token)
   })
+
+  // T24 (External Channels PR04, R66, X15): the email link reads a provider
+  // mailbox field; a logged object that carries it keeps no address.
+  it('removes email addresses at the top level, one level down and under profile', () => {
+    const paths = [
+      'email',
+      '*.email',
+      'providerEmail',
+      '*.providerEmail',
+      'profile.email',
+      '*.profile.email',
+    ]
+    for (const path of paths) {
+      expect(TOKEN_LEAK_REDACT_PATHS).toContain(path)
+      expect(REQUIRED_REDACT_PATHS).toContain(path)
+    }
+    const lines: string[] = []
+    const sink = new Writable({
+      write(chunk, _encoding, done) {
+        lines.push(String(chunk))
+        done()
+      },
+    })
+    const logger = pino({ redact: { paths: [...TOKEN_LEAK_REDACT_PATHS], remove: true } }, sink)
+    logger.info(
+      {
+        email: 'top-level@example.test',
+        providerEmail: 'provider@example.test',
+        profile: { email: 'profile@example.test', realName: 'Fixture Person' },
+        user: { email: 'nested@example.test', id: 'U0FIXTURE' },
+        lookup: { providerEmail: 'nested-provider@example.test' },
+        response: { profile: { email: 'nested-profile@example.test' } },
+      },
+      'email lookup'
+    )
+
+    // Witness: the record was written with its non-email fields intact.
+    expect(lines).toHaveLength(1)
+    expect(lines[0]).toContain('"realName":"Fixture Person"')
+    expect(lines[0]).toContain('"id":"U0FIXTURE"')
+    expect(lines[0]).not.toContain('@example.test')
+  })
 })

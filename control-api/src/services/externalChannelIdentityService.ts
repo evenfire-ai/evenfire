@@ -1,0 +1,678 @@
+import { type DbClient, pool, withTransaction } from '../db.js'
+import type { K8sGateway } from '../k8s.js'
+import { rootLogger } from '../observability/logger.js'
+import { slackAuthTest, slackUsersInfoEmail } from './slackAuthTest.js'
+import type { ProviderTargetBindingInput } from './workflowApprovalMediumOperationalIdentityService.js'
+import { findVerifiedOperationalMediumAccount } from './workflowApprovalMediumOperationalIdentityService.js'
+import { userCanAccessSlackCommunicationChannel } from './workflowApprovalMediumSlackVerificationService.js'
+
+/**
+ * External channel identities (migration 0161_external_channel_identities): one
+ * active identity maps a Slack key (workspace, provider user) to one Evenfire
+ * user. This module holds the Slack sender resolve
+ * (`resolveExternalChannelSender`, extracted from the mcp-host resolve route),
+ * the email match, the unmatched-sender store and the key-wide disablers the
+ * unlink, retire and channel-delete paths share.
+ *
+ * Nothing here logs an email address, a token or a `users.info` body.
+ */
+const log = rootLogger.child({ module: 'external-channel-identity' })
+
+const SLACK_EMAIL_SCOPE = 'users:read.email'
+const UNMATCHED_LOOKUP_INTERVAL = "interval '1 day'"
+
+export type ExternalChannelDisableReason = 'user_unlink' | 'admin_removal' | 'retire'
+
+export type SlackIdentityKey = { providerScopeId: string; providerAccountId: string }
+
+export type ResolveExternalChannelSenderInput = {
+  callerHostRefs: readonly string[]
+  providerUserId: string
+  providerWorkspaceId: string | null
+  providerChannelId: string
+  providerChannelType?: string | null
+  providerTarget?: ProviderTargetBindingInput | null
+}
+
+export type ResolveExternalChannelSenderDeps = { gateway: K8sGateway }
+
+export type ResolveExternalChannelSenderResult =
+  | { ok: true; userId: string }
+  | {
+      ok: false
+      status: 403 | 404 | 502
+      error:
+        | 'medium_account_not_found'
+        | 'communication_channel_access_denied'
+        | 'lookup_permission_missing'
+        | 'email_lookup_failed'
+    }
+
+type ReceivingChannel = { hostRef: string; namespace: string; name: string; ref: string }
+
+const NOT_FOUND = { ok: false, status: 404, error: 'medium_account_not_found' } as const
+const ACCESS_DENIED = {
+  ok: false,
+  status: 403,
+  error: 'communication_channel_access_denied',
+} as const
+const LOOKUP_FAILED = { ok: false, status: 502, error: 'email_lookup_failed' } as const
+const PERMISSION_MISSING = { ok: false, status: 403, error: 'lookup_permission_missing' } as const
+
+function trimmed(value: string | null | undefined): string {
+  return value?.trim() || ''
+}
+
+function receivingChannel(target: ProviderTargetBindingInput | null | undefined): {
+  hostRef: string
+  channel: ReceivingChannel | null
+} {
+  const hostRef = trimmed(target?.hostRef)
+  const namespace = trimmed(target?.communicationChannelNamespace)
+  const name = trimmed(target?.communicationChannelName)
+  return {
+    hostRef,
+    channel:
+      hostRef && namespace && name
+        ? { hostRef, namespace, name, ref: `${namespace}/${name}` }
+        : null,
+  }
+}
+
+/**
+ * Resolves a Slack sender to an Evenfire user for the mcp-host resolve route.
+ *
+ * When `providerTarget.hostRef` is not one of the caller's `hostRefs`, the
+ * route answers as before 0161_external_channel_identities (R126): the
+ * identity-only account lookup, the account's channel ref equal to the
+ * receiving ref, and the access check; no lookup and no write. Otherwise, in order: (1) an account row of the
+ * conversation, (2) an active identity of the key whose user is active,
+ * (2b) a key blocked by a user or admin unlink, (3) an unmatched row of the
+ * receiving channel looked up in the last day, (4) the Slack email lookup and
+ * match, (5) the access check for the receiving channel and the projection of
+ * an account row for it.
+ */
+export async function resolveExternalChannelSender(
+  input: ResolveExternalChannelSenderInput,
+  deps: ResolveExternalChannelSenderDeps
+): Promise<ResolveExternalChannelSenderResult> {
+  const { hostRef, channel } = receivingChannel(input.providerTarget)
+  const account = await findVerifiedOperationalMediumAccount(
+    {
+      medium: 'slack',
+      providerUserId: input.providerUserId,
+      providerWorkspaceId: input.providerWorkspaceId,
+      providerChannelId: input.providerChannelId,
+      providerChannelType: input.providerChannelType,
+      providerTarget: input.providerTarget,
+    },
+    undefined,
+    { channelBinding: 'identity-only' }
+  )
+
+  if (!hostRef || !input.callerHostRefs.includes(hostRef)) {
+    if (!account) return NOT_FOUND
+    if (
+      !channel ||
+      (account.communicationChannelRef || '') !== channel.ref ||
+      !(await userCanAccessSlackCommunicationChannel({
+        gateway: deps.gateway,
+        userId: account.userId,
+        hostRef: channel.hostRef,
+        channelName: channel.name,
+        channelNamespace: channel.namespace,
+      }))
+    ) {
+      return ACCESS_DENIED
+    }
+    return { ok: true, userId: account.userId }
+  }
+
+  if (account) {
+    return finishResolve(input, deps, account.userId, account.communicationChannelRef)
+  }
+
+  const scopeId = trimmed(input.providerWorkspaceId)
+  if (!scopeId) return NOT_FOUND
+  const key: SlackIdentityKey = {
+    providerScopeId: scopeId,
+    providerAccountId: input.providerUserId,
+  }
+
+  const identityUserId = await findActiveIdentityUser(pool, key)
+  if (identityUserId) return finishResolve(input, deps, identityUserId, null)
+  if (await isBlockedKey(pool, key)) return NOT_FOUND
+  if (!channel) return NOT_FOUND
+
+  if (await countRecentUnmatchedSender(channel.ref, key)) return NOT_FOUND
+
+  const lookup = await lookupSlackSenderEmail(deps.gateway, channel, input.providerUserId)
+  if (!lookup.ok) return lookup.result
+  const matchedUserId = lookup.email ? await matchActiveUserByEmail(pool, lookup.email) : null
+  if (!matchedUserId) {
+    await upsertUnmatchedSender(channel.ref, key, lookup.email)
+    return NOT_FOUND
+  }
+  const linkedUserId = await linkIdentityByEmail(key, matchedUserId)
+  if (!linkedUserId) return NOT_FOUND
+  return finishResolve(input, deps, linkedUserId, null)
+}
+
+async function finishResolve(
+  input: ResolveExternalChannelSenderInput,
+  deps: ResolveExternalChannelSenderDeps,
+  userId: string,
+  stepOneRef: string | null
+): Promise<ResolveExternalChannelSenderResult> {
+  const { channel } = receivingChannel(input.providerTarget)
+  if (
+    !channel ||
+    !(await userCanAccessSlackCommunicationChannel({
+      gateway: deps.gateway,
+      userId,
+      hostRef: channel.hostRef,
+      channelName: channel.name,
+      channelNamespace: channel.namespace,
+    }))
+  ) {
+    return ACCESS_DENIED
+  }
+  if (stepOneRef === channel.ref) return { ok: true, userId }
+  const scopeId = trimmed(input.providerWorkspaceId)
+  if (!scopeId) return ACCESS_DENIED
+  const projected = await projectSlackAccountRow({
+    userId,
+    key: { providerScopeId: scopeId, providerAccountId: input.providerUserId },
+    providerChannelId: input.providerChannelId,
+    communicationChannelRef: channel.ref,
+  })
+  return projected ? { ok: true, userId } : NOT_FOUND
+}
+
+async function findActiveIdentityUser(db: DbClient, key: SlackIdentityKey): Promise<string | null> {
+  const result = await db.query(
+    `SELECT eci.user_id AS "userId"
+       FROM external_channel_identities eci
+       JOIN users u ON u.id = eci.user_id AND u.lifecycle_state = 'active'
+      WHERE eci.medium = 'slack'
+        AND eci.provider_scope_id = $1
+        AND eci.provider_account_id = $2
+        AND eci.disabled_at IS NULL
+      LIMIT 1`,
+    [key.providerScopeId, key.providerAccountId]
+  )
+  return (result.rows[0] as { userId: string } | undefined)?.userId ?? null
+}
+
+/** No active identity of the key, and a user or admin unlink disabled one. */
+async function isBlockedKey(db: DbClient, key: SlackIdentityKey): Promise<boolean> {
+  const result = await db.query(
+    `SELECT bool_or(disabled_at IS NULL) AS "hasActive",
+            bool_or(disabled_reason IN ('user_unlink', 'admin_removal')) AS "hasUnlink"
+       FROM external_channel_identities
+      WHERE medium = 'slack' AND provider_scope_id = $1 AND provider_account_id = $2`,
+    [key.providerScopeId, key.providerAccountId]
+  )
+  const row = result.rows[0] as { hasActive: boolean | null; hasUnlink: boolean | null }
+  return row.hasActive !== true && row.hasUnlink === true
+}
+
+/** Step 3: a row looked up in the last day counts the message and answers 404. */
+async function countRecentUnmatchedSender(ref: string, key: SlackIdentityKey): Promise<boolean> {
+  const result = await pool.query(
+    `UPDATE external_channel_unmatched_senders
+        SET attempt_count = attempt_count + 1, last_seen_at = now()
+      WHERE communication_channel_ref = $1
+        AND medium = 'slack'
+        AND provider_scope_id = $2
+        AND provider_account_id = $3
+        AND looked_up_at > now() - ${UNMATCHED_LOOKUP_INTERVAL}`,
+    [ref, key.providerScopeId, key.providerAccountId]
+  )
+  return (result.rowCount ?? 0) > 0
+}
+
+async function upsertUnmatchedSender(
+  ref: string,
+  key: SlackIdentityKey,
+  providerEmail: string | null
+): Promise<void> {
+  await pool.query(
+    `INSERT INTO external_channel_unmatched_senders
+       (communication_channel_ref, medium, provider_scope_id, provider_account_id, provider_email,
+        attempt_count, first_seen_at, last_seen_at, looked_up_at)
+     VALUES ($1, 'slack', $2, $3, $4, 1, now(), now(), now())
+     ON CONFLICT (communication_channel_ref, medium, provider_scope_id, provider_account_id)
+     DO UPDATE SET attempt_count = external_channel_unmatched_senders.attempt_count + 1,
+                   last_seen_at = now(),
+                   provider_email = EXCLUDED.provider_email,
+                   looked_up_at = now()`,
+    [ref, key.providerScopeId, key.providerAccountId, providerEmail]
+  )
+}
+
+/** Deletes the key's unmatched rows in every channel, inside an identity write. */
+export async function deleteUnmatchedSendersOfKey(
+  db: DbClient,
+  key: SlackIdentityKey
+): Promise<void> {
+  await db.query(
+    `DELETE FROM external_channel_unmatched_senders
+      WHERE medium = 'slack' AND provider_scope_id = $1 AND provider_account_id = $2`,
+    [key.providerScopeId, key.providerAccountId]
+  )
+}
+
+/** X07: exactly one active user whose email equals `email`, ignoring case. */
+export async function matchActiveUserByEmail(db: DbClient, email: string): Promise<string | null> {
+  const result = await db.query(
+    `SELECT id FROM users WHERE lower(email) = lower($1) AND lifecycle_state = 'active' LIMIT 2`,
+    [email]
+  )
+  return result.rows.length === 1 ? (result.rows[0] as { id: string }).id : null
+}
+
+type SlackLookup =
+  | { ok: true; email: string | null }
+  | { ok: false; result: ResolveExternalChannelSenderResult }
+
+/**
+ * Step 4: the bot token of the receiving channel, `auth.test` for its scopes
+ * and team, then `users.info` for the sender's email. Each failure is logged
+ * with its provider error code only.
+ */
+async function lookupSlackSenderEmail(
+  gateway: K8sGateway,
+  channel: ReceivingChannel,
+  providerUserId: string
+): Promise<SlackLookup> {
+  const failed = (reason: string, err?: unknown): SlackLookup => {
+    log.warn(
+      {
+        communicationChannelRef: channel.ref,
+        providerError: reason,
+        errorName: err instanceof Error ? err.name : undefined,
+      },
+      'slack email lookup failed'
+    )
+    return { ok: false, result: LOOKUP_FAILED }
+  }
+  let botToken: string | null
+  try {
+    botToken = await readSlackChannelBotToken(gateway, channel.namespace, channel.name)
+  } catch (err) {
+    return failed('bot_token_unreadable', err)
+  }
+  if (!botToken) return failed('bot_token_missing')
+  let auth: Awaited<ReturnType<typeof slackAuthTest>>
+  try {
+    auth = await slackAuthTest(botToken)
+  } catch (err) {
+    return failed('auth_test_network_error', err)
+  }
+  if (!auth.ok) return failed(auth.providerError)
+  if (!auth.scopes?.includes(SLACK_EMAIL_SCOPE)) {
+    return { ok: false, result: PERMISSION_MISSING }
+  }
+  let info: Awaited<ReturnType<typeof slackUsersInfoEmail>>
+  try {
+    info = await slackUsersInfoEmail(botToken, providerUserId)
+  } catch (err) {
+    return failed('users_info_network_error', err)
+  }
+  if (!info.ok) return failed(info.providerError)
+  if (!info.teamId || !auth.teamId || info.teamId !== auth.teamId) {
+    log.warn(
+      { communicationChannelRef: channel.ref, teamMatch: false },
+      'slack sender team differs from the bot team'
+    )
+    return { ok: false, result: NOT_FOUND }
+  }
+  return { ok: true, email: info.email }
+}
+
+function isNotFoundError(err: unknown): boolean {
+  const e = err as {
+    statusCode?: number
+    code?: number
+    httpStatus?: number
+    response?: { statusCode?: number; status?: number }
+  }
+  return (
+    (e?.statusCode ??
+      e?.httpStatus ??
+      e?.code ??
+      e?.response?.statusCode ??
+      e?.response?.status) === 404
+  )
+}
+
+/**
+ * The `slack-bot-token` of a CommunicationChannel's credentials Secret (the
+ * operator's `credentialsSecretRef`, else `cc-<name>-credentials`, as the
+ * credentials route resolves it). Null when the channel, the Secret or the key
+ * is absent; any other read error is thrown.
+ */
+export async function readSlackChannelBotToken(
+  gateway: K8sGateway,
+  namespace: string,
+  name: string
+): Promise<string | null> {
+  let channel: { spec?: { credentialsSecretRef?: { name?: string } } }
+  try {
+    channel = (await gateway.getResource(
+      'communicationchannels',
+      name,
+      namespace
+    )) as typeof channel
+  } catch (err) {
+    if (isNotFoundError(err)) return null
+    throw err
+  }
+  const secretName = channel.spec?.credentialsSecretRef?.name || `cc-${name}-credentials`
+  let secret: { data?: Record<string, string> }
+  try {
+    secret = (await gateway.getSecret(secretName, namespace)) as typeof secret
+  } catch (err) {
+    if (isNotFoundError(err)) return null
+    throw err
+  }
+  const encoded = secret.data?.['slack-bot-token']
+  if (!encoded) return null
+  return Buffer.from(encoded, 'base64').toString('utf8').trim() || null
+}
+
+/**
+ * The match transaction: the matched user is still active, the key has no
+ * active identity of another user and is not blocked, then the identity is
+ * written with `origin = 'email'` and the key's unmatched rows are deleted.
+ * Returns the key's active user, or null (no write) when the user is no longer
+ * active or an unlink blocked the key during the lookup.
+ */
+async function linkIdentityByEmail(key: SlackIdentityKey, userId: string): Promise<string | null> {
+  return withTransaction(async db => {
+    const user = await db.query(
+      `SELECT 1 FROM users WHERE id = $1 AND lifecycle_state = 'active' FOR SHARE`,
+      [userId]
+    )
+    if ((user.rowCount ?? 0) === 0) return null
+    const rows = await selectIdentitiesOfKeyForUpdate(db, key)
+    const active = rows.find(row => row.disabledAt === null)
+    if (active) return active.userId
+    if (
+      rows.some(
+        row => row.disabledReason === 'user_unlink' || row.disabledReason === 'admin_removal'
+      )
+    ) {
+      return null
+    }
+    await deleteUnmatchedSendersOfKey(db, key)
+    return insertIdentity(db, key, userId, 'email')
+  })
+}
+
+type IdentityRow = {
+  id: string
+  userId: string
+  disabledAt: string | null
+  disabledReason: ExternalChannelDisableReason | null
+}
+
+export async function selectIdentitiesOfKeyForUpdate(
+  db: DbClient,
+  key: SlackIdentityKey
+): Promise<IdentityRow[]> {
+  const result = await db.query(
+    `SELECT id,
+            user_id AS "userId",
+            disabled_at AS "disabledAt",
+            disabled_reason AS "disabledReason"
+       FROM external_channel_identities
+      WHERE medium = 'slack' AND provider_scope_id = $1 AND provider_account_id = $2
+      ORDER BY created_at DESC
+      FOR UPDATE`,
+    [key.providerScopeId, key.providerAccountId]
+  )
+  return result.rows as IdentityRow[]
+}
+
+/**
+ * Inserts an active identity; a concurrent insert of the key wins through the
+ * active-key unique index, and the re-select returns whichever user holds it.
+ */
+export async function insertIdentity(
+  db: DbClient,
+  key: SlackIdentityKey,
+  userId: string,
+  origin: 'email' | 'code'
+): Promise<string | null> {
+  await db.query(
+    `INSERT INTO external_channel_identities
+       (user_id, medium, provider_scope_id, provider_account_id, origin)
+     VALUES ($1, 'slack', $2, $3, $4)
+     ON CONFLICT DO NOTHING`,
+    [userId, key.providerScopeId, key.providerAccountId, origin]
+  )
+  const result = await db.query(
+    `SELECT user_id AS "userId"
+       FROM external_channel_identities
+      WHERE medium = 'slack' AND provider_scope_id = $1 AND provider_account_id = $2
+        AND disabled_at IS NULL`,
+    [key.providerScopeId, key.providerAccountId]
+  )
+  return (result.rows[0] as { userId: string } | undefined)?.userId ?? null
+}
+
+/**
+ * X09: the account row of (conversation, receiving channel) for a user whose
+ * identity is still active, `projected = true`. False when a disabler committed
+ * after the identity was read.
+ */
+async function projectSlackAccountRow(params: {
+  userId: string
+  key: SlackIdentityKey
+  providerChannelId: string
+  communicationChannelRef: string
+}): Promise<boolean> {
+  return withTransaction(async db => {
+    const identity = await db.query(
+      `SELECT 1
+         FROM external_channel_identities
+        WHERE medium = 'slack' AND provider_scope_id = $1 AND provider_account_id = $2
+          AND user_id = $3 AND disabled_at IS NULL
+        FOR SHARE`,
+      [params.key.providerScopeId, params.key.providerAccountId, params.userId]
+    )
+    if ((identity.rowCount ?? 0) === 0) return false
+    await db.query(
+      `INSERT INTO workflow_approval_medium_accounts
+         (user_id, medium, provider_user_id, provider_workspace_id, provider_channel_id,
+          communication_channel_ref, verified_at, projected)
+       VALUES ($1, 'slack', $2, $3, $4, $5, now(), true)
+       ON CONFLICT DO NOTHING`,
+      [
+        params.userId,
+        params.key.providerAccountId,
+        params.key.providerScopeId,
+        params.providerChannelId,
+        params.communicationChannelRef,
+      ]
+    )
+    return true
+  })
+}
+
+/**
+ * Key-wide disable, inside the caller's transaction: the key's active identity
+ * first, then every active Slack account row of the key, then, for the
+ * unlinks (not the retire, whose base path leaves preferences as they are),
+ * any preference pointing at a disabled row (R119). Returns the disabled
+ * account rows.
+ */
+export async function disableSlackIdentityKey(
+  db: DbClient,
+  key: SlackIdentityKey,
+  reason: ExternalChannelDisableReason
+): Promise<Array<{ id: string; userId: string; providerChannelId: string | null }>> {
+  await db.query(
+    `UPDATE external_channel_identities
+        SET disabled_at = now(), disabled_reason = $3
+      WHERE medium = 'slack' AND provider_scope_id = $1 AND provider_account_id = $2
+        AND disabled_at IS NULL`,
+    [key.providerScopeId, key.providerAccountId, reason]
+  )
+  const disabled = await db.query(
+    `UPDATE workflow_approval_medium_accounts
+        SET disabled_at = now(), updated_at = now()
+      WHERE medium = 'slack' AND provider_workspace_id = $1 AND provider_user_id = $2
+        AND disabled_at IS NULL
+      RETURNING id, user_id AS "userId", provider_channel_id AS "providerChannelId"`,
+    [key.providerScopeId, key.providerAccountId]
+  )
+  const rows = disabled.rows as Array<{
+    id: string
+    userId: string
+    providerChannelId: string | null
+  }>
+  if (reason !== 'retire') {
+    await clearPreferredAccounts(
+      db,
+      rows.map(row => row.id)
+    )
+  }
+  return rows
+}
+
+export async function clearPreferredAccounts(db: DbClient, accountIds: string[]): Promise<void> {
+  if (accountIds.length === 0) return
+  await db.query(
+    `UPDATE user_notification_preferences
+        SET preferred_account_id = NULL, updated_at = now()
+      WHERE preferred_account_id = ANY($1::uuid[])`,
+    [accountIds]
+  )
+}
+
+export type ExternalChannelIdentitySummary = {
+  id: string
+  medium: 'slack'
+  providerScopeId: string
+  providerAccountId: string
+  origin: 'email' | 'code'
+  createdAt: string
+}
+
+/** The user's active Slack identities, for the Profile list. */
+export async function listActiveSlackIdentities(
+  userId: string
+): Promise<ExternalChannelIdentitySummary[]> {
+  const result = await pool.query(
+    `SELECT id,
+            medium,
+            provider_scope_id AS "providerScopeId",
+            provider_account_id AS "providerAccountId",
+            origin,
+            created_at AS "createdAt"
+       FROM external_channel_identities
+      WHERE user_id = $1 AND medium = 'slack' AND disabled_at IS NULL
+      ORDER BY created_at ASC`,
+    [userId]
+  )
+  return result.rows as ExternalChannelIdentitySummary[]
+}
+
+/**
+ * E5b: the caller unlinks one of its own active identities, which disables the
+ * key (`user_unlink`). False when the identity is not the caller's or is not
+ * active. Returns the key and its disabled account rows for the association
+ * cleanup.
+ */
+export async function unlinkOwnSlackIdentity(params: {
+  userId: string
+  identityId: string
+}): Promise<{
+  key: SlackIdentityKey
+  rows: Array<{ id: string; userId: string; providerChannelId: string | null }>
+} | null> {
+  return withTransaction(async db => {
+    const result = await db.query(
+      `SELECT provider_scope_id AS "providerScopeId",
+              provider_account_id AS "providerAccountId"
+         FROM external_channel_identities
+        WHERE id = $1 AND user_id = $2 AND medium = 'slack' AND disabled_at IS NULL
+        FOR UPDATE`,
+      [params.identityId, params.userId]
+    )
+    const key = result.rows[0] as SlackIdentityKey | undefined
+    if (!key) return null
+    return { key, rows: await disableSlackIdentityKey(db, key, 'user_unlink') }
+  })
+}
+
+/**
+ * X16: after a CommunicationChannel is deleted, its active account rows are
+ * disabled, preferences pointing at them cleared and its unmatched rows
+ * deleted, in one transaction. Identities stay.
+ */
+export async function disableCommunicationChannelAccounts(ref: string): Promise<number> {
+  return withTransaction(async db => {
+    const disabled = await db.query(
+      `UPDATE workflow_approval_medium_accounts
+          SET disabled_at = now(), updated_at = now()
+        WHERE communication_channel_ref = $1 AND disabled_at IS NULL
+        RETURNING id`,
+      [ref]
+    )
+    const ids = (disabled.rows as Array<{ id: string }>).map(row => row.id)
+    await clearPreferredAccounts(db, ids)
+    await db.query(
+      `DELETE FROM external_channel_unmatched_senders WHERE communication_channel_ref = $1`,
+      [ref]
+    )
+    return ids.length
+  })
+}
+
+export type SlackEmailPermissionState = 'granted' | 'missing' | 'unknown'
+
+/**
+ * X17: whether a Slack channel's bot token holds `users:read.email`, from one
+ * direct `auth.test` call. `unknown` when the token is absent or unreadable or
+ * the call fails; `missing` when the scopes header lacks the scope or is absent.
+ */
+export async function slackEmailPermissionState(
+  gateway: K8sGateway,
+  namespace: string,
+  name: string
+): Promise<SlackEmailPermissionState> {
+  const ref = `${namespace}/${name}`
+  let botToken: string | null
+  try {
+    botToken = await readSlackChannelBotToken(gateway, namespace, name)
+  } catch (err) {
+    log.warn(
+      { communicationChannelRef: ref, errorName: err instanceof Error ? err.name : undefined },
+      'slack email permission: bot token unreadable'
+    )
+    return 'unknown'
+  }
+  if (!botToken) return 'unknown'
+  let auth: Awaited<ReturnType<typeof slackAuthTest>>
+  try {
+    auth = await slackAuthTest(botToken)
+  } catch (err) {
+    log.warn(
+      { communicationChannelRef: ref, errorName: err instanceof Error ? err.name : undefined },
+      'slack email permission: auth.test failed'
+    )
+    return 'unknown'
+  }
+  if (!auth.ok) {
+    log.warn(
+      { communicationChannelRef: ref, providerError: auth.providerError },
+      'slack email permission: auth.test refused'
+    )
+    return 'unknown'
+  }
+  return auth.scopes?.includes(SLACK_EMAIL_SCOPE) ? 'granted' : 'missing'
+}

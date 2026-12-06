@@ -3,6 +3,7 @@ import { config } from '../../config.js'
 import { asyncHandler } from '../../http/asyncHandler.js'
 import { enforceNamespace } from '../../http/namespaceAudit.js'
 import type { K8sGateway } from '../../k8s.js'
+import { slackEmailPermissionState } from '../../services/externalChannelIdentityService.js'
 import { secretKeyNames } from '../../services/secretKeyNames.js'
 
 function ccCredentialsSecretName(ccName: string): string {
@@ -80,6 +81,24 @@ export function registerCommunicationChannelCredentialsRoutes(
       const keys = await secretKeyNames(gateway, secretName, ns)
 
       res.status(200).json({ name, secretName, namespace: ns, keys })
+    })
+  )
+
+  /**
+   * Whether the channel's Slack bot token holds `users:read.email`, which the
+   * email link of senders needs (X17). One `auth.test` call per request;
+   * `unknown` when the token is absent or the call fails.
+   */
+  router.get(
+    '/admin/communication-channels/:name/slack-email-permission',
+    enforceNamespace(config.communicationChannelsNamespace),
+    asyncHandler(async (req, res) => {
+      const state = await slackEmailPermissionState(
+        gateway,
+        config.communicationChannelsNamespace,
+        req.params.name
+      )
+      res.status(200).json({ state })
     })
   )
 

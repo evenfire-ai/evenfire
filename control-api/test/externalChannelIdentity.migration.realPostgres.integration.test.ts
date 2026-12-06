@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
+import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { execFileSync } from 'node:child_process'
 import { randomBytes, randomUUID } from 'node:crypto'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
@@ -6,44 +6,14 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { Pool } from 'pg'
-import { CONTROL_API_MIGRATIONS, type DbClient, initDb } from '../src/db.js'
+import { CONTROL_API_MIGRATIONS, initDb } from '../src/db.js'
 import { EXTERNAL_CHANNEL_IDENTITIES_MIGRATION } from '../src/migrations/migrationRunner.js'
-import { disableVerifiedMediumAccount } from '../src/services/workflowApprovalMediumIdentityService.js'
 import { endPoolAndWaitForClients } from './helpers/realPostgresTeardown.js'
 import './realPostgres.requirement.ts'
 
 // T18 and T19 of the External Channels PR04 spec: migration 0161 on real
 // PostgreSQL, through initDb's own runner, against a fresh database and against
 // databases at 0160 seeded with approval-medium rows.
-
-const routeTestState = vi.hoisted(() => ({ databasePool: null as unknown }))
-
-// The admin unlink (E4) runs through the module pool; bind it to the database
-// under test.
-vi.mock('../src/db.js', async importOriginal => {
-  const actual = await importOriginal<typeof import('../src/db.js')>()
-  const testPool = new Proxy(
-    {},
-    {
-      get(_target, property) {
-        const target = routeTestState.databasePool
-        if (!target || typeof target !== 'object') {
-          throw new Error('realpg_test_database_pool_not_bound')
-        }
-        const value = Reflect.get(target, property, target)
-        return typeof value === 'function' ? value.bind(target) : value
-      },
-    }
-  )
-  return {
-    ...actual,
-    pool: testPool,
-    corePool: testPool,
-    rateLimitPool: testPool,
-    withTransaction: <T>(work: (db: DbClient) => Promise<T>) =>
-      actual.withTransaction(work, testPool as unknown as Pool),
-  }
-})
 
 const adminUrl = process.env.CONTROL_API_REAL_PG_ADMIN_URL
 const describeRealPostgres = adminUrl ? describe : describe.skip
@@ -781,12 +751,17 @@ describeRealPostgres('migration 0161 external channel identities (real PostgreSQ
     expect(legacy.rows).toEqual([{ disabled_at: null }])
 
     // E4, the admin unlink, on one of the two rows; then the rerun completes.
-    routeTestState.databasePool = pool
-    try {
-      expect(await disableVerifiedMediumAccount({ userId: userB, accountId: rowB })).toBe(true)
-    } finally {
-      routeTestState.databasePool = null
-    }
+    // R46: control-api at 0161 does not start after the abort, so E4 runs on
+    // the rolled-back release. This is that release's E4 statement
+    // (`disableVerifiedMediumAccount` before PR04); the PR04 E4 also writes
+    // `external_channel_identities`, which does not exist until 0161 completes.
+    const unlinked = await pool.query(
+      `UPDATE workflow_approval_medium_accounts
+          SET disabled_at = NOW(), updated_at = NOW()
+        WHERE id = $1 AND user_id = $2 AND disabled_at IS NULL`,
+      [rowB, userB]
+    )
+    expect(unlinked.rowCount).toBe(1)
     await runInitDb(pool)
     expect((await schemaState(pool)).receipt).toBe(true)
     const backfilled = await identities(pool)

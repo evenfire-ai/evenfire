@@ -8,6 +8,10 @@ import {
 } from '../../middleware/externalSessionAuth.js'
 import { mcpHostHttpMetrics } from '../../middleware/mcpHostHttpMetrics.js'
 import {
+  listActiveSlackIdentities,
+  unlinkOwnSlackIdentity,
+} from '../../services/externalChannelIdentityService.js'
+import {
   confirmMediumChallenge,
   createMediumChallenge,
 } from '../../services/workflowApprovalMediumIdentityService.js'
@@ -20,6 +24,7 @@ import {
 import {
   attachSlackTargetsToAccounts,
   listSlackApprovalTargets,
+  removeSlackAssociations,
   resolveSlackProviderEventTarget,
 } from '../../services/workflowApprovalMediumSlackVerificationService.js'
 import {
@@ -332,7 +337,10 @@ export function createExternalWorkflowApprovalMediumsRouter(gateway: K8sGateway)
             telegramAttached
           )
           const items = await attachTeamsTargetsToAccounts(gateway, claims.userId, slackAttached)
-          return res.status(200).json({ items })
+          // The user's active Slack identities, each unlinkable through
+          // DELETE /external/workflow-approval-mediums/identities/:id (X24).
+          const identities = await listActiveSlackIdentities(claims.userId)
+          return res.status(200).json({ items, identities })
         } catch (err) {
           next(err)
         }
@@ -463,6 +471,45 @@ export function createExternalWorkflowApprovalMediumsRouter(gateway: K8sGateway)
             accountId,
           })
           return res.status(disabled ? 204 : 404).send()
+        } catch (err) {
+          next(err)
+        }
+      })()
+    }
+  )
+
+  // E5b: the caller unlinks one of its own active Slack identities, which
+  // disables the identity and every row of its key (`user_unlink`, X01). Another
+  // user's or an inactive identity answers 404, as the account delete does.
+  router.delete(
+    '/external/workflow-approval-mediums/identities/:id',
+    ...externalWorkflowApprovalEdgeRateLimits,
+    mcpHostHttpMetrics('external_workflow_approval_medium_identity_delete'),
+    requireValidExternalSessionToken,
+
+    (req, res, next) => {
+      void (async () => {
+        try {
+          const extReq = req as ExternalAuthedRequest
+          const claims = extReq.externalAuth
+          const identityId = String(req.params.id || '').trim()
+          if (!claims) return res.status(401).json({ error: 'Unauthorized' })
+          if (!UUID_RE.test(identityId)) {
+            return res.status(400).json({ error: 'Invalid identity id format' })
+          }
+          const unlinked = await unlinkOwnSlackIdentity({ userId: claims.userId, identityId })
+          if (!unlinked) return res.status(404).send()
+          for (const row of unlinked.rows) {
+            if (row.userId !== claims.userId || !row.providerChannelId) continue
+            await removeSlackAssociations({
+              gateway,
+              userId: claims.userId,
+              providerUserId: unlinked.key.providerAccountId,
+              providerWorkspaceId: unlinked.key.providerScopeId,
+              providerChannelId: row.providerChannelId,
+            })
+          }
+          return res.status(204).send()
         } catch (err) {
           next(err)
         }

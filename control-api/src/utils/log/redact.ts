@@ -62,6 +62,16 @@ export const TOKEN_LEAK_REDACT_PATHS: readonly string[] = [
   'body.token',
   'req.body.token',
   'req.params.token',
+  // Email addresses (External Channels PR04, I9): the email link compares the
+  // provider mailbox field and stores it, but never logs it. `*.` reaches one
+  // level only, so `profile.email` (the Slack `users.info` shape) has its own
+  // paths.
+  'email',
+  '*.email',
+  'providerEmail',
+  '*.providerEmail',
+  'profile.email',
+  '*.profile.email',
 ]
 
 /** Asserted by unit tests so redactions can grow but never shrink. */
@@ -112,4 +122,10 @@ export const REQUIRED_REDACT_PATHS: readonly string[] = [
   'body.token',
   'req.body.token',
   'req.params.token',
+  'email',
+  '*.email',
+  'providerEmail',
+  '*.providerEmail',
+  'profile.email',
+  '*.profile.email',
 ]
