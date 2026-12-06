@@ -1290,6 +1290,71 @@ describe('routes/resources', () => {
       ])
       expect(stored.spec.approval.tools).toEqual(tools)
     })
+
+    // The PUT lock compares against the stored spec: re-saving a capping value
+    // the Host already stores is not a change for the worse, so it is written
+    // without a channel lookup. The worse PUT in each row is the witness that
+    // the lock runs on this Host and sees the active Telegram channel.
+    it.each([
+      {
+        stored: { modeCeiling: 'auto' },
+        worse: { modeCeiling: 'manual' },
+        field: 'spec.approval.modeCeiling',
+        message: `spec.approval.modeCeiling cannot be lowered ${ACTIVE}`,
+      },
+      {
+        stored: {
+          defaultPolicy: 'designated_approvers',
+          channels: { telegram: { approvers: ['user-1'] } },
+        },
+        worse: {
+          defaultPolicy: 'designated_approvers',
+          channels: { telegram: { approvers: ['user-1'], allowModeChange: false } },
+        },
+        field: 'spec.approval.channels.telegram.allowModeChange',
+        message: `spec.approval.channels.telegram.allowModeChange cannot be false ${ACTIVE}`,
+      },
+      {
+        stored: { channels: { telegram: { allowModeChange: false } } },
+        worse: { modeCeiling: 'auto', channels: { telegram: { allowModeChange: false } } },
+        field: 'spec.approval.modeCeiling',
+        message: `spec.approval.modeCeiling cannot be lowered ${ACTIVE}`,
+      },
+    ])(
+      'PUT re-saves a Host that already stores a capping value while a Telegram channel is active',
+      async ({ stored, worse, field, message }) => {
+        const gateway = new MockGateway('mcp-server')
+        const app = makeApp(gateway)
+        // Stored before the channel exists, so the create is not locked.
+        await request(app)
+          .post('/admin/hosts')
+          .send({
+            metadata: { name: 'agent-capped' },
+            spec: { contextRef: 'c1', approval: stored },
+          })
+          .expect(201)
+        await confirmTelegramChannel(app, gateway, 'agent-capped')
+        const update = vi.spyOn(gateway, 'updateResource')
+        const lists = vi.spyOn(gateway, 'listResource')
+
+        await request(app)
+          .put('/admin/hosts/agent-capped')
+          .send({ spec: { contextRef: 'c1', approval: stored } })
+          .expect(200)
+        expect(hostWrites(update)).toHaveLength(1)
+        expect(channelLists(lists)).toEqual([])
+
+        const refused = await request(app)
+          .put('/admin/hosts/agent-capped')
+          .send({ spec: { contextRef: 'c1', approval: worse } })
+          .expect(422)
+        expect(refused.body).toEqual({ errors: [{ field, message }] })
+        expect(hostWrites(update)).toHaveLength(1)
+        expect(channelLists(lists)).toEqual([
+          ['communicationchannels', config.communicationChannelsNamespace],
+        ])
+      }
+    )
   })
 
   describe('Host spec.lifecycle round-trip and validation', () => {
