@@ -73,12 +73,18 @@ every pull request:
   disagrees with the package versions.
 - `validate-release-version-bumps.mjs` fails if a counter goes down.
 
-On pull requests into `dev`, the required check `Repo hygiene (no internal working
-artifacts)` runs the same script with `--previous HEAD^1 --all-services` against
-the merge result. With `--all-services`, a counter may change only in a release
-preparation, that is, a change that raises `desktop-app/package.json`'s version.
-Any other change to a counter fails with `version changed … outside a release
-preparation`. To fix it, reset the version and do not bump it:
+On pull requests into `dev` and in `dev`'s merge queue, the required check `Repo
+hygiene (no internal working artifacts)` runs the same script with `--previous HEAD^1
+--all-services` against the merge result's first parent. In the merge queue that
+result is the commit `dev` moves to, built on `dev`'s tip or on the pull request
+queued ahead of it. That relies on two queue settings in `dev`'s ruleset: merge
+commits (or squash), and every entry must pass. A rebase can make the first parent
+one of the pull request's own commits, and a queue that requires only its last entry
+to pass can merge an entry whose check failed. With `--all-services`, a counter may
+change only in a release preparation, that is, a change that raises
+`desktop-app/package.json`'s version. Any other change to a counter fails with
+`version changed … outside a release preparation`. To fix it, reset the version and
+do not bump it:
 
 ```bash
 (cd <service> && npm version --no-git-tag-version <version on the base>)
@@ -139,9 +145,10 @@ preparation.
 
 ## How a release is made
 
-Images are built by `build-publish.yml`: automatically on every push to `dev`,
-or when a maintainer runs that workflow by hand (`workflow_dispatch`, optionally
-with `build_all`). A release never rebuilds them. It copies images that were
+Images are built by `build-publish.yml`: automatically on pushes to `dev`, or
+when a maintainer runs that workflow by hand (`workflow_dispatch`, optionally
+with `build_all`). It runs one at a time on a branch, so a push whose run is
+replaced while waiting builds nothing; the next push's run builds its images. A release never rebuilds them. It copies images that were
 already built to the release tag.
 
 ```text
@@ -154,13 +161,48 @@ prepare-release.mjs ──► release-prep commit ──► tag vX.Y.Z
                                      release-images.yml ──► :vX.Y.Z (and :stable)
 ```
 
-1. **Continuous builds.** On every push to `dev`,
+1. **Continuous builds.** On a push to `dev`,
    [`build-publish.yml`](../../.github/workflows/build-publish.yml) rebuilds only
-   the images whose source paths changed. Each image is built natively for
+   the images whose source paths changed since the last push whose run succeeded. Each image is built natively for
    `linux/amd64` and `linux/arm64` and merged into one manifest list tagged
    `sha-<7 chars>` and `latest`. The manifest list records the commit it was
    built from in the `org.opencontainers.image.revision` annotation. Pushes to
    `main` do not build images.
+
+   Because runs on a branch wait for each other, every job has a time limit:
+   10 minutes to detect changed images, 45 for each per-architecture build, 15
+   for each manifest merge and 10 for the infra dispatch. A job that reaches
+   its limit is cancelled and the run does not succeed, so the next push's run
+   builds its images again.
+   - **Superseded runs.** A run on `dev` is superseded when a push run that
+     succeeded has already published a newer commit that contains this run's
+     commit. It does not move `:latest` or dispatch the infra deploy, so the
+     dev pins stay on the newer build. A first run, or a re-run of all
+     jobs, ends green without building anything; its "Resolve build mode"
+     step names the newer run. "Re-run failed jobs" and a single-job re-run
+     do not run that step again unless detect itself is re-run, so each manifest merge and the infra
+     dispatch check again: the failed legs still rebuild, each manifest
+     merge still pushes `sha-<7 chars>` but not `:latest`, and the dispatch
+     is skipped. So do not re-run a replaced or older run: once a newer run
+     has succeeded, the re-run does not move `:latest` or the dev pins, and
+     while it waits it can replace the waiting run for `dev`'s tip. Push
+     again, or run the workflow on `dev` with `build_all`.
+     If the check cannot decide, for example on a GitHub API error, it prints
+     a warning and each job goes on as if the run were not superseded:
+     - On a push run, "Resolve build mode" goes on to look up the last push
+       run that succeeded, which also calls the GitHub API. If that lookup
+       fails, the run fails before it builds anything, and the next push's
+       run builds its images. A manual run makes no lookup and builds every
+       image.
+     - Each manifest merge pushes `:latest` as well as `sha-<7 chars>`.
+     - The infra dispatch is sent, so a superseded re-run dispatches its older
+       commit. It uses `INFRA_DISPATCH_TOKEN`, not the token the check uses, so
+       it can succeed while the check fails; in a full GitHub API outage it
+       fails too and the run does not succeed.
+   - **A stuck run.** A normal run takes under 20 minutes. If a Build & Publish
+     run has waited more than about 30 minutes behind another, the running one
+     is stuck: cancel it, and the waiting run starts.
+
 2. **Cut the release.** A maintainer runs:
 
    ```bash
@@ -361,24 +403,25 @@ Read the notes for every release you skip over, not only the target release.
 
 ### Feature-specific notes
 
-| Note                                                                               | Read it when                                                                                                                                                                                                                                                                                                                  |
-| ---------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| [Workflow output PVC upgrade](workflow-output-pvc-upgrade.md)                      | You use WorkflowRecipes with `spec.output.destination: pvc`. The default PVC is now one per parent recipe.                                                                                                                                                                                                                    |
-| [Plugin Workload SDK upgrade and policy migration](plugin-workload-sdk-upgrade.md) | You use the Plugin Workload SDK. It has a required order with the SDK turned off during the upgrade.                                                                                                                                                                                                                          |
-| [GFS permission-store credential lifecycle](gfs-permission-store.md)               | You run the Global File System. It covers provisioning, rotating, and recovering the `gfs_controller` credential.                                                                                                                                                                                                             |
-| [Host PVC layout upgrade](host-pvc-layout-upgrade.md)                              | You upgrade from v0.10.x or v0.11.x and have created stateless Hosts. Run the inventory before the upgrade.                                                                                                                                                                                                                   |
-| [Snippet runner Node permissions](#snippet-runner-node-permissions)                | You run workflow snippets with your own runner image (`CLERUM_SNIPPET_RUNNER_IMAGE`). It must run Node 24.x; Node 25+ blocks its network.                                                                                                                                                                                     |
-| [rpc-proxy default changes](#rpc-proxy-default-changes)                            | You run rpc-proxy from a ConfigMap without `RPC_PROXY_ARTIFACT_DOWNLOAD_TIMEOUT_MS`, or you set a status or activity stream cap.                                                                                                                                                                                              |
-| [User access foundation upgrade](user-access-foundation-upgrade.md)                | You upgrade to the release with External REST user sessions. It has a required order: edge before control-api.                                                                                                                                                                                                                |
-| [Changed code defaults](#changed-code-defaults-first-release-after-v0120)          | You run HCC, WRC, control-api, control-ui or the approval reader with a variable unset. The pull Secret and Host memory limit changes restart non-Desktop Host pods once; plan a window.                                                                                                                                      |
-| [LLM catalog seed retirement](llm-catalog-seed-retirement-upgrade.md)              | You upgrade across migration `0135_llm_retire_seeded_catalog`, use `cost` budgets, or install fresh. Review the kept placeholder prices.                                                                                                                                                                                      |
-| [HCC NetworkPolicy pass bounds](#hcc-networkpolicy-pass-bounds)                    | You upgrade host-context-controller. It can now exit and restart when a NetworkPolicy pass reaches its hard limit, and it refuses to start when `HCC_K8S_REQUEST_TIMEOUT_MS`, `HCC_HOST_K8S_REQUEST_TIMEOUT_MS` or the hard limit is not plain digits, or when a request timeout is not below the hard limit. No RBAC change. |
-| [mcp-host authority staleness floor](#mcp-host-authority-staleness-floor)          | Your `mcp-host-config` sets `HCC_AUTHORITY_MAX_STALENESS_MS` or `CLERUM_CONTEXT_MAPPER_POLL_INTERVAL`, for example as a copy of the minikube file with `60000`.                                                                                                                                                               |
-| [HCC Deployment watch RBAC](#hcc-deployment-watch-rbac)                            | Every cluster. Apply the updated Role before you roll the new host-context-controller image.                                                                                                                                                                                                                                  |
-| [HCC McpServer verdict changes](#hcc-mcpserver-verdict-changes)                    | You alert, filter or report on HCC's McpServer conditions, NetworkPolicy pass results, Secret informer metrics or log lines.                                                                                                                                                                                                  |
-| [Numeric settings in plain digits](#numeric-settings-in-plain-digits)              | You set one of twelve HCC or mcp-host numeric variables to anything but plain digits, or `CLERUM_DYNAMIC_TOOLS_THRESHOLD` to an invalid value. The pod no longer starts.                                                                                                                                                      |
-| [Desktop floor for the GFS watch](#desktop-floor-for-the-gfs-watch)                | You cut the first release that serves the GFS watch. Pass `--minimum-desktop-version` equal to that release, or older Desktop Apps lose live updates.                                                                                                                                                                         |
-| [File-read hooks and `json_transform`](#file-read-hooks-and-json_transform)        | A `preToolUse` hook enforces your file-read policy by matching `file_read`. It does not see `json_transform {file}` reads.                                                                                                                                                                                                    |
+| Note                                                                               | Read it when                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| ---------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| [Workflow output PVC upgrade](workflow-output-pvc-upgrade.md)                      | You use WorkflowRecipes with `spec.output.destination: pvc`. The default PVC is now one per parent recipe.                                                                                                                                                                                                                                                                                                                                                                                                                                           |
+| [Plugin Workload SDK upgrade and policy migration](plugin-workload-sdk-upgrade.md) | You use the Plugin Workload SDK. It has a required order with the SDK turned off during the upgrade.                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| [GFS permission-store credential lifecycle](gfs-permission-store.md)               | You run the Global File System. It covers provisioning, rotating, and recovering the `gfs_controller` credential.                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| [Host PVC layout upgrade](host-pvc-layout-upgrade.md)                              | You upgrade from v0.10.x or v0.11.x and have created stateless Hosts. Run the inventory before the upgrade.                                                                                                                                                                                                                                                                                                                                                                                                                                          |
+| [Snippet runner Node permissions](#snippet-runner-node-permissions)                | You run workflow snippets with your own runner image (`CLERUM_SNIPPET_RUNNER_IMAGE`). It must run Node 24.x; Node 25+ blocks its network.                                                                                                                                                                                                                                                                                                                                                                                                            |
+| [rpc-proxy default changes](#rpc-proxy-default-changes)                            | You run rpc-proxy from a ConfigMap without `RPC_PROXY_ARTIFACT_DOWNLOAD_TIMEOUT_MS`, or you set a status or activity stream cap.                                                                                                                                                                                                                                                                                                                                                                                                                     |
+| [User access foundation upgrade](user-access-foundation-upgrade.md)                | You upgrade to the release with External REST user sessions. It has a required order: edge before control-api.                                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| [Changed code defaults](#changed-code-defaults-first-release-after-v0120)          | You run HCC, WRC, control-api, control-ui or the approval reader with a variable unset. The pull Secret and Host memory limit changes restart non-Desktop Host pods once; plan a window.                                                                                                                                                                                                                                                                                                                                                             |
+| [LLM catalog seed retirement](llm-catalog-seed-retirement-upgrade.md)              | You upgrade across migration `0135_llm_retire_seeded_catalog`, use `cost` budgets, or install fresh. Review the kept placeholder prices.                                                                                                                                                                                                                                                                                                                                                                                                             |
+| [HCC NetworkPolicy pass bounds](#hcc-networkpolicy-pass-bounds)                    | You upgrade host-context-controller. It can now exit and restart when a NetworkPolicy pass reaches its hard limit, and it refuses to start when `HCC_K8S_REQUEST_TIMEOUT_MS`, `HCC_HOST_K8S_REQUEST_TIMEOUT_MS` or the hard limit is not plain digits, or when a request timeout is not below the hard limit. No RBAC change.                                                                                                                                                                                                                        |
+| [mcp-host authority staleness floor](#mcp-host-authority-staleness-floor)          | Your `mcp-host-config` sets `HCC_AUTHORITY_MAX_STALENESS_MS` or `CLERUM_CONTEXT_MAPPER_POLL_INTERVAL`, for example as a copy of the minikube file with `60000`.                                                                                                                                                                                                                                                                                                                                                                                      |
+| [HCC Deployment watch RBAC](#hcc-deployment-watch-rbac)                            | Every cluster. Apply the updated Role before you roll the new host-context-controller image.                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| [HCC McpServer verdict changes](#hcc-mcpserver-verdict-changes)                    | You alert, filter or report on HCC's McpServer conditions, NetworkPolicy pass results, Secret informer metrics or log lines.                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| [Numeric settings in plain digits](#numeric-settings-in-plain-digits)              | You set one of twelve HCC or mcp-host numeric variables to anything but plain digits, or `CLERUM_DYNAMIC_TOOLS_THRESHOLD` to an invalid value. The pod no longer starts.                                                                                                                                                                                                                                                                                                                                                                             |
+| [Desktop floor for the GFS watch](#desktop-floor-for-the-gfs-watch)                | You cut the first release that serves the GFS watch. Pass `--minimum-desktop-version` equal to that release, or older Desktop Apps lose live updates.                                                                                                                                                                                                                                                                                                                                                                                                |
+| [Channel attachments rollout order](#channel-attachments-rollout-order)            | You upgrade to the release with channel attachments. Roll mcp-host, then channel-reader, then workflow-approval-request-reader, and give `clerum-channel-reader-config` its two queue keys before or with the channel-reader image.                                                                                                                                                                                                                                                                                                                  |
+| [File-read hooks and `json_transform`](#file-read-hooks-and-json_transform)        | A `preToolUse` hook enforces your file-read policy by matching `file_read`. It does not see `json_transform {file}` reads.                                                                                                                                                                                                                                                                                                                                                                                                                           |
 
 #### Snippet runner Node permissions
 
@@ -775,6 +818,72 @@ greater than the Desktop App version already committed.
 Before that release is cut, only a cluster deployed from `dev` serves the new
 routes. Older Desktop Apps pointed at such a cluster lose live updates in the
 same way.
+
+### Channel attachments rollout order
+
+Roll the images in this order:
+
+1. mcp-host (`CONTEXT_MAPPER_HOST_IMAGE` on host-context-controller), and wait
+   until every Host pod runs it.
+2. channel-reader (`CONTEXT_MAPPER_CHANNEL_READER_IMAGE`), and wait until every
+   `channel-reader-<host>` Deployment has rolled.
+3. workflow-approval-request-reader.
+
+Out of order, file messages degrade only during the window. With a new
+workflow-approval-request-reader and an old channel-reader, Slack and Teams file
+messages get the "attachments are temporarily unavailable" notice. With a new
+channel-reader and an old mcp-host, a message whose files all fail before
+upload loses the per-file failure notice. Text-only messages are unaffected by
+the image order.
+
+During the rollout in the order above there are two short-lived effects.
+Between the mcp-host and channel-reader rollouts, if control-api becomes
+unreachable between the authorization of a channel message and its admission,
+the old channel-reader drops that message with no reply (its log shows
+`Failed to process message: HTTP 503`); the user resends it. Between the
+channel-reader and workflow-approval-request-reader rollouts, an old
+result-download button (posted by a release built before mid-July 2026)
+accepts one click per message for 10 minutes; another person's click in that
+time is ignored and can be repeated after the rollout.
+
+This release changes which messages share an agent session, and sessions are
+not migrated. A conversation in progress in a Slack direct message with
+`replyInThreads: true`, a Teams personal or group chat, a thread in a Slack
+channel, private channel or group DM with `replyInThreads` false or unset, or a
+Teams channel thread continues in a new session, without its earlier turns.
+Slack direct messages with `replyInThreads` false or unset keep their session.
+
+- Slack direct messages and Teams personal or group chats: one session per
+  sender for the whole chat. Before, in Teams chats and in Slack direct
+  messages with `replyInThreads: true`, the session followed the message's
+  reply target, so a new message could start a session of its own (in Slack,
+  every new top-level message did). Slack direct messages with
+  `replyInThreads` false or unset already had one session per sender.
+- Slack channels, private channels and group DMs with `replyInThreads` false or
+  unset: a message inside a thread uses that thread's own session, and the
+  agent's reply is posted in that thread. Before, it shared the sender's channel
+  session. Workflow-approval decision notices still post at the top level.
+- Teams channels: one session per sender and thread, keyed by the thread's root
+  post.
+
+The Teams channel change starts when mcp-host rolls (step 1): from then on a
+Teams channel thread continues in a new session. The Slack direct message and
+Teams personal or group chat changes start when channel-reader rolls (step 2).
+The Slack channel thread change starts when workflow-approval-request-reader
+rolls (step 3).
+
+A Slack app installed before this release lacks the `files:read` bot scope:
+add it and reinstall the app (see "Upgrading to file attachments" in the Slack
+how-to). Until then text messages work and every shared file is reported to the
+user as not readable.
+While workflow-approval-request-reader itself rolls to this release, a Slack
+post with a file that a pod of the previous release receives can be answered
+without its files, because that release does not read Slack files; resend it.
+
+`clerum-channel-reader-config` gets `CLERUM_CONVERSATION_QUEUE_MAX_DEPTH` and
+`CLERUM_CONVERSATION_QUEUE_MAX_TOTAL` before, or together with, the new
+channel-reader image. A channel-reader pod that starts without them exits at
+config load and restarts until they arrive.
 
 ### File-read hooks and `json_transform`
 
