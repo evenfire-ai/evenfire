@@ -476,8 +476,13 @@ describe('shell card approval route', () => {
     expect(executeSingleTool).toHaveBeenCalledTimes(1)
   })
 
-  it('command after only allowModeChange turns false resolves to once', async () => {
-    openAuto()
+  it('command from Telegram at an auto ceiling, switch on and owner allowed, stores the command grant', async () => {
+    // Positive control for the two cap tests below: the same set-up with no
+    // closing step stores the command grant, so their empty-set assertions can
+    // fail. The ceiling is auto because at allow_all, and at manual, the
+    // shell answer is "once" with or without the cap.
+    const open = policy('auto', true)
+    agent.setApprovalConfig(open, open, true)
     const task = taskFor('telegram', 'C-1')
     expect(
       await suspend(
@@ -496,8 +501,46 @@ describe('shell card approval route', () => {
     const conv = conversationFor(task)
     expect(conv.channel_type).toBe('telegram')
     conv.approval_mode = 'auto'
-    openAuto()
-    const closed = policy('allow_all', false)
+
+    const posted = await answerAndRun(
+      task,
+      { ...bodyFixture, userId: 'user-1', channelType: 'telegram', channelId: 'C-1' },
+      'channel'
+    )
+
+    expect(posted.approvalHandler).toHaveBeenCalledWith(
+      expect.objectContaining({ approved: true, shellAction: 'command' })
+    )
+    expect(executeSingleTool).toHaveBeenCalledTimes(1)
+    expect(conv.auto_shell_grants.wholeTool).toBe(false)
+    expect([...conv.auto_shell_grants.commands]).toEqual([COMMAND])
+  })
+
+  it('command after only allowModeChange turns false resolves to once', async () => {
+    // The ceiling is auto: at allow_all the shell answer is "once" with or
+    // without the channel cap, so the assertion could not fail.
+    const open = policy('auto', true)
+    agent.setApprovalConfig(open, open, true)
+    const task = taskFor('telegram', 'C-1')
+    expect(
+      await suspend(
+        task,
+        card(
+          bodyFixture.requestId,
+          'shell_exec',
+          { command: COMMAND },
+          {
+            authorization_scope: 'exact_invocation',
+            shellCard: BOTH_FLAGS,
+          }
+        )
+      )
+    ).toBe(true)
+    const conv = conversationFor(task)
+    expect(conv.channel_type).toBe('telegram')
+    conv.approval_mode = 'auto'
+    agent.setApprovalConfig(open, open, true)
+    const closed = policy('auto', false)
     agent.setApprovalConfig(closed, closed, true)
 
     await answerAndRun(
@@ -511,9 +554,11 @@ describe('shell card approval route', () => {
   })
 
   it('command after the approver policy drops the owner resolves to once', async () => {
+    // The ceiling is auto: at allow_all the shell answer is "once" with or
+    // without the owner cap, so the assertion could not fail.
     const approvers = (ids: string[]): ApprovalConfig => ({
       defaultPolicy: 'designated_approvers',
-      modeCeiling: 'allow_all',
+      modeCeiling: 'auto',
       channels: { telegram: { enabled: true, approvers: ids, allowModeChange: true } },
     })
     agent.setApprovalConfig(approvers(['user-1']), approvers(['user-1']), true)
