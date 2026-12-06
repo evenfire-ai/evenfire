@@ -9,6 +9,7 @@ import { awaitQueuedHandoffs } from '../testSupport/awaitQueuedHandoffs'
 import type {
   ChannelAdapter,
   Message,
+  ProviderTargetIdentity,
   SendMessageOptions,
   TelegramProviderChatType,
 } from '../types'
@@ -1826,12 +1827,17 @@ describe('S19: a typed command in a group slot that holds the prompts of two ses
 
 // ── The mcp-host session grouping, against the shared vectors ────────────────
 
-/** The four Message fields channel-reader sends to mcp-host for one message. */
+/**
+ * The Message fields that place one message in an mcp-host session: sender,
+ * channel type, channel id, thread id and, for slack, teams and telegram, the
+ * receiving CommunicationChannel's providerTarget (X25).
+ */
 type SessionFields = {
   sender: string
   channelType: Message['channelType']
   channelId: string
   threadId?: string
+  providerTarget?: ProviderTargetIdentity
 }
 
 type SessionKeyVectors = {
@@ -1855,10 +1861,27 @@ const SESSION_KEY_VECTORS = JSON.parse(
 /**
  * A message built by hand from the vector's fields. The thread id is set
  * exactly as the vector gives it (an omitted key stays absent), which no
- * adapter does for an empty string; that row is contract-only.
+ * adapter does for an empty string; that row is contract-only. A vector's
+ * providerTarget is carried where the adapters put it, in providerIdentity.
  */
 function vectorMessage(fields: SessionFields, content: string, messageId: string): Message {
+  const target = fields.providerTarget
+  let providerIdentity: Message['providerIdentity']
+  if (target) {
+    const medium = fields.channelType
+    if (medium !== 'slack' && medium !== 'teams' && medium !== 'telegram') {
+      throw new Error(`a vector with a providerTarget has channel type ${medium}`)
+    }
+    providerIdentity = {
+      medium,
+      providerUserId: fields.sender,
+      providerChannelId: fields.channelId,
+      providerEventId: messageId,
+      providerTarget: target,
+    }
+  }
   return {
+    ...(providerIdentity ? { providerIdentity } : {}),
     channelType: fields.channelType,
     channelId: fields.channelId,
     sender: fields.sender,
