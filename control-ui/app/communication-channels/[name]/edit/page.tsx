@@ -44,6 +44,11 @@ import {
   teamsWebhookUrlForChannelName,
 } from '@lib/communicationChannels'
 import { teamsAppNameError } from '@lib/teamsSetup'
+import {
+  SlackEmailPermissionNotice,
+  type SlackEmailPermissionView,
+  readSlackEmailPermissionState,
+} from './SlackEmailPermissionNotice'
 
 type ChannelProvider = CommunicationChannelProvider
 type DraftState = CommunicationChannelDraftState
@@ -76,6 +81,19 @@ function extractChannel(response: unknown, name: string): CommunicationChannelIt
 const CREDENTIALS_SHAPE_ERROR = 'The credentials response did not list the stored keys.'
 /** Same, when the request threw something that is not an Error. */
 const CREDENTIALS_REQUEST_ERROR = 'The credentials request failed.'
+/** Reasons shown under "cannot verify" when the permission read itself failed. */
+const SLACK_EMAIL_PERMISSION_SHAPE_ERROR = 'The permission response did not carry a state.'
+const SLACK_EMAIL_PERMISSION_REQUEST_ERROR = 'The permission request failed.'
+
+/** Copy of the "Confirmed conversations" panel and its Delete confirm. */
+const CONFIRMED_CONVERSATIONS_SUBTITLE =
+  'Conversations are connected from Profile UI and can be removed here.'
+const SLACK_CONFIRMED_CONVERSATIONS_SUBTITLE =
+  'Conversations confirmed with a code from Profile UI. This list no longer decides who receives Slack approvals, and removing a conversation here does not unlink anyone.'
+const DELETE_CONVERSATION_MESSAGE =
+  'Delete this confirmed conversation from the communication channel?'
+const SLACK_DELETE_CONVERSATION_MESSAGE =
+  'Delete this confirmed conversation from the communication channel? It removes the conversation from this list only: no one is unlinked, and the list does not decide who receives Slack approvals.'
 
 /**
  * Key names from `GET .../credentials`, or `undefined` when the answer is not
@@ -125,6 +143,12 @@ export default function EditCommunicationChannelPage() {
   const [credentialKeysError, setCredentialKeysError] = useState('')
   // Drops a stale credentials response when the read is retried or `name` changes.
   const credentialsRequestId = useRef(0)
+  // Whether the Slack app holds users:read.email. Read once per load, only for
+  // a stored Slack channel; its own state, so a failure never fails the page.
+  const [slackEmailPermission, setSlackEmailPermission] = useState<SlackEmailPermissionView>({
+    kind: 'none',
+  })
+  const slackEmailPermissionRequestId = useRef(0)
   const [loading, setLoading] = useState(true)
   const [loadError, setLoadError] = useState('')
   const [saving, setSaving] = useState(false)
@@ -163,6 +187,33 @@ export default function EditCommunicationChannelPage() {
     }
   }, [])
 
+  // One auth.test per call on the server, so it runs once per page load and
+  // never from the channels table. A failed read is shown as "cannot verify"
+  // with its reason, never as granted.
+  const loadSlackEmailPermission = useCallback(async (channelName: string) => {
+    const id = ++slackEmailPermissionRequestId.current
+    setSlackEmailPermission({ kind: 'none' })
+    try {
+      const response = await apiGet(
+        `/api/v1/admin/communication-channels/${encodeURIComponent(channelName)}/slack-email-permission`
+      )
+      if (id !== slackEmailPermissionRequestId.current) return
+      const state = readSlackEmailPermissionState(response)
+      setSlackEmailPermission(
+        state
+          ? { kind: 'answered', state }
+          : { kind: 'failed', reason: SLACK_EMAIL_PERMISSION_SHAPE_ERROR }
+      )
+    } catch (error) {
+      // An expired session: the app is already redirecting (as above).
+      if (id !== slackEmailPermissionRequestId.current || isSilentApiError(error)) return
+      setSlackEmailPermission({
+        kind: 'failed',
+        reason: error instanceof Error ? error.message : SLACK_EMAIL_PERMISSION_REQUEST_ERROR,
+      })
+    }
+  }, [])
+
   useEffect(() => {
     let cancelled = false
     async function load() {
@@ -198,6 +249,14 @@ export default function EditCommunicationChannelPage() {
         setSaveRefreshPending(false)
         setActiveTab(communicationChannelInitialTab(nextItem))
         setHosts(nextHosts)
+        // Keyed on the stored channel, not the draft: editing the draft never
+        // re-reads it or hides its answer.
+        if (hasSlackSpecConfig(nextDraft)) {
+          void loadSlackEmailPermission(name)
+        } else {
+          slackEmailPermissionRequestId.current += 1
+          setSlackEmailPermission({ kind: 'none' })
+        }
       } catch (error) {
         if (isSilentApiError(error)) return
         if (!cancelled) {
@@ -213,7 +272,7 @@ export default function EditCommunicationChannelPage() {
     return () => {
       cancelled = true
     }
-  }, [name, loadCredentialKeys])
+  }, [name, loadCredentialKeys, loadSlackEmailPermission])
 
   const visibleChannelTypes = useMemo<ChannelType[]>(() => [activeTab], [activeTab])
   const validCredentialChannelTypes = useMemo<ChannelType[]>(() => {
@@ -500,7 +559,10 @@ export default function EditCommunicationChannelPage() {
     if (!draft || saving) return
     const shouldDelete = await confirm({
       title: 'Delete Conversation',
-      message: 'Delete this confirmed conversation from the communication channel?',
+      message:
+        conversation.provider === 'slack'
+          ? SLACK_DELETE_CONVERSATION_MESSAGE
+          : DELETE_CONVERSATION_MESSAGE,
       confirmLabel: 'Delete conversation',
       tone: 'danger',
     })
@@ -557,6 +619,7 @@ export default function EditCommunicationChannelPage() {
               {hasSlackSpecConfig(draft) && draft.slackReplyOnlyWhenMentioned !== true ? (
                 <SlackReplyToAllWarning />
               ) : null}
+              <SlackEmailPermissionNotice view={slackEmailPermission} />
               <CreateStepFlow
                 ariaLabel="Channel details steps"
                 currentStep={step}
@@ -642,7 +705,9 @@ export default function EditCommunicationChannelPage() {
                       <div>
                         <p className="cu-section-title">Confirmed conversations</p>
                         <p className="cu-muted">
-                          Conversations are connected from Profile UI and can be removed here.
+                          {activeTab === 'slack'
+                            ? SLACK_CONFIRMED_CONVERSATIONS_SUBTITLE
+                            : CONFIRMED_CONVERSATIONS_SUBTITLE}
                         </p>
                       </div>
                     </div>

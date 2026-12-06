@@ -1,25 +1,64 @@
 {
-  "description": "Slack Events API bodies the fake Slack provider replays, in replay order. Entries whose source is \"capture\" were recorded from two real agent apps in one private channel, with every id replaced. Entries whose source is \"synthetic\" are built from the captured message shape. The server shifts timestamps, client_msg_id and event_id per run. \"expect\" is the reader answer each delivery must get: \"handoff\" is 200 {ok:true}, \"ignored\" is 200 {ok:true, ignored:true}.",
+  "description": "Slack Events API bodies the fake Slack provider replays, in replay order. Entries whose source is \"capture\" were recorded from two real agent apps in one private channel, with every id replaced. Entries whose source is \"synthetic\" are built from the captured message shape. The server shifts timestamps, client_msg_id and event_id per run. \"expect\" is the reader answer each delivery must get: \"handoff\" is 200 {ok:true}, \"ignored\" is 200 {ok:true, ignored:true}. workspace.users gives the email users.info answers per user id, and each app's scopes are the x-oauth-scopes header its auth.test answer carries; users.info omits the email for an app without users:read.email, as Slack does.",
   "fixtureEpochSeconds": 1700000000,
   "workspace": {
     "teamId": "T00000001",
     "teamName": "Fake Workspace",
     "url": "https://fake-workspace.slack.com/",
     "channelId": "C00000001",
-    "humanUserId": "U00000001"
+    "humanUserId": "U00000001",
+    "users": {
+      "U00000001": {
+        "email": "admin@evenfire.local"
+      }
+    }
   },
   "apps": {
     "A": {
       "appId": "A0000000A",
       "botUserId": "U0000000A",
       "botId": "B0000000A",
-      "userName": "fake_bot_a"
+      "userName": "fake_bot_a",
+      "scopes": [
+        "app_mentions:read",
+        "channels:history",
+        "groups:history",
+        "im:history",
+        "mpim:history",
+        "channels:read",
+        "groups:read",
+        "im:read",
+        "mpim:read",
+        "chat:write",
+        "files:read",
+        "files:write",
+        "users:read",
+        "users:read.email",
+        "assistant:write"
+      ]
     },
     "B": {
       "appId": "A0000000B",
       "botUserId": "U0000000B",
       "botId": "B0000000B",
-      "userName": "fake_bot_b"
+      "userName": "fake_bot_b",
+      "scopes": [
+        "app_mentions:read",
+        "channels:history",
+        "groups:history",
+        "im:history",
+        "mpim:history",
+        "channels:read",
+        "groups:read",
+        "im:read",
+        "mpim:read",
+        "chat:write",
+        "files:read",
+        "files:write",
+        "users:read",
+        "users:read.email",
+        "assistant:write"
+      ]
     }
   },
   "scenarios": [

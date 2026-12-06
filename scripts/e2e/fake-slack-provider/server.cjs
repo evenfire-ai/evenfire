@@ -2,8 +2,11 @@
 // Fake Slack provider for the minikube Slack bot identity lane (MINIKUBE ONLY).
 //
 // `node server.cjs` (or `node server.cjs serve`) answers Slack Web API
-// `auth.test` for the two fake apps, so control-api can resolve each app's bot
-// identity when WORKFLOW_APPROVAL_SLACK_API_ROOT points here.
+// `auth.test` and `users.info` for the two fake apps, so control-api can
+// resolve each app's bot identity and its scopes (the `x-oauth-scopes` header
+// of `auth.test`, from the app's `scopes` in envelopes.json), and link a sender
+// by email (`users.info`'s `user.profile.email` from `workspace.users`, and
+// `user.team_id`), when WORKFLOW_APPROVAL_SLACK_API_ROOT points here.
 //
 // `node server.cjs replay <runEpochSeconds>` is run inside the pod with
 // `kubectl exec`. It POSTs every envelope of envelopes.json, in order, to the
@@ -24,6 +27,7 @@ const fs = require('node:fs')
 const http = require('node:http')
 
 const APP_KEYS = ['A', 'B']
+const EMAIL_SCOPE = 'users:read.email'
 const TIMESTAMP_KEYS = new Set(['ts', 'event_ts', 'thread_ts'])
 const SLACK_TS_RE = /^(\d+)\.(\d+)$/
 const CLIENT_MSG_ID_RE = /^[0-9a-f]{8}(-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/
@@ -128,13 +132,29 @@ function tokenFromRequest(headers, rawBody) {
   return null
 }
 
+function appOfToken(appsConfig, token) {
+  return APP_KEYS.find(key => token && appsConfig.apps[key].token === token) || null
+}
+
+// The app's granted bot scopes as Slack lists them in `x-oauth-scopes`: one
+// comma-separated value.
+function appScopes(fixture, app) {
+  const scopes = fixture.apps[app].scopes
+  if (!Array.isArray(scopes) || scopes.some(scope => typeof scope !== 'string' || !scope)) {
+    throw new Error(`fixture app ${app} has no scopes list`)
+  }
+  return scopes.join(',')
+}
+
 // The Slack Web API answer to auth.test for a bot token of one of the two apps.
+// A valid token's answer also carries `scopes`, the `x-oauth-scopes` header.
 function authTestAnswer(fixture, appsConfig, token) {
-  const app = APP_KEYS.find(key => token && appsConfig.apps[key].token === token)
+  const app = appOfToken(appsConfig, token)
   if (!app) return { app: null, body: { ok: false, error: 'invalid_auth' } }
   const identity = fixture.apps[app]
   return {
     app,
+    scopes: appScopes(fixture, app),
     body: {
       ok: true,
       url: fixture.workspace.url,
@@ -144,6 +164,51 @@ function authTestAnswer(fixture, appsConfig, token) {
       user_id: identity.botUserId,
       bot_id: identity.botId,
       is_enterprise_install: false,
+    },
+  }
+}
+
+// The `user` argument of users.info: Slack reads it from the query string or a
+// form body.
+function userFromRequest(url, headers, rawBody) {
+  const fromQuery = new URL(url || '/', 'http://fake-slack-provider.local').searchParams.get('user')
+  if (fromQuery) return fromQuery
+  const type = String(headers['content-type'] || '').toLowerCase()
+  if (type.startsWith('application/x-www-form-urlencoded')) {
+    return new URLSearchParams(rawBody.toString('utf8')).get('user')
+  }
+  return null
+}
+
+// The Slack Web API answer to users.info for a bot token of one of the two
+// apps. A human of `workspace.users` and each fake app's bot user are known;
+// `user.team_id` is the workspace's. `user.profile.email` is present only for a
+// human with an email and an app granted users:read.email, as Slack omits it
+// without that scope.
+function usersInfoAnswer(fixture, appsConfig, token, userId) {
+  const app = appOfToken(appsConfig, token)
+  if (!app) return { app: null, body: { ok: false, error: 'invalid_auth' } }
+  const scopes = appScopes(fixture, app)
+  const human = (fixture.workspace.users || {})[userId]
+  const bot = APP_KEYS.map(key => fixture.apps[key]).find(identity => identity.botUserId === userId)
+  if (!userId || (!human && !bot)) {
+    return { app, scopes, body: { ok: false, error: 'user_not_found' } }
+  }
+  const profile = {}
+  if (human && human.email && scopes.split(',').includes(EMAIL_SCOPE)) profile.email = human.email
+  return {
+    app,
+    scopes,
+    body: {
+      ok: true,
+      user: {
+        id: userId,
+        team_id: fixture.workspace.teamId,
+        name: bot ? bot.userName : userId.toLowerCase(),
+        deleted: false,
+        is_bot: Boolean(bot),
+        profile,
+      },
     },
   }
 }
@@ -264,24 +329,34 @@ function serve(fixture, appsConfig, port) {
       const path = new URL(req.url || '/', 'http://fake-slack-provider.local').pathname
       let status = 200
       let body
+      const headers = { 'content-type': 'application/json' }
       if (req.method === 'GET' && path === '/healthz') {
         body = { ok: true }
-      } else if (path === '/api/auth.test') {
+      } else if (path === '/api/auth.test' || path === '/api/users.info') {
+        const method = path.slice('/api/'.length)
+        const rawBody = Buffer.concat(chunks)
         let token = null
         try {
-          token = tokenFromRequest(req.headers, Buffer.concat(chunks))
+          token = tokenFromRequest(req.headers, rawBody)
         } catch (err) {
-          console.log(JSON.stringify({ event: 'auth.test', error: err.name }))
+          console.log(JSON.stringify({ event: method, error: err.name }))
         }
-        const answer = authTestAnswer(fixture, appsConfig, token)
-        console.log(JSON.stringify({ event: 'auth.test', app: answer.app, ok: answer.body.ok }))
+        const answer =
+          method === 'auth.test'
+            ? authTestAnswer(fixture, appsConfig, token)
+            : usersInfoAnswer(fixture, appsConfig, token, userFromRequest(req.url, req.headers, rawBody))
+        // The log names the app and the verdict only: never a token or an email.
+        console.log(
+          JSON.stringify({ event: method, app: answer.app, ok: answer.body.ok, error: answer.body.error })
+        )
+        if (answer.scopes !== undefined) headers['x-oauth-scopes'] = answer.scopes
         body = answer.body
       } else {
         status = 404
         body = { ok: false, error: 'unknown_method' }
         console.log(JSON.stringify({ event: 'unknown_method', method: req.method, path }))
       }
-      res.writeHead(status, { 'content-type': 'application/json' })
+      res.writeHead(status, headers)
       res.end(JSON.stringify(body))
     })
   })
@@ -323,11 +398,14 @@ module.exports = {
   authTestAnswer,
   readerVerdict,
   replay,
+  serve,
   shiftEnvelope,
   signSlackRequest,
   slackProviderEventId,
   slackTargetId,
   tokenFromRequest,
+  userFromRequest,
+  usersInfoAnswer,
   validateAppsConfig,
   webhookUrl,
 }

@@ -113,6 +113,111 @@ test('the apps config refuses a missing field and a shared token', () => {
   assert.throws(() => server.validateAppsConfig(shared), /same token/)
 })
 
+// T33: the fake provider over HTTP, as control-api calls it. `serve` listens on
+// a free port; requests carry the bot token as a bearer header, as
+// control-api's slackAuthTest does (POST, JSON content type). Slack reads
+// users.info's `user` from the query string or a form body.
+const EMAIL_SCOPE = 'users:read.email'
+const HUMAN = fixture.workspace.humanUserId
+const HUMAN_EMAIL = fixture.workspace.users[HUMAN].email
+
+async function withFakeProvider(fixtureForRun, run) {
+  const apps = fakeAppsConfig()
+  const listener = server.serve(fixtureForRun, apps, 0)
+  await new Promise((resolve, reject) => {
+    listener.once('listening', resolve)
+    listener.once('error', reject)
+  })
+  const root = `http://localhost:${listener.address().port}/api`
+  try {
+    await run({ apps, root })
+  } finally {
+    await new Promise(resolve => listener.close(resolve))
+  }
+}
+
+async function slackCall(root, method, token, { query = '', form = null } = {}) {
+  const headers = { authorization: `Bearer ${token}` }
+  let body
+  if (form) {
+    headers['content-type'] = 'application/x-www-form-urlencoded'
+    body = new URLSearchParams(form).toString()
+  } else {
+    headers['content-type'] = 'application/json'
+  }
+  const response = await fetch(`${root}/${method}${query}`, { method: 'POST', headers, body })
+  return { status: response.status, scopes: response.headers.get('x-oauth-scopes'), body: await response.json() }
+}
+
+test('T33: the fixture links the human by an email and grants both apps users:read.email', () => {
+  assert.equal(HUMAN_EMAIL, 'admin@evenfire.local')
+  for (const key of ['A', 'B']) assert.ok(fixture.apps[key].scopes.includes(EMAIL_SCOPE), key)
+})
+
+test('T33: auth.test carries each app scopes in x-oauth-scopes', async () => {
+  await withFakeProvider(fixture, async ({ apps, root }) => {
+    for (const key of ['A', 'B']) {
+      const answer = await slackCall(root, 'auth.test', apps.apps[key].token)
+      assert.equal(answer.status, 200)
+      assert.equal(answer.body.ok, true)
+      assert.equal(answer.body.user_id, fixture.apps[key].botUserId)
+      assert.equal(answer.scopes, fixture.apps[key].scopes.join(','))
+      assert.ok(answer.scopes.split(',').includes(EMAIL_SCOPE))
+    }
+    const refused = await slackCall(root, 'auth.test', 'xoxb-fake-unknown-token')
+    assert.deepEqual(refused.body, { ok: false, error: 'invalid_auth' })
+    assert.equal(refused.scopes, null)
+  })
+})
+
+test('T33: users.info answers the human email and team_id, by query or form body', async () => {
+  await withFakeProvider(fixture, async ({ apps, root }) => {
+    const token = apps.apps.A.token
+    const answers = [
+      await slackCall(root, 'users.info', token, { query: `?user=${HUMAN}` }),
+      await slackCall(root, 'users.info', token, { form: { user: HUMAN } }),
+      await slackCall(root, 'users.info', apps.apps.B.token, { query: `?user=${HUMAN}` }),
+    ]
+    for (const answer of answers) {
+      assert.equal(answer.status, 200)
+      assert.equal(answer.body.ok, true)
+      assert.equal(answer.body.user.id, HUMAN)
+      assert.equal(answer.body.user.team_id, fixture.workspace.teamId)
+      assert.equal(answer.body.user.profile.email, HUMAN_EMAIL)
+      assert.ok(answer.scopes.split(',').includes(EMAIL_SCOPE))
+    }
+    const bot = await slackCall(root, 'users.info', token, { query: `?user=${fixture.apps.B.botUserId}` })
+    assert.equal(bot.body.ok, true)
+    assert.equal(bot.body.user.is_bot, true)
+    assert.equal(bot.body.user.team_id, fixture.workspace.teamId)
+    assert.equal('email' in bot.body.user.profile, false)
+    const unknown = await slackCall(root, 'users.info', token, { query: '?user=U0000000Z' })
+    assert.deepEqual(unknown.body, { ok: false, error: 'user_not_found' })
+    const noUser = await slackCall(root, 'users.info', token)
+    assert.deepEqual(noUser.body, { ok: false, error: 'user_not_found' })
+    const refused = await slackCall(root, 'users.info', 'xoxb-fake-unknown-token', { query: `?user=${HUMAN}` })
+    assert.deepEqual(refused.body, { ok: false, error: 'invalid_auth' })
+  })
+})
+
+test('T33: an app without users:read.email gets no email and no such scope, as Slack answers', async () => {
+  const narrowed = structuredClone(fixture)
+  narrowed.apps.A.scopes = narrowed.apps.A.scopes.filter(scope => scope !== EMAIL_SCOPE)
+  await withFakeProvider(narrowed, async ({ apps, root }) => {
+    const auth = await slackCall(root, 'auth.test', apps.apps.A.token)
+    assert.equal(auth.body.ok, true)
+    assert.equal(auth.scopes.split(',').includes(EMAIL_SCOPE), false)
+    assert.ok(auth.scopes.split(',').includes('users:read'))
+    const info = await slackCall(root, 'users.info', apps.apps.A.token, { query: `?user=${HUMAN}` })
+    // Witness: the user was found and answered, only the email is withheld.
+    assert.equal(info.body.ok, true)
+    assert.equal(info.body.user.team_id, fixture.workspace.teamId)
+    assert.equal('email' in info.body.user.profile, false)
+    const other = await slackCall(root, 'users.info', apps.apps.B.token, { query: `?user=${HUMAN}` })
+    assert.equal(other.body.user.profile.email, HUMAN_EMAIL)
+  })
+})
+
 test('the shift tags ids with the run and keeps shared ids shared', () => {
   const deliveries = allDeliveries()
   assert.ok(deliveries.length > 0)
