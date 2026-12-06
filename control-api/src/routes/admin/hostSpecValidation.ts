@@ -304,7 +304,7 @@ function validateHostArrayCaps(
   return null
 }
 
-// Strict channel objects. Unknown keys on the approval object itself still pass through.
+// The approval object and its channel objects are strict: an unknown key is refused.
 const HostApprovalChannelSchema = z
   .object({
     enabled: z.boolean().optional(),
@@ -329,7 +329,7 @@ const HostApprovalSchema = z
       .optional(),
     tools: z.record(z.string(), z.boolean()).optional(),
   })
-  .passthrough()
+  .strict()
   .optional()
 
 export interface HostSpecValidationDeps {
@@ -400,8 +400,8 @@ export interface HostSpecValidationContext {
 // strips it from the CR — absent means disabled. Control UI must always echo
 // the full spec it read (get -> edit -> update); the round-trip regression in
 // test/routes.resources.test.ts pins that guarantee. When present, lifecycle
-// must be an object carrying a boolean `stateless`; unknown extra keys pass
-// through, matching the HostApprovalSchema idiom above.
+// must be an object carrying a boolean `stateless`; the lifecycle object keeps
+// its own passthrough, so unknown extra keys are accepted.
 //
 // AP-6 (docs/architecture/stateless-invariants.md): the echo alone cannot
 // protect against a STALE echo — a form saved after the CR changed would
