@@ -51,12 +51,17 @@ export interface ApprovalConfig {
   /**
    * Per-tool approval overrides for native tools. Key = native tool name
    * (e.g. "http_request", "shell_exec"). Value:
-   *   - true  → force approval even if tool.requiresApproval() returns false
+   *   - true  → require approval in manual and auto sessions even if
+   *             tool.requiresApproval() returns false; it does not add an
+   *             approval step to a Telegram, Slack or Teams session running
+   *             at allow_all
    *   - false → skip approval even if tool.requiresApproval() returns true
    * Absent key → fall through to the tool class's own requiresApproval().
-   * A `true` on a name a tool's `approvalAlso(params)` returns also forces that
-   * call: `file_read: true` covers `json_transform {file}`. A `false` there
-   * never loosens the tool.
+   * A `true` on a name a tool's `approvalAlso(params)` returns also requires
+   * approval of that call in manual and auto sessions, and adds no approval
+   * step to a Telegram, Slack or Teams session running at allow_all:
+   * `file_read: true` covers `json_transform {file}`. A `false` there never
+   * loosens the tool.
    *
    * Out of scope for v1: MCP tools (gated separately by serverName__toolName).
    */
