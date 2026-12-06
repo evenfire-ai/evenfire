@@ -35,9 +35,15 @@ minikube overlay sets `CLERUM_SESSION_STORE=sqlite`.
 
 1. Agent decides to call a tool.
 2. If policy requires approval, the task waits.
-3. A human approves or denies via desktop app, Slack, or Telegram (when
+3. A human approves or denies via desktop app, Slack, Telegram, or Teams (when
    configured).
 4. Runtime continues or aborts.
+
+Telegram, Slack and Teams sessions run at `allow_all` unless the Host ceiling
+or that sender's channel cap is lower. At `allow_all` they have no approval
+step: a guardrail `ask` and a `cron_manage` `create` or `enable` on a
+stateless Host are refused, and every other tool call runs with no approval
+message.
 
 ## Dev mode (no cluster)
 
@@ -382,7 +388,7 @@ stay approval-required by default regardless of what is set here. See
 | Surface | Typical use |
 | --- | --- |
 | Desktop app | Operators watching live tasks |
-| Telegram / Slack | Mobile / chat-native approve-deny, for workflow approvals and for sessions the ceiling or channel cap keeps below `allow_all` |
+| Telegram / Slack / Teams | Mobile / chat-native approve-deny, for workflow approvals and for sessions the ceiling or channel cap keeps below `allow_all` |
 | Control plane APIs | Automation and integration tests |
 
 Tool approvals typed in Telegram do not arrive as signed callbacks:
@@ -395,7 +401,8 @@ channel does not allow. Workflow approvals are
 different: the workflow approval reader takes inbound callbacks and checks
 Telegram's webhook secret token, Slack's HMAC signature, or Teams'
 authorization. Wiring a chat surface up:
-[Connect Telegram](connect-telegram.md), [Connect Slack](connect-slack.md).
+[Connect Telegram](connect-telegram.md), [Connect Slack](connect-slack.md),
+[Connect Teams](connect-teams.md).
 
 ## Verify
 
