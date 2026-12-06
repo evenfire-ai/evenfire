@@ -166,6 +166,7 @@ function isDeliveryAuthInputError(err: unknown): err is Error {
     (err.message === 'unsupported_notification_medium' ||
       err.message === 'provider_channel_id_required' ||
       err.message === 'provider_channel_id_limit_exceeded' ||
+      err.message === 'communication_channel_ref_required' ||
       err.message === 'provider_user_id_required' ||
       err.message === 'provider_workspace_id_required' ||
       err.message === 'host_ref_required' ||
@@ -987,6 +988,7 @@ export function createUserApprovalRequestsRoutes(
             medium: req.query.medium,
             providerChannelIds: providerChannelIds(req.query.providerChannelId),
             providerWorkspaceId: singleQueryString(req.query.providerWorkspaceId),
+            communicationChannelRef: singleQueryString(req.query.communicationChannelRef),
             hostRef: callerKey,
             limit: req.query.limit,
           })
