@@ -527,7 +527,7 @@ describe('main approval-mode writers and approvals over HTTP', () => {
     })
   }
 
-  it('a Slack approval-mode text is a task through main admission and stores nothing', async () => {
+  it('a Slack approval-mode text gets the fixed reply through main admission and stores nothing', async () => {
     fake.primaryKeySlot = 'claude-api-key'
     const loaded = await loadMain()
     const { MessageQueue } = await import('../queue')
@@ -543,7 +543,9 @@ describe('main approval-mode writers and approvals over HTTP', () => {
       })
     )
     const harness = await startServer(loaded)
-    const setApprovalMode = vi.spyOn(loaded.agent.getConversationManager(), 'setApprovalMode')
+    const manager = loaded.agent.getConversationManager()
+    const setApprovalMode = vi.spyOn(manager, 'setApprovalMode')
+    const admitTask = vi.spyOn(queue, 'admit')
 
     const res = await postChannelMessage(
       harness.baseUrl,
@@ -552,13 +554,21 @@ describe('main approval-mode writers and approvals over HTTP', () => {
       '?async=true'
     )
 
+    // The ceiling is auto and the Slack switch is on for a channel_users
+    // policy, so the effective mode is auto.
     expect(res.status).toBe(200)
-    const body = (await res.json()) as { success: boolean; taskId?: string }
-    expect(body).toMatchObject({ success: true, taskId: expect.any(String) })
-    expect(queue.getTask(body.taskId!)).toMatchObject({
-      sourceMessage: { channelType: 'slack', content: 'approval-mode auto' },
+    const body = (await res.json()) as Record<string, unknown>
+    expect(body).toEqual({
+      success: true,
+      status: 'completed',
+      response:
+        'Approval mode is fixed at allow_all on this channel and cannot be changed. Effective mode is auto.',
     })
+    expect(body.taskId).toBeUndefined()
+    expect(admitTask).not.toHaveBeenCalled()
+    expect(queue.isEmpty()).toBe(true)
     expect(setApprovalMode).not.toHaveBeenCalled()
+    expect(manager.getStore().listByPrefix('')).toHaveLength(0)
   })
 
   it('an email approval-mode command stores the mode through main admission', async () => {

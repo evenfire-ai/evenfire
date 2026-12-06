@@ -832,7 +832,7 @@ describe('Channel attachment & identity isolation (S68, S72, S77, S78, S82, S88)
     }
   })
 
-  it('S111 (T-BR03): a Telegram approval-mode text on a session bound to another linked id is an ordinary message and changes no session', async () => {
+  it('S111 (T-BR03): a Telegram approval-mode text on a session bound to another linked id gets the fixed reply and changes nothing', async () => {
     const storeHandle = makeSqliteStore({ dbPath })
     const manager = new ConversationManager(storeHandle.store)
     const dispatch = vi.fn(async (_message: IncomingMessage) => ({
@@ -900,7 +900,8 @@ describe('Channel attachment & identity isolation (S68, S72, S77, S78, S82, S88)
       expect(before.approval_mode).toBe('auto')
 
       // Relinked User B sends approval-mode manual. Telegram runs at allow_all,
-      // so the text is dispatched as written and the session is not touched.
+      // so the Host answers with the fixed reply, dispatches nothing and does
+      // not touch the session.
       const resB = await admit({
         content: 'approval-mode manual',
         channelType: 'telegram',
@@ -911,12 +912,13 @@ describe('Channel attachment & identity isolation (S68, S72, S77, S78, S82, S88)
         hostRef: 'ns/host-iso',
         admittedLinkedUserId: 'user-b',
       })
-      expect(resB).toMatchObject({ success: true, response: 'dispatched' })
-      expect(dispatch).toHaveBeenCalledTimes(1)
-      expect(dispatch.mock.calls[0]?.[0]).toMatchObject({
-        content: 'approval-mode manual',
-        channelType: 'telegram',
+      expect(resB).toEqual({
+        success: true,
+        status: 'completed',
+        response:
+          'Approval mode is fixed at allow_all on this channel and cannot be changed. Effective mode is allow_all.',
       })
+      expect(dispatch).not.toHaveBeenCalled()
       await storeHandle.persistQueue.drainSessionKey(keyA)
 
       const rowsA = storeHandle.worker.db
@@ -940,8 +942,8 @@ describe('Channel attachment & identity isolation (S68, S72, S77, S78, S82, S88)
         },
       ])
 
-      // (b) First message on a brand-new chat is approval-mode manual: dispatched,
-      // and admission creates no session row for it.
+      // (b) First message on a brand-new chat is approval-mode manual: the fixed
+      // reply, and admission creates no session row for it.
       const freshKey = resolveCanonicalSessionKey({
         sender: 'tg-br03-new',
         channelType: 'telegram',
@@ -957,12 +959,13 @@ describe('Channel attachment & identity isolation (S68, S72, S77, S78, S82, S88)
         hostRef: 'ns/host-iso',
         admittedLinkedUserId: 'user-b',
       })
-      expect(freshRes).toMatchObject({ success: true, response: 'dispatched' })
-      expect(dispatch).toHaveBeenCalledTimes(2)
-      expect(dispatch.mock.calls[1]?.[0]).toMatchObject({
-        content: 'approval-mode manual',
-        channelId: 'chat-br03-fresh',
+      expect(freshRes).toEqual({
+        success: true,
+        status: 'completed',
+        response:
+          'Approval mode is fixed at allow_all on this channel and cannot be changed. Effective mode is allow_all.',
       })
+      expect(dispatch).not.toHaveBeenCalled()
       await storeHandle.persistQueue.drainSessionKey(freshKey)
       const freshRow = storeHandle.worker.db
         .prepare('SELECT state, linked_user_id FROM sessions WHERE session_key = ?')

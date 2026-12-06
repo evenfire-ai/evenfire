@@ -2277,7 +2277,7 @@
   },
   {
     "suite": "incomingAdmission.test.ts",
-    "fullName": "approver policy on a messaging-channel mode raise designated_approvers: approval-mode from telegram is an ordinary message and stores nothing"
+    "fullName": "approver policy on a messaging-channel mode raise designated_approvers: approval-mode from telegram gets the fixed reply and stores nothing"
   },
   {
     "suite": "incomingAdmission.test.ts",
@@ -2413,7 +2413,7 @@
   },
   {
     "suite": "incomingAdmission.test.ts",
-    "fullName": "approver policy on a messaging-channel mode raise designated_approvers: approval-mode from teams is an ordinary message and stores nothing"
+    "fullName": "approver policy on a messaging-channel mode raise designated_approvers: approval-mode from teams gets the fixed reply and stores nothing"
   },
   {
     "suite": "approvalMode.test.ts",

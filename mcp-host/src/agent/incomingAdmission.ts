@@ -20,6 +20,7 @@ import {
   readChannelCap,
   readChannelSwitch,
   readModeCeiling,
+  requestedApprovalMode,
 } from '../core/approval/approvalMode'
 import { type ApproverPolicyRefusal, approverPolicyRefusal } from '../core/approval/approverPolicy'
 import { approvalLogId, syncEffectiveMode } from '../core/approval/grantMemory'
@@ -118,9 +119,10 @@ function emailCommandText(message: IncomingMessage): string {
 }
 
 /**
- * rpc, Telegram, Slack and Teams are never a command: the fixed channels run
- * at allow_all whatever is stored. Email matches the subject and body joined
- * by a newline.
+ * rpc is never a command. Telegram, Slack and Teams store nothing: their
+ * command text is answered by the fixed reply before this function runs, and
+ * this function returns null for them. Email matches the subject and body
+ * joined by a newline.
  */
 function approvalCommand(message: IncomingMessage): ApprovalMode | null {
   if (message.channelType === 'rpc' || FIXED_MODE_CHANNEL_TYPES.has(message.channelType)) {
@@ -128,6 +130,15 @@ function approvalCommand(message: IncomingMessage): ApprovalMode | null {
   }
   const text = message.channelType === 'email' ? emailCommandText(message) : message.content
   return parseApprovalModeCommand(text)
+}
+
+/**
+ * The mode a Telegram, Slack or Teams message asks for when its whole text is
+ * an approval-mode command, or null. Every other channel type returns null.
+ */
+function fixedChannelApprovalCommand(message: IncomingMessage): ApprovalMode | null {
+  if (!FIXED_MODE_CHANNEL_TYPES.has(message.channelType)) return null
+  return parseApprovalModeCommand(message.content)
 }
 
 function carriedApprovalMode(message: IncomingMessage): ApprovalMode | undefined {
@@ -153,6 +164,11 @@ function approvalModeReply(
 ): string {
   const base = `Approval mode is ${stored}. Effective mode is ${effective}.`
   return refusal ? `${base} ${APPROVAL_MODE_REFUSAL_TEXT[refusal]}` : base
+}
+
+/** The answer to an approval-mode command text in Telegram, Slack or Teams. */
+function fixedApprovalModeReply(effective: ApprovalMode): string {
+  return `Approval mode is fixed at allow_all on this channel and cannot be changed. Effective mode is ${effective}.`
 }
 
 /**
@@ -330,6 +346,31 @@ export function createIncomingAdmission(deps: IncomingAdmissionDeps): IncomingAd
           provider: deps.hostProvider() ?? 'unknown',
         },
       }
+    }
+
+    // Telegram, Slack and Teams run at allow_all whatever is stored, so their
+    // approval-mode command text changes nothing. The Host answers it with
+    // the fixed reply and the effective mode this sender's sessions on this
+    // channel type run at, computed as the decision paths compute it. No
+    // session is read or written and no task is dispatched.
+    const fixedCommand = fixedChannelApprovalCommand(normalizedMessage)
+    if (fixedCommand) {
+      const live = deps.approvalSnapshot()
+      const effective = effectiveApprovalMode(
+        requestedApprovalMode(normalizedMessage.channelType, undefined),
+        readModeCeiling(live),
+        readChannelCap(live, normalizedMessage.channelType, normalizedMessage.sender)
+      )
+      logger.info(
+        {
+          event: 'approval_mode_command_fixed',
+          channel: normalizedMessage.channelType,
+          requested: fixedCommand,
+          effective,
+        },
+        'Approval mode command answered with the fixed reply'
+      )
+      return { success: true, status: 'completed', response: fixedApprovalModeReply(effective) }
     }
 
     const command = approvalCommand(normalizedMessage)

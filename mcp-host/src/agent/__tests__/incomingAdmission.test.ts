@@ -12,6 +12,11 @@ import { createHash } from 'node:crypto'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import {
+  type FileReferenceV1,
+  buildGfsFileReference,
+  classifyBytes,
+} from '@clerum/gfs-interaction-policy'
 import type { ApprovalConfigSnapshot, ApprovalMode } from '../../core/approval/approvalMode'
 import { approvalLogId } from '../../core/approval/grantMemory'
 import { ConversationManager } from '../../core/conversation/conversation'
@@ -20,7 +25,7 @@ import {
   type StoreHandle,
   makeSqliteStore,
 } from '../../core/conversation/persistence/__tests__/testHelpers'
-import { FileAttachmentErrorCode } from '../../core/errors'
+import { FileAttachmentErrorCode, LlmErrorCode } from '../../core/errors'
 import type { ApprovalConfig } from '../../core/extensions/approvalTypes'
 import { ConversationState } from '../../core/types'
 import { logger } from '../../logger'
@@ -706,6 +711,11 @@ const UNSET_CHANNELS: ApprovalConfigSnapshot = {
   hostLoaded: true,
 }
 
+/** The Host's answer to an approval-mode text from Telegram, Slack or Teams. */
+function fixedReply(effective: ApprovalMode): string {
+  return `Approval mode is fixed at allow_all on this channel and cannot be changed. Effective mode is ${effective}.`
+}
+
 function l1Calls(info: Mock): Array<[Record<string, unknown>, string]> {
   return info.mock.calls.filter(call => (call[0] as { event?: string }).event === 'L1') as Array<
     [Record<string, unknown>, string]
@@ -753,20 +763,27 @@ describe('approval mode writers at admission', () => {
   })
 
   /**
-   * An approval-mode text from Telegram, Slack or Teams is an ordinary
-   * message: it is dispatched as written and stores nothing.
+   * An approval-mode text from Telegram, Slack or Teams gets the fixed reply
+   * with the effective mode `effective`: nothing is dispatched and nothing is
+   * stored.
    */
-  async function expectOrdinaryMessage(
+  async function expectFixedReply(
     live: ApprovalConfigSnapshot,
-    sent: IncomingMessage
+    sent: IncomingMessage,
+    effective: ApprovalMode
   ): Promise<void> {
     const manager = new ConversationManager()
     const setApprovalMode = vi.spyOn(manager, 'setApprovalMode')
-    const { admit, spies } = admitWith(manager, live)
+    const approvalSnapshot = vi.fn(() => live)
+    const { admit, spies } = admitWith(manager, live, { approvalSnapshot })
     const response = await admit(sent)
-    expect(response).toMatchObject({ success: true, taskId: 't-1' })
-    expect(spies.dispatch).toHaveBeenCalledTimes(1)
-    expect(spies.dispatch.mock.calls[0]?.[0].content).toBe(sent.content)
+    expect(response).toEqual({
+      success: true,
+      status: 'completed',
+      response: fixedReply(effective),
+    })
+    expect(approvalSnapshot).toHaveBeenCalledTimes(1)
+    expect(spies.dispatch).not.toHaveBeenCalled()
     expect(setApprovalMode).not.toHaveBeenCalled()
     expect(manager.getStore().listByPrefix('')).toHaveLength(0)
   }
@@ -946,8 +963,8 @@ describe('approval mode writers at admission', () => {
     expect(conv?.approval_mode).toBe('auto')
     expect(conv?.channel_type).toBe('email')
 
-    // The same text from Slack is an ordinary message.
-    await expectOrdinaryMessage(
+    // The same text from Slack gets the fixed reply and stores nothing.
+    await expectFixedReply(
       OPEN_CEILING,
       message({
         channelType: 'slack',
@@ -955,7 +972,8 @@ describe('approval mode writers at admission', () => {
         threadId: 'thread-1',
         sender: 'slack-user',
         content: '  Approval-Mode auto  ',
-      })
+      }),
+      'allow_all'
     )
   })
 
@@ -987,8 +1005,8 @@ describe('approval mode writers at admission', () => {
       )?.approval_mode
     ).toBe('allow_all')
 
-    // The same text from Teams is an ordinary message.
-    await expectOrdinaryMessage(
+    // The same text from Teams gets the fixed reply and stores nothing.
+    await expectFixedReply(
       OPEN_CEILING,
       message({
         channelType: 'teams',
@@ -996,7 +1014,8 @@ describe('approval mode writers at admission', () => {
         sender: 'teams-user',
         messageId: 'msg-teams-open',
         content: 'approval-mode allow-all',
-      })
+      }),
+      'allow_all'
     )
   })
 
@@ -1028,17 +1047,19 @@ describe('approval mode writers at admission', () => {
       )?.approval_mode
     ).toBe('manual')
 
-    // The same text from Slack or Teams is an ordinary message.
-    await expectOrdinaryMessage(
+    // The same text from Slack or Teams gets the fixed reply, with the
+    // effective mode manual because the channel switch is off.
+    await expectFixedReply(
       UNSET_CHANNELS,
       message({
         channelType: 'slack',
         channelId: 'C1',
         sender: 'slack-user',
         content: 'approval-mode allow-all',
-      })
+      }),
+      'manual'
     )
-    await expectOrdinaryMessage(
+    await expectFixedReply(
       UNSET_CHANNELS,
       message({
         channelType: 'teams',
@@ -1046,11 +1067,12 @@ describe('approval mode writers at admission', () => {
         sender: 'teams-user',
         messageId: 'msg-teams',
         content: 'approval-mode allow-all',
-      })
+      }),
+      'manual'
     )
   })
 
-  it('dispatches the Telegram text and keeps email manual when allowModeChange is absent', async () => {
+  it('gives the Telegram text the fixed reply and keeps email manual when allowModeChange is absent', async () => {
     const manager = new ConversationManager()
     const absent: ApprovalConfigSnapshot = {
       effective: OPEN_CEILING.effective,
@@ -1079,11 +1101,14 @@ describe('approval mode writers at admission', () => {
         content: 'approval-mode allow-all',
       })
     )
-    // Telegram: an ordinary message. Email: the command, still off by default.
-    expect(spies.dispatch).toHaveBeenCalledTimes(1)
-    expect(spies.dispatch.mock.calls[0]?.[0].channelType).toBe('telegram')
-    expect(spies.dispatch.mock.calls[0]?.[0].content).toBe('approval-mode allow-all')
-    expect(telegram).toMatchObject({ success: true, taskId: 't-1' })
+    // Telegram: the fixed reply; its switch defaults to on, so the effective
+    // mode is allow_all. Email: the command, still off by default.
+    expect(spies.dispatch).not.toHaveBeenCalled()
+    expect(telegram).toEqual({
+      success: true,
+      status: 'completed',
+      response: fixedReply('allow_all'),
+    })
     expect(
       manager.getSessionByKey(
         serializeSessionKey({
@@ -1389,7 +1414,7 @@ const POLICY_CHANNELS: readonly MessagingChannel[] = ['telegram', 'slack', 'team
 /** Email is the only channel where approval-mode is a command. */
 const COMMAND_CHANNELS: readonly MessagingChannel[] = ['email']
 
-/** Telegram, Slack and Teams run at allow_all; approval-mode is an ordinary message there. */
+/** Telegram, Slack and Teams run at allow_all; approval-mode gets the fixed reply there. */
 const FIXED_CHANNELS = ['telegram', 'slack', 'teams'] as const
 
 /** Each approver entry is the sender id that channel reports to mcp-host. */
@@ -1563,21 +1588,33 @@ describe('approver policy on a messaging-channel mode raise', () => {
     }
   )
 
+  // The effective mode in the reply follows the policy for the sender, a
+  // listed approver: designated_approvers and channel_users allow it, and
+  // cli_only refuses every channel owner, so the cap is manual.
   it.each(
-    (['designated_approvers', 'cli_only', 'channel_users'] as const).flatMap(policy =>
-      FIXED_CHANNELS.map(channel => [policy, channel] as const)
+    (
+      [
+        ['designated_approvers', 'allow_all'],
+        ['cli_only', 'manual'],
+        ['channel_users', 'allow_all'],
+      ] as const
+    ).flatMap(([policy, effective]) =>
+      FIXED_CHANNELS.map(channel => [policy, channel, effective] as const)
     )
   )(
-    '%s: approval-mode from %s is an ordinary message and stores nothing',
-    async (policy, channel) => {
+    '%s: approval-mode from %s gets the fixed reply and stores nothing',
+    async (policy, channel, effective) => {
       const run = policyRun(policySnapshot(policy))
       await run.seed(channel, APPROVER[channel], 'auto')
 
       const response = await run.command(channel, APPROVER[channel], 'allow-all')
 
-      expect(response).toMatchObject({ success: true, taskId: 't-1' })
-      expect(run.spies.dispatch).toHaveBeenCalledTimes(1)
-      expect(run.spies.dispatch.mock.calls[0]?.[0].content).toBe('approval-mode allow-all')
+      expect(response).toEqual({
+        success: true,
+        status: 'completed',
+        response: fixedReply(effective),
+      })
+      expect(run.spies.dispatch).not.toHaveBeenCalled()
       expect(run.stored(channel, APPROVER[channel])).toBe('auto')
       expect(run.setApprovalMode).not.toHaveBeenCalled()
       expect(run.refusals()).toEqual([])
@@ -1860,7 +1897,7 @@ describe('approver policy on a messaging-channel mode raise', () => {
   })
 })
 
-describe('approval-mode is a command only on email', () => {
+describe('approval-mode changes the mode only on email', () => {
   function run() {
     const manager = new ConversationManager()
     const setApprovalMode = vi.spyOn(manager, 'setApprovalMode')
@@ -1908,20 +1945,23 @@ describe('approval-mode is a command only on email', () => {
     ],
     ['slack', message({ channelType: 'slack', channelId: 'C123' })],
     ['teams', message({ channelType: 'teams', channelId: '19:team-chat' })],
-  ])('%s: approval-mode allow-all reaches the message handler', async (_label, base) => {
-    const { admit, spies, setApprovalMode, sessions } = run()
+  ])(
+    '%s: approval-mode allow-all gets the fixed reply and stores nothing',
+    async (_label, base) => {
+      const { admit, spies, setApprovalMode, sessions } = run()
 
-    const response = await admit({ ...base, content: 'approval-mode allow-all' })
+      const response = await admit({ ...base, content: 'approval-mode allow-all' })
 
-    expect(spies.dispatch).toHaveBeenCalledTimes(1)
-    expect(spies.dispatch.mock.calls[0]?.[0]).toMatchObject({
-      channelType: base.channelType,
-      content: 'approval-mode allow-all',
-    })
-    expect(response).toMatchObject({ success: true, taskId: 't-1' })
-    expect(setApprovalMode).not.toHaveBeenCalled()
-    expect(sessions()).toHaveLength(0)
-  })
+      expect(response).toEqual({
+        success: true,
+        status: 'completed',
+        response: fixedReply('allow_all'),
+      })
+      expect(spies.dispatch).not.toHaveBeenCalled()
+      expect(setApprovalMode).not.toHaveBeenCalled()
+      expect(sessions()).toHaveLength(0)
+    }
+  )
 
   it('email: the command in the subject stores the mode and replies', async () => {
     const { admit, spies, setApprovalMode } = run()
@@ -1979,5 +2019,362 @@ describe('approval-mode is a command only on email', () => {
     expect(spies.dispatch).not.toHaveBeenCalled()
     expect(setApprovalMode).not.toHaveBeenCalled()
     expect(sessions()).toHaveLength(0)
+  })
+})
+
+/** `effective` and `hostSpec` are the same object, as a Host CR publishes them. */
+function loadedSnapshot(spec: unknown): ApprovalConfigSnapshot {
+  const approval = spec as ApprovalConfig
+  return { effective: approval, hostSpec: approval, hostLoaded: true }
+}
+
+function fixedChannels(entry: Record<string, unknown>): Record<string, unknown> {
+  return Object.fromEntries(FIXED_CHANNELS.map(channel => [channel, { enabled: true, ...entry }]))
+}
+
+/**
+ * Each snapshot with the effective mode a Telegram, Slack or Teams session of
+ * `user-1` (the sender `message()` builds) runs at under it.
+ */
+const FIXED_REPLY_SNAPSHOTS: ReadonlyArray<
+  readonly [label: string, live: ApprovalConfigSnapshot, effective: ApprovalMode]
+> = [
+  [
+    'no modeCeiling',
+    loadedSnapshot({ defaultPolicy: 'channel_users', channels: fixedChannels({}) }),
+    'allow_all',
+  ],
+  [
+    'ceiling auto',
+    loadedSnapshot({
+      defaultPolicy: 'channel_users',
+      modeCeiling: 'auto',
+      channels: fixedChannels({}),
+    }),
+    'auto',
+  ],
+  [
+    'ceiling manual',
+    loadedSnapshot({
+      defaultPolicy: 'channel_users',
+      modeCeiling: 'manual',
+      channels: fixedChannels({}),
+    }),
+    'manual',
+  ],
+  [
+    'allowModeChange false',
+    loadedSnapshot({
+      defaultPolicy: 'channel_users',
+      modeCeiling: 'allow_all',
+      channels: fixedChannels({ allowModeChange: false }),
+    }),
+    'manual',
+  ],
+  [
+    'designated_approvers without the sender',
+    loadedSnapshot({
+      defaultPolicy: 'designated_approvers',
+      modeCeiling: 'allow_all',
+      channels: fixedChannels({ approvers: ['user-2'], allowModeChange: true }),
+    }),
+    'manual',
+  ],
+  [
+    'designated_approvers listing the sender',
+    loadedSnapshot({
+      defaultPolicy: 'designated_approvers',
+      modeCeiling: 'allow_all',
+      channels: fixedChannels({ approvers: ['user-1'], allowModeChange: true }),
+    }),
+    'allow_all',
+  ],
+  ['Host not read yet', { effective: undefined, hostSpec: undefined, hostLoaded: false }, 'manual'],
+  [
+    'hostSpec not an object',
+    { effective: undefined, hostSpec: 'loud' as unknown as ApprovalConfig, hostLoaded: true },
+    'manual',
+  ],
+  [
+    'modeCeiling not a mode',
+    loadedSnapshot({
+      defaultPolicy: 'channel_users',
+      modeCeiling: 'loud',
+      channels: fixedChannels({}),
+    }),
+    'manual',
+  ],
+]
+
+const FIXED_REPLY_COMMANDS = [
+  'approval-mode manual',
+  'approval-mode auto',
+  'approval-mode allow-all',
+  '  Approval-Mode AUTO  ',
+] as const
+
+/** A GFS file reference built the way Desktop builds one. */
+function gfsFileReference(): FileReferenceV1 {
+  const resourceId = '1234567890abcdef1234567890abcdef'
+  const built = buildGfsFileReference({
+    drive: 'main',
+    resourceId,
+    gfsUri: `gfs://main/${resourceId}`,
+    version: 3,
+    name: 'quarterly.md',
+    declaredMediaType: 'text/markdown',
+    byteLength: 120,
+    classification: classifyBytes({
+      bytes: new Uint8Array(0),
+      totalByteLength: 120,
+      declaredMediaType: 'text/markdown',
+      filename: 'quarterly.md',
+    }),
+  })
+  if (!built.ok) throw new Error(built.message)
+  return built.value
+}
+
+describe('fixed reply to the approval-mode text in Telegram, Slack and Teams', () => {
+  afterEach(() => {
+    vi.restoreAllMocks()
+  })
+
+  function fixedRun(
+    live: ApprovalConfigSnapshot,
+    overrides: Parameters<typeof makeAdmission>[0] = {}
+  ) {
+    const manager = new ConversationManager()
+    const setApprovalMode = vi.spyOn(manager, 'setApprovalMode')
+    const approvalSnapshot = vi.fn(() => live)
+    const { admit, spies } = makeAdmission({
+      getConversationManager: () => manager,
+      approvalSnapshot,
+      ...overrides,
+    })
+    return {
+      admit,
+      spies,
+      setApprovalMode,
+      approvalSnapshot,
+      sessions: () => manager.getStore().listByPrefix(''),
+    }
+  }
+
+  it.each(
+    FIXED_CHANNELS.flatMap(channel =>
+      FIXED_REPLY_COMMANDS.flatMap(command =>
+        FIXED_REPLY_SNAPSHOTS.map(
+          ([label, live, effective]) => [channel, command, effective, label, live] as const
+        )
+      )
+    )
+  )(
+    '%s: %s gets the fixed reply with effective %s',
+    async (channel, command, effective, _label, live) => {
+      const run = fixedRun(live)
+
+      const response = await run.admit(
+        message({ channelType: channel, channelId: `${channel}-chat`, content: command })
+      )
+
+      expect(response).toEqual({
+        success: true,
+        status: 'completed',
+        response: `Approval mode is fixed at allow_all on this channel and cannot be changed. Effective mode is ${effective}.`,
+      })
+      expect((response as MessageResponse).taskId).toBeUndefined()
+      expect(run.approvalSnapshot).toHaveBeenCalledTimes(1)
+      expect(run.spies.dispatch).not.toHaveBeenCalled()
+      expect(run.setApprovalMode).not.toHaveBeenCalled()
+      expect(run.sessions()).toHaveLength(0)
+    }
+  )
+
+  it('the fixed reply logs the event with no sender, content or session', async () => {
+    const info = vi.spyOn(logger, 'info').mockImplementation(() => undefined)
+    const ceilingAuto = FIXED_REPLY_SNAPSHOTS[1]![1]
+
+    for (const [channel, command, requested] of [
+      ['telegram', 'approval-mode allow-all', 'allow_all'],
+      ['slack', 'approval-mode manual', 'manual'],
+      ['teams', '  Approval-Mode AUTO  ', 'auto'],
+    ] as const) {
+      info.mockClear()
+      const run = fixedRun(ceilingAuto)
+      const response = await run.admit(
+        message({ channelType: channel, channelId: `${channel}-chat`, content: command })
+      )
+      expect(response).toMatchObject({ response: fixedReply('auto') })
+
+      const fixed = info.mock.calls.filter(
+        call => (call[0] as { event?: string }).event === 'approval_mode_command_fixed'
+      )
+      expect(fixed).toHaveLength(1)
+      expect(fixed[0]?.[0]).toEqual({
+        event: 'approval_mode_command_fixed',
+        channel,
+        requested,
+        effective: 'auto',
+      })
+      expect(fixed[0]?.[1]).toBe('Approval mode command answered with the fixed reply')
+    }
+  })
+
+  it.each(
+    FIXED_CHANNELS.flatMap(channel =>
+      ['approval-mode', 'approval-mode loud', 'please approval-mode auto'].map(
+        content => [channel, content] as const
+      )
+    )
+  )(
+    'text that is not the whole command stays an ordinary message in %s',
+    async (channel, content) => {
+      const run = fixedRun(OPEN_CEILING)
+
+      const response = await run.admit(
+        message({ channelType: channel, channelId: `${channel}-chat`, content })
+      )
+
+      expect(response).toMatchObject({ success: true, taskId: 't-1' })
+      expect(run.spies.dispatch).toHaveBeenCalledTimes(1)
+      expect(run.spies.dispatch.mock.calls[0]?.[0].content).toBe(content)
+      expect(run.setApprovalMode).not.toHaveBeenCalled()
+    }
+  )
+
+  it('rpc and email keep their verdicts', async () => {
+    const rpc = fixedRun(OPEN_CEILING)
+    const rpcResponse = await rpc.admit(message({ content: 'approval-mode auto' }))
+    expect(rpcResponse).toMatchObject({ success: true, taskId: 't-1' })
+    expect(rpc.spies.dispatch).toHaveBeenCalledTimes(1)
+    expect(rpc.spies.dispatch.mock.calls[0]?.[0].content).toBe('approval-mode auto')
+
+    const email = fixedRun(OPEN_CEILING)
+    const emailResponse = await email.admit(
+      message({
+        channelType: 'email',
+        channelId: 'inbox-1',
+        sender: 'mail-user@example.test',
+        content: 'approval-mode auto',
+      })
+    )
+    expect(emailResponse).toEqual({
+      success: true,
+      status: 'completed',
+      response: 'Approval mode is auto. Effective mode is auto.',
+    })
+    expect(email.setApprovalMode).toHaveBeenCalledTimes(1)
+    expect(email.spies.dispatch).not.toHaveBeenCalled()
+
+    const noChannel = fixedRun(OPEN_CEILING)
+    const noChannelResponse = await noChannel.admit(
+      message({
+        channelType: 'email',
+        channelId: '',
+        sender: 'mail-user@example.test',
+        content: 'approval-mode auto',
+      })
+    )
+    expect(noChannelResponse).toMatchObject({
+      success: false,
+      error: { code: 'INVALID_MESSAGE' },
+    })
+  })
+
+  it('queue not ready and a degraded Host refuse a fixed-channel command text as before', async () => {
+    const notReady = fixedRun(OPEN_CEILING, { queueReady: () => false })
+    const notReadyResponse = await notReady.admit(
+      message({ channelType: 'telegram', channelId: 'tg-1', content: 'approval-mode auto' })
+    )
+    expect(notReadyResponse).toMatchObject({
+      success: false,
+      error: { code: LlmErrorCode.ApiCallFailed, message: 'Message queue not initialized' },
+    })
+    expect(notReady.approvalSnapshot).not.toHaveBeenCalled()
+
+    const degraded = fixedRun(OPEN_CEILING, {
+      degradedReason: () => ({ reason: 'llm_key_missing', message: 'The LLM key is missing.' }),
+    })
+    const degradedResponse = await degraded.admit(
+      message({ channelType: 'slack', channelId: 'C1', content: 'approval-mode auto' })
+    )
+    expect(degradedResponse).toMatchObject({
+      success: false,
+      error: { code: 'LLM_KEY_MISSING', message: 'The LLM key is missing.' },
+    })
+    expect(degraded.approvalSnapshot).not.toHaveBeenCalled()
+  })
+
+  it('a fixed-channel command that carries attachments or file references gets the fixed reply and dispatches nothing', async () => {
+    const credentialsFailed = (): ReturnType<IncomingAdmissionDeps['fileReferenceGfs']> => ({
+      status: 'credentials_failed',
+      errorClass: 'TokenReadError',
+    })
+
+    // The GFS reference whose Host token cannot be read is refused by the
+    // reference check: the same message with ordinary text is refused.
+    const refusedRun = fixedRun(OPEN_CEILING, { fileReferenceGfs: credentialsFailed })
+    const refused = await refusedRun.admit(
+      message({
+        channelType: 'telegram',
+        channelId: 'tg-1',
+        content: 'summarize the file',
+        fileReferences: [gfsFileReference()],
+      })
+    )
+    expect(refused).toMatchObject({
+      success: false,
+      error: { code: 'FILE_REFERENCE_CHECK_FAILED' },
+    })
+
+    const cases: Array<
+      [label: string, extra: Partial<IncomingMessage>, overrides: Partial<IncomingAdmissionDeps>]
+    > = [
+      ['image attachment', { attachments: [imageAttachment()] }, {}],
+      ['file reference', { fileReferences: [gfsFileReference()] }, {}],
+      [
+        'file reference the check refuses',
+        { fileReferences: [gfsFileReference()] },
+        { fileReferenceGfs: credentialsFailed },
+      ],
+    ]
+    for (const [label, extra, overrides] of cases) {
+      const run = fixedRun(OPEN_CEILING, overrides)
+      const response = await run.admit(
+        message({
+          channelType: 'telegram',
+          channelId: 'tg-1',
+          content: 'approval-mode auto',
+          ...extra,
+        })
+      )
+      expect(response, label).toEqual({
+        success: true,
+        status: 'completed',
+        response: fixedReply('allow_all'),
+      })
+      expect(run.approvalSnapshot, label).toHaveBeenCalledTimes(1)
+      expect(run.spies.dispatch, label).not.toHaveBeenCalled()
+    }
+  })
+
+  it('the same fixed-channel command forwarded twice gets the same reply twice and stores nothing', async () => {
+    const run = fixedRun(OPEN_CEILING)
+    const sent = message({
+      channelType: 'teams',
+      channelId: '19:team-chat',
+      messageId: 'msg-same',
+      content: 'approval-mode allow-all',
+    })
+
+    const first = await run.admit(sent)
+    const second = await run.admit(sent)
+
+    expect(first).toEqual({ success: true, status: 'completed', response: fixedReply('allow_all') })
+    expect(second).toEqual(first)
+    expect(run.approvalSnapshot).toHaveBeenCalledTimes(2)
+    expect(run.spies.dispatch).not.toHaveBeenCalled()
+    expect(run.sessions()).toHaveLength(0)
   })
 })
