@@ -302,7 +302,12 @@ already stores such a value saves unchanged. The check does not cover:
 - a value set while no such channel was active, kept after one becomes active;
 - a channel that becomes active between the check and the Host write;
 - two writes at once: an API write without `metadata.resourceVersion` that
-  keeps a stored low value can revert a raise saved in between.
+  keeps a stored low value can revert a raise saved in between;
+- a change of `approvers`, or of a channel's `enabled`, on a Host whose stored
+  `defaultPolicy` is already `cli_only` or `designated_approvers`;
+- a channel in a namespace other than the one control-api lists
+  CommunicationChannels in (its configured CommunicationChannel namespace):
+  channel-reader watches every namespace, and the check lists only that one.
 
 In each of these cases the Telegram, Slack and Teams sessions run at the
 lower mode and show its cards. A channel entry that channel-reader does not
