@@ -11,7 +11,10 @@ import {
   resolveExternalChannelSender,
   unlinkOwnSlackIdentity,
 } from '../src/services/externalChannelIdentityService.js'
-import { disableVerifiedMediumAccount } from '../src/services/workflowApprovalMediumIdentityService.js'
+import {
+  disableVerifiedMediumAccount,
+  getVerifiedMediumAccountById,
+} from '../src/services/workflowApprovalMediumIdentityService.js'
 import {
   confirmMediumLinkSessionFromReader,
   createMediumLinkSession,
@@ -513,6 +516,46 @@ describeRealPostgres('External channel identity resolve (real PostgreSQL)', () =
       { user_id: late, origin: 'email', disabled_reason: null, active: true },
     ])
     expect(await unmatched()).toEqual([])
+  })
+
+  it('T08 (R16, X12): a lookup after the day bound that still finds no match restarts the bound', async () => {
+    addChannel('slack-a', [])
+    slack.email = 'nobody@example.test'
+    await resolve('slack-a')
+    await pool.query(
+      `UPDATE external_channel_unmatched_senders SET looked_up_at = now() - interval '25 hours'`
+    )
+    await expect(resolve('slack-a')).resolves.toMatchObject({ status: 404 })
+    expect(slack.usersInfoCalls).toBe(2)
+    await expect(resolve('slack-a')).resolves.toMatchObject({ status: 404 })
+
+    expect(slack.usersInfoCalls).toBe(2)
+    expect(await unmatched()).toEqual([
+      {
+        communication_channel_ref: 'channels/slack-a',
+        provider_email: 'nobody@example.test',
+        attempt_count: 3,
+      },
+    ])
+  })
+
+  it('R124: a projected row is not an account the user can pick; a code-linked row is', async () => {
+    const ana = await insertUser('ana@example.test')
+    addChannel('slack-a', [ana])
+    addChannel('slack-b', [ana])
+    slack.email = 'ana@example.test'
+    expect(await codeLink(ana, 'slack-a')).toMatchObject({ ok: true })
+    await expect(resolve('slack-b')).resolves.toEqual({ ok: true, userId: ana })
+    const rows = await pool.query<{ id: string; projected: boolean }>(
+      `SELECT id, projected FROM workflow_approval_medium_accounts ORDER BY communication_channel_ref`
+    )
+    expect(rows.rows.map(row => row.projected)).toEqual([false, true])
+
+    await expect(getVerifiedMediumAccountById(ana, rows.rows[0]!.id)).resolves.toMatchObject({
+      id: rows.rows[0]!.id,
+      userId: ana,
+    })
+    await expect(getVerifiedMediumAccountById(ana, rows.rows[1]!.id)).resolves.toBeNull()
   })
 
   it('T09: an unmatched row of channel A does not stop the lookup through channel B', async () => {
