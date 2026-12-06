@@ -503,8 +503,10 @@ async function projectSlackAccountRow(params: {
 
 /**
  * Key-wide disable, inside the caller's transaction: the key's active identity
- * first, then every active Slack account row of the key, then any preference
- * pointing at a disabled row (R119). Returns the disabled account rows.
+ * first, then every active Slack account row of the key, then, for the
+ * unlinks (not the retire, whose base path leaves preferences as they are),
+ * any preference pointing at a disabled row (R119). Returns the disabled
+ * account rows.
  */
 export async function disableSlackIdentityKey(
   db: DbClient,
@@ -531,10 +533,12 @@ export async function disableSlackIdentityKey(
     userId: string
     providerChannelId: string | null
   }>
-  await clearPreferredAccounts(
-    db,
-    rows.map(row => row.id)
-  )
+  if (reason !== 'retire') {
+    await clearPreferredAccounts(
+      db,
+      rows.map(row => row.id)
+    )
+  }
   return rows
 }
 

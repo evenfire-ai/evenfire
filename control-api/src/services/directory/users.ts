@@ -4,6 +4,10 @@ import { type DbClient, pool, withTransaction } from '../../db.js'
 import { rootLogger } from '../../observability/logger.js'
 import { loadOidcProviderConfiguration } from '../../oidc/configuration.js'
 import {
+  type SlackIdentityKey,
+  disableSlackIdentityKey,
+} from '../externalChannelIdentityService.js'
+import {
   type GfsDesktopOperatorLifecycleActor,
   GfsDesktopOperatorLinkError,
   gfsDesktopOperatorLinkService,
@@ -407,6 +411,19 @@ function memberSignInConfigured(): boolean {
  * state, so both the hard-delete and the tombstone paths have to disable it.
  */
 async function disableWorkflowApprovalMedium(db: DbClient, userId: string): Promise<void> {
+  // The user's active Slack identities go first, with every row of their keys
+  // (`retire`, X01), so no later email match resolves to the retired user.
+  const identities = await db.query(
+    `SELECT provider_scope_id AS "providerScopeId",
+            provider_account_id AS "providerAccountId"
+       FROM external_channel_identities
+      WHERE user_id = $1::uuid AND medium = 'slack' AND disabled_at IS NULL
+      FOR UPDATE`,
+    [userId]
+  )
+  for (const key of identities.rows as SlackIdentityKey[]) {
+    await disableSlackIdentityKey(db, key, 'retire')
+  }
   await db.query(
     `UPDATE workflow_approval_medium_accounts
         SET disabled_at = COALESCE(disabled_at, NOW()),

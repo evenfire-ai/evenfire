@@ -1,6 +1,7 @@
 import { createHash, randomBytes, randomInt, timingSafeEqual } from 'node:crypto'
 import { config } from '../config.js'
 import { type DbClient, pool, withTransaction } from '../db.js'
+import { type SlackIdentityKey, disableSlackIdentityKey } from './externalChannelIdentityService.js'
 import { enqueueWorkflowApprovalMediumChallengeDelivery } from './workflowApprovalMediumChallengeDeliveryService.js'
 
 export type WorkflowApprovalMedium = 'telegram' | 'slack' | 'teams' | 'discord'
@@ -345,6 +346,21 @@ export async function disableVerifiedMediumAccount(params: {
   accountId: string
 }): Promise<boolean> {
   return withTransaction(async db => {
+    // An admin unlink of a Slack row removes the person's Slack key: its
+    // identity (`admin_removal`) and every active row of the key (X01).
+    const slackKey = await db.query(
+      `SELECT provider_workspace_id AS "providerScopeId",
+              provider_user_id AS "providerAccountId"
+         FROM workflow_approval_medium_accounts
+        WHERE id = $1 AND user_id = $2 AND disabled_at IS NULL
+          AND medium = 'slack' AND provider_workspace_id IS NOT NULL`,
+      [params.accountId, params.userId]
+    )
+    const key = slackKey.rows[0] as SlackIdentityKey | undefined
+    if (key) {
+      await disableSlackIdentityKey(db, key, 'admin_removal')
+      return true
+    }
     const result = await db.query(
       `UPDATE workflow_approval_medium_accounts
           SET disabled_at = NOW(), updated_at = NOW()
