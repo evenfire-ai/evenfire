@@ -627,3 +627,47 @@ export async function disableCommunicationChannelAccounts(ref: string): Promise<
     return ids.length
   })
 }
+
+export type SlackEmailPermissionState = 'granted' | 'missing' | 'unknown'
+
+/**
+ * X17: whether a Slack channel's bot token holds `users:read.email`, from one
+ * direct `auth.test` call. `unknown` when the token is absent or unreadable or
+ * the call fails; `missing` when the scopes header lacks the scope or is absent.
+ */
+export async function slackEmailPermissionState(
+  gateway: K8sGateway,
+  namespace: string,
+  name: string
+): Promise<SlackEmailPermissionState> {
+  const ref = `${namespace}/${name}`
+  let botToken: string | null
+  try {
+    botToken = await readSlackChannelBotToken(gateway, namespace, name)
+  } catch (err) {
+    log.warn(
+      { communicationChannelRef: ref, errorName: err instanceof Error ? err.name : undefined },
+      'slack email permission: bot token unreadable'
+    )
+    return 'unknown'
+  }
+  if (!botToken) return 'unknown'
+  let auth: Awaited<ReturnType<typeof slackAuthTest>>
+  try {
+    auth = await slackAuthTest(botToken)
+  } catch (err) {
+    log.warn(
+      { communicationChannelRef: ref, errorName: err instanceof Error ? err.name : undefined },
+      'slack email permission: auth.test failed'
+    )
+    return 'unknown'
+  }
+  if (!auth.ok) {
+    log.warn(
+      { communicationChannelRef: ref, providerError: auth.providerError },
+      'slack email permission: auth.test refused'
+    )
+    return 'unknown'
+  }
+  return auth.scopes?.includes(SLACK_EMAIL_SCOPE) ? 'granted' : 'missing'
+}
