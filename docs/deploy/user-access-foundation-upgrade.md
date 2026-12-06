@@ -172,7 +172,9 @@ SELECT t.id, t.provider, t.model
 ```
 
 Logout revokes only the token it receives. A V1 token issued before a team
-switch stays valid until its own expiry (30 days by default, 2592000 s). A new
+switch stays valid until its own expiry: the current issuance lifetime is fixed
+at 30 days (2592000 s), with no environment-variable override. Changing
+Profile cookie retention does not shorten the signed token's authority. A new
 Desktop build against the old External REST removes a rejected stored token as
 before this release.
 
