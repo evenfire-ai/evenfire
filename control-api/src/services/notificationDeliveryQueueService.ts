@@ -159,6 +159,9 @@ export async function claimUserBoundNotificationDeliveries(params: {
            FROM workflow_approval_medium_accounts wama
           WHERE wama.medium = $1
             AND wama.disabled_at IS NULL
+            -- R124: a projected row (written by resolve, X09) is never a
+            -- user's default delivery target.
+            AND NOT wama.projected
             AND wama.provider_channel_id IS NOT NULL
             AND wama.provider_channel_id <> ''
             AND ($3::text IS NULL OR wama.provider_workspace_id = $3)
@@ -167,6 +170,7 @@ export async function claimUserBoundNotificationDeliveries(params: {
                     FROM workflow_approval_medium_accounts preferred
                    WHERE preferred.user_id = wama.user_id
                      AND preferred.disabled_at IS NULL
+                     AND NOT preferred.projected
                      AND (
                           preferred.updated_at > wama.updated_at
                           OR (
@@ -863,6 +867,7 @@ export async function claimNotificationDeliveries(params: {
                       FROM workflow_approval_medium_accounts wama2
                      WHERE wama2.user_id = wama.user_id
                        AND wama2.disabled_at IS NULL
+                       AND NOT wama2.projected
                      ORDER BY wama2.verified_at DESC
                      LIMIT 1
                   )
@@ -923,6 +928,7 @@ export async function claimNotificationDeliveries(params: {
                       FROM workflow_approval_medium_accounts wama2
                      WHERE wama2.user_id = wama.user_id
                        AND wama2.disabled_at IS NULL
+                       AND NOT wama2.projected
                      ORDER BY wama2.verified_at DESC
                      LIMIT 1
                   )
@@ -981,6 +987,7 @@ export async function claimNotificationDeliveries(params: {
                       FROM workflow_approval_medium_accounts wama2
                      WHERE wama2.user_id = wama.user_id
                        AND wama2.disabled_at IS NULL
+                       AND NOT wama2.projected
                      ORDER BY wama2.verified_at DESC
                      LIMIT 1
                   )
