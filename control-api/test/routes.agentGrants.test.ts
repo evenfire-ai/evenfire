@@ -9,7 +9,6 @@ import { MAX_DELETED_ACCESS_HISTORY } from '../src/services/directory/accessReco
 const svc = vi.hoisted(() => ({
   addMemberToTeam: vi.fn(),
   adminDeleteTeam: vi.fn(),
-  adminDeleteUser: vi.fn(),
   createAdminUser: vi.fn(),
   createInvitation: vi.fn(),
   createInvitationForTeams: vi.fn(),

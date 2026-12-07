@@ -6,7 +6,6 @@ import { createAdminRouter } from '../src/routes/admin/index.js'
 
 const directorySvc = vi.hoisted(() => ({
   adminDeleteTeam: vi.fn(),
-  adminDeleteUser: vi.fn(),
   createInvitation: vi.fn(),
   createTeamForUser: vi.fn(),
   findMembership: vi.fn(),
