@@ -336,14 +336,18 @@ describe('unresolved sender notice', () => {
   })
 
   it('never sends on reason error', async () => {
-    const { deliver, sendEphemeral } = buildReader({ reason: 'error' })
+    const { deliver, sendEphemeral, authorizeProviderMessage } = buildReader({ reason: 'error' })
     await deliver('C1', 'U1')
+    // The message reached authorization, so the missing notice is the reason's doing.
+    expect(authorizeProviderMessage).toHaveBeenCalledTimes(1)
     expect(sendEphemeral).not.toHaveBeenCalled()
   })
 
   it('never sends when the reason is absent', async () => {
-    const { deliver, sendEphemeral } = buildReader({ reason: undefined })
+    const { deliver, sendEphemeral, authorizeProviderMessage } = buildReader({ reason: undefined })
     await deliver('C1', 'U1')
+    // The message reached authorization, so the missing notice is the reason's doing.
+    expect(authorizeProviderMessage).toHaveBeenCalledTimes(1)
     expect(sendEphemeral).not.toHaveBeenCalled()
   })
 
@@ -351,8 +355,13 @@ describe('unresolved sender notice', () => {
     // Slack, Teams, and Telegram all send now (Telegram via sendMessage, asserted
     // below), so this can no longer be phrased as "non-Slack" -- email is the
     // only medium sendUnresolvedSenderNotice's top guard still drops.
-    const { deliver, sendEphemeral, sendMessage } = buildReader({ medium: 'email' })
+    const { deliver, sendEphemeral, sendMessage, authorizeProviderMessage } = buildReader({
+      medium: 'email',
+    })
     await deliver('C1', 'U1')
+    // One authorization with the default 'unresolved' reason: the notice path was
+    // entered, and only the medium guard can stop it.
+    expect(authorizeProviderMessage).toHaveBeenCalledTimes(1)
     expect(sendEphemeral).not.toHaveBeenCalled()
     expect(sendMessage).not.toHaveBeenCalled()
   })

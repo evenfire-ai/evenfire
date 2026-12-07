@@ -332,8 +332,6 @@ describe('retireDesktopUser', () => {
       .mockResolvedValueOnce({ rows: [{ id: OPERATION_ID }], rowCount: 1 })
       .mockResolvedValueOnce(activeUser())
       .mockResolvedValueOnce({ rows: [{ has_operator_link_history: true }], rowCount: 1 })
-      // The user's active Slack identities, read before the account disable (X01 retire).
-      .mockResolvedValueOnce({ rows: [], rowCount: 0 })
     mocks.retireParentInTransaction.mockRejectedValueOnce(new Error('audit unavailable'))
 
     await expect(
@@ -346,9 +344,11 @@ describe('retireDesktopUser', () => {
       )
     ).rejects.toThrow('audit unavailable')
     expect(transactionState).toEqual({ committed: false, rolledBack: true })
-    expect(mocks.txQuery.mock.calls.map(([sql]) => String(sql))).not.toContain(
+    expect(mocks.txQuery.mock.calls.map(([sql]) => String(sql))).not.toContainEqual(
       expect.stringContaining("lifecycle_state = 'retired'")
     )
+    // The operation claim, the user FOR UPDATE and the history read ran, and nothing after them.
+    expect(mocks.txQuery).toHaveBeenCalledTimes(3)
   })
 
   it('fails closed on a stale lifecycle row version and does not complete the outcome record', async () => {
