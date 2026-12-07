@@ -2017,6 +2017,10 @@ async function initializeAgent(): Promise<void> {
   const approvalCfg = currentHost?.spec.approval || config.approvalConfig
   if (currentHost) publishApproval(currentHost)
   else {
+    // Defensive default with no production producer: both boot paths
+    // (startDevMode, startProductionMode) set `currentHost` before
+    // `initializeAgent()`. Outside dev mode `hostLoaded` is false here, so the
+    // ceiling would read manual until the first Host event.
     agent.setApprovalConfig(
       approvalCfg,
       config.devMode ? config.approvalConfig : undefined,
