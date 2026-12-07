@@ -492,8 +492,10 @@ describeRealPostgres('Slack approval decisions and text-reply resolve (X23, X02)
     alias: string
     claims: McpHostControlClaims
     gateway: unknown
+    providerEventId?: string
   }) {
-    const providerEventId = `slack:${input.s.workspaceId}:${input.s.channelId}:evt-${suffix()}`
+    const providerEventId =
+      input.providerEventId ?? `slack:${input.s.workspaceId}:${input.s.channelId}:evt-${suffix()}`
     const result = await recordProviderApprovalDecision({
       approvalRequestId: input.approvalRequestId,
       mediumIdentity: {
@@ -613,5 +615,59 @@ describeRealPostgres('Slack approval decisions and text-reply resolve (X23, X02)
 
     expect(result).toEqual({ ok: false, status: 403, error: 'medium_identity_not_verified' })
     expect(eventResult).toBe('unverified_medium')
+  })
+
+  async function providerEventRows(providerEventId: string): Promise<number> {
+    const { rows } = await pool.query<{ count: string }>(
+      `SELECT count(*) FROM workflow_approval_provider_events WHERE provider_event_id = $1`,
+      [providerEventId]
+    )
+    return Number(rows[0].count)
+  }
+
+  it('T57 (site B): a CommunicationChannel read error rolls the Slack decision back; a missing channel is still refused', async () => {
+    const setup = await slackDecisionSetup()
+    const evt = `slack:${setup.s.workspaceId}:${setup.s.channelId}:evt-${suffix()}`
+
+    // a: the channel read fails with an apiserver 500: the decision rejects and no event row is kept.
+    setup.cluster.gateway.getResource.mockClear()
+    setup.cluster.gateway.getResource.mockRejectedValueOnce(
+      Object.assign(new Error('apiserver unavailable'), { statusCode: 500 })
+    )
+    await expect(
+      decide({
+        ...setup,
+        alias: aliasFor(setup.s.ref),
+        gateway: setup.cluster.gateway,
+        providerEventId: evt,
+      })
+    ).rejects.toMatchObject({ statusCode: 500 })
+    expect(setup.cluster.gateway.getResource).toHaveBeenCalledTimes(1)
+    expect(await providerEventRows(evt)).toBe(0)
+
+    // b: the same event id again with a healthy read is a first evaluation (step a left nothing behind).
+    const { result } = await decide({
+      ...setup,
+      alias: aliasFor(setup.s.ref),
+      gateway: setup.cluster.gateway,
+      providerEventId: evt,
+    })
+    expect(result).toMatchObject({ ok: true, duplicate: false })
+    const status = await pool.query(`SELECT status FROM workflow_approval_requests WHERE id = $1`, [
+      setup.approvalRequestId,
+    ])
+    expect(status.rows[0].status).toBe('approved')
+
+    // c: the channel does not exist (404): the refusal of the base is kept.
+    const fresh = await slackDecisionSetup()
+    const empty = fakeSlackChannelCluster()
+    const refused = await decide({ ...fresh, alias: aliasFor(fresh.s.ref), gateway: empty.gateway })
+    expect(refused.result).toEqual({
+      ok: false,
+      status: 403,
+      error: 'medium_identity_not_verified',
+    })
+    expect(refused.eventResult).toBe('unverified_medium')
+    expect(empty.gateway.getResource).toHaveBeenCalledTimes(1)
   })
 })

@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto'
 import { type DbClient, pool } from '../db.js'
 import type { K8sGateway } from '../k8s.js'
+import { readCommunicationChannelOrNull } from './communicationChannelReader.js'
 import {
   type MediumIdentityInput,
   type VerifiedMediumAccount,
@@ -273,20 +274,15 @@ export async function matchSlackButtonDecisionIdentity(params: {
   const channelName = slash > 0 ? bindingRef.slice(slash + 1) : ''
   if (!channelNamespace || !channelName)
     return { status: 'refused', reason: 'account_not_verified' }
-  let hostRef: string
-  try {
-    const channel = (await params.gateway.getResource(
-      'communicationchannels',
-      channelName,
-      channelNamespace
-    )) as { spec?: { hostRef?: unknown } }
-    hostRef = typeof channel.spec?.hostRef === 'string' ? channel.spec.hostRef.trim() : ''
-  } catch {
-    // A CommunicationChannel that cannot be read cannot vouch for the clicker:
-    // the decision is refused, as userCanAccessSlackCommunicationChannel does
-    // for the same read.
-    return { status: 'refused', reason: 'account_not_verified' }
-  }
+  // A CommunicationChannel that does not exist cannot vouch for the clicker: the
+  // decision is refused. Any other read error propagates.
+  const channel = await readCommunicationChannelOrNull<{ spec?: { hostRef?: unknown } }>({
+    gateway: params.gateway,
+    channelName,
+    channelNamespace,
+  })
+  if (!channel) return { status: 'refused', reason: 'account_not_verified' }
+  const hostRef = typeof channel.spec?.hostRef === 'string' ? channel.spec.hostRef.trim() : ''
   if (!hostRef) return { status: 'refused', reason: 'account_not_verified' }
   if (params.allowedHostRefs && !params.allowedHostRefs.includes(hostRef)) {
     return { status: 'refused', reason: 'account_not_verified' }

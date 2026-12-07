@@ -1,5 +1,6 @@
 import type { K8sGateway } from '../k8s.js'
 import { decodeSlackTargetId, encodeSlackTargetId } from '../utils/slackTargetId.js'
+import { readCommunicationChannelOrNull } from './communicationChannelReader.js'
 import { getTeamAgents, getUserAgents, listTeams } from './directory/index.js'
 import { secretKeyNames } from './secretKeyNames.js'
 import type { VerifiedMediumAccount } from './workflowApprovalMediumIdentityService.js'
@@ -304,16 +305,12 @@ export async function userCanAccessSlackCommunicationChannel(params: {
   channelName: string
   channelNamespace: string
 }): Promise<boolean> {
-  let channel: CommunicationChannelResource
-  try {
-    channel = (await params.gateway.getResource(
-      'communicationchannels',
-      params.channelName,
-      params.channelNamespace
-    )) as CommunicationChannelResource
-  } catch {
-    return false
-  }
+  const channel = await readCommunicationChannelOrNull<CommunicationChannelResource>({
+    gateway: params.gateway,
+    channelName: params.channelName,
+    channelNamespace: params.channelNamespace,
+  })
+  if (!channel) return false
   const target = projectTarget(channel)
   if (!target || target.agentName !== params.hostRef) return false
   const access = await loadSlackTargetAccess(params.userId)

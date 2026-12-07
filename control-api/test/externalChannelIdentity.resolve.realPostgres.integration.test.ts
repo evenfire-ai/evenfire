@@ -108,10 +108,12 @@ describeRealPostgres('External channel identity resolve (real PostgreSQL)', () =
   const channels = new Map<string, ChannelFixture>()
   let tokenPresent = true
   const gatewayReads = { getResource: 0 }
+  let channelReadFailure: unknown = null
 
   const gateway = {
     async getResource(plural: string, name: string, namespace: string) {
       gatewayReads.getResource += 1
+      if (channelReadFailure) throw channelReadFailure
       const channel = channels.get(`${namespace}/${name}`)
       if (plural !== 'communicationchannels' || !channel) throw notFound()
       return {
@@ -210,6 +212,7 @@ describeRealPostgres('External channel identity resolve (real PostgreSQL)', () =
     channels.clear()
     tokenPresent = true
     gatewayReads.getResource = 0
+    channelReadFailure = null
   })
 
   async function insertUser(email: string): Promise<string> {
@@ -494,6 +497,35 @@ describeRealPostgres('External channel identity resolve (real PostgreSQL)', () =
     await expect(resolve('slack-a')).resolves.toEqual({ ok: true, userId: ana })
 
     expect(slack.authCalls).toBe(0)
+  })
+
+  it('T56 (site A): a CommunicationChannel read error propagates through the resolve; a missing channel is still refused', async () => {
+    const ana = await insertUser('ana@example.test')
+    addChannel('slack-a', [ana])
+    await insertIdentity(ana, 'code')
+
+    // a: the channel read fails with an apiserver 500: the resolve rejects, nothing is projected.
+    gatewayReads.getResource = 0
+    channelReadFailure = Object.assign(new Error('apiserver unavailable'), { statusCode: 500 })
+    await expect(resolve('slack-a')).rejects.toMatchObject({ statusCode: 500 })
+    expect(gatewayReads.getResource).toBe(1)
+    expect(await accounts()).toEqual([])
+
+    // b: the channel does not exist (404): the refusal of the base is kept.
+    gatewayReads.getResource = 0
+    channelReadFailure = null
+    channels.delete('channels/slack-a')
+    await expect(resolve('slack-a')).resolves.toEqual({
+      ok: false,
+      status: 403,
+      error: 'communication_channel_access_denied',
+    })
+    expect(gatewayReads.getResource).toBe(1)
+
+    // c: witness: the same sender resolves when the read works.
+    gatewayReads.getResource = 0
+    addChannel('slack-a', [ana])
+    await expect(resolve('slack-a')).resolves.toEqual({ ok: true, userId: ana })
   })
 
   it('T08: a recent unmatched row answers 404 without a lookup; after a day the lookup runs again', async () => {
