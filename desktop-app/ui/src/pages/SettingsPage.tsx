@@ -449,9 +449,11 @@ export function SettingsPage({
 
   const hasInAppChanges = draftSettings.inApp !== notificationSettings.inApp
   const hasDesktopChanges = draftSettings.desktop !== notificationSettings.desktop
-  const hasChannelPreferenceChanges =
-    draftPreferredMedium !== channelNotificationPreferences.preferredMedium ||
+  const preferredMediumChanged =
+    draftPreferredMedium !== channelNotificationPreferences.preferredMedium
+  const channelFallbackChanged =
     draftChannelFallbackEnabled !== channelNotificationPreferences.channelFallbackEnabled
+  const hasChannelPreferenceChanges = preferredMediumChanged || channelFallbackChanged
 
   useEffect(() => {
     setDraftPreferredMedium(channelNotificationPreferences.preferredMedium)
@@ -886,14 +888,18 @@ export function SettingsPage({
                       disabled={channelNotificationPreferencesSaving}
                       onClick={() =>
                         void onSaveChannelNotificationPreferences({
-                          preferredMedium: draftPreferredMedium,
-                          channelFallbackEnabled: draftChannelFallbackEnabled,
-                          // The server turns the fallback on only with this marker,
-                          // so it is sent only when the user checked the box over
-                          // a held `false`.
-                          ...(draftChannelFallbackEnabled &&
-                          !channelNotificationPreferences.channelFallbackEnabled
-                            ? { channelFallbackOptIn: true }
+                          // Only the fields the user changed are sent; an absent field
+                          // keeps its stored value, so a held copy that another surface
+                          // has since changed is not written back.
+                          ...(preferredMediumChanged
+                            ? { preferredMedium: draftPreferredMedium }
+                            : {}),
+                          // The server turns the fallback on only with the opt-in
+                          // marker, so turning it on always carries it.
+                          ...(channelFallbackChanged
+                            ? draftChannelFallbackEnabled
+                              ? { channelFallbackEnabled: true, channelFallbackOptIn: true }
+                              : { channelFallbackEnabled: false }
                             : {}),
                         })
                       }

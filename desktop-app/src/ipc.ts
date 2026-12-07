@@ -1434,8 +1434,12 @@ export function registerIpcHandlers(service: AppService, logout: () => Promise<n
     async (event, payload: UpdateNotificationPreferencesInput) => {
       assertTrustedSender(event)
       return service.updateNotificationPreferences({
-        preferredMedium: payload.preferredMedium,
-        channelFallbackEnabled: payload.channelFallbackEnabled,
+        ...(payload.preferredMedium !== undefined
+          ? { preferredMedium: payload.preferredMedium }
+          : {}),
+        ...(payload.channelFallbackEnabled !== undefined
+          ? { channelFallbackEnabled: payload.channelFallbackEnabled }
+          : {}),
         ...(payload.channelFallbackOptIn === true ? { channelFallbackOptIn: true } : {}),
       })
     }
