@@ -367,24 +367,41 @@ describe('Slack acknowledgement after the channel-reader handoff', () => {
 
   // S203 reader half (R202). A refusal by a full conversation queue is not retryable at
   // the reader: Slack gets 200 and the delivery keeps its entry, so a later delivery of
-  // the event without a retry header is ignored. (A delivery with `x-slack-retry-num`
-  // of the same envelope is forwarded whatever the first answer was, server.ts
-  // `decideSlackDelivery`; S1 pins that.)
-  it('a full conversation queue acknowledges 200 and keeps the entry', async () => {
-    channelReader.setResponder((_handoff, index) => (index === 0 ? QUEUE_SATURATED : OK))
-    const event = humanMessage()
-    expect(await deliver(TARGET_OPEN, event)).toEqual(ACCEPTED)
-    expect(await handoffCount(1)).toHaveLength(1)
-    expect(channelReader.endings[0]).toMatchObject({ index: 0, ending: 429 })
-    expect(warnEntries('slack message handoff failed')).toEqual([
-      expect.objectContaining({ status: 429, error: 'conversation_queue_saturated' }),
-    ])
+  // the event without a retry header is ignored. A delivery of the same envelope with
+  // `x-slack-retry-num` is forwarded whatever the first answer was (server.ts
+  // `decideSlackDelivery`), and channel-reader answers it from its queue state at that
+  // moment: still full (429 again) or with room (an enqueue). Slack gets 200 either way.
+  it.each([
+    ['still full', QUEUE_SATURATED],
+    ['with room again', OK],
+  ])(
+    'a full conversation queue acknowledges 200 and keeps the entry; the Slack retry is forwarded (queue %s)',
+    async (_queueState, retryAnswer) => {
+      channelReader.setResponder((_handoff, index) => (index === 0 ? QUEUE_SATURATED : retryAnswer))
+      const event = humanMessage()
+      expect(await deliver(TARGET_OPEN, event)).toEqual(ACCEPTED)
+      expect(await handoffCount(1)).toHaveLength(1)
+      expect(channelReader.endings[0]).toMatchObject({ index: 0, ending: 429 })
+      expect(warnEntries('slack message handoff failed')).toEqual([
+        expect.objectContaining({ status: 429, error: 'conversation_queue_saturated' }),
+      ])
 
-    // The kept entry: the re-delivery is answered 200 ignored, and not handed off.
-    expect(await deliver(TARGET_OPEN, event)).toEqual(IGNORED)
-    expect(channelReader.handoffs).toHaveLength(1)
-    expect(warnEntries('slack_handoff_transient')).toHaveLength(0)
-  })
+      // The kept entry: the re-delivery is answered 200 ignored, and not handed off.
+      expect(await deliver(TARGET_OPEN, event)).toEqual(IGNORED)
+      expect(channelReader.handoffs).toHaveLength(1)
+
+      // Slack's retry of the envelope is forwarded with its retry number.
+      expect(await deliver(TARGET_OPEN, event, '1')).toEqual(ACCEPTED)
+      const handoffs = await handoffCount(2)
+      expect(handoffs).toHaveLength(2)
+      expect(handoffs[1]!.body).toMatchObject({
+        providerEventId: handoffs[0]!.body.providerEventId,
+        slackRetryNum: 1,
+      })
+      expect(channelReader.endings[1]).toMatchObject({ index: 1, ending: retryAnswer.status })
+      expect(warnEntries('slack_handoff_transient')).toHaveLength(0)
+    }
+  )
 
   // r3 S3 reader half (r8 C6:65; R6, R38, L-1, L-2, L-203). channel-reader answers a
   // message 503 only before acceptance, when it has no Slack adapter that can deliver.

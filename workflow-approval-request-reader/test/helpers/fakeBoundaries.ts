@@ -156,19 +156,25 @@ export async function startFakeControlApi(params: {
         signature: body.signature,
       })
       if (gate) await gate(targetId)
-      // control-api's order: the target, then the request fields (an empty timestamp or
-      // signature, an unknown botIdentity; absent means not_required), then the
-      // signature, then the identity, for `required` only.
-      const target = slackTargets.get(targetId)
-      if (!target) return send(res, { status: 404, body: { error: 'slack_target_not_found' } })
+      // control-api's order: the request fields (an empty timestamp or signature, an
+      // unknown botIdentity; absent means not_required), then the timestamp's freshness
+      // (not finite, or more than 300 s from now), both before any read; then the target,
+      // then the signature, then the identity, for `required` only.
       const botIdentity = body.botIdentity === undefined ? 'not_required' : body.botIdentity
+      const timestamp = String(body.timestamp || '').trim()
       if (
-        !String(body.timestamp || '').trim() ||
+        !timestamp ||
         !String(body.signature || '').trim() ||
         (botIdentity !== 'required' && botIdentity !== 'not_required')
       ) {
         return send(res, { status: 400, body: { error: 'invalid_signature_payload' } })
       }
+      const requestTime = Number(timestamp)
+      if (!Number.isFinite(requestTime) || Math.abs(Date.now() / 1000 - requestTime) > 300) {
+        return send(res, { status: 401, body: { error: 'invalid_provider_signature' } })
+      }
+      const target = slackTargets.get(targetId)
+      if (!target) return send(res, { status: 404, body: { error: 'slack_target_not_found' } })
       const override = slackOverrides.get(targetId)
       if (override) return send(res, override)
       const identityOverride = slackIdentityOverrides.get(targetId)

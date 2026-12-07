@@ -769,7 +769,7 @@ describe('workflow approval request reader server', () => {
     )
   })
 
-  it('rate limits repeated provider callbacks before control-api work', async () => {
+  it('rate limits authenticated Telegram callbacks on one budget for the medium, after the secret check', async () => {
     const body = JSON.stringify({
       callback_query: {
         id: 'tg-event',
@@ -784,22 +784,39 @@ describe('workflow approval request reader server', () => {
       rateLimitWindowMs: 60_000,
       rateLimitMaxRequests: 1,
     }
+    // Every Telegram request of this module instance shares the `telegram` bucket, so the
+    // test runs one day ahead, past the window of every earlier Telegram request.
+    vi.useFakeTimers({ toFake: ['Date'] })
+    vi.setSystemTime(Date.now() + 24 * 60 * 60 * 1000)
+    try {
+      // A wrong secret is refused by the authentication and consumes no bucket.
+      const unauthenticated = await postWebhook(cfg, 'telegram', body, {
+        'x-telegram-bot-api-secret-token': 'wrong-telegram-secret',
+        'x-forwarded-for': '203.0.113.44',
+      })
+      const first = await postWebhook(cfg, 'telegram', body, {
+        'x-telegram-bot-api-secret-token': 'telegram-secret',
+        'x-forwarded-for': '203.0.113.44',
+      })
+      // Another forwarded address has no budget of its own.
+      const second = await postWebhook(cfg, 'telegram', body, {
+        'x-telegram-bot-api-secret-token': 'telegram-secret',
+        'x-forwarded-for': '203.0.113.45',
+      })
 
-    const first = await postWebhook(cfg, 'telegram', body, {
-      'x-telegram-bot-api-secret-token': 'telegram-secret',
-      'x-forwarded-for': '203.0.113.44',
-    })
-    const second = await postWebhook(cfg, 'telegram', body, {
-      'x-telegram-bot-api-secret-token': 'telegram-secret',
-      'x-forwarded-for': '203.0.113.44',
-    })
-
-    expect(first.status).toBe(200)
-    expect(second).toEqual({
-      status: 429,
-      body: { error: 'rate_limited' },
-    })
-    expect(submitMcpHostDecision).toHaveBeenCalledTimes(1)
+      expect(unauthenticated).toEqual({
+        status: 401,
+        body: { error: 'invalid_provider_signature' },
+      })
+      expect(first.status).toBe(200)
+      expect(second).toEqual({
+        status: 429,
+        body: { error: 'rate_limited' },
+      })
+      expect(submitMcpHostDecision).toHaveBeenCalledTimes(1)
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   it('rate limits Slack callbacks independently per target id, after verification', async () => {
