@@ -72,6 +72,25 @@ describe('resolveCanonicalSessionKey groups the shared vectors as they say', () 
       expect(sessionKeyOf(pair.a) === sessionKeyOf(pair.b)).toBe(pair.sameSession)
     }
   )
+
+  it('puts the two sides of a pair through two CommunicationChannels in two sessions only because of the target', () => {
+    const twoChannelPairs = SESSION_KEY_VECTORS.pairs.filter(
+      pair =>
+        pair.a.providerTarget &&
+        pair.b.providerTarget &&
+        pair.a.providerTarget.communicationChannelName !==
+          pair.b.providerTarget.communicationChannelName
+    )
+    expect(twoChannelPairs.length).toBeGreaterThan(0)
+    for (const pair of twoChannelPairs) {
+      expect(pair.sameSession).toBe(false)
+      expect(new Set([sessionKeyOf(pair.a), sessionKeyOf(pair.b)]).size).toBe(2)
+      // The same two messages without a target share one session.
+      const { providerTarget: _targetA, ...withoutTargetA } = pair.a
+      const { providerTarget: _targetB, ...withoutTargetB } = pair.b
+      expect(new Set([sessionKeyOf(withoutTargetA), sessionKeyOf(withoutTargetB)]).size).toBe(1)
+    }
+  })
 })
 
 const CC_A = {
