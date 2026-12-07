@@ -737,9 +737,20 @@ describe('CommunicationChannel SecretResolved condition', () => {
     w.addChannel('c1', 'cred-a')
     w.synced.current = false
     channelReaderCredentialsUnavailable.set({ host: H }, 4)
+    // A retained runtime-token scope lets the reconcile reach the reader block.
+    vi.spyOn(w.reconciler as any, 'provisionRuntimeTokenRevision').mockResolvedValue({
+      revision: 'runtime-revision',
+      scopeHash: (HostReconciler as any).runtimeTokenScopeHash(w.host, true),
+    })
 
     await w.reconciler.reconcile(w.host)
+    expect(w.reconciler.getStatus(H)?.message).toBe(WAITING)
     await w.reconciler.patchChannelReaderRevisionAnnotation(H)
+    expect(
+      warnLog.mock.calls.filter(([message]) =>
+        String(message).includes('CommunicationChannel inventory not authoritative')
+      )
+    ).toHaveLength(1)
     const resolve = vi.fn(() => undefined)
     w.reconciler.setResolveCurrentHost(resolve)
     w.synced.current = true

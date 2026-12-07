@@ -2608,6 +2608,56 @@ describe('orphan sweep on fullReconcile (channel-reader)', () => {
     expect(deleteBundle).not.toHaveBeenCalledWith('a', 'mcp-host')
   })
 
+  it.each([
+    ['ServiceAccount', 'core', 'listNamespacedServiceAccount'],
+    ['Role', 'rbac', 'listNamespacedRole'],
+    ['RoleBinding', 'rbac', 'listNamespacedRoleBinding'],
+  ] as const)(
+    'deletes the owning Host bundle for an orphan discovered only via a channel-reader %s',
+    async (_kind, api, method) => {
+      const getObj = vi.fn().mockRejectedValue({ code: 404 })
+      const { reconciler, coreApi, rbacApi } = createReconciler({
+        customApi: { getNamespacedCustomObject: getObj },
+      })
+      reconciler.setHostWatchAuthority(() => ({ known: true, generation: 1 }))
+      reconciler.setResolveCurrentHost(name => (name === 'a' ? makeHost({ name }) : undefined))
+      const readerLabels = (host: string) => ({
+        'clerum.io/component': 'channel-reader',
+        'clerum.io/host': host,
+        'clerum.io/managed-by': 'host-context-controller',
+      })
+      const list = (api === 'core' ? coreApi : rbacApi)[method]
+      list.mockImplementation(({ namespace }: { namespace: string }) =>
+        Promise.resolve(
+          namespace === 'channels'
+            ? {
+                items: [
+                  { metadata: { name: 'channel-reader-a', labels: readerLabels('a') } },
+                  { metadata: { name: 'channel-reader-orphan', labels: readerLabels('orphan') } },
+                ],
+              }
+            : { items: [] }
+        )
+      )
+      const deleteBundle = vi
+        .spyOn(reconciler as any, 'deleteHostRuntimeResources')
+        .mockResolvedValue(undefined)
+
+      await reconciler.fullReconcile([])
+
+      expect(list).toHaveBeenCalledWith(
+        expect.objectContaining({
+          namespace: 'channels',
+          labelSelector:
+            'clerum.io/managed-by=host-context-controller,clerum.io/component=channel-reader',
+        })
+      )
+      expect(getObj).toHaveBeenCalledWith(expect.objectContaining({ name: 'orphan' }))
+      expect(deleteBundle).toHaveBeenCalledWith('orphan', 'mcp-host')
+      expect(deleteBundle).not.toHaveBeenCalledWith('a', 'mcp-host')
+    }
+  )
+
   it('defers the orphan bundle and deletes nothing when watch authority is unknown', async () => {
     // §10.5 gate proven on purpose: unknown watch authority short-circuits the
     // whole cleanup BEFORE any candidate is gathered or any fresh read is made,
