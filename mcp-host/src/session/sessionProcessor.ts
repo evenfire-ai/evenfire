@@ -1,8 +1,12 @@
 import { EventEmitter } from 'events'
 import type { BudgetVerdict } from '../budget/types'
 import type { TaskLifecycle } from '../lifecycle/taskLifecycle'
+import type { TransitionEvent } from '../lifecycle/types'
 import { logger } from '../logger'
 import type { Task } from '../queue/types'
+
+/** Warn when a cancelled or failed run has not settled after this long. The warning releases nothing. */
+const SESSION_RELEASE_GRACE_MS = 10_000
 
 export interface SessionProcessorConfig {
   maxConcurrent: number
@@ -207,9 +211,33 @@ export class SessionProcessor extends EventEmitter {
 
   /** Dispatch the executor and wire its completion/suspension/failure handling. */
   private runExecutor(sessionKey: string, task: Task): void {
+    // The grace only measures how often a cancelled or failed run keeps its
+    // conversation queue closed; the slot is released only when executor(task)
+    // settles.
+    let grace: ReturnType<typeof setTimeout> | undefined
+    const onTransition = (ev: TransitionEvent): void => {
+      if (ev.taskId !== task.id || (ev.to !== 'cancelled' && ev.to !== 'failed')) return
+      if (grace) return
+      grace = setTimeout(
+        () =>
+          logger.warn(
+            { taskId: task.id },
+            'Run did not settle after it ended; conversation queue stays closed'
+          ),
+        SESSION_RELEASE_GRACE_MS
+      )
+      grace.unref?.()
+    }
+    const stopWatching = (): void => {
+      if (grace) clearTimeout(grace)
+      this.config.lifecycle.off('transition', onTransition)
+    }
+    this.config.lifecycle.on('transition', onTransition)
+
     this.config
       .executor(task)
       .then(suspended => {
+        stopWatching()
         // TaskLifecycle is now authoritative — removed task.status === 'cancelled' band-aid (spec §4.3)
         if (suspended) {
           // Task is awaiting approval — keep session locked so no new tasks
@@ -224,6 +252,7 @@ export class SessionProcessor extends EventEmitter {
         this.tryProcessNext()
       })
       .catch(error => {
+        stopWatching()
         this.activeSessions.delete(sessionKey)
         // TaskLifecycle is now authoritative — removed task.status === 'cancelled' band-aid (spec §4.3)
         logger.error({ taskId: task.id, err: error }, 'Session task failed')
