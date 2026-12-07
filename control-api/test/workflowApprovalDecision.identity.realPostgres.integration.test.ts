@@ -5,7 +5,9 @@ import { randomBytes } from 'node:crypto'
 import { createHash } from 'node:crypto'
 import { Pool } from 'pg'
 import request from 'supertest'
+import { config } from '../src/config.js'
 import { type DbClient, initDb } from '../src/db.js'
+import { createInternalWorkflowApprovalReaderRouter } from '../src/routes/internal/workflowApprovalReader.js'
 import { createUserApprovalRequestsRoutes } from '../src/routes/mcp-host/user-approval-requests.routes.js'
 import { DirectRunAttributionBindingService } from '../src/services/tracing/directRunAttributionBindingService.js'
 import { recordProviderApprovalDecision } from '../src/services/workflowApprovalProviderDecisionService.js'
@@ -477,9 +479,18 @@ describeRealPostgres('Slack approval decisions and text-reply resolve (X23, X02)
     expect(refusals).toHaveLength(4)
   })
 
-  it('T35 (d): a binding without a ref keeps the base row check (refused without a row)', async () => {
+  it('a Slack button whose binding has no ref keeps the base row check: refused without a row, accepted with one', async () => {
     const s = scenario()
     const userId = await createUser()
+    // The access the decision needs, so the refusal below is caused by the
+    // missing account row alone.
+    await pool.query(`INSERT INTO user_agents (user_id, agent_name) VALUES ($1, 'agent-a')`, [
+      userId,
+    ])
+    await pool.query(
+      `INSERT INTO user_workflow_triggers (user_id, recipe_namespace, recipe_name) VALUES ($1, $2, 'recipe')`,
+      [userId, SANDBOX_NS]
+    )
     await createIdentity({ userId, workspaceId: s.workspaceId, accountId: 'U-CLICK' })
     const approvalRequestId = await createApproval({
       hostRef: s.hostRef,
@@ -501,6 +512,278 @@ describeRealPostgres('Slack approval decisions and text-reply resolve (X23, X02)
 
     expect(result).toEqual({ ok: false, status: 403, error: 'medium_identity_not_verified' })
     expect(eventResult).toBe('unverified_medium')
+
+    // The same click is accepted once an account row of that ref exists.
+    await createRow({
+      userId,
+      medium: 'slack',
+      workspaceId: s.workspaceId,
+      accountId: 'U-CLICK',
+      channelId: s.channelId,
+      ref: s.ref,
+    })
+    const accepted = await decide({
+      s,
+      approvalRequestId,
+      alias: aliasFor(s.ref),
+      claims: { ...claims, hostRefs: [s.hostRef, 'agent-a'] },
+      gateway: fakeSlackChannelCluster().gateway,
+    })
+
+    expect(accepted.result).toMatchObject({ ok: true })
+    expect(accepted.eventResult).toBe('decided')
+    const status = await pool.query(`SELECT status FROM workflow_approval_requests WHERE id = $1`, [
+      approvalRequestId,
+    ])
+    expect(status.rows[0].status).toBe('approved')
+  })
+
+  // The reader's can-approve route and the mcp-host resolve and provider
+  // decision routes, mounted on one app with the fake channel gateway.
+  function decisionRoutesApp(gateway: unknown) {
+    const app = express()
+    app.use(express.json())
+    app.use(createInternalWorkflowApprovalReaderRouter(gateway as never))
+    app.use(
+      createUserApprovalRequestsRoutes(
+        gateway as never,
+        new DirectRunAttributionBindingService(async work => {
+          const client = await pool.connect()
+          try {
+            return await work(client)
+          } finally {
+            client.release()
+          }
+        })
+      )
+    )
+    return app
+  }
+
+  // A control token of the request's caller that also names the channels' Host.
+  function decisionRouteToken(hostRef: string): string {
+    const callerName = hostRef.slice(`${SANDBOX_NS}/`.length)
+    return issueMcpHostControlJwt(SANDBOX_NS, callerName, [hostRef, 'agent-a'], {
+      scopes: ['workflow:approval:resolve', 'workflow:approval:decide'],
+    }).token
+  }
+
+  function canApprove(
+    app: ReturnType<typeof decisionRoutesApp>,
+    s: ReturnType<typeof scenario>,
+    approvalRequestId: string,
+    alias: string
+  ) {
+    const readerToken = config.internalServiceTokens['workflow-approval-reader']
+    if (!readerToken) throw new Error('workflow-approval-reader service token is not configured')
+    return request(app)
+      .get(`/internal/workflow-approval-reader/approvals/${approvalRequestId}/can-approve`)
+      .query({
+        medium: 'slack',
+        providerUserId: 'U-CLICK',
+        providerWorkspaceId: s.workspaceId,
+        providerChannelId: s.channelId,
+        channelAlias: alias,
+      })
+      .set('Authorization', `Bearer ${readerToken}`)
+      .set('x-service-token', 'workflow-approval-reader')
+  }
+
+  function receivingTarget(ref: string) {
+    const [communicationChannelNamespace, communicationChannelName] = ref.split('/')
+    return { hostRef: 'agent-a', communicationChannelNamespace, communicationChannelName }
+  }
+
+  function resolveSender(
+    app: ReturnType<typeof decisionRoutesApp>,
+    s: ReturnType<typeof scenario>,
+    input: { ref: string; channelType: string }
+  ) {
+    return request(app)
+      .post('/workflow-approval-mediums/resolve')
+      .set('Authorization', `Bearer ${decisionRouteToken(s.hostRef)}`)
+      .send({
+        providerIdentity: {
+          medium: 'slack',
+          providerUserId: 'U-CLICK',
+          providerWorkspaceId: s.workspaceId,
+          providerChannelId: s.channelId,
+          providerChannelType: input.channelType,
+          providerTarget: receivingTarget(input.ref),
+        },
+      })
+  }
+
+  async function postDecision(
+    app: ReturnType<typeof decisionRoutesApp>,
+    s: ReturnType<typeof scenario>,
+    approvalRequestId: string,
+    providerTarget: Record<string, string>
+  ) {
+    const providerEventId = `slack:${s.workspaceId}:${s.channelId}:evt-${suffix()}`
+    const response = await request(app)
+      .post(`/workflow-approvals/${approvalRequestId}/provider-decision`)
+      .set('Authorization', `Bearer ${decisionRouteToken(s.hostRef)}`)
+      .send({
+        decision: 'approve',
+        providerIdentity: {
+          medium: 'slack',
+          providerUserId: 'U-CLICK',
+          providerWorkspaceId: s.workspaceId,
+          providerChannelId: s.channelId,
+          providerEventId,
+          providerTarget,
+        },
+      })
+    const event = await pool.query<{ result: string | null }>(
+      `SELECT result FROM workflow_approval_provider_events WHERE provider_event_id = $1`,
+      [providerEventId]
+    )
+    return { response, eventResult: event.rows[0]?.result ?? null }
+  }
+
+  async function requestStatus(approvalRequestId: string): Promise<string> {
+    const { rows } = await pool.query<{ status: string }>(
+      `SELECT status FROM workflow_approval_requests WHERE id = $1`,
+      [approvalRequestId]
+    )
+    return rows[0].status
+  }
+
+  async function accountRowRefs(userId: string, channelId: string): Promise<string[]> {
+    const { rows } = await pool.query<{ ref: string }>(
+      `SELECT communication_channel_ref AS ref FROM workflow_approval_medium_accounts
+        WHERE user_id = $1 AND provider_channel_id = $2 AND disabled_at IS NULL
+        ORDER BY communication_channel_ref`,
+      [userId, channelId]
+    )
+    return rows.map(row => row.ref)
+  }
+
+  it('a Slack button whose binding has a ref is approvable and accepted through the reader and decision routes, with no account row', async () => {
+    const setup = await slackDecisionSetup()
+    const app = decisionRoutesApp(setup.cluster.gateway)
+    const alias = aliasFor(setup.s.ref)
+
+    const check = await canApprove(app, setup.s, setup.approvalRequestId, alias)
+    expect(check.status).toBe(200)
+    expect(check.body).toEqual({ canApprove: true })
+
+    const { response, eventResult } = await postDecision(app, setup.s, setup.approvalRequestId, {
+      communicationChannelAlias: alias,
+    })
+    expect(response.status).toBe(200)
+    expect(response.body).toMatchObject({ success: true, duplicate: false })
+    expect(eventResult).toBe('decided')
+    expect(await requestStatus(setup.approvalRequestId)).toBe('approved')
+    expect(await accountRowRefs(setup.userId, setup.s.channelId)).toEqual([])
+  })
+
+  it('a Slack button carrying another bot alias is refused by the reader and decision routes, and nothing is decided', async () => {
+    const setup = await slackDecisionSetup()
+    const app = decisionRoutesApp(setup.cluster.gateway)
+    const alias = aliasFor(setup.s.otherRef)
+
+    const check = await canApprove(app, setup.s, setup.approvalRequestId, alias)
+    expect(check.status).toBe(200)
+    expect(check.body).toEqual({ canApprove: false, reason: 'cross_bot_mismatch' })
+
+    const { response, eventResult } = await postDecision(app, setup.s, setup.approvalRequestId, {
+      communicationChannelAlias: alias,
+    })
+    expect(response.status).toBe(403)
+    expect(response.body).toEqual({ error: 'medium_identity_not_verified' })
+    // The decision route ran and recorded its refusal; the request stays pending.
+    expect(eventResult).toBe('unverified_medium')
+    expect(await requestStatus(setup.approvalRequestId)).toBe('pending')
+  })
+
+  it('a Slack text decision in a direct message is accepted after the resolve route writes the conversation row', async () => {
+    const setup = await slackDecisionSetup()
+    const app = decisionRoutesApp(setup.cluster.gateway)
+    expect(await accountRowRefs(setup.userId, setup.s.channelId)).toEqual([])
+
+    const resolved = await resolveSender(app, setup.s, { ref: setup.s.ref, channelType: 'im' })
+    expect(resolved.status).toBe(200)
+    expect(resolved.body).toEqual({ userId: setup.userId })
+
+    const { response, eventResult } = await postDecision(
+      app,
+      setup.s,
+      setup.approvalRequestId,
+      receivingTarget(setup.s.ref)
+    )
+    expect(response.status).toBe(200)
+    expect(response.body).toMatchObject({ success: true, duplicate: false })
+    expect(eventResult).toBe('decided')
+    expect(await requestStatus(setup.approvalRequestId)).toBe('approved')
+    expect(await accountRowRefs(setup.userId, setup.s.channelId)).toEqual([setup.s.ref])
+  })
+
+  it('a Slack text decision mentioning one of two bots in a shared conversation is accepted after the resolve route adds that bot row', async () => {
+    const setup = await slackDecisionSetup()
+    const [otherNamespace, otherName] = setup.s.otherRef.split('/')
+    setup.cluster.addChannel(
+      otherName,
+      {
+        ...slackSpec({ flag: true, secret: `secret-${suffix()}` }),
+        access: { users: [setup.userId] },
+      },
+      otherNamespace
+    )
+    const app = decisionRoutesApp(setup.cluster.gateway)
+
+    // The approver first wrote to the other bot in this conversation.
+    const first = await resolveSender(app, setup.s, {
+      ref: setup.s.otherRef,
+      channelType: 'channel',
+    })
+    expect(first.status).toBe(200)
+    expect(await accountRowRefs(setup.userId, setup.s.channelId)).toEqual([setup.s.otherRef])
+
+    // The command mentioning the request's bot resolves through that bot.
+    const mentioned = await resolveSender(app, setup.s, {
+      ref: setup.s.ref,
+      channelType: 'channel',
+    })
+    expect(mentioned.status).toBe(200)
+    expect(mentioned.body).toEqual({ userId: setup.userId })
+
+    const { response, eventResult } = await postDecision(
+      app,
+      setup.s,
+      setup.approvalRequestId,
+      receivingTarget(setup.s.ref)
+    )
+    expect(response.status).toBe(200)
+    expect(response.body).toMatchObject({ success: true, duplicate: false })
+    expect(eventResult).toBe('decided')
+    expect(await requestStatus(setup.approvalRequestId)).toBe('approved')
+    expect(await accountRowRefs(setup.userId, setup.s.channelId)).toEqual(
+      [setup.s.ref, setup.s.otherRef].sort()
+    )
+  })
+
+  it('a Slack button approvable before the identity is disabled is refused at the decision route', async () => {
+    const setup = await slackDecisionSetup()
+    const app = decisionRoutesApp(setup.cluster.gateway)
+    const alias = aliasFor(setup.s.ref)
+
+    const check = await canApprove(app, setup.s, setup.approvalRequestId, alias)
+    expect(check.status).toBe(200)
+    expect(check.body).toEqual({ canApprove: true })
+
+    await pool.query(
+      `UPDATE external_channel_identities SET disabled_at = now(), disabled_reason = 'user_unlink' WHERE id = $1`,
+      [setup.identityId]
+    )
+    const { response, eventResult } = await postDecision(app, setup.s, setup.approvalRequestId, {
+      communicationChannelAlias: alias,
+    })
+    expect(response.status).toBe(403)
+    expect(response.body).toEqual({ error: 'medium_identity_not_verified' })
+    expect(eventResult).toBe('unverified_medium')
+    expect(await requestStatus(setup.approvalRequestId)).toBe('pending')
   })
 
   async function providerEventRows(providerEventId: string): Promise<number> {
