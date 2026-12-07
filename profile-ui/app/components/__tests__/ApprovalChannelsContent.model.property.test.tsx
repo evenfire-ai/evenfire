@@ -595,12 +595,15 @@ function checkAtRest(w: World) {
   // N6: one preferences request in flight at most.
   expect(m.maxInFlight).toBeLessThanOrEqual(1)
 
-  // N7: what every body carries.
+  // S3: the keys every body carries.
   for (const { kind, body, heldAtSend } of m.putBodies) {
     if (kind === 'toggle') {
-      expect('preferredAccountId' in body).toBe(false)
-      expect(body.preferredMedium).toBe(heldAtSend.preferredMedium)
-      expect('channelFallbackOptIn' in body).toBe(body.channelFallbackEnabled === true)
+      // The toggle names only the fallback, plus the marker when it turns it on.
+      expect(Object.keys(body).sort()).toStrictEqual(
+        body.channelFallbackEnabled === true
+          ? ['channelFallbackEnabled', 'channelFallbackOptIn']
+          : ['channelFallbackEnabled']
+      )
       if (body.channelFallbackEnabled === true) expect(body.channelFallbackOptIn).toBe(true)
     } else {
       expect(body.channelFallbackEnabled).toBe(heldAtSend.channelFallbackEnabled)

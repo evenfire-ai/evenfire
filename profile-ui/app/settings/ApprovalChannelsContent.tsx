@@ -128,13 +128,14 @@ export function ApprovalChannelsContent() {
     setBusy(true)
     setFallbackError('')
     try {
-      // No preferredAccountId key: the server keeps the stored account. The
-      // opt-in marker is sent only when this click turns the fallback on.
-      const next = await updateNotificationPreferences({
-        preferredMedium: preferences.preferredMedium,
-        channelFallbackEnabled: nextEnabled,
-        ...(nextEnabled ? { channelFallbackOptIn: true } : {}),
-      })
+      // Only the fallback is named, so the server keeps the stored medium and
+      // account even when another device changed them after this page loaded.
+      // The opt-in marker is sent only when this click turns the fallback on.
+      const next = await updateNotificationPreferences(
+        nextEnabled
+          ? { channelFallbackEnabled: true, channelFallbackOptIn: true }
+          : { channelFallbackEnabled: false }
+      )
       setPreferences(next)
       showToast(
         nextEnabled
