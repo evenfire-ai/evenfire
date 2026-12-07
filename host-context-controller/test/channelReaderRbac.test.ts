@@ -782,6 +782,68 @@ describe('CommunicationChannel SecretResolved condition', () => {
     }
   })
 
+  it('a newer CC spec wins', async () => {
+    // Moved to another Host after the snapshot and before the status read.
+    const moved = createWorld()
+    moved.addChannel('c1', 'cred-a')
+    moved.secrets.set('cred-a', { token: 'fixture-secret-data' })
+    const realGet = moved.customApi.getNamespacedCustomObjectStatus.getMockImplementation()!
+    moved.customApi.getNamespacedCustomObjectStatus.mockImplementationOnce(async (req: Obj) => {
+      moved.channels.get('c1')!.spec.hostRef = 'other-host'
+      return realGet(req)
+    })
+    await moved.reconciler.reconcile(moved.host)
+    expect(moved.calls).toContain('get status CommunicationChannel/c1')
+    expect(moved.calls).not.toContain('patch status CommunicationChannel/c1')
+    expect(moved.condition('c1')).toBeUndefined()
+
+    // Secret renamed between the status read and the patch: the patch answers 422
+    // and the next read sees the newer spec, so no verdict of the old spec lands.
+    const renamed = createWorld()
+    renamed.addChannel('c1', 'cred-a')
+    renamed.secrets.set('cred-a', { token: 'fixture-secret-data' })
+    renamed.secrets.set('cred-b', { token: 'fixture-secret-data' })
+    const realPatch = renamed.customApi.patchNamespacedCustomObjectStatus.getMockImplementation()!
+    renamed.customApi.patchNamespacedCustomObjectStatus.mockImplementationOnce(async (req: Obj) => {
+      const live = renamed.channels.get('c1')!
+      live.spec.credentialsSecretRef = { name: 'cred-b' }
+      live.metadata.resourceVersion = `${live.metadata.resourceVersion}-renamed`
+      return realPatch(req)
+    })
+    await renamed.reconciler.reconcile(renamed.host)
+    expect(
+      renamed.calls.filter(c => c === 'get status CommunicationChannel/c1').length
+    ).toBeGreaterThanOrEqual(2)
+    expect(renamed.calls.filter(c => c === 'patch status CommunicationChannel/c1')).toHaveLength(1)
+    expect(renamed.condition('c1')).toBeUndefined()
+
+    // The rename's own turn stores the verdict of the newer spec.
+    await renamed.reconciler.reconcile(renamed.host)
+    expect(renamed.condition('c1')).toMatchObject({ status: 'True', reason: 'SecretFound' })
+    expect(renamed.condition('c1')?.message).toContain('cred-b')
+  })
+
+  it('Host removal clears the gauge', async () => {
+    const w = createWorld()
+    w.addChannel('c1', 'cred-missing')
+    await w.reconciler.reconcile(w.host)
+    expect(await gauge()).toBe(1)
+    const deleteBundle = vi.spyOn(w.reconciler as any, 'deleteHostRuntimeResources')
+    w.reconciler.setResolveCurrentHost(() => undefined)
+    w.calls.length = 0
+
+    await w.reconciler.reconcileDelete(H, 'mcp-host')
+
+    expect(deleteBundle.mock.calls[0]?.slice(0, 2)).toEqual([H, 'mcp-host'])
+    expect(await gauge()).toBeUndefined()
+    expect(w.calls.filter(c => c.includes(' status '))).toEqual([])
+
+    // A later revision patch turn of a re-admitted Host sets the series again.
+    w.reconciler.setResolveCurrentHost(() => w.host)
+    await w.reconciler.patchChannelReaderRevisionAnnotation(H)
+    expect(await gauge()).toBe(1)
+  })
+
   it('no verdict when a Secret read fails', async () => {
     const w = createWorld()
     w.addChannel('c1', 'cred-a')

@@ -10931,6 +10931,43 @@ describe('McpServerWatcher.startCommunicationChannelWatch', () => {
       expect(p2).not.toHaveBeenCalled()
     })
 
+    it('a MODIFIED event for a CC the cache does not hold runs a turn', async () => {
+      const { cache, p1, p2, info, callback } = ccWatcher()
+      cache.delete('cc-1')
+
+      await callback('MODIFIED', {
+        metadata: { name: 'cc-1', namespace: 'channels' },
+        spec: { hostRef: 'h1', credentialsSecretRef: { name: 'cred-a' } },
+      })
+
+      expect(cache.has('cc-1')).toBe(true)
+      expect(p1).toHaveBeenCalledOnce()
+      expect(p2).toHaveBeenCalledWith('h1')
+      expect(info.mock.calls.filter(([message]) => message === skipLine)).toEqual([])
+    })
+
+    it('a skipped re-save leaves an earlier fleet retry request in place', async () => {
+      const { p1, p2, fleetRetry, info, callback } = ccWatcher()
+      p1.mockRejectedValueOnce(new Error('fixture reconcile failure'))
+
+      await callback('MODIFIED', {
+        metadata: { name: 'cc-1', namespace: 'channels' },
+        spec: { hostRef: 'h1', credentialsSecretRef: { name: 'cred-b' } },
+      })
+      expect(p1).toHaveBeenCalledOnce()
+      expect(fleetRetry).toHaveBeenCalledOnce()
+
+      await callback('MODIFIED', {
+        metadata: { name: 'cc-1', namespace: 'channels' },
+        spec: { hostRef: 'h1', credentialsSecretRef: { name: 'cred-b' }, userIds: ['u-2'] },
+      })
+
+      expect(info.mock.calls.filter(([message]) => message === skipLine)).toHaveLength(1)
+      expect(p1).toHaveBeenCalledOnce()
+      expect(p2).toHaveBeenCalledOnce()
+      expect(fleetRetry).toHaveBeenCalledOnce()
+    })
+
     it.each([
       [
         'MODIFIED with a new credentials Secret name',
