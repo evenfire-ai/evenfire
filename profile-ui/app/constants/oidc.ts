@@ -38,7 +38,7 @@ export const OIDC_INVITATION_TOKEN_RE = /^[\x21-\x7e]{1,2048}$/
 export const OIDC_GENERIC_RESULT_MESSAGE = "Sign-in couldn't be completed. Start again."
 
 export const OIDC_REFUSAL_MESSAGES: Readonly<Record<OidcRefusalReason, string>> = {
-  account_disabled: 'Your account has been disabled. Contact your administrator.',
+  account_disabled: 'Your Evenfire account was removed. Ask your administrator to restore it.',
   identity_conflict:
     'This Evenfire account is linked to another sign-in identity. Contact your administrator.',
   account_needs_attention: 'Your account needs attention. Contact your administrator.',
@@ -46,7 +46,8 @@ export const OIDC_REFUSAL_MESSAGES: Readonly<Record<OidcRefusalReason, string>> 
   email_unverified:
     "Your sign-in provider hasn't verified your email address. Verify it there, then sign in again.",
   not_eligible: "Your account isn't allowed to sign in to Evenfire. Contact your administrator.",
-  no_account: "There's no Evenfire account for this sign-in. Ask your administrator to add you.",
+  no_account:
+    "There's no Evenfire account for this sign-in. If you were invited, open the invitation link in your email. Otherwise ask your administrator to add you.",
   provider_configuration: "Sign-in isn't configured correctly. Contact your administrator.",
   invitation_email_mismatch: 'This invitation was sent to another address.',
 }

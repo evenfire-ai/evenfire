@@ -545,7 +545,7 @@ const OUTCOME_ROWS: readonly OutcomeRow[] = [
   {
     name: 'refused(account_disabled)',
     end: endWith({ outcome: 'refused', reason: 'account_disabled' }),
-    message: 'Your account has been disabled. Contact your administrator.',
+    message: 'Your Evenfire account was removed. Ask your administrator to restore it.',
     tone: 'error',
   },
   {
