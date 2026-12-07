@@ -312,7 +312,8 @@ let streamControllers: ReadableStreamDefaultController<Uint8Array>[]
  * with HTTP 200 and the handler's result as JSON (mcp-host/src/server/routes.ts:919-920);
  * an Error stands for a fetch that throws.
  */
-let approveRouteAnswers: Array<ApprovalDecisionResult | Error>
+type ApproveRouteBody = { success: boolean; error?: string; code?: string }
+let approveRouteAnswers: Array<ApproveRouteBody | Error>
 
 const APPROVE_ROUTE_URL = 'http://mcp-host.test/v1/runtime/approvals/approve'
 
@@ -389,8 +390,8 @@ function rpcClient(): NonNullable<ChannelReaderOptions['rpcClient']> {
         },
       } as MessageResponse
     }),
-    sendApproval: vi.fn(async () => ({ success: true })),
-    sendDenial: vi.fn(async () => ({ success: true })),
+    sendApproval: vi.fn(async (): Promise<ApprovalDecisionResult> => ({ success: true })),
+    sendDenial: vi.fn(async (): Promise<ApprovalDecisionResult> => ({ success: true })),
     sendWorkflowApprovalDecision: vi.fn(async () => ({ success: true })),
     resolveWorkflowApproval: vi.fn(async () => ({
       approvalRequestId: '0b9d2f1e-4c3a-4b8e-9f00-5a1c2d3e4f50',
@@ -964,6 +965,7 @@ describe('S33: one chat message through bots A and B, one task id', () => {
       success: false,
       error: 'No pending approval for request approval-shared',
       code: 'approval_not_pending',
+      outcomeUnknown: false,
     })
     const pressB = await telegramPress(h, BOT_B, chatMessage, approveButton(promptB))
     expect(decisions(h)).toEqual([
@@ -1087,6 +1089,7 @@ describe('S16: a decision refused as not pending removes its stale entry', () =>
       success: false,
       error: 'No pending approval for request approval-2',
       code: 'approval_not_pending',
+      outcomeUnknown: false,
     })
     approveRouteAnswers.push({ success: true })
 
@@ -1185,6 +1188,7 @@ describe('S16: a decision refused as not pending removes its stale entry', () =>
       success: false,
       error: 'No pending approval for request approval-1',
       code: 'approval_not_pending',
+      outcomeUnknown: false,
     })
     await press2
     expect(h.replies.slice(repliesBefore).map(reply => reply.content)).toEqual([
@@ -1227,7 +1231,7 @@ describe('S13: a decision RPC in flight while the same task asks again', () => {
     const trigger = update(PRIVATE_CHAT, 'run the tool')
     const prompt1 = await triggerTelegramThroughStream(h, BOT_A, trigger, 'task-1')
 
-    let resolveFirstDecision: (result: { success: boolean }) => void = () => undefined
+    let resolveFirstDecision: (result: ApprovalDecisionResult) => void = () => undefined
     vi.mocked(h.rpc.sendApproval).mockImplementationOnce(
       () =>
         new Promise(resolve => {
