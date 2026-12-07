@@ -2,10 +2,11 @@
  * Resolves per-CC bot credentials from K8s Secrets in the `channels` namespace.
  *
  * Each CommunicationChannel may declare `spec.credentialsSecretRef.name`
- * pointing at an Opaque Secret. This module reads it once at adapter init
- * time and decodes the well-known keys by channel type. HCC owns the
- * "react to Secret content change" path via Deployment annotation rolls;
- * channel-reader itself only needs `secrets: get` RBAC.
+ * pointing at an Opaque Secret. The reader resolves it in every start and
+ * restart pass, before any adapter is swapped, and decodes the well-known
+ * keys by channel type. HCC owns the "react to Secret content change" path
+ * via Deployment annotation rolls; channel-reader itself only needs
+ * `secrets: get` on the Secrets its Host's CommunicationChannels name.
  */
 import type { CoreV1Api, V1Secret } from '@kubernetes/client-node'
 import type { CommunicationChannelCRD } from './types'
