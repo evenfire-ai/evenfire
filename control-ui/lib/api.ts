@@ -1395,6 +1395,22 @@ export type AdminUser = {
   /** Optional for older payloads; a removed member is 'retired'. */
   lifecycleState?: 'active' | 'retired'
 }
+/**
+ * One removed member from `GET /admin/users/removed`. Mirrors `RemovedMember`
+ * in control-api/src/services/directory/userRestoration.ts. `previousTeams`
+ * leaves out teams deleted since the removal.
+ */
+export type RemovedUser = {
+  id: string
+  email: string
+  name: string | null
+  displayName: string | null
+  removedAt: string
+  removedByType: 'control_admin' | 'platform_user'
+  /** The version the restore must name; a later removal or restore changes it. */
+  lifecycleVersion: number
+  previousTeams: Array<{ teamId: string; teamName: string; role: TeamRole }>
+}
 // `keys` are the Secret's data-key NAMES only (never values); the detail bundle
 // populates them via listHostSecrets. Optional for compat with older payloads.
 export type HostSecretResource = { name: string; keys?: string[] }
@@ -1440,6 +1456,11 @@ export type AdminUserContext = {
 
 export async function getAdminUsers(q = '') {
   return apiGet('/api/v1/admin/users', { q }) as Promise<{ items?: AdminUser[] }>
+}
+
+/** Removed members, newest removal first, at most 100. Only the Users page filter reads this. */
+export async function listRemovedUsers(q = '') {
+  return apiGet('/api/v1/admin/users/removed', { q }) as Promise<{ items: RemovedUser[] }>
 }
 
 export async function getHostDetailBundle(name: string) {
@@ -3073,14 +3094,22 @@ export async function renameAdminTeam(teamId: string, name: string) {
   return apiSend('PUT', `/api/v1/admin/teams/${encodeURIComponent(teamId)}/name`, { name })
 }
 
+export type AdminInvitationPayload = {
+  name: string
+  email: string
+  role: InviteRole
+  teams?: Array<{ teamId: string; role: InviteRole }>
+  /**
+   * Confirms that the address belongs to a removed member and that accepting
+   * the invitation restores their account. Sent only after the route answered
+   * 409 `member_email_retired` to the same request.
+   */
+  restoreRemovedMember?: { reason: string }
+}
+
 export async function inviteAdminTeamMember(
   teamId: string | null | undefined,
-  payload: {
-    name: string
-    email: string
-    role: InviteRole
-    teams?: Array<{ teamId: string; role: InviteRole }>
-  }
+  payload: AdminInvitationPayload
 ) {
   if (!teamId) {
     return apiSend('POST', '/api/v1/admin/invitations', payload) as Promise<{
@@ -3215,6 +3244,54 @@ export async function deleteAdminUser(userId: string, request: DeleteAdminUserRe
     deleted: boolean
     id: string
   }>
+}
+
+export type RestoreRemovedUserRequest = {
+  /** Reuse this on a retry of the same restore; the Control API replays the first result. */
+  idempotencyKey: string
+  /** Connects the browser request to the Control API restore record. */
+  correlationId?: string
+}
+
+export type RestoreRemovedUserBody = {
+  reason: string
+  /** The removed member's `lifecycleVersion` from the list the dialog opened with. */
+  lifecycleVersion: number
+  teams: Array<{ teamId: string; role: TeamRole }>
+}
+
+/** Creates one stable request identity for all retries of one Restore dialog. */
+export function createRestoreRemovedUserRequest(): Required<RestoreRemovedUserRequest> {
+  return {
+    idempotencyKey: generateRetirementRequestId(),
+    correlationId: generateRetirementRequestId(),
+  }
+}
+
+/**
+ * Restores a removed member onto the same account with only `teams`. The
+ * Control API refuses a stale `lifecycleVersion` with 409 `restore_conflict`.
+ */
+export async function restoreRemovedUser(
+  userId: string,
+  body: RestoreRemovedUserBody,
+  request: RestoreRemovedUserRequest = createRestoreRemovedUserRequest()
+) {
+  const idempotencyKey = request.idempotencyKey.trim() || generateRetirementRequestId()
+  const providedCorrelationId = request.correlationId?.trim() || ''
+  const correlationId = UUID_ANY_RE.test(providedCorrelationId)
+    ? providedCorrelationId.toLowerCase()
+    : generateRetirementRequestId()
+  return apiSend(
+    'POST',
+    `/api/v1/admin/users/${encodeURIComponent(userId)}/restore`,
+    body,
+    {},
+    {
+      'Idempotency-Key': idempotencyKey,
+      'x-correlation-id': correlationId,
+    }
+  ) as Promise<{ restored: true; id: string; lifecycleVersion: number }>
 }
 
 // ── WorkflowRecipe types ─────────────────────────────────────────────────────

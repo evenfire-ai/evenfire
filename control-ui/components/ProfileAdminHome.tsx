@@ -14,6 +14,7 @@ import {
   AdminPendingInvitationListItem,
   AdminUser,
   DeleteAdminUserRequest,
+  RemovedUser,
   TeamListItem,
   createDeleteAdminUserRequest,
   deleteAdminTeam,
@@ -21,10 +22,13 @@ import {
   getAdminTeams,
   getAdminUserTeams,
   getProfileAdminOverview,
+  isSilentApiError,
+  listRemovedUsers,
   resendAdminTeamInvitation,
   resendAdminUserPasswordSetupInvitation,
   revokeAdminTeamInvitation,
 } from '../lib/api'
+import { formatRemovedDate } from '../lib/memberRestore'
 import type { DeleteCandidateTeam } from '../lib/profileAdminDelete'
 import {
   describeDeleteTeamError,
@@ -33,7 +37,9 @@ import {
 } from '../lib/profileAdminDelete'
 import { formatTeamRole } from '../lib/teamRoles'
 import { ControlAdminsPanel } from './ControlAdminsPanel'
+import { FilterSelect } from './FilterSelect'
 import type { ProfileAdminHomeProps, ProfileAdminTab } from './ProfileAdminHome.types'
+import { RestoreMemberDialog } from './RestoreMemberDialog'
 import { RowActionsMenu } from './RowActionsMenu'
 import { SectionSearchInput } from './SectionSearchInput'
 import { IconShield, IconUsers } from './Sidebar/icons'
@@ -47,6 +53,15 @@ import { CheckboxField } from './ui'
 
 type TeamSortKey = 'name' | 'members' | 'agents' | 'contexts'
 type MemberSortKey = 'name' | 'email' | 'teams'
+type RemovedMemberSortKey = 'name' | 'email' | 'removed'
+type MemberFilter = 'active' | 'removed'
+
+const MEMBER_FILTER_OPTIONS: Array<{ value: MemberFilter; label: string }> = [
+  { value: 'active', label: 'Active' },
+  { value: 'removed', label: 'Removed' },
+]
+// The removed list is searched on the server (it returns at most 100 rows).
+const REMOVED_SEARCH_DEBOUNCE_MS = 250
 
 export function ProfileAdminHome({ activeTab, highlightedAdminId = '' }: ProfileAdminHomeProps) {
   const router = useRouter()
@@ -82,11 +97,20 @@ export function ProfileAdminHome({ activeTab, highlightedAdminId = '' }: Profile
     null
   )
   const [revokingInvitationId, setRevokingInvitationId] = useState<string | null>(null)
+  const [memberFilter, setMemberFilter] = useState<MemberFilter>('active')
+  const [removedQuery, setRemovedQuery] = useState('')
+  const [removedUsers, setRemovedUsers] = useState<RemovedUser[]>([])
+  const [removedLoading, setRemovedLoading] = useState(false)
+  const [removedLoaded, setRemovedLoaded] = useState(false)
+  const [removedError, setRemovedError] = useState('')
+  const [memberToRestore, setMemberToRestore] = useState<RemovedUser | null>(null)
   const { showToast } = useToast()
   const isInitialLoad = busy && !loaded
   const isListRefreshing = busy && loaded
   const deleteUserTeamCheckIdRef = useRef(0)
   const deleteUserRequestRef = useRef<DeleteAdminUserRequest | null>(null)
+  const removedLoadGenerationRef = useRef(0)
+  const showRemovedMembers = activeTab === 'users' && memberFilter === 'removed'
 
   function openUserTeams(user: AdminUser) {
     router.push(CONTROL_ROUTES.usersAndTeams.userTab(user.id, 'teams'))
@@ -147,6 +171,51 @@ export function ProfileAdminHome({ activeTab, highlightedAdminId = '' }: Profile
   useEffect(() => {
     void loadData()
   }, [])
+
+  /** Only the newest request may fill the list, so a slow older search never wins. */
+  async function loadRemovedUsers(q: string) {
+    const generation = ++removedLoadGenerationRef.current
+    setRemovedLoading(true)
+    setRemovedError('')
+    try {
+      const response = await listRemovedUsers(q)
+      if (generation !== removedLoadGenerationRef.current) return
+      setRemovedUsers(Array.isArray(response.items) ? response.items : [])
+    } catch (e) {
+      // A 401 already went through the session-expiry handler.
+      if (generation !== removedLoadGenerationRef.current || isSilentApiError(e)) return
+      setRemovedError(e instanceof Error ? e.message : 'Failed to load removed members')
+    } finally {
+      if (generation === removedLoadGenerationRef.current) {
+        setRemovedLoading(false)
+        setRemovedLoaded(true)
+      }
+    }
+  }
+
+  useEffect(() => {
+    const handle = globalThis.setTimeout(
+      () => setRemovedQuery(searchInput.trim()),
+      REMOVED_SEARCH_DEBOUNCE_MS
+    )
+    return () => globalThis.clearTimeout(handle)
+  }, [searchInput])
+
+  useEffect(() => {
+    if (showRemovedMembers) void loadRemovedUsers(removedQuery)
+  }, [showRemovedMembers, removedQuery])
+
+  function reloadUsersAndTeams() {
+    void loadData()
+    if (showRemovedMembers) void loadRemovedUsers(removedQuery)
+  }
+
+  function handleMemberRestored() {
+    setMemberToRestore(null)
+    showToast('Member restored.', { tone: 'success' })
+    void loadData()
+    void loadRemovedUsers(removedQuery)
+  }
 
   // Filter teams locally as user types
   useEffect(() => {
@@ -215,6 +284,17 @@ export function ProfileAdminHome({ activeTab, highlightedAdminId = '' }: Profile
       teams: user => user.activeTeamCount || 0,
     },
   })
+  const removedSort = useTableSort<RemovedUser, RemovedMemberSortKey>({
+    rows: removedUsers,
+    defaultKey: 'removed',
+    defaultDirections: { removed: 'desc' },
+    identity: user => user.id,
+    accessors: {
+      name: user => user.displayName || user.name || user.email,
+      email: user => user.email,
+      removed: user => user.removedAt,
+    },
+  })
 
   const membersTabLabel =
     activeTab === 'users'
@@ -256,6 +336,24 @@ export function ProfileAdminHome({ activeTab, highlightedAdminId = '' }: Profile
           onSort: () => memberSort.sortBy(column.key as MemberSortKey),
         }
   )
+  const removedColumns: TableHeaderColumn[] = (
+    [
+      { key: 'name', label: 'Name' },
+      { key: 'email', label: 'Email' },
+      { key: 'removed', label: 'Status', width: '12rem' },
+      { key: 'actions', width: '4.5rem', align: 'right', ariaLabel: 'Actions' },
+    ] satisfies TableHeaderColumn[]
+  ).map(column =>
+    column.key === 'actions'
+      ? column
+      : {
+          ...column,
+          activeDirection: removedSort.key === column.key ? removedSort.direction : null,
+          defaultDirection: column.key === 'removed' ? 'desc' : 'asc',
+          onSort: () => removedSort.sortBy(column.key as RemovedMemberSortKey),
+        }
+  )
+  const removedListLoading = !removedLoaded || (removedLoading && removedUsers.length === 0)
   const adminsTabLabel =
     activeTab === 'admins'
       ? `Admins (${adminCounts.admins}${
@@ -381,7 +479,7 @@ export function ProfileAdminHome({ activeTab, highlightedAdminId = '' }: Profile
     } catch (e) {
       if (deleteUserTeamCheckIdRef.current === checkId) {
         setDeleteUserTeamCheckError(
-          e instanceof Error ? e.message : 'Failed to check teams before deleting member'
+          e instanceof Error ? e.message : 'Failed to check teams before removing member'
         )
       }
     } finally {
@@ -416,19 +514,19 @@ export function ProfileAdminHome({ activeTab, highlightedAdminId = '' }: Profile
       setDeleteEmptyTeamsWithUser(false)
       await loadData()
       if (failedTeams.length > 0) {
-        const message = `Member deleted, but ${failedTeams.length === 1 ? 'team' : 'teams'} could not be deleted: ${formatTeamNames(failedTeams)}.`
+        const message = `Member removed, but ${failedTeams.length === 1 ? 'team' : 'teams'} could not be deleted: ${formatTeamNames(failedTeams)}.`
         setError(message)
         showToast(message, { tone: 'error' })
         return
       }
       showToast(
         teamsToDelete.length > 0
-          ? `Member and ${teamsToDelete.length === 1 ? 'empty team' : 'empty teams'} deleted.`
-          : 'Member deleted.',
+          ? `Member removed and ${teamsToDelete.length === 1 ? 'empty team' : 'empty teams'} deleted.`
+          : 'Member removed.',
         { tone: 'success' }
       )
     } catch (e) {
-      setDeleteDialogError(e instanceof Error ? e.message : 'Failed to delete member')
+      setDeleteDialogError(e instanceof Error ? e.message : 'Failed to remove member')
     } finally {
       setDeleteSubmitting(false)
     }
@@ -494,19 +592,36 @@ export function ProfileAdminHome({ activeTab, highlightedAdminId = '' }: Profile
               <button
                 type="button"
                 className="cu-btn cu-btn--icon cu-btn--toolbar"
-                onClick={() => void loadData()}
-                disabled={busy}
+                onClick={reloadUsersAndTeams}
+                disabled={busy || (showRemovedMembers && removedLoading)}
                 aria-label={
-                  isListRefreshing ? 'Refreshing users and teams...' : 'Reload users and teams'
+                  isListRefreshing || (showRemovedMembers && removedLoading)
+                    ? 'Refreshing users and teams...'
+                    : 'Reload users and teams'
                 }
               >
                 <IconRefresh
-                  className={isListRefreshing ? 'cu-spin' : undefined}
+                  className={
+                    isListRefreshing || (showRemovedMembers && removedLoading)
+                      ? 'cu-spin'
+                      : undefined
+                  }
                   width={18}
                   height={18}
                 />
               </button>
             )
+          }
+          secondaryActions={
+            activeTab === 'users' ? (
+              <FilterSelect
+                ariaLabel="Member status"
+                disabled={isInitialLoad}
+                onChange={value => setMemberFilter(value === 'removed' ? 'removed' : 'active')}
+                options={MEMBER_FILTER_OPTIONS}
+                value={memberFilter}
+              />
+            ) : undefined
           }
           search={
             <SectionSearchInput
@@ -679,6 +794,64 @@ export function ProfileAdminHome({ activeTab, highlightedAdminId = '' }: Profile
                         </td>
                       </TableRow>
                     ))
+                  )}
+                </tbody>
+              </DataTable>
+            </TableViewport>
+          ) : showRemovedMembers ? (
+            <TableViewport className="cu-table-wrap">
+              <DataTable className="eft-table cu-table cu-table--profile cu-table--header-band">
+                <thead>
+                  <TableHeaderRow columns={removedColumns} />
+                </thead>
+                <tbody>
+                  {removedListLoading ? (
+                    <TableStateRow
+                      colSpan={removedColumns.length}
+                      kind="loading"
+                      message="Loading removed members…"
+                    />
+                  ) : removedError && removedUsers.length === 0 ? (
+                    <TableStateRow
+                      colSpan={removedColumns.length}
+                      kind="error"
+                      message={removedError}
+                    />
+                  ) : removedUsers.length === 0 ? (
+                    <TableStateRow
+                      colSpan={removedColumns.length}
+                      message={
+                        removedQuery
+                          ? 'No removed members match this search.'
+                          : 'No removed members.'
+                      }
+                    />
+                  ) : (
+                    removedSort.sortedRows.map(user => {
+                      const label = user.name || user.displayName || user.email
+                      return (
+                        <tr key={user.id}>
+                          <td>{user.name || user.displayName || '—'}</td>
+                          <td className="cu-table__cell-soft">{user.email}</td>
+                          <td className="cu-table__cell-muted">
+                            {`Removed on ${formatRemovedDate(user.removedAt)}`}
+                          </td>
+                          <td className="cu-table__cell-actions">
+                            <RowActionsMenu
+                              ariaLabel={`Actions for removed member ${label}`}
+                              horizontalTrigger
+                              actions={[
+                                {
+                                  key: 'restore',
+                                  label: 'Restore',
+                                  onClick: () => setMemberToRestore(user),
+                                },
+                              ]}
+                            />
+                          </td>
+                        </tr>
+                      )
+                    })
                   )}
                 </tbody>
               </DataTable>
@@ -887,7 +1060,7 @@ export function ProfileAdminHome({ activeTab, highlightedAdminId = '' }: Profile
                                 },
                                 {
                                   key: 'delete',
-                                  label: 'Delete member',
+                                  label: 'Remove member',
                                   danger: true,
                                   disabled: busy && !loaded,
                                   onClick: () => void openDeleteUserDialog(user),
@@ -906,6 +1079,11 @@ export function ProfileAdminHome({ activeTab, highlightedAdminId = '' }: Profile
           {error ? (
             <div className="cu-banner cu-banner--error" style={{ marginTop: '1rem' }}>
               {error}
+            </div>
+          ) : null}
+          {showRemovedMembers && removedError && removedUsers.length > 0 ? (
+            <div className="cu-banner cu-banner--error" style={{ marginTop: '1rem' }}>
+              {removedError}
             </div>
           ) : null}
         </div>
@@ -1083,7 +1261,7 @@ export function ProfileAdminHome({ activeTab, highlightedAdminId = '' }: Profile
           >
             <div className="cu-modal-panel__head">
               <strong id="delete-user-title" style={{ fontSize: '1rem', lineHeight: 1.35 }}>
-                Delete member account?
+                Remove member?
               </strong>
               <button
                 type="button"
@@ -1096,10 +1274,11 @@ export function ProfileAdminHome({ activeTab, highlightedAdminId = '' }: Profile
               </button>
             </div>
             <p className="cu-muted" style={{ fontSize: '0.875rem', margin: '0 0 1rem' }}>
-              Permanently delete{' '}
+              Remove{' '}
               <strong>{userToDelete.displayName || userToDelete.name || userToDelete.email}</strong>{' '}
-              ({userToDelete.email}
-              ). Team memberships are removed before the account is deleted.
+              ({userToDelete.email})? They lose access at once: their teams, sessions, connectors
+              and Host access are removed. You can restore the account later from Removed members;
+              it comes back with only the access you choose.
             </p>
             {deleteUserTeamCheckLoading ? (
               <p className="cu-muted" style={{ fontSize: '0.875rem', margin: '0 0 1rem' }}>
@@ -1143,12 +1322,22 @@ export function ProfileAdminHome({ activeTab, highlightedAdminId = '' }: Profile
                 onClick={() => void runDeleteUser()}
                 disabled={deleteSubmitting || deleteUserTeamCheckLoading}
               >
-                {deleteSubmitting ? 'Deleting…' : 'Delete account'}
+                {deleteSubmitting ? 'Removing…' : 'Remove member'}
               </button>
             </div>
           </div>
         </div>
       )}
+
+      {memberToRestore ? (
+        <RestoreMemberDialog
+          key={memberToRestore.id}
+          member={memberToRestore}
+          teams={teams}
+          onDismiss={() => setMemberToRestore(null)}
+          onRestored={handleMemberRestored}
+        />
+      ) : null}
     </>
   )
 }

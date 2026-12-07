@@ -203,7 +203,7 @@ describe('profile-admin agent compatibility access', () => {
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
   })
 
-  it('shows the removed-member invite refusal without its status prefix in the team invite dialog', async () => {
+  it('confirms a re-invite of a removed member and resends with the reason', async () => {
     vi.mocked(api.getAdminTeamContexts).mockResolvedValue({ teamId: 'team-1', contextIds: [] })
     vi.mocked(api.getAdminTeamAgents).mockResolvedValue({
       teamId: 'team-1',
@@ -211,41 +211,88 @@ describe('profile-admin agent compatibility access', () => {
       deletedAgentNames: [],
       deletedHistoryLimit: 10,
     })
-    // The guard's real 409 body, run through the real formatApiError.
+    // The guard's real 409 body (control-api teamInvitations.ts sendExistingMemberConflict),
+    // run through the real formatApiError.
     const body = JSON.stringify({
       error: 'member_email_retired',
-      message: "This email belongs to a removed member and can't be invited again.",
+      message:
+        'This email belongs to a removed member. Confirm to invite them again; accepting the invitation restores their account.',
       email: 'removed@example.com',
+      removedAt: '2026-12-03T12:00:00.000Z',
+      userId: '11111111-1111-4111-8111-111111111111',
     })
-    vi.mocked(api.inviteAdminTeamMember).mockRejectedValueOnce(
-      api.formatApiError(new Response(body, { status: 409, statusText: 'Conflict' }), body)
-    )
+    vi.mocked(api.inviteAdminTeamMember)
+      .mockRejectedValueOnce(
+        api.formatApiError(new Response(body, { status: 409, statusText: 'Conflict' }), body)
+      )
+      .mockResolvedValueOnce({
+        id: 'invitation-1',
+        team_id: 'team-1',
+        invitee_name: 'Removed Member',
+        email: 'removed@example.com',
+        role: 'member',
+        token: 'invitation-token-fixture',
+        status: 'pending',
+        created_at: '2026-12-08T12:00:00.000Z',
+      })
     navigationState.params = { teamId: 'team-1', tab: 'members' }
     render(<TeamDetailsPage />)
 
     await screen.findByRole('button', { name: 'Add member' })
     fireEvent.click(screen.getByRole('button', { name: 'Add member' }))
-    const dialog = screen.getByRole('dialog', { name: 'Add member' })
-    fireEvent.click(within(dialog).getByRole('tab', { name: 'Invite by email' }))
-    fireEvent.change(within(dialog).getByLabelText(/Name/), { target: { value: 'Removed Member' } })
-    fireEvent.change(within(dialog).getByLabelText(/Email/), {
+    const addDialog = screen.getByRole('dialog', { name: 'Add member' })
+    fireEvent.click(within(addDialog).getByRole('tab', { name: 'Invite by email' }))
+    fireEvent.change(within(addDialog).getByLabelText(/Name/), {
+      target: { value: 'Removed Member' },
+    })
+    fireEvent.change(within(addDialog).getByLabelText(/Email/), {
       target: { value: 'removed@example.com' },
     })
-    fireEvent.click(within(dialog).getByRole('button', { name: 'Send invite' }))
+    fireEvent.click(within(addDialog).getByRole('button', { name: 'Send invite' }))
 
-    // Positive: the invite submit path ran.
-    await waitFor(() =>
-      expect(api.inviteAdminTeamMember).toHaveBeenCalledWith('team-1', {
-        name: 'Removed Member',
-        email: 'removed@example.com',
-        role: 'member',
-      })
+    const confirmDialog = await screen.findByRole('dialog', { name: 'Restore a removed member?' })
+    expect(confirmDialog).toHaveTextContent(
+      'This person was removed on 3 Dec 2026. If they accept this invitation, their account is restored with only these teams: Platform (Participant).'
     )
-    const refusal = "This email belongs to a removed member and can't be invited again."
-    await waitFor(() => expect(within(dialog).getByText(refusal)).toBeInTheDocument())
-    // Dialog error and toast both show the unprefixed text.
-    expect(screen.getAllByText(refusal).length).toBeGreaterThanOrEqual(2)
     expect(screen.queryByText(/409 Conflict/)).not.toBeInTheDocument()
+    fireEvent.change(within(confirmDialog).getByLabelText('Reason (required)'), {
+      target: { value: 'Rehired' },
+    })
+    fireEvent.click(within(confirmDialog).getByRole('button', { name: 'Invite and restore' }))
+
+    await waitFor(() => expect(api.inviteAdminTeamMember).toHaveBeenCalledTimes(2))
+    const payload = { name: 'Removed Member', email: 'removed@example.com', role: 'member' }
+    expect(api.inviteAdminTeamMember).toHaveBeenNthCalledWith(1, 'team-1', payload)
+    expect(api.inviteAdminTeamMember).toHaveBeenNthCalledWith(2, 'team-1', {
+      ...payload,
+      restoreRemovedMember: { reason: 'Rehired' },
+    })
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+    expect(
+      screen.getByText('Invitation sent to removed@example.com as Participant.')
+    ).toBeInTheDocument()
+  })
+
+  it('shows the new remove copy on the member page', async () => {
+    navigationState.params = { userId: 'user-1', tab: 'contact' }
+    render(<UserDetailsPage />)
+
+    await screen.findByText('Danger zone')
+    expect(
+      screen.getByText(
+        'Removing this member ends their access at once: their teams, sessions, connectors and Host access are removed. You can restore the account later from Removed members; it comes back with only the access you choose.'
+      )
+    ).toBeInTheDocument()
+    expect(screen.queryByText(/Permanently delete/)).not.toBeInTheDocument()
+
+    fireEvent.click(screen.getByRole('button', { name: 'Remove member…' }))
+
+    const dialog = screen.getByRole('alertdialog', { name: 'Remove member?' })
+    expect(dialog).toHaveTextContent(
+      'Remove Member One (member@example.com)? They lose access at once: their teams, sessions, connectors and Host access are removed. You can restore the account later from Removed members; it comes back with only the access you choose.'
+    )
+    expect(dialog).not.toHaveTextContent(/cannot be undone/)
+    expect(within(dialog).getByRole('button', { name: 'Remove member' })).toBeInTheDocument()
   })
 
   it('adds members to teams through the shared searchable chip picker and dialog', async () => {
