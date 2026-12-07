@@ -10890,16 +10890,17 @@ describe('McpServerWatcher.startCommunicationChannelWatch', () => {
       return { cache, p1, p2, fleetRetry, info, callback, reconciler }
     }
 
-    it('a status-only event runs no turn', async () => {
+    it.each([
+      ['True', 'SecretFound'],
+      ['False', 'ReaderAccessNotGranted'],
+    ])('a status-only event (%s, %s) runs no turn', async (status, reason) => {
       const { cache, p1, p2, fleetRetry, info, callback } = ccWatcher()
       expect(cache.has('cc-1')).toBe(true)
 
       await callback('MODIFIED', {
         metadata: { name: 'cc-1', namespace: 'channels' },
         spec: { hostRef: 'h1', credentialsSecretRef: { name: 'cred-a' } },
-        status: {
-          conditions: [{ type: 'SecretResolved', status: 'True', reason: 'SecretFound' }],
-        },
+        status: { conditions: [{ type: 'SecretResolved', status, reason }] },
       })
 
       expect(info.mock.calls.filter(([message]) => message === skipLine)).toHaveLength(1)
