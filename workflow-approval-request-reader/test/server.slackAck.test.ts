@@ -93,6 +93,15 @@ const ENROLLMENT_ADAPTER_UNAVAILABLE = channelReaderAnswer(
     import.meta.url
   )
 )
+// A full conversation queue (R202). No fixture file carries it: the body is the one the
+// hand-off server writes for every refusal (`{ ok: false, error }` with the result's
+// status, channel-reader/src/handoffServer.ts:195-196) for the result
+// `{ ok: false, status: 429, error: 'conversation_queue_saturated' }`
+// (channel-reader/src/main.ts:1615, :1637).
+const QUEUE_SATURATED: FakeResponse = {
+  status: 429,
+  body: { ok: false, error: 'conversation_queue_saturated' },
+}
 const OK: FakeResponse = { status: 200, body: { ok: true } }
 const RETRY_ANSWER: WebhookAnswer = { status: 503, body: { error: 'channel_reader_retry' } }
 const ACCEPTED: WebhookAnswer = { status: 200, body: { ok: true } }
@@ -354,6 +363,27 @@ describe('Slack acknowledgement after the channel-reader handoff', () => {
       'channel_reader_handoff_not_configured',
       'invalid_channel_reader_host_ref',
     ])
+    expect(warnEntries('slack_handoff_transient')).toHaveLength(0)
+  })
+
+  // S203 reader half (R202). A refusal by a full conversation queue is not retryable at
+  // the reader: Slack gets 200 and the delivery keeps its entry, so a later delivery of
+  // the event without a retry header is ignored. (A delivery with `x-slack-retry-num`
+  // of the same envelope is forwarded whatever the first answer was, server.ts
+  // `decideSlackDelivery`; S1 pins that.)
+  it('a full conversation queue acknowledges 200 and keeps the entry', async () => {
+    channelReader.setResponder((_handoff, index) => (index === 0 ? QUEUE_SATURATED : OK))
+    const event = humanMessage()
+    expect(await deliver(TARGET_OPEN, event)).toEqual(ACCEPTED)
+    expect(await handoffCount(1)).toHaveLength(1)
+    expect(channelReader.endings[0]).toMatchObject({ index: 0, ending: 429 })
+    expect(warnEntries('slack message handoff failed')).toEqual([
+      expect.objectContaining({ status: 429, error: 'conversation_queue_saturated' }),
+    ])
+
+    // The kept entry: the re-delivery is answered 200 ignored, and not handed off.
+    expect(await deliver(TARGET_OPEN, event)).toEqual(IGNORED)
+    expect(channelReader.handoffs).toHaveLength(1)
     expect(warnEntries('slack_handoff_transient')).toHaveLength(0)
   })
 
