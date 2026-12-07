@@ -530,8 +530,14 @@ without action). The Host watch will populate the cache later; the periodic
 
 **MODIFIED with hostRef change:** the CC watch handler tracks the previous
 hostRef and reconciles BOTH the old and new Hosts on a `MODIFIED` event
-whose `spec.hostRef` differs from the cached value. The deduplication is via
-a `Set<string>` so an unchanged hostRef triggers exactly one reconcile.
+whose `spec.hostRef` differs from the cached value. A `MODIFIED` event that
+keeps both `spec.hostRef` and `spec.credentialsSecretRef.name` (both absent
+counts as unchanged) for a CC already in the cache triggers no Host reconcile
+and no revision patch once the Host inventory is authoritative: those
+two fields are all HCC caches for a CC, so status-only updates (including HCC's
+own `SecretResolved` patches) and spec edits HCC does not read cannot change
+its output. A failed earlier turn is retried by the fleet retry it requested
+and by the periodic `fullReconcile`, not by such an event.
 
 **RBAC:** HCC's `host-context-controller-channels-runtime` Role grants
 `get/list/watch` on `communicationchannels.clerum.io` and `get/patch` on
