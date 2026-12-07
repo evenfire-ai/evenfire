@@ -418,6 +418,33 @@ describe('channel-reader RBAC', () => {
     expect(w.secretRule()?.resourceNames).toEqual(['cred-a', 'cred-b'])
   })
 
+  it('a cache change during a pass waits for the next pass', async () => {
+    const w = createWorld()
+    w.secrets.set('cred-a', { token: 'fixture-secret-data' })
+    // The Host's first channel arrives while the pass is inside the RBAC step,
+    // after the snapshot was taken.
+    const storeRead = w.rbacApi.readNamespacedRole.getMockImplementation()!
+    let added = false
+    w.rbacApi.readNamespacedRole.mockImplementation(async (req: Obj) => {
+      if (req.name === READER && !added) {
+        added = true
+        w.addChannel('c1', 'cred-a')
+      }
+      return storeRead(req)
+    })
+
+    await w.reconciler.reconcile(w.host)
+
+    expect(added).toBe(true)
+    expect(w.objects.get(`Deployment/${READER}`)?.spec.replicas).toBe(0)
+    expect(w.secretRule()).toBeUndefined()
+
+    await w.reconciler.reconcile(w.host)
+
+    expect(w.objects.get(`Deployment/${READER}`)?.spec.replicas).toBe(1)
+    expect(w.secretRule()?.resourceNames).toEqual(['cred-a'])
+  })
+
   it('cache not authoritative', async () => {
     const w = createWorld()
     w.addChannel('c1', 'cred-a')
@@ -958,9 +985,12 @@ describe('CommunicationChannel SecretResolved condition', () => {
     const deleteBundle = vi.spyOn(w.reconciler as any, 'deleteHostRuntimeResources')
     w.reconciler.setResolveCurrentHost(() => undefined)
     w.calls.length = 0
+    // One reader delete fails; the series is still gone.
+    w.failNext(`delete Role/${READER}`, apiError(500))
 
-    await w.reconciler.reconcileDelete(H, 'mcp-host')
+    await expect(w.reconciler.reconcileDelete(H, 'mcp-host')).rejects.toThrow()
 
+    expect(w.calls).toContain(`delete Role/${READER}`)
     expect(deleteBundle.mock.calls[0]?.slice(0, 2)).toEqual([H, 'mcp-host'])
     expect(await gauge()).toBeUndefined()
     expect(w.calls.filter(c => c.includes(' status '))).toEqual([])
