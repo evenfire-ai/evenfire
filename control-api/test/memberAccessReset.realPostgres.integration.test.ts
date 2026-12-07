@@ -314,6 +314,27 @@ describeRealPostgres('revokeMemberAccessInTransaction on real PostgreSQL', () =>
 
   it('revokes every per-user access of the member and records each revocation', async () => {
     const member = await seedMember('reset')
+    // A second grantee of the same recipe: the workflow grant audit records the
+    // recipe's full grantee sets, as setWorkflowGrants does.
+    const coGranteeId = randomUUID()
+    await testPool.query(`INSERT INTO users (id, email, name) VALUES ($1, $2, 'co-grantee')`, [
+      coGranteeId,
+      `co-grantee-${coGranteeId}@fixture.test`,
+    ])
+    await testPool.query(
+      `INSERT INTO user_workflow_triggers (user_id, recipe_namespace, recipe_name)
+       VALUES ($1::uuid, $2, $3)`,
+      [coGranteeId, RECIPE_NS, RECIPE_NAME]
+    )
+    const granteesBefore = (
+      await testPool.query<{ user_id: string }>(
+        `SELECT user_id::text AS user_id FROM user_workflow_triggers
+          WHERE recipe_namespace = $1 AND recipe_name = $2
+          ORDER BY user_id ASC`,
+        [RECIPE_NS, RECIPE_NAME]
+      )
+    ).rows.map(row => row.user_id)
+    expect(granteesBefore).toEqual(expect.arrayContaining([member.userId, coGranteeId]))
 
     const result = await resetMember(member)
 
@@ -407,6 +428,8 @@ describeRealPostgres('revokeMemberAccessInTransaction on real PostgreSQL', () =>
 
     const triggerAudit = await testPool.query(
       `SELECT operator_user_id::text AS operator_user_id, action, recipe_namespace, recipe_name,
+              payload_json->'before' AS before,
+              payload_json->'after' AS after,
               payload_json->>'administrative_operation_id' AS operation_id
          FROM trigger_grants_audit
         WHERE target_user_id = $1::uuid`,
@@ -418,9 +441,12 @@ describeRealPostgres('revokeMemberAccessInTransaction on real PostgreSQL', () =>
         action: 'revoke',
         recipe_namespace: RECIPE_NS,
         recipe_name: RECIPE_NAME,
+        before: granteesBefore,
+        after: granteesBefore.filter(id => id !== member.userId),
         operation_id: operationId,
       },
     ])
+    expect(triggerAudit.rows[0].after).toContain(coGranteeId)
 
     const gfsAudit = await testPool.query<{ id: string; op: string }>(
       `SELECT sequence_no::text AS id, op, gfs_uri, outcome, request_id

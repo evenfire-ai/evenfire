@@ -84,6 +84,8 @@ function gfsAuditActor(actor: MemberAccessResetActor): GfsAuditActor {
  * Lock order after the users row: approval requests, then memberships, then
  * grant rows. Approval decisions, approval consumes and the workflow-recipes
  * recipe delete take approval rows before membership and grant rows too.
+ * Workflow grant rows are taken after their recipes' advisory locks, the order
+ * setWorkflowGrants uses.
  */
 export async function revokeMemberAccessInTransaction(
   db: DbClient,
@@ -152,30 +154,74 @@ export async function revokeMemberAccessInTransaction(
     })
   }
 
-  const workflowGrants = await db.query(
-    `DELETE FROM user_workflow_triggers
+  // setWorkflowGrants serializes every replace-set of a recipe on this advisory
+  // lock and then takes the recipe's rows. Take the same locks, in a fixed
+  // order, so the grantee sets read below are the ones this delete changes.
+  const grantedRecipes = await db.query(
+    `SELECT recipe_namespace, recipe_name
+       FROM user_workflow_triggers
       WHERE user_id = $1::uuid
-    RETURNING recipe_namespace, recipe_name`,
+   ORDER BY recipe_namespace, recipe_name`,
     [userId]
   )
-  const recipes = workflowGrants.rows as Array<{ recipe_namespace: string; recipe_name: string }>
+  for (const row of grantedRecipes.rows as Array<{
+    recipe_namespace: string
+    recipe_name: string
+  }>) {
+    await db.query(`SELECT pg_advisory_xact_lock(hashtext($1)::bigint)`, [
+      `workflow_user_grants:${row.recipe_namespace}:${row.recipe_name}`,
+    ])
+  }
+  // Every statement of a WITH query reads one snapshot, so `before_user_ids`
+  // is each recipe's full grantee set as it was before this DELETE.
+  const workflowGrants = await db.query(
+    `WITH removed AS (
+       DELETE FROM user_workflow_triggers
+        WHERE user_id = $1::uuid
+       RETURNING recipe_namespace, recipe_name
+     )
+     SELECT removed.recipe_namespace,
+            removed.recipe_name,
+            ARRAY(
+              SELECT grantee.user_id::text
+                FROM user_workflow_triggers grantee
+               WHERE grantee.recipe_namespace = removed.recipe_namespace
+                 AND grantee.recipe_name = removed.recipe_name
+            ORDER BY grantee.user_id ASC
+            ) AS before_user_ids
+       FROM removed
+   ORDER BY removed.recipe_namespace, removed.recipe_name`,
+    [userId]
+  )
+  const recipes = workflowGrants.rows as Array<{
+    recipe_namespace: string
+    recipe_name: string
+    before_user_ids: string[]
+  }>
   if (recipes.length > 0) {
-    // One revoke row per recipe, with the single-user payload shape and the
-    // operation id the permission events below carry (as setWorkflowGrants).
+    // One revoke row per recipe. As in setWorkflowGrants, `before` and `after`
+    // are the recipe's full grantee sets, and the payload carries the
+    // operation id the permission events below use.
     await db.query(
       `INSERT INTO trigger_grants_audit (
          operator_user_id, target_user_id,
          recipe_namespace, recipe_name,
          action, payload_json
        )
-       SELECT $1::uuid, $2::uuid, recipe.namespace, recipe.name, 'revoke', $5::jsonb
-         FROM unnest($3::text[], $4::text[]) AS recipe(namespace, name)`,
+       SELECT $1::uuid, $2::uuid, recipe.namespace, recipe.name, 'revoke', recipe.payload::jsonb
+         FROM unnest($3::text[], $4::text[], $5::text[]) AS recipe(namespace, name, payload)`,
       [
         operatorSub,
         userId,
         recipes.map(row => row.recipe_namespace),
         recipes.map(row => row.recipe_name),
-        JSON.stringify({ before: [userId], after: [], administrative_operation_id: operationId }),
+        recipes.map(row =>
+          JSON.stringify({
+            before: row.before_user_ids,
+            after: row.before_user_ids.filter(id => id !== userId),
+            administrative_operation_id: operationId,
+          })
+        ),
       ]
     )
     for (const row of recipes) {
