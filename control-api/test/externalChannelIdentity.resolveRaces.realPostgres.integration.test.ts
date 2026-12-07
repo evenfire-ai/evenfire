@@ -1,0 +1,640 @@
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
+import express from 'express'
+import { randomBytes, randomUUID } from 'node:crypto'
+import { type ServerResponse, createServer } from 'node:http'
+import type { AddressInfo } from 'node:net'
+import { Pool, type PoolClient } from 'pg'
+import request from 'supertest'
+import { config } from '../src/config.js'
+import { type DbClient, initDb } from '../src/db.js'
+import type { K8sGateway } from '../src/k8s.js'
+import { createUserApprovalRequestsRoutes } from '../src/routes/mcp-host/user-approval-requests.routes.js'
+import { DirectRunAttributionBindingService } from '../src/services/tracing/directRunAttributionBindingService.js'
+import {
+  confirmMediumLinkSessionFromReader,
+  createMediumLinkSession,
+} from '../src/services/workflowApprovalMediumLinkSessionService.js'
+import { issueMcpHostControlJwt } from '../src/utils/auth/mcpHostJwtToken.js'
+import { endPoolAndWaitForClients } from './helpers/realPostgresTeardown.js'
+import './realPostgres.requirement.ts'
+
+// External Channels PR04, C6.2 T15: concurrent Slack sender resolves on real
+// PostgreSQL (R30-R32), the key's unmatched rows deleted by a match and by a
+// code link (R114), and a code link that commits while a no-match lookup waits
+// on `users.info` (R120). Every resolve goes through the real mcp-host resolve
+// route (`POST /workflow-approval-mediums/resolve`) with an mcp-host control
+// token, as C6.1 requires. The harness copies the resolve suite's Slack Web API
+// fake and `db.js` binding. Each concurrent request runs on its own pool
+// client: the service takes them from the shared pool, and the race helper
+// checks that two distinct backends wait on the lock.
+//
+// The races are made deterministic in two stages. The fake parks every
+// `users.info` call until all racing resolves have arrived, so each one has
+// passed steps 1-3 before any writes. For the writes, a separate client holds
+// a SHARE ROW EXCLUSIVE lock on the written table until both writers wait on
+// it (`pg_locks`), so both insert at the same moment after the release.
+
+const routeTestState = vi.hoisted(() => ({ databasePool: null as unknown }))
+
+vi.mock('../src/db.js', async importOriginal => {
+  const actual = await importOriginal<typeof import('../src/db.js')>()
+  const testPool = new Proxy(
+    {},
+    {
+      get(_target, property) {
+        const target = routeTestState.databasePool
+        if (!target || typeof target !== 'object') {
+          throw new Error('realpg_test_database_pool_not_bound')
+        }
+        const value = Reflect.get(target, property, target)
+        return typeof value === 'function' ? value.bind(target) : value
+      },
+    }
+  )
+  return {
+    ...actual,
+    pool: testPool,
+    corePool: testPool,
+    rateLimitPool: testPool,
+    withTransaction: <T>(work: (db: DbClient) => Promise<T>) =>
+      actual.withTransaction(work, testPool as unknown as Pool),
+  }
+})
+
+const adminUrl = process.env.CONTROL_API_REAL_PG_ADMIN_URL
+const describeRealPostgres = adminUrl ? describe : describe.skip
+
+const WORKSPACE = 'T0FIXTURE1'
+const SANDBOX_NS = 'sandbox-recipes'
+const HOST = `${SANDBOX_NS}/caller-race`
+const NS = 'channels'
+const SENDER = 'U0SENDER1'
+const CONV = 'D0CONV1'
+const CONV2 = 'D0CONV2'
+const BOT_TOKEN = 'xoxb-fixture-token'
+// Every hold ends well inside the 3 s Slack fetch timeout (slackAuthTest.ts).
+const WAIT_TIMEOUT_MS = 2000
+
+type RouteResult = { status: number; body: unknown }
+
+const NOT_FOUND: RouteResult = { status: 404, body: { error: 'medium_account_not_found' } }
+
+function resolved(userId: string): RouteResult {
+  return { status: 200, body: { userId } }
+}
+
+type SlackFake = {
+  authStatus: number
+  scopes: string | null
+  botTeamId: string | null
+  usersInfoStatus: number
+  email: string | null
+  senderTeamId: string | null
+  authCalls: number
+  usersInfoCalls: number
+}
+
+type ChannelFixture = { users: string[] }
+
+type TableLock = { commit: () => Promise<void>; rollback: () => Promise<void> }
+
+function databaseUrl(baseUrl: string, database: string): string {
+  const url = new URL(baseUrl)
+  url.pathname = `/${database}`
+  return url.toString()
+}
+
+function notFound(): Error {
+  return Object.assign(new Error('not found'), { statusCode: 404 })
+}
+
+async function waitFor(condition: () => Promise<boolean> | boolean, label: string): Promise<void> {
+  const deadline = Date.now() + WAIT_TIMEOUT_MS
+  while (!(await condition())) {
+    if (Date.now() > deadline) throw new Error(`timed out waiting for ${label}`)
+    await new Promise(resolve => setTimeout(resolve, 5))
+  }
+}
+
+describeRealPostgres('External channel identity resolve races (real PostgreSQL)', () => {
+  let adminPool: Pool
+  let pool: Pool
+  let database: string
+  let previousRoot: string
+  let closeSlack: () => Promise<void>
+  let app: express.Express
+  let token: string
+  const slack: SlackFake = {
+    authStatus: 200,
+    scopes: 'users:read,users:read.email',
+    botTeamId: WORKSPACE,
+    usersInfoStatus: 200,
+    email: null,
+    senderTeamId: WORKSPACE,
+    authCalls: 0,
+    usersInfoCalls: 0,
+  }
+  const channels = new Map<string, ChannelFixture>()
+  // While `usersInfoHeld` is set, `users.info` answers are parked here and
+  // sent, with the fake's state at that moment, by `releaseUsersInfo`.
+  let usersInfoHeld = false
+  const heldUsersInfo: Array<() => void> = []
+
+  const gateway = {
+    async getResource(plural: string, name: string, namespace: string) {
+      const channel = channels.get(`${namespace}/${name}`)
+      if (plural !== 'communicationchannels' || !channel) throw notFound()
+      return {
+        metadata: { name, namespace },
+        spec: {
+          hostRef: HOST,
+          credentialsSecretRef: { name: `cc-${name}-credentials` },
+          slackSettings: { workspaceId: WORKSPACE },
+          access: { users: channel.users },
+        },
+      }
+    },
+    async getSecret() {
+      return { data: { 'slack-bot-token': Buffer.from(BOT_TOKEN).toString('base64') } }
+    },
+    async listResource() {
+      return []
+    },
+  } as unknown as K8sGateway
+
+  function answerUsersInfo(res: ServerResponse, user: string | null): void {
+    res.writeHead(slack.usersInfoStatus, { 'content-type': 'application/json' })
+    res.end(
+      JSON.stringify({
+        ok: true,
+        user: {
+          id: user,
+          team_id: slack.senderTeamId,
+          profile: slack.email === null ? {} : { email: slack.email },
+        },
+      })
+    )
+  }
+
+  function holdUsersInfo(): void {
+    usersInfoHeld = true
+  }
+
+  function releaseUsersInfo(): void {
+    usersInfoHeld = false
+    for (const answer of heldUsersInfo.splice(0)) answer()
+  }
+
+  beforeAll(async () => {
+    adminPool = new Pool({ connectionString: adminUrl })
+    database = `ecirace_${randomBytes(6).toString('hex')}`
+    await adminPool.query(`CREATE DATABASE "${database}"`)
+    pool = new Pool({ connectionString: databaseUrl(adminUrl!, database) })
+    routeTestState.databasePool = pool
+    await initDb({ connect: () => pool.connect() })
+    app = express()
+    app.use(express.json())
+    app.use(
+      createUserApprovalRequestsRoutes(
+        gateway,
+        new DirectRunAttributionBindingService(async work => {
+          const client = await pool.connect()
+          try {
+            return await work(client)
+          } finally {
+            client.release()
+          }
+        })
+      )
+    )
+    token = issueMcpHostControlJwt(SANDBOX_NS, 'caller-race', [HOST], {
+      scopes: ['workflow:approval:resolve'],
+    }).token
+
+    const server = createServer((req, res) => {
+      const url = new URL(req.url ?? '/', 'http://fake.invalid')
+      if (url.pathname === '/api/auth.test') {
+        slack.authCalls += 1
+        const headers: Record<string, string> = { 'content-type': 'application/json' }
+        if (slack.scopes !== null) headers['x-oauth-scopes'] = slack.scopes
+        res.writeHead(slack.authStatus, headers)
+        res.end(JSON.stringify({ ok: true, user_id: 'U0BOT1', team_id: slack.botTeamId }))
+        return
+      }
+      if (url.pathname === '/api/users.info') {
+        slack.usersInfoCalls += 1
+        const user = url.searchParams.get('user')
+        if (usersInfoHeld) {
+          heldUsersInfo.push(() => answerUsersInfo(res, user))
+          return
+        }
+        answerUsersInfo(res, user)
+        return
+      }
+      res.writeHead(404).end()
+    })
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address() as AddressInfo
+    previousRoot = config.workflowApprovalSlackApiRoot
+    config.workflowApprovalSlackApiRoot = `http://127.0.0.1:${port}/api`
+    closeSlack = () => new Promise(resolve => server.close(() => resolve()))
+  })
+
+  afterAll(async () => {
+    try {
+      releaseUsersInfo()
+      config.workflowApprovalSlackApiRoot = previousRoot
+      await closeSlack?.()
+      if (pool) await endPoolAndWaitForClients(pool)
+      await adminPool.query(
+        `SELECT pg_terminate_backend(pid) FROM pg_stat_activity
+          WHERE datname = $1 AND pid <> pg_backend_pid()`,
+        [database]
+      )
+      await adminPool.query(`DROP DATABASE IF EXISTS "${database}"`)
+    } finally {
+      await adminPool?.end()
+    }
+  })
+
+  beforeEach(async () => {
+    await pool.query(
+      `TRUNCATE external_channel_identities, external_channel_unmatched_senders,
+                workflow_approval_medium_accounts, workflow_approval_medium_challenges,
+                user_notification_preferences, user_agents, users CASCADE`
+    )
+    Object.assign(slack, {
+      authStatus: 200,
+      scopes: 'users:read,users:read.email',
+      botTeamId: WORKSPACE,
+      usersInfoStatus: 200,
+      email: null,
+      senderTeamId: WORKSPACE,
+      authCalls: 0,
+      usersInfoCalls: 0,
+    })
+    channels.clear()
+    usersInfoHeld = false
+    heldUsersInfo.length = 0
+  })
+
+  async function insertUser(email: string): Promise<string> {
+    const id = randomUUID()
+    await pool.query(`INSERT INTO users(id, email, name) VALUES ($1, $2, 'race fixture')`, [
+      id,
+      email,
+    ])
+    await pool.query(`INSERT INTO user_agents(user_id, agent_name) VALUES ($1, $2)`, [id, HOST])
+    return id
+  }
+
+  function addChannel(name: string, users: string[]): string {
+    channels.set(`${NS}/${name}`, { users })
+    return `${NS}/${name}`
+  }
+
+  /** One message through the real resolve route; the request is sent now. */
+  function resolve(channelName: string, options: { conv?: string } = {}): Promise<RouteResult> {
+    return request(app)
+      .post('/workflow-approval-mediums/resolve')
+      .set('Authorization', `Bearer ${token}`)
+      .send({
+        providerIdentity: {
+          medium: 'slack',
+          providerUserId: SENDER,
+          providerWorkspaceId: WORKSPACE,
+          providerChannelId: options.conv ?? CONV,
+          providerChannelType: 'im',
+          providerTarget: {
+            hostRef: HOST,
+            communicationChannelNamespace: NS,
+            communicationChannelName: channelName,
+          },
+        },
+      })
+      .then(response => ({ status: response.status, body: response.body as unknown }))
+  }
+
+  async function identities() {
+    const { rows } = await pool.query(
+      `SELECT user_id, origin, disabled_reason, disabled_at IS NULL AS active
+         FROM external_channel_identities ORDER BY created_at`
+    )
+    return rows as Array<{
+      user_id: string
+      origin: string
+      disabled_reason: string | null
+      active: boolean
+    }>
+  }
+
+  async function accounts() {
+    const { rows } = await pool.query(
+      `SELECT user_id, provider_channel_id, communication_channel_ref, projected,
+              disabled_at IS NULL AS active
+         FROM workflow_approval_medium_accounts
+        ORDER BY communication_channel_ref, provider_channel_id`
+    )
+    return rows as Array<{
+      user_id: string
+      provider_channel_id: string
+      communication_channel_ref: string
+      projected: boolean
+      active: boolean
+    }>
+  }
+
+  async function unmatched() {
+    const { rows } = await pool.query(
+      `SELECT communication_channel_ref, provider_email, attempt_count
+         FROM external_channel_unmatched_senders ORDER BY communication_channel_ref`
+    )
+    return rows as Array<{
+      communication_channel_ref: string
+      provider_email: string | null
+      attempt_count: number
+    }>
+  }
+
+  async function codeLink(userId: string, channelName: string) {
+    const session = await createMediumLinkSession({
+      userId,
+      medium: 'slack',
+      providerWorkspaceId: WORKSPACE,
+      communicationChannelRef: `${NS}/${channelName}`,
+    })
+    return confirmMediumLinkSessionFromReader({
+      nonce: session.nonce,
+      identity: {
+        medium: 'slack',
+        providerUserId: SENDER,
+        providerWorkspaceId: WORKSPACE,
+        providerChannelId: CONV,
+        communicationChannelRef: `${NS}/${channelName}`,
+      },
+    })
+  }
+
+  async function lockTable(table: string): Promise<TableLock> {
+    const client: PoolClient = await pool.connect()
+    let open = true
+    const end = async (statement: 'COMMIT' | 'ROLLBACK') => {
+      if (!open) return
+      open = false
+      try {
+        await client.query(statement)
+      } finally {
+        client.release()
+      }
+    }
+    try {
+      await client.query('BEGIN')
+      await client.query(`LOCK TABLE ${table} IN SHARE ROW EXCLUSIVE MODE`)
+    } catch (err) {
+      await end('ROLLBACK')
+      throw err
+    }
+    return { commit: () => end('COMMIT'), rollback: () => end('ROLLBACK') }
+  }
+
+  /** Backend pids of this database waiting for a lock on `table`. */
+  async function lockWaiters(table: string): Promise<number[]> {
+    const { rows } = await pool.query<{ pid: number }>(
+      `SELECT l.pid
+         FROM pg_locks l
+         JOIN pg_class c ON c.oid = l.relation
+         JOIN pg_stat_activity a ON a.pid = l.pid
+        WHERE c.relname = $1 AND NOT l.granted AND a.datname = current_database()
+        ORDER BY l.pid`,
+      [table]
+    )
+    return rows.map(row => row.pid)
+  }
+
+  /**
+   * Starts every resolve at once, parks their `users.info` calls until all
+   * arrived, then lets them write together: the written table is locked on a
+   * separate client until every resolve waits on it. Returns the results and
+   * the waiting backend pids (one per pool client).
+   */
+  async function race(
+    calls: Array<() => Promise<RouteResult>>,
+    writtenTable: string
+  ): Promise<{ results: RouteResult[]; waiters: number[] }> {
+    holdUsersInfo()
+    const pending = calls.map(call => call())
+    const settled = Promise.allSettled(pending)
+    let lock: TableLock | null = null
+    try {
+      await waitFor(() => heldUsersInfo.length === calls.length, 'users.info arrivals')
+      lock = await lockTable(writtenTable)
+      releaseUsersInfo()
+      let waiters: number[] = []
+      await waitFor(async () => {
+        waiters = await lockWaiters(writtenTable)
+        return waiters.length === calls.length
+      }, `${calls.length} writers waiting on ${writtenTable}`)
+      await lock.commit()
+      return { results: await Promise.all(pending), waiters }
+    } finally {
+      releaseUsersInfo()
+      await lock?.rollback()
+      await settled
+    }
+  }
+
+  it('T15 R30: concurrent first messages through channels A and B that match write one identity and two account rows', async () => {
+    const ana = await insertUser('ana@example.test')
+    addChannel('slack-a', [ana])
+    addChannel('slack-b', [ana])
+    slack.email = 'ana@example.test'
+
+    const { results, waiters } = await race(
+      [() => resolve('slack-a'), () => resolve('slack-b')],
+      'external_channel_identities'
+    )
+
+    expect(results).toEqual([resolved(ana), resolved(ana)])
+    expect(new Set(waiters).size).toBe(2)
+    expect(slack.usersInfoCalls).toBe(2)
+    expect(await identities()).toEqual([
+      { user_id: ana, origin: 'email', disabled_reason: null, active: true },
+    ])
+    expect(await accounts()).toEqual([
+      {
+        user_id: ana,
+        provider_channel_id: CONV,
+        communication_channel_ref: 'channels/slack-a',
+        projected: true,
+        active: true,
+      },
+      {
+        user_id: ana,
+        provider_channel_id: CONV,
+        communication_channel_ref: 'channels/slack-b',
+        projected: true,
+        active: true,
+      },
+    ])
+    expect(await unmatched()).toEqual([])
+  })
+
+  it('T15 R31: concurrent first messages through channels A and B with no match write one unmatched row per channel', async () => {
+    addChannel('slack-a', [])
+    addChannel('slack-b', [])
+    slack.email = 'nobody@example.test'
+
+    const { results, waiters } = await race(
+      [() => resolve('slack-a'), () => resolve('slack-b')],
+      'external_channel_unmatched_senders'
+    )
+
+    expect(results).toEqual([NOT_FOUND, NOT_FOUND])
+    expect(new Set(waiters).size).toBe(2)
+    expect(slack.usersInfoCalls).toBe(2)
+    expect(await unmatched()).toEqual([
+      {
+        communication_channel_ref: 'channels/slack-a',
+        provider_email: 'nobody@example.test',
+        attempt_count: 1,
+      },
+      {
+        communication_channel_ref: 'channels/slack-b',
+        provider_email: 'nobody@example.test',
+        attempt_count: 1,
+      },
+    ])
+    expect(await identities()).toEqual([])
+    expect(await accounts()).toEqual([])
+  })
+
+  it('T15 R32: concurrent messages through one channel with no match write one unmatched row counted twice after two lookups', async () => {
+    addChannel('slack-a', [])
+    slack.email = 'nobody@example.test'
+
+    const { results, waiters } = await race(
+      [() => resolve('slack-a'), () => resolve('slack-a')],
+      'external_channel_unmatched_senders'
+    )
+
+    expect(results).toEqual([NOT_FOUND, NOT_FOUND])
+    expect(new Set(waiters).size).toBe(2)
+    expect(slack.usersInfoCalls).toBe(2)
+    expect(await unmatched()).toEqual([
+      {
+        communication_channel_ref: 'channels/slack-a',
+        provider_email: 'nobody@example.test',
+        attempt_count: 2,
+      },
+    ])
+    expect(await identities()).toEqual([])
+  })
+
+  it('T15 R114: an email match through A deletes the unmatched rows of the key in every channel', async () => {
+    addChannel('slack-a', [])
+    addChannel('slack-b', [])
+    slack.email = 'ana@example.test'
+    await expect(resolve('slack-a')).resolves.toEqual(NOT_FOUND)
+    await expect(resolve('slack-b')).resolves.toEqual(NOT_FOUND)
+    expect((await unmatched()).map(row => row.communication_channel_ref)).toEqual([
+      'channels/slack-a',
+      'channels/slack-b',
+    ])
+
+    const ana = await insertUser('ana@example.test')
+    addChannel('slack-a', [ana])
+    addChannel('slack-b', [ana])
+    await pool.query(
+      `UPDATE external_channel_unmatched_senders
+          SET looked_up_at = now() - interval '25 hours'
+        WHERE communication_channel_ref = 'channels/slack-a'`
+    )
+    await expect(resolve('slack-a')).resolves.toEqual(resolved(ana))
+    expect(slack.usersInfoCalls).toBe(3)
+
+    expect(await unmatched()).toEqual([])
+    expect(await identities()).toEqual([
+      { user_id: ana, origin: 'email', disabled_reason: null, active: true },
+    ])
+
+    // A later message through B, from a conversation with no account row,
+    // resolves through the identity (step 2) without a lookup.
+    await expect(resolve('slack-b', { conv: CONV2 })).resolves.toEqual(resolved(ana))
+    expect(slack.usersInfoCalls).toBe(3)
+    expect(await unmatched()).toEqual([])
+  })
+
+  it('T15 R114: a code link deletes the unmatched rows of the key in every channel', async () => {
+    const ana = await insertUser('ana@example.test')
+    addChannel('slack-a', [ana])
+    addChannel('slack-b', [ana])
+    slack.email = 'nobody@example.test'
+    await expect(resolve('slack-a')).resolves.toEqual(NOT_FOUND)
+    await expect(resolve('slack-b')).resolves.toEqual(NOT_FOUND)
+    expect((await unmatched()).map(row => row.communication_channel_ref)).toEqual([
+      'channels/slack-a',
+      'channels/slack-b',
+    ])
+
+    expect(await codeLink(ana, 'slack-a')).toMatchObject({ ok: true })
+
+    expect(await unmatched()).toEqual([])
+    expect(await identities()).toEqual([
+      { user_id: ana, origin: 'code', disabled_reason: null, active: true },
+    ])
+
+    await expect(resolve('slack-b', { conv: CONV2 })).resolves.toEqual(resolved(ana))
+    expect(slack.usersInfoCalls).toBe(2)
+    expect(await unmatched()).toEqual([])
+  })
+
+  it('T15 R120: a code link committed while a no-match lookup waits leaves one unmatched row; the next message resolves through step 2', async () => {
+    const ana = await insertUser('ana@example.test')
+    addChannel('slack-a', [ana])
+    slack.email = 'nobody@example.test'
+
+    holdUsersInfo()
+    const pending = resolve('slack-a')
+    const settled = Promise.allSettled([pending])
+    try {
+      await waitFor(() => heldUsersInfo.length === 1, 'users.info arrival')
+      expect(await codeLink(ana, 'slack-a')).toMatchObject({ ok: true })
+      expect(await identities()).toEqual([
+        { user_id: ana, origin: 'code', disabled_reason: null, active: true },
+      ])
+      releaseUsersInfo()
+      await expect(pending).resolves.toEqual(NOT_FOUND)
+    } finally {
+      releaseUsersInfo()
+      await settled
+    }
+
+    expect(await unmatched()).toEqual([
+      {
+        communication_channel_ref: 'channels/slack-a',
+        provider_email: 'nobody@example.test',
+        attempt_count: 1,
+      },
+    ])
+    expect(await identities()).toEqual([
+      { user_id: ana, origin: 'code', disabled_reason: null, active: true },
+    ])
+
+    // The next message through A, from a conversation with no account row,
+    // reads the identity before the unmatched row: 200, no lookup, and the
+    // row's count is unchanged.
+    await expect(resolve('slack-a', { conv: CONV2 })).resolves.toEqual(resolved(ana))
+    expect(slack.usersInfoCalls).toBe(1)
+    expect(await unmatched()).toEqual([
+      {
+        communication_channel_ref: 'channels/slack-a',
+        provider_email: 'nobody@example.test',
+        attempt_count: 1,
+      },
+    ])
+    expect((await accounts()).map(row => [row.provider_channel_id, row.projected])).toEqual([
+      [CONV, false],
+      [CONV2, true],
+    ])
+  })
+})
