@@ -1,28 +1,32 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
+import express from 'express'
 import { randomBytes, randomUUID } from 'node:crypto'
 import { type ServerResponse, createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { Pool, type PoolClient } from 'pg'
+import request from 'supertest'
 import { config } from '../src/config.js'
 import { type DbClient, initDb } from '../src/db.js'
 import type { K8sGateway } from '../src/k8s.js'
-import {
-  type ResolveExternalChannelSenderResult,
-  resolveExternalChannelSender,
-} from '../src/services/externalChannelIdentityService.js'
+import { createUserApprovalRequestsRoutes } from '../src/routes/mcp-host/user-approval-requests.routes.js'
+import { DirectRunAttributionBindingService } from '../src/services/tracing/directRunAttributionBindingService.js'
 import {
   confirmMediumLinkSessionFromReader,
   createMediumLinkSession,
 } from '../src/services/workflowApprovalMediumLinkSessionService.js'
+import { issueMcpHostControlJwt } from '../src/utils/auth/mcpHostJwtToken.js'
 import { endPoolAndWaitForClients } from './helpers/realPostgresTeardown.js'
 import './realPostgres.requirement.ts'
 
 // External Channels PR04, C6.2 T15: concurrent Slack sender resolves on real
 // PostgreSQL (R30-R32), the key's unmatched rows deleted by a match and by a
 // code link (R114), and a code link that commits while a no-match lookup waits
-// on `users.info` (R120). The harness copies the resolve suite's Slack Web API
-// fake and `db.js` binding. Each concurrent resolve runs on its own pool
-// client: the service takes them from the shared pool.
+// on `users.info` (R120). Every resolve goes through the real mcp-host resolve
+// route (`POST /workflow-approval-mediums/resolve`) with an mcp-host control
+// token, as C6.1 requires. The harness copies the resolve suite's Slack Web API
+// fake and `db.js` binding. Each concurrent request runs on its own pool
+// client: the service takes them from the shared pool, and the race helper
+// checks that two distinct backends wait on the lock.
 //
 // The races are made deterministic in two stages. The fake parks every
 // `users.info` call until all racing resolves have arrived, so each one has
@@ -61,7 +65,8 @@ const adminUrl = process.env.CONTROL_API_REAL_PG_ADMIN_URL
 const describeRealPostgres = adminUrl ? describe : describe.skip
 
 const WORKSPACE = 'T0FIXTURE1'
-const HOST = 'host-fixture'
+const SANDBOX_NS = 'sandbox-recipes'
+const HOST = `${SANDBOX_NS}/caller-race`
 const NS = 'channels'
 const SENDER = 'U0SENDER1'
 const CONV = 'D0CONV1'
@@ -70,7 +75,13 @@ const BOT_TOKEN = 'xoxb-fixture-token'
 // Every hold ends well inside the 3 s Slack fetch timeout (slackAuthTest.ts).
 const WAIT_TIMEOUT_MS = 2000
 
-const NOT_FOUND = { ok: false, status: 404, error: 'medium_account_not_found' }
+type RouteResult = { status: number; body: unknown }
+
+const NOT_FOUND: RouteResult = { status: 404, body: { error: 'medium_account_not_found' } }
+
+function resolved(userId: string): RouteResult {
+  return { status: 200, body: { userId } }
+}
 
 type SlackFake = {
   authStatus: number
@@ -111,6 +122,8 @@ describeRealPostgres('External channel identity resolve races (real PostgreSQL)'
   let database: string
   let previousRoot: string
   let closeSlack: () => Promise<void>
+  let app: express.Express
+  let token: string
   const slack: SlackFake = {
     authStatus: 200,
     scopes: 'users:read,users:read.email',
@@ -179,6 +192,24 @@ describeRealPostgres('External channel identity resolve races (real PostgreSQL)'
     pool = new Pool({ connectionString: databaseUrl(adminUrl!, database) })
     routeTestState.databasePool = pool
     await initDb({ connect: () => pool.connect() })
+    app = express()
+    app.use(express.json())
+    app.use(
+      createUserApprovalRequestsRoutes(
+        gateway,
+        new DirectRunAttributionBindingService(async work => {
+          const client = await pool.connect()
+          try {
+            return await work(client)
+          } finally {
+            client.release()
+          }
+        })
+      )
+    )
+    token = issueMcpHostControlJwt(SANDBOX_NS, 'caller-race', [HOST], {
+      scopes: ['workflow:approval:resolve'],
+    }).token
 
     const server = createServer((req, res) => {
       const url = new URL(req.url ?? '/', 'http://fake.invalid')
@@ -262,25 +293,26 @@ describeRealPostgres('External channel identity resolve races (real PostgreSQL)'
     return `${NS}/${name}`
   }
 
-  function resolve(
-    channelName: string,
-    options: { conv?: string } = {}
-  ): Promise<ResolveExternalChannelSenderResult> {
-    return resolveExternalChannelSender(
-      {
-        callerHostRefs: [HOST],
-        providerUserId: SENDER,
-        providerWorkspaceId: WORKSPACE,
-        providerChannelId: options.conv ?? CONV,
-        providerChannelType: 'im',
-        providerTarget: {
-          hostRef: HOST,
-          communicationChannelNamespace: NS,
-          communicationChannelName: channelName,
+  /** One message through the real resolve route; the request is sent now. */
+  function resolve(channelName: string, options: { conv?: string } = {}): Promise<RouteResult> {
+    return request(app)
+      .post('/workflow-approval-mediums/resolve')
+      .set('Authorization', `Bearer ${token}`)
+      .send({
+        providerIdentity: {
+          medium: 'slack',
+          providerUserId: SENDER,
+          providerWorkspaceId: WORKSPACE,
+          providerChannelId: options.conv ?? CONV,
+          providerChannelType: 'im',
+          providerTarget: {
+            hostRef: HOST,
+            communicationChannelNamespace: NS,
+            communicationChannelName: channelName,
+          },
         },
-      },
-      { gateway }
-    )
+      })
+      .then(response => ({ status: response.status, body: response.body as unknown }))
   }
 
   async function identities() {
@@ -386,9 +418,9 @@ describeRealPostgres('External channel identity resolve races (real PostgreSQL)'
    * the waiting backend pids (one per pool client).
    */
   async function race(
-    calls: Array<() => Promise<ResolveExternalChannelSenderResult>>,
+    calls: Array<() => Promise<RouteResult>>,
     writtenTable: string
-  ): Promise<{ results: ResolveExternalChannelSenderResult[]; waiters: number[] }> {
+  ): Promise<{ results: RouteResult[]; waiters: number[] }> {
     holdUsersInfo()
     const pending = calls.map(call => call())
     const settled = Promise.allSettled(pending)
@@ -422,10 +454,7 @@ describeRealPostgres('External channel identity resolve races (real PostgreSQL)'
       'external_channel_identities'
     )
 
-    expect(results).toEqual([
-      { ok: true, userId: ana },
-      { ok: true, userId: ana },
-    ])
+    expect(results).toEqual([resolved(ana), resolved(ana)])
     expect(new Set(waiters).size).toBe(2)
     expect(slack.usersInfoCalls).toBe(2)
     expect(await identities()).toEqual([
@@ -520,7 +549,7 @@ describeRealPostgres('External channel identity resolve races (real PostgreSQL)'
           SET looked_up_at = now() - interval '25 hours'
         WHERE communication_channel_ref = 'channels/slack-a'`
     )
-    await expect(resolve('slack-a')).resolves.toEqual({ ok: true, userId: ana })
+    await expect(resolve('slack-a')).resolves.toEqual(resolved(ana))
     expect(slack.usersInfoCalls).toBe(3)
 
     expect(await unmatched()).toEqual([])
@@ -530,7 +559,7 @@ describeRealPostgres('External channel identity resolve races (real PostgreSQL)'
 
     // A later message through B, from a conversation with no account row,
     // resolves through the identity (step 2) without a lookup.
-    await expect(resolve('slack-b', { conv: CONV2 })).resolves.toEqual({ ok: true, userId: ana })
+    await expect(resolve('slack-b', { conv: CONV2 })).resolves.toEqual(resolved(ana))
     expect(slack.usersInfoCalls).toBe(3)
     expect(await unmatched()).toEqual([])
   })
@@ -554,7 +583,7 @@ describeRealPostgres('External channel identity resolve races (real PostgreSQL)'
       { user_id: ana, origin: 'code', disabled_reason: null, active: true },
     ])
 
-    await expect(resolve('slack-b', { conv: CONV2 })).resolves.toEqual({ ok: true, userId: ana })
+    await expect(resolve('slack-b', { conv: CONV2 })).resolves.toEqual(resolved(ana))
     expect(slack.usersInfoCalls).toBe(2)
     expect(await unmatched()).toEqual([])
   })
@@ -594,7 +623,7 @@ describeRealPostgres('External channel identity resolve races (real PostgreSQL)'
     // The next message through A, from a conversation with no account row,
     // reads the identity before the unmatched row: 200, no lookup, and the
     // row's count is unchanged.
-    await expect(resolve('slack-a', { conv: CONV2 })).resolves.toEqual({ ok: true, userId: ana })
+    await expect(resolve('slack-a', { conv: CONV2 })).resolves.toEqual(resolved(ana))
     expect(slack.usersInfoCalls).toBe(1)
     expect(await unmatched()).toEqual([
       {
