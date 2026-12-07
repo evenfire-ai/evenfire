@@ -324,7 +324,7 @@ function noteEffectiveMode(config: LoopConfig): ApprovalMode | undefined {
       {
         event: 'L2',
         session: approvalLogId(config.conversation.id),
-        storedMode: stored,
+        requestedMode: stored,
         previousEffectiveMode: synced.previous,
         effectiveApprovalMode: effective,
       },
