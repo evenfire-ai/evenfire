@@ -1,13 +1,65 @@
 import { describe, expect, it, vi } from 'vitest'
 import fc from 'fast-check'
-import type { SlackMessageHandoff } from '../handoffServer'
+import { config } from '../config'
+import type { SlackHandoffResponse, SlackMessageHandoff } from '../handoffServer'
 import { ChannelReader, type ChannelReaderOptions } from '../main'
-import type { MessageResponse } from '../rpcClient'
+import { type MessageResponse, RPCClient } from '../rpcClient'
 import type { ChannelAdapter, Message, ProviderIdentity } from '../types'
 
 vi.hoisted(() => {
   process.env.CLERUM_HOST_REF = process.env.CLERUM_HOST_REF ?? 'test-host'
 })
+
+/**
+ * The Slack boundary of the S110 model: every `WebClient` the real
+ * `SlackAdapter`s build reads its `auth.test` answer from the harness of the
+ * current run, and records its posts with the adapter generation that built it.
+ * Dev's dedupe and mention model below uses an adapter fake and never builds one.
+ */
+const slackBoundary = vi.hoisted(() => ({
+  generation: 0,
+  authTest: null as null | (() => Promise<unknown>),
+  posts: [] as Array<{ generation: number; channel: string; text: string }>,
+}))
+
+vi.mock('@slack/web-api', () => ({
+  WebClient: vi.fn().mockImplementation(function () {
+    const generation = slackBoundary.generation
+    return {
+      auth: {
+        test: vi.fn(() =>
+          slackBoundary.authTest
+            ? slackBoundary.authTest()
+            : Promise.resolve({
+                ok: true,
+                user: 'bot',
+                user_id: 'U0FIXTUREBOT',
+                team_id: 'T0FIXTURE',
+              })
+        ),
+      },
+      conversations: {
+        history: vi.fn(async () => ({ ok: true, messages: [] })),
+        replies: vi.fn(async () => ({ ok: true, messages: [] })),
+        info: vi.fn(async () => ({ ok: true, channel: {} })),
+        list: vi.fn(async () => ({ ok: true, channels: [] })),
+      },
+      users: { info: vi.fn(async () => ({ ok: true, user: { name: 'fixture-user' } })) },
+      chat: {
+        postMessage: vi.fn(async (args: { channel: string; text?: string }) => {
+          slackBoundary.posts.push({ generation, channel: args.channel, text: args.text ?? '' })
+          return {
+            ok: true,
+            ts: `1764600000.${String(slackBoundary.posts.length).padStart(6, '0')}`,
+          }
+        }),
+        update: vi.fn(async () => ({ ok: true })),
+        postEphemeral: vi.fn(async () => ({ ok: true })),
+      },
+      files: { info: vi.fn(), uploadV2: vi.fn() },
+    }
+  }),
+}))
 
 const MENTION_NOTICE =
   'Approval commands must mention this bot. Send it again starting with a mention of me, for example: @bot /approve'
@@ -401,4 +453,740 @@ describe('channel-reader hand-off dedupe and mention model', () => {
       expect(value, name).toBeGreaterThan(0)
     }
   })
+})
+
+// ---------------------------------------------------------------------------
+// S110 · channel-reader accept-on-enqueue model (spec r8, C6 "Model-based test")
+//
+// A real ChannelReader and a real RPCClient; `fetch` answered by a fake
+// mcp-host whose answers fc.scheduler() releases; the Slack boundary at the
+// mocked WebClient, so restart() rebuilds real SlackAdapters whose
+// canDeliver() changes only with the outcome of their connect (I126).
+// ---------------------------------------------------------------------------
+
+const S110_SEED = 1764110
+const S110_NUM_RUNS = 200
+const S110_MAX_COMMANDS = 40
+const S110_BASE_URL = ['http://mcp-host', 'test'].join('.')
+const S110_CHANNELS = ['slack-a', 'slack-b'] as const
+const S110_SENDERS = ['u1', 'u2'] as const
+const S110_EVENT_IDS = ['e1', 'e2', 'e3'] as const
+const S110_RESTART_OUTCOMES = ['ok', 'connectFails', 'resolverThrows'] as const
+/** Bound on the rest loop; reaching it is a failure, never a silent stop. */
+const S110_REST_ITERATIONS = 2000
+
+type S110Channel = (typeof S110_CHANNELS)[number]
+type S110Sender = (typeof S110_SENDERS)[number]
+type S110EventId = (typeof S110_EVENT_IDS)[number]
+type S110RestartOutcome = (typeof S110_RESTART_OUTCOMES)[number]
+type S110AdapterState = 'deliverable' | 'notDeliverable' | 'absent'
+
+const S110_SLACK_CHANNEL_ID: Record<S110Channel, string> = {
+  'slack-a': 'C0FIXTUREA',
+  'slack-b': 'C0FIXTUREB',
+}
+const S110_SLACK_USER_ID: Record<S110Sender, string> = { u1: 'U0FIXTUREONE', u2: 'U0FIXTURETWO' }
+
+type S110Handoff = {
+  seq: number
+  channel: S110Channel
+  sender: S110Sender
+  eventId: S110EventId
+  conversationKey: string
+  markKey: string
+  expected: SlackHandoffResponse
+  /** Why the model expects that answer, for the coverage witnesses. */
+  expectedReason: 'accepted' | 'notDeliverable' | 'absent' | 'saturated'
+  acceptedDuringRebuild: boolean
+  /** Index of the restart in progress when it was accepted during a rebuild. */
+  rebuildRestart: number | null
+  /** Idle key, no rebuild, and no earlier accepted delivery of its mark key (L-201). */
+  idleFresh: boolean
+  answer?: SlackHandoffResponse | { threw: string }
+  authorizePendingAtAnswer?: boolean
+}
+
+type S110Model = {
+  handoffs: S110Handoff[]
+  /** Per conversation key: accepted hand-offs whose job has not ended. */
+  queued: Map<string, number[]>
+  /** Mark keys of every accepted hand-off. */
+  acceptedMarkKeys: Set<string>
+  /** Set from the start of the restart's teardown until restart() settles. */
+  rebuilding: boolean
+  restartPending: boolean
+  restarts: Array<{ outcome: S110RestartOutcome; generation: number; settled: boolean }>
+  /** Per channel, changed only by a restart outcome. */
+  adapters: Map<S110Channel, S110AdapterState>
+  /** Senders whose next authorize never settles (armed, not yet used). */
+  armedHangs: Set<S110Sender>
+  /** Conversation keys holding a job whose authorize never settles (R217). */
+  hungKeys: Set<string>
+}
+
+function s110EmptyModel(): S110Model {
+  return {
+    handoffs: [],
+    queued: new Map(),
+    acceptedMarkKeys: new Set(),
+    rebuilding: false,
+    restartPending: false,
+    restarts: [],
+    adapters: new Map(S110_CHANNELS.map(channel => [channel, 'deliverable' as const])),
+    armedHangs: new Set(),
+    hungKeys: new Set(),
+  }
+}
+
+function s110Ts(seq: number): string {
+  return `${1764700000 + seq}.000100`
+}
+
+function s110SeqFromTs(ts: string | undefined): number {
+  return Number.parseInt(String(ts).split('.')[0]!, 10) - 1764700000
+}
+
+function s110JsonResponse(status: number, body: unknown): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { 'content-type': 'application/json' },
+  })
+}
+
+function s110ConversationKey(channel: S110Channel, sender: S110Sender): string {
+  return `slack:${S110_SLACK_CHANNEL_ID[channel]}:${S110_SLACK_USER_ID[sender]}`
+}
+
+function s110MarkKey(channel: S110Channel, eventId: S110EventId): string {
+  return `provider:channels/${channel}:slack:T0FIXTURE:${S110_SLACK_CHANNEL_ID[channel]}:${eventId}`
+}
+
+const S110_CRDS = S110_CHANNELS.map(name => ({
+  name,
+  namespace: 'channels',
+  spec: {
+    hostRef: 'test-host',
+    credentialsSecretRef: { name: `cc-${name}-credentials` },
+    slack: [],
+    slackSettings: { workspaceId: 'T0FIXTURE', botHandle: 'bot' },
+  },
+})) as unknown as NonNullable<ChannelReaderOptions['channels']>
+
+class S110Real {
+  readonly reader: ChannelReader
+  readonly violations: string[] = []
+  readonly answers: Array<Promise<unknown>> = []
+  /** Hand-off seqs whose job entered handleMessages, and those whose job ended. */
+  readonly jobsStarted: number[] = []
+  readonly jobsEnded: number[] = []
+  /** Jobs running per conversation key (S-101), and the most busy keys at once. */
+  readonly running = new Map<string, number>()
+  maxConcurrentKeys = 0
+  readonly authorizeBySeq = new Map<number, 'pending' | 'answered' | 'hung'>()
+  readonly authorizeCallsByMarkKey = new Map<string, number>()
+  readonly createSeqs: number[] = []
+  /** Commands run (not only drawn), per command kind. */
+  readonly commandsRun = { deliver: 0, restart: 0, resolveOne: 0, authorizeHang: 0 }
+  /** Jobs that ended without an authorize: skipped as processed or in flight. */
+  skippedRepeats = 0
+  private restartOutcome: S110RestartOutcome = 'ok'
+  readonly internals: {
+    adapterRebuild: Promise<void> | null
+    inFlightProviderEvents: Set<string>
+    conversationQueues: Map<string, { queue: unknown[]; running: boolean }>
+  }
+
+  constructor(
+    readonly scheduler: fc.Scheduler,
+    readonly model: S110Model
+  ) {
+    vi.stubGlobal('fetch', (input: string | URL | Request, init?: RequestInit) =>
+      this.fetch(input, init)
+    )
+    this.reader = new ChannelReader({
+      rpcClient: new RPCClient(S110_BASE_URL),
+      notificationDeliveryClient: null,
+      channels: S110_CRDS,
+      credentialsResolver: {
+        resolve: cc => {
+          const creds = { slackBotToken: `fixture-slack-token-${cc.name}` }
+          // The initial build (no restart) answers at once.
+          if (!this.model.restartPending) return Promise.resolve(creds)
+          return this.scheduler.schedule(Promise.resolve(), `resolve ${cc.name}`).then(() => {
+            if (this.restartOutcome === 'resolverThrows') {
+              throw new Error('fixture credentials resolver failure')
+            }
+            return creds
+          })
+        },
+      },
+    })
+    // The poll loop owns the watcher in production; restart() reads the same
+    // CRDs back from it (inboundConcurrency.test.ts T-BR26 pattern).
+    ;(this.reader as unknown as { watcher: { getChannels: () => unknown[] } }).watcher = {
+      getChannels: () => S110_CRDS,
+    }
+    this.internals = this.reader as unknown as S110Real['internals']
+
+    const internals = this.reader as unknown as {
+      shutdownAdapters: () => Promise<void>
+      handleMessages: (messages: Message[]) => Promise<void>
+    }
+    const shutdown = internals.shutdownAdapters.bind(this.reader)
+    internals.shutdownAdapters = async () => {
+      // restart() drained the queues and set its rebuild promise: the teardown
+      // starts here, and the WebClients built from now on belong to the
+      // rebuilt adapters.
+      this.model.rebuilding = true
+      slackBoundary.generation += 1
+      this.model.restarts.at(-1)!.generation = slackBoundary.generation
+      return shutdown()
+    }
+    const handleMessages = internals.handleMessages.bind(this.reader)
+    internals.handleMessages = async messages => {
+      const msg = messages[0]!
+      const seq = s110SeqFromTs(msg.messageId)
+      const handoff = this.model.handoffs[seq]
+      if (!handoff) throw new Error(`job for an unknown hand-off ${msg.messageId}`)
+      const key = handoff.conversationKey
+      const count = (this.running.get(key) ?? 0) + 1
+      this.running.set(key, count)
+      // S-101: at most one job per conversation key runs at a time.
+      if (count > 1) this.violations.push(`S-101: ${count} jobs of ${key} ran at once`)
+      const busyKeys = [...this.running.values()].filter(value => value > 0).length
+      this.maxConcurrentKeys = Math.max(this.maxConcurrentKeys, busyKeys)
+      this.jobsStarted.push(seq)
+      const authorizesBefore = this.authorizeCallsByMarkKey.get(handoff.markKey) ?? 0
+      try {
+        await handleMessages(messages)
+      } finally {
+        this.running.set(key, (this.running.get(key) ?? 1) - 1)
+        if ((this.authorizeCallsByMarkKey.get(handoff.markKey) ?? 0) === authorizesBefore) {
+          this.skippedRepeats += 1
+        }
+        this.jobsEnded.push(seq)
+        const queue = this.model.queued.get(key) ?? []
+        const index = queue.indexOf(seq)
+        if (index >= 0) queue.splice(index, 1)
+        if (queue.length === 0) this.model.queued.delete(key)
+      }
+    }
+  }
+
+  async initialize(): Promise<void> {
+    await this.reader.initializeAdapters()
+  }
+
+  private schedule<T>(label: string, produce: () => T): Promise<T> {
+    return this.scheduler.schedule(Promise.resolve(), label).then(produce)
+  }
+
+  private async fetch(input: string | URL | Request, init?: RequestInit): Promise<Response> {
+    const url = new URL(String(input))
+    const body = init?.body ? JSON.parse(String(init.body)) : {}
+    if (url.pathname === '/v1/runtime/provider-messages/authorize') {
+      const identity = body.providerIdentity as ProviderIdentity
+      const channel = identity.providerTarget?.communicationChannelName as S110Channel
+      const eventId = String(identity.providerEventId).split(':').at(-1) as S110EventId
+      const markKey = s110MarkKey(channel, eventId)
+      this.authorizeCallsByMarkKey.set(
+        markKey,
+        (this.authorizeCallsByMarkKey.get(markKey) ?? 0) + 1
+      )
+      const sender = (Object.keys(S110_SLACK_USER_ID) as S110Sender[]).find(
+        candidate => S110_SLACK_USER_ID[candidate] === identity.providerUserId
+      )
+      if (!sender) throw new Error(`authorize for an unknown sender ${identity.providerUserId}`)
+      // The job calls authorize in the same tick as it enters handleMessages.
+      const seq = this.jobsStarted.at(-1)!
+      const handoff = this.model.handoffs[seq]!
+      if (handoff.markKey !== markKey) throw new Error(`authorize of ${markKey} for job ${seq}`)
+      // L-202: a job accepted during a rebuild reads the adapters only after
+      // the rebuild promise resolved.
+      if (handoff.acceptedDuringRebuild && this.internals.adapterRebuild !== null) {
+        this.violations.push(`L-202: job ${seq} authorized while the rebuild promise is set`)
+      }
+      if (this.model.armedHangs.delete(sender)) {
+        // R217: this authorize never settles, and is never scheduled.
+        this.authorizeBySeq.set(seq, 'hung')
+        this.model.hungKeys.add(handoff.conversationKey)
+        return new Promise<Response>(() => undefined)
+      }
+      this.authorizeBySeq.set(seq, 'pending')
+      return this.schedule(`authorize ${seq}`, () => {
+        this.authorizeBySeq.set(seq, 'answered')
+        return s110JsonResponse(200, { authorized: true })
+      })
+    }
+    if (url.pathname === '/v1/runtime/messages') {
+      const seq = s110SeqFromTs(body.messageId)
+      this.createSeqs.push(seq)
+      // No taskId: the job replies with the answer and ends, with no stream.
+      return this.schedule(`create ${seq}`, () =>
+        s110JsonResponse(200, { success: true, status: 'completed', response: `reply ${seq}` })
+      )
+    }
+    throw new Error(`unexpected mcp-host request ${url.pathname}`)
+  }
+
+  startRestart(outcome: S110RestartOutcome): void {
+    this.restartOutcome = outcome
+    this.model.restartPending = true
+    this.model.restarts.push({ outcome, generation: -1, settled: false })
+    const restart = this.model.restarts.at(-1)!
+    slackBoundary.authTest =
+      outcome === 'connectFails'
+        ? () =>
+            this.scheduler.schedule(Promise.resolve(), 'auth.test invalid_auth').then(() => {
+              throw Object.assign(new Error('An API error occurred: invalid_auth'), {
+                data: { ok: false, error: 'invalid_auth' },
+              })
+            })
+        : () =>
+            this.scheduler.schedule(Promise.resolve(), 'auth.test ok').then(() => ({
+              ok: true,
+              user: 'bot',
+              user_id: 'U0FIXTUREBOT',
+              team_id: 'T0FIXTURE',
+            }))
+    const settle = (rejected: unknown) => {
+      const next: S110AdapterState =
+        outcome === 'ok' ? 'deliverable' : outcome === 'connectFails' ? 'notDeliverable' : 'absent'
+      for (const channel of S110_CHANNELS) this.model.adapters.set(channel, next)
+      if ((outcome === 'resolverThrows') !== (rejected !== null)) {
+        this.violations.push(
+          `restart ${outcome} ${rejected === null ? 'resolved' : `rejected: ${String(rejected)}`}`
+        )
+      }
+      this.model.rebuilding = false
+      this.model.restartPending = false
+      restart.settled = true
+      slackBoundary.authTest = null
+    }
+    void this.reader.restart().then(
+      () => settle(null),
+      error => settle(error)
+    )
+  }
+
+  deliver(channel: S110Channel, sender: S110Sender, eventId: S110EventId): void {
+    const model = this.model
+    const seq = model.handoffs.length
+    const conversationKey = s110ConversationKey(channel, sender)
+    const markKey = s110MarkKey(channel, eventId)
+    const adapterState = model.adapters.get(channel)!
+    const depth = model.queued.get(conversationKey)?.length ?? 0
+    const total = [...model.queued.values()].reduce((sum, queue) => sum + queue.length, 0)
+    let expected: SlackHandoffResponse
+    let expectedReason: S110Handoff['expectedReason']
+    if (!model.rebuilding && adapterState !== 'deliverable') {
+      expected = { ok: false, status: 503, error: 'slack_adapter_unavailable' }
+      expectedReason = adapterState
+    } else if (
+      depth >= config.perConversationQueueMaxDepth ||
+      total >= config.conversationQueueMaxTotal
+    ) {
+      expected = { ok: false, status: 429, error: 'conversation_queue_saturated' }
+      expectedReason = 'saturated'
+    } else {
+      expected = { ok: true }
+      expectedReason = 'accepted'
+    }
+    const accepted = expectedReason === 'accepted'
+    const handoff: S110Handoff = {
+      seq,
+      channel,
+      sender,
+      eventId,
+      conversationKey,
+      markKey,
+      expected,
+      expectedReason,
+      acceptedDuringRebuild: accepted && model.rebuilding,
+      rebuildRestart: accepted && model.rebuilding ? model.restarts.length - 1 : null,
+      idleFresh:
+        accepted && !model.rebuilding && depth === 0 && !model.acceptedMarkKeys.has(markKey),
+    }
+    model.handoffs.push(handoff)
+    if (accepted) {
+      model.queued.set(conversationKey, [...(model.queued.get(conversationKey) ?? []), seq])
+      model.acceptedMarkKeys.add(markKey)
+    }
+    const request: SlackMessageHandoff = {
+      kind: 'slack.message',
+      content: 'hello bot',
+      providerUserId: S110_SLACK_USER_ID[sender],
+      providerWorkspaceId: 'T0FIXTURE',
+      providerChannelId: S110_SLACK_CHANNEL_ID[channel],
+      providerEventId: `slack:T0FIXTURE:${S110_SLACK_CHANNEL_ID[channel]}:${eventId}`,
+      providerMessageTs: s110Ts(seq),
+      responseThreadTs: null,
+      providerTarget: {
+        hostRef: 'test-host',
+        communicationChannelNamespace: 'channels',
+        communicationChannelName: channel,
+      },
+      mentionedTargetBot: true,
+    }
+    this.answers.push(
+      this.reader.handleSlackHandoff(request).then(
+        value => {
+          handoff.answer = value
+          // L-201 witness: on an idle key the answer arrives while the job's
+          // authorize is still unanswered (pending, or hung by AuthorizeHang).
+          const authorize = this.authorizeBySeq.get(seq)
+          handoff.authorizePendingAtAnswer = authorize === 'pending' || authorize === 'hung'
+        },
+        error => {
+          handoff.answer = { threw: String(error) }
+        }
+      )
+    )
+  }
+}
+
+/** Lets every microtask chain finish, so each command starts at a quiet point. */
+async function s110Quiesce(): Promise<void> {
+  await new Promise(resolve => setTimeout(resolve, 0))
+}
+
+/**
+ * Rest: every scheduled promise released except the hung authorizes, no
+ * restart pending, and every queue drained except the hung keys'.
+ */
+async function s110Rest(real: S110Real): Promise<void> {
+  for (let i = 0; i < S110_REST_ITERATIONS; i += 1) {
+    await s110Quiesce()
+    if (real.scheduler.count() > 0) {
+      await real.scheduler.waitOne()
+      continue
+    }
+    const busyKeys = [...real.internals.conversationQueues.keys()].filter(
+      key => !real.model.hungKeys.has(key)
+    )
+    if (!real.model.restartPending && busyKeys.length === 0) {
+      await Promise.all(real.answers)
+      return
+    }
+  }
+  throw new Error(
+    `S110 rest not reached: restartPending=${real.model.restartPending} queues=${[
+      ...real.internals.conversationQueues.keys(),
+    ].join(',')} scheduled=${real.scheduler.count()}`
+  )
+}
+
+function s110ViolationsAtRest(model: S110Model, real: S110Real): string[] {
+  const violations = [...real.violations]
+  for (const handoff of model.handoffs) {
+    const { seq } = handoff
+    if (JSON.stringify(handoff.answer) !== JSON.stringify(handoff.expected)) {
+      violations.push(
+        `hand-off ${seq} (${handoff.expectedReason}): answered ${JSON.stringify(handoff.answer)}, expected ${JSON.stringify(handoff.expected)}`
+      )
+    }
+    const answer = handoff.answer as { status?: number; error?: string } | undefined
+    // S-201: no answer is `transient` or `provider_event_in_flight`.
+    if (answer?.error === 'transient' || answer?.error === 'provider_event_in_flight') {
+      violations.push(`S-201: hand-off ${seq} answered ${answer.error}`)
+    }
+    if (answer?.status === 503) {
+      // S-202 and L-203: a 503 leaves no job and creates no task.
+      if (real.jobsStarted.includes(seq)) violations.push(`S-202: 503 hand-off ${seq} ran a job`)
+      if (real.createSeqs.includes(seq)) {
+        violations.push(`L-203: 503 hand-off ${seq} created a task`)
+      }
+      // S-203: no 503 while the rebuild flag was set or for a deliverable adapter.
+      if (handoff.acceptedDuringRebuild || handoff.expectedReason === 'accepted') {
+        violations.push(`S-203: hand-off ${seq} answered 503 during a rebuild or when deliverable`)
+      }
+    }
+    // L-201, observed during the run: an idle key's answer arrives while its
+    // authorize is pending.
+    if (handoff.idleFresh && handoff.authorizePendingAtAnswer !== true) {
+      violations.push(`L-201: hand-off ${seq} on an idle key answered without a pending authorize`)
+    }
+    // R217: every key that is not hung completed all its jobs.
+    if (
+      handoff.expectedReason === 'accepted' &&
+      !model.hungKeys.has(handoff.conversationKey) &&
+      !real.jobsEnded.includes(seq)
+    ) {
+      violations.push(`R217: job ${seq} of a free key never ended`)
+    }
+    // L-202: a job accepted during a rebuild whose restart ended `ok` replies
+    // through the rebuilt adapter.
+    if (handoff.rebuildRestart !== null && real.createSeqs.includes(seq)) {
+      const restart = model.restarts[handoff.rebuildRestart]!
+      const replies = slackBoundary.posts.filter(post => post.text === `reply ${seq}`)
+      if (
+        restart.outcome === 'ok' &&
+        (replies.length !== 1 || replies[0]!.generation !== restart.generation)
+      ) {
+        violations.push(
+          `L-202: job ${seq} replied ${JSON.stringify(replies)}, expected one post from generation ${restart.generation}`
+        )
+      }
+    }
+  }
+  // R217: the hung keys still hold their jobs.
+  for (const key of model.hungKeys) {
+    if (!real.internals.conversationQueues.get(key)?.running) {
+      violations.push(`R217: hung key ${key} no longer holds its job`)
+    }
+  }
+  // r3 S-7: no queue holds a job and no event is in flight, except the hung keys'.
+  for (const key of real.internals.conversationQueues.keys()) {
+    if (!model.hungKeys.has(key)) violations.push(`r3 S-7: queue ${key} still holds a job at rest`)
+  }
+  const hungMarkKeys = new Set(
+    [...real.authorizeBySeq.entries()]
+      .filter(([, state]) => state === 'hung')
+      .map(([seq]) => model.handoffs[seq]!.markKey)
+  )
+  for (const key of real.internals.inFlightProviderEvents) {
+    if (!hungMarkKeys.has(key)) violations.push(`r3 S-7: ${key} still in flight at rest`)
+  }
+  // One authorize per mark key with an accepted hand-off on a free key, or
+  // whose authorize hung; none for a mark key only refused, or only queued
+  // behind a hung job (R217).
+  const hungSeqByKey = new Map<string, number>()
+  for (const [seq, state] of real.authorizeBySeq) {
+    if (state === 'hung') hungSeqByKey.set(model.handoffs[seq]!.conversationKey, seq)
+  }
+  const authorizedMarkKeys = new Set<string>()
+  for (const handoff of model.handoffs) {
+    if (handoff.expectedReason !== 'accepted') continue
+    const hungSeq = hungSeqByKey.get(handoff.conversationKey)
+    if (hungSeq === undefined || handoff.seq <= hungSeq) authorizedMarkKeys.add(handoff.markKey)
+    // R217: on a hung key, the jobs before the hung one ended and the jobs
+    // queued behind it never started.
+    if (hungSeq !== undefined && handoff.seq < hungSeq && !real.jobsEnded.includes(handoff.seq)) {
+      violations.push(`R217: job ${handoff.seq} before the hung job ${hungSeq} never ended`)
+    }
+    if (hungSeq !== undefined && handoff.seq > hungSeq && real.jobsStarted.includes(handoff.seq)) {
+      violations.push(`R217: job ${handoff.seq} behind the hung job ${hungSeq} started`)
+    }
+  }
+  for (const channel of S110_CHANNELS) {
+    for (const eventId of S110_EVENT_IDS) {
+      const markKey = s110MarkKey(channel, eventId)
+      const want = authorizedMarkKeys.has(markKey) ? 1 : 0
+      const got = real.authorizeCallsByMarkKey.get(markKey) ?? 0
+      if (got !== want) violations.push(`authorize calls of ${markKey}: ${got}, expected ${want}`)
+    }
+  }
+  // K-201: queue entries within the per-key and total bounds.
+  let total = 0
+  for (const [key, state] of real.internals.conversationQueues) {
+    const depth = state.queue.length + (state.running ? 1 : 0)
+    total += depth
+    if (depth > config.perConversationQueueMaxDepth) violations.push(`K-201: ${key} holds ${depth}`)
+  }
+  if (total > config.conversationQueueMaxTotal) violations.push(`K-201: queues hold ${total}`)
+  return violations
+}
+
+class S110DeliverCommand implements fc.AsyncCommand<S110Model, S110Real> {
+  constructor(
+    private readonly channel: S110Channel,
+    private readonly sender: S110Sender,
+    private readonly eventId: S110EventId
+  ) {}
+
+  check(): boolean {
+    return true
+  }
+
+  async run(_model: S110Model, real: S110Real): Promise<void> {
+    real.commandsRun.deliver += 1
+    real.deliver(this.channel, this.sender, this.eventId)
+    await s110Quiesce()
+  }
+
+  toString(): string {
+    return `SlackMessageHandoff(${this.channel},${this.sender},${this.eventId},chat)`
+  }
+}
+
+class S110RestartCommand implements fc.AsyncCommand<S110Model, S110Real> {
+  constructor(private readonly outcome: S110RestartOutcome) {}
+
+  // One restart at a time (the poll loop), and none while a key is hung or a
+  // hang is armed: restart()'s 10 s drain bound is a real timer.
+  check(model: Readonly<S110Model>): boolean {
+    return !model.restartPending && model.hungKeys.size === 0 && model.armedHangs.size === 0
+  }
+
+  async run(_model: S110Model, real: S110Real): Promise<void> {
+    real.commandsRun.restart += 1
+    real.startRestart(this.outcome)
+    await s110Quiesce()
+  }
+
+  toString(): string {
+    return `Restart(${this.outcome})`
+  }
+}
+
+class S110ResolveOneCommand implements fc.AsyncCommand<S110Model, S110Real> {
+  check(): boolean {
+    return true
+  }
+
+  async run(_model: S110Model, real: S110Real): Promise<void> {
+    real.commandsRun.resolveOne += 1
+    if (real.scheduler.count() > 0) await real.scheduler.waitOne()
+    await s110Quiesce()
+  }
+
+  toString(): string {
+    return 'ResolveOne'
+  }
+}
+
+class S110AuthorizeHangCommand implements fc.AsyncCommand<S110Model, S110Real> {
+  constructor(private readonly sender: S110Sender) {}
+
+  check(model: Readonly<S110Model>): boolean {
+    return !model.restartPending
+  }
+
+  async run(model: S110Model, real: S110Real): Promise<void> {
+    real.commandsRun.authorizeHang += 1
+    model.armedHangs.add(this.sender)
+  }
+
+  toString(): string {
+    return `AuthorizeHang(${this.sender})`
+  }
+}
+
+describe('channel-reader accept-on-enqueue model (S110)', () => {
+  it('keeps one job per key, refuses only undeliverable hand-offs and waits for the rebuild, under any answer order', async () => {
+    const savedDevMode = config.devMode
+    config.devMode = false
+    const log = vi.spyOn(console, 'log').mockImplementation(() => undefined)
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+    let runs = 0
+    const commandCounts = { deliver: 0, restart: 0, resolveOne: 0, authorizeHang: 0 }
+    const coverage = {
+      runsWithHandoffDuringRebuild: 0,
+      notDeliverable503: 0,
+      absentAdapter503: 0,
+      repeatsSkippedAsProcessed: 0,
+      runsWithConcurrentJobsOfDifferentKeys: 0,
+      hungKeys: 0,
+      idleKeyAnswersWithPendingAuthorize: 0,
+      restartsOk: 0,
+      restartsConnectFails: 0,
+      restartsResolverThrows: 0,
+    }
+    try {
+      await fc.assert(
+        fc.asyncProperty(
+          fc.scheduler(),
+          fc.commands(
+            [
+              fc
+                .tuple(
+                  fc.constantFrom(...S110_CHANNELS),
+                  fc.constantFrom(...S110_SENDERS),
+                  fc.constantFrom(...S110_EVENT_IDS)
+                )
+                .map(
+                  args => new S110DeliverCommand(...args) as fc.AsyncCommand<S110Model, S110Real>
+                ),
+              fc
+                .constantFrom(...S110_RESTART_OUTCOMES)
+                .map(
+                  outcome => new S110RestartCommand(outcome) as fc.AsyncCommand<S110Model, S110Real>
+                ),
+              // ResolveOne and the hand-off are drawn more often than a restart
+              // or a hang, so a restart settles and is followed by hand-offs.
+              fc.constant(new S110ResolveOneCommand()),
+              fc.constant(new S110ResolveOneCommand()),
+              fc.constant(new S110ResolveOneCommand()),
+              fc
+                .tuple(
+                  fc.constantFrom(...S110_CHANNELS),
+                  fc.constantFrom(...S110_SENDERS),
+                  fc.constantFrom(...S110_EVENT_IDS)
+                )
+                .map(
+                  args => new S110DeliverCommand(...args) as fc.AsyncCommand<S110Model, S110Real>
+                ),
+              fc
+                .constantFrom(...S110_SENDERS)
+                .map(
+                  sender =>
+                    new S110AuthorizeHangCommand(sender) as fc.AsyncCommand<S110Model, S110Real>
+                ),
+            ],
+            { maxCommands: S110_MAX_COMMANDS }
+          ),
+          async (s, commands) => {
+            slackBoundary.generation = 0
+            slackBoundary.authTest = null
+            slackBoundary.posts.length = 0
+            const model = s110EmptyModel()
+            const real = new S110Real(s, model)
+            try {
+              await real.initialize()
+              await fc.asyncModelRun(() => ({ model, real }), commands)
+              await s110Rest(real)
+              expect(s110ViolationsAtRest(model, real)).toEqual([])
+            } finally {
+              vi.unstubAllGlobals()
+            }
+            runs += 1
+            for (const [name, value] of Object.entries(real.commandsRun)) {
+              commandCounts[name as keyof typeof commandCounts] += value
+            }
+            if (model.handoffs.some(h => h.acceptedDuringRebuild)) {
+              coverage.runsWithHandoffDuringRebuild += 1
+            }
+            coverage.notDeliverable503 += model.handoffs.filter(
+              h => h.expectedReason === 'notDeliverable'
+            ).length
+            coverage.absentAdapter503 += model.handoffs.filter(
+              h => h.expectedReason === 'absent'
+            ).length
+            coverage.repeatsSkippedAsProcessed += real.skippedRepeats
+            if (real.maxConcurrentKeys >= 2) coverage.runsWithConcurrentJobsOfDifferentKeys += 1
+            coverage.hungKeys += model.hungKeys.size
+            coverage.idleKeyAnswersWithPendingAuthorize += model.handoffs.filter(
+              h => h.idleFresh && h.authorizePendingAtAnswer
+            ).length
+            coverage.restartsOk += model.restarts.filter(r => r.outcome === 'ok').length
+            coverage.restartsConnectFails += model.restarts.filter(
+              r => r.outcome === 'connectFails'
+            ).length
+            coverage.restartsResolverThrows += model.restarts.filter(
+              r => r.outcome === 'resolverThrows'
+            ).length
+          }
+        ),
+        { numRuns: S110_NUM_RUNS, seed: S110_SEED }
+      )
+    } finally {
+      config.devMode = savedDevMode
+      slackBoundary.authTest = null
+      log.mockRestore()
+      warn.mockRestore()
+      error.mockRestore()
+    }
+    // Reproducibility and volume: the seed, the run count and the witnesses.
+    process.stdout.write(
+      `S110 seed=${S110_SEED} numRuns=${S110_NUM_RUNS} runs=${runs} commands=${JSON.stringify(commandCounts)} coverage=${JSON.stringify(coverage)}\n`
+    )
+    expect(runs).toBe(S110_NUM_RUNS)
+    for (const [name, value] of Object.entries(commandCounts)) {
+      expect(value, `command ${name}`).toBeGreaterThan(0)
+    }
+    for (const [name, value] of Object.entries(coverage)) {
+      expect(value, `coverage ${name}`).toBeGreaterThan(0)
+    }
+  }, 180_000)
 })
