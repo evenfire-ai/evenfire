@@ -599,7 +599,18 @@ describe('ChannelReader.initializeAdapters per-CC credentials', () => {
     })
 
     await reader.initializeAdapters(await resolveThroughReader(reader, [ccNoCreds]))
+    expect(resolver.resolve).toHaveBeenCalledTimes(1)
+    expect(resolver.resolve).toHaveBeenCalledWith(ccNoCreds)
     expect(telegramConnect).not.toHaveBeenCalled()
+
+    // Liveness witness: the same reader connects this adapter once cc-x has a token.
+    await reader.initializeAdapters(
+      new Map([['cc-x', { telegramBotToken: 'fixture-telegram-token' }]])
+    )
+    expect(telegramConnect).toHaveBeenCalledTimes(1)
+    expect(telegramConnect).toHaveBeenCalledWith(
+      expect.objectContaining({ telegramBotToken: 'fixture-telegram-token' })
+    )
   })
 
   it('does NOT warn when multiple CCs reference the same Secret (same token)', async () => {
