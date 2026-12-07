@@ -385,7 +385,14 @@ type ChannelReaderSnapshot = {
 type ChannelSecretConditionInput = {
   snapshot: ChannelReaderSnapshot
   rbacFailed: boolean
-  /** Undefined when the revision was not computed or the Deployment step failed after it. */
+  /**
+   * Secret names whose read answered 404 in this turn. Undefined when the turn
+   * has no such verdict: RBAC failed, or (in a reconcile) the revision or the
+   * Deployment step threw. A revision patch passes the computed set even when
+   * its Deployment patch throws. While undefined and RBAC did not fail,
+   * channels that name a Secret get no verdict (logged) and the
+   * unavailable-credentials gauge is left unchanged.
+   */
   notFoundSecretNames: ReadonlySet<string> | undefined
 }
 
@@ -675,18 +682,21 @@ type HostReconcilerDeps = {
    */
   hostFrontsOAuthServer?: HostFrontsOAuthServerFn
   /**
-   * Count CommunicationChannels referencing this Host. Used by
-   * `buildChannelReaderDeployment` to compute `spec.replicas`
-   * (0 when no CCs, 1 when 1+). Wired by `McpServerWatcher` from
-   * its `communicationChannels` cache. Default returns 0 — Hosts
-   * without a wired counter scale to replicas=0.
+   * Count CommunicationChannels referencing this Host. Read by
+   * `hasChannelIngress` and by the stateless lifecycle checks; reader replicas
+   * come from the pass's reader snapshot (`takeReaderSnapshot`), not from this
+   * count. Wired by `McpServerWatcher` from its `communicationChannels` cache.
+   * Default returns 0.
    */
   countCommunicationChannels?: (hostName: string) => number
   /**
    * Find every CommunicationChannel whose `spec.hostRef` equals the given
-   * host name. Used by `patchChannelReaderRevisionAnnotation` to discover
-   * which Secret(s) a host depends on. Wired by `McpServerWatcher` from
-   * its `communicationChannels` cache.
+   * host name. Read only by `takeReaderSnapshot`: in a reconcile that snapshot
+   * drives the reader's RBAC, credentials revision, replica count and
+   * per-channel `SecretResolved` conditions; in
+   * `patchChannelReaderRevisionAnnotation` it drives the RBAC, the revision and
+   * the conditions. Wired by `McpServerWatcher` from its
+   * `communicationChannels` cache.
    */
   findCommunicationChannelsByHostRef?: (host: string) => CommunicationChannelCRD[]
   /**
@@ -698,10 +708,12 @@ type HostReconcilerDeps = {
   findCommunicationChannelsByCredentialsSecretName?: (name: string) => CommunicationChannelCRD[]
   /**
    * Returns true once the McpServerWatcher has completed its CC
-   * initial-list startup block. While it is false HostReconciler writes no
-   * channel-reader RBAC, Deployment or channel condition, because an empty
-   * cache (startup, or after a CC-load failure) would revoke every Secret
-   * grant and scale the reader to 0. Default returns false until wired.
+   * initial-list startup block. While it is false HostReconciler creates or
+   * updates no channel-reader RBAC or Deployment, patches no revision and
+   * writes no SecretResolved condition (runtime teardown still deletes them),
+   * because an empty cache (startup, or after a CC-load failure) would revoke
+   * every Secret grant and scale the reader to 0. Default returns false until
+   * wired.
    */
   isCommunicationChannelCacheSynced?: () => boolean
   infrastructureTelemetryReporter?: InfrastructureTelemetryReporter
@@ -784,8 +796,10 @@ export class HostReconciler {
   private readonly infrastructureTelemetryReporter?: InfrastructureTelemetryReporter
   private readonly administrativeOutcomeReporter?: AdministrativeOutcomeReporter
   private readonly gfsTokenLifecycleEvidence = new Map<string, GfsTokenLifecycleOutcome>()
-  // Whether the CC cache initial-list has completed. Defaults to false, which
-  // holds every channel-reader write until McpServerWatcher wires it.
+  // Whether the CC cache initial-list has completed. Defaults to false: until
+  // McpServerWatcher wires it, HostReconciler creates or updates no reader RBAC
+  // or Deployment, patches no revision and writes no SecretResolved condition
+  // (runtime teardown still deletes them).
   private ccCacheSyncedFn: () => boolean = () => false
   /**
    * Resolve the current cached Host object by name. Wired by McpServerWatcher
@@ -1149,9 +1163,8 @@ export class HostReconciler {
   }
 
   /**
-   * Late-bound setter for the host-ref lookup used by
-   * `patchChannelReaderRevisionAnnotation` to discover Secret(s) referenced
-   * by a host's CCs. Wired by `McpServerWatcher` from its
+   * Late-bound setter for the host-ref lookup that `takeReaderSnapshot` reads.
+   * Wired by `McpServerWatcher` from its
    * `communicationChannels` cache. Pattern mirrors setCountCommunicationChannels.
    */
   setFindCommunicationChannelsByHostRef(fn: (host: string) => CommunicationChannelCRD[]): void {
@@ -6611,8 +6624,10 @@ export class HostReconciler {
     //
     // One snapshot of the Host's CommunicationChannels drives the RBAC, the
     // revision, the replica count and the per-channel conditions of this pass.
-    // While the cache is not authoritative nothing reader-side is written: an
-    // empty inventory would revoke every Secret grant and scale the reader to 0.
+    // While the cache is not authoritative this block creates or updates no
+    // reader RBAC or Deployment and writes no SecretResolved condition (the
+    // Service below and the egress NetworkPolicy above are reconciled): an empty
+    // inventory would revoke every Secret grant and scale the reader to 0.
     const readerSnapshot = this.takeReaderSnapshot(host.name)
     const channelReaderFailures: unknown[] = []
     try {
