@@ -93,6 +93,8 @@ export function ApprovalChannelsContent() {
     setBusy(true)
     setPreferredEditError('')
     try {
+      // Only the channel is named, so the server keeps the stored fallback even
+      // when another device changed it after this page loaded.
       const next = await updateNotificationPreferences({
         preferredMedium:
           preferredMedium === 'telegram' ||
@@ -101,7 +103,6 @@ export function ApprovalChannelsContent() {
             ? preferredMedium
             : null,
         preferredAccountId,
-        channelFallbackEnabled: preferences.channelFallbackEnabled,
       })
       setPreferences(next)
       setEditingPreferred(false)
@@ -112,11 +113,9 @@ export function ApprovalChannelsContent() {
     } catch (err) {
       const message = err instanceof Error ? err.message : ''
       setPreferredEditError(
-        message.includes('channel_fallback_opt_in_required')
-          ? 'Your notification settings changed since this page loaded. Cancel, refresh the page, and try again.'
-          : message.includes('preferred_account_not_found')
-            ? 'That channel is no longer available. Pick another or leave Automatic.'
-            : 'Could not update the preferred channel.'
+        message.includes('preferred_account_not_found')
+          ? 'That channel is no longer available. Pick another or leave Automatic.'
+          : 'Could not update the preferred channel.'
       )
     } finally {
       setBusy(false)
