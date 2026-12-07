@@ -286,6 +286,15 @@ export class SlackAdapter implements ChannelAdapter {
     this.resetConnectionState()
   }
 
+  /**
+   * True once `connect` has a client that passed `auth.test`: a failed or
+   * skipped connect and `disconnect` leave `client` null, and every send
+   * needs it. A token revoked after a successful connect is not seen here.
+   */
+  canDeliver(): boolean {
+    return this.client !== null
+  }
+
   // Slack messages reach the reader through the webhook hand-off
   // (handleSlackHandoff); the adapter does not poll Slack.
   async fetchMessages(

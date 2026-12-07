@@ -1586,6 +1586,18 @@ export class ChannelReader {
     return `${msg.channelType}:${normalizeSessionChannelId(msg.channelType, msg.channelId)}:${msg.sender}`
   }
 
+  /**
+   * Whether a Slack or Teams message hand-off may be enqueued. While
+   * restart() rebuilds the adapters it may: its job waits for the rebuild.
+   * Otherwise the adapter that resolves for the message must be able to
+   * deliver; with none, or one that cannot, the hand-off is refused before
+   * anything is queued. An adapter without `canDeliver` counts as unable.
+   */
+  private canEnqueueHandoff(msg: Message): boolean {
+    if (this.adapterRebuild) return true
+    return this.adapterForMessage(msg)?.canDeliver?.() === true
+  }
+
   private enqueueConversationMessage(msg: Message): SlackHandoffResponse {
     const key = this.conversationQueueKey(msg)
     const maxDepth = config.perConversationQueueMaxDepth
@@ -1746,6 +1758,9 @@ export class ChannelReader {
         )
         return { ok: true }
       }
+      if (!this.canEnqueueHandoff(message)) {
+        return { ok: false, status: 503, error: 'slack_adapter_unavailable' }
+      }
       return this.enqueueConversationMessage(message)
     }
 
@@ -1768,6 +1783,9 @@ export class ChannelReader {
       if (request.workflowRunId) {
         await this.deliverProviderWorkflowResult(message, request.workflowRunId)
         return { ok: true }
+      }
+      if (!this.canEnqueueHandoff(message)) {
+        return { ok: false, status: 503, error: 'teams_adapter_unavailable' }
       }
       return this.enqueueConversationMessage(message)
     }
