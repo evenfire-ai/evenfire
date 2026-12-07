@@ -202,6 +202,17 @@ describe('X206 consumes no limiter bucket before provider authentication', () =>
     })
   }
 
+  /** Sends `remaining` authenticated messages, all accepted, then one more, refused 429. */
+  async function spendRemainingTeamsBudget(
+    target: FakeTeamsTarget,
+    remaining: number
+  ): Promise<void> {
+    for (let request = 0; request < remaining; request += 1) {
+      expect(await deliverTeams(target, teamsMessage(nextActivityId()), true)).toEqual(ACCEPTED)
+    }
+    expect(await deliverTeams(target, teamsMessage(nextActivityId()), true)).toEqual(RATE_LIMITED)
+  }
+
   function resolveCallsFor(target: FakeTeamsTarget): number {
     return controlApi.teamsResolveCalls.filter(id => id === target.targetId).length
   }
@@ -291,6 +302,9 @@ describe('X206 consumes no limiter bucket before provider authentication', () =>
     expect(resolveCallsFor(TARGET_UNAUTHENTICATED)).toBe(MAX + 3)
     await waitForHandoffs(channelReader, 1)
     expect(handoffsTo(TARGET_UNAUTHENTICATED)).toHaveLength(1)
+
+    // The limiter is live for this target: the whole budget was left, and no more.
+    await spendRemainingTeamsBudget(TARGET_UNAUTHENTICATED, MAX - 1)
   })
 
   // (2) R238, R240 (a fixed forwarded address).
@@ -308,6 +322,11 @@ describe('X206 consumes no limiter bucket before provider authentication', () =>
         TELEGRAM_DECIDED
       )
     }
+    expect(mcpHost.decisions).toHaveLength(MAX)
+    // The limiter is live: the request past the budget is refused.
+    expect(await deliverTelegram('tg-real-past', TELEGRAM_SECRET, '198.51.100.7')).toEqual(
+      RATE_LIMITED
+    )
     expect(mcpHost.decisions).toHaveLength(MAX)
   })
 
@@ -369,6 +388,9 @@ describe('X206 consumes no limiter bucket before provider authentication', () =>
     expect(resolveCallsFor(TARGET_OVERSIZE)).toBe(1)
     await waitForHandoffs(channelReader, 1)
     expect(handoffsTo(TARGET_OVERSIZE)).toHaveLength(1)
+
+    // The limiter is live for this target: the whole budget was left, and no more.
+    await spendRemainingTeamsBudget(TARGET_OVERSIZE, MAX - 1)
   })
 
   // (6) R241, R236: regression, unchanged from D.
