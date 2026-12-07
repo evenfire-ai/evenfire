@@ -4195,46 +4195,101 @@ describe('GfsBrowser', () => {
       getByPath: async () => null,
     }
     const links = buildGfsResourceLinks(PROFILE_UI_BASE, folder.gfsUri)
+    const other = listedFolder('66666666-6666-6666-6666-666666666666', 'other', '/other', 1)
+
+    /**
+     * Serve `/api/v1/gfs/resolve` through the real control-ui client over a
+     * fetch that answers with control-api's own route producer, so success and
+     * failure reach the dialog exactly as the backend emits them.
+     */
+    function renderWithResolve() {
+      const streamFetch = globalThis.fetch
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+          const url = new URL(String(input), 'http://control-ui.test')
+          if (!url.pathname.endsWith('/api/v1/gfs/resolve')) return streamFetch(input, init)
+          const result = await resolveUriToHttp(
+            resolveStore,
+            url.searchParams.get('uri') ?? undefined
+          )
+          return new Response(JSON.stringify(result.body), {
+            status: result.status,
+            headers: { 'content-type': 'application/json' },
+          })
+        })
+      )
+      mockApiGet.mockImplementation(
+        async (
+          path: string,
+          query?: Record<string, string | undefined>,
+          options?: Parameters<typeof actualApi.apiGet>[2]
+        ) => {
+          if (path === '/api/v1/gfs/tree') return { items: [other], nextCursor: null }
+          if (path === '/api/v1/gfs/resolve') return actualApi.apiGet(path, query, options)
+          return { items: [], nextCursor: null }
+        }
+      )
+      renderBrowser()
+    }
+
+    async function openLinkDialog() {
+      fireEvent.click(await screen.findByRole('button', { name: 'other' }))
+      const breadcrumb = screen.getByRole('navigation', { name: 'Breadcrumb' })
+      fireEvent.click(await within(breadcrumb).findByRole('button', { name: 'Actions for other' }))
+      fireEvent.click(screen.getByRole('menuitem', { name: 'Open EvenDrive link' }))
+      const dialog = await screen.findByRole('dialog', { name: 'Open EvenDrive link' })
+      return { breadcrumb, dialog }
+    }
+
+    function submitLink(dialog: HTMLElement, pasted: string) {
+      fireEvent.change(within(dialog).getByLabelText('EvenDrive link'), {
+        target: { value: pasted },
+      })
+      fireEvent.click(within(dialog).getByRole('button', { name: 'Open' }))
+    }
 
     it.each([
       ['gfs:// ID', folder.gfsUri],
       ['Profile UI web link', links.webLink],
       ['evenfire:// link', links.deepLink],
     ])('opens the folder from a pasted %s', async (_label, pasted) => {
-      const other = listedFolder('66666666-6666-6666-6666-666666666666', 'other', '/other', 1)
-      mockApiGet.mockImplementation(
-        async (path: string, query?: Record<string, string | undefined>) => {
-          if (path === '/api/v1/gfs/tree') return { items: [other], nextCursor: null }
-          if (path === '/api/v1/gfs/resolve') {
-            const result = await resolveUriToHttp(resolveStore, query?.uri)
-            if (result.status !== 200) throw new Error(`resolve ${result.status}`)
-            return result.body
-          }
-          return { items: [], nextCursor: null }
-        }
-      )
-      renderBrowser()
+      renderWithResolve()
 
-      fireEvent.click(await screen.findByRole('button', { name: 'other' }))
-      const breadcrumb = screen.getByRole('navigation', { name: 'Breadcrumb' })
-      fireEvent.click(await within(breadcrumb).findByRole('button', { name: 'Actions for other' }))
-      fireEvent.click(screen.getByRole('menuitem', { name: 'Open EvenDrive link' }))
-      const dialog = await screen.findByRole('dialog', { name: 'Open EvenDrive link' })
+      const { breadcrumb, dialog } = await openLinkDialog()
       expect(dialog.textContent).toContain('web link')
       expect(dialog.textContent).toContain('evenfire://')
       expect(within(dialog).getByLabelText('EvenDrive link').getAttribute('placeholder')).toContain(
         '/open/files?uri='
       )
-      fireEvent.change(within(dialog).getByLabelText('EvenDrive link'), {
-        target: { value: pasted },
-      })
-      fireEvent.click(within(dialog).getByRole('button', { name: 'Open' }))
+      submitLink(dialog, pasted)
 
       await waitFor(() =>
         expect(within(breadcrumb).getByRole('button', { name: 'shared' })).toBeTruthy()
       )
       expect(mockApiGet).toHaveBeenCalledWith('/api/v1/gfs/resolve', { uri: pasted })
       expect(screen.queryByRole('dialog', { name: 'Open EvenDrive link' })).toBeNull()
+    })
+
+    it.each([
+      // The link parser rejects extra query parameters, so resolve answers 400.
+      ['a web link with extra parameters', `${links.webLink}&utm_source=chat`],
+      // A well-formed link to a resource the drive does not have answers 404.
+      [
+        'a web link to a missing resource',
+        buildGfsResourceLinks(PROFILE_UI_BASE, `gfs://main/${'7'.repeat(32)}`).webLink,
+      ],
+    ])('keeps the dialog open with an error when resolve rejects %s', async (_label, pasted) => {
+      renderWithResolve()
+
+      const { breadcrumb, dialog } = await openLinkDialog()
+      submitLink(dialog, pasted)
+
+      expect(await within(dialog).findByRole('alert')).toBeTruthy()
+      expect(screen.getByRole('dialog', { name: 'Open EvenDrive link' })).toBe(dialog)
+      expect(within(dialog).getByRole('button', { name: 'Open' })).toBeTruthy()
+      expect(within(breadcrumb).queryByRole('button', { name: 'shared' })).toBeNull()
+      expect(within(breadcrumb).getByRole('button', { name: 'other' })).toBeTruthy()
     })
   })
 })
