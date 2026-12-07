@@ -1,0 +1,234 @@
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
+import express from 'express'
+import { randomBytes } from 'node:crypto'
+import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
+import { Pool } from 'pg'
+import request from 'supertest'
+import { type DbClient, initDb } from '../src/db.js'
+import { clerumErrorHandler } from '../src/http/errorHandler.js'
+import { createUserApprovalRequestsRoutes } from '../src/routes/mcp-host/user-approval-requests.routes.js'
+import { DirectRunAttributionBindingService } from '../src/services/tracing/directRunAttributionBindingService.js'
+import { issueMcpHostControlJwt } from '../src/utils/auth/mcpHostJwtToken.js'
+import { endPoolAndWaitForClients } from './helpers/realPostgresTeardown.js'
+import { MockGateway } from './mockGateway.js'
+import './realPostgres.requirement.ts'
+
+// Slack delivery claim round trip, control-api hop, on real PostgreSQL. The
+// claim request replayed here is the one mcp-host sends for the body
+// channel-reader posts, and the queued approval carries the provider binding
+// the workflow trigger tool writes; all three are captured by their producers'
+// tests in tests/contracts/workflow-approval-claim-requests.json. The replay
+// must reach the claim route under the production mount path, pass the check
+// that the polling Host owns the CommunicationChannel, and claim the delivery
+// through the approver's identity in the binding workspace.
+
+type ClaimContract = {
+  slackChannelPoll: {
+    scenario: {
+      communicationChannel: { namespace: string; name: string; hostRef: string }
+      providerUserId: string
+    }
+    providerBinding: Record<string, unknown>
+    channelReaderClaim: { body: { hostRef: string } }
+    controlApiClaim: { method: string; path: string; search: string }
+  }
+}
+
+const contract = JSON.parse(
+  readFileSync(
+    resolve(__dirname, '../../tests/contracts/workflow-approval-claim-requests.json'),
+    'utf8'
+  )
+) as ClaimContract
+
+const routeTestState = vi.hoisted(() => ({ databasePool: null as unknown }))
+
+vi.mock('../src/db.js', async importOriginal => {
+  const actual = await importOriginal<typeof import('../src/db.js')>()
+  const testPool = new Proxy(
+    {},
+    {
+      get(_target, property) {
+        const target = routeTestState.databasePool
+        if (!target || typeof target !== 'object') {
+          throw new Error('realpg_test_database_pool_not_bound')
+        }
+        const value = Reflect.get(target, property, target)
+        return typeof value === 'function' ? value.bind(target) : value
+      },
+    }
+  )
+  return {
+    ...actual,
+    pool: testPool,
+    corePool: testPool,
+    rateLimitPool: testPool,
+    withTransaction: <T>(work: (db: DbClient) => Promise<T>) =>
+      actual.withTransaction(work, testPool as unknown as Pool),
+  }
+})
+
+const adminUrl = process.env.CONTROL_API_REAL_PG_ADMIN_URL
+const describeRealPostgres = adminUrl ? describe : describe.skip
+
+function databaseUrl(baseUrl: string, database: string): string {
+  const url = new URL(baseUrl)
+  url.pathname = `/${database}`
+  return url.toString()
+}
+
+const SANDBOX_NS = 'sandbox-recipes'
+
+describeRealPostgres('Slack delivery claim round trip: control-api replay', () => {
+  let adminPool: Pool
+  let pool: Pool
+  const database = `ndq_claim_round_trip_${randomBytes(6).toString('hex')}`
+
+  beforeAll(async () => {
+    adminPool = new Pool({ connectionString: adminUrl })
+    await adminPool.query(`CREATE DATABASE "${database}"`)
+    pool = new Pool({ connectionString: databaseUrl(adminUrl!, database) })
+    routeTestState.databasePool = pool
+    await initDb({ connect: () => pool.connect() })
+  })
+
+  afterAll(async () => {
+    try {
+      if (pool) await endPoolAndWaitForClients(pool)
+      await adminPool.query(`DROP DATABASE IF EXISTS "${database}"`)
+    } finally {
+      await adminPool?.end()
+    }
+  })
+
+  function routeApp(gateway: MockGateway) {
+    const app = express()
+    app.use(express.json())
+    // Mounted under the same prefix app.ts gives the API router.
+    app.use(
+      '/api/v1',
+      createUserApprovalRequestsRoutes(
+        gateway as never,
+        new DirectRunAttributionBindingService(async work => {
+          const client = await pool.connect()
+          try {
+            return await work(client)
+          } finally {
+            client.release()
+          }
+        })
+      )
+    )
+    app.use(clerumErrorHandler)
+    return app
+  }
+
+  async function gatewayWithChannelOwnedBy(hostRef: string): Promise<MockGateway> {
+    const { namespace, name } = contract.slackChannelPoll.scenario.communicationChannel
+    const gateway = new MockGateway()
+    await gateway.createResource(
+      'communicationchannels',
+      { metadata: { name }, spec: { hostRef } },
+      namespace
+    )
+    return gateway
+  }
+
+  /** Queues one approval.requested delivery for a user with a Slack identity. */
+  async function queuedDelivery(pollingHostRef: string): Promise<string> {
+    const { providerBinding, scenario } = contract.slackChannelPoll
+    const user = await pool.query<{ id: string }>(
+      `INSERT INTO users (email) VALUES ($1) RETURNING id`,
+      [`approver-${randomBytes(4).toString('hex')}@fixture.example.test`]
+    )
+    const userId = user.rows[0].id
+    await pool.query(
+      `INSERT INTO external_channel_identities
+         (user_id, medium, provider_scope_id, provider_account_id, origin)
+       VALUES ($1, 'slack', $2, $3, 'email')`,
+      [userId, providerBinding.providerWorkspaceId, scenario.providerUserId]
+    )
+    const metadata = { workflowTrigger: { providerBinding } }
+    const approval = await pool.query<{ id: string }>(
+      `INSERT INTO workflow_approval_requests
+         (recipe_namespace, recipe_name, expires_at, status, target_user_id, payload, idempotency_key)
+       VALUES ($1, 'recipe', now() + INTERVAL '1 hour', 'pending', $2, $3, $4)
+       RETURNING id`,
+      [SANDBOX_NS, userId, JSON.stringify({ metadata }), `idem-${randomBytes(4).toString('hex')}`]
+    )
+    const approvalRequestId = approval.rows[0].id
+    await pool.query(
+      `INSERT INTO workflow_approval_trigger_intents
+         (approval_request_id, trigger_namespace, trigger_name, trigger_caller_key)
+       VALUES ($1, $2, 'recipe', $3)`,
+      [approvalRequestId, SANDBOX_NS, pollingHostRef]
+    )
+    // Same payload shape notificationEmitter.ts writes for approval.requested.
+    const delivery = await pool.query<{ id: string }>(
+      `INSERT INTO notification_deliveries (event_type, dedupe_key, audience, payload, status)
+       VALUES ('approval.requested', $1, $2, $3, 'queued')
+       RETURNING id`,
+      [
+        `dedupe-${randomBytes(4).toString('hex')}`,
+        JSON.stringify({ userId }),
+        JSON.stringify({ approvalRequestId, metadata }),
+      ]
+    )
+    return delivery.rows[0].id
+  }
+
+  async function deliveryRow(id: string) {
+    const { rows } = await pool.query<{ status: string; attempts: number }>(
+      `SELECT status, attempts FROM notification_deliveries WHERE id = $1`,
+      [id]
+    )
+    return rows[0]
+  }
+
+  it('the captured claim request claims the delivery only for the Host that owns the polled CommunicationChannel', async () => {
+    const { channelReaderClaim, controlApiClaim, scenario } = contract.slackChannelPoll
+    // mcp-host sends no hostRef: control-api takes the polling Host from the
+    // control token, which the Host whose channel-reader posted the body holds.
+    const pollingHostRef = channelReaderClaim.body.hostRef
+    expect(controlApiClaim.method).toBe('GET')
+    const token = issueMcpHostControlJwt(SANDBOX_NS, 'source-recipe', [pollingHostRef], {
+      scopes: ['workflow:approval:resolve'],
+    }).token
+    const deliveryId = await queuedDelivery(pollingHostRef)
+    const replay = (gateway: MockGateway) =>
+      request(routeApp(gateway))
+        .get(`${controlApiClaim.path}${controlApiClaim.search}`)
+        .set('Authorization', `Bearer ${token}`)
+
+    // The channel's spec.hostRef names another Host: refused, nothing claimed.
+    const foreignGateway = await gatewayWithChannelOwnedBy('other-host')
+    const foreignRead = vi.spyOn(foreignGateway, 'getResource')
+    const refused = await replay(foreignGateway)
+    expect(refused.status).toBe(403)
+    expect(refused.body).toEqual({ error: 'communication_channel_access_denied' })
+    expect(foreignRead).toHaveBeenCalledTimes(1)
+    expect(foreignRead).toHaveBeenLastCalledWith(
+      'communicationchannels',
+      scenario.communicationChannel.name,
+      scenario.communicationChannel.namespace
+    )
+    expect(await deliveryRow(deliveryId)).toEqual({ status: 'queued', attempts: 0 })
+
+    // Witness: the same request from the owning Host claims the row left queued.
+    const ownerGateway = await gatewayWithChannelOwnedBy(pollingHostRef)
+    const ownerRead = vi.spyOn(ownerGateway, 'getResource')
+    const claimed = await replay(ownerGateway)
+    expect(claimed.status).toBe(200)
+    expect(ownerRead).toHaveBeenCalledTimes(1)
+    const deliveries = claimed.body.deliveries as Array<Record<string, unknown>>
+    expect(deliveries.map(delivery => delivery.id)).toEqual([deliveryId])
+    expect(deliveries[0]).toMatchObject({
+      medium: 'slack',
+      eventType: 'approval.requested',
+      providerUserId: 'U123',
+      providerChannelId: 'C123',
+      providerWorkspaceId: 'T123',
+    })
+  })
+})
