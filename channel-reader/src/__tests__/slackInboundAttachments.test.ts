@@ -6,7 +6,12 @@ import path from 'node:path'
 import { SlackAdapter } from '../channels/slack'
 import { type SlackMessageHandoff, createChannelReaderHandoffServer } from '../handoffServer'
 import { ChannelReader, type ChannelReaderOptions } from '../main'
-import type { Message, ProviderAttachmentDescriptorV1 } from '../types'
+import {
+  adapterTestChannel,
+  channelAdapterKey,
+  channelCredentials,
+} from '../testSupport/channelAdapterBinding'
+import type { ChannelAdapter, Message, ProviderAttachmentDescriptorV1 } from '../types'
 
 const slackState = vi.hoisted(() => ({
   instances: [] as Array<{
@@ -118,6 +123,33 @@ const PROVIDER_TARGET = {
   communicationChannelName: 'slack-cc',
 }
 
+/** The CommunicationChannel PROVIDER_TARGET names, in the handoffs' workspace. */
+const SLACK_CC = adapterTestChannel('slack', PROVIDER_TARGET.communicationChannelName, {
+  namespace: PROVIDER_TARGET.communicationChannelNamespace,
+  hostRef: PROVIDER_TARGET.hostRef,
+  spec: { slackSettings: { workspaceId: 'T123' } },
+})
+/** The per-channel adapter key initializeAdapters binds SLACK_CC to. */
+const SLACK_CC_ADAPTER_KEY = channelAdapterKey('slack', SLACK_CC)
+
+/**
+ * A reader with SLACK_CC bound to `adapter`, as the production adapter pass
+ * binds it. `initializeAdapters` connects the adapter, so the test does not.
+ */
+async function slackCcReader(
+  adapter: ChannelAdapter,
+  rpc: NonNullable<ChannelReaderOptions['rpcClient']>
+): Promise<ChannelReader> {
+  const reader = new ChannelReader({
+    rpcClient: rpc,
+    notificationDeliveryClient: null,
+    adapters: new Map([[SLACK_CC_ADAPTER_KEY, adapter]]),
+    channels: [SLACK_CC],
+  })
+  await reader.initializeAdapters(channelCredentials([SLACK_CC]))
+  return reader
+}
+
 function makeRpc(overrides: Partial<NonNullable<ChannelReaderOptions['rpcClient']>> = {}) {
   return {
     healthCheck: vi.fn(async () => true),
@@ -166,7 +198,8 @@ afterEach(() => {
 describe('Slack inbound attachments (X7)', () => {
   it('S9 · two message handoffs of one post run once', async () => {
     const adapter = new SlackAdapter(null)
-    await adapter.connect({ slackBotToken: SLACK_TOKEN })
+    const rpc = makeRpc()
+    const reader = await slackCcReader(adapter, rpc)
 
     const pdfBytes = Buffer.from('%PDF-1.7 quarterly report')
     vi.stubGlobal(
@@ -174,13 +207,6 @@ describe('Slack inbound attachments (X7)', () => {
       vi.fn(async () => new Response(new Uint8Array(pdfBytes), { status: 200 }))
     )
     const warn = vi.spyOn(console, 'warn')
-
-    const rpc = makeRpc()
-    const reader = new ChannelReader({
-      rpcClient: rpc,
-      notificationDeliveryClient: null,
-      adapters: new Map([['slack', adapter]]),
-    })
 
     // One post with a file, delivered by one webhook replica.
     const withFile: SlackMessageHandoff = {
@@ -291,7 +317,8 @@ describe('Slack inbound attachments (X7)', () => {
 
   it('S11 · detects_missing_files_read_scope_and_signin_html', async () => {
     const adapter = new SlackAdapter(null)
-    await adapter.connect({ slackBotToken: SLACK_TOKEN })
+    const rpc = makeRpc()
+    const reader = await slackCcReader(adapter, rpc)
     // The second client is the bounded files.info client (R2-L1).
     const client = slackState.instances[1]!
 
@@ -371,13 +398,6 @@ describe('Slack inbound attachments (X7)', () => {
         },
       },
     ]
-
-    const rpc = makeRpc()
-    const reader = new ChannelReader({
-      rpcClient: rpc,
-      notificationDeliveryClient: null,
-      adapters: new Map([['slack', adapter]]),
-    })
 
     await reader.handleSlackHandoff({
       kind: 'slack.attachment-message.v1',
@@ -487,7 +507,6 @@ describe('Slack inbound attachments (X7)', () => {
 
   it('S55 · handles_slack_replyInThreads_dm_and_channel_thread_continuity', async () => {
     const adapter = new SlackAdapter(null)
-    await adapter.connect({ slackBotToken: SLACK_TOKEN })
 
     const callOrder: string[] = []
     let resolveSlowDownload!: () => void
@@ -523,22 +542,29 @@ describe('Slack inbound attachments (X7)', () => {
       }),
     })
 
+    const channels = [
+      {
+        name: 'slack-cc',
+        namespace: 'channels',
+        spec: {
+          hostRef: 'test-host',
+          slackSettings: { workspaceId: 'T123', replyInThreads: true },
+          // initializeAdapters validates each group: it names its senders.
+          slack: [
+            { channelId: 'C123', workspaceId: 'T123', userIds: ['U1'] },
+            { channelId: 'D999', workspaceId: 'T123', userIds: ['U1'] },
+          ],
+        },
+      },
+    ]
     const reader = new ChannelReader({
       rpcClient: rpc,
       notificationDeliveryClient: null,
-      adapters: new Map([['slack', adapter]]),
-      channels: [
-        {
-          name: 'slack-cc',
-          namespace: 'channels',
-          spec: {
-            hostRef: 'test-host',
-            slackSettings: { workspaceId: 'T123', replyInThreads: true },
-            slack: [{ channelId: 'C123' }, { channelId: 'D999' }],
-          },
-        },
-      ],
+      adapters: new Map([[SLACK_CC_ADAPTER_KEY, adapter]]),
+      channels,
     })
+    // Bind slack-cc to the injected adapter, as the production adapter pass does.
+    await reader.initializeAdapters(channelCredentials(channels))
 
     // (a) Slack DM (`D999`) with replyInThreads: true -> m1 (PDF, slow) + m2 (fast follow-up)
     await reader.handleSlackHandoff({
@@ -643,7 +669,6 @@ describe('Slack inbound attachments (X7)', () => {
 
   it('S56 · ingests_thread_message_files_when_replyInThreads_false', async () => {
     const adapter = new SlackAdapter(null)
-    await adapter.connect({ slackBotToken: SLACK_TOKEN })
 
     const reportBytes = Buffer.from('%PDF-1.7 thread report')
     vi.stubGlobal(
@@ -659,22 +684,26 @@ describe('Slack inbound attachments (X7)', () => {
       }),
     })
 
+    const channels = [
+      {
+        name: 'slack-cc',
+        namespace: 'channels',
+        spec: {
+          hostRef: 'test-host',
+          slackSettings: { workspaceId: 'T123', replyInThreads: false },
+          // initializeAdapters validates each group: it names its senders.
+          slack: [{ channelId: 'C123', workspaceId: 'T123', userIds: ['U1'] }],
+        },
+      },
+    ]
     const reader = new ChannelReader({
       rpcClient: rpc,
       notificationDeliveryClient: null,
-      adapters: new Map([['slack', adapter]]),
-      channels: [
-        {
-          name: 'slack-cc',
-          namespace: 'channels',
-          spec: {
-            hostRef: 'test-host',
-            slackSettings: { workspaceId: 'T123', replyInThreads: false },
-            slack: [{ channelId: 'C123' }],
-          },
-        },
-      ],
+      adapters: new Map([[SLACK_CC_ADAPTER_KEY, adapter]]),
+      channels,
     })
+    // Bind slack-cc to the injected adapter, as the production adapter pass does.
+    await reader.initializeAdapters(channelCredentials(channels))
 
     await reader.handleSlackHandoff({
       kind: 'slack.attachment-message.v1',
@@ -715,8 +744,6 @@ describe('Slack inbound attachments (X7)', () => {
 
   it('S59 · allows_consecutive_block_actions_approvals_on_reused_status_bubble', async () => {
     const adapter = new SlackAdapter(null)
-    await adapter.connect({ slackBotToken: SLACK_TOKEN })
-    const client = slackState.instances[0]!
 
     let resultFetchCount = 0
     const rpc = makeRpc({
@@ -740,11 +767,8 @@ describe('Slack inbound attachments (X7)', () => {
       }),
     })
 
-    const reader = new ChannelReader({
-      rpcClient: rpc,
-      notificationDeliveryClient: null,
-      adapters: new Map([['slack', adapter]]),
-    })
+    const reader = await slackCcReader(adapter, rpc)
+    const client = slackState.instances[0]!
 
     const extractApproveValue = (callIndex: number): string => {
       const updateArg = client.chat.update.mock.calls[callIndex]?.[0] as
@@ -943,13 +967,8 @@ const PROVIDER_EVENT_DEDUPE_TTL_MS = 10 * 60 * 1000
 
 async function connectedSlackReader() {
   const adapter = new SlackAdapter(null)
-  await adapter.connect({ slackBotToken: SLACK_TOKEN })
   const rpc = makeRpc()
-  const reader = new ChannelReader({
-    rpcClient: rpc,
-    notificationDeliveryClient: null,
-    adapters: new Map([['slack', adapter]]),
-  })
+  const reader = await slackCcReader(adapter, rpc)
   const sent = () =>
     (vi.mocked(rpc.sendMessage).mock.calls as unknown as Array<[Message]>).map(call => call[0])
   return { adapter, rpc, reader, sent }
@@ -1055,11 +1074,24 @@ describe('Slack message handoff intake', () => {
 
   it('an empty message after mention strip records its key', async () => {
     const rpc = makeRpc()
+    // The CommunicationChannel the message names, bound to a stub Telegram
+    // adapter, as the production adapter pass binds it.
+    const telegramCc = adapterTestChannel('telegram', 'telegram-cc')
+    const telegramAdapter: ChannelAdapter = {
+      channelType: 'telegram',
+      connect: vi.fn(async () => undefined),
+      disconnect: vi.fn(async () => undefined),
+      fetchMessages: vi.fn(async () => []),
+      sendMessage: vi.fn(async () => undefined),
+      editMessage: vi.fn(async () => undefined),
+    }
     const reader = new ChannelReader({
       rpcClient: rpc,
       notificationDeliveryClient: null,
-      adapters: new Map(),
+      adapters: new Map([[channelAdapterKey('telegram', telegramCc), telegramAdapter]]),
+      channels: [telegramCc],
     })
+    await reader.initializeAdapters(channelCredentials([telegramCc]))
     const warn = vi.spyOn(console, 'warn')
     const mentionOnly: Message = {
       channelType: 'telegram',
@@ -1231,18 +1263,13 @@ describe('R1-L7 · an invalid handoff descriptor becomes a per-file error', () =
 
   async function runHandoff(invalidEntry: unknown) {
     const adapter = new SlackAdapter(null)
-    await adapter.connect({ slackBotToken: SLACK_TOKEN })
+    const rpc = makeRpc()
+    const reader = await slackCcReader(adapter, rpc)
     const pdfBytes = Buffer.from('%PDF-1.7 valid sibling')
     vi.stubGlobal(
       'fetch',
       vi.fn(async () => new Response(new Uint8Array(pdfBytes), { status: 200 }))
     )
-    const rpc = makeRpc()
-    const reader = new ChannelReader({
-      rpcClient: rpc,
-      notificationDeliveryClient: null,
-      adapters: new Map([['slack', adapter]]),
-    })
     expect(await reader.handleSlackHandoff(handoffWith(invalidEntry, pdfBytes.byteLength))).toEqual(
       { ok: true }
     )
@@ -1372,11 +1399,7 @@ describe('D17 · the Slack handoff field slackEventKind', () => {
   }
 
   it('D17-T3 · Message.slackEventKind comes from the handoff key, and from the fallback without it', async () => {
-    const reader = new ChannelReader({
-      rpcClient: makeRpc(),
-      notificationDeliveryClient: null,
-      adapters: new Map([['slack', new SlackAdapter(null)]]),
-    })
+    const reader = await slackCcReader(new SlackAdapter(null), makeRpc())
     const enqueue = vi
       .spyOn(
         reader as unknown as { enqueueConversationMessage(msg: Message): { ok: true } },

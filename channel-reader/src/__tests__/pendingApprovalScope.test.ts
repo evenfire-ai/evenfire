@@ -5,7 +5,18 @@ import { ChannelReader, type ChannelReaderOptions } from '../main'
 import type { MessageResponse } from '../rpcClient'
 import { caughtErrorSummary } from '../safeLog'
 import { awaitQueuedHandoffs } from '../testSupport/awaitQueuedHandoffs'
-import type { ChannelAdapter, Message, ProviderTargetIdentity } from '../types'
+import {
+  type BindableMedium,
+  adapterTestChannel,
+  channelAdapterKey,
+  channelCredentials,
+} from '../testSupport/channelAdapterBinding'
+import type {
+  ChannelAdapter,
+  CommunicationChannelCRD,
+  Message,
+  ProviderTargetIdentity,
+} from '../types'
 
 vi.hoisted(() => {
   process.env.CLERUM_HOST_REF = process.env.CLERUM_HOST_REF ?? 'test-host'
@@ -79,14 +90,41 @@ function fakeAdapter(channelType: ChannelAdapter['channelType']) {
   return { adapter, sent }
 }
 
-function readerFor(channelType: ChannelAdapter['channelType']) {
+/**
+ * The CommunicationChannels each medium's messages name in their provider
+ * target. One stub adapter serves all of them, as one bot token shared by
+ * those channels does. Email messages carry no provider target.
+ */
+function receivingChannels(medium: BindableMedium): CommunicationChannelCRD[] {
+  const names =
+    medium === 'slack'
+      ? [SLACK_BOT_A.communicationChannelName, SLACK_BOT_B.communicationChannelName]
+      : medium === 'telegram'
+        ? [TELEGRAM_BOT_A.channelName, TELEGRAM_BOT_A2.channelName, TELEGRAM_BOT_B.channelName]
+        : medium === 'teams'
+          ? ['teams-a', 'teams-b']
+          : []
+  return names.map(name => adapterTestChannel(medium, name))
+}
+
+async function readerFor(channelType: BindableMedium) {
   const rpc = rpcClient()
   const { adapter, sent } = fakeAdapter(channelType)
+  const channels = receivingChannels(channelType)
+  // The shared token groups the channels under the adapter key of the first
+  // of them by name, so the stub adapter is injected under that key.
+  const [firstChannel] = [...channels].sort((a, b) => a.name.localeCompare(b.name, 'en'))
+  const adapterKey = firstChannel ? channelAdapterKey(channelType, firstChannel) : channelType
   const reader = new ChannelReader({
     rpcClient: rpc,
     notificationDeliveryClient: null,
-    adapters: new Map([[channelType, adapter]]),
+    adapters: new Map([[adapterKey, adapter]]),
+    channels,
   })
+  // Bind the channels to the injected adapter, as the production adapter pass does.
+  if (channels.length > 0) {
+    await reader.initializeAdapters(channelCredentials(channels, { sharedToken: true }))
+  }
   awaitQueuedHandoffs(reader)
   return { reader, rpc, adapter, sent }
 }
@@ -298,7 +336,7 @@ function editsOf(adapter: ChannelAdapter, messageId: string): EditCall[] {
 
 describe('pending tool approvals are scoped to the receiving bot', () => {
   it("a mentioned /approve to bot A decides A's approval and leaves B's pending", async () => {
-    const { reader, rpc } = readerFor('slack')
+    const { reader, rpc } = await readerFor('slack')
     // One mcp-host session holds one waiting request, so bot B's request of
     // another task can only be raised after A's is decided.
     await primeSlackApproval(reader, rpc, SLACK_BOT_A, 'approval-a')
@@ -315,7 +353,7 @@ describe('pending tool approvals are scoped to the receiving bot', () => {
   })
 
   it("bot B's pending approval does not replace bot A's", async () => {
-    const { reader, rpc, sent } = readerFor('slack')
+    const { reader, rpc, sent } = await readerFor('slack')
     await primeSlackApprovalThroughBothBots(reader, rpc, 'approval-shared')
 
     await reader.handleSlackHandoff(slackHandoff(SLACK_BOT_B, 'deny-b', '/deny', true))
@@ -342,7 +380,7 @@ describe('pending tool approvals are scoped to the receiving bot', () => {
   })
 
   it("a mentioned /approve to bot A decides nothing when only bot B's approval is pending", async () => {
-    const { reader, rpc, sent } = readerFor('slack')
+    const { reader, rpc, sent } = await readerFor('slack')
     await primeSlackApproval(reader, rpc, SLACK_BOT_B, 'approval-b')
 
     await reader.handleSlackHandoff(slackHandoff(SLACK_BOT_A, 'approve-a', '/approve', true))
@@ -358,7 +396,7 @@ describe('pending tool approvals are scoped to the receiving bot', () => {
   })
 
   it("a button press picks the receiving channel's pending approval", async () => {
-    const { reader, rpc, sent } = readerFor('slack')
+    const { reader, rpc, sent } = await readerFor('slack')
     // One mcp-host session holds one waiting request, so bot B's request of
     // another task can only be raised after A's is decided.
     await primeSlackApproval(reader, rpc, SLACK_BOT_A, 'approval-a')
@@ -377,7 +415,7 @@ describe('pending tool approvals are scoped to the receiving bot', () => {
   })
 
   it("bot A's approve button token sent through bot B decides nothing", async () => {
-    const { reader, rpc, sent } = readerFor('slack')
+    const { reader, rpc, sent } = await readerFor('slack')
     await primeSlackApprovalThroughBothBots(reader, rpc, 'approval-a')
     // The first prompt is bot A's.
     const approveA = approveButtonValue(sent.at(-2))
@@ -396,7 +434,7 @@ describe('pending tool approvals are scoped to the receiving bot', () => {
   })
 
   it('two bots in one Telegram group each decide their own pending approval', async () => {
-    const { reader, rpc } = readerFor('telegram')
+    const { reader, rpc } = await readerFor('telegram')
 
     // One mcp-host session holds one waiting request, so bot B's request of
     // another task can only be raised after A's is decided.
@@ -416,7 +454,7 @@ describe('pending tool approvals are scoped to the receiving bot', () => {
   })
 
   it('channels that share a bot share its pending approval', async () => {
-    const { reader, rpc, sent } = readerFor('telegram')
+    const { reader, rpc, sent } = await readerFor('telegram')
 
     vi.mocked(rpc.sendMessage).mockResolvedValueOnce(waitingApproval('approval-a', 'task-a'))
     await reader.handleMessages([telegramGroupMessage(TELEGRAM_BOT_A, 81, 'run the tool')])
@@ -435,7 +473,7 @@ describe('pending tool approvals are scoped to the receiving bot', () => {
   it('a pending approval and a command without a provider target still match', async () => {
     // Email messages carry no provider identity, so neither the pending entry
     // nor the command has a receiving channel in its scope.
-    const { reader, rpc } = readerFor('email')
+    const { reader, rpc } = await readerFor('email')
     const emailMessage = (messageId: string, content: string): Message => ({
       channelType: 'email',
       channelId: 'agent@example.com',
@@ -593,7 +631,7 @@ describe('pending tool approvals are scoped to the receiving bot', () => {
     }
 
     it('Slack entries written when the progress stream suspends are scoped to the receiving bot', async () => {
-      const { reader, rpc, adapter, sent } = readerFor('slack')
+      const { reader, rpc, adapter, sent } = await readerFor('slack')
       answerAsMcpHost(rpc)
       // One chat message seen by both bots: mcp-host answers the second
       // delivery with the task of the first (mcp-host/src/messageHandler.ts:414-421).
@@ -637,7 +675,7 @@ describe('pending tool approvals are scoped to the receiving bot', () => {
     })
 
     it('Slack entries written by the synchronous fallback are scoped to the receiving bot', async () => {
-      const { reader, rpc, adapter, sent } = readerFor('slack')
+      const { reader, rpc, adapter, sent } = await readerFor('slack')
       answerAsMcpHost(rpc)
       const consoleError = vi.spyOn(console, 'error').mockImplementation(() => undefined)
       const statusPostErrors: Error[] = []
@@ -733,7 +771,7 @@ describe('pending tool approvals are scoped to the receiving bot', () => {
     }
 
     it("Teams card buttons decide the receiving bot's entry written when the progress stream suspends", async () => {
-      const { reader, rpc, adapter, sent } = readerFor('teams')
+      const { reader, rpc, adapter, sent } = await readerFor('teams')
       answerAsMcpHost(rpc)
       // One chat message seen by both bots: mcp-host answers the second
       // delivery with the task of the first (mcp-host/src/messageHandler.ts:414-421).

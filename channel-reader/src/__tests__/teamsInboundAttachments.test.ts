@@ -9,6 +9,12 @@ import { clampChannelAttachmentMaxCount } from '../config'
 import type { TeamsMessageHandoff } from '../handoffServer'
 import { ChannelReader, type ChannelReaderOptions } from '../main'
 import {
+  adapterTestChannel,
+  channelAdapterKey,
+  channelCredentials,
+} from '../testSupport/channelAdapterBinding'
+import {
+  type ChannelAdapter,
   type Message,
   type ProviderAttachmentDescriptorV1,
   normalizeSessionChannelId,
@@ -31,6 +37,31 @@ const PROVIDER_TARGET = {
   hostRef: 'test-host',
   communicationChannelNamespace: 'channels',
   communicationChannelName: 'teams-cc',
+}
+
+/** The CommunicationChannel PROVIDER_TARGET names, with the handoffs' app and tenant. */
+const TEAMS_CC = adapterTestChannel('teams', PROVIDER_TARGET.communicationChannelName, {
+  namespace: PROVIDER_TARGET.communicationChannelNamespace,
+  hostRef: PROVIDER_TARGET.hostRef,
+  spec: { teamsSettings: { appId: 'app-1', tenantId: 'tenant-1' } },
+})
+
+/**
+ * A reader with TEAMS_CC bound to `adapter`, as the production adapter pass
+ * binds it. `initializeAdapters` connects the adapter, so the test does not.
+ */
+async function teamsCcReader(
+  adapter: ChannelAdapter,
+  rpc: NonNullable<ChannelReaderOptions['rpcClient']>
+): Promise<ChannelReader> {
+  const reader = new ChannelReader({
+    rpcClient: rpc,
+    notificationDeliveryClient: null,
+    adapters: new Map([[channelAdapterKey('teams', TEAMS_CC), adapter]]),
+    channels: [TEAMS_CC],
+  })
+  await reader.initializeAdapters(channelCredentials([TEAMS_CC]))
+  return reader
 }
 
 function makeRpc(overrides: Partial<NonNullable<ChannelReaderOptions['rpcClient']>> = {}) {
@@ -89,11 +120,6 @@ describe('Teams inbound attachments (X8)', () => {
     vi.stubGlobal('fetch', fetchMock)
 
     const adapter = new TeamsAdapter()
-    await adapter.connect({
-      teamsAppId: 'app-1',
-      teamsTenantId: 'tenant-1',
-      teamsAppPassword: 'secret',
-    })
     const sendReplySpy = vi.spyOn(adapter, 'sendMessage').mockResolvedValue('teams-reply-1')
 
     const ingestedMetas: Array<{ sessionThreadId?: string; filename: string | null }> = []
@@ -108,11 +134,7 @@ describe('Teams inbound attachments (X8)', () => {
         }
       }),
     })
-    const reader = new ChannelReader({
-      rpcClient: rpc,
-      notificationDeliveryClient: null,
-      adapters: new Map([['teams', adapter]]),
-    })
+    const reader = await teamsCcReader(adapter, rpc)
 
     const handoff: TeamsMessageHandoff = {
       kind: 'teams.attachment-message.v1',
@@ -318,11 +340,6 @@ describe('Teams inbound attachments (X8)', () => {
 
   it('S45 · keeps_teams_1to1_turns_in_single_fifo_and_session_key', async () => {
     const adapter = new TeamsAdapter()
-    await adapter.connect({
-      teamsAppId: 'app-1',
-      teamsTenantId: 'tenant-1',
-      teamsAppPassword: 'secret',
-    })
 
     const callOrder: string[] = []
     let releaseSlow!: () => void
@@ -359,11 +376,7 @@ describe('Teams inbound attachments (X8)', () => {
       }),
     })
 
-    const reader = new ChannelReader({
-      rpcClient: rpc,
-      notificationDeliveryClient: null,
-      adapters: new Map([['teams', adapter]]),
-    })
+    const reader = await teamsCcReader(adapter, rpc)
 
     // m1 (act-1, PDF, slow) and m2 (act-2, "summarize it") arrive back-to-back in 1:1 chat
     await reader.handleTeamsHandoff({
@@ -421,11 +434,6 @@ describe('Teams inbound attachments (X8)', () => {
 
   it('S61 · keeps_teams_channel_thread_replies_with_replyToId_in_one_session', async () => {
     const adapter = new TeamsAdapter()
-    await adapter.connect({
-      teamsAppId: 'app-1',
-      teamsTenantId: 'tenant-1',
-      teamsAppPassword: 'secret',
-    })
     vi.spyOn(adapter, 'downloadAttachment').mockResolvedValue({
       ok: true,
       bytes: Buffer.from('%PDF-1.7'),
@@ -442,11 +450,7 @@ describe('Teams inbound attachments (X8)', () => {
       }),
     })
 
-    const reader = new ChannelReader({
-      rpcClient: rpc,
-      notificationDeliveryClient: null,
-      adapters: new Map([['teams', adapter]]),
-    })
+    const reader = await teamsCcReader(adapter, rpc)
 
     // Root post (id=1001, PDF)
     await reader.handleTeamsHandoff({
@@ -566,11 +570,6 @@ describe('Teams inbound attachments (X8)', () => {
     expect(clampChannelAttachmentMaxCount(undefined)).toBe(10)
 
     const adapter = new TeamsAdapter()
-    await adapter.connect({
-      teamsAppId: 'app-1',
-      teamsTenantId: 'tenant-1',
-      teamsAppPassword: 'secret',
-    })
     vi.spyOn(adapter, 'downloadAttachment').mockImplementation(async d => ({
       ok: true,
       bytes: Buffer.from(`bytes-${d.providerAttachmentId}`),
@@ -580,11 +579,7 @@ describe('Teams inbound attachments (X8)', () => {
     const sendReplySpy = vi.spyOn(adapter, 'sendMessage').mockResolvedValue('teams-reply')
 
     const rpc = makeRpc()
-    const reader = new ChannelReader({
-      rpcClient: rpc,
-      notificationDeliveryClient: null,
-      adapters: new Map([['teams', adapter]]),
-    })
+    const reader = await teamsCcReader(adapter, rpc)
 
     const makeError = (idx: number) => ({
       filename: `err-${idx}.bin`,
@@ -673,11 +668,6 @@ describe('Teams inbound attachments (X8)', () => {
 
   it('T-BR17-b · decodes legacy percent-encoded Teams messageid and falls back to root providerMessageId', async () => {
     const adapter = new TeamsAdapter()
-    await adapter.connect({
-      teamsAppId: 'app-1',
-      teamsTenantId: 'tenant-1',
-      teamsAppPassword: 'secret',
-    })
     vi.spyOn(adapter, 'sendMessage').mockResolvedValue('reply-id')
 
     const sentMsgs: Message[] = []
@@ -687,11 +677,7 @@ describe('Teams inbound attachments (X8)', () => {
         return { success: true, status: 'completed' as const, response: 'ok' }
       }),
     })
-    const reader = new ChannelReader({
-      rpcClient: rpc,
-      notificationDeliveryClient: null,
-      adapters: new Map([['teams', adapter]]),
-    })
+    const reader = await teamsCcReader(adapter, rpc)
 
     // 1. Legacy channel handoff (no providerThreadRootId) with percent-encoded `;messageid=17000%3A1`
     await reader.handleTeamsHandoff({

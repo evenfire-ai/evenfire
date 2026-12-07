@@ -3,6 +3,11 @@ import fc from 'fast-check'
 import type { SlackMessageHandoff } from '../handoffServer'
 import { ChannelReader, type ChannelReaderOptions } from '../main'
 import type { MessageResponse } from '../rpcClient'
+import {
+  adapterTestChannel,
+  channelAdapterKey,
+  channelCredentials,
+} from '../testSupport/channelAdapterBinding'
 import type { ChannelAdapter, Message, ProviderIdentity } from '../types'
 
 vi.hoisted(() => {
@@ -14,6 +19,8 @@ const MENTION_NOTICE =
 
 const TARGETS = ['slack-a', 'slack-b'] as const
 const EVENT_IDS = ['e1', 'e2', 'e3'] as const
+/** The CommunicationChannel of each target, as the hand-offs name them. */
+const TARGET_CHANNELS = TARGETS.map(target => adapterTestChannel('slack', target))
 
 /**
  * Fixed, labelled contents. The reference model classifies a delivery by its
@@ -136,7 +143,10 @@ class Real {
     this.reader = new ChannelReader({
       rpcClient: rpc,
       notificationDeliveryClient: null,
-      adapters: new Map([['slack', adapter]]),
+      // Both targets share one token, so they share the adapter of the first
+      // of them by name.
+      adapters: new Map([[channelAdapterKey('slack', TARGET_CHANNELS[0]!), adapter]]),
+      channels: TARGET_CHANNELS,
     })
     const internals = this.reader as unknown as {
       handleApprovalCommand: (msg: Message, ...rest: unknown[]) => Promise<void>
@@ -155,6 +165,11 @@ class Real {
       this.handlerSeqs.push(seqFromTs(msg.messageId))
       return handleDecisionCommand(msg, ...rest)
     }
+  }
+
+  /** Binds the targets to the injected adapter, as the production adapter pass does. */
+  async bindChannels(): Promise<void> {
+    await this.reader.initializeAdapters(channelCredentials(TARGET_CHANNELS, { sharedToken: true }))
   }
 }
 
@@ -370,6 +385,7 @@ describe('channel-reader hand-off dedupe and mention model', () => {
           async (s, commands) => {
             const model: Model = { deliveries: [], delivered: new Set(), inFlight: new Set() }
             const real = new Real(s)
+            await real.bindChannels()
             await fc.asyncModelRun(() => ({ model, real }), commands)
             await settle(model, real)
             expect(violationsAtRest(model, real)).toEqual([])

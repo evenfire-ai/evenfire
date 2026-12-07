@@ -84,7 +84,8 @@ function coordinatorFor(params: {
   const coordinator = new WorkflowApprovalCoordinator({
     rpcClient: { sendWorkflowApprovalDecision: vi.fn(), resolveWorkflowApproval: vi.fn() },
     notificationDeliveryClient,
-    getAdapters: () => new Map([[params.medium, params.adapter]]),
+    getBoundAdapterForChannel: (medium, channelRef) =>
+      medium === params.medium && channelRef.name === 'test-channel' ? params.adapter : undefined,
     getChannels: () => channels,
     sendReply: vi.fn(),
   })
@@ -503,7 +504,6 @@ describe('WorkflowApprovalCoordinator notification delivery', () => {
   })
 
   it('routes notifications through the adapter for the owning CommunicationChannel', async () => {
-    const fallback = adapter('telegram')
     const first = adapter('telegram')
     const second = adapter('telegram')
     const delivery = sdkDelivery({ providerChannelId: 'chat-b' })
@@ -535,8 +535,7 @@ describe('WorkflowApprovalCoordinator notification delivery', () => {
     const coordinator = new WorkflowApprovalCoordinator({
       rpcClient: { sendWorkflowApprovalDecision: vi.fn(), resolveWorkflowApproval: vi.fn() },
       notificationDeliveryClient,
-      getAdapters: () => new Map([['telegram', fallback]]),
-      getAdapterForChannel: (_medium, channelRef) =>
+      getBoundAdapterForChannel: (_medium, channelRef) =>
         channelRef.name === 'cc-first'
           ? first
           : channelRef.name === 'cc-second'
@@ -556,7 +555,75 @@ describe('WorkflowApprovalCoordinator notification delivery', () => {
       undefined
     )
     expect(first.sendMessage).not.toHaveBeenCalled()
-    expect(fallback.sendMessage).not.toHaveBeenCalled()
+  })
+
+  it('a CC with no adapter of its own gets no deliveries fetched', async () => {
+    const boundAdapter = adapter('telegram')
+    const deliveryA = sdkDelivery({ id: 'delivery-a', providerChannelId: 'chat-a' })
+    const notificationDeliveryClient = {
+      fetchDeliveries: vi.fn(async (params: { providerChannelIds: string[] }) =>
+        params.providerChannelIds.includes('chat-a') ? [deliveryA] : []
+      ),
+      acknowledge: vi.fn(),
+      fail: vi.fn(),
+    }
+    const channels: CommunicationChannelCRD[] = [
+      {
+        name: 'c-a',
+        namespace: 'channels',
+        spec: { hostRef: 'agent-a', telegram: [{ channelId: 'chat-a', chatType: 'group' }] },
+      },
+      {
+        name: 'c-b',
+        namespace: 'channels',
+        spec: { hostRef: 'agent-a', telegram: [{ channelId: 'chat-b', chatType: 'group' }] },
+      },
+    ]
+    const getBoundAdapterForChannel = vi.fn(
+      (_medium: 'telegram' | 'slack' | 'teams', channelRef: { namespace: string; name: string }) =>
+        channelRef.name === 'c-a' ? boundAdapter : undefined
+    )
+    const coordinator = new WorkflowApprovalCoordinator({
+      rpcClient: { sendWorkflowApprovalDecision: vi.fn(), resolveWorkflowApproval: vi.fn() },
+      notificationDeliveryClient,
+      getBoundAdapterForChannel,
+      getChannels: () => channels,
+      sendReply: vi.fn(),
+    })
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    try {
+      for (let cycle = 1; cycle <= 2; cycle++) {
+        await coordinator.pollNotifications()
+        const skipped = warn.mock.calls
+          .map(([line]) => String(line))
+          .filter(line => line.includes('"workflow_notification_group_skipped"'))
+        expect(skipped).toHaveLength(cycle)
+        for (const line of skipped) {
+          expect(JSON.parse(line)).toMatchObject({
+            level: 'warn',
+            msg: 'workflow_notification_group_skipped',
+            medium: 'telegram',
+            communicationChannel: 'channels/c-b',
+          })
+        }
+      }
+    } finally {
+      warn.mockRestore()
+    }
+
+    const fetchedChannelIds = notificationDeliveryClient.fetchDeliveries.mock.calls.map(
+      ([params]) => params.providerChannelIds
+    )
+    expect(fetchedChannelIds).toEqual([['chat-a'], ['chat-a']])
+    expect(fetchedChannelIds.flat()).not.toContain('chat-b')
+    expect(boundAdapter.sendMessage).toHaveBeenCalledTimes(2)
+    for (const call of boundAdapter.sendMessage.mock.calls) {
+      expect(call[0]).toBe('chat-a')
+    }
+    expect(getBoundAdapterForChannel).toHaveBeenCalledWith('telegram', {
+      namespace: 'channels',
+      name: 'c-b',
+    })
   })
 
   it('mentions the verified Telegram actor in shared chats with safe HTML', async () => {

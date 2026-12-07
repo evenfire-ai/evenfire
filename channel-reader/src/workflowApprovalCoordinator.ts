@@ -31,8 +31,11 @@ type WorkflowApprovalNotificationClient = Pick<
 export type WorkflowApprovalCoordinatorOptions = {
   rpcClient: WorkflowApprovalRpcClient
   notificationDeliveryClient: WorkflowApprovalNotificationClient | null
-  getAdapters: () => Map<string, ChannelAdapter>
-  getAdapterForChannel?: (
+  /**
+   * The adapter bound to this CommunicationChannel, never another channel's
+   * adapter. A channel without one is not polled.
+   */
+  getBoundAdapterForChannel: (
     medium: NotificationDeliveryMedium,
     channelRef: { namespace: string; name: string }
   ) => ChannelAdapter | undefined
@@ -58,13 +61,10 @@ function optionalString(value: unknown): string | null {
 export class WorkflowApprovalCoordinator {
   private readonly rpcClient: WorkflowApprovalRpcClient
   private readonly notificationDeliveryClient: WorkflowApprovalNotificationClient | null
-  private readonly getAdapters: () => Map<string, ChannelAdapter>
-  private readonly getAdapterForChannel:
-    | ((
-        medium: NotificationDeliveryMedium,
-        channelRef: { namespace: string; name: string }
-      ) => ChannelAdapter | undefined)
-    | null
+  private readonly getBoundAdapterForChannel: (
+    medium: NotificationDeliveryMedium,
+    channelRef: { namespace: string; name: string }
+  ) => ChannelAdapter | undefined
   private readonly getChannels: () => CommunicationChannelCRD[]
   private readonly sendReply: (message: Message, content: string) => Promise<void>
   private readonly pendingWorkflowApprovals = new WorkflowApprovalPendingApprovals()
@@ -72,8 +72,7 @@ export class WorkflowApprovalCoordinator {
   constructor(options: WorkflowApprovalCoordinatorOptions) {
     this.rpcClient = options.rpcClient
     this.notificationDeliveryClient = options.notificationDeliveryClient
-    this.getAdapters = options.getAdapters
-    this.getAdapterForChannel = options.getAdapterForChannel ?? null
+    this.getBoundAdapterForChannel = options.getBoundAdapterForChannel
     this.getChannels = options.getChannels
     this.sendReply = options.sendReply
   }
@@ -167,12 +166,26 @@ export class WorkflowApprovalCoordinator {
       if (providerChannelGroups.length === 0) continue
 
       for (const providerChannelGroup of providerChannelGroups) {
-        const adapter =
-          this.getAdapterForChannel?.(medium, {
-            namespace: providerChannelGroup.communicationChannelNamespace,
-            name: providerChannelGroup.communicationChannelName,
-          }) ?? this.getAdapters().get(medium)
-        if (!adapter) continue
+        // Only the adapter bound to this channel may poll it: the bot that posts
+        // the channel's deliveries must be the channel's own. The group is
+        // skipped before the claim, so its deliveries stay queued until the
+        // channel has its adapter.
+        const adapter = this.getBoundAdapterForChannel(medium, {
+          namespace: providerChannelGroup.communicationChannelNamespace,
+          name: providerChannelGroup.communicationChannelName,
+        })
+        if (!adapter) {
+          logCaughtError(
+            'warn',
+            'workflow_notification_group_skipped',
+            new Error('CommunicationChannel has no initialized adapter of its own'),
+            {
+              medium,
+              communicationChannel: `${providerChannelGroup.communicationChannelNamespace}/${providerChannelGroup.communicationChannelName}`,
+            }
+          )
+          continue
+        }
 
         let deliveries: NotificationDelivery[]
         try {

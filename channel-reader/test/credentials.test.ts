@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { CredentialsResolver } from '../src/credentials'
+import { CredentialsResolver, SecretAccessDeniedError } from '../src/credentials'
 import type { CommunicationChannelCRD } from '../src/types'
 
 function makeCC(name: string, ref?: string): CommunicationChannelCRD {
@@ -88,6 +88,51 @@ describe('CredentialsResolver', () => {
     const err = Object.assign(new Error('boom'), { code: 500 })
     readNamespacedSecret.mockRejectedValue(err)
     await expect(resolver.resolve(makeCC('cc-a', 'cc-a-credentials'))).rejects.toThrow('boom')
+  })
+
+  it('throws a typed error on 403', async () => {
+    const shapes = [
+      Object.assign(new Error('forbidden'), { code: 403 }),
+      Object.assign(new Error('forbidden'), { response: { statusCode: 403 } }),
+    ]
+    for (const err of shapes) {
+      readNamespacedSecret.mockReset()
+      readNamespacedSecret.mockRejectedValue(err)
+      const rejection = await resolver.resolve(makeCC('cc-a', 'cc-a-credentials')).then(
+        () => undefined,
+        (caught: unknown) => caught
+      )
+      expect(rejection).toBeInstanceOf(SecretAccessDeniedError)
+      expect(rejection).toMatchObject({
+        name: 'SecretAccessDeniedError',
+        communicationChannelNamespace: 'channels',
+        communicationChannelName: 'cc-a',
+        secretName: 'cc-a-credentials',
+        cause: err,
+      })
+      expect(readNamespacedSecret).toHaveBeenCalledTimes(1)
+    }
+
+    readNamespacedSecret.mockReset()
+    readNamespacedSecret.mockRejectedValue(Object.assign(new Error('not found'), { code: 404 }))
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    try {
+      await expect(resolver.resolve(makeCC('cc-a', 'cc-a-credentials'))).resolves.toEqual({})
+    } finally {
+      warn.mockRestore()
+    }
+    expect(readNamespacedSecret).toHaveBeenCalledTimes(1)
+
+    readNamespacedSecret.mockReset()
+    const serverError = Object.assign(new Error('boom'), { code: 500 })
+    readNamespacedSecret.mockRejectedValue(serverError)
+    const failure = await resolver.resolve(makeCC('cc-a', 'cc-a-credentials')).then(
+      () => undefined,
+      (caught: unknown) => caught
+    )
+    expect(failure).toBe(serverError)
+    expect(failure).not.toBeInstanceOf(SecretAccessDeniedError)
+    expect(readNamespacedSecret).toHaveBeenCalledTimes(1)
   })
 
   it('handles missing/empty secret.data field', async () => {
