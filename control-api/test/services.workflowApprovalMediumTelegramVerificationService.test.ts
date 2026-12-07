@@ -209,6 +209,32 @@ describe('Telegram workflow approval medium verification', () => {
     await expect(userCanAccessTelegramCommunicationChannel(input)).resolves.toBe(false)
   })
 
+  it('T58 (site T-A): a CommunicationChannel read error propagates; a missing channel is still refused', async () => {
+    const gateway = new MockGateway('channels')
+    await seedTelegramChannel(gateway)
+    const input = {
+      gateway: gateway as never,
+      userId: 'user-1',
+      hostRef: 'agent-a',
+      channelName: 'agent-a-telegram',
+      channelNamespace: 'channels',
+    }
+
+    await expect(userCanAccessTelegramCommunicationChannel(input)).resolves.toBe(true)
+
+    gateway.failGetResource(
+      'communicationchannels',
+      Object.assign(new Error('apiserver unavailable'), { statusCode: 503 })
+    )
+    await expect(userCanAccessTelegramCommunicationChannel(input)).rejects.toMatchObject({
+      statusCode: 503,
+    })
+
+    await expect(
+      userCanAccessTelegramCommunicationChannel({ ...input, channelName: 'missing-telegram' })
+    ).resolves.toBe(false)
+  })
+
   it('creates a target-scoped challenge with a provider-event pending marker', async () => {
     const gateway = new MockGateway('channels')
     await seedTelegramChannel(gateway)

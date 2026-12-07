@@ -670,4 +670,66 @@ describeRealPostgres('Slack approval decisions and text-reply resolve (X23, X02)
     expect(refused.eventResult).toBe('unverified_medium')
     expect(empty.gateway.getResource).toHaveBeenCalledTimes(1)
   })
+
+  it('T60 (site T-B inside the decision transaction): a CommunicationChannel read error rolls an alias-only Telegram DM decision back', async () => {
+    const s = scenario()
+    const userId = await createUser()
+    const chatId = String(parseInt(suffix(), 16))
+    await createRow({
+      userId,
+      medium: 'telegram',
+      workspaceId: null,
+      accountId: '424242',
+      channelId: chatId,
+      ref: s.ref,
+    })
+    const approvalRequestId = await createApproval({
+      hostRef: s.hostRef,
+      audience: { userId },
+      binding: { medium: 'telegram', providerChannelId: chatId, providerWorkspaceId: '' },
+    })
+    const decoded = jwt.decode(controlToken(s.hostRef)) as McpHostControlClaims
+    const claims = { ...decoded, hostRefs: [s.hostRef, 'agent-a'] }
+    const cluster = fakeSlackChannelCluster()
+    const telegramDecision = (providerEventId: string) =>
+      recordProviderApprovalDecision({
+        approvalRequestId,
+        mediumIdentity: {
+          medium: 'telegram',
+          providerUserId: '424242',
+          providerWorkspaceId: null,
+          providerChannelId: chatId,
+          providerChannelType: 'private',
+          providerTarget: { communicationChannelAlias: aliasFor(s.ref) },
+        },
+        providerEventId,
+        decision: 'approve',
+        caller: claims,
+        gateway: cluster.gateway as never,
+        note: null,
+      })
+
+    // a: the read inside the transaction fails with an apiserver 500: rejected, no event row kept.
+    const evtA = `telegram:${chatId}:evt-${suffix()}`
+    cluster.gateway.getResource.mockRejectedValueOnce(
+      Object.assign(new Error('apiserver unavailable'), { statusCode: 500 })
+    )
+    await expect(telegramDecision(evtA)).rejects.toMatchObject({ statusCode: 500 })
+    expect(cluster.gateway.getResource).toHaveBeenCalledTimes(1)
+    expect(await providerEventRows(evtA)).toBe(0)
+
+    // b: the channel does not exist (404): the base refusal and its committed event row are kept.
+    const evtB = `telegram:${chatId}:evt-${suffix()}`
+    await expect(telegramDecision(evtB)).resolves.toEqual({
+      ok: false,
+      status: 403,
+      error: 'communication_channel_not_found',
+    })
+    const eventB = await pool.query<{ result: string | null }>(
+      `SELECT result FROM workflow_approval_provider_events WHERE provider_event_id = $1`,
+      [evtB]
+    )
+    expect(eventB.rows[0]?.result).toBe('forbidden')
+    expect(cluster.gateway.getResource).toHaveBeenCalledTimes(2)
+  })
 })
