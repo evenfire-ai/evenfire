@@ -236,7 +236,7 @@ describe('SettingsPage', () => {
       await user.click(screen.getByRole('tab', { name: 'Notifications' }))
       const section = within(screen.getByRole('region', { name: 'Channel fallback' }))
       const checkbox = section.getByRole('checkbox', {
-        name: 'Allow Telegram/Slack fallback when desktop delivery is unavailable',
+        name: 'Allow Telegram, Slack or Teams fallback when desktop delivery is unavailable',
       }) as HTMLInputElement
       return { onSave, user, section, checkbox }
     }
@@ -314,7 +314,8 @@ describe('SettingsPage', () => {
     )
     const { rerender } = render(renderWith(true))
     await user.click(screen.getByRole('tab', { name: 'Notifications' }))
-    const checkboxName = 'Allow Telegram/Slack fallback when desktop delivery is unavailable'
+    const checkboxName =
+      'Allow Telegram, Slack or Teams fallback when desktop delivery is unavailable'
 
     expect((screen.getByRole('checkbox', { name: checkboxName }) as HTMLInputElement).checked).toBe(
       true

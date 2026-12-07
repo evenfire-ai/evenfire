@@ -834,8 +834,8 @@ export function SettingsPage({
                     <h3 id="settings-channel-fallback-heading">Channel fallback</h3>
                     <p className="muted">
                       SDK workflow notifications are delivered to the desktop app first. Choose
-                      whether Telegram or Slack should receive them if the desktop app does not
-                      acknowledge in time.
+                      whether Telegram, Slack or Teams should receive them if the desktop app does
+                      not acknowledge in time.
                     </p>
                   </div>
                 </div>
@@ -875,7 +875,9 @@ export function SettingsPage({
                     disabled={channelNotificationPreferencesLoading}
                     onChange={event => setDraftChannelFallbackEnabled(event.target.checked)}
                   />
-                  <span>Allow Telegram/Slack fallback when desktop delivery is unavailable</span>
+                  <span>
+                    Allow Telegram, Slack or Teams fallback when desktop delivery is unavailable
+                  </span>
                 </label>
                 {hasChannelPreferenceChanges ? (
                   <div className="settings-actions">
