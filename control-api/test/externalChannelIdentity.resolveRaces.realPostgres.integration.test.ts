@@ -558,4 +558,54 @@ describeRealPostgres('External channel identity resolve races (real PostgreSQL)'
     expect(slack.usersInfoCalls).toBe(2)
     expect(await unmatched()).toEqual([])
   })
+
+  it('T15 R120: a code link committed while a no-match lookup waits leaves one unmatched row; the next message resolves through step 2', async () => {
+    const ana = await insertUser('ana@example.test')
+    addChannel('slack-a', [ana])
+    slack.email = 'nobody@example.test'
+
+    holdUsersInfo()
+    const pending = resolve('slack-a')
+    const settled = Promise.allSettled([pending])
+    try {
+      await waitFor(() => heldUsersInfo.length === 1, 'users.info arrival')
+      expect(await codeLink(ana, 'slack-a')).toMatchObject({ ok: true })
+      expect(await identities()).toEqual([
+        { user_id: ana, origin: 'code', disabled_reason: null, active: true },
+      ])
+      releaseUsersInfo()
+      await expect(pending).resolves.toEqual(NOT_FOUND)
+    } finally {
+      releaseUsersInfo()
+      await settled
+    }
+
+    expect(await unmatched()).toEqual([
+      {
+        communication_channel_ref: 'channels/slack-a',
+        provider_email: 'nobody@example.test',
+        attempt_count: 1,
+      },
+    ])
+    expect(await identities()).toEqual([
+      { user_id: ana, origin: 'code', disabled_reason: null, active: true },
+    ])
+
+    // The next message through A, from a conversation with no account row,
+    // reads the identity before the unmatched row: 200, no lookup, and the
+    // row's count is unchanged.
+    await expect(resolve('slack-a', { conv: CONV2 })).resolves.toEqual({ ok: true, userId: ana })
+    expect(slack.usersInfoCalls).toBe(1)
+    expect(await unmatched()).toEqual([
+      {
+        communication_channel_ref: 'channels/slack-a',
+        provider_email: 'nobody@example.test',
+        attempt_count: 1,
+      },
+    ])
+    expect((await accounts()).map(row => [row.provider_channel_id, row.projected])).toEqual([
+      [CONV, false],
+      [CONV2, true],
+    ])
+  })
 })
