@@ -20,10 +20,13 @@ import { catalogEventFromOutboxRow } from '../outboxEvent'
 import {
   type CatalogHarness,
   HOST,
+  type PendingConnectView,
   USER_A,
   USER_B,
   approvalFor,
   catalogHarness,
+  connectApprovalFor,
+  liveHotPendingConnects,
   openChannelSession,
   openRpcSession,
 } from './catalogTestHelpers'
@@ -31,7 +34,16 @@ import {
 type Action =
   | { t: 'open'; user: 0 | 1; chat: number; rpc: boolean }
   | {
-      t: 'start' | 'complete' | 'fail' | 'tool' | 'suspend' | 'approve' | 'deny' | 'cancel'
+      t:
+        | 'start'
+        | 'complete'
+        | 'fail'
+        | 'tool'
+        | 'suspend'
+        | 'suspendConnect'
+        | 'approve'
+        | 'deny'
+        | 'cancel'
       i: number
     }
   | { t: 'rename'; i: number; title: string }
@@ -53,6 +65,7 @@ const actionArb: fc.Arbitrary<Action> = fc.oneof(
       'fail' as const,
       'tool' as const,
       'suspend' as const,
+      'suspendConnect' as const,
       'approve' as const,
       'deny' as const,
       'cancel' as const
@@ -87,8 +100,15 @@ interface SessionsRow {
   active_task_id: string | null
 }
 
-/** Reference projection, written from the field list of the contract, not from the SQL. */
-function expectedFields(row: SessionsRow, pending: boolean): Record<string, unknown> {
+/**
+ * Reference projection, written from the field list of the contract, not from
+ * the SQL. `pendingConnect` is what the live host presents for the session.
+ */
+function expectedFields(
+  row: SessionsRow,
+  pending: boolean,
+  presentedConnect: PendingConnectView
+): Record<string, unknown> {
   const fields: Record<string, unknown> = {
     hostRef: row.channel_id,
     userId: row.user_id,
@@ -100,6 +120,7 @@ function expectedFields(row: SessionsRow, pending: boolean): Record<string, unkn
     state: row.state,
     activeTaskId: row.active_task_id ? row.active_task_id : null,
     pendingApproval: row.state === 'awaiting_approval' && pending,
+    pendingConnect: presentedConnect,
   }
   if (row.title) fields.title = row.title
   return fields
@@ -206,6 +227,13 @@ describe('session catalog outbox property', () => {
               if (conv?.state === ConversationState.Processing)
                 await harness.manager.suspendForApproval(conv, approvalFor(`req-${(task += 1)}`))
               break
+            case 'suspendConnect':
+              if (conv?.state === ConversationState.Processing)
+                await harness.manager.suspendForApproval(
+                  conv,
+                  connectApprovalFor(action.i % 2 === 0 ? 'github' : 'jira')
+                )
+              break
             case 'approve':
               if (conv?.state === ConversationState.AwaitingApproval)
                 await harness.manager.approve(conv, false, conv.user_id)
@@ -276,6 +304,10 @@ describe('session catalog outbox property', () => {
             }>
           ).map(r => r.session_id)
         )
+        // What the live host presents (hot list view, see liveHotPendingConnects);
+        // server names are short,
+        // so the contract bound never applies.
+        const presented = await liveHotPendingConnects(harness, [USER_A, USER_B])
         const rpcIds = new Set(sessions.filter(s => s.rpc).map(s => s.conv.id))
 
         // S1: the model never saw a non-rpc session.
@@ -286,7 +318,9 @@ describe('session catalog outbox property', () => {
           expect(row.channel_id).toBe(HOST)
           const entry = model.get(row.id)
           expect(entry?.deleted).toBe(false)
-          expect(entry?.fields).toEqual(expectedFields(row, pending.has(row.id)))
+          expect(entry?.fields).toEqual(
+            expectedFields(row, pending.has(row.id), presented.get(row.session_key) ?? null)
+          )
         }
         // V2: a swept rpc session ends as a delete.
         for (const s of sessions) {

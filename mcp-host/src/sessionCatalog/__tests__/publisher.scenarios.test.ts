@@ -16,7 +16,10 @@ import {
 import { createSessionTitleRedactor } from '../../core/safety/sessionTitleRedaction'
 import type { CatalogMetaSnapshot, CatalogOutboxBatch } from '../../db/worker/protocol'
 import { logger } from '../../logger'
-import { sessionCatalogDrainHoldSeconds } from '../metrics'
+import {
+  sessionCatalogDrainHoldSeconds,
+  sessionCatalogPendingConnectDroppedTotal,
+} from '../metrics'
 import { SessionCatalogPublisher, type SessionCatalogPublisherOptions } from '../publisher'
 import {
   type CatalogHarness,
@@ -24,6 +27,7 @@ import {
   USER_A,
   USER_B,
   catalogHarness,
+  connectApprovalFor,
   openRpcSession,
   outboxCount,
   outboxRow,
@@ -100,6 +104,11 @@ async function drain(r: Rig): Promise<void> {
     await r.cycle()
   }
   throw new Error('outbox did not drain')
+}
+
+async function droppedCount(reason: string): Promise<number> {
+  const metric = await sessionCatalogPendingConnectDroppedTotal.get()
+  return metric.values.find(v => v.labels.reason === reason)?.value ?? 0
 }
 
 function modelRow(r: Rig, userId: string, chatId: string) {
@@ -518,6 +527,29 @@ describe('SessionCatalogPublisher', () => {
     expect(kept).toBeDefined()
     expect(kept?.event.title).toBeNull()
     expect(r.net.bodies.join('')).not.toContain(SECRET.value)
+    expect(await r.meta()).toMatchObject({ pending: 0, quarantined: 0 })
+  })
+
+  it('S-H23 (live): a pendingConnect the contract drops travels absent, the title is kept, nothing is quarantined', async () => {
+    const r = rig()
+    const { conv } = await openRpcSession(r.h, USER_A, 'chat-bad-connect')
+    r.h.manager.setTitle(conv, `plan ${SECRET.value}`)
+    await r.h.manager.startTurn(conv, 'do it', 'task-1')
+    // Within the SQL length bounds, but a format character the contract rejects.
+    await r.h.manager.suspendForApproval(conv, connectApprovalFor('git\u200bhub'))
+    await r.h.handle.persistQueue.drain()
+    const dropped = await droppedCount('invalid_pending_connect_server')
+    await r.cycle()
+
+    const held = modelRow(r, USER_A, 'chat-bad-connect')
+    expect(held?.event).toMatchObject({
+      title: `plan [REDACTED:${SECRET.name}]`,
+      pendingApproval: true,
+      pendingConnect: null,
+      pendingConnectDropped: null,
+    })
+    expect(r.net.bodies.join('')).not.toContain('pendingConnect')
+    expect(await droppedCount('invalid_pending_connect_server')).toBe(dropped + 1)
     expect(await r.meta()).toMatchObject({ pending: 0, quarantined: 0 })
   })
 

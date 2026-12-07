@@ -69,6 +69,8 @@ import {
   USER_B,
   approvalFor,
   catalogHarness,
+  connectApprovalFor,
+  liveHotPendingConnects,
   openChannelSession,
   openRpcSession,
 } from './catalogTestHelpers'
@@ -92,6 +94,7 @@ type Action =
         | 'fail'
         | 'tool'
         | 'suspend'
+        | 'suspendConnect'
         | 'approve'
         | 'deny'
         | 'cancel'
@@ -133,6 +136,7 @@ const actionArb: fc.Arbitrary<Action> = fc.oneof(
         'fail' as const,
         'tool' as const,
         'suspend' as const,
+        'suspendConnect' as const,
         'approve' as const,
         'deny' as const,
         'cancel' as const,
@@ -209,6 +213,7 @@ interface Reference {
 
 interface SessionsRow {
   id: string
+  session_key: string
   channel_id: string | null
   user_id: string | null
   thread_id: string | null
@@ -498,6 +503,7 @@ class CatalogSystem {
       case 'fail':
       case 'tool':
       case 'suspend':
+      case 'suspendConnect':
       case 'approve':
       case 'deny':
       case 'cancel':
@@ -621,6 +627,13 @@ class CatalogSystem {
       case 'suspend':
         if (conv.state === ConversationState.Processing)
           await manager.suspendForApproval(conv, approvalFor(`req-${(this.task += 1)}`))
+        break
+      case 'suspendConnect':
+        if (conv.state === ConversationState.Processing)
+          await manager.suspendForApproval(
+            conv,
+            connectApprovalFor(action.i % 2 === 0 ? 'github' : 'jira')
+          )
         break
       case 'approve':
         if (conv.state === ConversationState.AwaitingApproval)
@@ -788,8 +801,11 @@ class CatalogSystem {
     )
   }
 
-  /** V1/V2/S1: the live rows of control-api are exactly the rpc sessions' projection. */
-  expectCatalogMatchesSessions(except: Set<string>): void {
+  /**
+   * V1/V2/S1/S12: the live rows of control-api are exactly the rpc sessions'
+   * projection. Returns how many of them carry a pendingConnect.
+   */
+  async expectCatalogMatchesSessions(except: Set<string>): Promise<number> {
     const rows = this.h.db
       .prepare("SELECT * FROM sessions WHERE channel_type = 'rpc'")
       .all() as SessionsRow[]
@@ -800,6 +816,10 @@ class CatalogSystem {
         }>
       ).map(r => r.session_id)
     )
+    // S12 reference: what the live host presents to the desktop (the hot list
+    // view, see liveHotPendingConnects). Server names here are short, so the
+    // contract bound never applies.
+    const presented = await liveHotPendingConnects(this.h, [USER_A, USER_B])
     const excepted = new Set(
       rows.filter(r => except.has(r.id)).map(r => `${r.user_id}:${r.thread_id}`)
     )
@@ -819,6 +839,7 @@ class CatalogSystem {
         state: row.state,
         activeTaskId: row.active_task_id ? row.active_task_id : null,
         pendingApproval: row.state === 'awaiting_approval' && pending.has(row.id),
+        pendingConnect: presented.get(row.session_key) ?? null,
       }
     }
     const held: Record<string, unknown> = {}
@@ -838,7 +859,9 @@ class CatalogSystem {
         state: e.state,
         activeTaskId: e.activeTaskId,
         pendingApproval: e.pendingApproval,
+        pendingConnect: e.pendingConnect,
       }
+      if (e.pendingConnect !== null) expect(e.pendingApproval, 'S12').toBe(true)
     }
     for (const key of Object.keys(held)) {
       expect(key.split(':')[1]?.startsWith('chan-'), 'S1: no channel session').toBe(false)
@@ -848,6 +871,8 @@ class CatalogSystem {
       for (const key of Object.keys(held)) if (!(key in expected)) delete held[key]
     }
     expect(held).toEqual(expected)
+    return Object.values(held).filter(row => (row as { pendingConnect: unknown }).pendingConnect)
+      .length
   }
 
   async shutdown(): Promise<void> {
@@ -879,7 +904,7 @@ async function regressions(): Promise<Record<string, number>> {
 
 describe('session catalog A6 oracle', () => {
   const before: Record<string, number> = {}
-  const restUsed = { quarantineChecked: 0, liveV1Checked: 0, rebuilds: 0 }
+  const restUsed = { quarantineChecked: 0, liveV1Checked: 0, rebuilds: 0, connectChecked: 0 }
 
   const logLevel = process.env.LOG_LEVEL
 
@@ -926,7 +951,7 @@ describe('session catalog A6 oracle', () => {
             if (!ref.restoredSinceRebuild) {
               const quarantined = sys.quarantined()
               expect(quarantined.size).toBeLessThanOrEqual(ref.rejections)
-              sys.expectCatalogMatchesSessions(quarantined)
+              await sys.expectCatalogMatchesSessions(quarantined)
               restUsed.liveV1Checked += 1
               if (quarantined.size > 0) restUsed.quarantineChecked += 1
             }
@@ -955,7 +980,8 @@ describe('session catalog A6 oracle', () => {
             restUsed.rebuilds += 1
 
             await sys.drainOutbox()
-            sys.expectCatalogMatchesSessions(new Set())
+            if ((await sys.expectCatalogMatchesSessions(new Set())) > 0)
+              restUsed.connectChecked += 1
 
             // K1, K2, S2.
             expect(
@@ -1000,6 +1026,7 @@ describe('session catalog A6 oracle', () => {
     ).toBeGreaterThan(0)
     expect(restUsed.liveV1Checked).toBeGreaterThan(0)
     expect(restUsed.quarantineChecked).toBeGreaterThan(0)
+    expect(restUsed.connectChecked, 'S12 reached with a pendingConnect at rest').toBeGreaterThan(0)
   }, 600_000)
 })
 
@@ -1016,5 +1043,6 @@ function contentOf(event: ParsedCatalogEvent): Record<string, unknown> {
     state: event.state,
     activeTaskId: event.activeTaskId,
     pendingApproval: event.pendingApproval,
+    pendingConnect: event.pendingConnect,
   }
 }
