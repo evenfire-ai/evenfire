@@ -9,6 +9,7 @@
 // signing keys. The invariants are checked at rest against a reference model written
 // from the gate and command definitions, not from the reader's code.
 import fc from 'fast-check'
+import { readFileSync } from 'node:fs'
 import type http from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
@@ -779,14 +780,46 @@ describe('provider event dedupe across channels, under any verification order', 
 // PR01 X2, X3, X17: Slack acknowledgement and the reader's dedupe entries
 // ---------------------------------------------------------------------------
 
-/** What the fake channel-reader answers to one hand-off. */
-type AckAnswer = 'ok' | 'definitive' | 'transient' | 'in_flight' | 'drop'
+/**
+ * What the fake channel-reader answers to one hand-off, from the answers r8's
+ * channel-reader gives (it never answers `transient` or `provider_event_in_flight`):
+ * - `ok`: accepted (a message or click is queued);
+ * - `definitive`: a 400 refusal;
+ * - `saturated`: 429 `conversation_queue_saturated`, a full conversation queue
+ *   (channel-reader/src/main.ts:1615, :1637); only a message or a click is queued, so
+ *   an enrollment hand-off gets the 400 instead;
+ * - `unavailable`: the 503 `slack_adapter_unavailable` refusal before acceptance (X205
+ *   for a message or a click, main.ts:1752, :1762; the enrollment check, :1928);
+ * - `drop`: the connection closes with no answer.
+ */
+type AckAnswer = 'ok' | 'definitive' | 'saturated' | 'unavailable' | 'drop'
 /** The retry header a delivery carries: none, a number Slack sends, or a malformed value. */
 type AckRetryHeader = 'absent' | '0' | '1' | '2' | '3' | 'malformed'
 type AckKind = 'message' | 'twin' | 'click' | 'enrollment'
 
-const ACK_ANSWERS: readonly AckAnswer[] = ['ok', 'definitive', 'transient', 'in_flight', 'drop']
-const ACK_RETRYABLE = new Set<AckAnswer>(['transient', 'in_flight', 'drop'])
+const ACK_ANSWERS: readonly AckAnswer[] = ['ok', 'definitive', 'saturated', 'unavailable', 'drop']
+const ACK_RETRYABLE = new Set<AckAnswer>(['unavailable', 'drop'])
+
+// channel-reader's own 503 answers, produced by its real hand-off server
+// (channel-reader/src/__tests__/handoffResponseFixtures.test.ts).
+const MESSAGE_ADAPTER_UNAVAILABLE = JSON.parse(
+  readFileSync(
+    new URL(
+      '../../channel-reader/src/__tests__/fixtures/slack-handoff-response-message-adapter-unavailable.json',
+      import.meta.url
+    ),
+    'utf8'
+  )
+) as { status: number; body: unknown }
+const ENROLLMENT_ADAPTER_UNAVAILABLE = JSON.parse(
+  readFileSync(
+    new URL(
+      '../../channel-reader/src/__tests__/fixtures/slack-handoff-response-enrollment-adapter-unavailable.json',
+      import.meta.url
+    ),
+    'utf8'
+  )
+) as { status: number; body: unknown }
 const ACK_POLICY_SIZE = 16
 
 /** One event of the run: its tag, which every hand-off of it carries, and its envelopes. */
@@ -1050,7 +1083,8 @@ describe('slack ack and marks', () => {
     let runs = 0
     let bucketChecks = 0
     let bucketChecksWithRetry = 0
-    let transientAnswers = 0
+    let retryAnswers = 0
+    let saturatedAnswers = 0
     let retryHandoffs = 0
     let ownerKeptChecks = 0
     let probesIgnored = 0
@@ -1084,20 +1118,20 @@ describe('slack ack and marks', () => {
           )
           channelReader.setResponder(handoff => {
             const answer = modelAnswerFor(policy, handoffPolicyKey(handoff.body))
+            const enrollment = handoff.body.kind === 'slack.enrollment'
+            if (answer === 'saturated' && !enrollment) saturatedAnswers += 1
             const response =
               answer === 'drop'
                 ? ('destroy' as const)
                 : answer === 'ok'
                   ? { status: 200, body: { ok: true } }
-                  : answer === 'definitive'
-                    ? { status: 400, body: { ok: false, error: 'invalid_handoff' } }
-                    : {
-                        status: 503,
-                        body: {
-                          ok: false,
-                          error: answer === 'transient' ? 'transient' : 'provider_event_in_flight',
-                        },
-                      }
+                  : answer === 'unavailable'
+                    ? enrollment
+                      ? ENROLLMENT_ADAPTER_UNAVAILABLE
+                      : MESSAGE_ADAPTER_UNAVAILABLE
+                    : answer === 'saturated' && !enrollment
+                      ? { status: 429, body: { ok: false, error: 'conversation_queue_saturated' } }
+                      : { status: 400, body: { ok: false, error: 'invalid_handoff' } }
             return scheduler.schedule(Promise.resolve(response), `answer ${answer}`)
           })
 
@@ -1149,7 +1183,7 @@ describe('slack ack and marks', () => {
             expect(
               ACK_RETRYABLE.has(modelAnswerFor(policy, modelPolicyKey(delivery.event, retryNum)))
             ).toBe(true)
-            transientAnswers += 1
+            retryAnswers += 1
           }
           // S-9: hand-offs per policy key never outnumber the well-formed deliveries.
           for (const key of new Set(handoffs.map(handoff => handoffPolicyKey(handoff.body)))) {
@@ -1203,9 +1237,10 @@ describe('slack ack and marks', () => {
       ),
       { numRuns: 80 }
     )
-    // Liveness witnesses: the runs saw transient answers, hand-offs of Slack retries,
-    // refused headers, entries kept by their owner, and probes of both outcomes.
-    expect(transientAnswers).toBeGreaterThan(0)
+    // Liveness witnesses: the runs saw 503 answers, 429 queue refusals, hand-offs of Slack
+    // retries, refused headers, entries kept by their owner, and probes of both outcomes.
+    expect(retryAnswers).toBeGreaterThan(0)
+    expect(saturatedAnswers).toBeGreaterThan(0)
     expect(retryHandoffs).toBeGreaterThan(0)
     expect(malformedRefused).toBeGreaterThan(0)
     expect(ownerKeptChecks).toBeGreaterThan(0)
