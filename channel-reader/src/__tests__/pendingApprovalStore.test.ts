@@ -415,6 +415,7 @@ function fakeAdapter(channelType: ChannelAdapter['channelType']): ChannelAdapter
     channelType,
     connect: vi.fn(async () => undefined),
     disconnect: vi.fn(async () => undefined),
+    canDeliver: () => true,
     fetchMessages: vi.fn(async () => []),
     sendMessage: vi.fn(async () => {
       posts += 1

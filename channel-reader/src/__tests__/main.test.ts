@@ -278,6 +278,7 @@ describe('ChannelReader Telegram polling', () => {
       channelType: 'telegram' as const,
       connect: vi.fn(async () => undefined),
       disconnect: vi.fn(async () => undefined),
+      canDeliver: () => true,
       fetchMessages: vi.fn<ChannelAdapter['fetchMessages']>(async () => []),
       sendMessage: vi.fn(async () => undefined),
       editMessage: vi.fn(async () => undefined),
@@ -342,6 +343,7 @@ describe('ChannelReader Slack polling', () => {
       channelType: 'slack' as const,
       connect: vi.fn(async () => undefined),
       disconnect: vi.fn(async () => undefined),
+      canDeliver: () => true,
       fetchMessages: vi.fn<ChannelAdapter['fetchMessages']>(async () => []),
       sendMessage: vi.fn(async () => undefined),
       editMessage: vi.fn(async () => undefined),
@@ -573,6 +575,7 @@ describe('ChannelReader Teams handoff', () => {
       channelType: 'teams',
       connect: vi.fn(async () => undefined),
       disconnect: vi.fn(async () => undefined),
+      canDeliver: () => true,
       fetchMessages: vi.fn(async () => []),
       sendMessage,
       editMessage: vi.fn(async () => undefined),
@@ -798,6 +801,7 @@ describe('ChannelReader Teams final delivery', () => {
       channelType: 'teams',
       connect: vi.fn(async () => undefined),
       disconnect: vi.fn(async () => undefined),
+      canDeliver: () => true,
       fetchMessages: vi.fn(async () => []),
       sendMessage,
       editMessage: vi.fn(async () => undefined),
@@ -887,6 +891,7 @@ describe('ChannelReader Teams final delivery', () => {
       channelType: 'teams',
       connect: vi.fn(async () => undefined),
       disconnect: vi.fn(async () => undefined),
+      canDeliver: () => true,
       fetchMessages: vi.fn(async () => []),
       sendMessage,
       editMessage,
@@ -1233,6 +1238,7 @@ describe('ChannelReader cron result delivery', () => {
       channelType: 'telegram' as const,
       connect: vi.fn(async () => undefined),
       disconnect: vi.fn(async () => undefined),
+      canDeliver: () => true,
       fetchMessages: vi.fn(async () => []),
       sendMessage: vi.fn(async () => undefined),
     }
@@ -1431,6 +1437,7 @@ describe('ChannelReader shell card choices', () => {
       channelType,
       connect: vi.fn(),
       disconnect: vi.fn(),
+      canDeliver: () => true,
       fetchMessages: vi.fn(async () => []),
       sendMessage: vi.fn(async (_channelId, content, _replyTo, _attachments, options) => {
         sent.push({ content, options })
@@ -1620,6 +1627,7 @@ describe('ChannelReader progress-flow failure after an accepted POST', () => {
       channelType,
       connect: vi.fn(async () => undefined),
       disconnect: vi.fn(async () => undefined),
+      canDeliver: () => true,
       fetchMessages: vi.fn(async () => []),
       sendMessage: statusSend,
       editMessage: vi.fn(async () => undefined),
@@ -1695,6 +1703,7 @@ describe('ChannelReader stop with a stuck queue job', () => {
     const teamsAdapter = {
       sendMessage: vi.fn(async () => undefined),
       disconnect: vi.fn(async () => undefined),
+      canDeliver: () => true,
     }
     const reader = new ChannelReader({
       rpcClient: rpc,

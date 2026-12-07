@@ -126,6 +126,7 @@ class Real {
       channelType: 'slack',
       connect: vi.fn(async () => undefined),
       disconnect: vi.fn(async () => undefined),
+      canDeliver: () => true,
       fetchMessages: vi.fn(async () => []),
       sendMessage: vi.fn(async (_channelId, content, replyTo) => {
         this.sent.push({ threadTs: replyTo, content })

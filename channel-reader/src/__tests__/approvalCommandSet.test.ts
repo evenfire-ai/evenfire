@@ -67,6 +67,7 @@ function instrumentedReader() {
     channelType: 'slack',
     connect: vi.fn(async () => undefined),
     disconnect: vi.fn(async () => undefined),
+    canDeliver: () => true,
     fetchMessages: vi.fn(async () => []),
     sendMessage: vi.fn(async (_channelId, content) => {
       sent.push(content)

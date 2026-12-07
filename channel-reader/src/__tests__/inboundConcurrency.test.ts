@@ -135,6 +135,7 @@ function makeStubAdapter(
     channelType,
     connect: vi.fn(async () => undefined),
     disconnect: vi.fn(async () => undefined),
+    canDeliver: () => true,
     fetchMessages: vi.fn(async () => []),
     sendMessage: vi.fn(async () => 'status-msg-1'),
     editMessage: vi.fn(async () => undefined),

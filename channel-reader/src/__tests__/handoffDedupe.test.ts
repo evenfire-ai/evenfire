@@ -108,10 +108,20 @@ describe('ChannelReader provider event dedupe across CommunicationChannels', () 
     const log = vi.spyOn(console, 'log').mockImplementation(() => undefined)
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
     const rpc = rpcClient()
+    // X205: a Slack hand-off is accepted only when a deliverable adapter resolves.
+    const adapter: ChannelAdapter = {
+      channelType: 'slack',
+      connect: vi.fn(async () => undefined),
+      disconnect: vi.fn(async () => undefined),
+      canDeliver: () => true,
+      fetchMessages: vi.fn(async () => []),
+      sendMessage: vi.fn(async () => 'sent'),
+      editMessage: vi.fn(async () => undefined),
+    }
     const reader = new ChannelReader({
       rpcClient: rpc,
       notificationDeliveryClient: null,
-      adapters: new Map(),
+      adapters: new Map([['slack', adapter]]),
     })
     awaitQueuedHandoffs(reader)
 
@@ -175,6 +185,7 @@ describe('ChannelReader provider event dedupe across CommunicationChannels', () 
       channelType: 'slack',
       connect: vi.fn(async () => undefined),
       disconnect: vi.fn(async () => undefined),
+      canDeliver: () => true,
       fetchMessages: vi.fn(async () => []),
       sendMessage: vi.fn(async (_channelId: string, content: string) => {
         sent.push(content)
