@@ -18,7 +18,11 @@ import {
   serializeRebuildPhase,
 } from '@clerum/session-catalog-contract'
 import { initDb } from '../src/db.js'
-import { sessionCatalogIngestDroppedTotal } from '../src/observability/metrics.js'
+import {
+  sessionCatalogIngestDroppedTotal,
+  sessionCatalogPendingConnectDroppedTotal,
+  sessionCatalogTitleUnavailableTotal,
+} from '../src/observability/metrics.js'
 import {
   sessionCatalogHostsNeedingRebuild,
   sessionCatalogResultAnnotationFailedTotal,
@@ -56,6 +60,10 @@ const describeRealPostgres = adminUrl ? describe : describe.skip
 // Short enough that a backdated registration is past it, long enough that a
 // fresh one never is during a test.
 const TIMEOUT_MS = 60_000
+
+type CounterLike = {
+  get(): Promise<{ values: Array<{ value: number; labels: Record<string, unknown> }> }>
+}
 
 function newHostRef(): string {
   return `host-${randomBytes(5).toString('hex')}`
@@ -537,6 +545,150 @@ describeRealPostgres('session catalog rebuild (C5/C5.1/C6) on real PostgreSQL', 
       after.values.find(v => v.labels.reason === 'unknown_user' && v.labels.path === 'rebuild')
         ?.value ?? 0
     expect(droppedAfter - droppedBefore).toBe(1)
+  })
+
+  describe('pendingConnect in snapshot rows (S13)', () => {
+    const PENDING = { mcpServerName: 'github', requestId: 'req-1' }
+
+    function waiting(hostRef: string, chatId: string, extra: Record<string, unknown> = {}) {
+      return s(hostRef, chatId, { pendingApproval: true, ...extra })
+    }
+
+    // One complete rebuild of `rows` in the given epoch at snapshot version 0.
+    async function rebuildWith(
+      hostRef: string,
+      epoch: string,
+      rows: ReturnType<typeof snapshotRow>[]
+    ) {
+      const nonce = newNonce()
+      expect((await h.register(hostRef, nonce)).status).toBe(201)
+      const attempt = await started(await h.start(hostRef, nonce, epoch, 0))
+      expect((await h.rows(hostRef, nonce, attempt, 0, rows)).status).toBe(204)
+      const done = await h.end(hostRef, nonce, attempt, 1)
+      expect(parseRebuildEndResponse(done.body)).toMatchObject({ status: 'completed' })
+    }
+
+    it('S-43 (H53): a snapshot row with the pair, then a live upsert above W_p without it', async () => {
+      const hostRef = newHostRef()
+      const epoch = `${dbId()}.1`
+      await rebuildWith(hostRef, epoch, [
+        snapshotRow(waiting(hostRef, 'c', { pendingConnect: PENDING }), 5),
+      ])
+      expect((await item(hostRef, 'c'))?.pendingConnect).toEqual(PENDING)
+      const live = await h.ingest(hostRef, epoch, [
+        upsertEvent(6, waiting(hostRef, 'c', { turnCount: 6 })),
+      ])
+      expect(live.status).toBe(200)
+      const after = await item(hostRef, 'c')
+      expect(after).toMatchObject({ turnCount: 6, pendingApproval: true })
+      expect(after).not.toHaveProperty('pendingConnect')
+    })
+
+    it('S-43 (H53): a live upsert above W_p without the pair, then the snapshot row with it', async () => {
+      const hostRef = newHostRef()
+      const epoch = `${dbId()}.1`
+      const live = await h.ingest(hostRef, epoch, [
+        upsertEvent(6, waiting(hostRef, 'c', { turnCount: 6 })),
+      ])
+      expect(live.status).toBe(200)
+      await rebuildWith(hostRef, epoch, [
+        snapshotRow(waiting(hostRef, 'c', { pendingConnect: PENDING }), 5),
+      ])
+      const after = await item(hostRef, 'c')
+      expect(after).toMatchObject({ turnCount: 6 })
+      expect(after).not.toHaveProperty('pendingConnect')
+    })
+
+    it('S-43 (H53): a newer snapshot row without the pair clears the one of a live upsert below W_p', async () => {
+      const hostRef = newHostRef()
+      const epoch = `${dbId()}.1`
+      const live = await h.ingest(hostRef, epoch, [
+        upsertEvent(4, waiting(hostRef, 'c', { pendingConnect: PENDING })),
+      ])
+      expect(live.status).toBe(200)
+      expect((await item(hostRef, 'c'))?.pendingConnect).toEqual(PENDING)
+      await rebuildWith(hostRef, epoch, [snapshotRow(waiting(hostRef, 'c', { turnCount: 5 }), 5)])
+      const after = await item(hostRef, 'c')
+      expect(after).toMatchObject({ turnCount: 5, pendingApproval: true })
+      expect(after).not.toHaveProperty('pendingConnect')
+    })
+
+    it('S-45 (H54): a row with an invalid pendingConnect is written without it and the rebuild completes', async () => {
+      const hostRef = newHostRef()
+      const nonce = newNonce()
+      await h.register(hostRef, nonce)
+      const attempt = await started(await h.start(hostRef, nonce, `${dbId()}.1`, 0))
+      const rows = [
+        snapshotRow(
+          waiting(hostRef, 'a', {
+            pendingConnect: { mcpServerName: 'bell\u0007', requestId: 'r' },
+          }),
+          1
+        ),
+        snapshotRow(s(hostRef, 'b'), 1),
+        snapshotRow(waiting(hostRef, 'c', { pendingConnect: PENDING }), 1),
+      ]
+      const dropped = async () =>
+        (await sessionCatalogPendingConnectDroppedTotal.get()).values.find(
+          v => v.labels.path === 'rebuild'
+        )?.value ?? 0
+      const before = await dropped()
+      expect((await h.rows(hostRef, nonce, attempt, 0, rows)).status).toBe(204)
+      expect((await dropped()) - before).toBe(1)
+      const done = await h.end(hostRef, nonce, attempt, 1)
+      expect(parseRebuildEndResponse(done.body)).toMatchObject({ status: 'completed', rowCount: 3 })
+      await grantUserAgent(db.admin, userId, hostRef)
+      const items = await readAll(runtimePool!, { userId, agent: hostRef })
+      expect(items.map(i => [i.chatId, i.pendingConnect ?? null])).toEqual([
+        ['a', null],
+        ['b', null],
+        ['c', PENDING],
+      ])
+      expect(await db.pendingConnects(hostRef)).toEqual([
+        { chatId: 'a', server: null, requestId: null },
+        { chatId: 'b', server: null, requestId: null },
+        { chatId: 'c', server: 'github', requestId: 'req-1' },
+      ])
+    })
+  })
+
+  it('a rows page repeated in the same attempt counts what it stored as absent once', async () => {
+    const keyless = new RebuildHarness({
+      pool: runtimePool!,
+      timeoutMs: TIMEOUT_MS,
+      titleCrypto: { available: false },
+    })
+    const hostRef = newHostRef()
+    const nonce = newNonce()
+    await keyless.register(hostRef, nonce)
+    const attempt = await started(await keyless.start(hostRef, nonce, `${dbId()}.1`, 0))
+    const rows = [
+      snapshotRow(
+        s(hostRef, 'a', {
+          title: 'Plan',
+          pendingApproval: true,
+          pendingConnect: { mcpServerName: 'bell\u0007', requestId: 'r' },
+        }),
+        1
+      ),
+    ]
+    const value = async (counter: CounterLike, path?: string) =>
+      (await counter.get()).values.find(v => path === undefined || v.labels.path === path)?.value ??
+      0
+    const before = {
+      pending: await value(sessionCatalogPendingConnectDroppedTotal, 'rebuild'),
+      title: await value(sessionCatalogTitleUnavailableTotal),
+    }
+    // The rebuilder resends a page whose answer it lost.
+    expect((await keyless.rows(hostRef, nonce, attempt, 0, rows)).status).toBe(204)
+    expect((await keyless.rows(hostRef, nonce, attempt, 0, rows)).status).toBe(204)
+    expect({
+      pending: (await value(sessionCatalogPendingConnectDroppedTotal, 'rebuild')) - before.pending,
+      title: (await value(sessionCatalogTitleUnavailableTotal)) - before.title,
+    }).toEqual({ pending: 1, title: 1 })
+    // Witness that the repeat was processed, not rejected: the rebuild completes.
+    const done = await keyless.end(hostRef, nonce, attempt, 1)
+    expect(parseRebuildEndResponse(done.body)).toMatchObject({ status: 'completed', rowCount: 1 })
   })
 
   describe('S-25 (H28): an invalid or foreign page fails the rebuild at once, without writes', () => {

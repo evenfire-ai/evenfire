@@ -30,6 +30,7 @@ import {
   USER_A,
   USER_B,
   catalogHarness,
+  connectApprovalFor,
   openChannelSession,
   openRpcSession,
 } from './catalogTestHelpers'
@@ -306,6 +307,36 @@ describe('SessionCatalogRebuilder', () => {
     expect(modelRow(r, USER_A, 'chat-title-long')?.event.title).toBeNull()
     expect(modelRow(r, USER_B, 'chat-of-deleted-user')).toBeUndefined()
     expect(JSON.stringify(sentPhases(r.net))).not.toContain(SECRET.value)
+  })
+
+  it('S-H23 (rows): a pendingConnect the contract drops is removed from the row, which keeps its title', async () => {
+    const r = rig()
+    const { conv } = await openRpcSession(r.h, USER_A, 'chat-bad-connect')
+    r.h.manager.setTitle(conv, `plan ${SECRET.value}`)
+    await r.h.manager.startTurn(conv, 'do it', 'task-1')
+    // Within the SQL length bounds, but a format character the contract rejects.
+    await r.h.manager.suspendForApproval(conv, connectApprovalFor('git\u200bhub'))
+    const ok = await openRpcSession(r.h, USER_A, 'chat-good-connect')
+    await r.h.manager.startTurn(ok.conv, 'do it', 'task-2')
+    const good = connectApprovalFor('github')
+    await r.h.manager.suspendForApproval(ok.conv, good)
+    await r.h.handle.persistQueue.drain()
+    r.model.register(NONCE_1)
+
+    await r.rebuilder.pollNow()
+
+    expect(r.model.get(NONCE_1)).toMatchObject({ status: 'completed', rowCount: 2 })
+    expect(modelRow(r, USER_A, 'chat-bad-connect')?.event).toMatchObject({
+      title: `plan [REDACTED:${SECRET.name}]`,
+      pendingApproval: true,
+      pendingConnect: null,
+    })
+    expect(modelRow(r, USER_A, 'chat-good-connect')?.event.pendingConnect).toEqual({
+      mcpServerName: 'github',
+      requestId: good.request_id,
+    })
+    const sentRows = rowsPhases(r).flatMap(p => p.rows)
+    expect(sentRows.filter(row => 'pendingConnect' in row.fields)).toHaveLength(1)
   })
 
   it('page split by bytes: every body fits, pageSeq is contiguous, and a retried chunk is resent byte for byte', async () => {

@@ -400,7 +400,21 @@ export async function dispatch(op: WorkerOp, deps: DispatcherDeps): Promise<unkn
             // the session idle but a transient SQLite failure left the delete
             // behind). Prune those rows in the same transaction as the session
             // reconciliation so PHASE 2 can only observe a coherent pair.
-            s.deleteUnrehydratablePendingApprovals.run()
+            // Hardening: today a prune never changes a catalog projection. It only
+            // removes rows of another task, which pendingConnect ignores, and a
+            // session left with no row at all is reaped below in this same
+            // transaction. The re-emission keeps the catalog right if the
+            // projection ever reads those rows; it costs one version per session.
+            const pruned = s.deleteUnrehydratablePendingApprovals.all() as Array<{
+              session_id: string
+              session_state: string | null
+            }>
+            enqueueCatalogUpserts(
+              s,
+              pruned
+                .filter(row => row.session_state === 'awaiting_approval')
+                .map(row => row.session_id)
+            )
             const sessions = (
               includeLive
                 ? s.selectAwaitingApprovalSessions.all({ limit: chunkSize })
