@@ -41,8 +41,8 @@ async function findExistingMemberByEmail(email: string): Promise<ExistingMember 
 }
 
 /**
- * An active member is pointed to their record. A removed (retired) member is
- * not: the Users page does not list them, so there is no member to open. The
+ * An active member is pointed to their record. A removed (retired) member has
+ * no member page to open (Users → Removed lists them for restore). The
  * answer carries the removal time and user id, so Control UI can offer to
  * resend the invitation as a restore (`restoreRemovedMember`).
  */
