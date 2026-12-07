@@ -1604,6 +1604,8 @@ describeRealPostgres('OIDC member sign-in on real PostgreSQL', () => {
     const claims = { sub: subject, email, email_verified: true }
     const first = signedIn(await signIn(defaultFake, await defaultFake.signIn(claims)))
     expect(first).toMatchObject({ userId, created: { account: false, link: true } })
+    // The first sign-in's session is open, so the 0 below proves revocation.
+    expect(await sessionCount(userId)).toBe(1)
 
     const retirement = await retireDesktopUser(
       { kind: 'control_admin', controlAdminId: actorId },
