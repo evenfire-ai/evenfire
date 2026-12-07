@@ -209,13 +209,23 @@ export function ApprovalChannelsContent() {
         {state === 'ready' && preferences ? (
           <section className="section settings-section">
             <h2 className="section-title">Plugin notifications</h2>
+            {/* The description sits outside the label so the checkbox's accessible
+                name is the label alone; aria-describedby reads it as the description. */}
             <CheckboxField
               checked={preferences.channelFallbackEnabled}
               disabled={busy}
               label="Also send plugin notifications to my external channel"
-              description="Plugin notifications go to the Desktop app first. When this is on, a notification the Desktop app does not confirm in time is also sent to your preferred channel. Approval notifications are not affected."
+              aria-describedby="plugin-notification-fallback-description"
               onChange={event => void changeChannelFallback(event.target.checked)}
             />
+            <p
+              id="plugin-notification-fallback-description"
+              className="cu-checkbox-field__description"
+            >
+              Plugin notifications go to the Desktop app first. When this is on, a notification the
+              Desktop app does not confirm in time is also sent to your preferred channel. Approval
+              notifications are not affected.
+            </p>
             {fallbackError ? (
               <div className="message message--error" role="alert">
                 {fallbackError}

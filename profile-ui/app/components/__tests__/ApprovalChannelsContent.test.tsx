@@ -112,6 +112,8 @@ function renderTab() {
 }
 
 const FALLBACK_LABEL = 'Also send plugin notifications to my external channel'
+const FALLBACK_DESCRIPTION =
+  'Plugin notifications go to the Desktop app first. When this is on, a notification the Desktop app does not confirm in time is also sent to your preferred channel. Approval notifications are not affected.'
 const NO_CHANNEL_NOTE = 'No external channels are connected. Connect one under Social channels.'
 
 function fallbackCheckbox() {
@@ -268,6 +270,15 @@ describe('Approval channels plugin notification fallback', () => {
     const checkbox = fallbackCheckbox()
     expect(checkbox).not.toBeChecked()
     expect(checkbox).toBeEnabled()
+  })
+
+  it('the fallback checkbox is named by its label and described by the description', async () => {
+    renderTab()
+
+    await screen.findByRole('heading', { name: 'Plugin notifications' })
+    const checkbox = screen.getByRole('checkbox', { name: FALLBACK_LABEL })
+    expect(checkbox).toHaveAccessibleName(FALLBACK_LABEL)
+    expect(checkbox).toHaveAccessibleDescription(FALLBACK_DESCRIPTION)
   })
 
   it('turning external delivery on sends only the fallback and the marker', async () => {
