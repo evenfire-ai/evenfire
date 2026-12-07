@@ -102,11 +102,6 @@ const H = 'alpha-host'
 const READER = `channel-reader-${H}`
 const H2 = 'beta-host'
 const NS = 'channels'
-const MANAGED = {
-  'clerum.io/managed-by': 'host-context-controller',
-  'clerum.io/host': H,
-  'clerum.io/component': 'channel-reader',
-}
 const WAITING = 'channel-reader: waiting for CommunicationChannel inventory'
 
 function makeHost(): HostCRD {
