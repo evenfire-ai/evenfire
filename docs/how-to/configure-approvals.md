@@ -1,10 +1,14 @@
 # How to: configure human-in-the-loop approvals
 
 The approval system is **on by default** (`CLERUM_ENABLE_APPROVAL` defaults to
-`true`). **An MCP tool call suspends** until an explicit approve or deny unless
-an earlier approval already covers it: approving once for the rest of the
-turn, an "always" grant for the tool, or a grant for its whole MCP server lets
-later matching calls run without a new prompt. The per-tool overrides below do
+`true`). **In a `manual` session, an MCP tool call suspends** until an
+explicit approve or deny unless an earlier approval already covers it:
+approving once for the rest of the turn, an "always" grant for the tool, or a
+grant for its whole MCP server lets later matching calls run without a new
+prompt. In an `auto` session every MCP tool call shows a card. At `allow_all`
+an MCP tool call runs with no card unless a guardrail `ask` applies; Telegram, Slack and
+Teams sessions run at `allow_all` unless the Host ceiling or the channel cap is
+lower (see [Approval modes](#approval-modes)). The per-tool overrides below do
 not apply to MCP tools.
 Among **native** tools, five require approval by default — `shell_exec`,
 `http_request`, `cron_manage`, `browser_open`, and `browser_navigate`.
@@ -408,8 +412,9 @@ The host detail page in Control UI has a per-tool approval editor
 Required / Skip** — plus a risk hint when an override loosens a tool whose
 built-in default is Required (for example `shell_exec` or `http_request` set
 to Skip). Saving writes the same `spec.approval.tools` field on the `Host`
-CRD shown above; it is a front end for it, not a second mechanism. MCP tools
-stay approval-required by default regardless of what is set here. See
+CRD shown above; it is a front end for it, not a second mechanism. Nothing set
+here changes MCP tools: they ask in `manual` and `auto` sessions and run with
+no card at `allow_all`. See
 [Control UI](../surfaces/control-ui.md).
 
 ## Where humans approve
