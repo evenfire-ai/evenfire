@@ -72,11 +72,13 @@ export type NotificationPreferences = {
   verifiedMedia: NotificationPreferenceMedium[]
 }
 
+// Every preference field is optional: an absent key keeps the stored value, so
+// a body names only what the user changed. `null` is a value (it clears the
+// medium or the account), not absence.
 export type UpdateNotificationPreferencesInput = {
-  preferredMedium: NotificationPreferenceMedium | null
-  // An absent key keeps the stored preferred account.
+  preferredMedium?: NotificationPreferenceMedium | null
   preferredAccountId?: string | null
-  channelFallbackEnabled: boolean
+  channelFallbackEnabled?: boolean
   // Sent only by a user action that turns the channel fallback on; the server
   // refuses `channelFallbackEnabled: true` without it unless the stored value
   // is already true.

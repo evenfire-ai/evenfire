@@ -64,6 +64,7 @@ export function ApprovalChannelsContent() {
   async function loadAll(forceAccess = false) {
     setState('loading')
     setError('')
+    setFallbackError('')
     try {
       const [, nextAccounts, nextPreferences] = await Promise.all([
         refreshApprovalTargets({ force: forceAccess }),
@@ -93,6 +94,8 @@ export function ApprovalChannelsContent() {
     setBusy(true)
     setPreferredEditError('')
     try {
+      // Only the channel is named, so the server keeps the stored fallback even
+      // when another device changed it after this page loaded.
       const next = await updateNotificationPreferences({
         preferredMedium:
           preferredMedium === 'telegram' ||
@@ -101,7 +104,6 @@ export function ApprovalChannelsContent() {
             ? preferredMedium
             : null,
         preferredAccountId,
-        channelFallbackEnabled: preferences.channelFallbackEnabled,
       })
       setPreferences(next)
       setEditingPreferred(false)
@@ -112,11 +114,9 @@ export function ApprovalChannelsContent() {
     } catch (err) {
       const message = err instanceof Error ? err.message : ''
       setPreferredEditError(
-        message.includes('channel_fallback_opt_in_required')
-          ? 'Your notification settings changed since this page loaded. Cancel, refresh the page, and try again.'
-          : message.includes('preferred_account_not_found')
-            ? 'That channel is no longer available. Pick another or leave Automatic.'
-            : 'Could not update the preferred channel.'
+        message.includes('preferred_account_not_found')
+          ? 'That channel is no longer available. Pick another or leave Automatic.'
+          : 'Could not update the preferred channel.'
       )
     } finally {
       setBusy(false)
@@ -128,13 +128,14 @@ export function ApprovalChannelsContent() {
     setBusy(true)
     setFallbackError('')
     try {
-      // No preferredAccountId key: the server keeps the stored account. The
-      // opt-in marker is sent only when this click turns the fallback on.
-      const next = await updateNotificationPreferences({
-        preferredMedium: preferences.preferredMedium,
-        channelFallbackEnabled: nextEnabled,
-        ...(nextEnabled ? { channelFallbackOptIn: true } : {}),
-      })
+      // Only the fallback is named, so the server keeps the stored medium and
+      // account even when another device changed them after this page loaded.
+      // The opt-in marker is sent only when this click turns the fallback on.
+      const next = await updateNotificationPreferences(
+        nextEnabled
+          ? { channelFallbackEnabled: true, channelFallbackOptIn: true }
+          : { channelFallbackEnabled: false }
+      )
       setPreferences(next)
       showToast(
         nextEnabled
@@ -208,13 +209,23 @@ export function ApprovalChannelsContent() {
         {state === 'ready' && preferences ? (
           <section className="section settings-section">
             <h2 className="section-title">Plugin notifications</h2>
+            {/* The description sits outside the label so the checkbox's accessible
+                name is the label alone; aria-describedby reads it as the description. */}
             <CheckboxField
               checked={preferences.channelFallbackEnabled}
               disabled={busy}
               label="Also send plugin notifications to my external channel"
-              description="Plugin notifications go to the Desktop app first. When this is on, a notification the Desktop app does not confirm in time is also sent to your preferred channel. Approval notifications are not affected."
+              aria-describedby="plugin-notification-fallback-description"
               onChange={event => void changeChannelFallback(event.target.checked)}
             />
+            <p
+              id="plugin-notification-fallback-description"
+              className="cu-checkbox-field__description"
+            >
+              Plugin notifications go to the Desktop app first. When this is on, a notification the
+              Desktop app does not confirm in time is also sent to your preferred channel. Approval
+              notifications are not affected.
+            </p>
             {fallbackError ? (
               <div className="message message--error" role="alert">
                 {fallbackError}
