@@ -475,6 +475,43 @@ describe('channel-reader RBAC', () => {
     )
   })
 
+  it('a Service failure while waiting for the inventory stays loud', async () => {
+    const w = createWorld()
+    w.addChannel('c1', 'cred-a')
+    w.synced.current = false
+    const enqueue = vi.spyOn(w.reconciler as any, 'enqueueControllerError')
+    const service = vi.spyOn(w.reconciler as any, 'reconcileChannelReaderService')
+    vi.spyOn(w.reconciler as any, 'provisionRuntimeTokenRevision').mockResolvedValue({
+      revision: 'runtime-revision',
+      scopeHash: (HostReconciler as any).runtimeTokenScopeHash(w.host, true),
+    })
+    const serviceRead = w.coreApi.readNamespacedService.getMockImplementation()
+    w.coreApi.readNamespacedService.mockImplementation(async (req: Obj, ...rest: unknown[]) => {
+      if (req.namespace === NS && req.name === READER) throw apiError(500)
+      return serviceRead ? serviceRead(req, ...rest) : {}
+    })
+
+    await expect(w.reconciler.reconcile(w.host)).rejects.toThrow(
+      `Failed to converge channel-reader resources for Host "${H}"`
+    )
+
+    expect(service).toHaveBeenCalledOnce()
+    expect(w.coreApi.readNamespacedService).toHaveBeenCalledWith(
+      expect.objectContaining({ name: READER, namespace: NS })
+    )
+    expect(w.calls.filter(c => /(ServiceAccount|Role|RoleBinding|Deployment)\//.test(c))).toEqual(
+      []
+    )
+    expect(w.reconciler.getStatus(H)?.channelReader).toMatchObject({
+      ready: false,
+      message: WAITING,
+    })
+    expect(w.reconciler.getStatus(H)?.message).toBe('channel-reader: HTTP 500')
+    expect(
+      enqueue.mock.calls.filter(([, reason]) => reason === 'channel_reader_reconcile_failed')
+    ).toHaveLength(1)
+  })
+
   it('foreign SA refused', async () => {
     const w = createWorld()
     w.addChannel('c1', 'cred-a')
