@@ -55,6 +55,10 @@ import {
 } from './services/codexSubscriptionConnection.js'
 import { applyCodexSubscriptionOAuthStateSchema } from './services/codexSubscriptionOAuthState.js'
 import {
+  USER_RESTORATION_OPERATIONS_MIGRATION,
+  applyUserRestorationOperationsSchema,
+} from './services/directory/userRestorationSchema.js'
+import {
   applyEntityChangeCheckpointSchema,
   applyEntityChangeDefinerSearchPathSchema,
   applyEntityChangeSchema,
@@ -6801,6 +6805,12 @@ export const CONTROL_API_MIGRATIONS: DbMigration[] = [
     // Its foreign key to users needs a lock on users, as 0159's does.
     version: OIDC_DESKTOP_SIGN_IN_MIGRATION,
     apply: applyOidcDesktopSignInSchema,
+    lockRetries: 2,
+  },
+  {
+    // Its foreign key to control_admin_users needs a lock on that table.
+    version: USER_RESTORATION_OPERATIONS_MIGRATION,
+    apply: applyUserRestorationOperationsSchema,
     lockRetries: 2,
   },
 ]

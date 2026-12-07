@@ -93,6 +93,7 @@ usage_hourly	none
 user_agents	none
 user_contexts	none
 user_notification_preferences	none
+user_restoration_operations	none
 user_workflow_triggers	delete
 workflow_authority_bindings	read
 users	none
