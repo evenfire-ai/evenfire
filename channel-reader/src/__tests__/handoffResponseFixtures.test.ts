@@ -2,26 +2,28 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { randomUUID } from 'node:crypto'
 import http from 'node:http'
 import type { AddressInfo } from 'node:net'
+import { config } from '../config'
 import {
   type SlackEnrollmentHandoff,
   type SlackMessageHandoff,
   createChannelReaderHandoffServer,
 } from '../handoffServer'
-import { ChannelReader } from '../main'
+import { CONVERSATION_QUEUE_FULL_NOTICE, ChannelReader } from '../main'
 import { RPCClient } from '../rpcClient'
+import type { ChannelAdapter } from '../types'
+import conversationQueueSaturatedAnswer from './fixtures/slack-handoff-response-conversation-queue-saturated.json'
 import enrollmentAdapterUnavailableAnswer from './fixtures/slack-handoff-response-enrollment-adapter-unavailable.json'
-import inFlightAnswer from './fixtures/slack-handoff-response-in-flight.json'
-import transientAnswer from './fixtures/slack-handoff-response-transient.json'
+import messageAdapterUnavailableAnswer from './fixtures/slack-handoff-response-message-adapter-unavailable.json'
 
 vi.hoisted(() => {
   process.env.CLERUM_HOST_REF = process.env.CLERUM_HOST_REF ?? 'test-host'
 })
 
 // The hand-off answers the reader's tests replay are produced here, by the real
-// hand-off server in front of a real ChannelReader and RPCClient. The only fake
-// is the mcp-host HTTP boundary (global fetch). The reader's
-// test/server.slackAck.test.ts reads the same files, so a change to any of these
-// answers fails one side or the other.
+// hand-off server in front of a real ChannelReader and RPCClient. The fakes are
+// the mcp-host HTTP boundary (global fetch) and, where a case needs one, the
+// Slack provider adapter. The reader's test/server.slackAck.test.ts reads the
+// same files, so a change to any of these answers fails one side or the other.
 
 type HandoffAnswer = { status: number; body: unknown }
 
@@ -108,14 +110,130 @@ afterEach(() => {
   vi.restoreAllMocks()
 })
 
-describe('shared Slack hand-off response fixtures', () => {
-  it('the hand-off server emits the shared response fixtures', async () => {
-    vi.spyOn(console, 'log').mockImplementation(() => undefined)
-    vi.spyOn(console, 'warn').mockImplementation(() => undefined)
-    vi.spyOn(console, 'error').mockImplementation(() => undefined)
+function slackAdapter(canDeliver: boolean): ChannelAdapter {
+  return {
+    channelType: 'slack',
+    connect: vi.fn(async () => undefined),
+    disconnect: vi.fn(async () => undefined),
+    canDeliver: vi.fn(() => canDeliver),
+    fetchMessages: vi.fn(async () => []),
+    sendMessage: vi.fn(async () => 'sent'),
+    editMessage: vi.fn(async () => undefined),
+  }
+}
 
-    // mcp-host: the first authorize of each event is held until released and
-    // then answered 503 (undecided); every other path is unexpected here.
+async function withHandoffServer(
+  reader: ChannelReader,
+  run: (post: (body: unknown) => Promise<HandoffAnswer>) => Promise<void>
+): Promise<number> {
+  const bearer = ['fixture', 'handoff', randomUUID()].join('-')
+  const server = createChannelReaderHandoffServer(reader, bearer)
+  let requests = 0
+  server.on('request', () => {
+    requests += 1
+  })
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+  try {
+    const { port } = server.address() as AddressInfo
+    await run(body => postHandoff(port, bearer, body))
+  } finally {
+    await new Promise<void>(resolve => server.close(() => resolve()))
+  }
+  return requests
+}
+
+function silenceConsole(): void {
+  vi.spyOn(console, 'log').mockImplementation(() => undefined)
+  vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+  vi.spyOn(console, 'error').mockImplementation(() => undefined)
+}
+
+describe('shared Slack hand-off response fixtures', () => {
+  it('the hand-off server emits the shared adapter-unavailable fixtures', async () => {
+    silenceConsole()
+    // mcp-host: no path is expected; every request is recorded and refused.
+    const fetchMock = vi.fn(async (input: string | URL | Request) => {
+      throw new Error(`unexpected mcp-host request ${new URL(String(input)).pathname}`)
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    // message-adapter-unavailable, producer 1 (X205, R227): no adapter resolves.
+    // enrollment-adapter-unavailable (R131): the receiving channel has no adapter.
+    const withoutAdapter = new ChannelReader({
+      rpcClient: new RPCClient(MCP_HOST_BASE_URL),
+      notificationDeliveryClient: null,
+      adapters: new Map(),
+    })
+    const answers: HandoffAnswer[] = []
+    const requestsWithout = await withHandoffServer(withoutAdapter, async post => {
+      answers.push(await post(messageHandoff('ev-fixture-no-adapter')))
+      answers.push(await post(enrollmentHandoff('ev-fixture-enroll')))
+    })
+
+    // message-adapter-unavailable, producer 2 (X205, R229): the adapter that
+    // resolves cannot deliver.
+    const undeliverable = slackAdapter(false)
+    const withUndeliverable = new ChannelReader({
+      rpcClient: new RPCClient(MCP_HOST_BASE_URL),
+      notificationDeliveryClient: null,
+      adapters: new Map([['slack', undeliverable]]),
+    })
+    const requestsUndeliverable = await withHandoffServer(withUndeliverable, async post => {
+      answers.push(await post(messageHandoff('ev-fixture-undeliverable')))
+    })
+
+    // Witnesses: the server answered every hand-off, and the resolved adapter
+    // was asked whether it can deliver, once.
+    expect(requestsWithout).toBe(2)
+    expect(requestsUndeliverable).toBe(1)
+    expect(undeliverable.canDeliver).toHaveBeenCalledTimes(1)
+    expect(answers).toEqual([
+      messageAdapterUnavailableAnswer,
+      enrollmentAdapterUnavailableAnswer,
+      messageAdapterUnavailableAnswer,
+    ])
+    // Refused before the enqueue: no job reached mcp-host's authorize.
+    expect(fetchMock).not.toHaveBeenCalled()
+  })
+
+  it('the same message hand-off with a deliverable adapter is accepted and its job authorizes', async () => {
+    silenceConsole()
+    // Positive control for the fixture above: only the adapter differs. The
+    // authorize answers 403, so the job ends there (R204) and creates nothing.
+    const paths: string[] = []
+    const fetchMock = vi.fn(async (input: string | URL | Request) => {
+      const path = new URL(String(input)).pathname
+      paths.push(path)
+      if (path !== AUTHORIZE_PATH) throw new Error(`unexpected mcp-host request ${path}`)
+      return jsonResponse(403, { error: 'forbidden' })
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    const deliverable = slackAdapter(true)
+    const reader = new ChannelReader({
+      rpcClient: new RPCClient(MCP_HOST_BASE_URL),
+      notificationDeliveryClient: null,
+      adapters: new Map([['slack', deliverable]]),
+    })
+    let answer: HandoffAnswer | undefined
+    const requests = await withHandoffServer(reader, async post => {
+      answer = await post(messageHandoff('ev-fixture-deliverable'))
+    })
+    await reader.flushConversationQueues()
+
+    expect(requests).toBe(1)
+    expect(deliverable.canDeliver).toHaveBeenCalledTimes(1)
+    expect(answer).toEqual({ status: 200, body: { ok: true } })
+    expect(answer).not.toEqual(messageAdapterUnavailableAnswer)
+    expect(paths).toEqual([AUTHORIZE_PATH])
+  })
+
+  it('the hand-off server emits the shared queue-saturated fixture for a full conversation queue', async () => {
+    silenceConsole()
+    const warn = vi.mocked(console.warn)
+    // mcp-host: every authorize is held until released, so the first job keeps
+    // running and the queue of its key stays full while the third hand-off
+    // arrives. Released with 403, each job then ends at authorize (R204).
     const authorizations: Array<(response: Response) => void> = []
     const fetchMock = vi.fn(async (input: string | URL | Request) => {
       const path = new URL(String(input)).pathname
@@ -124,44 +242,72 @@ describe('shared Slack hand-off response fixtures', () => {
     })
     vi.stubGlobal('fetch', fetchMock)
 
-    // No adapters: the enrollment hand-off has no Slack adapter to read with.
+    // The per-key bound is read from CLERUM_CONVERSATION_QUEUE_MAX_DEPTH at load
+    // (vitest.config.ts: 64); lower it for this test and restore it, as
+    // inboundConcurrency.test.ts does.
+    const savedMaxDepth = config.perConversationQueueMaxDepth
+    config.perConversationQueueMaxDepth = 2
+    const adapter = slackAdapter(true)
     const reader = new ChannelReader({
       rpcClient: new RPCClient(MCP_HOST_BASE_URL),
       notificationDeliveryClient: null,
-      adapters: new Map(),
+      adapters: new Map([['slack', adapter]]),
     })
-    const bearer = ['fixture', 'handoff', randomUUID()].join('-')
-    const server = createChannelReaderHandoffServer(reader, bearer)
-    let requests = 0
-    server.on('request', () => {
-      requests += 1
-    })
-    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+    const answers: HandoffAnswer[] = []
     try {
-      const { port } = server.address() as AddressInfo
+      const requests = await withHandoffServer(reader, async post => {
+        // One sender, one conversation key: the first job runs (held at
+        // authorize), the second waits behind it, and the third finds the key
+        // at its bound of 2.
+        answers.push(await post(messageHandoff('ev-fixture-queue-1')))
+        await vi.waitFor(() => expect(authorizations).toHaveLength(1))
+        answers.push(await post(messageHandoff('ev-fixture-queue-2')))
+        answers.push(await post(messageHandoff('ev-fixture-queue-3')))
+      })
 
-      // in-flight: a second hand-off of an event whose attempt still runs.
-      const first = postHandoff(port, bearer, messageHandoff('ev-fixture-in-flight'))
-      await vi.waitFor(() => expect(authorizations).toHaveLength(1))
-      const inFlight = await postHandoff(port, bearer, messageHandoff('ev-fixture-in-flight'))
-      expect(requests).toBe(2)
-
-      // transient: the held attempt's authorization comes back undecided.
-      authorizations[0]!(jsonResponse(503, { authorized: false }))
-      const transient = await first
-
-      // enrollment-adapter-unavailable: the receiving channel has no adapter.
-      const enrollment = await postHandoff(port, bearer, enrollmentHandoff('ev-fixture-enroll'))
       expect(requests).toBe(3)
-
-      // Witness: the message event reached mcp-host's authorize once; the
-      // in-flight hand-off and the enrollment hand-off called nothing.
+      expect(answers).toEqual([
+        { status: 200, body: { ok: true } },
+        { status: 200, body: { ok: true } },
+        conversationQueueSaturatedAnswer,
+      ])
+      // Witnesses: the queue was full, not refused for another reason. Only
+      // the first job had reached authorize, the saturation was logged at 2/2,
+      // and the one notice of the episode went to the conversation.
       expect(fetchMock).toHaveBeenCalledTimes(1)
-      expect(transient).toEqual(transientAnswer)
-      expect(inFlight).toEqual(inFlightAnswer)
-      expect(enrollment).toEqual(enrollmentAdapterUnavailableAnswer)
+      expect(
+        warn.mock.calls.filter(call =>
+          String(call[0]).startsWith('[Main] Per-conversation FIFO queue saturated for slack:')
+        )
+      ).toHaveLength(1)
+      expect(
+        String(warn.mock.calls.find(call => String(call[0]).includes('saturated'))?.[0])
+      ).toMatch(/\(2\/2\)$/)
+      await vi.waitFor(() =>
+        expect(
+          vi
+            .mocked(adapter.sendMessage)
+            .mock.calls.filter(call => call[1] === CONVERSATION_QUEUE_FULL_NOTICE)
+        ).toHaveLength(1)
+      )
     } finally {
-      await new Promise<void>(resolve => server.close(() => resolve()))
+      // Drain: answer every authorize as it arrives until the queue is empty.
+      const drained = reader.flushConversationQueues()
+      let settled = false
+      void drained.then(() => {
+        settled = true
+      })
+      let released = 0
+      while (!settled) {
+        while (released < authorizations.length) {
+          authorizations[released]!(jsonResponse(403, { error: 'forbidden' }))
+          released += 1
+        }
+        await new Promise(resolve => setTimeout(resolve, 5))
+      }
+      config.perConversationQueueMaxDepth = savedMaxDepth
     }
+    // The two accepted jobs both ran to authorize once the queue drained.
+    expect(fetchMock).toHaveBeenCalledTimes(2)
   })
 })
