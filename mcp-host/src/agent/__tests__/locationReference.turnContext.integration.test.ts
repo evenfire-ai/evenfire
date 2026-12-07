@@ -259,6 +259,7 @@ describe('EvenDrive links through a complete task', () => {
       `gfs://main/${RID}`
     )
     expect(text.split('\n')).toContain(gfsLinkInstruction(BASE))
+    expect(text).not.toContain('call clerum__gfs_stat')
   })
 
   it('with a base and GFS tools gives the instruction, even with the prompt cache off and nothing referenced', async () => {
@@ -267,7 +268,10 @@ describe('EvenDrive links through a complete task', () => {
     expect(providerTools[0]!.map(tool => tool.name)).toContain('clerum__gfs_stat')
     const text = lastUserText(providerCalls[0]!)
     expect(text.startsWith('<turn-context>')).toBe(true)
-    expect(text.split('\n')).toContain(gfsLinkInstruction(BASE))
+    // The registry holds clerum__gfs_list and clerum__gfs_stat, so the
+    // instruction says how to get a listed entry's link.
+    expect(text.split('\n')).toContain(gfsLinkInstruction(BASE, true))
+    expect(text).toContain('call clerum__gfs_stat for that entry')
     expect(text.endsWith('Create a summary file here')).toBe(true)
   })
 

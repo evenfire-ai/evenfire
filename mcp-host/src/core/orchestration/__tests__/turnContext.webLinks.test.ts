@@ -169,6 +169,31 @@ describe('turn context EvenDrive links', () => {
     expect(text.split('\n').filter(l => l === gfsLinkInstruction(BASE))).toHaveLength(1)
   })
 
+  it("tells the model to get a listed entry's link with clerum__gfs_stat, only for entries it links", () => {
+    const text = block({ profileUiBaseUrl: BASE, gfsTools: true, gfsStatLinkLookup: true })
+    const [instruction] = text.split('\n').filter(l => l.includes('EvenDrive links always start'))
+    expect(instruction).toContain(
+      'A clerum__gfs_list or clerum__gfs_accessible result carries no webLink: when you need the link of one of its entries, call clerum__gfs_stat for that entry, and only for the entries you link.'
+    )
+    // The stat route comes before the gfsUri fallback, which it narrows.
+    expect(instruction!.indexOf('clerum__gfs_stat')).toBeLessThan(
+      instruction!.indexOf('cite its gfsUri')
+    )
+  })
+
+  it('names no clerum__gfs_stat route when the turn cannot call it', async () => {
+    for (const input of [
+      { profileUiBaseUrl: BASE, gfsTools: true },
+      { ...(await referenceLines()), profileUiBaseUrl: BASE, gfsTools: false },
+    ]) {
+      const [instruction] = block(input)
+        .split('\n')
+        .filter(l => l.includes('EvenDrive links always start'))
+      expect(instruction).toBe(gfsLinkInstruction(BASE))
+      expect(instruction).not.toContain('clerum__gfs_stat')
+    }
+  })
+
   it('with a base but no GFS tools and nothing referenced has no instruction', () => {
     const text = block({ profileUiBaseUrl: BASE, gfsTools: false })
     // Witness: the block was built.

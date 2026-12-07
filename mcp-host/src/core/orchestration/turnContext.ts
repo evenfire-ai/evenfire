@@ -142,6 +142,11 @@ export interface TurnContextInput {
   profileUiBaseUrl?: string | null
   /** Whether the turn's built registry holds any clerum__gfs_* tool. */
   gfsTools?: boolean
+  /**
+   * Whether the registry holds a GFS tool whose results carry no webLink
+   * together with clerum__gfs_stat, which gives one.
+   */
+  gfsStatLinkLookup?: boolean
 }
 
 export interface PreparedGfsUsage {
@@ -268,8 +273,15 @@ export const CLAIMED_FOLDER_NAME_NOTE =
  * one the model passes on as EvenDrive's. The origin is constant for the
  * process and this block is per-turn text, so it costs no prompt-cache reuse.
  */
-export function gfsLinkInstruction(origin: string): string {
-  return `When you mention an EvenDrive (gfs) file or folder to a person, link it as [name](webLink), copying the webLink exactly as a clerum__gfs_* tool result or a referenced_file or referenced_folder line of this turn context gives it. EvenDrive links always start with ${origin}/open/files?uri= and only those sources give them: never present any other link as an EvenDrive link, and never build, shorten or change one yourself. When the resource has no webLink, cite its gfsUri instead.`
+export function gfsLinkInstruction(origin: string, statLinkLookup = false): string {
+  // Listings leave links out to save tool-output budget. Without this sentence
+  // the model cites a listed entry's gfsUri even when the user asked for links.
+  // It asks for stat only per linked entry so a listing does not turn into one
+  // stat call per entry.
+  const lookup = statLinkLookup
+    ? ' A clerum__gfs_list or clerum__gfs_accessible result carries no webLink: when you need the link of one of its entries, call clerum__gfs_stat for that entry, and only for the entries you link.'
+    : ''
+  return `When you mention an EvenDrive (gfs) file or folder to a person, link it as [name](webLink), copying the webLink exactly as a clerum__gfs_* tool result or a referenced_file or referenced_folder line of this turn context gives it. EvenDrive links always start with ${origin}/open/files?uri= and only those sources give them: never present any other link as an EvenDrive link, and never build, shorten or change one yourself.${lookup} When the resource has no webLink, cite its gfsUri instead.`
 }
 
 // Client-supplied values are written with quotePromptValue, which keeps each
@@ -453,6 +465,6 @@ export function buildTurnContextBlock(input: TurnContextInput): string {
   // GFS tool result or a reference line that carries one. Otherwise it is
   // noise, and with the prompt cache off it would add a block to the turn.
   if (linkBase && (input.gfsTools || hasLinkedReference(input, linkBase)))
-    lines.push(gfsLinkInstruction(linkBase))
+    lines.push(gfsLinkInstruction(linkBase, input.gfsStatLinkLookup === true))
   return `<turn-context>\n${lines.join('\n')}\n</turn-context>\n\n`
 }

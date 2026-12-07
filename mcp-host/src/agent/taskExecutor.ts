@@ -145,7 +145,11 @@ import {
   turnContextImagesFromHydrated,
 } from '../internalTools/channelAttachmentHydration'
 import type { ChannelAttachmentStore } from '../internalTools/channelAttachmentStore'
-import { GFS_SAVE_ATTACHMENT_TOOL, GFS_TOOL_NAMES } from '../internalTools/gfs'
+import {
+  GFS_SAVE_ATTACHMENT_TOOL,
+  GFS_TOOLS_WITHOUT_WEB_LINKS,
+  GFS_TOOL_NAMES,
+} from '../internalTools/gfs'
 import type { GfsDownloadStore } from '../internalTools/gfsDownloadStore'
 import type { TaskLifecycle } from '../lifecycle/taskLifecycle'
 import type { SingleTurnProvider } from '../llm'
@@ -220,6 +224,7 @@ const FOLDER_WRITE_TOOLS = [
   GFS_SAVE_ATTACHMENT_TOOL,
 ] as const
 const GFS_LIST_TOOL = 'clerum__gfs_list'
+const GFS_STAT_TOOL = 'clerum__gfs_stat'
 
 export type ExecutorState = 'processing' | 'waiting_approval' | 'completed' | 'failed'
 
@@ -1617,6 +1622,9 @@ export class TaskExecutor {
       list: loopConfig.toolRegistry.get(GFS_LIST_TOOL) !== null,
     }
     const gfsTools = GFS_TOOL_NAMES.some(name => loopConfig.toolRegistry.get(name) !== null)
+    const gfsStatLinkLookup =
+      loopConfig.toolRegistry.get(GFS_STAT_TOOL) !== null &&
+      [...GFS_TOOLS_WITHOUT_WEB_LINKS].some(name => loopConfig.toolRegistry.get(name) !== null)
     // With a profile-ui base and GFS tools, the block carries the EvenDrive
     // link instruction even when the turn holds nothing else. Reference lines
     // that carry a link already bring the block through the reference checks.
@@ -1629,7 +1637,10 @@ export class TaskExecutor {
       saveAvailable ||
       (appConfig.profileUiBaseUrl && gfsTools)
     ) {
-      this.prependTurnContextBlock(messages, saveAvailable, folderTools, gfsTools)
+      this.prependTurnContextBlock(messages, saveAvailable, folderTools, {
+        gfsTools,
+        gfsStatLinkLookup,
+      })
     }
     if (this.turnTiming) {
       // buildLoopConfig assembles the tool registry (MCP schemas) and the
@@ -1655,7 +1666,7 @@ export class TaskExecutor {
     messages: ChatMessage[],
     saveAvailable: boolean,
     folderTools: TurnContextFolderTools,
-    gfsTools: boolean
+    gfs: { gfsTools: boolean; gfsStatLinkLookup: boolean }
   ): void {
     for (let i = messages.length - 1; i >= 0; i--) {
       const m = messages[i]
@@ -1692,7 +1703,7 @@ export class TaskExecutor {
         folderTools,
         preparedGfsFiles: this.preparedGfsFiles,
         profileUiBaseUrl: appConfig.profileUiBaseUrl,
-        gfsTools,
+        ...gfs,
       })
       const isCron = this.task.cronJobId !== undefined
       if (m.contentParts && m.contentParts.length > 0) {
