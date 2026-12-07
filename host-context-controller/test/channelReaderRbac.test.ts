@@ -44,6 +44,7 @@ vi.mock('../src/config', () => ({
     gfscPort: 8087,
     hostConfigMapName: 'mcp-host-config',
     hostServiceAccountName: 'mcp-host',
+    hostFullReconcileConcurrency: 2,
     hostWorkspaceStorageClassName: 'do-block-storage-retain',
     hostWorkspaceStorageSize: '10Gi',
     hostWorkspacePath: '/workspace',
@@ -1036,6 +1037,80 @@ describe('CommunicationChannel SecretResolved condition', () => {
     w.reconciler.setResolveCurrentHost(() => w.host)
     await w.reconciler.patchChannelReaderRevisionAnnotation(H)
     expect(await gauge()).toBe(1)
+  })
+
+  it('Host Secret missing removes reader RBAC and the revision patch recreates it', async () => {
+    const w = createWorld()
+    w.addChannel('c1', 'cred-a')
+    w.secrets.set('cred-a', { token: 'fixture-secret-data' })
+    await w.reconciler.reconcile(w.host)
+    expect(w.objects.has(`Role/${READER}`)).toBe(true)
+    expect(await gauge()).toBe(0)
+    const deleteBundle = vi.spyOn(w.reconciler as any, 'deleteHostRuntimeResources')
+    const secretRead = w.coreApi.readNamespacedSecret.getMockImplementation()!
+    w.coreApi.readNamespacedSecret.mockImplementation(async (req: Obj, ...rest: unknown[]) => {
+      if (req.name === 'host-secret') throw apiError(404)
+      return secretRead(req, ...rest)
+    })
+    w.calls.length = 0
+
+    await w.reconciler.reconcile(w.host)
+
+    expect(deleteBundle).toHaveBeenCalledOnce()
+    expect(w.calls).toEqual(
+      expect.arrayContaining([
+        `delete ServiceAccount/${READER}`,
+        `delete Role/${READER}`,
+        `delete RoleBinding/${READER}`,
+      ])
+    )
+    for (const kind of ['ServiceAccount', 'Role', 'RoleBinding']) {
+      expect(w.objects.has(`${kind}/${READER}`)).toBe(false)
+    }
+    expect(await gauge()).toBeUndefined()
+    expect(w.calls.filter(c => c.includes(' status '))).toEqual([])
+
+    // The revision patch turn grants the snapshot's names again; its
+    // Deployment patch answers 404 because the Deployment went with the bundle.
+    w.calls.length = 0
+    await w.reconciler.patchChannelReaderRevisionAnnotation(H)
+
+    expect(w.calls).toEqual(
+      expect.arrayContaining([
+        `create ServiceAccount/${READER}`,
+        `create Role/${READER}`,
+        `create RoleBinding/${READER}`,
+        `patch Deployment/${READER}`,
+      ])
+    )
+    expect(w.objects.has(`Deployment/${READER}`)).toBe(false)
+    expect(w.secretRule()?.resourceNames).toEqual(['cred-a'])
+    expect(await gauge()).toBe(0)
+  })
+
+  it('the orphan sweep clears the gauge', async () => {
+    const w = createWorld()
+    w.addChannel('c1', 'cred-missing')
+    await w.reconciler.reconcile(w.host)
+    expect(await gauge()).toBe(1)
+    const deleteBundle = vi.spyOn(w.reconciler as any, 'deleteHostRuntimeResources')
+    w.reconciler.setResolveCurrentHost(() => undefined)
+    const listReaderAccounts = w.coreApi.listNamespacedServiceAccount.getMockImplementation()
+    w.coreApi.listNamespacedServiceAccount.mockImplementation(
+      async (req: Obj, ...rest: unknown[]) => {
+        if (req.namespace === NS)
+          return { items: [structuredClone(w.objects.get(`ServiceAccount/${READER}`))] }
+        return listReaderAccounts ? listReaderAccounts(req, ...rest) : { items: [] }
+      }
+    )
+    w.calls.length = 0
+
+    await w.reconciler.fullReconcile([])
+
+    expect(deleteBundle.mock.calls.map(([name]) => name)).toContain(H)
+    expect(w.calls).toContain(`delete ServiceAccount/${READER}`)
+    expect(await gauge()).toBeUndefined()
+    expect(w.calls.filter(c => c.includes(' status '))).toEqual([])
   })
 
   it('no verdict when a Secret read fails', async () => {
