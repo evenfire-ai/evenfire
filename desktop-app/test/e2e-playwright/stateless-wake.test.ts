@@ -22,7 +22,7 @@
 // the host lists in `rpc.listSessions`. This renderer does not keep cached
 // sessions visible during a catalog refresh, so no scenario asserts it; that
 // behaviour is tracked by #827 (with #1109).
-import { type ElectronApplication, type Page, test as base } from '@playwright/test'
+import { type ElectronApplication, type Page, type TestInfo, test as base } from '@playwright/test'
 import { expect, launchFreshElectron, loginAs } from './fixtures.js'
 import { agentDisplayName } from './helpers/agentIdentity.js'
 import { startAgentChatFromFleet } from './helpers/agentNavigation.js'
@@ -314,9 +314,14 @@ test('Scenario 0 — the session list leaves a suspended agent asleep until a ch
 
   // The app starts on a chat tab, and the session list's auto-select may open
   // the newest catalog chat. Opening a chat wakes its host by design: if it
-  // belongs to the stateless agent, the window below is recorded but cannot
-  // assert "suspended". The calls the list would make are asserted either way.
+  // belongs to the stateless agent, its "suspended" samples cannot measure
+  // anything, so they stop asserting, the window still runs in full for the
+  // other hosts, and the scenario ends as skipped once their calls are
+  // asserted, instead of passing without a measurement.
   const bootOpened = await settledBootSelection(appPage)
+  const statelessChatOpenedReason =
+    `[stateless-wake] The session list auto-selected a chat of "${HOST_REF}", which wakes it by ` +
+    'design: Scenario 0 cannot observe that host asleep in this run.'
 
   const agentNames = await test.step('open Agents without selecting a stateless chat', async () => {
     await openAgentsPage(appPage)
@@ -340,6 +345,7 @@ test('Scenario 0 — the session list leaves a suspended agent asleep until a ch
   const samples: HostRuntimeSignal[] = []
   await test.step('the stateless host stays suspended while only the list is shown', async () => {
     const deadline = Date.now() + SCENARIO0_ASLEEP_WINDOW_MS
+    let statelessChatNoted = false
     while (Date.now() < deadline) {
       const signal = await readHostRuntimeSignal(appPage, HOST_REF, agentNames)
       samples.push(signal)
@@ -347,7 +353,18 @@ test('Scenario 0 — the session list leaves a suspended agent asleep until a ch
       // excluded from the attribution below, like the boot's.
       const active = await activeSessionAgent(appPage)
       if (active) bootOpened.add(active)
-      if (!bootOpened.has(HOST_REF)) {
+      // Its host is then awake by design, so its samples stop asserting; the
+      // window still runs to its end, because the attribution below must cover
+      // every other host for the full window, not just until this chat opened.
+      if (bootOpened.has(HOST_REF)) {
+        if (!statelessChatNoted) {
+          statelessChatNoted = true
+          testInfo.annotations.push({
+            type: 'stateless-chat-opened',
+            description: statelessChatOpenedReason,
+          })
+        }
+      } else {
         expect(
           signal.ready,
           `The session list must not wake "${HOST_REF}" before a chat is selected (sample ${samples.length}).`
@@ -366,6 +383,10 @@ test('Scenario 0 — the session list leaves a suspended agent asleep until a ch
     listCalls,
     'The session list must not list sessions on, nor wake, any host before a chat is selected.'
   ).toEqual([])
+  if (bootOpened.has(HOST_REF)) {
+    await attachListNoWakeSamples(testInfo, agentNames, bootOpened, samples)
+    test.skip(true, statelessChatOpenedReason)
+  }
 
   await test.step('selecting a chat of the stateless agent wakes its host', async () => {
     await openStatelessAgent(appPage)
@@ -378,6 +399,15 @@ test('Scenario 0 — the session list leaves a suspended agent asleep until a ch
       .toBe(true)
   })
 
+  await attachListNoWakeSamples(testInfo, agentNames, bootOpened, samples)
+})
+
+async function attachListNoWakeSamples(
+  testInfo: TestInfo,
+  agentNames: string[],
+  bootOpened: Set<string>,
+  samples: HostRuntimeSignal[]
+): Promise<void> {
   const payload = {
     host_ref: HOST_REF,
     agentNames,
@@ -389,7 +419,7 @@ test('Scenario 0 — the session list leaves a suspended agent asleep until a ch
     body: JSON.stringify(payload, null, 2),
     contentType: 'application/json',
   })
-})
+}
 
 // A send exercises exactly one of two real branches. We resolve which one by
 // racing the delivered-response signal against the waking-state affordance,

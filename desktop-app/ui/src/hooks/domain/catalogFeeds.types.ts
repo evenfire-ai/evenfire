@@ -11,7 +11,6 @@ export type CatalogFeedKey = 'all' | `agent:${string}`
  */
 export interface CatalogFacadeIntent {
   rev: number
-  suppress: number | undefined
 }
 
 /** A head request that could not go out yet, with the intent it carries. */

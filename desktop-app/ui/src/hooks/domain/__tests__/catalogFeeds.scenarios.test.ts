@@ -732,12 +732,12 @@ describe('rate limits and cooldown', () => {
     await h.start(['agent:a'])
     await h.settle(31_000)
     h.server.holdCalls(true)
-    h.feeds.requestHead('agent:a', { facade: { rev: 1, suppress: undefined } })
+    h.feeds.requestHead('agent:a', { facade: { rev: 1 } })
     await h.settle()
     const [head] = h.server.pending()
 
     h.feeds.releaseHosts(['a'])
-    h.feeds.requestHead('agent:a', { facade: { rev: 2, suppress: undefined } })
+    h.feeds.requestHead('agent:a', { facade: { rev: 2 } })
     head!.fail(await rateLimited('3'))
     await h.settle()
     h.server.holdCalls(false)
@@ -804,7 +804,7 @@ describe('forced heads before the mask is ready', () => {
     // forced intent, and fails too.
     await h.settle(61_000)
     h.server.failNext(errors.badGateway)
-    h.feeds.requestHead('all', { facade: { rev: 7, suppress: undefined } })
+    h.feeds.requestHead('all', { facade: { rev: 7 } })
     await h.settle()
     expect(h.requests()).toEqual(['head', 'head', 'head'])
 
@@ -821,11 +821,11 @@ describe('forced heads before the mask is ready', () => {
     h.holdTombstones(true)
     h.server.holdCalls(true)
     await h.start(['all'])
-    h.feeds.requestHead('all', { facade: { rev: 1, suppress: undefined } })
+    h.feeds.requestHead('all', { facade: { rev: 1 } })
     h.feeds.releaseHosts(['a'])
     h.server.pending()[0]!.release()
     await h.settle()
-    h.feeds.requestHead('all', { facade: { rev: 2, suppress: undefined } })
+    h.feeds.requestHead('all', { facade: { rev: 2 } })
 
     h.tombstoneCalls[0]!.release()
     await h.settle()
@@ -954,7 +954,7 @@ describe('engine rules without a scenario of their own', () => {
     h.feeds.enterScope({ generation: 1, scope: 'scope-a', sameUser: true })
     // Mounted after the scope entry: no deferred head of its own.
     h.feeds.mountFeed('all')
-    h.feeds.requestHead('agent:a', { facade: { rev: 3, suppress: undefined } })
+    h.feeds.requestHead('agent:a', { facade: { rev: 3 } })
     await h.settle()
     expect(h.server.calls).toEqual([])
 
@@ -991,11 +991,11 @@ describe('engine rules without a scenario of their own', () => {
     await h.start(['agent:a'])
     const sent = h.server.calls.length
 
-    h.feeds.requestHead('agent:a', { facade: { rev: 4, suppress: undefined } })
+    h.feeds.requestHead('agent:a', { facade: { rev: 4 } })
     await h.settle()
 
     expect(h.server.calls).toHaveLength(sent)
-    expect(h.facadeSettled).toEqual([{ key: 'agent:a', facade: { rev: 4, suppress: undefined } }])
+    expect(h.facadeSettled).toEqual([{ key: 'agent:a', facade: { rev: 4 } }])
   })
 
   it('reports a first head that failed as failed, not loading', async () => {
@@ -1178,10 +1178,10 @@ describe('engine rules without a scenario of their own', () => {
     h = await createFeedsHarness({ agents: [] })
     await h.start(['agent:x'])
 
-    h.feeds.requestHead('agent:x', { facade: { rev: 5, suppress: undefined } })
+    h.feeds.requestHead('agent:x', { facade: { rev: 5 } })
 
     expect(h.server.calls).toEqual([])
-    expect(h.facadeSettled).toEqual([{ key: 'agent:x', facade: { rev: 5, suppress: undefined } }])
+    expect(h.facadeSettled).toEqual([{ key: 'agent:x', facade: { rev: 5 } }])
   })
 
   it('sends no head for an agent feed whose agent left the access list', async () => {

@@ -305,8 +305,12 @@ export function useChatListController({
   // Selection requested for an agent before its chats have loaded, consumed by
   // the parent's agent-selection effect. Ref (not state): imperative, per-agent.
   const pendingChatSelectionByAgentRef = useRef<Record<string, PendingChatSelection>>({})
-  const suppressAutoSelectionByAgentRef = useRef<Map<string, number>>(new Map())
-  const suppressAutoSelectionSequenceRef = useRef(0)
+  // A `none` request that a run of the selection effect already served: its
+  // revision, and the pending object it served. Only its own facade may consume
+  // it, so it cannot leak into a later request of the agent.
+  const suppressionRevByAgentRef = useRef(
+    new Map<string, { rev: number; served: PendingChatSelection }>()
+  )
   const deletedChatIdsByAgentRef = useRef(new Map<string, Set<string>>())
   const requestGenerationRef = useRef(0)
   const authorityScopeGenerationRef = useRef(0)
@@ -343,8 +347,6 @@ export function useChatListController({
       }
     >()
   )
-  // The `requestGeneration` each facade was asked under.
-  const facadeGenerationRef = useRef(new WeakMap<CatalogFacadeIntent, number>())
   const [feedsVersion, setFeedsVersion] = useState(0)
 
   // Spec 15 §2.5 (B21) — pending-rename queue. A user rename is optimistic-local
@@ -507,6 +509,23 @@ export function useChatListController({
     }
   }, [selectedAgent])
 
+  // Leaving an agent ends the `none` request it served, even when the run that
+  // served it was cancelled before consuming its pending selection: going back
+  // to the agent with the same revision is a new visit. A `none` written after
+  // the served one is another request, not yet served, and stays. Runs in the
+  // effect body, not in its cleanup, so StrictMode's replay does not fire it.
+  const lastCommittedAgentRef = useRef<string | null>(null)
+  useEffect(() => {
+    const previousAgent = lastCommittedAgentRef.current
+    lastCommittedAgentRef.current = selectedAgent
+    if (previousAgent === null || previousAgent === selectedAgent) return
+    const served = suppressionRevByAgentRef.current.get(previousAgent)?.served
+    if (served !== undefined && pendingChatSelectionByAgentRef.current[previousAgent] === served) {
+      delete pendingChatSelectionByAgentRef.current[previousAgent]
+    }
+    suppressionRevByAgentRef.current.delete(previousAgent)
+  }, [selectedAgent])
+
   // The engine must know whether menu data is loaded before it enters a scope,
   // and the feeds must be mounted before the entry fires their heads.
   useEffect(() => {
@@ -619,7 +638,14 @@ export function useChatListController({
   const loadChatList = useCallback(
     async (
       agentRef: string,
-      selectionIntentRevisionAtRequest: number
+      selectionIntentRevisionAtRequest: number,
+      options: {
+        /**
+         * The pending `none` selection this call serves. Adopted before the
+         * first await, so a facade settling within this call already sees it.
+         */
+        servesNone?: PendingChatSelection
+      } = {}
     ): Promise<{
       index: ChatIndex
       merged: SidebarChatEntry[]
@@ -629,9 +655,13 @@ export function useChatListController({
        * the caller was cancelled.
        */
       releaseFacade: () => void
-      /** The caller was cancelled: this facade will not be released. */
-      discardFacade: () => void
     } | null> => {
+      if (options.servesNone) {
+        suppressionRevByAgentRef.current.set(agentRef, {
+          rev: selectionIntentRevisionAtRequest,
+          served: options.servesNone,
+        })
+      }
       const requestGeneration = ++requestGenerationRef.current
       const authorityScopeAtRequest = currentAuthorityScopeRef.current
       const hostAuthorityEpoch = getHostAuthorityEpoch(agentRef)
@@ -666,7 +696,6 @@ export function useChatListController({
           index,
           merged: [],
           releaseFacade: () => undefined,
-          discardFacade: () => undefined,
         }
       }
       if (
@@ -677,7 +706,6 @@ export function useChatListController({
           index,
           merged: [...index.chats].sort(byUpdatedDesc),
           releaseFacade: () => undefined,
-          discardFacade: () => undefined,
         }
       }
       const localIndex = toLocalIndex(index, authorityScope)
@@ -685,10 +713,7 @@ export function useChatListController({
       for (const chatId of localIndex.deletedChatIds) deleted.add(chatId)
       deletedChatIdsByAgentRef.current.set(agentRef, deleted)
       const merged = feeds.facadeMerged(agentRef, localIndex).map(row => sidebarEntryFromRow(row))
-      const intent: CatalogFacadeIntent = {
-        rev: selectionIntentRevisionAtRequest,
-        suppress: suppressAutoSelectionByAgentRef.current.get(agentRef),
-      }
+      const intent: CatalogFacadeIntent = { rev: selectionIntentRevisionAtRequest }
       const facadeView = {
         intent,
         merged,
@@ -707,9 +732,7 @@ export function useChatListController({
         facadeView.settledByView = false
         settleFacadeRef.current(agentFeedKey(agentRef), intent)
       }
-      facadeGenerationRef.current.set(intent, requestGeneration)
-      const discardFacade = () => leaveSuppressionMarker(agentRef, intent)
-      return { index, merged, releaseFacade, discardFacade }
+      return { index, merged, releaseFacade }
     },
     [authorityScope, chatStore.getIndex, feeds, getHostAuthorityEpoch, isHostAccessBlocked]
   )
@@ -720,27 +743,6 @@ export function useChatListController({
    * Runs once per facade, after its head published or against the published
    * view when the feed was in cooldown.
    */
-  /**
-   * A facade that will not settle decides what happens to the suppression
-   * marker it captured. With a successor (the agent still selected and not held,
-   * a newer `loadChatList` already started) the marker is the successor's and
-   * stays. Without one it goes, as the request it stood for is over: a `none`
-   * suppresses one result and does not outlive leaving the agent.
-   */
-  const leaveSuppressionMarker = (agentRef: string, facade: CatalogFacadeIntent) => {
-    const hasSuccessor =
-      selectedAgentRef.current === agentRef &&
-      !isHostAccessBlocked(agentRef) &&
-      facadeGenerationRef.current.get(facade) !== requestGenerationRef.current
-    if (hasSuccessor) return
-    if (
-      facade.suppress !== undefined &&
-      suppressAutoSelectionByAgentRef.current.get(agentRef) === facade.suppress
-    ) {
-      suppressAutoSelectionByAgentRef.current.delete(agentRef)
-    }
-  }
-
   const settleFacade = (key: CatalogFeedKey, facade: CatalogFacadeIntent) => {
     if (key === 'all') return
     const agentRef = key.slice('agent:'.length)
@@ -748,18 +750,30 @@ export function useChatListController({
     if (
       selectedAgentRef.current !== agentRef ||
       isHostAccessBlocked(agentRef) ||
-      // A newer facade of this agent owns the auto-select (and its marker),
-      // also one still reading the index: it was asked for after this one.
+      // A newer facade of this agent owns the auto-select, also one still
+      // reading the index: it was asked for after this one. A stale facade
+      // leaves every `none` request alone; only the current one judges them.
       facadeView?.intent !== facade ||
       facadeView.requestGeneration !== requestGenerationRef.current
     ) {
-      leaveSuppressionMarker(agentRef, facade)
       return
     }
-    // A mode:none request suppresses one deferred result. The marker is read now,
-    // not when the facade was asked for: a `none` written while the head flew
-    // must still hold, as must one kept across a re-run of the selection effect.
-    const suppressAutoSelection = suppressAutoSelectionByAgentRef.current.delete(agentRef)
+    // A `none` request suppresses one deferred result. A served one counts only
+    // for a facade asked under its revision; any other is from a superseded
+    // request and goes. An unserved one (written while the head flew, maybe
+    // without a re-run of the selection effect) counts while the revision has
+    // not moved since this facade was asked for.
+    const servedRequest = suppressionRevByAgentRef.current.get(agentRef)
+    suppressionRevByAgentRef.current.delete(agentRef)
+    let suppressAutoSelection = servedRequest?.rev === facade.rev
+    if (
+      !suppressAutoSelection &&
+      pendingChatSelectionByAgentRef.current[agentRef]?.mode === 'none' &&
+      host.current?.getSelectionIntentRevision() === facade.rev
+    ) {
+      delete pendingChatSelectionByAgentRef.current[agentRef]
+      suppressAutoSelection = true
+    }
     const chain = feeds.feedState(key)?.chain
     // The newest row the catalog listed, never a local-only row.
     const latestServerSession = feeds
@@ -804,7 +818,7 @@ export function useChatListController({
   /** Forget the selection state (logout teardown, the selected agent going away). */
   const clearList = useCallback(() => {
     pendingChatSelectionByAgentRef.current = {}
-    suppressAutoSelectionByAgentRef.current.clear()
+    suppressionRevByAgentRef.current.clear()
   }, [])
 
   /** Sidebar badge mirror of the `unreadTerminal` flag. */
@@ -883,15 +897,6 @@ export function useChatListController({
   const writePendingSelection = useCallback(
     (agentName: string, selection: PendingChatSelection) => {
       pendingChatSelectionByAgentRef.current[agentName] = selection
-      if (selection.mode === 'none') {
-        suppressAutoSelectionSequenceRef.current += 1
-        suppressAutoSelectionByAgentRef.current.set(
-          agentName,
-          suppressAutoSelectionSequenceRef.current
-        )
-      } else {
-        suppressAutoSelectionByAgentRef.current.delete(agentName)
-      }
     },
     []
   )

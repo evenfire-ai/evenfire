@@ -44,6 +44,8 @@ export interface RenderControllerOptions {
   onLayoutCommit?: (controller: ReturnType<typeof useAgentChatController>) => void
   /** Called with the controller's return value on every render, for frame-level assertions. */
   onRender?: (controller: ReturnType<typeof useAgentChatController>) => void
+  /** Mount under StrictMode: effects run, clean up and run again on mount. */
+  reactStrictMode?: boolean
 }
 
 /**
@@ -126,6 +128,7 @@ export function renderController(
     },
     {
       initialProps: params,
+      reactStrictMode: options.reactStrictMode,
       wrapper: ({ children }: { children: ReactNode }) => (
         <AgentTaskTrackerProvider>{children}</AgentTaskTrackerProvider>
       ),

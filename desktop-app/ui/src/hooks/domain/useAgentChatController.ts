@@ -2112,8 +2112,18 @@ export function useAgentChatController({
       cancelOlderMessagesLoad()
       loadedLocalMessageCountRef.current = 0
     }
+    // A `none` written while the list loaded (a notification that keeps the
+    // route, so the revision did not move) is a request this run never read:
+    // it must stay for the facade to judge.
+    const clearServedPendingSelection = () => {
+      if (readPendingSelection(selectedAgent) === requestedSelection) {
+        clearPendingSelection(selectedAgent)
+      }
+    }
     ;(async () => {
-      const result = await loadChatList(selectedAgent, selectionIntentRevision)
+      const result = await loadChatList(selectedAgent, selectionIntentRevision, {
+        servesNone: requestedSelection?.mode === 'none' ? requestedSelection : undefined,
+      })
       try {
         if (cancelled || isHostAccessBlocked(selectedAgent)) return
         // A newer selection intent, including an explicit blank New chat, owns
@@ -2136,9 +2146,7 @@ export function useAgentChatController({
           visibleChatId &&
           (staleSpecificSelection || staleLatestSelection || staleImplicitLoad)
         ) {
-          if (requestedSelection) {
-            clearPendingSelection(selectedAgent)
-          }
+          if (requestedSelection) clearServedPendingSelection()
           settleChatMessagesLoading(selectionIntentRevision)
           return
         }
@@ -2147,7 +2155,7 @@ export function useAgentChatController({
           applyEntryTitle(selectedAgent, requestedSelection.chatId, requestedSelection.title)
         }
 
-        clearPendingSelection(selectedAgent)
+        clearServedPendingSelection()
         if (requestedSelection?.mode === 'none') {
           settleChatMessagesLoading(selectionIntentRevision)
           return
@@ -2181,10 +2189,8 @@ export function useAgentChatController({
         // by their request. This continuation observes rejection without a second owner.
       } finally {
         // The list's cooldown auto-select judges the selection made above, so
-        // it waits for this point. A cleaned-up effect has no say any more, but
-        // its facade still gives back a suppression marker nobody else will use.
+        // it waits for this point. A cleaned-up effect has no say any more.
         if (!cancelled) result?.releaseFacade()
-        else result?.discardFacade()
       }
     })().catch(() => undefined)
 

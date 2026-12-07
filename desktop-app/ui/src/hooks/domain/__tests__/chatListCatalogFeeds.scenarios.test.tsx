@@ -1295,4 +1295,355 @@ describe('S-168: the cooldown auto-select judges the selection its caller made (
       'error'
     )
   })
+
+  // ─── A `none` request belongs to its request, not to the agent ───
+
+  /** Releases every held catalog call, and those they start, and stops holding. */
+  async function releaseHeads() {
+    for (let round = 0; round < 3; round += 1) {
+      await act(async () => {
+        clerum.catalogServer.holdCalls(false)
+        for (const call of clerum.catalogServer.pending()) call.release()
+      })
+      await settle()
+    }
+  }
+
+  const headOfAFlies = () =>
+    waitFor(() => expect(clerum.catalogServer.pending().some(c => c.query.agent === A)).toBe(true))
+
+  /** B selected, A with server session s-1 a day old and no local chats. */
+  async function onBWithAgentAOld() {
+    const now = Date.now()
+    clerum.chat.getIndex.mockResolvedValue(localIndex([]))
+    clerum.catalogServer.setRows([dbRow(A, 's-1', now - DAY)])
+    const view = renderController({ selectedAgent: B, agentNames: [A, B], navItem: 'chat' })
+    await waitFor(() => expect(headsOf(undefined)).toBeGreaterThan(0))
+    await settle()
+    return { view, now }
+  }
+
+  /** Minutes later A has a newer session s-2, and its head may leave again. */
+  function laterWithNewerSession(now: number) {
+    clock.offset = 120_000
+    clerum.catalogServer.setRows([dbRow(A, 's-2', Date.now()), dbRow(A, 's-1', now - DAY)])
+  }
+
+  /** `none` for A asked from B, then A selected: its run serves it while the head flies. */
+  async function serveNoneWithHeadInFlight() {
+    const { view, now } = await onBWithAgentAOld()
+    await act(async () => {
+      view.result.current.setPendingChatSelection(A, null, { suppressAutoSelect: true })
+    })
+    clerum.catalogServer.holdCalls(true)
+    view.rerender({ selectedAgent: A, agentNames: [A, B], navItem: 'chat' })
+    await headOfAFlies()
+    await settle()
+    return { view, now }
+  }
+
+  it('S-168g: a `none` that moved the revision off the chat route suppresses the next visit to chat', async () => {
+    const now = Date.now()
+    clerum.chat.getIndex.mockResolvedValue(localIndex([]))
+    clerum.catalogServer.setRows([dbRow(A, 's-1', now - DAY)])
+    clerum.catalogServer.holdCalls(true)
+    const view = renderController({ selectedAgent: A, agentNames: [A, B], navItem: 'files' })
+    await headOfAFlies()
+    await settle()
+    // From the drawer: the route stays on Files and the effect does not re-run.
+    await act(async () => {
+      view.result.current.setPendingChatSelection(A, null, { suppressAutoSelect: true })
+    })
+    await releaseHeads()
+    view.rerender({ selectedAgent: A, agentNames: [A, B], navItem: 'chat' })
+    await settle()
+    await releaseHeads()
+
+    expect(listIds(view)).toEqual(['s-1'])
+    expect(view.result.current.activeChatId).toBeNull()
+  })
+
+  it('S-168h: a served `none` does not suppress a facade asked under a later revision', async () => {
+    const { view } = await serveNoneWithHeadInFlight()
+    await act(async () => {
+      view.result.current.clearActiveChat()
+    })
+    view.rerender({ selectedAgent: A, agentNames: [A, B], navItem: 'files' })
+    await settle()
+    view.rerender({ selectedAgent: A, agentNames: [A, B], navItem: 'chat' })
+    await settle()
+    await releaseHeads()
+
+    await waitFor(() => expect(view.result.current.activeChatId).toBe('s-1'))
+  })
+
+  it('S-168i: under StrictMode a pending `none` survives a re-run of the effect while the stale head still flies', async () => {
+    agentWithDraft()
+    clerum.chat.getIndex.mockResolvedValue(localIndex([]))
+    const view = renderController(
+      { selectedAgent: B, agentNames: [A, B], navItem: 'chat' },
+      { reactStrictMode: true }
+    )
+    await waitFor(() => expect(headsOf(undefined)).toBeGreaterThan(0))
+    await settle()
+    await act(async () => {
+      view.result.current.setPendingChatSelection(A, null, { suppressAutoSelect: true })
+    })
+    clerum.catalogServer.holdCalls(true)
+    view.rerender({ selectedAgent: A, agentNames: [A, B], navItem: 'chat' })
+    await headOfAFlies()
+    const indexGate = deferred<void>()
+    clerum.chat.getIndex.mockImplementation(async () => {
+      await indexGate.promise
+      return localIndex([])
+    })
+    view.rerender({ selectedAgent: A, agentNames: [A, B], navItem: 'files' })
+    await settle()
+    view.rerender({ selectedAgent: A, agentNames: [A, B], navItem: 'chat' })
+    await settle()
+    await act(async () => {
+      indexGate.resolve()
+    })
+    await settle()
+    await releaseHeads()
+
+    expect(listIds(view)).toEqual(['s-1'])
+    expect(view.result.current.activeChatId).toBeNull()
+  })
+
+  for (const withNone of [true, false]) {
+    const label = withNone ? 'a served `none`' : 'control, no `none`'
+    it(`S-168j: re-run, then leaving A while the next facade reads its index: ${label}`, async () => {
+      const { view, now } = await onBWithAgentAOld()
+      if (withNone) {
+        await act(async () => {
+          view.result.current.setPendingChatSelection(A, null, { suppressAutoSelect: true })
+        })
+      }
+      clerum.catalogServer.holdCalls(true)
+      view.rerender({ selectedAgent: A, agentNames: [A, B], navItem: 'chat' })
+      await headOfAFlies()
+      await settle()
+      const indexGate = deferred<void>()
+      clerum.chat.getIndex.mockImplementation(async () => {
+        await indexGate.promise
+        return localIndex([])
+      })
+      // A route change re-runs the effect; its facade reads the index while the
+      // stale head publishes, and A is left before that read resolves.
+      view.rerender({ selectedAgent: A, agentNames: [A, B], navItem: 'files' })
+      await settle()
+      await releaseHeads()
+      view.rerender({ selectedAgent: B, agentNames: [A, B], navItem: 'files' })
+      await settle()
+      await act(async () => {
+        indexGate.resolve()
+      })
+      await settle()
+      clerum.chat.getIndex.mockResolvedValue(localIndex([]))
+
+      laterWithNewerSession(now)
+      view.rerender({ selectedAgent: A, agentNames: [A, B], navItem: 'chat' })
+
+      await waitFor(() => expect(view.result.current.activeChatId).toBe('s-2'))
+    })
+
+    it(`S-168k: A→B→A while the head of the first facade flies: ${label}`, async () => {
+      const { view, now } = await onBWithAgentAOld()
+      if (withNone) {
+        await act(async () => {
+          view.result.current.setPendingChatSelection(A, null, { suppressAutoSelect: true })
+        })
+      }
+      clerum.catalogServer.holdCalls(true)
+      view.rerender({ selectedAgent: A, agentNames: [A, B], navItem: 'chat' })
+      await headOfAFlies()
+      await settle()
+      view.rerender({ selectedAgent: B, agentNames: [A, B], navItem: 'chat' })
+      await settle()
+      laterWithNewerSession(now)
+      view.rerender({ selectedAgent: A, agentNames: [A, B], navItem: 'chat' })
+      await settle()
+      await releaseHeads()
+
+      await waitFor(() => expect(view.result.current.activeChatId).toBe('s-2'))
+    })
+  }
+
+  it('S-168l: once its facade consumed it, a served `none` does not suppress a later re-run', async () => {
+    const { view, now } = await serveNoneWithHeadInFlight()
+    const indexGate = deferred<void>()
+    clerum.chat.getIndex.mockImplementation(async () => {
+      await indexGate.promise
+      return localIndex([])
+    })
+    view.rerender({ selectedAgent: A, agentNames: [A, B], navItem: 'files' })
+    await settle()
+    view.rerender({ selectedAgent: A, agentNames: [A, B], navItem: 'chat' })
+    await settle()
+    await act(async () => {
+      indexGate.resolve()
+    })
+    await settle()
+    await releaseHeads()
+    expect(view.result.current.activeChatId).toBeNull()
+    clerum.chat.getIndex.mockResolvedValue(localIndex([]))
+
+    // The re-run opens s-1 from the published view; only the facade's own
+    // auto-select can move it to s-2.
+    laterWithNewerSession(now)
+    clerum.catalogServer.holdCalls(true)
+    view.rerender({ selectedAgent: A, agentNames: [A, B], navItem: 'files' })
+    await settle()
+    view.rerender({ selectedAgent: A, agentNames: [A, B], navItem: 'chat' })
+    await settle()
+    expect(view.result.current.activeChatId).toBe('s-1')
+    await releaseHeads()
+
+    await waitFor(() => expect(view.result.current.activeChatId).toBe('s-2'))
+  })
+
+  it('S-168m: an unserved `none` suppresses one facade; the next re-run opens the newest session', async () => {
+    clerum.chat.getIndex.mockResolvedValue(localIndex([]))
+    clerum.catalogServer.setRows([dbRow(A, 's-1', Date.now() - DAY)])
+    clerum.catalogServer.holdCalls(true)
+    const view = renderController({ selectedAgent: A, agentNames: [A, B], navItem: 'chat' })
+    await headOfAFlies()
+    await act(async () => {
+      view.result.current.setPendingChatSelection(A, null)
+    })
+    await releaseHeads()
+    expect(view.result.current.activeChatId).toBeNull()
+
+    // A re-run with the same revision whose two runs both read the selection
+    // before either finishes: a `none` left in place would be served again.
+    const indexGate = deferred<void>()
+    clerum.chat.getIndex.mockImplementation(async () => {
+      await indexGate.promise
+      return localIndex([])
+    })
+    view.rerender({ selectedAgent: A, agentNames: [A, B], navItem: 'files' })
+    await settle()
+    view.rerender({ selectedAgent: A, agentNames: [A, B], navItem: 'chat' })
+    await settle()
+    await act(async () => {
+      indexGate.resolve()
+    })
+    await settle()
+    await releaseHeads()
+
+    await waitFor(() => expect(view.result.current.activeChatId).toBe('s-1'))
+  })
+
+  it('S-168n: an unserved `none` outlives leaving A before its facade is judged, and suppresses the next visit', async () => {
+    const now = Date.now()
+    clerum.chat.getIndex.mockResolvedValue(localIndex([]))
+    clerum.catalogServer.setRows([dbRow(A, 's-1', now - DAY)])
+    clerum.catalogServer.holdCalls(true)
+    const view = renderController({ selectedAgent: A, agentNames: [A, B], navItem: 'chat' })
+    await headOfAFlies()
+    await settle()
+    await act(async () => {
+      view.result.current.setPendingChatSelection(A, null)
+    })
+    view.rerender({ selectedAgent: B, agentNames: [A, B], navItem: 'chat' })
+    await settle()
+    await releaseHeads()
+
+    laterWithNewerSession(now)
+    view.rerender({ selectedAgent: A, agentNames: [A, B], navItem: 'chat' })
+    await waitFor(() => expect(listIds(view)).toEqual(['s-2', 's-1']))
+    await settle()
+
+    expect(view.result.current.activeChatId).toBeNull()
+  })
+
+  it('S-168o: a `none` written under the current revision suppresses even with a stale served one alive', async () => {
+    const { view } = await serveNoneWithHeadInFlight()
+    await act(async () => {
+      view.result.current.clearActiveChat()
+    })
+    view.rerender({ selectedAgent: A, agentNames: [A, B], navItem: 'files' })
+    await settle()
+    view.rerender({ selectedAgent: A, agentNames: [A, B], navItem: 'chat' })
+    await settle()
+    // A notification without a chat for A, on the chat route: no new revision.
+    await act(async () => {
+      view.result.current.setPendingChatSelection(A, null)
+    })
+    await releaseHeads()
+
+    expect(listIds(view)).toEqual(['s-1'])
+    expect(view.result.current.activeChatId).toBeNull()
+  })
+
+  it('S-168p: a `none` written while the first run reads the index is not cleared by that run', async () => {
+    clerum.catalogServer.setRows([dbRow(A, 's-1', Date.now() - DAY)])
+    // No local chats: an implicit run with one would open it before the facade judges.
+    const indexGate = deferred<void>()
+    clerum.chat.getIndex.mockImplementation(async () => {
+      await indexGate.promise
+      return localIndex([])
+    })
+    clerum.catalogServer.holdCalls(true)
+    const view = renderController({ selectedAgent: A, agentNames: [A, B], navItem: 'chat' })
+    await settle()
+    await act(async () => {
+      view.result.current.setPendingChatSelection(A, null)
+    })
+    await act(async () => {
+      indexGate.resolve()
+    })
+    await settle()
+    await headOfAFlies()
+    await releaseHeads()
+
+    expect(listIds(view)).toEqual(['s-1'])
+    expect(view.result.current.activeChatId).toBeNull()
+  })
+
+  it('S-168q: a served `none` does not outlive leaving A while its run read the index', async () => {
+    const { view, now } = await onBWithAgentAOld()
+    await act(async () => {
+      view.result.current.setPendingChatSelection(A, null, { suppressAutoSelect: true })
+    })
+    const indexGate = deferred<void>()
+    clerum.chat.getIndex.mockImplementation(async () => {
+      await indexGate.promise
+      return localIndex([])
+    })
+    view.rerender({ selectedAgent: A, agentNames: [A, B], navItem: 'chat' })
+    await settle()
+    view.rerender({ selectedAgent: B, agentNames: [A, B], navItem: 'chat' })
+    await settle()
+    await act(async () => {
+      indexGate.resolve()
+    })
+    await settle()
+    clerum.chat.getIndex.mockResolvedValue(localIndex([]))
+
+    // Back to A without writing a new selection (workspace navigation restore).
+    laterWithNewerSession(now)
+    view.rerender({ selectedAgent: A, agentNames: [A, B], navItem: 'chat' })
+
+    await waitFor(() => expect(view.result.current.activeChatId).toBe('s-2'))
+  })
+
+  it('S-168r: a `none` written after the served one outlives leaving A and suppresses the next visit', async () => {
+    const { view, now } = await serveNoneWithHeadInFlight()
+    // A notification without a chat for A, on the chat route: same revision.
+    await act(async () => {
+      view.result.current.setPendingChatSelection(A, null)
+    })
+    view.rerender({ selectedAgent: B, agentNames: [A, B], navItem: 'chat' })
+    await settle()
+    await releaseHeads()
+
+    laterWithNewerSession(now)
+    view.rerender({ selectedAgent: A, agentNames: [A, B], navItem: 'chat' })
+    await waitFor(() => expect(listIds(view)).toEqual(['s-2', 's-1']))
+    await settle()
+
+    expect(view.result.current.activeChatId).toBeNull()
+  })
 })
