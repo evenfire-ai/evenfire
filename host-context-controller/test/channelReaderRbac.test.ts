@@ -1,0 +1,803 @@
+/**
+ * Scenarios for the per-Host channel-reader RBAC, the CommunicationChannel
+ * SecretResolved condition and the gauge that counts unusable Secrets.
+ *
+ * The Kubernetes side is one in-memory store (ServiceAccounts, Roles,
+ * RoleBindings, the channel-reader Deployment, the credentials Secrets and the
+ * CommunicationChannel objects with their status subresource). Every call the
+ * reconciler makes against it is appended to one call log, so a test can
+ * assert both what was written and the order of the writes.
+ */
+import { type MockInstance, afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import * as k8s from '@kubernetes/client-node'
+import { HostReconciler } from '../src/hostReconciler'
+import { HostContextLogger } from '../src/logger'
+import { channelReaderCredentialsUnavailable } from '../src/metrics'
+import type { CommunicationChannelCRD, HostCRD } from '../src/types'
+import {
+  asAppsApiWithSignedAssertionRpcProxy,
+  asCoreApi,
+  asNetworkingApi,
+  asRbacApi,
+  createMockAppsApi,
+  createMockCoreApi,
+  createMockNetworkingApi,
+  createMockRbacApi,
+} from './__fixtures__/testMocks'
+
+vi.mock('../src/config', () => ({
+  config: {
+    devMode: false,
+    port: 8081,
+    namespace: 'mcp-server',
+    controlPlaneNamespace: 'control-plane',
+    hostNamespace: 'mcp-host',
+    rpcProxyNamespace: 'rpc-proxy',
+    hostRpcProxyEdgeProtocol: 'signed-assertion-v1',
+    channelsNamespace: 'channels',
+    channelReaderImage: 'clerum/channel-reader:test',
+    channelReaderImagePullPolicy: 'IfNotPresent',
+    hostImage: 'clerum/mcp-host:0.6.0',
+    hostImagePullSecretName: 'clerum',
+    hostPort: 8080,
+    gfsNamespace: 'gfs',
+    gfscPort: 8087,
+    hostConfigMapName: 'mcp-host-config',
+    hostServiceAccountName: 'mcp-host',
+    hostWorkspaceStorageClassName: 'do-block-storage-retain',
+    hostWorkspaceStorageSize: '10Gi',
+    hostWorkspacePath: '/workspace',
+    hostResources: {
+      requests: { memory: '128Mi', cpu: '100m' },
+      limits: { memory: '512Mi', cpu: '500m' },
+    },
+    desktopImage: 'clerum/mcp-host-desktop:latest',
+    desktopPort: 3000,
+    desktopResources: {
+      requests: { memory: '256Mi', cpu: '250m' },
+      limits: { memory: '4Gi', cpu: '1000m' },
+    },
+    devMcpServers: [],
+    devContexts: [],
+    devAuthTokens: new Map(),
+    controlApiBaseUrl: 'https://control-api.example',
+    internalControlJwtHccHmacSecret: 'fixture-hcc-internal-control-secret',
+    hccTargetNamespace: 'mcp-host',
+    mcpHostGatewayUrl: 'https://workflow-approval-gateway.example',
+  },
+}))
+
+vi.mock('../src/mcpHostRuntimeTokenIssuerClient', () => ({
+  issueMcpHostRuntimeTokens: vi.fn().mockResolvedValue({
+    accessToken: 'test-token-access',
+    refreshToken: 'test-token-refresh',
+    mcpHostControlToken: 'test-token-control',
+    channelReaderMessageToken: 'test-token-message',
+    channelReaderApprovalToken: 'test-token-approval',
+    channelReaderWorkflowApprovalDecisionToken: 'test-token-decision',
+    channelReaderActivityToken: 'test-token-activity',
+    channelReaderCronReadToken: 'test-token-cron-read',
+    channelReaderCronAckToken: 'test-token-cron-ack',
+    expiresInSeconds: 600,
+    refreshExpiresInSeconds: 3600,
+    controlExpiresInSeconds: 600,
+    channelReaderMessageExpiresInSeconds: 600,
+    channelReaderApprovalExpiresInSeconds: 600,
+    channelReaderWorkflowApprovalDecisionExpiresInSeconds: 600,
+  }),
+}))
+
+vi.mock('../src/gfsHostBinding', () => ({
+  mintHostGfsToken: vi
+    .fn()
+    .mockImplementation(async ({ name, namespace }: { name: string; namespace: string }) => ({
+      ['to'.concat('ken')]: 'gfs-runtime-value',
+      expiresInSeconds: 300,
+      subject: `host:1st:${namespace}/${name}`,
+    })),
+}))
+
+const H = 'alpha-host'
+const READER = `channel-reader-${H}`
+const NS = 'channels'
+const MANAGED = {
+  'clerum.io/managed-by': 'host-context-controller',
+  'clerum.io/host': H,
+  'clerum.io/component': 'channel-reader',
+}
+const WAITING = 'channel-reader: waiting for CommunicationChannel inventory'
+
+function makeHost(): HostCRD {
+  return {
+    name: H,
+    namespace: 'mcp-host',
+    uid: 'alpha-host-uid',
+    generation: 1,
+    spec: { host: H, contextRef: 'context-a', secretRef: 'host-secret' },
+  }
+}
+
+type Obj = Record<string, any>
+type Condition = { type: string; status: string; reason: string; message: string }
+
+function apiError(code: number): Error & { code: number } {
+  return Object.assign(new Error(`HTTP ${code}`), { code })
+}
+
+/**
+ * The in-memory API. `objects` holds the channel-reader SA, Role, RoleBinding
+ * and Deployment by `<Kind>/<name>`; `secrets` the credentials Secrets of the
+ * channels namespace; `channels` the CommunicationChannel objects. The CC
+ * cache the reconciler reads is `channels` itself, as the watcher would hold it.
+ */
+function createWorld() {
+  const calls: string[] = []
+  const objects = new Map<string, Obj>()
+  const secrets = new Map<string, Record<string, string>>()
+  const channels = new Map<string, Obj>()
+  let rv = 100
+  const nextRv = () => String((rv += 1))
+  const failures = new Map<string, unknown>()
+  const failNext = (key: string, err: unknown) => failures.set(key, err)
+  const maybeFail = (key: string) => {
+    const err = failures.get(key)
+    if (err !== undefined) {
+      failures.delete(key)
+      throw err
+    }
+  }
+
+  const appsApi = createMockAppsApi()
+  const coreApi = createMockCoreApi()
+  const rbacApi = createMockRbacApi()
+  const networkingApi = createMockNetworkingApi()
+
+  function storeBacked(kind: string, mock: any, verbs: Record<string, string>) {
+    for (const [method, verb] of Object.entries(verbs)) {
+      const original = mock[method].getMockImplementation()
+      mock[method].mockImplementation(async (req: Obj, ...rest: unknown[]) => {
+        const name: string | undefined = req.name ?? req.body?.metadata?.name
+        const namespace: string | undefined = req.namespace
+        if (namespace !== NS || !name?.startsWith(READER) || name.endsWith('-runtime-auth')) {
+          return original ? original(req, ...rest) : {}
+        }
+        const key = `${kind}/${name}`
+        calls.push(`${verb} ${key}`)
+        maybeFail(`${verb} ${key}`)
+        const live = objects.get(key)
+        if (verb === 'read') {
+          if (!live) throw apiError(404)
+          return structuredClone(live)
+        }
+        if (verb === 'create') {
+          if (live) throw apiError(409)
+          const body = structuredClone(req.body)
+          body.metadata = { ...body.metadata, resourceVersion: nextRv(), uid: `uid-${key}` }
+          objects.set(key, body)
+          return structuredClone(body)
+        }
+        if (verb === 'replace') {
+          if (!live) throw apiError(404)
+          if (req.body.metadata?.resourceVersion !== live.metadata.resourceVersion) {
+            throw apiError(409)
+          }
+          const body = structuredClone(req.body)
+          body.metadata = { ...body.metadata, resourceVersion: nextRv() }
+          objects.set(key, body)
+          return structuredClone(body)
+        }
+        if (verb === 'patch') {
+          if (!live) throw apiError(404)
+          const annotations = req.body?.spec?.template?.metadata?.annotations ?? {}
+          live.spec.template.metadata = {
+            ...live.spec.template.metadata,
+            annotations: { ...live.spec.template.metadata?.annotations, ...annotations },
+          }
+          live.metadata.resourceVersion = nextRv()
+          return structuredClone(live)
+        }
+        if (verb === 'delete') {
+          if (!live) throw apiError(404)
+          objects.delete(key)
+          return {}
+        }
+        throw new Error(`unhandled verb ${verb}`)
+      })
+    }
+  }
+
+  storeBacked('ServiceAccount', coreApi, {
+    readNamespacedServiceAccount: 'read',
+    createNamespacedServiceAccount: 'create',
+    deleteNamespacedServiceAccount: 'delete',
+  })
+  storeBacked('Role', rbacApi, {
+    readNamespacedRole: 'read',
+    createNamespacedRole: 'create',
+    replaceNamespacedRole: 'replace',
+    deleteNamespacedRole: 'delete',
+  })
+  storeBacked('RoleBinding', rbacApi, {
+    readNamespacedRoleBinding: 'read',
+    createNamespacedRoleBinding: 'create',
+    replaceNamespacedRoleBinding: 'replace',
+    deleteNamespacedRoleBinding: 'delete',
+  })
+  storeBacked('Deployment', appsApi, {
+    readNamespacedDeployment: 'read',
+    createNamespacedDeployment: 'create',
+    replaceNamespacedDeployment: 'replace',
+    patchNamespacedDeployment: 'patch',
+    deleteNamespacedDeployment: 'delete',
+  })
+
+  const originalSecretRead = coreApi.readNamespacedSecret.getMockImplementation()
+  coreApi.readNamespacedSecret.mockImplementation(async (req: Obj, ...rest: unknown[]) => {
+    if (req.namespace === NS && req.name.startsWith('cred-')) {
+      calls.push(`read Secret/${req.name}`)
+      maybeFail(`read Secret/${req.name}`)
+      const data = secrets.get(req.name)
+      if (!data) throw apiError(404)
+      return { metadata: { name: req.name, namespace: NS }, data }
+    }
+    return originalSecretRead ? originalSecretRead(req, ...rest) : {}
+  })
+
+  const customApi = {
+    getNamespacedCustomObjectStatus: vi.fn(async (req: Obj) => {
+      calls.push(`get status CommunicationChannel/${req.name}`)
+      maybeFail(`get status CommunicationChannel/${req.name}`)
+      const live = channels.get(req.name)
+      if (!live) throw apiError(404)
+      return structuredClone(live)
+    }),
+    patchNamespacedCustomObjectStatus: vi.fn(async (req: Obj) => {
+      calls.push(`patch status CommunicationChannel/${req.name}`)
+      maybeFail(`patch status CommunicationChannel/${req.name}`)
+      const live = channels.get(req.name)
+      if (!live) throw apiError(404)
+      for (const op of req.body as Obj[]) {
+        if (op.op === 'test') {
+          if (op.path !== '/metadata/resourceVersion') throw new Error(`test on ${op.path}`)
+          if (op.value !== live.metadata.resourceVersion) throw apiError(422)
+        } else if (op.op === 'add' && op.path === '/status') {
+          live.status = structuredClone(op.value)
+        } else if (op.op === 'add' && op.path === '/status/conditions') {
+          // JSON Patch `add` on a member of a missing parent fails.
+          if (typeof live.status !== 'object' || live.status === null) throw apiError(422)
+          live.status.conditions = structuredClone(op.value)
+        } else {
+          throw new Error(`unhandled patch op ${op.op} ${op.path}`)
+        }
+      }
+      live.metadata.resourceVersion = nextRv()
+      return structuredClone(live)
+    }),
+    getNamespacedCustomObject: vi.fn(async () => {
+      throw apiError(404)
+    }),
+  }
+
+  const synced = { current: true }
+  const reconciler = new HostReconciler({} as k8s.KubeConfig, {
+    appsApi: asAppsApiWithSignedAssertionRpcProxy(appsApi),
+    coreApi: asCoreApi(coreApi),
+    networkingApi: asNetworkingApi(networkingApi),
+    rbacApi: asRbacApi(rbacApi),
+    customApi: customApi as unknown as k8s.CustomObjectsApi,
+    isCommunicationChannelCacheSynced: () => synced.current,
+  })
+  const syncedSpy = vi.fn(() => synced.current)
+  reconciler.setIsCommunicationChannelCacheSynced(syncedSpy)
+  const cacheList = (hostRef: string): CommunicationChannelCRD[] =>
+    [...channels.values()]
+      .filter(cc => cc.spec.hostRef === hostRef)
+      .map(cc => ({ name: cc.metadata.name, namespace: NS, spec: structuredClone(cc.spec) }))
+  reconciler.setFindCommunicationChannelsByHostRef(cacheList)
+  reconciler.setCountCommunicationChannels(hostRef => cacheList(hostRef).length)
+  reconciler.setFindCommunicationChannelsByCredentialsSecretName(name =>
+    [...channels.values()]
+      .filter(cc => cc.spec.credentialsSecretRef?.name === name)
+      .map(cc => ({ name: cc.metadata.name, namespace: NS, spec: structuredClone(cc.spec) }))
+  )
+  const host = makeHost()
+  reconciler.setResolveCurrentHost(name => (name === H ? host : undefined))
+  reconciler.setHostWatchAuthority(() => ({ known: true, generation: 1 }))
+
+  function addChannel(name: string, secretName?: string, hostRef = H) {
+    channels.set(name, {
+      metadata: { name, namespace: NS, resourceVersion: nextRv() },
+      spec: { hostRef, ...(secretName ? { credentialsSecretRef: { name: secretName } } : {}) },
+    })
+  }
+  const condition = (name: string): Condition | undefined =>
+    channels.get(name)?.status?.conditions?.find((c: Condition) => c.type === 'SecretResolved')
+  const role = () => objects.get(`Role/${READER}`)
+  const secretRule = () => role()?.rules?.find((rule: Obj) => rule.resources?.includes('secrets'))
+  const writes = (kind: string) =>
+    calls.filter(c => /^(create|replace|patch|delete) /.test(c) && c.includes(` ${kind}/`))
+
+  return {
+    calls,
+    objects,
+    secrets,
+    channels,
+    host,
+    reconciler,
+    appsApi,
+    coreApi,
+    rbacApi,
+    customApi,
+    synced,
+    syncedSpy,
+    failNext,
+    addChannel,
+    condition,
+    role,
+    secretRule,
+    writes,
+  }
+}
+
+async function gauge(host = H): Promise<number | undefined> {
+  const { values } = await channelReaderCredentialsUnavailable.get()
+  return values.find(v => v.labels.host === host)?.value
+}
+
+let errorLog: MockInstance<HostContextLogger['error']>
+let warnLog: MockInstance<HostContextLogger['warn']>
+beforeEach(() => {
+  channelReaderCredentialsUnavailable.reset()
+  errorLog = vi.spyOn(HostContextLogger.prototype, 'error')
+  warnLog = vi.spyOn(HostContextLogger.prototype, 'warn')
+})
+afterEach(() => {
+  vi.restoreAllMocks()
+})
+
+describe('channel-reader RBAC', () => {
+  it('creates reader RBAC for a Host with no channels', async () => {
+    const w = createWorld()
+    await w.reconciler.reconcile(w.host)
+
+    expect(w.calls.filter(c => c === `create ServiceAccount/${READER}`)).toHaveLength(1)
+    expect(w.calls.filter(c => c === `create Role/${READER}`)).toHaveLength(1)
+    expect(w.calls.filter(c => c === `create RoleBinding/${READER}`)).toHaveLength(1)
+    expect(w.role()?.rules).toEqual([
+      {
+        apiGroups: ['clerum.io'],
+        resources: ['communicationchannels'],
+        verbs: ['list', 'watch'],
+      },
+    ])
+    const binding = w.objects.get(`RoleBinding/${READER}`)
+    expect(binding?.roleRef).toMatchObject({ kind: 'Role', name: READER })
+    expect(binding?.subjects).toEqual([{ kind: 'ServiceAccount', name: READER, namespace: NS }])
+    const deployment = w.objects.get(`Deployment/${READER}`)
+    expect(deployment?.spec.replicas).toBe(0)
+    expect(deployment?.spec.template.spec.serviceAccountName).toBe(READER)
+  })
+
+  it("Role grants exactly the Host's Secret names", async () => {
+    const w = createWorld()
+    w.addChannel('c1', 'cred-b')
+    w.addChannel('c2', 'cred-a')
+    w.addChannel('c3', 'cred-b')
+    w.addChannel('other', 'cred-z', 'other-host')
+    w.secrets.set('cred-a', { token: 'ZmFrZQ==' })
+    w.secrets.set('cred-b', { token: 'ZmFrZQ==' })
+
+    await w.reconciler.reconcile(w.host)
+
+    expect(w.calls).toContain(`read Role/${READER}`)
+    expect(w.secretRule()).toEqual({
+      apiGroups: [''],
+      resources: ['secrets'],
+      resourceNames: ['cred-a', 'cred-b'],
+      verbs: ['get'],
+    })
+    expect(w.objects.get(`Deployment/${READER}`)?.spec.replicas).toBe(1)
+  })
+
+  it('new Secret granted before the roll', async () => {
+    const w = createWorld()
+    w.addChannel('c1', 'cred-a')
+    w.secrets.set('cred-a', { token: 'ZmFrZQ==' })
+    await w.reconciler.reconcile(w.host)
+    w.calls.length = 0
+
+    w.addChannel('c2', 'cred-b')
+    w.secrets.set('cred-b', { token: 'ZmFrZQ==' })
+    await w.reconciler.reconcile(w.host)
+
+    const roleUpdate = w.calls.indexOf(`replace Role/${READER}`)
+    const deploymentUpdate = w.calls.indexOf(`replace Deployment/${READER}`)
+    expect(roleUpdate).toBeGreaterThanOrEqual(0)
+    expect(deploymentUpdate).toBeGreaterThanOrEqual(0)
+    expect(roleUpdate).toBeLessThan(deploymentUpdate)
+    expect(w.secretRule()?.resourceNames).toEqual(['cred-a', 'cred-b'])
+  })
+
+  it('cache not authoritative', async () => {
+    const w = createWorld()
+    w.addChannel('c1', 'cred-a')
+    w.synced.current = false
+    const enqueue = vi.spyOn(w.reconciler as any, 'enqueueControllerError')
+    const service = vi.spyOn(w.reconciler as any, 'reconcileChannelReaderService')
+    // The Host's runtime-token scope was observed before the cache was lost, so
+    // the token step does not hold the pass before the reader block.
+    vi.spyOn(w.reconciler as any, 'provisionRuntimeTokenRevision').mockResolvedValue({
+      revision: 'runtime-revision',
+      scopeHash: (HostReconciler as any).runtimeTokenScopeHash(w.host, true),
+    })
+
+    await w.reconciler.reconcile(w.host)
+
+    expect(w.syncedSpy).toHaveBeenCalled()
+    expect(service).toHaveBeenCalledOnce()
+    for (const kind of ['ServiceAccount', 'Role', 'RoleBinding', 'Deployment']) {
+      expect(w.writes(kind)).toEqual([])
+    }
+    expect(w.reconciler.getStatus(H)?.message).toBe(WAITING)
+    expect(w.reconciler.getStatus(H)?.channelReader).toMatchObject({
+      ready: false,
+      message: WAITING,
+    })
+    expect(enqueue.mock.calls.map(([, reason]) => reason)).not.toContain(
+      'channel_reader_reconcile_failed'
+    )
+  })
+
+  it('foreign SA refused', async () => {
+    const w = createWorld()
+    w.addChannel('c1', 'cred-a')
+    w.objects.set(`ServiceAccount/${READER}`, {
+      metadata: { name: READER, namespace: NS, resourceVersion: '5', labels: {} },
+    })
+    const enqueue = vi.spyOn(w.reconciler as any, 'enqueueControllerError')
+
+    await expect(w.reconciler.reconcile(w.host)).rejects.toThrow(
+      `Failed to converge channel-reader resources for Host "${H}"`
+    )
+    expect(w.reconciler.getStatus(H)?.message).toContain(
+      `channel-reader ServiceAccount "${NS}/${READER}" is not HCC-owned`
+    )
+
+    expect(w.calls).toContain(`read ServiceAccount/${READER}`)
+    for (const kind of ['Role', 'RoleBinding', 'Deployment']) {
+      expect(w.writes(kind)).toEqual([])
+    }
+    expect(enqueue.mock.calls.map(([, reason]) => reason)).toContain(
+      'channel_reader_reconcile_failed'
+    )
+  })
+
+  it('RB with other roleRef refused', async () => {
+    const w = createWorld()
+    await w.reconciler.reconcile(w.host)
+    const binding = w.objects.get(`RoleBinding/${READER}`)!
+    binding.roleRef = { apiGroup: 'rbac.authorization.k8s.io', kind: 'Role', name: 'other' }
+    const before = structuredClone(binding)
+    w.calls.length = 0
+
+    await expect(w.reconciler.reconcile(w.host)).rejects.toThrow(
+      `Failed to converge channel-reader resources for Host "${H}"`
+    )
+    expect(w.reconciler.getStatus(H)?.message).toContain('roleRef differs')
+
+    expect(w.calls).toContain(`read RoleBinding/${READER}`)
+    expect(w.objects.get(`RoleBinding/${READER}`)).toEqual(before)
+    expect(w.writes('RoleBinding')).toEqual([])
+  })
+
+  it('X1 failure blocks the Deployment', async () => {
+    const w = createWorld()
+    w.addChannel('c1', 'cred-a')
+    w.failNext(`create Role/${READER}`, apiError(500))
+
+    await expect(w.reconciler.reconcile(w.host)).rejects.toThrow()
+
+    expect(w.calls).toContain(`create Role/${READER}`)
+    expect(w.writes('Deployment')).toEqual([])
+  })
+
+  it('Role replace re-read finds a relabelled or deleted Role', async () => {
+    for (const change of ['relabel', 'delete'] as const) {
+      const w = createWorld()
+      w.addChannel('c1', 'cred-a')
+      w.secrets.set('cred-a', { token: 'ZmFrZQ==' })
+      await w.reconciler.reconcile(w.host)
+      w.addChannel('c2', 'cred-b')
+      w.calls.length = 0
+      const deploymentWritesBefore = w.writes('Deployment').length
+      // The first replace of the reader Role loses a race: the Role changes under it.
+      const storeReplace = w.rbacApi.replaceNamespacedRole.getMockImplementation()!
+      let raced = false
+      w.rbacApi.replaceNamespacedRole.mockImplementation(async (req: Obj) => {
+        if (req.name !== READER || raced) return storeReplace(req)
+        raced = true
+        w.calls.push(`replace Role/${READER}`)
+        if (change === 'relabel') {
+          const live = w.objects.get(`Role/${READER}`)!
+          live.metadata.labels = { 'clerum.io/host': 'other-host' }
+          live.metadata.resourceVersion = '999'
+        } else {
+          w.objects.delete(`Role/${READER}`)
+        }
+        throw apiError(409)
+      })
+
+      await expect(w.reconciler.reconcile(w.host)).rejects.toThrow()
+
+      expect(w.calls.filter(c => c === `read Role/${READER}`)).toHaveLength(2)
+      expect(w.calls.filter(c => c === `replace Role/${READER}`)).toHaveLength(1)
+      expect(w.writes('Deployment')).toHaveLength(deploymentWritesBefore)
+    }
+  })
+
+  it('existing Host upgrades', async () => {
+    const w = createWorld()
+    w.addChannel('c1')
+    const legacy = (w.reconciler as any).buildChannelReaderDeployment(w.host, '', 1)
+    legacy.spec.template.spec.serviceAccountName = 'clerum-channel-reader'
+    legacy.metadata.resourceVersion = '7'
+    w.objects.set(`Deployment/${READER}`, legacy)
+
+    await w.reconciler.reconcile(w.host)
+
+    expect(w.calls).toContain(`read Deployment/${READER}`)
+    expect(w.calls).toContain(`replace Deployment/${READER}`)
+    expect(w.objects.get(`Deployment/${READER}`)?.spec.template.spec.serviceAccountName).toBe(
+      READER
+    )
+  })
+
+  it('delete removes reader RBAC', async () => {
+    const w = createWorld()
+    await w.reconciler.reconcile(w.host)
+    w.calls.length = 0
+    // The Host is gone from the watch inventory.
+    w.reconciler.setResolveCurrentHost(() => undefined)
+
+    await w.reconciler.reconcileDelete(H, 'mcp-host')
+
+    const deletes = w.calls.filter(c => c.startsWith('delete '))
+    expect(deletes).toEqual([
+      `delete Deployment/${READER}`,
+      `delete RoleBinding/${READER}`,
+      `delete Role/${READER}`,
+      `delete ServiceAccount/${READER}`,
+    ])
+    for (const kind of ['Deployment', 'RoleBinding', 'Role', 'ServiceAccount']) {
+      expect(w.objects.has(`${kind}/${READER}`)).toBe(false)
+    }
+  })
+})
+
+describe('channel-reader revision patch path', () => {
+  it('patch path X1 failure', async () => {
+    for (const code of [500, 404]) {
+      const w = createWorld()
+      w.addChannel('c1', 'cred-a')
+      w.secrets.set('cred-a', { token: 'ZmFrZQ==' })
+      await w.reconciler.reconcile(w.host)
+      w.objects.delete(`ServiceAccount/${READER}`)
+      w.calls.length = 0
+      errorLog.mockClear()
+      // A 404 here is a create in a missing namespace.
+      w.failNext(`create ServiceAccount/${READER}`, apiError(code))
+
+      await w.reconciler.patchChannelReaderRevisionAnnotation(H)
+
+      expect(w.calls).toContain(`create ServiceAccount/${READER}`)
+      expect(w.calls.filter(c => c.startsWith('patch Deployment/'))).toEqual([])
+      const line = errorLog.mock.calls.find(([message]) =>
+        String(message).includes('Failed to ensure channel-reader RBAC')
+      )
+      expect(line?.[1]).toMatchObject({
+        deployment: READER,
+        err: expect.objectContaining({ code }),
+      })
+    }
+  })
+
+  it('a Secret event alone updates the condition', async () => {
+    const w = createWorld()
+    w.addChannel('c1', 'cred-a')
+    w.secrets.set('cred-a', { token: 'ZmFrZQ==' })
+    await w.reconciler.reconcile(w.host)
+    expect(w.condition('c1')?.reason).toBe('SecretFound')
+    const reconcileCore = vi.spyOn(w.reconciler as any, 'reconcileCore')
+
+    w.secrets.delete('cred-a')
+    await w.reconciler.patchChannelReaderRevisionAnnotation(H)
+    expect(w.calls).toContain(`patch Deployment/${READER}`)
+    expect(w.condition('c1')).toMatchObject({ status: 'False', reason: 'SecretNotFound' })
+    expect(await gauge()).toBe(1)
+
+    w.secrets.set('cred-a', { token: 'ZmFrZQ==' })
+    await w.reconciler.patchChannelReaderRevisionAnnotation(H)
+    expect(w.condition('c1')).toMatchObject({ status: 'True', reason: 'SecretFound' })
+    expect(await gauge()).toBe(0)
+
+    // The same when the Deployment patch answers 404.
+    w.secrets.delete('cred-a')
+    w.failNext(`patch Deployment/${READER}`, apiError(404))
+    await w.reconciler.patchChannelReaderRevisionAnnotation(H)
+    expect(w.condition('c1')).toMatchObject({ status: 'False', reason: 'SecretNotFound' })
+    expect(await gauge()).toBe(1)
+    expect(reconcileCore).not.toHaveBeenCalled()
+  })
+})
+
+describe('CommunicationChannel SecretResolved condition', () => {
+  const found = (name: string) =>
+    `Secret "${NS}/${name}" is available to the channel reader of Host "${H}".`
+
+  it('CC conditions for found, missing and unreferenced Secrets', async () => {
+    for (const lane of ['reconcile', 'patch'] as const) {
+      const w = createWorld()
+      w.addChannel('c1', 'cred-a')
+      w.addChannel('c2', 'cred-missing')
+      w.addChannel('c3')
+      w.secrets.set('cred-a', { token: 'ZmFrZQ==' })
+      if (lane === 'patch') {
+        w.objects.set(
+          `Deployment/${READER}`,
+          (w.reconciler as any).buildChannelReaderDeployment(w.host, '', 3)
+        )
+        w.objects.get(`Deployment/${READER}`)!.metadata.resourceVersion = '1'
+        await w.reconciler.patchChannelReaderRevisionAnnotation(H)
+      } else {
+        await w.reconciler.reconcile(w.host)
+      }
+
+      expect(w.condition('c1')).toMatchObject({
+        status: 'True',
+        reason: 'SecretFound',
+        message: found('cred-a'),
+      })
+      expect(w.condition('c2')).toMatchObject({
+        status: 'False',
+        reason: 'SecretNotFound',
+        message: `Secret "${NS}/cred-missing" was not found for Host "${H}".`,
+      })
+      expect(w.condition('c3')).toMatchObject({
+        status: 'True',
+        reason: 'NoSecretRef',
+        message: `No credentials Secret is referenced; the channel reader of Host "${H}" needs none.`,
+      })
+      expect(await gauge()).toBe(1)
+      expect(w.calls.filter(c => c.startsWith('get status '))).toHaveLength(3)
+      expect(w.calls.filter(c => c.startsWith('patch status '))).toHaveLength(3)
+      for (const call of w.customApi.patchNamespacedCustomObjectStatus.mock.calls) {
+        expect(call[0].body[1]).toMatchObject({ op: 'add', path: '/status' })
+      }
+    }
+  })
+
+  it('a later changed verdict replaces only the conditions', async () => {
+    const w = createWorld()
+    w.addChannel('c1', 'cred-a')
+    w.secrets.set('cred-a', { token: 'ZmFrZQ==' })
+    await w.reconciler.reconcile(w.host)
+    w.customApi.patchNamespacedCustomObjectStatus.mockClear()
+
+    w.secrets.delete('cred-a')
+    await w.reconciler.reconcile(w.host)
+
+    expect(w.customApi.patchNamespacedCustomObjectStatus).toHaveBeenCalledOnce()
+    expect(w.customApi.patchNamespacedCustomObjectStatus.mock.calls[0][0].body[1]).toMatchObject({
+      op: 'add',
+      path: '/status/conditions',
+    })
+    expect(w.condition('c1')?.reason).toBe('SecretNotFound')
+  })
+
+  it("X1 failure marks the Host's channels", async () => {
+    const w = createWorld()
+    w.addChannel('c1', 'cred-a')
+    w.addChannel('c2')
+    w.failNext(`create Role/${READER}`, apiError(500))
+
+    await expect(w.reconciler.reconcile(w.host)).rejects.toThrow()
+
+    expect(w.calls).toContain(`create Role/${READER}`)
+    expect(w.condition('c1')).toMatchObject({
+      status: 'False',
+      reason: 'ReaderAccessNotGranted',
+      message: `The channel reader of Host "${H}" was not granted access to Secret "${NS}/cred-a".`,
+    })
+    expect(w.condition('c2')?.reason).toBe('NoSecretRef')
+    expect(await gauge()).toBe(1)
+
+    // A second failing turn with another error text sends no patch.
+    w.calls.length = 0
+    w.failNext(`create Role/${READER}`, apiError(503))
+    await expect(w.reconciler.reconcile(w.host)).rejects.toThrow()
+    expect(w.calls).toContain(`create Role/${READER}`)
+    expect(w.calls.filter(c => c.startsWith('get status '))).toHaveLength(2)
+    expect(w.calls.filter(c => c.startsWith('patch status '))).toEqual([])
+  })
+
+  it('a P2 turn alone marks the channels when X1 fails', async () => {
+    const w = createWorld()
+    w.addChannel('c1', 'cred-a')
+    w.failNext(`create ServiceAccount/${READER}`, apiError(500))
+
+    await w.reconciler.patchChannelReaderRevisionAnnotation(H)
+
+    expect(w.calls).toContain(`create ServiceAccount/${READER}`)
+    expect(w.calls.filter(c => c.startsWith('patch Deployment/'))).toEqual([])
+    expect(w.condition('c1')?.reason).toBe('ReaderAccessNotGranted')
+  })
+
+  it('no condition without the inventory', async () => {
+    const w = createWorld()
+    w.addChannel('c1', 'cred-a')
+    w.synced.current = false
+    channelReaderCredentialsUnavailable.set({ host: H }, 4)
+
+    await w.reconciler.reconcile(w.host)
+    await w.reconciler.patchChannelReaderRevisionAnnotation(H)
+    const resolve = vi.fn(() => undefined)
+    w.reconciler.setResolveCurrentHost(resolve)
+    w.synced.current = true
+    await w.reconciler.patchChannelReaderRevisionAnnotation(H)
+
+    expect(w.syncedSpy).toHaveBeenCalled()
+    expect(resolve).toHaveBeenCalledWith(H)
+    expect(w.customApi.getNamespacedCustomObjectStatus).not.toHaveBeenCalled()
+    expect(w.customApi.patchNamespacedCustomObjectStatus).not.toHaveBeenCalled()
+    expect(await gauge()).toBe(4)
+  })
+
+  it('gauge follows unchanged conditions', async () => {
+    for (const lane of ['reconcile', 'patch'] as const) {
+      const w = createWorld()
+      w.addChannel('c1', 'cred-a')
+      w.addChannel('c2', 'cred-missing')
+      w.secrets.set('cred-a', { token: 'ZmFrZQ==' })
+      await w.reconciler.reconcile(w.host)
+      channelReaderCredentialsUnavailable.reset()
+      w.calls.length = 0
+
+      if (lane === 'patch') await w.reconciler.patchChannelReaderRevisionAnnotation(H)
+      else await w.reconciler.reconcile(w.host)
+
+      expect(w.calls.filter(c => c.startsWith('get status '))).toHaveLength(2)
+      expect(w.calls.filter(c => c.startsWith('patch status '))).toEqual([])
+      expect(await gauge()).toBe(1)
+    }
+  })
+
+  it('no verdict when a Secret read fails', async () => {
+    const w = createWorld()
+    w.addChannel('c1', 'cred-a')
+    w.addChannel('c2')
+    w.secrets.set('cred-a', { token: 'ZmFrZQ==' })
+    channelReaderCredentialsUnavailable.set({ host: H }, 2)
+    w.failNext('read Secret/cred-a', apiError(503))
+
+    await expect(w.reconciler.reconcile(w.host)).rejects.toThrow()
+
+    expect(w.calls).toContain('read Secret/cred-a')
+    expect(w.condition('c1')).toBeUndefined()
+    expect(w.calls).not.toContain('patch status CommunicationChannel/c1')
+    expect(w.condition('c2')?.reason).toBe('NoSecretRef')
+    expect(await gauge()).toBe(2)
+    expect(
+      warnLog.mock.calls.filter(([message]) =>
+        String(message).includes('were not resolved in this turn')
+      )
+    ).toHaveLength(1)
+
+    // P2: the error goes to the existing catch and no status call is made.
+    w.calls.length = 0
+    w.customApi.getNamespacedCustomObjectStatus.mockClear()
+    w.failNext('read Secret/cred-a', apiError(503))
+    await w.reconciler.patchChannelReaderRevisionAnnotation(H)
+    expect(w.calls).toContain('read Secret/cred-a')
+    expect(w.customApi.getNamespacedCustomObjectStatus).not.toHaveBeenCalled()
+  })
+})
