@@ -424,7 +424,21 @@ describeRealPostgres('Desktop sign-in through the routes on real PostgreSQL', ()
     expect(updated.rowCount).toBe(1)
   }
 
+  /**
+   * Retires the member, then puts back the Desktop sign-in codes the removal
+   * deleted. A mint holds the user row and removal deletes every unredeemed
+   * code, so no code outlives a removal in production: the redeem route's
+   * account_disabled refusal is defence in depth, reached here through this
+   * fixture.
+   */
   async function retire(member: Member, label: string): Promise<void> {
+    const codes = await ownerPool.query(
+      `SELECT code_hash, user_id, team_id, code_challenge, registration_id,
+              configuration_generation, expires_at, created_at
+         FROM oidc_desktop_sign_in_codes WHERE user_id = $1::uuid`,
+      [member.userId]
+    )
+    expect(codes.rowCount).toBeGreaterThan(0)
     const retirement = await retireDesktopUser(
       { kind: 'control_admin', controlAdminId: ADMIN_ACTOR_ID },
       member.userId,
@@ -434,6 +448,25 @@ describeRealPostgres('Desktop sign-in through the routes on real PostgreSQL', ()
     )
     // Retained, not deleted: a deleted user would cascade the code row away.
     expect(retirement).toMatchObject({ id: member.userId, outcome: 'retired' })
+    expect(await codesOf(member.userId)).toBe(0)
+    for (const row of codes.rows) {
+      await ownerPool.query(
+        `INSERT INTO oidc_desktop_sign_in_codes (
+           code_hash, user_id, team_id, code_challenge, registration_id,
+           configuration_generation, expires_at, created_at
+         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+        [
+          row.code_hash,
+          row.user_id,
+          row.team_id,
+          row.code_challenge,
+          row.registration_id,
+          row.configuration_generation,
+          row.expires_at,
+          row.created_at,
+        ]
+      )
+    }
   }
 
   /** The first argument of every recorded log call that names this event. */
@@ -729,7 +762,7 @@ describeRealPostgres('Desktop sign-in through the routes on real PostgreSQL', ()
     expect(again.body).toEqual({ error: 'invalid_desktop_sign_in_code' })
   })
 
-  it('answers 403 account_disabled, issues no token and spends the code when the account is retired after mint', async () => {
+  it('answers 403 account_disabled, issues no token and spends the code when a code outlives the account removal', async () => {
     const member = await seedMember('desktop-retired')
     const minted = await desktopCodeThroughRoute(member)
     await retire(member, 'desktop-retired')

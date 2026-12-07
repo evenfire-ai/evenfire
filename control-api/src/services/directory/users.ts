@@ -3,11 +3,13 @@ import { config } from '../../config.js'
 import { type DbClient, pool, withTransaction } from '../../db.js'
 import { rootLogger } from '../../observability/logger.js'
 import { loadOidcProviderConfiguration } from '../../oidc/configuration.js'
+import { revokeAllUserSessions } from '../auth/userSessionService.js'
 import {
   type GfsDesktopOperatorLifecycleActor,
   GfsDesktopOperatorLinkError,
   gfsDesktopOperatorLinkService,
 } from '../gfsDesktopOperatorLinkService.js'
+import { revokeMemberAccessInTransaction } from './memberAccessReset.js'
 import type { AdminDeleteUserResult } from './types.js'
 import { normalizeChannels } from './types.js'
 
@@ -260,8 +262,10 @@ export async function createAdminUser(email: string, name: string) {
 /**
  * The Control UI user list. By default it lists active users only: that is
  * for the Users page roster (the host detail bundle uses the default too),
- * because a retired user keeps its team_members rows, so listing it would
- * show a removed member with their teams. `includeRetired` is for `GET /admin/users`, whose
+ * which must not show a removed member. Removal now marks every membership
+ * `deleted`, but a member removed before that change still holds `active`
+ * team_members rows, so listing it would show them with their teams.
+ * `includeRetired` is for `GET /admin/users`, whose
  * callers resolve stored user ids to names, and for the invitation guard: a
  * retired row still holds its address, and an invitation to it could never be
  * accepted. Each item carries its `lifecycleState`, so the guard can tell a
@@ -434,6 +438,14 @@ async function disableWorkflowApprovalMedium(db: DbClient, userId: string): Prom
  * its durable operation row makes retries safe even after the user row is
  * gone. Every non-terminal failure throws so the transaction rolls back the
  * pending operation, governed events, link state, and user mutation together.
+ *
+ * Both paths run the member access reset (revokeMemberAccessInTransaction)
+ * after `authorize`, so a caller's authorization still reads the target's
+ * active memberships. On the delete path the reset clears the rows that have
+ * no foreign key to `users` (connector grants, GFS grants and shares,
+ * approval requests, invitations) before the cascade removes the rest. On the
+ * retained path it runs before the `users` transition, and the member's v2
+ * sessions are revoked after it, asserting the new lifecycle version.
  */
 export async function retireDesktopUser(
   actorInput: DesktopUserRetirementActor,
@@ -544,14 +556,14 @@ export async function retireDesktopUser(
     }
 
     const userResult = await db.query(
-      `SELECT id::text AS id, lifecycle_state, lifecycle_version
+      `SELECT id::text AS id, email, lifecycle_state, lifecycle_version
          FROM users
         WHERE id = $1::uuid
         FOR UPDATE`,
       [targetUserId]
     )
     const user = userResult.rows[0] as
-      | { id?: unknown; lifecycle_state?: unknown; lifecycle_version?: unknown }
+      | { id?: unknown; email?: unknown; lifecycle_state?: unknown; lifecycle_version?: unknown }
       | undefined
     if (!user || user.id !== targetUserId) {
       throw new DesktopUserRetirementError('not_found', 'Desktop user does not exist')
@@ -564,6 +576,14 @@ export async function retireDesktopUser(
     }
     const lifecycleVersion = requireLifecycleVersion(user.lifecycle_version)
     await options.authorize?.(db)
+    // The reset revokes the member's pending invitations by this address.
+    if (typeof user.email !== 'string' || !user.email.trim()) {
+      throw new DesktopUserRetirementError(
+        'retirement_conflict',
+        'Desktop user has no email address'
+      )
+    }
+    const resetInput = { userId: targetUserId, email: user.email, actor, requestId }
 
     const history = await db.query(
       `SELECT EXISTS(
@@ -588,6 +608,10 @@ export async function retireDesktopUser(
 
     if (!hasLinkHistory && options.retainWithoutLinkHistory !== true && !memberSignInConfigured()) {
       await disableWorkflowApprovalMedium(db, targetUserId)
+      // The delete cascades memberships, Host and Context access, workflow
+      // grants, codes and sessions. The reset clears what has no foreign key
+      // to users and would otherwise outlive the row.
+      await revokeMemberAccessInTransaction(db, resetInput)
       const deleted = await db.query(
         `DELETE FROM users
           WHERE id = $1::uuid
@@ -653,6 +677,7 @@ export async function retireDesktopUser(
     }
 
     await disableWorkflowApprovalMedium(db, targetUserId)
+    await revokeMemberAccessInTransaction(db, resetInput)
 
     const transitioned = await db.query(
       `UPDATE users
@@ -690,6 +715,10 @@ export async function retireDesktopUser(
     const nextLifecycleVersion = requireLifecycleVersion(
       (transitioned.rows[0] as { lifecycle_version?: unknown } | undefined)?.lifecycle_version
     )
+    // An admin or team admin removes someone else, so no actor context: any
+    // value would make the revocation a self-service one, which returns 0.
+    // Passing the new version makes it assert, not bump, the generation.
+    await revokeAllUserSessions(targetUserId, 'member_removed', db, undefined, nextLifecycleVersion)
     const completed = await db.query(
       `UPDATE desktop_user_retirement_operations
           SET status = 'completed',

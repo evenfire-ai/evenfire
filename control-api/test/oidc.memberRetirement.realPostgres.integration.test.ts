@@ -157,12 +157,18 @@ describeRealPostgres('OIDC-linked member retirement on real PostgreSQL', () => {
     expect(await retire(userId, 'oidc-retire-last-member-v1')).toMatchObject({
       outcome: 'retired',
     })
-    // The retired row keeps its membership row, still marked active.
+    // Removal marks the membership deleted.
     const kept = await testPool.query(
       `SELECT status FROM team_members WHERE team_id = $1 AND user_id = $2::uuid`,
       [teamId, userId]
     )
-    expect(kept.rows).toEqual([{ status: 'active' }])
+    expect(kept.rows).toEqual([{ status: 'deleted' }])
+    // Fixture: a member removed before removal reset memberships still has an
+    // active row. The team stays deletable then too.
+    await testPool.query(
+      `UPDATE team_members SET status = 'active' WHERE team_id = $1 AND user_id = $2::uuid`,
+      [teamId, userId]
+    )
 
     await expect(adminDeleteTeam(teamId)).resolves.toEqual({ ok: true, id: teamId })
 
@@ -208,12 +214,18 @@ describeRealPostgres('OIDC-linked member retirement on real PostgreSQL', () => {
     expect((await listUsers(retiredEmail)).map(user => user.id)).toEqual([retiredId])
 
     expect(await retire(retiredId, 'oidc-retire-listed-v1')).toMatchObject({ outcome: 'retired' })
-    // The retired row keeps its active membership row; the list must not show it.
+    // Removal marks the membership deleted.
     const kept = await testPool.query(
       `SELECT status FROM team_members WHERE team_id = $1 AND user_id = $2::uuid`,
       [teamId, retiredId]
     )
-    expect(kept.rows).toEqual([{ status: 'active' }])
+    expect(kept.rows).toEqual([{ status: 'deleted' }])
+    // Fixture: a member removed before removal reset memberships still has an
+    // active row; the list must not show it either.
+    await testPool.query(
+      `UPDATE team_members SET status = 'active' WHERE team_id = $1 AND user_id = $2::uuid`,
+      [teamId, retiredId]
+    )
 
     expect(await listUsers(retiredEmail)).toEqual([])
     expect((await listUsers('')).map(user => user.id)).not.toContain(retiredId)

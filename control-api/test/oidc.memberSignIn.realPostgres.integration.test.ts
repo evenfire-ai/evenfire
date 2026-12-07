@@ -1622,8 +1622,8 @@ describeRealPostgres('OIDC member sign-in on real PostgreSQL', () => {
     })
     expect(await watchedTables()).toEqual(before)
     expect(await linkCount(subject)).toBe(1)
-    // Only the first sign-in's session row: the refusal issued none.
-    expect(await sessionCount(userId)).toBe(1)
+    // Removal revoked the first sign-in's session, and the refusal issued none.
+    expect(await sessionCount(userId)).toBe(0)
   })
 
   describe('removing a member who never signed in with OIDC', () => {

@@ -1516,7 +1516,14 @@ describe('directory privacy and atomic authorization', () => {
       }
       if (sql.includes('FROM users') && sql.includes('WHERE id = $1::uuid')) {
         return {
-          rows: [{ id: target, lifecycle_state: 'active', lifecycle_version: 1 }],
+          rows: [
+            {
+              id: target,
+              email: 'synthetic-target@example.test',
+              lifecycle_state: 'active',
+              lifecycle_version: 1,
+            },
+          ],
           rowCount: 1,
         }
       }

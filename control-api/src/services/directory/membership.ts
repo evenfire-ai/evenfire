@@ -1371,7 +1371,8 @@ export async function updateManagedMemberRoleForUser(
   const targetId = targetUserId.trim().toLowerCase()
   const normalizedTeamId = teamId.trim().toLowerCase()
   return withTransaction(async db => {
-    // A retired user keeps team_members.status = 'active'; as in dev's
+    // Removal marks memberships 'deleted', but a member removed before that
+    // change still has team_members.status = 'active'; as in dev's
     // findMemberRole, only users whose lifecycle is active hold a role here.
     // Global lock order for team_members rows: (team_id, user_id), shared
     // with deleteManagedMemberForUser and the deleteManagedUserForUser
