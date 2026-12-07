@@ -103,6 +103,11 @@ export type DesktopEnvironmentDiscovery = {
   appName: string
   externalRestApiBaseUrl: string
   rpcProxyBaseUrl: string
+  /**
+   * Profile UI origin the server publishes. `null` means a server that knows the field but has no
+   * value; an absent key means a server that predates the field.
+   */
+  profileUiBaseUrl?: string | null
 }
 
 export type DesktopReleasePolicy = {
