@@ -157,8 +157,8 @@ function storedChannelFallbackEnabled(userId: string): string {
 }
 
 function pluginNotificationFallbackCheckbox(page: Page) {
-  // The label element also holds the description, so the accessible name contains
-  // this text rather than equalling it.
+  // The accessible name is exactly this label; the description is the
+  // checkbox's accessible description.
   return page.getByRole('checkbox', { name: PLUGIN_NOTIFICATION_FALLBACK_LABEL })
 }
 
@@ -306,8 +306,7 @@ test.describe.serial('Profile UI preferred delivery account picker (Telegram)', 
         )
       expect((await preferredOptionLabels(profilePage)).length).toBe(3)
 
-      // Default is Automatico (backend routes to the most recently verified active
-      // account) until the user picks.
+      // Default is Automatico (most-recent by backend COALESCE) until the user picks.
       await expect(preferredAccountSelect(profilePage)).toHaveValue('')
       expect(storedPreferredAccountId(userId)).toBe('')
 
@@ -407,8 +406,7 @@ test.describe.serial('Profile UI preferred delivery account picker (Telegram)', 
         .toEqual(['Automatic (most recent channel)', preferredAccountOptionLabel(ACCOUNT_B)])
       await expect(preferredAccountSelect(profilePage)).toHaveValue('')
 
-      // With only B left, B is the de-facto default delivery channel (backend routes to the
-      // most recently verified active account),
+      // With only B left, B is the de-facto default delivery channel (backend COALESCE),
       // while the UI still shows Automatico until an explicit pick.
       const remainingLabels = await preferredOptionLabels(profilePage)
       expect(remainingLabels).not.toContainEqual(preferredAccountOptionLabel(ACCOUNT_A))
