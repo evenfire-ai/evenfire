@@ -642,7 +642,7 @@ function createSystem(scheduler: fc.Scheduler) {
   const lastSnapshot = new Map<string, ReaderSnapshot>()
   /** Hosts whose reconcile holds a reader snapshot and has not written its Deployment yet. */
   const readerWindows = new Set<string>()
-  const lastX1 = new Map<string, { names: string[]; snapshot: ReaderSnapshot; ok: boolean }>()
+  const lastRbacStep = new Map<string, { names: string[]; snapshot: ReaderSnapshot; ok: boolean }>()
   const conditionWriters: string[] = []
 
   const wrapTurn = (
@@ -682,9 +682,9 @@ function createSystem(scheduler: fc.Scheduler) {
     const snapshot = lastSnapshot.get(host)
     try {
       await ensureRbac(host, names, revalidate)
-      lastX1.set(host, { names: [...names], snapshot, ok: true })
+      lastRbacStep.set(host, { names: [...names], snapshot, ok: true })
     } catch (err) {
-      lastX1.set(host, { names: [...names], snapshot, ok: false })
+      lastRbacStep.set(host, { names: [...names], snapshot, ok: false })
       throw err
     }
   }
@@ -741,8 +741,8 @@ function createSystem(scheduler: fc.Scheduler) {
         }
       }
       if (kind === 'Deployment') {
-        const x1 = lastX1.get(host)
-        if (!x1?.ok || x1.snapshot !== snapshot) {
+        const rbacStep = lastRbacStep.get(host)
+        if (!rbacStep?.ok || rbacStep.snapshot !== snapshot) {
           world.violations.push(
             `Deployment ${verb} of ${host} without a successful RBAC step for its snapshot`
           )
@@ -783,7 +783,7 @@ function createSystem(scheduler: fc.Scheduler) {
     turns,
     lastSnapshot,
     readerWindows,
-    lastX1,
+    lastRbacStep,
     conditionWriters,
     run,
     nextUid: () => (uid += 1),
@@ -1259,18 +1259,18 @@ function writeTimeProblems(sys: System, model: Model): string[] {
   }
   // A Host whose last RBAC step succeeded holds exactly the names of that step.
   for (const hostName of model.hosts) {
-    const x1 = sys.lastX1.get(hostName)
-    if (!x1?.ok) continue
+    const rbacStep = sys.lastRbacStep.get(hostName)
+    if (!rbacStep?.ok) continue
     const role = sys.world.objects.get(`Role/${readerName(hostName)}`)
     const rule = role?.rules?.find((r: Obj) => r.resources?.includes('secrets'))
-    const expected = [...x1.names].sort()
+    const expected = [...rbacStep.names].sort()
     const differs =
       expected.length === 0
         ? rule !== undefined
         : JSON.stringify(rule?.resourceNames) !== JSON.stringify(expected)
     if (role && differs) {
       problems.push(
-        `${hostName}: Role ${JSON.stringify(rule?.resourceNames)} after an RBAC step for ${JSON.stringify(x1.names)}`
+        `${hostName}: Role ${JSON.stringify(rule?.resourceNames)} after an RBAC step for ${JSON.stringify(rbacStep.names)}`
       )
     }
   }
@@ -1333,7 +1333,8 @@ async function checkAtRest(scheduler: fc.Scheduler, sys: System, model: Model) {
     const store = [...model.ccs.entries()].map(([name, cc]) => [name, cc.hostRef, cc.secret]).sort()
     expect(cache).toEqual(store)
     for (const hostName of model.hosts) {
-      if (sys.lastX1.has(hostName)) expect(readerStateProblems(sys, model, hostName)).toEqual([])
+      if (sys.lastRbacStep.has(hostName))
+        expect(readerStateProblems(sys, model, hostName)).toEqual([])
     }
   }
 
