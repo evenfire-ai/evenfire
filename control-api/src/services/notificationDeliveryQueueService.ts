@@ -94,7 +94,9 @@ export type WorkflowApprovalUserBoundNotificationDelivery = (
 const SUPPORTED_DELIVERY_MEDIA = new Set(['telegram', 'slack', 'teams'])
 const MAX_PROVIDER_CHANNEL_IDS = 100
 
-function normalizeMedium(value: unknown): NotificationDeliveryMedium | null {
+export function normalizeNotificationDeliveryMedium(
+  value: unknown
+): NotificationDeliveryMedium | null {
   const medium = typeof value === 'string' ? value.trim().toLowerCase() : ''
   return SUPPORTED_DELIVERY_MEDIA.has(medium) ? (medium as NotificationDeliveryMedium) : null
 }
@@ -140,7 +142,7 @@ export async function claimUserBoundNotificationDeliveries(params: {
   limit?: unknown
   db?: DbClient
 }): Promise<WorkflowApprovalUserBoundNotificationDelivery[]> {
-  const medium = normalizeMedium(params.medium)
+  const medium = normalizeNotificationDeliveryMedium(params.medium)
   if (!medium) {
     throw new Error('unsupported_notification_medium')
   }
@@ -359,7 +361,7 @@ export async function claimNotificationDeliveries(params: {
   limit?: unknown
   db?: DbClient
 }): Promise<ClaimedNotificationDelivery[]> {
-  const medium = normalizeMedium(params.medium)
+  const medium = normalizeNotificationDeliveryMedium(params.medium)
   if (!medium) {
     throw new Error('unsupported_notification_medium')
   }

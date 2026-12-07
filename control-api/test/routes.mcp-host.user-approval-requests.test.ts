@@ -27,12 +27,17 @@ vi.mock('../src/services/workflowApprovalMediumLinkSessionService.js', () => ({
 vi.mock('../src/services/workflows/workflowTriggerApprovalService.js', () => ({
   createWorkflowTriggerApprovalRequest: vi.fn(),
 }))
-vi.mock('../src/services/notificationDeliveryQueueService.js', () => ({
-  claimNotificationDeliveries: vi.fn(),
-  acknowledgeNotificationDelivery: vi.fn(),
-  failNotificationDelivery: vi.fn(),
-  resolvePendingWorkflowApprovalDelivery: vi.fn(),
-}))
+vi.mock('../src/services/notificationDeliveryQueueService.js', async importOriginal => {
+  const actual =
+    await importOriginal<typeof import('../src/services/notificationDeliveryQueueService.js')>()
+  return {
+    normalizeNotificationDeliveryMedium: actual.normalizeNotificationDeliveryMedium,
+    claimNotificationDeliveries: vi.fn(),
+    acknowledgeNotificationDelivery: vi.fn(),
+    failNotificationDelivery: vi.fn(),
+    resolvePendingWorkflowApprovalDelivery: vi.fn(),
+  }
+})
 vi.mock('../src/services/workflowApprovalMediumOperationalIdentityService.js', () => ({
   findVerifiedOperationalMediumAccount: vi.fn(),
 }))
@@ -1903,8 +1908,29 @@ describe('User Approval Request Routes', () => {
   })
 
   describe('mcp-host workflow approval notification delivery routes', () => {
+    it('refuses a Slack claim for a CommunicationChannel the caller Host does not own, before the service', async () => {
+      const auth = issueProviderDecisionControlToken(['workflow:approval:resolve'])
+      const getResourceSpy = vi.spyOn(gateway, 'getResource')
+
+      const res = await request(app)
+        .get('/api/v1/workflow-approval-notifications/deliveries')
+        .set('Authorization', `Bearer ${auth}`)
+        .query({
+          medium: 'slack',
+          providerWorkspaceId: 'T0FIXTURE',
+          communicationChannelRef: 'channels/cc-a',
+          limit: '10',
+        })
+
+      expect(res.status).toBe(403)
+      expect(res.body).toEqual({ error: 'communication_channel_access_denied' })
+      expect(getResourceSpy).toHaveBeenCalledWith('communicationchannels', 'cc-a', 'channels')
+      expect(notificationDeliveryQueueService.claimNotificationDeliveries).not.toHaveBeenCalled()
+    })
+
     it('claims notification deliveries for the mcp-host caller using workflow-control JWT', async () => {
       const auth = issueProviderDecisionControlToken(['workflow:approval:resolve'])
+      const getResourceSpy = vi.spyOn(gateway, 'getResource')
       vi.mocked(notificationDeliveryQueueService.claimNotificationDeliveries).mockResolvedValueOnce(
         [
           {
@@ -1944,6 +1970,7 @@ describe('User Approval Request Routes', () => {
         hostRef: SANDBOX_CALLER,
         limit: '10',
       })
+      expect(getResourceSpy).not.toHaveBeenCalled()
     })
 
     it('acknowledges and fails notification deliveries for the mcp-host caller', async () => {
