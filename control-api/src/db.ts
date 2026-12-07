@@ -6808,8 +6808,10 @@ export const CONTROL_API_MIGRATIONS: DbMigration[] = [
     lockRetries: 2,
   },
   {
+    // Its ALTER TABLE needs an exclusive lock on a table every channel claim poll reads.
     version: NOTIFICATION_CHANNEL_FALLBACK_DEFAULT_OFF_MIGRATION,
     apply: applyNotificationChannelFallbackDefaultOff,
+    lockRetries: 2,
   },
 ]
 
