@@ -1099,8 +1099,10 @@ function approvalBlock(
 }
 
 /**
- * Ceiling rank as mcp-host reads it: unset is `allow_all`, and a present value
- * that is not a mode (`null` included) is `manual`.
+ * Ceiling rank as mcp-host reads it for Telegram, Slack and Teams sessions, the
+ * sessions this lock protects: unset is `allow_all`, and a present value that
+ * is not a mode (`null` included) is `manual`. mcp-host reads an unset ceiling
+ * as `manual` for every other session.
  */
 function ceilingRank(approval: Record<string, unknown> | undefined): number {
   const ceiling = approval?.modeCeiling === undefined ? 'allow_all' : approval.modeCeiling

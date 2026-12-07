@@ -1,10 +1,14 @@
 # How to: configure human-in-the-loop approvals
 
 The approval system is **on by default** (`CLERUM_ENABLE_APPROVAL` defaults to
-`true`). **An MCP tool call suspends** until an explicit approve or deny unless
-an earlier approval already covers it: approving once for the rest of the
-turn, an "always" grant for the tool, or a grant for its whole MCP server lets
-later matching calls run without a new prompt. The per-tool overrides below do
+`true`). **In a `manual` session, an MCP tool call suspends** until an
+explicit approve or deny unless an earlier approval already covers it:
+approving once for the rest of the turn, an "always" grant for the tool, or a
+grant for its whole MCP server lets later matching calls run without a new
+prompt. In an `auto` session every MCP tool call shows a card. At `allow_all`
+an MCP tool call runs with no card unless a guardrail `ask` applies; Telegram, Slack and
+Teams sessions run at `allow_all` unless the Host ceiling or the channel cap is
+lower (see [Approval modes](#approval-modes)). The per-tool overrides below do
 not apply to MCP tools.
 Among **native** tools, five require approval by default — `shell_exec`,
 `http_request`, `cron_manage`, `browser_open`, and `browser_navigate`.
@@ -70,7 +74,7 @@ Example policy JSON:
 }
 ```
 
-In dev mode (`CLERUM_DEV_MODE`), which has no Host watch, `modeCeiling` and `allowModeChange` are read from this JSON. Outside dev mode those keys in `CLERUM_APPROVAL_CONFIG` are ignored. A Host whose policy comes only from the ConfigMap has ceiling `allow_all` and default channel switches, so Telegram, Slack and Teams sessions run at `allow_all`, until a ceiling or a switch is set on the Host CR; the ConfigMap's `defaultPolicy` still caps messaging sessions whose owner it does not allow. mcp-host uses `spec.approval` or `CLERUM_APPROVAL_CONFIG` as one whole object and never merges the two, so adding `spec.approval` replaces the ConfigMap policy: a `defaultPolicy`, channel block or `tools` override left only in the ConfigMap stops applying. Copy `defaultPolicy`, `channels` (with each channel's `approvers` and `allowModeChange`) and `tools` into the CR in the same edit that sets the ceiling. A channel switch not on the CR keeps its default, so Telegram, Slack and Teams sessions keep running at `allow_all` unless `allowModeChange: false` is on the CR. While a Telegram, Slack or Teams channel of the Host is active, control-api refuses that edit if it lowers the ceiling, brings `cli_only` or `designated_approvers`, or sets `allowModeChange: false` for one of those channels (see [Kill switch](#kill-switch)). See [Host CRD](../crds/host.md#approval-mode-ceiling).
+In dev mode (`CLERUM_DEV_MODE`), which has no Host watch, `modeCeiling` and `allowModeChange` are read from this JSON. Outside dev mode those keys in `CLERUM_APPROVAL_CONFIG` are ignored. A Host whose policy comes only from the ConfigMap has no ceiling and default channel switches, so Telegram, Slack and Teams sessions read the ceiling as `allow_all` and run at `allow_all`, until a ceiling or a switch is set on the Host CR; the ConfigMap's `defaultPolicy` still caps messaging sessions whose owner it does not allow. mcp-host uses `spec.approval` or `CLERUM_APPROVAL_CONFIG` as one whole object and never merges the two, so adding `spec.approval` replaces the ConfigMap policy: a `defaultPolicy`, channel block or `tools` override left only in the ConfigMap stops applying. Copy `defaultPolicy`, `channels` (with each channel's `approvers` and `allowModeChange`) and `tools` into the CR in the same edit that sets the ceiling. A channel switch not on the CR keeps its default, so Telegram, Slack and Teams sessions keep running at `allow_all` unless `allowModeChange: false` is on the CR. While a Telegram, Slack or Teams channel of the Host is active, control-api refuses that edit if it lowers the ceiling, brings `cli_only` or `designated_approvers`, or sets `allowModeChange: false` for one of those channels (see [Kill switch](#kill-switch)). See [Host CRD](../crds/host.md#approval-mode-ceiling).
 
 `defaultPolicy` values (Host CRD / runtime):
 
@@ -173,25 +177,30 @@ otherwise asks on every call. A guardrail `deny` still blocks in every mode.
 
 `Host.spec.approval.modeCeiling` is `manual`, `auto`, or `allow_all`. On a
 Host that mcp-host has read, absent (or no `spec.approval`) means
-`allow_all`. Any other value means `manual`, and so does a Host that mcp-host
-has not read yet. mcp-host reads it from the Host CR only.
+`allow_all` for Telegram, Slack and Microsoft Teams sessions and `manual` for
+Desktop, email and every other session. Any other value means `manual`, and so
+does a Host that mcp-host has not read yet. mcp-host reads it from the Host CR only.
 The same field in `CLERUM_APPROVAL_CONFIG` is not a live control, except in
 dev mode.
 
-Upgrading mcp-host to the version that reads an absent ceiling as
-`allow_all` raises every Host with no ceiling: Desktop sessions that stored
-`auto` or `allow_all` run at it, email sessions that stored a raise run at it
-up to their cap, and every Telegram, Slack and Teams session runs at
-`allow_all` up to its cap, including one that stored a mode with the old
-`approval-mode` command. Apply the Host CRD first, then set `modeCeiling` on
-every Host that must stay below `allow_all`, before the upgrade.
+The upgrade raises Telegram, Slack and Teams sessions on a Host with no
+ceiling to `allow_all`, up to their channel cap, including one that stored a
+mode with the old `approval-mode` command. Desktop and email sessions keep
+reading an absent ceiling as `manual`. Apply the Host CRD first. To keep cards
+in those three channels, set `modeCeiling` before upgrading control-api and
+mcp-host (the earlier control-api accepts the field), or write the Host CR
+directly (`kubectl`). Once the new control-api runs, it refuses adding
+`modeCeiling: manual` or `auto` to a Host with an active Telegram, Slack or
+Teams channel.
 
 A control-api admin, or a Kubernetes principal who can write
 `hosts.clerum.io`, sets it. The mcp-host service account cannot write the Host.
 While a Telegram, Slack or Teams channel of the Host is active, control-api
 refuses a lower value (see [Kill switch](#kill-switch)). Setting `auto` or
-`allow_all`, or leaving the ceiling unset, accepts unattended shell on this Host. Treat
-either as suitable only for a single-user Host. v1 does not enforce that.
+`allow_all` accepts unattended shell on this Host, and so does leaving the
+ceiling unset on a Host with a Telegram, Slack or Teams channel, whose
+sessions then run at `allow_all`. Treat each as suitable only for a
+single-user Host. v1 does not enforce that.
 
 On Hosts that run the `mcp-host-slim`, `mcp-host-full` or `mcp-host-desktop`
 image, which ship developer tools, treat `auto` with the same caution as
@@ -292,6 +301,18 @@ arrives, even for a session that makes no tool call before the change is
 undone. A card answered after the change resolves under the lower
 mode.
 
+How to make the edit depends on whether the Host has an active Telegram, Slack
+or Teams channel (defined below):
+
+- No active channel: make any of these edits through control-api or by
+  writing the Host CR directly.
+- An active channel: control-api answers 422 to lowering `modeCeiling`, to a
+  more restricting `defaultPolicy` and to `allowModeChange: false` for
+  Telegram, Slack or Teams. For those edits, write the Host CR directly
+  (`kubectl edit` or `kubectl apply`); the change applies at each session's
+  next tool call. Removing an owner from a channel's `approvers` is not
+  refused and works through control-api too.
+
 While a Telegram, Slack or Teams channel of the Host is active (a
 CommunicationChannel whose `spec.hostRef` names the Host and whose `telegram`,
 `slack` or `teams` list is not empty), control-api answers 422 to a Host
@@ -301,7 +322,10 @@ restricting value (from unset or `channel_users` to `designated_approvers` or
 `allowModeChange: false` for Telegram, Slack or Teams. Each refused field
 gets its own message, for example
 `spec.approval.modeCeiling cannot be lowered while a Telegram, Slack or Teams channel is active for this Host`.
-Only a change for the worse against the stored Host is refused: a Host that
+The check compares the incoming Host CR with the stored one, not the
+effective policy: an absent stored ceiling ranks `allow_all`, so adding
+`manual` or `auto` is refused, and so is copying a `cli_only` or
+`designated_approvers` policy from the ConfigMap into the CR. A Host that
 already stores such a value saves unchanged. The check does not cover:
 
 - a direct `kubectl edit` or `kubectl apply` of the Host CR, which the API
@@ -319,8 +343,10 @@ already stores such a value saves unchanged. The check does not cover:
   `cli_only`, `designated_approvers` or a value mcp-host does not know:
   mcp-host then applies that policy, and the check reads the Host CR only;
 - a channel in a namespace other than the one control-api lists
-  CommunicationChannels in (its configured CommunicationChannel namespace):
-  channel-reader watches every namespace, and the check lists only that one.
+  CommunicationChannels in. channel-reader watches its own namespace
+  (`channels`, or `channels-<slug>` under MCC). The check misses a channel
+  only when that namespace differs from control-api's configured
+  CommunicationChannel namespace.
 
 In each of these cases the Telegram, Slack and Teams sessions run at the
 lower mode and show its cards. A channel entry that channel-reader does not
@@ -386,8 +412,9 @@ The host detail page in Control UI has a per-tool approval editor
 Required / Skip** — plus a risk hint when an override loosens a tool whose
 built-in default is Required (for example `shell_exec` or `http_request` set
 to Skip). Saving writes the same `spec.approval.tools` field on the `Host`
-CRD shown above; it is a front end for it, not a second mechanism. MCP tools
-stay approval-required by default regardless of what is set here. See
+CRD shown above; it is a front end for it, not a second mechanism. Nothing set
+here changes MCP tools: they ask in `manual` and `auto` sessions and run with
+no card at `allow_all`. See
 [Control UI](../surfaces/control-ui.md).
 
 ## Where humans approve
