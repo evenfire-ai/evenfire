@@ -3,15 +3,19 @@ import type { K8sGateway } from '../../k8s.js'
 import type { UiAuthedRequest } from '../../middleware/controlUIAuth.js'
 import {
   DesktopUserRetirementError,
+  UserRestorationError,
   createAdminUser,
   createPasswordSetupInvitationForUser,
   findMembership,
   getAdminUserContext,
+  listRemovedMembers,
   listTeams,
   listUsers,
+  restoreRemovedMemberFromControlUi,
   retireDesktopUser,
   updateAdminUserContext,
 } from '../../services/directory/index.js'
+import { type TeamRole, normalizeTeamRoleInput } from '../../services/directory/types.js'
 import { disableVerifiedMediumAccount } from '../../services/workflowApprovalMediumIdentityService.js'
 import { createMediumLinkSession } from '../../services/workflowApprovalMediumLinkSessionService.js'
 import {
@@ -21,6 +25,22 @@ import {
 import { registerAdminUserAccessRoutes } from './userAccess.js'
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+const MAX_RESTORE_REASON_LENGTH = 512
+
+/** Returns the validated restore teams, or null when the body shape is invalid. */
+function parseRestoreTeams(value: unknown): { teamId: string; role: TeamRole }[] | null {
+  if (!Array.isArray(value)) return null
+  const teams: { teamId: string; role: TeamRole }[] = []
+  for (const entry of value) {
+    if (!entry || typeof entry !== 'object') return null
+    const { teamId, role } = entry as { teamId?: unknown; role?: unknown }
+    if (typeof teamId !== 'string' || !UUID_RE.test(teamId)) return null
+    const normalizedRole = normalizeTeamRoleInput(role)
+    if (!normalizedRole) return null
+    teams.push({ teamId, role: normalizedRole })
+  }
+  return teams
+}
 
 async function userExists(userId: string): Promise<boolean> {
   return Boolean(await getAdminUserContext(userId))
@@ -41,6 +61,16 @@ export function createAdminUsersRouter(gateway: K8sGateway): Router {
     try {
       const q = String(req.query.q || '')
       res.status(200).json({ items: await listUsers(q, { includeRetired: true }) })
+    } catch (error) {
+      next(error)
+    }
+  })
+
+  /** Registered before every `/admin/users/:userId...` route so `removed` is never read as an id. */
+  router.get('/admin/users/removed', async (req, res, next) => {
+    try {
+      const q = String(req.query.q || '')
+      res.status(200).json({ items: await listRemovedMembers(q) })
     } catch (error) {
       next(error)
     }
@@ -274,6 +304,53 @@ export function createAdminUsersRouter(gateway: K8sGateway): Router {
         if (error.code === 'not_found') return res.status(404).json({ error: 'not_found' })
         if (error.code === 'invalid_input') {
           return res.status(400).json({ error: 'invalid_retirement_input' })
+        }
+        return res.status(409).json({ error: error.code })
+      }
+      next(error)
+    }
+  })
+
+  /** Restores a removed member onto the same row; requires the Control Admin and replay key. */
+  router.post('/admin/users/:userId/restore', async (req: UiAuthedRequest, res, next) => {
+    try {
+      const controlAdminId = req.adminAuth?.sub
+      if (!controlAdminId) {
+        return res.status(401).json({ error: 'Unauthorized' })
+      }
+      const reason = typeof req.body?.reason === 'string' ? req.body.reason.trim() : ''
+      if (!reason) return res.status(400).json({ error: 'reason_required' })
+      const idempotencyKey = String(req.header('Idempotency-Key') || '').trim()
+      if (!idempotencyKey) return res.status(400).json({ error: 'idempotency_key_required' })
+      const lifecycleVersion: unknown = req.body?.lifecycleVersion
+      const teams = parseRestoreTeams(req.body?.teams)
+      if (
+        reason.length > MAX_RESTORE_REASON_LENGTH ||
+        typeof lifecycleVersion !== 'number' ||
+        !Number.isSafeInteger(lifecycleVersion) ||
+        lifecycleVersion < 1 ||
+        !teams
+      ) {
+        return res.status(400).json({ error: 'invalid_restore_input' })
+      }
+      const result = await restoreRemovedMemberFromControlUi({
+        via: 'control_ui',
+        controlAdminId,
+        userId: req.params.userId,
+        reason,
+        lifecycleVersion,
+        teams,
+        idempotencyKey,
+        requestId: req.correlationId ?? null,
+      })
+      return res
+        .status(200)
+        .json({ restored: true, id: result.userId, lifecycleVersion: result.lifecycleVersion })
+    } catch (error) {
+      if (error instanceof UserRestorationError) {
+        if (error.code === 'not_found') return res.status(404).json({ error: 'not_found' })
+        if (error.code === 'invalid_input') {
+          return res.status(400).json({ error: 'invalid_restore_input' })
         }
         return res.status(409).json({ error: error.code })
       }
