@@ -1,7 +1,10 @@
 import {
+  type PendingConnectV1,
   type SessionCatalogDbRow,
   buildSessionCatalogPage,
   decodeSessionCatalogCursor,
+  serializeCatalogRow,
+  validateCatalogRow,
 } from '@clerum/session-catalog-contract'
 import type { CatalogFeedPage, CatalogFeedRow } from '@lib/catalogFeedMerge.types'
 import { compareText } from '@lib/compareText'
@@ -36,6 +39,54 @@ export function dbRow(
     activeTaskId: null,
     pendingApproval: false,
     ...overrides,
+  }
+}
+
+/**
+ * The catalog row a host's outbox lands for a session suspended on an
+ * approval. It crosses the contract boundary the ingest uses
+ * (`serializeCatalogRow` → `validateCatalogRow`), so a `pendingConnect` the
+ * contract would drop (invalid pair, or no pending approval) is dropped here
+ * too. The host's own projection lives in mcp-host and cannot be imported.
+ */
+export function suspendedHostRow(
+  hostRef: string,
+  chatId: string,
+  lastActivityAt: number,
+  session: { activeTaskId: string; pendingConnect?: PendingConnectV1 | null }
+): SessionCatalogDbRow {
+  const parsed = validateCatalogRow(
+    serializeCatalogRow(
+      {
+        userId: CATALOG_USER_ID,
+        hostRef,
+        chatId,
+        title: `${hostRef} ${chatId}`,
+        startedAtMs: lastActivityAt - 60_000,
+        lastActivityAtMs: lastActivityAt,
+        turnCount: 1,
+        messageCount: 2,
+        state: 'awaiting_approval',
+        activeTaskId: session.activeTaskId,
+        pendingApproval: true,
+        pendingConnect: session.pendingConnect ?? null,
+      },
+      1
+    )
+  )
+  if (!parsed.ok) throw new Error(`catalog row did not validate (${parsed.reason})`)
+  const event = parsed.event
+  return {
+    hostRef: event.hostRef,
+    chatId: event.chatId,
+    title: event.title,
+    lastActivityAt: event.lastActivityAtMs,
+    turnCount: event.turnCount,
+    messageCount: event.messageCount,
+    state: event.state,
+    activeTaskId: event.activeTaskId,
+    pendingApproval: event.pendingApproval,
+    pendingConnect: event.pendingConnect,
   }
 }
 
