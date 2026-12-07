@@ -181,6 +181,27 @@ describe('turn context EvenDrive links', () => {
     )
   })
 
+  it('sends a reference line without a webLink to its name, not to a gfsUri it does not carry', async () => {
+    const lines = await unavailableLines()
+    const text = block({ ...lines, profileUiBaseUrl: BASE, gfsTools: true })
+    const refLines = text
+      .split('\n')
+      .filter(l => l.startsWith('referenced_file:') || l.startsWith('referenced_folder:'))
+    expect(refLines).toHaveLength(2)
+    for (const refLine of refLines) {
+      expect(webLinkOf(refLine)).toBeUndefined()
+      expect(refLine).not.toContain('gfs://')
+    }
+    const [instruction] = text.split('\n').filter(l => l.includes('EvenDrive links always start'))
+    expect(instruction).toContain(
+      'When a clerum__gfs_* tool result gives a resource no webLink, cite its gfsUri instead.'
+    )
+    expect(instruction).toContain(
+      'When a referenced_file or referenced_folder line has no webLink, refer to that resource by its name and do not build a gfs:// URI for it.'
+    )
+    expect(instruction).not.toContain('When the resource has no webLink, cite its gfsUri instead.')
+  })
+
   it('names no clerum__gfs_stat route when the turn cannot call it', async () => {
     for (const input of [
       { profileUiBaseUrl: BASE, gfsTools: true },

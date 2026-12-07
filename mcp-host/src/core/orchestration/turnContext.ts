@@ -281,7 +281,7 @@ export function gfsLinkInstruction(origin: string, statLinkLookup = false): stri
   const lookup = statLinkLookup
     ? ' A clerum__gfs_list or clerum__gfs_accessible result carries no webLink: when you need the link of one of its entries, call clerum__gfs_stat for that entry, and only for the entries you link.'
     : ''
-  return `When you mention an EvenDrive (gfs) file or folder to a person, link it as [name](webLink), copying the webLink exactly as a clerum__gfs_* tool result or a referenced_file or referenced_folder line of this turn context gives it. EvenDrive links always start with ${origin}/open/files?uri= and only those sources give them: never present any other link as an EvenDrive link, and never build, shorten or change one yourself.${lookup} When the resource has no webLink, cite its gfsUri instead.`
+  return `When you mention an EvenDrive (gfs) file or folder to a person, link it as [name](webLink), copying the webLink exactly as a clerum__gfs_* tool result or a referenced_file or referenced_folder line of this turn context gives it. EvenDrive links always start with ${origin}/open/files?uri= and only those sources give them: never present any other link as an EvenDrive link, and never build, shorten or change one yourself.${lookup} When a clerum__gfs_* tool result gives a resource no webLink, cite its gfsUri instead. When a referenced_file or referenced_folder line has no webLink, refer to that resource by its name and do not build a gfs:// URI for it.`
 }
 
 // Client-supplied values are written with quotePromptValue, which keeps each
