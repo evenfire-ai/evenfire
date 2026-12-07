@@ -20,6 +20,7 @@ on:
       - mcp-host/Dockerfile.desktop.dockerignore
       - packages/action-context-contracts/**
       - packages/codex-catalog-projection/**
+      - packages/desktop-app-links/**
       - packages/gfs-interaction-policy/**
       - packages/grok-provider-attempt-contract/**
       - packages/llm-provider-attempt-contract/**
