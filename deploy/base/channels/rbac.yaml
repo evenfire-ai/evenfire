@@ -44,6 +44,12 @@ subjects:
 # SecretInformer over channel-reader-<host>-credentials Secrets to drive
 # rolling restarts on credential change. The orphan sweep also requires
 # delete on Secrets when a Host CRD has been removed while HCC was down.
+# HCC also creates, updates and deletes the per-Host reader identity: the
+# ServiceAccount, Role and RoleBinding named channel-reader-<host>, which
+# grant that Host's reader pod CommunicationChannel list/watch and `get` on
+# only the Secrets its CommunicationChannels name (Role resourceNames). They
+# are created on reconcile, rewritten when the Host's Secret names change,
+# and deleted on Host removal and by the orphan sweep.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
@@ -66,6 +72,23 @@ rules:
   - apiGroups: ["clerum.io"]
     resources: ["communicationchannels"]
     verbs: ["get", "list", "watch"]
+  # HCC writes one SecretResolved condition per CommunicationChannel to report
+  # whether the Host's channel-reader may read the channel's credentials Secret.
+  - apiGroups: ["clerum.io"]
+    resources: ["communicationchannels/status"]
+    verbs: ["get", "patch"]
+  # Per-Host channel-reader identity (ServiceAccount, Role, RoleBinding named
+  # channel-reader-<host>). `update` on Role rewrites resourceNames when the
+  # Host's Secret names change; `update` on RoleBinding repairs its subjects.
+  # The Roles HCC creates grant only CommunicationChannel list/watch and Secret
+  # get, both of which HCC holds in this namespace, so no escalate or bind verb
+  # is needed.
+  - apiGroups: [""]
+    resources: ["serviceaccounts"]
+    verbs: ["get", "list", "create", "update", "delete"]
+  - apiGroups: ["rbac.authorization.k8s.io"]
+    resources: ["roles", "rolebindings"]
+    verbs: ["get", "list", "create", "update", "delete"]
   # Watch and manage HCC-owned per-Host channel-reader Secrets, and delete
   # those HCC-owned Secrets as part of the orphan sweep when their Host has
   # been removed. This also preserves narrow cleanup for legacy
