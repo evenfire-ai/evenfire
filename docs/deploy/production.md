@@ -121,6 +121,19 @@ tunnel credentials Secret yourself. To use any other ingress controller, either
 run it so it matches those selectors or patch those NetworkPolicies in your
 overlay.
 
+**Rate-limit the webhook hostname at the edge.** `webhook-proxy` forwards the
+Slack, Teams and Telegram callbacks (`/webhooks/slack/<target>`,
+`/webhooks/teams/<target>` and `/webhooks/telegram`) to the workflow approval
+reader. The reader keeps a request budget only for requests that passed
+provider authentication. Nothing in the platform bounds the request rate before
+authentication: `webhook-proxy` has no limiter and base ships no Ingress. An
+unauthenticated Slack request with a current timestamp still costs control-api
+up to two Kubernetes reads before its signature is refused, and a Teams request
+up to one. We recommend a rate-limiting rule at your edge for the `/webhooks/`
+path prefix of the webhook hostname. With the Cloudflare Tunnel stack above,
+that is a Cloudflare rate-limiting rule on that hostname and prefix. Size it
+well above the callback rate of your Slack, Teams and Telegram traffic.
+
 Then point the platform at your public URLs. In base and the minikube configs
 these are unset or `127.0.0.1`/`localhost` values that only work with
 port-forwards; set them in your overlay:

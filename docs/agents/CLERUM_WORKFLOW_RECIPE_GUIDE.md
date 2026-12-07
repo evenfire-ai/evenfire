@@ -960,7 +960,7 @@ POSTed to `http://<workload-id>.<recipeNs-or-sandbox>.svc.cluster.local:<port><p
 
 | Boundary | Control |
 |---|---|
-| Internet → webhook-proxy | Public TLS, cluster-level rate limit, method + body-size pre-check, optional exact-origin CORS (§8.7) |
+| Internet → webhook-proxy | Public TLS and request-rate limits at your edge (the platform ships no ingress and no limiter; see [How users reach the platform](../deploy/production.md#how-users-reach-the-platform)), method + body-size pre-check, optional exact-origin CORS (§8.7) |
 | webhook-proxy → gateway | NetworkPolicy: only webhook-proxy pods may ingress on gateway |
 | gateway → handler | NetworkPolicy: only this recipe's gateway may ingress on handler |
 | gateway secrets | Projected Secret volumes mounted ONLY in this gateway pod |
