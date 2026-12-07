@@ -939,7 +939,8 @@ describe('validateHostSpec', () => {
     })
 
     // The approval object itself is strict too: the CRD would prune an unknown
-    // key on write, and an absent modeCeiling reads allow_all in mcp-host.
+    // key on write, and an absent modeCeiling reads allow_all for Telegram, Slack
+    // and Teams sessions in mcp-host.
     it('rejects an unknown key on spec.approval', async () => {
       const res = await validateHostSpec({ approval: { modeCieling: 'manual' } }, deps())
       expect(res).toEqual({

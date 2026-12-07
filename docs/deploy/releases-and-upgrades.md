@@ -890,7 +890,7 @@ hook enforces your file-read policy by matching `file_read`, extend it to
 ### Approval mode in Telegram, Slack and Teams
 
 After the mcp-host upgrade, Telegram, Slack and Microsoft Teams sessions run at
-`allow_all`, whatever mode they stored, unless the Host sets
+`allow_all`, whatever mode they stored, unless the Host's
 `spec.approval.modeCeiling` or that channel's cap is lower
 (`allowModeChange: false`, or an approver policy that does not allow the
 session's owner). At `allow_all` these sessions show no approval card: a

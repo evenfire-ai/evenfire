@@ -127,7 +127,7 @@ describe('hostApprovalLockIssue', () => {
       [undefined, { modeCeiling: 'allow_all' }], // equal to the unset ceiling
       [{ modeCeiling: 'manual' }, { modeCeiling: 'auto' }], // raised
       [{ modeCeiling: 'auto' }, { modeCeiling: 'allow_all' }], // raised
-      [{ modeCeiling: 'manual' }, {}], // removed: unset reads allow_all
+      [{ modeCeiling: 'manual' }, {}], // removed: the lock ranks unset as allow_all
       [{ modeCeiling: 'manual' }, undefined], // approval block removed
       [{ modeCeiling: 'manual' }, { modeCeiling: 'manual' }], // stored low, re-saved
     ]
