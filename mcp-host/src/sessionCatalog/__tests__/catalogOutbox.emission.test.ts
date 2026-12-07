@@ -434,6 +434,7 @@ describe('session catalog emission (C2)', () => {
     expect(Number.isSafeInteger(payload.lastActivityAt)).toBe(true)
     expect(payload.startedAt).toBe(conv.created_at.getTime())
     expect(payload.pendingApproval).toBe(false)
+    expect(payload.pendingConnect).toBeNull()
     expect(payload).not.toHaveProperty('title')
     expect(payload.activeTaskId).toBeNull()
     expect(Object.keys(payload).sort()).toEqual(
@@ -444,6 +445,7 @@ describe('session catalog emission (C2)', () => {
         'lastActivityAt',
         'messageCount',
         'pendingApproval',
+        'pendingConnect',
         'sessionKey',
         'startedAt',
         'state',

@@ -15,6 +15,8 @@ export const SESSION_CATALOG_MIGRATION = '0161_session_catalog'
  *   delete would let an older snapshot row or a late retry find no conflict
  *   and resurrect the session. The title is stored only as AES-256-GCM
  *   ciphertext. The runtime role deletes rows (rebuild swap, tombstone purge).
+ *   `pending_connect_server` / `pending_connect_request_id` are a pair, set
+ *   only while an approval is pending.
  * - `session_catalog_hidden` has no foreign key to `session_catalog`: a user can
  *   hide a session the catalog does not hold yet.
  * - `session_catalog_rebuilds` allows at most one pending or running rebuild per
@@ -56,6 +58,41 @@ export async function applySessionCatalogSchema(db: Pick<DbClient, 'query'>): Pr
     );
     CREATE INDEX IF NOT EXISTS session_catalog_read_idx ON session_catalog
       (user_id, last_activity_at DESC, host_ref ASC, chat_id ASC) WHERE deleted_at IS NULL;
+
+    -- Kept out of CREATE TABLE IF NOT EXISTS, which does nothing on a table
+    -- that already exists, and written to run again: columns are added only if
+    -- missing and the named CHECKs only if absent. The runner never re-runs a
+    -- recorded version, so a database that already recorded this migration
+    -- without the pair gets it from a new migration with this same block.
+    ALTER TABLE session_catalog ADD COLUMN IF NOT EXISTS pending_connect_server     TEXT NULL;
+    ALTER TABLE session_catalog ADD COLUMN IF NOT EXISTS pending_connect_request_id TEXT NULL;
+    DO $$
+    BEGIN
+      IF NOT EXISTS (SELECT 1 FROM pg_constraint
+                      WHERE conrelid = 'session_catalog'::regclass
+                        AND conname = 'session_catalog_pending_connect_server_len') THEN
+        ALTER TABLE session_catalog ADD CONSTRAINT session_catalog_pending_connect_server_len
+          CHECK (pending_connect_server IS NULL OR char_length(pending_connect_server) BETWEEN 1 AND 253);
+      END IF;
+      IF NOT EXISTS (SELECT 1 FROM pg_constraint
+                      WHERE conrelid = 'session_catalog'::regclass
+                        AND conname = 'session_catalog_pending_connect_request_id_len') THEN
+        ALTER TABLE session_catalog ADD CONSTRAINT session_catalog_pending_connect_request_id_len
+          CHECK (pending_connect_request_id IS NULL OR char_length(pending_connect_request_id) BETWEEN 1 AND 256);
+      END IF;
+      IF NOT EXISTS (SELECT 1 FROM pg_constraint
+                      WHERE conrelid = 'session_catalog'::regclass
+                        AND conname = 'session_catalog_pending_connect_pair') THEN
+        ALTER TABLE session_catalog ADD CONSTRAINT session_catalog_pending_connect_pair
+          CHECK ((pending_connect_server IS NULL) = (pending_connect_request_id IS NULL));
+      END IF;
+      IF NOT EXISTS (SELECT 1 FROM pg_constraint
+                      WHERE conrelid = 'session_catalog'::regclass
+                        AND conname = 'session_catalog_pending_connect_needs_approval') THEN
+        ALTER TABLE session_catalog ADD CONSTRAINT session_catalog_pending_connect_needs_approval
+          CHECK (pending_connect_server IS NULL OR pending_approval);
+      END IF;
+    END $$;
 
     CREATE TABLE IF NOT EXISTS session_catalog_hidden (
       user_id   UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,

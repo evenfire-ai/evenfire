@@ -96,6 +96,15 @@ const CATALOG_SESSION_FILTER_SQL = `s.channel_type = 'rpc'
  *   NULL or '' title must travel absent, since the contract rejects both a null
  *   and an empty title.
  * - '' in `active_task_id` travels as null for the same reason.
+ * - `pendingConnect` comes from the FIRST pending approval of the session's
+ *   active task, in the order the live session view presents it. A row of an
+ *   older task is an orphan (a cancellation whose delete failed): no executor
+ *   resumes it and the boot reaper prunes it, so the catalog must not point the
+ *   desktop at it even though the cold list view still shows it until then.
+ *   A later `connect_required` row behind an ordinary approval stays hidden
+ *   until the first one resolves. The length bounds are the contract's, so an
+ *   ordinary row never reaches the validator as invalid; no pattern is applied
+ *   because an mcp-server name is not a strict k8s name (it may contain `__`).
  */
 const CATALOG_UPSERT_PAYLOAD_SQL = `json_patch(
          json_object(
@@ -114,7 +123,21 @@ const CATALOG_UPSERT_PAYLOAD_SQL = `json_patch(
               AND EXISTS (SELECT 1 FROM pending_approvals p WHERE p.session_id = s.id)
                THEN 'true'
              ELSE 'false'
-           END)
+           END),
+           'pendingConnect', json((
+             SELECT CASE
+                      WHEN s.state = 'awaiting_approval'
+                       AND p.reason = 'connect_required'
+                       AND length(p.mcp_server_name) BETWEEN 1 AND 253
+                       AND length(p.request_id) BETWEEN 1 AND 256
+                        THEN json_object('mcpServerName', p.mcp_server_name, 'requestId', p.request_id)
+                    END
+               FROM pending_approvals p
+              WHERE p.session_id = s.id
+                AND p.task_id = s.active_task_id
+              ORDER BY p.registered_at ASC, p.request_id ASC
+              LIMIT 1
+           ))
          ),
          json_object('title', NULLIF(s.title, ''))
        )`
@@ -229,6 +252,9 @@ export function prepareStatements(db: Database): PreparedStatements {
     // awaiting that exact task. Cancellation persistence can fail after the
     // session has already returned to idle; keeping that inverse orphan would
     // make cold-start executor reconstruction fail for up to the approval TTL.
+    // `session_state` is read before the row goes: the catalog projection only
+    // depends on pending rows while the session awaits, so only those sessions
+    // need a re-emission.
     deleteUnrehydratablePendingApprovals: db.prepare(`
       DELETE FROM pending_approvals
        WHERE NOT EXISTS (
@@ -238,6 +264,9 @@ export function prepareStatements(db: Database): PreparedStatements {
             AND s.state = 'awaiting_approval'
             AND s.active_task_id = pending_approvals.task_id
        )
+      RETURNING session_id,
+                (SELECT s.state FROM sessions s WHERE s.id = pending_approvals.session_id)
+                  AS session_state
     `),
     deletePendingApprovalsBySession: db.prepare(`
       DELETE FROM pending_approvals WHERE session_id = @session_id

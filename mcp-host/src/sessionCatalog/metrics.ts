@@ -84,3 +84,9 @@ export const sessionCatalogRebuildTotal = getOrCreateCounter({
   help: 'Session catalog rebuild outcomes: each start/rows/end answer by result, and each run by how it ended (phase="run").',
   labelNames: ['phase', 'result'] as const as Array<'phase' | 'result'>,
 })
+
+export const sessionCatalogPendingConnectDroppedTotal = getOrCreateCounter({
+  name: 'evenfire_session_catalog_pending_connect_dropped_total',
+  help: 'Catalog event and rebuild row preparations that removed a pendingConnect the contract rejected; the session and its title still travel.',
+  labelNames: ['reason'] as const as Array<'reason'>,
+})

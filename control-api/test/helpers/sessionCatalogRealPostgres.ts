@@ -6,6 +6,7 @@ import {
   type CatalogDeleteSessionInput,
   type CatalogEventV1,
   type CatalogSessionInput,
+  type PendingConnectV1,
   serializeCatalogEvent,
 } from '@clerum/session-catalog-contract'
 import { correlationIdMiddleware } from '../../src/middleware/correlationId.js'
@@ -96,7 +97,8 @@ export class SessionCatalogDatabase {
               floor(EXTRACT(EPOCH FROM started_at) * 1000)::bigint::text AS started_ms,
               floor(EXTRACT(EPOCH FROM last_activity_at) * 1000)::bigint::text AS last_activity_ms,
               turn_count, message_count, state, active_task_id, pending_approval,
-              title_ct, title_nonce, title_key_version
+              title_ct, title_nonce, title_key_version,
+              pending_connect_server, pending_connect_request_id
          FROM session_catalog WHERE host_ref = $1 ORDER BY user_id, chat_id`,
       [hostRef]
     )
@@ -116,6 +118,29 @@ export class SessionCatalogDatabase {
       titleCt: row.title_ct,
       titleNonce: row.title_nonce,
       titleKeyVersion: row.title_key_version,
+      pendingConnect:
+        row.pending_connect_server === null && row.pending_connect_request_id === null
+          ? null
+          : {
+              mcpServerName: row.pending_connect_server,
+              requestId: row.pending_connect_request_id,
+            },
+    }))
+  }
+
+  /** The stored pendingConnect pair of each row of a Host, by chatId. */
+  async pendingConnects(
+    hostRef: string
+  ): Promise<Array<{ chatId: string; server: string | null; requestId: string | null }>> {
+    const result = await this.admin.query(
+      `SELECT chat_id, pending_connect_server, pending_connect_request_id
+         FROM session_catalog WHERE host_ref = $1 ORDER BY chat_id`,
+      [hostRef]
+    )
+    return result.rows.map(row => ({
+      chatId: row.chat_id,
+      server: row.pending_connect_server,
+      requestId: row.pending_connect_request_id,
     }))
   }
 }
@@ -144,6 +169,7 @@ export type CatalogRow = {
   titleCt: Buffer | null
   titleNonce: Buffer | null
   titleKeyVersion: string | null
+  pendingConnect: PendingConnectV1 | null
 }
 
 export function session(
