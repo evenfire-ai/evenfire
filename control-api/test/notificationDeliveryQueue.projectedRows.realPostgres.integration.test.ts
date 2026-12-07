@@ -553,9 +553,11 @@ describeRealPostgres('Projected account rows in the notification claims (real Po
     it('T27 Slack: a plugin notification goes to the code-confirmed conversation, never to a projected row (R74, R75, R121)', async () => {
       const ana = await insertUser('ana@example.test')
       const bob = await insertUser('bob@example.test')
+      const carol = await insertUser('carol@example.test')
       const refA = addChannel('slack-a', [ana])
-      const refB = addChannel('slack-b', [ana, bob])
+      const refB = addChannel('slack-b', [ana, bob, carol])
       emails.set('U0ANA1', 'ana@example.test')
+      emails.set('U0CAROL1', 'carol@example.test')
 
       // Resolve in channel A first, so the projected row is ana's oldest row
       // of ref A; then a code confirm in her DM through ref A; then a resolve
@@ -570,6 +572,33 @@ describeRealPostgres('Projected account rows in the notification claims (real Po
         userId: ana,
       })
       expect(await codeLink(bob, 'U0BOB1', 'slack-b', 'D0BOBDM1')).toMatchObject({ ok: true })
+      // Carol is resolved by email through ref B: the projected row is her
+      // only row.
+      await expect(resolve('U0CAROL1', 'slack-b', 'C0CHANB2')).resolves.toEqual({
+        ok: true,
+        userId: carol,
+      })
+
+      // A projected row alone: never claimed. Bob's code-confirmed row is
+      // claimed in the same poll, and carol's delivery stays queued.
+      const forCarol = await pluginDelivery(carol)
+      const firstControl = await pluginDelivery(bob)
+      expect(claimed(await claimSlack(refB))).toEqual([
+        {
+          id: firstControl,
+          medium: 'slack',
+          providerUserId: 'U0BOB1',
+          providerChannelId: 'D0BOBDM1',
+        },
+      ])
+      const { rows: carolStatus } = await pool.query<{ status: string }>(
+        `SELECT status FROM notification_deliveries WHERE id = $1`,
+        [forCarol]
+      )
+      expect(carolStatus).toEqual([{ status: 'queued' }])
+      expect(await slackRows(carol)).toEqual([
+        { provider_channel_id: 'C0CHANB2', communication_channel_ref: refB, projected: true },
+      ])
 
       // Both rows under the polled ref: claimed once, to the code-confirmed DM.
       const first = await pluginDelivery(ana)
@@ -584,9 +613,9 @@ describeRealPostgres('Projected account rows in the notification claims (real Po
         { provider_channel_id: 'C0CHANB1', communication_channel_ref: refB, projected: true },
       ])
 
-      // The projected row alone under the polled ref: not claimed. Bob's
-      // code-confirmed row is claimed in the same poll; ana's delivery is
-      // then claimed through ref A, to her DM.
+      // Ana's only row under ref B is projected: not claimed through ref B.
+      // Bob's code-confirmed row is claimed in the same poll; ana's delivery
+      // is then claimed through ref A, to her DM.
       const second = await pluginDelivery(ana)
       const control = await pluginDelivery(bob)
       expect(claimed(await claimSlack(refB))).toEqual([
@@ -631,22 +660,38 @@ describeRealPostgres('Projected account rows in the notification claims (real Po
         hoursAgo: 1,
       })
 
+      // One delivery per default-medium subquery, keyed by event type so a
+      // missing row names the subquery that dropped it.
       async function threeDeliveries() {
         const requested = await requestedDelivery(u, null)
         const updated = await updatedDelivery(u, null)
         const plugin = await pluginDelivery(u)
-        return expected(
-          [requested, updated, plugin].map(id => ({
-            id,
-            medium: 'telegram',
-            providerUserId: '700101',
-            providerChannelId: '700101',
+        return [
+          { eventType: 'approval.requested', id: requested },
+          { eventType: 'approval.updated', id: updated },
+          { eventType: 'plugin_workload_sdk.notification', id: plugin },
+        ].map(row => ({
+          ...row,
+          medium: 'telegram',
+          providerUserId: '700101',
+          providerChannelId: '700101',
+        }))
+      }
+
+      function byEventType(rows: Array<ClaimRow & { eventType: string }>) {
+        return rows
+          .map(row => ({
+            eventType: row.eventType,
+            id: row.id,
+            medium: row.medium,
+            providerUserId: row.providerUserId,
+            providerChannelId: row.providerChannelId,
           }))
-        )
+          .sort((left, right) => left.eventType.localeCompare(right.eventType))
       }
 
       const without = await threeDeliveries()
-      expect(claimed(await claimTelegram(['700101']))).toEqual(without)
+      expect(byEventType(await claimTelegram(['700101']))).toEqual(without)
 
       await expect(resolve('U0USER1', 'slack-b', 'C0USERCH1')).resolves.toEqual({
         ok: true,
@@ -656,8 +701,8 @@ describeRealPostgres('Projected account rows in the notification claims (real Po
 
       const withRow = await threeDeliveries()
       const rows = await claimTelegram(['700101'])
+      expect(byEventType(rows)).toEqual(withRow)
       expect(rows).toHaveLength(3)
-      expect(claimed(rows)).toEqual(withRow)
     })
 
     it('T39 (b): the user-bound claim neither targets nor prefers a projected row (R124)', async () => {
