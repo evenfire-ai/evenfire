@@ -746,9 +746,9 @@ describeRealPostgres('control admin replace-inviter invitations on real PostgreS
       [team, inviterDesktopId]
     )
     expect(rows.rows).toEqual([{ status: 'deleted' }])
-    // Fixture: a member removed before removal reset memberships still has an
-    // active row; the users.lifecycle_state join in getCurrentTeam closes team
-    // access then.
+    // Fixture: a member removed before removal reset their access still has
+    // an active row; the users.lifecycle_state join in getCurrentTeam closes
+    // team access then.
     await testPool.query(
       `UPDATE team_members SET status = 'active' WHERE team_id = $1::uuid AND user_id = $2::uuid`,
       [team, inviterDesktopId]

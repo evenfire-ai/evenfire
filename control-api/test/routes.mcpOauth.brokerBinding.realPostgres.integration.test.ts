@@ -254,8 +254,8 @@ describeRealPostgres('broker user rule: entry to the calling Host (real Postgres
       ).rows
     // Removal deletes the member's connector grant and direct Host access.
     expect(await access()).toEqual([{ grants: 0, agents: 0 }])
-    // Fixture: a member removed before removal revoked access still holds
-    // both; the lifecycle gate must refuse them.
+    // Fixture: a member removed before removal reset their access still
+    // holds both; the lifecycle gate must refuse them.
     await dbPool.query(`INSERT INTO user_agents (user_id, agent_name) VALUES ($1::uuid, $2)`, [
       user,
       HOST,

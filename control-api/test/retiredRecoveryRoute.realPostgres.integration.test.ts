@@ -99,8 +99,8 @@ realPg('R6 retired-user password reset route and public mapping (PostgreSQL)', (
       { retainWithoutLinkHistory: true }
     )
     // Removal revokes the member's pending reset invitation. A member removed
-    // before removal did that can still hold one, which is the case this route
-    // must refuse: put it back to pending as that fixture.
+    // before removal reset their access can still hold one, which is the case
+    // this route must refuse: put it back to pending as that fixture.
     expect(
       (await holder.pool.query('SELECT status FROM invitations WHERE id = $1', [invitationId]))
         .rows[0]

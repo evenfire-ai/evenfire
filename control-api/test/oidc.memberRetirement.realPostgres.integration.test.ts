@@ -163,8 +163,8 @@ describeRealPostgres('OIDC-linked member retirement on real PostgreSQL', () => {
       [teamId, userId]
     )
     expect(kept.rows).toEqual([{ status: 'deleted' }])
-    // Fixture: a member removed before removal reset memberships still has an
-    // active row. The team stays deletable then too.
+    // Fixture: a member removed before removal reset their access still has
+    // an active row. The team stays deletable then too.
     await testPool.query(
       `UPDATE team_members SET status = 'active' WHERE team_id = $1 AND user_id = $2::uuid`,
       [teamId, userId]
@@ -220,8 +220,8 @@ describeRealPostgres('OIDC-linked member retirement on real PostgreSQL', () => {
       [teamId, retiredId]
     )
     expect(kept.rows).toEqual([{ status: 'deleted' }])
-    // Fixture: a member removed before removal reset memberships still has an
-    // active row; the list must not show it either.
+    // Fixture: a member removed before removal reset their access still has
+    // an active row; the list must not show it either.
     await testPool.query(
       `UPDATE team_members SET status = 'active' WHERE team_id = $1 AND user_id = $2::uuid`,
       [teamId, retiredId]

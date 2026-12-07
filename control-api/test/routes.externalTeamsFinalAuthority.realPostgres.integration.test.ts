@@ -448,7 +448,8 @@ describeRealPostgres('external team mutations final source authority on real Pos
     )
     expect(before.rows[0]).toEqual({ role: 'inviter', status: 'active' })
 
-    // Retirement leaves team_members.status = 'active'.
+    // This raw-SQL retirement (a member removed before removal reset their
+    // access) leaves team_members.status = 'active'.
     await retireAdmin(databasePool, targetUserId, retirementActorId)
     const response = await request(app())
       .patch(`/external/members/${targetUserId}/teams/${teamId}/role`)

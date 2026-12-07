@@ -262,9 +262,10 @@ export async function createAdminUser(email: string, name: string) {
 /**
  * The Control UI user list. By default it lists active users only: that is
  * for the Users page roster (the host detail bundle uses the default too),
- * which must not show a removed member. Removal now marks every membership
- * `deleted`, but a member removed before that change still holds `active`
- * team_members rows, so listing it would show them with their teams.
+ * which must not show a removed member. Removal marks every membership
+ * `deleted`, but a member removed before removal reset their access still
+ * holds `active` team_members rows, so listing it would show them with their
+ * teams.
  * `includeRetired` is for `GET /admin/users`, whose
  * callers resolve stored user ids to names, and for the invitation guard: a
  * retired row still holds its address, and an invitation to it could never be
