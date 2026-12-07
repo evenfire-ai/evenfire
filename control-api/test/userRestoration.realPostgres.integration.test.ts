@@ -82,9 +82,9 @@ describeRealPostgres('restoring a removed member on real PostgreSQL', () => {
   let corePoolConnectSpy: ReturnType<typeof vi.spyOn>
   let corePoolQuerySpy: ReturnType<typeof vi.spyOn>
 
-  async function seedUser(label: string): Promise<Member> {
+  async function seedUser(label: string, emailOverride?: string): Promise<Member> {
     const id = randomUUID()
-    const email = `${label}-${id}@fixture.test`
+    const email = emailOverride ?? `${label}-${id}@fixture.test`
     await testPool.query(`INSERT INTO users (id, email, name) VALUES ($1, $2, $3)`, [
       id,
       email,
@@ -93,8 +93,8 @@ describeRealPostgres('restoring a removed member on real PostgreSQL', () => {
     return { id, email }
   }
 
-  async function seedLinkedUser(label: string): Promise<Member> {
-    const user = await seedUser(label)
+  async function seedLinkedUser(label: string, emailOverride?: string): Promise<Member> {
+    const user = await seedUser(label, emailOverride)
     await testPool.query(
       `INSERT INTO user_oidc_links (connection_id, issuer, subject, user_id)
        VALUES ($1, 'https://issuer.example.test', $2, $3::uuid)`,
@@ -817,8 +817,10 @@ describeRealPostgres('restoring a removed member on real PostgreSQL', () => {
           teams: [{ teamId: invitedTeam, role: 'member' }],
         })
       )
-    const older = await pendingRecord(olderInvitation)
+    // The records are written in the opposite order to the invitations, so
+    // only the invitation's age can make this record the newest.
     const newer = await pendingRecord(newerInvitation)
+    const older = await pendingRecord(olderInvitation)
 
     await expect(
       withTransaction(tx =>
@@ -850,7 +852,6 @@ describeRealPostgres('restoring a removed member on real PostgreSQL', () => {
       lifecycle_version: String(removal.lifecycleVersion + 1),
     })
     expect(await records(member.id)).toEqual([
-      expect.objectContaining({ id: older.id, status: 'pending' }),
       expect.objectContaining({
         id: newer.id,
         status: 'completed',
@@ -859,6 +860,7 @@ describeRealPostgres('restoring a removed member on real PostgreSQL', () => {
         restored_lifecycle_version: String(removal.lifecycleVersion + 1),
         retirement_operation_id: removal.operationId,
       }),
+      expect.objectContaining({ id: older.id, status: 'pending' }),
     ])
     // The acceptance consumes the restore invitation; every other one is revoked.
     expect(await invitationStatus(newerInvitation)).toBe('pending')
@@ -882,6 +884,12 @@ describeRealPostgres('restoring a removed member on real PostgreSQL', () => {
     const current = await seedLinkedUser('list-current')
     const legacy = await seedLinkedUser('list-legacy')
     const stillActive = await seedLinkedUser('list-active')
+    // Neither its email nor its name contains its id.
+    const byIdOnly = await seedLinkedUser(
+      'list-by-id',
+      `list-by-id-${randomBytes(6).toString('hex')}@fixture.test`
+    )
+    expect(byIdOnly.email).not.toContain(byIdOnly.id)
     await testPool.query(`INSERT INTO profiles (user_id, display_name) VALUES ($1::uuid, $2)`, [
       current.id,
       'Listed Current',
@@ -909,6 +917,7 @@ describeRealPostgres('restoring a removed member on real PostgreSQL', () => {
     const currentRemoval = await retire(current, 'list-current-removal')
     await testPool.query(`DELETE FROM teams WHERE id = $1::uuid`, [doomedTeam])
     const legacyRemoval = await retireAsOldCodeDid(legacy.id)
+    await retire(byIdOnly, 'list-by-id-removal')
 
     const listed = await listRemovedMembers('')
 
@@ -937,6 +946,6 @@ describeRealPostgres('restoring a removed member on real PostgreSQL', () => {
       previousTeams: [{ teamId: adminTeam, teamName: await teamName(adminTeam), role: 'member' }],
     })
     expect((await listRemovedMembers(current.email)).map(item => item.id)).toEqual([current.id])
-    expect((await listRemovedMembers(current.id)).map(item => item.id)).toEqual([current.id])
+    expect((await listRemovedMembers(byIdOnly.id)).map(item => item.id)).toEqual([byIdOnly.id])
   })
 })
