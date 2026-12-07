@@ -23,18 +23,12 @@ export async function getUserNotificationPreferences(
   db: DbClient = pool
 ): Promise<UserNotificationPreferences> {
   const [prefsResult, mediaResult] = await Promise.all([
-    // The preferred account is reported only while it is an active account
-    // owned by the user; the stored row is not rewritten by a read.
     db.query(
-      `SELECT unp.preferred_medium AS "preferredMedium",
-              pa.id AS "preferredAccountId",
-              unp.channel_fallback_enabled AS "channelFallbackEnabled"
-         FROM user_notification_preferences unp
-         LEFT JOIN workflow_approval_medium_accounts pa
-           ON pa.id = unp.preferred_account_id
-          AND pa.user_id = unp.user_id
-          AND pa.disabled_at IS NULL
-        WHERE unp.user_id = $1`,
+      `SELECT preferred_medium AS "preferredMedium",
+              preferred_account_id AS "preferredAccountId",
+              channel_fallback_enabled AS "channelFallbackEnabled"
+         FROM user_notification_preferences
+        WHERE user_id = $1`,
       [userId]
     ),
     db.query(
@@ -58,11 +52,8 @@ export async function getUserNotificationPreferences(
     .map(row => normalizePreferredMedium(row.medium))
     .filter((medium): medium is WorkflowApprovalNotificationMedium => medium !== null)
 
-  // The preferred medium is reported only while the user has an active account
-  // in it, so a client that echoes the read never sends an unusable medium.
-  const storedMedium = normalizePreferredMedium(prefsRow?.preferredMedium)
   return {
-    preferredMedium: storedMedium && verifiedMedia.includes(storedMedium) ? storedMedium : null,
+    preferredMedium: normalizePreferredMedium(prefsRow?.preferredMedium),
     preferredAccountId: prefsRow?.preferredAccountId ?? null,
     // The external channel fallback is opt-in: no row means off.
     channelFallbackEnabled: prefsRow?.channelFallbackEnabled ?? false,

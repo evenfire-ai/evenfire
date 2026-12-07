@@ -128,81 +128,58 @@ describeRealPostgres('notification preference routing on real PostgreSQL', () =>
 
   // ─── Preferences read (X6) and write (X12) ────────────────────────────
 
-  it('reports no preferred medium when it has no active account, and reports it again when one is connected', async () => {
-    const user = await seedUser()
-    const slack = await seedAccount(user, { medium: 'slack', verifiedAt: '2026-01-01T00:00:00Z' })
-    await setPreferences(user, { fallback: false, medium: 'slack' })
-
-    await setAccountDisabled(slack.id, true)
-    expect(await getUserNotificationPreferences(user, pool!)).toMatchObject({
-      preferredMedium: null,
+  it('GET reports the stored medium and account', async () => {
+    // R20: a stored medium with no active account of that medium is reported as stored.
+    const mediumUser = await seedUser()
+    await seedAccount(mediumUser, { medium: 'telegram', verifiedAt: '2026-01-01T00:00:00Z' })
+    const slack = await seedAccount(mediumUser, {
+      medium: 'slack',
+      verifiedAt: '2026-01-02T00:00:00Z',
+      disabled: true,
     })
-
+    await setPreferences(mediumUser, { fallback: false, medium: 'slack' })
+    const mediumView = await getUserNotificationPreferences(mediumUser, pool!)
+    expect(mediumView.verifiedMedia).toEqual(['telegram'])
+    expect(mediumView.preferredMedium).toBe('slack')
     await setAccountDisabled(slack.id, false)
-    expect(await getUserNotificationPreferences(user, pool!)).toMatchObject({
+    expect(await getUserNotificationPreferences(mediumUser, pool!)).toMatchObject({
       preferredMedium: 'slack',
+      verifiedMedia: ['slack', 'telegram'],
     })
-  })
 
-  it('reports no preferred account when it is disabled or belongs to another user', async () => {
+    // R21: a stored account that is disabled, or owned by another user, is reported as stored.
     const disabledUser = await seedUser()
+    await seedAccount(disabledUser, { verifiedAt: '2026-01-01T00:00:00Z' })
     const disabled = await seedAccount(disabledUser, {
-      verifiedAt: '2026-01-01T00:00:00Z',
+      verifiedAt: '2026-01-02T00:00:00Z',
       disabled: true,
     })
     await setPreferences(disabledUser, { fallback: false, accountId: disabled.id })
     expect(await getUserNotificationPreferences(disabledUser, pool!)).toMatchObject({
-      preferredAccountId: null,
+      preferredAccountId: disabled.id,
+      verifiedMedia: ['telegram'],
     })
 
     const reassignedUser = await seedUser()
+    await seedAccount(reassignedUser, { medium: 'slack', verifiedAt: '2026-01-01T00:00:00Z' })
     const other = await seedUser()
     const foreign = await seedAccount(other, { verifiedAt: '2026-01-01T00:00:00Z' })
     await setPreferences(reassignedUser, { fallback: false, accountId: foreign.id })
     expect(await getUserNotificationPreferences(reassignedUser, pool!)).toMatchObject({
+      preferredAccountId: foreign.id,
+      verifiedMedia: ['slack'],
+    })
+
+    // R22: no row reports the fallback as off.
+    const noRow = await seedUser()
+    await seedAccount(noRow, { verifiedAt: '2026-01-01T00:00:00Z' })
+    expect(await getUserNotificationPreferences(noRow, pool!)).toEqual({
+      preferredMedium: null,
       preferredAccountId: null,
+      channelFallbackEnabled: false,
+      verifiedMedia: ['telegram'],
     })
-
-    const ownUser = await seedUser()
-    const own = await seedAccount(ownUser, { verifiedAt: '2026-01-01T00:00:00Z' })
-    await setPreferences(ownUser, { fallback: false, medium: 'slack', accountId: own.id })
-    expect(await getUserNotificationPreferences(ownUser, pool!)).toMatchObject({
-      preferredMedium: null,
-      preferredAccountId: own.id,
-    })
-  })
-
-  it('a PUT that echoes what the GET reported succeeds for a user whose stored medium is unusable', async () => {
-    const user = await seedUser()
-    const slack = await seedAccount(user, {
-      medium: 'slack',
-      verifiedAt: '2026-01-01T00:00:00Z',
-      disabled: true,
-    })
-    await setPreferences(user, { fallback: false, medium: 'slack' })
-
-    const reported = await getUserNotificationPreferences(user, pool!)
-    expect(reported.preferredMedium).toBeNull()
-    await expect(
-      upsertUserNotificationPreferences(
-        user,
-        {
-          preferredMedium: reported.preferredMedium,
-          channelFallbackEnabled: true,
-          channelFallbackOptIn: true,
-        },
-        pool!
-      )
-    ).resolves.toMatchObject({ channelFallbackEnabled: true })
-    expect(await readPreferences(user)).toMatchObject({
-      preferred_medium: null,
-      channel_fallback_enabled: true,
-    })
-
-    await setAccountDisabled(slack.id, false)
-    expect(await getUserNotificationPreferences(user, pool!)).toMatchObject({
-      preferredMedium: null,
-    })
+    expect(await readPreferences(noRow)).toBeUndefined()
   })
 
   it('a PUT can turn the fallback on only with the opt-in marker or over a stored true', async () => {
