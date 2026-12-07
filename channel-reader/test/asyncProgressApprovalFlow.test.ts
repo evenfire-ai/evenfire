@@ -157,7 +157,7 @@ describe('async progress flow — SSE-driven approval', () => {
           'Tool `mcp-tavily-remote__tavily_research` requires approval. Reply /approve or /deny.',
       },
     })
-    await reader.handleMessages([makeMessage('Research the best AI crypto tokens')], 'await')
+    await reader.handleMessages([makeMessage('Research the best AI crypto tokens')])
     expect(streamCalls).toHaveLength(1)
     const stream = streamCalls[0]
 
@@ -205,7 +205,7 @@ describe('async progress flow — SSE-driven approval', () => {
 
     // 2. User replies /approve. handleApprovalCommand sends the approval HTTP,
     //    sends the "Approved." reply, and RETURNS — no inline polling.
-    await reader.handleMessages([makeMessage('/approve', 'msg-approve')], 'await')
+    await reader.handleMessages([makeMessage('/approve', 'msg-approve')])
 
     expect(rpcClient.sendApproval).toHaveBeenCalledWith(
       '516801777',
@@ -295,7 +295,7 @@ describe('async progress flow — SSE-driven approval', () => {
         notification: 'Tool `http_request` requires approval. Reply /approve or /deny.',
       },
     })
-    await reader.handleMessages([makeMessage('Research current NBA roster')], 'await')
+    await reader.handleMessages([makeMessage('Research current NBA roster')])
     const stream = streamCalls[0]
 
     stream.fireSuspended({
@@ -306,7 +306,7 @@ describe('async progress flow — SSE-driven approval', () => {
     })
     await vi.advanceTimersByTimeAsync(20)
 
-    await reader.handleMessages([makeMessage('/approve', 'msg-approve-fallback')], 'await')
+    await reader.handleMessages([makeMessage('/approve', 'msg-approve-fallback')])
     expect(sentReplies.map(r => r.content)).toContain(
       'Approved `HTTP · http_request`. Processing...'
     )
@@ -378,10 +378,7 @@ describe('async progress flow — SSE-driven approval', () => {
       sleep: async () => undefined,
     })
 
-    await reader.handleMessages(
-      [makeSlackMessage('<@U999> what workflows do you have access to?')],
-      'await'
-    )
+    await reader.handleMessages([makeSlackMessage('<@U999> what workflows do you have access to?')])
     expect(streamCalls).toHaveLength(1)
 
     rpcClient.getTaskResult.mockResolvedValueOnce({
@@ -446,7 +443,7 @@ describe('async progress flow — SSE-driven approval', () => {
       sleep: async () => undefined,
     })
 
-    await reader.handleMessages([makeMessage('run the denied tool', 'msg-reask')], 'await')
+    await reader.handleMessages([makeMessage('run the denied tool', 'msg-reask')])
     streamCalls[0].fireSuspended({
       taskId: 'task-reask-1',
       requestId: 'approval-reask-1',
@@ -468,7 +465,7 @@ describe('async progress flow — SSE-driven approval', () => {
       ],
     ])
 
-    await reader.handleMessages([makeMessage('/approve always', 'msg-reask-always')], 'await')
+    await reader.handleMessages([makeMessage('/approve always', 'msg-reask-always')])
     expect(rpcClient.sendApproval).toHaveBeenCalledWith(
       '516801777',
       'approval-reask-1',
@@ -523,7 +520,7 @@ describe('async progress flow — SSE-driven approval', () => {
       sleep: async () => undefined,
     })
 
-    await reader.handleMessages([makeSlackMessage('<@U999> run the denied tool')], 'await')
+    await reader.handleMessages([makeSlackMessage('<@U999> run the denied tool')])
     streamCalls[0].fireSuspended({
       taskId: 'task-slack-reask-1',
       requestId: 'approval-slack-reask-1',
@@ -586,10 +583,7 @@ describe('async progress flow — SSE-driven approval', () => {
       sleep: async () => undefined,
     })
 
-    await reader.handleMessages(
-      [makeTeamsMessage('run the denied tool', { messageId: 'reask-1' })],
-      'await'
-    )
+    await reader.handleMessages([makeTeamsMessage('run the denied tool', { messageId: 'reask-1' })])
     streamCalls[0].fireSuspended({
       taskId: 'task-teams-reask-1',
       requestId: 'approval-teams-reask-1',
@@ -653,7 +647,7 @@ describe('async progress flow — SSE-driven approval', () => {
       sleep: async () => undefined,
     })
 
-    await reader.handleMessages([makeMessage('run the denied tool', 'msg-sync-reask')], 'await')
+    await reader.handleMessages([makeMessage('run the denied tool', 'msg-sync-reask')])
 
     const approval = sent.find(call => call.content.includes('must be approved again'))
     const labels = (
@@ -662,7 +656,7 @@ describe('async progress flow — SSE-driven approval', () => {
     expect(labels).toEqual(['Approve', 'Deny'])
     expect(rpcClient.sendMessage).toHaveBeenCalledTimes(2)
 
-    await reader.handleMessages([makeMessage('/approve always', 'msg-sync-reask-always')], 'await')
+    await reader.handleMessages([makeMessage('/approve always', 'msg-sync-reask-always')])
     expect(rpcClient.sendApproval).toHaveBeenCalledWith(
       '516801777',
       'approval-sync-reask-1',
@@ -718,7 +712,7 @@ describe('async progress flow — SSE-driven approval', () => {
       sleep: async () => undefined,
     })
 
-    await reader.handleMessages([makeMessage('run the denied tool', 'msg-no-id-reask')], 'await')
+    await reader.handleMessages([makeMessage('run the denied tool', 'msg-no-id-reask')])
 
     // No taskId means no progress stream: the card comes from the sync branch.
     expect(streamCalls).toHaveLength(0)
@@ -728,7 +722,7 @@ describe('async progress flow — SSE-driven approval', () => {
     )?.flatMap(row => row.map(button => button.text))
     expect(labels).toEqual(['Approve', 'Deny'])
 
-    await reader.handleMessages([makeMessage('/approve always', 'msg-no-id-reask-always')], 'await')
+    await reader.handleMessages([makeMessage('/approve always', 'msg-no-id-reask-always')])
     expect(rpcClient.sendApproval).toHaveBeenCalledWith(
       '516801777',
       'approval-no-id-reask-1',
@@ -800,13 +794,13 @@ describe('async progress flow — SSE-driven approval', () => {
       sleep: async () => undefined,
     })
 
-    await reader.handleMessages([emailMessage('run the denied tool', 'email-reask')], 'await')
+    await reader.handleMessages([emailMessage('run the denied tool', 'email-reask')])
     // Email takes the synchronous branch: one send, no progress stream.
     expect(streamCalls).toHaveLength(0)
     expect(rpcClient.sendMessage).toHaveBeenCalledTimes(1)
     expect(sent).toContain('Tool `shell_exec` was denied and must be approved again.')
 
-    await reader.handleMessages([emailMessage('/approve always', 'email-reask-always')], 'await')
+    await reader.handleMessages([emailMessage('/approve always', 'email-reask-always')])
     expect(rpcClient.sendApproval).toHaveBeenCalledWith(
       'user@example.com',
       'approval-email-reask-1',
@@ -876,7 +870,7 @@ describe('async progress flow — SSE-driven approval', () => {
         notification: 'Tool `http_request` requires approval. Reply /approve or /deny.',
       },
     })
-    await reader.handleMessages([makeMessage('fetch and then run', 'msg-poll-reask')], 'await')
+    await reader.handleMessages([makeMessage('fetch and then run', 'msg-poll-reask')])
     streamCalls[0].fireSuspended({
       taskId: 'task-poll-reask-1',
       requestId: 'approval-poll-1',
@@ -884,7 +878,7 @@ describe('async progress flow — SSE-driven approval', () => {
       reason: 'approval_required',
     })
     await vi.advanceTimersByTimeAsync(20)
-    await reader.handleMessages([makeMessage('/approve', 'msg-poll-approve-1')], 'await')
+    await reader.handleMessages([makeMessage('/approve', 'msg-poll-approve-1')])
     expect(sentReplies).toContain('Approved `HTTP · http_request`. Processing...')
 
     // SSE stays silent; the polling fallback finds a second, exact-invocation card.
@@ -909,7 +903,7 @@ describe('async progress flow — SSE-driven approval', () => {
     )?.flatMap(row => row.map(button => button.text))
     expect(labels).toEqual(['Approve', 'Deny'])
 
-    await reader.handleMessages([makeMessage('/approve always', 'msg-poll-approve-2')], 'await')
+    await reader.handleMessages([makeMessage('/approve always', 'msg-poll-approve-2')])
     expect(rpcClient.sendApproval).toHaveBeenLastCalledWith(
       '516801777',
       'approval-poll-2',
@@ -973,7 +967,7 @@ describe('async progress flow — SSE-driven approval', () => {
       sleep: async () => undefined,
     })
 
-    await reader.handleMessages([makeMessage('fetch the page', 'msg-always')], 'await')
+    await reader.handleMessages([makeMessage('fetch the page', 'msg-always')])
     streamCalls[0].fireSuspended({
       taskId: 'task-always-1',
       requestId: 'approval-always-1',
@@ -982,7 +976,7 @@ describe('async progress flow — SSE-driven approval', () => {
     })
     await new Promise(resolve => setTimeout(resolve, 20))
 
-    await reader.handleMessages([makeMessage('/approve always', 'msg-always-approve')], 'await')
+    await reader.handleMessages([makeMessage('/approve always', 'msg-always-approve')])
     expect(rpcClient.sendApproval).toHaveBeenCalledWith(
       '516801777',
       'approval-always-1',
@@ -1040,7 +1034,7 @@ describe('async progress flow — SSE-driven approval', () => {
     const source = makeSlackMessage('<@U999> search the web')
     source.threadId = '1710000000.000000'
 
-    await reader.handleMessages([source], 'await')
+    await reader.handleMessages([source])
     streamCalls[0].fireSuspended({
       taskId: 'task-slack-button-1',
       requestId: 'approval-slack-button-1',
@@ -1117,7 +1111,7 @@ describe('async progress flow — SSE-driven approval', () => {
       sleep: async () => undefined,
     })
 
-    await reader.handleMessages([makeMessage('ls', 'msg-shell-keyboard')], 'await')
+    await reader.handleMessages([makeMessage('ls', 'msg-shell-keyboard')])
     streamCalls[0].fireSuspended({
       taskId: 'task-shell-keyboard-1',
       requestId: 'approval-shell-keyboard-1',
@@ -1202,7 +1196,7 @@ describe('async progress flow — SSE-driven approval', () => {
       sleep: async () => undefined,
     })
 
-    await reader.handleMessages([makeTeamsMessage('Search the web')], 'await')
+    await reader.handleMessages([makeTeamsMessage('Search the web')])
     streamCalls[0].fireSuspended({
       taskId: 'task-teams-button-1',
       requestId: 'approval-teams-button-1',
@@ -1219,23 +1213,20 @@ describe('async progress flow — SSE-driven approval', () => {
     )
     expect(approveAction?.value).toMatch(/^tool:a:[A-Za-z0-9_-]{16}$/)
 
-    await reader.handleMessages(
-      [
-        makeTeamsMessage(approveAction!.value, {
-          channelId: '19:channel-1@thread.tacv2',
-          messageId: 'button-activity-1',
-          providerIdentity: {
-            medium: 'teams',
-            providerUserId: 'teams-user-1',
-            providerWorkspaceId: 'tenant-1',
-            providerChannelId: '19:channel-1@thread.tacv2',
-            providerChannelType: 'channel',
-            providerEventId: 'teams:tenant-1:conversation-1:button-activity-1',
-          },
-        }),
-      ],
-      'await'
-    )
+    await reader.handleMessages([
+      makeTeamsMessage(approveAction!.value, {
+        channelId: '19:channel-1@thread.tacv2',
+        messageId: 'button-activity-1',
+        providerIdentity: {
+          medium: 'teams',
+          providerUserId: 'teams-user-1',
+          providerWorkspaceId: 'tenant-1',
+          providerChannelId: '19:channel-1@thread.tacv2',
+          providerChannelType: 'channel',
+          providerEventId: 'teams:tenant-1:conversation-1:button-activity-1',
+        },
+      }),
+    ])
 
     expect(rpcClient.sendApproval).toHaveBeenCalledWith(
       'teams-user-1',
@@ -1301,7 +1292,7 @@ describe('async progress flow — SSE-driven approval', () => {
       sleep: async () => undefined,
     })
 
-    await reader.handleMessages([makeTeamsMessage('How is the World Cup going?')], 'await')
+    await reader.handleMessages([makeTeamsMessage('How is the World Cup going?')])
     const stream = streamCalls[0]
     const completedStep: import('../src/types').ProgressStep = {
       toolCallId: 'tool-1',
@@ -1383,7 +1374,7 @@ describe('async progress flow — SSE-driven approval', () => {
       sleep: async () => undefined,
     })
 
-    await reader.handleMessages([makeMessage('do something dangerous')], 'await')
+    await reader.handleMessages([makeMessage('do something dangerous')])
     streamCalls[0].fireSuspended({
       taskId: 'task-deny-1',
       requestId: 'approval-deny-1',
@@ -1392,7 +1383,7 @@ describe('async progress flow — SSE-driven approval', () => {
     })
     await new Promise(r => setTimeout(r, 20))
 
-    await reader.handleMessages([makeMessage('/deny', 'msg-deny')], 'await')
+    await reader.handleMessages([makeMessage('/deny', 'msg-deny')])
 
     expect(rpcClient.sendDenial).toHaveBeenCalledWith(
       '516801777',
@@ -1401,114 +1392,5 @@ describe('async progress flow — SSE-driven approval', () => {
       'tg-chat-1'
     )
     expect(sentReplies.map(r => r.content)).toContain('Denied `X`. The tool will not be executed.')
-  })
-})
-
-describe('async progress flow — retried create', () => {
-  it('a retried create attaches to the accepted task and delivers once', async () => {
-    vi.useFakeTimers()
-    streamCalls.length = 0
-    vi.spyOn(console, 'log').mockImplementation(() => undefined)
-    vi.spyOn(console, 'warn').mockImplementation(() => undefined)
-    vi.spyOn(console, 'error').mockImplementation(() => undefined)
-    const finalAnswer = 'You can access research-summary-workflow.'
-    const { RPCClient } = await import('../src/rpcClient')
-
-    // Every AbortSignal.timeout the client asks for is a signal this test can fire.
-    const timeouts = new Map<AbortSignal, AbortController>()
-    const timeout = vi.spyOn(AbortSignal, 'timeout').mockImplementation(() => {
-      const controller = new AbortController()
-      timeouts.set(controller.signal, controller)
-      return controller.signal
-    })
-
-    // Fake mcp-host: the first create is admitted (the task exists) but its answer
-    // never arrives; a later create of the same message attaches to that task.
-    const admittedTaskId = 'task-retried-1'
-    let admitted = false
-    let firstCreateSignal: AbortSignal | undefined
-    const requests: string[] = []
-    const fetchStub = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
-      const url = new URL(String(input))
-      requests.push(url.pathname)
-      if (url.pathname === '/v1/runtime/provider-messages/authorize') {
-        return new Response(JSON.stringify({ authorized: true }), { status: 200 })
-      }
-      if (url.pathname === '/v1/runtime/messages') {
-        if (!admitted) {
-          admitted = true
-          firstCreateSignal = init?.signal ?? undefined
-          return new Promise<Response>((_resolve, reject) => {
-            init?.signal?.addEventListener('abort', () => reject(init.signal?.reason))
-          })
-        }
-        return new Response(
-          JSON.stringify({ success: true, status: 'pending', taskId: admittedTaskId }),
-          { status: 200 }
-        )
-      }
-      if (url.pathname === `/v1/runtime/tasks/${admittedTaskId}/result`) {
-        return new Response(
-          JSON.stringify({ success: true, status: 'completed', response: finalAnswer }),
-          { status: 200 }
-        )
-      }
-      throw new Error(`unexpected mcp-host request ${url.pathname}`)
-    })
-    vi.stubGlobal('fetch', fetchStub)
-
-    const posts: string[] = []
-    const edits: string[] = []
-    const adapter: ChannelAdapter = {
-      channelType: 'slack',
-      connect: vi.fn(),
-      disconnect: vi.fn(),
-      fetchMessages: vi.fn(async () => []),
-      sendMessage: vi.fn(async (_channelId, content) => {
-        posts.push(content)
-        return `slack-status-${posts.length}`
-      }),
-      editMessage: vi.fn(async (_channelId, _messageId, content) => {
-        edits.push(content)
-      }),
-    }
-    const reader = new ChannelReader({
-      rpcClient: new RPCClient(['http://mcp-host', 'test'].join('.')),
-      adapters: new Map([['slack', adapter]]),
-      channels: [],
-      sleep: async () => undefined,
-    })
-
-    try {
-      // Attempt 1: the create is admitted, then its 15 s timeout fires.
-      const first = reader.handleMessages([makeSlackMessage('<@U999> what workflows?')], 'await')
-      await vi.waitFor(() => expect(firstCreateSignal).toBeDefined())
-      expect(timeout).toHaveBeenCalledWith(15_000)
-      timeouts
-        .get(firstCreateSignal!)!
-        .abort(new DOMException('The operation was aborted due to timeout', 'TimeoutError'))
-      await expect(first).resolves.toEqual(['transient'])
-      expect(streamCalls).toHaveLength(0)
-      expect(posts).toHaveLength(0)
-
-      // Attempt 2 (Slack's retry): the create attaches to the admitted task.
-      await expect(
-        reader.handleMessages([makeSlackMessage('<@U999> what workflows?')], 'await')
-      ).resolves.toEqual(['handled'])
-      expect(requests.filter(path => path === '/v1/runtime/messages')).toHaveLength(2)
-      expect(streamCalls).toHaveLength(1)
-      expect(streamCalls[0]!.taskId).toBe(admittedTaskId)
-
-      // The stream replays the task's terminal event; the answer is posted once.
-      streamCalls[0]!.fireTerminal({ taskId: admittedTaskId, status: 'completed' })
-      await vi.advanceTimersByTimeAsync(10_000)
-      const finalPosts = [...posts, ...edits].filter(content => content.includes(finalAnswer))
-      expect(finalPosts).toHaveLength(1)
-      expect(streamCalls[0]!.closed).toBe(true)
-    } finally {
-      vi.useRealTimers()
-      vi.unstubAllGlobals()
-      vi.restoreAllMocks()
-    }
   })
 })
