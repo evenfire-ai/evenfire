@@ -339,18 +339,19 @@ class Real {
         if (this.resolvedRequestIds.has(requestId)) {
           return scheduled(
             {
-              success: false,
+              success: false as const,
               error: `No pending approval for request ${requestId}`,
               code: 'approval_not_pending',
+              outcomeUnknown: false,
             },
             `approve ${requestId}`
           )
         }
         this.resolvedRequestIds.add(requestId)
-        return scheduled({ success: true }, `approve ${requestId}`)
+        return scheduled({ success: true as const }, `approve ${requestId}`)
       }),
       sendDenial: vi.fn((_userId: string, requestId: string) =>
-        scheduled({ success: true }, `deny ${requestId}`)
+        scheduled({ success: true as const }, `deny ${requestId}`)
       ),
       sendWorkflowApprovalDecision: vi.fn(() => scheduled({ success: true }, 'workflow decision')),
       resolveWorkflowApproval: vi.fn(() =>
