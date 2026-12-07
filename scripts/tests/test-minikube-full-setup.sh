@@ -1566,21 +1566,43 @@ assert_edge_rollout_apply_guard_precedes_full_overlay() {
 # it is written before the destructive DB reset, checked before each complete
 # overlay apply, and profiles/external-rest-api (which the overlay resets to
 # its literal) is rewritten right after each one -- before the migration, not
-# at the end of the run. 6d only verifies.
+# at the end of the run. On the reset path the rewrite waits for the six
+# pre-reset replica reassertions, so its rollout never runs with writers at the
+# overlay's one-replica default. 6d only verifies.
 assert_profile_ui_origin_follows_every_full_apply() {
   local f=scripts/minikube/full-setup.sh problems="" n line prev next reset_line ensure_line
   local migration_line first_write_line fenced_line restore_line verify_6d_line fenced_write_line
+  local converge_line scales
   reset_line="$(grep -n 'reset-control-db-storage.sh' "$f" | head -1 | cut -d: -f1)"
   ensure_line="$(grep -n 'render-profile-ui-origin-patch.sh" ensure' "$f" | head -1 | cut -d: -f1)"
   [[ -n "$reset_line" && -n "$ensure_line" && "$ensure_line" -lt "$reset_line" ]] \
     || problems+="no profile-ui-origin ensure before the DB reset; "
+  converge_line="$(grep -n 'converge-control-db-after-reset.sh' "$f" | grep -v '^[0-9]*:[[:space:]]*#' | head -1 | cut -d: -f1)"
+  [ -n "$converge_line" ] || problems+="no post-reset convergence call found; "
   n=0
   while IFS=: read -r line _; do
     n=$((n + 1))
     prev="$(sed -n "$((line - 1))p" "$f" | sed -E 's/^[[:space:]]+//')"
-    next="$(sed -n "$((line + 1))p" "$f" | sed -E 's/^[[:space:]]+//')"
     [ "$prev" = check_profile_ui_origin_patch ] || problems+="apply at line $line is not preceded by the patch check; "
-    [ "$next" = write_external_rest_api_origin ] || problems+="apply at line $line is not followed by the external-rest-api write; "
+    if [[ -n "$converge_line" && "$line" -gt "$converge_line" ]]; then
+      # Reset apply: only comments and the six replica reassertions may sit
+      # between the apply and the write.
+      scales=0
+      next=""
+      while IFS= read -r next; do
+        next="$(sed -E 's/^[[:space:]]+//' <<<"$next")"
+        case "$next" in
+          '#'*) ;;
+          '$KC -n '*' scale deployment/'*) scales=$((scales + 1)) ;;
+          *) break ;;
+        esac
+      done < <(sed -n "$((line + 1)),\$p" "$f")
+      [[ "$next" = write_external_rest_api_origin && "$scales" = 6 ]] \
+        || problems+="reset apply at line $line is not followed by the six replica reassertions and then the external-rest-api write; "
+    else
+      next="$(sed -n "$((line + 1))p" "$f" | sed -E 's/^[[:space:]]+//')"
+      [ "$next" = write_external_rest_api_origin ] || problems+="apply at line $line is not followed by the external-rest-api write; "
+    fi
   done < <(grep -n '^[[:space:]]*\$KC kustomize "\$ACTIVE_MINIKUBE_RENDER_DIR" | \$KC apply -f -$' "$f")
   [ "$n" = 2 ] || problems+="expected 2 full overlay applies, found $n; "
   # The fenced writer-recovery apply is the third complete apply: its check runs

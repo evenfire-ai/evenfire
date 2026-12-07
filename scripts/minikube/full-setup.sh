@@ -1839,8 +1839,10 @@ check_profile_ui_origin_patch() {
 
 # Every complete overlay apply merges profiles/external-rest-api back to the
 # overlay's literal Profile UI origin. Rewrite it to the branch profile's own
-# ports as soon as it is safe: right after the normal and reset applies, so a
-# setup that stops later still leaves it equal to control-api-config; on the
+# ports as soon as it is safe, so a setup that stops later still leaves it
+# equal to control-api-config: right after the normal apply; on the reset path
+# right after the pre-reset replica counts are reasserted, so its rollout wait
+# never holds writers the overlay put back at one replica; on the
 # fenced writer-recovery path only after the writers are restored, so a setup
 # that stops in between leaves it on port 3001 until the resumed run (which
 # always reaches this write again) or the next deploy. No-op without a branch
@@ -1871,7 +1873,6 @@ if [ "$RESET_DB" = true ]; then
     --job-name control-api-db-migrate-reset
   check_profile_ui_origin_patch
   $KC kustomize "$ACTIVE_MINIKUBE_RENDER_DIR" | $KC apply -f -
-  write_external_rest_api_origin
   # The overlay declares ordinary one-replica defaults. Reassert the exact
   # pre-reset operating counts after applying it; credentials are verified and
   # HCC is restored by convergence before this safe rollout boundary.
@@ -1881,6 +1882,7 @@ if [ "$RESET_DB" = true ]; then
   $KC -n control-plane scale deployment/workflow-recipes --replicas="$RESET_WORKFLOW_REPLICAS" >/dev/null
   $KC -n control-plane scale deployment/trace-maintenance-worker --replicas="$RESET_TRACE_REPLICAS" >/dev/null
   $KC -n control-plane scale deployment/host-context-controller --replicas="$RESET_HCC_REPLICAS" >/dev/null
+  write_external_rest_api_origin
   $KC -n gfs rollout status deployment/gfsc-writer --timeout=180s >/dev/null
   $KC -n gfs rollout status deployment/gfsc-reader --timeout=180s >/dev/null
   if [ "$RESET_WORKFLOW_REPLICAS" -gt 0 ]; then
