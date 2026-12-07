@@ -203,6 +203,8 @@ const witness = {
   injectedErrorsFired: 0,
   preSettleChecks: 0,
   deploymentWritesByReplicas: { 0: 0, 1: 0 } as Record<number, number>,
+  zeroCrossingsInReaderWindow: 0,
+  readerWindowsReached: 0,
 }
 
 /**
@@ -638,6 +640,8 @@ function createSystem(scheduler: fc.Scheduler) {
   const turns: Turn[] = []
   const activeTurns = new Map<string, number>()
   const lastSnapshot = new Map<string, ReaderSnapshot>()
+  /** Hosts whose reconcile holds a reader snapshot and has not written its Deployment yet. */
+  const readerWindows = new Set<string>()
   const lastX1 = new Map<string, { names: string[]; snapshot: ReaderSnapshot; ok: boolean }>()
   const conditionWriters: string[] = []
 
@@ -652,7 +656,10 @@ function createSystem(scheduler: fc.Scheduler) {
       activeTurns.set(host, (activeTurns.get(host) ?? 0) + 1)
       return turnKinds
         .run({ kind, host }, () => Promise.resolve(original(...args)))
-        .finally(() => activeTurns.set(host, (activeTurns.get(host) ?? 1) - 1))
+        .finally(() => {
+          activeTurns.set(host, (activeTurns.get(host) ?? 1) - 1)
+          if (kind === 'P1') readerWindows.delete(host)
+        })
     }
   }
   wrapTurn('reconcile', 'P1')
@@ -662,6 +669,7 @@ function createSystem(scheduler: fc.Scheduler) {
   reconciler.takeReaderSnapshot = (host: string) => {
     const snapshot = takeSnapshot(host) as ReaderSnapshot
     lastSnapshot.set(host, snapshot)
+    if (snapshot !== undefined && turnKinds.getStore()?.kind === 'P1') readerWindows.add(host)
     if (snapshot === undefined) witness.undefinedSnapshotTurns += 1
     return snapshot
   }
@@ -749,6 +757,7 @@ function createSystem(scheduler: fc.Scheduler) {
         if (verb === 'create' || verb === 'replace') {
           const expected = snapshot.ccCount > 0 ? 1 : 0
           witness.deploymentWritesByReplicas[expected] += 1
+          readerWindows.delete(host)
           if (body?.spec?.replicas !== expected) {
             world.violations.push(
               `Deployment ${verb} of ${host} with replicas ${body?.spec?.replicas}, snapshot counts ${snapshot.ccCount}`
@@ -770,8 +779,10 @@ function createSystem(scheduler: fc.Scheduler) {
     w,
     hosts,
     reconciler,
+    scheduler,
     turns,
     lastSnapshot,
+    readerWindows,
     lastX1,
     conditionWriters,
     run,
@@ -831,6 +842,14 @@ function specEvent(sys: System, model: Model, name: string, type: string, cause:
   if (type === 'DELETED') sys.world.deleteChannel(name, cause)
   else sys.world.putChannel(name, ccSpec(model.ccs.get(name)!), cause)
   while (sys.world.deliverNext()) {}
+  // Witness: the change moved a Host's channel count across zero while one of
+  // its reconciles holds an older reader snapshot.
+  for (const host of sys.readerWindows) {
+    const held = sys.lastSnapshot.get(host)?.ccCount ?? 0
+    if (held > 0 !== sys.watcher.countCommunicationChannels(host) > 0) {
+      witness.zeroCrossingsInReaderWindow += 1
+    }
+  }
 }
 
 class AddChannel implements fc.AsyncCommand<Model, System> {
@@ -960,6 +979,41 @@ class CacheRecovered implements fc.AsyncCommand<Model, System> {
   toString = () => 'CacheRecovered'
 }
 
+/**
+ * Let n steps of pending work through, so a command lands deep inside a turn:
+ * a step releases one scheduler-chosen Kubernetes call, or, when none is
+ * pending, one macrotask turn for work that waits outside the client.
+ */
+class AdvanceCalls implements fc.AsyncCommand<Model, System> {
+  constructor(readonly n: number) {}
+  check = () => true
+  async run(_m: Model, sys: System) {
+    for (let i = 0; i < this.n; i += 1) {
+      if (sys.scheduler.count() > 0) await sys.scheduler.waitOne()
+      else await new Promise<void>(resolve => setImmediate(resolve))
+    }
+  }
+  toString = () => `AdvanceCalls(${this.n})`
+}
+
+/**
+ * Step pending work until a reconcile of the Host holds its reader snapshot
+ * and has not written the reader Deployment, so the next commands land in
+ * that gap. Gives up after a bounded number of steps when no such turn runs.
+ */
+class AdvanceToReaderWindow implements fc.AsyncCommand<Model, System> {
+  constructor(readonly host: string) {}
+  check = (m: Readonly<Model>) => m.hosts.has(this.host)
+  async run(_m: Model, sys: System) {
+    for (let i = 0; i < 400 && !sys.readerWindows.has(this.host); i += 1) {
+      if (sys.scheduler.count() > 0) await sys.scheduler.waitOne()
+      else await new Promise<void>(resolve => setImmediate(resolve))
+    }
+    if (sys.readerWindows.has(this.host)) witness.readerWindowsReached += 1
+  }
+  toString = () => `AdvanceToReaderWindow(${this.host})`
+}
+
 class ReconcileHost implements fc.AsyncCommand<Model, System> {
   constructor(readonly host: string) {}
   check = (m: Readonly<Model>) => m.hosts.has(this.host)
@@ -1085,6 +1139,8 @@ const readerCommands = [
   fc.constant(new CacheLost()),
   fc.constant(new CacheRecovered()),
   host.map(h => new ReconcileHost(h)),
+  fc.integer({ min: 1, max: 150 }).map(n => new AdvanceCalls(n)),
+  host.map(h => new AdvanceToReaderWindow(h)),
   host.map(h => new PatchRevision(h)),
   fc.tuple(host, fc.boolean()).map(([h, d]) => new DeleteHost(h, d)),
   host.map(h => new AddHost(h)),
@@ -1337,7 +1393,7 @@ async function runModel(
     fc.asyncProperty(
       fc.scheduler(),
       initialState,
-      fc.commands(commands, { maxCommands: 30 }),
+      fc.commands(commands, { maxCommands: 30, size: 'max' }),
       async (scheduler, initial, cmds) => {
         channelReaderCredentialsUnavailable.reset()
         const { sys, model } = await startSystem(scheduler, initial)
@@ -1394,6 +1450,8 @@ describe('channel-reader RBAC model', () => {
     expect(witness.preSettleChecks).toBeGreaterThan(0)
     expect(witness.deploymentWritesByReplicas[0]).toBeGreaterThan(0)
     expect(witness.deploymentWritesByReplicas[1]).toBeGreaterThan(0)
+    expect(witness.readerWindowsReached).toBeGreaterThan(0)
+    expect(witness.zeroCrossingsInReaderWindow).toBeGreaterThan(0)
     expect(witness.secretRefEventTurns.P1).toBeGreaterThan(0)
     expect(witness.secretRefEventTurns.P2).toBeGreaterThan(0)
   }, 120_000)
