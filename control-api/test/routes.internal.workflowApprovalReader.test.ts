@@ -1,12 +1,22 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createHash, createHmac } from 'node:crypto'
+import { readFileSync } from 'node:fs'
 import request from 'supertest'
 import { createApp } from '../src/app.js'
+import { config } from '../src/config.js'
 import { encodeSlackTargetId } from '../src/utils/slackTargetId.js'
 import { encodeTeamsTargetId } from '../src/utils/teamsTargetId.js'
+import { type FakeSlackAuthTest, startFakeSlackAuthTest } from './helpers/fakeSlackAuthTest.js'
 import { MockGateway } from './mockGateway.js'
 
 const READER_TOKEN = 'dev-wa-reader-token'
+// The 200 body the Teams target resolve route returns for `seedTeamsTarget`'s
+// defaults. workflow-approval-request-reader's `producerContracts.test.ts` reads
+// the same file, so it must stay the body the route really returns.
+const TEAMS_RESOLVE_BODY_FIXTURE = new URL(
+  './fixtures/teams-resolve-success-body.json',
+  import.meta.url
+)
 
 const mockPoolQuery = vi.fn()
 vi.mock('../src/db.js', () => ({
@@ -81,7 +91,7 @@ async function seedSlackTarget(
       metadata: { name },
       spec: {
         credentialsSecretRef: { name: 'slack-app-credentials' },
-        hostRef: 'sandbox-recipes/agent-a',
+        hostRef: 'agent-a',
         slackSettings: {
           replyInThreads: true,
           replyOnlyWhenMentioned: true,
@@ -121,7 +131,7 @@ async function seedTeamsTarget(
       metadata: { name },
       spec: {
         credentialsSecretRef: { name: 'teams-app-credentials' },
-        hostRef: 'sandbox-recipes/agent-a',
+        hostRef: 'agent-a',
         ...(overrides.teams ? { teams: overrides.teams } : {}),
         teamsSettings: {
           ...(appId ? { appId } : {}),
@@ -326,9 +336,26 @@ describe('Slack target proxy routes', () => {
   let app: ReturnType<typeof createApp>
   let gateway: MockGateway
   let targetId: string
+  // verify-signature with `botIdentity: 'required'` reads the target bot's
+  // identity from Slack auth.test. Tests that stub `fetch` never reach this fake.
+  let slackApi: FakeSlackAuthTest
+  let previousSlackApiRoot: string
+
+  beforeAll(async () => {
+    slackApi = await startFakeSlackAuthTest()
+    previousSlackApiRoot = config.workflowApprovalSlackApiRoot
+    config.workflowApprovalSlackApiRoot = slackApi.baseUrl
+  })
+
+  afterAll(async () => {
+    config.workflowApprovalSlackApiRoot = previousSlackApiRoot
+    await slackApi.close()
+  })
 
   beforeEach(async () => {
     mockPoolQuery.mockReset()
+    slackApi.reset()
+    slackApi.identity('xoxb-test-token', 'T123', 'U0BOTFIXTURE')
     gateway = new MockGateway('channels')
     targetId = await seedSlackTarget(gateway)
     app = createApp(gateway as never)
@@ -346,6 +373,7 @@ describe('Slack target proxy routes', () => {
         rawBodyBase64: rawBody.toString('base64'),
         signature: slackSignature('signing-secret', timestamp, rawBody),
         timestamp,
+        botIdentity: 'required',
       }
     )
 
@@ -353,11 +381,13 @@ describe('Slack target proxy routes', () => {
     expect(res.body).toMatchObject({
       ok: true,
       communicationChannelRef: 'channels/slack-app',
-      hostRef: 'sandbox-recipes/agent-a',
+      hostRef: 'agent-a',
       providerWorkspaceId: 'T123',
       replyInThreads: true,
       replyOnlyWhenMentioned: true,
+      botUserId: 'U0BOTFIXTURE',
     })
+    expect(slackApi.requests).toEqual([{ path: '/api/auth.test', token: 'xoxb-test-token' }])
   })
 
   it('infers the Slack workspace from a signed event when the target has none configured', async () => {
@@ -378,6 +408,7 @@ describe('Slack target proxy routes', () => {
         rawBodyBase64: rawBody.toString('base64'),
         signature: slackSignature('signing-secret', timestamp, rawBody),
         timestamp,
+        botIdentity: 'required',
       }
     )
 
@@ -386,7 +417,9 @@ describe('Slack target proxy routes', () => {
       ok: true,
       communicationChannelRef: 'channels/slack-app-unbound',
       providerWorkspaceId: 'T-INFERRED',
+      botUserId: 'U0BOTFIXTURE',
     })
+    expect(slackApi.requests).toEqual([{ path: '/api/auth.test', token: 'xoxb-test-token' }])
   })
 
   it('updates Slack messages through the stored bot token', async () => {
@@ -425,6 +458,133 @@ describe('Slack target proxy routes', () => {
       text: 'agent reply',
       ts: '1710000000.000002',
     })
+  })
+
+  const slackProxyRoutes = [
+    {
+      route: 'send-message',
+      slackMethod: '/chat.postMessage',
+      error: 'slack_send_failed',
+      body: { channelId: 'C123', text: 'agent reply' },
+    },
+    {
+      route: 'update-message',
+      slackMethod: '/chat.update',
+      error: 'slack_update_failed',
+      body: { channelId: 'C123', messageTs: '1710000000.000002', text: 'agent reply' },
+    },
+  ]
+  const nonObjectBodies = [
+    { kind: 'HTML', contentType: 'text/html', text: '<html><body>Bad gateway</body></html>' },
+    { kind: 'empty', contentType: 'application/json', text: '' },
+    { kind: 'null', contentType: 'application/json', text: 'null' },
+  ]
+
+  function postSlackProxy(route: string, body: unknown) {
+    return authedPost(
+      app,
+      `/api/v1/internal/workflow-approval-reader/slack-targets/${encodeURIComponent(
+        targetId
+      )}/${route}`,
+      body
+    )
+  }
+
+  it.each(
+    slackProxyRoutes.flatMap(proxy => nonObjectBodies.map(answer => ({ ...proxy, ...answer })))
+  )(
+    'a 2xx $kind body that is not a JSON object answers 502 $error with http_200 ($route)',
+    async ({ route, slackMethod, error, body, contentType, text }) => {
+      const fetchMock = vi
+        .fn()
+        .mockResolvedValue(
+          new Response(text, { status: 200, headers: { 'content-type': contentType } })
+        )
+      vi.stubGlobal('fetch', fetchMock)
+
+      const res = await postSlackProxy(route, body)
+
+      expect(res.status).toBe(502)
+      expect(res.body).toEqual({ error, providerError: 'http_200' })
+      expect(fetchMock).toHaveBeenCalledTimes(1)
+      expect(fetchMock.mock.calls[0]?.[0]).toContain(slackMethod)
+    }
+  )
+
+  it.each(slackProxyRoutes)(
+    'a non-2xx HTML answer and a Slack ok:false answer still answer 502 ($route)',
+    async ({ route, slackMethod, error, body }) => {
+      const fetchMock = vi
+        .fn()
+        .mockResolvedValueOnce(
+          new Response('<html><body>Service Unavailable</body></html>', {
+            status: 503,
+            headers: { 'content-type': 'text/html' },
+          })
+        )
+        .mockResolvedValueOnce(
+          new Response(JSON.stringify({ ok: false, error: 'channel_not_found' }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          })
+        )
+      vi.stubGlobal('fetch', fetchMock)
+
+      const unavailable = await postSlackProxy(route, body)
+      expect(unavailable.status).toBe(502)
+      expect(unavailable.body).toEqual({ error, providerError: 'http_503' })
+
+      const refused = await postSlackProxy(route, body)
+      expect(refused.status).toBe(502)
+      expect(refused.body).toEqual({ error, providerError: 'channel_not_found' })
+
+      expect(fetchMock).toHaveBeenCalledTimes(2)
+      expect(fetchMock.mock.calls[1]?.[0]).toContain(slackMethod)
+    }
+  )
+
+  it.each(slackProxyRoutes)(
+    'a 2xx answer whose body stream fails answers 500 through the error handler ($route)',
+    async ({ route, slackMethod, body }) => {
+      // A 2xx whose body cannot be read is not a provider verdict: the read
+      // error is not a SyntaxError, so slackWebApiAnswer rethrows it and the
+      // route hands it to the error handler instead of answering 502.
+      const fetchMock = vi.fn().mockResolvedValue(
+        new Response(
+          new ReadableStream({
+            start(controller) {
+              controller.error(new Error('socket reset'))
+            },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        )
+      )
+      vi.stubGlobal('fetch', fetchMock)
+
+      const res = await postSlackProxy(route, body)
+
+      expect(res.status).toBe(500)
+      expect(res.body.error).toBe('Internal Server Error')
+      expect(fetchMock).toHaveBeenCalledTimes(1)
+      expect(fetchMock.mock.calls[0]?.[0]).toContain(slackMethod)
+    }
+  )
+
+  it('sends a Slack message through chat.postMessage and answers its ts', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify({ ok: true, ts: '1710000000.000003' }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      })
+    )
+    vi.stubGlobal('fetch', fetchMock)
+
+    const res = await postSlackProxy('send-message', { channelId: 'C123', text: 'agent reply' })
+
+    expect(res.status).toBe(200)
+    expect(res.body).toEqual({ ok: true, ts: '1710000000.000003' })
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(fetchMock.mock.calls[0]?.[0]).toContain('/chat.postMessage')
   })
 })
 
@@ -534,6 +694,20 @@ async function teamsTargetApp(
   const targetId = await seedTeamsTarget(gateway, overrides)
   return { app: createApp(gateway as never), targetId }
 }
+
+describe('Teams target resolve route', () => {
+  it('answers 200 with the body the reader consumes', async () => {
+    const { app, targetId } = await teamsTargetApp()
+
+    const res = await authedGet(
+      app,
+      `/api/v1/internal/workflow-approval-reader/teams-targets/${encodeURIComponent(targetId)}/resolve`
+    )
+
+    expect(res.status).toBe(200)
+    expect(res.body).toEqual(JSON.parse(readFileSync(TEAMS_RESOLVE_BODY_FIXTURE, 'utf8')))
+  })
+})
 
 describe('Teams update-message route refusals', () => {
   const updateBody = {

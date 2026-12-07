@@ -20,6 +20,7 @@ import { CHANNEL_STEP_DETAILS, CHANNEL_STEP_LABELS } from '@constants/communicat
 import { CONTROL_ROUTES } from '@constants/routes'
 import { apiGet, apiSend } from '@lib/api'
 import type { ChannelType } from '@lib/channelTypes'
+import { hasSlackConfig } from '@lib/communicationChannelEdit'
 import {
   COMMUNICATION_CHANNEL_PROVIDERS,
   type CommunicationChannelProvider,
@@ -164,6 +165,11 @@ export default function CreateCommunicationChannelPage() {
 
   const visibleChannelTypes = useMemo<ChannelType[]>(() => [activeProvider], [activeProvider])
   const teamsBotNameError = teamsAppNameError(draft.teamsAppName)
+  // A channel being created has no conversations and no workspace id yet, so
+  // the Slack App Name alone decides whether it has Slack config.
+  const slackReplyWarning =
+    hasSlackConfig({ ...draft, slack: [], slackWorkspaceId: '' }) &&
+    draft.slackReplyOnlyWhenMentioned !== true
 
   useEffect(() => {
     async function loadHosts() {
@@ -416,6 +422,7 @@ export default function CreateCommunicationChannelPage() {
                     onChange={next => setDraft(current => ({ ...current, ...next }))}
                     onProviderChange={handleProviderChange}
                     saving={saving}
+                    slackReplyWarning={slackReplyWarning}
                     credentials={
                       <ChannelCredentialsPanel
                         ccName={channelName.trim()}
