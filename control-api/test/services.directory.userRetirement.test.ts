@@ -411,6 +411,44 @@ describe('retireDesktopUser', () => {
     expect(mocks.revokeMemberAccessInTransaction).not.toHaveBeenCalled()
   })
 
+  it('refuses a user row with a blank email before the reset or any user write', async () => {
+    const { retireDesktopUser } = await import('../src/services/directory/users.js')
+    const authorize = vi.fn(async () => undefined)
+    // The full retained-path sequence: without the guard the retirement would
+    // complete with a reset that revokes none of the member's invitations.
+    mocks.txQuery
+      .mockResolvedValueOnce({ rows: [{ id: OPERATION_ID }], rowCount: 1 })
+      .mockResolvedValueOnce({
+        rows: [{ id: USER_ID, email: '   ', lifecycle_state: 'active', lifecycle_version: 1 }],
+        rowCount: 1,
+      })
+      .mockResolvedValueOnce({ rows: [{ has_operator_link_history: true }], rowCount: 1 })
+      .mockResolvedValueOnce({ rows: [], rowCount: 1 })
+      .mockResolvedValueOnce({ rows: [], rowCount: 1 })
+      .mockResolvedValueOnce({ rows: [{ lifecycle_version: 2 }], rowCount: 1 })
+      .mockResolvedValueOnce({ rows: [], rowCount: 1 })
+    mocks.retireParentInTransaction.mockResolvedValueOnce(true)
+
+    await expect(
+      retireDesktopUser(
+        { kind: 'control_admin', controlAdminId: ADMIN_ID },
+        USER_ID,
+        'blank email',
+        'idem-blank-email-1',
+        'request-blank-email-1',
+        { authorize }
+      )
+    ).rejects.toMatchObject({ code: 'retirement_conflict' })
+
+    // The user row was read and authorize ran; nothing after the guard did.
+    expect(authorize).toHaveBeenCalledOnce()
+    expect(mocks.txQuery).toHaveBeenCalledTimes(2)
+    expect(String(mocks.txQuery.mock.calls[1]?.[0])).toContain('FOR UPDATE')
+    expect(mocks.retireParentInTransaction).not.toHaveBeenCalled()
+    expect(mocks.revokeMemberAccessInTransaction).not.toHaveBeenCalled()
+    expect(mocks.revokeAllUserSessions).not.toHaveBeenCalled()
+  })
+
   it('fails closed on a stale lifecycle row version and does not complete the outcome record', async () => {
     const { retireDesktopUser } = await import('../src/services/directory/users.js')
     mocks.txQuery

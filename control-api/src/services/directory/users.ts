@@ -576,7 +576,8 @@ export async function retireDesktopUser(
     }
     const lifecycleVersion = requireLifecycleVersion(user.lifecycle_version)
     await options.authorize?.(db)
-    // The reset revokes the member's pending invitations by this address.
+    // Fail closed: the reset matches the member's pending invitations by this
+    // address, so a blank one would revoke none of them and skip that part.
     if (typeof user.email !== 'string' || !user.email.trim()) {
       throw new DesktopUserRetirementError(
         'retirement_conflict',
