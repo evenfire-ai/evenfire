@@ -3,6 +3,11 @@ import * as fs from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { parseGfsResourceLink } from '@clerum/desktop-app-links'
+import { seedAttachment } from '../__tests__/channelAttachmentTestHelpers'
+import {
+  type StoreHandle,
+  makeSqliteStore,
+} from '../core/conversation/persistence/__tests__/testHelpers'
 import { admittedFile } from '../core/tools/documentRead/__tests__/fixtures'
 import { PNG_2X2_BASE64 } from '../llm/__tests__/codexImageFixtures'
 import { resolveVisualDeliveryLimits } from '../visualInput/deliveryLimits'
@@ -19,6 +24,12 @@ import {
   gfscProducer,
   memoryStore,
 } from './__tests__/gfscProducer'
+import {
+  createRetainedAttachmentByteLoader,
+  hydrateActiveChannelAttachments,
+  metadataAttachmentsFromHydrated,
+} from './channelAttachmentHydration'
+import { ChannelAttachmentStore } from './channelAttachmentStore'
 import {
   GFS_TOOLS_WITHOUT_WEB_LINKS,
   GFS_TOOL_NAMES,
@@ -537,5 +548,77 @@ describe('an image input demoted to a reference', () => {
     const parsed = JSON.parse(content) as { resource: Record<string, unknown> }
     parsed.resource.webLink = other.data.webLink
     expect(demotedResource(JSON.stringify(parsed), source)).not.toHaveProperty('webLink')
+  })
+})
+
+describe('a retained channel attachment saved to gfs', () => {
+  const retainedBytes = Buffer.from('retained channel file')
+  let storeHandle: StoreHandle
+  let retained: Parameters<typeof buildGfsAttachmentSaveTools>[2]
+  let retainedId: string
+
+  beforeAll(async () => {
+    storeHandle = makeSqliteStore({ dbPath: join(host, 'state.db') })
+    const attachmentStore = new ChannelAttachmentStore({
+      hostWorkspaceRoot: host,
+      sessionStoreMode: 'sqlite',
+      statfsFn: async () => ({ bsize: 1n, blocks: 1n << 40n, bavail: 1n << 39n }),
+    })
+    await attachmentStore.initialize({
+      listChannelAttachmentInventory: () => storeHandle.store.listChannelAttachmentInventory!(),
+    })
+    const seeded = await seedAttachment({
+      store: attachmentStore,
+      storeHandle,
+      bytes: retainedBytes,
+      filename: 'retained.txt',
+      declaredMediaType: 'text/plain',
+    })
+    retainedId = seeded.attachmentId
+    const owner = { sessionKey: seeded.sessionKey, linkedUserId: 'linked-user-a' }
+    const hydrated = await hydrateActiveChannelAttachments({
+      conversationStore: storeHandle.store,
+      ...owner,
+    })
+    retained = {
+      attachments: metadataAttachmentsFromHydrated(hydrated),
+      loadBytes: createRetainedAttachmentByteLoader({
+        channelAttachmentStore: attachmentStore,
+        conversationStore: storeHandle.store,
+        ...owner,
+      }),
+    }
+  })
+
+  afterAll(async () => {
+    await storeHandle.shutdown()
+  })
+
+  // No inline attachments, so only the retained branch can answer.
+  async function saveRetained(webLinkBase: string | null): Promise<string> {
+    const [save] = buildGfsAttachmentSaveTools(client, [], retained, { webLinkBase })
+    const result = await save!.execute(
+      { drive: DRIVE, parentResourceId: FOLDER_RID, attachmentId: retainedId },
+      ''
+    )
+    if (!result.success || result.content === undefined)
+      throw new Error(`save failed: ${result.error}`)
+    expect(JSON.parse(result.content)).toMatchObject({
+      attachmentId: retainedId,
+      name: 'retained.txt',
+      bytes: retainedBytes.length,
+    })
+    return result.content
+  }
+
+  it('links the resource it created', async () => {
+    const content = await saveRetained(BASE)
+    expectLinked(content, BASE)
+    const parsed = JSON.parse(content) as { resource: { data: { webLink?: string } } }
+    expect(parsed.resource.data.webLink).toBeDefined()
+  })
+
+  it('carries no webLink without a profile-ui base', async () => {
+    expectUnlinked(await saveRetained(null))
   })
 })
