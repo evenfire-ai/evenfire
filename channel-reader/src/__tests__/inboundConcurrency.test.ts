@@ -106,8 +106,8 @@ function makeRpc(overrides: Partial<NonNullable<ChannelReaderOptions['rpcClient'
       status: 'completed' as const,
       response: 'ok',
     })),
-    sendApproval: vi.fn(async () => ({ success: true })),
-    sendDenial: vi.fn(async () => ({ success: true })),
+    sendApproval: vi.fn(async () => ({ success: true as const })),
+    sendDenial: vi.fn(async () => ({ success: true as const })),
     sendWorkflowApprovalDecision: vi.fn(async () => ({ success: true })),
     resolveWorkflowApproval: vi.fn(async () => null),
     fetchDeliveries: vi.fn(async () => []),
@@ -344,7 +344,7 @@ describe('ChannelReader inbound concurrency, auth ordering, retries & revocation
   })
 
   it('S20 · survives_crd_restart_during_inflight_download', async () => {
-    const adapter = new SlackAdapter(null)
+    const adapter = new SlackAdapter()
     await adapter.connect({ slackBotToken: 'xoxb-initial-token' })
 
     let releaseFetch!: () => void
