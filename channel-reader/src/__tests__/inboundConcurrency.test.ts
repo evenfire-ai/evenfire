@@ -344,7 +344,7 @@ describe('ChannelReader inbound concurrency, auth ordering, retries & revocation
   })
 
   it('S20 · survives_crd_restart_during_inflight_download', async () => {
-    const adapter = new SlackAdapter(null)
+    const adapter = new SlackAdapter()
     await adapter.connect({ slackBotToken: 'xoxb-initial-token' })
 
     let releaseFetch!: () => void

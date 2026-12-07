@@ -165,7 +165,7 @@ afterEach(() => {
 
 describe('Slack inbound attachments (X7)', () => {
   it('S9 · two message handoffs of one post run once', async () => {
-    const adapter = new SlackAdapter(null)
+    const adapter = new SlackAdapter()
     await adapter.connect({ slackBotToken: SLACK_TOKEN })
 
     const pdfBytes = Buffer.from('%PDF-1.7 quarterly report')
@@ -246,7 +246,7 @@ describe('Slack inbound attachments (X7)', () => {
   })
 
   it('S10 · resolves_slack_connect_check_file_info', async () => {
-    const adapter = new SlackAdapter(null)
+    const adapter = new SlackAdapter()
     await adapter.connect({ slackBotToken: SLACK_TOKEN })
     // The second client is the bounded files.info client (R2-L1).
     const client = slackState.instances[1]!
@@ -290,7 +290,7 @@ describe('Slack inbound attachments (X7)', () => {
   })
 
   it('S11 · detects_missing_files_read_scope_and_signin_html', async () => {
-    const adapter = new SlackAdapter(null)
+    const adapter = new SlackAdapter()
     await adapter.connect({ slackBotToken: SLACK_TOKEN })
     // The second client is the bounded files.info client (R2-L1).
     const client = slackState.instances[1]!
@@ -406,7 +406,7 @@ describe('Slack inbound attachments (X7)', () => {
   })
 
   it('S12 · blocks_bearer_token_on_external_or_redirected_slack_files', async () => {
-    const adapter = new SlackAdapter(null)
+    const adapter = new SlackAdapter()
     await adapter.connect({ slackBotToken: SLACK_TOKEN })
 
     let externalAuthHeadersSeen = 0
@@ -486,7 +486,7 @@ describe('Slack inbound attachments (X7)', () => {
   })
 
   it('S55 · handles_slack_replyInThreads_dm_and_channel_thread_continuity', async () => {
-    const adapter = new SlackAdapter(null)
+    const adapter = new SlackAdapter()
     await adapter.connect({ slackBotToken: SLACK_TOKEN })
 
     const callOrder: string[] = []
@@ -642,7 +642,7 @@ describe('Slack inbound attachments (X7)', () => {
   })
 
   it('S56 · ingests_thread_message_files_when_replyInThreads_false', async () => {
-    const adapter = new SlackAdapter(null)
+    const adapter = new SlackAdapter()
     await adapter.connect({ slackBotToken: SLACK_TOKEN })
 
     const reportBytes = Buffer.from('%PDF-1.7 thread report')
@@ -714,7 +714,7 @@ describe('Slack inbound attachments (X7)', () => {
   })
 
   it('S59 · allows_consecutive_block_actions_approvals_on_reused_status_bubble', async () => {
-    const adapter = new SlackAdapter(null)
+    const adapter = new SlackAdapter()
     await adapter.connect({ slackBotToken: SLACK_TOKEN })
     const client = slackState.instances[0]!
 
@@ -842,7 +842,7 @@ describe('Slack inbound attachments (X7)', () => {
   })
 
   it('T-BR22 · allows legitimate HTML files mentioning Slack while still rejecting Slack signin HTML', async () => {
-    const adapter = new SlackAdapter(null)
+    const adapter = new SlackAdapter()
     await adapter.connect({ slackBotToken: SLACK_TOKEN })
 
     const legitHtml =
@@ -942,7 +942,7 @@ function contractVectors(): {
 const PROVIDER_EVENT_DEDUPE_TTL_MS = 10 * 60 * 1000
 
 async function connectedSlackReader() {
-  const adapter = new SlackAdapter(null)
+  const adapter = new SlackAdapter()
   await adapter.connect({ slackBotToken: SLACK_TOKEN })
   const rpc = makeRpc()
   const reader = new ChannelReader({
@@ -1230,7 +1230,7 @@ describe('R1-L7 · an invalid handoff descriptor becomes a per-file error', () =
   }
 
   async function runHandoff(invalidEntry: unknown) {
-    const adapter = new SlackAdapter(null)
+    const adapter = new SlackAdapter()
     await adapter.connect({ slackBotToken: SLACK_TOKEN })
     const pdfBytes = Buffer.from('%PDF-1.7 valid sibling')
     vi.stubGlobal(
@@ -1316,7 +1316,7 @@ describe('R1-L4 · the missing files:read text addresses the end user', () => {
   })
 
   it('T-L4-a · both files.info paths give the user-facing text and never ask for a reinstall', async () => {
-    const adapter = new SlackAdapter(null)
+    const adapter = new SlackAdapter()
     await adapter.connect({ slackBotToken: SLACK_TOKEN })
     // The second client is the bounded files.info client (R2-L1).
     const client = slackState.instances[1]!
@@ -1375,7 +1375,7 @@ describe('D17 · the Slack handoff field slackEventKind', () => {
     const reader = new ChannelReader({
       rpcClient: makeRpc(),
       notificationDeliveryClient: null,
-      adapters: new Map([['slack', new SlackAdapter(null)]]),
+      adapters: new Map([['slack', new SlackAdapter()]]),
     })
     const enqueue = vi
       .spyOn(
@@ -1406,7 +1406,7 @@ describe('R2-L1 · Slack files.info runs on a bounded client', () => {
   it('L1-T1 · connect builds a second client with the bounded options, and files.info runs only on it', async () => {
     const { WebClient } = await import('@slack/web-api')
     vi.mocked(WebClient).mockClear()
-    const adapter = new SlackAdapter(null)
+    const adapter = new SlackAdapter()
     await adapter.connect({ slackBotToken: SLACK_TOKEN })
 
     expect(vi.mocked(WebClient).mock.calls).toEqual([
@@ -1463,7 +1463,7 @@ describe('RD7 · a failed Slack files.info lookup logs its reason', () => {
   })
 
   it('RD7-T1 · a non-scope failure keeps its result and warns once with only the error codes', async () => {
-    const adapter = new SlackAdapter(null)
+    const adapter = new SlackAdapter()
     await adapter.connect({ slackBotToken: SLACK_TOKEN })
     // The second client is the bounded files.info client (R2-L1).
     const client = slackState.instances[1]!
@@ -1512,7 +1512,7 @@ describe('RD7 · a failed Slack files.info lookup logs its reason', () => {
   })
 
   it('RD7-T2 · a missing-scope failure returns the scope result and logs no lookup warning', async () => {
-    const adapter = new SlackAdapter(null)
+    const adapter = new SlackAdapter()
     await adapter.connect({ slackBotToken: SLACK_TOKEN })
     // The second client is the bounded files.info client (R2-L1).
     const client = slackState.instances[1]!
@@ -1597,7 +1597,7 @@ describe('CR-02 · a failed Slack file download logs its reason', () => {
   }
 
   async function downloadWithRejectedFetch(rejection: unknown) {
-    const adapter = new SlackAdapter(null)
+    const adapter = new SlackAdapter()
     await adapter.connect({ slackBotToken: SLACK_TOKEN })
     const fetchMock = vi.fn().mockRejectedValueOnce(rejection)
     vi.stubGlobal('fetch', fetchMock)
