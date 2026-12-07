@@ -534,10 +534,18 @@ whose `spec.hostRef` differs from the cached value. The deduplication is via
 a `Set<string>` so an unchanged hostRef triggers exactly one reconcile.
 
 **RBAC:** HCC's `host-context-controller-channels-runtime` Role grants
-`get/list/watch` on `communicationchannels.clerum.io` in the `channels`
-namespace. It lives in `deploy/base/channels/rbac.yaml`, so the overlay apply
-creates it. Where the CD identity is not allowed to patch Roles, apply it once
-out of band with
+`get/list/watch` on `communicationchannels.clerum.io` and `get/patch` on
+`communicationchannels/status` in the `channels` namespace, and
+`get/list/create/update/delete` on `serviceaccounts`, `roles` and
+`rolebindings` there. HCC uses the last three to give each Host's
+channel-reader its own identity: a ServiceAccount, Role and RoleBinding named
+`channel-reader-<host>`, created on reconcile, rewritten when the Host's Secret
+names change, and deleted on Host removal and by the orphan sweep. That Role
+grants `list/watch` on CommunicationChannels and `get` on only the Secrets the
+Host's CommunicationChannels name (`resourceNames`), so a Host's reader cannot
+read a Secret that none of its Host's CommunicationChannels names. The HCC Role lives in
+`deploy/base/channels/rbac.yaml`, so the overlay apply creates it. Where the CD
+identity is not allowed to patch Roles, apply it out of band with
 [`deploy/scripts/bootstrap-rbac.sh`](../../deploy/scripts/bootstrap-rbac.sh)
 and an admin kubeconfig.
 

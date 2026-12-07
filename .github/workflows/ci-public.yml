@@ -1990,8 +1990,9 @@ jobs:
       # Per-Host pods (`channel-reader-<host>`) created by HCC now own the
       # channel-reader role. Re-introducing the static Deployment would collide
       # with per-Host pods on Telegram's `getUpdates` long-poll (Telegram 409s
-      # the loser). ServiceAccount/ConfigMap/ClusterRole/ClusterRoleBinding named
-      # `clerum-channel-reader` ARE allowed — they're shared by per-Host pods.
+      # the loser). The ConfigMap `clerum-channel-reader-config` is allowed —
+      # per-Host pods share it. Each per-Host pod runs as its own ServiceAccount
+      # `channel-reader-<host>`, which HCC creates with a Role and RoleBinding.
       - name: No static clerum-channel-reader Deployment (issue #273)
         run: |
           python3 - <<'PY'

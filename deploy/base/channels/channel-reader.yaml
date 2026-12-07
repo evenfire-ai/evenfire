@@ -1,13 +1,4 @@
 apiVersion: v1
-kind: ServiceAccount
-metadata:
-  name: clerum-channel-reader
-  namespace: channels
-  labels:
-    app.kubernetes.io/name: channel-reader
-    app.kubernetes.io/part-of: clerum
----
-apiVersion: v1
 kind: ConfigMap
 metadata:
   name: clerum-channel-reader-config
@@ -49,5 +40,6 @@ data:
 # HCC (`channel-reader-<host>`). HCC sweeps any lingering copy on startup
 # (HostReconciler.sweepLegacyStaticChannelReader). See #273 for the
 # rationale (Telegram getUpdates 409 polling collision) and the
-# retirement plan. The ServiceAccount + ConfigMap above are retained
-# because per-Host pods reference them.
+# retirement plan. The ConfigMap above is retained because per-Host pods
+# reference it. Each per-Host pod runs as its own ServiceAccount,
+# channel-reader-<host>, which HCC creates with a Role and RoleBinding.
