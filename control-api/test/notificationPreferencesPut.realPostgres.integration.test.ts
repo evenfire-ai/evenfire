@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { randomBytes, randomUUID } from 'node:crypto'
+import { readFileSync } from 'node:fs'
 import { Pool, type PoolClient } from 'pg'
 import { initDb } from '../src/db.js'
 import {
@@ -10,13 +11,44 @@ import { endPoolAndWaitForClients } from './helpers/realPostgresTeardown.js'
 import './realPostgres.requirement.js'
 import { waitForDatabaseConnectionsToClose } from './realPostgresCleanup.ts'
 
-// The preferences read and write rules on real PostgreSQL.
+// The preferences read and write rules on real PostgreSQL, including every case of
+// the shared PUT case table (tests/contracts/notification-preferences-put-cases.json).
 
 const adminUrl = process.env.CONTROL_API_REAL_PG_ADMIN_URL
 const describeRealPostgres = adminUrl ? describe.sequential : describe.skip
 
-type Medium = 'telegram' | 'slack'
+type Medium = 'telegram' | 'slack' | 'teams'
 type Account = { id: string; medium: Medium }
+
+type CaseStoredRow = { medium: Medium | null; account: string | null; fallback: boolean }
+type PutCase = {
+  id: string
+  row: string
+  description: string
+  stored: CaseStoredRow | null
+  active: Array<{ ref: string; medium: Medium }>
+  body: Record<string, unknown>
+  expect:
+    | {
+        status: 200
+        stored: CaseStoredRow
+        view: {
+          preferredMedium: Medium | null
+          preferredAccountId: string | null
+          channelFallbackEnabled: boolean
+          verifiedMedia: Medium[]
+        }
+      }
+    | { status: 400 | 409; error: string }
+}
+
+const putCaseTable = JSON.parse(
+  readFileSync(
+    new URL('../../tests/contracts/notification-preferences-put-cases.json', import.meta.url),
+    'utf8'
+  )
+) as { cases: PutCase[] }
+const putCases = putCaseTable.cases
 
 function databaseUrl(baseUrl: string, database: string): string {
   const url = new URL(baseUrl)
@@ -28,8 +60,8 @@ function quoteIdent(value: string): string {
   return `"${value.replace(/"/g, '""')}"`
 }
 
-describeRealPostgres('notification preference routing on real PostgreSQL', () => {
-  const database = `preference_routing_${randomBytes(6).toString('hex')}`
+describeRealPostgres('notification preferences PUT on real PostgreSQL', () => {
+  const database = `preferences_put_${randomBytes(6).toString('hex')}`
   let adminPool: Pool | undefined
   let pool: Pool | undefined
 
@@ -337,5 +369,163 @@ describeRealPostgres('notification preference routing on real PostgreSQL', () =>
     const toTrue = await runCase(false, true)
     expect(toTrue.outcome.ok).toBe(true)
     expect(await readPreferences(toTrue.user)).toMatchObject({ channel_fallback_enabled: true })
+  })
+
+  // ─── PUT case table (O3) ───────────────────────────────────────────────
+
+  let executedPutCases = 0
+
+  function resolveAccountRef(value: unknown, refs: Map<string, string>): unknown {
+    if (typeof value !== 'string' || !value.startsWith('@')) return value
+    if (value === '@unknown') return randomUUID()
+    const id = refs.get(value.slice(1))
+    if (!id) throw new Error(`case table names an unknown account ref ${value}`)
+    return id
+  }
+
+  async function readStoredRow(userId: string) {
+    const row = await readPreferences(userId)
+    if (!row) return null
+    return {
+      medium: row.preferred_medium,
+      account: row.preferred_account_id,
+      fallback: row.channel_fallback_enabled,
+    }
+  }
+
+  it.each(putCases.map(testCase => [testCase.id, testCase] as const))(
+    'PUT case table: %s',
+    async (_id, testCase) => {
+      const user = await seedUser()
+      const refs = new Map<string, string>()
+      for (const [index, active] of testCase.active.entries()) {
+        const account = await seedAccount(user, {
+          medium: active.medium,
+          verifiedAt: `2026-01-0${index + 1}T00:00:00Z`,
+        })
+        refs.set(active.ref, account.id)
+      }
+      if (testCase.stored) {
+        await setPreferences(user, {
+          fallback: testCase.stored.fallback,
+          medium: testCase.stored.medium,
+          accountId: resolveAccountRef(testCase.stored.account, refs) as string | null,
+        })
+      }
+      const body: Record<string, unknown> = { ...testCase.body }
+      if ('preferredAccountId' in body) {
+        body.preferredAccountId = resolveAccountRef(body.preferredAccountId, refs)
+      }
+
+      const before = await readStoredRow(user)
+      const outcome = await upsertUserNotificationPreferences(user, body, pool!).then(
+        value => ({ ok: true as const, value }),
+        (error: unknown) => ({ ok: false as const, error })
+      )
+      const after = await readStoredRow(user)
+
+      if (testCase.expect.status === 200) {
+        if (!outcome.ok) throw outcome.error
+        const expected = testCase.expect
+        expect(after).toEqual({
+          medium: expected.stored.medium,
+          account: resolveAccountRef(expected.stored.account, refs),
+          fallback: expected.stored.fallback,
+        })
+        expect(outcome.value).toEqual({
+          ...expected.view,
+          preferredAccountId: resolveAccountRef(expected.view.preferredAccountId, refs),
+        })
+      } else {
+        expect(outcome.ok).toBe(false)
+        expect(outcome.ok ? null : (outcome.error as Error).message).toBe(testCase.expect.error)
+        // The rejected request wrote nothing: the row (or its absence) is unchanged.
+        expect(after).toEqual(before)
+        expect(after).toEqual(
+          testCase.stored
+            ? {
+                medium: testCase.stored.medium,
+                account: resolveAccountRef(testCase.stored.account, refs),
+                fallback: testCase.stored.fallback,
+              }
+            : null
+        )
+      }
+      executedPutCases += 1
+    }
+  )
+
+  it('PUT case table: every case of the table ran', () => {
+    expect(putCases.length).toBeGreaterThan(0)
+    expect(executedPutCases).toBe(putCases.length)
+  })
+
+  // ─── Absent fields under a concurrent writer (O4) ──────────────────────
+
+  it('a PUT that omits a field keeps the value a concurrent writer committed', async () => {
+    const optInBody = { channelFallbackEnabled: true, channelFallbackOptIn: true }
+    const mediumBody = { preferredMedium: 'slack' }
+
+    // The first PUT runs inside an open transaction on `holder`; the second runs on
+    // `writer` and must wait on that transaction's lock before the first commits.
+    async function race(
+      storedRow: boolean,
+      first: Record<string, unknown>,
+      second: Record<string, unknown>
+    ) {
+      const user = await seedUser()
+      await seedAccount(user, { medium: 'telegram', verifiedAt: '2026-01-01T00:00:00Z' })
+      await seedAccount(user, { medium: 'slack', verifiedAt: '2026-01-02T00:00:00Z' })
+      if (storedRow) await setPreferences(user, { fallback: false, medium: 'telegram' })
+      const holder: PoolClient = await pool!.connect()
+      const writer: PoolClient = await pool!.connect()
+      try {
+        const pid = (await writer.query<{ pid: number }>('SELECT pg_backend_pid() AS pid')).rows[0]!
+          .pid
+        await holder.query('BEGIN')
+        await upsertUserNotificationPreferences(user, first, holder)
+        const put = upsertUserNotificationPreferences(user, second, writer).then(
+          value => ({ ok: true as const, value }),
+          (error: unknown) => ({ ok: false as const, error })
+        )
+
+        const deadline = Date.now() + 5_000
+        let waiting = false
+        while (!waiting) {
+          if (Date.now() > deadline) {
+            throw new Error(`PUT backend ${pid} never waited on a lock within 5 s`)
+          }
+          const activity = await pool!.query<{ wait_event_type: string | null }>(
+            `SELECT wait_event_type FROM pg_stat_activity WHERE pid = $1`,
+            [pid]
+          )
+          waiting = activity.rows[0]?.wait_event_type === 'Lock'
+          if (!waiting) await new Promise(resolve => setTimeout(resolve, 25))
+        }
+
+        await holder.query('COMMIT')
+        const outcome = await put
+        if (!outcome.ok) throw outcome.error
+        return { user, view: outcome.value }
+      } finally {
+        holder.release()
+        writer.release()
+      }
+    }
+
+    // R18: a stored row, both orders. R19: no row, both orders.
+    for (const storedRow of [true, false]) {
+      for (const [first, second] of [
+        [optInBody, mediumBody],
+        [mediumBody, optInBody],
+      ] as const) {
+        const { user, view } = await race(storedRow, first, second)
+        expect(await readPreferences(user)).toMatchObject({
+          preferred_medium: 'slack',
+          channel_fallback_enabled: true,
+        })
+        expect(view).toMatchObject({ preferredMedium: 'slack', channelFallbackEnabled: true })
+      }
+    }
   })
 })
