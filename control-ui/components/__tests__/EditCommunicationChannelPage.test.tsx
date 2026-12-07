@@ -1,6 +1,6 @@
 import React from 'react'
-import { afterEach, describe, expect, it, vi } from 'vitest'
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
@@ -1747,5 +1747,281 @@ describe('EditCommunicationChannelPage stored credentials of an unconfigured pro
     // The channel spec did not change, so the only write is the delete.
     expect(api.apiSend).toHaveBeenCalledTimes(1)
     expect(screen.queryByText(/credential changes are no longer valid/i)).not.toBeInTheDocument()
+  })
+})
+
+type JsonPatchOperation =
+  | { op: 'test'; path: string; value: unknown }
+  | { op: 'add'; path: string; value: unknown }
+
+/**
+ * Applies a JSON Patch the way the API server applies host-context-controller's
+ * status write: `test` compares, and `add` needs the parent of its path to exist.
+ */
+function applyJsonPatch<T extends object>(resource: T, patch: JsonPatchOperation[]): T {
+  const next = structuredClone(resource) as Record<string, unknown>
+  for (const operation of patch) {
+    const segments = operation.path.split('/').slice(1)
+    const key = segments.pop()!
+    let parent: Record<string, unknown> = next
+    for (const segment of segments) {
+      const child = parent[segment]
+      if (!child || typeof child !== 'object') {
+        throw new Error(`JSON Patch ${operation.op} ${operation.path}: the parent does not exist`)
+      }
+      parent = child as Record<string, unknown>
+    }
+    if (operation.op === 'test') {
+      if (parent[key] !== operation.value) {
+        throw new Error(`JSON Patch test ${operation.path} failed`)
+      }
+    } else {
+      parent[key] = operation.value
+    }
+  }
+  return next as T
+}
+
+type SecretResolvedCondition = {
+  type: 'SecretResolved'
+  status: 'True' | 'False'
+  reason: string
+  message: string
+  lastTransitionTime: string
+}
+
+type ChannelResource = {
+  metadata: { name: string; namespace: string; resourceVersion: string }
+  spec: ChannelSpec
+  status?: { conditions: SecretResolvedCondition[] }
+}
+
+const STATUS_CHANNEL = 'telegram-alerts'
+
+/** The channel as control-api returns it: the stored object, unwrapped. */
+function statusChannelResource(resourceVersion = '41'): ChannelResource {
+  return {
+    metadata: { name: STATUS_CHANNEL, namespace: 'channels', resourceVersion },
+    spec: {
+      access: { users: [], teams: [] },
+      hostRef: 'agent-a',
+      credentialsSecretRef: { name: `${STATUS_CHANNEL}-credentials` },
+      telegramSettings: { botHandle: '@ops_bot', replyOnlyWhenMentioned: true },
+    },
+  }
+}
+
+/** The status write on a channel that has no status object yet. */
+function withFirstStatusWrite(
+  resource: ChannelResource,
+  condition: SecretResolvedCondition
+): ChannelResource {
+  return applyJsonPatch(resource, [
+    { op: 'test', path: '/metadata/resourceVersion', value: resource.metadata.resourceVersion },
+    { op: 'add', path: '/status', value: { conditions: [condition] } },
+  ])
+}
+
+/** A later status write: the status object exists and its conditions are replaced. */
+function withNextStatusWrite(
+  resource: ChannelResource,
+  condition: SecretResolvedCondition
+): ChannelResource {
+  const advanced = {
+    ...resource,
+    metadata: {
+      ...resource.metadata,
+      resourceVersion: String(Number(resource.metadata.resourceVersion) + 1),
+    },
+  }
+  return applyJsonPatch(advanced, [
+    { op: 'test', path: '/metadata/resourceVersion', value: advanced.metadata.resourceVersion },
+    { op: 'add', path: '/status/conditions', value: [condition] },
+  ])
+}
+
+function secretResolved(
+  status: 'True' | 'False',
+  reason: string,
+  message: string
+): SecretResolvedCondition {
+  return {
+    type: 'SecretResolved',
+    status,
+    reason,
+    message,
+    lastTransitionTime: '2026-12-07T10:00:00Z',
+  }
+}
+
+const SECRET_NOT_FOUND = secretResolved(
+  'False',
+  'SecretNotFound',
+  'Secret telegram-alerts-credentials in namespace channels does not exist (host agent-a).'
+)
+const READER_ACCESS_NOT_GRANTED = secretResolved(
+  'False',
+  'ReaderAccessNotGranted',
+  'The reader of host agent-a was not granted Secret telegram-alerts-credentials in namespace channels.'
+)
+const SECRET_FOUND = secretResolved(
+  'True',
+  'SecretFound',
+  'Secret telegram-alerts-credentials in namespace channels is readable by host agent-a.'
+)
+const NO_SECRET_REF = secretResolved(
+  'True',
+  'NoSecretRef',
+  'Channel telegram-alerts in namespace channels names no credentials Secret (host agent-a).'
+)
+
+const CHANNEL_PATH = `/api/v1/admin/communication-channels/${STATUS_CHANNEL}`
+
+/** Serves the page's reads; the channel read answers whatever `channel()` returns. */
+function mockStatusChannel(channel: () => Promise<ChannelResource>) {
+  navigation.params = { name: STATUS_CHANNEL }
+  vi.mocked(api.apiGet).mockImplementation(async path => {
+    if (path === '/api/v1/admin/hosts') return { items: [{ metadata: { name: 'agent-a' } }] }
+    if (path === `${CHANNEL_PATH}/credentials`) return { keys: ['telegram-bot-token'] }
+    if (path === CHANNEL_PATH) return channel()
+    return { items: [] }
+  })
+}
+
+function apiGetCount(path: string): number {
+  return vi.mocked(api.apiGet).mock.calls.filter(([calledPath]) => calledPath === path).length
+}
+
+function credentialsBadge(label: string): HTMLElement {
+  return screen.getByText(label, { selector: '.cu-connector-badge' })
+}
+
+describe('EditCommunicationChannelPage credentials badge', () => {
+  it.each([
+    {
+      state: 'SecretNotFound',
+      condition: SECRET_NOT_FOUND,
+      label: 'Missing Secret',
+      tone: 'error',
+    },
+    {
+      state: 'ReaderAccessNotGranted',
+      condition: READER_ACCESS_NOT_GRANTED,
+      label: 'Reader access failed',
+      tone: 'error',
+    },
+    { state: 'SecretFound', condition: SECRET_FOUND, label: 'Credentials ready', tone: 'ready' },
+    {
+      state: 'NoSecretRef',
+      condition: NO_SECRET_REF,
+      label: 'No credentials Secret',
+      tone: 'unknown',
+    },
+  ])('shows $state as $label with the condition message', async ({ condition, label, tone }) => {
+    mockStatusChannel(async () => withFirstStatusWrite(statusChannelResource(), condition))
+    await renderLoadedPage()
+
+    const badge = credentialsBadge(label)
+    expect(badge).toHaveAttribute('title', condition.message)
+    expect(badge).toHaveClass(`cu-connector-badge--status-${tone}`)
+  })
+
+  it('shows Unknown for a channel without a status', async () => {
+    mockStatusChannel(async () => statusChannelResource())
+    await renderLoadedPage()
+
+    const badge = credentialsBadge('Unknown')
+    expect(badge).toHaveClass('cu-connector-badge--status-unknown')
+    expect(badge).not.toHaveAttribute('title')
+  })
+})
+
+describe('EditCommunicationChannelPage credentials status poll', () => {
+  const POLL_INTERVAL_MS = 10_000
+
+  /** Drains chained microtasks without real timers. */
+  async function flush(ticks = 10) {
+    for (let i = 0; i < ticks; i += 1) {
+      // eslint-disable-next-line no-await-in-loop
+      await act(async () => {
+        await Promise.resolve()
+      })
+    }
+  }
+
+  async function tick() {
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(POLL_INTERVAL_MS)
+    })
+    await flush()
+  }
+
+  beforeEach(() => {
+    vi.useFakeTimers()
+  })
+
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
+  it('updates only the badge every 10 s and keeps the draft and the provider tab', async () => {
+    let stored = withFirstStatusWrite(statusChannelResource(), SECRET_FOUND)
+    let failNextRead: Error | null = null
+    mockStatusChannel(async () => {
+      if (failNextRead) {
+        const error = failNextRead
+        failNextRead = null
+        throw error
+      }
+      return stored
+    })
+
+    render(
+      <ToastProvider>
+        <EditCommunicationChannelPage />
+      </ToastProvider>
+    )
+    await flush()
+    expect(credentialsBadge('Credentials ready')).toBeInTheDocument()
+
+    fireEvent.click(screen.getByRole('button', { name: /Provider/ }))
+    fireEvent.change(screen.getByLabelText(/Telegram bot handle/), {
+      target: { value: '@draft_bot' },
+    })
+    selectProvider('Slack')
+    expect(screen.getByLabelText('Slack Signing Secret')).toBeInTheDocument()
+
+    const channelReads = apiGetCount(CHANNEL_PATH)
+    const hostReads = apiGetCount('/api/v1/admin/hosts')
+    const credentialReads = apiGetCount(`${CHANNEL_PATH}/credentials`)
+
+    stored = withNextStatusWrite(stored, SECRET_NOT_FOUND)
+    await tick()
+
+    // One channel read per tick, and none of the other reads a page load makes.
+    expect(apiGetCount(CHANNEL_PATH)).toBe(channelReads + 1)
+    expect(apiGetCount('/api/v1/admin/hosts')).toBe(hostReads)
+    expect(apiGetCount(`${CHANNEL_PATH}/credentials`)).toBe(credentialReads)
+    expect(credentialsBadge('Missing Secret')).toHaveAttribute('title', SECRET_NOT_FOUND.message)
+    expect(screen.queryByLabelText('Communication channel loading')).not.toBeInTheDocument()
+    expect(screen.getByLabelText('Slack Signing Secret')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Save changes' })).toBeEnabled()
+
+    failNextRead = new Error('Service unavailable')
+    await tick()
+
+    expect(apiGetCount(CHANNEL_PATH)).toBe(channelReads + 2)
+    expect(credentialsBadge('Status unavailable')).toHaveAttribute('title', 'Service unavailable')
+    expect(screen.queryByText('Missing Secret')).not.toBeInTheDocument()
+    expect(screen.getByLabelText('Slack Signing Secret')).toBeInTheDocument()
+
+    stored = withNextStatusWrite(stored, SECRET_FOUND)
+    await tick()
+
+    expect(apiGetCount(CHANNEL_PATH)).toBe(channelReads + 3)
+    expect(credentialsBadge('Credentials ready')).toHaveAttribute('title', SECRET_FOUND.message)
+    expect(screen.getByLabelText('Slack Signing Secret')).toBeInTheDocument()
+    selectProvider('Telegram')
+    expect(screen.getByLabelText(/Telegram bot handle/)).toHaveValue('@draft_bot')
   })
 })
