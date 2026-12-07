@@ -3,7 +3,12 @@ import {
   GFS_RESOURCE_NAME_MAX_LENGTH,
   normalizeGfsResourceName,
 } from '@clerum/gfs-interaction-policy'
-import { getGfsChildResourceSummary, uniqueGfsFixtureName } from '../../../tests/e2e/gfsUiFixtures'
+import { buildGfsResourceLinks } from '../../../packages/desktop-app-links'
+import {
+  getGfsChildResourceSummary,
+  kubectlOut,
+  uniqueGfsFixtureName,
+} from '../../../tests/e2e/gfsUiFixtures'
 
 type GfsCrudFixture = {
   childName: string
@@ -17,6 +22,25 @@ type GfsResourceCrudJourneyInput = {
   fixture: GfsCrudFixture
   folderRow: (name: string) => Locator
   page: Page
+}
+
+/**
+ * The Profile UI base the running control-api mints share links from. Read
+ * from the live container rather than the overlay so the expectation follows
+ * whatever the cluster under test was actually deployed with.
+ */
+function controlApiProfileUiBase(): string {
+  return kubectlOut([
+    '-n',
+    'control-plane',
+    'exec',
+    'deploy/control-api',
+    '-c',
+    'control-api',
+    '--',
+    'printenv',
+    'CONTROL_API_DESKTOP_PROFILE_UI_BASE_URL',
+  ]).trim()
 }
 
 export async function exerciseGfsResourceCrudJourney({
@@ -37,8 +61,10 @@ export async function exerciseGfsResourceCrudJourney({
       origin: new URL(baseUi).origin,
     })
     await expect(copyButton).toHaveAttribute('title', 'Copies a shareable EvenDrive link')
+    const { webLink } = buildGfsResourceLinks(controlApiProfileUiBase(), fixture.uri)
     await copyButton.click()
-    await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe(fixture.uri)
+    await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe(webLink)
+    await expect(page.getByText('EvenDrive link copied.').last()).toBeVisible()
     await actionsButton.click()
     await page.getByRole('menuitem', { name: 'Share' }).hover()
     await page
