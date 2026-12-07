@@ -535,6 +535,40 @@ describe('channel-reader RBAC', () => {
     }
   })
 
+  it('RoleBinding replace re-read finds a relabelled or deleted RoleBinding', async () => {
+    for (const change of ['relabel', 'delete'] as const) {
+      const w = createWorld()
+      w.addChannel('c1', 'cred-a')
+      w.secrets.set('cred-a', { token: 'fixture-secret-data' })
+      await w.reconciler.reconcile(w.host)
+      // Drifted subjects make the next pass replace the binding.
+      w.objects.get(`RoleBinding/${READER}`)!.subjects = []
+      w.calls.length = 0
+      const deploymentWritesBefore = w.writes('Deployment').length
+      const storeReplace = w.rbacApi.replaceNamespacedRoleBinding.getMockImplementation()!
+      let raced = false
+      w.rbacApi.replaceNamespacedRoleBinding.mockImplementation(async (req: Obj) => {
+        if (req.name !== READER || raced) return storeReplace(req)
+        raced = true
+        w.calls.push(`replace RoleBinding/${READER}`)
+        if (change === 'relabel') {
+          const live = w.objects.get(`RoleBinding/${READER}`)!
+          live.metadata.labels = { 'clerum.io/host': 'other-host' }
+          live.metadata.resourceVersion = '999'
+        } else {
+          w.objects.delete(`RoleBinding/${READER}`)
+        }
+        throw apiError(409)
+      })
+
+      await expect(w.reconciler.reconcile(w.host)).rejects.toThrow()
+
+      expect(w.calls.filter(c => c === `read RoleBinding/${READER}`)).toHaveLength(2)
+      expect(w.calls.filter(c => c === `replace RoleBinding/${READER}`)).toHaveLength(1)
+      expect(w.writes('Deployment')).toHaveLength(deploymentWritesBefore)
+    }
+  })
+
   it('existing Host upgrades', async () => {
     const w = createWorld()
     w.addChannel('c1')
