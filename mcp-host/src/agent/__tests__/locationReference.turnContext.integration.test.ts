@@ -231,9 +231,11 @@ describe('EvenDrive links through a complete task', () => {
     promptCacheEnabled: appConfig.promptCacheEnabled,
     profileUiBaseUrl: appConfig.profileUiBaseUrl,
   }
+  const savedNativeToolBase = appConfig.nativeTool.profileUiBaseUrl
 
   afterEach(() => {
     Object.assign(appConfig, saved)
+    Object.assign(appConfig.nativeTool, { profileUiBaseUrl: savedNativeToolBase })
     if (previousAccess === undefined) delete process.env[ACCESS_ENV]
     else process.env[ACCESS_ENV] = previousAccess
   })
@@ -245,6 +247,9 @@ describe('EvenDrive links through a complete task', () => {
       promptCacheEnabled: false,
       profileUiBaseUrl,
     })
+    // config.ts sets both from one env value; the registry reads the
+    // nativeTool copy, so a test that sets only one splits them.
+    Object.assign(appConfig.nativeTool, { profileUiBaseUrl })
     if (scopes) process.env[ACCESS_ENV] = encodedClaims(scopes)
     else delete process.env[ACCESS_ENV]
   }
