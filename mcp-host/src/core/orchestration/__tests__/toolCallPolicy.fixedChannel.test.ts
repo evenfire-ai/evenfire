@@ -18,7 +18,9 @@ import {
 } from '../../approval/approvalMode'
 import type { ApprovalModeInputs, GateCause } from '../../approval/gateCause'
 import type { ShellVerdict } from '../../approval/shellClassifier'
+import { ApprovalController } from '../../extensions/approvalController'
 import type { ApprovalConfig } from '../../extensions/approvalTypes'
+import { UnifiedApprovalGateController } from '../../extensions/mcpApprovalGateController'
 import { type Decision, type ToolLaneGuardrail, guardrailDecisionsTotal } from '../../guardrails'
 import type { AgentEventEmitter, Safety, Tool, ToolRegistry } from '../../interfaces'
 import { CronManageTool, STATELESS_CRON_FORBIDDEN_MESSAGE } from '../../tools/cronManage'
@@ -452,6 +454,91 @@ describe('admitToolCall in a Telegram, Slack or Teams session at allow_all', () 
     expect(beforeTool).toHaveBeenCalledTimes(admitted)
     expect(scheduler.createJob).not.toHaveBeenCalled()
     expect(scheduler.deleteJob).toHaveBeenCalledTimes(1)
+  })
+})
+
+/**
+ * The loop controller taskExecutor builds for an interactive channel task
+ * (`taskExecutor.ts:3058-3081`): the real gate inside the real
+ * ApprovalController, with one `stateless` value feeding the gate, the
+ * cron_manage tool and `inputs.statelessLifecycle()`, as the single
+ * `appConfig.statelessLifecycle` does in production (`taskExecutor.ts:2877, 3058`).
+ */
+function slackHost(options: {
+  stateless: boolean
+  allowStatelessCron?: boolean
+  approvalTools?: Record<string, boolean>
+  denials?: [string, string | null][]
+  extraTools?: Tool[]
+}) {
+  const job = { id: 'job-1', name: 'nightly', schedule: '0 0 * * *', task: 'ping' } as CronJob
+  const scheduler = {
+    getAllJobs: vi.fn(() => [job]),
+    getJob: vi.fn(() => job),
+    createJob: vi.fn(),
+    deleteJob: vi.fn(() => true),
+    enableJob: vi.fn(() => true),
+    disableJob: vi.fn(() => true),
+    triggerJob: vi.fn(),
+  }
+  const cronTool = new CronManageTool(
+    scheduler as unknown as CronScheduler,
+    undefined,
+    options.stateless,
+    options.allowStatelessCron === true
+  )
+  const tools: Tool[] = [cronTool, ...(options.extraTools ?? [])]
+  const toolRegistry = registry(tools)
+  const approvalConfig: ApprovalConfig | undefined = options.approvalTools
+    ? { defaultPolicy: 'channel_users', channels: {}, tools: options.approvalTools }
+    : undefined
+  const gate = new UnifiedApprovalGateController(toolRegistry, () => approvalConfig, undefined, {
+    statelessLifecycle: options.stateless,
+    cronManageGateOnly: false,
+  })
+  const session = conversation('slack-host-session', {
+    ...(options.denials ? { denials: new Map(options.denials) } : {}),
+  })
+  const controller = new ApprovalController(session, gate, {
+    honorDenials: true,
+    toolRegistry,
+    forcedApprovalGate: gate,
+    modeAware: true,
+  })
+  const decisions: ReturnType<LoopConfig['loopController']['beforeTool']>[] = []
+  const beforeTool = vi.fn<LoopConfig['loopController']['beforeTool']>((name, args, id) => {
+    const decision = controller.beforeTool(name, args, id)
+    decisions.push(decision)
+    return decision
+  })
+  const config = makeConfig({
+    tools,
+    approvalMode: modeInputs('slack', { stateless: options.stateless }),
+    beforeTool,
+    conversation: session,
+  })
+  return { config, beforeTool, decisions, cronTool, scheduler }
+}
+
+describe('cron_manage and the schedule input in a Slack allow_all session, through the real gate', () => {
+  // T1: the schedule input reads the tool name. An MCP tool whose arguments
+  // carry action create is an ordinary MCP call, not a stateless schedule.
+  it.each([
+    { host: 'stateless', stateless: true },
+    { host: 'stateful', stateless: false },
+  ])('an MCP call with action create runs on a $host Host', async ({ stateless }) => {
+    const info = vi.spyOn(logger, 'info').mockImplementation(() => undefined)
+    const mcpTool = 'srv__issues'
+    const host = slackHost({ stateless, extraTools: [new StubTool(mcpTool)] })
+    const call: ToolCall = { id: 'mcp-create', name: mcpTool, arguments: { action: 'create' } }
+
+    const admission = await admitToolCall(call, host.config, 0)
+
+    expect(host.beforeTool).toHaveBeenCalledTimes(1)
+    expect(host.decisions[0]).toMatchObject({ type: 'suspend', cause: 'ordinary' })
+    expect(admission).toMatchObject({ kind: 'execute', cause: 'ordinary' })
+    // Cell X1: the allow-all execution log.
+    expect(l4Events(info)).toEqual([expect.objectContaining({ tool: mcpTool, cause: 'ordinary' })])
   })
 })
 
