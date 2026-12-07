@@ -651,7 +651,15 @@ function normalizeQualifyingQuery(input: QualifyingRestoreQuery) {
   }
 }
 
-/** A pending restore record that qualifies for this retired user and invitation (spec §5.6), locked FOR UPDATE; null otherwise. */
+/**
+ * A pending restore record that qualifies for this retired user and
+ * invitation (spec §5.6), locked FOR UPDATE; null otherwise.
+ *
+ * Precondition: the caller already holds the `users` row lock (`FOR UPDATE`
+ * or `FOR NO KEY UPDATE`) in the transaction of `db`. The user check here
+ * reads the row without a lock, and the lock order user, then invitation,
+ * then record depends on the caller having taken the user first.
+ */
 export async function findQualifyingRestore(
   db: Pick<DbClient, 'query'>,
   input: QualifyingRestoreQuery & { invitationId: string }
@@ -664,7 +672,14 @@ export async function findQualifyingRestore(
   return record ? { id: record.id, invitationId: record.invitationId } : null
 }
 
-/** The newest qualifying restore of this retired user, any invitation, for a plain sign-in (spec §5.6). */
+/**
+ * The newest qualifying restore of this retired user, any invitation, for a
+ * plain sign-in (spec §5.6): the one whose invitation was created last.
+ *
+ * Precondition: as for `findQualifyingRestore`, the caller already holds the
+ * `users` row lock in the transaction of `db`; each candidate's invitation
+ * and record are locked after it.
+ */
 export async function findNewestQualifyingRestore(
   db: Pick<DbClient, 'query'>,
   input: QualifyingRestoreQuery
