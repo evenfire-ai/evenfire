@@ -11,6 +11,8 @@ export declare const MAX_STATE: 64
 export declare const MAX_ACTIVE_TASK_ID: 256
 export declare const MAX_SESSION_KEY: 1024
 export declare const MAX_HOST_REF: 253
+export declare const MAX_MCP_SERVER_NAME: 253
+export declare const MAX_REQUEST_ID: 256
 export declare const MAX_INT32: 2147483647
 export declare const MAX_ATTEMPTS: 3
 export declare const SESSION_CATALOG_DEFAULT_LIMIT: 50
@@ -77,6 +79,24 @@ export declare function parseSessionKey(sessionKey: unknown): ParsedSessionKey |
 
 export type CatalogEventKind = 'upsert' | 'delete'
 
+/**
+ * The MCP server whose connect the session's pending approval waits on.
+ * `mcpServerName` is 1..253 and `requestId` 1..256 code points, with no
+ * control characters. Only meaningful together with `pendingApproval: true`.
+ */
+export interface PendingConnectV1 {
+  mcpServerName: string
+  requestId: string
+}
+
+/** Why an event's or row's `pendingConnect` was treated as absent. */
+export type PendingConnectDropReason =
+  | 'pending_connect_not_object'
+  | 'invalid_pending_connect_server'
+  | 'invalid_pending_connect_request_id'
+  | 'pending_connect_without_approval'
+  | 'pending_connect_exception'
+
 export interface CatalogFieldsV1 {
   hostRef?: string
   userId?: string
@@ -89,6 +109,8 @@ export interface CatalogFieldsV1 {
   state?: string | null
   activeTaskId?: string | null
   pendingApproval: boolean
+  /** Never rejects the event: an invalid value is read as absent. */
+  pendingConnect?: PendingConnectV1 | null
 }
 
 /** A delete carries only what the minimal tombstone needs. */
@@ -134,6 +156,7 @@ export interface CatalogSessionInput {
   state?: string | null
   activeTaskId?: string | null
   pendingApproval: boolean
+  pendingConnect?: PendingConnectV1 | null
 }
 
 export interface CatalogDeleteSessionInput {
@@ -166,6 +189,10 @@ export interface ParsedCatalogEvent {
   state: string | null
   activeTaskId: string | null
   pendingApproval: boolean
+  /** Null when absent or dropped; never set without `pendingApproval: true`. */
+  pendingConnect: PendingConnectV1 | null
+  /** Set when a sent `pendingConnect` was dropped; the event itself stays valid. */
+  pendingConnectDropped: PendingConnectDropReason | null
   /** hostRef/userId/chatId exactly as sent in `fields`, for checkEventBinding. */
   declared: DeclaredSessionIdentity
 }
@@ -410,6 +437,8 @@ export interface SessionCatalogItemV1 {
   state: string | null
   activeTaskId?: string
   pendingApproval: boolean
+  /** Present only with `pendingApproval: true` and a valid pair. */
+  pendingConnect?: PendingConnectV1
 }
 
 export interface SessionCatalogPageV1 {
@@ -434,6 +463,8 @@ export interface SessionCatalogDbRow {
   state: string | null
   activeTaskId: string | null
   pendingApproval: boolean
+  /** An invalid pair, or one without `pendingApproval`, is omitted from the item. */
+  pendingConnect?: PendingConnectV1 | null
 }
 
 export interface SessionCatalogCursorPosition {

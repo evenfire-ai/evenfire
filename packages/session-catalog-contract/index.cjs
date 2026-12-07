@@ -18,6 +18,8 @@ const MAX_STATE = 64
 const MAX_ACTIVE_TASK_ID = 256
 const MAX_SESSION_KEY = 1024
 const MAX_HOST_REF = 253
+const MAX_MCP_SERVER_NAME = 253
+const MAX_REQUEST_ID = 256
 const MAX_INT32 = 2147483647
 const MAX_ATTEMPTS = 3
 const SESSION_CATALOG_DEFAULT_LIMIT = 50
@@ -31,6 +33,9 @@ const SESSION_KEY_PATTERN =
 const UUID_PATTERN = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/
 const REASON_CODE_PATTERN = /^[a-z0-9_]{1,64}$/
 const CONTROL_CHAR_PATTERN = /\p{Cc}/u
+// Bidi overrides, zero-width and isolate characters render invisibly: in a
+// name a person reads before approving, they can make one value look like another.
+const FORMAT_CHAR_PATTERN = /\p{Cf}/u
 const LONE_SURROGATE_PATTERN = /\p{Cs}/u
 
 const REBUILD_REQUEST_ANNOTATION = 'clerum.io/session-catalog-rebuild'
@@ -184,6 +189,41 @@ function readOptionalNullableString(fields, key, isValid) {
   return { value: fields[key] }
 }
 
+// The only field that is normalized instead of rejected: an optional hint
+// must never send a whole session to quarantine or fail a rebuild page, for
+// example when mcp-host runs a newer contract than this control-api. A value
+// that does not pass is treated as absent and reported through `dropped`.
+// Keys other than the two read here are ignored.
+function readPendingConnect(fields, pendingApproval) {
+  try {
+    if (!hasOwn(fields, 'pendingConnect')) return { value: null, dropped: null }
+    const raw = fields.pendingConnect
+    if (raw === undefined || raw === null) return { value: null, dropped: null }
+    const value = parsePendingConnect(raw)
+    if (!value.ok) return { value: null, dropped: value.reason }
+    // A pending connect only means something while an approval is pending; the
+    // DDL holds the same rule, so the pair is never written without it.
+    if (pendingApproval !== true) return { value: null, dropped: 'pending_connect_without_approval' }
+    return { value: value.pendingConnect, dropped: null }
+  } catch {
+    return { value: null, dropped: 'pending_connect_exception' }
+  }
+}
+
+function isPendingConnectString(value, maxCodePoints) {
+  return isBoundedCleanString(value, maxCodePoints) && !FORMAT_CHAR_PATTERN.test(value)
+}
+
+function parsePendingConnect(raw) {
+  if (!isPlainObject(raw)) return fail('pending_connect_not_object')
+  // Read once: what is validated is exactly what is returned.
+  const mcpServerName = raw.mcpServerName
+  const requestId = raw.requestId
+  if (!isPendingConnectString(mcpServerName, MAX_MCP_SERVER_NAME)) return fail('invalid_pending_connect_server')
+  if (!isPendingConnectString(requestId, MAX_REQUEST_ID)) return fail('invalid_pending_connect_request_id')
+  return { ok: true, pendingConnect: { mcpServerName, requestId } }
+}
+
 function snake(key) {
   return key.replace(/[A-Z]/g, (c) => `_${c.toLowerCase()}`)
 }
@@ -217,6 +257,8 @@ function validateEventBody(raw, kind) {
     state: null,
     activeTaskId: null,
     pendingApproval: false,
+    pendingConnect: null,
+    pendingConnectDropped: null,
     declared: declaredResult.declared,
   }
   // A delete only needs what the minimal tombstone row requires; anything else is ignored.
@@ -240,6 +282,9 @@ function validateEventBody(raw, kind) {
   event.pendingApproval = fields.pendingApproval
   event.state = state.value
   event.activeTaskId = activeTaskId.value
+  const pendingConnect = readPendingConnect(fields, fields.pendingApproval)
+  event.pendingConnect = pendingConnect.value
+  event.pendingConnectDropped = pendingConnect.dropped
   return { ok: true, event }
 }
 
@@ -297,6 +342,12 @@ function projectFields(session, kind) {
     fields.state = session.state === undefined ? null : session.state
     fields.activeTaskId = session.activeTaskId === undefined ? null : session.activeTaskId
     fields.pendingApproval = session.pendingApproval
+    const pendingConnect = session.pendingConnect
+    if (isPlainObject(pendingConnect)) {
+      fields.pendingConnect = { mcpServerName: pendingConnect.mcpServerName, requestId: pendingConnect.requestId }
+    } else if (pendingConnect !== null && pendingConnect !== undefined) {
+      fields.pendingConnect = pendingConnect
+    }
   }
   return fields
 }
@@ -831,6 +882,15 @@ function decodeSessionCatalogCursor(raw, query) {
   }
 }
 
+// Omitted, never thrown, when invalid: the DDL bounds the pair's lengths but
+// not control characters, so a writer that bypasses the validator (a manual
+// SQL fix) must cost the hint, not the whole page or the item on the client.
+function readItemPendingConnect(raw, pendingApproval) {
+  if (raw === null || raw === undefined || pendingApproval !== true) return null
+  const parsed = parsePendingConnect(raw)
+  return parsed.ok ? parsed.pendingConnect : null
+}
+
 function buildItem(row) {
   invariant(isPlainObject(row), 'row must be an object')
   const lastActivityAtMs = msFrom(row.lastActivityAt)
@@ -852,6 +912,8 @@ function buildItem(row) {
   item.state = row.state === undefined ? null : row.state
   if (row.activeTaskId !== null && row.activeTaskId !== undefined) item.activeTaskId = row.activeTaskId
   item.pendingApproval = row.pendingApproval
+  const pendingConnect = readItemPendingConnect(row.pendingConnect, row.pendingApproval)
+  if (pendingConnect) item.pendingConnect = pendingConnect
   return { item, lastActivityAtMs }
 }
 
@@ -893,6 +955,8 @@ function parseItem(raw) {
   item.state = raw.state
   if (raw.activeTaskId !== undefined) item.activeTaskId = raw.activeTaskId
   item.pendingApproval = raw.pendingApproval
+  const pendingConnect = readItemPendingConnect(raw.pendingConnect, raw.pendingApproval)
+  if (pendingConnect) item.pendingConnect = pendingConnect
   return item
 }
 
@@ -976,6 +1040,8 @@ module.exports = {
   MAX_ACTIVE_TASK_ID,
   MAX_SESSION_KEY,
   MAX_HOST_REF,
+  MAX_MCP_SERVER_NAME,
+  MAX_REQUEST_ID,
   MAX_INT32,
   MAX_ATTEMPTS,
   SESSION_CATALOG_DEFAULT_LIMIT,

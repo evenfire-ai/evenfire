@@ -7,6 +7,7 @@ import {
   sessionCatalogEpochAdoptedTotal,
   sessionCatalogIngestDroppedTotal,
   sessionCatalogIngestEventsTotal,
+  sessionCatalogPendingConnectDroppedTotal,
   sessionCatalogTitleUnavailableTotal,
 } from '../../observability/metrics.js'
 import {
@@ -33,6 +34,7 @@ export type SessionCatalogIngestOutcome =
       epochAdopted: boolean
       counts: Record<SessionCatalogIngestEventResult, number>
       titlesStoredAbsent: number
+      pendingConnectsDropped: number
     }
   | { kind: 'stale_epoch'; currentEpochSeq: number }
 
@@ -83,11 +85,13 @@ const UPSERT_EVENT_SQL = `
       host_ref, user_id, chat_id, host_epoch, version,
       title_ct, title_nonce, title_key_version, started_at, last_activity_at,
       turn_count, message_count, state, active_task_id, pending_approval,
+      pending_connect_server, pending_connect_request_id,
       deleted_at, rebuild_mark, updated_at
     )
     SELECT $1, $2::uuid, $3, $4, $5::bigint,
            $7::bytea, $8::bytea, $9, ${msToTimestamptz('$10')}, ${msToTimestamptz('$11')},
            $12, $13, $14, $15, $16,
+           $17, $18,
            NULL, NULL, now()
      WHERE ${NOT_ALREADY_PROCESSED}
     ON CONFLICT (host_ref, user_id, chat_id) DO UPDATE SET
@@ -101,6 +105,10 @@ const UPSERT_EVENT_SQL = `
       state = EXCLUDED.state,
       active_task_id = EXCLUDED.active_task_id,
       pending_approval = EXCLUDED.pending_approval,
+      -- An upsert is the whole row, not a delta: one without a pending
+      -- connect clears the pair a lower version left.
+      pending_connect_server = EXCLUDED.pending_connect_server,
+      pending_connect_request_id = EXCLUDED.pending_connect_request_id,
       deleted_at = NULL,
       host_epoch = EXCLUDED.host_epoch,
       version = EXCLUDED.version,
@@ -172,6 +180,8 @@ async function writeEvent(
           event.state,
           event.activeTaskId,
           event.pendingApproval,
+          event.pendingConnect?.mcpServerName ?? null,
+          event.pendingConnect?.requestId ?? null,
         ])
   return classify(result.rows[0] as EventWriteRow)
 }
@@ -284,6 +294,7 @@ export async function ingestSessionCatalogBatch(
     // Only a written row stores its title as absent: a dropped or ignored event
     // writes nothing, and a retried batch must not count its titles again.
     let titlesStoredAbsent = 0
+    let pendingConnectsDropped = 0
     for (const [index, event] of batch.events.entries()) {
       if (!knownUsers.has(event.userId)) {
         counts.dropped += 1
@@ -298,6 +309,7 @@ export async function ingestSessionCatalogBatch(
       )
       counts[result] += 1
       if (result === 'applied' && titleWithheld[index]) titlesStoredAbsent += 1
+      if (result === 'applied' && event.pendingConnectDropped !== null) pendingConnectsDropped += 1
     }
 
     const maxVersion = batch.events[batch.events.length - 1].version
@@ -317,6 +329,7 @@ export async function ingestSessionCatalogBatch(
       epochAdopted: decision === 'adopt',
       counts,
       titlesStoredAbsent,
+      pendingConnectsDropped,
     } satisfies SessionCatalogIngestOutcome
   }, deps.pool ?? corePool)
 
@@ -342,6 +355,16 @@ export async function ingestSessionCatalogBatch(
       log.warn(
         { hostRef, reason: 'title_key_unavailable', count: outcome.titlesStoredAbsent },
         'session catalog stored titles as absent'
+      )
+    }
+    if (outcome.pendingConnectsDropped > 0) {
+      sessionCatalogPendingConnectDroppedTotal.inc(
+        { path: 'ingest' },
+        outcome.pendingConnectsDropped
+      )
+      log.warn(
+        { hostRef, reason: 'pending_connect_invalid', count: outcome.pendingConnectsDropped },
+        'session catalog stored pendingConnect as absent'
       )
     }
   }

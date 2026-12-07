@@ -3,8 +3,10 @@
  * shared by the live publisher (outbox events) and the rebuilder (snapshot
  * rows): contract fields only, the title redacted, the result validated with
  * the shared contract and bound to this host. A title that does not survive
- * redaction or validation travels absent, so the session is kept; anything
- * else invalid does not leave the host.
+ * redaction or validation travels absent, so the session is kept. A
+ * `pendingConnect` the contract drops travels absent too, and is removed
+ * before the title is ever considered: an optional hint must not cost the
+ * title. Anything else invalid does not leave the host.
  */
 import {
   type CatalogDeleteFieldsV1,
@@ -15,6 +17,7 @@ import {
   validateCatalogEvent,
   validateCatalogRow,
 } from '@clerum/session-catalog-contract'
+import { sessionCatalogPendingConnectDroppedTotal } from './metrics'
 import type { UnvalidatedCatalogRow } from './outboxEvent'
 
 // Only what the contract defines leaves the host: a column added to the
@@ -31,6 +34,7 @@ const UPSERT_FIELDS = [
   'state',
   'activeTaskId',
   'pendingApproval',
+  'pendingConnect',
 ] as const satisfies ReadonlyArray<keyof CatalogFieldsV1>
 const DELETE_FIELDS = [
   'hostRef',
@@ -100,11 +104,22 @@ export function prepareCatalogWire(
   const validate = (shape: WireShape): ValidateCatalogEventResult =>
     shape.kind === undefined ? validateCatalogRow(shape) : validateCatalogEvent(shape)
 
-  let result = validate(wire)
+  // The contract reports a bad `pendingConnect` on a valid event instead of
+  // rejecting it. Removing it and validating again keeps what is sent equal to
+  // what was validated.
+  const validateWithoutBadPendingConnect = (shape: WireShape): ValidateCatalogEventResult => {
+    const first = validate(shape)
+    if (!first.ok || first.event.pendingConnectDropped === null) return first
+    sessionCatalogPendingConnectDroppedTotal.inc({ reason: first.event.pendingConnectDropped })
+    delete shape.fields.pendingConnect
+    return validate(shape)
+  }
+
+  let result = validateWithoutBadPendingConnect(wire)
   let titleDropped = false
   if (!result.ok && wire.fields.title !== undefined) {
     delete wire.fields.title
-    result = validate(wire)
+    result = validateWithoutBadPendingConnect(wire)
     titleDropped = result.ok
   }
   if (!result.ok) return { ok: false, code: `invalid_event:${result.reason}` }

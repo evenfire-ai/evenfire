@@ -157,6 +157,8 @@ test('serializeCatalogEvent -> validateCatalogEvent round trip (upsert)', () => 
       state: 'idle',
       activeTaskId: null,
       pendingApproval: false,
+      pendingConnect: null,
+      pendingConnectDropped: null,
       declared: { hostRef: HOST, userId: USER, chatId: 'x:y' },
     },
   })
@@ -876,4 +878,237 @@ test('cursor query hash ignores UUID case', () => {
 test('decode with a malformed query throws instead of returning invalid_cursor', () => {
   const c = require('./index.cjs')
   assert.throws(() => c.decodeSessionCatalogCursor('abc', { userId: undefined }))
+})
+
+// ─── pendingConnect ────────────────────────────────────────────────────────
+
+const PENDING_CONNECT = { mcpServerName: 'github', requestId: 'req-1' }
+
+test('pendingConnect round trip: serialize -> validate keeps the pair with pendingApproval', () => {
+  const event = upsert({ pendingApproval: true, pendingConnect: PENDING_CONNECT }, 2)
+  assert.deepEqual(event.fields.pendingConnect, PENDING_CONNECT)
+  const parsed = c.validateCatalogEvent(JSON.parse(JSON.stringify(event)))
+  assert.equal(parsed.ok, true)
+  assert.deepEqual(parsed.event.pendingConnect, PENDING_CONNECT)
+  assert.equal(parsed.event.pendingConnectDropped, null)
+  // Absent and null are both "no pending connect", not a drop.
+  for (const pendingConnect of [undefined, null]) {
+    const r = c.validateCatalogEvent(upsert({ pendingApproval: true, pendingConnect }))
+    assert.equal(r.ok, true)
+    assert.equal(r.event.pendingConnect, null)
+    assert.equal(r.event.pendingConnectDropped, null)
+  }
+})
+
+test('pendingConnect limits: 253/254 and 256/257 code points, clean strings', () => {
+  const EMOJI = '\u{1F600}'
+  function read(pendingConnect) {
+    const r = c.validateCatalogEvent(withFields(upsert({ pendingApproval: true }), { pendingConnect }))
+    assert.equal(r.ok, true, 'an invalid pendingConnect never invalidates the event')
+    return r.event
+  }
+  for (const unit of ['x', EMOJI]) {
+    assert.deepEqual(read({ mcpServerName: unit.repeat(253), requestId: 'r' }).pendingConnect, {
+      mcpServerName: unit.repeat(253),
+      requestId: 'r',
+    })
+    assert.equal(read({ mcpServerName: unit.repeat(254), requestId: 'r' }).pendingConnectDropped, 'invalid_pending_connect_server')
+    assert.deepEqual(read({ mcpServerName: 's', requestId: unit.repeat(256) }).pendingConnect, {
+      mcpServerName: 's',
+      requestId: unit.repeat(256),
+    })
+    assert.equal(read({ mcpServerName: 's', requestId: unit.repeat(257) }).pendingConnectDropped, 'invalid_pending_connect_request_id')
+  }
+  const dropped = [
+    [{ mcpServerName: '', requestId: 'r' }, 'invalid_pending_connect_server'],
+    [{ mcpServerName: 'a\u0000b', requestId: 'r' }, 'invalid_pending_connect_server'],
+    [{ mcpServerName: 'bell\u0007', requestId: 'r' }, 'invalid_pending_connect_server'],
+    [{ mcpServerName: '\uD800', requestId: 'r' }, 'invalid_pending_connect_server'],
+    [{ mcpServerName: 's', requestId: '' }, 'invalid_pending_connect_request_id'],
+    [{ mcpServerName: 's', requestId: 'line\nbreak' }, 'invalid_pending_connect_request_id'],
+    [{ mcpServerName: 's' }, 'invalid_pending_connect_request_id'],
+    [{ requestId: 'r' }, 'invalid_pending_connect_server'],
+    [{ mcpServerName: 1, requestId: 'r' }, 'invalid_pending_connect_server'],
+    ['github', 'pending_connect_not_object'],
+    [['github', 'r'], 'pending_connect_not_object'],
+  ]
+  for (const [value, reason] of dropped) {
+    const event = read(value)
+    assert.equal(event.pendingConnect, null, JSON.stringify(value))
+    assert.equal(event.pendingConnectDropped, reason, JSON.stringify(value))
+  }
+})
+
+test('pendingConnect: extra keys inside the object are ignored and the pair is kept', () => {
+  const event = c.validateCatalogEvent(
+    withFields(upsert({ pendingApproval: true }), {
+      pendingConnect: { ...PENDING_CONNECT, scopes: ['repo'], future: { nested: true } },
+    }),
+  )
+  assert.equal(event.ok, true)
+  assert.deepEqual(event.event.pendingConnect, PENDING_CONNECT)
+  assert.equal(event.event.pendingConnectDropped, null)
+})
+
+test('pendingConnect with pendingApproval false is dropped and the event stays valid', () => {
+  const r = c.validateCatalogEvent(upsert({ pendingApproval: false, pendingConnect: PENDING_CONNECT }))
+  assert.equal(r.ok, true)
+  assert.equal(r.event.pendingConnect, null)
+  assert.equal(r.event.pendingConnectDropped, 'pending_connect_without_approval')
+})
+
+test('a throwing pendingConnect is dropped, not an invalid event', () => {
+  const event = upsert({ pendingApproval: true })
+  const hostile = {}
+  Object.defineProperty(hostile, 'mcpServerName', {
+    enumerable: true,
+    get() {
+      throw new Error('boom')
+    },
+  })
+  const r = c.validateCatalogEvent(withFields(event, { pendingConnect: hostile }))
+  assert.equal(r.ok, true)
+  assert.equal(r.event.pendingConnect, null)
+  assert.equal(r.event.pendingConnectDropped, 'pending_connect_exception')
+})
+
+test('an ingest batch and a rebuild page keep an event whose pendingConnect is invalid', () => {
+  const bad = withFields(upsert({ pendingApproval: true }, 1), {
+    pendingConnect: { mcpServerName: 'a\u0007', requestId: 'r' },
+  })
+  const good = upsert({ chatId: 'chat-2', pendingApproval: true, pendingConnect: PENDING_CONNECT }, 2)
+  const parsed = c.parseIngestBatch(batch([bad, good]))
+  assert.equal(parsed.ok, true)
+  assert.equal(parsed.batch.events[0].pendingConnect, null)
+  assert.equal(parsed.batch.events[0].pendingConnectDropped, 'invalid_pending_connect_server')
+  assert.deepEqual(parsed.batch.events[1].pendingConnect, PENDING_CONNECT)
+
+  const page = c.parseRebuildPhase({
+    phase: 'rows',
+    nonce: NONCE,
+    attempt: 1,
+    pageSeq: 0,
+    rows: [
+      { version: bad.version, sessionKey: bad.sessionKey, fields: bad.fields },
+      { version: good.version, sessionKey: good.sessionKey, fields: good.fields },
+    ],
+  })
+  assert.equal(page.ok, true)
+  assert.equal(page.phase.rowError, null)
+  assert.equal(page.phase.rows.length, 2)
+  assert.equal(page.phase.rows[0].pendingConnectDropped, 'invalid_pending_connect_server')
+})
+
+test('a delete ignores pendingConnect', () => {
+  const event = c.serializeCatalogEvent({ kind: 'delete', version: 3, session: session({ pendingConnect: PENDING_CONNECT }) })
+  assert.equal('pendingConnect' in event.fields, false)
+  const r = c.validateCatalogEvent(withFields(event, { pendingConnect: PENDING_CONNECT }))
+  assert.equal(r.ok, true)
+  assert.equal(r.event.pendingConnect, null)
+  assert.equal(r.event.pendingConnectDropped, null)
+})
+
+function readRow(overrides = {}) {
+  return {
+    hostRef: HOST,
+    chatId: 'chat-1',
+    title: null,
+    lastActivityAt: 1_700_000_000_123,
+    turnCount: 1,
+    messageCount: 2,
+    state: null,
+    activeTaskId: null,
+    pendingApproval: true,
+    ...overrides,
+  }
+}
+
+test('buildSessionCatalogPage -> parseSessionCatalogPage carries a valid pendingConnect', () => {
+  const page = c.buildSessionCatalogPage([readRow({ pendingConnect: PENDING_CONNECT })], { ...QUERY, limit: 1 })
+  assert.deepEqual(page.items[0].pendingConnect, PENDING_CONNECT)
+  const parsed = c.parseSessionCatalogPage(JSON.parse(JSON.stringify(page)))
+  assert.deepEqual(parsed, { ok: true, items: page.items, dropped: 0 })
+  // No pair, no key.
+  const plain = c.buildSessionCatalogPage([readRow({ pendingConnect: null })], { ...QUERY, limit: 1 })
+  assert.equal('pendingConnect' in plain.items[0], false)
+})
+
+test('buildItem omits an invalid pair, or one without pendingApproval, and still builds the page', () => {
+  const rows = [
+    readRow({ chatId: 'a', pendingConnect: { mcpServerName: 'bell\u0007', requestId: 'r' } }),
+    readRow({ chatId: 'b', pendingConnect: { mcpServerName: 's', requestId: null } }),
+    readRow({ chatId: 'c', pendingApproval: false, pendingConnect: PENDING_CONNECT }),
+    readRow({ chatId: 'd', pendingConnect: PENDING_CONNECT }),
+  ]
+  let page
+  assert.doesNotThrow(() => {
+    page = c.buildSessionCatalogPage(rows, { ...QUERY, limit: 10 })
+  })
+  assert.deepEqual(
+    page.items.map((item) => [item.chatId, item.pendingConnect ?? null]),
+    [
+      ['a', null],
+      ['b', null],
+      ['c', null],
+      ['d', PENDING_CONNECT],
+    ],
+  )
+})
+
+test('parseItem keeps the item and omits an invalid pendingConnect or one without pendingApproval true', () => {
+  const valid = c.buildSessionCatalogPage([readRow({ pendingConnect: PENDING_CONNECT })], { ...QUERY, limit: 1 })
+  const item = JSON.parse(JSON.stringify(valid.items[0]))
+  const variants = [
+    { ...item, pendingConnect: { mcpServerName: 'x'.repeat(254), requestId: 'r' } },
+    { ...item, pendingConnect: 'github' },
+    { ...item, pendingConnect: null },
+    { ...item, pendingApproval: false },
+  ]
+  const parsed = c.parseSessionCatalogPage({ items: variants })
+  assert.equal(parsed.ok, true)
+  assert.equal(parsed.dropped, 0)
+  assert.equal(parsed.items.length, variants.length)
+  for (const kept of parsed.items) assert.equal('pendingConnect' in kept, false)
+  // Extra keys inside the object are ignored on read as well.
+  const extra = c.parseSessionCatalogPage({ items: [{ ...item, pendingConnect: { ...PENDING_CONNECT, more: 1 } }] })
+  assert.deepEqual(extra.items[0].pendingConnect, PENDING_CONNECT)
+})
+
+test('pendingConnect drops invisible format characters in either field, not "__"', () => {
+  const formats = ['‮', '​', '‍', '⁦', '⁩', '﻿', '­']
+  for (const ch of formats) {
+    for (const [field, reason] of [
+      ['mcpServerName', 'invalid_pending_connect_server'],
+      ['requestId', 'invalid_pending_connect_request_id'],
+    ]) {
+      const value = { ...PENDING_CONNECT, [field]: `git${ch}hub` }
+      const r = c.validateCatalogEvent(withFields(upsert({ pendingApproval: true }), { pendingConnect: value }))
+      assert.equal(r.ok, true)
+      assert.equal(r.event.pendingConnect, null, `${field} U+${ch.codePointAt(0).toString(16)}`)
+      assert.equal(r.event.pendingConnectDropped, reason)
+      // The same rule on the read side: the item stays, the hint goes.
+      const page = c.buildSessionCatalogPage([readRow({ pendingConnect: value })], { ...QUERY, limit: 1 })
+      assert.equal('pendingConnect' in page.items[0], false)
+    }
+  }
+  const underscores = { mcpServerName: 'my__server', requestId: 'req__1' }
+  const kept = c.validateCatalogEvent(withFields(upsert({ pendingApproval: true }), { pendingConnect: underscores }))
+  assert.deepEqual(kept.event.pendingConnect, underscores)
+})
+
+test('pendingConnect reads each field once: the validated value is the one returned', () => {
+  let reads = 0
+  const shifty = {}
+  Object.defineProperty(shifty, 'mcpServerName', {
+    enumerable: true,
+    get() {
+      reads += 1
+      return reads === 1 ? 'github' : 'bell\u0007'
+    },
+  })
+  shifty.requestId = 'req-1'
+  const r = c.validateCatalogEvent(withFields(upsert({ pendingApproval: true }), { pendingConnect: shifty }))
+  assert.equal(r.ok, true)
+  assert.deepEqual(r.event.pendingConnect, { mcpServerName: 'github', requestId: 'req-1' })
+  assert.equal(reads, 1)
 })

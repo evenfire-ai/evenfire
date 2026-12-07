@@ -7,11 +7,14 @@
 import type Database from 'better-sqlite3'
 import { TaskExecutionBudget } from '../../agent/taskExecutionBudget'
 import { ConversationManager } from '../../core/conversation/conversation'
+import type { ConversationSessionSummary } from '../../core/conversation/conversationStore'
 import {
   type StoreHandle,
   makeSqliteStore,
 } from '../../core/conversation/persistence/__tests__/testHelpers'
-import type { Conversation, PendingApproval } from '../../core/types'
+import { SqliteConversationStore } from '../../core/conversation/persistence/sqliteConversationStore'
+import { buildConnectRequiredApproval } from '../../core/extensions/mcpApprovalGateController'
+import { type Conversation, ConversationState, type PendingApproval } from '../../core/types'
 import type { CatalogOutboxRow } from '../../db/worker/protocol'
 import { serializeSessionKey } from '../../session/types'
 
@@ -93,6 +96,89 @@ export function approvalFor(requestId: string): PendingApproval {
     tool_call_id: `tc-${requestId}`,
     context_snapshot: [],
   } as PendingApproval
+}
+
+/**
+ * A `connect_required` suspension as the tool-use loop builds it after a 401
+ * from an oauth mcp-server, with the budget the executor pauses on suspend.
+ */
+export function connectApprovalFor(mcpServerName: string): PendingApproval {
+  return {
+    ...buildConnectRequiredApproval(
+      { id: `tc-connect-${mcpServerName}`, name: `${mcpServerName}__search`, arguments: {} },
+      { mcpServerName }
+    ),
+    task_budget: new TaskExecutionBudget(600_000, 50).pause(),
+  }
+}
+
+export type PendingConnectView = { mcpServerName: string; requestId: string } | null
+
+/**
+ * What the desktop is shown for one session's pending connect, from the real
+ * list presenter. `hot` reads through the process cache, as the live host
+ * answers; `cold` uses a fresh store over the same worker, as after a restart
+ * before the cache warms up. The cold view presents the first pending row of
+ * the session whatever its task, so it still shows an orphan of an older task
+ * that the hot view (and the catalog) no longer present.
+ */
+export async function presentedPendingConnects(
+  h: CatalogHarness,
+  userId: string,
+  mode: 'hot' | 'cold'
+): Promise<Map<string, PendingConnectView>> {
+  const store =
+    mode === 'hot'
+      ? h.handle.store
+      : new SqliteConversationStore(h.handle.persistQueue, { cacheSize: 8 })
+  const summaries = await store.listSessionSummariesByPrefix(`${userId}:rpc:`)
+  return new Map(summaries.map(summary => [summary.key, pendingConnectOfSummary(summary)]))
+}
+
+/**
+ * The hot view keeps an expired card in memory after `sweep_expired` removed
+ * its row (the session cannot resolve it any more); the catalog follows the
+ * store there. A presented card counts only while its request still exists.
+ */
+export async function liveHotPendingConnects(
+  h: CatalogHarness,
+  userIds: readonly string[]
+): Promise<Map<string, PendingConnectView>> {
+  const live = new Set(
+    (
+      h.db.prepare('SELECT request_id FROM pending_approvals').all() as Array<{
+        request_id: string
+      }>
+    ).map(row => row.request_id)
+  )
+  const out = new Map<string, PendingConnectView>()
+  for (const userId of userIds) {
+    for (const [key, view] of await presentedPendingConnects(h, userId, 'hot')) {
+      out.set(key, view && live.has(view.requestId) ? view : null)
+    }
+  }
+  return out
+}
+
+export async function presentedPendingConnect(
+  h: CatalogHarness,
+  key: string,
+  userId: string,
+  mode: 'hot' | 'cold'
+): Promise<PendingConnectView> {
+  const presented = await presentedPendingConnects(h, userId, mode)
+  if (!presented.has(key)) throw new Error(`session ${key} is not presented`)
+  return presented.get(key) ?? null
+}
+
+/** The catalog carries the presented card only while it is a connect and the session awaits it. */
+function pendingConnectOfSummary(summary: ConversationSessionSummary): PendingConnectView {
+  const card = summary.pendingApproval
+  if (summary.state !== ConversationState.AwaitingApproval || card?.reason !== 'connect_required') {
+    return null
+  }
+  if (!card.mcpServerName) return null
+  return { mcpServerName: card.mcpServerName, requestId: card.request_id }
 }
 
 export function outboxRow(db: Database.Database, sessionId: string): CatalogOutboxRow | undefined {

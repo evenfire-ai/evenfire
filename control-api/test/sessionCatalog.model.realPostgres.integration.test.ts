@@ -36,6 +36,7 @@ import {
   type CatalogEventV1,
   type CatalogSessionInput,
   MAX_REBUILD_ROWS,
+  type PendingConnectV1,
   type RebuildError,
   type RebuildStatus,
   type SessionCatalogDbRow,
@@ -97,6 +98,7 @@ const PAGE = { maxItems: MAX_REBUILD_ROWS } as const
 const coverage = new Map<string, number>()
 const REQUIRED_COVERAGE = [
   'host truth checked',
+  'model: newer upsert clears a pendingConnect',
   'model: no row, already processed',
   'model: purge removes a tombstone',
   'model: snapshot row loses to a newer live row',
@@ -121,6 +123,7 @@ type Fields = {
   state: string | null
   activeTaskId: string | null
   pendingApproval: boolean
+  pendingConnect: PendingConnectV1 | null
 }
 
 type MRow = {
@@ -246,6 +249,7 @@ function fieldsOfParsed(e: {
   state: string | null
   activeTaskId: string | null
   pendingApproval: boolean
+  pendingConnect: PendingConnectV1 | null
 }): Fields {
   return {
     title: e.title,
@@ -256,6 +260,7 @@ function fieldsOfParsed(e: {
     state: e.state,
     activeTaskId: e.activeTaskId,
     pendingApproval: e.pendingApproval,
+    pendingConnect: e.pendingConnect,
   }
 }
 
@@ -311,6 +316,12 @@ function ingestOp(h: string, body: { hostEpoch: string; events: CatalogEventV1[]
             row.epoch = hostEpoch
             row.version = e.version
             if (e.kind === 'upsert') {
+              if (row.fields?.pendingConnect && !e.pendingConnect && !row.deleted) {
+                ctx.coverage = [
+                  ...((ctx.coverage as string[]) ?? []),
+                  'model: newer upsert clears a pendingConnect',
+                ]
+              }
               row.fields = fieldsOfParsed(e)
               row.deleted = false
             } else {
@@ -648,6 +659,7 @@ function rawFields(f: Fields) {
     state: f.state,
     activeTaskId: f.activeTaskId,
     pendingApproval: f.pendingApproval,
+    pendingConnect: f.pendingConnect,
   }
 }
 
@@ -769,6 +781,7 @@ function c7Of(
       state: s.fields.state,
       activeTaskId: s.fields.activeTaskId,
       pendingApproval: s.fields.pendingApproval,
+      pendingConnect: s.fields.pendingConnect,
     }))
     .sort((a, b) => {
       const ta = a.lastActivityAt as number
@@ -863,6 +876,7 @@ function sessionInput(hostRef: string, user: string, chat: string, f: Fields): C
     state: f.state,
     activeTaskId: f.activeTaskId,
     pendingApproval: f.pendingApproval,
+    pendingConnect: f.pendingConnect,
   }
 }
 
@@ -919,6 +933,15 @@ function fieldsFrom(seed: FieldSeed, version: number): Fields {
     state: [null, 'idle', 'running'][seed.state],
     activeTaskId: seed.task ? `task-${version}` : null,
     pendingApproval: seed.pending,
+    // Only with a pending approval, and tied to the version, so a pair that
+    // outlives the upsert that dropped it shows as a stale requestId.
+    pendingConnect:
+      seed.pending && seed.connect
+        ? {
+            mcpServerName: version % 2 === 0 ? 'github' : 'my__server',
+            requestId: `req-${version}`,
+          }
+        : null,
   }
 }
 
@@ -1414,6 +1437,7 @@ type FieldSeed = {
   state: number
   task: boolean
   pending: boolean
+  connect?: boolean
 }
 type ParKind =
   | 'publish'
@@ -2093,6 +2117,7 @@ const fieldSeed = fc.record({
   state: fc.integer({ min: 0, max: 2 }),
   task: fc.boolean(),
   pending: fc.boolean(),
+  connect: fc.boolean(),
 })
 const hideItems = fc.array(
   fc.record({ h, c: fc.integer({ min: 0, max: HIDE_CHATS.length - 1 }) }),
