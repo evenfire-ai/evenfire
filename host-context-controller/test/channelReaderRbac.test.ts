@@ -1068,3 +1068,138 @@ describe('CommunicationChannel SecretResolved condition', () => {
     expect(w.customApi.getNamespacedCustomObjectStatus).not.toHaveBeenCalled()
   })
 })
+
+describe('CommunicationChannel status write failures', () => {
+  const DECLINE = 'Host no longer admitted; skipping CommunicationChannel SecretResolved writes'
+  const statusCalls = (w: ReturnType<typeof createWorld>, verb: 'get' | 'patch', cc: string) =>
+    w.calls.filter(c => c === `${verb} status CommunicationChannel/${cc}`)
+  const failedWrites = () =>
+    warnLog.mock.calls.filter(
+      ([msg]) => msg === 'Failed to write CommunicationChannel SecretResolved condition'
+    )
+
+  function twoChannelWorld() {
+    const w = createWorld()
+    w.addChannel('c1', 'cred-a')
+    w.addChannel('c2', 'cred-b')
+    w.secrets.set('cred-a', { token: 'fixture-secret-data' })
+    w.secrets.set('cred-b', { token: 'fixture-secret-data' })
+    return w
+  }
+
+  // Makes every later admission check of this Host fail, as a newer Host
+  // spec observed by the watch would.
+  function supersede(w: ReturnType<typeof createWorld>) {
+    const newer = { ...w.host, generation: 2 }
+    w.reconciler.setResolveCurrentHost(name => (name === H ? newer : undefined))
+  }
+
+  it('a 422 once is retried on a fresh read', async () => {
+    const w = twoChannelWorld()
+    w.failNext('patch status CommunicationChannel/c1', apiError(422))
+
+    await w.reconciler.reconcile(w.host)
+
+    expect(statusCalls(w, 'get', 'c1')).toHaveLength(2)
+    expect(statusCalls(w, 'patch', 'c1')).toHaveLength(2)
+    expect(w.condition('c1')?.reason).toBe('SecretFound')
+  })
+
+  it('a CC deleted before its status read gets no patch', async () => {
+    const w = twoChannelWorld()
+    w.failNext('get status CommunicationChannel/c1', apiError(404))
+
+    await w.reconciler.reconcile(w.host)
+
+    expect(statusCalls(w, 'get', 'c1')).toHaveLength(1)
+    expect(statusCalls(w, 'patch', 'c1')).toEqual([])
+    expect(w.condition('c2')?.reason).toBe('SecretFound')
+  })
+
+  it.each([403, 500])(
+    'a %i on one patch is logged and leaves the reader result unchanged',
+    async code => {
+      // Reconcile: it resolves and writes the Deployment.
+      const w = twoChannelWorld()
+      w.failNext('patch status CommunicationChannel/c1', apiError(code))
+
+      await w.reconciler.reconcile(w.host)
+
+      expect(statusCalls(w, 'patch', 'c1')).toHaveLength(1)
+      expect(w.condition('c2')?.reason).toBe('SecretFound')
+      expect(w.writes('Deployment')).toEqual([`create Deployment/${READER}`])
+      expect(failedWrites()).toHaveLength(1)
+      expect(failedWrites()[0][1]).toMatchObject({ name: 'c1', code })
+
+      // Revision patch: the annotation patch is still sent.
+      w.calls.length = 0
+      warnLog.mockClear()
+      w.secrets.set('cred-a', { token: 'fixture-secret-data-rotated' })
+      w.failNext('patch status CommunicationChannel/c1', apiError(code))
+
+      await w.reconciler.patchChannelReaderRevisionAnnotation(H)
+
+      expect(statusCalls(w, 'patch', 'c1')).toHaveLength(1)
+      expect(w.writes('Deployment')).toEqual([`patch Deployment/${READER}`])
+      expect(failedWrites()).toHaveLength(1)
+      expect(failedWrites()[0][1]).toMatchObject({ name: 'c1', code })
+    }
+  )
+
+  it('a supersession inside the condition writes after a reader RBAC failure', async () => {
+    const w = twoChannelWorld()
+    channelReaderCredentialsUnavailable.set({ host: H }, 5)
+    const infoLog = vi.spyOn(HostContextLogger.prototype, 'info')
+    const latency = vi.spyOn(w.reconciler as any, 'observeReconcileLatency')
+    w.failNext(`create Role/${READER}`, apiError(500))
+    // The reconcile records the reader error after its last own admission
+    // check; a newer Host spec seen at that moment lands inside the
+    // condition writes.
+    const enqueue = (w.reconciler as any).enqueueControllerError.bind(w.reconciler)
+    const enqueueSpy = vi
+      .spyOn(w.reconciler as any, 'enqueueControllerError')
+      .mockImplementation((...args: unknown[]) => {
+        if (args[1] === 'channel_reader_reconcile_failed') supersede(w)
+        return enqueue(...args)
+      })
+
+    await expect(w.reconciler.reconcile(w.host)).rejects.toThrow(
+      `Failed to converge channel-reader resources for Host "${H}"`
+    )
+
+    expect(w.calls).toContain(`create Role/${READER}`)
+    expect(enqueueSpy.mock.calls.map(([, reason]) => reason)).toContain(
+      'channel_reader_reconcile_failed'
+    )
+    expect(infoLog.mock.calls.filter(([msg]) => msg === DECLINE)).toHaveLength(1)
+    expect(w.calls.filter(c => c.includes(' status CommunicationChannel/'))).toEqual([])
+    expect(await gauge()).toBe(5)
+    expect(latency.mock.calls.map(([, outcome]) => outcome)).toEqual(['error'])
+  })
+
+  it('a supersession inside the condition writes after a 404 revision patch', async () => {
+    const w = twoChannelWorld()
+    await w.reconciler.reconcile(w.host)
+    channelReaderCredentialsUnavailable.set({ host: H }, 5)
+    w.calls.length = 0
+    errorLog.mockClear()
+    const infoLog = vi.spyOn(HostContextLogger.prototype, 'info')
+    const patchDeployment = w.appsApi.patchNamespacedDeployment.getMockImplementation()!
+    w.appsApi.patchNamespacedDeployment.mockImplementation(async (req: Obj, ...rest: unknown[]) => {
+      if (req.namespace === NS && req.name === READER) {
+        w.calls.push(`patch Deployment/${READER}`)
+        supersede(w)
+        throw apiError(404)
+      }
+      return patchDeployment(req, ...rest)
+    })
+
+    await w.reconciler.patchChannelReaderRevisionAnnotation(H)
+
+    expect(w.calls).toContain(`patch Deployment/${READER}`)
+    expect(infoLog.mock.calls.filter(([msg]) => msg === DECLINE)).toHaveLength(1)
+    expect(w.calls.filter(c => c.includes(' status CommunicationChannel/'))).toEqual([])
+    expect(errorLog).not.toHaveBeenCalled()
+    expect(await gauge()).toBe(5)
+  })
+})
