@@ -1666,9 +1666,10 @@ describeRealPostgres('OIDC member sign-in on real PostgreSQL', () => {
       })
       const before = await watchedTables()
 
+      // Refused as removed: no confirmed restore brings the member back.
       expect(await signIn(fake, proof)).toEqual({
         status: 'refused',
-        reason: 'account_needs_attention',
+        reason: 'account_disabled',
       })
       expect(await watchedTables()).toEqual(before)
       expect(await userCount(email)).toBe(1)

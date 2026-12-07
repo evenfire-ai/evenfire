@@ -1,7 +1,18 @@
 import type { DbClient, DbTransactionClient } from '../../db.js'
+import { rootLogger } from '../../observability/logger.js'
 import type { OidcMemberSignInPolicy, OidcProviderConfiguration } from '../../oidc/configuration.js'
-import { evaluateOidcEligibility, oidcEmailState } from '../../oidc/memberEligibility.js'
+import {
+  evaluateOidcEligibility,
+  oidcEmailState,
+  oidcMailboxProof,
+} from '../../oidc/memberEligibility.js'
 import type { VerifiedOidcIdentityProof } from '../../oidc/protocol.js'
+import {
+  UserRestorationError,
+  findNewestQualifyingRestore,
+  findQualifyingRestore,
+  restoreRemovedMember,
+} from '../directory/userRestoration.js'
 
 export type OidcRefusalReason =
   | 'account_disabled'
@@ -38,9 +49,16 @@ export type OidcRefusal = Readonly<{
 
 /**
  * What a sign-in created. `byInvitation` is present, and true, only on an
- * account the invitation created while account creation is off.
+ * account the invitation created while account creation is off. `restored`
+ * is present only when the sign-in restored a removed member's own row (spec
+ * §5.6), and names the restore invitation, which the sign-in then accepts.
  */
-export type OidcCreatedRecords = { account: boolean; link: boolean; byInvitation?: true }
+export type OidcCreatedRecords = {
+  account: boolean
+  link: boolean
+  byInvitation?: true
+  restored?: Readonly<{ invitationId: string }>
+}
 
 export type OidcResolvedAccount = Readonly<{
   userId: string
@@ -62,6 +80,22 @@ export class OidcInvitationWithdrawnError extends Error {
   constructor() {
     super('The invitation was withdrawn while the OIDC sign-in waited on it')
     this.name = 'OidcInvitationWithdrawnError'
+  }
+}
+
+/**
+ * A restore that qualified at the sign-in's unlocked read no longer does under
+ * the invitation and record locks, or the restore itself found the member
+ * changed (`restore_conflict`): the record was cancelled, the invitation
+ * revoked, accepted or expired, or the member restored or removed again while
+ * the sign-in waited. Thrown inside the sign-in transaction only, so the
+ * transaction rolls back whole, the restore's writes and the connection record
+ * with it. `signInOidcMember` answers `account_disabled`.
+ */
+export class OidcRestoreWithdrawnError extends Error {
+  constructor() {
+    super('The restore was withdrawn while the OIDC sign-in waited on it')
+    this.name = 'OidcRestoreWithdrawnError'
   }
 }
 
@@ -153,6 +187,176 @@ async function insertLink(db: Query, identity: OidcIdentity, userId: string): Pr
 }
 
 /**
+ * The account's link under this connection: none, this identity's, or another
+ * subject's. Read under the user row lock: a parallel first sign-in for this
+ * subject may have linked it while this transaction waited.
+ */
+async function linkUnderConnection(
+  db: Query,
+  identity: OidcIdentity,
+  userId: string
+): Promise<'none' | 'this_identity' | 'other_identity'> {
+  const existing = await db.query(
+    `SELECT issuer, subject FROM user_oidc_links WHERE connection_id = $1 AND user_id = $2`,
+    [identity.connectionId, userId]
+  )
+  const link = existing.rows[0] as { issuer: string; subject: string } | undefined
+  if (!link) return 'none'
+  return link.issuer === identity.issuer && link.subject === identity.subject
+    ? 'this_identity'
+    : 'other_identity'
+}
+
+/** What an attempt brings to a removed member's restore (spec §5.6). */
+type RestoreAttempt = Readonly<{
+  proof: VerifiedOidcIdentityProof
+  policy: OidcMemberSignInPolicy
+  invitation: OidcInvitationContext | null
+  guest: boolean
+}>
+
+type QualifyingRestore = Readonly<{ id: string; invitationId: string }>
+
+/**
+ * Whether a pending restore record of this removed member qualifies (spec
+ * §5.6), read without a lock: the record is bound to the row's current
+ * lifecycle_version, and its invitation is a pending, unexpired member
+ * invitation to the stored address; with `invitationId`, that invitation.
+ * The same conditions findQualifyingRestore then checks under its locks.
+ */
+async function pendingRestoreQualifies(
+  db: Query,
+  user: LockedUser,
+  invitationId: string | null
+): Promise<boolean> {
+  const result = await db.query(
+    `SELECT 1
+       FROM user_restoration_operations r
+       JOIN invitations i ON i.id = r.invitation_id
+      WHERE r.target_user_id = $1::uuid
+        AND r.via = 'invitation'
+        AND r.status = 'pending'
+        AND r.retired_lifecycle_version = $2::bigint
+        AND ($4::uuid IS NULL OR r.invitation_id = $4::uuid)
+        AND i.purpose = 'member_invitation'
+        AND i.status = 'pending'
+        AND i.expires_at > now()
+        AND lower(i.email) = lower($3)
+      LIMIT 1`,
+    [user.id, String(user.lifecycle_version), user.email, invitationId]
+  )
+  return (result.rowCount ?? 0) > 0
+}
+
+/**
+ * The restore a Control admin confirmed that this attempt may complete for a
+ * removed member, whose row the caller holds locked (spec §5.6). Eligibility
+ * has already run, and the claim must be a verified email. From the
+ * invitation link: a restore of that invitation, sent to the stored address.
+ * From a plain sign-in: the member's newest restore, and only for a non-guest
+ * whose provider proves the mailbox (`email_verified` true, never Entra's
+ * domain-only `xms_edov`) of the stored address.
+ *
+ * Null when none qualifies at an unlocked read, so a refusal takes no lock.
+ * One that qualified there but no longer does under the invitation and record
+ * locks was withdrawn while the sign-in waited: OidcRestoreWithdrawnError.
+ */
+async function confirmedRestore(
+  db: Query,
+  user: LockedUser,
+  attempt: RestoreAttempt
+): Promise<QualifyingRestore | null> {
+  const { proof, policy, invitation, guest } = attempt
+  if (oidcEmailState(proof, policy, guest) !== 'verified') return null
+  let invitationId: string | null = null
+  if (invitation !== null) {
+    if (differsFromInvitation(invitation, user.email)) return null
+    invitationId = invitation.invitationId
+  } else {
+    const claimEmail = proof.attributes.email
+    if (guest || !oidcMailboxProof(proof) || claimEmail === undefined) return null
+    if (claimEmail.toLowerCase() !== user.email.toLowerCase()) return null
+  }
+  if (!(await pendingRestoreQualifies(db, user, invitationId))) return null
+  const member = { userId: user.id, lifecycleVersion: user.lifecycle_version, email: user.email }
+  const qualifying =
+    invitationId === null
+      ? await findNewestQualifyingRestore(db, member)
+      : await findQualifyingRestore(db, { ...member, invitationId })
+  if (qualifying === null) throw new OidcRestoreWithdrawnError()
+  return qualifying
+}
+
+/**
+ * Restores the removed member (spec §5.2, route `invitation`) and reads the
+ * row again under its lock: the restore advanced lifecycle_version, which the
+ * session or Desktop code must carry. The restore writes no team; the sign-in
+ * accepts the restore invitation next, which writes them.
+ */
+async function restoreConfirmed(
+  db: Query,
+  user: LockedUser,
+  restore: QualifyingRestore
+): Promise<LockedUser> {
+  try {
+    await restoreRemovedMember(db, {
+      via: 'invitation',
+      userId: user.id,
+      restoreOperationId: restore.id,
+      invitationId: restore.invitationId,
+    })
+  } catch (error) {
+    // The member changed under the locks the restore took again (spec §5.6
+    // "Concurrency"). Any other error propagates.
+    if (!(error instanceof UserRestorationError) || error.code !== 'restore_conflict') throw error
+    rootLogger.warn(
+      {
+        component: 'oidc_member_sign_in',
+        event: 'oidc_member_restore_conflict',
+        userId: user.id,
+        invitationId: restore.invitationId,
+        errorCode: error.code,
+      },
+      'the restore invitation no longer restores the removed member'
+    )
+    throw new OidcRestoreWithdrawnError()
+  }
+  const restored = await lockUserById(db, user.id)
+  if (!restored || restored.lifecycle_state !== 'active') {
+    throw new Error('OIDC restore did not leave the account active')
+  }
+  return restored
+}
+
+/**
+ * A removed member found by email, already locked. A guest's address is not
+ * proof that they own the removed account. Otherwise only a confirmed restore
+ * brings the member back, on the same row, and links this identity unless a
+ * parallel sign-in already did; a link to another subject refuses before the
+ * restore writes anything. Without one the member is told the account was
+ * removed (`account_disabled`), as a linked one is.
+ */
+async function resolveRemovedAccount(
+  db: Query,
+  user: LockedUser,
+  identity: OidcIdentity,
+  attempt: RestoreAttempt
+): Promise<OidcResolution> {
+  if (attempt.guest) return refused('account_needs_attention')
+  const restore = await confirmedRestore(db, user, attempt)
+  if (restore === null) return refused('account_disabled')
+  const link = await linkUnderConnection(db, identity, user.id)
+  if (link === 'other_identity') return refused('identity_conflict')
+  const restored = await restoreConfirmed(db, user, restore)
+  if (link === 'none') await insertLink(db, identity, restored.id)
+  return resolved(
+    restored,
+    { account: false, link: link === 'none', restored: { invitationId: restore.invitationId } },
+    attempt.guest
+  )
+}
+
+/**
  * Decides for one existing account found by email, already locked. The link
  * is re-read under the lock: a parallel first sign-in for this subject may
  * have linked it while this transaction waited.
@@ -161,20 +365,13 @@ async function resolveExistingAccount(
   db: Query,
   user: LockedUser,
   identity: OidcIdentity,
-  guest: boolean
+  attempt: RestoreAttempt
 ): Promise<OidcResolution> {
-  if (user.lifecycle_state !== 'active') return refused('account_needs_attention')
-  const existing = await db.query(
-    `SELECT issuer, subject FROM user_oidc_links WHERE connection_id = $1 AND user_id = $2`,
-    [identity.connectionId, user.id]
-  )
-  const link = existing.rows[0] as { issuer: string; subject: string } | undefined
-  if (link) {
-    if (link.issuer === identity.issuer && link.subject === identity.subject) {
-      return resolved(user, { account: false, link: false }, guest)
-    }
-    return refused('identity_conflict')
-  }
+  const { guest } = attempt
+  if (user.lifecycle_state !== 'active') return resolveRemovedAccount(db, user, identity, attempt)
+  const link = await linkUnderConnection(db, identity, user.id)
+  if (link === 'this_identity') return resolved(user, { account: false, link: false }, guest)
+  if (link === 'other_identity') return refused('identity_conflict')
   // A guest's address is not proof that they own a member account.
   if (guest) return refused('account_needs_attention')
   await insertLink(db, identity, user.id)
@@ -247,6 +444,15 @@ async function invitationQualifies(
  * `no_account`. If the invitation stops qualifying while the sign-in waits on
  * its lock, this throws OidcInvitationWithdrawnError, so the caller's
  * transaction rolls back whole.
+ *
+ * A removed (retired) member, linked or found by email, comes back only
+ * through a restore a Control admin confirmed (spec §5.6): from the restore
+ * invitation's link, or from a plain sign-in with a mailbox proof. The restore
+ * runs in this transaction, after eligibility and the email checks, and the
+ * account resolves with the row as the restore left it. Without one, a removed
+ * member is refused `account_disabled`; a guest found by email keeps
+ * `account_needs_attention`. A restore withdrawn while the sign-in waited
+ * throws OidcRestoreWithdrawnError.
  */
 export async function resolveOidcAccount(
   db: DbTransactionClient,
@@ -269,6 +475,7 @@ export async function resolveOidcAccount(
   const eligibility = evaluateOidcEligibility(proof, policy)
   if (!eligibility.eligible) return refused('not_eligible')
   const guest = eligibility.guest
+  const attempt: RestoreAttempt = { proof, policy, invitation, guest }
 
   if ((await ensureOidcConnection(db, provider)) === 'mismatch') {
     return refused('provider_configuration', 'connection_mismatch')
@@ -291,7 +498,19 @@ export async function resolveOidcAccount(
     const user = await lockUserById(db, linkedUserId)
     // The link's foreign key is ON DELETE RESTRICT, so its user always exists.
     if (!user) throw new Error('OIDC link references a missing user')
-    if (user.lifecycle_state !== 'active') return refused('account_disabled')
+    if (user.lifecycle_state !== 'active') {
+      // Removed: only a confirmed restore brings the member back. An
+      // invitation sent to another address restores nothing and is refused as
+      // removed, before the comparison below.
+      const restore = await confirmedRestore(db, user, attempt)
+      if (restore === null) return refused('account_disabled')
+      const restored = await restoreConfirmed(db, user, restore)
+      return resolved(
+        restored,
+        { account: false, link: false, restored: { invitationId: restore.invitationId } },
+        guest
+      )
+    }
     // A linked account resolves without the claim, so its stored email is compared.
     if (differsFromInvitation(invitation, user.email)) return refused('invitation_email_mismatch')
     return resolved(user, { account: false, link: false }, guest)
@@ -333,7 +552,7 @@ export async function resolveOidcAccount(
   )
   const candidates = matches.rows as LockedUser[]
   if (candidates.length > 1) return refused('account_needs_attention')
-  if (candidates.length === 1) return resolveExistingAccount(db, candidates[0]!, identity, guest)
+  if (candidates.length === 1) return resolveExistingAccount(db, candidates[0]!, identity, attempt)
 
   // Row 4: create the account. With creation off, only the invitation the
   // attempt came from may create it: the one account it was sent to.
@@ -369,7 +588,7 @@ export async function resolveOidcAccount(
   // A parallel transaction created this address first: decide as for an
   // existing account. That includes a password acceptance of this very
   // invitation, so the invitation no longer creates anything.
-  if ((inserted.rowCount ?? 0) === 0) return resolveExistingAccount(db, user, identity, guest)
+  if ((inserted.rowCount ?? 0) === 0) return resolveExistingAccount(db, user, identity, attempt)
   if (
     creatingInvitation !== null &&
     !(await invitationQualifies(db, creatingInvitation, 'for_update'))

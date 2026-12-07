@@ -5,6 +5,7 @@ import {
   evaluateOidcEligibility,
   memberPolicyEvidenceClaimNames,
   oidcEmailState,
+  oidcMailboxProof,
 } from '../src/oidc/memberEligibility.js'
 import type {
   OidcVerifiedClaimObservation,
@@ -588,5 +589,26 @@ describe('oidcEmailState', () => {
     ],
   ])('%s', (_name, input, pol, guest, expected) => {
     expect(oidcEmailState(input, pol, guest)).toBe(expected)
+  })
+})
+
+describe('oidcMailboxProof', () => {
+  it.each([
+    ['email_verified true', proof({ email_verified: present(true) }), true],
+    [
+      'email_verified true beside xms_edov true',
+      proof({ email_verified: present(true), xms_edov: present(true) }),
+      true,
+    ],
+    ['email_verified false', proof({ email_verified: present(false) }), false],
+    ['email_verified the string "true"', proof({ email_verified: present('true') }), false],
+    ['email_verified the number 1', proof({ email_verified: present(1) }), false],
+    ['email_verified missing', proof({ email_verified: missing }), false],
+    ['email_verified unsupported', proof({ email_verified: unsupported }), false],
+    ['email_verified absent from the evidence', proof({}), false],
+    // The Entra domain proof attests the domain, not the mailbox.
+    ['only xms_edov true', proof({ email_verified: missing, xms_edov: present(true) }), false],
+  ])('%s', (_name, input, expected) => {
+    expect(oidcMailboxProof(input)).toBe(expected)
   })
 })

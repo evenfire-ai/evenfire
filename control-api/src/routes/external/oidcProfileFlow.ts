@@ -648,6 +648,19 @@ export function createExternalOidcProfileFlowRouter(
         'OIDC member account created'
       )
     }
+    if (result.created.restored) {
+      // A removed member's own row, restored by a confirmed restore: from the
+      // restore invitation's link, or from a plain sign-in with a mailbox
+      // proof. Never the email, the invitation or the restore's reason.
+      logger.info(
+        {
+          event: 'oidc_member_account_restored',
+          ...member,
+          via: proof.signInContext?.kind === 'invitation' ? 'invitation_link' : 'plain_sign_in',
+        },
+        'OIDC member account restored'
+      )
+    }
     if (result.created.link) {
       logger.info({ event: 'oidc_member_link_created', ...member }, 'OIDC member link created')
     }

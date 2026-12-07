@@ -434,6 +434,67 @@ describe('Control API OIDC member sign-in completion', () => {
     )
   })
 
+  it.each([
+    ['invitation_link', 'invitation'],
+    ['plain_sign_in', 'plain'],
+  ] as const)(
+    'logs a restored account as %s, with the user id and no email',
+    async (via, attempt) => {
+      const signInMember = vi.fn().mockResolvedValue({
+        status: 'signed_in',
+        userId: 'user-restored',
+        token: 'session-token-fixture',
+        contract: 'v2',
+        created: {
+          account: false,
+          link: true,
+          restored: { invitationId: '7a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d' },
+        },
+        invitationsApplied: 1,
+      })
+      // An invitation attempt carries the invited address, so it is there to leak.
+      const attemptProof =
+        attempt === 'invitation'
+          ? {
+              ...proof,
+              signInContext: {
+                kind: 'invitation',
+                invitationId: '7a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d',
+                invitedEmail: 'restored@example.test',
+              },
+            }
+          : proof
+      const app = appFor(
+        { completeIdentityProofAttempt: vi.fn().mockResolvedValue(attemptProof) },
+        { memberSignIn: true, signInMember }
+      )
+
+      const response = await request(app)
+        .post(COMPLETE_PATH)
+        .set('x-request-id', 'request-fixture-restored')
+        .send(completeBody)
+
+      expect(response.status).toBe(200)
+      expect(response.body).toMatchObject({ outcome: 'member_signed_in', sessionContract: 'v2' })
+      const context = {
+        registrationId: provider.registrationId,
+        issuer: provider.issuer,
+        subjectFingerprint: expect.stringMatching(/^[0-9a-f]{16}$/),
+        userId: 'user-restored',
+        requestId: 'request-fixture-restored',
+      }
+      expect(flowLog.info.mock.calls.map(call => call[0])).toEqual([
+        { event: 'oidc_member_account_restored', ...context, via },
+        { event: 'oidc_member_link_created', ...context },
+        { event: 'oidc_member_invitation_applied', ...context, count: 1 },
+        { event: 'oidc_member_signed_in', ...context, sessionContract: 'v2' },
+      ])
+      expect(loggedText()).not.toMatch(
+        /session-token-fixture|opaque-provider-subject|member@example|restored@example/
+      )
+    }
+  )
+
   it('logs only the sign-in event for an existing linked member with no invitations', async () => {
     const signInMember = vi.fn().mockResolvedValue({
       status: 'signed_in',

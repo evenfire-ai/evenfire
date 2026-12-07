@@ -690,9 +690,11 @@ describeRealPostgres('OIDC account resolution on real PostgreSQL', () => {
       email: retiredEmail,
       email_verified: true,
     })
+    // A removed member without a confirmed restore sees the same answer as a
+    // linked one (spec §3 decision 7).
     expect(await resolve(defaultFake, retiredProof)).toEqual({
       status: 'refused',
-      reason: 'account_needs_attention',
+      reason: 'account_disabled',
     })
 
     expect(await watchedTables()).toEqual(before)
