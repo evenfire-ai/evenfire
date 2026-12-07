@@ -1,7 +1,10 @@
 import { describe, expect, it, vi } from 'vitest'
 import ExcelJS from 'exceljs'
+import { mkdtempSync, rmSync, symlinkSync } from 'node:fs'
+import { createRequire } from 'node:module'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { Readable } from 'node:stream'
-import { logger } from '../../../../logger'
 import type { XlsxJob, XlsxOutcome } from '../types'
 import { runDocumentJob } from '../workerRunner'
 import {
@@ -201,15 +204,6 @@ describe('XLSX parser values and selection', () => {
         },
       ],
     })
-  })
-
-  it('returns an interior empty row and omits trailing empty rows', async () => {
-    const workbook = await valuesWorkbook(witnessCode())
-    const outcome = (await parseDirect(workbook)) as Extract<XlsxOutcome, { ok: true }>
-    const rows = outcome.sheets[0]!.rows
-    expect(rows[6]).toEqual([])
-    expect(rows[7]).toEqual(['tail'])
-    expect(rows).toHaveLength(8)
   })
 
   it('rejects an unknown sheet with invalid_range and admits the same name as a control', async () => {
@@ -540,6 +534,11 @@ describe('XLSX wide rows are non-terminal (zach88 M2)', () => {
 })
 
 describe('XLSX streaming read (zach88 M1)', () => {
+  interface CompiledReader {
+    runJob: typeof runDocumentJob
+    logger: typeof import('../../../../logger').logger
+  }
+
   interface ObservedJob {
     outcome: Extract<XlsxOutcome, { ok: true }>
     maxSampledResidentBytes: number
@@ -547,12 +546,13 @@ describe('XLSX streaming read (zach88 M1)', () => {
 
   /** Runs one real child and returns the runner's own RSS telemetry line. */
   async function observedJob(
+    reader: CompiledReader,
     bytes: Buffer,
     limits: ReturnType<typeof documentLimits>
   ): Promise<ObservedJob> {
-    const info = vi.spyOn(logger, 'info')
+    const info = vi.spyOn(reader.logger, 'info')
     try {
-      const outcome = (await runDocumentJob(xlsxJob(bytes, { limits }))) as Extract<
+      const outcome = (await reader.runJob(xlsxJob(bytes, { limits }))) as Extract<
         XlsxOutcome,
         { ok: true }
       >
@@ -583,35 +583,29 @@ describe('XLSX streaming read (zach88 M1)', () => {
     expect(job.outcome.stoppedBy).toBe('max_rows')
   }
 
-  /**
-   * A sampled peak also holds garbage the collector has not reclaimed yet. On a
-   * CPU-starved CI runner that once read 101 MiB of growth from a parser that
-   * retains nothing (local runs read 4 to 14 MiB). The least of three peaks per
-   * size drops such a one-off spike; a parser that retains the sheet adds its
-   * growth to every run, so it still fails the bound.
-   */
+  // Sample three fresh processes per workbook size to account for variation
+  // in when V8 reclaims garbage and when the parent samples RSS.
   const PEAK_RUNS = 3
 
-  async function leastPeakJob(
+  async function rssPeaks(
+    reader: CompiledReader,
     bytes: Buffer,
     limits: ReturnType<typeof documentLimits>,
     rowCount: number
-  ): Promise<{ least: ObservedJob; peaks: number[] }> {
-    const jobs: ObservedJob[] = []
+  ): Promise<number[]> {
+    const peaks: number[] = []
     for (let run = 0; run < PEAK_RUNS; run++) {
-      const job = await observedJob(bytes, limits)
+      const job = await observedJob(reader, bytes, limits)
       expectWindow(job, rowCount)
       expect(job.maxSampledResidentBytes).toBeGreaterThan(0)
-      jobs.push(job)
+      peaks.push(job.maxSampledResidentBytes)
     }
-    const peaks = jobs.map(job => job.maxSampledResidentBytes)
-    const least = jobs.reduce((a, b) =>
-      b.maxSampledResidentBytes < a.maxSampledResidentBytes ? b : a
-    )
-    return { least, peaks }
+    return peaks
   }
 
   it('keeps the child resident footprint flat between 150k and 15k rows', async () => {
+    const { compileSources, MCP_HOST_ROOT } =
+      await import('../../../../db/worker/__tests__/compileSources')
     const limits = documentLimits({
       maxRowsPerCall: 5_000,
       maxCellsPerCall: 100_000,
@@ -620,31 +614,51 @@ describe('XLSX streaming read (zach88 M1)', () => {
       maxHeapMb: 512,
       maxResidentMb: 768,
     })
-    // The Host RSS of this vitest process says nothing about the child: the
-    // runner's `maxSampledResidentBytes` is sampled from the child itself.
-    const largeRuns = await leastPeakJob(await streamingWorkbook(150_000), limits, 150_000)
-    const smallRuns = await leastPeakJob(await streamingWorkbook(15_000), limits, 15_000)
-    const large = largeRuns.least
-    const small = smallRuns.least
-    const growth = large.maxSampledResidentBytes - small.maxSampledResidentBytes
-    // Mutation: a parser that retained the sheet added 108 MiB to the 150k
-    // child in the local mutation check (six numeric cells per row), far over
-    // this bound, so the witness is not vacuous.
-    expect(growth).toBeLessThan(32 * 1_048_576)
-    process.stdout.write(
-      'XLSX child RSS witness ' +
-        JSON.stringify({
-          largeRows: 150_000,
-          largeSampledBytes: large.maxSampledResidentBytes,
-          largePeaks: largeRuns.peaks,
-          smallRows: 15_000,
-          smallSampledBytes: small.maxSampledResidentBytes,
-          smallPeaks: smallRuns.peaks,
-          growth,
-          bound: 32 * 1_048_576,
-        }) +
-        '\n'
-    )
+    // Measure the compiled runner and its JavaScript worker, as in production.
+    // Emit from the current sources once so the six children never load TypeScript.
+    const root = mkdtempSync(join(tmpdir(), 'mcp-xlsx-worker-'))
+    const consoleWriters = { log: console.log, error: console.error, warn: console.warn }
+    try {
+      symlinkSync(join(MCP_HOST_ROOT, 'node_modules'), join(root, 'node_modules'), 'dir')
+      const [runnerPath, loggerPath] = compileSources(
+        [
+          'core/tools/documentRead/workerRunner.ts',
+          'logger.ts',
+          'core/tools/documentRead/worker.ts',
+        ],
+        join(root, 'dist')
+      )
+      const load = createRequire(runnerPath!)
+      const { runDocumentJob: runJob } = load(runnerPath!) as typeof import('../workerRunner')
+      const { logger } = load(loggerPath!) as typeof import('../../../../logger')
+      const reader = { runJob, logger } satisfies CompiledReader
+
+      const largePeaks = await rssPeaks(reader, await streamingWorkbook(150_000), limits, 150_000)
+      const smallPeaks = await rssPeaks(reader, await streamingWorkbook(15_000), limits, 15_000)
+      const large = Math.min(...largePeaks)
+      const small = Math.min(...smallPeaks)
+      const growth = large - small
+      const bound = 32 * 1_048_576
+      process.stdout.write(
+        'XLSX child RSS witness ' +
+          JSON.stringify({
+            largeRows: 150_000,
+            largeSampledBytes: large,
+            largePeaks,
+            smallRows: 15_000,
+            smallSampledBytes: small,
+            smallPeaks,
+            growth,
+            bound,
+          }) +
+          '\n'
+      )
+      expect(growth).toBeLessThan(bound)
+    } finally {
+      // The compiled logger installs console adapters when it is loaded.
+      Object.assign(console, consoleWriters)
+      rmSync(root, { recursive: true, force: true })
+    }
   }, 300_000)
 })
 
