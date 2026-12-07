@@ -162,6 +162,7 @@ type AdminUserRow = {
   teams?: unknown
   password_pending_from_accepted_invitation?: unknown
   lifecycle_state: string
+  retired_at?: Date | string | null
 }
 
 export type UserLifecycleState = 'active' | 'retired'
@@ -192,6 +193,7 @@ function mapAdminUserRow(row: AdminUserRow) {
     }),
     passwordPendingFromAcceptedInvitation: Boolean(row.password_pending_from_accepted_invitation),
     lifecycleState: userLifecycleState(row.lifecycle_state),
+    removedAt: row.retired_at ? new Date(row.retired_at).toISOString() : null,
   }
 }
 
@@ -201,6 +203,7 @@ const ADMIN_USER_SELECT = `SELECT u.id,
             u.picture,
             p.display_name,
             u.lifecycle_state,
+            u.retired_at,
             ca.id AS control_admin_id,
             COUNT(DISTINCT CASE WHEN tm.status = 'active' THEN tm.team_id END) AS active_team_count,
             COALESCE(
@@ -227,7 +230,7 @@ const ADMIN_USER_SELECT = `SELECT u.id,
   LEFT JOIN team_members tm ON tm.user_id = u.id
   LEFT JOIN teams t ON t.id = tm.team_id`
 
-const ADMIN_USER_GROUP_ORDER = `GROUP BY u.id, u.email, u.name, u.picture, p.display_name, u.lifecycle_state, ca.id
+const ADMIN_USER_GROUP_ORDER = `GROUP BY u.id, u.email, u.name, u.picture, p.display_name, u.lifecycle_state, u.retired_at, ca.id
   ORDER BY (u.lifecycle_state = 'active') DESC, u.email ASC`
 
 export async function createAdminUser(email: string, name: string) {
@@ -268,10 +271,12 @@ export async function createAdminUser(email: string, name: string) {
  * teams.
  * `includeRetired` is for `GET /admin/users`, whose
  * callers resolve stored user ids to names, and for the invitation guard: a
- * retired row still holds its address, and an invitation to it could never be
- * accepted. Each item carries its `lifecycleState`, so the guard can tell a
- * removed member's address from an active member's. Retired rows sort after
- * active ones, so the row cap never drops an active user for a retired one.
+ * retired row still holds its address, so an invitation to it is refused
+ * unless the Control admin confirms it as a restore. Each item carries its
+ * `lifecycleState` and `removedAt`, so the guard can tell a removed member's
+ * address from an active member's and say when the member was removed.
+ * Retired rows sort after active ones, so the row cap never drops an active
+ * user for a retired one.
  */
 export async function listUsers(
   searchQuery = '',

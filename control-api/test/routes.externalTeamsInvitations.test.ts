@@ -83,6 +83,24 @@ describe('legacy external team invitation responses', () => {
     expect(JSON.stringify(response.body)).not.toContain('synthetic-must-never-leave-control-api')
   })
 
+  it('answers 409 member_email_retired when a team admin invites a removed address', async () => {
+    directory.createManagedInvitationForUser.mockResolvedValueOnce({
+      error: 'member_email_retired',
+    })
+
+    await request(app())
+      .post('/external/teams/team-1/invitations')
+      .send({ email: 'removed@example.com', name: 'Removed', role: 'member' })
+      .expect(409, { error: 'member_email_retired' })
+
+    expect(directory.createManagedInvitationForUser).toHaveBeenCalledWith(
+      'manager-1',
+      'removed@example.com',
+      [{ teamId: 'team-1', role: 'member' }],
+      'Removed'
+    )
+  })
+
   it('lists team members without an added user quota', async () => {
     directory.listMembers.mockResolvedValue([])
     await request(app()).get('/external/teams/team-1/members').expect(200)

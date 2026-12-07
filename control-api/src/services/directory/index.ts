@@ -85,6 +85,7 @@ export {
   updateMemberRole,
   updateProfile,
 } from './membership.js'
+export type { InvitationRestoreConfirmation } from './membership.js'
 export {
   setInvitationPasswordForUser,
   setInvitationPasswordForEmail,

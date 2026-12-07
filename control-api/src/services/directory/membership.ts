@@ -30,6 +30,7 @@ import {
   roleCanDeleteMembers,
   roleCanInviteMembers,
 } from './types.js'
+import { insertPendingInvitationRestore } from './userRestoration.js'
 import { DesktopUserRetirementError, retireDesktopUser } from './users.js'
 
 export {
@@ -525,19 +526,42 @@ async function deliverAndActivateInvitation(
   )
 }
 
+/**
+ * A Control admin's confirmation that an invitation to a removed member's
+ * address restores that member when accepted (spec §5.5).
+ */
+export type InvitationRestoreConfirmation = {
+  controlAdminId: string
+  userId: string
+  reason: string
+}
+
 async function createInvitationForTeamsRecord(
   input: InvitationForTeamsInput,
-  options: { sendEmail: boolean }
+  options: { sendEmail: boolean; restore?: InvitationRestoreConfirmation }
 ) {
   cleanupStaleDraftInvitations().catch(() => undefined)
   const purpose = normalizeInvitationPurpose(input.purpose)
-  const inserted = await withTransaction(async db =>
-    insertInvitationForTeams(db, {
+  const restore = options.restore
+  const inserted = await withTransaction(async db => {
+    const invitation = await insertInvitationForTeams(db, {
       ...input,
       purpose,
       status: options.sendEmail ? 'draft' : 'pending',
     })
-  )
+    if (restore) {
+      // The pending restore record commits with the invitation or not at all.
+      // It locks the user row after the invitation insert; that new row is
+      // invisible to every other transaction until commit, so this cannot
+      // invert the user-then-invitation lock order of the acceptance paths.
+      await insertPendingInvitationRestore(db, {
+        ...restore,
+        invitationId: invitation.invitation.id,
+        teams: invitation.teams.map(team => ({ teamId: team.team_id, role: team.role })),
+      })
+    }
+    return invitation
+  })
 
   if (!options.sendEmail) {
     return invitationForTeamsResponse(inserted.invitation, inserted.teams)
@@ -550,7 +574,8 @@ export async function createInvitation(
   teamId: string | null | undefined,
   inviteeName: string,
   email: string,
-  role: InviteRole
+  role: InviteRole,
+  restore?: InvitationRestoreConfirmation
 ) {
   const normalizedRole = normalizeTeamRoleInput(role) || 'member'
   const normalizedTeamId = String(teamId || '').trim()
@@ -560,17 +585,24 @@ export async function createInvitation(
     purpose: 'member_invitation',
     teamAssignments: normalizedTeamId ? [{ teamId: normalizedTeamId, role: normalizedRole }] : [],
     fallbackRole: normalizedRole,
+    ...(restore ? { restore } : {}),
   })
 }
 
+/**
+ * With `restore`, a pending restore record for the removed member is inserted
+ * in the invitation's insert transaction (spec §5.5).
+ */
 export async function createInvitationForTeams(input: {
   inviteeName: string
   email: string
   teamAssignments?: readonly InvitationTeamAssignment[]
   purpose?: InvitationPurpose
   fallbackRole?: InviteRole
+  restore?: InvitationRestoreConfirmation
 }) {
-  return createInvitationForTeamsRecord(input, { sendEmail: true })
+  const { restore, ...invitation } = input
+  return createInvitationForTeamsRecord(invitation, { sendEmail: true, restore })
 }
 
 export async function createSilentInvitationForTeams(input: {
@@ -1337,6 +1369,26 @@ export async function createManagedInvitationForUser(
       if (!canManagerInviteAssignment(managerRoles.get(assignment.teamId), assignment.role)) {
         return { error: 'forbidden' as const }
       }
+    }
+
+    // Team admins never restore a removed member (spec §5.5), so a removed
+    // address is refused, after authority so a caller without it learns
+    // nothing about the address. FOR KEY SHARE waits for a removal or restore
+    // holding the row and keeps one from starting until this commits.
+    const invitees = await db.query(
+      `SELECT lifecycle_state
+         FROM users
+        WHERE lower(email) = $1
+        ORDER BY id
+        FOR KEY SHARE`,
+      [normalizedEmail]
+    )
+    if (
+      (invitees.rows as Array<{ lifecycle_state: string }>).some(
+        row => row.lifecycle_state === 'retired'
+      )
+    ) {
+      return { error: 'member_email_retired' as const }
     }
 
     return insertInvitationForTeams(db, {
