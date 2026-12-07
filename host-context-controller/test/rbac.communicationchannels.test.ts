@@ -89,7 +89,9 @@ describe('host-context-controller-channels-runtime Role manages per-Host reader 
 
   it('grants no escalate or bind verb on roles or rolebindings', () => {
     const role = loadChannelsRuntimeRole()
-    const rbacRules = role.rules.filter(r => r.apiGroups?.includes('rbac.authorization.k8s.io'))
+    const rbacRules = role.rules.filter(r =>
+      r.apiGroups?.some(group => group === 'rbac.authorization.k8s.io')
+    )
     expect(rbacRules.length).toBeGreaterThan(0)
     for (const rule of rbacRules) {
       expect(rule.verbs).not.toContain('escalate')
