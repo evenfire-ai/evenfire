@@ -10863,7 +10863,7 @@ describe('McpServerWatcher.startCommunicationChannelWatch', () => {
     const skipLine =
       '[K8s] CommunicationChannel cc-1 MODIFIED without a hostRef or credentials Secret change; no Host reconcile'
 
-    function ccWatcher() {
+    function ccWatcher({ realFleetRetry = false } = {}) {
       const watcher = new McpServerWatcher()
       markHostInventoryAuthoritative(watcher)
       const cache = (watcher as any).communicationChannels as Map<string, any>
@@ -10882,13 +10882,12 @@ describe('McpServerWatcher.startCommunicationChannelWatch', () => {
       const p2 = vi
         .spyOn(reconciler, 'patchChannelReaderRevisionAnnotation')
         .mockResolvedValue(undefined)
-      const fleetRetry = vi
-        .spyOn(watcher as any, 'requestHostFleetReconcile')
-        .mockResolvedValue(undefined)
+      const fleetRetry = vi.spyOn(watcher as any, 'requestHostFleetReconcile')
+      if (!realFleetRetry) fleetRetry.mockResolvedValue(undefined)
       const info = vi.spyOn(hccLogger, 'info')
       info.mockClear()
       const callback = (watcher as any).getCommunicationChannelWatchCallback()
-      return { cache, p1, p2, fleetRetry, info, callback }
+      return { cache, p1, p2, fleetRetry, info, callback, reconciler }
     }
 
     it('a status-only event runs no turn', async () => {
@@ -10966,6 +10965,29 @@ describe('McpServerWatcher.startCommunicationChannelWatch', () => {
       expect(p1).toHaveBeenCalledOnce()
       expect(p2).toHaveBeenCalledOnce()
       expect(fleetRetry).toHaveBeenCalledOnce()
+    })
+
+    it('the fleet retry a failed turn requested still runs after a skipped re-save', async () => {
+      const { p1, fleetRetry, info, callback, reconciler } = ccWatcher({ realFleetRetry: true })
+      const fleetPass = vi.spyOn(reconciler, 'reconcileHosts').mockResolvedValue(undefined)
+      p1.mockRejectedValueOnce(new Error('fixture reconcile failure'))
+
+      await callback('MODIFIED', {
+        metadata: { name: 'cc-1', namespace: 'channels' },
+        spec: { hostRef: 'h1', credentialsSecretRef: { name: 'cred-b' } },
+      })
+      expect(fleetRetry).toHaveBeenCalledOnce()
+      await callback('MODIFIED', {
+        metadata: { name: 'cc-1', namespace: 'channels' },
+        spec: { hostRef: 'h1', credentialsSecretRef: { name: 'cred-b' }, userIds: ['u-2'] },
+      })
+      expect(info.mock.calls.filter(([message]) => message === skipLine)).toHaveLength(1)
+      expect(p1).toHaveBeenCalledOnce()
+
+      await fleetRetry.mock.results[0].value
+
+      expect(fleetPass).toHaveBeenCalledOnce()
+      expect(fleetPass.mock.calls[0][0].map(host => host.name)).toEqual(['h1'])
     })
 
     it.each([
