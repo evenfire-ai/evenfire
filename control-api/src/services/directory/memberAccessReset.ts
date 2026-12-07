@@ -1,8 +1,12 @@
 import { randomUUID } from 'node:crypto'
 import type { DbClient } from '../../db.js'
+import {
+  type GfsAuditMutationParams,
+  auditMutation,
+  permissionsDetailRef,
+} from '../../gfs/grantAudit.js'
 import { deleteUserOAuthGrantsForUser } from '../../oauth/store.js'
 import { rootLogger } from '../../observability/logger.js'
-import { auditMutation, permissionsDetailRef, subjectKey } from '../../routes/gfs/grants.js'
 import {
   type ControlApiPermissionChange,
   appendControlApiPermissionEventsInTransaction,
@@ -36,7 +40,7 @@ export type MemberAccessResetResult = {
 }
 
 type GfsAuditActor = Pick<
-  Parameters<typeof auditMutation>[1],
+  GfsAuditMutationParams,
   'actorKey' | 'actorOnBehalfOf' | 'desktopUserId' | 'authoritySource'
 >
 
@@ -187,7 +191,8 @@ export async function revokeMemberAccessInTransaction(
   }
 
   const gfsActor = gfsAuditActor(input.actor)
-  const gfsTargetKey = subjectKey({ type: 'user', id: userId })
+  // The canonical `type:id` subject key (subjectKey in routes/gfs/grants.ts).
+  const gfsTargetKey = `user:${userId}`
   const revokeGfsRows = async (rows: DeletedGfsRow[], mutation: 'grant' | 'share') => {
     for (const row of rows) {
       const auditId = await auditMutation(db, {

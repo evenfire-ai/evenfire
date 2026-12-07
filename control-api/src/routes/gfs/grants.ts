@@ -1,8 +1,8 @@
 import type { Request, Router } from 'express'
-import { createHash } from 'node:crypto'
 import { config } from '../../config.js'
 import { type DbClient, pool, withTransaction } from '../../db.js'
 import type { ExternalGfsAuthority } from '../../gfs/externalAuthority.js'
+import { auditMutation, permissionsDetailRef } from '../../gfs/grantAudit.js'
 import { isValidHostSubjectId } from '../../gfs/hostSubject.js'
 import { asyncHandler } from '../../http/asyncHandler.js'
 import { requireAuthForControlUI } from '../../middleware/controlUIAuth.js'
@@ -525,65 +525,6 @@ export async function heldPermissions(
   return PERMISSIONS.filter(op => holds(op, resourceId, ancestors, grants, shares))
 }
 
-/**
- * Append one INSERT-only audit row. Mirrors gfsc DbAuditSink content hashing;
- * the full prev_hash→row_hash chaining is completed in P4-S02, so prev_hash is
- * left null here (each row still carries a tamper-evident content row_hash).
- */
-export async function auditMutation(
-  db: GrantsDb,
-  params: {
-    actorKey: string
-    targetKey: string
-    op: string
-    drive: string
-    resourceId: string
-    outcome: 'allowed' | 'denied'
-    requestId?: string
-    sourceIp?: string
-    actorOnBehalfOf?: string | null
-    desktopUserId?: string
-    authoritySource?: 'user-session' | 'linked-admin'
-  }
-): Promise<string | null> {
-  const gfsUri = `gfs://${params.drive}/${params.resourceId}`
-  const rowHash = createHash('sha256')
-    .update(
-      [
-        params.targetKey,
-        params.op,
-        gfsUri,
-        params.outcome,
-        params.actorOnBehalfOf === undefined ? params.actorKey : (params.actorOnBehalfOf ?? ''),
-        params.desktopUserId ?? '',
-        params.authoritySource ?? '',
-        params.requestId ?? '',
-      ].join(' ')
-    )
-    .digest('hex')
-  const result = await db.query(
-    `INSERT INTO gfs_audit
-       (subject, actor_on_behalf_of, op, gfs_uri, outcome, source_ip, request_id,
-        row_hash, desktop_user_id, authority_source)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::uuid, $10)
-     RETURNING sequence_no::text AS id`,
-    [
-      params.targetKey,
-      params.actorOnBehalfOf === undefined ? params.actorKey : params.actorOnBehalfOf,
-      params.op,
-      gfsUri,
-      params.outcome,
-      params.sourceIp ?? null,
-      params.requestId ?? null,
-      rowHash,
-      params.desktopUserId ?? null,
-      params.authoritySource ?? null,
-    ]
-  )
-  const row = result.rows[0] as { id?: unknown } | undefined
-  return row?.id === null || row?.id === undefined ? null : String(row.id)
-}
-
 export function parseSubject(value: unknown): GfsSubject {
   if (typeof value !== 'object' || value === null) {
     throw new GfsGrantError(400, 'subject_invalid')
@@ -732,10 +673,6 @@ function permissionEventSubject(subject: GfsSubject): ControlApiPermissionSubjec
     id: subjectKey(subject),
     principalKind,
   }
-}
-
-export function permissionsDetailRef(permissions: readonly string[]): string {
-  return `gfs_permissions/${[...new Set(permissions)].sort().join('.')}`
 }
 
 export async function appendGfsPermissionEvent(
