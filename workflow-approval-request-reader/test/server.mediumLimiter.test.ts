@@ -31,8 +31,8 @@ const TENANT_ID = 'fixture-tenant-1'
 const MCP_HOST_REF = 'sandbox-recipes/figure-d-recipe'
 const APPROVAL_ID = '99999999-8888-7777-6666-555555555555'
 // The Bot Framework token the mocked check accepts; any other header is refused.
-const AUTHENTICATED_TEAMS_HEADER = 'Bearer fixture-teams-token'
-const UNAUTHENTICATED_TEAMS_HEADER = 'Bearer fixture-forged-teams-token'
+const AUTHENTICATED_TEAMS_HEADER = 'Bearer fixture-teams-ok'
+const UNAUTHENTICATED_TEAMS_HEADER = 'Bearer fixture-teams-forged'
 const TELEGRAM_SECRET = 'fixture-telegram-secret'
 const WRONG_TELEGRAM_SECRET = 'fixture-wrong-telegram-secret'
 
