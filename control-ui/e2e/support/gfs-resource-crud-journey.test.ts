@@ -36,7 +36,7 @@ export async function exerciseGfsResourceCrudJourney({
     await page.context().grantPermissions(['clipboard-read', 'clipboard-write'], {
       origin: new URL(baseUi).origin,
     })
-    await expect(copyButton).toHaveAttribute('title', fixture.uri)
+    await expect(copyButton).toHaveAttribute('title', 'Copies a shareable EvenDrive link')
     await copyButton.click()
     await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe(fixture.uri)
     await actionsButton.click()

@@ -2642,7 +2642,6 @@ export function GfsBrowser(): React.JSX.Element {
   function folderMenuProps(folder: GfsChild) {
     return {
       resourceName: folder.name,
-      resourceUri: folder.gfsUri,
       onManage: () => openManage(folder),
       onCopyLink: () => void copyGfsUri(folder.gfsUri),
       onOpenLink: () => setOpenLinkOpen(true),
@@ -3205,7 +3204,6 @@ export function GfsBrowser(): React.JSX.Element {
                       >
                         <GfsResourceMenu
                           resourceName={child.name}
-                          resourceUri={child.gfsUri}
                           downloading={downloadingIds.has(child.resourceId)}
                           onManage={() => openManage(child)}
                           onPreview={

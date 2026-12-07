@@ -523,7 +523,7 @@ describe('GfsBrowser', () => {
     const shareMenu = screen.getByRole('menu', { name: 'Share options for readme.md' })
     expect(
       within(shareMenu).getByRole('menuitem', { name: 'Copy link' }).getAttribute('title')
-    ).toBe('gfs://main/r2')
+    ).toBe('Copies a shareable EvenDrive link')
     expect(mockApiGet).toHaveBeenCalledWith('/api/v1/gfs/tree', { drive: 'main' })
   })
 
