@@ -1892,7 +1892,9 @@ describe('HostReconciler — per-Host RBAC scaffolding', () => {
     rbacApi.createNamespacedRole.mockRejectedValueOnce({ code: 409 })
     // Race: the first absence is superseded by a conflicting creator.
     rbacApi.readNamespacedRole.mockRejectedValueOnce({ code: 404 })
-    rbacApi.readNamespacedRole.mockImplementation(async () => {
+    rbacApi.readNamespacedRole.mockImplementation(async ({ name }: { name: string }) => {
+      // Only the per-Host config-reader Role races here; the channel-reader Role is absent.
+      if (name !== 'host-alpha-host-config-reader') throw { code: 404 }
       const desired = rbacApi.createNamespacedRole.mock.calls[0][0].body as {
         metadata?: { labels?: Record<string, string> }
         rules?: Array<{ resources?: string[]; verbs?: string[]; resourceNames?: string[] }>
@@ -1931,14 +1933,21 @@ describe('HostReconciler — per-Host RBAC scaffolding', () => {
 
   it('replaces a live Role that has no rules (fail-open-to-write)', async () => {
     const { reconciler, rbacApi } = createReconciler()
-    rbacApi.createNamespacedRole.mockRejectedValueOnce({ code: 409 })
-    rbacApi.readNamespacedRole.mockResolvedValue({
-      metadata: {
-        name: 'host-alpha-host-config-reader',
-        namespace: 'mcp-host',
-        uid: 'role-uid',
-        resourceVersion: '7',
-      },
+    rbacApi.createNamespacedRole.mockImplementation(async ({ body }: { body: k8s.V1Role }) => {
+      if (body.metadata?.name === 'host-alpha-host-config-reader') throw { code: 409 }
+      return body
+    })
+    rbacApi.readNamespacedRole.mockImplementation(async ({ name }: { name: string }) => {
+      // Only the per-Host config-reader Role is live; the channel-reader Role is absent.
+      if (name !== 'host-alpha-host-config-reader') throw { code: 404 }
+      return {
+        metadata: {
+          name: 'host-alpha-host-config-reader',
+          namespace: 'mcp-host',
+          uid: 'role-uid',
+          resourceVersion: '7',
+        },
+      }
     })
 
     await reconciler.reconcile(makeHost({ spec: { secretRef: 'rotated-secret' } } as never))
@@ -1978,14 +1987,18 @@ describe('HostReconciler — per-Host RBAC scaffolding', () => {
 describe('buildChannelReaderDeployment', () => {
   it('returns Deployment with name channel-reader-<host>', () => {
     const { reconciler } = createReconciler()
-    const dep = (reconciler as any).buildChannelReaderDeployment(makeHost(), '')
+    const dep = (reconciler as any).buildChannelReaderDeployment(makeHost(), '', 0)
     expect(dep.metadata?.name).toBe('channel-reader-alpha-host')
     expect(dep.metadata?.namespace).toBe('channels')
   })
 
   it('sets management labels', () => {
     const { reconciler } = createReconciler()
-    const dep = (reconciler as any).buildChannelReaderDeployment(makeHost({ name: 'agent-a' }), '')
+    const dep = (reconciler as any).buildChannelReaderDeployment(
+      makeHost({ name: 'agent-a' }),
+      '',
+      0
+    )
     // app.kubernetes.io/name MUST be per-Host (channel-reader-<host>) to
     // avoid collision with the static Deployment's selector which matches
     // supersets (see comment in buildChannelReaderDeployment).
@@ -2004,14 +2017,18 @@ describe('buildChannelReaderDeployment', () => {
 
   it('sets CLERUM_HOST_REF env to the host name', () => {
     const { reconciler } = createReconciler()
-    const dep = (reconciler as any).buildChannelReaderDeployment(makeHost({ name: 'agent-a' }), '')
+    const dep = (reconciler as any).buildChannelReaderDeployment(
+      makeHost({ name: 'agent-a' }),
+      '',
+      0
+    )
     const env = dep.spec!.template!.spec!.containers[0].env!
     expect(env).toContainEqual({ name: 'CLERUM_HOST_REF', value: 'agent-a' })
   })
 
   it('injects CLERUM_NAMESPACE via downward API fieldRef metadata.namespace', () => {
     const { reconciler } = createReconciler()
-    const dep = (reconciler as any).buildChannelReaderDeployment(makeHost(), '')
+    const dep = (reconciler as any).buildChannelReaderDeployment(makeHost(), '', 0)
     const env = dep.spec!.template!.spec!.containers[0].env!
     expect(env).toContainEqual({
       name: 'CLERUM_NAMESPACE',
@@ -2021,7 +2038,7 @@ describe('buildChannelReaderDeployment', () => {
 
   it('does not inject direct control-api credentials into channel-reader', () => {
     const { reconciler } = createReconciler()
-    const dep = (reconciler as any).buildChannelReaderDeployment(makeHost(), '')
+    const dep = (reconciler as any).buildChannelReaderDeployment(makeHost(), '', 0)
     const env = dep.spec!.template!.spec!.containers[0].env!
     const envFrom = dep.spec!.template!.spec!.containers[0].envFrom ?? []
     const rendered = JSON.stringify({ env, envFrom })
@@ -2037,7 +2054,8 @@ describe('buildChannelReaderDeployment', () => {
     // (mcp-server here / mcp-host-<slug> in MCC), NOT the channels namespace.
     const dep = (reconciler as any).buildChannelReaderDeployment(
       makeHost({ name: 'agent-a', namespace: 'mcp-host-agent-a' }),
-      ''
+      '',
+      0
     )
     const env = dep.spec!.template!.spec!.containers[0].env!
     expect(env).toContainEqual({
@@ -2048,14 +2066,14 @@ describe('buildChannelReaderDeployment', () => {
 
   it('mounts envFrom on configMapRef clerum-channel-reader-config', () => {
     const { reconciler } = createReconciler()
-    const dep = (reconciler as any).buildChannelReaderDeployment(makeHost(), '')
+    const dep = (reconciler as any).buildChannelReaderDeployment(makeHost(), '', 0)
     const envFrom = dep.spec!.template!.spec!.containers[0].envFrom!
     expect(envFrom).toContainEqual({ configMapRef: { name: 'clerum-channel-reader-config' } })
   })
 
   it('sets clerum.io/credentials-revision annotation when revision is provided', () => {
     const { reconciler } = createReconciler()
-    const dep = (reconciler as any).buildChannelReaderDeployment(makeHost(), 'abc123')
+    const dep = (reconciler as any).buildChannelReaderDeployment(makeHost(), 'abc123', 0)
     expect(dep.spec?.template?.metadata?.annotations).toMatchObject({
       'clerum.io/credentials-revision': 'abc123',
     })
@@ -2063,14 +2081,14 @@ describe('buildChannelReaderDeployment', () => {
 
   it('omits credentials-revision annotation when revision is empty (initial create)', () => {
     const { reconciler } = createReconciler()
-    const dep = (reconciler as any).buildChannelReaderDeployment(makeHost(), '')
+    const dep = (reconciler as any).buildChannelReaderDeployment(makeHost(), '', 0)
     const ann = dep.spec?.template?.metadata?.annotations ?? {}
     expect(ann['clerum.io/credentials-revision']).toBeUndefined()
   })
 
   it('runs as non-root with read-only filesystem', () => {
     const { reconciler } = createReconciler()
-    const dep = (reconciler as any).buildChannelReaderDeployment(makeHost(), '')
+    const dep = (reconciler as any).buildChannelReaderDeployment(makeHost(), '', 0)
     const sc = dep.spec!.template!.spec!.containers[0].securityContext!
     expect(sc).toMatchObject({
       allowPrivilegeEscalation: false,
@@ -2085,7 +2103,7 @@ describe('buildChannelReaderDeployment', () => {
     // and seccompProfile=RuntimeDefault are required alongside the existing
     // allowPrivilegeEscalation/runAsNonRoot fields.
     const { reconciler } = createReconciler()
-    const dep = (reconciler as any).buildChannelReaderDeployment(makeHost(), '')
+    const dep = (reconciler as any).buildChannelReaderDeployment(makeHost(), '', 0)
     const sc = dep.spec!.template!.spec!.containers[0].securityContext!
     expect(sc).toMatchObject({
       allowPrivilegeEscalation: false,
@@ -2100,7 +2118,7 @@ describe('buildChannelReaderDeployment', () => {
 
   it('uses imagePullPolicy from config', () => {
     const { reconciler } = createReconciler()
-    const dep = (reconciler as any).buildChannelReaderDeployment(makeHost(), '')
+    const dep = (reconciler as any).buildChannelReaderDeployment(makeHost(), '', 0)
     expect(dep.spec!.template!.spec!.containers[0].imagePullPolicy).toBe('IfNotPresent')
   })
 
@@ -2108,7 +2126,7 @@ describe('buildChannelReaderDeployment', () => {
     // Channel-reader keeps its internal notification token path separate and no
     // longer receives per-host JWT files for direct mcp-host runtime calls.
     const { reconciler } = createReconciler()
-    const dep = (reconciler as any).buildChannelReaderDeployment(makeHost(), '')
+    const dep = (reconciler as any).buildChannelReaderDeployment(makeHost(), '', 0)
     const envNames = (dep.spec?.template?.spec?.containers?.[0]?.env ?? []).map(
       (e: { name: string }) => e.name
     )
@@ -2123,44 +2141,54 @@ describe('buildChannelReaderDeployment', () => {
     ).toEqual([])
   })
 
-  it('sets replicas to 0 when countCommunicationChannels returns 0 (default)', () => {
+  it('sets replicas to 0 when the Host has no CommunicationChannel', () => {
     const { reconciler } = createReconciler()
-    const dep = (reconciler as any).buildChannelReaderDeployment(makeHost(), '')
+    const dep = (reconciler as any).buildChannelReaderDeployment(makeHost(), '', 0)
     expect(dep.spec.replicas).toBe(0)
   })
 
-  it('sets replicas to 1 when countCommunicationChannels returns 1+', () => {
+  it('sets replicas to 1 when the Host has a CommunicationChannel', () => {
     const { reconciler } = createReconciler()
-    reconciler.setCountCommunicationChannels(() => 1)
-    const dep = (reconciler as any).buildChannelReaderDeployment(makeHost(), '')
+    const dep = (reconciler as any).buildChannelReaderDeployment(makeHost(), '', 1)
     expect(dep.spec.replicas).toBe(1)
   })
 
-  it('passes host.name to countCommunicationChannels (not a global sum)', () => {
-    // Regression guard: if the count was accidentally summed across hosts,
-    // alpha-host would see 5 instead of 3. The replica is still 1 either
-    // way, but the per-host count must be passed through faithfully so
-    // future metrics (clerum_channel_reader_replicas{host=}) remain
-    // host-scoped.
+  it('takes the reader inventory of the Host it is given (not a global list)', () => {
     const { reconciler } = createReconciler()
     const captured: string[] = []
-    reconciler.setCountCommunicationChannels(host => {
+    reconciler.setFindCommunicationChannelsByHostRef(host => {
       captured.push(host)
-      return host === 'alpha-host' ? 3 : 5
+      return host === 'alpha-host'
+        ? [
+            { name: 'cc-1', namespace: 'channels', spec: { hostRef: 'alpha-host' } },
+            {
+              name: 'cc-2',
+              namespace: 'channels',
+              spec: { hostRef: 'alpha-host', credentialsSecretRef: { name: 'sec-b' } },
+            },
+            {
+              name: 'cc-3',
+              namespace: 'channels',
+              spec: { hostRef: 'alpha-host', credentialsSecretRef: { name: 'sec-a' } },
+            },
+          ]
+        : []
     })
-    ;(reconciler as any).buildChannelReaderDeployment(makeHost(), '')
+    const snapshot = (reconciler as any).takeReaderSnapshot('alpha-host')
     expect(captured).toEqual(['alpha-host'])
+    expect(snapshot).toMatchObject({ ccCount: 3, secretNames: ['sec-a', 'sec-b'] })
   })
 })
 
 describe('reconcileChannelReaderDeployment', () => {
+  const NO_CHANNELS = { ccCount: 0, secretNames: [], channels: [] }
   it('creates Deployment when absent (createNamespacedDeployment succeeds)', async () => {
     const { reconciler, appsApi, coreApi } = createReconciler()
     appsApi.createNamespacedDeployment.mockResolvedValue({})
     appsApi.readNamespacedDeployment.mockRejectedValueOnce({ code: 404 })
     coreApi.readNamespacedSecret.mockRejectedValue({ code: 404 })
 
-    await (reconciler as any).reconcileChannelReaderDeployment(makeHost({ name: 'a' }))
+    await (reconciler as any).reconcileChannelReaderDeployment(makeHost({ name: 'a' }), NO_CHANNELS)
 
     expect(appsApi.createNamespacedDeployment).toHaveBeenCalledWith({
       namespace: 'channels',
@@ -2179,7 +2207,7 @@ describe('reconcileChannelReaderDeployment', () => {
     appsApi.replaceNamespacedDeployment.mockResolvedValue({})
     coreApi.readNamespacedSecret.mockRejectedValue({ code: 404 })
 
-    await (reconciler as any).reconcileChannelReaderDeployment(makeHost({ name: 'a' }))
+    await (reconciler as any).reconcileChannelReaderDeployment(makeHost({ name: 'a' }), NO_CHANNELS)
 
     expect(appsApi.replaceNamespacedDeployment).toHaveBeenCalledWith({
       name: 'channel-reader-a',
@@ -2194,7 +2222,7 @@ describe('reconcileChannelReaderDeployment', () => {
     const { reconciler, appsApi, coreApi } = createReconciler()
     const host = makeHost({ name: 'a' })
     const existing = structuredClone(
-      (reconciler as any).buildChannelReaderDeployment(host, '')
+      (reconciler as any).buildChannelReaderDeployment(host, '', 0)
     ) as k8s.V1Deployment
     const deploymentSpec = existing.spec
     if (!deploymentSpec?.template.spec) throw new Error('expected channel-reader PodSpec')
@@ -2253,7 +2281,7 @@ describe('reconcileChannelReaderDeployment', () => {
     appsApi.readNamespacedDeployment.mockResolvedValue(existing)
     coreApi.readNamespacedSecret.mockRejectedValue({ code: 404 })
 
-    await (reconciler as any).reconcileChannelReaderDeployment(host)
+    await (reconciler as any).reconcileChannelReaderDeployment(host, NO_CHANNELS)
 
     expect(appsApi.replaceNamespacedDeployment).not.toHaveBeenCalled()
   })
@@ -2262,7 +2290,7 @@ describe('reconcileChannelReaderDeployment', () => {
     const { reconciler, appsApi, coreApi } = createReconciler()
     const host = makeHost({ name: 'a' })
     const existing = structuredClone(
-      (reconciler as any).buildChannelReaderDeployment(host, '')
+      (reconciler as any).buildChannelReaderDeployment(host, '', 0)
     ) as k8s.V1Deployment
     existing.metadata = { ...existing.metadata, resourceVersion: '42' }
     existing.spec!.strategy = { type: 'Recreate' }
@@ -2271,7 +2299,7 @@ describe('reconcileChannelReaderDeployment', () => {
     appsApi.replaceNamespacedDeployment.mockResolvedValue({})
     coreApi.readNamespacedSecret.mockRejectedValue({ code: 404 })
 
-    await (reconciler as any).reconcileChannelReaderDeployment(host)
+    await (reconciler as any).reconcileChannelReaderDeployment(host, NO_CHANNELS)
 
     expect(appsApi.replaceNamespacedDeployment).toHaveBeenCalledOnce()
   })
@@ -2280,7 +2308,7 @@ describe('reconcileChannelReaderDeployment', () => {
     const { reconciler, appsApi, coreApi } = createReconciler()
     const host = makeHost({ name: 'a' })
     const existing = structuredClone(
-      (reconciler as any).buildChannelReaderDeployment(host, '')
+      (reconciler as any).buildChannelReaderDeployment(host, '', 0)
     ) as k8s.V1Deployment
     existing.metadata = { ...existing.metadata, resourceVersion: '42' }
     existing.spec!.template.metadata = {
@@ -2295,7 +2323,7 @@ describe('reconcileChannelReaderDeployment', () => {
     appsApi.replaceNamespacedDeployment.mockResolvedValue({})
     coreApi.readNamespacedSecret.mockRejectedValue({ code: 404 })
 
-    await (reconciler as any).reconcileChannelReaderDeployment(host)
+    await (reconciler as any).reconcileChannelReaderDeployment(host, NO_CHANNELS)
 
     expect(appsApi.replaceNamespacedDeployment).toHaveBeenCalledOnce()
     const replacement = appsApi.replaceNamespacedDeployment.mock.calls[0][0]
@@ -2312,12 +2340,12 @@ describe('reconcileChannelReaderDeployment', () => {
     const { reconciler, appsApi, coreApi } = createReconciler()
     const host = makeHost({ name: 'a' })
     const stale = structuredClone(
-      (reconciler as any).buildChannelReaderDeployment(host, '')
+      (reconciler as any).buildChannelReaderDeployment(host, '', 0)
     ) as k8s.V1Deployment
     stale.metadata = { ...stale.metadata, resourceVersion: '42' }
     stale.spec!.template.spec!.containers[0].image = 'clerum/channel-reader:stale'
     const converged = structuredClone(
-      (reconciler as any).buildChannelReaderDeployment(host, '')
+      (reconciler as any).buildChannelReaderDeployment(host, '', 0)
     ) as k8s.V1Deployment
     converged.metadata = { ...converged.metadata, resourceVersion: '43' }
 
@@ -2326,7 +2354,7 @@ describe('reconcileChannelReaderDeployment', () => {
     appsApi.replaceNamespacedDeployment.mockRejectedValueOnce({ code: 409 })
     coreApi.readNamespacedSecret.mockRejectedValue({ code: 404 })
 
-    await (reconciler as any).reconcileChannelReaderDeployment(host)
+    await (reconciler as any).reconcileChannelReaderDeployment(host, NO_CHANNELS)
 
     expect(appsApi.readNamespacedDeployment).toHaveBeenCalledTimes(2)
     expect(appsApi.replaceNamespacedDeployment).toHaveBeenCalledOnce()
@@ -2336,7 +2364,7 @@ describe('reconcileChannelReaderDeployment', () => {
     const { reconciler, appsApi, coreApi } = createReconciler()
     const host = makeHost({ name: 'a' })
     const stale = structuredClone(
-      (reconciler as any).buildChannelReaderDeployment(host, '')
+      (reconciler as any).buildChannelReaderDeployment(host, '', 0)
     ) as k8s.V1Deployment
     stale.metadata = { ...stale.metadata, resourceVersion: '42' }
     stale.spec!.template.spec!.containers[0].image = 'clerum/channel-reader:stale'
@@ -2352,9 +2380,9 @@ describe('reconcileChannelReaderDeployment', () => {
     appsApi.replaceNamespacedDeployment.mockRejectedValueOnce({ code: 409 })
     coreApi.readNamespacedSecret.mockRejectedValue({ code: 404 })
 
-    await expect((reconciler as any).reconcileChannelReaderDeployment(host)).rejects.toThrow(
-      /ownership changed to host "other-host"/
-    )
+    await expect(
+      (reconciler as any).reconcileChannelReaderDeployment(host, NO_CHANNELS)
+    ).rejects.toThrow(/ownership changed to host "other-host"/)
 
     expect(appsApi.replaceNamespacedDeployment).toHaveBeenCalledOnce()
   })
@@ -2366,16 +2394,14 @@ describe('reconcileChannelReaderDeployment', () => {
     coreApi.readNamespacedSecret.mockResolvedValue({
       data: { 'telegram-bot-token': Buffer.from('tok-1').toString('base64') },
     })
-    // Seed the CC cache so computeChannelReaderRevisionForHost finds a Secret ref
-    reconciler.setFindCommunicationChannelsByHostRef(() => [
-      {
-        name: 'cc-a',
-        namespace: 'channels',
-        spec: { hostRef: 'a', credentialsSecretRef: { name: 'channel-reader-a-credentials' } },
-      },
-    ])
-
-    await (reconciler as any).reconcileChannelReaderDeployment(makeHost({ name: 'a' }))
+    // The reader snapshot names the Secret the revision hashes.
+    await (reconciler as any).reconcileChannelReaderDeployment(makeHost({ name: 'a' }), {
+      ccCount: 1,
+      secretNames: ['channel-reader-a-credentials'],
+      channels: [
+        { name: 'cc-a', namespace: 'channels', secretName: 'channel-reader-a-credentials' },
+      ],
+    })
 
     const call = appsApi.createNamespacedDeployment.mock.calls[0][0]
     const ann = call.body.spec.template.metadata.annotations
@@ -2394,7 +2420,7 @@ describe('reconcileChannelReaderDeployment', () => {
     })
     coreApi.readNamespacedSecret.mockRejectedValue({ code: 404 })
 
-    await (reconciler as any).reconcileChannelReaderDeployment(makeHost({ name: 'a' }))
+    await (reconciler as any).reconcileChannelReaderDeployment(makeHost({ name: 'a' }), NO_CHANNELS)
 
     expect(appsApi.replaceNamespacedDeployment).not.toHaveBeenCalled()
   })
@@ -2405,7 +2431,7 @@ describe('reconcileChannelReaderDeployment', () => {
     appsApi.readNamespacedDeployment.mockRejectedValue({ code: 404 })
     coreApi.readNamespacedSecret.mockRejectedValue({ code: 404 })
     await expect(
-      (reconciler as any).reconcileChannelReaderDeployment(makeHost({ name: 'a' }))
+      (reconciler as any).reconcileChannelReaderDeployment(makeHost({ name: 'a' }), NO_CHANNELS)
     ).rejects.toMatchObject({ code: 404 })
     expect(appsApi.replaceNamespacedDeployment).not.toHaveBeenCalled()
   })
@@ -2418,7 +2444,11 @@ describe('reconcile / reconcileDelete with channel-reader', () => {
       .spyOn(reconciler as any, 'reconcileChannelReaderDeployment')
       .mockResolvedValue(undefined)
     await reconciler.reconcile(makeHost({ name: 'a' }))
-    expect(spy).toHaveBeenCalledWith(expect.objectContaining({ name: 'a' }), expect.any(Function))
+    expect(spy).toHaveBeenCalledWith(
+      expect.objectContaining({ name: 'a' }),
+      { ccCount: 0, secretNames: [], channels: [] },
+      expect.any(Function)
+    )
   })
 
   it('reconcileDelete(name, ns) deletes channel-reader-<name> Deployment in channels ns', async () => {
@@ -2780,64 +2810,18 @@ describe('resolveWorkflowControlScopes (F25)', () => {
   })
 })
 
-// ── B2: CC cache-sync gate on replica decision ─────────────────────────────
-describe('buildChannelReaderDeployment — B2 CC cache-sync gate', () => {
-  it('sets replicas to 1 when cache is synced and CC count is 1', () => {
-    // When the CC cache has completed its initial list and the host has 1+ CCs,
-    // the Deployment should be created with replicas=1.
+describe('buildChannelReaderDeployment replicas', () => {
+  it('derives replicas from the channel count it is given', () => {
     const { reconciler } = createReconciler()
-    reconciler.setCountCommunicationChannels(() => 1)
-    reconciler.setIsCommunicationChannelCacheSynced(() => true)
-    const dep = (reconciler as any).buildChannelReaderDeployment(makeHost(), '', undefined)
-    expect(dep.spec.replicas).toBe(1)
-  })
-
-  it('preserves replicas=1 when cache is NOT synced and an existing Deployment has replicas=1', () => {
-    // When the CC cache is still empty (startup / load failure) AND we know the
-    // existing Deployment had replicas=1, we MUST NOT scale to 0 — the channel-reader
-    // is live and scaling it down would drop inbound messages.
-    const { reconciler } = createReconciler()
-    // ccCacheSyncedFn returns false (unsynced)
-    reconciler.setIsCommunicationChannelCacheSynced(() => false)
-    // countCommunicationChannels returns 0 (cache empty)
-    reconciler.setCountCommunicationChannels(() => 0)
-    const dep = (reconciler as any).buildChannelReaderDeployment(makeHost(), '', 1)
-    expect(dep.spec.replicas).toBe(1)
-  })
-})
-
-describe('reconcileChannelReaderDeployment — B2: preserve replicas on unsynced cache (409 path)', () => {
-  it('keeps replicas=1 on the replace body when cache is unsynced and existing Deployment has replicas=1', async () => {
-    // Scenario: HCC restarts mid-flight. CC cache is still loading (unsynced).
-    // The existing live Deployment has replicas=1 (channel-reader is running).
-    // reconcileChannelReaderDeployment must NOT scale it to 0.
-    const { reconciler, appsApi, coreApi } = createReconciler()
-
-    // Force the 409 → read-existing → replace path
-    appsApi.createNamespacedDeployment.mockRejectedValue({ code: 409 })
-    appsApi.readNamespacedDeployment.mockResolvedValue({
-      metadata: {
-        name: 'channel-reader-a',
-        namespace: 'channels',
-        resourceVersion: '77',
-        labels: { 'clerum.io/host': 'a' },
-      },
-      spec: { replicas: 1 },
-    })
-    appsApi.replaceNamespacedDeployment.mockResolvedValue({})
-    coreApi.readNamespacedSecret.mockRejectedValue({ code: 404 })
-
-    // CC cache is unsynced; count returns 0
-    reconciler.setIsCommunicationChannelCacheSynced(() => false)
-    reconciler.setCountCommunicationChannels(() => 0)
-
-    await (reconciler as any).reconcileChannelReaderDeployment(makeHost({ name: 'a' }))
-
-    // The replace call body must carry replicas=1, not 0
-    expect(appsApi.replaceNamespacedDeployment).toHaveBeenCalledOnce()
-    const replaceBody = appsApi.replaceNamespacedDeployment.mock.calls[0][0]
-      .body as k8s.V1Deployment
-    expect(replaceBody.spec?.replicas).toBe(1)
+    expect((reconciler as any).buildChannelReaderDeployment(makeHost(), '', 1).spec.replicas).toBe(
+      1
+    )
+    expect((reconciler as any).buildChannelReaderDeployment(makeHost(), '', 3).spec.replicas).toBe(
+      1
+    )
+    expect((reconciler as any).buildChannelReaderDeployment(makeHost(), '', 0).spec.replicas).toBe(
+      0
+    )
   })
 })
 

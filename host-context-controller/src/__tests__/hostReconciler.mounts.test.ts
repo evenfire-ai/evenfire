@@ -1368,6 +1368,8 @@ describe('HostReconciler.reconcile — uses resolveContextMounts', () => {
         })),
         replaceNamespacedRole: vi.fn(async ({ body }) => body),
         createNamespacedRoleBinding: vi.fn(),
+        // The API server always returns roleRef; the channel-reader binding
+        // carries its own ServiceAccount as subject.
         readNamespacedRoleBinding: vi.fn(async ({ name, namespace }) => ({
           metadata: {
             name,
@@ -1379,6 +1381,10 @@ describe('HostReconciler.reconcile — uses resolveContextMounts', () => {
               'clerum.io/managed-by': 'host-context-controller',
             },
           },
+          roleRef: { apiGroup: 'rbac.authorization.k8s.io', kind: 'Role', name },
+          ...(name.startsWith('channel-reader-')
+            ? { subjects: [{ kind: 'ServiceAccount', name, namespace }] }
+            : {}),
         })),
       } as unknown as k8s.RbacAuthorizationV1Api,
       networkingApi: {
@@ -1534,6 +1540,8 @@ describe('HostReconciler.reconcile — uses resolveContextMounts', () => {
         })),
         replaceNamespacedRole: vi.fn(async ({ body }) => body),
         createNamespacedRoleBinding: vi.fn(),
+        // The API server always returns roleRef; the channel-reader binding
+        // carries its own ServiceAccount as subject.
         readNamespacedRoleBinding: vi.fn(async ({ name, namespace }) => ({
           metadata: {
             name,
@@ -1545,6 +1553,10 @@ describe('HostReconciler.reconcile — uses resolveContextMounts', () => {
               'clerum.io/managed-by': 'host-context-controller',
             },
           },
+          roleRef: { apiGroup: 'rbac.authorization.k8s.io', kind: 'Role', name },
+          ...(name.startsWith('channel-reader-')
+            ? { subjects: [{ kind: 'ServiceAccount', name, namespace }] }
+            : {}),
         })),
       } as unknown as k8s.RbacAuthorizationV1Api,
       networkingApi: networkingApi as unknown as k8s.NetworkingV1Api,

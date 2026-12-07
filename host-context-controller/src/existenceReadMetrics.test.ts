@@ -46,6 +46,18 @@ const readExclusions: Record<string, readonly [number, string]> = {
     1,
     'Ownership before deletion',
   ],
+  'hostReconciler.ts::deleteHostRuntimeResources::readNamespacedRoleBinding': [
+    1,
+    'Ownership before deletion',
+  ],
+  'hostReconciler.ts::deleteHostRuntimeResources::readNamespacedRole': [
+    1,
+    'Ownership before deletion',
+  ],
+  'hostReconciler.ts::deleteHostRuntimeResources::readNamespacedServiceAccount': [
+    1,
+    'Ownership before deletion',
+  ],
   'hostReconciler.ts::deleteMcpHostRuntimeTokenSecret::readNamespacedSecret': [
     1,
     'Ownership before deletion',
@@ -198,7 +210,7 @@ function readProductionSources(): Record<string, string> {
 function assertReadInventory(sources: Record<string, string>): void {
   const expectedWrapped: Record<string, number> = {
     'utils.ts': 1,
-    'hostReconciler.ts': 9,
+    'hostReconciler.ts': 12,
     'reconciler.ts': 3,
     'llmHookReconciler.ts': 3,
     'sharedFileSystemReconciler.ts': 3,
@@ -266,8 +278,8 @@ function assertReadInventory(sources: Record<string, string>): void {
     expect(reason.length, id).toBeGreaterThan(0)
     expect(excluded[id], `Stale or changed read exclusion: ${id}`).toBe(count)
   }
-  expect(Object.values(wrapped).reduce((sum, count) => sum + count, 0)).toBe(26)
-  expect(Object.values(excluded).reduce((sum, count) => sum + count, 0)).toBe(47)
+  expect(Object.values(wrapped).reduce((sum, count) => sum + count, 0)).toBe(29)
+  expect(Object.values(excluded).reduce((sum, count) => sum + count, 0)).toBe(50)
 }
 
 it('classifies every direct dot-property production SDK read as observed or explicitly excluded', () => {
