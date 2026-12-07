@@ -1,9 +1,22 @@
 // @vitest-environment jsdom
 import React from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { cleanup, fireEvent, render, screen } from '@testing-library/react'
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { SidebarNav } from '../SidebarNav'
+import type { FileExplorerTreeProps } from '../SidebarNav/FileExplorerTree/types'
 import type { SidebarNavProps } from '../SidebarNav/types'
+
+const renameChat = vi.hoisted(() => vi.fn())
+const sidebarNavChatState = vi.hoisted(() => ({
+  latestChatSessions: [] as Array<{
+    agentRef: string
+    id: string
+    title: string
+    remote?: boolean
+  }>,
+  agentDisplayByName: {} as Record<string, string>,
+  select: vi.fn(),
+}))
 
 // SidebarNav pulls from four contexts. Mock each module so we only render
 // the logo block without standing up real providers, and so we never hit the
@@ -18,8 +31,9 @@ vi.mock('@contexts/AuthContext', () => ({
 vi.mock('@contexts/ChatListContext', () => ({
   useChatListContext: () => ({
     activeChatId: null,
-    latestChatSessions: [],
+    latestChatSessions: sidebarNavChatState.latestChatSessions,
     latestChatSessionsLoading: false,
+    sessionStateByChatKey: {},
   }),
 }))
 vi.mock('@contexts/AgentChatActionsContext', () => ({
@@ -27,26 +41,65 @@ vi.mock('@contexts/AgentChatActionsContext', () => ({
     captureChatDeleteFence: vi.fn(async () => {
       throw new Error('no delete target')
     }),
-    handleRenameChatForAgent: vi.fn(),
+    handleRenameChatForAgent: renameChat,
     handleDeleteChatForAgent: vi.fn(),
   }),
 }))
 vi.mock('@contexts/NavigationContext', () => ({
   useNavigationContext: () => ({
     selectedAgent: null,
-    handleSelectChatAgent: vi.fn(),
+    handleSelectChatAgent: sidebarNavChatState.select,
+  }),
+}))
+// The real hook reads the access catalog through TanStack Query.
+vi.mock('@hooks/domain/useAgentsDataController', () => ({
+  useAgentsDataController: () => ({
+    agentDisplayByName: sidebarNavChatState.agentDisplayByName,
   }),
 }))
 // The real tree pulls TanStack Query and GFS contexts; the sidebar tests only
 // care that revealing it flips the explorer open, not what it renders.
 vi.mock('../SidebarNav/FileExplorerTree', () => ({
-  FileExplorerTree: () => <div data-testid="file-explorer-tree" />,
+  FileExplorerTree: ({ onOpenFolder, onOpenPreview }: FileExplorerTreeProps) => (
+    <div data-testid="file-explorer-tree">
+      <button data-testid="file-tree-open-folder" onClick={() => onOpenFolder('gfs://main/folder')}>
+        Open folder
+      </button>
+      <button
+        data-testid="file-tree-open-preview"
+        onClick={() =>
+          onOpenPreview({
+            bytes: 12,
+            gfsUri: 'gfs://main/readme.md',
+            kind: 'markdown',
+            name: 'readme.md',
+          })
+        }
+      >
+        Open preview
+      </button>
+    </div>
+  ),
 }))
 
 function baseProps(overrides: Partial<SidebarNavProps> = {}): SidebarNavProps {
   return {
     navItem: 'chat',
     collapsed: false,
+    compactMode: false,
+    compactMenuOpen: false,
+    onCompactMenuOpenChange: vi.fn(),
+    resize: {
+      width: 328,
+      maxWidth: 460,
+      cancelActiveDrag: vi.fn(),
+      onPointerDown: vi.fn(),
+      onPointerMove: vi.fn(),
+      onPointerUp: vi.fn(),
+      onPointerCancel: vi.fn(),
+      onLostPointerCapture: vi.fn(),
+      onKeyDown: vi.fn(),
+    },
     activeSandboxUiApp: null,
     availableSandboxUiApps: [],
     onCollapsedChange: vi.fn(),
@@ -63,6 +116,8 @@ function baseProps(overrides: Partial<SidebarNavProps> = {}): SidebarNavProps {
 describe('SidebarNav logo', () => {
   beforeEach(() => {
     vi.clearAllMocks()
+    sidebarNavChatState.latestChatSessions = []
+    sidebarNavChatState.agentDisplayByName = {}
     // jsdom does not implement matchMedia; SidebarNav reads it to detect the
     // mobile viewport. Stub it as a non-matching desktop viewport.
     if (!window.matchMedia) {
@@ -85,6 +140,40 @@ describe('SidebarNav logo', () => {
 
   afterEach(() => {
     cleanup()
+  })
+
+  it.each(['Enter', 'Escape'])('returns focus to the renamed session options after %s', key => {
+    sidebarNavChatState.latestChatSessions = [
+      { agentRef: 'alpha', id: 'one', title: 'First' },
+      { agentRef: 'alpha', id: 'two', title: 'Second' },
+    ]
+    render(<SidebarNav {...baseProps()} />)
+    fireEvent.click(screen.getByRole('button', { name: 'Session options for First' }))
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Rename' }))
+    const input = screen.getByRole('textbox', { name: 'Rename session' })
+    expect(document.activeElement).toBe(input)
+    fireEvent.keyDown(input, { key })
+    expect(document.activeElement).toBe(
+      screen.getByRole('button', { name: 'Session options for First' })
+    )
+  })
+
+  it('rejects malformed session identities before dispatching a rename', async () => {
+    sidebarNavChatState.latestChatSessions = [{ agentRef: 'alpha', id: '', title: 'Broken' }]
+    const pushToast = vi.fn()
+    render(<SidebarNav {...baseProps({ pushToast })} />)
+    fireEvent.click(screen.getByRole('button', { name: 'Session options for Broken' }))
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Rename' }))
+    const input = screen.getByRole('textbox', { name: 'Rename session' })
+    fireEvent.change(input, { target: { value: 'Updated' } })
+    fireEvent.keyDown(input, { key: 'Enter' })
+    await waitFor(() =>
+      expect(pushToast).toHaveBeenCalledWith('Could not rename the session.', 'error')
+    )
+    expect(renameChat).not.toHaveBeenCalled()
+    expect(
+      (screen.getByRole('textbox', { name: 'Rename session' }) as HTMLInputElement).value
+    ).toBe('Updated')
   })
 
   it('renders both theme lockup variants when expanded', () => {
@@ -157,7 +246,7 @@ describe('SidebarNav logo', () => {
     expect(onCollapsedChange).toHaveBeenCalledWith(true)
   })
 
-  it('routes a controlled palette request through the mobile drawer behavior', () => {
+  it('routes a controlled palette request through the compact overlay behavior', () => {
     vi.spyOn(window, 'matchMedia').mockImplementation(
       query =>
         ({
@@ -173,13 +262,375 @@ describe('SidebarNav logo', () => {
     )
     const onCollapsedChange = vi.fn()
     const { container, rerender } = render(
-      <SidebarNav {...baseProps({ onCollapsedChange, toggleRequestId: 0 })} />
+      <SidebarNav {...baseProps({ compactMode: true, onCollapsedChange, toggleRequestId: 0 })} />
     )
 
-    rerender(<SidebarNav {...baseProps({ onCollapsedChange, toggleRequestId: 1 })} />)
+    const onCompactMenuOpenChange = vi.fn()
+    rerender(
+      <SidebarNav
+        {...baseProps({
+          compactMode: true,
+          onCollapsedChange,
+          onCompactMenuOpenChange,
+          toggleRequestId: 1,
+        })}
+      />
+    )
 
-    expect(container.querySelector('.left-nav')?.classList.contains('mobile-open')).toBe(true)
+    expect(onCompactMenuOpenChange).toHaveBeenCalledWith(true)
+    expect(container.querySelector('.left-nav')?.classList.contains('compact-open')).toBe(false)
     expect(onCollapsedChange).not.toHaveBeenCalled()
+  })
+
+  it('closes the compact overlay on Escape and restores the prior body scroll style', () => {
+    document.body.style.overflow = 'clip'
+    const onCompactMenuOpenChange = vi.fn()
+    const props = baseProps({
+      compactMode: true,
+      compactMenuOpen: true,
+      onCompactMenuOpenChange,
+    })
+    const { rerender } = render(<SidebarNav {...props} />)
+
+    expect(
+      screen.getByRole('navigation').closest('aside')?.classList.contains('compact-open')
+    ).toBe(true)
+    expect(document.body.style.overflow).toBe('hidden')
+    fireEvent.keyDown(document, { key: 'Escape' })
+    expect(onCompactMenuOpenChange).toHaveBeenCalledWith(false, undefined)
+
+    rerender(<SidebarNav {...props} compactMenuOpen={false} />)
+    expect(document.body.style.overflow).toBe('clip')
+    document.body.style.overflow = ''
+  })
+
+  it('closes the compact overlay after navigation', () => {
+    const onSelect = vi.fn()
+    const onCompactMenuOpenChange = vi.fn()
+    render(
+      <SidebarNav
+        {...baseProps({
+          compactMode: true,
+          compactMenuOpen: true,
+          onCompactMenuOpenChange,
+          onSelect,
+        })}
+      />
+    )
+
+    fireEvent.click(screen.getByTestId('nav-files'))
+    expect(onSelect).toHaveBeenCalledWith('files')
+    expect(onCompactMenuOpenChange).toHaveBeenCalledWith(false, undefined)
+  })
+
+  it('clears local and mirrored compact Settings state on the explicit close control', () => {
+    const onCompactMenuOpenChange = vi.fn()
+    const onSettingsMenuOpenChange = vi.fn()
+    const { container } = render(
+      <SidebarNav
+        {...baseProps({
+          compactMode: true,
+          compactMenuOpen: true,
+          onCompactMenuOpenChange,
+          onSettingsMenuOpenChange,
+        })}
+      />
+    )
+
+    const settings = screen.getByTestId('nav-settings-menu')
+    fireEvent.click(settings)
+    expect(settings.getAttribute('aria-expanded')).toBe('true')
+    expect(document.querySelector('.sidebar-settings-menu')).toBeTruthy()
+    expect(onSettingsMenuOpenChange).toHaveBeenLastCalledWith(true)
+
+    fireEvent.click(container.querySelector('.sidebar-compact-close') as HTMLElement)
+
+    expect(onCompactMenuOpenChange).toHaveBeenCalledWith(false, undefined)
+    expect(onSettingsMenuOpenChange).toHaveBeenLastCalledWith(false)
+    expect(settings.getAttribute('aria-expanded')).toBe('false')
+    expect(document.querySelector('.sidebar-settings-menu')).toBeNull()
+  })
+
+  it.each([
+    ['Escape', 'escape'],
+    ['the sidebar shortcut', 'shortcut'],
+    ['ordinary route selection', 'route'],
+    ['New Chat', 'new-chat'],
+    ['session selection', 'session'],
+    ['app selection', 'app'],
+    ['folder opening', 'folder'],
+    ['preview opening', 'preview'],
+    ['logout', 'logout'],
+  ] as const)('clears local and mirrored compact Settings state on %s', (_label, producer) => {
+    const onCompactMenuOpenChange = vi.fn()
+    const onSettingsMenuOpenChange = vi.fn()
+    const onSelect = vi.fn()
+    const onNewChat = vi.fn()
+    const onOpenSandboxUiApp = vi.fn()
+    const onOpenFilesSection = vi.fn()
+    const onOpenPreviewSection = vi.fn()
+    const app = {
+      appRef: 'sandbox-recipes/alpha',
+      label: 'Alpha',
+      defaultPath: '/',
+    }
+    if (producer === 'session') {
+      sidebarNavChatState.latestChatSessions = [
+        { agentRef: 'agent-x', id: 'chat-1', title: 'Saved chat' },
+      ]
+    }
+    const props = baseProps({
+      navItem: producer === 'folder' || producer === 'preview' ? 'files' : 'chat',
+      compactMode: true,
+      compactMenuOpen: true,
+      onCompactMenuOpenChange,
+      onSettingsMenuOpenChange,
+      onSelect,
+      onNewChat,
+      onOpenSandboxUiApp,
+      onOpenFilesSection,
+      onOpenPreviewSection,
+      availableSandboxUiApps: producer === 'app' ? [app] : [],
+      toggleRequestId: 0,
+    })
+    const { rerender } = render(<SidebarNav {...props} />)
+    const settingsTrigger = screen.getByTestId('nav-settings-menu')
+    fireEvent.click(settingsTrigger)
+    expect(document.querySelector('.sidebar-settings-menu')).not.toBeNull()
+    expect(settingsTrigger.getAttribute('aria-expanded')).toBe('true')
+    expect(onSettingsMenuOpenChange).toHaveBeenLastCalledWith(true)
+
+    switch (producer) {
+      case 'escape':
+        fireEvent.keyDown(document, { key: 'Escape' })
+        break
+      case 'shortcut':
+        rerender(<SidebarNav {...props} toggleRequestId={1} />)
+        break
+      case 'route':
+        fireEvent.click(screen.getByTestId('nav-agents'))
+        break
+      case 'new-chat':
+        fireEvent.click(screen.getByTestId('nav-new-chat'))
+        break
+      case 'session':
+        fireEvent.click(screen.getByRole('button', { name: 'Open Saved chat' }))
+        break
+      case 'app':
+        fireEvent.click(screen.getByRole('button', { name: 'Open Alpha' }))
+        break
+      case 'folder':
+      case 'preview':
+        fireEvent.click(screen.getByTestId('nav-files-explorer-toggle'))
+        fireEvent.click(
+          screen.getByTestId(
+            producer === 'folder' ? 'file-tree-open-folder' : 'file-tree-open-preview'
+          )
+        )
+        break
+      case 'logout':
+        fireEvent.click(screen.getByTestId('logout-btn'))
+        break
+    }
+
+    expect(document.querySelector('.sidebar-settings-menu')).toBeNull()
+    expect(settingsTrigger.getAttribute('aria-expanded')).toBe('false')
+    expect(onSettingsMenuOpenChange).toHaveBeenLastCalledWith(false)
+    expect(onCompactMenuOpenChange).toHaveBeenLastCalledWith(
+      false,
+      producer === 'new-chat' ? 'preserve-destination-focus' : undefined
+    )
+    if (producer === 'route') expect(onSelect).toHaveBeenCalledWith('agents')
+    if (producer === 'new-chat') expect(onNewChat).toHaveBeenCalledOnce()
+    if (producer === 'app') expect(onOpenSandboxUiApp).toHaveBeenCalledWith(app)
+    if (producer === 'folder') expect(onOpenFilesSection).toHaveBeenCalledOnce()
+    if (producer === 'preview') expect(onOpenPreviewSection).toHaveBeenCalledOnce()
+  })
+
+  it('disambiguates duplicate agent and session names and retains identity on refresh', () => {
+    sidebarNavChatState.latestChatSessions = [
+      { agentRef: 'support', id: 'chat-1', title: 'Task' },
+      { agentRef: 'support-prod', id: 'chat-2', title: 'Task' },
+      { agentRef: 'support', id: 'chat-3', title: 'Task' },
+    ]
+    sidebarNavChatState.agentDisplayByName = { support: 'Support', 'support-prod': 'Support' }
+    const view = render(<SidebarNav {...baseProps()} />)
+    for (const name of [
+      'Task (Support (support) · chat-1)',
+      'Task (Support (support-prod) · chat-2)',
+      'Task (Support (support) · chat-3)',
+    ]) {
+      fireEvent.click(screen.getByRole('button', { name: `Open ${name}` }))
+    }
+    expect(
+      sidebarNavChatState.select.mock.calls.map(([ref, options]) => [ref, options.chatId])
+    ).toEqual([
+      ['support', 'chat-1'],
+      ['support-prod', 'chat-2'],
+      ['support', 'chat-3'],
+    ])
+    sidebarNavChatState.agentDisplayByName = { support: 'Renamed', 'support-prod': 'Production' }
+    view.rerender(<SidebarNav {...baseProps()} />)
+    fireEvent.click(screen.getByRole('button', { name: 'Open Task (Renamed · chat-3)' }))
+    expect(sidebarNavChatState.select).toHaveBeenLastCalledWith(
+      'support',
+      expect.objectContaining({ chatId: 'chat-3' })
+    )
+    expect(
+      screen
+        .getAllByTestId('latest-session-row')
+        .map(row => [row.getAttribute('data-agent-ref'), row.getAttribute('data-chat-id')])
+    ).toEqual([
+      ['support', 'chat-1'],
+      ['support-prod', 'chat-2'],
+      ['support', 'chat-3'],
+    ])
+  })
+
+  it('keeps composed session names distinct from legitimate titles resembling generated labels', () => {
+    sidebarNavChatState.latestChatSessions = [
+      { agentRef: 'support', id: 'chat-1', title: 'Task' },
+      { agentRef: 'support', id: 'chat-2', title: 'Task' },
+      { agentRef: 'other', id: 'chat-3', title: 'Task (Support · chat-1)' },
+      { agentRef: 'other', id: 'chat-4', title: 'Task · Support · chat-1' },
+    ]
+    sidebarNavChatState.agentDisplayByName = { support: 'Support', other: 'Other' }
+    render(<SidebarNav {...baseProps()} />)
+    const rows = screen.getAllByTestId('latest-session-row')
+    const names = rows.map(row =>
+      row.querySelector('.nav-latest-session__main')!.getAttribute('aria-label')
+    )
+    expect(new Set(names).size).toBe(4)
+    expect(rows[0]!.querySelector('.nav-latest-session__agent')!.textContent).toBe(
+      'Support · chat-1; 2'
+    )
+    for (const name of names) fireEvent.click(screen.getByRole('button', { name: name! }))
+    expect(
+      sidebarNavChatState.select.mock.calls.map(([ref, options]) => [ref, options.chatId])
+    ).toEqual([
+      ['support', 'chat-1'],
+      ['support', 'chat-2'],
+      ['other', 'chat-3'],
+      ['other', 'chat-4'],
+    ])
+  })
+
+  it('labels a session row with the agent display name, falling back to its ref', () => {
+    sidebarNavChatState.latestChatSessions = [
+      { agentRef: 'product-agent', id: 'chat-1', title: 'Task Management' },
+      { agentRef: 'profits', id: 'chat-2', title: 'Slack Agents Task' },
+    ]
+    sidebarNavChatState.agentDisplayByName = { 'product-agent': 'Product Agent' }
+    render(<SidebarNav {...baseProps()} />)
+
+    const rows = screen.getAllByTestId('latest-session-row')
+    expect(rows.map(row => row.querySelector('.nav-latest-session__agent')?.textContent)).toEqual([
+      'Product Agent',
+      'profits',
+    ])
+    // The label is presentation only: the row still addresses the agent by ref.
+    expect(rows.map(row => row.getAttribute('data-agent-ref'))).toEqual([
+      'product-agent',
+      'profits',
+    ])
+  })
+
+  it('clears a desktop Settings submenu when compact mode begins with navigation closed', () => {
+    const onCompactMenuOpenChange = vi.fn()
+    const onSettingsMenuOpenChange = vi.fn()
+    const props = baseProps({ onCompactMenuOpenChange, onSettingsMenuOpenChange })
+    const { rerender } = render(<SidebarNav {...props} />)
+    const settingsTrigger = screen.getByTestId('nav-settings-menu')
+    fireEvent.click(settingsTrigger)
+    expect(document.querySelector('.sidebar-settings-menu')).not.toBeNull()
+
+    rerender(<SidebarNav {...props} compactMode compactMenuOpen={false} />)
+
+    expect(document.querySelector('.sidebar-settings-menu')).toBeNull()
+    expect(screen.getByTestId('nav-settings-menu').getAttribute('aria-expanded')).toBe('false')
+    expect(onSettingsMenuOpenChange).toHaveBeenLastCalledWith(false)
+    expect(onCompactMenuOpenChange).not.toHaveBeenCalled()
+  })
+
+  it('shows expanded navigation in compact mode without changing the desktop collapse preference', () => {
+    const onCollapsedChange = vi.fn()
+    const { container } = render(
+      <SidebarNav
+        {...baseProps({ collapsed: true, compactMode: true, compactMenuOpen: true })}
+        onCollapsedChange={onCollapsedChange}
+      />
+    )
+
+    expect(container.querySelector('.left-nav')?.classList.contains('collapsed')).toBe(false)
+    expect(screen.getByTestId('nav-new-chat')).toBeTruthy()
+    expect(onCollapsedChange).not.toHaveBeenCalled()
+  })
+
+  it('closes the compact overlay when starting a new chat', () => {
+    const onCompactMenuOpenChange = vi.fn()
+    const onNewChat = vi.fn()
+    render(
+      <SidebarNav
+        {...baseProps({
+          compactMode: true,
+          compactMenuOpen: true,
+          onCompactMenuOpenChange,
+          onNewChat,
+        })}
+      />
+    )
+
+    fireEvent.click(screen.getByTestId('nav-new-chat'))
+
+    expect(onNewChat).toHaveBeenCalledOnce()
+    expect(onCompactMenuOpenChange).toHaveBeenCalledWith(false, 'preserve-destination-focus')
+  })
+
+  it('closes the compact overlay after opening a file-tree folder', () => {
+    const onCompactMenuOpenChange = vi.fn()
+    const onOpenFilesSection = vi.fn()
+    const props = baseProps({
+      navItem: 'files',
+      compactMode: true,
+      compactMenuOpen: true,
+      onCompactMenuOpenChange,
+      onOpenFilesSection,
+    })
+    const { rerender } = render(<SidebarNav {...props} />)
+
+    fireEvent.click(screen.getByTestId('nav-files'))
+    rerender(<SidebarNav {...props} />)
+    onCompactMenuOpenChange.mockClear()
+    fireEvent.click(screen.getByTestId('file-tree-open-folder'))
+
+    expect(onOpenFilesSection).toHaveBeenCalledWith('gfs://main/folder')
+    expect(onCompactMenuOpenChange).toHaveBeenCalledWith(false, undefined)
+  })
+
+  it('closes the compact overlay after opening a file-tree preview', () => {
+    const onCompactMenuOpenChange = vi.fn()
+    const onOpenPreviewSection = vi.fn()
+    const props = baseProps({
+      navItem: 'files',
+      compactMode: true,
+      compactMenuOpen: true,
+      onCompactMenuOpenChange,
+      onOpenPreviewSection,
+    })
+    const { rerender } = render(<SidebarNav {...props} />)
+
+    fireEvent.click(screen.getByTestId('nav-files'))
+    rerender(<SidebarNav {...props} />)
+    onCompactMenuOpenChange.mockClear()
+    fireEvent.click(screen.getByTestId('file-tree-open-preview'))
+
+    expect(onOpenPreviewSection).toHaveBeenCalledWith({
+      bytes: 12,
+      gfsUri: 'gfs://main/readme.md',
+      kind: 'markdown',
+      name: 'readme.md',
+    })
+    expect(onCompactMenuOpenChange).toHaveBeenCalledWith(false, undefined)
   })
 })
 

@@ -22,12 +22,12 @@ import {
   effectiveAgentNamesForAccess,
 } from '@lib/agentAccessCompatibility'
 import { getAgentDisplayName } from '@lib/agentName'
+import { describeRetiredMemberInvitationError } from '@lib/invitationError'
 import { InviteMemberDialog } from '../../../../components/InviteMemberDialog'
 import { IconUsers } from '../../../../components/Sidebar/icons'
 import { IconMoreHorizontal, IconX } from '../../../../components/icons'
 import {
   AdminTeamPendingInvitation,
-  ContextResource,
   HostResource,
   TeamMember,
   addAdminTeamMember,
@@ -191,7 +191,6 @@ export default function TeamDetailsPage() {
   const [agentSearchQuery, setAgentSearchQuery] = useState('')
 
   const [availableContextIds, setAvailableContextIds] = useState<string[]>([])
-  const [contextResources, setContextResources] = useState<ContextResource[]>([])
   const [assignedContextIds, setAssignedContextIds] = useState<string[]>([])
   const [deletedContextIds, setDeletedContextIds] = useState<string[]>([])
   const [hosts, setHosts] = useState<HostResource[]>([])
@@ -212,17 +211,14 @@ export default function TeamDetailsPage() {
       effectiveAgentNamesForAccess({
         assignedAgentNames,
         assignedContextIds,
-        contexts: contextResources,
         hosts,
       }),
-    [assignedAgentNames, assignedContextIds, contextResources, hosts]
+    [assignedAgentNames, assignedContextIds, hosts]
   )
 
-  function contextIdFromResource(item: {
-    metadata?: { name?: string }
-    spec?: { contextId?: string }
-  }) {
-    return String(item.spec?.contextId || item.metadata?.name || '').trim()
+  // Membership tables store the Context name; spec.contextId is only an alias.
+  function contextIdFromResource(item: { metadata?: { name?: string } }) {
+    return item.metadata?.name ?? ''
   }
 
   async function loadTeamData(
@@ -285,9 +281,6 @@ export default function TeamDetailsPage() {
           .map(item => contextIdFromResource(item as never))
           .filter(Boolean)
           .sort((a, b) => a.localeCompare(b))
-        setContextResources(
-          Array.isArray(contextsData.items) ? (contextsData.items as ContextResource[]) : []
-        )
         const hostNames = Array.from(
           new Set(
             (hostsData.items || [])
@@ -409,7 +402,9 @@ export default function TeamDetailsPage() {
         tone: 'success',
       })
     } catch (e) {
-      const message = e instanceof Error ? e.message : 'Failed to create invitation'
+      const message =
+        describeRetiredMemberInvitationError(e) ??
+        (e instanceof Error ? e.message : 'Failed to create invitation')
       setAddMemberError(message)
       showToast(message, { tone: 'error' })
     } finally {
@@ -521,7 +516,6 @@ export default function TeamDetailsPage() {
     try {
       const normalized = Array.from(new Set(next.map(v => v.trim()).filter(Boolean)))
       const [updatedAgents, updatedContexts] = await applyAgentAccessCompatibilityUpdate({
-        contexts: contextResources,
         hosts,
         loadCurrentContextIds: async () => {
           const current = await getAdminTeamContexts(teamId)

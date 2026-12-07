@@ -1,10 +1,10 @@
 {
   "name": "clerum-external-rest-api",
-  "version": "0.1.136",
+  "version": "0.1.221",
   "description": "External REST API for profile, team management, and RPC token brokerage",
   "main": "dist/main.js",
   "engines": {
-    "node": ">=24.22.1"
+    "node": ">=24.22.3"
   },
   "scripts": {
     "build": "tsc",
@@ -17,6 +17,7 @@
     "test:e2e:watch": "npm --prefix ../tests/e2e run test:external-rest-api-e2e:watch"
   },
   "dependencies": {
+    "@clerum/desktop-app-links": "file:../packages/desktop-app-links",
     "@clerum/jwt-key-policy": "file:../packages/jwt-key-policy",
     "cors": "^2.8.5",
     "express": "^4.21.2",

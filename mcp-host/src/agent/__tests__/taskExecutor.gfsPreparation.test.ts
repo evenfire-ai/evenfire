@@ -342,6 +342,10 @@ async function scenario(
       channels: {},
       ...(options.requireDownloadApproval ? { tools: { clerum__gfs_download: true } } : {}),
     },
+    approvalConfigProvider: () => ({
+      effective: deps.approvalConfig,
+      hostSpec: deps.approvalConfig,
+    }),
     config: {
       maxTaskDuration: 300_000,
       maxToolCallsPerTask: 10,
@@ -573,6 +577,49 @@ describe('TaskExecutor prepares admitted GFS files before its first model call',
     )
     expect(test.contentRequests).toBe(1)
     expect(test.lifecycle.getStatus(test.task.id)).toBe('cancelled')
+  })
+
+  it('abortForIdentity on a suspended executor releases its retention owner and resolves completion', async () => {
+    const test = await scenario({ mode: 'script' })
+    await test.executor.run()
+    expect(test.executor.executorState).toBe('waiting_approval')
+    expect(test.releaseReceiptOwner).not.toHaveBeenCalled()
+
+    test.executor.abortForIdentity('identity_revoked')
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const completed = await Promise.race([
+      test.executor.waitForCompletion().then(() => 'completed' as const),
+      new Promise<'timed_out'>(resolve => {
+        timer = setTimeout(() => resolve('timed_out'), 2000)
+      }),
+    ])
+    clearTimeout(timer)
+
+    expect(completed).toBe('completed')
+    expect(test.releaseReceiptOwner).toHaveBeenCalledExactlyOnceWith(
+      test.task.id,
+      UNIT_CALLER_STORE_KEY
+    )
+  })
+
+  it('abortForIdentity on a processing executor releases its retention owner once, from the run', async () => {
+    const test = await scenario({ stallMetadata: true })
+    const run = test.executor.run()
+    await test.metadataEntered
+    expect(test.executor.executorState).toBe('processing')
+
+    test.executor.abortForIdentity('identity_changed')
+    // The suspended branch must not run for a processing executor: the owner
+    // is still held until run() unwinds.
+    expect(test.releaseReceiptOwner).not.toHaveBeenCalled()
+    await run
+    await test.executor.waitForCompletion()
+
+    expect(test.requests).toEqual([])
+    expect(test.releaseReceiptOwner).toHaveBeenCalledExactlyOnceWith(
+      test.task.id,
+      UNIT_CALLER_STORE_KEY
+    )
   })
 
   it('cancels metadata preparation through the task signal before any content or provider request', async () => {

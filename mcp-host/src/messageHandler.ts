@@ -1,4 +1,5 @@
 import { AgentStateMachine } from './agent'
+import type { ShellCardDescriptor } from './core/approval/shellCard'
 import { LlmErrorCode } from './core/errors'
 import type { Attachment } from './core/types'
 import type { TaskLifecycle } from './lifecycle/taskLifecycle'
@@ -8,8 +9,14 @@ import { MessageQueue, Task, TaskResponsePayload } from './queue'
 import type { TaskError } from './queue'
 import { ResultStore } from './resultStore'
 import type { IncomingMessage, MessageResponse } from './server'
-import { parseBackgroundPrefix, serializeSessionKey } from './session'
+import type { ProviderIdentity } from './server/types'
+import { parseBackgroundPrefix, resolveCanonicalSessionKey } from './session'
 import type { SessionProcessor } from './session'
+import {
+  allowlistProviderIdentity,
+  isExternalChannelType,
+  workspaceOrTargetKeyForIdentity,
+} from './workflow/channelIdentity'
 
 export interface PendingTaskEntry {
   status: 'completed' | 'waiting_approval' | 'failed'
@@ -43,6 +50,11 @@ export interface PendingTaskEntry {
     channelId: string
     sender: string
   }
+  /** Issue #1640 (X11) — verified linked user ID & scoped provider identity for ALL-status polling checks. */
+  linkedUserId?: string
+  workspaceOrTargetKey?: string
+  providerChannelId?: string
+  providerIdentity?: ProviderIdentity
   approval?: {
     requestId: string
     userId: string
@@ -52,7 +64,37 @@ export interface PendingTaskEntry {
     // generic approval (back-compat).
     reason?: 'approval_required' | 'connect_required'
     mcpServerName?: string
+    /** false when the card must not offer "Always approve". */
+    alwaysApproveAllowed?: false
+    shellCard?: ShellCardDescriptor
   }
+}
+
+export function projectTaskResultApproval(
+  taskId: string,
+  approval: NonNullable<PendingTaskEntry['approval']>
+): NonNullable<MessageResponse['approval']> {
+  return {
+    taskId,
+    requestId: approval.requestId,
+    userId: approval.userId,
+    notification: approval.notification,
+    ...(approval.reason ? { reason: approval.reason } : {}),
+    ...(approval.reason === 'connect_required' && approval.mcpServerName
+      ? { mcpServerName: approval.mcpServerName }
+      : {}),
+    ...(approval.alwaysApproveAllowed === false ? { alwaysApproveAllowed: false as const } : {}),
+    ...(approval.shellCard ? { shellCard: approval.shellCard } : {}),
+  }
+}
+
+function isShellCard(value: unknown): value is ShellCardDescriptor {
+  if (!value || typeof value !== 'object') return false
+  const card = value as Record<string, unknown>
+  return (
+    typeof card.channelCommandOffered === 'boolean' &&
+    typeof card.desktopCommandOffered === 'boolean'
+  )
 }
 
 /**
@@ -62,13 +104,22 @@ export interface PendingTaskEntry {
  * a generic approval so the legacy wire shape stays byte-identical
  * (back-compat). Pure field propagation — the decision already happened
  * upstream (buildConnectRequiredApproval); nothing is inferred here.
+ * `shellCard` is copied only when both flags are booleans.
  */
 function connectApprovalFields(data: Record<string, unknown>): {
   reason?: 'approval_required' | 'connect_required'
   mcpServerName?: string
+  alwaysApproveAllowed?: false
+  shellCard?: ShellCardDescriptor
 } {
   const reason = data.reason as 'approval_required' | 'connect_required' | undefined
   const isConnect = reason === 'connect_required'
+  const shellCard = isShellCard(data.shellCard)
+    ? {
+        channelCommandOffered: data.shellCard.channelCommandOffered,
+        desktopCommandOffered: data.shellCard.desktopCommandOffered,
+      }
+    : undefined
   return {
     ...(reason ? { reason } : {}),
     // mcpServerName rides ONLY connect_required, matching the SSE producer.
@@ -77,6 +128,8 @@ function connectApprovalFields(data: Record<string, unknown>): {
     ...(isConnect && typeof data.mcpServerName === 'string'
       ? { mcpServerName: data.mcpServerName }
       : {}),
+    ...(data.alwaysApproveAllowed === false ? { alwaysApproveAllowed: false as const } : {}),
+    ...(shellCard ? { shellCard } : {}),
   }
 }
 
@@ -109,6 +162,26 @@ export class IncomingMessageHandler {
   private onApprovalConsumed: ((event: { data: unknown }) => void) | null = null
   private onComplete: ((event: { task?: Task }) => void) | null = null
   private onFail: ((event: { task?: Task }) => void) | null = null
+  private onCancel: ((event: { task?: Task }) => void) | null = null
+
+  private channelIdentityFields(): Pick<
+    PendingTaskEntry,
+    'linkedUserId' | 'workspaceOrTargetKey' | 'providerChannelId' | 'providerIdentity'
+  > {
+    const linkedUserId =
+      this.task.admittedLinkedUserId?.trim() ||
+      this.message.admittedLinkedUserId?.trim() ||
+      undefined
+    const providerIdentity = allowlistProviderIdentity(this.message.providerIdentity)
+    const workspaceOrTargetKey = workspaceOrTargetKeyForIdentity(providerIdentity)
+    const providerChannelId = providerIdentity?.providerChannelId
+    return {
+      ...(linkedUserId ? { linkedUserId } : {}),
+      ...(workspaceOrTargetKey ? { workspaceOrTargetKey } : {}),
+      ...(providerChannelId ? { providerChannelId } : {}),
+      ...(providerIdentity ? { providerIdentity } : {}),
+    }
+  }
 
   constructor(
     private readonly message: IncomingMessage,
@@ -163,14 +236,7 @@ export class IncomingMessageHandler {
       // Dispatch to SessionProcessor if available
       if (this.deps.sessionProcessor) {
         const msg = this.message
-        const sessionKey =
-          this.backgroundSessionKey ??
-          serializeSessionKey({
-            userId: msg.sender,
-            channelType: msg.channelType,
-            channelId: msg.channelId || 'default',
-            threadId: msg.threadId,
-          })
+        const sessionKey = this.backgroundSessionKey ?? resolveCanonicalSessionKey(msg)
         this.deps.sessionProcessor.enqueue(sessionKey, this.task)
       }
 
@@ -217,6 +283,7 @@ export class IncomingMessageHandler {
           channelId: this.message.channelId,
           sender: this.message.sender,
         },
+        ...this.channelIdentityFields(),
       })
     }
 
@@ -235,6 +302,7 @@ export class IncomingMessageHandler {
             channelId: this.message.channelId,
             sender: this.message.sender,
           },
+          ...this.channelIdentityFields(),
           approval: {
             requestId: data.requestId as string,
             userId: data.userId as string,
@@ -263,7 +331,7 @@ export class IncomingMessageHandler {
       this.deps.agent.on('tool:approval_granted', onApprovalConsumed)
       this.deps.agent.on('tool:approval_denied', onApprovalConsumed)
 
-      // Clean up listeners when task completes or fails
+      // Clean up listeners when task completes, fails, or is cancelled
       const cleanup = (event: { task?: { id: string; error?: TaskError } }) => {
         if (event.task?.id !== this.task.id) return
         this.deps.agent?.removeListener('tool:approval_needed', onApproval)
@@ -271,6 +339,7 @@ export class IncomingMessageHandler {
         this.deps.agent?.removeListener('tool:approval_denied', onApprovalConsumed)
         this.deps.messageQueue.off('task:completed', cleanup)
         this.deps.messageQueue.off('task:failed', onFinalFailure)
+        this.deps.messageQueue.off('task:cancelled', onCancelled)
       }
       // Delivery is handled by the overridden responseCallback above — this handler
       // only cleans up the event listeners so we don't leak them after the task ends.
@@ -278,8 +347,13 @@ export class IncomingMessageHandler {
         if (event.task?.id !== this.task.id) return
         cleanup(event)
       }
+      const onCancelled = (event: { task?: { id: string } }) => {
+        if (event.task?.id !== this.task.id) return
+        cleanup(event)
+      }
       this.deps.messageQueue.on('task:completed', cleanup)
       this.deps.messageQueue.on('task:failed', onFinalFailure)
+      this.deps.messageQueue.on('task:cancelled', onCancelled)
     }
 
     logger.info({ taskId: this.task.id }, 'Message queued asynchronously')
@@ -287,14 +361,7 @@ export class IncomingMessageHandler {
     // Dispatch to SessionProcessor if available
     if (this.deps.sessionProcessor) {
       const msg = this.message
-      const sessionKey =
-        this.backgroundSessionKey ??
-        serializeSessionKey({
-          userId: msg.sender,
-          channelType: msg.channelType,
-          channelId: msg.channelId,
-          threadId: msg.threadId,
-        })
+      const sessionKey = this.backgroundSessionKey ?? resolveCanonicalSessionKey(msg)
       this.deps.sessionProcessor.enqueue(sessionKey, this.task)
     }
 
@@ -322,20 +389,55 @@ export class IncomingMessageHandler {
   }): MessageResponse {
     const { reason, priorTaskId, prior } = admission
     const priorStatus = prior.status
+
+    // Issue #1640 (R82): defense-in-depth — never replay a prior external-channel
+    // TaskRecord belonging to a different linkedUserId.
+    if (isExternalChannelType(this.message.channelType)) {
+      const currentLinkedUserId =
+        this.task.admittedLinkedUserId?.trim() || this.message.admittedLinkedUserId?.trim() || null
+      const priorLinkedUserId = prior.linkedUserId?.trim() || null
+      if (
+        (currentLinkedUserId !== null || priorLinkedUserId !== null) &&
+        currentLinkedUserId !== priorLinkedUserId
+      ) {
+        logger.warn(
+          { taskId: this.task.id, reason, priorTaskId, priorStatus },
+          'Refused cross-user duplicate replay on external channel'
+        )
+        return {
+          success: false,
+          status: 'completed',
+          error: {
+            code: 'approval_identity_mismatch',
+            message: 'Your channel account link changed. Please resend your message.',
+            retryable: false,
+            provider: 'unknown',
+          },
+          model: this.deps.getModel(),
+        }
+      }
+    }
+
     logger.warn(
       { taskId: this.task.id, reason, priorTaskId, priorStatus },
       'Duplicate delivery suppressed'
     )
-    // #666 — a success names the attachments and file references the first
-    // delivery admitted, as the first response did; without them a client reads
+    // #666 — a success names the attachments, file and location references the
+    // first delivery admitted, as the first response did; without them a client reads
     // a Host that dropped them. `prior` is the record admission read, so a TTL
     // eviction since then cannot remove them.
-    const accepted: Pick<MessageResponse, 'acceptedAttachmentIds' | 'acceptedFileReferenceIds'> = {
+    const accepted: Pick<
+      MessageResponse,
+      'acceptedAttachmentIds' | 'acceptedFileReferenceIds' | 'acceptedLocationReferenceIds'
+    > = {
       ...(prior.acceptedAttachmentIds.length
         ? { acceptedAttachmentIds: [...prior.acceptedAttachmentIds] }
         : {}),
       ...(prior.acceptedFileReferenceIds.length
         ? { acceptedFileReferenceIds: [...prior.acceptedFileReferenceIds] }
+        : {}),
+      ...(prior.acceptedLocationReferenceIds.length
+        ? { acceptedLocationReferenceIds: [...prior.acceptedLocationReferenceIds] }
         : {}),
     }
     if (priorStatus === 'completed') {
@@ -403,6 +505,7 @@ export class IncomingMessageHandler {
           channelId: this.message.channelId,
           sender: this.message.sender,
         },
+        ...this.channelIdentityFields(),
       })
       if (payload.error) {
         this.resolve({
@@ -438,6 +541,7 @@ export class IncomingMessageHandler {
           channelId: this.message.channelId,
           sender: this.message.sender,
         },
+        ...this.channelIdentityFields(),
       })
     }
   }
@@ -477,6 +581,7 @@ export class IncomingMessageHandler {
             channelId: this.message.channelId,
             sender: this.message.sender,
           },
+          ...this.channelIdentityFields(),
           approval: {
             requestId: data.requestId as string,
             userId: data.userId as string,
@@ -530,8 +635,27 @@ export class IncomingMessageHandler {
       }
     }
 
+    // Cancellation listener (cleans up listeners on revoked/cancelled approval)
+    this.onCancel = (event: { task?: Task }) => {
+      if (event.task?.id !== this.task.id) return
+      this.dispose()
+      if (!this.resolved) {
+        this.resolved = true
+        this.resolve({
+          success: false,
+          error: {
+            code: 'TASK_CANCELLED',
+            message: 'Task cancelled',
+            retryable: false,
+            provider: 'unknown',
+          },
+        })
+      }
+    }
+
     this.deps.messageQueue.on('task:completed', this.onComplete)
     this.deps.messageQueue.on('task:failed', this.onFail)
+    this.deps.messageQueue.on('task:cancelled', this.onCancel)
   }
 
   private startTimeout(): void {
@@ -574,6 +698,10 @@ export class IncomingMessageHandler {
     if (this.onFail) {
       this.deps.messageQueue.off('task:failed', this.onFail)
       this.onFail = null
+    }
+    if (this.onCancel) {
+      this.deps.messageQueue.off('task:cancelled', this.onCancel)
+      this.onCancel = null
     }
   }
 }

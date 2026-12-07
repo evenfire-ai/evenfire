@@ -13,6 +13,15 @@ import {
   sandboxUiMintFetch,
   startRealMain,
 } from '../../../../src/__tests__/__fixtures__/sandboxUiRealMain'
+import type {
+  GfsResourceDeepLinkQueue,
+  GfsUserNavigationGeneration,
+} from '../../../../src/gfsResourceDeepLinkQueue'
+import {
+  registerDeepLinkAcknowledgmentHandlers,
+  registerGfsDeepLinkListHandler,
+} from '../../../../src/ipc'
+import type { SandboxUiDeepLinkQueue } from '../../../../src/sandboxUiDeepLinkQueue'
 import { getActiveSandboxUi, getActiveSandboxUiLocation } from '../../../../src/sandboxUiDriver'
 import {
   SANDBOX_UI_COOKIE_TTL_MS,
@@ -20,7 +29,11 @@ import {
   SANDBOX_UI_REFRESH_INTERVAL_MS,
   SANDBOX_UI_RETRY_GRACE_MS,
 } from '../../../../src/sandboxUiSessionRefresh'
-import type { SandboxUiReleasedEvent } from '../../../../src/types'
+import type {
+  DeepLinkAcknowledgmentAuthority,
+  GfsResourceDeepLinkEnvelope,
+  SandboxUiReleasedEvent,
+} from '../../../../src/types'
 
 /**
  * The trusted renderer's `window.clerum.sandboxUi` lifecycle bridge, backed by
@@ -59,6 +72,12 @@ type HeldMint = {
   recipe: { name: string; ns: string } | null
 }
 
+export type SandboxUiSessionInvalidation = {
+  sessionGeneration: number
+  appDeepLinkMinimumId: number
+  gfsDeepLinkMinimumId: number
+}
+
 // Captured before any test fakes timers: the wire runs on real macrotasks, so a
 // suite that fakes timers for its own clock does not freeze IPC.
 const realSetImmediate = globalThis.setImmediate.bind(globalThis)
@@ -74,6 +93,8 @@ export function createSandboxUiMainFake() {
     (event: { appRef: string; launchId: string; message: string }) => void
   >()
   const refreshRecoveredListeners = new Set<(event: { appRef: string; launchId: string }) => void>()
+  const sessionInvalidatedListeners = new Set<(event: SandboxUiSessionInvalidation) => void>()
+  const gfsDeepLinkListeners = new Set<(link: GfsResourceDeepLinkEnvelope) => void>()
   const userDataDir = mkdtempSync(path.join(tmpdir(), 'clerum-sandbox-ui-main-'))
   const openMints: MintDecision[] = []
   let failNextMount: Error | null = null
@@ -130,6 +151,16 @@ export function createSandboxUiMainFake() {
         case 'sandboxUi:refreshRecovered':
           for (const listener of [...refreshRecoveredListeners]) {
             listener(payload as { appRef: string; launchId: string })
+          }
+          return
+        case 'sandboxUi:sessionInvalidated':
+          for (const listener of [...sessionInvalidatedListeners]) {
+            listener(payload as SandboxUiSessionInvalidation)
+          }
+          return
+        case 'gfs:deepLink':
+          for (const listener of [...gfsDeepLinkListeners]) {
+            listener(payload as GfsResourceDeepLinkEnvelope)
           }
       }
     })
@@ -189,7 +220,27 @@ export function createSandboxUiMainFake() {
       })
   }
 
-  const main: RealMain = startRealMain({ userDataDir, mint, onSend: fromMain, onLoad })
+  let clearSessionOwnedDeepLinks: () => {
+    appDeepLinkMinimumId: number
+    gfsDeepLinkMinimumId: number
+  } | void = () => ({
+    appDeepLinkMinimumId: 1,
+    gfsDeepLinkMinimumId: 1,
+  })
+  const main: RealMain = startRealMain({
+    userDataDir,
+    mint,
+    onSend: fromMain,
+    onLoad,
+    onSessionInvalidated: sessionGeneration => {
+      const queueFloors = clearSessionOwnedDeepLinks() ?? {
+        appDeepLinkMinimumId: 1,
+        gfsDeepLinkMinimumId: 1,
+      }
+      fromMain('sandboxUi:sessionInvalidated', { sessionGeneration, ...queueFloors })
+      return queueFloors
+    },
+  })
   vi.stubGlobal('fetch', sandboxUiMintFetch)
   const attach = main.parent.contentView.addChildView.getMockImplementation() as (
     view: unknown
@@ -224,6 +275,9 @@ export function createSandboxUiMainFake() {
   const open = vi.fn((request: SandboxUiOpenCall) => send('sandboxUi:open', request))
   const close = vi.fn((request: { launchId: string }) => send('sandboxUi:close', request))
   const reload = vi.fn((request: { launchId: string }) => send('sandboxUi:reload', request))
+  const setBounds = vi.fn((bounds: unknown) => send('sandboxUi:setBounds', { bounds }))
+  const setVisible = vi.fn((visible: boolean) => send('sandboxUi:setVisible', { visible }))
+  const capturePreview = vi.fn(() => send('sandboxUi:capturePreview', {}))
 
   function liveView() {
     const active = getActiveSandboxUi()
@@ -235,10 +289,15 @@ export function createSandboxUiMainFake() {
   }
 
   return {
+    /** The actual AppService whose lifecycle produces session invalidation. */
+    service: main.service,
     bridge: {
       open,
       close,
       reload,
+      setBounds,
+      setVisible,
+      capturePreview,
       onReleased: vi.fn((listener: (event: SandboxUiReleasedEvent) => void) => {
         releasedListeners.add(listener)
         return () => releasedListeners.delete(listener)
@@ -261,6 +320,54 @@ export function createSandboxUiMainFake() {
           return () => refreshRecoveredListeners.delete(listener)
         }
       ),
+      onFindResult: vi.fn(() => vi.fn()),
+      onSessionInvalidated: vi.fn((listener: (event: SandboxUiSessionInvalidation) => void) => {
+        sessionInvalidatedListeners.add(listener)
+        return () => sessionInvalidatedListeners.delete(listener)
+      }),
+    },
+    useDeepLinkQueues(
+      appQueue: SandboxUiDeepLinkQueue,
+      gfsQueue: GfsResourceDeepLinkQueue,
+      navigation: GfsUserNavigationGeneration
+    ): void {
+      registerGfsDeepLinkListHandler(gfsQueue)
+      registerDeepLinkAcknowledgmentHandlers(main.service, () => main.parent as never, {
+        appQueue,
+        gfsQueue,
+        navigation,
+      })
+    },
+    acknowledgeHeldAppDeepLink: (id: number, authority: DeepLinkAcknowledgmentAuthority) =>
+      send('sandboxUi:acknowledgeDeepLink', { id, authority }) as Promise<boolean>,
+    acknowledgeHeldResourceDeepLink: (id: number, authority: DeepLinkAcknowledgmentAuthority) =>
+      send('gfs:acknowledgeDeepLink', { id, authority }) as Promise<boolean>,
+    /**
+     * Runs main's real handler of `channel` now, off the wire: for a suite
+     * whose own transport decides when the answer reaches the renderer, but
+     * needs main to act at the moment the renderer called.
+     */
+    invokeNow(channel: string, payload: unknown): Promise<unknown> {
+      return main.invoke(channel, payload)
+    },
+    listPendingGfsDeepLinks(): Promise<{ links: GfsResourceDeepLinkEnvelope[] }> {
+      return main.invoke('gfs:listPendingDeepLinks', {}) as Promise<{
+        links: GfsResourceDeepLinkEnvelope[]
+      }>
+    },
+    onGfsDeepLink(listener: (link: GfsResourceDeepLinkEnvelope) => void): () => void {
+      gfsDeepLinkListeners.add(listener)
+      return () => gfsDeepLinkListeners.delete(listener)
+    },
+    async emitGfsDeepLink(link: GfsResourceDeepLinkEnvelope): Promise<void> {
+      main.parent.webContents.send('gfs:deepLink', link)
+      await toRendererLane
+    },
+    /** The main bridge clears exactly the test queue owned by the prior session. */
+    setSessionInvalidationCleanup(
+      cleanup: () => { appDeepLinkMinimumId: number; gfsDeepLinkMinimumId: number } | void
+    ): void {
+      clearSessionOwnedDeepLinks = cleanup
     },
     /** The open request of the `index`-th open call. */
     openCall(index: number): SandboxUiOpenCall {
@@ -282,6 +389,9 @@ export function createSandboxUiMainFake() {
         appRef: active.appRef,
         ...(routePath ? { routePath } : {}),
       }
+    },
+    liveVisibilityCalls(): boolean[] {
+      return liveView()?.view.setVisible.mock.calls.map(([visible]) => visible) ?? []
     },
     /**
      * rpc-proxy holds the session mint of the next open that reaches main until
@@ -346,8 +456,8 @@ export function createSandboxUiMainFake() {
       return toRendererLane
     },
     /** The user signs out or signs in over the live session. */
-    endSession(): void {
-      main.invalidateSession()
+    endSession(sessionGeneration?: number): void {
+      main.invalidateSession(sessionGeneration)
     },
     /**
      * The live app changes its document title. Resolves once main's report of

@@ -1,4 +1,4 @@
-import express from 'express'
+import express, { type RequestHandler } from 'express'
 import { posix } from 'node:path'
 import { config } from './config.js'
 import type { DbClient } from './db.js'
@@ -20,6 +20,8 @@ import { createExternalRouter } from './routes/external/index.js'
 import { createOAuthCallbackRouter } from './routes/external/oauthCallback.js'
 import { createGfsRouter } from './routes/gfs/index.js'
 import { createHealthRouter } from './routes/health.js'
+import { createInternalActionAuthorityCheckpointRouter } from './routes/internal/actionAuthorityCheckpoint.js'
+import { createInternalActionAuthorityHostWakeRouter } from './routes/internal/actionAuthorityHostWake.js'
 import { createInternalAdministrativeEventsRouter } from './routes/internal/administrativeEvents.js'
 import { createInternalAgentRunEventsRouter } from './routes/internal/agentRunEvents.js'
 import { createInternalBudgetsCheckRouter } from './routes/internal/budgetsCheck.js'
@@ -27,6 +29,7 @@ import { createInternalInfrastructureTelemetryEventsRouter } from './routes/inte
 import { createInternalLlmProviderAttemptRoutes } from './routes/internal/llmProviderAttempts.js'
 import { createInternalOAuthRouter } from './routes/internal/oauth.js'
 import { createInternalPluginWorkloadSdkRouter } from './routes/internal/pluginWorkloadSdk.js'
+import { createInternalPr2ReadinessEvidenceRouter } from './routes/internal/pr2ReadinessEvidence.js'
 import { createInternalSandboxUiRouter } from './routes/internal/sandboxUi.js'
 import { createInternalApprovalPromptHistoryRouter } from './routes/internal/tracing/approvalPromptHistory.routes.js'
 import { createInternalUsageEventsRouter } from './routes/internal/usageEvents.js'
@@ -86,6 +89,14 @@ function canonicalRequestPath(path: string): string | null {
     throw err
   }
   return posix.normalize(decoded).replace(/\/+/g, '/')
+}
+
+/**
+ * The JSON 404 for any request no route answered. Exported so the contract
+ * test records the same body the app sends.
+ */
+export const externalNotFoundHandler: RequestHandler = (_req, res) => {
+  res.status(404).json({ error: 'Not Found' })
 }
 
 export function createApp(gateway: K8sGateway) {
@@ -205,6 +216,9 @@ export function createApp(gateway: K8sGateway) {
   // mcp-host runtime routes use mcpHostJwt; provisioner issuance routes use InternalControl JWT.
   // Must be mounted BEFORE requireInternalToken which would block them.
   api.use(createMcpHostRoutes(gateway, directRunAttributionBindingService))
+  api.use(createInternalActionAuthorityCheckpointRouter(gateway))
+  api.use(createInternalPr2ReadinessEvidenceRouter())
+  api.use(createInternalActionAuthorityHostWakeRouter(gateway))
   api.use(
     createInternalAgentRunEventsRouter({
       submit: input => tracingSubmissionService.submit(input),
@@ -295,9 +309,7 @@ export function createApp(gateway: K8sGateway) {
   api.use(createInternalLlmProviderAttemptRoutes(gateway.llmAllowedModelsConfigMap()))
   app.use('/api/v1', api)
 
-  app.use((_req, res) => {
-    res.status(404).json({ error: 'Not Found' })
-  })
+  app.use(externalNotFoundHandler)
 
   app.use(clerumErrorHandler)
 

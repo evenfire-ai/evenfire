@@ -1,6 +1,7 @@
 import { evaluateTaskBrake } from '../../budget/taskBrake'
 import { logger } from '../../logger'
 import { projectGfsApproval } from '../../visualInput/suspension'
+import { copyPendingApprovalDisplayNameOverride } from '../conversation/pendingApprovalView'
 import type {
   Attachment,
   ChatMessage,
@@ -340,6 +341,9 @@ export async function runToolUseLoop(
             content: result.content ?? '',
             tool_calls: result.calls,
             reasoning_content: result.reasoning_content,
+            ...(result.provider_continuation
+              ? { provider_continuation: result.provider_continuation }
+              : {}),
           })
 
           for (const message of messages) {
@@ -372,7 +376,13 @@ export async function runToolUseLoop(
                 ...collectedAttachments,
               ]
             }
-            return { type: 'need_approval', approval: projectGfsApproval(pendingApproval) }
+            return {
+              type: 'need_approval',
+              approval: copyPendingApprovalDisplayNameOverride(
+                pendingApproval,
+                projectGfsApproval(pendingApproval)
+              ),
+            }
           }
           if (stopTurn) {
             // A15 U1 — a trusted tool ended the turn: keep the batch's results

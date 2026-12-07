@@ -30,6 +30,44 @@ test('exact checked-in census and full reporter pass', () => {
   assert.equal(verifySuiteManifest(root, manifest), manifest)
   assert.deepEqual(reportViolations(root, manifest, 'publicPostgres', green()), [])
 })
+test('new unclassified physical PostgreSQL suite fails closed', () => {
+  const scratchRoot = process.env.CODEX_SCRATCH_ROOT
+  assert.ok(scratchRoot, 'CODEX_SCRATCH_ROOT is required for census fixtures')
+  const repositoryScratch = join(scratchRoot, 'evenfire')
+  mkdirSync(repositoryScratch, { recursive: true })
+  const fixture = mkdtempSync(join(repositoryScratch, 'recovery-census-'))
+  const selection = {
+    version: 1,
+    publicPostgres: ['control-api/test/public.realPostgres.test.ts'],
+    privatePostgres: {
+      local: 'control-api/test/local.realPostgres.test.ts',
+      configured: 'control-api/test/configured.realPostgres.test.ts',
+    },
+    composedContract: ['control-api/test/contract.test.ts'],
+    consumer: ['external-rest-api/test/consumer.test.ts'],
+  }
+  try {
+    for (const directory of ['control-api/test', 'external-rest-api/test'])
+      mkdirSync(join(fixture, directory), { recursive: true })
+    for (const entry of [
+      ...selection.publicPostgres,
+      ...Object.values(selection.privatePostgres),
+      ...selection.composedContract,
+      ...selection.consumer,
+    ])
+      writeFileSync(join(fixture, entry), '// fixture\n')
+    writeFileSync(
+      join(fixture, 'control-api/test/unclassified.realPostgres.test.ts'),
+      '// newly discovered physical suite\n'
+    )
+    assert.throws(
+      () => verifySuiteManifest(fixture, selection),
+      /PostgreSQL suite census differs from exact manifest/
+    )
+  } finally {
+    rmSync(fixture, { recursive: true, force: true })
+  }
+})
 test('pathname replacement cannot substitute nonempty contents after a suite is opened', () => {
   const scratchRoot = process.env.CODEX_SCRATCH_ROOT
   assert.ok(scratchRoot, 'CODEX_SCRATCH_ROOT is required for manifest fixtures')
@@ -356,3 +394,85 @@ for (const mode of ['local', 'configured']) {
     })
   }
 }
+
+
+// The hosted lane runs as shard jobs (control-api-migration) behind one gate
+// job (control-api-migration-gate). Each shard selects and runs its share of
+// the suites; the gate checks the exact public report on the combined report of
+// every shard, because no single shard holds every public suite.
+function workflowJob(workflow, id) {
+  return workflow
+    .split(new RegExp(`^  ${id}:\\s*$`, 'm'))[1]
+    ?.split(/^  [a-zA-Z0-9_-]+:\s*$/m)[0]
+}
+
+function stepCommands(job, name) {
+  const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  const step = job.split(new RegExp(`^      - name: ${escaped}\\s*$`, 'm'))[1]?.split(/^      - /m)[0]
+  return step?.split('\n').filter(line => !/^\s*#/.test(line)).join('\n')
+}
+
+test('hosted real-PostgreSQL job enforces the same public inventory as Minikube', () => {
+  const workflow = readFileSync(join(root, '.github/workflows/ci-public.yml'), 'utf8')
+  const job = workflowJob(workflow, 'control-api-migration')
+  assert.ok(job, 'control-api-migration job must exist')
+  const commands = stepCommands(job, 'Run control-api real Postgres suites (migration + GFS)')
+  assert.ok(commands, 'real PostgreSQL step must exist')
+  const verify = commands.indexOf('node ../scripts/ci/password-recovery-suite-contract.mjs verify')
+  const privateSelection = commands.indexOf('node ../scripts/ci/password-recovery-suite-contract.mjs private all')
+  const run = commands.indexOf('npm test -- --run realPostgres --shard="$SHARD"')
+  assert.ok(verify >= 0 && verify < privateSelection && privateSelection < run,
+    'each shard must validate the inventory, exclude the declared private suites, then run PostgreSQL')
+  assert.match(commands, /"\$\{exclude_args\[@\]\}"/)
+  assert.match(commands, /--outputFile\.json="\$RUNNER_TEMP\/report\.json"/)
+
+  const list = stepCommands(job, 'List test files')
+  assert.ok(list, 'the unsharded file list must exist')
+  const listPrivate = list.indexOf('node ../scripts/ci/password-recovery-suite-contract.mjs private all')
+  const listRun = list.indexOf('npx vitest list --filesOnly --json="$RUNNER_TEMP/files.json" realPostgres "${exclude_args[@]}"')
+  assert.ok(listPrivate >= 0 && listPrivate < listRun,
+    'the file list must use the same filter and private exclusions as the run')
+
+  const gate = workflowJob(workflow, 'control-api-migration-gate')
+  assert.ok(gate, 'control-api-migration-gate job must exist')
+  const census = stepCommands(gate, 'Every public PostgreSQL suite ran and passed')
+  assert.ok(census, 'the gate must check the combined report')
+  assert.ok(
+    census.includes('node scripts/ci/password-recovery-suite-contract.mjs report publicPostgres "$RUNNER_TEMP/vitest-combined.json"'),
+    'the gate must verify the exact public report'
+  )
+  const pinStep = stepCommands(gate, 'Pinned suites ran and passed')
+  assert.ok(pinStep, 'pinned security suites must still be checked')
+  const [pinBlock, pinRun] = pinStep.split(/^        run: /m)
+  assert.match(pinBlock, /^          PINNED_SUITES: >-$/m)
+  assert.ok(
+    pinRun?.includes('node scripts/ci/assert-pinned-vitest-suites.mjs "$RUNNER_TEMP/vitest-combined.json" $PINNED_SUITES'),
+    'the pinned suites must be checked against the combined report'
+  )
+  const pins = pinBlock.match(/[A-Za-z0-9_.-]+realPostgres[A-Za-z0-9_.-]*\.test\.ts/g) || []
+  const publicNames = new Set(manifest.publicPostgres.map(path => path.split('/').pop()))
+  assert.ok(pins.length > 0, 'the pinned suite list must not be empty')
+  assert.equal(new Set(pins).size, pins.length, 'pinned suites must be unique')
+  assert.deepEqual(pins.filter(pin => !publicNames.has(pin)), [], 'every pinned suite must be in the public inventory')
+})
+
+test('hosted contract step runs its node test files through the zero-test-refusing runner', () => {
+  const workflow = readFileSync(join(root, '.github/workflows/ci-public.yml'), 'utf8')
+  const job = workflow.split(/^  control-api-migration:\s*$/m)[1]?.split(/^  [a-zA-Z0-9_-]+:\s*$/m)[0]
+  assert.ok(job, 'control-api-migration job must exist')
+  const step = job
+    .split(/^      - name: Validate recovery suite selection, certification input and T1 evidence contracts\s*$/m)[1]
+    ?.split(/^      - /m)[0]
+  assert.ok(step, 'contract validation step must exist')
+  const files = [
+    'scripts/tests/password-recovery-suite-contract.test.mjs',
+    'scripts/tests/certification-inputs.test.mjs',
+    'scripts/tests/t1-reporter-projection.test.mjs',
+  ]
+  for (const file of files) assert.ok(step.includes(file), `contract step must list ${file}`)
+  const run = step.split(/^\s+run: >-\s*$/m)[1]
+  assert.ok(run, 'contract step must use a folded run command')
+  const command = run.trim().split(/\s+/).join(' ')
+  assert.equal(command, ['node scripts/tests/run-node-test-files.mjs', ...files].join(' '))
+  assert.doesNotMatch(step, /node --test/)
+})

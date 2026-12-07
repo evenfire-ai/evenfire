@@ -252,7 +252,6 @@ export function makeResources(scenarios) {
         kind: 'McpServer',
         metadata: { name: s.connectorName, namespace: 'mcp-server', labels },
         spec: {
-          contextRef: s.contextName,
           image: fixtureImage,
           imagePullPolicy: 'Never',
           enabled: true,
@@ -669,6 +668,14 @@ function command(
     case 'lease':
       result = spawnSync('bash', ['scripts/minikube/require-t2-mutation-lock.sh'], options)
       break
+    case 'electron-check':
+      if (args.length !== 0) throw new Error('Unexpected Electron check arguments')
+      result = spawnSync('npm', ['run', 'verify:electron', '--', '--check-only'], {
+        ...options,
+        cwd: path.join(repo, 'desktop-app'),
+        stdio: 'inherit',
+      })
+      break
     case 'head':
       result = spawnSync('git', ['rev-parse', 'HEAD'], options)
       break
@@ -967,6 +974,8 @@ async function main() {
   )
     throw new Error('Owned branch Minikube context required')
   command('lease', [])
+  if (action !== 'restore')
+    command('electron-check', [], { timeout: APPROVED_TOOLS_ELECTRON_CHECK_TIMEOUT_MS })
   const evidence = validateRunDirectory(
     required('APPROVED_TOOLS_CANONICAL_ROOT'),
     required('APPROVED_TOOLS_EVIDENCE_DIR')
@@ -1610,7 +1619,21 @@ async function main() {
   }
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
+// Node resolves symlinks in import.meta.url but not in argv[1]. Comparing with
+// the real path of argv[1] keeps a symlinked invocation from silently doing
+// nothing and exiting 0.
+function invokedAsMain() {
+  if (!process.argv[1]) return false
+  try {
+    return import.meta.url === pathToFileURL(fs.realpathSync(process.argv[1])).href
+  } catch (error) {
+    // argv[1] is not a file (node -e, stdin): this module was imported, not run.
+    if (error.code === 'ENOENT') return false
+    throw error
+  }
+}
+
+if (invokedAsMain()) {
   main().catch(() => {
     process.stderr.write(
       'Approved tools preparation failed; review bounded sanitized fixture evidence\n'

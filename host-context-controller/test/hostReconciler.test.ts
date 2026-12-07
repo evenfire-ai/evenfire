@@ -1,19 +1,25 @@
 import { describe, expect, it, onTestFinished, vi } from 'vitest'
 import * as k8s from '@kubernetes/client-node'
+import { isDeepStrictEqual } from 'node:util'
 import {
   type AdministrativeOutcomeReporter,
   BoundedAdministrativeOutcomeReporter,
 } from '../src/administrativeOutcomeReporter'
+import { config } from '../src/config'
 import { mintHostGfsToken } from '../src/gfsHostBinding'
 import {
   DEFAULT_FIRST_PARTY_WORKFLOW_CONTROL_SCOPES,
   HostFleetReconcileError,
   HostReconciler,
   OAUTH_USER_TOKEN_SCOPE,
+  RPC_PROXY_EDGE_PROTOCOL_LABEL,
+  RPC_PROXY_EDGE_PROTOCOL_V1,
+  RpcProxyEdgeCohortBarrierError,
   resolveRuntimeControlScopes,
   resolveWorkflowControlScopes,
 } from '../src/hostReconciler'
 import type { InfrastructureTelemetryReporter } from '../src/infrastructureTelemetryReporter'
+import { K8sRequestTimeoutError } from '../src/k8s/k8sRequestDeadline'
 import { HostContextLogger } from '../src/logger'
 import { issueMcpHostRuntimeTokens } from '../src/mcpHostRuntimeTokenIssuerClient'
 import { registry } from '../src/metrics'
@@ -37,6 +43,7 @@ vi.mock('../src/config', () => ({
     controlPlaneNamespace: 'control-plane',
     hostNamespace: 'mcp-host',
     rpcProxyNamespace: 'rpc-proxy',
+    hostRpcProxyEdgeProtocol: 'signed-assertion-v1',
     channelsNamespace: 'channels',
     hostFullReconcileConcurrency: 2,
     channelReaderImage: 'clerum/channel-reader:test',
@@ -184,6 +191,367 @@ function createReconciler(
 }
 
 describe('HostReconciler', () => {
+  describe('RPC Proxy edge protocol barrier on Host Deployment writes', () => {
+    const rpcProxyRead = { name: 'rpc-proxy', namespace: 'rpc-proxy' }
+    const rpcProxyPodList = { namespace: 'rpc-proxy', labelSelector: 'app=rpc-proxy' }
+
+    function rpcProxyDeployment(templateLabel: string | undefined): k8s.V1Deployment {
+      return {
+        metadata: { name: 'rpc-proxy', namespace: 'rpc-proxy', generation: 3 },
+        spec: {
+          selector: { matchLabels: { app: 'rpc-proxy' } },
+          template: {
+            metadata: {
+              labels: templateLabel ? { [RPC_PROXY_EDGE_PROTOCOL_LABEL]: templateLabel } : {},
+            },
+          },
+        },
+        status: { observedGeneration: 3 },
+      }
+    }
+
+    /** Route Deployment reads: rpc-proxy gets `proxy`, the Host gets `host` (404 when null). */
+    function routeDeploymentReads(
+      appsApi: ReturnType<typeof createMockAppsApi>,
+      proxy: k8s.V1Deployment,
+      host: k8s.V1Deployment | null
+    ) {
+      appsApi.readNamespacedDeployment.mockImplementation(
+        async ({ name, namespace }: { name: string; namespace: string }) => {
+          if (name === 'rpc-proxy' && namespace === 'rpc-proxy') return structuredClone(proxy)
+          if (host === null) throw { code: 404 }
+          return structuredClone(host)
+        }
+      )
+    }
+
+    function existingHostDeployment(
+      reconciler: HostReconciler,
+      templateLabel: string
+    ): k8s.V1Deployment {
+      const existing = structuredClone(reconciler.buildDeployment(makeHost()))
+      existing.metadata = { ...existing.metadata, resourceVersion: '9', uid: 'deployment-uid' }
+      existing.spec!.template.metadata!.labels![RPC_PROXY_EDGE_PROTOCOL_LABEL] = templateLabel
+      return existing
+    }
+
+    it.each([
+      [
+        'a template without the protocol label',
+        rpcProxyDeployment(undefined),
+        [],
+        'Deployment "rpc-proxy" pod template label clerum.io/rpc-proxy-edge-protocol is absent, expected "signed-assertion-v1"',
+      ],
+      [
+        'a template on a retired protocol value',
+        rpcProxyDeployment('dedicated-header-v1'),
+        [],
+        'Deployment "rpc-proxy" pod template label clerum.io/rpc-proxy-edge-protocol is "dedicated-header-v1", expected "signed-assertion-v1"',
+      ],
+      [
+        'an unobserved generation',
+        { ...rpcProxyDeployment(RPC_PROXY_EDGE_PROTOCOL_V1), status: { observedGeneration: 2 } },
+        [],
+        'Deployment "rpc-proxy" status.observedGeneration 2 is below metadata.generation 3',
+      ],
+      [
+        'a running pod without the protocol label',
+        rpcProxyDeployment(RPC_PROXY_EDGE_PROTOCOL_V1),
+        [
+          {
+            metadata: { name: 'rpc-proxy-old', labels: { app: 'rpc-proxy' } },
+            status: { phase: 'Running' },
+          },
+        ],
+        '1 non-terminal pod(s) without clerum.io/rpc-proxy-edge-protocol=signed-assertion-v1: rpc-proxy-old',
+      ],
+    ] satisfies Array<[string, k8s.V1Deployment, k8s.V1Pod[], string]>)(
+      'refuses to create a Host Deployment while the RPC Proxy cohort has %s',
+      async (_case, proxy, pods, blocker) => {
+        const { reconciler, appsApi, coreApi } = createReconciler()
+        routeDeploymentReads(appsApi, proxy, null)
+        coreApi.listNamespacedPod.mockResolvedValue({ items: pods })
+
+        const blocked = (reconciler as any).ensureDeployment(makeHost(), [], undefined)
+        await expect(blocked).rejects.toThrow('strict MCP Host rollout is blocked')
+        await expect(blocked).rejects.toMatchObject({
+          name: 'RpcProxyEdgeCohortBarrierError',
+          reason: 'cohort-not-ready',
+          message: `RPC Proxy edge protocol cohort is not fully on signed-assertion-v1; strict MCP Host rollout is blocked: ${blocker}`,
+        })
+
+        expect(appsApi.readNamespacedDeployment).toHaveBeenCalledWith(rpcProxyRead)
+        expect(coreApi.listNamespacedPod).toHaveBeenCalledWith(rpcProxyPodList)
+        expect(appsApi.createNamespacedDeployment).not.toHaveBeenCalled()
+      }
+    )
+
+    it('creates a labelled Host Deployment once the RPC Proxy cohort carries the protocol', async () => {
+      const { reconciler, appsApi, coreApi } = createReconciler()
+      routeDeploymentReads(appsApi, rpcProxyDeployment(RPC_PROXY_EDGE_PROTOCOL_V1), null)
+      coreApi.listNamespacedPod.mockResolvedValue({
+        items: [
+          {
+            metadata: { labels: { [RPC_PROXY_EDGE_PROTOCOL_LABEL]: RPC_PROXY_EDGE_PROTOCOL_V1 } },
+            status: { phase: 'Running' },
+          },
+        ],
+      })
+
+      await (reconciler as any).ensureDeployment(makeHost(), [], undefined)
+
+      expect(appsApi.readNamespacedDeployment).toHaveBeenCalledWith(rpcProxyRead)
+      expect(coreApi.listNamespacedPod).toHaveBeenCalledWith(rpcProxyPodList)
+      expect(appsApi.createNamespacedDeployment).toHaveBeenCalledOnce()
+      const created = appsApi.createNamespacedDeployment.mock.calls[0]![0].body as k8s.V1Deployment
+      expect(created.spec?.template.metadata?.labels?.[RPC_PROXY_EDGE_PROTOCOL_LABEL]).toBe(
+        'signed-assertion-v1'
+      )
+    })
+
+    it.each(['legacy-headers', 'dedicated-header-v1'])(
+      'refuses to move a Host Deployment labelled %s onto the protocol while the RPC Proxy cohort lacks it',
+      async retired => {
+        const { reconciler, appsApi, coreApi } = createReconciler()
+        routeDeploymentReads(
+          appsApi,
+          rpcProxyDeployment(retired),
+          existingHostDeployment(reconciler, retired)
+        )
+
+        await expect(
+          (reconciler as any).ensureDeployment(makeHost(), [], undefined)
+        ).rejects.toThrow('strict MCP Host rollout is blocked')
+
+        expect(appsApi.readNamespacedDeployment).toHaveBeenCalledWith(rpcProxyRead)
+        expect(coreApi.listNamespacedPod).toHaveBeenCalledWith(rpcProxyPodList)
+        expect(appsApi.replaceNamespacedDeployment).not.toHaveBeenCalled()
+      }
+    )
+
+    it('moves a Host Deployment onto the protocol once the RPC Proxy cohort carries it', async () => {
+      const { reconciler, appsApi, coreApi } = createReconciler()
+      routeDeploymentReads(
+        appsApi,
+        rpcProxyDeployment(RPC_PROXY_EDGE_PROTOCOL_V1),
+        existingHostDeployment(reconciler, 'dedicated-header-v1')
+      )
+
+      await (reconciler as any).ensureDeployment(makeHost(), [], undefined)
+
+      expect(appsApi.readNamespacedDeployment).toHaveBeenCalledWith(rpcProxyRead)
+      expect(coreApi.listNamespacedPod).toHaveBeenCalledWith(rpcProxyPodList)
+      expect(appsApi.replaceNamespacedDeployment).toHaveBeenCalledOnce()
+    })
+
+    it('replaces an already labelled Host Deployment without reading the RPC Proxy cohort', async () => {
+      const { reconciler, appsApi, coreApi } = createReconciler()
+      const existing = existingHostDeployment(reconciler, RPC_PROXY_EDGE_PROTOCOL_V1)
+      existing.spec!.template.spec!.terminationGracePeriodSeconds = 120
+      routeDeploymentReads(appsApi, rpcProxyDeployment(undefined), existing)
+
+      await (reconciler as any).ensureDeployment(makeHost(), [], undefined)
+
+      expect(appsApi.replaceNamespacedDeployment).toHaveBeenCalledOnce()
+      expect(appsApi.readNamespacedDeployment).toHaveBeenCalledWith({
+        namespace: 'mcp-host',
+        name: 'alpha-host',
+      })
+      expect(appsApi.readNamespacedDeployment).not.toHaveBeenCalledWith(rpcProxyRead)
+      expect(coreApi.listNamespacedPod).not.toHaveBeenCalledWith(rpcProxyPodList)
+    })
+
+    it('replaces a held Host Deployment that keeps its retired template without reading the RPC Proxy cohort', async () => {
+      const { reconciler, appsApi, coreApi } = createReconciler()
+      const existing = existingHostDeployment(reconciler, 'legacy-headers')
+      existing.metadata!.labels![RPC_PROXY_EDGE_PROTOCOL_LABEL] = 'legacy-headers'
+      existing.spec!.replicas = 0
+      routeDeploymentReads(appsApi, rpcProxyDeployment('dedicated-header-v1'), existing)
+
+      await expect(
+        (reconciler as any).ensureDeployment(makeHost(), [], undefined, {
+          stateless: true,
+          state: 'suspended',
+          suspensionBlocked: true,
+          allowScaleUpDuringHold: true,
+        })
+      ).resolves.toBe(true)
+
+      expect(appsApi.replaceNamespacedDeployment).toHaveBeenCalledOnce()
+      const replaced = appsApi.replaceNamespacedDeployment.mock.calls[0]![0]
+        .body as k8s.V1Deployment
+      expect(replaced.spec?.replicas).toBe(1)
+      expect(replaced.spec?.template.metadata?.labels?.[RPC_PROXY_EDGE_PROTOCOL_LABEL]).toBe(
+        'legacy-headers'
+      )
+      expect(appsApi.readNamespacedDeployment).toHaveBeenCalledWith({
+        namespace: 'mcp-host',
+        name: 'alpha-host',
+      })
+      expect(appsApi.readNamespacedDeployment).not.toHaveBeenCalledWith(rpcProxyRead)
+      expect(coreApi.listNamespacedPod).not.toHaveBeenCalledWith(rpcProxyPodList)
+    })
+
+    const blockedPrefix = 'RPC Proxy edge protocol cohort cannot be read:'
+    const rbacHint =
+      '. HCC needs get on deployments/rpc-proxy and list on pods in namespace "rpc-proxy", ' +
+      'granted by Role and RoleBinding "host-context-controller-rpc-proxy-runtime" to ' +
+      'ServiceAccount control-plane/host-context-controller, declared in deploy/base/rpc-proxy/rbac.yaml'
+    const readFailures: Array<{
+      case: string
+      read: 'deployment' | 'pods'
+      failure: () => unknown
+      reason: 'deployment-read-failed' | 'pod-list-failed'
+      statusCode: number | undefined
+      message: string
+    }> = [
+      {
+        case: 'the RPC Proxy Deployment read answers 403',
+        read: 'deployment',
+        failure: () => ({ code: 403 }),
+        reason: 'deployment-read-failed',
+        statusCode: 403,
+        message: `${blockedPrefix} reading Deployment "rpc-proxy" in namespace "rpc-proxy" failed with HTTP 403; strict MCP Host rollout is blocked${rbacHint}`,
+      },
+      {
+        case: 'the RPC Proxy Deployment read answers 404',
+        read: 'deployment',
+        failure: () => ({ code: 404 }),
+        reason: 'deployment-read-failed',
+        statusCode: 404,
+        message: `${blockedPrefix} reading Deployment "rpc-proxy" in namespace "rpc-proxy" failed with HTTP 404; strict MCP Host rollout is blocked. No Deployment "rpc-proxy" exists in namespace "rpc-proxy"; check CONTEXT_MAPPER_RPC_PROXY_NAMESPACE`,
+      },
+      {
+        case: 'the RPC Proxy Deployment read answers 500',
+        read: 'deployment',
+        failure: () => ({ response: { statusCode: 500 } }),
+        reason: 'deployment-read-failed',
+        statusCode: 500,
+        message: `${blockedPrefix} reading Deployment "rpc-proxy" in namespace "rpc-proxy" failed with HTTP 500; strict MCP Host rollout is blocked`,
+      },
+      {
+        case: 'the RPC Proxy Deployment read times out',
+        read: 'deployment',
+        failure: () => new K8sRequestTimeoutError('AppsV1Api.readNamespacedDeployment', 30_000),
+        reason: 'deployment-read-failed',
+        statusCode: undefined,
+        message: `${blockedPrefix} reading Deployment "rpc-proxy" in namespace "rpc-proxy" failed with no HTTP status; strict MCP Host rollout is blocked`,
+      },
+      {
+        case: 'the RPC Proxy pod list answers 403',
+        read: 'pods',
+        failure: () => ({ code: 403 }),
+        reason: 'pod-list-failed',
+        statusCode: 403,
+        message: `${blockedPrefix} listing pods "app=rpc-proxy" in namespace "rpc-proxy" failed with HTTP 403; strict MCP Host rollout is blocked${rbacHint}`,
+      },
+      {
+        case: 'the RPC Proxy pod list answers 404',
+        read: 'pods',
+        failure: () => ({ code: 404 }),
+        reason: 'pod-list-failed',
+        statusCode: 404,
+        message: `${blockedPrefix} listing pods "app=rpc-proxy" in namespace "rpc-proxy" failed with HTTP 404; strict MCP Host rollout is blocked`,
+      },
+    ]
+
+    /** Fail one cohort read; the other answers a ready cohort, the Host read answers `host`. */
+    function failCohortRead(
+      appsApi: ReturnType<typeof createMockAppsApi>,
+      coreApi: ReturnType<typeof createMockCoreApi>,
+      row: (typeof readFailures)[number],
+      failure: unknown,
+      host: k8s.V1Deployment | null
+    ) {
+      if (row.read === 'deployment') {
+        appsApi.readNamespacedDeployment.mockImplementation(
+          async ({ name, namespace }: { name: string; namespace: string }) => {
+            if (name === 'rpc-proxy' && namespace === 'rpc-proxy') throw failure
+            if (host === null) throw { code: 404 }
+            return structuredClone(host)
+          }
+        )
+      } else {
+        routeDeploymentReads(appsApi, rpcProxyDeployment(RPC_PROXY_EDGE_PROTOCOL_V1), host)
+        coreApi.listNamespacedPod.mockRejectedValue(failure)
+      }
+    }
+
+    async function expectNamedReadFailure(
+      blocked: Promise<unknown>,
+      row: (typeof readFailures)[number],
+      failure: unknown,
+      appsApi: ReturnType<typeof createMockAppsApi>,
+      coreApi: ReturnType<typeof createMockCoreApi>
+    ) {
+      const error = await blocked.then(
+        value => ({ resolved: value }),
+        (rejection: unknown) => rejection
+      )
+      expect(error).toMatchObject({
+        name: 'RpcProxyEdgeCohortBarrierError',
+        reason: row.reason,
+        message: row.message,
+      })
+      expect(error).toBeInstanceOf(RpcProxyEdgeCohortBarrierError)
+      expect((error as RpcProxyEdgeCohortBarrierError).statusCode).toBe(row.statusCode)
+      expect((error as RpcProxyEdgeCohortBarrierError).cause).toBe(failure)
+      expect(error).not.toHaveProperty('code')
+      expect(appsApi.readNamespacedDeployment).toHaveBeenCalledWith(rpcProxyRead)
+      if (row.read === 'deployment') {
+        expect(coreApi.listNamespacedPod).not.toHaveBeenCalledWith(rpcProxyPodList)
+      } else {
+        expect(coreApi.listNamespacedPod).toHaveBeenCalledWith(rpcProxyPodList)
+      }
+    }
+
+    it.each(readFailures)(
+      'refuses to create a Host Deployment with a named error when $case',
+      async row => {
+        const { reconciler, appsApi, coreApi } = createReconciler()
+        const failure = row.failure()
+        failCohortRead(appsApi, coreApi, row, failure, null)
+
+        await expectNamedReadFailure(
+          (reconciler as any).ensureDeployment(makeHost(), [], undefined),
+          row,
+          failure,
+          appsApi,
+          coreApi
+        )
+        expect(appsApi.createNamespacedDeployment).not.toHaveBeenCalled()
+      }
+    )
+
+    it.each(readFailures)(
+      'refuses to move a Host Deployment onto the protocol with a named error when $case',
+      async row => {
+        const { reconciler, appsApi, coreApi } = createReconciler()
+        const failure = row.failure()
+        failCohortRead(
+          appsApi,
+          coreApi,
+          row,
+          failure,
+          existingHostDeployment(reconciler, 'dedicated-header-v1')
+        )
+
+        await expectNamedReadFailure(
+          (reconciler as any).ensureDeployment(makeHost(), [], undefined),
+          row,
+          failure,
+          appsApi,
+          coreApi
+        )
+        expect(appsApi.readNamespacedDeployment).toHaveBeenCalledWith({
+          namespace: 'mcp-host',
+          name: 'alpha-host',
+        })
+        expect(appsApi.replaceNamespacedDeployment).not.toHaveBeenCalled()
+      }
+    )
+  })
+
   it('keys GFS lifecycle evidence by namespace/name/uid and refuses a missing uid (#696)', () => {
     const helper = HostReconciler as unknown as {
       gfsLifecycleEvidenceKey(host: Pick<HostCRD, 'namespace' | 'name' | 'uid'>): string | undefined
@@ -2760,5 +3128,344 @@ describe('HostReconciler.observeFrontsOAuthServer transient-blip retry (R4-M9)',
     })
     // Retried up to the bounded ceiling (3 total attempts).
     expect(calls).toBe(3)
+  })
+})
+
+describe('Host Deployment pull Secret from config', () => {
+  it('sets imagePullSecrets on the Host Deployment only for a non-empty Secret name', () => {
+    const original = config.hostImagePullSecretName
+    onTestFinished(() => {
+      config.hostImagePullSecretName = original
+    })
+    const { reconciler } = createReconciler()
+
+    config.hostImagePullSecretName = ''
+    const none = reconciler.buildDeployment(makeHost()).spec!.template!.spec!
+    expect(none.imagePullSecrets).toBeUndefined()
+    // Witness: the Deployment was built from this config.
+    expect(none.containers.find(c => c.name === 'mcp-host')?.image).toBe('clerum/mcp-host:0.6.0')
+
+    config.hostImagePullSecretName = 'regcred'
+    const named = reconciler.buildDeployment(makeHost()).spec!.template!.spec!
+    expect(named.imagePullSecrets).toEqual([{ name: 'regcred' }])
+  })
+})
+
+describe('Host workspace PVC StorageClass from config', () => {
+  // Like the apiserver's ValidatePersistentVolumeClaimUpdate for a claim with no volumeName: the
+  // spec is immutable, apart from volumeName and a nil class moving to a class, "" included. Only
+  // the class a beta annotation names can replace a nil one. The apiserver defaults volumeMode
+  // before it compares. This mock also refuses dropping the annotation, which upstream allows in
+  // that upgrade: it can only refuse more than the apiserver, and ensurePvc keeps annotations.
+  const BETA_CLASS_ANNOTATION = 'volume.beta.kubernetes.io/storage-class'
+  const immutablePvcSpec = ({
+    storageClassName: _class,
+    volumeName: _volume,
+    volumeMode,
+    ...rest
+  }: k8s.V1PersistentVolumeClaimSpec) => ({ ...rest, volumeMode: volumeMode ?? 'Filesystem' })
+  const apiserverPvcReplace =
+    (live: k8s.V1PersistentVolumeClaim) =>
+    async ({ body }: { body: k8s.V1PersistentVolumeClaim }) => {
+      const liveClass = live.spec!.storageClassName
+      const sentClass = body.spec!.storageClassName
+      const betaClass = live.metadata?.annotations?.[BETA_CLASS_ANNOTATION]
+      const classAllowed =
+        sentClass === liveClass ||
+        (liveClass === undefined && (betaClass === undefined || sentClass === betaClass))
+      const allowed =
+        classAllowed &&
+        body.metadata?.annotations?.[BETA_CLASS_ANNOTATION] === betaClass &&
+        isDeepStrictEqual(immutablePvcSpec(body.spec!), immutablePvcSpec(live.spec!))
+      if (!allowed) {
+        throw Object.assign(new Error('spec is immutable after creation'), { code: 422 })
+      }
+      return body
+    }
+
+  it('omits storageClassName from the workspace PVC when no class is configured', () => {
+    const original = config.hostWorkspaceStorageClassName
+    onTestFinished(() => {
+      config.hostWorkspaceStorageClassName = original
+    })
+    const { reconciler } = createReconciler()
+    const buildPvc = (host: HostCRD): k8s.V1PersistentVolumeClaim =>
+      (reconciler as unknown as { buildPvc(h: HostCRD): k8s.V1PersistentVolumeClaim }).buildPvc(
+        host
+      )
+
+    config.hostWorkspaceStorageClassName = undefined
+    const unset = buildPvc(makeHost()).spec!
+    expect(unset).not.toHaveProperty('storageClassName')
+    // Witness: the claim was built and inspected.
+    expect(unset.accessModes).toEqual(['ReadWriteOnce'])
+    expect(unset.resources?.requests?.storage).toBe('10Gi')
+
+    config.hostWorkspaceStorageClassName = 'standard-rwo'
+    expect(buildPvc(makeHost()).spec!.storageClassName).toBe('standard-rwo')
+  })
+
+  it('keeps an explicit empty storageClassName on the workspace PVC', () => {
+    const original = config.hostWorkspaceStorageClassName
+    onTestFinished(() => {
+      config.hostWorkspaceStorageClassName = original
+    })
+    const { reconciler } = createReconciler()
+
+    config.hostWorkspaceStorageClassName = ''
+    const spec = (
+      reconciler as unknown as { buildPvc(h: HostCRD): k8s.V1PersistentVolumeClaim }
+    ).buildPvc(makeHost()).spec!
+    // "" disables dynamic provisioning; it must not be dropped like an unset class.
+    expect(spec).toHaveProperty('storageClassName', '')
+  })
+
+  // 'standard-rwo' is the class the DefaultStorageClass admission plugin set on a claim created
+  // without one. "" is a claim an earlier CONTEXT_MAPPER_HOST_WORKSPACE_STORAGE_CLASS="" left
+  // behind: the apiserver refuses "" -> nil as it refuses any other class change.
+  it.each(['standard-rwo', ''])(
+    'keeps the live class %j when it replaces an unbound PVC and no class is configured',
+    async liveClass => {
+      const original = config.hostWorkspaceStorageClassName
+      onTestFinished(() => {
+        config.hostWorkspaceStorageClassName = original
+      })
+      config.hostWorkspaceStorageClassName = undefined
+      const { reconciler, coreApi } = createReconciler()
+      // Pending (WaitForFirstConsumer, or a suspended Host), so it has no volumeName.
+      const live: k8s.V1PersistentVolumeClaim = {
+        metadata: {
+          name: 'alpha-host-workspace',
+          namespace: 'mcp-host',
+          uid: 'pvc-uid',
+          labels: {
+            'clerum.io/host': 'alpha-host',
+            'clerum.io/managed-by': 'host-context-controller',
+          },
+          resourceVersion: '7',
+        },
+        spec: {
+          storageClassName: liveClass,
+          volumeMode: 'Filesystem',
+          accessModes: ['ReadWriteOnce'],
+          resources: { requests: { storage: '10Gi' } },
+        },
+        status: { phase: 'Pending' },
+      }
+      coreApi.readNamespacedPersistentVolumeClaim.mockResolvedValue(live)
+      coreApi.replaceNamespacedPersistentVolumeClaim.mockImplementation(apiserverPvcReplace(live))
+
+      await expect(
+        (reconciler as unknown as { ensurePvc(h: HostCRD): Promise<boolean> }).ensurePvc(makeHost())
+      ).resolves.toBe(true)
+      expect(coreApi.replaceNamespacedPersistentVolumeClaim).toHaveBeenCalledOnce()
+      const [{ body }] = coreApi.replaceNamespacedPersistentVolumeClaim.mock.calls[0]
+      expect(body.spec.storageClassName).toBe(liveClass)
+      expect(body.metadata.resourceVersion).toBe('7')
+    }
+  )
+
+  it.each([undefined, 'standard-rwo'])(
+    'keeps the live annotations and finalizers when it replaces an unbound PVC (configured class %s)',
+    async configuredClass => {
+      const original = config.hostWorkspaceStorageClassName
+      onTestFinished(() => {
+        config.hostWorkspaceStorageClassName = original
+      })
+      config.hostWorkspaceStorageClassName = configuredClass
+      const { reconciler, coreApi } = createReconciler()
+      // A Pending claim as other controllers leave it: the scheduler's
+      // selected-node, the provisioner annotation and the pvc-protection finalizer.
+      const liveAnnotations = {
+        'volume.kubernetes.io/selected-node': 'node-a',
+        'volume.kubernetes.io/storage-provisioner': 'pd.csi.storage.gke.io',
+      }
+      const live: k8s.V1PersistentVolumeClaim = {
+        metadata: {
+          name: 'alpha-host-workspace',
+          namespace: 'mcp-host',
+          uid: 'pvc-uid',
+          labels: {
+            'clerum.io/host': 'alpha-host',
+            'clerum.io/managed-by': 'host-context-controller',
+          },
+          annotations: { ...liveAnnotations },
+          finalizers: ['kubernetes.io/pvc-protection'],
+          resourceVersion: '7',
+        },
+        spec: {
+          storageClassName: 'standard-rwo',
+          volumeMode: 'Filesystem',
+          accessModes: ['ReadWriteOnce'],
+          resources: { requests: { storage: '10Gi' } },
+        },
+        status: { phase: 'Pending' },
+      }
+      coreApi.readNamespacedPersistentVolumeClaim.mockResolvedValue(live)
+      coreApi.replaceNamespacedPersistentVolumeClaim.mockImplementation(apiserverPvcReplace(live))
+
+      await expect(
+        (reconciler as unknown as { ensurePvc(h: HostCRD): Promise<boolean> }).ensurePvc(makeHost())
+      ).resolves.toBe(true)
+      // Liveness witness: the unbound-claim replace ran.
+      expect(coreApi.replaceNamespacedPersistentVolumeClaim).toHaveBeenCalledOnce()
+      const [{ body }] = coreApi.replaceNamespacedPersistentVolumeClaim.mock.calls[0]
+      expect(body.metadata.annotations).toEqual(liveAnnotations)
+      expect(body.metadata.finalizers).toEqual(['kubernetes.io/pvc-protection'])
+      expect(body.metadata.labels).toEqual({
+        'clerum.io/managed-by': 'host-context-controller',
+        'clerum.io/host': 'alpha-host',
+      })
+      expect(body.metadata.resourceVersion).toBe('7')
+      expect(body.spec.storageClassName).toBe('standard-rwo')
+    }
+  )
+
+  it.each([
+    { configuredClass: undefined, sentClass: undefined },
+    { configuredClass: 'class-a', sentClass: 'class-a' },
+  ])(
+    'replaces an unbound PVC that has no live class (configured class $configuredClass)',
+    async ({ configuredClass, sentClass }) => {
+      const original = config.hostWorkspaceStorageClassName
+      onTestFinished(() => {
+        config.hostWorkspaceStorageClassName = original
+      })
+      config.hostWorkspaceStorageClassName = configuredClass
+      const { reconciler, coreApi } = createReconciler()
+      // A claim the cluster left without a class: no default StorageClass when it
+      // was created, so the apiserver still allows nil -> class on update.
+      const live: k8s.V1PersistentVolumeClaim = {
+        metadata: {
+          name: 'alpha-host-workspace',
+          namespace: 'mcp-host',
+          uid: 'pvc-uid',
+          labels: {
+            'clerum.io/host': 'alpha-host',
+            'clerum.io/managed-by': 'host-context-controller',
+          },
+          resourceVersion: '7',
+        },
+        spec: {
+          volumeMode: 'Filesystem',
+          accessModes: ['ReadWriteOnce'],
+          resources: { requests: { storage: '10Gi' } },
+        },
+        status: { phase: 'Pending' },
+      }
+      coreApi.readNamespacedPersistentVolumeClaim.mockResolvedValue(live)
+      coreApi.replaceNamespacedPersistentVolumeClaim.mockImplementation(apiserverPvcReplace(live))
+
+      await expect(
+        (reconciler as unknown as { ensurePvc(h: HostCRD): Promise<boolean> }).ensurePvc(makeHost())
+      ).resolves.toBe(true)
+      expect(coreApi.replaceNamespacedPersistentVolumeClaim).toHaveBeenCalledOnce()
+      const [{ body }] = coreApi.replaceNamespacedPersistentVolumeClaim.mock.calls[0]
+      expect(body.spec.storageClassName).toBe(sentClass)
+      expect(body.metadata.resourceVersion).toBe('7')
+    }
+  )
+
+  it('sends the configured class, not the live one, and fails the pass when the apiserver refuses it (#1310)', async () => {
+    const original = config.hostWorkspaceStorageClassName
+    onTestFinished(() => {
+      config.hostWorkspaceStorageClassName = original
+    })
+    config.hostWorkspaceStorageClassName = 'class-a'
+    const { reconciler, coreApi } = createReconciler()
+    const live: k8s.V1PersistentVolumeClaim = {
+      metadata: {
+        name: 'alpha-host-workspace',
+        namespace: 'mcp-host',
+        uid: 'pvc-uid',
+        labels: {
+          'clerum.io/host': 'alpha-host',
+          'clerum.io/managed-by': 'host-context-controller',
+        },
+        resourceVersion: '7',
+      },
+      spec: {
+        storageClassName: 'class-b',
+        volumeMode: 'Filesystem',
+        accessModes: ['ReadWriteOnce'],
+        resources: { requests: { storage: '10Gi' } },
+      },
+      status: { phase: 'Pending' },
+    }
+    coreApi.readNamespacedPersistentVolumeClaim.mockResolvedValue(live)
+    coreApi.replaceNamespacedPersistentVolumeClaim.mockImplementation(apiserverPvcReplace(live))
+
+    await expect(
+      (reconciler as unknown as { ensurePvc(h: HostCRD): Promise<boolean> }).ensurePvc(makeHost())
+    ).resolves.toBe(false)
+    // Liveness witness: the unbound-claim replace ran. Overwriting the configured
+    // class with the live one would hide the configured/live mismatch (#1310).
+    expect(coreApi.replaceNamespacedPersistentVolumeClaim).toHaveBeenCalledOnce()
+    const [{ body }] = coreApi.replaceNamespacedPersistentVolumeClaim.mock.calls[0]
+    expect(body.spec.storageClassName).toBe('class-a')
+  })
+
+  it.each<{
+    name: string
+    spec: k8s.V1PersistentVolumeClaimSpec
+    annotations: Record<string, string>
+    resolves: boolean
+  }>([
+    {
+      name: 'a size the Pending claim does not have',
+      spec: { resources: { requests: { storage: '5Gi' } } },
+      annotations: {},
+      resolves: false,
+    },
+    {
+      name: 'a class that differs from the beta annotation',
+      spec: {},
+      annotations: { [BETA_CLASS_ANNOTATION]: 'class-b' },
+      resolves: false,
+    },
+    {
+      name: 'the class the beta annotation names',
+      spec: {},
+      annotations: { [BETA_CLASS_ANNOTATION]: 'class-a' },
+      resolves: true,
+    },
+  ])('sends $name and the pass follows the apiserver', async ({ spec, annotations, resolves }) => {
+    const original = config.hostWorkspaceStorageClassName
+    onTestFinished(() => {
+      config.hostWorkspaceStorageClassName = original
+    })
+    config.hostWorkspaceStorageClassName = 'class-a'
+    const { reconciler, coreApi } = createReconciler()
+    const live: k8s.V1PersistentVolumeClaim = {
+      metadata: {
+        name: 'alpha-host-workspace',
+        namespace: 'mcp-host',
+        uid: 'pvc-uid',
+        labels: {
+          'clerum.io/host': 'alpha-host',
+          'clerum.io/managed-by': 'host-context-controller',
+        },
+        annotations,
+        resourceVersion: '7',
+      },
+      spec: {
+        volumeMode: 'Filesystem',
+        accessModes: ['ReadWriteOnce'],
+        resources: { requests: { storage: config.hostWorkspaceStorageSize } },
+        ...spec,
+      },
+      status: { phase: 'Pending' },
+    }
+    coreApi.readNamespacedPersistentVolumeClaim.mockResolvedValue(live)
+    coreApi.replaceNamespacedPersistentVolumeClaim.mockImplementation(apiserverPvcReplace(live))
+
+    await expect(
+      (reconciler as unknown as { ensurePvc(h: HostCRD): Promise<boolean> }).ensurePvc(makeHost())
+    ).resolves.toBe(resolves)
+    // Liveness witness: the unbound-claim replace ran, with what buildPvc sends.
+    expect(coreApi.replaceNamespacedPersistentVolumeClaim).toHaveBeenCalledOnce()
+    const [{ body }] = coreApi.replaceNamespacedPersistentVolumeClaim.mock.calls[0]
+    expect(body.spec.storageClassName).toBe('class-a')
+    expect(body.spec.resources.requests.storage).toBe(config.hostWorkspaceStorageSize)
   })
 })

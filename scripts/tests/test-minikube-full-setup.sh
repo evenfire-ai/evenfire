@@ -83,11 +83,6 @@ esac
 exit 0
 STUB
 
-  cat > "$tmp/python3" <<'STUB'
-#!/usr/bin/env bash
-exit 0
-STUB
-
   cat > "$tmp/minikube" <<'STUB'
 #!/usr/bin/env bash
 set -euo pipefail
@@ -162,7 +157,7 @@ touch "$STATE_DIR/started"
 exit 0
 STUB
 
-  chmod +x "$tmp/docker" "$tmp/python3" "$tmp/minikube" "$tmp/kubectl" "$tmp/start.sh"
+  chmod +x "$tmp/docker" "$tmp/minikube" "$tmp/kubectl" "$tmp/start.sh"
   mkdir -p "$tmp/state"
 
   if PATH="$tmp:$PATH" \
@@ -211,11 +206,6 @@ case "${1:-} ${2:-}" in
     ;;
   "info ") ;;
 esac
-exit 0
-STUB
-
-  cat > "$tmp/python3" <<'STUB'
-#!/usr/bin/env bash
 exit 0
 STUB
 
@@ -268,7 +258,7 @@ printf 'start-helper %s\n' "$*" >>"$LOG_FILE"
 exit 0
 STUB
 
-  chmod +x "$tmp/docker" "$tmp/python3" "$tmp/minikube" "$tmp/kubectl" "$tmp/start.sh"
+  chmod +x "$tmp/docker" "$tmp/minikube" "$tmp/kubectl" "$tmp/start.sh"
 
   if PATH="$tmp:$PATH" \
      TEST_LOG_FILE="$log_file" \
@@ -1530,8 +1520,59 @@ assert_recovery_migrations_are_head_bound() {
   fi
 }
 
+assert_edge_rollout_apply_guard_precedes_full_overlay() {
+  local guard_line apply_line restart_line
+  guard_line="$(grep -n 'assert-rpc-proxy-edge-apply-safe.rb' scripts/minikube/full-setup.sh | head -1 | cut -d: -f1)"
+  apply_line="$(grep -n '\$KC kustomize "\$ACTIVE_MINIKUBE_RENDER_DIR" | \$KC apply -f -' scripts/minikube/full-setup.sh | head -1 | cut -d: -f1)"
+  restart_line="$(grep -n 'restart-targets' scripts/minikube/full-setup.sh | tail -1 | cut -d: -f1)"
+  if [[ -n "$guard_line" && -n "$apply_line" && -n "$restart_line" && \
+        "$guard_line" -lt "$apply_line" && "$restart_line" -gt "$apply_line" && \
+        "$(sed -n "${restart_line}p" scripts/minikube/full-setup.sh)" == *rollout-rpc-proxy-edge-protocol.sh* ]]; then
+    pass "full setup guards full-overlay apply and uses ordered edge-protocol restarts"
+  else
+    fail "full setup lacks its apply guard or ordered edge-protocol restart coordinator"
+  fi
+}
+
 # The guard that keeps this file honest: a case defined but never added to the
 # call block below reports nothing at all, which reads as a green run.
+# The LLM model seed may re-enable a disabled row only on a DB this run
+# created. Run the real block from full-setup.sh against a stubbed $KC.
+assert_control_db_freshness_is_derived_fail_closed() {
+  local block problems="" got
+  block="$(awk '/^# Whether this run starts the control DB empty/{s=1} s{print} s && /^fi$/{exit}' \
+    "$REPO_ROOT/scripts/minikube/full-setup.sh")"
+  if [ -z "$block" ]; then
+    fail "full-setup.sh has no control DB freshness block"
+    return
+  fi
+  freshness() { # <RESET_DB> <pvc lookup: present|absent|error>
+    bash -c '
+      set -euo pipefail
+      err() { echo "ERR $*"; }
+      kc_stub() { case "$PVC" in present) echo persistentvolumeclaim/control-postgres-data ;; absent) ;; error) return 1 ;; esac; }
+      KC=kc_stub RESET_DB="$1" PVC="$2"
+      eval "$3"
+      echo "fresh=$CONTROL_DB_CREATED_BY_RUN"' _ "$1" "$2" "$block" 2>&1 || true
+  }
+  got="$(freshness true present)";  [ "$got" = "fresh=true" ]  || problems+="reset: $got; "
+  got="$(freshness false absent)";  [ "$got" = "fresh=true" ]  || problems+="no volume: $got; "
+  got="$(freshness false present)"; [ "$got" = "fresh=false" ] || problems+="reused volume: $got; "
+  got="$(freshness false error)"
+  case "$got" in *fresh=*) problems+="failed lookup did not stop setup: $got; " ;; esac
+  # shellcheck disable=SC2016
+  if grep -Fq 'LLM_ENSURE_DB_FRESH="${CONTROL_DB_CREATED_BY_RUN}"' "$REPO_ROOT/scripts/minikube/full-setup.sh" &&
+     [ "$(grep -nF '# Whether this run starts the control DB empty' "$REPO_ROOT/scripts/minikube/full-setup.sh" | cut -d: -f1)" -lt \
+       "$(grep -nF '# 6b. Deploy via kustomize' "$REPO_ROOT/scripts/minikube/full-setup.sh" | cut -d: -f1)" ]; then :; else
+    problems+="freshness is not computed before 6b or not passed to the seed; "
+  fi
+  if [ -z "$problems" ]; then
+    pass "control DB freshness: reset or no volume is fresh, a reused volume is not, a failed lookup aborts"
+  else
+    fail "$problems"
+  fi
+}
+
 assert_every_defined_case_is_invoked() {
   local self defined invoked missing
   self="$REPO_ROOT/scripts/tests/test-minikube-full-setup.sh"
@@ -1584,6 +1625,7 @@ assert_trace_writer_fence_is_behaviorally_fail_closed
 assert_interrupted_recovery_resume_restores_all_writer_fences
 assert_interrupted_recovery_fence_is_behaviorally_fail_closed
 assert_recovery_migrations_are_head_bound
+assert_edge_rollout_apply_guard_precedes_full_overlay
 assert_skip_build_follows_the_recorded_image_source
 assert_skip_build_says_it_is_following_the_cluster
 assert_an_acquiring_run_still_honours_image_source
@@ -1591,6 +1633,7 @@ assert_a_cluster_with_no_record_keeps_the_env_default
 assert_the_effective_tag_comes_from_the_record_not_the_pin
 assert_the_effective_tag_precedence_is_override_then_record_then_pin
 assert_the_pull_path_forwards_skip_uis
+assert_control_db_freshness_is_derived_fail_closed
 assert_every_defined_case_is_invoked
 
 exit $FAIL

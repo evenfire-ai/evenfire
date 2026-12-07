@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
+import { RuntimeActionAuthorityError } from '../../../runtime/actionAuthority'
 import { LlmError } from '../../errors'
 import { LlmPort } from '../../interfaces'
 import type { TokenCounter } from '../../tokenizer/tokenCounter'
@@ -52,6 +53,20 @@ function createMockLlmPort(): LlmPort {
 }
 
 describe('DefaultReasoningPort.respondWithTools', () => {
+  it('preserves typed runtime authority availability failures', async () => {
+    const mockLlm = createMockLlmPort()
+    const authorityError = new RuntimeActionAuthorityError('authority_unavailable')
+    ;(mockLlm.completeWithTools as any).mockRejectedValue(authorityError)
+
+    const port = new DefaultReasoningPort(
+      mockLlm,
+      new DefaultPromptBuilder({ nativeToolPresentation: 'direct' })
+    )
+    const result = await port.respondWithTools({ messages: [], available_tools: [] })
+
+    expect(result).toEqual({ type: 'error', error: authorityError })
+  })
+
   it('should classify tool_calls response as RespondResult.ToolCalls', async () => {
     const mockLlm = createMockLlmPort()
     ;(mockLlm.completeWithTools as any).mockResolvedValue({
@@ -173,6 +188,20 @@ describe('DefaultReasoningPort.respondWithTools', () => {
 })
 
 describe('DefaultReasoningPort.continueWithToolResults', () => {
+  it('preserves typed runtime authority denials', async () => {
+    const mockLlm = createMockLlmPort()
+    const authorityError = new RuntimeActionAuthorityError('access_path_stale')
+    ;(mockLlm.completeWithTools as any).mockRejectedValue(authorityError)
+
+    const port = new DefaultReasoningPort(
+      mockLlm,
+      new DefaultPromptBuilder({ nativeToolPresentation: 'direct' })
+    )
+    const result = await port.continueWithToolResults({ messages: [], available_tools: [] }, [])
+
+    expect(result).toEqual({ type: 'error', error: authorityError })
+  })
+
   it('should append tool results after conversation messages (Risk 3.5)', async () => {
     const mockLlm = createMockLlmPort()
     ;(mockLlm.completeWithTools as any).mockResolvedValue({
@@ -371,6 +400,66 @@ describe('DefaultReasoningPort context-breakdown capture (F1.2)', () => {
     expect(result.type).toBe('text') // turn succeeded
     expect(sink).not.toHaveBeenCalled() // breakdown swallowed
   })
+
+  const SECRET_TEXT = 'provider payload sk-live-SECRET-0123 {"prompt":"private text"}'
+  it.each([
+    ['an Error', () => new Error(SECRET_TEXT), { name: 'Error' }],
+    ['a plain object', () => ({ message: SECRET_TEXT, body: SECRET_TEXT }), { thrown: 'object' }],
+    ['a string', () => SECRET_TEXT, { thrown: 'string' }],
+  ])(
+    'logs a counter throwing %s as a bounded summary, never its content',
+    async (_case, make, err) => {
+      const previousConsole = { log: console.log, error: console.error, warn: console.warn }
+      const output = vi.spyOn(console, 'error').mockImplementation(() => {})
+      vi.resetModules()
+      try {
+        // The logger binds its sink at import time, so load the port (and the
+        // logger it imports) after the sink is captured.
+        const { DefaultReasoningPort: FreshPort } = await import('../port')
+        const { DefaultPromptBuilder: FreshBuilder } = await import('../promptBuilder')
+        const mockLlm = createMockLlmPort()
+        ;(mockLlm.completeWithTools as any).mockResolvedValue(okToolResponse)
+        const leaking: TokenCounter = {
+          ...createStubTokenCounter(),
+          countSync: () => {
+            throw make()
+          },
+        }
+        const port = new FreshPort(
+          mockLlm,
+          new FreshBuilder({ nativeToolPresentation: 'direct' }),
+          undefined,
+          undefined,
+          parts,
+          leaking,
+          vi.fn(),
+          100000
+        )
+
+        await port.respondWithTools({
+          messages: [{ role: 'user', content: 'hi' }],
+          available_tools: [],
+        })
+
+        expect(output).toHaveBeenCalledOnce()
+        const line = output.mock.calls[0]![0] as string
+        expect(line).not.toContain('sk-live-SECRET-0123')
+        expect(line).not.toContain('private text')
+        expect(JSON.parse(line)).toMatchObject({
+          component: 'Reasoning',
+          level: 'error',
+          msg: 'Context breakdown capture failed (ignored)',
+          err,
+        })
+      } finally {
+        output.mockRestore()
+        console.log = previousConsole.log
+        console.error = previousConsole.error
+        console.warn = previousConsole.warn
+        vi.resetModules()
+      }
+    }
+  )
 
   it('is a no-op when tokenCounter / sink are not wired', async () => {
     const mockLlm = createMockLlmPort()

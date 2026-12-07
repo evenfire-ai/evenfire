@@ -41,11 +41,14 @@ type ClerumBridge = {
       resourceId: string,
       drive?: string,
       cursor?: string,
-      options?: { signal?: AbortSignal }
+      options?: { subscribeAbort?: (onAbort: () => void) => (() => void) | null }
     ) => Promise<unknown>
     download: (
       uri: string,
-      options?: { maxBytes?: number; signal?: AbortSignal }
+      options?: {
+        maxBytes?: number
+        subscribeAbort?: (onAbort: () => void) => (() => void) | null
+      }
     ) => Promise<unknown>
     zipStream: {
       start: () => Promise<{ jobId: string }>
@@ -53,7 +56,10 @@ type ClerumBridge = {
         jobId: string,
         name: string,
         uri: string,
-        options?: { maxBytes?: number; signal?: AbortSignal }
+        options?: {
+          maxBytes?: number
+          subscribeAbort?: (onAbort: () => void) => (() => void) | null
+        }
       ) => Promise<unknown>
     }
   }
@@ -91,13 +97,18 @@ describe('preload cancellable GFS bridge (R2-L3)', () => {
   it('starts no IPC or producer work for an already-aborted signal', async () => {
     const controller = new AbortController()
     controller.abort()
+    const subscribeAbort = (onAbort: () => void) => {
+      if (controller.signal.aborted) return null
+      controller.signal.addEventListener('abort', onAbort, { once: true })
+      return () => controller.signal.removeEventListener('abort', onAbort)
+    }
 
     // The rejection is awaited WITH A BOUND: against the pre-R2-L3 bridge
     // this call never settles, and the test must fail with an assertion
     // ("the bridge did not reject") rather than hang until the runner's
     // timeout.
     const listing = await settleWithin(
-      bridge.gfs.listChildren('folder-1', 'main', undefined, { signal: controller.signal }).then(
+      bridge.gfs.listChildren('folder-1', 'main', undefined, { subscribeAbort }).then(
         () => ({ settled: 'resolved' as const }),
         error => ({ settled: 'rejected' as const, error })
       )
@@ -105,11 +116,11 @@ describe('preload cancellable GFS bridge (R2-L3)', () => {
     expect(listing).not.toBe(TIMEOUT)
     expect(listing).toMatchObject({
       settled: 'rejected',
-      error: { name: 'AbortError' },
+      error: { message: 'GFS_ABORTED_BEFORE_INVOKE' },
     })
 
     const download = await settleWithin(
-      bridge.gfs.download('gfs://main/x', { signal: controller.signal }).then(
+      bridge.gfs.download('gfs://main/x', { subscribeAbort }).then(
         () => ({ settled: 'resolved' as const }),
         error => ({ settled: 'rejected' as const, error })
       )
@@ -117,7 +128,7 @@ describe('preload cancellable GFS bridge (R2-L3)', () => {
     expect(download).not.toBe(TIMEOUT)
     expect(download).toMatchObject({
       settled: 'rejected',
-      error: { name: 'AbortError' },
+      error: { message: 'GFS_ABORTED_BEFORE_INVOKE' },
     })
 
     expect(electron.ipcRenderer.invoke).not.toHaveBeenCalled()
@@ -126,8 +137,20 @@ describe('preload cancellable GFS bridge (R2-L3)', () => {
 
   it('carries a requestId, fires gfs:abort once on abort, and detaches on settle', async () => {
     const controller = new AbortController()
+    let resolveInvoke!: (value: unknown) => void
+    electron.ipcRenderer.invoke.mockImplementationOnce(
+      () =>
+        new Promise(resolve => {
+          resolveInvoke = resolve
+        })
+    )
+    const removeListener = vi.spyOn(controller.signal, 'removeEventListener')
+    const subscribeAbort = (onAbort: () => void) => {
+      controller.signal.addEventListener('abort', onAbort, { once: true })
+      return () => controller.signal.removeEventListener('abort', onAbort)
+    }
     const pending = bridge.gfs.listChildren('folder-1', 'main', undefined, {
-      signal: controller.signal,
+      subscribeAbort,
     })
     pending.catch(() => undefined)
 
@@ -147,6 +170,30 @@ describe('preload cancellable GFS bridge (R2-L3)', () => {
     // A late synthetic abort event must not re-send after cleanup.
     controller.signal.dispatchEvent(new Event('abort'))
     expect(electron.ipcRenderer.send).toHaveBeenCalledTimes(1)
+    resolveInvoke({ items: [] })
+    await pending
+    expect(removeListener).toHaveBeenCalledWith('abort', expect.any(Function))
+  })
+
+  it('dispatches invoke before sending an abort raised reentrantly during registration', async () => {
+    const order: string[] = []
+    electron.ipcRenderer.invoke.mockImplementationOnce(() => {
+      order.push('invoke')
+      return Promise.resolve({ items: [] })
+    })
+    electron.ipcRenderer.send.mockImplementationOnce(() => {
+      order.push('abort')
+    })
+    const pending = bridge.gfs.listChildren('folder-1', 'main', undefined, {
+      subscribeAbort: onAbort => {
+        order.push('register')
+        onAbort()
+        return () => undefined
+      },
+    })
+
+    await pending
+    expect(order).toEqual(['register', 'invoke', 'abort'])
   })
 
   it('forwards the download bound and passes a signal-less call through untouched', async () => {
@@ -155,7 +202,6 @@ describe('preload cancellable GFS bridge (R2-L3)', () => {
     expect(electron.ipcRenderer.invoke).toHaveBeenCalledWith('gfs:download', {
       uri: 'gfs://main/x',
       maxBytes: 512,
-      requestId: undefined,
     })
   })
 
@@ -163,9 +209,13 @@ describe('preload cancellable GFS bridge (R2-L3)', () => {
     // The zip transfer runs in the MAIN process, so the walk's stop has to
     // reach it: the preload attaches the requestId and fires gfs:abort.
     const controller = new AbortController()
+    const subscribeAbort = (onAbort: () => void) => {
+      controller.signal.addEventListener('abort', onAbort, { once: true })
+      return () => controller.signal.removeEventListener('abort', onAbort)
+    }
     const pending = bridge.gfs.zipStream.appendFromUri('job-1', 'a/b.txt', 'gfs://main/b', {
       maxBytes: 1024,
-      signal: controller.signal,
+      subscribeAbort,
     })
     pending.catch(() => undefined)
 
@@ -191,9 +241,14 @@ describe('preload cancellable GFS bridge (R2-L3)', () => {
   it('starts no IPC work for an already-aborted zip transfer (R2-L3)', async () => {
     const controller = new AbortController()
     controller.abort()
+    const subscribeAbort = (onAbort: () => void) => {
+      if (controller.signal.aborted) return null
+      controller.signal.addEventListener('abort', onAbort, { once: true })
+      return () => controller.signal.removeEventListener('abort', onAbort)
+    }
     const outcome = await settleWithin(
       bridge.gfs.zipStream
-        .appendFromUri('job-1', 'a/b.txt', 'gfs://main/b', { signal: controller.signal })
+        .appendFromUri('job-1', 'a/b.txt', 'gfs://main/b', { subscribeAbort })
         .then(
           () => ({ settled: 'resolved' as const }),
           error => ({ settled: 'rejected' as const, error })
@@ -202,7 +257,7 @@ describe('preload cancellable GFS bridge (R2-L3)', () => {
     expect(outcome).not.toBe(TIMEOUT)
     expect(outcome).toMatchObject({
       settled: 'rejected',
-      error: { name: 'AbortError' },
+      error: { message: 'GFS_ABORTED_BEFORE_INVOKE' },
     })
     expect(electron.ipcRenderer.invoke).not.toHaveBeenCalled()
     expect(electron.ipcRenderer.send).not.toHaveBeenCalled()

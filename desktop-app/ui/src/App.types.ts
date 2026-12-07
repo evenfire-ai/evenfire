@@ -1,8 +1,11 @@
 import type { SandboxUiDeepLinkEnvelope } from '@clerum/desktop-app-links'
+import type { GfsResourceDeepLinkEnvelope } from '@clerum/desktop-app-links'
+import type { GfsResourceNavigationRequest } from '@lib/gfsResourceNavigationIntent'
 import type { SandboxUiConversationOrigin } from '@pages/SandboxUiPage.types'
 import type { ActiveSandboxUiApp } from '@/uiTypes'
 
 export type { SandboxUiDeepLinkEnvelope } from '@clerum/desktop-app-links'
+export type { GfsResourceDeepLinkEnvelope } from '@clerum/desktop-app-links'
 
 export type PendingSandboxUiDeepLink = {
   link: SandboxUiDeepLinkEnvelope
@@ -12,6 +15,20 @@ export type PendingSandboxUiDeepLink = {
   retryCount?: number
   nextRetryAt?: number
   failedMessage?: string
+  failedMessageDismissed?: boolean
+}
+
+export type PendingGfsDeepLink = {
+  envelope: GfsResourceDeepLinkEnvelope
+  uri: string
+  receivedIdentity: string | null
+  request: GfsResourceNavigationRequest | null
+}
+
+export type SandboxUiSessionInvalidation = {
+  sessionGeneration: number
+  appDeepLinkMinimumId: number
+  gfsDeepLinkMinimumId: number
 }
 
 /**

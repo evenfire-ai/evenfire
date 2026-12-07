@@ -1,15 +1,14 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { Dispatch, SetStateAction } from 'react'
 import { useAuthContext } from '@contexts/AuthContext'
-import {
-  useInfiniteQuery,
-  useMutation,
-  useQueries,
-  useQuery,
-  useQueryClient,
-} from '@tanstack/react-query'
+import type { Query } from '@tanstack/react-query'
+import { useInfiniteQuery, useQueries, useQuery, useQueryClient } from '@tanstack/react-query'
 import { GFS_BREADCRUMB_MAX_DEPTH } from '@constants/gfsBrowser'
-import { applyMoveConvergence } from '@lib/gfsEntityChangeState'
+import {
+  GFS_AUTHORITY_STALE_TIME_MS,
+  GFS_ROW_PRESENTATION_CACHE_MS,
+  gfsAuthorityQueryPolicy,
+} from '@lib/gfsAuthorityQueryPolicy'
 import {
   describeGfsReadError,
   isGfsSessionAuthorityFailure,
@@ -19,18 +18,28 @@ import {
 } from '@lib/gfsGrantErrors'
 import {
   type GfsOpenLocationRegistry,
-  ancestryDependentGfsResourceIds,
   nextGfsOpenLocationId,
   publishGfsOpenLocation,
-  readGfsOpenLocations,
 } from '@lib/gfsOpenLocations'
+import {
+  gfsSessionScope,
+  handleGfsAuthorityFailure,
+  isGfsSessionGenerationConfirmed,
+  readGfsAccessState,
+  revokeGfsSessionAccess,
+} from '@lib/gfsSessionAuthority'
+import type { GfsAccessState } from '@lib/gfsSessionAuthority.types'
+import {
+  desktopQueryKeys,
+  hasGfsSessionGeneration,
+  isGfsSessionAuthorityCurrent,
+  isGfsSessionGeneration,
+} from './queryKeys'
+import { useGfsResourceOperations } from './useGfsResourceOperations'
 import type {
-  GfsGrantListItem,
-  GfsInheritedAccessResult,
-  GfsShareListItem,
-} from '@/gfs/delegation.types'
-import { deriveGfsInheritedAccess } from '@/gfs/inheritedAccess'
-import { desktopQueryKeys } from './queryKeys'
+  GfsCommittedOperation,
+  GfsMoveConvergenceInput,
+} from './useGfsResourceOperations.types'
 
 /**
  * P4-S07 — Desktop Global File System browser controller (user plane).
@@ -42,8 +51,10 @@ import { desktopQueryKeys } from './queryKeys'
  * capability. Children are paginated with `useInfiniteQuery` so a large folder
  * is never silently truncated.
  *
- * Delegation (grant/share) and affordances flow through window.clerum.gfs, which
- * reaches control-api `/external/gfs/*` on the existing Session-JWT plane.
+ * Affordances flow through window.clerum.gfs, which reaches control-api
+ * `/external/gfs/*` on the existing Session-JWT plane. Sharing (grants,
+ * shares, inherited access) is read per explicit resource by
+ * `useGfsResourceAccess`, never by browser location.
  * Enforcement (no-escalation) is always server-side; affordances only decide
  * which controls to SHOW.
  */
@@ -51,7 +62,7 @@ import { desktopQueryKeys } from './queryKeys'
 const DRIVE = 'main'
 export const GFS_UNAVAILABLE_LOCATION_MESSAGE = 'This folder or file is no longer available.'
 
-type GfsAccessState = 'active' | 'revoked'
+export type GfsUriOpenFailure = { kind: 'superseded' } | { kind: 'error'; error: unknown }
 
 export interface GfsBrowserChild {
   resourceId: string
@@ -137,6 +148,7 @@ export function suppressNavigableShares<T extends NavigableShareRow>(rows: T[]):
 export interface GfsCrumb {
   resourceId: string
   gfsUri: string
+  parentResourceId?: string | null
   name: string
   kind: 'file' | 'directory'
   version: number
@@ -150,12 +162,9 @@ export interface GfsBrowserAffordances {
   canCreateShare: boolean
 }
 
-export interface GfsBrowserControllerOptions {
-  /**
-   * Enables the grants listing for the current resource. The Manage dialog is
-   * the only consumer, so the query runs only while it is open.
-   */
-  grantsListEnabled?: boolean
+export interface GfsRowPermissionStatus {
+  status: 'checking' | 'stale' | 'error' | 'ready'
+  message: string | null
 }
 
 function toMessage(error: unknown): string {
@@ -272,10 +281,15 @@ const UNKNOWN_RATE_LIMIT_PAUSE_MS = 60_000
 
 export { isGfsSessionAuthorityFailure } from '@lib/gfsGrantErrors'
 
-export function useGfsBrowserController(options: GfsBrowserControllerOptions = {}) {
-  const { grantsListEnabled = false } = options
+export function useGfsBrowserController() {
   const queryClient = useQueryClient()
-  const { isAuthenticated, me, runtimeConfigState } = useAuthContext()
+  const {
+    isAuthenticated,
+    me,
+    runtimeConfigState,
+    sessionGeneration: publishedGeneration,
+  } = useAuthContext()
+  const sessionGeneration = isGfsSessionGeneration(publishedGeneration) ? publishedGeneration : null
   const [crumbs, setCrumbsState] = useState<GfsCrumb[]>([])
   const [openError, setOpenError] = useState<string | null>(null)
   const [resolving, setResolving] = useState(false)
@@ -283,8 +297,14 @@ export function useGfsBrowserController(options: GfsBrowserControllerOptions = {
   const foregroundOpenUriPendingRef = useRef<number | null>(null)
   const backgroundOpenUriGenerationRef = useRef(0)
   const backgroundOpenErrorRef = useRef(false)
-  const pendingDeniedResourceIdRef = useRef<string | null>(null)
-  const backgroundLocationRetryRef = useRef<(uri: string) => void>(() => undefined)
+  const pendingDeniedLocationRef = useRef<{
+    resourceId: string
+    sessionScope: string
+    sessionGeneration: number
+  } | null>(null)
+  const backgroundLocationRetryRef = useRef<(uri: string, sessionGeneration?: number) => void>(
+    () => undefined
+  )
   const backgroundLocationRetryTimerRef = useRef<number | null>(null)
   const backgroundLocationRetryAttemptRef = useRef(0)
   // Any browser-location update supersedes an in-flight URI resolution. This
@@ -297,7 +317,10 @@ export function useGfsBrowserController(options: GfsBrowserControllerOptions = {
     setResolving(false)
     setCrumbsState(next)
   }, [])
-  const previousSessionScopeRef = useRef<string | null>(null)
+  const previousSessionScopeRef = useRef<{
+    scope: string | null
+    generation: number | null
+  } | null>(null)
   // Per controller-mount timestamp: discovery (`refetchOnMount: 'always'`) must
   // land a response newer than this before cached GFS state may render again.
   // Between mount and that fresh response the browser withholds cached rows
@@ -312,9 +335,27 @@ export function useGfsBrowserController(options: GfsBrowserControllerOptions = {
   // pair addresses different resources across clusters, so an env switch must
   // reset the browser + drop the gfs query subtree.
   const envKey = runtimeConfigState?.envKey ?? ''
-  const sessionScope = useMemo(
-    () => (isAuthenticated && me ? `${envKey}:${me.id}:${me.teamId ?? ''}` : null),
+  const principalScope = useMemo(
+    () => (isAuthenticated && me ? `${envKey}:${me.id}` : null),
     [envKey, isAuthenticated, me]
+  )
+  const sessionScope = useMemo(
+    () => gfsSessionScope({ isAuthenticated, me, runtimeConfigState }),
+    [isAuthenticated, me, runtimeConfigState]
+  )
+  const liveSessionScopeRef = useRef(sessionScope)
+  liveSessionScopeRef.current = sessionScope
+  const liveSessionGenerationRef = useRef(sessionGeneration)
+  liveSessionGenerationRef.current = sessionGeneration
+  const ownsPublishedAuthority = useCallback(
+    () =>
+      isGfsSessionAuthorityCurrent(
+        sessionScope,
+        sessionGeneration,
+        liveSessionScopeRef.current,
+        liveSessionGenerationRef.current
+      ),
+    [sessionScope, sessionGeneration]
   )
   const canListAccessibleResources = typeof window.clerum?.gfs?.listAccessible === 'function'
 
@@ -325,26 +366,37 @@ export function useGfsBrowserController(options: GfsBrowserControllerOptions = {
   // only safe response is to drop it all and gate the queries off. That decision
   // has to be observed by EVERY mount: a 401 in one surface must revoke the
   // others, and a retry in one must re-enable them. It therefore lives in the
-  // query cache (a pure subscription here; never fetches — writes go through
-  // `setAccessState`), keyed by sessionScope and OUTSIDE `gfsRoot` so the
-  // fail-closed purge below does not clear the flag it just set. `gcTime:
+  // query cache (a pure subscription here; never fetches — a revocation is
+  // written by `revokeGfsSessionAccess`, a retry by `setAccessState`), keyed by
+  // sessionScope and OUTSIDE `gfsRoot` so the fail-closed purge does not clear
+  // the flag it just set. `gcTime:
   // Infinity` keeps the revoked decision alive across a gap with no mounts, so a
   // later mount still fails closed; only retryAccess (a server round-trip) or a
   // session-scope change returns to 'active'.
   const accessStateQuery = useQuery({
-    queryKey: desktopQueryKeys.gfsAccessState(sessionScope ?? 'anonymous'),
+    queryKey: desktopQueryKeys.gfsAccessState(sessionScope ?? 'anonymous', sessionGeneration),
     queryFn: () => 'active' as GfsAccessState,
     enabled: false,
     initialData: 'active' as GfsAccessState,
     gcTime: Infinity,
     staleTime: Infinity,
   })
-  const accessState: GfsAccessState = accessStateQuery.data ?? 'active'
+  const accessState: GfsAccessState =
+    sessionGeneration === null ? 'revoked' : (accessStateQuery.data ?? 'active')
+  const accessibleQueryEnabled =
+    Boolean(sessionScope) &&
+    sessionGeneration !== null &&
+    canListAccessibleResources &&
+    accessState === 'active'
   const setAccessState = useCallback(
     (next: GfsAccessState) => {
-      queryClient.setQueryData(desktopQueryKeys.gfsAccessState(sessionScope ?? 'anonymous'), next)
+      if (!ownsPublishedAuthority()) return
+      queryClient.setQueryData(
+        desktopQueryKeys.gfsAccessState(sessionScope ?? 'anonymous', sessionGeneration),
+        next
+      )
     },
-    [queryClient, sessionScope]
+    [queryClient, sessionScope, sessionGeneration, ownsPublishedAuthority]
   )
 
   // The open location is CLIENT state, not server state: it records which
@@ -396,15 +448,21 @@ export function useGfsBrowserController(options: GfsBrowserControllerOptions = {
 
   useEffect(() => {
     const previous = previousSessionScopeRef.current
-    if (previous === sessionScope) return
-    previousSessionScopeRef.current = sessionScope
-    if (previous !== null) {
+    if (previous?.scope === sessionScope && previous.generation === sessionGeneration) return
+    previousSessionScopeRef.current = { scope: sessionScope, generation: sessionGeneration }
+    if (previous?.scope && previous.scope !== sessionScope) {
       setCrumbs([])
       setOpenError(null)
-      setAccessState('active')
-      void queryClient.removeQueries({ queryKey: desktopQueryKeys.gfsRoot })
     }
-  }, [queryClient, sessionScope, setAccessState])
+    if (previous?.scope) {
+      queryClient.removeQueries({
+        queryKey: desktopQueryKeys.gfsRoot,
+        predicate: query =>
+          query.queryKey[2] === previous.scope &&
+          hasGfsSessionGeneration(query.queryKey, previous.generation),
+      })
+    }
+  }, [queryClient, sessionScope, sessionGeneration, setCrumbs])
 
   // Epoch (ms) before which a focus-driven revalidation would only burn
   // another slice of the rate-limit budget the server just refused. A ref,
@@ -426,7 +484,7 @@ export function useGfsBrowserController(options: GfsBrowserControllerOptions = {
   )
 
   const accessibleQuery = useInfiniteQuery({
-    queryKey: desktopQueryKeys.gfsAccessible(sessionScope ?? 'anonymous', DRIVE),
+    queryKey: desktopQueryKeys.gfsAccessible(sessionScope ?? 'anonymous', DRIVE, sessionGeneration),
     queryFn: async ({ pageParam }): Promise<GfsAccessibleWirePage> => {
       const listAccessible = window.clerum?.gfs?.listAccessible
       if (typeof listAccessible !== 'function') {
@@ -434,12 +492,14 @@ export function useGfsBrowserController(options: GfsBrowserControllerOptions = {
       }
       return listAccessible(DRIVE, pageParam)
     },
-    enabled: Boolean(sessionScope) && canListAccessibleResources && accessState === 'active',
+    enabled: accessibleQueryEnabled,
+    staleTime: GFS_AUTHORITY_STALE_TIME_MS,
     // Accessible resources are permission-derived state. Another session can
     // revoke a grant/share while this user is away from Files, so an
     // Infinity-cached list must not survive a Files remount without a server
     // check — even though the app-level client defaults disable refetching.
     refetchOnMount: 'always',
+    notifyOnChangeProps: 'all',
     // Grants are often made from another surface (control-ui, an operator,
     // another user) while this window stays open; focusing the app must
     // surface the new shares without a hard reload — unless the server just
@@ -459,20 +519,29 @@ export function useGfsBrowserController(options: GfsBrowserControllerOptions = {
   // per-resource operations still fail closed through handleAuthorityFailure.
   const authorityPending =
     Boolean(sessionScope) &&
+    sessionGeneration !== null &&
     canListAccessibleResources &&
     accessState === 'active' &&
     accessibleQuery.dataUpdatedAt < authorityEpochRef.current
+  const accessibleInitialRequestPending =
+    accessibleQueryEnabled && !accessibleQuery.isError && accessibleQuery.data === undefined
+  const childrenQueryEnabled =
+    Boolean(sessionScope) &&
+    sessionGeneration !== null &&
+    Boolean(current) &&
+    currentIsDirectory &&
+    accessState === 'active'
 
   const childrenQuery = useInfiniteQuery({
     queryKey: desktopQueryKeys.gfsChildren(
       sessionScope ?? 'anonymous',
       current?.resourceId ?? '',
-      DRIVE
+      DRIVE,
+      sessionGeneration
     ),
     queryFn: ({ pageParam }) =>
       window.clerum.gfs.listChildren(current!.resourceId, DRIVE, pageParam),
-    enabled:
-      Boolean(sessionScope) && Boolean(current) && currentIsDirectory && accessState === 'active',
+    enabled: childrenQueryEnabled,
     // Folder contents change out-of-band: agents with host grants, other
     // sessions, and operator writes never pass through this client. Revisit
     // and window focus must revalidate — an Infinity-fresh cached listing
@@ -487,298 +556,154 @@ export function useGfsBrowserController(options: GfsBrowserControllerOptions = {
     queryKey: desktopQueryKeys.gfsAffordances(
       sessionScope ?? 'anonymous',
       current?.resourceId ?? '',
-      DRIVE
+      DRIVE,
+      sessionGeneration
     ),
     queryFn: () => window.clerum.gfs.affordances(current!.resourceId, DRIVE),
-    enabled: Boolean(sessionScope) && Boolean(current) && accessState === 'active',
+    enabled:
+      Boolean(sessionScope) &&
+      sessionGeneration !== null &&
+      Boolean(current) &&
+      accessState === 'active',
+    ...gfsAuthorityQueryPolicy,
   })
-  const refreshAffordances = useCallback(async () => {
-    const resourceId = current?.resourceId
-    if (!sessionScope || !resourceId) return
-    await queryClient.invalidateQueries({
-      exact: true,
-      queryKey: desktopQueryKeys.gfsAffordances(sessionScope, resourceId, DRIVE),
-      refetchType: 'active',
-    })
-  }, [current?.resourceId, queryClient, sessionScope])
 
   /**
    * Row-level affordances for the one resource whose ⋯ menu is open. Children
    * listings carry no permission bits, so the Files page lazily resolves the
    * delete gate per menu instead of per row. Shares the affordances cache with
-   * the Manage dialog, so opening Manage for the same resource is free.
+   * the Share dialog's target, which revalidates it once when the dialog opens.
    */
   const [rowAffordancesResourceId, setRowAffordancesResourceId] = useState<string | null>(null)
+  const [rowMoveSourceParentResourceId, setRowMoveSourceParentResourceId] = useState<string | null>(
+    null
+  )
   const rowAffordancesQuery = useQuery({
     queryKey: desktopQueryKeys.gfsAffordances(
       sessionScope ?? 'anonymous',
       rowAffordancesResourceId ?? '',
-      DRIVE
+      DRIVE,
+      sessionGeneration
     ),
     queryFn: () => window.clerum.gfs.affordances(rowAffordancesResourceId!, DRIVE),
-    enabled: Boolean(sessionScope) && Boolean(rowAffordancesResourceId) && accessState === 'active',
-  })
-  // The grants listing is the revoke-id source (the grant PUT returns no ids),
-  // so writes must refetch it. Enabled only while the Manage dialog is open.
-  const grantsQuery = useQuery({
-    queryKey: desktopQueryKeys.gfsGrants(
-      sessionScope ?? 'anonymous',
-      current?.resourceId ?? '',
-      DRIVE
-    ),
-    queryFn: () => window.clerum.gfs.listGrants(current!.resourceId, DRIVE),
     enabled:
-      Boolean(sessionScope) && Boolean(current) && grantsListEnabled && accessState === 'active',
+      Boolean(sessionScope) &&
+      sessionGeneration !== null &&
+      Boolean(rowAffordancesResourceId) &&
+      accessState === 'active',
+    ...gfsAuthorityQueryPolicy,
   })
-  // Direct URI shares are a separate server surface ("this route is never
-  // inferred from grants"), so the revoke-id source for shares is this list.
-  // Shares the Manage-dialog gating with grants.
-  const sharesQuery = useQuery({
-    queryKey: desktopQueryKeys.gfsShares(
-      sessionScope ?? 'anonymous',
-      current?.resourceId ?? '',
-      DRIVE
-    ),
-    queryFn: () => window.clerum.gfs.listShares(current!.resourceId, DRIVE),
-    enabled:
-      Boolean(sessionScope) && Boolean(current) && grantsListEnabled && accessState === 'active',
-  })
-  // Inherited access (ancestor folders' inheriting grants/shares) is derived
-  // client-side because the grants/shares GETs list only direct rows. FILES
-  // AND FOLDERS consume the derivation (the walk is kind-agnostic). A stop is
-  // reported as coverage (R1-H3): rows folded before the stop are retained
-  // with `inheritedCoverage` telling the dialog which notice to show; only a
-  // raw session 401 (or a throw the walk cannot classify) reaches
-  // `inheritedAccessError`. Gated to the Manage dialog like the direct
-  // listings.
-  const inheritedAccessQuery = useQuery({
-    queryKey: desktopQueryKeys.gfsInheritedAccess(
-      sessionScope ?? 'anonymous',
-      current?.resourceId ?? '',
-      DRIVE
-    ),
-    queryFn: () => deriveGfsInheritedAccess(current!.resourceId, DRIVE),
-    enabled:
-      Boolean(sessionScope) && Boolean(current) && grantsListEnabled && accessState === 'active',
-    // An 'unavailable' coverage is a FAILED walk, not an observation: a
-    // transient ancestor failure would otherwise be cached forever under the
-    // app's Infinity staleTime and reopening Share would keep showing the
-    // failure as if it were authoritative. Such a result stays stale, so
-    // reopening the dialog retries the walk. A complete observation keeps
-    // the app's normal policy (cached until something invalidates it).
-    staleTime: query =>
-      (query.state.data as GfsInheritedAccessResult | undefined)?.coverage === 'unavailable'
-        ? 0
-        : Infinity,
-  })
-  const refreshShares = useCallback(async () => {
-    const resourceId = current?.resourceId
-    if (!resourceId) return
-    await queryClient.invalidateQueries({
-      exact: true,
-      queryKey: desktopQueryKeys.gfsShares(sessionScope ?? 'anonymous', resourceId, DRIVE),
-    })
-  }, [current?.resourceId, queryClient, sessionScope])
-  const refreshGrants = useCallback(async () => {
-    const resourceId = current?.resourceId
-    if (!resourceId) return
-    await queryClient.invalidateQueries({
-      exact: true,
-      queryKey: desktopQueryKeys.gfsGrants(sessionScope ?? 'anonymous', resourceId, DRIVE),
-    })
-  }, [current?.resourceId, queryClient, sessionScope])
-  // Re-derives inherited access after a confirmed parent-folder edit changed
-  // the ancestor rows the walk collected.
-  const refreshInheritedAccess = useCallback(async () => {
-    const resourceId = current?.resourceId
-    if (!resourceId) return
-    await queryClient.invalidateQueries({
-      exact: true,
-      queryKey: desktopQueryKeys.gfsInheritedAccess(sessionScope ?? 'anonymous', resourceId, DRIVE),
-    })
-  }, [current?.resourceId, queryClient, sessionScope])
-  const refreshGfs = useCallback(async () => {
-    await queryClient.invalidateQueries({
-      queryKey: desktopQueryKeys.gfsRoot,
-      // Content mutations refresh discovery and folder listings. Permission
-      // affordances are refreshed explicitly when Manage opens; coupling them
-      // here temporarily removes write controls between consecutive uploads.
-      predicate: query => query.queryKey[3] !== 'affordances',
-    })
-  }, [queryClient])
   /**
-   * Fail closed on a session/authorization failure: cached GFS metadata can
-   * never outlive the access that produced it. Clears navigation and removes
-   * every cached GFS response for this Desktop session (listings, roots,
-   * affordances, grants, shares). The `accessState` gate disables the query
-   * observers until an explicit retry re-enters through the server.
+   * This mount's half of failing closed: the open location's names must not
+   * outlive the access that produced them. The shared flag and the session's
+   * cached responses are cleared once, by `revokeGfsSessionAccess`; the
+   * `accessState` gate keeps the query observers off until an explicit retry
+   * re-enters through the server.
    */
   const clearGfsState = useCallback(() => {
+    if (!ownsPublishedAuthority()) return
     setCrumbs([])
     setOpenError(null)
-    queryClient.removeQueries({ queryKey: desktopQueryKeys.gfsRoot })
-  }, [queryClient])
+  }, [ownsPublishedAuthority, setCrumbs])
   const clearInaccessibleGfsLocation = useCallback(() => {
     const resourceId = currentCrumbRef.current?.resourceId
-    pendingDeniedResourceIdRef.current = resourceId ?? null
+    pendingDeniedLocationRef.current =
+      resourceId && sessionScope && isGfsSessionGeneration(sessionGeneration)
+        ? { resourceId, sessionScope, sessionGeneration }
+        : null
     // A resource-scoped denial is not loss of the authenticated session.
     // Keep accessible roots and other GFS scopes intact, and avoid the
     // foreground navigation setter so a background denial cannot advance it.
     setCrumbsState([])
     setOpenError(GFS_UNAVAILABLE_LOCATION_MESSAGE)
-  }, [])
+  }, [sessionScope, sessionGeneration])
   useEffect(() => {
-    const resourceId = pendingDeniedResourceIdRef.current
-    if (!resourceId || current?.resourceId === resourceId) return
-    pendingDeniedResourceIdRef.current = null
-    if (!sessionScope) return
+    const deniedLocation = pendingDeniedLocationRef.current
+    if (!deniedLocation || current?.resourceId === deniedLocation.resourceId) return
+    pendingDeniedLocationRef.current = null
     // Remove the denied query after its observer has left the current folder;
     // removing an active infinite query can transiently expose an empty page.
     queryClient.removeQueries({
       exact: true,
-      queryKey: desktopQueryKeys.gfsChildren(sessionScope, resourceId, DRIVE),
+      queryKey: desktopQueryKeys.gfsChildren(
+        deniedLocation.sessionScope,
+        deniedLocation.resourceId,
+        DRIVE,
+        deniedLocation.sessionGeneration
+      ),
     })
-  }, [current?.resourceId, queryClient, sessionScope])
+  }, [current?.resourceId, queryClient])
+  // Access can be revoked by another mount or by the session-expiry purge,
+  // which cannot reach this mount's local state: the open location's names
+  // must not outlive the session that was allowed to read them.
+  const previousAccessStateRef = useRef(accessState)
+  useEffect(() => {
+    const previous = previousAccessStateRef.current
+    previousAccessStateRef.current = accessState
+    if (previous === 'revoked' || accessState !== 'revoked') return
+    setCrumbs([])
+    setOpenError(null)
+  }, [accessState, setCrumbs])
   const revokeAccess = useCallback(() => {
-    setAccessState('revoked')
+    if (!ownsPublishedAuthority()) return
+    revokeGfsSessionAccess(queryClient, sessionScope, sessionGeneration)
     clearGfsState()
-  }, [clearGfsState, setAccessState])
+  }, [clearGfsState, ownsPublishedAuthority, queryClient, sessionScope, sessionGeneration])
   const retryAccess = useCallback(() => {
+    if (!ownsPublishedAuthority()) return
     // This restores no local capability; it only re-enables the queries so a
     // server-side re-grant (or a fresh sign-in) is the sole way back in. Because
     // the flag is shared, a retry here re-activates every mounted controller.
     setAccessState('active')
-  }, [setAccessState])
+  }, [setAccessState, ownsPublishedAuthority])
   /** For imperative flows (openUri, revoke mutations): fail closed on a
    * session-authority rejection; returns true when it did. */
   const handleAuthorityFailure = useCallback(
-    (message: string, surface: 'discovery' | 'operation' = 'operation'): boolean => {
-      if (!isGfsSessionAuthorityFailure(message, surface)) return false
-      revokeAccess()
-      return true
-    },
-    [revokeAccess]
-  )
-  const scheduleBackgroundLocationRetry = useCallback((uri: string, error: unknown) => {
-    const message = toMessage(error)
-    const status = parseHttpStatus(message)
-    if (status !== null && status !== 429 && status < 500) return
-    if (backgroundLocationRetryTimerRef.current !== null) return
-    const attempt = backgroundLocationRetryAttemptRef.current + 1
-    backgroundLocationRetryAttemptRef.current = attempt
-    const retryAfterSeconds = parseRetryAfterSeconds(message)
-    const delayMs = retryAfterSeconds
-      ? Math.min(retryAfterSeconds * 1000, 60_000)
-      : Math.min(500 * 2 ** Math.min(attempt - 1, 4), 8_000)
-    backgroundLocationRetryTimerRef.current = window.setTimeout(() => {
-      backgroundLocationRetryTimerRef.current = null
-      backgroundLocationRetryRef.current(uri)
-    }, delayMs)
-  }, [])
-  // All GFS mutations share the central fail-closed boundary: an authority
-  // rejection (401 / typed lifecycle code) revokes the session even when the
-  // caller would only have toasted. Policy verdicts (403/412) stay local.
-  const failClosedOnMutationError = useCallback(
-    (error: unknown) => {
-      handleAuthorityFailure(toMessage(error), 'operation')
-    },
-    [handleAuthorityFailure]
-  )
-  const revokeGrantMutation = useMutation({
-    mutationFn: (grantId: string) => window.clerum.gfs.revokeGrant(grantId),
-    onSuccess: refreshGrants,
-    onError: failClosedOnMutationError,
-  })
-  const revokeShareMutation = useMutation({
-    mutationFn: (shareId: string) => window.clerum.gfs.revokeShare(shareId),
-    onSuccess: refreshShares,
-    onError: failClosedOnMutationError,
-  })
-  const createFolderMutation = useMutation({
-    mutationFn: async (name: string) => {
-      if (!current) throw new Error('No folder selected')
-      return window.clerum.gfs.createFolder(current.resourceId, name, DRIVE)
-    },
-    onSuccess: refreshGfs,
-    onError: failClosedOnMutationError,
-  })
-  const createFileMutation = useMutation({
-    mutationFn: (input: { parentResourceId: string; name: string; encodedData: string }) =>
-      window.clerum.gfs.createFile(input.parentResourceId, input.name, input.encodedData, DRIVE),
-    onSuccess: refreshGfs,
-    onError: failClosedOnMutationError,
-  })
-  const createFileFromPathMutation = useMutation({
-    mutationFn: (input: { parentResourceId: string; name: string; filePath: string }) =>
-      window.clerum.gfs.createFileFromPath(
-        input.parentResourceId,
-        input.name,
-        input.filePath,
-        DRIVE
-      ),
-    onSuccess: refreshGfs,
-    onError: failClosedOnMutationError,
-  })
-  const replaceFileMutation = useMutation({
-    mutationFn: (input: { resourceId: string; encodedData: string; ifMatch?: number }) =>
-      window.clerum.gfs.replaceFile(input.resourceId, input.encodedData, DRIVE, input.ifMatch),
-    onSuccess: async resource => {
-      setCrumbs(prev =>
-        prev.map(crumb =>
-          crumb.resourceId === resource.resourceId
-            ? { ...crumb, name: resource.name, version: resource.version }
-            : crumb
-        )
+    (
+      message: string,
+      surface: 'discovery' | 'operation' = 'operation',
+      operationScope?: string | null,
+      operationGeneration: number | null = sessionGeneration
+    ): boolean => {
+      const outcome = handleGfsAuthorityFailure(
+        queryClient,
+        operationScope === undefined ? sessionScope : operationScope,
+        operationGeneration,
+        message,
+        surface,
+        { scope: liveSessionScopeRef.current, generation: liveSessionGenerationRef.current }
       )
-      await refreshGfs()
+      // The library already wrote the shared flag; the location this mount
+      // shows clears in the same tick instead of waiting for the access effect.
+      if (outcome === 'revoked') clearGfsState()
+      return outcome !== 'not-authority'
     },
-    onError: failClosedOnMutationError,
-  })
-  const replaceFileFromPathMutation = useMutation({
-    mutationFn: (input: { resourceId: string; filePath: string; ifMatch?: number }) =>
-      window.clerum.gfs.replaceFileFromPath(input.resourceId, input.filePath, DRIVE, input.ifMatch),
-    onSuccess: async (receipt, input) => {
-      if (receipt.resultVersion !== undefined) {
-        setCrumbs(prev =>
-          prev.map(crumb =>
-            crumb.resourceId === input.resourceId
-              ? { ...crumb, version: receipt.resultVersion! }
-              : crumb
-          )
-        )
-      }
-      await refreshGfs()
+    [clearGfsState, queryClient, sessionScope, sessionGeneration]
+  )
+  const scheduleBackgroundLocationRetry = useCallback(
+    (uri: string, error: unknown, expectedGeneration?: number) => {
+      if (!ownsPublishedAuthority()) return
+      const message = toMessage(error)
+      const status = parseHttpStatus(message)
+      if (status !== null && status !== 429 && status < 500) return
+      if (backgroundLocationRetryTimerRef.current !== null) return
+      const attempt = backgroundLocationRetryAttemptRef.current + 1
+      backgroundLocationRetryAttemptRef.current = attempt
+      const retryAfterSeconds = parseRetryAfterSeconds(message)
+      const delayMs = retryAfterSeconds
+        ? Math.min(retryAfterSeconds * 1000, 60_000)
+        : Math.min(500 * 2 ** Math.min(attempt - 1, 4), 8_000)
+      backgroundLocationRetryTimerRef.current = window.setTimeout(() => {
+        backgroundLocationRetryTimerRef.current = null
+        if (!ownsPublishedAuthority()) return
+        backgroundLocationRetryRef.current(uri, expectedGeneration)
+      }, delayMs)
     },
-    onError: failClosedOnMutationError,
-  })
-  const renameResourceMutation = useMutation({
-    mutationFn: (input: { resourceId: string; name: string; ifMatch?: number }) =>
-      window.clerum.gfs.renameResource(input.resourceId, input.name, DRIVE, input.ifMatch),
-    onSuccess: async (resource, input) => {
-      setCrumbs(prev =>
-        prev.map(crumb =>
-          crumb.resourceId === input.resourceId
-            ? { ...crumb, name: input.name, version: resource.version }
-            : crumb
-        )
-      )
-      await refreshGfs()
-    },
-    onError: failClosedOnMutationError,
-  })
-  const deleteResourceMutation = useMutation({
-    mutationFn: (input: { resourceId: string; ifMatch?: number }) =>
-      window.clerum.gfs.deleteResource(input.resourceId, DRIVE, input.ifMatch),
-    onSuccess: async (_data, input) => {
-      setCrumbs(prev => prev.filter(crumb => crumb.resourceId !== input.resourceId))
-      await refreshGfs()
-    },
-    onError: failClosedOnMutationError,
-  })
-
+    [sessionGeneration, ownsPublishedAuthority]
+  )
   // Cached GFS state is a rendering optimization only (R4 spec §1): while the
   // authority revalidation window is open, nothing cached may be exposed —
-  // affordances, grants, and shares all stay withheld until discovery
+  // affordances (and, through the owner's gate, ACL rows) stay withheld until discovery
   // re-proves the session (or an authority failure clears everything).
   //
   // Children are the one surface that clears the gate on its own evidence. The
@@ -793,10 +718,10 @@ export function useGfsBrowserController(options: GfsBrowserControllerOptions = {
   const childrenFetchedThisEpoch = childrenQuery.dataUpdatedAt >= authorityEpochRef.current
   const items = useMemo<GfsBrowserChild[]>(
     () =>
-      authorityPending && !childrenFetchedThisEpoch
+      accessState === 'revoked' || (authorityPending && !childrenFetchedThisEpoch)
         ? []
         : (childrenQuery.data?.pages ?? []).flatMap(page => page.items),
-    [authorityPending, childrenFetchedThisEpoch, childrenQuery.data]
+    [accessState, authorityPending, childrenFetchedThisEpoch, childrenQuery.data]
   )
   /**
    * Children listings deliberately contain no permission bits. Resolve the
@@ -813,38 +738,112 @@ export function useGfsBrowserController(options: GfsBrowserControllerOptions = {
       queryKey: desktopQueryKeys.gfsAffordances(
         sessionScope ?? 'anonymous',
         item.resourceId,
-        DRIVE
+        DRIVE,
+        sessionGeneration
       ),
       queryFn: () => window.clerum.gfs.affordances(item.resourceId, DRIVE),
       enabled:
         Boolean(sessionScope) &&
+        sessionGeneration !== null &&
         Boolean(current) &&
         currentIsDirectory &&
         !authorityPending &&
         accessState === 'active',
-      // Permission changes made outside this page must not leave row actions
-      // stale when a folder is revisited — but `'always'` paid for that with a
-      // refetch per visible child on EVERY mount, against data the project
-      // default keeps fresh forever (`staleTime: Infinity`). Re-entering a
-      // 45-child folder seconds later spent 40 requests to re-derive bits the
-      // cache already held, which was 47% of the affordances traffic in the
-      // incident behind #681.
-      //
-      // A 60s bound keeps the out-of-band case working and makes the re-entry
-      // free. The cost is that a row's permission bits may be up to 60s stale
-      // after a change made elsewhere; server-side enforcement is unchanged, so
-      // a stale row action still gets the 403 this page already handles. The
-      // menu-level affordances query above serves Infinity-cached bits today,
-      // so this is tighter than the status quo beside it, not looser.
-      refetchOnMount: true as const,
-      staleTime: 60_000,
+      notifyOnChangeProps: 'all',
+      ...gfsAuthorityQueryPolicy,
+      // Row data remains stale for authorization after 15 seconds, but a
+      // navigation remount only refreshes the presentation cache after 60.
+      refetchOnMount: (query: Query) =>
+        query.state.isInvalidated ||
+        query.state.dataUpdatedAt === 0 ||
+        Date.now() - query.state.dataUpdatedAt >= GFS_ROW_PRESENTATION_CACHE_MS,
+      // A folder can expose many child actions. The stale-time policy is not a
+      // request scheduler. Cache row affordances for presentation through
+      // short navigation gaps; exact use-time checks keep the 15-second
+      // authority window before opening an editor or mutating.
+      refetchOnWindowFocus: false,
     })),
   })
+  const moveSourceParentIds = useMemo(() => {
+    const ids = new Set<string>()
+    if (current?.parentResourceId && current.parentResourceId !== current.resourceId) {
+      ids.add(current.parentResourceId)
+    }
+    if (rowMoveSourceParentResourceId && rowMoveSourceParentResourceId !== current?.resourceId) {
+      ids.add(rowMoveSourceParentResourceId)
+    }
+    return [...ids]
+  }, [current?.parentResourceId, current?.resourceId, rowMoveSourceParentResourceId])
+  const moveSourceParentQueries = useQueries({
+    queries: moveSourceParentIds.map(resourceId => ({
+      queryKey: desktopQueryKeys.gfsAffordances(
+        sessionScope ?? 'anonymous',
+        resourceId,
+        DRIVE,
+        sessionGeneration
+      ),
+      queryFn: () => window.clerum.gfs.affordances(resourceId, DRIVE),
+      enabled:
+        Boolean(sessionScope) &&
+        sessionGeneration !== null &&
+        !authorityPending &&
+        accessState === 'active',
+      ...gfsAuthorityQueryPolicy,
+    })),
+  })
+  const moveSourceParentAffordancesById = useMemo(() => {
+    const byId: Record<string, GfsBrowserAffordances> = {}
+    if (authorityPending || accessState === 'revoked') return byId
+    moveSourceParentIds.forEach((resourceId, index) => {
+      const query = moveSourceParentQueries[index]
+      if (!query?.data) return
+      const rawError = query.error ? toMessage(query.error) : ''
+      const rateLimited = rawError ? isRateLimited(rawError) : false
+      if (query.isError && !rateLimited) return
+      byId[resourceId] = query.data as GfsBrowserAffordances
+    })
+    return byId
+  }, [accessState, authorityPending, moveSourceParentIds, moveSourceParentQueries])
+  const moveSourceParentStatusById = useMemo(() => {
+    const byId: Record<
+      string,
+      {
+        affordances?: GfsBrowserAffordances
+        error: string | null
+        httpStatus: number | null
+        rateLimited: boolean
+        retryAfterSeconds: number | null
+        isFetching: boolean
+      }
+    > = {}
+    if (authorityPending || accessState === 'revoked') return byId
+    moveSourceParentIds.forEach((resourceId, index) => {
+      const query = moveSourceParentQueries[index]
+      const rawError = query?.error ? toMessage(query.error) : ''
+      byId[resourceId] = {
+        affordances: query?.data as GfsBrowserAffordances | undefined,
+        error: query?.error ? toPresentedMessage(query.error) : null,
+        httpStatus: rawError ? parseHttpStatus(rawError) : null,
+        rateLimited: rawError ? isRateLimited(rawError) : false,
+        retryAfterSeconds: rawError ? parseRetryAfterSeconds(rawError) : null,
+        isFetching: Boolean(query?.isFetching),
+      }
+    })
+    return byId
+  }, [accessState, authorityPending, moveSourceParentIds, moveSourceParentQueries])
   const rowAffordancesByResourceId = useMemo(() => {
     const byResourceId: Record<string, GfsBrowserAffordances> = {}
     if (authorityPending || accessState === 'revoked') return byResourceId
     items.forEach((item, index) => {
-      const data = rowAffordancesQueries[index]?.data
+      const query = rowAffordancesQueries[index]
+      // These bits may keep an affordance visible while its selected-row
+      // observer refreshes. They are presentation only: FilesPage rechecks
+      // the exact resource authority before opening a permission-dependent
+      // action, and mutations remain server-authorized.
+      if (!query?.data) return
+      const status = query.isError ? parseHttpStatus(toMessage(query.error)) : null
+      if (status === 403 || status === 404) return
+      const data = query.data
       if (data) byResourceId[item.resourceId] = data as GfsBrowserAffordances
     })
     return byResourceId
@@ -868,64 +867,89 @@ export function useGfsBrowserController(options: GfsBrowserControllerOptions = {
     ...rowAffordancesQueries.map(query =>
       query.error ? { message: toMessage(query.error), surface: 'operation' as const } : null
     ),
-    grantsQuery.error
-      ? { message: toMessage(grantsQuery.error), surface: 'operation' as const }
-      : null,
-    sharesQuery.error
-      ? { message: toMessage(sharesQuery.error), surface: 'operation' as const }
-      : null,
-    inheritedAccessQuery.error
-      ? { message: toMessage(inheritedAccessQuery.error), surface: 'operation' as const }
-      : null,
+    ...moveSourceParentQueries.map(query =>
+      query.error ? { message: toMessage(query.error), surface: 'operation' as const } : null
+    ),
   ]
     .filter(
       (entry): entry is { message: string; surface: 'discovery' | 'operation' } => entry !== null
     )
     .find(entry => isGfsSessionAuthorityFailure(entry.message, entry.surface))
   useEffect(() => {
-    if (!queryAuthorizationError || accessState === 'revoked') return
+    if (!ownsPublishedAuthority() || !queryAuthorizationError || accessState === 'revoked') return
     revokeAccess()
-  }, [accessState, queryAuthorizationError, revokeAccess])
+  }, [accessState, queryAuthorizationError, revokeAccess, ownsPublishedAuthority])
   const currentFolderUnavailable =
     currentIsDirectory &&
     childrenQuery.error !== null &&
     [403, 404].includes(parseHttpStatus(toMessage(childrenQuery.error)) ?? 0)
   useEffect(() => {
-    if (!currentFolderUnavailable) return
+    if (!ownsPublishedAuthority() || !currentFolderUnavailable) return
     // A soft scope invalidation preserves rows while the authoritative read is
     // pending. Once that read proves this open folder is denied or gone, none
     // of its cached descendants may remain visible in this browser session.
     clearInaccessibleGfsLocation()
-  }, [clearInaccessibleGfsLocation, currentFolderUnavailable])
+  }, [clearInaccessibleGfsLocation, currentFolderUnavailable, ownsPublishedAuthority])
   const accessibleResources = useMemo<GfsAccessibleResource[]>(
     () =>
-      authorityPending
+      authorityPending || accessState === 'revoked'
         ? []
         : suppressNavigableShares(
             (accessibleQuery.data?.pages ?? []).flatMap(page =>
               page.items.map(normalizeAccessibleResource)
             )
           ),
-    [accessibleQuery.data, authorityPending]
+    [accessibleQuery.data, authorityPending, accessState]
   )
-  const grants = useMemo<GfsGrantListItem[]>(
-    () => (authorityPending ? [] : (grantsQuery.data ?? [])),
-    [authorityPending, grantsQuery.data]
-  )
-  const shares = useMemo<GfsShareListItem[]>(
-    () => (authorityPending ? [] : (sharesQuery.data ?? [])),
-    [authorityPending, sharesQuery.data]
-  )
-  const inheritedAccess = useMemo(
-    () =>
-      authorityPending || accessState === 'revoked' ? [] : (inheritedAccessQuery.data?.items ?? []),
-    [accessState, authorityPending, inheritedAccessQuery.data]
-  )
-  // R1-H3: coverage of the walk that produced `inheritedAccess` (null while
-  // never loaded). The scope/revoked guard above intentionally does NOT apply:
-  // coverage describes the observation, and a revoked session empties the
-  // rows through that guard instead.
-  const inheritedCoverage = inheritedAccessQuery.data?.coverage ?? null
+  const rowPermissionStatusByResourceId = useMemo(() => {
+    const byResourceId: Record<string, GfsRowPermissionStatus> = {}
+    const queryStatus = (
+      query:
+        | {
+            data?: unknown
+            error?: unknown
+            isError?: boolean
+            isFetching?: boolean
+            isStale?: boolean
+          }
+        | undefined
+    ) => {
+      if (query?.isFetching) return { status: 'checking', message: null } as const
+      if (query?.isError) {
+        return {
+          status: 'error',
+          message: toPresentedMessage(query.error),
+        } as const
+      }
+      if (!query?.data) return { status: 'checking', message: null } as const
+      if (query.isStale) return { status: 'stale', message: null } as const
+      return { status: 'ready', message: null } as const
+    }
+    items.forEach((item, index) => {
+      byResourceId[item.resourceId] =
+        authorityPending || accessState === 'revoked'
+          ? { status: 'checking', message: null }
+          : queryStatus(rowAffordancesQueries[index])
+    })
+    accessibleResources.forEach(resource => {
+      byResourceId[resource.resourceId] =
+        authorityPending || accessState === 'revoked'
+          ? { status: 'checking', message: null }
+          : queryStatus(accessibleQuery)
+    })
+    return byResourceId
+  }, [
+    accessState,
+    accessibleQuery.data,
+    accessibleQuery.error,
+    accessibleQuery.isError,
+    accessibleQuery.isFetching,
+    accessibleQuery.isStale,
+    accessibleResources,
+    authorityPending,
+    items,
+    rowAffordancesQueries,
+  ])
   const accessibleErrorMessage = accessibleQuery.error ? toMessage(accessibleQuery.error) : null
   // The timestamp is a dependency in its own right, not decoration. It is the
   // only thing that distinguishes two consecutive failures carrying the same
@@ -934,18 +958,42 @@ export function useGfsBrowserController(options: GfsBrowserControllerOptions = {
   const childrenErrorMessage = childrenQuery.error ? toMessage(childrenQuery.error) : null
   const childrenErrorUpdatedAt = childrenQuery.error ? childrenQuery.errorUpdatedAt : 0
   const discoveryFailure = useMemo<GfsDiscoveryFailure | null>(() => {
-    if (!accessibleErrorMessage) return null
-    const kind = classifyDiscoveryFailure(accessibleErrorMessage)
-    const retryAfterSeconds = parseRetryAfterSeconds(accessibleErrorMessage)
+    // Error presence is the settled verdict. Its message may be empty, so do
+    // not let message truthiness turn a failed discovery into a false empty
+    // result or leave authority waiting without a Retry path.
+    if (accessibleQuery.error == null) return null
+    const message = accessibleErrorMessage ?? ''
+    const kind = classifyDiscoveryFailure(message)
+    const retryAfterSeconds = parseRetryAfterSeconds(message)
     return {
       kind,
-      message: accessibleErrorMessage,
+      message: message || toPresentedMessage(accessibleQuery.error),
       retryAvailableAt:
         kind === 'rate-limited' && retryAfterSeconds !== null
           ? accessibleErrorUpdatedAt + retryAfterSeconds * 1000
           : null,
     }
-  }, [accessibleErrorMessage, accessibleErrorUpdatedAt])
+  }, [accessibleErrorMessage, accessibleErrorUpdatedAt, accessibleQuery.error])
+  const authorityWait = authorityPending && !discoveryFailure
+  const childrenInitialRequestPending =
+    childrenQueryEnabled && !childrenQuery.isError && childrenQuery.data === undefined
+  const loadingAccessible =
+    canListAccessibleResources &&
+    !accessibleQuery.isError &&
+    (authorityWait || accessibleInitialRequestPending)
+  const withheldChildrenRefetchPending =
+    childrenQueryEnabled &&
+    !childrenQuery.isError &&
+    childrenQuery.data !== undefined &&
+    authorityPending &&
+    !childrenFetchedThisEpoch &&
+    childrenQuery.isFetching
+  const loading =
+    childrenInitialRequestPending ||
+    withheldChildrenRefetchPending ||
+    (authorityWait && items.length === 0)
+  const loadingCurrentView =
+    authorityWait || (currentIsDirectory ? loading : !current ? loadingAccessible : false)
   // The folder plane's own rate-limit deadline. `listAccessible` and
   // `listChildren` are refused by ONE server budget, so a 429 on either means
   // the next focus-driven refetch of either spends a request the server just
@@ -980,9 +1028,10 @@ export function useGfsBrowserController(options: GfsBrowserControllerOptions = {
   // user asked for discovery, not for the next window focus to re-spend a
   // folder listing the same budget is still refusing.
   const retryDiscovery = useCallback(async () => {
+    if (!ownsPublishedAuthority()) return
     pausedUntilRef.current = childrenRateLimitedUntil ?? 0
     await accessibleQuery.refetch()
-  }, [accessibleQuery, childrenRateLimitedUntil])
+  }, [accessibleQuery, childrenRateLimitedUntil, ownsPublishedAuthority])
   // The same contract for the children query. Nothing to clear here: `refetch`
   // is not gated by the focus predicate, and the pause is shared with
   // discovery — clearing it on a folder retry would hand the next window focus
@@ -990,8 +1039,14 @@ export function useGfsBrowserController(options: GfsBrowserControllerOptions = {
   // fetched only on request, though: `refetchOnMount: 'always'` and the window
   // focus bridge both reach it, which is why the pause above now covers it.
   const retryChildren = useCallback(async () => {
+    if (!ownsPublishedAuthority()) return
     await childrenQuery.refetch()
-  }, [childrenQuery])
+  }, [childrenQuery, ownsPublishedAuthority])
+  const isMoveSessionGenerationCurrent = useCallback(
+    (expected: number) =>
+      isGfsSessionGenerationConfirmed(expected, () => liveSessionGenerationRef.current),
+    []
+  )
   const accessibleNotice =
     sessionScope && !canListAccessibleResources
       ? 'Automatic GFS discovery is not available in this desktop runtime. You can still open any GFS link you have.'
@@ -1000,7 +1055,16 @@ export function useGfsBrowserController(options: GfsBrowserControllerOptions = {
         : null
 
   const openUri = useCallback(
-    async (uri: string, options?: { clearIfUnavailable?: boolean; background?: boolean }) => {
+    async (
+      uri: string,
+      options?: {
+        clearIfUnavailable?: boolean
+        background?: boolean
+        onFailure?: (failure: GfsUriOpenFailure) => void
+        shouldContinue?: () => boolean
+        sessionGeneration?: number
+      }
+    ) => {
       const background = options?.background === true
       // User navigation owns the location until its authoritative resolution
       // settles. A background refresh that starts before React commits that
@@ -1009,10 +1073,27 @@ export function useGfsBrowserController(options: GfsBrowserControllerOptions = {
       const generation = background ? openUriGenerationRef.current : ++openUriGenerationRef.current
       const backgroundGeneration = background ? ++backgroundOpenUriGenerationRef.current : undefined
       const isCurrent = () =>
+        ownsPublishedAuthority() &&
+        options?.shouldContinue?.() !== false &&
         openUriGenerationRef.current === generation &&
         (!background ||
           (backgroundOpenUriGenerationRef.current === backgroundGeneration &&
             currentCrumbRef.current?.gfsUri === uri))
+      const isSessionGenerationCurrent = async () => {
+        if (!ownsPublishedAuthority()) return false
+        if (options?.sessionGeneration === undefined) return true
+        try {
+          return (await window.clerum.auth.getSessionGeneration()) === options.sessionGeneration
+        } catch {
+          return false
+        }
+      }
+      const reportSuperseded = async () => {
+        if (!background && isCurrent() === false && (await isSessionGenerationCurrent())) {
+          options?.onFailure?.({ kind: 'superseded' })
+        }
+      }
+      if (!(await isSessionGenerationCurrent())) return false
       if (!background) {
         if (backgroundLocationRetryTimerRef.current !== null) {
           window.clearTimeout(backgroundLocationRetryTimerRef.current)
@@ -1026,10 +1107,14 @@ export function useGfsBrowserController(options: GfsBrowserControllerOptions = {
       }
       try {
         const resource = await window.clerum.gfs.resolve(uri.trim())
-        if (!isCurrent()) return false
+        if (!(await isSessionGenerationCurrent()) || !isCurrent()) {
+          await reportSuperseded()
+          return false
+        }
         const crumb: GfsCrumb = {
           resourceId: resource.resourceId,
           gfsUri: resource.gfsUri,
+          parentResourceId: resource.parentResourceId ?? null,
           name: resource.name,
           kind: resource.kind === 'directory' ? 'directory' : 'file',
           version: resource.version ?? 0,
@@ -1047,12 +1132,16 @@ export function useGfsBrowserController(options: GfsBrowserControllerOptions = {
           try {
             const parentRid = parentResourceId.replace(/-/g, '').toLowerCase()
             const parent = await window.clerum.gfs.resolve(`gfs://${resource.drive}/${parentRid}`)
-            if (!isCurrent()) return false
+            if (!(await isSessionGenerationCurrent()) || !isCurrent()) {
+              await reportSuperseded()
+              return false
+            }
             if (parent.kind !== 'directory') break
             if (parent.name) {
               ancestors.push({
                 resourceId: parent.resourceId,
                 gfsUri: parent.gfsUri,
+                parentResourceId: parent.parentResourceId ?? null,
                 name: parent.name,
                 kind: 'directory',
                 version: parent.version ?? 0,
@@ -1061,6 +1150,10 @@ export function useGfsBrowserController(options: GfsBrowserControllerOptions = {
             }
             parentResourceId = parent.parentResourceId
           } catch (error) {
+            if (!(await isSessionGenerationCurrent()) || !isCurrent()) {
+              await reportSuperseded()
+              return false
+            }
             const status = parseHttpStatus(toMessage(error))
             if (status === 403 || status === 404) {
               // The leaf already resolved authoritatively. A denied or deleted
@@ -1072,7 +1165,7 @@ export function useGfsBrowserController(options: GfsBrowserControllerOptions = {
             if (background) {
               backgroundOpenErrorRef.current = true
               setOpenError(toPresentedMessage(error))
-              scheduleBackgroundLocationRetry(uri, error)
+              scheduleBackgroundLocationRetry(uri, error, options?.sessionGeneration)
               return false
             }
             // A direct file grant can be readable while its parent is not. Keep
@@ -1081,7 +1174,10 @@ export function useGfsBrowserController(options: GfsBrowserControllerOptions = {
           }
         }
 
-        if (!isCurrent()) return false
+        if (!(await isSessionGenerationCurrent()) || !isCurrent()) {
+          await reportSuperseded()
+          return false
+        }
         // A background resolve may recover its own transient error, but it
         // must not erase a foreground link/navigation error being shown for a
         // separate user action.
@@ -1099,7 +1195,10 @@ export function useGfsBrowserController(options: GfsBrowserControllerOptions = {
         setCrumbsState([...ancestors.reverse(), crumb])
         return crumb
       } catch (error) {
-        if (!isCurrent()) return false
+        if (!(await isSessionGenerationCurrent()) || !isCurrent()) {
+          await reportSuperseded()
+          return false
+        }
         const message = toMessage(error)
         // Opening a URI is an operation on one resource. A generic 403 may be
         // a per-resource policy decision; only a session-authority failure
@@ -1114,9 +1213,12 @@ export function useGfsBrowserController(options: GfsBrowserControllerOptions = {
           } else {
             if (background) backgroundOpenErrorRef.current = true
             setOpenError(toPresentedMessage(error))
-            if (background) scheduleBackgroundLocationRetry(uri, error)
+            if (background) {
+              scheduleBackgroundLocationRetry(uri, error, options?.sessionGeneration)
+            }
           }
         }
+        options?.onFailure?.({ kind: 'error', error })
         return false
       } finally {
         if (!background && foregroundOpenUriPendingRef.current === generation) {
@@ -1125,11 +1227,20 @@ export function useGfsBrowserController(options: GfsBrowserControllerOptions = {
         }
       }
     },
-    [clearInaccessibleGfsLocation, handleAuthorityFailure, scheduleBackgroundLocationRetry]
+    [
+      clearInaccessibleGfsLocation,
+      handleAuthorityFailure,
+      scheduleBackgroundLocationRetry,
+      ownsPublishedAuthority,
+    ]
   )
   useEffect(() => {
-    backgroundLocationRetryRef.current = uri => {
-      void openUri(uri, { background: true, clearIfUnavailable: true })
+    backgroundLocationRetryRef.current = (uri, sessionGeneration) => {
+      void openUri(uri, {
+        background: true,
+        clearIfUnavailable: true,
+        ...(sessionGeneration !== undefined ? { sessionGeneration } : {}),
+      })
     }
     return () => {
       backgroundLocationRetryRef.current = () => undefined
@@ -1149,57 +1260,27 @@ export function useGfsBrowserController(options: GfsBrowserControllerOptions = {
     [current?.gfsUri, openUri]
   )
 
-  // The OPEN resource's inherited access is derived from its ANCESTRY. A move
-  // of that resource — or of one of its ancestors — changes what it
-  // inherits, so an open Share/Manage dialog must re-read those rows instead
-  // of showing the pre-move observation.
-  //
-  // The ancestry is read from the SHARED open-location registry, not from
-  // this mount's own crumbs: the dialog that shows those rows can live in
-  // ANOTHER controller (the Files page) while the move is committed by this
-  // one (the sidebar). Controller-local crumbs only ever proved the chain
-  // this mount observed, and a resource opened by URI has ancestors that no
-  // children cache ever listed (RP-005).
-  const openAncestryDependentResourceIds = useCallback(
-    (movedResourceId: string): string[] => {
-      if (!sessionScope) return []
-      return ancestryDependentGfsResourceIds(
-        readGfsOpenLocations(queryClient, sessionScope),
-        movedResourceId
-      )
-    },
-    [queryClient, sessionScope]
-  )
-
-  // Move refreshes through the shared convergence planner (rev-2 §6): the
-  // receipt selectively invalidates the old/new parent children listings and
-  // accessible roots, and marks the moved resource plus its KNOWN cached
-  // descendants' permission data stale-on-entry. The moved resource's id does
-  // not change, but its version does, and when the OPEN folder (or file)
-  // itself moved, its breadcrumb trail is stale: the ancestors above it
-  // belong to the old location. Consume the returned version immediately and
-  // reconcile navigation to the new location (resolve + ancestor walk) so a
-  // follow-up Rename/Delete/Move runs with the post-move version, not the
-  // pre-move one (which would 409 on ifMatch).
-  //
-  // The convergence is a named step because it has TWO entry points: the
-  // mutation's success path, and the transport-loss path where the PATCH
-  // landed but its response never arrived (the mutation rejected, so its
-  // success path never ran — without this the item kept rendering in the old
-  // folder until the next navigation).
-  const convergeCommittedMove = useCallback(
+  // The owner half of a committed move. The moved resource's id does not
+  // change but its version does, and when the OPEN folder (or file) itself
+  // moved, its breadcrumb trail belongs to the old location. Consume the
+  // returned version immediately and reconcile navigation to the new location
+  // (resolve + ancestor walk) so a follow-up Rename/Delete/Move runs with the
+  // post-move version, not the pre-move one (which would 409 on ifMatch).
+  const convergeOwnedMove = useCallback(
     async (
-      input: {
-        resourceId: string
-        destinationId: string
-        newName?: string
-        oldParentId?: string | null
-      },
+      input: GfsMoveConvergenceInput & { operationScope: string | null },
       receipt: { version: number }
     ) => {
+      if (input.operationScope !== liveSessionScopeRef.current) return
       const movedCrumb = crumbs.find(crumb => crumb.resourceId === input.resourceId)
-      setCrumbs(prev =>
-        prev.map(crumb =>
+      setCrumbs(prev => {
+        if (
+          input.expectedSessionGeneration !== undefined &&
+          liveSessionGenerationRef.current !== input.expectedSessionGeneration
+        ) {
+          return prev
+        }
+        return prev.map(crumb =>
           crumb.resourceId === input.resourceId
             ? {
                 ...crumb,
@@ -1208,49 +1289,87 @@ export function useGfsBrowserController(options: GfsBrowserControllerOptions = {
               }
             : crumb
         )
-      )
-      if (sessionScope) {
-        applyMoveConvergence(
-          queryClient,
-          sessionScope,
-          DRIVE,
-          {
-            resourceId: input.resourceId,
-            oldParentId: input.oldParentId ?? null,
-            newParentId: input.destinationId,
-          },
-          {
-            ancestryDependentResourceIds: openAncestryDependentResourceIds(input.resourceId),
-          }
-        )
-      } else {
-        await refreshGfs()
+      })
+      if (
+        movedCrumb &&
+        (input.expectedSessionGeneration === undefined ||
+          (await isMoveSessionGenerationCurrent(input.expectedSessionGeneration)))
+      ) {
+        await openUri(movedCrumb.gfsUri, {
+          ...(input.expectedSessionGeneration !== undefined
+            ? { sessionGeneration: input.expectedSessionGeneration }
+            : {}),
+        })
       }
-      if (movedCrumb) await openUri(movedCrumb.gfsUri)
     },
-    [crumbs, openAncestryDependentResourceIds, openUri, queryClient, refreshGfs, sessionScope]
+    [crumbs, isMoveSessionGenerationCurrent, openUri, setCrumbs]
   )
-
-  const moveResourceMutation = useMutation({
-    mutationFn: (input: {
-      resourceId: string
-      destinationId: string
-      ifMatch?: number
-      newName?: string
-      oldParentId?: string | null
-    }) =>
-      window.clerum.gfs.moveResource(
-        input.resourceId,
-        input.destinationId,
-        DRIVE,
-        input.ifMatch,
-        input.newName
-      ),
-    onSuccess: async (receipt, input) => {
-      await convergeCommittedMove(input, receipt)
+  // Only a move needs to be awaited; the synchronous crumb patches return
+  // nothing so the shared refresh starts in the same tick, as it always has.
+  const onOperationCommitted = useCallback(
+    (commit: GfsCommittedOperation): Promise<void> | undefined => {
+      switch (commit.op) {
+        case 'replaceFile': {
+          const resource = commit.result
+          setCrumbs(prev =>
+            prev.map(crumb =>
+              crumb.resourceId === resource.resourceId
+                ? { ...crumb, name: resource.name, version: resource.version }
+                : crumb
+            )
+          )
+          return undefined
+        }
+        case 'replaceFileFromPath': {
+          const { input, result: receipt } = commit
+          if (receipt.resultVersion !== undefined) {
+            setCrumbs(prev =>
+              prev.map(crumb =>
+                crumb.resourceId === input.resourceId
+                  ? { ...crumb, version: receipt.resultVersion! }
+                  : crumb
+              )
+            )
+          }
+          return undefined
+        }
+        case 'renameResource': {
+          const { input, result: resource } = commit
+          setCrumbs(prev =>
+            prev.map(crumb =>
+              crumb.resourceId === input.resourceId
+                ? { ...crumb, name: input.name, version: resource.version }
+                : crumb
+            )
+          )
+          return undefined
+        }
+        case 'deleteResource': {
+          const { input } = commit
+          setCrumbs(prev => prev.filter(crumb => crumb.resourceId !== input.resourceId))
+          return undefined
+        }
+        case 'moveResource':
+          return convergeOwnedMove(commit.input, commit.result)
+        default:
+          return undefined
+      }
     },
-    onError: failClosedOnMutationError,
+    [convergeOwnedMove, setCrumbs]
+  )
+  const operations = useGfsResourceOperations({
+    handleAuthorityFailure,
+    onCommitted: onOperationCommitted,
   })
+  const readAccessState = useCallback(
+    () =>
+      readGfsAccessState(
+        queryClient,
+        liveSessionScopeRef.current,
+        liveSessionGenerationRef.current
+      ),
+    [queryClient]
+  )
 
   /**
    * Revalidate a folder's children listing as navigation enters it. Folder
@@ -1262,14 +1381,14 @@ export function useGfsBrowserController(options: GfsBrowserControllerOptions = {
    */
   const revalidateChildren = useCallback(
     (resourceId: string) => {
-      if (!sessionScope) return
+      if (!sessionScope || !ownsPublishedAuthority()) return
       void queryClient.invalidateQueries({
         exact: true,
-        queryKey: desktopQueryKeys.gfsChildren(sessionScope, resourceId, DRIVE),
+        queryKey: desktopQueryKeys.gfsChildren(sessionScope, resourceId, DRIVE, sessionGeneration),
         refetchType: 'all',
       })
     },
-    [queryClient, sessionScope]
+    [queryClient, sessionScope, sessionGeneration, ownsPublishedAuthority]
   )
 
   const openChild = useCallback(
@@ -1281,6 +1400,7 @@ export function useGfsBrowserController(options: GfsBrowserControllerOptions = {
         {
           resourceId: child.resourceId,
           gfsUri: child.gfsUri,
+          parentResourceId: child.parentResourceId,
           name: child.name,
           kind: 'directory',
           version: child.version,
@@ -1299,6 +1419,7 @@ export function useGfsBrowserController(options: GfsBrowserControllerOptions = {
         {
           resourceId: resource.resourceId,
           gfsUri: resource.gfsUri,
+          parentResourceId: resource.parentResourceId,
           name: resource.name,
           kind: resource.kind === 'directory' ? 'directory' : 'file',
           version: resource.version,
@@ -1322,47 +1443,40 @@ export function useGfsBrowserController(options: GfsBrowserControllerOptions = {
   )
 
   /** Restore an exact browser location after a transient resource selection
-   *  (for example, opening a row's Manage dialog). */
+   *  (for example, opening a file row to share it from the current-file view). */
   const restoreCrumbs = useCallback((nextCrumbs: GfsCrumb[]) => {
     setCrumbs(nextCrumbs)
     setOpenError(null)
   }, [])
 
   const reset = useCallback(() => {
+    if (!ownsPublishedAuthority()) return
     setCrumbs([])
     setOpenError(null)
-    void queryClient.removeQueries({ queryKey: desktopQueryKeys.gfsRoot })
-  }, [queryClient])
-
-  // Delegation actions throw on server rejection (e.g. 403 escalation_rejected);
-  // the caller surfaces that — never swallow it. `inherit` omitted defaults to
-  // `true` on the wire (uriHandler), so user/team panel grants cover folder
-  // contents; callers that need a contents-excluding grant pass `false`.
-  const grant = useCallback(
-    (subjectKeys: string[], bits: string[], inherit?: boolean): Promise<void> => {
-      if (!current) return Promise.reject(new Error('No resource selected'))
-      return window.clerum.gfs.grant(current.resourceId, subjectKeys, bits, DRIVE, inherit)
-    },
-    [current]
-  )
-
-  const createShare = useCallback(
-    (subjectKeys: string[]): Promise<void> => {
-      if (!current) return Promise.reject(new Error('No resource selected'))
-      return window.clerum.gfs.createShare(current.resourceId, subjectKeys, DRIVE)
-    },
-    [current]
-  )
+    void queryClient.removeQueries({
+      queryKey: desktopQueryKeys.gfsRoot,
+      predicate: query =>
+        query.queryKey[2] === sessionScope &&
+        hasGfsSessionGeneration(query.queryKey, sessionGeneration),
+    })
+  }, [queryClient, sessionScope, sessionGeneration, ownsPublishedAuthority])
 
   return {
     crumbs,
     current,
+    /** Cache-owner scope without team identity, used only to fence captured Move convergence. */
+    principalScope,
     /** Cache-scope key (env + user + team) so the move dialog's queries share
      *  the controller's cache and are dropped together on scope change. */
     sessionScope: sessionScope ?? 'anonymous',
+    sessionGeneration,
     /** 'revoked' after a session-authority failure — queries are gated off
      *  and cached GFS state is gone until retryAccess re-enters the server. */
     accessState,
+    /** Synchronous, fail-closed read of the shared access flag for guards that
+     *  run between renders: `accessState` is a render value and lags behind a
+     *  revocation another surface just wrote. A missing flag reads as revoked. */
+    readAccessState,
     /** True while discovery re-proves the session after mount/session return;
      *  cached GFS state is withheld (R4 spec §1). FilesPage renders loading. */
     authorityPending,
@@ -1375,44 +1489,45 @@ export function useGfsBrowserController(options: GfsBrowserControllerOptions = {
         ? null
         : ((affordancesQuery.data as GfsBrowserAffordances | undefined) ?? null),
     affordancesError: affordancesQuery.error ? toPresentedMessage(affordancesQuery.error) : null,
+    affordancesHttpStatus: affordancesQuery.error
+      ? parseHttpStatus(toMessage(affordancesQuery.error))
+      : null,
     loadingAffordances: affordancesQuery.isFetching,
     rowAffordancesByResourceId,
+    rowPermissionStatusByResourceId,
+    moveSourceParentAffordancesById,
+    moveSourceParentStatusById,
     rowAffordancesResourceId,
     setRowAffordancesResourceId,
+    setMoveSourceParentResourceId: setRowMoveSourceParentResourceId,
     rowAffordances:
-      authorityPending || accessState === 'revoked'
+      authorityPending ||
+      accessState === 'revoked' ||
+      rowAffordancesQuery.isFetching ||
+      rowAffordancesQuery.isError ||
+      rowAffordancesQuery.isStale
         ? null
         : ((rowAffordancesQuery.data as GfsBrowserAffordances | undefined) ?? null),
     rowAffordancesError: rowAffordancesQuery.error
       ? toPresentedMessage(rowAffordancesQuery.error)
       : null,
-    // Only the `authorityPending` term stands down on a settled discovery
-    // error, never the children term: a folder that is genuinely fetching must
-    // keep the spinner, or the view flashes "this folder is empty" mid-load.
-    // Without the gate a 429 on discovery — which leaves `authorityPending`
-    // true by design, because a rate limit does not re-prove the session —
-    // pinned every consumer of this field on "Loading files…" with nothing
-    // in flight to end it.
-    loading:
-      ((authorityPending && !discoveryFailure) || childrenQuery.isFetching) && items.length === 0,
-    // A settled discovery error is not a pending load. Without this the
-    // spinner outlived the failure for every consumer that derives its
-    // loading state from here alone (ComposerGlobalFilesModal). The term
-    // belongs on this field only: `loading` above reports the INDEPENDENT
-    // children query, and gating it on a discovery error hid the spinner while
-    // a folder was genuinely loading, flashing "this folder is empty".
-    loadingAccessible:
-      !accessibleQuery.isError &&
-      ((authorityPending && canListAccessibleResources) ||
-        (canListAccessibleResources &&
-          accessibleQuery.isFetching &&
-          accessibleResources.length === 0)),
+    // Initial-load flags use query-result presence with enablement and error guards.
+    // Authority waiting can also withhold settled cached data; current-view loading
+    // includes that wait and an active refetch that must replace an ineligible result.
+    loading,
+    loadingAccessible,
+    // FilesPage has a stricter page-wide authority gate than other controller
+    // consumers; keep that precedence in one derived view decision.
+    loadingCurrentView,
     error: childrenErrorMessage,
     // The clock the children failure is dated by. A countdown needs the moment
     // the server refused, and only the query knows it; deriving it from render
     // time would restart the wait on every re-render.
     errorUpdatedAt: childrenErrorUpdatedAt,
-    accessibleError: accessibleNotice ? null : accessibleErrorMessage,
+    accessibleError:
+      accessibleNotice || accessibleErrorMessage === null
+        ? null
+        : accessibleErrorMessage || toPresentedMessage(accessibleQuery.error),
     accessibleNotice,
     discoveryFailure,
     retryDiscovery,
@@ -1424,10 +1539,11 @@ export function useGfsBrowserController(options: GfsBrowserControllerOptions = {
     hasMoreAccessible: canListAccessibleResources && Boolean(accessibleQuery.hasNextPage),
     isFetchingMoreAccessible: canListAccessibleResources && accessibleQuery.isFetchingNextPage,
     loadMore: () => {
+      if (!ownsPublishedAuthority()) return
       void childrenQuery.fetchNextPage()
     },
     loadMoreAccessible: () => {
-      if (!canListAccessibleResources) return
+      if (!ownsPublishedAuthority() || !canListAccessibleResources) return
       void accessibleQuery.fetchNextPage()
     },
     openUri,
@@ -1437,80 +1553,20 @@ export function useGfsBrowserController(options: GfsBrowserControllerOptions = {
     goToCrumb,
     restoreCrumbs,
     reset,
-    refreshAffordances,
-    grant,
-    grants,
-    // Raw error (not toMessage) so FilesPage can map server codes — e.g. a
-    // manage_acl_required 403 renders as a quiet banner, not an error.
-    grantsError: grantsQuery.error,
-    loadingGrants: grantsQuery.isFetching,
-    refreshGrants,
-    revokeGrant: (grantId: string) => revokeGrantMutation.mutateAsync(grantId),
-    revoking: revokeGrantMutation.isPending,
-    shares,
-    // Raw error (not toMessage) so FilesPage maps server codes symmetrically
-    // with grantsError.
-    sharesError: sharesQuery.error,
-    loadingShares: sharesQuery.isFetching,
-    refreshShares,
-    // Client-derived ancestor access for FILE AND FOLDER Manage dialogs:
-    // normal-looking toggleable rows whose edits route through the
-    // parent-folder confirmation. Rows folded before a walk stop are always
-    // retained (R1-H3); the stop itself is reported through
-    // inheritedCoverage/inheritedAccessError.
-    inheritedAccess,
-    inheritedCoverage,
-    loadingInheritedAccess: inheritedAccessQuery.isFetching,
-    // Only an UNCLASSIFIED throw (today: a raw session 401) surfaces here; the
-    // dialog renders a quiet notice because "no inherited rows" would silently
-    // read as "no one else has access". Walk stops with classified coverage
-    // are reported through inheritedCoverage instead.
-    inheritedAccessError: inheritedAccessQuery.error ? toMessage(inheritedAccessQuery.error) : null,
-    refreshInheritedAccess,
-    revokeShare: (shareId: string) => revokeShareMutation.mutateAsync(shareId),
-    revokingShare: revokeShareMutation.isPending,
-    createShare,
-    createFolder: (name: string) => createFolderMutation.mutateAsync(name),
-    createFile: (parentResourceId: string, name: string, encodedData: string) =>
-      createFileMutation.mutateAsync({ parentResourceId, name, encodedData }),
-    createFileFromPath: (parentResourceId: string, name: string, filePath: string) =>
-      createFileFromPathMutation.mutateAsync({ parentResourceId, name, filePath }),
-    replaceFile: (resourceId: string, encodedData: string, ifMatch?: number) =>
-      replaceFileMutation.mutateAsync({ resourceId, encodedData, ifMatch }),
-    replaceFileFromPath: (resourceId: string, filePath: string, ifMatch?: number) =>
-      replaceFileFromPathMutation.mutateAsync({ resourceId, filePath, ifMatch }),
-    renameResource: (resourceId: string, name: string, ifMatch?: number) =>
-      renameResourceMutation.mutateAsync({ resourceId, name, ifMatch }),
-    moveResource: (
-      resourceId: string,
-      destinationId: string,
-      ifMatch?: number,
-      newName?: string,
-      oldParentId?: string | null
-    ) =>
-      moveResourceMutation.mutateAsync({
-        resourceId,
-        destinationId,
-        ifMatch,
-        newName,
-        oldParentId,
-      }),
-    deleteResource: (resourceId: string, ifMatch?: number) =>
-      deleteResourceMutation.mutateAsync({ resourceId, ifMatch }),
+    createFolder: operations.createFolder,
+    createFile: operations.createFile,
+    createFileFromPath: operations.createFileFromPath,
+    replaceFile: operations.replaceFile,
+    replaceFileFromPath: operations.replaceFileFromPath,
+    renameResource: operations.renameResource,
+    moveResource: operations.moveResource,
+    deleteResource: operations.deleteResource,
     /**
      * Convergence for a move that landed without a receipt (transport loss):
      * the mutation rejected, so its success path never ran, and the item would
      * otherwise keep rendering in the old folder until the next navigation.
      */
-    convergeCommittedMove,
-    mutating:
-      createFolderMutation.isPending ||
-      createFileMutation.isPending ||
-      createFileFromPathMutation.isPending ||
-      replaceFileMutation.isPending ||
-      replaceFileFromPathMutation.isPending ||
-      renameResourceMutation.isPending ||
-      moveResourceMutation.isPending ||
-      deleteResourceMutation.isPending,
+    convergeCommittedMove: operations.convergeCommittedMove,
+    mutating: operations.mutating,
   }
 }

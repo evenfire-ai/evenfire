@@ -38,6 +38,14 @@ const authMocks = vi.hoisted(() => ({
   health: vi.fn(),
 }))
 
+// config.js is replaced wholesale here, so the discovered Profile origin layer that reads it is
+// replaced too: no server has published an origin.
+vi.mock('../profileOriginDiscovery.js', () => ({
+  getDiscoveredProfileUiOrigin: () => null,
+  refreshProfileOrigin: vi.fn(async () => undefined),
+  retainProfileOriginsForRestUrls: vi.fn(),
+}))
+
 vi.mock('../config.js', async importOriginal => {
   const validatorDirectory = await mkdtemp(path.join(tmpdir(), 'sandbox-rpc-validator-'))
   const originalConfigPath = process.env.CLERUM_DESKTOP_CONFIG_PATH
@@ -52,6 +60,7 @@ vi.mock('../config.js', async importOriginal => {
   }
   return {
     validateRpcProxyBaseUrl,
+    getActiveDeploymentProfileUiBaseUrl: () => 'https://profile.example.com',
     getActiveRuntimeConfigOptionId: () => null,
     getActiveEnvKey: () => 'test-env',
     getActiveLegacyEnvKeys: () => [],
@@ -1356,6 +1365,7 @@ describe('AppService sandbox-ui represented location', () => {
     const { config } = await import('../config.js')
     vi.spyOn(config, 'desktopProfileUiBaseUrlExplicit', 'get').mockReturnValue(true)
     const { service, launch } = await setupReleaseRecorder('/r/first')
+    service.me = { id: 'user-1', teamId: 'team-1' }
     await service.openSandboxUi(launch('first-app'))
 
     await expect(service.createSandboxUiDeepLink()).resolves.toEqual({
@@ -1628,6 +1638,7 @@ describe('AppService sandbox-ui route settling', () => {
     const { config } = await import('../config.js')
     vi.spyOn(config, 'desktopProfileUiBaseUrlExplicit', 'get').mockReturnValue(true)
     const { service, webContents } = await openLoading()
+    service.me = { id: 'user-1', teamId: 'team-1' }
     commitWithoutFinishing(webContents)
     webContents.navigateInPage(`${APP_VIEW_URL}/settings`)
     await expect(service.createSandboxUiDeepLink()).resolves.toEqual({

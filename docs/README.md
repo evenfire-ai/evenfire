@@ -61,6 +61,7 @@ say so. [Design records](#design-records) are point-in-time and not maintained.
 | [Desktop setup & updates](how-to/desktop-setup-and-updates.md)                | Environments, invitation setup, updates                                   |
 | [Manage users and teams](how-to/manage-users-and-teams.md)                    | Members, teams, roles, control admins, agent access                       |
 | [Member invitations on self-hosted](how-to/member-invitations-self-hosted.md) | Hosted mode zero-config emails vs running your own service                |
+| [OIDC sign-in](../control-api/README.md#oidc-member-sign-in-unreleased)       | Member sign-in (unreleased, off by default) and a provider checklist      |
 | [Track usage & set budgets](how-to/token-budgets-and-usage.md)                | Enable budgets, scope, block vs warn                                      |
 | [Connect to the registry](how-to/connect-to-registry.md)                      | Self-hosted registry connect flow                                         |
 | [Publish a plugin](how-to/publish-plugin-to-registry.md)                      | Publish under your org with an `efrk_` key                                |
@@ -88,6 +89,7 @@ say so. [Design records](#design-records) are point-in-time and not maintained.
 | [Workflow output PVC upgrade](deploy/workflow-output-pvc-upgrade.md)             | Per-recipe output PVC ownership change                           |
 | [Plugin Workload SDK upgrade](deploy/plugin-workload-sdk-upgrade.md)             | promptBridge / clientNotifications rollout order and migration   |
 | [Host PVC layout upgrade](deploy/host-pvc-layout-upgrade.md)                     | Upgrading stateless Hosts from v0.10.x / v0.11.x                 |
+| [LLM catalog seed retirement](deploy/llm-catalog-seed-retirement-upgrade.md)     | `0135_llm_retire_seeded_catalog`: seeds handed over, prices kept |
 | **Runbooks**                                                                     |                                                                  |
 | [GFS permission store](deploy/gfs-permission-store.md)                           | `gfs_controller` DB credential: provisioning, rotation, recovery |
 | [Password work ownership recovery](how-to/password-work-ownership-recovery.md)   | Recover the bcrypt work-bounding singleton                       |
@@ -144,6 +146,7 @@ Contributor-facing. Most assume a local development cluster and the lanes in
 | [Stateless idle calibration](testing/stateless-idle-calibration.md)                  | Measuring the stateless time-to-idle                |
 | [Local measurements](testing/local-measurements.md)                                  | Running benchmarks through the intake gate          |
 | [CodeQL rate-limiting dispositions](how-to/codeql-js-missing-rate-limiting.md)       | Audited dispositions for `js/missing-rate-limiting` |
+| [Dependency scanning](testing/dependency-scanning.md)                                | CI advisory gates, incl. React inside `next`        |
 
 ## For coding agents
 

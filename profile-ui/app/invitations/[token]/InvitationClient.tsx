@@ -9,34 +9,48 @@ import {
   useRef,
   useState,
 } from 'react'
-import { useRouter } from 'next/navigation'
-import { useAuth } from '@components/AuthContext'
+import { Button } from '@components/Button'
 import { PROFILE_ROUTES } from '@constants/routes'
 import {
+  AuthExpiredError,
   ProfileApiError,
   acceptInvitation,
+  clearUnconfirmedLogout,
   getEvenfireDownloadUrl,
+  getOidcSignInMethod,
   setupAcceptedInvitationPasswordWithToken,
   setupInvitationPasswordWithToken,
 } from '@lib/api'
+import { isTerminalPasswordError } from '@lib/invitationErrors'
 import {
   buildInvitationHeading,
   buildInvitationTeamsLabel,
   formatRemaining,
 } from '@lib/invitations'
 import { formatTeamRole } from '@lib/teamRoles'
-import type { InvitationPreview } from '@/app/types/api'
+import type { InvitationPreview, OidcSignInMethod } from '@/app/types/api'
 import { InvitationActionPanel } from './InvitationActionPanel'
-import type { InvitationClientProps } from './types'
+import type { InvitationClientProps, InvitationPanelMode } from './types'
 
-type RecoveryPhase =
-  | { state: 'editing' }
-  | { state: 'submitting' }
-  | { state: 'checking_session' }
-  | { state: 'committed' }
-  | { state: 'session_unverified' }
-  | { state: 'outcome_unknown' }
-  | { state: 'authenticated' }
+type PasswordPhase = 'editing' | 'submitting' | 'updated' | 'outcome_unknown' | 'terminal'
+
+/**
+ * The panels below which the page offers "Continue with <label>". The password
+ * panel does not: its invitation is already accepted, or it is a password reset. On `link-error`
+ * the preview did not load, so the link's purpose is unknown and a reset link gets the button too;
+ * control-api then starts that sign-in without the invitation, because only a pending member
+ * invitation is carried into a sign-in.
+ */
+const PROVIDER_SIGN_IN_MODES: ReadonlySet<InvitationPanelMode> = new Set([
+  'link-error',
+  'accept',
+  'expired',
+  'used',
+])
+
+function offersProviderSignIn(mode: InvitationPanelMode, isPasswordReset: boolean): boolean {
+  return !isPasswordReset && PROVIDER_SIGN_IN_MODES.has(mode)
+}
 
 function statusForInvitation(invitation: InvitationPreview): string {
   if (invitation.purpose === 'password_reset') {
@@ -95,8 +109,6 @@ export function InvitationClient({
   initialInvitation,
   initialError,
 }: InvitationClientProps) {
-  const router = useRouter()
-  const { checkAuth } = useAuth()
   const [invitation, setInvitation] = useState<InvitationPreview | null>(initialInvitation)
   const [error, setError] = useState(initialError)
   const [status, setStatus] = useState(() =>
@@ -106,7 +118,8 @@ export function InvitationClient({
   const [password, setPassword] = useState('')
   const [confirmPassword, setConfirmPassword] = useState('')
   const [submitting, setSubmitting] = useState<'accept' | 'password' | null>(null)
-  const [recoveryPhase, setRecoveryPhase] = useState<RecoveryPhase>({ state: 'editing' })
+  const [passwordPhase, setPasswordPhase] = useState<PasswordPhase>('editing')
+  const [oidcMethod, setOidcMethod] = useState<OidcSignInMethod | null>(null)
   const actionInFlightRef = useRef(false)
 
   useEffect(() => {
@@ -121,7 +134,7 @@ export function InvitationClient({
   }, [initialInvitation, initialError])
 
   useEffect(() => {
-    setRecoveryPhase({ state: 'editing' })
+    setPasswordPhase('editing')
   }, [invitationToken])
 
   const invitationExpired = useMemo(() => {
@@ -136,7 +149,6 @@ export function InvitationClient({
     return remaining ? `This invitation will expire in ${remaining}.` : ''
   }, [invitation, now])
 
-  const downloadUrl = getEvenfireDownloadUrl()
   const isPasswordReset = invitation?.purpose === 'password_reset'
   const teamLabel = invitation
     ? buildInvitationTeamsLabel(invitation.teams, invitation.teamName)
@@ -148,6 +160,7 @@ export function InvitationClient({
         ? [invitation.teamName]
         : []
   const hasMultipleTeams = teamNames.length > 1
+  const downloadUrl = getEvenfireDownloadUrl()
   const profileLoginHref = PROFILE_ROUTES.login({
     email: invitation?.email.trim().toLowerCase(),
   })
@@ -155,12 +168,66 @@ export function InvitationClient({
     email: invitation?.email.trim().toLowerCase(),
   })
   const busy = submitting !== null
-  const recoveryNeedsSessionCheck =
-    isPasswordReset &&
-    ['committed', 'checking_session', 'session_unverified', 'authenticated'].includes(
-      recoveryPhase.state
-    )
-  const recoveryOutcomeUnknown = isPasswordReset && recoveryPhase.state === 'outcome_unknown'
+  const passwordUpdated = passwordPhase === 'updated'
+  const recoveryOutcomeUnknown = isPasswordReset && passwordPhase === 'outcome_unknown'
+  const passwordTerminal = passwordPhase === 'terminal'
+  const invitationUsed = Boolean(
+    invitation && invitation.status === 'accepted' && !invitation.passwordPending
+  )
+  const showPasswordSetup = Boolean(
+    invitation &&
+    !passwordUpdated &&
+    !recoveryOutcomeUnknown &&
+    !passwordTerminal &&
+    !invitationUsed &&
+    !invitationExpired &&
+    ((isPasswordReset && invitation.status === 'pending') ||
+      (invitation.status === 'accepted' && invitation.passwordPending))
+  )
+  const pageTitle = passwordUpdated
+    ? 'Password updated'
+    : isPasswordReset
+      ? 'Reset password'
+      : buildInvitationHeading(invitation?.teamName)
+  const pageStatus = passwordUpdated
+    ? 'Your password has been updated.'
+    : passwordTerminal
+      ? 'Sign in to continue with your account.'
+      : invitationUsed
+        ? 'This invitation has already been used.'
+        : status || (error ? 'We could not open this invitation.' : 'Invitation loaded.')
+  const panelMode: InvitationPanelMode = !invitation
+    ? 'link-error'
+    : passwordUpdated
+      ? 'password-updated'
+      : recoveryOutcomeUnknown
+        ? 'outcome-unknown'
+        : passwordTerminal
+          ? 'terminal'
+          : invitationUsed
+            ? 'used'
+            : invitationExpired
+              ? 'expired'
+              : showPasswordSetup
+                ? 'password-setup'
+                : 'accept'
+  const providerSignInOffered = offersProviderSignIn(panelMode, isPasswordReset)
+  // Kept from the first render: only a page that opens on one of those panels asks for the
+  // configuration, so a password reset whose preview loaded, or the password panel, makes no
+  // request.
+  const [providerSignInAtOpen] = useState(providerSignInOffered)
+
+  useEffect(() => {
+    if (!providerSignInAtOpen) return
+    let cancelled = false
+    void getOidcSignInMethod().then(method => {
+      // No method (member sign-in off, or the configuration unreachable) leaves the page as it is.
+      if (!cancelled && method) setOidcMethod(method)
+    })
+    return () => {
+      cancelled = true
+    }
+  }, [providerSignInAtOpen])
 
   function friendlyInvitationError(value: unknown, isRecovery = false): string {
     if (!(value instanceof Error)) return 'Failed to update invitation.'
@@ -191,6 +258,20 @@ export function InvitationClient({
         return 'This recovery link is invalid or expired.'
       }
       return 'We could not update your password. Please try again.'
+    }
+    if (value instanceof ProfileApiError && value.code) {
+      if (value.code === 'invalid_password') return 'Password must be between 8 and 256 characters.'
+      if (value.code === 'invalid_invitation') return 'This recovery link is invalid or expired.'
+      if (value.code === 'invitation_not_accepted')
+        return 'Accept the invitation before setting a password.'
+      if (value.code === 'invitation_not_pending' || value.code === 'invitation_not_ready')
+        return 'This invitation has already been used.'
+      if (value.code === 'expired') return 'This invitation has expired.'
+      if (value.code === 'forbidden') return 'Invitation email does not match.'
+      if (value.code === 'not_found') return 'Invitation not found.'
+      if (value.code === 'password_already_set') {
+        return 'This account already has a password. Sign in instead.'
+      }
     }
     const message = value.message.replace(/^\d{3}\s+[A-Za-z ]+\s+-\s+/, '')
     if (message === 'invalid_password') return 'Password must be between 8 and 256 characters.'
@@ -257,54 +338,13 @@ export function InvitationClient({
     void handleAccept()
   }
 
-  async function verifyRecoveredSession(expectedUserId: string) {
-    setRecoveryPhase({ state: 'checking_session' })
-    setError('')
-    try {
-      const result = await checkAuth()
-      if (result.status === 'authenticated') {
-        if (result.me.id === expectedUserId) {
-          setRecoveryPhase({ state: 'authenticated' })
-          router.replace(PROFILE_ROUTES.home)
-          return
-        }
-        setRecoveryPhase({ state: 'session_unverified' })
-        setError(
-          'Your password was updated, but the signed-in account does not match this recovery link.'
-        )
-        return
-      }
-      setRecoveryPhase({ state: 'session_unverified' })
-      setError(
-        'Your password was updated, but we could not verify your account session. Try again.'
-      )
-    } catch {
-      setRecoveryPhase({ state: 'session_unverified' })
-      setError(
-        'Your password was updated, but we could not verify your account session. Try again.'
-      )
-    }
-  }
-
-  async function retryRecoveredSession() {
-    if (
-      (recoveryPhase.state !== 'committed' &&
-        recoveryPhase.state !== 'session_unverified' &&
-        recoveryPhase.state !== 'authenticated') ||
-      !invitation?.userId ||
-      busy
-    ) {
-      return
-    }
-    await verifyRecoveredSession(invitation.userId)
-  }
-
   async function handlePasswordSubmit() {
     if (
       !invitation ||
       busy ||
       actionInFlightRef.current ||
-      (isPasswordReset && recoveryPhase.state !== 'editing')
+      passwordPhase === 'updated' ||
+      passwordPhase === 'outcome_unknown'
     ) {
       return
     }
@@ -320,48 +360,48 @@ export function InvitationClient({
     }
     actionInFlightRef.current = true
     setSubmitting('password')
-    if (isPasswordReset) setRecoveryPhase({ state: 'submitting' })
+    setPasswordPhase('submitting')
     try {
       const setupPassword = isPasswordReset
         ? setupInvitationPasswordWithToken
         : setupAcceptedInvitationPasswordWithToken
-      const response = await setupPassword(
-        invitationToken,
-        invitation.email,
-        invitation.id,
-        password
-      )
-      if (isPasswordReset) {
-        setRecoveryPhase({ state: 'committed' })
-        setStatus('Your password has been updated.')
-        setPassword('')
-        setConfirmPassword('')
-        if (!invitation.userId || response.userId !== invitation.userId) {
-          setRecoveryPhase({ state: 'session_unverified' })
-          setError(
-            'Your password was updated, but the signed-in account does not match this recovery link.'
-          )
-          return
-        }
-        await verifyRecoveredSession(invitation.userId)
-        return
-      }
-      applyInvitationUpdate({
-        ...invitation,
-        ...response,
-        status: response.status || 'accepted',
-        passwordPending: false,
-      })
+      await setupPassword(invitationToken, invitation.email, invitation.id, password)
+      // The server accepted the recovery proof. Only that authoritative result
+      // releases the logout fence: a page view or a client-clock expiry is not
+      // proof that the surviving session can be discarded safely.
+      if (isPasswordReset) clearUnconfirmedLogout()
+      // The backend issues no session from password setup. The screen must send
+      // the person to the ordinary login instead of hydrating a recovery session.
+      setPasswordPhase('updated')
+      setStatus('Your password has been updated.')
+      setPassword('')
+      setConfirmPassword('')
     } catch (nextError) {
       if (isPasswordReset && isAmbiguousRecoveryOutcome(nextError)) {
-        setRecoveryPhase({ state: 'outcome_unknown' })
+        setPasswordPhase('outcome_unknown')
         setPassword('')
         setConfirmPassword('')
         setError(
           'We could not confirm whether your password change completed. Try signing in with the new password. If that does not work, request a new reset link.'
         )
+      } else if (!isPasswordReset && nextError instanceof AuthExpiredError) {
+        // The accepted-invitation password call does not pass the logout fence:
+        // the edge treats a presented session cookie as its only proof, and the
+        // fenced cookie may belong to another user. Resubmitting the form would
+        // hit the same fence, so end at Sign in and the recovery link instead.
+        setPasswordPhase('terminal')
+        setPassword('')
+        setConfirmPassword('')
+        setError(friendlyInvitationError(nextError, isPasswordReset))
+      } else if (isTerminalPasswordError(nextError)) {
+        // The proof was invalidated after this screen loaded. Offering the same
+        // dead form again would trap the person, so end at a usable action.
+        setPasswordPhase('terminal')
+        setPassword('')
+        setConfirmPassword('')
+        setError(friendlyInvitationError(nextError, isPasswordReset))
       } else {
-        if (isPasswordReset) setRecoveryPhase({ state: 'editing' })
+        setPasswordPhase('editing')
         setError(friendlyInvitationError(nextError, isPasswordReset))
       }
     } finally {
@@ -389,12 +429,8 @@ export function InvitationClient({
       <section className="page-card">
         <div className="stack-tight">
           <p className="eyebrow">Evenfire Invitation</p>
-          <h1 className="page-title page-title--large">
-            {isPasswordReset ? 'Reset password' : buildInvitationHeading(invitation?.teamName)}
-          </h1>
-          <p className="body-copy">
-            {status || (error ? 'We could not open this invitation.' : 'Invitation loaded.')}
-          </p>
+          <h1 className="page-title page-title--large">{pageTitle}</h1>
+          <p className="body-copy">{pageStatus}</p>
         </div>
 
         {error ? (
@@ -438,22 +474,38 @@ export function InvitationClient({
           </div>
         ) : null}
 
-        {!invitation ? null : recoveryNeedsSessionCheck ? (
+        {panelMode === 'link-error' ? (
+          <InvitationActionPanel mode="link-error" loginHref={profileLoginHref} />
+        ) : panelMode === 'password-updated' ? (
           <InvitationActionPanel
-            mode="session-check"
-            disabled={busy || recoveryPhase.state === 'checking_session' || !invitation.userId}
-            checking={recoveryPhase.state === 'checking_session'}
-            onRetrySession={() => void retryRecoveredSession()}
+            mode="password-updated"
             loginHref={profileLoginHref}
+            downloadUrl={downloadUrl}
+            isPasswordReset={isPasswordReset}
           />
-        ) : isPasswordReset && recoveryOutcomeUnknown ? (
+        ) : panelMode === 'outcome-unknown' ? (
           <InvitationActionPanel
             mode="outcome-unknown"
             loginHref={profileLoginHref}
             forgotPasswordHref={forgotPasswordHref}
           />
-        ) : (isPasswordReset && invitation.status === 'pending') ||
-          (invitation.status === 'accepted' && invitation.passwordPending) ? (
+        ) : panelMode === 'terminal' ? (
+          <InvitationActionPanel
+            mode="terminal"
+            loginHref={profileLoginHref}
+            forgotPasswordHref={forgotPasswordHref}
+          />
+        ) : panelMode === 'used' ? (
+          <InvitationActionPanel
+            mode="used"
+            loginHref={profileLoginHref}
+            downloadUrl={downloadUrl}
+            isPasswordReset={isPasswordReset}
+            forgotPasswordHref={forgotPasswordHref}
+          />
+        ) : panelMode === 'expired' ? (
+          <InvitationActionPanel mode="expired" loginHref={profileLoginHref} />
+        ) : panelMode === 'password-setup' ? (
           <InvitationActionPanel
             mode="password-setup"
             isPasswordReset={isPasswordReset}
@@ -466,14 +518,6 @@ export function InvitationClient({
             onPasswordKeyDown={handlePasswordKeyDown}
             onPasswordAction={handlePasswordAction}
           />
-        ) : invitation.status === 'accepted' ? (
-          <InvitationActionPanel
-            mode="accepted"
-            downloadUrl={downloadUrl}
-            loginHref={profileLoginHref}
-          />
-        ) : invitationExpired ? (
-          <InvitationActionPanel mode="expired" />
         ) : (
           <InvitationActionPanel
             mode="accept"
@@ -482,6 +526,15 @@ export function InvitationClient({
             onAcceptAction={handleAcceptAction}
           />
         )}
+
+        {oidcMethod && providerSignInOffered ? (
+          <form method="post" action={PROFILE_ROUTES.oidcStart}>
+            <input type="hidden" name="invitationToken" value={invitationToken} />
+            <Button type="submit" variant="secondary" className="cu-btn--block">
+              Continue with {oidcMethod.label}
+            </Button>
+          </form>
+        ) : null}
       </section>
     </main>
   )

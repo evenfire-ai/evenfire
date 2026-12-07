@@ -1,8 +1,13 @@
 import { useEffect, useMemo, useState } from 'react'
 import { type TaskState, makeTaskKey, useAgentTaskTracker } from '@contexts/AgentTaskTrackerContext'
-import type { ApprovalDecisionTarget } from '@hooks/domain/approvalDecision'
+import type {
+  ApprovalDecisionSettlement,
+  ApprovalDecisionTarget,
+} from '@hooks/domain/approvalDecision'
 import { trackerStateToTaskProgress } from '@hooks/domain/trackerToProgress'
 import type { ApprovalInputPreview } from '@/uiTypes'
+import type { ShellCardDescriptor } from '../../../../src/types'
+import type { AccessCatalog } from '../../../../src/types'
 import { ProgressStepper } from '../ProgressStepper'
 
 interface Props {
@@ -13,7 +18,7 @@ interface Props {
   localMessageIds: Set<string>
   onCancelTask?: (taskId: string) => void
   /** §4.7.4: central approval decider (in-flight placeholder = surface d). */
-  decideApproval: (target: ApprovalDecisionTarget) => Promise<void>
+  decideApproval: (target: ApprovalDecisionTarget) => Promise<ApprovalDecisionSettlement>
   /**
    * §8-R2 optimistic paint: the FSM projection's pending approval for this chat.
    * `seedSuspended` is gone, so on a rejoin the approve/deny gate is driven by the
@@ -29,8 +34,11 @@ interface Props {
     // suspended replays.
     reason?: string
     mcpServerName?: string
+    alwaysApproveAllowed?: false
     inputPreview?: ApprovalInputPreview
+    shellCard?: ShellCardDescriptor
   }
+  agentContextByName?: AccessCatalog['agentContextByName']
 }
 
 /**
@@ -47,6 +55,7 @@ export function InFlightAssistantPlaceholder({
   onCancelTask,
   decideApproval,
   pendingApproval,
+  agentContextByName,
 }: Props) {
   const tracker = useAgentTaskTracker()
   const key = makeTaskKey(agentRef, chatId)
@@ -88,7 +97,7 @@ export function InFlightAssistantPlaceholder({
             si
               ? () => {
                   // Surface (d), §4.7.4: funnel through the central decider.
-                  void decideApproval({
+                  return decideApproval({
                     agentRef,
                     chatId,
                     taskId,
@@ -99,10 +108,42 @@ export function InFlightAssistantPlaceholder({
                 }
               : undefined
           }
+          onAlwaysApprove={
+            // The host may refuse to allowlist this call (`alwaysApproveAllowed: false`).
+            // A shell card replaces Always with the shell actions below.
+            si && !si.shellCard && si.alwaysApproveAllowed !== false
+              ? () => {
+                  return decideApproval({
+                    agentRef,
+                    chatId,
+                    taskId,
+                    requestId: si.requestId,
+                    decision: 'approve',
+                    alwaysApprove: true,
+                    source: 'placeholder',
+                  })
+                }
+              : undefined
+          }
+          onShellAction={
+            si?.shellCard
+              ? action => {
+                  return decideApproval({
+                    agentRef,
+                    chatId,
+                    taskId,
+                    requestId: si.requestId,
+                    decision: 'approve',
+                    shellAction: action,
+                    source: 'placeholder',
+                  })
+                }
+              : undefined
+          }
           onDeny={
             si
               ? () => {
-                  void decideApproval({
+                  return decideApproval({
                     agentRef,
                     chatId,
                     taskId,
@@ -124,12 +165,20 @@ export function InFlightAssistantPlaceholder({
                   // re-enables the Connect button so the user can retry; log the
                   // failure so it is observable. (Follow-up: a user-facing error
                   // indicator on the button.)
-                  window.clerum.rpc.connectMcpServer(si.mcpServerName!, agentRef).catch(err => {
-                    console.error('[connect] connectMcpServer failed', {
-                      mcpServerName: si.mcpServerName,
-                      error: err instanceof Error ? err.message : String(err),
+                  // The McpServer names no Context, so a context-scoped grant is
+                  // authorized against the Context of the Host being chatted with.
+                  window.clerum.rpc
+                    .connectMcpServer(
+                      si.mcpServerName!,
+                      agentRef,
+                      agentContextByName?.[agentRef] ?? undefined
+                    )
+                    .catch(err => {
+                      console.error('[connect] connectMcpServer failed', {
+                        mcpServerName: si.mcpServerName,
+                        error: err instanceof Error ? err.message : String(err),
+                      })
                     })
-                  })
                 }
               : undefined
           }

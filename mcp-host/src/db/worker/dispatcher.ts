@@ -9,6 +9,9 @@ import type { Database } from 'better-sqlite3'
 import { PreparedStatements, prepareStatements } from '../statements'
 import { withBusyRetry } from './busyRetry'
 import type {
+  ChannelAttachmentInventoryRow,
+  EndObsoleteApprovalSessionResult,
+  InsertChannelAttachmentResult,
   LoadAllPendingApprovalsRow,
   ModelSelectionWriteOutcome,
   PendingApprovalRow,
@@ -16,7 +19,9 @@ import type {
   PersistedSessionMessagePage,
   PersistedSessionSummary,
   ReapedSession,
+  RetainedChannelAttachmentRow,
   SessionRow,
+  SweptChannelAttachmentRef,
   WorkerOp,
 } from './protocol'
 
@@ -130,6 +135,8 @@ export async function dispatch(op: WorkerOp, deps: DispatcherDeps): Promise<unkn
             state: row.state ?? 'idle',
             active_task_id: row.active_task_id ?? null,
             active_trace_context: row.active_trace_context ?? null,
+            approval_mode: row.approval_mode ?? 'manual',
+            linked_user_id: row.linked_user_id ?? null,
           })
         })
         tx.immediate(op.payload)
@@ -144,8 +151,6 @@ export async function dispatch(op: WorkerOp, deps: DispatcherDeps): Promise<unkn
           s.updateSessionState.run({
             id: op.sessionId,
             state: op.state,
-            ended_at: op.endedAt ?? null,
-            end_reason: op.endReason ?? null,
             active_task_id: op.activeTaskId ?? null,
             active_trace_context: op.activeTraceContext ?? null,
             clear_active_trace_context: op.activeTraceContext === null ? 1 : 0,
@@ -155,6 +160,15 @@ export async function dispatch(op: WorkerOp, deps: DispatcherDeps): Promise<unkn
           // change — no window where state=idle but active_task_id is stale).
           if (op.activeTaskId === null) {
             s.clearSessionActiveTask.run({ id: op.sessionId })
+          }
+          if (op.deniedToolsJson !== undefined) {
+            s.updateSessionDeniedTools.run({
+              id: op.sessionId,
+              denied_tools: op.deniedToolsJson,
+            })
+          }
+          if (op.deletePendingRequestId !== undefined) {
+            s.deletePendingApproval.run(op.deletePendingRequestId)
           }
         })
         tx.immediate()
@@ -230,8 +244,6 @@ export async function dispatch(op: WorkerOp, deps: DispatcherDeps): Promise<unkn
               s.updateSessionState.run({
                 id: sess.id,
                 state: 'idle',
-                ended_at: null,
-                end_reason: null,
                 active_task_id: null,
                 active_trace_context: null,
                 clear_active_trace_context: 1,
@@ -356,8 +368,6 @@ export async function dispatch(op: WorkerOp, deps: DispatcherDeps): Promise<unkn
               s.updateSessionState.run({
                 id: sess.id,
                 state: 'idle',
-                ended_at: null,
-                end_reason: null,
                 active_task_id: null,
                 active_trace_context: null,
                 clear_active_trace_context: 1,
@@ -428,7 +438,8 @@ export async function dispatch(op: WorkerOp, deps: DispatcherDeps): Promise<unkn
         // fire-and-forget lie this change removes.
         const tx = db.transaction((): ModelSelectionWriteOutcome => {
           const row = s.selectSessionModelSelectionRevision.get({ id: op.sessionId }) as
-            { model_selection_revision: number; model_selections: string | null } | undefined
+            | { model_selection_revision: number; model_selections: string | null }
+            | undefined
           if (!row) {
             const err: Error & { code?: string } = new Error(
               `update_session_model_selections: no session row for id=${op.sessionId}`
@@ -479,6 +490,25 @@ export async function dispatch(op: WorkerOp, deps: DispatcherDeps): Promise<unkn
           return { applied: true, modelSelectionRevision: next, modelSelections }
         })
         return tx.immediate()
+      })
+
+    case 'update_session_approval_mode':
+      return withBusyRetry(() => {
+        const tx = db.transaction(() => {
+          const result = s.updateSessionApprovalMode.run({
+            id: op.sessionId,
+            approval_mode: op.approvalMode,
+          })
+          if (result.changes !== 1) {
+            const err: Error & { code?: string } = new Error(
+              `update_session_approval_mode: no session row for id=${op.sessionId}`
+            )
+            err.code = 'APPROVAL_MODE_SESSION_NOT_FOUND'
+            throw err
+          }
+        })
+        tx.immediate()
+        return { ok: true }
       })
 
     case 'update_session_title':
@@ -573,8 +603,6 @@ export async function dispatch(op: WorkerOp, deps: DispatcherDeps): Promise<unkn
           s.updateSessionState.run({
             id: op.sessionId,
             state: op.state,
-            ended_at: null,
-            end_reason: null,
             active_task_id: op.activeTaskId ?? null,
             active_trace_context: op.activeTraceContext ?? null,
             clear_active_trace_context: op.activeTraceContext === null ? 1 : 0,
@@ -717,7 +745,8 @@ export async function dispatch(op: WorkerOp, deps: DispatcherDeps): Promise<unkn
           }
         | undefined
       const pendingRow = s.selectPendingApprovalBySession.get(sessionRow.id) as
-        PendingApprovalRow | undefined
+        | PendingApprovalRow
+        | undefined
       return {
         session: sessionRow,
         messages: messageRows as PersistedSessionMessagePage['messages'],
@@ -727,6 +756,7 @@ export async function dispatch(op: WorkerOp, deps: DispatcherDeps): Promise<unkn
               tool_name: pendingRow.tool_name,
               reason: pendingRow.reason,
               mcp_server_name: pendingRow.mcp_server_name,
+              authorization_scope: pendingRow.authorization_scope ?? null,
             }
           : null,
         total_turns: sessionRow.turn_count ?? 0,
@@ -781,6 +811,7 @@ export async function dispatch(op: WorkerOp, deps: DispatcherDeps): Promise<unkn
           pending_tool_name: string | null
           pending_reason: string | null
           pending_mcp_server_name: string | null
+          pending_authorization_scope: string | null
         }
       >
       return rows.map(row => {
@@ -791,6 +822,7 @@ export async function dispatch(op: WorkerOp, deps: DispatcherDeps): Promise<unkn
           pending_tool_name,
           pending_reason,
           pending_mcp_server_name,
+          pending_authorization_scope,
           ...session
         } = row
         return {
@@ -804,6 +836,7 @@ export async function dispatch(op: WorkerOp, deps: DispatcherDeps): Promise<unkn
                   tool_name: pending_tool_name,
                   reason: pending_reason,
                   mcp_server_name: pending_mcp_server_name,
+                  authorization_scope: pending_authorization_scope,
                 }
               : null,
         } satisfies PersistedSessionSummary
@@ -859,7 +892,12 @@ export async function dispatch(op: WorkerOp, deps: DispatcherDeps): Promise<unkn
 
     case 'fts_search': {
       const rows = op.userId
-        ? s.ftsSearchByUser.all({ query: op.query, limit: op.limit, user_id: op.userId })
+        ? s.ftsSearchByUser.all({
+            query: op.query,
+            limit: op.limit,
+            user_id: op.userId,
+            linked_user_id: op.linkedUserId ?? null,
+          })
         : s.ftsSearch.all({ query: op.query, limit: op.limit })
       return rows
     }
@@ -879,10 +917,124 @@ export async function dispatch(op: WorkerOp, deps: DispatcherDeps): Promise<unkn
         user_id: op.userId,
         channel_type: op.channelType ?? null,
         since: sinceEpoch,
+        linked_user_id: op.linkedUserId ?? null,
         limit: op.limit,
       })
       return rows
     }
+
+    case 'insert_channel_attachment':
+      return withBusyRetry(() => {
+        const tx = db.transaction(
+          (row: RetainedChannelAttachmentRow): InsertChannelAttachmentResult => {
+            const existing = s.selectChannelAttachmentByIdempotencyKey.get({
+              session_key: row.session_key,
+              linked_user_id: row.linked_user_id,
+              provider_event_id: row.provider_event_id,
+              provider_attachment_id: row.provider_attachment_id,
+            }) as RetainedChannelAttachmentRow | undefined
+            if (existing && existing.status === 'ready' && existing.expires_at > row.created_at) {
+              return { record: existing, deduplicated: true }
+            }
+            const params = {
+              attachment_id: row.attachment_id,
+              session_key: row.session_key,
+              linked_user_id: row.linked_user_id,
+              provider_event_id: row.provider_event_id,
+              provider_attachment_id: row.provider_attachment_id,
+              storage_rel_path: row.storage_rel_path,
+              sha256: row.sha256,
+              byte_length: row.byte_length,
+              file_reference_json: row.file_reference_json,
+              width: row.width ?? null,
+              height: row.height ?? null,
+              visual_valid: row.visual_valid,
+              created_at: row.created_at,
+              expires_at: row.expires_at,
+              status: row.status,
+            }
+            let replacedStorageRelPath: string | undefined
+            if (existing) {
+              if (existing.storage_rel_path !== row.storage_rel_path) {
+                replacedStorageRelPath = existing.storage_rel_path
+              }
+              s.replaceChannelAttachmentByIdempotencyKey.run(params)
+            } else {
+              s.insertChannelAttachment.run(params)
+            }
+            return {
+              record: row,
+              deduplicated: false,
+              ...(replacedStorageRelPath ? { replacedStorageRelPath } : {}),
+            }
+          }
+        )
+        return tx.immediate(op.payload)
+      })
+
+    case 'list_active_channel_attachments': {
+      return s.listActiveChannelAttachments.all({
+        session_key: op.sessionKey,
+        linked_user_id: op.linkedUserId,
+        limit: op.limit,
+        now_epoch: op.nowEpoch,
+      }) as RetainedChannelAttachmentRow[]
+    }
+
+    case 'get_channel_attachment_for_owner': {
+      const row = s.getChannelAttachmentForOwner.get({
+        attachment_id: op.attachmentId,
+        session_key: op.sessionKey,
+        linked_user_id: op.linkedUserId,
+        now_epoch: op.nowEpoch,
+      }) as RetainedChannelAttachmentRow | undefined
+      return row ?? null
+    }
+
+    case 'sweep_expired_channel_attachments': {
+      const limit = op.limit ?? 500
+      if (!Number.isSafeInteger(limit) || limit <= 0) {
+        throw new Error('sweep_expired_channel_attachments: limit must be a positive integer')
+      }
+      return withBusyRetry(() => {
+        const tx = db.transaction((): SweptChannelAttachmentRef[] => {
+          const rows = s.selectExpiredUnpinnedChannelAttachments.all({
+            now_epoch: op.nowEpoch,
+            limit,
+          }) as SweptChannelAttachmentRef[]
+          for (const row of rows) {
+            s.deleteChannelAttachmentById.run(row.attachment_id)
+          }
+          return rows
+        })
+        return tx.immediate()
+      })
+    }
+
+    case 'list_channel_attachment_inventory':
+      return s.listChannelAttachmentInventory.all() as ChannelAttachmentInventoryRow[]
+
+    case 'end_obsolete_approval_session':
+      return withBusyRetry(() => {
+        const tx = db.transaction((): EndObsoleteApprovalSessionResult => {
+          const target = op.sessionId
+            ? (s.selectSessionById.get(op.sessionId) as SessionRow | undefined)
+            : op.sessionKey
+              ? (s.selectSessionBySessionKey.get(op.sessionKey) as SessionRow | undefined)
+              : undefined
+          if (!target) {
+            return { ended: false, sessionId: null }
+          }
+          s.deletePendingApprovalsBySession.run({ session_id: target.id })
+          s.endSessionAtomic.run({
+            id: target.id,
+            ended_at: op.endedAt,
+            end_reason: op.endReason,
+          })
+          return { ended: true, sessionId: target.id }
+        })
+        return tx.immediate()
+      })
 
     case 'sweep_closed_sessions':
       // SQLite reads LIMIT 0 as "delete nothing" and a negative LIMIT as "no

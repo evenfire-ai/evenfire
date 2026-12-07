@@ -11,17 +11,51 @@
  * starts from a VALID composer state, so the invariants are provable against
  * states production can actually hold.
  */
-import { describe, expect, it } from 'vitest'
+import { beforeAll, describe, expect, it, vi } from 'vitest'
 import fc from 'fast-check'
-import { FILE_REFERENCE_MAX_COUNT } from '@clerum/gfs-interaction-policy'
+import { normalizeGfsResourceUri } from '@clerum/desktop-app-links'
+import {
+  FILE_REFERENCE_MAX_COUNT,
+  LOCATION_REFERENCE_MAX_COUNT,
+} from '@clerum/gfs-interaction-policy'
 import { COMPOSER_MAX_ATTACHMENTS } from '@constants/attachments'
 import { GFS_ZIP_MAX_SEGMENT_NAME_BYTES, sanitizeZipSegment } from '@lib/gfsFolderZip'
 import type { ComposerImageAttachment, ComposerReferenceAttachment } from '@/uiTypes'
 import { ZipEntryNameAllocator, entryNameFitsZipFields } from '../../../../../src/gfs/zipEntryName'
 import {
+  fileView,
+  folderView,
+  pickedReferences,
+  resentReference,
+  suggestedFolderCandidate,
+} from '../../__tests__/__fixtures__/tabReferenceSuggestionFixtures'
+import {
   mergeComposerImageAttachments,
   mergeComposerReferenceAttachments,
 } from '../useComposerAttachments'
+
+const hookMock = vi.hoisted(() => ({ useGfsBrowserController: vi.fn() }))
+vi.mock('@hooks/domain/useGfsBrowserController', () => hookMock)
+
+// Global Files references as the picker attaches them, and folders as the
+// suggestion prefetch builds them and as a resend rebuilds one of them (same
+// folder, another id). Drawn from these pools, so every generated
+// file or folder is one a producer can emit.
+let globalFilePool: ComposerReferenceAttachment[] = []
+let globalFolderPool: ComposerReferenceAttachment[] = []
+
+beforeAll(async () => {
+  const views = await Promise.all(Array.from({ length: 12 }, (_, index) => fileView(100 + index)))
+  globalFilePool = [
+    ...(await pickedReferences(hookMock.useGfsBrowserController, views.slice(0, 6))),
+    ...(await pickedReferences(hookMock.useGfsBrowserController, views.slice(6))),
+  ]
+  // One at a time: the fixture swaps the bridge while its hook resolves.
+  for (const index of [1, 2, 3]) {
+    globalFolderPool.push(await suggestedFolderCandidate(await folderView(100 + index)))
+  }
+  globalFolderPool.push(resentReference(globalFolderPool[0]!))
+})
 
 /**
  * Tens of thousands of cases per property. The properties are small (arrays
@@ -31,7 +65,11 @@ import {
  */
 const PROPERTY_RUNS = 25_000
 
-const imageArbitrary = fc
+// These values are inputs to the pure merge helper, not claims about what the
+// file-intake UI produces. Shrinking can yield whitespace IDs/base64 and
+// zero-byte sizes. Keep this broad domain for helper-only robustness properties;
+// ComposerPanel's file-input tests cover producer output.
+const helperImageArbitrary = fc
   .record({
     id: fc.string({ minLength: 1, maxLength: 12 }),
     dataBase64: fc.string({ minLength: 1, maxLength: 8 }),
@@ -44,7 +82,98 @@ const imageArbitrary = fc
     previewDataUrl: `data:image/png;base64,${record.dataBase64}`,
   }))
 
-const referenceArbitrary = fc
+function producerShapedImage(
+  id: string,
+  bytes: readonly number[],
+  mimeType: ComposerImageAttachment['mimeType'] = 'image/png'
+): ComposerImageAttachment {
+  const dataBase64 = btoa(String.fromCharCode(...bytes))
+  const extension = mimeType === 'image/jpeg' ? 'jpg' : 'png'
+  return {
+    id,
+    name: `${id}.${extension}`,
+    mimeType,
+    dataBase64,
+    sizeBytes: bytes.length,
+    previewDataUrl: `blob:${id}`,
+  }
+}
+
+// This arbitrary matches ComposerPanel's prepared attachment shape: UUID,
+// accepted MIME, non-empty base64, and File.size matching the source bytes.
+// The pure helper does not decode images; real intake/cancellation behavior is
+// exercised in ComposerPanel and cancellation producer tests.
+const producerShapedImageArbitrary = fc
+  .record({
+    id: fc.uuid(),
+    bytes: fc.array(fc.integer({ min: 0, max: 3 }), { minLength: 1, maxLength: 4 }),
+    mimeType: fc.constantFrom('image/png' as const, 'image/jpeg' as const),
+  })
+  .map(({ id, bytes, mimeType }) => producerShapedImage(id, bytes, mimeType))
+
+function imageIdentityKey(
+  image: Pick<ComposerImageAttachment, 'mimeType' | 'sizeBytes' | 'dataBase64'>
+): string {
+  return JSON.stringify([image.mimeType, image.sizeBytes, image.dataBase64])
+}
+
+type ImageMergeCounts = Pick<
+  ReturnType<typeof mergeComposerImageAttachments>,
+  'kept' | 'duplicates' | 'dropped'
+>
+
+type ImageMergeExpectation = ImageMergeCounts & {
+  keptIncoming: ComposerImageAttachment[]
+}
+
+/**
+ * Independent reference model: group incoming identities in first-seen order,
+ * then allocate one slot per new group. Copies of held or accepted identities
+ * are duplicates; groups after capacity is exhausted are drops. This does not
+ * replay the helper's item-by-item acceptance loop.
+ */
+function expectedImageMergeCounts(
+  existing: ComposerImageAttachment[],
+  incoming: ComposerImageAttachment[],
+  occupiedByFiles = 0
+): ImageMergeExpectation {
+  const heldIdentities = new Set(existing.map(imageIdentityKey))
+  const incomingGroups = new Map<string, { first: ComposerImageAttachment; copies: number }>()
+  for (const image of incoming) {
+    const identity = imageIdentityKey(image)
+    const group = incomingGroups.get(identity)
+    if (group) group.copies += 1
+    else incomingGroups.set(identity, { first: image, copies: 1 })
+  }
+
+  let availableSlots = Math.max(0, COMPOSER_MAX_ATTACHMENTS - existing.length - occupiedByFiles)
+  const expected: ImageMergeExpectation = {
+    kept: 0,
+    duplicates: 0,
+    dropped: 0,
+    keptIncoming: [],
+  }
+  for (const [identity, group] of incomingGroups) {
+    const { first, copies } = group
+    if (heldIdentities.has(identity)) {
+      expected.duplicates += copies
+    } else if (availableSlots > 0) {
+      expected.kept += 1
+      expected.keptIncoming.push(first)
+      expected.duplicates += copies - 1
+      availableSlots -= 1
+    } else {
+      expected.dropped += copies
+    }
+  }
+  return expected
+}
+
+function imageOutputKey(image: ComposerImageAttachment): string {
+  return JSON.stringify([image.id, imageIdentityKey(image)])
+}
+
+const pluginReferenceArbitrary = fc
   .record({
     id: fc.string({ minLength: 1, maxLength: 12 }),
     label: fc.string({ minLength: 0, maxLength: 12 }),
@@ -56,25 +185,69 @@ const referenceArbitrary = fc
     name: record.id,
   }))
 
+const globalFileArbitrary = fc.constant(null).chain(() => fc.constantFrom(...globalFilePool))
+const globalFolderArbitrary = fc.constant(null).chain(() => fc.constantFrom(...globalFolderPool))
+
+const referenceArbitrary: fc.Arbitrary<ComposerReferenceAttachment> = fc.oneof(
+  pluginReferenceArbitrary,
+  globalFileArbitrary,
+  globalFolderArbitrary
+)
+
+const isFolder = (reference: ComposerReferenceAttachment) => reference.type === 'global_folder'
+const folderCount = (references: ComposerReferenceAttachment[]) =>
+  references.filter(isFolder).length
+const nonFolderCount = (references: ComposerReferenceAttachment[]) =>
+  references.length - folderCount(references)
+
 // R1-M6 (round 2): starting states must be VALID composer states. A generator
 // that can produce `existing` above the cap tests states production can never
 // hold, so every invariant below was provable against garbage. The existing
 // arrays are constrained to at-most-cap; incoming stays arbitrary.
 const heldImagesArbitrary = fc
-  .uniqueArray(imageArbitrary, {
+  .uniqueArray(producerShapedImageArbitrary, {
     minLength: 0,
     maxLength: COMPOSER_MAX_ATTACHMENTS,
-    selector: item => `${item.mimeType}:${item.sizeBytes}:${item.dataBase64}`,
+    selector: imageIdentityKey,
   })
   .map(items => items as ComposerImageAttachment[])
 
+const imageMergeInputsWithFileOccupancyArbitrary = fc
+  .integer({ min: 0, max: COMPOSER_MAX_ATTACHMENTS })
+  .chain(occupiedByFiles =>
+    fc
+      .uniqueArray(producerShapedImageArbitrary, {
+        minLength: 0,
+        maxLength: COMPOSER_MAX_ATTACHMENTS - occupiedByFiles,
+        selector: imageIdentityKey,
+      })
+      .map(existing => ({
+        existing: existing as ComposerImageAttachment[],
+        occupiedByFiles,
+      }))
+  )
+
+// A valid composer holds, per kind, no more than its cap: up to ten
+// non-folder references and up to one folder, at any position.
 const heldReferencesArbitrary = fc
-  .uniqueArray(referenceArbitrary, {
-    minLength: 0,
-    maxLength: FILE_REFERENCE_MAX_COUNT,
-    selector: item => item.id,
+  .tuple(
+    fc.uniqueArray(fc.oneof(pluginReferenceArbitrary, globalFileArbitrary), {
+      minLength: 0,
+      maxLength: FILE_REFERENCE_MAX_COUNT,
+      selector: item => item.id,
+    }),
+    fc.uniqueArray(globalFolderArbitrary, {
+      minLength: 0,
+      maxLength: LOCATION_REFERENCE_MAX_COUNT,
+      selector: item => item.id,
+    }),
+    fc.nat()
+  )
+  .map(([nonFolders, folders, at]) => {
+    const items: ComposerReferenceAttachment[] = [...nonFolders]
+    items.splice(at % (items.length + 1), 0, ...folders)
+    return items
   })
-  .map(items => items as ComposerReferenceAttachment[])
 
 describe('composer merge invariants (R1-M6)', () => {
   it('counts a cap-time duplicate as a duplicate, not a drop (R2-L1)', () => {
@@ -103,7 +276,7 @@ describe('composer merge invariants (R1-M6)', () => {
     fc.assert(
       fc.property(
         heldImagesArbitrary,
-        fc.array(imageArbitrary, { maxLength: 30 }),
+        fc.array(helperImageArbitrary, { maxLength: 30 }),
         (existing, incoming) => {
           // Valid starting state (R1-M6 round 2): a real composer is never
           // above the cap, and never holds byte-duplicates.
@@ -136,63 +309,132 @@ describe('composer merge invariants (R1-M6)', () => {
     fc.assert(
       fc.property(
         fc.integer({ min: 0, max: COMPOSER_MAX_ATTACHMENTS }),
-        fc.array(imageArbitrary, { maxLength: 10 }),
+        fc.array(helperImageArbitrary, { maxLength: 10 }),
         (heldCount, extra) => {
-          // A composer at the cap whose restore payload includes held images:
-          // every held image reports as a duplicate and dropped is exactly the
-          // not-held overflow.
-          const held = Array.from({ length: heldCount }, (_, index) => ({
-            ...({} as ComposerImageAttachment),
-            id: `h-${index}`,
-            name: `h-${index}.png`,
-            mimeType: 'image/png' as const,
-            dataBase64: `aGQt${index}`,
-            sizeBytes: index,
-            previewDataUrl: `data:image/png;base64,aGQt${index}`,
-          }))
+          // Existing entries are producer-shaped and unique. Incoming values
+          // intentionally use the broader helper-only domain, which can shrink
+          // to malformed records that normal file intake cannot produce.
+          const held = Array.from({ length: heldCount }, (_, index) =>
+            producerShapedImage(`h-${index}`, [index, 255])
+          )
           const payload = [
             ...held.slice(0, Math.min(3, heldCount)),
             ...(extra as ComposerImageAttachment[]),
           ]
           const outcome = mergeComposerImageAttachments(held, payload)
+          const expected = expectedImageMergeCounts(held, payload)
+          // The incoming sequential classifier is equivalent here: rejected identity groups
+          // never enter the accepted set. Keep this oracle independent of that implementation.
           expect(outcome.next).toEqual(
             held.length ? expect.arrayContaining(held) : expect.anything()
           )
           expect(outcome.next.length).toBe(Math.max(heldCount, 0) + outcome.kept)
-          // The drop count replays the documented classification (R2-L1/R4-L1)
-          // sequentially: an incoming item that duplicates ANYTHING already
-          // accepted — the held set or an earlier incoming item — is a
-          // duplicate, never a drop; only non-duplicates past the free slots
-          // are dropped. Counting not-held items individually (the old
-          // formula) treated identical incoming duplicates as overflow drops
-          // and contradicted this property's own title.
-          const acceptedKeys = new Set(
-            held.map(item => `${item.mimeType}:${item.sizeBytes}:${item.dataBase64}`)
+          expect(outcome.next.map(imageOutputKey)).toEqual(
+            [...held, ...expected.keptIncoming].map(imageOutputKey)
           )
-          let freeSlots = Math.max(0, COMPOSER_MAX_ATTACHMENTS - heldCount)
-          let expectedDropped = 0
-          for (const item of payload) {
-            const key = `${item.mimeType}:${item.sizeBytes}:${item.dataBase64}`
-            if (acceptedKeys.has(key)) continue
-            if (freeSlots === 0) {
-              expectedDropped += 1
-              continue
-            }
-            freeSlots -= 1
-            acceptedKeys.add(key)
-          }
-          expect(outcome.dropped).toBe(expectedDropped)
+          expect(outcome.next.length).toBe(held.length + expected.kept)
+          expect(outcome.kept).toBe(expected.kept)
+          expect(outcome.duplicates).toBe(expected.duplicates)
+          expect(outcome.dropped).toBe(expected.dropped)
         }
       ),
       { numRuns: PROPERTY_RUNS }
     )
   })
 
+  it('producer-shaped image batches match identity-group capacity counts', () => {
+    fc.assert(
+      fc.property(
+        imageMergeInputsWithFileOccupancyArbitrary,
+        fc.array(producerShapedImageArbitrary, { maxLength: 30 }),
+        ({ existing, occupiedByFiles }, incoming) => {
+          const outcome = mergeComposerImageAttachments(
+            existing,
+            incoming,
+            () => 0,
+            occupiedByFiles
+          )
+          const expected = expectedImageMergeCounts(existing, incoming, occupiedByFiles)
+          expect(outcome.next.map(imageOutputKey)).toEqual(
+            [...existing, ...expected.keptIncoming].map(imageOutputKey)
+          )
+          expect(outcome.next.length).toBe(existing.length + expected.kept)
+          expect(outcome.kept).toBe(expected.kept)
+          expect(outcome.duplicates).toBe(expected.duplicates)
+          expect(outcome.dropped).toBe(expected.dropped)
+        }
+      ),
+      { numRuns: PROPERTY_RUNS }
+    )
+  })
+
+  it('counts same-batch copies after the first accepted image as duplicates', () => {
+    const held = Array.from({ length: COMPOSER_MAX_ATTACHMENTS - 6 }, (_, index) =>
+      producerShapedImage(`held-${index}`, [index, 255])
+    )
+    const copies = Array.from({ length: 7 }, (_, index) =>
+      producerShapedImage(`copy-${index}`, [201, 202])
+    )
+    const payload = [...held.slice(0, 3), ...copies]
+    const outcome = mergeComposerImageAttachments(held, payload, () => 900)
+
+    expect(outcome).toMatchObject({ kept: 1, duplicates: 9, dropped: 0 })
+    expect(outcome.next).toHaveLength(held.length + 1)
+    expect(outcome.next.at(-1)).toMatchObject({
+      id: 'copy-0',
+      dataBase64: copies[0]?.dataBase64,
+      addedOrder: 900,
+    })
+  })
+
+  it('drops only distinct image groups beyond remaining capacity', () => {
+    const held = Array.from({ length: COMPOSER_MAX_ATTACHMENTS - 6 }, (_, index) =>
+      producerShapedImage(`held-${index}`, [index, 255])
+    )
+    const distinct = Array.from({ length: 7 }, (_, index) =>
+      producerShapedImage(`new-${index}`, [200, index, 255])
+    )
+    const outcome = mergeComposerImageAttachments(held, distinct)
+
+    expect(outcome).toMatchObject({ kept: 6, duplicates: 0, dropped: 1 })
+    expect(outcome.next).toHaveLength(COMPOSER_MAX_ATTACHMENTS)
+    expect(outcome.next.map(item => item.id)).toEqual([
+      ...held.map(item => item.id),
+      ...distinct.slice(0, 6).map(item => item.id),
+    ])
+  })
+
+  it('accounts for file attachments in shared image restoration capacity', () => {
+    const occupiedByFiles = 1
+    const held = Array.from(
+      { length: COMPOSER_MAX_ATTACHMENTS - occupiedByFiles - 1 },
+      (_, index) => producerShapedImage(`held-${index}`, [index, 255])
+    )
+    const first = producerShapedImage('first', [201, 202])
+    const duplicate = producerShapedImage('same-content', [201, 202])
+    const overflow = producerShapedImage('overflow', [203, 204])
+    const incoming = [first, duplicate, overflow]
+    const outcome = mergeComposerImageAttachments(held, incoming, () => 900, occupiedByFiles)
+
+    expect(outcome).toMatchObject({ kept: 1, duplicates: 1, dropped: 1 })
+    expect(outcome.next.map(imageOutputKey)).toEqual([...held, first].map(imageOutputKey))
+  })
+
+  it('keeps MIME type in image duplicate identity', () => {
+    const bytes = [137, 80, 78, 71]
+    const png = producerShapedImage('png-copy', bytes, 'image/png')
+    const jpeg = producerShapedImage('jpeg-copy', bytes, 'image/jpeg')
+    const outcome = mergeComposerImageAttachments([], [png, jpeg])
+
+    expect(outcome).toMatchObject({ kept: 2, duplicates: 0, dropped: 0 })
+    expect(outcome.next).toHaveLength(2)
+  })
+
   it('image merge idempotence: a second identical restore changes nothing', () => {
     fc.assert(
       fc.property(
         heldImagesArbitrary,
-        fc.array(imageArbitrary, { maxLength: 15 }),
+        fc.array(helperImageArbitrary, { maxLength: 15 }),
         (existing, incoming) => {
           const first = mergeComposerImageAttachments(
             existing,
@@ -202,33 +444,67 @@ describe('composer merge invariants (R1-M6)', () => {
             first.next,
             incoming as ComposerImageAttachment[]
           )
+          const originalSet = mergeComposerImageAttachments(first.next, existing)
           // State stability: nothing new is kept, the composer is unchanged, and
           // the payload still accounts entirely to duplicates + (persistent,
           // cap-driven) drops — never to new losses.
           expect(second.kept).toBe(0)
           expect(second.next).toEqual(first.next)
           expect(second.duplicates + second.dropped).toBe(incoming.length)
+          // Composability: restoring the original held set after any merge is
+          // state-stable and classifies every original item as a duplicate.
+          expect(originalSet.next).toEqual(first.next)
+          expect(originalSet).toMatchObject({
+            kept: 0,
+            duplicates: existing.length,
+            dropped: 0,
+          })
         }
       ),
       { numRuns: PROPERTY_RUNS }
     )
   })
 
-  it('reference merge: file cap, count conservation, and id uniqueness', () => {
+  it('reference merge: a cap per kind, count conservation, and id uniqueness', () => {
     fc.assert(
       fc.property(
         heldReferencesArbitrary,
         fc.array(referenceArbitrary, { maxLength: 25 }),
         (existing, incoming) => {
-          const outcome = mergeComposerReferenceAttachments(
-            existing,
-            incoming as ComposerReferenceAttachment[]
-          )
-          expect(existing.length).toBeLessThanOrEqual(FILE_REFERENCE_MAX_COUNT)
-          expect(outcome.next.length).toBeLessThanOrEqual(FILE_REFERENCE_MAX_COUNT)
+          expect(folderCount(existing)).toBeLessThanOrEqual(LOCATION_REFERENCE_MAX_COUNT)
+          expect(nonFolderCount(existing)).toBeLessThanOrEqual(FILE_REFERENCE_MAX_COUNT)
+          const outcome = mergeComposerReferenceAttachments(existing, incoming)
+          expect(folderCount(outcome.next)).toBeLessThanOrEqual(LOCATION_REFERENCE_MAX_COUNT)
+          expect(nonFolderCount(outcome.next)).toBeLessThanOrEqual(FILE_REFERENCE_MAX_COUNT)
           expect(outcome.kept + outcome.duplicates + outcome.dropped).toBe(incoming.length)
+          // Folder drops are a part of the drops, and only folders count there.
+          expect(outcome.droppedFolders).toBeGreaterThanOrEqual(0)
+          expect(outcome.droppedFolders).toBeLessThanOrEqual(outcome.dropped)
+          expect(outcome.droppedFolders).toBeLessThanOrEqual(folderCount(incoming))
+          // A kind loses an item only once its own cap is full: a folder never
+          // takes a file's slot, nor a file a folder's.
+          if (outcome.dropped - outcome.droppedFolders > 0) {
+            expect(nonFolderCount(outcome.next)).toBe(FILE_REFERENCE_MAX_COUNT)
+          }
+          if (outcome.droppedFolders > 0) {
+            expect(folderCount(outcome.next)).toBe(LOCATION_REFERENCE_MAX_COUNT)
+          }
           const ids = new Set(outcome.next.map(item => item.id))
           expect(ids.size).toBe(outcome.next.length)
+          // One folder is one place, whatever id it came back under.
+          const folderUris = outcome.next
+            .filter(item => item.type === 'global_folder')
+            .map(item => normalizeGfsResourceUri(item.gfsUri))
+          expect(new Set(folderUris).size).toBe(folderUris.length)
+          // A folder already in the composer under another id was not lost:
+          // when every incoming folder's place is held, no folder was dropped.
+          const heldUris = new Set(folderUris)
+          const incomingFolderUris = incoming
+            .filter(item => item.type === 'global_folder')
+            .map(item => normalizeGfsResourceUri(item.gfsUri))
+          if (incomingFolderUris.every(uri => heldUris.has(uri))) {
+            expect(outcome.droppedFolders).toBe(0)
+          }
           // Held references are never dropped (dedupe runs first).
           expect(outcome.next.slice(0, existing.length)).toEqual(existing)
         }
@@ -243,21 +519,26 @@ describe('composer merge invariants (R1-M6)', () => {
         heldReferencesArbitrary,
         fc.array(referenceArbitrary, { maxLength: 10 }),
         (existing, incoming) => {
-          const first = mergeComposerReferenceAttachments(
-            existing,
-            incoming as ComposerReferenceAttachment[]
-          )
-          const second = mergeComposerReferenceAttachments(
-            first.next,
-            incoming as ComposerReferenceAttachment[]
-          )
+          const first = mergeComposerReferenceAttachments(existing, incoming)
+          const second = mergeComposerReferenceAttachments(first.next, incoming)
           expect(second.kept).toBe(0)
           expect(second.next).toEqual(first.next)
           expect(second.duplicates + second.dropped).toBe(incoming.length)
+          expect(second.droppedFolders).toBeLessThanOrEqual(second.dropped)
         }
       ),
       { numRuns: PROPERTY_RUNS }
     )
+  })
+
+  it('the reference arbitraries reach folders in both the held set and the restore', () => {
+    const samples = fc.sample(fc.tuple(heldReferencesArbitrary, fc.array(referenceArbitrary)), 500)
+    expect(
+      samples.some(([existing, incoming]) => folderCount(existing) > 0 && folderCount(incoming) > 0)
+    ).toBe(true)
+    expect(
+      samples.some(([existing]) => nonFolderCount(existing) === FILE_REFERENCE_MAX_COUNT)
+    ).toBe(true)
   })
 
   it('image merge: a duplicate arriving AFTER the cap is reached is a duplicate (R4-L1)', () => {

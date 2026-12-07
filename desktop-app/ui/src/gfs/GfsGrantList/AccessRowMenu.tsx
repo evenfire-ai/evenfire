@@ -2,14 +2,26 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react
 import { createPortal } from 'react-dom'
 import { IconButton, MenuItem } from '@components/Common'
 import { IconMoreVertical } from '@components/SidebarNav/icons'
+import { fixedContainingBlockOrigin } from '@lib/fixedContainingBlockOrigin'
 
 type AccessRowMenuProps = {
   disabled?: boolean
   label: string
   onRemove: () => void | Promise<void>
+  /**
+   * Where the panel mounts. Defaults to document.body. GfsGrantList passes its
+   * hosting dialog: the window-level Share modal is layered at this panel's
+   * z-index, so a body panel would only win by DOM order.
+   */
+  portalContainer?: HTMLElement | null
 }
 
-export function AccessRowMenu({ disabled = false, label, onRemove }: AccessRowMenuProps) {
+export function AccessRowMenu({
+  disabled = false,
+  label,
+  onRemove,
+  portalContainer = null,
+}: AccessRowMenuProps) {
   const [open, setOpen] = useState(false)
   const [position, setPosition] = useState<{ left: number; top: number } | null>(null)
   const triggerRef = useRef<HTMLButtonElement | null>(null)
@@ -48,8 +60,8 @@ export function AccessRowMenu({ disabled = false, label, onRemove }: AccessRowMe
     const menuRect = menu.getBoundingClientRect()
     const inset = 8
     const gap = 6
-    const menuWidth = menuRect.width || 184
-    const menuHeight = menuRect.height || 52
+    const menuWidth = menuRect.width || 200
+    const menuHeight = menuRect.height || 46
     const left = Math.max(
       inset,
       Math.min(triggerRect.right - menuWidth, window.innerWidth - menuWidth - inset)
@@ -60,8 +72,11 @@ export function AccessRowMenu({ disabled = false, label, onRemove }: AccessRowMe
     const top = opensAbove
       ? Math.max(inset, triggerRect.top - menuHeight - gap)
       : Math.min(triggerRect.bottom + gap, window.innerHeight - menuHeight - inset)
-    setPosition({ left, top: Math.max(inset, top) })
-  }, [])
+    // Inside a backdrop-filtered dialog, that dialog is the panel's fixed
+    // containing block; document.body has no such ancestor.
+    const origin = portalContainer ? fixedContainingBlockOrigin(menu) : { left: 0, top: 0 }
+    setPosition({ left: left - origin.left, top: Math.max(inset, top) - origin.top })
+  }, [portalContainer])
 
   useLayoutEffect(() => {
     if (!open) {
@@ -97,7 +112,7 @@ export function AccessRowMenu({ disabled = false, label, onRemove }: AccessRowMe
         ? createPortal(
             <div
               aria-label={`Actions for ${label}`}
-              className="da-gfs-resource-menu__panel da-gfs-access-row-menu__panel"
+              className="da-gfs-resource-menu__panel"
               ref={menuRef}
               role="menu"
               style={position ?? { left: 0, top: 0, visibility: 'hidden' }}
@@ -113,7 +128,7 @@ export function AccessRowMenu({ disabled = false, label, onRemove }: AccessRowMe
                 Remove access
               </MenuItem>
             </div>,
-            document.body
+            portalContainer ?? document.body
           )
         : null}
     </span>

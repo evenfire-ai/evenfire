@@ -1,29 +1,43 @@
 import { type Request, type Response, Router } from 'express'
 import { z } from 'zod'
-import { config } from '../../config.js'
 import {
-  type DbClient,
+  type DbTransactionClient,
   advisoryLockModelName,
   boundCarrierTransactionIdleTimeout,
   withTransaction,
 } from '../../db.js'
 import { asyncHandler } from '../../http/asyncHandler.js'
+import { safeErrorLogMessage } from '../../http/errorHandler.js'
 import type { K8sGateway } from '../../k8s.js'
 import type { UiAuthedRequest } from '../../middleware/controlUIAuth.js'
+import { rootLogger } from '../../observability/logger.js'
 import { llmAllowlistConfigMapWriteFailuresTotal } from '../../observability/metrics.js'
 import {
   LlmAllowedModelConflictError,
+  acknowledgeAttention,
+  attentionAckSchema,
+  attentionUnackSchema,
   createAllowedModel,
   createLlmAllowedModelSchema,
   deleteAllowedModel,
   getAllowedModel,
   listAllowedModels,
-  listStaleAllowedModels,
+  listAttentionCandidates,
+  unacknowledgeAttention,
   updateAllowedModel,
   updateLlmAllowedModelSchema,
 } from '../../services/llmAllowedModels.js'
 import { computeAttention } from '../../services/llmAttention.js'
-import { getLastCatalogSyncRun, syncDiscoveredModels } from '../../services/llmCatalogSync.js'
+import { catalogPruneFromGateway } from '../../services/llmCatalogPrune.js'
+import {
+  CatalogPublishAfterCommitError,
+  getLastCatalogSyncRun,
+  syncDiscoveredModels,
+} from '../../services/llmCatalogSync.js'
+import {
+  consumerNamespacesFromConfig,
+  modelConsumerSourcesFromGateway,
+} from '../../services/llmModelConsumers.js'
 import {
   type ModelImpact,
   computeModelImpact,
@@ -80,12 +94,20 @@ function isForced(req: Request): boolean {
   return req.query.force === 'true'
 }
 
+// Same exact-match rule as `?force`: only `includeAcknowledged=1` asks for the
+// acknowledged items too.
+function includesAcknowledged(req: Request): boolean {
+  return req.query.includeAcknowledged === '1'
+}
+
 // Admin identity for the audit row. Auth is enforced upstream by the control-ui
 // auth gate; `sub` is the admin UUID. Fall back defensively so a mutation is
 // never silently unattributed.
 function actorOf(req: Request): string {
   return (req as UiAuthedRequest).adminAuth?.sub ?? 'admin'
 }
+
+const log = rootLogger.child({ module: 'admin-llm-models' })
 
 export function createAdminLlmModelsRouter(gateway: K8sGateway): Router {
   const router = Router()
@@ -102,9 +124,13 @@ export function createAdminLlmModelsRouter(gateway: K8sGateway): Router {
       return false
     } catch (err) {
       llmAllowlistConfigMapWriteFailuresTotal.inc({ phase: 'mutation' })
-      console.error(
-        '[Admin] llm allowed-models ConfigMap write failed after mutation:',
-        err instanceof Error ? err.message : String(err)
+      log.error(
+        {
+          event: 'llm_allowlist_configmap_write_failed',
+          phase: 'mutation',
+          err: safeErrorLogMessage(err),
+        },
+        'llm allowed-models ConfigMap write failed after mutation'
       )
       res.status(503).json({
         error: 'configmap_write_failed',
@@ -115,19 +141,24 @@ export function createAdminLlmModelsRouter(gateway: K8sGateway): Router {
     }
   }
 
-  // The exact set of namespaces a Host can occupy. Mirrors the canonical host
-  // fan-out (`ResourceService.listNamespacesForPlural('hosts')` =
-  // `config.hostsNamespace` + the control-api default namespace); every admin
-  // write pins Hosts to `config.hostsNamespace` via `enforceNamespace`, so this
-  // is the full universe. Passed explicitly (not the `'*'` sentinel) so the
-  // impact enumeration LISTs each namespace fail-loud instead of swallowing
-  // per-namespace LIST errors — see llmModelImpact.ts.
-  const hostNamespaces = Array.from(new Set([config.hostsNamespace, config.namespace]))
+  // The exact set of namespaces a Host or a WorkflowRecipe can occupy (see
+  // `consumerNamespacesFromConfig`), passed explicitly (not the `'*'` sentinel)
+  // so the impact enumeration LISTs each namespace fail-loud instead of
+  // swallowing per-namespace LIST errors — see llmModelImpact.ts.
+  const consumerNamespaces = consumerNamespacesFromConfig()
+  const { hostNamespaces } = consumerNamespaces
 
   // Live references to a `(provider, model)` pair, enumerated from the real
   // producers (K8s Host LIST + grant SQL). The `?force`/attention seam shares
   // this single module (regla D4).
   const impactSources = modelImpactSourcesFromGateway(gateway, hostNamespaces)
+
+  // Every consumer of a pair (the impact references plus prompt targets,
+  // WorkflowRecipes and all-models Hosts), for the attention feed.
+  const consumerSources = modelConsumerSourcesFromGateway(gateway, consumerNamespaces)
+
+  // The on-demand sync runs the same prune as the cron, so both behave alike.
+  const catalogPrune = catalogPruneFromGateway(gateway)
 
   // Availability-reduction gate (Fase 3), now SERIALIZED (R1-H3 fase 1). A DELETE
   // (always), a PUT that flips `enabled` true→false, or a PUT that RENAMES an
@@ -146,7 +177,7 @@ export function createAdminLlmModelsRouter(gateway: K8sGateway): Router {
   async function gatedReduce<T>(
     provider: string,
     model: string,
-    mutate: (db: DbClient) => Promise<T>
+    mutate: (db: DbTransactionClient) => Promise<T>
   ): Promise<T> {
     return withTransaction(async db => {
       // Bound the idle-in-transaction tenancy first: the lock is held across a
@@ -176,47 +207,102 @@ export function createAdminLlmModelsRouter(gateway: K8sGateway): Router {
     return true
   }
 
-  // ── Operator attention feed (Fase 5, Pieza C) ───────────────────────────────
-  // Persistent alert backing the non-destructive Fase 4 cron: every enabled
-  // `stale` catalog model that is STILL referenced by a Host/grant, so the
-  // operator can disable it through the impact-gated PUT. Only actionable items
-  // appear; an unreferenced stale model — or one already disabled — yields
-  // nothing (`listStaleAllowedModels` filters `AND enabled`). Reuses `impactSources`
-  // (the same fail-loud enumeration the `?force` gate uses, regla D4): if any
-  // Host LIST fails, `computeAttention` propagates → asyncHandler → 500, never a
-  // partial feed that hides a live reference. Inherits the `/admin/*` control-ui
-  // admin auth gate (app.ts) — no new auth. Extensible: `items[].kind` is an
-  // open union with one member today (`stale_model_referenced`).
+  // ── Operator attention feed ─────────────────────────────────────────────────
+  // Enabled stale or deprecated models that somebody uses, minus those the
+  // operator already reviewed (see llmAttention.ts). Fail-loud: a failed LIST
+  // or query propagates → asyncHandler → 500, never a partial feed. The ack
+  // routes inherit the same `/admin/*` control-ui admin auth gate (app.ts).
   router.get(
     '/admin/attention',
-    asyncHandler(async (_req: Request, res: Response) => {
-      const staleModels = await listStaleAllowedModels()
-      const report = await computeAttention(staleModels, impactSources)
+    asyncHandler(async (req: Request, res: Response) => {
+      const rows = await listAttentionCandidates()
+      const report = await computeAttention(rows, consumerSources, {
+        includeAcknowledged: includesAcknowledged(req),
+      })
       res.status(200).json(report)
+    })
+  )
+
+  // Acknowledge an attention item with the `episode` and `consumerKeys` the feed
+  // returned for it. A 409 means the episode moved on, the model is no longer
+  // enabled, or it no longer meets the kind's condition (back in the catalog, no
+  // longer deprecated) since the operator loaded the feed: nothing is
+  // acknowledged and the client reloads. The keys are stored as sent, not checked against the live
+  // consumers: checking would need K8s LISTs on this route. A client that sends
+  // the keys the feed showed gets the item back when a consumer outside them
+  // appears; a hand-made request can list keys of consumers that do not exist
+  // yet, and those will not reopen it. Only an admin can call this route.
+  router.post(
+    '/admin/attention/ack',
+    asyncHandler(async (req: Request, res: Response) => {
+      const parsed = attentionAckSchema.safeParse(req.body)
+      if (!parsed.success) {
+        sendZodError(res, parsed.error)
+        return
+      }
+      const entry = await withTransaction(db => acknowledgeAttention(parsed.data, actorOf(req), db))
+      if (!entry) {
+        res.status(409).json({
+          error: 'attention_episode_changed',
+          message:
+            'the model changed since this attention item was loaded (new episode, or no longer enabled); reload the feed',
+        })
+        return
+      }
+      res.status(200).json({
+        provider: parsed.data.provider,
+        model: parsed.data.model,
+        kind: parsed.data.kind,
+        ...entry,
+      })
+    })
+  )
+
+  // Undo an acknowledgement. Idempotent: 204 whether or not one was stored.
+  router.delete(
+    '/admin/attention/ack',
+    asyncHandler(async (req: Request, res: Response) => {
+      const parsed = attentionUnackSchema.safeParse(req.body)
+      if (!parsed.success) {
+        sendZodError(res, parsed.error)
+        return
+      }
+      await withTransaction(db => unacknowledgeAttention(parsed.data, actorOf(req), db))
+      res.status(204).end()
     })
   )
 
   // ── Discovery (F2, spec 09 §2 + §8-F2) ──────────────────────────────────────
   // On-demand catalog sync from the public models.dev catalog into
-  // `llm_allowed_models` as disabled `source='discovery'` rows for operator
-  // curation. The fixed two-segment `discovery/*` paths cannot be captured by
+  // `llm_allowed_models` as `source='discovery'` rows for operator curation,
+  // disabled unless auto-enable allows them on insert (llmCatalogSync.ts header). The fixed two-segment `discovery/*` paths cannot be captured by
   // the single-segment `/:id` param route regardless of order, but they are
-  // registered before it anyway for clarity. No scheduler yet (F2 is on-demand
-  // only; a scheduled trigger is a follow-up). These routes inherit the same
+  // registered before it anyway for clarity. The cron and the boot sync run the
+  // same service (llmCatalogSyncCron.ts). These routes inherit the same
   // control-ui admin auth gate as the rest of `/admin/*` (app.ts).
   //
-  // The sync owns the re-materialization decision (#654): it publishes only when
-  // it changed `image_input` on an enabled row, and never touches `enabled` or
-  // any other serialized column of one. The route hands it the same gateway
-  // materializer every mutation route uses; a failed write is reported by the
-  // service and surfaces here as a 500 (the DB commit is already durable and the
-  // boot reconcile converges).
+  // The sync owns the publication decision: after its commit it compares the
+  // ConfigMap with what Postgres projects and writes only on a difference. The
+  // route hands it the same gateway writer every mutation route uses. A failed
+  // write comes back wrapped in CatalogPublishAfterCommitError; the route throws
+  // the K8s error itself, so the error handler answers as for any K8s write: a
+  // 4xx is forwarded with the apiserver's status message, anything else is a
+  // 500. The DB commit is already durable either way, and the sync's publish
+  // retry converges.
   router.post(
     '/admin/llm-models/discovery/sync',
     asyncHandler(async (_req: Request, res: Response) => {
-      const result = await syncDiscoveredModels({
-        materializer: gateway.llmAllowedModelsConfigMap(),
-      })
+      let result: Awaited<ReturnType<typeof syncDiscoveredModels>>
+      try {
+        result = await syncDiscoveredModels({
+          materializer: gateway.llmAllowedModelsConfigMap(),
+          prune: catalogPrune,
+        })
+      } catch (err) {
+        // The response maps the publish failure itself, as before the sync
+        // wrapped it to tell its re-running callers that the rows committed.
+        throw err instanceof CatalogPublishAfterCommitError ? err.cause : err
+      }
       res.status(200).json(result)
     })
   )
@@ -314,16 +400,18 @@ export function createAdminLlmModelsRouter(gateway: K8sGateway): Router {
       const oldPairLeavesConfigMap = existing.enabled === true && (disables || renamed)
       // Serialize the mutation only when the gate actually runs: the OLD pair
       // leaves the ConfigMap AND this is not a `?force` override. A metadata edit
-      // that keeps the pair in the ConfigMap strands nothing, so it takes no lock
-      // and runs on the pool exactly as before (mini-spec §7, item 3).
+      // that keeps the pair in the ConfigMap strands nothing, so it takes no
+      // advisory lock. It still runs in its own transaction: the row read above
+      // is unlocked, so whether this write renames (and must tombstone the old
+      // pair atomically) is only known against the row the service locks.
       const runGate = oldPairLeavesConfigMap && !isForced(req)
+      const mutate = (db: DbTransactionClient) =>
+        updateAllowedModel(req.params.id, parsed.data, actorOf(req), db)
       let model
       try {
         model = runGate
-          ? await gatedReduce(existing.provider, existing.model, db =>
-              updateAllowedModel(req.params.id, parsed.data, actorOf(req), db)
-            )
-          : await updateAllowedModel(req.params.id, parsed.data, actorOf(req))
+          ? await gatedReduce(existing.provider, existing.model, mutate)
+          : await withTransaction(mutate)
       } catch (error) {
         if (sentModelInUse(res, error)) return
         if (handleServiceError(res, error)) return
@@ -357,15 +445,16 @@ export function createAdminLlmModelsRouter(gateway: K8sGateway): Router {
       }
       // A DELETE always removes the pair, so the gate runs unconditionally unless
       // `?force`. When it runs, the impact read + the delete are serialized under
-      // the per-model-name advisory lock (INV-1); `?force` deletes on the pool
-      // without the lock (renounces INV-1, mini-spec §6).
+      // the per-model-name advisory lock (INV-1); `?force` deletes without the
+      // lock (renounces INV-1, mini-spec §6) but still in a transaction, so the
+      // delete and its catalog tombstone commit together.
+      const mutate = (db: DbTransactionClient) =>
+        deleteAllowedModel(req.params.id, actorOf(req), db)
       let deleted
       try {
         deleted = isForced(req)
-          ? await deleteAllowedModel(req.params.id, actorOf(req))
-          : await gatedReduce(existing.provider, existing.model, db =>
-              deleteAllowedModel(req.params.id, actorOf(req), db)
-            )
+          ? await withTransaction(mutate)
+          : await gatedReduce(existing.provider, existing.model, mutate)
       } catch (error) {
         if (sentModelInUse(res, error)) return
         if (handleServiceError(res, error)) return

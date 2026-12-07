@@ -1,21 +1,38 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import express from 'express'
+import { readFileSync } from 'node:fs'
 import { request as httpRequest } from 'node:http'
 import type { IncomingHttpHeaders, Server } from 'node:http'
+import { clerumErrorHandler } from '../src/http/errorHandler.js'
 import { requireInternalToken } from '../src/middleware/internalServiceAuth.js'
 import { createExternalInvitationsRouter } from '../src/routes/external/invitations.js'
 import { createExternalUsersRouter } from '../src/routes/external/users.js'
 import { PasswordAdmissionError } from '../src/services/auth/passwordCredentialVerification.js'
-import {
-  signExternalSessionToken,
-  verifyExternalSessionToken,
-} from '../src/utils/auth/externalSessionAuthToken.js'
+import { MemberRegistrationUnavailableError } from '../src/services/memberRegistrationErrors.js'
+import { signExternalSessionToken } from '../src/utils/auth/externalSessionAuthToken.js'
 import {
   type ExternalRestHttpProcess,
   boundedRequest as request,
   startExternalRestHttpProcess,
 } from './helpers/externalRestHttpProcess.js'
 import { responseDropProxyApp } from './helpers/passwordRecoveryResponseProxy.js'
+
+// The edge publishes these bodies and profile-ui classifies them by `code`
+// from the same document, so the producer mappings are pinned to it.
+const invitationPasswordContract = JSON.parse(
+  readFileSync(
+    new URL('../../tests/contracts/invitation-password-public-errors.json', import.meta.url),
+    'utf8'
+  )
+) as Record<
+  'password_not_found' | 'password_not_pending' | 'password_expired',
+  { status: number; body: Record<string, string> }
+>
+const {
+  password_not_found: notFound,
+  password_not_pending: notPending,
+  password_expired: expired,
+} = invitationPasswordContract
 
 const externalConfig = {
   controlApiBaseUrl: '',
@@ -52,6 +69,33 @@ vi.mock('../src/services/invitationFlowRegistrationService.js', () => ({
   ...flow,
   ...desktopFlow,
 }))
+// The session member's live account row. Desktop authorization reads it with
+// one query on the pool; only that query is answered here.
+const liveAccount = vi.hoisted(() => ({
+  id: 'r6-user',
+  email: 'r6-member@example.invalid',
+  name: null,
+  picture: null,
+  lifecycle_state: 'active',
+  lifecycle_version: 1,
+}))
+vi.mock('../src/db.js', async importOriginal => {
+  const actual = await importOriginal<typeof import('../src/db.js')>()
+  return {
+    ...actual,
+    pool: {
+      query: async (sql: string, params: unknown[]) => {
+        if (!/FROM users\s+WHERE id = \$1/.test(sql) || params[0] !== liveAccount.id) {
+          throw new Error('unexpected pool query in the composed contract')
+        }
+        return { rows: [liveAccount], rowCount: 1 }
+      },
+    },
+    withTransaction: async () => {
+      throw new Error('unexpected transaction in the composed contract')
+    },
+  }
+})
 vi.mock('../src/middleware/rateLimitMiddleware.js', async importOriginal => {
   const real = await importOriginal<typeof import('../src/middleware/rateLimitMiddleware.js')>()
   return {
@@ -61,14 +105,8 @@ vi.mock('../src/middleware/rateLimitMiddleware.js', async importOriginal => {
         next(),
   }
 })
-vi.mock('../src/middleware/externalSessionAuth.js', () => ({
-  requireExternalUserParamMatch: () => (_req: unknown, _res: unknown, next: () => void) => next(),
-  rejectBodyUserTeamMismatch: (
-    _req: express.Request,
-    _res: express.Response,
-    next: express.NextFunction
-  ) => next(),
-  requireValidExternalSessionToken: (
+vi.mock('../src/middleware/externalSessionAuth.js', () => {
+  const authenticate = (
     req: express.Request,
     _res: express.Response,
     next: express.NextFunction
@@ -81,8 +119,20 @@ vi.mock('../src/middleware/externalSessionAuth.js', () => ({
       authGeneration: 1,
     }
     next()
-  },
-}))
+  }
+  return {
+    requireExternalUserParamMatch: () => (_req: unknown, _res: unknown, next: () => void) => next(),
+    rejectBodyUserTeamMismatch: (
+      _req: express.Request,
+      _res: express.Response,
+      next: express.NextFunction
+    ) => next(),
+    requireValidExternalSessionToken: authenticate,
+    // The users router registers `/external/users/:userId/me` with this
+    // factory, so it must return the same middleware.
+    requireExternalSessionRateLimitContext: () => authenticate,
+  }
+})
 const preview = {
   id: 'r6-reset-row',
   email: 'r6-member@example.invalid',
@@ -388,6 +438,9 @@ function producerResponseApp() {
     createExternalInvitationsRouter(),
     createExternalUsersRouter({} as never)
   )
+  // control-api's own error handler, so a typed failure a route passes on
+  // reaches the edge as control-api answers it.
+  app.use(clerumErrorHandler)
   return app
 }
 
@@ -484,14 +537,9 @@ describe('invitation/password producer response mappings', () => {
       403,
       { error: 'Invitation is invalid or unavailable' },
     ],
-    ['missing invitation', { error: 'not_found' }, 404, { error: 'Invitation not found' }],
-    [
-      'redeemed invitation',
-      { error: 'not_pending' },
-      409,
-      { error: 'Invitation has already been used' },
-    ],
-    ['expired invitation', { error: 'expired' }, 410, { error: 'Invitation has expired' }],
+    ['missing invitation', { error: 'not_found' }, notFound.status, notFound.body],
+    ['redeemed invitation', { error: 'not_pending' }, notPending.status, notPending.body],
+    ['expired invitation', { error: 'expired' }, expired.status, expired.body],
   ])(
     'maps the producer %s domain response to the public contract',
     async (label, result, status, body) => {
@@ -613,8 +661,8 @@ describe('invitation/password producer response mappings', () => {
       serviceResult: { error: 'user_retired' },
       producerStatus: 401,
       producerBody: { error: 'user_retired' },
-      publicStatus: 404,
-      publicBody: { error: 'Invitation not found' },
+      publicStatus: notFound.status,
+      publicBody: notFound.body,
     },
     {
       label: 'wrong member binding',
@@ -633,8 +681,8 @@ describe('invitation/password producer response mappings', () => {
       serviceResult: { error: 'not_found' },
       producerStatus: 404,
       producerBody: { error: 'not_found' },
-      publicStatus: 404,
-      publicBody: { error: 'Invitation not found' },
+      publicStatus: notFound.status,
+      publicBody: notFound.body,
     },
     {
       label: 'invitation no longer accepted',
@@ -653,8 +701,8 @@ describe('invitation/password producer response mappings', () => {
       serviceResult: { error: 'not_pending' },
       producerStatus: 409,
       producerBody: { error: 'invitation_not_pending' },
-      publicStatus: 409,
-      publicBody: { error: 'Invitation has already been used' },
+      publicStatus: notPending.status,
+      publicBody: notPending.body,
     },
     {
       label: 'reset invitation expired through authenticated setup',
@@ -663,8 +711,8 @@ describe('invitation/password producer response mappings', () => {
       serviceResult: { error: 'expired' },
       producerStatus: 410,
       producerBody: { error: 'expired' },
-      publicStatus: 410,
-      publicBody: { error: 'Invitation has expired' },
+      publicStatus: expired.status,
+      publicBody: expired.body,
     },
   ])('maps the authenticated password-setup producer outcome: $label', async scenario => {
     directory.setInvitationPasswordForUser.mockResolvedValue(scenario.serviceResult)
@@ -704,7 +752,9 @@ describe('invitation/password producer response mappings', () => {
       'r6-user',
       'r6-member@example.invalid',
       scenario.invitationId,
-      scenario.password
+      scenario.password,
+      undefined,
+      { rejectIfPasswordAlreadySet: true }
     )
     expect(directory.setInvitationPasswordForUser).toHaveBeenCalledTimes(2)
     expect(directory.acceptInvitationForEmail).not.toHaveBeenCalled()
@@ -782,13 +832,6 @@ describe('invitation/password producer response mappings', () => {
         lifecycleState: 'active',
         authGeneration: 7,
         passwordUpdated: true,
-        sessionContext: {
-          userId: preview.userId,
-          email: preview.email,
-          teamId: null,
-          role: 'member',
-          authGeneration: 7,
-        },
       },
     })
 
@@ -810,21 +853,12 @@ describe('invitation/password producer response mappings', () => {
       purpose: 'password_reset',
       status: 'accepted',
       passwordUpdated: true,
+      reauthenticationRequired: true,
     })
     expect(response.body).not.toHaveProperty('token')
-    expect(String(response.headers['set-cookie'])).toContain('profile_session=')
+    expect(response.body).not.toHaveProperty('sessionContext')
+    expect(String(response.headers['set-cookie'])).toContain('profile_session=;')
     expect(String(response.headers['set-cookie'])).toContain('HttpOnly')
-    const cookie = String(response.headers['set-cookie']).match(/profile_session=([^;]+)/)?.[1]
-    expect(cookie).toBeTruthy()
-    const claims = verifyExternalSessionToken(decodeURIComponent(cookie!))
-    expect(claims).toMatchObject({
-      userId: preview.userId,
-      email: preview.email,
-      teamId: null,
-      role: 'member',
-      authGeneration: 7,
-    })
-    expect(claims!.exp).toBeGreaterThan(Math.floor(Date.now() / 1000))
 
     expect(directory.setInvitationPasswordForEmail).toHaveBeenCalledWith(
       preview.email,
@@ -835,6 +869,53 @@ describe('invitation/password producer response mappings', () => {
     expect(directory.getInvitationByToken).toHaveBeenCalledWith('r6-producer-invitation-token')
     expect(directory.getInvitationByToken).toHaveBeenCalledOnce()
     expect(directory.acceptInvitationForEmail).not.toHaveBeenCalled()
+  })
+
+  it('returns no session and sets no cookie from the reset producer', async () => {
+    directory.setInvitationPasswordForEmail.mockResolvedValueOnce({
+      data: {
+        id: preview.id,
+        userId: preview.userId,
+        email: preview.email,
+        teamId: null,
+        role: 'member',
+        purpose: 'password_reset',
+        status: 'accepted',
+        lifecycleState: 'active',
+        authGeneration: 7,
+        passwordUpdated: true,
+        token: 'synthetic-producer-session-token',
+        sessionContext: {
+          userId: preview.userId,
+          email: preview.email,
+          teamId: null,
+          role: 'member',
+          authGeneration: 7,
+        },
+      },
+    })
+
+    const response = await request(producerServer)
+      .post('/api/v1/external/invitations/password-token')
+      .set('authorization', `Bearer ${internalServiceToken}`)
+      .set('x-service-token', 'external-rest-api')
+      .send({
+        token: 'r6-synthetic-reset-proof',
+        email: preview.email,
+        invitationId: preview.id,
+        password: 'R6-synthetic-valid-password',
+      })
+
+    expect(response.status).toBe(200)
+    expect(response.body).toMatchObject({
+      userId: preview.userId,
+      passwordUpdated: true,
+      reauthenticationRequired: true,
+    })
+    expect(response.body).not.toHaveProperty('token')
+    expect(response.body).not.toHaveProperty('sessionContext')
+    expect(response.headers['set-cookie']).toBeUndefined()
+    expect(directory.setInvitationPasswordForEmail).toHaveBeenCalledOnce()
   })
 
   it('keeps a dropped post-dispatch reset acknowledgement unknown and never retries it', async () => {
@@ -852,13 +933,6 @@ describe('invitation/password producer response mappings', () => {
         lifecycleState: 'active',
         authGeneration: 7,
         passwordUpdated: true,
-        sessionContext: {
-          userId: preview.userId,
-          email: preview.email,
-          teamId: null,
-          role: 'member',
-          authGeneration: 7,
-        },
       },
     })
 
@@ -889,46 +963,92 @@ describe('invitation/password producer response mappings', () => {
     expect(droppedResetResponsesForTest()).toBe(1)
   })
 
-  it('maps a real producer password mismatch for desktop authorization', async () => {
-    directory.verifyUserPassword.mockResolvedValueOnce(false)
-
+  it('authorizes desktop setup without a password', async () => {
     const response = await request(await publicApp())
       .post('/api/v1/invitations/desktop-authorization')
       .set('authorization', `Bearer ${sessionToken}`)
-      .send({ password: 'R6-synthetic-current-password' })
+      .send({})
 
-    expect(response.status).toBe(401)
-    expect(response.body).toEqual({ error: 'Invalid password' })
-    expect(response.headers['set-cookie']).toBeUndefined()
-    expect(JSON.stringify(response.body)).not.toMatch(/invalid_password|r6-|sql|stack/i)
-    expect(directory.verifyUserPassword).toHaveBeenCalledWith({
-      userId: 'r6-user',
-      email: 'r6-member@example.invalid',
-      password: 'R6-synthetic-current-password',
+    expect(response.status).toBe(200)
+    expect(response.body).toEqual({
+      authorizationToken: expect.stringMatching(/^[A-Za-z0-9_-]{32}$/),
+      expiresInSeconds: 120,
     })
-    expect(desktopFlow.storeDesktopAuthorizationToken).not.toHaveBeenCalled()
+    expect(response.headers['set-cookie']).toBeUndefined()
+    // The session the edge forwarded names the member; the hub stores the
+    // token the member receives.
+    expect(desktopFlow.storeDesktopAuthorizationToken).toHaveBeenCalledOnce()
+    expect(desktopFlow.storeDesktopAuthorizationToken).toHaveBeenCalledWith(
+      'r6-member@example.invalid',
+      response.body.authorizationToken
+    )
+    expect(directory.verifyUserPassword).not.toHaveBeenCalled()
   })
 
-  it('maps an unavailable desktop-authorization producer to bounded public retry guidance', async () => {
-    directory.verifyUserPassword.mockRejectedValueOnce(
-      new PasswordAdmissionError(503, 23, 'authority_failure')
-    )
+  it('maps a hub outage to bounded public retry guidance', async () => {
+    // One outage for the direct producer probe, one for the composed request.
+    desktopFlow.storeDesktopAuthorizationToken
+      .mockRejectedValueOnce(new MemberRegistrationUnavailableError())
+      .mockRejectedValueOnce(new MemberRegistrationUnavailableError())
+
+    // control-api's own answer: the typed hub outage reaches its error handler.
+    const producerResponse = await request(producerServer)
+      .post('/api/v1/external/invitations/desktop-authorization')
+      .set('authorization', `Bearer ${internalServiceToken}`)
+      .set('x-service-token', 'external-rest-api')
+      .set('x-user-session-token', 'r6-synthetic-session')
+      .send({})
+    expect(producerResponse.status).toBe(503)
+    expect(producerResponse.body).toEqual({
+      error: 'member_registration_unavailable',
+      correlationId: expect.any(String),
+    })
 
     const response = await request(await publicApp())
       .post('/api/v1/invitations/desktop-authorization')
       .set('authorization', `Bearer ${sessionToken}`)
-      .send({ password: 'R6-synthetic-current-password' })
+      .send({})
 
     expect(response.status).toBe(503)
-    expect(response.body).toEqual({ error: 'authority_unavailable', retryAfterSeconds: 23 })
-    expect(response.headers['retry-after']).toBe('23')
+    expect(response.body).toEqual({ error: 'authority_unavailable', retryAfterSeconds: 2 })
+    expect(response.headers['retry-after']).toBe('2')
+    expect(response.headers['cache-control']).toBe('no-store')
     expect(response.headers['set-cookie']).toBeUndefined()
-    expect(JSON.stringify(response.body)).not.toMatch(/authority_failure|r6-|sql|stack/i)
-    expect(desktopFlow.storeDesktopAuthorizationToken).not.toHaveBeenCalled()
+    expect(JSON.stringify(response.body)).not.toMatch(/member_registration|r6-|sql|stack/i)
+    expect(desktopFlow.storeDesktopAuthorizationToken).toHaveBeenCalledTimes(2)
+    expect(directory.verifyUserPassword).not.toHaveBeenCalled()
+  })
+
+  it('sends a session whose account is not active to sign in, not to a retryable outage', async () => {
+    liveAccount.lifecycle_state = 'retired'
+    try {
+      // control-api's own answer: the route finds no active account row for the session.
+      const producerResponse = await request(producerServer)
+        .post('/api/v1/external/invitations/desktop-authorization')
+        .set('authorization', `Bearer ${internalServiceToken}`)
+        .set('x-service-token', 'external-rest-api')
+        .set('x-user-session-token', 'r6-synthetic-session')
+        .send({})
+      expect(producerResponse.status).toBe(401)
+      expect(producerResponse.body).toEqual({ error: 'Unauthorized' })
+      expect(producerResponse.headers['x-internal-service-auth-refusal']).toBeUndefined()
+
+      const response = await request(await publicApp())
+        .post('/api/v1/invitations/desktop-authorization')
+        .set('authorization', `Bearer ${sessionToken}`)
+        .send({})
+
+      expect(response.status).toBe(401)
+      expect(response.body).toEqual({ error: 'Unauthorized' })
+      expect(response.headers['retry-after']).toBeUndefined()
+      expect(response.headers['set-cookie']).toBeUndefined()
+      expect(desktopFlow.storeDesktopAuthorizationToken).not.toHaveBeenCalled()
+    } finally {
+      liveAccount.lifecycle_state = 'active'
+    }
   })
 
   it('maps the producer desktop-registration not-found code without leaking details', async () => {
-    directory.verifyUserPassword.mockResolvedValueOnce(true)
     desktopFlow.storeDesktopAuthorizationToken.mockRejectedValueOnce(
       new Error(
         'Member registration service POST /invitations-flow/desktop-authorizations failed (404): private'
@@ -938,7 +1058,7 @@ describe('invitation/password producer response mappings', () => {
     const response = await request(await publicApp())
       .post('/api/v1/invitations/desktop-authorization')
       .set('authorization', `Bearer ${sessionToken}`)
-      .send({ password: 'R6-synthetic-current-password' })
+      .send({})
 
     expect(response.status).toBe(404)
     expect(response.body).toEqual({ error: 'Invitation setup not found' })
@@ -973,7 +1093,7 @@ describe('invitation/password producer response mappings', () => {
                   invitationId: 'r6-accepted-member-row',
                   password: 'R6-synthetic-valid-password',
                 }
-              : { password: 'R6-synthetic-valid-password' }
+              : {}
         const response = await request(await publicApp())
           .post(`/api/v1/invitations/${endpoint}`)
           .set('authorization', `Bearer ${sessionToken}`)
@@ -1045,14 +1165,7 @@ describe('invitation/password producer response mappings', () => {
     }
   )
 
-  it.each([
-    'html',
-    'missing_session',
-    'empty_session',
-    'invalid_payload',
-    'legacy_busy',
-    'legacy_unavailable',
-  ] as const)(
+  it.each(['html', 'invalid_payload', 'legacy_busy', 'legacy_unavailable'] as const)(
     'alters only %s after real preview and serialized successful producer completion',
     async resetFault => {
       directory.setInvitationPasswordForEmail.mockResolvedValue({
@@ -1061,13 +1174,6 @@ describe('invitation/password producer response mappings', () => {
           status: 'accepted',
           role: 'member',
           passwordUpdated: true,
-          sessionContext: {
-            userId: preview.userId,
-            email: preview.email,
-            teamId: null,
-            role: 'member',
-            authGeneration: 7,
-          },
         },
       })
       let writes = 0

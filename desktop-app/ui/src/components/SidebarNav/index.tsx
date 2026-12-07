@@ -1,18 +1,24 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react'
-import {
-  type QueuedChatDelete,
-  useAgentChatActionsContext,
-} from '@contexts/AgentChatActionsContext'
+import { useAgentChatActionsContext } from '@contexts/AgentChatActionsContext'
 import { makeTaskKey } from '@contexts/AgentTaskTrackerContext/types'
 import { useAuthContext } from '@contexts/AuthContext'
 import { useChatListContext } from '@contexts/ChatListContext'
 import { useNavigationContext } from '@contexts/NavigationContext'
+import { ChatDeleteConfirmation } from '@components/ChatDeleteConfirmation'
 import { Button, IconButton, MenuItem, NavItem as NavItemControl } from '@components/Common'
-import { ConfirmDialog } from '@components/ConfirmDialog'
+import { useGfsActionHost } from '@components/GfsActionHost/context'
 import { ChatStateBadge } from '@components/agents/ChatStateBadge'
 import { DESKTOP_ROUTES, SIDEBAR_SESSION_PREVIEW_LIMIT } from '@constants/navigation'
+import { useAgentsDataController } from '@hooks/domain/useAgentsDataController'
 import { useClickOutside } from '@hooks/useClickOutside'
+import { useConfirmedChatDelete } from '@hooks/useConfirmedChatDelete'
 import { formatDesktopAppVersionTooltip, useDesktopAppInfo } from '@hooks/useDesktopAppInfo'
+import { useInlineRename } from '@hooks/useInlineRename'
+import {
+  agentDisplayLabels,
+  sessionDisplayLabels,
+  sessionPresentationKey,
+} from '@lib/agentDisplayLabels'
 import type { NavItem } from '@/uiTypes'
 import { FileExplorerTree } from './FileExplorerTree'
 import {
@@ -29,17 +35,16 @@ import {
 } from './icons'
 import type { SidebarNavProps } from './types'
 
-const MOBILE_SIDEBAR_QUERY = '(max-width: 900px)'
-const MOBILE_SIDEBAR_OPEN_CLASS = 'mobile-sidebar-open'
+const COMPACT_SIDEBAR_OPEN_CLASS = 'compact-sidebar-open'
 const SESSION_KEY_SEPARATOR = '\u001f'
-
-function isMobileSidebarViewport() {
-  return typeof window !== 'undefined' && window.matchMedia(MOBILE_SIDEBAR_QUERY).matches
-}
 
 export function SidebarNav({
   navItem,
   collapsed,
+  compactMode,
+  compactMenuOpen,
+  onCompactMenuOpenChange,
+  resize,
   activeSandboxUiApp,
   availableSandboxUiApps,
   onCollapsedChange,
@@ -48,35 +53,44 @@ export function SidebarNav({
   onSettingsMenuOpenChange,
   onSelect,
   onOpenFilesSection,
+  onVisibleExpandedFoldersChange,
+  onGfsMenuOpenChange,
   onOpenPreviewSection,
   pushToast,
   toggleRequestId = 0,
 }: SidebarNavProps) {
+  const isCollapsed = collapsed && !compactMode
   const { busy, me, handleLogout: onLogout } = useAuthContext()
   const { activeChatId, latestChatSessions, latestChatSessionsLoading, sessionStateByChatKey } =
     useChatListContext()
-  const {
-    captureChatDeleteFence,
-    handleRenameChatForAgent: onRenameChatForAgent,
-    handleDeleteChatForAgent: onDeleteChatForAgent,
-  } = useAgentChatActionsContext()
+  const { handleRenameChatForAgent: onRenameChatForAgent } = useAgentChatActionsContext()
+  // A session row is labelled with the catalog display name; an agent the
+  // catalog has no name for keeps its identifier, as on the other surfaces.
+  const { agentDisplayByName } = useAgentsDataController()
   const { selectedAgent, handleSelectChatAgent: onSelectChatAgent } = useNavigationContext()
+  const gfsDialogShown = useGfsActionHost()?.dialogShown ?? false
   const [settingsMenuOpen, setSettingsMenuOpen] = useState(false)
-  const [mobileMenuOpen, setMobileMenuOpen] = useState(false)
   const [chatSessionsOpen, setChatSessionsOpen] = useState(true)
   const [appsOpen, setAppsOpen] = useState(true)
   // Collapsed by default: opening it triggers the "Shared with me" discovery
   // fetch, so it stays inert until the user reaches for the file tree.
   const [filesExplorerOpen, setFilesExplorerOpen] = useState(false)
   const [sessionMenuId, setSessionMenuId] = useState<string | null>(null)
-  const [renamingSessionId, setRenamingSessionId] = useState<string | null>(null)
-  const [sessionRenameValue, setSessionRenameValue] = useState('')
-  const [pendingDeleteSession, setPendingDeleteSession] = useState<{
-    agentRef: string
-    chatId: string
-    title: string
-    deletion: QueuedChatDelete
-  } | null>(null)
+  const sessionOptionsTriggerRef = useRef<HTMLButtonElement | null>(null)
+  const deleteConfirmation = useConfirmedChatDelete()
+  const renameTriggerRef = useRef<HTMLButtonElement | null>(null)
+  const renameSessionKeyRef = useRef<string | null>(null)
+  const rename = useInlineRename({
+    returnFocusToRef: renameTriggerRef,
+    onRename: (key, nextTitle) => {
+      const [agentRef, chatId, extra] = key.split(SESSION_KEY_SEPARATOR)
+      if (!agentRef || !chatId || extra !== undefined) {
+        return Promise.reject(new Error('Invalid session key'))
+      }
+      return onRenameChatForAgent(agentRef, chatId, nextTitle)
+    },
+    onRejected: () => pushToast('Could not rename the session.', 'error'),
+  })
   const lastToggleRequestIdRef = useRef(0)
   const desktopAppInfo = useDesktopAppInfo()
   const desktopVersionTooltip = formatDesktopAppVersionTooltip(desktopAppInfo)
@@ -84,7 +98,6 @@ export function SidebarNav({
   const settingsMenuRef = useRef<HTMLDivElement | null>(null)
   const settingsTriggerRef = useRef<HTMLButtonElement | null>(null)
   const sessionsRef = useRef<HTMLDivElement | null>(null)
-  const renameInputRef = useRef<HTMLInputElement | null>(null)
   const updateSettingsMenuOpen = React.useCallback(
     (open: boolean) => {
       setSettingsMenuOpen(open)
@@ -92,40 +105,56 @@ export function SidebarNav({
     },
     [onSettingsMenuOpenChange]
   )
-
-  const requestDeleteSession = React.useCallback(
-    async (session: { agentRef: string; id: string; title: string }) => {
-      setSessionMenuId(null)
-      try {
-        const deletion = await captureChatDeleteFence(session.agentRef)
-        setPendingDeleteSession({
-          agentRef: session.agentRef,
-          chatId: session.id,
-          title: session.title,
-          deletion,
-        })
-      } catch {
-        // captureChatDeleteFence reports the failure through the shared chat toast.
-      }
+  const closeCompactMenu = React.useCallback(
+    (closeFocus?: 'preserve-destination-focus') => {
+      updateSettingsMenuOpen(false)
+      onCompactMenuOpenChange(false, closeFocus)
     },
-    [captureChatDeleteFence, pushToast]
+    [onCompactMenuOpenChange, updateSettingsMenuOpen]
   )
+  const previousCompactModeRef = useRef(compactMode)
+
+  useEffect(() => {
+    if (compactMode && !previousCompactModeRef.current && !compactMenuOpen) {
+      updateSettingsMenuOpen(false)
+    }
+    if (!compactMode && previousCompactModeRef.current) {
+      updateSettingsMenuOpen(false)
+    }
+    previousCompactModeRef.current = compactMode
+  }, [compactMenuOpen, compactMode, updateSettingsMenuOpen])
+
+  const requestDeleteSession = (session: { agentRef: string; id: string; title: string }) => {
+    setSessionMenuId(null)
+    void deleteConfirmation.request({
+      agentRef: session.agentRef,
+      chatId: session.id,
+      title: session.title,
+      returnFocusTo: sessionOptionsTriggerRef.current,
+      fallbackFocusWithin: sidebarRef.current?.querySelector<HTMLElement>('.sidebar-menu-surface'),
+    })
+  }
 
   useClickOutside(settingsMenuRef, settingsMenuOpen, () => {
     updateSettingsMenuOpen(false)
   })
-  useClickOutside(sidebarRef, mobileMenuOpen, () => setMobileMenuOpen(false))
   useClickOutside(sessionsRef, Boolean(sessionMenuId), () => setSessionMenuId(null))
 
   useEffect(() => {
     if (toggleRequestId <= lastToggleRequestIdRef.current) return
     lastToggleRequestIdRef.current = toggleRequestId
-    if (isMobileSidebarViewport()) {
-      setMobileMenuOpen(open => !open)
-    } else {
-      onCollapsedChange(!collapsed)
-    }
-  }, [collapsed, onCollapsedChange, toggleRequestId])
+    if (compactMode && compactMenuOpen) closeCompactMenu()
+    else if (compactMode) onCompactMenuOpenChange(true)
+    else onCollapsedChange(!collapsed)
+  }, [
+    collapsed,
+    compactMenuOpen,
+    compactMode,
+    closeCompactMenu,
+    onCollapsedChange,
+    onCompactMenuOpenChange,
+    toggleRequestId,
+  ])
 
   const email = me?.email
   const displayName = me?.name || email?.split('@')[0] || 'Unknown'
@@ -152,11 +181,28 @@ export function SidebarNav({
 
   useEffect(() => {
     if (typeof document === 'undefined') return
-    document.body.classList.toggle(MOBILE_SIDEBAR_OPEN_CLASS, mobileMenuOpen)
+    const previousOverflow = document.body.style.overflow
+    document.body.classList.toggle(COMPACT_SIDEBAR_OPEN_CLASS, compactMenuOpen)
+    if (compactMenuOpen) document.body.style.overflow = 'hidden'
     return () => {
-      document.body.classList.remove(MOBILE_SIDEBAR_OPEN_CLASS)
+      document.body.classList.remove(COMPACT_SIDEBAR_OPEN_CLASS)
+      document.body.style.overflow = previousOverflow
     }
-  }, [mobileMenuOpen])
+  }, [compactMenuOpen])
+
+  useEffect(() => {
+    // The host's dialogs listen on window, after this document listener: while
+    // one is shown, or its action runs, the drawer must not take Escape from it.
+    if (!compactMenuOpen || gfsDialogShown) return undefined
+    const handleEscape = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape') return
+      event.preventDefault()
+      event.stopPropagation()
+      closeCompactMenu()
+    }
+    document.addEventListener('keydown', handleEscape)
+    return () => document.removeEventListener('keydown', handleEscape)
+  }, [closeCompactMenu, compactMenuOpen, gfsDialogShown])
 
   const primaryItems: Array<{ id: NavItem; label: string; testId: string; icon: React.ReactNode }> =
     useMemo(
@@ -208,6 +254,23 @@ export function SidebarNav({
 
   const dataMenuActive = dataRouteItems.some(item => item.id === navItem)
   const settingsMenuActive = navItem === DESKTOP_ROUTES.settings || dataMenuActive
+  const sessionAgentLabels = useMemo(
+    () =>
+      agentDisplayLabels(
+        [
+          ...Object.keys(agentDisplayByName),
+          ...latestChatSessions.map(session => session.agentRef),
+        ],
+        agentDisplayByName
+      ),
+    [agentDisplayByName, latestChatSessions]
+  )
+
+  const sessionLabels = useMemo(
+    () => sessionDisplayLabels(latestChatSessions, sessionAgentLabels),
+    [latestChatSessions, sessionAgentLabels]
+  )
+
   const visibleLatestChatSessions = useMemo(
     () => latestChatSessions.slice(0, SIDEBAR_SESSION_PREVIEW_LIMIT),
     [latestChatSessions]
@@ -216,8 +279,7 @@ export function SidebarNav({
 
   const handleSelect = (item: NavItem) => {
     onSelect(item)
-    setMobileMenuOpen(false)
-    updateSettingsMenuOpen(false)
+    closeCompactMenu()
     setSessionMenuId(null)
   }
 
@@ -229,44 +291,16 @@ export function SidebarNav({
     // tree the user just opened. Skip the reveal while the sidebar is
     // collapsed: the tree cannot render there, so the flag would have no
     // visible effect and only defer its discovery fetch to a later expand.
-    if (!collapsed) setFilesExplorerOpen(true)
+    if (!isCollapsed) setFilesExplorerOpen(true)
   }
 
   const startSessionRename = (session: (typeof latestChatSessions)[number]) => {
     setSessionMenuId(null)
-    setRenamingSessionId(`${session.agentRef}${SESSION_KEY_SEPARATOR}${session.id}`)
-    setSessionRenameValue(session.title)
+    renameSessionKeyRef.current = `${session.agentRef}${SESSION_KEY_SEPARATOR}${session.id}`
+    rename.start(renameSessionKeyRef.current, session.title)
   }
-
-  const cancelSessionRename = () => {
-    setRenamingSessionId(null)
-    setSessionRenameValue('')
-  }
-
-  const commitSessionRename = async () => {
-    if (!renamingSessionId) return
-    const [agentRef, chatId] = renamingSessionId.split(SESSION_KEY_SEPARATOR)
-    const nextTitle = sessionRenameValue.trim()
-    const session = latestChatSessions.find(
-      item => item.agentRef === agentRef && item.id === chatId
-    )
-    cancelSessionRename()
-    if (!agentRef || !chatId || !nextTitle || nextTitle === session?.title) return
-    await onRenameChatForAgent(agentRef, chatId, nextTitle)
-  }
-
-  useEffect(() => {
-    if (!renamingSessionId || !renameInputRef.current) return
-    renameInputRef.current.focus()
-    renameInputRef.current.select()
-  }, [renamingSessionId])
 
   const handleLogoClick = () => {
-    if (isMobileSidebarViewport()) {
-      setMobileMenuOpen(open => !open)
-      updateSettingsMenuOpen(false)
-      return
-    }
     handleSelect(DESKTOP_ROUTES.chat)
   }
 
@@ -286,8 +320,11 @@ export function SidebarNav({
     <>
       <aside
         ref={sidebarRef}
-        className={`left-nav glass-card ${collapsed ? 'collapsed' : ''}${
-          mobileMenuOpen ? ' mobile-open' : ''
+        id="desktop-sidebar-navigation"
+        aria-hidden={compactMode && !compactMenuOpen ? true : undefined}
+        inert={compactMode && !compactMenuOpen ? true : undefined}
+        className={`left-nav glass-card ${isCollapsed ? 'collapsed' : ''}${
+          compactMenuOpen ? ' compact-open' : ''
         }`}
       >
         <button
@@ -295,8 +332,7 @@ export function SidebarNav({
           className="sidebar-mobile-backdrop"
           aria-label="Close navigation menu"
           onClick={() => {
-            setMobileMenuOpen(false)
-            updateSettingsMenuOpen(false)
+            closeCompactMenu()
           }}
         />
         <div className="sidebar-logo">
@@ -304,8 +340,7 @@ export function SidebarNav({
             type="button"
             className="sidebar-logo-link"
             onClick={handleLogoClick}
-            aria-label={isMobileSidebarViewport() ? 'Open navigation menu' : 'Go to Chat'}
-            aria-expanded={mobileMenuOpen}
+            aria-label="Go to Chat"
             title={desktopVersionTooltip}
           >
             <img className="sidebar-logo-mark" src="./logo.svg" alt="" aria-hidden="true" />
@@ -320,22 +355,29 @@ export function SidebarNav({
               src="./logotype-dark.svg"
               alt="Evenfire"
             />
-            <span className="sidebar-mobile-menu-indicator" aria-hidden="true">
-              <svg viewBox="0 0 16 16">
-                <path d="m4.5 6 3.5 3.5L11.5 6" />
-              </svg>
-            </span>
           </button>
           <IconButton
             type="button"
+            className="sidebar-compact-close"
+            label="Close navigation menu"
+            title="Close navigation menu"
+            onClick={() => closeCompactMenu()}
+            variant="ghost"
+          >
+            <svg viewBox="0 0 16 16" aria-hidden="true">
+              <path d="m4 4 8 8M12 4l-8 8" />
+            </svg>
+          </IconButton>
+          <IconButton
+            type="button"
             className="sidebar-collapse-toggle"
-            label={collapsed ? 'Expand sidebar' : 'Collapse sidebar'}
-            title={collapsed ? 'Expand sidebar' : 'Collapse sidebar'}
+            label={isCollapsed ? 'Expand sidebar' : 'Collapse sidebar'}
+            title={isCollapsed ? 'Expand sidebar' : 'Collapse sidebar'}
             onClick={() => onCollapsedChange(!collapsed)}
             variant="ghost"
           >
             <svg
-              className={`sidebar-collapse-icon${collapsed ? ' expanded' : ''}`}
+              className={`sidebar-collapse-icon${isCollapsed ? ' expanded' : ''}`}
               viewBox="0 0 16 16"
               aria-hidden="true"
             >
@@ -344,15 +386,36 @@ export function SidebarNav({
           </IconButton>
         </div>
 
+        {!isCollapsed && !compactMode && resize ? (
+          <div
+            aria-label="Resize sidebar"
+            aria-orientation="vertical"
+            aria-valuemax={resize.maxWidth}
+            aria-valuemin={192}
+            aria-valuenow={resize.width}
+            className="sidebar-resize-handle"
+            onKeyDown={resize.onKeyDown}
+            onLostPointerCapture={resize.onLostPointerCapture}
+            onPointerCancel={resize.onPointerCancel}
+            onPointerDown={resize.onPointerDown}
+            onPointerMove={resize.onPointerMove}
+            onPointerUp={resize.onPointerUp}
+            role="separator"
+            tabIndex={0}
+          />
+        ) : null}
+
         <div className="sidebar-menu-surface">
           <nav className="nav-links">
             {primaryItems.map(item => (
               <React.Fragment key={item.id}>
                 <div
                   className={`nav-link nav-link--with-toggle${
-                    item.id === DESKTOP_ROUTES.chat && !collapsed ? ' nav-link--with-new-chat' : ''
+                    item.id === DESKTOP_ROUTES.chat && !isCollapsed
+                      ? ' nav-link--with-new-chat'
+                      : ''
                   } ${navItem === item.id ? 'active' : ''}`}
-                  title={collapsed ? item.label : undefined}
+                  title={isCollapsed ? item.label : undefined}
                   data-tooltip={item.label}
                 >
                   <NavItemControl
@@ -369,7 +432,7 @@ export function SidebarNav({
                   >
                     {item.label}
                   </NavItemControl>
-                  {item.id === DESKTOP_ROUTES.chat && !collapsed && (
+                  {item.id === DESKTOP_ROUTES.chat && !isCollapsed && (
                     <IconButton
                       className="nav-link-new-chat"
                       label="New chat"
@@ -378,6 +441,7 @@ export function SidebarNav({
                       onClick={event => {
                         event.stopPropagation()
                         onNewChat()
+                        closeCompactMenu('preserve-destination-focus')
                       }}
                       variant="ghost"
                     >
@@ -425,13 +489,17 @@ export function SidebarNav({
                       <>
                         <div className="nav-latest-sessions__list">
                           {visibleLatestChatSessions.map(session => {
+                            const presentation =
+                              sessionLabels[sessionPresentationKey(session.agentRef, session.id)]!
+                            const identityLabel = presentation.secondary
+                            const sessionLabel = presentation.label
                             const sessionKey = `${session.agentRef}${SESSION_KEY_SEPARATOR}${session.id}`
                             const isActive =
                               navItem === DESKTOP_ROUTES.chat &&
                               selectedAgent === session.agentRef &&
                               activeChatId === session.id
                             const isMenuOpen = sessionMenuId === sessionKey
-                            const isRenaming = renamingSessionId === sessionKey
+                            const isRenaming = rename.editingKey === sessionKey
                             return (
                               <div
                                 key={sessionKey}
@@ -440,37 +508,26 @@ export function SidebarNav({
                                 data-chat-id={session.id}
                                 aria-current={isActive ? 'true' : undefined}
                                 className={`nav-latest-session${isActive ? ' active' : ''}`}
-                                title={collapsed ? session.title : undefined}
+                                title={isCollapsed ? sessionLabel : undefined}
                               >
                                 {isRenaming ? (
                                   <div className="nav-latest-session__main nav-latest-session__main--editing">
                                     <input
-                                      ref={renameInputRef}
+                                      ref={rename.inputRef}
                                       className="nav-latest-session__rename-input"
                                       aria-label="Rename session"
-                                      value={sessionRenameValue}
-                                      onChange={event => setSessionRenameValue(event.target.value)}
+                                      value={rename.value}
+                                      onChange={rename.onChange}
                                       onClick={event => event.stopPropagation()}
-                                      onBlur={() => {
-                                        void commitSessionRename()
-                                      }}
-                                      onKeyDown={event => {
-                                        if (event.key === 'Enter') {
-                                          event.preventDefault()
-                                          void commitSessionRename()
-                                        }
-                                        if (event.key === 'Escape') {
-                                          event.preventDefault()
-                                          cancelSessionRename()
-                                        }
-                                      }}
+                                      onBlur={rename.onBlur}
+                                      onKeyDown={rename.onKeyDown}
                                     />
                                   </div>
                                 ) : (
                                   <button
                                     type="button"
                                     className="nav-latest-session__main"
-                                    aria-label={`Open ${session.title}`}
+                                    aria-label={`Open ${sessionLabel}`}
                                     onClick={() => {
                                       onSelectChatAgent(session.agentRef, {
                                         selectLatest: false,
@@ -478,7 +535,7 @@ export function SidebarNav({
                                         isRemote: session.remote === true,
                                         title: session.title,
                                       })
-                                      setMobileMenuOpen(false)
+                                      closeCompactMenu()
                                       setSessionMenuId(null)
                                     }}
                                   >
@@ -486,8 +543,11 @@ export function SidebarNav({
                                       <span className="nav-latest-session__title">
                                         {session.title}
                                       </span>
-                                      <span className="nav-latest-session__agent">
-                                        {session.agentRef}
+                                      <span
+                                        className="nav-latest-session__agent"
+                                        title={identityLabel}
+                                      >
+                                        {identityLabel}
                                       </span>
                                     </span>
                                   </button>
@@ -506,12 +566,17 @@ export function SidebarNav({
                                   )}
                                 </span>
                                 <IconButton
+                                  ref={element => {
+                                    if (renameSessionKeyRef.current === sessionKey)
+                                      renameTriggerRef.current = element
+                                  }}
                                   className="nav-latest-session__menu-button"
-                                  label={`Session options for ${session.title}`}
+                                  label={`Session options for ${sessionLabel}`}
                                   aria-haspopup="menu"
                                   aria-expanded={isMenuOpen}
                                   onClick={event => {
                                     event.stopPropagation()
+                                    sessionOptionsTriggerRef.current = event.currentTarget
                                     setSessionMenuId(isMenuOpen ? null : sessionKey)
                                   }}
                                   variant="ghost"
@@ -557,7 +622,7 @@ export function SidebarNav({
                 )}
 
                 {item.id === DESKTOP_ROUTES.apps &&
-                  !collapsed &&
+                  !isCollapsed &&
                   appsOpen &&
                   availableSandboxUiApps.length > 0 && (
                     <div className="nav-available-apps">
@@ -571,7 +636,7 @@ export function SidebarNav({
                             aria-label={`Open ${app.label}`}
                             onClick={() => {
                               onOpenSandboxUiApp(app)
-                              setMobileMenuOpen(false)
+                              closeCompactMenu()
                             }}
                           >
                             <span className="nav-available-app__label">{app.label}</span>
@@ -587,7 +652,7 @@ export function SidebarNav({
               className={`nav-link nav-link--with-toggle${
                 navItem === DESKTOP_ROUTES.files ? ' active' : ''
               }`}
-              title={collapsed ? 'Files' : undefined}
+              title={isCollapsed ? 'Files' : undefined}
               data-tooltip="Files"
             >
               <NavItemControl
@@ -619,12 +684,20 @@ export function SidebarNav({
               </IconButton>
             </div>
 
-            {!collapsed && filesExplorerOpen && (
+            {!isCollapsed && filesExplorerOpen && (
               <div className="nav-file-explorer">
                 <FileExplorerTree
-                  onOpenFolder={onOpenFilesSection}
-                  onOpenPreview={onOpenPreviewSection}
+                  onOpenFolder={uri => {
+                    onOpenFilesSection(uri)
+                    closeCompactMenu()
+                  }}
+                  onOpenPreview={preview => {
+                    onOpenPreviewSection(preview)
+                    closeCompactMenu()
+                  }}
                   pushToast={pushToast}
+                  onVisibleExpandedFoldersChange={onVisibleExpandedFoldersChange}
+                  onGfsMenuOpenChange={onGfsMenuOpenChange}
                 />
               </div>
             )}
@@ -646,7 +719,7 @@ export function SidebarNav({
                 }}
                 aria-haspopup="menu"
                 aria-expanded={settingsMenuOpen}
-                title={collapsed ? 'Settings' : undefined}
+                title={isCollapsed ? 'Settings' : undefined}
                 data-tooltip="Settings"
                 leadingIcon={<IconSettings />}
                 trailingIcon={
@@ -709,8 +782,7 @@ export function SidebarNav({
                     className="sidebar-settings-menu-item sidebar-settings-route logout-link"
                     color="danger"
                     onClick={() => {
-                      updateSettingsMenuOpen(false)
-                      setMobileMenuOpen(false)
+                      closeCompactMenu()
                       onLogout()
                     }}
                     disabled={busy}
@@ -757,27 +829,12 @@ export function SidebarNav({
           </div>
         </div>
       </aside>
-      {pendingDeleteSession ? (
-        <ConfirmDialog
-          title="Delete session?"
-          body={
-            <>
-              Delete <strong>{pendingDeleteSession.title}</strong>? Messages cannot be recovered.
-            </>
-          }
-          confirmLabel="Delete"
-          tone="danger"
-          onCancel={() => setPendingDeleteSession(null)}
-          onConfirm={() => {
-            void onDeleteChatForAgent(
-              pendingDeleteSession.agentRef,
-              pendingDeleteSession.chatId,
-              pendingDeleteSession.deletion
-            )
-            setPendingDeleteSession(null)
-          }}
-        />
-      ) : null}
+      <ChatDeleteConfirmation
+        onCancel={deleteConfirmation.cancel}
+        onConfirm={deleteConfirmation.confirm}
+        pending={deleteConfirmation.pending}
+        title="Delete session?"
+      />
     </>
   )
 }

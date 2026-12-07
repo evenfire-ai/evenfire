@@ -1,9 +1,9 @@
+import type { LoginMethodsHttpAnswer, RedeemHttpAnswer } from './browserSignInModel.js'
 import { config } from './config.js'
 import { ApiError, requestJson } from './httpClient.js'
 import {
   DesktopEnvironmentDiscovery,
   DesktopReleasePolicy,
-  EntityChangeStreamEvent,
   ExternalChannelAccount,
   ExternalChannelTarget,
   LoginResult,
@@ -32,61 +32,42 @@ function url(path: string): string {
   return `${config.externalRestApiBaseUrl.replace(/\/+$/, '')}${path}`
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return Boolean(value && typeof value === 'object' && !Array.isArray(value))
+/** Ceiling for the `/desktop/environment` body: a few hundred bytes of JSON in practice. */
+export const DESKTOP_ENVIRONMENT_MAX_BODY_BYTES = 64 * 1024
+
+/**
+ * Reads a body as UTF-8, failing once it passes `maxBytes`. It counts the bytes as they stream in
+ * instead of trusting `content-length`, which a chunked response leaves out.
+ */
+async function readTextWithinLimit(response: Response, maxBytes: number): Promise<string> {
+  if (!response.body) return ''
+  const reader = response.body.getReader()
+  const chunks: Uint8Array[] = []
+  let total = 0
+  for (;;) {
+    const { done, value } = await reader.read()
+    if (done) break
+    total += value.byteLength
+    if (total > maxBytes) {
+      await reader.cancel().catch(() => undefined)
+      const error = new Error(`response body exceeds ${maxBytes} bytes`)
+      error.name = 'ResponseTooLargeError'
+      throw error
+    }
+    chunks.push(value)
+  }
+  // TextDecoder strips a leading BOM like response.text() does; Buffer#toString would keep it and
+  // make JSON.parse reject an otherwise valid body.
+  return new TextDecoder().decode(Buffer.concat(chunks))
 }
 
-function parseEntityChangeStreamFrame(value: unknown): EntityChangeStreamEvent | null {
-  if (!isRecord(value)) throw new Error('Entity change stream contained a malformed frame')
-  const cursor = typeof value.cursor === 'string' ? value.cursor : ''
-  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(cursor)) {
-    throw new Error('Entity change stream contained an invalid cursor')
-  }
-  if (value.schemaVersion !== 1 || typeof value.type !== 'string') {
-    throw new Error('Entity change stream contained an unsupported schema version')
-  }
-  if (value.type === 'resync_required' || value.type === 'scope.invalidated') {
-    if (!Array.isArray(value.scopes) || value.scopes.length === 0)
-      throw new Error('Entity change stream contained invalid scopes')
-    const scopes = value.scopes.filter(
-      (scope): scope is 'gfs' | 'authorization' => scope === 'gfs' || scope === 'authorization'
-    )
-    if (scopes.length === 0) return null
-    return {
-      type: value.type,
-      schemaVersion: 1,
-      cursor,
-      scopes,
-    }
-  }
-  if (value.type === 'heartbeat') {
-    if (typeof value.observedAt !== 'string') {
-      throw new Error('Entity change stream contained an invalid heartbeat')
-    }
-    return {
-      type: 'heartbeat',
-      schemaVersion: 1,
-      cursor,
-      observedAt: value.observedAt,
-    }
-  }
-  if (value.type === 'stream.closing') {
-    const reasons = ['max_lifetime', 'session_expired', 'server_shutdown', 'slow_consumer']
-    if (typeof value.reason !== 'string' || !reasons.includes(value.reason)) {
-      return null
-    }
-    return {
-      type: 'stream.closing',
-      schemaVersion: 1,
-      cursor,
-      reason: value.reason as Extract<
-        EntityChangeStreamEvent,
-        { type: 'stream.closing' }
-      >['reason'],
-    }
-  }
-  // Schema v1 extensions are defined to be safely ignorable by older clients.
-  return null
+/** `path` on an explicit REST URL, the one a read or an attempt was bound to. */
+function urlAt(restBaseUrl: string, path: string): string {
+  return `${restBaseUrl.replace(/\/+$/, '')}${path}`
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value && typeof value === 'object' && !Array.isArray(value))
 }
 
 function parsePendingWorkflowApproval(value: unknown): PendingWorkflowApproval | null {
@@ -326,6 +307,39 @@ async function readErrorBody(response: Response): Promise<string> {
   }
 }
 
+/** The sign-in markers, wherever a response body printed them. */
+const UNVETTED_SIGN_IN_MARKERS = /(?:^|\s)(?:httpStatus|retryAfterSeconds|signInTransport)=\S*/g
+
+function vettedRetryAfterSeconds(value: string | undefined): number | null {
+  if (!value || !/^[1-9]\d*$/.test(value)) return null
+  const seconds = Number(value)
+  return Number.isSafeInteger(seconds) ? seconds : null
+}
+
+/**
+ * Only the message crosses IPC to the sign-in screen, which reads the marker at its end
+ * (lib/signInFailure.ts). Every failure of the credential call gets one, so text from a
+ * response body can never be in that position. A failure with no HTTP answer gets its
+ * own token so the screen can tell it from a server answer.
+ */
+function markedPasswordLoginFailure(error: unknown): Error {
+  const message = (error instanceof Error ? error.message : String(error)).replace(
+    UNVETTED_SIGN_IN_MARKERS,
+    ''
+  )
+  if (!(error instanceof ApiError)) {
+    return new Error(`${message} signInTransport=noResponse`, { cause: error })
+  }
+  const seconds = error.status === 429 ? vettedRetryAfterSeconds(error.retryAfter) : null
+  const wait = seconds === null ? '' : ` retryAfterSeconds=${seconds}`
+  return new ApiError(
+    `${message} httpStatus=${error.status}${wait}`,
+    error.status,
+    error.bodyText,
+    error.retryAfter
+  )
+}
+
 export class AuthClient {
   async health(): Promise<{ status: string }> {
     return requestJson<{ status: string }>('GET', url('/health'))
@@ -347,6 +361,31 @@ export class AuthClient {
     return requestJson<DesktopEnvironmentDiscovery>('GET', url('/api/v1/desktop/environment'))
   }
 
+  /**
+   * Reads `/desktop/environment` from an explicit REST base instead of the active one, so a caller
+   * can attribute the answer to the REST it asked. Redirects are refused, because the body must come
+   * from that REST. The timeout signal also bounds reading the body: a server that sends headers and
+   * then stalls cannot hold the request past it. The body is capped at
+   * `DESKTOP_ENVIRONMENT_MAX_BODY_BYTES`, because the caller has no session with that REST yet.
+   */
+  async getDesktopEnvironmentAt(
+    restBaseUrl: string,
+    options: { timeoutMs: number }
+  ): Promise<DesktopEnvironmentDiscovery> {
+    const signal = AbortSignal.timeout(options.timeoutMs)
+    const response = await fetch(`${restBaseUrl.replace(/\/+$/, '')}/api/v1/desktop/environment`, {
+      method: 'GET',
+      headers: { accept: 'application/json' },
+      redirect: 'error',
+      signal,
+    })
+    const raw = await readTextWithinLimit(response, DESKTOP_ENVIRONMENT_MAX_BODY_BYTES)
+    if (!response.ok) {
+      throw new ApiError(`desktop environment returned ${response.status}`, response.status, '')
+    }
+    return JSON.parse(raw) as DesktopEnvironmentDiscovery
+  }
+
   async getDesktopReleasePolicy(token: string): Promise<DesktopReleasePolicy> {
     return requestJson<DesktopReleasePolicy>('GET', url('/api/v1/desktop/release'), { token })
   }
@@ -358,9 +397,71 @@ export class AuthClient {
   }
 
   async passwordLogin(email: string, password: string): Promise<LoginResult> {
-    return requestJson<LoginResult>('POST', url('/api/v1/auth/password-login'), {
-      body: { email, password },
-    })
+    try {
+      return await requestJson<LoginResult>('POST', url('/api/v1/auth/password-login'), {
+        body: { email, password },
+      })
+    } catch (error) {
+      throw markedPasswordLoginFailure(error)
+    }
+  }
+
+  /**
+   * `GET /api/v1/auth/methods` at `restBaseUrl`, the REST URL the read was bound to, never the
+   * live `url()`. It sends no token and is not retried. The answer is a plain
+   * `LoginMethodsHttpAnswer`, never an `ApiError`:
+   * - a success whose body is a JSON object is `{ status: 200, body }`. An empty body reaches
+   *   the model as `{}`, as `requestJson` reads it, which lists no method: "isn't set up
+   *   correctly", with Retry;
+   * - a 404 is `{ status: 404 }`: a server older than the endpoint, which shows the password form
+   *   (design §10.1);
+   * - everything else is `{ status: 'unreachable' }`: "Can't reach this environment", with Retry,
+   *   no form and no guess. That is a 503 (`methods_unavailable`) or any other 5xx; any other
+   *   4xx, such as 400, 401, 403 or 429, most likely an access proxy's page, which a retry can
+   *   clear; a network failure or a timeout; and a success whose body is not JSON, or is JSON but
+   *   not an object.
+   */
+  async getLoginMethodsAt(restBaseUrl: string): Promise<LoginMethodsHttpAnswer> {
+    let body: unknown
+    try {
+      body = await requestJson<unknown>('GET', urlAt(restBaseUrl, '/api/v1/auth/methods'))
+    } catch (error) {
+      // Every failure is an answer the login screen shows, so it is returned, not thrown. It is
+      // not logged: a network error's cause can name the host (D18).
+      return error instanceof ApiError && error.status === 404
+        ? { status: 404 }
+        : { status: 'unreachable' }
+    }
+    return isRecord(body) ? { status: 200, body } : { status: 'unreachable' }
+  }
+
+  /**
+   * `POST /api/v1/oidc/desktop-sign-in/redeem` at `restBaseUrl`, the attempt's bound REST URL,
+   * never the live `url()`. It is sent once, never with `retryTransientOnce`: the code is single
+   * use. The answer is a plain `RedeemHttpAnswer`, never an `ApiError`:
+   * - a success is `{ status: 200, body }`, the parsed body, which the caller checks;
+   * - an HTTP error is `{ status, bodyText }`, which `mapRedeemAnswer` reads;
+   * - no answer is `{ status: 'unreachable' }`: a network failure, a timeout, or a success whose
+   *   body is not JSON.
+   */
+  async redeemDesktopSignInAt(
+    restBaseUrl: string,
+    body: Readonly<{ code: string; codeVerifier: string }>
+  ): Promise<RedeemHttpAnswer> {
+    try {
+      const answer = await requestJson<unknown>(
+        'POST',
+        urlAt(restBaseUrl, '/api/v1/oidc/desktop-sign-in/redeem'),
+        { body: { code: body.code, codeVerifier: body.codeVerifier } }
+      )
+      return { status: 200, body: answer }
+    } catch (error) {
+      // Every failure is an end state the caller maps (§5.2), so it is returned, not thrown. It
+      // is not logged: a body or a network error's cause can carry a token or a host (D18).
+      return error instanceof ApiError
+        ? { status: error.status, bodyText: error.bodyText }
+        : { status: 'unreachable' }
+    }
   }
 
   async getMe(sessionToken: string): Promise<SessionMe> {
@@ -560,83 +661,6 @@ export class AuthClient {
     }
     const trailing = decoder.decode()
     if (trailing) processChunk(trailing)
-  }
-
-  async openEntityChangeStream(
-    sessionToken: string,
-    _cursor: string | null,
-    onEvent: (event: EntityChangeStreamEvent) => void,
-    signal: AbortSignal
-  ): Promise<void> {
-    const streamUrl = new URL(url('/api/v1/entity-changes/stream'))
-    // The user stream intentionally starts from a fixed coarse invalidation
-    // checkpoint. Sending the local cursor would disclose feed position while
-    // the server correctly ignores it to prevent hidden-change timing leaks.
-    const response = await fetch(streamUrl, {
-      method: 'GET',
-      headers: {
-        accept: 'application/x-ndjson',
-        authorization: `Bearer ${sessionToken}`,
-      },
-      signal,
-    })
-    if (!response.ok) {
-      const body = await readErrorBody(response)
-      throw new ApiError(
-        `Entity change stream failed (${response.status}): ${boundedErrorExcerpt(body) || response.statusText}`,
-        response.status,
-        body,
-        response.headers.get('retry-after')
-      )
-    }
-    if (!response.body) throw new Error('Entity change stream missing response body')
-
-    onEvent({ type: 'open' })
-    const reader = response.body.getReader()
-    const decoder = new TextDecoder()
-    let buffer = ''
-    const processFrame = (rawLine: string) => {
-      if (!rawLine.trim()) return
-      let decoded: unknown
-      try {
-        decoded = JSON.parse(rawLine) as unknown
-      } catch {
-        throw new Error('Entity change stream contained invalid JSON')
-      }
-      const frame = parseEntityChangeStreamFrame(decoded)
-      if (!frame) return
-      onEvent(frame)
-    }
-    const processChunk = (chunk: string) => {
-      buffer += chunk
-      if (buffer.length > 16 * 1024 && !buffer.includes('\n')) {
-        throw new Error('Entity change stream frame exceeded the size limit')
-      }
-      while (true) {
-        const newline = buffer.indexOf('\n')
-        if (newline === -1) break
-        const line = buffer.slice(0, newline)
-        buffer = buffer.slice(newline + 1)
-        if (line.length > 16 * 1024)
-          throw new Error('Entity change stream frame exceeded the size limit')
-        processFrame(line)
-      }
-    }
-
-    try {
-      while (true) {
-        const { done, value } = await reader.read()
-        if (done) break
-        processChunk(decoder.decode(value, { stream: true }))
-      }
-      processChunk(decoder.decode())
-      if (buffer.trim()) processFrame(buffer)
-    } catch (error) {
-      await reader.cancel().catch(() => undefined)
-      throw error
-    } finally {
-      reader.releaseLock()
-    }
   }
 
   async listWorkflows(sessionToken: string): Promise<WorkflowRecipeListResult> {

@@ -8,7 +8,7 @@ import {
   requireChatStore,
   unbindChatStore,
 } from '../src/chatStoreBinding.js'
-import { registerIpcHandlers, sanitizeChatLoadWindow } from '../src/ipc.js'
+import { registerIpcHandlers, sanitizeChatLoadWindow, sanitizeChatMessageIds } from '../src/ipc.js'
 import type { HostStatusStreamEvent } from '../src/types.js'
 
 const testState = vi.hoisted(() => {
@@ -74,6 +74,27 @@ describe('chat IPC pagination validation', () => {
   })
 })
 
+describe('chat IPC message id validation', () => {
+  it('accepts 1 to 16 non-blank ids of at most 128 characters', () => {
+    expect(sanitizeChatMessageIds(['a'])).toEqual(['a'])
+    const sixteen = Array.from({ length: 16 }, (_, i) => `id-${i}`)
+    expect(sanitizeChatMessageIds(sixteen)).toEqual(sixteen)
+    expect(sanitizeChatMessageIds(['x'.repeat(128)])).toEqual(['x'.repeat(128)])
+  })
+
+  it.each([
+    ['a non-array', 'id-1'],
+    ['an empty array', []],
+    ['17 ids', Array.from({ length: 17 }, (_, i) => `id-${i}`)],
+    ['a non-string', [42]],
+    ['an empty string', ['']],
+    ['a blank string', ['   ']],
+    ['a string of 129 characters', ['x'.repeat(129)]],
+  ])('rejects %s', (_label, input) => {
+    expect(() => sanitizeChatMessageIds(input)).toThrow('Invalid chat message ids')
+  })
+})
+
 describe('ipc host status stream handlers', () => {
   const service = {
     getSessionState: vi.fn(),
@@ -117,6 +138,7 @@ describe('ipc host status stream handlers', () => {
     getChatDeletionFenceAuthority: vi.fn(),
     loadSessionMessages: vi.fn(),
     renameSession: vi.fn(),
+    setApprovalMode: vi.fn(),
     listWorkflowRuns: vi.fn(),
     listWorkflowRunArtifacts: vi.fn(),
     downloadWorkflowRunArtifact: vi.fn(),
@@ -136,6 +158,7 @@ describe('ipc host status stream handlers', () => {
     findInActiveSandboxUi: vi.fn().mockResolvedValue(9),
     stopActiveSandboxUiFind: vi.fn().mockResolvedValue(undefined),
     focusActiveSandboxUi: vi.fn().mockResolvedValue(true),
+    approveToolCall: vi.fn(),
   }
 
   beforeEach(async () => {
@@ -150,7 +173,10 @@ describe('ipc host status stream handlers', () => {
       sessionGeneration: 7,
     })
     service.stopHostStatusStream.mockReturnValue(true)
-    registerIpcHandlers(service as never)
+    registerIpcHandlers(service as never, async () => {
+      await service.logout()
+      return 0
+    })
   })
 
   it('rejects legacy chat deletion without a binding fence', async () => {
@@ -211,6 +237,68 @@ describe('ipc host status stream handlers', () => {
     const index = await requireChatStore().getIndex('agent-x')
     expect(index.deletedChatTombstones).toContainEqual({ chatId: 'c1', authorityScope })
     expect(index.pendingChatCleanup).toEqual([])
+  })
+
+  it('chat:removeMessages requires agentRef and chatId and passes the sanitized ids to the bound store', async () => {
+    await bindChatStoreForUser('user-1', 'env-1', { teamId: 'team-a' })
+    const handler = testState.handlers.get('chat:removeMessages')
+    expect(handler).toBeDefined()
+    const { event } = makeTrustedEvent()
+    await expect(
+      Promise.resolve(handler?.(event, { chatId: 'c1', messageIds: ['pending'] }))
+    ).rejects.toThrow('agentRef and chatId are required')
+    await expect(
+      Promise.resolve(handler?.(event, { agentRef: 'agent-x', messageIds: ['pending'] }))
+    ).rejects.toThrow('agentRef and chatId are required')
+    await expect(
+      Promise.resolve(handler?.(event, { agentRef: 'agent-x', chatId: 'c1', messageIds: [] }))
+    ).rejects.toThrow('Invalid chat message ids')
+
+    const store = requireChatStore()
+    await store.createChat('agent-x', 'c1')
+    await store.saveMessages('agent-x', 'c1', [
+      { id: 'kept', role: 'user', content: 'kept', timestamp: 1 },
+      { id: 'pending', role: 'user', content: 'pending', timestamp: 2 },
+    ])
+    const remove = vi.spyOn(store, 'removeMessages')
+    const removed = await Promise.resolve(
+      handler?.(event, { agentRef: 'agent-x', chatId: 'c1', messageIds: [' pending '] })
+    )
+    expect(remove).toHaveBeenCalledWith('agent-x', 'c1', ['pending'])
+    expect(removed).toBe(1)
+    expect((await store.loadMessages('agent-x', 'c1')).map(message => message.id)).toEqual(['kept'])
+  })
+
+  it('rejects an untrusted sender for chat:removeMessages before the store is called', async () => {
+    await bindChatStoreForUser('user-1', 'env-1', { teamId: 'team-a' })
+    const store = requireChatStore()
+    await store.createChat('agent-x', 'c1')
+    await store.saveMessages('agent-x', 'c1', [
+      { id: 'pending', role: 'user', content: 'pending', timestamp: 1 },
+    ])
+    const remove = vi.spyOn(store, 'removeMessages')
+    const handler = testState.handlers.get('chat:removeMessages')
+    expect(handler).toBeDefined()
+    const payload = { agentRef: 'agent-x', chatId: 'c1', messageIds: ['pending'] }
+
+    await expect(
+      Promise.resolve(
+        handler?.(
+          {
+            senderFrame: { url: 'https://evil.example.com' },
+            sender: { id: 1, send: vi.fn(), once: vi.fn() },
+          },
+          payload
+        )
+      )
+    ).rejects.toThrow('Untrusted IPC sender')
+    expect(remove).not.toHaveBeenCalled()
+    expect((await store.loadMessages('agent-x', 'c1')).map(message => message.id)).toEqual([
+      'pending',
+    ])
+    // Witness: the same payload from the trusted sender reaches the store and removes the turn.
+    await expect(Promise.resolve(handler?.(makeTrustedEvent().event, payload))).resolves.toBe(1)
+    expect(remove).toHaveBeenCalledTimes(1)
   })
 
   it('rejects untrusted sender for stream start', async () => {
@@ -296,6 +384,124 @@ describe('ipc host status stream handlers', () => {
     } as never)
     // The handler passes only the four positional args; no hostRefs fleet leaks.
     expect(service.renameSession).toHaveBeenCalledWith('chatllm', 'chatllm', 'c1', 'x')
+  })
+
+  it('forwards a valid rpc:setApprovalMode to the service', async () => {
+    const { event } = makeTrustedEvent()
+    const handler = testState.handlers.get('rpc:setApprovalMode')
+    service.setApprovalMode.mockResolvedValue({
+      approvalMode: 'auto',
+      modeCeiling: 'allow_all',
+      channelCap: 'allow_all',
+      effectiveApprovalMode: 'auto',
+    })
+    await handler?.(event, {
+      hostRef: 'chatllm',
+      agent: 'chatllm',
+      chatId: 'c1',
+      mode: 'auto',
+    })
+    expect(service.setApprovalMode).toHaveBeenCalledWith('chatllm', 'chatllm', 'c1', 'auto')
+  })
+
+  it('rejects an unsafe chatId segment for rpc:setApprovalMode before calling the service', async () => {
+    const { event } = makeTrustedEvent()
+    const handler = testState.handlers.get('rpc:setApprovalMode')
+    await expect(
+      Promise.resolve(
+        handler?.(event, { hostRef: 'chatllm', agent: 'chatllm', chatId: '../evil', mode: 'auto' })
+      )
+    ).rejects.toThrow(/unsafe path segment/)
+    expect(service.setApprovalMode).not.toHaveBeenCalled()
+  })
+
+  it('rejects an unknown mode for rpc:setApprovalMode', async () => {
+    const { event } = makeTrustedEvent()
+    const handler = testState.handlers.get('rpc:setApprovalMode')
+    await expect(
+      Promise.resolve(
+        handler?.(event, { hostRef: 'chatllm', agent: 'chatllm', chatId: 'c1', mode: 'yolo' })
+      )
+    ).rejects.toThrow('mode must be manual, auto, or allow_all')
+    expect(service.setApprovalMode).not.toHaveBeenCalled()
+  })
+
+  it('ignores a renderer-supplied hostRefs fleet for rpc:setApprovalMode', async () => {
+    const { event } = makeTrustedEvent()
+    const handler = testState.handlers.get('rpc:setApprovalMode')
+    service.setApprovalMode.mockResolvedValue({
+      approvalMode: 'manual',
+      modeCeiling: 'manual',
+      channelCap: 'allow_all',
+      effectiveApprovalMode: 'manual',
+    })
+    await handler?.(event, {
+      hostRef: 'chatllm',
+      agent: 'chatllm',
+      chatId: 'c1',
+      mode: 'manual',
+      hostRefs: ['chatllm', 'other'],
+    } as never)
+    expect(service.setApprovalMode).toHaveBeenCalledWith('chatllm', 'chatllm', 'c1', 'manual')
+  })
+
+  it('forwards a shell card action to approveToolCall', async () => {
+    service.approveToolCall.mockResolvedValue({ success: true })
+    const { event } = makeTrustedEvent()
+    const handler = testState.handlers.get('rpc:approveToolCall')
+    await Promise.resolve(
+      handler?.(event, {
+        hostRef: 'agent-x',
+        taskId: 'task-1',
+        toolCallId: 'req-1',
+        hostRefs: ['agent-x'],
+        shellAction: 'command',
+      })
+    )
+    expect(service.approveToolCall).toHaveBeenCalledWith(
+      'agent-x',
+      'task-1',
+      'req-1',
+      ['agent-x'],
+      {
+        teamId: undefined,
+        alwaysApprove: false,
+        shellAction: 'command',
+      }
+    )
+  })
+
+  it.each(['nope', null, 1])(
+    'refuses shellAction %s instead of sending a plain approve',
+    async shellAction => {
+      service.approveToolCall.mockResolvedValue({ success: true })
+      const { event } = makeTrustedEvent()
+      const handler = testState.handlers.get('rpc:approveToolCall')
+      await expect(
+        Promise.resolve(
+          handler?.(event, {
+            hostRef: 'agent-x',
+            taskId: 'task-1',
+            toolCallId: 'req-1',
+            shellAction,
+          })
+        )
+      ).rejects.toThrow('shellAction must be once, command, or shell')
+      expect(service.approveToolCall).not.toHaveBeenCalled()
+    }
+  )
+
+  it('sends a plain approve when no shellAction is given', async () => {
+    service.approveToolCall.mockResolvedValue({ success: true })
+    const { event } = makeTrustedEvent()
+    const handler = testState.handlers.get('rpc:approveToolCall')
+    await Promise.resolve(
+      handler?.(event, { hostRef: 'agent-x', taskId: 'task-1', toolCallId: 'req-1' })
+    )
+    expect(service.approveToolCall).toHaveBeenCalledWith('agent-x', 'task-1', 'req-1', undefined, {
+      teamId: undefined,
+      alwaysApprove: false,
+    })
   })
 
   it('forwards sandbox UI visibility changes from the trusted renderer', async () => {
@@ -485,6 +691,57 @@ describe('ipc host status stream handlers', () => {
     expect(result).toEqual({ ok: true })
   })
 
+  it('forwards Always approve to approveToolCall as alwaysApprove:true', async () => {
+    service.approveToolCall.mockResolvedValue({ success: true })
+    const { event } = makeTrustedEvent()
+    const handler = testState.handlers.get('rpc:approveToolCall')
+    const result = await Promise.resolve(
+      handler?.(event, {
+        hostRef: 'agent-x',
+        taskId: 'task-1',
+        toolCallId: 'req-1',
+        hostRefs: ['agent-x'],
+        teamId: 'team-a',
+        alwaysApprove: true,
+      })
+    )
+    expect(service.approveToolCall).toHaveBeenCalledWith(
+      'agent-x',
+      'task-1',
+      'req-1',
+      ['agent-x'],
+      {
+        teamId: 'team-a',
+        alwaysApprove: true,
+      }
+    )
+    expect(result).toEqual({ success: true })
+  })
+
+  it.each([[undefined], [false], ['true'], [1]])(
+    'coerces a non-true alwaysApprove (%s) to false for rpc:approveToolCall',
+    async alwaysApprove => {
+      service.approveToolCall.mockResolvedValue({ success: true })
+      const { event } = makeTrustedEvent()
+      const handler = testState.handlers.get('rpc:approveToolCall')
+      await Promise.resolve(
+        handler?.(event, {
+          hostRef: 'agent-x',
+          taskId: 'task-1',
+          toolCallId: 'req-1',
+          alwaysApprove,
+        })
+      )
+      expect(service.approveToolCall).toHaveBeenCalledWith(
+        'agent-x',
+        'task-1',
+        'req-1',
+        undefined,
+        { teamId: undefined, alwaysApprove: false }
+      )
+    }
+  )
+
   it('routes host message submit through invokeHostMessage handler', async () => {
     service.invokeHostMessage.mockResolvedValue({ success: true, response: 'hello' })
     const { event } = makeTrustedEvent()
@@ -508,6 +765,38 @@ describe('ipc host status stream handlers', () => {
     )
     expect(result).toEqual({ success: true, response: 'hello' })
   })
+
+  it.each(['manual', 'auto', 'allow_all'])(
+    'forwards approvalMode %s on rpc:invokeHostMessage',
+    async approvalMode => {
+      service.invokeHostMessage.mockResolvedValue({ taskId: 'task-1' })
+      const { event } = makeTrustedEvent()
+      const handler = testState.handlers.get('rpc:invokeHostMessage')
+      await Promise.resolve(
+        handler?.(event, { hostRef: 'chatllm', payload: { content: 'hello', approvalMode } })
+      )
+      expect(service.invokeHostMessage).toHaveBeenCalledWith(
+        'chatllm',
+        expect.objectContaining({ content: 'hello', approvalMode }),
+        undefined,
+        undefined
+      )
+    }
+  )
+
+  it.each(['yolo', 'allow-all', null, 2])(
+    'refuses approvalMode %s on rpc:invokeHostMessage instead of sending the message without it',
+    async approvalMode => {
+      const { event } = makeTrustedEvent()
+      const handler = testState.handlers.get('rpc:invokeHostMessage')
+      await expect(
+        Promise.resolve(
+          handler?.(event, { hostRef: 'chatllm', payload: { content: 'hello', approvalMode } })
+        )
+      ).rejects.toThrow('Invalid host message request: approvalMode')
+      expect(service.invokeHostMessage).not.toHaveBeenCalled()
+    }
+  )
 
   it('routes runtime config save through the auth handler', async () => {
     service.saveRuntimeConfig.mockResolvedValue({
@@ -626,7 +915,7 @@ describe('ipc host status stream handlers', () => {
 
   it('opens the canonical Profile UI social route through the auth handler', async () => {
     service.openProfileSettings.mockResolvedValue({
-      profileUiUrl: 'http://localhost:3001/settings/social/telegram',
+      profileUiUrl: 'http://localhost:3001/channels/telegram',
     })
     const { event } = makeTrustedEvent()
     const handler = testState.handlers.get('auth:openProfileSettings')
@@ -1232,7 +1521,10 @@ describe('ipc desktop window handlers', () => {
     testState.handlers.clear()
     vi.clearAllMocks()
     desktopService.stopHostStatusStream.mockReturnValue(true)
-    registerIpcHandlers(desktopService as never)
+    registerIpcHandlers(desktopService as never, async () => {
+      await desktopService.logout()
+      return 0
+    })
   })
 
   it('desktop:openWindow rejects untrusted sender', async () => {

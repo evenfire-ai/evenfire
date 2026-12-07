@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
 import type { AddressInfo } from 'net'
 import type { CancelHandler, CancelResult, RPCServer } from '../server'
+import { withRpcProxyEdgeTestAuthentication } from './rpcProxyEdgeTestHeaders'
 
 async function startServer(
   cancelResult: CancelResult | (() => CancelResult)
@@ -33,11 +34,11 @@ async function startServerWithHandler(
 }
 
 function rpcEdgeHeaders(userId = 'alice'): Record<string, string> {
-  return {
+  return withRpcProxyEdgeTestAuthentication({
     'x-clerum-edge-caller': 'rpc-proxy',
     'x-clerum-edge-host-ref': 'chatllm',
     'x-clerum-edge-user-id': userId,
-  }
+  })
 }
 
 describe('POST /v1/runtime/tasks/:taskId/cancel', () => {
@@ -169,6 +170,39 @@ describe('POST /v1/runtime/tasks/:taskId/cancel', () => {
         body: JSON.stringify({ userId: '' }),
       })
       expect(capturedUserId).toBe('alice')
+    } finally {
+      await server.stop()
+    }
+  })
+
+  it('refuses a channel-reader caller: only rpc-proxy cancels', async () => {
+    let handlerCalls = 0
+    const { server, baseUrl } = await startServerWithHandler(() => {
+      handlerCalls += 1
+      return 'cancelled'
+    })
+    try {
+      const res = await fetch(`${baseUrl}/v1/runtime/tasks/task-long/cancel`, {
+        method: 'POST',
+        headers: {
+          'x-clerum-edge-caller': 'channel-reader',
+          'x-clerum-edge-host-ref': 'chatllm',
+          'x-clerum-edge-channel-type': 'slack',
+          'x-clerum-edge-channel-id': 'D123',
+          'x-clerum-edge-sender': 'U123',
+        },
+      })
+      expect(res.status).toBe(401)
+      expect(await res.json()).toEqual({ error: 'Missing runtime edge caller context' })
+      expect(handlerCalls).toBe(0)
+
+      // Witness: the same route reaches the handler for rpc-proxy.
+      const allowed = await fetch(`${baseUrl}/v1/runtime/tasks/task-long/cancel`, {
+        method: 'POST',
+        headers: rpcEdgeHeaders(),
+      })
+      expect(allowed.status).toBe(204)
+      expect(handlerCalls).toBe(1)
     } finally {
       await server.stop()
     }

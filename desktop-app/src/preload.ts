@@ -2,13 +2,49 @@ import { contextBridge, ipcRenderer, webUtils } from 'electron'
 import type { DesktopCommandId, DesktopCommandSource } from './desktopCommands.js'
 import type { PluginConsentRequest } from './pluginSdkProtocol.js'
 import type {
+  BrowserSignInSnapshot,
+  BrowserSignInStartResult,
+  DeepLinkAcknowledgmentAuthority,
   DesktopRuntimeConfigHandoffSelection,
-  EntityChangeStreamEvent,
+  GfsResourceDeepLinkEnvelope,
+  GfsWatchEvent,
+  GfsWatchSubscriptionRequest,
+  GfsWatchSubscriptionResult,
   HostMessageRequest,
+  LoginMethodsAnswer,
   ProfileSettingsOpenOptions,
   SandboxUiDeepLinkEnvelope,
   SandboxUiReleasedEvent,
 } from './types.js'
+
+type SandboxUiQueuedDeepLinkEnvelope = SandboxUiDeepLinkEnvelope & {
+  userNavigationGenerationAtActivation: number
+}
+type SandboxUiSessionInvalidation = {
+  sessionGeneration: number
+  appDeepLinkMinimumId: number
+  gfsDeepLinkMinimumId: number
+}
+
+function parseSandboxUiSessionInvalidation(value: unknown): SandboxUiSessionInvalidation | null {
+  if (!value || typeof value !== 'object') return null
+  const event = value as Record<string, unknown>
+  if (
+    !Number.isSafeInteger(event.sessionGeneration) ||
+    Number(event.sessionGeneration) < 0 ||
+    !Number.isSafeInteger(event.appDeepLinkMinimumId) ||
+    Number(event.appDeepLinkMinimumId) < 1 ||
+    !Number.isSafeInteger(event.gfsDeepLinkMinimumId) ||
+    Number(event.gfsDeepLinkMinimumId) < 1
+  ) {
+    return null
+  }
+  return {
+    sessionGeneration: Number(event.sessionGeneration),
+    appDeepLinkMinimumId: Number(event.appDeepLinkMinimumId),
+    gfsDeepLinkMinimumId: Number(event.gfsDeepLinkMinimumId),
+  }
+}
 
 // Sandboxed Electron preloads cannot load relative runtime modules. Keep this
 // allowlist self-contained and pin it to the authoritative registry in
@@ -54,21 +90,53 @@ const DESKTOP_COMMAND_IDS = new Set<DesktopCommandId>([
  * no invoke, no gfs:abort event (R2-L3). Kept INLINE: the sandboxed preload
  * must stay free of relative value imports (self-containment contract).
  */
+const GFS_ABORTED_BEFORE_INVOKE = 'GFS_ABORTED_BEFORE_INVOKE'
+
+type GfsAbortSubscription = (onAbort: () => void) => (() => void) | null
+
 function cancellableGfsInvoke<T>(
   channel: string,
   payload: Record<string, unknown>,
-  signal?: AbortSignal
+  subscribeAbort?: GfsAbortSubscription
 ): Promise<T> {
-  if (!signal) return ipcRenderer.invoke(channel, payload) as Promise<T>
-  if (signal.aborted) {
-    return Promise.reject(new DOMException('Request was stopped before it started.', 'AbortError'))
-  }
+  if (!subscribeAbort) return ipcRenderer.invoke(channel, payload) as Promise<T>
+
   const requestId = crypto.randomUUID()
-  const onAbort = () => ipcRenderer.send('gfs:abort', { requestId })
-  signal.addEventListener('abort', onAbort, { once: true })
-  return ipcRenderer
-    .invoke(channel, { ...payload, requestId })
-    .finally(() => signal.removeEventListener('abort', onAbort)) as Promise<T>
+  let invokeDispatched = false
+  let abortPending = false
+  let abortSent = false
+  let completed = false
+  const onAbort = () => {
+    if (completed || abortSent) return
+    if (!invokeDispatched) {
+      abortPending = true
+      return
+    }
+    abortSent = true
+    ipcRenderer.send('gfs:abort', { requestId })
+  }
+
+  const unsubscribe = subscribeAbort(onAbort)
+  if (!unsubscribe) return Promise.reject(new Error(GFS_ABORTED_BEFORE_INVOKE))
+
+  let invocation: Promise<T>
+  try {
+    invocation = ipcRenderer.invoke(channel, { ...payload, requestId }) as Promise<T>
+  } catch (error) {
+    completed = true
+    unsubscribe()
+    throw error
+  }
+  invokeDispatched = true
+  if (abortPending && !abortSent) {
+    abortSent = true
+    ipcRenderer.send('gfs:abort', { requestId })
+  }
+
+  return Promise.resolve(invocation).finally(() => {
+    completed = true
+    unsubscribe()
+  })
 }
 
 function isDesktopCommandId(value: unknown): value is DesktopCommandId {
@@ -123,6 +191,24 @@ const clerum = Object.freeze({
     googleLogin: (idToken: string) => ipcRenderer.invoke('auth:googleLogin', { idToken }),
     passwordLogin: (email: string, password: string) =>
       ipcRenderer.invoke('auth:passwordLogin', { email, password }),
+    getLoginMethods: () =>
+      ipcRenderer.invoke('auth:getLoginMethods') as Promise<LoginMethodsAnswer>,
+    startBrowserSignIn: () =>
+      ipcRenderer.invoke('auth:startBrowserSignIn') as Promise<BrowserSignInStartResult>,
+    cancelBrowserSignIn: () =>
+      ipcRenderer.invoke('auth:cancelBrowserSignIn') as Promise<BrowserSignInSnapshot>,
+    getBrowserSignInState: () =>
+      ipcRenderer.invoke('auth:getBrowserSignInState') as Promise<BrowserSignInSnapshot>,
+    acknowledgeBrowserSignInResult: (attemptId: number) =>
+      ipcRenderer.invoke('auth:acknowledgeBrowserSignInResult', {
+        attemptId,
+      }) as Promise<BrowserSignInSnapshot>,
+    onBrowserSignInChanged: (callback: (snapshot: BrowserSignInSnapshot) => void) => {
+      const listener = (_event: Electron.IpcRendererEvent, snapshot: BrowserSignInSnapshot) =>
+        callback(snapshot)
+      ipcRenderer.on('auth:browserSignInResult', listener)
+      return () => ipcRenderer.off('auth:browserSignInResult', listener)
+    },
     diagnoseLoginBackend: () => ipcRenderer.invoke('auth:diagnoseLoginBackend'),
     probeLocalhostReachable: () => ipcRenderer.invoke('auth:probeLocalhostReachable'),
     openDeploymentDocs: () => ipcRenderer.invoke('auth:openDeploymentDocs'),
@@ -166,6 +252,11 @@ const clerum = Object.freeze({
       ipcRenderer.on('auth:externalLogout', listener)
       return () => ipcRenderer.off('auth:externalLogout', listener)
     },
+    onSessionCleared: (callback: () => void) => {
+      const listener = () => callback()
+      ipcRenderer.on('auth:sessionCleared', listener)
+      return () => ipcRenderer.off('auth:sessionCleared', listener)
+    },
     logout: () => ipcRenderer.invoke('auth:logout'),
   },
   team: {
@@ -176,9 +267,34 @@ const clerum = Object.freeze({
     switch: (teamId: string) => ipcRenderer.invoke('team:switch', { teamId }),
   },
   gfs: {
+    getUserNavigationGeneration: (): number | null =>
+      ipcRenderer.sendSync('gfs:getUserNavigationGeneration'),
+    advanceUserNavigationGeneration: (): number | null =>
+      ipcRenderer.sendSync('gfs:advanceUserNavigationGeneration'),
+    listPendingDeepLinks: () => ipcRenderer.invoke('gfs:listPendingDeepLinks'),
+    clearPendingDeepLinks: () => ipcRenderer.invoke('gfs:clearPendingDeepLinks'),
+    acknowledgeDeepLink: (id: number, authority?: DeepLinkAcknowledgmentAuthority) =>
+      ipcRenderer.invoke('gfs:acknowledgeDeepLink', {
+        id,
+        ...(authority !== undefined ? { authority } : {}),
+      }),
+    onDeepLink: (callback: (link: GfsResourceDeepLinkEnvelope) => void) => {
+      const listener = (_event: unknown, payload: GfsResourceDeepLinkEnvelope) => callback(payload)
+      ipcRenderer.on('gfs:deepLink', listener)
+      return () => ipcRenderer.off('gfs:deepLink', listener)
+    },
+    copyDeepLink: (uri: string) => ipcRenderer.invoke('gfs:copyDeepLink', { uri }),
     resolve: (uri: string) => ipcRenderer.invoke('gfs:resolve', { uri }),
-    download: (uri: string, options?: { maxBytes?: number; signal?: AbortSignal }) =>
-      cancellableGfsInvoke('gfs:download', { uri, maxBytes: options?.maxBytes }, options?.signal),
+    resolveForNavigation: (uri: string) => ipcRenderer.invoke('gfs:resolveForNavigation', { uri }),
+    download: (
+      uri: string,
+      options?: { maxBytes?: number; subscribeAbort?: GfsAbortSubscription }
+    ) =>
+      cancellableGfsInvoke(
+        'gfs:download',
+        { uri, maxBytes: options?.maxBytes },
+        options?.subscribeAbort
+      ),
     downloadPreview: (uri: string, maxBytes: number) =>
       ipcRenderer.invoke('gfs:downloadPreview', { uri, maxBytes }),
     listAccessible: (drive?: string, cursor?: string) =>
@@ -187,8 +303,13 @@ const clerum = Object.freeze({
       resourceId: string,
       drive?: string,
       cursor?: string,
-      options?: { signal?: AbortSignal }
-    ) => cancellableGfsInvoke('gfs:listChildren', { resourceId, drive, cursor }, options?.signal),
+      options?: { subscribeAbort?: GfsAbortSubscription }
+    ) =>
+      cancellableGfsInvoke(
+        'gfs:listChildren',
+        { resourceId, drive, cursor },
+        options?.subscribeAbort
+      ),
     affordances: (resourceId: string, drive?: string) =>
       ipcRenderer.invoke('gfs:affordances', { resourceId, drive }),
     zipStream: {
@@ -203,12 +324,12 @@ const clerum = Object.freeze({
         jobId: string,
         name: string,
         uri: string,
-        options?: { maxBytes?: number; signal?: AbortSignal }
+        options?: { maxBytes?: number; subscribeAbort?: GfsAbortSubscription }
       ) =>
         cancellableGfsInvoke(
           'gfs:zipStream:appendFromUri',
           { jobId, name, uri, maxBytes: options?.maxBytes },
-          options?.signal
+          options?.subscribeAbort
         ),
       finish: (jobId: string, suggestedName: string) =>
         ipcRenderer.invoke('gfs:zipStream:finish', { jobId, suggestedName }),
@@ -271,13 +392,15 @@ const clerum = Object.freeze({
     moveResource: (
       resourceId: string,
       destinationId: string,
-      drive?: string,
-      ifMatch?: number,
-      newName?: string
+      drive: string | undefined,
+      ifMatch: number | undefined,
+      newName: string | undefined,
+      expectedSessionGeneration: number
     ) =>
       ipcRenderer.invoke('gfs:moveResource', {
         resourceId,
         destinationId,
+        expectedSessionGeneration,
         drive,
         ifMatch,
         newName,
@@ -373,38 +496,42 @@ const clerum = Object.freeze({
         status: string
       }>,
   },
-  entityChanges: {
-    subscribe: async (onEvent: (event: EntityChangeStreamEvent) => void) => {
-      let streamId = ''
-      const pending: unknown[] = []
+  gfsWatch: {
+    /**
+     * Registers this window with the GFS watch and sends its first list. The
+     * event listener is installed before the first request, so an event main
+     * emits while it is in flight (an access change during a reopen) still
+     * arrives. `sessionExpired` tells a window that mounts after the session
+     * already expired, before any event could reach it.
+     */
+    open: async (onEvent: (event: GfsWatchEvent) => void, initial: GfsWatchSubscriptionRequest) => {
       const listener = (_event: unknown, payload: unknown) => {
-        const parsed = payload as { streamId?: string; event?: EntityChangeStreamEvent }
-        if (!streamId) {
-          if (pending.length < 100) pending.push(payload)
-          return
-        }
-        if (parsed?.streamId === streamId && parsed.event) onEvent(parsed.event)
+        if (payload && typeof payload === 'object') onEvent(payload as GfsWatchEvent)
       }
-      ipcRenderer.on('entityChanges:streamEvent', listener)
+      ipcRenderer.on('gfsWatch:event', listener)
+      const setSubscriptions = async (
+        request: GfsWatchSubscriptionRequest
+      ): Promise<GfsWatchSubscriptionResult> => {
+        const result = (await ipcRenderer.invoke('gfsWatch:setSubscriptions', {
+          keys: request.keys,
+          userId: request.userId,
+        })) as Partial<GfsWatchSubscriptionResult> | null
+        return { sessionExpired: result?.sessionExpired === true }
+      }
+      let first: GfsWatchSubscriptionResult
       try {
-        const started = (await ipcRenderer.invoke('entityChanges:streamStart')) as {
-          streamId: string
-        }
-        streamId = String(started?.streamId || '').trim()
-        if (!streamId) throw new Error('Failed to start entity-change stream')
-        for (const item of pending) {
-          const parsed = item as { streamId?: string; event?: EntityChangeStreamEvent }
-          if (parsed?.streamId === streamId && parsed.event) onEvent(parsed.event)
-        }
-        pending.length = 0
+        first = await setSubscriptions(initial)
       } catch (error) {
-        ipcRenderer.removeListener('entityChanges:streamEvent', listener)
+        ipcRenderer.removeListener('gfsWatch:event', listener)
         throw error
       }
-
-      return async () => {
-        ipcRenderer.removeListener('entityChanges:streamEvent', listener)
-        await ipcRenderer.invoke('entityChanges:streamStop', { streamId })
+      return {
+        sessionExpired: first.sessionExpired,
+        setSubscriptions,
+        close: async () => {
+          ipcRenderer.removeListener('gfsWatch:event', listener)
+          await ipcRenderer.invoke('gfsWatch:stop')
+        },
       }
     },
   },
@@ -529,7 +656,11 @@ const clerum = Object.freeze({
       taskId: string,
       toolCallId: string,
       hostRefs?: string[],
-      options?: { teamId?: string | null }
+      options?: {
+        teamId?: string | null
+        alwaysApprove?: boolean
+        shellAction?: 'once' | 'command' | 'shell'
+      }
     ) =>
       ipcRenderer.invoke('rpc:approveToolCall', {
         hostRef,
@@ -592,6 +723,12 @@ const clerum = Object.freeze({
     // process scopes the write token to this single host.
     renameSession: (hostRef: string, agent: string, chatId: string, title: string) =>
       ipcRenderer.invoke('rpc:renameSession', { hostRef, agent, chatId, title }),
+    setApprovalMode: (
+      hostRef: string,
+      agent: string,
+      chatId: string,
+      mode: 'manual' | 'auto' | 'allow_all'
+    ) => ipcRenderer.invoke('rpc:setApprovalMode', { hostRef, agent, chatId, mode }),
     getTokenMetadata: () => ipcRenderer.invoke('rpc:getTokenMetadata'),
     // U5 (mcp-oauth reactive consent): "Connect <server>" — open the provider
     // authorize-URL for a task that suspended with `connect_required`. Host-bound
@@ -709,6 +846,8 @@ const clerum = Object.freeze({
       ipcRenderer.invoke('chat:appendMessages', { agentRef, chatId, messages }),
     upsertMessages: (agentRef: string, chatId: string, messages: unknown[]) =>
       ipcRenderer.invoke('chat:upsertMessages', { agentRef, chatId, messages }),
+    removeMessages: (agentRef: string, chatId: string, messageIds: string[]) =>
+      ipcRenderer.invoke('chat:removeMessages', { agentRef, chatId, messageIds }),
     replaceMessages: (
       agentRef: string,
       chatId: string,
@@ -752,8 +891,11 @@ const clerum = Object.freeze({
     copyDeepLink: (teamId?: string) => ipcRenderer.invoke('sandboxUi:copyDeepLink', { teamId }),
     listPendingDeepLinks: () => ipcRenderer.invoke('sandboxUi:listPendingDeepLinks'),
     clearPendingDeepLinks: () => ipcRenderer.invoke('sandboxUi:clearPendingDeepLinks'),
-    acknowledgeDeepLink: (id: number) =>
-      ipcRenderer.invoke('sandboxUi:acknowledgeDeepLink', { id }),
+    acknowledgeDeepLink: (id: number, authority?: DeepLinkAcknowledgmentAuthority) =>
+      ipcRenderer.invoke('sandboxUi:acknowledgeDeepLink', {
+        id,
+        ...(authority !== undefined ? { authority } : {}),
+      }),
     setBounds: (bounds: { x: number; y: number; width: number; height: number; dpr?: number }) =>
       ipcRenderer.invoke('sandboxUi:setBounds', { bounds }),
     setVisible: (visible: boolean) => ipcRenderer.invoke('sandboxUi:setVisible', { visible }),
@@ -799,10 +941,18 @@ const clerum = Object.freeze({
       ipcRenderer.on('sandboxUi:findResult', listener)
       return () => ipcRenderer.off('sandboxUi:findResult', listener)
     },
-    onDeepLink: (callback: (args: SandboxUiDeepLinkEnvelope) => void) => {
-      const listener = (_event: unknown, args: SandboxUiDeepLinkEnvelope) => callback(args)
+    onDeepLink: (callback: (args: SandboxUiQueuedDeepLinkEnvelope) => void) => {
+      const listener = (_event: unknown, args: SandboxUiQueuedDeepLinkEnvelope) => callback(args)
       ipcRenderer.on('sandboxUi:deepLink', listener)
       return () => ipcRenderer.off('sandboxUi:deepLink', listener)
+    },
+    onSessionInvalidated: (callback: (event: SandboxUiSessionInvalidation) => void) => {
+      const listener = (_event: unknown, payload: unknown) => {
+        const event = parseSandboxUiSessionInvalidation(payload)
+        if (event) callback(event)
+      }
+      ipcRenderer.on('sandboxUi:sessionInvalidated', listener)
+      return () => ipcRenderer.off('sandboxUi:sessionInvalidated', listener)
     },
     onReleased: (callback: (args: SandboxUiReleasedEvent) => void) => {
       const listener = (_event: unknown, args: SandboxUiReleasedEvent) => callback(args)

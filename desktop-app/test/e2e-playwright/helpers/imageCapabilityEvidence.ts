@@ -57,6 +57,13 @@ export const FIXTURE_RESPONSE_KIND = {
   // delivered.
   documentReadRequested: 'document-read-requested',
   documentAnswer: 'document-answer',
+  // Attachment save: discovery asks for `clerum__gfs_accessible`, the save asks
+  // for `clerum__gfs_save_attachment`, the answer reports its outcome, and the
+  // absent row proves the save tool was not offered on a turn without bytes.
+  attachmentSaveDiscoveryRequested: 'attachment-save-discovery-requested',
+  attachmentSaveRequested: 'attachment-save-requested',
+  attachmentSaveAnswer: 'attachment-save-answer',
+  attachmentSaveToolAbsent: 'attachment-save-tool-absent',
 } as const
 
 /**
@@ -80,11 +87,18 @@ export const FIXTURE_REJECTION_REASONS: readonly string[] = Object.freeze([
   'image-tile-grid-mismatch',
   'image-pixel-not-a-tile-color',
   'document-byte-length-malformed',
+  'document-reader-unavailable',
+  'document-reader-unsupported',
   'document-tool-result-count',
   'document-tool-output-malformed',
   'document-tool-output-unreadable',
   'document-page-range-malformed',
   'document-stream-unsupported',
+  'save-tool-output-malformed',
+  'save-folder-not-unique',
+  'save-folder-beyond-first-page',
+  'save-attachment-line-missing',
+  'save-write-tools-missing',
 ])
 
 /** The fixture's text-only answer. It names no image and no color. */
@@ -292,6 +306,8 @@ export interface FixtureProviderAttempt {
   /** Digest of the exact PNG bytes that reached the wire, or null when none did. */
   imageSha256: string | null
   responseKind: string
+  /** Which offered Host reader the fixture asked for. Present only on document rows. */
+  documentReader?: 'text' | 'pdf' | 'xlsx'
   /**
    * Digest of the document text that reached the wire in a tool-result message.
    * The fixture omits the field on image rows, so it is `undefined` there and
@@ -304,12 +320,17 @@ export interface FixtureProviderAttempt {
    */
   documentByteLength?: number
   /**
-   * The page of the file the Host's read tool delivered. Present only on the
-   * answer row, so the oracle can hash exactly that slice of the file.
+   * The page of a text file the Host's read tool delivered. Present only on a
+   * text answer row, so the oracle can hash exactly that slice of the file.
    */
   byteRange?: { offset: number; length: number }
-  /** Whether the Host delivered less than the whole file. Answer row only. */
+  /** Whether the Host delivered less than the whole text file. Text answer row only. */
   truncated?: boolean
+  /**
+   * Outcome of the save the fixture asked for: `success`, or the exact redacted
+   * mutation failure the Host returned. Present only on the save-answer row.
+   */
+  saveOutcome?: string
   /** One of {@link FIXTURE_REJECTION_REASONS}. Present only on rejected rows. */
   reason?: string
 }
@@ -394,6 +415,23 @@ function requireAttemptRow(value: unknown, index: number, source: string): Fixtu
 
   const row: FixtureProviderAttempt = { model, imageSha256, responseKind }
 
+  // Present on every document row and on no other row.
+  if (
+    responseKind === FIXTURE_RESPONSE_KIND.documentReadRequested ||
+    responseKind === FIXTURE_RESPONSE_KIND.documentAnswer
+  ) {
+    const documentReader = value.documentReader
+    if (documentReader !== 'text' && documentReader !== 'pdf' && documentReader !== 'xlsx') {
+      throw new Error(
+        `${source}: attempts[${index}].documentReader must be text, pdf or xlsx on a ` +
+          `${responseKind} row`
+      )
+    }
+    row.documentReader = documentReader
+  } else if ('documentReader' in value) {
+    throw new Error(`${source}: attempts[${index}].documentReader is only valid on a document row`)
+  }
+
   // Present on every rejected row and on no other row.
   if (responseKind === FIXTURE_RESPONSE_KIND.rejected) {
     const reason = value.reason
@@ -412,25 +450,53 @@ function requireAttemptRow(value: unknown, index: number, source: string): Fixtu
 
   // Present on every answer row and on no other row.
   if (responseKind === FIXTURE_RESPONSE_KIND.documentAnswer) {
-    const byteRange = value.byteRange
-    if (!isRecord(byteRange) || !isByteCount(byteRange.offset) || !isByteCount(byteRange.length)) {
+    if (row.documentReader === 'text') {
+      const byteRange = value.byteRange
+      if (
+        !isRecord(byteRange) ||
+        !isByteCount(byteRange.offset) ||
+        !isByteCount(byteRange.length)
+      ) {
+        throw new Error(
+          `${source}: attempts[${index}].byteRange must be { offset, length } of non-negative ` +
+            `integers on a text ${FIXTURE_RESPONSE_KIND.documentAnswer} row`
+        )
+      }
+      if (typeof value.truncated !== 'boolean') {
+        throw new Error(
+          `${source}: attempts[${index}].truncated must be a boolean on a ` +
+            `text ${FIXTURE_RESPONSE_KIND.documentAnswer} row`
+        )
+      }
+      row.byteRange = { offset: byteRange.offset, length: byteRange.length }
+      row.truncated = value.truncated
+    } else if ('byteRange' in value || 'truncated' in value) {
       throw new Error(
-        `${source}: attempts[${index}].byteRange must be { offset, length } of non-negative ` +
-          `integers on a ${FIXTURE_RESPONSE_KIND.documentAnswer} row`
-      )
-    }
-    if (typeof value.truncated !== 'boolean') {
-      throw new Error(
-        `${source}: attempts[${index}].truncated must be a boolean on a ` +
+        `${source}: attempts[${index}].byteRange and truncated are only valid on a text ` +
           `${FIXTURE_RESPONSE_KIND.documentAnswer} row`
       )
     }
-    row.byteRange = { offset: byteRange.offset, length: byteRange.length }
-    row.truncated = value.truncated
   } else if ('byteRange' in value || 'truncated' in value) {
     throw new Error(
       `${source}: attempts[${index}].byteRange and truncated are only valid on a ` +
         `${FIXTURE_RESPONSE_KIND.documentAnswer} row`
+    )
+  }
+
+  // Present on every save-answer row and on no other row.
+  if (responseKind === FIXTURE_RESPONSE_KIND.attachmentSaveAnswer) {
+    const saveOutcome = value.saveOutcome
+    if (typeof saveOutcome !== 'string' || !saveOutcome) {
+      throw new Error(
+        `${source}: attempts[${index}].saveOutcome must be a non-empty string on a ` +
+          `${FIXTURE_RESPONSE_KIND.attachmentSaveAnswer} row`
+      )
+    }
+    row.saveOutcome = saveOutcome
+  } else if ('saveOutcome' in value) {
+    throw new Error(
+      `${source}: attempts[${index}].saveOutcome is only valid on a ` +
+        `${FIXTURE_RESPONSE_KIND.attachmentSaveAnswer} row`
     )
   }
 
@@ -618,12 +684,14 @@ export function appendedAttempts(
       current.model !== row.model ||
       current.imageSha256 !== row.imageSha256 ||
       current.responseKind !== row.responseKind ||
+      current.documentReader !== row.documentReader ||
       current.documentSha256 !== row.documentSha256 ||
       current.documentByteLength !== row.documentByteLength ||
       current.reason !== row.reason ||
       current.byteRange?.offset !== row.byteRange?.offset ||
       current.byteRange?.length !== row.byteRange?.length ||
-      current.truncated !== row.truncated
+      current.truncated !== row.truncated ||
+      current.saveOutcome !== row.saveOutcome
     ) {
       throw new Error(
         `[image-capabilities] ledger row ${index} changed between reads; the ledger must be append-only.`

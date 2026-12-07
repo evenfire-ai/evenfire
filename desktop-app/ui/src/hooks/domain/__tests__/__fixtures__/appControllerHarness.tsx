@@ -3,13 +3,23 @@ import { vi } from 'vitest'
 import { AgentTaskTrackerProvider } from '@contexts/AgentTaskTrackerContext'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { renderHook } from '@testing-library/react'
+import { buildLoginMethodsModel } from '../../../../../../src/browserSignInModel'
 import type {
   DesktopRuntimeConfigHandoffSelection,
   DesktopRuntimeConfigState,
+  LoginMethodsModel,
 } from '../../../../../../src/types'
+import { LOGIN_SCREEN_ROWS } from '../../../../../../testSupport/edgeContractRecords'
 import { useAppController } from '../../../useAppController'
 import { wrapLikeElectronIpc } from './ipcErrors'
 import { type MockClerum, installMockClerum } from './mockClerum'
+
+/** Main's model for the edge's recorded `password` answer: the password form, no provider. */
+function passwordFormModel(): LoginMethodsModel {
+  const row = LOGIN_SCREEN_ROWS.find(([label]) => label === 'password')
+  if (!row) throw new Error('LOGIN_SCREEN_ROWS has no "password" row')
+  return buildLoginMethodsModel(row[1], { linksAvailable: true })
+}
 
 /**
  * The single `window.clerum` bridge for tests that boot the REAL coordinator
@@ -57,7 +67,9 @@ function createDeferred<T>(): Deferred<T> {
 }
 
 function createSessionState(authenticated: boolean, me = HARNESS_ME) {
-  return authenticated ? { authenticated: true, me } : { authenticated: false, me: null }
+  return authenticated
+    ? { authenticated: true, me, sessionGeneration: 1 }
+    : { authenticated: false, me: null, sessionGeneration: 1 }
 }
 
 function createCatalog(agentNames: string[]) {
@@ -332,6 +344,15 @@ export function extendMockClerumForAppController(
       onDesktopSetupToken: vi.fn(() => () => undefined),
       onDesktopEnvironmentSetup,
       onExternalLogout: vi.fn(() => () => undefined),
+      onSessionCleared: vi.fn(() => () => undefined),
+      // Browser sign-in (design §10.1): the password form, as main builds it from the edge's
+      // recorded answer, and no attempt.
+      getLoginMethods: vi.fn(async () => ({ model: passwordFormModel(), generation: 0 })),
+      getBrowserSignInState: vi.fn(async () => ({ attemptId: null, phase: 'idle' })),
+      onBrowserSignInChanged: vi.fn(() => () => undefined),
+      startBrowserSignIn: vi.fn(),
+      cancelBrowserSignIn: vi.fn(),
+      acknowledgeBrowserSignInResult: vi.fn(),
     },
     team: {
       list: vi.fn(async () => teamDirectoryPayload),

@@ -1,9 +1,11 @@
 // @vitest-environment jsdom
-import { useRef, useState } from 'react'
+import { StrictMode, useRef, useState } from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { QueryClient, QueryClientProvider, focusManager } from '@tanstack/react-query'
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { GfsActionHost } from '@components/GfsActionHost'
 import { FOLDER_HOVER_EXPAND_DELAY_MS } from '@constants/gfsBrowser'
+import { desktopQueryKeys } from '@hooks/domain/queryKeys'
 import { useGfsBrowserController } from '@hooks/domain/useGfsBrowserController'
 import { desktopQueryDefaults } from '@lib/queryClient'
 import { activeWorkspaceTab, openFilesTab } from '@lib/workspaceTabs'
@@ -12,14 +14,23 @@ import {
   accessibleResource,
   childView,
   downloadResult,
+  gfsRouteFailureMessage,
   listAccessiblePage,
   listChildrenPage,
+  moveResourceReceipt,
+  resolveResource,
+  resolvedDirectory,
   resolvedFile,
 } from '@/gfs/__fixtures__/gfsProducerFixtures'
+import {
+  appServiceAffordanceProducer,
+  heldPermissionResponse,
+} from '@/gfs/__fixtures__/permissionProducerFixtures'
 // ── drag-and-drop (rev-2 D1) ─────────────────────────────────────────────────
 
 import { GfsDragSessionProvider, useGfsDragSession } from '@/gfs/dragSession'
 import { FileExplorerTree } from '..'
+import { isMenuItemEnabled } from '../../../../test/gfsMenuItemState'
 
 function SessionProbe({ onApi }: { onApi: (api: ReturnType<typeof useGfsDragSession>) => void }) {
   onApi(useGfsDragSession())
@@ -28,14 +39,15 @@ function SessionProbe({ onApi }: { onApi: (api: ReturnType<typeof useGfsDragSess
 
 // useGfsBrowserController only reads { isAuthenticated, me, runtimeConfigState }
 // from AuthContext. Mock just those so the tree's controller instance stands up
-// without the full provider tree.
-vi.mock('@contexts/AuthContext', () => ({
-  useAuthContext: () => ({
-    isAuthenticated: true,
-    me: { id: 'user-1', teamId: 'team-1' },
-    runtimeConfigState: { envKey: 'test' },
-  }),
+// without the full provider tree. The mutable team lets the ownership tests
+// exercise a same-principal team switch during an in-flight Move.
+const mockAuthContext = vi.hoisted(() => ({
+  isAuthenticated: true,
+  me: { id: 'user-1', teamId: 'team-1' },
+  runtimeConfigState: { envKey: 'test' },
+  sessionGeneration: 7,
 }))
+vi.mock('@contexts/AuthContext', () => ({ useAuthContext: () => mockAuthContext }))
 
 // T1: every `window.clerum.gfs.*` value below is produced by the REAL main-process
 // producer (`GfsClient` in desktop-app/src, run through its transport seam and the
@@ -49,12 +61,14 @@ type Producers = {
   listAccessible?: (drive?: string, cursor?: string) => Promise<unknown>
   listChildren?: (resourceId: string, drive?: string, cursor?: string) => Promise<unknown>
   download?: (uri: string) => Promise<unknown>
+  getSessionGeneration?: () => Promise<number>
 }
 
 function installClerum(producers: Producers) {
   Object.defineProperty(window, 'clerum', {
     configurable: true,
     value: {
+      auth: { getSessionGeneration: producers.getSessionGeneration ?? vi.fn(async () => 7) },
       gfs: {
         listAccessible: producers.listAccessible ?? vi.fn(async () => listAccessiblePage([])),
         listChildren: producers.listChildren ?? vi.fn(async () => listChildrenPage([])),
@@ -66,21 +80,29 @@ function installClerum(producers: Producers) {
   })
 }
 
-function renderTree(props: Partial<Parameters<typeof FileExplorerTree>[0]> = {}) {
+function renderTree(
+  props: Partial<Parameters<typeof FileExplorerTree>[0]> = {},
+  productionQueryDefaults = false
+) {
   const onOpenFolder = props.onOpenFolder ?? vi.fn()
   const onOpenPreview = props.onOpenPreview ?? vi.fn()
   const pushToast = props.pushToast ?? vi.fn()
-  const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+  const queryClient = new QueryClient(
+    productionQueryDefaults
+      ? { defaultOptions: desktopQueryDefaults }
+      : { defaultOptions: { queries: { retry: false } } }
+  )
   render(
     <QueryClientProvider client={queryClient}>
       <FileExplorerTree
         onOpenFolder={onOpenFolder}
         onOpenPreview={onOpenPreview}
         pushToast={pushToast}
+        onVisibleExpandedFoldersChange={props.onVisibleExpandedFoldersChange}
       />
     </QueryClientProvider>
   )
-  return { onOpenFolder, onOpenPreview, pushToast }
+  return { onOpenFolder, onOpenPreview, pushToast, queryClient }
 }
 
 beforeEach(() => {
@@ -95,9 +117,43 @@ beforeEach(() => {
 afterEach(() => {
   cleanup()
   vi.restoreAllMocks()
+  mockAuthContext.me = { id: 'user-1', teamId: 'team-1' }
+  mockAuthContext.sessionGeneration = 7
 })
 
 describe('FileExplorerTree — lazy fetch and expand/collapse', () => {
+  it('keeps the sidebar empty node during a cached-empty root refetch', async () => {
+    const emptyPage = await listAccessiblePage([])
+    let resolveRefetch!: (page: Awaited<ReturnType<typeof listAccessiblePage>>) => void
+    const refetchPage = new Promise<Awaited<ReturnType<typeof listAccessiblePage>>>(resolve => {
+      resolveRefetch = resolve
+    })
+    const listAccessible = vi
+      .fn()
+      .mockResolvedValueOnce(emptyPage)
+      .mockImplementationOnce(() => refetchPage)
+    installClerum({ listAccessible })
+
+    const { queryClient } = renderTree({}, true)
+    const emptyState = await screen.findByText('No shared files yet.')
+    const accessibleKey = desktopQueryKeys.gfsAccessible('test:user-1:team-1', 'main', 7)
+
+    act(() => {
+      void queryClient.invalidateQueries({ exact: true, queryKey: accessibleKey })
+    })
+    await waitFor(() => {
+      expect(listAccessible).toHaveBeenCalledTimes(2)
+      expect(queryClient.getQueryState(accessibleKey)?.fetchStatus).toBe('fetching')
+    })
+
+    expect(emptyState.isConnected).toBe(true)
+    expect(screen.getByText('No shared files yet.')).toBe(emptyState)
+    expect(screen.queryByRole('status', { name: 'Loading files…' })).toBeNull()
+
+    await act(async () => resolveRefetch(emptyPage))
+    expect(emptyState.isConnected).toBe(true)
+  })
+
   it('does not fetch a folder before it is expanded, then loads and hides its children', async () => {
     const listChildren = vi.fn(async () =>
       listChildrenPage([childView('sub-1', 'Sub', 'directory'), childView('r-1', 'r.md', 'file')])
@@ -124,6 +180,232 @@ describe('FileExplorerTree — lazy fetch and expand/collapse', () => {
     // Collapsing hides the children again (a container is collapsible at any level).
     fireEvent.click(screen.getByRole('button', { name: 'Collapse Reports' }))
     expect(screen.queryByRole('button', { name: 'Sub' })).toBeNull()
+  })
+})
+
+describe('FileExplorerTree — expanded folders on screen', () => {
+  it('reports the expanded, rendered folders in screen order, and none once collapsed or unmounted', async () => {
+    const listChildren = vi.fn(async (resourceId: string) =>
+      resourceId === 'alpha'
+        ? listChildrenPage([
+            childView('alpha-sub', 'Sub', 'directory', { parentResourceId: 'alpha' }),
+          ])
+        : listChildrenPage([])
+    )
+    installClerum({
+      listAccessible: vi.fn(async () =>
+        listAccessiblePage([
+          accessibleResource('beta', 'Beta', 'directory'),
+          accessibleResource('alpha', 'Alpha', 'directory'),
+        ])
+      ),
+      listChildren,
+    })
+    const onVisibleExpandedFoldersChange = vi.fn()
+    renderTree({ onVisibleExpandedFoldersChange })
+    const last = () => onVisibleExpandedFoldersChange.mock.calls.at(-1)?.[0]
+
+    await screen.findByRole('button', { name: 'Alpha' })
+    fireEvent.click(screen.getByRole('button', { name: 'Expand Beta' }))
+    await waitFor(() => expect(last()).toEqual(['gfs://main/beta']))
+    fireEvent.click(screen.getByRole('button', { name: 'Expand Alpha' }))
+    fireEvent.click(await screen.findByRole('button', { name: 'Expand Sub' }))
+    // Alpha sorts above Beta, and its expanded child sits between them.
+    await waitFor(() =>
+      expect(last()).toEqual(['gfs://main/alpha', 'gfs://main/alpha-sub', 'gfs://main/beta'])
+    )
+
+    // Collapsing Alpha hides Sub too, though Sub is still marked expanded.
+    fireEvent.click(screen.getByRole('button', { name: 'Collapse Alpha' }))
+    await waitFor(() => expect(last()).toEqual(['gfs://main/beta']))
+
+    cleanup()
+    expect(last()).toEqual([])
+  })
+})
+
+// Nested grants on /Alpha and /Alpha/Beta render Beta twice: as a root and as
+// Alpha's child. Both copies share one `expandedIds` entry, and every rendered
+// copy must keep the folder published until the LAST copy goes away.
+describe('FileExplorerTree — a folder rendered twice under nested grants', () => {
+  type Rid = 'alpha' | 'beta' | 'gamma' | 'aaron'
+  const NAMES: Record<Rid, string> = {
+    aaron: 'Aaron',
+    alpha: 'Alpha',
+    beta: 'Beta',
+    gamma: 'Gamma',
+  }
+  const PATHS: Record<Rid, string> = {
+    aaron: '/Aaron',
+    alpha: '/Alpha',
+    beta: '/Alpha/Beta',
+    gamma: '/Alpha/Beta/Gamma',
+  }
+  const PARENT: Record<Rid, Rid | null> = { aaron: null, alpha: null, beta: 'alpha', gamma: 'beta' }
+  const uri = (rid: Rid) => `gfs://main/${rid}`
+
+  function installForest(server: {
+    roots: Rid[]
+    children: Partial<Record<Rid, Rid[]>>
+    failing?: boolean
+  }) {
+    const node = (rid: Rid) => ({ parentResourceId: PARENT[rid], path: PATHS[rid] })
+    const failure = gfsRouteFailureMessage(
+      client => client.listAccessible('session', { drive: 'main' }),
+      500,
+      { code: 'internal', message: 'discovery unavailable' }
+    )
+    installClerum({
+      listAccessible: vi.fn(async () => {
+        if (server.failing) throw new Error(await failure)
+        return listAccessiblePage(
+          server.roots.map(rid => accessibleResource(rid, NAMES[rid], 'directory', node(rid)))
+        )
+      }),
+      listChildren: vi.fn(async (resourceId: string) =>
+        listChildrenPage(
+          (server.children[resourceId as Rid] ?? []).map(rid =>
+            childView(rid, NAMES[rid], 'directory', node(rid))
+          )
+        )
+      ),
+    })
+  }
+
+  function renderForest(options: { strict?: boolean } = {}) {
+    const published: string[][] = []
+    const queryClient = new QueryClient({ defaultOptions: desktopQueryDefaults })
+    const tree = (
+      <QueryClientProvider client={queryClient}>
+        <FileExplorerTree
+          onOpenFolder={vi.fn()}
+          onOpenPreview={vi.fn()}
+          pushToast={vi.fn()}
+          onVisibleExpandedFoldersChange={uris => published.push(uris)}
+        />
+      </QueryClientProvider>
+    )
+    render(options.strict ? <StrictMode>{tree}</StrictMode> : tree)
+    return { published, last: () => published.at(-1) }
+  }
+
+  function refocusWindow() {
+    act(() => {
+      focusManager.setFocused(false)
+      focusManager.setFocused(true)
+    })
+  }
+
+  afterEach(() => focusManager.setFocused(undefined))
+
+  async function expandBothCopiesOfBeta(last: () => string[] | undefined) {
+    fireEvent.click(await screen.findByRole('button', { name: 'Expand Alpha' }))
+    await waitFor(() =>
+      expect(screen.getAllByRole('button', { name: 'Expand Beta' })).toHaveLength(2)
+    )
+    fireEvent.click(screen.getAllByRole('button', { name: 'Expand Beta' })[0]!)
+    await waitFor(() => expect(last()).toEqual([uri('alpha'), uri('beta')]))
+  }
+
+  it('keeps the root copy published after collapsing the ancestor of the child copy', async () => {
+    installForest({ roots: ['alpha', 'beta'], children: { alpha: ['beta'] } })
+    const { last } = renderForest()
+    await expandBothCopiesOfBeta(last)
+
+    fireEvent.click(screen.getByRole('button', { name: 'Collapse Alpha' }))
+
+    await waitFor(() => expect(screen.getAllByRole('button', { name: 'Beta' })).toHaveLength(1))
+    expect(last()).toEqual([uri('beta')])
+  })
+
+  it('keeps an expanded descendant of the surviving copy published', async () => {
+    installForest({ roots: ['alpha', 'beta'], children: { alpha: ['beta'], beta: ['gamma'] } })
+    const { last } = renderForest()
+    await expandBothCopiesOfBeta(last)
+    await waitFor(() =>
+      expect(screen.getAllByRole('button', { name: 'Expand Gamma' })).toHaveLength(2)
+    )
+    fireEvent.click(screen.getAllByRole('button', { name: 'Expand Gamma' })[0]!)
+    await waitFor(() => expect(last()).toEqual([uri('alpha'), uri('beta'), uri('gamma')]))
+
+    fireEvent.click(screen.getByRole('button', { name: 'Collapse Alpha' }))
+
+    await waitFor(() => expect(screen.getAllByRole('button', { name: 'Gamma' })).toHaveLength(1))
+    expect(last()).toEqual([uri('beta'), uri('gamma')])
+  })
+
+  it('follows roots that shift position, and a root that takes over a removed root’s index', async () => {
+    const server = { roots: ['alpha', 'beta'] as Rid[], children: { alpha: ['beta'] as Rid[] } }
+    installForest(server)
+    const { last } = renderForest()
+    await expandBothCopiesOfBeta(last)
+
+    // A new grant sorts above every expanded root and shifts their positions.
+    server.roots = ['aaron', 'alpha', 'beta']
+    refocusWindow()
+    await screen.findByRole('button', { name: 'Aaron' })
+    await waitFor(() => expect(last()).toEqual([uri('alpha'), uri('beta')]))
+
+    // Revoking Alpha unmounts Beta's child copy in the same commit that moves
+    // the root copy of Beta into Alpha's old index.
+    server.roots = ['aaron', 'beta']
+    refocusWindow()
+    await waitFor(() => expect(screen.queryByRole('button', { name: 'Alpha' })).toBeNull())
+    await waitFor(() => expect(last()).toEqual([uri('beta')]))
+  })
+
+  it('publishes a folder once however many copies of it are expanded', async () => {
+    installForest({ roots: ['alpha', 'beta'], children: { alpha: ['beta'] } })
+    const { published, last } = renderForest()
+    await expandBothCopiesOfBeta(last)
+
+    expect(last()).toEqual([uri('alpha'), uri('beta')])
+    for (const list of published) expect(new Set(list).size).toBe(list.length)
+  })
+
+  it('publishes nothing while a failed focus refetch hides the forest, and the list once it recovers', async () => {
+    const server = {
+      roots: ['alpha', 'beta'] as Rid[],
+      children: { alpha: ['beta'] as Rid[] },
+      failing: false,
+    }
+    installForest(server)
+    const { last } = renderForest()
+    await expandBothCopiesOfBeta(last)
+
+    server.failing = true
+    refocusWindow()
+    await waitFor(() => expect(screen.queryByRole('tree', { name: 'Shared files' })).toBeNull())
+    await waitFor(() => expect(last()).toEqual([]))
+
+    server.failing = false
+    refocusWindow()
+    await screen.findByRole('tree', { name: 'Shared files' })
+    await waitFor(() => expect(last()).toEqual([uri('alpha'), uri('beta')]))
+  })
+
+  it('drops the folder once every copy of it collapses', async () => {
+    installForest({ roots: ['alpha', 'beta'], children: { alpha: ['beta'] } })
+    const { last } = renderForest()
+    await expandBothCopiesOfBeta(last)
+
+    fireEvent.click(screen.getAllByRole('button', { name: 'Collapse Beta' })[1]!)
+
+    await waitFor(() =>
+      expect(screen.getAllByRole('button', { name: 'Expand Beta' })).toHaveLength(2)
+    )
+    expect(last()).toEqual([uri('alpha')])
+  })
+
+  it('keeps the root copy published under StrictMode effect replays', async () => {
+    installForest({ roots: ['alpha', 'beta'], children: { alpha: ['beta'] } })
+    const { last } = renderForest({ strict: true })
+    await expandBothCopiesOfBeta(last)
+
+    fireEvent.click(screen.getByRole('button', { name: 'Collapse Alpha' }))
+
+    await waitFor(() => expect(screen.getAllByRole('button', { name: 'Beta' })).toHaveLength(1))
+    expect(last()).toEqual([uri('beta')])
   })
 })
 
@@ -752,6 +1034,7 @@ function installDndClerum(producers: DndProducers) {
   Object.defineProperty(window, 'clerum', {
     configurable: true,
     value: {
+      auth: { getSessionGeneration: producers.getSessionGeneration ?? vi.fn(async () => 7) },
       gfs: {
         listAccessible: producers.listAccessible ?? vi.fn(async () => listAccessiblePage([])),
         listChildren: producers.listChildren ?? vi.fn(async () => listChildrenPage([])),
@@ -786,21 +1069,1163 @@ function renderTreeWithSession(props: Partial<Parameters<typeof FileExplorerTree
   const onOpenPreview = props.onOpenPreview ?? vi.fn()
   const pushToast = props.pushToast ?? vi.fn()
   const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } })
-  render(
+  let treeMounted = true
+  const tree = () => (
     <QueryClientProvider client={queryClient}>
       <GfsDragSessionProvider>
-        <FileExplorerTree
-          onOpenFolder={onOpenFolder}
-          onOpenPreview={onOpenPreview}
+        <GfsActionHost
           pushToast={pushToast}
-        />
+          refreshFilesLocation={() => undefined}
+          onActionOpenChange={() => undefined}
+        >
+          {treeMounted ? (
+            <FileExplorerTree
+              onOpenFolder={onOpenFolder}
+              onOpenPreview={onOpenPreview}
+              pushToast={pushToast}
+            />
+          ) : null}
+        </GfsActionHost>
       </GfsDragSessionProvider>
     </QueryClientProvider>
   )
-  return { onOpenFolder, onOpenPreview, pushToast }
+  const rendered = render(tree())
+  return {
+    onOpenFolder,
+    onOpenPreview,
+    pushToast,
+    queryClient,
+    rerender: () => rendered.rerender(tree()),
+    /** Unmounts the tree alone, as collapsing the sidebar does; the host stays. */
+    unmountTree: () => {
+      treeMounted = false
+      rendered.rerender(tree())
+    },
+    unmount: rendered.unmount,
+  }
 }
 
+describe('FileExplorerTree — explicit Move permission retry', () => {
+  const sourceResourceId = 'file-a'
+  const sourceParentId = 'source-parent'
+  const movedSourceParentId = 'source-parent-b'
+  const destinationAId = 'archive-a'
+  const destinationBId = 'archive-b'
+  const sessionScope = 'test:user-1:team-1'
+
+  async function openMoveDialog() {
+    const row = await screen.findByRole('button', { name: 'report.txt' })
+    fireEvent.keyDown(row, { key: 'F10', shiftKey: true })
+    const menu = await screen.findByRole('menu', { name: 'Actions for report.txt' })
+    const move = await within(menu).findByRole('menuitem', { name: 'Move to' })
+    await waitFor(() => expect(isMenuItemEnabled(move)).toBe(true))
+    fireEvent.click(move)
+    return screen.findByRole('dialog', { name: 'Move file report.txt' })
+  }
+
+  function accessibleRows(parentResourceId = sourceParentId) {
+    return listAccessiblePage([
+      accessibleResource(sourceResourceId, 'report.txt', 'file', {
+        parentResourceId,
+        path: '/Team/report.txt',
+        version: 4,
+        permissions: ['read'],
+      }),
+      accessibleResource(destinationAId, 'Archive A', 'directory', {
+        permissions: ['read', 'write'],
+      }),
+      accessibleResource(destinationBId, 'Archive B', 'directory', {
+        permissions: ['read', 'write'],
+      }),
+    ])
+  }
+
+  /**
+   * The bits the row menu already read for the source folder, from the real
+   * producer, so the gated reads the test counts start after the menu opened Move.
+   */
+  async function seedMenuSourceParentBits(queryClient: QueryClient) {
+    const produce = appServiceAffordanceProducer(async () =>
+      heldPermissionResponse(['read', 'write', 'delete'])
+    )
+    queryClient.setQueryData(
+      desktopQueryKeys.gfsAffordances(sessionScope, sourceParentId, 'main', 7),
+      await produce(sourceParentId)
+    )
+  }
+
+  /** Every close path of a running host Move is disabled, and trying them keeps it open. */
+  async function expectMoveCloseLocked(dialog: HTMLElement) {
+    const close = within(dialog).getByRole<HTMLButtonElement>('button', {
+      name: 'Close move dialog',
+    })
+    const cancel = within(dialog).getByRole<HTMLButtonElement>('button', { name: 'Cancel' })
+    // The host's running phase renders after the gated producer was entered.
+    await waitFor(() => expect(close.disabled).toBe(true))
+    expect(cancel.disabled).toBe(true)
+    fireEvent.click(close)
+    fireEvent.click(cancel)
+    fireEvent.mouseDown(dialog.parentElement!)
+    expect(screen.getByRole('dialog', { name: 'Move file report.txt' })).toBe(dialog)
+  }
+
+  async function resolveSource() {
+    return resolveResource(
+      resolvedFile(sourceResourceId, 'report.txt', {
+        parentResourceId: sourceParentId,
+        version: 4,
+      })
+    )
+  }
+
+  it.each([
+    [
+      'disables closing while the source resolve is pending and still dispatches the Move once',
+      'dialog closes',
+    ],
+    [
+      'does not dispatch explicit Move after the destination changes while source resolve is pending',
+      'destination changes',
+    ],
+  ] as const)('%s', async (_title, ownerChange) => {
+    let finishResolve!: () => void
+    let markResolveStarted!: () => void
+    const resolveStarted = new Promise<void>(resolve => {
+      markResolveStarted = resolve
+    })
+    const resolveGate = new Promise<void>(resolve => {
+      finishResolve = resolve
+    })
+    const resolved = await resolveSource()
+    const resolve = vi.fn(async () => {
+      markResolveStarted()
+      await resolveGate
+      return resolved
+    })
+    const moveResource = vi.fn(async () => moveResourceReceipt(sourceResourceId, destinationAId, 5))
+    installDndClerum({
+      listAccessible: vi.fn(async () => accessibleRows()),
+      affordances: appServiceAffordanceProducer(async () =>
+        heldPermissionResponse(['read', 'write', 'delete'])
+      ),
+      resolve,
+      moveResource,
+    })
+    const { pushToast, queryClient } = renderTreeWithSession()
+
+    try {
+      const dialog = await openMoveDialog()
+      await fireEvent.click(await within(dialog).findByRole('button', { name: 'Archive A' }))
+      fireEvent.click(within(dialog).getByRole('button', { name: 'Move here (Archive A)' }))
+      await resolveStarted
+
+      if (ownerChange === 'dialog closes') {
+        // The host already runs the Move: a close cannot recall it, so no
+        // close path is offered.
+        await expectMoveCloseLocked(dialog)
+      } else {
+        await fireEvent.click(await within(dialog).findByRole('button', { name: 'Archive B' }))
+      }
+
+      await act(async () => {
+        finishResolve()
+        await resolveGate
+      })
+
+      if (ownerChange === 'dialog closes') {
+        await waitFor(() =>
+          expect(pushToast).toHaveBeenCalledWith('Moved report.txt to Archive A', 'success')
+        )
+        expect(moveResource).toHaveBeenCalledTimes(1)
+        expect(moveResource).toHaveBeenCalledWith(
+          sourceResourceId,
+          destinationAId,
+          'main',
+          4,
+          undefined,
+          7
+        )
+      } else {
+        await waitFor(() => expect(moveResource).not.toHaveBeenCalled())
+      }
+      if (ownerChange === 'destination changes') {
+        expect(
+          await within(dialog).findByRole('button', { name: 'Move here (Archive B)' })
+        ).toBeTruthy()
+      }
+    } finally {
+      queryClient.clear()
+    }
+  })
+
+  it('preserves a changed destination and reports the captured Move result once', async () => {
+    let finishMove!: () => void
+    let markMoveStarted!: () => void
+    const moveStarted = new Promise<void>(resolve => {
+      markMoveStarted = resolve
+    })
+    const moveGate = new Promise<void>(resolve => {
+      finishMove = resolve
+    })
+    const resolved = await resolveSource()
+    const moveResource = vi.fn(async () => {
+      markMoveStarted()
+      await moveGate
+      return moveResourceReceipt(sourceResourceId, destinationAId, 5)
+    })
+    const listAccessible = vi.fn(async () => accessibleRows())
+    installDndClerum({
+      listAccessible,
+      affordances: appServiceAffordanceProducer(async () =>
+        heldPermissionResponse(['read', 'write', 'delete'])
+      ),
+      resolve: vi.fn(async () => resolved),
+      moveResource,
+    })
+    const { pushToast, queryClient } = renderTreeWithSession()
+    const oldScopeChildren = desktopQueryKeys.gfsChildren(sessionScope, sourceParentId, 'main', 7)
+    queryClient.setQueryData(oldScopeChildren, { marker: 'captured source cache' })
+
+    try {
+      const dialog = await openMoveDialog()
+      await fireEvent.click(await within(dialog).findByRole('button', { name: 'Archive A' }))
+      fireEvent.click(within(dialog).getByRole('button', { name: 'Move here (Archive A)' }))
+      await moveStarted
+
+      await fireEvent.click(await within(dialog).findByRole('button', { name: 'Archive B' }))
+      await act(async () => {
+        finishMove()
+        await moveGate
+      })
+
+      expect(await screen.findByRole('button', { name: 'Move here (Archive B)' })).toBeTruthy()
+      await waitFor(() =>
+        expect(pushToast).toHaveBeenCalledWith('Moved report.txt to Archive A', 'success')
+      )
+      expect(pushToast).toHaveBeenCalledTimes(1)
+      expect(moveResource).toHaveBeenCalledWith(
+        sourceResourceId,
+        destinationAId,
+        'main',
+        4,
+        undefined,
+        7
+      )
+      expect(queryClient.getQueryState(oldScopeChildren)?.isInvalidated).toBe(true)
+    } finally {
+      queryClient.clear()
+    }
+  })
+
+  it('disables closing while the PATCH is in flight and still reports the Move', async () => {
+    let finishMove!: () => void
+    let markMoveStarted!: () => void
+    const moveStarted = new Promise<void>(resolve => {
+      markMoveStarted = resolve
+    })
+    const moveGate = new Promise<void>(resolve => {
+      finishMove = resolve
+    })
+    const resolved = await resolveSource()
+    const moveResource = vi.fn(async () => {
+      markMoveStarted()
+      await moveGate
+      return moveResourceReceipt(sourceResourceId, destinationAId, 5)
+    })
+    installDndClerum({
+      listAccessible: vi.fn(async () => accessibleRows()),
+      affordances: appServiceAffordanceProducer(async () =>
+        heldPermissionResponse(['read', 'write', 'delete'])
+      ),
+      resolve: vi.fn(async () => resolved),
+      moveResource,
+    })
+    const { pushToast, queryClient } = renderTreeWithSession()
+
+    try {
+      const dialog = await openMoveDialog()
+      await fireEvent.click(await within(dialog).findByRole('button', { name: 'Archive A' }))
+      fireEvent.click(within(dialog).getByRole('button', { name: 'Move here (Archive A)' }))
+      await moveStarted
+      await expectMoveCloseLocked(dialog)
+
+      await act(async () => {
+        finishMove()
+        await moveGate
+      })
+
+      await waitFor(() =>
+        expect(vi.mocked(pushToast).mock.calls.map(([message]) => message)).toEqual([
+          'Moved report.txt to Archive A',
+        ])
+      )
+      expect(moveResource).toHaveBeenCalledTimes(1)
+      await waitFor(() =>
+        expect(screen.queryByRole('dialog', { name: 'Move file report.txt' })).toBeNull()
+      )
+    } finally {
+      queryClient.clear()
+    }
+  })
+
+  it('suppresses same-tuple old-generation Sidebar Move cache and presentation effects', async () => {
+    let sessionGeneration = 7
+    let finishMove!: () => void
+    let markMoveStarted!: () => void
+    const moveStarted = new Promise<void>(resolve => {
+      markMoveStarted = resolve
+    })
+    const moveGate = new Promise<void>(resolve => {
+      finishMove = resolve
+    })
+    const resolved = await resolveSource()
+    const moveReceipt = await moveResourceReceipt(sourceResourceId, destinationAId, 5)
+    const moveResource = vi.fn(async () => {
+      markMoveStarted()
+      await moveGate
+      return moveReceipt
+    })
+    installDndClerum({
+      getSessionGeneration: vi.fn(async () => sessionGeneration),
+      listAccessible: vi.fn(async () => accessibleRows()),
+      affordances: appServiceAffordanceProducer(async () =>
+        heldPermissionResponse(['read', 'write', 'delete'])
+      ),
+      resolve: vi.fn(async () => resolved),
+      moveResource,
+    })
+    const { pushToast, queryClient } = renderTreeWithSession()
+    const invalidateQueries = vi.spyOn(queryClient, 'invalidateQueries')
+    const oldScopeChildren = desktopQueryKeys.gfsChildren(sessionScope, sourceParentId, 'main', 7)
+    queryClient.setQueryData(oldScopeChildren, { marker: 'captured source cache' })
+
+    try {
+      const dialog = await openMoveDialog()
+      await fireEvent.click(await within(dialog).findByRole('button', { name: 'Archive A' }))
+      fireEvent.click(within(dialog).getByRole('button', { name: 'Move here (Archive A)' }))
+      await moveStarted
+      invalidateQueries.mockClear()
+      sessionGeneration += 1
+
+      await act(async () => {
+        finishMove()
+        await moveGate
+      })
+
+      await waitFor(() =>
+        expect(screen.queryByRole('dialog', { name: 'Move file report.txt' })).toBeNull()
+      )
+      expect(moveResource).toHaveBeenCalledTimes(1)
+      expect(moveResource).toHaveBeenCalledWith(
+        sourceResourceId,
+        destinationAId,
+        'main',
+        4,
+        undefined,
+        7
+      )
+      expect(pushToast).not.toHaveBeenCalled()
+      expect(invalidateQueries).not.toHaveBeenCalled()
+      expect(queryClient.getQueryState(oldScopeChildren)?.isInvalidated).toBe(false)
+    } finally {
+      finishMove()
+      queryClient.clear()
+    }
+  })
+
+  it('suppresses a captured result after a same-principal team switch and scopes convergence', async () => {
+    let finishMove!: () => void
+    let markMoveStarted!: () => void
+    const moveStarted = new Promise<void>(resolve => {
+      markMoveStarted = resolve
+    })
+    const moveGate = new Promise<void>(resolve => {
+      finishMove = resolve
+    })
+    const resolved = await resolveSource()
+    const moveResource = vi.fn(async () => {
+      markMoveStarted()
+      await moveGate
+      return moveResourceReceipt(sourceResourceId, destinationAId, 5)
+    })
+    const listAccessible = vi.fn(async () => accessibleRows())
+    installDndClerum({
+      listAccessible,
+      affordances: appServiceAffordanceProducer(async () =>
+        heldPermissionResponse(['read', 'write', 'delete'])
+      ),
+      resolve: vi.fn(async () => resolved),
+      moveResource,
+    })
+    const { pushToast, queryClient, rerender } = renderTreeWithSession()
+    const oldScopeChildren = desktopQueryKeys.gfsChildren(sessionScope, sourceParentId, 'main', 7)
+    const newScopeAccessible = desktopQueryKeys.gfsAccessible('test:user-1:team-2', 'main', 7)
+    const newScopeChildren = desktopQueryKeys.gfsChildren(
+      'test:user-1:team-2',
+      sourceParentId,
+      'main',
+      7
+    )
+
+    try {
+      const dialog = await openMoveDialog()
+      await fireEvent.click(await within(dialog).findByRole('button', { name: 'Archive A' }))
+      fireEvent.click(within(dialog).getByRole('button', { name: 'Move here (Archive A)' }))
+      await moveStarted
+
+      mockAuthContext.me = { id: 'user-1', teamId: 'team-2' }
+      rerender()
+      await waitFor(() => expect(queryClient.getQueryData(newScopeAccessible)).toBeDefined())
+      // A running Move cannot be recalled: its dialog stays until it settles.
+      expect(screen.getByRole('dialog', { name: 'Move file report.txt' })).toBe(dialog)
+      queryClient.setQueryData(oldScopeChildren, { marker: 'old team cache' })
+      queryClient.setQueryData(newScopeChildren, { marker: 'new team cache' })
+      await act(async () => {
+        finishMove()
+        await moveGate
+      })
+
+      await waitFor(() =>
+        expect(queryClient.getQueryState(oldScopeChildren)?.isInvalidated).toBe(true)
+      )
+      expect(queryClient.getQueryState(newScopeChildren)?.isInvalidated).toBe(false)
+      // The settled Move belongs to the old team: it closes without a result.
+      await waitFor(() =>
+        expect(screen.queryByRole('dialog', { name: 'Move file report.txt' })).toBeNull()
+      )
+      expect(pushToast).not.toHaveBeenCalledWith('Moved report.txt to Archive A', 'success')
+      expect(moveResource).toHaveBeenCalledTimes(1)
+    } finally {
+      queryClient.clear()
+    }
+  })
+
+  it('keeps captured cache convergence and presents the Move after the tree unmounts', async () => {
+    let finishMove!: () => void
+    let markMoveStarted!: () => void
+    const moveStarted = new Promise<void>(resolve => {
+      markMoveStarted = resolve
+    })
+    const moveGate = new Promise<void>(resolve => {
+      finishMove = resolve
+    })
+    const resolved = await resolveSource()
+    const moveResource = vi.fn(async () => {
+      markMoveStarted()
+      await moveGate
+      return moveResourceReceipt(sourceResourceId, destinationAId, 5)
+    })
+    installDndClerum({
+      listAccessible: vi.fn(async () => accessibleRows()),
+      affordances: appServiceAffordanceProducer(async () =>
+        heldPermissionResponse(['read', 'write', 'delete'])
+      ),
+      resolve: vi.fn(async () => resolved),
+      moveResource,
+    })
+    const { pushToast, queryClient, unmountTree } = renderTreeWithSession()
+    const oldScopeChildren = desktopQueryKeys.gfsChildren(sessionScope, sourceParentId, 'main', 7)
+    queryClient.setQueryData(oldScopeChildren, { marker: 'captured source cache' })
+
+    try {
+      const dialog = await openMoveDialog()
+      await fireEvent.click(await within(dialog).findByRole('button', { name: 'Archive A' }))
+      fireEvent.click(within(dialog).getByRole('button', { name: 'Move here (Archive A)' }))
+      await moveStarted
+      unmountTree()
+      expect(screen.queryByRole('tree', { name: 'Shared files' })).toBeNull()
+      // The dialog lives in the app-level host, not in the tree.
+      expect(screen.getByRole('dialog', { name: 'Move file report.txt' })).toBe(dialog)
+
+      await act(async () => {
+        finishMove()
+        await moveGate
+      })
+      await waitFor(() =>
+        expect(queryClient.getQueryState(oldScopeChildren)?.isInvalidated).toBe(true)
+      )
+      await waitFor(() =>
+        expect(pushToast).toHaveBeenCalledWith('Moved report.txt to Archive A', 'success')
+      )
+      expect(moveResource).toHaveBeenCalledTimes(1)
+    } finally {
+      queryClient.clear()
+    }
+  })
+
+  it('runs captured Move 401 authority handling once', async () => {
+    const moveFailure = await gfsRouteFailureMessage(
+      client =>
+        client.moveResource(
+          {
+            resourceId: sourceResourceId,
+            destinationId: destinationAId,
+            drive: 'main',
+            ifMatch: 4,
+          },
+          'fixture-session-token'
+        ),
+      401,
+      { code: 'unauthorized', message: 'session expired' }
+    )
+    const moveResource = vi.fn(async () => {
+      throw new Error(moveFailure)
+    })
+    installDndClerum({
+      listAccessible: vi.fn(async () => accessibleRows()),
+      affordances: appServiceAffordanceProducer(async () =>
+        heldPermissionResponse(['read', 'write', 'delete'])
+      ),
+      resolve: vi.fn(async () => resolveSource()),
+      moveResource,
+    })
+    const { queryClient } = renderTreeWithSession()
+    const removeQueries = vi.spyOn(queryClient, 'removeQueries')
+
+    try {
+      const dialog = await openMoveDialog()
+      await fireEvent.click(await within(dialog).findByRole('button', { name: 'Archive A' }))
+      fireEvent.click(within(dialog).getByRole('button', { name: 'Move here (Archive A)' }))
+
+      expect(await screen.findByText('File access is not authorized')).toBeTruthy()
+      const rootPurges = removeQueries.mock.calls.filter(
+        ([filters]) => filters?.queryKey?.[0] === 'desktop-app' && filters?.queryKey?.[1] === 'gfs'
+      )
+      expect(rootPurges).toHaveLength(1)
+      expect(moveResource).toHaveBeenCalledTimes(1)
+    } finally {
+      queryClient.clear()
+    }
+  })
+
+  it('presents a current Sidebar Move failure inline without a duplicate toast', async () => {
+    const moveFailure = await gfsRouteFailureMessage(
+      client =>
+        client.moveResource(
+          {
+            resourceId: sourceResourceId,
+            destinationId: destinationAId,
+            drive: 'main',
+            ifMatch: 4,
+          },
+          'fixture-session-token'
+        ),
+      412,
+      { code: 'precondition_failed', message: 'version changed' }
+    )
+    const moveResource = vi.fn(async () => {
+      throw new Error(moveFailure)
+    })
+    installDndClerum({
+      listAccessible: vi.fn(async () => accessibleRows()),
+      affordances: appServiceAffordanceProducer(async () =>
+        heldPermissionResponse(['read', 'write', 'delete'])
+      ),
+      resolve: vi.fn(async () => resolveSource()),
+      moveResource,
+    })
+    const { pushToast, queryClient } = renderTreeWithSession()
+
+    try {
+      const dialog = await openMoveDialog()
+      await fireEvent.click(await within(dialog).findByRole('button', { name: 'Archive A' }))
+      fireEvent.click(within(dialog).getByRole('button', { name: 'Move here (Archive A)' }))
+
+      expect(
+        await within(dialog).findByText(
+          'This item changed while you were moving it. Review its current location and try again.'
+        )
+      ).toBeTruthy()
+      expect(pushToast).not.toHaveBeenCalled()
+      expect(moveResource).toHaveBeenCalledTimes(1)
+    } finally {
+      queryClient.clear()
+    }
+  })
+
+  it('freshly checks the source parent and destination without dispatching another Move', async () => {
+    let sourcePermissions = ['read']
+    let sourceParentReads = 0
+    let finishFirstRetry!: () => void
+    let markFirstRetryStarted!: () => void
+    const firstRetryStarted = new Promise<void>(resolve => {
+      markFirstRetryStarted = resolve
+    })
+    const firstRetryGate = new Promise<void>(resolve => {
+      finishFirstRetry = resolve
+    })
+    const produceAffordances = appServiceAffordanceProducer(async resourceId => {
+      if (resourceId === sourceParentId) {
+        sourceParentReads += 1
+        if (sourceParentReads === 1) {
+          markFirstRetryStarted()
+          await firstRetryGate
+        }
+        return heldPermissionResponse(sourcePermissions)
+      }
+      return heldPermissionResponse(['read', 'write', 'delete'])
+    })
+    const affordances = vi.fn((resourceId: string, drive?: string) =>
+      produceAffordances(resourceId, drive)
+    )
+    const moveFailure = await gfsRouteFailureMessage(
+      client =>
+        client.moveResource(
+          {
+            resourceId: sourceResourceId,
+            destinationId: destinationAId,
+            drive: 'main',
+            ifMatch: 4,
+          },
+          'fixture-session-token'
+        ),
+      403,
+      { code: 'move_rejected', message: 'not allowed' }
+    )
+    const moveResource = vi.fn(async () => {
+      throw new Error(moveFailure)
+    })
+    const resolved = await resolveSource()
+    installDndClerum({
+      listAccessible: vi.fn(async () => accessibleRows()),
+      affordances,
+      resolve: vi.fn(async () => resolved),
+      moveResource,
+    })
+    const { pushToast, queryClient } = renderTreeWithSession()
+    await seedMenuSourceParentBits(queryClient)
+
+    const dialog = await openMoveDialog()
+    await fireEvent.click(await within(dialog).findByRole('button', { name: 'Archive A' }))
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Move here (Archive A)' }))
+    await waitFor(() => {
+      expect(dialog.querySelector('.status-banner')?.textContent?.trim()).not.toBe('')
+    })
+    expect(
+      await within(dialog).findByRole('button', { name: 'Retry permission check' })
+    ).toBeTruthy()
+    expect(moveResource).toHaveBeenCalledTimes(1)
+
+    affordances.mockClear()
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Retry permission check' }))
+    await firstRetryStarted
+    expect(within(dialog).getByText('Checking permissions…')).toBeTruthy()
+    expect(
+      (within(dialog).getByRole('button', { name: 'Move here (Archive A)' }) as HTMLButtonElement)
+        .disabled
+    ).toBe(true)
+    await act(async () => {
+      finishFirstRetry()
+    })
+    await within(dialog).findByText('You do not have write and delete access to the source folder.')
+    expect(
+      await within(dialog).findByRole('button', { name: 'Retry permission check' })
+    ).toBeTruthy()
+    expect(moveResource).toHaveBeenCalledTimes(1)
+
+    sourcePermissions = ['read', 'write', 'delete']
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Retry permission check' }))
+    expect(
+      await within(dialog).findByText('Permissions verified. Select Move to confirm.')
+    ).toBeTruthy()
+    expect(affordances).toHaveBeenCalledWith(sourceParentId, 'main')
+    expect(affordances).toHaveBeenCalledWith(destinationAId, 'main')
+    expect(affordances).toHaveBeenCalledTimes(4)
+    expect(moveResource).toHaveBeenCalledTimes(1)
+    expect(pushToast).not.toHaveBeenCalled()
+  })
+
+  it('does not apply an Archive A retry result after selection changes to Archive B', async () => {
+    let finishRetry!: () => void
+    let markRetryStarted!: () => void
+    const retryStarted = new Promise<void>(resolve => {
+      markRetryStarted = resolve
+    })
+    const retryGate = new Promise<void>(resolve => {
+      finishRetry = resolve
+    })
+    const produceAffordances = appServiceAffordanceProducer(async resourceId => {
+      if (resourceId === sourceParentId) {
+        markRetryStarted()
+        await retryGate
+      }
+      return heldPermissionResponse(['read', 'write', 'delete'])
+    })
+    const moveResource = vi.fn(async () => {
+      throw new Error('403 Forbidden httpStatus=403')
+    })
+    const resolved = await resolveSource()
+    installDndClerum({
+      listAccessible: vi.fn(async () => accessibleRows()),
+      affordances: vi.fn((resourceId: string, drive?: string) =>
+        produceAffordances(resourceId, drive)
+      ),
+      resolve: vi.fn(async () => resolved),
+      moveResource,
+    })
+    const { queryClient } = renderTreeWithSession()
+    await seedMenuSourceParentBits(queryClient)
+
+    const dialog = await openMoveDialog()
+    await fireEvent.click(await within(dialog).findByRole('button', { name: 'Archive A' }))
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Move here (Archive A)' }))
+    await within(dialog).findByText(
+      'EvenDrive could not confirm permission for this move. Refresh and try again.'
+    )
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Retry permission check' }))
+    await retryStarted
+    await fireEvent.click(await within(dialog).findByRole('button', { name: 'Archive B' }))
+    await act(async () => {
+      finishRetry()
+    })
+
+    expect(
+      await within(dialog).findByRole('button', { name: 'Move here (Archive B)' })
+    ).toBeTruthy()
+    expect(within(dialog).queryByText('Checking permissions…')).toBeNull()
+    expect(within(dialog).queryByText('Permissions verified. Select Move to confirm.')).toBeNull()
+    expect(moveResource).toHaveBeenCalledTimes(1)
+  })
+
+  it('rechecks the latest source parent after the listed resource moves before Retry', async () => {
+    let currentParentId = sourceParentId
+    const listAccessible = vi.fn(async () => accessibleRows(currentParentId))
+    const resolve = vi.fn(async (uri: string) => {
+      if (uri !== `gfs://main/${sourceResourceId}`) {
+        throw new Error(`Unexpected resolve: ${uri}`)
+      }
+      return resolveResource(
+        resolvedFile(sourceResourceId, 'report.txt', {
+          parentResourceId: currentParentId,
+          version: currentParentId === sourceParentId ? 4 : 5,
+        })
+      )
+    })
+    const affordanceProducer = appServiceAffordanceProducer(async resourceId => {
+      if (resourceId === sourceParentId && currentParentId !== sourceParentId) {
+        return heldPermissionResponse(['read'])
+      }
+      return heldPermissionResponse(['read', 'write', 'delete'])
+    })
+    const affordances = vi.fn((resourceId: string, drive?: string) =>
+      affordanceProducer(resourceId, drive)
+    )
+    const moveResource = vi.fn(async () => {
+      throw new Error('403 Forbidden httpStatus=403')
+    })
+    installDndClerum({
+      listAccessible,
+      affordances,
+      resolve,
+      moveResource,
+    })
+    const { queryClient } = renderTreeWithSession()
+
+    const dialog = await openMoveDialog()
+    await fireEvent.click(await within(dialog).findByRole('button', { name: 'Archive A' }))
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Move here (Archive A)' }))
+    await within(dialog).findByText(
+      'EvenDrive could not confirm permission for this move. Refresh and try again.'
+    )
+    expect(moveResource).toHaveBeenCalledTimes(1)
+
+    currentParentId = movedSourceParentId
+    await act(async () => {
+      await queryClient.invalidateQueries({
+        queryKey: desktopQueryKeys.gfsAccessible(sessionScope, 'main', 7),
+      })
+    })
+    const currentSourceParent = () => {
+      const accessibleData = queryClient.getQueryData<{
+        pages: Array<{ items: Array<{ resourceId: string; parentResourceId: string | null }> }>
+      }>(desktopQueryKeys.gfsAccessible(sessionScope, 'main', 7))
+      return accessibleData?.pages
+        .flatMap(page => page.items)
+        .find(item => item.resourceId === sourceResourceId)?.parentResourceId
+    }
+    await waitFor(() => expect(currentSourceParent()).toBe(movedSourceParentId))
+
+    resolve.mockClear()
+    affordances.mockClear()
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Retry permission check' }))
+
+    expect(
+      await within(dialog).findByText('Permissions verified. Select Move to confirm.')
+    ).toBeTruthy()
+    expect(resolve).toHaveBeenCalledWith(`gfs://main/${sourceResourceId}`)
+    expect(affordances).toHaveBeenCalledWith(movedSourceParentId, 'main')
+    expect(affordances).not.toHaveBeenCalledWith(sourceParentId, 'main')
+    expect(affordances).toHaveBeenCalledWith(destinationAId, 'main')
+    expect(moveResource).toHaveBeenCalledTimes(1)
+  })
+
+  it('retries the resolved current parent after the former parent receives a 429', async () => {
+    let currentParentId = sourceParentId
+    let rateLimitNextSourceRetry = false
+    const listAccessible = vi.fn(async () => accessibleRows(currentParentId))
+    const resolve = vi.fn(async (uri: string) => {
+      if (uri !== `gfs://main/${sourceResourceId}`) {
+        throw new Error(`Unexpected resolve: ${uri}`)
+      }
+      return resolveResource(
+        resolvedFile(sourceResourceId, 'report.txt', {
+          parentResourceId: currentParentId,
+          version: currentParentId === sourceParentId ? 4 : 5,
+        })
+      )
+    })
+    const retryAfterMessage = await gfsRouteFailureMessage(
+      client => client.affordances(sourceParentId, 'fixture-session-token', 'main'),
+      429,
+      { code: 'rate_limited', message: 'too many requests' },
+      { 'Retry-After': '30' }
+    )
+    const successProducer = appServiceAffordanceProducer(async () =>
+      heldPermissionResponse(['read', 'write', 'delete'])
+    )
+    const affordances = vi.fn((resourceId: string, drive?: string) => {
+      if (resourceId === sourceParentId && rateLimitNextSourceRetry) {
+        rateLimitNextSourceRetry = false
+        return Promise.reject(new Error(retryAfterMessage))
+      }
+      return successProducer(resourceId, drive)
+    })
+    const moveResource = vi.fn(async () => {
+      throw new Error('403 Forbidden httpStatus=403')
+    })
+    installDndClerum({
+      listAccessible,
+      affordances,
+      resolve,
+      moveResource,
+    })
+    const { queryClient } = renderTreeWithSession()
+
+    const dialog = await openMoveDialog()
+    await fireEvent.click(await within(dialog).findByRole('button', { name: 'Archive A' }))
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Move here (Archive A)' }))
+    await within(dialog).findByText(
+      'EvenDrive could not confirm permission for this move. Refresh and try again.'
+    )
+    expect(moveResource).toHaveBeenCalledTimes(1)
+
+    rateLimitNextSourceRetry = true
+    affordances.mockClear()
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Retry permission check' }))
+    expect(
+      await within(dialog).findByText('Too many file requests — try again in 30s.')
+    ).toBeTruthy()
+    expect(affordances).toHaveBeenCalledTimes(2)
+    expect(affordances).toHaveBeenNthCalledWith(1, sourceParentId, 'main')
+    expect(affordances).toHaveBeenNthCalledWith(2, destinationAId, 'main')
+    expect(moveResource).toHaveBeenCalledTimes(1)
+
+    currentParentId = movedSourceParentId
+    await act(async () => {
+      await queryClient.invalidateQueries({
+        queryKey: desktopQueryKeys.gfsAccessible(sessionScope, 'main', 7),
+      })
+    })
+    const listedSourceParent = () => {
+      const accessibleData = queryClient.getQueryData<{
+        pages: Array<{ items: Array<{ resourceId: string; parentResourceId: string | null }> }>
+      }>(desktopQueryKeys.gfsAccessible(sessionScope, 'main', 7))
+      return accessibleData?.pages
+        .flatMap(page => page.items)
+        .find(item => item.resourceId === sourceResourceId)?.parentResourceId
+    }
+    await waitFor(() => expect(listedSourceParent()).toBe(movedSourceParentId))
+    expect(screen.getByRole('dialog', { name: 'Move file report.txt' })).toBeTruthy()
+
+    resolve.mockClear()
+    affordances.mockClear()
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Retry permission check' }))
+    expect(
+      await within(dialog).findByText('Permissions verified. Select Move to confirm.')
+    ).toBeTruthy()
+    expect(resolve).toHaveBeenCalledTimes(1)
+    expect(resolve).toHaveBeenCalledWith(`gfs://main/${sourceResourceId}`)
+    expect(affordances).toHaveBeenCalledTimes(2)
+    expect(affordances).toHaveBeenNthCalledWith(1, movedSourceParentId, 'main')
+    expect(affordances).toHaveBeenNthCalledWith(2, destinationAId, 'main')
+    expect(affordances).not.toHaveBeenCalledWith(sourceParentId, 'main')
+    expect(moveResource).toHaveBeenCalledTimes(1)
+    queryClient.clear()
+  })
+
+  it('keeps the active Retry-After pause for resolved parent B', async () => {
+    let currentParentId = sourceParentId
+    let rateLimitNextParentBRead = false
+    const listAccessible = vi.fn(async () => accessibleRows(currentParentId))
+    const resolve = vi.fn(async (uri: string) => {
+      if (uri !== `gfs://main/${sourceResourceId}`) {
+        throw new Error(`Unexpected resolve: ${uri}`)
+      }
+      return resolveResource(
+        resolvedFile(sourceResourceId, 'report.txt', {
+          parentResourceId: currentParentId,
+          version: currentParentId === sourceParentId ? 4 : 5,
+        })
+      )
+    })
+    const retryAfterMessage = await gfsRouteFailureMessage(
+      client => client.affordances(movedSourceParentId, 'fixture-session-token', 'main'),
+      429,
+      { code: 'rate_limited', message: 'too many requests' },
+      { 'Retry-After': '30' }
+    )
+    const successProducer = appServiceAffordanceProducer(async () =>
+      heldPermissionResponse(['read', 'write', 'delete'])
+    )
+    const affordances = vi.fn((resourceId: string, drive?: string) => {
+      if (resourceId === movedSourceParentId && rateLimitNextParentBRead) {
+        rateLimitNextParentBRead = false
+        return Promise.reject(new Error(retryAfterMessage))
+      }
+      return successProducer(resourceId, drive)
+    })
+    const moveResource = vi.fn(async () => {
+      throw new Error('403 Forbidden httpStatus=403')
+    })
+    installDndClerum({ listAccessible, affordances, resolve, moveResource })
+    const { queryClient } = renderTreeWithSession()
+
+    const dialog = await openMoveDialog()
+    await fireEvent.click(await within(dialog).findByRole('button', { name: 'Archive A' }))
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Move here (Archive A)' }))
+    await within(dialog).findByText(
+      'EvenDrive could not confirm permission for this move. Refresh and try again.'
+    )
+    expect(moveResource).toHaveBeenCalledTimes(1)
+
+    currentParentId = movedSourceParentId
+    await act(async () => {
+      await queryClient.invalidateQueries({
+        queryKey: desktopQueryKeys.gfsAccessible(sessionScope, 'main', 7),
+      })
+    })
+    const listedSourceParent = () => {
+      const accessibleData = queryClient.getQueryData<{
+        pages: Array<{ items: Array<{ resourceId: string; parentResourceId: string | null }> }>
+      }>(desktopQueryKeys.gfsAccessible(sessionScope, 'main', 7))
+      return accessibleData?.pages
+        .flatMap(page => page.items)
+        .find(item => item.resourceId === sourceResourceId)?.parentResourceId
+    }
+    await waitFor(() => expect(listedSourceParent()).toBe(movedSourceParentId))
+
+    rateLimitNextParentBRead = true
+    affordances.mockClear()
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Retry permission check' }))
+    expect(
+      await within(dialog).findByText('Too many file requests — try again in 30s.')
+    ).toBeTruthy()
+    expect(affordances).toHaveBeenCalledTimes(2)
+    expect(affordances).toHaveBeenNthCalledWith(1, movedSourceParentId, 'main')
+    expect(affordances).toHaveBeenNthCalledWith(2, destinationAId, 'main')
+    expect(moveResource).toHaveBeenCalledTimes(1)
+
+    resolve.mockClear()
+    affordances.mockClear()
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Retry permission check' }))
+    expect(
+      await within(dialog).findByText('Too many file requests — try again in 30s.')
+    ).toBeTruthy()
+    expect(resolve).toHaveBeenCalledTimes(1)
+    expect(resolve).toHaveBeenCalledWith(`gfs://main/${sourceResourceId}`)
+    expect(affordances).not.toHaveBeenCalled()
+    expect(moveResource).toHaveBeenCalledTimes(1)
+    queryClient.clear()
+  })
+
+  it('keeps the destination Retry-After pause without rechecking permissions', async () => {
+    const retryAfterMessage = await gfsRouteFailureMessage(
+      client => client.affordances(destinationAId, 'fixture-session-token', 'main'),
+      429,
+      { code: 'rate_limited', message: 'too many requests' },
+      { 'Retry-After': '30' }
+    )
+    let rateLimitNextDestinationRead = false
+    const successProducer = appServiceAffordanceProducer(async () =>
+      heldPermissionResponse(['read', 'write', 'delete'])
+    )
+    const affordances = vi.fn((resourceId: string, drive?: string) => {
+      if (resourceId === destinationAId && rateLimitNextDestinationRead) {
+        rateLimitNextDestinationRead = false
+        return Promise.reject(new Error(retryAfterMessage))
+      }
+      return successProducer(resourceId, drive)
+    })
+    const resolve = vi.fn(async () => resolveSource())
+    const moveResource = vi.fn(async () => {
+      throw new Error('403 Forbidden httpStatus=403')
+    })
+    installDndClerum({
+      listAccessible: vi.fn(async () => accessibleRows()),
+      affordances,
+      resolve,
+      moveResource,
+    })
+    const { queryClient } = renderTreeWithSession()
+
+    const dialog = await openMoveDialog()
+    await fireEvent.click(await within(dialog).findByRole('button', { name: 'Archive A' }))
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Move here (Archive A)' }))
+    await within(dialog).findByText(
+      'EvenDrive could not confirm permission for this move. Refresh and try again.'
+    )
+    expect(moveResource).toHaveBeenCalledTimes(1)
+
+    rateLimitNextDestinationRead = true
+    affordances.mockClear()
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Retry permission check' }))
+    expect(
+      await within(dialog).findByText('Too many file requests — try again in 30s.')
+    ).toBeTruthy()
+    expect(affordances).toHaveBeenCalledTimes(2)
+    expect(affordances).toHaveBeenCalledWith(sourceParentId, 'main')
+    expect(affordances).toHaveBeenCalledWith(destinationAId, 'main')
+    expect(moveResource).toHaveBeenCalledTimes(1)
+
+    resolve.mockClear()
+    affordances.mockClear()
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Retry permission check' }))
+    expect(
+      await within(dialog).findByText('Too many file requests — try again in 30s.')
+    ).toBeTruthy()
+    expect(resolve).not.toHaveBeenCalled()
+    expect(affordances).not.toHaveBeenCalled()
+    expect(moveResource).toHaveBeenCalledTimes(1)
+    queryClient.clear()
+  })
+
+  it('keeps an explicit Retry inside the existing 429 pause', async () => {
+    const affordances = vi.fn(
+      appServiceAffordanceProducer(async () => heldPermissionResponse(['read', 'write', 'delete']))
+    )
+    const moveResource = vi.fn(async () => {
+      throw new Error('403 Forbidden httpStatus=403')
+    })
+    const resolved = await resolveSource()
+    installDndClerum({
+      listAccessible: vi.fn(async () => accessibleRows()),
+      affordances,
+      resolve: vi.fn(async () => resolved),
+      moveResource,
+    })
+    const { queryClient } = renderTreeWithSession()
+
+    const dialog = await openMoveDialog()
+    await fireEvent.click(await within(dialog).findByRole('button', { name: 'Archive A' }))
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Move here (Archive A)' }))
+    await within(dialog).findByText(
+      'EvenDrive could not confirm permission for this move. Refresh and try again.'
+    )
+    affordances.mockClear()
+    await expect(
+      queryClient.fetchQuery({
+        queryKey: desktopQueryKeys.gfsAffordances(sessionScope, sourceParentId, 'main', 7),
+        queryFn: async () => {
+          throw new Error('429 Too Many Requests retryAfterSeconds=30')
+        },
+        retry: false,
+      })
+    ).rejects.toThrow('429 Too Many Requests retryAfterSeconds=30')
+
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Retry permission check' }))
+    expect(
+      await within(dialog).findByText(/Too many file requests — try again in \d+s\./)
+    ).toBeTruthy()
+    expect(affordances).not.toHaveBeenCalled()
+    expect(moveResource).toHaveBeenCalledTimes(1)
+  })
+})
+
 describe('FileExplorerTree — drag-and-drop moves', () => {
+  it('stops a file drag on a producer-derived conflict without numbered retry', async () => {
+    const conflictMessage = await gfsRouteFailureMessage(
+      client =>
+        client.moveResource(
+          { resourceId: 'file-1', destinationId: 'folderb', drive: 'main', ifMatch: 7 },
+          'fixture-session-token'
+        ),
+      409,
+      { code: 'name_conflict', message: 'an item with this name already exists' }
+    )
+    const moveResource = vi.fn(async () => {
+      throw new Error(conflictMessage)
+    })
+    const resolve = vi.fn(async (uri: string) => {
+      const id = uri.split('/').pop()
+      if (id === 'file-1') {
+        return resolveResource(
+          resolvedFile('file-1', 'report.txt', { parentResourceId: 'foldera', version: 7 })
+        )
+      }
+      if (id === 'foldera') {
+        return resolveResource(
+          resolvedDirectory('foldera', 'A', { parentResourceId: 'grand', version: 2 })
+        )
+      }
+      if (id === 'folderb') {
+        return resolveResource(
+          resolvedDirectory('folderb', 'B', { parentResourceId: 'grand', version: 3 })
+        )
+      }
+      return resolveResource(resolvedDirectory('grand', 'Grand', { parentResourceId: null }))
+    })
+    installDndClerum({
+      listAccessible: vi.fn(async () =>
+        listAccessiblePage([
+          accessibleResource('foldera', 'A', 'directory'),
+          accessibleResource('folderb', 'B', 'directory'),
+        ])
+      ),
+      listChildren: vi.fn(async (resourceId: string) =>
+        resourceId === 'foldera'
+          ? listChildrenPage([
+              childView('file-1', 'report.txt', 'file', {
+                parentResourceId: 'foldera',
+                version: 7,
+              }),
+            ])
+          : listChildrenPage([])
+      ),
+      affordances: vi.fn(async (resourceId: string) =>
+        resourceId === 'folderb'
+          ? { held: ['read', 'write'] }
+          : { held: ['read', 'write', 'delete'] }
+      ),
+      resolve,
+      moveResource,
+    })
+    const { pushToast } = renderTreeWithSession()
+
+    await act(async () => {
+      fireEvent.click(await screen.findByRole('button', { name: 'Expand A' }))
+    })
+    const fileButton = await screen.findByRole('button', { name: 'report.txt' })
+    const folderButton = await screen.findByRole('button', { name: 'B' })
+    const folderRow = folderButton
+      .closest('[role="treeitem"]')!
+      .querySelector('.da-file-explorer__row')!
+    const dataTransfer = dragTypes()
+
+    fireEvent.dragStart(fileButton, { dataTransfer })
+    fireEvent.dragEnter(folderRow, { dataTransfer })
+    fireEvent.dragOver(folderRow, { dataTransfer })
+    fireEvent.drop(folderRow, { dataTransfer })
+
+    await waitFor(() => expect(moveResource).toHaveBeenCalledTimes(1))
+    expect(moveResource).toHaveBeenCalledWith('file-1', 'folderb', 'main', 7, undefined, 7)
+    await waitFor(() =>
+      expect(pushToast).toHaveBeenCalledWith(
+        expect.stringContaining('report.txt → B: An item with this name already exists'),
+        'error'
+      )
+    )
+  })
+
   it('still opens the confirmation when adjudication resolves after the gesture’s dragend', async () => {
     // Regression: the browser fires dragend ~immediately after drop.
     // clearDragState used to bump the gesture epoch on that dragend, so the
@@ -860,31 +2285,19 @@ describe('FileExplorerTree — drag-and-drop moves', () => {
     await screen.findByRole('dialog', { name: 'Move folder A to B' })
   })
 
-  it('seeds the numbered-name ladder from the destination’s cached children (RP-003)', async () => {
-    // B is expanded and its children — A, A (1), A (2) — are in the shared
-    // children cache. The blind ladder burned all three attempts on taken
-    // names and ended on "The destination changed". Seeded from the cache,
-    // the first 409 jumps straight to A (3), and the confirmation suggests
-    // that same name.
-    const moveResource = vi.fn(
-      async (
-        _resourceId: string,
-        _destinationId: string,
-        _drive?: string,
-        _ifMatch?: number,
-        newName?: string
-      ) => {
-        if (
-          newName === undefined ||
-          newName === 'A' ||
-          newName === 'A (1)' ||
-          newName === 'A (2)'
-        ) {
-          throw new Error('409 Conflict: a resource with this name already exists httpStatus=409')
-        }
-        return { resourceId: 'foldera', version: 9 }
-      }
+  it('stops a folder drag on a producer-derived name conflict without offering rename', async () => {
+    const conflictMessage = await gfsRouteFailureMessage(
+      client =>
+        client.moveResource(
+          { resourceId: 'foldera', destinationId: 'folderb', drive: 'main', ifMatch: 4 },
+          'fixture-session-token'
+        ),
+      409,
+      { code: 'name_conflict', message: 'an item with this name already exists' }
     )
+    const moveResource = vi.fn(async () => {
+      throw new Error(conflictMessage)
+    })
     const affordances = vi.fn(async (resourceId: string) => {
       if (resourceId === 'folderb') return { held: ['read', 'write'] }
       return { held: ['read', 'write', 'delete'] }
@@ -927,8 +2340,8 @@ describe('FileExplorerTree — drag-and-drop moves', () => {
 
     const rowA = await screen.findByRole('button', { name: 'A' })
     const rowB = await screen.findByRole('button', { name: 'B' })
-    // Expand B so its children load into the shared children cache — the
-    // production path that makes the destination's names known.
+    // Expand B so the destination already has children. A cached name list
+    // must not turn drag permission into consent for a numbered rename.
     fireEvent.click(screen.getByRole('button', { name: 'Expand B' }))
     await screen.findByRole('button', { name: 'A (1)' })
 
@@ -941,14 +2354,18 @@ describe('FileExplorerTree — drag-and-drop moves', () => {
     fireEvent.dragEnd(aRow, { dataTransfer })
 
     const dialog = await screen.findByRole('dialog', { name: 'Move folder A to B' })
-    // The suggestion comes from the cached destination names.
-    expect(within(dialog).getByText(/A \(3\)/)).toBeTruthy()
-    fireEvent.click(within(dialog).getByRole('checkbox'))
+    expect(within(dialog).queryByRole('checkbox')).toBeNull()
+    expect(within(dialog).queryByText(/A \(3\)/)).toBeNull()
     fireEvent.click(within(dialog).getByRole('button', { name: 'Move' }))
 
-    await waitFor(() => expect(moveResource).toHaveBeenCalledTimes(2))
-    expect(moveResource).toHaveBeenNthCalledWith(2, 'foldera', 'folderb', 'main', 4, 'A (3)')
-    await waitFor(() => expect(pushToast).toHaveBeenCalledWith('Moved A to B as A (3)', 'success'))
+    await waitFor(() => expect(moveResource).toHaveBeenCalledTimes(1))
+    expect(moveResource).toHaveBeenCalledWith('foldera', 'folderb', 'main', 4, undefined, 7)
+    await waitFor(() =>
+      expect(pushToast).toHaveBeenCalledWith(
+        expect.stringContaining('A → B: An item with this name already exists'),
+        'error'
+      )
+    )
   })
 
   it('a new gesture after a lost dragend commits the dragged folder, not the stale one', async () => {
@@ -1237,7 +2654,7 @@ describe('FileExplorerTree — drag-and-drop moves', () => {
     })
 
     await waitFor(() => {
-      expect(moveResource).toHaveBeenCalledWith('foldera', 'folderb', 'main', 4, undefined)
+      expect(moveResource).toHaveBeenCalledWith('foldera', 'folderb', 'main', 4, undefined, 7)
     })
     await waitFor(() => expect(pushToast).toHaveBeenCalledWith('Moved A to B', 'success'))
     // Folder-impact info accompanies the success toast (rev-2 §1/§8).
@@ -1355,7 +2772,8 @@ describe('FileExplorerTree — drag-and-drop moves', () => {
       affordances: vi.fn(async () => ({ held: ['read', 'write', 'delete'] })),
       moveResource,
     })
-    const { pushToast } = renderTreeWithSession()
+    const pushToast = vi.fn<NonNullable<Parameters<typeof FileExplorerTree>[0]['pushToast']>>()
+    renderTreeWithSession({ pushToast })
 
     await act(async () => {
       fireEvent.click(await screen.findByRole('button', { name: 'A' }))
@@ -1834,10 +3252,21 @@ describe('FileExplorerTree — drag-and-drop moves', () => {
     }
   })
 
-  it('Shift+F10 opens the existing Move dialog from the tree row', async () => {
+  it.each([
+    ['Shift+F10', { key: 'F10', shiftKey: true }],
+    ['the ContextMenu key', { key: 'ContextMenu' }],
+  ] as const)('%s opens the row resource menu, with Move inside it', async (_gesture, key) => {
     installDndClerum({
       listAccessible: vi.fn(async () =>
-        listAccessiblePage([accessibleResource('folder-a', 'A', 'directory')])
+        listAccessiblePage([
+          accessibleResource('folder-a', 'A', 'directory', {
+            parentResourceId: 'parent-p',
+            permissions: ['read'],
+          }),
+        ])
+      ),
+      affordances: appServiceAffordanceProducer(async () =>
+        heldPermissionResponse(['read', 'write', 'delete'])
       ),
     })
     renderTreeWithSession()
@@ -1847,11 +3276,264 @@ describe('FileExplorerTree — drag-and-drop moves', () => {
     expect(screen.queryByRole('button', { name: 'Move A to another folder' })).toBeNull()
 
     await act(async () => {
-      fireEvent.keyDown(await screen.findByRole('button', { name: 'A' }), {
-        key: 'F10',
-        shiftKey: true,
-      })
+      fireEvent.keyDown(await screen.findByRole('button', { name: 'A' }), key)
     })
-    expect(await screen.findByRole('dialog', { name: 'Move folder A' })).toBeTruthy()
+    const menu = await screen.findByRole('menu', { name: 'Actions for A' })
+    const move = await within(menu).findByRole('menuitem', { name: 'Move to' })
+    await waitFor(() => expect(isMenuItemEnabled(move)).toBe(true))
+    expect(screen.queryByRole('dialog', { name: 'Move folder A' })).toBeNull()
+  })
+})
+
+describe('FileExplorerTree — drag Move presentation lifetime', () => {
+  const sessionScope = 'test:user-1:team-1'
+
+  it('suppresses a file-drop result after unmount while captured cache convergence completes', async () => {
+    let finishMove!: () => void
+    let markMoveStarted!: () => void
+    const moveStarted = new Promise<void>(resolve => {
+      markMoveStarted = resolve
+    })
+    const moveGate = new Promise<void>(resolve => {
+      finishMove = resolve
+    })
+    const moveResource = vi.fn(async () => {
+      markMoveStarted()
+      await moveGate
+      return moveResourceReceipt('file-1', 'folderb', 8)
+    })
+    const resolve = vi.fn(async (uri: string) => {
+      const id = uri.split('/').pop()
+      if (id === 'file-1') {
+        return resolveResource(
+          resolvedFile('file-1', 'report.txt', { parentResourceId: 'foldera', version: 7 })
+        )
+      }
+      if (id === 'foldera') {
+        return resolveResource(resolvedDirectory('foldera', 'A', { parentResourceId: 'grand' }))
+      }
+      if (id === 'folderb') {
+        return resolveResource(resolvedDirectory('folderb', 'B', { parentResourceId: 'grand' }))
+      }
+      return resolveResource(resolvedDirectory('grand', 'Grand', { parentResourceId: null }))
+    })
+    installDndClerum({
+      listAccessible: vi.fn(async () =>
+        listAccessiblePage([
+          accessibleResource('foldera', 'A', 'directory'),
+          accessibleResource('folderb', 'B', 'directory'),
+        ])
+      ),
+      listChildren: vi.fn(async (resourceId: string) =>
+        resourceId === 'foldera'
+          ? listChildrenPage([
+              childView('file-1', 'report.txt', 'file', {
+                parentResourceId: 'foldera',
+                version: 7,
+              }),
+            ])
+          : listChildrenPage([])
+      ),
+      affordances: appServiceAffordanceProducer(async resourceId =>
+        resourceId === 'folderb'
+          ? heldPermissionResponse(['read', 'write'])
+          : heldPermissionResponse(['read', 'write', 'delete'])
+      ),
+      resolve,
+      moveResource,
+    })
+    const { pushToast, queryClient, unmount } = renderTreeWithSession()
+    const sourceCache = desktopQueryKeys.gfsChildren(sessionScope, 'foldera', 'main', 7)
+
+    try {
+      await act(async () => {
+        fireEvent.click(await screen.findByRole('button', { name: 'Expand A' }))
+      })
+      const source = await screen.findByRole('button', { name: 'report.txt' })
+      expect(queryClient.getQueryData(sourceCache)).toBeDefined()
+      const destination = await screen.findByRole('button', { name: 'B' })
+      const destinationRow = destination
+        .closest('[role="treeitem"]')!
+        .querySelector('.da-file-explorer__row')!
+      const dataTransfer = dragTypes()
+      fireEvent.dragStart(source, { dataTransfer })
+      fireEvent.dragOver(destinationRow, { dataTransfer })
+      fireEvent.drop(destinationRow, { dataTransfer })
+      await moveStarted
+
+      unmount()
+      await act(async () => {
+        finishMove()
+        await moveGate
+      })
+
+      await waitFor(() => expect(queryClient.getQueryState(sourceCache)?.isInvalidated).toBe(true))
+      expect(pushToast).not.toHaveBeenCalled()
+      expect(moveResource).toHaveBeenCalledTimes(1)
+      expect(moveResource).toHaveBeenCalledWith('file-1', 'folderb', 'main', 7, undefined, 7)
+    } finally {
+      queryClient.clear()
+    }
+  })
+
+  it('suppresses a confirmed folder result after unmount while captured cache convergence completes', async () => {
+    let finishMove!: () => void
+    let markMoveStarted!: () => void
+    const moveStarted = new Promise<void>(resolve => {
+      markMoveStarted = resolve
+    })
+    const moveGate = new Promise<void>(resolve => {
+      finishMove = resolve
+    })
+    const moveResource = vi.fn(async () => {
+      markMoveStarted()
+      await moveGate
+      return moveResourceReceipt('foldera', 'folderb', 9)
+    })
+    const resolve = vi.fn(async (uri: string) => {
+      const id = uri.split('/').pop()
+      if (id === 'foldera') {
+        return resolveResource(
+          resolvedDirectory('foldera', 'A', { parentResourceId: 'grand', version: 4 })
+        )
+      }
+      if (id === 'folderb') {
+        return resolveResource(resolvedDirectory('folderb', 'B', { parentResourceId: 'grand' }))
+      }
+      return resolveResource(resolvedDirectory('grand', 'Grand', { parentResourceId: null }))
+    })
+    installDndClerum({
+      listAccessible: vi.fn(async () =>
+        listAccessiblePage([
+          accessibleResource('foldera', 'A', 'directory', { version: 4 }),
+          accessibleResource('folderb', 'B', 'directory'),
+        ])
+      ),
+      affordances: appServiceAffordanceProducer(async resourceId =>
+        resourceId === 'folderb'
+          ? heldPermissionResponse(['read', 'write'])
+          : heldPermissionResponse(['read', 'write', 'delete'])
+      ),
+      resolve,
+      moveResource,
+    })
+    const { pushToast, queryClient, unmount } = renderTreeWithSession()
+    const sourceCache = desktopQueryKeys.gfsAccessible(sessionScope, 'main', 7)
+
+    try {
+      const source = await screen.findByRole('button', { name: 'A' })
+      const destination = await screen.findByRole('button', { name: 'B' })
+      const dataTransfer = dragTypes()
+      const destinationRow = destination
+        .closest('[role="treeitem"]')!
+        .querySelector('.da-file-explorer__row')!
+      fireEvent.dragStart(source, { dataTransfer })
+      fireEvent.dragOver(destinationRow, { dataTransfer })
+      fireEvent.drop(destinationRow, { dataTransfer })
+
+      const dialog = await screen.findByRole('dialog', { name: 'Move folder A to B' })
+      fireEvent.click(within(dialog).getByRole('button', { name: 'Move' }))
+      await moveStarted
+
+      unmount()
+      await act(async () => {
+        finishMove()
+        await moveGate
+      })
+
+      await waitFor(() => expect(queryClient.getQueryState(sourceCache)?.isInvalidated).toBe(true))
+      expect(pushToast).not.toHaveBeenCalled()
+      expect(moveResource).toHaveBeenCalledTimes(1)
+      expect(moveResource).toHaveBeenCalledWith('foldera', 'folderb', 'main', 4, undefined, 7)
+    } finally {
+      queryClient.clear()
+    }
+  })
+})
+
+describe('FileExplorerTree — sanitizes GFS names in Move outcome toasts', () => {
+  it('cleans bidi and zero-width characters from producer-backed attribution', async () => {
+    const rawSourceName = 'report\u202e.txt'
+    const rawDestinationName = 'Archive\u200b'
+    const conflictMessage = await gfsRouteFailureMessage(
+      client =>
+        client.moveResource(
+          { resourceId: 'file-1', destinationId: 'folderb', drive: 'main', ifMatch: 7 },
+          'fixture-session-token'
+        ),
+      409,
+      { code: 'name_conflict', message: 'an item with this name already exists' }
+    )
+    const moveResource = vi.fn(async () => {
+      throw new Error(conflictMessage)
+    })
+    const resolve = vi.fn(async (uri: string) => {
+      const id = uri.split('/').pop()
+      if (id === 'file-1') {
+        return resolveResource(
+          resolvedFile('file-1', rawSourceName, { parentResourceId: 'foldera', version: 7 })
+        )
+      }
+      if (id === 'foldera') {
+        return resolveResource(resolvedDirectory('foldera', 'A', { parentResourceId: 'grand' }))
+      }
+      if (id === 'folderb') {
+        return resolveResource(
+          resolvedDirectory('folderb', rawDestinationName, { parentResourceId: 'grand' })
+        )
+      }
+      return resolveResource(resolvedDirectory('grand', 'Grand', { parentResourceId: null }))
+    })
+    installDndClerum({
+      listAccessible: vi.fn(async () =>
+        listAccessiblePage([
+          accessibleResource('foldera', 'A', 'directory'),
+          accessibleResource('folderb', rawDestinationName, 'directory'),
+        ])
+      ),
+      listChildren: vi.fn(async (resourceId: string) =>
+        resourceId === 'foldera'
+          ? listChildrenPage([
+              childView('file-1', rawSourceName, 'file', {
+                parentResourceId: 'foldera',
+                version: 7,
+              }),
+            ])
+          : listChildrenPage([])
+      ),
+      affordances: appServiceAffordanceProducer(async resourceId =>
+        resourceId === 'folderb'
+          ? heldPermissionResponse(['read', 'write'])
+          : heldPermissionResponse(['read', 'write', 'delete'])
+      ),
+      resolve,
+      moveResource,
+    })
+    const pushToast = vi.fn<NonNullable<Parameters<typeof FileExplorerTree>[0]['pushToast']>>()
+    renderTreeWithSession({ pushToast })
+
+    await act(async () => {
+      fireEvent.click(await screen.findByRole('button', { name: 'Expand A' }))
+    })
+    const source = await screen.findByRole('button', { name: 'report.txt' })
+    const destination = await screen.findByRole('button', { name: 'Archive' })
+    const destinationRow = destination
+      .closest('[role="treeitem"]')!
+      .querySelector('.da-file-explorer__row')!
+    const dataTransfer = dragTypes()
+    fireEvent.dragStart(source, { dataTransfer })
+    fireEvent.dragOver(destinationRow, { dataTransfer })
+    fireEvent.drop(destinationRow, { dataTransfer })
+
+    await waitFor(() => expect(moveResource).toHaveBeenCalledTimes(1))
+    await waitFor(() =>
+      expect(pushToast).toHaveBeenCalledWith(
+        expect.stringContaining('report.txt → Archive: An item with this name already exists.'),
+        'error'
+      )
+    )
+    const message = pushToast.mock.calls[0]?.[0]
+    expect(message).not.toContain('\u202e')
+    expect(message).not.toContain('\u200b')
   })
 })

@@ -1,6 +1,8 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react'
+import { buildGfsResourceActions } from '@lib/gfsResourceActions'
+import { isMenuItemEnabled } from '../../test/gfsMenuItemState'
 import { GfsResourceMenu } from './index'
 
 function rect(left: number, top: number, width: number, height: number): DOMRect {
@@ -62,14 +64,18 @@ describe('GfsResourceMenu', () => {
       menu.querySelector('[data-gfs-action="share"] .ui-menu-item__icon path')?.getAttribute('d')
     ).toBe('M5 7a4 4 0 1 0 8 0a4 4 0 0 0 -8 0')
     expect(within(menu).queryByRole('menuitem', { name: 'Copy link' })).toBeNull()
-    expect(within(menu).getByRole('menuitem', { name: 'Preview' })).toBeTruthy()
-    expect(within(menu).getByRole('menuitem', { name: 'Replace file' })).toBeTruthy()
+    expect(isMenuItemEnabled(within(menu).getByRole('menuitem', { name: 'Preview' }))).toBe(true)
+    expect(isMenuItemEnabled(within(menu).getByRole('menuitem', { name: 'Replace file' }))).toBe(
+      true
+    )
 
     fireEvent.click(shareItem)
     const shareMenu = screen.getByRole('menu', { name: 'Share options for report.txt' })
     expect(shareItem.getAttribute('aria-expanded')).toBe('true')
-    expect(within(shareMenu).getByRole('menuitem', { name: 'Share' })).toBeTruthy()
-    expect(within(shareMenu).getByRole('menuitem', { name: 'Copy link' })).toBeTruthy()
+    expect(isMenuItemEnabled(within(shareMenu).getByRole('menuitem', { name: 'Share' }))).toBe(true)
+    expect(isMenuItemEnabled(within(shareMenu).getByRole('menuitem', { name: 'Copy link' }))).toBe(
+      true
+    )
     expect(within(shareMenu).queryByRole('menuitem', { name: 'Manage access' })).toBeNull()
     expect(
       shareMenu
@@ -81,6 +87,104 @@ describe('GfsResourceMenu', () => {
     fireEvent.click(within(shareMenu).getByRole('menuitem', { name: 'Share' }))
     expect(onManage).toHaveBeenCalledOnce()
     expect(screen.queryByRole('menu', { name: 'Actions for report.txt' })).toBeNull()
+  })
+
+  it('groups shared action descriptors under the Share submenu', () => {
+    const refresh = vi.fn()
+    const share = vi.fn()
+    const copyLink = vi.fn()
+    const actions = buildGfsResourceActions({
+      kind: 'directory',
+      uri: 'gfs://main/0123456789abcdef0123456789abcdef',
+      moveApplicable: true,
+      previewable: true,
+      handlers: { refresh, share, 'copy-link': copyLink },
+      canShare: true,
+    })
+    render(<GfsResourceMenu actions={actions} resourceName="Reports" />)
+
+    fireEvent.click(screen.getByRole('button', { name: 'Options for Reports' }))
+
+    const menu = screen.getByRole('menu', { name: 'Actions for Reports' })
+    expect(
+      within(menu)
+        .getAllByRole('menuitem')
+        .map(item => item.textContent)
+    ).toEqual(['Share'])
+    fireEvent.click(within(menu).getByRole('menuitem', { name: 'Share' }))
+
+    const shareMenu = screen.getByRole('menu', { name: 'Share options for Reports' })
+    expect(
+      within(shareMenu)
+        .getAllByRole('menuitem')
+        .map(item => item.textContent)
+    ).toEqual(['Share', 'Copy link'])
+    fireEvent.click(within(shareMenu).getByRole('menuitem', { name: 'Share' }))
+    expect(share).toHaveBeenCalledOnce()
+    expect(screen.queryByRole('menu', { name: 'Share options for Reports' })).toBeNull()
+    expect(refresh).not.toHaveBeenCalled()
+    expect(copyLink).not.toHaveBeenCalled()
+  })
+
+  it('toggles the Share submenu closed and returns focus after Escape', () => {
+    const actions = buildGfsResourceActions({
+      kind: 'file',
+      uri: 'gfs://main/0123456789abcdef0123456789abcdef',
+      moveApplicable: true,
+      previewable: true,
+      handlers: {
+        share: vi.fn(),
+        'copy-link': vi.fn(),
+      },
+      canShare: true,
+    })
+    render(<GfsResourceMenu actions={actions} resourceName="report.txt" />)
+
+    fireEvent.click(screen.getByRole('button', { name: 'Options for report.txt' }))
+    const share = screen.getByRole('menuitem', { name: 'Share' })
+    fireEvent.click(share)
+    expect(screen.getByRole('menu', { name: 'Share options for report.txt' })).toBeTruthy()
+
+    fireEvent.keyDown(window, { key: 'Escape' })
+    expect(screen.queryByRole('menu', { name: 'Share options for report.txt' })).toBeNull()
+    expect(document.activeElement).toBe(share)
+
+    fireEvent.click(share)
+    expect(screen.getByRole('menu', { name: 'Share options for report.txt' })).toBeTruthy()
+    fireEvent.click(share)
+    expect(screen.queryByRole('menu', { name: 'Share options for report.txt' })).toBeNull()
+    expect(share.getAttribute('aria-expanded')).toBe('false')
+  })
+
+  it('dispatches replacement selection and the selected file through the shared action', () => {
+    const replace = vi.fn((file?: File, context?: { requestFileSelection?: () => void }) => {
+      if (!file) context?.requestFileSelection?.()
+    })
+    const actions = buildGfsResourceActions({
+      kind: 'file',
+      uri: 'gfs://main/0123456789abcdef0123456789abcdef',
+      moveApplicable: true,
+      previewable: true,
+      handlers: { replace },
+      canReplace: true,
+    })
+    const inputClick = vi.spyOn(HTMLInputElement.prototype, 'click').mockImplementation(() => {})
+    render(<GfsResourceMenu actions={actions} resourceName="report.txt" />)
+
+    fireEvent.click(screen.getByRole('button', { name: 'Options for report.txt' }))
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Replace file' }))
+
+    expect(replace).toHaveBeenCalledWith(
+      undefined,
+      expect.objectContaining({ requestFileSelection: expect.any(Function) })
+    )
+    expect(inputClick).toHaveBeenCalledOnce()
+
+    const selectedFile = new File(['replacement'], 'replacement.txt')
+    fireEvent.change(screen.getByLabelText('Replace report.txt'), {
+      target: { files: [selectedFile] },
+    })
+    expect(replace).toHaveBeenLastCalledWith(selectedFile)
   })
 
   it('offers Download as zip for folders when the caller provides the action', () => {
@@ -139,7 +243,7 @@ describe('GfsResourceMenu', () => {
 
       render(
         <section className="da-gfs-drive">
-          <GfsResourceMenu resourceName={resourceName} onOpenGfsLink={vi.fn()} />
+          <GfsResourceMenu resourceName={resourceName} />
         </section>
       )
 

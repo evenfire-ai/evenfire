@@ -16,9 +16,18 @@ import {
   clerumPromptCacheWriteTokens,
 } from '../../llm/promptCacheMetrics'
 import { logger } from '../../logger'
-import { LlmUsageEvent, UsageReporter, newRequestId } from '../../usage/usageReporter.js'
-import { visualDimensionLimit } from '../../visualInput/deliveryLimits'
-import { gfsImageParts, projectGfsMessages } from '../../visualInput/messageProjection'
+import { buildLlmUsageEvent } from '../../usage/buildLlmUsageEvent.js'
+import { UsageReporter, newRequestId } from '../../usage/usageReporter.js'
+import {
+  channelRetainedImageParts,
+  projectChannelRetainedMessages,
+} from '../../visualInput/channelImageProjection'
+import { type VisualDeliveryLimits, visualDimensionLimit } from '../../visualInput/deliveryLimits'
+import {
+  gfsImageParts,
+  isGfsImagePart,
+  projectGfsMessages,
+} from '../../visualInput/messageProjection'
 import { type ImageInputCapability, VisualInputError } from '../../visualInput/policy'
 import { hasGfsImageInput, hasUnknownImageGeometry } from '../../visualInput/requestPolicy'
 import type { SessionTokenUsage } from '../conversation/conversationStore'
@@ -291,13 +300,70 @@ export class LlmPortAdapter implements LlmPort {
     providerMessages: ChatMessage[]
   ): ChatMessage[] {
     let messages = providerMessages
-    const candidates = gfsImageParts(messages)
+    type DemotableCandidate = {
+      kind: 'gfs' | 'channel_retained'
+      part: Extract<MessageContentPart, { type: 'image' }>
+    }
+
+    const collectCandidates = (current: ChatMessage[]): DemotableCandidate[] => {
+      const out: DemotableCandidate[] = []
+      for (const message of current) {
+        if (!Array.isArray(message.contentParts)) continue
+        for (const part of message.contentParts) {
+          if (part.type !== 'image' || part.sourceIdentityOnly) continue
+          if (isGfsImagePart(part)) {
+            out.push({ kind: 'gfs', part })
+          } else if (message.imageOrigin === 'channel_retained') {
+            out.push({ kind: 'channel_retained', part })
+          }
+        }
+      }
+      return out
+    }
+
+    const candidates = collectCandidates(messages)
     if (candidates.length === 0) return messages
 
-    const limits =
+    const providerLimits =
       this.provider.getVisualDeliveryLimits?.(
         this.dispatchMethodFor(request, 'tools' in request)
       ) ?? null
+
+    if (!providerLimits) {
+      // A catalog vision capability does not establish a physical delivery
+      // contract. Without a verified visual delivery profile the Host does not
+      // know which images the provider accepts, so no image is sent as pixels:
+      // GFS images become receipts and channel-retained images become text
+      // notices (R1-M12).
+      const gfsOnly = candidates.filter(c => c.kind === 'gfs').map(c => c.part)
+      if (gfsOnly.length > 0) {
+        messages = projectGfsMessages(
+          messages,
+          new Set(gfsOnly),
+          'provider_visual_profile_unavailable'
+        )
+      }
+      const channelParts = candidates.filter(c => c.kind === 'channel_retained').map(c => c.part)
+      if (channelParts.length > 0) {
+        logger.info(
+          {
+            component: 'LlmPortAdapter',
+            provider: this.providerName,
+            model: this.model,
+            demotedChannelImages: channelParts.length,
+          },
+          'channel-retained images demoted: provider has no visual delivery profile'
+        )
+        messages = projectChannelRetainedMessages(
+          messages,
+          new Set(channelParts),
+          'provider_visual_profile_unavailable'
+        )
+      }
+      return messages
+    }
+    const effectiveLimits: VisualDeliveryLimits = providerLimits
+
     const allImages = (current: ChatMessage[]) =>
       current.flatMap(message =>
         (message.contentParts ?? []).filter(
@@ -307,58 +373,143 @@ export class LlmPortAdapter implements LlmPort {
       )
     const imageBytes = (part: Extract<MessageContentPart, { type: 'image' }>): number =>
       Buffer.byteLength(part.data, 'base64')
-    if (!limits) {
-      // A catalog vision capability does not establish a physical byte/count
-      // contract. Keep the governed file receipt for this attempt, without pixels.
-      return projectGfsMessages(
-        messages,
-        new Set(candidates),
-        'provider_visual_profile_unavailable'
-      )
+    const requiresGeometry =
+      effectiveLimits.maxDimension !== undefined ||
+      effectiveLimits.maxPixels !== undefined ||
+      effectiveLimits.maxDimensionAboveImageCount !== undefined
+    const hasPositiveGeometry = (part: Extract<MessageContentPart, { type: 'image' }>): boolean =>
+      typeof part.width === 'number' &&
+      Number.isSafeInteger(part.width) &&
+      part.width > 0 &&
+      typeof part.height === 'number' &&
+      Number.isSafeInteger(part.height) &&
+      part.height > 0
+
+    const demoteCandidates = (
+      batch: DemotableCandidate[],
+      reason: 'geometry_unknown' | 'image_input_limit_exceeded'
+    ): void => {
+      const gfsBatch = batch.filter(c => c.kind === 'gfs').map(c => c.part)
+      if (gfsBatch.length > 0) {
+        messages = projectGfsMessages(messages, new Set(gfsBatch), reason)
+      }
+      const channelBatch = batch.filter(c => c.kind === 'channel_retained').map(c => c.part)
+      if (channelBatch.length > 0) {
+        messages = projectChannelRetainedMessages(messages, new Set(channelBatch), reason)
+      }
     }
-    if (hasUnknownImageGeometry(messages, limits)) {
-      return projectGfsMessages(messages, new Set(candidates), 'geometry_unknown')
+
+    // Phase 1 — per-image disqualifiers: remove individually-unfit images
+    // (unsupported MIME, unknown geometry, per-image bytes/encoded/dimension/pixel
+    // limit) BEFORE touching valid newer images (`X12`, `S51`, `S67`).
+    const unknownGeoDisqualified: DemotableCandidate[] = []
+    const limitDisqualified: DemotableCandidate[] = []
+    const remaining: DemotableCandidate[] = []
+    for (const candidate of candidates) {
+      const { part } = candidate
+      if (!isImageAttachmentMime(part.mimeType)) {
+        limitDisqualified.push(candidate)
+        continue
+      }
+      if (requiresGeometry && !hasPositiveGeometry(part)) {
+        unknownGeoDisqualified.push(candidate)
+        continue
+      }
+      const bytes = imageBytes(part)
+      const violatesPerImage =
+        (effectiveLimits.maxImageBytes !== undefined && bytes > effectiveLimits.maxImageBytes) ||
+        (effectiveLimits.maxImageEncodedBytes !== undefined &&
+          part.data.length > effectiveLimits.maxImageEncodedBytes) ||
+        (part.width !== undefined &&
+          part.height !== undefined &&
+          ((effectiveLimits.maxDimension !== undefined &&
+            (part.width > effectiveLimits.maxDimension ||
+              part.height > effectiveLimits.maxDimension)) ||
+            (effectiveLimits.maxPixels !== undefined &&
+              part.width * part.height > effectiveLimits.maxPixels)))
+      if (violatesPerImage) {
+        limitDisqualified.push(candidate)
+      } else {
+        remaining.push(candidate)
+      }
     }
+
+    let demoted = 0
+    if (unknownGeoDisqualified.length > 0) {
+      demoteCandidates(unknownGeoDisqualified, 'geometry_unknown')
+      demoted += unknownGeoDisqualified.length
+    }
+    if (limitDisqualified.length > 0) {
+      demoteCandidates(limitDisqualified, 'image_input_limit_exceeded')
+      demoted += limitDisqualified.length
+    }
+
+    // If a non-demotable (e.g. Composer) image still lacks required geometry,
+    // demote remaining GFS/channel candidates so the attempt never violates the
+    // provider contract.
+    if (hasUnknownImageGeometry(messages, effectiveLimits) && remaining.length > 0) {
+      demoteCandidates(remaining, 'geometry_unknown')
+      demoted += remaining.length
+      remaining.length = 0
+    }
+
     const exceeds = (current: ChatMessage[]): boolean => {
       const images = allImages(current)
-      const dimensionLimit = visualDimensionLimit(limits, images.length)
+      const dimensionLimit = visualDimensionLimit(effectiveLimits, images.length)
       const totalImageBytes = images.reduce((total, part) => total + imageBytes(part), 0)
+      // Opaque provider state is replayed only to the driver that produced it,
+      // so most attempts (any failover target) never send it and it must not
+      // demote their images. The owner's encoded payload, blobs included, is
+      // re-measured by the driver's own request-size check. Measured on a rest
+      // copy: the driver still needs the field.
       const requestBytes = current.reduce(
-        (total, message) => total + Buffer.byteLength(JSON.stringify(message), 'utf8'),
+        (total, { provider_continuation: _replayedOnlyToOwner, ...message }) =>
+          total + Buffer.byteLength(JSON.stringify(message), 'utf8'),
         'tools' in request ? Buffer.byteLength(JSON.stringify(request.tools ?? []), 'utf8') : 0
       )
       return (
-        images.length > limits.maxImages ||
-        (limits.maxTotalImageBytes !== undefined && totalImageBytes > limits.maxTotalImageBytes) ||
-        (limits.maxImageBytes !== undefined &&
-          images.some(part => imageBytes(part) > limits.maxImageBytes!)) ||
-        (limits.maxImageEncodedBytes !== undefined &&
-          images.some(part => part.data.length > limits.maxImageEncodedBytes!)) ||
+        images.length > effectiveLimits.maxImages ||
+        (effectiveLimits.maxTotalImageBytes !== undefined &&
+          totalImageBytes > effectiveLimits.maxTotalImageBytes) ||
+        (effectiveLimits.maxImageBytes !== undefined &&
+          images.some(part => imageBytes(part) > effectiveLimits.maxImageBytes!)) ||
+        (effectiveLimits.maxImageEncodedBytes !== undefined &&
+          images.some(part => part.data.length > effectiveLimits.maxImageEncodedBytes!)) ||
         images.some(
           part =>
             part.width !== undefined &&
             part.height !== undefined &&
             ((dimensionLimit !== undefined &&
               (part.width > dimensionLimit || part.height > dimensionLimit)) ||
-              (limits.maxPixels !== undefined && part.width * part.height > limits.maxPixels))
+              (effectiveLimits.maxPixels !== undefined &&
+                part.width * part.height > effectiveLimits.maxPixels))
         ) ||
-        requestBytes > limits.maxVisualRequestBytes
+        requestBytes > effectiveLimits.maxVisualRequestBytes
       )
     }
 
-    let demoted = 0
+    // Phase 2 — aggregate trimming from two queues. Channel-retained images are
+    // mostly retained context, so they go first, oldest first (`shift()`):
+    // candidates follow hydration order (creation time), which puts current-turn
+    // images last except when a current-turn row is older than the whole
+    // hydration window (`X12`, `S67`). GFS images were fetched by a
+    // tool in this turn for the task at hand, so they go only after every
+    // channel image, in the `#650/#670` LIFO (`pop()`) order a GFS-only request
+    // has always had.
+    const channelRemaining = remaining.filter(c => c.kind === 'channel_retained')
+    const gfsRemaining = remaining.filter(c => c.kind === 'gfs')
     for (;;) {
       if (!exceeds(messages)) {
         if (demoted > 0)
           logger.info(
             { provider: this.providerName, model: this.model, demotedImages: demoted },
-            'GFS images projected to references for this provider attempt'
+            'Visual images projected/demoted for this provider attempt'
           )
         return messages
       }
-      const selected = candidates.pop()
+      const selected = channelRemaining.shift() ?? gfsRemaining.pop()
       if (!selected) throw new VisualInputError('limit_exceeded')
-      messages = projectGfsMessages(messages, new Set([selected]), 'image_input_limit_exceeded')
+      demoteCandidates([selected], 'image_input_limit_exceeded')
       demoted++
     }
   }
@@ -501,7 +652,8 @@ export class LlmPortAdapter implements LlmPort {
     input: ChatMessage[],
     method: ImageTransportOperation
   ): ChatMessage[] {
-    const messages = this.removeMalformedToolImages(input, method)
+    const afterToolSanitize = this.removeMalformedToolImages(input, method)
+    const messages = this.removeInvalidChannelRetainedImages(afterToolSanitize, method)
     for (const message of messages) {
       if (message.contentParts === undefined) continue
       if (
@@ -536,7 +688,8 @@ export class LlmPortAdapter implements LlmPort {
             new Set(gfsImages),
             'provider_visual_profile_unavailable'
           )
-        if (hasUnknownImageGeometry(messages, limits))
+        const nonChannelMessages = messages.filter(m => m.imageOrigin !== 'channel_retained')
+        if (hasUnknownImageGeometry(nonChannelMessages, limits))
           return projectGfsMessages(messages, new Set(gfsImages), 'geometry_unknown')
       }
       return messages
@@ -544,8 +697,14 @@ export class LlmPortAdapter implements LlmPort {
 
     const carriesImages = (message: ChatMessage): boolean =>
       message.contentParts?.some(part => part.type === 'image') === true
+    // Keep Desktop `#654/#669` hard-refusal strictly for Desktop user images
+    // (absent `imageOrigin`). Both `tool_result` and `channel_retained` degrade
+    // gracefully on non-vision models and failover attempts (`X12`, `S42`, `S43`).
     const userImages = messages.some(
-      message => carriesImages(message) && message.imageOrigin !== 'tool_result'
+      message =>
+        carriesImages(message) &&
+        message.imageOrigin !== 'tool_result' &&
+        message.imageOrigin !== 'channel_retained'
     )
     if (userImages) {
       logger.warn(
@@ -570,12 +729,36 @@ export class LlmPortAdapter implements LlmPort {
       )
     }
 
+    const denialDetail = imageInputDenialMessage(decision, {
+      provider: this.providerName,
+      model: this.model,
+    })
     const gfsImages = gfsImageParts(messages)
-    const projected = projectGfsMessages(
+    let projected = projectGfsMessages(
       messages,
       new Set(gfsImages),
       'model_image_input_unavailable'
     )
+    const channelImages = channelRetainedImageParts(projected)
+    if (channelImages.length > 0) {
+      logger.info(
+        {
+          component: 'LlmPortAdapter',
+          provider: this.providerName,
+          model: this.model,
+          method,
+          reason: decision.reason,
+          demotedChannelImages: channelImages.length,
+        },
+        'channel-retained images demoted: model attempt does not support image input'
+      )
+      projected = projectChannelRetainedMessages(
+        projected,
+        new Set(channelImages),
+        'model_image_input_unavailable',
+        denialDetail
+      )
+    }
     const withheld = projected.filter(
       message => message.imageOrigin === 'tool_result' && carriesImages(message)
     )
@@ -596,10 +779,7 @@ export class LlmPortAdapter implements LlmPort {
       },
       'tool screenshots withheld: model has no affirmative image-input evidence'
     )
-    const notice = `[${count} screenshot(s) returned by tool results were not forwarded: ${imageInputDenialMessage(
-      decision,
-      { provider: this.providerName, model: this.model }
-    )}]`
+    const notice = `[${count} screenshot(s) returned by tool results were not forwarded: ${denialDetail}]`
     // The rewritten message drops `contentParts` and `imageOrigin` and keeps
     // everything else the wire needs. `toolUseLoopMessages` builds this message
     // with only `role`/`content`/`contentParts`, so `tool_calls` and
@@ -616,6 +796,45 @@ export class LlmPortAdapter implements LlmPort {
           }
         : message
     )
+  }
+
+  /**
+   * Demote any `channel_retained` image part whose strict container framing
+   * validation did not pass (`visualValid !== true`) or whose encoding/MIME is
+   * malformed before provider dispatch (`X12`, `R58`, `S58`). Never throws
+   * `LlmError` for channel-retained images.
+   */
+  private removeInvalidChannelRetainedImages(
+    messages: ChatMessage[],
+    method: ImageTransportOperation
+  ): ChatMessage[] {
+    const invalidParts = new Set<MessageContentPart>()
+    for (const message of messages) {
+      if (message.imageOrigin !== 'channel_retained' || !Array.isArray(message.contentParts)) {
+        continue
+      }
+      for (const part of message.contentParts) {
+        if (
+          part &&
+          part.type === 'image' &&
+          (part.visualValid !== true || !isWellFormedImagePart(part))
+        ) {
+          invalidParts.add(part)
+        }
+      }
+    }
+    if (invalidParts.size === 0) return messages
+    logger.info(
+      {
+        component: 'LlmPortAdapter',
+        provider: this.providerName,
+        model: this.model,
+        method,
+        count: invalidParts.size,
+      },
+      'channel-retained images demoted before provider dispatch: invalid container framing'
+    )
+    return projectChannelRetainedMessages(messages, invalidParts, 'image_framing_invalid')
   }
 
   /**
@@ -718,30 +937,16 @@ export class LlmPortAdapter implements LlmPort {
       }
     }
     if (!this.usageReporter || !this.staticContext || !usageContext || !usage) return
-    if (this.providerName === 'codex-subscription') return
-    const event: LlmUsageEvent = {
-      request_id: requestId,
-      ts: new Date().toISOString(),
-      run_id: usageContext.traceContext?.runId ?? null,
-      host_ref: this.staticContext.host_ref,
-      context_ref: this.staticContext.context_ref,
-      team_id: usageContext.team_id ?? null,
-      provider: this.providerName,
+    // codex-subscription yields no event. Counters above still run.
+    const event = buildLlmUsageEvent({
+      requestId,
+      staticContext: this.staticContext,
+      providerName: this.providerName,
       model: this.model,
-      llm_secret_name: this.staticContext.llm_secret_name,
-      source_kind: usageContext.source_kind,
-      user_id: usageContext.user_id ?? null,
-      sender: usageContext.sender ?? null,
-      channel_type: usageContext.channel_type ?? null,
-      recipe_name: usageContext.recipe_name ?? null,
-      cron_job_id: usageContext.cron_job_id ?? null,
-      task_id: usageContext.task_id ?? null,
-      iteration: usageContext.iteration ?? null,
-      input_tokens: usage.input_tokens,
-      output_tokens: usage.output_tokens,
-      cache_read_tokens: usage.cache_read_tokens,
-      cache_write_tokens: usage.cache_write_tokens,
-    }
+      usageContext,
+      usage,
+    })
+    if (!event) return
     this.usageReporter.enqueue(event)
   }
 

@@ -257,6 +257,17 @@ export interface Config {
    * `server.ts` and rpc-proxy (issue #678).
    */
   attachmentFileMaxBytes: number
+  /**
+   * Issue #1640 — maximum raw bytes accepted on
+   * `POST /v1/runtime/channel-attachments/ingest`. Defaults to
+   * `attachmentFileMaxBytes` (11 MiB) and is configurable up to 20 MiB.
+   */
+  channelAttachmentMaxBytes: number
+  /**
+   * Issue #1640 — retention TTL in hours for PVC-backed channel attachments.
+   * Default 168h (7 days).
+   */
+  channelAttachmentTtlHours: number
   /** Bytes one `clerum__attachment_read` call may return (issue #666). */
   attachmentTextReadMaxBytes: number
   /**
@@ -406,19 +417,28 @@ function getEnvBool(key: string, defaultValue: boolean): boolean {
   return value.toLowerCase() === 'true' || value === '1'
 }
 
-function getEnvNumber(key: string, defaultValue: number): number {
-  const value = process.env[key]
-  if (!value) return defaultValue
-  const parsed = parseInt(value, 10)
-  // Guard against NaN and non-positive values — fall back to the default.
-  // Warn only when the value was actually set but invalid, so a typo'd env var
-  // is visible in logs rather than silently ignored.
-  if (!Number.isFinite(parsed) || parsed <= 0) {
-    logger.warn(
-      { component: 'Config', configurationKey: key, defaultValue },
-      'Invalid positive integer configuration; using its default'
+/**
+ * #1493: unset or "" means the default; anything else must be plain decimal
+ * digits. Number() and parseInt() also read '3e4', '0x7530', '+30000',
+ * '030000', '30000.0', '60abc' and padded values, which the range checks
+ * cannot see. A refused value returns NaN so the caller's check throws.
+ */
+function plainPositiveIntegerOrDefault(raw: string | undefined, defaultValue: number): number {
+  if (raw === undefined || raw === '') return defaultValue
+  return /^[1-9]\d*$/.test(raw) ? Number(raw) : Number.NaN
+}
+
+/**
+ * CLERUM_DYNAMIC_TOOLS_THRESHOLD — minimum deferrable (MCP) tool count above
+ * which the dynamic-tools bridge activates. A set value that is not a positive
+ * integer in plain digits stops the Host at startup.
+ */
+export function parseDynamicToolsThreshold(raw: string | undefined): number {
+  const parsed = plainPositiveIntegerOrDefault(raw, 60)
+  if (!Number.isSafeInteger(parsed) || parsed <= 0) {
+    throw new Error(
+      `[Config] CLERUM_DYNAMIC_TOOLS_THRESHOLD='${raw}' is not a positive integer in plain digits`
     )
-    return defaultValue
   }
   return parsed
 }
@@ -458,17 +478,23 @@ export function resolveMcpHostRuntimeKind(input: {
 /**
  * Stage 3 (stateless-agents) — parse CLERUM_STATELESS_HEARTBEAT_INTERVAL_MS.
  *
- * Fail loud: an explicitly-set but non-positive-integer value THROWS at
- * config load time (same posture as CLERUM_DB_BARRIER_MODE). A silent
- * getEnvNumber-style fallback would let a typo'd cadence drive HCC's
- * suspend decisions. Unset / empty returns the 30s default.
+ * Fail loud: a set value that is not a positive integer in plain digits
+ * THROWS at config load time (same posture as CLERUM_DB_BARRIER_MODE). A
+ * silent fallback to the default would let a typo'd cadence drive HCC's
+ * suspend decisions. Unset or "" returns the 30s default. The value drives a
+ * timer, so it must be at most 2147483647 ms: a larger delay makes the
+ * heartbeat fire after about 1 ms.
  */
 export function parseStatelessHeartbeatIntervalMs(raw: string | undefined): number {
-  if (raw === undefined || raw.trim() === '') return 30_000
-  const parsed = Number(raw)
-  if (!Number.isInteger(parsed) || parsed <= 0) {
+  const parsed = plainPositiveIntegerOrDefault(raw, 30_000)
+  if (!Number.isSafeInteger(parsed) || parsed <= 0) {
     throw new Error(
-      `[Config] CLERUM_STATELESS_HEARTBEAT_INTERVAL_MS='${raw}' is not a positive integer`
+      `[Config] CLERUM_STATELESS_HEARTBEAT_INTERVAL_MS='${raw}' is not a positive integer in plain digits`
+    )
+  }
+  if (parsed > MAX_TIMER_DELAY_MS) {
+    throw new Error(
+      `[Config] CLERUM_STATELESS_HEARTBEAT_INTERVAL_MS='${raw}' must be at most ${MAX_TIMER_DELAY_MS}`
     )
   }
   return parsed
@@ -607,6 +633,18 @@ const attachmentFileMaxBytes = getExecutionLimit(
   false,
   11_534_336
 )
+const channelAttachmentMaxBytes = getExecutionLimit(
+  'CLERUM_CHANNEL_ATTACHMENT_MAX_BYTES',
+  attachmentFileMaxBytes,
+  false,
+  20_971_520
+)
+const channelAttachmentTtlHours = getExecutionLimit(
+  'CLERUM_CHANNEL_ATTACHMENT_TTL_HOURS',
+  168,
+  false,
+  8_760
+)
 const configuredWorkflowEnabled = getEnvBool('CLERUM_WORKFLOW_ENABLED', false)
 const configuredRuntimeKind = resolveMcpHostRuntimeKind({
   workflowEnabled: configuredWorkflowEnabled,
@@ -642,25 +680,103 @@ export function resolveDevModelProvider(raw: string | undefined): LlmProvider | 
   return raw
 }
 
+/** Per-request timeout of every Context Mapper (HCC) fetch, including the inventory poll. */
+export const CONTEXT_MAPPER_REQUEST_TIMEOUT_MS = 10_000
+/** Slack for timer lateness across the polls the authority deadline must absorb. */
+export const HCC_AUTHORITY_SCHEDULING_ALLOWANCE_MS = 1_000
+/** Consecutive failed HCC inventory polls a healthy MCP fleet must survive. */
+export const HCC_AUTHORITY_MIN_TOLERATED_MISSED_POLLS = 2
+/** Hard upper bound applied to HCC_AUTHORITY_MAX_STALENESS_MS before validation. */
+export const HCC_AUTHORITY_MAX_STALENESS_CEILING_MS = 600_000 // 10 min
+
+/** Default of HCC_AUTHORITY_MAX_STALENESS_MS. */
+export const HCC_AUTHORITY_MAX_STALENESS_DEFAULT_MS = 180_000
+
 /**
- * Keep the poll cadence strictly inside the authority-retention window.
+ * Reads HCC_AUTHORITY_MAX_STALENESS_MS in every mode, dev included. Unset or ""
+ * means the default; anything else must be plain decimal digits. parseInt would
+ * read '180s' as 180 and '1e5' as 1, and a fallback to the default would hide
+ * the misconfiguration.
+ */
+export function parseHccAuthorityMaxStalenessMs(raw: string | undefined): number {
+  if (raw === undefined || raw === '') return HCC_AUTHORITY_MAX_STALENESS_DEFAULT_MS
+  if (!/^[1-9][0-9]*$/.test(raw)) {
+    throw new Error(
+      `HCC_AUTHORITY_MAX_STALENESS_MS ("${raw}") must be a positive whole number of milliseconds in plain digits; refusing to start`
+    )
+  }
+  return Math.min(Number(raw), HCC_AUTHORITY_MAX_STALENESS_CEILING_MS)
+}
+
+function assertPositiveSafeIntegerMs(name: string, value: number): void {
+  if (!Number.isSafeInteger(value) || value <= 0) {
+    throw new Error(
+      `${name} (${value}ms) must be a positive safe integer number of milliseconds; refusing to start`
+    )
+  }
+}
+
+/**
+ * Require the authority staleness bound S to absorb
+ * HCC_AUTHORITY_MIN_TOLERATED_MISSED_POLLS (N) failed HCC polls.
  *
- * A cadence at or above the staleness ceiling guarantees that a healthy fleet
- * can be revoked before the next authoritative poll arrives. Failing startup
- * closed is safer than silently widening the retention window or allowing a
- * deployment to flap forever after every successful reconnect.
+ * Rule: S >= I + N * max(I, T) + T + J, where I is the poll interval, T the
+ * inventory request timeout and J the scheduling allowance.
+ *
+ * Derivation. The deadline is armed at the arrival of the last good answer
+ * (t0), at t0 + S. The next poll starts no later than t0 + I. A failed poll
+ * lasts at most T, and the coalesced runner starts the next poll at the next
+ * tick, or immediately when a tick fired while the failed poll was in flight,
+ * so consecutive starts are at most max(I, T) apart. After N failed polls the
+ * next poll therefore answers no later than t0 + I + N * max(I, T) + T. A
+ * smaller S revokes a healthy fleet that only lost N polls to an HCC restart,
+ * which is issue #1350. The previous rule (I < S) tolerated no missed poll.
+ *
+ * Not covered by the rule:
+ * - the 401 -> credential refresh -> retry path inside one poll
+ *   (ContextMapperClient), which can make that poll last 2T plus the refresh;
+ * - event-loop stalls longer than J;
+ * - J also absorbs the setInterval drift over the N + 1 ticks (about 0.5 ms per
+ *   tick measured, so about 1.5 ms at N = 2);
+ * - cold start before the first success: no deadline is armed until then, so S
+ *   does not govern it;
+ * - a poll whose pollServers() answers and whose reconciliation then fails:
+ *   each server's getAuthToken has its own request timeout T, so that poll
+ *   lasts longer than T (R1-L11).
+ *
+ * Every argument must be a positive safe integer, so a value that did not come
+ * through the strict parsers in this file still fails closed: setInterval(fn, NaN)
+ * polls every 1 ms.
+ * Failing startup closed is safer than retaining or revoking authority on a
+ * cadence the bound was never checked against.
  */
 export function validateHccAuthorityTiming(
   contextMapperPollIntervalMs: number,
-  hccAuthorityMaxStalenessMs: number
+  hccAuthorityMaxStalenessMs: number,
+  contextMapperRequestTimeoutMs: number
 ): void {
-  if (
-    Number.isFinite(contextMapperPollIntervalMs) &&
-    Number.isFinite(hccAuthorityMaxStalenessMs) &&
-    contextMapperPollIntervalMs >= hccAuthorityMaxStalenessMs
-  ) {
+  assertPositiveSafeIntegerMs('CLERUM_CONTEXT_MAPPER_POLL_INTERVAL', contextMapperPollIntervalMs)
+  assertPositiveSafeIntegerMs('HCC_AUTHORITY_MAX_STALENESS_MS', hccAuthorityMaxStalenessMs)
+  assertPositiveSafeIntegerMs('Context Mapper request timeout', contextMapperRequestTimeoutMs)
+
+  const missedPolls = HCC_AUTHORITY_MIN_TOLERATED_MISSED_POLLS
+  const pollSpacingMs = Math.max(contextMapperPollIntervalMs, contextMapperRequestTimeoutMs)
+  const minimumMs =
+    contextMapperPollIntervalMs +
+    missedPolls * pollSpacingMs +
+    contextMapperRequestTimeoutMs +
+    HCC_AUTHORITY_SCHEDULING_ALLOWANCE_MS
+  if (hccAuthorityMaxStalenessMs < minimumMs) {
     throw new Error(
-      `CLERUM_CONTEXT_MAPPER_POLL_INTERVAL (${contextMapperPollIntervalMs}ms) must be less than HCC_AUTHORITY_MAX_STALENESS_MS (${hccAuthorityMaxStalenessMs}ms)`
+      `HCC_AUTHORITY_MAX_STALENESS_MS (${hccAuthorityMaxStalenessMs}ms, effective after the ` +
+        `${HCC_AUTHORITY_MAX_STALENESS_CEILING_MS}ms cap) must be at least poll interval + ` +
+        `${missedPolls} × max(poll interval, inventory request timeout) + inventory request timeout + ` +
+        `${HCC_AUTHORITY_SCHEDULING_ALLOWANCE_MS}ms scheduling allowance = ` +
+        `${contextMapperPollIntervalMs} + ${missedPolls * pollSpacingMs} + ` +
+        `${contextMapperRequestTimeoutMs} + ${HCC_AUTHORITY_SCHEDULING_ALLOWANCE_MS} = ${minimumMs}ms ` +
+        `(CLERUM_CONTEXT_MAPPER_POLL_INTERVAL=${contextMapperPollIntervalMs}ms, request timeout ` +
+        `${contextMapperRequestTimeoutMs}ms), so that ${missedPolls} missed HCC polls followed by an ` +
+        `answer at the request timeout cannot revoke a healthy MCP fleet; refusing to start`
     )
   }
 }
@@ -669,12 +785,19 @@ export function validateHccAuthorityTiming(
  * Parse one positive-integer knob, failing startup closed on a set-but-invalid
  * value rather than silently falling back — a mistyped probe budget must be
  * visible at boot, not degrade the shared rate-limit bucket in production.
+ * Unset or "" means the default; anything else must be plain digits, at most
+ * `maximum`. A value used as a request or wait timeout passes
+ * MAX_TIMER_DELAY_MS, so a larger one stops the Host at boot instead of
+ * failing or ending its wait at runtime.
  */
-function parseBootstrapNumber(key: string, defaultValue: number, min = 1): number {
+function parseBootstrapNumber(key: string, defaultValue: number, maximum: number): number {
   const raw = process.env[key]
-  const value = raw === undefined ? defaultValue : Number(raw)
-  if (!Number.isFinite(value) || value < min) {
-    throw new Error(`${key} must be a finite number >= ${min} (got '${raw}')`)
+  const value = plainPositiveIntegerOrDefault(raw, defaultValue)
+  if (!Number.isSafeInteger(value) || value < 1) {
+    throw new Error(`${key} must be a positive integer in plain digits (got '${raw}')`)
+  }
+  if (value > maximum) {
+    throw new Error(`${key} must be at most ${maximum} (got '${raw}')`)
   }
   return value
 }
@@ -695,13 +818,44 @@ const OAUTH_BROKER_SHARED_BUCKET_PER_MIN = 60
 export function buildMcpCatalogBootstrapConfig(): McpCatalogBootstrapConfig {
   const cfg: McpCatalogBootstrapConfig = {
     enabled: getEnvBool('MCP_CATALOG_BOOTSTRAP_ENABLED', true),
-    waitBudgetMs: parseBootstrapNumber('MCP_CATALOG_BOOTSTRAP_WAIT_BUDGET_MS', 4000),
-    probeTimeoutMs: parseBootstrapNumber('MCP_CATALOG_BOOTSTRAP_PROBE_TIMEOUT_MS', 2000),
-    connectTimeoutMs: parseBootstrapNumber('MCP_CATALOG_BOOTSTRAP_CONNECT_TIMEOUT_MS', 8000),
-    negativeTtlMs: parseBootstrapNumber('MCP_CATALOG_BOOTSTRAP_NEGATIVE_TTL_MS', 15000),
-    failureTtlMs: parseBootstrapNumber('MCP_CATALOG_BOOTSTRAP_FAILURE_TTL_MS', 60000),
-    probesPerMin: parseBootstrapNumber('MCP_CATALOG_BOOTSTRAP_PROBES_PER_MIN', 20),
-    backoffMs: parseBootstrapNumber('MCP_CATALOG_BOOTSTRAP_BACKOFF_MS', 30000),
+    // Timeouts: the wait budget and the probe timeout arm timers, and an MCP
+    // request rejects a connect timeout above the timer range.
+    waitBudgetMs: parseBootstrapNumber(
+      'MCP_CATALOG_BOOTSTRAP_WAIT_BUDGET_MS',
+      4000,
+      MAX_TIMER_DELAY_MS
+    ),
+    probeTimeoutMs: parseBootstrapNumber(
+      'MCP_CATALOG_BOOTSTRAP_PROBE_TIMEOUT_MS',
+      2000,
+      MAX_TIMER_DELAY_MS
+    ),
+    connectTimeoutMs: parseBootstrapNumber(
+      'MCP_CATALOG_BOOTSTRAP_CONNECT_TIMEOUT_MS',
+      8000,
+      MAX_TIMER_DELAY_MS
+    ),
+    // TTLs and back-off are added to the current time, never armed as timers.
+    negativeTtlMs: parseBootstrapNumber(
+      'MCP_CATALOG_BOOTSTRAP_NEGATIVE_TTL_MS',
+      15000,
+      Number.MAX_SAFE_INTEGER
+    ),
+    failureTtlMs: parseBootstrapNumber(
+      'MCP_CATALOG_BOOTSTRAP_FAILURE_TTL_MS',
+      60000,
+      Number.MAX_SAFE_INTEGER
+    ),
+    probesPerMin: parseBootstrapNumber(
+      'MCP_CATALOG_BOOTSTRAP_PROBES_PER_MIN',
+      20,
+      Number.MAX_SAFE_INTEGER
+    ),
+    backoffMs: parseBootstrapNumber(
+      'MCP_CATALOG_BOOTSTRAP_BACKOFF_MS',
+      30000,
+      Number.MAX_SAFE_INTEGER
+    ),
   }
   if (cfg.probeTimeoutMs >= cfg.waitBudgetMs) {
     throw new Error(
@@ -728,7 +882,7 @@ function getDevHostConfig(): HostSpec | undefined {
 
 /**
  * Parse CLERUM_MCP_SERVERS JSON for dev mode.
- * Format: a flat McpServerInfo[] — [{"name": "...", "contextRef": "...", "transport": {...}}]
+ * Format: a flat McpServerInfo[] — [{"name": "...", "transport": {...}}]
  * (no `spec` wrapper; the parsed JSON is used as-is, without shape validation).
  */
 function parseDevMcpServers(): McpServerInfo[] | undefined {
@@ -802,9 +956,24 @@ function parseApprovalPromptHistoryMaxBytes(raw: string): number {
   return Number.isSafeInteger(value) && value >= 1_024 && value <= 32_768 ? value : Number.NaN
 }
 
-const contextMapperPollInterval = parseInt(
-  getEnv('CLERUM_CONTEXT_MAPPER_POLL_INTERVAL', '30000')!,
-  10
+function parseContextMapperPollIntervalMs(raw: string): number {
+  if (!/^[1-9][0-9]*$/.test(raw)) {
+    throw new Error(
+      `CLERUM_CONTEXT_MAPPER_POLL_INTERVAL ("${raw}") must be a positive whole number of milliseconds in plain digits; refusing to start`
+    )
+  }
+  const value = Number(raw)
+  // A larger timer delay overflows and fires after about 1 ms.
+  if (value > MAX_TIMER_DELAY_MS) {
+    throw new Error(
+      `CLERUM_CONTEXT_MAPPER_POLL_INTERVAL ("${raw}") must be at most ${MAX_TIMER_DELAY_MS} milliseconds; refusing to start`
+    )
+  }
+  return value
+}
+
+const contextMapperPollInterval = parseContextMapperPollIntervalMs(
+  getEnv('CLERUM_CONTEXT_MAPPER_POLL_INTERVAL', '30000')!
 )
 // Fail-closed window for an UNREACHABLE HCC (5xx / transport failures only).
 // It is bounded so a revoked-but-unconfirmable authority cannot linger forever,
@@ -821,19 +990,28 @@ const contextMapperPollInterval = parseInt(
 // credential while unavailable and rechecks live authorization when reachable.
 // See issue #425.
 //
-// Operators may lower it, or raise it up to HCC_AUTHORITY_MAX_STALENESS_CEILING_MS
-// for slower-starting clusters. The minikube e2e lane pins 60000 explicitly so the
-// revoke-on-staleness scenario stays fast and deterministic.
-const HCC_AUTHORITY_MAX_STALENESS_CEILING_MS = 600_000 // 10 min hard upper bound
-const hccAuthorityMaxStalenessMs = Math.min(
-  getEnvNumber('HCC_AUTHORITY_MAX_STALENESS_MS', 180_000),
-  HCC_AUTHORITY_MAX_STALENESS_CEILING_MS
+// Operators may raise it up to HCC_AUTHORITY_MAX_STALENESS_CEILING_MS for
+// slower-starting clusters. Since issue #1350, #425's "operators may fail closed
+// sooner" stops at the floor enforced by validateHccAuthorityTiming: the bound must
+// absorb HCC_AUTHORITY_MIN_TOLERATED_MISSED_POLLS (2) failed polls, which is
+// 101000ms at the 30s poll interval. The floor is a validity check, not a
+// recommended value; the 180s default absorbs 4 missed polls. With the 180s
+// default the poll interval may be at most 56333ms (196333ms at the 600s cap);
+// see docs/deploy/releases-and-upgrades.md, "mcp-host authority staleness floor".
+const hccAuthorityMaxStalenessMs = parseHccAuthorityMaxStalenessMs(
+  getEnv('HCC_AUTHORITY_MAX_STALENESS_MS')
 )
 
 // Dev mode does not retain a Kubernetes-authoritative MCP fleet, so the
 // production polling/staleness relationship is intentionally not required for
 // local fixture runs. Every cluster-mode process must satisfy it at startup.
-if (!devMode) validateHccAuthorityTiming(contextMapperPollInterval, hccAuthorityMaxStalenessMs)
+if (!devMode) {
+  validateHccAuthorityTiming(
+    contextMapperPollInterval,
+    hccAuthorityMaxStalenessMs,
+    CONTEXT_MAPPER_REQUEST_TIMEOUT_MS
+  )
+}
 
 export const config: Config = {
   devMode,
@@ -936,7 +1114,9 @@ export const config: Config = {
   // suspended session only blocks its OWN session's next tasks (it frees the
   // global concurrency slot in SessionProcessor), and the durable pending row is
   // still bounded by `pendingApprovalTtlMs` (7d) + the boot-time reaper.
-  agentApprovalTimeout: parseInt(getEnv('CLERUM_APPROVAL_TIMEOUT', '0')!, 10),
+  // Whole ms from 0 to the Node.js timer range; anything else stops the Host at
+  // config load.
+  agentApprovalTimeout: getExecutionLimit('CLERUM_APPROVAL_TIMEOUT', 0, true),
   pendingApprovalTtlMs:
     parseInt(getEnv('CLERUM_PENDING_APPROVAL_TTL_HOURS', '168')!, 10) * 3600 * 1000, // 7d default
 
@@ -1055,7 +1235,7 @@ export const config: Config = {
   dynamicToolsEnabled: getEnvBool('CLERUM_DYNAMIC_TOOLS_ENABLED', false),
   // F1 (dynamic-tool-loading) — Minimum deferrable (MCP) tool count above which
   // the bridge activates when enabled; small hosts stay on passthrough.
-  dynamicToolsThreshold: getEnvNumber('CLERUM_DYNAMIC_TOOLS_THRESHOLD', 60),
+  dynamicToolsThreshold: parseDynamicToolsThreshold(process.env.CLERUM_DYNAMIC_TOOLS_THRESHOLD),
 
   // T2.1 — Conversation store backend selector.
   //
@@ -1159,6 +1339,8 @@ export const config: Config = {
   attachmentMaxCount: parseInt(getEnv('CLERUM_ATTACHMENT_MAX_COUNT', '3')!, 10),
   attachmentMaxBytes: parseInt(getEnv('CLERUM_ATTACHMENT_MAX_BYTES', '52428800')!, 10),
   attachmentFileMaxBytes,
+  channelAttachmentMaxBytes,
+  channelAttachmentTtlHours,
   attachmentTextReadMaxBytes,
   fileReferenceMaxCount: FILE_REFERENCE_MAX_COUNT,
   activityBufferSize: parseInt(getEnv('MCP_HOST_ACTIVITY_BUFFER_SIZE', '1000')!, 10),

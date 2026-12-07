@@ -44,7 +44,7 @@ describe('authorizeProviderMessage response shape', () => {
   // the assertion would hold with the `!response.ok` guard deleted. Only a
   // parseable `reason: 'unresolved'` on a non-2xx proves the status is what
   // suppresses the reason.
-  it('returns no reason when the response is not ok, so callers stay silent', async () => {
+  it('returns reason error when the response is not ok, so callers stay silent and allow retries', async () => {
     vi.stubGlobal(
       'fetch',
       vi.fn(
@@ -53,10 +53,13 @@ describe('authorizeProviderMessage response shape', () => {
       )
     )
     const client = new RPCClient('http://mcp-host.test')
-    expect(await client.authorizeProviderMessage(identity as never)).toEqual({ authorized: false })
+    expect(await client.authorizeProviderMessage(identity as never)).toEqual({
+      authorized: false,
+      reason: 'error',
+    })
   })
 
-  it('returns no reason when the request throws', async () => {
+  it('returns reason error when the request throws', async () => {
     vi.stubGlobal(
       'fetch',
       vi.fn(async () => {
@@ -64,30 +67,32 @@ describe('authorizeProviderMessage response shape', () => {
       })
     )
     const client = new RPCClient('http://mcp-host.test')
-    expect(await client.authorizeProviderMessage(identity as never)).toEqual({ authorized: false })
+    expect(await client.authorizeProviderMessage(identity as never)).toEqual({
+      authorized: false,
+      reason: 'error',
+    })
   })
 
-  it('omits the reason when an older mcp-host returns only authorized', async () => {
+  it('returns reason error when an older mcp-host returns only authorized false', async () => {
     vi.stubGlobal(
       'fetch',
       vi.fn(async () => new Response(JSON.stringify({ authorized: false })))
     )
     const client = new RPCClient('http://mcp-host.test')
-    expect(await client.authorizeProviderMessage(identity as never)).toEqual({ authorized: false })
+    expect(await client.authorizeProviderMessage(identity as never)).toEqual({
+      authorized: false,
+      reason: 'error',
+    })
   })
 
-  it('drops an unrecognized reason value instead of passing it through', async () => {
+  it('maps an unrecognized reason value to error instead of passing it through', async () => {
     vi.stubGlobal(
       'fetch',
       vi.fn(async () => new Response(JSON.stringify({ authorized: false, reason: 'banana' })))
     )
     const client = new RPCClient('http://mcp-host.test')
     const result = await client.authorizeProviderMessage(identity as never)
-    expect(result).toEqual({ authorized: false })
-    // toEqual alone would not catch a `reason: undefined` key surviving the
-    // whitelist check, since it treats an undefined-valued key as absent.
-    // Assert the key itself is gone.
-    expect('reason' in result).toBe(false)
+    expect(result).toEqual({ authorized: false, reason: 'error' })
   })
 })
 
@@ -555,17 +560,14 @@ describe('unresolved notice link', () => {
   })
 
   it('links straight to the Teams tab, not the Profile UI root', async () => {
-    // The root drops the user on Profile with no indication of where to go, and
-    // the path they need is four levels in (Settings > Social channels > Teams >
-    // Connect). Deep-link to the tab that owns the Connect button.
+    // Deep-link to Social channels > Teams > Connect so the recipient lands
+    // on the provider that rejected their message.
     const { deliver, sendMessage } = buildReader({
       medium: 'teams',
       profileUiUrl: 'https://profile.example.com',
     })
     await deliver()
-    expect(sendMessage.mock.calls[0][1]).toContain(
-      'https://profile.example.com/settings/social/teams'
-    )
+    expect(sendMessage.mock.calls[0][1]).toContain('https://profile.example.com/channels/teams')
   })
 
   it('links straight to the Slack tab too', async () => {
@@ -574,9 +576,7 @@ describe('unresolved notice link', () => {
       profileUiUrl: 'https://profile.example.com',
     })
     await deliver('C1', 'U1')
-    expect(sendEphemeral.mock.calls[0][2]).toContain(
-      'https://profile.example.com/settings/social/slack'
-    )
+    expect(sendEphemeral.mock.calls[0][2]).toContain('https://profile.example.com/channels/slack')
   })
 
   it('does not double the slash when the configured URL has a trailing one', async () => {
@@ -585,10 +585,8 @@ describe('unresolved notice link', () => {
       profileUiUrl: 'https://profile.example.com/',
     })
     await deliver()
-    expect(sendMessage.mock.calls[0][1]).toContain(
-      'https://profile.example.com/settings/social/teams'
-    )
-    expect(sendMessage.mock.calls[0][1]).not.toContain('.com//settings')
+    expect(sendMessage.mock.calls[0][1]).toContain('https://profile.example.com/channels/teams')
+    expect(sendMessage.mock.calls[0][1]).not.toContain('.com//channels')
   })
 
   it('pins the Teams copy exactly, the way the Slack copy is pinned', async () => {
@@ -599,11 +597,11 @@ describe('unresolved notice link', () => {
     await deliver()
     expect(sendMessage.mock.calls[0][1]).toBe(
       "I can't accept messages from this Teams account. If you haven't linked it yet on the " +
-        'profile UI, open Settings > Social channels > Teams and choose Connect Microsoft Teams. ' +
+        'profile UI, open Social channels > Teams and choose Connect Microsoft Teams. ' +
         'If you think you should already have access, contact your admin.'
     )
     expect(sendMessage.mock.calls[0][1]).not.toContain('undefined')
-    expect(sendMessage.mock.calls[0][1]).not.toContain('/settings/social')
+    expect(sendMessage.mock.calls[0][1]).not.toContain('/channels')
   })
 
   it('sends the copy unchanged when no profile URL is configured', async () => {
@@ -612,11 +610,11 @@ describe('unresolved notice link', () => {
     const text = sendEphemeral.mock.calls[0][2]
     expect(text).toBe(
       "I can't accept messages from this Slack account. If you haven't linked it yet on the " +
-        'profile UI, open Settings > Social channels > Slack and choose Connect Slack. ' +
+        'profile UI, open Social channels > Slack and choose Connect Slack. ' +
         'If you think you should already have access, contact your admin.'
     )
     expect(text).not.toContain('undefined')
     // No profile URL configured means no dangling path fragment either.
-    expect(text).not.toContain('/settings/social')
+    expect(text).not.toContain('/channels')
   })
 })

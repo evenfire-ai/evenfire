@@ -1,4 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { onlineIndexAwareQuery } from './helpers/onlineIndexCatalogMock.js'
+import { passwordAdmissionMigrationFixtureResult } from './helpers/passwordAdmissionMigrationFixture.js'
 
 const clientQuery = vi.fn()
 const clientRelease = vi.fn()
@@ -19,21 +21,27 @@ describe('db.initDb', () => {
     vi.resetModules()
     vi.clearAllMocks()
     mockConnect.mockResolvedValue({
-      query: clientQuery,
+      query: onlineIndexAwareQuery(clientQuery),
       release: clientRelease,
     })
     clientQuery.mockResolvedValue({ rows: [], rowCount: 0 })
   })
 
-  it('runs pending migrations under a single advisory-locked transaction and records the baseline', async () => {
+  it('holds one advisory lock while partitioning legacy and composed migration transactions', async () => {
     const { initDb } = await import('../src/db.js')
 
     await initDb()
 
     const sqls = clientQuery.mock.calls.map(([sql]) => String(sql).trim())
 
-    expect(sqls[0]).toContain('SELECT pg_advisory_lock')
-    expect(sqls[1]).toBe('BEGIN')
+    expect(sqls.slice(0, 4)).toEqual([
+      "SET lock_timeout = '10000ms'",
+      "SET statement_timeout = '15000ms'",
+      "SET idle_in_transaction_session_timeout = '15000ms'",
+      "SET client_connection_check_interval = '1s'",
+    ])
+    expect(sqls[4]).toContain('SELECT pg_advisory_lock')
+    expect(sqls[5]).toBe('BEGIN')
     expect(sqls).toContainEqual(
       expect.stringContaining('CREATE TABLE IF NOT EXISTS schema_migrations')
     )
@@ -59,13 +67,50 @@ describe('db.initDb', () => {
     ).toBe(false)
     expect(sqls.some(sql => sql.includes('DROP TABLE IF EXISTS workflow_run_outputs'))).toBe(false)
     expect(sqls).not.toContain('ROLLBACK')
+    // The committed password-admission rollout fence, one dev batch through
+    // 0136_llm_catalog_dismissed_backfill (as in dev), then one transaction per
+    // PR1 version. PR2 uses 18 transactions for schema changes, constraint
+    // validations, and receipts. The two retention versions,
+    // 0159_oidc_member_links and 0160_oidc_desktop_sign_in use one each.
+    const { PR1_MIGRATION_VERSIONS } = await import('../src/migrations/migrationRunner.js')
+    expect(sqls.filter(sql => sql === 'BEGIN')).toHaveLength(2 + PR1_MIGRATION_VERSIONS.length + 22)
+    expect(sqls.filter(sql => sql === 'COMMIT')).toHaveLength(
+      2 + PR1_MIGRATION_VERSIONS.length + 22
+    )
+    expect(sqls.filter(sql => /^ALTER TABLE \w+ VALIDATE CONSTRAINT \w+$/.test(sql))).toHaveLength(
+      8
+    )
     expect(sqls[sqls.length - 2]).toBe('COMMIT')
     expect(sqls[sqls.length - 1]).toContain('SELECT pg_advisory_unlock')
     expect(clientRelease).toHaveBeenCalledTimes(1)
+
+    // The first and last dev migrations after 0106 are recorded inside the
+    // second transaction (the dev batch), before its COMMIT.
+    const receiptIndex = (version: string) =>
+      clientQuery.mock.calls.findIndex(
+        ([sql, values]) =>
+          String(sql).includes('INSERT INTO schema_migrations(version)') &&
+          Array.isArray(values) &&
+          values[0] === version
+      )
+    const devBatchBegin = sqls.indexOf('BEGIN', sqls.indexOf('BEGIN') + 1)
+    const devBatchCommit = sqls.indexOf('COMMIT', devBatchBegin)
+    for (const version of [
+      '0107_llm_provider_attempts_sdk_link',
+      '0130_password_login_success_admission',
+      '0136_llm_catalog_dismissed_backfill',
+    ]) {
+      const index = receiptIndex(version)
+      expect(index, version).toBeGreaterThan(devBatchBegin)
+      expect(index, version).toBeLessThan(devBatchCommit)
+    }
+    expect(receiptIndex('0137_user_access_foundation')).toBeGreaterThan(devBatchCommit)
   })
 
   it('applies the triggered_at audit index migration on top of an already-migrated baseline', async () => {
     clientQuery.mockImplementation(async (sql: string) => {
+      const admissionFixtureResult = passwordAdmissionMigrationFixtureResult(sql)
+      if (admissionFixtureResult) return admissionFixtureResult
       if (sql.includes('SELECT version FROM schema_migrations')) {
         return { rows: [{ version: '0001_control_api_baseline' }], rowCount: 1 }
       }
@@ -94,6 +139,8 @@ describe('db.initDb', () => {
 
   it('applies the workflow approval medium schema migration on already-migrated clusters', async () => {
     clientQuery.mockImplementation(async (sql: string) => {
+      const admissionFixtureResult = passwordAdmissionMigrationFixtureResult(sql)
+      if (admissionFixtureResult) return admissionFixtureResult
       if (sql.includes('SELECT version FROM schema_migrations')) {
         return {
           rows: [
@@ -154,6 +201,8 @@ describe('db.initDb', () => {
 
   it('applies the channel-bound medium account index on clusters migrated through provider events', async () => {
     clientQuery.mockImplementation(async (sql: string) => {
+      const admissionFixtureResult = passwordAdmissionMigrationFixtureResult(sql)
+      if (admissionFixtureResult) return admissionFixtureResult
       if (sql.includes('SELECT version FROM schema_migrations')) {
         return {
           rows: [
@@ -211,6 +260,8 @@ describe('db.initDb', () => {
 
   it('applies the usage-tracking baseline on top of all earlier migrations', async () => {
     clientQuery.mockImplementation(async (sql: string) => {
+      const admissionFixtureResult = passwordAdmissionMigrationFixtureResult(sql)
+      if (admissionFixtureResult) return admissionFixtureResult
       if (sql.includes('SELECT version FROM schema_migrations')) {
         return {
           rows: [
@@ -259,6 +310,8 @@ describe('db.initDb', () => {
 
   it('applies workflow usage attribution schema on already usage-migrated clusters', async () => {
     clientQuery.mockImplementation(async (sql: string) => {
+      const admissionFixtureResult = passwordAdmissionMigrationFixtureResult(sql)
+      if (admissionFixtureResult) return admissionFixtureResult
       if (sql.includes('SELECT version FROM schema_migrations')) {
         return {
           rows: [
@@ -309,6 +362,8 @@ describe('db.initDb', () => {
 
   it('applies workflow admin usage attribution schema without creating parallel identities', async () => {
     clientQuery.mockImplementation(async (sql: string) => {
+      const admissionFixtureResult = passwordAdmissionMigrationFixtureResult(sql)
+      if (admissionFixtureResult) return admissionFixtureResult
       if (sql.includes('SELECT version FROM schema_migrations')) {
         return {
           rows: [
@@ -352,6 +407,8 @@ describe('db.initDb', () => {
 
   it('applies workflow run retention columns on already migrated clusters', async () => {
     clientQuery.mockImplementation(async (sql: string) => {
+      const admissionFixtureResult = passwordAdmissionMigrationFixtureResult(sql)
+      if (admissionFixtureResult) return admissionFixtureResult
       if (sql.includes('SELECT version FROM schema_migrations')) {
         return {
           rows: [
@@ -394,6 +451,8 @@ describe('db.initDb', () => {
 
   it('skips workflow run retention migration when already recorded', async () => {
     clientQuery.mockImplementation(async (sql: string) => {
+      const admissionFixtureResult = passwordAdmissionMigrationFixtureResult(sql)
+      if (admissionFixtureResult) return admissionFixtureResult
       if (sql.includes('SELECT version FROM schema_migrations')) {
         return {
           rows: [
@@ -433,6 +492,8 @@ describe('db.initDb', () => {
 
   it('applies workflow trigger shared foundation schema on already retention-migrated clusters', async () => {
     clientQuery.mockImplementation(async (sql: string) => {
+      const admissionFixtureResult = passwordAdmissionMigrationFixtureResult(sql)
+      if (admissionFixtureResult) return admissionFixtureResult
       if (sql.includes('SELECT version FROM schema_migrations')) {
         return {
           rows: [
@@ -497,6 +558,8 @@ describe('db.initDb', () => {
 
   it('adds approval-target team audit schema on already allowed-team-FK migrated clusters', async () => {
     clientQuery.mockImplementation(async (sql: string) => {
+      const admissionFixtureResult = passwordAdmissionMigrationFixtureResult(sql)
+      if (admissionFixtureResult) return admissionFixtureResult
       if (sql.includes('SELECT version FROM schema_migrations')) {
         return {
           rows: [
@@ -576,6 +639,8 @@ describe('db.initDb', () => {
       '0031_control_admin_session_version',
     ]
     clientQuery.mockImplementation(async (sql: string) => {
+      const admissionFixtureResult = passwordAdmissionMigrationFixtureResult(sql)
+      if (admissionFixtureResult) return admissionFixtureResult
       if (sql.includes('SELECT version FROM schema_migrations')) {
         return {
           rows: appliedVersions.map(version => ({ version })),
@@ -639,6 +704,8 @@ describe('db.initDb', () => {
       '0032_user_delete_audit_set_null',
     ]
     clientQuery.mockImplementation(async (sql: string) => {
+      const admissionFixtureResult = passwordAdmissionMigrationFixtureResult(sql)
+      if (admissionFixtureResult) return admissionFixtureResult
       if (sql.includes('SELECT version FROM schema_migrations')) {
         return {
           rows: appliedVersions.map(version => ({ version })),
@@ -669,6 +736,8 @@ describe('db.initDb', () => {
 
   it('rolls back workflow trigger shared foundation migration when live trigger-bound approvals are malformed', async () => {
     clientQuery.mockImplementation(async (sql: string) => {
+      const admissionFixtureResult = passwordAdmissionMigrationFixtureResult(sql)
+      if (admissionFixtureResult) return admissionFixtureResult
       if (sql.includes('SELECT version FROM schema_migrations')) {
         return {
           rows: [
@@ -720,6 +789,8 @@ describe('db.initDb', () => {
 
   it('drops team workflow grant audit actor FK on already phase-0-migrated clusters', async () => {
     clientQuery.mockImplementation(async (sql: string) => {
+      const admissionFixtureResult = passwordAdmissionMigrationFixtureResult(sql)
+      if (admissionFixtureResult) return admissionFixtureResult
       if (sql.includes('SELECT version FROM schema_migrations')) {
         return {
           rows: [
@@ -765,6 +836,8 @@ describe('db.initDb', () => {
 
   it('enforces workflow approval allowed-team FK on already phase-0-migrated clusters', async () => {
     clientQuery.mockImplementation(async (sql: string) => {
+      const admissionFixtureResult = passwordAdmissionMigrationFixtureResult(sql)
+      if (admissionFixtureResult) return admissionFixtureResult
       if (sql.includes('SELECT version FROM schema_migrations')) {
         return {
           rows: [
@@ -831,6 +904,8 @@ describe('db.initDb', () => {
 
   it('skips migration 0006 when already recorded in schema_migrations', async () => {
     clientQuery.mockImplementation(async (sql: string) => {
+      const admissionFixtureResult = passwordAdmissionMigrationFixtureResult(sql)
+      if (admissionFixtureResult) return admissionFixtureResult
       if (sql.includes('SELECT version FROM schema_migrations')) {
         return {
           rows: [
@@ -870,6 +945,8 @@ describe('db.initDb', () => {
 
   it('applies remaining additive migrations when 0001-0005 are already recorded', async () => {
     clientQuery.mockImplementation(async (sql: string) => {
+      const admissionFixtureResult = passwordAdmissionMigrationFixtureResult(sql)
+      if (admissionFixtureResult) return admissionFixtureResult
       if (sql.includes('SELECT version FROM schema_migrations')) {
         return {
           rows: [
@@ -928,13 +1005,15 @@ describe('db.initDb', () => {
 
     const sqls = clientQuery.mock.calls.map(([sql]) => String(sql).trim())
 
-    expect(sqls[0]).toContain('SELECT pg_advisory_lock')
-    expect(sqls[1]).toBe('BEGIN')
+    expect(sqls[4]).toContain('SELECT pg_advisory_lock')
+    expect(sqls[5]).toBe('BEGIN')
+    expect(sqls.filter(sql => sql === 'COMMIT')).toHaveLength(1)
+    expect(sqls.filter(sql => sql === 'BEGIN')).toHaveLength(2)
     expect(sqls).toContainEqual(
       expect.stringContaining('CREATE TABLE IF NOT EXISTS schema_migrations')
     )
     expect(sqls).toContain('ROLLBACK')
-    expect(sqls).not.toContain('COMMIT')
+    expect(sqls.indexOf('COMMIT')).toBeLessThan(sqls.indexOf('ROLLBACK'))
     expect(sqls[sqls.length - 1]).toContain('SELECT pg_advisory_unlock')
     expect(clientRelease).toHaveBeenCalledTimes(1)
   })
@@ -946,6 +1025,8 @@ describe('db.initDb', () => {
     ).map(migration => ({ version: migration.version }))
 
     clientQuery.mockImplementation(async (sql: string) => {
+      const admissionFixtureResult = passwordAdmissionMigrationFixtureResult(sql)
+      if (admissionFixtureResult) return admissionFixtureResult
       if (sql.includes('SELECT version FROM schema_migrations')) {
         return { rows: priorVersions, rowCount: priorVersions.length }
       }
@@ -961,8 +1042,9 @@ describe('db.initDb', () => {
     expect(sqls).toContainEqual(
       expect.stringContaining('CREATE TABLE IF NOT EXISTS desktop_user_retirement_operations')
     )
+    expect(sqls.filter(sql => sql === 'COMMIT')).toHaveLength(1)
     expect(sqls).toContain('ROLLBACK')
-    expect(sqls).not.toContain('COMMIT')
+    expect(sqls.indexOf('COMMIT')).toBeLessThan(sqls.indexOf('ROLLBACK'))
     const retirementRecord = clientQuery.mock.calls.find(
       ([, params]) =>
         Array.isArray(params) && params[0] === '0094_desktop_user_retirement_lifecycle'
@@ -972,6 +1054,8 @@ describe('db.initDb', () => {
 
   it('deduplicates pending control-admin invitations before creating the opened-status unique index', async () => {
     clientQuery.mockImplementation(async (sql: string) => {
+      const admissionFixtureResult = passwordAdmissionMigrationFixtureResult(sql)
+      if (admissionFixtureResult) return admissionFixtureResult
       if (sql.includes('SELECT version FROM schema_migrations')) {
         return {
           rows: [

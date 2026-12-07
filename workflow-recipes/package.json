@@ -1,20 +1,20 @@
 {
   "name": "workload-recipes-controller",
-  "version": "0.1.479",
+  "version": "0.1.537",
   "description": "Workload Recipes Controller (WRC) - WorkloadRecipe lifecycle management and MCP server interface",
   "main": "dist/main.js",
   "engines": {
-    "node": ">=24.22.1"
+    "node": ">=24.22.3"
   },
   "scripts": {
     "build": "tsc -b",
     "build:docker": "tsc -p tsconfig.build.json",
     "start": "node dist/main.js",
     "dev": "ts-node src/main.ts",
+    "pretest": "tsc -b",
     "test": "vitest run",
     "test:watch": "vitest",
     "test:e2e": "cd tests/e2e && npx vitest run --config vitest.config.ts",
-    "lint": "eslint src --ext .ts",
     "backfill:secret-ownership": "node dist/cli/backfillRecipeSecretOwnership.js"
   },
   "keywords": [
@@ -28,7 +28,9 @@
   "license": "SEE LICENSE IN LICENSE",
   "dependencies": {
     "@aws-sdk/client-s3": "^3.1009.0",
+    "@clerum/action-context-contracts": "file:../packages/action-context-contracts",
     "@clerum/codex-catalog-projection": "file:../packages/codex-catalog-projection",
+    "@clerum/desktop-app-links": "file:../packages/desktop-app-links",
     "@clerum/grok-provider-attempt-contract": "file:../packages/grok-provider-attempt-contract",
     "@clerum/image-policy": "file:../packages/image-policy",
     "@clerum/llm-provider-attempt-contract": "file:../packages/llm-provider-attempt-contract",

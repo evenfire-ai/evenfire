@@ -1,9 +1,13 @@
 import React from 'react'
 import { flushSync } from 'react-dom'
+import { ShellOverlayProvider } from '@contexts/ShellOverlayContext'
+import { TabReferenceSuggestionContext } from '@contexts/TabReferenceSuggestionContext'
+import type { TabReferenceSuggestionValue } from '@contexts/TabReferenceSuggestionContext.types'
 import {
   AgentActivityProvider,
   AgentChatProviders,
   AuthContext,
+  ChatLinkActivationContext,
   DesktopStateProvider,
   McpRuntimeProvider,
   NavigationContext,
@@ -17,19 +21,34 @@ import { ChatLocalSearch } from '@components/ChatLocalSearch'
 import { ChatSwitcher } from '@components/ChatSwitcher'
 import { ChatViewWorkspace } from '@components/ChatViewWorkspace'
 import { CommandPalette } from '@components/CommandPalette'
-import { Button, ToastStack } from '@components/Common'
+import { Button, StatusBanner, ToastStack } from '@components/Common'
+import { CompactNavigationToggle } from '@components/CompactNavigationToggle'
 import { ConfirmDialog } from '@components/ConfirmDialog'
+import { GfsActionHost } from '@components/GfsActionHost'
+import { useGfsActionOverlay } from '@components/GfsActionHost/overlay'
 import { GfsImagePreview } from '@components/GfsImagePreview'
 import { PluginConsentModal } from '@components/PluginConsentModal'
 import type { PluginConsentRequest } from '@components/PluginConsentModal/types'
 import { RightRailShell } from '@components/RightRailShell'
 import { SidebarNav } from '@components/SidebarNav'
+import type { CompactMenuCloseFocus } from '@components/SidebarNav/types'
 import { TitlebarActionsPortal, WindowTitleBar } from '@components/WindowTitleBar'
 import { WorkspaceTabStrip } from '@components/WorkspaceTabStrip'
 import { DESKTOP_ROUTES, SIDEBAR_COLLAPSED_KEY } from '@constants/navigation'
+import {
+  LOCATION_REFERENCE_LIMIT_REASON,
+  TAB_REFERENCE_FILE_LIMIT_TOAST,
+} from '@constants/tabReferenceSuggestion'
 import { THEME_STORAGE_KEY } from '@constants/theme'
-import { desktopQueryKeys } from '@hooks/domain/queryKeys'
+import {
+  desktopQueryKeys,
+  hasGfsSessionGeneration,
+  isGfsSessionAuthorityCurrent,
+  isGfsSessionGeneration,
+} from '@hooks/domain/queryKeys'
 import { isGfsSessionAuthorityFailure } from '@hooks/domain/useGfsBrowserController'
+import { useGfsWatchSubscription } from '@hooks/domain/useGfsWatchSubscription'
+import type { WorkspaceNavigationSnapshot } from '@hooks/domain/useNavigationController'
 import { useAgentChatActionsValue } from '@hooks/useAgentChatActionsValue'
 import { useAppController } from '@hooks/useAppController'
 import {
@@ -38,22 +57,37 @@ import {
   useChatDrawerResize,
 } from '@hooks/useChatDrawerResize'
 import { useEmbedOwnership } from '@hooks/useEmbedOwnership'
+import { useGfsDeepLinkActivation } from '@hooks/useGfsDeepLinkActivation'
+import { useGfsDeepLinkInbox } from '@hooks/useGfsDeepLinkInbox'
+import { useGfsWatchKeyReactions } from '@hooks/useGfsWatchKeyReactions'
+import { useSessionInvalidationReplay } from '@hooks/useSessionInvalidationReplay'
+import { useSessionInvalidationSubscription } from '@hooks/useSessionInvalidationSubscription'
+import { useSidebarResize } from '@hooks/useSidebarResize'
+import { useTabReferenceSuggestion } from '@hooks/useTabReferenceSuggestion'
 import { useWindowFocusBridge } from '@hooks/useWindowFocusBridge'
+import { createChatLinkActivation } from '@lib/chatLinkActivation'
 import type { ChatLocalMatch } from '@lib/chatLocalSearch'
 import { buildLoadedChatSemanticModels } from '@lib/chatMessageSemantics'
+import { releaseComposerDraftForWorkspaceTab } from '@lib/composerDraftStore'
+import { findConversationEntry, openConversationTitle } from '@lib/conversationEntry'
 import type { Launch, LaunchId, LaunchOutcome } from '@lib/embedOwnership.types'
 import { createEmbedOwnershipMachine } from '@lib/embedOwnershipMachine'
 import type { EmbedRefreshErrorEvent } from '@lib/embedOwnershipMachine.types'
 import { embedFailureMessage, embedViewState } from '@lib/embedOwnershipView'
-import { EntityChangeRegistry } from '@lib/entityChangeRegistry'
+import { prefillNewConversationWithGfsResource } from '@lib/gfsConversationPrefill'
+import { derivePendingGfsDeepLinkConfirmation } from '@lib/gfsDeepLinkState'
 import {
   authoritativeGfsStatus,
   expireGfsPreviewTabs,
   markPluginGfsPreviewUnavailable,
-  shouldRevalidateGfsQuery,
 } from '@lib/gfsEntityChangeState'
-import { resolveGfsPreview } from '@lib/gfsPreview'
+import { gfsResourceOpenTarget, resolveGfsPreview } from '@lib/gfsPreview'
+import type { GfsPreviewResource } from '@lib/gfsPreview'
 import { retireClosedGfsPreviewOwners } from '@lib/gfsPreviewRetryOwnership'
+import type { GfsResourceNavigationRequest } from '@lib/gfsResourceNavigationIntent'
+import { gfsSessionScope } from '@lib/gfsSessionAuthority'
+import { buildGfsWatchKeys, gfsWatchKey } from '@lib/gfsWatchKeys'
+import { purgeGfsSessionCache, refetchGfsAccess, refetchGfsRoots } from '@lib/gfsWatchReaction'
 import { desktopQueryClient } from '@lib/queryClient'
 import {
   canProcessSandboxUiDeepLinks,
@@ -66,17 +100,24 @@ import {
 } from '@lib/sandboxUiConversationOrigin'
 import {
   MAX_SANDBOX_UI_DEEP_LINK_RETRY_ATTEMPTS,
+  clearSandboxUiDeepLinkProcessingOwner,
   confirmPendingSandboxUiDeepLink,
   deferPendingSandboxUiDeepLink,
+  dismissPendingSandboxUiDeepLinkFailure,
   enqueuePendingSandboxUiDeepLink,
   failPendingSandboxUiDeepLink,
   findPendingSandboxUiDeepLinkAwaitingConfirmation,
+  getSandboxUiDeepLinkMetadataIdsToPrune,
   isPendingSandboxUiDeepLinkAwaitingConfirmation,
   isPendingSandboxUiDeepLinkStale,
+  isSandboxUiDeepLinkProcessingOwner,
   removePendingSandboxUiDeepLink,
   resetPendingSandboxUiDeepLinkFailure,
   shouldPurgeSandboxUiDeepLinks,
 } from '@lib/sandboxUiDeepLinkState'
+import { errorMessage, isTransientSandboxUiTeamContextError } from '@lib/sandboxUiTransientErrors'
+import { fileUrisOfWatchEvent, shownTabLocation } from '@lib/tabReferenceSuggestion'
+import type { FilesResolvedLocation } from '@lib/tabReferenceSuggestion.types'
 import {
   activeWorkspaceTab,
   closeWorkspaceTab,
@@ -84,6 +125,7 @@ import {
   cycleWorkspaceTab,
   newChatTab,
   openAppTab,
+  prepareNewChatWorkspaceTab,
   reconcileWorkspaceChatTab,
   refreshPreviewTab,
   reorderWorkspaceTab,
@@ -107,8 +149,10 @@ import { UnavailablePage } from '@pages/UnavailablePage'
 import { WorkflowsPage } from '@pages/WorkflowsPage'
 import type {
   EmbedLaunchPlan,
+  PendingGfsDeepLink,
   PendingSandboxUiDeepLink,
   SandboxUiDeepLinkEnvelope,
+  SandboxUiSessionInvalidation,
 } from '@/App.types'
 import { GfsDragSessionProvider } from '@/gfs/dragSession'
 import type { ActiveSandboxUiApp, NavItem, ThemeMode } from '@/uiTypes'
@@ -126,6 +170,18 @@ type PendingSandboxUiDeepLinkLaunch = {
   linkTeamId?: string
   switchedTeam: boolean
   conversationOrigin: SandboxUiConversationOrigin | null
+  originNavigation?: WorkspaceNavigationSnapshot
+  originApp?: ActiveSandboxUiApp | null
+  navigationIntentSequence?: number
+  restoreWorkspace?: boolean
+  originEmbedClosed?: boolean
+}
+
+type EmbedHandoffWaiter = {
+  resolve: (outcome: 'ready' | 'failed') => void
+  ownerLaunchId: LaunchId | null
+  originReleased: boolean
+  originClosed: boolean
 }
 
 function formatLinkProvidedEnvironmentName(name: string): string {
@@ -134,19 +190,12 @@ function formatLinkProvidedEnvironmentName(name: string): string {
   return `${characters.slice(0, 63).join('')}…`
 }
 
-const TRANSIENT_TEAM_CONTEXT_ERROR_CODES = new Set([
-  'ECONNRESET',
-  'ECONNREFUSED',
-  'EPIPE',
-  'ETIMEDOUT',
-  'ENOTFOUND',
-  'EAI_AGAIN',
-  'UND_ERR_CONNECT_TIMEOUT',
-  'UND_ERR_SOCKET',
-])
-
 const SANDBOX_UI_DEEP_LINK_MANUAL_TEAM_CHANGE_MESSAGE =
   'App link paused because you switched teams. Retry to open it from the current team, or dismiss it.'
+const SANDBOX_UI_DEEP_LINK_ROLLBACK_RETRY_MESSAGE =
+  'Could not finish refreshing the previous team. Retry this app link.'
+const SANDBOX_UI_DEEP_LINK_CLOSE_RETRY_MESSAGE =
+  'The current app could not be safely closed. Retry this app link.'
 
 // Every reveal gesture launches whatever app tab its commit leaves active.
 const ACTIVE_TAB_LAUNCH: EmbedLaunchPlan = { kind: 'activeTab' }
@@ -154,50 +203,9 @@ const ACTIVE_TAB_LAUNCH: EmbedLaunchPlan = { kind: 'activeTab' }
 // already active (a failed one must wait for an explicit gesture).
 const ACTIVATED_TAB_LAUNCH: EmbedLaunchPlan = { kind: 'activeTab', onlyIfActivated: true }
 
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error || 'Unknown error')
-}
-
 function hasBlockingDesktopDialog(): boolean {
   return Boolean(
     document.querySelector('[role="dialog"][aria-modal="true"], .da-plugin-consent[role="dialog"]')
-  )
-}
-
-function errorCode(error: unknown): string {
-  if (!error || typeof error !== 'object') return ''
-  const record = error as { code?: unknown; cause?: { code?: unknown } }
-  return String(record.code || record.cause?.code || '').toUpperCase()
-}
-
-function isTransientSandboxUiTeamContextError(error: unknown): boolean {
-  const message = errorMessage(error).toLowerCase()
-  if (
-    /\b(400|401|403|404)\b/.test(message) ||
-    message.includes('access denied') ||
-    message.includes('authenticat') ||
-    message.includes('forbidden') ||
-    message.includes('not a member') ||
-    message.includes('permission') ||
-    message.includes('select a team') ||
-    message.includes('teamid is required') ||
-    message.includes('validation')
-  ) {
-    return false
-  }
-
-  const code = errorCode(error)
-  if (TRANSIENT_TEAM_CONTEXT_ERROR_CODES.has(code)) return true
-
-  return (
-    message.includes('connection refused') ||
-    message.includes('connection reset') ||
-    message.includes('fetch failed') ||
-    message.includes('network error') ||
-    message.includes('socket hang up') ||
-    message.includes('temporarily unavailable') ||
-    message.includes('timed out') ||
-    message.includes('timeout')
   )
 }
 
@@ -284,18 +292,49 @@ function DesktopUpdateRequiredDialog({
 export function App() {
   const vm = useAppController()
   const queryClient = desktopQueryClient
-  const entityChangeRegistry = React.useMemo(() => new EntityChangeRegistry(), [])
   // Electron never fires `visibilitychange` on OS-window switching; bridge
   // DOM focus/blur so focus-aware query revalidation actually runs.
   useWindowFocusBridge()
   const [themeMode, setThemeMode] = React.useState<ThemeMode>(getInitialThemeMode)
-  const [remoteGfsChangeEpoch, setRemoteGfsChangeEpoch] = React.useState(0)
   const [sidebarCollapsed, setSidebarCollapsed] = React.useState<boolean>(
     getInitialSidebarCollapsed
   )
+  const [compactNavigation, setCompactNavigation] = React.useState(() =>
+    window.matchMedia ? window.matchMedia('(max-width: 759px)').matches : window.innerWidth <= 759
+  )
+  const sidebarResize = useSidebarResize(compactNavigation)
+  const [compactSidebarOpen, setCompactSidebarOpen] = React.useState(false)
+  const compactSidebarTriggerRef = React.useRef<HTMLButtonElement | null>(null)
+  const compactSidebarWasOpenRef = React.useRef(false)
+  const compactSidebarCloseFocusRef = React.useRef<CompactMenuCloseFocus | null>(null)
+  const compactNavigationControlOwnedFocusRef = React.useRef(false)
+  const settledCompactDismissalOwnsFocusRef = React.useRef(false)
+  const compactNavigationWasCompactRef = React.useRef(compactNavigation)
+  const compactNavigationRef = React.useRef(compactNavigation)
+  const compactSidebarOpenRef = React.useRef(compactSidebarOpen)
+  compactNavigationRef.current = compactNavigation
+  compactSidebarOpenRef.current = compactSidebarOpen
   const [sandboxUiConversationOrigin, setSandboxUiConversationOrigin] =
     React.useState<SandboxUiConversationOrigin | null>(null)
   const [sidebarSettingsMenuOpen, setSidebarSettingsMenuOpen] = React.useState(false)
+  // Overlays opened from inside the chat surfaces (the delete confirmations).
+  // The embedded app is a native view that paints above all renderer DOM, so
+  // such an overlay is invisible in the chat drawer until the shell hides it.
+  const [shellOverlaySources, setShellOverlaySources] = React.useState<ReadonlySet<string>>(
+    () => new Set()
+  )
+  const setShellOverlay = React.useCallback((source: string, open: boolean) => {
+    setShellOverlaySources(current => {
+      if (current.has(source) === open) return current
+      const next = new Set(current)
+      if (open) next.add(source)
+      else next.delete(source)
+      return next
+    })
+  }, [])
+  const shellOverlayValue = React.useMemo(() => ({ setShellOverlay }), [setShellOverlay])
+  const chatShellOverlayOpen = shellOverlaySources.size > 0
+  const gfsActionOverlay = useGfsActionOverlay(vm.isAuthenticated)
   const [headerShellOverlayOpen, setHeaderShellOverlayOpen] = React.useState(false)
   const [headerNotificationTrayOpen, setHeaderNotificationTrayOpen] = React.useState(false)
   const [notificationDrawerReady, setNotificationDrawerReady] = React.useState(false)
@@ -317,6 +356,14 @@ export function App() {
   const [pendingSandboxUiDeepLinks, setPendingSandboxUiDeepLinks] = React.useState<
     PendingSandboxUiDeepLink[]
   >([])
+  const [pendingGfsDeepLinks, setPendingGfsDeepLinks] = React.useState<PendingGfsDeepLink[]>([])
+  const [sessionInvalidation, setSessionInvalidation] =
+    React.useState<SandboxUiSessionInvalidation | null>(null)
+  const [sessionInvalidationReadFailed, setSessionInvalidationReadFailed] = React.useState(false)
+  const [sessionInvalidationRetryTick, setSessionInvalidationRetryTick] = React.useState(0)
+  const [activeGfsDeepLink, setActiveGfsDeepLink] =
+    React.useState<GfsResourceNavigationRequest | null>(null)
+  const [gfsRouteDialogRequestId, setGfsRouteDialogRequestId] = React.useState(0)
   const [sandboxUiDeepLinkRetryTick, setSandboxUiDeepLinkRetryTick] = React.useState(0)
   // The universal tab store lives in the controller (single writer; `vm.navItem`
   // is its projection). App composes the strip/reveal/reconcile over it.
@@ -331,6 +378,8 @@ export function App() {
     [workspaceTabs.tabs, vm.hostAuthorityRevision, vm.isHostAccessBlocked]
   )
   const setWorkspaceTabs = vm.setWorkspaceTabs
+  const navigationIntentSequenceRef = React.useRef(vm.navigationIntentSequence)
+  navigationIntentSequenceRef.current = vm.navigationIntentSequence
   const nextChatTabId = vm.nextWorkspaceTabId
   const workspaceTabsRef = React.useRef(workspaceTabs)
   const chatDrawerRef = React.useRef<HTMLElement | null>(null)
@@ -373,9 +422,55 @@ export function App() {
   const activeConversationOriginRef = React.useRef<SandboxUiConversationOrigin | null>(null)
   const processingSandboxUiDeepLinkIdRef = React.useRef<number | null>(null)
   const pendingSandboxUiDeepLinksRef = React.useRef<PendingSandboxUiDeepLink[]>([])
+  const sandboxUiDeepLinkMinimumIdRef = React.useRef(1)
+  const pendingGfsDeepLinksRef = React.useRef<PendingGfsDeepLink[]>([])
+  const processingGfsDeepLinkIdRef = React.useRef<number | null>(null)
+  const activeGfsDeepLinkRef = React.useRef<GfsResourceNavigationRequest | null>(null)
+  const sessionInvalidationRef = React.useRef<SandboxUiSessionInvalidation | null>(null)
+  const sessionInvalidationQueueRevisionRef = React.useRef(0)
+  activeGfsDeepLinkRef.current = activeGfsDeepLink
+  const acknowledgedGfsDeepLinkIdsRef = React.useRef(new Set<number>())
+  const gfsDeepLinkIdentityRef = React.useRef<string | null | undefined>(undefined)
+  const gfsDeepLinkGenerationRef = React.useRef(0)
+  const gfsDeepLinkMinimumIdRef = React.useRef(0)
+  const gfsDeepLinkAcceptingRef = React.useRef(true)
+  const gfsRouteDialogRequestSequenceRef = React.useRef(0)
   const sandboxUiDeepLinkRestoreTeamByIdRef = React.useRef(new Map<number, string>())
+  const sandboxUiDeepLinkOriginNavigationByIdRef = React.useRef(
+    new Map<number, WorkspaceNavigationSnapshot>()
+  )
+  const sandboxUiDeepLinkOriginAppByIdRef = React.useRef(
+    new Map<number, ActiveSandboxUiApp | null>()
+  )
+  const sandboxUiDeepLinkIntentByIdRef = React.useRef(new Map<number, number>())
+  const sandboxUiDeepLinkClosedOriginEmbedsRef = React.useRef(new Set<number>())
   const sandboxUiDeepLinkIdentityRef = React.useRef<string | null | undefined>(undefined)
   const sandboxUiDeepLinkGenerationRef = React.useRef(0)
+  const sessionInvalidationRefs = React.useRef({
+    sessionInvalidationRef,
+    sessionInvalidationQueueRevisionRef,
+    sandboxUiDeepLinkMinimumIdRef,
+    gfsDeepLinkMinimumIdRef,
+    gfsDeepLinkGenerationRef,
+    gfsDeepLinkAcceptingRef,
+    pendingGfsDeepLinksRef,
+    processingGfsDeepLinkIdRef,
+    activeGfsDeepLinkRef,
+    pendingSandboxUiDeepLinksRef,
+    activeConversationOriginRef,
+  }).current
+  const gfsDeepLinkRefs = React.useRef({
+    acknowledgedGfsDeepLinkIdsRef,
+    pendingGfsDeepLinksRef,
+    activeGfsDeepLinkRef,
+    processingGfsDeepLinkIdRef,
+    sessionInvalidationRef,
+    sessionInvalidationQueueRevisionRef,
+    gfsDeepLinkAcceptingRef,
+    gfsDeepLinkMinimumIdRef,
+    gfsDeepLinkIdentityRef,
+    gfsDeepLinkGenerationRef,
+  }).current
   workspaceTabsRef.current = workspaceTabs
   const availableSandboxUiAppsRef = React.useRef(availableSandboxUiApps)
   availableSandboxUiAppsRef.current = availableSandboxUiApps
@@ -398,7 +493,7 @@ export function App() {
   const [embedRefreshError, setEmbedRefreshError] = React.useState<EmbedRefreshErrorEvent | null>(
     null
   )
-  const handoffWaitersRef = React.useRef(new Map<number, () => void>())
+  const handoffWaitersRef = React.useRef(new Map<number, EmbedHandoffWaiter>())
   const [embed] = React.useState(() =>
     createEmbedOwnershipMachine({
       bridge: {
@@ -407,9 +502,14 @@ export function App() {
       },
       updateTabs: updater => setWorkspaceTabsRef.current(updater),
       onHandoffReady: requestId => {
-        const resolve = handoffWaitersRef.current.get(requestId)
+        const waiter = handoffWaitersRef.current.get(requestId)
         handoffWaitersRef.current.delete(requestId)
-        resolve?.()
+        waiter?.resolve('ready')
+      },
+      onHandoffFailed: requestId => {
+        const waiter = handoffWaitersRef.current.get(requestId)
+        handoffWaitersRef.current.delete(requestId)
+        waiter?.resolve('failed')
       },
       onOwnerRefreshError: event =>
         setEmbedRefreshError({ launchId: event.launchId, message: event.message }),
@@ -417,7 +517,13 @@ export function App() {
       // matching the launch here keeps one from ever clearing another's error.
       onOwnerRefreshRecovered: event =>
         setEmbedRefreshError(prev => (prev?.launchId === event.launchId ? null : prev)),
-      onTransition: ({ previous, next }) => {
+      onTransition: ({ event, previous, next }) => {
+        if (event.type === 'closeFailed') {
+          vm.pushToast(
+            'The current app could not be closed safely. Try launching it again.',
+            'error'
+          )
+        }
         // The tab stays but its embed is gone (back to apps, team handoff, a
         // failed open, a crash, a session end): drop the chrome that belonged
         // to it, as the picker it falls back to has none. Leaving the tab is
@@ -471,7 +577,15 @@ export function App() {
     const lifetime = embedLifetimeRef.current!
     lifetime.mounts += 1
     const sandboxUi = window.clerum.sandboxUi
-    const offReleased = sandboxUi.onReleased?.(event => embed.onReleased(event))
+    const offReleased = sandboxUi.onReleased?.(event => {
+      for (const waiter of handoffWaitersRef.current.values()) {
+        if (waiter.ownerLaunchId !== null && waiter.ownerLaunchId === event.launchId) {
+          waiter.originReleased = true
+          waiter.originClosed = event.reason === 'closed'
+        }
+      }
+      embed.onReleased(event)
+    })
     const offTitle = sandboxUi.onTitleChanged?.(event => embed.onTitleChanged(event))
     const offRefreshError = sandboxUi.onRefreshError?.(event => embed.onRefreshError(event))
     const offRefreshRecovered = sandboxUi.onRefreshRecovered?.(event =>
@@ -639,7 +753,11 @@ export function App() {
   // by the seam from the committed store, not here; DOM tabs (files/settings)
   // render from the derived `navItem`, so this only drops the app chrome.
   const revealWorkspaceTab = React.useCallback(
-    (tab: WorkspaceTab | undefined, inDrawer = chatDrawerVisibleRef.current) => {
+    (
+      tab: WorkspaceTab | undefined,
+      inDrawer = chatDrawerVisibleRef.current,
+      navigationIntentAlreadyStarted = false
+    ) => {
       if (!tab || tab.kind === 'files' || tab.kind === 'settings' || tab.kind === 'preview') {
         if (!inDrawer) leaveSandboxForChat()
         return
@@ -647,6 +765,9 @@ export function App() {
       if (tab.kind === 'app') return
       const agentRef = tab.chat?.agentRef ?? null
       const chatId = tab.chat?.chatId ?? null
+      const navigationIntentOption = navigationIntentAlreadyStarted
+        ? { navigationIntentAlreadyStarted: true }
+        : {}
       if (inDrawer) {
         // Swap the shared <ChatPage>'s conversation in place, keeping the live
         // app mounted and the `apps` route active. A blank tab with no agent
@@ -655,8 +776,14 @@ export function App() {
           vm.handleSelectChatAgent(
             agentRef,
             chatId
-              ? { chatId, title: tab.title, selectLatest: false, keepNavItem: true }
-              : { selectLatest: false, keepNavItem: true }
+              ? {
+                  chatId,
+                  title: tab.title,
+                  selectLatest: false,
+                  keepNavItem: true,
+                  ...navigationIntentOption,
+                }
+              : { selectLatest: false, keepNavItem: true, ...navigationIntentOption }
           )
         }
         return
@@ -672,7 +799,9 @@ export function App() {
       if (agentRef) {
         vm.handleSelectChatAgent(
           agentRef,
-          chatId ? { chatId, title: tab.title, selectLatest: false } : { selectLatest: false }
+          chatId
+            ? { chatId, title: tab.title, selectLatest: false, ...navigationIntentOption }
+            : { selectLatest: false, ...navigationIntentOption }
         )
       } else {
         vm.handleNavSelect(DESKTOP_ROUTES.chat)
@@ -687,15 +816,16 @@ export function App() {
     (id: string) => {
       const tab = workspaceTabsRef.current.tabs.find(candidate => candidate.id === id)
       if (!tab) return
+      vm.beginUserNavigationIntent()
       // Re-clicking the active app tab relaunches it only when its view is gone;
       // a live view is left as it is (Refresh is the explicit reload).
       activateAndLaunch(
         state => selectWorkspaceTab(state, id),
-        () => revealWorkspaceTab(tab, false),
+        () => revealWorkspaceTab(tab, false, true),
         ACTIVE_TAB_LAUNCH
       )
     },
-    [activateAndLaunch, revealWorkspaceTab]
+    [activateAndLaunch, revealWorkspaceTab, vm.beginUserNavigationIntent]
   )
 
   // Drawer switcher selection: reveal the chat IN the drawer (keepNavItem), never
@@ -705,9 +835,12 @@ export function App() {
       const tab = workspaceTabsRef.current.tabs.find(
         candidate => candidate.id === id && candidate.kind === 'chat'
       )
-      if (tab) revealWorkspaceTab(tab, true)
+      if (tab) {
+        vm.beginUserNavigationIntent()
+        revealWorkspaceTab(tab, true, true)
+      }
     },
-    [revealWorkspaceTab]
+    [revealWorkspaceTab, vm.beginUserNavigationIntent]
   )
 
   const handleCloseWorkspaceTab = React.useCallback(
@@ -716,6 +849,10 @@ export function App() {
       const wasActive = current.activeTabId === id
       const projected = closeWorkspaceTab(current, id)
       if (projected === current) return
+      releaseComposerDraftForWorkspaceTab(id)
+      if (wasActive || activeGfsDeepLinkRef.current?.ownerTabId === id) {
+        vm.beginUserNavigationIntent()
+      }
       // Closing the active tab activates a neighbor (or empties the workspace,
       // §5). Reveal it so its content follows the strip. Whether an app is
       // launched is decided on the commit, not on App's last render: a pending
@@ -726,7 +863,7 @@ export function App() {
         ACTIVATED_TAB_LAUNCH
       )
     },
-    [activateAndLaunch, revealWorkspaceTab]
+    [activateAndLaunch, revealWorkspaceTab, vm.beginUserNavigationIntent]
   )
 
   // Session-only strip reorder (drag & drop / keyboard). It never changes the
@@ -739,14 +876,36 @@ export function App() {
   )
 
   const handleNewWorkspaceChatTab = React.useCallback(() => {
-    vm.clearAppsPicker()
+    const sourceTab = vm.activeWorkspaceTab
     const agentRef = vm.selectedAgent
+    vm.beginUserNavigationIntent()
+    const sourceHasResource = Boolean(
+      (sourceTab?.kind === 'files' && sourceTab.files?.path) ||
+      (sourceTab?.kind === 'preview' && sourceTab.preview?.gfsUri)
+    )
+    if (sourceHasResource) {
+      const destination = prepareNewChatWorkspaceTab(
+        workspaceTabsRef.current,
+        nextChatTabId(),
+        agentRef,
+        chatDrawerDivertableRef.current
+      )
+      if (prefillNewConversationWithGfsResource(sourceTab, agentRef, destination.tabId)) {
+        workspaceTabsRef.current = destination.state
+        setWorkspaceTabs(destination.state)
+      }
+    }
+    vm.clearAppsPicker()
     if (chatDrawerDivertableRef.current) {
       // Drawer is a valid surface (app live, panel wide enough): open the blank
       // chat in the drawer without tearing the live embed down.
       setChatDrawerOpen(true)
       if (agentRef) {
-        vm.handleSelectChatAgent(agentRef, { selectLatest: false, keepNavItem: true })
+        vm.handleSelectChatAgent(agentRef, {
+          selectLatest: false,
+          keepNavItem: true,
+          navigationIntentAlreadyStarted: true,
+        })
       }
       // With no agent yet there is nothing to seed, so this INTENTIONALLY writes
       // nothing to the store — opening/focusing the drawer is the whole action
@@ -755,7 +914,10 @@ export function App() {
       // No divertable drawer: full-screen chat route so the new chat is reachable.
       leaveSandboxForChat()
       if (agentRef) {
-        vm.handleSelectChatAgent(agentRef, { selectLatest: false })
+        vm.handleSelectChatAgent(agentRef, {
+          selectLatest: false,
+          navigationIntentAlreadyStarted: true,
+        })
       } else {
         const id = nextChatTabId()
         setWorkspaceTabs(state => newChatTab(state, id, null))
@@ -767,9 +929,21 @@ export function App() {
     nextChatTabId,
     setWorkspaceTabs,
     vm.clearAppsPicker,
+    vm.beginUserNavigationIntent,
+    vm.activeWorkspaceTab,
     vm.handleSelectChatAgent,
     vm.selectedAgent,
   ])
+
+  const handleOpenGfsRoute = React.useCallback(() => {
+    const requestId = ++gfsRouteDialogRequestSequenceRef.current
+    setGfsRouteDialogRequestId(requestId)
+    vm.openFilesSection(null)
+  }, [vm.openFilesSection])
+
+  const handleGfsRouteDialogRequestHandled = React.useCallback((requestId: number) => {
+    setGfsRouteDialogRequestId(current => (current === requestId ? 0 : current))
+  }, [])
 
   const openChatDrawer = React.useCallback(() => {
     setChatDrawerOpen(true)
@@ -998,15 +1172,15 @@ export function App() {
     if (vm.navItem !== DESKTOP_ROUTES.chat || !vm.selectedAgent || !vm.activeChatId) {
       return null
     }
-    const conversation =
-      vm.chatList.find(chat => chat.id === vm.activeChatId) ??
-      vm.latestChatSessions.find(
-        chat => chat.agentRef === vm.selectedAgent && chat.id === vm.activeChatId
-      )
     return {
       agentName: vm.selectedAgent,
       chatId: vm.activeChatId,
-      title: conversation?.title.trim() || 'Conversation',
+      title: openConversationTitle(
+        vm.chatList,
+        vm.latestChatSessions,
+        vm.selectedAgent,
+        vm.activeChatId
+      ),
       teamId: vm.currentTeamId || undefined,
     }
   }, [
@@ -1021,15 +1195,15 @@ export function App() {
 
   /**
    * Plugin permission prompts. Main hides the plugin's
-   * `WebContentsView` before pushing the request and restores it once the user
-   * answers, so the plugin can neither fake the prompt nor paint over it. The
+   * `WebContentsView` before pushing the request. SandboxUiPage restores it only
+   * after this and every other blocking owner has cleared, so the plugin can
+   * neither fake the prompt nor paint over it. The
    * prompt is centered over — and its backdrop scoped to — the plugin's embed
    * rect, not the whole window; the rest of the trusted app chrome stays visible.
    */
   const [pluginConsentPrompt, setPluginConsentPrompt] = React.useState<PluginConsentRequest | null>(
     null
   )
-
   React.useEffect(() => {
     const offRequested = window.clerum.pluginSdk?.onConsentRequested?.(request => {
       setPluginConsentPrompt(request)
@@ -1086,19 +1260,9 @@ export function App() {
 
   React.useEffect(() => {
     const off = window.clerum.pluginSdk?.onOpenGfsResource?.(resource => {
-      // One detection rule for "previewable, and as what" (spec 18 §3.B.2), the
-      // same one Files uses. Only a file can be previewable; a folder always
-      // opens in the browser.
-      const preview =
-        resource.kind === 'file'
-          ? resolveGfsPreview({
-              gfsUri: resource.gfsUri,
-              name: resource.name,
-              bytes: resource.bytes ?? 0,
-              version: resource.version,
-            })
-          : null
-      if (preview?.kind === 'image') {
+      const target = gfsResourceOpenTarget(resource)
+      if (target.kind === 'preview' && target.preview.kind === 'image') {
+        const preview = target.preview
         // An image opens as an overlay OVER the plugin, keeping the user in the
         // plugin's context (the intended modal). The embed's WebContentsView
         // paints above renderer DOM, so it has to be hidden for the overlay to
@@ -1114,19 +1278,19 @@ export function App() {
         })
         return
       }
-      if (preview) {
+      if (target.kind === 'preview') {
         // Other previewable kinds (markdown, video, …) open directly as a
         // workspace preview tab. Routing them through openFilesSection would seed
         // a files tab that immediately re-previews and unmounts, leaving a tab
         // that jumps back to the preview whenever it is selected (R1-H3).
-        vm.openPreviewSection(preview)
+        vm.openPreviewSection(target.preview)
         return
       }
       // Folders and non-previewable files belong in the full browser, where the
       // user gets breadcrumbs, download, and sharing. Open (or focus) a files tab
       // AT this gfsUri — dedupe by path focuses the tab already showing it, or
       // spawns a new instance (mini-spec 06 §3).
-      vm.openFilesSection(resource.gfsUri)
+      vm.openFilesSection(target.gfsUri)
     })
     return () => off?.()
   }, [vm.openFilesSection, vm.openPreviewSection])
@@ -1138,6 +1302,11 @@ export function App() {
   // page reports back don't re-arm FilesPage's open-once seed effect.
   const activeFilesTab = vm.activeWorkspaceTab?.kind === 'files' ? vm.activeWorkspaceTab : undefined
   const activeFilesTabId = activeFilesTab?.id ?? null
+  const activeGfsDeepLinkForFiles =
+    activeGfsDeepLink?.ownerTabId === activeFilesTabId &&
+    vm.isGfsResourceNavigationCurrent(activeGfsDeepLink, gfsDeepLinkGenerationRef.current)
+      ? activeGfsDeepLink
+      : null
   const activeFilesTabIdRef = React.useRef<string | null>(null)
   activeFilesTabIdRef.current = activeFilesTabId
   const filesSeedRef = React.useRef<{ id: string | null; path: string | null }>({
@@ -1148,20 +1317,97 @@ export function App() {
     filesSeedRef.current = { id: activeFilesTabId, path: activeFilesTab?.files?.path ?? null }
   }
   const filesSeedPath = filesSeedRef.current.path
-  // Persist the browser's live location onto the active files tab. Stable
-  // (reads the active id from a ref), so FilesPage's effect fires only when the
-  // location actually changes; `setFilesTabPath` no-ops when nothing moved.
+  // Keep browser updates tied to the files tab and navigation intent that own
+  // them; a delayed resolver from a canceled link cannot retarget another tab.
   const handleFilesLocationChange = React.useCallback(
-    (gfsUri: string | null, name: string | null) => {
-      const id = activeFilesTabIdRef.current
-      if (!id) return
-      setWorkspaceTabs(state => setFilesTabPath(state, id, gfsUri, name ?? undefined))
+    (ownerTabId: string, intentSequence: number, gfsUri: string | null, name: string | null) => {
+      if (!vm.isNavigationIntentCurrent(intentSequence)) return
+      if (workspaceTabsRef.current.activeTabId !== ownerTabId) return
+      setWorkspaceTabs(state => {
+        if (!vm.isNavigationIntentCurrent(intentSequence) || state.activeTabId !== ownerTabId) {
+          return state
+        }
+        return setFilesTabPath(state, ownerTabId, gfsUri, name ?? undefined)
+      })
     },
-    [setWorkspaceTabs]
+    [setWorkspaceTabs, vm.isNavigationIntentCurrent]
   )
+  const handleActiveFilesLocationChange = React.useCallback(
+    (gfsUri: string | null, name: string | null) => {
+      const ownerTabId = activeFilesTabIdRef.current
+      if (!ownerTabId) return
+      handleFilesLocationChange(
+        ownerTabId,
+        activeGfsDeepLinkForFiles?.intentSequence ?? vm.navigationIntentSequence,
+        gfsUri,
+        name
+      )
+    },
+    [
+      activeGfsDeepLinkForFiles?.intentSequence,
+      handleFilesLocationChange,
+      vm.navigationIntentSequence,
+    ]
+  )
+  const isActiveGfsDeepLinkCurrent = React.useCallback(() => {
+    const request = activeGfsDeepLinkRef.current
+    return Boolean(
+      activeFilesTabId &&
+      request?.ownerTabId === activeFilesTabId &&
+      vm.isGfsResourceNavigationCurrent(request, gfsDeepLinkGenerationRef.current)
+    )
+  }, [activeFilesTabId, vm.isGfsResourceNavigationCurrent])
+  const openActiveGfsDeepLinkPreview = React.useCallback(
+    (
+      id: number,
+      preview: GfsPreviewResource,
+      returnLocation: { gfsUri: string | null; name: string | null }
+    ) => {
+      const request = activeGfsDeepLinkRef.current
+      if (!request || request.id !== id) return false
+      return vm.completeGfsResourceNavigationPreview(
+        request,
+        preview,
+        gfsDeepLinkGenerationRef.current,
+        returnLocation
+      )
+    },
+    [vm.completeGfsResourceNavigationPreview]
+  )
+
+  const previewSessionScope = gfsSessionScope({
+    isAuthenticated: vm.isAuthenticated,
+    me: vm.me,
+    runtimeConfigState: vm.runtimeConfigState,
+  })
+  const previewSessionGeneration = isGfsSessionGeneration(vm.sessionGeneration)
+    ? vm.sessionGeneration
+    : null
+  const livePreviewAuthorityRef = React.useRef({
+    scope: previewSessionScope,
+    generation: previewSessionGeneration,
+  })
+  livePreviewAuthorityRef.current = {
+    scope: previewSessionScope,
+    generation: previewSessionGeneration,
+  }
 
   const refreshOpenPreview = React.useCallback(
     async (gfsUri: string, fromRetry = false) => {
+      const ownsAuthority = () =>
+        isGfsSessionAuthorityCurrent(
+          previewSessionScope,
+          previewSessionGeneration,
+          livePreviewAuthorityRef.current.scope,
+          livePreviewAuthorityRef.current.generation
+        )
+      if (!ownsAuthority()) return
+      const queryFilter = {
+        queryKey: desktopQueryKeys.gfsRoot,
+        predicate: (query: { queryKey: readonly unknown[] }) =>
+          query.queryKey[2] === previewSessionScope &&
+          hasGfsSessionGeneration(query.queryKey, previewSessionGeneration),
+      }
       if (!fromRetry) {
         const existingTimer = previewRetryTimersRef.current.get(gfsUri)
         if (existingTimer !== undefined) window.clearTimeout(existingTimer)
@@ -1171,10 +1417,10 @@ export function App() {
       const generation = (previewRefreshGenerationRef.current.get(gfsUri) ?? 0) + 1
       previewRefreshGenerationRef.current.set(gfsUri, generation)
       const isCurrentGeneration = () =>
-        previewRefreshGenerationRef.current.get(gfsUri) === generation
+        previewRefreshGenerationRef.current.get(gfsUri) === generation && ownsAuthority()
       try {
         const resource = await window.clerum.gfs.resolve(gfsUri)
-        if (previewRefreshGenerationRef.current.get(gfsUri) !== generation) return
+        if (!isCurrentGeneration()) return
         const preview =
           resource.kind === 'file'
             ? resolveGfsPreview({
@@ -1241,7 +1487,7 @@ export function App() {
         previewRetryTimersRef.current.delete(gfsUri)
         previewRetryAttemptRef.current.delete(gfsUri)
       } catch (error) {
-        if (previewRefreshGenerationRef.current.get(gfsUri) !== generation) return
+        if (!isCurrentGeneration()) return
         const status = authoritativeGfsStatus(error)
         const message = error instanceof Error ? error.message : String(error ?? '')
         if (status === 401 || isGfsSessionAuthorityFailure(message, 'operation')) {
@@ -1262,7 +1508,7 @@ export function App() {
           setPluginGfsPreview(current =>
             markPluginGfsPreviewUnavailable(current, current?.gfsUri ?? '')
           )
-          void queryClient.removeQueries({ queryKey: desktopQueryKeys.gfsRoot })
+          void queryClient.removeQueries(queryFilter)
           return
         }
         if (status === 403 || status === 404) {
@@ -1277,7 +1523,7 @@ export function App() {
             isCurrentGeneration() ? markPluginGfsPreviewUnavailable(current, gfsUri) : current
           )
           void queryClient.invalidateQueries({
-            queryKey: desktopQueryKeys.gfsRoot,
+            ...queryFilter,
             refetchType: 'active',
           })
         }
@@ -1287,86 +1533,27 @@ export function App() {
           const delayMs = Math.min(5000 * 2 ** Math.min(attempt - 1, 4), 60_000)
           const retryTimer = window.setTimeout(() => {
             previewRetryTimersRef.current.delete(gfsUri)
-            void refreshOpenPreview(gfsUri, true)
+            if (isCurrentGeneration()) void refreshOpenPreview(gfsUri, true)
           }, delayMs)
           previewRetryTimersRef.current.set(gfsUri, retryTimer)
         }
       }
     },
-    [queryClient, setWorkspaceTabs]
+    [queryClient, setWorkspaceTabs, previewSessionScope, previewSessionGeneration]
   )
 
-  React.useEffect(() => {
-    if (!vm.isAuthenticated) return
-    const entityChangeBridge = window.clerum?.entityChanges
-    if (typeof entityChangeBridge?.subscribe !== 'function') return
-    let active = true
-    let stopSubscription: (() => Promise<void>) | null = null
-    let gfsRevalidationInFlight = false
-    let gfsRevalidationPending = false
-    let gfsHardRecoveryPending = false
-    const gfsQueryFilter = {
-      queryKey: desktopQueryKeys.gfsRoot,
-      predicate: (query: { queryKey: readonly unknown[] }) =>
-        shouldRevalidateGfsQuery(query.queryKey),
-    }
-    const revalidateGfs = (hardRecovery = false) => {
-      if (!active) return
-      if (gfsRevalidationInFlight) {
-        gfsRevalidationPending = true
-        gfsHardRecoveryPending ||= hardRecovery
-        return
-      }
-      gfsRevalidationInFlight = true
-      const queryFilter = hardRecovery ? { queryKey: desktopQueryKeys.gfsRoot } : gfsQueryFilter
-      const foregroundReadWasActive = queryClient.isFetching(queryFilter) > 0
-      setRemoteGfsChangeEpoch(epoch => epoch + 1)
-      void queryClient
-        .invalidateQueries({ ...queryFilter, refetchType: 'active' }, { cancelRefetch: false })
-        .then(async () => {
-          const resources = new Set(
-            workspaceTabsRef.current.tabs
-              .filter(tab => tab.kind === 'preview' && tab.preview)
-              .map(tab => tab.preview!.gfsUri)
-          )
-          const pluginPreview = pluginGfsPreviewRef.current
-          if (pluginPreview) resources.add(pluginPreview.gfsUri)
-          await Promise.all(Array.from(resources, uri => refreshOpenPreview(uri)))
-        })
-        .finally(() => {
-          gfsRevalidationInFlight = false
-          if (!active) return
-          if (gfsRevalidationPending || foregroundReadWasActive) {
-            const nextIsHardRecovery =
-              gfsHardRecoveryPending || (hardRecovery && foregroundReadWasActive)
-            gfsRevalidationPending = false
-            gfsHardRecoveryPending = false
-            revalidateGfs(nextIsHardRecovery)
-          }
-        })
-    }
-    const unsubscribeGfs = entityChangeRegistry.subscribe(['gfs', 'authorization'], event => {
-      // Scope invalidations are soft convergence hints, not proof that cached
-      // data is no longer authorized. Keep visible/paginated rows while active
-      // queries refetch; only an authoritative 403/404 purges a preview.
-      // TanStack's default refetch cancels an active request. Serialize these
-      // soft passes and retain one trailing pass so a second frame cannot abort
-      // a foreground navigation/page chain or lose a mutation during that read.
-      // Resync also refreshes cached permission affordances; inactive caches stay
-      // invalidated and re-read when they are next mounted.
-      revalidateGfs(event.type === 'resync_required')
-    })
-    void entityChangeBridge
-      .subscribe(event => entityChangeRegistry.dispatch(event))
-      .then(stop => {
-        if (active) stopSubscription = stop
-        else void stop()
-      })
-      .catch(() => undefined)
-    return () => {
-      active = false
-      unsubscribeGfs()
-      if (stopSubscription) void stopSubscription()
+  // Main empties every window's watch list and the preview retries belong to
+  // the previous authority on any of these transitions.
+  const gfsWatchSessionKey = JSON.stringify([
+    vm.isAuthenticated,
+    vm.authenticatedPrincipalIdentity,
+    vm.currentTeamId,
+    vm.runtimeConfigState?.envKey ?? null,
+    previewSessionScope,
+    previewSessionGeneration,
+  ])
+  React.useEffect(
+    () => () => {
       for (const timer of previewRetryTimersRef.current.values()) {
         window.clearTimeout(timer)
       }
@@ -1378,16 +1565,134 @@ export function App() {
       }
       previewRetryTimersRef.current.clear()
       previewRetryAttemptRef.current.clear()
+    },
+    [gfsWatchSessionKey]
+  )
+
+  const [sidebarWatchedFolderUris, setSidebarWatchedFolderUris] = React.useState<string[]>([])
+  const [filesResolvedLocation, setFilesResolvedLocation] =
+    React.useState<FilesResolvedLocation>(null)
+  const shownLocation = shownTabLocation(vm.activeWorkspaceTab, vm.navItem, filesResolvedLocation)
+  const activeWatchedPreviewUri =
+    shownLocation?.kind === 'preview' ? shownLocation.preview.gfsUri : null
+  // The Files location is watched under the kind it resolved to: a file
+  // subscribed as a folder is refused by the server and wastes a slot.
+  const activeFilesLocation = shownLocation?.kind === 'files' ? shownLocation.location : null
+  const activeFilesLocationKind = activeFilesLocation?.kind === 'file' ? 'file' : 'dir'
+  const activeFilesLocationUri = activeFilesLocation?.gfsUri ?? null
+  const gfsWatchKeys = React.useMemo(
+    () =>
+      buildGfsWatchKeys([
+        { kind: 'file', uri: activeWatchedPreviewUri },
+        { kind: 'file', uri: pluginGfsPreview?.gfsUri },
+        { kind: activeFilesLocationKind, uri: activeFilesLocationUri },
+        ...sidebarWatchedFolderUris.map(uri => ({ kind: 'dir' as const, uri })),
+      ]),
+    [
+      activeFilesLocationKind,
+      activeFilesLocationUri,
+      activeWatchedPreviewUri,
+      pluginGfsPreview?.gfsUri,
+      sidebarWatchedFolderUris,
+    ]
+  )
+  const activeFilesLocationKeyRef = React.useRef<string | null>(null)
+  activeFilesLocationKeyRef.current = gfsWatchKey(activeFilesLocationKind, activeFilesLocationUri)
+
+  const refreshOpenPreviewRef = React.useRef(refreshOpenPreview)
+  refreshOpenPreviewRef.current = refreshOpenPreview
+  const refreshWatchedFilePreviews = React.useCallback((key: string) => {
+    const uris = new Set(
+      workspaceTabsRef.current.tabs.flatMap(tab =>
+        tab.kind === 'preview' && tab.preview && gfsWatchKey('file', tab.preview.gfsUri) === key
+          ? [tab.preview.gfsUri]
+          : []
+      )
+    )
+    const overlay = pluginGfsPreviewRef.current
+    if (overlay && gfsWatchKey('file', overlay.gfsUri) === key) uris.add(overlay.gfsUri)
+    return Promise.all(Array.from(uris, uri => refreshOpenPreviewRef.current(uri)))
+  }, [])
+  // A watched key changed, was re-covered after a reopen, or was refused:
+  // re-read it through the same authoritative paths a user refresh takes.
+  const { registerFilesLocationRefresh, reactToGfsWatchKey, refreshFilesLocation } =
+    useGfsWatchKeyReactions({
+      queryClient,
+      authorityRef: livePreviewAuthorityRef,
+      activeFilesLocationKeyRef,
+      refreshFilePreviews: refreshWatchedFilePreviews,
+    })
+
+  const purgeGfsSession = React.useCallback(() => {
+    for (const timer of previewRetryTimersRef.current.values()) window.clearTimeout(timer)
+    for (const uri of previewRefreshGenerationRef.current.keys()) {
+      previewRefreshGenerationRef.current.set(
+        uri,
+        (previewRefreshGenerationRef.current.get(uri) ?? 0) + 1
+      )
     }
-  }, [
-    entityChangeRegistry,
-    queryClient,
-    refreshOpenPreview,
-    vm.authenticatedPrincipalIdentity,
-    vm.currentTeamId,
-    vm.isAuthenticated,
-    vm.runtimeConfigState?.envKey,
-  ])
+    previewRetryTimersRef.current.clear()
+    previewRetryAttemptRef.current.clear()
+    setWorkspaceTabs(expireGfsPreviewTabs)
+    setPluginGfsPreview(current => markPluginGfsPreviewUnavailable(current, current?.gfsUri ?? ''))
+    purgeGfsSessionCache(queryClient, livePreviewAuthorityRef.current)
+  }, [queryClient, setWorkspaceTabs])
+
+  const tabReferenceSuggestion = useTabReferenceSuggestion({
+    activeTab: vm.activeWorkspaceTab,
+    navItem: vm.navItem,
+    filesResolvedLocation,
+    authorityScope: vm.authorityScope,
+    drawerVisible: chatDrawerVisible,
+  })
+  const invalidateTabReference = tabReferenceSuggestion.invalidate
+  const acceptTabReference = React.useCallback<TabReferenceSuggestionValue['accept']>(
+    candidate => {
+      if (candidate.type === 'global_folder') {
+        const outcome = vm.addSuggestedLocationReference(candidate)
+        if (outcome === 'full') vm.pushToast(LOCATION_REFERENCE_LIMIT_REASON, 'warn')
+        return outcome
+      }
+      const outcome = vm.addSuggestedFileReference(candidate)
+      if (outcome === 'full') vm.pushToast(TAB_REFERENCE_FILE_LIMIT_TOAST, 'warn')
+      return outcome
+    },
+    [vm.addSuggestedFileReference, vm.addSuggestedLocationReference, vm.pushToast]
+  )
+  const tabReferenceSuggestionValue = React.useMemo<TabReferenceSuggestionValue>(
+    () => ({ candidate: tabReferenceSuggestion.candidate, accept: acceptTabReference }),
+    [acceptTabReference, tabReferenceSuggestion.candidate]
+  )
+
+  useGfsWatchSubscription({
+    keys: gfsWatchKeys,
+    userId: vm.isAuthenticated ? (vm.me?.id ?? null) : null,
+    sessionKey: gfsWatchSessionKey,
+    onEvent: event => {
+      switch (event.type) {
+        case 'changed':
+        case 'resync':
+          for (const uri of fileUrisOfWatchEvent(event)) invalidateTabReference(uri)
+          for (const key of event.keys) reactToGfsWatchKey(key)
+          return
+        case 'rejected':
+          for (const key of event.keys) reactToGfsWatchKey(key)
+          return
+        case 'accessChanged':
+          // Roots and open sharing dialogs re-read. Watched keys are not
+          // re-resolved here: main follows every ready with a `resync` of all
+          // of them, and resolving twice would double the reads.
+          void refetchGfsAccess(queryClient, livePreviewAuthorityRef.current)
+          return
+        case 'accessChangedRoots':
+          void refetchGfsRoots(queryClient, livePreviewAuthorityRef.current)
+          return
+        case 'sessionExpired':
+          purgeGfsSession()
+          return
+      }
+    },
+  })
 
   // Preview tab render seam (spec 18 §3.B.1). Only the ACTIVE preview tab mounts
   // a FilePreviewPage, keyed by that tab's id so switching preview tabs remounts
@@ -1400,7 +1705,6 @@ export function App() {
 
   const closePluginGfsPreview = React.useCallback(() => {
     setPluginGfsPreview(null)
-    void window.clerum.sandboxUi.setVisible(true).catch(() => undefined)
   }, [])
 
   const resolvePluginConsent = React.useCallback((promptId: string, allowed: string[]) => {
@@ -1432,6 +1736,134 @@ export function App() {
       // Ignore storage failures in restricted environments.
     }
   }, [])
+
+  const handleCompactSidebarOpenChange = React.useCallback(
+    (open: boolean, closeFocus?: CompactMenuCloseFocus) => {
+      compactSidebarCloseFocusRef.current = open ? null : (closeFocus ?? null)
+      if (!open) setSidebarSettingsMenuOpen(false)
+      setCompactSidebarOpen(open)
+    },
+    []
+  )
+
+  React.useEffect(() => {
+    const updateCompactMode = (nextCompact: boolean) => {
+      if (nextCompact && !compactNavigationRef.current) {
+        sidebarResize.cancelActiveDrag()
+        if (!compactSidebarOpenRef.current) setSidebarSettingsMenuOpen(false)
+      }
+      if (!nextCompact && compactSidebarOpenRef.current) {
+        handleCompactSidebarOpenChange(false)
+      }
+      compactNavigationRef.current = nextCompact
+      setCompactNavigation(nextCompact)
+    }
+
+    const media = window.matchMedia?.('(max-width: 759px)')
+    if (!media) {
+      const update = () => updateCompactMode(window.innerWidth <= 759)
+      window.addEventListener('resize', update)
+      return () => window.removeEventListener('resize', update)
+    }
+    updateCompactMode(media.matches)
+    if (media.addEventListener) {
+      const update = (event: MediaQueryListEvent) => updateCompactMode(event.matches)
+      media.addEventListener('change', update)
+      return () => media.removeEventListener('change', update)
+    }
+    const update = (event: MediaQueryListEvent) => updateCompactMode(event.matches)
+    media.addListener(update)
+    return () => media.removeListener(update)
+  }, [handleCompactSidebarOpenChange, sidebarResize.cancelActiveDrag])
+
+  React.useEffect(() => {
+    if (!compactNavigation && compactSidebarOpen) {
+      handleCompactSidebarOpenChange(false)
+    }
+  }, [compactNavigation, compactSidebarOpen, handleCompactSidebarOpenChange])
+
+  React.useEffect(() => {
+    const handleFocusIn = (event: FocusEvent) => {
+      const target = event.target
+      if (!(target instanceof HTMLElement)) return
+      for (const owner of document.querySelectorAll<HTMLElement>(
+        '[data-compact-navigation-focus-owner="true"]'
+      )) {
+        if (owner !== target) owner.removeAttribute('data-compact-navigation-focus-owner')
+      }
+      const compactSettingsItem =
+        compactNavigationRef.current &&
+        target.closest('#desktop-sidebar-navigation .sidebar-settings-menu') !== null
+      if (
+        target.matches('.sidebar-compact-close, .compact-navigation-toggle') ||
+        compactSettingsItem
+      ) {
+        compactNavigationControlOwnedFocusRef.current = true
+      } else if (target !== document.body) {
+        compactNavigationControlOwnedFocusRef.current = false
+        settledCompactDismissalOwnsFocusRef.current = false
+      }
+    }
+    document.addEventListener('focusin', handleFocusIn)
+    return () => document.removeEventListener('focusin', handleFocusIn)
+  }, [])
+
+  React.useEffect(() => {
+    const enteredDesktopMode = compactNavigationWasCompactRef.current && !compactNavigation
+    const focusDesktopNavigationOwner = () => {
+      const sidebar = document.getElementById('desktop-sidebar-navigation')
+      const currentRouteItem = sidebar?.querySelector<HTMLElement>(
+        '.nav-link.active .nav-link-main, .nav-available-app.active'
+      )
+      const navigationLandmark = sidebar?.querySelector<HTMLElement>('.nav-links')
+      const isVisibleOwner = (element: HTMLElement | null | undefined): element is HTMLElement =>
+        Boolean(
+          element &&
+          element.isConnected &&
+          element.getClientRects().length > 0 &&
+          getComputedStyle(element).visibility !== 'hidden' &&
+          !element.closest('[inert], [aria-hidden="true"]')
+        )
+      if (isVisibleOwner(currentRouteItem)) {
+        currentRouteItem.setAttribute('data-compact-navigation-focus-owner', 'true')
+        currentRouteItem.focus()
+      } else if (isVisibleOwner(navigationLandmark)) {
+        if (!navigationLandmark.hasAttribute('tabindex')) {
+          navigationLandmark.setAttribute('tabindex', '-1')
+        }
+        navigationLandmark.setAttribute('data-compact-navigation-focus-owner', 'true')
+        navigationLandmark.focus()
+      }
+    }
+    if (compactSidebarWasOpenRef.current && !compactSidebarOpen) {
+      if (compactNavigation) {
+        const activeElement = document.activeElement
+        const sidebar = document.getElementById('desktop-sidebar-navigation')
+        const destinationOwnsFocus =
+          compactSidebarCloseFocusRef.current === 'preserve-destination-focus' &&
+          activeElement !== null &&
+          activeElement.isConnected &&
+          activeElement !== document.body &&
+          !sidebar?.contains(activeElement)
+        if (!destinationOwnsFocus) {
+          compactSidebarTriggerRef.current?.focus()
+          settledCompactDismissalOwnsFocusRef.current = true
+        }
+      } else if (compactNavigationControlOwnedFocusRef.current) {
+        focusDesktopNavigationOwner()
+      }
+    }
+    if (enteredDesktopMode && settledCompactDismissalOwnsFocusRef.current) {
+      focusDesktopNavigationOwner()
+      settledCompactDismissalOwnsFocusRef.current = false
+    }
+    if (!compactSidebarOpen) {
+      compactSidebarCloseFocusRef.current = null
+      compactNavigationControlOwnedFocusRef.current = false
+    }
+    compactSidebarWasOpenRef.current = compactSidebarOpen
+    compactNavigationWasCompactRef.current = compactNavigation
+  }, [compactNavigation, compactSidebarOpen])
 
   React.useEffect(() => {
     void window.clerum.app.rendererReady().catch(error => {
@@ -1468,22 +1900,6 @@ export function App() {
       window.clearInterval(intervalId)
     }
   }, [vm.currentTeamId, vm.isAuthenticated])
-
-  React.useEffect(() => {
-    const identity = vm.authenticatedPrincipalIdentity
-    const previousIdentity = sandboxUiDeepLinkIdentityRef.current
-    sandboxUiDeepLinkIdentityRef.current = identity
-    if (!shouldPurgeSandboxUiDeepLinks(previousIdentity, identity)) return
-
-    pendingSandboxUiDeepLinksRef.current = []
-    setPendingSandboxUiDeepLinks([])
-    processingSandboxUiDeepLinkIdRef.current = null
-    sandboxUiDeepLinkRestoreTeamByIdRef.current.clear()
-    sandboxUiDeepLinkGenerationRef.current += 1
-    void window.clerum.sandboxUi.clearPendingDeepLinks().catch(error => {
-      console.warn('[Desktop] Could not clear stale app deep links:', error)
-    })
-  }, [vm.authenticatedPrincipalIdentity])
 
   React.useEffect(() => {
     setNotificationDrawerReady(false)
@@ -1606,29 +2022,129 @@ export function App() {
   )
 
   const setPendingSandboxUiDeepLinkState = React.useCallback((next: PendingSandboxUiDeepLink[]) => {
+    const metadataIds = new Set<number>([
+      ...sandboxUiDeepLinkRestoreTeamByIdRef.current.keys(),
+      ...sandboxUiDeepLinkOriginNavigationByIdRef.current.keys(),
+      ...sandboxUiDeepLinkOriginAppByIdRef.current.keys(),
+      ...sandboxUiDeepLinkIntentByIdRef.current.keys(),
+      ...sandboxUiDeepLinkClosedOriginEmbedsRef.current,
+    ])
+    const pendingIds = new Set(next.map(item => item.link.id))
+    for (const linkId of getSandboxUiDeepLinkMetadataIdsToPrune(
+      metadataIds,
+      pendingIds,
+      processingSandboxUiDeepLinkIdRef.current
+    )) {
+      sandboxUiDeepLinkRestoreTeamByIdRef.current.delete(linkId)
+      sandboxUiDeepLinkOriginNavigationByIdRef.current.delete(linkId)
+      sandboxUiDeepLinkOriginAppByIdRef.current.delete(linkId)
+      sandboxUiDeepLinkIntentByIdRef.current.delete(linkId)
+      sandboxUiDeepLinkClosedOriginEmbedsRef.current.delete(linkId)
+    }
     pendingSandboxUiDeepLinksRef.current = next
     setPendingSandboxUiDeepLinks(next)
   }, [])
 
-  const clearSandboxUiDeepLinkProcessing = React.useCallback((linkId?: number) => {
-    if (linkId === undefined || processingSandboxUiDeepLinkIdRef.current === linkId) {
-      processingSandboxUiDeepLinkIdRef.current = null
+  const resetSandboxUiDeepLinkSession = React.useCallback(() => {
+    pendingSandboxUiDeepLinksRef.current = []
+    processingSandboxUiDeepLinkIdRef.current = null
+    sandboxUiDeepLinkRestoreTeamByIdRef.current.clear()
+    sandboxUiDeepLinkOriginNavigationByIdRef.current.clear()
+    sandboxUiDeepLinkOriginAppByIdRef.current.clear()
+    sandboxUiDeepLinkIntentByIdRef.current.clear()
+    sandboxUiDeepLinkClosedOriginEmbedsRef.current.clear()
+    sandboxUiDeepLinkGenerationRef.current += 1
+    setPendingSandboxUiDeepLinkState([])
+  }, [setPendingSandboxUiDeepLinkState])
+
+  React.useEffect(() => {
+    const identity = vm.authenticatedPrincipalIdentity
+    const previousIdentity = sandboxUiDeepLinkIdentityRef.current
+    sandboxUiDeepLinkIdentityRef.current = identity
+    if (
+      sessionInvalidationRef.current ||
+      !shouldPurgeSandboxUiDeepLinks(previousIdentity, identity)
+    ) {
+      return
     }
+
+    resetSandboxUiDeepLinkSession()
+    void window.clerum.sandboxUi.clearPendingDeepLinks().catch(error => {
+      console.warn('[Desktop] Could not clear stale app deep links:', error)
+    })
+  }, [resetSandboxUiDeepLinkSession, vm.authenticatedPrincipalIdentity])
+
+  const setPendingGfsDeepLinkState = React.useCallback((next: PendingGfsDeepLink[]) => {
+    const ordered = [...next].sort((left, right) => left.envelope.id - right.envelope.id)
+    pendingGfsDeepLinksRef.current = ordered
+    setPendingGfsDeepLinks(ordered)
   }, [])
+
+  useSessionInvalidationSubscription({
+    vm,
+    refs: sessionInvalidationRefs,
+    setSessionInvalidation,
+    setSessionInvalidationReadFailed,
+    setActiveGfsDeepLink,
+    resetSandboxUiDeepLinkSession,
+    setPendingGfsDeepLinkState,
+  })
+
+  const clearSandboxUiDeepLinkProcessing = React.useCallback(
+    (linkId: number) => {
+      const processingLinkId = processingSandboxUiDeepLinkIdRef.current
+      processingSandboxUiDeepLinkIdRef.current = clearSandboxUiDeepLinkProcessingOwner(
+        processingLinkId,
+        linkId
+      )
+      if (processingLinkId === linkId) {
+        // The scheduler reads pending links from React state but reads its owner
+        // from a ref. Publish the same entries so an already-confirmed link gets
+        // another scheduler pass without changing its identity or retry state.
+        setPendingSandboxUiDeepLinkState([...pendingSandboxUiDeepLinksRef.current])
+      }
+    },
+    [setPendingSandboxUiDeepLinkState]
+  )
+
+  const clearSandboxUiDeepLinkLocalOwnership = React.useCallback(
+    (linkId: number) => {
+      clearSandboxUiDeepLinkProcessing(linkId)
+      sandboxUiDeepLinkRestoreTeamByIdRef.current.delete(linkId)
+      sandboxUiDeepLinkOriginNavigationByIdRef.current.delete(linkId)
+      sandboxUiDeepLinkOriginAppByIdRef.current.delete(linkId)
+      sandboxUiDeepLinkIntentByIdRef.current.delete(linkId)
+      sandboxUiDeepLinkClosedOriginEmbedsRef.current.delete(linkId)
+    },
+    [clearSandboxUiDeepLinkProcessing]
+  )
 
   const acknowledgeSandboxUiDeepLink = React.useCallback(
     async (linkId: number) => {
+      const isPending = pendingSandboxUiDeepLinksRef.current.some(item => item.link.id === linkId)
+      clearSandboxUiDeepLinkLocalOwnership(linkId)
+      if (!isPending) return
       const next = removePendingSandboxUiDeepLink(pendingSandboxUiDeepLinksRef.current, linkId)
       setPendingSandboxUiDeepLinkState(next)
-      clearSandboxUiDeepLinkProcessing(linkId)
-      sandboxUiDeepLinkRestoreTeamByIdRef.current.delete(linkId)
       try {
         await window.clerum.sandboxUi.acknowledgeDeepLink(linkId)
       } catch (error) {
         console.warn('[Desktop] Could not acknowledge app deep link:', error)
       }
     },
-    [clearSandboxUiDeepLinkProcessing, setPendingSandboxUiDeepLinkState]
+    [clearSandboxUiDeepLinkLocalOwnership, setPendingSandboxUiDeepLinkState]
+  )
+
+  const cancelSupersededSandboxUiDeepLink = React.useCallback(
+    async (linkId: number) => {
+      if (!pendingSandboxUiDeepLinksRef.current.some(item => item.link.id === linkId)) {
+        clearSandboxUiDeepLinkLocalOwnership(linkId)
+        return
+      }
+      vm.pushToast('App link canceled because you navigated elsewhere.', 'info')
+      await acknowledgeSandboxUiDeepLink(linkId)
+    },
+    [acknowledgeSandboxUiDeepLink, clearSandboxUiDeepLinkLocalOwnership, vm.pushToast]
   )
 
   const deferSandboxUiDeepLink = React.useCallback(
@@ -1637,7 +2153,6 @@ export function App() {
       message: string,
       tone: 'info' | 'error' = 'error'
     ): boolean => {
-      clearSandboxUiDeepLinkProcessing(pending.link.id)
       if ((pending.retryCount ?? 0) >= MAX_SANDBOX_UI_DEEP_LINK_RETRY_ATTEMPTS) {
         const next = failPendingSandboxUiDeepLink(
           pendingSandboxUiDeepLinksRef.current,
@@ -1657,67 +2172,257 @@ export function App() {
       vm.pushToast(message, tone)
       return false
     },
-    [clearSandboxUiDeepLinkProcessing, setPendingSandboxUiDeepLinkState, vm.pushToast]
+    [setPendingSandboxUiDeepLinkState, vm.pushToast]
+  )
+
+  const markSandboxUiDeepLinkRetryableFailure = React.useCallback(
+    (linkId: number, message = SANDBOX_UI_DEEP_LINK_ROLLBACK_RETRY_MESSAGE) => {
+      if (!pendingSandboxUiDeepLinksRef.current.some(item => item.link.id === linkId)) return
+      clearSandboxUiDeepLinkProcessing(linkId)
+      setPendingSandboxUiDeepLinkState(
+        failPendingSandboxUiDeepLink(pendingSandboxUiDeepLinksRef.current, linkId, message)
+      )
+    },
+    [clearSandboxUiDeepLinkProcessing, setPendingSandboxUiDeepLinkState]
   )
 
   const restoreSandboxUiDeepLinkTeam = React.useCallback(
     async (context: PendingSandboxUiDeepLinkLaunch) => {
+      const stillOwnsSessionAndLink = () =>
+        context.generation === sandboxUiDeepLinkGenerationRef.current &&
+        pendingSandboxUiDeepLinksRef.current.some(item => item.link.id === context.linkId)
+      const stillOwnsLinkAndNavigation = () =>
+        stillOwnsSessionAndLink() &&
+        (context.navigationIntentSequence === undefined ||
+          vm.isNavigationIntentCurrent(context.navigationIntentSequence))
       if (
-        !context.switchedTeam ||
-        !context.originalTeamId ||
-        !context.linkTeamId ||
-        vm.getCurrentTeamId() !== context.linkTeamId ||
-        context.generation !== sandboxUiDeepLinkGenerationRef.current
+        !stillOwnsLinkAndNavigation() ||
+        (context.switchedTeam &&
+          (!context.originalTeamId ||
+            !context.linkTeamId ||
+            vm.getCurrentTeamId() !== context.linkTeamId))
+      )
+        return 'superseded' as const
+      // A failed target-team RPC that left the origin embed open is a no-op for
+      // navigation. There is nothing to roll back unless this transaction
+      // switched teams or actually closed the origin view.
+      if (
+        !context.switchedTeam &&
+        !context.originEmbedClosed &&
+        context.linkTeamId &&
+        context.originalTeamId !== context.linkTeamId
       ) {
-        return
+        return 'restored' as const
       }
-      try {
-        await vm.handleEnsureTeamContext({ teamId: context.originalTeamId, announce: true })
+      if (vm.getCurrentTeamId() !== context.linkTeamId && context.switchedTeam) {
+        return 'superseded' as const
+      }
+      let originTeamRestored = !context.switchedTeam
+      let retryable = false
+      if (context.switchedTeam) {
+        try {
+          await vm.handleEnsureTeamContext({
+            teamId: context.originalTeamId,
+            announce: true,
+            navigationIntentSequence: context.navigationIntentSequence,
+          })
+          if (!stillOwnsLinkAndNavigation()) return 'superseded' as const
+          originTeamRestored = vm.getCurrentTeamId() === context.originalTeamId
+          if (!originTeamRestored) {
+            vm.pushToast(
+              'Could not restore the previous team because the active team changed.',
+              'error'
+            )
+          }
+        } catch (rollbackError) {
+          if (!stillOwnsLinkAndNavigation()) return 'superseded' as const
+          const message =
+            rollbackError instanceof Error ? rollbackError.message : String(rollbackError)
+          originTeamRestored = vm.getCurrentTeamId() === context.originalTeamId
+          retryable = originTeamRestored
+          vm.pushToast(
+            originTeamRestored
+              ? `The previous team is active, but its data refresh failed: ${message}. Retry the app link.`
+              : `Could not restore the previous team: ${message}`,
+            'error'
+          )
+        }
+      }
+      // A workspace/app owned by the origin must never be restored under the
+      // target team's session when rollback failed or another team won.
+      if (!originTeamRestored || vm.getCurrentTeamId() !== context.originalTeamId) {
+        return retryable ? ('retryable' as const) : ('superseded' as const)
+      }
+      if (!stillOwnsLinkAndNavigation()) return 'superseded' as const
+      if (
+        context.restoreWorkspace &&
+        context.originNavigation &&
+        context.navigationIntentSequence !== undefined &&
+        vm.isNavigationIntentCurrent(context.navigationIntentSequence)
+      ) {
+        const restoredIntent = vm.restoreWorkspaceNavigation(
+          context.originNavigation,
+          context.navigationIntentSequence
+        )
+        if (!stillOwnsSessionAndLink() || vm.getCurrentTeamId() !== context.originalTeamId) {
+          return 'superseded' as const
+        }
+        if (restoredIntent !== null) {
+          sandboxUiDeepLinkIntentByIdRef.current.set(context.linkId, restoredIntent)
+          if (context.originEmbedClosed && context.originApp) {
+            // The target-team app listing can still be pending in React state
+            // when rollback continues. Replace this ref synchronously so the
+            // relaunch below can resolve the exact origin app immediately.
+            const restoredApps = [
+              context.originApp,
+              ...availableSandboxUiAppsRef.current.filter(
+                app => app.appRef !== context.originApp?.appRef
+              ),
+            ]
+            availableSandboxUiAppsRef.current = restoredApps
+            setAvailableSandboxUiApps(restoredApps)
+          }
+          const originTab = activeWorkspaceTab(context.originNavigation.workspaceTabs)
+          if (
+            context.originEmbedClosed &&
+            context.originApp &&
+            originTab?.kind === 'app' &&
+            originTab.app?.appRef === context.originApp.appRef &&
+            vm.getCurrentTeamId() === context.originalTeamId &&
+            stillOwnsSessionAndLink() &&
+            vm.isNavigationIntentCurrent(restoredIntent)
+          ) {
+            activateAndLaunch(state => selectWorkspaceTab(state, originTab.id), undefined, {
+              kind: 'activeTab',
+              replace: true,
+            })
+          }
+        }
+      } else if (context.conversationOrigin) {
         const origin = context.conversationOrigin
-        if (origin && (!origin.teamId || origin.teamId === context.originalTeamId)) {
+        if (
+          stillOwnsLinkAndNavigation() &&
+          vm.getCurrentTeamId() === context.originalTeamId &&
+          (!origin.teamId || origin.teamId === context.originalTeamId)
+        ) {
           vm.handleSelectChatAgent(origin.agentName, {
             selectLatest: false,
             chatId: origin.chatId,
             title: origin.title,
+            navigationIntentAlreadyStarted: true,
           })
         }
-      } catch (rollbackError) {
-        const message =
-          rollbackError instanceof Error ? rollbackError.message : String(rollbackError)
-        vm.pushToast(`Could not restore the previous team: ${message}`, 'error')
       }
+      return retryable ? ('retryable' as const) : ('restored' as const)
     },
-    [vm.getCurrentTeamId, vm.handleEnsureTeamContext, vm.handleSelectChatAgent, vm.pushToast]
+    [
+      activateAndLaunch,
+      setAvailableSandboxUiApps,
+      vm.getCurrentTeamId,
+      vm.handleEnsureTeamContext,
+      vm.handleSelectChatAgent,
+      vm.isNavigationIntentCurrent,
+      vm.pushToast,
+      vm.restoreWorkspaceNavigation,
+    ]
   )
 
-  const deferSandboxUiDeepLinkUntilTerminal = React.useCallback(
+  const deferSandboxUiDeepLinkAndRestoreOrigin = React.useCallback(
     async (
       pending: PendingSandboxUiDeepLink,
       message: string,
       launchContext: PendingSandboxUiDeepLinkLaunch,
-      tone: 'info' | 'error' = 'error'
+      tone: 'info' | 'error' = 'error',
+      restoreWhileRetryable = true
     ) => {
-      if (deferSandboxUiDeepLink(pending, message, tone)) {
-        await restoreSandboxUiDeepLinkTeam(launchContext)
+      const terminal = deferSandboxUiDeepLink(pending, message, tone)
+      if (!terminal && !restoreWhileRetryable) {
+        // The target team is intentionally retained for this retry. No async
+        // rollback remains in flight, so the exact processing turn can settle.
+        clearSandboxUiDeepLinkProcessing(pending.link.id)
+        return
       }
+      let outcome: Awaited<ReturnType<typeof restoreSandboxUiDeepLinkTeam>>
+      try {
+        outcome = await restoreSandboxUiDeepLinkTeam(launchContext)
+      } catch {
+        const dismissed = pendingSandboxUiDeepLinksRef.current.some(
+          item => item.link.id === pending.link.id && item.failedMessageDismissed
+        )
+        if (dismissed) {
+          await acknowledgeSandboxUiDeepLink(pending.link.id)
+          return
+        }
+        // A rejected restore operation is settled but not safe to retry in the
+        // background. Surface it as retryable and release this exact owner so
+        // the queue cannot remain blocked indefinitely.
+        markSandboxUiDeepLinkRetryableFailure(
+          pending.link.id,
+          'Could not safely restore the previous workspace. Verify the active team, then retry.'
+        )
+        return
+      }
+      const dismissed = pendingSandboxUiDeepLinksRef.current.some(
+        item => item.link.id === pending.link.id && item.failedMessageDismissed
+      )
+      if (dismissed) {
+        await acknowledgeSandboxUiDeepLink(pending.link.id)
+        return
+      }
+      if (outcome === 'retryable') markSandboxUiDeepLinkRetryableFailure(pending.link.id)
+      else if (
+        outcome === 'superseded' &&
+        launchContext.navigationIntentSequence !== undefined &&
+        !vm.isNavigationIntentCurrent(launchContext.navigationIntentSequence)
+      ) {
+        await cancelSupersededSandboxUiDeepLink(pending.link.id)
+      }
+      // Keep the queue turn through rollback and any supersession cleanup. A
+      // later confirmed link must not start under the team being rolled back.
+      clearSandboxUiDeepLinkProcessing(pending.link.id)
     },
-    [deferSandboxUiDeepLink, restoreSandboxUiDeepLinkTeam]
+    [
+      cancelSupersededSandboxUiDeepLink,
+      clearSandboxUiDeepLinkProcessing,
+      deferSandboxUiDeepLink,
+      acknowledgeSandboxUiDeepLink,
+      markSandboxUiDeepLinkRetryableFailure,
+      restoreSandboxUiDeepLinkTeam,
+      vm.isNavigationIntentCurrent,
+    ]
   )
 
   // A cross-team link switches teams, which does not end the embed session, so
   // the live view is handed off first: ownership drops and the switch waits
   // until main has released every view this renderer still had, each leaving
-  // its route on its tab. Resolves `false` when App went away meanwhile.
+  // its route on its tab. No owner is a successful no-op; `closed` means this
+  // transaction released the live owner, while `failed` keeps the switch closed.
   const handoffSeqRef = React.useRef(0)
-  const handOffEmbedBeforeTeamSwitch = React.useCallback(async (): Promise<boolean> => {
+  const handOffEmbedBeforeTeamSwitch = React.useCallback(async (): Promise<
+    'closed' | 'released' | 'no-owner' | 'failed'
+  > => {
     const lifetime = embedLifetimeRef.current!
-    if (lifetime.disposed) return false
+    if (lifetime.disposed) return 'failed'
+    const snapshot = embed.getSnapshot()
+    const ownerLaunchId = snapshot.owner
+    if (ownerLaunchId === null && snapshot.views.size === 0) return 'no-owner'
     const requestId = ++handoffSeqRef.current
-    const ready = new Promise<void>(resolve => handoffWaitersRef.current.set(requestId, resolve))
+    let resolveReady!: (outcome: 'ready' | 'failed') => void
+    const ready = new Promise<'ready' | 'failed'>(resolve => (resolveReady = resolve))
+    const waiter: EmbedHandoffWaiter = {
+      resolve: resolveReady,
+      ownerLaunchId,
+      originReleased: false,
+      originClosed: false,
+    }
+    handoffWaitersRef.current.set(requestId, waiter)
     embed.dispatch({ type: 'handoff', requestId })
-    await Promise.race([ready, lifetime.unmounted])
+    const outcome = await Promise.race([ready, lifetime.unmounted.then(() => 'failed' as const)])
     handoffWaitersRef.current.delete(requestId)
-    return !lifetime.disposed
+    if (outcome !== 'ready' || lifetime.disposed) return 'failed'
+    if (ownerLaunchId === null) return 'no-owner'
+    if (waiter.originReleased) return waiter.originClosed ? 'closed' : 'released'
+    return embed.getSnapshot().views.has(ownerLaunchId) ? 'failed' : 'no-owner'
   }, [embed])
 
   // What a deep link does once its launch settled. Mounted: done. Failed: retried
@@ -1736,7 +2441,7 @@ export function App() {
         item => item.link.id === context.linkId
       )
       if (!pending) {
-        clearSandboxUiDeepLinkProcessing(context.linkId)
+        clearSandboxUiDeepLinkLocalOwnership(context.linkId)
         return
       }
       if (outcome === 'mounted') {
@@ -1744,11 +2449,18 @@ export function App() {
         return
       }
       if (outcome === 'abandoned') {
-        await acknowledgeSandboxUiDeepLink(context.linkId)
+        if (
+          context.navigationIntentSequence !== undefined &&
+          !vm.isNavigationIntentCurrent(context.navigationIntentSequence)
+        ) {
+          await cancelSupersededSandboxUiDeepLink(context.linkId)
+        } else {
+          await acknowledgeSandboxUiDeepLink(context.linkId)
+        }
         return
       }
       const failure = embed.getSnapshot().failure
-      await deferSandboxUiDeepLinkUntilTerminal(
+      await deferSandboxUiDeepLinkAndRestoreOrigin(
         pending,
         failure?.launchId === launchId
           ? embedFailureMessage(failure)
@@ -1759,13 +2471,22 @@ export function App() {
     [
       acknowledgeSandboxUiDeepLink,
       clearSandboxUiDeepLinkProcessing,
-      deferSandboxUiDeepLinkUntilTerminal,
+      clearSandboxUiDeepLinkLocalOwnership,
+      cancelSupersededSandboxUiDeepLink,
+      deferSandboxUiDeepLinkAndRestoreOrigin,
       embed,
+      vm.isNavigationIntentCurrent,
     ]
   )
 
   React.useEffect(() => {
     const enqueue = (link: SandboxUiDeepLinkEnvelope) => {
+      if (!Number.isSafeInteger(link?.id) || link.id <= 0) return
+      if (sessionInvalidationRef.current) {
+        sessionInvalidationQueueRevisionRef.current += 1
+        return
+      }
+      if (link.id < sandboxUiDeepLinkMinimumIdRef.current) return
       const next = enqueuePendingSandboxUiDeepLink(
         pendingSandboxUiDeepLinksRef.current,
         link,
@@ -1786,6 +2507,124 @@ export function App() {
     return unsubscribe
   }, [setPendingSandboxUiDeepLinkState])
 
+  const { acknowledgeGfsDeepLink, enqueueGfsDeepLink } = useGfsDeepLinkInbox({
+    vm,
+    refs: gfsDeepLinkRefs,
+    setPendingGfsDeepLinkState,
+    setActiveGfsDeepLink,
+  })
+
+  const handleConfirmGfsDeepLink = React.useCallback(
+    (linkId: number) => {
+      const identity = vm.authenticatedPrincipalIdentity
+      const pending = pendingGfsDeepLinksRef.current.find(
+        item => item.envelope.id === linkId && item.request === null
+      )
+      if (
+        !pending ||
+        !identity ||
+        !vm.isAuthenticated ||
+        bootSplashLoading ||
+        sessionInvalidationRef.current ||
+        !gfsDeepLinkAcceptingRef.current ||
+        (pending.receivedIdentity !== null && pending.receivedIdentity !== identity) ||
+        processingGfsDeepLinkIdRef.current !== null ||
+        activeGfsDeepLinkRef.current !== null
+      ) {
+        return
+      }
+
+      const request = vm.beginConfirmedGfsResourceNavigation(
+        pending.envelope.id,
+        pending.uri,
+        gfsDeepLinkGenerationRef.current
+      )
+      if (!request) {
+        vm.pushToast('Could not safely open the EvenDrive link. Try Open again.', 'error')
+        return
+      }
+
+      setPendingGfsDeepLinkState(
+        pendingGfsDeepLinksRef.current.map(item =>
+          item.envelope.id === linkId ? { ...item, request } : item
+        )
+      )
+    },
+    [
+      bootSplashLoading,
+      setPendingGfsDeepLinkState,
+      vm.authenticatedPrincipalIdentity,
+      vm.beginConfirmedGfsResourceNavigation,
+      vm.isAuthenticated,
+      vm.pushToast,
+    ]
+  )
+
+  const handleDismissGfsDeepLink = React.useCallback(
+    (linkId: number) => {
+      const identity = vm.authenticatedPrincipalIdentity
+      const pending = pendingGfsDeepLinksRef.current.find(
+        item => item.envelope.id === linkId && item.request === null
+      )
+      if (
+        !pending ||
+        !identity ||
+        !vm.isAuthenticated ||
+        bootSplashLoading ||
+        sessionInvalidationRef.current ||
+        (pending.receivedIdentity !== null && pending.receivedIdentity !== identity)
+      ) {
+        return
+      }
+      void acknowledgeGfsDeepLink(linkId)
+    },
+    [
+      acknowledgeGfsDeepLink,
+      bootSplashLoading,
+      vm.authenticatedPrincipalIdentity,
+      vm.isAuthenticated,
+    ]
+  )
+
+  const handleGfsDeepLinkOutcome = React.useCallback(
+    (id: number, outcome: 'opened' | 'terminal' | 'retryable' | 'superseded') => {
+      if (processingGfsDeepLinkIdRef.current !== id) return
+      const request = activeGfsDeepLinkRef.current
+      if (!request || request.id !== id) return
+      if (
+        request.principalGeneration !== gfsDeepLinkGenerationRef.current ||
+        !vm.isNavigationIntentCurrent(request.intentSequence)
+      ) {
+        void acknowledgeGfsDeepLink(id)
+        return
+      }
+      if (outcome === 'retryable') return
+      void acknowledgeGfsDeepLink(id)
+    },
+    [acknowledgeGfsDeepLink, vm.isNavigationIntentCurrent]
+  )
+
+  useSessionInvalidationReplay({
+    vm,
+    refs: sessionInvalidationRefs,
+    sessionInvalidation,
+    sessionInvalidationRetryTick,
+    setSessionInvalidation,
+    setSessionInvalidationReadFailed,
+    setSessionInvalidationRetryTick,
+    setPendingSandboxUiDeepLinkState,
+    enqueueGfsDeepLink,
+  })
+
+  useGfsDeepLinkActivation({
+    vm,
+    refs: gfsDeepLinkRefs,
+    acknowledgeGfsDeepLink,
+    bootSplashLoading,
+    pendingGfsDeepLinks,
+    setActiveGfsDeepLink,
+  })
+
   React.useEffect(() => {
     if (
       !canProcessSandboxUiDeepLinks(
@@ -1799,6 +2638,7 @@ export function App() {
     const currentIdentity = vm.authenticatedPrincipalIdentity
     if (!currentIdentity) return
     let stalePending: PendingSandboxUiDeepLink | null = null
+    let supersededPending: PendingSandboxUiDeepLink | null = null
     const now = Date.now()
     // Written as a loop rather than `.find()` because TypeScript's control-flow
     // analysis does not track assignments made inside a callback: `stalePending`
@@ -1812,6 +2652,11 @@ export function App() {
         continue
       }
       if (isPendingSandboxUiDeepLinkAwaitingConfirmation(item, currentIdentity)) continue
+      const expectedIntent = sandboxUiDeepLinkIntentByIdRef.current.get(item.link.id)
+      if (expectedIntent === undefined || !vm.isNavigationIntentCurrent(expectedIntent)) {
+        supersededPending = item
+        break
+      }
       if (item.failedMessage) continue
       if (item.nextRetryAt && item.nextRetryAt > now) continue
       pending = item
@@ -1821,26 +2666,89 @@ export function App() {
       void acknowledgeSandboxUiDeepLink(stalePending.link.id)
       return
     }
+    if (supersededPending) {
+      if (
+        isSandboxUiDeepLinkProcessingOwner(
+          processingSandboxUiDeepLinkIdRef.current,
+          supersededPending.link.id
+        )
+      ) {
+        // The active transaction will observe the stale intent when its
+        // awaited operation settles. Keep its exact processing turn until
+        // then; acknowledging here would admit a second link into an
+        // unresolved team/embed transaction.
+        return
+      }
+      void cancelSupersededSandboxUiDeepLink(supersededPending.link.id)
+      return
+    }
     if (!pending || processingSandboxUiDeepLinkIdRef.current !== null) return
+    const navigationIntentSequence = sandboxUiDeepLinkIntentByIdRef.current.get(pending.link.id)
+    if (
+      navigationIntentSequence === undefined ||
+      !vm.isNavigationIntentCurrent(navigationIntentSequence)
+    ) {
+      void cancelSupersededSandboxUiDeepLink(pending.link.id)
+      return
+    }
     processingSandboxUiDeepLinkIdRef.current = pending.link.id
     const processingGeneration = sandboxUiDeepLinkGenerationRef.current
 
     void (async () => {
       const restoreTeamId = sandboxUiDeepLinkRestoreTeamByIdRef.current.get(pending.link.id)
       const originalTeamId = restoreTeamId ?? vm.getCurrentTeamId()
+      let originNavigation =
+        sandboxUiDeepLinkOriginNavigationByIdRef.current.get(pending.link.id) ??
+        vm.captureWorkspaceNavigation()
+      sandboxUiDeepLinkOriginNavigationByIdRef.current.set(pending.link.id, originNavigation)
+      let originApp: ActiveSandboxUiApp | null
+      if (sandboxUiDeepLinkOriginAppByIdRef.current.has(pending.link.id)) {
+        originApp = sandboxUiDeepLinkOriginAppByIdRef.current.get(pending.link.id) ?? null
+      } else {
+        const originTab = activeWorkspaceTab(originNavigation.workspaceTabs)
+        const candidate =
+          (activeSandboxUiApp?.appRef === originTab?.app?.appRef ? activeSandboxUiApp : null) ??
+          availableSandboxUiAppsRef.current.find(app => app.appRef === originTab?.app?.appRef) ??
+          null
+        originApp =
+          originTab?.kind === 'app' && originTab.app?.appRef === candidate?.appRef
+            ? candidate
+            : null
+        sandboxUiDeepLinkOriginAppByIdRef.current.set(pending.link.id, originApp)
+      }
       let switchedTeam = Boolean(
         restoreTeamId && pending.link.teamId && restoreTeamId !== pending.link.teamId
       )
+      const makeLaunchContext = (): PendingSandboxUiDeepLinkLaunch => ({
+        linkId: pending.link.id,
+        generation: processingGeneration,
+        originalTeamId,
+        linkTeamId: pending.link.teamId,
+        switchedTeam,
+        conversationOrigin: pending.conversationOrigin,
+        originNavigation,
+        originApp,
+        navigationIntentSequence,
+        restoreWorkspace:
+          switchedTeam || sandboxUiDeepLinkClosedOriginEmbedsRef.current.has(pending.link.id),
+        originEmbedClosed: sandboxUiDeepLinkClosedOriginEmbedsRef.current.has(pending.link.id),
+      })
       const currentTeamId = vm.getCurrentTeamId()
       try {
         if (processingGeneration !== sandboxUiDeepLinkGenerationRef.current) return
+        // A retry may resume at the origin after a rollback or remain in the
+        // target team while that app is still starting. Any third team is a
+        // user-owned switch and must cancel this link.
         if (
           restoreTeamId &&
           pending.retryCount &&
-          pending.link.teamId &&
+          currentTeamId !== restoreTeamId &&
           currentTeamId !== pending.link.teamId
         ) {
           sandboxUiDeepLinkRestoreTeamByIdRef.current.delete(pending.link.id)
+          sandboxUiDeepLinkOriginNavigationByIdRef.current.delete(pending.link.id)
+          sandboxUiDeepLinkOriginAppByIdRef.current.delete(pending.link.id)
+          sandboxUiDeepLinkClosedOriginEmbedsRef.current.delete(pending.link.id)
           clearSandboxUiDeepLinkProcessing(pending.link.id)
           const next = failPendingSandboxUiDeepLink(
             pendingSandboxUiDeepLinksRef.current,
@@ -1855,11 +2763,41 @@ export function App() {
           return
         }
         if (pending.link.teamId && pending.link.teamId !== currentTeamId) {
-          if (!(await handOffEmbedBeforeTeamSwitch())) return
+          const embedSnapshot = embed.getSnapshot()
+          if (originApp || embedSnapshot.owner !== null || embedSnapshot.views.size > 0) {
+            const handoff = await handOffEmbedBeforeTeamSwitch()
+            if (processingGeneration !== sandboxUiDeepLinkGenerationRef.current) return
+            if (!vm.isNavigationIntentCurrent(navigationIntentSequence)) {
+              await cancelSupersededSandboxUiDeepLink(pending.link.id)
+              return
+            }
+            if (handoff === 'failed') {
+              vm.pushToast(
+                'Could not open app link: the current app could not be safely closed.',
+                'error'
+              )
+              markSandboxUiDeepLinkRetryableFailure(
+                pending.link.id,
+                SANDBOX_UI_DEEP_LINK_CLOSE_RETRY_MESSAGE
+              )
+              return
+            }
+            if (handoff === 'closed' || handoff === 'released' || handoff === 'no-owner') {
+              if (handoff === 'closed') {
+                sandboxUiDeepLinkClosedOriginEmbedsRef.current.add(pending.link.id)
+              }
+              originNavigation = vm.captureWorkspaceNavigation()
+              sandboxUiDeepLinkOriginNavigationByIdRef.current.set(
+                pending.link.id,
+                originNavigation
+              )
+            }
+          }
           try {
             const didSwitchTeam = await vm.handleEnsureTeamContext({
               teamId: pending.link.teamId,
               announce: true,
+              navigationIntentSequence,
             })
             switchedTeam = switchedTeam || didSwitchTeam
             if (switchedTeam && originalTeamId !== pending.link.teamId) {
@@ -1874,15 +2812,8 @@ export function App() {
               sandboxUiDeepLinkRestoreTeamByIdRef.current.set(pending.link.id, originalTeamId)
             }
             if (isTransientSandboxUiTeamContextError(error)) {
-              const launchContext: PendingSandboxUiDeepLinkLaunch = {
-                linkId: pending.link.id,
-                generation: processingGeneration,
-                originalTeamId,
-                linkTeamId: pending.link.teamId,
-                switchedTeam,
-                conversationOrigin: pending.conversationOrigin,
-              }
-              await deferSandboxUiDeepLinkUntilTerminal(
+              const launchContext = makeLaunchContext()
+              await deferSandboxUiDeepLinkAndRestoreOrigin(
                 pending,
                 `Could not switch to the linked team yet: ${errorMessage(
                   error
@@ -1896,8 +2827,16 @@ export function App() {
           }
         }
         if (processingGeneration !== sandboxUiDeepLinkGenerationRef.current) return
+        if (!vm.isNavigationIntentCurrent(navigationIntentSequence)) {
+          await cancelSupersededSandboxUiDeepLink(pending.link.id)
+          return
+        }
         const result = await window.clerum.sandboxUi.listApps()
         if (processingGeneration !== sandboxUiDeepLinkGenerationRef.current) return
+        if (!vm.isNavigationIntentCurrent(navigationIntentSequence)) {
+          await cancelSupersededSandboxUiDeepLink(pending.link.id)
+          return
+        }
         const availableApps = toActiveSandboxUiApps(result.apps)
         setAvailableSandboxUiApps(availableApps)
         const resolution = resolveSandboxUiDeepLinkApp(result.apps, pending.link.appRef)
@@ -1905,19 +2844,15 @@ export function App() {
           throw new Error("You don't have access to this app in the linked team")
         }
         if (resolution.status === 'starting') {
-          const launchContext: PendingSandboxUiDeepLinkLaunch = {
-            linkId: pending.link.id,
-            generation: processingGeneration,
-            originalTeamId,
-            linkTeamId: pending.link.teamId,
-            switchedTeam,
-            conversationOrigin: pending.conversationOrigin,
-          }
-          await deferSandboxUiDeepLinkUntilTerminal(
+          const launchContext = makeLaunchContext()
+          // Keep the target context through retries; the helper restores only
+          // when defer marks the startup attempt terminal or exhausted.
+          await deferSandboxUiDeepLinkAndRestoreOrigin(
             pending,
             `${resolution.label} is still starting up. This link will retry shortly.`,
             launchContext,
-            'info'
+            'info',
+            false
           )
           return
         }
@@ -1936,19 +2871,22 @@ export function App() {
         // the queue moves on only after it mounted, failed or was left.
         const outcome = await awaitLaunchOutcome(launchId)
         if (outcome === null) return
-        await finishSandboxUiDeepLinkLaunch(
-          {
-            linkId: pending.link.id,
-            generation: processingGeneration,
-            originalTeamId,
-            linkTeamId: pending.link.teamId,
-            switchedTeam,
-            conversationOrigin: pending.conversationOrigin,
-          },
-          launchId,
-          outcome
-        )
+        await finishSandboxUiDeepLinkLaunch(makeLaunchContext(), launchId, outcome)
       } catch (err) {
+        if (
+          processingGeneration !== sandboxUiDeepLinkGenerationRef.current ||
+          processingSandboxUiDeepLinkIdRef.current !== pending.link.id
+        ) {
+          return
+        }
+        if (
+          processingGeneration === sandboxUiDeepLinkGenerationRef.current &&
+          processingSandboxUiDeepLinkIdRef.current === pending.link.id &&
+          !vm.isNavigationIntentCurrent(navigationIntentSequence)
+        ) {
+          await cancelSupersededSandboxUiDeepLink(pending.link.id)
+          return
+        }
         const message = err instanceof Error ? err.message : String(err)
         vm.pushToast(`Could not open app link: ${message}`, 'error')
         if (
@@ -1957,34 +2895,68 @@ export function App() {
         ) {
           return
         }
-        await restoreSandboxUiDeepLinkTeam({
-          linkId: pending.link.id,
-          generation: processingGeneration,
-          originalTeamId,
-          linkTeamId: pending.link.teamId,
-          switchedTeam,
-          conversationOrigin: pending.conversationOrigin,
-        })
+        const restoreOutcome = await restoreSandboxUiDeepLinkTeam(makeLaunchContext())
+        if (restoreOutcome === 'retryable') {
+          markSandboxUiDeepLinkRetryableFailure(pending.link.id)
+          return
+        }
         await acknowledgeSandboxUiDeepLink(pending.link.id)
       }
-    })()
+    })().catch(error => {
+      // Capture and restoration can throw outside the scheduler's inner
+      // operation handler. The promise is settled here, so release only this
+      // exact processing owner and leave an actionable retry state.
+      if (
+        processingGeneration !== sandboxUiDeepLinkGenerationRef.current ||
+        processingSandboxUiDeepLinkIdRef.current !== pending.link.id
+      ) {
+        clearSandboxUiDeepLinkProcessing(pending.link.id)
+        return
+      }
+      const currentPending = pendingSandboxUiDeepLinksRef.current.find(
+        item => item.link.id === pending.link.id
+      )
+      if (!currentPending) {
+        clearSandboxUiDeepLinkLocalOwnership(pending.link.id)
+        return
+      }
+      if (currentPending.failedMessageDismissed) {
+        void acknowledgeSandboxUiDeepLink(pending.link.id)
+        return
+      }
+      if (!vm.isNavigationIntentCurrent(navigationIntentSequence)) {
+        void cancelSupersededSandboxUiDeepLink(pending.link.id)
+        return
+      }
+      const message = error instanceof Error ? error.message : String(error)
+      markSandboxUiDeepLinkRetryableFailure(
+        pending.link.id,
+        `App link processing stopped safely: ${message}. Confirm the active team, then retry.`
+      )
+    })
   }, [
     acknowledgeSandboxUiDeepLink,
     awaitLaunchOutcome,
     bootSplashLoading,
     clearSandboxUiDeepLinkProcessing,
-    deferSandboxUiDeepLinkUntilTerminal,
+    clearSandboxUiDeepLinkLocalOwnership,
+    cancelSupersededSandboxUiDeepLink,
+    deferSandboxUiDeepLinkAndRestoreOrigin,
     finishSandboxUiDeepLinkLaunch,
     handOffEmbedBeforeTeamSwitch,
     launchSandboxUiApp,
+    markSandboxUiDeepLinkRetryableFailure,
     pendingSandboxUiDeepLinks,
     restoreSandboxUiDeepLinkTeam,
     sandboxUiConversationOrigin,
     sandboxUiDeepLinkRetryTick,
     vm.authenticatedPrincipalIdentity,
+    vm.captureWorkspaceNavigation,
     vm.getCurrentTeamId,
     vm.handleEnsureTeamContext,
     vm.isAuthenticated,
+    vm.isNavigationIntentCurrent,
+    vm.navigationIntentSequence,
     vm.pushToast,
     setPendingSandboxUiDeepLinkState,
   ])
@@ -2011,16 +2983,15 @@ export function App() {
   // paths and never drives a chat switch itself.
   React.useEffect(() => {
     if ((vm.navItem !== DESKTOP_ROUTES.chat && !chatDrawerVisible) || !vm.selectedAgent) return
-    const conversation = vm.activeChatId
-      ? (vm.chatList.find(chat => chat.id === vm.activeChatId) ??
-        vm.latestChatSessions.find(
-          chat => chat.agentRef === vm.selectedAgent && chat.id === vm.activeChatId
-        ))
-      : undefined
     const active = {
       agentRef: vm.selectedAgent as string,
       chatId: vm.activeChatId ?? null,
-      title: conversation?.title,
+      title: findConversationEntry(
+        vm.chatList,
+        vm.latestChatSessions,
+        vm.selectedAgent,
+        vm.activeChatId
+      )?.title,
     }
     const id = nextChatTabId()
     setWorkspaceTabs(state => {
@@ -2063,6 +3034,7 @@ export function App() {
     previousPrincipalIdentityRef.current = vm.authenticatedPrincipalIdentity
     if (previousIdentity === undefined) return
     setWorkspaceTabs(createWorkspaceTabsState('chat-tab-1'))
+    setPluginGfsPreview(null)
     vm.clearAppsPicker()
     setComposerFocusRequestId(0)
     setGlobalSearchFocusRequestId(0)
@@ -2149,10 +3121,15 @@ export function App() {
       // chat-specific.
       const selectAndReveal = (update: (current: WorkspaceTabsState) => WorkspaceTabsState) => {
         const projected = update(state)
-        if (projected === state) return
+        if (projected === state) {
+          vm.beginUserNavigationIntent()
+          return
+        }
+        const projectedTab = activeWorkspaceTab(projected)
+        vm.beginUserNavigationIntent()
         activateAndLaunch(
           update,
-          () => revealWorkspaceTab(activeWorkspaceTab(projected), false),
+          () => revealWorkspaceTab(projectedTab, false, true),
           ACTIVE_TAB_LAUNCH
         )
       }
@@ -2324,6 +3301,7 @@ export function App() {
       vm.handleNavSelect,
       vm.handleLogout,
       vm.handleSelectChatAgent,
+      vm.beginUserNavigationIntent,
       vm.isAuthenticated,
       vm.navItem,
       vm.selectedAgent,
@@ -2338,6 +3316,8 @@ export function App() {
   }, [executeDesktopCommand])
 
   const sandboxUiBoundsRefreshKey = `${sidebarCollapsed ? 'collapsed' : 'expanded'}:${
+    sidebarResize.width
+  }:${compactNavigation ? 'compact' : 'desktop'}:${
     appNotificationDrawerOpen ? 'notification-drawer-open' : 'notification-drawer-closed'
   }:${chatDrawerVisible ? 'chat-drawer-open' : 'chat-drawer-closed'}`
 
@@ -2347,50 +3327,116 @@ export function App() {
       vm.authenticatedPrincipalIdentity
     ) ?? null
   const failedSandboxUiDeepLink = vm.authenticatedPrincipalIdentity
-    ? pendingSandboxUiDeepLinks.find(item => item.failedMessage)
+    ? pendingSandboxUiDeepLinks.find(item => item.failedMessage && !item.failedMessageDismissed)
+    : null
+  const hasConfirmedSandboxUiDeepLink = pendingSandboxUiDeepLinks.some(
+    item => item.confirmedIdentity === vm.authenticatedPrincipalIdentity
+  )
+  const firstPendingGfsDeepLink = pendingGfsDeepLinks[0]
+  const pendingGfsDeepLinkConfirmation = derivePendingGfsDeepLinkConfirmation({
+    pendingSandboxUiConfirmation,
+    failedSandboxUiDeepLink,
+    hasConfirmedSandboxUiDeepLink,
+    processingSandboxUiDeepLinkId: processingSandboxUiDeepLinkIdRef.current,
+    bootSplashLoading,
+    isAuthenticated: vm.isAuthenticated,
+    authenticatedPrincipalIdentity: vm.authenticatedPrincipalIdentity,
+    sessionInvalidation,
+    gfsDeepLinkAccepting: gfsDeepLinkAcceptingRef.current,
+    processingGfsDeepLinkId: processingGfsDeepLinkIdRef.current,
+    activeGfsDeepLink,
+    firstPendingGfsDeepLink,
+  })
+  const pendingSandboxUiDeepLinkRollback = vm.authenticatedPrincipalIdentity
+    ? pendingSandboxUiDeepLinks.find(
+        item =>
+          item.link.id === processingSandboxUiDeepLinkIdRef.current &&
+          item.failedMessageDismissed &&
+          !isPendingSandboxUiDeepLinkStale(item, vm.authenticatedPrincipalIdentity)
+      )
     : null
 
-  const handleConfirmSandboxUiDeepLink = React.useCallback(() => {
-    const identity = vm.authenticatedPrincipalIdentity
-    const pending = findPendingSandboxUiDeepLinkAwaitingConfirmation(
-      pendingSandboxUiDeepLinksRef.current,
-      identity
-    )
-    if (!identity || !pending) return
-    const next = confirmPendingSandboxUiDeepLink(
-      pendingSandboxUiDeepLinksRef.current,
-      pending.link.id,
-      identity
-    )
-    setPendingSandboxUiDeepLinkState(next)
-  }, [setPendingSandboxUiDeepLinkState, vm.authenticatedPrincipalIdentity])
+  const handleConfirmSandboxUiDeepLink = React.useCallback(
+    (linkId: number) => {
+      const identity = vm.authenticatedPrincipalIdentity
+      const pending = findPendingSandboxUiDeepLinkAwaitingConfirmation(
+        pendingSandboxUiDeepLinksRef.current,
+        identity
+      )
+      if (!identity || !pending || pending.link.id !== linkId) return
+      const navigationIntentSequence = vm.beginUserNavigationIntent()
+      sandboxUiDeepLinkIntentByIdRef.current.set(linkId, navigationIntentSequence)
+      const next = confirmPendingSandboxUiDeepLink(
+        pendingSandboxUiDeepLinksRef.current,
+        linkId,
+        identity
+      )
+      setPendingSandboxUiDeepLinkState(next)
+    },
+    [
+      setPendingSandboxUiDeepLinkState,
+      vm.authenticatedPrincipalIdentity,
+      vm.beginUserNavigationIntent,
+    ]
+  )
 
-  const handleDismissSandboxUiDeepLink = React.useCallback(() => {
-    const identity = vm.authenticatedPrincipalIdentity
-    const pending = findPendingSandboxUiDeepLinkAwaitingConfirmation(
-      pendingSandboxUiDeepLinksRef.current,
-      identity
-    )
-    if (!pending) return
-    void acknowledgeSandboxUiDeepLink(pending.link.id)
-  }, [acknowledgeSandboxUiDeepLink, vm.authenticatedPrincipalIdentity])
+  const handleDismissSandboxUiDeepLink = React.useCallback(
+    (linkId: number) => {
+      const identity = vm.authenticatedPrincipalIdentity
+      const pending = findPendingSandboxUiDeepLinkAwaitingConfirmation(
+        pendingSandboxUiDeepLinksRef.current,
+        identity
+      )
+      if (!pending || pending.link.id !== linkId) return
+      void acknowledgeSandboxUiDeepLink(linkId)
+    },
+    [acknowledgeSandboxUiDeepLink, vm.authenticatedPrincipalIdentity]
+  )
 
-  const handleRetryFailedSandboxUiDeepLink = React.useCallback(() => {
-    const pending = pendingSandboxUiDeepLinksRef.current.find(item => item.failedMessage)
-    if (!pending) return
-    const next = resetPendingSandboxUiDeepLinkFailure(
-      pendingSandboxUiDeepLinksRef.current,
-      pending.link.id
-    )
-    setPendingSandboxUiDeepLinkState(next)
-    setSandboxUiDeepLinkRetryTick(value => value + 1)
-  }, [setPendingSandboxUiDeepLinkState])
+  const handleRetryFailedSandboxUiDeepLink = React.useCallback(
+    (linkId: number) => {
+      const pending = pendingSandboxUiDeepLinksRef.current.find(
+        item => item.link.id === linkId && item.failedMessage && !item.failedMessageDismissed
+      )
+      if (!pending) return
+      const navigationIntentSequence = sandboxUiDeepLinkIntentByIdRef.current.get(linkId)
+      if (
+        navigationIntentSequence === undefined ||
+        !vm.isNavigationIntentCurrent(navigationIntentSequence)
+      ) {
+        void cancelSupersededSandboxUiDeepLink(linkId)
+        return
+      }
+      const next = resetPendingSandboxUiDeepLinkFailure(
+        pendingSandboxUiDeepLinksRef.current,
+        linkId
+      )
+      setPendingSandboxUiDeepLinkState(next)
+      setSandboxUiDeepLinkRetryTick(value => value + 1)
+    },
+    [
+      cancelSupersededSandboxUiDeepLink,
+      setPendingSandboxUiDeepLinkState,
+      vm.isNavigationIntentCurrent,
+    ]
+  )
 
-  const handleDismissFailedSandboxUiDeepLink = React.useCallback(() => {
-    const pending = pendingSandboxUiDeepLinksRef.current.find(item => item.failedMessage)
-    if (!pending) return
-    void acknowledgeSandboxUiDeepLink(pending.link.id)
-  }, [acknowledgeSandboxUiDeepLink])
+  const handleDismissFailedSandboxUiDeepLink = React.useCallback(
+    (linkId: number) => {
+      const pending = pendingSandboxUiDeepLinksRef.current.find(
+        item => item.link.id === linkId && item.failedMessage && !item.failedMessageDismissed
+      )
+      if (!pending) return
+      if (processingSandboxUiDeepLinkIdRef.current === linkId) {
+        setPendingSandboxUiDeepLinkState(
+          dismissPendingSandboxUiDeepLinkFailure(pendingSandboxUiDeepLinksRef.current, linkId)
+        )
+        return
+      }
+      void acknowledgeSandboxUiDeepLink(linkId)
+    },
+    [acknowledgeSandboxUiDeepLink, setPendingSandboxUiDeepLinkState]
+  )
 
   const sandboxUiDeepLinkDialog = pendingSandboxUiConfirmation ? (
     <ConfirmDialog
@@ -2398,8 +3444,8 @@ export function App() {
       body={<p>Open {pendingSandboxUiConfirmation.link.appRef} in this desktop session.</p>}
       cancelLabel="Dismiss"
       confirmLabel="Open"
-      onCancel={handleDismissSandboxUiDeepLink}
-      onConfirm={handleConfirmSandboxUiDeepLink}
+      onCancel={() => handleDismissSandboxUiDeepLink(pendingSandboxUiConfirmation.link.id)}
+      onConfirm={() => handleConfirmSandboxUiDeepLink(pendingSandboxUiConfirmation.link.id)}
       tone="primary"
     />
   ) : failedSandboxUiDeepLink ? (
@@ -2413,8 +3459,19 @@ export function App() {
       }
       cancelLabel="Dismiss"
       confirmLabel="Retry"
-      onCancel={handleDismissFailedSandboxUiDeepLink}
-      onConfirm={handleRetryFailedSandboxUiDeepLink}
+      onCancel={() => handleDismissFailedSandboxUiDeepLink(failedSandboxUiDeepLink.link.id)}
+      onConfirm={() => handleRetryFailedSandboxUiDeepLink(failedSandboxUiDeepLink.link.id)}
+      tone="primary"
+    />
+  ) : null
+  const gfsDeepLinkDialog = pendingGfsDeepLinkConfirmation ? (
+    <ConfirmDialog
+      title="Open EvenDrive link?"
+      body={<p>Open this EvenDrive file or folder in the current desktop session.</p>}
+      cancelLabel="Dismiss"
+      confirmLabel="Open"
+      onCancel={() => handleDismissGfsDeepLink(pendingGfsDeepLinkConfirmation.envelope.id)}
+      onConfirm={() => handleConfirmGfsDeepLink(pendingGfsDeepLinkConfirmation.envelope.id)}
       tone="primary"
     />
   ) : null
@@ -2426,6 +3483,7 @@ export function App() {
       statusText: vm.statusText,
       statusTone: vm.statusTone,
       isAuthenticated: vm.isAuthenticated,
+      sessionGeneration: vm.sessionGeneration,
       me: vm.me,
       email: vm.email,
       password: vm.password,
@@ -2444,6 +3502,9 @@ export function App() {
       showRuntimeConfigSelector: vm.showRuntimeConfigSelector,
       dependencyHealth: vm.dependencyHealth,
       hasDependencyOutage: vm.hasDependencyOutage,
+      loginScreen: vm.loginScreen,
+      browserSignIn: vm.browserSignIn,
+      refreshLoginMethods: vm.refreshLoginMethods,
       setBooting: vm.setBooting,
       setEmail: vm.setEmail,
       setPassword: vm.setPassword,
@@ -2467,11 +3528,14 @@ export function App() {
       handleConfirmDesktopEnvironmentSetup: vm.handleConfirmDesktopEnvironmentSetup,
       handleOpenDesktopRelease: vm.handleOpenDesktopRelease,
       handleLogout: vm.handleLogout,
+      handleStartBrowserSignIn: vm.handleStartBrowserSignIn,
+      handleCancelBrowserSignIn: vm.handleCancelBrowserSignIn,
     }),
     [
       vm.authTransitioning,
       vm.backendSwitchHint,
       vm.booting,
+      vm.browserSignIn,
       vm.busy,
       vm.dependencyHealth,
       vm.desktopEnvironmentSetupComplete,
@@ -2484,19 +3548,24 @@ export function App() {
       vm.handleConfirmDesktopEnvironmentSetup,
       vm.handleDeleteRuntimeConfig,
       vm.handleClearRuntimeConfigSelection,
+      vm.handleCancelBrowserSignIn,
       vm.handleLogout,
       vm.handleOpenDesktopRelease,
       vm.handlePasswordLogin,
       vm.handleSwitchLoginBackend,
       vm.handleSaveRuntimeConfig,
       vm.handleSelectRuntimeConfig,
+      vm.handleStartBrowserSignIn,
       vm.handleStartDesktopSetup,
       vm.hasDependencyOutage,
       vm.isAuthenticated,
+      vm.sessionGeneration,
       vm.loadSession,
+      vm.loginScreen,
       vm.me,
       vm.password,
       vm.pendingDesktopEnvironmentSetup,
+      vm.refreshLoginMethods,
       vm.runtimeConfigMissing,
       vm.runtimeConfigSetupExternalRestApiBaseUrl,
       vm.runtimeConfigSetupName,
@@ -2515,6 +3584,27 @@ export function App() {
       vm.showRuntimeConfigSelector,
       vm.statusText,
       vm.statusTone,
+    ]
+  )
+
+  const chatLinkActivation = React.useMemo(
+    () =>
+      createChatLinkActivation({
+        beginUserNavigationIntent: vm.beginUserNavigationIntent,
+        isNavigationIntentCurrent: vm.isNavigationIntentCurrent,
+        openPreviewSection: vm.openPreviewSection,
+        openFilesSection: vm.openFilesSection,
+        pushToast: vm.pushToast,
+        // Read the bridge per click: it is installed by preload and may be absent in tests.
+        resolveForNavigation: uri => window.clerum.gfs.resolveForNavigation(uri),
+        openUrl: url => window.clerum.app.openUrl(url),
+      }),
+    [
+      vm.beginUserNavigationIntent,
+      vm.isNavigationIntentCurrent,
+      vm.openFilesSection,
+      vm.openPreviewSection,
+      vm.pushToast,
     ]
   )
 
@@ -2636,9 +3726,21 @@ export function App() {
     setComposerFocusRequestId(value => value + 1)
   }, [])
 
+  const activeWorkspaceTabForComposer = activeWorkspaceTab(workspaceTabs)
+  const composerWorkspaceChatTabId = chatDrawerVisible
+    ? (workspaceTabs.tabs.find(
+        tab =>
+          tab.kind === 'chat' &&
+          (tab.chat?.agentRef ?? null) === vm.selectedAgent &&
+          (tab.chat?.chatId ?? null) === (vm.activeChatId ?? null)
+      )?.id ?? null)
+    : activeWorkspaceTabForComposer?.kind === 'chat'
+      ? activeWorkspaceTabForComposer.id
+      : null
   const chatComposerStateValue = React.useMemo(
     () => ({
       activeChatId: vm.activeChatId,
+      workspaceChatTabId: composerWorkspaceChatTabId,
       composerImageAttachments: vm.composerImageAttachments,
       composerFileAttachments: vm.composerFileAttachments,
       composerFileRefusals: vm.composerFileRefusals,
@@ -2652,6 +3754,7 @@ export function App() {
     }),
     [
       vm.activeChatId,
+      composerWorkspaceChatTabId,
       vm.composerImageAttachments,
       vm.composerFileAttachments,
       vm.composerFileRefusals,
@@ -2878,222 +3981,357 @@ export function App() {
         onDownload={vm.handleOpenDesktopRelease}
       />
     ) : null
+  const appRootOverlayOpen = Boolean(
+    desktopUpdateRequiredDialog ||
+    environmentSetupConfirmationDialog ||
+    environmentSwitchConfirmationDialog ||
+    environmentSetupSuccessDialog ||
+    pluginConsentPrompt ||
+    pluginGfsPreview
+  )
 
   return (
     <AuthContext.Provider value={authValue}>
-      <div className="app-frame" data-sidebar-collapsed={sidebarCollapsed || undefined}>
+      <div
+        className="app-frame"
+        data-sidebar-collapsed={sidebarCollapsed || undefined}
+        style={
+          {
+            '--sidebar-width': compactNavigation
+              ? '0px'
+              : `${sidebarCollapsed ? 74 : sidebarResize.width}px`,
+          } as React.CSSProperties
+        }
+      >
         <WindowTitleBar actionsRef={setTitlebarActionsRoot} leadingRef={setTitlebarLeadingRoot} />
         <div className="app-root" inert={bootSplashLoading || undefined}>
           {vm.isAuthenticated ? (
             <NavigationContext.Provider value={navValue}>
-              <NotificationsContext.Provider value={notifValue}>
-                <WorkspaceActionsProvider value={workspaceActionsValue}>
-                  <AgentActivityProvider value={agentActivityValue}>
-                    <AgentChatProviders
-                      actions={agentChatActionsValue}
-                      chatList={chatListValue}
-                      composerState={chatComposerStateValue}
-                      threadState={chatThreadStateValue}
-                    >
-                      <McpRuntimeProvider value={mcpRuntimeValue}>
-                        <DesktopStateProvider value={desktopStateValue}>
-                          <GfsDragSessionProvider>
-                            <main className="app-shell">
-                              <SidebarNav
-                                navItem={vm.navItem}
-                                activeSandboxUiApp={activeSandboxUiApp}
-                                availableSandboxUiApps={availableSandboxUiApps}
-                                collapsed={sidebarCollapsed}
-                                onCollapsedChange={handleSidebarCollapsedChange}
-                                onNewChat={handleNewWorkspaceChatTab}
-                                onOpenSandboxUiApp={handleOpenSandboxUiApp}
-                                onSettingsMenuOpenChange={setSidebarSettingsMenuOpen}
-                                onSelect={handleSidebarNavSelect}
-                                onOpenFilesSection={vm.openFilesSection}
-                                onOpenPreviewSection={vm.openPreviewSection}
-                                pushToast={vm.pushToast}
-                                toggleRequestId={sidebarToggleRequestId}
-                              />
-                              <section className="workspace-layout">
-                                <section
-                                  ref={contentPanelRef}
-                                  className={`content-panel glass-card${
-                                    isAgentChatView ? ' content-panel--agent-chat' : ''
-                                  }${vm.navItem === DESKTOP_ROUTES.settings ? ' content-panel--settings' : ''} content-panel--titlebar-actions${
-                                    appNotificationDrawerOpen
-                                      ? ' content-panel--app-notification-drawer-open'
-                                      : ''
-                                  }${chatDrawerVisible ? ' content-panel--chat-drawer-open' : ''}`}
-                                  style={
-                                    chatDrawerVisible
-                                      ? // Only `--chat-drawer-width` lives here now: it feeds the
-                                        // universal tab-area gutter (`--app-header-utilities-width`).
-                                        // The rail's top/width are published by the RightRailShell
-                                        // itself (`--rail-*`), not inherited from the panel.
-                                        { '--chat-drawer-width': `${chatDrawerResize.width}px` }
-                                      : undefined
-                                  }
+              <ShellOverlayProvider value={shellOverlayValue}>
+                <ChatLinkActivationContext.Provider value={chatLinkActivation}>
+                  <NotificationsContext.Provider value={notifValue}>
+                    <WorkspaceActionsProvider value={workspaceActionsValue}>
+                      <AgentActivityProvider value={agentActivityValue}>
+                        <AgentChatProviders
+                          actions={agentChatActionsValue}
+                          chatList={chatListValue}
+                          composerState={chatComposerStateValue}
+                          threadState={chatThreadStateValue}
+                        >
+                          <McpRuntimeProvider value={mcpRuntimeValue}>
+                            <DesktopStateProvider value={desktopStateValue}>
+                              <GfsDragSessionProvider>
+                                <GfsActionHost
+                                  pushToast={vm.pushToast}
+                                  refreshFilesLocation={refreshFilesLocation}
+                                  onActionOpenChange={gfsActionOverlay.onActionOpenChange}
                                 >
-                                  {/* Every route mounts the command-center header in the
+                                  <main className="app-shell">
+                                    <SidebarNav
+                                      navItem={vm.navItem}
+                                      activeSandboxUiApp={activeSandboxUiApp}
+                                      availableSandboxUiApps={availableSandboxUiApps}
+                                      collapsed={sidebarCollapsed}
+                                      compactMode={compactNavigation}
+                                      compactMenuOpen={compactSidebarOpen}
+                                      onCompactMenuOpenChange={handleCompactSidebarOpenChange}
+                                      resize={sidebarResize}
+                                      onCollapsedChange={handleSidebarCollapsedChange}
+                                      onGfsMenuOpenChange={gfsActionOverlay.onGfsMenuOpenChange}
+                                      onNewChat={handleNewWorkspaceChatTab}
+                                      onOpenSandboxUiApp={handleOpenSandboxUiApp}
+                                      onSettingsMenuOpenChange={setSidebarSettingsMenuOpen}
+                                      onSelect={handleSidebarNavSelect}
+                                      onOpenFilesSection={vm.openFilesSection}
+                                      onOpenPreviewSection={vm.openPreviewSection}
+                                      onVisibleExpandedFoldersChange={setSidebarWatchedFolderUris}
+                                      pushToast={vm.pushToast}
+                                      toggleRequestId={sidebarToggleRequestId}
+                                    />
+                                    <section
+                                      className="workspace-layout"
+                                      inert={compactSidebarOpen || undefined}
+                                    >
+                                      <section
+                                        ref={contentPanelRef}
+                                        className={`content-panel glass-card${
+                                          isAgentChatView ? ' content-panel--agent-chat' : ''
+                                        }${vm.navItem === DESKTOP_ROUTES.settings ? ' content-panel--settings' : ''} content-panel--titlebar-actions${
+                                          appNotificationDrawerOpen
+                                            ? ' content-panel--app-notification-drawer-open'
+                                            : ''
+                                        }${chatDrawerVisible ? ' content-panel--chat-drawer-open' : ''}`}
+                                        style={
+                                          chatDrawerVisible
+                                            ? // Only `--chat-drawer-width` lives here now: it feeds the
+                                              // universal tab-area gutter (`--app-header-utilities-width`).
+                                              // The rail's top/width are published by the RightRailShell
+                                              // itself (`--rail-*`), not inherited from the panel.
+                                              {
+                                                '--chat-drawer-width': `${chatDrawerResize.width}px`,
+                                              }
+                                            : undefined
+                                        }
+                                      >
+                                        {/* Every route mounts the command-center header in the
                                     window title bar via the same portal — the search
                                     pill and notification bell live in the title bar on
                                     all routes, never floating inline over the panel. */}
-                                  <TitlebarActionsPortal container={titlebarActionsRoot}>
-                                    <AppHeader
-                                      placement="titlebar"
-                                      searchFocusRequestId={globalSearchFocusRequestId}
-                                      notificationOpenRequestId={notificationOpenRequestId}
-                                      notificationTrayMode={
-                                        notificationTrayUsesDrawer ? 'drawer' : 'overlay'
-                                      }
-                                      notificationTrayReady={notificationDrawerReady}
-                                      notificationTrayLeft={
-                                        notificationTrayUsesDrawer ? notificationTrayLeft : null
-                                      }
-                                      onNotificationTrayOpenChange={setHeaderNotificationTrayOpen}
-                                      onShellOverlayOpenChange={setHeaderShellOverlayOpen}
-                                      drawerAvailable={drawerAvailable}
-                                      chatDrawerOpen={chatDrawerVisible}
-                                      onToggleChatDrawer={toggleChatDrawer}
-                                    />
-                                  </TitlebarActionsPortal>
-                                  <ToastStack items={vm.toasts} onDismiss={vm.dismissToast} />
-                                  {/* Single global strip: driven by the universal
+                                        <TitlebarActionsPortal container={titlebarLeadingRoot}>
+                                          <CompactNavigationToggle
+                                            ref={compactSidebarTriggerRef}
+                                            expanded={compactSidebarOpen}
+                                            onClick={() =>
+                                              handleCompactSidebarOpenChange(!compactSidebarOpen)
+                                            }
+                                          />
+                                        </TitlebarActionsPortal>
+                                        <TitlebarActionsPortal container={titlebarActionsRoot}>
+                                          <AppHeader
+                                            placement="titlebar"
+                                            searchFocusRequestId={globalSearchFocusRequestId}
+                                            notificationOpenRequestId={notificationOpenRequestId}
+                                            notificationTrayMode={
+                                              notificationTrayUsesDrawer ? 'drawer' : 'overlay'
+                                            }
+                                            notificationTrayReady={notificationDrawerReady}
+                                            notificationTrayLeft={
+                                              notificationTrayUsesDrawer
+                                                ? notificationTrayLeft
+                                                : null
+                                            }
+                                            onNotificationTrayOpenChange={
+                                              setHeaderNotificationTrayOpen
+                                            }
+                                            onShellOverlayOpenChange={setHeaderShellOverlayOpen}
+                                            drawerAvailable={drawerAvailable}
+                                            chatDrawerOpen={chatDrawerVisible}
+                                            onToggleChatDrawer={toggleChatDrawer}
+                                          />
+                                        </TitlebarActionsPortal>
+                                        <ToastStack items={vm.toasts} onDismiss={vm.dismissToast} />
+                                        {sessionInvalidation && sessionInvalidationReadFailed ? (
+                                          <div
+                                            data-testid="sandbox-ui-session-revalidation-pending"
+                                            role="status"
+                                            aria-live="polite"
+                                          >
+                                            <StatusBanner tone="warn">
+                                              <span>
+                                                Could not verify pending links. Retry to check this
+                                                session.
+                                              </span>
+                                              <Button
+                                                color="neutral"
+                                                onClick={() => {
+                                                  setSessionInvalidationReadFailed(false)
+                                                  setSessionInvalidationRetryTick(
+                                                    value => value + 1
+                                                  )
+                                                }}
+                                                size="xs"
+                                                variant="outline"
+                                              >
+                                                Retry verification
+                                              </Button>
+                                            </StatusBanner>
+                                          </div>
+                                        ) : null}
+                                        {pendingSandboxUiDeepLinkRollback ? (
+                                          <div
+                                            className="app-link-rollback-pending"
+                                            data-testid="sandbox-ui-deep-link-rollback-pending"
+                                            role="status"
+                                            aria-live="polite"
+                                          >
+                                            <StatusBanner
+                                              tone="info"
+                                              text="This app link is waiting for the previous team restore to finish. It remains queued and cannot be retried yet."
+                                            />
+                                          </div>
+                                        ) : null}
+                                        {/* Single global strip: driven by the universal
                                     store, visible on every route above the
                                     per-kind seam so any tab is reachable from any
                                     tab. Hidden only when the workspace is empty. */}
-                                  {workspaceTabs.tabs.length > 0 && (
-                                    <WorkspaceTabStrip
-                                      tabs={visibleWorkspaceTabs}
-                                      activeTabId={
-                                        vm.appsPickerActive ? null : workspaceTabs.activeTabId
-                                      }
-                                      onClose={handleCloseWorkspaceTab}
-                                      onReorder={handleReorderWorkspaceTab}
-                                      onSelect={handleSelectWorkspaceTab}
-                                      panelId={
-                                        vm.navItem === DESKTOP_ROUTES.chat
-                                          ? 'chat-view-panel'
-                                          : undefined
-                                      }
-                                    />
-                                  )}
-                                  {vm.navItem === DESKTOP_ROUTES.chat &&
-                                    (workspaceTabs.tabs.length === 0 ? (
-                                      <section className="chat-view-workspace" aria-label="Home">
-                                        <div className="chat-view-surface">
-                                          <div className="workspace-home-empty">
-                                            <h2>Nothing open</h2>
-                                            <Button onClick={handleNewWorkspaceChatTab}>
-                                              New chat
-                                            </Button>
-                                            <p className="muted">
-                                              or open something from the sidebar
-                                            </p>
-                                          </div>
-                                        </div>
-                                      </section>
-                                    ) : (
-                                      <ChatViewWorkspace
-                                        localSearch={
-                                          chatLocalSearchOpen ? (
-                                            <ChatLocalSearch
-                                              models={chatSemanticModels}
-                                              onClose={closeChatLocalSearch}
-                                              onSearchStateChange={handleChatLocalSearchStateChange}
+                                        {workspaceTabs.tabs.length > 0 && (
+                                          <WorkspaceTabStrip
+                                            tabs={visibleWorkspaceTabs}
+                                            activeTabId={
+                                              vm.appsPickerActive ? null : workspaceTabs.activeTabId
+                                            }
+                                            onClose={handleCloseWorkspaceTab}
+                                            onReorder={handleReorderWorkspaceTab}
+                                            onSelect={handleSelectWorkspaceTab}
+                                            panelId={
+                                              vm.navItem === DESKTOP_ROUTES.chat
+                                                ? 'chat-view-panel'
+                                                : undefined
+                                            }
+                                          />
+                                        )}
+                                        {vm.navItem === DESKTOP_ROUTES.chat &&
+                                          (workspaceTabs.tabs.length === 0 ? (
+                                            <section
+                                              className="chat-view-workspace"
+                                              aria-label="Home"
+                                            >
+                                              <div className="chat-view-surface">
+                                                <div className="workspace-home-empty">
+                                                  <h2>Nothing open</h2>
+                                                  <Button onClick={handleNewWorkspaceChatTab}>
+                                                    New chat
+                                                  </Button>
+                                                  <p className="muted">
+                                                    or open something from the sidebar
+                                                  </p>
+                                                </div>
+                                              </div>
+                                            </section>
+                                          ) : (
+                                            <ChatViewWorkspace
+                                              localSearch={
+                                                chatLocalSearchOpen ? (
+                                                  <ChatLocalSearch
+                                                    models={chatSemanticModels}
+                                                    onClose={closeChatLocalSearch}
+                                                    onSearchStateChange={
+                                                      handleChatLocalSearchStateChange
+                                                    }
+                                                  />
+                                                ) : null
+                                              }
+                                              surfaceId="chat-view-panel"
+                                            >
+                                              <ChatPage scrollContainerRef={contentPanelRef} />
+                                            </ChatViewWorkspace>
+                                          ))}
+                                        {vm.navItem === DESKTOP_ROUTES.agents && (
+                                          <AgentsPage scrollContainerRef={contentPanelRef} />
+                                        )}
+                                        {vm.navItem === DESKTOP_ROUTES.files && (
+                                          <FilesPage
+                                            key={activeFilesTabId ?? 'files'}
+                                            pushToast={vm.pushToast}
+                                            titlebarLeadingTarget={titlebarLeadingRoot}
+                                            workspaceTabId={activeFilesTabId ?? undefined}
+                                            pendingGfsUri={filesSeedPath}
+                                            pendingGfsDeepLink={
+                                              activeGfsDeepLinkForFiles
+                                                ? {
+                                                    id: activeGfsDeepLinkForFiles.id,
+                                                    uri: activeGfsDeepLinkForFiles.uri,
+                                                  }
+                                                : null
+                                            }
+                                            pendingGfsDeepLinkOwnerTabId={
+                                              activeGfsDeepLinkForFiles?.ownerTabId
+                                            }
+                                            isPendingGfsDeepLinkCurrent={isActiveGfsDeepLinkCurrent}
+                                            onExplicitNavigationIntent={
+                                              vm.beginUserNavigationIntent
+                                            }
+                                            onPendingGfsDeepLinkOutcome={handleGfsDeepLinkOutcome}
+                                            registerLocationRefresh={registerFilesLocationRefresh}
+                                            onResolvedLocationChange={setFilesResolvedLocation}
+                                            onLocationChange={handleActiveFilesLocationChange}
+                                            onOpenPreview={vm.openPreviewSection}
+                                            onOpenPendingGfsPreview={openActiveGfsDeepLinkPreview}
+                                            routeDialogRequestId={gfsRouteDialogRequestId}
+                                            onRouteDialogRequestHandled={
+                                              handleGfsRouteDialogRequestHandled
+                                            }
+                                          />
+                                        )}
+                                        {vm.navItem === DESKTOP_ROUTES.preview &&
+                                          activePreviewPayload && (
+                                            <FilePreviewPage
+                                              key={activePreviewTabId ?? 'preview'}
+                                              gfsUri={activePreviewPayload.gfsUri}
+                                              fileName={activePreviewTab?.title ?? 'Preview'}
+                                              fileKind={activePreviewPayload.fileKind}
+                                              mimeType={activePreviewPayload.mimeType}
+                                              byteLength={activePreviewPayload.byteLength}
+                                              reloadVersion={activePreviewPayload.reloadVersion}
+                                              unavailable={activePreviewPayload.unavailable}
+                                              pushToast={vm.pushToast}
+                                              onOpenRoute={handleOpenGfsRoute}
+                                              onRenameCommitted={renamedUri => {
+                                                void refreshOpenPreview(renamedUri)
+                                              }}
+                                              titlebarLeadingTarget={titlebarLeadingRoot}
                                             />
-                                          ) : null
-                                        }
-                                        surfaceId="chat-view-panel"
-                                      >
-                                        <ChatPage scrollContainerRef={contentPanelRef} />
-                                      </ChatViewWorkspace>
-                                    ))}
-                                  {vm.navItem === DESKTOP_ROUTES.agents && (
-                                    <AgentsPage scrollContainerRef={contentPanelRef} />
-                                  )}
-                                  {vm.navItem === DESKTOP_ROUTES.files && (
-                                    <FilesPage
-                                      key={activeFilesTabId ?? 'files'}
-                                      pushToast={vm.pushToast}
-                                      pendingGfsUri={filesSeedPath}
-                                      remoteGfsChangeEpoch={remoteGfsChangeEpoch}
-                                      onLocationChange={handleFilesLocationChange}
-                                      onOpenPreview={vm.openPreviewSection}
-                                    />
-                                  )}
-                                  {vm.navItem === DESKTOP_ROUTES.preview &&
-                                    activePreviewPayload && (
-                                      <FilePreviewPage
-                                        key={activePreviewTabId ?? 'preview'}
-                                        gfsUri={activePreviewPayload.gfsUri}
-                                        fileName={activePreviewTab?.title ?? 'Preview'}
-                                        fileKind={activePreviewPayload.fileKind}
-                                        mimeType={activePreviewPayload.mimeType}
-                                        byteLength={activePreviewPayload.byteLength}
-                                        reloadVersion={activePreviewPayload.reloadVersion}
-                                        unavailable={activePreviewPayload.unavailable}
-                                      />
-                                    )}
-                                  {vm.navItem === DESKTOP_ROUTES.connectors && <McpServersPage />}
-                                  {vm.navItem === DESKTOP_ROUTES.plugins && <WorkflowsPage />}
-                                  {vm.navItem === DESKTOP_ROUTES.apps && (
-                                    <SandboxUiPage
-                                      embed={embed}
-                                      activeAppRef={activeTabAppRef}
-                                      refreshError={embedRefreshError}
-                                      boundsRefreshKey={sandboxUiBoundsRefreshKey}
-                                      currentTeamId={vm.currentTeamId}
-                                      headerShellOverlayOpen={
-                                        headerShellOverlayOpen || commandPaletteOpen
-                                      }
-                                      sidebarShellOverlayOpen={sidebarSettingsMenuOpen}
-                                      toastShellOverlayOpen={vm.toasts.length > 0}
-                                      deepLinkShellOverlayOpen={sandboxUiDeepLinkDialog !== null}
-                                      localSearchRequestId={sandboxLocalSearchRequestId}
-                                      titlebarLeadingContainer={titlebarLeadingRoot}
-                                      onLaunchApp={handleOpenSandboxUiApp}
-                                      onRefresh={refreshActiveApp}
-                                      onRelaunch={relaunchActiveApp}
-                                      onEmbedBoundsApplied={handleSandboxUiBoundsApplied}
-                                      onEmbedSlotTopChange={setChatDrawerEmbedTop}
-                                      onEmbedSlotRightChange={setNotificationTrayLeft}
-                                      onNotify={vm.pushToast}
-                                    />
-                                  )}
-                                  {vm.navItem === DESKTOP_ROUTES.settings && (
-                                    <SettingsPage
-                                      shortcutsFocusRequestId={settingsShortcutsRequestId}
-                                      notificationSettings={vm.notificationSettings}
-                                      desktopNotificationPermission={
-                                        vm.desktopNotificationPermission
-                                      }
-                                      themeMode={themeMode}
-                                      onNotify={vm.pushToast}
-                                      onThemeModeChange={setThemeMode}
-                                      onNotificationSoundVolumeChange={
-                                        vm.setNotificationSoundVolume
-                                      }
-                                      onPlayNotificationSoundPreview={
-                                        vm.playNotificationSoundPreview
-                                      }
-                                      onSaveNotificationSettings={vm.saveNotificationSettings}
-                                      channelNotificationPreferences={
-                                        vm.channelNotificationPreferences
-                                      }
-                                      channelNotificationPreferencesLoading={
-                                        vm.channelNotificationPreferencesLoading
-                                      }
-                                      channelNotificationPreferencesSaving={
-                                        vm.channelNotificationPreferencesSaving
-                                      }
-                                      onSaveChannelNotificationPreferences={
-                                        vm.saveChannelNotificationPreferences
-                                      }
-                                    />
-                                  )}
-                                </section>
-                                {/* Universal chat drawer (mini-spec 04a §B/§D):
+                                          )}
+                                        {vm.navItem === DESKTOP_ROUTES.connectors && (
+                                          <McpServersPage />
+                                        )}
+                                        {vm.navItem === DESKTOP_ROUTES.plugins && <WorkflowsPage />}
+                                        {vm.navItem === DESKTOP_ROUTES.apps && (
+                                          <SandboxUiPage
+                                            embed={embed}
+                                            activeAppRef={activeTabAppRef}
+                                            refreshError={embedRefreshError}
+                                            boundsRefreshKey={sandboxUiBoundsRefreshKey}
+                                            currentTeamId={vm.currentTeamId}
+                                            headerShellOverlayOpen={
+                                              headerShellOverlayOpen || commandPaletteOpen
+                                            }
+                                            sidebarShellOverlayOpen={
+                                              sidebarSettingsMenuOpen ||
+                                              compactSidebarOpen ||
+                                              gfsActionOverlay.overlayOpen
+                                            }
+                                            toastShellOverlayOpen={vm.toasts.length > 0}
+                                            deepLinkShellOverlayOpen={
+                                              sandboxUiDeepLinkDialog !== null ||
+                                              gfsDeepLinkDialog !== null
+                                            }
+                                            appRootOverlayOpen={appRootOverlayOpen}
+                                            chatShellOverlayOpen={chatShellOverlayOpen}
+                                            localSearchRequestId={sandboxLocalSearchRequestId}
+                                            titlebarLeadingContainer={titlebarLeadingRoot}
+                                            onLaunchApp={handleOpenSandboxUiApp}
+                                            onRefresh={refreshActiveApp}
+                                            onRelaunch={relaunchActiveApp}
+                                            onEmbedBoundsApplied={handleSandboxUiBoundsApplied}
+                                            onEmbedSlotTopChange={setChatDrawerEmbedTop}
+                                            onEmbedSlotRightChange={setNotificationTrayLeft}
+                                            onNotify={vm.pushToast}
+                                          />
+                                        )}
+                                        {vm.navItem === DESKTOP_ROUTES.settings && (
+                                          <SettingsPage
+                                            shortcutsFocusRequestId={settingsShortcutsRequestId}
+                                            notificationSettings={vm.notificationSettings}
+                                            desktopNotificationPermission={
+                                              vm.desktopNotificationPermission
+                                            }
+                                            themeMode={themeMode}
+                                            onNotify={vm.pushToast}
+                                            onThemeModeChange={setThemeMode}
+                                            onNotificationSoundVolumeChange={
+                                              vm.setNotificationSoundVolume
+                                            }
+                                            onPlayNotificationSoundPreview={
+                                              vm.playNotificationSoundPreview
+                                            }
+                                            onSaveNotificationSettings={vm.saveNotificationSettings}
+                                            channelNotificationPreferences={
+                                              vm.channelNotificationPreferences
+                                            }
+                                            channelNotificationPreferencesLoading={
+                                              vm.channelNotificationPreferencesLoading
+                                            }
+                                            channelNotificationPreferencesSaving={
+                                              vm.channelNotificationPreferencesSaving
+                                            }
+                                            onSaveChannelNotificationPreferences={
+                                              vm.saveChannelNotificationPreferences
+                                            }
+                                          />
+                                        )}
+                                      </section>
+                                      {/* Universal chat drawer (mini-spec 04a §B/§D):
                                   mounted at the workspace-layout level (a sibling
                                   of the content panel), not inside the apps block,
                                   so it persists across ANY non-chat tab (R5). It
@@ -3102,78 +4340,91 @@ export function App() {
                                   universal gutter. Single global <ChatPage>/
                                   ChatSwitcher — no duplicated tab state or
                                   streams. */}
-                                {chatDrawerVisible && (
-                                  <RightRailShell
-                                    occupant="chat-drawer"
-                                    width={chatDrawerResize.width}
-                                    top={drawerRailTop}
-                                  >
-                                    <ChatDrawer
-                                      header={
-                                        <ChatSwitcher
-                                          tabs={chatWorkspaceTabs}
-                                          activeTabId={drawerActiveChatTabId}
-                                          onSelect={handleSelectDrawerChatTab}
-                                          onNewChat={handleNewWorkspaceChatTab}
-                                          focusRequestId={chatSwitcherFocusRequestId}
-                                        />
+                                      {chatDrawerVisible && (
+                                        <RightRailShell
+                                          occupant="chat-drawer"
+                                          width={chatDrawerResize.width}
+                                          top={drawerRailTop}
+                                        >
+                                          <ChatDrawer
+                                            header={
+                                              <ChatSwitcher
+                                                tabs={chatWorkspaceTabs}
+                                                activeTabId={drawerActiveChatTabId}
+                                                onSelect={handleSelectDrawerChatTab}
+                                                onNewChat={handleNewWorkspaceChatTab}
+                                                focusRequestId={chatSwitcherFocusRequestId}
+                                              />
+                                            }
+                                            onNewChat={handleNewWorkspaceChatTab}
+                                            onExpandFullScreen={expandChatDrawerToFullScreen}
+                                            onToggle={toggleChatDrawer}
+                                            containerRef={chatDrawerRef}
+                                            ready={drawerReady}
+                                            onResizeHandleMouseDown={
+                                              chatDrawerResize.onResizeHandleMouseDown
+                                            }
+                                            onResizeHandleKeyDown={
+                                              chatDrawerResize.onResizeHandleKeyDown
+                                            }
+                                            width={chatDrawerResize.width}
+                                            resizing={chatDrawerResize.isResizing}
+                                          >
+                                            <TabReferenceSuggestionContext.Provider
+                                              value={tabReferenceSuggestionValue}
+                                            >
+                                              <ChatPage scrollContainerRef={chatDrawerRef} />
+                                            </TabReferenceSuggestionContext.Provider>
+                                          </ChatDrawer>
+                                        </RightRailShell>
+                                      )}
+                                    </section>
+                                  </main>
+                                  {commandPaletteOpen ? (
+                                    <CommandPalette
+                                      platform={platformFromNavigator(navigator.platform)}
+                                      isEligible={isCommandEligible}
+                                      onClose={closeCommandPalette}
+                                      onExecute={commandId =>
+                                        executeDesktopCommand(commandId, 'palette')
                                       }
-                                      onNewChat={handleNewWorkspaceChatTab}
-                                      onExpandFullScreen={expandChatDrawerToFullScreen}
-                                      onToggle={toggleChatDrawer}
-                                      containerRef={chatDrawerRef}
-                                      ready={drawerReady}
-                                      onResizeHandleMouseDown={
-                                        chatDrawerResize.onResizeHandleMouseDown
-                                      }
-                                      onResizeHandleKeyDown={chatDrawerResize.onResizeHandleKeyDown}
-                                      width={chatDrawerResize.width}
-                                      resizing={chatDrawerResize.isResizing}
-                                    >
-                                      <ChatPage scrollContainerRef={chatDrawerRef} />
-                                    </ChatDrawer>
-                                  </RightRailShell>
-                                )}
-                              </section>
-                            </main>
-                            {commandPaletteOpen ? (
-                              <CommandPalette
-                                platform={platformFromNavigator(navigator.platform)}
-                                isEligible={isCommandEligible}
-                                onClose={closeCommandPalette}
-                                onExecute={commandId => executeDesktopCommand(commandId, 'palette')}
-                                restorePreviousFocus={!commandPaletteReturnToSandbox}
-                              />
-                            ) : null}
-                            {desktopUpdateRequiredDialog}
-                            {environmentSetupConfirmationDialog}
-                            {environmentSwitchConfirmationDialog}
-                            {environmentSetupSuccessDialog}
-                            {sandboxUiDeepLinkDialog}
-                            {pluginConsentPrompt ? (
-                              <PluginConsentModal
-                                request={pluginConsentPrompt}
-                                onResolve={resolvePluginConsent}
-                              />
-                            ) : null}
-                            {pluginGfsPreview ? (
-                              <GfsImagePreview
-                                key={`${pluginGfsPreview.gfsUri}:${pluginGfsPreview.reloadVersion}`}
-                                byteLength={pluginGfsPreview.bytes}
-                                fileName={pluginGfsPreview.name}
-                                gfsUri={pluginGfsPreview.gfsUri}
-                                mimeType={pluginGfsPreview.mimeType}
-                                unavailable={pluginGfsPreview.unavailable}
-                                onClose={closePluginGfsPreview}
-                              />
-                            ) : null}
-                          </GfsDragSessionProvider>
-                        </DesktopStateProvider>
-                      </McpRuntimeProvider>
-                    </AgentChatProviders>
-                  </AgentActivityProvider>
-                </WorkspaceActionsProvider>
-              </NotificationsContext.Provider>
+                                      restorePreviousFocus={!commandPaletteReturnToSandbox}
+                                    />
+                                  ) : null}
+                                  {desktopUpdateRequiredDialog}
+                                  {environmentSetupConfirmationDialog}
+                                  {environmentSwitchConfirmationDialog}
+                                  {environmentSetupSuccessDialog}
+                                  {sandboxUiDeepLinkDialog}
+                                  {gfsDeepLinkDialog}
+                                  {pluginConsentPrompt ? (
+                                    <PluginConsentModal
+                                      request={pluginConsentPrompt}
+                                      onResolve={resolvePluginConsent}
+                                    />
+                                  ) : null}
+                                  {pluginGfsPreview ? (
+                                    <GfsImagePreview
+                                      key={pluginGfsPreview.gfsUri}
+                                      byteLength={pluginGfsPreview.bytes}
+                                      fileName={pluginGfsPreview.name}
+                                      gfsUri={pluginGfsPreview.gfsUri}
+                                      mimeType={pluginGfsPreview.mimeType}
+                                      reloadVersion={pluginGfsPreview.reloadVersion}
+                                      unavailable={pluginGfsPreview.unavailable}
+                                      onClose={closePluginGfsPreview}
+                                    />
+                                  ) : null}
+                                </GfsActionHost>
+                              </GfsDragSessionProvider>
+                            </DesktopStateProvider>
+                          </McpRuntimeProvider>
+                        </AgentChatProviders>
+                      </AgentActivityProvider>
+                    </WorkspaceActionsProvider>
+                  </NotificationsContext.Provider>
+                </ChatLinkActivationContext.Provider>
+              </ShellOverlayProvider>
             </NavigationContext.Provider>
           ) : (
             <>

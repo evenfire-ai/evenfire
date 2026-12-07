@@ -1,4 +1,8 @@
-import { ControlApiError, controlApiRequest } from '../controlApiClient.js'
+import {
+  ControlApiError,
+  controlApiRequest,
+  isControlApiServiceCredentialRejection,
+} from '../controlApiClient.js'
 
 type AuthContext = {
   userId: string
@@ -44,7 +48,8 @@ export async function listPendingInvitations(email: string, sessionToken: string
 
 export async function acceptInvitation(
   token: string,
-  email: string
+  email: string,
+  sessionContract?: 'v2'
 ): Promise<{
   error?: 'not_found' | 'forbidden' | 'not_pending' | 'expired' | 'invalid'
   data?: {
@@ -55,7 +60,11 @@ export async function acceptInvitation(
     role: string
     email: string
     userId: string
-    token: string
+    // A replay of an already accepted invitation is an explicit success without
+    // a session: control-api does not mint one for a token that no longer
+    // proves a pending capability.
+    replay?: true
+    token?: string
   }
 }> {
   try {
@@ -67,29 +76,36 @@ export async function acceptInvitation(
       role: string
       email: string
       userId: string
-      token: string
+      replay?: true
+      token?: string
     }>('POST', '/external/invitations/accept', {
       body: {
         email,
         token,
+        ...(sessionContract ? { sessionContract } : {}),
       },
     })
     return { data }
   } catch (error) {
-    const message = error instanceof Error ? error.message : ''
-    if (message.includes('(400)')) return { error: 'invalid' }
-    if (message.includes('(404)')) return { error: 'not_found' }
-    if (message.includes('(403)')) return { error: 'forbidden' }
-    if (message.includes('(410)')) return { error: 'expired' }
+    // A typed 503 is the class-B authority outage: it must keep its status and
+    // body instead of becoming "not pending".
+    if (error instanceof ControlApiError && error.status === 503) throw error
+    if (error instanceof ControlApiError) {
+      if (error.status === 400) return { error: 'invalid' }
+      if (error.status === 404) return { error: 'not_found' }
+      if (error.status === 403) return { error: 'forbidden' }
+      if (error.status === 410) return { error: 'expired' }
+    }
+    // Every other failure, including a revoked session's upstream 401, is a
+    // not-pending invitation, as in dev.
     return { error: 'not_pending' }
   }
 }
 
-export async function createDesktopAuthorization(
-  auth: AuthContext,
-  password: string
-): Promise<{
-  error?: 'invalid_password' | 'not_found'
+// control-api reads the member from the session token alone, so the body is
+// empty.
+export async function createDesktopAuthorization(auth: AuthContext): Promise<{
+  error?: 'not_found' | 'unauthorized'
   data?: {
     authorizationToken: string
     expiresInSeconds: number
@@ -100,23 +116,24 @@ export async function createDesktopAuthorization(
       authorizationToken: string
       expiresInSeconds: number
     }>('POST', '/external/invitations/desktop-authorization', {
-      body: {
-        userId: auth.userId,
-        email: auth.email,
-        password,
-      },
+      body: {},
       userSessionToken: auth.sessionToken,
     })
     return { data }
   } catch (error) {
     if (error instanceof ControlApiError && [429, 503].includes(error.status)) throw error
-    if (error instanceof ControlApiError) {
-      if (error.status === 404 && error.code === 'not_found') {
-        return { error: 'not_found' }
-      }
-      if (error.status === 401 && error.code === 'invalid_password') {
-        return { error: 'invalid_password' }
-      }
+    if (error instanceof ControlApiError && error.status === 404 && error.code === 'not_found') {
+      return { error: 'not_found' }
+    }
+    // control-api's 401 for an ended session, or for a session whose account row is missing
+    // or not active: signing in again is the remedy. A refusal of this edge's own service
+    // credential is an outage instead, which signing in cannot fix.
+    if (
+      error instanceof ControlApiError &&
+      error.status === 401 &&
+      !isControlApiServiceCredentialRejection(error)
+    ) {
+      return { error: 'unauthorized' }
     }
     throw passwordAuthorityUnavailable()
   }

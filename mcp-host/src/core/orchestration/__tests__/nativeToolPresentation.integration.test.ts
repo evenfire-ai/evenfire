@@ -20,6 +20,8 @@ import { PromptCache } from '../../../llm/promptCache'
 import type { SingleTurnProvider } from '../../../llm/types'
 import { logger } from '../../../logger'
 import { McpManager } from '../../../mcp/manager'
+import { progressReporterRegistry } from '../../../progress/sseProgressReporter'
+import type { ProgressEvent } from '../../../progress/types'
 import type { Task, TaskResponsePayload } from '../../../queue/types'
 import { CALLER_OUTPUTS_DIR } from '../../../workspace/callerOutputs'
 import { ConversationManager } from '../../conversation/conversation'
@@ -96,6 +98,7 @@ const PPTX_ARGS = {
 }
 
 const managers: McpManager[] = []
+const reporterTaskIds = new Set<string>()
 const recordCatalog = (count: number, server: 'alpha' | 'beta'): RemoteTool[] =>
   Array.from({ length: count }, (_, index) => ({
     name: `record__read_${String(index).padStart(3, '0')}`,
@@ -110,7 +113,6 @@ async function connectMcp(catalogs: Record<string, RemoteTool[]>): Promise<McpMa
     remote.catalogs.set(server, tools)
     await manager.addServer({
       name: server,
-      contextRef: 'test-context',
       enabled: true,
       transport: { type: 'streamableHttp' as const, url: `http://${server}/mcp` },
       status: { deployed: true, ready: true },
@@ -187,6 +189,8 @@ beforeEach(() => {
 afterEach(async () => {
   vi.restoreAllMocks()
   await Promise.all(managers.splice(0).map(manager => manager.close()))
+  for (const taskId of reporterTaskIds) progressReporterRegistry.delete(taskId)
+  reporterTaskIds.clear()
   remote.catalogs.clear()
   remote.calls.mockClear()
   Object.assign(appConfig, savedConfig)
@@ -287,6 +291,7 @@ async function runScenario(scenario: Scenario, turns: Turn[]) {
       responses.push(payload)
     }),
   }
+  reporterTaskIds.add(task.id)
   const lifecycle = new TaskLifecycle()
   lifecycle.register(task)
   const workspaceService = scenario.promptCache
@@ -303,6 +308,7 @@ async function runScenario(scenario: Scenario, turns: Turn[]) {
     promptCache: scenario.promptCache ? new PromptCache() : undefined,
     modelName: 'gpt-5.6-luna',
     approvalConfig: undefined,
+    approvalConfigProvider: () => ({ effective: undefined, hostSpec: undefined }),
     config: {
       maxTaskDuration: 300000,
       maxToolCallsPerTask: 10,
@@ -444,6 +450,17 @@ describe('T1 — native discovery journeys through TaskExecutor.run()', () => {
       tool_name: 'shell_exec',
       tool_call_id: 'shell-call',
     })
+    const suspended: ProgressEvent[] = []
+    const reporter = progressReporterRegistry.get(run.executor.taskId)
+    expect(reporter).toBeDefined()
+    reporter!.subscribe(event => suspended.push(event))()
+    expect(suspended.filter(event => event.type === 'suspended').map(event => event.data)).toEqual([
+      expect.objectContaining({
+        taskId: run.executor.taskId,
+        requestId: run.executor.pendingApproval!.request_id,
+        displayName: 'Shell',
+      }),
+    ])
     // Suspended before execution: the provider has not seen any tool result.
     expect(run.providerCalls).toHaveLength(1)
     expect(run.deps.onApprovalNeeded).toHaveBeenCalledTimes(1)

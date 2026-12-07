@@ -1,4 +1,6 @@
-import type { FileReferenceV1 } from '@clerum/gfs-interaction-policy'
+import type { FileReferenceV1, LocationReferenceV1 } from '@clerum/gfs-interaction-policy'
+// Type-only cycle, erased at compile time: browserSignInModel.ts imports its types from here.
+import type { DesktopLoginRefusalReason } from './browserSignInModel.js'
 import type { ImageInputDecision } from './imageInputDecision'
 
 export type Role = 'admin' | 'inviter' | 'member'
@@ -19,6 +21,11 @@ export type RpcScope =
   | 'sandbox:ui:view'
 export type RpcAccessScope = 'team' | 'user'
 
+export type DeepLinkAcknowledgmentAuthority = {
+  sessionGeneration: number
+  userNavigationGeneration: number
+}
+
 export type SandboxUiApp = {
   appRef: string
   title?: string
@@ -31,6 +38,7 @@ export type SandboxUiApp = {
 }
 
 export type { SandboxUiDeepLinkEnvelope } from '@clerum/desktop-app-links'
+export type { GfsResourceDeepLinkEnvelope } from '@clerum/desktop-app-links'
 
 /**
  * Why a sandbox-ui view died. `crashed` never carries a location: handing the
@@ -95,6 +103,11 @@ export type DesktopEnvironmentDiscovery = {
   appName: string
   externalRestApiBaseUrl: string
   rpcProxyBaseUrl: string
+  /**
+   * Profile UI origin the server publishes. `null` means a server that knows the field but has no
+   * value; an absent key means a server that predates the field.
+   */
+  profileUiBaseUrl?: string | null
 }
 
 export type DesktopReleasePolicy = {
@@ -268,36 +281,23 @@ export type WorkflowNotificationStreamEvent =
       type: 'closed'
     }
 
-export type EntityChangeScope = 'gfs' | 'authorization'
+/** An event of the GFS watch, pushed by main to every subscribed window on `gfsWatch:event`. */
+export type GfsWatchEvent =
+  | { type: 'changed'; keys: string[] }
+  | { type: 'resync'; keys: string[] }
+  | { type: 'rejected'; keys: string[] }
+  | { type: 'accessChanged' }
+  | { type: 'accessChangedRoots' }
+  | { type: 'sessionExpired' }
 
-export type EntityChangeStreamEvent =
-  | { type: 'open' }
-  | {
-      type: 'resync_required'
-      schemaVersion: 1
-      cursor: string
-      scopes: EntityChangeScope[]
-    }
-  | {
-      type: 'scope.invalidated'
-      schemaVersion: 1
-      cursor: string
-      scopes: EntityChangeScope[]
-    }
-  | {
-      type: 'heartbeat'
-      schemaVersion: 1
-      cursor: string
-      observedAt: string
-    }
-  | {
-      type: 'stream.closing'
-      schemaVersion: 1
-      cursor: string
-      reason: 'max_lifetime' | 'session_expired' | 'server_shutdown' | 'slow_consumer'
-    }
-  | { type: 'error'; message: string }
-  | { type: 'closed' }
+/**
+ * A window's GFS watch list. `keys` is ordered by priority; `userId` is the id
+ * of the user the list was derived for (`me.id`), so a list built for a
+ * previous session is dropped instead of being watched for the next one.
+ */
+export type GfsWatchSubscriptionRequest = { keys: string[]; userId: string | null }
+
+export type GfsWatchSubscriptionResult = { sessionExpired: boolean }
 
 export type WorkflowInputContractProperty = {
   type: 'string' | 'integer' | 'number' | 'boolean'
@@ -583,6 +583,24 @@ export type RpcTokenResult = {
   expiresInSeconds: number
 }
 
+export type ApprovalMode = 'manual' | 'auto' | 'allow_all'
+
+export type ShellAction = 'once' | 'command' | 'shell'
+
+/** One flag per surface. Desktop may offer "Allow this command" only when its flag is true. */
+export interface ShellCardDescriptor {
+  channelCommandOffered: boolean
+  desktopCommandOffered: boolean
+}
+
+/** PATCH approval-mode response. The ceiling may clamp `effectiveApprovalMode` below the stored choice. */
+export interface ApprovalModeResult {
+  approvalMode: ApprovalMode
+  modeCeiling: ApprovalMode
+  channelCap: ApprovalMode
+  effectiveApprovalMode: ApprovalMode
+}
+
 export type HostMessageRequest = {
   content: string
   channelType?: string
@@ -590,6 +608,11 @@ export type HostMessageRequest = {
   hostRef?: string
   threadId?: string
   attachments?: HostMessageAttachment[]
+  /**
+   * Held approval mode for a chat that has no server session yet. The server
+   * honors it only on that first create. Omitted when the hold is `manual`.
+   */
+  approvalMode?: ApprovalMode
   /**
    * Optional per-session model selection piggybacked onto the send (R2 "Option
    * A"). Present only when the user changed the model while the host was
@@ -604,6 +627,11 @@ export type HostMessageRequest = {
    * references. mcp-host re-authorizes each one before the task exists.
    */
   fileReferences?: FileReferenceV1[]
+  /**
+   * The Global Files folder the message is about, as the place to work in.
+   * mcp-host re-authorizes it with its own principal before the task exists.
+   */
+  locationReferences?: LocationReferenceV1[]
   [key: string]: unknown
 }
 
@@ -675,6 +703,11 @@ export type HostMessageResponse = {
    * delivered without it.
    */
   acceptedFileReferenceIds?: readonly string[]
+  /**
+   * The LocationReference ids the Host admitted with this message. A sent
+   * folder whose id is missing here did not reach the Host.
+   */
+  acceptedLocationReferenceIds?: readonly string[]
   approval?: {
     taskId: string
     requestId: string
@@ -687,7 +720,45 @@ export type HostMessageResponse = {
 export type SessionState = {
   authenticated: boolean
   me: SessionMe | null
+  /** Main-process authentication epoch captured with this identity snapshot. */
+  sessionGeneration?: number
 }
+
+/** Why a browser sign-in ended as `failed`, when main knows. */
+export type BrowserSignInFailureReason =
+  | 'different_environment'
+  | 'unavailable'
+  | 'no_longer_available'
+  | 'environment_changed'
+
+/** The one end state an attempt reaches. A refusal carries a reason from PR 2's closed set. */
+export type BrowserSignInEnd =
+  | { outcome: 'signed_in' | 'cancelled' | 'timed_out' | 'replaced' }
+  | { outcome: 'refused'; reason: DesktopLoginRefusalReason }
+  | { outcome: 'failed'; reason?: BrowserSignInFailureReason }
+
+/**
+ * What `auth:browserSignInResult` carries and `auth:getBrowserSignInState` returns. The renderer
+ * keeps the newer of two snapshots (`newerBrowserSignInSnapshot`).
+ */
+export type BrowserSignInSnapshot =
+  | { attemptId: number | null; phase: 'idle' }
+  | { attemptId: number; phase: 'waiting' | 'redeeming' }
+  | ({ attemptId: number; phase: 'ended' } & BrowserSignInEnd)
+
+/**
+ * What the login screen offers, built by `buildLoginMethodsModel` in main. A `methods` model
+ * always has a provider, the password form, or both.
+ */
+export type LoginMethodsModel =
+  | { kind: 'methods'; provider: { label: string } | null; password: boolean }
+  | { kind: 'misconfigured' }
+  | { kind: 'unreachable' }
+
+/** The model with the generation of the binding it was read for. */
+export type LoginMethodsAnswer = { model: LoginMethodsModel; generation: number }
+
+export type BrowserSignInStartResult = { attemptId: number }
 
 export type PasswordLoginResult = SessionState
 
@@ -960,6 +1031,11 @@ export type TaskProgressStreamEvent =
         // approval prompt) and correlates the later deep-link completion back to
         // this suspension by `mcpServerName`. Absent for `approval_required`.
         mcpServerName?: string
+        // `false` when the host refuses to allowlist this call ("Always approve"
+        // is hidden). Absent means allowed.
+        alwaysApproveAllowed?: false
+        /** Present only for an auto shell card. Absent means today's buttons. */
+        shellCard?: ShellCardDescriptor
       }
     }
   | { type: 'cancelled'; data: { taskId: string; reason: string } }
@@ -1064,6 +1140,13 @@ export interface PendingApprovalLite {
   // Absent on ordinary `approval_required` suspensions (byte-identical there).
   reason?: string
   mcpServerName?: string
+  // `false` when the host refuses to allowlist this call ("Always approve" is
+  // hidden). Absent means allowed.
+  alwaysApproveAllowed?: false
+  /** Auto shell card. Absent on a restarted card and on every non-shell card. */
+  shellCard?: ShellCardDescriptor
+  /** Desktop command preview. Absent means the command was not shown. */
+  inputPreview?: { text: string; truncated: boolean }
 }
 
 /**
@@ -1079,6 +1162,9 @@ export interface PendingApprovalLite {
 export interface ApprovalDecisionResult {
   success: boolean
   error?: string
+  // Structured failure code. `denial_not_saved`: the host cancelled the call and
+  // consumed the approval, but could not durably record the denial.
+  code?: string
 }
 
 /**
@@ -1104,6 +1190,11 @@ export interface SessionMessagesResult {
   activeTaskId?: string
   pendingApproval?: PendingApprovalLite
   tokens?: SessionTokensLite
+  approvalMode?: ApprovalMode
+  modeCeiling?: ApprovalMode
+  channelCap?: ApprovalMode
+  effectiveApprovalMode?: ApprovalMode
+  shellClassifierAvailable?: boolean
   turns: Array<{
     number: number
     user_input: string
@@ -1146,6 +1237,11 @@ export interface SessionsListResult {
     activeTaskId?: string
     pendingApproval?: PendingApprovalLite
     tokens?: SessionTokensLite
+    approvalMode?: ApprovalMode
+    modeCeiling?: ApprovalMode
+    channelCap?: ApprovalMode
+    effectiveApprovalMode?: ApprovalMode
+    shellClassifierAvailable?: boolean
   }>
   nextCursor?: string
   /**
@@ -1345,7 +1441,14 @@ export interface MessageToolStep {
 
 export interface ChatMessageAttachment {
   id: string
-  type: 'plugin' | 'connector' | 'agent_file' | 'global_file' | 'uploaded_file' | 'response_file'
+  type:
+    | 'plugin'
+    | 'connector'
+    | 'agent_file'
+    | 'global_file'
+    | 'global_folder'
+    | 'uploaded_file'
+    | 'response_file'
   label: string
   tooltip?: string
   addedOrder?: number

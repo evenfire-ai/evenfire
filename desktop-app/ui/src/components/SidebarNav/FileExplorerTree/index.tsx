@@ -1,20 +1,32 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useInfiniteQuery, useQueryClient } from '@tanstack/react-query'
 import { Badge, Button, IconButton, StatusBanner } from '@components/Common'
+import { useGfsActionHost } from '@components/GfsActionHost/context'
+import type { GfsHostActionId, GfsHostActionTarget } from '@components/GfsActionHost/types'
 import { GfsFileIcon } from '@components/GfsFileIcon'
+import { GfsResourceMenu } from '@components/GfsResourceMenu'
 import {
   FOLDER_HOVER_EXPAND_DELAY_MS,
   GFS_DRIVE_MAIN,
   GFS_RESOURCE_DRAG_TYPE,
 } from '@constants/gfsBrowser'
-import { desktopQueryKeys } from '@hooks/domain/queryKeys'
+import {
+  desktopQueryKeys,
+  isGfsSessionAuthorityCurrent,
+  isGfsSessionGeneration,
+} from '@hooks/domain/queryKeys'
 import {
   type GfsBrowserChild,
   type GfsCrumb,
   useGfsBrowserController,
 } from '@hooks/domain/useGfsBrowserController'
+import { readCachedGfsChildNames } from '@lib/gfsCachedChildNames'
 import { saveGfsFileToDisk } from '@lib/gfsDownload'
+import { fetchGfsAuthority } from '@lib/gfsFreshPermissions'
 import { resolveGfsPreview } from '@lib/gfsPreview'
+import { sidebarRowActionOptions } from '@lib/gfsResourceActionSurfaces'
+import { buildGfsResourceActions, getGfsMenuActions } from '@lib/gfsResourceActions'
+import { gfsRowActionAvailability } from '@lib/gfsRowActionAvailability'
 import { sanitizeAppTabTitle } from '@lib/sanitizeAppTabTitle'
 import { isGfsChildrenDenied, purgeDeniedGfsChildren } from '@/gfs/deniedChildren'
 import { useGfsDragAdjudication } from '@/gfs/dragAdjudication'
@@ -29,12 +41,17 @@ import {
   presentGfsDropRefusal,
   sameGfsDropVerdict,
 } from '@/gfs/dropVerdict'
-import { suggestNumberedMoveName } from '@/gfs/moveCommit'
-import { runGfsMoveCommit } from '@/gfs/moveCommitRunner'
+import { commitGfsExplicitMove } from '@/gfs/explicitMoveDialog'
+import type { GfsExplicitMoveCommitOptions } from '@/gfs/explicitMoveDialog.types'
 import { GfsMoveConfirmDialog } from '@/gfs/moveConfirmDialog'
-import { GfsMoveDialog } from '@/gfs/moveDialog'
 import { IconChevronRight, IconContexts } from '../icons'
-import type { FileExplorerNodeProps, FileExplorerTreeProps } from './types'
+import type {
+  FileExplorerMenuAnchor,
+  FileExplorerNodeProps,
+  FileExplorerRowMenu,
+  FileExplorerTreeProps,
+  VisibleExpandedFolder,
+} from './types'
 
 // A folder's single-click (toggle) must not act before we know a double-click
 // (open its files tab) is not coming, so it is deferred by this window to let a
@@ -58,6 +75,20 @@ function displayName(name: string): string {
   return sanitizeAppTabTitle(name) || 'Unnamed'
 }
 
+function rowAnchor(row: HTMLElement): FileExplorerMenuAnchor {
+  const rect = row.getBoundingClientRect()
+  return { x: rect.left, y: rect.bottom }
+}
+
+/** Pre-order comparison of two sibling-index paths: the order rows appear on screen. */
+function compareVisibleOrder(left: readonly number[], right: readonly number[]): number {
+  const length = Math.min(left.length, right.length)
+  for (let index = 0; index < length; index += 1) {
+    if (left[index] !== right[index]) return left[index]! - right[index]!
+  }
+  return left.length - right.length
+}
+
 /** Folders first, then files, each alphabetical — the VSCode tree ordering. */
 function sortTreeItems(items: GfsBrowserChild[]): GfsBrowserChild[] {
   return [...items].sort((left, right) => {
@@ -79,11 +110,15 @@ function sortTreeItems(items: GfsBrowserChild[]): GfsBrowserChild[] {
 function FileExplorerNode({
   node,
   level,
+  visibleOrder,
+  onExpandedFolderVisibility,
   scope,
+  sessionGeneration,
   accessActive,
   expandedIds,
   selectedId,
   movingResourceId,
+  hostMovingResourceId,
   ancestorIds,
   ancestorCrumbs,
   dropState,
@@ -98,12 +133,23 @@ function FileExplorerNode({
   onNodeDragOver,
   onNodeDragLeave,
   onNodeDrop,
-  onRequestMove,
+  onRequestMenu,
 }: FileExplorerNodeProps) {
   const queryClient = useQueryClient()
   const isDirectory = node.kind === 'directory'
   const isExpanded = isDirectory && expandedIds.has(node.resourceId)
   const isSelected = selectedId === node.resourceId
+  const visibleOrderKey = visibleOrder.join('.')
+  useEffect(() => {
+    if (!isExpanded) return
+    // Keyed per rendered copy: nested grants render one folder both as a root
+    // and as a child, and one copy unmounting must not drop the other's entry.
+    const instanceKey = `${visibleOrderKey}|${node.resourceId}`
+    onExpandedFolderVisibility(instanceKey, { gfsUri: node.gfsUri, order: visibleOrder })
+    return () => onExpandedFolderVisibility(instanceKey, null)
+    // visibleOrder is a fresh array each render; its content is visibleOrderKey.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isExpanded, node.gfsUri, node.resourceId, onExpandedFolderVisibility, visibleOrderKey])
   const label = displayName(node.name)
   // Server-computed: the row is visible but the session cannot read it (a
   // folder grant without inheritance; a file whose parent does not inherit).
@@ -112,7 +158,12 @@ function FileExplorerNode({
   // (older servers) is treated as unknown, not unreadable.
   const isUnreadable = node.readable === false
 
-  const childQueryKey = desktopQueryKeys.gfsChildren(scope, node.resourceId, GFS_DRIVE_MAIN)
+  const childQueryKey = desktopQueryKeys.gfsChildren(
+    scope,
+    node.resourceId,
+    GFS_DRIVE_MAIN,
+    sessionGeneration
+  )
   const childQuery = useInfiniteQuery({
     queryKey: childQueryKey,
     queryFn: ({ pageParam }) =>
@@ -120,13 +171,16 @@ function FileExplorerNode({
     // Gate on live access as the controller's own children query does: a revoked
     // session fetches nothing (the subtree also unmounts as accessibleResources
     // empties, but this keeps the guard robust to future refactors).
-    enabled: isExpanded && accessActive,
+    enabled: isExpanded && accessActive && isGfsSessionGeneration(sessionGeneration),
     // Folder contents change out-of-band: agents with host grants, other
     // sessions, and operator writes never pass through this client. The sidebar
     // is a persistent surface, so under the app's Infinity staleTime an expanded
     // folder would otherwise serve its first page forever — removed files linger
     // and new files never appear until a hard reload. Revalidate on revisit and
     // window focus, matching the controller's own children query.
+    // The observer stays mounted while collapsed. Re-enabling it must also
+    // refresh cached children, which Infinity staleTime would consider fresh.
+    staleTime: 0,
     refetchOnMount: 'always',
     refetchOnWindowFocus: 'always',
     initialPageParam: undefined as string | undefined,
@@ -143,10 +197,18 @@ function FileExplorerNode({
   )
 
   useEffect(() => {
-    if (!childQuery.error) return
+    if (!childQuery.error || !isGfsSessionGeneration(sessionGeneration)) return
     purgeDeniedGfsChildren(queryClient, childQueryKey, childQuery.error)
-    if (childError) onAuthorityFailure(childError)
-  }, [childError, childQuery.error, childQueryKey, onAuthorityFailure, queryClient])
+    if (childError) onAuthorityFailure(childError, scope, sessionGeneration)
+  }, [
+    childError,
+    childQuery.error,
+    childQueryKey,
+    onAuthorityFailure,
+    queryClient,
+    scope,
+    sessionGeneration,
+  ])
 
   // Deferred folder toggle: cancelled by a double-click within the window.
   const clickTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
@@ -186,8 +248,44 @@ function FileExplorerNode({
     runActivate()
   }, [clearClickTimer, runActivate])
 
+  // Chromium on Windows raises a contextmenu on the ContextMenu key's keyup,
+  // even when its keydown was handled, at whatever holds focus by then.
+  // Normally that is the opened menu's first item, so the event never reaches
+  // the row. It does when the menu has nothing to focus (every item absent or
+  // inert) and focus stays on the row: without this mark that contextmenu
+  // would replace the menu the key just opened. Kept as hardening because the
+  // keyup behaviour is not verified on Windows. The mark covers only that
+  // event, so it ends a macrotask after the keyup (or after a short fallback
+  // if the keyup never comes), and every later contextmenu (right-click,
+  // VO+Shift+M, long press) opens. Shift+F10 never arms it: preventing its
+  // keydown suppresses the follow-up.
+  const keyboardOpenedMenuRef = useRef(false)
+  const disarmKeyboardOpenRef = useRef<(() => void) | null>(null)
+  const disarmKeyboardOpen = useCallback(() => {
+    disarmKeyboardOpenRef.current?.()
+    disarmKeyboardOpenRef.current = null
+    keyboardOpenedMenuRef.current = false
+  }, [])
+  const armKeyboardOpen = useCallback(() => {
+    disarmKeyboardOpen()
+    keyboardOpenedMenuRef.current = true
+    let afterKeyUp: number | null = null
+    const onKeyUp = (event: KeyboardEvent) => {
+      if (event.key !== 'ContextMenu') return
+      afterKeyUp = window.setTimeout(disarmKeyboardOpen, 0)
+    }
+    const fallback = window.setTimeout(disarmKeyboardOpen, 1_000)
+    document.addEventListener('keyup', onKeyUp, true)
+    disarmKeyboardOpenRef.current = () => {
+      document.removeEventListener('keyup', onKeyUp, true)
+      window.clearTimeout(fallback)
+      if (afterKeyUp !== null) window.clearTimeout(afterKeyUp)
+    }
+  }, [disarmKeyboardOpen])
+  useEffect(() => disarmKeyboardOpen, [disarmKeyboardOpen])
   const handleRowKeyDown = useCallback(
     (event: React.KeyboardEvent<HTMLButtonElement>) => {
+      disarmKeyboardOpen()
       if (event.key === 'Enter') {
         // Stop the native button click Enter would otherwise fire (which would run
         // the row's single-click handler — a folder's deferred toggle); Enter
@@ -197,15 +295,46 @@ function FileExplorerNode({
         runActivate()
         return
       }
-      // Shift+F10 opens the Move dialog for the focused row — the keyboard
-      // path after the visible per-row Move button was rejected as clutter.
-      if (event.shiftKey && event.key === 'F10') {
+      // The keyboard's context-menu gestures open the row's menu below the
+      // row. Preventing the keydown also keeps the browser from following it
+      // with a contextmenu event of its own.
+      if ((event.shiftKey && event.key === 'F10') || event.key === 'ContextMenu') {
         event.preventDefault()
         clearClickTimer()
-        onRequestMove(node, ancestorCrumbs)
+        if (event.key === 'ContextMenu') armKeyboardOpen()
+        onRequestMenu(node, ancestorIds, ancestorCrumbs, rowAnchor(event.currentTarget))
       }
     },
-    [ancestorCrumbs, clearClickTimer, node, onRequestMove, runActivate]
+    [
+      ancestorCrumbs,
+      ancestorIds,
+      armKeyboardOpen,
+      clearClickTimer,
+      disarmKeyboardOpen,
+      node,
+      onRequestMenu,
+      runActivate,
+    ]
+  )
+
+  const handleRowContextMenu = useCallback(
+    (event: React.MouseEvent<HTMLButtonElement>) => {
+      event.preventDefault()
+      if (keyboardOpenedMenuRef.current) {
+        disarmKeyboardOpen()
+        return
+      }
+      clearClickTimer()
+      // A keyboard-raised contextmenu carries no pointer position.
+      const fromPointer = event.clientX !== 0 || event.clientY !== 0
+      onRequestMenu(
+        node,
+        ancestorIds,
+        ancestorCrumbs,
+        fromPointer ? { x: event.clientX, y: event.clientY } : rowAnchor(event.currentTarget)
+      )
+    },
+    [ancestorCrumbs, ancestorIds, clearClickTimer, disarmKeyboardOpen, node, onRequestMenu]
   )
 
   const handleDragStart = useCallback(
@@ -218,7 +347,8 @@ function FileExplorerNode({
   )
 
   const isDirectoryRow = isDirectory
-  const canDrag = isUnreadable !== true && movingResourceId == null
+  const canDrag =
+    isUnreadable !== true && movingResourceId == null && hostMovingResourceId !== node.resourceId
 
   // Hover a collapsed directory for FOLDER_HOVER_EXPAND_DELAY_MS to expand it
   // through its existing loader (rev-2 §4.1). The timer is owned here so a
@@ -344,6 +474,8 @@ function FileExplorerNode({
             className={`da-file-explorer__toggle${isExpanded ? ' is-expanded' : ''}`}
             label={`${isExpanded ? 'Collapse' : 'Expand'} ${label}`}
             onClick={() => onToggle(node.resourceId)}
+            onContextMenu={handleRowContextMenu}
+            onMouseDown={disarmKeyboardOpen}
             size="sm"
             variant="ghost"
           >
@@ -361,7 +493,9 @@ function FileExplorerNode({
           color="neutral"
           draggable={canDrag}
           onClick={handleRowClick}
+          onContextMenu={handleRowContextMenu}
           onDoubleClick={handleRowDoubleClick}
+          onMouseDown={disarmKeyboardOpen}
           onDragStart={canDrag ? handleDragStart : undefined}
           onDragEnd={canDrag ? onNodeDragEnd : undefined}
           onKeyDown={handleRowKeyDown}
@@ -389,8 +523,10 @@ function FileExplorerNode({
             </p>
           ) : null}
           {childError ? <StatusBanner tone="error" text={childError} compact /> : null}
-          {childItems.map(child => (
+          {childItems.map((child, index) => (
             <FileExplorerNode
+              visibleOrder={[...visibleOrder, index]}
+              onExpandedFolderVisibility={onExpandedFolderVisibility}
               accessActive={accessActive}
               ancestorCrumbs={nextAncestorCrumbs}
               ancestorIds={nextAncestorIds}
@@ -401,6 +537,7 @@ function FileExplorerNode({
               key={child.resourceId}
               level={level + 1}
               movingResourceId={movingResourceId}
+              hostMovingResourceId={hostMovingResourceId}
               node={child}
               onActivateFile={onActivateFile}
               onActivateFolder={onActivateFolder}
@@ -410,9 +547,10 @@ function FileExplorerNode({
               onNodeDragOver={onNodeDragOver}
               onNodeDragStart={onNodeDragStart}
               onNodeDrop={onNodeDrop}
-              onRequestMove={onRequestMove}
+              onRequestMenu={onRequestMenu}
               onToggle={onToggle}
               scope={scope}
+              sessionGeneration={sessionGeneration}
               selectedId={selectedId}
             />
           ))}
@@ -456,20 +594,59 @@ export function FileExplorerTree({
   onOpenFolder,
   onOpenPreview,
   pushToast,
+  onVisibleExpandedFoldersChange,
+  onGfsMenuOpenChange,
 }: FileExplorerTreeProps) {
   const ctrl = useGfsBrowserController()
   const queryClient = useQueryClient()
+  const host = useGfsActionHost()
+  const hostMovingResourceId = host?.hostMovingResourceId ?? null
+  const hostMovingResourceIdRef = useRef(hostMovingResourceId)
+  hostMovingResourceIdRef.current = hostMovingResourceId
   const dragSession = useGfsDragSession()
   const adjudication = useGfsDragAdjudication({
     scope: ctrl.sessionScope,
+    sessionGeneration: ctrl.sessionGeneration,
     drive: GFS_DRIVE_MAIN,
     resolve: (uri: string) => window.clerum.gfs.resolve(uri),
     // A drag probe that answers 401 is a session failure, not a per-item
     // refusal: the drop is refused AND the session revoked.
-    handleAuthorityFailure: (message: string) => ctrl.handleAuthorityFailure(message, 'operation'),
+    handleAuthorityFailure: (message, scope, sessionGeneration) =>
+      ctrl.handleAuthorityFailure(message, 'operation', scope, sessionGeneration),
   })
   const [expandedIds, setExpandedIds] = useState<Set<string>>(() => new Set())
   const [selectedId, setSelectedId] = useState<string | null>(null)
+  const [visibleExpandedFolders, setVisibleExpandedFolders] = useState<
+    ReadonlyMap<string, VisibleExpandedFolder>
+  >(() => new Map())
+  const handleExpandedFolderVisibility = useCallback(
+    (instanceKey: string, folder: VisibleExpandedFolder | null) => {
+      setVisibleExpandedFolders(current => {
+        if (!folder && !current.has(instanceKey)) return current
+        const next = new Map(current)
+        if (folder) next.set(instanceKey, folder)
+        else next.delete(instanceKey)
+        return next
+      })
+    },
+    []
+  )
+  const visibleExpandedFolderUris = useMemo(() => {
+    // Copies of one folder share its gfsUri; the first on screen sets its priority.
+    const onScreen = [...visibleExpandedFolders.values()].sort((left, right) =>
+      compareVisibleOrder(left.order, right.order)
+    )
+    return [...new Set(onScreen.map(folder => folder.gfsUri))]
+  }, [visibleExpandedFolders])
+  const visibleExpandedFolderSignature = visibleExpandedFolderUris.join('\n')
+  const onVisibleExpandedFoldersChangeRef = useRef(onVisibleExpandedFoldersChange)
+  onVisibleExpandedFoldersChangeRef.current = onVisibleExpandedFoldersChange
+  useEffect(() => {
+    onVisibleExpandedFoldersChangeRef.current?.(visibleExpandedFolderUris)
+    // The signature carries the list's content; the array identity is irrelevant.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [visibleExpandedFolderSignature])
+  useEffect(() => () => onVisibleExpandedFoldersChangeRef.current?.([]), [])
   const [dropStatesByResourceId, setDropStatesByResourceId] = useState<
     Record<string, GfsDropVerdict>
   >({})
@@ -494,31 +671,47 @@ export function FileExplorerTree({
     source: GfsDragSource
     gestureGeneration: number
     sessionGeneration: number | null
+    authoritativeSessionGeneration: number
     destination: { resourceId: string; name: string }
-    allowNumberedRename: boolean
-    suggestedName?: string
   } | null>(null)
-  const [moveDialogTarget, setMoveDialogTarget] = useState<{
-    node: GfsBrowserChild
-    initialCrumbs: GfsCrumb[]
-  } | null>(null)
+  const [rowMenu, setRowMenu] = useState<FileExplorerRowMenu | null>(null)
+  const rowMenuTokenRef = useRef(0)
+  const closeRowMenu = useCallback(() => {
+    rowMenuTokenRef.current += 1
+    setRowMenu(null)
+  }, [])
+  const mountedRef = useRef(false)
 
-  useEffect(
-    () => () => {
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
       dragSessionEpochRef.current += 1
       hoverOwnerRef.current = null
       adjudication.endDragSession()
-    },
-    [adjudication.endDragSession]
-  )
+    }
+  }, [adjudication.endDragSession])
 
   const liveDragScope = ctrl.accessState === 'revoked' ? null : (ctrl.sessionScope ?? 'anonymous')
   const liveDragScopeRef = useRef(liveDragScope)
   liveDragScopeRef.current = liveDragScope
-  const previousDragScopeRef = useRef(liveDragScope)
+  const liveAuthorityRef = useRef({ scope: ctrl.sessionScope, generation: ctrl.sessionGeneration })
+  liveAuthorityRef.current = { scope: ctrl.sessionScope, generation: ctrl.sessionGeneration }
+  const previousDragAuthorityRef = useRef({
+    scope: liveDragScope,
+    generation: ctrl.sessionGeneration,
+  })
   useEffect(() => {
-    if (previousDragScopeRef.current === liveDragScope) return
-    previousDragScopeRef.current = liveDragScope
+    if (
+      previousDragAuthorityRef.current.scope === liveDragScope &&
+      previousDragAuthorityRef.current.generation === ctrl.sessionGeneration
+    ) {
+      return
+    }
+    previousDragAuthorityRef.current = {
+      scope: liveDragScope,
+      generation: ctrl.sessionGeneration,
+    }
     dragSessionEpochRef.current += 1
     draggingSourceRef.current = null
     hoverOwnerRef.current = null
@@ -526,11 +719,12 @@ export function FileExplorerTree({
     setPendingFolderMove(null)
     setDropStatesByResourceId({})
     setDragSourceName(null)
+    closeRowMenu()
     // A NEW live session makes any session-ended refusal stale. A transition
     // TO revoked (scope null) must NOT clear it: that is exactly when the
     // message has to survive (A11), and the revoked surface below carries it.
     if (liveDragScope !== null) setDropSessionLost(false)
-  }, [adjudication.endDragSession, liveDragScope])
+  }, [adjudication.endDragSession, closeRowMenu, ctrl.sessionGeneration, liveDragScope])
 
   const ownsDrop = useCallback(
     (source: GfsDragSource, epoch: number, sharedGeneration: number | null) =>
@@ -551,19 +745,14 @@ export function FileExplorerTree({
   /** Cached destination names for the numbered-name ladder and suggestion —
    * the same shared children cache the Files page seeds its commit from. */
   const cachedDestinationNames = useCallback(
-    (destinationId: string): Set<string> => {
-      const cached = queryClient.getQueryData<{ pages?: Array<{ items?: GfsBrowserChild[] }> }>(
-        desktopQueryKeys.gfsChildren(
-          ctrl.sessionScope ?? 'anonymous',
-          destinationId,
-          GFS_DRIVE_MAIN
-        )
-      )
-      return new Set(
-        (cached?.pages ?? []).flatMap(page => page.items?.map(item => item.name) ?? [])
-      )
-    },
-    [ctrl.sessionScope, queryClient]
+    (destinationId: string): Set<string> =>
+      readCachedGfsChildNames(
+        queryClient,
+        ctrl.sessionScope,
+        ctrl.sessionGeneration,
+        destinationId
+      ),
+    [ctrl.sessionScope, ctrl.sessionGeneration, queryClient]
   )
 
   const handleToggle = useCallback((resourceId: string) => {
@@ -643,7 +832,13 @@ export function FileExplorerTree({
       event: React.DragEvent<HTMLElement>,
       ancestorIds: readonly (string | null)[]
     ) => {
-      if (node.readable === false || movingResourceIdRef.current) {
+      // The host commits its Move outside the tree: a drag of that resource
+      // would race it on the same version.
+      if (
+        node.readable === false ||
+        movingResourceIdRef.current ||
+        hostMovingResourceIdRef.current === node.resourceId
+      ) {
         event.preventDefault()
         return
       }
@@ -766,31 +961,26 @@ export function FileExplorerTree({
     async (
       source: GfsDragSource,
       destination: { resourceId: string; name: string },
-      allowNumberedRename: boolean,
-      isCurrent?: () => boolean
+      options: GfsExplicitMoveCommitOptions
     ) => {
       movingResourceIdRef.current = source.resourceId
       setMovingResourceId(source.resourceId)
       try {
-        return await runGfsMoveCommit(
+        return await commitGfsExplicitMove(
           {
-            moveResource: (resourceId, destinationId, ifMatch, newName, oldParentId) =>
-              ctrl.moveResource(resourceId, destinationId, ifMatch, newName, oldParentId),
-            handleAuthorityFailure: message => ctrl.handleAuthorityFailure(message, 'operation'),
-            convergeCommittedMove: (input, receipt) => ctrl.convergeCommittedMove(input, receipt),
+            ops: ctrl,
+            handleAuthorityFailure: (message, scope) =>
+              ctrl.handleAuthorityFailure(message, 'operation', scope),
+            occupiedDestinationNames: cachedDestinationNames,
             pushToast,
           },
-          {
-            source,
-            destination,
-            allowNumberedRename,
-            occupiedDestinationNames: cachedDestinationNames(destination.resourceId),
-            ...(isCurrent ? { isCurrent } : {}),
-          }
+          source,
+          destination,
+          options
         )
       } finally {
         movingResourceIdRef.current = null
-        setMovingResourceId(null)
+        if (mountedRef.current) setMovingResourceId(null)
       }
     },
     [cachedDestinationNames, ctrl, pushToast]
@@ -812,13 +1002,31 @@ export function FileExplorerTree({
       const epoch = dragSessionEpochRef.current
       const sessionGeneration = dragSession?.currentGeneration() ?? null
       const scopeAtDrop = liveDragScopeRef.current
+      const publishedGeneration = ctrl.sessionGeneration
+      const ownsPublishedAuthority = () =>
+        isGfsSessionAuthorityCurrent(
+          source.scope,
+          publishedGeneration,
+          liveAuthorityRef.current.scope,
+          liveAuthorityRef.current.generation
+        )
+      if (!ownsPublishedAuthority()) return
       try {
+        const authoritativeSessionGeneration = await window.clerum.auth.getSessionGeneration()
+        if (authoritativeSessionGeneration !== publishedGeneration || !ownsPublishedAuthority())
+          return
         const decision = await adjudication.adjudicateDrop(source, {
           resourceId: node.resourceId,
           name: node.name,
           kind: node.kind,
           ancestorIds,
         })
+        if (
+          !ownsPublishedAuthority() ||
+          (await window.clerum.auth.getSessionGeneration()) !== authoritativeSessionGeneration
+        ) {
+          return
+        }
         if (!decision.allowed && decision.reason === 'session-lost') {
           // Presented BEFORE the ownership guard: the revocation that caused
           // this refusal has already invalidated the gesture's ownership, so
@@ -854,23 +1062,26 @@ export function FileExplorerTree({
           return
         }
         if (source.kind === 'directory') {
-          const occupied = cachedDestinationNames(node.resourceId)
-          const suggested = suggestNumberedMoveName(source.name, occupied)
           setPendingFolderMove({
             source,
             gestureGeneration: epoch,
             sessionGeneration,
+            authoritativeSessionGeneration,
             destination: { resourceId: node.resourceId, name: node.name },
-            allowNumberedRename: decision.allowNumberedRename,
-            ...(suggested !== undefined ? { suggestedName: suggested } : {}),
           })
           return
         }
         await commitMove(
           source,
           { resourceId: node.resourceId, name: node.name },
-          decision.allowNumberedRename,
-          () => ownsDrop(source, epoch, sessionGeneration)
+          {
+            isCurrent: () => ownsPublishedAuthority() && ownsDrop(source, epoch, sessionGeneration),
+            isPresentationCurrent: () =>
+              ownsPublishedAuthority() &&
+              mountedRef.current &&
+              liveDragScopeRef.current === source.scope,
+            authoritativeSessionGeneration,
+          }
         )
       } finally {
         finishNodeDropCleanup(source, epoch, sessionGeneration)
@@ -881,6 +1092,8 @@ export function FileExplorerTree({
       cachedDestinationNames,
       finishNodeDropCleanup,
       commitMove,
+      ctrl.sessionGeneration,
+      ctrl.sessionScope,
       dragSession,
       ownsDrop,
       pushToast,
@@ -888,11 +1101,95 @@ export function FileExplorerTree({
     ]
   )
 
-  const handleRequestMove = useCallback(
-    (node: GfsBrowserChild, ancestorCrumbs: readonly GfsCrumb[]) => {
-      setMoveDialogTarget({ node, initialCrumbs: [...ancestorCrumbs] })
+  const authorityFailureForMenu = ctrl.handleAuthorityFailure
+  /**
+   * One menu read through the shared authority read: same cache, freshness and
+   * rate-limit pause as an action's own check. Null when it failed. A failure
+   * that is not the session's raises no toast: these bits only shape the menu,
+   * which keeps their actions inert, and the host proves authority again
+   * before any action opens.
+   */
+  const readMenuAffordances = useCallback(
+    (scope: string, generation: number, resourceId: string, resourceName: string) =>
+      fetchGfsAuthority(
+        { scope, gen: generation, resourceId, resourceName, drive: GFS_DRIVE_MAIN },
+        {
+          queryClient,
+          handleAuthorityFailure: (error, failedScope, failedGeneration) =>
+            authorityFailureForMenu(
+              error instanceof Error ? error.message : String(error),
+              'operation',
+              failedScope,
+              failedGeneration
+            ),
+          // The opening's token decides relevance; the read always reports.
+          isCurrent: () => true,
+        }
+      ),
+    [authorityFailureForMenu, queryClient]
+  )
+
+  const handleRequestMenu = useCallback(
+    (
+      node: GfsBrowserChild,
+      ancestorIds: readonly (string | null)[],
+      ancestorCrumbs: readonly GfsCrumb[],
+      anchor: FileExplorerMenuAnchor
+    ) => {
+      const sessionScope = ctrl.sessionScope
+      const scope = sessionScope ?? 'anonymous'
+      const generation = ctrl.sessionGeneration
+      if (ctrl.accessState !== 'active' || !isGfsSessionGeneration(generation)) return
+      rowMenuTokenRef.current += 1
+      const token = rowMenuTokenRef.current
+      const parentResourceId = node.parentResourceId ?? ancestorIds[0] ?? null
+      // Forest roots carry their permissions on the accessible listing, as on
+      // the Files page's root view; nested rows need their own affordances.
+      const listing = ancestorCrumbs.length === 0 ? 'roots' : 'folder'
+      const target: GfsHostActionTarget = {
+        ...node,
+        parentResourceId,
+        ancestorCrumbs: [...ancestorCrumbs],
+      }
+      const needsRowRead = listing === 'folder'
+      // A root with no parent has nothing left to read: its bits are the
+      // listing's and Move is never offered, so its menu opens settled instead
+      // of painting every action inert first.
+      const settled = !needsRowRead && !parentResourceId
+      setRowMenu({
+        token,
+        target,
+        listing,
+        anchor,
+        authority: { scope: sessionScope, generation },
+        bits: settled ? 'ok' : 'pending',
+        rowAffordances: null,
+        parentAffordances: null,
+      })
+      if (settled) return
+      const rowRead = needsRowRead
+        ? readMenuAffordances(scope, generation, node.resourceId, node.name)
+        : null
+      const parentRead = parentResourceId
+        ? readMenuAffordances(scope, generation, parentResourceId, 'the source folder')
+        : null
+      void Promise.all([rowRead, parentRead]).then(([rowAffordances, parentAffordances]) => {
+        if (rowMenuTokenRef.current !== token) return
+        // The parent's bits only decide Move: a failed parent read greys out
+        // Move and leaves every other action on its row's bits. Unlike the
+        // Files page, a 429 does not keep earlier parent bits; this read has
+        // none of its own to keep.
+        const rowFailed = rowRead !== null && rowAffordances === null
+        setRowMenu(menu =>
+          menu?.token !== token
+            ? menu
+            : rowFailed
+              ? { ...menu, bits: 'error' }
+              : { ...menu, bits: 'ok', rowAffordances, parentAffordances }
+        )
+      })
     },
-    []
+    [ctrl.accessState, ctrl.sessionGeneration, ctrl.sessionScope, readMenuAffordances]
   )
 
   const handleActivateFolder = useCallback(
@@ -911,9 +1208,8 @@ export function FileExplorerTree({
 
   const authorityFailure = ctrl.handleAuthorityFailure
   const handleAuthorityFailure = useCallback(
-    (message: string) => {
-      authorityFailure(message, 'operation')
-    },
+    (message: string, scope: string, sessionGeneration: number) =>
+      authorityFailure(message, 'operation', scope, sessionGeneration),
     [authorityFailure]
   )
 
@@ -959,6 +1255,57 @@ export function FileExplorerTree({
     [authorityFailure, onOpenPreview, pushToast]
   )
 
+  const rowMenuActions = (menu: FileExplorerRowMenu) => {
+    const { target } = menu
+    const inHost = (actionId: GfsHostActionId) => () => {
+      if (!host) return
+      // A menu opened under another session never reaches the host,
+      // even before the session-change cleanup has closed it.
+      const live = liveAuthorityRef.current
+      if (
+        liveDragScopeRef.current === null ||
+        live.scope !== menu.authority.scope ||
+        live.generation !== menu.authority.generation
+      ) {
+        closeRowMenu()
+        return
+      }
+      host.openGfsAction(target, actionId)
+    }
+    // Built like the Files row menu.
+    return getGfsMenuActions(
+      buildGfsResourceActions(
+        sidebarRowActionOptions({
+          kind: target.kind,
+          uri: target.gfsUri,
+          readable: target.readable,
+          previewable: resolveGfsPreview(target) !== null,
+          parentResourceId: target.parentResourceId,
+          availability: gfsRowActionAvailability({
+            resource: target,
+            listing: menu.listing,
+            rowAffordances: menu.rowAffordances,
+            parentAffordances: menu.parentAffordances,
+          }),
+          hostAvailable: Boolean(host),
+          mutating: ctrl.mutating,
+          handlers: {
+            'copy-link': inHost('copy-link'),
+            'open-folder': () => handleActivateFolder(target),
+            'new-folder': inHost('new-folder'),
+            'upload-file': inHost('upload-file'),
+            rename: inHost('rename'),
+            move: inHost('move'),
+            share: inHost('share'),
+            delete: inHost('delete'),
+            preview: () => handleActivateFile(target),
+            download: inHost('download'),
+          },
+        })
+      )
+    )
+  }
+
   return (
     <div className="da-file-explorer">
       {/* The drop verdict is painted on the target row; this live region is
@@ -1003,8 +1350,10 @@ export function FileExplorerTree({
         <p className="da-file-explorer__message muted">No shared files yet.</p>
       ) : (
         <div className="da-file-explorer__tree" role="tree" aria-label="Shared files">
-          {roots.map(node => (
+          {roots.map((node, index) => (
             <FileExplorerNode
+              visibleOrder={[index]}
+              onExpandedFolderVisibility={handleExpandedFolderVisibility}
               accessActive={ctrl.accessState === 'active'}
               ancestorCrumbs={[]}
               ancestorIds={node.parentResourceId != null ? [node.parentResourceId] : []}
@@ -1018,6 +1367,7 @@ export function FileExplorerTree({
               key={node.resourceId}
               level={1}
               movingResourceId={movingResourceId}
+              hostMovingResourceId={hostMovingResourceId}
               node={node}
               onActivateFile={handleActivateFile}
               onActivateFolder={handleActivateFolder}
@@ -1027,9 +1377,10 @@ export function FileExplorerTree({
               onNodeDragOver={handleNodeDragOver}
               onNodeDragStart={handleNodeDragStart}
               onNodeDrop={handleNodeDrop}
-              onRequestMove={handleRequestMove}
+              onRequestMenu={handleRequestMenu}
               onToggle={handleToggle}
               scope={ctrl.sessionScope ?? 'anonymous'}
+              sessionGeneration={ctrl.sessionGeneration}
               selectedId={selectedId}
             />
           ))}
@@ -1054,76 +1405,36 @@ export function FileExplorerTree({
           request={{
             sourceName: displayName(pendingFolderMove.source.name),
             destinationName: displayName(pendingFolderMove.destination.name),
-            canRename: pendingFolderMove.allowNumberedRename,
-            ...(pendingFolderMove.suggestedName !== undefined
-              ? { suggestedName: pendingFolderMove.suggestedName }
-              : {}),
           }}
           onCancel={() => setPendingFolderMove(null)}
-          onConfirm={({ allowNumberedRename }) => {
+          onConfirm={() => {
             const pending = pendingFolderMove
             setPendingFolderMove(null)
             if (
               pending &&
               ownsDrop(pending.source, pending.gestureGeneration, pending.sessionGeneration)
             ) {
-              void commitMove(pending.source, pending.destination, allowNumberedRename, () =>
-                ownsDrop(pending.source, pending.gestureGeneration, pending.sessionGeneration)
-              )
+              void commitMove(pending.source, pending.destination, {
+                isCurrent: () =>
+                  ownsDrop(pending.source, pending.gestureGeneration, pending.sessionGeneration),
+                isPresentationCurrent: () =>
+                  mountedRef.current && liveDragScopeRef.current === pending.source.scope,
+                authoritativeSessionGeneration: pending.authoritativeSessionGeneration,
+              })
             }
           }}
         />
       ) : null}
 
-      {moveDialogTarget ? (
-        <GfsMoveDialog
-          busy={ctrl.mutating}
-          initialCrumbs={moveDialogTarget.initialCrumbs}
-          onClose={() => setMoveDialogTarget(null)}
-          onMove={async (destinationId, destinationName) => {
-            const target = moveDialogTarget
-            const allowNumberedRename = await adjudication.probeSourceWrite(target.node.resourceId)
-            const source: GfsDragSource = {
-              resourceId: target.node.resourceId,
-              gfsUri: target.node.gfsUri,
-              drive: target.node.drive || GFS_DRIVE_MAIN,
-              kind: target.node.kind === 'directory' ? 'directory' : 'file',
-              name: target.node.name,
-              ...(Number.isSafeInteger(target.node.version)
-                ? { version: target.node.version }
-                : {}),
-              parentKnown: target.node.parentResourceId != null,
-              parentResourceId: target.node.parentResourceId ?? null,
-              knownAncestorIds: [],
-              origin: 'sidebar',
-              scope: ctrl.sessionScope ?? 'anonymous',
-              generation: dragSessionEpochRef.current,
-            }
-            const outcome = await commitMove(
-              source,
-              { resourceId: destinationId, name: destinationName },
-              allowNumberedRename
-            )
-            if (outcome.status === 'session-lost' || outcome.status === 'gesture-lost') {
-              setMoveDialogTarget(null)
-              return
-            }
-            if (outcome.status !== 'committed' && outcome.status !== 'no-op') {
-              throw new Error(outcome.message)
-            }
-            setMoveDialogTarget(null)
-          }}
-          onAuthorityFailure={message => {
-            handleAuthorityFailure(message)
-            return false
-          }}
-          sessionScope={ctrl.sessionScope}
-          target={{
-            resourceId: moveDialogTarget.node.resourceId,
-            name: moveDialogTarget.node.name,
-            kind: moveDialogTarget.node.kind === 'directory' ? 'directory' : 'file',
-            parentResourceId: moveDialogTarget.node.parentResourceId ?? null,
-          }}
+      {rowMenu ? (
+        <GfsResourceMenu
+          key={rowMenu.token}
+          actions={rowMenuActions(rowMenu)}
+          anchor={rowMenu.anchor}
+          permissionStatus={rowMenu.bits}
+          resourceName={displayName(rowMenu.target.name)}
+          onDismiss={closeRowMenu}
+          onOpenChange={onGfsMenuOpenChange}
         />
       ) : null}
     </div>

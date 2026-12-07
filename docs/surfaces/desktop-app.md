@@ -15,11 +15,18 @@ platform, and the [Control UI](control-ui.md) for the admin side of that split.
 
 ## The daily loop
 
-1. **Log in.** The sign-in screen offers email and password, posted to
-   `POST /api/v1/auth/password-login`. (The main process also exposes a
-   Google `idToken` login IPC, but no screen uses it today.) Once a session is
-   established, it is restored from the OS keychain via `keytar`, with a
-   local file fallback when no keychain is available.
+1. **Log in.** The sign-in screen shows the methods the environment lists at
+   `GET /api/v1/auth/methods`: email and password, posted to
+   `POST /api/v1/auth/password-login`, and, with member sign-in (OIDC) on,
+   "Continue with …" through the system browser. That opens Profile
+   UI's `/desktop-login` page, Profile UI returns the result through the
+   `evenfire://desktop-login` deep link, and the app redeems its code at
+   `POST /api/v1/oidc/desktop-sign-in/redeem` (step 7 of [Profile UI's
+   invitation flow](profile-ui.md#the-invitation-flow)). An environment
+   without the methods route gets the password form. (The main process also
+   exposes a Google `idToken` login IPC, but no screen uses it today.) Once a
+   session is established, it is restored from the OS keychain via `keytar`,
+   with a local file fallback when no keychain is available.
 2. **Pick a team.** Team listing and switching read the access catalog:
    `GET /api/v1/me/agents` and `GET /api/v1/me/contexts` for the signed-in
    user, `GET /api/v1/team/agents` and `GET /api/v1/team/contexts` for the
@@ -182,20 +189,23 @@ makers:
 
 ### Prepare the toolchain
 
-Packaging uses the same guard as every other Desktop build. Use Node 24.22.1 or later in the Node 24 line
-(`engines.node` is `^24.22.1`), install with `npm ci` **without**
-`--ignore-scripts` so Electron's `postinstall` downloads the runtime, then run
-the check:
+Packaging uses the same guard as every other Desktop build. Use Node 24.22.3 or later in the Node 24 line
+(`engines.node` is `^24.22.3`), install with `npm ci` **without**
+`--ignore-scripts`, then run the check:
 
 ```bash
 cd desktop-app
 npm ci
-npm run verify:electron   # fails unless Node is 24.x >=24.22.1 and `electron` resolves to a runtime
+npm run verify:electron   # fails unless Node is 24.x >=24.22.3 and `electron` resolves to a runtime
 ```
 
-A skipped `postinstall` still lets `npm ci` exit 0; `verify:electron` is what
-catches it. If it reports that Electron is not installed, switch to Node 24 and
-rerun `npm ci`. Do not set `ELECTRON_SKIP_BINARY_DOWNLOAD`.
+Electron 42 and later download the runtime the first time `electron` is
+resolved, not in `postinstall`, so `npm ci` alone leaves it absent.
+`verify:electron` downloads it and fails if the download or the executable is
+missing. If it reports `Electron failed to install correctly`, switch to Node 24,
+delete `node_modules/electron`, and rerun `npm ci` and the check.
+Packaged macOS builds and local Desktop runs require macOS 13 or later;
+Electron 44 dropped macOS 12 support.
 
 ### Build installers
 
@@ -258,8 +268,12 @@ their own Apple credentials.
 
 The Desktop version is the `version` in `desktop-app/package.json`.
 `scripts/release/prepare-release.mjs --version <x.y.z> --release-id <id>
-[--minimum-desktop-version <x.y.z>]` bumps it together with the release
-manifest in `external-rest-api/src/releaseManifest.ts`. There is no separate
+[--minimum-desktop-version <x.y.z>] [--service-counters | --no-service-counters]
+[--since <ref>]` bumps it together with the release manifest in
+`external-rest-api/src/releaseManifest.ts` and the service counters of every
+service that changed since the highest `vX.Y.Z` tag. A patch release names its lane:
+`--no-service-counters` when it is cut from `main`, which bumps no counter, and
+`--service-counters` when it is prepared on `dev`. There is no separate
 desktop tag: the update link targets `v<desktopVersion>`, the platform release
 tag of the release that last bumped the Desktop version.
 
@@ -330,8 +344,8 @@ above for why leaving it unset is silently wrong rather than loudly broken.
 
 ## Limits
 
-- There is no Google or SSO sign-in screen; members sign in with email and
-  password.
+- Member sign-in (OIDC) opens the system browser, and the sign-in screen
+  offers it only where the environment turns it on.
 - The activity stream never carries internal reasoning / chain-of-thought
   content, and it is read-only — message submission always goes through the
   `/messages` endpoint, never the stream.

@@ -15,6 +15,7 @@ import { SubscriptionCapabilityNotice } from '@components/SubscriptionCapability
 import { useToast } from '@components/Toast'
 import { HOST_DEFAULT_TAB, HOST_TABS } from '@constants/hostDetails'
 import { CONTROL_ROUTES } from '@constants/routes'
+import { type AgentLifecycleType, agentLifecycleTypeFromSpec } from '@lib/agentLifecycle'
 import { connectorAuthenticationLabel } from '@lib/connectorAuthentication'
 import { useSubscriptionCapabilities } from '@lib/hooks/useSubscriptionCapabilities'
 import { HostAccessTab } from '../../../components/HostAccessTab'
@@ -105,7 +106,7 @@ function parseHostTab(value: string | undefined): HostTab {
 }
 
 function contextResourceName(context: ContextResource | null): string {
-  return String(context?.metadata?.name || context?.spec?.contextId || '').trim()
+  return context?.metadata?.name ?? ''
 }
 
 function normalizeConnectorNames(value: unknown): string[] {
@@ -232,7 +233,6 @@ export default function HostDetailsPage() {
   // loadData('model'|'none')) keep the loaded title — no re-flash.
   const [overviewReady, setOverviewReady] = useState(false)
   const [editingDisplayName, setEditingDisplayName] = useState(false)
-  const [hostDescription, setHostDescription] = useState('')
   const [contextRefDraft, setContextRefDraft] = useState('')
   const [providerDraft, setProviderDraft] = useState<LlmProvider>('openai')
   // Model options are the operator allowlist (enabled only). The host's saved
@@ -344,6 +344,7 @@ export default function HostDetailsPage() {
   const [selectedConnectorNames, setSelectedConnectorNames] = useState<string[]>([])
   const [hostStatusLabel, setHostStatusLabel] = useState('Unknown')
   const [hostStatusTone, setHostStatusTone] = useState<'active' | 'inactive' | 'unknown'>('unknown')
+  const [hostAgentType, setHostAgentType] = useState<AgentLifecycleType>('stateful')
   const [hostCreatedAt, setHostCreatedAt] = useState('')
   const [accessSummary, setAccessSummary] = useState<{
     memberCount: number
@@ -584,14 +585,17 @@ export default function HostDetailsPage() {
         setHostDisplaySaved(overview.hostDisplay)
         setOverviewReady(true)
         setEditingDisplayName(false)
-        setHostDescription(String(spec.description || '').trim())
         setContextRefDraft(overview.contextRef)
         setChannelsDraft(overview.channels)
         // Overview read-only summary: linked context's MCP servers + access counts.
-        const ref = overview.contextRef.trim()
-        const matched = (contextsList || []).find(
-          item => String(item.spec?.contextId || item.metadata?.name || '').trim() === ref
-        ) as ContextResource | undefined
+        // The token broker resolves a Host's Context by exact name; spec.contextId is only an
+        // alias and must not redirect connector edits to another Context.
+        const ref = overview.contextRef
+        const matched = ref
+          ? ((contextsList || []).find(item => item.metadata?.name === ref) as
+              | ContextResource
+              | undefined)
+          : undefined
         setAgentContext(matched ?? null)
         const servers = normalizeConnectorNames(matched?.spec?.mcpServers)
         setContextMcpServers(servers)
@@ -621,10 +625,16 @@ export default function HostDetailsPage() {
         const lifecycleState = String(
           (host.status as { lifecycle?: { state?: string } } | undefined)?.lifecycle?.state || ''
         ).trim()
+        setHostAgentType(agentLifecycleTypeFromSpec(spec))
         const lowerState = lifecycleState.toLowerCase()
         if (lowerState === 'active' || lowerState === 'ready') {
           setHostStatusLabel('Active')
           setHostStatusTone('active')
+        } else if (lowerState === 'suspended') {
+          // A stateless host scales to zero while suspended; surface that
+          // state to admins as Idle, not Suspended.
+          setHostStatusLabel('Idle')
+          setHostStatusTone('unknown')
         } else if (lowerState === 'blocked' || lowerState === 'failed') {
           setHostStatusLabel(lifecycleState || 'Inactive')
           setHostStatusTone('inactive')
@@ -751,13 +761,12 @@ export default function HostDetailsPage() {
 
     const normalizedServers = normalizeConnectorNames(nextServers)
     const currentSpec = (agentContext?.spec || {}) as Record<string, unknown>
-    const contextId = String(currentSpec.contextId || contextName).trim()
-    if (!contextId) {
-      setError(
-        'Connector settings are not available for this agent yet. Reload the agent and try again.'
-      )
-      return false
-    }
+    // Forwarded untouched: control-api rejects a changed alias that differs from the name, so
+    // normalizing an externally written value would block every edit of this Context.
+    const contextId =
+      typeof currentSpec.contextId === 'string' && currentSpec.contextId
+        ? currentSpec.contextId
+        : contextName
 
     setBusy(true)
     setError('')
@@ -1492,7 +1501,7 @@ export default function HostDetailsPage() {
               setHostDisplayDraft(hostDisplaySaved)
               setEditingDisplayName(false)
             }}
-            description={hostDescription}
+            agentType={hostAgentType}
             statusLabel={hostStatusLabel}
             statusTone={hostStatusTone}
             contextRef={contextRefDraft}

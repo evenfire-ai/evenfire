@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { ChatComposerStateContextValue } from '@contexts/ChatComposerStateContext'
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import {
@@ -13,6 +13,7 @@ import {
   GROK_COMPOSER_MAX_IMAGE_BYTES,
 } from '@constants/attachments'
 import type { HostModelsResult } from '@hooks/useChatStore'
+import type { ComposerDraftWriteResult } from '@hooks/useComposerDraft'
 import { readComposerFile } from '@lib/composerFileAdmission'
 import {
   type ImageInputDecision,
@@ -42,12 +43,16 @@ const composerState: ChatComposerStateContextValue = {
   agentError: null,
   failedAgentSend: null,
   activeChatId: null,
+  workspaceChatTabId: null,
   activeMessageCount: 0,
   composerFocusRequestId: 0,
   requestComposerFocus: vi.fn(),
 }
 
-const draftState = { value: '', set: vi.fn() }
+const draftState = {
+  value: '',
+  set: vi.fn<(value: string) => ComposerDraftWriteResult>(() => ({ accepted: true })),
+}
 
 /** Stable action spies so guard tests can assert what did (not) reach the controller. */
 const actionsMock = {
@@ -95,7 +100,7 @@ vi.mock('@hooks/domain/useMcpServersDataController', () => ({
 }))
 
 vi.mock('@hooks/useComposerDraft', () => ({
-  useComposerDraft: () => [draftState.value, draftState.set],
+  useComposerDraft: () => [draftState.value, draftState.set, null],
 }))
 
 /**
@@ -193,6 +198,7 @@ afterEach(() => {
     agentError: null,
     failedAgentSend: null,
     activeChatId: null,
+    workspaceChatTabId: null,
     activeMessageCount: 0,
     composerFocusRequestId: 0,
   })
@@ -305,6 +311,42 @@ describe.each([
     expect(textarea.selectionStart).toBe(4)
     expect(textarea.selectionEnd).toBe(8)
     otherInput.remove()
+  })
+
+  it('defers automatic RAF focus to compact navigation but preserves desktop and explicit focus', () => {
+    let frame: FrameRequestCallback | undefined
+    vi.spyOn(window, 'requestAnimationFrame').mockImplementation(callback => {
+      frame = callback
+      return 17
+    })
+    vi.spyOn(window, 'cancelAnimationFrame').mockImplementation(() => undefined)
+    composerState.activeChatId = 'chat-1'
+
+    const first = render(<ComposerPanel inline />)
+    const trigger = document.createElement('button')
+    trigger.className = 'compact-navigation-toggle'
+    document.body.append(trigger)
+    trigger.focus()
+    act(() => frame?.(0))
+    expect(document.activeElement).toBe(trigger)
+    first.unmount()
+    trigger.remove()
+
+    composerState.composerFocusRequestId = 1
+    frame = undefined
+    const explicit = render(<ComposerPanel inline />)
+    const textarea = screen.getByTestId('chat-input')
+    expect(document.activeElement).toBe(textarea)
+    act(() => frame?.(0))
+    expect(document.activeElement).toBe(textarea)
+    explicit.unmount()
+
+    composerState.composerFocusRequestId = 0
+    frame = undefined
+    render(<ComposerPanel inline />)
+    const desktopTextarea = screen.getByTestId('chat-input')
+    act(() => frame?.(0))
+    expect(document.activeElement).toBe(desktopTextarea)
   })
 })
 
@@ -1207,6 +1249,19 @@ describe('ComposerPanel with a pending image after a model switch', () => {
     expect(actionsMock.handleSendAgentMessage).toHaveBeenCalledTimes(2)
   })
 
+  it('sends the exact workspace chat-tab owner with its draft', () => {
+    composerState.workspaceChatTabId = 'chat-owner-a'
+    draftState.value = 'gfs://main/0123456789abcdef0123456789abcdef'
+    render(<ComposerPanel inline />)
+
+    fireEvent.click(screen.getByTestId('send-button'))
+
+    expect(actionsMock.handleSendAgentMessage).toHaveBeenCalledWith(
+      'gfs://main/0123456789abcdef0123456789abcdef',
+      'chat-owner-a'
+    )
+  })
+
   it('renders the pending image chip and dispatches removal with its id', () => {
     render(<ComposerPanel inline />)
 
@@ -1296,6 +1351,7 @@ describe('ComposerPanel failed-send recovery actions', () => {
   it('offers explicit recovery and dispatch and routes each action to the controller', () => {
     composerState.failedAgentSend = failedSend
     composerState.agentError = 'Sending failed'
+    composerState.workspaceChatTabId = 'owner-tab'
     render(<ComposerPanel inline />)
 
     expect(screen.getByText('Sending failed')).toBeTruthy()
@@ -1303,6 +1359,7 @@ describe('ComposerPanel failed-send recovery actions', () => {
 
     fireEvent.click(screen.getByRole('button', { name: 'Recover input' }))
     expect(actionsMock.handleRecoverFailedAgentSend).toHaveBeenCalledTimes(1)
+    expect(actionsMock.handleRecoverFailedAgentSend).toHaveBeenCalledWith('owner-tab')
     expect(actionsMock.handleDiscardFailedAgentSend).not.toHaveBeenCalled()
 
     fireEvent.click(screen.getByRole('button', { name: 'Discard failed input' }))
@@ -1373,6 +1430,46 @@ describe('ComposerPanel document attachments (#678)', () => {
   // A ZIP local-file header: bytes the agent has no reader for.
   const zipBytes = new Uint8Array([0x50, 0x4b, 0x03, 0x04, ...new Array(60).fill(0)])
   const pdfBytes = new TextEncoder().encode('%PDF-1.4\n1 0 obj\n<<>>\nendobj\n%%EOF\n')
+  const DOCX_MEDIA_TYPE = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+  const XLSX_MEDIA_TYPE = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+
+  /**
+   * Minimal valid Office ZIP structure. The classifier reads entry names and
+   * does not inflate contents, so empty entries are enough for a chip fixture.
+   */
+  function officeBytes(entryName: string): Uint8Array<ArrayBuffer> {
+    const name = new TextEncoder().encode(entryName)
+    const local = new Uint8Array(30 + name.length)
+    const localView = new DataView(local.buffer)
+    localView.setUint32(0, 0x04034b50, true)
+    localView.setUint16(4, 20, true)
+    localView.setUint16(26, name.length, true)
+    local.set(name, 30)
+
+    const central = new Uint8Array(46 + name.length)
+    const centralView = new DataView(central.buffer)
+    centralView.setUint32(0, 0x02014b50, true)
+    centralView.setUint16(4, 20, true)
+    centralView.setUint16(6, 20, true)
+    centralView.setUint16(28, name.length, true)
+    // Offset of the entry's local header, which starts the archive.
+    centralView.setUint32(42, 0, true)
+    central.set(name, 46)
+
+    const eocd = new Uint8Array(22)
+    const eocdView = new DataView(eocd.buffer)
+    eocdView.setUint32(0, 0x06054b50, true)
+    eocdView.setUint16(8, 1, true)
+    eocdView.setUint16(10, 1, true)
+    eocdView.setUint32(12, central.length, true)
+    eocdView.setUint32(16, local.length, true)
+
+    const bytes = new Uint8Array(local.length + central.length + eocd.length)
+    bytes.set(local)
+    bytes.set(central, local.length)
+    bytes.set(eocd, local.length + central.length)
+    return bytes
+  }
 
   function notesFile() {
     return readyFile('file-1', 'notes.txt', notesBytes, 'text/plain')
@@ -1472,6 +1569,111 @@ describe('ComposerPanel document attachments (#678)', () => {
       'archive.zip is attached, but the agent has no reader for this kind of file.'
     )
     expect(sendButton().disabled).toBe(false)
+  })
+
+  it('does not warn for a PDF the classifier can read', async () => {
+    const report = await readyFile('file-6', 'report.pdf', pdfBytes, 'application/pdf')
+    const archive = await readyFile('file-4', 'archive.zip', zipBytes, 'application/zip')
+    expect(report.status === 'ready' && report.classification.reader).toBe('pdf')
+    expect(archive.status === 'ready' && archive.classification.reader).toBe('none')
+    composerState.composerFileAttachments = [report, archive]
+    render(<ComposerPanel inline />)
+
+    const chips = screen.getAllByTestId('composer-file-chip')
+    expect(chips).toHaveLength(2)
+    expect(chips[0]?.textContent).toContain('report.pdf')
+    // The class is rendered independently of the filename token.
+    expect(chips[0]?.querySelector('.composer-attachment-chip-meta')?.textContent).toBe(
+      '35 B · pdf'
+    )
+    // Witness that the status branch is live: the unreadable twin renders it.
+    const statuses = screen.getAllByRole('status')
+    expect(statuses).toHaveLength(1)
+    expect(statuses[0]?.textContent).toContain('archive.zip is attached')
+  })
+
+  it('does not warn for an XLSX the classifier can read', async () => {
+    const workbook = await readyFile(
+      'file-7',
+      'q3.xlsx',
+      officeBytes('xl/workbook.xml'),
+      XLSX_MEDIA_TYPE
+    )
+    const archive = await readyFile('file-4', 'archive.zip', zipBytes, 'application/zip')
+    expect(workbook.status === 'ready' && workbook.classification.reader).toBe('xlsx')
+    expect(archive.status === 'ready' && archive.classification.reader).toBe('none')
+    composerState.composerFileAttachments = [workbook, archive]
+    render(<ComposerPanel inline />)
+
+    const chips = screen.getAllByTestId('composer-file-chip')
+    expect(chips).toHaveLength(2)
+    expect(chips[0]?.textContent).toContain('q3.xlsx')
+    // The class is rendered independently of the filename token.
+    expect(chips[0]?.querySelector('.composer-attachment-chip-meta')?.textContent).toBe(
+      '128 B · xlsx'
+    )
+    // Witness that the status branch is live: the unreadable twin renders it.
+    const statuses = screen.getAllByRole('status')
+    expect(statuses).toHaveLength(1)
+    expect(statuses[0]?.textContent).toContain('archive.zip is attached')
+  })
+
+  it('keeps the no-reader warning for a PDF built by an older classifier', async () => {
+    const report = await readyFile('file-8', 'report.pdf', pdfBytes, 'application/pdf')
+    if (report.status !== 'ready') throw new Error('expected the PDF fixture to read')
+    const legacyReport = {
+      ...report,
+      classification: { ...report.classification, reader: 'none' as const },
+    }
+    composerState.composerFileAttachments = [legacyReport]
+    render(<ComposerPanel inline />)
+
+    const chip = screen.getByTestId('composer-file-chip')
+    expect(chip.textContent).toContain('report.pdf')
+    expect(chip.textContent).toContain('No reader available')
+    expect(screen.getByRole('status').textContent).toBe(
+      'report.pdf is attached, but the agent has no reader for this kind of file.'
+    )
+  })
+
+  it('keeps the no-reader warning for DOCX', async () => {
+    const letter = await readyFile(
+      'file-9',
+      'letter.docx',
+      officeBytes('word/document.xml'),
+      DOCX_MEDIA_TYPE
+    )
+    expect(letter.status === 'ready' && letter.classification.reader).toBe('none')
+    composerState.composerFileAttachments = [letter]
+    render(<ComposerPanel inline />)
+
+    const chip = screen.getByTestId('composer-file-chip')
+    expect(chip.textContent).toContain('letter.docx')
+    expect(chip.textContent).toContain('No reader available')
+    expect(screen.getByRole('status').textContent).toBe(
+      'letter.docx is attached, but the agent has no reader for this kind of file.'
+    )
+  })
+
+  it('fails closed when a reader value is unknown', async () => {
+    const report = await readyFile('file-10', 'report.pdf', pdfBytes, 'application/pdf')
+    if (report.status !== 'ready') throw new Error('expected the PDF fixture to read')
+    const futureReader = {
+      ...report,
+      classification: {
+        ...report.classification,
+        reader: 'future-reader' as 'pdf',
+      },
+    }
+    composerState.composerFileAttachments = [futureReader]
+    render(<ComposerPanel inline />)
+
+    const chip = screen.getByTestId('composer-file-chip')
+    expect(chip.textContent).toContain('report.pdf')
+    expect(chip.textContent).toContain('No reader available')
+    expect(screen.getByRole('status').textContent).toBe(
+      'report.pdf is attached, but the agent has no reader for this kind of file.'
+    )
   })
 
   it('warns when the bytes do not match the name or type', async () => {

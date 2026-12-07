@@ -8,16 +8,20 @@ import { useAuth } from '@components/AuthContext'
 import { Button } from '@components/Button'
 import { TextInput } from '@components/TextInput'
 import { PROFILE_ROUTES } from '@constants/routes'
+import { getOidcSignInMethod } from '@lib/api'
+import type { OidcSignInMethod } from '@/app/types/api'
 import type { LoginPanelProps } from './types'
 
 export function LoginPanel({
   description = 'Sign in with your Evenfire account credentials.',
+  returnTo,
 }: LoginPanelProps) {
-  const { login } = useAuth()
+  const { login, signOutIncomplete, signOutPending, retrySignOut } = useAuth()
   const [email, setEmail] = useState('')
   const [password, setPassword] = useState('')
   const [error, setError] = useState('')
   const [isSubmitting, setIsSubmitting] = useState(false)
+  const [oidcMethod, setOidcMethod] = useState<OidcSignInMethod | null>(null)
   const forgotPasswordHref = PROFILE_ROUTES.forgotPassword({
     email: email.trim().toLowerCase(),
   })
@@ -25,6 +29,16 @@ export function LoginPanel({
   useEffect(() => {
     const queryEmail = new URLSearchParams(window.location.search).get('email')
     if (queryEmail) setEmail(queryEmail.trim().toLowerCase())
+  }, [])
+
+  useEffect(() => {
+    let cancelled = false
+    void getOidcSignInMethod().then(method => {
+      if (!cancelled) setOidcMethod(method)
+    })
+    return () => {
+      cancelled = true
+    }
   }, [])
 
   async function handleLogin(event: FormEvent<HTMLFormElement>) {
@@ -91,11 +105,32 @@ export function LoginPanel({
               {isSubmitting ? 'Signing in...' : 'Sign in'}
             </Button>
           </form>
+          {oidcMethod ? (
+            <form className="cu-auth-oidc-form" method="post" action={PROFILE_ROUTES.oidcStart}>
+              {returnTo ? <input type="hidden" name="returnTo" value={returnTo} /> : null}
+              <Button type="submit" variant="secondary" className="cu-btn--block">
+                Continue with {oidcMethod.label}
+              </Button>
+            </form>
+          ) : null}
           <Link className="text-link cu-auth-secondary-link" href={forgotPasswordHref}>
             Forgot password
           </Link>
         </div>
       </div>
+
+      {signOutIncomplete ? (
+        <div className="cu-banner cu-banner--error cu-login-error" role="alert">
+          <p>
+            Sign-out is not complete. The server could not confirm it, and this browser could not
+            save the sign-out, so this session may come back after a reload or stay active in other
+            Profile tabs.
+          </p>
+          <Button variant="secondary" onClick={retrySignOut} disabled={signOutPending}>
+            Retry sign-out
+          </Button>
+        </div>
+      ) : null}
 
       {error ? <div className="cu-banner cu-banner--error cu-login-error">{error}</div> : null}
     </main>

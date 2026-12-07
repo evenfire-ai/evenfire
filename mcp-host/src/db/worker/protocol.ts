@@ -32,6 +32,12 @@ export interface SessionRow {
    *  shape because a row built before the first write (or by a fixture) has no
    *  value; readers normalize `undefined` to the column default 0. */
   model_selection_revision?: number
+  /** Migration 018 — JSON array of `{ tool, userId }` denials. NULL if none. */
+  denied_tools?: string | null
+  /** Migration 019 — stored approval mode (`manual`, `auto`, or `allow_all`). */
+  approval_mode?: string | null
+  /** Migration 020 — live verified linked user ID for external channel sessions. */
+  linked_user_id?: string | null
   system_prompt_stable_hash: string | null
   parent_session_id: string | null
   started_at: number
@@ -160,7 +166,7 @@ export interface PersistedSessionSummary {
   // suspension into a generic approval.
   pending_approval: Pick<
     PendingApprovalRow,
-    'request_id' | 'tool_name' | 'reason' | 'mcp_server_name'
+    'request_id' | 'tool_name' | 'reason' | 'mcp_server_name' | 'authorization_scope'
   > | null
 }
 
@@ -169,7 +175,7 @@ export interface PersistedSessionMessagePage {
   messages: MessageRow[]
   pending_approval: Pick<
     PendingApprovalRow,
-    'request_id' | 'tool_name' | 'reason' | 'mcp_server_name'
+    'request_id' | 'tool_name' | 'reason' | 'mcp_server_name' | 'authorization_scope'
   > | null
   total_turns: number
   first_turn_number: number | null
@@ -197,6 +203,52 @@ export interface SearchMessageRow {
   role: string
 }
 
+/**
+ * Migration 020 — durable channel attachment record keyed by
+ * `(session_key, linked_user_id)`. Timestamps are UNIX epoch seconds (REAL),
+ * matching `sessions.started_at`, `messages.timestamp`, and `pending_approvals`.
+ */
+export interface RetainedChannelAttachmentRow {
+  attachment_id: string
+  session_key: string
+  linked_user_id: string
+  provider_event_id: string
+  provider_attachment_id: string
+  storage_rel_path: string
+  sha256: string
+  byte_length: number
+  file_reference_json: string
+  width: number | null
+  height: number | null
+  visual_valid: 0 | 1
+  created_at: number
+  expires_at: number
+  status: 'ready' | 'expired' | 'deleted'
+}
+
+export interface InsertChannelAttachmentResult {
+  record: RetainedChannelAttachmentRow
+  deduplicated: boolean
+  replacedStorageRelPath?: string
+}
+
+export interface SweptChannelAttachmentRef {
+  attachment_id: string
+  storage_rel_path: string
+}
+
+/** X703: one stored channel attachment row, as the boot inventory reads it. */
+export interface ChannelAttachmentInventoryRow {
+  storage_rel_path: string
+  linked_user_id: string
+  byte_length: number
+}
+
+export interface EndObsoleteApprovalSessionResult {
+  ended: boolean
+  sessionId: string | null
+}
+
 // ─── In-memory shape returned by reconstruct helpers ──────────────────
 
 export interface RehydratedSnapshot {
@@ -216,8 +268,6 @@ export type WorkerOp =
       kind: 'update_session_state'
       sessionId: string
       state: string
-      endedAt?: number | null
-      endReason?: string | null
       /**
        * D.1 — undefined = keep current active_task_id (COALESCE),
        * a string = set it, null = clear it (dedicated statement).
@@ -225,6 +275,13 @@ export type WorkerOp =
       activeTaskId?: string | null
       /** undefined = keep, string = set, null = clear. */
       activeTraceContext?: string | null
+      /** undefined = keep. A JSON array (including "[]") replaces the column. */
+      deniedToolsJson?: string | null
+      /**
+       * Consume this pending approval in the SAME transaction, so a resolved
+       * decision never commits without its session/denial outcome (or vice versa).
+       */
+      deletePendingRequestId?: string
     }
   | { kind: 'reap_processing_sessions'; nowEpoch: number; chunkSize?: number }
   | {
@@ -256,6 +313,12 @@ export type WorkerOp =
       provider: string
       model: string
       expectedRevision?: number
+    }
+  | {
+      /** Durable `sessions.approval_mode` write. The stored value only. */
+      kind: 'update_session_approval_mode'
+      sessionId: string
+      approvalMode: string
     }
   | {
       /** Spec 15 Fase B — overwrite the user-set session title (rename). Unlike
@@ -321,7 +384,7 @@ export type WorkerOp =
     }
   | { kind: 'load_all_pending_approvals' }
   | { kind: 'sweep_expired'; nowEpoch: number; ttlSeconds: number }
-  | { kind: 'fts_search'; query: string; limit: number; userId?: string }
+  | { kind: 'fts_search'; query: string; limit: number; userId?: string; linkedUserId?: string }
   | {
       kind: 'fts_search_messages'
       query: string
@@ -329,6 +392,38 @@ export type WorkerOp =
       channelType?: string
       since?: string
       limit: number
+      linkedUserId?: string
+    }
+  | { kind: 'insert_channel_attachment'; payload: RetainedChannelAttachmentRow }
+  | {
+      kind: 'list_active_channel_attachments'
+      sessionKey: string
+      linkedUserId: string
+      /** X402: maximum rows returned, newest first. */
+      limit: number
+      nowEpoch: number
+    }
+  | {
+      kind: 'get_channel_attachment_for_owner'
+      attachmentId: string
+      sessionKey: string
+      linkedUserId: string
+      nowEpoch: number
+    }
+  | {
+      kind: 'sweep_expired_channel_attachments'
+      nowEpoch: number
+      limit?: number
+    }
+  | {
+      kind: 'list_channel_attachment_inventory'
+    }
+  | {
+      kind: 'end_obsolete_approval_session'
+      sessionId?: string
+      sessionKey?: string
+      endedAt: number
+      endReason: string
     }
   /** Deletes at most `limit` rows; the caller repeats until a batch deletes nothing. */
   | { kind: 'sweep_closed_sessions'; cutoffEpoch: number; limit: number }
@@ -382,6 +477,7 @@ export function isWriteOp(op: WorkerOp): boolean {
     case 'update_session_counters':
     case 'update_session_prompt_stable_hash':
     case 'update_session_model_selections':
+    case 'update_session_approval_mode':
     case 'update_session_title':
     case 'insert_message':
     case 'persist_turn_boundary':
@@ -392,6 +488,9 @@ export function isWriteOp(op: WorkerOp): boolean {
     case 'reap_awaiting_approval_sessions':
     case 'sweep_expired':
     case 'sweep_closed_sessions':
+    case 'insert_channel_attachment':
+    case 'sweep_expired_channel_attachments':
+    case 'end_obsolete_approval_session':
       return true
     default:
       return false

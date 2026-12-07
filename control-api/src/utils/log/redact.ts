@@ -4,8 +4,18 @@ export const TOKEN_LEAK_REDACT_PATHS: readonly string[] = [
   'req.headers.cookie',
   "req.headers['x-service-token']",
   "req.headers['x-user-session-token']",
+  "req.headers['x-evenfire-action-delegation']",
   'headers.authorization',
+  "headers['x-evenfire-action-delegation']",
   'headers.cookie',
+  // Host edge assertion (300 s RS256 credential): the rpc-access connection field,
+  // the action checkpoint field, and the header rpc-proxy forwards it in.
+  'edgeAssertion',
+  'hostEdgeAssertion',
+  '*.edgeAssertion',
+  '*.hostEdgeAssertion',
+  "req.headers['x-clerum-edge-assertion']",
+  "headers['x-clerum-edge-assertion']",
   'token',
   'accessToken',
   'access_token',
@@ -39,13 +49,34 @@ export const TOKEN_LEAK_REDACT_PATHS: readonly string[] = [
   '*.access_token',
   '*.refresh_token',
   '*.id_token',
+  // The invitation link's bearer token, which an OIDC sign-in started from
+  // that link posts in its request body. `*.` reaches one level only, so a
+  // logged request's body needs its own path.
+  'invitationToken',
+  '*.invitationToken',
+  'body.invitationToken',
+  'req.body.invitationToken',
+  // The same link token as the invitation routes read it: `req.params.token`
+  // and `req.body.token`. The top-level `token` entry above does not reach
+  // into a logged body or request.
+  'body.token',
+  'req.body.token',
+  'req.params.token',
 ]
 
 /** Asserted by unit tests so redactions can grow but never shrink. */
 export const REQUIRED_REDACT_PATHS: readonly string[] = [
   'req.headers.authorization',
+  'edgeAssertion',
+  'hostEdgeAssertion',
+  '*.edgeAssertion',
+  '*.hostEdgeAssertion',
+  "req.headers['x-clerum-edge-assertion']",
+  "headers['x-clerum-edge-assertion']",
   "req.headers['x-service-token']",
+  "req.headers['x-evenfire-action-delegation']",
   'headers.authorization',
+  "headers['x-evenfire-action-delegation']",
   'accessToken',
   'access_token',
   'refreshToken',
@@ -74,4 +105,11 @@ export const REQUIRED_REDACT_PATHS: readonly string[] = [
   '*.access_token',
   '*.refresh_token',
   '*.id_token',
+  'invitationToken',
+  '*.invitationToken',
+  'body.invitationToken',
+  'req.body.invitationToken',
+  'body.token',
+  'req.body.token',
+  'req.params.token',
 ]

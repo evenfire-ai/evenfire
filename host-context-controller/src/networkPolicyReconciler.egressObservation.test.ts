@@ -8,6 +8,7 @@ import type { EgressBinding, McpServerCRD, McpServerCrdStatus } from './types'
 vi.mock('./config', () => ({
   config: {
     namespace: 'mcp-server',
+    k8sRequestTimeoutMs: 30_000,
     controlPlaneNamespace: 'control-plane',
     hostNamespace: 'mcp-host',
     rpcProxyNamespace: 'rpc-proxy',
@@ -39,7 +40,6 @@ function fixture(bindings: EgressBinding[]) {
     uid: 'server-uid',
     generation: 7,
     spec: {
-      contextRef: 'dev',
       image: 'observation:1',
       transport: { type: 'streamableHttp', port: 3000 },
       egressBindings: bindings,

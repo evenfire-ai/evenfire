@@ -29,6 +29,7 @@ const resolve4Mock = vi.mocked(dns.resolve4) as unknown as Mock
 vi.mock('./config', () => ({
   config: {
     namespace: 'mcp-server',
+    k8sRequestTimeoutMs: 30_000,
     controlPlaneNamespace: 'control-plane',
     hostNamespace: 'mcp-host',
     rpcProxyNamespace: 'rpc-proxy',
@@ -157,7 +158,6 @@ describe('R1-B1 regression: DNS timeout must fail-static (freeze), not prune', (
       name: 'frozen-mcp',
       namespace: 'mcp-server',
       spec: {
-        contextRef: 'dev',
         image: 'frozen:latest',
         transport: { type: 'streamableHttp', url: 'http://frozen:3000', port: 3000 },
         egressBindings: [{ dns: 'api.example.com', port: 443 }],

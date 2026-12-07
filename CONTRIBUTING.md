@@ -5,8 +5,8 @@ Thanks for your interest! evenfire is **open source** under the
 
 ## Set up
 
-- **Node.js 24.22.1 or a later Node 24 patch.** `.nvmrc` pins `24.22.1`, most services declare
-  `"node": ">=24.22.1"`, `desktop-app` declares `^24.22.1`, and CI reads `.nvmrc`.
+- **Node.js 24.22.3 or a later Node 24 patch.** `.nvmrc` pins `24.22.3`, most services declare
+  `"node": ">=24.22.3"`, `desktop-app` declares `^24.22.3`, and CI reads `.nvmrc`.
 - Install dependencies across the repo:
 
   ```bash
@@ -38,12 +38,12 @@ their build fails with "Cannot find module '@clerum/workflow-runtime-core'".
 
 From the repo root:
 
-| Command                | What it does                                                                                                  |
-| ---------------------- | ------------------------------------------------------------------------------------------------------------- |
-| `make test-unit-all`   | Checks the local service list against the CI matrix, then runs `npm test` in each service in `TEST_SERVICES`. |
-| `npm run format`       | Runs Prettier with `--write` over the projects and root files listed in `scripts/prettier/paths.mjs`.         |
-| `npm run format:check` | Same, with `--check`. Use it to see what the pre-commit hook would change.                                    |
-| `npm run style-rules`  | Runs the repo's frontend style rules (see [scripts/style-rules](scripts/style-rules/README.md)).              |
+| Command                | What it does                                                                                                                        |
+| ---------------------- | ----------------------------------------------------------------------------------------------------------------------------------- |
+| `make test-unit-all`   | Checks the local service list against the CI matrix and sharded test jobs, then runs `npm test` in each service in `TEST_SERVICES`. |
+| `npm run format`       | Runs Prettier with `--write` over the projects and root files listed in `scripts/prettier/paths.mjs`.                               |
+| `npm run format:check` | Same, with `--check`. Use it to see what the pre-commit hook would change.                                                          |
+| `npm run style-rules`  | Runs the repo's frontend style rules (see [scripts/style-rules](scripts/style-rules/README.md)).                                    |
 
 To run `mcp-host` on its own without Kubernetes, see
 [Single-service dev mode](docs/get-started/dev-mode.md). Dev mode is for
@@ -58,11 +58,7 @@ green for every changed service. PRs without tests may be closed.
 
 `core.hooksPath` is `.githooks`:
 
-- **pre-commit** runs `npm run version:staged`, then `npm run format:staged`,
-  then `npm run style-rules:staged`.
-  - `version:staged` bumps the patch version in the `package.json` of each
-    package (from `packageRoots` in `scripts/prettier/paths.mjs`) whose files
-    you staged.
+- **pre-commit** runs `npm run format:staged`, then `npm run style-rules:staged`.
   - `format:staged` runs Prettier on your staged files that fall inside the
     Prettier targets in `scripts/prettier/paths.mjs`.
   - `style-rules:staged` checks staged frontend files against the style rules.
@@ -71,24 +67,27 @@ green for every changed service. PRs without tests may be closed.
   [Conventional Commits](https://www.conventionalcommits.org/), for example
   `fix(mcp-host): ...` or `docs: ...`. Body line length is not limited.
 
-### The pre-commit hook may edit your commit
-
-Two behaviours surprise people:
-
-- **Your commit can gain files you did not stage.** Changing source under
-  `external-rest-api/` or `rpc-proxy/` bumps that package's `package.json`
-  patch version, and because `external-rest-api/src/releaseManifest.ts`
-  declares those versions, the manifest is regenerated and staged to match.
-  That is intended: CI rejects a manifest that disagrees with the packages.
-  `desktop-app` is deliberately exempt — its version is the release version,
-  set only by `scripts/release/prepare-release.mjs`.
-- **A commit can be refused while `releaseManifest.ts` has unstaged changes**,
-  even if your commit is unrelated to it. The hook will not regenerate a file
-  you are mid-edit on. Stage or discard that file and commit again.
-
 Every refusal names the file and the fix. If you need to bypass the hook to
-get unstuck, say so in the PR rather than leaving it silent. The two release
-validators run in CI and will catch what the hook would have.
+get unstuck, say so in the PR rather than leaving it silent.
+
+### Do not change service versions in a feature PR
+
+The hook does not touch `package.json` versions. Each service's `version`
+(its service counter) is raised once per release by
+`scripts/release/prepare-release.mjs`, not by feature commits, and
+`external-rest-api/src/releaseManifest.ts` is regenerated there too. The
+required version check on pull requests into `dev` fails with
+`<service>/package.json version changed … outside a release preparation` if
+your branch changes a service counter, and also if a counter goes down. To fix
+it, reset the version rather than bumping it:
+
+```bash
+(cd <service> && npm version --no-git-tag-version <version on dev>)
+```
+
+For `external-rest-api` and `rpc-proxy`, also restore
+`external-rest-api/src/releaseManifest.ts` with `git checkout <dev sha> -- external-rest-api/src/releaseManifest.ts`.
+See [Releases and upgrades](docs/deploy/releases-and-upgrades.md).
 
 ## Branches and pull requests
 
@@ -99,22 +98,44 @@ validators run in CI and will catch what the hook would have.
 - Open pull requests against **`dev`**, the integration branch. `main` is the
   release branch; changes reach it when `dev` is promoted.
 - CI (`.github/workflows/ci-public.yml`) builds, tests and typechecks every
-  service in its matrix on each pull request.
+  service on each pull request. Most services run as legs of its `test`
+  matrix. desktop-app, mcp-host and control-api run their tests in shard jobs
+  behind one gate job each, which carries the service's
+  `Build / test / typecheck (<service>)` check.
+- Pull requests that touch `desktop-app` also run the desktop suite a second
+  time with a stall after every React Scheduler task
+  (`.github/workflows/desktop-scheduler-stall.yml`). It catches tests that read
+  an effect's result before the effect has run. Those tests otherwise fail
+  only now and then. See "Tests that read an effect too early" in
+  [desktop-app/README.md](desktop-app/README.md).
+- CI also runs three dependency checks; none is a required check. `npm audit`
+  checks every lockfile against a reviewed baseline on every pull request. A
+  check of the React copy bundled inside `next` and a Trivy scan of the
+  Next.js app images run from
+  `.github/workflows/side-next-app-supply-chain.yml`: on a pull request only
+  when it changes the Next.js apps or their other inputs, and in full on every
+  push to `dev` and `main`. Lockfile scanners cannot see the React inside
+  `next`. See [dependency scanning](docs/testing/dependency-scanning.md) for
+  why, and for what to do when one of these checks fails.
 
 ## Desktop App (Electron)
 
-If Electron's `postinstall` is skipped, `npm ci` still exits successfully but
-the Electron runtime is never downloaded. The failure then shows up later as a
-test error that looks like a product bug. For any `desktop-app` work:
+Electron 42 and later do not download the runtime in a `postinstall` script.
+`npm ci` installs only the `electron` package; the runtime is downloaded the
+first time `require('electron')` resolves. A missing or failed download then
+shows up later as a test error that looks like a product bug. For any
+`desktop-app` work:
 
 1. Use Node 24.
-2. Run `npm ci` **without** `--ignore-scripts`.
+2. Run `npm ci` **without** `--ignore-scripts` (keytar, esbuild and the macOS
+   DMG tooling still build in lifecycle scripts).
 3. Run `npm run verify:electron` and confirm it passes before you trust any
-   test or build result.
+   test or build result. It downloads the runtime if it is missing and fails
+   unless `electron` resolves to an executable.
 
 If the check reports `Electron failed to install correctly`, switch to Node 24,
-repair `node_modules`, and reinstall. Do not set
-`ELECTRON_SKIP_BINARY_DOWNLOAD` or point Electron at an unverified binary.
+delete `desktop-app/node_modules/electron`, rerun `npm ci`, and rerun the
+check. Do not point `ELECTRON_OVERRIDE_DIST_PATH` at an unverified binary.
 
 ## Validating against a cluster
 

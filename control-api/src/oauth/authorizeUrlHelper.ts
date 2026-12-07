@@ -15,6 +15,7 @@ import {
   getOAuthProviderAdapter,
   isKnownOAuthProvider,
 } from './providers.js'
+import { resolveExactRecipeOAuthClient } from './recipeOAuthClient.js'
 import { type SignStateInput, signOAuthState } from './state.js'
 
 /**
@@ -69,6 +70,11 @@ export type BuildAuthorizeUrlInput =
   | (BuildAuthorizeUrlCommonInput & {
       subjectKind: 'mcp'
       mcpServerName: string
+      /**
+       * The Context a context-scope consent was validated for. Signed into the
+       * state so the callback creates the grant for exactly that Context.
+       */
+      contextId?: string
     })
 
 export interface BuildAuthorizeUrlDeps {
@@ -111,10 +117,9 @@ export async function buildAuthorizeUrl(
     const decl = subject.decl
     if (decl.id !== input.oauthClientId) return { kind: 'unknown_oauth_client' }
 
-    // The state binds the initiating user + the server; grant-scope routing is
-    // resolved authoritatively on the callback, so the mcp state is per-user
-    // shaped regardless of grantScope (context binding is authoritative via
-    // spec.contextRef, not carried here).
+    // The state binds the initiating user, the server and, for a context-scope
+    // consent, the Context the caller validated; the grant scope itself is read
+    // again from the CR on the callback.
     return mintAuthorizeUrl(decl, subject.namespace, input, deps, {
       subjectKind: 'mcp',
       mcpServerName: input.mcpServerName,
@@ -122,6 +127,7 @@ export async function buildAuthorizeUrl(
       oauthClientId: input.oauthClientId,
       grantKind: input.grantKind,
       background: input.background ?? false,
+      ...(input.contextId !== undefined ? { contextId: input.contextId } : {}),
     })
   }
 
@@ -135,7 +141,7 @@ export async function buildAuthorizeUrl(
   }
   if (!recipe) return { kind: 'recipe_not_found' }
 
-  const decl = recipe.spec?.oauthClients?.find(c => c.id === input.oauthClientId)
+  const decl = resolveExactRecipeOAuthClient(recipe, input.oauthClientId)
   if (!decl) return { kind: 'unknown_oauth_client' }
 
   return mintAuthorizeUrl(decl, input.recipeNamespace, input, deps, {

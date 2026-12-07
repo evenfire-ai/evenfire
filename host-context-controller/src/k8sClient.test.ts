@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import * as http from 'http'
 import { externalEgressResyncDelayMs } from './externalEgressConvergenceCoordinator'
 import { HostFleetReconcileError } from './hostReconciler'
-import { HostK8sRequestTimeoutError } from './k8s/hostK8sApiClient'
+import { K8sRequestTimeoutError } from './k8s/k8sRequestDeadline'
 import {
   McpServerWatcher,
   createMcpAuthorizationStore,
@@ -34,6 +34,22 @@ function deferred<T = void>(): {
     reject = rej
   })
   return { promise, resolve, reject }
+}
+
+type LoggedLine = {
+  level?: string
+  svc?: string
+  msg?: string
+  err?: { name?: string; message?: string }
+  [field: string]: unknown
+}
+
+/** Parse the structured hccLogger lines a console spy received (one JSON object per call). */
+function loggedLines(spy: { mock: { calls: unknown[][] } }): LoggedLine[] {
+  return spy.mock.calls
+    .map(call => call[0])
+    .filter((line): line is string => typeof line === 'string' && line.startsWith('{'))
+    .map(line => JSON.parse(line) as LoggedLine)
 }
 
 async function flushMicrotasks(turns = 8): Promise<void> {
@@ -225,7 +241,6 @@ function seedNetworkPolicyPassInventory(watcher: McpServerWatcher): void {
     name: 'stale-server',
     namespace: 'mcp-server',
     spec: {
-      contextRef: 'stale-context',
       image: 'clerum/stale-server:v1',
       transport: { type: 'streamableHttp' as const, port: 3000 },
     },
@@ -289,6 +304,8 @@ const mockConfig = vi.hoisted(() => ({
   port: 8081,
   runtimeNamespaces: ['mcp-server', 'mcp-host', 'sandbox-recipes', 'rpc-proxy'],
   hostK8sRequestTimeoutMs: 30_000,
+  k8sRequestTimeoutMs: 30_000,
+  netPolPassHardLimitMs: 1_800_000,
   hostResyncIntervalSec: 0,
   netPolResyncIntervalSec: 0,
   netPolDefaultsResyncIntervalSec: 0,
@@ -377,12 +394,24 @@ vi.mock('./reconciler', () => ({
     hasIncompleteReconciliation() {
       return false
     }
+    hasSecretChangeEvidence() {
+      return false
+    }
+    namesAwaitingExternalChange() {
+      return []
+    }
+    rolloutObservationRequiresReconcile() {
+      return false
+    }
+    probeSecretAccess = vi.fn()
+    recordSecretChangeEvidence = vi.fn()
     fullReconcile = mocks.serverFullReconcile
     reconcile = vi.fn()
     reconcileDelete = vi.fn()
     getStatus = vi.fn()
     setInventoryAuthority = vi.fn()
     setResolveCurrentServer = vi.fn()
+    setIncompleteReconciliationListener = vi.fn()
   },
 }))
 
@@ -1260,8 +1289,11 @@ describe('McpServerWatcher startup', () => {
       expect(hostReconciler.reconcile).not.toHaveBeenCalled()
       expect(hostReconciler.patchChannelReaderRevisionAnnotation).not.toHaveBeenCalled()
       expect(hostReconciler.reconcileChannelReaderRevision).not.toHaveBeenCalled()
-      expect(warnSpy).toHaveBeenCalledWith(
-        '[K8s] Deferring CommunicationChannel Secret "channels/bootstrap-channel-secret" Host convergence; CommunicationChannel cache is not authoritative'
+      expect(loggedLines(warnSpy)).toContainEqual(
+        expect.objectContaining({
+          level: 'warn',
+          msg: '[K8s] Deferring CommunicationChannel Secret "channels/bootstrap-channel-secret" Host convergence; CommunicationChannel cache is not authoritative',
+        })
       )
       expect((watcher as any).hostCacheRecoveryTimer).not.toBeNull()
     } finally {
@@ -1415,9 +1447,15 @@ describe('McpServerWatcher startup', () => {
       try {
         await expect(watcher.start()).resolves.toBeUndefined()
 
-        expect(errorSpy).toHaveBeenCalledWith(
-          `[K8s] Initial ${kind} inventory is unavailable; HCC remains unready while in-process recovery continues:`,
-          expect.objectContaining({ message: `${failingPlural} inventory unavailable` })
+        expect(loggedLines(errorSpy)).toContainEqual(
+          expect.objectContaining({
+            level: 'error',
+            msg: `[K8s] Initial ${kind} inventory is unavailable; HCC remains unready while in-process recovery continues:`,
+            err: expect.objectContaining({
+              name: 'Error',
+              message: `${failingPlural} inventory unavailable`,
+            }),
+          })
         )
         expect(watcher.isReadinessInventoryAuthoritative()).toBe(false)
         expect((watcher as any)[recoveryTimerField]).not.toBeNull()
@@ -1453,9 +1491,15 @@ describe('McpServerWatcher startup', () => {
       try {
         await expect(watcher.start()).resolves.toBeUndefined()
 
-        expect(errorSpy).toHaveBeenCalledWith(
-          `[K8s] Initial ${kind} inventory is unavailable; HCC remains unready while in-process recovery continues:`,
-          expect.objectContaining({ message: `${kind} snapshot missing resourceVersion` })
+        expect(loggedLines(errorSpy)).toContainEqual(
+          expect.objectContaining({
+            level: 'error',
+            msg: `[K8s] Initial ${kind} inventory is unavailable; HCC remains unready while in-process recovery continues:`,
+            err: expect.objectContaining({
+              name: 'Error',
+              message: `${kind} snapshot missing resourceVersion`,
+            }),
+          })
         )
         expect(watcher.isReadinessInventoryAuthoritative()).toBe(false)
         expect((watcher as any)[recoveryTimerField]).not.toBeNull()
@@ -1478,7 +1522,6 @@ describe('McpServerWatcher startup', () => {
         generation: 1,
       },
       spec: {
-        contextRef: 'default',
         image: 'clerum/gap-server:test',
         transport: { type: 'streamableHttp' as const, port: 3000 },
       },
@@ -1574,7 +1617,6 @@ describe('McpServerWatcher startup', () => {
                 generation: 1,
               },
               spec: {
-                contextRef: 'default',
                 image: 'clerum/recovered:test',
                 transport: { type: 'streamableHttp' as const, port: 3000 },
               },
@@ -1734,7 +1776,6 @@ describe('McpServerWatcher startup', () => {
           uid: 'current-uid',
           generation: 1,
           spec: {
-            contextRef: 'default',
             image: 'clerum/current:test',
             transport: { type: 'streamableHttp' as const, port: 3000 },
           },
@@ -1750,7 +1791,6 @@ describe('McpServerWatcher startup', () => {
         generation: 1,
       },
       spec: {
-        contextRef: 'default',
         image: 'clerum/stale:test',
         transport: { type: 'streamableHttp' as const, port: 3000 },
       },
@@ -2620,7 +2660,6 @@ describe('McpServerWatcher startup', () => {
     const staleServer = {
       metadata: { name: 'stale-server', namespace: 'mcp-server' },
       spec: {
-        contextRef: 'default',
         image: 'clerum/stale-server:test',
         transport: { type: 'streamableHttp' as const, port: 3000 },
       },
@@ -2629,7 +2668,6 @@ describe('McpServerWatcher startup', () => {
       name: 'current-server',
       namespace: 'mcp-server',
       spec: {
-        contextRef: 'default',
         image: 'clerum/current-server:test',
         transport: { type: 'streamableHttp' as const, port: 3000 },
       },
@@ -2708,7 +2746,6 @@ describe('McpServerWatcher startup', () => {
       annotations: { 'clerum.io/recipe': 'status-recipe' },
       labels: { 'clerum.io/workload': 'status-server' },
       spec: {
-        contextRef: 'default',
         image: 'clerum/status-server:test',
         transport: { type: 'streamableHttp' as const, port: 3000 },
       },
@@ -2768,7 +2805,6 @@ describe('McpServerWatcher startup', () => {
       annotations: { 'clerum.io/pre-deploy': 'true' },
       labels: { 'clerum.io/workload': 'network-ready-server' },
       spec: {
-        contextRef: 'default',
         image: 'clerum/network-ready-server:test',
         transport: { type: 'streamableHttp' as const, port: 3000 },
       },
@@ -2806,7 +2842,6 @@ describe('McpServerWatcher startup', () => {
         generation: 1,
       },
       spec: {
-        contextRef: 'default',
         image: 'clerum/revision-server:test',
         transport: { type: 'streamableHttp' as const, port: 3000 },
       },
@@ -3073,7 +3108,6 @@ describe('McpServerWatcher startup', () => {
       name: 'stale-server',
       namespace: 'mcp-server',
       spec: {
-        contextRef: 'default',
         image: 'clerum/stale-server:test',
         transport: { type: 'streamableHttp' as const, port: 3000 },
         egressBindings: [{ dns: 'stale.example', port: 443 }],
@@ -3082,7 +3116,6 @@ describe('McpServerWatcher startup', () => {
     const currentServer = {
       metadata: { name: 'current-server', namespace: 'mcp-server' },
       spec: {
-        contextRef: 'default',
         image: 'clerum/current-server:test',
         transport: { type: 'streamableHttp' as const, port: 3000 },
       },
@@ -3166,7 +3199,6 @@ describe('McpServerWatcher startup', () => {
       name: 'current-secret-server',
       namespace: 'mcp-server',
       spec: {
-        contextRef: 'default',
         image: 'clerum/current-secret-server:test',
         transport: { type: 'streamableHttp' as const, port: 3000 },
         envSecret: { name: 'shared-env' },
@@ -3176,7 +3208,6 @@ describe('McpServerWatcher startup', () => {
       name: 'stale-secret-server',
       namespace: 'mcp-server',
       spec: {
-        contextRef: 'default',
         image: 'clerum/stale-secret-server:test',
         transport: { type: 'streamableHttp' as const, port: 3000 },
         envSecret: { name: 'shared-env' },
@@ -3186,7 +3217,6 @@ describe('McpServerWatcher startup', () => {
       name: 'unrelated-secret-server',
       namespace: 'mcp-server',
       spec: {
-        contextRef: 'default',
         image: 'clerum/unrelated-secret-server:test',
         transport: { type: 'streamableHttp' as const, port: 3000 },
         envSecret: { name: 'other-env' },
@@ -3207,7 +3237,7 @@ describe('McpServerWatcher startup', () => {
     })
     await blockerStarted.promise
 
-    const convergence = watcher.reconcileByEnvSecret('shared-env', 'mcp-server')
+    const convergence = watcher.reconcileByEnvSecret('shared-env', 'mcp-server', 'MODIFIED')
     ;(watcher as any).servers.set(staleServer.name, {
       ...staleServer,
       spec: { ...staleServer.spec, envSecret: { name: 'replacement-env' } },
@@ -3221,6 +3251,11 @@ describe('McpServerWatcher startup', () => {
     releaseBlocker.resolve(undefined)
     await Promise.all([blocker, convergence])
 
+    // MODIFIED is Secret-change evidence for every server that referenced
+    // the Secret when the event arrived (#1338).
+    expect(
+      reconciler.recordSecretChangeEvidence.mock.calls.map(([name]: [string]) => name).sort()
+    ).toEqual([currentServer.name, staleServer.name].sort())
     expect(reconciler.reconcile).toHaveBeenCalledTimes(1)
     expect(
       reconciler.reconcile.mock.calls.some(
@@ -3240,7 +3275,6 @@ describe('McpServerWatcher startup', () => {
       name: 'authority-fenced-secret-server',
       namespace: 'mcp-server',
       spec: {
-        contextRef: 'default',
         image: 'clerum/authority-fenced-secret-server:test',
         transport: { type: 'streamableHttp' as const, port: 3000 },
         envSecret: { name: 'shared-env' },
@@ -3251,18 +3285,22 @@ describe('McpServerWatcher startup', () => {
     ;(watcher as any).servers.set(selected.name, selected)
     ;(watcher as any).mcpServerCacheSynced = false
 
-    await watcher.reconcileByEnvSecret('shared-env', 'mcp-server')
+    await watcher.reconcileByEnvSecret('shared-env', 'mcp-server', 'MODIFIED')
 
     expect(reconciler.reconcile).not.toHaveBeenCalled()
+    // Deferred, not dropped: the change waits for the next authority gain.
+    expect(reconciler.recordSecretChangeEvidence).not.toHaveBeenCalled()
+    expect([...(watcher as any).unroutedSecretChanges]).toEqual(['mcp-server/shared-env'])
 
     markMcpServerInventoryAuthoritative(watcher)
-    await watcher.reconcileByEnvSecret('shared-env', 'mcp-server')
+    await watcher.reconcileByEnvSecret('shared-env', 'mcp-server', 'MODIFIED')
 
     expect(reconciler.reconcile).toHaveBeenCalledOnce()
     expect(reconciler.reconcile).toHaveBeenCalledWith(
       expect.objectContaining({ name: selected.name }),
       { isCurrent: expect.any(Function) }
     )
+    expect(reconciler.recordSecretChangeEvidence).toHaveBeenCalledExactlyOnceWith(selected.name)
     await watcher.stop()
   })
 
@@ -3337,7 +3375,6 @@ describe('McpServerWatcher startup', () => {
       name: 'stopped-secret-server',
       namespace: 'mcp-server',
       spec: {
-        contextRef: 'default',
         image: 'clerum/stopped-secret-server:test',
         transport: { type: 'streamableHttp' as const, port: 3000 },
         envSecret: { name: 'shared-env' },
@@ -3348,7 +3385,7 @@ describe('McpServerWatcher startup', () => {
     ;(watcher as any).servers.set(selected.name, selected)
 
     await watcher.stop()
-    await watcher.reconcileByEnvSecret('shared-env', 'mcp-server')
+    await watcher.reconcileByEnvSecret('shared-env', 'mcp-server', 'MODIFIED')
 
     expect(reconciler.reconcile).not.toHaveBeenCalled()
   })
@@ -3360,7 +3397,6 @@ describe('McpServerWatcher startup', () => {
       uid: 'dns-blocked-server-uid',
       generation: 1,
       spec: {
-        contextRef: 'default',
         image: 'clerum/dns-blocked-server:test',
         transport: { type: 'streamableHttp' as const, port: 3000 },
         egressBindings: [{ dns: 'blocked.example', port: 443 }],
@@ -3372,7 +3408,6 @@ describe('McpServerWatcher startup', () => {
       uid: 'independent-server-uid',
       generation: 1,
       spec: {
-        contextRef: 'default',
         image: 'clerum/independent-server:test',
         transport: { type: 'streamableHttp' as const, port: 3000 },
       },
@@ -3637,7 +3672,6 @@ describe('McpServerWatcher startup', () => {
         generation: 1,
       },
       spec: {
-        contextRef: 'context-policy',
         image: 'clerum/context-policy-server:test',
         transport: { type: 'streamableHttp' as const, port: 3000 },
       },
@@ -3766,7 +3800,6 @@ describe('McpServerWatcher startup', () => {
       uid: 'periodic-egress-uid',
       generation: 1,
       spec: {
-        contextRef: 'default',
         image: 'clerum/periodic-egress:test',
         transport: { type: 'streamableHttp' as const, port: 3000 },
         egressBindings: [{ dns: 'periodic.example', port: 443 }],
@@ -3821,7 +3854,6 @@ describe('McpServerWatcher startup', () => {
       uid: 'same-stream-egress-uid',
       generation: 1,
       spec: {
-        contextRef: 'default',
         image: 'clerum/same-stream-egress:old',
         transport: { type: 'streamableHttp' as const, port: 3000 },
         egressBindings: [{ dns: 'old.example', port: 443 }],
@@ -3876,7 +3908,6 @@ describe('McpServerWatcher startup', () => {
       uid: 'periodic-egress-uid',
       generation: 1,
       spec: {
-        contextRef: 'default',
         image: 'clerum/periodic-egress:old',
         transport: { type: 'streamableHttp' as const, port: 3000 },
         egressBindings: [{ dns: 'old.example', port: 443 }],
@@ -4103,7 +4134,6 @@ describe('McpServerWatcher startup', () => {
       name: 'initial-server',
       namespace: 'mcp-server',
       spec: {
-        contextRef: 'default',
         image: 'clerum/initial-server:test',
         transport: { type: 'streamableHttp' as const, port: 3000 },
         egressBindings: [{ dns: 'initial.example', port: 443 }],
@@ -4112,7 +4142,6 @@ describe('McpServerWatcher startup', () => {
     const queuedServer = {
       metadata: { name: 'queued-server', namespace: 'mcp-server' },
       spec: {
-        contextRef: 'default',
         image: 'clerum/queued-server:test',
         transport: { type: 'streamableHttp' as const, port: 3000 },
       },
@@ -4162,7 +4191,6 @@ describe('McpServerWatcher startup', () => {
       name: 'first-server',
       namespace: 'mcp-server',
       spec: {
-        contextRef: 'default',
         image: 'clerum/first-server:test',
         transport: { type: 'streamableHttp' as const, port: 3000 },
       },
@@ -4183,7 +4211,6 @@ describe('McpServerWatcher startup', () => {
       name: 'second-server',
       namespace: 'mcp-server',
       spec: {
-        contextRef: 'default',
         image: 'clerum/second-server:test',
         transport: { type: 'streamableHttp' as const, port: 3000 },
       },
@@ -4343,7 +4370,6 @@ describe('McpServerWatcher startup', () => {
       namespace: 'mcp-server',
       generation: 1,
       spec: {
-        contextRef: 'default',
         image: 'clerum/stale-server:v1',
         transport: { type: 'streamableHttp' as const, port: 3000 },
         egressBindings: [{ dns: 'stale.example', port: 443 }],
@@ -4378,7 +4404,6 @@ describe('McpServerWatcher startup', () => {
       namespace: 'mcp-server',
       generation: 2,
       spec: {
-        contextRef: 'default',
         image: 'clerum/stale-server:v2',
         transport: { type: 'streamableHttp' as const, port: 3000 },
         egressBindings: [{ dns: 'current.example', port: 443 }],
@@ -4429,7 +4454,6 @@ describe('McpServerWatcher startup', () => {
       name: 'srv-a',
       namespace: 'mcp-server',
       spec: {
-        contextRef: 'ctx-a',
         image: 'clerum/srv-a:v1',
         transport: { type: 'streamableHttp' as const, port: 3000 },
       },
@@ -4490,7 +4514,6 @@ describe('McpServerWatcher startup', () => {
       name: 'stale-server',
       namespace: 'mcp-server',
       spec: {
-        contextRef: 'stale-context',
         image: 'clerum/stale-server:v1',
         transport: { type: 'streamableHttp' as const, port: 3000 },
       },
@@ -4620,7 +4643,6 @@ describe('McpServerWatcher startup', () => {
       name: 'current-server',
       namespace: 'mcp-server',
       spec: {
-        contextRef: 'current-context',
         image: 'clerum/current-server:v2',
         transport: { type: 'streamableHttp' as const, port: 3000 },
       },
@@ -4741,6 +4763,88 @@ describe('McpServerWatcher startup', () => {
     await watcher.stop()
   })
 
+  /** The four series a non-exception pass end can move (#1494). */
+  async function passEndCounts() {
+    const swallowed = (sink: string) =>
+      readLabeledConvergenceMetric('clerum_hcc_initial_convergence_swallowed_total', {
+        lane: 'NetworkPolicy',
+        sink,
+      })
+    const result = (name: string) =>
+      readLabeledConvergenceMetric('clerum_hcc_initial_convergence_pass_results_total', {
+        lane: 'NetworkPolicy',
+        result: name,
+      })
+    return {
+      authorityLost: await swallowed('authority-lost'),
+      inventoryChanged: await swallowed('inventory-changed'),
+      abortedAuthority: await result('aborted-authority'),
+      abortedBump: await result('aborted-bump'),
+    }
+  }
+
+  it('T5.4 #1494 a pass with an unsynced cache and a moved revision is aborted-bump', async () => {
+    const firstPassStarted = deferred()
+    const releaseFirstPass = deferred()
+    const watcher = new McpServerWatcher()
+    seedNetworkPolicyPassInventory(watcher)
+    const warnSpy = vi.spyOn(hccLogger, 'warn').mockImplementation(() => {})
+    const counts = await passEndCounts()
+    mocks.netPolFullReconcile.mockImplementation(async (_contexts, _servers, options) => {
+      firstPassStarted.resolve(undefined)
+      await releaseFirstPass.promise
+      options.onAuthoritativeRevocationComplete?.()
+    })
+
+    const pass = (watcher as any).runInitialNetworkPolicyConvergence({ cause: 'startup' })
+    await firstPassStarted.promise
+    ;(watcher as any).mcpServerCacheSynced = false
+    ;(watcher as any).contextDesiredRevision += 1
+    releaseFirstPass.resolve(undefined)
+    await pass
+
+    expect(warnSpy).toHaveBeenCalledWith(
+      '[K8s] pass ended without certifying: desired inventory changed',
+      expect.objectContaining({ contextMoved: true, mcpServerCacheSynced: false })
+    )
+    expect(await passEndCounts()).toEqual({
+      ...counts,
+      inventoryChanged: counts.inventoryChanged + 1,
+      abortedBump: counts.abortedBump + 1,
+    })
+    warnSpy.mockRestore()
+    await watcher.stop()
+  })
+
+  it('T5.5 #1494 the pass-result log line of a moved pass carries aborted-bump', async () => {
+    const firstPassStarted = deferred()
+    const releaseFirstPass = deferred()
+    const watcher = new McpServerWatcher()
+    seedNetworkPolicyPassInventory(watcher)
+    const warnSpy = vi.spyOn(hccLogger, 'warn').mockImplementation(() => {})
+    const infoSpy = vi.spyOn(hccLogger, 'info').mockImplementation(() => {})
+    mocks.netPolFullReconcile.mockImplementation(async (_contexts, _servers, options) => {
+      firstPassStarted.resolve(undefined)
+      await releaseFirstPass.promise
+      options.onAuthoritativeRevocationComplete?.()
+    })
+
+    const pass = (watcher as any).runInitialNetworkPolicyConvergence({ cause: 'startup' })
+    await firstPassStarted.promise
+    ;(watcher as any).mcpServerDesiredRevision += 1
+    releaseFirstPass.resolve(undefined)
+    await pass
+
+    const results = [...infoSpy.mock.calls, ...warnSpy.mock.calls]
+      .map(call => call[1] as { event?: string; result?: string } | undefined)
+      .filter(fields => fields?.event === 'networkpolicy-pass-result')
+    expect(results).toHaveLength(1)
+    expect(results[0]?.result).toBe('aborted-bump')
+    warnSpy.mockRestore()
+    infoSpy.mockRestore()
+    await watcher.stop()
+  })
+
   it('G2: aborts a NetworkPolicy pass when contextDesiredRevision advances mid-flight', async () => {
     const firstPassStarted = deferred()
     const releaseFirstPass = deferred()
@@ -4752,14 +4856,7 @@ describe('McpServerWatcher startup', () => {
       'clerum_hcc_initial_convergence_last_success_timestamp_seconds',
       'NetworkPolicy'
     )
-    const swallowedBefore = await readLabeledConvergenceMetric(
-      'clerum_hcc_initial_convergence_swallowed_total',
-      { lane: 'NetworkPolicy', sink: 'authority-lost' }
-    )
-    const abortedBefore = await readLabeledConvergenceMetric(
-      'clerum_hcc_initial_convergence_pass_results_total',
-      { lane: 'NetworkPolicy', result: 'aborted-authority' }
-    )
+    const counts = await passEndCounts()
     mocks.netPolFullReconcile.mockImplementation(async (_contexts, _servers, options) => {
       firstPassStarted.resolve(undefined)
       await releaseFirstPass.promise
@@ -4774,14 +4871,19 @@ describe('McpServerWatcher startup', () => {
     releaseFirstPass.resolve(undefined)
     await pass
 
+    // #1494: a moved desired inventory is aborted-bump, not a lost authority.
     expect(warnSpy).toHaveBeenCalledWith(
-      '[K8s] pass ended without certifying: inventory authority lost',
+      '[K8s] pass ended without certifying: desired inventory changed',
       expect.objectContaining({
         contextMoved: true,
         serverMoved: false,
         contextCacheSynced: true,
         mcpServerCacheSynced: true,
       })
+    )
+    expect(warnSpy).not.toHaveBeenCalledWith(
+      '[K8s] pass ended without certifying: inventory authority lost',
+      expect.anything()
     )
     expect((watcher as any).initialConvergenceRetryAttempts.get('NetworkPolicy')).toBe(5)
     expect((watcher as any).initialConvergenceRetryTimers.has('NetworkPolicy')).toBe(true)
@@ -4791,18 +4893,11 @@ describe('McpServerWatcher startup', () => {
         'NetworkPolicy'
       )
     ).toBe(successTimestampBefore)
-    expect(
-      await readLabeledConvergenceMetric('clerum_hcc_initial_convergence_swallowed_total', {
-        lane: 'NetworkPolicy',
-        sink: 'authority-lost',
-      })
-    ).toBe(swallowedBefore + 1)
-    expect(
-      await readLabeledConvergenceMetric('clerum_hcc_initial_convergence_pass_results_total', {
-        lane: 'NetworkPolicy',
-        result: 'aborted-authority',
-      })
-    ).toBe(abortedBefore + 1)
+    expect(await passEndCounts()).toEqual({
+      ...counts,
+      inventoryChanged: counts.inventoryChanged + 1,
+      abortedBump: counts.abortedBump + 1,
+    })
     warnSpy.mockRestore()
     await watcher.stop()
   })
@@ -4818,14 +4913,7 @@ describe('McpServerWatcher startup', () => {
       'clerum_hcc_initial_convergence_last_success_timestamp_seconds',
       'NetworkPolicy'
     )
-    const swallowedBefore = await readLabeledConvergenceMetric(
-      'clerum_hcc_initial_convergence_swallowed_total',
-      { lane: 'NetworkPolicy', sink: 'authority-lost' }
-    )
-    const abortedBefore = await readLabeledConvergenceMetric(
-      'clerum_hcc_initial_convergence_pass_results_total',
-      { lane: 'NetworkPolicy', result: 'aborted-authority' }
-    )
+    const counts = await passEndCounts()
     mocks.netPolFullReconcile.mockImplementation(async (_contexts, _servers, options) => {
       firstPassStarted.resolve(undefined)
       await releaseFirstPass.promise
@@ -4840,14 +4928,19 @@ describe('McpServerWatcher startup', () => {
     releaseFirstPass.resolve(undefined)
     await pass
 
+    // #1494: a moved desired inventory is aborted-bump, not a lost authority.
     expect(warnSpy).toHaveBeenCalledWith(
-      '[K8s] pass ended without certifying: inventory authority lost',
+      '[K8s] pass ended without certifying: desired inventory changed',
       expect.objectContaining({
         contextMoved: false,
         serverMoved: true,
         contextCacheSynced: true,
         mcpServerCacheSynced: true,
       })
+    )
+    expect(warnSpy).not.toHaveBeenCalledWith(
+      '[K8s] pass ended without certifying: inventory authority lost',
+      expect.anything()
     )
     expect((watcher as any).initialConvergenceRetryAttempts.get('NetworkPolicy')).toBe(5)
     expect((watcher as any).initialConvergenceRetryTimers.has('NetworkPolicy')).toBe(true)
@@ -4857,18 +4950,11 @@ describe('McpServerWatcher startup', () => {
         'NetworkPolicy'
       )
     ).toBe(successTimestampBefore)
-    expect(
-      await readLabeledConvergenceMetric('clerum_hcc_initial_convergence_swallowed_total', {
-        lane: 'NetworkPolicy',
-        sink: 'authority-lost',
-      })
-    ).toBe(swallowedBefore + 1)
-    expect(
-      await readLabeledConvergenceMetric('clerum_hcc_initial_convergence_pass_results_total', {
-        lane: 'NetworkPolicy',
-        result: 'aborted-authority',
-      })
-    ).toBe(abortedBefore + 1)
+    expect(await passEndCounts()).toEqual({
+      ...counts,
+      inventoryChanged: counts.inventoryChanged + 1,
+      abortedBump: counts.abortedBump + 1,
+    })
     warnSpy.mockRestore()
     await watcher.stop()
   })
@@ -4987,7 +5073,6 @@ describe('McpServerWatcher startup', () => {
       name: 'openai-mcp',
       namespace: 'mcp-server',
       spec: {
-        contextRef: 'dev',
         image: 'openai:latest',
         transport: { type: 'streamableHttp' as const, port: 3000 },
         egressBindings: [{ dns: 'api.openai.com', port: 443 }],
@@ -5082,7 +5167,6 @@ describe('McpServerWatcher startup', () => {
         generation: 1,
       },
       spec: {
-        contextRef: 'default',
         image: 'clerum/restrictive-change:test',
         transport: { type: 'streamableHttp' as const, port: 3000 },
         egressBindings: [{ dns: 'api.example.com', port: 443, protocol: 'TCP' as const }],
@@ -5131,7 +5215,6 @@ describe('McpServerWatcher startup', () => {
       name: 'certificate-fenced-server',
       namespace: 'mcp-server',
       spec: {
-        contextRef: 'default',
         image: 'clerum/certificate-fenced:test',
         transport: { type: 'streamableHttp' as const, port: 3000 },
         egressBindings: [{ dns: 'certificate-fenced.example', port: 443 }],
@@ -5777,7 +5860,6 @@ describe('McpServerWatcher startup', () => {
     const server = {
       metadata: { name: 'initial-runtime', namespace: 'mcp-server' },
       spec: {
-        contextRef: 'default',
         image: 'clerum/initial-runtime:test',
         transport: { type: 'streamableHttp' as const, port: 3000 },
       },
@@ -6029,9 +6111,12 @@ describe('McpServerWatcher startup', () => {
       await expect(watcher.start()).resolves.toBeUndefined()
       await vi.advanceTimersByTimeAsync(0)
 
-      expect(errorSpy).toHaveBeenCalledWith(
-        `[K8s] ${kind} background watch failed to start:`,
-        failure
+      expect(loggedLines(errorSpy)).toContainEqual(
+        expect.objectContaining({
+          level: 'error',
+          msg: `[K8s] ${kind} background watch failed to start:`,
+          err: expect.objectContaining({ name: 'Error', message: failure.message }),
+        })
       )
       expect(rejectedWatch).toHaveBeenCalledOnce()
       expect(mocks.netPolFullReconcile).toHaveBeenCalledOnce()
@@ -6123,7 +6208,6 @@ describe('McpServerWatcher startup', () => {
     const server = {
       metadata: { name: 'web-search', namespace: 'mcp-server', generation: 4 },
       spec: {
-        contextRef: 'wf-research',
         image: 'clerum/web-search:test',
         transport: { type: 'streamableHttp' as const, port: 3000 },
         egressBindings: [{ dns: 'duckduckgo.com', port: 443 }],
@@ -6183,7 +6267,6 @@ describe('McpServerWatcher startup', () => {
     const server = {
       metadata: { name: 'web-search', namespace: 'mcp-server', generation: 4 },
       spec: {
-        contextRef: 'wf-research',
         image: 'clerum/web-search:test',
         transport: { type: 'streamableHttp' as const, port: 3000 },
         egressBindings: [{ dns: 'duckduckgo.com', port: 443 }],
@@ -6244,6 +6327,53 @@ describe('McpServerWatcher startup', () => {
   })
 })
 
+describe('k8sClient.ts logs through the service logger (repository logging standard)', () => {
+  it('prints the Host inventory LIST and its failure as structured JSON lines', async () => {
+    const failure = Object.assign(new Error('hosts LIST rejected by the apiserver'), {
+      name: 'HostListRejected',
+    })
+    mocks.listNamespacedCustomObject.mockImplementation(async ({ plural }: { plural: string }) => {
+      if (plural === 'hosts') throw failure
+      return { items: [] }
+    })
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {})
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+
+    try {
+      await expect(listAllHosts()).rejects.toBe(failure)
+
+      // Every line the call printed is one JSON object.
+      const printed = [...logSpy.mock.calls, ...errorSpy.mock.calls].map(call => call[0])
+      expect(printed.length).toBeGreaterThan(0)
+      for (const line of printed) {
+        expect(typeof line).toBe('string')
+        expect(() => JSON.parse(line as string)).not.toThrow()
+      }
+      expect(loggedLines(logSpy)).toContainEqual(
+        expect.objectContaining({
+          level: 'info',
+          svc: 'host-context-controller',
+          msg: '[K8s] Listing all Hosts in namespace mcp-host',
+        })
+      )
+      const failureLines = loggedLines(errorSpy).filter(
+        line => line.msg === '[K8s] Failed to list Hosts:'
+      )
+      expect(failureLines).toHaveLength(1)
+      expect(failureLines[0]).toMatchObject({ level: 'error', svc: 'host-context-controller' })
+      expect(failureLines[0].err).toEqual(
+        expect.objectContaining({
+          name: 'HostListRejected',
+          message: 'hosts LIST rejected by the apiserver',
+        })
+      )
+    } finally {
+      logSpy.mockRestore()
+      errorSpy.mockRestore()
+    }
+  })
+})
+
 describe('getContext error semantics', () => {
   beforeEach(() => {
     vi.clearAllMocks()
@@ -6285,7 +6415,6 @@ describe('McpServerWatcher external egress retries', () => {
   const serverObject = {
     metadata: { name: 'redis-tools', namespace: 'mcp-server' },
     spec: {
-      contextRef: 'context1',
       image: 'redis-tools:test',
       transport: { type: 'streamableHttp' as const, port: 3000 },
       egressBindings: [{ dns: 'example.com', port: 443 }],
@@ -7548,10 +7677,14 @@ describe('McpServerWatcher.start ordering (#281 R6-bis)', () => {
     await expect(watcher.start()).resolves.toBeUndefined()
     expect(ccWatchSpy).toHaveBeenCalledTimes(1)
     expect(watcher.isCommunicationChannelCacheSynced()).toBe(false)
-    expect(errorSpy).toHaveBeenCalledWith(
-      '[K8s] CommunicationChannel initial load failed; ccCacheSynced remains false ' +
-        '(B2 preserves channel-reader replicas, preserving durable Host lifecycle state):',
-      expect.any(Error)
+    expect(loggedLines(errorSpy)).toContainEqual(
+      expect.objectContaining({
+        level: 'error',
+        msg:
+          '[K8s] CommunicationChannel initial load failed; ccCacheSynced remains false ' +
+          '(B2 preserves channel-reader replicas, preserving durable Host lifecycle state):',
+        err: expect.objectContaining({ name: 'Error', message: 'CC list failed' }),
+      })
     )
 
     errorSpy.mockRestore()
@@ -7632,6 +7765,105 @@ describe('McpServerWatcher CommunicationChannel cache recovery', () => {
     )
 
     watcher.stop()
+  })
+
+  /** Capture the structured lines hccLogger prints through console.log, parsed. */
+  function captureInfoLines(): {
+    lines: Array<Record<string, unknown>>
+    restore: () => void
+  } {
+    const lines: Array<Record<string, unknown>> = []
+    const spy = vi.spyOn(console, 'log').mockImplementation((line?: unknown) => {
+      if (typeof line === 'string' && line.startsWith('{')) lines.push(JSON.parse(line))
+    })
+    return { lines, restore: () => spy.mockRestore() }
+  }
+
+  function seedSyncedHost(watcher: McpServerWatcher): void {
+    ;(watcher as any).hostCacheSynced = true
+    ;(watcher as any).hosts.set('stateless-host', {
+      name: 'stateless-host',
+      namespace: 'mcp-host',
+      spec: { host: 'stateless-host', contextRef: 'context1', secretRef: 'agent-secret' },
+    })
+  }
+
+  it('G-K1 the Context-recovery pass that applies the recovered channel lifecycle logs its generation and mode', async () => {
+    resetMocks()
+    mocks.listNamespacedCustomObject.mockImplementation(async ({ plural }: { plural: string }) => {
+      if (plural === 'communicationchannels') {
+        return {
+          metadata: { resourceVersion: '201' },
+          items: [
+            {
+              metadata: { name: 'current-channel', namespace: 'channels' },
+              spec: { hostRef: 'stateless-host' },
+            },
+          ],
+        }
+      }
+      if (plural === 'contexts') return { metadata: { resourceVersion: '301' }, items: [] }
+      return { items: [] }
+    })
+    const watcher = new McpServerWatcher()
+    seedSyncedHost(watcher)
+    ;(watcher as any).contextCacheSynced = false
+    const capture = captureInfoLines()
+    try {
+      // The channel cache recovers while the Context cache is not synced: its
+      // lifecycle pass returns without a line, and the Context recovery applies
+      // the pending generation under its own label.
+      await expect((watcher as any).recoverCommunicationChannelCache()).resolves.toBe(true)
+      await (watcher as any).recoverContextInventoryAndWatch()
+      await vi.waitFor(() =>
+        expect(
+          capture.lines.some(
+            line => line.msg === '[K8s] Completed Host reconciliation after Context cache recovery'
+          )
+        ).toBe(true)
+      )
+
+      const recovered = capture.lines.find(line =>
+        String(line.msg).startsWith('[K8s] Recovered 1 CommunicationChannel(s) into cache')
+      )
+      const completed = capture.lines.find(
+        line => line.msg === '[K8s] Completed Host reconciliation after Context cache recovery'
+      )
+      expect(recovered?.ccLifecycleGeneration).toEqual(expect.any(Number))
+      expect(recovered?.ccLifecycleGeneration).toBe((watcher as any).ccLifecycleGeneration)
+      expect(completed).toMatchObject({
+        mode: 'full',
+        ccLifecycleGeneration: recovered?.ccLifecycleGeneration,
+      })
+      // Witness: that pass is the one that applied the recovered generation.
+      expect((watcher as any).ccAppliedLifecycleGeneration).toBe(recovered?.ccLifecycleGeneration)
+      expect(mocks.hostReconcileHosts).not.toHaveBeenCalled()
+      expect(mocks.hostFullReconcile).toHaveBeenCalledOnce()
+    } finally {
+      capture.restore()
+      await watcher.stop()
+    }
+  })
+
+  it('G-K2 a Periodic resync completion carries its mode and no channel lifecycle generation', async () => {
+    resetMocks()
+    const watcher = newContextAuthoritativeWatcher()
+    seedSyncedHost(watcher)
+    const capture = captureInfoLines()
+    try {
+      await (watcher as any).requestHostFleetReconcile('Periodic resync', undefined, 'full')
+
+      const completed = capture.lines.find(
+        line => line.msg === '[K8s] Completed Host reconciliation after Periodic resync'
+      )
+      // Witness: the pass ran and printed its completion line.
+      expect(mocks.hostFullReconcile).toHaveBeenCalledOnce()
+      expect(completed).toMatchObject({ mode: 'full' })
+      expect(completed).not.toHaveProperty('ccLifecycleGeneration')
+    } finally {
+      capture.restore()
+      await watcher.stop()
+    }
   })
 
   it('keeps a partial cache fail-closed when the recovery list fails', async () => {
@@ -7780,9 +8012,12 @@ describe('McpServerWatcher CommunicationChannel cache recovery', () => {
       await vi.advanceTimersByTimeAsync(1)
       expect(mocks.hostReconcileHosts).toHaveBeenCalledTimes(2)
 
-      expect(errorSpy).toHaveBeenCalledWith(
-        '[K8s] Host reconciliation after CommunicationChannel watch interruption failed:',
-        fleetFailure
+      expect(loggedLines(errorSpy)).toContainEqual(
+        expect.objectContaining({
+          level: 'error',
+          msg: '[K8s] Host reconciliation after CommunicationChannel watch interruption failed:',
+          err: expect.objectContaining({ name: 'Error', message: fleetFailure.message }),
+        })
       )
       await vi.advanceTimersByTimeAsync(300000)
       expect(mocks.hostReconcileHosts).toHaveBeenCalledTimes(2)
@@ -9245,7 +9480,7 @@ describe('McpServerWatcher Host periodic resync serialization', () => {
     )
     const watcher = newContextAuthoritativeWatcher()
     const order: string[] = []
-    const timeout = new HostK8sRequestTimeoutError('AppsV1Api.readNamespacedDeployment', 30_000)
+    const timeout = new K8sRequestTimeoutError('AppsV1Api.readNamespacedDeployment', 30_000)
     const reconcile = vi
       .spyOn(watcher.getHostReconciler(), 'reconcile')
       .mockImplementation(async host => {
@@ -9727,9 +9962,15 @@ describe('McpServerWatcher Host watch generation', () => {
     expect(mocks.watch).not.toHaveBeenCalled()
     expect((watcher as any).hostCacheSynced).toBe(false)
     expect((watcher as any).hostCacheRecoveryTimer).not.toBeNull()
-    expect(errorSpy).toHaveBeenCalledWith(
-      '[K8s] Host reconciliation after Periodic resync failed:',
-      expect.objectContaining({ message: 'Host snapshot missing resourceVersion' })
+    expect(loggedLines(errorSpy)).toContainEqual(
+      expect.objectContaining({
+        level: 'error',
+        msg: '[K8s] Host reconciliation after Periodic resync failed:',
+        err: expect.objectContaining({
+          name: 'Error',
+          message: 'Host snapshot missing resourceVersion',
+        }),
+      })
     )
 
     errorSpy.mockRestore()
@@ -10881,6 +11122,18 @@ describe('McpServerWatcher.hostFrontsOAuthServer (oauth:user-token scope probe)'
     watcher.stop()
   })
 
+  it('does not project a legacy server-level contextRef into the curated server info', async () => {
+    // serverCRD still carries spec.contextRef, as CRs persisted before the field
+    // left the CRD do; the allowlist is the only server-context relation.
+    const watcher = new McpServerWatcher()
+    withServers(watcher, [serverCRD({ name: 'notion', auth: { type: 'oauth' }, enabled: true })])
+    const infos = await (watcher as any).getServerInfosByContext('ctx')
+    expect(infos.map((info: { name: string }) => info.name)).toEqual(['notion'])
+    expect(infos[0]).not.toHaveProperty('contextRef')
+    expect(watcher.getAllServerInfos()[0]).not.toHaveProperty('contextRef')
+    watcher.stop()
+  })
+
   it('returns false when the Context fronts no servers', async () => {
     const watcher = new McpServerWatcher()
     withServers(watcher, [])
@@ -11159,7 +11412,6 @@ describe('McpServerWatcher readiness under sustained watch churn (GKE Premature-
       uid: 'ua',
       generation: 1,
       spec: {
-        contextRef: 'ctx',
         image: 'clerum/a:v1',
         transport: { type: 'streamableHttp' as const, port: 3000 },
       },
@@ -11190,7 +11442,6 @@ describe('McpServerWatcher readiness under sustained watch churn (GKE Premature-
       generation: 1,
       spec: {
         image: 'fixture:v1',
-        contextRef: 'ctx',
         transport: { type: 'streamableHttp', port: 3000 },
         envSecret: { name: 'fixture-env', keys: [] },
       },
@@ -11224,7 +11475,6 @@ describe('McpServerWatcher readiness under sustained watch churn (GKE Premature-
       generation: 1,
       spec: {
         image: 'fixture:v1',
-        contextRef: 'ctx',
         transport: { type: 'streamableHttp', port: 3000 },
         envSecret: { name: 'fixture-env', keys: [] },
       },
@@ -11295,7 +11545,6 @@ describe('McpServerWatcher readiness under sustained watch churn (GKE Premature-
         generation: 1,
         spec: {
           image: 'fixture:v1',
-          contextRef: 'ctx',
           transport: { type: 'streamableHttp', port: 3000 },
           envSecret: { name: 'fixture-env', keys: [] },
         },

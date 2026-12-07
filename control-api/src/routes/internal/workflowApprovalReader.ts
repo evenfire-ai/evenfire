@@ -7,6 +7,12 @@ import {
   requireInternalService,
   requireInternalToken,
 } from '../../middleware/internalServiceAuth.js'
+import {
+  SLACK_BOT_USER_ID_MAX_ENTRIES,
+  SLACK_BOT_USER_ID_TTL_MS,
+  createSlackBotUserIdCache,
+  slackAuthTest,
+} from '../../services/slackAuthTest.js'
 import { tryDecodeSlackTargetId } from '../../utils/slackTargetId.js'
 import { tryDecodeTeamsTargetId } from '../../utils/teamsTargetId.js'
 
@@ -71,7 +77,7 @@ type CommunicationChannelResource = {
       replyOnlyWhenMentioned?: boolean
       workspaceId?: string
     }
-    teams?: Array<{ channelId?: string; tenantId?: string }>
+    teams?: Array<{ channelId?: string; tenantId?: string; replyInThreads?: boolean }>
     teamsSettings?: {
       appId?: string
       appName?: string
@@ -234,6 +240,26 @@ function asRecord(value: unknown): Record<string, unknown> | null {
     : null
 }
 
+type SlackWebApiAnswer = { ok?: boolean; ts?: string; error?: string }
+
+/**
+ * The JSON object of a Slack Web API answer, or null when the body is not a
+ * JSON object. For a 2xx answer that is a provider answer without Slack's
+ * verdict (a proxy's HTML page, an empty body); the caller answers it as a
+ * failure. For a non-2xx answer the status already says failure, so any error
+ * while reading the body is dropped. Any other error is thrown.
+ */
+async function slackWebApiAnswer(response: Response): Promise<SlackWebApiAnswer | null> {
+  let parsed: unknown
+  try {
+    parsed = await response.json()
+  } catch (err) {
+    if (err instanceof SyntaxError || !response.ok) return null
+    throw err
+  }
+  return asRecord(parsed) as SlackWebApiAnswer | null
+}
+
 function recordString(record: Record<string, unknown> | null, key: string): string | null {
   const value = record?.[key]
   return typeof value === 'string' && value.trim() ? value.trim() : null
@@ -292,24 +318,36 @@ function providerJsonHeaders(value: string): Headers {
   return headers
 }
 
-function stripTrailingSlashes(value: string): string {
-  return value.replace(/\/+$/, '')
-}
+const TEAMS_SERVICE_HOST = 'smba.trafficmanager.net'
 
-function isAllowedTeamsServiceUrl(value: string): boolean {
+/**
+ * The base URL for Bot Connector calls, rebuilt from a Teams `serviceUrl`, or
+ * null when the value is not an accepted one. Accepted: https, host exactly
+ * TEAMS_SERVICE_HOST, no credentials, no port other than 443, no `?` or `#`,
+ * and path segments that percent-encoding leaves unchanged. The scheme and
+ * host of the result are the constant; its path segments are the caller's,
+ * taken after the URL parser has resolved `.` and `..`, so the caller still
+ * chooses the path prefix under that host. The result has no trailing slash.
+ */
+function teamsServiceBase(serviceUrl: string): string | null {
+  // A bare `?` or `#` leaves `url.search` and `url.hash` empty.
+  if (serviceUrl.includes('?') || serviceUrl.includes('#')) return null
+  let url: URL
   try {
-    const url = new URL(value)
-    if (url.protocol !== 'https:') return false
-    const hostname = url.hostname.toLowerCase()
-    return (
-      hostname === 'smba.trafficmanager.net' ||
-      hostname.endsWith('.smba.trafficmanager.net') ||
-      hostname === 'botframework.com' ||
-      hostname.endsWith('.botframework.com')
-    )
+    url = new URL(serviceUrl)
   } catch {
-    return false
+    return null
   }
+  if (url.protocol !== 'https:' || url.hostname !== TEAMS_SERVICE_HOST) return null
+  if (url.username || url.password || url.port) return null
+  let base = `https://${TEAMS_SERVICE_HOST}`
+  for (const segment of url.pathname.split('/')) {
+    if (!segment) continue
+    const encoded = encodeURIComponent(segment)
+    if (encoded !== segment) return null
+    base += `/${encoded}`
+  }
+  return base
 }
 
 async function fetchTeamsBotAccessToken(params: {
@@ -333,6 +371,8 @@ async function fetchTeamsBotAccessToken(params: {
       body,
     }
   )
+  // A body that is not JSON reads as {}: it has no access_token, so the check
+  // below answers the exchange as failed. Dropping the parse error fails closed.
   const tokenBody = (await response.json().catch(() => ({}))) as {
     access_token?: string
     error?: string
@@ -347,8 +387,64 @@ async function fetchTeamsBotAccessToken(params: {
   return { ok: true, accessToken: tokenBody.access_token }
 }
 
+type ResolvedTeamsTarget = Extract<Awaited<ReturnType<typeof resolveTeamsTarget>>, { ok: true }>
+
+/**
+ * Reads the target channel's app password and exchanges it for a Bot Framework
+ * access token. Shared by the Teams update and send routes, so both refuse with
+ * the same status and body.
+ */
+async function teamsBotAccessTokenForTarget(
+  gateway: K8sGateway,
+  resolved: ResolvedTeamsTarget
+): Promise<
+  { ok: true; accessToken: string } | { ok: false; status: number; body: Record<string, string> }
+> {
+  const secret = (await gateway.getSecret(
+    resolved.secretName,
+    resolved.channelNamespace
+  )) as SecretResource
+  const appPassword = decodeSecretString(secret, 'teams-app-password')
+  if (!appPassword) {
+    return { ok: false, status: 409, body: { error: 'teams_app_password_missing' } }
+  }
+  const token = await fetchTeamsBotAccessToken({
+    appId: resolved.appId,
+    tenantId: resolved.tenantId,
+    appPassword,
+  })
+  if (!token.ok) {
+    return {
+      ok: false,
+      status: 502,
+      body: { error: 'teams_token_exchange_failed', providerError: token.error },
+    }
+  }
+  return { ok: true, accessToken: token.accessToken }
+}
+
+/**
+ * Whether a notice for `conversationId` goes to the card's thread. Same rule as
+ * channel-reader: only a group of this channel and tenant with
+ * `replyInThreads: false` turns threads off; no matching group means threaded.
+ */
+function teamsConversationRepliesInThreads(
+  resolved: ResolvedTeamsTarget,
+  conversationId: string
+): boolean {
+  const group = (resolved.channel.spec?.teams ?? []).find(
+    item => item.channelId === conversationId && item.tenantId === resolved.tenantId
+  )
+  return group?.replyInThreads !== false
+}
+
 export function createInternalWorkflowApprovalReaderRouter(gateway: K8sGateway): Router {
   const router = Router()
+  const slackBotUserIds = createSlackBotUserIdCache({
+    ttlMs: SLACK_BOT_USER_ID_TTL_MS,
+    maxEntries: SLACK_BOT_USER_ID_MAX_ENTRIES,
+    authTest: slackAuthTest,
+  })
 
   router.get(
     '/internal/workflow-approval-reader/channel-ref',
@@ -448,35 +544,20 @@ export function createInternalWorkflowApprovalReaderRouter(gateway: K8sGateway):
           res.status(400).json({ error: 'invalid_teams_message_update' })
           return
         }
-        if (!isAllowedTeamsServiceUrl(serviceUrl)) {
+        const serviceBase = teamsServiceBase(serviceUrl)
+        if (!serviceBase) {
           res.status(400).json({ error: 'invalid_teams_service_url' })
           return
         }
 
-        const secret = (await gateway.getSecret(
-          resolved.secretName,
-          resolved.channelNamespace
-        )) as SecretResource
-        const appPassword = decodeSecretString(secret, 'teams-app-password')
-        if (!appPassword) {
-          res.status(409).json({ error: 'teams_app_password_missing' })
-          return
-        }
-        const token = await fetchTeamsBotAccessToken({
-          appId: resolved.appId,
-          tenantId: resolved.tenantId,
-          appPassword,
-        })
+        const token = await teamsBotAccessTokenForTarget(gateway, resolved)
         if (!token.ok) {
-          res.status(502).json({
-            error: 'teams_token_exchange_failed',
-            providerError: token.error,
-          })
+          res.status(token.status).json(token.body)
           return
         }
 
         const response = await fetch(
-          `${stripTrailingSlashes(serviceUrl)}/v3/conversations/${encodeURIComponent(
+          `${serviceBase}/v3/conversations/${encodeURIComponent(
             conversationId
           )}/activities/${encodeURIComponent(messageId)}`,
           {
@@ -507,6 +588,77 @@ export function createInternalWorkflowApprovalReaderRouter(gateway: K8sGateway):
     }
   )
 
+  /**
+   * Posts a new plain-text message for a workflow approval decision notice.
+   * Where it goes follows the channel's Teams reply-in-threads setting for
+   * `conversationId`; the request cannot override it. The activity is built from
+   * `text` and `replyToId` only.
+   */
+  router.post(
+    '/internal/workflow-approval-reader/teams-targets/:targetId/send-message',
+    requireInternalToken,
+    requireInternalService('workflow-approval-reader'),
+    async (req, res, next) => {
+      try {
+        const resolved = await resolveTeamsTarget(gateway, String(req.params.targetId || ''))
+        if (!resolved.ok) {
+          res.status(resolved.status).json({ error: resolved.error })
+          return
+        }
+        const conversationId = String(req.body?.conversationId || '').trim()
+        const threadConversationId = String(req.body?.threadConversationId || '').trim()
+        const replyToId = String(req.body?.replyToId || '').trim()
+        const serviceUrl = String(req.body?.serviceUrl || '').trim()
+        const text = String(req.body?.text || '').trim()
+        if (!conversationId || !serviceUrl || !text) {
+          res.status(400).json({ error: 'invalid_teams_message' })
+          return
+        }
+        const serviceBase = teamsServiceBase(serviceUrl)
+        if (!serviceBase) {
+          res.status(400).json({ error: 'invalid_teams_service_url' })
+          return
+        }
+
+        const token = await teamsBotAccessTokenForTarget(gateway, resolved)
+        if (!token.ok) {
+          res.status(token.status).json(token.body)
+          return
+        }
+
+        const threaded =
+          replyToId !== '' && teamsConversationRepliesInThreads(resolved, conversationId)
+        const conversationsRoot = `${serviceBase}/v3/conversations`
+        const url = threaded
+          ? `${conversationsRoot}/${encodeURIComponent(
+              threadConversationId || conversationId
+            )}/activities/${encodeURIComponent(replyToId)}`
+          : `${conversationsRoot}/${encodeURIComponent(conversationId)}/activities`
+        const response = await fetch(url, {
+          method: 'POST',
+          headers: providerJsonHeaders(token.accessToken),
+          body: JSON.stringify(
+            threaded ? { type: 'message', text, replyToId } : { type: 'message', text }
+          ),
+        })
+        const body = (await response.json().catch(() => ({}))) as {
+          id?: string
+          error?: string
+        }
+        if (!response.ok) {
+          res.status(502).json({
+            error: 'teams_send_failed',
+            providerError: body.error || `http_${response.status}`,
+          })
+          return
+        }
+        res.status(200).json({ ok: true, id: body.id ?? null })
+      } catch (err) {
+        next(err)
+      }
+    }
+  )
+
   router.post(
     '/internal/workflow-approval-reader/slack-targets/:targetId/verify-signature',
     requireInternalToken,
@@ -522,7 +674,16 @@ export function createInternalWorkflowApprovalReaderRouter(gateway: K8sGateway):
         const timestamp = String(req.body?.timestamp || '').trim()
         const signature = String(req.body?.signature || '').trim()
         const rawBodyBase64 = String(req.body?.rawBodyBase64 || '').trim()
-        if (!timestamp || !signature || !rawBodyBase64) {
+        // The reader decides whether this request reads the bot's user id. A
+        // request without the field (a reader that predates it) reads none.
+        const botIdentityField: unknown = req.body?.botIdentity
+        const botIdentity =
+          botIdentityField === undefined
+            ? 'not_required'
+            : botIdentityField === 'required' || botIdentityField === 'not_required'
+              ? botIdentityField
+              : null
+        if (!timestamp || !signature || !rawBodyBase64 || !botIdentity) {
           res.status(400).json({ error: 'invalid_signature_payload' })
           return
         }
@@ -557,7 +718,7 @@ export function createInternalWorkflowApprovalReaderRouter(gateway: K8sGateway):
         }
         const providerWorkspaceId = configuredWorkspaceId ?? requestWorkspaceId
 
-        res.status(200).json({
+        const verified = {
           ok: true,
           hostRef: resolved.hostRef,
           communicationChannelRef: resolved.communicationChannelRef,
@@ -567,7 +728,30 @@ export function createInternalWorkflowApprovalReaderRouter(gateway: K8sGateway):
           replyInThreads: resolved.channel.spec?.slackSettings?.replyInThreads === true,
           channelName: resolved.channelName,
           channelNamespace: resolved.channelNamespace,
-        })
+        }
+        if (botIdentity === 'not_required') {
+          res.status(200).json(verified)
+          return
+        }
+
+        // The reader accepts only a mention of this target's own bot, so a
+        // request whose handling reads the bot's user id needs it. A target
+        // whose identity cannot be read is refused; there is no fallback
+        // identity. The id is read through a cache per bot token (10 minutes,
+        // successful reads only).
+        const botToken = decodeSecretString(resolved.secret, 'slack-bot-token')
+        if (!botToken) {
+          res.status(409).json({ error: 'slack_bot_token_missing' })
+          return
+        }
+        const identity = await slackBotUserIds.resolve(botToken)
+        if (!identity.ok) {
+          res
+            .status(502)
+            .json({ error: 'slack_auth_test_failed', providerError: identity.providerError })
+          return
+        }
+        res.status(200).json({ ...verified, botUserId: identity.userId })
       } catch (err) {
         next(err)
       }
@@ -610,15 +794,11 @@ export function createInternalWorkflowApprovalReaderRouter(gateway: K8sGateway):
             }),
           }
         )
-        const body = (await response.json().catch(() => ({}))) as {
-          ok?: boolean
-          ts?: string
-          error?: string
-        }
-        if (!response.ok || body.ok === false) {
+        const body = await slackWebApiAnswer(response)
+        if (!response.ok || !body || body.ok === false) {
           res.status(502).json({
             error: 'slack_send_failed',
-            providerError: body.error || `http_${response.status}`,
+            providerError: body?.error || `http_${response.status}`,
           })
           return
         }
@@ -667,15 +847,11 @@ export function createInternalWorkflowApprovalReaderRouter(gateway: K8sGateway):
             }),
           }
         )
-        const body = (await response.json().catch(() => ({}))) as {
-          ok?: boolean
-          ts?: string
-          error?: string
-        }
-        if (!response.ok || body.ok === false) {
+        const body = await slackWebApiAnswer(response)
+        if (!response.ok || !body || body.ok === false) {
           res.status(502).json({
             error: 'slack_update_failed',
-            providerError: body.error || `http_${response.status}`,
+            providerError: body?.error || `http_${response.status}`,
           })
           return
         }

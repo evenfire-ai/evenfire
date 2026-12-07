@@ -9,6 +9,7 @@ import {
   createToolSearchTool,
 } from '../../capabilities/toolCatalogTools'
 import {
+  buildGfsAttachmentSaveTools,
   buildGfsCopyTools,
   buildGfsReadTools,
   buildGfsWriteTools,
@@ -33,6 +34,7 @@ import {
 import { ScopedWorkspace } from '../../workspace/scopedWorkspace'
 import type { Workspace } from '../../workspace/service'
 import type { AttachmentReadLedger } from '../attachments/attachmentReadBudget'
+import { attachmentSaveAvailable } from '../attachments/attachmentSave'
 import { type ExecutionContext, NativeToolConfig, Tool, ToolRegistry } from '../interfaces'
 import { BasicSafety } from '../safety/safety'
 import type { SessionSearchService } from '../sessionSearch'
@@ -40,6 +42,9 @@ import type { SpilloverStorage } from '../spillover'
 import { ToolDefinition, ToolOutput } from '../types'
 import { AttachmentReadTool } from './attachmentRead'
 import { CronManageTool } from './cronManage'
+import { DocumentReadTool } from './documentRead'
+import { DEFAULT_DOCUMENT_READ_LIMITS } from './documentRead/types'
+import { runDocumentJob } from './documentRead/workerRunner'
 import { FileReadTool } from './fileRead'
 import { FileWriteTool } from './fileWrite'
 import { buildGeneratedArtifactAttachment } from './generatedArtifactAttachments'
@@ -257,6 +262,13 @@ export class NativeToolRegistry implements ToolRegistry {
       ledger?: AttachmentReadLedger
       /** C15/C16 — effective context window the ledger derives its envelope from. */
       contextWindowTokens?: number
+      /** Issue #1640 (X10) — hydrated channel-retained attachments + SHA-256 byte loader. */
+      channelAttachments?: import('../../internalTools/channelAttachmentHydration').ChannelAttachmentToolContext
+      /** Issue #1640 (R68) — `(linkedUserId, sessionKey)` scope for spillover & FTS isolation. */
+      channelScope?: {
+        linkedUserId?: string
+        sessionKey?: string
+      }
     },
     spilloverStorage?: SpilloverStorage,
     sessionSearchService?: SessionSearchService,
@@ -329,7 +341,7 @@ export class NativeToolRegistry implements ToolRegistry {
     )
     this.register(new HttpRequestTool(config.httpAllowlist))
     this.register(new SystemInfoTool())
-    this.register(new JsonTransformTool())
+    this.register(new JsonTransformTool(fileToolsRoot))
 
     // Memory tools: persistent (filesystem), requires workspace.
     if (workspace) {
@@ -362,6 +374,15 @@ export class NativeToolRegistry implements ToolRegistry {
             })
           : []),
         ...(gfsScopes.has('gfs.write') ? buildGfsWriteTools(gfsClient) : []),
+        ...(attachmentSaveAvailable(gfsScopes, sourceMessage?.attachments) ||
+        (gfsScopes.has('gfs.write') &&
+          (attachmentOptions?.channelAttachments?.attachments.length ?? 0) > 0)
+          ? buildGfsAttachmentSaveTools(
+              gfsClient,
+              sourceMessage?.attachments ?? [],
+              attachmentOptions?.channelAttachments
+            )
+          : []),
         ...(gfsScopes.has('gfs.read') && gfsScopes.has('gfs.write')
           ? buildGfsCopyTools(gfsClient)
           : []),
@@ -376,7 +397,17 @@ export class NativeToolRegistry implements ToolRegistry {
     // by `executeSingleTool`. Only registered when the host wires a real
     // `SpilloverStorage` (i.e. spillover feature is enabled).
     if (spilloverStorage) {
-      this.register(new SpilloverReadTool(spilloverStorage))
+      this.register(
+        new SpilloverReadTool(
+          spilloverStorage,
+          attachmentOptions?.channelScope
+            ? {
+                linkedUserId: attachmentOptions.channelScope.linkedUserId,
+                sessionKey: attachmentOptions.channelScope.sessionKey,
+              }
+            : undefined
+        )
+      )
     }
 
     // T3.1 — `clerum__session_search` lets the LLM recall past messages of
@@ -385,12 +416,23 @@ export class NativeToolRegistry implements ToolRegistry {
     // server-side. Cron-triggered turns without an origin message do not
     // get the tool — same gating as `CronManageTool`.
     if (sessionSearchService && sourceMessage) {
-      this.register(new SessionSearchTool(sessionSearchService, sourceMessage))
+      this.register(
+        new SessionSearchTool(
+          sessionSearchService,
+          sourceMessage,
+          attachmentOptions?.channelScope?.linkedUserId
+        )
+      )
     }
 
-    // #666 — `clerum__attachment_read` reads the `kind:'file'` attachments of
-    // the message that started this turn. Only registered when there is one.
-    if (sourceMessage?.attachments?.some(a => a.kind === 'file')) {
+    // #666 / #1640 — `clerum__attachment_read` reads the `kind:'file'`
+    // attachments of this turn OR retained in this session's channel attachment
+    // store. Only registered when there is at least one file attachment.
+    const retainedChannelAttachments = attachmentOptions?.channelAttachments?.attachments ?? []
+    const hasInlineFileAttachments =
+      sourceMessage?.attachments?.some(a => a.kind === 'file') === true
+    const hasRetainedFileAttachments = retainedChannelAttachments.some(a => a.kind === 'file')
+    if (sourceMessage && (hasInlineFileAttachments || hasRetainedFileAttachments)) {
       const maxBytes = config.attachmentTextReadMaxBytes
       if (maxBytes === undefined) {
         throw new Error(
@@ -411,8 +453,39 @@ export class NativeToolRegistry implements ToolRegistry {
       // ConfigStore secrets the loop's tool-output sanitizer applies.
       const redactor = new BasicSafety(attachmentOptions?.secretEntriesProvider)
       this.register(
-        new AttachmentReadTool(sourceMessage, maxBytes, { contextWindowTokens, ledger, redactor })
+        new AttachmentReadTool(sourceMessage, maxBytes, {
+          contextWindowTokens,
+          ledger,
+          redactor,
+          retainedAttachments: retainedChannelAttachments,
+          loadRetainedBytes: attachmentOptions?.channelAttachments?.loadBytes,
+        })
       )
+      // #656 / #1640 — PDF and XLSX attachments (inline or retained) are read
+      // by `clerum__document_read`, which draws from the same turn ledger.
+      const allFileAttachments = [
+        ...(sourceMessage.attachments ?? []),
+        ...retainedChannelAttachments,
+      ]
+      if (
+        allFileAttachments.some(
+          a =>
+            a.kind === 'file' &&
+            (a.fileReference?.reader === 'pdf' || a.fileReference?.reader === 'xlsx')
+        )
+      ) {
+        this.register(
+          new DocumentReadTool(sourceMessage, {
+            contextWindowTokens,
+            ledger,
+            redactor,
+            runJob: runDocumentJob,
+            limits: DEFAULT_DOCUMENT_READ_LIMITS,
+            retainedAttachments: retainedChannelAttachments,
+            loadRetainedBytes: attachmentOptions?.channelAttachments?.loadBytes,
+          })
+        )
+      }
     }
 
     const envGetter = (key: string): string | undefined => {
@@ -430,10 +503,11 @@ export class NativeToolRegistry implements ToolRegistry {
         workflowEnvGetter('MCP_HOST_WORKFLOW_CONTROL_TOKEN'))
     ) {
       const targetUserId = sourceMessage?.channelType === 'rpc' ? sourceMessage.sender.trim() : ''
-      const targetTeamId =
-        sourceMessage?.channelType === 'rpc' && typeof sourceMessage.metadata?.teamId === 'string'
-          ? sourceMessage.metadata.teamId.trim()
-          : ''
+      const rawTeamId =
+        sourceMessage?.channelType === 'rpc'
+          ? (sourceMessage.authorityV2?.effectiveTeamId ?? sourceMessage.metadata?.teamId)
+          : undefined
+      const targetTeamId = typeof rawTeamId === 'string' ? rawTeamId.trim() : ''
       const sourceConversationId =
         sourceMessage?.channelType === 'rpc' && typeof sourceMessage.threadId === 'string'
           ? sourceMessage.threadId.trim()

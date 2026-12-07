@@ -76,6 +76,14 @@ spec:
           value: "false"
         - name: WRC_MAX_WORKFLOW_STEPS
           value: "100"
+        # issue #299: external-egress accumulator knobs. Declared explicitly so
+        # the production values are reviewable; both equal the code defaults.
+        # The overlap must stay at least twice the refresh interval (60s), and
+        # the entry cap bounds the FQDN provenance annotation.
+        - name: WRC_EXTERNAL_EGRESS_OVERLAP_SECONDS
+          value: "3600"
+        - name: WRC_EXTERNAL_EGRESS_MAX_ENTRIES
+          value: "256"
         - name: CLERUM_WORKFLOW_MAX_WORKLOADS_PER_RECIPE
           valueFrom:
             configMapKeyRef:
@@ -112,6 +120,19 @@ spec:
             configMapKeyRef:
               name: control-api-config
               key: CLERUM_REGISTRY_URL
+              optional: true
+        # profile-ui origin for the EvenDrive web links of workflow pods
+        # (forwarded to workflow mcp-host pods as MCP_HOST_PROFILE_UI_BASE_URL).
+        # Same key invitations already send users to, read from the rendered
+        # ConfigMap at container start, so a later change to the key needs a
+        # WRC restart (which recreates the eager SDK mcp-host pods). Optional:
+        # without the key WRC forwards nothing, so the pods have no origin to
+        # build web links from.
+        - name: WRC_PROFILE_UI_BASE_URL
+          valueFrom:
+            configMapKeyRef:
+              name: control-api-config
+              key: CONTROL_API_DESKTOP_PROFILE_UI_BASE_URL
               optional: true
         # Step output stored in WorkflowRecipe status is only a bounded preview.
         # Keep max_steps * preview_chars under the Kubernetes object budget

@@ -58,7 +58,7 @@ What the host-context-controller (HCC) creates for **each agent (Host)**:
 
 | Resource                                     | Namespace  | Default                                                                                 |
 | -------------------------------------------- | ---------- | --------------------------------------------------------------------------------------- |
-| `mcp-host` Deployment                        | `mcp-host` | 100m CPU / 128Mi requested, 500m / 512Mi limit (`CONTEXT_MAPPER_HOST_RESOURCES_*`)      |
+| `mcp-host` Deployment                        | `mcp-host` | 100m CPU / 128Mi requested, 500m / 2Gi limit (`CONTEXT_MAPPER_HOST_RESOURCES_*`)        |
 | Service                                      | `mcp-host` |                                                                                         |
 | Workspace PVC                                | `mcp-host` | RWO, 10Gi (`CONTEXT_MAPPER_HOST_WORKSPACE_SIZE`)                                        |
 | `channel-reader-<host>` Deployment + Service | `channels` | Always created. `replicas: 0` until a CommunicationChannel references the Host, then 1. |
@@ -129,15 +129,73 @@ port-forwards; set them in your overlay:
 | ------------------------------------------------------------------------------------------------------------------------------------- | -------------------- |
 | `CONTROL_API_CONTROL_UI_BASE_URL`                                                                                                     | `control-api-config` |
 | `CONTROL_API_DESKTOP_PROFILE_UI_BASE_URL`, `CONTROL_API_DESKTOP_EXTERNAL_REST_API_BASE_URL`, `CONTROL_API_DESKTOP_RPC_PROXY_BASE_URL` | `control-api-config` |
+| `EXTERNAL_REST_API_DESKTOP_PROFILE_UI_BASE_URL`                                                                                       | `external-rest-api`  |
 | `CONTROL_API_OAUTH_CALLBACK_BASE_URL`                                                                                                 | `control-api-config` |
 | `CONTROL_API_GOOGLE_CLIENT_ID` (placeholder in base)                                                                                  | `control-api-config` |
 | `RPC_PROXY_CORS_ORIGIN`, `RPC_PROXY_OAUTH_CALLBACK_BASE_URL`                                                                          | `rpc-proxy-config`   |
+
+host-context-controller and workflow-recipes read `CONTROL_API_DESKTOP_PROFILE_UI_BASE_URL` from
+`control-api-config` and forward it, as the origin for EvenDrive web links, to the mcp-host pods they
+create. Alongside it they forward a loopback flag only from `HCC_MCP_HOST_ALLOW_LOOPBACK_PROFILE_UI` /
+`WRC_ALLOW_LOOPBACK_PROFILE_UI`, which only the minikube overlays set. The controllers validate neither
+value: whatever consumes them in the pod must treat a local-only origin, one that only reaches the machine
+opening the link, as unconfigured unless that flag reaches it. That covers more than the obvious hosts: for
+example any `*.localhost` name, all of `127.0.0.0/8` and `0.0.0.0/8`, not just `127.0.0.1`, `::1` and
+`localhost`. Do not set
+those flags in your overlay; set the profile-ui URL instead. Because base ships a loopback value, the first
+rollout of a host-context-controller and workflow-recipes that forward it restarts every Host pod and
+recreates the eager Plugin Workload SDK mcp-host pods once.
+
+Both controllers read `CONTROL_API_DESKTOP_PROFILE_UI_BASE_URL` when their container starts, and nothing
+restarts them when `control-api-config` changes. After changing that key later (for example, a new
+domain), restart host-context-controller and workflow-recipes, or the mcp-host pods keep receiving the old
+value. That restart in turn restarts every Host pod and recreates the eager Plugin Workload SDK mcp-host
+pods, because the value is part of their pod spec.
 
 Set `CONTROL_API_OAUTH_CALLBACK_BASE_URL` and `RPC_PROXY_OAUTH_CALLBACK_BASE_URL`
 to the same public origin, with no path or trailing slash. If you use OAuth
 connectors, also set `MCP_OAUTH_BROKER_ENABLED: "true"` in `control-api-config`.
 Base leaves it off, and without it the agent asks for consent forever even after
 the user authorizes. See [OAuth connectors](../how-to/connect-oauth-connector.md).
+
+`EXTERNAL_REST_API_DESKTOP_PROFILE_UI_BASE_URL` is an `env` entry on the
+`external-rest-api` Deployment (namespace `profiles`), not a `control-api-config`
+key: that ConfigMap lives in `control-plane` and a Pod cannot read a ConfigMap
+from another namespace. Set it to the same origin as
+`CONTROL_API_DESKTOP_PROFILE_UI_BASE_URL`; nothing keeps the two in sync for
+you (on a local Minikube branch profile the setup script rewrites only this
+one, to the branch's Profile UI port, together with
+`EXTERNAL_REST_API_PUBLIC_BASE_URL` and `EXTERNAL_REST_API_DESKTOP_RPC_PROXY_BASE_URL`,
+to the branch's forwarded ports). external-rest-api publishes it as
+`profileUiBaseUrl` in `GET /api/v1/desktop/environment`, and the Desktop App
+uses it to open EvenDrive share links. Base leaves it unset. Unset or blank,
+the response carries `profileUiBaseUrl: null` silently; any other value that is
+not an `http(s)` origin without credentials, path, query or fragment also
+publishes `null` and logs one warning at startup. With `null` the Desktop App
+keeps resolving Profile UI on its
+own.
+
+The server accepts any `http(s)` origin, but the Desktop App keeps only the
+ones it can safely put in a shared link, and treats any other value as `null`
+(it drops the origin it had stored, and nothing is logged on the server):
+
+- When it reaches external-rest-api on a loopback address (a port-forward),
+  it keeps only a loopback origin: `localhost`, `127.0.0.1` or `[::1]`.
+- Otherwise it keeps only an `https` origin whose host is not local to the
+  machine that opens the link: not `localhost` or `*.localhost`, not
+  `127.0.0.0/8` or `0.0.0.0/8` (also IPv4-mapped), not `[::1]` or `[::]`, and
+  not a hosts-file loopback alias such as `localhost.localdomain`.
+
+In production, set it to the public `https` origin of Profile UI.
+
+`RPC_PROXY_MCP_SERVER_NAMESPACE` (base Deployment `env`, default `mcp-server`
+when unset) names the namespace of the MCP servers for rpc-proxy. If you move the
+MCP servers, set it to the same value as control-api's
+`CONTROL_API_MCP_SERVERS_NAMESPACE`.
+
+`MCP_HOST_ACTIVITY_MAX_EVENT_BYTES` (default `2048`) caps one Host activity
+event. rpc-proxy reads the same variable to size the activity frames it relays,
+so if you change it, set the same value on the Host and on rpc-proxy.
 
 ## Outbound destinations
 
@@ -188,7 +246,10 @@ agent pod with `envFrom`, and `rpc-proxy` reads `rpc-proxy-config`. Neither is
 in base; without them those pods fail to start. Copy the minikube versions
 ([`mcp-host-config.yaml`](../../deploy/overlays/minikube/configmaps/mcp-host-config.yaml),
 [`rpc-proxy-config.yaml`](../../deploy/overlays/minikube/configmaps/rpc-proxy-config.yaml))
-and replace their values: the minikube `rpc-proxy-config` contains fixed
+and replace their values. In `mcp-host-config`, `HCC_AUTHORITY_MAX_STALENESS_MS`
+must satisfy the
+[mcp-host authority staleness floor](releases-and-upgrades.md#mcp-host-authority-staleness-floor)
+or every Host refuses to start. The minikube `rpc-proxy-config` contains fixed
 development secrets (`RPC_PROXY_DESKTOP_COOKIE_SECRET`,
 `RPC_PROXY_DESKTOP_API_TOKEN`, `RPC_PROXY_SANDBOX_UI_COOKIE_SECRET`) and
 localhost URLs. Many features are off in base and on in minikube; decide each
@@ -197,20 +258,225 @@ of copying minikube's choices.
 
 **Environment-specific values base hard-codes or leaves unset.**
 
-| Setting                                                                             | Base value                | What to do                                                                                                                                                                                                                                   |
-| ----------------------------------------------------------------------------------- | ------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| API server `cidr` in `allow-k8s-api-egress-control-plane`, `-mcp-host`, `-channels` | `10.109.0.1/32`           | Patch to your API server endpoint IP (`kubectl --context "$KCTX" get endpoints kubernetes -n default`). The minikube template [`k8s-api-ip.yaml.template`](../../deploy/overlays/minikube/patches/k8s-api-ip.yaml.template) explains why this is an `ipBlock`. |
-| `CONTEXT_MAPPER_HOST_WORKSPACE_STORAGE_CLASS` (HCC)                                 | `do-block-storage-retain` | Set to a block StorageClass in your cluster.                                                                                                                                                                                                 |
-| `storageClassName` on `control-postgres-data` and `clerum-workflow-output`          | unset                     | Patch, or rely on your default StorageClass.                                                                                                                                                                                                 |
-| `CONTEXT_MAPPER_HOST_IMAGE_PULL_SECRET` (HCC)                                       | `clerum`                  | Name your pull Secret in `mcp-host`, or set `""` if none is needed (minikube sets `""`).                                                                                                                                                     |
-| `CONTEXT_MAPPER_ENFORCE_IMAGE_ALLOWLIST` (HCC)                                      | `"false"` (audit)         | Set `"true"`, and narrow `CONTEXT_MAPPER_ALLOWED_IMAGE_PREFIXES` (base includes `clerum/`).                                                                                                                                                  |
-| `CONTROL_API_ENFORCE_IMAGE_ALLOWLIST` (control-api) | `"false"` (audit) | Set `"true"` so control-api refuses non-allowlisted connector images up front, not only HCC at reconcile. |
+| Setting                                                                             | Base value        | What to do                                                                                                                                                                                                                                                     |
+| ----------------------------------------------------------------------------------- | ----------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| API server `cidr` in `allow-k8s-api-egress-control-plane`, `-mcp-host`, `-channels` | `10.109.0.1/32`   | Patch to your API server endpoint IP (`kubectl --context "$KCTX" get endpoints kubernetes -n default`). The minikube template [`k8s-api-ip.yaml.template`](../../deploy/overlays/minikube/patches/k8s-api-ip.yaml.template) explains why this is an `ipBlock`. |
+| `CONTEXT_MAPPER_HOST_WORKSPACE_STORAGE_CLASS` (HCC)                                 | unset             | Unset uses your cluster's default StorageClass. Set a block StorageClass to choose another one, for example `do-block-storage-retain` on DigitalOcean to keep `Retain`.                                                                                        |
+| `storageClassName` on `control-postgres-data` and `clerum-workflow-output`          | unset             | Patch, or rely on your default StorageClass.                                                                                                                                                                                                                   |
+| `CONTEXT_MAPPER_HOST_IMAGE_PULL_SECRET` (HCC)                                       | unset (no Secret) | Name your pull Secret in `mcp-host` if your Host images need one.                                                                                                                                                                                              |
+| `CONTEXT_MAPPER_WFC_IMAGE_PULL_SECRET` (HCC)                                        | unset (no Secret) | Name your pull Secret in `mcp-host` if your workspace-files-controller image needs one; without it that Deployment ends in `ImagePullBackOff` on a private registry.                                                                                           |
+| `CONTEXT_MAPPER_ENFORCE_IMAGE_ALLOWLIST` (HCC)                                      | `"false"` (audit) | Set `"true"`, and narrow `CONTEXT_MAPPER_ALLOWED_IMAGE_PREFIXES` (base includes `clerum/`).                                                                                                                                                                    |
+| `CONTROL_API_ENFORCE_IMAGE_ALLOWLIST` (control-api)                                 | `"false"` (audit) | Set `"true"` so control-api refuses non-allowlisted connector images up front, not only HCC at reconcile.                                                                                                                                                      |
 
 For a read-only check of API-server and DNS egress before you rely on
 enforcement, see [`deploy/scripts/np-enforce-preflight.sh`](../../deploy/scripts/np-enforce-preflight.sh).
 It was written for GKE; read it before you run it elsewhere.
 
 ## Install order
+
+The RPC Proxy → MCP Host edge has one protocol, `signed-assertion-v1`, with no
+transitional mode. control-api signs a short-lived edge assertion (RS256, at most
+300 seconds) with the RPC signing key it already holds
+(`CONTROL_API_RPC_JWT_PRIVATE_KEY`), RPC Proxy forwards it as
+`x-clerum-edge-assertion`, and each MCP Host verifies it with the RPC public key
+(`CLERUM_AUTH_JWT_PUBLIC_KEY`). No extra secret is needed.
+
+- **Before the upgrade: RBAC and the HCC env.**
+  - HCC reads `deployment/rpc-proxy` (`get deployments`) and lists its pods
+    (`list pods`) in namespace `rpc-proxy` before every Host create or
+    template move. The rules are in `deploy/base/rpc-proxy/rbac.yaml`. If your
+    CD strips Roles from the overlay apply, run
+    [`deploy/scripts/bootstrap-rbac.sh`](../../deploy/scripts/bootstrap-rbac.sh)
+    with an admin kubeconfig before HCC rolls out:
+
+    ```bash
+    CONTEXT="$KCTX" CONFIRM=yes bash deploy/scripts/bootstrap-rbac.sh
+    ```
+
+    The script applies every `rbac.yaml`, `clusterroles.yaml` and
+    `clusterrolebindings.yaml` under `deploy/base`, not only the RPC Proxy
+    Role. Always pass `CONTEXT`: without it the script applies to the current
+    kubeconfig context and asks for no confirmation. With `CONTEXT` set, it
+    refuses a context whose name contains `clerum` (and none of `example-dev`,
+    `clerum-test`, `minikube` or `kind`) unless `CONFIRM=yes`. Without these
+    rules the read is refused and HCC creates and wakes no Host. Check with:
+
+    ```bash
+    kubectl --context "$KCTX" auth can-i get deployments/rpc-proxy -n rpc-proxy \
+      --as=system:serviceaccount:control-plane:host-context-controller
+    kubectl --context "$KCTX" auth can-i list pods -n rpc-proxy \
+      --as=system:serviceaccount:control-plane:host-context-controller
+    ```
+
+    When the barrier blocks, HCC logs `RpcProxyEdgeCohortBarrierError`. Its
+    message has one of two forms:
+    - `RPC Proxy edge protocol cohort cannot be read`: a read failed. The
+      message names the read (`reading Deployment "rpc-proxy"` or
+      `listing pods "app=rpc-proxy"`), the namespace, and `HTTP <status>`, or
+      `no HTTP status` when the API server returned none (timeout, network
+      error). Two statuses add a hint:
+      - `HTTP 403` on either read: the rules above are missing. The message
+        names the Role, RoleBinding and ServiceAccount; apply them as above.
+      - `HTTP 404` on the Deployment read: no RPC Proxy Deployment in that
+        namespace. Check `CONTEXT_MAPPER_RPC_PROXY_NAMESPACE`.
+
+      Any other status and `no HTTP status` add no hint.
+
+    - `is not fully on signed-assertion-v1`: the RPC Proxy rollout has not
+      finished. The message lists what blocks it (generation not observed,
+      template label, or the unlabelled pods by name). HCC retries on the next
+      reconcile of the Host.
+
+  - HCC refuses to start unless
+    `CONTEXT_MAPPER_HOST_RPC_PROXY_EDGE_PROTOCOL=signed-assertion-v1`.
+    `deploy/base/control-plane/host-context-controller.yaml` sets it. An
+    install that renders the HCC env, the RPC Proxy pod template or the Roles
+    from its own copy of the manifests must refresh that copy at a base that
+    contains this release before it ships the new HCC image.
+
+- **Upgrade order:** control-api, then RPC Proxy, then HCC and the Hosts. HCC
+  creates no Host Deployment, and moves no Host pod template onto
+  `clerum.io/rpc-proxy-edge-protocol=signed-assertion-v1`, until the whole RPC
+  Proxy pod cohort carries that label. A held Host Deployment that keeps its
+  old pod template (only its replicas change) is updated without that wait.
+  Suspending a Host that still has its old template also moves the template,
+  so that suspension waits too; HCC retries it on its next reconcile of the
+  Host (`CONTEXT_MAPPER_HOST_RESYNC_SEC`, default 300 seconds).
+- **Rollback order:** HCC and the Hosts first, then RPC Proxy, then control-api.
+  RPC Proxy may stop forwarding the assertion only after no Host requires it.
+  A pipeline that applies the whole previous release at once, or control-api
+  first, does not follow this order and cuts Desktop → Host traffic twice:
+  while control-api is old and RPC Proxy is new, every Host route request
+  that control-api authorizes under V1 authority answers 503
+  `authority_unavailable` because control-api returns no edge assertion
+  (with `CONTROL_API_USER_ACCESS_ACTION_CONTEXT_V2` unset that is every Host
+  route except session search, which is V2-only and answers 403 as before)
+  (RPC Proxy logs `control-api answered the host resolve without an edge
+  assertion`); while RPC Proxy is old and
+  the Hosts are new, every Host answers 401 until HCC has replaced them all.
+  Roll back by hand in this order: HCC, wait until the label check below
+  lists nothing, then RPC Proxy, then control-api.
+  - Roll HCC back to its previous Deployment revision, which restores image,
+    env and labels together:
+    `kubectl --context "$KCTX" -n control-plane rollout undo deployment/host-context-controller --to-revision=<n>`.
+    Released HCC versions up to v0.12.1 do not read
+    `CONTEXT_MAPPER_HOST_RPC_PROXY_EDGE_PROTOCOL`. A `dev` build from before
+    this release accepts only `legacy-headers` or `dedicated-header-v1` and
+    refuses `signed-assertion-v1` at start, so an image-only rollback to such
+    a build leaves no HCC running (one replica, `Recreate` strategy).
+  - Roll RPC Proxy back only after this lists nothing:
+
+    ```bash
+    kubectl --context "$KCTX" -n mcp-host get deployments,pods \
+      -l 'clerum.io/managed-by=host-context-controller,clerum.io/host,clerum.io/rpc-proxy-edge-protocol=signed-assertion-v1'
+    ```
+
+    This is the label part of the gate the Minikube wrapper enforces
+    (`host_cohort_unsigned` in `scripts/minikube/rpc-proxy-edge-rollout-gate.sh`).
+    Hosts held by a blocked suspension, or suspended with a pending resource
+    change, keep `signed-assertion-v1` until the hold clears or the Host
+    wakes, so the list can stay non-empty for them.
+
+- **Keep V2 off.** Leave `CONTROL_API_USER_ACCESS_ACTION_CONTEXT_V2` unset on
+  control-api for the whole life of this release, including through any RPC
+  Proxy rollback. A Host refuses every request that carries V2 authority, and
+  an RPC Proxy older than this release refuses the V2 checkpoint that
+  control-api now returns with the edge assertion.
+- **Issuer.** control-api signs with `CONTROL_API_RPC_JWT_ISSUER` from
+  ConfigMap `control-api-config` (namespace `control-plane`). Each Host checks
+  `CLERUM_AUTH_JWT_ISSUER` from the ConfigMap HCC injects into Hosts
+  (`CONTEXT_MAPPER_HOST_CONFIGMAP_NAME`, default `mcp-host-config`, namespace
+  `mcp-host`); unset means `control-api`. The two values must match.
+- **Completion gate.** The upgrade is complete when this lists nothing:
+
+  ```bash
+  kubectl --context "$KCTX" -n mcp-host get deployments,pods \
+    -l 'clerum.io/managed-by=host-context-controller,clerum.io/host,clerum.io/rpc-proxy-edge-protocol!=signed-assertion-v1'
+  ```
+
+  and the same command with `clerum.io/rpc-proxy-edge-protocol=signed-assertion-v1`
+  lists every Host. The `clerum.io/host` key leaves out the
+  workspace-files-controller Deployments, which HCC also manages but which
+  carry no protocol label. Hosts held by a blocked suspension, or suspended
+  with a pending resource change, keep the old template until the hold clears
+  or the Host wakes, so the gate can stay non-empty for them.
+
+- **Host refusal log.** A Host logs one warning for each edge assertion it
+  refuses, then answers 401. The fields are `event`
+  (`runtime_edge_assertion_refused`), `reason`, `scope` (the route scope),
+  `errorName` (only with `verify-failed`) and `claimError` (only with
+  `claims-rejected`). No token, header value or key is logged. Example:
+
+  ```text
+  {"event":"runtime_edge_assertion_refused","reason":"verify-failed","scope":"host:approval:write","errorName":"JsonWebTokenError","timestamp":"…","level":"warn","msg":"[Server] Refused rpc-proxy edge assertion"}
+  ```
+
+  `reason` is one of `missing`, `not-a-string`, `v2-refused`,
+  `no-verification-key`, `verify-failed`, `typ-mismatch` and
+  `claims-rejected`. `not-a-string` does not occur over HTTP, because Node
+  joins repeated headers into one string. The others mean:
+
+  | What you see                                              | Meaning                                                                                                                                                                                         |
+  | --------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+  | `missing`                                                 | An RPC Proxy older than this release, or a V2 request with no assertion.                                                                                                                        |
+  | `v2-refused`                                              | The request carries V2 authority: the V2 policy is on. Turn it off.                                                                                                                             |
+  | `no-verification-key`                                     | `CLERUM_AUTH_JWT_PUBLIC_KEY` is empty and `CLERUM_ENABLE_AUTH=false`. With auth on (the default), a Host with no key does not start.                                                            |
+  | `verify-failed` with `JsonWebTokenError` on every request | The Host's key or issuer differs from control-api's signer.                                                                                                                                     |
+  | `verify-failed` with `TokenExpiredError`                  | Clock skew, or a request at the end of its assertion's life.                                                                                                                                    |
+  | `typ-mismatch`                                            | Signed by the right key for the edge audience, but with another header type: control-api and Host versions differ.                                                                              |
+  | `claims-rejected` with `claimError`                       | The assertion's host, user, team or scope does not match this Host or route; `claimError` names which, for example `host mismatch`, `sub mismatch`, `teamId mismatch` or `route scope missing`. |
+  | `claims-rejected` with `claimError: iat is in the future` | The assertion was issued more than 5 seconds ahead of the Host's clock: the Host's clock is behind control-api's. Fix the node's time sync; the Host refuses every RPC Proxy request until then. |
+
+- **Image tags.** Never republish a Host or RPC Proxy image tag. The HCC
+  barrier checks the pod template label, not the image. A republished tag
+  lets a Host pod with the old label start on the new image (wake from zero,
+  eviction, node drain) while RPC Proxy is still old, and that Host answers
+  401.
+- **Host restarts.** The upgrade replaces every Host Deployment. Host
+  Deployments use the `Recreate` strategy, HCC does not wait for one Host to
+  come back before it replaces the next (`HCC_HOST_FULL_RECONCILE_CONCURRENCY`,
+  default 2, limits concurrent reconciles, not downtime), and the Host pod
+  sets no `terminationGracePeriodSeconds`, so in-flight tasks are cut after
+  the Kubernetes default of 30 seconds. Plan a maintenance window.
+- **Retired edge credentials.** No release up to v0.12.1 created or read
+  Secret `rpc-proxy-edge-credentials` (namespace `mcp-host`) or the key
+  `RPC_PROXY_MCP_HOST_EDGE_TOKEN` in Secret `rpc-proxy-secrets` (namespace
+  `rpc-proxy`); only `dev` builds from before this release did. This release
+  reads neither. If your cluster ran such a `dev` build, keep both until the
+  rollback window closes, then delete them: an HCC rolled back to that build
+  with `CONTEXT_MAPPER_HOST_RPC_PROXY_EDGE_PROTOCOL=dedicated-header-v1` writes
+  Host pods that require the Secret, and that RPC Proxy build uses the key
+  only for V2 Host traffic (it starts without it).
+- **Key sync after every overlay apply.** From this release every Desktop →
+  Host route depends on `CLERUM_AUTH_JWT_PUBLIC_KEY` in `mcp-host-config`;
+  before it, only `POST /v1/runtime/compact` and session search did. An
+  overlay apply overwrites that ConfigMap with the key literal committed in
+  the overlay, so the production orchestrator (owned by
+  `keyper-labs/evenfire-infra`, see above) runs
+  `scripts/minikube/sync-auth-key.sh` right after it. The script patches the
+  key back from `RPC_PROXY_JWT_PUBLIC_KEY` in Secret `rpc-proxy-secrets`,
+  checks that every Deployment in `mcp-host` that binds the key (HCC-managed
+  Hosts included) runs with it, restarts the ones that drifted, and fails
+  otherwise. The orchestrator's phased apply rolls out and verifies
+  control-api before RPC Proxy and HCC change. A Host started between the
+  apply and the sync answers 401 on every Desktop → Host route until the sync
+  restarts it.
+- **Confirm three keys match before the upgrade:** the public half of
+  control-api's RPC signing key (`CONTROL_API_RPC_JWT_PRIVATE_KEY` in Secret
+  `control-api-secrets`, namespace `control-plane`), `RPC_PROXY_JWT_PUBLIC_KEY`
+  in Secret `rpc-proxy-secrets` (namespace `rpc-proxy`), and
+  `CLERUM_AUTH_JWT_PUBLIC_KEY` in ConfigMap `mcp-host-config` (namespace
+  `mcp-host`). Compare SHA-256 digests of the DER public key, and print only
+  the digests. Secret values are base64 in `.data`; ConfigMap values are not.
+  The key may be stored with real newlines or a literal `\n` (the Host
+  accepts both), so normalize it before hashing. At runtime, a Host refusal
+  log with `verify-failed` and `JsonWebTokenError` is the signal that the
+  keys drifted.
+
+The in-repository executable barrier covers the supported Minikube path. Production
+GCP rollout and rollback orchestration is owned by `keyper-labs/evenfire-infra`;
+this OSS repository does not publish its exact workflow path. That orchestrator
+must enforce both orders before this release reaches production.
 
 [minikube.md](minikube.md) and `scripts/minikube/full-setup.sh` show the full
 dependency graph. The minikube scripts are bound to a minikube profile; the
@@ -254,10 +520,17 @@ kubectl --context "$KCTX" cluster-info   # confirm this is the cluster you mean
    Control UI CSRF secret, the prompt-history encryption key, and the
    Secrets and public-key ConfigMaps that carry them. Then run
    [`deploy/scripts/apply-inter-service-tokens.sh`](../../deploy/scripts/apply-inter-service-tokens.sh)
-   for the service-to-service tokens. Know these before you run them:
+   for the service-to-service tokens with the same explicit context:
+   ```bash
+   CONTEXT="$KCTX" bash deploy/scripts/apply-inter-service-tokens.sh
+   ```
+   Know these before you run them:
    - `gen-jwt-keys.sh` generates **new** keys on every run. Running it again
      rotates every key, including the OAuth encryption key. Run it once and
-     keep the output.
+     keep the output. A second run is a full re-bootstrap that cuts service,
+     not a rotation: it restarts only the Deployments in `mcp-host`, so until
+     you restart control-api and RPC Proxy, every Desktop → Host request
+     returns 401.
    - Set `ADMIN_BOOTSTRAP_PASSWORD_HASH` (a bcrypt hash) before you run it.
      Otherwise it writes a placeholder hash.
    - It writes the `control-postgres` Secret with user `postgres` and password
@@ -268,7 +541,9 @@ kubectl --context "$KCTX" cluster-info   # confirm this is the cluster you mean
      `CLERUM_AUTH_JWT_PUBLIC_KEY`. `gen-jwt-keys.sh` patches it only if the
      ConfigMap already exists, so after your first overlay apply (and after
      any apply that rewrites it) copy `RPC_PROXY_JWT_PUBLIC_KEY` from Secret
-     `rpc-proxy-secrets` (namespace `rpc-proxy`) into it. Never keep the key
+     `rpc-proxy-secrets` (namespace `rpc-proxy`) into it, then restart every
+     Deployment in `mcp-host`: from this release every Desktop → Host route
+     depends on that key. Never keep the key
      from the minikube copy. `control-api-public-key` and
      `clerum-wrc-public-key` are not in base: `gen-jwt-keys.sh` creates them
      and `kubectl apply -k` leaves them alone.
@@ -291,6 +566,11 @@ kubectl --context "$KCTX" cluster-info   # confirm this is the cluster you mean
    If you use the Global File System, follow
    [GFS permission-store credential lifecycle](gfs-permission-store.md)
    (`provision-gfs-db.sh`, `provision-gfs-runtime.sh`).
+   The instance-provisioning path in `provision-gfs-runtime.sh` requires `jq`.
+   When it applies the overlay's instances directory, it preserves the live
+   connector associations of `mcp-server/context1`; removing a connector from
+   that directory does not remove the association. Remove it through Control UI
+   or an explicit administrative update instead.
    `provision-gfs-runtime.sh` refuses a non-dev context unless it is listed in
    `ALLOWED_CONTEXTS` or you pass `--allow-prod`. `provision-gfs-db.sh` has no
    such guard: it runs against whatever `CONTEXT` you give it, so check that

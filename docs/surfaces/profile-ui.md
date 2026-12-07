@@ -14,7 +14,7 @@ Surfaces](README.md) for how the three consoles divide the platform.
 1. **An invite is created** — either by an admin in the [Control
    UI](control-ui.md) (through `control-api`), or by an authenticated
    Profile UI member at `/members/invite`, which posts to `external-rest-api
-   POST /api/v1/members/invite`.
+POST /api/v1/members/invite`.
 2. **The invitation email reaches the invitee** — sent by evenfire's shared
    registration hub in [hosted
    mode](../how-to/member-invitations-self-hosted.md), or by your own
@@ -27,23 +27,44 @@ Surfaces](README.md) for how the three consoles divide the platform.
    before landing on the route below.
 3. **The invited person opens `/invitations/[token]`** — no Profile UI login
    required. The page loads the invitation preview from `external-rest-api
-   GET /api/v1/invitations/token/:token` before it renders.
+GET /api/v1/invitations/token/:token` before it renders.
 4. **They accept it**, then **set a password** on the same screen: the
    invitation token, email, invitation id, and new password all go to
-   `external-rest-api POST /api/v1/invitations/password`; the invitation
-   session token is never returned in the response body or exposed to page
-   JavaScript — external-rest-api sets it as an HttpOnly cookie.
-5. **Profile UI offers a Download Evenfire link** — not an automatic
-   handoff. The member installs the [Desktop App](desktop-app.md)
-   themselves.
+   `external-rest-api POST /api/v1/invitations/password`. Acceptance issues the
+   invitation session as an HttpOnly cookie; setting the password revokes that
+   session, clears the cookie and answers with `reauthenticationRequired: true`.
+   Profile UI then shows a password-updated screen with no session and a link to
+   the ordinary login. Password reset (`POST
+/api/v1/invitations/password-reset`) follows the same post-password
+   contract. With member sign-in (OIDC) on, the page also offers "Continue with
+   …", never beside the password form or on a password reset whose preview
+   loaded. When the preview could not load, the link's purpose is unknown, so a
+   reset link shows the button too; control-api then starts that sign-in without
+   the invitation, because only a pending member invitation is carried into a
+   sign-in. The button posts the invitation token to `/api/oidc/start`, which
+   starts the provider sign-in with it, or without it if it is malformed.
+5. **The person signs in with the new password** and lands on the profile home.
+   Profile UI offers a Download Evenfire link — not an automatic handoff. The
+   member installs the [Desktop App](desktop-app.md) themselves and completes
+   step 6 from there.
 6. **The Desktop App completes the handoff later**, from its own sign-in
    screen: entering the invited email there makes the Desktop App look up
    the invitation profile and open Profile UI's `/desktop-setup?email=...`
-   in the system browser. The member enters their password once more;
-   Profile UI exchanges it for a short-lived authorization token
-   (`external-rest-api POST /api/v1/invitations/desktop-authorization`) and
-   hands it back to the installed app through the `evenfire://desktop-setup`
-   deep link.
+   in the system browser. The member's signed-in Profile UI session is the
+   authority: Profile UI requests a short-lived authorization token for it
+   (`external-rest-api POST /api/v1/invitations/desktop-authorization`, which
+   takes no password) and hands it back to the installed app through the
+   `evenfire://desktop-setup` deep link.
+7. **With member sign-in (OIDC) on, the Desktop App can sign in through the
+   browser instead.** It opens Profile UI's
+   `/desktop-login#challenge=…&state=…`; the values travel only in the URL
+   fragment, which the browser never sends to a server. The page removes them
+   from the address bar once it has read them, and keeps them in that tab's
+   history entry so a reload or Back still works. The member presses the page's
+   "Continue with …" button and signs in at the configured provider, and
+   Profile UI returns the result to the app through the
+   `evenfire://desktop-login` deep link. This sign-in neither uses an existing
+   Profile UI session nor creates one.
 
 Steps 1–4 above don't need a deployed sibling service for this: self-hosted
 control-api can send the invitation email and validate the token itself via
@@ -56,16 +77,33 @@ for what breaks without it.
 
 ## Routes
 
-- `/` — password login when signed out, profile home once signed in.
-- `/settings` → `/settings/profile`, plus `/settings/social` and
-  `/settings/social/[network]` for channel linking.
+- `/` — password login when signed out; signed-in users redirect to `/channels`,
+  then `/channels/telegram`.
+- `/channels/[network]` — Social channels and provider connect/verification
+  for Telegram, Slack, and Teams.
+- `/settings` → `/settings/profile`; `/settings/approval-channels` — preferred
+  approval-channel settings.
 - `/members`, `/members/[userId]`, and `/members/invite` — team membership
   management.
-- `/approval-channels` and `/connected-accounts` — notification and
-  linked-account preferences.
+- `/connected-accounts` — linked-account preferences.
+- Legacy `/settings/social` → `/channels`, `/settings/social/[network]` →
+  `/channels/[network]`, and `/approval-channels` → `/settings/approval-channels`
+  remain compatibility redirects for existing bookmarks and delivered links.
 - `/invitations/[token]` and `/forgot-password` — reachable without a
   session.
 - `/desktop-setup` — the Desktop App handoff, above.
+- `/open/apps/<namespace>/<name>` and `/open/files?uri=…` — browser landing
+  pages for shared app and EvenDrive links; they hand the link to the Desktop
+  App as `evenfire://app/…` or `evenfire://files?uri=…`.
+- `/desktop-login` — the Desktop App's browser sign-in (step 7 above),
+  reachable without a session.
+
+## Sign-out
+
+If the server does not confirm a sign-out (a 404 during a rollout window, a 503,
+or a network failure), Profile UI stops using the session cookie until the next
+successful sign-in, a confirmed sign-out, or an accepted password reset, and
+tells the member.
 
 ## Deploy
 

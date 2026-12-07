@@ -175,6 +175,67 @@ export const entityChangeStreamResyncRequiredTotal = getOrCreateCounter({
   labelNames: ['principal_kind'] as const as Array<'principal_kind'>,
 })
 
+// ─── GFS watch stream metrics ───────────────────────────────────────────
+export const gfsWatchConnectionsActive = getOrCreateGauge({
+  name: 'gfs_watch_connections_active',
+  help: 'Admitted GFS watch stream connections.',
+  labelNames: ['principal_kind'] as const as Array<'principal_kind'>,
+})
+
+export const gfsWatchDisconnectsTotal = getOrCreateCounter({
+  name: 'gfs_watch_disconnects_total',
+  help: 'GFS watch stream closures by bounded reason.',
+  labelNames: ['reason'] as const as Array<'reason'>,
+})
+
+export const gfsWatchFramesSentTotal = getOrCreateCounter({
+  name: 'gfs_watch_frames_sent_total',
+  help: 'GFS watch frames handed to HTTP responses.',
+  labelNames: ['frame_type'] as const as Array<'frame_type'>,
+})
+
+export const gfsWatchNotifyInvalidTotal = getOrCreateCounter({
+  name: 'gfs_watch_notify_invalid_total',
+  help: 'GFS watch NOTIFY payloads rejected by their channel schema.',
+  labelNames: ['channel'] as const as Array<'channel'>,
+})
+
+export const gfsWatchDispatchFailedTotal = getOrCreateCounter({
+  name: 'gfs_watch_dispatch_failed_total',
+  help: 'GFS watch NOTIFY handlers that threw after the payload validated.',
+  labelNames: ['channel'] as const as Array<'channel'>,
+})
+
+export const gfsWatchTickFailedTotal = getOrCreateCounter({
+  name: 'gfs_watch_tick_failed_total',
+  help: 'GFS watch process-level entry points (timers, library events) that threw or rejected.',
+  labelNames: ['name'] as const as Array<'name'>,
+})
+
+export const gfsWatchCmdDroppedTotal = getOrCreateCounter({
+  name: 'gfs_watch_cmd_dropped_total',
+  help: 'Valid GFS watch commands the owning replica refused (binding mismatch, seq jump).',
+  labelNames: ['reason'] as const as Array<'reason'>,
+})
+
+export const gfsWatchExpansionFailclosedTotal = getOrCreateCounter({
+  name: 'gfs_watch_expansion_failclosed_total',
+  help: 'GFS watch fail-closed holds of every connected user: an authorization expansion failed twice, or a revocation hint was unreadable.',
+  labelNames: [],
+})
+
+export const gfsWatchKeyDeferredTotal = getOrCreateCounter({
+  name: 'gfs_watch_key_deferred_total',
+  help: 'GFS watch keys an op left deferred, by bounded cause.',
+  labelNames: ['cause'] as const as Array<'cause'>,
+})
+
+export const gfsWatchTotalFailedTotal = getOrCreateCounter({
+  name: 'gfs_watch_total_failed_total',
+  help: 'GFS watch awaited steps that failed, classified as transient infrastructure or defect.',
+  labelNames: ['label', 'kind'] as const as Array<'label' | 'kind'>,
+})
+
 // ─── Auth token counters ──────────────────────────────────────────────────
 export const mcpHostJwtIssueTotal = getOrCreateCounter({
   name: 'workflow_auth_issue_total',
@@ -239,7 +300,7 @@ export const mcpHostJwtReissueTotal = getOrCreateCounter({
 
 // OAuth mcp-server broker refused a caller on its Host binding. reason:
 // lineage | unauthenticated | host_not_bound | server_not_found |
-// context_ref_mismatch | no_grant | unavailable. route: user_token |
+// no_grant | unavailable. route: user_token |
 // grants_exists. The mcp-server and Host go to the log, never a label.
 export const mcpOauthBrokerDeniedTotal = getOrCreateCounter({
   name: 'mcp_oauth_broker_denied_total',
@@ -694,13 +755,42 @@ export function recordGovernedTraceOperationalError(
 export const llmAllowlistConfigMapWriteFailuresTotal = getOrCreateCounter({
   name: 'clerum_llm_allowlist_configmap_write_failures_total',
   help: 'Count of failed clerum-llm-allowed-models ConfigMap writes, labelled by phase.',
-  labelNames: ['phase'] as const as Array<'phase'>, // mutation | boot | sync
+  labelNames: ['phase'] as const as Array<'phase'>, // mutation | boot | sync | sync_retry
+})
+
+// ─── LLM catalog prune (stale catalog models nobody uses) ─────────────────
+// One increment per prune phase of a catalog sync run. `aborted` means a LIST
+// or a query failed and the run stopped with what it had already pruned; a
+// steady rate of it leaves stale models enabled. `skipped` is a run that could
+// not decide (vendored or implausible catalog).
+export const llmCatalogPruneRunsTotal = getOrCreateCounter({
+  name: 'clerum_llm_catalog_prune_runs_total',
+  help: 'Count of catalog prune runs, labelled by outcome.',
+  labelNames: ['outcome'] as const as Array<'outcome'>, // completed | aborted | skipped
+})
+
+// Runs whose row in llm_catalog_prune_runs could not be written. The run itself
+// is still counted in clerum_llm_catalog_prune_runs_total; a non-zero rate means
+// the prune log under-reports what the prune did.
+export const llmCatalogPruneRunRecordFailuresTotal = getOrCreateCounter({
+  name: 'clerum_llm_catalog_prune_run_record_failures_total',
+  help: 'Count of catalog prune runs that could not be recorded in llm_catalog_prune_runs.',
+  labelNames: [] as string[],
+})
+
+// Models the prune disabled (each one also has an `auto_disable` audit row).
+export const llmCatalogPrunedModelsTotal = getOrCreateCounter({
+  name: 'clerum_llm_catalog_pruned_models_total',
+  help: 'Count of stale catalog models disabled by the catalog prune.',
+  labelNames: [] as string[],
 })
 
 export type PasswordAdmissionDenialReason =
   | 'source_rate'
   | 'identifier_attempts'
   | 'identifier_cooldown'
+  | 'identifier_migration_hold'
+  | 'identifier_operation_busy'
   | 'global_pace'
   | 'verification_busy'
   | 'authority_failure'

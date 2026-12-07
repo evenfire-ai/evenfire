@@ -4,7 +4,7 @@
   "description": "Normalizes third-party approval callbacks and submits decisions to workflow runtime mcp-hosts",
   "main": "dist/main.js",
   "engines": {
-    "node": ">=24.22.1"
+    "node": ">=24.22.3"
   },
   "scripts": {
     "build": "tsc",
@@ -14,6 +14,7 @@
   "dependencies": {},
   "devDependencies": {
     "@types/node": "^24.3.0",
+    "fast-check": "^4.9.0",
     "typescript": "^5.9.2",
     "vitest": "^4.0.18"
   }

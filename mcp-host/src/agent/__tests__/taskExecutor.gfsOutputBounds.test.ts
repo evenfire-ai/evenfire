@@ -55,6 +55,13 @@ function makeScenario(options: {
   thresholdBytes: number
   spilloverStorage?: SpilloverStorage
   threadId?: string
+  /** Sets the task's admitted linked id, as admission does for a linked channel sender. */
+  admittedLinkedUserId?: string
+  /**
+   * Adds a third provider turn: after the shell result, the provider calls
+   * `clerum__spillover_read` with the `spillover://` ref the tool message carries.
+   */
+  readSpilloverBack?: boolean
 }) {
   appConfig.toolSpilloverThresholdBytes = options.thresholdBytes
   const shellCall: ToolCall = {
@@ -79,6 +86,24 @@ function makeScenario(options: {
         return {
           content: null,
           tool_calls: [shellCall],
+          usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 },
+          finish_reason: FinishReason.ToolUse,
+        }
+      }
+      if (options.readSpilloverBack && providerRequests.length === 2) {
+        const ref = JSON.stringify(messages).match(
+          /spillover:\/\/[A-Za-z0-9_-]+\/[A-Za-z0-9_-]+\.json/
+        )
+        if (!ref) throw new Error('Fixture provider found no spillover ref in the tool message')
+        return {
+          content: null,
+          tool_calls: [
+            {
+              id: `${options.taskId}-spillover-read-call`,
+              name: 'clerum__spillover_read',
+              arguments: { ref: ref[0] },
+            },
+          ],
           usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 },
           finish_reason: FinishReason.ToolUse,
         }
@@ -112,6 +137,7 @@ function makeScenario(options: {
       { role: 'user', content: 'Process the governed file', timestamp: new Date() },
     ],
     responseCallback: vi.fn(async () => undefined),
+    ...(options.admittedLinkedUserId ? { admittedLinkedUserId: options.admittedLinkedUserId } : {}),
   }
   const callerBinding = resolveCallerRootBinding(
     new ScopedWorkspaceProvider(hostRoot),
@@ -153,6 +179,10 @@ function makeScenario(options: {
       defaultPolicy: 'channel_users',
       channels: {},
     },
+    approvalConfigProvider: () => ({
+      effective: deps.approvalConfig,
+      hostSpec: deps.approvalConfig,
+    }),
     config: {
       maxTaskDuration: 300_000,
       maxToolCallsPerTask: 10,
@@ -174,6 +204,7 @@ function makeScenario(options: {
     shellCall,
     providerRequests,
     conversationManager,
+    task,
     sessionKey,
     progressEvents,
     suspendedEvents,
@@ -387,6 +418,9 @@ it('rehydrates a waiting GFS shell approval into a fresh executor', async () => 
       getConversationManager: () => scenario.conversationManager,
       redactToolError: (_tool, text) => text,
       redactTitle: text => text,
+      // No Host approval config and no Host model, as main.ts reports them.
+      approvalSnapshot: () => ({ effective: undefined, hostSpec: undefined }),
+      sessionModel: () => ({ providerType: 'unknown', modelName: 'unknown' }),
     })
     const snapshot = await handlers.handleSessionMessages(
       'gfs-caller',
@@ -420,5 +454,55 @@ it('rehydrates a waiting GFS shell approval into a fresh executor', async () => 
     expect(scenario.providerRequests).toHaveLength(2)
   } finally {
     scenario.dispose()
+  }
+})
+
+it('V1-01 · a linked turn stamps its spillover blob with its scope and reads it back', async () => {
+  // Its own spillover directory: the sibling spillover tests build their
+  // storage from callerWorkspace before makeScenario assigns it.
+  const spilloverDir = fs.mkdtempSync(path.join(hostRoot, 'spillover-linked-'))
+  const storage = new SpilloverStorage({
+    workspacePath: spilloverDir,
+    ttlMs: 300_000,
+    thresholdBytes: 8192,
+    gcIntervalMs: 0,
+  })
+  const persistSpy = vi.spyOn(storage, 'maybePersist')
+  const scenario = makeScenario({
+    taskId: 'gfs-shell-spillover-linked',
+    thresholdBytes: 8192,
+    spilloverStorage: storage,
+    admittedLinkedUserId: 'linked-v101',
+    readSpilloverBack: true,
+    command: `node -e "process.stdout.write('w'.repeat(16384))"`,
+  })
+
+  try {
+    const executor = await scenario.run()
+    expect(executor.executorState).toBe('waiting_approval')
+    await executor.resumeAfterApproval(false)
+
+    expect(executor.executorState).toBe('completed')
+    expect(scenario.providerRequests).toHaveLength(3)
+    expect(persistSpy).toHaveBeenCalledTimes(1)
+    const summary = await persistSpy.mock.results[0]!.value
+    expect(summary?.spillover_ref).toMatch(/^spillover:\/\/gfs-shell-spillover-linked\//)
+
+    // The blob on disk carries the turn's linked id and session key.
+    const blob = await storage.load(summary!.spillover_ref)
+    expect(blob?.linked_user_id).toBe('linked-v101')
+    expect(blob?.session_key).toBe(executor.sessionKey)
+    expect(blob?.session_key).toBe(resolveTaskSessionKey(scenario.task))
+
+    // The turn's own registry reads it back (the liveness witness).
+    const readBack = scenario.providerRequests[2]!.filter(item => item.role === 'tool').at(-1)
+    expect(readBack).toBeDefined()
+    expect(readBack!.content).not.toContain('not found or expired')
+    expect(readBack!.content).toContain('w'.repeat(16384))
+  } finally {
+    scenario.dispose()
+    storage.stopGc()
+    vi.restoreAllMocks()
+    fs.rmSync(spilloverDir, { recursive: true, force: true })
   }
 })

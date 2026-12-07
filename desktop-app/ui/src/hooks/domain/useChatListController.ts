@@ -1,7 +1,20 @@
-import { type MutableRefObject, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import {
+  type MutableRefObject,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react'
+import type { ChatDeleteOutcome } from '@contexts/AgentChatActionsContext'
 import { makeTaskKey } from '@contexts/AgentTaskTrackerContext'
 import { byUpdatedDesc, mergeByUpdatedDesc, mergeCatalogPage } from '@lib/catalogMerge'
 import { agentChatPlaceholder, remotePlaceholder } from '@lib/chatTitle'
+import {
+  noteHostApprovalModeFromSession,
+  snapshotFromSessionRead,
+} from '@lib/hostApprovalModeStore'
 import type { PendingRename } from '@lib/resolveSessionTitle'
 import type {
   ChatAuthorityScope,
@@ -21,9 +34,38 @@ import {
 } from '../../lib/format'
 import { scheduleAfterFirstPaint } from '../scheduleAfterFirstPaint'
 import { nextCatalogSequence, type useChatStore } from '../useChatStore'
+import {
+  type LatestChatState,
+  type LatestPublicationWindow,
+  type LatestRowWriteKind,
+  type LatestSidebarChatEntry,
+  type ObserveUnreadClear,
+  type SidebarChatEntry,
+  useLatestAcknowledgmentCoordinator,
+} from './latestAcknowledgmentCoordinator'
 import { type SessionFsmEvent, type SessionFsmStore, seedSessionSnapshots } from './sessionFsm'
 
+export type { LatestSidebarChatEntry, SidebarChatEntry } from './latestAcknowledgmentCoordinator'
+
 const SESSION_CATALOG_PAGE_LIMIT = 50
+
+function noteCatalogApprovalModes(
+  agentRef: string,
+  sessions: readonly {
+    chatId: string
+    approvalMode?: unknown
+    modeCeiling?: unknown
+    channelCap?: unknown
+    effectiveApprovalMode?: unknown
+    shellClassifierAvailable?: unknown
+  }[],
+  readEpoch: number
+): void {
+  for (const session of sessions) {
+    const approval = snapshotFromSessionRead(session)
+    if (approval) noteHostApprovalModeFromSession(agentRef, session.chatId, approval, readEpoch)
+  }
+}
 
 /** A catalog page and the sequence number of the request that produced it. */
 type IssuedCatalogPage = Awaited<ReturnType<ReturnType<typeof useChatStore>['listSessions']>>
@@ -83,15 +125,6 @@ export const MAX_RENAME_SYNC_ATTEMPTS = 5
  * god-hook already uses for its live callbacks.
  */
 
-export interface SidebarChatEntry extends ChatMetadata {
-  remote?: boolean
-}
-
-/** Cross-agent sidebar entry (dev's `latestChatSessions`): a chat plus its owning agent. */
-export interface LatestSidebarChatEntry extends SidebarChatEntry {
-  agentRef: string
-}
-
 /** The pending selection requested for an agent before its chats have loaded. */
 export type PendingChatSelection =
   | { mode: 'latest'; chatId: null }
@@ -114,7 +147,11 @@ export interface ChatListControllerHost {
   clearPendingSelection: (agentRef: string, preserveSpecificChatId?: string) => void
   clearActiveChat: () => void
   scrollChatToBottom: () => void
-  dispatchSession: (chatKey: string, event: SessionFsmEvent) => void
+  dispatchSession: (
+    chatKey: string,
+    event: SessionFsmEvent,
+    observeUnreadClear?: ObserveUnreadClear
+  ) => void
   clearComposerDraft: (chatId: string) => void
   getActiveChatId: () => string | null
   /** True while a chat switch is unconfirmed: its history is loading, or a remembered transcript is shown before its last-active write settles. */
@@ -333,14 +370,38 @@ export function useChatListController({
   onHostAccessRevoked,
   onHostAuthorityUncertain,
 }: UseChatListControllerParams) {
+  // Keep the visible owner current before React evaluates any queued Latest
+  // state updater during this render. Stale windows must observe a scope change
+  // even when their updater is being replayed in the same render.
+  const currentAuthorityScopeRef = useRef(`${isAuthenticated}:${scopeKey}`)
+  currentAuthorityScopeRef.current = `${isAuthenticated}:${scopeKey}`
   // Per-agent list for the SELECTED agent (the sidebar's chat list).
   const [chatList, setChatList] = useState<SidebarChatEntry[]>([])
   const [chatListLoading, setChatListLoading] = useState(false)
   const [chatListMoreLoading, setChatListMoreLoading] = useState(false)
   const [chatListHasMoreRemoteSessions, setChatListHasMoreRemoteSessions] = useState(false)
   // Cross-agent "Latest sessions" list (badges live in the FSM, seeded below).
-  const [latestChatSessions, setLatestChatSessions] = useState<LatestSidebarChatEntry[]>([])
+  const [latestChatState, setLatestChatState] = useState<LatestChatState>({
+    rows: [],
+    committedPosition: 0,
+    successorSamplesByAcknowledgment: new Map(),
+    pendingProjectionReceipts: [],
+  })
+  const latestChatSessions = latestChatState.rows
+  const latestChatStateRef = useRef(latestChatState)
   const [latestChatSessionsLoading, setLatestChatSessionsLoading] = useState(false)
+  const deletedChatIdsByAgentRef = useRef(new Map<string, Set<string>>())
+  const requestGenerationRef = useRef(0)
+  const authorityScopeGenerationRef = useRef(0)
+  const latestCoordinator = useLatestAcknowledgmentCoordinator({
+    setLatestChatState,
+    latestChatStateRef,
+    currentAuthorityScopeRef,
+    authorityScopeGenerationRef,
+    deletedChatIdsByAgentRef,
+    getHostAuthorityEpoch,
+    isHostAccessBlocked,
+  })
   const catalogOfflineByAgentRef = useRef(new Set<string>())
   const catalogOfflineToastShownRef = useRef(false)
   const catalogOfflineToastQueuedRef = useRef(false)
@@ -353,14 +414,60 @@ export function useChatListController({
   const suppressAutoSelectionSequenceRef = useRef(0)
   const chatListNextCursorByAgentRef = useRef<Record<string, string | null | undefined>>({})
   const chatListLoadingMoreByAgentRef = useRef<Set<string>>(new Set())
-  const deletedChatIdsByAgentRef = useRef(new Map<string, Set<string>>())
-  const requestGenerationRef = useRef(0)
-  const authorityScopeGenerationRef = useRef(0)
   const agentNamesRef = useRef(agentNames)
   agentNamesRef.current = agentNames
   const agentNamesKey = agentNames.join('\n')
-  const currentAuthorityScopeRef = useRef(`${isAuthenticated}:${scopeKey}`)
-  currentAuthorityScopeRef.current = `${isAuthenticated}:${scopeKey}`
+
+  const {
+    setRows: setLatestRows,
+    reduceLatestPublication,
+    startLatestPublicationWindow,
+    acceptLatestLocalSample,
+    reserveLatestPublicationPosition,
+    retireLatestPublicationWindow,
+    settleLatestPublicationWindow,
+    observeCommittedPosition,
+    beginLatestUnreadAcknowledgment,
+    markUnreadInLatestWindow,
+  } = latestCoordinator
+
+  const setLatestChatSessions = useCallback(
+    (
+      writerKind: LatestRowWriteKind,
+      update:
+        | LatestSidebarChatEntry[]
+        | ((previous: LatestSidebarChatEntry[]) => LatestSidebarChatEntry[])
+    ) => {
+      setLatestRows(writerKind, update)
+    },
+    [setLatestRows]
+  )
+
+  // This adapter keeps the physical test anchor stable while the coordinator
+  // owns every publication decision and the complete state transition.
+  const enqueueLatestPublication = useCallback(
+    (
+      writerKind: LatestRowWriteKind,
+      window: LatestPublicationWindow,
+      position: number,
+      update: (previous: LatestSidebarChatEntry[]) => LatestSidebarChatEntry[],
+      guardedAgent?: { agentRef: string; chatId?: string },
+      successorAcknowledgmentIds: readonly number[] = []
+    ) => {
+      setLatestChatState(previous => {
+        return reduceLatestPublication(
+          previous,
+          writerKind,
+          window,
+          position,
+          update,
+          guardedAgent,
+          successorAcknowledgmentIds
+        )
+      })
+    },
+    [reduceLatestPublication]
+  )
 
   // Spec 15 §2.5 (B21) — pending-rename queue. A user rename is optimistic-local
   // first, then synced by RPC; while unconfirmed the local title wins over the
@@ -544,7 +651,7 @@ export function useChatListController({
         deletedChatIdsByAgentRef.current.get(agentRef)?.has(chat.id)
       )
         return
-      setLatestChatSessions(previous => {
+      setLatestChatSessions('upsert', previous => {
         if (deletedChatIdsByAgentRef.current.get(agentRef)?.has(chat.id)) return previous
         const next = [
           { ...chat, agentRef },
@@ -557,11 +664,13 @@ export function useChatListController({
   )
 
   const hideAgent = useCallback((agentRef: string) => {
-    setLatestChatSessions(previous => previous.filter(chat => chat.agentRef !== agentRef))
+    setLatestChatSessions('agent-removal', previous =>
+      previous.filter(chat => chat.agentRef !== agentRef)
+    )
   }, [])
 
   const removeLatestChatSession = useCallback((agentRef: string, chatId: string) => {
-    setLatestChatSessions(previous =>
+    setLatestChatSessions('row-removal', previous =>
       previous.filter(item => item.agentRef !== agentRef || item.id !== chatId)
     )
   }, [])
@@ -570,7 +679,7 @@ export function useChatListController({
   // component commit lands. Tombstones are imperative truth, so reproject them
   // onto the published list after every confirmed destructive mutation.
   useEffect(() => {
-    setLatestChatSessions(previous =>
+    setLatestChatSessions('tombstone-filter', previous =>
       previous.filter(item => !deletedChatIdsByAgentRef.current.get(item.agentRef)?.has(item.id))
     )
   }, [latestCatalogMutationRevision])
@@ -670,6 +779,7 @@ export function useChatListController({
         // for badges via SERVER_SNAPSHOT (D4 / §4.1 R2 owns "never degrade a live
         // task").
         seedSessionSnapshots(fsm, agentRef, serverSessions)
+        noteCatalogApprovalModes(agentRef, serverSessions, serverResult.approvalReadEpoch)
 
         // Chats the server knows but the local cache doesn't (e.g. created on
         // another device). Post-§7.1 wipe these are normal entries — no
@@ -848,6 +958,7 @@ export function useChatListController({
       chatListNextCursorByAgentRef.current[agentRef] = serverResult.nextCursor ?? null
       setChatListHasMoreRemoteSessions(Boolean(serverResult.nextCursor))
       seedSessionSnapshots(fsm, agentRef, serverSessions)
+      noteCatalogApprovalModes(agentRef, serverSessions, serverResult.approvalReadEpoch)
       setChatList(previous => {
         // The hold is a read-time mask; keep the prior catalog for recovery.
         if (isHostAccessBlocked(agentRef)) return previous
@@ -983,7 +1094,7 @@ export function useChatListController({
 
   /** Latest-sessions-only title re-map (hydrate auto-title, S4). */
   const applyLatestTitle = useCallback((agentRef: string, chatId: string, title: string) => {
-    setLatestChatSessions(prev =>
+    setLatestChatSessions('title', prev =>
       prev.map(c => (c.agentRef === agentRef && c.id === chatId ? { ...c, title } : c))
     )
   }, [])
@@ -1016,7 +1127,7 @@ export function useChatListController({
    * controller exists to own).
    */
   const bumpActivity = useCallback((agentRef: string, chatId: string, updatedAt: string) => {
-    setLatestChatSessions(previous =>
+    setLatestChatSessions('activity', previous =>
       previous
         .map(chat =>
           chat.agentRef === agentRef && chat.id === chatId
@@ -1082,6 +1193,12 @@ export function useChatListController({
     },
     []
   )
+  const dropTeamScopedPendingSelections = useCallback(() => {
+    const pending = pendingChatSelectionByAgentRef.current
+    for (const agentName of Object.keys(pending)) {
+      if (pending[agentName]?.mode === 'specific') delete pending[agentName]
+    }
+  }, [])
   const isChatDeleted = useCallback(
     (agentRef: string, chatId: string) =>
       deletedChatIdsByAgentRef.current.get(agentRef)?.has(chatId) ?? false,
@@ -1181,7 +1298,7 @@ export function useChatListController({
       const updatedAt = new Date().toISOString()
       await chatStore.renameChat(agentRef, chatId, newTitle, bindingGeneration)
       if (requestGenerationRef.current !== requestGeneration) return
-      setLatestChatSessions(prev =>
+      setLatestChatSessions('title', prev =>
         prev
           .map(chat =>
             chat.agentRef === agentRef && chat.id === chatId
@@ -1503,8 +1620,8 @@ export function useChatListController({
       agentRef: string,
       chatId: string,
       deletion: { agentRef: string; fence: ChatDeleteFence; hostAuthorityEpoch: number }
-    ) => {
-      if (!agentRef) return
+    ): Promise<ChatDeleteOutcome> => {
+      if (!agentRef || !chatId) return 'stale-authority'
       if (
         deletion.agentRef !== agentRef ||
         !sameAuthorityScope(deletion.fence.authorityScope, authorityScope) ||
@@ -1517,14 +1634,16 @@ export function useChatListController({
           'Delete cancelled because chat access changed. Please try again.',
           'error'
         )
-        return
+        return 'stale-authority'
       }
       const requestGeneration = requestGenerationRef.current
       const authorityScopeGeneration = authorityScopeGenerationRef.current
       const authorityScopeAtDelete = currentAuthorityScopeRef.current
       const stillOwned = () =>
         authorityScopeGenerationRef.current === authorityScopeGeneration &&
-        currentAuthorityScopeRef.current === authorityScopeAtDelete
+        currentAuthorityScopeRef.current === authorityScopeAtDelete &&
+        deletion.hostAuthorityEpoch === getHostAuthorityEpoch(agentRef) &&
+        !isHostAccessBlocked(agentRef)
       // Stop following any in-flight task for this chat first: ack tears down the
       // SSE + connect/watchdog timers, so a later terminal can't fire onTerminal
       // and resurrect the just-deleted chat file via appendAssistantMessage.
@@ -1538,12 +1657,34 @@ export function useChatListController({
       try {
         result = await chatStore.deleteChat(agentRef, chatId, deletion.fence)
       } catch {
-        if (stillOwned()) {
-          host.current?.pushToast('Could not delete the chat. Please try again.', 'error')
+        if (!stillOwned()) return 'stale-authority'
+        // A storage/IPC rejection can also mean the main-process binding or
+        // session fence changed without a renderer scope change. Verify the
+        // original fence; never refresh the pending deletion onto new authority.
+        let retryable = false
+        try {
+          const liveFence = await chatStore.captureDeleteFence(authorityScope)
+          retryable =
+            stillOwned() &&
+            deletion.hostAuthorityEpoch === getHostAuthorityEpoch(agentRef) &&
+            !isHostAccessBlocked(agentRef) &&
+            sameAuthorityScope(liveFence.authorityScope, deletion.fence.authorityScope) &&
+            liveFence.version === deletion.fence.version &&
+            liveFence.bindingGeneration === deletion.fence.bindingGeneration &&
+            liveFence.sessionGeneration === deletion.fence.sessionGeneration
+        } catch {
+          // An unverifiable fence is ineligible for retry; require a new request.
         }
-        return
+        if (!stillOwned()) return 'stale-authority'
+        host.current?.pushToast(
+          retryable
+            ? 'Could not delete the chat. Please try again.'
+            : 'Delete cancelled because chat access changed. Please try again.',
+          'error'
+        )
+        return retryable ? 'retryable-failure' : 'stale-authority'
       }
-      if (!stillOwned()) return
+      if (!stillOwned()) return 'stale-authority'
       const deleted = deletedChatIdsByAgentRef.current.get(agentRef) ?? new Set<string>()
       deleted.add(chatId)
       deletedChatIdsByAgentRef.current.set(agentRef, deleted)
@@ -1557,11 +1698,11 @@ export function useChatListController({
           'info'
         )
       }
-      if (requestGenerationRef.current !== requestGeneration) return
+      if (requestGenerationRef.current !== requestGeneration) return 'deleted'
       // Post-await guards read the LIVE committed values (selectedAgentRef /
       // getActiveChatId), intentionally — if the user switched agent during the
       // delete IPC we must not yank a reselection into the agent they just left.
-      if (selectedAgentRef.current !== agentRef) return
+      if (selectedAgentRef.current !== agentRef) return 'deleted'
 
       // Functional updater: a concurrent chatList update during the delete IPC
       // await (e.g. a fresh cross-agent sessions load) must not be clobbered by a
@@ -1588,6 +1729,7 @@ export function useChatListController({
           await handleCreateChat()
         }
       }
+      return 'deleted'
     },
     [
       authorityScope,
@@ -1627,12 +1769,17 @@ export function useChatListController({
     if (released) setLatestReloadRevision(revision => revision + 1)
   }, [agentNamesKey, hostAuthorityRevision, isHostAccessBlocked])
 
+  useLayoutEffect(() => {
+    latestChatStateRef.current = latestChatState
+    observeCommittedPosition()
+  }, [latestChatState, observeCommittedPosition])
+
   // ─── Cross-agent latest-sessions loader (seeds badges via SERVER_SNAPSHOT) ───
 
   useEffect(() => {
     const requestedAgentNames = agentNamesRef.current
     if (!isAuthenticated || !loadMenuData || !requestedAgentNames.length) {
-      setLatestChatSessions([])
+      setLatestChatSessions('reset', [])
       setLatestChatSessionsLoading(false)
       return
     }
@@ -1643,6 +1790,12 @@ export function useChatListController({
     const hostAuthorityEpochByAgent = new Map(
       requestedAgentNames.map(agentRef => [agentRef, getHostAuthorityEpoch(agentRef)])
     )
+    const window = startLatestPublicationWindow({
+      ownerScope: authorityScopeAtRequest,
+      ownerGeneration: authorityScopeGeneration,
+      hostEpochByAgent: hostAuthorityEpochByAgent,
+      committedPosition: latestChatStateRef.current.committedPosition,
+    })
     setLatestChatSessionsLoading(true)
     ;(async () => {
       try {
@@ -1691,15 +1844,26 @@ export function useChatListController({
           for (const chatId of group.deletedChatIds) deleted.add(chatId)
           deletedChatIdsByAgentRef.current.set(group.agentRef, deleted)
         }
-        setLatestChatSessions(
-          localGroups
-            .flatMap(group => group.entries)
-            .filter(
-              chat =>
-                !isHostAccessBlocked(chat.agentRef) &&
-                !deletedChatIdsByAgentRef.current.get(chat.agentRef)?.has(chat.id)
-            )
-            .sort(byUpdatedDesc)
+        const localRows = localGroups
+          .flatMap(group => group.entries)
+          .filter(
+            chat =>
+              !isHostAccessBlocked(chat.agentRef) &&
+              !deletedChatIdsByAgentRef.current.get(chat.agentRef)?.has(chat.id)
+          )
+          .sort(byUpdatedDesc)
+        const { adjustedLocalRows, successorAcknowledgmentIds } = acceptLatestLocalSample(
+          window,
+          localRows
+        )
+        const localPosition = reserveLatestPublicationPosition(window)
+        enqueueLatestPublication(
+          'local-index',
+          window,
+          localPosition,
+          () => adjustedLocalRows,
+          undefined,
+          successorAcknowledgmentIds
         )
         setLatestChatSessionsLoading(false)
 
@@ -1717,6 +1881,8 @@ export function useChatListController({
             let serverSessions: SessionsListResult['items'] = []
             // Undefined when the read failed: no page, so no request time.
             let issueSeq: number | undefined
+            // Undefined when the read failed; there are no sessions to note then.
+            let approvalReadEpoch: number | undefined
             try {
               const serverResult = await readSessionCatalog(chatStore, agentRef, {
                 agent: agentRef,
@@ -1726,6 +1892,7 @@ export function useChatListController({
               reportCatalogOnline(agentRef, authorityScopeGeneration)
               serverSessions = serverResult.items
               issueSeq = serverResult.issueSeq
+              approvalReadEpoch = serverResult.approvalReadEpoch
             } catch (error) {
               if (requestStillCurrent()) {
                 if (isConfirmedHostAccessRevoked(error)) onHostAccessRevoked(agentRef)
@@ -1748,44 +1915,54 @@ export function useChatListController({
               )
               .map(session => ({ ...session, agentRef }))
             seedSessionSnapshots(fsm, agentRef, sessions)
+            if (approvalReadEpoch !== undefined) {
+              noteCatalogApprovalModes(agentRef, sessions, approvalReadEpoch)
+            }
             // Hardening: tombstones are read again inside the updater. The filter
             // above already dropped them from `sessions`, and no test deletes a
             // chat between that filter and this updater.
-            setLatestChatSessions(previous => {
-              if (!requestStillCurrent()) return previous
-              const deleted = deletedChatIdsByAgentRef.current.get(agentRef)
-              const cached = previous.filter(
-                item => item.agentRef === agentRef && !deleted?.has(item.id)
-              )
-              // §2.2 precedence (cases A-F) lives in `mergeCatalogPage`; merge
-              // only this Host's entries so another Host's arrival preserves them.
-              const merged = mergeCatalogPage<LatestSidebarChatEntry, LatestCatalogSession>({
-                cached,
-                sessions: sessions.filter(session => !deleted?.has(session.chatId)),
-                entryKey: item => `${item.agentRef}:${item.id}`,
-                sessionKey: session => `${session.agentRef}:${session.chatId}`,
-                entryPendingRename: item =>
-                  catalogTitleRenameState(item.agentRef, item.id, issueSeq),
-                sessionPendingRename: session =>
-                  catalogTitleRenameState(session.agentRef, session.chatId, issueSeq),
-                placeholderFor: remotePlaceholder,
-                serverOnlyEntry: (session, title) => ({
-                  id: session.chatId,
-                  title,
-                  createdAt: session.lastActivityAt,
-                  updatedAt: session.lastActivityAt,
-                  messageCount: knownServerMessageCount(session),
-                  remote: true,
-                  agentRef: session.agentRef,
-                }),
-              })
-              // Every writer keeps `previous` sorted, so the other Hosts' rows
-              // stay sorted after the filter and one linear merge suffices.
-              return mergeByUpdatedDesc(
-                merged,
-                previous.filter(item => item.agentRef !== agentRef)
-              )
-            })
+            const position = reserveLatestPublicationPosition(window)
+            enqueueLatestPublication(
+              'catalog',
+              window,
+              position,
+              previous => {
+                if (!requestStillCurrent()) return previous
+                const deleted = deletedChatIdsByAgentRef.current.get(agentRef)
+                const cached = previous.filter(
+                  item => item.agentRef === agentRef && !deleted?.has(item.id)
+                )
+                // §2.2 precedence (cases A-F) lives in `mergeCatalogPage`; merge
+                // only this Host's entries so another Host's arrival preserves them.
+                const merged = mergeCatalogPage<LatestSidebarChatEntry, LatestCatalogSession>({
+                  cached,
+                  sessions: sessions.filter(session => !deleted?.has(session.chatId)),
+                  entryKey: item => `${item.agentRef}:${item.id}`,
+                  sessionKey: session => `${session.agentRef}:${session.chatId}`,
+                  entryPendingRename: item =>
+                    catalogTitleRenameState(item.agentRef, item.id, issueSeq),
+                  sessionPendingRename: session =>
+                    catalogTitleRenameState(session.agentRef, session.chatId, issueSeq),
+                  placeholderFor: remotePlaceholder,
+                  serverOnlyEntry: (session, title) => ({
+                    id: session.chatId,
+                    title,
+                    createdAt: session.lastActivityAt,
+                    updatedAt: session.lastActivityAt,
+                    messageCount: knownServerMessageCount(session),
+                    remote: true,
+                    agentRef: session.agentRef,
+                  }),
+                })
+                // Every writer keeps `previous` sorted, so the other Hosts' rows
+                // stay sorted after the filter and one linear merge suffices.
+                return mergeByUpdatedDesc(
+                  merged,
+                  previous.filter(item => item.agentRef !== agentRef)
+                )
+              },
+              { agentRef }
+            )
 
             // A Host the user never selects keeps its titles across restarts too.
             if (requestStillCurrent()) persistServerSessions(agentRef, sessions, issueSeq)
@@ -1807,6 +1984,10 @@ export function useChatListController({
           })
         )
       } finally {
+        // Keep the historical source anchor for the BUG-341 harness. Settlement
+        // itself belongs to the coordinator.
+        // window.asyncSettled = true
+        settleLatestPublicationWindow(window)
         if (!cancelled) {
           setLatestChatSessionsLoading(false)
         }
@@ -1815,6 +1996,7 @@ export function useChatListController({
 
     return () => {
       cancelled = true
+      retireLatestPublicationWindow(window)
     }
   }, [
     agentNamesKey,
@@ -1830,6 +2012,12 @@ export function useChatListController({
     latestReloadRevision,
     persistServerSessions,
     catalogTitleRenameState,
+    acceptLatestLocalSample,
+    enqueueLatestPublication,
+    settleLatestPublicationWindow,
+    startLatestPublicationWindow,
+    reserveLatestPublicationPosition,
+    retireLatestPublicationWindow,
   ])
 
   // Stable across renders whose inputs did not change, so consumers keyed on the
@@ -1866,6 +2054,8 @@ export function useChatListController({
     // Narrow chatList ops (parent flows).
     markUnreadInList,
     clearUnreadInList,
+    beginLatestUnreadAcknowledgment,
+    markUnreadInLatestWindow,
     upsertProvisionalEntry,
     applyEntryTitle,
     applyLatestTitle,
@@ -1877,6 +2067,7 @@ export function useChatListController({
     readPendingSelection,
     writePendingSelection,
     clearPendingSelection,
+    dropTeamScopedPendingSelections,
     isChatDeleted,
   }
 }

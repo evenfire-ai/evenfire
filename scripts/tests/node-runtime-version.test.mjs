@@ -3,6 +3,7 @@ import { execFileSync, spawnSync } from 'node:child_process'
 import {
   chmodSync,
   copyFileSync,
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -18,8 +19,8 @@ import { assertNodeVersion, minimumNodeVersion } from '../check-node-version.cjs
 
 const root = fileURLToPath(new URL('../../', import.meta.url))
 
-test('the repository pins the October 2026 Node 24 security release', () => {
-  assert.equal(minimumNodeVersion, '24.22.1')
+test('the repository pins the November 2026 Node 24 security release', () => {
+  assert.equal(minimumNodeVersion, '24.22.3')
 })
 
 test('the minimum rejects earlier patches, older majors and prereleases', () => {
@@ -31,7 +32,9 @@ test('the minimum rejects earlier patches, older majors and prereleases', () => 
     '24.18.0',
     '24.21.0',
     '24.22.0',
-    '24.22.1-rc.1',
+    '24.22.1',
+    '24.22.2',
+    '24.22.3-rc.1',
     '24',
     'invalid',
   ]) {
@@ -41,7 +44,7 @@ test('the minimum rejects earlier patches, older majors and prereleases', () => 
 })
 
 test('the patched runtime and later Node 24 patches satisfy both contracts', () => {
-  for (const version of ['24.22.1', '24.22.2', '24.23.0']) {
+  for (const version of ['24.22.3', '24.23.0']) {
     assert.doesNotThrow(() => assertNodeVersion(version))
     assert.doesNotThrow(() => assertNodeVersion(version, { major: 24 }))
   }
@@ -74,12 +77,12 @@ test('the real CLI enforces version and argument admission through physical and 
           ],
           { encoding: 'utf8', timeout: 5_000 }
         )
-      const unpatched = run('24.22.0')
+      const unpatched = run('24.22.2')
       assert.equal(unpatched.error, undefined)
       assert.equal(unpatched.status, 1)
-      assert.match(unpatched.stderr, /24\.22\.1 is required/)
-      assert.equal(run('24.22.1').status, 0)
-      const invalid = run('24.22.1', ['--major=26'])
+      assert.match(unpatched.stderr, /24\.22\.3 is required/)
+      assert.equal(run('24.22.3').status, 0)
+      const invalid = run('24.22.3', ['--major=26'])
       assert.equal(invalid.status, 1)
       assert.match(invalid.stderr, /Usage:/)
     }
@@ -127,15 +130,84 @@ test('the staged Desktop verifier keeps its policy and rejects missing policy fi
         ],
         { encoding: 'utf8', timeout: 5_000 }
       )
-    assert.equal(run('24.22.1').status, 0)
-    const unpatched = run('24.22.0')
+    assert.equal(run('24.22.3').status, 0)
+    const unpatched = run('24.22.2')
     assert.equal(unpatched.status, 1)
-    assert.match(unpatched.stderr, /24\.22\.1 is required/)
+    assert.match(unpatched.stderr, /24\.22\.3 is required/)
     rmSync(path.join(context, '.nvmrc'))
-    assert.equal(run('24.22.1').status, 1)
+    assert.equal(run('24.22.3').status, 1)
     copyFileSync(path.join(root, '.nvmrc'), path.join(context, '.nvmrc'))
     rmSync(path.join(context, 'scripts/check-node-version.cjs'))
-    assert.equal(run('24.22.1').status, 1)
+    assert.equal(run('24.22.3').status, 1)
+  } finally {
+    rmSync(context, { recursive: true, force: true })
+  }
+})
+
+test('the staged Desktop verifier --check-only never executes electron or downloads', () => {
+  const context = mkdtempSync(path.join(tmpdir(), 'node-runtime-context-'))
+  try {
+    for (const filename of [
+      '.nvmrc',
+      'scripts/check-node-version.cjs',
+      'desktop-app/scripts/verify-electron-runtime.mjs',
+    ]) {
+      const destination = path.join(context, filename)
+      mkdirSync(path.dirname(destination), { recursive: true })
+      copyFileSync(path.join(root, filename), destination)
+    }
+    const electron = path.join(context, 'desktop-app/node_modules/electron')
+    const dist = path.join(electron, 'dist')
+    mkdirSync(dist, { recursive: true })
+    const runtime = path.join(dist, 'runtime')
+    writeFileSync(runtime, '#!/bin/sh\nexit 0\n')
+    chmodSync(runtime, 0o755)
+    writeFileSync(path.join(electron, 'path.txt'), 'runtime')
+    writeFileSync(
+      path.join(electron, 'package.json'),
+      JSON.stringify({ type: 'module', main: 'index.js', version: '9.9.9' })
+    )
+    // Any import of the package entry leaves a marker and explodes: passing
+    // --check-only runs below therefore prove electron was never imported.
+    writeFileSync(
+      path.join(electron, 'index.js'),
+      "import fs from 'node:fs'\n" +
+        "fs.writeFileSync(new URL('./imported.marker', import.meta.url), 'imported')\n" +
+        "throw new Error('electron index must not execute in --check-only')\n"
+    )
+    const marker = path.join(electron, 'imported.marker')
+    const verifier = pathToFileURL(
+      path.join(context, 'desktop-app/scripts/verify-electron-runtime.mjs')
+    ).href
+    const runCheckOnly = () =>
+      spawnSync(
+        process.execPath,
+        [
+          '--input-type=module',
+          '-e',
+          "Object.defineProperty(process.versions, 'node', { value: process.argv[1] }); await import(process.argv[2])",
+          '24.22.3',
+          verifier,
+          '--check-only',
+        ],
+        { encoding: 'utf8', timeout: 5_000 }
+      )
+    const materialized = runCheckOnly()
+    assert.equal(materialized.status, 0, materialized.stderr)
+    assert.match(materialized.stdout, /Electron runtime executable:.*runtime/)
+    assert.equal(existsSync(marker), false)
+    rmSync(dist, { recursive: true, force: true })
+    const cold = runCheckOnly()
+    assert.equal(cold.status, 1)
+    assert.match(cold.stderr, /not materialized and --check-only never downloads/)
+    assert.equal(existsSync(marker), false)
+    assert.equal(existsSync(dist), false)
+    rmSync(path.join(electron, 'path.txt'))
+    const coldWithoutPath = runCheckOnly()
+    assert.equal(coldWithoutPath.status, 1)
+    assert.match(coldWithoutPath.stderr, /not materialized and --check-only never downloads/)
+    assert.equal(existsSync(marker), false)
+    assert.equal(existsSync(dist), false)
   } finally {
     rmSync(context, { recursive: true, force: true })
   }
@@ -205,7 +277,7 @@ test('image admission rejects floating aliases and old patches in build and exec
     `FROM node@sha256:${'a'.repeat(64)}`,
   ])
     assert.throws(() => checkNodeImages(source, 'unit-image-source'))
-  assert.equal(checkNodeImages("image ?? 'node:24.22.1-alpine'", 'unit-image-source'), 1)
+  assert.equal(checkNodeImages("image ?? 'node:24.22.3-alpine'", 'unit-image-source'), 1)
   assert.equal(
     checkNodeImages("import fs from 'node:fs'; require('node:http')", 'unit-image-source'),
     0

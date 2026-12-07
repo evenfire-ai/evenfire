@@ -7,6 +7,7 @@
  * Phase 1: Pure interface definitions — no implementations.
  */
 import type { ImageInputCapability, VisualInputContext } from '../visualInput/policy'
+import type { GateCause } from './approval/gateCause'
 import type { TokenCounter } from './tokenizer/tokenCounter'
 import {
   AgentEvent,
@@ -74,6 +75,17 @@ export interface ToolTraceDescriptor {
   sourceRef: string | null
 }
 
+export interface RequestImageUsage {
+  images: number
+  /** Decoded image bytes. */
+  bytes: number
+  /**
+   * Longest side of any image already in the request, or Infinity when one
+   * carries no geometry; 0 when there is none.
+   */
+  maxSide: number
+}
+
 /**
  * Passed to Tool.execute() for tools that stream output during execution.
  * Tools that opt in (via supportsProgressOutput() === true) call onOutput()
@@ -86,6 +98,13 @@ export interface ExecutionContext {
   timeoutMs?: number
   signal?: AbortSignal
   visualInput?: VisualInputContext
+  /**
+   * Images the model request already carries when this call runs: every image
+   * part of the conversation plus the images of earlier results in this batch.
+   * An upper bound (no deduplication). Absent when the caller has no request
+   * context.
+   */
+  requestImages?: RequestImageUsage
   /** Pure estimate of the complete sanitized/wrapped message for this call. */
   measureResult?: (content: string) => number
   /**
@@ -93,6 +112,18 @@ export interface ExecutionContext {
    * — the ring buffer handles line boundaries).
    */
   onOutput(chunk: string): void
+}
+
+/**
+ * Workspace paths a tool call reads, as the model wrote them (the same form
+ * `file_read {path}` takes).
+ * - `subtrees`: a path may be a directory, and the call reads all of it.
+ * - `wholeWorkspace`: the call's reads are not bounded by `paths`.
+ */
+export interface FileReads {
+  readonly paths: readonly string[]
+  readonly subtrees?: true
+  readonly wholeWorkspace?: true
 }
 
 export interface ToolEmissionContext {
@@ -110,6 +141,20 @@ export interface Tool {
   /** Optional live parameter validation, run before approval and rechecked by
    * the implementation at dispatch when its schema can change while suspended. */
   validateParams?(params: Record<string, unknown>): ValidationResult | Promise<ValidationResult>
+  /**
+   * Optional. Other native tool names whose CRD `tools.<name>: true` override
+   * also forces a card for this call. A `false` on those names never loosens
+   * this tool.
+   */
+  approvalAlso?(params: Record<string, unknown>): readonly string[]
+  /**
+   * Optional. The workspace files this call reads, so guardrail `file_read`
+   * rules apply to them (rules only; hooks are not called). A single path gets
+   * what `file_read` on it gets. A subtree or whole-workspace read can be
+   * stricter: a rule counts as covering every file in it only when that is
+   * proven. `undefined` means the call reads no file content.
+   */
+  fileReads?(params: Record<string, unknown>): FileReads | undefined
   /**
    * Safe, producer-owned classification for governed replay. This must never
    * include tool arguments or output. Native tools may omit it and are then
@@ -202,8 +247,9 @@ export interface LoopController {
   onTextRejected(content: string, iteration: number): ChatMessage | null
   beforeTool(
     toolName: string,
-    params: Record<string, unknown>
-  ): 'proceed' | 'skip' | { type: 'suspend'; approval: PendingApproval }
+    params: Record<string, unknown>,
+    toolCallId?: string
+  ): 'proceed' | 'skip' | { type: 'suspend'; approval: PendingApproval; cause?: GateCause }
   onExhaustion(iteration: number): string
   refreshTools(currentTools: ToolDefinition[]): Promise<ToolDefinition[]>
 }

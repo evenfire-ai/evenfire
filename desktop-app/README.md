@@ -127,9 +127,12 @@ npm run start
 
 ## Package and Sign
 
-Desktop builds need Node 24.22.1 or later in the Node 24 line, an `npm ci` with lifecycle scripts enabled (never
-`--ignore-scripts`, never `ELECTRON_SKIP_BINARY_DOWNLOAD`), and a passing
-`npm run verify:electron` before any build or test result counts.
+Desktop builds need Node 24.22.3 or later in the Node 24 line, an `npm ci` with lifecycle scripts enabled (never
+`--ignore-scripts`), and a passing `npm run verify:electron` before any build or
+test result counts. Electron 42 and later download the runtime on first use
+instead of in `postinstall`; `verify:electron` triggers that download and checks
+the result. Packaged macOS builds require macOS 13 or later; Electron 44 dropped
+macOS 12 support.
 
 ```bash
 npm ci
@@ -185,6 +188,92 @@ kubectl -n profiles port-forward svc/profile-ui 3001:3001
 cd desktop-app
 npm run test          # vitest — IPC handler unit tests
 ```
+
+### Tests that read an effect too early
+
+A test that waits for the DOM (`findByRole`, `waitFor` on an element) and then
+reads something a `useEffect` sets can pass locally and fail on a busy CI
+runner. Examples are focus, a callback the effect calls, or a listener it
+registers. The DOM change commits first; React runs that commit's effects in a
+later task. Testing Library's wait can return in between.
+
+Run the suite with a stall after every React Scheduler task to make that
+happen every time:
+
+```bash
+DESKTOP_TEST_SCHEDULER_STALL_MS=2 npx vitest run <file>
+```
+
+The `Desktop scheduler stall` workflow runs the whole suite this way on pull
+requests that touch `desktop-app`
+(`.github/workflows/desktop-scheduler-stall.yml`). The stall itself is in
+`testSupport/schedulerStall.ts`.
+
+When a test fails only with the stall, wait for the effect's result, not just
+the DOM:
+
+- Focus or a callback: `await waitFor(() => expect(document.activeElement).toBe(target))`.
+- A listener with nothing in the DOM to show for it (an Escape handler on
+  `window`): let the render that opens the dialog happen inside `act()` turns,
+  which run its effects before they return. `findDialogWithEffects` in
+  `ui/src/__tests__/App.sidebarGfsMenu.test.tsx` and `openMove` in
+  `GfsActionHost.test.tsx` do this.
+
+### Workspace Tab Overflow Verification
+
+Use Node 24.22.3 or later in the Node 24 line. From the repository root:
+
+```bash
+cd desktop-app
+node --version
+npm ci
+npm run verify:electron
+npx playwright install chromium
+
+# Component and synthetic geometry tests (jsdom)
+npm test -- ui/src/components/WorkspaceTabStrip
+
+# Real Chromium component tests
+npm test -- test/browser/workspaceTabOverflow
+
+# Both groups together
+npm test -- ui/src/components/WorkspaceTabStrip test/browser/workspaceTabOverflow
+```
+
+Install dependencies with lifecycle scripts enabled; do not use `--ignore-scripts`.
+Electron verification must pass before test
+results count. Playwright installs a separate Chromium binary for the browser
+suites; these tests do not launch the packaged Electron application. Linux hosts
+may need Playwright's system dependencies (`npx playwright install --with-deps chromium`).
+No cluster, port-forward, account or application build is needed for these selections.
+
+The component tests are in
+`ui/src/components/WorkspaceTabStrip/WorkspaceTabStrip.test.tsx` and
+`WorkspaceTabStrip.observer.test.tsx` in the same directory. They cover navigation,
+wheel normalization, delayed identity reveals, manual scrolling, observer wiring
+and cleanup. `__fixtures__/tabStripLayout.ts` supplies synthetic jsdom geometry,
+including arbitrary widths for stress tests. It does not run the browser's CSS
+flex layout or establish that every assigned rectangle is reachable in Chromium.
+
+`test/browser/workspaceTabOverflow*.browser.test.ts` mounts the real component with
+store-produced tabs and renderer CSS. The Geometry, Boundary and FixtureContract
+suites check actual flex dimensions, full-width fit, stable arrow presence and
+live viewport bounds. Focus and FocusTransitions cover keyboard/pointer focus
+and intentional external focus. ScrollCost checks scrolling results alongside
+full-measurement work; Operations checks retained measurement and identity
+operations. Some operation assertions count DOM commands or exercise defensive
+style input; they do not establish an additional visible benefit for every line.
+
+The observation harness in ScrollCost transforms exact hook source text, so hook
+formatting changes can require test maintenance or fail bundle setup. Existing
+observer wiring assertions do not establish a separately discriminating native
+list-only resize case: current chat badges can change without resizing the list.
+
+These checked-in suites are reproducible from this repository. Supplementary
+model-based and mutation validation whose executable source is absent from the
+checkout is separate evidence, not an additional repository test command.
+These suites do not establish authenticated full-app behavior or full Electron
+visual QA.
 
 ### E2E Tests (Phase 1 — IPC Harness)
 

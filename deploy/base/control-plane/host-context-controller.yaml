@@ -52,6 +52,7 @@ spec:
     metadata:
       labels:
         app: host-context-controller
+        clerum.io/host-runtime-edge-protocol: signed-assertion-v1
     spec:
       serviceAccountName: host-context-controller
       securityContext:
@@ -90,6 +91,8 @@ spec:
           value: mcp-host
         - name: CONTEXT_MAPPER_HOST_IMAGE
           value: clerum/mcp-host:0.9.5
+        - name: CONTEXT_MAPPER_HOST_RPC_PROXY_EDGE_PROTOCOL
+          value: signed-assertion-v1
         - name: CONTEXT_MAPPER_EGRESS_PROXY_IMAGE
           value: clerum/nginx-egress-proxy:0.1.0
         # Legacy JSON GFS mutation cap (bytes), passed through to generated gfsc
@@ -108,15 +111,20 @@ spec:
         - name: CONTEXT_MAPPER_MINIMAL_INFRA_NAMESPACES
           value: sandbox-ui
         # issue #299: the external-egress resync interval MUST stay <= half the
-        # overlap window (HCC_EXTERNAL_EGRESS_OVERLAP_SEC, default 300s) so the
+        # overlap window (HCC_EXTERNAL_EGRESS_OVERLAP_SEC, set below to 3600s) so the
         # persisted sliding window of resolved /32s never lapses between
-        # refreshes. The legacy 300 (== the overlap) let the accumulated set
+        # refreshes. The legacy 300 (== the old 300s overlap) let the accumulated set
         # expire before the next refresh, which is the #299 drift itself; HCC
         # now fails closed at startup on any interval > overlap/2.
         - name: HCC_EXTERNAL_EGRESS_RESYNC_SEC
           value: "60"
         - name: HCC_EXTERNAL_EGRESS_DNS_TIMEOUT_MS
           value: "5000"
+        # Declared explicitly so the production window is reviewable here
+        # instead of arriving from a code default. It equals the code default
+        # (3600s) and must stay at least twice the resync interval above.
+        - name: HCC_EXTERNAL_EGRESS_OVERLAP_SEC
+          value: "3600"
         - name: HCC_HOST_K8S_REQUEST_TIMEOUT_MS
           value: "30000"
         # Bounded cross-Host concurrency for a full/lifecycle Host fleet pass.
@@ -169,6 +177,19 @@ spec:
         # (HCC calls control-api directly via CONTROL_API_BASE_URL).
         - name: MCP_HOST_GATEWAY_URL
           value: http://nginx-workflow-approval-gateway.control-plane.svc.cluster.local:8092
+        # profile-ui origin for the EvenDrive web links of 1st-party mcp-host
+        # pods, forwarded to them as MCP_HOST_PROFILE_UI_BASE_URL. It is the
+        # key invitations already send users to, read from the rendered
+        # ConfigMap at container start, so a later change to the key needs a
+        # HCC restart (which restarts every Host pod).
+        # Optional: without the key HCC forwards nothing, so the pods have no
+        # origin to build web links from.
+        - name: HCC_MCP_HOST_PROFILE_UI_BASE_URL
+          valueFrom:
+            configMapKeyRef:
+              name: control-api-config
+              key: CONTROL_API_DESKTOP_PROFILE_UI_BASE_URL
+              optional: true
         # Plugin image-host allowlist (Phase 2.3) — audit mode by default. Base
         # ships a vendor-neutral default; environment overlays override this env
         # with the image prefixes for their own registry.

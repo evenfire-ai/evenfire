@@ -1,4 +1,6 @@
 import { describe, expect, it } from 'vitest'
+import { Writable } from 'node:stream'
+import pino from 'pino'
 import { REQUIRED_REDACT_PATHS, TOKEN_LEAK_REDACT_PATHS } from '../src/utils/log/redact.js'
 
 describe('token-leak redaction', () => {
@@ -15,6 +17,16 @@ describe('token-leak redaction', () => {
 
   it('redact list covers cross-service token header used by requireInternalToken', () => {
     expect(TOKEN_LEAK_REDACT_PATHS).toContain("req.headers['x-service-token']")
+  })
+
+  it('redacts the workflow action delegation at request and outbound header sinks', () => {
+    for (const path of [
+      "req.headers['x-evenfire-action-delegation']",
+      "headers['x-evenfire-action-delegation']",
+    ]) {
+      expect(TOKEN_LEAK_REDACT_PATHS).toContain(path)
+      expect(REQUIRED_REDACT_PATHS).toContain(path)
+    }
   })
 
   it('redact list covers JWT pair fields used by approval issuance', () => {
@@ -70,5 +82,115 @@ describe('token-leak redaction', () => {
       expect(TOKEN_LEAK_REDACT_PATHS).toContain(p)
       expect(REQUIRED_REDACT_PATHS).toContain(p)
     }
+  })
+
+  it('removes the Host edge assertion from logged connections, checkpoint results and headers', () => {
+    const lines: string[] = []
+    const sink = new Writable({
+      write(chunk, _encoding, done) {
+        lines.push(String(chunk))
+        done()
+      },
+    })
+    const logger = pino({ redact: { paths: [...TOKEN_LEAK_REDACT_PATHS], remove: true } }, sink)
+    const assertion = 'eyJhbGciOiJSUzI1NiJ9.fixture-edge-assertion.signature'
+
+    logger.info({ edgeAssertion: assertion, hostRef: 'chatllm' }, 'connection')
+    logger.info({ connection: { url: 'host-url', edgeAssertion: assertion } }, 'nested connection')
+    logger.info({ result: { status: 'allowed', hostEdgeAssertion: assertion } }, 'checkpoint')
+    logger.info({ req: { headers: { 'x-clerum-edge-assertion': assertion } } }, 'request')
+    logger.info({ headers: { 'x-clerum-edge-assertion': assertion } }, 'outbound')
+
+    // Witness: every record was written, with its non-secret fields intact.
+    expect(lines).toHaveLength(5)
+    expect(lines[0]).toContain('"hostRef":"chatllm"')
+    expect(lines[2]).toContain('"status":"allowed"')
+    for (const line of lines) expect(line).not.toContain(assertion)
+  })
+
+  it('removes the invitation link token from a logged field, a nested object and a request body', () => {
+    for (const path of ['invitationToken', '*.invitationToken', 'body.invitationToken']) {
+      expect(TOKEN_LEAK_REDACT_PATHS).toContain(path)
+      expect(REQUIRED_REDACT_PATHS).toContain(path)
+    }
+    const lines: string[] = []
+    const sink = new Writable({
+      write(chunk, _encoding, done) {
+        lines.push(String(chunk))
+        done()
+      },
+    })
+    const logger = pino({ redact: { paths: [...TOKEN_LEAK_REDACT_PATHS], remove: true } }, sink)
+    const invitationToken = 'fixture-invitation-flow-token.Zq8~'
+
+    logger.info({ invitationToken, attempt: 'plain' }, 'field')
+    logger.info({ start: { invitationToken, issuer: 'fixture-issuer' } }, 'nested')
+    logger.info({ body: { invitationToken, browserBinding: 'fixture-binding' } }, 'body')
+
+    // Witness: every record was written, with its non-secret fields intact.
+    expect(lines).toHaveLength(3)
+    expect(lines[0]).toContain('"attempt":"plain"')
+    expect(lines[1]).toContain('"issuer":"fixture-issuer"')
+    expect(lines[2]).toContain('"browserBinding":"fixture-binding"')
+    for (const line of lines) {
+      expect(line).not.toContain(invitationToken)
+      expect(line).not.toContain('invitationToken')
+    }
+  })
+
+  it("removes the invitation link token from a logged request's body, two levels down", () => {
+    expect(TOKEN_LEAK_REDACT_PATHS).toContain('req.body.invitationToken')
+    expect(REQUIRED_REDACT_PATHS).toContain('req.body.invitationToken')
+    const lines: string[] = []
+    const sink = new Writable({
+      write(chunk, _encoding, done) {
+        lines.push(String(chunk))
+        done()
+      },
+    })
+    const logger = pino({ redact: { paths: [...TOKEN_LEAK_REDACT_PATHS], remove: true } }, sink)
+    const invitationToken = 'fixture-invitation-flow-token.Zq8~'
+
+    logger.info(
+      { req: { method: 'POST', body: { invitationToken, browserBinding: 'fixture-binding' } } },
+      'request'
+    )
+
+    // Witness: the record was written, with the request's other fields intact.
+    expect(lines).toHaveLength(1)
+    expect(lines[0]).toContain('"method":"POST"')
+    expect(lines[0]).toContain('"browserBinding":"fixture-binding"')
+    expect(lines[0]).not.toContain(invitationToken)
+    expect(lines[0]).not.toContain('invitationToken')
+  })
+
+  it('removes the invitation link token the invitation routes read as `token` from a body, a request body and request params', () => {
+    for (const path of ['body.token', 'req.body.token', 'req.params.token']) {
+      expect(TOKEN_LEAK_REDACT_PATHS).toContain(path)
+      expect(REQUIRED_REDACT_PATHS).toContain(path)
+    }
+    const lines: string[] = []
+    const sink = new Writable({
+      write(chunk, _encoding, done) {
+        lines.push(String(chunk))
+        done()
+      },
+    })
+    const logger = pino({ redact: { paths: [...TOKEN_LEAK_REDACT_PATHS], remove: true } }, sink)
+    const token = 'fixture-invitation-link-token.Kp3~'
+
+    logger.info({ body: { token, invitationId: 'fixture-invitation-id' } }, 'body')
+    logger.info(
+      { req: { method: 'POST', body: { token, email: 'invitee@example.test' } } },
+      'request body'
+    )
+    logger.info({ req: { method: 'GET', params: { token } } }, 'request params')
+
+    // Witness: every record was written, with its non-secret fields intact.
+    expect(lines).toHaveLength(3)
+    expect(lines[0]).toContain('"invitationId":"fixture-invitation-id"')
+    expect(lines[1]).toContain('"method":"POST"')
+    expect(lines[2]).toContain('"method":"GET"')
+    for (const line of lines) expect(line).not.toContain(token)
   })
 })
