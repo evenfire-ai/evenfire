@@ -25,7 +25,7 @@ const slackBoundary = vi.hoisted(() => ({
   authTest: null as null | (() => Promise<unknown>),
   /** When set, `conversations.info` answers once this gate releases it. */
   conversationsInfoGate: null as null | (() => Promise<void>),
-  posts: [] as Array<{ generation: number; channel: string; text: string }>,
+  posts: [] as Array<{ generation: number; channel: string; text: string; threadTs?: string }>,
 }))
 
 vi.mock('@slack/web-api', () => ({
@@ -55,8 +55,13 @@ vi.mock('@slack/web-api', () => ({
       },
       users: { info: vi.fn(async () => ({ ok: true, user: { name: 'fixture-user' } })) },
       chat: {
-        postMessage: vi.fn(async (args: { channel: string; text?: string }) => {
-          slackBoundary.posts.push({ generation, channel: args.channel, text: args.text ?? '' })
+        postMessage: vi.fn(async (args: { channel: string; text?: string; thread_ts?: string }) => {
+          slackBoundary.posts.push({
+            generation,
+            channel: args.channel,
+            text: args.text ?? '',
+            threadTs: args.thread_ts,
+          })
           return {
             ok: true,
             ts: `1764600000.${String(slackBoundary.posts.length).padStart(6, '0')}`,
@@ -481,6 +486,7 @@ const S110_CHANNELS = ['slack-a', 'slack-b'] as const
 const S110_SENDERS = ['u1', 'u2'] as const
 const S110_EVENT_IDS = ['e1', 'e2', 'e3'] as const
 const S110_RESTART_OUTCOMES = ['ok', 'connectFails', 'resolverThrows'] as const
+const S110_LABELS = ['chat', 'toolClick'] as const
 /** Bound on the rest loop; reaching it is a failure, never a silent stop. */
 const S110_REST_ITERATIONS = 2000
 
@@ -488,6 +494,7 @@ type S110Channel = (typeof S110_CHANNELS)[number]
 type S110Sender = (typeof S110_SENDERS)[number]
 type S110EventId = (typeof S110_EVENT_IDS)[number]
 type S110RestartOutcome = (typeof S110_RESTART_OUTCOMES)[number]
+type S110Label = (typeof S110_LABELS)[number]
 type S110AdapterState = 'deliverable' | 'notDeliverable' | 'absent'
 
 const S110_SLACK_CHANNEL_ID: Record<S110Channel, string> = {
@@ -501,6 +508,7 @@ type S110Handoff = {
   channel: S110Channel
   sender: S110Sender
   eventId: S110EventId
+  label: S110Label
   conversationKey: string
   markKey: string
   expected: SlackHandoffResponse
@@ -585,6 +593,11 @@ function s110ConversationKey(channel: S110Channel, sender: S110Sender): string {
   return `slack:${S110_SLACK_CHANNEL_ID[channel]}:${S110_SLACK_USER_ID[sender]}`
 }
 
+/** A 16-character action token, unique per hand-off (TOOL_APPROVAL_ACTION_RE). */
+function s110ClickToken(seq: number): string {
+  return `fixturetok${String(seq).padStart(6, '0')}`
+}
+
 function s110MarkKey(channel: S110Channel, eventId: S110EventId): string {
   return `provider:channels/${channel}:slack:T0FIXTURE:${S110_SLACK_CHANNEL_ID[channel]}:${eventId}`
 }
@@ -613,6 +626,8 @@ class S110Real {
   readonly authorizeBySeq = new Map<number, 'pending' | 'answered' | 'hung'>()
   readonly authorizeCallsByMarkKey = new Map<string, number>()
   readonly createSeqs: number[] = []
+  /** Hand-off seqs whose tool click reached mcp-host's approve route. */
+  readonly approveSeqs: number[] = []
   /** Commands run (not only drawn), per command kind. */
   readonly commandsRun = {
     deliver: 0,
@@ -765,6 +780,11 @@ class S110Real {
         s110JsonResponse(200, { success: true, status: 'completed', response: `reply ${seq}` })
       )
     }
+    if (url.pathname === '/v1/runtime/approvals/approve') {
+      const seq = Number.parseInt(String(body.requestId).replace('req-', ''), 10)
+      this.approveSeqs.push(seq)
+      return this.schedule(`approve ${seq}`, () => s110JsonResponse(200, { success: true }))
+    }
     if (url.pathname === '/v1/runtime/workflow-approval-mediums/link-sessions/confirm') {
       const nonce = String(body.nonce)
       const [, channel, eventId] = nonce.split(':') as [string, S110Channel, string]
@@ -877,7 +897,7 @@ class S110Real {
     )
   }
 
-  deliver(channel: S110Channel, sender: S110Sender, eventId: S110EventId): void {
+  deliver(channel: S110Channel, sender: S110Sender, eventId: S110EventId, label: S110Label): void {
     const model = this.model
     const seq = model.handoffs.length
     const conversationKey = s110ConversationKey(channel, sender)
@@ -906,6 +926,7 @@ class S110Real {
       channel,
       sender,
       eventId,
+      label,
       conversationKey,
       markKey,
       expected,
@@ -922,13 +943,14 @@ class S110Real {
     }
     const request: SlackMessageHandoff = {
       kind: 'slack.message',
-      content: 'hello bot',
+      content: label === 'toolClick' ? `tool:a:${s110ClickToken(seq)}` : 'hello bot',
       providerUserId: S110_SLACK_USER_ID[sender],
       providerWorkspaceId: 'T0FIXTURE',
       providerChannelId: S110_SLACK_CHANNEL_ID[channel],
       providerEventId: `slack:T0FIXTURE:${S110_SLACK_CHANNEL_ID[channel]}:${eventId}`,
       providerMessageTs: s110Ts(seq),
-      responseThreadTs: null,
+      // A click answers in the thread of its own card.
+      responseThreadTs: label === 'toolClick' ? `thread-${seq}` : null,
       providerTarget: {
         hostRef: 'test-host',
         communicationChannelNamespace: 'channels',
@@ -936,6 +958,7 @@ class S110Real {
       },
       mentionedTargetBot: true,
     }
+    if (label === 'toolClick') this.storeClickApproval(request, seq)
     this.answers.push(
       this.reader.handleSlackHandoff(request).then(
         value => {
@@ -950,6 +973,30 @@ class S110Real {
         }
       )
     )
+  }
+
+  /**
+   * The pending approval a tool prompt leaves behind, as the reader stores it,
+   * under a slot of its own so the clicks of one sender do not replace each
+   * other. The click finds it by its action token, sender and channel.
+   */
+  private storeClickApproval(request: SlackMessageHandoff, seq: number): void {
+    const internals = this.reader as unknown as {
+      pendingApprovals: Map<string, Record<string, unknown>>
+      slackMessageFromHandoff: (handoff: SlackMessageHandoff) => Message | null
+    }
+    const original = internals.slackMessageFromHandoff(request)
+    if (!original) throw new Error(`click fixture ${seq} is not a valid Slack hand-off`)
+    internals.pendingApprovals.set(`s110-click-${seq}`, {
+      taskId: `task-${seq}`,
+      requestId: `req-${seq}`,
+      userId: original.sender,
+      channelType: 'slack',
+      channelId: original.channelId,
+      originalMessage: original,
+      createdAt: new Date(),
+      actionToken: s110ClickToken(seq),
+    })
   }
 }
 
@@ -1004,6 +1051,9 @@ function s110ViolationsAtRest(model: S110Model, real: S110Real): string[] {
       if (real.createSeqs.includes(seq)) {
         violations.push(`L-203: 503 hand-off ${seq} created a task`)
       }
+      if (real.approveSeqs.includes(seq)) {
+        violations.push(`L-203: 503 click ${seq} reached the approve route`)
+      }
       // S-203: no 503 while the rebuild flag was set or for a deliverable adapter.
       if (handoff.acceptedDuringRebuild || handoff.expectedReason === 'accepted') {
         violations.push(`S-203: hand-off ${seq} answered 503 during a rebuild or when deliverable`)
@@ -1013,6 +1063,18 @@ function s110ViolationsAtRest(model: S110Model, real: S110Real): string[] {
     // authorize is pending.
     if (handoff.idleFresh && handoff.authorizePendingAtAnswer !== true) {
       violations.push(`L-201: hand-off ${seq} on an idle key answered without a pending authorize`)
+    }
+    // A click whose authorize answered decides its approval exactly once; a
+    // chat message never reaches the approve route and a click creates no task.
+    const approves = real.approveSeqs.filter(value => value === seq).length
+    if (handoff.label === 'chat' && approves > 0) {
+      violations.push(`chat hand-off ${seq} reached the approve route`)
+    }
+    if (handoff.label === 'toolClick') {
+      const want = real.authorizeBySeq.get(seq) === 'answered' ? 1 : 0
+      if (approves !== want)
+        violations.push(`click ${seq}: ${approves} approve calls, expected ${want}`)
+      if (real.createSeqs.includes(seq)) violations.push(`click ${seq} created a task`)
     }
     // R217: every key that is not hung completed all its jobs.
     if (
@@ -1033,6 +1095,18 @@ function s110ViolationsAtRest(model: S110Model, real: S110Real): string[] {
       ) {
         violations.push(
           `L-202: job ${seq} replied ${JSON.stringify(replies)}, expected one post from generation ${restart.generation}`
+        )
+      }
+    }
+    if (handoff.rebuildRestart !== null && real.approveSeqs.includes(seq)) {
+      const restart = model.restarts[handoff.rebuildRestart]!
+      const replies = slackBoundary.posts.filter(post => post.threadTs === `thread-${seq}`)
+      if (
+        restart.outcome === 'ok' &&
+        (replies.length !== 1 || replies[0]!.generation !== restart.generation)
+      ) {
+        violations.push(
+          `L-202: click ${seq} replied ${JSON.stringify(replies)}, expected one post from generation ${restart.generation}`
         )
       }
     }
@@ -1141,7 +1215,8 @@ class S110DeliverCommand implements fc.AsyncCommand<S110Model, S110Real> {
   constructor(
     private readonly channel: S110Channel,
     private readonly sender: S110Sender,
-    private readonly eventId: S110EventId
+    private readonly eventId: S110EventId,
+    private readonly label: S110Label
   ) {}
 
   check(): boolean {
@@ -1150,12 +1225,12 @@ class S110DeliverCommand implements fc.AsyncCommand<S110Model, S110Real> {
 
   async run(_model: S110Model, real: S110Real): Promise<void> {
     real.commandsRun.deliver += 1
-    real.deliver(this.channel, this.sender, this.eventId)
+    real.deliver(this.channel, this.sender, this.eventId, this.label)
     await s110Quiesce()
   }
 
   toString(): string {
-    return `SlackMessageHandoff(${this.channel},${this.sender},${this.eventId},chat)`
+    return `SlackMessageHandoff(${this.channel},${this.sender},${this.eventId},${this.label})`
   }
 }
 
@@ -1261,6 +1336,9 @@ describe('channel-reader accept-on-enqueue model (S110)', () => {
       restartsResolverThrows: 0,
       enrollmentEventsDeliveredTwice: 0,
       enrollmentConfirms: 0,
+      clicksApproved: 0,
+      clicks503: 0,
+      clicksApprovedDuringRebuild: 0,
     }
     try {
       await fc.assert(
@@ -1272,7 +1350,8 @@ describe('channel-reader accept-on-enqueue model (S110)', () => {
                 .tuple(
                   fc.constantFrom(...S110_CHANNELS),
                   fc.constantFrom(...S110_SENDERS),
-                  fc.constantFrom(...S110_EVENT_IDS)
+                  fc.constantFrom(...S110_EVENT_IDS),
+                  fc.constantFrom(...S110_LABELS)
                 )
                 .map(
                   args => new S110DeliverCommand(...args) as fc.AsyncCommand<S110Model, S110Real>
@@ -1291,7 +1370,8 @@ describe('channel-reader accept-on-enqueue model (S110)', () => {
                 .tuple(
                   fc.constantFrom(...S110_CHANNELS),
                   fc.constantFrom(...S110_SENDERS),
-                  fc.constantFrom(...S110_EVENT_IDS)
+                  fc.constantFrom(...S110_EVENT_IDS),
+                  fc.constantFrom(...S110_LABELS)
                 )
                 .map(
                   args => new S110DeliverCommand(...args) as fc.AsyncCommand<S110Model, S110Real>
@@ -1369,6 +1449,16 @@ describe('channel-reader accept-on-enqueue model (S110)', () => {
             coverage.enrollmentConfirms +=
               [...real.confirmsByKey.values()].reduce((sum, value) => sum + value, 0) +
               real.unkeyedConfirmNonces.length
+            coverage.clicksApproved += real.approveSeqs.length
+            coverage.clicks503 += model.handoffs.filter(
+              h => h.label === 'toolClick' && h.expected.ok === false && h.expected.status === 503
+            ).length
+            coverage.clicksApprovedDuringRebuild += model.handoffs.filter(
+              h =>
+                h.label === 'toolClick' &&
+                h.acceptedDuringRebuild &&
+                real.approveSeqs.includes(h.seq)
+            ).length
             coverage.restartsResolverThrows += model.restarts.filter(
               r => r.outcome === 'resolverThrows'
             ).length
