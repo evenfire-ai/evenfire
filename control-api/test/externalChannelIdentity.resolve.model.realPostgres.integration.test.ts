@@ -1198,7 +1198,8 @@ describeRealPostgres('External channel identity resolve, reference model (real P
   })
 
   function seedFor(name: string): number {
-    const seed = process.env.MODEL_SEED ? Number(process.env.MODEL_SEED) : Date.now() % 2 ** 31
+    // A fixed default keeps the lane deterministic; MODEL_SEED explores others.
+    const seed = process.env.MODEL_SEED ? Number(process.env.MODEL_SEED) : 20261207
     console.log(`[model seed] ${name}: ${seed}`)
     return seed
   }
